@@ -766,10 +766,11 @@ def test_apply_refuses_without_matching_approved_plan(project, capsys):
         PROGRESS.write_text(json.dumps(tampered))
         refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "halted: stale-plan",
                 progress_bytes=PROGRESS.read_bytes())
-    adopt = {**progress, "plan": {**progress["plan"], "plan": {**progress["plan"]["plan"], "mode": "adopt"}}}
-    PROGRESS.write_text(json.dumps(adopt))
-    refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "halted: unsupported-mode",
-            progress_bytes=PROGRESS.read_bytes())
+    for mode, halt in (("adopt", "stale-plan"), ("unknown", "unsupported-mode")):
+        progress["plan"]["plan"]["mode"] = mode
+        PROGRESS.write_text(json.dumps(progress))
+        refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, f"halted: {halt}",
+                progress_bytes=PROGRESS.read_bytes())
 
     assert cli.main([
         "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
@@ -779,6 +780,130 @@ def test_apply_refuses_without_matching_approved_plan(project, capsys):
     capsys.readouterr()
     refused(_apply_args(blocked, "--rehearse", "rehearsal"), 1, "halted: blocked",
             progress_bytes=PROGRESS.read_bytes())
+
+
+ADOPT = [
+    "project", "adopt", "--checkout", "shop-web", "--manifest", "manifest.yml", "--orch", "orch.yml",
+    "--state", "state", "--as-of", "2026-12-14",
+]
+BASE_ADOPT_PLAN = [
+    "project", "plan", "--mode", "adopt", "--state", "state", "--orch", "orch.yml",
+    "--profile", "python",
+]
+ADOPT_PLAN = [*BASE_ADOPT_PLAN, "--visibility", "private"]
+
+
+def _adopt_apply(digest, approver="ALICE", state="state"):
+    return [
+        "project", "apply", "--state", state, "--orch", "orch.yml", "--rehearse", "rehearsal",
+        "--approver", approver, "--digest", digest,
+    ]
+
+
+def test_adopt_apply_names_remaining_operator_steps(project, capsys):
+    checkout = project / "shop-web"
+    revision = _checkout(checkout)
+    settings = Path("orch.yml").read_bytes()
+    Path("manifest.yml").write_text(ADOPT_MANIFEST)
+    assert cli.main(ADOPT) == 0
+    assert cli.main(ADOPT_PLAN) == 0
+    progress = json.loads(PROGRESS.read_text())
+    plan, _ = _recorded_plan(progress)
+    assert [op.kind for op in plan.operations] == ["open-pull-request", "ensure-label"]
+    remaining = [f"{op.kind}: {op.target}" for op in plan.operations]
+    args = _adopt_apply(plan.digest)
+    capsys.readouterr()
+
+    assert cli.main(args) == 1
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert output.out.startswith("Adopt apply for acme/shop-web (main)")
+    assert output.out.splitlines()[1:] == [
+        "Host-only tasks:", *(f"- {task}" for task in plan.host_tasks),
+        "remaining:", *(f"- {step}" for step in remaining),
+    ]
+    saved = PROGRESS.read_bytes()
+    state = _tree_snapshot(PROGRESS.parent)
+    assert cli.main([*args, "--json"]) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert _tree_snapshot(PROGRESS.parent) == state
+    assert json.loads(saved) == {**progress, "approval": {"approver": "ALICE", "digest": plan.digest}, "apply": record}
+    assert record["mode"] == "adopt" and record["revision"] == revision
+    assert record["halt"] is None and record["remaining"] == remaining
+    assert record["host_tasks"] == list(plan.host_tasks)
+
+    assert cli.main(ADOPT) == 0
+    assert capsys.readouterr().err == "Reusing recorded plan, approval, apply\n"
+    assert PROGRESS.read_bytes() == saved
+    assert cli.main(ADOPT_PLAN) == 0
+    assert capsys.readouterr().err == f"Reusing recorded plan {plan.digest[:12]}, approval, apply\n"
+    assert PROGRESS.read_bytes() == saved
+    assert Path("orch.yml").read_bytes() == settings
+    assert _git(checkout, "rev-parse", "HEAD") == revision
+    assert _git(checkout, "status", "--porcelain") == ""
+    assert not Path("rehearsal").exists()
+
+
+def test_adopt_apply_refuses_changed_or_unapproved_plan(project, capsys):
+    checkout = project / "shop-web"
+    _checkout(checkout)
+    Path("manifest.yml").write_text(ADOPT_MANIFEST)
+    assert cli.main(ADOPT) == 0
+
+    def refused(args, message, code=1, path=PROGRESS):
+        before = path.read_bytes()
+        capsys.readouterr()
+        assert cli.main(args) == code
+        assert message in capsys.readouterr().err
+        assert path.read_bytes() == before
+        assert not Path("rehearsal").exists()
+
+    assert cli.main(BASE_ADOPT_PLAN) == 0
+    refused(_adopt_apply(json.loads(PROGRESS.read_text())["plan"]["digest"]), "halted: blocked")
+    assert cli.main(ADOPT_PLAN) == 0
+    saved = PROGRESS.read_bytes()
+    progress = json.loads(saved)
+    digest = progress["plan"]["digest"]
+    refused(_adopt_apply("0" * 64), "halted: unapproved")
+    refused(_adopt_apply(digest, "bob"), "halted: unapproved")
+    inside = checkout / "progress.json"
+    inside.write_bytes(saved)
+    refused(_adopt_apply(digest, state="shop-web"), "would write into the checkout", 2, inside)
+
+    for checkout_path, message, code in (("", "halted: stale-plan", 1), ("missing", "checkout directory not found", 2)):
+        changed = {**progress, "discovery": {**progress["discovery"], "checkout": checkout_path}}
+        PROGRESS.write_text(json.dumps(changed))
+        refused(_adopt_apply(digest), message, code)
+
+    progress["plan"]["plan"]["operations"].clear()
+    PROGRESS.write_text(json.dumps(progress))
+    refused(_adopt_apply(digest), "halted: plan-mismatch")
+    PROGRESS.write_bytes(saved)
+    _git(checkout, "commit", "--allow-empty", "-qm", "advance main")
+    refused(_adopt_apply(digest), "halted: stale-plan")
+
+
+def test_adopt_apply_with_no_operations(project, capsys):
+    checkout = project / "shop-web"
+    _checkout(checkout)
+    Path("manifest.yml").write_text(ADOPT_MANIFEST.replace("intake: {label: factory:ready}\n", ""))
+    assert cli.main(ADOPT) == 0
+    assert cli.main(ADOPT_PLAN) == 0
+    plan, _ = _recorded_plan(json.loads(PROGRESS.read_text()))
+    for item in plan.files:
+        target = checkout / item.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("existing project content\n")
+    _git(checkout, "add", ".")
+    _git(checkout, "commit", "-qm", "existing profile files")
+    assert cli.main(ADOPT_PLAN) == 0
+    plan, _ = _recorded_plan(json.loads(PROGRESS.read_text()))
+    assert not plan.operations
+    capsys.readouterr()
+    assert cli.main(_adopt_apply(plan.digest)) == 0
+    assert capsys.readouterr().out.endswith("remaining: none\n")
+    assert json.loads(PROGRESS.read_text())["apply"]["remaining"] == []
+    assert not Path("rehearsal").exists()
 
 
 def test_apply_rehearses_create_into_local_directory(project, capsys):

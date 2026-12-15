@@ -319,21 +319,25 @@ project plan --state DIR --profile {web,content,service,python,custom}
 
 project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]
               [--orch PATH] [--features-dir DIR] [--json]
-  Apply the create plan recorded in DIR/progress.json once LOGIN, a trusted
-  approver in orch.yml, approves its digest. Live provisioning is refused:
-  without --rehearse it exits 2 before reading anything. With --rehearse it
-  re-validates the manifest against orch.yml and writes the repository,
-  files, labels and staged registration under the rehearsal directory, then
-  records approval and apply in DIR/progress.json. It holds DIR's lock from
-  reading the plan to recording it, so a concurrent plan waits for it and then
-  fails if apply changed DIR/progress.json since that plan read it.
+  Apply the plan recorded in DIR/progress.json once LOGIN, a trusted
+  approver in orch.yml, approves its digest. Without --rehearse it exits 2
+  before reading anything. Live provisioning is unavailable.
+  Apply revalidates the manifest and plan against orch.yml. Create writes
+  the repository, files, labels and staged registration under the rehearsal
+  directory. Adopt rechecks the recorded checkout and reports all planned
+  operations and host-only tasks without changing the checkout, tracker,
+  rehearsal directory or orch.yml.
+  Both modes record approval and apply in DIR/progress.json. Apply holds
+  DIR's lock from reading the plan to recording it, so a concurrent plan
+  waits for it and then fails if apply changed DIR/progress.json since
+  that plan read it.
   After a partial failure, apply records the halt, host-only tasks and exact
   remaining steps. Rerun it to resume. Success prints "remaining: none" and
   repeating an unchanged apply makes no writes. Use --json for the record.
-  Exits 0 on success, 1 on findings, provisioning halts or recorded tracker
-  errors, and 2 on usage, configuration or other I/O errors. Failures before
-  the first write attempt or while inspecting remaining steps leave
-  progress.json unchanged.
+  Exits 0 on success, 1 on remaining operations, findings, provisioning halts
+  or recorded tracker errors, and 2 on usage, configuration or other I/O
+  errors. Failures before the first write attempt or while inspecting
+  remaining steps leave progress.json unchanged.
 
 project doctor --state DIR --evidence PATH [--factory PATH] [--orch PATH]
                [--features-dir DIR] [--json]
