@@ -1078,9 +1078,13 @@ def test_activate_requires_authority_and_pilot_evidence(project, capsys):
         ({"qa_runs": []}, "no QA run has been recorded"),
     ):
         evidence.write_text(yaml.safe_dump({**COMPLETE, **changes}))
-        out = refused(authorized, "activation refused: readiness or pilot evidence incomplete")
+        reason = "activation refused: readiness or pilot evidence incomplete"
+        out = refused(authorized, reason)
         assert detail in out
         assert "recommend activation: no" in out
+        assert cli.main([*DOCTOR, "--factory", "factory.md", "--json"]) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert json.loads(refused([*authorized, "--json"], reason)) == report
 
     evidence.write_text(yaml.safe_dump(COMPLETE))
     before = snapshot(project)

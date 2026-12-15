@@ -893,14 +893,18 @@ def _doctor_payload(found: _Assessment) -> dict[str, Any]:
     }
 
 
+def _print_doctor(found: _Assessment, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(_doctor_payload(found), indent=2, sort_keys=True))
+    else:
+        print(_format_doctor(found), end="")
+
+
 def _doctor(args: argparse.Namespace) -> int:
     found = _assessment(args)
     if found is None:
         return 1
-    if args.json:
-        print(json.dumps(_doctor_payload(found), indent=2, sort_keys=True))
-    else:
-        print(_format_doctor(found), end="")
+    _print_doctor(found, as_json=args.json)
     return 0 if found.report.recommend_activation(found.readiness) else 1
 
 
@@ -918,7 +922,7 @@ def _activate(args: argparse.Namespace) -> int:
         print(f"{args.actor} is not a trusted reviewer in orch.yml", file=sys.stderr)
         return 1
     if not found.report.recommend_activation(found.readiness):
-        print(_format_doctor(found), end="")
+        _print_doctor(found, as_json=args.json)
         print("activation refused: readiness or pilot evidence incomplete", file=sys.stderr)
         return 1
 
