@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
@@ -162,6 +163,7 @@ TICKETS = LaneScenario(
     "dashboard",
     (),
 )
+DETAIL = replace(TICKETS, id="qa-2", steps=("Select a ticket and read its detail panel.",))
 HEALTH = LaneScenario("qa-1", "ac-1", ("GET /health.",), "It answers 200", "dashboard", ())
 QA = QaConfig(
     runners=tuple(QaRunner(name, "qa-x") for name in QA_RUNNERS),
@@ -845,8 +847,12 @@ def test_selection_probe_control_vs_stale(lane: SimpleNamespace, server: _ListSe
     assert result.exploration == record
     assert isinstance(record, qa_exploration.Exploration)
     assert record.stopped == "charter-done"
-    assert not record.reset_confirmed
-    assert "reset" not in json.loads((lane.work_dir / qa_exploration.RECORD).read_text())
+    assert record.reset_confirmed is True
+    assert json.loads((lane.work_dir / qa_exploration.RECORD).read_text())["reset"] == {
+        "command": QA.fixtures_load, "exit_code": 0, "verified": True,
+    }
+    assert result.reset.verified is True
+    qa_fixture_db.check_record(result.reset.evidence)
     assert server.views == ["/state", "/refresh", "/state"]
     (obs,) = record.observations
     assert obs.probe == probe_id
@@ -879,8 +885,193 @@ def test_no_attempt_when_only_handover_time_remains_after_eligibility(lane: Simp
     )
     assert isinstance(result, Investigated)
     assert result.actions == 0
+    assert result.reset.verified is True
     assert isinstance(result.exploration, qa_exploration.Exploration)
     assert result.exploration.stopped == "time-budget"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "stopped"),
+    [
+        ("success", "charter-done"),
+        ("action-budget", "action-budget"),
+        ("timeout-error", "time-budget"),
+        ("timeout-clock", "time-budget"),
+        ("probe-error", "probe-error"),
+        ("cleanup-error", "charter-done"),
+    ],
+)
+def test_cleanup_and_verified_reset_across_outcomes(lane: SimpleNamespace, outcome: str, stopped: str) -> None:
+    artifact = lane.work_dir / "qa-1" / "trace.txt"
+    artifact.parent.mkdir()
+    artifact.write_bytes(b"mandatory evidence")
+    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    entry = {"path": "qa-1/trace.txt", "sha256": digest, "size": artifact.stat().st_size}
+    _write_result(lane.work_dir, scenarios=[{"id": "qa-1", "artifacts": [entry]}])
+    mandatory = lane.work_dir / RESULT_NAME
+    before = hashlib.sha256(mandatory.read_bytes()).hexdigest()
+    events = []
+    now = NOW
+
+    def run(probe: Probe, folder: Path, deadline: float) -> qa_exploration.Observation:
+        nonlocal now
+        events.append("probe")
+        with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+            conn.execute("DELETE FROM tickets WHERE id = 2")
+            conn.commit()
+        if outcome == "timeout-error":
+            raise TimeoutError
+        if outcome == "timeout-clock":
+            now = deadline
+        if outcome == "probe-error":
+            raise ValueError
+        return qa_exploration.Observation(probe.id, (), "read", None, ())
+
+    def cleanup() -> None:
+        events.append("cleanup")
+        if outcome == "cleanup-error":
+            raise RuntimeError("cleanup failed")
+
+    def restore(handle: LaneHandle, *, env: Any = None) -> None:
+        events.append("restore")
+        assert handle == lane.handle and env == lane.env
+        assert qa_fixture_db.aggregate(handle, env=env)["tickets"].rows == 1
+        qa_fixture_db.restore(handle, env=env)
+
+    def readback(handle: LaneHandle, *, env: Any = None) -> bool:
+        events.append("readback")
+        assert handle == lane.handle and env == lane.env
+        with urllib.request.urlopen(lane.request.url, timeout=5) as response:
+            return json.load(response) == ["1", "2"]
+
+    def handover() -> None:
+        events.append("handover")
+        assert hashlib.sha256(mandatory.read_bytes()).hexdigest() == before
+        listed = json.loads(mandatory.read_bytes())["scenarios"][0]["artifacts"][0]
+        assert hashlib.sha256((lane.work_dir / listed["path"]).read_bytes()).hexdigest() == listed["sha256"]
+
+    request = lane.request
+    runners = {"list-last-item": run}
+    if outcome == "action-budget":
+        request = replace(request, scenarios=(TICKETS, DETAIL), exploration=replace(EXPLORE, actions=1))
+        runners = {"list-refresh-while-scrolled": run, "selection-rapid-switch": run}
+    result = investigate(request, runners, clock=lambda: now, cleanup=cleanup, restore=restore, readback_check=readback)
+    handover()
+    assert events == ["probe", "cleanup", "restore", "readback", "handover"]
+    assert isinstance(result, Investigated)
+    assert result.actions == 1
+    assert result.cleanup_ran is True
+    assert result.cleanup_error == ("RuntimeError" if outcome == "cleanup-error" else None)
+    assert result.reset.attempted and result.reset.verified is True
+    assert qa_fixture_db.aggregate(lane.handle, env=lane.env) == lane.baseline
+    qa_fixture_db.check_record(result.reset.evidence)
+    assert result.reset.evidence == qa_fixture_db.evidence(lane.handle, lane.baseline, lane.baseline)
+    assert isinstance(result.exploration, qa_exploration.Exploration)
+    assert result.exploration.stopped == stopped
+    assert result.exploration.reset_confirmed is True
+    assert "reset confirmed" in qa_exploration.render(result.exploration, lane=1)
+
+
+def test_non_callable_restore_declines_without_running(lane: SimpleNamespace) -> None:
+    result = investigate(
+        lane.request,
+        {"list-last-item": lambda *_: pytest.fail("ran probe")},
+        clock=lambda: NOW,
+        cleanup=lambda: pytest.fail("ran cleanup"),
+        restore=None,
+    )
+    assert result == Declined("no fixture reset runner")
+    _assert_untouched(lane)
+
+
+@pytest.mark.parametrize(
+    ("failure", "detail"),
+    [
+        ("restore-raises", "fixture reset failed (RuntimeError)"),
+        ("noop-row-drift", "reset left 1 table changed"),
+        ("noop-update-drift", "reset left 1 table changed"),
+        ("readback-stale-handle", "reset readback failed (FixtureRefused)"),
+        ("invalid-evidence", "reset readback failed (FixtureRefused)"),
+    ],
+)
+def test_unconfirmed_reset_reported_honestly(lane: SimpleNamespace, failure: str, detail: str) -> None:
+    def restore(handle: LaneHandle, *, env: Any = None) -> None:
+        if failure == "restore-raises":
+            raise RuntimeError("private details")
+        if failure == "readback-stale-handle":
+            qa_fixture_db.claim(handle.root, handle.db, lane=handle.lane, run_id="run-2", env=env)
+
+    def run(probe: Probe, folder: Path, deadline: float) -> qa_exploration.Observation:
+        with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+            if failure == "noop-row-drift":
+                conn.execute("DELETE FROM tickets")
+            elif failure == "noop-update-drift":
+                conn.execute("UPDATE tickets SET title = 'changed'")
+            elif failure == "invalid-evidence":
+                conn.execute('CREATE TABLE "invalid name" (id INTEGER)')
+            conn.commit()
+        lane.baseline.update(qa_fixture_db.aggregate(lane.handle, env=lane.env))
+        return qa_exploration.Observation(probe.id, (), "read", None, ())
+
+    result = investigate(
+        lane.request,
+        {"list-last-item": run},
+        clock=lambda: NOW,
+        restore=restore,
+        readback_check=lambda *_args, **_kwargs: pytest.fail("DB verification failed"),
+    )
+    assert isinstance(result, Investigated)
+    reset = result.reset
+    assert reset.attempted and reset.verified is False
+    assert reset.detail == detail
+    assert reset.exit_code == (1 if failure == "restore-raises" else 0)
+    if failure.startswith("noop-"):
+        qa_fixture_db.check_record(reset.evidence)
+        tickets = {"before_rows": 2, "after_rows": 0 if failure == "noop-row-drift" else 2, "changed": True}
+        assert reset.evidence == {"lane": "lane-a", "run_id": "run-1", "tables": {"tickets": tickets}}
+    else:
+        assert reset.evidence is None
+    assert json.loads((lane.work_dir / qa_exploration.RECORD).read_text())["reset"] == {
+        "command": QA.fixtures_load, "exit_code": reset.exit_code, "verified": False,
+    }
+    assert isinstance(result.exploration, qa_exploration.Exploration)
+    assert result.exploration.stopped == "charter-done"
+    assert result.exploration.reset_confirmed is False
+    assert "reset unconfirmed" in qa_exploration.render(result.exploration, lane=1)
+
+
+@pytest.mark.parametrize("value", [False, 1, "true", None, RuntimeError("private details")])
+def test_readback_check_requires_true(lane: SimpleNamespace, value: Any) -> None:
+    def readback(handle: LaneHandle, *, env: Any = None) -> bool:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    result = investigate(lane.request, {}, clock=lambda: NOW, readback_check=readback)
+    assert isinstance(result, Investigated)
+    assert result.reset.verified is False and result.reset.exit_code == 0
+    assert "readback" in result.reset.detail and "private details" not in result.reset.detail
+    assert result.reset.evidence == qa_fixture_db.evidence(lane.handle, lane.baseline, lane.baseline)
+    assert isinstance(result.exploration, qa_exploration.Exploration)
+    assert result.exploration.reset_confirmed is False
+    assert "reset unconfirmed" in qa_exploration.render(result.exploration, lane=1)
+
+
+def test_record_write_failure_keeps_reset_report(lane: SimpleNamespace) -> None:
+    (lane.work_dir / qa_exploration.RECORD).mkdir(parents=True)
+
+    def cleanup() -> None:
+        with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+            conn.execute("DELETE FROM tickets")
+            conn.commit()
+        raise RuntimeError
+
+    result = investigate(lane.request, {}, clock=lambda: NOW, cleanup=cleanup)
+    assert isinstance(result, Investigated)
+    assert result.exploration == qa_exploration.Refused("cannot write exploration record")
+    assert result.reset.verified is True
+    assert qa_fixture_db.aggregate(lane.handle, env=lane.env) == lane.baseline
+    assert result.cleanup_ran and result.cleanup_error == "RuntimeError"
 
 
 @pytest.mark.parametrize(
@@ -889,10 +1080,9 @@ def test_no_attempt_when_only_handover_time_remains_after_eligibility(lane: Simp
     ids=["one-attempt", "minutes", "handover-reserve"],
 )
 def test_action_and_time_budget(lane: SimpleNamespace, actions: int, slack: int, elapsed: int, stop: str) -> None:
-    detail = replace(TICKETS, id="qa-2", steps=("Select a ticket and read its detail panel.",))
     request = replace(
         lane.request,
-        scenarios=(TICKETS, detail),
+        scenarios=(TICKETS, DETAIL),
         exploration=replace(EXPLORE, actions=actions),
         lane_deadline=NOW + RESERVE + slack,
     )
