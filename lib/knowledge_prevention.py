@@ -145,6 +145,21 @@ class ProductJudgment:
             raise PreventionError("blocks_demonstration must be a bool")
 
 
+def _fixture_key(case: CheckCase) -> tuple[tuple[str, str], ...]:
+    return tuple(sorted(set(case.fixture)))
+
+
+def _validate_check_cases(old_case: CheckCase, revised_case: CheckCase, control_case: CheckCase) -> None:
+    if control_case.case_id in {old_case.case_id, revised_case.case_id}:
+        raise PreventionError("control_case must have a distinct case_id from old_case and revised_case")
+    if _fixture_key(control_case) in {_fixture_key(old_case), _fixture_key(revised_case)}:
+        raise PreventionError("control_case fixture must be distinct from old_case and revised_case")
+
+
+def _normalize_judgments(judgments: Iterable[ProductJudgment]) -> tuple[ProductJudgment, ...]:
+    return tuple(sorted(set(judgments), key=lambda j: (not j.blocks_demonstration, j.question, j.owner, j.options)))
+
+
 @dataclass(frozen=True)
 class FailureExample:
     summary: str
@@ -162,10 +177,7 @@ class FailureExample:
             not isinstance(m, PreventionMechanism) for m in self.proposed_mechanisms
         ):
             raise PreventionError("proposed_mechanisms must contain at least one PreventionMechanism")
-        if self.control_case.case_id in {self.old_case.case_id, self.revised_case.case_id}:
-            raise PreventionError("control_case must have a distinct case_id from old_case and revised_case")
-        if (self.control_case.summary, self.control_case.fixture) == (self.old_case.summary, self.old_case.fixture):
-            raise PreventionError("control_case must be distinct from old_case")
+        _validate_check_cases(self.old_case, self.revised_case, self.control_case)
         if all(not m.demonstrable for m in self.proposed_mechanisms) and self.product_judgment is None:
             raise PreventionError("product_judgment mechanism requires an explicit ProductJudgment")
 
@@ -222,6 +234,9 @@ class FalsifiableCheck:
     revised_case: CheckCase
     control_case: CheckCase
 
+    def __post_init__(self) -> None:
+        _validate_check_cases(self.old_case, self.revised_case, self.control_case)
+
 
 @dataclass(frozen=True)
 class CaseOutcome:
@@ -269,10 +284,19 @@ class PreventionCandidate:
     mechanism: PreventionMechanism
     check: FalsifiableCheck
     product_judgment: ProductJudgment | None = None
+    product_judgments: tuple[ProductJudgment, ...] = ()
     contrary_evidence: tuple[ContraryEvidence, ...] = ()
     status: PreventionStatus = PreventionStatus.PROPOSED
     demonstration: DemonstrationRecord | None = None
     reopened_by: tuple[SourceReference, ...] = ()
+
+    def __post_init__(self) -> None:
+        combined = list(self.product_judgments)
+        if self.product_judgment is not None:
+            combined.append(self.product_judgment)
+        ordered = _normalize_judgments(combined)
+        object.__setattr__(self, "product_judgments", ordered)
+        object.__setattr__(self, "product_judgment", ordered[0] if ordered else None)
 
 
 @dataclass(frozen=True)
@@ -340,23 +364,91 @@ def _ticket_key(item: CorrectionSighting) -> tuple[ProjectId | None, RepoKey | N
     return (scope.project_id, scope.repo_key, scope.ticket_id)
 
 
+def _examples_conflict(left: FailureExample, right: FailureExample) -> bool:
+    if left.affected_contract != right.affected_contract:
+        return True
+    if left.revised_case.expected != right.revised_case.expected:
+        return True
+    left_ctrl = _fixture_key(left.control_case)
+    right_ctrl = _fixture_key(right.control_case)
+    if left_ctrl == right_ctrl and left.control_case.expected != right.control_case.expected:
+        return True
+    left_old = _fixture_key(left.old_case)
+    right_old = _fixture_key(right.old_case)
+    if left_old == right_old and left.old_case.expected != right.old_case.expected:
+        return True
+    left_affected = {left_old, _fixture_key(left.revised_case)}
+    right_affected = {right_old, _fixture_key(right.revised_case)}
+    return left_ctrl in right_affected or right_ctrl in left_affected
+
+
+def _partition_consistent_subgroups(
+    group: list[CorrectionSighting],
+) -> list[tuple[bool, list[CorrectionSighting]]]:
+    """Split a group into conflict-free subgroups; boolean marks neutral stances touching no conflicted fixture."""
+    primary: dict[tuple[str, str], list[CorrectionSighting]] = {}
+    for item in group:
+        primary.setdefault((item.failure.affected_contract, item.failure.revised_case.expected), []).append(item)
+
+    subgroups: list[tuple[bool, list[CorrectionSighting]]] = []
+    for sub in primary.values():
+        control_expected: dict[tuple[tuple[str, str], ...], set[str]] = {}
+        old_expected: dict[tuple[tuple[str, str], ...], set[str]] = {}
+        affected_fixtures: set[tuple[tuple[str, str], ...]] = set()
+        for item in sub:
+            ctrl_fx = _fixture_key(item.failure.control_case)
+            old_fx = _fixture_key(item.failure.old_case)
+            rev_fx = _fixture_key(item.failure.revised_case)
+            control_expected.setdefault(ctrl_fx, set()).add(item.failure.control_case.expected)
+            old_expected.setdefault(old_fx, set()).add(item.failure.old_case.expected)
+            affected_fixtures.add(old_fx)
+            affected_fixtures.add(rev_fx)
+
+        conflicting_fixtures = sorted(
+            {fx for fx, exps in control_expected.items() if len(exps) > 1}
+            | {fx for fx, exps in old_expected.items() if len(exps) > 1}
+            | (set(control_expected) & affected_fixtures)
+        )
+        if not conflicting_fixtures:
+            subgroups.append((False, sub))
+            continue
+
+        by_stance: dict[tuple[tuple[str, str] | None, ...], list[CorrectionSighting]] = {}
+        for item in sub:
+            ctrl_fx = _fixture_key(item.failure.control_case)
+            old_fx = _fixture_key(item.failure.old_case)
+            rev_fx = _fixture_key(item.failure.revised_case)
+            stance: list[tuple[str, str] | None] = []
+            for fx in conflicting_fixtures:
+                if ctrl_fx == fx:
+                    stance.append(("control", item.failure.control_case.expected))
+                elif old_fx == fx:
+                    stance.append(("old", item.failure.old_case.expected))
+                elif rev_fx == fx:
+                    stance.append(("revised", item.failure.revised_case.expected))
+                else:
+                    stance.append(None)
+            by_stance.setdefault(tuple(stance), []).append(item)
+        for stance_key, items in by_stance.items():
+            subgroups.append((all(entry is None for entry in stance_key), items))
+    return subgroups
+
+
 def _select_mechanism(
     group: list[CorrectionSighting],
-) -> tuple[PreventionMechanism, ProductJudgment | None]:
-    judgments = [item.failure.product_judgment for item in group if item.failure.product_judgment is not None]
-    explicit_judgment: ProductJudgment | None = None
-    if judgments:
-        judgments.sort(key=lambda j: (not j.blocks_demonstration, j.question))
-        explicit_judgment = judgments[0]
-        if explicit_judgment.blocks_demonstration:
-            return PreventionMechanism.PRODUCT_JUDGMENT, explicit_judgment
+) -> tuple[PreventionMechanism, tuple[ProductJudgment, ...]]:
+    judgments = _normalize_judgments(
+        item.failure.product_judgment for item in group if item.failure.product_judgment is not None
+    )
+    if any(j.blocks_demonstration for j in judgments):
+        return PreventionMechanism.PRODUCT_JUDGMENT, judgments
 
     mechanisms = {m for item in group for m in item.failure.proposed_mechanisms}
     demonstrable = [m for m in mechanisms if m.demonstrable]
     if demonstrable:
         best = min(demonstrable, key=lambda m: m.preference_rank)
-        return best, explicit_judgment
-    return PreventionMechanism.PRODUCT_JUDGMENT, explicit_judgment
+        return best, judgments
+    return PreventionMechanism.PRODUCT_JUDGMENT, judgments
 
 
 def _build_candidate(
@@ -369,7 +461,7 @@ def _build_candidate(
         key=lambda item: (item.sighting.observation.source.recorded_at, item.sighting.observation.claim_id),
     )
     smallest = min((item.failure for item in ordered), key=lambda f: f.footprint)
-    mechanism, judgment = _select_mechanism(ordered)
+    mechanism, judgments = _select_mechanism(ordered)
     check = FalsifiableCheck(
         mechanism=mechanism,
         affected_contract=smallest.affected_contract,
@@ -397,7 +489,8 @@ def _build_candidate(
         evidence=lesson_proposal.evidence,
         mechanism=mechanism,
         check=check,
-        product_judgment=judgment,
+        product_judgment=judgments[0] if judgments else None,
+        product_judgments=judgments,
         contrary_evidence=contrary_sorted,
     )
 
@@ -416,10 +509,9 @@ def propose(
     contrary_by_lesson: dict[tuple[ProjectId, str], list[ContraryEvidence]] = {}
     positive_valid: list[CorrectionSighting] = []
 
-    seen_obs_ids: set[tuple[ProjectId, str]] = set()
-    seen_proof_ids: set[tuple[ProjectId, str]] = set()
-    seen_sources: set[tuple[ProjectId, str, str, str | None]] = set()
-    seen_urls: set[tuple[ProjectId, str]] = set()
+    seen_obs_ids: set[tuple[ProjectId, str, str]] = set()
+    seen_source_ticket: dict[tuple[ProjectId, str, str, str, str | None], tuple[RepoKey | None, str | None]] = {}
+    seen_url_ticket: dict[tuple[ProjectId, str, str], tuple[RepoKey | None, str | None]] = {}
     seen_tickets_by_lesson: set[tuple[ProjectId, RepoKey | None, str | None, str, str, bool]] = set()
 
     indexed = list(enumerate(ordered_input))
@@ -440,37 +532,34 @@ def propose(
         scope = item.sighting.observation.scope
         assert scope.project_id is not None
         pid = scope.project_id
-        obs_id = (pid, str(item.sighting.observation.claim_id))
-        proof = item.sighting.proof
-        assert proof is not None
-        proof_id = (pid, str(proof.claim_id))
+        lesson_key = item.sighting.lesson_key
+        obs_id = (pid, lesson_key, str(item.sighting.observation.claim_id))
         src_kind, src_ref, src_url = _source_identity(item)
-        src_id = (pid, src_kind, src_ref, src_url)
-        url_id = None if src_url is None else (pid, src_url)
+        src_id = (pid, lesson_key, src_kind, src_ref, src_url)
+        url_id = None if src_url is None else (pid, lesson_key, src_url)
+        ticket_ref = (scope.repo_key, scope.ticket_id)
         ticket_slot = (
             pid,
             scope.repo_key,
             scope.ticket_id,
-            item.sighting.lesson_key,
+            lesson_key,
             item.sighting.observation.statement,
             item.contrary,
         )
 
         if (
             obs_id in seen_obs_ids
-            or proof_id in seen_proof_ids
-            or src_id in seen_sources
-            or (url_id is not None and url_id in seen_urls)
+            or (src_id in seen_source_ticket and seen_source_ticket[src_id] != ticket_ref)
+            or (url_id is not None and url_id in seen_url_ticket and seen_url_ticket[url_id] != ticket_ref)
             or ticket_slot in seen_tickets_by_lesson
         ):
             excluded.append((item, ExclusionReason.REPLAY))
             continue
 
         seen_obs_ids.add(obs_id)
-        seen_proof_ids.add(proof_id)
-        seen_sources.add(src_id)
+        seen_source_ticket.setdefault(src_id, ticket_ref)
         if url_id is not None:
-            seen_urls.add(url_id)
+            seen_url_ticket.setdefault(url_id, ticket_ref)
         seen_tickets_by_lesson.add(ticket_slot)
 
         if item.contrary:
@@ -532,18 +621,15 @@ def propose(
     for lesson_proposal in promo.proposals:
         lesson_slot = (lesson_proposal.project_id, lesson_proposal.lesson_key)
         group = positive_by_key[(lesson_proposal.project_id, lesson_proposal.lesson_key, lesson_proposal.statement)]
-        subgroups: dict[tuple[str, str], list[CorrectionSighting]] = {}
-        for item in group:
-            subgroups.setdefault((item.failure.affected_contract, item.failure.revised_case.expected), []).append(item)
-
+        subgroups = _partition_consistent_subgroups(group)
         if len(subgroups) == 1:
             candidates.append(_build_candidate(lesson_proposal, group, contrary_by_lesson.get(lesson_slot, [])))
             continue
 
-        recurring_subs = {
-            key: sub for key, sub in subgroups.items() if len({_ticket_key(item) for item in sub}) >= MIN_TICKETS
-        }
-        if len(recurring_subs) != 1:
+        recurring_indices = [
+            idx for idx, (_, sub) in enumerate(subgroups) if len({_ticket_key(item) for item in sub}) >= MIN_TICKETS
+        ]
+        if len(recurring_indices) != 1:
             for item in group:
                 excluded.append((item, ExclusionReason.CONFLICTING))
                 contrary_by_lesson.setdefault(lesson_slot, []).append(
@@ -551,10 +637,16 @@ def propose(
                 )
             continue
 
-        [(winning_key, winning_group)] = recurring_subs.items()
-        for key, sub in subgroups.items():
-            if key != winning_key:
-                for item in sub:
+        winning_idx = recurring_indices[0]
+        base_winning = subgroups[winning_idx][1]
+        winning_group = list(base_winning)
+        for idx, (is_neutral, sub) in enumerate(subgroups):
+            if idx == winning_idx:
+                continue
+            for item in sub:
+                if is_neutral and all(not _examples_conflict(item.failure, w.failure) for w in base_winning):
+                    winning_group.append(item)
+                else:
                     excluded.append((item, ExclusionReason.CONFLICTING))
                     contrary_by_lesson.setdefault(lesson_slot, []).append(
                         _contrary_record(item, "conflicting-expected-behavior")
@@ -600,12 +692,11 @@ def mark_demonstrated(
         raise PreventionError(
             f"candidate {candidate.proposal_id!r} cannot be marked demonstrated from status {candidate.status.value!r}"
         )
-    if not candidate.mechanism.demonstrable or (
-        candidate.product_judgment is not None and candidate.product_judgment.blocks_demonstration
-    ):
+    if not candidate.mechanism.demonstrable or any(j.blocks_demonstration for j in candidate.product_judgments):
         raise PreventionError(
             f"candidate {candidate.proposal_id!r} requires explicit product judgment and cannot be marked demonstrated"
         )
+    _validate_check_cases(candidate.check.old_case, candidate.check.revised_case, candidate.check.control_case)
     if not candidate.contracts or any(contracts.get(name) != digest for name, digest in candidate.contracts):
         raise PreventionError(f"candidate {candidate.proposal_id!r} has a stale or missing contract")
     demo_contracts = dict(demonstration.contracts)
@@ -624,6 +715,12 @@ def mark_demonstrated(
         raise PreventionError("revised case must pass after the prevention")
     if not demonstration.control_case.passed:
         raise PreventionError("nearby unaffected control must pass")
+    if candidate.reopened_by:
+        latest_recurrence = max(ref.observed_at for ref in candidate.reopened_by)
+        if demonstration.demonstrated_at <= latest_recurrence:
+            raise PreventionError("reopened candidate requires fresh demonstration dated after the latest recurrence")
+    if candidate.demonstration is not None and demonstration.demonstrated_at <= candidate.demonstration.demonstrated_at:
+        raise PreventionError("new demonstration must be dated after the previous demonstration")
 
     return replace(candidate, status=PreventionStatus.DEMONSTRATED, demonstration=demonstration)
 
@@ -662,26 +759,23 @@ def reopen_on_recurrence(
     now: datetime | None = None,
 ) -> PreventionCandidate:
     """Reopen a demonstrated candidate on a later corroborated non-replay recurrence under the same contract."""
-    if candidate.status is not PreventionStatus.DEMONSTRATED or candidate.demonstration is None:
+    if (
+        candidate.status not in (PreventionStatus.DEMONSTRATED, PreventionStatus.REOPENED)
+        or candidate.demonstration is None
+    ):
         return candidate
     if any(contracts.get(name) != digest for name, digest in candidate.contracts):
         return candidate
     now = now or datetime.now(timezone.utc)
 
-    known_obs = {ref.observation_claim_id for ref in candidate.source_references} | {
-        ref.observation_claim_id for ref in candidate.reopened_by
-    }
-    known_proofs = {ref.proof_claim_id for ref in candidate.source_references} | {
-        ref.proof_claim_id for ref in candidate.reopened_by
-    }
-    known_locators = {ref.locator for ref in candidate.source_references} | {
-        ref.locator for ref in candidate.reopened_by
-    }
-    known_tickets = {(ref.repo_key, ref.ticket_id) for ref in candidate.source_references} | {
-        (ref.repo_key, ref.ticket_id) for ref in candidate.reopened_by
-    }
+    known_refs = (*candidate.source_references, *candidate.reopened_by)
+    known_obs = {ref.observation_claim_id for ref in known_refs}
+    known_proofs = {ref.proof_claim_id for ref in known_refs}
+    known_locators = {ref.locator for ref in known_refs}
+    known_tickets = {(ref.repo_key, ref.ticket_id) for ref in known_refs}
 
     recurrences: list[SourceReference] = []
+    new_judgments: list[ProductJudgment] = []
     ordered = sorted(
         sightings,
         key=lambda item: (item.sighting.observation.source.recorded_at, str(item.sighting.observation.claim_id)),
@@ -698,8 +792,7 @@ def reopen_on_recurrence(
             obs.scope.project_id != candidate.project_id
             or item.sighting.lesson_key != candidate.lesson_key
             or obs.statement != candidate.statement
-            or item.failure.affected_contract != candidate.affected_contract
-            or item.failure.revised_case.expected != candidate.smallest_failure.revised_case.expected
+            or _examples_conflict(item.failure, candidate.smallest_failure)
         ):
             continue
         if obs.source.recorded_at <= candidate.demonstration.demonstrated_at:
@@ -718,16 +811,35 @@ def reopen_on_recurrence(
         known_locators.add(ref.locator)
         known_tickets.add(ticket_slot)
         recurrences.append(ref)
+        if item.failure.product_judgment is not None:
+            new_judgments.append(item.failure.product_judgment)
 
     if not recurrences:
         return candidate
+    merged_judgments = _normalize_judgments((*candidate.product_judgments, *new_judgments))
+    mechanism = candidate.mechanism
+    check = candidate.check
+    if any(j.blocks_demonstration for j in merged_judgments):
+        mechanism = PreventionMechanism.PRODUCT_JUDGMENT
+        check = replace(check, mechanism=mechanism)
     return replace(
         candidate,
         status=PreventionStatus.REOPENED,
+        mechanism=mechanism,
+        check=check,
+        product_judgment=merged_judgments[0] if merged_judgments else None,
+        product_judgments=merged_judgments,
         ticket_ids=tuple(sorted({*candidate.ticket_ids, *(ref.ticket_id for ref in recurrences)})),
         source_references=(*candidate.source_references, *recurrences),
         reopened_by=(*candidate.reopened_by, *recurrences),
     )
+
+
+def _sanitize_excluded_for_project(item: CorrectionSighting, pid: ProjectId) -> CorrectionSighting:
+    proof = item.sighting.proof
+    if proof is not None and proof.scope.project_id != pid:
+        return replace(item, sighting=replace(item.sighting, proof=None))
+    return item
 
 
 def for_project(result: PreventionResult, requester_project_id: ProjectId) -> PreventionResult:
@@ -735,7 +847,11 @@ def for_project(result: PreventionResult, requester_project_id: ProjectId) -> Pr
     pid = project_id(requester_project_id)
     return PreventionResult(
         candidates=tuple(c for c in result.candidates if c.project_id == pid),
-        excluded=tuple((s, r) for s, r in result.excluded if s.sighting.observation.scope.project_id == pid),
+        excluded=tuple(
+            (_sanitize_excluded_for_project(s, pid), r)
+            for s, r in result.excluded
+            if s.sighting.observation.scope.project_id == pid
+        ),
         contrary_evidence=tuple(c for c in result.contrary_evidence if c.project_id == pid),
     )
 
@@ -760,6 +876,15 @@ def _case_record(case: CheckCase) -> dict[str, object]:
 
 def _outcome_record(outcome: CaseOutcome) -> dict[str, object]:
     return {"case_id": outcome.case_id, "passed": outcome.passed, "detail": outcome.detail}
+
+
+def _judgment_record(judgment: ProductJudgment) -> dict[str, object]:
+    return {
+        "question": judgment.question,
+        "options": list(judgment.options),
+        "owner": judgment.owner,
+        "blocks_demonstration": judgment.blocks_demonstration,
+    }
 
 
 def to_review_record(candidate: PreventionCandidate, *, requester_project_id: ProjectId) -> dict[str, object]:
@@ -795,12 +920,8 @@ def to_review_record(candidate: PreventionCandidate, *, requester_project_id: Pr
         ],
         "product_judgment": None
         if candidate.product_judgment is None
-        else {
-            "question": candidate.product_judgment.question,
-            "options": list(candidate.product_judgment.options),
-            "owner": candidate.product_judgment.owner,
-            "blocks_demonstration": candidate.product_judgment.blocks_demonstration,
-        },
+        else _judgment_record(candidate.product_judgment),
+        "product_judgments": [_judgment_record(j) for j in candidate.product_judgments],
         "contrary_evidence": [
             {
                 "ticket_id": c.reference.ticket_id,
@@ -864,11 +985,9 @@ def render_candidate(candidate: PreventionCandidate, *, requester_project_id: Pr
         lines.append(
             "reopened_by: " + ", ".join(f"ticket #{ref.ticket_id} ({ref.locator})" for ref in candidate.reopened_by)
         )
-    if candidate.product_judgment is not None:
-        lines.append(
-            f"product_judgment ({candidate.product_judgment.owner}): {candidate.product_judgment.question}"
-        )
-        for option in candidate.product_judgment.options:
+    for judgment in candidate.product_judgments:
+        lines.append(f"product_judgment ({judgment.owner}): {judgment.question}")
+        for option in judgment.options:
             lines.append(f"  - option: {option}")
     if candidate.contrary_evidence:
         lines.append("contrary_evidence:")

@@ -13,6 +13,7 @@ from lib.knowledge_prevention import (
     DemonstrationRecord,
     ExclusionReason,
     FailureExample,
+    FalsifiableCheck,
     PreventionError,
     PreventionMechanism,
     PreventionStatus,
@@ -691,3 +692,321 @@ def test_boundary_validation_rejects_invalid_checks_and_demonstrations(registry:
     )
     with pytest.raises(PreventionError, match="invalidated"):
         mark_demonstrated(invalidated, valid_demo, contracts=CONTRACTS)
+
+
+def test_for_project_strips_foreign_proof_from_excluded_items(registry: ProjectIdentityRegistry) -> None:
+    alpha_item = make_sighting(registry, "1", repo="acme/factory")
+    beta_handoff = AcceptedHandoff(
+        "200",
+        "reviewer",
+        "https://github.com/other/service/pull/2#issuecomment-200",
+        T0 + timedelta(days=2),
+        "a" * 40,
+    )
+    beta_proof = claims_from_handoff(registry, "other/service", "2", beta_handoff, [Note("proof", "beta-only proof")])[
+        0
+    ]
+    cross_project_item = replace(alpha_item, sighting=replace(alpha_item.sighting, proof=beta_proof))
+
+    raw = propose([cross_project_item], contracts=CONTRACTS, now=T0 + timedelta(days=10))
+    alpha_view = for_project(raw, project_id("proj-alpha"))
+    beta_view = for_project(raw, project_id("proj-beta"))
+
+    assert alpha_view.candidates == ()
+    assert len(alpha_view.excluded) == 1
+    sanitized_item, reason = alpha_view.excluded[0]
+    assert reason is ExclusionReason.UNPROVEN
+    assert sanitized_item.sighting.proof is None
+    assert "beta-only proof" not in repr(alpha_view)
+    assert beta_view.excluded == ()
+
+    same_project_other_ticket = make_sighting(registry, "2", repo="acme/factory")
+    same_project_mismatch = replace(
+        alpha_item,
+        sighting=replace(alpha_item.sighting, proof=same_project_other_ticket.sighting.proof),
+    )
+    same_view = for_project(
+        propose([same_project_mismatch], contracts=CONTRACTS, now=T0 + timedelta(days=10)),
+        project_id("proj-alpha"),
+    )
+    assert same_view.excluded[0][1] is ExclusionReason.UNPROVEN
+    assert same_view.excluded[0][0].sighting.proof is not None
+
+
+def test_shared_handoff_comment_retains_distinct_lessons_while_deduplicating_replays(
+    registry: ProjectIdentityRegistry,
+) -> None:
+    missing_qa_items: list[CorrectionSighting] = []
+    failed_qa_items: list[CorrectionSighting] = []
+    for ticket, day in (("1", 1), ("2", 2)):
+        handoff = AcceptedHandoff(
+            f"{ticket}00",
+            "reviewer",
+            f"https://github.com/acme/factory/pull/{ticket}#issuecomment-{ticket}00",
+            T0 + timedelta(days=day),
+            "a" * 40,
+        )
+        claims = claims_from_handoff(
+            registry,
+            "acme/factory",
+            ticket,
+            handoff,
+            [
+                Note("observation", "Missing QA report bypassed review gate"),
+                Note("proof", "pytest tests/test_review_gate.py -k missing_qa passed"),
+                Note("observation", "Failed QA report bypassed review gate"),
+                Note("proof", "pytest tests/test_review_gate.py -k failed_qa passed"),
+            ],
+        )
+        missing_qa_items.append(
+            CorrectionSighting(Sighting("review.missing-qa", claims[0], claims[1], GATE_DEPENDS), make_failure())
+        )
+        failed_qa_items.append(
+            CorrectionSighting(Sighting("review.failed-qa", claims[2], claims[3], GATE_DEPENDS), make_failure())
+        )
+
+    combined = propose(missing_qa_items + failed_qa_items, contracts=CONTRACTS, now=T0 + timedelta(days=10))
+    assert combined.excluded == ()
+    assert {c.lesson_key for c in combined.candidates} == {"review.missing-qa", "review.failed-qa"}
+
+    replayed = propose(
+        missing_qa_items
+        + [
+            make_sighting(
+                registry,
+                "3",
+                lesson_key="review.missing-qa",
+                statement="Missing QA report bypassed review gate",
+                comment_id="100",
+                url=missing_qa_items[0].sighting.observation.source.url,
+            )
+        ],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=10),
+    )
+    assert len(replayed.candidates) == 1
+    assert [(s.sighting.observation.scope.ticket_id, r) for s, r in replayed.excluded] == [("3", ExclusionReason.REPLAY)]
+
+
+def test_distinct_product_judgments_preserved_across_candidate_review_and_render(
+    registry: ProjectIdentityRegistry,
+) -> None:
+    q1 = ProductJudgment("Allow docs exemptions?", ("Require QA always", "Allow docs exemptions"))
+    q2 = ProductJudgment("Who signs off?", ("Maintainer", "QA owner"))
+    one = make_sighting(registry, "1", failure=make_failure(product_judgment=q1))
+    two = make_sighting(registry, "2", failure=make_failure(product_judgment=q2))
+
+    result = propose([one, two], contracts=CONTRACTS, now=T0 + timedelta(days=10))
+    [candidate] = result.candidates
+    assert candidate.mechanism is PreventionMechanism.PRODUCT_JUDGMENT
+    assert candidate.product_judgments == (q1, q2)
+    assert candidate.product_judgment == q1
+
+    reordered = propose([two, one], contracts=CONTRACTS, now=T0 + timedelta(days=10))
+    assert reordered.candidates[0].product_judgments == (q1, q2)
+
+    record = to_review_record(candidate, requester_project_id=project_id("proj-alpha"))
+    assert [j["question"] for j in record["product_judgments"]] == ["Allow docs exemptions?", "Who signs off?"]
+    rendered = render_candidate(candidate, requester_project_id=project_id("proj-alpha"))
+    assert "Allow docs exemptions?" in rendered
+    assert "Who signs off?" in rendered
+
+    nb1 = ProductJudgment("Should warning text link runbook?", ("Yes", "No"), blocks_demonstration=False)
+    nb2 = ProductJudgment("Should metrics tag lane name?", ("Yes", "No"), blocks_demonstration=False)
+    [non_blocking] = propose(
+        [
+            make_sighting(registry, "3", failure=make_failure(product_judgment=nb1)),
+            make_sighting(registry, "4", failure=make_failure(product_judgment=nb2)),
+        ],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=10),
+    ).candidates
+    assert non_blocking.mechanism is PreventionMechanism.RUNTIME_TEST
+    assert {j.question for j in non_blocking.product_judgments} == {nb1.question, nb2.question}
+
+    demo_nb = run_demonstration(
+        non_blocking,
+        run_old=lambda _: (False, "old failed"),
+        run_revised=lambda _: (True, "revised passed"),
+        run_control=lambda _: (True, "control passed"),
+        contracts=CONTRACTS,
+        observed_at=T0 + timedelta(days=12),
+    )
+    reopened_with_blocker = reopen_on_recurrence(
+        demo_nb,
+        [make_sighting(registry, "20", day_offset=20, failure=make_failure(product_judgment=q2))],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=25),
+    )
+    assert reopened_with_blocker.mechanism is PreventionMechanism.PRODUCT_JUDGMENT
+    assert {j.question for j in reopened_with_blocker.product_judgments} == {nb1.question, nb2.question, q2.question}
+    with pytest.raises(PreventionError, match="product judgment"):
+        run_demonstration(
+            reopened_with_blocker,
+            run_old=lambda _: (False, "old failed"),
+            run_revised=lambda _: (True, "revised passed"),
+            run_control=lambda _: (True, "control passed"),
+            contracts=CONTRACTS,
+            observed_at=T0 + timedelta(days=26),
+        )
+
+
+def test_conflicting_control_and_old_expectations_blocked_in_grouping_and_reopening(
+    registry: ProjectIdentityRegistry,
+) -> None:
+    base_failure = make_failure()
+    conflicting_control = replace(
+        base_failure,
+        control_case=replace(base_failure.control_case, expected="block review-only approval"),
+    )
+
+    pair_conflict = propose(
+        [make_sighting(registry, "1", failure=base_failure), make_sighting(registry, "2", failure=conflicting_control)],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=10),
+    )
+    assert pair_conflict.candidates == ()
+    assert [r for _, r in pair_conflict.excluded] == [ExclusionReason.CONFLICTING, ExclusionReason.CONFLICTING]
+    assert {c.reference.ticket_id for c in pair_conflict.contrary_evidence} == {"1", "2"}
+
+    two_vs_one = propose(
+        [
+            make_sighting(registry, "1", failure=base_failure),
+            make_sighting(registry, "2", failure=base_failure),
+            make_sighting(registry, "3", failure=conflicting_control),
+        ],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=10),
+    )
+    [winner] = two_vs_one.candidates
+    assert winner.ticket_ids == ("1", "2")
+    assert [c.reference.ticket_id for c in winner.contrary_evidence] == ["3"]
+    assert [(s.sighting.observation.scope.ticket_id, r) for s, r in two_vs_one.excluded] == [
+        ("3", ExclusionReason.CONFLICTING)
+    ]
+
+    demonstrated = run_demonstration(
+        winner,
+        run_old=lambda _: (False, "old failed"),
+        run_revised=lambda _: (True, "revised passed"),
+        run_control=lambda _: (True, "control passed"),
+        contracts=CONTRACTS,
+        observed_at=T0 + timedelta(days=12),
+    )
+    not_reopened = reopen_on_recurrence(
+        demonstrated,
+        [make_sighting(registry, "20", day_offset=20, failure=conflicting_control)],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=25),
+    )
+    assert not_reopened.status is PreventionStatus.DEMONSTRATED
+    assert not_reopened.reopened_by == ()
+
+    conflicting_old = replace(
+        base_failure,
+        old_case=replace(base_failure.old_case, expected="allow missing QA report"),
+    )
+    old_conflict = propose(
+        [make_sighting(registry, "1", failure=base_failure), make_sighting(registry, "2", failure=conflicting_old)],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=10),
+    )
+    assert old_conflict.candidates == ()
+    assert {c.reference.ticket_id for c in old_conflict.contrary_evidence} == {"1", "2"}
+
+    other_control = replace(
+        base_failure,
+        control_case=CheckCase(
+            case_id="control-docs-only",
+            summary="docs-only PR without QA stays allowed",
+            fixture=(("qa_required", "false"), ("docs_only", "true")),
+            expected="allow docs-only approval",
+        ),
+    )
+    distinct_controls = propose(
+        [make_sighting(registry, "1", failure=base_failure), make_sighting(registry, "2", failure=other_control)],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=10),
+    )
+    assert len(distinct_controls.candidates) == 1
+    assert distinct_controls.contrary_evidence == ()
+
+
+def test_relabeled_affected_fixture_rejected_as_control() -> None:
+    base = make_failure()
+    with pytest.raises(PreventionError, match="distinct from old_case"):
+        replace(base, control_case=replace(base.revised_case, case_id="control", summary="control"))
+
+    with pytest.raises(PreventionError, match="distinct from old_case"):
+        replace(base, control_case=replace(base.old_case, case_id="control", summary="control", expected="allow"))
+
+    with pytest.raises(PreventionError, match="distinct from old_case"):
+        FalsifiableCheck(
+            mechanism=PreventionMechanism.RUNTIME_TEST,
+            affected_contract=GATE_CONTRACT,
+            old_case=base.old_case,
+            revised_case=base.revised_case,
+            control_case=replace(base.revised_case, case_id="control", summary="control"),
+        )
+
+
+def test_reopened_candidate_requires_fresh_demonstration_after_latest_recurrence(
+    registry: ProjectIdentityRegistry,
+) -> None:
+    [candidate] = propose(
+        [make_sighting(registry, "1"), make_sighting(registry, "2")],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=10),
+    ).candidates
+    original = run_demonstration(
+        candidate,
+        run_old=lambda _: (False, "old failed"),
+        run_revised=lambda _: (True, "revised passed"),
+        run_control=lambda _: (True, "control passed"),
+        contracts=CONTRACTS,
+        observed_at=T0 + timedelta(days=12),
+    )
+    assert original.demonstration is not None
+
+    ticket_20 = make_sighting(registry, "20", day_offset=20)
+    reopened = reopen_on_recurrence(original, [ticket_20], contracts=CONTRACTS, now=T0 + timedelta(days=25))
+    assert reopened.status is PreventionStatus.REOPENED
+
+    with pytest.raises(PreventionError, match="latest recurrence"):
+        mark_demonstrated(reopened, original.demonstration, contracts=CONTRACTS)
+
+    with pytest.raises(PreventionError, match="latest recurrence"):
+        run_demonstration(
+            reopened,
+            run_old=lambda _: (False, "old failed"),
+            run_revised=lambda _: (True, "revised passed"),
+            run_control=lambda _: (True, "control passed"),
+            contracts=CONTRACTS,
+            observed_at=T0 + timedelta(days=20),
+        )
+
+    ticket_25 = make_sighting(registry, "25", day_offset=25)
+    reopened_again = reopen_on_recurrence(reopened, [ticket_25], contracts=CONTRACTS, now=T0 + timedelta(days=26))
+    assert [ref.ticket_id for ref in reopened_again.reopened_by] == ["20", "25"]
+
+    with pytest.raises(PreventionError, match="latest recurrence"):
+        run_demonstration(
+            reopened_again,
+            run_old=lambda _: (False, "old failed"),
+            run_revised=lambda _: (True, "revised passed"),
+            run_control=lambda _: (True, "control passed"),
+            contracts=CONTRACTS,
+            observed_at=T0 + timedelta(days=22),
+        )
+
+    fresh = run_demonstration(
+        reopened_again,
+        run_old=lambda _: (False, "old failed"),
+        run_revised=lambda _: (True, "fresh fix passed"),
+        run_control=lambda _: (True, "control passed"),
+        contracts=CONTRACTS,
+        observed_at=T0 + timedelta(days=26),
+    )
+    assert fresh.status is PreventionStatus.DEMONSTRATED
+    assert fresh.demonstration is not None
+    assert fresh.demonstration.demonstrated_at == T0 + timedelta(days=26)
