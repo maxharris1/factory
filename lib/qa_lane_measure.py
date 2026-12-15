@@ -444,6 +444,33 @@ def _probe_artifacts(binding: LaneBinding, target: LaneTarget) -> tuple[str, str
     return MEASURED, f"wrote and read back {size} bytes", raw
 
 
+def _origin(url: object) -> tuple[str, str | None, int] | None:
+    if type(url) is not str:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return parts.scheme, parts.hostname, parts.port or 80
+    except ValueError:
+        return None
+
+
+def _lane_document_problem(base_url: str, page: Any, main: Any) -> str | None:
+    if main is None:
+        return "browser navigate returned no main document"
+    lane = _origin(base_url)
+    urls = [main.url, page.url]
+    request = main.request
+    while request is not None:
+        urls.append(request.url)
+        request = request.redirected_from
+    if any(_origin(url) != lane for url in urls):
+        return "browser navigate left the lane origin"
+    status = main.status
+    if type(status) is not int or not 200 <= status < 300:
+        return "browser main document was not 2xx"
+    return None
+
+
 def _probe_browser(target: LaneTarget, probes: LaneProbes) -> tuple[str, str, dict[str, object] | None]:
     if not target.browser:
         return INAPPLICABLE, "browser not requested", None
@@ -455,7 +482,8 @@ def _probe_browser(target: LaneTarget, probes: LaneProbes) -> tuple[str, str, di
     try:
         with probes.open_page() as page:
             with qa_browser_evidence.capture_action(page, "navigate", expected=_BROWSER_EXPECTED) as raw:
-                page.goto(target.base_url)
+                main = page.goto(target.base_url)
+            document_problem = _lane_document_problem(target.base_url, page, main)
     except Exception as exc:
         if raw is None and isinstance(exc, ImportError):
             return UNAVAILABLE, f"no browser driver ({type(exc).__name__})", None
@@ -466,12 +494,9 @@ def _probe_browser(target: LaneTarget, probes: LaneProbes) -> tuple[str, str, di
     missing = [signal for signal in _REQUIRED_BROWSER_SIGNALS if instrumentation[signal] != MEASURED]
     if missing:
         return UNAVAILABLE, f"browser {', '.join(missing)} listener unavailable", report
-    observed = report["observed"]
-    navigations = [event for event in observed if event["kind"] == "navigation"]
-    candidates = navigations or [event for event in observed if event["kind"] == "response"]
-    if not any(200 <= event.get("status", 0) < 300 for event in candidates):
-        return UNAVAILABLE, "browser navigate observed no 2xx response", report
-    kinds = [event["kind"] for event in observed]
+    if document_problem is not None:
+        return UNAVAILABLE, document_problem, report
+    kinds = [event["kind"] for event in report["observed"]]
     responses = kinds.count("navigation") + kinds.count("response")
     return MEASURED, f"navigate ok ({responses} responses, {kinds.count('console')} console)", report
 

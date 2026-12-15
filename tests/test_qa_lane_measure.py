@@ -747,20 +747,36 @@ class _Page:
         *,
         unsupported: tuple[str, ...] = (),
         goto_error: Exception | None = None,
+        main: Callable[[str], Any] | None = None,
     ) -> None:
         self.context = _Context(unsupported)
         self.viewport_size = {"width": 1280, "height": 720}
         self.events = events
         self.goto_error = goto_error
+        self.main = main
         self.visited: list[str] = []
+        self.url = "about:blank"
 
-    def goto(self, url: str) -> None:
+    def goto(self, url: str) -> Any:
         self.visited.append(url)
         for signal, payload in self.events:
             for callback in list(self.context.listeners[signal]):
                 callback(payload)
         if self.goto_error is not None:
             raise self.goto_error
+        if self.main is not None:
+            response = self.main(url)
+        else:
+            statuses = [p.status for s, p in self.events if s == "response" and p.request.is_navigation_request()]
+            response = _main_document(statuses[0], url) if statuses else None
+        if response is not None:
+            self.url = response.url
+        return response
+
+
+def _main_document(status: int, url: str, *, redirected_from: str | None = None) -> Any:
+    previous = None if redirected_from is None else SimpleNamespace(url=redirected_from, redirected_from=None)
+    return SimpleNamespace(status=status, url=url, request=SimpleNamespace(url=url, redirected_from=previous))
 
 
 def _response(status: int, *, navigation: bool = True, resource_type: str = "document") -> tuple[str, Any]:
@@ -831,7 +847,6 @@ def test_measure_browser_end_to_end_with_network_and_console(
     ("events", "reason"),
     [
         ([_response(200)], "navigate ok (1 responses, 0 console)"),
-        ([_response(204, navigation=False, resource_type="fetch")], "navigate ok (1 responses, 0 console)"),
         ([_response(200), _console(), _console("error"), _page_error()], "navigate ok (1 responses, 2 console)"),
     ],
 )
@@ -872,11 +887,15 @@ def test_measure_browser_partial_instrumentation_surfaces_missing_optional(
 @pytest.mark.parametrize(
     ("page", "reason"),
     [
-        (_Page([]), "browser navigate observed no 2xx response"),
-        (_Page([_response(500), _console()]), "browser navigate observed no 2xx response"),
+        (_Page([]), "browser navigate returned no main document"),
+        (
+            _Page([_response(204, navigation=False, resource_type="fetch")]),
+            "browser navigate returned no main document",
+        ),
+        (_Page([_response(500), _console()]), "browser main document was not 2xx"),
         (
             _Page([_response(500), _response(200, navigation=False, resource_type="image")]),
-            "browser navigate observed no 2xx response",
+            "browser main document was not 2xx",
         ),
         (_Page([_response(200)], goto_error=TimeoutError(SECRET)), "browser probe failed (TimeoutError)"),
     ],
@@ -891,6 +910,55 @@ def test_measure_browser_unavailable_keeps_sanitized_report(
     assert (measurement.measured[1].status, measurement.measured[1].reason) == (caps.UNAVAILABLE, reason)
     assert measurement.observations is not None and len(measurement.observations.browser) == 1
     assert measurement.manifest is not None and not measurement.manifest.parity
+
+
+OFF_LANE = "https://example.invalid/sign-in"
+
+
+@pytest.mark.parametrize(
+    ("events", "main", "reason"),
+    [
+        (
+            [_response(503), _response(200)],
+            lambda url: _main_document(503, url),
+            "browser main document was not 2xx",
+        ),
+        (
+            [_response(302), _response(200)],
+            lambda url: _main_document(200, OFF_LANE, redirected_from=url),
+            "browser navigate left the lane origin",
+        ),
+        (
+            [_response(302), _response(200)],
+            lambda url: _main_document(200, url, redirected_from=OFF_LANE),
+            "browser navigate left the lane origin",
+        ),
+        (
+            [_response(200)],
+            lambda url: _main_document(200, url.replace("127.0.0.1", "localhost")),
+            "browser navigate left the lane origin",
+        ),
+    ],
+)
+def test_measure_browser_proof_comes_from_the_lane_main_document(
+    tmp_path: Path,
+    env: dict[str, str],
+    server: str,
+    events: list[tuple[str, Any]],
+    main: Callable[[str], Any],
+    reason: str,
+) -> None:
+    page = _Page(events, main=main)
+    measurement = measure(
+        _binding(tmp_path), _browser_target(tmp_path, env, server), _qa_config(), probes=_probes(open_page=_opener(page))
+    )
+
+    assert (measurement.measured[1].status, measurement.measured[1].reason) == (caps.UNAVAILABLE, reason)
+    assert measurement.manifest is not None and not measurement.manifest.parity
+    assert measurement.observations is not None
+    (report,) = measurement.observations.browser
+    assert [event["kind"] for event in report["observed"]] == ["navigation"] * len(events)
+    assert "example.invalid" not in json.dumps([measurement.receipt(), report])
 
 
 @pytest.mark.parametrize(
