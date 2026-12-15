@@ -5,7 +5,7 @@ import pytest
 from lib import initiative_acceptance, post_ship
 from lib.evidence.receipt import EvidenceReceipt, Verification
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
-from lib.verified_delivery import AcceptanceSpec, ReleaseObservation, evaluate
+from lib.verified_delivery import AcceptanceSpec, HumanIntervention, ReleaseObservation, evaluate
 
 PROJECT = "acme/shop"
 HEAD = "a" * 40
@@ -424,3 +424,175 @@ def test_ac2_future_events_do_not_rewrite_a_prior_snapshot(frozen_rows):
         evaluate([clean_row, future_row], acceptance=order_specs, post_ship_records=[boundary_escape], cutoff=CUTOFF)
         == escaped_prior
     )
+
+
+def test_ac3_reconciles_all_assigned_work_per_verified_result(frozen_rows):
+    rows = [
+        {**row, "tokens": 10 * row["cost_usd"], "wall_seconds": 20, "active_seconds": 5, "events_observed": True}
+        for row in frozen_rows
+    ]
+    rows.append(attempt("outside", "merged", 99, assigned_route=None, tokens=100, wall_seconds=99))
+    specs = {
+        (PROJECT, "initiative:checkout"): acceptance("checkout", "cart", "billing"),
+        (PROJECT, "initiative:unproven"): acceptance("unproven", "unproven"),
+    }
+    events = [
+        dict(repo=PROJECT, ticket=ticket, actor="human", kind="decision", subject="review", at=CUTOFF, minutes=minutes)
+        for ticket, minutes in (("cart", 1.5), ("billing", 2), ("aborted", 4), ("open", 0))
+    ]
+    events += [
+        events[0],
+        dict(events[0], actor="bot", kind="wake", subject="escalated:review", minutes=None),
+        dict(events[0], actor="bot", kind="answer", subject="automated", minutes=None),
+    ]
+    report = evaluate(rows, acceptance=specs, cutoff=CUTOFF, events=events)
+    assert report.counts.verified == 2
+    assert report.reconciliation.reconciled
+    assert report.reconciliation.route.reconciled
+    assert report == evaluate(reversed(rows), acceptance=specs, cutoff=CUTOFF, events=reversed(events))
+    checkout = next(u for u in report.units if u.allocation_key == "initiative:checkout")
+    assert (checkout.human_interventions, checkout.escalations, checkout.human_minutes) == (2, 1, 3.5)
+    assert (checkout.elapsed_seconds, checkout.active_seconds, checkout.tokens, checkout.cost_usd) == (60, 15, 60, 6)
+    metrics = report.metrics
+    for metric, total in (
+        (metrics.human_interventions, 4),
+        (metrics.escalations, 1),
+        (metrics.human_minutes, 7.5),
+        (metrics.elapsed_seconds, 140),
+        (metrics.active_seconds, 35),
+        (metrics.tokens, 280),
+        (metrics.cost_usd, 28),
+    ):
+        assert (metric.observed, metric.expected, metric.missing, metric.coverage) == (5, 5, 0, 1)
+        assert metric.known_total == metric.total == total
+        assert metric.per_verified == total / 2
+        assert metric.status == "measured"
+
+
+def test_ac3_separates_escalations_from_measured_minutes_at_cutoff():
+    rows = [attempt("order-flow", "merged", 1, events_observed=True)]
+    specs = {(PROJECT, "initiative:order-flow"): acceptance("order-flow", "order-flow")}
+    event = HumanIntervention(PROJECT, "order-flow", "decision", "human", "review", CUTOFF, is_escalation=True)
+
+    def snapshot(*events):
+        return evaluate(rows, cutoff=CUTOFF, acceptance=specs, events=events)
+
+    report = snapshot(event)
+    assert snapshot(event, replace(event, at=CUTOFF + 1, minutes=10)) == report
+    assert report.metrics.escalations.per_verified == report.metrics.human_interventions.per_verified == 1
+    minutes = report.metrics.human_minutes
+    assert (minutes.observed, minutes.missing, minutes.coverage) == (0, 1, 0)
+    assert minutes.known_total is minutes.total is minutes.per_verified is None
+    assert minutes.status == "unavailable"
+    assert snapshot().metrics.human_minutes.per_verified == 0
+    assert snapshot(replace(event, minutes=0)).metrics.human_minutes.per_verified == 0
+    unmatched = snapshot(replace(event, project="elsewhere/shop"))
+    assert unmatched.reconciliation.route.events_unmatched == 1
+    assert not unmatched.reconciliation.reconciled
+    with pytest.raises(ValueError, match="minutes"):
+        snapshot(replace(event, minutes=-1))
+
+
+def test_ac3_partial_observations_keep_known_usage_without_imputing_totals():
+    rows = [
+        attempt("order-flow", "merged", 1, tokens=5, active_seconds=2, wall_seconds=10, events_observed=True),
+        attempt("retry", "failed", 2, tokens=10, active_seconds=4, events_observed=True),
+        attempt("retry", "merged", None, attempt=2),
+    ]
+    specs = {(PROJECT, "initiative:order-flow"): acceptance("order-flow", "order-flow")}
+    report = evaluate(rows, cutoff=CUTOFF, acceptance=specs)
+    assert report.counts.verified == 1
+    assert report.reconciliation.reconciled
+    metrics = report.metrics
+    for metric, known in (
+        (metrics.human_interventions, 0),
+        (metrics.escalations, 0),
+        (metrics.human_minutes, 0),
+        (metrics.elapsed_seconds, 10),
+        (metrics.active_seconds, 6),
+        (metrics.tokens, 15),
+        (metrics.cost_usd, 3),
+    ):
+        assert (metric.observed, metric.expected, metric.missing, metric.coverage) == (1, 2, 1, 0.5)
+        assert metric.known_total == known
+        assert metric.total is metric.per_verified is None
+        assert metric.status == "unavailable"
+    assert report.known_cost_usd == 3
+    assert report.total_cost_usd is None
+
+
+def test_ac3_missing_observations_and_zero_denominators_are_unavailable():
+    empty = evaluate([], cutoff=CUTOFF)
+    unknown = evaluate([attempt("open", "running", None)], cutoff=CUTOFF)
+    for report in (empty, unknown):
+        for metric in vars(report.metrics).values():
+            assert metric.known_total is metric.total is metric.per_verified is None
+            assert metric.coverage == (0 if report.counts.assigned else None)
+            assert metric.status == "unavailable"
+        assert report.known_cost_usd is report.total_cost_usd is None
+
+    row = attempt("aborted", "abandoned", 3, tokens=10, wall_seconds=8, active_seconds=4, events_observed=True)
+    failed = evaluate([row], cutoff=CUTOFF)
+    assert failed.counts.verified == 0
+    assert failed.total_cost_usd == 3
+    for metric in vars(failed.metrics).values():
+        assert metric.coverage == 1
+        assert metric.per_verified is None
+        assert metric.status == "unavailable"
+
+
+def test_ac3_replayed_interventions_and_incomplete_minutes():
+    row = attempt("flow", "merged", 0)
+    specs = {(PROJECT, "initiative:flow"): acceptance("flow", "flow")}
+    first = HumanIntervention(PROJECT, "flow", "decision", "human", "review", MERGE, minutes=2, event_id="first")
+    second = replace(first, at=CUTOFF, minutes=3, event_id="second")
+
+    def snapshot(*events):
+        return evaluate([row], cutoff=CUTOFF, acceptance=specs, events=events, events_observed=True)
+
+    report = snapshot(first, first, second)
+    assert report.reconciliation.reconciled
+    assert report.metrics.human_interventions.per_verified == 2
+    assert report.metrics.human_minutes.per_verified == 5
+    assert report.metrics.cost_usd.per_verified == 0
+    partial = snapshot(first, replace(second, minutes=None))
+    assert partial.reconciliation.reconciled
+    assert partial.metrics.human_interventions.per_verified == 2
+    assert partial.metrics.human_minutes.known_total == 2
+    assert partial.metrics.human_minutes.per_verified is None
+    with pytest.raises(ValueError, match="conflicting"):
+        snapshot(first, replace(first, minutes=3))
+
+
+def test_ac3_elapsed_uses_wall_span_and_censors_unfinished_usage():
+    row = attempt("flow", "merged", 1, started_at=MERGE - 60, finished_at=MERGE, active_seconds=10, tokens=30)
+    specs = {(PROJECT, "initiative:flow"): acceptance("flow", "flow")}
+    report = evaluate([row], cutoff=CUTOFF, acceptance=specs)
+    assert report.metrics.elapsed_seconds.per_verified == 60
+    assert report.metrics.active_seconds.per_verified == 10
+    crossing = attempt(
+        "running", "merged", 9, started_at=CUTOFF - 1, finished_at=CUTOFF + 1, tokens=500, active_seconds=2
+    )
+    censored = evaluate([row, crossing], cutoff=CUTOFF, acceptance=specs)
+    assert censored.reconciliation.reconciled
+    assert censored.counts.pending == 1
+    for metric, known in (
+        (censored.metrics.elapsed_seconds, 60),
+        (censored.metrics.active_seconds, 10),
+        (censored.metrics.cost_usd, 1),
+        (censored.metrics.tokens, 30),
+    ):
+        assert metric.known_total == known
+        assert metric.coverage == 0.5
+        assert metric.per_verified is None
+
+
+def test_ac3_zero_usage_on_one_attempt_does_not_price_a_missing_retry():
+    first = attempt("retry", "failed", 0, tokens=0, active_seconds=0)
+    retry = attempt("retry", "merged", None, attempt=2)
+    report = evaluate([first, retry], cutoff=CUTOFF)
+    assert report.reconciliation.reconciled
+    for metric in (report.metrics.tokens, report.metrics.active_seconds, report.metrics.cost_usd):
+        assert metric.known_total == 0
+        assert metric.total is metric.per_verified is None
+        assert metric.missing == 1
