@@ -71,6 +71,9 @@ OPEN = ("launching", "running")
 REPLAY_FINISHED = -1
 GAPS = ("gap", "timed-out")
 FINAL_INTAKE = ("timeout-final-intake", "ended-final-intake")
+# Dispatch stores qa.timeout_minutes * 60 on the job, and factory.md bounds that setting to 5..120.
+# A stored value outside this set falls back to the current setting.
+_ASSIGNED_TIMEOUTS = range(5 * 60, 120 * 60 + 1, 60)
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
 LANE_STATUSES = ("PASS", "ISSUES", "BLOCKED")
@@ -1484,7 +1487,7 @@ class QaWorker:
         low: dict[str, bool] = {}
         with self.queue.connect() as connection:
             jobs = [
-                job_from_row(
+                _qa_job(
                     connection.execute("SELECT * FROM jobs WHERE id = ?", (candidate.id,)).fetchone(),
                     connection,
                 )
@@ -2401,6 +2404,15 @@ class QaWorker:
         factory = self.factory(job.request.repo)
         if factory.qa is None:
             raise ValueError("factory.md has no qa block")
+        qa = factory.qa
+        stored = job.request.timeout_seconds
+        if stored in _ASSIGNED_TIMEOUTS:
+            qa = replace(qa, timeout_minutes=stored // 60)
+        else:
+            self.log(
+                f"qa run {detail.run_id}: stored timeout {stored} is invalid;"
+                f" using qa.timeout_minutes {qa.timeout_minutes}"
+            )
         entry = self._storage(job)
         rows = self._lanes(detail.run_id)
         base = (
@@ -2413,10 +2425,10 @@ class QaWorker:
             ticket=job.request.ticket_id,
             detail=detail,
             factory=factory,
-            qa=factory.qa,
+            qa=qa,
             evidence_root=entry.evidence_root.resolve(),
             base_commit=base,
-            slices=plan_slices(detail.ids, detail.regression, factory.qa.lanes),
+            slices=plan_slices(detail.ids, detail.regression, qa.lanes),
         )
         self._plans[detail.run_id] = plan
         return plan
@@ -2621,7 +2633,7 @@ class QaWorker:
     def _active_jobs(self) -> list[Job]:
         with self.queue.connect() as connection:
             return [
-                job_from_row(row, connection)
+                _qa_job(row, connection)
                 for row in connection.execute(
                     f"SELECT * FROM jobs WHERE {_ACTIVE_QA_JOB} ORDER BY created_at, id", (QA_RECIPIENT,)
                 )
@@ -2915,6 +2927,12 @@ def _insert(connection: sqlite3.Connection, facts: tuple, *, attempt: int, now: 
         """,
         (uuid.uuid4().hex, *facts, attempt, now, facts[0]),
     )
+
+
+def _qa_job(row: sqlite3.Row, connection: sqlite3.Connection) -> Job:
+    if type(row["timeout_seconds"]) is not int:
+        return job_from_row({**dict(row), "timeout_seconds": 0}, connection)
+    return job_from_row(row, connection)
 
 
 def _set_state(

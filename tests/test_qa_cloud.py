@@ -435,8 +435,9 @@ class Lab:
         shares_usage_with: dict[str, str] | None = None,
         linear: LinearClient | None = None,
         gate: str = "report",
+        timeout_minutes: int = 5,
     ):
-        qa = replace(qa_config(gate=gate, shootout=shootout), lanes=lanes, timeout_minutes=5)
+        qa = replace(qa_config(gate=gate, shootout=shootout), lanes=lanes, timeout_minutes=timeout_minutes)
         qa = replace(qa, runners=tuple(item for name in runners for item in qa.runners if item.name == name))
         self.run = Harness(tmp_path, qa)
         self.backend = _backend()
@@ -509,7 +510,7 @@ class Lab:
     def enqueue(self, *, ids: int = 5, regression: tuple[str, ...] = (), new: tuple[str, ...] = (), ticket: str = "784",
                 runner: str = "claude-cloud", arm: str = "primary",
                 packs: dict[str, str | None] | None = None, repo: str = REPO,
-                targets: dict[str, dict] | None = None) -> str:
+                targets: dict[str, dict] | None = None, timeout_seconds: int = 300) -> str:
         items = [{**item, "target": (targets or {}).get(item["id"])} for item in live(ids, packs)]
         detail = {
             "action": "qa", "head": HEAD_A, "scope": "full", "runner": runner, "arm": arm,
@@ -519,7 +520,7 @@ class Lab:
         job = self.run.queue.enqueue(
             JobRequest(
                 repo=repo, ticket_id=ticket, action="qa", recipient="qa", source_comment_id=f"c-{ticket}",
-                timeout_seconds=300, head=HEAD_A, detail=json.dumps(detail),
+                timeout_seconds=timeout_seconds, head=HEAD_A, detail=json.dumps(detail),
             ),
             dedupe_key=f"qa:{ticket}:{runner}:{arm}",
         )
@@ -1025,6 +1026,150 @@ def test_verdict_checkpoint_alone_closes_as_incomplete_handover(tmp_path: Path, 
     assert "| Unverified |" in lab.only_comment()
     assert "verdict checkpoint uploaded, result missing" in lab.only_comment()
     assert reason in lab.only_comment()
+
+
+def _set_timeout_minutes(lab: Lab, minutes: int) -> None:
+    base = lab.run.thread.base
+    lab.run.thread.base = replace(
+        base, factory=replace(base.factory, qa=replace(base.factory.qa, timeout_minutes=minutes))
+    )
+
+
+def _poll_at(lab: Lab, now: float) -> None:
+    lab.run.now[0] = now
+    lab.worker.tick()
+
+
+@pytest.mark.parametrize("before, after", [(60, 30), (30, 60)])
+@pytest.mark.parametrize("restart", [False, True])
+def test_assigned_timeout_survives_a_setting_change_and_restart(
+    tmp_path: Path, before: int, after: int, restart: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=2, cap=1, gate="block", timeout_minutes=before)
+    lab.run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2")), head=HEAD_A)
+    lab.run.poll()
+    assert lab.run.rows("SELECT timeout_seconds FROM jobs WHERE action = 'qa'") == [(before * 60,)]
+    lab.silent.add((1, 1))
+    lab.tick()
+    assert len(lab.launched()) == 1
+
+    _set_timeout_minutes(lab, after)
+    if restart:
+        lab.worker = lab.new_worker()
+    lab.tick(3)
+    assert len(lab.launched()) == 2
+    assert {expires for _, _, expires in lab.storage.signed} == {before * 60}
+
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes WHERE slice = 1")
+    if restart:
+        lab.worker = lab.new_worker()
+    _poll_at(lab, started + before * 60 - 1)
+    assert lab.run.rows("SELECT state FROM qa_lanes WHERE slice = 1") == [("running",)]
+    _poll_at(lab, started + before * 60)
+    lab.tick(2)
+    assert lab.run.rows("SELECT started_at, state, reason FROM qa_lanes WHERE slice = 1") == [
+        (started, "timed-out", "no-result-in-time")
+    ]
+
+    lab.run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
+    lab.run.poll()
+    assert lab.run.rows("SELECT timeout_seconds FROM jobs WHERE action = 'qa' AND head = ?", HEAD_B) == [
+        (after * 60,)
+    ]
+    lab.current_head = HEAD_B
+    signed = len(lab.storage.signed)
+    lab.tick()
+    assert len(lab.launched()) == 3
+    assert {expires for _, _, expires in lab.storage.signed[signed:]} == {after * 60}
+
+
+def test_staggered_lanes_keep_their_deadlines_and_outcomes_through_a_restart(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, timeout_minutes=60)
+    lab.silent.add((0, 1))
+    for at, ticket in ((1000.0, "1"), (1300.0, "2"), (1600.0, "3")):
+        lab.run.now[0] = at
+        lab.enqueue(ids=1, ticket=ticket, timeout_seconds=3600)
+        lab.worker.tick()
+
+    def lane(ticket: str) -> list[tuple]:
+        return lab.run.rows(
+            "SELECT started_at, state, reason FROM qa_lanes WHERE run_id = ?", f"run-{ticket}-claude-cloud"
+        )
+
+    assert [lane(t)[0][:2] for t in "123"] == [(1000.0, "running"), (1300.0, "running"), (1600.0, "running")]
+    [(first,)] = lab.run.rows("SELECT agent_id FROM qa_lanes WHERE run_id = 'run-1-claude-cloud'")
+    fake = lab.fakes["claude-cloud"]
+    stop = fake.stop
+
+    def deliver_on_stop(agent_id: str) -> None:
+        if agent_id == first:
+            lab.silent.clear()
+            lab.storage._upload("qa/factory/run-1-claude-cloud/lane-1")
+            lab.silent.add((0, 1))
+        stop(agent_id)
+
+    fake.stop = deliver_on_stop
+    lab.storage.objects["qa/factory/run-2-claude-cloud/lane-1/" + VERDICT_NAME] = json.dumps(
+        {"run_id": "run-2-claude-cloud", "lane": 1, "commit": HEAD_A}
+    ).encode()
+
+    _poll_at(lab, 3399.0)
+    _set_timeout_minutes(lab, 30)
+    lab.worker = lab.new_worker()
+    _poll_at(lab, 3400.0)
+    _poll_at(lab, 4599.0)
+    assert [lane(t)[0][1] for t in "123"] == ["running", "running", "running"]
+    assert lab.posted == {}
+
+    _poll_at(lab, 4600.0)
+    _poll_at(lab, 4899.0)
+    assert [lane(t)[0][1:] for t in "123"] == [("reported", None), ("running", None), ("running", None)]
+    _poll_at(lab, 4900.0)
+    _poll_at(lab, 5199.0)
+    assert [lane(t)[0][1:] for t in "23"] == [("timed-out", "handover-timeout"), ("running", None)]
+
+    _poll_at(lab, 5500.0)
+    _poll_at(lab, 5530.0)
+    stopped = list(fake.stopped)
+    lab.worker = lab.new_worker()
+    _poll_at(lab, 7000.0)
+    _poll_at(lab, 7030.0)
+
+    assert [lane(t) for t in "123"] == [
+        [(1000.0, "reported", None)],
+        [(1300.0, "timed-out", "handover-timeout")],
+        [(1600.0, "timed-out", "no-result-in-time")],
+    ]
+    assert fake.stopped == stopped
+    assert len(stopped) == 3
+    results = sorted(parse_comment(body).as_dict()["result"] for _, body in lab.posted.values())
+    assert results == ["BLOCKED", "BLOCKED", "PASS"]
+
+
+@pytest.mark.parametrize(
+    "stored, decoded", [(0, 0), (-60, -60), (10, 10), (3630, 3630), (999999, 999999), ("bad", 0)]
+)
+def test_invalid_stored_timeout_falls_back_to_the_current_setting(
+    tmp_path: Path, stored: object, decoded: int
+) -> None:
+    lab = Lab(tmp_path, lanes=1, timeout_minutes=30)
+    job_id = lab.enqueue(ids=1)
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET timeout_seconds = ? WHERE id = ?", (stored, job_id))
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    assert {expires for _, _, expires in lab.storage.signed} == {30 * 60}
+    assert [line for line in lab.logs if "timeout" in line] == [
+        f"qa run run-784-claude-cloud: stored timeout {decoded} is invalid; using qa.timeout_minutes 30"
+    ]
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    _poll_at(lab, started + 30 * 60 - 1)
+    assert [row[3] for row in lab.lanes()] == ["running"]
+    _poll_at(lab, started + 30 * 60)
+    lab.tick()
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    assert lab.header()["result"] == "BLOCKED"
 
 
 def test_wrong_checkpoint_is_refused_not_counted_as_a_verdict(tmp_path: Path) -> None:
