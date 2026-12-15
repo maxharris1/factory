@@ -14,12 +14,22 @@
 #   dashboard-http-service.sh rollback  move 8090 back to
 #                                       factory-dashboard.service and check
 #                                       python3 -m http.server answers
+#   dashboard-http-service.sh refresh-preview <sha256>
+#                                       say whether replacing the live
+#                                       handler with the approved build is
+#                                       possible; never changes anything
 #
 # Exit codes: 0 live, or for rollback the static server answers; 1 cutover
 # failed and reverted, a systemctl call failed, or rollback refused; 3 not
 # live, or for rollback the units switched but the static server is not
 # confirmed; 78 the env file is incomplete; 2 usage. verify returns 0 for a
 # current or pinned release, 3 if not live, 4 for drift and 5 if unknown.
+# refresh-preview returns 0 when the last line is "would refresh" or "no-op"
+# and 3 with "refused:" and "next:" lines otherwise. The approved build is
+# DASHBOARD_RELEASE_APP and must have the given sha256. The preview only reads
+# files, asks systemctl is-active, is-enabled and show, compiles the approved
+# build with the unit's interpreter without running it, and sends one
+# anonymous GET for a QA run detail that only reports whether the route exists.
 #
 # Live means factory-dashboard-http.service is active, factory-dashboard.service
 # is not, and the tailnet address answers with Server: factory-dashboard.
@@ -464,16 +474,23 @@ verdict(0, "verified current", f"installed app and running process (pid {pid}) m
 ' "$SYSTEMCTL" "$HTTP_UNIT" "${LIB_DIR}/${APP}" "${DASHBOARD_RELEASE_APP:-${SOURCE_DIR}/${APP}}"
 }
 
-restart() {
+cutover_reason() {
     local enabled static
     enabled="$("$SYSTEMCTL" is-enabled "$HTTP_UNIT" 2>/dev/null || true)"
     if [[ "$enabled" != enabled ]]; then
-        echo "dashboard-http-service: refusing to restart ${HTTP_UNIT}: it is ${enabled:-not enabled}. Starting it would stop ${STATIC_UNIT} through Conflicts= and take over 8090, which is a cutover; run dashboard-http-service.sh install with Max's go instead." >&2
-        return 3
+        echo "it is ${enabled:-not enabled}. Starting it would stop ${STATIC_UNIT} through Conflicts= and take over 8090"
+        return
     fi
     static="$(unit_state "$STATIC_UNIT")"
-    if [[ "$static" != inactive && "$static" != failed ]]; then
-        echo "dashboard-http-service: refusing to restart ${HTTP_UNIT}: ${STATIC_UNIT} is ${static}. Restarting would stop it through Conflicts= and take over 8090, which is a cutover; run dashboard-http-service.sh install with Max's go instead." >&2
+    [[ "$static" == inactive || "$static" == failed ]] ||
+        echo "${STATIC_UNIT} is ${static}. Restarting would stop it through Conflicts= and take over 8090"
+}
+
+restart() {
+    local reason
+    reason="$(cutover_reason)"
+    if [[ -n "$reason" ]]; then
+        echo "dashboard-http-service: refusing to restart ${HTTP_UNIT}: ${reason}, which is a cutover; run dashboard-http-service.sh install with Max's go instead." >&2
         return 3
     fi
     say "restarting ${HTTP_UNIT}"
@@ -488,6 +505,121 @@ restart() {
 
 refuse() {
     echo "dashboard-http-service: refusing to install: $*" >&2
+}
+
+sha256_of() {
+    local out
+    out="$(sha256sum -- "$1" 2>/dev/null)" || return 1
+    printf '%s\n' "${out%% *}"
+}
+
+preview_refuse() {
+    echo "refused: $1: $2"
+    echo "next: $3"
+}
+
+refresh_preview() {
+    local approved="$1" source dest unit_file interp reason addr out code release digest installed
+    source="${DASHBOARD_RELEASE_APP:-${SOURCE_DIR}/${APP}}"
+    dest="${LIB_DIR}/${APP}"
+    unit_file="${UNIT_DIR}/${HTTP_UNIT}"
+
+    if [[ -L "$source" || ! -f "$source" ]]; then
+        preview_refuse "approved source" "${source} is not a regular file" \
+            "set DASHBOARD_RELEASE_APP to the approved build"
+        return 3
+    fi
+    if ! digest="$(sha256_of "$source")"; then
+        preview_refuse "approved source" "cannot read ${source}" "rerun with read access to ${source}"
+        return 3
+    fi
+    if [[ "$digest" != "$approved" ]]; then
+        preview_refuse "approved source" "${source} is ${digest:0:12}, not the approved ${approved:0:12}" \
+            "check out the approved build or name its sha256"
+        return 3
+    fi
+    echo "preview: approved source ${source} is ${approved:0:12}"
+
+    if [[ -L "$LIB_DIR" || ! -d "$LIB_DIR" || -L "$dest" || ! -f "$dest" ]]; then
+        preview_refuse destination "${dest} is not a regular file in a real directory" \
+            "check DASHBOARD_LIB_DIR; a first deployment is dashboard-http-service.sh install"
+        return 3
+    fi
+    if ! installed="$(sha256_of "$dest")"; then
+        preview_refuse destination "cannot read ${dest}" "rerun with read access to ${dest}"
+        return 3
+    fi
+    echo "preview: destination ${dest} keeps owner $(stat -c '%u:%g mode %04a' -- "$dest")"
+
+    if [[ ! -w "$LIB_DIR" ]]; then
+        preview_refuse privileges "uid ${EUID} cannot write ${LIB_DIR}" \
+            "rerun as the account that owns ${LIB_DIR}"
+        return 3
+    fi
+    if [[ ! -O "$dest" ]] && ((EUID != 0)); then
+        preview_refuse privileges "uid ${EUID} does not own ${dest} and is not root" \
+            "rerun as the account that owns ${dest}"
+        return 3
+    fi
+    echo "preview: privileges uid ${EUID} can replace ${dest}"
+
+    reason="$(live_reason)"
+    [[ -n "$reason" ]] || reason="$(cutover_reason)"
+    if [[ -n "$reason" ]]; then
+        preview_refuse "active service" "${HTTP_UNIT}: ${reason}" \
+            "check dashboard-http-service.sh status; a cutover is dashboard-http-service.sh install"
+        return 3
+    fi
+    addr="$(probe_addr)"
+    echo "preview: active service ${HTTP_UNIT} is enabled and serves ${addr}"
+
+    if [[ ! -f "$unit_file" ]]; then
+        preview_refuse runtime "${unit_file} does not exist" "check DASHBOARD_UNIT_DIR"
+        return 3
+    fi
+    interp="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$unit_file" | tail -n 1)"
+    if [[ "$interp" != /* || ! -f "$interp" || ! -x "$interp" ]]; then
+        preview_refuse runtime "ExecStart= in ${unit_file} names ${interp:-nothing}, not an executable" \
+            "check the installed unit"
+        return 3
+    fi
+    if ! out="$("$interp" -I -c '
+import sys
+with open(sys.argv[1], "rb") as f:
+    compile(f.read(), sys.argv[1], "exec")
+' "$source" 2>&1)"; then
+        preview_refuse runtime "${interp} cannot compile ${source}: ${out##*$'\n'}" \
+            "approve a build that ${interp} can run"
+        return 3
+    fi
+    echo "preview: runtime ${interp} compiles the approved source"
+
+    code=0
+    out="$(unset DASHBOARD_RELEASE_META; DASHBOARD_RELEASE_APP="$source" verify)" || code=$?
+    release="$(sed -n 's/^release: //p' <<<"$out")"
+    case "${code}:${release}" in
+        "0:verified current: "*) ;;
+        "4:drift: installed app "*" differs from trusted release "*) ;;
+        "4:drift: on-disk app matches "*)
+            preview_refuse identity "${release#drift: }" "dashboard-http-service.sh restart"
+            return 3
+            ;;
+        *)
+            preview_refuse identity "${release:-${out##*$'\n'}}" "dashboard-http-service.sh verify"
+            return 3
+            ;;
+    esac
+
+    case "$(response_status "$addr" "/api/qa/runs/00000000000000000000000000000000")" in
+        401 | 403) echo "preview: qa detail: present (denied without a session)" ;;
+        404) echo "preview: qa detail: route absent (stale handler or not direct mode)" ;;
+        *) echo "preview: qa detail: broken or unreachable" ;;
+    esac
+    if [[ "$installed" == "$approved" ]]; then
+        echo "no-op: verified current ${approved:0:12}"
+    else
+        echo "would refresh: installed ${installed:0:12} -> approved ${approved:0:12}"
+    fi
 }
 
 placeholder() {
@@ -782,8 +914,15 @@ case "${1:-}" in
     verify) verify ;;
     restart) restart ;;
     rollback) rollback ;;
+    refresh-preview)
+        if [[ $# -ne 2 || ! "$2" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "usage: $(basename "$0") {install|status|verify|restart|rollback|refresh-preview <sha256>}" >&2
+            exit 2
+        fi
+        refresh_preview "${2,,}"
+        ;;
     *)
-        echo "usage: $(basename "$0") {install|status|verify|restart|rollback}" >&2
+        echo "usage: $(basename "$0") {install|status|verify|restart|rollback|refresh-preview <sha256>}" >&2
         exit 2
         ;;
 esac

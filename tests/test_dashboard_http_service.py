@@ -366,11 +366,14 @@ def test_restart_refuses_a_disabled_unit_without_a_cutover(units: Units, app: HT
     assert not any(call.startswith("restart") for call in units.calls())
 
 
-@pytest.mark.parametrize("args", [(), ("start",), ("bogus",)])
+@pytest.mark.parametrize("args", [
+    (), ("start",), ("bogus",), ("refresh-preview",), ("refresh-preview", "nothex"),
+])
 def test_an_unknown_command_prints_usage_and_exits_2(units: Units, args: tuple[str, ...]) -> None:
     result = _run(units, *args)
     assert result.returncode == 2
-    assert "usage: dashboard-http-service.sh {install|status|verify|restart|rollback}" in result.stderr
+    assert ("usage: dashboard-http-service.sh "
+            "{install|status|verify|restart|rollback|refresh-preview <sha256>}") in result.stderr
 
 
 REQUIRED_KEYS = ["TAILNET_IP", "DASHBOARD_DIR", "DASHBOARD_PORT"]
@@ -1626,3 +1629,180 @@ def test_rollback_when_already_static_is_0(node: Node, real_static_server: int) 
     assert result.stdout.startswith("rolled back"), result.stdout
     assert node.units.state(STATIC_UNIT) == ("active", "enabled")
     assert node.units.state(HTTP_UNIT) == ("inactive", "disabled")
+
+
+class Preview:
+    def __init__(self, node: Node, root: Path) -> None:
+        self.node = node
+        self.root = root
+        self.approved = root / "approved" / "factory-dashboard-http.py"
+        self.approved.parent.mkdir()
+        shutil.copyfile(APP, self.approved)
+        self.set_interpreter(sys.executable)
+        (node.units.dir / "calls.log").touch()
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.approved.read_bytes()).hexdigest()
+
+    def set_interpreter(self, interpreter: str) -> None:
+        unit = self.node.installed_unit
+        unit.write_text("".join(
+            f"ExecStart={interpreter} -I {self.node.installed_app}\n" if line.startswith("ExecStart=")
+            else line for line in unit.read_text(encoding="utf-8").splitlines(keepends=True)),
+            encoding="utf-8")
+
+    def run(self, digest: str | None = None, **env: str) -> subprocess.CompletedProcess:
+        return _run(self.node.units, "refresh-preview", digest or self.digest,
+                    PATH=f"{self.node.bin}:{os.environ['PATH']}",
+                    DASHBOARD_ENV_FILE=str(self.node.env_file),
+                    DASHBOARD_UNIT_DIR=str(self.node.unit_dir),
+                    DASHBOARD_LIB_DIR=str(self.node.lib_dir),
+                    DASHBOARD_PROC_DIR=str(self.node.proc),
+                    DASHBOARD_RELEASE_APP=str(self.approved), **env)
+
+    def snapshot(self) -> dict:
+        log = self.node.units.dir / "calls.log"
+        return {p: (p.lstat().st_mode, p.lstat().st_mtime_ns,
+                    p.read_bytes() if p.is_file() and not p.is_symlink() and os.access(p, os.R_OK)
+                    else None)
+                for p in self.root.rglob("*") if p != log}
+
+    def assert_read_only(self, before: dict) -> None:
+        assert self.snapshot() == before
+        assert {call.split()[0] for call in self.node.units.calls()} <= {"is-active", "is-enabled", "show"}
+
+
+@pytest.fixture
+def preview(deployed: Node, tmp_path: Path) -> Preview:
+    return Preview(deployed, tmp_path)
+
+
+def _sha12(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
+def test_refresh_preview_rehearses_the_stale_handler_and_changes_nothing(
+        preview: Preview, app: Listener) -> None:
+    node = preview.node
+    node.installed_app.write_bytes(b"# 79925c3d handler without QA run detail\n")
+    old = _sha12(node.installed_app)
+    app.status = 404
+    before = preview.snapshot()
+    result = preview.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    info = node.installed_app.stat()
+    assert f"owner {info.st_uid}:{info.st_gid} mode {stat.S_IMODE(info.st_mode):04o}" in result.stdout
+    assert "qa detail: route absent (stale handler or not direct mode)" in result.stdout
+    assert result.stdout.splitlines()[-1] == f"would refresh: installed {old} -> approved {preview.digest[:12]}"
+    preview.assert_read_only(before)
+    assert node.units.state(HTTP_UNIT) == ("active", "enabled")
+    assert node.units.state(STATIC_UNIT) == ("inactive", "enabled")
+    assert {path for _, path, _ in app.requests} == {"/", "/api/qa/runs/" + "0" * 32}
+    assert not any("Cookie" in headers for _, _, headers in app.requests)
+
+    app.status = 401
+    result = preview.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "qa detail: present (denied without a session)" in result.stdout
+    preview.assert_read_only(before)
+
+
+def _wrong_digest(p: Preview) -> str:
+    return "0" * 64
+
+
+def _symlinked_source(p: Preview) -> None:
+    real = p.root / "real.py"
+    shutil.copyfile(p.approved, real)
+    p.approved.unlink()
+    p.approved.symlink_to(real)
+
+
+def _unreadable_source(p: Preview) -> str:
+    digest = p.digest
+    p.approved.chmod(0)
+    return digest
+
+
+def _destination_symlink(p: Preview) -> None:
+    real = p.root / "elsewhere.py"
+    shutil.copyfile(p.node.installed_app, real)
+    p.node.installed_app.unlink()
+    p.node.installed_app.symlink_to(real)
+
+
+def _uncompilable_source(p: Preview) -> None:
+    p.approved.write_text("def (:\n")
+
+
+def _pinned_older_build(p: Preview) -> None:
+    p.node.installed_app.write_bytes(b"held handler")
+    pin = p.node.lib_dir / "release-pin"
+    pin.write_text(f"sha256={hashlib.sha256(b'held handler').hexdigest()}\nreason=QA hold\n")
+
+
+REFUSALS = {
+    "wrong-digest": (_wrong_digest, "approved source"),
+    "symlinked-source": (_symlinked_source, "approved source"),
+    "unreadable-source": (_unreadable_source, "approved source"),
+    "destination-missing": (lambda p: p.node.installed_app.unlink(), "destination"),
+    "destination-symlink": (_destination_symlink, "destination"),
+    "lib-dir-not-writable": (lambda p: p.node.lib_dir.chmod(0o555), "privileges"),
+    "http-unit-inactive": (lambda p: p.node.units.set(HTTP_UNIT, active="inactive"), "active service"),
+    "http-unit-disabled": (lambda p: p.node.units.set(HTTP_UNIT, enabled="disabled"), "active service"),
+    "static-unit-active": (lambda p: p.node.units.set(STATIC_UNIT, active="active"), "active service"),
+    "unit-file-missing": (lambda p: p.node.installed_unit.unlink(), "runtime"),
+    "interpreter-missing": (lambda p: p.set_interpreter("/nonexistent/python3"), "runtime"),
+    "source-does-not-compile": (_uncompilable_source, "runtime"),
+    "process-stale": (lambda p: p.node.units.process("@1"), "identity"),
+    "pin-holds-other-build": (_pinned_older_build, "identity"),
+}
+
+
+@pytest.mark.parametrize("case", REFUSALS)
+def test_refresh_preview_refuses_unsupported_conditions_without_mutation(
+        preview: Preview, case: str) -> None:
+    arrange, check = REFUSALS[case]
+    digest = arrange(preview)
+    before = preview.snapshot()
+    try:
+        result = preview.run(digest)
+        assert result.returncode == 3, result.stdout + result.stderr
+        lines = result.stdout.splitlines()
+        assert lines[-2].startswith(f"refused: {check}: "), result.stdout
+        assert lines[-1].startswith("next: ")
+        preview.assert_read_only(before)
+    finally:
+        preview.node.lib_dir.chmod(0o755)
+    assert preview.node.units.state(HTTP_UNIT)[1] == ("disabled" if case == "http-unit-disabled" else "enabled")
+
+
+def test_refresh_preview_refusal_names_restart_for_a_stale_process(preview: Preview) -> None:
+    preview.node.units.process("@1")
+    result = preview.run()
+    assert result.returncode == 3
+    assert result.stdout.splitlines()[-1] == "next: dashboard-http-service.sh restart"
+
+
+def test_refresh_preview_is_a_noop_on_a_verified_current_deployment(preview: Preview) -> None:
+    before = preview.snapshot()
+    result = preview.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == f"no-op: verified current {preview.digest[:12]}"
+    preview.assert_read_only(before)
+
+
+def test_refresh_preview_runs_no_handler_code(preview: Preview, tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    preview.approved.write_text(f"open({str(marker)!r}, 'w').write('ran')\n", encoding="utf-8")
+    log = tmp_path / "interpreter.log"
+    shim = tmp_path / "python-shim"
+    shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "$1 $2" >>{log}\nexec {sys.executable} "$@"\n')
+    shim.chmod(0o755)
+    preview.set_interpreter(str(shim))
+    result = preview.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1].startswith("would refresh: ")
+    assert not marker.exists()
+    assert log.read_text().splitlines() == ["-I -c"]
