@@ -269,6 +269,7 @@ _UI_VIEW_RESULT = re.compile(
     r"|\b(?:shows?|displays?|renders?)\s+(?:[\w-]+\s+){0,3}notices?\b",
     re.IGNORECASE,
 )
+_REQ_TAG_GROUP = re.compile(r"\([^()]*\breq\s*:[^()]*\)", re.IGNORECASE)
 _UI_WIDGET = re.compile(
     r"\b(?:modals?|dialogs?|drawers?|toasts?|tooltips?|dropdowns?|popovers?|sidebars?|navbars?|breadcrumbs?|"
     r"scrubbers?|thumbnails?|carousels?|banners?|empty\s+states?|loading\s+spinners?|skeletons?|buttons?|"
@@ -1262,6 +1263,18 @@ def _qa_gate_mode(factory: FactoryConfig | None) -> QaGateMode | None:
     return "block" if factory.qa.gate == "block" else "report"
 
 
+def _visible_reqs(criterion: str, reqs: tuple[str, ...]) -> tuple[str, ...]:
+    visible: set[str] = set()
+    start = 0
+    for tag in _REQ_TAG_GROUP.finditer(criterion):
+        if _ui_evidence(criterion[start:tag.start()]):
+            visible.update(req for ids, _ in _extract_req_tags(tag.group(0))[0] for req in ids)
+        start = tag.end()
+    if _ui_evidence(criterion[start:]):
+        return reqs
+    return tuple(req for req in reqs if req in visible) or reqs
+
+
 def _review_coverage(
     items: Sequence[CriterionPreview],
     journeys: tuple[Journey, ...],
@@ -1291,6 +1304,7 @@ def _review_coverage(
             yield item
             continue
 
+        reqs = _visible_reqs(item.text, reqs)
         missing = [req for req in reqs if req not in live]
         if reqs and not missing:
             links = ", ".join(
