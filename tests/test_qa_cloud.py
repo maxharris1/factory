@@ -46,7 +46,7 @@ from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
     audited, decide, newest,
-    plan_slices, qa_id, render_comment, s_id, save_name, _safe_log_detail,
+    plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, lane_dir, record_evidence_dir, run_dir
 from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, report_to_dict
@@ -56,7 +56,10 @@ from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from tests.qa_fakes import FakeRunner
 from lib.poll_source import HTTPResult
-from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError
+from lib.qa_storage import (
+    BUNDLE_NAME, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, VERDICT_NAME, StorageError,
+    links_for_lane,
+)
 from lib.queue import QA_FALLBACK_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue, job_from_row
 from lib.dispatcher import Comment
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
@@ -739,7 +742,10 @@ def test_lane_brief_carries_signed_links(tmp_path: Path) -> None:
         assert f"{prefix}{VERDICT_NAME}?up={SIGNATURE}" in lane.brief
         uploads = set(re.findall(rf"{re.escape(STORE)}/qa/[^?]+\?up=", lane.brief))
         checkpoints = {f"{LIVE_DIR}{sid}{ext}" for sid in brief_ids(lane.brief) for ext in (".png", ".json")}
-        assert uploads == {f"{prefix}{name}?up=" for name in (RESULT_NAME, BUNDLE_NAME, VERDICT_NAME, *checkpoints)}
+        startup = {f"{STARTUP_DIR}{phase}.json" for phase in STARTUP_PHASES}
+        assert uploads == {
+            f"{prefix}{name}?up=" for name in (RESULT_NAME, BUNDLE_NAME, VERDICT_NAME, *checkpoints, *startup)
+        }
         downloads = re.findall(rf"{re.escape(STORE)}/packs/([^?]+)\?down={SIGNATURE}", lane.brief)
         assert sorted(downloads) == sorted(packs[n])
         assert SIGNATURE not in repr(lane)
@@ -747,6 +753,72 @@ def test_lane_brief_carries_signed_links(tmp_path: Path) -> None:
     assert lab.header()["result"] == "PASS"
     assert all(SIGNATURE not in line for line in lab.logs)
     assert all(SIGNATURE not in body for _, body in lab.posted.values())
+
+
+def test_links_for_lane_signs_startup_receipts_only_on_request() -> None:
+    storage = FakeStorage()
+    plain = links_for_lane("run-1", 2, ["demo"], 600, storage=storage, repo=REPO, scenario_ids=["s-1"])
+    assert plain.startup == ()
+    assert not any(STARTUP_DIR in key for _, key, _ in storage.signed)
+
+    storage = FakeStorage()
+    links = links_for_lane("run-1", 2, ["demo"], 600, storage=storage, repo=REPO, include_startup=True)
+    prefix = "qa/factory/run-1/lane-2/"
+    assert [s.phase for s in links.startup] == list(STARTUP_PHASES)
+    assert [s.link.key for s in links.startup] == [f"{prefix}live/startup/{phase}.json" for phase in STARTUP_PHASES]
+    assert {(s.link.max_bytes, s.link.expires_s) for s in links.startup} == {(STARTUP_RECEIPT_CAP, 600)}
+    assert SIGNATURE not in repr(links)
+
+    for bad in ({"run_id": "../x"}, {"lane": 0}):
+        storage = FakeStorage()
+        with pytest.raises(ValueError):
+            links_for_lane(**{"run_id": "run-1", "lane": 2, **bad}, pack_ids=[], timeout=600, storage=storage,
+                           repo=REPO, include_startup=True)
+        assert storage.signed == []
+
+
+_RECEIPT = re.compile(r"printf '%s\\n' '(\{[^']*\})' > /tmp/swarm-833/startup-[0-9]+/([a-z-]+)\.json")
+
+
+def _receipts(brief: str) -> dict[str, dict]:
+    return {phase: json.loads(payload) for payload, phase in _RECEIPT.findall(brief)}
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_cloud_lanes_get_startup_receipts_naming_their_attempt(tmp_path: Path, runner: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    lab.enqueue(ids=2, runner=runner)
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.tick(6)
+
+    first, retry = lab.launched()
+    for lane, attempt in ((first, 1), (retry, 2)):
+        receipts = _receipts(lane.brief)
+        assert sorted(receipts) == sorted(STARTUP_PHASES)
+        assert {(r["run_id"], r["lane"], r["attempt"], r["commit"]) for r in receipts.values()} == {
+            (f"run-784-{runner}", 1 if attempt == 1 else 2, attempt, HEAD_A)
+        }
+        assert lane.brief.count("--max-time 10") == len(STARTUP_PHASES)
+    assert [row[2] for row in lab.lanes()] == [1, 2]
+
+
+def test_startup_receipts_are_not_checkpoints_or_results(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    lab.tick()
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    receipts = _receipts(lab.launched()[0].brief)
+    for phase in ("ready", "doctor-passed"):
+        lab.storage.objects[f"{prefix}{STARTUP_DIR}{phase}.json"] = json.dumps(receipts[phase]).encode()
+    lab.fakes["claude-cloud"].end(lab.agent_id(1))
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("gap", "ended-without-result")]
+    assert lab.header()["result"] == "BLOCKED"
+    with lab.run.queue.connect() as connection:
+        row = LaneRow.of(connection.execute("SELECT * FROM qa_lanes").fetchone())
+    assert _checkpoint_pairs(row, REPO, lab.storage)[1] == {}
 
 
 def test_second_miss_makes_the_run_blocked(tmp_path: Path) -> None:
@@ -5164,6 +5236,18 @@ def _local_docker_replay_root() -> Iterator[Path]:
 def _skip_non_fake_local_docker() -> None:
     if _backend() != "fake":
         pytest.skip("local-docker telemetry does not vary by cloud backend")
+
+
+def test_local_docker_lane_gets_no_startup_receipts(tmp_path: Path, _local_docker_replay_root: Path) -> None:
+    _skip_non_fake_local_docker()
+    runner = _FakeLocalDockerRunner(lambda agent_id: _FakeLogProc(io.BytesIO(b"")))
+    lab = _LocalDockerLab(tmp_path, runner, environ={telemetry.REPLAY_ROOT_ENV: str(_local_docker_replay_root)})
+    lab.enqueue(ids=1, runner="local-docker")
+    lab.tick()
+
+    [lane] = runner.launched
+    assert _receipts(lane.brief) == {} and "startup-" not in lane.brief and "--max-time" not in lane.brief
+    assert not any(STARTUP_DIR in key for _, key, _ in lab.storage.signed)
 
 
 def test_local_docker_telemetry_streams_live_scrubbed_replay_and_finalizes_before_stop(

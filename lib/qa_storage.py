@@ -34,6 +34,9 @@ VERDICT_CAP = 4096
 LIVE_DIR = "live/"
 CHECKPOINT_IMAGE_CAP = 2 * 1024 * 1024
 CHECKPOINT_NOTE_CAP = 4096
+STARTUP_DIR = LIVE_DIR + "startup/"
+STARTUP_RECEIPT_CAP = 512
+STARTUP_PHASES = ("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed")
 
 _ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _KEY = re.compile(r"[A-Za-z0-9._/-]+")
@@ -98,12 +101,19 @@ class CheckpointLinks:
 
 
 @dataclass(frozen=True)
+class StartupLink:
+    phase: str
+    link: UploadLink
+
+
+@dataclass(frozen=True)
 class LaneLinks:
     result: UploadLink
     bundle: UploadLink
     verdict: UploadLink
     packs: tuple[DownloadLink, ...]
     checkpoints: tuple[CheckpointLinks, ...] = ()
+    startup: tuple[StartupLink, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -138,7 +148,8 @@ def sweep(storage: Storage, repo: str, cutoff: datetime, *, dry_run: bool = Fals
 
 
 def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int, *,
-                   storage: Storage, repo: str, scenario_ids: Iterable[str] = ()) -> LaneLinks:
+                   storage: Storage, repo: str, scenario_ids: Iterable[str] = (),
+                   include_startup: bool = False) -> LaneLinks:
     prefix = lane_prefix(repo, run_id, lane)
     packs = [pack_key(pack_id) for pack_id in pack_ids]
     try:
@@ -156,6 +167,10 @@ def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int
             image=storage.sign_upload(f"{live}{sid}.png", CHECKPOINT_IMAGE_CAP, timeout),
             note=storage.sign_upload(f"{live}{sid}.json", CHECKPOINT_NOTE_CAP, timeout),
         ) for sid in scenarios),
+        startup=tuple(
+            StartupLink(phase, storage.sign_upload(f"{prefix}{STARTUP_DIR}{phase}.json", STARTUP_RECEIPT_CAP, timeout))
+            for phase in (STARTUP_PHASES if include_startup else ())
+        ),
     )
 
 

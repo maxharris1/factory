@@ -1839,6 +1839,7 @@ class QaWorker:
             row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
             storage=self.storage(plan.repo), repo=plan.repo,
             scenario_ids=() if runner == LOCAL_DOCKER_RUNNER else [s.id for s in scenarios],
+            include_startup=runner != LOCAL_DOCKER_RUNNER,
         )
         facts = LaneFacts(
             repo=plan.repo,
@@ -1856,6 +1857,7 @@ class QaWorker:
             design_refs=plan.detail.design_refs,
             environment_manifest=manifest.lane_view() if manifest is not None else None,
             knowledge=plan.detail.knowledge,
+            attempt=row.attempt,
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
         brief = self._brief_with_post_boot(facts, runner, plan, row, exploration)

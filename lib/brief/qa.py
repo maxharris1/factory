@@ -14,7 +14,15 @@ from lib.factory_md import QA_RUNNERS, QaEvidence, QaLane
 from lib.pstack_pin import FACTORY_DIR
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.qa_env_manifest import MANIFEST_ORIGINS, valid_scratch_path
-from lib.qa_storage import PASS_OUTPUT, LaneLinks, UploadLink, check_id, pack_key
+from lib.qa_storage import (
+    PASS_OUTPUT,
+    STARTUP_PHASES,
+    STARTUP_RECEIPT_CAP,
+    LaneLinks,
+    UploadLink,
+    check_id,
+    pack_key,
+)
 
 if TYPE_CHECKING:
     from lib.role_context import KnowledgeContext
@@ -81,6 +89,7 @@ class LaneFacts:
     environment_manifest: Mapping[str, object] | None = None
     knowledge: KnowledgeContext | None = None
     post_boot: PostBoot | None = None
+    attempt: int = 1
 
 
 def design_ref_ok(ref: str) -> bool:
@@ -188,6 +197,8 @@ def _check(facts: LaneFacts, runner: str) -> None:
         raise BriefError("lane must be 1 to 8")
     if facts.kind not in _KINDS:
         raise BriefError(f"{facts.kind!r} is not a lane kind")
+    if type(facts.attempt) is not int or facts.attempt < 1:
+        raise BriefError("attempt must be a whole number of at least 1")
     if facts.verify is not None and not _SKILL.fullmatch(facts.verify):
         raise BriefError("verify must be a skill name")
     if facts.evidence.video not in _VIDEO or facts.evidence.trace not in _TRACE:
@@ -343,6 +354,10 @@ def _check_links(facts: LaneFacts) -> None:
         raise BriefError("checkpoint links must name each of the lane's scenarios once, in order")
     if not all(_URL.fullmatch(link.url) for c in checkpoints for link in (c.image, c.note)):
         raise BriefError("each checkpoint upload needs an https:// link")
+    if links.startup and tuple(s.phase for s in links.startup) != STARTUP_PHASES:
+        raise BriefError(f"startup links must name {', '.join(STARTUP_PHASES)} once each, in that order")
+    if not all(_URL.fullmatch(s.link.url) for s in links.startup):
+        raise BriefError("each startup receipt upload needs an https:// link")
     try:
         expected = {pack_key(pack) for pack in pack_ids(facts.scenarios)}
     except ValueError:
@@ -362,6 +377,26 @@ def _tested(facts: LaneFacts, kind: _Kind) -> str:
 
 def _folder(facts: LaneFacts) -> str:
     return f"/tmp/swarm-{facts.pr}/worker-{facts.lane}"
+
+
+def _startup_folder(facts: LaneFacts) -> str:
+    return f"/tmp/swarm-{facts.pr}/startup-{facts.lane}"
+
+
+def _receipt(facts: LaneFacts, kind: _Kind, phase: str) -> str:
+    step, _, outcome = phase.partition("doctor-")
+    payload = json.dumps({
+        "schema": 1, "run_id": facts.run_id, "lane": facts.lane, "attempt": facts.attempt,
+        "commit": _tested(facts, kind), "phase": "doctor" if outcome else step, "outcome": outcome or "ok",
+    }, separators=(",", ":"))
+    if len(payload.encode()) + 1 > STARTUP_RECEIPT_CAP:
+        raise BriefError(f"the {phase} receipt is over {STARTUP_RECEIPT_CAP} bytes")
+    folder = _startup_folder(facts)
+    link = next(s.link for s in facts.links.startup if s.phase == phase)
+    return (
+        f"mkdir -p {folder} && printf '%s\\n' {shlex.quote(payload)} > {folder}/{phase}.json && "
+        f"{_post(link, f'{folder}/{phase}.json', bounded=True)} || true"
+    )
 
 
 def _packs_folder(facts: LaneFacts) -> str:
@@ -393,13 +428,26 @@ def _goal(facts: LaneFacts, kind: _Kind) -> str:
 
 def _commit(facts: LaneFacts, kind: _Kind) -> str:
     sha = _tested(facts, kind)
+    lines = [f"git cat-file -e {sha}^{{commit}} 2>/dev/null || git fetch origin {sha}",
+             f"git worktree add --detach {WORKTREE} {sha}"]
+    receipts = ""
+    if facts.links.startup:
+        lines = [
+            _receipt(facts, kind, "checkout-start"), *lines,
+            f'[ "$(git -C {WORKTREE} rev-parse HEAD)" = {sha} ] && {_receipt(facts, kind, "checkout")}',
+        ]
+        receipts = (
+            "\n\nEach line that ends in `|| true` posts a startup receipt. Run each one once where it stands and "
+            "never retry it. A receipt is only an observation: a failed post never stops the lane or changes "
+            "its result."
+        )
     return (
         "## Exact commit\n"
         f"Test commit `{sha}`. It is {kind.commit_label.format(pr=facts.pr)}. "
         "The commit may already be in your clone. Fetch it from `origin` only when it is missing. "
         "Check it out into a second worktree:\n\n"
-        + fenced(f"git cat-file -e {sha}^{{commit}} 2>/dev/null || git fetch origin {sha}\n"
-                 f"git worktree add --detach {WORKTREE} {sha}")
+        + fenced("\n".join(lines))
+        + receipts
         + f"\n\nConfirm that `git -C {WORKTREE} rev-parse HEAD` prints `{sha}`. "
         "A lane never adds a remote, never asks to attach a repository, and never waits for a reply. "
         f"If the commit still cannot be checked out, write `{RESULT}` with status `BLOCKED` and the git output. "
@@ -410,11 +458,21 @@ def _commit(facts: LaneFacts, kind: _Kind) -> str:
 
 
 def _boot(facts: LaneFacts) -> str:
+    if not facts.links.startup:
+        return (
+            "## Boot\n"
+            "Run the boot command in the second worktree:\n\n"
+            + fenced(facts.lane_config.boot)
+            + "\n\nWait until it reports ready. Record the elapsed boot time in seconds as `boot_seconds`."
+        )
+    kind = _KINDS[facts.kind]
     return (
         "## Boot\n"
-        "Run the boot command in the second worktree:\n\n"
-        + fenced(facts.lane_config.boot)
-        + "\n\nWait until it reports ready. Record the elapsed boot time in seconds as `boot_seconds`."
+        "Run the boot command in the second worktree, after its startup receipt:\n\n"
+        + fenced(f"{_receipt(facts, kind, 'boot')}\n{facts.lane_config.boot}")
+        + "\n\nWait until it reports ready. Record the elapsed boot time in seconds as `boot_seconds`. "
+        "Right after it reports ready, run this once:\n\n"
+        + fenced(_receipt(facts, kind, "ready"))
     )
 
 
@@ -452,6 +510,21 @@ def _health(facts: LaneFacts) -> str:
         "A boot that never reports ready, or a health check that still fails, is never a failed scenario "
         "(it is a setup failure, not an app failure). Drive no further scenario, and mark each scenario not "
         "yet run `inconclusive`."
+        + _health_receipts(facts)
+    )
+
+
+def _health_receipts(facts: LaneFacts) -> str:
+    if not facts.links.startup:
+        return ""
+    kind = _KINDS[facts.kind]
+    return (
+        "\n\nFor the health check before the first scenario only, run this once when it passes, including "
+        "after its one recovery:\n\n"
+        + fenced(_receipt(facts, kind, "doctor-passed"))
+        + "\n\nRun this once on its first failure:\n\n"
+        + fenced(_receipt(facts, kind, "doctor-failed"))
+        + "\n\nNever post either receipt again."
     )
 
 
@@ -764,10 +837,11 @@ def _post_boot(facts: LaneFacts, scope: PostBoot) -> str:
     )
 
 
-def _post(link: UploadLink, path: str) -> str:
+def _post(link: UploadLink, path: str, *, bounded: bool = False) -> str:
     fields = "".join(f" --form-string {shlex.quote(f'{name}={value}')}" for name, value in link.fields.items())
+    limits = " --connect-timeout 5 --max-time 10" if bounded else ""
     return (
-        f"curl --fail --silent --show-error --output /dev/null --write-out '%{{http_code}}'{fields} "
+        f"curl --fail --silent --show-error{limits} --output /dev/null --write-out '%{{http_code}}'{fields} "
         f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} | grep -qx '2[0-9][0-9]'"
     )
 
