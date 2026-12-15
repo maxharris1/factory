@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from itertools import product
 import json
 from pathlib import Path
 import subprocess
@@ -1087,7 +1088,9 @@ def _manual_tail():
     return [manual, *cancelled]
 
 
-def _replay_decide(monkeypatch, capsys, history, stamps, *, unreadable=False, completed=None, exceptions=True):
+def _replay_decide(
+    monkeypatch, capsys, history, stamps, *, unreadable=False, completed=None, exceptions=True, reads=None
+):
     completed = set() if completed is None else completed
     scans = []
 
@@ -1120,7 +1123,12 @@ def _replay_decide(monkeypatch, capsys, history, stamps, *, unreadable=False, co
         history.insert(0, row)
         monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
         assert v2_rollout.decide(at) == 0
-        output = capsys.readouterr().out
+        if reads is not None:
+            reads.append((len(pages), len(probes)))
+        captured = capsys.readouterr()
+        if unreadable and probes:
+            assert "uncertainty=" in captured.err
+        output = captured.out
         assert output in ("scan=true\n", "scan=false\n")
         if output == "scan=true\n":
             scans.append(at)
@@ -1168,6 +1176,80 @@ def _expected_scans(stamps):
         if not scans or (scans[-1] < slot_start and at - scans[-1] >= timedelta(minutes=45)):
             scans.append(at)
     return scans
+
+
+def _read_cap_histories(monkeypatch, capsys, unreadable, reads):
+    def replay(history, stamps, completed):
+        return _replay_decide(
+            monkeypatch,
+            capsys,
+            history,
+            stamps,
+            completed=completed,
+            unreadable=unreadable,
+            exceptions=False,
+            reads=reads,
+        )
+
+    for first, tail in product([(1, 46), (2, 19)], [False, True]):
+        history = _manual_tail() if tail else []
+        completed = set()
+        prefix = _read_cap_stamps(first, 0)[:-2]
+        scans = replay(history, prefix, completed)
+        for minute in range(1, 17):
+            burst_history, burst_completed = history.copy(), completed.copy()
+            shared = _read_cap_stamps(first, 44, burst_at=(8, minute))[:-2]
+            before = scans + replay(burst_history, shared[len(prefix) :], burst_completed)
+            for burst in range(44, 49):
+                stamps = _read_cap_stamps(first, burst, burst_at=(8, minute))
+                suffix = stamps[len(shared) :]
+                actual = before + replay(burst_history.copy(), suffix, burst_completed.copy())
+                yield (first, tail, minute, burst), stamps, actual
+
+
+def _assert_read_budget(reads):
+    pages, probes = zip(*reads)
+    print(f"max_pages={max(pages)} max_probes={max(probes)} max_reads={max(map(sum, reads))}")
+    assert 0 < max(pages) <= 5
+    assert 0 < max(probes) <= 3
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["delivered", "missing"])
+def test_sweep_320(monkeypatch, capsys, unreadable):
+    reads = []
+    final_slot = _at(8, 47)
+    eligible = misses = repeats = 0
+    ineligible_scans = before_cooldown = earlier_extras = 0
+    mismatches = []
+    histories = _read_cap_histories(monkeypatch, capsys, unreadable, reads)
+    for cases, (case, stamps, actual) in enumerate(histories, start=1):
+        expected = _expected_scans(stamps)
+        due = expected[-1] >= final_slot
+        final = [at for at in actual if at >= final_slot]
+        eligible += due
+        misses += due and not final
+        ineligible_scans += bool(final) and not due
+        before_cooldown += due and bool(final) and final[0] < expected[-1]
+        repeats += max(0, len(final) - 1)
+        earlier_extras += sum(at < final_slot for at in set(actual) - set(expected))
+        matches = set(expected).issubset(actual) if unreadable else actual == expected
+        if not matches:
+            mismatches.append((case, expected, actual))
+
+    early = ineligible_scans + before_cooldown
+    print(
+        f"receipts={'missing' if unreadable else 'delivered'} {cases=} {eligible=} {misses=} {early=} {repeats=} "
+        f"{ineligible_scans=} {before_cooldown=} {earlier_extras=}"
+    )
+    _assert_read_budget(reads)
+    assert (cases, eligible) == (320, 108)
+    assert misses == 0
+    assert not mismatches, mismatches[:1]
+    if unreadable:
+        assert ineligible_scans <= 26 and before_cooldown <= 6
+        assert repeats <= 14 and earlier_extras <= 4
+    else:
+        assert early == repeats == earlier_extras == 0
 
 
 @pytest.mark.parametrize("first", [(1, 46), (2, 19)])
@@ -1250,7 +1332,6 @@ def test_dense_single_slot_burst_past_the_read_cap_scans_once(monkeypatch, capsy
         ((7, 0), 7, 503, False),
         ((7, 10), 7, 520, False),
         ((4, 0), 15, 700, False),
-        ((7, 0), 5, 1200, False),
         ((7, 0), 3, 800, False),
     ],
 )
@@ -1258,6 +1339,17 @@ def test_dense_burst_across_slots_past_the_read_cap(monkeypatch, capsys, start, 
     stamps = [_at(*start) + timedelta(seconds=seconds * i) for i in range(count)]
     scans = _replay_decide(monkeypatch, capsys, [], stamps, exceptions=exceptions)
     assert scans == _expected_scans(stamps)
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["delivered", "missing"])
+def test_sustained_load_past_the_read_cap(monkeypatch, capsys, unreadable):
+    stamps = [_at(7, 0) + timedelta(seconds=5 * i) for i in range(1200)]
+    reads = []
+    scans = _replay_decide(monkeypatch, capsys, [], stamps, exceptions=False, unreadable=unreadable, reads=reads)
+    assert scans == _expected_scans(stamps)
+    assert len(reads) == len(stamps)
+    print(f"receipts={'missing' if unreadable else 'delivered'} pushes={len(stamps)}")
+    _assert_read_budget(reads)
 
 
 def test_dense_green_burst_with_hidden_slot_start_does_not_repeat(monkeypatch, capsys):
