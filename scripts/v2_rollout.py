@@ -118,25 +118,60 @@ def _fallback_due(created: datetime, last_scan: datetime | None) -> bool:
     return last_scan is None or (_slot(created) > _slot(last_scan) and created - last_scan >= BURST_COOLDOWN)
 
 
-def _fallback_scan(pushes: list[datetime], created: datetime, unread_before: datetime | None) -> tuple[bool, bool]:
-    """Whether a push at created scans after pushes, and whether unread runs before unread_before cannot change that.
+State = tuple[datetime | None, int | None]
 
-    Replay every last scan the unread history allows. Scan once every reading
-    without a scan in this slot is due, so an ambiguous slot may scan twice but
-    is never left empty.
+
+def _slot_start(created: datetime) -> datetime:
+    return FALLBACK_EPOCH + _slot(created) * INTERVAL
+
+
+def _decides_scan(created: datetime, states: set[State]) -> bool:
+    """Scan when a reading kept open by a skipped earlier push in this slot is due, or every open reading is due."""
+    slot = _slot(created)
+    if any(deferred == slot and _fallback_due(created, last) for last, deferred in states):
+        return True
+    open_slot = [last for last, _ in states if last is None or _slot(last) < slot]
+    return bool(open_slot) and all(_fallback_due(created, last) for last in open_slot)
+
+
+def _replay(pushes: list[datetime], unread_before: datetime | None) -> tuple[set[State], datetime | None]:
+    """Possible (last scan, slot a skipped push left open) pairs after pushes.
+
+    A push due under some reading may still have skipped because another
+    reading vetoed it, so that reading stays open for the rest of its slot.
     """
-    states: set[datetime | None] = {None} if unread_before is None else set()
+    states: set[State] = {(None, None)} if unread_before is None else set()
     for push in pushes:
-        states = {push if _fallback_due(push, state) else state for state in states}
+        slot = _slot(push)
+        due = {state for state in states if _fallback_due(push, state[0])}
+        kept = {(last, deferred if deferred == slot else None) for last, deferred in states - due}
+        if due and not _decides_scan(push, states):
+            kept |= {(last, slot) for last, _ in due}
+        states = kept | ({(push, None)} if due else set())
         if unread_before is not None:
-            states.add(push)
+            states.add((push, None))
             if _fallback_due(push, unread_before):
                 unread_before = None
+    return states, unread_before
+
+
+def _survivors(pushes: list[datetime], created: datetime, unread_before: datetime) -> set[State]:
+    """Unread last scans that no visible push was due after: the latest, the earliest and the latest before this slot."""
+    earliest = max((min(_slot_start(p), p - BURST_COOLDOWN + timedelta(microseconds=1)) for p in pushes), default=None)
+    edge = _slot_start(created) - timedelta(microseconds=1)
+    readings = {unread_before, earliest}
+    if (earliest is None or earliest <= edge) and edge <= unread_before:
+        readings.add(edge)
+    return {(last, None) for last in readings}
+
+
+def _fallback_scan(pushes: list[datetime], created: datetime, unread_before: datetime | None) -> tuple[bool, bool]:
+    """Whether a push at created scans after pushes, and whether unread runs before unread_before cannot change that."""
+    states, unread_before = _replay(pushes, unread_before)
     if unread_before is not None:
-        states |= {None, unread_before}
-    due = {_fallback_due(created, state) for state in states}
-    open_slot = [state for state in states if state is None or _slot(state) < _slot(created)]
-    return bool(open_slot) and all(_fallback_due(created, state) for state in open_slot), len(due) == 1
+        states |= _survivors(pushes, created, unread_before)
+    votes = {_decides_scan(created, {state}) for state in states}
+    return _decides_scan(created, states), len(votes) == 1
 
 
 def delivery(

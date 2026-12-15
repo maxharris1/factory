@@ -263,14 +263,14 @@ def _at(hour, minute):
     return NOW.replace(hour=hour, minute=minute)
 
 
-def _read_cap_stamps(first, burst, shift=None):
+def _read_cap_stamps(first, burst, shift=None, burst_at=(8, 3)):
     def every(start, count, seconds=30):
         return [start + timedelta(seconds=seconds * i) for i in range(count)]
 
     stamps = [_at(*first), _at(2, 20)]
     for hour in range(2, 7):
         stamps += every(_at(hour, 46), 90)
-    stamps += [_at(7, 46), *every(_at(8, 3), burst), _at(8, 47), _at(8, 48)]
+    stamps += [_at(7, 46), *every(_at(*burst_at), burst), _at(8, 47), _at(8, 48)]
     if shift is not None:
         stamps[3:92] = every(_at(*shift), 89, seconds=15)
     assert len(stamps) == 455 + burst
@@ -282,16 +282,39 @@ def _manual_tail():
     return history + [audit_run(2 + i, "push", _at(0, 44) - timedelta(minutes=i), conclusion="cancelled") for i in range(95)]
 
 
-def _assert_no_empty_slot(stamps, scans):
+def _misses_and_repeats(stamps, scans):
     last, due = None, []
     for at in stamps:
         if v2_rollout._fallback_due(at, last):
             last = at
             due.append(at)
     slots = [v2_rollout._slot(at) for at in scans]
-    assert {v2_rollout._slot(at) for at in due} <= set(slots)
+    misses = sorted({v2_rollout._slot(at) for at in due} - set(slots))
+    return misses, len(slots) - len(set(slots))
+
+
+def _assert_no_empty_slot(stamps, scans):
+    misses, _ = _misses_and_repeats(stamps, scans)
+    slots = [v2_rollout._slot(at) for at in scans]
+    assert misses == []
     assert all(b - a >= v2_rollout.BURST_COOLDOWN for a, b in zip(scans, scans[1:]) if v2_rollout._slot(a) != v2_rollout._slot(b))
     assert max(slots.count(slot) for slot in slots) <= 2
+
+
+def _reads_at(monkeypatch, capsys, history, stamps, at):
+    seen = []
+    original = v2_rollout._audit_history
+
+    def recording(now, self_id, event):
+        rows, complete = original(now, self_id, event)
+        if now == at:
+            seen.append(([(r["event"], r["created_at"], r["status"], r["conclusion"]) for r in rows], complete))
+        return rows, complete
+
+    monkeypatch.setattr(v2_rollout, "_audit_history", recording)
+    scans = _replay_decide(monkeypatch, capsys, history, stamps)
+    monkeypatch.setattr(v2_rollout, "_audit_history", original)
+    return seen, scans
 
 
 @pytest.mark.parametrize("tail", [False, True])
@@ -339,6 +362,44 @@ def test_indistinguishable_reads_at_0848_keep_the_slot(monkeypatch, capsys):
     assert original[-2:] == [_at(8, 47), _at(8, 48)]
     assert extra_scans[-2:] == [_at(8, 3), _at(8, 48)]
     _assert_no_empty_slot([_at(1, 0), *stamps], extra_scans)
+
+
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("burst_at", [(8, 3), (8, 4), (8, 5)], ids=["0803", "0804", "0805"])
+def test_skipped_push_keeps_the_eligible_slot_open(monkeypatch, capsys, burst_at, tail):
+    stamps = _read_cap_stamps((1, 46), 47, burst_at=burst_at)
+    scans = _replay_decide(monkeypatch, capsys, _manual_tail() if tail else [], stamps)
+    _assert_no_empty_slot(stamps, scans)
+    assert scans[-2:] == [_at(7, 46), _at(8, 48)]
+
+
+@pytest.mark.parametrize("burst_at", [(8, 4), (8, 5)], ids=["0804", "0805"])
+def test_identical_reads_choose_the_eligible_slot_over_cooldown(monkeypatch, capsys, burst_at):
+    original = _read_cap_stamps((1, 46), 47, burst_at=burst_at)
+    late = _read_cap_stamps((2, 19), 47, burst_at=burst_at)
+    (read, scans), (late_read, late_scans) = [_reads_at(monkeypatch, capsys, [], s, _at(8, 48)) for s in (original, late)]
+    assert read == late_read and len(read[0][0]) == 500 and not read[0][1]
+    assert scans[-2:] == [_at(7, 46), _at(8, 48)]
+    assert late_scans[-2:] == [_at(*burst_at), _at(8, 48)]
+    assert _at(8, 48) - _at(*burst_at) < v2_rollout.BURST_COOLDOWN
+    assert _misses_and_repeats(late, late_scans) == ([], 0)
+
+
+def test_dense_single_slot_burst_past_the_read_cap_scans_once(monkeypatch, capsys):
+    stamps = [_at(7, 47) + timedelta(seconds=7 * i) for i in range(503)]
+    scans = _replay_decide(monkeypatch, capsys, [], stamps)
+    assert scans == [_at(7, 47)]
+    assert _misses_and_repeats(stamps, scans) == ([], 0)
+
+
+def test_original_and_earlier_push_read_the_same_rows_at_0847(monkeypatch, capsys):
+    stamps = _read_cap_stamps((1, 46), 46)
+    earlier = [_at(1, 0), *stamps]
+    (read, original), (earlier_read, scans) = [_reads_at(monkeypatch, capsys, [], s, _at(8, 47)) for s in (stamps, earlier)]
+    assert read == earlier_read and len(read[0][0]) == 500 and not read[0][1]
+    assert original[-1:] == [_at(8, 48)]
+    assert scans[-2:] == [_at(8, 3), _at(8, 48)]
+    _assert_no_empty_slot(earlier, scans)
 
 
 def test_unsettled_truncated_history_reads_at_most_five_pages(monkeypatch):
