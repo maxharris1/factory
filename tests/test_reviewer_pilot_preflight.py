@@ -635,6 +635,7 @@ def test_no_call_export_accepts_normalized_execution_and_scope_aliases(
     ("executed-route-object-alone", "unverified-execution"),
     ("executed-route-object-flag", "unverified-execution"),
     ("executed-route-object-activity", "unverified-execution"),
+    ("executed-route-null-activity", "unverified-execution"),
     ("executed-route-object-other-alias", "fallback"),
     ("non-execution-pin-conflict", "unverified-execution"),
     ("invalid-row-timestamp", "missing-revision"),
@@ -684,6 +685,11 @@ def test_no_call_export_publishes_shortfalls_for_conflicting_first_rows(
         })
         for key in ("first_review_verdict", "reviewed_head"):
             outcomes["rows"][-1].pop(key, None)
+    elif scenario == "executed-route-null-activity":
+        outcomes["rows"].append({**row, "status": "running", "at": B + 0.5, "executed_route": None})
+        for key in ("first_review_verdict", "reviewed_head"):
+            outcomes["rows"][-1].pop(key, None)
+        row["executed"] = row.pop("executed_route")
     elif scenario == "executed-route-object-other-alias":
         row.update(executed_route={"harness": "codex", "model": "gpt-5"}, executed=CLAUDE)
     elif scenario in ("executed-route-null-alias", "executed-route-object-alias"):

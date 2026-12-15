@@ -554,12 +554,10 @@ def _route_label(spec: object) -> str | None:
 
 
 def _invalid_execution_route(row: Mapping[str, Any]) -> bool:
-    """A present canonical route must be a real route string; a null one counts as absent only without an alias."""
+    """A present canonical route, null included, must be a real route string."""
     if "executed_route" not in row:
         return False
     value = row["executed_route"]
-    if value is None:
-        return row.get("executed") is not None
     return not isinstance(value, str) or _norm_text(value) is None
 
 
