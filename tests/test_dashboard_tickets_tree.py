@@ -694,3 +694,79 @@ def test_tab_order_controls_then_each_band_pile_and_tiles_left_to_right(tmp_path
     assert ".mc-tt-pile:focus-visible" in tree_css
     assert ".mc-tt-tile:focus-visible" in tree_css
     assert '.mc-tt-tile[data-state="not-started"]:focus-visible' in tree_css
+
+
+PHONE_HARNESS = TREE_HARNESS.replace(
+    "eval(script);",
+    "const phone = {media: '', matches: true, listeners: [],\n"
+    "  addEventListener(type, fn) { if (type === 'change') phone.listeners.push(fn); }};\n"
+    "global.matchMedia = media => { phone.media = media; return phone; };\n"
+    "eval(script);",
+    1,
+).replace(
+    "    } else if (kind === 'poll') {",
+    "    } else if (kind === 'phone') {\n"
+    "      phone.matches = arg;\n"
+    "      phone.listeners.forEach(fn => fn({matches: arg, media: phone.media}));\n"
+    "    } else if (kind === 'poll') {",
+    1,
+)
+
+
+def _bands(view: dict) -> list[ET.Element]:
+    root = ET.fromstring(f"<div>{view['tree']}</div>")
+    return [n for n in root.iter("div") if n.get("class", "").split()[:1] == ["mc-tt-band"]]
+
+
+def _css_rules(selector_part: str) -> str:
+    css = read_asset("css/tickets_tree.css")
+    return "".join(body for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css) if selector_part in sel)
+
+
+@needs_node
+def test_under_700_wide_draws_label_strips_and_redraws_across_the_breakpoint(tmp_path: Path, seeded: dict) -> None:
+    snapshot = dict(seeded, tree=_pack(), generated_at_epoch=TREE_NOW)
+    actions = [["press", ["data-tk-view", "tree"]], ["view", None], ["phone", False], ["view", None],
+               ["phone", True], ["view", None]]
+    out = run_harness(tmp_path, PHONE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "tickets",
+                      TREE_IDS, actions)
+    phone, wide, back = _views(out)
+    compact = _layout(tmp_path, _pack(), compact=True, fn="treeLayout")
+    full = _layout(tmp_path, _pack(), fn="treeLayout")
+    assert phone["errors"] == wide["errors"] == back["errors"] == []
+
+    for view, layout in ((phone, compact), (wide, full), (back, compact)):
+        assert sorted(p for p in view["placed"] if p[0] == "a") == sorted(
+            ["a", t["key"], t["x"], t["y"], t["w"], t["h"]] for t in layout["tiles"])
+        assert view["scrollLeft"] == layout["scrollTo"]
+    assert {p[4] for p in phone["placed"]} == {208}
+
+    assert "CHAINS OF TICKETS" not in phone["tree"] and "CHAINS OF TICKETS" in wide["tree"]
+    assert "mc-tt-compact" in phone["tree"] and "mc-tt-compact" not in wide["tree"]
+    labels = [band.find("div[@class='mc-tt-label']") for band in _bands(phone)]
+    assert labels[0].findtext("div[@class='mc-tt-name']") == "Publish the tree block"
+    first = labels[0].find("div[@class='mc-tt-stats']")
+    assert [c.get("class") for c in first] == ["mc-tt-bar", "mc-tt-count"]
+    assert first.findtext("div[@class='mc-tt-count']").startswith("3 of 6 done")
+    assert not any(lab.find(".//span[@class='mc-tt-type']") is not None for lab in labels)
+    wide_first = _bands(wide)[0].find("div[@class='mc-tt-label']")
+    assert [c.get("class") for c in wide_first.find("div[@class='mc-tt-stats']")] == [
+        "mc-tt-type", "mc-tt-bar"]
+
+
+@needs_node
+def test_a_long_chain_name_under_700_wide_is_one_line_with_an_ellipsis(tmp_path: Path, seeded: dict) -> None:
+    long_name = "Publish the tree block " + "and keep every chain readable on a phone " * 4
+    tree = _pack()
+    tree["chains"][0]["name"] = long_name
+    snapshot = dict(seeded, tree=tree, generated_at_epoch=TREE_NOW)
+    out = run_harness(tmp_path, PHONE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "tickets",
+                      TREE_IDS, [["press", ["data-tk-view", "tree"]], ["view", None]])
+    (view,) = _views(out)
+    label = _bands(view)[0].find("div[@class='mc-tt-label']")
+    assert label.findtext("div[@class='mc-tt-name']") == long_name
+    name_rules = _css_rules(".mc-tt-compact .mc-tt-name")
+    for declaration in ("white-space:nowrap", "overflow:hidden", "text-overflow:ellipsis", "display:block"):
+        assert declaration in name_rules
+    assert "max-width:100cqw" in _css_rules(".mc-tt-compact .mc-tt-label")
+    assert "container-type:inline-size" in _css_rules(".mc-tk-body .mc-tt-compact")
