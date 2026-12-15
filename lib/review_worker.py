@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
 import math
@@ -20,7 +20,7 @@ from lib import harnesses
 from lib.eval_prompt_cost import ProviderUsage
 from lib.experiment_shadow import ModelDescriptor
 from lib.harness_env import ApproverProfileExposed, harness_env, harness_environ
-from lib.process_tree import RUN_TAG_ENV, Process, ProcessesUnknown, Tree
+from lib.process_tree import RUN_TAG_ENV, Process, ProcessesUnknown, Tree, processes
 from lib.review_calibration import VERDICTS
 from lib.reviewer_trial import Assessment, ReviewAdapter, ReviewRequest
 from lib.schema import MODEL_TOKEN
@@ -346,41 +346,68 @@ def parse_codex_stream(
     return disposition, usage, usage_coverage, None, "missing"
 
 
-def _signal(send: Callable[[int, int], None], target: int, signum: int) -> None:
-    try:
-        send(target, signum)
-    except OSError:
-        pass
+def _tags_readable() -> bool:
+    return os.path.isdir("/proc/self")
 
 
-def _terminate(proc: subprocess.Popen[bytes], tree: Tree, grace_seconds: float) -> None:
+def _pipe_holders(inodes: frozenset[int]) -> set[int]:
+    marks = {f"pipe:[{inode}]" for inode in inodes}
+    holders: set[int] = set()
     try:
-        members: dict[int, Process] | None = tree.track()
-    except ProcessesUnknown:
-        members = None
-    leader_alive = proc.poll() is None
-    if leader_alive or members is None or members:
-        group_is_ours = leader_alive or any(member.group == proc.pid for member in (members or {}).values())
-        if group_is_ours:
-            _signal(os.killpg, proc.pid, signal.SIGTERM)
-        for pid in members or ():
-            _signal(os.kill, pid, signal.SIGTERM)
-        deadline = time.monotonic() + grace_seconds
-        while (remaining := deadline - time.monotonic()) > 0:
+        names = os.listdir("/proc")
+    except OSError as exc:
+        raise ProcessesUnknown(f"cannot list /proc: {exc}") from exc
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            fds = os.listdir(f"/proc/{name}/fd")
+        except OSError:
+            continue
+        for fd in fds:
             try:
-                proc.wait(timeout=min(_POLL_INTERVAL_SECONDS, remaining))
-            except subprocess.TimeoutExpired:
-                continue
-            try:
-                if not tree.track():
+                if os.readlink(f"/proc/{name}/fd/{fd}") in marks:
+                    holders.add(int(name))
                     break
-            except ProcessesUnknown:
-                pass
-            time.sleep(min(_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
-    tree.end(lambda _msg: None)
+            except OSError:
+                continue
+    return holders
+
+
+def _tracking_scan(pipes: frozenset[int]) -> Callable[[str | None], dict[int, Process]]:
+    """A run's scan where every process holding one of its pipes counts as tagged."""
+    def scan(tag: str | None) -> dict[int, Process]:
+        if not _tags_readable():
+            raise ProcessesUnknown("run tags are unreadable without /proc")
+        listing = processes(tag)
+        holders = _pipe_holders(pipes) if pipes else set()
+        return {pid: replace(p, tagged=True) if pid in holders else p for pid, p in listing.items()}
+    return scan
+
+
+def _terminate(proc: subprocess.Popen[bytes], tree: Tree, deadline: float) -> bool:
+    """SIGKILL the worker's whole tree; whether a look after `deadline` at the latest found it gone."""
+    gone = expired = False
+    while not expired:
+        expired = time.monotonic() >= deadline
+        try:
+            if not tree.kill_round():
+                gone = True
+                break
+        except ProcessesUnknown:
+            pass
+        if not expired:
+            time.sleep(_POLL_INTERVAL_SECONDS)
     if proc.poll() is None:
-        _signal(os.killpg, proc.pid, signal.SIGKILL)
-    proc.wait()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=max(deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
+    except subprocess.TimeoutExpired:
+        return False
+    return gone
 
 
 def _run_worker(
@@ -389,12 +416,18 @@ def _run_worker(
 ) -> bytes:
     if cancel_event.is_set():
         raise InterruptedError("review worker cancelled")
+    try:
+        _tracking_scan(frozenset())(None)
+    except ProcessesUnknown as exc:
+        raise ValueError(f"review worker process tracking unavailable: {exc}") from exc
     tag = f"review-worker-{uuid.uuid4().hex}"
     proc = subprocess.Popen(
         list(argv), cwd=cwd, env={**env, RUN_TAG_ENV: tag}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, start_new_session=True,
     )
-    tree = Tree(proc.pid, tag, session=proc.pid)
+    assert proc.stdin is not None and proc.stdout is not None
+    pipes = frozenset(os.fstat(stream.fileno()).st_ino for stream in (proc.stdin, proc.stdout))
+    tree = Tree(proc.pid, tag, scan=_tracking_scan(pipes), session=proc.pid)
     stdout_chunks: list[bytes] = []
     overflow = threading.Event()
 
@@ -437,26 +470,30 @@ def _run_worker(
     next_track = 0.0
     try:
         while True:
-            now = time.monotonic()
-            if now >= next_track:
+            if time.monotonic() >= next_track:
                 tree.track_if_listable()
-                next_track = now + _TRACK_INTERVAL_SECONDS
+                next_track = time.monotonic() + _TRACK_INTERVAL_SECONDS
             if cancel_event.is_set():
                 raise InterruptedError("review worker cancelled")
             if overflow.is_set():
                 raise ValueError("review worker output exceeded its limit")
-            remaining = deadline - now
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("review worker timed out")
             try:
                 proc.wait(timeout=min(_POLL_INTERVAL_SECONDS, remaining))
-                break
             except subprocess.TimeoutExpired:
                 continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError("review worker timed out")
+            break
     finally:
-        _terminate(proc, tree, kill_grace_seconds)
+        teardown_deadline = time.monotonic() + kill_grace_seconds
+        gone = _terminate(proc, tree, teardown_deadline)
         for thread in threads:
-            thread.join()
+            thread.join(timeout=max(teardown_deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
+        if not gone or any(thread.is_alive() for thread in threads):
+            raise ValueError("review worker processes were not confirmed gone")
 
     if cancel_event.is_set():
         raise InterruptedError("review worker cancelled")
