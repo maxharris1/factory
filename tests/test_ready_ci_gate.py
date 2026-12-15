@@ -1617,3 +1617,254 @@ def test_main_repair_retries_transient_pre_dispatch_reads_without_duplicating_po
         assert lookups == [(FACTORY_REPO, "900")]
         assert dispatches == []
         assert outcomes == ["unavailable"]
+
+
+def test_main_repair_newer_partial_run_holds_pending_instead_of_borrowing_prior_run(
+    tmp_path: Path,
+) -> None:
+    board = RerunBoard(tmp_path)
+    board.factory = replace(board.factory, start_before_ci=True, required_checks=("test (*)",))
+    pr = board.open("42", HEAD, repo=FACTORY_REPO)
+    board.go(pr, "go")
+    board.poll()
+    board.finish("claude")
+    feed_main_fix(board, tmp_path, repo=FACTORY_REPO, ticket_id="42", issue=900)
+    dispatches = _wire_proof_dispatch(board)
+
+    routine_checks, routine_workflows = _routine_pr_checks()
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, routine_checks, routine_workflows)
+    ready = board.ready(pr, pr.head)
+    board.poll()
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.outcome(ready) is None
+
+    # Failed run 200 (shard 1 red, shards 2-8 green) plus a newer workflow_dispatch
+    # run 201 with only shards 1-6 green must not borrow shards 7-8 from run 200.
+    rows, workflows = _dispatched_shard_pages()
+    rows[-8]["conclusion"] = "failure"
+    run_201_partial = [
+        _repo_check_run(300 + shard, f"test ({shard}/8)", "success", "2026-11-25T01:45:00Z", 201)
+        for shard in range(1, 7)
+    ]
+    workflows_201 = [
+        *workflows,
+        wf_run(201, "workflow_dispatch", ".github/workflows/main.yml", "2026-11-25T01:44:55Z"),
+    ]
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, [*rows, *run_201_partial], workflows_201)
+    board.poll()
+
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+    assert board.state("42", repo=FACTORY_REPO)["review_round"] == 0
+    assert board.actions.notices == []
+    assert board.ci_wait() == ["ci-pending"]
+
+    # Adding green shard 7 and red shard 8 to run 201 reaches rerun and CI repair.
+    run_201_red = [
+        *run_201_partial,
+        _repo_check_run(307, "test (7/8)", "success", "2026-11-25T01:45:00Z", 201),
+        _repo_check_run(308, "test (8/8)", "failure", "2026-11-25T01:45:00Z", 201),
+    ]
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, [*rows, *run_201_red], workflows_201)
+    board.poll()
+
+    assert board.outcome(ready) is None
+    assert board.reruns == [(FACTORY_REPO, "201")]
+    assert board.ci_wait() == ["ci-rerun"]
+    assert board.jobs("review") == []
+    assert board.jobs("fix") == []
+
+    run_201_rerun_red = [
+        *run_201_partial,
+        _repo_check_run(307, "test (7/8)", "success", "2026-11-25T01:45:00Z", 201),
+        _repo_check_run(318, "test (8/8)", "failure", "2026-11-25T01:50:00Z", 201),
+    ]
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, [*rows, *run_201_rerun_red], workflows_201)
+    board.poll()
+
+    assert board.outcome(ready) == "queued-ci-fix"
+    assert board.jobs("review") == []
+    [fix] = board.jobs("fix")
+    evidence = json.loads(fix["detail"])["evidence"]["ci"]
+    assert [(job["check"], job["run_id"]) for job in evidence["jobs"]] == [("test (8/8)", "201")]
+
+
+def test_main_repair_multi_run_evidence_unannounced_rerun_and_non_fraction_groups(
+    tmp_path: Path,
+) -> None:
+    # 1. Control: all 8 shards green on run 201 after failed run 200 links only run 201.
+    board = RerunBoard(tmp_path / "control")
+    board.factory = replace(board.factory, start_before_ci=True, required_checks=("test (*)",))
+    pr = board.open("42", HEAD, repo=FACTORY_REPO)
+    board.go(pr, "go")
+    board.poll()
+    board.finish("claude")
+    feed_main_fix(board, tmp_path / "control", repo=FACTORY_REPO, ticket_id="42", issue=900)
+    _wire_proof_dispatch(board)
+
+    rows, workflows = _dispatched_shard_pages()
+    rows[-8]["conclusion"] = "failure"
+    run_201_green = [
+        _repo_check_run(300 + shard, f"test ({shard}/8)", "success", "2026-11-25T01:45:00Z", 201)
+        for shard in range(1, 9)
+    ]
+    workflows_201 = [
+        *workflows,
+        wf_run(201, "workflow_dispatch", ".github/workflows/main.yml", "2026-11-25T01:44:55Z"),
+    ]
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, [*rows, *run_201_green], workflows_201)
+    ready = board.ready(pr, pr.head)
+    board.poll()
+
+    assert board.outcome(ready) == "queued-review"
+    [review] = board.jobs("review")
+    assert json.loads(review["detail"])["round"] == "1/3"
+    assert len(board.actions.notices) == 1
+    notice = board.actions.notices[0]
+    assert f"https://github.com/{FACTORY_REPO}/actions/runs/201" in notice
+    assert f"https://github.com/{FACTORY_REPO}/actions/runs/200" not in notice
+    for shard in range(1, 9):
+        assert f"https://github.com/{FACTORY_REPO}/actions/runs/201/job/{300 + shard}" in notice
+
+    # 2. Unannounced green head: failed run 200 + partial run 201 holds; complete run 201 proves.
+    board.finish("codex")
+    pr.head = sha(2)
+    rows2, wf2 = _dispatched_shard_pages(head=pr.head)
+    rows2[-8]["conclusion"] = "failure"
+    run_201_partial_2 = [
+        _repo_check_run(
+            300 + shard, f"test ({shard}/8)", "success", "2026-11-25T01:45:00Z", 201, head=pr.head
+        )
+        for shard in range(1, 7)
+    ]
+    wf2_201 = [
+        *wf2,
+        wf_run(201, "workflow_dispatch", ".github/workflows/main.yml", "2026-11-25T01:44:55Z"),
+    ]
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, [*rows2, *run_201_partial_2], wf2_201, head=pr.head)
+    board.poll()
+
+    assert [job["head"] for job in board.jobs("review")] == [HEAD]
+    assert len(board.actions.notices) == 1
+
+    run_201_green_2 = [
+        *run_201_partial_2,
+        _repo_check_run(307, "test (7/8)", "success", "2026-11-25T01:45:00Z", 201, head=pr.head),
+        _repo_check_run(308, "test (8/8)", "success", "2026-11-25T01:45:00Z", 201, head=pr.head),
+    ]
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, [*rows2, *run_201_green_2], wf2_201, head=pr.head)
+    board.poll()
+
+    assert [job["head"] for job in board.jobs("review")] == [HEAD, pr.head]
+    assert len(board.actions.notices) == 2
+    assert f"https://github.com/{FACTORY_REPO}/actions/runs/201" in board.actions.notices[1]
+    assert f"https://github.com/{FACTORY_REPO}/actions/runs/200" not in board.actions.notices[1]
+
+    # 3. Post-CI-failure rerun path: partial run 201 must not reset recorded ci_events failure.
+    rerun_board = RerunBoard(tmp_path / "rerun")
+    rerun_board.factory = replace(
+        rerun_board.factory, start_before_ci=True, required_checks=("test (*)",)
+    )
+    rpr = rerun_board.open("42", HEAD, repo=FACTORY_REPO)
+    rerun_board.go(rpr, "go")
+    rerun_board.poll()
+    rerun_board.finish("claude")
+    feed_main_fix(rerun_board, tmp_path / "rerun", repo=FACTORY_REPO, ticket_id="42", issue=900)
+    _wire_proof_dispatch(rerun_board)
+
+    r_rows, r_wf = _dispatched_shard_pages()
+    r_rows[-8]["conclusion"] = "failure"
+    rpr.ci[rpr.head], _ = _poll_ci(rerun_board.queue.path, r_rows, r_wf)
+    r_ready = rerun_board.ready(rpr, rpr.head)
+    rerun_board.poll()
+    assert rerun_board.reruns == [(FACTORY_REPO, "200")]
+
+    r_rows_rerun, _ = _dispatched_shard_pages()
+    r_rows_rerun[-8] = _repo_check_run(211, "test (1/8)", "failure", "2026-11-25T01:42:00Z", 200)
+    rpr.ci[rpr.head], _ = _poll_ci(rerun_board.queue.path, r_rows_rerun, r_wf)
+    rerun_board.poll()
+    assert rerun_board.outcome(r_ready) == "queued-ci-fix"
+    rerun_board.finish("claude")
+
+    r_wf_201 = [
+        *r_wf,
+        wf_run(201, "workflow_dispatch", ".github/workflows/main.yml", "2026-11-25T01:44:55Z"),
+    ]
+    rpr.ci[rpr.head], _ = _poll_ci(
+        rerun_board.queue.path, [*r_rows_rerun, *run_201_green[:6]], r_wf_201
+    )
+    rerun_board.poll()
+
+    assert rerun_board.jobs("review") == []
+    assert rerun_board.actions.notices == []
+    with rerun_board.queue.connect() as connection:
+        ci_row = connection.execute(
+            "SELECT status, gate_count_after FROM ci_events WHERE ticket_id = '42' AND head = ?",
+            (rpr.head,),
+        ).fetchone()
+    assert (ci_row["status"], ci_row["gate_count_after"]) == ("failure", 1)
+
+    # 4. Non-fraction shards sharing a base run and multi-workflow required checks.
+    multi_board = RerunBoard(tmp_path / "multi")
+    multi_board.factory = replace(
+        multi_board.factory, start_before_ci=True, required_checks=("test (*)", "plan")
+    )
+    mpr = multi_board.open("42", HEAD, repo=FACTORY_REPO)
+    multi_board.go(mpr, "go")
+    multi_board.poll()
+    multi_board.finish("claude")
+    feed_main_fix(multi_board, tmp_path / "multi", repo=FACTORY_REPO, ticket_id="42", issue=900)
+    _wire_proof_dispatch(multi_board)
+    multi_board.base = {
+        **{
+            f"test ({shard})": BaseCheck(
+                f"test ({shard})", "success", "900", str(9000 + shard), sha(9)
+            )
+            for shard in range(1, 5)
+        },
+        "plan": BaseCheck("plan", "success", "901", "9101", sha(9)),
+    }
+
+    routine_m, wf_m = _routine_pr_checks()
+    nf_200 = [
+        _repo_check_run(201, "test (1)", "failure", "2026-11-25T01:40:00Z", 200),
+        _repo_check_run(202, "test (2)", "success", "2026-11-25T01:40:00Z", 200),
+        _repo_check_run(203, "test (3)", "success", "2026-11-25T01:40:00Z", 200),
+        _repo_check_run(204, "test (4)", "success", "2026-11-25T01:40:00Z", 200),
+    ]
+    nf_201_partial = [
+        _repo_check_run(301, "test (1)", "success", "2026-11-25T01:45:00Z", 201),
+        _repo_check_run(302, "test (2)", "success", "2026-11-25T01:45:00Z", 201),
+    ]
+    wf_m_201 = [
+        *wf_m,
+        wf_run(200, "workflow_dispatch", ".github/workflows/main.yml", "2026-11-25T01:39:55Z"),
+        wf_run(201, "workflow_dispatch", ".github/workflows/main.yml", "2026-11-25T01:44:55Z"),
+    ]
+    mpr.ci[mpr.head], _ = _poll_ci(
+        multi_board.queue.path, [*routine_m, *nf_200, *nf_201_partial], wf_m_201
+    )
+    m_ready = multi_board.ready(mpr, mpr.head)
+    multi_board.poll()
+
+    assert multi_board.outcome(m_ready) is None
+    assert multi_board.jobs("review") == []
+    assert multi_board.actions.notices == []
+
+    nf_201_full = [
+        *nf_201_partial,
+        _repo_check_run(303, "test (3)", "success", "2026-11-25T01:45:00Z", 201),
+        _repo_check_run(304, "test (4)", "success", "2026-11-25T01:45:00Z", 201),
+    ]
+    mpr.ci[mpr.head], _ = _poll_ci(
+        multi_board.queue.path, [*routine_m, *nf_200, *nf_201_full], wf_m_201
+    )
+    multi_board.poll()
+
+    assert multi_board.outcome(m_ready) == "queued-review"
+    assert len(multi_board.actions.notices) == 1
+    m_notice = multi_board.actions.notices[0]
+    assert f"https://github.com/{FACTORY_REPO}/actions/runs/100" in m_notice
+    assert f"https://github.com/{FACTORY_REPO}/actions/runs/201" in m_notice
+    assert f"https://github.com/{FACTORY_REPO}/actions/runs/200" not in m_notice

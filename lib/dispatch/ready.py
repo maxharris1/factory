@@ -374,12 +374,12 @@ class ReadyMixin:
                 review_round,
                 workflow_state=state if state in FIX_REPLAY_STATES else "fixing",
             )
-        main_fix_proof = False
+        proof_rows: tuple[CheckRow, ...] | None = None
         if gate_red is None and covering is None:
             proved = self._main_fix_proof(ticket, head, result)
             if isinstance(proved, str):
                 return False, proved
-            result, main_fix_proof = proved
+            result, proof_rows = proved
             pending = result is None or result.status == "pending"
         if pending:
             if covering is not None:
@@ -421,12 +421,11 @@ class ReadyMixin:
         )
         generation = self._generation(ticket.repo, ticket.ticket_id)
         if covering is None and recorded_status in ("pending", "success", "not-run"):
-            if main_fix_proof:
+            if proof_rows is not None:
                 self._require_cross_family_review(ticket, comment.id)
                 _, completed_rounds = self._review_context(ticket)
                 if rebase is not None or completed_rounds + 1 <= self._effective_cap(ticket):
-                    assert result is not None
-                    if not self._post_main_fix_proof_evidence(ticket, head, result):
+                    if not self._post_main_fix_proof_evidence(ticket, head, proof_rows):
                         return False, "ci-pending"
             queued, answered = self._queue_review(
                 ticket,
@@ -1265,30 +1264,43 @@ class ReadyMixin:
                 f"fresh CI run for {stale} refused{why}"
             )
 
-    def _main_fix_proof(
-        self, ticket: TrackedTicket, head: str, result: CIResult | None
-    ) -> tuple[CIResult | None, bool] | str:
-        required = ticket.factory.required_checks
-        if not required or ticket.no_ci_base is not None:
-            return result, False
+    def _main_fix_proof_branch(self, ticket: TrackedTicket) -> str | None:
+        if not ticket.factory.required_checks or ticket.no_ci_base is not None:
+            return None
         lookup = getattr(self.feeder, "main_fix_branch", None)
         if lookup is None:
-            return result, False
-        branch = lookup(ticket.repo, ticket.ticket_id)
+            return None
+        return lookup(ticket.repo, ticket.ticket_id)
+
+    def _main_fix_proof_ready(self, ticket: TrackedTicket, result: CIResult) -> bool:
+        if self._main_fix_proof_branch(ticket) is None:
+            return True
+        if not result.reported or not result.observation_complete:
+            return False
+        return self._main_fix_proof_rows(ticket, ticket.factory.required_checks, result) is not None
+
+    def _main_fix_proof(
+        self, ticket: TrackedTicket, head: str, result: CIResult | None
+    ) -> tuple[CIResult | None, tuple[CheckRow, ...] | None] | str:
+        branch = self._main_fix_proof_branch(ticket)
         if branch is None:
-            return result, False
+            return result, None
+        required = ticket.factory.required_checks
         if result is not None and result.status == "failure":
-            return result, False
+            return result, None
         if result is None or not result.reported or not result.observation_complete:
             return "ci-pending"
         verdict = ci_required(result, required)
         if verdict.status == "failure":
-            return verdict, False
+            return verdict, None
         if verdict.status == "success":
-            if result.status == "success" and self._main_fix_shards_complete(
-                ticket, required, result
-            ):
-                return result, True
+            proof_rows = (
+                self._main_fix_proof_rows(ticket, required, result)
+                if result.status == "success"
+                else None
+            )
+            if proof_rows is not None:
+                return result, proof_rows
             return "ci-pending"
         missing_globs = tuple(
             glob for glob in required if f"{glob} (not reported)" in verdict.pending
@@ -1297,26 +1309,14 @@ class ReadyMixin:
             self._dispatch_main_fix_proof(ticket, head, branch, missing_globs)
         return "ci-pending"
 
-    def _main_fix_shards_complete(
+    def _main_fix_proof_rows(
         self, ticket: TrackedTicket, required: tuple[str, ...], result: CIResult
-    ) -> bool:
+    ) -> tuple[CheckRow, ...] | None:
         base_branch = ticket.pr_base or ticket.factory.base_branch
         base = self._base_checks_for(ticket.repo, base_branch)
         if base is None:
-            return False
-        expected: set[str] = set()
-        for glob in required:
-            matched = {name for name in base if fnmatchcase(name, glob)}
-            if not matched:
-                return False
-            expected.update(matched)
-        latest = _latest_required_checks(result, required)
-        if not latest or any(row.conclusion != "success" for row in latest.values()):
-            return False
-        expected.update(_shard_family_expected(latest))
-        return all(
-            name in latest and latest[name].conclusion == "success" for name in expected
-        )
+            return None
+        return _select_required_proof_rows(result, required, base)
 
     def _dispatch_main_fix_proof(
         self,
@@ -1451,11 +1451,9 @@ class ReadyMixin:
             )
 
     def _post_main_fix_proof_evidence(
-        self, ticket: TrackedTicket, head: str, result: CIResult
+        self, ticket: TrackedTicket, head: str, proof_rows: tuple[CheckRow, ...]
     ) -> bool:
-        body, marker = _main_fix_proof_comment(
-            ticket.repo, head, result, ticket.factory.required_checks
-        )
+        body, marker = _main_fix_proof_comment(ticket.repo, head, proof_rows)
         try:
             self._review_actions(ticket).comment_once(ticket, body, marker)
         except Exception as exc:
@@ -1638,7 +1636,7 @@ class ReadyMixin:
         proved = self._main_fix_proof(ticket, head, result)
         if isinstance(proved, str):
             return
-        result, main_fix_proof = proved
+        result, proof_rows = proved
         if result is None or result.status != "success":
             return
         if self.feeder is not None:
@@ -1671,7 +1669,9 @@ class ReadyMixin:
             except RouteError as error:
                 self._reject_route(ticket, error)
                 return
-            if main_fix_proof and not self._post_main_fix_proof_evidence(ticket, head, result):
+            if proof_rows is not None and not self._post_main_fix_proof_evidence(
+                ticket, head, proof_rows
+            ):
                 return
             self._record_ci_result(ticket, head, "success")
             self._queue_review(
@@ -1712,7 +1712,7 @@ class ReadyMixin:
         if result is None or result.status != "success" or self._is_stuck(ticket):
             return
         state = self._review_context(ticket)[0]
-        if state not in TERMINAL_STATES:
+        if state not in TERMINAL_STATES and self._main_fix_proof_ready(ticket, result):
             with self._connect() as connection:
                 failed = connection.execute(
                     """
@@ -2824,10 +2824,27 @@ def _shard_sort_key(name: str) -> tuple[tuple[int, int | str], ...]:
     )
 
 
-def _check_row_order(row: CheckRow) -> tuple[int, int]:
-    run = int(row.run_id) if row.run_id and row.run_id.isdigit() else -1
+def _check_run_key(row: CheckRow) -> str:
+    if row.run_id:
+        return f"actions-run:{row.run_id}"
+    if row.workflow and not row.workflow.startswith("check:"):
+        return row.workflow
+    return ""
+
+
+def _workflow_num(workflow: str) -> int:
+    if workflow.startswith(("actions-run:", "suite:")):
+        suffix = workflow.partition(":")[2]
+        if suffix.isdigit():
+            return int(suffix)
+    return -1
+
+
+def _check_row_order(row: CheckRow) -> tuple[int, float, int]:
+    run = int(row.run_id) if row.run_id and row.run_id.isdigit() else _workflow_num(row.workflow)
+    started = row.started_at if row.started_at is not None else -1.0
     check = int(row.check_id) if row.check_id and row.check_id.isdigit() else -1
-    return run, check
+    return run, started, check
 
 
 def _is_transient_proof_error(exc: Exception) -> bool:
@@ -2839,36 +2856,119 @@ def _is_transient_proof_error(exc: Exception) -> bool:
     return isinstance(exc, (OSError, TimeoutError))
 
 
-def _latest_required_checks(result: CIResult, required: tuple[str, ...]) -> dict[str, CheckRow]:
-    latest: dict[str, CheckRow] = {}
-    for row in result.gate_checks:
-        if not any(fnmatchcase(row.name, glob) for glob in required):
-            continue
-        current = latest.get(row.name)
-        if current is None or _check_row_order(row) > _check_row_order(current):
-            latest[row.name] = row
-    return latest
+def _shard_family_key(name: str) -> tuple[str, int, str] | None:
+    match = _SHARD_FRACTION.fullmatch(name)
+    if match is None:
+        return None
+    prefix, index_str, total_str, suffix = match.groups()
+    index, total = int(index_str), int(total_str)
+    if 1 <= index <= total:
+        return prefix, total, suffix
+    return None
 
 
 def _shard_family_expected(names: Iterable[str]) -> set[str]:
     expected: set[str] = set()
     for name in names:
-        match = _SHARD_FRACTION.fullmatch(name)
-        if match is None:
+        family = _shard_family_key(name)
+        if family is None:
             continue
-        prefix, index_str, total_str, suffix = match.groups()
-        index, total = int(index_str), int(total_str)
-        if 1 <= index <= total:
-            for shard in range(1, total + 1):
-                expected.add(f"{prefix}({shard}/{total}){suffix}")
+        prefix, total, suffix = family
+        for shard in range(1, total + 1):
+            expected.add(f"{prefix}({shard}/{total}){suffix}")
     return expected
 
 
+def _select_required_proof_rows(
+    result: CIResult,
+    required: tuple[str, ...],
+    base: Mapping[str, BaseCheck],
+) -> tuple[CheckRow, ...] | None:
+    expected: set[str] = set()
+    for glob in required:
+        matched = {name for name in base if fnmatchcase(name, glob)}
+        if not matched:
+            return None
+        expected.update(matched)
+    matching = [
+        row
+        for row in result.gate_checks
+        if any(fnmatchcase(row.name, glob) for glob in required)
+    ]
+    if not matching:
+        return None
+    expected.update(_shard_family_expected(expected))
+    expected.update(_shard_family_expected(row.name for row in matching))
+
+    all_names = expected | {row.name for row in matching}
+    parent = {name: name for name in all_names}
+
+    def find(name: str) -> str:
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    def union(left: str, right: str) -> None:
+        root_left, root_right = find(left), find(right)
+        if root_left != root_right:
+            parent[root_right] = root_left
+
+    by_family: dict[tuple[str, int, str], str] = {}
+    for name in all_names:
+        family = _shard_family_key(name)
+        if family is not None:
+            union(by_family.setdefault(family, name), name)
+
+    by_base_run: dict[str, str] = {}
+    for name in expected:
+        base_check = base.get(name)
+        if base_check is not None and base_check.run_id:
+            union(by_base_run.setdefault(base_check.run_id, name), name)
+
+    by_pr_run_glob: dict[tuple[str, str], str] = {}
+    for row in matching:
+        run_key = _check_run_key(row)
+        if not run_key:
+            continue
+        for glob in required:
+            if fnmatchcase(row.name, glob):
+                union(by_pr_run_glob.setdefault((run_key, glob), row.name), row.name)
+
+    groups: dict[str, set[str]] = {}
+    for name in all_names:
+        groups.setdefault(find(name), set()).add(name)
+
+    selected: dict[str, CheckRow] = {}
+    for members in groups.values():
+        group_rows = [row for row in matching if row.name in members]
+        if not group_rows:
+            return None
+        by_run: dict[str, list[CheckRow]] = {}
+        for row in group_rows:
+            by_run.setdefault(_check_run_key(row), []).append(row)
+        newest_rows = max(
+            by_run.values(),
+            key=lambda rows: max(_check_row_order(row) for row in rows),
+        )
+        run_latest: dict[str, CheckRow] = {}
+        for row in newest_rows:
+            current = run_latest.get(row.name)
+            if current is None or _check_row_order(row) > _check_row_order(current):
+                run_latest[row.name] = row
+        if any(row.conclusion != "success" for row in run_latest.values()):
+            return None
+        if not all(name in run_latest for name in members & expected):
+            return None
+        selected.update(run_latest)
+
+    return tuple(selected[name] for name in sorted(selected, key=_shard_sort_key))
+
+
 def _main_fix_proof_comment(
-    repo: str, head: str, result: CIResult, required: tuple[str, ...]
+    repo: str, head: str, proof_rows: tuple[CheckRow, ...]
 ) -> tuple[str, str]:
-    latest = _latest_required_checks(result, required)
-    shards = [latest[name] for name in sorted(latest, key=_shard_sort_key)]
+    shards = sorted(proof_rows, key=lambda row: _shard_sort_key(row.name))
     run_urls = [
         f"https://github.com/{repo}/actions/runs/{run_id}"
         for run_id in dict.fromkeys(row.run_id for row in shards if row.run_id)
