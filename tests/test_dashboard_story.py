@@ -442,13 +442,13 @@ def test_opening_a_review_row_reads_its_verdict_once_and_shows_each_blocking_fin
 
 
 @needs_node
-def test_a_closed_review_row_is_not_read(tmp_path: Path) -> None:
+def test_a_closed_review_row_stays_closed_and_the_band_reads_its_verdict_once(tmp_path: Path) -> None:
     out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED), [["settle", None]],
                {"/api/ask": {"status": 200, "body": REVISE}})
     row = _review(out, 2)
     assert re.search(r'<details class="st-verdict"[^>]*>', row["markup"])
     assert 'open=""' not in row["markup"]
-    assert out["asks"] == []
+    assert out["asks"] == ["/api/ask?repo=maxharris1%2Fcleffy&id=9002"]
 
 
 @needs_node
