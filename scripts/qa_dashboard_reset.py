@@ -24,8 +24,12 @@ DIR/diagnostic.json instead, at most 4096 bytes and holding counts only:
     {"lane", "run_id", "ticket", "step", "probe_written", "error",
      "evidence": <lib.qa_fixture_db.evidence record> | null}
 
-`probe_written` says whether the lane needs `reset`. A record over the cap keeps
-only the changed tables and adds "unchanged_tables", then drops `evidence`.
+`error` is the exception class, plus the message only for this script's own
+mismatches and refusals, which never quote a row. `probe_written` records only
+whether this attempt wrote the probe, not the lane's state: an earlier attempt
+or an out-of-band edit can leave it dirty either way. After any exit 1, run
+`reset` before the next roundtrip. A record over the cap keeps only the changed
+tables and adds "unchanged_tables", then drops `evidence`.
 
 `reset` restores the baseline and checks ticket #4's title the same way.
 
@@ -71,7 +75,9 @@ class Mismatch(Exception):
 
 class StepFailed(Exception):
     def __init__(self, step: str, cause: Exception) -> None:
-        self.step, self.error = step, f"{type(cause).__name__}: {str(cause)[:ERROR_CAP]}"
+        self.step, self.error = step, type(cause).__name__
+        if isinstance(cause, (Mismatch, FixtureRefused)):
+            self.error += f": {str(cause)[:ERROR_CAP]}"
         super().__init__(f"{step}: {self.error}")
 
 
@@ -288,7 +294,11 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         handle = LaneHandle(args.lane, args.run_id, root, root / DB_NAME)
         if args.command == "roundtrip":
             out = _target(args.out, env)
-            roundtrip(handle, out, env)
+            try:
+                roundtrip(handle, out, env)
+            except StepFailed as exc:
+                print(f"failed at {exc}; run reset before the next roundtrip", file=sys.stderr)
+                return 1
             print(f"roundtrip verified: {out / OUTPUT_NAME}")
         else:
             reset(handle, env)

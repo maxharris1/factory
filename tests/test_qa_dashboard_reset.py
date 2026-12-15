@@ -359,8 +359,7 @@ def test_partial_failure_leaves_a_bounded_diagnostic_and_recovers(
     assert SEEDED.encode() not in raw and PROBE.encode() not in raw
     diagnostic = json.loads(raw)
     assert (diagnostic["step"], diagnostic["probe_written"]) == ("restore", True)
-    assert diagnostic["error"].startswith("OperationalError: ")
-    assert len(diagnostic["error"]) <= len("OperationalError: ") + 300
+    assert diagnostic["error"] == "OperationalError"
     qa_fixture_db.check_record(diagnostic["evidence"])
     assert diagnostic["evidence"]["tables"]["feeder_items"]["changed"] is True
     assert tree(b) == other
@@ -462,3 +461,40 @@ def test_seed_refuses_a_non_empty_or_live_root(
 
     assert reason in capsys.readouterr().err
     assert tree(tmp_path) == before
+
+
+def test_diagnostic_error_never_quotes_row_values(tmp_path: Path, env: dict[str, str]) -> None:
+    root, out = tmp_path / "lane", tmp_path / "out"
+    assert qa_dashboard_reset.main(["seed", *lane_args(root)], env=env) == 0
+    with sqlite3.connect(root / "orch.db") as conn:
+        conn.execute("UPDATE qa_runs SET round = 'draft QA notes' WHERE ticket_id = '5'")
+    conn.close()
+
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(out)], env=env) == 1
+
+    raw = (out / "diagnostic.json").read_bytes()
+    assert b"draft QA notes" not in raw
+    assert json.loads(raw)["error"] == "ValueError"
+
+
+def test_every_failed_roundtrip_is_told_to_reset_before_retrying(
+    tmp_path: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "lane"
+    assert qa_dashboard_reset.main(["seed", *lane_args(root)], env=env) == 0
+    handle = qa_fixture_db.LaneHandle("dashboard", "run-1", root.resolve(), root.resolve() / "orch.db")
+    baseline = qa_fixture_db._baseline(handle)[0]
+    saved = baseline.read_bytes()
+    baseline.write_bytes(b"not a sqlite database" * 100)
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(tmp_path / "out1")], env=env) == 1
+    baseline.write_bytes(saved)
+    capsys.readouterr()
+
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(tmp_path / "out2")], env=env) == 1
+
+    diagnostic = json.loads((tmp_path / "out2" / "diagnostic.json").read_text())
+    assert (diagnostic["step"], diagnostic["probe_written"]) == ("read-before", False)
+    assert "run reset before the next roundtrip" in capsys.readouterr().err
+    assert "says whether the lane needs" not in (qa_dashboard_reset.__doc__ or "")
+    assert qa_dashboard_reset.main(["reset", *lane_args(root)], env=env) == 0
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(tmp_path / "out3")], env=env) == 0
