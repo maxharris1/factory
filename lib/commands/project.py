@@ -14,7 +14,7 @@ from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal, NewType, Union, get_args, get_origin, get_type_hints
+from typing import Any, Literal, NamedTuple, NewType, Union, get_args, get_origin, get_type_hints
 
 import yaml
 
@@ -65,13 +65,21 @@ from lib.ticket_check_git import GitCheckoutError, git_tree_blobs, resolve_check
 
 SECTIONS = ("Vision", "Users", "Exclusions", "Proof journeys", "Open decisions")
 _NAMES = {name.casefold(): name for name in SECTIONS}
-# A recorded stage survives only while each of its (own path, upstream path) values still match.
-_Stage = tuple[str, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]]
+
+
+class _Link(NamedTuple):
+    own: tuple[str, ...]
+    upstream: tuple[str, ...]
+
+
+_MANIFEST_SHA = ("manifest", "sha256")
+_PLAN_DIGEST = ("plan", "digest")
+_Stage = tuple[str, tuple[_Link, ...]]
 _STAGES: tuple[_Stage, ...] = (
-    ("plan", ((("manifest_sha256",), ("manifest", "sha256")), (("plan", "revision"), ("discovery", "revision")))),
-    ("approval", ((("digest",), ("plan", "digest")),)),
-    ("apply", ((("digest",), ("plan", "digest")),)),
-    ("activation", ((("plan_digest",), ("plan", "digest")), (("manifest_sha256",), ("manifest", "sha256")))),
+    ("plan", (_Link(("manifest_sha256",), _MANIFEST_SHA), _Link(("plan", "revision"), ("discovery", "revision")))),
+    ("approval", (_Link(("digest",), _PLAN_DIGEST),)),
+    ("apply", (_Link(("digest",), _PLAN_DIGEST),)),
+    ("activation", (_Link(("plan_digest",), _PLAN_DIGEST), _Link(("manifest_sha256",), _MANIFEST_SHA))),
 )
 _REDO = {"plan": "plan", "approval": "apply", "apply": "apply", "activation": "activate"}
 _ABSENT = object()
@@ -425,8 +433,8 @@ def _at(value: object, path: tuple[str, ...], missing: object) -> object:
 def _reconcile(progress: Mapping[str, Any], stages: tuple[_Stage, ...] = _STAGES) -> tuple[dict[str, Any], list[str]]:
     kept = dict(progress)
     dropped = []
-    for name, keys in stages:
-        if name in kept and any(_at(kept[name], own, _ABSENT) != _at(kept, up, None) for own, up in keys):
+    for name, links in stages:
+        if name in kept and any(_at(kept[name], link.own, _ABSENT) != _at(kept, link.upstream, None) for link in links):
             del kept[name]
             dropped.append(name)
     return kept, dropped
