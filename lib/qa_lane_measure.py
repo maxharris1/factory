@@ -598,6 +598,12 @@ def measure(
         raise ValueError("probes must be LaneProbes")
     if target.handle is not None and (target.handle.lane, target.handle.run_id) != (binding.lane, binding.run_id):
         raise ValueError("fixture handle belongs to another lane or run")
+    paths = [binding.owner.root]
+    if target.handle is not None:
+        paths += [str(target.handle.root), str(target.handle.db)]
+    state_dirs = production_state_dirs(target.env, target.queue_db)
+    if any(overlaps_production_state(Path(path), state_dirs) for path in paths):
+        raise ValueError("scratch path leaves the lane or overlaps production state")
 
     job = probe_job_for(binding.runner, qa, binding.lane, binding.run_id, browser=target.browser)
     app_services = _probe_app_services(binding, target, probes)
@@ -633,9 +639,6 @@ def measure(
         complete=True,
         diagnostics=(),
     )
-    paths = [binding.owner.root]
-    if target.handle is not None:
-        paths += [str(target.handle.root), str(target.handle.db)]
     if artifact_dir is not None and results[caps.ARTIFACTS][0] == MEASURED:
         paths.append(artifact_dir)
     scratch = ScratchResources(binding.lane, binding.run_id, tuple(dict.fromkeys(paths)))

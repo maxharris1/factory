@@ -1156,6 +1156,27 @@ def test_measure_fixture_stale_row_fails_isolation_before_reset(tmp_path: Path, 
     assert qa_fixture_db.aggregate(handle, env=env) == baseline
 
 
+@pytest.mark.parametrize("via", ["queue_db", "env"])
+def test_measure_refuses_production_fixture_before_mutation(tmp_path: Path, env: dict[str, str], via: str) -> None:
+    handle, baseline = _fixture_lane(tmp_path, env)
+    with sqlite3.connect(handle.db) as conn:
+        conn.execute("INSERT INTO items (value) VALUES ('post-snapshot')")
+    conn.close()
+    target = _fixture_target(handle, baseline, env)
+    if via == "queue_db":
+        target = replace(target, queue_db=handle.db)
+    else:
+        target = replace(target, env={**env, "ORCH_DB": str(handle.db)})
+
+    with pytest.raises(ValueError, match="overlaps production state"):
+        measure(_binding(tmp_path), target, _qa_config(), probes=_probes())
+
+    with sqlite3.connect(handle.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM items").fetchone() == (3,)
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'qa_reset_probe'").fetchall() == []
+    conn.close()
+
+
 def test_measure_fixture_evidence_follows_runner_limitation(tmp_path: Path, env: dict[str, str]) -> None:
     handle, baseline = _fixture_lane(tmp_path, env)
     binding = _binding(tmp_path, runner="claude-cloud")
