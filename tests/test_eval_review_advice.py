@@ -303,3 +303,33 @@ def test_running_the_evaluation_leaves_production_prompts_byte_identical():
     assert {path: path.read_bytes() for path in PRODUCTION} == before
     assert era.production_sources() == sources
     assert "Could delete: <code this PR could have deleted" in sources["brief"]
+
+
+def test_an_arm_from_another_frozen_input_is_never_scored_as_the_pair():
+    variants, arms, _, adjudications, (branch, clean, defect) = _setup()
+    other = _events(PATCH, tuple(replace(event, head="d" * 40) if event.head == HEAD else event for event in EVENTS))
+    rebuilt, _ = era.build_arms(_sample("2", events=other), variants, salt="s")
+    original = _arm(arms, defect, "omission")
+    impostor = _arm(rebuilt, defect, "omission")
+    assert impostor.input_sha256 != original.input_sha256
+    assert impostor.arm_id != original.arm_id
+
+    swapped = [impostor if arm is original else arm for arm in arms]
+    outputs = [era.ReviewOutput(arm.arm_id, "approve", "Size: 1.") for arm in swapped]
+    audits = [era.audit_delivery(arm, _delivery(arm)) for arm in swapped]
+    for order in (swapped, swapped[::-1]):
+        report = era.compare(order, outputs, audits, adjudications, era.blind(order, outputs, salt="s"), {})
+        assert [(row.case_id, row.reason) for row in report.excluded] == [(defect, "mismatched-input")]
+        assert [score.cases for score in report.scores] == [2, 2]
+
+    forged = [replace(original, payload=impostor.payload) if arm is original else arm for arm in arms]
+    outputs = [era.ReviewOutput(arm.arm_id, "approve", "Size: 1.") for arm in forged]
+    audits = [era.audit_delivery(arm, _delivery(arm)) for arm in forged]
+    report = era.compare(forged, outputs, audits, adjudications, era.blind(forged, outputs, salt="s"), {})
+    assert [(row.case_id, row.reason) for row in report.excluded] == [(defect, "mismatched-input")]
+
+    sample = _sample("2")
+    case = sample.cases[0]
+    drifted = replace(case, challengers=tuple(replace(c, payload=impostor.payload) for c in case.challengers))
+    arms, excluded = era.build_arms(replace(sample, cases=(drifted,)), variants, salt="s")
+    assert not arms and [(row.case_id, row.reason) for row in excluded] == [(case.case_id, "mismatched-input")]

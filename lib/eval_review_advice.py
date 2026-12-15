@@ -101,6 +101,10 @@ def build_variants(sources: Mapping[str, str]) -> Variants:
     return Variants(control, omission, "\n".join(diff) + "\n")
 
 
+def _frozen(payload: str, input_sha256: str) -> bool:
+    return hashlib.sha256(payload.encode()).hexdigest() == input_sha256
+
+
 @dataclass(frozen=True)
 class Arm:
     arm_id: str
@@ -125,12 +129,15 @@ def build_arms(
         if not payloads:
             excluded.append(Exclusion(case.case_id, "no-eligible-reviewer"))
             continue
-        payload = payloads.pop()
+        if len(payloads) != 1 or not _frozen(payload := payloads.pop(), case.input_sha256):
+            excluded.append(Exclusion(case.case_id, "mismatched-input"))
+            continue
         if leaks_deletion_request(payload):
             excluded.append(Exclusion(case.case_id, "deletion-example-in-input"))
             continue
         for variant in VARIANTS:
-            arm_id = hashlib.sha256(f"{salt}\x1f{case.case_id}\x1f{variant}".encode()).hexdigest()[:16]
+            key = f"{salt}\x1f{case.case_id}\x1f{case.input_sha256}\x1f{variant}"
+            arm_id = hashlib.sha256(key.encode()).hexdigest()[:16]
             arms.append(Arm(arm_id, case.case_id, variant, case.input_sha256, payload, getattr(variants, variant)))
     return tuple(arms), tuple(excluded)
 
@@ -324,6 +331,9 @@ def compare(
     excluded: list[Exclusion] = []
     scored: list[Arm] = []
     for case_id, pair in sorted(by_case.items()):
+        if len({arm.input_sha256 for arm in pair}) != 1 or not all(_frozen(a.payload, a.input_sha256) for a in pair):
+            excluded.append(Exclusion(case_id, "mismatched-input"))
+            continue
         if case_id in known:
             diff = json.loads(pair[0].payload).get("diff", "")
             unanchored = sorted(ref for ref, line in known[case_id].anchors.items() if line not in diff)
