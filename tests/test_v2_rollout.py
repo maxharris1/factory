@@ -181,6 +181,135 @@ def test_push_burst_crossing_fallback_boundary_scans_once(with_receipt):
     assert scans == [42]
 
 
+def _replay_pushes(history: list[dict], stamps: list[str]) -> list[str]:
+    scans = []
+    for run_id, stamp in enumerate(stamps, start=1000):
+        hour, minute = map(int, stamp.split(":"))
+        at = NOW.replace(hour=hour, minute=minute)
+        history.insert(0, audit_run(run_id, "push", at, conclusion=None, status="in_progress"))
+        if v2_rollout.delivery(history, at, run_id).scan:
+            scans.append(stamp)
+        history[0] = audit_run(run_id, "push", at)
+    return scans
+
+
+def test_sparse_pushes_without_receipts_respect_fallback_cooldown():
+    assert _replay_pushes([], ["01:46", "01:47", "02:46", "02:47"]) == ["01:46", "02:46"]
+
+    manual = NOW.replace(minute=45)
+    history = [audit_run(1, "workflow_dispatch", manual)]
+    history += [audit_run(2 + i, "push", manual - timedelta(minutes=1 + i), conclusion="cancelled") for i in range(95)]
+    assert _replay_pushes(history, ["03:46", "03:47", "04:46", "04:47"]) == ["03:46", "04:46"]
+    assert len(history) == 100
+
+
+def _replay_decide(monkeypatch, capsys, history: list[dict], stamps: list[datetime]) -> list[datetime]:
+    def read(path):
+        page = int(path.partition("&page=")[2] or "1")
+        return {"workflow_runs": history[(page - 1) * 100 : page * 100]}
+
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    scans = []
+    for run_id, at in enumerate(stamps, start=1000):
+        history.insert(0, audit_run(run_id, "push", at, conclusion=None, status="in_progress"))
+        monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
+        assert v2_rollout.decide(at) == 0
+        if capsys.readouterr().out == "scan=true\n":
+            scans.append(at)
+        history[0] = audit_run(run_id, "push", at)
+    return scans
+
+
+def test_full_first_page_with_end_of_history_keeps_oldest_fallback(monkeypatch, capsys):
+    at = NOW.replace(hour=1, minute=46)
+    dense = [NOW.replace(hour=2, minute=47) + timedelta(seconds=10 * i) for i in range(18 * 6 + 1)]
+    stamps = [at, NOW.replace(hour=2, minute=20), *dense]
+    assert dense[-1] == NOW.replace(hour=3, minute=5)
+    assert _replay_decide(monkeypatch, capsys, [], stamps) == [at, dense[0]]
+
+    cancelled = [NOW.replace(minute=58) + timedelta(seconds=30 * i) for i in range(96)]
+    assert cancelled[-1] == NOW.replace(hour=1, minute=45, second=30)
+    history = [audit_run(i, "push", t, conclusion="cancelled") for i, t in enumerate(reversed(cancelled), start=1)]
+    pushes = [NOW.replace(hour=h, minute=m) for h, m in [(1, 46), (2, 3), (2, 47), (2, 48)]]
+    assert _replay_decide(monkeypatch, capsys, history, pushes) == [pushes[0], pushes[2]]
+    assert len(history) == 100
+
+
+def test_four_hour_read_stop_keeps_cooldown_from_older_scan(monkeypatch, capsys):
+    def at(hour, minute, second=0):
+        return NOW.replace(hour=hour, minute=minute, second=second)
+
+    def every_30s(start, end):
+        return [start + timedelta(seconds=30 * i) for i in range(int((end - start).total_seconds()) // 30 + 1)]
+
+    stamps = [
+        at(1, 46),
+        *every_30s(at(2, 20), at(2, 25, 30)),
+        *every_30s(at(2, 46), at(3, 30, 30)),
+        at(3, 46),
+        *every_30s(at(4, 0), at(4, 46)),
+        at(5, 3),
+        at(5, 47),
+        at(5, 48),
+    ]
+    assert len(stamps) == 200
+    scans = _replay_decide(monkeypatch, capsys, [], stamps)
+    assert scans == [at(1, 46), at(2, 46), at(3, 46), at(4, 31), at(5, 47)]
+
+
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("burst", [44, 45, 46, 47, 48])
+@pytest.mark.parametrize("first", [(1, 46), (2, 19)])
+def test_read_cap_keeps_one_eligible_scan_per_slot(monkeypatch, capsys, burst, tail, first):
+    def at(hour, minute):
+        return NOW.replace(hour=hour, minute=minute)
+
+    def every_30s(start, count):
+        return [start + timedelta(seconds=30 * i) for i in range(count)]
+
+    stamps = [at(*first), at(2, 20)]
+    for hour in range(2, 7):
+        stamps += every_30s(at(hour, 46), 90)
+    stamps += [at(7, 46), *every_30s(at(8, 3), burst), at(8, 47), at(8, 48)]
+    assert len(stamps) == 455 + burst
+    history = []
+    if tail:
+        history = [audit_run(1, "workflow_dispatch", at(0, 45))]
+        history += [audit_run(2 + i, "push", at(0, 44) - timedelta(minutes=i), conclusion="cancelled") for i in range(95)]
+
+    scans = _replay_decide(monkeypatch, capsys, history, stamps)
+    if burst >= 47:
+        # The 08:48 read has dropped the 02:20 push too. Replaying the
+        # truncated burst must not credit a scan that 08:47 skipped.
+        assert scans[-1] in (at(8, 47), at(8, 48))
+        if first == (2, 19):
+            assert scans[-2:] == [at(8, 3), at(8, 48)]
+    elif first == (1, 46):
+        # At 501 runs the 08:48 run reads the same 500 rows as the 02:19 variant, so it may repeat the slot.
+        last = [at(8, 47), at(8, 48)] if burst == 46 else [at(8, 47)]
+        assert scans == [at(hour, 46) for hour in range(1, 8)] + last
+    else:
+        assert scans[-2:] == [at(8, 3), at(8, 48)]
+
+
+def test_unsettled_truncated_history_reads_at_most_five_pages(monkeypatch):
+    at = NOW.replace(hour=12, minute=46)
+    pages = []
+
+    def read(path):
+        page = int(path.partition("&page=")[2] or "1")
+        pages.append(page)
+        start = (page - 1) * 100
+        return {"workflow_runs": [audit_run(i, "push", at - timedelta(seconds=20 * i)) for i in range(start, start + 100)]}
+
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    history, complete = v2_rollout._audit_history(at, 0, "push")
+    assert pages == [1, 2, 3, 4, 5]
+    assert len(history) == 500 and not complete
+
+
 @pytest.mark.parametrize("seconds", [30, 60])
 def test_dense_pushes_do_not_hide_fresh_receipt_or_repeat_fallback(monkeypatch, capsys, seconds):
     receipt = NOW.replace(minute=7)
