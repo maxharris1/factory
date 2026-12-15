@@ -41,7 +41,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib import dashboard_cli, qa_fixture_db  # noqa: E402
-from lib.qa_env import DEFAULT_STATE_REL, default_orch_db  # noqa: E402
 from lib.qa_fixture_db import FixtureRefused, LaneHandle  # noqa: E402
 from lib.qa_storage import check_id  # noqa: E402
 
@@ -62,6 +61,7 @@ def seed(root: Path, lane: str, run_id: str, env: Mapping[str, str]) -> LaneHand
             raise FixtureRefused(f"no isolation: {exc}") from None
     if root.is_symlink() or (root.exists() and any(root.iterdir())):
         raise FixtureRefused(f"no isolation: {root} is a symlink or not empty")
+    _outside_lanes(root)
     _lane().seed(root, time.time())
     handle = qa_fixture_db.claim(root, DB_NAME, lane=lane, run_id=run_id, env=env)
     qa_fixture_db.snapshot(handle, env=env)
@@ -135,20 +135,7 @@ def _target(raw: str, env: Mapping[str, str]) -> Path:
     if "\x00" in raw or ".." in Path(raw).parts:
         raise FixtureRefused(f"no isolation: {raw!r} holds NUL or a '..' component")
     path = Path(os.path.abspath(raw))
-    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
-    production = [
-        env.get("ORCH_DB"),
-        env.get("ORCH_STATE_DIR"),
-        default_orch_db(env),
-        home / DEFAULT_STATE_REL,
-        Path.home() / DEFAULT_STATE_REL,
-        "/srv/orch",
-    ]
-    for item in filter(None, production):
-        for target in {Path(os.path.abspath(item)), Path(os.path.realpath(item))}:
-            for candidate in {path, Path(os.path.realpath(path))}:
-                if candidate.is_relative_to(target) or target.is_relative_to(candidate):
-                    raise FixtureRefused(f"production target: {path} overlaps {target}")
+    qa_fixture_db.check_not_production((path,), env)
     return path
 
 
