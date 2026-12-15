@@ -881,6 +881,82 @@ def test_github_only_replay_requires_start_evidence_and_describes_intake(tmp_pat
     assert (mm["observed"], mm["expected"], mm["missing"], mm["missing_reasons"]) == (1, 2, 1, {"unknown": 1})
 
 
+def test_github_only_replay_ship_and_non_start_histories_stay_unknown(tmp_path):
+    ship_only_sequences = [
+        ("1", [("merge-queue", 10), ("updating", 100), ("merged", 1000)]),
+        ("2", [("merge-queue", 10), ("waiting-external", 100), ("merged", 1000)]),
+        ("3", [("updating", 100), ("merged", 1000)]),
+        ("4", [("waiting-external", 100), ("merged", 1000)]),
+        ("5", [("awaiting-ok", 10), ("ship", 50), ("handed-off", 100), ("merged", 1000)]),
+        ("6", [("merge-queue", 10), ("building", 100), ("merged", 1000)]),
+        ("7", [("awaiting-ok", 10), ("building", 100), ("merged", 1000)]),
+        ("8", [("waiting-max", 10), ("building", 100), ("merged", 1000)]),
+        ("9", [("review", 100), ("merged", 1000)]),
+        ("10", [("fixing", 100), ("merged", 1000)]),
+        ("11", [("stuck", 100), ("merged", 1000)]),
+        ("12", [("capped", 100), ("merged", 1000)]),
+        ("13", [("blocked", 100), ("merged", 1000)]),
+        ("14", [("plan-check", 100), ("merged", 1000)]),
+        ("15", [("future-state", 100), ("merged", 1000)]),
+    ]
+    ship_only = tmp_path / "ship_only.db"
+    with closing(sqlite3.connect(ship_only)) as db, db:
+        db.execute(
+            "CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL)"
+        )
+        for ticket, moves in ship_only_sequences:
+            for state, offset in moves:
+                _move(db, ticket, state, T0 + offset)
+    ledger = _build(ship_only)
+    n = len(ship_only_sequences)
+    assert all(p["start_at"] is None and p["merge"] == "unknown" for p in ledger["prs"])
+    assert ledger["denominators"]["merge"] == {"eligible": 0, "numerator": 0, "outcomes": {"unknown": n}}
+    mm = ledger["metrics"]["merge_within_followup"]
+    assert (mm["status"], mm["value"], mm["numerator"], mm["denominator"]) == ("unknown", None, 0, 0)
+    assert (mm["observed"], mm["expected"], mm["missing"], mm["missing_reasons"]) == (0, n, n, {"unknown": n})
+    assert "merge_within_followup: unknown [unknown]" in scorecard.render_text(ledger)
+
+    mixed = tmp_path / "ship_and_started.db"
+    with closing(sqlite3.connect(mixed)) as db, db:
+        db.execute(
+            "CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL)"
+        )
+        for state, offset in [
+            ("intake", 10), ("questions", 20), ("waiting-max", 30), ("planning", 40),
+            ("plan-check", 50), ("building", 60), ("merge-queue", 70), ("updating", 80), ("merged", 1000),
+        ]:
+            _move(db, "1", state, T0 + offset)
+        for state, offset in [("intake", 10), ("building", 50), ("abandoned", 1000)]:
+            _move(db, "2", state, T0 + offset)
+        for state, offset in [("merge-queue", 10), ("updating", 100), ("merged", 1000)]:
+            _move(db, "3", state, T0 + offset)
+        for state, offset in [("merge-queue", 10), ("waiting-external", 100), ("merged", 1000)]:
+            _move(db, "4", state, T0 + offset)
+    mixed_ledger = _build(mixed)
+    prs = {p["ticket"]: p for p in mixed_ledger["prs"]}
+    assert (prs["1"]["start_at"], prs["1"]["merge"]) == (T0 + 40, "merged")
+    assert (prs["2"]["start_at"], prs["2"]["merge"]) == (T0 + 50, "not-merged")
+    assert (prs["3"]["start_at"], prs["3"]["merge"]) == (None, "unknown")
+    assert (prs["4"]["start_at"], prs["4"]["merge"]) == (None, "unknown")
+    assert mixed_ledger["denominators"]["merge"] == {
+        "eligible": 2, "numerator": 1, "outcomes": {"merged": 1, "not-merged": 1, "unknown": 2},
+    }
+    mm2 = mixed_ledger["metrics"]["merge_within_followup"]
+    assert (mm2["status"], mm2["value"], mm2["numerator"], mm2["denominator"]) == ("measured", 0.5, 1, 2)
+    assert (mm2["observed"], mm2["expected"], mm2["missing"], mm2["missing_reasons"]) == (2, 4, 2, {"unknown": 2})
+
+
+def test_missing_verdict_or_transition_tables_leave_pr_rates_unknown(snapshot):
+    _edit(snapshot, ("DROP TABLE verdict_heads",), ("DROP TABLE ticket_transitions",))
+    ledger = _build(snapshot)
+    assert ledger["denominators"]["first_review"] == {"eligible": 0, "numerator": 0, "outcomes": {"unknown": 4}}
+    assert ledger["denominators"]["merge"] == {"eligible": 0, "numerator": 0, "outcomes": {"unknown": 4}}
+    for name in ("first_review_exact_head", "merge_within_followup"):
+        metric = ledger["metrics"][name]
+        assert (metric["status"], metric["value"], metric["denominator"]) == ("unknown", None, 0)
+        assert metric["missing_reasons"] == {"source": 4}
+
+
 def test_matched_cohort_lacking_observed_outcomes_holds_conclusion(tmp_path):
     db_path = tmp_path / "pending_matched.db"
     low = [("low", 0, True)] * 10

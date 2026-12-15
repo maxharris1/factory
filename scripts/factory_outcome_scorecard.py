@@ -32,12 +32,8 @@ ORCH_TABLES = frozenset({"jobs", "job_telemetry", "job_exposure", "decisions"})
 _FIRST_REVIEW_EXCLUDED = frozenset({"not-submitted", "censored", "unknown"})
 _MERGE_EXCLUDED = frozenset({"censored", "unknown"})
 _UNAVAILABLE_DELIVERY = frozenset({"pending", "unadjudicated", "immature"})
-_NON_START_STATES = frozenset({
-    "", "intake", "questions", "refused",
-    "awaiting-ok", "ship", "merge-queue",
-    "merged", "done", "abandoned", "closed", "failed", "cancelled", "canceled",
-    "handed-off", "handed-off-externally", "post-merge",
-})
+_REPLAY_PRE_START_STATES = frozenset({"intake", "questions", "refused"})
+_REPLAY_START_STATES = frozenset({"planning", "building"})
 INTAKE_RULE = (
     "Delivery: one row per assigned initiative (split parts folded) from route outcomes at the cutoff. "
     "PR-level: one row per (repo, ticket) whose first dated job falls in the window. "
@@ -46,8 +42,8 @@ INTAKE_RULE = (
 REPLAY_INTAKE_RULE = (
     "Replay (no jobs table): Delivery includes one row per initiative (split parts folded) from route outcomes "
     "at the cutoff without requiring job assignment. PR-level includes one row per (repo, ticket) with a "
-    "transition in the window; merge_within_followup requires a pre-terminal start transition and excludes "
-    "PRs without start evidence as unknown. Job, review-submission, execution and usage metrics remain unknown."
+    "transition in the window; merge_within_followup requires an initial planning or building start transition "
+    "and excludes PRs without start evidence as unknown. Job, review-submission, execution and usage metrics remain unknown."
 )
 
 
@@ -122,11 +118,19 @@ def _merge(start: float | None, merged_at: float | None, cutoff: float) -> str:
 
 
 def _replay_start(ticket_moves: list[tuple[str, float]], merged_at: float | None) -> float | None:
+    pre_start_seen = False
     for state, at in ticket_moves:
         if merged_at is not None and at > merged_at:
             break
-        if state.strip().lower() not in _NON_START_STATES:
+        normalized = state.strip().lower()
+        if normalized in _REPLAY_START_STATES:
             return at
+        if normalized in _REPLAY_PRE_START_STATES:
+            pre_start_seen = True
+            continue
+        if normalized == "waiting-max" and pre_start_seen:
+            continue
+        return None
     return None
 
 
@@ -271,6 +275,8 @@ def _pr_rows(
     cutoff: float,
     *,
     has_jobs: bool,
+    has_verdicts: bool,
+    has_transitions: bool,
     selected: list[str],
     cluster_by_ticket: dict[report_measures.Key, str],
 ) -> list[dict[str, Any]]:
@@ -296,8 +302,10 @@ def _pr_rows(
                 "merged_at": next((at for state, at in moves.get(key, []) if state == "merged"), None),
                 "review_rounds": max((v["round"] for v in accepted), default=None),
             }
-            row["first_review"], row["first_verdict"] = _first_review(subs, accepted, cutoff)
-            row["merge"] = _merge(start, row["merged_at"], cutoff)
+            row["first_review"], row["first_verdict"] = (
+                _first_review(subs, accepted, cutoff) if has_verdicts else ("unknown", None)
+            )
+            row["merge"] = _merge(start, row["merged_at"], cutoff) if has_transitions else "unknown"
             rows.append(row)
         return rows
 
@@ -846,6 +854,7 @@ def _metrics(
     has_jobs: bool,
     has_decisions: bool,
     has_verdicts: bool,
+    has_transitions: bool,
 ):
     count = len(initiatives)
     verified = sum(r["verified_delivery"] for r in initiatives)
@@ -892,11 +901,11 @@ def _metrics(
         ),
         "first_review_exact_head": _pr_rate_metric(
             prs, field="first_review", hit="exact-head",
-            excluded=_FIRST_REVIEW_EXCLUDED, available=has_jobs,
+            excluded=_FIRST_REVIEW_EXCLUDED, available=has_jobs and has_verdicts,
         ),
         "merge_within_followup": _pr_rate_metric(
             prs, field="merge", hit="merged",
-            excluded=_MERGE_EXCLUDED, available="ticket_transitions" in tables,
+            excluded=_MERGE_EXCLUDED, available=has_transitions,
         ),
         "time_to_delivery_seconds": _delivery_time(initiatives, has_jobs=has_jobs),
         "review_rounds": review_rounds,
@@ -1103,6 +1112,7 @@ def _evaluate_window(
             "verdict_heads" in tables
             and "posted_at" in eval_report._columns(connection, "verdict_heads")
         )
+        has_transitions = {"repo", "ticket_id", "to_state", "at", "id"} <= schema.get("ticket_transitions", set())
         if has_jobs:
             units = sorted((u for u in report.units if u.assigned), key=lambda u: (u.project, u.unit_id))
             if len(units) < len(report.units):
@@ -1125,11 +1135,13 @@ def _evaluate_window(
         )
         prs = _pr_rows(
             jobs, moves, _verdicts(connection, tables, clock), window, clock,
-            has_jobs=has_jobs, selected=selected, cluster_by_ticket=cluster_by_ticket,
+            has_jobs=has_jobs, has_verdicts=has_verdicts, has_transitions=has_transitions,
+            selected=selected, cluster_by_ticket=cluster_by_ticket,
         )
         metrics = _metrics(
             connection, schema, tables, initiatives, prs, jobs, clock,
             has_jobs=has_jobs, has_decisions=has_decisions, has_verdicts=has_verdicts,
+            has_transitions=has_transitions,
         )
         keys = {(r["project"], t) for r in initiatives for t in r["attempt_tickets"]}
         attempts = [j for key in sorted(keys) for j in jobs.get(key, [])]
