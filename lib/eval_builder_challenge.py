@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Literal
+from decimal import Decimal
+from typing import Any, Literal
 
+from lib.eval_build_trial import Attempt, Builder, BuildRequest, Case, Environment, Observation, Suite, run_trial
+from lib.eval_challenge_identity import IdentityComparison, compare_test_identity
+from lib.eval_challenge_observation import ControlObservation
 from lib.experiment_replay import AsOfInput, WorkItem, _at, _sha256, as_of_input
 from lib.experiment_spec import AssignmentSubject, allocation_key_for
 
@@ -159,3 +164,191 @@ def pin_holdout(
     if {history.get((case.work_id, case.first_revision)) for case in evaluation} != {"approved", "revised"}:
         raise ValueError("evaluation requires approved and revised first revisions")
     return pinned
+
+
+ARMS = ("general", "targeted")
+CONDITIONS = frozenset({"identity", "timing", "ordering", "failure"})
+
+
+@dataclass(frozen=True)
+class Budget:
+    max_attempts: int
+    max_cost_usd: float
+
+    def __post_init__(self) -> None:
+        cost = self.max_cost_usd
+        if (
+            type(self.max_attempts) is not int or self.max_attempts <= 0
+            or isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost <= 0
+        ):
+            raise ValueError("a challenge needs positive attempt and cost ceilings")
+
+
+@dataclass(frozen=True)
+class Control:
+    requirement: str
+    revision: str
+    defective: bool
+    condition: str | None = None
+
+
+@dataclass(frozen=True)
+class Controls:
+    """Hidden revisions the proposed test must pass on (positive) and fail on (negative, defective).
+
+    Each negative control names the one condition from CONDITIONS its defect varies. observe runs one
+    proposed test source against one revision and reports what the test runner itself collected.
+    """
+
+    version: str
+    cases: tuple[Control, ...]
+    observe: Callable[[str, str], ControlObservation]
+
+
+@dataclass(frozen=True)
+class ChallengeRun:
+    attempts: Sequence[Attempt]
+    condition: str | None = None
+    report: str = ""
+
+
+ChallengeRunner = Callable[[str, BuildRequest], ChallengeRun]
+
+
+def _usd(costs: Sequence[float]) -> Decimal:
+    return sum((Decimal(str(cost)) for cost in costs), Decimal(0))
+
+
+def _pin(tools: Sequence[str], prefix: str) -> str:
+    pins = [pin for pin in tools if pin.startswith(prefix)]
+    if len(pins) != 1 or not pins[0].removeprefix(prefix).strip():
+        raise ValueError(f"both arms need one pinned {prefix.rstrip(':')}")
+    return pins[0]
+
+
+def _verdict(
+    arm: str, run: ChallengeRun | None, scored: dict[str, Any], checks: list[dict[str, Any]],
+    identity: IdentityComparison | None, budget: Budget,
+) -> str:
+    status = scored["attempts"][0]["status"]
+    if run is None or identity is None or status != "built":
+        return status
+    costs = [a["cost_usd"] for a in scored["attempts"]]
+    if None in costs:
+        return "unknown-spend"
+    if len(costs) > budget.max_attempts or _usd(costs) > _usd([budget.max_cost_usd]):
+        return "over-budget"
+    targeted = arm == "targeted"
+    if not (isinstance(run.condition, str) and run.condition in CONDITIONS if targeted else run.condition is None):
+        return "invalid-condition"
+    negatives = [c for c in checks if c["control"] == "negative"]
+    applicable = [c for c in negatives if not targeted or c["condition"] == run.condition]
+    if not applicable:
+        return "invalid-condition"
+    if identity.is_duplicate:
+        return "renamed-duplicate"
+    if not identity.is_distinct:
+        return "unscorable-identity"
+    if any(c["observed"] is None for c in checks):
+        return "unscorable-execution"
+    if any(c["control"] == "positive" and c["observed"] != "pass" for c in checks):
+        return "false-alarm"
+    if all(c["observed"] == "pass" for c in negatives):
+        return "vacuous"
+    if any(c["observed"] != "fail" for c in applicable):
+        return "miss"
+    return "hit"
+
+
+def run_challenge(
+    record: Mapping[str, object],
+    work: WorkItem,
+    environment: Environment,
+    budget: Budget,
+    controls: Controls,
+    baseline: Sequence[str],
+    runner: ChallengeRunner,
+) -> dict[str, Any]:
+    """Run the general and targeted arms on one request and score each proposed test on hidden controls.
+
+    Both arms get the same blind inputs, environment and budget. A hit needs a first-attempt test within a
+    known budget that compare_test_identity finds distinct from every baseline test, and that the runner
+    observes as exactly one collected case passing every positive control. The general arm names no condition
+    and must fail every negative control. The targeted arm names one condition from CONDITIONS and must
+    fail every negative control of that condition, of which there is at least one. The report is never read.
+    """
+    model, compute = _pin(environment.tools, "model:"), _pin(environment.tools, "compute:")
+    if {c.defective for c in controls.cases} != {True, False}:
+        raise ValueError("hidden controls need a positive and a negative case")
+    if any((c.condition not in CONDITIONS) if c.defective else (c.condition is not None) for c in controls.cases):
+        raise ValueError("each negative control names one condition and each positive control none")
+    if {c.revision for c in controls.cases} & {environment.base_revision, *environment.fixtures, *environment.tools}:
+        raise ValueError("a hidden control revision is visible to the builders")
+    cases: dict[str, Case] = {}
+    conditions: dict[str, str | None] = {}
+    for control in controls.cases:
+        case = Case(control.requirement, control.revision, "fail" if control.defective else "pass")
+        key = _sha256(asdict(case))
+        if conditions.setdefault(key, control.condition) != control.condition:
+            raise ValueError("a hidden control names one condition")
+        cases[key] = case
+
+    evidence: dict[tuple[str, str], ControlObservation] = {}
+
+    def observe(test: str, revision: str) -> Observation:
+        evidence[test, revision] = observed = controls.observe(test, revision)
+        if observed.single is None:
+            raise ValueError("the runner did not observe exactly one case")
+        return observed.single
+
+    runs: dict[str, ChallengeRun] = {}
+
+    def builder(arm: str) -> Builder:
+        def build(request: BuildRequest) -> Sequence[Attempt]:
+            runs[arm] = runner(arm, request)
+            return runs[arm].attempts
+        return Builder(arm, build)
+
+    suite = Suite(controls.version, tuple(cases.values()), observe)
+    trial = run_trial(record, work, environment, builder("general"), builder("targeted"), suite)
+    arms = {}
+    for arm in ARMS:
+        scored = trial["arms"][arm]
+        run = runs.get(arm)
+        test = next((a.artifact for a in run.attempts if a.number == 1), None) if run else None
+        identity = compare_test_identity(test, baseline) if isinstance(test, str) else None
+        checks = []
+        for key, case in cases.items():
+            observed = evidence.get((test, case.probe)) if test is not None else None
+            single = observed.single if observed else None
+            checks.append({
+                "requirement": case.requirement, "control": "negative" if case.expected == "fail" else "positive",
+                "condition": conditions[key], "expected": case.expected,
+                "observed": single.actual if single else None,
+                "collected": observed.collected if observed else None,
+            })
+        costs = [a["cost_usd"] for a in scored["attempts"]]
+        verdict = _verdict(arm, run, scored, checks, identity, budget)
+        arms[arm] = {
+            "verdict": verdict,
+            "hit": verdict == "hit",
+            "condition": run.condition if run else None,
+            "identity": {"status": identity.status, "reason": identity.reason} if identity else None,
+            "attempts": scored["attempts"],
+            "spent_usd": None if None in costs else float(_usd(costs)),
+            "checks": checks,
+        }
+    return {
+        "id": work.id,
+        "input_sha256": trial["input_sha256"],
+        "base_revision": environment.base_revision,
+        "environment_sha256": trial["environment_sha256"],
+        "model": model,
+        "compute": compute,
+        "max_tokens": environment.max_tokens,
+        "timeout_seconds": environment.timeout_seconds,
+        "budget": asdict(budget),
+        "controls_version": controls.version,
+        "controls_sha256": trial["suite_sha256"],
+        "arms": arms,
+    }
