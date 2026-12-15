@@ -178,7 +178,9 @@ def check_handoff_line(factory_root: str | None = None) -> str:
     return f"Run `orch {CHECK_HANDOFF_ARGS}` before you post; if `orch` is not on PATH, run {fallback}."
 
 
-def proof_lines(detail: dict[str, object], factory_root: str | None = None) -> list[str]:
+def proof_lines(
+    detail: dict[str, object], factory_root: str | None = None, *, fix_findings: bool = False
+) -> list[str]:
     ctx = compact_role_context("build", detail) or compact_role_context("fix", detail)
     items = from_detail(detail.get("proof"))
     if not items and ctx is not None and ctx.obligations and ctx.obligations.proof:
@@ -186,7 +188,10 @@ def proof_lines(detail: dict[str, object], factory_root: str | None = None) -> l
     if not items:
         if ctx is None:
             return []
-        return [_compact_ready_guidance(ctx, has_required_proof=False), check_handoff_line(factory_root)]
+        return [
+            _compact_ready_guidance(ctx, has_required_proof=False, fix_findings=fix_findings),
+            check_handoff_line(factory_root),
+        ]
     lines = [
         "The ready's `## Proof` section has one entry for each criterion id below.",
         "Give each entry the smallest check that decides it: a runnable command and its output, "
@@ -204,7 +209,7 @@ def proof_lines(detail: dict[str, object], factory_root: str | None = None) -> l
         fenced(PROOF_EXAMPLE),
     ]
     if ctx is not None:
-        lines.append(_compact_ready_guidance(ctx, has_required_proof=True))
+        lines.append(_compact_ready_guidance(ctx, has_required_proof=True, fix_findings=fix_findings))
     lines.append(check_handoff_line(factory_root))
     return lines
 
@@ -397,7 +402,9 @@ def prior_failed_attempt_lines(attempts: Sequence[AttemptRecord]) -> list[str]:
     ]
 
 
-def _compact_ready_guidance(ctx: RoleContext, *, has_required_proof: bool = True) -> str:
+def _compact_ready_guidance(
+    ctx: RoleContext, *, has_required_proof: bool = True, fix_findings: bool = False
+) -> str:
     proof_rule = (
         "keep one `## Proof` entry for every required criterion above (unchanged `review` entries "
         "may reuse an earlier valid entry with `Same run as ac-<n>.` or reference a shared "
@@ -408,8 +415,9 @@ def _compact_ready_guidance(ctx: RoleContext, *, has_required_proof: bool = True
     return (
         f"Follow-up handoff format: {proof_rule}, list any open decisions with stable links, "
         f"and include a `## Handoff delta` JSON block for intent revision `{ctx.intent.revision}` "
-        "only when you have at least one fix, receipt, or reused receipt to record "
-        "(without repeating the ticket packet or unchanged logs)."
+        "only when you have at least one fix, receipt, or reused receipt to record"
+        + (", with one `fixes` entry per finding id listed above" if fix_findings else "")
+        + " (without repeating the ticket packet or unchanged logs)."
     )
 
 

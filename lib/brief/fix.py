@@ -25,6 +25,8 @@ from lib.brief.common import (
     detail_of,
     evidence_part,
     fenced,
+    finding_items,
+    fix_finding_ids,
     pr_ref,
     stack_lines,
 )
@@ -69,11 +71,47 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     else:
         goal, lines, proof = _ci_fix(detail, facts, role_ctx=role_ctx)
         compact_tail = []
+    fix_ids = fix_finding_ids(detail)
     return Lead(
         goal,
         (*stack_lines(facts), *lines, *compact_tail, *builder_notes(job, facts)),
-        (proof, *proof_lines(detail, factory_root)),
+        (
+            proof,
+            *_delta_finding_lines(detail, fix_ids),
+            *proof_lines(detail, factory_root, fix_findings=bool(fix_ids)),
+        ),
     )
+
+
+def _delta_finding_lines(detail: dict[str, object], required: tuple[str, ...]) -> list[str]:
+    if not required:
+        return []
+    from lib.evidence.findings import brief_owned_ids
+
+    owned_ids = brief_owned_ids(
+        "\n".join(
+            f"- [blocking] {' '.join(str(item['text']).split())}"
+            for item in finding_items(detail)
+            if item["id"] in required
+        )
+    )
+    owned = [finding for finding in required if finding in owned_ids]
+    line = (
+        "If you post a `## Handoff delta`, its `fixes` need one entry for each of "
+        + ", ".join(code_span(finding) for finding in required)
+        + "; the pre-post check rejects a delta that omits one."
+    )
+    if owned:
+        one = len(owned) == 1
+        line += (
+            " The brief owns "
+            + ", ".join(code_span(finding) for finding in owned)
+            + f": make no PR change for {'it' if one else 'them'}, give {'its entry' if one else 'each entry'} "
+            "`\"result\": \"blocked\"` with `evidence_revision` set to the head you tested, and name "
+            f"{'it' if one else 'them'} under anything left open for {'its' if one else 'their'} owner. "
+            "A `blocked` entry does not close a finding."
+        )
+    return [line]
 
 
 def _qa_only(detail: dict[str, object], origin: object = None) -> bool:
