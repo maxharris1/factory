@@ -12,7 +12,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,7 +30,7 @@ from lib.machines_yml import orch_host
 from lib.qa_charter import Probe
 from lib.qa_cloud import QaWorker, _scenario, db_account_reader, latest_machines, recipient_serving, serving_accounts_for
 from lib.qa_lane_investigation import Declined, Investigated, InvestigationRequest, ProbeRunner
-from lib.qa_lane_measure import LaneBinding, LaneProbes, LaneTarget, ScratchOwner
+from lib.qa_lane_measure import DeadlineExceeded, LaneBinding, LaneProbes, LaneTarget, ScratchOwner
 from lib.qa_storage import S3Storage, StorageError, check_id, sweep
 from lib.queue import QueueError
 from lib.update_check import merge_base
@@ -40,6 +41,7 @@ from lib.commands.common import (
 
 _SCRATCH = Path("/tmp")
 _SELECTION = "selection-rapid-switch"
+_REAL_MONOTONIC = time.monotonic
 
 
 def _qa_worker(argv: list[str]) -> int:
@@ -221,6 +223,8 @@ def _selection_runner(probes: LaneProbes, url: str) -> ProbeRunner:
                 return qa_lane_investigation.drive_selection_rapid_switch(
                     _PageSelection(page, url, deadline), first, second, exploration_dir=folder, deadline=deadline,
                 )
+        except DeadlineExceeded:
+            raise
         except Exception as exc:
             if time.monotonic() >= deadline:
                 raise TimeoutError from exc
@@ -229,36 +233,88 @@ def _selection_runner(probes: LaneProbes, url: str) -> ProbeRunner:
     return run
 
 
+@contextmanager
+def _deadline_guard(deadline: float, clock: Callable[[], float]) -> Iterator[None]:
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise DeadlineExceeded("lane investigation deadline exceeded")
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "setitimer"):
+        yield
+        return
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer, previous_interval = signal.getitimer(signal.ITIMER_REAL)
+    started = _REAL_MONOTONIC()
+
+    def _expired(_signum: int, _frame: Any) -> None:
+        raise DeadlineExceeded("lane investigation deadline exceeded")
+
+    signal.signal(signal.SIGALRM, _expired)
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        if previous_timer > 0:
+            elapsed = _REAL_MONOTONIC() - started
+            signal.setitimer(signal.ITIMER_REAL, max(previous_timer - elapsed, 1e-6), previous_interval)
+
+
+def _check_deadline(deadline: float, clock: Callable[[], float]) -> None:
+    if clock() >= deadline:
+        raise DeadlineExceeded("lane investigation deadline exceeded")
+
+
 def _investigate_lane(
-    args: argparse.Namespace, qa: QaConfig, found: qa_exploration.Config,
-    scenarios: tuple[Scenario, ...], kind: LaneKind,
-) -> tuple[Investigated | Declined, dict[str, object]]:
-    probes = _probes()
-    root = _SCRATCH / check_id(args.lane, "lane")
-    handle = baseline = None
-    if (root / "fixture.db").is_file():
-        handle = qa_fixture_db.claim(root, "fixture.db", lane=args.lane, run_id=args.run)
-        owner = ScratchOwner.read(os.getpid(), handle)
-        qa_fixture_db.snapshot(handle)
-        baseline = qa_fixture_db.aggregate(handle)
-    else:
-        started = qa_lane_measure._parse_proc_stat_started(Path("/proc/self/stat").read_bytes())
-        owner = ScratchOwner(os.getpid(), started, str(root))
-    binding = LaneBinding(args.commit, args.run, args.lane, args.attempt, args.runner, owner, "dispatched")
-    with tempfile.TemporaryDirectory(dir=_SCRATCH) as scratch:
-        artifacts = Path(scratch) / args.lane
-        artifacts.mkdir()
-        target = LaneTarget(
-            base_url=qa.lane.base_url, handle=handle, artifact_dir=artifacts, env=os.environ, baseline=baseline,
-        )
-        measurement = qa_lane_measure.measure(binding, target, qa, probes=probes)
-        request = InvestigationRequest(
-            lane_no=args.lane_no, kind=kind, binding=binding, measurement=measurement, qa=qa, exploration=found,
-            scenarios=scenarios, work_dir=args.folder, target=target, url=qa.lane.base_url, requested=(_SELECTION,),
-            lane_deadline=time.monotonic() + (args.deadline_epoch - time.time()),
-        )
-        runners = {_SELECTION: _selection_runner(probes, request.url)}
-        return qa_lane_investigation.investigate(request, runners), measurement.receipt()
+    args: argparse.Namespace,
+    qa: QaConfig,
+    found: qa_exploration.Config,
+    scenarios: tuple[Scenario, ...],
+    kind: LaneKind,
+    *,
+    lane_deadline: float,
+    command_deadline: float,
+) -> tuple[Investigated | Declined, dict[str, object] | None]:
+    def clock() -> float:
+        return time.monotonic()
+
+    try:
+        with _deadline_guard(command_deadline, clock):
+            probes = _probes()
+            root = _SCRATCH / check_id(args.lane, "lane")
+            handle = baseline = None
+            if (root / "fixture.db").is_file():
+                _check_deadline(command_deadline, clock)
+                handle = qa_fixture_db.claim(root, "fixture.db", lane=args.lane, run_id=args.run)
+                owner = ScratchOwner.read(os.getpid(), handle)
+                _check_deadline(command_deadline, clock)
+                qa_fixture_db.snapshot(handle)
+                _check_deadline(command_deadline, clock)
+                baseline = qa_fixture_db.aggregate(handle)
+            else:
+                started = qa_lane_measure._parse_proc_stat_started(Path("/proc/self/stat").read_bytes())
+                owner = ScratchOwner(os.getpid(), started, str(root))
+            _check_deadline(command_deadline, clock)
+            binding = LaneBinding(args.commit, args.run, args.lane, args.attempt, args.runner, owner, "dispatched")
+            with tempfile.TemporaryDirectory(dir=_SCRATCH) as scratch:
+                artifacts = Path(scratch) / args.lane
+                artifacts.mkdir()
+                target = LaneTarget(
+                    base_url=qa.lane.base_url, handle=handle, artifact_dir=artifacts, env=os.environ, baseline=baseline,
+                )
+                measurement = qa_lane_measure.measure(
+                    binding, target, qa, probes=probes, deadline=command_deadline, clock=clock,
+                )
+                _check_deadline(command_deadline, clock)
+                request = InvestigationRequest(
+                    lane_no=args.lane_no, kind=kind, binding=binding, measurement=measurement, qa=qa, exploration=found,
+                    scenarios=scenarios, work_dir=args.folder, target=target, url=qa.lane.base_url,
+                    requested=(_SELECTION,), lane_deadline=lane_deadline, command_deadline=command_deadline,
+                )
+                runners = {_SELECTION: _selection_runner(probes, request.url)}
+                return qa_lane_investigation.investigate(request, runners, clock=clock), measurement.receipt()
+    except DeadlineExceeded:
+        return Declined("too little lane time for the budget and Hand-over"), None
 
 
 def _lane_offer(args: argparse.Namespace) -> tuple[Investigated | Declined, dict[str, object] | None]:
@@ -288,7 +344,17 @@ def _lane_offer(args: argparse.Namespace) -> tuple[Investigated | Declined, dict
     factory, _ = load_factory_md(Path("factory.md"))
     if factory is None or factory.qa is None or factory.qa.exploration is None:
         return Declined("exploration not enabled"), None
-    return _investigate_lane(args, factory.qa, found, scenarios, kind)
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    remaining = args.deadline_epoch - now_wall
+    if not qa_exploration.has_handover_reserve(remaining, found.minutes):
+        return Declined("too little lane time for the budget and Hand-over"), None
+    lane_deadline = now_mono + remaining
+    reserve_deadline = lane_deadline - qa_exploration.HANDOVER_MARGIN_MINUTES * 60
+    command_deadline = min(now_mono + found.minutes * 60, reserve_deadline)
+    return _investigate_lane(
+        args, factory.qa, found, scenarios, kind, lane_deadline=lane_deadline, command_deadline=command_deadline,
+    )
 
 
 def _qa_lane_investigate(args: argparse.Namespace) -> int:
