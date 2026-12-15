@@ -3,12 +3,13 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from lib.redact import redact
-from tests.test_dashboard import make_db
+from tests.test_dashboard import add_job, make_db
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "qa_provider_eval.py"
 UNTIL = "1970-01-01T00:01:40Z"
@@ -43,8 +44,8 @@ def cli(*args):
     return subprocess.run([sys.executable, str(SCRIPT), "export", *args], capture_output=True, text=True)
 
 
-def export(path, limit=10, source="--fixture"):
-    proc = cli(source, str(path), "--until", UNTIL, "--limit", str(limit), "--format", "json")
+def export(path, limit=10, source="--fixture", until=UNTIL):
+    proc = cli(source, str(path), "--until", until, "--limit", str(limit), "--format", "json")
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
 
@@ -82,13 +83,15 @@ def test_export_cohorts_keep_assignment_across_redirects_mixed_and_unserved_jobs
     ]
     runs = [run("draw"), run("mixed", runner=CURSOR), run("legacy", runner=CURSOR)]
     lanes = [
-        lane("draw", "one"), lane("mixed", "two"), lane("mixed", "three", slice=2, runner=CURSOR),
+        lane("draw", "one", agent_id="one"), lane("mixed", "two", agent_id="two"),
+        lane("mixed", "three", slice=2, runner=CURSOR, agent_id="three"),
     ]
     data = export(fixture(tmp_path, jobs=jobs, qa_runs=runs, qa_lanes=lanes))
     assert data["assigned"] == {CURSOR: 1, CLAUDE: 3}
-    assert data["served"] == {CLAUDE: 1, "mixed": 1, CURSOR: 1, "unserved": 1}
-    assert data["transitions"] == {CURSOR: {CLAUDE: 1}, CLAUDE: {"mixed": 1, CURSOR: 1, "unserved": 1}}
-    assert [j["fallback"] for j in data["jobs"]] == [True, True, True, False]
+    assert data["served"] == {CLAUDE: 1, "mixed": 1, "unknown": 1, "unserved": 1}
+    assert data["transitions"] == {CURSOR: {CLAUDE: 1}, CLAUDE: {"mixed": 1, "unknown": 1, "unserved": 1}}
+    assert [j["fallback"] for j in data["jobs"]] == [True, True, False, False]
+    assert data["jobs"][2]["result"] == "PASS"
     assert data["jobs"][0]["assignment_source"] == "allocation"
     assert data["jobs"][2]["assignment_source"] == "legacy-unallocated"
     assert data["jobs"][3]["state"] == "unreported"
@@ -102,7 +105,7 @@ def test_reconcile_attempts_head_base_retries_and_late_finishes(tmp_path):
         lane("early", "retry", attempt=2, started_at=91, finished_at=97),
         lane("late", "base", kind="regression", state="gap", reason="handover-ended"),
         lane("late", "check", kind="base-check", state="cancelled", slice=2),
-        lane("late", "active", started_at=100, finished_at=101, slice=3),
+        lane("late", "active", started_at=100, finished_at=101, slice=3, agent_id="private-agent"),
         lane("late", "unknown", state="timed-out", reason="unrecognized", slice=4),
         lane("late", "future", started_at=101, finished_at=102, slice=5, runner=CURSOR),
     ]
@@ -128,6 +131,142 @@ def test_export_supersession_is_frozen_and_independent_of_result(tmp_path):
     data = export(fixture(tmp_path, jobs=jobs, qa_runs=runs))
     assert [(j["superseded"], j["result"]) for j in data["jobs"]] == [
         (True, None), (False, "PASS"), (True, "PASS"),
+    ]
+
+
+@pytest.mark.parametrize("reason", ["rerun-qa", "rerun-qa:carried:private", "env-retry", "resumed-qa"])
+def test_export_dates_replacement_independently_of_report(tmp_path, reason):
+    original = job("a", 50, finished_at=58)
+    result = "BLOCKED" if reason == "resumed-qa" else "PASS"
+    report = run("a", started_at=50, finished_at=58, result=result)
+    before = export(fixture(tmp_path, jobs=[original], qa_runs=[report]))
+    report.update(state="cancelled", reason=reason)
+    replacement = job("b", 150, state="queued", finished_at=None)
+    jobs = [original, replacement]
+    assert export(fixture(tmp_path, jobs=jobs, qa_runs=[report])) == before
+    replacement["created_at"] = 100
+    data = export(fixture(tmp_path, jobs=jobs, qa_runs=[report]))
+    new, old = data["jobs"]
+    assert new["state"] == "open"
+    assert (old["state"], old["result"], old["superseded"]) == ("reported", result, True)
+
+
+def test_export_unknown_replacement_and_true_cancellation(tmp_path):
+    jobs = [job("a", 50), job("b", 70), job("other", 80, ticket_id="other")]
+    runs = [
+        run("a", started_at=50, finished_at=58, state="cancelled", reason="resumed-qa", result="BLOCKED"),
+        run("b", arm="shootout", state="cancelled", reason="job-cancelled", result=None),
+        run("other", state="cancelled", reason="env-retry", finished_at=None),
+    ]
+    undated, cancelled, original = export(fixture(tmp_path, jobs=jobs, qa_runs=runs))["jobs"]
+    assert (undated["state"], undated["result"], undated["superseded"]) == ("unknown", None, None)
+    assert (cancelled["state"], cancelled["result"]) == ("cancelled", None)
+    assert (original["state"], original["result"], original["superseded"]) == ("reported", "BLOCKED", None)
+
+
+def test_export_launch_evidence_and_unknown_acceptance(tmp_path):
+    lanes = [
+        lane("pending", "p", state="pending", finished_at=None),
+        lane("launch", "l", state="launching", launch_called_at=90, finished_at=None),
+        lane("refused", "r", state="gap", reason="launch-failed:LaunchFailed", launch_called_at=83, runner=CURSOR),
+        lane("timeout", "t", state="timed-out", agent_id="private-session", reason="no-result-in-time"),
+        lane("missing", "m", state="timed-out", agent_id="  ", reason="no-result-in-time"),
+        lane("no-proof", "n", runner=CURSOR),
+    ]
+    jobs = [job(row["job_id"], 70 - n) for n, row in enumerate(lanes)]
+    path = fixture(tmp_path, jobs=jobs, qa_runs=[run("no-proof", result="FAIL")], qa_lanes=lanes)
+    before = path.read_bytes()
+    data = export(path)
+    assert data["assigned"] == {CLAUDE: 6}
+    assert data["served"] == {"unserved": 3, CLAUDE: 1, "unknown": 2}
+    assert data["transitions"] == {CLAUDE: data["served"]}
+    assert data["attempts"] == {"head": 6, "base": 0} and data["reconciled"]
+    assert not any(j["fallback"] for j in data["jobs"])
+    assert [j["attempts"][0]["accepted"] for j in data["jobs"]] == [False, False, False, True, None, None]
+    assert data["jobs"][-1]["result"] == "FAIL"
+    assert path.read_bytes() == before and "private" not in json.dumps(data)
+
+
+@pytest.mark.parametrize("scenario", ["pending", "launching", "refused", "fallback-refused", "fallback", "timeout"])
+def test_export_worker_service(tmp_path, scenario):
+    from lib.qa_runners import LaunchFailed, UsageLimit
+    from tests.test_qa_cloud import Lab
+
+    lab = Lab(tmp_path, lanes=1, runners=(CLAUDE, CURSOR))
+    lab.enqueue(ids=1)
+    if scenario == "refused":
+        lab.fakes[CLAUDE].launch_errors.append(LaunchFailed("bad image"))
+    elif scenario in ("fallback", "fallback-refused"):
+        lab.fakes[CLAUDE].launch_errors.append(UsageLimit("limit"))
+        if scenario == "fallback-refused":
+            lab.fakes[CURSOR].launch_errors.append(LaunchFailed("bad image"))
+    elif scenario == "timeout":
+        lab.silent.add((0, 1))
+    if scenario == "launching":
+        lab.worker._claim()
+    elif scenario != "pending":
+        lab.tick(12 if scenario == "timeout" else 3)
+    until = datetime.fromtimestamp(lab.run.now[0], timezone.utc).isoformat()
+    data = export(lab.run.queue.path, source="--db", until=until)
+    expected = {"fallback": CURSOR, "timeout": CLAUDE}.get(scenario, "unserved")
+    assert data["transitions"] == {CLAUDE: {expected: 1}}
+    assert data["attempts"] == {"head": int(scenario != "pending"), "base": 0} and data["reconciled"]
+    row, = data["jobs"]
+    assert row["fallback"] == (scenario == "fallback")
+    if scenario == "pending":
+        assert row["attempts"] == [] and row["state"] == "open"
+        return
+    attempt, = row["attempts"]
+    assert attempt["state"] == {
+        "launching": "launching", "refused": "gap", "fallback-refused": "gap",
+        "fallback": "reported", "timeout": "timed-out",
+    }[scenario]
+    assert attempt["runner"] == (CURSOR if scenario.startswith("fallback") else CLAUDE)
+    assert attempt["launch_observed"] == (scenario != "launching")
+    assert attempt["accepted"] == (scenario in ("fallback", "timeout"))
+
+
+def test_export_future_launch_outcomes_cannot_establish_acceptance(tmp_path):
+    jobs = [job("a", 50, state="running", finished_at=None)]
+    attempt = lane("a", "l", state="launching", launch_called_at=81, finished_at=None)
+    before = export(fixture(tmp_path, jobs=jobs, qa_lanes=[attempt]))
+    for outcome in (
+        dict(state="gap", reason="launch-failed:LaunchFailed", finished_at=110),
+        dict(state="running", started_at=110, agent_id="private-agent"),
+    ):
+        assert export(fixture(tmp_path, jobs=jobs, qa_lanes=[attempt | outcome])) == before
+
+
+def test_export_missing_acceptance_on_second_runner_keeps_report_unattributed(tmp_path):
+    lanes = [lane("a", "first", agent_id="private-agent"), lane("a", "second", runner=CURSOR, slice=2)]
+    data = export(fixture(tmp_path, jobs=[job("a", 50)], qa_runs=[run("a")], qa_lanes=lanes))
+    row, = data["jobs"]
+    assert (row["served"], row["result"], row["fallback"]) == ("unknown", "PASS", False)
+    assert [a["accepted"] for a in row["attempts"]] == [True, None]
+
+
+def test_export_future_finish_without_launch_history_leaves_service_unknown(tmp_path):
+    path = fixture(tmp_path, jobs=[job("a", 50, finished_at=111)], qa_runs=[run("a", finished_at=110)],
+                   qa_lanes=[lane("a", "l", finished_at=109)])
+    row, = export(path)["jobs"]
+    assert (row["state"], row["result"], row["served"]) == ("open", None, "unknown")
+    assert row["attempts"][0]["accepted"] is None
+
+
+def test_export_head_and_base_service_ignore_future_evidence(tmp_path):
+    jobs = [job("both", 70), job("head", 60)]
+    lanes = [
+        lane("both", "a", agent_id="private-a"),
+        lane("both", "b", kind="regression", runner=CURSOR, agent_id="private-b"),
+        lane("head", "c", agent_id="private-c"),
+        lane("head", "d", kind="base-check", runner=CURSOR, state="gap", reason="launch-failed:LaunchFailed"),
+        lane("head", "e", runner=CURSOR, started_at=101, finished_at=120, agent_id="private-e"),
+    ]
+    data = export(fixture(tmp_path, jobs=jobs, qa_lanes=lanes))
+    assert data["attempts"] == {"head": 2, "base": 2} and data["reconciled"]
+    assert data["transitions"] == {CLAUDE: {"mixed": 1, CLAUDE: 1}}
+    assert [(j["head_served"], j["base_served"], j["fallback"]) for j in data["jobs"]] == [
+        (CLAUDE, CURSOR, True), (CLAUDE, "unserved", False),
     ]
 
 
@@ -159,7 +298,7 @@ def test_export_rejects_unfrozen_selection(tmp_path, until, limit):
 @pytest.mark.parametrize("wal", [False, True])
 def test_export_sqlite_matches_fixture_without_touching_source(tmp_path, wal):
     tables = {"jobs": [job("selected", 70)], "qa_runs": [run("selected")],
-              "qa_lanes": [lane("selected", "first", runner=CURSOR)]}
+              "qa_lanes": [lane("selected", "first", runner=CURSOR, agent_id="private-agent")]}
     path = tmp_path / "private snapshot #1.db"
     expected = export(fixture(tmp_path, **tables))
     make_db(path)
@@ -180,6 +319,15 @@ def test_export_sqlite_matches_fixture_without_touching_source(tmp_path, wal):
         def snapshot():
             return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
 
+        before = snapshot()
+        assert export(path, source="--db") == expected
+        assert snapshot() == before
+
+        db.execute("UPDATE qa_runs SET state = 'cancelled', reason = 'rerun-qa'")
+        add_job(db, "later", action="qa", recipient="qa", repo="private/repo", ticket_id="private-ticket",
+                created_at=150)
+        db.execute("UPDATE jobs SET head = 'private-head' WHERE id = 'later'")
+        db.commit()
         before = snapshot()
         assert export(path, source="--db") == expected
         assert snapshot() == before
