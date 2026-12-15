@@ -10,7 +10,7 @@ from lib.dispatch.schema import StateSchema
 from lib.queue import SQLiteJobQueue
 
 PROJECT = "acme/widgets"
-H1, H2 = "1" * 40, "2" * 40
+H1, H2, H3 = "1" * 40, "2" * 40, "3" * 40
 T0 = 1_796_000_000.0
 SINCE, UNTIL = "2026-11-30T00:00:00Z", "2026-12-31T00:00:00Z"
 
@@ -190,6 +190,20 @@ def test_duplicate_verdict_or_rerun_on_an_old_head_is_no_move(snap):
     assert reviews["r1"]["later_heads_after_fix"] == (H2,)
     assert (reviews["r2"]["later_heads"], reviews["r2"]["later_heads_after_fix"]) == ((), ())
     assert (counts["later_heads"], counts["later_heads_after_fix"]) == (0, 1)
+
+
+@pytest.mark.parametrize(("verdict", "handled_as"), [
+    ("APPROVE", "stale-approve"), ("BLOCKED", "stale-blocked"), ("REVISE", "stale-revise")])
+def test_stale_verdict_on_an_unseen_head_is_no_move(snap, verdict, handled_as):
+    snap.verdict("r1", at=0)
+    snap.fix("f1", "r1", created=60, finished=100)
+    snap.qa("b", head=H2, start=200, finish=300, result="PASS")
+    snap.verdict("v2", at=400, head=H3, verdict=verdict, handled_as=handled_as)
+
+    counts, reviews = _collect(snap)
+
+    assert reviews["r1"]["later_heads_after_fix"] == (H2,)
+    assert counts["later_heads_after_fix"] == 1
 
 
 def test_a_head_and_its_prefix_are_one_later_head(snap):

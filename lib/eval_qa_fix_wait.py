@@ -29,7 +29,7 @@ from lib import epoch, eval_corpus, eval_report, types
 from lib.handoff import matching_head
 
 FIX_OUTCOMES = frozenset({"queued-review-fix", "answered-fix"})
-REJECTED = frozenset({"duplicate-verdict", "stale-revise"})
+REJECTED = ("duplicate-", "stale-")
 STATUSES = ("joined", "no-qa", "undispatched", "unfinished-qa", "later-head",
             "not-eligible", "unaccepted", "stale-verdict", "duplicate")
 _TABLES = ("verdict_heads", "handled_comments", "handled_times", "review_events",
@@ -143,7 +143,7 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
 
     seen: dict[str, list[tuple[float, str]]] = {}
     for ticket, head, at in [(v["ticket_id"], v["head"], v["posted_at"]) for v in verdicts
-                             if v["handled"] not in REJECTED] + \
+                             if not (v["handled"] or "").startswith(REJECTED)] + \
             [(r["ticket_id"], r["head"], r["started_at"]) for r in runs] + \
             [(j["ticket_id"], j["head"], j["created_at"]) for j in jobs]:
         if head and at is not None and at < stop:
