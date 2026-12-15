@@ -26,10 +26,11 @@
 # current or pinned release, 3 if not live, 4 for drift and 5 if unknown.
 # refresh-preview returns 0 when the last line is "would refresh" or "no-op"
 # and 3 with "refused:" and "next:" lines otherwise. The approved build is
-# DASHBOARD_RELEASE_APP and must have the given sha256. The preview only reads
-# files, asks systemctl is-active, is-enabled and show, compiles the approved
-# build with the unit's interpreter without running it, and sends one
-# anonymous GET for a QA run detail that only reports whether the route exists.
+# DASHBOARD_RELEASE_APP, else the app beside this script, and must have the
+# given sha256. The preview only reads files, asks systemctl is-active,
+# is-enabled and show, compiles the approved build with the unit's interpreter
+# without running it, and sends anonymous GETs to the live address: / for the
+# Server header and one QA run detail path, whose status it only reports.
 #
 # Live means factory-dashboard-http.service is active, factory-dashboard.service
 # is not, and the tailnet address answers with Server: factory-dashboard.
