@@ -627,6 +627,9 @@ def test_no_call_export_accepts_normalized_execution_and_scope_aliases(
     ("executed-alias-unknown-contradiction", "fallback"),
     ("executed-alias-blank-contradiction", "fallback"),
     ("executed-alias-review-contradiction", "fallback"),
+    ("executed-route-false-alias", "fallback"),
+    ("executed-route-true-alias", "fallback"),
+    ("executed-alias-false-contradiction", "fallback"),
     ("non-execution-pin-conflict", "unverified-execution"),
     ("invalid-row-timestamp", "missing-revision"),
 ])
@@ -661,8 +664,13 @@ def test_no_call_export_publishes_shortfalls_for_conflicting_first_rows(
         del outcomes["rows"][-1]["executed_route"]
         for key in ("first_review_verdict", "reviewed_head"):
             outcomes["rows"][-1].pop(key, None)
-    elif scenario in ("executed-alias-unknown-contradiction", "executed-alias-blank-contradiction"):
-        canonical = "unknown" if "unknown" in scenario else " "
+    elif scenario in ("executed-route-false-alias", "executed-route-true-alias"):
+        row.update(executed_route="true" in scenario, executed=CODEX)
+    elif scenario in (
+        "executed-alias-unknown-contradiction", "executed-alias-blank-contradiction",
+        "executed-alias-false-contradiction",
+    ):
+        canonical = {"unknown": "unknown", "blank": " ", "false": False}[scenario.split("-")[2]]
         outcomes["rows"].append({
             **row, "status": "running", "at": B + 0.5, "executed_route": canonical, "executed": CLAUDE,
         })

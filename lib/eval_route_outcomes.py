@@ -557,7 +557,7 @@ def _execution_labels(row: Mapping[str, Any]) -> set[str | None]:
     return {
         _route_label(row[key])
         for key in ("executed_route", "executed")
-        if row.get(key) is not None and not isinstance(row[key], bool)
+        if row.get(key) is not None and not (key == "executed" and isinstance(row[key], bool))
     }
 
 
