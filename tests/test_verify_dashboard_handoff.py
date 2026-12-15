@@ -13,8 +13,8 @@ import pytest
 from lib.brief import render_brief, render_qa_brief
 from lib.factory_md import load_factory_md
 from lib.journeys import Journey, QaCheck, QaPlan, load_feature_map
-from scripts.verify_dashboard import DASHBOARD_READY, boot, by_text, chrome, doctor, find_chrome, lane_env, preflight
-from tests.dashboard_test_support import needs_chrome
+from scripts.verify_dashboard import DASHBOARD_READY, boot, by_text, chrome, doctor, lane_env, preflight
+from tests.dashboard_test_support import CHROME, needs_chrome
 from tests.regenerate_brief_snapshots import QA_FACTS, _job
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +34,8 @@ def command(adopt):
 
 def run_example(out, lane=None, **env):
     script = command(lane is not None)
+    if CHROME:
+        env.setdefault("CHROME_BIN", CHROME)
     if lane:
         root, url = lane
         env.update(QA_LANE_DIR=str(root), QA_LANE_PORT=str(urlsplit(url).port))
@@ -98,7 +100,7 @@ def test_manual_switch(tmp_path_factory, lane):
     live = preflight(url, 10)["live_job"]
     print(f"{RUN} doctor passed at {url}")
     observations = []
-    with chrome(find_chrome(None), (1440, 900), 60) as browser:
+    with chrome(Path(CHROME), (1440, 900), 60) as browser:
         browser.send("Page.navigate", url=url + "/session-drawer/")
         browser.click(by_text("a", "Open the Floor"), "Floor")
         browser.wait(DASHBOARD_READY, "live Floor")
