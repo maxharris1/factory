@@ -16,6 +16,7 @@ from lib.dashboard import render_pages, tickets_json
 from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
 from tests.test_dashboard_run_view import JOB, _finished_job, _job_snapshot, _running
 from tests.test_dashboard_story import RUNNING, _query
+from tests.test_dashboard_ticket_band import SECTIONS
 from tests.test_dashboard_ticket_view import HASH
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -186,7 +187,7 @@ if (!d || !d.open) return null;
 const r = d.getBoundingClientRect();
 return {top: r.top, bottom: r.bottom, title: d.querySelector('h2').textContent,
         band: {title: !!d.querySelector('.tb-title'), state: !!d.querySelector('.tb-state'),
-               panels: d.querySelectorAll('.jd-panel').length},
+               panels: [...d.querySelectorAll('.jd-panel')].map(n => n.dataset.sec)},
         cards: [...d.querySelectorAll('.sd-section:not([hidden]) > summary')].map(n => n.innerText.replace(/\s+/g, ' '))};
 })()"""
 
@@ -232,7 +233,7 @@ def test_a_live_run_at_390_shows_its_band_as_one_row_whose_id_opens_a_sheet(tmp_
     assert band["opener"] == 1 and band["hidden"] and band["page"] == {"width": 390, "height": 844}, band
     for sheet in sheets:
         assert sheet["title"].startswith("Ticket ") and sheet["bottom"] <= 844, sheet
-        assert sheet["band"] == {"title": True, "state": True, "panels": 3}, sheet
+        assert sheet["band"] == {"title": True, "state": True, "panels": list(SECTIONS)}, sheet
     assert at["page"] == {"width": 390, "height": 844, "top": 0} and at["scrollers"] == ["run-thread"], at
 
 
