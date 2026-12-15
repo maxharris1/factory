@@ -318,6 +318,7 @@ def working_now(snapshot: dict) -> str:
                if device["enabled"] and not _out_of_reach(snapshot, device["name"]))
     warn = ' class="warn"' if held else ""
     count = (
+        f'<a href="tickets.html#merge-queue">Merge queue ({len(tickets.merge_rows(snapshot))}) →</a> · '
         f'<b class="ok">{len(snapshot["running"])}</b> running · <b{warn}>{held}</b> held · '
         f"<b>{idle}</b> idle · <b>{len(snapshot['queued'])}</b> queued"
     )
