@@ -1,4 +1,4 @@
-"""Measure the rendered QA run control and judge its scenario order, column width and proof label."""
+"""Judge the rendered QA run control's scenario order, column width and proof label."""
 
 from __future__ import annotations
 
@@ -11,8 +11,7 @@ LABEL_PX = 12
 ERROR_LIMIT = 10
 TEXT_LIMIT = 200
 
-# The label is read from the same #qa-proof whose heading names the scenario, so a proof painted for
-# another row is reported with that row's id and never credited to the selected one.
+# Label and heading come from one #qa-proof, so a late proof for another row carries that row's id.
 PROBE = """(() => {
   const ids = [...document.querySelectorAll('tr.qa-row:not(.qa-off) th.qa-id')].map(n => n.textContent.trim());
   const column = document.querySelector('.qa-left');

@@ -12,8 +12,7 @@ from tests.dashboard_test_support import CHROME, needs_chrome
 DESKTOP = (1440, 900)
 REPAIRED = ".qp-head>.qa-facts{font-size:12px}"
 
-# Local stand-ins for the historical controls in #5392: the old layout before the reorder,
-# the d65d5885 integration whose proof label measured 21 and 19.5 CSS px, and the 3b732192 repair.
+# Stand-ins for the #5392 controls, so CI needs no Git history: labels measured 21 and 19.5 px at d65d5885.
 PLANTED = {
     "old layout": (["qa-1", "qa-2", "qa-3", "qa-4"], 690, REPAIRED),
     "enlarged labels": (["qa-2", "qa-4", "qa-1", "qa-3"], 380,
