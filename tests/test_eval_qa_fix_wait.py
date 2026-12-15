@@ -45,11 +45,11 @@ class Snapshot:
                         repo, ticket, comment, outcome)
 
     def qa(self, run_id, *, head=H1, start=0, finish=None, result=None, attempt=1, round=1, ticket="7",
-           repo=PROJECT, lanes=(), state=None):
+           repo=PROJECT, lanes=(), state=None, job="qa-job"):
         state = state or ("running" if finish is None else "reported")
         self._write("INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, attempt, scope, runner, arm, job_id, state,"
-                    " result, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, 'full', 'codex', 'primary', 'qa-job', ?, ?, ?, ?)",
-                    run_id, repo, ticket, head, round, attempt, state, result, T0 + start,
+                    " result, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, 'full', 'codex', 'primary', ?, ?, ?, ?, ?)",
+                    run_id, repo, ticket, head, round, attempt, job, state, result, T0 + start,
                     None if finish is None else T0 + finish)
         for lane_attempt in lanes:
             self._write("INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha,"
@@ -531,7 +531,7 @@ def test_what_if_reports_sample_coverage_and_bounds(snap):
 
     without_slots = eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL)["what_if"]
 
-    assert without_slots["sample"] == {"reviews": 3, "included": 1, "small": True, "held": {},
+    assert without_slots["sample"] == {"reviews": 3, "included": 1, "small": True, "held": {}, "results": 1,
                                        "excluded": {"unaccepted": 1, "unfinished-qa": 1}}
     bounds = without_slots["5m"]
     assert (bounds["lower"]["recovered_seconds"], bounds["upper"]["recovered_seconds"]) == (0, 2700)
@@ -654,13 +654,14 @@ def test_controls_match_the_snapshot_pipeline(snap):
     assert result["what_if"]["5m"]["lower"]["delayed_findings"] == 0
 
 
-def _report(included=5, recovered=(600, 300, 0), upper=None, findings=(0, 0, 0), base=0, **statuses):
+def _report(included=5, recovered=(600, 300, 0), upper=None, findings=(0, 0, 0), base=0, results=None, **statuses):
     upper = upper or recovered
 
     def scenario(seconds, delayed):
         return {"recovered_seconds": seconds, "delayed_findings": delayed}
 
-    what_if = {"unchanged": scenario(0, base), **{
+    what_if = {"sample": {"results": included if results is None else results},
+               "unchanged": scenario(0, base), **{
         f"{wait}m": {"lower": scenario(low, delayed), "upper": scenario(high, delayed)}
         for wait, low, high, delayed in zip((5, 10, 20), recovered, upper, findings)}}
     return dict.fromkeys(eval_qa_fix_wait.STATUSES, 0) | {"joined": included, **statuses}, what_if
@@ -669,18 +670,19 @@ def _report(included=5, recovered=(600, 300, 0), upper=None, findings=(0, 0, 0),
 PASSED = {name: {"passed": True} for name in ("no-slot", "simultaneous", "late-defect", "clean-retry")}
 
 
-def test_recommend_warranted_at_the_shortest_wait_without_added_findings():
+def test_recommend_warranted_at_the_shortest_wait_without_delayed_findings():
     statuses, what_if = _report(findings=(1, 0, 0))
     assert eval_qa_fix_wait.recommend(statuses, what_if, PASSED, []) == {
         "decision": "warranted", "reasons": [], "wait_minutes": 10, "reviews": 5,
         "recovered_minutes_per_review": {"lower": 1.0, "upper": 1.0}}
-    statuses, what_if = _report(findings=(2, 1, 1), base=1)
-    assert eval_qa_fix_wait.recommend(statuses, what_if, PASSED, [])["wait_minutes"] == 10
+    statuses, what_if = _report(recovered=(600, 300, 60), findings=(2, 1, 0), base=1)
+    assert eval_qa_fix_wait.recommend(statuses, what_if, PASSED, [])["wait_minutes"] == 20
 
 
 @pytest.mark.parametrize(("report", "reasons"), [
     (_report(recovered=(0, 0, 0)), ["no-qa-only-time"]),
     (_report(findings=(1, 1, 1)), ["delayed-findings"]),
+    (_report(findings=(1, 1, 1), base=1), ["delayed-findings"]),
 ])
 def test_recommend_not_warranted(report, reasons):
     assert eval_qa_fix_wait.recommend(*report, PASSED, []) == {"decision": "not-warranted", "reasons": reasons}
@@ -692,6 +694,8 @@ def test_recommend_not_warranted(report, reasons):
     (_report(included=4), PASSED, [], ["sample:4<5"]),
     (_report(included=8, **{"unfinished-qa": 2, "later-head": 1}), PASSED, [], ["coverage:8/11"]),
     (_report(recovered=(0, 0, 0), upper=(60, 0, 0)), PASSED, [], ["unknown-time"]),
+    (_report(results=0), PASSED, [], ["sample:0<5", "coverage:0/5", "no-result:5"]),
+    (_report(included=6, results=4), PASSED, [], ["sample:4<5", "coverage:4/6", "no-result:2"]),
 ])
 def test_recommend_withholds_when_evidence_is_missing(report, controls, missing, reasons):
     assert eval_qa_fix_wait.recommend(*report, controls, missing) == {"decision": "withheld", "reasons": reasons}
@@ -708,6 +712,39 @@ def test_collect_withholds_without_slots_for_the_fix_recipient(snap):
     assert eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL, slots={"claude": 1})["recommendation"] == {
         "decision": "warranted", "reasons": [], "wait_minutes": 5, "reviews": 5,
         "recovered_minutes_per_review": {"lower": 10.0, "upper": 10.0}}
+
+
+def _five_reviews(snap, *, result=None, state="cancelled", finish=900, timeout=None):
+    for n, ticket in enumerate("12345"):
+        at = n * 3600
+        snap.verdict(f"r{ticket}", ticket=ticket, at=at, handled=at + 900)
+        snap.qa(f"q{ticket}", ticket=ticket, start=at, finish=at + finish, result=result, state=state,
+                job=f"qa{ticket}")
+        if timeout is not None:
+            snap.job(f"qa{ticket}", "", at, at + finish, action="qa", recipient="codex", ticket=ticket,
+                     timeout=timeout)
+        snap.fix(f"f{ticket}", f"r{ticket}", created=at + 900, finished=at + 930, ticket=ticket)
+
+
+@pytest.mark.parametrize(("result", "state"), [(None, "cancelled"), ("BLOCKED", "reported")])
+def test_collect_withholds_when_no_review_has_a_qa_outcome(snap, result, state):
+    _five_reviews(snap, result=result, state=state)
+
+    result = eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL, slots={"claude": 1})
+
+    assert result["what_if"]["sample"]["results"] == 0
+    assert result["recommendation"] == {
+        "decision": "withheld", "reasons": ["sample:0<5", "coverage:0/5", "no-result:5"]}
+
+
+def test_collect_never_recommends_a_wait_with_delayed_findings(snap):
+    _five_reviews(snap, result="FAIL", state="reported", finish=960, timeout=900)
+
+    result = eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL, slots={"claude": 1})
+
+    assert result["what_if"]["unchanged"]["delayed_findings"] == 5
+    assert result["what_if"]["5m"]["upper"]["delayed_findings"] == 5
+    assert result["recommendation"] == {"decision": "not-warranted", "reasons": ["delayed-findings"]}
 
 
 def test_cli_reports_controls_and_recommendation(snap, tmp_path):
@@ -736,6 +773,18 @@ def test_cli_refuses_bad_slots_and_overwriting_the_snapshot(snap, extra):
                               "--since", SINCE, "--until", UNTIL, *extra], capture_output=True, text=True)
     assert refused.returncode == 2
     assert refused.stdout == ""
+
+
+@pytest.mark.parametrize("extra", [["--db", "SNAPSHOT", "--out", "SNAPSHOT"], ["--db", "SNAPSHOT"],
+                                   ["--project", PROJECT], ["--slots", "claude=1"]])
+def test_cli_controls_refuse_snapshot_arguments(snap, extra):
+    snap.verdict("r")
+    before = snap.path.read_bytes()
+    extra = [str(snap.path) if arg == "SNAPSHOT" else arg for arg in extra]
+    refused = subprocess.run([sys.executable, str(SCRIPT), "--controls", *extra], capture_output=True, text=True)
+    assert refused.returncode == 2
+    assert refused.stdout == ""
+    assert snap.path.read_bytes() == before
 
 
 def test_cli_requires_a_snapshot_unless_running_controls():

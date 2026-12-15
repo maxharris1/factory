@@ -33,10 +33,11 @@ Controls (#5759) replay four known-answer reviews through the same partition
 and what-if: no free slot, simultaneous events, a late product FAIL and a clean
 lane retry. The recommendation for a prospective test is withheld while a
 control fails, a fix recipient has no slot count, fewer than MIN_INCLUDED
-reviews joined, or joined reviews fall under MIN_COVERAGE of those that could
-have joined. It names the shortest wait whose lower bound recovers time and
-whose upper bound adds no delayed finding, and is withheld when only unknown
-time would be recovered.
+joined reviews carry a QA outcome (PASS, PARTIAL or FAIL), or those fall under
+MIN_COVERAGE of the reviews that could have joined; the reasons count joined
+reviews with no outcome. It names the shortest wait whose lower bound recovers
+time and whose upper bound has no delayed finding at all, and is withheld when
+only unknown time would be recovered.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ from lib.dispatch.constants import REVISE_ROUND_STATES
 from lib.handoff import matching_head
 
 FIX_OUTCOMES = frozenset({"queued-review-fix", "answered-fix"})
+QA_OUTCOMES = frozenset({"PASS", "PARTIAL", "FAIL"})
 REJECTED = ("duplicate-", "stale-")
 STATUSES = ("joined", "no-qa", "undispatched", "unfinished-qa", "later-head",
             "not-eligible", "unaccepted", "stale-verdict", "duplicate")
@@ -479,6 +481,7 @@ def what_if(cases: Iterable[tuple[Review, dict | None, str | None]]) -> dict[str
     joined = [(review, times) for review, times, _ in cases if review.status == "joined"]
     return {
         "sample": {"reviews": len(cases), "included": len(joined), "small": len(joined) < SMALL_SAMPLE,
+                   "results": sum(any(run.result in QA_OUTCOMES for run in review.qa_runs) for review, _ in joined),
                    "excluded": dict(sorted(excluded.items())),
                    "held": dict(sorted(Counter(held for _, _, held in cases if held).items()))},
         "unchanged": _scenario((review, times["unchanged"]) for review, times in joined),
@@ -532,23 +535,25 @@ def controls() -> dict[str, dict[str, object]]:
 
 def recommend(statuses: Mapping[str, int], report: Mapping, checks: Mapping[str, Mapping],
               missing_slots: Iterable[str]) -> dict[str, object]:
-    included = statuses["joined"]
+    joined, included = statuses["joined"], report["sample"]["results"]
     eligible = sum(statuses[status] for status in COVERED)
     reasons = [f"control-failed:{name}" for name, check in checks.items() if not check["passed"]]
     reasons += [f"missing-slots:{harness}" for harness in missing_slots]
+    short = []
     if included < MIN_INCLUDED:
-        reasons.append(f"sample:{included}<{MIN_INCLUDED}")
+        short.append(f"sample:{included}<{MIN_INCLUDED}")
     if included < MIN_COVERAGE * eligible:
-        reasons.append(f"coverage:{included}/{eligible}")
-    if reasons:
+        short.append(f"coverage:{included}/{eligible}")
+    if short and joined > included:
+        short.append(f"no-result:{joined - included}")
+    if reasons := reasons + short:
         return {"decision": "withheld", "reasons": reasons}
-    baseline = report["unchanged"]["delayed_findings"]
     scenarios = [(wait, report[f"{wait}m"]) for wait in WAITS]
     for wait, bounds in scenarios:
-        if bounds["lower"]["recovered_seconds"] > 0 and bounds["upper"]["delayed_findings"] == baseline:
-            return {"decision": "warranted", "reasons": [], "wait_minutes": wait, "reviews": included,
+        if bounds["lower"]["recovered_seconds"] > 0 and bounds["upper"]["delayed_findings"] == 0:
+            return {"decision": "warranted", "reasons": [], "wait_minutes": wait, "reviews": joined,
                     "recovered_minutes_per_review": {
-                        bound: bounds[bound]["recovered_seconds"] / 60 / included for bound in BOUNDS}}
+                        bound: bounds[bound]["recovered_seconds"] / 60 / joined for bound in BOUNDS}}
     if any(bounds["lower"]["recovered_seconds"] > 0 for _, bounds in scenarios):
         return {"decision": "not-warranted", "reasons": ["delayed-findings"]}
     if any(bounds["upper"]["recovered_seconds"] > 0 for _, bounds in scenarios):

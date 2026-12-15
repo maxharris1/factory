@@ -26,7 +26,7 @@ and keep the standalone snapshot private.
 
 The report reads the snapshot offline and refuses a pending WAL. Share only the JSON.
 recommendation.decision is warranted, not-warranted or withheld; reasons name what
-is missing. --controls prints only the known-answer controls and needs no snapshot.
+is missing. --controls prints only the known-answer controls and refuses snapshot arguments.
 """
 
 
@@ -58,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     if args.controls:
+        if given := [flag for flag in ("db", "project", "since", "until", "slots") if getattr(args, flag)]:
+            parser.error("--controls takes no snapshot arguments: " + ", ".join(f"--{flag}" for flag in given))
         _write(json.dumps(eval_qa_fix_wait.controls(), sort_keys=True, indent=2) + "\n", args.out)
         return 0
     if missing := [flag for flag in ("db", "project", "since", "until") if getattr(args, flag) is None]:
