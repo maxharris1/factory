@@ -138,6 +138,7 @@ def test_cli_dispatches_project_command(project):
     assert "project init" in cli.USAGE
     assert "project adopt" in cli.USAGE
     assert "project plan" in cli.USAGE
+    assert "project doctor" in cli.USAGE
     assert "project apply" in cli.USAGE
 
 
@@ -902,3 +903,140 @@ def test_apply_halts_on_pinned_id_before_creating_rehearsal_repo(project, capsys
     capsys.readouterr()
     assert cli.main(_apply_args(unpinned["plan"]["digest"], "--rehearse", "rehearsal")) == 0
     assert "approval" in json.loads(PROGRESS.read_text())
+
+
+HEAD = "a" * 40
+QA_RUN = {
+    "link": "https://github.com/acme/book-vote/pull/1#qa",
+    "source": "dispatched",
+    "result": "PASS",
+    "configured_lane": True,
+    "live_scenarios": True,
+    "evidence_stored": True,
+}
+PROOFS = [
+    {"check": check, "ok": True, "link": f"https://ci.example/{check}"}
+    for check in ("config", "installation", "build", "checks", "evidence", "isolation")
+]
+PILOT_RUN = {
+    "repo": "acme/book-vote",
+    "ticket": {"issue": "acme/book-vote#1", "pr": "acme/book-vote#2"},
+    "head": HEAD,
+    "ci": {"head": HEAD, "conclusion": "success", "link": "https://ci.example/run"},
+    "qa": [{"head": HEAD, "run": QA_RUN}],
+    "evidence": [{"head": HEAD, "link": "https://evidence.example/1"}],
+    "merge": {"head": HEAD, "merged": True, "link": "https://github.com/acme/book-vote/pull/2"},
+    "files": ["lib/dashboard.py"],
+}
+COMPLETE = {
+    "proofs": PROOFS,
+    "qa_runs": [QA_RUN],
+    "pilot": {
+        "approval": {"approver": "alice", "project_id": "book-vote", "repo": "acme/book-vote"},
+        "run": PILOT_RUN,
+    },
+}
+DOCTOR = ["project", "doctor", "--state", "state", "--orch", "orch.yml", "--evidence", "evidence.yml"]
+
+
+def _doctor(capsys, evidence, *extra):
+    Path("evidence.yml").write_text(evidence if isinstance(evidence, str) else yaml.safe_dump(evidence))
+    before = _tree_snapshot(Path("."))
+    code = cli.main([*DOCTOR, *extra])
+    assert _tree_snapshot(Path(".")) == before
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def test_doctor_reports_readiness_remedies_and_pilot_repairs(project, capsys):
+    assert cli.main(INIT) == 0
+    Path("factory.md").write_bytes((common.ROOT / "factory.md").read_bytes())
+    capsys.readouterr()
+
+    incomplete = {
+        **COMPLETE,
+        "proofs": [p for p in PROOFS if p["check"] != "build"],
+        "pilot": {**COMPLETE["pilot"], "run": {**PILOT_RUN, "ci": {**PILOT_RUN["ci"], "conclusion": "failure"}}},
+    }
+    code, out, _ = _doctor(capsys, incomplete, "--factory", "factory.md")
+    assert code == 1
+    assert "build: missing" in out
+    assert "remedy: build the project in a fresh lane checkout" in out
+    assert f"ci: failed - CI failed at {HEAD}" in out
+    assert f"[pilot:book-vote:acme/book-vote:ci:{HEAD}]" in out
+    assert "resume from ci" in out
+    assert "recommend activation: no" in out
+    assert out.rstrip().endswith("operator approval required")
+
+    code, out, _ = _doctor(capsys, incomplete, "--factory", "factory.md", "--json")
+    payload = json.loads(out)
+    assert code == 1
+    assert payload["ready"] is False
+    assert payload["delivered"] is False
+    assert payload["recommend_activation"] is False
+    assert payload["operator_approval_required"] is True
+    assert payload["remediation"][0][0] == "build"
+    assert payload["repairs"][0]["key"] == f"pilot:book-vote:acme/book-vote:ci:{HEAD}"
+    assert payload["resume_from"] == "ci"
+    assert payload["factory_sha256"] == sha256(Path("factory.md").read_bytes()).hexdigest()
+    assert payload["evidence_sha256"] == sha256(Path("evidence.yml").read_bytes()).hexdigest()
+
+    code, out, _ = _doctor(capsys, COMPLETE, "--factory", "factory.md")
+    assert code == 0
+    assert "recommend activation: yes" in out
+    assert "operator approval required" in out
+    code, out, _ = _doctor(capsys, COMPLETE, "--factory", "factory.md", "--json")
+    payload = json.loads(out)
+    assert code == 0
+    assert payload["recommend_activation"] is True
+    assert payload["operator_approval_required"] is True
+    assert {"name": "qa", "status": "verified"}.items() <= next(
+        step for step in payload["pilot"]["steps"] if step["name"] == "qa"
+    ).items()
+
+    code, out, _ = _doctor(capsys, COMPLETE, "--json")
+    qa_step = next(step for step in json.loads(out)["pilot"]["steps"] if step["name"] == "qa")
+    assert code == 0
+    assert (qa_step["status"], qa_step["detail"]) == ("inapplicable", "factory.md enables no QA for this repo")
+    assert json.loads(out)["factory_sha256"] is None
+
+    Path("bad.md").write_text("---\nnot_a_key: 1\n---\n")
+    code, out, err = _doctor(capsys, COMPLETE, "--factory", "bad.md")
+    assert (code, out) == (1, "")
+    assert "bad.md: " in err
+    code, _, err = _doctor(capsys, COMPLETE, "--factory", "absent.md")
+    assert code == 2
+    assert "absent.md" in err
+    Path("evidence.yml").unlink()
+    assert cli.main([*DOCTOR[:-1], "absent.yml"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("evidence", "where"),
+    [
+        ({**COMPLETE, "qa_runs": [{**QA_RUN, "configured_lane": "true"}]}, "qa_runs[0].configured_lane"),
+        ({**COMPLETE, "extra": 1}, "unknown key 'extra'"),
+        ("proofs: []\nproofs: []\n", "duplicate key"),
+        (
+            {**COMPLETE, "pilot": {"approval": {**COMPLETE["pilot"]["approval"], "project_id": 7}}},
+            "pilot.approval.project_id",
+        ),
+        (
+            {**COMPLETE, "pilot": {"run": {**PILOT_RUN, "ci": {**PILOT_RUN["ci"], "conclusion": "ok"}}}},
+            "pilot.run.ci.conclusion",
+        ),
+        (
+            {**COMPLETE, "qa_runs": [{k: v for k, v in QA_RUN.items() if k != "source"}]},
+            "qa_runs[0]: missing key 'source'",
+        ),
+        ({**COMPLETE, "proofs": "build"}, "proofs: expected a list"),
+        ({**COMPLETE, "proofs": [{**PROOFS[0], "link": " "}]}, "proofs[0]: config proof needs a link"),
+        ("- proofs\n", "evidence: expected a mapping"),
+    ],
+)
+def test_doctor_rejects_malformed_evidence(project, capsys, evidence, where):
+    assert cli.main(INIT) == 0
+    capsys.readouterr()
+    code, out, err = _doctor(capsys, evidence)
+    assert (code, out) == (2, "")
+    assert where in err
