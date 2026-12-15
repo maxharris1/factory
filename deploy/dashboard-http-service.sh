@@ -28,12 +28,13 @@
 # and 3 with "refused:" and "next:" lines otherwise. The approved build is
 # DASHBOARD_RELEASE_APP, else the app beside this script, and must have the
 # given sha256. DASHBOARD_LIB_DIR must not end in a symlink, and the unit's
-# ExecStart and main process must run the app in it. A release pin must be the
-# approved build. The preview only reads files, asks systemctl is-active,
-# is-enabled and show, compiles the approved build with the unit's interpreter
-# (-I -S -B, so no site hooks or bytecode) without running it, and sends
-# anonymous GETs to the live address: / for the Server header and one QA run
-# detail path, whose status it only reports. It says "no-op" only when verify
+# ExecStart and main process must each be Python running the app in it as the
+# script, with only value-less options (-I, -B, ...) and no other arguments. A
+# release pin must be the approved build. The preview only reads files, asks
+# systemctl is-active, is-enabled and show, compiles the approved build with
+# the unit's interpreter (-I -S -B, so no site hooks or bytecode) without
+# running it, and sends anonymous GETs to the live address: / for the Server
+# header and one QA run detail path, whose status it only reports. It says "no-op" only when verify
 # reports the approved build current and the app did not change meanwhile.
 #
 # Live means factory-dashboard-http.service is active, factory-dashboard.service
@@ -441,6 +442,8 @@ try:
 except (OSError, ValueError):
     verdict(5, "unknown", "release pin missing, unreadable or invalid",
             "verify the pin file and its sha256 against the intended release")
+if pin:
+    print(f"release pin: {pin}")
 
 try:
     version = installed_version()
@@ -532,18 +535,21 @@ real_dir() {
         [[ "$dir" == "${parent%/}/$(basename -- "$1")" ]] && printf '%s\n' "$dir"
 }
 
-# Whether any absolute NUL-separated argument on stdin resolves to $1.
+# Whether argv $2... is Python running script $1: the interpreter, options
+# that take no value, then $1 as the absolute last argument.
 runs_handler() {
-    local arg
-    while IFS= read -r -d '' arg || [[ -n "$arg" ]]; do
-        [[ "$arg" == /* && "$(realpath -m -- "$arg")" == "$1" ]] && return 0
+    local target="$1"
+    (($# > 2)) || return 1
+    shift 2
+    while (($# > 1)) && [[ "$1" =~ ^-[BEIOPSsu]+$ ]]; do
+        shift
     done
-    return 1
+    (($# == 1)) && [[ "$1" == /* && "$(realpath -m -- "$1")" == "$target" ]]
 }
 
 refresh_preview() {
     local approved="$1" source lib dest unit_file interp reason addr out code release digest installed
-    local target pid pin current now same
+    local target pid pin current now same argv
     source="${DASHBOARD_RELEASE_APP:-${SOURCE_DIR}/${APP}}"
     unit_file="${UNIT_DIR}/${HTTP_UNIT}"
 
@@ -620,14 +626,16 @@ with open(sys.argv[1], "rb") as f:
     echo "preview: runtime ${interp} compiles the approved source"
 
     target="$(realpath -e -- "$dest")"
-    if ! runs_handler "$target" < <(sed -n 's/^ExecStart=//p' "$unit_file" | tail -n 1 | tr ' ' '\0'); then
+    read -ra argv < <(sed -n 's/^ExecStart=//p' "$unit_file" | tail -n 1)
+    if ! runs_handler "$target" "${argv[@]}"; then
         preview_refuse destination "ExecStart= in ${unit_file} does not run ${dest}" \
             "check the installed unit and DASHBOARD_LIB_DIR"
         return 3
     fi
     pid="$("$SYSTEMCTL" show --no-pager -p MainPID "$HTTP_UNIT" 2>/dev/null | sed -n 's/^MainPID=//p')" || pid=
     if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] ||
-        ! { runs_handler "$target" <"${DASHBOARD_PROC_DIR:-/proc}/${pid}/cmdline"; } 2>/dev/null; then
+        ! mapfile -d '' -t argv <"${DASHBOARD_PROC_DIR:-/proc}/${pid}/cmdline" 2>/dev/null ||
+        ! runs_handler "$target" "${argv[@]}"; then
         preview_refuse destination "${HTTP_UNIT} main pid ${pid:-unknown} does not run ${dest}" \
             "check systemctl status ${HTTP_UNIT} and DASHBOARD_LIB_DIR"
         return 3
@@ -647,8 +655,8 @@ with open(sys.argv[1], "rb") as f:
         "0:verified current: "*" match trusted release ${approved:0:12}"*) current=1 ;;
         "4:drift: installed app ${installed:0:12} differs from trusted release ${approved:0:12}") current= ;;
         "4:drift: installed app ${installed:0:12} differs from pinned ${approved:0:12}")
-            pin="$(sed -n 's/^sha256=//p' -- "${DASHBOARD_RELEASE_PIN_FILE:-${lib}/release-pin}" 2>/dev/null)" || pin=
-            if [[ "${pin,,}" != "$approved" ]]; then
+            pin="$(sed -n 's/^release pin: //p' <<<"$out")"
+            if [[ "$pin" != "$approved" ]]; then
                 preview_refuse identity "release pin ${pin:0:12} is not the approved ${approved:0:12}" \
                     "dashboard-http-service.sh verify"
                 return 3

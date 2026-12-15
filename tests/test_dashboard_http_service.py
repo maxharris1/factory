@@ -1771,6 +1771,36 @@ def _service_runs_other_handler(p: Preview) -> None:
     (p.node.proc / "42/cmdline").write_bytes(b"python3\0-I\0" + bytes(other) + b"\0")
 
 
+def _wrapped_handler(p: Preview) -> list[str]:
+    """Python runs other.py, which ignores the installed app it is given as an argument."""
+    p.node.installed_app.write_bytes(STALE)
+    other = p.root / "other.py"
+    other.write_text("import sys\n")
+    return [sys.executable, "-I", str(other), str(p.node.installed_app)]
+
+
+def _unit_wraps_handler(p: Preview) -> None:
+    unit = p.node.installed_unit
+    unit.write_text("".join(
+        f"ExecStart={' '.join(_wrapped_handler(p))}\n" if line.startswith("ExecStart=") else line
+        for line in unit.read_text(encoding="utf-8").splitlines(keepends=True)), encoding="utf-8")
+
+
+def _process_wraps_handler(p: Preview) -> None:
+    (p.node.proc / "42/cmdline").write_bytes("\0".join(_wrapped_handler(p)).encode() + b"\0")
+
+
+def _service_wraps_handler(p: Preview) -> None:
+    _unit_wraps_handler(p)
+    _process_wraps_handler(p)
+
+
+def _process_runs_module(p: Preview) -> None:
+    p.node.installed_app.write_bytes(STALE)
+    (p.node.proc / "42/cmdline").write_bytes(
+        b"python3\0-m\0http.server\0" + bytes(p.node.installed_app) + b"\0")
+
+
 REFUSALS = {
     "wrong-digest": (_wrong_digest, "approved source"),
     "symlinked-source": (_symlinked_source, "approved source"),
@@ -1789,6 +1819,10 @@ REFUSALS = {
     "unit-runs-other-handler": (_unit_runs_other_handler, "destination"),
     "process-runs-other-handler": (_process_runs_other_handler, "destination"),
     "service-runs-other-handler": (_service_runs_other_handler, "destination"),
+    "unit-wraps-handler": (_unit_wraps_handler, "destination"),
+    "process-wraps-handler": (_process_wraps_handler, "destination"),
+    "service-wraps-handler": (_service_wraps_handler, "destination"),
+    "process-runs-module": (_process_runs_module, "destination"),
 }
 
 
@@ -1871,11 +1905,13 @@ def test_refresh_preview_accepts_a_trailing_slash_on_a_real_installation_directo
 
 
 @pytest.mark.parametrize("stale", [True, False])
-def test_refresh_preview_honours_a_pin_of_the_approved_build(preview: Preview, stale: bool) -> None:
+@pytest.mark.parametrize("pin", ["sha256={}\n", "sha256={}\r\n", "sha256={}", "reason=hold\r\nsha256={}\r\n"])
+def test_refresh_preview_honours_a_pin_of_the_approved_build(
+        preview: Preview, stale: bool, pin: str) -> None:
     if stale:
         preview.node.installed_app.write_bytes(STALE)
     old = _sha12(preview.node.installed_app)
-    (preview.node.lib_dir / "release-pin").write_text(f"sha256={preview.digest}\n")
+    (preview.node.lib_dir / "release-pin").write_bytes(pin.format(preview.digest.upper()).encode())
     before = preview.snapshot()
     result = preview.run()
     assert result.returncode == 0, result.stdout + result.stderr
