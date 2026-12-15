@@ -1909,6 +1909,56 @@ def test_a_repair_whose_checks_never_report_comments_once_and_stays_held(tmp_pat
     assert "`main`" in late[0] and "`test (*)`" in late[0]
 
 
+def test_a_repair_whose_base_never_reads_comments_once_and_stays_held(tmp_path: Path) -> None:
+    feeder, _, github, now = repaired_main_fix(tmp_path, recorded=True)
+    merged_at = now[0]
+    now[0] += 60
+    feeder.feed_once()
+    for hours in (1, 3, 6, 30):
+        now[0] = merged_at + hours * 3600 + 60
+        feeder = restart(feeder, now)
+        github.fail["base_checks"] = 1
+        assert feeder.feed_once().errors >= 1
+
+    assert_held(tmp_path, github)
+    late = [c.body for c in github.posted.get((MAIN[0], 900), []) if overdue_marker_for(tmp_path) in c.body]
+    assert len(late) == 1
+
+
+def overdue_marker_for(tmp_path: Path) -> str:
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        marker = connection.execute("SELECT marker FROM feeder_main_fix").fetchone()[0]
+    return "factory-main-fix-overdue id=" + marker.split("id=", 1)[1].removesuffix(" -->")
+
+
+@pytest.mark.parametrize("green", ["split-across-cancelled-runs", "rerun-at-failing-sha"])
+def test_a_repair_needs_every_required_check_passing_at_one_new_revision(
+    tmp_path: Path, green: str
+) -> None:
+    feeder, _, github, now = repaired_main_fix(tmp_path, recorded=True)
+    now[0] += 60
+    feeder.feed_once()
+    if green == "split-across-cancelled-runs":
+        github.main_checks[MAIN] = {
+            "test (1/3)": BaseCheck("test (1/3)", "success", "920", "6", SHARD_B),
+            "test (2/3)": BaseCheck("test (2/3)", "success", "910", "5", SHARD_A),
+        }
+    else:
+        github.main_checks[MAIN] = {"test (2/3)": BaseCheck("test (2/3)", "success", "900", "7", RED_SHA)}
+    for _ in range(3):
+        now[0] += 60
+        feeder = restart(feeder, now)
+        assert feeder.feed_once().errors == 0
+
+    assert_held(tmp_path, github)
+
+    green_main(github)
+    now[0] += 60
+    assert feeder.feed_once().errors == 0
+    assert main_fix_rows(tmp_path / "orch.db") == [("closed", 900)]
+    assert rows(tmp_path / "orch.db")["1"]["state"] != "waiting-blocked"
+
+
 @pytest.mark.parametrize("step", ["file_issue", "file_issue_after"])
 def test_a_crash_around_the_post_leaves_one_issue_after_the_next_poll(
     tmp_path: Path, step: str

@@ -24,6 +24,7 @@ LINE_CHARS = 300
 CHECKS_CHARS = 2_000
 TESTS_CHARS = 3_000
 _FENCE_LINE = re.compile(r"^( {0,3})(?=```|~~~)")
+_RED_HEAD = re.compile(r" is (?:red|still red, now) at `([^`\s]+)`")
 _RUN_LINK = re.compile(r"^- `.*`: https://github\.com/[^/\s]+/[^/\s]+/actions/runs/([0-9]+)$", re.MULTILINE)
 
 
@@ -46,12 +47,14 @@ class MainFixRow:
 
 @dataclass(frozen=True)
 class MainRead:
-    """green_run is the oldest run behind the required checks when they all
-    passed, else None. A read with neither red nor green_run is unknown."""
+    """green_head is the one revision the required checks all passed at and
+    green_run the oldest run behind them, else both are None. A read with
+    neither red nor green_run is unknown."""
 
     red: MainRed | None
     failed: bool
     green_run: int | None = None
+    green_head: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,7 +105,7 @@ def decide(
     repaired_at is when a PR fixing the row's open issue merged into the base.
     Once a build began on the issue, only a read that verifies the row ends it."""
     if read.failed:
-        return ()
+        return (Overdue(row),) if row is not None and _overdue(row, issue_open, feed_begun, repaired_at, now) else ()
     if row is not None and row.state == "closing":
         return (Close(row),)
     if row is not None and row.state == "open" and repaired_at is not None:
@@ -111,8 +114,7 @@ def decide(
         if row is None:
             return ()
         if feed_begun and not verified(row, read):
-            late = row.state == "open" and issue_open is False and now >= row.filed_at + VERIFY_SECONDS
-            return (Overdue(row),) if late else ()
+            return (Overdue(row),) if _overdue(row, issue_open, feed_begun, None, now) else ()
         if row.state == "filing" or feed_begun or issue_open is False:
             return (Retire(row),)
         return () if issue_open is None else (Close(row),)
@@ -151,9 +153,33 @@ def _verify_repair(
     return (Retire(row), File(read.red))
 
 
+def _overdue(
+    row: MainFixRow, issue_open: bool | None, feed_begun: bool, repaired_at: float | None, now: float
+) -> bool:
+    """Whether a closed issue's verification is past its deadline: VERIFY_SECONDS
+    after its repair merged, or after it was filed when its build began."""
+    if row.state != "open" or issue_open is not False:
+        return False
+    if repaired_at is not None:
+        return now >= repaired_at + VERIFY_SECONDS
+    return feed_begun and now >= row.filed_at + VERIFY_SECONDS
+
+
 def verified(row: MainFixRow, read: MainRead) -> bool:
-    """Whether read is green from runs no older than the failures row reported."""
-    return read.red is None and read.green_run is not None and read.green_run >= covered_run(row)
+    """Whether read is green at one revision other than those row reported
+    red, from runs no older than the failures row reported."""
+    return (
+        read.red is None
+        and read.green_run is not None
+        and read.green_run >= covered_run(row)
+        and read.green_head is not None
+        and read.green_head not in red_heads(row)
+    )
+
+
+def red_heads(row: MainFixRow) -> set[str]:
+    """The revisions row's issue and its comments reported red."""
+    return {row.last_head, *_RED_HEAD.findall(row.body)}
 
 
 def covered_run(row: MainFixRow) -> int:

@@ -1342,7 +1342,8 @@ class Feeder:
     def _base_read(self, line: tuple[str, str, Sequence[str]]) -> MainRead:
         repo, base, required = line
         checks = self.github.base_checks(repo, base)
-        return MainRead(main_red(checks, required), False, main_green(checks, required))
+        head, run = main_green(checks, required) or (None, None)
+        return MainRead(main_red(checks, required), False, green_run=run, green_head=head)
 
     def _base_red(self, line: tuple[str, str, Sequence[str]]) -> MainRed | None:
         repo, base, required = line
@@ -1354,7 +1355,7 @@ class Feeder:
             row = self._main_fix_row(repo, base)
             issue_open: bool | None = None
             feed_begun = False
-            if row is not None and row.issue is not None and not line.read.failed:
+            if row is not None and row.issue is not None:
                 feed_begun = self._main_fix_feed_begun(repo, row.issue)
                 try:
                     issue_open = self.github.issue_state(line.project.repo, row.issue) == "open"
@@ -1364,7 +1365,7 @@ class Feeder:
                 line.hold = Wait(f"main-fix {repo}#{row.issue} waits for green required checks on {base}")
             try:
                 repaired_at = None
-                if row is not None and row.state == "open" and issue_open is False and not line.read.failed:
+                if row is not None and row.state == "open" and issue_open is False:
                     repaired_at = self._main_fix_repaired_at(line, row)
                 actions = decide(
                     row,
