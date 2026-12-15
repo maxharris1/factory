@@ -277,14 +277,11 @@ def _claim_query(row: _ClaimRow, scope: _TicketScope) -> ClaimResolutionQuery | 
     repo = scope.repo if row.repo_key is None else scope.repo_by_key.get(row.repo_key)
     if repo is None:
         return None
-    if row.scope_kind == "global":
-        return ClaimResolutionQuery(requester_repo=repo, include_global=True)
     return ClaimResolutionQuery(
         requester_repo=repo,
         subsystems=() if row.subsystem is None else (row.subsystem,),
         initiative_id=row.initiative_id,
         ticket_id=row.ticket_id,
-        include_global=False,
     )
 
 

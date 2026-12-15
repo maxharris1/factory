@@ -7,12 +7,15 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from lib.dashboard import PAGES, collect_snapshot, snapshot_text, tickets_json
 from lib.dispatch.decisions import Decision
 from lib.cli import main as orch_main
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
+    ClaimResolutionQuery,
     ClaimRevision,
     ClaimScope,
     ClaimSource,
@@ -20,6 +23,7 @@ from lib.knowledge_claims import (
     KnowledgeClaim,
     claim_from_ticket_decision,
     claim_id,
+    supersede_claim,
 )
 from lib.knowledge_store import KnowledgeStore
 from lib.knowledge_store import upgrade as knowledge_upgrade
@@ -433,7 +437,7 @@ def test_snapshot_explains_supplied_claim(tmp_path: Path, capsys) -> None:
     }
     assert fact["correct"] == {
         "via": "orch knowledge",
-        "inspect": _inspect_cmd("--repo", REPO, "--claim-key", "policy.redaction.tickets"),
+        "inspect": _inspect_cmd("--repo", REPO, "--include-global", "--claim-key", "policy.redaction.tickets"),
         "then": ["challenge", "supersede"],
     }
 
@@ -458,10 +462,10 @@ def test_correction_path_matches_claim_scope(tmp_path: Path, capsys) -> None:
     key = "policy.redaction.tickets"
     assert [fact["correct"]["inspect"] for fact in facts] == [
         _inspect_cmd("--repo", REPO, "--include-global", "--claim-key", "global.rule"),
-        _inspect_cmd("--repo", REPO, "--ticket", "12", "--claim-key", key),
-        _inspect_cmd("--repo", REPO, "--subsystem", "dashboard", "--claim-key", key),
-        _inspect_cmd("--repo", REPO, "--initiative", "p07", "--claim-key", key),
-        _inspect_cmd("--repo", REPO),
+        _inspect_cmd("--repo", REPO, "--ticket", "12", "--include-global", "--claim-key", key),
+        _inspect_cmd("--repo", REPO, "--subsystem", "dashboard", "--include-global", "--claim-key", key),
+        _inspect_cmd("--repo", REPO, "--initiative", "p07", "--include-global", "--claim-key", key),
+        _inspect_cmd("--repo", REPO, "--include-global"),
     ]
     for cid, fact in zip(claims, facts):
         assert cid in [item["claim_id"] for item in _inspect(fact, tmp_path, db, capsys)]
@@ -607,7 +611,7 @@ def test_repo_bound_claim_correction_finds_the_claim(tmp_path: Path, capsys) -> 
     (fact,) = _claim_facts(db, log, kept.claim_id)["facts"]
     assert fact["status"] == "current"
     assert fact["correct"]["inspect"] == _inspect_cmd(
-        "--repo", REPO, "--ticket", "12", "--claim-key", "decision.legacy-flag"
+        "--repo", REPO, "--ticket", "12", "--include-global", "--claim-key", "decision.legacy-flag"
     )
     (inspected,) = _inspect(fact, tmp_path, db, capsys)
     assert (inspected["claim_id"], inspected["status"]) == (kept.claim_id, "current")
@@ -629,6 +633,31 @@ def test_claim_superseded_by_incoming_link_is_historical(tmp_path: Path, capsys)
     assert (new["status"], new["superseded_by"]) == ("current", None)
     (inspected,) = _inspect(new, tmp_path, db, capsys)
     assert inspected["claim_id"] == dropped.claim_id
+
+
+@pytest.mark.parametrize("store_superseded_row", [False, True])
+def test_claim_superseded_by_global_successor_matches_dispatch(tmp_path: Path, store_superseded_row: bool) -> None:
+    db, log = _base_db(tmp_path)
+    registry = ProjectIdentityRegistry.from_bindings([RepoBinding(project_id=PROJECT_ID, repo=REPO)])
+    kept, _dropped = _decision_claims(registry)
+    superseded, successor = supersede_claim(
+        kept,
+        _claim("global-v1", ClaimScope.for_global(), claim_key=kept.claim_key, statement="Drop flag"),
+    )
+    _record_claims(db, *((superseded, successor) if store_superseded_row else (kept, successor)))
+    dispatch_view = KnowledgeStore(db).read(
+        ClaimResolutionQuery(requester_repo=REPO, ticket_id="12"),
+        registry=registry,
+        now=datetime.fromtimestamp(NOW, tz=timezone.utc),
+    )
+    assert [claim.claim_id for claim in dispatch_view.active] == [successor.claim_id]
+
+    (fact,) = _claim_facts(db, log, kept.claim_id)["facts"]
+    assert fact["status"] == "historical"
+    assert fact["superseded_by"] == {
+        "kind": "claim", "id_hash": hashlib.sha256(successor.claim_id.encode()).hexdigest()[:16]
+    }
+    assert fact["correct"] is None
 
 
 def test_disagreeing_equal_authority_claims_are_conflicting(tmp_path: Path) -> None:
