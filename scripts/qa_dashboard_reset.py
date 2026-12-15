@@ -20,8 +20,10 @@ digest after the restore equals its digest before the change:
 
 `reset` restores the baseline and checks ticket #4's title the same way.
 
-Exit 0 when verified, 1 when a readback does not match, 2 when refused: a
-production path, `..`, a path in another lane root, a stale claim or no baseline.
+Exit 0 when verified. Exit 2 when declined before any write: a production path,
+`..`, a path in another lane root, a root that is not a fresh directory, a stale
+claim or no baseline. Exit 1 when a readback does not match, or when a refusal
+arrives after the probe write.
 """
 
 from __future__ import annotations
@@ -59,8 +61,7 @@ def seed(root: Path, lane: str, run_id: str, env: Mapping[str, str]) -> LaneHand
             check_id(value, what)
         except ValueError as exc:
             raise FixtureRefused(f"no isolation: {exc}") from None
-    if root.is_symlink() or (root.exists() and any(root.iterdir())):
-        raise FixtureRefused(f"no isolation: {root} is a symlink or not empty")
+    _fresh(root)
     _outside_lanes(root)
     _lane().seed(root, time.time())
     handle = qa_fixture_db.claim(root, DB_NAME, lane=lane, run_id=run_id, env=env)
@@ -72,6 +73,8 @@ def roundtrip(handle: LaneHandle, out: Path, env: Mapping[str, str]) -> dict[str
     lane = _lane()
     seeded, probe = lane.TITLES[TICKET], f"reset-probe-{handle.run_id}"
     qa_fixture_db.check(handle, env=env)
+    if not qa_fixture_db._baseline(handle)[1]:
+        raise FixtureRefused(f"no baseline: lane {handle.lane} run {handle.run_id} has no snapshot")
     _outside_lanes(out)
     _expect("before", _title(handle, lane.REPO), seeded)
     before = qa_fixture_db.aggregate(handle, env=env)
@@ -79,25 +82,28 @@ def roundtrip(handle: LaneHandle, out: Path, env: Mapping[str, str]) -> dict[str
         cursor = conn.execute(
             "UPDATE feeder_items SET title = ? WHERE repo = ? AND issue = ?", (probe, lane.REPO.lower(), TICKET)
         )
-    if cursor.rowcount != 1:
-        raise Mismatch(f"probe: changed {cursor.rowcount} rows for ticket #{TICKET}, not 1")
-    _expect("probe", _title(handle, lane.REPO), probe)
-    qa_fixture_db.restore(handle, env=env)
-    _expect("after", _title(handle, lane.REPO), seeded)
-    after = qa_fixture_db.aggregate(handle, env=env)
-    if after != before:
-        raise Mismatch(f"digest: tables {sorted(qa_fixture_db.compare(before, after))} differ after the restore")
-    record = {
-        "lane": handle.lane,
-        "run_id": handle.run_id,
-        "ticket": f"{lane.REPO}#{TICKET}",
-        "before_title": seeded,
-        "probe_title": probe,
-        "after_title": seeded,
-        "digest_matched": True,
-        "evidence": qa_fixture_db.evidence(handle, before, after),
-    }
-    _write_outside_lanes(out, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    try:
+        if cursor.rowcount != 1:
+            raise Mismatch(f"probe: changed {cursor.rowcount} rows for ticket #{TICKET}, not 1")
+        _expect("probe", _title(handle, lane.REPO), probe)
+        qa_fixture_db.restore(handle, env=env)
+        _expect("after", _title(handle, lane.REPO), seeded)
+        after = qa_fixture_db.aggregate(handle, env=env)
+        if after != before:
+            raise Mismatch(f"digest: tables {sorted(qa_fixture_db.compare(before, after))} differ after the restore")
+        record = {
+            "lane": handle.lane,
+            "run_id": handle.run_id,
+            "ticket": f"{lane.REPO}#{TICKET}",
+            "before_title": seeded,
+            "probe_title": probe,
+            "after_title": seeded,
+            "digest_matched": True,
+            "evidence": qa_fixture_db.evidence(handle, before, after),
+        }
+        _write_outside_lanes(out, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    except FixtureRefused as exc:
+        raise Mismatch(f"refused after the probe write: {exc}") from None
     return record
 
 
@@ -105,6 +111,16 @@ def reset(handle: LaneHandle, env: Mapping[str, str]) -> None:
     lane = _lane()
     qa_fixture_db.restore(handle, env=env)
     _expect("after", _title(handle, lane.REPO), lane.TITLES[TICKET])
+
+
+def _fresh(root: Path) -> None:
+    try:
+        if not stat.S_ISDIR(os.lstat(root).st_mode) or os.listdir(root):
+            raise FixtureRefused(f"no isolation: {root} is not an empty directory")
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise FixtureRefused(f"no isolation: cannot inspect {root}: {exc.strerror}") from None
 
 
 def _lane():
