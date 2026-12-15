@@ -19,6 +19,7 @@ from lib.project_manifest import (
 )
 from lib.project_readiness import MISSING, assess
 from lib.project_verification_check import (
+    CHECK_NOT_REPRODUCIBLE,
     CONTROL_OUTAGE,
     DEMONSTRATED,
     NO_NEGATIVE_CONTROL,
@@ -129,9 +130,13 @@ def test_each_run_gets_its_own_cold_workdir(notes):
     assert [step.name for step in first.subject.steps] == ["reset", "launch", "act", "read"]
 
 
-def test_receipt_is_keyed_to_project_and_revision_and_bounded(notes):
+def test_receipt_is_keyed_to_project_and_revision_and_bounded(notes, tmp_path):
     long_note = "x" * (OUTPUT_LIMIT * 4)
-    receipt = rehearse(VerificationPath(**{**notes.__dict__, "act": (*notes.act[:-1], long_note), "expect": long_note}))
+    check = _notes_project_check(notes, tmp_path, long_note)
+    path = VerificationPath(
+        **{**notes.__dict__, "act": (*notes.act[:-1], long_note), "expect": long_note, "check": check}
+    )
+    receipt = rehearse(path)
 
     assert (receipt.project_id, receipt.revision, receipt.feature) == ("notes-demo", "abc1234", "create-note")
     assert receipt.status == DEMONSTRATED
@@ -291,7 +296,7 @@ def test_an_unavailable_subject_reader_is_a_setup_outage():
 @pytest.mark.parametrize("control", [{}, {"LANG": "C.UTF-8"}], ids=["empty", "no-op"])
 def test_an_empty_or_no_op_negative_control_never_counts(tmp_path, control):
     marker = tmp_path / "marker"
-    act = ("/bin/sh", "-c", f'if [ -e {marker} ]; then echo flaky > result; else echo ok > result; touch {marker}; fi')
+    act = ("/bin/sh", "-c", f"if [ -e {marker} ]; then echo flaky > result; else echo ok > result; touch {marker}; fi")
     receipt = rehearse(_write_ok_path(act=act, negative_control=control))
 
     assert receipt.status == NO_NEGATIVE_CONTROL
@@ -299,28 +304,91 @@ def test_an_empty_or_no_op_negative_control_never_counts(tmp_path, control):
     assert not demonstrated_for([receipt], "write-ok", "fed4321")
 
 
-def test_a_large_payload_keeps_the_receipt_and_onboarding_compact(notes):
+def _long_note_path(notes, **change):
     long_note = "x" * 65536
-    receipt = rehearse(VerificationPath(**{**notes.__dict__, "act": (*notes.act[:-1], long_note), "expect": long_note}))
+    return VerificationPath(**{**notes.__dict__, "act": (*notes.act[:-1], long_note), "expect": long_note, **change})
+
+
+def test_a_large_payload_keeps_the_receipt_and_onboarding_compact(notes, tmp_path):
+    receipt = rehearse(_long_note_path(notes, check=_notes_project_check(notes, tmp_path, "x" * 65536)))
 
     assert receipt.status == DEMONSTRATED
     assert len(json.dumps(asdict(receipt))) < 24 * 1024
     assert len(onboarding_step(receipt)) < 2048
-    assert "65536 chars" in onboarding_step(receipt)
+    assert "65536 chars" in json.dumps(asdict(receipt))
+
+
+def _notes_project_check(notes, tmp_path, note):
+    script = tmp_path / "verify_notes.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import subprocess, sys
+            app = {notes.reset[1]!r}
+            note = "x" * {len(note)}
+            for args in (["reset"], ["launch"], ["create", note]):
+                subprocess.run([sys.executable, app, *args], check=True)
+            got = subprocess.run([sys.executable, "-c", {READ_NOTES!r}], check=True, capture_output=True, text=True)
+            sys.exit(got.stdout.rstrip("\\n") != note)
+            """
+        )
+    )
+    return (PY, str(script))
+
+
+def _replay(receipt, workdir, overlay):
+    workdir.mkdir()
+    env = {"PATH": os.environ["PATH"], **overlay}
+    script = " && ".join(receipt.check)
+    return subprocess.run(["/bin/sh", "-c", script], cwd=workdir, env=env, capture_output=True).returncode
+
+
+def _replays_agree(receipt, path, tmp_path):
+    subject = _replay(receipt, tmp_path / "replay-subject", {})
+    control = _replay(receipt, tmp_path / "replay-control", path.negative_control)
+    return subject == 0 and control != 0
 
 
 def test_onboarding_check_compares_against_the_expected_output(shout, tmp_path):
     receipt = rehearse(shout)
     step = onboarding_step(receipt)
-    script = " && ".join(receipt.check)
 
     assert "KNOWN INPUT" in step
-    assert script in step
-    results = {}
-    for name, overlay in (("subject", {}), ("control", {"SHOUT_BUG": "1"})):
-        workdir = tmp_path / name
-        workdir.mkdir()
-        env = {"PATH": os.environ["PATH"], **overlay}
-        results[name] = subprocess.run(["/bin/sh", "-c", script], cwd=workdir, env=env, capture_output=True).returncode
-    assert results["subject"] == 0
-    assert results["control"] != 0
+    assert " && ".join(receipt.check) in step
+    assert _replays_agree(receipt, shout, tmp_path)
+
+
+def _shout_long_arg(notes, shout, tmp_path):
+    return VerificationPath(**{**shout.__dict__, "act": (*shout.act[:-1], "x" * 65536), "expect": "X" * 65536})
+
+
+def _notes_with_project_check(notes, shout, tmp_path):
+    return _long_note_path(notes, check=_notes_project_check(notes, tmp_path, "x" * 65536))
+
+
+def _reader_status_matters(notes, shout, tmp_path):
+    return _write_ok_path(read=("/bin/sh", "-c", 'cat result; test -z "$BAD"'), negative_control={"BAD": "1"})
+
+
+@pytest.mark.parametrize(
+    "build, demonstrated",
+    [
+        (lambda notes, shout, tmp_path: shout, True),
+        (lambda notes, shout, tmp_path: notes, True),
+        (_notes_with_project_check, True),
+        (_reader_status_matters, True),
+        (_shout_long_arg, False),
+        (lambda notes, shout, tmp_path: _long_note_path(notes), False),
+    ],
+    ids=["shout", "notes", "notes-project-check", "reader-status", "shout-long-arg", "notes-long-arg"],
+)
+def test_only_a_check_that_reproduces_the_rehearsal_is_demonstrated(notes, shout, tmp_path, build, demonstrated):
+    path = build(notes, shout, tmp_path)
+    receipt = rehearse(path)
+
+    assert receipt.demonstrated is demonstrated
+    if demonstrated:
+        assert _replays_agree(receipt, path, tmp_path)
+    else:
+        assert receipt.status == CHECK_NOT_REPRODUCIBLE
+        assert not demonstrated_for([receipt], path.project_id, path.revision)

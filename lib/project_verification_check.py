@@ -2,7 +2,9 @@
 
 The path runs cold in a fresh workdir, once on the subject and once on a known-bad negative control.
 It is demonstrated only when the subject passes and the control is caught by the check itself, not by a
-missing or hung tool. A rehearsal is onboarding evidence, never a live delivery.
+missing or hung tool, and the check onboarding prints replays to the same verdict. A check with an
+abbreviated argument cannot replay, so a large payload needs the project's own check command.
+A rehearsal is onboarding evidence, never a live delivery.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ SUBJECT_FAILED = "subject-failed"
 NO_NEGATIVE_CONTROL = "no-negative-control"
 CONTROL_OUTAGE = "control-outage"
 NOT_DISCRIMINATING = "not-discriminating"
+CHECK_NOT_REPRODUCIBLE = "check-not-reproducible"
 
 _SETUP_STEPS = frozenset({"reset", "launch"})
 _NOT_RUNNABLE = frozenset({None, 126, 127})
@@ -50,6 +53,7 @@ class VerificationPath:
     inapplicable: frozenset[str]
     negative_control: Mapping[str, str] | None
     reset: tuple[str, ...] = ()
+    check: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         project_id(self.project_id)
@@ -147,6 +151,8 @@ def rehearse(path: VerificationPath) -> Receipt:
             status = CONTROL_OUTAGE
         elif control.passed:
             status = NOT_DISCRIMINATING
+        elif not _reproduces(path, overlay):
+            status = CHECK_NOT_REPRODUCIBLE
         else:
             status = DEMONSTRATED
     return Receipt(
@@ -187,6 +193,10 @@ def _inherited_env() -> dict[str, str]:
     return {"PATH": os.environ.get("PATH", os.defpath), "LANG": "C.UTF-8"}
 
 
+def _env(workdir: str, overlay: Mapping[str, str]) -> dict[str, str]:
+    return {**_inherited_env(), "HOME": workdir, "TMPDIR": workdir, **overlay}
+
+
 def _bounded(text: str, limit: int = ARG_LIMIT) -> str:
     if len(text) <= limit:
         return text
@@ -197,14 +207,36 @@ def _command(argv: tuple[str, ...]) -> str:
     return _bounded(shlex.join(_bounded(arg) for arg in argv), COMMAND_LIMIT)
 
 
-def _check(path: VerificationPath) -> tuple[str, ...]:
-    commands = [_command(argv) for name, argv in path.steps() if name != "read"]
-    return (*commands, f'test "$({_command(path.read)})" = {shlex.quote(_bounded(path.expect))}')
+def _check(path: VerificationPath, bound: bool = True) -> tuple[str, ...]:
+    command = _command if bound else shlex.join
+    if path.check:
+        return (command(path.check),)
+    commands = [command(argv) for name, argv in path.steps() if name != "read"]
+    expect = _bounded(path.expect) if bound else path.expect
+    return (*commands, f'actual=$({command(path.read)}) && test "$actual" = {shlex.quote(expect)}')
+
+
+def _reproduces(path: VerificationPath, overlay: Mapping[str, str]) -> bool:
+    check = _check(path)
+    if check != _check(path, bound=False):
+        return False
+    script = ("/bin/sh", "-c", " && ".join(check))
+    subject, control = (_replay(script, path.project_id, env) for env in ({}, overlay))
+    return subject == 0 and control not in (0, *_NOT_RUNNABLE)
+
+
+def _replay(script: tuple[str, ...], project: ProjectId, overlay: Mapping[str, str]) -> int | None:
+    workdir = tempfile.mkdtemp(prefix=f"replay-{project}-")
+    try:
+        record, _ = _step("check", script, workdir, _env(workdir, overlay))
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return record.exit_code
 
 
 def _run(path: VerificationPath, overlay: Mapping[str, str]) -> RunRecord:
     workdir = tempfile.mkdtemp(prefix=f"rehearsal-{path.project_id}-")
-    env = {**_inherited_env(), "HOME": workdir, "TMPDIR": workdir, **overlay}
+    env = _env(workdir, overlay)
     steps: list[StepRecord] = []
     caught_at = None
     outage = False

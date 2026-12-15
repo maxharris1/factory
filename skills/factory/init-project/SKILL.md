@@ -29,7 +29,7 @@ Run `validate_manifest` against trusted settings and clear every finding before 
 
 ## Verification rehearsal
 
-Give each project its own path, per pstack's create-verification-skill: a named feature, a reset, a cold launch, the action, a separate read of what persisted checked against a known value, and a negative control env that makes a known-bad build. Run `rehearse` from `lib/project_verification_check.py` at the revision and paste `onboarding_step(receipt)` into Proof journeys: the check, capability gaps and upkeep owner. Only `demonstrated` counts; a setup outage, no negative control, an uncaught control or a foreign receipt does not. A rehearsal cannot register a repo, enable a gate or count as a live delivery.
+Give each project its own path, per pstack's create-verification-skill: a named feature, a reset, a cold launch, the action, a separate read of what persisted checked against a known value, and a negative control env that makes a known-bad build. Run `rehearse` from `lib/project_verification_check.py` at the revision and paste `onboarding_step(receipt)` into Proof journeys: the check, capability gaps and upkeep owner. Only `demonstrated` counts; it needs the printed check to replay the verdict, so a long payload needs the project's own `check`. A rehearsal cannot register a repo, enable a gate or count as a live delivery.
 
 ## Stop
 
