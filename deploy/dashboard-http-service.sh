@@ -7,6 +7,8 @@
 #                                       unit; revert if it does not go live
 #   dashboard-http-service.sh status    is factory-dashboard-http.py the live
 #                                       8090 server
+#   dashboard-http-service.sh verify    check liveness, installed release and
+#                                       running process without changing them
 #   dashboard-http-service.sh restart   restart the HTTP unit and wait for
 #                                       status; never a cutover
 #   dashboard-http-service.sh rollback  move 8090 back to
@@ -16,7 +18,8 @@
 # Exit codes: 0 live, or for rollback the static server answers; 1 cutover
 # failed and reverted, a systemctl call failed, or rollback refused; 3 not
 # live, or for rollback the units switched but the static server is not
-# confirmed; 78 the env file is incomplete; 2 usage.
+# confirmed; 78 the env file is incomplete; 2 usage. verify returns 0 for a
+# current or pinned release, 3 if not live, 4 for drift and 5 if unknown.
 #
 # Live means factory-dashboard-http.service is active, factory-dashboard.service
 # is not, and the tailnet address answers with Server: factory-dashboard.
@@ -293,6 +296,172 @@ status() {
         return 3
     fi
     echo "live: factory-dashboard-http.py serves $(probe_addr)"
+}
+
+verify() {
+    local reason
+    reason="$(live_reason)"
+    if [[ -n "$reason" ]]; then
+        echo "not live: ${reason}"
+        echo "next: check systemctl status ${HTTP_UNIT} and the tailnet listener before verifying release"
+        return 3
+    fi
+    echo "responsive: ${APP} serves $(probe_addr)"
+    python3 -IB -c '
+import hashlib
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+systemctl, unit, installed, source = sys.argv[1:]
+app = Path(installed)
+
+
+def verdict(code, state, detail, step=None):
+    print(f"release: {state}: {detail}")
+    if step:
+        print(f"next: {step}")
+    sys.exit(code)
+
+
+def metadata(path, label):
+    if not path.is_file():
+        raise ValueError
+    fields = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or key not in ("sha256", label) or key in fields or not value.isprintable():
+            raise ValueError
+        fields[key] = value
+    digest = fields.get("sha256", "")
+    if not re.fullmatch("[0-9a-fA-F]{64}", digest):
+        raise ValueError
+    return digest.lower(), fields.get(label)
+
+
+def read_pin():
+    if "DASHBOARD_RELEASE_PIN_FILE" in os.environ:
+        return metadata(Path(os.environ["DASHBOARD_RELEASE_PIN_FILE"]), "reason")
+    path = app.with_name("release-pin")
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None, None
+    return metadata(path, "reason")
+
+
+def digest(path):
+    if not path.is_file():
+        raise ValueError
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def installed_version():
+    info = app.stat()
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def process_predates(value, changed_ns):
+    match = re.fullmatch(r"@?([0-9]+)(?:\.([0-9]+))?", value)
+    if match:
+        seconds, fraction = match.groups()
+        start = int(seconds)
+    else:
+        utc = datetime.strptime(value, "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+        start, fraction = int(utc.timestamp()), None
+    if start <= 0:
+        raise ValueError
+    if not fraction:
+        return changed_ns // 10**9 > start
+    return changed_ns > start * 10**9 + int(fraction[:9].ljust(9, "0"))
+
+
+def check_process(changed_ns, match):
+    try:
+        output = subprocess.check_output(
+            [systemctl, "show", "--no-pager", "--timestamp=unix", "-p", "MainPID",
+             "-p", "ExecMainStartTimestamp", unit], stderr=subprocess.DEVNULL, text=True)
+        fields = dict(line.split("=", 1) for line in output.splitlines())
+        pid = int(fields["MainPID"])
+        stale = process_predates(fields["ExecMainStartTimestamp"], changed_ns)
+        if pid <= 0:
+            raise ValueError
+    except (OSError, subprocess.CalledProcessError, KeyError, ValueError, OverflowError):
+        verdict(5, "unknown", f"{match}, but process freshness is unverified (PID or start time unavailable)",
+                f"check systemctl show -p MainPID -p ExecMainStartTimestamp {unit} and rerun verify")
+
+    proc = Path(os.environ.get("DASHBOARD_PROC_DIR") or "/proc")
+    try:
+        args = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")
+        if not any(args):
+            raise ValueError
+    except (OSError, ValueError):
+        verdict(5, "unknown", f"{match}, but process freshness is unverified for pid {pid}",
+                f"rerun verify with access to /proc/{pid}/cmdline")
+
+    target = os.path.realpath(installed)
+    step = f"inspect systemctl status {unit} and its ExecStart before approving a restart"
+    if not any(arg.startswith(b"/") and os.path.realpath(os.fsdecode(arg)) == target for arg in args):
+        verdict(4, "drift", f"{match}, but pid {pid} cmdline does not reference the installed app", step)
+    if stale:
+        verdict(4, "drift", f"{match}, but pid {pid} predates the installed app", step)
+    return pid
+
+
+try:
+    if "DASHBOARD_RELEASE_META" in os.environ:
+        trusted, _ = metadata(Path(os.environ["DASHBOARD_RELEASE_META"]), "release")
+    else:
+        trusted = digest(Path(source))
+except (OSError, ValueError):
+    trusted = None
+
+try:
+    pin, reason = read_pin()
+except (OSError, ValueError):
+    verdict(5, "unknown", "release pin missing, unreadable or invalid",
+            "verify the pin file and its sha256 against the intended release")
+
+try:
+    version = installed_version()
+    _, _, mtime_ns, ctime_ns = version
+    actual = digest(app)
+except (OSError, ValueError):
+    verdict(5, "unknown", "installed app missing or unreadable",
+            "check DASHBOARD_LIB_DIR and read access to the installed app")
+
+expected = pin or trusted
+if not expected:
+    verdict(5, "unknown", "release metadata absent, unreadable or invalid",
+            "run verify from a trusted checkout or set DASHBOARD_RELEASE_APP or DASHBOARD_RELEASE_META")
+if actual != expected:
+    if pin:
+        verdict(4, "drift", f"installed app {actual[:12]} differs from pinned {pin[:12]}",
+                "compare the installed script with the pinned release and confirm the intended pin")
+    verdict(4, "drift", f"installed app {actual[:12]} differs from trusted release {trusted[:12]}",
+            "diff the trusted and installed scripts before approving dashboard-http-service.sh install "
+            "as root (restart does not copy an updated handler)")
+
+match = "on-disk app matches " + ("pin" if pin else "trusted release")
+pid = check_process(max(mtime_ns, ctime_ns), match)
+try:
+    if installed_version() != version:
+        raise ValueError
+except (OSError, ValueError):
+    verdict(5, "unknown", "installed app changed during verification", "rerun verify after deployment finishes")
+if pin and pin != trusted:
+    note = f" (reason: {reason})" if reason else ""
+    comparison = f"differs from trusted {trusted[:12]}" if trusted else "trusted release unavailable"
+    verdict(0, "pinned", f"installed and running {pin[:12]}{note}, {comparison}",
+            "inspect the pin and trusted diff before approving pin removal and installation")
+note = " (pin matches current trusted release)" if pin else ""
+verdict(0, "verified current", f"installed app and running process (pid {pid}) match trusted release {actual[:12]}{note}")
+' "$SYSTEMCTL" "$HTTP_UNIT" "${LIB_DIR}/${APP}" "${DASHBOARD_RELEASE_APP:-${SOURCE_DIR}/${APP}}"
 }
 
 restart() {
@@ -610,10 +779,11 @@ rollback() {
 case "${1:-}" in
     install) install_service ;;
     status) status ;;
+    verify) verify ;;
     restart) restart ;;
     rollback) rollback ;;
     *)
-        echo "usage: $(basename "$0") {install|status|restart|rollback}" >&2
+        echo "usage: $(basename "$0") {install|status|verify|restart|rollback}" >&2
         exit 2
         ;;
 esac
