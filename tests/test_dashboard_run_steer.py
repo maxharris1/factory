@@ -236,3 +236,18 @@ def test_a_settled_nudge_after_a_quiet_gap_gets_the_divider_before_it(tmp_path: 
     (run,) = [s["run"] for s in out["steps"] if "run" in s]
     assert [r["cls"] for r in run["rows"]] == ["rv-say", "rv-quiet", "rv-steer", "rv-say"]
     assert run["rows"][1]["text"] == ["quiet for 5m"]
+
+
+@pytest.mark.parametrize("drop, reopen", [([], []), ([["error", 0]], [["reopen", None]])], ids=["live", "reconnect"])
+def test_a_nudge_settled_after_later_records_takes_its_stream_place_below_the_divider(
+        tmp_path: Path, drop: list, reopen: list) -> None:
+    say = {"kind": "assistant", "text": "said"}
+    steer = {"kind": "steer", "actor": "qa-approver", "op": "nudge", "text": "Check the cap.", "status": "delivered"}
+    out = _drive(tmp_path, [
+        ["frame", {**say, "seq": 1, "ts": 1000}], *drop, *_send("Check the cap."), *reopen,
+        ["frame", {**say, "seq": 2, "ts": 1030}], ["frame", {**steer, "seq": 3, "ts": 1330}],
+        ["frame", {**say, "seq": 4, "ts": 1360}], RUN,
+    ])
+    (run,) = [s["run"] for s in out["steps"] if "run" in s]
+    assert [r["cls"] for r in run["rows"]] == ["rv-say", "rv-say", "rv-quiet", "rv-steer", "rv-say"]
+    assert run["rows"][2]["text"] == ["quiet for 5m"]
