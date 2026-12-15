@@ -6,6 +6,7 @@ A missing or malformed opt-in, or a lane that cannot reset its fixtures in time,
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ HEADING = "## Exploration (optional)"
 RECORD = "exploration/exploration.json"
 _HANDOVER = "## Hand-over"
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
-Stopped = Literal["time-budget", "action-budget", "charter-done"]
+Stopped = Literal["time-budget", "action-budget", "charter-done", "probe-error"]
 _STOPPED = frozenset(get_args(Stopped))
 _HOME_PATH = re.compile(r"(?:/home/|/Users/)\S+|/root(?![^\s/])\S*")
 
@@ -144,6 +145,19 @@ def _eligible_scenarios(
     if not any(_scenario_key(item.id) == found.scenarios[0] for item in scenarios):
         return None
     return tuple(item for item in scenarios if _scenario_key(item.id) in allowed)
+
+
+def has_handover_reserve(remaining_seconds: float, minutes: int) -> bool:
+    if (
+        isinstance(remaining_seconds, bool)
+        or not isinstance(remaining_seconds, (int, float))
+        or type(minutes) is not int
+        or minutes < 1
+    ):
+        return False
+    return (
+        isinstance(remaining_seconds, int) or math.isfinite(remaining_seconds)
+    ) and remaining_seconds >= (minutes + HANDOVER_MARGIN_MINUTES) * 60
 
 
 def offer(
@@ -381,6 +395,7 @@ def _reset_confirmed(raw: object, expected: str | None) -> bool:
         and raw.get("command") == expected
         and type(raw.get("exit_code")) is int
         and raw.get("exit_code") == 0
+        and raw.get("verified", True) is True
     )
 
 
