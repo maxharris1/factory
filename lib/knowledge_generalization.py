@@ -58,6 +58,7 @@ _CLAIM_KEY = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,199}$")
 _KEY_SEPARATORS = "._:/-"
 _SEGMENT_BOUNDARY = re.compile(r"[.:/]")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
+_ID_SUFFIX = re.compile(r"^[0-9a-f]{32}$")
 _PROTECTED_REASON = re.compile(r"^(?:approved-intent|approved-doc|global-scope|protected-key:[a-z_.]+)$")
 
 _MARKDOWN_LINK = re.compile(r"\[([^\]\n]*)\]\([^)\n]*\)")
@@ -771,3 +772,147 @@ def publish_general_lesson(
     store.record(audit)
     store.record(lesson)
     return PublishedLesson(lesson=lesson, audit_claim=audit, human_review_flags=proposal.protected_reasons)
+
+
+@dataclass(frozen=True)
+class OriginAuditRecord:
+    link: OriginAuditLink
+    lesson_claim_id: ClaimId
+    audit_claim_id: ClaimId
+    reviewer: str
+    approved_at: datetime
+
+
+def _parse_iso_utc(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _non_empty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _parse_audit_record(
+    audit: KnowledgeClaim,
+    lesson_claim_id: str,
+    suffix: str,
+    resolved_project_id: ProjectId,
+) -> OriginAuditRecord | None:
+    if (
+        audit.scope.kind != "project"
+        or audit.scope.project_id != resolved_project_id
+        or audit.scope.repo_key is not None
+        or audit.source.kind != "human_decision"
+        or audit.claim_key != f"{AUDIT_KEY_PREFIX}{suffix}"
+        or len(audit.evidence) < 2
+        or audit.evidence[-1].kind != "decision_record"
+    ):
+        return None
+    try:
+        record = json.loads(audit.statement)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(record, dict) or "origin_repo_key" not in record or "source_url" not in record:
+        return None
+    version = record.get("version")
+    digest = record.get("proposal_digest")
+    proposal_id = f"{PROPOSAL_ID_PREFIX}{suffix}"
+    decision = audit.evidence[-1]
+    expected_revision = {
+        "version": audit.revision.version,
+        "git_sha": audit.revision.git_sha,
+        "ref": audit.revision.ref,
+        "content_hash": audit.revision.content_hash,
+    }
+    if (
+        type(version) is not int
+        or version != GENERALIZATION_VERSION
+        or not isinstance(digest, str)
+        or _DIGEST.fullmatch(digest) is None
+        or digest[:32] != suffix
+        or record.get("proposal_id") != proposal_id
+        or record.get("lesson_claim_id") != lesson_claim_id
+        or record.get("origin_project_id") != resolved_project_id
+        or record.get("source_revision") != expected_revision
+        or decision.locator != proposal_id
+        or decision.digest != f"sha256:{digest}"
+    ):
+        return None
+    reviewer = _non_empty_str(record.get("reviewer"))
+    source_claim_id = _non_empty_str(record.get("source_claim_id"))
+    source_claim_key = _non_empty_str(record.get("source_claim_key"))
+    approved_at = _parse_iso_utc(record.get("approved_at"))
+    source_recorded_at = _parse_iso_utc(record.get("source_recorded_at"))
+    if (
+        reviewer is None
+        or reviewer != audit.source.actor
+        or source_claim_id is None
+        or source_claim_key is None
+        or approved_at is None
+        or approved_at != audit.source.recorded_at
+        or decision.observed_at != approved_at
+        or source_recorded_at is None
+    ):
+        return None
+    raw_repo_key = record.get("origin_repo_key")
+    if raw_repo_key is not None and _non_empty_str(raw_repo_key) is None:
+        return None
+    raw_source_url = record.get("source_url")
+    if raw_source_url is not None and _non_empty_str(raw_source_url) is None:
+        return None
+    link = OriginAuditLink(
+        version=version,
+        proposal_id=proposal_id,
+        proposal_digest=digest,
+        origin_project_id=resolved_project_id,
+        origin_repo_key=RepoKey(raw_repo_key) if raw_repo_key is not None else None,
+        source_claim_id=ClaimId(source_claim_id),
+        source_claim_key=source_claim_key,
+        source_revision=audit.revision,
+        source_evidence=audit.evidence[:-1],
+        source_url=raw_source_url,
+        source_recorded_at=source_recorded_at,
+    )
+    return OriginAuditRecord(
+        link=link,
+        lesson_claim_id=ClaimId(lesson_claim_id),
+        audit_claim_id=audit.claim_id,
+        reviewer=reviewer,
+        approved_at=approved_at,
+    )
+
+
+def lookup_origin_link(
+    lesson_claim_id: str,
+    *,
+    query: ClaimResolutionQuery,
+    trusted: TrustedSettings,
+    store: KnowledgeStore,
+    now: datetime | None = None,
+) -> OriginAuditRecord | None:
+    """Return a published lesson's origin audit record for the origin project only, else None."""
+    if not isinstance(query, ClaimResolutionQuery):
+        raise EligibilityError(f"expected ClaimResolutionQuery, got {type(query).__name__}")
+    if not isinstance(trusted, TrustedSettings):
+        raise EligibilityError("origin audit lookup requires trusted settings")
+    if not isinstance(store, KnowledgeStore):
+        raise EligibilityError("origin audit lookup requires a KnowledgeStore")
+    eval_at = _utc_now(now)
+    result = store.read(replace(query, include_global=False), registry=trusted.registry, now=eval_at)
+    if not isinstance(lesson_claim_id, str) or not lesson_claim_id.startswith(LESSON_ID_PREFIX):
+        return None
+    suffix = lesson_claim_id.removeprefix(LESSON_ID_PREFIX)
+    if _ID_SUFFIX.fullmatch(suffix) is None:
+        return None
+    audit_id = f"{AUDIT_ID_PREFIX}{suffix}"
+    audit = next((claim for claim in result.active if claim.claim_id == audit_id), None)
+    if audit is None:
+        return None
+    return _parse_audit_record(audit, lesson_claim_id, suffix, result.project_id)
