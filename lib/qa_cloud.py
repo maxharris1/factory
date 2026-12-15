@@ -1359,6 +1359,7 @@ class QaWorker:
     _bucket_retry_at: dict[str, float] = field(default_factory=dict)
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
+    _checkpointed: set[str] = field(default_factory=set, repr=False)
     _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _owed_polls: SimpleQueue[str] = field(default_factory=SimpleQueue, repr=False)
     _replay_notes: dict[str, str] = field(default_factory=dict)
@@ -1817,6 +1818,17 @@ class QaWorker:
             request=request,
         )
 
+    def _brief_with_post_boot(
+        self, facts: LaneFacts, runner: str, plan: RunPlan, row: LaneRow, exploration: qa_exploration.Config | None,
+    ) -> str:
+        try:
+            scope = self._post_boot(plan, row, runner, exploration, facts.scenarios)
+            if scope is not None:
+                return render_qa_brief(replace(facts, post_boot=scope), runner)
+        except Exception as exc:
+            self.log(f"qa post-boot {row.run_id} lane {row.lane_no}: dropped: {type(exc).__name__}")
+        return render_qa_brief(facts, runner)
+
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
         exploration = qa_exploration.config(plan.detail.exploration)
         scenarios, manifest, offer = self._lane_inputs(plan, row, runner, exploration)
@@ -1841,10 +1853,9 @@ class QaWorker:
             design_refs=plan.detail.design_refs,
             environment_manifest=manifest.lane_view() if manifest is not None else None,
             knowledge=plan.detail.knowledge,
-            post_boot=self._post_boot(plan, row, runner, exploration, scenarios),
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
-        brief = render_qa_brief(facts, runner)
+        brief = self._brief_with_post_boot(facts, runner, plan, row, exploration)
         if isinstance(offer, qa_exploration.Offer):
             brief = qa_exploration.with_exploration(
                 brief, qa_exploration.brief_section(offer, plan.qa.timeout_minutes)
@@ -1933,6 +1944,15 @@ class QaWorker:
             try:
                 target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
                 if target.refused is not None or not target.shared_root:
+                    return
+                if self._progress_only():
+                    if not self._checkpoint_seen(row):
+                        if self._live_stage(row, repo) != Milestone.CHECKPOINT:
+                            results[row.lane_id] = Milestone.RUNNER_ACCEPTED
+                            return
+                        self._progress(row, Milestone.CHECKPOINT)
+                        self._checkpointed.add(row.lane_id)
+                    results[row.lane_id] = Milestone.CHECKPOINT
                     return
                 with self._stream_lock:
                     current = self._streams.get(row.lane_id)
@@ -2075,25 +2095,14 @@ class QaWorker:
         self, row: LaneRow, repo: str, target: telemetry.ReplayTarget,
         activity: Callable[[str], list[ActivityEntry]] | None, times: int,
     ) -> tuple[int, bool]:
+        if self._progress_only():
+            return times, self._poll_progress(row, repo)
         with self._stream_lock:
             stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
             if stream is None:
                 self._progress(row, unavailable=True)
                 return 0, False
             self._streams[row.lane_id] = stream
-        if self._progress_only():
-            if stream.recorded:
-                return times, True
-            try:
-                milestone = self._live_stage(row, repo)
-            except Exception:
-                self._progress(row, unavailable=True)
-                self._note(row, "checkpoints unavailable")
-                return times, row.state not in OPEN
-            if milestone == Milestone.CHECKPOINT:
-                self._progress(row, milestone)
-                stream.recorded = True
-            return times, True
         replay = stream.replay
         if activity is not None and not stream.recorded:
             with self.queue.connect() as connection:
@@ -2131,6 +2140,35 @@ class QaWorker:
             with self.queue.connect() as connection:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
         return times, True
+
+    def _checkpoint_seen(self, row: LaneRow) -> bool:
+        if row.lane_id in self._checkpointed:
+            return True
+        recorder = self.progress
+        if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
+            return False
+        try:
+            saved = recorder.load(Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
+        except Exception:
+            return False
+        if saved.reached is None or saved.reached < Milestone.CHECKPOINT:
+            return False
+        self._checkpointed.add(row.lane_id)
+        return True
+
+    def _poll_progress(self, row: LaneRow, repo: str) -> bool:
+        if self._checkpoint_seen(row):
+            return True
+        try:
+            milestone = self._live_stage(row, repo)
+        except Exception:
+            self._progress(row, unavailable=True)
+            self._note(row, "checkpoints unavailable")
+            return row.state not in OPEN
+        if milestone == Milestone.CHECKPOINT:
+            self._progress(row, milestone)
+            self._checkpointed.add(row.lane_id)
+        return True
 
     def _checkpoints(self, row: LaneRow, repo: str, target: telemetry.ReplayTarget, stream: LaneStream) -> bool:
         where = f"qa lane {row.lane_no} of {row.run_id}"
@@ -2251,6 +2289,7 @@ class QaWorker:
 
     def _end_stream(self, row: LaneRow) -> None:
         self._replay_notes.pop(row.lane_id, None)
+        self._checkpointed.discard(row.lane_id)
         with self._stream_lock:
             stream = self._streams.pop(row.lane_id, None)
         if stream is not None:

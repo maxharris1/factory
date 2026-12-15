@@ -1,0 +1,41 @@
+# Architecture
+
+[Guide](README.md) · Component owner · Update on changes to a boundary or its source of truth.
+
+## Trace one change
+
+| Stage | Evidence to follow | Code or contract |
+| --- | --- | --- |
+| Intake and planning | Original outcome, criterion IDs, references, journey owners, split dependencies | [Ticket authoring](../skills/factory/feed-ticket/SKILL.md), [intake preview](../lib/ticket_check.py), [planner](../lib/brief/plan.py) |
+| Dispatch | Registered project, trusted base, role, revision and job state | [State chart](../model/chart.mmd), [dispatch policy](../lib/dispatch/POLICY.md), [role context](../lib/role_context.py) |
+| Build and repair | Ready head, evidence for changed claims, unresolved findings and their owners | [Build](../lib/brief/build.py), [fix](../lib/brief/fix.py), [handoff validator](../lib/handoff_check.py) |
+| Independent checks | Review verdict and QA scenario outcomes for the correct revision and scope | [Review](../lib/brief/review.py), [QA packet](../lib/brief/qa.py), [gate decision](../lib/dispatch/qa.py) |
+| Integration | Effective head, required checks, holds and queue position after base movement | [Transitions](../lib/dispatch/transitions.py), [merge queue](../lib/dispatch/merge_queue.py), [project rules](../factory.md) |
+
+Review and QA can overlap. A successful journey and a valid review defect can coexist.
+A changed head or a resumed run needs its own evidence reconciliation. Use
+[the cross-harness replay](../docs/architecture/handoff-replay.md) to trace what survives.
+
+## Where knowledge lives
+
+- **Git** carries reviewed guidance, product intent, policy and tests. Agent entry
+  files point here. A worker's required reading depends on the
+  [skill inventory](../docs/architecture/agent-skills.md) and [stage selection](../lib/brief/skills.py).
+  Installed skills and consumed model tokens are different measurements.
+- **Factory state** holds scoped, source-linked observations. Resolve
+  [project identity](../lib/project_identity.py) before [claim selection](../lib/knowledge_claims.py).
+  The [derived search index](../lib/knowledge_retrieval.py) ranks candidates. The authoritative
+  store checks scope, currency and supersession. A stale or missing index can
+  cause fallback to trusted guidance. See [store and rebuild semantics](../docs/architecture/knowledge-store.md).
+- **Evidence storage** holds the proof. A dashboard summary, private checkpoint
+  and playable stream have separate availability. Track them separately.
+- **Tracker history** records human decisions and receipts. A comment alone cannot
+  prove dispatch registration, execution, current configuration or an unreported attempt.
+
+## Two routing questions
+
+Which harness was assigned to build or review? Which cloud runner actually executed
+the QA lane? Follow the QA path from [configuration](../lib/factory_md.py) through
+[dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
+An allocation algorithm can exist before the live path uses it. Compare requested,
+assigned and observed runner, fallback reason and worker revision.

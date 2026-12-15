@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import tarfile
 import time
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import cli, qa_exploration, qa_fixture_db
+from lib import cli, qa_exploration, qa_fixture_db, qa_lane_measure
 from lib.brief import BriefError, render_qa_brief
 from lib.brief.qa import POST_BOOT_HEADING, RECEIPTS, PostBoot
 from lib.commands import qa as qa_command
@@ -26,15 +27,22 @@ from lib.factory_md import load_factory_md
 from lib.handoff import parse_comment
 from lib.orch_yml import load_orch_yml
 from lib.qa_cloud import Detail, LaneRow, decide, s_id
-from lib.qa_lane_measure import LaneProbes, _parse_proc_stat_started
-from lib.qa_runners import UsageLimit
+from lib.journeys import Journey
+from lib.qa_lane_measure import LaneBinding, LaneProbes, LaneTarget, ScratchOwner, _parse_proc_stat_started
+from lib.qa_runners import Runner, UsageLimit
+from lib.qa_runners.claude_cloud import BotSshTarget, ClaudeCloudConfig, ClaudeCloudRunner
+from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, VERDICT_NAME, lane_prefix
 from lib.queue import JobRequest, SQLiteJobQueue
+from tests.cursor_api_fake import CursorApiFake
 from tests.qa_fakes import FakeRunner
-from tests.qa_support import FakeStorage
+from tests.qa_support import HEAD_A, FakeStorage, Harness, ready
+from tests.qa_support import REPO as QA_REPO
 from tests.regenerate_brief_snapshots import BASE_COMMIT, HEAD, QA_CASES, QA_FACTS, QA_SNAPSHOTS
 from tests.test_factory_md import VALID, write_factory
 from tests.test_qa_brief import MANIFEST, _commands, sections
+from tests.test_qa_claude_cloud import _CannedOpTransport, _requests
+from tests.test_qa_exploration_dispatch import _brief_and_issue
 from tests.test_qa_lane_measure import (
     HAS_PROC_STAT, PROBE_ORDER, _Page, _main_document, _opener, _response, server as server,
 )
@@ -502,8 +510,12 @@ class _RuntimeHarness:
         fixtures_load: str | None = "make seed",
         exploration_enabled: bool = True,
         timeout_minutes: int | None = None,
+        repo: str = _REPO,
+        head: str = HEAD,
+        make_runner: Callable[[str], Runner] = FakeRunner,
     ) -> None:
         self.root = tmp_path
+        self.repo = repo
         self.scratch = tmp_path / "scratch"
         self.scratch.mkdir()
         qa_cfg: dict[str, object] = {
@@ -531,7 +543,7 @@ class _RuntimeHarness:
             "poll_seconds: 30\n"
             "trusted_logins:\n  maxharris1: [grok-bot]\n"
             "projects:\n"
-            f"  - repo: {_REPO}\n"
+            f"  - repo: {repo}\n"
             "    factory_ref: main\n"
             "    qa_storage:\n"
             "      bucket: qa-test\n      region: us-east-1\n"
@@ -545,11 +557,11 @@ class _RuntimeHarness:
 
         self.posted: list[tuple[str, str]] = []
         self.storage = FakeStorage()
-        self.runners: dict[str, FakeRunner] = {}
+        self.runners: dict[str, Runner] = {}
 
         class _Actions:
             def pull_head(_self, repo: str, pr: str) -> str:
-                return HEAD
+                return head
 
             def post_issue_comment_once(_self, repo: str, pr: int, body: str, marker: str) -> str:
                 self.posted.append((marker, body))
@@ -560,13 +572,13 @@ class _RuntimeHarness:
                 pass
 
             def review_actions_by_repo(_self) -> dict[str, _Actions]:
-                return {_REPO.lower(): _Actions()}
+                return {repo.lower(): _Actions()}
 
             def _factory_at(_self, repo: str, ref: str):
                 return self.factory
 
-        def _make_runner(name: str, machines: object, accounts: object) -> FakeRunner:
-            runner = FakeRunner(name)
+        def _make_runner(name: str, machines: object, accounts: object) -> Runner:
+            runner = make_runner(name)
             self.runners[name] = runner
             return runner
 
@@ -618,7 +630,7 @@ class _RuntimeHarness:
             detail["exploration"] = exploration
         self.worker.queue.enqueue(
             JobRequest(
-                repo=_REPO,
+                repo=self.repo,
                 ticket_id="5842",
                 action="qa",
                 recipient="qa",
@@ -683,7 +695,7 @@ class _RuntimeHarness:
         return raw_result, files
 
     def upload(self, row: LaneRow, folder: Path, *, raw_bundle: bytes | None = None) -> None:
-        prefix = lane_prefix(_REPO, row.run_id, row.lane_no)
+        prefix = lane_prefix(self.repo, row.run_id, row.lane_no)
         self.storage.objects[prefix + RESULT_NAME] = (folder / RESULT_NAME).read_bytes()
         self.storage.objects[prefix + BUNDLE_NAME] = _pack_folder(folder) if raw_bundle is None else raw_bundle
 
@@ -823,6 +835,119 @@ def test_post_boot_scope_follows_the_launching_runner_and_refuses_stale_receipts
     assert "`selection-rapid-switch`" not in body
 
 
+_LIMITED = {
+    "launch": {
+        "ok": False, "kind": "cli_error", "returncode": 1,
+        "stderr": "Error: Out of extra usage. Your usage limit has been reached.",
+    },
+}
+_SELECTION_CRITERION = "qa(details): User selects one run row and opens its detail panel."
+
+
+def _cloud_runner(tmp_path: Path, helper: _CannedOpTransport, api: CursorApiFake) -> Callable[[str], Runner]:
+    def make(name: str) -> Runner:
+        if name == "claude-cloud":
+            return ClaudeCloudRunner(
+                ClaudeCloudConfig(
+                    config_dir=tmp_path / "claude-qa",
+                    work_root=tmp_path / "claude-work",
+                    repo_cache_root=tmp_path / "claude-repos",
+                    environments={"qa-x": "ccpool_qa_x_01"},
+                ),
+                home=tmp_path / "home",
+                environ={},
+                remote=lambda: BotSshTarget("pc", "pc-wsl-claude-bot", "claude-bot", str(tmp_path / "bot-work")),
+                transport=helper,
+            )
+        if name == "cursor-cloud":
+            return CursorCloudRunner(
+                CursorCloudConfig(api_base=api.base_url, work_root=tmp_path / "cursor-work"),
+                environ={DEFAULT_KEY_ENV: "test-cursor-key"},
+            )
+        return FakeRunner(name)
+
+    return make
+
+
+def _run_delivered_command(brief: str, folder: Path, *, lane: str | None = None) -> None:
+    argv = _command(sections(brief)[SECTION])[3:]
+    argv[argv.index("--folder") + 1] = str(folder)
+    if lane is not None:
+        argv[argv.index("--lane") + 1] = lane
+    assert cli.main(argv) == 0
+
+
+def _host_measurement(fx: _RuntimeHarness, row: LaneRow, folder: Path) -> None:
+    started = _parse_proc_stat_started(Path("/proc/self/stat").read_bytes())
+    owner = ScratchOwner(os.getpid(), started, str(fx.scratch / row.lane_id))
+    binding = LaneBinding(row.commit, row.run_id, row.lane_id, row.attempt, row.runner, owner, "rehearsal")
+    target = LaneTarget(base_url=fx.factory.qa.lane.base_url, env=os.environ)
+    measured = qa_lane_measure.measure(binding, target, fx.factory.qa, probes=qa_command._probes())
+    (folder / "exploration").mkdir(parents=True)
+    (folder / "exploration/measurement.json").write_text(json.dumps(
+        {"offer": "offered", "receipt": measured.receipt(), "error": None, "investigation": None},
+    ), encoding="utf-8")
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("failed-launch", "stale measurement (runner)"),
+    ("other-lane", "stale measurement (lane, owner)"),
+    ("host", "stale measurement (origin)"),
+    ("control", None),
+])
+def test_recorded_cloud_transports_with_capacity_fallback_keep_measurements_lane_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, source: str, expected: str | None,
+) -> None:
+    helper = _CannedOpTransport(_LIMITED)
+    with CursorApiFake() as api:
+        fx = _RuntimeHarness(
+            tmp_path, monkeypatch, server, page, runners=("claude-cloud", "cursor-cloud"),
+            repo=QA_REPO, head=HEAD_A, make_runner=_cloud_runner(tmp_path, helper, api),
+        )
+        brief, issue_body = _brief_and_issue((Journey("details"),), (("ac-1", _SELECTION_CRITERION),))
+        dispatch = Harness(tmp_path, replace(fx.factory.qa, gate="block"), brief=brief, issue_body=issue_body)
+        fx.factory = dispatch.thread.base.factory
+        dispatch.post("r1", ready(HEAD_A), head=HEAD_A)
+        dispatch.poll()
+        [queued] = dispatch.qa_jobs()
+        assert queued["runner"] == "claude-cloud" and queued["exploration"]["scenarios"] == ["qa-1"]
+
+        fx.worker.tick()
+
+        [launch] = _requests(helper, "launch")
+        [row] = fx.rows()
+        assert (row.runner, row.lane_id, row.attempt) == ("cursor-cloud", launch["lane_id"], 1)
+        [posted] = [item.json_body for item in api.requests if (item.method, item.path) == ("POST", "/v1/agents")]
+        cursor_brief = posted["prompt"]["text"]
+        assert "--runner claude-cloud" in launch["brief"]
+        assert "--runner cursor-cloud" in cursor_brief and "claude-cloud" not in cursor_brief
+
+        folder = tmp_path / "worker-1"
+        fx.write_result(row, folder)
+        if source == "other-lane":
+            other = f"{row.lane_id}-other"
+            fx.seed_lane(other)
+            _run_delivered_command(cursor_brief, folder, lane=other)
+        else:
+            fx.seed_lane(row.lane_id)
+            if source == "host":
+                _host_measurement(fx, row, folder)
+            else:
+                _run_delivered_command(launch["brief"] if source == "failed-launch" else cursor_brief, folder)
+        fx.upload(row, folder)
+        fx.worker.tick()
+
+    [(_, body)] = fx.posted
+    fields = parse_comment(body).as_dict()
+    assert (fields["result"], fields["runner"]) == ("PASS", "cursor-cloud")
+    assert decide(fx.rows(), Detail.of(queued)).result == "PASS"
+    if expected is None:
+        assert "`selection-rapid-switch`" in body and "reset confirmed" in body
+    else:
+        assert f"Exploratory observations, lane 1 (advisory, not PASS/FAIL evidence): {expected}" in body
+        assert "`selection-rapid-switch`" not in body
+
+
 @pytest.mark.parametrize(
     "case",
     ["no-exploration", "exploration-disabled", "no-fixtures-load", "local-docker", "base-check", "replacement"],
@@ -891,6 +1016,158 @@ def test_post_boot_only_for_opted_in_first_head_cloud_lanes(
         fx.worker.tick()
         assert len(fx.posted) == 1
         assert "Exploratory observations" not in fx.posted[0][1]
+
+
+_ADVISORY = "Exploratory observations, lane 1 (advisory, not PASS/FAIL evidence):"
+
+
+def _finish_mandatory_result(
+    fx: _RuntimeHarness, detail: dict, row: LaneRow, folder: Path, expected: str,
+) -> tuple[dict, str]:
+    assert not fx.posted
+    fx.upload(row, folder)
+    fx.worker.tick()
+    if expected == "FAIL":
+        assert not fx.posted
+        fx.worker.tick()
+        _, base = fx.rows()
+        assert base.kind == "base-check"
+        base_folder = fx.root / "worker-2"
+        fx.write_result(base, base_folder)
+        fx.upload(base, base_folder)
+        fx.worker.tick()
+
+    [(_, body)] = fx.posted
+    fields = parse_comment(body).as_dict()
+    assert fields["result"] == decide(fx.rows(), Detail.of(detail)).result == expected
+    return fields, body
+
+
+def _no_pilot_baseline(
+    tmp_path: Path, server: str, page: _RowsPage, *, runner: str = "claude-cloud",
+    fixtures_load: str | None = "make seed", outcome: str = "verified",
+) -> tuple[str, dict]:
+    root = tmp_path / "baseline"
+    root.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        fx = _RuntimeHarness(
+            root, patch, server, page, runners=(runner,), fixtures_load=fixtures_load, exploration_enabled=False,
+        )
+        detail = fx.enqueue(runner=runner, exploration=None)
+        fx.worker.tick()
+        [lane] = fx.runners[runner].launched
+        [row] = fx.rows()
+        folder = root / "worker-1"
+        fx.write_result(row, folder, outcome=outcome)
+        expected = "FAIL" if outcome == "failed" else "PASS"
+        fields, body = _finish_mandatory_result(fx, detail, row, folder, expected)
+        assert POST_BOOT_HEADING not in lane.brief
+        assert "Exploratory observations" not in body
+        return lane.brief, fields
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("no-pilot", None),
+    ("no-capability-local-docker", None),
+    ("no-capability-no-fixtures-load", None),
+    ("measurement-failed", "declined: fixture reset is not measured"),
+    ("lane-command-error", "declined: error: RuntimeError"),
+    ("interrupted-no-receipt", "no post-boot receipt"),
+    ("interrupted-tmp-only", "no post-boot receipt"),
+    ("interrupted-truncated-exploration", "malformed exploration record"),
+    ("post-boot-build-error", "no post-boot receipt"),
+    ("post-boot-invalid-scope", "no post-boot receipt"),
+])
+def test_mandatory_result_survives_absent_or_failed_optional_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, case: str, reason: str | None,
+) -> None:
+    runner = "local-docker" if case == "no-capability-local-docker" else "claude-cloud"
+    fixtures_load = None if case == "no-capability-no-fixtures-load" else "make seed"
+    baseline, header = _no_pilot_baseline(tmp_path, server, page, runner=runner, fixtures_load=fixtures_load)
+    fx = _RuntimeHarness(
+        tmp_path, monkeypatch, server, page, runners=(runner,), fixtures_load=fixtures_load,
+        exploration_enabled=case != "no-pilot",
+    )
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("optional step failed")
+
+    if case == "post-boot-build-error":
+        monkeypatch.setattr(fx.worker, "_post_boot", broken)
+    elif case == "post-boot-invalid-scope":
+        monkeypatch.setattr(fx.worker, "_post_boot", lambda *args: replace(SCOPE, timeout_minutes=0))
+    elif case == "lane-command-error":
+        monkeypatch.setattr(qa_command, "_investigate_lane", broken)
+
+    detail = fx.enqueue(runner=runner)
+    fx.worker.tick()
+    [lane] = fx.runners[runner].launched
+    [row] = fx.rows()
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder)
+    if reason is None or case.startswith("post-boot-"):
+        assert lane.brief == baseline
+    else:
+        assert POST_BOOT_HEADING in lane.brief
+
+    if case in ("measurement-failed", "lane-command-error"):
+        _run_delivered_command(lane.brief, folder)
+    elif case == "interrupted-tmp-only":
+        (folder / "exploration").mkdir()
+        (folder / "exploration/.measurement.json.0123456789abcdef.tmp").write_bytes(b'{"offer":')
+    elif case == "interrupted-truncated-exploration":
+        fx.seed_lane(row.lane_id)
+        _run_delivered_command(lane.brief, folder)
+        assert json.loads((folder / "exploration/measurement.json").read_bytes())["offer"] == "offered"
+        (folder / qa_exploration.RECORD).write_bytes(b'{"observations":')
+
+    fields, body = _finish_mandatory_result(fx, detail, row, folder, "PASS")
+    assert fields == header
+    blocks = [part for part in body.split("\n\n") if "Exploratory observations" in part]
+    assert blocks == ([] if reason is None else [f"{_ADVISORY} {reason}"])
+    assert "`selection-rapid-switch`" not in body
+
+
+@pytest.mark.parametrize("offered", [False, True], ids=["absent", "offered"])
+def test_optional_proof_cannot_change_a_failed_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, offered: bool,
+) -> None:
+    _, header = _no_pilot_baseline(tmp_path, server, page, outcome="failed")
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page)
+    detail = fx.enqueue()
+    fx.worker.tick()
+    [lane] = fx.runners["claude-cloud"].launched
+    [row] = fx.rows()
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder, outcome="failed")
+    if offered:
+        fx.seed_lane(row.lane_id)
+        _run_delivered_command(lane.brief, folder)
+
+    fields, body = _finish_mandatory_result(fx, detail, row, folder, "FAIL")
+    assert fields == header
+    [block] = [part for part in body.split("\n\n") if "Exploratory observations" in part]
+    assert block.startswith(_ADVISORY)
+    assert not re.search(r"\b(PASS|verified)\b", block.removeprefix(_ADVISORY))
+    if offered:
+        assert "`selection-rapid-switch`" in block and "reset confirmed" in block
+    else:
+        assert block == f"{_ADVISORY} no post-boot receipt"
+
+
+def test_optional_step_timeout_leaves_handover_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
+) -> None:
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page, timeout_minutes=8)
+    fx.enqueue()
+    fx.worker.tick()
+    [lane] = fx.runners["claude-cloud"].launched
+    assert lane.brief.count("## Hand-over\n") == 1
+    assert lane.brief.index(POST_BOOT_HEADING) < lane.brief.index("## Hand-over\n")
+    command = _command(sections(lane.brief)[SECTION])
+    assert command[0] == "timeout" and command[1].endswith("m")
+    minutes = int(command[1][:-1])
+    assert 0 < minutes <= fx.factory.qa.timeout_minutes - qa_exploration.HANDOVER_MARGIN_MINUTES
 
 
 @pytest.mark.parametrize("seeded", [True, False], ids=["seeded", "unseeded"])

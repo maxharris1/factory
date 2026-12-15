@@ -1375,7 +1375,11 @@ def test_unknown_qa_runner_model_only_warns() -> None:
         ),
         (
             {**ALLOCATED, "allocation": {**ALLOCATED["allocation"], "revision": 0}},
-            "qa.allocation.revision must be a positive integer",
+            "qa.allocation.revision must be an integer from 1 to 1000000000",
+        ),
+        (
+            {**ALLOCATED, "allocation": {**ALLOCATED["allocation"], "revision": 10**9 + 1}},
+            "qa.allocation.revision must be an integer from 1 to 1000000000",
         ),
         (
             {**ALLOCATED, "allocation": {"weights": ALLOCATED["allocation"]["weights"]}},
@@ -1431,6 +1435,7 @@ def test_unknown_qa_runner_model_only_warns() -> None:
         "allocation-weight-101",
         "allocation-zero-total",
         "allocation-revision-0",
+        "allocation-revision-too-large",
         "allocation-no-revision",
         "allocation-no-weights",
         "allocation-unknown-key",

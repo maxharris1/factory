@@ -1,0 +1,54 @@
+# Operations
+
+[Guide](README.md) · Operator · Recheck when the deployment boundary or recovery process changes.
+
+## Start a fresh investigation
+
+1. Identify the project, task, trusted revision, permitted actions and observation
+   cutoff. Confirm the active PR head before applying earlier findings.
+2. Check the issue, PR and registered state through authorized read-only surfaces.
+   Identify which facts require a host operator. A remote chat may see tracker
+   receipts while the worker and database are reachable only on the host.
+3. Record evidence on the relevant revision, what it covers and what remains
+   unknown. Reuse a previous measurement only when its inputs still match.
+
+## Triage a slow QA lane
+
+| Observed fact | Check next |
+| --- | --- |
+| No launch recorded | Eligibility, queue, cancellation and runner availability |
+| Accepted, no checkpoint observed | Observer state, collection errors, last positive milestone and worker changes. Acceptance alone cannot prove execution. |
+| Checkpoint, no bundle | Last assigned scenario, result presence and collection status. Missing data cannot prove a failed upload. |
+| Bundle, no report | Collection, evidence validation and publication time. Separate lane closure from tracker publication. |
+| QA PASS with review changes | Compare assigned scenario and head with the finding. Separate a code defect, a missing trusted scenario and a wrong QA judgment. |
+| Missing dashboard playback | Check the installed build, authorized view, progress mode, replay publication and evidence availability separately. Preserve access controls. |
+
+Use [QA architecture](../docs/architecture/qa.md), [the worker](../lib/qa_cloud.py)
+and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
+health check establishes liveness only. A diagnostic threshold grants no authority
+to cancel or retry work.
+
+## Hand off without losing evidence
+
+The coordinator maintains intent, comparisons and decisions. A host operator
+collects deployment and lane observations. The assigned worker retains its own
+job contract. The product owner resolves product tradeoffs and reserved approvals.
+
+- A redacted handoff can include the UTC cutoff, short revision, PR, scope, observed
+  runner, first and last observed milestones, observer state, known outcome and
+  worker change. Report missing facts as unknown.
+- Reconcile attempts by project, job, run, lane and attempt inside the authorized
+  system. A resume can reuse an attempt number. Publish aggregate totals or a
+  redacted attempt ordinal. Preserve prior failures when a later run passes.
+- For a read-only investigation, leave retries, settings, services, gates and
+  tracker state untouched. Keep raw logs, access details, identifiers and private
+  evidence on the host. Follow the current [operator contract](../skills/factory/orchestrator/SKILL.md)
+  before acting on a stop.
+
+## Close the loop
+
+A repeated observation is a candidate for a scoped correction. Check source,
+expiry, supersession and project identity with the [knowledge store](../docs/architecture/knowledge-store.md).
+Promote a durable lesson only after independent confirmation and appropriate review.
+Add a regression test where possible, then update the relevant guide page when the
+contract changes.
