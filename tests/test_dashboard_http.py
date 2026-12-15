@@ -5651,8 +5651,6 @@ DEVICES_V6 = {LISTED_V6: LISTED, "fd7a:115c:a1e0::8": OTHER_LISTED, "fd7a:115c:a
 
 @pytest.fixture
 def tailnet_proxy(serve_actions, session_store: Path, monkeypatch):
-    """Servers behind a simulated tailscale serve: X-Forwarded-For from the
-    loopback peer is trusted and tailscaled maps each IPv6 to its node's IPv4."""
     monkeypatch.setattr(server_module, "TAILSCALED_UID", os.geteuid())
     monkeypatch.setattr(server_module, "tailnet_ipv4", DEVICES_V6.get)
 

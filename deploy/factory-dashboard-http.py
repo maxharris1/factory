@@ -1773,9 +1773,8 @@ def tcp_socket_uid(
 def action_client(
     peer: tuple[str, int], local: tuple[str, int], forwarded_for: str, own_address: str | None
 ) -> str:
-    """The last X-Forwarded-For hop (a tailnet IPv4 or IPv6 address) when the
-    peer is tailscaled on this node's TAILNET_IP or loopback, else the TCP
-    peer."""
+    """The last X-Forwarded-For hop when the peer is tailscaled on this node's
+    TAILNET_IP or loopback, else the TCP peer."""
     hop = forwarded_for.rsplit(",", 1)[-1].strip()
     try:
         proxy = ipaddress.IPv4Address(peer[0])
@@ -1808,8 +1807,8 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 
 
 def tailnet_ipv4(address: str, sock: str = TAILSCALED_SOCKET) -> str | None:
-    """The tailnet IPv4 address of the node that holds tailnet IPv6 `address`,
-    from tailscaled's LocalAPI whois, else None."""
+    """Tailnet IPv4 of the node holding tailnet IPv6 `address` (tailscaled
+    whois), else None."""
     connection = _UnixHTTPConnection(sock)
     try:
         connection.request(
@@ -1861,10 +1860,8 @@ class Actions:
         except ValueError:
             return False
 
-    def _legacy_fallback(self, client_ip: str) -> bool:
-        """Before tailnet IPv6 clients were recognized, their sessions were
-        bound to this node's own address; such a session moves to the first
-        listed device that presents its cookie key."""
+    def _adopts_own_address_session(self, client_ip: str) -> bool:
+        """IPv6 devices used to resolve to this node's own address."""
         own = self.config.own_address
         return bool(own) and client_ip != own and self.allows(client_ip)
 
@@ -1887,7 +1884,7 @@ class Actions:
                 session = None
             if session is None and self.store is not None and cookie_key is not None:
                 loaded = self.store.load(session_id, cookie_key, client_ip=client_ip, now=now_wall)
-                legacy = loaded is None and self._legacy_fallback(client_ip)
+                legacy = loaded is None and self._adopts_own_address_session(client_ip)
                 if legacy:
                     loaded = self.store.load(
                         session_id, cookie_key, client_ip=self.config.own_address, now=now_wall
