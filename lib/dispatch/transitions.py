@@ -15,6 +15,7 @@ from lib.dispatch.ci_recovery import (
     active_ci_incidents,
     ci_incident_ends_in_state,
     resolve_ci_incidents,
+    retire_main_fix_proof_unavailable,
 )
 from lib.dispatch.constants import (
     CI_BASE_RED,
@@ -348,6 +349,7 @@ def write_workflow_state(
             "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?, ?)",
             (*key, CI_SILENT_REASON, CI_INFRA_BLOCKED_REASON, CI_STALE_REASON),
         )
+        retire_main_fix_proof_unavailable(connection, key, at, reason=f"ticket-{state}")
     if state in TERMINAL_STATES or state in OK_COVERED_STATES:
         connection.execute(
             "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",

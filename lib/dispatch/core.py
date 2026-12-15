@@ -224,6 +224,7 @@ class DispatcherBase:
         self.ci_proof_workflow = ci_proof_workflow
         self.ci_dispatch = ci_dispatch
         self._base_checks: dict[tuple[str, str], Mapping[str, BaseCheck] | None] = {}
+        self._base_checks_errors: dict[tuple[str, str], str] = {}
         self.ci_runs = ci_runs
         self.ci_job_log = ci_job_log
         self.ci_pool = ci_pool
