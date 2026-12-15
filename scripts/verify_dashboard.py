@@ -21,6 +21,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from lib.verify_run_probe import PROBE, bounded_errors, judge  # noqa: E402
+
+PHONE = (390, 844)
 LIVE_ENV = {"ORCH_DB", "ORCH_STATE_DIR", "ORCH_DASHBOARD_DIR", "ORCH_POLL_LOG", "ORCH_DB_BACKUP"}
 
 
@@ -214,6 +220,9 @@ class Chrome:
         for domain in ("Page", "Runtime", "Network", "Log"):
             self.send(f"{domain}.enable")
         self.send("Fetch.enable", patterns=[{"urlPattern": "*"}])
+        self.resize(size)
+
+    def resize(self, size: tuple[int, int]) -> None:
         self.send("Emulation.setDeviceMetricsOverride", width=size[0], height=size[1], deviceScaleFactor=1, mobile=False)
 
     def write(self, method: str, params: dict) -> int:
@@ -348,6 +357,12 @@ def revision() -> str | None:
     return result.stdout.strip() or None
 
 
+def measure(browser: Chrome, size: tuple[int, int], screenshot: Path) -> dict:
+    observation = browser.evaluate(PROBE)
+    screenshot.write_bytes(checked_png(browser.screenshot(), size))
+    return {**observation, "screenshot": str(screenshot)}
+
+
 def journey(browser: Chrome, url: str, live_job: str, size: tuple[int, int], out: Path, started: float) -> dict:
     browser.send("Page.navigate", url=f"{url}/session-drawer/")
     browser.click(by_text("a", "Open the Floor"), "Open the Floor")
@@ -359,22 +374,52 @@ def journey(browser: Chrome, url: str, live_job: str, size: tuple[int, int], out
                  " && document.querySelector('#run-head .sd-badge')?.textContent.trim() === 'LIVE'", "qa-approver LIVE")
     browser.send("Page.navigate", url=f"{url}/ticket.html#t=maxharris1%2Ffactory%237")
     browser.click(by_text("a.tb-pick[href*='%237&']", "qa r1 failed"), "qa r1 failed")
-    proof = browser.wait(SETTLED_PROOF, "settled proof")
+    return inspect(browser, url, size, out, started)
+
+
+def settle(browser: Chrome, expression: str, what: str) -> tuple[dict | None, str | None]:
+    try:
+        return browser.wait(expression, what), None
+    except SetupError as exc:
+        return None, str(exc)
+
+
+def inspect(browser: Chrome, url: str, size: tuple[int, int], out: Path, started: float) -> dict:
+    proof, missing = settle(browser, SETTLED_PROOF, "settled proof")
     elapsed = time.monotonic() - started
-    screenshot = out / "after-screenshot.png"
-    screenshot.write_bytes(checked_png(browser.screenshot(), size))
+    desktop = measure(browser, size, out / "after-screenshot.png")
+    browser.resize(PHONE)
+    browser.wait(f"innerWidth === {PHONE[0]}", "phone viewport")
+    unsettled = [missing]
+    try:
+        browser.click(by_text("tr.qa-row th.qa-id", "qa-2"), "qa-2 row")
+        browser.wait(f"{SETTLED_PROOF}?.selected === 'qa-2'", "phone proof")
+    except SetupError as exc:
+        unsettled.append(str(exc))
+    phone = measure(browser, PHONE, out / "qa-phone.png")
     events = out / "browser-events.json"
     events.write_text(json.dumps(browser.events, indent=2))
     judged = runpy.run_path(str(ROOT / "skills/factory/verify-factory/browser_errors.py"))["classify"](
         browser.events, url, read_only=False)
-    if not judged["pass"]:
-        raise SetupError("journey_failed", "browser errors", json.dumps(judged["unexpected"]))
-    return {
-        "selected_scenario_id": proof["selected"], "proof_scenario_id": proof["proof"],
-        "proof_criterion_id": proof["criterion"], "viewport": f"{size[0]}x{size[1]}", "revision": revision(),
-        "tested_revision": proof["tested"], "screenshot": str(screenshot),
-        "browser_events": str(events), "time_to_first_proof_seconds": round(elapsed, 2),
+    checks = judge(desktop, phone)
+    proof = proof or {}
+    report = {
+        "selected_scenario_id": proof.get("selected"), "proof_scenario_id": proof.get("proof"),
+        "proof_criterion_id": proof.get("criterion"), "viewport": f"{size[0]}x{size[1]}", "revision": revision(),
+        "tested_revision": proof.get("tested"), "screenshot": desktop["screenshot"],
+        "browser_events": str(events), "time_to_first_proof_seconds": round(elapsed, 2) if proof else None,
+        "layout": {"observations": [desktop, phone], "checks": checks},
+        "browser_errors": bounded_errors(judged["unexpected"]),
     }
+    problems = [message for message in unsettled if message]
+    if failed := [name for name, check in checks.items() if check["status"] != "pass"]:
+        problems.append(f"Layout checks not passed: {', '.join(failed)}")
+    if not judged["pass"]:
+        problems.append("Unexpected browser errors")
+    if problems:
+        stage = "layout" if failed else "browser errors" if not judged["pass"] else "proof"
+        report.update(ok=False, error_kind="journey_failed", stage=stage, message="; ".join(problems), exit_code=1)
+    return report
 
 
 def verify(args: argparse.Namespace, started: float) -> dict:
@@ -421,7 +466,8 @@ def main() -> int:
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=(
         "Boot or adopt a scratch dashboard lane, pass the verify-factory doctor, sign in through the fixture and "
-        "open ticket 7's failed QA run in headless Chromium. Prints one JSON observation."))
+        "open ticket 7's failed QA run in headless Chromium, then judge its scenario order, column width and proof "
+        "label at the desktop viewport and 390x844. Prints one JSON observation."))
     parser.add_argument("--scratch-dir", type=Path, help="Fresh lane directory to keep after exit")
     parser.add_argument("--adopt-url", help="HTTP loopback origin of a running scratch lane, left running after exit")
     parser.add_argument("--lane-dir", type=Path, help="Adopted lane root (defaults to QA_LANE_DIR)")
@@ -432,7 +478,7 @@ def main() -> int:
     browser = parser.add_argument_group("Signed-in journey")
     browser.add_argument("--viewport", default="1440x900", help="WIDTHxHEIGHT (default 1440x900)")
     browser.add_argument("--out-dir", type=Path,
-                         help="Evidence directory for after-screenshot.png and browser-events.json (default: a new temp dir)")
+                         help="Evidence directory for after-screenshot.png, qa-phone.png and browser-events.json (default: a new temp dir)")
     browser.add_argument("--chrome", type=Path,
                          help="Chrome or Chromium binary (default: CHROME_BIN, PATH, then the Playwright cache)")
     args = parser.parse_args()
