@@ -2806,15 +2806,33 @@ def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
     assert "ac-1 [qa: dashboard-qa-run]" in text and "ac-2 [review]" in text and "ac-3 [review]" in text
     assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in text
 
+    seed_bullet = "- Seed a pruned run in `deploy/qa-dashboard-lane.py` so `dashboard-qa-run` can open it."
+    assert seed_bullet in seeded_text
     for label, mutated in (
         (
             "negative-env",
-            unseeded_text.replace(
-                "## Acceptance criteria",
-                "## Assumed environment\n"
-                "- Seeds only a pending run on ticket #7. No pruned run is seeded by default.\n\n"
-                "## Acceptance criteria",
+            seeded_text.replace(
+                seed_bullet,
+                "- Seeds only a pending run on ticket #7. No pruned run is seeded by default.",
             ),
+        ),
+        (
+            "fixture-not-added",
+            seeded_text.replace(
+                seed_bullet,
+                "- Seeds only a pending run on ticket #7. The pruned run fixture has not been added.",
+            ),
+        ),
+        (
+            "fixture-still-missing",
+            seeded_text.replace(
+                seed_bullet,
+                "- Seeds only a pending run on ticket #7. The pruned run fixture is still missing.",
+            ),
+        ),
+        (
+            "fixture-still-missing-only",
+            seeded_text.replace(seed_bullet, "- The pruned run fixture is still missing."),
         ),
         (
             "nav-session-drawer",
@@ -2832,7 +2850,9 @@ def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
         assert mut_payload["ok"] is True and mut_payload["intake_accepted"] is True
         assert mut_payload["warnings"] == [expected_warning_dict], label
         assert _check_ticket(mut_args) == 0
-        assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in capsys.readouterr().out, label
+        mut_text = capsys.readouterr().out
+        assert "warnings (1):" in mut_text, label
+        assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in mut_text, label
 
     skill_draft = tmp_path / "skill-unavailable.md"
     skill_draft.write_text(seeded_text, encoding="utf-8")
@@ -2878,8 +2898,25 @@ def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
         ("qa(dashboard-qa-run): Open an unavailable run and check the banner.", "Seed an unavailable run in `deploy/qa-dashboard-lane.py`.", None),
         ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Load `tests/fixtures/pruned.sql`.", None),
         ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed ticket #7's pruned run.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "A pruned run fixture is seeded in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`tests/fixtures/pruned.sql` is loaded by default.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`QA_LANE_PACK=tests/fixtures/pruned.sql`", None),
         ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Enable `FEATURE_X=1`.", "a pruned run"),
         ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds only a pending run on ticket #7. No pruned run is seeded by default.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds only a pending run on ticket #7. The pruned run fixture has not been added.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "The pruned run fixture is still missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned run fixture tracked in #999.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Fixture for pruned run is pending.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`tests/fixtures/pruned.sql` has not been added.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`tests/fixtures/pruned.sql` is still missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`pack pruned-run` has not been added.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`PRUNED_RUN_FIXTURE` is still missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Needs `tests/fixtures/pruned.sql` before QA.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeding a pruned run has not been added.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeding a pruned run is still missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run and omits pruned runs.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run and excludes pruned runs.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned run is tracked and pending is seeded.", "a pruned run"),
         ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "A pruned run is not seeded by default.", "a pruned run"),
         ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "The default lane does not seed a pruned run.", "a pruned run"),
         ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run, not a pruned run.", "a pruned run"),
@@ -2905,7 +2942,13 @@ def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
         "expired", "purged", "deleted", "unavailable", "not-deleted", "non-expired",
         "concrete-fixture", "pack-id", "assumed-matches", "assumed-no-screenshot",
         "assumed-passive", "assumed-gap-then-seed", "assumed-unavailable-seed",
-        "assumed-fixture-file", "assumed-possessive", "assumed-unrelated", "assumed-negative-copy",
+        "assumed-fixture-file", "assumed-possessive", "assumed-fixture-seeded", "assumed-file-loaded",
+        "assumed-env-assign", "assumed-unrelated", "assumed-negative-copy",
+        "assumed-fixture-not-added", "assumed-fixture-still-missing", "assumed-fixture-tracked",
+        "assumed-fixture-for-pending", "assumed-sql-not-added", "assumed-sql-still-missing",
+        "assumed-pack-not-added", "assumed-const-still-missing", "assumed-needs-sql",
+        "assumed-gerund-not-added", "assumed-gerund-still-missing", "assumed-omits",
+        "assumed-excludes", "assumed-passive-bridge",
         "assumed-not-seeded", "assumed-does-not-seed", "assumed-comma-not",
         "assumed-paren-no", "assumed-fixture-missing", "assumed-fixture-colon-none", "assumed-excluding", "assumed-excluded",
         "assumed-needs-seed", "assumed-flag-mention", "assumed-pending-plus-flag",
@@ -2954,6 +2997,18 @@ def test_uncovered_review_claim_appends_unavailable_state_prerequisite() -> None
             "## Acceptance criteria",
             "## Assumed environment\n"
             "- Seeds only a pending run on ticket #7. No pruned run is seeded by default.\n\n"
+            "## Acceptance criteria",
+        ),
+        body.replace(
+            "## Acceptance criteria",
+            "## Assumed environment\n"
+            "- Seeds only a pending run on ticket #7. The pruned run fixture has not been added.\n\n"
+            "## Acceptance criteria",
+        ),
+        body.replace(
+            "## Acceptance criteria",
+            "## Assumed environment\n"
+            "- The pruned run fixture is still missing.\n\n"
             "## Acceptance criteria",
         ),
         body.replace("verifies the run page", "signs in via `/session-drawer/` and verifies the run page"),

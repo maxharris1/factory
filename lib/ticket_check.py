@@ -522,7 +522,7 @@ _SEED_CLAUSE_SPLIT = re.compile(
 _SEED_PREFIX_NEGATION = re.compile(
     r"\b(?:"
     r"no|not|never|none|zero|without|neither|nor|lacks?|lacking|missing|absent|unseeded"
-    r"|excluding|excluded|omitting|omitted|except(?:ing)?|skipping|ignoring"
+    r"|exclud(?:e|es|ed|ing)|omits?|omitted|omitting|except(?:ing)?|skips?|skipped|skipping|ignor(?:e|es|ed|ing)"
     r"|cannot|can't|won't|wouldn't|shouldn't|doesn't|don't|didn't|isn't|aren't|wasn't|weren't|hasn't|haven't"
     r"|instead\s+of|rather\s+than|unable\s+to|fails?\s+to|failed\s+to|todo"
     r")\b"
@@ -534,7 +534,8 @@ _SEED_NEEDS_PREFIX = re.compile(r"\b(?:needs?|requires?)\b", re.IGNORECASE)
 _SEED_PREDICATE_SUBORDINATOR = re.compile(r"\b(?:that|which|where|whose|so)\b", re.IGNORECASE)
 _SEED_SUFFIX_NEGATION = re.compile(
     r"\b(?:"
-    r"(?:is|are|was|were|has\s+been|have\s+been)\s+(?:not(?:\s+yet)?|never|missing|absent|unseeded|excluded|omitted)"
+    r"(?:is|are|was|were|has\s+been|have\s+been)\s+(?:(?:still|currently)\s+)?(?:not(?:\s+yet)?|never|missing|absent|unseeded|excluded|omitted|pending|tbd|todo)"
+    r"|(?:has|have)\s+(?:(?:still|currently)\s+)?(?:not(?:\s+yet)?|never)\s+been"
     r"|(?:isn't|aren't|wasn't|weren't|hasn't|haven't)"
     r"|(?:does|do|did)\s+not\s+(?:exist|seed|load|include|provide|contain|have)"
     r"|(?:doesn't|don't|didn't)\s+(?:exist|seed|load|include|provide|contain|have)"
@@ -560,6 +561,18 @@ _ENV_SEED_VERB = (
 _ENV_SEED_PARTICIPLE = (
     r"(?:pre-?seeded|seeded|pre-?loaded|loaded|provisioned|populated|provided|supplied|"
     r"created|inserted|generated|staged|injected|prepared|included)"
+)
+_CONCRETE_SEED_INTRO = re.compile(
+    rf"(?:\b(?:{_ENV_SEED_VERB}|run(?:s|ning)?|ran|appl(?:y|ies|ied|ying)|us(?:e|es|ed|ing)|with|against|from|via)\b(?:\s+[\w#/@:.'-]+){{0,3}}\s+"
+    r"|(?:\bfixture|\bseed|\bpack)\s*:\s*"
+    r"|=\s*)$",
+    re.IGNORECASE,
+)
+_CONCRETE_SEED_PASSIVE = re.compile(
+    rf"^\s*(?:=\s*(?!0\b|false\b|off\b|no\b|none\b)\S+"
+    rf"|(?:(?!is\b|are\b|was\b|were\b|has\b|have\b)[\w#/@:.'-]+\s+){{0,3}}"
+    rf"(?:is|are|was|were|has\s+been|have\s+been)\s+(?:{_ENV_SEED_PARTICIPLE}|applied|used|run)\b)",
+    re.IGNORECASE,
 )
 _CRITERION_SEED_VERB = r"(?:pre-?seed(?:s|ed|ing)?|seed(?:s|ed|ing)?)"
 _UNAVAILABLE_WORDS = r"pruned|expired|purged|deleted|unavailable"
@@ -1384,23 +1397,29 @@ def _unavailable_state(text: str) -> tuple[str, str] | None:
     return None
 
 
-def _clause_negated_at(clause: str, state: str, pos: int, end: int, *, concrete: bool) -> bool:
+def _clause_negated_at(clause: str, state: str, pos: int, end: int) -> bool:
     before = clause[:pos]
-    if _SEED_PREFIX_NEGATION.search(before):
-        return True
-    if not concrete and _SEED_NEEDS_PREFIX.search(before):
+    if _SEED_PREFIX_NEGATION.search(before) or _SEED_NEEDS_PREFIX.search(before):
         return True
     after = clause[end:]
     sub = _SEED_PREDICATE_SUBORDINATOR.search(after)
     if sub is not None:
         after = after[:sub.start()]
-    if _SEED_SUFFIX_NEGATION.search(after):
+    if _SEED_SUFFIX_NEGATION.search(after) or _SEED_NEEDS_PREFIX.search(after):
         return True
-    if state != "unavailable" and _SEED_SUFFIX_UNAVAILABLE.search(after):
+    return state != "unavailable" and bool(_SEED_SUFFIX_UNAVAILABLE.search(after))
+
+
+def _concrete_ref_affirms_seed(clause: str, start: int, end: int, *, env: bool) -> bool:
+    if env and clause.strip(" \t\r\n-*:.`'\"") == clause[start:end].strip():
         return True
-    if not concrete and _SEED_NEEDS_PREFIX.search(after):
+    if _CONCRETE_SEED_INTRO.search(clause[:start].rstrip("\"'")):
         return True
-    return False
+    after = clause[end:].lstrip("\"'")
+    sub = _SEED_PREDICATE_SUBORDINATOR.search(after)
+    if sub is not None:
+        after = after[:sub.start()]
+    return bool(_CONCRETE_SEED_PASSIVE.search(after))
 
 
 def _clause_seeds_state(clause: str, state: str, *, env: bool) -> bool:
@@ -1412,8 +1431,10 @@ def _clause_seeds_state(clause: str, state: str, *, env: bool) -> bool:
     for match in _SEED_FIXTURE_SPEC.finditer(clean):
         if _TEST_FILE_SEGMENT.search(match.group(0)):
             continue
-        if token_re.search(match.group(0)) and not _clause_negated_at(
-            clean, state, match.start(), match.end(), concrete=True
+        if (
+            token_re.search(match.group(0))
+            and _concrete_ref_affirms_seed(clean, match.start(), match.end(), env=env)
+            and not _clause_negated_at(clean, state, match.start(), match.end())
         ):
             return True
 
@@ -1421,8 +1442,10 @@ def _clause_seeds_state(clause: str, state: str, *, env: bool) -> bool:
         pack_id = match.group(1)
         if pack_id.lower() in _PACK_STOPWORDS:
             continue
-        if token_re.search(pack_id) and not _clause_negated_at(
-            clean, state, match.start(), match.end(), concrete=True
+        if (
+            token_re.search(pack_id)
+            and _concrete_ref_affirms_seed(clean, match.start(), match.end(), env=env)
+            and not _clause_negated_at(clean, state, match.start(), match.end())
         ):
             return True
 
@@ -1434,33 +1457,18 @@ def _clause_seeds_state(clause: str, state: str, *, env: bool) -> bool:
     for match in active_re.finditer(clean):
         if _SEED_COORD_NON_SEED.search(match.group("mid")):
             continue
-        if not _clause_negated_at(
-            clean, state, match.start("state"), match.end("state"), concrete=False
-        ):
+        if not _clause_negated_at(clean, state, match.start("state"), match.end("state")):
             return True
 
     if env:
         passive_re = re.compile(
             rf"(?<![a-z0-9_])(?P<state>{re.escape(state)})(?![a-z0-9_])"
-            rf"(?:\s+[\w#/@:.'-]+){{0,5}}\s+(?:is|are|was|were|has\s+been|have\s+been)\s+{_ENV_SEED_PARTICIPLE}\b",
+            rf"(?:\s+(?!is\b|are\b|was\b|were\b|has\b|have\b)[\w#/@:.'-]+){{0,5}}"
+            rf"\s+(?:is|are|was|were|has\s+been|have\s+been)\s+{_ENV_SEED_PARTICIPLE}\b",
             re.IGNORECASE,
         )
         for match in passive_re.finditer(clean):
-            if not _clause_negated_at(
-                clean, state, match.start("state"), match.end("state"), concrete=False
-            ):
-                return True
-
-        noun_re = re.compile(
-            rf"(?<![a-z0-9_])(?P<s1>{re.escape(state)})(?![a-z0-9_])(?:\s+[\w-]+){{0,2}}\s+(?:fixtures?|seeds?)\b"
-            rf"|\b(?:fixtures?|seeds?)\s+(?:for|with|of)(?:\s+[\w-]+){{0,2}}\s+(?P<s2>{re.escape(state)})(?![a-z0-9_])",
-            re.IGNORECASE,
-        )
-        for match in noun_re.finditer(clean):
-            group = "s1" if match.group("s1") is not None else "s2"
-            if not _clause_negated_at(
-                clean, state, match.start(group), match.end(group), concrete=False
-            ):
+            if not _clause_negated_at(clean, state, match.start("state"), match.end("state")):
                 return True
 
     return False
