@@ -1166,6 +1166,33 @@ def test_a_short_ready_head_and_its_unannounced_push_share_one_cap_notice(
     assert NEW[:12] in notice[1]
 
 
+@pytest.mark.parametrize("length", [7, 9, 11, 12, 40])
+def test_a_short_ready_head_capped_before_its_push_shows_shares_one_cap_notice(
+    tmp_path: Path, length: int
+) -> None:
+    board = Board(tmp_path)
+    board.factory = replace(board.factory, rounds_high=1)
+    older = board.open("1", sha(1))
+    younger = board.open("2", sha(2))
+    board.build_and_approve(older, mergeable=None)
+    board.build_and_approve(younger, mergeable=None)
+    board.actions.patch_ids.update({sha(1): "a" * 40, NEW: "b" * 40})
+    ready = board.ready(older, NEW[:length])
+    board.poll()
+    assert board.outcome(ready) == "ready-after-cap"
+
+    _restart(board)
+    older.push(NEW)
+    younger.mergeable, younger.mergeable_state = True, "clean"
+    for _ in range(2):
+        board.now[0] += STOPPED_POLL_SECONDS + 1
+        board.poll()
+
+    assert board.state("1")["workflow_state"] == "capped"
+    [notice] = _capped_notices(board, "1")
+    assert NEW[:7] in notice[1]
+
+
 def _crash_after_leaving_the_queue(monkeypatch: pytest.MonkeyPatch, board: Board) -> None:
     leave = Dispatcher._leave_queue_uncovered
 

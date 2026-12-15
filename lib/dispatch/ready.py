@@ -115,6 +115,7 @@ _UNANNOUNCED_GREEN_STATES = frozenset({"building", "fixing", "review"})
 _UNANNOUNCED_GREEN_SOURCE = "unannounced-green-head"
 _QUEUED_STATES = frozenset({"merge-queue", "waiting-external"})
 _CI_LOG_READS = 64
+_NOTICE_HEAD = re.compile(r"\bhead ([0-9a-fA-F]{7,40})\b")
 MAIN_FIX_PROOF_TRIGGER = "main-fix-proof"
 _SHARD_FRACTION = re.compile(r"^(.*)\(([1-9][0-9]*)/([1-9][0-9]*)\)(.*)$")
 READY_TAKEOVERS = ("queued-review", "answered-review", "queued-ci-fix")
@@ -2674,8 +2675,8 @@ class ReadyMixin:
 
     def _cap_noticed(self, ticket: TrackedTicket, head: str) -> bool:
         """True when a cap notice already names head: one notice per revision,
-        whether its ready or its unannounced push reached the cap first."""
-        named = f"head {head[:12]}"
+        whether its ready or its unannounced push reached the cap first. A
+        notice may name a shorter prefix than head, so heads match by prefix."""
         repo = ticket.repo.lower()
         reasons = ("ready-after-cap", UNANNOUNCED_AFTER_CAP)
         with self._connect() as connection:
@@ -2691,7 +2692,11 @@ class ReadyMixin:
             for reason in reasons
             if (flag := self.attention_outbox.get((repo, ticket.ticket_id, reason))) is not None
         ]
-        return any(named in detail for detail in details)
+        return any(
+            _matching_head(named, head) is not None
+            for detail in details
+            for named in _NOTICE_HEAD.findall(detail)
+        )
 
     def _queue_patch_review(
         self,
