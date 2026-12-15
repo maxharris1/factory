@@ -82,7 +82,8 @@ def judge(desktop: dict, phone: dict) -> dict:
 
 def _clean_url(url: str) -> str:
     parts = urlsplit(url)
-    clean = f"{parts.scheme}://{parts.netloc}{parts.path}" if parts.scheme else url.split("?")[0].split("#")[0]
+    host = parts.netloc.rpartition("@")[2]
+    clean = f"{parts.scheme}://{host}{parts.path}" if parts.scheme else re.split(r"[?#]", url)[0]
     return clean[:TEXT_LIMIT]
 
 
@@ -93,7 +94,8 @@ def bounded_errors(events: list[dict]) -> dict:
         if event.get("url"):
             item["url"] = _clean_url(str(event["url"]))
         if event.get("text"):
-            text = re.sub(r"(\S)[?#]\S*", r"\1", str(event["text"]))
+            text = re.sub(r"\s?[?#]\S*", "", str(event["text"]))
+            text = re.sub(r"//[^/\s@]*@", "//", text)
             item["text"] = text[:TEXT_LIMIT]
         shown.append(item)
     return {"count": len(events), "shown": shown}

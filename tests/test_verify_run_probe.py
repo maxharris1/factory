@@ -208,3 +208,15 @@ def test_browser_errors_are_bounded_and_sanitized():
                                {"kind": "response", "method": "GET", "status": 404, "url": long}])["shown"]
     assert relative[0]["text"] == "GET /api/qa/runs/7 failed"
     assert all(len(item["url"]) == TEXT_LIMIT for item in relative)
+
+
+@pytest.mark.parametrize("event, field, expected", [
+    ({"text": "GET ?item=CANARY#fragment failed"}, "text", "GET failed"),
+    ({"text": "see #CANARY?x and #frag"}, "text", "see and"),
+    ({"text": "GET http://user:CANARY@127.0.0.1:8787/api failed"}, "text", "GET http://127.0.0.1:8787/api failed"),
+    ({"url": "?item=CANARY#fragment"}, "url", ""),
+    ({"url": "http://user:CANARY@127.0.0.1:8787/api?x=1"}, "url", "http://127.0.0.1:8787/api"),
+])
+def test_queries_fragments_and_credentials_are_stripped_wherever_they_start(event, field, expected):
+    shown = bounded_errors([{"kind": "console", "type": "error", **event}])["shown"][0]
+    assert shown.get(field, "") == expected and "CANARY" not in json.dumps(shown)
