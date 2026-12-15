@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -12,7 +14,10 @@ from lib import telemetry
 from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, _qa_lanes, collect_snapshot
 from lib.dashboard_pages import common
 from lib.orch_yml import OrchConfig, QaWorkerConfig
+from lib.qa_evidence import QaPage, serve_qa
+from tests import test_dashboard_push as push
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
+from tests.test_qa_evidence_page import Page
 from tests.dashboard_test_support import (
     AGENT_URL,
     CHART,
@@ -31,6 +36,126 @@ SHOOTOUT = ("501", "fedcba9876543210" * 2)
 NO_QA = "502"
 CAP = 2
 REPORT_COMMENT, SHOOTOUT_COMMENT = "9001", "9002"
+
+
+@pytest.fixture
+def archive_db(tmp_path: Path):
+    path = tmp_path / "orch.db"
+    make_db(path)
+    with closing(sqlite3.connect(path)) as connection:
+        yield connection
+
+
+def _archive_page(tmp_path: Path, parts: tuple[str, ...] = ()) -> Page:
+    with serve_qa(tmp_path / "orch.db", tmp_path / "evidence", "run-1", parts) as direct:
+        assert isinstance(direct, QaPage)
+    pushed = push._on_pc(tmp_path)["run-1/index.html"].decode()
+    assert pushed == direct.html
+    assert str(tmp_path) not in pushed and AGENT_URL not in pushed and "session-marker" not in pushed
+    page = Page(pushed)
+    assert not {"script", "form", "button"} & set(page.tags)
+    assert "acme/shop#12" in page.body_text and "run-1" in page.body_text
+    assert page.links.count(("a", "/ticket.html#t=acme%2Fshop%2312&qa=run-1")) == 1
+    return page
+
+
+@pytest.mark.parametrize("state, reason", [
+    ("queued", "QA is still running"),
+    ("running", "QA is still running"),
+    ("reported", "No evidence captured for this run."),
+    ("legacy", "stored in a layout this page does not open"),
+])
+def test_archive_notice_preserves_run_and_reason(archive_db, tmp_path: Path, state: str, reason: str) -> None:
+    root = tmp_path / "evidence"
+    root.mkdir()
+    if state == "legacy":
+        folder = push._settled(archive_db, root, "run-1").rename(root / "run-1")
+        archive_db.execute("UPDATE qa_runs SET evidence_dir = ?", (str(folder),))
+    else:
+        _run(archive_db, "run-1", "12", repo="acme/shop", state=state, reason="session-marker")
+    _lane(archive_db, "run-1", 0, ["qa-1"])
+    archive_db.commit()
+    push._push_evidence(archive_db, root, tmp_path)
+    page = _archive_page(tmp_path)
+    assert reason in page.body_text and len(page.links) == 1
+    assert list(push._on_pc(tmp_path)) == ["run-1/index.html"]
+    assert push._steps(push._push_evidence(archive_db, root, tmp_path)[0]) == []
+
+
+def test_archive_notices_follow_state_only_for_configured_projects(archive_db, tmp_path: Path) -> None:
+    root = tmp_path / "evidence"
+    _run(archive_db, "run-1", "12", repo="acme/shop", state="running")
+    _run(archive_db, "other", "13", repo="other/project")
+    archive_db.commit()
+    push._push_evidence(archive_db, root, tmp_path)
+    assert "QA is still running" in _archive_page(tmp_path).body_text
+
+    archive_db.execute("UPDATE qa_runs SET state = 'reported' WHERE run_id = 'run-1'")
+    archive_db.commit()
+    push._push_evidence(archive_db, root, tmp_path)
+    assert "No evidence captured" in _archive_page(tmp_path).body_text
+    assert list(push._on_pc(tmp_path)) == ["run-1/index.html"]
+
+
+def test_archive_reframes_an_old_copy_once_and_refreshes_the_verdict(archive_db, tmp_path: Path) -> None:
+    root = tmp_path / "evidence"
+    folder = push._settled(archive_db, root, "run-1")
+    lane = folder / "lane-1"
+    (lane / "manifest.json").write_text(json.dumps({"files": [
+        {"path": "s-1/after-screenshot.png"}, {"path": "s-1/expired.png"},
+    ]}))
+    push._push_evidence(archive_db, root, tmp_path)
+    index = tmp_path / "pc/factory-dashboard/qa/run-1/index.html"
+    index.write_text("<h1>QA run run-1</h1>")
+    store = tmp_path / ".qa-push.json"
+    old = json.loads(store.read_bytes())
+    rows = sorted(
+        f"{path.relative_to(folder)}\t{path.stat().st_size}\t{path.stat().st_mtime_ns}\n"
+        for path in folder.rglob("*") if path.is_file()
+    )
+    old["sent"]["run-1"] = hashlib.sha256("".join(rows).encode()).hexdigest()
+    store.write_text(json.dumps(old))
+
+    push._push_evidence(archive_db, root, tmp_path)
+    page = _archive_page(tmp_path)
+    assert "Lane 1" in page.body_text and "qa-1" in page.body_text
+    assert "s-1/expired.png: evidence recycled or missing" in page.body_text
+    assert ("img", "run-1/lane-1/s-1/after-screenshot.png") in page.links
+    assert push._steps(push._push_evidence(archive_db, root, tmp_path)[0]) == []
+
+    archive_db.execute("UPDATE qa_runs SET result = 'PASS'")
+    archive_db.commit()
+    push._push_evidence(archive_db, root, tmp_path)
+    assert "QA run r1 · PASS" in _archive_page(tmp_path).body_text
+
+
+@pytest.mark.parametrize("clear_folder", [False, True])
+def test_archive_pruning_revokes_old_manifest_urls_even_without_storage(
+    archive_db, tmp_path: Path, clear_folder: bool,
+) -> None:
+    root = tmp_path / "evidence"
+    folder = push._settled(archive_db, root, "run-1")
+    push._push_evidence(archive_db, root, tmp_path)
+    assert "run-1/lane-1/manifest.json" in push._on_pc(tmp_path)
+    if clear_folder:
+        archive_db.execute("UPDATE qa_runs SET evidence_dir = NULL")
+    push._prune(archive_db, "run-1")
+    _, lines = push._push_evidence(archive_db, root, tmp_path, roots={})
+    assert (folder / "lane-1/manifest.json").is_file()
+    assert list(push._on_pc(tmp_path)) == ["run-1/index.html"]
+    page = _archive_page(tmp_path, ("lane-1", "manifest.json"))
+    assert "Evidence pruned for this run." in page.body_text and len(page.links) == 1
+    assert lines == []
+
+
+def test_archive_pruned_notice_survives_a_full_media_budget(archive_db, tmp_path: Path) -> None:
+    root = tmp_path / "evidence"
+    push._settled(archive_db, root, "run-1")
+    push._closed(archive_db, "12", "merged", NOW)
+    push._prune(archive_db, "run-1")
+    push._settled(archive_db, root, "run-open", ticket="13")
+    push._push_evidence(archive_db, root, tmp_path, budget_bytes=1)
+    assert "Evidence pruned" in _archive_page(tmp_path).body_text
 
 
 def qa_snapshot(tmp_path: Path) -> dict:
