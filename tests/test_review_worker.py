@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -11,6 +12,8 @@ import time
 from unittest.mock import Mock
 
 import pytest
+
+from lib.harness_env import ApproverProfileExposed
 
 from lib.eval_review_inputs import Challenger, freeze_review_inputs
 from lib.experiment_shadow import ModelDescriptor, ShadowBounds
@@ -24,10 +27,11 @@ from lib.review_worker import (
     ReviewWorkerConfig,
     build_review_adapter,
     build_review_prompt,
+    build_worker_env,
     parse_codex_stream,
     probe_worker_bounds,
 )
-from lib.reviewer_trial import ReviewerTrial, ReviewRequest
+from lib.reviewer_trial import ReviewAdapter, ReviewerTrial, ReviewRequest
 from tests.test_eval_review_inputs import EVENTS, LATER, _candidate
 from tests.procs import alive as _alive
 from tests.test_experiment_shadow import _spec
@@ -47,11 +51,30 @@ SECRETS = {
 launches = pytest.mark.skipif(
     not review_worker._tags_readable(), reason="review workers launch only where run tags are readable",
 )
+ROOT = Path(__file__).resolve().parents[1]
+DOC = ROOT / "docs" / "architecture" / "review-worker.md"
 BYPASS_FLAGS = {
     "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
     "--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto",
     "--add-dir", "bypassPermissions",
 }
+
+
+PREFLIGHT_REFUSALS = [
+    ("claude", {"isolated": False}, "isolation_required"),
+    ("claude", {"reviewed": False}, "unreviewed_config"),
+    ("claude", {"max_cost_usd": None}, "missing_limit:max_cost_usd"),
+    ("claude", {"max_cost_usd": 0}, "missing_limit:max_cost_usd"),
+    ("claude", {"max_cost_usd": float("nan")}, "missing_limit:max_cost_usd"),
+    ("claude", {"timeout_seconds": 0}, "missing_limit:timeout_seconds"),
+    ("claude", {"kill_grace_seconds": 0}, "missing_limit:kill_grace_seconds"),
+    ("claude", {"model": replace(MODELS["claude"], paid=True)}, "paid_provider_disabled"),
+    ("claude", {"model": replace(MODELS["claude"], available=False)}, "model_unavailable"),
+    ("claude", {"model": ModelDescriptor("bad id!")}, "model_invalid"),
+    ("claude", {"model": MODELS["codex"]}, "model_family_mismatch"),
+    ("codex", {"model": MODELS["claude"]}, "model_family_mismatch"),
+    ("codex", {"approvals": Approvals(app_trust=True, gh_config_dir=Path("gh"))}, "approver_profile_exposed"),
+]
 
 
 def _stream_lines(
@@ -305,21 +328,7 @@ def test_default_config_stays_disabled(tmp_path: Path, harness: str):
     assert not capture.exists()
 
 
-@pytest.mark.parametrize(("harness", "changes", "reason"), [
-    ("claude", {"isolated": False}, "isolation_required"),
-    ("claude", {"reviewed": False}, "unreviewed_config"),
-    ("claude", {"max_cost_usd": None}, "missing_limit:max_cost_usd"),
-    ("claude", {"max_cost_usd": 0}, "missing_limit:max_cost_usd"),
-    ("claude", {"max_cost_usd": float("nan")}, "missing_limit:max_cost_usd"),
-    ("claude", {"timeout_seconds": 0}, "missing_limit:timeout_seconds"),
-    ("claude", {"kill_grace_seconds": 0}, "missing_limit:kill_grace_seconds"),
-    ("claude", {"model": replace(MODELS["claude"], paid=True)}, "paid_provider_disabled"),
-    ("claude", {"model": replace(MODELS["claude"], available=False)}, "model_unavailable"),
-    ("claude", {"model": ModelDescriptor("bad id!")}, "model_invalid"),
-    ("claude", {"model": MODELS["codex"]}, "model_family_mismatch"),
-    ("codex", {"model": MODELS["claude"]}, "model_family_mismatch"),
-    ("codex", {"approvals": Approvals(app_trust=True, gh_config_dir=Path("gh"))}, "approver_profile_exposed"),
-])
+@pytest.mark.parametrize(("harness", "changes", "reason"), PREFLIGHT_REFUSALS)
 def test_preflight_refuses_without_launch(monkeypatch, tmp_path: Path, harness: str, changes: dict, reason: str):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
@@ -332,6 +341,146 @@ def test_preflight_refuses_without_launch(monkeypatch, tmp_path: Path, harness: 
     ).result(5)
     assert outcome.status == "skipped"
     assert _launches(script) == []
+
+
+def _doc_section(heading: str) -> str:
+    text = DOC.read_text(encoding="utf-8")
+    start = text.index(f"\n## {heading}\n")
+    end = text.find("\n## ", start + 1)
+    return text[start:] if end == -1 else text[start:end]
+
+
+def test_doc_names_the_validation_command():
+    section = _doc_section("Local validation")
+    command = section.split("```sh\n", 1)[1].split("```", 1)[0]
+    assert 'env -i PATH= HOME="$home"' in command
+    assert "-m pytest -q -rs -p no:cacheprovider tests/test_review_worker.py" in command
+    assert 'ls -A "$home"' in command
+
+
+def test_doc_covers_every_bound_and_refusal():
+    rows = {
+        cells[0].strip("`"): cells
+        for line in _doc_section("Bound matrix").splitlines() if line.startswith("| `")
+        for cells in [[cell.strip() for cell in line.strip("|").split("|")]]
+    }
+    for column, harness in enumerate(("claude", "codex"), start=1):
+        for bound, flag in REQUIRED_FLAGS[harness].items():
+            assert rows[bound][column] == f"`{flag}`", (harness, bound)
+    refusals = _doc_section("Preflight refusals")
+    for reason in {r for _, _, r in PREFLIGHT_REFUSALS} | {"launch_blocked: <error>", "unmet_bound:<bound>"}:
+        assert f"| `{reason}` |" in refusals, reason
+    assert _doc_section("Enablement checklist") and "Rollback:" in _doc_section("Default-off and rollback invariants")
+
+
+def test_worker_is_off_by_default_and_unwired():
+    for cls in (ReviewWorkerConfig, ReviewAdapter):
+        defaults = {f.name: f.default for f in fields(cls)}
+        assert (defaults["reviewed"], defaults["isolated"], defaults["max_cost_usd"]) == (False, False, None)
+    sources = [*(ROOT / "lib").rglob("*.py"), *(ROOT / "scripts").rglob("*.py"), *(ROOT / "bin").iterdir()]
+    callers = {
+        path.relative_to(ROOT).as_posix() for path in sources
+        if path.is_file() and "build_review_adapter(" in path.read_text(encoding="utf-8", errors="replace")
+    }
+    assert callers == {"lib/review_worker.py"}
+
+
+@launches
+def test_no_cli_login_or_quota_dependence(monkeypatch, tmp_path: Path):
+    home = tmp_path / "home"
+    home.mkdir()
+    for key in SECRETS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    script, capture = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id))
+
+    installed = build_review_adapter(replace(_config("claude", script), command=None))
+    assert installed.bounds.reason == installed.refused[0] == "launch_blocked: FileNotFoundError"
+    assert installed.adapter.reviewed is False and installed.adapter.isolated is False
+
+    built = build_review_adapter(_config("claude", script))
+    outcome = ReviewerTrial(SPEC, built.adapter).submit(CASE, primary_harness="codex", spare_capacity=True).result(5)
+    assert outcome.status == "recorded" and len(built.observations()) == 1
+    assert json.loads(capture.read_text(encoding="utf-8"))["argv"][0] == str(script)
+    assert list(home.iterdir()) == []
+
+
+def _validation_command() -> str:
+    return _doc_section("Local validation").split("```sh\n", 1)[1].split("```", 1)[0]
+
+
+@pytest.mark.skipif(not Path("/proc/self").is_dir(), reason="the validation command requires Linux /proc")
+@pytest.mark.parametrize(("pytest_step", "passes"), [
+    ("exit 0", True),
+    ("echo 'No module named pytest' >&2; exit 1", False),
+    ("echo '1 error during collection' >&2; exit 2", False),
+    (': > "$HOME/leak"; exit 0', False),
+])
+def test_doc_validation_command_fails_closed(tmp_path: Path, pytest_step: str, passes: bool):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    python = fake / "python3"
+    python.write_text(
+        f'#!/bin/sh\ncase "$*" in\n  *pytest*) {pytest_step} ;;\n  *) echo /nonexistent ;;\nesac\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    run = subprocess.run(
+        ["/bin/sh", "-c", _validation_command()], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env={"PATH": f"{fake}:/usr/bin:/bin", "TMPDIR": str(tmp_path)},
+    )
+    assert (run.returncode == 0) is passes, run
+    assert ("review-worker validation passed" in run.stdout) is passes, run
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_approver_check_runs_only_with_app_trust(tmp_path: Path, harness: str):
+    service, worker = tmp_path / "service", tmp_path / "worker"
+    profile = service / ".config" / "gh"
+    profile.mkdir(parents=True)
+    worker.mkdir()
+    base = {"HOME": str(service)}
+
+    env = build_worker_env(
+        harness, tmp_path, base_env=base, account_home=str(worker), approvals=Approvals(gh_config_dir=profile),
+    )
+    assert env["HOME"] == str(service)
+    with pytest.raises(ApproverProfileExposed):
+        build_worker_env(
+            harness, tmp_path, base_env=base, account_home=str(worker),
+            approvals=Approvals(app_trust=True, gh_config_dir=profile),
+        )
+    isolation = _doc_section("Isolation boundaries") + _doc_section("Enablement checklist")
+    for term in ("app_trust=True", "gh_config_dir", "account_home", "effective `HOME`"):
+        assert term in isolation, term
+
+
+@launches
+def test_rollback_keeps_account_home_and_removes_scratch(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+    account = tmp_path / "account"
+    account.mkdir()
+    inner, _ = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id), "inner")
+    script = tmp_path / "claude"
+    script.write_text(
+        f'#!/bin/sh\necho x >> "$CLAUDE_CONFIG_DIR/counter"\nexec {inner} "$@"\n', encoding="utf-8",
+    )
+    script.chmod(0o755)
+    config = replace(_config("claude", script), account_home=str(account))
+
+    built = build_review_adapter(config)
+    outcome = ReviewerTrial(SPEC, built.adapter).submit(CASE, primary_harness="codex", spare_capacity=True).result(5)
+    assert outcome.status == "recorded"
+    assert build_review_adapter(replace(config, reviewed=False)).refused == ("unreviewed_config",)
+    assert (account / "counter").read_text(encoding="utf-8") == "x\nx\n"
+    assert not any(p.name.startswith("review-worker-") for p in (tmp_path / "tmp").iterdir())
+    rollback = _doc_section("Default-off and rollback invariants")
+    assert "nothing to clean up" not in rollback
+    assert "account_home" in rollback
 
 
 @launches
