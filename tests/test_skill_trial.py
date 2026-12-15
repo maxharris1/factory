@@ -1094,3 +1094,150 @@ def test_comment_pass_dispatches_in_preregistered_paired_order():
     rep = report(prereg, draws)
     assert rep["primary_outcome"]["effect"] == 0.0
     assert rep["choice"] == "investigate"
+
+
+def test_recorded_import_emits_reproducible_paired_report(tmp_path, capsys, no_calls):
+    trial = _tokens_trial("deletion-advice", _trial()["cases"][:2], repeats=2)
+    args = ["--trial", str(_write(tmp_path, trial)), "--checkout", str(ROOT), "--private", str(tmp_path / "pin")]
+    assert cli.main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    prereg = preview["prereg"]
+    rows = [
+        _captured_draw(
+            prereg, case_id, repeat, arm,
+            tokens=(1000 if arm == "control" else treated) + 100 * repeat,
+            cost_usd=0.25 if arm == "control" else 0.125,
+            seconds=3 if arm == "control" else 2,
+        )
+        for case_id, treated in (("case-a", 600), ("case-b", 800))
+        for repeat in (1, 2)
+        for arm in ("control", "omission")
+    ]
+    ruling = {"item_id": "blind-1", "case_id": "case-a", "repeat": 1, "text": "Remove unused branch"}
+    rows[0]["pending_rulings"] = [ruling]
+    rows[0]["outcomes"]["useful_deletions"] = None
+    evidence = tmp_path / "draws.jsonl"
+
+    def run(records):
+        evidence.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+        assert cli.main(["import", *args, "--evidence", str(evidence)]) == 0
+        return capsys.readouterr().out
+
+    first = run(rows)
+    assert first == run(reversed(rows))
+    result = json.loads(first)
+    assert result["prereg_sha256"] == preview["prereg_sha256"]
+    assert result["evidence"] == "captured" and result["promoted"] is False
+    assert result["independent_units"]["scored"] == 2 and len(result["draws"]) == 8
+    assert result["confidence"] == 0.95
+    primary = result["primary_outcome"]
+    assert primary["unit"] == "tokens" and primary["sample_size"]["pairs"] == 2
+    assert primary["effect"] == -300 and primary["standard_error"] == pytest.approx(100)
+    assert primary["ci"] == pytest.approx([-495.996398, -104.003602])
+    assert result["repeat_spread"]["case-a"]["omission"]["stdev"] == pytest.approx(70.710678)
+    assert result["usage"]["delta"] == {"tokens": -1200, "cost_usd": -0.5, "seconds": -4}
+    assert result["human_rulings_needed"] == [ruling]
+    assert result["choice"] == "investigate" and "human-rulings-needed" in result["reasons"]
+
+
+def test_import_refuses_changed_trial_before_reading_evidence(tmp_path, capsys):
+    trial = _trial()
+    args = ["--trial", str(_write(tmp_path, trial)), "--checkout", str(ROOT), "--private", str(tmp_path / "pin")]
+    assert cli.main(args) == 0
+    capsys.readouterr()
+    trial["experiment"]["primary_outcome"]["minimum_effect"] = 0.01
+    _write(tmp_path, trial)
+    with pytest.raises(SystemExit) as error:
+        cli.main(["import", *args, "--evidence", str(tmp_path / "absent")])
+    assert error.value.code == 2
+    assert "promotion_threshold.minimum_effect" in capsys.readouterr().err
+
+
+def _repeated_capture(prereg):
+    return [
+        _captured_draw(prereg, case, repeat, arm, tokens=1000 if arm == ecp.BASELINE else 200)
+        for case in prereg["cases"]
+        for repeat in range(1, prereg["repeats"] + 1)
+        for arm in HYPOTHESES["comment-pass"].arms
+    ]
+
+
+@pytest.mark.parametrize("missing", ["tokens", "seconds", "cost_usd"])
+def test_many_repeats_with_one_fully_measured_case_are_inconclusive(missing):
+    prereg = freeze(_tokens_trial("comment-pass", _trial()["cases"][:2], repeats=8), ROOT)
+    rows = _repeated_capture(prereg)
+    rows[-1][missing] = rows[-1]["outcomes"][missing] = None
+    result = report(prereg, import_draws(prereg, rows))
+    assert result["independent_units"]["scored"] == result["primary_outcome"]["sample_size"]["pairs"] == 1
+    assert result["status"] == "inconclusive" and "low-volume" in result["reasons"]
+    assert result["choice"] == "investigate" and result["primary_outcome"]["ci"] is None
+    assert result["usage"]["delta"][missing] is None and result["unknown_usage"][ecp.VARIANT][missing] == 1
+
+
+def test_underpowered_guardrail_failure_keeps_rule_without_claiming_a_decisive_estimate():
+    prereg = freeze(_tokens_trial("comment-pass", _trial()["cases"][:1]), ROOT)
+    rows = [
+        _captured_draw(prereg, "case-a", 1, ecp.BASELINE),
+        _captured_draw(prereg, "case-a", 1, ecp.VARIANT, tokens=100, outcomes={"correct": 0}),
+    ]
+    result = report(prereg, import_draws(prereg, rows))
+    assert result["choice"] == "retain-rule" and "guardrail-failed:correct" in result["reasons"]
+    assert result["status"] == "inconclusive" and "low-volume" in result["reasons"]
+
+
+@pytest.mark.parametrize("section, limit", [
+    ("limits", "max_budget_usd"), ("limits", "max_units"), ("limits", "max_duration_days"),
+    ("cost_ceiling", "max_budget_usd"), ("cost_ceiling", "max_draw_usd"), (None, "repeats"), (None, "stop_conditions"),
+])
+def test_missing_limit_blocks_dispatch_before_either_runner(section, limit):
+    cases = (_comment_case("misleading"),)
+    _, arms, _, adjudications, _ = tera._setup()
+    comment = _comment_prereg(cases)
+    advice = _advice_prereg(arms, adjudications)
+    for prereg in (comment, advice):
+        (prereg[section] if section else prereg).pop(limit)
+
+    def forbidden(*args):
+        pytest.fail("runner called without preregistered limits")
+
+    blocked = f"blocked: missing-limit:{limit}"
+    with pytest.raises(ValueError, match=blocked):
+        comment_pass_draws(comment, _comment_study(cases), forbidden)
+    with pytest.raises(ValueError, match=blocked):
+        deletion_advice_draws(advice, arms, adjudications, forbidden, salt="s")
+    with pytest.raises(ValueError, match=blocked):
+        import_draws(comment, [])
+
+
+def test_import_blocks_missing_budget_before_reading_pin_or_evidence(tmp_path, capsys):
+    trial = _trial()
+    del trial["experiment"]["limits"]["max_budget_usd"]
+    with pytest.raises(SystemExit) as error:
+        cli.main(["import", "--trial", str(_write(tmp_path, trial)), "--checkout", str(ROOT),
+                  "--private", str(tmp_path / "pin"), "--evidence", str(tmp_path / "absent")])
+    assert error.value.code == 2
+    assert "blocked: missing-limit:max_budget_usd" in capsys.readouterr().err
+
+
+def test_measured_repeats_cannot_make_two_cases_meet_a_three_case_minimum():
+    prereg = freeze(_tokens_trial("comment-pass", _trial()["cases"][:2], repeats=8, min_units=3), ROOT)
+    rows = _repeated_capture(prereg)
+    for row in rows:
+        del row["outcomes"]["tokens"]
+    result = report(prereg, import_draws(prereg, rows))
+    assert result["independent_units"]["scored"] == 2
+    assert result["primary_outcome"]["ci"] == [-800, -800]
+    assert result["status"] == "inconclusive" and "low-volume" in result["reasons"]
+    assert result["choice"] == "investigate"
+
+
+def test_unmatched_draws_do_not_generate_spurious_usage_deltas():
+    prereg = freeze(_tokens_trial("comment-pass", _trial()["cases"][:2]), ROOT)
+    rows = [
+        _captured_draw(prereg, "case-a", 1, ecp.BASELINE, tokens=1000),
+        _captured_draw(prereg, "case-b", 1, ecp.VARIANT, tokens=100),
+    ]
+    result = report(prereg, import_draws(prereg, rows))
+    assert result["usage"][ecp.BASELINE]["tokens"] == 1000
+    assert result["usage"][ecp.VARIANT]["tokens"] == 100
+    assert result["usage"]["delta"] == {"tokens": None, "cost_usd": None, "seconds": None}

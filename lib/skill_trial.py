@@ -149,29 +149,46 @@ def _scope(spec: ExperimentSpec, hypothesis: Hypothesis, harness: str) -> None:
         raise ValueError(f"experiment eligibility must name only the {hypothesis.role} role")
     if harnesses and harnesses != (harness,):
         raise ValueError("experiment eligibility must name only the pinned harness")
-    if spec.limits.max_budget_usd is None:
-        raise ValueError("experiment limits must set max_budget_usd")
+
+
+def _require_limits(experiment: Mapping[str, Any], repeats: object, max_draw: object) -> None:
+    limits = experiment.get("limits")
+    if not isinstance(limits, Mapping):
+        raise ValueError("blocked: missing-limit:limits")
+    for name, value in (
+        ("max_units", limits.get("max_units")), ("max_duration_days", limits.get("max_duration_days")),
+        ("repeats", repeats),
+    ):
+        if not is_strict_int(value) or value < 1:
+            raise ValueError(f"blocked: missing-limit:{name}")
+    budget = limits.get("max_budget_usd")
+    for name, value in (("max_budget_usd", budget), ("max_draw_usd", max_draw)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"blocked: missing-limit:{name}")
+    if max_draw > budget:
+        raise ValueError("max_draw_usd must be positive and within max_budget_usd")
+    stops = experiment.get("stop_conditions")
+    if not isinstance(stops, list) or not stops:
+        raise ValueError("blocked: missing-limit:stop_conditions")
 
 
 def freeze(raw: Mapping[str, object], checkout: Path) -> dict:
-    if not isinstance(raw, Mapping) or set(raw) != _KEYS:
+    if not isinstance(raw, Mapping):
+        raise ValueError("expected a trial mapping")
+    experiment = raw.get("experiment")
+    if not isinstance(experiment, Mapping):
+        raise ValueError("experiment must be a mapping")
+    repeats, max_draw = raw.get("repeats"), raw.get("max_draw_usd")
+    _require_limits(experiment, repeats, max_draw)
+    if set(raw) != _KEYS:
         raise ValueError(f"trial must hold exactly: {', '.join(sorted(_KEYS))}")
     hypothesis = HYPOTHESES.get(str(raw["hypothesis"]))
     if hypothesis is None:
         raise ValueError(f"hypothesis must be one of {', '.join(HYPOTHESES)}")
     environment = _environment(raw["environment"])
-    experiment = raw["experiment"]
-    if not isinstance(experiment, Mapping):
-        raise ValueError("experiment must be a mapping")
     spec = parse_experiment_spec(experiment)
     _scope(spec, hypothesis, environment["harness"])
-    repeats, max_draw = raw["repeats"], raw["max_draw_usd"]
-    if not is_strict_int(repeats) or repeats < 1:
-        raise ValueError("repeats must be an integer >= 1")
     budget = spec.limits.max_budget_usd
-    assert budget is not None
-    if isinstance(max_draw, bool) or not isinstance(max_draw, (int, float)) or not 0 < max_draw <= budget:
-        raise ValueError("max_draw_usd must be positive and within max_budget_usd")
     development = raw["development_ids"]
     if not isinstance(development, list) or not all(isinstance(item, str) for item in development):
         raise ValueError("development_ids must be a list of case ids")
@@ -323,15 +340,15 @@ class Draw:
         if not isinstance(self.outcomes, Mapping):
             raise ValueError("draw outcomes must be a mapping")
         cleaned = {str(k): _finite_number(v, f"outcome {k}") for k, v in self.outcomes.items()}
-        object.__setattr__(self, "outcomes", MappingProxyType(cleaned))
         object.__setattr__(self, "tokens", _finite_number(self.tokens, "tokens", nonneg=True, strict_int=True))
         object.__setattr__(self, "cost_usd", _finite_number(self.cost_usd, "cost_usd", nonneg=True))
         object.__setattr__(self, "seconds", _finite_number(self.seconds, "seconds", nonneg=True))
         for field in _USAGE_FIELDS:
-            if field in cleaned:
-                top, out_val = getattr(self, field), cleaned[field]
-                if (top is None) != (out_val is None) or (top is not None and float(out_val) != float(top)):
-                    raise ValueError(f"draw outcomes[{field!r}] must match draw {field}")
+            top = getattr(self, field)
+            if field in cleaned and cleaned[field] != top:
+                raise ValueError(f"draw outcomes[{field!r}] must match draw {field}")
+            cleaned[field] = top
+        object.__setattr__(self, "outcomes", MappingProxyType(cleaned))
         for field in ("input_sha256", "prompt_sha256"):
             val = getattr(self, field)
             if not isinstance(val, str) or not _SHA256.fullmatch(val):
@@ -453,11 +470,18 @@ def _validate_prereg(prereg: Mapping[str, Any], expected: str | None = None) -> 
         raise ValueError(f"unknown preregistered hypothesis {name!r}")
     if expected is not None and name != expected:
         raise ValueError(f"expected hypothesis {expected!r}, got {name!r}")
+    ceiling = prereg.get("cost_ceiling")
+    if not isinstance(ceiling, Mapping):
+        raise ValueError("blocked: missing-limit:max_draw_usd")
+    _require_limits(prereg, prereg.get("repeats"), ceiling.get("max_draw_usd"))
+    if ceiling.get("max_budget_usd") is None:
+        raise ValueError("blocked: missing-limit:max_budget_usd")
+    if ceiling["max_budget_usd"] != prereg["limits"]["max_budget_usd"]:
+        raise ValueError("blocked: cost ceiling does not match max_budget_usd")
     return hypothesis
 
 
-def _validate_draws(prereg: Mapping[str, Any], draws: Sequence[Draw]) -> Hypothesis:
-    hypothesis = _validate_prereg(prereg)
+def _validate_draws(prereg: Mapping[str, Any], hypothesis: Hypothesis, draws: Sequence[Draw]) -> None:
     cases, prompts, env, repeats = prereg["cases"], prereg["prompt_sha256"], prereg["environment"], prereg["repeats"]
     seen: set[tuple[str, int, str]] = set()
     for draw in draws:
@@ -479,7 +503,6 @@ def _validate_draws(prereg: Mapping[str, Any], draws: Sequence[Draw]) -> Hypothe
         if key in seen:
             raise ValueError(f"duplicate draw for {draw.case_id} repeat {draw.repeat} arm {draw.arm}")
         seen.add(key)
-    return hypothesis
 
 
 def _assignment_rows(
@@ -607,7 +630,7 @@ def comment_pass_draws(
                     tokens, cost_usd, seconds, trial["input_sha256"], prompts_by_arm[arm].sha256(),
                     env["harness"], env["model"], source, reason, env["effort"], audit_reasons,
                 ))
-    _validate_draws(prereg, draws)
+    _validate_draws(prereg, hypothesis, draws)
     return tuple(draws)
 
 
@@ -786,13 +809,14 @@ def deletion_advice_draws(
                 env["harness"], env["model"], source, reason, env["effort"], audit_reasons, tuple(pending),
             ))
 
-    _validate_draws(prereg, draws)
+    _validate_draws(prereg, hypothesis, draws)
     rulings_needed.sort(key=lambda item: (item["case_id"], item["repeat"], item["item_id"]))
     combined = eval_review_advice.BlindPacket(tuple(sorted(all_items, key=lambda i: i.item_id)), all_arm_by_item)
     return AdviceEvaluation(tuple(draws), combined, tuple(rulings_needed))
 
 
 def import_draws(prereg: Mapping[str, Any], source: Path | str | Sequence[Mapping[str, Any]]) -> tuple[Draw, ...]:
+    hypothesis = _validate_prereg(prereg)
     if isinstance(source, (Path, str)):
         text = source.read_text(encoding="utf-8") if isinstance(source, Path) else source
         raw_rows: Sequence[Mapping[str, Any]] = [json.loads(line) for line in text.splitlines() if line.strip()]
@@ -801,7 +825,7 @@ def import_draws(prereg: Mapping[str, Any], source: Path | str | Sequence[Mappin
     draws = tuple(Draw.from_dict(row) for row in raw_rows)
     if any(draw.source != "captured" for draw in draws):
         raise ValueError("import_draws accepts only captured evidence draws")
-    _validate_draws(prereg, draws)
+    _validate_draws(prereg, hypothesis, draws)
     return draws
 
 
@@ -891,7 +915,8 @@ def report(
     spec: ExperimentSpec | None = None,
     human_rulings_needed: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    hypothesis = _validate_draws(prereg, draws)
+    hypothesis = _validate_prereg(prereg)
+    _validate_draws(prereg, hypothesis, draws)
     baseline_arm, treatment_arm = hypothesis.arms
     sources = {draw.source for draw in draws}
     if len(sources) > 1:
@@ -947,6 +972,10 @@ def report(
             for r in range(1, repeats + 1)
         ]
         exclusion_reasons = [reason for reason in bad if reason]
+        for draw in (*b_list, *t_list):
+            missing = [field for field in _USAGE_FIELDS if getattr(draw, field) is None]
+            if missing:
+                exclusion_reasons.append(f"repeat-{draw.repeat}:{draw.arm}:unknown-usage:{','.join(missing)}")
         if exclusion_reasons:
             excluded_pairs.append({"case_id": case_id, "reason": "; ".join(exclusion_reasons)})
             defective_pairs.extend(
@@ -1002,12 +1031,22 @@ def report(
         elif verdict == "retain" and evidence == "simulated":
             reasons = list(dict.fromkeys([*reasons, "simulated-evidence-only"]))
 
+    primary = scored["primary_outcome"]
+    if primary["low_volume"]:
+        status = "inconclusive"
+        if "low-volume" not in reasons:
+            reasons.append("low-volume")
+
     by_arm = {arm: [d for d in ordered if d.arm == arm] for arm in (baseline_arm, treatment_arm)}
     usage = {arm: _arm_usage_summary(arm_draws) for arm, arm_draws in by_arm.items()}
-    usage["delta"] = {
-        f: None if usage[baseline_arm][f] is None or usage[treatment_arm][f] is None else usage[treatment_arm][f] - usage[baseline_arm][f]
-        for f in _USAGE_FIELDS
-    }
+    baseline_keys, treatment_keys = (
+        {(d.case_id, d.repeat) for d in by_arm[arm]} for arm in hypothesis.arms
+    )
+    usage["delta"] = {}
+    for field in _USAGE_FIELDS:
+        before, after = usage[baseline_arm][field], usage[treatment_arm][field]
+        paired = baseline_keys == treatment_keys and before is not None and after is not None
+        usage["delta"][field] = after - before if paired else None
     failures = [
         {
             "case_id": d.case_id, "repeat": d.repeat, "arm": d.arm,
@@ -1024,9 +1063,9 @@ def report(
         "promoted": False,
         "independent_units": {
             "required": scoring_spec.sample_rule.min_units_per_arm, "eligible_cases": eligible_cases,
-            "scored": len(eligible_pairs), "controls": control_cases, "excluded": len(excluded_pairs),
+            "scored": primary["sample_size"]["pairs"], "controls": control_cases, "excluded": len(excluded_pairs),
         },
-        "primary_outcome": scored["primary_outcome"], "confidence": scored["confidence"],
+        "primary_outcome": primary, "confidence": scored["confidence"],
         "guardrails": scored["guardrails"], "control_guardrails": control_guardrails,
         "human_rulings_needed": rulings, "usage": usage,
         "unknown_usage": {arm: usage[arm]["unknown"] for arm in (baseline_arm, treatment_arm)},
