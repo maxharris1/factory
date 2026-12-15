@@ -71,8 +71,7 @@ OPEN = ("launching", "running")
 REPLAY_FINISHED = -1
 GAPS = ("gap", "timed-out")
 FINAL_INTAKE = ("timeout-final-intake", "ended-final-intake")
-# Dispatch stores qa.timeout_minutes * 60 on the job, and factory.md bounds that setting to 5..120.
-# A stored value outside this set falls back to the current setting.
+# Dispatch stores qa.timeout_minutes * 60, which factory.md bounds to 5..120 minutes.
 _ASSIGNED_TIMEOUTS = range(5 * 60, 120 * 60 + 1, 60)
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
