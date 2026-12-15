@@ -264,7 +264,7 @@ _UI_VISUAL_STATE = re.compile(
 _UI_WIDGET = re.compile(
     r"\b(?:modals?|dialogs?|drawers?|toasts?|tooltips?|dropdowns?|popovers?|sidebars?|navbars?|breadcrumbs?|"
     r"scrubbers?|thumbnails?|carousels?|banners?|empty\s+states?|loading\s+spinners?|skeletons?|buttons?|"
-    r"checkbox(?:es)?)\b"
+    r"checkbox(?:es)?|badges?)\b"
     r"(?!\s+(?:fields?|keys?|columns?|values?|counts?|propert(?:y|ies)|attributes?|flags?|params?|parameters?|"
     r"settings?|ids?|entry|entries)\b)",
     re.IGNORECASE,
@@ -288,7 +288,8 @@ _UI_DISPLAY_VERB = re.compile(
 )
 _DATA_ASSERTION = re.compile(
     r"\b(?:logs?|records?|payloads?|responses?|json|output|stdout|stderr|events?|traces?)(?:\s+entr(?:y|ies))?\s+"
-    rf"{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:and|but|while|then)\b|$)",
+    rf"{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:(?:and|but|while|then)\b|"
+    rf"(?:the|a|an|each|every|its|their)\s+(?:[\w-]+\s+){{0,3}}?{_UI_DISPLAY_VERB.pattern})|$)",
     re.IGNORECASE,
 )
 _UI_LABEL_NOUN = (

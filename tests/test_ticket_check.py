@@ -2383,3 +2383,34 @@ def test_log_assertion_and_visible_history_entry_flag_only_the_visible_check() -
     text = _format_ticket_preview(res)
     assert '`ac-4`: UI-observable criterion ("shows a Retry button")' in text
     assert "`ac-2`" not in text
+
+
+@pytest.mark.parametrize(
+    ("line", "flagged"),
+    [
+        ("When the log shows a failed run, the history panel displays a Retry button.", "displays a Retry button"),
+        ("When the log shows a failed run, then the history panel displays a Retry button.", "displays a Retry button"),
+        ("When the log shows a failed run, the record shows the retry count.", None),
+        ("If the JSON shows the failure, the status panel shows an error badge.", "shows an error badge"),
+        ("If the JSON shows the failure, then the status panel shows an error badge.", "shows an error badge"),
+        ("If the JSON shows the failure, the output shows the error code.", None),
+    ],
+)
+def test_data_condition_masks_only_itself_not_the_visible_clause_after_it(line: str, flagged: str | None) -> None:
+    from lib.commands.config import _format_ticket_preview
+
+    draft = ISSUE_5405_DRAFT.replace(
+        "- ac-3: Signed out",
+        f"- ac-2: {line}\n- ac-3: qa(dashboard-ticket-run): Signed out",
+    )
+    res = _assert_parser_parity(draft, factory=_blocking_factory(), feature_ids=_MIXED_UI_FEATURES)
+
+    expected = ["ac-2"] if flagged else []
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["proof_assignments"]["uncovered"] == expected
+    assert [w["value"] for w in payload["warnings"] if w["code"] == "qa-gate-uncovered"] == expected
+    text = _format_ticket_preview(res)
+    if flagged:
+        assert f'`ac-2`: UI-observable criterion ("{flagged}")' in text
+    else:
+        assert "`ac-2`" not in text
