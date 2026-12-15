@@ -1,8 +1,8 @@
 """Rehearse a project's own verification path and record whether it tells a working build from a broken one.
 
 The path runs cold in a fresh workdir, once on the subject and once on a known-bad negative control.
-It is demonstrated only when the subject passes and the control is caught. A rehearsal is onboarding
-evidence, never a live delivery.
+It is demonstrated only when the subject passes and the control is caught by the check itself, not by a
+missing or hung tool. A rehearsal is onboarding evidence, never a live delivery.
 """
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ from lib.project_readiness import QaRun
 
 CAPABILITIES = ("browser", "cli", "database", "http")
 OUTPUT_LIMIT = 512
+ARG_LIMIT = OUTPUT_LIMIT
+COMMAND_LIMIT = 2 * OUTPUT_LIMIT
 STEP_TIMEOUT = 60
 
 DEMONSTRATED = "demonstrated"
@@ -31,6 +33,7 @@ CONTROL_OUTAGE = "control-outage"
 NOT_DISCRIMINATING = "not-discriminating"
 
 _SETUP_STEPS = frozenset({"reset", "launch"})
+_NOT_RUNNABLE = frozenset({None, 126, 127})
 
 
 @dataclass(frozen=True)
@@ -75,7 +78,7 @@ class VerificationPath:
 @dataclass(frozen=True)
 class StepRecord:
     name: str
-    argv: tuple[str, ...]
+    command: str
     exit_code: int | None
     stdout: str
     stdout_sha256: str
@@ -87,19 +90,16 @@ class RunRecord:
     workdir: str
     steps: tuple[StepRecord, ...]
     caught_at: str | None
+    outage: bool
 
     @property
     def passed(self) -> bool:
         return self.caught_at is None
 
     @property
-    def setup_outage(self) -> bool:
-        return self.caught_at in _SETUP_STEPS
-
-    @property
     def read_stdout(self) -> str | None:
         last = self.steps[-1]
-        return last.stdout.strip() if last.name == "read" else None
+        return last.stdout.rstrip("\n") if last.name == "read" else None
 
 
 @dataclass(frozen=True)
@@ -132,17 +132,18 @@ class Receipt:
 
 
 def rehearse(path: VerificationPath) -> Receipt:
+    overlay = {k: v for k, v in (path.negative_control or {}).items() if _inherited_env().get(k) != v}
     subject = _run(path, {})
     control = None
-    if subject.setup_outage:
+    if subject.outage:
         status = SETUP_OUTAGE
     elif not subject.passed:
         status = SUBJECT_FAILED
-    elif path.negative_control is None:
+    elif not overlay:
         status = NO_NEGATIVE_CONTROL
     else:
-        control = _run(path, path.negative_control)
-        if control.setup_outage:
+        control = _run(path, overlay)
+        if control.outage:
             status = CONTROL_OUTAGE
         elif control.passed:
             status = NOT_DISCRIMINATING
@@ -153,8 +154,8 @@ def rehearse(path: VerificationPath) -> Receipt:
         revision=path.revision,
         feature=path.feature,
         status=status,
-        check=tuple(shlex.join(argv) for _, argv in path.steps()),
-        negative_control=tuple(f"{key}={value}" for key, value in sorted((path.negative_control or {}).items())),
+        check=_check(path),
+        negative_control=tuple(_bounded(f"{key}={value}") for key, value in sorted(overlay.items())),
         subject=subject,
         control=control,
         gaps=tuple(c for c in CAPABILITIES if c not in path.exercises and c not in path.inapplicable),
@@ -173,7 +174,8 @@ def onboarding_step(receipt: Receipt) -> str:
         (
             f"Verification rehearsal for {receipt.project_id} at {receipt.revision}: "
             f"{receipt.feature} {receipt.status}.",
-            f"check (fresh workdir each run): {' && '.join(receipt.check)}; negative control: {control}",
+            f"check (run in a fresh empty dir; exit 0 passes): {' && '.join(receipt.check)}",
+            f"negative control (env that must make the check fail): {control}",
             f"gaps: {', '.join(receipt.gaps) or 'none'}; inapplicable: {', '.join(receipt.inapplicable) or 'none'}",
             f"owner: {receipt.upkeep_owner} keeps this path current as the project changes.",
             "Rehearsal only: it does not register a repository, enable a gate or count as a live delivery.",
@@ -181,27 +183,42 @@ def onboarding_step(receipt: Receipt) -> str:
     )
 
 
+def _inherited_env() -> dict[str, str]:
+    return {"PATH": os.environ.get("PATH", os.defpath), "LANG": "C.UTF-8"}
+
+
+def _bounded(text: str, limit: int = ARG_LIMIT) -> str:
+    if len(text) <= limit:
+        return text
+    return f"<{len(text)} chars sha256:{hashlib.sha256(text.encode()).hexdigest()[:16]}>"
+
+
+def _command(argv: tuple[str, ...]) -> str:
+    return _bounded(shlex.join(_bounded(arg) for arg in argv), COMMAND_LIMIT)
+
+
+def _check(path: VerificationPath) -> tuple[str, ...]:
+    commands = [_command(argv) for name, argv in path.steps() if name != "read"]
+    return (*commands, f'test "$({_command(path.read)})" = {shlex.quote(_bounded(path.expect))}')
+
+
 def _run(path: VerificationPath, overlay: Mapping[str, str]) -> RunRecord:
     workdir = tempfile.mkdtemp(prefix=f"rehearsal-{path.project_id}-")
-    env = {
-        "PATH": os.environ.get("PATH", os.defpath),
-        "HOME": workdir,
-        "TMPDIR": workdir,
-        "LANG": "C.UTF-8",
-        **overlay,
-    }
+    env = {**_inherited_env(), "HOME": workdir, "TMPDIR": workdir, **overlay}
     steps: list[StepRecord] = []
     caught_at = None
+    outage = False
     try:
         for name, argv in path.steps():
             record, stdout = _step(name, argv, workdir, env)
             steps.append(record)
-            if record.exit_code != 0 or (name == "read" and stdout.strip() != path.expect):
+            if record.exit_code != 0 or (name == "read" and stdout.rstrip("\n") != path.expect):
                 caught_at = name
+                outage = name in _SETUP_STEPS or record.exit_code in _NOT_RUNNABLE
                 break
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    return RunRecord(workdir, tuple(steps), caught_at)
+    return RunRecord(workdir, tuple(steps), caught_at, outage)
 
 
 def _step(name: str, argv: tuple[str, ...], workdir: str, env: Mapping[str, str]) -> tuple[StepRecord, str]:
@@ -213,5 +230,5 @@ def _step(name: str, argv: tuple[str, ...], workdir: str, env: Mapping[str, str]
     except (OSError, subprocess.TimeoutExpired) as error:
         exit_code, stdout, stderr = None, "", str(error)
     digest = hashlib.sha256(stdout.encode()).hexdigest()
-    record = StepRecord(name, argv, exit_code, stdout[:OUTPUT_LIMIT], digest, stderr[:OUTPUT_LIMIT])
+    record = StepRecord(name, _command(argv), exit_code, stdout[:OUTPUT_LIMIT], digest, stderr[:OUTPUT_LIMIT])
     return record, stdout

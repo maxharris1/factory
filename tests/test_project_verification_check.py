@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import sys
 import textwrap
+from dataclasses import asdict
 
 import pytest
 
@@ -239,3 +243,84 @@ def test_rehearsal_never_counts_as_a_live_delivery(notes):
     assert readiness.item("pilot").status == MISSING
     assert "manual rehearsal" in readiness.item("pilot").detail
     assert not readiness.promotion.bar_met
+
+
+def _write_ok_path(**change):
+    fields = dict(
+        project_id=project_id("write-ok"),
+        revision="fed4321",
+        feature="write",
+        upkeep_owner="carol",
+        launch=(PY, "-c", "pass"),
+        act=("/bin/sh", "-c", "echo ok > result"),
+        read=("cat", "result"),
+        expect="ok",
+        exercises=frozenset({"cli"}),
+        inapplicable=frozenset({"browser", "database", "http"}),
+        negative_control={"PATH": "/missing-tools"},
+    )
+    return VerificationPath(**{**fields, **change})
+
+
+SLOW_READ = (PY, "-c", "import os, time; os.environ.get('SLOW') and time.sleep(5); print('ok')")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"read": ("/bin/sh", "-c", "cat result")},
+        {"read": SLOW_READ, "negative_control": {"SLOW": "1"}},
+    ],
+    ids=["reader-missing", "reader-not-found-in-shell", "reader-times-out"],
+)
+def test_an_unavailable_checker_is_an_outage_at_any_step(monkeypatch, change):
+    monkeypatch.setattr("lib.project_verification_check.STEP_TIMEOUT", 1)
+    receipt = rehearse(_write_ok_path(**change))
+
+    assert receipt.status == CONTROL_OUTAGE
+    assert not demonstrated_for([receipt], "write-ok", "fed4321")
+
+
+def test_an_unavailable_subject_reader_is_a_setup_outage():
+    receipt = rehearse(_write_ok_path(read=("/nonexistent/reader",)))
+
+    assert receipt.status == SETUP_OUTAGE
+
+
+@pytest.mark.parametrize("control", [{}, {"LANG": "C.UTF-8"}], ids=["empty", "no-op"])
+def test_an_empty_or_no_op_negative_control_never_counts(tmp_path, control):
+    marker = tmp_path / "marker"
+    act = ("/bin/sh", "-c", f'if [ -e {marker} ]; then echo flaky > result; else echo ok > result; touch {marker}; fi')
+    receipt = rehearse(_write_ok_path(act=act, negative_control=control))
+
+    assert receipt.status == NO_NEGATIVE_CONTROL
+    assert receipt.control is None
+    assert not demonstrated_for([receipt], "write-ok", "fed4321")
+
+
+def test_a_large_payload_keeps_the_receipt_and_onboarding_compact(notes):
+    long_note = "x" * 65536
+    receipt = rehearse(VerificationPath(**{**notes.__dict__, "act": (*notes.act[:-1], long_note), "expect": long_note}))
+
+    assert receipt.status == DEMONSTRATED
+    assert len(json.dumps(asdict(receipt))) < 24 * 1024
+    assert len(onboarding_step(receipt)) < 2048
+    assert "65536 chars" in onboarding_step(receipt)
+
+
+def test_onboarding_check_compares_against_the_expected_output(shout, tmp_path):
+    receipt = rehearse(shout)
+    step = onboarding_step(receipt)
+    script = " && ".join(receipt.check)
+
+    assert "KNOWN INPUT" in step
+    assert script in step
+    results = {}
+    for name, overlay in (("subject", {}), ("control", {"SHOUT_BUG": "1"})):
+        workdir = tmp_path / name
+        workdir.mkdir()
+        env = {"PATH": os.environ["PATH"], **overlay}
+        results[name] = subprocess.run(["/bin/sh", "-c", script], cwd=workdir, env=env, capture_output=True).returncode
+    assert results["subject"] == 0
+    assert results["control"] != 0
