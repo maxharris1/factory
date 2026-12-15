@@ -102,7 +102,7 @@ def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool, session
                         "document.getElementById('link-text').textContent === 'LIVE' && "
                         "document.querySelectorAll('#run-thread .rv-say').length === 20 && "
                         "!!document.querySelector(" + ("'.re-next'" if ended else "'.rv-send'" if session["steer"]
-                                                     else "'.st-stop button'") + ")",
+                                                     else "'.jd-hero .st-stop button'") + ")",
                         "the run view with its thread")
         chrome.run("document.fonts.ready.then(() => true)")
         yield chrome
@@ -130,7 +130,7 @@ return {
   pin: one('.rv-pin'),
   opens: [...document.querySelectorAll('.re-open')].filter(n => n.getClientRects().length).map(box),
   next: (document.querySelector('.re-next') || {}).textContent || null, nextBox: one('.re-next'),
-  hero: one('.jd-hero'), heroStop: one('.st-stop button'),
+  hero: one('.jd-hero'), heroStop: one('.jd-hero .st-stop button'),
   side: one('.rv-side'), strip: one('.rv-strip'), crumb: one('.jd-crumb'),
   columns: getComputedStyle(document.querySelector('.rv')).gridTemplateColumns,
 };
