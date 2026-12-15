@@ -90,6 +90,7 @@ Select the relevant board or crop for each state. Prefer a versioned local image
 
 - **QA self-containment rule**. `qa:` binds all Features, `qa(id):` a subset. Start the bullet with the tag. A lane judges its journey by this pass test. Include fixture, action, expected result and evidence even when run alone. Never rely on "same as above". With blocking QA, explicitly cover UI-observable criteria. Check that the journey reaches the state. A missing fixture belongs in a prerequisite or the same slice.
 - **One claim per requirement**. When a ticket mixes visible and nonvisual work or may split, end each criterion with `(req: <id>, proof: <id>)`. A visible requirement's `qa(<journey>):` criterion and its supporting browser test share the `req` with distinct `proof` IDs. A nonvisual requirement keeps its own `req` on a review criterion. Each split part copies the tags it owns, and the planner refuses a split that drops one. A ticket that cannot split needs no tags. See the mixed example below.
+- **Compare mixed claims with the live state**. For a mixed ticket or split child, match each review-owned visible claim's state, action and observation to a preview `lane_pass_tests` entry. A clean warning list or shared `req` does not settle it: a rejected-message test does not show a queued author label, nor a short label long-name overflow. If none matches, add a reachable `qa(<journey>):` criterion with that `req`, keep the deterministic test under its own `proof`, and name any seeding prerequisite. Internal checks such as persistence stay review-owned. Splits keep original `req` IDs. Keep this comparison out of the ticket.
 - Other builder criteria should be observable outcomes backed by independent tests, measurements or inspection. Avoid imperatives that accidentally assign operator work.
 - Put `ops:` first for operator actions. An ops-only ticket fails intake with no-criteria. Untagged auto-ops triggers include leading Manually, By hand, Install/Restart/Reboot/Rotate the, "on the box", or Max / the operator followed by runs, installs, restarts, sets, rotates or deploys. Explicit qa: takes precedence over auto-ops.
 - SF-5 excludes other PRs' state, PR #N, pull request #N and /pull/N from criteria. Use dependency headers for order.
@@ -198,3 +199,27 @@ Show a pruned notice when a QA run's artifacts are pruned and refuse raw media f
 ## Out of scope
 - Retention policy changes.
 ```
+
+## Example: a mixed claim compared with its live state
+
+A first draft paired this queued-label claim with `qa(dashboard-qa-lane)` on a rejected message, and its preview was clean. Corrected:
+
+```markdown
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/js/run_steer.js, tests/test_dashboard_run_steer.py, lib/steer_control.py, tests/test_steer_control.py
+Features: dashboard-ticket-run
+
+## Goal
+An approver sees who sent a queued steer message, even with a long login.
+
+## Acceptance criteria
+- qa(dashboard-ticket-run): Sign in, open the live job and send `Check the cap.` Before delivering it, the queued `li.rv-steer` shows `qa-approver`. Save a screenshot. (req: queued-author, proof: live-queued)
+- review: `tests/test_dashboard_run_steer.py` renders a queued message from a 64-character login on one line ending in an ellipsis. (req: queued-author, proof: page-overflow)
+- review: The steer spool keeps the sender login after delivery or rejection. (req: kept-author, proof: unit-spool)
+```
+
+If the journey seeds only rejected messages, name this prerequisite under `## Assumed environment`, or depend on the ticket that adds it:
+
+- Seed a stable queued steer message in `deploy/qa-dashboard-lane.py` so `dashboard-ticket-run` can open it.

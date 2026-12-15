@@ -6,21 +6,24 @@ from pathlib import Path
 
 import yaml
 
+from lib import proof
 from lib.evidence.criteria import numbered
 from lib.evidence.scenarios import from_plan
 from lib.factory_md import parse_factory_context
 from lib.feeder import parse_intake
 from lib.feeder.template import _brief, parse_brief_design_refs
 from lib.feeder_gates import parse_gate_lines
-from lib.journeys import QaPlan, qa_plan
+from lib.followups import SplitPart, split_issue
+from lib.journeys import FeatureJourney, FeatureMap, Journey, QaPlan, qa_plan
 from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, SKILL_DIRS, install_skills, load_pin, verify_pin
 from lib.split_coverage import claims_from_child
+from lib.ticket_check import TicketPreview, preview_ticket
 from tests.test_feeder import BASE_SHA, issue
 
 SKILL_ROOT = ROOT / "skills" / "factory" / "feed-ticket"
 SKILL_MD = SKILL_ROOT / "SKILL.md"
-MAX_BYTES = 16500
+MAX_BYTES = 18000
 
 
 def _markdown_blocks(text: str) -> list[str]:
@@ -97,7 +100,7 @@ def test_feed_ticket_skill_documents_intake_contract() -> None:
 
 
 def test_examples_pass_intake_and_name_real_paths() -> None:
-    ui, _, bug, _ = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
+    ui, _, bug, _, _ = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
     for example in (ui, bug):
         intake = parse_intake(example, ())
         gates = parse_gate_lines(example, "owner/repo")
@@ -114,7 +117,7 @@ def test_examples_pass_intake_and_name_real_paths() -> None:
 
 
 def test_mixed_example_gives_every_criterion_one_claim_and_standalone_examples_none() -> None:
-    ui, mixed, bug, unavailable = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
+    ui, mixed, bug, unavailable, _ = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
     intake = parse_intake(mixed, ())
     assert not intake.defects and not intake.warnings and intake.plan_first is True
     assert all((ROOT / path).is_file() for path in parse_gate_lines(mixed, "owner/repo").touches)
@@ -269,3 +272,114 @@ def test_feeder_auto_ops_routing_contract() -> None:
     assert qa_intake.ops_criteria == ()
     assert len(qa_intake.qa_criteria) == 1
     assert qa_intake.defects == ()
+
+
+_QUEUED_LIVE = (
+    "qa(dashboard-ticket-run): Sign in, open the live job and send `Check the cap.` "
+    "Before delivering it, the queued `li.rv-steer` shows `qa-approver`."
+)
+_REJECTED_LIVE = (
+    "qa(dashboard-qa-lane): Sign in, open the live job, send `Second.` and reject it. "
+    "The `li.rv-steer` shows `rejected`."
+)
+_JOURNEY_FEATURES = ("dashboard-ticket-run", "dashboard-qa-lane")
+
+
+def _comparison_example() -> tuple[str, str]:
+    text = SKILL_MD.read_text(encoding="utf-8")
+    corrected = _markdown_blocks(text)[4]
+    [prerequisite] = re.findall(r"^- (Seed a stable queued .+)$", text, flags=re.MULTILINE)
+    return corrected, prerequisite
+
+
+def _preview(body: str) -> tuple[TicketPreview, dict[str, str], str]:
+    context, findings = parse_factory_context((ROOT / "factory.md").read_text(encoding="utf-8"))
+    assert context, findings
+    verify_dir = f"skills/factory/{context.config.qa.verify}"
+    feature_map = FeatureMap(
+        verify=context.config.qa.verify,
+        skill_dir=verify_dir,
+        journeys=tuple(FeatureJourney(j, f"{verify_dir}/features/{j}.md") for j in _JOURNEY_FEATURES),
+    )
+    preview = preview_ticket(body, repo="maxharris1/factory", factory=context.config, feature_map=feature_map)
+    intake = parse_intake(body, ())
+    plan = qa_plan(context.config.qa.verify, BASE_SHA, intake.journeys, ((c.id, c.text) for c in numbered(body)))
+    brief = _brief(
+        issue(7, body=body, template=False), context, number=501, branch="factory/issue-7",
+        base="main", risk="low", state="building", visible=False, template=intake, qa=plan,
+    )
+    live = {s.criterion: s.passes for s in from_plan(QaPlan.parse(brief)).scenarios}
+    return preview, live, brief
+
+
+def _live_for(body: str, req: str, live: dict[str, str]) -> list[str]:
+    claims = claims_from_child("draft", body)
+    return [re.sub(r"\s*\(req: [^)]*\)", "", live[c.label]) for c in claims if c.outcome_id == req and c.label in live]
+
+
+def test_comparison_example_reaches_the_queued_state_a_clean_first_draft_missed() -> None:
+    corrected, _ = _comparison_example()
+    assert all((ROOT / path).is_file() for path in parse_gate_lines(corrected, "owner/repo").touches)
+    first = corrected.replace("Features: dashboard-ticket-run", "Features: dashboard-qa-lane").replace(
+        _QUEUED_LIVE, _REJECTED_LIVE
+    )
+    assert first != corrected
+
+    for draft in (first, corrected):
+        preview, _, _ = _preview(draft)
+        assert preview.ok and not preview.warnings
+        assert [(c.id, c.owner, c.qa_gate_status) for c in preview.criteria] == [
+            ("ac-1", "qa", "covered"), ("ac-2", "review", "not-applicable"), ("ac-3", "review", "not-applicable"),
+        ]
+
+    _, first_live, _ = _preview(first)
+    [first_pass] = _live_for(first, "queued-author", first_live)
+    assert "queued" not in first_pass and "rejected" in first_pass
+
+    _, live, _ = _preview(corrected)
+    [corrected_pass] = _live_for(corrected, "queued-author", live)
+    assert "queued" in corrected_pass and "qa-approver" in corrected_pass
+
+    claims = {c.label: c for c in claims_from_child("corrected", corrected)}
+    assert (claims["ac-1"].outcome_id, claims["ac-1"].proof_ids) == ("queued-author", ("live-queued",))
+    assert (claims["ac-2"].outcome_id, claims["ac-2"].proof_ids) == ("queued-author", ("page-overflow",))
+    assert "64-character login" in next(line for line in corrected.splitlines() if "page-overflow" in line)
+
+    criteria = parse_intake(corrected, ()).criteria
+    parts = (SplitPart("Queued label", criteria[:2], 80, ()), SplitPart("Spool", criteria[2:], 40, ()))
+    children = [
+        split_issue("5990", "https://example.test/plan", "77", n, part, "low", (), (Journey("dashboard-ticket-run"),))[1]
+        for n, part in enumerate(parts, start=1)
+    ]
+    kept = sorted((c.outcome_id, c.proof_ids) for child in children for c in claims_from_child("child", child))
+    assert kept == sorted((c.outcome_id, c.proof_ids) for c in claims.values())
+
+
+def test_comparison_example_names_the_seed_before_a_rejection_only_journey() -> None:
+    corrected, prerequisite = _comparison_example()
+    assert "queued" in prerequisite and "`dashboard-ticket-run`" in prerequisite
+    [seeder] = re.findall(r"`([^`]+\.py)`", prerequisite)
+    assert (ROOT / seeder).is_file()
+
+    seeded = corrected.replace("## Acceptance criteria", f"## Assumed environment\n- {prerequisite}\n\n## Acceptance criteria")
+    preview, live, _ = _preview(seeded)
+    assert preview.ok and not preview.warnings
+    assert preview.assumed_environment == (prerequisite,)
+    assert [c.id for c in preview.covered_criteria] == ["ac-1"]
+    [live_pass] = _live_for(seeded, "queued-author", live)
+    assert "queued" in live_pass
+
+
+def test_comparison_example_keeps_the_persistence_check_review_owned_and_the_worksheet_out() -> None:
+    corrected, _ = _comparison_example()
+    preview, live, brief = _preview(corrected)
+    persistence = next(c for c in preview.criteria if "spool" in c.text)
+    assert (persistence.id, persistence.owner, persistence.qa_gate_status) == ("ac-3", "review", "not-applicable")
+    assert list(live) == ["ac-1"]
+    assert proof.to_detail(proof.required(brief, corrected)) == [
+        {"id": "ac-1", "kind": "qa", "journeys": ["dashboard-ticket-run"]},
+        {"id": "ac-2", "kind": "review", "journeys": []},
+        {"id": "ac-3", "kind": "review", "journeys": []},
+    ]
+    for worksheet in ("state, action and observation", "lane_pass_tests", "Compare mixed claims"):
+        assert worksheet not in corrected and worksheet not in brief
