@@ -440,6 +440,67 @@ def _preserved_base_commit(
     return _base_commit(None, ticket, head)
 
 
+def _exploration_request(
+    ticket: TrackedTicket,
+    qa: QaConfig,
+    run: Run,
+    live: LiveScenarios | None,
+    arm: str,
+) -> dict[str, object] | None:
+    policy = qa.exploration
+    if (
+        policy is None
+        or arm != "primary"
+        or live is None
+        or not run.scenario_ids
+        or ticket.brief_comment is None
+        or type(policy.minutes) is not int
+        or not 1 <= policy.minutes <= 2
+        or type(policy.actions) is not int
+        or not 1 <= policy.actions <= 3
+        or not policy.journeys
+        or not isinstance(qa.fixtures_load, str)
+        or not qa.fixtures_load.strip()
+    ):
+        return None
+    from lib.evidence.criteria import issue_criteria
+    from lib.journeys import QaPlan
+
+    plan = QaPlan.parse(ticket.brief_comment.body)
+    if plan is None or not plan.checks:
+        return None
+    criteria = issue_criteria(ticket.issue_body)
+    if criteria is not None and plan.edited((item.id, item.text) for item in criteria) is not None:
+        return None
+    allowed = frozenset(policy.journeys)
+    existing_journeys = {journey.id for journey in plan.journeys} - {
+        journey.id for journey in plan.journeys if journey.new
+    }
+    live_by_id = {scenario.id: scenario for scenario in live.scenarios}
+    live_new = frozenset(live.new)
+    eligible_ids = {
+        sid
+        for index, check in enumerate(plan.checks, start=1)
+        if (sid := f"qa-{index}") not in live_new
+        and (scenario := live_by_id.get(sid)) is not None
+        and scenario.criterion == check.ac
+        and check.journeys
+        and all(journey in allowed and journey in existing_journeys for journey in check.journeys)
+    }
+    eligible = list(dict.fromkeys(sid for sid in run.scenario_ids if sid in eligible_ids))
+    if not eligible:
+        return None
+    return {
+        "minutes": policy.minutes,
+        "actions": policy.actions,
+        "action": "read",
+        "consequences": [],
+        "fixtures": [],
+        "scenarios": eligible,
+        "reset": qa.fixtures_load,
+    }
+
+
 @runtime_checkable
 class QaPort(Protocol):
     def _app_may_post(self, comment: Comment, fields: Mapping[str, str]) -> bool: ...
@@ -599,7 +660,8 @@ class QaCoordinator:
                     (*key, head, patch_id),
                 )
         touched, lines = _under_paths(qa, diff)
-        live = self._live(self.port._fresh_issue(ticket))
+        ticket = self.port._fresh_issue(ticket)
+        live = self._live(ticket)
         live_ids = None if live is None else tuple(scenario.id for scenario in live.scenarios)
         decision = decide_scope(
             ScopeInput(
@@ -734,6 +796,8 @@ class QaCoordinator:
             from lib.role_context import knowledge_record
 
             payload["knowledge"] = knowledge_record(knowledge)
+        if (exploration := _exploration_request(ticket, qa, run, live, arm)) is not None:
+            payload["exploration"] = exploration
         job = self.queue.enqueue_in_transaction(
             connection,
             JobRequest(
@@ -1014,6 +1078,7 @@ class QaCoordinator:
         qa = ticket.factory.qa
         assert qa is not None
         key = (ticket.repo.lower(), ticket.ticket_id)
+        ticket = self.port._fresh_issue(ticket)
         generation = self.port._generation(ticket.repo, ticket.ticket_id)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")

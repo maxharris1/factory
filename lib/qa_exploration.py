@@ -43,6 +43,7 @@ class Config:
     action: Action
     consequences: frozenset[Consequence]
     fixtures: frozenset[str]
+    scenarios: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,23 @@ def _names(value: object) -> frozenset[str] | None:
     return frozenset(value)
 
 
+def _scenario_key(raw: str) -> str:
+    key = raw.strip()
+    while key.startswith("qa-"):
+        key = key.removeprefix("qa-")
+    if key.startswith("s-"):
+        key = key.removeprefix("s-")
+    return f"qa-{key}" if key else raw.strip()
+
+
+def _scenarios(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, list) or not value:
+        return None
+    if not all(isinstance(item, str) and bool(item.strip()) for item in value):
+        return None
+    return tuple(dict.fromkeys(_scenario_key(item) for item in value))
+
+
 def config(raw: object) -> Config | None:
     if not isinstance(raw, Mapping):
         return None
@@ -102,12 +120,30 @@ def config(raw: object) -> Config | None:
     action = raw.get("action", "read")
     consequences = _names(raw.get("consequences", []))
     fixtures = _names(raw.get("fixtures", []))
+    scenarios: tuple[str, ...] | None = None
+    if "scenarios" in raw:
+        scenarios = _scenarios(raw["scenarios"])
+        if scenarios is None:
+            return None
     if (
         minutes is None or actions is None or consequences is None or fixtures is None
         or action not in get_args(Action) or not consequences <= set(get_args(Consequence))
     ):
         return None
-    return Config(minutes, actions, action, consequences, fixtures)
+    return Config(minutes, actions, action, consequences, fixtures, scenarios)
+
+
+def _eligible_scenarios(
+    found: Config, scenarios: Sequence[LaneScenario]
+) -> tuple[LaneScenario, ...] | None:
+    if found.scenarios is None:
+        return tuple(scenarios)
+    if not found.scenarios:
+        return None
+    allowed = frozenset(found.scenarios)
+    if not any(_scenario_key(item.id) == found.scenarios[0] for item in scenarios):
+        return None
+    return tuple(item for item in scenarios if _scenario_key(item.id) in allowed)
 
 
 def offer(
@@ -131,10 +167,13 @@ def offer(
         return Unavailable("budget exceeds half the lane timeout")
     if found.minutes + HANDOVER_MARGIN_MINUTES >= qa.timeout_minutes:
         return Unavailable("budget leaves no time for the required checks and Hand-over")
+    eligible = _eligible_scenarios(found, scenarios)
+    if eligible is None:
+        return Unavailable("another head lane holds the exploration")
     budget = Budget(min(found.actions, MAX_PROBES))
     charters = tuple(
         item
-        for item in (_charter(found, scenario, manifest.lane, budget) for scenario in scenarios)
+        for item in (_charter(found, scenario, manifest.lane, budget) for scenario in eligible)
         if item.probes
     )
     if not charters:
@@ -148,10 +187,13 @@ def offered_probes(
     *,
     lane: str = "",
 ) -> frozenset[str]:
+    eligible = _eligible_scenarios(found, scenarios)
+    if not eligible:
+        return frozenset()
     budget = Budget(min(found.actions, MAX_PROBES))
     return frozenset(
         probe.id
-        for scenario in scenarios
+        for scenario in eligible
         for probe in _charter(found, scenario, lane, budget).probes
     )
 
