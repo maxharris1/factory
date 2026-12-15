@@ -186,7 +186,11 @@ def test_recorded_split_parent_groups_spilled_briefs(snapshot):
     with closing(sqlite3.connect(snapshot)) as db, db:
         db.execute("ALTER TABLE feeder_items ADD COLUMN split_parent TEXT")
         db.execute("ALTER TABLE feeder_items ADD COLUMN split_origin TEXT")
-        db.execute("UPDATE feeder_items SET split_parent = '101', split_origin = '101' WHERE ticket_id IN ('2', '3')")
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_origin_at REAL")
+        db.execute(
+            "UPDATE feeder_items SET split_parent = '101', split_origin = '101', split_origin_at = seen_at"
+            " WHERE ticket_id IN ('2', '3')"
+        )
         db.execute("UPDATE jobs SET detail = ? WHERE ticket_id IN ('2', '3')", (job_detail.split(_detail("Split from #101"))[0],))
     units = _units(snapshot)
     assert units == {"101": ["2", "3"], "4": ["4"]}
@@ -201,6 +205,37 @@ def test_recorded_split_parent_groups_spilled_briefs(snapshot):
         assert _units(edited) == units
     _edit(snapshot, ("UPDATE feeder_items SET issue_created_at = ? WHERE ticket_id = '3'", CUTOFF + 60))
     assert _units(snapshot) == {"101": ["2"], "3": ["3"], "4": ["4"]}
+
+
+def test_split_links_and_parent_exclusion_hold_after_cutoff(snapshot, tmp_path):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_parent TEXT")
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_origin TEXT")
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_origin_at REAL")
+        db.execute("UPDATE feeder_items SET split_parent = '101', split_origin = '101', split_origin_at = seen_at WHERE ticket_id = '3'")
+    units = _units(snapshot)
+    assert units == {"101": ["2", "3"], "4": ["4"]}
+    edits = {
+        "late-first-link": (
+            "UPDATE feeder_items SET split_parent = '101', split_origin = '101', split_origin_at = ?, seen_at = ?"
+            " WHERE ticket_id = '4'", CUTOFF + 60, CUTOFF + 60,
+        ),
+        "parent-polled-later": ("UPDATE feeder_items SET seen_at = ? WHERE ticket_id = '1'", CUTOFF + 60),
+    }
+    for name, statement in edits.items():
+        edited = tmp_path / f"{name}.db"
+        shutil.copy(snapshot, edited)
+        _edit(edited, statement)
+        assert _units(edited) == units, name
+
+
+def test_legacy_split_parent_counts_only_when_seen_by_cutoff(snapshot):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_parent TEXT")
+        db.execute("UPDATE feeder_items SET split_parent = '101' WHERE ticket_id = '3'")
+    assert _units(snapshot) == {"101": ["2", "3"], "4": ["4"]}
+    _edit(snapshot, ("UPDATE feeder_items SET split_parent = '101', seen_at = ? WHERE ticket_id = '4'", CUTOFF + 60))
+    assert _units(snapshot) == {"101": ["2", "3"], "4": ["4"]}
 
 
 def test_operational_jobs_do_not_start_prs(snapshot):

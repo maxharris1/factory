@@ -2519,9 +2519,9 @@ class Feeder:
                     INSERT INTO {FEEDER_TABLE} (
                         repo, issue, tracker, title, harness, state, urgent, bug, tier, own_tier,
                         risk, issue_created_at, first_seen_at, seen_at, touches, conflicts,
-                        depends_on, split_parent, split_origin, ticket_type,
+                        depends_on, split_parent, split_origin, split_origin_at, ticket_type,
                         base_branch, target_source
-                    ) VALUES (?, ?, ?, ?, ?, 'eligible', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 'eligible', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(repo, issue) DO UPDATE SET
                         title = excluded.title,
                         touches = excluded.touches,
@@ -2529,6 +2529,8 @@ class Feeder:
                         depends_on = excluded.depends_on,
                         split_parent = excluded.split_parent,
                         split_origin = COALESCE(split_origin, excluded.split_parent),
+                        split_origin_at = CASE WHEN split_origin IS NULL THEN excluded.split_origin_at
+                                               ELSE split_origin_at END,
                         ticket_type = excluded.ticket_type,
                         urgent = excluded.urgent,
                         bug = excluded.bug,
@@ -2567,6 +2569,7 @@ class Feeder:
                         ),
                         parent_key,
                         parent_key,
+                        None if parent is None else now,
                         candidate.template.ticket_type,
                         candidate.base,
                         candidate.target_source,

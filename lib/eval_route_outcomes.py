@@ -2412,6 +2412,7 @@ class _FeederLinkRow:
     pr_number: str | None
     seen_at: float | None
     split_parent: str | None
+    split_parent_at: float | None
 
 
 def _snapshot_feeder_links(
@@ -2428,14 +2429,16 @@ def _snapshot_feeder_links(
     created_col = "epoch(issue_created_at)" if "issue_created_at" in cols else "NULL"
     pr_col = "pr_number" if "pr_number" in cols else "NULL"
     seen_col = "epoch(seen_at)" if "seen_at" in cols else "NULL"
-    parent_col = "split_parent" if "split_parent" in cols else "NULL"
-    if "split_origin" in cols:
-        parent_col = f"COALESCE(split_origin, {parent_col})"
+    if "split_origin_at" in cols:
+        parent_col, parent_at_col = "split_origin", "epoch(split_origin_at)"
+    else:
+        parent_col = "split_parent" if "split_parent" in cols else "NULL"
+        parent_at_col = seen_col
     selected = set(selected_projects)
     found: list[_FeederLinkRow] = []
-    for repo, issue, ticket, title, bug, created, pr, seen, parent in connection.execute(
+    for repo, issue, ticket, title, bug, created, pr, seen, parent, parent_at in connection.execute(
         f"SELECT lower(repo), issue, {ticket_col}, {title_col}, {bug_col}, {created_col}, {pr_col}, {seen_col}, "
-        f"{parent_col} FROM feeder_items"
+        f"{parent_col}, {parent_at_col} FROM feeder_items"
     ):
         repo_str = str(repo)
         if repo_str not in selected or issue is None:
@@ -2451,6 +2454,7 @@ def _snapshot_feeder_links(
                 pr_number=None if pr is None else str(pr),
                 seen_at=seen,
                 split_parent=None if parent is None else str(parent),
+                split_parent_at=parent_at,
             )
         )
     return found
@@ -2759,8 +2763,18 @@ def from_snapshot(
     for item in feeder_links:
         if item.ticket_id is None or item.split_parent in (None, item.ticket_id):
             continue
-        if cutoff_bound is None or item.issue_created_at is None or item.issue_created_at <= cutoff_bound:
+        if cutoff_bound is None or (
+            item.split_parent_at is not None
+            and item.split_parent_at <= cutoff_bound
+            and (item.issue_created_at is None or item.issue_created_at <= cutoff_bound)
+        ):
             parent_by_ticket.setdefault((item.repo, item.ticket_id), item.split_parent)
+    split_parent_issues = {(repo, parent) for (repo, _), parent in parent_by_ticket.items()}
+    split_parent_tickets = {
+        (item.repo, item.ticket_id)
+        for item in feeder_links
+        if item.ticket_id is not None and (item.repo, item.issue) in split_parent_issues
+    }
 
     followup_records: list[dict[str, Any]] = []
     active_filing_links: list[tuple[str, str, str]] = []
@@ -2920,12 +2934,12 @@ def from_snapshot(
         )
         for tid in candidate_non_shipped:
             key = (project, tid)
+            if key in split_parent_tickets:
+                continue
             f_item = feeder_tickets.get(key)
             f_item_pre_cutoff = f_item is not None and (
                 cutoff_bound is None or (f_item.seen_at is not None and f_item.seen_at <= cutoff_bound)
             )
-            if f_item_pre_cutoff and f_item is not None and f_item.state == "split-parent":
-                continue
             move_rows = moves_at_cutoff.get(key, [])
             jids = [
                 jid
