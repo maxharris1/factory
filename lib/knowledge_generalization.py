@@ -49,13 +49,14 @@ PUBLISHER_ACTOR = "knowledge-generalization"
 
 LessonKind = Literal["engineering_technique", "product_preference"]
 
-_BLOCKED_KEY_PREFIXES = (
-    "product.", "preference.", "preferences.", "ux.", "copy.", "branding.",
-    "pricing.", "persona.", "vision.", "onboarding.",
-)
+_BLOCKED_KEY_SEGMENTS = frozenset({
+    "product", "preference", "preferences", "ux", "copy", "branding",
+    "pricing", "persona", "vision", "onboarding",
+})
 _PREFERENCE_AUTHORITIES = frozenset({ClaimAuthority.INFERRED_PREFERENCE, ClaimAuthority.APPROVED_INTENT})
 _CLAIM_KEY = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,199}$")
 _KEY_SEPARATORS = "._:/-"
+_SEGMENT_BOUNDARY = re.compile(r"[.:/]")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _PROTECTED_REASON = re.compile(r"^(?:approved-intent|approved-doc|global-scope|protected-key:[a-z_.]+)$")
 
@@ -281,7 +282,9 @@ class _Forbidden:
     shas: tuple[str, ...]
 
 
-def _forbidden(record: ProjectRecord, claim: KnowledgeClaim, privacy: OriginPrivacyContext) -> _Forbidden:
+def _forbidden(
+    record: ProjectRecord, claim: KnowledgeClaim, privacy: OriginPrivacyContext, reviewers: Iterable[str]
+) -> _Forbidden:
     origin: list[str] = [record.project_id]
     for binding in record.repos:
         origin += [binding.repo, binding.normalized_repo, binding.owner, binding.name, binding.repo_key]
@@ -289,7 +292,7 @@ def _forbidden(record: ProjectRecord, claim: KnowledgeClaim, privacy: OriginPriv
         for previous in binding.previous_repos:
             owner, _, name = previous.partition("/")
             origin += [previous, owner, name]
-    user: list[str] = [claim.source.actor, *privacy.user_identifiers]
+    user: list[str] = [claim.source.actor, *reviewers, *privacy.user_identifiers]
     manifest = privacy.manifest
     if manifest is not None:
         origin += [manifest.project_id, manifest.name or "", manifest.product_source.location]
@@ -446,9 +449,22 @@ def _utc_now(now: datetime | None) -> datetime:
     return now.astimezone(timezone.utc)
 
 
+def _bare_key(key: str) -> str:
+    key = key.lower()
+    while key.startswith(GENERAL_KEY_PREFIX):
+        key = key.removeprefix(GENERAL_KEY_PREFIX)
+    return key
+
+
 def _blocked_key(key: str) -> bool:
-    bare = key.removeprefix(GENERAL_KEY_PREFIX)
-    return any(k.startswith(prefix) for k in (key, bare) for prefix in _BLOCKED_KEY_PREFIXES)
+    """A preference word anywhere in the key blocks it, so no project, repo or general prefix hides it."""
+    return any(segment in _BLOCKED_KEY_SEGMENTS for segment in _SEGMENT_BOUNDARY.split(key.lower()))
+
+
+def _trusted_reviewer(trusted: TrustedSettings, login: str) -> bool:
+    """The factory approver boundary: a human login, compared case-insensitively; an app's [bot] login never approves."""
+    folded = login.casefold()
+    return not folded.endswith("[bot]") and folded in {reviewer.casefold() for reviewer in trusted.reviewers}
 
 
 def _check_eligible(
@@ -519,9 +535,9 @@ def _check_stored(
 
 
 def _sanitize_key(raw: str, forbidden: _Forbidden, applied: set[str]) -> str:
-    key = _scrub(raw.lower().removeprefix(GENERAL_KEY_PREFIX), forbidden, applied, placeholder=False)
+    key = _scrub(_bare_key(raw), forbidden, applied, placeholder=False)
     key = re.sub(rf"([{re.escape(_KEY_SEPARATORS)}])[{re.escape(_KEY_SEPARATORS)}]+", r"\1", key)
-    key = key.strip(_KEY_SEPARATORS)
+    key = _bare_key(key.strip(_KEY_SEPARATORS)).strip(_KEY_SEPARATORS)
     lesson_key = f"{GENERAL_KEY_PREFIX}{key}"
     if not key or _CLAIM_KEY.fullmatch(lesson_key) is None or _blocked_key(lesson_key):
         raise SanitizationError("lesson key is empty or invalid after sanitization")
@@ -536,8 +552,11 @@ def _sanitize_statement(raw: str, forbidden: _Forbidden, applied: set[str]) -> s
 
 
 def _protected_reasons(lesson_key: str, claim: KnowledgeClaim) -> tuple[str, ...]:
+    """Assess the key from every segment boundary, so a protected namespace under any prefix still needs review."""
     reasons: set[str] = set(assess_policy_protection(claim))
-    for key in (lesson_key, lesson_key.removeprefix(GENERAL_KEY_PREFIX)):
+    bare = _bare_key(lesson_key)
+    keys = (lesson_key, bare, *(bare[m.end():] for m in _SEGMENT_BOUNDARY.finditer(bare)))
+    for key in keys:
         reasons.update(assess_policy_protection(replace(claim, scope=ClaimScope.for_global(), claim_key=key)))
     return tuple(sorted(reasons))
 
@@ -563,7 +582,7 @@ def propose_generalization(
         if _has_secret(raw) or _has_secret(_decode_or_none(raw) or ""):
             raise SanitizationError(f"{name} holds a secret")
 
-    forbidden = _forbidden(record, claim, candidate.privacy)
+    forbidden = _forbidden(record, claim, candidate.privacy, trusted.reviewers)
     applied: set[str] = set()
     lesson_key = _sanitize_key(raw_key, forbidden, applied)
     statement = _sanitize_statement(raw_statement, forbidden, applied)
@@ -698,18 +717,23 @@ def _lesson_claim(proposal: GeneralizationProposal, approval: GeneralizationAppr
     )
 
 
-def _check_unpublished(store: KnowledgeStore, lesson: KnowledgeClaim, audit: KnowledgeClaim) -> None:
+def _check_unpublished(
+    store: KnowledgeStore, lesson: KnowledgeClaim, audit: KnowledgeClaim, eval_at: datetime
+) -> None:
+    """A global lesson resolves in every scope, so any other unrevoked, unexpired claim on its key, in any
+    scope or lifecycle state, would withhold it or be withheld by it; only revoked or expired rows step aside."""
     wanted = {claim.claim_id: claim_fingerprint(claim) for claim in (lesson, audit)}
+    keys = {lesson.claim_key, audit.claim_key}
     for stored in store.all_claims():
         if stored.claim_id in wanted:
             if claim_fingerprint(stored) != wanted[stored.claim_id]:
                 raise EligibilityError(f"{stored.claim_id} already holds a different, revoked or edited claim")
         elif (
-            stored.scope.kind == "global"
-            and stored.claim_key == lesson.claim_key
-            and stored.state is ClaimState.ACTIVE
+            stored.claim_key in keys
+            and stored.state is not ClaimState.REVOKED
+            and not stored.is_expired(eval_at)
         ):
-            raise EligibilityError(f"another active global claim already holds {lesson.claim_key}")
+            raise EligibilityError(f"another live claim already holds {stored.claim_key}")
 
 
 def publish_general_lesson(
@@ -730,7 +754,7 @@ def publish_general_lesson(
     if not isinstance(store, KnowledgeStore):
         raise EligibilityError("publishing requires a KnowledgeStore")
     eval_at = _utc_now(now)
-    if not isinstance(trusted, TrustedSettings) or approval.reviewer not in trusted.reviewers:
+    if not isinstance(trusted, TrustedSettings) or not _trusted_reviewer(trusted, approval.reviewer):
         raise EligibilityError("approval reviewer is not trusted")
     if not candidate.source_claim.source.recorded_at <= approval.approved_at <= eval_at:
         raise EligibilityError("approval must fall between the source recording and now")
@@ -743,7 +767,7 @@ def publish_general_lesson(
 
     lesson = _lesson_claim(proposal, approval)
     audit = _audit_claim(draft, approval, lesson.claim_id)
-    _check_unpublished(store, lesson, audit)
+    _check_unpublished(store, lesson, audit, eval_at)
     store.record(audit)
     store.record(lesson)
     return PublishedLesson(lesson=lesson, audit_claim=audit, human_review_flags=proposal.protected_reasons)

@@ -35,6 +35,7 @@ from lib.knowledge_generalization import (
 )
 from lib.knowledge_retrieval import RetrievalRequest, rebuild_index, retrieve
 from lib.knowledge_store import KnowledgeStore, claim_fingerprint
+from lib.orch_yml import OrchConfig
 from lib.project_identity import ProjectIdentityRegistry, project_id
 from lib.project_manifest import (
     MANIFEST_VERSION,
@@ -588,3 +589,112 @@ def test_publication_refuses_conflicting_rows(world: World, conflict):
         for repo in (ORIGIN_REPO, OTHER_REPO):
             for lookup, seen in _visible(world, repo).items():
                 assert planned.lesson.claim_id not in seen, (repo, lookup)
+
+
+def _orch_trusted(world: World) -> TrustedSettings:
+    config = OrchConfig(
+        poll_seconds=60,
+        projects=(),
+        trusted_logins={"MaxHarris1": frozenset({"grok-bot"}), "claude-bot[bot]": frozenset({"claude-bot"})},
+    )
+    return TrustedSettings.from_orch_config(config, registry=world.trusted.registry)
+
+
+def test_approver_boundary_folds_case_and_refuses_bot_logins(world: World):
+    world.trusted = _orch_trusted(world)
+    draft = _propose(world, privacy=OriginPrivacyContext())
+    before = _snapshot(world.store)
+    with pytest.raises(EligibilityError):
+        _publish(world, _approval(world, draft, reviewer="claude-bot[bot]"), privacy=OriginPrivacyContext())
+    assert _snapshot(world.store) == before
+    published = _publish(world, _approval(world, draft, reviewer="maxharris1"), privacy=OriginPrivacyContext())
+    assert published.audit_claim.source.actor == "maxharris1"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda w: dict(
+            source_claim=_recorded(w, claim_key="acme-billing.billing-api.product.checkout.copy"),
+            proposed_key="general.checkout.pattern",
+        ),
+        lambda w: dict(proposed_key="general.general.product.checkout"),
+        lambda w: dict(proposed_key="retry:product:checkout"),
+        lambda w: dict(proposed_key="general.retry.Preferences.tone"),
+    ],
+)
+def test_preference_keys_never_publish_under_any_prefix(world: World, change):
+    overrides = change(world)
+    with pytest.raises(PreferenceNotGeneralizableError):
+        _propose(world, **overrides)
+    before = _snapshot(world.store)
+    with pytest.raises(PreferenceNotGeneralizableError):
+        _publish(world, _approval(world, _propose(world)), **overrides)
+    assert _snapshot(world.store) == before
+
+
+@pytest.mark.parametrize("key", ["general.general.policy.gate", "general.retry.policy.gate", "retry/policy.gate"])
+def test_protected_key_needs_acknowledgement_under_any_prefix(world: World, key: str):
+    draft = _propose(world, proposed_key=key)
+    assert "protected-key:policy." in draft.proposal.protected_reasons
+    assert not draft.proposal.lesson_key.startswith("general.general.")
+    with pytest.raises(EligibilityError):
+        _publish(world, _approval(world, draft, acknowledged_protections=("global-scope",)), proposed_key=key)
+
+
+def test_trusted_reviewer_logins_never_reach_the_global_lesson(world: World):
+    world.trusted = replace(world.trusted, reviewers=frozenset({REVIEWER, "sec-reviewer"}))
+    overrides = dict(
+        privacy=OriginPrivacyContext(),
+        proposed_statement=f"sec-reviewer verified {LESSON_WORDS} for flaky calls.",
+    )
+    draft = _propose(world, **overrides)
+    published = _publish(world, _approval(world, draft, reviewer="sec-reviewer"), **overrides)
+    assert "sec-reviewer" not in repr(published.lesson).lower()
+    assert LESSON_WORDS in published.lesson.statement
+    rebuild_index(world.index, store=world.store, built_at=NOW)
+    seen = " ".join(_visible(world, OTHER_REPO)["retrieve"].values()).lower()
+    assert "sec-reviewer" not in seen and REVIEWER not in seen
+
+
+def _general_row(world: World, **overrides) -> KnowledgeClaim:
+    fields = dict(
+        claim_id="general-prior",
+        scope=ClaimScope.for_global(),
+        claim_key="general.retry.backoff",
+        statement="Retry upstream calls with fixed delays.",
+    )
+    fields.update(overrides)
+    claim = replace(world.source, **fields)
+    world.store.record(claim)
+    return claim
+
+
+def test_expired_global_claim_does_not_block_a_replacement(world: World):
+    _general_row(world, expires_at=NOW - timedelta(hours=1))
+    published = _publish(world, _approval(world, _propose(world)))
+    active = world.store.read(ClaimResolutionQuery(requester_repo=OTHER_REPO), registry=world.trusted.registry, now=NOW)
+    assert published.lesson.claim_id in {claim.claim_id for claim in active.active}
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        lambda w: _general_row(
+            w, state=ClaimState.CONFLICTING, authority=ClaimAuthority.APPROVED_INTENT,
+            source=replace(w.source.source, kind="approved_doc"),
+        ),
+        lambda w: _general_row(w, state=ClaimState.CONFLICTING),
+        lambda w: _general_row(w, state=ClaimState.SUPERSEDED, superseded_by="general-gone"),
+        lambda w: _recorded(w, claim_key="general.retry.backoff"),
+    ],
+)
+def test_publication_refuses_any_live_claim_on_the_lesson_key(world: World, seed):
+    seeded = seed(world)
+    candidate = dict(source_claim=seeded) if seeded.scope.kind != "global" else {}
+    draft = _propose(world, **candidate)
+    assert draft.proposal.lesson_key == "general.retry.backoff"
+    before = _snapshot(world.store)
+    with pytest.raises(EligibilityError):
+        _publish(world, _approval(world, draft), **candidate)
+    assert _snapshot(world.store) == before
