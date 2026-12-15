@@ -36,6 +36,7 @@ TREE_HARNESS = VIEW_HARNESS.replace(
     "eval(script);",
     """const pane = ids['mc-tt'];
 const errors = [];
+let drawn = [];
 console.error = (...args) => errors.push(args.map(String).join(' '));
 pane.setAttribute('data-pane', 'tree');
 ids['mc-tk-body'].appendChild(pane);
@@ -43,6 +44,8 @@ eval(script);""",
 ).replace(
     "steps.push({view:",
     "steps.push({sameTree: pane === ids['mc-tt'] && pane.parentNode === ids['mc-tk-body'], "
+    "kept: pane.children.length > 0 && pane.children.every((c, i) => c === drawn[i]), "
+    "drawn: (drawn = pane.children.slice()).length, "
     "errors: errors.slice(), tree: pane.html(), view:",
 )
 
@@ -156,3 +159,46 @@ def test_tree_empty_without_tree_block(tmp_path: Path, seeded: dict, tree_state:
     for view in restored:
         _assert_tree_empty(view)
         assert view["saves"] == []
+
+
+TREE_IDS = ["mc-tk-views", "mc-tk-body", "mc-tt", "mc-tk-projects", "mc-tk-search", "mc-tk-states"]
+
+
+@needs_node
+def test_changed_tree_poll_redraws_bands_in_place(tmp_path: Path, seeded: dict) -> None:
+    snapshot = dict(seeded, tree=_pack())
+    same = dict(snapshot, generated_at_epoch=snapshot["generated_at_epoch"] + 5)
+    changed_tree = _pack()
+    changed_tree["chains"][1]["name"] = "Read the clock twice"
+    del changed_tree["chains"][2]
+    changed = dict(same, tree=changed_tree, generated_at_epoch=same["generated_at_epoch"] + 5)
+    actions = [
+        ["press", ["data-tk-view", "tree"]], ["view", None],
+        ["poll", same], ["view", None],
+        ["poll", changed], ["view", None],
+    ]
+    out = run_harness(tmp_path, TREE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "tickets",
+                      TREE_IDS, actions)
+    first, unchanged, redrawn = _views(out)
+    assert all(v["errors"] == [] and v["sameTree"] and v["view"] == "tree" for v in (first, unchanged, redrawn))
+    assert unchanged["kept"] and unchanged["tree"] == first["tree"]
+    assert not redrawn["kept"]
+    assert re.findall(r'data-chain="([^"]+)"', redrawn["tree"]) == [
+        c["id"] for c in changed_tree["chains"]
+    ]
+    assert "Read the clock twice" in redrawn["tree"] and "Record the poll time" not in redrawn["tree"]
+
+
+@needs_node
+def test_day_columns_draw_dividers(tmp_path: Path, seeded: dict) -> None:
+    snapshot = dict(seeded, tree=_pack())
+    script = render_static_assets(snapshot)["app.js"]
+    assert script.count("{back: 0, compact: false") == 1
+    script = script.replace("{back: 0, compact: false", "{back: 'all', compact: false")
+    out = run_harness(tmp_path, TREE_HARNESS, script, snapshot, "tickets", TREE_IDS,
+                      [["press", ["data-tk-view", "tree"]], ["view", None]])
+    (view,) = _views(out)
+    assert view["errors"] == []
+    cols = re.findall(r'data-col="([^"]+)"', view["tree"])
+    assert cols[:3] == ["day-2", "day-1", "day-0"] and cols[3] == "now"
+    assert view["tree"].count('class="mc-tt-divider"') == 3

@@ -242,6 +242,7 @@ class PollMixin:
         self._ci_job_log_failures = set()
         self._ci_step_failures = set()
         self._base_checks = {}
+        self._base_checks_errors = {}
         self.holds.clear_moved_heads()
         self._read_started = None
         self._merged_repos = set()

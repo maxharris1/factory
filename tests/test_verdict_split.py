@@ -67,6 +67,8 @@ RULE_MODULE = {
     "_record_blocked_review": "blocked",
     "_record_approval": "record",
     "_approval_covers": "coverage",
+    "_patch_changed": "coverage",
+    "_read_patches": "coverage",
     "_registered_review_head": "coverage",
     "_approval_carries": "carry",
     "_approval_held": "carry",

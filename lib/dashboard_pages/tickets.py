@@ -18,7 +18,7 @@ from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/tickets.css") + read_asset("css/tickets_tree.css")
-SCRIPT = read_asset("js/tickets_tree_layout.js") + read_asset("js/tickets.js")
+SCRIPT = read_asset("js/tickets_tree_layout.js") + read_asset("js/tickets_tree.js") + read_asset("js/tickets.js")
 
 STRIP_HEIGHT = 6
 TABLE_CAP = 14

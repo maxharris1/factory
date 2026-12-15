@@ -18,6 +18,7 @@ from lib.dispatch.constants import (
     APPROVE_REJECTION_NOTES,
     GROK_WAKE_REASONS,
     GROK_WAKE_SKIP,
+    MAIN_FIX_PROOF_UNAVAILABLE,
     ORCHESTRATOR,
     ORCHESTRATOR_COMMAND_KINDS,
     REBASE_REJECTION_NOTES,
@@ -387,7 +388,14 @@ class DetailMixin:
         if once_key is None:
             if reason in ("unparsed", "ship-failed", "rejected", "stale", "go-not-from-approver"):
                 once_key = source_comment_id
-            elif reason in ("blocked", "capped", "done", "awaiting-ok", "ci-rerun-refused"):
+            elif reason in (
+                "blocked",
+                "capped",
+                "done",
+                "awaiting-ok",
+                "ci-rerun-refused",
+                MAIN_FIX_PROOF_UNAVAILABLE,
+            ):
                 once_key = head or "-"
             else:
                 once_key = "-"

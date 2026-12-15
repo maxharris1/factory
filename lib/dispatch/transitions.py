@@ -15,6 +15,7 @@ from lib.dispatch.ci_recovery import (
     active_ci_incidents,
     ci_incident_ends_in_state,
     resolve_ci_incidents,
+    retire_main_fix_proof_unavailable,
 )
 from lib.dispatch.constants import (
     CI_BASE_RED,
@@ -181,6 +182,9 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     ),
     # lib/dispatch/linear_states.py:367
     (("post-merge",), ("abandoned",), ("linear-canceled",)),
+    # lib/dispatch/merge_queue.py _leave_queue_uncovered
+    (("merge-queue", "waiting-external"), ("capped",), ("uncovered-head",)),
+    (("waiting-external",), ("review",), ("uncovered-head",)),
     # lib/dispatch/verdict/t3.py:297,394 and lib/dispatch/verdict/repeat.py:497
     (("merge-queue", "waiting-external", "ship"), ("capped",), ("t3",)),
     (("ship",), ("fixing",), ("t3",)),
@@ -348,6 +352,7 @@ def write_workflow_state(
             "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?, ?)",
             (*key, CI_SILENT_REASON, CI_INFRA_BLOCKED_REASON, CI_STALE_REASON),
         )
+        retire_main_fix_proof_unavailable(connection, key, at, reason=f"ticket-{state}")
     if state in TERMINAL_STATES or state in OK_COVERED_STATES:
         connection.execute(
             "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
