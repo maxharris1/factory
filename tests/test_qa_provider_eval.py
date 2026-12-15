@@ -3,6 +3,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1197,3 +1198,256 @@ def test_candidate_from_rows_spilled_base_commit_vs_unrelated_spilled_keys():
     assert ok_report.comparable_pairs == 1
     assert ok_report.matched_accuracy_by_runner[CLAUDE].scored == 1
     assert ok_report.matched_accuracy_by_runner[CURSOR].scored == 1
+
+
+def _assessment(name, *, pr=101, runner=CLAUDE, result="PASS", actual="PASS", passes="Banner shows Saved",
+                scope="targeted", environment="mac", attempt=1, created=20, cost=1):
+    from lib.eval_qa_attribution import ClassifiedRun
+    from lib.qa_attribution import Attribution
+    from lib.qa_audit import RunIdentity
+    from lib.qa_provider_eval import ScenarioTruth
+
+    case = _case(passes=passes)
+    identity = RunIdentity("org/app", "run-" + name, "a" * 40, "b" * 40, "a" * 40)
+    detail = {
+        "runner": runner, "pr_number": pr, "scope": scope, "base_commit": identity.base_commit,
+        "scenarios": [case.id], "live": [case.canonical_payload()], "new": [], "regression": [],
+        "assignment": {"selected": {"runner": runner, "environment": environment}, "policy_version": "v1"},
+    }
+    assignment = job(name, created, repo=identity.repo, head=identity.head, ticket_id=str(pr),
+                     detail=detail, attempt=attempt)
+    report = run(name, scope=scope, runner=runner, attempt=attempt, head=identity.head, result=result)
+    physical = lane(name, name, runner=runner, agent_id="private")
+    prediction = "verified" if result == "PASS" else Attribution("product-defect", "builder", "private trace")
+    evidence = ClassifiedRun(identity, runner, result, {case.id: prediction}, "clean")
+    truth = ScenarioTruth(identity, case.id, case.fingerprint(), actual, "operator", 99, in_assigned_scope=True)
+    usage = dict(job_id=name, cost_usd=cost, tokens_unknown=0, cost_estimated=0, finished_at=98, updated_at=98)
+    return dict(jobs=[assignment], qa_runs=[report], qa_lanes=[physical], job_telemetry=[usage],
+                evidence=[evidence], truth=[truth])
+
+
+def _score(tmp_path, *samples, effect=0.1):
+    from lib.qa_provider_eval import provider_report
+
+    rows = {key: [row for sample in samples for row in sample[key]] for key in samples[0]}
+    truth, evidence = rows.pop("truth"), rows.pop("evidence")
+    return provider_report(fixture=fixture(tmp_path, **rows), until=datetime.fromisoformat(UNTIL),
+                           limit=100, evidence=evidence, truth=truth, min_useful_effect=effect)
+
+
+@pytest.mark.parametrize("pr,original,failure", [
+    (5925, "Retained mobile archive opens", "Pruned mobile archive is unavailable"),
+    (5912, "Targeted journey succeeds", "Fallback journey succeeds"),
+])
+def test_scope_control_same_review_failure_only_counts_inside_assigned_pass_test(tmp_path, pr, original, failure):
+    omitted = _assessment("review", pr=pr, passes=original)
+    included = _assessment("review", pr=pr, passes=failure, actual="FAIL")
+    omitted["truth"].append(replace(included["truth"][0], in_assigned_scope=False))
+    before = _score(tmp_path, omitted).providers[CLAUDE]
+    assert before.outcomes == {"true_pass": 1, "coverage_gap": 1}
+    assert before.accuracy.rate == 1
+    after = _score(tmp_path, included).providers[CLAUDE]
+    assert after.outcomes == {"miss": 1}
+    assert after.accuracy.rate == 0
+    included["truth"].clear()
+    assert _score(tmp_path, included).providers[CLAUDE].outcomes == {"unscored": 1}
+
+
+def test_metrics_first_assignment_return_proof_time_lost_retries_and_measured_cost(tmp_path):
+    from lib.qa_audit import AskedScenario, audit
+
+    first = _assessment("first", created=7, cost=2)
+    defect = _assessment("defect", result="FAIL", actual="FAIL", created=67, cost=3)
+    alarm = _assessment("alarm", result="FAIL", cost=7)
+    alarm["job_telemetry"][0]["tokens_unknown"] = 1
+    dirty = _assessment("dirty", cost=5)
+    gaps = audit([], [AskedScenario("qa-1", "after", "output")], start_commit="a", current_head="a")
+    dirty["evidence"][0] = replace(dirty["evidence"][0], audit=gaps)
+    timeout = _assessment("timeout", cost=4, pr=102)
+    timeout["qa_runs"][0]["result"] = "BLOCKED"
+    timeout["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time")
+    timeout["qa_lanes"].append(lane("timeout", "second", attempt=2, state="gap", reason="handover-ended",
+                                    started_at=91, finished_at=97, agent_id="private"))
+    retry = _assessment("retry", attempt=2, cost=6, pr=102, created=60)
+    report = _score(tmp_path, first, defect, alarm, dirty, timeout, retry)
+    score = report.providers[CLAUDE]
+    assert (score.first_return.successes, score.first_return.total) == (4, 5)
+    assert (score.evidence_valid.successes, score.evidence_valid.total) == (3, 4)
+    assert score.outcomes == {"true_pass": 1, "true_fail": 1, "false_alarm": 1, "unproven": 1}
+    assert score.accuracy.rate == 2 / 4
+    assert score.no_result_minutes == 9 / 60
+    assert score.missing_handover_minutes == 6 / 60
+    assert (score.assignment_retries, score.lane_retries) == (1, 1)
+    assert score.timed_verdicts == 3
+    assert score.p50_seconds == 77
+    assert score.p90_seconds == pytest.approx(87.4)
+    assert (score.measured_jobs, score.measured_cost_usd, score.measured_correct_jobs) == (5, 20, 2)
+    assert score.cost_per_correct_usd == 10
+    assert report.excluded == {"retry": 1, "blocked": 1, "unproven": 1, "unmeasured-cost": 1}
+    assert "private" not in repr(report)
+
+
+def test_metrics_unknown_conflicting_late_and_self_rulings_cannot_supply_truth(tmp_path):
+    for change in (dict(judged_by=" CLAUDE-CLOUD "), dict(judged_by=" "), dict(judged_at=101),
+                   dict(result="REVISE"), dict(in_assigned_scope=None), dict(case_hash=None)):
+        sample = _assessment("unknown")
+        sample["truth"] = [replace(sample["truth"][0], **change)]
+        score = _score(tmp_path, sample).providers[CLAUDE]
+        assert score.accuracy.rate is None and score.outcomes == {"unscored": 1}
+        assert score.cost_per_correct_usd is None
+    conflict = _assessment("conflict")
+    conflict["truth"].append(replace(conflict["truth"][0], result="FAIL"))
+    assert _score(tmp_path, conflict).excluded == {"unscored": 1}
+
+
+def test_metrics_frozen_dispositions_and_missing_proof(tmp_path):
+    late = _assessment("late")
+    late["qa_runs"][0]["finished_at"] = 101
+    cancelled = _assessment("cancelled")
+    cancelled["qa_runs"][0].update(state="cancelled", result=None)
+    absent = _assessment("absent")
+    absent["evidence"].clear()
+    absent["job_telemetry"][0]["updated_at"] = 101
+    never = _assessment("never")
+    never["qa_lanes"].clear()
+    never["qa_runs"].clear()
+    report = _score(tmp_path, late, cancelled, absent, never)
+    score = report.providers[CLAUDE]
+    assert (score.first_return.successes, score.first_return.total) == (1, 1)
+    assert score.evidence_valid.rate == 0 and score.p50_seconds is score.p90_seconds is None
+    assert score.measured_jobs == 0 and score.outcomes == {"unproven": 1}
+    assert report.excluded == {"open": 1, "cancelled": 1, "never-launched": 1, "unproven": 1, "unmeasured-cost": 1}
+
+
+def test_stratification_by_immutable_journey_scope_environment_and_model(tmp_path):
+    baseline = _assessment("base")
+    model = _assessment("model")
+    model["jobs"][0]["detail"]["assignment"]["selected"]["model"] = "private-model"
+    report = _score(tmp_path, baseline, model, _assessment("other", passes="Fallback succeeds"),
+                    _assessment("smoke", scope="smoke"), _assessment("linux", environment="linux"))
+    assert len(report.strata) == 5
+    assert {s.scope for s in report.strata} == {"smoke", "targeted"}
+    assert len({s.journey for s in report.strata}) == 2
+    assert len({s.environment_version for s in report.strata}) == 3
+    assert all(s.providers[CLAUDE].accuracy.total == 1 for s in report.strata)
+    assert "private-model" not in repr(report)
+
+
+def test_cluster_kish_taylor_and_wilson_floor(tmp_path):
+    samples = [_assessment(str(i), pr=101 if i < 3 else 102, actual="FAIL" if i < 3 else "PASS") for i in range(4)]
+    score = _score(tmp_path, *samples).providers[CLAUDE]
+    accuracy = score.accuracy
+    assert (accuracy.rate, accuracy.n_clusters, accuracy.effective_clusters) == (0.25, 2, 1.6)
+    assert accuracy.standard_error == pytest.approx(0.375)
+    assert accuracy.low == 0 and accuracy.high == pytest.approx(0.985)
+    assert score.first_return.low == pytest.approx(1.6 / (1.6 + 1.96**2))
+    single = _score(tmp_path, *samples[:3]).providers[CLAUDE].accuracy
+    assert single.standard_error is None and single.low == 0 and single.high > 0.79
+
+
+def test_mde_checks_effect_against_uncertainty_without_selecting_a_provider(tmp_path):
+    samples = [_assessment(f"{provider}-{i}", pr=i, runner=provider, actual=actual)
+               for provider, actual in ((CLAUDE, "PASS"), (CURSOR, "FAIL")) for i in range(20)]
+    small = _score(tmp_path, samples[0], samples[-1]).effects[0]
+    assert small.metric == "accuracy" and small.delta == 1 and not small.clears_minimum
+    report = _score(tmp_path, *samples, effect=0.5)
+    accuracy, reliability, validity = report.effects
+    assert (accuracy.left, accuracy.right, accuracy.delta) == (CLAUDE, CURSOR, 1)
+    assert accuracy.low > report.min_useful_effect and accuracy.clears_minimum
+    assert not reliability.clears_minimum and not validity.clears_minimum
+    assert not _score(tmp_path, *samples, effect=0.95).effects[0].clears_minimum
+    with pytest.raises(ValueError):
+        _score(tmp_path, *samples, effect=float("nan"))
+
+
+def test_metrics_split_journeys_without_duplicating_job_cost_or_inheriting_run_verdict(tmp_path):
+    sample = _assessment("mixed", result="FAIL", actual="FAIL", cost=5)
+    other = _case("qa-2", passes="Fallback succeeds")
+    detail = sample["jobs"][0]["detail"]
+    detail["scenarios"].append(other.id)
+    detail["live"].append(other.canonical_payload())
+    sample["evidence"][0].scenarios[other.id] = "verified"
+    sample["truth"].append(replace(sample["truth"][0], scenario_id=other.id, case_hash=other.fingerprint()))
+    report = _score(tmp_path, sample)
+    score = report.providers[CLAUDE]
+    assert (score.first_return.total, score.measured_jobs, score.cost_per_correct_usd) == (1, 1, None)
+    assert score.outcomes == {"true_fail": 1, "miss": 1}
+    assert len({s.journey for s in report.strata}) == 2
+    assert sorted(s.providers[CLAUDE].accuracy.rate for s in report.strata) == [0, 1]
+
+
+def test_metrics_require_consistent_run_and_revision_for_independent_truth(tmp_path):
+    for key, value in (("head", "c" * 40), ("run_id", "another-run")):
+        sample = _assessment("wrong")
+        sample["jobs"][0]["detail"][key] = value
+        report = _score(tmp_path, sample)
+        assert report.providers[CLAUDE].first_return.total == 1
+        assert report.providers[CLAUDE].accuracy.total == 0
+        assert report.excluded == {"insufficient-identity": 1}
+
+
+def test_metrics_keep_assigned_cohort_and_reject_fallback_self_grading(tmp_path):
+    sample = _assessment("fallback")
+    sample["jobs"][0]["detail"]["assignment"]["selected"]["runner"] = CURSOR
+    sample["truth"][0] = replace(sample["truth"][0], judged_by=CLAUDE)
+    sample["job_telemetry"][0]["cost_estimated"] = 1
+    report = _score(tmp_path, sample)
+    assert set(report.providers) == {CURSOR}
+    assert report.providers[CURSOR].evidence_valid.rate == 1
+    assert report.providers[CURSOR].measured_jobs == 0
+    assert report.providers[CURSOR].outcomes == {"unscored": 1}
+
+
+def test_metrics_sqlite_and_fixture_use_same_frozen_measurements(tmp_path):
+    from lib.qa_provider_eval import provider_report
+    from tests.dashboard_test_support import add_telemetry
+
+    sample = _assessment("job", cost=2.5)
+    expected = _score(tmp_path, sample)
+    path = tmp_path / "frozen.db"
+    make_db(path)
+    sample["jobs"][0].update(dedupe_key="qa", recipient="qa", source_comment_id="private",
+                             timeout_seconds=900, generation=1, last_activity_at=98)
+    sample["qa_runs"][0].update(repo="org/app", ticket_id="101", arm="primary")
+    sample["qa_lanes"][0].update(run_id="run-job", lane_no=1, scenarios='["qa-1"]',
+                                 commit_sha="a" * 40, base_commit="b" * 40)
+    with closing(sqlite3.connect(path)) as db:
+        for table in ("jobs", "qa_runs", "qa_lanes"):
+            row = sample[table][0]
+            values = [json.dumps(v) if isinstance(v, dict) else v for v in row.values()]
+            db.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})", values)
+        db.commit()
+    add_telemetry(path, **sample["job_telemetry"][0])
+    before = path.read_bytes()
+    report = provider_report(db=path, until=datetime.fromisoformat(UNTIL), limit=100, min_useful_effect=0.1,
+                             evidence=sample["evidence"], truth=sample["truth"])
+    assert report == expected and report.providers[CLAUDE].cost_per_correct_usd == 2.5
+    assert path.read_bytes() == before
+
+
+def test_metrics_render_deterministic_aggregate_without_source_content(tmp_path):
+    from lib.qa_provider_eval import render
+
+    first = _assessment("private-run", passes="Visit https://private.example", environment="private-host")
+    second = _assessment("other", runner=CURSOR, result="FAIL")
+    text = render(_score(tmp_path, first, second))
+    assert text == render(_score(tmp_path, second, first)) == redact(text)
+    assert "private" not in text and "https" not in text and "operator" not in text
+    rendered = json.loads(text)
+    assert rendered["providers"][CLAUDE]["accuracy"]["successes"] == 1
+    assert (rendered["until"], rendered["limit"]) == (UNTIL, 100)
+
+
+def test_metrics_unreported_launch_counts_but_ambiguous_attempt_and_launch_stay_separate(tmp_path):
+    timeout = _assessment("no-result")
+    timeout["qa_runs"].clear()
+    timeout["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=80)
+    unknown = _assessment("unknown")
+    unknown["qa_lanes"][0].pop("agent_id")
+    retry = _assessment("retry", attempt=2)
+    retry["qa_runs"][0]["attempt"] = 1
+    report = _score(tmp_path, timeout, unknown, retry)
+    score = report.providers[CLAUDE]
+    assert (score.first_return.successes, score.first_return.total) == (0, 1)
+    assert score.no_result_minutes == 9 / 60 and score.accuracy.rate is None
+    assert report.excluded == {"unreported": 1, "unknown-launch": 1, "conflicting-attempt": 1}
