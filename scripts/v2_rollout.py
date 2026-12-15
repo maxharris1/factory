@@ -121,16 +121,23 @@ def _fallback_due(created: datetime, last_scan: datetime | None) -> bool:
 def _fallback_scan(pushes: list[datetime], created: datetime, unread_before: datetime | None) -> tuple[bool, bool]:
     """Whether a push at created scans after pushes, and whether unread runs before unread_before cannot change that.
 
-    A push the unread runs leave open follows the pushes already decided in this replay.
+    In a truncated burst the first visible push may never have scanned. Prefer
+    anchoring the ambiguous replay in the first full slot if it can start and
+    finish its cooldown inside that slot. Keep all possible states for deciding
+    whether reading another page can still change the answer.
     """
     states: set[datetime | None] = {None} if unread_before is None else set()
+    anchor = None
+    if unread_before is not None:
+        first_full = _slot(unread_before) + 1
+        anchor = next((p for p in pushes if _slot(p) == first_full and _slot(p + BURST_COOLDOWN) == first_full), None)
     last_scan = None
     for push in [*pushes, created]:
         due = {_fallback_due(push, state) for state in states}
         if unread_before is not None:
             due |= {True, _fallback_due(push, unread_before)}
         settled = len(due) == 1
-        scan = due.pop() if settled else _fallback_due(push, last_scan)
+        scan = due.pop() if settled else push == anchor or _fallback_due(push, last_scan)
         if scan:
             last_scan = push
         states = {push if _fallback_due(push, state) else state for state in states}

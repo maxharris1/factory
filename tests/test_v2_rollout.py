@@ -260,7 +260,7 @@ def test_four_hour_read_stop_keeps_cooldown_from_older_scan(monkeypatch, capsys)
 
 
 @pytest.mark.parametrize("tail", [False, True])
-@pytest.mark.parametrize("burst", [44, 45, 46])
+@pytest.mark.parametrize("burst", [44, 45, 46, 47, 48])
 @pytest.mark.parametrize("first", [(1, 46), (2, 19)])
 def test_read_cap_keeps_one_eligible_scan_per_slot(monkeypatch, capsys, burst, tail, first):
     def at(hour, minute):
@@ -280,7 +280,13 @@ def test_read_cap_keeps_one_eligible_scan_per_slot(monkeypatch, capsys, burst, t
         history += [audit_run(2 + i, "push", at(0, 44) - timedelta(minutes=i), conclusion="cancelled") for i in range(95)]
 
     scans = _replay_decide(monkeypatch, capsys, history, stamps)
-    if first == (1, 46):
+    if burst >= 47:
+        # The 08:48 read has dropped the 02:20 push too. Replaying the
+        # truncated burst must not credit a scan that 08:47 skipped.
+        assert scans[-1] in (at(8, 47), at(8, 48))
+        if first == (2, 19):
+            assert scans[-2:] == [at(8, 3), at(8, 48)]
+    elif first == (1, 46):
         # At 501 runs the 08:48 run reads the same 500 rows as the 02:19 variant, so it may repeat the slot.
         last = [at(8, 47), at(8, 48)] if burst == 46 else [at(8, 47)]
         assert scans == [at(hour, 46) for hour in range(1, 8)] + last
