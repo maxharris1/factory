@@ -290,9 +290,12 @@ def _blockers(
     if not {"ci_job_history", "ticket_transitions"} <= _tables(connection):
         return defaultdict(lambda: [(None, Interval(-math.inf, stop, "unknown"))])
     blockers: dict[str, list[tuple[str | None, Interval]]] = defaultdict(list)
+    # The CI board refreshes seen_at on every poll, even for completed jobs.
     for work, head, start, end in _rows(connection, """
             SELECT ticket_id, head, coalesce(epoch(queued_at), epoch(started_at)), epoch(completed_at)
-            FROM ci_job_history WHERE lower(repo) = ? AND epoch(seen_at) < ?""", project, stop):
+            FROM ci_job_history WHERE lower(repo) = ?
+              AND coalesce(epoch(queued_at), epoch(started_at), epoch(completed_at), epoch(seen_at)) < ?""",
+            project, stop):
         finish = stop if end is None else min(end, stop)
         if start is None or finish < start:
             span = Interval(-math.inf, finish, "unknown")

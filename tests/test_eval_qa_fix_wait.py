@@ -330,6 +330,28 @@ def test_partition_unions_runs_and_blockers_and_clips_missing_placement(snap):
     assert _partition(snap) == dict(overlap=320, qa_only=90, other_blocker=80, no_capacity=70, unknown=80)
 
 
+@pytest.mark.parametrize(("queued", "started", "completed", "blocked", "unknown"), [
+    (None, T0 + 100, T0 + 150, 50, 0),
+    (T0 + 100, T0 + 120, T0 + 250, 100, 0),
+    (None, T0 + 100, T0 + 300, 100, 0),
+    (T0 + 100, None, None, 100, 0),
+    (T0 + 250, None, None, 0, 0),
+    (None, None, T0 + 150, 0, 150),
+    (None, None, None, 0, 0),
+])
+def test_partition_ci_after_later_poll(snap, queued, started, completed, blocked, unknown):
+    snap.verdict("r", handled=0)
+    snap.qa("qa", finish=200)
+    snap.fix("fix", "r", created=200)
+    snap._write("INSERT INTO ci_job_history (repo, ticket_id, job_id, head, queued_at, started_at, completed_at, seen_at)"
+                " VALUES (?, '7', 'ci', ?, ?, ?, ?, ?)", PROJECT, H1, queued, started, completed, T0 + 300)
+
+    until = datetime.fromtimestamp(T0 + 250, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    result = eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, until, slots={"claude": 1})
+    expected = dict(overlap=200, qa_only=200 - blocked - unknown, other_blocker=blocked, no_capacity=0, unknown=unknown)
+    assert result["reviews"][0]["partition"] == result["partition"] == expected
+
+
 def test_partition_comment_only_cannot_establish_idle_time(snap):
     snap.verdict("r", handled=300)
     snap.verdict("later", at=450, verdict="APPROVE", handled=500)
