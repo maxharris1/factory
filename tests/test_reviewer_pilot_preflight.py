@@ -630,6 +630,8 @@ def test_no_call_export_accepts_normalized_execution_and_scope_aliases(
     ("executed-route-false-alias", "fallback"),
     ("executed-route-true-alias", "fallback"),
     ("executed-alias-false-contradiction", "fallback"),
+    ("executed-route-null-alias", "fallback"),
+    ("executed-route-object-alias", "fallback"),
     ("non-execution-pin-conflict", "unverified-execution"),
     ("invalid-row-timestamp", "missing-revision"),
 ])
@@ -666,6 +668,9 @@ def test_no_call_export_publishes_shortfalls_for_conflicting_first_rows(
             outcomes["rows"][-1].pop(key, None)
     elif scenario in ("executed-route-false-alias", "executed-route-true-alias"):
         row.update(executed_route="true" in scenario, executed=CODEX)
+    elif scenario in ("executed-route-null-alias", "executed-route-object-alias"):
+        canonical = None if "null" in scenario else {"harness": "codex", "model": "gpt-5"}
+        row.update(executed_route=canonical, executed=CODEX)
     elif scenario in (
         "executed-alias-unknown-contradiction", "executed-alias-blank-contradiction",
         "executed-alias-false-contradiction",

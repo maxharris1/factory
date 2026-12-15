@@ -554,11 +554,15 @@ def _route_label(spec: object) -> str | None:
 
 
 def _execution_labels(row: Mapping[str, Any]) -> set[str | None]:
-    return {
-        _route_label(row[key])
-        for key in ("executed_route", "executed")
-        if row.get(key) is not None and not (key == "executed" and isinstance(row[key], bool))
-    }
+    alias = row.get("executed")
+    if alias is None or isinstance(alias, bool):
+        canonical = row.get("executed_route")
+        return {_route_label(canonical)} if canonical is not None else set()
+    labels = {_route_label(alias)}
+    if "executed_route" in row:
+        canonical = row["executed_route"]
+        labels.add(_norm_text(canonical) if isinstance(canonical, str) else None)
+    return labels
 
 
 def _routes_match(assigned: str | None, executed: str | None) -> bool:
