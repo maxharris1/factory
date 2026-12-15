@@ -137,7 +137,7 @@ tickets while a matching check is red on the base branch (issue #1025).
 
 qa is optional (issue #759): what the project's QA lane runs. The block
 needs enabled, a boolean. Enabled, it also needs runners (one or two of
-claude-cloud, cursor-cloud and local-docker, the first primary, each with a
+claude-cloud, cursor-cloud and local-docker, each with a
 claude_cloud, cursor_cloud or local_docker block holding an environment and
 an optional model), a profile, lane.boot and lane.base_url. The other keys
 are optional. enabled: false still checks the values it holds. check-config
@@ -149,8 +149,8 @@ enabled. Unknown keys inside qa.exploration always count as exploration
 problems, and with strict=False exploration problems warn and disable only
 qa.exploration without turning qa off.
 
-qa.allocation is an optional, inactive cloud-runner distribution (issue
-#5917): revision (an integer of at least 1) and weights, one {runner,
+qa.allocation selects the primary cloud runner per ticket (issue #5995).
+It takes a revision (an integer of at least 1) and weights, one {runner,
 weight} entry for each runner qa.runners names, each weight an integer from
 0 to 100 with a positive total. Weights are stored in QA_RUNNERS order,
 whatever order the YAML uses. It cannot be combined with shootout or with

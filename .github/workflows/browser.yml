@@ -40,5 +40,6 @@ jobs:
           tests/test_dashboard_lanes.py
           tests/test_dashboard_ticket_detail.py
           tests/test_dashboard_qa_lane_phone.py
+          tests/test_dashboard_qa_phone_fit.py
           tests/test_dashboard_qa_run_phone.py
           tests/test_dashboard_run_phone.py
