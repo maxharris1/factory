@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from lib.knowledge_claims import ClaimState, UnauthorizedScopeError
+from lib.knowledge_claims import ClaimState, UnauthorizedScopeError, claim_id
 from lib.knowledge_prevention import (
     CaseOutcome,
     CheckCase,
@@ -901,6 +901,7 @@ def test_conflicting_control_and_old_expectations_blocked_in_grouping_and_reopen
     )
     assert not_reopened.status is PreventionStatus.DEMONSTRATED
     assert not_reopened.reopened_by == ()
+    assert [c.reference.ticket_id for c in not_reopened.contrary_evidence] == ["3", "20"]
 
     conflicting_old = replace(
         base_failure,
@@ -1010,3 +1011,196 @@ def test_reopened_candidate_requires_fresh_demonstration_after_latest_recurrence
     assert fresh.status is PreventionStatus.DEMONSTRATED
     assert fresh.demonstration is not None
     assert fresh.demonstration.demonstrated_at == T0 + timedelta(days=26)
+
+
+def test_reopening_checks_all_supporting_fixtures_and_records_contrary_evidence(
+    registry: ProjectIdentityRegistry,
+) -> None:
+    base_failure = make_failure()
+    other_control = replace(
+        base_failure,
+        control_case=CheckCase(
+            case_id="control-docs-only",
+            summary="docs-only PR without QA stays allowed",
+            fixture=(("qa_required", "false"), ("docs_only", "true")),
+            expected="allow docs-only approval",
+        ),
+    )
+    conflicting_other_control = replace(
+        other_control,
+        control_case=replace(other_control.control_case, expected="block docs-only approval"),
+    )
+
+    for first, second in ((base_failure, other_control), (other_control, base_failure)):
+        [cand] = propose(
+            [make_sighting(registry, "1", failure=first), make_sighting(registry, "2", failure=second)],
+            contracts=CONTRACTS,
+            now=T0 + timedelta(days=10),
+        ).candidates
+        demo = run_demonstration(
+            cand,
+            run_old=lambda _: (False, "old failed"),
+            run_revised=lambda _: (True, "revised passed"),
+            run_control=lambda _: (True, "control passed"),
+            contracts=CONTRACTS,
+            observed_at=T0 + timedelta(days=12),
+        )
+        t20 = make_sighting(registry, "20", day_offset=20, failure=conflicting_other_control)
+        after = reopen_on_recurrence(demo, [t20], contracts=CONTRACTS, now=T0 + timedelta(days=25))
+        assert after.status is PreventionStatus.DEMONSTRATED
+        assert after.reopened_by == ()
+        assert [(c.reference.ticket_id, c.reason) for c in after.contrary_evidence] == [
+            ("20", "conflicting-expected-behavior")
+        ]
+        record = to_review_record(after, requester_project_id=project_id("proj-alpha"))
+        assert [c["ticket_id"] for c in record["contrary_evidence"]] == ["20"]
+        assert "ticket #20 [conflicting-expected-behavior]" in render_candidate(
+            after, requester_project_id=project_id("proj-alpha")
+        )
+
+        repeated = reopen_on_recurrence(after, [t20], contracts=CONTRACTS, now=T0 + timedelta(days=25))
+        assert [c.reference.ticket_id for c in repeated.contrary_evidence] == ["20"]
+
+    [cand] = propose(
+        [make_sighting(registry, "1", failure=base_failure), make_sighting(registry, "2", failure=other_control)],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=10),
+    ).candidates
+    demo = run_demonstration(
+        cand,
+        run_old=lambda _: (False, "old failed"),
+        run_revised=lambda _: (True, "revised passed"),
+        run_control=lambda _: (True, "control passed"),
+        contracts=CONTRACTS,
+        observed_at=T0 + timedelta(days=12),
+    )
+
+    third_control = replace(
+        base_failure,
+        control_case=CheckCase(
+            case_id="control-hotfix",
+            summary="hotfix lane without QA requirement stays allowed",
+            fixture=(("qa_required", "false"), ("lane", "hotfix")),
+            expected="allow hotfix approval",
+        ),
+    )
+    conflicting_third = replace(
+        third_control,
+        control_case=replace(third_control.control_case, expected="block hotfix approval"),
+    )
+    batch_conflict = reopen_on_recurrence(
+        demo,
+        [
+            make_sighting(registry, "30", day_offset=20, failure=third_control),
+            make_sighting(registry, "31", day_offset=21, failure=conflicting_third),
+        ],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=25),
+    )
+    assert batch_conflict.status is PreventionStatus.DEMONSTRATED
+    assert batch_conflict.reopened_by == ()
+    assert [c.reference.ticket_id for c in batch_conflict.contrary_evidence] == ["30", "31"]
+
+    reopened_with_third = reopen_on_recurrence(
+        demo,
+        [make_sighting(registry, "21", day_offset=20, failure=third_control)],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=25),
+    )
+    assert reopened_with_third.status is PreventionStatus.REOPENED
+    assert [ref.ticket_id for ref in reopened_with_third.reopened_by] == ["21"]
+
+    later_conflict = reopen_on_recurrence(
+        reopened_with_third,
+        [
+            make_sighting(registry, "22", day_offset=22, failure=conflicting_third),
+            make_sighting(registry, "23", day_offset=23, statement="Different behavior for same lesson"),
+            make_sighting(registry, "24", day_offset=24, contrary=True),
+        ],
+        contracts=CONTRACTS,
+        now=T0 + timedelta(days=26),
+    )
+    assert [ref.ticket_id for ref in later_conflict.reopened_by] == ["21"]
+    assert [(c.reference.ticket_id, c.reason) for c in later_conflict.contrary_evidence] == [
+        ("22", "conflicting-expected-behavior"),
+        ("23", "disagreeing-observation"),
+        ("24", "contrary-example"),
+    ]
+
+
+def test_replayed_proof_cannot_establish_recurrence_across_tickets(
+    registry: ProjectIdentityRegistry,
+) -> None:
+    a = make_sighting(registry, "1")
+    b = make_sighting(registry, "2")
+    assert a.sighting.proof is not None
+    replayed_proof = replace(a.sighting.proof, scope=b.sighting.observation.scope)
+    b_replayed = replace(b, sighting=replace(b.sighting, proof=replayed_proof))
+
+    for items in ([a, b_replayed], [b_replayed, a]):
+        res = propose(items, contracts=CONTRACTS, now=T0 + timedelta(days=10))
+        assert res.candidates == ()
+        assert dict((s.sighting.observation.scope.ticket_id, r) for s, r in res.excluded) == {
+            "1": ExclusionReason.ISOLATED,
+            "2": ExclusionReason.REPLAY,
+        }
+
+    reminted_proof = replace(replayed_proof, claim_id=claim_id("tm-fresh-proof-claim-id-2026"))
+    b_reminted_source = replace(b, sighting=replace(b.sighting, proof=reminted_proof))
+    res_source = propose([a, b_reminted_source], contracts=CONTRACTS, now=T0 + timedelta(days=10))
+    assert res_source.candidates == ()
+    assert dict((s.sighting.observation.scope.ticket_id, r) for s, r in res_source.excluded) == {
+        "1": ExclusionReason.ISOLATED,
+        "2": ExclusionReason.REPLAY,
+    }
+
+    [cand] = propose([a, b], contracts=CONTRACTS, now=T0 + timedelta(days=10)).candidates
+    demo = run_demonstration(
+        cand,
+        run_old=lambda _: (False, "old failed"),
+        run_revised=lambda _: (True, "revised passed"),
+        run_control=lambda _: (True, "control passed"),
+        contracts=CONTRACTS,
+        observed_at=T0 + timedelta(days=12),
+    )
+    t20 = make_sighting(registry, "20", day_offset=20)
+    t20_reminted_proof = replace(
+        a.sighting.proof,
+        claim_id=claim_id("tm-fresh-proof-claim-id-2027"),
+        scope=t20.sighting.observation.scope,
+    )
+    t20_replayed = replace(t20, sighting=replace(t20.sighting, proof=t20_reminted_proof))
+    still_demo = reopen_on_recurrence(demo, [t20_replayed], contracts=CONTRACTS, now=T0 + timedelta(days=25))
+    assert still_demo.status is PreventionStatus.DEMONSTRATED
+    assert still_demo.reopened_by == ()
+
+    shared_missing: list[CorrectionSighting] = []
+    shared_failed: list[CorrectionSighting] = []
+    for ticket, day in (("10", 1), ("11", 2)):
+        handoff = AcceptedHandoff(
+            f"{ticket}00",
+            "reviewer",
+            f"https://github.com/acme/factory/pull/{ticket}#issuecomment-{ticket}00",
+            T0 + timedelta(days=day),
+            "a" * 40,
+        )
+        obs_missing, obs_failed, shared_proof = claims_from_handoff(
+            registry,
+            "acme/factory",
+            ticket,
+            handoff,
+            [
+                Note("observation", "Missing QA report bypassed review gate"),
+                Note("observation", "Failed QA report bypassed review gate"),
+                Note("proof", "pytest tests/test_review_gate.py passed"),
+            ],
+        )
+        shared_missing.append(
+            CorrectionSighting(Sighting("review.missing-qa", obs_missing, shared_proof, GATE_DEPENDS), make_failure())
+        )
+        shared_failed.append(
+            CorrectionSighting(Sighting("review.failed-qa", obs_failed, shared_proof, GATE_DEPENDS), make_failure())
+        )
+    shared_result = propose(shared_missing + shared_failed, contracts=CONTRACTS, now=T0 + timedelta(days=10))
+    assert shared_result.excluded == ()
+    assert {c.lesson_key for c in shared_result.candidates} == {"review.missing-qa", "review.failed-qa"}
