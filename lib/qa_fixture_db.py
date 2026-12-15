@@ -58,7 +58,7 @@ def claim(
     _no_dotdot(root, db)
     root_path = Path(os.path.abspath(root))
     db_path = Path(os.path.abspath(root_path / db))
-    _check_not_production((root_path, db_path), env)
+    check_not_production((root_path, db_path), env)
     parts = _db_parts(root_path, db_path)
     root_fd = _open_root(root_path)
     try:
@@ -226,7 +226,7 @@ def write_evidence(
     if unknown:
         raise FixtureRefused(f"unapproved evidence: {len(unknown)} table entries name no lane table")
     dest = Path(os.path.abspath(dest))
-    _check_not_production((dest,), env)
+    check_not_production((dest,), env)
     _write_outside_lanes(dest, json.dumps(record, sort_keys=True))
 
 
@@ -366,7 +366,7 @@ def _verify(handle: LaneHandle, env: Mapping[str, str]) -> bool:
     """Whether the handle's database exists; refuses before answering."""
     _check_ids(handle.lane, handle.run_id)
     _no_dotdot(handle.root, handle.db)
-    _check_not_production((handle.root, handle.db), env)
+    check_not_production((handle.root, handle.db), env)
     parts = _db_parts(handle.root, handle.db)
     root_fd = _open_root(handle.root)
     try:
@@ -417,7 +417,7 @@ def _production_paths(env: Mapping[str, str]) -> set[Path]:
     return paths
 
 
-def _check_not_production(paths: tuple[Path, ...], env: Mapping[str, str]) -> None:
+def check_not_production(paths: tuple[Path, ...], env: Mapping[str, str]) -> None:
     targets = _production_paths(env)
     for path in paths:
         if "\x00" in os.fspath(path):
