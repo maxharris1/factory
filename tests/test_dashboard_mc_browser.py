@@ -3219,3 +3219,112 @@ def test_long_titles_clip_at_two_lines_and_long_labels_end_with_an_ellipsis(tmp_
     assert seen["titleLines"] == 2 and seen["titleInside"], seen
     assert seen["idClipped"] and seen["idInside"], seen
     assert seen["dashed"] == "dashed", seen
+
+
+TREE_LINES_CHECK = r"""
+(() => {
+  const box = n => { const r = n.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top),
+    Math.round(r.width), Math.round(r.height)]; };
+  const tile = id => box(document.querySelector(`a.mc-tt-tile[data-ticket="maxharris1/factory#${id}"]`));
+  const pile = box(document.querySelector('button.mc-tt-pile[data-chain="maxharris1/factory#201"]'));
+  const lines = [...document.querySelectorAll('#mc-tt i.mc-tt-line')].map(n => {
+    const cs = getComputedStyle(n);
+    return {
+      kind: n.getAttribute('data-kind'),
+      box: box(n),
+      bg: cs.backgroundColor,
+      img: cs.backgroundImage,
+      anim: cs.animationName,
+      dur: cs.animationDuration,
+      timing: cs.animationTimingFunction,
+      dir: cs.animationDirection,
+      running: n.getAnimations().filter(a => a.playState === 'running').length,
+      hidden: n.getAttribute('aria-hidden'),
+    };
+  });
+  const arrows = [...document.querySelectorAll('#mc-tt i.mc-tt-arrow')].map(n => {
+    const cs = getComputedStyle(n);
+    return {
+      kind: n.getAttribute('data-kind'),
+      box: box(n),
+      color: cs.borderLeftColor,
+      hidden: n.getAttribute('aria-hidden'),
+    };
+  });
+  const legend = document.querySelector('#mc-tt .mc-tt-legend');
+  const samples = [...legend.querySelectorAll('i.mc-tt-sample')].map(n => {
+    const cs = getComputedStyle(n);
+    return {
+      kind: n.getAttribute('data-kind'),
+      box: box(n),
+      anim: cs.animationName,
+      running: n.getAnimations().filter(a => a.playState === 'running').length,
+      text: n.parentNode.textContent,
+    };
+  });
+  const tiles = [...document.querySelectorAll('#mc-tt a.mc-tt-tile, #mc-tt button.mc-tt-pile')].map(box);
+  const overlapsTile = lines.some(l => tiles.some(t =>
+    l.box[0] < t[0] + t[2] && l.box[0] + l.box[2] > t[0] &&
+    l.box[1] < t[1] + t[3] && l.box[1] + l.box[3] > t[1]
+  ));
+  const scrollRect = document.querySelector('#mc-tt .mc-tt-scroll').getBoundingClientRect();
+  const visibleTiles = [...document.querySelectorAll('#mc-tt a.mc-tt-tile')].filter(n => {
+    const r = n.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    return cx > scrollRect.left && cx < Math.min(scrollRect.right, innerWidth) && cy > 0 && cy < innerHeight;
+  });
+  const tileOnTop = visibleTiles.length > 0 && visibleTiles.every(n => {
+    const r = n.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return hit && n.contains(hit) && Number(getComputedStyle(n).zIndex) >= 1;
+  }) && [...document.querySelectorAll('#mc-tt i.mc-tt-line, #mc-tt i.mc-tt-arrow')].every(n =>
+    (Number(getComputedStyle(n).zIndex) || 0) < 1
+  );
+  return {
+    pile,
+    tiles: Object.fromEntries([203, 204, 205, 206, 207, 211, 212].map(id => [String(id), tile(id)])),
+    lines, arrows, samples, overlapsTile, tileOnTop,
+    legendText: legend.textContent,
+    legendWidth: Math.round(legend.getBoundingClientRect().width),
+    paneWidth: Math.round(document.getElementById('mc-tt').getBoundingClientRect().width),
+  };
+})()
+"""
+
+
+@pytest.mark.parametrize("reduced", [False, True], ids=["motion", "reduced"])
+def test_tree_lines_arrows_and_legend_motion(tmp_path: Path, reduced: bool) -> None:
+    with _chrome(tmp_path, overlay=json.loads(TREE_PACK.read_text()), reduced=reduced) as (chrome, site):
+        _open_tree(chrome, site)
+        seen = chrome.run(TREE_LINES_CHECK)
+    assert not seen["overlapsTile"] and seen["tileOnTop"], seen
+    assert len(seen["lines"]) == 8 and len(seen["arrows"]) == 3, seen
+    assert all(l["hidden"] == "true" for l in seen["lines"])
+    assert all(a["hidden"] == "true" and a["box"][2:] == [8, 10] for a in seen["arrows"]), seen["arrows"]
+
+    flow_lines = [l for l in seen["lines"] if l["kind"] == "flow"]
+    still_lines = [l for l in seen["lines"] if l["kind"] != "flow"]
+    assert len(flow_lines) == 2 and len(still_lines) == 6
+    assert all(l["anim"] == "none" and l["running"] == 0 for l in still_lines)
+    if reduced:
+        assert all(l["anim"] == "none" and l["running"] == 0 for l in flow_lines), flow_lines
+        assert all(s["anim"] == "none" and s["running"] == 0 for s in seen["samples"]), seen["samples"]
+    else:
+        assert all(l["anim"] == "mc-tt-fh" and l["dur"] == "0.8s" and l["running"] == 1 for l in flow_lines), flow_lines
+        flow_sample = next(s for s in seen["samples"] if s["kind"] == "flow")
+        assert flow_sample["anim"] == "mc-tt-fh" and flow_sample["running"] == 1, flow_sample
+
+    t = seen["tiles"]
+    arrow_targets = {(a["kind"], a["box"][0] + a["box"][2], a["box"][1] + 5) for a in seen["arrows"]}
+    assert arrow_targets == {
+        ("flow", t["205"][0], t["205"][1] + 44),
+        ("flow", t["212"][0], t["212"][1] + 44),
+        ("wait", t["206"][0], t["206"][1] + 44),
+    }
+    assert [(s["kind"], s["text"], s["box"][2:]) for s in seen["samples"]] == [
+        ("done", "the path already done", [28, 2]),
+        ("flow", "waiting for work in progress", [28, 2]),
+        ("wait", "waiting for something that is also waiting", [28, 2]),
+        ("leftover", "fixes a review left behind", [28, 2]),
+    ]
+    assert seen["legendWidth"] <= seen["paneWidth"]

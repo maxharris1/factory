@@ -149,6 +149,10 @@ def _div_body(html: str, ident: str) -> str:
     return match.group(1)
 
 
+_NESTED_RULE_AT = re.compile(r"^@(?:media|supports|container|layer|scope)\b", flags=re.I)
+_KEYFRAMES_AT = re.compile(r"^@(?:-[a-z]+-)?keyframes\b", flags=re.I)
+
+
 def _css_selectors(css: str) -> list[str]:
     stripped = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
     selectors: list[str] = []
@@ -158,24 +162,24 @@ def _css_selectors(css: str) -> list[str]:
         if brace < 0:
             break
         prelude = stripped[i:brace].strip()
-        if prelude.startswith("@media"):
-            depth, j = 1, brace + 1
-            while j < n and depth:
-                if stripped[j] == "{":
-                    depth += 1
-                elif stripped[j] == "}":
-                    depth -= 1
-                j += 1
+        depth, j = 1, brace + 1
+        while j < n and depth:
+            if stripped[j] == "{":
+                depth += 1
+            elif stripped[j] == "}":
+                depth -= 1
+            j += 1
+        assert depth == 0, f"unbalanced CSS block for {prelude!r}"
+        if ";" not in prelude and _NESTED_RULE_AT.match(prelude):
             selectors.extend(_css_selectors(stripped[brace + 1 : j - 1]))
-            i = j
+        elif ";" not in prelude and _KEYFRAMES_AT.match(prelude):
+            pass
         else:
-            close = stripped.find("}", brace)
-            assert close > brace
             for part in prelude.split(","):
                 part = part.strip()
                 if part:
                     selectors.append(part)
-            i = close + 1
+        i = j
     return selectors
 
 
@@ -521,10 +525,28 @@ def test_ac9_tickets_page_and_assets_comply_with_strict_csp(tmp_path: Path, seed
         assert sink not in tickets.SCRIPT, sink
 
 
+def test_css_selectors_skips_keyframes_and_parses_following_at_rules() -> None:
+    css = (
+        ".mc-tk-a{color:red}"
+        "@keyframes mc-tt-fh{to{background-position:8px 0}}"
+        "@-webkit-keyframes mc-tt-fv{0%,50%{opacity:0}100%{opacity:1}}"
+        "@media (prefers-reduced-motion: reduce){.mc-tk-b,.leaked{animation:none}}"
+        "@supports (display:grid){@keyframes mc-tt-nested{from{opacity:0}to{opacity:1}}.mc-tk-c{display:grid}}"
+        "@container (min-width:10px){.mc-tk-d{width:10px}}"
+    )
+    assert _css_selectors(css) == [".mc-tk-a", ".mc-tk-b", ".leaked", ".mc-tk-c", ".mc-tk-d"]
+
+
 def test_ac10_tickets_css_is_strictly_scoped_and_live_pages_have_no_tickets_markup(seeded: dict) -> None:
     selectors = _css_selectors(tickets.CSS)
     assert selectors, "tickets.css defines rules"
     assert all(sel.startswith(".mc-tk") for sel in selectors), selectors
+    keyframes = re.findall(
+        r"@(?:-[a-z]+-)?keyframes\s+([^\s{]+)",
+        re.sub(r"/\*.*?\*/", "", tickets.CSS, flags=re.S),
+        flags=re.I,
+    )
+    assert all(name.startswith(("mc-tk-", "mc-tt-")) for name in keyframes), keyframes
 
     for name in set(PAGES) - {"tickets.html", "backlog.html"}:
         assert "mc-tk-" not in render_page(seeded, name), name
