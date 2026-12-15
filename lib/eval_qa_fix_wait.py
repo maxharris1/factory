@@ -19,11 +19,11 @@ The what-if (#5758) replays each joined review with the QA gate releasing W
 minutes after the REVISE. The fix moves earlier only through QA-only seconds
 (QA-only and unknown for the upper bound) running back from its observed
 dispatch, and keeps the observed lag between gate release and dispatch, so
-time another gate held never moves. A known blocker outranks every unknown, so
-neither bound crosses it. A review held by an approval or an answered fix
-keeps its observed dispatch. Evidence is only the review's own head: a result
-landing after the moved dispatch is late, and a delayed finding when it is a
-product FAIL. It is superseded once the fix's next head would have been pushed,
+time another gate held never moves. A known blocker, including every slot held
+by a placed job, outranks every unknown, so neither bound crosses it. A review
+held by an approval or an answered fix keeps its observed dispatch. Evidence is
+only the review's own head: a result landing after the moved dispatch is late,
+and a delayed finding when it is a product FAIL. It is superseded once the fix's next head would have been pushed,
 the observed push shifted by the time the dispatch moved; with no next head
 seen, its supersession is unknown. Duplicated cost is recorded lane time after
 the moved dispatch, and run wall-clock is a separate estimate for runs without
@@ -362,11 +362,11 @@ def partition(review: Review, workers: Iterable[Interval], blockers: Iterable[In
             continue
         if active["other_blocker"]:
             kind = "other_blocker"
+        elif slots is not None and active["busy"] >= slots:
+            kind = "no_capacity"
         elif (not active["qa"] or active["unknown"] or slots is None or not fix
                 or review.later_heads or review.accepted_at < review.posted_at):
             kind = "unknown"
-        elif active["busy"] >= slots:
-            kind = "no_capacity"
         else:
             kind = "qa_only"
         result.append(Interval(left, right, kind))

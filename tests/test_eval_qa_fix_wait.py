@@ -599,3 +599,18 @@ def test_what_if_duplicated_cost_sums_recorded_lane_time(snap, slices, measured)
     assert what_if["5m"]["lower"]["duplicated_lane_seconds"] == measured
     assert what_if["5m"]["lower"]["estimated_duplicated_run_seconds"] == 600
     assert what_if["unchanged"]["duplicated_lane_seconds"] == 0
+
+
+@pytest.mark.parametrize("unplaced", [(-95, 1200), (850, 1200)])
+def test_what_if_known_slot_exhaustion_outranks_an_unplaced_worker(snap, unplaced):
+    snap.verdict("r", handled=1200)
+    snap.qa("q", start=-60, finish=900, result="PASS")
+    snap.fix("f", "r", created=1200)
+    snap.worker("busy", -100, -90, 1200)
+    snap.worker("unplaced", unplaced[0], None, unplaced[1])
+
+    result = eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL, slots={"claude": 1})
+
+    assert result["partition"]["no_capacity"] == 900
+    assert all(result["reviews"][0]["dispatch"][wait][bound] == T0 + 1200
+               for wait in ("5m", "10m", "20m") for bound in ("lower", "upper"))
