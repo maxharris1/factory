@@ -18,8 +18,8 @@ from lib.qa_lane_progress import (
     diagnose,
     observe,
 )
-from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage
-from lib.qa_storage import VERDICT_NAME, lane_prefix
+from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, VERDICT_NAME, StorageError, lane_prefix
 from tests.qa_support import REPO
 from tests.test_qa_cloud import Activity, Lab, replay_root
 from tests.test_qa_cloud_checkpoints import note, png
@@ -424,6 +424,33 @@ def test_worker_launch_failure_is_no_runner_response(tmp_path: Path) -> None:
     assert any("attempt 1: stalled at no-runner-response" in line for line in lab.logs)
 
 
+@pytest.mark.parametrize("error", [RunnerOutage("offline"), UsageLimit("at limit")], ids=["outage", "limit"])
+def test_worker_fallback_times_its_own_launch(tmp_path: Path, error: Exception) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    launch = lab.fakes["cursor-cloud"].launch
+
+    def unavailable(lane: Lane) -> Launched:
+        lab.run.now[0] += 120
+        raise error
+
+    def delayed(lane: Lane) -> Launched:
+        lab.run.now[0] += 2
+        return launch(lane)
+
+    lab.fakes["claude-cloud"].launch = unavailable
+    lab.fakes["cursor-cloud"].launch = delayed
+    called = lab.run.now[0] + 120
+    lab.tick()
+
+    progress = _saved(lab)
+    assert progress.attempt.runner == "cursor-cloud"
+    assert progress.observed == {Milestone.LAUNCH_CALLED: called, Milestone.RUNNER_ACCEPTED: called + 2}
+    assert diagnose(progress).intervals["launch→accept"] == 2
+    assert lab.run.rows("SELECT launch_called_at FROM qa_lanes") == [(called,)]
+
+
 def test_worker_failed_fallback_records_the_last_runner(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
     lab.enqueue(ids=1)
@@ -457,6 +484,17 @@ def test_worker_restart_during_launch_keeps_first_call_time(tmp_path: Path) -> N
 
     assert len(lab.launched()) == 1
     assert _saved(lab).observed == {Milestone.LAUNCH_CALLED: called, Milestone.RUNNER_ACCEPTED: called + 30}
+
+
+def test_worker_cancellation_is_not_a_stall(tmp_path: Path) -> None:
+    lab = _running(tmp_path, "claude-cloud")
+    lab.tick()
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'cancelled' WHERE action = 'qa'")
+    lab.tick()
+
+    assert lab.lanes()[0][3:5] == ("cancelled", None)
+    assert not any("stalled at" in line for line in lab.logs)
 
 
 def test_worker_cursor_activity_without_checkpoint(tmp_path: Path, replay_root: Path) -> None:
@@ -537,6 +575,71 @@ def test_worker_pending_result_keeps_first_observation_until_timeout(tmp_path: P
     assert lab.lanes()[0][3:5] == ("timed-out", "handover-timeout")
     assert _saved(lab).observed[Milestone.CHECKPOINT] == seen
     assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+
+
+@pytest.mark.parametrize("final", [False, True], ids=["poll", "final"])
+@pytest.mark.parametrize("refused", ["bundle", "bundle-without-verdict", "result"])
+def test_worker_refusal_keeps_valid_checkpoint(tmp_path: Path, final: bool, refused: str) -> None:
+    lab = _running(tmp_path, "claude-cloud")
+    lab.tick()
+    [(run_id, commit)] = lab.run.rows("SELECT run_id, commit_sha FROM qa_lanes")
+    prefix = lane_prefix(REPO, run_id, 1)
+    if refused != "bundle-without-verdict":
+        lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
+            {"run_id": run_id, "lane": 1, "commit": commit}
+        ).encode()
+    if refused == "result":
+        lab.storage.objects[prefix + RESULT_NAME] = b"invalid"
+    else:
+        lab.silent.clear()
+        lab.malformed_bundle.add((0, 1))
+    if final:
+        lab.run.now[0] += 300
+    seen = lab.run.now[0]
+    lab.tick()
+
+    assert lab.lanes()[0][3:5] == ("dropped", "evidence-refused")
+    progress = _saved(lab)
+    assert progress.reached is Milestone.CHECKPOINT
+    assert progress.observed[Milestone.CHECKPOINT] == seen
+    assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+
+
+def test_worker_refusal_without_valid_checkpoint(tmp_path: Path) -> None:
+    lab = _running(tmp_path, "cursor-cloud")
+    lab.tick()
+    [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_lanes")
+    prefix = lane_prefix(REPO, run_id, 1)
+    lab.storage.objects[prefix + RESULT_NAME] = b"invalid"
+    lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
+        {"run_id": run_id, "lane": 1, "commit": "foreign"}
+    ).encode()
+    lab.tick()
+
+    assert lab.lanes()[0][3:5] == ("dropped", "evidence-refused")
+    assert _saved(lab).reached is Milestone.RUNNER_ACCEPTED
+
+
+def test_worker_bundle_fetch_retry_preserves_result_time(tmp_path: Path) -> None:
+    lab = _running(tmp_path, "cursor-cloud")
+    lab.tick()
+    lab.silent.clear()
+    fetch = lab.storage.fetch
+
+    def unavailable_bundle(key: str, dest: Path, max_bytes: int) -> bool:
+        if key.endswith(BUNDLE_NAME):
+            lab.run.now[0] += 10
+            raise StorageError("unavailable")
+        return fetch(key, dest, max_bytes)
+
+    lab.storage.fetch = unavailable_bundle
+    seen = lab.run.now[0]
+    lab.tick()
+    assert lab.lanes()[0][3] == "running"
+    assert _saved(lab).observed[Milestone.CHECKPOINT] == seen
+    lab.storage.fetch = fetch
+    lab.tick()
+    assert diagnose(_saved(lab)).intervals["checkpoint→bundle"] == 40
 
 
 def test_worker_rejected_result_is_only_a_checkpoint(tmp_path: Path) -> None:

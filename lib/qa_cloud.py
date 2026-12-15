@@ -25,6 +25,7 @@ import uuid
 import zlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
@@ -1627,15 +1628,16 @@ class QaWorker:
                 if isinstance(exc, UsageLimit) and runner in self.shares_usage_with:
                     limited.append(runner)
                 following = self._next_runner(job, plan, runner, {self.shares_usage_with[name] for name in limited})
-                if following is None or not self._move(row, following):
+                moved = self._move(row, following) if following is not None else None
+                if moved is None:
                     self._requeue(job, plan, runner, exc, limited)
                     return "requeued"
                 self.log(
                     f"qa lane {row.lane_no} of {row.run_id}: {runner} {type(exc).__name__} "
                     f"({_safe_log_detail(exc)}); moving to {following}"
                 )
-                runner = following
-                row = replace(row, runner=following)
+                row = moved
+                runner = row.runner
                 continue
             except Exception as exc:
                 self.log(
@@ -2072,10 +2074,26 @@ class QaWorker:
         folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
         if folder.exists():
             return stored(folder)
-        return collect(
-            row.run_id, row.lane_no, storage=self.storage(plan.repo), repo=plan.repo, ticket=plan.ticket,
-            root=plan.evidence_root,
-        )
+        storage = self.storage(plan.repo)
+        result_at: float | None = None
+
+        def observed_result() -> None:
+            nonlocal result_at
+            result_at = self.queue.now()
+
+        try:
+            return collect(
+                row.run_id, row.lane_no, storage=storage, repo=plan.repo, ticket=plan.ticket,
+                root=plan.evidence_root, on_result=observed_result,
+            )
+        except (EvidenceRefused, StorageError) as exc:
+            if result_at is not None:
+                self._progress(row, Milestone.CHECKPOINT, result_at)
+            elif isinstance(exc, EvidenceRefused) and self._gets_checkpoints(row.runner):
+                with suppress(EvidenceRefused, StorageError):
+                    if verdict_checkpoint(row.run_id, row.lane_no, row.commit, storage=storage, repo=plan.repo):
+                        self._progress(row, Milestone.CHECKPOINT)
+            raise
 
     def _drop(self, row: LaneRow, reason: str, *, stop: bool = True) -> None:
         self._finish_telemetry(row)
@@ -2308,17 +2326,18 @@ class QaWorker:
             self.log(f"qa job {job.id}: requeued {runner}: {type(exc).__name__}: {_safe_log_detail(exc)}")
         self._plans.pop(plan.detail.run_id, None)
 
-    def _move(self, row: LaneRow, runner: str) -> bool:
+    def _move(self, row: LaneRow, runner: str) -> LaneRow | None:
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            called_at = self.queue.now()
             moved = _open_count(connection, runner) < self.max_cloud_lanes and connection.execute(
-                "UPDATE qa_lanes SET runner = ? WHERE lane_id = ? AND state = 'launching'",
-                (runner, row.lane_id),
+                "UPDATE qa_lanes SET runner = ?, launch_called_at = ? WHERE lane_id = ? AND state = 'launching'",
+                (runner, called_at, row.lane_id),
             ).rowcount == 1
             if moved:
                 record_runner_moved(connection, row.run_id, runner)
             connection.commit()
-        return moved
+        return replace(row, runner=runner, launch_called_at=called_at) if moved else None
 
     def _next_runner(self, job: Job, plan: RunPlan, runner: str, spent: set[str]) -> str | None:
         if plan.detail.arm != "primary" or plan.qa.shootout:
@@ -2568,7 +2587,7 @@ class QaWorker:
                     _finalize_telemetry_on_connection(connection, row.lane_id, row.job_id, exit_code=exit_code)
                 except Exception:
                     pass
-        if state != "reported":
+        if state in GAPS:
             self._log_stall(row)
 
     def _lanes(self, run_id: str) -> list[LaneRow]:
