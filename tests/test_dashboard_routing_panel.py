@@ -849,3 +849,12 @@ def test_qa_runner_labels_hold_whether_later_runners_fall_back_or_run_in_paralle
     assert dict(_arms(SHOOTOUT_REPOS["org/alpha"].qa)) == {"claude-cloud": "primary", "cursor-cloud": "shootout"}
     rule = html.escape(accounts.ROUTING_CONFIG["rules"]["qa"], quote=False)
     assert rule in qa and "fallback" in rule and "qa.shootout" in rule and "parallel" in rule
+
+
+@pytest.mark.parametrize("render", BOTH)
+def test_qa_rule_never_promises_the_first_runner_launches(tmp_path: Path, base: dict, render: str) -> None:
+    qa = _qa_panel(tmp_path, qa_mix_snapshot(base, tmp_path, repos=SHOOTOUT_REPOS), render)[0]
+    rule = html.escape(accounts.ROUTING_CONFIG["rules"]["qa"], quote=False)
+    assert rule in qa
+    assert "always" not in rule.lower()
+    assert "first runner is the primary" in rule and "cannot launch" in rule

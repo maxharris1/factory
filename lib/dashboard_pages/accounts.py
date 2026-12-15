@@ -159,8 +159,8 @@ ROUTING_CONFIG = {
             "govern orchestrate routing."
         ),
         "qa": (
-            "Cloud QA dispatch follows each project\u2019s factory.md qa.runners order. The first runner always "
-            "runs. The next is a fallback when the first cannot launch, or runs in parallel with it when the "
+            "Cloud QA dispatch follows each project\u2019s factory.md qa.runners order. The first runner is the "
+            "primary. The next is a fallback when the first cannot launch, or runs in parallel with it when the "
             "project sets qa.shootout: true. The shares and models saved here are harness preferences; they never "
             "give a cloud runner a share of QA jobs."
         ),
