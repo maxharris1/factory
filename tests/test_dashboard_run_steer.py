@@ -90,9 +90,9 @@ def test_nudges_queue_then_show_the_stream_outcome_once(tmp_path: Path) -> None:
                            for text in (first, second)]
     assert _read(out)[0]["value"] == ""
     queued, delivered, rejected = [[r["text"] for r in s["run"]["rows"]] for s in out["steps"] if "run" in s]
-    assert queued == [["qa-approver", "queued", first]]
-    assert delivered == [["qa-approver", "delivered", first], ["qa-approver", "queued", second]]
-    assert rejected == [delivered[0], ["qa-approver", "rejected", "fixture", second]]
+    assert queued == [["you", "queued", first]]
+    assert delivered == [["qa-approver", "delivered", first], ["you", "queued", second]]
+    assert rejected == [delivered[0], ["qa-approver", "not delivered", "fixture", second]]
 
 
 def test_composer_keeps_draft_and_focus_across_polls_then_gives_way_to_the_footer_on_end(tmp_path: Path) -> None:
@@ -191,9 +191,10 @@ def test_unsteerable_job_explains_why_and_stops_via_settings(tmp_path: Path, rea
     {"telemetry": {"has_stream": False}},
     {"session": _session(signed_in=True, login="qa-approver", csrf="x", steer=True, replay=False)},
 ])
-def test_steerable_job_without_a_stream_hides_only_the_composer(tmp_path: Path, options: dict) -> None:
+def test_steerable_job_without_a_stream_replaces_only_the_composer(tmp_path: Path, options: dict) -> None:
     out = _drive(tmp_path, [READ, ["poll", {}], READ], **options)
-    assert _read(out) == [None, None]
+    for box in _read(out):
+        assert "value" not in box and box["output"] == "This run has no live pipe to nudge"
     for state in _controls(out):
         assert state["buttons"] == ["Pause", "Stop"] and not state["disabled"]
 
