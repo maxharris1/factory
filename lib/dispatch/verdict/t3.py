@@ -151,7 +151,7 @@ class T3Mixin:
                 if drift_report_id is not None:
                     self.qa.wake_skill_drift(ticket, drift_report_id, ticket.current_head)
                 if report_id is not None:
-                    qa = self.qa.fix(ticket, report_id)
+                    qa = self._remaining_qa_fix(ticket, ticket.current_head, self.qa.fix(ticket, report_id))
         if dispute := _brief_only_dispute(ticket, comment, fields, qa):
             return self._t3_unsat(ticket, comment, dispute, reported_round)
         qa_ids = frozenset(qa.failed) if qa is not None else frozenset()

@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Literal
 
@@ -88,13 +89,14 @@ class ResumeMixin:
                 if _has_running_job(connection, key):
                     return "rejected-overrule-state"
                 round_number = int(state["review_round"])
+                overruled_qa = self._overruled_qa_for_stop(connection, ticket, verdict, stop)
                 record_decisions(connection, ticket, verdict.id, [decision])
                 connection.execute(
                     """
-                    INSERT INTO review_events (repo, ticket_id, comment_id, outcome)
-                    VALUES (?, ?, ?, 'overruled-finding')
+                    INSERT INTO review_events (repo, ticket_id, comment_id, outcome, qa_failed)
+                    VALUES (?, ?, ?, 'overruled-finding', ?)
                     """,
-                    (*key, comment.id),
+                    (*key, comment.id, json.dumps(sorted(overruled_qa)) if overruled_qa else None),
                 )
                 prior = self._resumed_step_detail(connection, ticket, comment, "review", verdict.id)
                 update, review_rebase, prior_source = self._review_scope(

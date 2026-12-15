@@ -238,7 +238,9 @@ class T4Mixin:
                 return False, "waiting-max-qa"
             case FixFromQa(report_id):
                 self.qa.wake_skill_drift(ticket, report_id, head)
-                qa = self.qa.fix(ticket, report_id)
+                qa = self._remaining_qa_fix(ticket, head, self.qa.fix(ticket, report_id))
+                if qa is None:
+                    return None
                 match self._convergence(ticket, comment, reported_round, frozenset(qa.failed)):
                     case Repeated() as repeated:
                         return self._t3_repeat(

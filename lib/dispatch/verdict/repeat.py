@@ -4,7 +4,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import Literal
 
@@ -180,6 +180,100 @@ def _released_by(
 
 
 class RepeatBlockMixin:
+    def _overruled_qa_for_stop(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        verdict: Comment,
+        stop: Stop,
+    ) -> frozenset[str]:
+        if not ticket.current_head:
+            return frozenset()
+        verdict_head = _handoff(verdict.body)[0].get("head")
+        if verdict_head and _matching_head(verdict_head, ticket.current_head) is None:
+            return frozenset()
+        row = connection.execute(
+            """
+            SELECT qa_failed FROM review_events
+            WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, verdict.id),
+        ).fetchone()
+        stopped_qa = frozenset(json.loads(row["qa_failed"] or "[]")) if row is not None else frozenset()
+        if not stopped_qa:
+            return frozenset()
+        if stop == "repeat":
+            return stopped_qa & _repeat_finding(connection, ticket, verdict.id)
+        if stop in ("capped", "stalled"):
+            return stopped_qa
+        return frozenset()
+
+    def _overruled_qa_findings(self, ticket: TrackedTicket, head: str | None) -> frozenset[str]:
+        if not head:
+            return frozenset()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT re.qa_failed AS overruled_qa,
+                       d.question_id AS verdict_id,
+                       stopped.outcome AS stop_outcome,
+                       stopped.qa_failed AS stopped_qa,
+                       j.head AS review_head
+                FROM review_events AS re
+                LEFT JOIN decisions AS d
+                  ON d.repo = re.repo
+                 AND d.ticket_id = re.ticket_id
+                 AND d.answer_id = re.comment_id
+                 AND d.position = 0
+                LEFT JOIN review_events AS stopped
+                  ON stopped.repo = d.repo
+                 AND stopped.ticket_id = d.ticket_id
+                 AND stopped.comment_id = d.question_id
+                LEFT JOIN jobs AS j
+                  ON lower(j.repo) = re.repo
+                 AND j.ticket_id = re.ticket_id
+                 AND j.action = 'review'
+                 AND j.source_comment_id = re.comment_id
+                WHERE re.repo = ? AND re.ticket_id = ?
+                  AND re.outcome = 'overruled-finding'
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchall()
+            found: set[str] = set()
+            for row in rows:
+                review_head = row["review_head"]
+                if not review_head or _matching_head(str(review_head), head) is None:
+                    continue
+                if row["overruled_qa"] is not None:
+                    found.update(json.loads(row["overruled_qa"]))
+                    continue
+                if not row["stopped_qa"]:
+                    continue
+                verdict_id = str(row["verdict_id"] or "")
+                verdict = next((item for item in ticket.comments if item.id == verdict_id), None)
+                verdict_head = _handoff(verdict.body)[0].get("head") if verdict is not None else None
+                if verdict_head and _matching_head(verdict_head, head) is None:
+                    continue
+                stopped_qa = frozenset(json.loads(row["stopped_qa"]))
+                if row["stop_outcome"] == "waiting-max-repeat":
+                    found.update(stopped_qa & _repeat_finding(connection, ticket, verdict_id))
+                elif row["stop_outcome"] == "capped-review":
+                    found.update(stopped_qa)
+            return frozenset(found)
+
+    def _remaining_qa_fix(
+        self, ticket: TrackedTicket, head: str | None, qa: QaFix
+    ) -> QaFix | None:
+        if not qa.failed:
+            return qa
+        overruled = self._overruled_qa_findings(ticket, head)
+        if not overruled:
+            return qa
+        remaining = tuple(item for item in qa.failed if item not in overruled)
+        if not remaining:
+            return None
+        return qa if remaining == qa.failed else replace(qa, failed=remaining)
+
     def _convergence(
         self,
         ticket: TrackedTicket,
