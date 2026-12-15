@@ -211,17 +211,18 @@ def main_red(checks: Mapping[str, BaseCheck], required: Sequence[str]) -> MainRe
     return MainRed(newest.head_sha, tuple(red))
 
 
-def main_green(checks: Mapping[str, BaseCheck], required: Sequence[str]) -> bool:
-    """Whether each required job-name glob has a successful check and none of
-    the matched checks failed or is unfinished."""
+def main_green(checks: Mapping[str, BaseCheck], required: Sequence[str]) -> int | None:
+    """The oldest run behind the checks matching a required job-name glob when
+    each glob has a successful check and none of them failed or is unfinished."""
     matched = [
         check for name, check in checks.items()
         if any(fnmatchcase(name, pattern) for pattern in required)
     ]
-    return all(check.conclusion in PASSED for check in matched) and all(
+    green = all(check.conclusion in PASSED for check in matched) and all(
         any(check.conclusion == "success" and fnmatchcase(check.name, pattern) for check in matched)
         for pattern in required
     )
+    return min(int(check.run_id) for check in matched) if green else None
 
 
 def _tail(text: str, limit: int) -> tuple[str, str | None]:

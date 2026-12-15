@@ -106,6 +106,7 @@ from lib.main_fix import (
     File,
     MainFixRow,
     MainRead,
+    Overdue,
     Retire,
     close_comment,
     close_marker,
@@ -116,6 +117,9 @@ from lib.main_fix import (
     issue_title,
     marked_issue_fate,
     marker,
+    overdue_comment,
+    overdue_marker,
+    verified,
 )
 from lib.machines_yml import MachinesConfig
 from lib.natural_intake import INTAKE_STATE_LABEL
@@ -1356,13 +1360,12 @@ class Feeder:
                     issue_open = self.github.issue_state(line.project.repo, row.issue) == "open"
                 except Exception as exc:
                     self.log(f"feeder: cannot read main-fix {repo}#{row.issue}: {safe_ship_error(exc)}")
+            if row is not None and not verified(row, line.read):
+                line.hold = Wait(f"main-fix {repo}#{row.issue} waits for green required checks on {base}")
             try:
                 repaired_at = None
                 if row is not None and row.state == "open" and issue_open is False and not line.read.failed:
-                    line.hold = Wait(f"main-fix {repo}#{row.issue} waits for green required checks on {base}")
                     repaired_at = self._main_fix_repaired_at(line, row)
-                    if repaired_at is None:
-                        line.hold = None
                 actions = decide(
                     row,
                     line.read,
@@ -1382,6 +1385,12 @@ class Feeder:
                         continue
                     if isinstance(action, Close):
                         self._close_main_fix(line, action.row)
+                        continue
+                    if isinstance(action, Overdue):
+                        self.github.post_issue_comment_once(
+                            line.project.repo, action.row.issue,
+                            overdue_comment(action.row, line.required), overdue_marker(action.row),
+                        )
                         continue
                     claim = None
                     if action.row.state == "filing":
@@ -1590,9 +1599,9 @@ class Feeder:
             raise
         with self.queue.connect() as connection:
             connection.execute(
-                f"UPDATE {MAIN_FIX_TABLE} SET last_head = ?, claimed_by = NULL "
+                f"UPDATE {MAIN_FIX_TABLE} SET last_head = ?, body = body || ?, claimed_by = NULL "
                 "WHERE marker = ? AND claimed_by = ?",
-                (red.head, row.marker, claim),
+                (red.head, body, row.marker, claim),
             )
         self.log(f"feeder: added {red.head[:8]} log to main-fix {repo}#{row.issue}")
 
@@ -1652,7 +1661,7 @@ class Feeder:
             elif main.read.red is not None:
                 stops[key] = main.read.red.wait
             else:
-                stops[key] = None if main.read.green else main.hold
+                stops[key] = main.hold
         reads: dict[tuple[str, str | None], tuple[str, str, Sequence[str]]] = {}
         for candidate in candidates:
             required = candidate.context.config.required_checks

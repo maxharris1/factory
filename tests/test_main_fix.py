@@ -17,6 +17,7 @@ from lib.main_fix import (
     MainFixRow,
     MainRead,
     Resume,
+    Overdue,
     Retire,
     VERIFY_SECONDS,
     decide,
@@ -40,7 +41,8 @@ CHECKS = tuple(
 RED = MainRed(HEAD, CHECKS)
 FAILED = MainRead(None, True)
 RED_READ = MainRead(RED, False)
-GREEN = MainRead(None, False)
+GREEN = MainRead(None, False, green_run=950)
+UNKNOWN = MainRead(None, False)
 FILING = MainFixRow(REPO, "main", "m", "filing", None, HEAD, 1.0, "t", "b")
 OPEN = MainFixRow(REPO, "main", "m", "open", 7, HEAD, 1.0, "t", "b")
 CLOSING = MainFixRow(REPO, "main", "m", "closing", 7, HEAD, 1.0, "t", "b")
@@ -105,8 +107,8 @@ COVERING = replace(
 )
 NEW = BaseCheck("test (1/4)", "failure", "920", "21", "e" * 40)
 FRESH = MainRed(NEW.head_sha, (NEW, CHECKS[1]))
-UNKNOWN = MainRead(None, False)
-VERIFIED = MainRead(None, False, green=True)
+VERIFIED = MainRead(None, False, green_run=950)
+OLDER = MainRead(None, False, green_run=880)
 
 
 @pytest.mark.parametrize(
@@ -116,7 +118,11 @@ VERIFIED = MainRead(None, False, green=True)
         (OPEN, RED_READ, False, REPAIRED, REPAIRED + VERIFY_SECONDS - 1, ()),
         (OPEN, VERIFIED, False, REPAIRED, REPAIRED + 1, (Retire(OPEN),)),
         (OPEN, UNKNOWN, False, REPAIRED, REPAIRED + 1, ()),
-        (OPEN, UNKNOWN, False, REPAIRED, REPAIRED + VERIFY_SECONDS + 1, ()),
+        (OPEN, UNKNOWN, False, REPAIRED, REPAIRED + VERIFY_SECONDS - 1, ()),
+        (OPEN, UNKNOWN, False, REPAIRED, REPAIRED + VERIFY_SECONDS, (Overdue(OPEN),)),
+        (COVERING, OLDER, False, REPAIRED, REPAIRED + 1, ()),
+        (COVERING, OLDER, False, REPAIRED, REPAIRED + VERIFY_SECONDS, (Overdue(COVERING),)),
+        (COVERING, VERIFIED, False, REPAIRED, REPAIRED + 1, (Retire(COVERING),)),
         (OPEN, MainRead(FRESH, False), False, REPAIRED, REPAIRED + 1,
          (Retire(OPEN), File(MainRed(NEW.head_sha, (NEW,))))),
         (COVERING, RED_READ, False, REPAIRED, REPAIRED + 1, ()),
@@ -126,7 +132,11 @@ VERIFIED = MainRead(None, False, green=True)
         (OPEN, FAILED, False, REPAIRED, REPAIRED + 1, ()),
         (OPEN, RED_READ, None, REPAIRED, REPAIRED + 1, ()),
         (OPEN, RED_READ, False, None, REPAIRED + 1, (Retire(OPEN), File(RED))),
-        (OPEN, UNKNOWN, False, None, REPAIRED + 1, (Retire(OPEN),)),
+        (OPEN, UNKNOWN, False, None, REPAIRED + 1, ()),
+        (OPEN, UNKNOWN, False, None, OPEN.filed_at + VERIFY_SECONDS, (Overdue(OPEN),)),
+        (OPEN, UNKNOWN, None, None, OPEN.filed_at + VERIFY_SECONDS, ()),
+        (COVERING, OLDER, None, None, REPAIRED + 1, ()),
+        (FILING, UNKNOWN, None, None, REPAIRED + 1, ()),
     ],
 )
 def test_decide_holds_a_closed_issue_while_its_merged_repair_is_verified(
@@ -140,6 +150,10 @@ def test_decide_holds_a_closed_issue_while_its_merged_repair_is_verified(
 def test_covered_run_reads_only_the_red_checks_list() -> None:
     assert covered_run(COVERING) == 900
     assert covered_run(replace(COVERING, body=COVERING.body.replace("## Red checks", "## Logs"))) == 0
+    commented = COVERING.body + (
+        f"\n## Red checks\n\n- `c`: https://github.com/{REPO}/actions/runs/920\n\n## Logs\n"
+    )
+    assert covered_run(replace(COVERING, body=commented)) == 920
 
 
 def test_close_comment_reports_only_what_the_feeder_observed() -> None:

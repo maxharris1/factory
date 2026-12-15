@@ -386,6 +386,7 @@ class FakeGitHub:
         return self._record(number, self.filed[(repo, number)])
 
     def issue_state(self, repo: str, number: int) -> str:
+        self._maybe_fail("issue_state")
         return self.filed[(repo, number)]["state"]
 
     def failed_run_logs(self, repo: str, run_id: str) -> dict[str, str]:
@@ -1827,6 +1828,85 @@ def test_a_new_incident_after_a_repair_carries_only_its_own_revision(tmp_path: P
     assert "test_x.py" not in filed["body"]
     reason = rows(tmp_path / "orch.db")["1"]["waiting_reason"]
     assert reason == f"main is red at {SHARD_B[:8]}: test (1/3), test (2/3)"
+
+
+def passed_880_then_cancelled_900(github: FakeGitHub) -> None:
+    """Run 880 passed both shards; cancelled run 900 cancelled shard 1 and failed shard 2."""
+    github.main_checks[MAIN] = {
+        "test (1/3)": BaseCheck("test (1/3)", "success", "880", "1", SHARD_A),
+        "test (2/3)": BaseCheck("test (2/3)", "failure", "900", "2", RED_SHA),
+    }
+    github.run_logs[MAIN[0], "900"] = {"test (2/3)": RED_LOG}
+
+
+@pytest.mark.parametrize("read", ["older-success", "no-runs-issue-unread"])
+def test_a_repair_stays_held_until_a_run_newer_than_the_incident_passes(
+    tmp_path: Path, read: str
+) -> None:
+    feeder, _, github, now = repaired_main_fix(tmp_path, recorded=True, red=passed_880_then_cancelled_900)
+    now[0] += 60
+    feeder.feed_once()
+    feeder = restart(feeder, now)
+    if read == "older-success":
+        github.main_checks[MAIN] = {"test (1/3)": BaseCheck("test (1/3)", "success", "880", "1", SHARD_A)}
+    else:
+        github.main_checks[MAIN] = {}
+        github.fail["issue_state"] = 2
+    for _ in range(2):
+        now[0] += 60
+        feeder.feed_once()
+
+    assert_held(tmp_path, github)
+
+    green_main(github)
+    now[0] += 60
+    assert feeder.feed_once().errors == 0
+    assert main_fix_rows(tmp_path / "orch.db") == [("closed", 900)]
+    assert rows(tmp_path / "orch.db")["1"]["state"] != "waiting-blocked"
+
+
+def test_a_failure_already_commented_on_the_issue_is_not_a_new_incident(tmp_path: Path) -> None:
+    now = [10_000.0]
+    feeder, queue, github, _ = make_feeder(tmp_path, factory_text=REQUIRED_MD, now=now)
+    github.issues["owner/app"] = [issue(1)]
+    red_main(github)
+    dispatcher_for(tmp_path, queue, feeder).poll_once(FeederSource(github))
+    assert main_fixes(github) == [900]
+    github.main_checks[MAIN] = {
+        "test (1/3)": BaseCheck("test (1/3)", "failure", "910", "3", SHARD_A),
+        "test (2/3)": BaseCheck("test (2/3)", "failure", "920", "4", SHARD_B),
+    }
+    github.run_logs[MAIN[0], "910"] = {"test (1/3)": "FAILED tests/test_a.py::test_one - one"}
+    github.run_logs[MAIN[0], "920"] = {"test (2/3)": "FAILED tests/test_b.py::test_two - two"}
+    now[0] += 60
+    assert feeder.feed_once().errors == 0
+    assert [c.body.count("actions/runs/9") for c in github.posted[MAIN[0], 900]] == [2]
+
+    github.pulls[MAIN[0], 501]["merged"] = True
+    github.close_issue("owner/app", 900, completed=True)
+    feeder = restart(feeder, now)
+    for _ in range(3):
+        now[0] += 60
+        assert feeder.feed_once().errors == 0
+
+    assert_held(tmp_path, github)
+
+
+def test_a_repair_whose_checks_never_report_comments_once_and_stays_held(tmp_path: Path) -> None:
+    feeder, _, github, now = repaired_main_fix(tmp_path, recorded=True)
+    merged_at = now[0]
+    now[0] += 60
+    feeder.feed_once()
+    github.main_checks[MAIN] = {}
+    for hours in (1, 3, 6, 30):
+        now[0] = merged_at + hours * 3600 + 60
+        feeder = restart(feeder, now)
+        assert feeder.feed_once().errors == 0
+
+    assert_held(tmp_path, github)
+    late = [c.body for c in github.posted.get((MAIN[0], 900), []) if "no result" in c.body]
+    assert len(late) == 1
+    assert "`main`" in late[0] and "`test (*)`" in late[0]
 
 
 @pytest.mark.parametrize("step", ["file_issue", "file_issue_after"])

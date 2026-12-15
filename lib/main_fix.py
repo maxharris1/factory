@@ -46,9 +46,12 @@ class MainFixRow:
 
 @dataclass(frozen=True)
 class MainRead:
+    """green_run is the oldest run behind the required checks when they all
+    passed, else None. A read with neither red nor green_run is unknown."""
+
     red: MainRed | None
     failed: bool
-    green: bool = False
+    green_run: int | None = None
 
 
 @dataclass(frozen=True)
@@ -77,7 +80,12 @@ class Close:
     row: MainFixRow
 
 
-Action = File | Resume | Retire | Comment | Close
+@dataclass(frozen=True)
+class Overdue:
+    row: MainFixRow
+
+
+Action = File | Resume | Retire | Comment | Close | Overdue
 
 
 def decide(
@@ -91,7 +99,8 @@ def decide(
 ) -> tuple[Action, ...]:
     """What to do for one base, given its active row (filing, open or closing)
     and this poll's read. issue_open is None when the issue's state is unknown.
-    repaired_at is when a PR fixing the row's open issue merged into the base."""
+    repaired_at is when a PR fixing the row's open issue merged into the base.
+    Once a build began on the issue, only a read that verifies the row ends it."""
     if read.failed:
         return ()
     if row is not None and row.state == "closing":
@@ -101,6 +110,9 @@ def decide(
     if read.red is None:
         if row is None:
             return ()
+        if feed_begun and not verified(row, read):
+            late = row.state == "open" and issue_open is False and now >= row.filed_at + VERIFY_SECONDS
+            return (Overdue(row),) if late else ()
         if row.state == "filing" or feed_begun or issue_open is False:
             return (Retire(row),)
         return () if issue_open is None else (Close(row),)
@@ -118,11 +130,14 @@ def decide(
 def _verify_repair(
     row: MainFixRow, read: MainRead, repaired_at: float, now: float
 ) -> tuple[Action, ...]:
-    """Only a green read retires a repaired row. A failure the row's issue did not
-    cover is a new incident, filed with its own revision's checks only. Covered
-    red refiles once VERIFY_SECONDS pass with no new run to settle it."""
+    """Only a verifying read retires a repaired row. A failure the row's issue
+    did not cover is a new incident, filed with its own revision's checks only.
+    Once VERIFY_SECONDS pass with no new run to settle it, covered red refiles
+    and an unknown read is reported on the issue."""
     if read.red is None:
-        return (Retire(row),) if read.green else ()
+        if verified(row, read):
+            return (Retire(row),)
+        return (Overdue(row),) if now >= repaired_at + VERIFY_SECONDS else ()
     covered = covered_run(row)
     fresh = [
         check for check in read.red.checks
@@ -136,10 +151,16 @@ def _verify_repair(
     return (Retire(row), File(read.red))
 
 
+def verified(row: MainFixRow, read: MainRead) -> bool:
+    """Whether read is green from runs no older than the failures row reported."""
+    return read.red is None and read.green_run is not None and read.green_run >= covered_run(row)
+
+
 def covered_run(row: MainFixRow) -> int:
-    """The newest Actions run listed under the row's issue's red checks."""
-    section = row.body.partition("\n## Red checks\n")[2].partition("\n## ")[0]
-    return max(map(int, _RUN_LINK.findall(section)), default=0)
+    """The newest Actions run listed under any red checks the row's issue and
+    its comments reported."""
+    sections = [part.partition("\n## ")[0] for part in row.body.split("\n## Red checks\n")[1:]]
+    return max((int(run) for section in sections for run in _RUN_LINK.findall(section)), default=0)
 
 
 def marked_issue_fate(row: MainFixRow, number: int) -> Literal["feed", "hold", "close"]:
@@ -154,6 +175,20 @@ def marker(repo: str, base: str, filed_at: float) -> str:
 
 def head_marker(row: MainFixRow, head: str) -> str:
     return f"<!-- factory-main-fix-head id={row.repo.lower()}:{row.base}:{row.filed_at} head={head} -->"
+
+
+def overdue_marker(row: MainFixRow) -> str:
+    return f"<!-- factory-main-fix-overdue id={row.repo.lower()}:{row.base}:{row.filed_at} -->"
+
+
+def overdue_comment(row: MainFixRow, required: Sequence[str]) -> str:
+    patterns = ", ".join(f"`{pattern}`" for pattern in required)
+    return (
+        f"{overdue_marker(row)}\n\nThe required checks ({patterns}) have no result on `{row.base}` "
+        f"newer than the failures reported here, {VERIFY_SECONDS // 3600} hours on. The feeder keeps "
+        f"other tickets on `{row.base}` waiting until they pass. Re-run the required workflows on "
+        f"`{row.base}`; if they no longer start, fix the workflow.\n"
+    )
 
 
 def close_marker(row: MainFixRow) -> str:
