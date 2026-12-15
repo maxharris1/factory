@@ -142,3 +142,41 @@ def test_one_attempt_cannot_change_identity():
 
     with pytest.raises(eval_lane_health.EvalLaneHealthError, match="u1"):
         _build(UNFINISHED + [moved])
+
+
+def test_rereading_a_closed_row_adds_no_time():
+    reread = [*_attempt("a1", 0, 3600, "timed-out", "no-result-in-time"),
+              _obs("a1", 7200, "timed-out", reason="no-result-in-time")]
+    finished = [_obs("b1", 0, "running", slice=1),
+                {**_obs("b1", 900, "reported", slice=1), "finished_at": T + 600}]
+
+    groups = _build(reread + finished).groups[("claude-cloud", "head")]
+
+    assert groups.attempt_seconds == {"no-result": 3600, "product": 600}
+    assert groups.lane_seconds == 4200
+
+
+def test_agreed_start_survives_conflicting_state_at_the_last_read():
+    pre_window = [_obs("old1", 100, "running", started=-3600), _obs("old1", 100, "reported", started=-3600)]
+    reordered = [
+        _obs("a1", 0, "running"),
+        _obs("a1", 500, "running"),
+        _obs("a1", 500, "timed-out", reason="no-result-in-time"),
+        *_attempt("a2", 200, 600, "reported"),
+    ]
+
+    assert _build(pre_window).groups == {}
+    tally = _build(reordered).groups[("claude-cloud", "head")]
+    assert tally.first_outcomes == {"unknown": 1}
+    assert tally.final_outcomes == {"product": 1}
+    assert (tally.timed_lanes, tally.lane_seconds) == (1, 600)
+
+
+def test_lane_time_needs_a_known_first_start():
+    observations = [_obs("a1", 100, "timed-out", reason="no-result-in-time", started=None),
+                    *_attempt("a2", 200, 800, "reported")]
+
+    tally = _build(observations).groups[("claude-cloud", "head")]
+
+    assert tally.attempt_seconds == {"product": 600}
+    assert (tally.timed_lanes, tally.lane_seconds) == (0, 0)

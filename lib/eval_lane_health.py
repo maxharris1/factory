@@ -2,7 +2,8 @@
 
 Input is a frozen snapshot of `qa_lanes` observations: dicts with `lane_id`,
 `repo`, `pr`, `kind`, `slice`, `head` (the PR head the run was for), `runner`,
-`started_at`, `state`, `reason` and `at` (epoch seconds the row was read).
+`started_at`, `state`, `reason`, `at` (epoch seconds the row was read) and
+optionally `finished_at`.
 Each `lane_id` is one physical attempt. Attempts with the same repo, pr, kind,
 slice, head and runner form one logical lane, so a new head or a provider
 fallback starts a new lane instead of rescuing an old one.
@@ -10,8 +11,9 @@ fallback starts a new lane instead of rescuing an old one.
 Only attempts of `repo` that started in [since, until) count, whatever the job's
 later fate (active, cancelled, failed, unmerged). An attempt's outcome is its
 latest observation before `until`; observations at or after `until` are ignored,
-so later work cannot improve the frozen result. A missing or inconsistent
-timestamp, no observation before `until`, disagreeing observations at the
+so later work cannot improve the frozen result. An attempt ends at its
+`finished_at`, else at the first read of its final state, so rereading a closed
+row adds no time. A missing or inconsistent timestamp, no observation before `until`, disagreeing observations at the
 latest instant or an unrecognised state make the outcome unknown.
 """
 
@@ -65,6 +67,7 @@ class _Attempt:
     start: float
     outcome: str
     end: float | None
+    started: float | None
 
 
 def _epoch(bound: datetime) -> float:
@@ -81,21 +84,36 @@ def _outcome(state: str, reason: str | None) -> str:
     return _STATES.get(state, "unknown")
 
 
+def _agreed(values: Iterable) -> object:
+    distinct = set(values)
+    return distinct.pop() if len(distinct) == 1 else None
+
+
 def _attempt(lane_id: str, seen: list[dict], until: float) -> _Attempt:
     lanes = {tuple(str(o[key]).lower() if key == "repo" else o[key] for key in _IDENTITY) for o in seen}
     if len(lanes) > 1:
         raise EvalLaneHealthError(f"lane {lane_id} changes identity between observations")
+    lane = lanes.pop()
     timed = [o for o in seen if o["at"] is not None]
     before = [o for o in timed if o["at"] < until]
-    anchor = min((o["at"] for o in timed), default=None)
+    started = _agreed(o["started_at"] for o in before or seen)
+    start = min((o["at"] for o in timed), default=None) if started is None else started
     if not before or len(timed) < len(seen):
-        return _Attempt(lane_id, lanes.pop(), seen[0]["started_at"] or anchor, "unknown", None)
+        return _Attempt(lane_id, lane, start, "unknown", None, started)
     last_at = max(o["at"] for o in before)
-    latest = {(o["state"], o["reason"], o["started_at"]) for o in before if o["at"] == last_at}
-    state, reason, started = latest.pop() if len(latest) == 1 else ("", None, None)
-    outcome = "unknown" if started is None or last_at < started else _outcome(state, reason)
-    end = last_at if outcome in _TIMED else None
-    return _Attempt(lane_id, lanes.pop(), anchor if started is None else started, outcome, end)
+    final = _agreed((o["state"], o["reason"]) for o in before if o["at"] == last_at)
+    if started is None or final is None or last_at < started:
+        return _Attempt(lane_id, lane, start, "unknown", None, started)
+    outcome = _outcome(*final)
+    if outcome not in _TIMED:
+        return _Attempt(lane_id, lane, start, outcome, None, started)
+    changed = max((o["at"] for o in before if (o["state"], o["reason"]) != final), default=None)
+    finished = _agreed(o.get("finished_at") for o in before if o["at"] == last_at)
+    end = finished if finished is not None else min(
+        o["at"] for o in before if (o["state"], o["reason"]) == final and (changed is None or o["at"] > changed))
+    if not started <= end <= last_at:
+        return _Attempt(lane_id, lane, start, "unknown", None, started)
+    return _Attempt(lane_id, lane, start, outcome, end, started)
 
 
 def build(observations: Iterable[dict], *, repo: str, since: datetime, until: datetime) -> LaneHealth:
@@ -128,7 +146,7 @@ def build(observations: Iterable[dict], *, repo: str, since: datetime, until: da
                 group["attempt_seconds"][attempt.outcome] += attempt.end - attempt.start
         group["first_outcomes"][tries[0].outcome] += 1
         group["final_outcomes"][tries[-1].outcome] += 1
-        if tries[-1].end is not None:
+        if tries[0].started is not None and tries[-1].end is not None:
             group["timed_lanes"] += 1
             group["lane_seconds"] += tries[-1].end - tries[0].start
     return LaneHealth({key: Tally(**{name: dict(value) if isinstance(value, Counter) else value
