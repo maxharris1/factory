@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import urllib.request
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
@@ -36,6 +37,7 @@ from lib.qa_lane_measure import (
     measure,
 )
 from lib.qa_observations import DETAIL_CAP
+from tests.test_qa_dashboard_lane import boot, ready_url
 
 REV_A = "a" * 40
 REV_B = "b" * 40
@@ -1277,3 +1279,147 @@ def test_lane_probes_and_target_validate_fixture_fields(tmp_path: Path) -> None:
         LaneProbes(restore="backup")
     with pytest.raises(ValueError, match="baseline"):
         LaneTarget(baseline={"items": (2, "digest")})
+
+
+@pytest.fixture
+def dashboard_lane(tmp_path: Path, env: dict[str, str]) -> Iterator[SimpleNamespace]:
+    if not HAS_PROC_STAT:
+        pytest.skip("/proc/self/stat unavailable")
+    lane = tmp_path / "lane-a"
+    proc = boot(tmp_path, QA_LANE_DIR=str(lane))
+    try:
+        url = ready_url(proc)
+        handle = claim(lane / "run", "orch.db", lane="lane-a", run_id="run-1", env=env)
+        qa_fixture_db.snapshot(handle, env=env)
+        baseline = qa_fixture_db.aggregate(handle, env=env)
+        binding = _binding(tmp_path, owner=ScratchOwner.read(proc.pid, handle, env=env))
+        artifacts = lane / "artifacts"
+        artifacts.mkdir()
+        target = LaneTarget(
+            base_url=url, handle=handle, artifact_dir=artifacts, browser=True, env=env, baseline=baseline
+        )
+        yield SimpleNamespace(
+            url=url, handle=handle, baseline=baseline, binding=binding, target=target, artifacts=artifacts
+        )
+    finally:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate(timeout=5)
+        assert proc.poll() is not None
+
+
+def _lane_page(url: str) -> _Page:
+    def fetch(target: str) -> Any:
+        with urllib.request.urlopen(target, timeout=5) as response:
+            return _main_document(response.status, target)
+
+    return _Page([_response(200), _console()], main=fetch)
+
+
+def _lane_probes(lane: SimpleNamespace, **overrides: Any) -> LaneProbes:
+    return LaneProbes(**{"open_page": _opener(_lane_page(lane.url)), **overrides})
+
+
+def test_local_lane_measures_each_capability(dashboard_lane: SimpleNamespace, env: dict[str, str]) -> None:
+    lane = dashboard_lane
+    binding, target, handle = lane.binding, lane.target, lane.handle
+    qa = _qa_config(profile="none")
+
+    measurement = measure(binding, target, qa, probes=_lane_probes(lane))
+
+    tables = len(lane.baseline)
+    assert [item.capability for item in measurement.measured] == PROBE_ORDER
+    assert _statuses(measurement) == dict.fromkeys(PROBE_ORDER, caps.MEASURED)
+    assert _reasons(measurement) == {
+        caps.APP_SERVICES: f"owner pid {binding.owner.pid} live; http 200",
+        caps.BROWSER: "navigate ok (1 responses, 1 console)",
+        caps.ARTIFACTS: "wrote and read back 32 bytes",
+        caps.DATASTORE: f"{tables} tables match claim baseline",
+        caps.FIXTURES: f"reset restored {tables} tables to claim baseline",
+    }
+    manifest = measurement.manifest
+    assert manifest is not None and manifest.complete and manifest.parity and manifest.origin == "dispatched"
+    assert manifest.scratch is not None
+    assert {str(handle.root), str(handle.db), str(lane.artifacts)} <= set(manifest.scratch.paths)
+    assert accept(measurement, binding) is measurement
+
+    pre_launch = replace(binding, owner=replace(binding.owner, started=binding.owner.started - 1))
+    stale = measure(pre_launch, target, qa, probes=_lane_probes(lane))
+    assert (_statuses(stale)[caps.APP_SERVICES], _reasons(stale)[caps.APP_SERVICES]) == (
+        caps.UNAVAILABLE,
+        "scratch owner changed",
+    )
+    verdict = accept(stale, binding)
+    assert isinstance(verdict, Stale) and verdict.fields == ("owner",)
+
+    for change, inapplicable in [
+        ({"browser": False}, {caps.BROWSER}),
+        ({"base_url": None}, {caps.APP_SERVICES, caps.BROWSER}),
+        ({"handle": None}, {caps.DATASTORE, caps.FIXTURES}),
+    ]:
+        statuses = _statuses(measure(binding, replace(target, **change), qa, probes=_lane_probes(lane)))
+        assert {name for name, status in statuses.items() if status == caps.INAPPLICABLE} == inapplicable
+        assert {name for name, status in statuses.items() if status != caps.INAPPLICABLE} == set(
+            PROBE_ORDER
+        ) - inapplicable
+
+    with sqlite3.connect(handle.db) as conn:
+        conn.execute("UPDATE feeder_items SET title = 'drift' WHERE rowid = (SELECT MIN(rowid) FROM feeder_items)")
+    conn.close()
+    drifted = measure(binding, target, qa, probes=_lane_probes(lane))
+    assert (_statuses(drifted)[caps.DATASTORE], _reasons(drifted)[caps.DATASTORE]) == (
+        caps.UNAVAILABLE,
+        "stale rows in 1 tables",
+    )
+    assert _statuses(drifted)[caps.FIXTURES] == caps.MEASURED
+
+    assert qa_fixture_db.aggregate(handle, env=env) == lane.baseline
+    assert "qa_reset_probe" not in qa_fixture_db.tables(handle, env=env)
+    assert _leftover_probe_files(lane.artifacts) == []
+
+
+def test_local_lane_real_playwright_browser(dashboard_lane: SimpleNamespace) -> None:
+    pytest.importorskip("playwright")
+    lane = dashboard_lane
+
+    measurement = measure(lane.binding, lane.target, _qa_config(profile="none"))
+
+    assert _statuses(measurement)[caps.BROWSER] == caps.MEASURED, _reasons(measurement)[caps.BROWSER]
+    assert measurement.observations is not None
+    (report,) = measurement.observations.browser
+    assert any(event["kind"] == "navigation" for event in report["observed"])
+    assert report["instrumentation"]["response"] == caps.MEASURED
+    assert report["instrumentation"]["console"] == caps.MEASURED
+
+
+def _leak_title(handle: LaneHandle, env: Any) -> None:
+    with qa_fixture_db.open_readwrite(handle, env=env) as conn:
+        conn.execute("UPDATE feeder_items SET title = ?", (f"{RAW_QUERY} {SECRET}",))
+        conn.commit()
+
+
+def test_receipt_omits_rows_and_queries(dashboard_lane: SimpleNamespace, env: dict[str, str]) -> None:
+    lane = dashboard_lane
+    with qa_fixture_db.open_readonly(lane.handle, env=env) as conn:
+        titles = [title for (title,) in conn.execute("SELECT title FROM feeder_items") if title]
+    assert titles
+
+    measurement = measure(
+        lane.binding, lane.target, _qa_config(profile="none"), probes=_lane_probes(lane, mutate=_leak_title)
+    )
+
+    assert _statuses(measurement)[caps.FIXTURES] == caps.MEASURED
+    observations, manifest = measurement.observations, measurement.manifest
+    assert observations is not None and manifest is not None
+    for record in observations.data:
+        qa_fixture_db.check_record(record)
+    dumped = json.dumps(
+        [measurement.receipt(), manifest.receipt(), observations.data, observations.browser]
+    )
+    digests = [stat.digest for stat in lane.baseline.values()]
+    banned = [*titles, SECRET, RAW_QUERY, "SELECT", "UPDATE", "INSERT", "CREATE", *digests]
+    assert [word for word in banned if word in dumped] == []
+    assert all(len(item.reason) <= DETAIL_CAP and "\n" not in item.reason for item in measurement.measured)
