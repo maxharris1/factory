@@ -28,7 +28,7 @@ from lib.orch_yml import load_orch_yml
 from lib.qa_cloud import Detail, LaneRow, decide, s_id
 from lib.qa_lane_measure import LaneProbes, _parse_proc_stat_started
 from lib.qa_runners import UsageLimit
-from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, lane_prefix
+from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, VERDICT_NAME, lane_prefix
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.qa_fakes import FakeRunner
 from tests.qa_support import FakeStorage
@@ -296,7 +296,7 @@ def test_lane_investigate_stops_at_deadline(
     (True, 1, 60, "too little lane time for the budget and Hand-over"),
 ])
 def test_lane_investigate_records_scoped_receipt_after_result(
-    worker: Path, pilot: PostBoot, seed: bool, attempt: int, remaining: int, expected: str,
+    worker: Path, pilot: PostBoot, page: _RowsPage, seed: bool, attempt: int, remaining: int, expected: str,
 ) -> None:
     if seed:
         _seed(worker.parent)
@@ -306,6 +306,10 @@ def test_lane_investigate_records_scoped_receipt_after_result(
     assert record["offer"] == expected
     assert (record["investigation"] is not None) == (expected == "offered")
     receipt = record["receipt"]
+    if remaining < (EXPLORE["minutes"] + qa_exploration.HANDOVER_MARGIN_MINUTES) * 60:
+        assert receipt is None
+        assert page.visited == []
+        return
     started = _parse_proc_stat_started(Path("/proc/self/stat").read_bytes())
     assert receipt["binding"] == {
         "revision": HEAD, "run_id": SCOPE.run_id, "lane": "lane-1", "attempt": attempt,
@@ -497,6 +501,7 @@ class _RuntimeHarness:
         runners: tuple[str, ...] = ("claude-cloud",),
         fixtures_load: str | None = "make seed",
         exploration_enabled: bool = True,
+        timeout_minutes: int | None = None,
     ) -> None:
         self.root = tmp_path
         self.scratch = tmp_path / "scratch"
@@ -507,6 +512,8 @@ class _RuntimeHarness:
             "runners": list(runners),
             "lane": {"boot": "python app.py", "base_url": server},
         }
+        if timeout_minutes is not None:
+            qa_cfg["timeout_minutes"] = timeout_minutes
         for name in runners:
             qa_cfg[name.replace("-", "_")] = {"environment": "qa-x"}
         if fixtures_load is not None:
@@ -616,7 +623,7 @@ class _RuntimeHarness:
                 action="qa",
                 recipient="qa",
                 source_comment_id=f"c-{run_id}",
-                timeout_seconds=3600,
+                timeout_seconds=self.factory.qa.timeout_minutes * 60,
                 head=HEAD,
                 detail=json.dumps(detail),
             ),
@@ -699,7 +706,7 @@ def test_normal_worker_renders_post_boot_and_takes_in_scoped_receipt(
     assert "Exploration (optional)" not in brief_sections
 
     full_cmd = _command(brief_sections[SECTION])
-    assert full_cmd[:5] == ["timeout", "3m", "bin/orch", "qa", "lane-investigate"]
+    assert full_cmd[:5] == ["timeout", "2m", "bin/orch", "qa", "lane-investigate"]
     flags = dict(zip(full_cmd[5::2], full_cmd[6::2], strict=True))
     assert (flags["--commit"], flags["--run"], flags["--lane"], flags["--attempt"], flags["--runner"]) == (
         HEAD, row.run_id, row.lane_id, "1", "claude-cloud",
@@ -885,3 +892,192 @@ def test_post_boot_only_for_opted_in_first_head_cloud_lanes(
         assert len(fx.posted) == 1
         assert "Exploratory observations" not in fx.posted[0][1]
 
+
+@pytest.mark.parametrize("seeded", [True, False], ids=["seeded", "unseeded"])
+def test_late_proof_preserves_handover_when_below_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, seeded: bool,
+) -> None:
+    now = 1_765_800_000.0
+    mono = 10_000.0
+
+    def wall() -> float:
+        return now
+
+    def monotonic() -> float:
+        return mono
+
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page)
+    fx.worker.queue.clock = wall
+    monkeypatch.setattr(qa_command, "time", SimpleNamespace(time=wall, monotonic=monotonic))
+    detail = fx.enqueue()
+    fx.worker.tick()
+
+    [row] = fx.rows()
+    [lane] = fx.runners["claude-cloud"].launched
+    full_cmd = _command(sections(lane.brief)[SECTION])
+
+    prefix = lane_prefix(_REPO, row.run_id, row.lane_no)
+    fx.storage.objects[prefix + VERDICT_NAME] = json.dumps({
+        "run_id": row.run_id, "lane": row.lane_no, "commit": row.commit, "kind": row.kind,
+    }).encode()
+    if seeded:
+        fx.seed_lane(row.lane_id)
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder)
+
+    now = row.started_at + fx.factory.qa.timeout_minutes * 60 - 8.0
+    mono += fx.factory.qa.timeout_minutes * 60 - 8.0
+    orig_goto = page.goto
+    stalled = False
+
+    def slow_goto(url, *, timeout=None):
+        nonlocal now, mono, stalled
+        if not stalled:
+            stalled = True
+            now += 9.0
+            mono += 9.0
+            fx.worker.tick()
+        return orig_goto(url, timeout=timeout)
+
+    monkeypatch.setattr(page, "goto", slow_goto)
+
+    argv = full_cmd[3:]
+    argv[argv.index("--folder") + 1] = str(folder)
+    assert cli.main(argv) == 0
+    assert fx.runners["claude-cloud"].stopped == []
+
+    if fx.runners["claude-cloud"].status(row.agent_id) == "running":
+        fx.upload(row, folder)
+        fx.worker.tick()
+
+    assert len(fx.posted) == 1
+    _, body = fx.posted[0]
+    assert parse_comment(body).as_dict()["result"] == "PASS"
+    assert decide(fx.rows(), Detail.of(detail)).result == "PASS"
+    assert fx.rows()[0].state == "reported"
+    assert page.visited == []
+    assert full_cmd[:5] == ["timeout", "2m", "bin/orch", "qa", "lane-investigate"]
+    assert (
+        "Exploratory observations, lane 1 (advisory, not PASS/FAIL evidence): "
+        "declined: too little lane time for the budget and Hand-over"
+    ) in body
+
+
+@pytest.mark.parametrize("stage", ["measurement-overrun", "reset-overrun"])
+def test_optional_command_bounds_measurement_and_reset_to_handover_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, stage: str,
+) -> None:
+    now = 1_765_800_000.0
+    mono = 10_000.0
+
+    def wall() -> float:
+        return now
+
+    def monotonic() -> float:
+        return mono
+
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page)
+    fx.worker.queue.clock = wall
+    monkeypatch.setattr(qa_command, "time", SimpleNamespace(time=wall, monotonic=monotonic))
+    detail = fx.enqueue()
+    fx.worker.tick()
+
+    [row] = fx.rows()
+    [lane] = fx.runners["claude-cloud"].launched
+    full_cmd = _command(sections(lane.brief)[SECTION])
+    fx.seed_lane(row.lane_id)
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder)
+
+    remaining = (2 + qa_exploration.HANDOVER_MARGIN_MINUTES) * 60 + 5.0
+    elapsed_before = fx.factory.qa.timeout_minutes * 60 - remaining
+    now = row.started_at + elapsed_before
+    mono += elapsed_before
+
+    restore_after_overrun = False
+    orig_restore = qa_fixture_db.restore
+
+    if stage == "measurement-overrun":
+        orig_goto = page.goto
+
+        def slow_measure_goto(url, *, timeout=None):
+            nonlocal now, mono
+            now += 121.0
+            mono += 121.0
+            return orig_goto(url, timeout=timeout)
+
+        monkeypatch.setattr(page, "goto", slow_measure_goto)
+    else:
+        orig_click = page.click
+        in_probe = False
+
+        def overrun_click(*args, **kwargs):
+            nonlocal now, mono, in_probe
+            orig_click(*args, **kwargs)
+            in_probe = True
+            now += 126.0
+            mono += 126.0
+
+        def track_restore(handle, *, env=None):
+            nonlocal restore_after_overrun
+            if in_probe:
+                restore_after_overrun = True
+            return orig_restore(handle, env=env)
+
+        monkeypatch.setattr(page, "click", overrun_click)
+        monkeypatch.setattr(qa_fixture_db, "restore", track_restore)
+
+    argv = full_cmd[3:]
+    argv[argv.index("--folder") + 1] = str(folder)
+    assert cli.main(argv) == 0
+
+    record = json.loads((folder / "exploration/measurement.json").read_bytes())
+    if stage == "measurement-overrun":
+        assert record["offer"] == "too little lane time for the budget and Hand-over"
+        assert record["receipt"] is None
+        assert page.actions == []
+    else:
+        assert record["offer"] == "offered"
+        assert record["investigation"]["stopped"] == "time-budget"
+        assert record["investigation"]["reset_verified"] is False
+        assert not restore_after_overrun
+
+    assert fx.runners["claude-cloud"].stopped == []
+    fx.upload(row, folder)
+    fx.worker.tick()
+    assert len(fx.posted) == 1
+    assert parse_comment(fx.posted[0][1]).as_dict()["result"] == "PASS"
+    assert decide(fx.rows(), Detail.of(detail)).result == "PASS"
+    assert fx.rows()[0].state == "reported"
+
+
+def test_deadline_guard_interrupts_blocking_call_in_real_time() -> None:
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        with qa_command._deadline_guard(started + 0.08, time.monotonic):
+            time.sleep(2.0)
+    assert time.monotonic() - started < 1.0
+
+
+@pytest.mark.parametrize(("timeout_minutes", "exploration"), [
+    (6, {"minutes": 2, "actions": 1, "action": "read", "scenarios": ["qa-1"], "reset": "make seed"}),
+    (30, {"minutes": 16, "actions": 1, "action": "read", "scenarios": ["qa-1"], "reset": "make seed"}),
+    (60, {"minutes": 2, "actions": 1, "action": "write", "scenarios": ["qa-1"], "reset": "make seed"}),
+], ids=["budget-exceeds-reserve", "budget-exceeds-half", "write-action"])
+def test_post_boot_skips_infeasible_budget_or_write_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
+    timeout_minutes: int, exploration: dict,
+) -> None:
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page, timeout_minutes=timeout_minutes)
+    fx.enqueue(exploration=exploration)
+    fx.worker.tick()
+
+    [lane] = fx.runners["claude-cloud"].launched
+    assert POST_BOOT_HEADING not in lane.brief
+    [row] = fx.rows()
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder)
+    fx.upload(row, folder)
+    fx.worker.tick()
+    assert len(fx.posted) == 1
+    assert "Exploratory observations" not in fx.posted[0][1]

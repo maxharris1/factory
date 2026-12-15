@@ -1720,9 +1720,12 @@ class QaWorker:
         return (
             self.environment_manifest is None
             and config is not None
+            and config.action == "read"
             and plan.qa.exploration is not None
             and row.kind == "head"
             and row.attempt == 1
+            and config.minutes * 2 <= plan.qa.timeout_minutes
+            and config.minutes + qa_exploration.HANDOVER_MARGIN_MINUTES < plan.qa.timeout_minutes
             and bool(plan.qa.fixtures_load and plan.qa.fixtures_load.strip())
             and runner in _POST_BOOT_RUNNERS
             and bool(qa_exploration.offered_probes(config, scenarios, lane=row.lane_id, attempt=row.attempt))
@@ -1752,7 +1755,7 @@ class QaWorker:
             attempt=row.attempt,
             runner=runner,
             deadline_epoch=self.queue.now() + plan.qa.timeout_minutes * 60,
-            timeout_minutes=min(config.minutes + 1, plan.qa.timeout_minutes),
+            timeout_minutes=min(config.minutes, plan.qa.timeout_minutes - qa_exploration.HANDOVER_MARGIN_MINUTES),
             request=request,
         )
 

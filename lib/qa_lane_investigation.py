@@ -22,7 +22,9 @@ from lib.factory_md import QaConfig
 from lib.qa_charter import Capture, Probe
 from lib.qa_exploration import Observation
 from lib.qa_fixture_db import LaneHandle
-from lib.qa_lane_measure import LaneBinding, LaneMeasurement, LaneTarget, gate_exploration, loopback_origin
+from lib.qa_lane_measure import (
+    DeadlineExceeded, LaneBinding, LaneMeasurement, LaneTarget, gate_exploration, loopback_origin,
+)
 from lib.qa_storage import RESULT_CAP, RESULT_NAME
 
 _RESULT_STATUSES = frozenset({"PASS", "ISSUES", "BLOCKED"})
@@ -32,6 +34,7 @@ _HASH_CHUNK = 65536
 _HEX_LOWER = frozenset("0123456789abcdef")
 _WRITE_PROBES = frozenset(probe.id for probe in qa_charter.CATALOG if probe.writes)
 _SELECTION = "selection-rapid-switch"
+_RESET_RESERVE_SECONDS = 10.0
 ProbeRunner = Callable[[Probe, Path, float], Observation]
 T = TypeVar("T")
 
@@ -50,6 +53,7 @@ class InvestigationRequest:
     target: LaneTarget
     url: str
     requested: tuple[str, ...] = ()
+    command_deadline: float | None = None
 
     def __post_init__(self) -> None:
         if type(self.lane_no) is not int or self.lane_no < 1:
@@ -58,6 +62,10 @@ class InvestigationRequest:
             raise ValueError("work_dir must be a Path")
         if isinstance(self.lane_deadline, bool) or not isinstance(self.lane_deadline, (int, float)):
             raise ValueError("lane_deadline must be a time.monotonic() reading")
+        if self.command_deadline is not None and (
+            isinstance(self.command_deadline, bool) or not isinstance(self.command_deadline, (int, float))
+        ):
+            raise ValueError("command_deadline must be a time.monotonic() reading or None")
         if not isinstance(self.target, LaneTarget):
             raise ValueError("target must be a LaneTarget")
         if type(self.url) is not str:
@@ -353,6 +361,8 @@ def _check_isolated_reset(
         return Declined("claim-time baseline does not match the measured baseline")
     try:
         snapshot_stats = qa_fixture_db.snapshot_aggregate(handle, env=target.env)
+    except DeadlineExceeded:
+        raise
     except Exception as exc:
         return Declined(f"fixture isolation refused ({type(exc).__name__})")
     if snapshot_stats is None:
@@ -422,6 +432,11 @@ def check_eligibility(
     remaining = _remaining(request.lane_deadline, clock)
     if remaining is None or not qa_exploration.has_handover_reserve(remaining, gated.minutes):
         return Declined("too little lane time for the budget and Hand-over")
+    if request.command_deadline is not None:
+        reset_reserve = min(_RESET_RESERVE_SECONDS, gated.minutes * 60 / 4)
+        left = _remaining(request.command_deadline, clock)
+        if left is None or left <= reset_reserve:
+            return Declined("too little lane time for the budget and Hand-over")
 
     refused = _check_isolated_reset(request.binding, request.target, request.measurement)
     if refused is not None:
@@ -515,21 +530,35 @@ def _valid_artifact(work_dir: Path, name: str) -> bool:
 
 
 def _reset_and_verify(
-    request: InvestigationRequest, command: str, restore: RestoreFn, readback_check: ReadbackCheck | None
+    request: InvestigationRequest,
+    command: str,
+    restore: RestoreFn,
+    readback_check: ReadbackCheck | None,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> ResetReport:
     handle, env = request.target.handle, request.target.env
     baseline = request.measurement.measured_baseline
     assert handle is not None and baseline is not None
+    if deadline is not None and clock() >= deadline:
+        return ResetReport(True, command, 1, False, "fixture reset skipped (handover reserve)")
     try:
         restore(handle, env=env)
+    except DeadlineExceeded:
+        return ResetReport(True, command, 1, False, "fixture reset timed out")
     except Exception as exc:
         return ResetReport(True, command, 1, False, f"fixture reset failed ({type(exc).__name__})")
 
+    if deadline is not None and clock() >= deadline:
+        return ResetReport(True, command, 0, False, "reset readback skipped (handover reserve)")
     try:
         after = qa_fixture_db.aggregate(handle, env=env)
         evidence = qa_fixture_db.evidence(handle, baseline, after)
         qa_fixture_db.check_record(evidence)
         changed = qa_fixture_db.compare(baseline, after)
+    except DeadlineExceeded:
+        return ResetReport(True, command, 0, False, "reset readback timed out")
     except Exception as exc:
         return ResetReport(True, command, 0, False, f"reset readback failed ({type(exc).__name__})")
 
@@ -537,8 +566,12 @@ def _reset_and_verify(
         detail = f"reset left {len(changed)} table{'s' if len(changed) != 1 else ''} changed"
         return ResetReport(True, command, 0, False, detail, evidence)
     if readback_check is not None:
+        if deadline is not None and clock() >= deadline:
+            return ResetReport(True, command, 0, False, "readback check skipped (handover reserve)", evidence)
         try:
             ok = readback_check(handle, env=env)
+        except DeadlineExceeded:
+            return ResetReport(True, command, 0, False, "readback check timed out", evidence)
         except Exception as exc:
             return ResetReport(True, command, 0, False, f"readback check failed ({type(exc).__name__})", evidence)
         if ok is not True:
@@ -575,11 +608,19 @@ def investigate(
     offer = eligible.offer
     start = end = clock()
     started_at = datetime.now(UTC)
-    deadline = min(start + offer.minutes * 60, request.lane_deadline - qa_exploration.HANDOVER_MARGIN_MINUTES * 60)
+    reserve_deadline = request.lane_deadline - qa_exploration.HANDOVER_MARGIN_MINUTES * 60
+    if request.command_deadline is not None:
+        reset_reserve = min(_RESET_RESERVE_SECONDS, offer.minutes * 60 / 4)
+        deadline = min(start + offer.minutes * 60, min(reserve_deadline, request.command_deadline) - reset_reserve)
+        reset_deadline: float | None = reserve_deadline
+    else:
+        deadline = min(start + offer.minutes * 60, reserve_deadline)
+        reset_deadline = None
     actions = 0
     observations = []
     stopped = "charter-done"
     cleanup_error = None
+    hard_timeout = False
     try:
         for probe in eligible.probes:
             run = runners.get(probe.id)
@@ -600,6 +641,10 @@ def investigate(
                     stopped = "probe-error"
                     break
                 observations.append(asdict(outcome))
+            except DeadlineExceeded:
+                stopped = "time-budget"
+                hard_timeout = True
+                break
             except TimeoutError:
                 stopped = "time-budget"
                 break
@@ -613,12 +658,20 @@ def investigate(
                 break
     finally:
         try:
-            if cleanup is not None:
+            if cleanup is not None and not hard_timeout and (reset_deadline is None or clock() < reset_deadline):
                 cleanup()
+        except DeadlineExceeded:
+            hard_timeout = True
+            cleanup_error = "DeadlineExceeded"
         except Exception as exc:
             cleanup_error = type(exc).__name__
         finally:
-            reset = _reset_and_verify(request, offer.reset, restore, readback_check)
+            if hard_timeout:
+                reset = ResetReport(True, offer.reset, 1, False, "fixture reset skipped (handover reserve)")
+            else:
+                reset = _reset_and_verify(
+                    request, offer.reset, restore, readback_check, deadline=reset_deadline, clock=clock,
+                )
 
     ended_at = started_at + timedelta(seconds=end - start)
     binding = request.binding
