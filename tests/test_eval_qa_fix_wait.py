@@ -1,6 +1,8 @@
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
+from itertools import combinations_with_replacement, product
 from pathlib import Path
 
 import pytest
@@ -51,18 +53,35 @@ class Snapshot:
                         " (?, ?, 'qa-job', 1, 'head', 1, '[]', ?, 'base', 'codex', 'reported', ?, ?)",
                         f"{run_id}-{lane_attempt}", run_id, head, lane_attempt, T0 + start)
 
-    def fix(self, job_id, comment, *, created, finished=None, attempt=1, head=H1, ticket="7", requeues=(),
-            event="requeued"):
+    def job(self, job_id, comment, created, finished, *, action, recipient, repo=PROJECT, ticket="7",
+            head=H1, attempt=1, timeout=3600):
         self._write("INSERT INTO jobs (id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,"
                     " timeout_seconds, generation, attempt, head, state, created_at, last_activity_at, finished_at)"
-                    " VALUES (?, ?, ?, ?, 'fix', 'claude', ?, 3600, 1, ?, ?, ?, ?, ?, ?)",
-                    job_id, job_id, PROJECT, ticket, comment, attempt, head,
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
+                    job_id, job_id, repo, ticket, action, recipient, comment, timeout, attempt, head,
                     "running" if finished is None else "done", T0 + created, T0 + created,
                     None if finished is None else T0 + finished)
+
+    def fix(self, job_id, comment, *, created, finished=None, attempt=1, head=H1, ticket="7", requeues=(),
+            event="requeued"):
+        self.job(job_id, comment, created, finished, action="fix", recipient="claude",
+                 ticket=ticket, head=head, attempt=attempt)
         for at in requeues:
             self._write("INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail,"
                         " recorded_at) VALUES (?, ?, ?, 'fix', 'claude', ?, '', ?)",
                         job_id, PROJECT, ticket, event, T0 + at)
+
+    def worker(self, job, created, placed, finished, *, action="build", recipient="claude"):
+        self.job(job, "other", created, finished, action=action, recipient=recipient, repo="other/project")
+        if placed is not None:
+            self._write("CREATE TABLE IF NOT EXISTS account_placements"
+                        " (job_id TEXT, account TEXT, harness TEXT, device TEXT, placed_at REAL)")
+            self._write("INSERT INTO account_placements VALUES (?, 'account', ?, 'mac', ?)",
+                        job, recipient, T0 + placed)
+
+    def ci(self, job, queued, done, *, head=H1):
+        self._write("INSERT INTO ci_job_history (repo, ticket_id, job_id, head, queued_at, completed_at, seen_at)"
+                    " VALUES (?, '7', ?, ?, ?, ?, ?)", PROJECT, job, head, T0 + queued, T0 + done, T0 + done)
 
 
 @pytest.fixture
@@ -273,3 +292,98 @@ def test_snapshot_without_review_tables_is_refused(tmp_path):
         db.execute("CREATE TABLE jobs (id TEXT)")
     with pytest.raises(eval_qa_fix_wait.EvalQaFixWaitError, match="verdict_heads"):
         eval_qa_fix_wait.collect(path, PROJECT, SINCE, UNTIL)
+
+
+def _partition(snap, slots=1):
+    return eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL, slots={"claude": slots})["partition"]
+
+
+def test_partition_same_timestamps_different_free_workers(snap):
+    snap.verdict("r")
+    snap.qa("qa", start=-100, finish=360, result="PASS")
+    snap.fix("fix", "r", created=400)
+    snap.worker("plan", 0, 50, None, action="plan")
+    snap.worker("review", 0, 0, None, action="review")
+    snap.worker("elsewhere", 0, 0, None, recipient="codex")
+
+    assert _partition(snap, 1) == dict(overlap=300, qa_only=0, other_blocker=0, no_capacity=300, unknown=0)
+    assert _partition(snap, 2) == dict(overlap=300, qa_only=300, other_blocker=0, no_capacity=0, unknown=0)
+    assert eval_qa_fix_wait.collect(snap.path, PROJECT)["partition"] == dict(
+        overlap=300, qa_only=0, other_blocker=0, no_capacity=0, unknown=300)
+
+
+def test_partition_unions_runs_and_blockers_and_clips_missing_placement(snap):
+    snap.verdict("r")
+    snap.qa("a", start=-10, finish=190, state="stale")
+    snap.qa("retry", start=150, finish=300, attempt=2, state="stale")
+    snap.qa("b", start=320, finish=400)
+    snap.fix("fix", "r", created=410)
+    snap.worker("busy", 0, 90, 240)
+    snap.worker("missing", 260, None, 360)
+    snap.ci("pending", 100, 140, head=H1[:9])
+    snap.ci("also", 130, 160)
+    snap.ci("unrelated", 0, 400, head=H2)
+    for state, at in [("review", 0), ("blocked", 150), ("awaiting-ok", 180)]:
+        snap._write("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at, source)"
+                    " VALUES (?, '7', ?, ?, 'test')", PROJECT, state, T0 + at)
+
+    assert _partition(snap) == dict(overlap=320, qa_only=90, other_blocker=80, no_capacity=70, unknown=80)
+
+
+def test_partition_comment_only_cannot_establish_idle_time(snap):
+    snap.verdict("r", handled=300)
+    snap.verdict("later", at=450, verdict="APPROVE", handled=500)
+    assert _partition(snap) == dict(overlap=0, qa_only=0, other_blocker=0, no_capacity=0, unknown=0)
+
+
+def test_partition_same_work_counts_shared_seconds_once(snap):
+    snap.verdict("r1", handled=10)
+    snap.verdict("r2", at=15, handled=30)
+    snap.qa("qa", finish=100)
+    snap.fix("f1", "r1", created=100)
+    snap.fix("f2", "r2", created=110)
+    snap.verdict("other", ticket="9", handled=10)
+    snap.qa("independent", finish=100, ticket="9")
+    snap.fix("f3", "other", created=100, ticket="9")
+    assert _partition(snap)["qa_only"] == 180
+
+
+def test_partition_dispatch_before_handled_uses_verdict_clock_and_recorded_timeout(snap):
+    snap.verdict("r", at=30, handled=632)
+    snap.qa("late", start=0, finish=800, result="FAIL")
+    snap.fix("fix", "r", created=631)
+    assert _partition(snap)["unknown"] == 601
+    snap.job("qa-job", "ready", 0, 800, action="qa", recipient="qa", timeout=600)
+    assert _partition(snap) == dict(overlap=601, qa_only=600, other_blocker=0, no_capacity=0, unknown=1)
+
+
+def test_partition_sums_to_overlap(snap):
+    snap.verdict("r", handled=1)
+    snap.qa("qa", finish=5)
+    snap.fix("f", "r", created=5)
+    with closing(snap.connect()) as db:
+        review, = eval_qa_fix_wait.join(db, PROJECT, None, None)
+    run, = review.qa_runs
+    for pair in product(combinations_with_replacement(range(7), 2), repeat=2):
+        runs = tuple(replace(run, run_id=str(i), started_at=T0 + a, finished_at=T0 + b)
+                     for i, (a, b) in enumerate(pair))
+        spans = eval_qa_fix_wait.partition(replace(review, qa_runs=runs), (), (), 1, T0 + 10)
+        expected = sum(any(a <= second < b for a, b in pair) for second in range(1, 5))
+        assert sum(span.end - span.start for span in spans) == expected
+
+
+def test_partition_missing_history_cannot_rule_out_blockers(snap):
+    snap.verdict("r")
+    snap.qa("qa", finish=100)
+    snap.fix("f", "r", created=100)
+    snap._write("DROP TABLE ci_job_history")
+    assert _partition(snap)["unknown"] == 40
+
+
+def test_partition_missing_fix_and_later_head_never_establish_idle_time(snap):
+    snap.verdict("r")
+    snap.qa("qa", finish=100)
+    assert _partition(snap)["unknown"] == 40
+    snap.qa("newer", head=H2, start=80, finish=150)
+    snap.fix("f", "r", created=100)
+    assert _partition(snap)["unknown"] == 40
