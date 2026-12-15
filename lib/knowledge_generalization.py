@@ -1,8 +1,9 @@
-"""Sanitize one verified local engineering lesson into a pending, reviewable general proposal.
+"""Sanitize one verified local engineering lesson into a reviewable general proposal, and publish it once approved.
 
 A proposal carries no origin identifiers, private copy, evidence URLs or user
-data; provenance lives only in the separate OriginAuditLink. Nothing here
-writes to a KnowledgeStore: publishing a proposal is a later, human-reviewed step.
+data; provenance lives only in the separate OriginAuditLink. Publishing needs a
+trusted reviewer's approval of the exact proposal digest, and writes the
+provenance as an audit claim scoped to the origin project alone.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from lib.knowledge_claims import (
     ClaimResolutionQuery,
     ClaimRevision,
     ClaimScope,
+    ClaimSource,
     ClaimState,
     KnowledgeClaim,
     KnowledgeClaimError,
@@ -40,6 +42,10 @@ from lib.secret_scan import PATTERNS as SECRET_PATTERNS
 GENERALIZATION_VERSION = 1
 GENERAL_KEY_PREFIX = "general."
 PROPOSAL_ID_PREFIX = "general-prop-"
+LESSON_ID_PREFIX = "general-"
+AUDIT_ID_PREFIX = "general-audit-"
+AUDIT_KEY_PREFIX = "audit.generalization."
+PUBLISHER_ACTOR = "knowledge-generalization"
 
 LessonKind = Literal["engineering_technique", "product_preference"]
 
@@ -586,3 +592,159 @@ def propose_generalization(
         source_recorded_at=claim.source.recorded_at,
     )
     return GeneralizationDraft(proposal=proposal, origin_link=origin_link)
+
+
+@dataclass(frozen=True)
+class GeneralizationApproval:
+    """A trusted reviewer's sign-off on one exact proposal digest and the protections it raises."""
+
+    proposal_id: str
+    proposal_digest: str
+    reviewer: str
+    approved_at: datetime
+    acknowledged_protections: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.proposal_digest, str) or _DIGEST.fullmatch(self.proposal_digest) is None:
+            raise EligibilityError("approval names an invalid proposal_digest")
+        if self.proposal_id != f"{PROPOSAL_ID_PREFIX}{self.proposal_digest[:32]}":
+            raise EligibilityError("approval proposal_id does not match its digest")
+        if not isinstance(self.reviewer, str) or not self.reviewer.strip():
+            raise EligibilityError("approval requires a reviewer")
+        if not isinstance(self.approved_at, datetime) or self.approved_at.utcoffset() is None:
+            raise EligibilityError("approved_at must be a timezone-aware datetime")
+        object.__setattr__(self, "approved_at", _utc_now(self.approved_at))
+        acknowledged = _strings(self.acknowledged_protections, "acknowledged_protections")
+        if any(_PROTECTED_REASON.fullmatch(reason) is None for reason in acknowledged):
+            raise EligibilityError("approval acknowledges an unknown protection")
+        object.__setattr__(self, "acknowledged_protections", tuple(sorted(set(acknowledged))))
+
+
+@dataclass(frozen=True)
+class PublishedLesson:
+    lesson: KnowledgeClaim
+    audit_claim: KnowledgeClaim
+    human_review_flags: tuple[str, ...]
+
+
+def _audit_claim(draft: GeneralizationDraft, approval: GeneralizationApproval, lesson_id: str) -> KnowledgeClaim:
+    link = draft.origin_link
+    digest = link.proposal_digest
+    revision = link.source_revision
+    record = {
+        "version": link.version,
+        "lesson_claim_id": lesson_id,
+        "reviewer": approval.reviewer,
+        "approved_at": approval.approved_at.isoformat(),
+        "proposal_id": link.proposal_id,
+        "proposal_digest": digest,
+        "origin_project_id": link.origin_project_id,
+        "origin_repo_key": link.origin_repo_key,
+        "source_claim_id": link.source_claim_id,
+        "source_claim_key": link.source_claim_key,
+        "source_url": link.source_url,
+        "source_recorded_at": link.source_recorded_at.isoformat(),
+        "source_revision": {
+            "version": revision.version,
+            "git_sha": revision.git_sha,
+            "ref": revision.ref,
+            "content_hash": revision.content_hash,
+        },
+    }
+    return KnowledgeClaim(
+        claim_id=ClaimId(f"{AUDIT_ID_PREFIX}{digest[:32]}"),
+        scope=ClaimScope.for_project(link.origin_project_id),
+        claim_key=f"{AUDIT_KEY_PREFIX}{digest[:32]}",
+        statement=json.dumps(record, sort_keys=True),
+        source=ClaimSource(
+            kind="human_decision", actor=approval.reviewer, ref=link.proposal_id, recorded_at=approval.approved_at
+        ),
+        authority=ClaimAuthority.VERIFIED_FACT,
+        revision=revision,
+        evidence=(
+            *link.source_evidence,
+            ClaimEvidence(
+                kind="decision_record",
+                locator=link.proposal_id,
+                summary="general lesson publication approved",
+                digest=f"sha256:{digest}",
+                observed_at=approval.approved_at,
+            ),
+        ),
+    )
+
+
+def _lesson_claim(proposal: GeneralizationProposal, approval: GeneralizationApproval) -> KnowledgeClaim:
+    content_hash = f"sha256:{proposal.proposal_digest}"
+    return KnowledgeClaim(
+        claim_id=ClaimId(f"{LESSON_ID_PREFIX}{proposal.proposal_digest[:32]}"),
+        scope=ClaimScope.for_global(),
+        claim_key=proposal.lesson_key,
+        statement=proposal.statement,
+        source=ClaimSource(
+            kind="human_decision", actor=PUBLISHER_ACTOR, ref=proposal.proposal_id, recorded_at=approval.approved_at
+        ),
+        authority=ClaimAuthority.VERIFIED_FACT,
+        revision=ClaimRevision(version=1, content_hash=content_hash),
+        evidence=(
+            ClaimEvidence(
+                kind="decision_record",
+                locator=proposal.proposal_id,
+                summary="approved general lesson",
+                digest=content_hash,
+                observed_at=approval.approved_at,
+            ),
+        ),
+    )
+
+
+def _check_unpublished(store: KnowledgeStore, lesson: KnowledgeClaim, audit: KnowledgeClaim) -> None:
+    """Refuse to overwrite a revoked or differently approved row, or to put a second active lesson on one key."""
+    wanted = {claim.claim_id: claim_fingerprint(claim) for claim in (lesson, audit)}
+    for stored in store.all_claims():
+        if stored.claim_id in wanted:
+            if claim_fingerprint(stored) != wanted[stored.claim_id]:
+                raise EligibilityError(f"{stored.claim_id} already holds a different, revoked or edited claim")
+        elif (
+            stored.scope.kind == "global"
+            and stored.claim_key == lesson.claim_key
+            and stored.state is ClaimState.ACTIVE
+        ):
+            raise EligibilityError(f"another active global claim already holds {lesson.claim_key}")
+
+
+def publish_general_lesson(
+    candidate: GeneralizationCandidate,
+    approval: GeneralizationApproval,
+    *,
+    trusted: TrustedSettings,
+    store: KnowledgeStore,
+    now: datetime | None = None,
+) -> PublishedLesson:
+    """Re-run every proposal gate, then record the origin-only audit claim followed by the global lesson.
+
+    The audit claim is written first so a crash between the two writes leaves a private orphan, never an
+    unaudited global lesson; retrying the same approval completes the publication idempotently.
+    """
+    if not isinstance(approval, GeneralizationApproval):
+        raise EligibilityError(f"expected GeneralizationApproval, got {type(approval).__name__}")
+    if not isinstance(store, KnowledgeStore):
+        raise EligibilityError("publishing requires a KnowledgeStore")
+    eval_at = _utc_now(now)
+    if not isinstance(trusted, TrustedSettings) or approval.reviewer not in trusted.reviewers:
+        raise EligibilityError("approval reviewer is not trusted")
+    if not candidate.source_claim.source.recorded_at <= approval.approved_at <= eval_at:
+        raise EligibilityError("approval must fall between the source recording and now")
+    draft = propose_generalization(candidate, trusted=trusted, store=store, now=eval_at)
+    proposal = draft.proposal
+    if (approval.proposal_id, approval.proposal_digest) != (proposal.proposal_id, proposal.proposal_digest):
+        raise EligibilityError("approval does not cover the current proposal")
+    if set(approval.acknowledged_protections) != set(proposal.protected_reasons):
+        raise EligibilityError("approval must acknowledge exactly the proposal's protected reasons")
+
+    lesson = _lesson_claim(proposal, approval)
+    audit = _audit_claim(draft, approval, lesson.claim_id)
+    _check_unpublished(store, lesson, audit)
+    store.record(audit)
+    store.record(lesson)
+    return PublishedLesson(lesson=lesson, audit_claim=audit, human_review_flags=proposal.protected_reasons)
