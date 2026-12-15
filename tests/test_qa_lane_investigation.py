@@ -4,6 +4,7 @@ import json
 import math
 import sqlite3
 import threading
+import urllib.parse
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -243,6 +244,8 @@ def lane(tmp_path: Path, server: str) -> SimpleNamespace:
         scenarios=(TICKETS,),
         work_dir=work_dir,
         lane_deadline=NOW + RESERVE,
+        target=target,
+        url=server,
     )
     return SimpleNamespace(
         env=env, handle=handle, baseline=baseline, target=target, probes=probes, request=request, work_dir=work_dir
@@ -258,12 +261,37 @@ def test_eligible_on_a_safe_lane(lane: SimpleNamespace) -> None:
     result = check_eligibility(lane.request, clock=lambda: NOW)
 
     assert isinstance(result, Eligible)
+    assert lane.request.url == lane.target.base_url
     assert result.offer.reset == QA.fixtures_load
     ids = [probe.id for probe in result.probes]
     assert "selection-rapid-switch" in ids
     assert len(ids) == len(set(ids))
     assert set(ids) == qa_exploration.offered_probes(EXPLORE, (TICKETS,), lane="lane-a")
     assert not any(probe.writes for probe in result.probes)
+
+    subpath = check_eligibility(
+        replace(lane.request, url=f"{lane.target.base_url}tickets/1?tab=detail"), clock=lambda: NOW
+    )
+    assert subpath == result
+    _assert_untouched(lane)
+
+
+def test_requested_probes_limit_eligible(lane: SimpleNamespace) -> None:
+    full = check_eligibility(lane.request, clock=lambda: NOW)
+    assert isinstance(full, Eligible)
+    offered_ids = [probe.id for probe in full.probes]
+    assert len(offered_ids) >= 2
+
+    single = check_eligibility(replace(lane.request, requested=("selection-rapid-switch",)), clock=lambda: NOW)
+    assert isinstance(single, Eligible)
+    assert [probe.id for probe in single.probes] == ["selection-rapid-switch"]
+    assert not any(probe.writes for probe in single.probes)
+
+    reordered = check_eligibility(
+        replace(lane.request, requested=(offered_ids[-1], offered_ids[0], offered_ids[-1])), clock=lambda: NOW
+    )
+    assert isinstance(reordered, Eligible)
+    assert [probe.id for probe in reordered.probes] == [offered_ids[0], offered_ids[-1]]
     _assert_untouched(lane)
 
 
@@ -285,6 +313,195 @@ def _raw_result(raw: bytes) -> Callable[[SimpleNamespace], InvestigationRequest]
 
 def _request(**changes: object) -> Callable[[SimpleNamespace], InvestigationRequest]:
     return lambda lane: replace(lane.request, **changes)
+
+
+def _target(**changes: object) -> Callable[[SimpleNamespace], InvestigationRequest]:
+    return lambda lane: replace(lane.request, target=replace(lane.target, **changes))
+
+
+def _other_run_handle(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, target=replace(lane.target, handle=replace(lane.handle, run_id="run-2")))
+
+
+def _other_lane_handle(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, target=replace(lane.target, handle=replace(lane.handle, lane="lane-b")))
+
+
+def _other_root_handle(lane: SimpleNamespace) -> InvestigationRequest:
+    other_root = lane.handle.root.parent / "lane-other"
+    other_db = other_root / "run" / "orch.db"
+    other_db.parent.mkdir(parents=True)
+    sqlite3.connect(other_db).close()
+    other = qa_fixture_db.claim(other_root, "run/orch.db", lane="lane-a", run_id="run-1", env=lane.env)
+    return replace(lane.request, target=replace(lane.target, handle=other))
+
+
+def _check_refused(lane: SimpleNamespace) -> InvestigationRequest:
+    lane.handle = qa_fixture_db.claim(lane.handle.root, "run/orch.db", lane="lane-a", run_id="run-2", env=lane.env)
+    return lane.request
+
+
+def _port_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    port = 1 if parts.port == 65535 else (parts.port or 80) + 1
+    return replace(lane.request, url=f"http://{parts.hostname}:{port}/")
+
+
+def _forged_port_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    port = 1 if parts.port == 65535 else (parts.port or 80) + 1
+    unmeasured = f"http://{parts.hostname}:{port}/"
+    return replace(lane.request, url=unmeasured, target=replace(lane.target, base_url=unmeasured))
+
+
+def _forged_host_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    unmeasured = f"http://localhost:{parts.port}/"
+    return replace(lane.request, url=unmeasured, target=replace(lane.target, base_url=unmeasured))
+
+
+def _target_port_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    port = 1 if parts.port == 65535 else (parts.port or 80) + 1
+    return replace(lane.request, target=replace(lane.target, base_url=f"http://{parts.hostname}:{port}/"))
+
+
+def _unmeasured_app_services(lane: SimpleNamespace) -> InvestigationRequest:
+    measurement = measure(lane.request.binding, replace(lane.target, base_url=None), QA, probes=lane.probes)
+    assert {item.capability: item.status for item in measurement.measured}[caps.APP_SERVICES] == caps.INAPPLICABLE
+    return replace(lane.request, measurement=measurement)
+
+
+def _missing_measured_origin(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, measurement=replace(lane.request.measurement, measured_origin=None))
+
+
+def _missing_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    next(lane.handle.root.glob(".fixture-baseline-*.db")).unlink()
+    return lane.request
+
+
+def _corrupt_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    next(lane.handle.root.glob(".fixture-baseline-*.db")).write_bytes(b"not sqlite")
+    return lane.request
+
+
+def _empty_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    next(lane.handle.root.glob(".fixture-baseline-*.db")).write_bytes(b"")
+    return lane.request
+
+
+def _corrupt_page_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    snap = next(lane.handle.root.glob(".fixture-baseline-*.db"))
+    raw = bytearray(snap.read_bytes())
+    assert len(raw) >= 8192
+    raw[4096:8192] = b"\xff" * 4096
+    snap.write_bytes(bytes(raw))
+    return lane.request
+
+
+def _stale_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("DELETE FROM tickets")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.executemany("INSERT INTO tickets (id, title) VALUES (?, ?)", [(1, "first"), (2, "second")])
+        conn.commit()
+    return lane.request
+
+
+def _mutated_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'mutated' WHERE id = 1")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'first' WHERE id = 1")
+        conn.commit()
+    return lane.request
+
+
+def _extra_table_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("CREATE TABLE extra (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("DROP TABLE extra")
+        conn.commit()
+    return lane.request
+
+
+def _empty_schema_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("DROP TABLE tickets")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY, title TEXT)")
+        conn.executemany("INSERT INTO tickets (id, title) VALUES (?, ?)", [(1, "first"), (2, "second")])
+        conn.commit()
+    return lane.request
+
+
+def _missing_observations(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, measurement=replace(lane.request.measurement, observations=None))
+
+
+def _missing_measured_baseline(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, measurement=replace(lane.request.measurement, measured_baseline=None))
+
+
+def _same_count_replacement_baseline(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'reseeded' WHERE id = 1")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    reseeded_baseline = qa_fixture_db.aggregate(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'first' WHERE id = 1")
+        conn.commit()
+    return replace(lane.request, target=replace(lane.target, baseline=reseeded_baseline))
+
+
+def _forged_baseline_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("DELETE FROM tickets")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    forged_baseline = qa_fixture_db.aggregate(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.executemany("INSERT INTO tickets (id, title) VALUES (?, ?)", [(1, "first"), (2, "second")])
+        conn.commit()
+    return replace(lane.request, target=replace(lane.target, baseline=forged_baseline))
+
+
+def _symlinked_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    snap = next(lane.handle.root.glob(".fixture-baseline-*.db"))
+    moved = lane.handle.root.parent / "moved-baseline.db"
+    snap.rename(moved)
+    snap.symlink_to(moved)
+    return lane.request
+
+
+def _host_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    return replace(lane.request, url=f"http://localhost:{parts.port}/")
+
+
+def _https_target(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    return replace(lane.request, url=f"https://{parts.hostname}:{parts.port}/")
+
+
+def _userinfo_target(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    return replace(lane.request, url=f"http://user@{parts.hostname}:{parts.port}/")
+
+
+def _control_char_target(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, url=f"{lane.target.base_url}\n")
 
 
 def _missing_result(lane: SimpleNamespace) -> InvestigationRequest:
@@ -357,6 +574,88 @@ def _reset_left_changes(lane: SimpleNamespace) -> InvestigationRequest:
             _request(qa=replace(QA, fixtures_load=None)), "fixture reset is not measured", id="reset-unmeasured"
         ),
         pytest.param(_request(scenarios=(HEALTH,)), "no runnable probe", id="no-runnable-probe"),
+        pytest.param(_target(handle=None), "no fixture handle", id="no-handle"),
+        pytest.param(_other_run_handle, "fixture handle belongs to another lane or run", id="other-run-handle"),
+        pytest.param(_other_lane_handle, "fixture handle belongs to another lane or run", id="other-lane-handle"),
+        pytest.param(_other_root_handle, "fixture handle belongs to another lane or run", id="other-root-handle"),
+        pytest.param(_target(baseline=None), "no claim-time baseline", id="no-baseline"),
+        pytest.param(_check_refused, "fixture isolation refused (FixtureRefused)", id="check-refused"),
+        pytest.param(_missing_baseline_snapshot, "no fixture baseline snapshot", id="missing-baseline-snapshot"),
+        pytest.param(_corrupt_baseline_snapshot, "no fixture baseline snapshot", id="corrupt-baseline-snapshot"),
+        pytest.param(_empty_baseline_snapshot, "no fixture baseline snapshot", id="empty-baseline-snapshot"),
+        pytest.param(
+            _corrupt_page_baseline_snapshot, "no fixture baseline snapshot", id="corrupt-page-baseline-snapshot"
+        ),
+        pytest.param(
+            _stale_baseline_snapshot,
+            "fixture baseline snapshot does not match claim-time baseline",
+            id="stale-baseline-snapshot",
+        ),
+        pytest.param(
+            _mutated_baseline_snapshot,
+            "fixture baseline snapshot does not match claim-time baseline",
+            id="mutated-baseline-snapshot",
+        ),
+        pytest.param(
+            _extra_table_baseline_snapshot,
+            "fixture baseline snapshot does not match claim-time baseline",
+            id="extra-table-baseline-snapshot",
+        ),
+        pytest.param(
+            _empty_schema_baseline_snapshot,
+            "fixture baseline snapshot does not match claim-time baseline",
+            id="empty-schema-baseline-snapshot",
+        ),
+        pytest.param(
+            _missing_observations,
+            "claim-time baseline does not match the measured baseline",
+            id="missing-observations",
+        ),
+        pytest.param(
+            _missing_measured_baseline,
+            "no measured baseline",
+            id="missing-measured-baseline",
+        ),
+        pytest.param(
+            _same_count_replacement_baseline,
+            "claim-time baseline does not match the measured baseline",
+            id="same-count-replacement-baseline",
+        ),
+        pytest.param(
+            _forged_baseline_mismatch,
+            "claim-time baseline does not match the measured baseline",
+            id="forged-baseline-mismatch",
+        ),
+        pytest.param(
+            _symlinked_baseline_snapshot, "fixture isolation refused (FixtureRefused)", id="symlinked-baseline-snapshot"
+        ),
+        pytest.param(_target(base_url=None), "no measured lane origin", id="no-measured-origin"),
+        pytest.param(_unmeasured_app_services, "no measured lane origin", id="unmeasured-app-services"),
+        pytest.param(_missing_measured_origin, "no measured lane origin", id="missing-measured-origin"),
+        pytest.param(_port_mismatch, "target is not the measured lane origin", id="port-mismatch"),
+        pytest.param(_forged_port_mismatch, "target is not the measured lane origin", id="forged-port-mismatch"),
+        pytest.param(_forged_host_mismatch, "target is not the measured lane origin", id="forged-host-mismatch"),
+        pytest.param(_target_port_mismatch, "target is not the measured lane origin", id="target-port-mismatch"),
+        pytest.param(_target(base_url="http://example.com/"), "target is not loopback http", id="target-non-loopback"),
+        pytest.param(_host_mismatch, "target is not the measured lane origin", id="host-mismatch"),
+        pytest.param(_request(url="http://example.com/"), "target is not loopback http", id="non-loopback"),
+        pytest.param(_https_target, "target is not loopback http", id="https-target"),
+        pytest.param(_userinfo_target, "target is not loopback http", id="userinfo-target"),
+        pytest.param(_control_char_target, "target is not loopback http", id="control-char-target"),
+        pytest.param(
+            _request(requested=("save-double-submit",)), "write probe refused: save-double-submit", id="write-probe"
+        ),
+        pytest.param(
+            _request(requested=("list-change-while-scrolled",)),
+            "write probe refused: list-change-while-scrolled",
+            id="list-write-probe",
+        ),
+        pytest.param(
+            _request(requested=("invented-probe",)), "probe outside the charter: invented-probe", id="unknown-probe"
+        ),
+        pytest.param(
+            _request(requested=("list-empty",)), "probe outside the charter: list-empty", id="unoffered-read-probe"
+        ),
     ],
 )
 def test_declines(
@@ -390,7 +689,53 @@ def test_reserve_boundary(lane: SimpleNamespace, deadline: float, eligible: bool
     _assert_untouched(lane)
 
 
+def test_declines_unmeasured_database_in_same_lane_root(lane: SimpleNamespace) -> None:
+    other_db = lane.handle.root / "run" / "other.db"
+    sqlite3.connect(other_db).close()
+    other = qa_fixture_db.claim(lane.handle.root, "run/other.db", lane="lane-a", run_id="run-1", env=lane.env)
+    qa_fixture_db.snapshot(other, env=lane.env)
+    request = replace(lane.request, target=replace(lane.target, handle=other))
+
+    assert check_eligibility(request, clock=lambda: NOW) == Declined(
+        "fixture handle does not match the measured database"
+    )
+    assert not (lane.work_dir / "exploration").exists()
+
+
+def test_in_place_baseline_mutation_declines_until_remeasured(lane: SimpleNamespace) -> None:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'reseeded' WHERE id = 1")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    reseeded = qa_fixture_db.aggregate(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'first' WHERE id = 1")
+        conn.commit()
+
+    lane.baseline["tickets"] = reseeded["tickets"]
+    assert check_eligibility(lane.request, clock=lambda: NOW) == Declined(
+        "claim-time baseline does not match the measured baseline"
+    )
+
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'reseeded' WHERE id = 1")
+        conn.commit()
+    fresh = measure(lane.request.binding, lane.target, QA, probes=lane.probes)
+    assert isinstance(check_eligibility(replace(lane.request, measurement=fresh), clock=lambda: NOW), Eligible)
+
+
 def test_request_rejects_invalid_fields(lane: SimpleNamespace) -> None:
-    for changes in ({"lane_no": 0}, {"lane_no": True}, {"work_dir": "work"}, {"lane_deadline": True}):
+    for changes in (
+        {"lane_no": 0},
+        {"lane_no": True},
+        {"work_dir": "work"},
+        {"lane_deadline": True},
+        {"target": "not-a-target"},
+        {"url": 123},
+        {"url": None},
+        {"requested": ["selection-rapid-switch"]},
+        {"requested": "selection-rapid-switch"},
+        {"requested": (123,)},
+    ):
         with pytest.raises(ValueError):
             replace(lane.request, **changes)
