@@ -149,6 +149,7 @@ class BaseCheck:
 
 
 CIJobStatus = Literal["queued", "in_progress", "completed"]
+DispatchOutcome = Literal["requested", "ambiguous", "moved"]
 RerunOutcome = Literal["requested", "running"]
 RunnerKind = Literal["self-hosted", "github-hosted", "none"]
 RunnerStatus = Literal["online", "offline"]
