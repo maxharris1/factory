@@ -68,6 +68,7 @@ from lib.commands.wait import (
 )
 from lib.commands.experiments import experiments_command
 from lib.commands.initiative import initiative_command
+from lib.commands.project import project_command
 from lib.commands.ops import (
     _accounts,
     _classify,
@@ -112,6 +113,7 @@ commands:
   eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
   experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
   initiative       preview ready layers, authorize staged publication, and inspect initiative evidence status
+  project          validate discovery records and project manifests
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -279,6 +281,13 @@ initiative status --spec PATH [--evidence PATH] [--acceptance PATH]
   atomically for safe --resume without duplicates, and leaves the graph
   inspectable on failed checks. Exits 0 on success, 1 on failed checks or
   unreadable inputs, and 2 on usage errors.
+
+project init --record PATH --manifest PATH --state DIR
+             [--orch PATH] [--features-dir DIR] [--json]
+  Validate a new project's discovery record and manifest against orch.yml
+  and feature maps. Registered repositories require adoption. On success,
+  write only DIR/progress.json and print a summary or the stored JSON.
+  Exits 0 on success, 1 on findings, and 2 on usage, configuration or I/O errors.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]
@@ -860,6 +869,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(experiments_command, argv[1:])
     if argv[0] == "initiative":
         return _call(initiative_command, argv[1:])
+    if argv[0] == "project":
+        return _call(project_command, argv[1:])
     if argv[0] == "log-message":
         return _call(_log_message, argv[1:])
     if argv[0] == "poll":
