@@ -155,7 +155,7 @@ weight} entry for each runner qa.runners names, each weight an integer from
 0 to 100 with a positive total. Weights are stored in QA_RUNNERS order,
 whatever order the YAML uses. It cannot be combined with shootout or with
 local-docker. Without it qa.runners keeps its order and its first runner
-stays primary. Nothing dispatches on it yet.
+stays primary.
 
 Unknown fields are errors by default, as check-config reads them. The
 poller, feeder and waiter read factory.md with strict=False (issue #288):
