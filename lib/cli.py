@@ -288,7 +288,10 @@ project init --record PATH --manifest PATH --state DIR
              [--orch PATH] [--features-dir DIR] [--json]
   Validate a new project's discovery record and manifest against orch.yml
   and feature maps. Registered repositories require adoption. On success,
-  write only DIR/progress.json and print a summary or the stored JSON.
+  write only DIR/progress.json, carrying forward recorded plan, approval,
+  apply and activation entries that still match the manifest, discovery and
+  plan digest, and print a summary or the stored JSON. Stderr names each
+  reused and dropped entry. A concurrent change to DIR/progress.json exits 2.
   Exits 0 on success, 1 on findings, and 2 on usage, configuration or I/O errors.
 
 project adopt --checkout DIR --state DIR [--manifest PATH] [--record PATH]
@@ -296,9 +299,10 @@ project adopt --checkout DIR --state DIR [--manifest PATH] [--record PATH]
   Inspect a registered local checkout read-only against orch.yml and an
   optional manifest (defaulting to import_registration) and discovery record,
   resolving journeys from --features-dir or the checkout's verify skill at
-  trusted_ref. On success, write only DIR/progress.json and print the
-  discovery report (or JSON with --json). Exits 0 on success, 1 on findings,
-  and 2 on usage, configuration, git or I/O errors.
+  trusted_ref. On success, write only DIR/progress.json, carrying forward
+  matching recorded entries as init does (a moved checkout head drops the
+  plan), and print the discovery report (or JSON with --json). Exits 0 on
+  success, 1 on findings, and 2 on usage, configuration, git or I/O errors.
 
 project plan --state DIR --profile {web,content,service,python,custom}
              [--mode {create,adopt}] [--visibility {private,public}]
@@ -306,9 +310,10 @@ project plan --state DIR --profile {web,content,service,python,custom}
              [--orch PATH] [--features-dir DIR] [--json]
   Preview creating or adopting a project from DIR/progress.json without
   contacting remotes or mutating checkouts or orch.yml. Saves the request,
-  serialized plan, digest and rendered dry run into DIR/progress.json
-  (dropping stale approval, apply and activation entries) and prints the
-  dry run (or JSON with --json). Exits 0 on success, 1 on manifest findings,
+  serialized plan, digest and rendered dry run into DIR/progress.json, keeps
+  approval, apply and activation entries when the digest is unchanged and
+  drops them otherwise, names both on stderr, and prints the dry run (or
+  JSON with --json). Exits 0 on success, 1 on manifest findings,
   and 2 on usage, configuration, git or I/O errors.
 
 project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]

@@ -65,7 +65,16 @@ from lib.ticket_check_git import GitCheckoutError, git_tree_blobs, resolve_check
 
 SECTIONS = ("Vision", "Users", "Exclusions", "Proof journeys", "Open decisions")
 _NAMES = {name.casefold(): name for name in SECTIONS}
-_STALE_PLAN_KEYS = ("approval", "apply", "activation")
+# A recorded stage survives only while each of its (own path, upstream path) values still match.
+_Stage = tuple[str, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]]
+_STAGES: tuple[_Stage, ...] = (
+    ("plan", ((("manifest_sha256",), ("manifest", "sha256")), (("plan", "revision"), ("discovery", "revision")))),
+    ("approval", ((("digest",), ("plan", "digest")),)),
+    ("apply", ((("digest",), ("plan", "digest")),)),
+    ("activation", ((("plan_digest",), ("plan", "digest")), (("manifest_sha256",), ("manifest", "sha256")))),
+)
+_REDO = {"plan": "plan", "approval": "apply", "apply": "apply", "activation": "activate"}
+_ABSENT = object()
 _DISCOVERY_MODES = {"init": CREATE, "adopt": ADOPT}
 _PLAN_NESTED_ITEMS: dict[str, type[Any]] = {
     "registration": RegistrationChange,
@@ -405,6 +414,49 @@ def _save_progress(path: Path, text: str, *, expected: str | None = None) -> boo
     return True
 
 
+def _at(value: object, path: tuple[str, ...], missing: object) -> object:
+    for key in path:
+        if not isinstance(value, dict) or key not in value:
+            return missing
+        value = value[key]
+    return value
+
+
+def _reconcile(progress: Mapping[str, Any], stages: tuple[_Stage, ...] = _STAGES) -> tuple[dict[str, Any], list[str]]:
+    kept = dict(progress)
+    dropped = []
+    for name, keys in stages:
+        if name in kept and any(_at(kept[name], own, _ABSENT) != _at(kept, up, None) for own, up in keys):
+            del kept[name]
+            dropped.append(name)
+    return kept, dropped
+
+
+def _report_stages(reused: list[str], dropped: list[str]) -> None:
+    if reused:
+        print(f"Reusing recorded {', '.join(reused)}", file=sys.stderr)
+    if dropped:
+        redo = ", ".join(dict.fromkeys(_REDO[name] for name in dropped))
+        print(f"Dropped stale {', '.join(dropped)} (re-run orch project {redo})", file=sys.stderr)
+
+
+def _save_carried(path: Path, progress: dict[str, Any], command: str, doing: str) -> dict[str, Any]:
+    try:
+        raw: str | None = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = None
+    try:
+        prior = _parse_progress(path, raw) if raw is not None else {}
+    except ValueError:
+        prior = {}
+    stages = {name: prior[name] for name, _ in _STAGES if name in prior}
+    kept, dropped = _reconcile({**progress, **stages})
+    if not _save_progress(path, json.dumps(kept, indent=2, sort_keys=True) + "\n", expected=raw):
+        raise ValueError(f"{path} changed while {doing}; run orch project {command} again")
+    _report_stages([name for name, _ in _STAGES if name in kept], dropped)
+    return kept
+
+
 def _format_adoption(report: AdoptionReport, path: Path) -> str:
     lines = [
         f"Adopted {report.project_id} ({report.repo} at {report.revision})",
@@ -461,10 +513,9 @@ def _init(args: argparse.Namespace) -> int:
             "record_sha256": sha256(record).hexdigest(),
         },
     }
-    text = json.dumps(progress, indent=2, sort_keys=True) + "\n"
-    _save_progress(path, text)
+    progress = _save_carried(path, progress, "init", "initializing")
     if args.json:
-        print(text, end="")
+        print(json.dumps(progress, indent=2, sort_keys=True))
     else:
         print(f"Validated {manifest.project_id}. Saved progress to {path}")
     return 0
@@ -526,7 +577,7 @@ def _adopt(args: argparse.Namespace) -> int:
             "revision": report.revision,
         },
     }
-    _save_progress(path, json.dumps(progress, indent=2, sort_keys=True) + "\n")
+    progress = _save_carried(path, progress, "adopt", "adopting")
     if args.json:
         print(json.dumps({"progress": progress, "report": asdict(report)}, indent=2, sort_keys=True))
     else:
@@ -541,6 +592,10 @@ def _load_progress(state: Path) -> dict[str, Any]:
 def _read_progress(state: Path) -> tuple[dict[str, Any], str]:
     progress_path = state / "progress.json"
     raw_progress = progress_path.read_text(encoding="utf-8")
+    return _parse_progress(progress_path, raw_progress), raw_progress
+
+
+def _parse_progress(progress_path: Path, raw_progress: str) -> dict[str, Any]:
     try:
         progress = json.loads(raw_progress)
     except json.JSONDecodeError as exc:
@@ -557,7 +612,7 @@ def _read_progress(state: Path) -> tuple[dict[str, Any], str]:
     discovery = progress.get("discovery")
     if discovery is not None and not isinstance(discovery, dict):
         raise ValueError(f"{progress_path}: invalid discovery record")
-    return progress, raw_progress
+    return progress
 
 
 def _recorded_plan(progress: Mapping[str, Any]) -> tuple[ProvisionPlan, ProvisionRequest]:
@@ -678,12 +733,13 @@ def _plan(args: argparse.Namespace) -> int:
         "dry_run": dry_run,
         "manifest_sha256": manifest_entry["sha256"],
     }
-    updated = dict(progress)
-    for key in _STALE_PLAN_KEYS:
-        updated.pop(key, None)
-    updated["plan"] = plan_record
+    updated, dropped = _reconcile({**progress, "plan": plan_record}, _STAGES[1:])
     if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=raw_progress):
         raise ValueError(f"{path} changed while planning; run orch project plan again")
+    previous = progress.get("plan")
+    same = isinstance(previous, dict) and previous.get("digest") == provision_plan.digest
+    reused = [f"plan {provision_plan.digest[:12]}"] if same else []
+    _report_stages([*reused, *(name for name, _ in _STAGES[1:] if name in updated)], dropped)
     if args.json:
         print(json.dumps(plan_record, indent=2, sort_keys=True))
     else:
