@@ -21,6 +21,7 @@ from lib.qa_fixture_db import (
     claim,
     compare,
     evidence,
+    has_snapshot,
     open_readonly,
     open_readwrite,
     restore,
@@ -30,7 +31,17 @@ from lib.qa_fixture_db import (
     write_evidence,
 )
 
-USES = ("check", "open_readonly", "open_readwrite", "tables", "rows", "aggregate", "snapshot", "restore")
+USES = (
+    "check",
+    "has_snapshot",
+    "open_readonly",
+    "open_readwrite",
+    "tables",
+    "rows",
+    "aggregate",
+    "snapshot",
+    "restore",
+)
 
 
 @pytest.fixture
@@ -62,7 +73,13 @@ def _use(use: str, handle: LaneHandle, env: dict[str, str]) -> None:
     if use == "check":
         check(handle, env=env)
         return
-    operations = {"tables": tables, "aggregate": aggregate, "snapshot": snapshot, "restore": restore}
+    operations = {
+        "has_snapshot": has_snapshot,
+        "tables": tables,
+        "aggregate": aggregate,
+        "snapshot": snapshot,
+        "restore": restore,
+    }
     if use in operations:
         operations[use](handle, env=env)
         return
@@ -796,3 +813,41 @@ def test_check_record_validates_standalone_records() -> None:
     for record in bad:
         with pytest.raises(FixtureRefused, match="unapproved evidence"):
             check_record(record)
+
+
+def test_has_snapshot_reports_availability_and_refuses_tampering(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed(handle, env, "a")
+    before = aggregate(handle, env=env)
+    before_files = sorted(p.name for p in handle.root.iterdir())
+
+    assert has_snapshot(handle, env=env) is False
+    assert sorted(p.name for p in handle.root.iterdir()) == before_files
+
+    snapshot(handle, env=env)
+    with_snap_files = sorted(p.name for p in handle.root.iterdir())
+    assert has_snapshot(handle, env=env) is True
+    assert sorted(p.name for p in handle.root.iterdir()) == with_snap_files
+    assert aggregate(handle, env=env) == before
+
+    snap = next(handle.root.glob(".fixture-baseline-*.db"))
+    snap.write_bytes(b"not sqlite")
+    assert has_snapshot(handle, env=env) is False
+
+    moved = tmp_path / "moved-baseline.db"
+    snap.rename(moved)
+    assert has_snapshot(handle, env=env) is False
+
+    snap.symlink_to(moved)
+    with pytest.raises(FixtureRefused, match="no isolation"):
+        has_snapshot(handle, env=env)
+    snap.unlink()
+
+    os.link(moved, snap)
+    with pytest.raises(FixtureRefused, match="no isolation"):
+        has_snapshot(handle, env=env)
+    snap.unlink()
+
+    snapshot(handle, env=env)
+    reclaimed = claim(handle.root, "fixture.db", lane="lane-a", run_id="run-2", env=env)
+    assert has_snapshot(reclaimed, env=env) is False

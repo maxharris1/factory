@@ -118,6 +118,27 @@ def snapshot(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> Non
             dst.close()
 
 
+def has_snapshot(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> bool:
+    """Whether this claim has a readable baseline snapshot."""
+    _verify(handle, os.environ if env is None else env)
+    baseline, exists = _baseline(handle)
+    if not exists:
+        return False
+    try:
+        conn = sqlite3.connect(baseline.as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:
+        return False
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.set_authorizer(_read_only)
+        _tables(conn)
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return True
+
+
 def restore(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> None:
     _verify(handle, os.environ if env is None else env)
     baseline, exists = _baseline(handle)

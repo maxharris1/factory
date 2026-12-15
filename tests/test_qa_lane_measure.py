@@ -1542,3 +1542,49 @@ def test_receipt_omits_rows_and_queries(dashboard_lane: SimpleNamespace, env: di
     banned = [*titles, SECRET, RAW_QUERY, "SELECT", "UPDATE", "INSERT", "CREATE", *digests]
     assert [word for word in banned if word in dumped] == []
     assert all(len(item.reason) <= DETAIL_CAP and "\n" not in item.reason for item in measurement.measured)
+
+
+def test_measure_binds_loopback_origin_and_validates_measurement(
+    dashboard_lane: SimpleNamespace, tmp_path: Path
+) -> None:
+    lane = dashboard_lane
+    qa = _qa_config(profile="none")
+    expected_origin = lane.target.base_url.rstrip("/")
+
+    measured = measure(lane.binding, lane.target, qa, probes=_lane_probes(lane))
+    assert measured.measured_origin == expected_origin
+    assert "measured_origin" not in measured.receipt()
+
+    no_url = measure(lane.binding, replace(lane.target, base_url=None), qa, probes=_lane_probes(lane))
+    assert _statuses(no_url)[caps.APP_SERVICES] == caps.INAPPLICABLE
+    assert no_url.measured_origin is None
+
+    failing = measure(lane.binding, lane.target, qa, probes=_lane_probes(lane, http_get=lambda _url: 503))
+    assert _statuses(failing)[caps.APP_SERVICES] == caps.UNAVAILABLE
+    assert failing.measured_origin is None
+
+    limited = measure(
+        replace(lane.binding, runner="claude-cloud"),
+        lane.target,
+        _qa_config("full-stack", boot="docker compose up"),
+        probes=_lane_probes(lane),
+    )
+    assert _statuses(limited)[caps.APP_SERVICES] == caps.UNAVAILABLE
+    assert limited.measured_origin is None
+
+    ipv6 = measure(
+        lane.binding,
+        replace(lane.target, base_url="http://[::1]:8080/health", browser=False),
+        qa,
+        probes=_lane_probes(lane, http_get=lambda _url: 200),
+    )
+    assert ipv6.measured_origin == "http://[::1]:8080"
+
+    binding = _binding(tmp_path)
+    app_ok = Measured(caps.APP_SERVICES, caps.MEASURED, "http 200", binding)
+    app_na = Measured(caps.APP_SERVICES, caps.INAPPLICABLE, "no base_url", binding)
+    with pytest.raises(ValueError, match="measured app services"):
+        LaneMeasurement(binding, (app_na,), measured_origin="http://127.0.0.1:8080")
+    for bad in ("http://example.com:80", "https://127.0.0.1:8080", "http://127.0.0.1:8080/", "http://127.0.0.1:0"):
+        with pytest.raises(ValueError, match="canonical loopback http origin"):
+            LaneMeasurement(binding, (app_ok,), measured_origin=bad)

@@ -69,6 +69,26 @@ def _clean_reason(text: object) -> str:
     return " ".join(redact(text).split())[:DETAIL_CAP]
 
 
+def loopback_origin(url: str) -> tuple[str, str, int] | None:
+    if type(url) is not str or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname
+    if parts.scheme != "http" or "@" in parts.netloc or host is None or host not in _LOOPBACK_HOSTS or port == 0:
+        return None
+    return parts.scheme, host, port or 80
+
+
+def _format_loopback_origin(origin: tuple[str, str, int]) -> str:
+    scheme, host, port = origin
+    netloc_host = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{netloc_host}:{port}"
+
+
 def _parse_proc_stat_started(raw: bytes) -> int:
     end = raw.rfind(b")")
     if end == -1:
@@ -162,6 +182,7 @@ class LaneMeasurement:
     measured: tuple[Measured, ...]
     observations: Observations | None = None
     manifest: EnvironmentManifest | None = None
+    measured_origin: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.binding, LaneBinding):
@@ -185,6 +206,12 @@ class LaneMeasurement:
             scope = (self.manifest.lane, self.manifest.run_id, self.manifest.runner, self.manifest.origin)
             if scope != (self.binding.lane, self.binding.run_id, self.binding.runner, self.binding.origin):
                 raise ValueError("manifest belongs to another lane, run, runner or origin")
+        if self.measured_origin is not None:
+            parsed = loopback_origin(self.measured_origin)
+            if parsed is None or self.measured_origin != _format_loopback_origin(parsed):
+                raise ValueError("measured_origin must be a canonical loopback http origin")
+            if not any(item.capability == caps.APP_SERVICES and item.status == MEASURED for item in self.measured):
+                raise ValueError("measured_origin requires measured app services")
 
     def receipt(self) -> dict[str, object]:
         receipt: dict[str, object] = {
@@ -371,19 +398,7 @@ class LaneProbes:
 
 
 def _is_loopback_http(url: str) -> bool:
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
-        return False
-    try:
-        parts = urllib.parse.urlsplit(url)
-        port = parts.port
-    except ValueError:
-        return False
-    return (
-        parts.scheme == "http"
-        and "@" not in parts.netloc
-        and parts.hostname in _LOOPBACK_HOSTS
-        and port != 0
-    )
+    return loopback_origin(url) is not None
 
 
 def _probe_app_services(binding: LaneBinding, target: LaneTarget, probes: LaneProbes) -> tuple[str, str]:
@@ -662,6 +677,12 @@ def measure(
             results[limit.name] = (UNAVAILABLE, limit.detail)
             evidence.pop(limit.name, None)
 
+    measured_origin: str | None = None
+    if results[caps.APP_SERVICES][0] == MEASURED and target.base_url is not None:
+        parsed_origin = loopback_origin(target.base_url)
+        if parsed_origin is not None:
+            measured_origin = _format_loopback_origin(parsed_origin)
+
     measured = tuple(Measured(name, *results[name], binding) for name in _PROBE_ORDER)
     observations = Observations(
         capabilities=tuple(Capability(item.capability, item.status, item.reason) for item in measured),
@@ -683,4 +704,10 @@ def measure(
         env=target.env,
         queue_db=target.queue_db,
     )
-    return LaneMeasurement(binding=binding, measured=measured, observations=observations, manifest=scoped)
+    return LaneMeasurement(
+        binding=binding,
+        measured=measured,
+        observations=observations,
+        manifest=scoped,
+        measured_origin=measured_origin,
+    )

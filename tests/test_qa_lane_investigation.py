@@ -347,6 +347,53 @@ def _port_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
     return replace(lane.request, url=f"http://{parts.hostname}:{port}/")
 
 
+def _forged_port_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    port = 1 if parts.port == 65535 else (parts.port or 80) + 1
+    unmeasured = f"http://{parts.hostname}:{port}/"
+    return replace(lane.request, url=unmeasured, target=replace(lane.target, base_url=unmeasured))
+
+
+def _forged_host_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    unmeasured = f"http://localhost:{parts.port}/"
+    return replace(lane.request, url=unmeasured, target=replace(lane.target, base_url=unmeasured))
+
+
+def _target_port_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    port = 1 if parts.port == 65535 else (parts.port or 80) + 1
+    return replace(lane.request, target=replace(lane.target, base_url=f"http://{parts.hostname}:{port}/"))
+
+
+def _unmeasured_app_services(lane: SimpleNamespace) -> InvestigationRequest:
+    measurement = measure(lane.request.binding, replace(lane.target, base_url=None), QA, probes=lane.probes)
+    assert {item.capability: item.status for item in measurement.measured}[caps.APP_SERVICES] == caps.INAPPLICABLE
+    return replace(lane.request, measurement=measurement)
+
+
+def _missing_measured_origin(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, measurement=replace(lane.request.measurement, measured_origin=None))
+
+
+def _missing_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    next(lane.handle.root.glob(".fixture-baseline-*.db")).unlink()
+    return lane.request
+
+
+def _corrupt_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    next(lane.handle.root.glob(".fixture-baseline-*.db")).write_bytes(b"not sqlite")
+    return lane.request
+
+
+def _symlinked_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    snap = next(lane.handle.root.glob(".fixture-baseline-*.db"))
+    moved = lane.handle.root.parent / "moved-baseline.db"
+    snap.rename(moved)
+    snap.symlink_to(moved)
+    return lane.request
+
+
 def _host_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
     parts = urllib.parse.urlsplit(lane.target.base_url)
     return replace(lane.request, url=f"http://localhost:{parts.port}/")
@@ -442,8 +489,19 @@ def _reset_left_changes(lane: SimpleNamespace) -> InvestigationRequest:
         pytest.param(_other_root_handle, "fixture handle belongs to another lane or run", id="other-root-handle"),
         pytest.param(_target(baseline=None), "no claim-time baseline", id="no-baseline"),
         pytest.param(_check_refused, "fixture isolation refused (FixtureRefused)", id="check-refused"),
+        pytest.param(_missing_baseline_snapshot, "no fixture baseline snapshot", id="missing-baseline-snapshot"),
+        pytest.param(_corrupt_baseline_snapshot, "no fixture baseline snapshot", id="corrupt-baseline-snapshot"),
+        pytest.param(
+            _symlinked_baseline_snapshot, "fixture isolation refused (FixtureRefused)", id="symlinked-baseline-snapshot"
+        ),
         pytest.param(_target(base_url=None), "no measured lane origin", id="no-measured-origin"),
+        pytest.param(_unmeasured_app_services, "no measured lane origin", id="unmeasured-app-services"),
+        pytest.param(_missing_measured_origin, "no measured lane origin", id="missing-measured-origin"),
         pytest.param(_port_mismatch, "target is not the measured lane origin", id="port-mismatch"),
+        pytest.param(_forged_port_mismatch, "target is not the measured lane origin", id="forged-port-mismatch"),
+        pytest.param(_forged_host_mismatch, "target is not the measured lane origin", id="forged-host-mismatch"),
+        pytest.param(_target_port_mismatch, "target is not the measured lane origin", id="target-port-mismatch"),
+        pytest.param(_target(base_url="http://example.com/"), "target is not loopback http", id="target-non-loopback"),
         pytest.param(_host_mismatch, "target is not the measured lane origin", id="host-mismatch"),
         pytest.param(_request(url="http://example.com/"), "target is not loopback http", id="non-loopback"),
         pytest.param(_https_target, "target is not loopback http", id="https-target"),
@@ -494,6 +552,19 @@ def test_reserve_boundary(lane: SimpleNamespace, deadline: float, eligible: bool
     else:
         assert result == Declined("too little lane time for the budget and Hand-over")
     _assert_untouched(lane)
+
+
+def test_declines_unmeasured_database_in_same_lane_root(lane: SimpleNamespace) -> None:
+    other_db = lane.handle.root / "run" / "other.db"
+    sqlite3.connect(other_db).close()
+    other = qa_fixture_db.claim(lane.handle.root, "run/other.db", lane="lane-a", run_id="run-1", env=lane.env)
+    qa_fixture_db.snapshot(other, env=lane.env)
+    request = replace(lane.request, target=replace(lane.target, handle=other))
+
+    assert check_eligibility(request, clock=lambda: NOW) == Declined(
+        "fixture handle does not match the measured database"
+    )
+    assert not (lane.work_dir / "exploration").exists()
 
 
 def test_request_rejects_invalid_fields(lane: SimpleNamespace) -> None:
