@@ -1016,10 +1016,27 @@ def unsigned_pack(rows: Sequence[LaneRow], detail: Detail) -> str | None:
     return None
 
 
+_UNRESOLVED_BASE = {
+    "inconclusive": "inconclusive at the base commit",
+    "needs-human": "needs human at the base commit",
+    "drift": "drift at the base commit",
+    "unverified": "unverified at the base commit",
+}
+
+
+def _unresolved_base_reason(outcome: str | None, *, unverified: bool) -> str:
+    if outcome in _UNRESOLVED_BASE:
+        return _UNRESOLVED_BASE[outcome]
+    if unverified:
+        return "unverified at the base commit"
+    return "no base result"
+
+
 def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
     latest = list(newest(rows).values())
     gaps: list[str] = [] if detail.ids else ["no scenarios"]
     unverified: set[str] = set()
+    base_unverified: set[str] = set()
     for row in latest:
         if row.state in GAPS:
             gap = f"lane {row.lane_no} ({row.kind}): {row.state}, {row.reason}"
@@ -1029,6 +1046,8 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
                 gap += f" ({missing})"
                 if row.kind == "head":
                     unverified.update(row.scenarios)
+                elif row.kind in _ON_BASE:
+                    base_unverified.update(row.scenarios)
             gaps.append(gap)
         elif row.state == "reported" and row.result is not None and row.result["status"] == "BLOCKED":
             gaps.append(f"lane {row.lane_no} ({row.kind}): reported BLOCKED")
@@ -1040,15 +1059,29 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
          _WORDS.get(head.get(item, ""), "Unverified" if item in unverified else "Not run"))
         for item in detail.ids
     )
-    findings = tuple(
-        f"- [blocking] {item} ({criterion}): failed at the head commit on a journey new in this pull request"
-        if item in detail.new
-        else f"- [follow-up] {item} ({criterion}): failed at the head commit and also on the base commit"
-        if base.get(item) == "failed"
-        else f"- [blocking] {item} ({criterion}): failed at the head commit and not on the base commit"
-        for item, criterion, word in table
-        if word == "Failed"
-    ) + tuple(
+    findings: list[str] = []
+    for item, criterion, word in table:
+        if word != "Failed":
+            continue
+        if item in detail.new:
+            findings.append(
+                f"- [blocking] {item} ({criterion}): failed at the head commit on a journey new in this pull request"
+            )
+        elif base.get(item) == "verified":
+            findings.append(
+                f"- [blocking] {item} ({criterion}): failed at the head commit and not on the base commit"
+            )
+        elif base.get(item) == "failed":
+            findings.append(
+                f"- [follow-up] {item} ({criterion}): failed at the head commit and also on the base commit"
+            )
+        else:
+            reason = _unresolved_base_reason(base.get(item), unverified=item in base_unverified)
+            findings.append(
+                f"- [unresolved] {item} ({criterion}): failed at the head commit; base comparison unresolved ({reason})"
+            )
+            gaps.append(f"{item}: base comparison unresolved ({reason})")
+    findings.extend(
         f"- [drift] {item} ({criterion}): the verify skill or its map no longer matches the app; "
         "maintain-verification-skill owns it, not a product change"
         for item, criterion, word in table
@@ -1062,7 +1095,7 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
         result = "PARTIAL"
     else:
         result = "PASS"
-    return Decision(result, table, findings, tuple(gaps))
+    return Decision(result, table, tuple(findings), tuple(gaps))
 
 
 def asked(detail: Detail) -> tuple[AskedScenario, ...]:
