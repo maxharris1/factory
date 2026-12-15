@@ -31,12 +31,13 @@ from lib.browser_stream import FRAME_CAP, FrameStore
 from lib import cli
 from lib import device_pool
 from lib import lane_limit
+from lib import qa_provider_eval
 from lib import telemetry
 from lib import usage_readings
 from lib.commands import qa as qa_command
 from lib.brief.qa import SCENARIO_MARKER_TEMP
 from lib.dispatch.schema import ensure_qa_lanes
-from lib.factory_md import QaRunner
+from lib.factory_md import QaAllocation, QaRunner
 from lib.handoff import parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
 from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
@@ -49,6 +50,7 @@ from lib.qa_cloud import (
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
 from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, report_to_dict
+from lib.qa_runner_policy import decide_qa_runner
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
@@ -58,6 +60,7 @@ from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, Sto
 from lib.queue import QA_FALLBACK_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue, job_from_row
 from lib.dispatcher import Comment
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
+from tests.test_dispatcher import FakeSource
 from tests.qa_support import (
     HEAD_A,
     HEAD_B,
@@ -67,6 +70,7 @@ from tests.qa_support import (
     FakeStorage,
     bundle,
     Harness,
+    Thread,
     qa_config,
     qa_report,
     ready,
@@ -433,6 +437,7 @@ class Lab:
         *,
         lanes: int = 3,
         runners: tuple[str, ...] = ("claude-cloud",),
+        allocation: QaAllocation | None = None,
         cap: int = 10,
         shootout: bool = False,
         shares_usage_with: dict[str, str] | None = None,
@@ -441,7 +446,10 @@ class Lab:
         timeout_minutes: int = 5,
     ):
         qa = replace(qa_config(gate=gate, shootout=shootout), lanes=lanes, timeout_minutes=timeout_minutes)
-        qa = replace(qa, runners=tuple(item for name in runners for item in qa.runners if item.name == name))
+        qa = replace(
+            qa, runners=tuple(item for name in runners for item in qa.runners if item.name == name),
+            allocation=allocation,
+        )
         self.run = Harness(tmp_path, qa)
         self.backend = _backend()
         self.fakes: dict[str, RunnerDouble] = {
@@ -1950,6 +1958,143 @@ def test_no_secret_reaches_a_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     for lane in lab.launched():
         assert "hunter2-secret-value" not in repr(lane)
         assert lane.environment_name == "full-stack" and lane.base_ref == "main"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    "claude,cursor,app_ids,web_ids",
+    [(0, 100, ("1",), ("1",)), (95, 5, ("1", "39"), ("1", "15")), (50, 50, ("1", "6"), ("1", "2"))],
+    ids=["0/100", "95/5", "50/50"],
+)
+def test_allocation_reaches_the_assigned_provider_and_environment(
+    tmp_path: Path, claude: int, cursor: int, app_ids: tuple[str, ...], web_ids: tuple[str, ...]
+) -> None:
+    lab = Lab(tmp_path)
+    run = lab.run
+    weights = (("claude-cloud", claude), ("cursor-cloud", cursor))
+    projects = {}
+    threads = {}
+    expected = {}
+    for project, tickets in (("app", app_ids), ("web", web_ids)):
+        repo = f"acme/{project}"
+        qa = replace(
+            qa_config(gate="block"),
+            runners=tuple(QaRunner(name, f"{project}-{name}", f"model-{project}-{name}") for name, _ in weights),
+            allocation=QaAllocation(1, weights),
+        )
+        projects[repo] = replace(run.thread.base.factory, qa=qa)
+        lab.evidence[repo] = lab.evidence[REPO]
+        for ticket in tickets:
+            decision = decide_qa_runner(qa, repo, ticket)
+            assert decision is not None
+            expected[repo, ticket] = decision
+            thread = Thread(replace(
+                run.thread.base, repo=repo, ticket_id=ticket, pr_number=ticket, factory=projects[repo]
+            ))
+            thread.post(
+                f"ready-{project}-{ticket}", ready(HEAD_A, body=scenarios("qa-1")), at=run.now[0], head=HEAD_A
+            )
+            threads[repo, ticket] = thread
+        assert {expected[repo, t].selected for t in tickets} == {name for name, weight in weights if weight}
+
+    def poll() -> None:
+        snapshots = tuple(thread.snapshot() for thread in threads.values())
+        run.dispatcher.poll_once(FakeSource(*snapshots, github=snapshots))
+        run.now[0] += 30
+
+    poll()
+    for _ in threads:
+        review = run.queue.claim("codex")
+        assert review is not None
+        key = (review.request.repo, review.request.ticket_id)
+        comment_id = f"approve-{review.id}"
+        threads[key].post(comment_id, verdict(HEAD_A, "APPROVE"), at=run.now[0])
+        run.queue.finish(review.id, owner="codex", handoff_comment_id=comment_id)
+    poll()
+    jobs = run.qa_jobs()
+    poll()
+    assert run.qa_jobs() == jobs
+    assert len(jobs) == len(expected)
+    assert sorted(run.rows("SELECT repo, ticket_id, head, runner, arm FROM qa_runs")) == sorted(
+        (repo, ticket, HEAD_A, decision.selected, "primary") for (repo, ticket), decision in expected.items()
+    )
+    for repo, ticket, detail in run.rows("SELECT repo, ticket_id, detail FROM jobs WHERE action = 'qa'"):
+        job = json.loads(detail)
+        decision = expected[repo, ticket]
+        assert job["runner"] == decision.selected
+        assert job["assignment"] == decision.record()
+
+    lab.worker.factory = projects.__getitem__
+    lab.tick()
+    launches = {lane.lane_id: (name, lane) for name, fake in lab.fakes.items() for lane in fake.launched}
+    assert len(launches) == len(expected)
+    for repo, ticket, lane_id in run.rows(
+        "SELECT jobs.repo, jobs.ticket_id, qa_lanes.lane_id FROM qa_lanes JOIN jobs ON jobs.id = qa_lanes.job_id"
+    ):
+        name, lane = launches.pop(lane_id)
+        decision = expected[repo, ticket]
+        assert (lane.repo, name) == (repo, decision.selected)
+        assert (lane.environment_name, lane.model) == (decision.environment, decision.model)
+    assert not launches
+    report = qa_provider_eval.export(
+        db=tmp_path / "orch.db", until=datetime.fromtimestamp(run.now[0], timezone.utc), limit=10
+    )
+    assert len(report.jobs) == len(expected)
+    for row in report.jobs:
+        assert row.assignment_source == "allocation"
+        assert row.assigned == row.served
+        assert not row.fallback
+
+
+def test_allocation_survives_a_launch_fallback(tmp_path: Path) -> None:
+    lab = Lab(
+        tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"),
+        allocation=QaAllocation(1, (("claude-cloud", 100), ("cursor-cloud", 0))),
+    )
+    run = lab.run
+    _ready_thread(lab)
+    [original] = run.qa_jobs()
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    lab.tick(3)
+
+    [job] = run.qa_jobs()
+    assert job["assignment"] == original["assignment"]
+    assert run.rows("SELECT runner FROM qa_runs") == [("cursor-cloud",)]
+    [row] = qa_provider_eval.export(
+        db=tmp_path / "orch.db", until=datetime.fromtimestamp(run.now[0], timezone.utc), limit=10
+    ).jobs
+    assert (row.assignment_source, row.assigned, row.served, row.fallback) == (
+        "allocation", "claude-cloud", "cursor-cloud", True
+    )
+
+
+def test_allocation_never_moves_to_a_runner_absent_from_the_project(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, allocation=QaAllocation(1, (("claude-cloud", 100),)))
+    _ready_thread(lab)
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    lab.tick()
+
+    [job] = lab.run.qa_jobs()
+    assert job["state"] == "queued"
+    assert job["assignment"]["fallbacks"] == []
+    assert lab.fakes["cursor-cloud"].launched == []
+
+
+def test_unregistered_assignment_waits_while_historical_job_uses_its_payload_runner(tmp_path: Path) -> None:
+    lab = Lab(
+        tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"),
+        allocation=QaAllocation(1, (("claude-cloud", 0), ("cursor-cloud", 100))),
+    )
+    run = lab.run
+    _ready_thread(lab)
+    historical = lab.enqueue(ids=1, runner="claude-cloud")
+    lab.worker.runners = {"claude-cloud": lab.fakes["claude-cloud"]}
+    lab.tick()
+
+    assert run.rows("SELECT runner FROM qa_lanes WHERE job_id = ?", historical) == [("claude-cloud",)]
+    assert run.rows("SELECT state FROM jobs WHERE action = 'qa' AND id != ?", historical) == [("queued",)]
+    assert len(lab.fakes["claude-cloud"].launched) == 1
+    assert lab.fakes["cursor-cloud"].launched == []
 
 
 def test_no_runner_registered_claims_nothing(tmp_path: Path) -> None:
