@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from lib import eval_comment_pass, eval_review_advice, experiment_score
 from lib import review_disposition as rd
-from lib.eval_build_trial import BuildRequest
+from lib.eval_build_trial import Builder, BuildRequest, run_trial
 from lib.experiment_replay import as_of_input
 from lib.experiment_spec import (
     UNPINNED_VERSION_TOKENS,
@@ -42,8 +42,10 @@ DrawStatus = Literal["passed", "failed", "setup_failure", "timeout", "non_adhere
 DrawSource = Literal["double", "captured"]
 DRAW_STATUSES: tuple[DrawStatus, ...] = ("passed", "failed", "setup_failure", "timeout", "non_adherent", "unknown")
 DRAW_SOURCES: tuple[DrawSource, ...] = ("double", "captured")
-_USAGE_TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+_REQUIRED_USAGE_TOKEN_KEYS = ("input_tokens", "output_tokens")
+_OPTIONAL_USAGE_TOKEN_KEYS = ("cache_creation_input_tokens", "cache_read_input_tokens")
 _USAGE_FIELDS = ("tokens", "cost_usd", "seconds")
+_RULING_KEYS = frozenset({"item_id", "case_id", "repeat", "text"})
 
 
 @dataclass(frozen=True)
@@ -261,6 +263,27 @@ def _finite_number(value: object, name: str, *, nonneg: bool = False, strict_int
     return float(value) if nonneg else value
 
 
+def _normalize_ruling(
+    raw: Mapping[str, Any], *, case_id: str | None = None, repeat: int | None = None,
+) -> dict[str, Any]:
+    if not isinstance(raw, Mapping) or set(raw) != _RULING_KEYS:
+        raise ValueError("pending ruling must contain exactly item_id, case_id, repeat and text")
+    item_id, item_case, item_repeat, text = raw["item_id"], raw["case_id"], raw["repeat"], raw["text"]
+    if not isinstance(item_id, str) or not item_id.strip():
+        raise ValueError("pending ruling item_id must be a non-empty string")
+    if not isinstance(item_case, str) or not _CASE_ID.fullmatch(item_case):
+        raise ValueError(f"invalid pending ruling case_id {item_case!r}")
+    if case_id is not None and item_case != case_id:
+        raise ValueError(f"pending ruling case_id {item_case!r} does not match draw case_id {case_id!r}")
+    if not is_strict_int(item_repeat) or item_repeat < 1:
+        raise ValueError("pending ruling repeat must be an integer >= 1")
+    if repeat is not None and item_repeat != repeat:
+        raise ValueError(f"pending ruling repeat {item_repeat} does not match draw repeat {repeat}")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("pending ruling text must be a non-empty string")
+    return {"item_id": item_id, "case_id": item_case, "repeat": item_repeat, "text": text}
+
+
 @dataclass(frozen=True)
 class Draw:
     hypothesis: str
@@ -280,6 +303,8 @@ class Draw:
     source: DrawSource
     reason: str | None = None
     effort: str | None = None
+    audit_reasons: tuple[str, ...] = ()
+    pending_rulings: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         hypothesis = HYPOTHESES.get(self.hypothesis)
@@ -302,6 +327,11 @@ class Draw:
         object.__setattr__(self, "tokens", _finite_number(self.tokens, "tokens", nonneg=True, strict_int=True))
         object.__setattr__(self, "cost_usd", _finite_number(self.cost_usd, "cost_usd", nonneg=True))
         object.__setattr__(self, "seconds", _finite_number(self.seconds, "seconds", nonneg=True))
+        for field in _USAGE_FIELDS:
+            if field in cleaned:
+                top, out_val = getattr(self, field), cleaned[field]
+                if (top is None) != (out_val is None) or (top is not None and float(out_val) != float(top)):
+                    raise ValueError(f"draw outcomes[{field!r}] must match draw {field}")
         for field in ("input_sha256", "prompt_sha256"):
             val = getattr(self, field)
             if not isinstance(val, str) or not _SHA256.fullmatch(val):
@@ -310,13 +340,43 @@ class Draw:
             raise ValueError("draw harness and model must be valid and non-empty")
         if self.effort is not None and (not isinstance(self.effort, str) or not self.effort.strip()):
             raise ValueError("draw effort must be non-empty when set")
+        if isinstance(self.audit_reasons, (str, bytes)) or not isinstance(self.audit_reasons, Sequence):
+            raise ValueError("draw audit_reasons must be a sequence of strings")
+        cleaned_audit = tuple(dict.fromkeys(self.audit_reasons))
+        if any(not isinstance(r, str) or not r.strip() for r in cleaned_audit):
+            raise ValueError("draw audit_reasons entries must be non-empty strings")
+        object.__setattr__(self, "audit_reasons", cleaned_audit)
+        if isinstance(self.pending_rulings, (str, bytes)) or not isinstance(self.pending_rulings, Sequence):
+            raise ValueError("draw pending_rulings must be a sequence of ruling mappings")
+        cleaned_rulings = [
+            _normalize_ruling(item, case_id=self.case_id, repeat=self.repeat) for item in self.pending_rulings
+        ]
+        if len({item["item_id"] for item in cleaned_rulings}) != len(cleaned_rulings):
+            raise ValueError("draw pending_rulings has duplicate item_id")
+        if cleaned_rulings and not hypothesis.needs_blind_judgment:
+            raise ValueError(f"hypothesis {self.hypothesis!r} does not accept pending_rulings")
+        cleaned_rulings.sort(key=lambda item: item["item_id"])
+        object.__setattr__(self, "pending_rulings", tuple(MappingProxyType(item) for item in cleaned_rulings))
         if self.status == "passed" and self.reason is not None:
             raise ValueError("passed draw must not carry a failure reason")
+        if self.status == "passed" and cleaned_audit:
+            raise ValueError("passed draw must not carry audit reasons")
         if self.status != "passed" and (not isinstance(self.reason, str) or not self.reason.strip()):
             object.__setattr__(self, "reason", self.status)
 
     def to_dict(self) -> dict[str, Any]:
-        return {f.name: dict(self.outcomes) if f.name == "outcomes" else getattr(self, f.name) for f in fields(self)}
+        out: dict[str, Any] = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if f.name == "outcomes":
+                out[f.name] = dict(val)
+            elif f.name == "audit_reasons":
+                out[f.name] = list(val)
+            elif f.name == "pending_rulings":
+                out[f.name] = [dict(item) for item in val]
+            else:
+                out[f.name] = val
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> Draw:
@@ -325,7 +385,13 @@ class Draw:
         missing = [key for key in _DRAW_REQUIRED if key not in raw]
         if missing:
             raise ValueError(f"draw row missing fields: {', '.join(missing)}")
-        return cls(**{key: raw[key] for key in _DRAW_REQUIRED}, reason=raw.get("reason"), effort=raw.get("effort"))
+        return cls(
+            **{key: raw[key] for key in _DRAW_REQUIRED},
+            reason=raw.get("reason"),
+            effort=raw.get("effort"),
+            audit_reasons=raw.get("audit_reasons", ()),
+            pending_rulings=raw.get("pending_rulings", ()),
+        )
 
 
 @dataclass(frozen=True)
@@ -363,14 +429,16 @@ def _transcript_usage(transcript: Sequence[Mapping[str, Any]] | None) -> tuple[i
     tokens: int | None = None
     usage = result.get("usage")
     if isinstance(usage, Mapping):
-        if "total_tokens" in usage:
+        if "total_tokens" in usage and usage["total_tokens"] is not None:
             total = usage["total_tokens"]
             if is_strict_int(total) and total >= 0:
                 tokens = total
-        else:
-            present = [usage[k] for k in _USAGE_TOKEN_KEYS if k in usage]
-            if present and all(is_strict_int(v) and v >= 0 for v in present):
-                tokens = sum(present)
+        elif all(k in usage for k in _REQUIRED_USAGE_TOKEN_KEYS):
+            parts = [usage[k] for k in _REQUIRED_USAGE_TOKEN_KEYS] + [
+                usage[k] for k in _OPTIONAL_USAGE_TOKEN_KEYS if k in usage
+            ]
+            if all(is_strict_int(v) and v >= 0 for v in parts):
+                tokens = sum(parts)
     ms = result.get("duration_ms")
     seconds = float(ms) / 1000.0 if not isinstance(ms, bool) and isinstance(ms, (int, float)) and math.isfinite(ms) and ms >= 0 else None
     return tokens, seconds
@@ -414,30 +482,71 @@ def _validate_draws(prereg: Mapping[str, Any], draws: Sequence[Draw]) -> Hypothe
     return hypothesis
 
 
-def _comment_pass_status(arm: str, raw_status: str, helper: Mapping[str, Any]) -> tuple[DrawStatus, str | None]:
-    if raw_status in ("timeout", "setup_failure"):
-        return raw_status, raw_status
+def _assignment_rows(
+    prereg: Mapping[str, Any], hypothesis: Hypothesis, active_case_ids: Sequence[str], repeat: int,
+) -> list[tuple[str, tuple[str, str]]]:
+    expected_arms = set(hypothesis.arms)
+    rows: list[tuple[str, tuple[str, str]]] = []
+    seen: set[str] = set()
+    for row in prereg["assignment"]:
+        if row["repeat"] != repeat:
+            continue
+        case_id = str(row["case_id"])
+        order = tuple(str(arm) for arm in row["order"])
+        if case_id in seen:
+            raise ValueError(f"duplicate assignment for {case_id} repeat {repeat}")
+        if len(order) != 2 or set(order) != expected_arms:
+            raise ValueError(f"invalid assignment order {order!r} for {hypothesis.name}")
+        seen.add(case_id)
+        rows.append((case_id, (order[0], order[1])))
+    if seen != set(active_case_ids):
+        raise ValueError(f"preregistered assignment for repeat {repeat} does not match active cases")
+    return rows
+
+
+def _comment_pass_audit(arm: str, helper: Mapping[str, Any]) -> tuple[str, ...]:
+    reasons: list[str] = []
     if helper["crossover"]:
-        return "non_adherent", "crossover"
+        reasons.append("crossover")
     if helper["unconfirmed"]:
-        return "non_adherent", "unconfirmed-helper"
+        reasons.append("unconfirmed-helper")
     if arm == eval_comment_pass.BASELINE and helper["eligible"] and helper["status"] in ("omitted", "unknown"):
-        return "non_adherent", f"helper-{helper['status']}"
-    if helper["status"] == "unknown":
-        return "unknown", "helper-unknown"
-    return ("failed", "product_failure") if raw_status == "product_failure" else ("passed", None)
+        reasons.append(f"helper-{helper['status']}")
+    elif helper["status"] == "unknown":
+        reasons.append("helper-unknown")
+    return tuple(dict.fromkeys(reasons))
+
+
+def _comment_pass_status(
+    arm: str, raw_status: str, helper: Mapping[str, Any],
+) -> tuple[DrawStatus, str | None, tuple[str, ...]]:
+    audit_reasons = _comment_pass_audit(arm, helper)
+    if raw_status in ("timeout", "setup_failure"):
+        return raw_status, raw_status, audit_reasons
+    if raw_status == "product_failure":
+        return "failed", "product_failure", audit_reasons
+    is_non_adherent = (
+        helper["crossover"]
+        or helper["unconfirmed"]
+        or (arm == eval_comment_pass.BASELINE and helper["eligible"] and helper["status"] in ("omitted", "unknown"))
+    )
+    if is_non_adherent:
+        return "non_adherent", ",".join(audit_reasons), audit_reasons
+    if audit_reasons:
+        return "unknown", audit_reasons[0], audit_reasons
+    return "passed", None, ()
 
 
 def comment_pass_draws(
     prereg: Mapping[str, Any], study: eval_comment_pass.Study, runner: eval_comment_pass.Runner, *, source: DrawSource = "double",
 ) -> tuple[Draw, ...]:
-    _validate_prereg(prereg, "comment-pass")
+    hypothesis = _validate_prereg(prereg, "comment-pass")
     env = prereg["environment"]
     for key in ("model", "effort"):
         if [pin for pin in study.environment.tools if pin.startswith(f"{key}:")] != [f"{key}:{env[key]}"]:
             raise ValueError(f"study environment must pin {key}:{env[key]}")
     by_id = {case.work.id: (case, variant) for case, variant in zip(study.cases, study.variants, strict=True)}
-    active_cases, active_variants = [], []
+    active_by_id: dict[str, tuple[eval_comment_pass.Case, eval_comment_pass.Prompt]] = {}
     for case_id, meta in sorted(prereg["cases"].items()):
         eligibility = meta["eligibility"]
         if eligibility.startswith("excluded:"):
@@ -449,30 +558,41 @@ def comment_pass_draws(
             raise ValueError(f"case {case_id} control flag disagrees with preregistered eligibility {eligibility!r}")
         if as_of_input(case.record, case.work).sha256() != meta["input_sha256"]:
             raise ValueError(f"case {case_id} input_sha256 does not match preregistration")
-        active_cases.append(case)
-        active_variants.append(variant)
-    active_study = eval_comment_pass.Study(study.environment, tuple(active_cases), tuple(active_variants))
-    baseline_prompts = {case.work.id: case.prompt.sha256() for case in active_cases}
+        eval_comment_pass.check_isolation(case.prompt, variant)
+        active_by_id[case_id] = (case, variant)
+
     draws: list[Draw] = []
-
     for repeat in range(1, prereg["repeats"] + 1):
-        telemetry: dict[tuple[str, str], tuple[int | None, float | None]] = {}
+        for case_id, order in _assignment_rows(prereg, hypothesis, list(active_by_id), repeat):
+            case, variant = active_by_id[case_id]
+            runs: dict[str, eval_comment_pass.Run] = {}
+            telemetry: dict[str, tuple[int | None, float | None]] = {}
 
-        def wrapped(prompt: eval_comment_pass.Prompt, request: BuildRequest) -> eval_comment_pass.Run:
-            run = runner(prompt, request)
-            cid = str(request.inputs.record["id"])
-            arm = eval_comment_pass.BASELINE if prompt.sha256() == baseline_prompts.get(cid) else eval_comment_pass.VARIANT
-            telemetry[(cid, arm)] = _transcript_usage(run.transcript)
-            return run
+            def make_builder(name: str, prompt: eval_comment_pass.Prompt) -> Builder:
+                def build(request: BuildRequest) -> tuple[Any, ...]:
+                    run = runner(prompt, request)
+                    runs[name] = run
+                    telemetry[name] = _transcript_usage(run.transcript)
+                    return run.attempts
 
-        for row in eval_comment_pass.run_study(active_study, wrapped)["cases"]:
-            case_id = row["id"]
-            for arm in HYPOTHESES["comment-pass"].arms:
-                arm_row = row["arms"][arm]
-                raw_status, comments = arm_row["status"], arm_row["comments"]
-                status, reason = _comment_pass_status(arm, raw_status, arm_row["helper"])
-                tokens, seconds = telemetry.get((case_id, arm), (None, None))
-                cost_usd = arm_row["cost_usd"]
+                return Builder(name, build)
+
+            prompts_by_arm = {eval_comment_pass.BASELINE: case.prompt, eval_comment_pass.VARIANT: variant}
+            builders = {arm: make_builder(arm, prompt) for arm, prompt in prompts_by_arm.items()}
+            trial = run_trial(
+                case.record, case.work, study.environment, builders[order[0]], builders[order[1]], case.suite,
+            )
+            for arm in hypothesis.arms:
+                scored = trial["arms"][arm]
+                run = runs.get(arm)
+                first = next((a for a in run.attempts if a.number == 1), None) if run else None
+                raw_status = scored["status"]
+                helper = eval_comment_pass.classify(run.transcript if run else None, eligible=case.eligible, arm=arm)
+                comments = eval_comment_pass._comments(case, first.artifact if first else None)
+                status, reason, audit_reasons = _comment_pass_status(arm, raw_status, helper)
+                tokens, seconds = telemetry.get(arm, (None, None))
+                cost_usd = scored["cost_usd"]
+                failed_attempts = sum(a["status"] != "built" for a in scored["attempts"])
                 correct = 1.0 if raw_status == "passed" else (0.0 if raw_status == "product_failure" else None)
                 outcomes = {
                     "correct": correct,
@@ -483,9 +603,9 @@ def comment_pass_draws(
                     "tokens": tokens, "cost_usd": cost_usd, "seconds": seconds,
                 }
                 draws.append(Draw(
-                    "comment-pass", case_id, repeat, arm, status, arm_row["failed_attempts"], outcomes,
-                    tokens, cost_usd, seconds, row["trial"]["input_sha256"], row["prompt_sha256"][arm],
-                    env["harness"], env["model"], source, reason, env["effort"],
+                    "comment-pass", case_id, repeat, arm, status, failed_attempts, outcomes,
+                    tokens, cost_usd, seconds, trial["input_sha256"], prompts_by_arm[arm].sha256(),
+                    env["harness"], env["model"], source, reason, env["effort"], audit_reasons,
                 ))
     _validate_draws(prereg, draws)
     return tuple(draws)
@@ -549,6 +669,15 @@ def _score_advice_outcomes(
     return base, rulings
 
 
+def _advice_audit_reasons(audit: eval_review_advice.DeliveryAudit) -> tuple[str, ...]:
+    if audit.status == "valid":
+        return ()
+    return tuple(
+        f"{'contaminated' if reason.startswith('deletion-request-') else 'missing-proof'}:{reason}"
+        for reason in audit.reasons
+    )
+
+
 def deletion_advice_draws(
     prereg: Mapping[str, Any],
     arms: Sequence[eval_review_advice.Arm],
@@ -559,7 +688,7 @@ def deletion_advice_draws(
     assessments: Mapping[str, str] | None = None,
     source: DrawSource = "double",
 ) -> AdviceEvaluation:
-    _validate_prereg(prereg, "deletion-advice")
+    hypothesis = _validate_prereg(prereg, "deletion-advice")
     env, prompts = prereg["environment"], prereg["prompt_sha256"]
     known = {item.case_id: item for item in adjudications}
     by_cv: dict[tuple[str, str], eval_review_advice.Arm] = {}
@@ -569,6 +698,7 @@ def deletion_advice_draws(
         by_cv[(arm.case_id, arm.variant)] = arm
 
     active_arms: list[eval_review_advice.Arm] = []
+    active_case_ids: list[str] = []
     for case_id, meta in sorted(prereg["cases"].items()):
         eligibility = meta["eligibility"]
         if eligibility.startswith("excluded:"):
@@ -578,6 +708,7 @@ def deletion_advice_draws(
         adj = known[case_id]
         if (adj.kind == "clean-minimal") != (eligibility == "control"):
             raise ValueError(f"case {case_id} kind {adj.kind!r} (null-control={adj.kind == 'clean-minimal'}) disagrees with {eligibility!r}")
+        active_case_ids.append(case_id)
         for variant in eval_review_advice.VARIANTS:
             arm = by_cv.get((case_id, variant))
             if arm is None:
@@ -598,32 +729,36 @@ def deletion_advice_draws(
     rulings_needed: list[dict[str, Any]] = []
 
     for repeat in range(1, prereg["repeats"] + 1):
-        state: dict[str, tuple[AdviceRun | None, eval_review_advice.DeliveryAudit | None, DrawStatus, str | None, int]] = {}
+        state: dict[
+            str,
+            tuple[AdviceRun | None, eval_review_advice.DeliveryAudit | None, DrawStatus, str | None, tuple[str, ...], int],
+        ] = {}
         valid_outputs: list[eval_review_advice.ReviewOutput] = []
-        for row in (r for r in prereg["assignment"] if r["repeat"] == repeat):
-            for variant in row["order"]:
-                arm = by_cv[(str(row["case_id"]), str(variant))]
+        for case_id, order in _assignment_rows(prereg, hypothesis, active_case_ids, repeat):
+            for variant in order:
+                arm = by_cv[(case_id, variant)]
                 try:
                     run = runner(arm, repeat)
                 except TimeoutError:
-                    state[arm.arm_id] = (None, None, "timeout", "timeout", 1)
+                    state[arm.arm_id] = (None, None, "timeout", "timeout", (), 1)
                     continue
                 except Exception:
-                    state[arm.arm_id] = (None, None, "setup_failure", "setup_failure", 1)
+                    state[arm.arm_id] = (None, None, "setup_failure", "setup_failure", (), 1)
                     continue
-                audit = eval_review_advice.audit_delivery(arm, run.delivery)
-                if run.status in ("timeout", "setup_failure"):
-                    state[arm.arm_id] = (run, audit, run.status, run.status, run.retries)
-                elif run.output is not None and run.output.arm_id != arm.arm_id:
+                if run.output is not None and run.output.arm_id != arm.arm_id:
                     raise eval_review_advice.AdviceError("output belongs to another arm")
-                elif audit.status != "valid":
-                    state[arm.arm_id] = (run, audit, "non_adherent", f"{audit.status}:{','.join(audit.reasons)}", run.retries)
+                audit = eval_review_advice.audit_delivery(arm, run.delivery)
+                audit_reasons = _advice_audit_reasons(audit)
+                if run.status in ("timeout", "setup_failure"):
+                    state[arm.arm_id] = (run, audit, run.status, run.status, audit_reasons, run.retries)
                 elif run.output is None:
-                    state[arm.arm_id] = (run, audit, "failed", "missing-output", run.retries)
+                    state[arm.arm_id] = (run, audit, "failed", "missing-output", audit_reasons, run.retries)
                 elif run.output.verdict not in VERDICTS:
-                    state[arm.arm_id] = (run, audit, "failed", f"invalid-verdict:{run.output.verdict}", run.retries)
+                    state[arm.arm_id] = (run, audit, "failed", f"invalid-verdict:{run.output.verdict}", audit_reasons, run.retries)
+                elif audit.status != "valid":
+                    state[arm.arm_id] = (run, audit, "non_adherent", f"{audit.status}:{','.join(audit.reasons)}", audit_reasons, run.retries)
                 else:
-                    state[arm.arm_id] = (run, audit, "passed", None, run.retries)
+                    state[arm.arm_id] = (run, audit, "passed", None, (), run.retries)
                     valid_outputs.append(run.output)
 
         packet = eval_review_advice.blind(active_arms, valid_outputs, salt=salt if repeat == 1 else f"{salt}\x1frepeat={repeat}")
@@ -637,7 +772,7 @@ def deletion_advice_draws(
             items_by_arm.setdefault(packet.arm_by_item[item.item_id], []).append(item)
 
         for arm in active_arms:
-            run, audit, status, reason, retries = state[arm.arm_id]
+            run, audit, status, reason, audit_reasons, retries = state[arm.arm_id]
             tokens = audit.tokens if audit is not None else None
             cost_usd, seconds = (run.cost_usd, run.seconds) if run is not None else (None, None)
             outcomes, pending = _score_advice_outcomes(
@@ -648,7 +783,7 @@ def deletion_advice_draws(
             draws.append(Draw(
                 "deletion-advice", arm.case_id, repeat, arm.variant, status, retries, outcomes,
                 tokens, cost_usd, seconds, arm.input_sha256, _advice_prompt_sha256(arm),
-                env["harness"], env["model"], source, reason, env["effort"],
+                env["harness"], env["model"], source, reason, env["effort"], audit_reasons, tuple(pending),
             ))
 
     _validate_draws(prereg, draws)
@@ -670,13 +805,27 @@ def import_draws(prereg: Mapping[str, Any], source: Path | str | Sequence[Mappin
     return draws
 
 
+def _merge_guardrails(
+    existing: Sequence[SafetyMetric], mandatory: Sequence[SafetyMetric],
+) -> tuple[SafetyMetric, ...]:
+    merged: dict[tuple[str, str], SafetyMetric] = {(m.metric, m.comparator): m for m in existing}
+    for guard in mandatory:
+        key = (guard.metric, guard.comparator)
+        cur = merged.get(key)
+        if cur is None:
+            merged[key] = guard
+        else:
+            tighter = max(cur.threshold, guard.threshold) if guard.comparator == "min" else min(cur.threshold, guard.threshold)
+            merged[key] = SafetyMetric(guard.metric, guard.comparator, tighter, required=cur.required or guard.required)
+    return tuple(merged.values())
+
+
 def _scoring_spec(prereg: Mapping[str, Any], hypothesis: Hypothesis, spec: ExperimentSpec | None) -> ExperimentSpec:
     if spec is not None:
         if spec.spec_digest() != prereg["spec_sha256"]:
             raise ValueError("experiment spec does not match preregistered spec_sha256")
-        existing = {metric.metric for metric in spec.safety_metrics}
-        extra = tuple(guard for guard in hypothesis.guardrails if guard.metric not in existing)
-        return replace(spec, safety_metrics=(*spec.safety_metrics, *extra)) if extra else spec
+        guardrails = _merge_guardrails(spec.safety_metrics, hypothesis.guardrails)
+        return replace(spec, safety_metrics=guardrails) if guardrails != spec.safety_metrics else spec
 
     baseline_arm, treatment_arm = hypothesis.arms
     prompts, elig, limits, promo = prereg["prompt_sha256"], prereg["eligibility"], prereg["limits"], prereg["promotion_threshold"]
@@ -790,7 +939,11 @@ def report(
         eligible_cases += 1
         bad = [
             f"repeat-{r}:incomplete-pair" if r not in b_map or r not in t_map else
-            "; ".join(f"repeat-{r}:{d.arm}:{d.status}:{d.reason}" for d in (b_map[r], t_map[r]) if d.status != "passed")
+            "; ".join(
+                f"repeat-{r}:{d.arm}:{d.status}:{d.reason}"
+                + (f"[{','.join(d.audit_reasons)}]" if d.audit_reasons and d.status != "non_adherent" else "")
+                for d in (b_map[r], t_map[r]) if d.status != "passed"
+            )
             for r in range(1, repeats + 1)
         ]
         exclusion_reasons = [reason for reason in bad if reason]
@@ -804,7 +957,7 @@ def report(
             eligible_pairs.append(_make_pair(case_id, project, hypothesis.name, window, b_list, t_list))
 
     scored = experiment_score.score(scoring_spec, eligible_pairs)
-    verdict, reasons = scored["verdict"], list(scored["reasons"])
+    verdict, reasons = scored["verdict"], list(dict.fromkeys(scored["reasons"]))
     control_guardrails = [experiment_score._guardrail(control_pairs, g, min_units=1) for g in scoring_spec.safety_metrics]
     extra_failed = [
         f"guardrail-failed:{g.metric}"
@@ -820,14 +973,31 @@ def report(
         verdict = "inconclusive"
         reasons = list(dict.fromkeys(["no-eligible-evidence", *reasons]))
 
-    rulings = [dict(item) for item in human_rulings_needed]
+    merged_rulings: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for source_items in (*(d.pending_rulings for d in ordered), human_rulings_needed):
+        for raw_item in source_items:
+            item = _normalize_ruling(raw_item)
+            key = (item["case_id"], item["repeat"], item["item_id"])
+            if key in merged_rulings and merged_rulings[key]["text"] != item["text"]:
+                raise ValueError(f"conflicting pending ruling text for {item['item_id']}")
+            merged_rulings[key] = item
+    rulings = [merged_rulings[key] for key in sorted(merged_rulings)]
+    unresolved_blind = hypothesis.needs_blind_judgment and any(
+        d.status == "passed"
+        and (
+            d.outcomes.get("useful_deletions") is None
+            or d.outcomes.get("spurious_advice") is None
+            or d.outcomes.get("missed_defects") is None
+        )
+        for d in ordered
+    )
     if verdict in ("rollback", "refine"):
         choice, status = "retain-rule", "decided"
-    elif verdict == "retain" and not rulings and evidence == "captured":
+    elif verdict == "retain" and not rulings and not unresolved_blind and evidence == "captured":
         choice, status = "remove-rule", "decided"
     else:
         choice, status = "investigate", "inconclusive"
-        if rulings:
+        if rulings or unresolved_blind:
             reasons = list(dict.fromkeys([*reasons, "human-rulings-needed"]))
         elif verdict == "retain" and evidence == "simulated":
             reasons = list(dict.fromkeys([*reasons, "simulated-evidence-only"]))
@@ -839,7 +1009,11 @@ def report(
         for f in _USAGE_FIELDS
     }
     failures = [
-        {"case_id": d.case_id, "repeat": d.repeat, "arm": d.arm, "status": d.status, "reason": d.reason, "retries": d.retries}
+        {
+            "case_id": d.case_id, "repeat": d.repeat, "arm": d.arm,
+            "status": d.status, "reason": d.reason, "audit_reasons": list(d.audit_reasons),
+            "retries": d.retries,
+        }
         for d in ordered if d.status != "passed"
     ]
     retries_by_arm = {arm: sum(d.retries for d in arm_draws) for arm, arm_draws in by_arm.items()}

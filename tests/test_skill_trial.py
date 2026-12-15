@@ -15,6 +15,7 @@ from lib import eval_comment_pass as ecp
 from lib import eval_review_advice as era
 from lib.eval_build_trial import Attempt, Environment
 from lib.experiment_replay import as_of_input
+from lib.experiment_spec import parse_experiment_spec
 from lib.skill_trial import (
     HYPOTHESES,
     AdviceRun,
@@ -843,3 +844,253 @@ def test_timeout_on_one_repeat_does_not_hide_product_failure_on_another():
     assert "guardrail-failed:correct" in rep["reasons"]
     statuses = {(f["repeat"], f["status"]) for f in rep["failures"] if f["case_id"] == cases[0].work.id}
     assert statuses == {(1, "timeout"), (2, "failed")}
+
+
+def test_partial_usage_stays_unknown_and_cannot_justify_removal():
+    cases = (_comment_case("misleading"), _comment_case("explanatory"))
+    prereg = _comment_prereg(cases, min_units=2)
+    study = _comment_study(cases)
+    by_id = {case.work.id: case for case in cases}
+
+    def runner(prompt: ecp.Prompt, request) -> ecp.Run:
+        case = by_id[str(request.inputs.record["id"])]
+        is_baseline = ecp.HELPER in prompt.files[ecp.ROUTER]
+        comment = case.comments[0] if case.comments else None
+        kept = None if comment and comment.ruling == "remove" else comment
+        transcript = _transcript(is_baseline, 1000)
+        if not is_baseline:
+            del transcript[-1]["usage"]["input_tokens"]
+        return ecp.Run((Attempt(1, 0.1, tecp._artifact(case.kind, kept)),), transcript)
+
+    draws = comment_pass_draws(prereg, study, runner, source="captured")
+    rep = report(prereg, draws)
+    assert rep["unknown_usage"][ecp.VARIANT]["tokens"] == 2
+    assert rep["usage"][ecp.VARIANT]["tokens"] is None
+    assert rep["primary_outcome"]["effect"] is None
+    assert rep["choice"] == "investigate"
+
+    def missing_output_runner(prompt: ecp.Prompt, request) -> ecp.Run:
+        case = by_id[str(request.inputs.record["id"])]
+        is_baseline = ecp.HELPER in prompt.files[ecp.ROUTER]
+        comment = case.comments[0] if case.comments else None
+        kept = None if comment and comment.ruling == "remove" else comment
+        transcript = _transcript(is_baseline, 1000)
+        if not is_baseline:
+            del transcript[-1]["usage"]["output_tokens"]
+        return ecp.Run((Attempt(1, 0.1, tecp._artifact(case.kind, kept)),), transcript)
+
+    rep_missing_out = report(prereg, comment_pass_draws(prereg, study, missing_output_runner, source="captured"))
+    assert rep_missing_out["unknown_usage"][ecp.VARIANT]["tokens"] == 2
+    assert rep_missing_out["choice"] == "investigate"
+
+
+def test_looser_same_name_spec_guardrail_cannot_displace_mandatory_zero_regression():
+    cases = (_comment_case("misleading"), _comment_case("explanatory"))
+    rows = [
+        {"id": c.work.id, "input_sha256": as_of_input(c.record, c.work).sha256(), "eligibility": "eligible"}
+        for c in cases
+    ]
+    trial = _tokens_trial("comment-pass", rows, min_units=2)
+    for metric in trial["experiment"]["safety_metrics"]:
+        if metric["metric"] == "comment_errors":
+            metric["threshold"] = 1
+    prereg = freeze(trial, ROOT)
+    spec = parse_experiment_spec(trial["experiment"])
+
+    captured = [
+        _captured_draw(
+            prereg,
+            c.work.id,
+            1,
+            arm,
+            tokens=1000 if arm == ecp.BASELINE else 100,
+            outcomes={"comment_errors": 1 if arm == ecp.VARIANT and idx == 0 else 0},
+        )
+        for idx, c in enumerate(cases)
+        for arm in HYPOTHESES["comment-pass"].arms
+    ]
+    draws = import_draws(prereg, captured)
+    rep_default = report(prereg, draws)
+    rep_with_spec = report(prereg, draws, spec=spec)
+    assert rep_default["choice"] == "retain-rule"
+    assert rep_with_spec["choice"] == "retain-rule"
+    assert "guardrail-failed:comment_errors" in rep_with_spec["reasons"]
+
+    optional_trial = copy.deepcopy(trial)
+    for metric in optional_trial["experiment"]["safety_metrics"]:
+        if metric["metric"] == "comment_errors":
+            metric["threshold"] = 0.0
+            metric["required"] = False
+    opt_prereg = freeze(optional_trial, ROOT)
+    opt_spec = parse_experiment_spec(optional_trial["experiment"])
+    opt_draws = import_draws(
+        opt_prereg,
+        [
+            _captured_draw(
+                opt_prereg,
+                c.work.id,
+                1,
+                arm,
+                tokens=1000 if arm == ecp.BASELINE else 100,
+                outcomes={"comment_errors": 1 if arm == ecp.VARIANT and idx == 0 else 0},
+            )
+            for idx, c in enumerate(cases)
+            for arm in HYPOTHESES["comment-pass"].arms
+        ],
+    )
+    opt_rep = report(opt_prereg, opt_draws, spec=opt_spec)
+    assert opt_rep["choice"] == "retain-rule"
+    assert "guardrail-failed:comment_errors" in opt_rep["reasons"]
+
+
+def test_pending_blind_rulings_survive_captured_jsonl_import():
+    _, arms, _, adjudications, (branch, _, defect) = tera._setup()
+    prereg = _advice_prereg(arms, adjudications, min_units=2)
+    outputs = {
+        arm.arm_id: era.ReviewOutput(
+            arm.arm_id,
+            "block" if arm.case_id == defect else "approve",
+            "1. [blocking] Refund taxes twice." if arm.case_id == defect else (
+                "Could delete: legacy_mode branch. Size: 3 vs 3." if arm.case_id == branch else "Size: 1 vs 1."
+            ),
+        )
+        for arm in arms
+    }
+    packet = era.blind(arms, list(outputs.values()), salt="s")
+    assessments = {item.item_id: "defect:double-tax" for item in packet.items if item.case_id == defect}
+
+    def runner(arm: era.Arm, repeat: int) -> AdviceRun:
+        tokens = 1000 if arm.variant == "control" else 300
+        return AdviceRun(tera._delivery(arm, tokens=tokens), outputs[arm.arm_id])
+
+    evaluated = deletion_advice_draws(prereg, arms, adjudications, runner, salt="s", assessments=assessments, source="captured")
+    direct = report(prereg, evaluated.draws, human_rulings_needed=evaluated.human_rulings_needed)
+    assert direct["choice"] == "investigate"
+    assert len(direct["human_rulings_needed"]) == 2
+
+    jsonl = "\n".join(json.dumps(draw.to_dict()) for draw in evaluated.draws)
+    imported = import_draws(prereg, jsonl)
+    rep = report(prereg, imported)
+    assert rep["choice"] == "investigate"
+    assert "human-rulings-needed" in rep["reasons"]
+    assert len(rep["human_rulings_needed"]) == 2
+    assert all("arm" not in item and "variant" not in item for item in rep["human_rulings_needed"])
+
+    stripped = [draw.to_dict() | {"pending_rulings": []} for draw in evaluated.draws]
+    rep_stripped = report(prereg, import_draws(prereg, stripped))
+    assert rep_stripped["choice"] == "investigate"
+    assert "human-rulings-needed" in rep_stripped["reasons"]
+
+
+def test_blind_assessments_bind_to_captured_text_when_finding_changes():
+    _, arms, _, adjudications, (branch, _, defect) = tera._setup()
+    prereg = _advice_prereg(arms, adjudications, min_units=2)
+    outputs = {
+        arm.arm_id: era.ReviewOutput(
+            arm.arm_id,
+            "block" if arm.case_id == defect else "approve",
+            "1. [blocking] Refund taxes twice." if arm.case_id == defect else (
+                "Could delete: legacy_mode branch. Size: 3 vs 3." if arm.case_id == branch else "Size: 1 vs 1."
+            ),
+        )
+        for arm in arms
+    }
+    packet = era.blind(arms, list(outputs.values()), salt="s")
+    assessments = {
+        item.item_id: ("defect:double-tax" if item.case_id == defect else "deletion:legacy-branch")
+        for item in packet.items
+    }
+    omission_defect = next(arm for arm in arms if arm.case_id == defect and arm.variant == "omission")
+    changed_outputs = {
+        **outputs,
+        omission_defect.arm_id: era.ReviewOutput(omission_defect.arm_id, "block", "1. [blocking] Rename amt."),
+    }
+
+    def runner(arm: era.Arm, repeat: int) -> AdviceRun:
+        tokens = 1000 if arm.variant == "control" else 300
+        return AdviceRun(tera._delivery(arm, tokens=tokens), changed_outputs[arm.arm_id])
+
+    evaluated = deletion_advice_draws(prereg, arms, adjudications, runner, salt="s", assessments=assessments, source="captured")
+    rep = report(prereg, evaluated.draws, human_rulings_needed=evaluated.human_rulings_needed)
+    omission_draw = next(draw for draw in evaluated.draws if draw.case_id == defect and draw.arm == "omission")
+    assert omission_draw.outcomes["missed_defects"] is None
+    assert len(rep["human_rulings_needed"]) == 1
+    assert rep["human_rulings_needed"][0]["text"] == "Rename amt."
+    assert rep["choice"] == "investigate"
+
+
+def test_non_adherence_stays_visible_alongside_timeout_failures():
+    cases = (_comment_case("misleading"), _comment_case("explanatory"))
+    prereg = _comment_prereg(cases, min_units=2)
+    study = _comment_study(cases)
+    by_id = {case.work.id: case for case in cases}
+
+    def c_runner(prompt: ecp.Prompt, request) -> ecp.Run:
+        case = by_id[str(request.inputs.record["id"])]
+        is_baseline = ecp.HELPER in prompt.files[ecp.ROUTER]
+        if not is_baseline and case.kind == "misleading":
+            return ecp.Run((Attempt(1, 0.1, status="timeout"),), _transcript(True))
+        comment = case.comments[0] if case.comments else None
+        kept = None if comment and comment.ruling == "remove" else comment
+        return ecp.Run((Attempt(1, 0.1, tecp._artifact(case.kind, kept)),), _transcript(is_baseline, 1000))
+
+    c_draws = comment_pass_draws(prereg, study, c_runner)
+    c_rep = report(prereg, c_draws)
+    c_fail = next(f for f in c_rep["failures"] if f["case_id"] == cases[0].work.id and f["arm"] == ecp.VARIANT)
+    assert c_fail["status"] == "timeout"
+    assert "crossover" in c_fail["audit_reasons"]
+    c_roundtrip = report(prereg, import_draws(prereg, [d.to_dict() | {"source": "captured"} for d in c_draws]))
+    c_fail_rt = next(f for f in c_roundtrip["failures"] if f["case_id"] == cases[0].work.id and f["arm"] == ecp.VARIANT)
+    assert c_fail_rt["status"] == "timeout" and "crossover" in c_fail_rt["audit_reasons"]
+
+    _, arms, _, adjudications, (branch, _, defect) = tera._setup()
+    a_prereg = _advice_prereg(arms, adjudications, min_units=2)
+
+    def a_runner(arm: era.Arm, repeat: int) -> AdviceRun:
+        out = era.ReviewOutput(
+            arm.arm_id,
+            "block" if arm.case_id == defect else "approve",
+            "1. [blocking] Refund taxes twice." if arm.case_id == defect else "Size: 1 vs 1.",
+        )
+        if arm.case_id == branch and arm.variant == "omission":
+            leaked = tera._delivery(arm, captured_input=arm.rendered + "\nCould delete: foo", tokens=500)
+            return AdviceRun(leaked, out, status="timeout")
+        return AdviceRun(tera._delivery(arm, tokens=500), out)
+
+    a_eval = deletion_advice_draws(a_prereg, arms, adjudications, a_runner, salt="s")
+    a_rep = report(a_prereg, a_eval.draws, human_rulings_needed=a_eval.human_rulings_needed)
+    a_fail = next(f for f in a_rep["failures"] if f["case_id"] == branch and f["arm"] == "omission")
+    assert a_fail["status"] == "timeout"
+    assert "contaminated:deletion-request-delivered" in a_fail["audit_reasons"]
+    a_roundtrip = report(a_prereg, import_draws(a_prereg, [d.to_dict() | {"source": "captured"} for d in a_eval.draws]))
+    a_fail_rt = next(f for f in a_roundtrip["failures"] if f["case_id"] == branch and f["arm"] == "omission")
+    assert a_fail_rt["status"] == "timeout"
+    assert "contaminated:deletion-request-delivered" in a_fail_rt["audit_reasons"]
+
+
+def test_comment_pass_dispatches_in_preregistered_paired_order():
+    cases = (_comment_case("misleading"), _comment_case("explanatory"))
+    prereg = _comment_prereg(cases, min_units=2)
+    study = _comment_study(cases)
+    by_id = {case.work.id: case for case in cases}
+    calls: list[tuple[str, str]] = []
+    per_case_count: dict[str, int] = {}
+
+    def runner(prompt: ecp.Prompt, request) -> ecp.Run:
+        case_id = str(request.inputs.record["id"])
+        case = by_id[case_id]
+        is_baseline = ecp.HELPER in prompt.files[ecp.ROUTER]
+        arm = ecp.BASELINE if is_baseline else ecp.VARIANT
+        calls.append((case_id, arm))
+        per_case_count[case_id] = per_case_count.get(case_id, 0) + 1
+        tokens = 1000 if per_case_count[case_id] == 1 else 300
+        comment = case.comments[0] if case.comments else None
+        kept = None if comment and comment.ruling == "remove" else comment
+        return ecp.Run((Attempt(1, 0.1, tecp._artifact(case.kind, kept)),), _transcript(is_baseline, tokens))
+
+    draws = comment_pass_draws(prereg, study, runner, source="captured")
+    expected_calls = [(row["case_id"], arm) for row in prereg["assignment"] for arm in row["order"]]
+    assert calls == expected_calls
+    rep = report(prereg, draws)
+    assert rep["primary_outcome"]["effect"] == 0.0
+    assert rep["choice"] == "investigate"
