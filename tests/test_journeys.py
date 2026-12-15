@@ -448,8 +448,8 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
     )
     assert tickets_match.matched is True
     assert tickets_match.qa_paths == ("lib/dashboard_pages/tickets.py",)
-    assert tickets_match.source_path_journeys == ("dashboard-mission-control",)
-    assert tickets_match.journeys == ("dashboard-mission-control",)
+    assert tickets_match.source_path_journeys == ("dashboard-mission-control", "dashboard-tickets-tree")
+    assert tickets_match.journeys == ("dashboard-mission-control", "dashboard-tickets-tree")
     assert tickets_match.matched_paths == ("lib/dashboard_pages/tickets.py",)
 
     for path in ("lib/dashboard_direct.py", "lib/dashboard_telemetry.py"):
@@ -471,6 +471,7 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
         "dashboard-qa-lane",
         "dashboard-qa-run",
         "dashboard-ticket-run",
+        "dashboard-tickets-tree",
     )
     assert shared_match.journeys == shared_match.source_path_journeys
 
