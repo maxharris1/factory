@@ -12,11 +12,31 @@ evidence separately.
 | Question | Unit and denominator | Keep visible |
 | --- | --- | --- |
 | Did it work? | Independently confirmed original outcomes / approved outcomes | Deferred, unresolved and abandoned work, composed revision, evidence owner |
-| Did it pass first review? | First APPROVE / first decisions on reviewed implementation PRs | All eligible PRs, unreviewed and changed heads, risk and initiative mix. A same-head subset is a separate measure. |
+| Did it pass first review? | Approvals on the first acted-on decision / reviewed implementation PRs | All eligible PRs, unreviewed and changed heads, risk and initiative mix. Keep the first verdict even after a successful fix. |
 | How much effort did it take? | Total attempts, time, billed usage and human interventions per verified outcome | Failures and retries, queued vs active time, unfinished work and missing usage. Rendered bytes cannot establish token cost. |
 | Did QA return? | Returned product assessments / eligible launched attempts with a known disposition | Pre-acceptance failures, timeouts, cancellations, active and never-started work in separate counts. A product failure can be a successful assessment. |
 | Did QA judge correctly? | Wrong judgments / independently adjudicated assignments | False passes and false failures separately, unassigned scope, missing fixtures, base result and observation gaps |
 | Did knowledge help? | Correct facts found / expected facts on frozen queries, then repeated work per comparable ticket | Stale and foreign hits, empty cases, omitted facts, latency and actual exposure |
+
+## Which revision passed?
+
+[First-pass approval](../lib/eval_report.py) counts each reviewed PR once. If the
+first valid builder ready names X and the first acted-on review approves Y, that
+is one first approval. It provides no verdict for X. If the first decision was
+REVISE, a later APPROVE never replaces it, even on the same revision.
+
+For a comparison against **the original ready revision**, pin the first valid
+[ready](../lib/dispatch/ready.py) per PR. Take the first eligible decision after
+that event within the declared follow-up. Divide approvals on matching heads by
+all first decisions on matching heads. Keep changed heads, missing identities,
+no timely decision and incomplete follow-up separate. Never search forward for
+a matching approval. If only tracker comments are available, label the result a
+proxy because a posted comment may never have been accepted.
+
+The [outcome scorecard](../scripts/factory_outcome_scorecard.py) instead anchors
+its six-hour comparison to the **first review job**. Its exact-head rate measures
+whether the first verdict matched that submission. It includes requests for
+changes. Verify the anchor and verdict before comparing either rate to approval.
 
 ## Repeatable checks
 
