@@ -11,7 +11,7 @@ from lib.dashboard_page import render_page
 from tests.dashboard_test_support import needs_node, run_harness
 from tests.test_dashboard_mc_shell import seeded as mc_seeded
 from tests.test_dashboard_tickets import VIEW_HARNESS, _panel_body, _panel_views, _views
-from tests.test_dashboard_tree_layout import _pack
+from tests.test_dashboard_tree_layout import _layout, _pack
 
 seeded = mc_seeded
 
@@ -37,13 +37,32 @@ TREE_HARNESS = VIEW_HARNESS.replace(
     """const pane = ids['mc-tt'];
 const errors = [];
 let drawn = [];
+let tileNodes = new Map();
+const placedIn = root => {
+  const out = [];
+  const walk = n => {
+    const cls = n.className.split(' ')[0];
+    if (cls === 'mc-tt-tile' || cls === 'mc-tt-pile') {
+      out.push([n.tagName, n.attrs['data-ticket'] || n.attrs['data-chain'],
+        ...[n.style.left, n.style.top, n.style.width, n.style.height].map(parseFloat), n]);
+    }
+    n.children.forEach(walk);
+  };
+  walk(root);
+  return out;
+};
 console.error = (...args) => errors.push(args.map(String).join(' '));
 pane.setAttribute('data-pane', 'tree');
 ids['mc-tk-body'].appendChild(pane);
 eval(script);""",
 ).replace(
     "steps.push({view:",
-    "steps.push({sameTree: pane === ids['mc-tt'] && pane.parentNode === ids['mc-tk-body'], "
+    "const placed = placedIn(pane); "
+    "const tiles = placed.filter(p => p[0] === 'a'); "
+    "const keptTiles = tiles.filter(p => tileNodes.get(p[1]) === p[6]).map(p => p[1]); "
+    "tileNodes = new Map(tiles.map(p => [p[1], p[6]])); "
+    "steps.push({placed: placed.map(p => p.slice(0, 6)), keptTiles, "
+    "sameTree: pane === ids['mc-tt'] && pane.parentNode === ids['mc-tk-body'], "
     "kept: pane.children.length > 0 && pane.children.every((c, i) => c === drawn[i]), "
     "drawn: (drawn = pane.children.slice()).length, "
     "errors: errors.slice(), tree: pane.html(), view:",
@@ -101,7 +120,7 @@ def test_tree_project_filter_and_poll(tmp_path: Path, seeded: dict) -> None:
     initial, project, searched, absent, back, no_match, null = [v["tree"] for v in views]
     assert "factory-extra#999" in initial
     assert project == searched == back
-    assert re.findall(r'data-chain="([^"]+)"', project) == ids_in_project
+    assert re.findall(r'class="mc-tt-band[^"]*" data-chain="([^"]+)"', project) == ids_in_project
     assert re.findall(r'data-col="([^"]+)"', project) == ["earlier", "last-done", "now", "ahead-1", "ahead-2"]
     assert "CHAINS OF TICKETS" in project and "Now and what is ahead." in project
     assert project.count('class="mc-tt-now"') == 1
@@ -183,7 +202,7 @@ def test_changed_tree_poll_redraws_bands_in_place(tmp_path: Path, seeded: dict) 
     assert all(v["errors"] == [] and v["sameTree"] and v["view"] == "tree" for v in (first, unchanged, redrawn))
     assert unchanged["kept"] and unchanged["tree"] == first["tree"]
     assert not redrawn["kept"]
-    assert re.findall(r'data-chain="([^"]+)"', redrawn["tree"]) == [
+    assert re.findall(r'class="mc-tt-band[^"]*" data-chain="([^"]+)"', redrawn["tree"]) == [
         c["id"] for c in changed_tree["chains"]
     ]
     assert "Read the clock twice" in redrawn["tree"] and "Record the poll time" not in redrawn["tree"]
@@ -202,3 +221,68 @@ def test_day_columns_draw_dividers(tmp_path: Path, seeded: dict) -> None:
     cols = re.findall(r'data-col="([^"]+)"', view["tree"])
     assert cols[:3] == ["day-2", "day-1", "day-0"] and cols[3] == "now"
     assert view["tree"].count('class="mc-tt-divider"') == 3
+
+
+def _tiles(view: dict) -> dict[str, ET.Element]:
+    root = ET.fromstring(f"<div>{view['tree']}</div>")
+    return {a.get("data-ticket"): a for a in root.iter("a") if a.get("class") == "mc-tt-tile"}
+
+
+@needs_node
+def test_tiles_and_piles_sit_where_tree_layout_puts_them(tmp_path: Path, seeded: dict) -> None:
+    snapshot = dict(seeded, tree=_pack())
+    out = run_harness(tmp_path, TREE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "tickets",
+                      TREE_IDS, [["press", ["data-tk-view", "tree"]], ["view", None]])
+    (view,) = _views(out)
+    layout = _layout(tmp_path, _pack(), fn="treeLayout")
+    assert view["errors"] == []
+    assert sorted(p for p in view["placed"] if p[0] == "a") == sorted(
+        ["a", t["key"], t["x"], t["y"], t["w"], t["h"]] for t in layout["tiles"])
+    assert [p for p in view["placed"] if p[0] == "button"] == [
+        ["button", p["chain"], p["x"], p["y"], p["w"], p["h"]] for p in layout["piles"]]
+    assert len(layout["tiles"]) == 8 and len(layout["piles"]) == 2
+
+    tiles = _tiles(view)
+    looks = {key.split("#")[1]: (a.get("data-state"), a.findtext(".//span[@class='mc-tt-chip']"),
+                                 a.findtext(".//b[@class='mc-tt-id']"), a.findtext(".//span[@class='mc-tt-title']"),
+                                 [(c.get("data-px"), c.get("data-tint"), c.get("data-still"), c.get("data-px-key"))
+                                  for c in a.iter("canvas")])
+             for key, a in tiles.items()}
+    assert looks["204"] == ("progress", "feature", "factory#204", "Draw the tiles",
+                            [("field", "#7aa2f7", None, "maxharris1/factory#204")])
+    assert looks["203"][4] == [("decay", "#9ece6a", "true", "maxharris1/factory#203")]
+    assert looks["211"][:2] == ("needs-you", "bug fix")
+    assert looks["211"][4] == [("static", "#ff9e64", "true", "maxharris1/factory#211")]
+    assert looks["205"][4] == [("static", "#6b7399", "true", "maxharris1/factory#205")]
+    assert looks["207"] == ("not-started", "leftover", "factory#207", "Fixes left by the review of #204", [])
+    assert looks["231"][1] is None and looks["231"][4][0][0] == "field"
+    assert tiles["maxharris1/factory#231"].find(".//*[@class='mc-tt-chip']") is None
+    assert tiles["maxharris1/factory#204"].get("href") == "ticket.html#t=maxharris1%2Ffactory%23204"
+
+    root = ET.fromstring(f"<div>{view['tree']}</div>")
+    pile, _ = [b for b in root.iter("button") if b.get("class") == "mc-tt-pile"]
+    assert pile.get("data-chain") == "maxharris1/factory#201"
+    assert ["".join(n.itertext()) for n in pile.iter() if n.get("class") in ("mc-tt-n", "mc-tt-words", "mc-tt-hint")] \
+        == ["2", "tickets done", "Show one more day back"]
+    assert [(c.get("data-px"), c.get("data-still")) for c in pile.iter("canvas")] == [("decay", "true")]
+    words = " ".join("".join(a.itertext()) for a in tiles.values()).lower()
+    assert not re.search(r"\b(claude|codex|cursor|grok|opus|sonnet|round|building|review|waiting|ago|\d+[smh])\b",
+                         words.replace("fixes left by the review of", "")), words
+
+
+@needs_node
+def test_a_poll_keeps_the_tiles_it_leaves_in_place(tmp_path: Path, seeded: dict) -> None:
+    snapshot = dict(seeded, tree=_pack())
+    changed_tree = _pack()
+    changed_tree["chains"][1]["tickets"][1]["state"] = "progress"
+    changed_tree["chains"][1]["name"] = "Read the clock twice"
+    changed = dict(snapshot, tree=changed_tree, generated_at_epoch=snapshot["generated_at_epoch"] + 5)
+    actions = [["press", ["data-tk-view", "tree"]], ["view", None], ["poll", changed], ["view", None]]
+    out = run_harness(tmp_path, TREE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "tickets",
+                      TREE_IDS, actions)
+    first, polled = _views(out)
+    assert first["errors"] == polled["errors"] == []
+    assert not polled["kept"]
+    keys = {p[1] for p in polled["placed"] if p[0] == "a"}
+    assert set(polled["keptTiles"]) == keys - {"maxharris1/factory#212"}
+    assert _tiles(polled)["maxharris1/factory#212"].get("data-state") == "progress"

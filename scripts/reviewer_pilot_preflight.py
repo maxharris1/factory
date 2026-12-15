@@ -9,8 +9,11 @@ import sqlite3
 import sys
 import tempfile
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -56,6 +59,10 @@ def _cohort_reason(reason: str, review: review_cohort._FirstReview, families: se
     if reason == "builder-not-eligible" and trial.model_family(review.subject.harness) in families:
         return "same-family"
     return {"sibling-allocation": "sibling", "conflicting-retry": "retry"}.get(reason, reason)
+
+
+def _is_retry(row: dict) -> bool:
+    return row.get("attempt", 1) != 1 or row.get("work_kind") == "retry" or row.get("retry") is True
 
 
 def _first_attempt(spec: trial.TrialSpec, rows: list[dict], excluded: Counter) -> list[dict]:
@@ -267,8 +274,8 @@ def _primary_verdict(row: dict) -> str | None:
     return {None: None, "approve": APPROVE, "revise": BLOCK}[verdict]
 
 
-def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: dict, outcomes: dict,
-              judgments: list[dict]) -> dict:
+def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: dict, outcomes: dict,
+               judgments: list[dict]) -> tuple[dict, dict]:
     if not isinstance(outcomes, dict) or not isinstance(outcomes.get("rows"), list):
         raise ValueError("expected route outcome rows")
     _, delivery = reviewer_pilot._outcome_rows(
@@ -290,7 +297,7 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
             continue
         by_work[work].append(reviewer_pilot._delivery(row, spec.cutoff) if row.get("post_ship_source") else row)
 
-    intake, first, verified = [], {}, set()
+    intake, first, verified, first_verdicts = [], {}, set(), {}
     for key, review in reviews.items():
         case = review_cohort._case_id(spec.shadow, key)
         if case in rejected:
@@ -312,8 +319,12 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
         first[work] = rows
         if _verified(assignment, rows, plan.primary_by_case.get(case)):
             verified.add(work)
+            primary_verdict, _ = reviewer_pilot._first_review(rows, assignment["route"])
+            if primary_verdict is not None:
+                first_verdicts[work] = primary_verdict
 
     labels = []
+    seen_cases: set[str] = set()
     for label in judgments:
         if not isinstance(label, dict) or not isinstance(label.get("case_id"), str):
             raise ValueError("expected a judgment keyed by opaque case id")
@@ -324,29 +335,40 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
                 or ("judged_at" in label and label["judged_at"] is not None and judged_at is None)
                 or (judged_at is not None and judged_at > spec.cutoff)):
             continue
-        if primary and primary[0] in first:
-            review = review_by_case.get(case_id)
-            case = cases.get(case_id)
-            if "reviewed_head" in label:
-                rh = label["reviewed_head"]
-                if not isinstance(rh, str) or not review or rh.strip() != review.head:
-                    continue
-            if "input_sha256" in label:
-                ih = label["input_sha256"]
-                if not isinstance(ih, str) or not case or ih.strip() != case["input_sha256"]:
-                    continue
-            if judged_at is not None and review is not None:
-                if judged_at < _min_judged_at(spec, review.boundary.timestamp(), first[primary[0]]):
-                    continue
-            labels.append({**label, "project": spec.project, "work_key": primary[0]})
-    units, _, _ = trial._units(spec, {
+        if not primary or primary[0] not in first_verdicts:
+            continue
+        review = review_by_case.get(case_id)
+        case = cases.get(case_id)
+        if "reviewed_head" in label:
+            rh = label["reviewed_head"]
+            if not isinstance(rh, str) or not review or rh.strip() != review.head:
+                continue
+        if "input_sha256" in label:
+            ih = label["input_sha256"]
+            if not isinstance(ih, str) or not case or ih.strip() != case["input_sha256"]:
+                continue
+        if judged_at is not None and review is not None:
+            if judged_at < _min_judged_at(spec, review.boundary.timestamp(), first[primary[0]]):
+                continue
+        if case_id in seen_cases:
+            raise ValueError("duplicate judgment")
+        seen_cases.add(case_id)
+        if label.get("verdict") not in (APPROVE, BLOCK) or not isinstance(label.get("material_miss"), bool):
+            raise ValueError("invalid judgment verdict or material miss")
+        if "disposition" not in label:
+            raise ValueError("inconsistent judgment disposition")
+        reviewer_pilot._check_disposition(label, first_verdicts[primary[0]])
+        labels.append({**label, "project": spec.project, "work_key": primary[0]})
+    evidence = {
         "intake": intake, "judgments": labels, "post_ship": [r for r in delivery.values() if not r.get("synthetic")],
         "rows": [row for rows in first.values() for row in rows],
-    })
+    }
+    units, _, _ = trial._units(spec, evidence)
     funnel = {
         "candidates": len(reviews), "eligible_intake": len(cases), "independent_assignments": len(units),
         **dict.fromkeys(STAGES, 0),
     }
+    eligible_works: set[str] = set()
     for unit in units:
         excluded["sibling"] += len(unit["work_keys"]) - 1
         passed = {
@@ -356,12 +378,181 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
             "independent_judgment": unit["stages"]["independent_judgment"],
             "mature_outcome": unit["stages"]["mature_delivery"],
         }
+        if passed["no_fallback"] and passed["verified_execution"] and unit["cross_family"]:
+            eligible_works.update(unit["work_keys"])
         for stage, reason in STAGES.items():
             if not passed[stage]:
                 excluded[reason] += 1
                 break
             funnel[stage] += 1
-    return {"funnel": funnel, "exclusions": dict(sorted(excluded.items()))}
+    return {"funnel": funnel, "exclusions": dict(sorted(excluded.items()))}, {
+        "intake": [row for row in intake if row["work_key"] in eligible_works],
+        "judgments": [row for row in labels if row["work_key"] in eligible_works],
+        "post_ship": [row for row in evidence["post_ship"] if str(row.get("work_key", "")) in eligible_works],
+        "rows": [row for work, rows in first.items() if work in eligible_works for row in rows],
+    }
+
+
+def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: dict, outcomes: dict,
+              judgments: list[dict]) -> dict:
+    return _reconcile(spec, plan, reviews, outcomes, judgments)[0]
+
+
+def _winning_challengers(report: Mapping[str, Any], spec: trial.TrialSpec) -> list[trial.Route]:
+    challengers = report.get("assigned", {}).get("challengers") or {}
+    favorable = []
+    for route in spec.tier("established"):
+        diff = challengers.get(route.route)
+        if not isinstance(diff, Mapping):
+            continue
+        ci, effect = diff.get("ci"), diff.get("effect")
+        if ci and ci[0] > 0 and effect is not None and effect >= spec.minimum_gain:
+            favorable.append((route, float(effect), float(ci[0])))
+    favorable.sort(key=lambda item: (-item[1], -item[2], item[0].route))
+    return [route for route, _, _ in favorable]
+
+
+def decision(report: Mapping[str, Any], spec: trial.TrialSpec) -> dict[str, Any]:
+    shadow = report.get("identical_case")
+    identical_case = None
+    if isinstance(shadow, Mapping):
+        identical_case = {
+            "kind": "identical-case",
+            "verdict": shadow.get("verdict"),
+            "reasons": list(shadow.get("reasons") or ()),
+            "effect": shadow.get("effect"),
+            "ci": shadow.get("ci"),
+            "pairs": shadow.get("pairs", 0),
+            "warrants": "primary-trial" if shadow.get("verdict") == "retain" else None,
+            "supports_promotion": False,
+            "changes_mix": False,
+        }
+
+    promotion_rehearsal = None
+    if report.get("recommendation") == "propose-mix":
+        winners = _winning_challengers(report, spec)
+        if winners:
+            winner = winners[0]
+            prior_incumbent = spec.incumbent
+            swapped = tuple(
+                replace(r, tier="incumbent") if r.route == winner.route
+                else replace(r, tier="established") if r.route == prior_incumbent.route
+                else r
+                for r in spec.routes
+            )
+            rehearsal_spec = replace(spec, routes=swapped)
+            winner_names = {r.route for r in winners}
+            established = [
+                r for r in rehearsal_spec.tier("established")
+                if r.route == prior_incumbent.route or r.route in winner_names
+            ]
+            pinned_units = [u for u in report.get("units", ()) if u.get("pinned")]
+            observed_builders = [f for u in pinned_units for f in u.get("builder_families", ())]
+            simulation = trial.simulate_mix(rehearsal_spec, established, observed_builders)
+            infeasible_reasons: list[str] = []
+            if simulation["realized"].get("unassigned", 0.0) > 0 or sum(simulation["routes"].values()) < simulation["units"]:
+                infeasible_reasons.append("unassigned-units")
+            if simulation["cross_family_violations"] > 0:
+                infeasible_reasons.append("cross-family-violation")
+            infeasible_reasons.extend(f"drift-exceeds:{tier}" for tier in simulation["drift_exceeds"])
+            promotion_rehearsal = {
+                "proposed_incumbent": winner.route,
+                "prior_incumbent": prior_incumbent.route,
+                "rollback": {
+                    **spec.rollback,
+                    "route": prior_incumbent.route,
+                    "comparison": prior_incumbent.comparison,
+                },
+                "planned": simulation["planned"],
+                "realized": simulation["realized"],
+                "drift": simulation["drift"],
+                "drift_exceeds": simulation["drift_exceeds"],
+                "fallback": simulation["fallback"],
+                "routes": simulation["routes"],
+                "cross_family_violations": simulation["cross_family_violations"],
+                "units": simulation["units"],
+                "builder_families": sorted(set(observed_builders)),
+                "feasible": not infeasible_reasons,
+                "infeasible_reasons": infeasible_reasons,
+                "applied": False,
+            }
+
+    return {
+        "recommendation": report["recommendation"],
+        "reasons": list(report["reasons"]),
+        "identical_case": identical_case,
+        "promotion_rehearsal": promotion_rehearsal,
+        "applied": False,
+    }
+
+
+def _shadow_pairs(
+    spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, private: Path, outcomes: dict,
+) -> list[dict]:
+    pinned = json.loads(plan.canonical)
+    shadow = spec.shadow
+    assert shadow is not None
+    fd = os.open(private / "ledger.jsonl", os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        ledger = reviewer_pilot.PilotLedger(stream, plan, shadow.limits)
+    if ledger.stopped:
+        raise ValueError("pilot stopped after safety breach")
+    if not ledger.recorded:
+        return []
+    clean_rows = [
+        row for row in outcomes.get("rows", ())
+        if isinstance(row, dict)
+        and not row.get("synthetic")
+        and not any(_timestamp_issues([row], _ROW_TIMESTAMPS, spec.cutoff))
+    ]
+    by_case, _ = reviewer_pilot._outcome_rows(spec, plan, {"rows": clean_rows, "post_ship": []}, {})
+    routes = {route.route.split("/")[0]: route.route for route in spec.routes}
+    families = {route.family for route in spec.routes}
+    pairs: list[dict] = []
+    for case in pinned["cases"]:
+        case_id = case["case_id"]
+        if case_id not in ledger.recorded or case_id not in plan.primary_by_case:
+            continue
+        if "cross-family-ineligible" in case.get("challengers", {}).values():
+            continue
+        _, harness = plan.primary_by_case[case_id]
+        if ledger.recorded[case_id].get("synthetic"):
+            continue
+        if not _check_ledger_record(spec, case, ledger, harness, routes, set())[0]:
+            continue
+        route = routes[harness]
+        rows = [row for row in by_case[case_id] if not _is_retry(row)]
+        if not rows:
+            continue
+        builders = {trial.model_family(row["builder_family"]) for row in rows if "builder_family" in row}
+        if builders & families or builders - {"google"}:
+            continue
+        if any(
+            bool(row.get("fallback")) or row.get("route") == "fallback"
+            or row.get("executed") is False or row.get("missing_execution")
+            or row.get("route") == "missing-execution"
+            or (row.get("executed_route") and row.get("executed_route") != route)
+            for row in rows
+        ):
+            continue
+        verdicts = [row for row in rows if row.get("first_review_verdict") is not None]
+        if len(verdicts) != 1 or verdicts[0].get("executed_route") != route:
+            continue
+        primary, cost = reviewer_pilot._first_review(rows, route)
+        if primary:
+            pairs.append(reviewer_pilot._pair(spec, case, ledger, primary, cost, routes))
+    return pairs
+
+
+def _trial_report(
+    spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, evidence: dict,
+    outcomes: dict, private: Path | None,
+) -> dict:
+    report_evidence = (
+        {**evidence, "shadow_pairs": _shadow_pairs(spec, plan, private, outcomes)}
+        if private is not None else evidence
+    )
+    return trial.build(reviewer_pilot._report_spec(spec), report_evidence)
 
 
 def _check_ledger_record(
@@ -676,13 +867,15 @@ def preflight(spec: trial.TrialSpec, *, db: Path, history: Path, checkout: Path,
         raise ValueError("pilot plan changed")
     with closing(eval_corpus._standalone_snapshot(db)) as connection:
         reviews = review_cohort._first_reviews(connection, spec.project, eval_report.metric_window(since, until))
-    reconciliation = reconcile(spec, plan, reviews, outcomes, judgments)
+    reconciliation, evidence = _reconcile(spec, plan, reviews, outcomes, judgments)
     cov, readiness, reasons = coverage(spec, plan, reviews, outcomes, judgments, private=private)
+    report = _trial_report(spec, plan, evidence, outcomes, private)
     return {
         "applied": False, "plan_sha256": plan.sha256,
         "scope": {"project": spec.project, "role": spec.role, "risk": spec.risk, "work_type": spec.work_type},
         "readiness": readiness, "reasons": reasons,
         "reconciliation": reconciliation, "coverage": cov,
+        "decision": decision(report, spec),
     }
 
 

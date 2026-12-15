@@ -12,6 +12,7 @@ from lib import telemetry
 from tests.test_telemetry import (
     ENV_SECRET,
     GH_TOKEN,
+    _agy_response,
     _assistant,
     _claude_thinking,
     _replay,
@@ -161,7 +162,7 @@ def test_a_secret_holding_spaces_in_a_padded_message_is_still_scrubbed(tmp_path:
         [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
     else:
         [event] = _assistants(tmp_path, stream, text, environ={"DEPLOY_SECRET": secret})
-    assert event == {"seq": event["seq"], "ts": event["ts"], "kind": "assistant", "text": "a [redacted-env] b"}
+    assert event == {"seq": event["seq"], "ts": event["ts"], "kind": "assistant", "text": "a [redacted-env]\n\nb"}
 
 
 @pytest.mark.parametrize(
@@ -234,7 +235,7 @@ def test_a_snapshot_after_its_own_delta_replaces_it(tmp_path: Path, harness: str
     session.consume(io.BytesIO(_stream(_assistant(start, delta=True), _assistant(start + rest))))
     session.finish(0)
     [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
-    assert event == {**event, "text": " ".join((start + rest).split())}
+    assert event == {**event, "text": telemetry.Scrubber({"DEPLOY_SECRET": "violet pineapple"}).scrub_message(start + rest)}
     assert "cut" not in event
 
 
@@ -256,4 +257,76 @@ def test_a_snapshot_that_does_not_extend_the_delta_is_appended(
     session.consume(io.BytesIO(_stream(_assistant(start, delta=True), _assistant(snapshot))))
     session.finish(0)
     [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
-    assert event["text"] == " ".join((start + snapshot).split())
+    assert event["text"] == telemetry.Scrubber({"DEPLOY_SECRET": "violet pineapple"}).scrub_message(start + snapshot)
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "cursor", "agy"])
+def test_multiline_markdown_blocks_and_indentation_survive_recording(tmp_path: Path, harness: str) -> None:
+    msg = (
+        "# Heading\r\n\r\n\r\n- First\n  - Nested\n\t- Tab nested\n- Second\n\n"
+        f"```py\ndef f():\n    return 1\n```\n\nSecret {ENV_SECRET} and [link](https://example.org/run)"
+    )
+    session, _, _, _ = _session(tmp_path, harness=harness, environ={"DEPLOY_SECRET": ENV_SECRET})
+    mid = len(msg) // 2
+    events = (
+        [_agent_message(msg)] if harness == "codex"
+        else [_agy_response(msg[:mid], step_index=1, state="RUNNING"), _agy_response(msg[mid:], step_index=1, state="DONE")]
+        if harness == "agy"
+        else [*(_assistant(msg[i : i + 17], delta=True) for i in range(0, len(msg), 17)), _assistant(msg)]
+    )
+    session.consume(io.BytesIO(_stream(*events)))
+    session.finish(0)
+    [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
+    assert event["text"] == (
+        "# Heading\n\n- First\n  - Nested\n    - Tab nested\n- Second\n\n"
+        "```py\ndef f():\n    return 1\n```\n\nSecret [redacted-env] and [link]([redacted-url]"
+    )
+    no_secret(event)
+
+
+@pytest.mark.parametrize("environ", [{}, {"DEPLOY_SECRET": "violet pineapple"}])
+@pytest.mark.parametrize("parts", [
+    ("# Results\r\n\r\n- First  \r", "\n- Second"), ("# Results\r\n", "\r\n- First  \r\n- Second"),
+    ("x\r\n", "\ny"), ("x   \r", "  y"), ("x   ", "\r  y"), ("  \r", "\n  x"),
+])
+def test_split_crlf_deltas_and_snapshot_match_unsplit_recording(
+    tmp_path: Path, environ: dict[str, str], parts: tuple[str, str]
+) -> None:
+    full, scrub = "".join(parts), telemetry.Scrubber(environ)
+    expected = telemetry.Replay(None, scrub).assistant_text(full)["text"]
+    for seq, snap in ((parts, False), (parts, True), ((parts[0],), True)):
+        emitted: list[str] = []
+        replay = telemetry.Replay(None, scrub)
+        replay.emit = lambda now, kind, **kw: emitted.append(kw["text"])
+        for index, part in enumerate(seq):
+            replay.assistant(index + 1, "assistant", part, done=not snap and index == len(seq) - 1)
+        if snap:
+            replay.assistant(len(seq) + 1, "assistant", full, done=True, snapshot=True)
+        assert emitted == [expected]
+    for harness in ("claude", "cursor"):
+        session, _, _, _ = _session(tmp_path / harness, harness=harness, environ=environ)
+        session.consume(io.BytesIO(_stream(*(_assistant(p, delta=True) for p in parts), _assistant(full))))
+        session.finish(0)
+        assert [e["text"] for e in _replay(tmp_path / harness) if e["kind"] == "assistant"] == [expected]
+
+
+@pytest.mark.parametrize("secret, text", [
+    ("violet \t  pineapple", "x violet \t  pineapple" + " " * 20 + "y"),
+    ("violet\n  pineapple", "# Title\n\n" + " \n" * 40 + "violet\n  pineapple\n\n  - item"),
+    ('"  tok"', "a" + " " * 20 + "tok" + "\n" * 20 + "  b"),
+    ("a  b", " " * 60 + "a" + " " * 9 + "b\r\n\r\n  c"),
+    ("tok", "a" + " \n" * 100 + "    tok\n" + " " * 60 + "d"),
+])
+def test_squeezing_message_whitespace_never_changes_what_scrub_message_shows(secret: str, text: str) -> None:
+    scrub = telemetry.Scrubber({"DEPLOY_SECRET": secret})
+    squeezed = scrub.squeeze_message(text)
+    assert len(squeezed) < len(text)
+    assert scrub.scrub_message(squeezed, telemetry.SCRUB_LIMIT) == scrub.scrub_message(text, telemetry.SCRUB_LIMIT)
+    assert (secret.strip('"') in text) == ("[redacted-env]" in scrub.scrub_message(text, telemetry.SCRUB_LIMIT))
+
+
+def test_learn_prior_redaction_aligns_multiline_assistant_record() -> None:
+    raw, prior = "# Summary\n\n- Fixed secret-alpha-77\n- Done", f"# Summary\n\n- Fixed {telemetry.HIDDEN}\n- Done"
+    scrub = telemetry.Scrubber({})
+    assert scrub.learn_prior_redaction(raw, prior, limit=telemetry.SCRUB_LIMIT, cut_paths=False, store_override=False, preserve_lines=True)
+    assert scrub.scrub_message(raw, telemetry.ASSISTANT_SCAN_CHARS) == prior

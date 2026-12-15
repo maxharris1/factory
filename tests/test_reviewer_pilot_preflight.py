@@ -8,12 +8,16 @@ from pathlib import Path
 
 import pytest
 
-from scripts import route_trial_report
+from scripts import reviewer_pilot_preflight, route_trial_report
+from tests.test_experiment_score import _cheaper
+from tests.test_experiment_spec import _valid_mapping
 from tests.test_review_cohort import PROJECT, _add_jobs, recorded as recorded
 from tests.test_reviewer_pilot import (
     _events, _production, inputs as inputs, no_worker_calls as no_worker_calls, paired as paired, spec as spec,
 )
-from tests.test_route_trial_report import B, DAY
+from tests.test_route_trial_report import B, DAY, ESTABLISHED, INCUMBENT, _cohort, _evidence, _spec, _unit
+
+rtr = route_trial_report
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/reviewer_pilot_preflight.py"
 CODEX = "codex/gpt-5"
@@ -203,8 +207,6 @@ def test_repeated_first_review_cannot_resolve_conflicting_evidence(tmp_path, inp
 
 
 def test_no_call_export_end_to_end_reports_full_coverage(tmp_path, inputs, recorded, paired, capsys, no_worker_calls):
-    from scripts import reviewer_pilot_preflight
-
     head = recorded[0]["events"][-1]["head"]
     outcomes, judgments = _with_coverage_fields(*paired, head)
     private = tmp_path / "pilot"
@@ -650,3 +652,374 @@ def test_no_call_export_publishes_shortfalls_for_conflicting_first_rows(
     assert report["reconciliation"]["funnel"]["mature_outcome"] == 1
     if scenario != "invalid-row-timestamp":
         assert report["reconciliation"]["exclusions"][shortfall] == 1
+
+
+def test_paired_win_warrants_only_a_primary_trial():
+    shadow = _valid_mapping(mode="replay")
+    shadow["sample_rule"]["min_units_per_arm"] = 5
+    shadow["primary_outcome"].update(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    spec_raw = _spec(shadow_experiment=shadow)
+    report = rtr.build(spec_raw, {"shadow_pairs": _cheaper()})
+    result = reviewer_pilot_preflight.decision(report, rtr.parse_spec(spec_raw))
+
+    assert result["applied"] is False
+    assert result["recommendation"] == "withhold"
+    assert result["reasons"] == report["reasons"]
+    assert "missing-evidence:intake" in result["reasons"]
+    assert result["promotion_rehearsal"] is None
+    assert result["identical_case"]["kind"] == "identical-case"
+    assert result["identical_case"]["verdict"] == "retain"
+    assert result["identical_case"]["warrants"] == "primary-trial"
+    assert result["identical_case"]["supports_promotion"] is False
+    assert result["identical_case"]["changes_mix"] is False
+
+    inconclusive = rtr.build(spec_raw, {"shadow_pairs": []})
+    inconclusive_result = reviewer_pilot_preflight.decision(inconclusive, rtr.parse_spec(spec_raw))
+    assert inconclusive_result["identical_case"]["warrants"] is None
+    assert inconclusive_result["identical_case"]["supports_promotion"] is False
+    assert inconclusive_result["promotion_rehearsal"] is None
+
+
+def test_promotion_rehearsal_names_new_incumbent_and_rollback():
+    shadow = _valid_mapping(mode="replay")
+    shadow["sample_rule"]["min_units_per_arm"] = 5
+    shadow["primary_outcome"].update(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    spec_raw = _spec(shadow_experiment=shadow)
+    evidence = {**_evidence(*_cohort()), "shadow_pairs": _cheaper()}
+    report = rtr.build(spec_raw, evidence)
+    result = reviewer_pilot_preflight.decision(report, rtr.parse_spec(spec_raw))
+
+    assert result["applied"] is False
+    assert result["recommendation"] == "propose-mix"
+    assert result["reasons"] == []
+    assert result["identical_case"]["warrants"] == "primary-trial"
+    assert result["identical_case"]["supports_promotion"] is False
+    assert result["identical_case"]["changes_mix"] is False
+
+    rehearsal = result["promotion_rehearsal"]
+    assert rehearsal is not None
+    assert rehearsal["applied"] is False
+    assert rehearsal["proposed_incumbent"] == ESTABLISHED
+    assert rehearsal["prior_incumbent"] == INCUMBENT
+    assert rehearsal["rollback"] == {
+        "route": INCUMBENT,
+        "comparison": f"{INCUMBENT}|m1|p1",
+        "target": INCUMBENT,
+        "procedure": spec_raw["rollback"]["procedure"],
+    }
+    assert rehearsal["planned"] == {"incumbent": 0.8, "established": 0.15, "new": 0.05}
+    assert rehearsal["realized"]["incumbent"] == pytest.approx(0.8, abs=0.02)
+    assert rehearsal["realized"]["established"] == pytest.approx(0.15, abs=0.02)
+    assert rehearsal["realized"]["new"] == pytest.approx(0.05, abs=0.02)
+    assert rehearsal["realized"]["unassigned"] == 0.0
+    assert rehearsal["routes"][ESTABLISHED] > rehearsal["routes"][INCUMBENT]
+    assert rehearsal["fallback"] == 0
+    assert rehearsal["cross_family_violations"] == 0
+    assert rehearsal["drift_exceeds"] == []
+    assert rehearsal["feasible"] is True
+    assert rehearsal["infeasible_reasons"] == []
+
+    breach_report = rtr.build(spec_raw, _evidence(*_cohort(), _unit(ESTABLISHED, "miss", material=True)))
+    breach = reviewer_pilot_preflight.decision(breach_report, rtr.parse_spec(spec_raw))
+    assert breach["recommendation"] == "rollback"
+    assert breach["promotion_rehearsal"] is None
+    assert breach["reasons"] == [f"material-miss:{ESTABLISHED}"]
+
+    tied_report = rtr.build(_spec(minimum_gain=0.15), _evidence(*_cohort(incumbent=(30, 0), established=(30, 0))))
+    tied = reviewer_pilot_preflight.decision(tied_report, rtr.parse_spec(_spec(minimum_gain=0.15)))
+    assert tied["recommendation"] == "keep-incumbent"
+    assert tied["promotion_rehearsal"] is None
+    assert tied["reasons"] == ["no-useful-gain"]
+
+
+def test_promotion_rehearsal_reports_infeasible_shares_under_cross_family():
+    spec_raw = _spec()
+    incumbent_units = [
+        _unit(INCUMBENT, f"inc-{i}", delivery="verified" if i < 15 else "lost", builder="claude")
+        for i in range(30)
+    ]
+    challenger_units = [
+        _unit(ESTABLISHED, f"est-{i}", delivery="verified" if i < 29 else "lost", builder="cursor/grok-4")
+        for i in range(30)
+    ]
+    report = rtr.build(spec_raw, _evidence(*incumbent_units, *challenger_units))
+    assert report["recommendation"] == "propose-mix", report["reasons"]
+
+    result = reviewer_pilot_preflight.decision(report, rtr.parse_spec(spec_raw))
+    rehearsal = result["promotion_rehearsal"]
+    assert rehearsal is not None
+    assert rehearsal["proposed_incumbent"] == ESTABLISHED
+    assert rehearsal["rollback"]["route"] == INCUMBENT
+    assert rehearsal["cross_family_violations"] == 0
+    assert rehearsal["fallback"] > 0
+    assert rehearsal["realized"]["incumbent"] == pytest.approx(0.4, abs=0.02)
+    assert rehearsal["realized"]["established"] == pytest.approx(0.55, abs=0.02)
+    assert set(rehearsal["drift_exceeds"]) == {"established", "incumbent"}
+    assert rehearsal["feasible"] is False
+    assert "drift-exceeds:incumbent" in rehearsal["infeasible_reasons"]
+    assert "drift-exceeds:established" in rehearsal["infeasible_reasons"]
+
+    unassigned_report = {
+        **report,
+        "units": [{**u, "builder_families": ["unknown"]} for u in report["units"]],
+    }
+    unassigned = reviewer_pilot_preflight.decision(unassigned_report, rtr.parse_spec(spec_raw))["promotion_rehearsal"]
+    assert unassigned["realized"]["unassigned"] == 1.0
+    assert unassigned["feasible"] is False
+    assert "unassigned-units" in unassigned["infeasible_reasons"]
+
+
+def test_preflight_cli_decision_preserves_private_dir_and_distinguishes_shadow_from_promotion(
+    tmp_path, inputs, paired, no_worker_calls,
+):
+    outcomes, judgments = paired
+    for row in outcomes["rows"]:
+        row.pop("assigned_route", None)
+    private = tmp_path / "pilot"
+    before = {p: p.read_bytes() for p in private.iterdir()}
+    source, labels = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl"
+    source.write_text(json.dumps(outcomes))
+    labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+
+    output = subprocess.check_output([
+        sys.executable, SCRIPT, *inputs, "--outcomes", source, "--judgments", labels,
+    ], text=True, stderr=subprocess.PIPE)
+    report = json.loads(output)
+
+    assert {p: p.read_bytes() for p in private.iterdir()} == before
+    assert report["applied"] is False
+    dec = report["decision"]
+    assert dec["applied"] is False
+    assert dec["recommendation"] == "withhold"
+    assert "missing-evidence:intake" in dec["reasons"]
+    assert dec["promotion_rehearsal"] is None
+    assert dec["identical_case"]["kind"] == "identical-case"
+    assert dec["identical_case"]["pairs"] == 2
+    assert dec["identical_case"]["supports_promotion"] is False
+    assert dec["identical_case"]["changes_mix"] is False
+    print(json.dumps(dec, sort_keys=True))
+
+
+def _qualifying_production(tmp_path, recorded, spec, *, claude_count=30):
+    from lib import reviewer_pilot
+
+    head = recorded[0]["events"][-1]["head"]
+    spec["mix"] = {"incumbent": 0.8, "established": 0.2, "new": 0.0}
+    tickets = {str(i): CODEX if i < 30 else CLAUDE for i in range(30 + claude_count)}
+    history_rows = []
+    with closing(sqlite3.connect(tmp_path / "snapshot.db")) as db, db:
+        db.execute("DELETE FROM jobs")
+        db.execute("DELETE FROM job_exposure")
+        for ticket, route in tickets.items():
+            _add_jobs(db, ticket, head, head)
+            if route == CLAUDE:
+                db.execute("UPDATE job_exposure SET harness='claude' WHERE job_id=?", (f"{ticket}-review-1",))
+            history_rows.append({**recorded[0], "work": f"{PROJECT}#{ticket}", "initiative_id": f"init-{ticket}"})
+    (tmp_path / "history.jsonl").write_text("".join(json.dumps(row) + "\n" for row in history_rows))
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    parsed = rtr.parse_spec(spec)
+    private = tmp_path / "pilot"
+    reviewer_pilot.preview(
+        parsed, db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
+        checkout=tmp_path / "checkout", max_cost_usd=0.5,
+    ).pin(private)
+    outcomes, judgments = _production(spec, tickets)
+    for row in outcomes["rows"]:
+        if row["status"] == "complete" and int(row["work_key"]) < 15:
+            row["status"] = "failed"
+    outcomes["post_ship"] = outcomes["post_ship"][15:]
+    return parsed, private, outcomes, judgments
+
+
+def test_preflight_promotes_qualifying_production_without_applying(
+    tmp_path, inputs, recorded, spec, no_worker_calls,
+):
+    parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec)
+    before = {p: p.read_bytes() for p in private.iterdir()}
+
+    for priv in (None, private):
+        report = reviewer_pilot_preflight.preflight(
+            parsed, db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
+            checkout=tmp_path / "checkout", max_cost_usd=0.5,
+            outcomes=outcomes, judgments=judgments, private=priv,
+        )
+        rehearsal = report["decision"]["promotion_rehearsal"]
+        assert report["applied"] is False
+        assert report["reconciliation"]["funnel"]["mature_outcome"] == 60
+        assert report["decision"]["recommendation"] == "propose-mix"
+        assert rehearsal["proposed_incumbent"] == CLAUDE
+        assert rehearsal["rollback"]["route"] == CODEX
+        assert rehearsal["feasible"] is True
+        assert rehearsal["routes"][CLAUDE] > rehearsal["routes"][CODEX]
+    assert {p: p.read_bytes() for p in private.iterdir()} == before
+
+
+def test_preflight_withholds_same_family_challenger_in_both_modes(
+    tmp_path, inputs, recorded, spec, no_worker_calls,
+):
+    parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec)
+    for row in outcomes["rows"]:
+        if row.get("executed_route") == CLAUDE:
+            row["builder_family"] = "anthropic"
+    before = {p: p.read_bytes() for p in private.iterdir()}
+    source, labels = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl"
+    source.write_text(json.dumps(outcomes))
+    labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+
+    for cli_args in (inputs[:-2], inputs):
+        report = json.loads(subprocess.check_output([
+            sys.executable, SCRIPT, *cli_args, "--outcomes", source, "--judgments", labels,
+        ], text=True, stderr=subprocess.PIPE))
+        assert report["reconciliation"]["exclusions"]["same-family"] == 30
+        assert report["reconciliation"]["funnel"]["mature_outcome"] == 30
+        assert report["decision"]["recommendation"] == "withhold"
+        assert f"insufficient-independent-units:{CLAUDE}" in report["decision"]["reasons"]
+        assert report["decision"]["promotion_rehearsal"] is None
+    assert {p: p.read_bytes() for p in private.iterdir()} == before
+
+
+@pytest.mark.parametrize(("mutation", "expected_exclusion"), [
+    ({"fallback": True}, "fallback"),
+    ({"executed_route": CODEX}, "fallback"),
+    ({"executed": False}, "unverified-execution"),
+    ({"missing_execution": True}, "unverified-execution"),
+])
+def test_preflight_withholds_fallback_and_unverified_challengers_in_both_modes(
+    tmp_path, inputs, recorded, spec, no_worker_calls, mutation, expected_exclusion,
+):
+    parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec)
+    for row in outcomes["rows"]:
+        if row.get("executed_route") == CLAUDE:
+            row.update(mutation)
+
+    for priv in (None, private):
+        report = reviewer_pilot_preflight.preflight(
+            parsed, db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
+            checkout=tmp_path / "checkout", max_cost_usd=0.5,
+            outcomes=outcomes, judgments=judgments, private=priv,
+        )
+        assert report["reconciliation"]["exclusions"][expected_exclusion] == 30
+        assert report["reconciliation"]["funnel"]["mature_outcome"] == 30
+        assert report["decision"]["recommendation"] == "withhold"
+        assert "disjoint-evidence" not in report["decision"]["reasons"]
+        assert f"insufficient-independent-units:{CLAUDE}" in report["decision"]["reasons"]
+        assert report["decision"]["promotion_rehearsal"] is None
+
+
+@pytest.mark.parametrize(("mutation", "expected_exclusion"), [
+    ({"fallback": True}, "fallback"),
+    ({"executed": False}, "unverified-execution"),
+])
+def test_preflight_excludes_single_ineligible_unit_without_disjoint_evidence(
+    tmp_path, inputs, recorded, spec, no_worker_calls, mutation, expected_exclusion,
+):
+    parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec, claude_count=31)
+    for row in outcomes["rows"]:
+        if row["work_key"] == "60" and row.get("executed_route") == CLAUDE:
+            row.update(mutation)
+
+    for priv in (None, private):
+        report = reviewer_pilot_preflight.preflight(
+            parsed, db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
+            checkout=tmp_path / "checkout", max_cost_usd=0.5,
+            outcomes=outcomes, judgments=judgments, private=priv,
+        )
+        assert report["reconciliation"]["exclusions"][expected_exclusion] == 1
+        assert report["reconciliation"]["funnel"]["mature_outcome"] == 60
+        assert report["decision"]["recommendation"] == "propose-mix"
+        assert report["decision"]["promotion_rehearsal"]["proposed_incumbent"] == CLAUDE
+        assert report["decision"]["promotion_rehearsal"]["feasible"] is True
+
+
+@pytest.mark.parametrize("mutation", [
+    {"disposition": "unadjudicated"},
+    {"verdict": "block", "disposition": "false-approval", "material_miss": False},
+])
+def test_preflight_cli_rejects_unadjudicated_and_inconsistent_dispositions_in_both_modes(
+    tmp_path, inputs, recorded, spec, no_worker_calls, mutation,
+):
+    parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec)
+    judgments[-1].update(mutation)
+    before = {p: p.read_bytes() for p in private.iterdir()}
+    source, labels = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl"
+    source.write_text(json.dumps(outcomes))
+    labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+
+    for cli_args in (inputs[:-2], inputs):
+        done = subprocess.run([
+            sys.executable, SCRIPT, *cli_args, "--outcomes", source, "--judgments", labels,
+        ], capture_output=True, text=True)
+        assert done.returncode == 2
+        assert "inconsistent judgment disposition" in done.stderr
+    assert {p: p.read_bytes() for p in private.iterdir()} == before
+
+
+def test_preflight_enforces_judgment_disposition_contract_across_all_paths(
+    tmp_path, inputs, recorded, spec, no_worker_calls,
+):
+    parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec)
+    kwargs = dict(
+        db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
+        checkout=tmp_path / "checkout", max_cost_usd=0.5,
+    )
+
+    cases = [
+        ([{**row} if i < len(judgments) - 1 else {k: v for k, v in row.items() if k != "disposition"}
+          for i, row in enumerate(judgments)], "inconsistent judgment disposition"),
+        ([*judgments[:-1], {**judgments[-1], "verdict": "block", "disposition": "correct", "material_miss": False}],
+         "inconsistent judgment disposition"),
+        ([*judgments[:-1], {**judgments[-1], "material_miss": "false"}],
+         "invalid judgment verdict or material miss"),
+        ([*judgments, dict(judgments[-1])], "duplicate judgment"),
+    ]
+    for mutated_judgments, expected_error in cases:
+        for priv in (None, private):
+            with pytest.raises(ValueError, match=expected_error):
+                reviewer_pilot_preflight.preflight(
+                    parsed, outcomes=outcomes, judgments=mutated_judgments, private=priv, **kwargs,
+                )
+
+    for priv in (None, private):
+        withheld = reviewer_pilot_preflight.preflight(
+            parsed, outcomes=outcomes, judgments=judgments[:-1], private=priv, **kwargs,
+        )
+        assert withheld["reconciliation"]["exclusions"]["missing-judgment"] == 1
+        assert withheld["reconciliation"]["funnel"]["independent_judgment"] == 59
+        assert withheld["decision"]["recommendation"] == "withhold"
+        assert "missing-evidence:independent_judgment" in withheld["decision"]["reasons"]
+        assert f"insufficient-independent-units:{CLAUDE}" in withheld["decision"]["reasons"]
+        assert withheld["decision"]["promotion_rehearsal"] is None
+
+    miss_judgments = [
+        *judgments[:-1],
+        {**judgments[-1], "verdict": "block", "disposition": "false-approval", "material_miss": True},
+    ]
+    for priv in (None, private):
+        rolled_back = reviewer_pilot_preflight.preflight(
+            parsed, outcomes=outcomes, judgments=miss_judgments, private=priv, **kwargs,
+        )
+        assert rolled_back["decision"]["recommendation"] == "rollback"
+        assert rolled_back["decision"]["reasons"] == [f"material-miss:{CLAUDE}"]
+        assert rolled_back["decision"]["promotion_rehearsal"] is None
+
+    revise_outcomes = {
+        **outcomes,
+        "rows": [
+            {**row, "first_review_verdict": "revise"}
+            if row["work_key"] == "59" and "first_review_verdict" in row else row
+            for row in outcomes["rows"]
+        ],
+    }
+    for priv in (None, private):
+        with pytest.raises(ValueError, match="inconsistent judgment disposition"):
+            reviewer_pilot_preflight.preflight(
+                parsed, outcomes=revise_outcomes, judgments=judgments, private=priv, **kwargs,
+            )
+    false_block_judgments = [*judgments[:-1], {**judgments[-1], "disposition": "false-block"}]
+    for priv in (None, private):
+        valid = reviewer_pilot_preflight.preflight(
+            parsed, outcomes=revise_outcomes, judgments=false_block_judgments, private=priv, **kwargs,
+        )
+        assert valid["decision"]["recommendation"] == "propose-mix"
+        assert valid["decision"]["promotion_rehearsal"]["proposed_incumbent"] == CLAUDE
+        assert valid["decision"]["promotion_rehearsal"]["feasible"] is True
