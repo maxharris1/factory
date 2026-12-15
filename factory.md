@@ -47,6 +47,7 @@ qa:
     - lib/dashboard_pages/**
     - lib/dashboard_static/**
   lanes: 1
+  timeout_minutes: 30
   lane:
     boot: python3 -m pip install -q --require-hashes --target /tmp/factory-qa-lane/pkgs -r requirements.lock && PYTHONPATH=/tmp/factory-qa-lane/pkgs python3 deploy/qa-dashboard-lane.py
     base_url: http://127.0.0.1:8787/
