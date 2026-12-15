@@ -14,6 +14,15 @@ those seen after. Only a head first seen after the review's own is a move, a
 duplicate or stale verdict is no sighting, and a head and its prefixes are one.
 Rows at or after `until` are ignored, so a QA run or fix job still open then is
 unfinished, and a fix created then is not yet dispatched.
+
+The what-if (#5758) replays each joined review with the QA gate releasing W
+minutes after the REVISE. The fix moves earlier only through QA-only seconds
+(QA-only and unknown for the upper bound) running back from its observed
+dispatch, and keeps the observed lag between gate release and dispatch, so
+time another gate held never moves. A review held by an approval or an
+answered fix keeps its observed dispatch. Evidence is only the review's own
+head: a result landing after the moved dispatch is a delayed finding when it
+is a product FAIL and superseded otherwise, never coverage for a newer head.
 """
 
 from __future__ import annotations
@@ -23,7 +32,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from lib import epoch, eval_corpus, eval_report, types
@@ -34,6 +43,9 @@ FIX_OUTCOMES = frozenset({"queued-review-fix", "answered-fix"})
 REJECTED = ("duplicate-", "stale-")
 STATUSES = ("joined", "no-qa", "undispatched", "unfinished-qa", "later-head",
             "not-eligible", "unaccepted", "stale-verdict", "duplicate")
+WAITS = (5, 10, 20)
+SMALL_SAMPLE = 10
+BOUNDS = {"lower": frozenset({"qa_only"}), "upper": frozenset({"qa_only", "unknown"})}
 _TABLES = ("verdict_heads", "handled_comments", "handled_times", "review_events",
            "qa_runs", "qa_lanes", "jobs", "job_events")
 
@@ -357,6 +369,101 @@ def _seconds(groups: Iterable[list[Interval]]) -> dict[str, float]:
     return {"overlap": sum(seconds.values()), **seconds}
 
 
+def _dispatch(spans: list[Interval], gap: list[Interval], gate: float, fix_at: float, release: float,
+              kinds: frozenset[str]) -> float:
+    at = fix_at
+    for span in reversed(gap):
+        if span.end != at or span.kind not in kinds:
+            break
+        at = span.start
+    if at != gate:
+        return fix_at
+    for span in reversed([span for span in spans if span.start < gate]):
+        if span.end != at or span.kind not in kinds:
+            break
+        at = span.start
+    return min(fix_at, max(at, release) + fix_at - gate)
+
+
+def _held(review: Review, approvals: Iterable[float]) -> str | None:
+    if review.outcome == "answered-fix":
+        return "answered"
+    if any(review.posted_at <= at < review.fix_jobs[0].created_at for at in approvals):
+        return "approval"
+    return None
+
+
+def dispatches(review: Review, workers: list[Interval], blockers: list[Interval], slots: int | None,
+               stop: float, held: str | None) -> dict[str, object]:
+    fix_at = review.fix_jobs[0].created_at
+    spans = partition(review, workers, blockers, slots, stop)
+    gate = min(fix_at, max(min(run.finished_at, math.inf if run.timeout_seconds is None
+                               else review.posted_at + run.timeout_seconds) for run in review.qa_runs))
+    probe = replace(review.qa_runs[0], started_at=gate, finished_at=fix_at, timeout_seconds=None)
+    gap = partition(replace(review, qa_runs=(probe,)), workers, blockers, slots, stop)
+    return {"unchanged": fix_at, **{
+        f"{wait}m": {bound: fix_at if held else
+                     _dispatch(spans, gap, gate, fix_at, review.posted_at + wait * 60, kinds)
+                     for bound, kinds in BOUNDS.items()}
+        for wait in WAITS}}
+
+
+def _finding(run: QaRun) -> bool:
+    return run.result == "FAIL" and run.cause != "drift"
+
+
+def _scenario(cases: Iterable[tuple[Review, float]]) -> dict[str, float]:
+    recovered: dict[str, list[Interval]] = defaultdict(list)
+    earliest: dict[str, tuple[QaRun, float]] = {}
+    moved = rerun_risks = 0
+    for review, at in cases:
+        fix_at = review.fix_jobs[0].created_at
+        moved += at < fix_at
+        recovered[review.work].append(Interval(at, fix_at, "recovered"))
+        rerun_risks += any(_finding(run) and run.finished_at > at for run in review.qa_runs)
+        for run in review.qa_runs:
+            if run.run_id not in earliest or at < earliest[run.run_id][1]:
+                earliest[run.run_id] = (run, at)
+    results = [(run, at) for run, at in earliest.values() if run.result is not None]
+    late = [run for run, at in results if run.finished_at > at]
+    return {
+        "moved": moved,
+        "recovered_seconds": sum(right - left for group in recovered.values() for left, right, _ in _sweep(group)),
+        "credited_results": len(results) - len(late),
+        "delayed_findings": sum(map(_finding, late)),
+        "superseded_results": sum(not _finding(run) for run in late),
+        "duplicated_qa_seconds": sum(run.finished_at - max(run.started_at, at)
+                                     for run, at in earliest.values() if run.finished_at > at),
+        "rerun_risks": rerun_risks,
+    }
+
+
+def what_if(cases: Iterable[tuple[Review, dict | None, str | None]]) -> dict[str, object]:
+    cases = list(cases)
+    excluded = Counter(review.status for review, _, _ in cases if review.status != "joined")
+    joined = [(review, times) for review, times, _ in cases if review.status == "joined"]
+    return {
+        "sample": {"reviews": len(cases), "included": len(joined), "small": len(joined) < SMALL_SAMPLE,
+                   "excluded": dict(sorted(excluded.items())),
+                   "held": dict(sorted(Counter(held for _, _, held in cases if held).items()))},
+        "unchanged": _scenario((review, times["unchanged"]) for review, times in joined),
+        **{f"{wait}m": {bound: _scenario((review, times[f"{wait}m"][bound]) for review, times in joined)
+                        for bound in BOUNDS} for wait in WAITS},
+    }
+
+
+def _approvals(connection: sqlite3.Connection, project: str, stop: float) -> dict[str, list[float]]:
+    approvals: dict[str, list[float]] = defaultdict(list)
+    for work, at in _rows(connection, """
+            SELECT v.ticket_id, epoch(v.posted_at) FROM verdict_heads v
+            LEFT JOIN handled_comments c USING (repo, ticket_id, comment_id)
+            WHERE lower(v.repo) = ? AND upper(v.verdict) = 'APPROVE' AND epoch(v.posted_at) < ?
+              AND coalesce(c.outcome, '') NOT LIKE 'stale-%' AND coalesce(c.outcome, '') NOT LIKE 'duplicate-%'""",
+            project, stop):
+        approvals[work].append(at)
+    return approvals
+
+
 def collect(db: Path, project: str, since: str | None = None, until: str | None = None,
             slots: Mapping[str, int] | None = None) -> dict:
     window = eval_report.metric_window(since, until)
@@ -369,13 +476,20 @@ def collect(db: Path, project: str, since: str | None = None, until: str | None 
         reviews = join(connection, slug, window.since, window.until)
         workers = _workers(connection, stop)
         blockers = _blockers(connection, slug, stop)
+        approvals = _approvals(connection, slug, stop)
     by_work: dict[str, list[Interval]] = defaultdict(list)
-    rows = []
+    rows, cases = [], []
     for review in reviews:
         recipient = review.fix_jobs[0].recipient if review.fix_jobs else ""
-        blocked = (span for head, span in blockers[review.work] if head is None or _same(head, review.head))
-        spans = partition(review, workers.get(recipient, ()), blocked, slots.get(recipient), stop)
+        busy = workers.get(recipient, [])
+        blocked = [span for head, span in blockers[review.work] if head is None or _same(head, review.head)]
+        spans = partition(review, busy, blocked, slots.get(recipient), stop)
         by_work[review.work].extend(spans)
-        rows.append({**asdict(review), "partition": _seconds([spans])})
+        held = times = None
+        if review.status == "joined":
+            held = _held(review, approvals[review.work])
+            times = dispatches(review, busy, blocked, slots.get(recipient), stop, held)
+        cases.append((review, times, held))
+        rows.append({**asdict(review), "partition": _seconds([spans]), "held": held, "dispatch": times})
     return {"project": slug, "since": since, "until": until, "counts": counts(reviews),
-            "partition": _seconds(by_work.values()), "reviews": rows}
+            "partition": _seconds(by_work.values()), "what_if": what_if(cases), "reviews": rows}

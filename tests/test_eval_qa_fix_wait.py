@@ -409,3 +409,117 @@ def test_partition_missing_fix_and_later_head_never_establish_idle_time(snap):
     snap.qa("newer", head=H2, start=80, finish=150)
     snap.fix("f", "r", created=100)
     assert _partition(snap)["unknown"] == 40
+
+
+def _what_if(snap, slots=1):
+    result = eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL, slots={"claude": slots})
+    return result["what_if"], {review["comment_id"]: review for review in result["reviews"]}
+
+
+def _lower(what_if, key):
+    waits = {wait: what_if[wait]["lower"][key] for wait in ("5m", "10m", "20m")}
+    return {"unchanged": what_if["unchanged"][key], **waits}
+
+
+def test_what_if_unchanged_is_observed_and_waits_recover_only_qa_only_time(snap):
+    snap.verdict("r", handled=3000)
+    snap.qa("qa", start=-100, finish=3000, result="PASS")
+    snap.fix("f", "r", created=3000)
+
+    what_if, reviews = _what_if(snap)
+
+    assert reviews["r"]["dispatch"]["unchanged"] == T0 + 3000
+    assert _lower(what_if, "recovered_seconds") == {"unchanged": 0, "5m": 2700, "10m": 2400, "20m": 1800}
+    assert _lower(what_if, "credited_results") == {"unchanged": 1, "5m": 0, "10m": 0, "20m": 0}
+    assert _lower(what_if, "superseded_results") == {"unchanged": 0, "5m": 1, "10m": 1, "20m": 1}
+    assert _lower(what_if, "duplicated_qa_seconds") == {"unchanged": 0, "5m": 2700, "10m": 2400, "20m": 1800}
+    assert what_if["5m"]["upper"] == what_if["5m"]["lower"]
+
+
+def test_what_if_carries_dispatch_latency_after_a_timed_out_gate(snap):
+    snap.verdict("r", handled=2760)
+    snap.qa("qa", start=-100, finish=4000, result="FAIL")
+    snap.job("qa-job", "ready", -100, 4000, action="qa", recipient="qa", timeout=2700)
+    snap.fix("f", "r", created=2760)
+
+    what_if, reviews = _what_if(snap)
+
+    assert reviews["r"]["dispatch"]["5m"]["lower"] == T0 + 360
+    assert _lower(what_if, "recovered_seconds") == {"unchanged": 0, "5m": 2400, "10m": 2100, "20m": 1500}
+    assert _lower(what_if, "delayed_findings") == {"unchanged": 1, "5m": 1, "10m": 1, "20m": 1}
+    snap.ci("pending", 2700, 2760)
+    what_if, _ = _what_if(snap)
+    assert what_if["5m"]["upper"]["recovered_seconds"] == 0
+
+
+def test_what_if_late_product_fail_is_a_delayed_finding_and_rerun_risk(snap):
+    snap.verdict("r", handled=900)
+    snap.qa("qa", start=-100, finish=900, result="FAIL")
+    snap.fix("f", "r", created=900)
+    snap.verdict("drift", ticket="8", handled=900)
+    snap.qa("drifted", ticket="8", start=-100, finish=900, result="FAIL")
+    snap._write("UPDATE qa_runs SET cause = 'drift' WHERE run_id = 'drifted'")
+    snap.fix("f8", "drift", created=900, ticket="8")
+
+    what_if, _ = _what_if(snap)
+
+    assert _lower(what_if, "delayed_findings") == {"unchanged": 0, "5m": 1, "10m": 1, "20m": 0}
+    assert _lower(what_if, "rerun_risks") == {"unchanged": 0, "5m": 1, "10m": 1, "20m": 0}
+    assert _lower(what_if, "superseded_results") == {"unchanged": 0, "5m": 1, "10m": 1, "20m": 0}
+
+
+def test_what_if_rejected_head_qa_never_credits_the_newer_head(snap):
+    snap.verdict("r1", handled=3000)
+    snap.qa("old", start=-100, finish=3000, result="PASS")
+    snap.fix("f1", "r1", created=3000, finished=3400)
+    snap.verdict("r2", at=3600, head=H2, handled=5000)
+    snap.qa("new", head=H2, start=3500, finish=5000, result="FAIL")
+    snap.fix("f2", "r2", created=5000, head=H2)
+
+    what_if, reviews = _what_if(snap)
+
+    assert [run["run_id"] for run in reviews["r2"]["qa_runs"]] == ["new"]
+    assert reviews["r2"]["dispatch"]["5m"]["lower"] == T0 + 3900
+    assert reviews["r1"]["dispatch"]["5m"]["lower"] == T0 + 300
+    assert (what_if["5m"]["lower"]["credited_results"], what_if["5m"]["lower"]["superseded_results"]) == (0, 1)
+    assert what_if["5m"]["lower"]["delayed_findings"] == 1
+
+
+def test_what_if_approval_or_another_gate_gets_no_earlier_dispatch(snap):
+    snap.verdict("approved", handled=3000)
+    snap.verdict("ok", at=200, verdict="APPROVE", outcome=None, handled_as="approved")
+    snap.qa("qa", start=-100, finish=3000, result="PASS")
+    snap.fix("f", "approved", created=3000)
+    snap.verdict("answered", ticket="8", handled=3000, outcome="answered-fix")
+    snap.qa("qa8", ticket="8", start=-100, finish=3000, result="PASS")
+    snap.fix("f8", "answered", created=3000, ticket="8")
+    snap.verdict("ci", ticket="9", handled=3000)
+    snap.qa("qa9", ticket="9", start=-100, finish=3000, result="PASS")
+    snap.fix("f9", "ci", created=3000, ticket="9")
+    snap._write("INSERT INTO ci_job_history (repo, ticket_id, job_id, head, queued_at, completed_at, seen_at)"
+                " VALUES (?, '9', 'ci', ?, ?, ?, ?)", PROJECT, H1, T0 + 2000, T0 + 3000, T0 + 3000)
+
+    what_if, reviews = _what_if(snap)
+
+    assert {comment: review["held"] for comment, review in reviews.items()} == {
+        "approved": "approval", "answered": "answered", "ci": None}
+    assert all(review["dispatch"][wait][bound] == T0 + 3000 for review in reviews.values()
+               for wait in ("5m", "10m", "20m") for bound in ("lower", "upper"))
+    assert what_if["sample"]["held"] == {"answered": 1, "approval": 1}
+
+
+def test_what_if_reports_sample_coverage_and_bounds(snap):
+    snap.verdict("r", handled=3000)
+    snap.qa("qa", start=-100, finish=3000, result="PASS")
+    snap.fix("f", "r", created=3000)
+    snap.verdict("open", ticket="8")
+    snap.qa("running", ticket="8")
+    snap.verdict("waiting", ticket="9", handled=None)
+
+    without_slots = eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL)["what_if"]
+
+    assert without_slots["sample"] == {"reviews": 3, "included": 1, "small": True, "held": {},
+                                       "excluded": {"unaccepted": 1, "unfinished-qa": 1}}
+    bounds = without_slots["5m"]
+    assert (bounds["lower"]["recovered_seconds"], bounds["upper"]["recovered_seconds"]) == (0, 2700)
+    assert _what_if(snap)[0]["5m"]["lower"]["recovered_seconds"] == 2700
