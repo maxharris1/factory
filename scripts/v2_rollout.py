@@ -35,6 +35,7 @@ Row = dict[str, Any]
 class Delivery:
     gap: str | None
     scan: bool
+    settled: bool = True
 
 
 def _read(path: str) -> Any:
@@ -66,7 +67,7 @@ def _time(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
-def _audit_history() -> tuple[list[Row], bool]:
+def _audit_history(now: datetime, self_id: int | str | None, event: str | None) -> tuple[list[Row], bool]:
     """Newest-first audit runs, and whether the API reached the end of history."""
     history = []
     for page in range(1, 6):
@@ -78,7 +79,8 @@ def _audit_history() -> tuple[list[Row], bool]:
         if sum(r["event"] == "schedule" for r in history) >= 2:
             break
         if _time(history[0]["created_at"]) - _time(history[-1]["created_at"]) >= timedelta(hours=4):
-            break
+            if delivery(history, now, self_id, event=event).settled:
+                break
     return history, False
 
 
@@ -112,12 +114,23 @@ def _slot(created: datetime) -> int:
     return (created - FALLBACK_EPOCH) // INTERVAL
 
 
-def _covers(history: list[Row], start: datetime, complete: bool) -> bool:
-    return complete or len(history) < AUDIT_PAGE or any(r.get("created_at") and _time(r["created_at"]) <= start for r in history)
-
-
 def _fallback_due(created: datetime, last_scan: datetime | None) -> bool:
     return last_scan is None or (_slot(created) > _slot(last_scan) and created - last_scan >= BURST_COOLDOWN)
+
+
+def _fallback_scan(pushes: list[datetime], created: datetime, unread_before: datetime | None) -> bool | None:
+    """Whether a push at created scans after pushes, or None when unread runs before unread_before could change it."""
+    states: set[datetime | None] = {None} if unread_before is None else set()
+    for push in pushes:
+        states = {push if _fallback_due(push, state) else state for state in states}
+        if unread_before is not None:
+            states.add(push)
+            if _fallback_due(push, unread_before):
+                unread_before = None
+    due = {_fallback_due(created, state) for state in states}
+    if unread_before is not None:
+        due |= {True, _fallback_due(created, unread_before)}
+    return due.pop() if len(due) == 1 else None
 
 
 def delivery(
@@ -175,16 +188,17 @@ def delivery(
         and _is_earlier(r, (t := _time(r["created_at"])), self_created, self_id)
         and (floor is None or t > floor)
     )
-    if floor is None and prior_pushes and not _covers(history, prior_pushes[0] - INTERVAL, complete):
+    partial = floor is None and not complete and len(history) >= AUDIT_PAGE
+    unread_before = min(_time(r["created_at"]) for r in history if r.get("created_at")) if partial else None
+    scan = _fallback_scan(prior_pushes, self_created, unread_before)
+    if scan is not None:
+        return Delivery(gap=gap, scan=scan)
+
+    if prior_pushes:
         oldest_slot = _slot(prior_pushes[0])
         if _slot(self_created) - oldest_slot >= 2:
             prior_pushes = [t for t in prior_pushes if _slot(t) > oldest_slot]
-
-    last_scan: datetime | None = None
-    for created in prior_pushes:
-        if _fallback_due(created, last_scan):
-            last_scan = created
-    return Delivery(gap=gap, scan=_fallback_due(self_created, last_scan))
+    return Delivery(gap=gap, scan=bool(_fallback_scan(prior_pushes, self_created, None)), settled=False)
 
 
 def members(rows: dict[int, Row]) -> tuple[set[int], dict[int, int]]:
@@ -293,8 +307,9 @@ def decide(now: datetime | None = None) -> int:
         print("scan=true")
         return 0
     now = now or datetime.now(timezone.utc)
-    history, complete = _audit_history()
-    result = delivery(history, now, os.environ.get("GITHUB_RUN_ID") or None, event=event, complete=complete)
+    run_id = os.environ.get("GITHUB_RUN_ID") or None
+    history, complete = _audit_history(now, run_id, event)
+    result = delivery(history, now, run_id, event=event, complete=complete)
     value = "true" if result.scan else "false"
     _write_output("scan", value)
     print(f"scan={value}")
@@ -305,9 +320,9 @@ def report(now: datetime | None = None) -> int:
     from scripts import v2_flow
 
     now = now or datetime.now(timezone.utc)
-    history, complete = _audit_history()
     event = os.environ.get("GITHUB_EVENT_NAME") or None
     run_id = os.environ.get("GITHUB_RUN_ID") or None
+    history, complete = _audit_history(now, run_id, event)
     result = delivery(history, now, run_id, event=event, complete=complete)
     rows = _recent()
     tip = _read("commits/main")["sha"]

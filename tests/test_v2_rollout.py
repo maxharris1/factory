@@ -237,6 +237,28 @@ def test_full_first_page_with_end_of_history_keeps_oldest_fallback(monkeypatch, 
     assert len(history) == 100
 
 
+def test_four_hour_read_stop_keeps_cooldown_from_older_scan(monkeypatch, capsys):
+    def at(hour, minute, second=0):
+        return NOW.replace(hour=hour, minute=minute, second=second)
+
+    def every_30s(start, end):
+        return [start + timedelta(seconds=30 * i) for i in range(int((end - start).total_seconds()) // 30 + 1)]
+
+    stamps = [
+        at(1, 46),
+        *every_30s(at(2, 20), at(2, 25, 30)),
+        *every_30s(at(2, 46), at(3, 30, 30)),
+        at(3, 46),
+        *every_30s(at(4, 0), at(4, 46)),
+        at(5, 3),
+        at(5, 47),
+        at(5, 48),
+    ]
+    assert len(stamps) == 200
+    scans = _replay_decide(monkeypatch, capsys, [], stamps)
+    assert scans == [at(1, 46), at(2, 46), at(3, 46), at(4, 31), at(5, 47)]
+
+
 @pytest.mark.parametrize("seconds", [30, 60])
 def test_dense_pushes_do_not_hide_fresh_receipt_or_repeat_fallback(monkeypatch, capsys, seconds):
     receipt = NOW.replace(minute=7)
