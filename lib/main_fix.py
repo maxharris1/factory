@@ -24,6 +24,7 @@ LINE_CHARS = 300
 CHECKS_CHARS = 2_000
 TESTS_CHARS = 3_000
 _FENCE_LINE = re.compile(r"^( {0,3})(?=```|~~~)")
+_RUN_LINK = re.compile(r"^- `.*`: https://github\.com/[^/\s]+/[^/\s]+/actions/runs/([0-9]+)$", re.MULTILINE)
 
 
 def is_break_glass(labels: Collection[str], *, enabled: bool) -> bool:
@@ -47,6 +48,7 @@ class MainFixRow:
 class MainRead:
     red: MainRed | None
     failed: bool
+    green: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,12 +91,13 @@ def decide(
 ) -> tuple[Action, ...]:
     """What to do for one base, given its active row (filing, open or closing)
     and this poll's read. issue_open is None when the issue's state is unknown.
-    repaired_at is when a PR fixing the row's issue merged into the base: until
-    VERIFY_SECONDS after it, red at the row's own head is the stale run, not news."""
+    repaired_at is when a PR fixing the row's open issue merged into the base."""
     if read.failed:
         return ()
     if row is not None and row.state == "closing":
         return (Close(row),)
+    if row is not None and row.state == "open" and repaired_at is not None:
+        return _verify_repair(row, read, repaired_at, now)
     if read.red is None:
         if row is None:
             return ()
@@ -105,17 +108,38 @@ def decide(
         return (File(read.red),)
     if row.state == "filing":
         return (Resume(row),)
-    if (
-        repaired_at is not None
-        and read.red.head == row.last_head
-        and now < repaired_at + VERIFY_SECONDS
-    ):
-        return ()
     if issue_open is False:
         return (Retire(row), File(read.red))
     if issue_open is True and read.red.head != row.last_head:
         return (Comment(row, read.red),)
     return ()
+
+
+def _verify_repair(
+    row: MainFixRow, read: MainRead, repaired_at: float, now: float
+) -> tuple[Action, ...]:
+    """Only a green read retires a repaired row. A failure the row's issue did not
+    cover is a new incident, filed with its own revision's checks only. Covered
+    red refiles once VERIFY_SECONDS pass with no new run to settle it."""
+    if read.red is None:
+        return (Retire(row),) if read.green else ()
+    covered = covered_run(row)
+    fresh = [
+        check for check in read.red.checks
+        if check.head_sha != row.last_head and int(check.run_id) > covered
+    ]
+    if fresh:
+        head = max(fresh, key=lambda check: int(check.run_id)).head_sha
+        return (Retire(row), File(MainRed(head, tuple(c for c in fresh if c.head_sha == head))))
+    if now < repaired_at + VERIFY_SECONDS:
+        return ()
+    return (Retire(row), File(read.red))
+
+
+def covered_run(row: MainFixRow) -> int:
+    """The newest Actions run listed under the row's issue's red checks."""
+    section = row.body.partition("\n## Red checks\n")[2].partition("\n## ")[0]
+    return max(map(int, _RUN_LINK.findall(section)), default=0)
 
 
 def marked_issue_fate(row: MainFixRow, number: int) -> Literal["feed", "hold", "close"]:

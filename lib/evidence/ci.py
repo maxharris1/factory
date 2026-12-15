@@ -13,6 +13,7 @@ from lib.feeder_gates import Wait
 from lib.redact_output import redact_output
 
 LOG_LINES = 150
+PASSED = ("success", "neutral", "skipped")
 _ACTIONS_TIMESTAMP = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?")
 FAILING_TESTS = 10
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -208,6 +209,20 @@ def main_red(checks: Mapping[str, BaseCheck], required: Sequence[str]) -> MainRe
         return None
     newest = max(red, key=lambda check: int(check.run_id))
     return MainRed(newest.head_sha, tuple(red))
+
+
+def main_green(checks: Mapping[str, BaseCheck], required: Sequence[str]) -> bool:
+    """Whether each required job-name glob has a successful check and none of
+    the matched checks failed or is unfinished."""
+    matched = [
+        check for name, check in checks.items()
+        if any(fnmatchcase(name, pattern) for pattern in required)
+    ]
+    return all(check.conclusion in PASSED for check in matched) and all(
+        any(check.conclusion == "success" and fnmatchcase(check.name, pattern) for check in matched)
+        for pattern in required
+    )
+
 
 def _tail(text: str, limit: int) -> tuple[str, str | None]:
     unstamped = [_ACTIONS_TIMESTAMP.sub("", line) for line in text.rstrip().splitlines()]
