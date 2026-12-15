@@ -37,6 +37,11 @@ ship: merge
 #   gate: report  # start here; move to gate: block only after the promotion bar in docs/architecture/qa.md. report posts the result and runs an advisory qa-evidence check on a QA PASS after APPROVE without holding ship; block gates ship and waits for the qa-evidence check
 #   runners: [claude-cloud, cursor-cloud]  # one or two; the first is the primary
 #   shootout: true  # every run goes to both runners; needs gate: report
+#   # allocation:  # optional, not yet dispatched; a weighted split instead of shootout, cloud runners only
+#   #   revision: 1  # bump when the weights change
+#   #   weights:  # one entry per runner in runners; integers 0-100, total above 0
+#   #     - {runner: claude-cloud, weight: 95}
+#   #     - {runner: cursor-cloud, weight: 5}
 #   profile: full-stack  # full-stack | supabase | none
 #   lanes: 1  # 1 to 3
 #   paths: [src/**]

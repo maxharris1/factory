@@ -11,6 +11,7 @@ from lib.factory_md import (
     CheckCommand,
     EXAMPLE_PATHS,
     FactoryConfig,
+    QaAllocation,
     QaConfig,
     QaEvidence,
     QaLane,
@@ -1185,6 +1186,25 @@ BOTH_RUNNERS = {
 }
 
 
+ALLOCATED = {
+    **BOTH_RUNNERS,
+    "allocation": {
+        "revision": 1,
+        "weights": [
+            {"runner": "claude-cloud", "weight": 95},
+            {"runner": "cursor-cloud", "weight": 5},
+        ],
+    },
+}
+
+
+def _weights(*entries: tuple[object, object]) -> dict:
+    return {
+        **BOTH_RUNNERS,
+        "allocation": {"revision": 1, "weights": [{"runner": r, "weight": w} for r, w in entries]},
+    }
+
+
 def with_qa(qa: object) -> dict:
     data = copy.deepcopy(VALID)
     data["qa"] = qa
@@ -1297,6 +1317,91 @@ def test_unknown_qa_runner_model_only_warns() -> None:
         ({"secrets": ["AWS_ACCESS_KEY_ID=abc"]}, "qa.secrets[0] must be a name, not a value or URL"),
         ({"outside": ["https://pdf.example"]}, "qa.outside[0] must be a name, not a value or URL"),
         ({"lane": {"base_url": "http://127.0.0.1:8080"}}, "missing required field 'qa.lane.boot'"),
+        ({**ALLOCATED, "shootout": True}, "qa.allocation cannot be combined with qa.shootout"),
+        (
+            {
+                "runners": ["claude-cloud", "local-docker"],
+                "local_docker": {"environment": "qa-env"},
+                "allocation": {
+                    "revision": 1,
+                    "weights": [
+                        {"runner": "claude-cloud", "weight": 50},
+                        {"runner": "local-docker", "weight": 50},
+                    ],
+                },
+            },
+            "qa.allocation cannot be combined with local-docker",
+        ),
+        (
+            _weights(("claude-cloud", 50), ("cursor-cloud", 25), ("gemini-cloud", 25)),
+            "qa.allocation.weights[2].runner must be claude-cloud, cursor-cloud or local-docker",
+        ),
+        (
+            _weights(("claude-cloud", 50), (["cursor-cloud"], 50)),
+            "qa.allocation.weights[1].runner must be claude-cloud, cursor-cloud or local-docker",
+        ),
+        (
+            _weights(("claude-cloud", 50), ({"name": "cursor-cloud"}, 50)),
+            "qa.allocation.weights[1].runner must be claude-cloud, cursor-cloud or local-docker",
+        ),
+        (
+            {**MIN_QA, "allocation": _weights(("claude-cloud", 50), ("cursor-cloud", 50))["allocation"]},
+            "qa.allocation.weights[1].runner cursor-cloud is not in qa.runners",
+        ),
+        (
+            _weights(("claude-cloud", 50), ("cursor-cloud", 25), ("claude-cloud", 25)),
+            "qa.allocation.weights names claude-cloud twice",
+        ),
+        (_weights(("claude-cloud", 100)), "qa.allocation.weights has no entry for cursor-cloud"),
+        (
+            _weights(("claude-cloud", True), ("cursor-cloud", 5)),
+            "qa.allocation.weights[0].weight must be an integer from 0 to 100",
+        ),
+        (
+            _weights(("claude-cloud", 95.0), ("cursor-cloud", 5)),
+            "qa.allocation.weights[0].weight must be an integer from 0 to 100",
+        ),
+        (
+            _weights(("claude-cloud", -5), ("cursor-cloud", 105)),
+            "qa.allocation.weights[0].weight must be an integer from 0 to 100",
+        ),
+        (
+            _weights(("claude-cloud", 0), ("cursor-cloud", 101)),
+            "qa.allocation.weights[1].weight must be an integer from 0 to 100",
+        ),
+        (
+            _weights(("claude-cloud", 0), ("cursor-cloud", 0)),
+            "qa.allocation.weights must sum to more than 0",
+        ),
+        (
+            {**ALLOCATED, "allocation": {**ALLOCATED["allocation"], "revision": 0}},
+            "qa.allocation.revision must be a positive integer",
+        ),
+        (
+            {**ALLOCATED, "allocation": {"weights": ALLOCATED["allocation"]["weights"]}},
+            "missing required field 'qa.allocation.revision'",
+        ),
+        (
+            {**ALLOCATED, "allocation": {"revision": 1}},
+            "missing required field 'qa.allocation.weights'",
+        ),
+        (
+            {**ALLOCATED, "allocation": {**ALLOCATED["allocation"], "mode": "split"}},
+            "unknown field 'qa.allocation.mode'",
+        ),
+        (
+            {**ALLOCATED, "allocation": {"revision": 1, "weights": {"claude-cloud": 100}}},
+            "qa.allocation.weights must be a non-empty list",
+        ),
+        (
+            {**ALLOCATED, "allocation": {"revision": 1, "weights": ["claude-cloud"]}},
+            "qa.allocation.weights[0] must be a mapping",
+        ),
+        (
+            {**ALLOCATED, "allocation": {"revision": 1, "weights": [{"runner": "claude-cloud"}]}},
+            "missing required field 'qa.allocation.weights[0].weight'",
+        ),
+        ({**ALLOCATED, "allocation": "95/5"}, "qa.allocation must be a mapping"),
     ],
     ids=[
         "unknown-key",
@@ -1312,6 +1417,27 @@ def test_unknown_qa_runner_model_only_warns() -> None:
         "secret-value",
         "outside-url",
         "no-lane-boot",
+        "allocation-with-shootout",
+        "allocation-with-local-docker",
+        "allocation-unknown-runner",
+        "allocation-list-runner",
+        "allocation-mapping-runner",
+        "allocation-unlisted-runner",
+        "allocation-duplicate-runner",
+        "allocation-missing-runner",
+        "allocation-bool-weight",
+        "allocation-float-weight",
+        "allocation-negative-weight",
+        "allocation-weight-101",
+        "allocation-zero-total",
+        "allocation-revision-0",
+        "allocation-no-revision",
+        "allocation-no-weights",
+        "allocation-unknown-key",
+        "allocation-weights-mapping",
+        "allocation-weight-not-mapping",
+        "allocation-entry-no-weight",
+        "allocation-not-mapping",
     ],
 )
 def test_bad_qa_block_is_refused(tmp_path: Path, changes: dict, message: str) -> None:
@@ -1343,6 +1469,106 @@ def test_lenient_bad_qa_block_turns_qa_off() -> None:
         ("warning", "qa.lanes must be an integer from 1 to 3"),
         ("warning", "qa is off: its block is invalid"),
     ]
+
+
+def test_qa_allocation_parses_in_canonical_order() -> None:
+    config, findings = parse_factory_md(qa_text({**MIN_QA, **ALLOCATED}))
+    assert findings == []
+    assert config is not None and config.qa is not None
+    assert config.qa.allocation == QaAllocation(
+        revision=1, weights=(("claude-cloud", 95), ("cursor-cloud", 5))
+    )
+    reversed_qa = {
+        **MIN_QA,
+        **ALLOCATED,
+        "runners": ["cursor-cloud", "claude-cloud"],
+        "allocation": {"revision": 1, "weights": ALLOCATED["allocation"]["weights"][::-1]},
+    }
+    reversed_config, findings = parse_factory_md(qa_text(reversed_qa))
+    assert findings == []
+    assert reversed_config is not None and reversed_config.qa is not None
+    assert reversed_config.qa.allocation == config.qa.allocation
+    assert [runner.name for runner in reversed_config.qa.runners] == ["cursor-cloud", "claude-cloud"]
+
+
+def test_without_allocation_runner_order_and_shootout_hold() -> None:
+    config, findings = parse_factory_md(qa_text({**MIN_QA, **BOTH_RUNNERS, "shootout": True}))
+    assert findings == []
+    assert config is not None and config.qa is not None
+    assert config.qa.allocation is None
+    assert config.qa.shootout is True
+    assert [runner.name for runner in config.qa.runners] == ["claude-cloud", "cursor-cloud"]
+
+
+def test_local_docker_qa_without_allocation_still_parses() -> None:
+    qa = {
+        **MIN_QA,
+        "runners": ["local-docker"],
+        "local_docker": {"environment": "qa-env"},
+    }
+    del qa["claude_cloud"]
+    config, findings = parse_factory_md(qa_text(qa))
+    assert findings == []
+    assert config is not None and config.qa is not None
+    assert config.qa.allocation is None
+    assert config.qa.runners == (QaRunner("local-docker", "qa-env"),)
+
+
+@pytest.mark.parametrize(
+    ("harness", "model"), [("cursor", "gpt-5"), ("codex", "gpt-5"), ("gemini", "gemini-2.5-pro")]
+)
+def test_harness_settings_never_name_an_allocation_runner(harness: str, model: str) -> None:
+    data = with_qa({**MIN_QA, "allocation": {"revision": 1, "weights": [{"runner": harness, "weight": 100}]}})
+    data["builder"] = {"harness": harness, "model": model}
+    data["reviewer"] = {"harness": "claude"}
+    config, findings = parse_factory_md("---\n" + yaml.safe_dump(data, sort_keys=False) + "---\n")
+    assert config is None
+    assert (
+        "error",
+        "qa.allocation.weights[0].runner must be claude-cloud, cursor-cloud or local-docker",
+    ) in [(f.severity, f.message) for f in findings]
+
+    data["qa"]["allocation"] = {"revision": 1, "weights": [{"runner": "claude-cloud", "weight": 100}]}
+    config, findings = parse_factory_md("---\n" + yaml.safe_dump(data, sort_keys=False) + "---\n")
+    assert findings == []
+    assert config is not None and config.qa is not None
+    assert config.qa.runners == (QaRunner("claude-cloud", "qa-env"),)
+    assert config.qa.allocation == QaAllocation(revision=1, weights=(("claude-cloud", 100),))
+
+
+def test_lenient_bad_qa_allocation_turns_qa_off() -> None:
+    config, findings = parse_factory_md(
+        qa_text({**MIN_QA, **_weights(("claude-cloud", 0), ("cursor-cloud", 0))}), strict=False
+    )
+    assert config is not None
+    assert config.qa is None
+    assert [(f.severity, f.message) for f in findings] == [
+        ("warning", "qa.allocation.weights must sum to more than 0"),
+        ("warning", "qa is off: its block is invalid"),
+    ]
+
+
+@pytest.mark.parametrize("runner", [["cursor-cloud"], {"name": "cursor-cloud"}], ids=["list", "mapping"])
+def test_lenient_unhashable_allocation_runner_turns_only_qa_off(runner: object) -> None:
+    config, findings = parse_factory_md(
+        qa_text({**MIN_QA, **_weights(("claude-cloud", 50), (runner, 50))}), strict=False
+    )
+    assert config is not None
+    assert config.qa is None
+    assert config.base_branch == "main"
+    assert [(f.severity, f.message) for f in findings] == [
+        ("warning", "qa.allocation.weights[1].runner must be claude-cloud, cursor-cloud or local-docker"),
+        ("warning", "qa.allocation.weights has no entry for cursor-cloud"),
+        ("warning", "qa is off: its block is invalid"),
+    ]
+
+
+def test_qa_allocation_change_is_a_trust_change() -> None:
+    base = qa_text({**MIN_QA, **ALLOCATED})
+    head = qa_text({**MIN_QA, **_weights(("claude-cloud", 50), ("cursor-cloud", 50))})
+    assert trust_front_matter_changed(base, head) is True
+    assert trust_front_matter_changed(qa_text({**MIN_QA, **BOTH_RUNNERS}), base) is True
+    assert trust_front_matter_changed(base, base) is False
 
 
 def _with_root_qa(text: str, qa: str) -> str:
