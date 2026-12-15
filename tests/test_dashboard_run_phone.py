@@ -73,8 +73,9 @@ def _handler(closing: threading.Event, session: dict) -> type:
 
 @contextlib.contextmanager
 def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool, session: dict = SESSION,
-                   knowledge: dict | None = None):
-    snapshot = _job_snapshot(tmp_path)
+                   knowledge: dict | None = None, snapshot: dict | None = None):
+    if snapshot is None:
+        snapshot = _job_snapshot(tmp_path)
     if knowledge is not None:
         snapshot[RECORDS][RUNNING]["knowledge"] = knowledge
     _running(snapshot).update({"stoppable": True, "steerable": True})
