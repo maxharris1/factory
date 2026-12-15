@@ -1,6 +1,6 @@
 # factory
 
-Multi-agent ticket orchestrator (`bin/orch`).
+[Factory knowledge base](knowledge-base/README.md)
 
 ## Commands
 
