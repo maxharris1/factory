@@ -259,39 +259,86 @@ def test_four_hour_read_stop_keeps_cooldown_from_older_scan(monkeypatch, capsys)
     assert scans == [at(1, 46), at(2, 46), at(3, 46), at(4, 31), at(5, 47)]
 
 
+def _at(hour, minute):
+    return NOW.replace(hour=hour, minute=minute)
+
+
+def _read_cap_stamps(first, burst, shift=None):
+    def every(start, count, seconds=30):
+        return [start + timedelta(seconds=seconds * i) for i in range(count)]
+
+    stamps = [_at(*first), _at(2, 20)]
+    for hour in range(2, 7):
+        stamps += every(_at(hour, 46), 90)
+    stamps += [_at(7, 46), *every(_at(8, 3), burst), _at(8, 47), _at(8, 48)]
+    if shift is not None:
+        stamps[3:92] = every(_at(*shift), 89, seconds=15)
+    assert len(stamps) == 455 + burst
+    return stamps
+
+
+def _manual_tail():
+    history = [audit_run(1, "workflow_dispatch", _at(0, 45))]
+    return history + [audit_run(2 + i, "push", _at(0, 44) - timedelta(minutes=i), conclusion="cancelled") for i in range(95)]
+
+
+def _assert_no_empty_slot(stamps, scans):
+    last, due = None, []
+    for at in stamps:
+        if v2_rollout._fallback_due(at, last):
+            last = at
+            due.append(at)
+    slots = [v2_rollout._slot(at) for at in scans]
+    assert {v2_rollout._slot(at) for at in due} <= set(slots)
+    assert all(b - a >= v2_rollout.BURST_COOLDOWN for a, b in zip(scans, scans[1:]) if v2_rollout._slot(a) != v2_rollout._slot(b))
+    assert max(slots.count(slot) for slot in slots) <= 2
+
+
 @pytest.mark.parametrize("tail", [False, True])
 @pytest.mark.parametrize("burst", [44, 45, 46, 47, 48])
 @pytest.mark.parametrize("first", [(1, 46), (2, 19)])
 def test_read_cap_keeps_one_eligible_scan_per_slot(monkeypatch, capsys, burst, tail, first):
-    def at(hour, minute):
-        return NOW.replace(hour=hour, minute=minute)
-
-    def every_30s(start, count):
-        return [start + timedelta(seconds=30 * i) for i in range(count)]
-
-    stamps = [at(*first), at(2, 20)]
-    for hour in range(2, 7):
-        stamps += every_30s(at(hour, 46), 90)
-    stamps += [at(7, 46), *every_30s(at(8, 3), burst), at(8, 47), at(8, 48)]
-    assert len(stamps) == 455 + burst
-    history = []
-    if tail:
-        history = [audit_run(1, "workflow_dispatch", at(0, 45))]
-        history += [audit_run(2 + i, "push", at(0, 44) - timedelta(minutes=i), conclusion="cancelled") for i in range(95)]
-
-    scans = _replay_decide(monkeypatch, capsys, history, stamps)
-    if burst >= 47:
-        # The 08:48 read has dropped the 02:20 push too. Replaying the
-        # truncated burst must not credit a scan that 08:47 skipped.
-        assert scans[-1] in (at(8, 47), at(8, 48))
-        if first == (2, 19):
-            assert scans[-2:] == [at(8, 3), at(8, 48)]
-    elif first == (1, 46):
-        # At 501 runs the 08:48 run reads the same 500 rows as the 02:19 variant, so it may repeat the slot.
-        last = [at(8, 47), at(8, 48)] if burst == 46 else [at(8, 47)]
-        assert scans == [at(hour, 46) for hour in range(1, 8)] + last
+    stamps = _read_cap_stamps(first, burst)
+    scans = _replay_decide(monkeypatch, capsys, _manual_tail() if tail else [], stamps)
+    _assert_no_empty_slot(stamps, scans)
+    if first == (2, 19):
+        assert scans[-2:] == [_at(8, 3), _at(8, 48)]
+        return
+    assert scans[:7] == [_at(hour, 46) for hour in range(1, 8)]
+    # From 500 runs the 08:48 read cannot see whether 08:47 scanned, so it may repeat the slot.
+    if burst == 44:
+        assert scans[7:] == [_at(8, 47)]
+    elif burst == 45:
+        assert scans[7:] in ([_at(8, 47)], [_at(8, 47), _at(8, 48)])
     else:
-        assert scans[-2:] == [at(8, 3), at(8, 48)]
+        assert scans[7:] in ([_at(8, 47)], [_at(8, 48)], [_at(8, 47), _at(8, 48)])
+
+
+@pytest.mark.parametrize(
+    ("shift", "burst", "tail"),
+    [
+        pytest.param((h, m), burst, tail, id=f"{h:02d}{m:02d}-{burst}-{'tail' if tail else 'bare'}")
+        for (h, m), burst, tail in [((3, 4), b, t) for b in (46, 47, 48) for t in (False, True)] + [((3, 2), 47, False), ((3, 8), 47, False)]
+    ],
+)
+@pytest.mark.parametrize("first", [(1, 46), (2, 19)])
+def test_read_cap_shifted_burst_keeps_last_eligible_scan(monkeypatch, capsys, first, shift, burst, tail):
+    stamps = _read_cap_stamps(first, burst, shift)
+    scans = _replay_decide(monkeypatch, capsys, _manual_tail() if tail else [], stamps)
+    _assert_no_empty_slot(stamps, scans)
+    assert scans[-1] in (_at(8, 47), _at(8, 48))
+
+
+def test_indistinguishable_reads_at_0848_keep_the_slot(monkeypatch, capsys):
+    stamps = _read_cap_stamps((1, 46), 45)
+    with_tail = _manual_tail()
+    original = _replay_decide(monkeypatch, capsys, with_tail, stamps)
+    extra = []
+    extra_scans = _replay_decide(monkeypatch, capsys, extra, [_at(1, 0), *stamps])
+    assert [(r["event"], r["created_at"]) for r in with_tail[:500]] == [(r["event"], r["created_at"]) for r in extra[:500]]
+    assert original[-2:] == [_at(8, 47), _at(8, 48)]
+    assert extra_scans[-2:] == [_at(8, 3), _at(8, 48)]
+    _assert_no_empty_slot([_at(1, 0), *stamps], extra_scans)
 
 
 def test_unsettled_truncated_history_reads_at_most_five_pages(monkeypatch):
