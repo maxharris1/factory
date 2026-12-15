@@ -40,3 +40,23 @@ ORCH_LIVE_QA_CURSOR=1 pytest tests/test_cursor_qa_capabilities.py -k test_live_c
 ```
 
 Optional overrides: `ORCH_LIVE_QA_CURSOR_TIMEOUT` (collection deadline in seconds, default 30), `ORCH_LIVE_QA_REPO` (default `maxharris1/factory`) and `ORCH_LIVE_QA_BASE_REF` (default `main`). The check rejects a timeout that is not a finite number >= 0 before it contacts Cursor. It then runs `runner.ping()`, launches `cursor_probe_prompt` as the lane brief and collects with the live deadline. It then asserts that the agent run has ended (`runner.status(agent_id) == "ended"`) and that there is no `cleanup failed` diagnostic. A run that finished within the deadline must report all five capabilities in the common shape. A run that did not must come back with `complete` false and a `collection interrupted` diagnostic, which is the result to expect at the 30 s default. Raise `ORCH_LIVE_QA_CURSOR_TIMEOUT` to see a complete run.
+
+## Dashboard HTTP release verification
+
+On the dashboard host, run `deploy/dashboard-http-service.sh verify` from a trusted checkout before relying on the QA detail API. The check is read-only. It never installs a handler, restarts a unit, switches to the static server or changes accounts. Keep using `status` for liveness alone (0 live, 3 unavailable).
+
+`responsive` means the units and the `Server: factory-dashboard` header passed the existing liveness check. The only HTTP request is an unauthenticated `GET /`. A 401, 403 or 404 with that header still counts as responsive. Use `DASHBOARD_PROBE_ADDR=host:port` if the listener address in `http.env` is unavailable.
+
+By default the check compares the SHA-256 of `deploy/factory-dashboard-http.py` with the installed copy under `/usr/local/lib/factory-dashboard` (override with `DASHBOARD_LIB_DIR`). Set `DASHBOARD_RELEASE_APP` to another trusted script or `DASHBOARD_RELEASE_META` to a trusted text file containing `sha256=<64 hex digits>` and an optional `release=<label>` on separate lines. Metadata takes precedence, even if unreadable.
+
+For an intentional hold, the check reads `release-pin` in the installation directory or the file named by `DASHBOARD_RELEASE_PIN_FILE`. Use the same digest format with an optional `reason=<public explanation>` in place of the label. The reason appears in the output. An explicit pin file must exist.
+
+| Result | Exit | Operator action |
+| --- | --- | --- |
+| `verified current` | 0 | The installation matches the trusted release and the process checks passed. |
+| `pinned` | 0 | The installation and process match the pin. Review the hold and the difference from the trusted release, which may be unavailable. |
+| `not live` | 3 | Check `systemctl status factory-dashboard-http.service` and the listener. |
+| `drift` | 4 | Diff the installed handler against the expected release or pin. If the file matches, inspect the unit command and start time. A restart alone cannot copy an updated handler. Obtain approval before installing or restarting, then rerun `verify`. |
+| `unknown` | 5 | Follow the printed `next:` step. Check the release and pin files and rerun with read access to the installed app, `systemctl show` and `/proc/<MainPID>/cmdline`. |
+
+The process check looks for the installed path in the main process arguments and compares `ExecMainStartTimestamp` with the later of the script’s modification and metadata change times. This is a timestamp check. A change within the same second can go undetected when systemd reports only whole seconds. A metadata-only change after startup can also flag drift. For a fixture, `DASHBOARD_PROC_DIR` can point to a temporary proc tree.
