@@ -718,6 +718,52 @@ def test_decide_recommendation_withholds_underpowered_or_uncertain_results():
     assert worse.decision == "reject_targeted" and worse.reasons == ("lower-defect-catch",)
 
 
+def test_decide_recommendation_withholds_unconfirmed_false_alarm_increases():
+    def with_one_false_alarm(rows):
+        fa_row = _powered_trials(6, 2, targeted_fa=True)[-1]
+        patched = replace(fa_row, case=rows[-1].case, challenge={**fa_row.challenge, "id": rows[-1].case.work_id})
+        return [*rows[:-1], patched]
+
+    tied_one_fa = decide_recommendation(
+        score_challenges(with_one_false_alarm(_powered_trials(6, 2, targeted_hit=False)))
+    )
+    assert tied_one_fa.decision == "withhold" and tied_one_fa.withheld is True
+    assert tied_one_fa.reasons == ("false-alarm-uncertain", "effect-uncertain")
+
+    tied_two_fa = decide_recommendation(score_challenges(_powered_trials(6, 2, targeted_hit=False, targeted_fa=True)))
+    assert tied_two_fa.decision == "withhold" and tied_two_fa.withheld is True
+    assert tied_two_fa.reasons == ("false-alarm-uncertain", "effect-uncertain")
+
+    gain_one_fa = decide_recommendation(
+        score_challenges(with_one_false_alarm(_powered_trials(12, 2, targeted_hit=True)))
+    )
+    assert gain_one_fa.decision == "withhold" and gain_one_fa.withheld is True
+    assert gain_one_fa.reasons == ("false-alarm-uncertain",)
+
+    no_gain_one_fa = decide_recommendation(
+        score_challenges(with_one_false_alarm(_powered_trials(12, 2, targeted_hit=False)))
+    )
+    assert no_gain_one_fa.decision == "withhold" and no_gain_one_fa.withheld is True
+    assert no_gain_one_fa.reasons == ("false-alarm-uncertain",)
+
+    powered_fa_report = score_challenges(_powered_trials(12, 6, targeted_hit=True, targeted_fa=True))
+    assert decide_recommendation(powered_fa_report).decision == "reject_targeted"
+    assert decide_recommendation(powered_fa_report).reasons == ("false-alarm-increase",)
+    straddling_cap = decide_recommendation(powered_fa_report, max_false_alarm_increase=0.1)
+    assert straddling_cap.decision == "withhold" and straddling_cap.reasons == ("false-alarm-uncertain",)
+
+    worse_one_fa = decide_recommendation(
+        score_challenges(with_one_false_alarm(_powered_trials(12, 2, general_hit=True, targeted_hit=False)))
+    )
+    assert worse_one_fa.decision == "reject_targeted" and worse_one_fa.reasons == ("lower-defect-catch",)
+
+    both_worse = decide_recommendation(
+        score_challenges(_powered_trials(12, 6, general_hit=True, targeted_hit=False, targeted_fa=True))
+    )
+    assert both_worse.decision == "reject_targeted"
+    assert both_worse.reasons == ("false-alarm-increase", "lower-defect-catch")
+
+
 def test_decide_recommendation_withholds_incomplete_budgets_outages_and_rule_drift():
     rows = _powered_trials(12, 6)
     base_report = score_challenges(rows)

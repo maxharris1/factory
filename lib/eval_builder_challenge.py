@@ -569,8 +569,8 @@ def decide_recommendation(
     """Gate a scored builder-challenge study into adopt, keep, reject or withhold.
 
     Withholds any recommendation whenever frozen rules drift, checkers are unavailable, attempts or
-    budgets are incomplete, independent initiatives are underpowered or the 95% catch interval still
-    straddles the decision boundary.
+    budgets are incomplete, independent initiatives are underpowered, an observed false-alarm
+    increase is unconfirmed by its 95% interval, or the 95% catch interval straddles its boundary.
     """
     min_initiatives = _int_at_least(min_initiatives, "min_initiatives", 2)
     min_defective = _int_at_least(min_defective, "min_defective", 2)
@@ -637,15 +637,25 @@ def decide_recommendation(
 
     if withhold:
         return result("withhold", withhold)
-    if false_alarm["effect"] > max_false_alarm_increase:
-        return result("reject_targeted", ("false-alarm-increase",))
+    reject: list[str] = []
+    if false_alarm["ci"][0] > max_false_alarm_increase:
+        reject.append("false-alarm-increase")
     if caught["ci"][1] < 0:
-        return result("reject_targeted", ("lower-defect-catch",))
-    if caught["ci"][0] > 0 and caught["effect"] >= min_catch_gain:
+        reject.append("lower-defect-catch")
+    if reject:
+        return result("reject_targeted", reject)
+    uncertain: list[str] = []
+    if false_alarm["effect"] > max_false_alarm_increase:
+        uncertain.append("false-alarm-uncertain")
+    catch_adopt = caught["ci"][0] > 0 and caught["effect"] >= min_catch_gain
+    catch_keep = caught["ci"][1] < min_catch_gain
+    if not (catch_adopt or catch_keep):
+        uncertain.append("effect-uncertain")
+    if uncertain:
+        return result("withhold", uncertain)
+    if catch_adopt:
         return result("adopt_targeted", ("higher-defect-catch",))
-    if caught["ci"][1] < min_catch_gain:
-        return result("keep_general", ("no-useful-gain",))
-    return result("withhold", ("effect-uncertain",))
+    return result("keep_general", ("no-useful-gain",))
 
 
 @dataclass(frozen=True)
