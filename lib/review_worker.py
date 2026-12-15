@@ -360,8 +360,8 @@ def _terminate(proc: subprocess.Popen[bytes], tree: Tree, grace_seconds: float) 
         members = None
     leader_alive = proc.poll() is None
     if leader_alive or members is None or members:
-        # A reaped leader's pid may be reused, so signal its group only while the group is provably ours.
-        if leader_alive or any(member.group == proc.pid for member in (members or {}).values()):
+        group_is_ours = leader_alive or any(member.group == proc.pid for member in (members or {}).values())
+        if group_is_ours:
             _signal(os.killpg, proc.pid, signal.SIGTERM)
         for pid in members or ():
             _signal(os.kill, pid, signal.SIGTERM)
