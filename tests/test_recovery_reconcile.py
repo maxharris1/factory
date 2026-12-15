@@ -1449,6 +1449,10 @@ PAIRED_EMPTY = "**Question**\nShould we use cache A or cache B?\n\n**Answer**\n\
 UNTAGGED_RETENTION = "- Which retention period should we use?\n"
 RESTATED = "**Restatement**\nCache A will cost {cost}/month.\n**Questions**\n- [product] Should we use cache A?\n"
 NESTED = "- Choose the cache backend:\n  - Cache A\n  - Cache B\n"
+PROMPT = '- [product] Which confirmation prompt should we display?\n  - "Confirm deletion"\n{last}'
+PROMPT_ANSWER = (
+    "**Question**\nWhich confirmation prompt should we display?\n\n**Answer**\nUse \"Delete draft?\".\n"
+)
 
 
 def _answered(board: Board, job_id: str, question: str, answer: str) -> str:
@@ -1485,6 +1489,7 @@ def _answered(board: Board, job_id: str, question: str, answer: str) -> str:
             UNTAGGED_RETENTION + CACHE_QUESTION.split("\n", 1)[1],
         ),
         (RESTATED.format(cost="$100"), "Yes.\n", RESTATED.format(cost="$100,000")),
+        (PROMPT.format(last='  - "Delete draft?"\n'), PROMPT_ANSWER, PROMPT.format(last="")),
     ],
     ids=[
         "unanswered-sibling",
@@ -1494,6 +1499,7 @@ def _answered(board: Board, job_id: str, question: str, answer: str) -> str:
         "added-untagged-question",
         "unanswered-untagged-question",
         "changed-restated-cost",
+        "removed-question-mark-option",
     ],
 )
 def test_a_reask_without_an_attributable_answer_on_unchanged_terms_waits_on_max(
@@ -1520,8 +1526,16 @@ def test_a_reask_without_an_attributable_answer_on_unchanged_terms_waits_on_max(
         (COSTED.format(cost="$100"), "Yes.\n"),
         (RESTATED.format(cost="$100"), "Yes.\n"),
         (NESTED, "Use Cache A.\n"),
+        (PROMPT.format(last='  - "Delete draft?"\n'), PROMPT_ANSWER),
     ],
-    ids=["listed-under-heading", "same-default", "same-cost", "same-restated-cost", "nested-options"],
+    ids=[
+        "listed-under-heading",
+        "same-default",
+        "same-cost",
+        "same-restated-cost",
+        "nested-options",
+        "question-mark-option",
+    ],
 )
 def test_a_fully_answered_reask_on_unchanged_terms_is_reused(
     tmp_path: Path, question: str, answer: str

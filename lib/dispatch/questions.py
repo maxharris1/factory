@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 
 from lib.dispatch.constants import (
@@ -109,9 +109,16 @@ def _question_text(lines: list[str], index: int) -> str | None:
 def _asked_offers(asked: str) -> tuple[_AskedOffer, ...]:
     """Each question asked; its terms are the lines before the first question plus its own lines."""
     lines = asked.splitlines()
-    starts = [
-        (index, text) for index in range(len(lines)) if (text := _question_text(lines, index)) is not None
-    ]
+    starts: list[tuple[int, str]] = []
+    index = 0
+    while index < len(lines):
+        text = _question_text(lines, index)
+        item = _LIST_ITEM.match(lines[index])
+        if text is not None:
+            starts.append((index, text))
+        index += 1
+        if text is not None and item:
+            index += _option_span(lines[index:], len(item.group(1)))
     if not starts:
         return ()
     ends = [index for index, _ in starts[1:]] + [len(lines)]
@@ -210,19 +217,28 @@ def extract_open_questions(raw_body: str, *, limit: int = 8) -> list[dict[str, o
     ]
 
 
-def _options_after(lines: list[str], depth: int) -> tuple[tuple[str, ...], str | None]:
-    options: list[str] = []
-    first_default: str | None = None
-    for line in lines:
+def _option_lines(lines: list[str], depth: int) -> Iterator[tuple[int, re.Match[str], re.Match[str] | None]]:
+    for offset, line in enumerate(lines):
         item = _LIST_ITEM.match(line)
         default = _DEFAULT.match(line)
         found = item or default
         if found is None:
             if line.strip():
-                break
+                return
             continue
         if len(found.group(1)) <= depth or (item and _CLASSIFIED.fullmatch(item.group(2))):
-            break
+            return
+        yield offset, found, default
+
+
+def _option_span(lines: list[str], depth: int) -> int:
+    return max((offset + 1 for offset, _, _ in _option_lines(lines, depth)), default=0)
+
+
+def _options_after(lines: list[str], depth: int) -> tuple[tuple[str, ...], str | None]:
+    options: list[str] = []
+    first_default: str | None = None
+    for _, found, default in _option_lines(lines, depth):
         options.append(found.group(2))
         named = default or _DEFAULT.match(found.group(2))
         if named and first_default is None:
