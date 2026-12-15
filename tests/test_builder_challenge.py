@@ -335,3 +335,42 @@ def test_equal_spend_at_the_cost_ceiling_is_within_budget_for_both_arms():
         runner(general=arm(0.15, 0.15), targeted=arm(0.10, 0.20, "ordering")),
     )
     assert [(a["spent_usd"], a["verdict"]) for a in result["arms"].values()] == [(0.3, "hit"), (0.3, "hit")]
+
+
+MODULE_BOUND = "XS = [3, 1, 3]\nWANT = [3, 1]\n\n\ndef test_old():\n    assert dedupe(XS) == WANT\n"
+
+
+def score(test, baseline, controls=CONTROLS):
+    result = run_challenge(
+        RECORD, WORK, ENV, BUDGET, controls, (baseline,),
+        runner(general=proposal(GENERAL), targeted=proposal(test, "ordering")),
+    )
+    return result["arms"]["targeted"]["verdict"]
+
+
+def test_a_baseline_test_with_renamed_module_bindings_earns_no_hit():
+    renamed = MODULE_BOUND.replace("test_old", "test_new").replace("XS", "INPUT")
+    assert score(renamed, MODULE_BOUND) == "renamed-duplicate"
+    helper = "def make():\n    return [3, 1, 3]\n\n\ndef test_new():\n    assert dedupe(make()) == [3, 1]\n"
+    assert score(helper.replace("make", "build"), helper) == "renamed-duplicate"
+
+
+def test_a_test_whose_module_bindings_hold_other_values_is_not_a_baseline_duplicate():
+    other_order = MODULE_BOUND.replace("[3, 1, 3]", "[1, 1, 3]").replace("[3, 1]", "[1, 3]")
+    assert score(MODULE_BOUND, other_order) == "hit"
+
+
+@pytest.mark.parametrize("test", [
+    GENERAL.replace("test_dedupe_many_repeats", "check_repeats") + "test_repeats = check_repeats\n" + TARGETED,
+    "import pytest\n\n\n@pytest.mark.parametrize('xs, want', [([3, 1, 3], [3, 1]), ([1, 1], [1])])\n"
+    "def test_order(xs, want):\n    assert dedupe(xs) == want\n",
+    "import pytest\n\n\n@pytest.fixture(params=[[3, 1, 3], [2, 1, 2]])\ndef xs(request):\n    return request.param\n\n\n"
+    "def test_order(xs):\n    assert dedupe(xs)[0] == xs[0]\n",
+    "from helpers import test_more\n\n\n" + TARGETED,
+    TARGETED + "\n\ndef pytest_generate_tests(metafunc):\n    pass\n",
+    "import unittest\n\n\nclass Order(unittest.TestCase):\n    def test_a(self):\n        assert dedupe([3, 1, 3]) == [3, 1]\n",
+    TARGETED + "test_dedupe_keeps_first_seen_order.__test__ = False\n",
+])
+def test_an_arm_whose_source_may_collect_other_than_one_test_earns_no_hit(test):
+    splits = replace(CONTROLS, observe=lambda test, revision: Observation("pass" if revision == "fixed" else "fail", 0.1))
+    assert score(test, BASELINE[0], splits) == "not-one-test"

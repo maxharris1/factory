@@ -217,16 +217,68 @@ ChallengeRunner = Callable[[str, BuildRequest], ChallengeRun]
 _Test = ast.FunctionDef | ast.AsyncFunctionDef
 
 
-def _tests(source: str) -> list[_Test] | None:
+def _parse(source: str) -> ast.Module | None:
     try:
-        module = ast.parse(source)
+        return ast.parse(source)
     except SyntaxError:
         return None
-    scopes = [module.body] + [node.body for node in module.body if isinstance(node, ast.ClassDef)]
+
+
+def _tests(module: ast.Module) -> list[tuple[ast.ClassDef | None, _Test]]:
     return [
-        node for body in scopes for node in body
-        if isinstance(node, _Test) and node.name.startswith("test")
+        (holder, node)
+        for holder, body in [(None, module.body)] + [(n, n.body) for n in module.body if isinstance(n, ast.ClassDef)]
+        for node in body if isinstance(node, _Test) and node.name.startswith("test")
     ]
+
+
+_COLLECTION_HOOKS = frozenset({
+    "*", "__test__", "pytestmark", "pytest_plugins", "pytest_generate_tests", "load_tests",
+    "globals", "vars", "exec", "eval", "setattr", "__import__", "modules",
+})
+
+
+def _names(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.Attribute):
+        return [node.attr]
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.alias):
+        return node.name.split(".") + ([node.asname] if node.asname else [])
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return list(node.names)
+    return []
+
+
+def _one_test(module: ast.Module) -> _Test | None:
+    """Return the one test pytest collects from the module, or None when it may collect any other count.
+
+    Anything that can add, alias, parametrize or hide a test outside its own body rejects the source.
+    """
+    tests = _tests(module)
+    if len(tests) != 1:
+        return None
+    holder, test = tests[0]
+    stack: list[ast.AST] = [module]
+    outside: list[ast.AST] = []
+    while stack:
+        node = stack.pop()
+        outside.append(node)
+        if node is not test:
+            stack.extend(ast.iter_child_nodes(node))
+    names = [name for node in outside for name in _names(node)]
+    allowed = sorted([test.name] + ([holder.name] if holder else []))
+    if (
+        test.decorator_list
+        or sorted(name for name in names if name.lower().startswith("test")) != allowed
+        or _COLLECTION_HOOKS.intersection(names)
+        or any(isinstance(n, ast.ClassDef) and (n.bases or n.keywords or n.decorator_list) for n in outside)
+        or any(isinstance(n, ast.keyword) and n.arg in (None, "params") for n in outside)
+    ):
+        return None
+    return test
 
 
 def _bound(node: ast.AST) -> str | None:
@@ -243,19 +295,40 @@ def _bound(node: ast.AST) -> str | None:
     return None
 
 
-def _signature(test: _Test) -> str:
-    """Dump one test with its name, docstring and every name it binds made anonymous."""
-    test = copy.deepcopy(test)
+def _binds(stmt: ast.stmt) -> set[str]:
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {stmt.name}
+    return {name for node in ast.walk(stmt) if not isinstance(node, ast.arg) and (name := _bound(node)) is not None}
+
+
+def _signature(test: _Test, module: ast.Module) -> str:
+    """Dump one test and the module statements it reads, transitively.
+
+    The test's name and docstring are dropped and every name these bind is made anonymous, so renaming a
+    test, its locals or the module constants and helpers it reads keeps the signature, and changing
+    their values changes it.
+    """
+    bindings = [(stmt, _binds(stmt)) for stmt in module.body if stmt is not test]
+    used: set[int] = set()
+    nodes: list[ast.AST] = [copy.deepcopy(test)]
+    for node in nodes:
+        for load in ast.walk(node):
+            if isinstance(load, ast.Name) and isinstance(load.ctx, ast.Load):
+                for stmt, bound in bindings:
+                    if load.id in bound and id(stmt) not in used:
+                        used.add(id(stmt))
+                        nodes.append(copy.deepcopy(stmt))
+    test = nodes[0]
     test.name = "_"
     first = test.body[0]
     if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
         test.body = test.body[1:]
     names: dict[str, str] = {}
-    for node in ast.walk(test):
+    for node in (n for root in nodes for n in ast.walk(root)):
         name = _bound(node)
         if name is not None and node is not test:
             names.setdefault(name, f"_{len(names)}")
-    for node in ast.walk(test):
+    for node in (n for root in nodes for n in ast.walk(root)):
         if isinstance(node, ast.Name) and node.id in names:
             node.id = names[node.id]
         elif isinstance(node, ast.arg) and node.arg in names:
@@ -266,7 +339,7 @@ def _signature(test: _Test) -> str:
             node.name = names[node.name]
         elif isinstance(node, ast.alias):
             node.asname = names[node.asname or node.name.partition(".")[0]]
-    return ast.dump(test)
+    return "\n".join(ast.dump(node) for node in nodes)
 
 
 def _usd(costs: Sequence[float]) -> Decimal:
@@ -288,10 +361,11 @@ def _verdict(
     negatives = [c for c in checks if c["control"] == "negative" and (not targeted or c["condition"] == run.condition)]
     if not negatives:
         return "invalid-condition"
-    tests = _tests(next(a.artifact for a in run.attempts if a.number == 1))
-    if tests is None or len(tests) != 1:
+    module = _parse(next(a.artifact for a in run.attempts if a.number == 1))
+    test = None if module is None else _one_test(module)
+    if test is None:
         return "not-one-test"
-    if _signature(tests[0]) in baseline:
+    if _signature(test, module) in baseline:
         return "renamed-duplicate"
     if any(c["control"] == "positive" and c["observed"] != "pass" for c in checks):
         return "false-alarm"
@@ -311,8 +385,8 @@ def run_challenge(
 ) -> dict[str, Any]:
     """Run the general and targeted arms and score each proposed test on hidden controls.
 
-    A hit needs a first-attempt source holding exactly one test, within budget, that is no baseline
-    test with its names changed, and that passes every positive control. The general arm names no
+    A hit needs a first-attempt source from which pytest collects exactly one test, within budget, that
+    is no baseline test with its names changed, and that passes every positive control. The general arm names no
     condition and must fail every negative control. The targeted arm names exactly one condition from
     CONDITIONS and must fail the negative controls of that condition, of which there is at least one.
     The runner's report is never read.
@@ -349,7 +423,8 @@ def run_challenge(
 
     suite = Suite(controls.version, tuple(cases.values()), observe)
     trial = run_trial(record, work, environment, builder("general"), builder("targeted"), suite)
-    signatures = {_signature(test) for source in baseline for test in _tests(source) or ()}
+    modules = [module for module in map(_parse, baseline) if module is not None]
+    signatures = {_signature(test, module) for module in modules for _, test in _tests(module)}
     arms = {}
     for arm in ARMS:
         scored = trial["arms"][arm]
