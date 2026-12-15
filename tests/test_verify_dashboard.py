@@ -155,3 +155,11 @@ def test_boot_refuses_to_replace_existing_run(tmp_path):
     code, report = verify("--scratch-dir", tmp_path)
     assert code == 2 and report["error_kind"] == "lane_boot_failed"
     assert not list(run.iterdir())
+
+
+def test_lane_that_exits_before_ready_reports_its_exit(tmp_path):
+    (tmp_path / "pkgs").mkdir()
+    (tmp_path / "pkgs/yaml.py").write_text("raise SystemExit(1)\n")
+    code, report = verify("--scratch-dir", tmp_path, "--preflight-only")
+    assert code == 2 and report["error_kind"] == "lane_boot_failed"
+    assert report["message"] == "Lane exited before ready"
