@@ -461,3 +461,97 @@ def test_preflight_excludes_single_ineligible_unit_without_disjoint_evidence(
         assert report["decision"]["recommendation"] == "propose-mix"
         assert report["decision"]["promotion_rehearsal"]["proposed_incumbent"] == CLAUDE
         assert report["decision"]["promotion_rehearsal"]["feasible"] is True
+
+
+@pytest.mark.parametrize("mutation", [
+    {"disposition": "unadjudicated"},
+    {"verdict": "block", "disposition": "false-approval", "material_miss": False},
+])
+def test_preflight_cli_rejects_unadjudicated_and_inconsistent_dispositions_in_both_modes(
+    tmp_path, inputs, recorded, spec, no_worker_calls, mutation,
+):
+    parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec)
+    judgments[-1].update(mutation)
+    before = {p: p.read_bytes() for p in private.iterdir()}
+    source, labels = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl"
+    source.write_text(json.dumps(outcomes))
+    labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+
+    for cli_args in (inputs[:-2], inputs):
+        done = subprocess.run([
+            sys.executable, SCRIPT, *cli_args, "--outcomes", source, "--judgments", labels,
+        ], capture_output=True, text=True)
+        assert done.returncode == 2
+        assert "inconsistent judgment disposition" in done.stderr
+    assert {p: p.read_bytes() for p in private.iterdir()} == before
+
+
+def test_preflight_enforces_judgment_disposition_contract_across_all_paths(
+    tmp_path, inputs, recorded, spec, no_worker_calls,
+):
+    parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec)
+    kwargs = dict(
+        db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
+        checkout=tmp_path / "checkout", max_cost_usd=0.5,
+    )
+
+    cases = [
+        ([{**row} if i < len(judgments) - 1 else {k: v for k, v in row.items() if k != "disposition"}
+          for i, row in enumerate(judgments)], "inconsistent judgment disposition"),
+        ([*judgments[:-1], {**judgments[-1], "verdict": "block", "disposition": "correct", "material_miss": False}],
+         "inconsistent judgment disposition"),
+        ([*judgments[:-1], {**judgments[-1], "material_miss": "false"}],
+         "invalid judgment verdict or material miss"),
+        ([*judgments, dict(judgments[-1])], "duplicate judgment"),
+    ]
+    for mutated_judgments, expected_error in cases:
+        for priv in (None, private):
+            with pytest.raises(ValueError, match=expected_error):
+                reviewer_pilot_preflight.preflight(
+                    parsed, outcomes=outcomes, judgments=mutated_judgments, private=priv, **kwargs,
+                )
+
+    for priv in (None, private):
+        withheld = reviewer_pilot_preflight.preflight(
+            parsed, outcomes=outcomes, judgments=judgments[:-1], private=priv, **kwargs,
+        )
+        assert withheld["reconciliation"]["exclusions"]["missing-judgment"] == 1
+        assert withheld["reconciliation"]["funnel"]["independent_judgment"] == 59
+        assert withheld["decision"]["recommendation"] == "withhold"
+        assert "missing-evidence:independent_judgment" in withheld["decision"]["reasons"]
+        assert f"insufficient-independent-units:{CLAUDE}" in withheld["decision"]["reasons"]
+        assert withheld["decision"]["promotion_rehearsal"] is None
+
+    miss_judgments = [
+        *judgments[:-1],
+        {**judgments[-1], "verdict": "block", "disposition": "false-approval", "material_miss": True},
+    ]
+    for priv in (None, private):
+        rolled_back = reviewer_pilot_preflight.preflight(
+            parsed, outcomes=outcomes, judgments=miss_judgments, private=priv, **kwargs,
+        )
+        assert rolled_back["decision"]["recommendation"] == "rollback"
+        assert rolled_back["decision"]["reasons"] == [f"material-miss:{CLAUDE}"]
+        assert rolled_back["decision"]["promotion_rehearsal"] is None
+
+    revise_outcomes = {
+        **outcomes,
+        "rows": [
+            {**row, "first_review_verdict": "revise"}
+            if row["work_key"] == "59" and "first_review_verdict" in row else row
+            for row in outcomes["rows"]
+        ],
+    }
+    for priv in (None, private):
+        with pytest.raises(ValueError, match="inconsistent judgment disposition"):
+            reviewer_pilot_preflight.preflight(
+                parsed, outcomes=revise_outcomes, judgments=judgments, private=priv, **kwargs,
+            )
+    false_block_judgments = [*judgments[:-1], {**judgments[-1], "disposition": "false-block"}]
+    for priv in (None, private):
+        valid = reviewer_pilot_preflight.preflight(
+            parsed, outcomes=revise_outcomes, judgments=false_block_judgments, private=priv, **kwargs,
+        )
+        assert valid["decision"]["recommendation"] == "propose-mix"
+        assert valid["decision"]["promotion_rehearsal"]["proposed_incumbent"] == CLAUDE
+        assert valid["decision"]["promotion_rehearsal"]["feasible"] is True

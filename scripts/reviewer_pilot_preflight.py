@@ -21,6 +21,7 @@ if __name__ == "__main__":
 from lib import epoch, eval_corpus, eval_report, review_cohort, reviewer_pilot
 from lib.experiment_spec import UNPINNED_VERSION_TOKENS
 from lib.load import load_yaml
+from lib.review_calibration import APPROVE, BLOCK
 from scripts import route_trial_report as trial
 from scripts.review_cohort import _calibration
 from scripts.reviewer_pilot import _unique_keys
@@ -46,6 +47,10 @@ def _cohort_reason(reason: str, review: review_cohort._FirstReview, families: se
     return {"sibling-allocation": "sibling", "conflicting-retry": "retry"}.get(reason, reason)
 
 
+def _is_retry(row: dict) -> bool:
+    return row.get("attempt", 1) != 1 or row.get("work_kind") == "retry" or row.get("retry") is True
+
+
 def _first_attempt(spec: trial.TrialSpec, rows: list[dict], excluded: Counter) -> list[dict]:
     scoped = [r for r in rows if trial._in_scope(spec, r)]
     if not scoped:
@@ -60,9 +65,8 @@ def _first_attempt(spec: trial.TrialSpec, rows: list[dict], excluded: Counter) -
         return []
     first, retries = [], set()
     for row in scoped:
-        attempt = row.get("attempt", 1)
-        if attempt != 1 or row.get("work_kind") == "retry" or row.get("retry") is True:
-            retries.add(attempt)
+        if _is_retry(row):
+            retries.add(row.get("attempt", 1))
         else:
             first.append(row)
     excluded["retry"] += len(retries)
@@ -124,7 +128,7 @@ def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: d
             raise ValueError("outcome case id does not match work key")
         by_work[work].append(reviewer_pilot._delivery(row, spec.cutoff) if row.get("post_ship_source") else row)
 
-    intake, first, verified = [], {}, set()
+    intake, first, verified, first_verdicts = [], {}, set(), {}
     for key, review in reviews.items():
         case = review_cohort._case_id(spec.shadow, key)
         if case in rejected:
@@ -149,16 +153,30 @@ def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: d
         first[work] = rows
         if _verified(assignment, rows, plan.primary_by_case.get(case)):
             verified.add(work)
+            primary_verdict, _ = reviewer_pilot._first_review(rows, assignment["route"])
+            if primary_verdict is not None:
+                first_verdicts[work] = primary_verdict
 
     labels = []
+    seen_cases: set[str] = set()
     for label in judgments:
         if not isinstance(label, dict) or not isinstance(label.get("case_id"), str):
             raise ValueError("expected a judgment keyed by opaque case id")
-        primary = plan.primary_by_case.get(label["case_id"])
+        case_id = label["case_id"]
+        primary = plan.primary_by_case.get(case_id)
         if label.get("synthetic") or label.get("blinded") is not True or label.get("family") != "xai":
             continue
-        if primary and primary[0] in first:
-            labels.append({**label, "project": spec.project, "work_key": primary[0]})
+        if not primary or primary[0] not in first_verdicts:
+            continue
+        if case_id in seen_cases:
+            raise ValueError("duplicate judgment")
+        seen_cases.add(case_id)
+        if label.get("verdict") not in (APPROVE, BLOCK) or not isinstance(label.get("material_miss"), bool):
+            raise ValueError("invalid judgment verdict or material miss")
+        if "disposition" not in label:
+            raise ValueError("inconsistent judgment disposition")
+        reviewer_pilot._check_disposition(label, first_verdicts[primary[0]])
+        labels.append({**label, "project": spec.project, "work_key": primary[0]})
     evidence = {
         "intake": intake, "judgments": labels, "post_ship": [r for r in delivery.values() if not r.get("synthetic")],
         "rows": [row for rows in first.values() for row in rows],
@@ -317,10 +335,7 @@ def _shadow_pairs(
             continue
         _, harness = plan.primary_by_case[case_id]
         route = routes[harness]
-        rows = [
-            row for row in by_case[case_id]
-            if row.get("attempt", 1) == 1 and row.get("work_kind") != "retry" and row.get("retry") is not True
-        ]
+        rows = [row for row in by_case[case_id] if not _is_retry(row)]
         if not rows:
             continue
         builders = {trial.model_family(row["builder_family"]) for row in rows if "builder_family" in row}
