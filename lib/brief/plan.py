@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 
 from lib.brief.common import (
+    QA_SPLIT,
     QUESTIONS_LINES,
     REQUIREMENT,
     Lead,
@@ -57,7 +58,15 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "`Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, "
             "or `Depends on: none`. If the parent has `Touches:`, filing requires a matching write path "
             "per part. Optional `Touches: <paths>` lines may list only matching paths. "
-            "With GitHub tickets and an intake label, the dispatcher files each "
+            + (
+                "Every part whose write set matches `qa.paths` must carry at least one `qa:` criterion: "
+                "give it one of the parent's `qa:` criteria if it delivers it, else write a new standalone "
+                "`qa:` criterion for what that part makes visible, naming where to go, what to do and what "
+                "must be seen, drivable with the journey's fixtures. "
+                if facts["qa_plan"] and facts["qa_plan"].checks
+                else ""
+            )
+            + "With GitHub tickets and an intake label, the dispatcher files each "
             "parsed part as a ticket and the parent issue closes when its last part merges. Otherwise "
             "the plan waits for Max. Neither starts the build.",
             f"5. Post the plan handoff below with `round={facts['plan_round']}/2`: "
@@ -89,6 +98,14 @@ def _first_plan_lines(facts: dict) -> list[str]:
             f"The first plan's split does not carry {_requirement_ref(unmapped.removeprefix(REQUIREMENT))} "
             "as the ticket maps it. Copy the ticket's `(req: <id>, proof: <id>)` tags into the parts that own them, "
             "add no ID the ticket does not name, and keep what the first plan already mapped."
+        )
+    elif unmapped and unmapped.startswith(QA_SPLIT):
+        parts = unmapped.removeprefix(QA_SPLIT).split(",")
+        reasons = "; ".join(f"part {number} touches qa paths and has no qa criterion" for number in parts)
+        lines.append(
+            f"The first plan's split was refused: {reasons}. "
+            "Give each offending part one of the parent's `qa:` criteria if it delivers it, else write a new "
+            "standalone `qa:` criterion for what it makes visible, and keep what the first plan already mapped."
         )
     elif unmapped:
         lines.append(

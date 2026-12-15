@@ -36,6 +36,7 @@ from lib.followups import (
     _split_write_set,
     _ungated,
     approved_design_refs,
+    missing_qa_parts,
     proposed_split,
     slice_sections,
     split_comment,
@@ -150,7 +151,22 @@ def _child_risk(ticket: TrackedTicket, part: SplitPart) -> str:
 def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
     from lib.feeder import parse_intake
 
-    return parse_intake(ticket.issue_body or "", ()).journeys
+    return parse_intake(_parent_body(ticket) or "", ()).journeys
+
+
+def _parent_qa_paths(
+    ticket: TrackedTicket,
+    parent_journeys: tuple[Journey, ...],
+    parent_qa: QaPlan | None,
+) -> tuple[str, ...]:
+    qa = ticket.factory.qa
+    if qa is None or not qa.verify or not qa.paths or not parent_journeys:
+        return ()
+    if parent_qa is not None and parent_qa.checks:
+        return qa.paths
+    from lib.feeder import parse_intake
+
+    return qa.paths if parse_intake(_parent_body(ticket) or "", ()).qa_criteria else ()
 
 
 def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
@@ -923,6 +939,15 @@ def _child_contract_defect(
 class _SplitCheck:
     parts: tuple[SplitPart, ...] = ()
     lost: str | None = None
+    missing_qa: tuple[int, ...] = ()
+
+    @property
+    def unmapped(self) -> str | None:
+        if self.lost is not None:
+            return f"requirement {self.lost}"
+        if self.missing_qa:
+            return f"qa-split {','.join(str(number) for number in self.missing_qa)}"
+        return None
 
 
 def _intake_split(
@@ -940,7 +965,8 @@ def _intake_split(
     if not parts:
         return _SplitCheck()
     depends = split_dependencies(parts)
-    journeys = split_journeys(parts, _parent_journeys(ticket))
+    parent_journeys = _parent_journeys(ticket)
+    journeys = split_journeys(parts, parent_journeys)
     design_refs = _parent_design_refs(ticket)
     contract = _parent_contract(ticket)
     children: list[tuple[IntakeTemplate, str]] = []
@@ -997,6 +1023,14 @@ def _intake_split(
                 flush=True,
             )
             return _SplitCheck()
+    if missing_qa := missing_qa_parts(parts, _parent_qa_paths(ticket, parent_journeys, parent_qa), contract[2]):
+        reasons = "; ".join(f"part {number} touches qa paths and has no qa criterion" for number in missing_qa)
+        print(
+            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: qa-missing: {reasons}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _SplitCheck(missing_qa=missing_qa)
     required = claims_from_child("parent", _parent_body(ticket) or "")
     carried = (
         claim for number, (_, body) in enumerate(children, 1) for claim in claims_from_child(f"part-{number}", body)
@@ -1216,7 +1250,7 @@ class PlanCoordinator:
                 return True, "auto-split"
             gap_count = int(state["plan_gap_count"])
             paused: dict[str, object] = {}
-            if mapped and over_size is not None and check.lost is None:
+            if mapped and over_size is not None and check.unmapped is None:
                 next_state = "waiting-max"
                 outcome = "waiting-max-size"
                 paused = {
@@ -1236,7 +1270,7 @@ class PlanCoordinator:
                     generation=generation,
                     over_size=over_size,
                 )
-            elif mapped and check.lost is None:
+            elif mapped and check.unmapped is None:
                 next_state = "building"
                 outcome = "queued-plan-build"
                 request = JobRequest(
@@ -1307,8 +1341,8 @@ class PlanCoordinator:
                             plan_text=plan_text,
                             unmapped=(
                                 _unmapped(fields, plan_text)
-                                if check.lost is None
-                                else f"requirement {check.lost}"
+                                if check.unmapped is None
+                                else check.unmapped
                             ),
                         ),
                     ),

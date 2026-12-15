@@ -21,7 +21,7 @@ from lib.evidence.criteria import numbered
 from lib.factory_md import FactoryConfig, FactoryContext
 from lib.feeder.template import IntakeIssue, _brief as render_feeder_brief, parse_brief_design_refs, parse_intake
 from lib.feeder_gates import parse_gate_lines
-from lib.followups import has_marker, split_issue, split_link_marker, split_marker, split_parts
+from lib.followups import has_marker, missing_qa_parts, split_issue, split_link_marker, split_marker, split_parts
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.orch_yml import Intake, Project
@@ -2199,3 +2199,337 @@ def test_split_replay_through_real_github_actions_reads_live_labels_and_avoids_r
         10_000.0,
     )
     assert [item["name"] for item in filed[created]["labels"]] == ["factory:ready", "priority:p1", "factory:v2"]
+
+
+class QaPathSplitFlow(SplitFlow):
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        issue_body: str | None,
+        qa_plan_obj: QaPlan | None = None,
+        brief_body: str | None = None,
+        qa_paths: tuple[str, ...] = ("lib/dashboard_static/**",),
+        qa_verify: str | None = "verify-factory",
+    ) -> None:
+        self.parent_body = issue_body
+        self.qa_plan = qa_plan_obj
+        self.brief_body = brief_body
+        super().__init__(tmp_path)
+        if qa_verify is not None or qa_paths:
+            self.factory = replace(
+                self.factory,
+                qa=replace(qa_config(gate="block", paths=qa_paths), verify=qa_verify),
+            )
+        self.actions = RecordingActions()
+        self.dispatcher.review_actions = self.actions
+
+    def snapshot(self) -> TrackedTicket:
+        ticket = super().snapshot()
+        brief_comment = ticket.brief_comment
+        assert brief_comment is not None
+        body = brief_comment.body if self.brief_body is None else self.brief_body
+        if self.qa_plan is not None:
+            body = f"{body}\n\n" + "\n".join(self.qa_plan.render()) + "\n"
+        return replace(
+            ticket,
+            brief_comment=replace(brief_comment, body=body),
+            issue_body=self.parent_body,
+        )
+
+
+def test_qa_split_refuses_ui_part_without_qa_criterion_and_recovers_on_round_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent_body = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n"
+        "Touches: lib/dashboard_static/js/a.js, lib/dashboard_static/js/x.js\n\n"
+        "## Acceptance criteria\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "- Render x widget in `lib/dashboard_static/js/x.js`.\n"
+    )
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+    flow = QaPathSplitFlow(tmp_path, issue_body=parent_body, qa_plan_obj=plan_obj)
+    bad_split = (
+        "## Proposed split\n\n"
+        "### Replay lane\n"
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "Touches: lib/dashboard_static/js/a.js\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### X widget\n"
+        "- ac-2: Render x widget in `lib/dashboard_static/js/x.js`.\n"
+        "Touches: lib/dashboard_static/js/x.js\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, bad_split)) == "queued-plan-gap"
+    assert flow.state()["workflow_state"] == "planning"
+    _no_tracker_writes(flow)
+    assert "auto-split rejected: qa-missing: part 2 touches qa paths and has no qa criterion" in capsys.readouterr().err
+
+    second = flow.claim("plan")
+    assert json.loads(second.request.detail)["unmapped"] == "qa-split 2"
+    brief = render_brief(second, bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    assert "The first plan's split was refused: part 2 touches qa paths and has no qa criterion." in brief
+
+    flow.queue.finish(second.id, owner="claude", handoff_comment_id="600")
+    fixed_split = (
+        "## Proposed split\n\n"
+        "### Replay lane\n"
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "Touches: lib/dashboard_static/js/a.js\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### X widget\n"
+        "- ac-2: qa: Open the drawer, select lane 1, and verify the x widget renders.\n"
+        "Touches: lib/dashboard_static/js/x.js\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+    assert flow.say("600", plan_header("ac=met", 2) + estimated(300, fixed_split), "claude-login") == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    _, second_body, _ = flow.actions.issues[301]
+    assert f"Features: {REPLAY_JOURNEY}\n" in second_body
+    assert parse_intake(second_body, ("factory:ready",)).defects == ()
+
+
+def test_qa_split_refuses_prose_ui_parts_names_all_offenders_and_sticks_on_round_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent_body = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n\n"
+        "## Acceptance criteria\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "- Update `lib/dashboard_static/js/x.js`.\n"
+        "- Update `lib/dashboard_static/js/y.js`.\n"
+    )
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+    flow = QaPathSplitFlow(tmp_path, issue_body=parent_body, qa_plan_obj=plan_obj)
+    bad_split = (
+        "## Proposed split\n\n"
+        "### Replay lane\n"
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "Depends on: none\nEstimate: 120\n\n"
+        "### X widget\n"
+        "- ac-2: Update `lib/dashboard_static/js/x.js`.\n"
+        "Depends on: part 1\nEstimate: 100\n\n"
+        "### Y widget\n"
+        "- ac-3: Update `lib/dashboard_static/js/y.js`.\n"
+        "Depends on: part 2\nEstimate: 100\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(320, bad_split)) == "queued-plan-gap"
+    _no_tracker_writes(flow)
+    err = capsys.readouterr().err
+    expected_reasons = (
+        "part 2 touches qa paths and has no qa criterion; "
+        "part 3 touches qa paths and has no qa criterion"
+    )
+    assert f"auto-split rejected: qa-missing: {expected_reasons}" in err
+
+    second = flow.claim("plan")
+    assert json.loads(second.request.detail)["unmapped"] == "qa-split 2,3"
+    brief = render_brief(second, bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    assert f"The first plan's split was refused: {expected_reasons}." in brief
+
+    flow.queue.finish(second.id, owner="claude", handoff_comment_id="600")
+    assert flow.say("600", plan_header("ac=met", 2) + estimated(320, bad_split), "claude-login") == "stuck-plan-gaps"
+    assert flow.state()["workflow_state"] == "stuck"
+    _no_tracker_writes(flow)
+
+
+def test_qa_split_accepts_direct_ui_part_with_qa_and_body_from_brief_comment(tmp_path: Path) -> None:
+    ticket_body = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n\n"
+        "## Acceptance criteria\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "- Render x widget in `lib/dashboard_static/js/x.js`.\n"
+    )
+    brief_body = (
+        "<!-- orch:v1 kind=brief from=grok-bot role=orchestrator risk=high -->\n"
+        "**Brief for #42: Replay**\n\n"
+        "### Ticket\n"
+        "```\n"
+        f"{ticket_body}"
+        "```\n"
+    )
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+    flow = QaPathSplitFlow(tmp_path, issue_body=None, brief_body=brief_body, qa_plan_obj=plan_obj)
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Replay lane\n"
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### X widget\n"
+        "- ac-2: qa: Open the drawer for `lib/dashboard_static/js/x.js` and verify the x widget renders.\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    _, second_body, _ = flow.actions.issues[301]
+    assert f"Features: {REPLAY_JOURNEY}\n" in second_body
+    assert parse_intake(second_body, ("factory:ready",)).defects == ()
+
+
+def test_qa_split_exempts_non_qa_paths_and_read_only_mentions(tmp_path: Path) -> None:
+    parent_body = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n\n"
+        "## Acceptance criteria\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "- Emit counters in `lib/telemetry.py` and `tests/test_telemetry.py`.\n"
+    )
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+    flow = QaPathSplitFlow(tmp_path, issue_body=parent_body, qa_plan_obj=plan_obj)
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Replay lane\n"
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "Touches: lib/dashboard_static/js/a.js\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### Telemetry\n"
+        "- ac-2: Emit counters in `lib/telemetry.py` and `tests/test_telemetry.py`.\n"
+        "Touches: lib/telemetry.py, tests/test_telemetry.py\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    _, second_body, _ = flow.actions.issues[301]
+    assert "Features:" not in second_body
+    assert parse_intake(second_body, ("factory:ready",)).defects == ()
+
+    dir_parts = split_parts(
+        "## Proposed split\n\n"
+        "### UI dir\n"
+        "- ac-1: Update dashboard assets.\n"
+        "Touches: lib/dashboard_static/\n"
+        "Estimate: 100\n\n"
+        "### Read only\n"
+        "- ac-2: Read from `lib/dashboard_static/js/x.js` and update `lib/telemetry.py`.\n"
+        "Estimate: 100\n"
+    )
+    assert missing_qa_parts(dir_parts, ("lib/dashboard_static/**",)) == (1,)
+    assert missing_qa_parts(dir_parts, ()) == ()
+
+
+def test_qa_split_brief_rule_and_unmapped_validation() -> None:
+    from lib.brief.common import _unmapped_ok
+    from tests.regenerate_brief_snapshots import _job
+
+    with_qa_brief = (
+        "**Brief for #42: Dashboard**\n\n"
+        + "\n".join(
+            _qa_plan(
+                (Journey(REPLAY_JOURNEY),),
+                (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+            ).render()
+        )
+        + "\n"
+    )
+    qa_no_checks_brief = (
+        "**Brief for #42: Dashboard**\n\n"
+        + "\n".join(_qa_plan((Journey(REPLAY_JOURNEY),), ()).render())
+        + "\n"
+    )
+    plain_brief = "**Brief for #42: Backend**\n\n### Ticket\n```\n## Acceptance criteria\n- ac-1: Done.\n```\n"
+
+    def render_plan(brief_text: str, extra: dict[str, object] | None = None) -> str:
+        detail: dict[str, object] = {"brief_text": brief_text, "brief_url": "https://github.com/o/r/pull/42#issuecomment-1"}
+        if extra:
+            detail.update(extra)
+        return render_brief(
+            _job("plan", "claude", 1, None, detail),
+            bot="claude-bot",
+            context=None,
+            factory_root=FACTORY_ROOT,
+        )
+
+    qa_rendered = render_plan(with_qa_brief)
+    assert "Every part whose write set matches `qa.paths` must carry at least one `qa:` criterion" in qa_rendered
+    assert "one of the parent's `qa:` criteria" in qa_rendered
+    assert "standalone `qa:` criterion" in qa_rendered
+    assert "where to go, what to do and what must be seen, drivable with the journey's fixtures" in qa_rendered
+
+    assert "Every part whose write set matches `qa.paths`" not in render_plan(plain_brief)
+    assert "Every part whose write set matches `qa.paths`" not in render_plan(qa_no_checks_brief)
+
+    assert _unmapped_ok("qa-split 2")
+    assert _unmapped_ok("qa-split 1,2,10")
+    for bad in ("qa-split ", "qa-split 0", "qa-split 2,0", "qa-split 2, 3", "qa-split 2; rm -rf", "qa-split 2\n"):
+        assert not _unmapped_ok(bad), bad
+        round2 = render_plan(with_qa_brief, {"plan_round": 2, "unmapped": bad})
+        assert "The first plan's split was refused:" not in round2
+
+
+def test_qa_split_leaves_non_features_zero_qa_and_no_verify_parents_unchanged(tmp_path: Path) -> None:
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Part 1\n"
+        "- ac-1: First change in `lib/dashboard_static/js/a.js`.\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### Part 2\n"
+        "- ac-2: Second change in `lib/dashboard_static/js/x.js`.\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+
+    no_features = QaPathSplitFlow(
+        tmp_path / "no-features",
+        issue_body=(
+            "Risk: high\nPlan first: yes\nDepends on: none\n\n"
+            "## Acceptance criteria\n- First.\n- Second.\n"
+        ),
+    )
+    assert no_features.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert list(no_features.actions.issues) == [300, 301]
+
+    zero_qa = QaPathSplitFlow(
+        tmp_path / "zero-qa",
+        issue_body=(
+            "Risk: high\nPlan first: yes\nDepends on: none\n"
+            f"Features: {REPLAY_JOURNEY}\n\n"
+            "## Acceptance criteria\n- First.\n- Second.\n"
+        ),
+        qa_plan_obj=_qa_plan((Journey(REPLAY_JOURNEY),), ()),
+    )
+    assert zero_qa.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert list(zero_qa.actions.issues) == [300, 301]
+
+    no_verify_parent = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n\n"
+        "## Acceptance criteria\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "- Second change in `lib/dashboard_static/js/x.js`.\n"
+    )
+    no_verify_split = (
+        "## Proposed split\n\n"
+        "### Part 1\n"
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### Part 2\n"
+        "- ac-2: Second change in `lib/dashboard_static/js/x.js`.\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+    no_verify = QaPathSplitFlow(
+        tmp_path / "no-verify",
+        issue_body=no_verify_parent,
+        qa_plan_obj=_qa_plan((Journey(REPLAY_JOURNEY),), (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),)),
+        qa_verify=None,
+    )
+    assert no_verify.plan("500", "ac=met", estimated(300, no_verify_split)) == "auto-split"
+    assert list(no_verify.actions.issues) == [300, 301]
