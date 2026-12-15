@@ -5654,8 +5654,8 @@ def tailnet_proxy(serve_actions, session_store: Path, monkeypatch):
     monkeypatch.setattr(server_module, "TAILSCALED_UID", os.geteuid())
     monkeypatch.setattr(server_module, "tailnet_ipv4", DEVICES_V6.get)
 
-    def start() -> Client:
-        return serve_actions(clients=(LISTED, OTHER_LISTED), own_address=OWN,
+    def start(clients: tuple[str, ...] = (LISTED, OTHER_LISTED)) -> Client:
+        return serve_actions(clients=clients, own_address=OWN,
                              session_store=session_store, require_auth_reads=True)
 
     return start
@@ -5699,21 +5699,26 @@ def test_persistent_session_still_refuses_other_devices_over_either_family(
         assert device.post("/api/signin", **_via(unlisted))[0] == 404, unlisted
 
 
-@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
-def test_a_session_stored_under_the_nodes_own_address_moves_to_its_device(
-    tailnet_proxy, fake_github: FakeGitHub, session_store: Path
-) -> None:
-    session_id, key = "legacy-session-id-0123456789abcdefghij", b"\x42" * 32
+LEGACY_ID, LEGACY_KEY = "legacy-session-id-0123456789abcdefghij", b"\x42" * 32
+
+
+def _store_legacy_session(session_store: Path) -> str:
     store = server_module.SessionStore(session_store)
     try:
-        store.save(session_id, key, login="maxharris1", token=MAX_TOKEN, csrf="legacy-csrf",
+        store.save(LEGACY_ID, LEGACY_KEY, login="maxharris1", token=MAX_TOKEN, csrf="legacy-csrf",
                    client_ip=OWN, created_ns=time.time_ns(),
                    expires_at=int(time.time()) + 86400)
     finally:
         store.close()
+    return f"{LEGACY_ID}.{server_module._b64e(LEGACY_KEY)}"
 
-    device = tailnet_proxy()
-    device.cookies["factory_session"] = f"{session_id}.{server_module._b64e(key)}"
+
+@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
+def test_a_session_stored_under_the_nodes_own_address_moves_to_its_only_listed_device(
+    tailnet_proxy, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    device = tailnet_proxy(clients=(LISTED,))
+    device.cookies["factory_session"] = _store_legacy_session(session_store)
     assert device.raw("GET", "/", headers=_via(LISTED_V6))[0] == 200
     status, data = device.raw("GET", "/api/session", headers=_via(LISTED))
     assert status == 200 and json.loads(data)["signed_in"] is True
@@ -5723,8 +5728,28 @@ def test_a_session_stored_under_the_nodes_own_address_moves_to_its_device(
     assert device.raw("GET", "/", headers=_via(LISTED_V6))[0] == 200
     store = server_module.SessionStore(session_store)
     try:
-        assert store.load(session_id, key, client_ip=OWN) is None
-        assert store.load(session_id, key, client_ip=LISTED) is not None
+        assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=OWN) is None
+        assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=LISTED) is not None
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
+def test_a_session_stored_under_the_nodes_own_address_stays_closed_when_several_devices_are_listed(
+    tailnet_proxy, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    device = tailnet_proxy()
+    device.cookies["factory_session"] = _store_legacy_session(session_store)
+    for address in (OTHER_LISTED, "fd7a:115c:a1e0::8", LISTED, LISTED_V6):
+        status, data = device.raw("GET", "/api/session", headers=_via(address))
+        assert (status, json.loads(data)["signed_in"]) == (200, False), address
+        assert device.raw("GET", "/", headers=_via(address))[0] == 401, address
+
+    store = server_module.SessionStore(session_store)
+    try:
+        for listed in (LISTED, OTHER_LISTED):
+            assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=listed) is None, listed
+        assert store.load(LEGACY_ID, LEGACY_KEY, client_ip=OWN) is not None
     finally:
         store.close()
 

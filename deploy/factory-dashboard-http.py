@@ -1861,9 +1861,9 @@ class Actions:
             return False
 
     def _adopts_own_address_session(self, client_ip: str) -> bool:
-        """IPv6 devices used to resolve to this node's own address."""
-        own = self.config.own_address
-        return bool(own) and client_ip != own and self.allows(client_ip)
+        """IPv6 devices used to resolve to this node's own address. Such a
+        record names no device, so only a sole listed client can own it."""
+        return bool(self.config.own_address) and len(self.config.clients) == 1 and self.allows(client_ip)
 
     def current_with_renewal(
         self, raw_cookie: str | None, client_ip: str = ""
