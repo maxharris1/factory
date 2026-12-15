@@ -18,6 +18,7 @@ from lib.dispatch.constants import (
 )
 from lib.dispatch.decisions import (
     Decision,
+    _carries_default,
     answer_blocks,
     answer_text,
     chosen_stop,
@@ -69,7 +70,8 @@ _LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 _CLASSIFIED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
 _DEFAULT = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
 _STOP_DEFAULTS = {"repeat": "Another round", "unsat": "Change the criterion"}
-_NO_REUSE_STATES = TERMINAL_STATES | {*STOPPED_STATES, HANDED_OFF_EXTERNALLY, "waiting-max"}
+_NON_PRODUCT_TAGS = frozenset({"observable", "default-able"})
+_NO_REUSE_STATES = TERMINAL_STATES | {*STOPPED_STATES, HANDED_OFF_EXTERNALLY, "waiting-max", "awaiting-ok"}
 
 
 @dataclass(frozen=True)
@@ -86,49 +88,52 @@ class _Offer:
 class _AskedOffer:
     text: str
     block: tuple[str, ...]
+    tag: str | None = None
 
 
 def _norm_text(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-def _question_text(lines: list[str], index: int) -> str | None:
+def _question_text(lines: list[str], index: int) -> tuple[str, str | None] | None:
     """A tagged item, a line with `?`, or a list item with nested options; never fewer."""
     line = lines[index]
     item = _LIST_ITEM.match(line)
     classified = _CLASSIFIED.fullmatch(item.group(2)) if item else None
     if classified:
-        return classified.group(2)
+        return classified.group(2), classified.group(1)
     if item and _options_after(lines[index + 1 :], len(item.group(1)))[0]:
-        return item.group(2)
+        return item.group(2), None
     if "?" not in line:
         return None
-    return item.group(2) if item else line.strip()
+    return (item.group(2) if item else line.strip()), None
 
 
 def _asked_offers(asked: str) -> tuple[_AskedOffer, ...]:
     """Each question asked; its terms are the lines before the first question plus its own lines."""
     lines = asked.splitlines()
-    starts: list[tuple[int, str]] = []
+    starts: list[tuple[int, str, str | None]] = []
     index = 0
     while index < len(lines):
-        text = _question_text(lines, index)
+        found = _question_text(lines, index)
         item = _LIST_ITEM.match(lines[index])
-        if text is not None:
-            starts.append((index, text))
+        if found is not None:
+            text, tag = found
+            starts.append((index, text, tag))
         index += 1
-        if text is not None and item:
+        if found is not None and item:
             index += _option_span(lines[index:], len(item.group(1)))
     if not starts:
         return ()
-    ends = [index for index, _ in starts[1:]] + [len(lines)]
+    ends = [index for index, _, _ in starts[1:]] + [len(lines)]
     shared = tuple(_norm_text(line) for line in lines[: starts[0][0]] if line.strip())
     return tuple(
         _AskedOffer(
             _norm_text(text),
             shared + tuple(_norm_text(line) for line in lines[start:end] if line.strip()),
+            tag,
         )
-        for (start, text), end in zip(starts, ends)
+        for (start, text, tag), end in zip(starts, ends)
     )
 
 
@@ -372,6 +377,13 @@ class QuestionsMixin:
         *,
         evidence_check: bool = False,
     ) -> str:
+        may_reuse = not evidence_check and action != "clarify" and recipient != "grok"
+        protected = (
+            may_reuse
+            and ticket.current_head is not None
+            and ticket.factory.hold_applies
+            and ((hold := self.holds.decision(ticket, ticket.current_head)).blocks or hold.unread is not None)
+        )
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if connection.execute(
@@ -396,9 +408,8 @@ class QuestionsMixin:
                 waiting is not None
                 and not waiting["stuck"]
                 and waiting["workflow_state"] not in _NO_REUSE_STATES
-                and not evidence_check
-                and action != "clarify"
-                and recipient != "grok"
+                and may_reuse
+                and not protected
                 and (answer := self._reusable_answer(connection, ticket, comment, action, recipient, generation))
                 is not None
             ):
@@ -525,7 +536,7 @@ class QuestionsMixin:
             """,
             (ticket.repo.lower(), ticket.ticket_id),
         ).fetchall()
-        answer_ids: set[str] = set()
+        needed: dict[str, bool] = {}
         for offer in asked:
             latest = next((row for row in rows if _answers_question(str(row["question"]), offer.text)), None)
             if (
@@ -534,12 +545,19 @@ class QuestionsMixin:
                 or _decided_offer(latest, comments, offer.text) != offer
             ):
                 return None
-            answer_ids.add(str(latest["answer_id"]))
+            answer_id = str(latest["answer_id"])
+            needed[answer_id] = needed.get(answer_id, False) or offer.tag not in _NON_PRODUCT_TAGS
         answers = [
             self._answer_in_scope(
-                connection, ticket, comments.get(answer_id), action, recipient, generation
+                connection,
+                ticket,
+                comments.get(answer_id),
+                action,
+                recipient,
+                generation,
+                require_owner=require_owner,
             )
-            for answer_id in answer_ids
+            for answer_id, require_owner in needed.items()
         ]
         if any(answer is None for answer in answers):
             return None
@@ -553,15 +571,20 @@ class QuestionsMixin:
         action: str,
         recipient: str,
         generation: int,
+        *,
+        require_owner: bool = False,
     ) -> Comment | None:
         if answer is None or answer.edited_at is not None:
             return None
         try:
-            fields = parse_comment(answer.body).as_dict()
+            handoff = parse_comment(answer.body)
         except HandoffError:
             return None
-        if fields["kind"] != "answers" or not self._trusted(
-            ticket, answer, fields, "grok-bot", role="orchestrator"
+        fields = handoff.as_dict()
+        if (
+            fields["kind"] != "answers"
+            or (require_owner and _carries_default(handoff))
+            or not self._trusted(ticket, answer, fields, "grok-bot", role="orchestrator")
         ):
             return None
         key = (ticket.repo.lower(), ticket.ticket_id)
