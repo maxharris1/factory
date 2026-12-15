@@ -386,6 +386,81 @@ def _corrupt_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
     return lane.request
 
 
+def _empty_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    next(lane.handle.root.glob(".fixture-baseline-*.db")).write_bytes(b"")
+    return lane.request
+
+
+def _corrupt_page_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    snap = next(lane.handle.root.glob(".fixture-baseline-*.db"))
+    raw = bytearray(snap.read_bytes())
+    assert len(raw) >= 8192
+    raw[4096:8192] = b"\xff" * 4096
+    snap.write_bytes(bytes(raw))
+    return lane.request
+
+
+def _stale_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("DELETE FROM tickets")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.executemany("INSERT INTO tickets (id, title) VALUES (?, ?)", [(1, "first"), (2, "second")])
+        conn.commit()
+    return lane.request
+
+
+def _mutated_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'mutated' WHERE id = 1")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'first' WHERE id = 1")
+        conn.commit()
+    return lane.request
+
+
+def _extra_table_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("CREATE TABLE extra (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("DROP TABLE extra")
+        conn.commit()
+    return lane.request
+
+
+def _empty_schema_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("DROP TABLE tickets")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY, title TEXT)")
+        conn.executemany("INSERT INTO tickets (id, title) VALUES (?, ?)", [(1, "first"), (2, "second")])
+        conn.commit()
+    return lane.request
+
+
+def _missing_observations(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, measurement=replace(lane.request.measurement, observations=None))
+
+
+def _forged_baseline_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("DELETE FROM tickets")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    forged_baseline = qa_fixture_db.aggregate(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.executemany("INSERT INTO tickets (id, title) VALUES (?, ?)", [(1, "first"), (2, "second")])
+        conn.commit()
+    return replace(lane.request, target=replace(lane.target, baseline=forged_baseline))
+
+
 def _symlinked_baseline_snapshot(lane: SimpleNamespace) -> InvestigationRequest:
     snap = next(lane.handle.root.glob(".fixture-baseline-*.db"))
     moved = lane.handle.root.parent / "moved-baseline.db"
@@ -491,6 +566,40 @@ def _reset_left_changes(lane: SimpleNamespace) -> InvestigationRequest:
         pytest.param(_check_refused, "fixture isolation refused (FixtureRefused)", id="check-refused"),
         pytest.param(_missing_baseline_snapshot, "no fixture baseline snapshot", id="missing-baseline-snapshot"),
         pytest.param(_corrupt_baseline_snapshot, "no fixture baseline snapshot", id="corrupt-baseline-snapshot"),
+        pytest.param(_empty_baseline_snapshot, "no fixture baseline snapshot", id="empty-baseline-snapshot"),
+        pytest.param(
+            _corrupt_page_baseline_snapshot, "no fixture baseline snapshot", id="corrupt-page-baseline-snapshot"
+        ),
+        pytest.param(
+            _stale_baseline_snapshot,
+            "fixture baseline snapshot does not match claim-time baseline",
+            id="stale-baseline-snapshot",
+        ),
+        pytest.param(
+            _mutated_baseline_snapshot,
+            "fixture baseline snapshot does not match claim-time baseline",
+            id="mutated-baseline-snapshot",
+        ),
+        pytest.param(
+            _extra_table_baseline_snapshot,
+            "fixture baseline snapshot does not match claim-time baseline",
+            id="extra-table-baseline-snapshot",
+        ),
+        pytest.param(
+            _empty_schema_baseline_snapshot,
+            "fixture baseline snapshot does not match claim-time baseline",
+            id="empty-schema-baseline-snapshot",
+        ),
+        pytest.param(
+            _missing_observations,
+            "claim-time baseline does not match the measured baseline",
+            id="missing-observations",
+        ),
+        pytest.param(
+            _forged_baseline_mismatch,
+            "claim-time baseline does not match the measured baseline",
+            id="forged-baseline-mismatch",
+        ),
         pytest.param(
             _symlinked_baseline_snapshot, "fixture isolation refused (FixtureRefused)", id="symlinked-baseline-snapshot"
         ),

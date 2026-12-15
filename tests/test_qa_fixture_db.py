@@ -27,6 +27,7 @@ from lib.qa_fixture_db import (
     restore,
     rows,
     snapshot,
+    snapshot_aggregate,
     tables,
     write_evidence,
 )
@@ -34,6 +35,7 @@ from lib.qa_fixture_db import (
 USES = (
     "check",
     "has_snapshot",
+    "snapshot_aggregate",
     "open_readonly",
     "open_readwrite",
     "tables",
@@ -75,6 +77,7 @@ def _use(use: str, handle: LaneHandle, env: dict[str, str]) -> None:
         return
     operations = {
         "has_snapshot": has_snapshot,
+        "snapshot_aggregate": snapshot_aggregate,
         "tables": tables,
         "aggregate": aggregate,
         "snapshot": snapshot,
@@ -822,32 +825,71 @@ def test_has_snapshot_reports_availability_and_refuses_tampering(tmp_path: Path,
     before_files = sorted(p.name for p in handle.root.iterdir())
 
     assert has_snapshot(handle, env=env) is False
+    assert snapshot_aggregate(handle, env=env) is None
     assert sorted(p.name for p in handle.root.iterdir()) == before_files
 
     snapshot(handle, env=env)
+    snap = next(handle.root.glob(".fixture-baseline-*.db"))
+    snap_bytes = snap.read_bytes()
+    snap_mtime = snap.stat().st_mtime_ns
     with_snap_files = sorted(p.name for p in handle.root.iterdir())
     assert has_snapshot(handle, env=env) is True
+    assert snapshot_aggregate(handle, env=env) == before
     assert sorted(p.name for p in handle.root.iterdir()) == with_snap_files
+    assert snap.read_bytes() == snap_bytes
+    assert snap.stat().st_mtime_ns == snap_mtime
     assert aggregate(handle, env=env) == before
 
-    snap = next(handle.root.glob(".fixture-baseline-*.db"))
+    _seed(handle, env, "mutated")
+    assert aggregate(handle, env=env) != before
+    assert snapshot_aggregate(handle, env=env) == before
+
+    raw = bytearray(snap.read_bytes())
+    assert len(raw) >= 8192
+    raw[4096:8192] = b"\xff" * 4096
+    snap.write_bytes(bytes(raw))
+    assert has_snapshot(handle, env=env) is False
+    assert snapshot_aggregate(handle, env=env) is None
+
+    snap.write_bytes(b"")
+    assert has_snapshot(handle, env=env) is False
+    assert snapshot_aggregate(handle, env=env) is None
+
     snap.write_bytes(b"not sqlite")
     assert has_snapshot(handle, env=env) is False
+    assert snapshot_aggregate(handle, env=env) is None
 
     moved = tmp_path / "moved-baseline.db"
     snap.rename(moved)
     assert has_snapshot(handle, env=env) is False
+    assert snapshot_aggregate(handle, env=env) is None
 
     snap.symlink_to(moved)
     with pytest.raises(FixtureRefused, match="no isolation"):
         has_snapshot(handle, env=env)
+    with pytest.raises(FixtureRefused, match="no isolation"):
+        snapshot_aggregate(handle, env=env)
     snap.unlink()
 
     os.link(moved, snap)
     with pytest.raises(FixtureRefused, match="no isolation"):
         has_snapshot(handle, env=env)
+    with pytest.raises(FixtureRefused, match="no isolation"):
+        snapshot_aggregate(handle, env=env)
     snap.unlink()
 
     snapshot(handle, env=env)
     reclaimed = claim(handle.root, "fixture.db", lane="lane-a", run_id="run-2", env=env)
     assert has_snapshot(reclaimed, env=env) is False
+    assert snapshot_aggregate(reclaimed, env=env) is None
+
+    empty_root = tmp_path / "lane-empty"
+    empty_root.mkdir()
+    sqlite3.connect(empty_root / "fixture.db").close()
+    empty = claim(empty_root, "fixture.db", lane="lane-empty", run_id="run-1", env=env)
+    snapshot(empty, env=env)
+    assert snapshot_aggregate(empty, env=env) == {}
+    assert has_snapshot(empty, env=env) is True
+    next(empty.root.glob(".fixture-baseline-*.db")).write_bytes(b"")
+    assert snapshot_aggregate(empty, env=env) is None
+    assert has_snapshot(empty, env=env) is False

@@ -24,6 +24,7 @@ _EVIDENCE_TABLE_KEYS = frozenset({"before_rows", "after_rows", "changed"})
 _EVIDENCE_TABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _VIRTUAL_TABLE_SQL = re.compile(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b", re.IGNORECASE)
 _MARKER_CAP = 4096
+_SQLITE_HEADER = b"SQLite format 3\x00"
 _SIDECARS = ("-wal", "-shm", "-journal")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_ACTIONS = frozenset({sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION})
@@ -118,25 +119,32 @@ def snapshot(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> Non
             dst.close()
 
 
-def has_snapshot(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> bool:
-    """Whether this claim has a readable baseline snapshot."""
+def snapshot_aggregate(
+    handle: LaneHandle, *, env: Mapping[str, str] | None = None
+) -> dict[str, TableStat] | None:
+    """Read-only table counts and digests of this claim's baseline snapshot,
+    or None if no readable baseline snapshot exists."""
     _verify(handle, os.environ if env is None else env)
     baseline, exists = _baseline(handle)
-    if not exists:
-        return False
+    if not exists or not _has_sqlite_header(baseline):
+        return None
     try:
         conn = sqlite3.connect(baseline.as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error:
-        return False
+        return None
     try:
         conn.execute("PRAGMA query_only = ON")
         conn.set_authorizer(_read_only)
-        _tables(conn)
+        return _aggregate(conn)
     except sqlite3.Error:
-        return False
+        return None
     finally:
         conn.close()
-    return True
+
+
+def has_snapshot(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> bool:
+    """Whether this claim has a readable baseline snapshot."""
+    return snapshot_aggregate(handle, env=env) is not None
 
 
 def restore(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> None:
@@ -189,18 +197,22 @@ def rows(
         return [dict(zip(selected, row)) for row in cursor]
 
 
+def _aggregate(conn: sqlite3.Connection) -> dict[str, TableStat]:
+    stats = {}
+    for table in _tables(conn):
+        cols = ", ".join(map(_quote, _columns(conn, table)))
+        lines = sorted(repr(row).encode() for row in conn.execute(f"SELECT {cols} FROM {_quote(table)}"))
+        digest = hashlib.sha256(b"".join(line + b"\n" for line in lines))
+        stats[table] = TableStat(len(lines), digest.hexdigest())
+    return stats
+
+
 def aggregate(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> dict[str, TableStat]:
     """The digest makes an UPDATE that keeps the row count show as a change.
     Rows are digested in sorted order of their Python values, so collation and
     index order cannot change it."""
-    stats = {}
     with open_readonly(handle, env=env) as conn:
-        for table in _tables(conn):
-            cols = ", ".join(map(_quote, _columns(conn, table)))
-            lines = sorted(repr(row).encode() for row in conn.execute(f"SELECT {cols} FROM {_quote(table)}"))
-            digest = hashlib.sha256(b"".join(line + b"\n" for line in lines))
-            stats[table] = TableStat(len(lines), digest.hexdigest())
-    return stats
+        return _aggregate(conn)
 
 
 def compare(
@@ -325,6 +337,18 @@ def _check_evidence(handle: LaneHandle, record: Mapping[str, object]) -> None:
 
 def _count(stat: TableStat | None) -> int | None:
     return None if stat is None else stat.rows
+
+
+def _has_sqlite_header(path: Path) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        with open(fd, "rb") as handle:
+            return handle.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    except OSError:
+        return False
 
 
 def _baseline(handle: LaneHandle) -> tuple[Path, bool]:

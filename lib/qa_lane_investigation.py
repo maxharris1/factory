@@ -1,7 +1,7 @@
 """Whether a clean lane may investigate past its mandatory result (#5792, #5789).
 
-Pure eligibility: it reads only `result.json`, the fixture lane marker and read-only snapshot
-metadata, writes nothing, runs no probe and never extends the lane deadline.
+Pure eligibility: it reads only `result.json`, the fixture lane marker and read-only baseline
+snapshot tables, writes nothing, runs no probe and never extends the lane deadline.
 """
 
 from __future__ import annotations
@@ -138,12 +138,30 @@ def _check_isolated_reset(
         os.path.realpath(handle.db) not in {os.path.realpath(path) for path in manifest.scratch.paths}
     ):
         return Declined("fixture handle does not match the measured database")
+    observations = measurement.observations
+    expected_tables = {
+        name: {"before_rows": stat.rows, "after_rows": stat.rows, "changed": False}
+        for name, stat in target.baseline.items()
+    }
+    if (
+        observations is None
+        or not observations.data
+        or any(
+            record.get("lane") != binding.lane
+            or record.get("run_id") != binding.run_id
+            or record.get("tables") != expected_tables
+            for record in observations.data
+        )
+    ):
+        return Declined("claim-time baseline does not match the measured baseline")
     try:
-        available = qa_fixture_db.has_snapshot(handle, env=target.env)
+        snapshot_stats = qa_fixture_db.snapshot_aggregate(handle, env=target.env)
     except Exception as exc:
         return Declined(f"fixture isolation refused ({type(exc).__name__})")
-    if not available:
+    if snapshot_stats is None:
         return Declined("no fixture baseline snapshot")
+    if qa_fixture_db.compare(target.baseline, snapshot_stats):
+        return Declined("fixture baseline snapshot does not match claim-time baseline")
     return None
 
 
