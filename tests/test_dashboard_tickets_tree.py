@@ -64,8 +64,8 @@ const strokesIn = root => {
       arrows.push({tag: n.tagName, cls: n.className, kind: n.attrs['data-kind'] || null,
         hidden: n.attrs['aria-hidden'] || null, x: parseFloat(n.style.left), y: parseFloat(n.style.top)});
     } else if (cls === 'mc-tt-cap') {
-      caps.push({tag: n.tagName, cls: n.className, hidden: n.attrs['aria-hidden'] || null,
-        x: parseFloat(n.style.left), y: parseFloat(n.style.top)});
+      caps.push({tag: n.tagName, cls: n.className, kind: n.attrs['data-kind'] || null,
+        hidden: n.attrs['aria-hidden'] || null, x: parseFloat(n.style.left), y: parseFloat(n.style.top)});
     }
     n.children.forEach(walk);
   };
@@ -363,10 +363,31 @@ def test_lines_arrows_and_caps_match_tree_layout(tmp_path: Path, seeded: dict) -
     layout_all = _layout(tmp_path / "all", _pack(), back="all", fn="treeLayout")
     assert view_all["errors"] == []
     assert len(layout_all["caps"]) == 1
-    assert [{"x": n["x"], "y": n["y"]} for n in view_all["strokes"]["caps"]] == layout_all["caps"]
+    assert [
+        {"kind": n["kind"], "x": n["x"], "y": n["y"]}
+        for n in view_all["strokes"]["caps"]
+    ] == [{"kind": c.get("kind", "done"), "x": c["x"], "y": c["y"]} for c in layout_all["caps"]]
+    assert len(ET.fromstring(view_all["tree"]).findall(".//i[@class='mc-tt-cap'][@data-kind]")) == len(
+        layout_all["caps"]
+    )
     assert all(n["tag"] == "i" and n["hidden"] == "true" for n in view_all["strokes"]["caps"])
-    assert len(view_all["strokes"]["lines"]) == len(layout_all["lines"])
-    assert len(view_all["strokes"]["arrows"]) == len(layout_all["arrows"])
+    timeline_all = ET.fromstring(view_all["tree"]).find(".//div[@class='mc-tt-timeline']")
+    assert timeline_all is not None
+    classes_all = [child.get("class", "").split()[0] for child in timeline_all]
+    assert max(i for i, c in enumerate(classes_all) if c in ("mc-tt-line", "mc-tt-arrow", "mc-tt-cap")) < min(
+        i for i, c in enumerate(classes_all) if c in ("mc-tt-tile", "mc-tt-pile")
+    )
+    assert [
+        {"kind": n["kind"], "x": n["x"], "y": n["y"], "w": n["w"], "h": n["h"]}
+        for n in view_all["strokes"]["lines"]
+    ] == [
+        {"kind": ln["kind"], "x": ln["x"], "y": ln["y"], "w": ln["w"], "h": ln["h"]}
+        for ln in layout_all["lines"]
+    ]
+    assert [
+        {"kind": n["kind"], "x": n["x"], "y": n["y"]}
+        for n in view_all["strokes"]["arrows"]
+    ] == layout_all["arrows"]
 
     rising_tree = {"days": 0, "chains": [_chain(1, "Fork", None, [
         _ticket(1, "a", "progress"), _ticket(2, "b", "progress"), _ticket(3, "c", "progress"),
