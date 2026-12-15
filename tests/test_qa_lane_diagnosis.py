@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1528,3 +1529,71 @@ def test_slow_warning_cli_is_opt_in_offline_deterministic_and_redacted(tmp_path:
     for res in rejected:
         assert res.returncode == 2
         assert "--slow-warning-seconds" in res.stderr
+
+
+def test_slow_warning_ignores_progress_differences_after_the_cutoff():
+    running = [_obs("a", 1, "running")]
+    snapshot = _progress_record("a", milestones={"RUNNER_ACCEPTED": 0})
+    later = _progress_record("a", milestones={"RUNNER_ACCEPTED": 0, "BUNDLE": 421})
+    alone = _slow_warning(running, [snapshot], cutoff=420)
+    assert alone.status_counts["flagged"] == 1
+    assert _slow_warning(running, [later], cutoff=420) == alone
+    assert _slow_warning(running, [snapshot, later], cutoff=420) == alone
+    assert _slow_warning(running, [later, snapshot], cutoff=420) == alone
+
+    disagree = _progress_record("a", milestones={"RUNNER_ACCEPTED": 0, "FIRST_ACTIVITY": 30})
+    assert _slow_warning(running, [snapshot, disagree], cutoff=420).status_counts["ambiguous"] == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "reason", "outcome"),
+    [
+        ("reported", None, "product"),
+        ("cancelled", None, "cancelled"),
+        ("timed-out", "no-result-in-time", "no-result"),
+    ],
+)
+def test_slow_warning_resolves_the_attempt_with_events_at_the_cutoff(state, reason, outcome):
+    accepted = _progress_record("a", milestones={"RUNNER_ACCEPTED": 0})
+    seen_at_cutoff = _slow_warning([_obs("a", 420, "running")], [accepted], cutoff=420)
+    assert seen_at_cutoff.status_counts["flagged"] == 1
+    assert seen_at_cutoff.outcomes_by_status == {"flagged": {"active": 1}}
+
+    finished = _attempt_obs("a", 0, 500, state, reason)
+    at_finish = _slow_warning(finished, [accepted], cutoff=500)
+    assert at_finish.outcomes_by_status == {"flagged": {outcome: 1}}
+    after_finish = _slow_warning(finished, [accepted], cutoff=501)
+    assert replace(after_finish, cutoff=at_finish.cutoff) == at_finish
+
+    preempted = _slow_warning(_attempt_obs("a", 0, 420, state, reason), [accepted], cutoff=420)
+    assert preempted.status_counts["censored" if state == "cancelled" else "cleared"] == 1
+
+
+def test_slow_warning_cli_snapshot_honors_a_finish_at_the_cutoff(tmp_path: Path):
+    db_file = tmp_path / "snapshot.db"
+    _seed_qa_db(db_file)
+    progress_file = tmp_path / "progress.jsonl"
+    progress_file.write_text(
+        json.dumps(_progress_record("db-lane-1", milestones={"RUNNER_ACCEPTED": 10})) + "\n", encoding="utf-8"
+    )
+
+    def warning_at(until: str) -> dict:
+        res = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--project", REPO,
+                "--db", str(db_file),
+                "--progress", str(progress_file),
+                "--until", until,
+                "--slow-warning-seconds", "100",
+                "--format", "json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        warning = json.loads(res.stdout)["slow_warning"]
+        return {k: warning[k] for k in ("status_counts", "outcomes_by_status")}
+
+    at_finish = warning_at("2026-12-14T00:01:50Z")
+    assert at_finish["outcomes_by_status"] == {"cleared": {"product": 1}}
+    assert warning_at("2026-12-14T00:01:51Z") == at_finish
