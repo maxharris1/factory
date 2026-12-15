@@ -82,7 +82,8 @@ def test_the_qa_cell_opens_a_summary_and_never_asks_for_run_detail_without_qa_de
         tmp_path: Path, session: dict) -> None:
     strips = _qa_cell(tmp_path, {"/api/session": session}, polls=3)
     for strip in strips:
-        assert "QA PASS" in strip["view"] and "Summary only." in strip["view"], strip["view"]
+        assert "PASS" in strip["view"] and "2 of 2 verified" in strip["view"]
+        assert "Summary only." in strip["view"]
         assert f"/qa/runs/{RUN_ID}" in strip["pages"]
         assert not [url for url in strip["asks"] if url.startswith("/api/qa/runs/")], strip["asks"]
 
@@ -166,7 +167,8 @@ def test_run_detail_reads_stop_on_sign_out_and_resume_once_on_sign_in(tmp_path: 
                       then=SIGN_OUT_AND_IN)
     opened, out, out_polled, signing, back, polled = strips
     assert _detail_reads(opened) == [f"/api/qa/runs/{RUN_ID}"]
-    assert "Summary only." in out["view"] and "Summary only." in out_polled["view"]
+    for strip in (out, out_polled):
+        assert "Sign in to read this run's detail." in strip["view"] and "Summary only." not in strip["view"]
     assert _detail_reads(signing) == _detail_reads(opened), "no detail read while signed out"
     assert _detail_reads(back) == [f"/api/qa/runs/{RUN_ID}"] * 2, "one read on sign-in"
     assert "Summary only." not in back["view"]
