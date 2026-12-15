@@ -19,6 +19,7 @@ MISSING = "evidence recycled or missing"
 NO_EVIDENCE = "No evidence captured for this run."
 PENDING = "QA is still running; no files yet."
 PRUNED = "Evidence pruned for this run."
+UNSUPPORTED = "Evidence for this run is stored in a layout this page does not open."
 UNKNOWN = "No QA run is recorded under this id; it may predate the current database."
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", re.ASCII)
 _TICKET = re.compile(r"[0-9]+|[A-Z][A-Z0-9]*-[0-9]+", re.ASCII)

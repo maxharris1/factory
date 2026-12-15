@@ -37,6 +37,7 @@ SHOT = ("lane-1", "login", "shot.png")
 NO_EVIDENCE = "No evidence captured for this run."
 PENDING = "QA is still running; no files yet."
 PRUNED = "Evidence pruned for this run."
+UNSUPPORTED = "Evidence for this run is stored in a layout this page does not open."
 TICKET_HREF = f"/ticket.html#t=acme%2Fshop%2312&qa={RUN}"
 _watching: list[list[object]] = []
 
@@ -243,11 +244,31 @@ def test_refused_evidence_dir_never_opens_it(
             assert lane == QaMissing("file")
 
     shown = Page(page.html)
-    assert shown.text.count(MISSING) == 1
+    assert UNSUPPORTED in shown.text and MISSING not in shown.text
+    assert f"Run {run_id}" in shown.text.replace("  ", " ")
     assert [tag for tag, link in shown.links if not link.startswith("/ticket.html#t=")] == []
     assert str(tmp_path) not in page.html and str(tmp_path.resolve()) not in page.html
     assert MARK not in page.html and "login" not in shown.text
     assert not [path for path in paths if MARK in os.fsdecode(path if isinstance(path, (str, bytes)) else "")]
+
+
+def test_flat_legacy_folder_keeps_the_run_and_names_the_unsupported_layout(
+    tmp_path: Path, db: sqlite3.Connection, root: Path
+) -> None:
+    legacy = collect_run(root / "nested").rename(root / RUN)
+    assert legacy.joinpath(*SHOT).is_file()
+    _row(db, RUN, str(legacy))
+
+    with serve_qa(_db_path(db), root, RUN, ()) as result:
+        assert isinstance(result, QaPage)
+    with serve_qa(_db_path(db), root, RUN, SHOT) as lane:
+        assert lane == QaMissing("file")
+
+    page = Page(result.html)
+    assert "QA run r1 \u00b7 REPORTED on acme/shop#12" in page.text
+    assert UNSUPPORTED in page.text and MISSING not in page.text
+    assert page.links == [("a", TICKET_HREF)]
+    assert str(tmp_path) not in result.html and "login" not in page.text
 
 
 @pytest.mark.parametrize("parts", [(), SHOT])

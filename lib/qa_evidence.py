@@ -25,7 +25,15 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, BinaryIO, Literal, get_args
 
-from lib.dashboard_pages.qa_evidence import NO_EVIDENCE, PENDING, PRUNED, RunContext, run_page, status_page
+from lib.dashboard_pages.qa_evidence import (
+    NO_EVIDENCE,
+    PENDING,
+    PRUNED,
+    UNSUPPORTED,
+    RunContext,
+    run_page,
+    status_page,
+)
 from lib.dashboard_pages.qa_evidence import missing_page as missing_page
 from lib.dispatch.errors_text import scrub_detail
 from lib.qa_audit import canonical_path
@@ -748,7 +756,10 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     except OSError:
         return QaUnavailable("root")
     stack.callback(os.close, root_fd)
-    run_fd = _open_run(root_fd, _resolve(run_id, evidence_dir, os.fspath(evidence_root)))
+    parts = _resolve(run_id, evidence_dir, os.fspath(evidence_root))
+    if isinstance(parts, str):
+        return QaMissing("file") if lane_parts else QaPage(status_page(run_id, UNSUPPORTED, context))
+    run_fd = _open_run(root_fd, parts)
     if run_fd is not None:
         stack.callback(os.close, run_fd)
     if not lane_parts:
@@ -1019,11 +1030,12 @@ def _not_plain(info: os.stat_result) -> str:
 
 
 def write_run_tar(
-    out: BinaryIO, root_fd: int, parts: tuple[str, ...], files: tuple[RunFile, ...], index_html: bytes
+    out: BinaryIO, root_fd: int | None, parts: tuple[str, ...], files: tuple[RunFile, ...], index_html: bytes
 ) -> None:
     """An uncompressed tar of `files` as walked, then `index.html` last.
-    A file that is no longer the one walked is refused."""
-    run_fd = _open_unlinked(root_fd, parts)
+    A file that is no longer the one walked is refused. A None `root_fd`
+    opens no folder, for a run sending only its page."""
+    run_fd = None if root_fd is None else _open_unlinked(root_fd, parts)
     try:
         with tarfile.open(fileobj=out, mode="w|") as tar:
             for file in files:
@@ -1031,7 +1043,8 @@ def write_run_tar(
                     tar.addfile(_member(file.path, file.size, file.mtime_ns // 1_000_000_000), handle)
             tar.addfile(_member("index.html", len(index_html), int(time.time())), io.BytesIO(index_html))
     finally:
-        os.close(run_fd)
+        if run_fd is not None:
+            os.close(run_fd)
 
 
 def _reopen(run_fd: int, file: RunFile) -> BinaryIO:
