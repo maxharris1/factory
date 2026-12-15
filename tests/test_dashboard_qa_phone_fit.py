@@ -125,6 +125,26 @@ def test_tap_targets_are_44px_at_390(tmp_path: Path) -> None:
     assert all(height >= 44 for _, height in run["offers"] + lane["live"] + lane["plan"]), (run, lane)
 
 
+PLAN_JUMPS = r"""(() => {
+return [...document.querySelectorAll('.ql-plan li')].map(row => {
+  row.scrollIntoView({block: 'end'});
+  const r = row.getBoundingClientRect(), jump = row.querySelector('.ql-jump');
+  if (!jump) return [row.textContent, null];
+  const x = (b => (b.left + b.right) / 2)(jump.getBoundingClientRect());
+  const hit = y => document.elementFromPoint(x, y)?.closest('.ql-jump') === jump;
+  return [jump.textContent, jump.getBoundingClientRect().height, hit(r.top + 1), hit(r.bottom - 1)];
+}); })()
+"""
+
+
+def test_each_plan_jump_button_is_44px_tall_edge_to_edge_at_390(tmp_path: Path) -> None:
+    with _lane_page(tmp_path, 390, 844, REPLAY, lane_phone._reported_records()) as chrome:
+        _ready(chrome, "document.querySelectorAll('.ql-plan .ql-jump').length === 3")
+        jumps = [j for j in chrome.run(PLAN_JUMPS) if j[1] is not None]
+    assert [j[0] for j in jumps] == ["qa-1", "qa-2", "qa-3"], jumps
+    assert all(height >= 44 and top and bottom for _, height, top, bottom in jumps), jumps
+
+
 RUN_DESKTOP = r"""(() => {
 const view = document.getElementById('tk-view'), crumbs = view.querySelectorAll('.ql-crumbs');
 const capture = () => [...view.querySelectorAll('*')].filter(n => n.checkVisibility())

@@ -83,8 +83,9 @@ text-overflow:ellipsis}
 .ql-controls button{min-width:44px;min-height:44px}
 .ql-strip{height:12px}
 .ql-legend .ql-btn{min-height:44px}
-.ql-plan li{min-height:44px;box-sizing:border-box;align-items:center}
-.ql-plan .ql-jump{align-self:stretch}
+.ql-plan li{min-height:44px;box-sizing:border-box;align-items:center;padding-block:0}
+.ql-plan li>:last-child{padding-block:6px}
+.ql-plan .ql-jump{align-self:stretch;min-height:44px}
 .ql-shot{flex-basis:96px}
 body:has(.ql-replay){height:100dvh;overflow:hidden}
 body:has(.ql-replay) #hud{flex:1;min-height:0;display:flex;flex-direction:column;padding-bottom:12px}
