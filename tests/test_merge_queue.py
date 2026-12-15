@@ -1145,3 +1145,124 @@ def test_an_uncovered_head_on_a_base_ci_never_runs_on_is_routed(
         [wake] = board.wakes("capped")
     assert (NEW, "success") not in ci_events(board)
     assert board.actions.merges == []
+
+
+@pytest.mark.parametrize("length", [7, 9, 11, 12, 40])
+def test_a_short_ready_head_and_its_unannounced_push_share_one_cap_notice(
+    tmp_path: Path, length: int
+) -> None:
+    board = Board(tmp_path)
+    board.factory = replace(board.factory, rounds_high=1)
+    older, _younger = _uncovered_pair(board)
+    board.ready(older, NEW[:length])
+    board.poll()
+    _restart(board)
+    for _ in range(2):
+        board.now[0] += STOPPED_POLL_SECONDS + 1
+        board.poll()
+
+    assert board.state("1")["workflow_state"] == "capped"
+    [notice] = _capped_notices(board, "1")
+    assert NEW[:12] in notice[1]
+
+
+def _crash_after_leaving_the_queue(monkeypatch: pytest.MonkeyPatch, board: Board) -> None:
+    leave = Dispatcher._leave_queue_uncovered
+
+    def crash_after(self, *args, **kwargs):
+        leave(self, *args, **kwargs)
+        raise SystemExit("simulated exit")
+
+    monkeypatch.setattr(Dispatcher, "_leave_queue_uncovered", crash_after)
+    with pytest.raises(SystemExit):
+        for _ in range(3):
+            board.poll()
+    monkeypatch.setattr(Dispatcher, "_leave_queue_uncovered", leave)
+    _restart(board)
+
+
+def test_a_review_lost_to_an_exit_after_the_queue_exit_is_queued_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board = Board(tmp_path)
+    older = board.open("1", sha(1))
+    younger = board.open("2", sha(2))
+    board.build_and_approve(older, mergeable=None)
+    board.build_and_approve(younger, mergeable=None)
+    racing = board.ready(older, NEW)
+    board.poll()
+    assert board.outcome(racing) == "stale-ready-head"
+    older.push(NEW)
+    board.actions.patch_ids.update({sha(1): "a" * 40, NEW: "b" * 40})
+    younger.mergeable, younger.mergeable_state = True, "clean"
+
+    _crash_after_leaving_the_queue(monkeypatch, board)
+    assert board.state("1")["workflow_state"] == "review"
+    for _ in range(5):
+        board.now[0] += STOPPED_POLL_SECONDS + 1
+        board.poll()
+
+    row = board.state("1")
+    assert (row["workflow_state"], row["approved_head"]) == ("review", None)
+    reviews = [job for job in board.jobs("review", "1") if job["head"] == NEW]
+    assert [json.loads(job["detail"])["round"] for job in reviews] == ["2/3"]
+    assert (True, NEW) not in board.actions.merges
+
+
+def test_a_push_back_review_lost_to_an_exit_is_queued_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board = Board(tmp_path)
+    older = board.open("1", sha(1))
+    older.mergeable, older.mergeable_state = None, None
+    board.go(older, "go-1")
+    board.poll()
+    board.finish("claude")
+    board.ready(older, sha(1))
+    board.poll()
+    board.finish("codex")
+    board.revise(older, "1/3")
+    board.poll()
+    board.finish("claude")
+    older.push(sha(4), state="unknown")
+    older.mergeable = None
+    board.ready(older, sha(4))
+    board.poll()
+    board.finish("codex")
+    board.approve(older, "2/3")
+    board.poll()
+    older.push(sha(1), state="unknown")
+    older.mergeable = None
+    board.actions.patch_ids.update({sha(4): "a" * 40, sha(1): "b" * 40})
+
+    _crash_after_leaving_the_queue(monkeypatch, board)
+    for _ in range(3):
+        board.poll()
+
+    reviews = [job for job in board.jobs("review", "1") if job["head"] == sha(1)]
+    assert [json.loads(job["detail"])["round"] for job in reviews] == ["1/3", "3/3"]
+    assert board.actions.merges == []
+
+
+def test_a_no_ci_review_lost_to_an_exit_is_queued_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board = Board(tmp_path)
+    on_base(board, NO_CI_BASE)
+    older = board.open("1", sha(1))
+    older.ci[sha(1)] = "pending"
+    board.build_and_approve(older, mergeable=None)
+    older.push(NEW, ci="pending", state="unknown")
+    older.mergeable = None
+    board.actions.patch_ids.update({sha(1): "a" * 40, NEW: "b" * 40})
+
+    _crash_after_leaving_the_queue(monkeypatch, board)
+    for _ in range(5):
+        board.poll()
+
+    row = board.state("1")
+    assert (row["workflow_state"], row["approved_head"]) == ("review", None)
+    reviews = [job for job in board.jobs("review", "1") if job["head"] == NEW]
+    assert [json.loads(job["detail"])["round"] for job in reviews] == ["2/3"]
+    assert (NEW, "success") not in ci_events(board)
+    assert board.actions.merges == []

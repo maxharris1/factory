@@ -1599,16 +1599,20 @@ class ReadyMixin:
         queued = state in _QUEUED_STATES
         if state not in _UNANNOUNCED_GREEN_STATES and not queued:
             return
+        # A review state the queue exit left keeps the queue's rules until its
+        # review is queued, so an exit between the two still gets that review.
+        exited = None if queued else self._uncovered_exit_at(ticket, state)
+        pending = queued or exited is not None
         # A queued new patch passes the same CI gate as a ready, so a base CI
         # never runs on (not-run) clears it without recording a green (#615).
-        cleared = ("success", "not-run") if queued else ("success",)
+        cleared = ("success", "not-run") if pending else ("success",)
         if result.status not in cleared or self._is_stuck(ticket):
             return
         # In the queue only a comment still waiting on T2 covers this head;
         # handled ones either queued work the job checks below see, or none.
-        if self._named_head_comment(ticket, head, ("ready", "verdict"), pending_only=queued):
+        if self._named_head_comment(ticket, head, ("ready", "verdict"), pending_only=pending):
             return
-        since = float(self._queue_row(ticket)["approved_at"] or 0) if queued else 0.0
+        since = float(self._queue_row(ticket)["approved_at"] or 0) if queued else exited or 0.0
         with self._connect() as connection:
             held = connection.execute(
                 """
@@ -2641,6 +2645,7 @@ class ReadyMixin:
         comment: Comment,
         head: str,
     ) -> None:
+        head = _matching_head(head, ticket.current_head) or head
         if self._cap_noticed(ticket, head):
             return
         self.flag_attention(
@@ -2650,6 +2655,22 @@ class ReadyMixin:
             f"ready {_comment_link(comment)} for head {head[:12]} came after the "
             "review cap with no extra round approved; nothing was queued",
         )
+
+    def _uncovered_exit_at(self, ticket: TrackedTicket, state: str | None) -> float | None:
+        """When the ticket's latest transition is the queue exit to review, its time."""
+        if state != "review":
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT to_state, source, at FROM ticket_transitions
+                WHERE repo = ? AND ticket_id = ? ORDER BY id DESC LIMIT 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        if row is None or (row["to_state"], row["source"]) != ("review", "uncovered-head"):
+            return None
+        return float(row["at"])
 
     def _cap_noticed(self, ticket: TrackedTicket, head: str) -> bool:
         """True when a cap notice already names head: one notice per revision,
