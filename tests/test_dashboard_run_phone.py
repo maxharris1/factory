@@ -102,7 +102,7 @@ def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool, session
                         "document.getElementById('link-text').textContent === 'LIVE' && "
                         "document.querySelectorAll('#run-thread .rv-say').length === 20 && "
                         "!!document.querySelector(" + ("'.re-next'" if ended else "'.rv-send'" if session["steer"]
-                                                     else "'.jd-hero .st-stop button'") + ")",
+                                                     else "'.tb-open'") + ")",
                         "the run view with its thread")
         chrome.run("document.fonts.ready.then(() => true)")
         yield chrome
@@ -156,12 +156,19 @@ def test_a_live_run_at_390_scrolls_only_its_thread_with_44px_controls_in_view(tm
     assert at["hero"] is None and at["heroStop"] is None, at
 
 
-def test_a_live_run_at_390_keeps_the_job_stop_when_its_viewer_cannot_steer(tmp_path: Path) -> None:
+def test_a_live_run_at_390_keeps_the_job_stop_in_the_ticket_sheet_when_its_viewer_cannot_steer(tmp_path: Path) -> None:
     with _run_view_page(tmp_path, 390, 844, ended=False, session=SESSION | {"steer": False}) as chrome:
         at = chrome.run(MEASURE)
+        _tap(chrome, ".tb-open")
+        chrome.wait_for("!" + CLOSED, "the ticket sheet")
+        _tap(chrome, "dialog.rr-sheet [data-band=next]")
+        chrome.wait_for("!document.querySelector('dialog.rr-sheet [data-sec=next]').hidden", "the next panel")
+        sheet_stop = chrome.run("(() => { const b = document.querySelector('dialog.rr-sheet .tb-controls .st-stop button'); "
+                                "return b ? b.getBoundingClientRect().height : null; })()")
     assert at["page"] == {"width": 390, "height": 844, "top": 0}, at
-    assert at["stop"] is None and at["heroStop"]["height"] >= 44, at
-    assert at["head"]["top"] >= 0 and at["thread"]["bottom"] <= at["hero"]["top"] and at["hero"]["bottom"] <= at["tabs"]["top"], at
+    assert at["stop"] is None and at["hero"] is None and at["heroStop"] is None, at
+    assert at["head"]["top"] >= 0 and at["thread"]["bottom"] <= at["tabs"]["top"], at
+    assert sheet_stop is not None and sheet_stop >= 32, sheet_stop
 
 
 def test_an_ended_run_at_390_pins_its_next_footer_in_view(tmp_path: Path) -> None:
@@ -290,7 +297,7 @@ def test_at_1280_the_run_view_keeps_its_desktop_layout(tmp_path: Path) -> None:
         extra = chrome.run("document.querySelectorAll('.rr-sum, .tb-open').length === 2 && "
                            "[...document.querySelectorAll('.rr-sum, .tb-open')].every(n => !n.getClientRects().length)")
     assert extra is True and band["opener"] == 0 and band["overflowX"] == "visible", band
-    assert at["page"]["height"] > 900 and at["page"]["top"] == 1, at
-    assert len(at["columns"].split()) == 2 and at["side"] and at["strip"] and at["crumb"], at
+    assert at["page"] == {"width": 1280, "height": 900, "top": 0}, at
+    assert len(at["columns"].split()) == 2 and at["side"] and at["strip"] and at["crumb"] is None and at["hero"] is None, at
     assert at["pause"]["height"] == at["stop"]["height"] == 32 and at["send"]["height"] == 38, at
     assert at["pin"] is not None, at

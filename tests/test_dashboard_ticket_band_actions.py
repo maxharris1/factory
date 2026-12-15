@@ -68,7 +68,7 @@ def _run_band(
 
 
 def _band_html(markup: str) -> str:
-    return markup.split('<nav class="jd-crumb"', 1)[0]
+    return markup.split('<section class="tk-view"', 1)[0]
 
 
 def _next_panel(markup: str) -> tuple[bool, str]:
@@ -257,11 +257,10 @@ def _controls(markup: str) -> list[str]:
     return sorted(_text(label) for label in re.findall(r"<(?:button|summary)[^>]*>(.*?)</(?:button|summary)>", markup, re.S))
 
 
-def _hero_and_band_controls(markup: str) -> tuple[list[str], list[str]]:
-    hero = markup.split('<section class="jd-hero"', 1)[1].split('<div class="st-cols"', 1)[0]
+def _band_controls(markup: str) -> list[str]:
     _, panel = _next_panel(markup)
     band = panel.split('<div class="tb-controls">', 1)
-    return _controls(hero), _controls(band[1]) if len(band) > 1 else []
+    return _controls(band[1]) if len(band) > 1 else []
 
 
 def _with_factory_hold(snap: dict) -> dict:
@@ -274,7 +273,7 @@ def _with_factory_hold(snap: dict) -> dict:
 @pytest.mark.parametrize("signed_in", [True, False])
 @pytest.mark.parametrize(("ticket", "state", "stop"), [("4", "fixing", True), ("6", "stuck", False),
                                                        ("7", "awaiting-ok", False)])
-def test_next_section_offers_the_same_controls_as_the_hero(
+def test_next_section_offers_the_band_controls_without_a_hero(
     tmp_path: Path, ticket: str, state: str, stop: bool, signed_in: bool
 ) -> None:
     snap = _with_factory_hold(_held_snapshot(tmp_path))
@@ -284,11 +283,12 @@ def test_next_section_offers_the_same_controls_as_the_hero(
                     [["click", {"attr": {"data-band": "next"}}], ["settle", None]],
                     api={"/api/session": {"status": 200, "body": session},
                          "/api/label/state": {"status": 200, "body": {"on": False, "label": "factory:hold"}}})
-    hero, band = _hero_and_band_controls(out["html"]["storyview"])
+    markup = out["html"]["storyview"]
+    assert 'class="jd-hero"' not in markup
+    band = _band_controls(markup)
     if not signed_in:
-        assert band == [] and _any_control(_next_panel(out["html"]["storyview"])[1]) == []
+        assert band == [] and _any_control(_next_panel(markup)[1]) == []
         return
-    assert band == hero
     assert f"Comment on PR #{ticket}…" in band and "Hold" in " ".join(band)
     assert ("Stop this job" in band) == stop
 

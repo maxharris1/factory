@@ -18,7 +18,7 @@ from lib.dashboard_pages.common import duration, ticket_address, ticket_page_hre
 from lib.dashboard_pages.journey_canvas import TINT
 from lib.max_actions import ACTIONS
 from tests.test_dashboard import NOW
-from tests.test_dashboard_story import STORY_IDS, _says
+from tests.test_dashboard_story import STORY_IDS
 from tests.dashboard_test_support import (
     CHROME,
     FLOOR_PAGE,
@@ -165,8 +165,6 @@ def test_under_reduced_motion_a_scale_change_repaints_the_bars_it_hit_tests(tmp_
 def test_the_heartbeat_tone_is_the_lanes_heartbeat_rule() -> None:
     lanes = {"live": "ok", "warn": "warn", "bad": "bad", "none": ""}
     assert story.HEARTBEAT_TONE == {name: lanes[spec["hb"]] for name, spec in slots.TILE_STATE.items()}
-    assert ".jd-tile b.warn{color:var(--warn)}" in story.CSS
-    assert ".jd-tile b.bad{color:var(--bad)}" in story.CSS
 
 
 LIVE = {"running": ("maxharris1/cleffy#40", "h-review"), "queued": ("maxharris1/cleffy#12", "g-grok-c")}
@@ -316,10 +314,9 @@ def test_the_script_resolves_like_the_server(tmp_path: Path) -> None:
     assert 'data-ticket="MaxHarris1/Cleffy#40"' in exact and 'data-px-key="job-q-caps"' in _run_view(exact)
 
 
-STORY_SECTIONS = ["journey", "checks", "next", "context", "story"]
+STORY_SECTIONS = ["journey", "checks", "next", "context"]
 STORY_LOADING = ('<section class="panel"><h1><span>Loading ticket</span></h1><p class="empty">Loading ticket {}… '
                  'Pick a ticket on the <a href="tickets.html">Tickets page</a>.</p></section>')
-ELAPSED_TILE = '<div class="jd-tile"><b>{}</b><span>T+ on box</span></div>'
 OPENS = {"maxharris1/cleffy#12": STORY_SECTIONS, "maxharris1/cleffy#13": STORY_SECTIONS,
          "maxharris1/cleffy#40": STORY_SECTIONS, **{address: STORY_SECTIONS for address in RECORD.values()}}
 POLLED = POLLING.replace(
@@ -380,12 +377,12 @@ def test_a_record_opens_by_its_own_key_and_a_shared_address_by_the_first_key(tmp
     twin = idle + "~2"
     snapshot[RECORDS][twin] = {**copy.deepcopy(snapshot[RECORDS][RECORD["stopped"]]),
                                "repo": "maxharris1/tracy-harris-coaching", "ticket_id": "5"}
-    for address, key, where in ((twin, twin, "It stopped as stuck in intake."),
-                                (idle, idle, "No job runs. It waits in waiting-max."),
-                                ("MaxHarris1/Tracy-Harris-Coaching#5", idle, "No job runs. It waits in waiting-max.")):
+    for address, key, state in ((twin, twin, '<span class="tb-say">Stuck</span>'),
+                                (idle, idle, "Waiting on you: question"),
+                                ("MaxHarris1/Tracy-Harris-Coaching#5", idle, "Waiting on you: question")):
         view = _story_view(tmp_path, snapshot, address)
         assert f'data-ticket="{key}"' in view, address
-        assert _says(view)["Where it is."] == where, address
+        assert state in view, address
 
 
 @needs_node
@@ -418,12 +415,16 @@ def test_two_live_jobs_whose_shown_ids_collide_open_their_own_records(tmp_path: 
             add_job(connection, f"1234567800004000800000000000000{index}", state="running", repo=repo,
                     ticket_id="7", action=action, created_at=NOW - age)
     snapshot = collect_snapshot(db, log, now=NOW)
-    for repo, action, elapsed, other in ((repos[0], "build", "10m 03s", "review"), (repos[1], "review", "23s", "build")):
+    for repo, action, job_id, other in (
+        (repos[0], "build", "12345678", "review"),
+        (repos[1], "review", "12345678", "build"),
+    ):
         key = f"{repo}#7"
         view = _story_view(tmp_path, snapshot, key)
-        assert f'<span class="phase">{action.upper()}</span>' in view, key
-        assert f'<span class="phase">{other.upper()}</span>' not in view, key
-        assert ELAPSED_TILE.format(elapsed) in view, key
+        assert f'data-ticket="{key}"' in view, key
+        assert f'{action} claude live' in view, key
+        assert f'{other} claude live' not in view, key
+        assert f'data-px-key="job-{job_id}"' in _run_view(view), key
 
 
 @needs_node
@@ -501,12 +502,10 @@ ENDED_STILL = r"""
 (async () => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   await sleep(__WAIT__);
-  const shot = () => [...document.querySelectorAll('.jd-hero canvas.px, canvas.jd-journey')].map(c => c.toDataURL());
+  const shot = () => [...document.querySelectorAll('canvas.jd-journey')].map(c => c.toDataURL());
   const a = shot();
   await sleep(600);
-  const strip = document.querySelector('.jd-hero canvas.px');
-  return {frames: a, still: a.length === 2 && a.every((x, i) => x === shot()[i]),
-          strip: [strip.dataset.px, strip.dataset.tint]};
+  return {frames: a, still: a.length === 1 && a.every((x, i) => x === shot()[i])};
 })()"""
 
 
@@ -518,14 +517,12 @@ def test_ended_journeys_rest_and_reduced_motion_shows_the_rested_frame(tmp_path:
             chrome.send("Emulation.setEmulatedMedia", chrome.session,
                         features=[{"name": "prefers-reduced-motion", "value": "reduce" if reduced else "no-preference"}])
             for kind, wait in (("stopped", 50), ("shipped", 4800)):
-                _open_story(chrome, site, RECORD[kind])
+                _open_story(chrome, site, RECORD[kind], band="journey")
                 _wait(chrome, _journey_drawn("article.st-page"))
                 found[kind, reduced] = chrome.run(ENDED_STILL.replace("__WAIT__", str(wait)))
     for kind in ("stopped", "shipped"):
         assert found[kind, False]["still"] and found[kind, True]["still"], kind
         assert found[kind, False]["frames"] == found[kind, True]["frames"], kind
-    for reduced in (False, True):
-        assert found["stopped", reduced]["strip"] == ["static", "#f7768e"], reduced
 
 
 ADDRESS = {**{k: a for k, (a, _) in LIVE.items()}, **RECORD}
@@ -634,7 +631,8 @@ def test_under_reduced_motion_a_resize_refits_and_repaints_the_journey(tmp_path:
     for (kind, width, height), got in found.items():
         want = [_fit(got["box"]), 240] if width < 700 else [1000, 336]
         assert got["canvas"] == want, (kind, width, height, got)
-        assert got["home"] == ("sheet" if width <= 480 else "page"), ("only a phone keeps the sheet open", kind, width, got)
+        want_home = "sheet" if kind == "running" and width <= 480 else "page"
+        assert got["home"] == want_home, ("only a phone with a run keeps the sheet open", kind, width, got)
         assert got["drawn"] > 0, ("the refit canvas is painted", kind, width, height, got)
 
 
