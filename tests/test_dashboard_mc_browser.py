@@ -1355,8 +1355,12 @@ def test_ticket_page_is_band_and_view_only(tmp_path: Path) -> None:
           const head = document.getElementById('run-head');
           const badge = head.querySelector('.sd-badge');
           const art = document.querySelector('#storyview article.st-page');
-          const stopOutside = [...document.querySelectorAll('button')]
-            .filter(b => b.checkVisibility() && b.textContent.trim() === 'Stop this job' && !head.contains(b));
+          const stops = () => [...document.querySelectorAll('button')]
+            .filter(b => b.textContent.trim() === 'Stop this job' && !head.contains(b));
+          const stopClosed = stops().length;
+          document.querySelector('.tb-toggle[data-band=next]').click();
+          const stopOpen = stops().length;
+          document.querySelector('.tb-toggle[data-band=next]').click();
           return {
             scrollY: window.scrollY,
             kids: [...art.children].map(n => n.id || n.className),
@@ -1364,7 +1368,8 @@ def test_ticket_page_is_band_and_view_only(tmp_path: Path) -> None:
             stripTop: strip.getBoundingClientRect().top,
             headTop: head.getBoundingClientRect().top,
             badgeText: badge ? badge.textContent.trim() : null,
-            stopOutside: stopOutside.length,
+            stopClosed,
+            stopOpen,
             hasStoryWord: /\bStory\b/.test(document.body.innerText),
             hasCrumbText: document.body.innerText.includes('Tickets /'),
           };
@@ -1374,8 +1379,41 @@ def test_ticket_page_is_band_and_view_only(tmp_path: Path) -> None:
     assert seen["removed"] is False, seen
     assert seen["stripTop"] >= 0 and seen["headTop"] >= 0, seen
     assert seen["badgeText"] == "LIVE", seen
-    assert seen["stopOutside"] == 0, seen
+    assert seen["stopClosed"] == 0 and seen["stopOpen"] == 0, seen
     assert seen["hasStoryWord"] is False and seen["hasCrumbText"] is False, seen
+
+
+def test_expanded_band_panels_stay_within_viewport_and_scroll(tmp_path: Path) -> None:
+    from tests.test_dashboard_knowledge_view import GUIDANCE, _job
+    from tests.test_dashboard_run_phone import _run_view_page
+
+    facts = [{**GUIDANCE, "snippet": f"Guidance fact #{i}: bounded panel scrolling check."} for i in range(10)]
+    with _run_view_page(tmp_path, 1440, 900, ended=False,
+                        knowledge={"jobs": [_job("77aa88bb", "fix", facts=facts)], "more": 0}) as chrome:
+        seen = chrome.run(r"""(() => {
+          const measure = () => [innerHeight, document.documentElement.scrollHeight,
+                                 document.querySelector('#run-thread').clientHeight];
+          const before = measure();
+          document.querySelector('.tb-toggle[data-band=journey]').click();
+          const journey = measure();
+          document.querySelector('[data-sec=journey] .journey button[data-visit="0"]').click();
+          const visit0 = measure();
+          document.querySelector('.tb-toggle[data-band=context]').click();
+          document.querySelector('[data-sec=context] .st-ctx > summary').click();
+          const ctx = document.querySelector('[data-sec=context]');
+          const context = measure();
+          const scrollable = ctx.scrollHeight > ctx.clientHeight;
+          ctx.scrollTop = ctx.scrollHeight;
+          const last = ctx.querySelectorAll('.st-ctx-facts > li')[9].getBoundingClientRect();
+          const box = ctx.getBoundingClientRect();
+          return {before, journey, visit0, context, scrollable,
+                  lastVisible: last.top >= box.top - 1 && last.bottom <= box.bottom + 1};
+        })()""")
+    assert seen["before"][0] == seen["before"][1] == 900 and seen["before"][2] > 0, seen
+    assert seen["journey"][0] == seen["journey"][1] == 900 and seen["journey"][2] > 0, seen
+    assert seen["visit0"][0] == seen["visit0"][1] == 900 and seen["visit0"][2] > 0, seen
+    assert seen["context"][0] == seen["context"][1] == 900 and seen["context"][2] > 0, seen
+    assert seen["scrollable"] is True and seen["lastVisible"] is True, seen
 
 
 @pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])

@@ -300,3 +300,16 @@ def test_stop_from_the_next_section_asks_to_confirm_there(tmp_path: Path) -> Non
                     [["click", {"attr": {"data-band": "next"}}], ["click", {"button": "Stop this job"}]])
     is_open, panel = _next_panel(out["html"]["storyview"])
     assert is_open and "Stop this job?" in _text(panel) and [s for s in out["steps"] if "post" in s] == []
+
+
+@needs_node
+def test_next_section_omits_stop_when_run_header_steers_the_live_job(tmp_path: Path) -> None:
+    snap = _with_factory_hold(_held_snapshot(tmp_path))
+    session = {"signed_in": True, "login": "max", "csrf": "x", "steer": True}
+    out = _run_band(tmp_path, snap, _query("maxharris1/factory#4"),
+                    [["click", {"attr": {"data-band": "next"}}], ["settle", None]],
+                    api={"/api/session": {"status": 200, "body": session},
+                         "/api/label/state": {"status": 200, "body": {"on": False, "label": "factory:hold"}}})
+    band = _band_controls(out["html"]["storyview"])
+    assert "Stop this job" not in band
+    assert "Comment on PR #4…" in band and "Hold" in " ".join(band)

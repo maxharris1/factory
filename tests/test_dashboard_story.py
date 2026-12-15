@@ -727,9 +727,12 @@ def test_a_refused_hold_stays_put_and_says_nothing_changed(
 def test_a_dead_session_signs_out_and_drops_hold(
     tmp_path: Path, status: int, body: dict, sentence: str,
 ) -> None:
-    out = _hold_run(tmp_path, _eligible(tmp_path), [["click", {"cls": "st-hold"}], ["settle", None]],
+    out = _hold_run(tmp_path, _eligible(tmp_path),
+                    [["click", {"attr": {"data-band": "next"}}], ["click", {"cls": "st-hold"}], ["settle", None]],
                     {**_state_api(False), "/api/label": {"status": status, "body": body}})
     markup = out["html"]["storyview"]
+    assert sentence in markup
+    assert 'class="tb-act-out bad" role="status"' in markup
     assert "st-hold" not in markup
     assert "signed in as" not in markup
     assert [post["path"] for post in out["posts"]] == ["/api/label/state", "/api/label"]
@@ -1207,4 +1210,3 @@ def test_a_ticket_with_no_jobs_shows_no_runs_yet_in_the_view(tmp_path: Path) -> 
     assert view, markup
     assert _text(view.group(1)).strip() == "No runs yet"
     assert "No live transcript" not in view.group(1)
-

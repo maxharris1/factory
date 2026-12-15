@@ -301,3 +301,15 @@ def test_at_1280_the_run_view_keeps_its_desktop_layout(tmp_path: Path) -> None:
     assert len(at["columns"].split()) == 2 and at["side"] and at["strip"] and at["crumb"] is None and at["hero"] is None, at
     assert at["pause"]["height"] == at["stop"]["height"] == 32 and at["send"]["height"] == 38, at
     assert at["pin"] is not None, at
+
+
+@pytest.mark.parametrize(("width", "height"), [(600, 840), (550, 900), (640, 800), (699, 900)])
+def test_mid_widths_keep_the_thread_readable_above_the_rail(tmp_path: Path, width: int, height: int) -> None:
+    with _run_view_page(tmp_path, width, height, ended=False) as chrome:
+        at = chrome.run(MEASURE)
+    assert at["page"]["width"] <= width, at
+    assert at["thread"]["height"] >= 240, at
+    assert at["head"]["bottom"] <= at["thread"]["top"], at
+    assert at["thread"]["bottom"] <= at["composer"]["top"], at
+    assert at["side"] is not None and at["side"]["height"] > 0, at
+    assert at["composer"]["bottom"] <= at["side"]["top"], at
