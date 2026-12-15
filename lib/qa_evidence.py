@@ -25,7 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, BinaryIO, Literal, get_args
 
-from lib.dashboard_pages.qa_evidence import NO_EVIDENCE, PRUNED, run_page, status_page
+from lib.dashboard_pages.qa_evidence import NO_EVIDENCE, PENDING, PRUNED, RunContext, run_page, status_page
+from lib.dashboard_pages.qa_evidence import missing_page as missing_page
 from lib.dispatch.errors_text import scrub_detail
 from lib.qa_audit import canonical_path
 from lib.qa_storage import (
@@ -727,16 +728,21 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     try:
         with closing(open_readonly(db_path)) as connection:
             row = connection.execute(
-                "SELECT evidence_dir, bucket_deleted_at FROM qa_runs WHERE run_id = ?", (run_id,)
+                "SELECT evidence_dir, bucket_deleted_at, repo, ticket_id, round, state, result"
+                " FROM qa_runs WHERE run_id = ?",
+                (run_id,),
             ).fetchone()
     except (DashboardError, sqlite3.Error):
         return QaUnavailable("database")
     if row is None:
         return QaMissing("run")
-    evidence_dir, bucket_deleted_at = row
+    evidence_dir, bucket_deleted_at, *fields = row
+    context = RunContext(*fields)
     status = evidence_status(evidence_dir, bucket_deleted_at)
-    if status != "present":
-        return QaPage(status_page(run_id, PRUNED if status == "pruned" else NO_EVIDENCE))
+    if status == "pruned":
+        return QaPage(status_page(run_id, PRUNED, context))
+    if status == "none":
+        return QaPage(status_page(run_id, PENDING if context.state in ("queued", "running") else NO_EVIDENCE, context))
     try:
         root_fd = open_evidence_root(evidence_root)
     except OSError:
@@ -746,7 +752,7 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     if run_fd is not None:
         stack.callback(os.close, run_fd)
     if not lane_parts:
-        return QaPage(run_page(run_fd, run_id))
+        return QaPage(run_page(run_fd, run_id, context))
     if run_fd is None:
         return QaMissing("file")
     try:

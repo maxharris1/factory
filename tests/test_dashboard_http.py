@@ -7957,7 +7957,10 @@ def test_direct_qa_evidence_page_and_lane_files(direct_qa: SimpleNamespace, qa_c
 
         served = {"img": ("image/png", PNG), "video": ("video/webm", WEBM)}
         assert {tag for tag, _ in page.links} >= set(served)
+        assert ("a", f"/ticket.html#t=acme%2Fshop%2312&qa={QA_RUN}") in page.links
         for tag, link in page.links:
+            if link.startswith("/ticket.html#"):
+                continue
             path = urlsplit(urljoin(QA_PAGE, link)).path
             status, headers, body = fetch(path)
             assert status == 200, path
@@ -8143,7 +8146,9 @@ def test_direct_qa_evidence_run_status(direct_qa: SimpleNamespace, qa_calls: dic
         for path in (QA_PAGE, QA_SHOT, QA_LOG):
             status, headers, body = _qa_get(port, path)
             if case == "unknown":
-                assert (status, body) == (404, b"not found\n"), path
+                assert (status, headers["content-type"]) == (404, "text/html; charset=utf-8"), path
+                page = Page(body.decode())
+                assert "it may predate the current database" in page.text and page.links == [], path
             else:
                 assert (status, headers["content-type"]) == (200, "text/html; charset=utf-8"), path
                 assert _has_qa_headers(headers) and "content-disposition" not in headers, path

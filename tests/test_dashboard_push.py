@@ -939,6 +939,9 @@ def test_full_push_copies_each_settled_run_once_and_tracks_box_recycling(db, roo
     }
     assert {path: data for path, data in on_pc.items() if path != "run-1/index.html"} == lane
     assert b"QA run run-1" in on_pc["run-1/index.html"]
+    pushed = on_pc["run-1/index.html"].decode()
+    assert "QA run r1 \u00b7 REPORTED on acme/shop#12" in pushed
+    assert 'href="/ticket.html#t=acme%2Fshop%2312&amp;qa=run-1"' in pushed
     assert lines == []
     (script,) = _steps(pc)
     assert ".run-1.push-tmp" in script and script.count("mv -- .run-1.push-tmp run-1") == 1

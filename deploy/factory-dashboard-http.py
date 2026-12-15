@@ -4879,6 +4879,11 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                             self.wfile.write(data)
                     case qa_evidence.QaFile(handle=handle, size=size):
                         self._stream(handle, size, route.content_type, route.headers, body=body)
+                    case qa_evidence.QaMissing(what="run"):
+                        page = qa_evidence.missing_page(route.run_id).encode()
+                        self._send_head(404, "text/html; charset=utf-8", len(page), QA_HEADERS)
+                        if body:
+                            self.wfile.write(page)
                     case qa_evidence.QaMissing():
                         self._send(404, b"not found\n", "text/plain; charset=utf-8", body=body)
                     case qa_evidence.QaUnavailable():

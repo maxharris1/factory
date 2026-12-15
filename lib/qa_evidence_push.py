@@ -32,7 +32,7 @@ from typing import NamedTuple
 from lib import epoch
 from lib.redact import redact
 from lib.dashboard_config import valid_remote_dir
-from lib.dashboard_pages.qa_evidence import run_page
+from lib.dashboard_pages.qa_evidence import RunContext, run_page
 from lib.dashboard_push import SEND_TIMEOUT_SECONDS, TEMP_SUFFIX, PushError, SshTransport
 from lib.qa_evidence import CLOSED_STATES, EvidenceRefused, RunFile, _open_root, _resolve, walk_run, write_run_tar
 from lib.qa_storage import check_id
@@ -57,6 +57,7 @@ class SettledRun(NamedTuple):
     ticket_closed: bool
     started_at: float
     rowid: int
+    context: RunContext
 
 
 @dataclass(frozen=True)
@@ -102,14 +103,18 @@ def settled_runs(connection: sqlite3.Connection) -> list[SettledRun]:
     closed = ", ".join(f"'{state}'" for state in CLOSED_STATES)
     epoch.register(connection)
     return [
-        SettledRun(run_id, repo, evidence_dir, bool(is_closed), epoch.read(started_at), rowid)
-        for run_id, repo, evidence_dir, is_closed, started_at, rowid in connection.execute(
+        SettledRun(
+            run_id, repo, evidence_dir, bool(is_closed), epoch.read(started_at), rowid,
+            RunContext(repo, ticket_id, round_no, state, result),
+        )
+        for run_id, repo, evidence_dir, is_closed, started_at, rowid, ticket_id, round_no, state, result
+        in connection.execute(
             f"""
             SELECT r.run_id, r.repo, r.evidence_dir, EXISTS (
                 SELECT 1 FROM ticket_state s
                 WHERE lower(s.repo) = r.repo AND s.ticket_id = r.ticket_id
                     AND s.workflow_state IN ({closed})
-            ), r.started_at, r.rowid
+            ), r.started_at, r.rowid, r.ticket_id, r.round, r.state, r.result
             FROM qa_runs r
             WHERE r.evidence_dir IS NOT NULL AND r.state NOT IN ('queued', 'running')
             ORDER BY {epoch.sql('r.started_at')} DESC, r.rowid DESC
@@ -270,7 +275,8 @@ def _push_locked(
     state.sent = {run_id: mark for run_id, mark in state.sent.items() if run_id in pc}
     opened: dict[str, tuple[str, int | None]] = {}
     try:
-        runs = [_box_run(row, opened, roots, log) for row in settled_runs(connection)]
+        settled = settled_runs(connection)
+        runs = [_box_run(row, opened, roots, log) for row in settled]
         planned = plan(all_ids=all_ids, runs=runs, pc=pc, sent=state.sent, budget_bytes=budget_bytes)
         if planned.remove:
             transport.remote(remove_script(transport.remote_dir, planned.remove))
@@ -280,6 +286,7 @@ def _push_locked(
         if planned.over_budget:
             log("dashboard push: qa evidence stays over qa_budget_gib; nothing more can be removed for budget")
         local = {run.run_id: run.local for run in runs}
+        contexts = {row.run_id: row.context for row in settled}
         for run_id in planned.sends:
             if clock() - started >= deadline:
                 log("dashboard push: qa evidence deadline reached; the rest goes next push")
@@ -287,7 +294,7 @@ def _push_locked(
             ready = local[run_id]
             try:
                 script = upload_script(transport.remote_dir, run_id)
-                page = run_page(Path(ready.real_root, *ready.parts), run_id).encode()
+                page = run_page(Path(ready.real_root, *ready.parts), run_id, contexts[run_id]).encode()
                 with tempfile.TemporaryFile() as spool:
                     write_run_tar(spool, ready.root_fd, ready.parts, ready.files, page)
                     size = spool.tell()
