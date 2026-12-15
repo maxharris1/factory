@@ -18,12 +18,21 @@ digest after the restore equals its digest before the change:
     {"lane", "run_id", "ticket", "before_title", "probe_title", "after_title",
      "digest_matched": true, "evidence": <lib.qa_fixture_db.evidence record>}
 
+When a step after the pre-write checks fails, `roundtrip` writes
+DIR/diagnostic.json instead, at most 4096 bytes and holding counts only:
+
+    {"lane", "run_id", "ticket", "step", "probe_written", "error",
+     "evidence": <lib.qa_fixture_db.evidence record> | null}
+
+`probe_written` says whether the lane needs `reset`. A record over the cap keeps
+only the changed tables and adds "unchanged_tables", then drops `evidence`.
+
 `reset` restores the baseline and checks ticket #4's title the same way.
 
 Exit 0 when verified. Exit 2 when declined before any write: a production path,
 `..`, a path in another lane root, a root that is not a fresh directory, a stale
-claim or no baseline. Exit 1 when a readback does not match, or when a refusal
-arrives after the probe write.
+claim, no baseline or a DIR that already holds a record. Exit 1 when a step
+after those checks fails.
 """
 
 from __future__ import annotations
@@ -35,7 +44,9 @@ import os
 import stat
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from typing import Any
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,10 +60,27 @@ from lib.qa_storage import check_id  # noqa: E402
 DB_NAME = "orch.db"
 TICKET = "4"
 OUTPUT_NAME = "roundtrip.json"
+DIAGNOSTIC_NAME = "diagnostic.json"
+DIAGNOSTIC_CAP = 4096
+ERROR_CAP = 300
 
 
 class Mismatch(Exception):
     pass
+
+
+class StepFailed(Exception):
+    def __init__(self, step: str, cause: Exception) -> None:
+        self.step, self.error = step, f"{type(cause).__name__}: {str(cause)[:ERROR_CAP]}"
+        super().__init__(f"{step}: {self.error}")
+
+
+@contextmanager
+def _step(name: str) -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        raise StepFailed(name, exc) from exc
 
 
 def seed(root: Path, lane: str, run_id: str, env: Mapping[str, str]) -> LaneHandle:
@@ -76,21 +104,32 @@ def roundtrip(handle: LaneHandle, out: Path, env: Mapping[str, str]) -> dict[str
     if not qa_fixture_db._baseline(handle)[1]:
         raise FixtureRefused(f"no baseline: lane {handle.lane} run {handle.run_id} has no snapshot")
     _outside_lanes(out)
-    _expect("before", _title(handle, lane.REPO), seeded)
-    before = qa_fixture_db.aggregate(handle, env=env)
-    with qa_fixture_db.open_readwrite(handle, env=env) as conn, conn:
-        cursor = conn.execute(
-            "UPDATE feeder_items SET title = ? WHERE repo = ? AND issue = ?", (probe, lane.REPO.lower(), TICKET)
-        )
+    for name in (OUTPUT_NAME, DIAGNOSTIC_NAME):
+        if os.path.lexists(out / name):
+            raise FixtureRefused(f"no isolation: {out} already holds {name} from an earlier run")
+    before, probe_written = None, False
     try:
-        if cursor.rowcount != 1:
-            raise Mismatch(f"probe: changed {cursor.rowcount} rows for ticket #{TICKET}, not 1")
-        _expect("probe", _title(handle, lane.REPO), probe)
-        qa_fixture_db.restore(handle, env=env)
-        _expect("after", _title(handle, lane.REPO), seeded)
-        after = qa_fixture_db.aggregate(handle, env=env)
-        if after != before:
-            raise Mismatch(f"digest: tables {sorted(qa_fixture_db.compare(before, after))} differ after the restore")
+        with _step("read-before"):
+            _expect("seeded", _title(handle, lane.REPO), seeded)
+            before = qa_fixture_db.aggregate(handle, env=env)
+        with _step("mutate"):
+            with qa_fixture_db.open_readwrite(handle, env=env) as conn, conn:
+                cursor = conn.execute(
+                    "UPDATE feeder_items SET title = ? WHERE repo = ? AND issue = ?", (probe, lane.REPO.lower(), TICKET)
+                )
+            probe_written = cursor.rowcount > 0
+            if cursor.rowcount != 1:
+                raise Mismatch(f"changed {cursor.rowcount} rows for ticket #{TICKET}, not 1")
+        with _step("read-probe"):
+            _expect("probe", _title(handle, lane.REPO), probe)
+        with _step("restore"):
+            qa_fixture_db.restore(handle, env=env)
+        with _step("read-after"):
+            _expect("seeded", _title(handle, lane.REPO), seeded)
+        with _step("digest"):
+            after = qa_fixture_db.aggregate(handle, env=env)
+            if after != before:
+                raise Mismatch(f"tables {sorted(qa_fixture_db.compare(before, after))} differ after the restore")
         record = {
             "lane": handle.lane,
             "run_id": handle.run_id,
@@ -101,16 +140,66 @@ def roundtrip(handle: LaneHandle, out: Path, env: Mapping[str, str]) -> dict[str
             "digest_matched": True,
             "evidence": qa_fixture_db.evidence(handle, before, after),
         }
-        _write_outside_lanes(out, json.dumps(record, indent=2, sort_keys=True) + "\n")
-    except FixtureRefused as exc:
-        raise Mismatch(f"refused after the probe write: {exc}") from None
+        with _step("write"):
+            _write_outside_lanes(out, OUTPUT_NAME, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    except StepFailed as failure:
+        _diagnose(handle, out, failure, before, probe_written, f"{lane.REPO}#{TICKET}", env)
+        raise
     return record
 
 
 def reset(handle: LaneHandle, env: Mapping[str, str]) -> None:
     lane = _lane()
     qa_fixture_db.restore(handle, env=env)
-    _expect("after", _title(handle, lane.REPO), lane.TITLES[TICKET])
+    with _step("read-after"):
+        _expect("seeded", _title(handle, lane.REPO), lane.TITLES[TICKET])
+
+
+def _diagnose(
+    handle: LaneHandle,
+    out: Path,
+    failure: StepFailed,
+    before: Mapping[str, qa_fixture_db.TableStat] | None,
+    probe_written: bool,
+    ticket: str,
+    env: Mapping[str, str],
+) -> None:
+    evidence = None
+    if before is not None:
+        with suppress(Exception):
+            evidence = qa_fixture_db.evidence(handle, before, qa_fixture_db.aggregate(handle, env=env))
+    text = _capped({
+        "lane": handle.lane,
+        "run_id": handle.run_id,
+        "ticket": ticket,
+        "step": failure.step,
+        "probe_written": probe_written,
+        "error": failure.error,
+        "evidence": evidence,
+    })
+    if text is None:
+        print(f"diagnostic not written: over {DIAGNOSTIC_CAP} bytes", file=sys.stderr)
+        return
+    try:
+        _write_outside_lanes(out, DIAGNOSTIC_NAME, text)
+    except (FixtureRefused, OSError) as exc:
+        print(f"diagnostic not written: {exc}", file=sys.stderr)
+
+
+def _capped(record: dict[str, Any]) -> str | None:
+    text = _compact(record)
+    if len(text) > DIAGNOSTIC_CAP and record["evidence"]:
+        tables = record["evidence"]["tables"]
+        changed = {name: entry for name, entry in tables.items() if entry["changed"]}
+        evidence = {**record["evidence"], "tables": changed}
+        text = _compact({**record, "evidence": evidence, "unchanged_tables": len(tables) - len(changed)})
+    if len(text) > DIAGNOSTIC_CAP:
+        text = _compact({**record, "evidence": None})
+    return text if len(text) <= DIAGNOSTIC_CAP else None
+
+
+def _compact(record: Mapping[str, object]) -> str:
+    return json.dumps(record, sort_keys=True, separators=(",", ":"))
 
 
 def _fresh(root: Path) -> None:
@@ -142,9 +231,9 @@ def _title(handle: LaneHandle, repo: str) -> str | None:
     return titles[0] if len(titles) == 1 else None
 
 
-def _expect(step: str, actual: str | None, expected: str) -> None:
+def _expect(role: str, actual: str | None, expected: str) -> None:
     if actual != expected:
-        raise Mismatch(f"{step}: ticket #{TICKET} reads {actual!r}, expected {expected!r}")
+        raise Mismatch(f"ticket #{TICKET} does not read the {role} title")
 
 
 def _target(raw: str, env: Mapping[str, str]) -> Path:
@@ -162,18 +251,18 @@ def _outside_lanes(directory: Path) -> None:
             raise FixtureRefused(f"no isolation: {directory} is inside lane root {parent}")
 
 
-def _write_outside_lanes(directory: Path, text: str) -> None:
+def _write_outside_lanes(directory: Path, name: str, text: str) -> None:
     _outside_lanes(directory)
     directory.mkdir(parents=True, exist_ok=True)
     dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fd = os.open(OUTPUT_NAME, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
     finally:
         os.close(dir_fd)
     with open(fd, "w", encoding="utf-8") as handle:
         info = os.fstat(handle.fileno())
         if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
-            raise FixtureRefused(f"no isolation: {directory / OUTPUT_NAME} is not a singly linked regular file")
+            raise FixtureRefused(f"no isolation: {directory / name} is not a singly linked regular file")
         handle.truncate()
         handle.write(text)
 
@@ -208,8 +297,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     except FixtureRefused as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
-    except Mismatch as exc:
-        print(f"mismatch: {exc}", file=sys.stderr)
+    except StepFailed as exc:
+        print(f"failed at {exc}", file=sys.stderr)
         return 1
 
 
