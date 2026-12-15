@@ -12,15 +12,17 @@ import hashlib
 import ipaddress
 import json
 import re
+import sqlite3
 import unicodedata
 import urllib.parse
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Literal, get_args
 
-from lib.commands.knowledge import assess_policy_protection
+from lib.commands.knowledge import _open_rw, assess_policy_protection
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
@@ -33,7 +35,17 @@ from lib.knowledge_claims import (
     KnowledgeClaim,
     KnowledgeClaimError,
 )
-from lib.knowledge_store import KnowledgeStore, claim_fingerprint
+from lib.knowledge_store import (
+    _SELECT_CLAIM_COLUMNS,
+    LATEST_VERSION,
+    KnowledgeMigrationError,
+    KnowledgeStore,
+    _claim_columns,
+    _immediate_transaction,
+    _tuple_to_claim,
+    claim_fingerprint,
+    schema_version,
+)
 from lib.project_identity import ProjectId, ProjectIdentityError, ProjectRecord, RepoKey, project_id
 from lib.project_manifest import MANIFEST_VERSION, ProjectManifest, TrustedSettings, recheck_manifest
 from lib.redact import DECODE_ROUNDS, redact
@@ -117,6 +129,14 @@ class PreferenceNotGeneralizableError(EligibilityError):
 
 class SanitizationError(GeneralizationError):
     """The lesson holds secrets, encoded content, or origin data that survived scrubbing."""
+
+
+class RevokedLessonError(EligibilityError):
+    """A revoked general lesson cannot be republished by an approval given before its revocation."""
+
+
+class RevocationConflictError(GeneralizationError):
+    """The stored row is not an active lesson this module published, or changed while being revoked."""
 
 
 class ProposalStatus(str, Enum):
@@ -718,14 +738,39 @@ def _lesson_claim(proposal: GeneralizationProposal, approval: GeneralizationAppr
     )
 
 
+def _published_lesson_row(claim: KnowledgeClaim) -> bool:
+    return (
+        claim.scope.kind == "global"
+        and claim.source.actor == PUBLISHER_ACTOR
+        and claim.claim_id.startswith(LESSON_ID_PREFIX)
+        and _ID_SUFFIX.fullmatch(claim.claim_id.removeprefix(LESSON_ID_PREFIX)) is not None
+    )
+
+
 def _check_unpublished(
-    store: KnowledgeStore, lesson: KnowledgeClaim, audit: KnowledgeClaim, eval_at: datetime
+    store: KnowledgeStore,
+    lesson: KnowledgeClaim,
+    audit: KnowledgeClaim,
+    approval: GeneralizationApproval,
+    eval_at: datetime,
 ) -> None:
     """A global lesson resolves in every scope, so any other unrevoked, unexpired claim on its key, in any
-    scope or lifecycle state, would withhold it or be withheld by it; only revoked or expired rows step aside."""
+    scope or lifecycle state, would withhold it or be withheld by it; only revoked or expired rows step aside.
+
+    A revoked published lesson on the key steps aside only for an approval given after its revocation time,
+    which revocation stores as expires_at; an undated revocation blocks every approval."""
     wanted = {claim.claim_id: claim_fingerprint(claim) for claim in (lesson, audit)}
     keys = {lesson.claim_key, audit.claim_key}
     for stored in store.all_claims():
+        if stored.claim_id == lesson.claim_id and stored.state is ClaimState.REVOKED:
+            raise RevokedLessonError(f"{stored.claim_id} was revoked")
+        if (
+            stored.claim_key == lesson.claim_key
+            and stored.state is ClaimState.REVOKED
+            and _published_lesson_row(stored)
+            and (stored.expires_at is None or approval.approved_at <= stored.expires_at)
+        ):
+            raise RevokedLessonError(f"approval predates the revocation of {stored.claim_id}")
         if stored.claim_id in wanted:
             if claim_fingerprint(stored) != wanted[stored.claim_id]:
                 raise EligibilityError(f"{stored.claim_id} already holds a different, revoked or edited claim")
@@ -768,7 +813,7 @@ def publish_general_lesson(
 
     lesson = _lesson_claim(proposal, approval)
     audit = _audit_claim(draft, approval, lesson.claim_id)
-    _check_unpublished(store, lesson, audit, eval_at)
+    _check_unpublished(store, lesson, audit, approval, eval_at)
     store.record(audit)
     store.record(lesson)
     return PublishedLesson(lesson=lesson, audit_claim=audit, human_review_flags=proposal.protected_reasons)
@@ -916,3 +961,93 @@ def lookup_origin_link(
     if audit is None:
         return None
     return _parse_audit_record(audit, lesson_claim_id, suffix, result.project_id)
+
+
+@dataclass(frozen=True)
+class RevocationRequest:
+    """A trusted reviewer's request to withdraw one published general lesson from every future retrieval."""
+
+    lesson_claim_id: str
+    proposal_digest: str
+    reviewer: str
+    requested_at: datetime
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.proposal_digest, str) or _DIGEST.fullmatch(self.proposal_digest) is None:
+            raise EligibilityError("revocation names an invalid proposal_digest")
+        if self.lesson_claim_id != f"{LESSON_ID_PREFIX}{self.proposal_digest[:32]}":
+            raise EligibilityError("revocation lesson_claim_id does not match its digest")
+        if not isinstance(self.reviewer, str) or not self.reviewer.strip():
+            raise EligibilityError("revocation requires a reviewer")
+        if not isinstance(self.requested_at, datetime) or self.requested_at.utcoffset() is None:
+            raise EligibilityError("requested_at must be a timezone-aware datetime")
+        object.__setattr__(self, "requested_at", _utc_now(self.requested_at))
+
+
+@dataclass(frozen=True)
+class RevocationResult:
+    lesson_claim_id: ClaimId
+    previous_fingerprint: str
+    revoked_fingerprint: str
+    revoked_at: datetime
+
+
+def _check_revocable(claim: KnowledgeClaim | None, request: RevocationRequest) -> KnowledgeClaim:
+    if (
+        claim is None
+        or not _published_lesson_row(claim)
+        or not claim.claim_key.startswith(GENERAL_KEY_PREFIX)
+        or claim.source.ref != f"{PROPOSAL_ID_PREFIX}{request.proposal_digest[:32]}"
+        or claim.revision.content_hash != f"sha256:{request.proposal_digest}"
+        or claim.expires_at is not None
+        or claim.state is not ClaimState.ACTIVE
+    ):
+        raise RevocationConflictError(f"{request.lesson_claim_id} is not an active published general lesson")
+    if request.requested_at <= claim.source.recorded_at:
+        raise EligibilityError("revocation must come after the approval it revokes")
+    return claim
+
+
+def revoke_general_lesson(
+    request: RevocationRequest,
+    *,
+    trusted: TrustedSettings,
+    store: KnowledgeStore,
+    now: datetime | None = None,
+) -> RevocationResult:
+    """Revoke one published lesson by compare-and-swap under the store's write lock; the origin audit claim stays."""
+    if not isinstance(request, RevocationRequest):
+        raise EligibilityError(f"expected RevocationRequest, got {type(request).__name__}")
+    if not isinstance(store, KnowledgeStore):
+        raise EligibilityError("revoking requires a KnowledgeStore")
+    eval_at = _utc_now(now)
+    if not isinstance(trusted, TrustedSettings) or not _trusted_reviewer(trusted, request.reviewer):
+        raise EligibilityError("revocation reviewer is not trusted")
+    if request.requested_at > eval_at:
+        raise EligibilityError("revocation cannot be dated in the future")
+    try:
+        with closing(_open_rw(store)) as conn, _immediate_transaction(conn):
+            if schema_version(conn) != LATEST_VERSION:
+                raise KnowledgeMigrationError("knowledge store schema does not match")
+            row = conn.execute(
+                f"SELECT {_SELECT_CLAIM_COLUMNS} FROM knowledge_claims WHERE claim_id = ?",
+                (request.lesson_claim_id,),
+            ).fetchone()
+            claim = _check_revocable(_tuple_to_claim(row) if row is not None else None, request)
+            previous = claim_fingerprint(claim)
+            columns = _claim_columns(replace(claim, state=ClaimState.REVOKED, expires_at=request.requested_at))
+            cursor = conn.execute(
+                "UPDATE knowledge_claims SET state = ?, expires_at = ?, fingerprint = ? "
+                "WHERE claim_id = ? AND fingerprint = ? AND state = 'active'",
+                (columns["state"], columns["expires_at"], columns["fingerprint"], claim.claim_id, previous),
+            )
+            if cursor.rowcount != 1:
+                raise RevocationConflictError(f"{claim.claim_id} changed during revocation")
+    except sqlite3.IntegrityError as exc:
+        raise RevocationConflictError(f"{request.lesson_claim_id} could not be revoked") from exc
+    return RevocationResult(
+        lesson_claim_id=claim.claim_id,
+        previous_fingerprint=previous,
+        revoked_fingerprint=columns["fingerprint"],
+        revoked_at=request.requested_at,
+    )
