@@ -288,10 +288,11 @@ project init --record PATH --manifest PATH --state DIR
              [--orch PATH] [--features-dir DIR] [--json]
   Validate a new project's discovery record and manifest against orch.yml
   and feature maps. Registered repositories require adoption. On success,
-  write only DIR/progress.json, carrying forward recorded plan, approval,
-  apply and activation entries that still match the manifest, discovery and
-  plan digest, and print a summary or the stored JSON. Stderr names each
-  reused and dropped entry. A concurrent change to DIR/progress.json exits 2.
+  write only DIR/progress.json, carrying forward a recorded plan whose
+  request still plans to the same digest and approval, apply and activation
+  entries that still match the manifest and plan digest, and print a summary
+  or the stored JSON. Stderr names each reused and dropped entry. A
+  concurrent change to DIR/progress.json, including its creation, exits 2.
   Exits 0 on success, 1 on findings, and 2 on usage, configuration or I/O errors.
 
 project adopt --checkout DIR --state DIR [--manifest PATH] [--record PATH]
@@ -300,7 +301,7 @@ project adopt --checkout DIR --state DIR [--manifest PATH] [--record PATH]
   optional manifest (defaulting to import_registration) and discovery record,
   resolving journeys from --features-dir or the checkout's verify skill at
   trusted_ref. On success, write only DIR/progress.json, carrying forward
-  matching recorded entries as init does (a moved checkout head drops the
+  matching recorded entries as init does (a moved base branch drops the
   plan), and print the discovery report (or JSON with --json). Exits 0 on
   success, 1 on findings, and 2 on usage, configuration, git or I/O errors.
 

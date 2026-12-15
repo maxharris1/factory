@@ -8,7 +8,7 @@ import re
 import sys
 import tempfile
 import types
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
 from datetime import date
@@ -76,7 +76,7 @@ _MANIFEST_SHA = ("manifest", "sha256")
 _PLAN_DIGEST = ("plan", "digest")
 _Stage = tuple[str, tuple[_Link, ...]]
 _STAGES: tuple[_Stage, ...] = (
-    ("plan", (_Link(("manifest_sha256",), _MANIFEST_SHA), _Link(("plan", "revision"), ("discovery", "revision")))),
+    ("plan", (_Link(("manifest_sha256",), _MANIFEST_SHA),)),
     ("approval", (_Link(("digest",), _PLAN_DIGEST),)),
     ("apply", (_Link(("digest",), _PLAN_DIGEST),)),
     ("activation", (_Link(("plan_digest",), _PLAN_DIGEST), _Link(("manifest_sha256",), _MANIFEST_SHA))),
@@ -412,11 +412,18 @@ def _locked(directory: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _save_progress(path: Path, text: str, *, expected: str | None = None) -> bool:
-    """Replace progress.json; with `expected`, only while it still holds that text."""
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _save_progress(path: Path, text: str, *, expected: str | None) -> bool:
+    """Replace progress.json only while it still holds `expected`, or is still absent when that is None."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with _locked(path.parent):
-        if expected is not None and path.read_text(encoding="utf-8") != expected:
+        if _read_text(path) != expected:
             return False
         _write_atomic(path, text)
     return True
@@ -448,20 +455,40 @@ def _report_stages(reused: list[str], dropped: list[str]) -> None:
         print(f"Dropped stale {', '.join(dropped)} (re-run orch project {redo})", file=sys.stderr)
 
 
-def _save_carried(path: Path, progress: dict[str, Any], command: str, doing: str) -> dict[str, Any]:
+def _replans_to(
+    recorded: object,
+    manifest: ProjectManifest,
+    trusted: TrustedSettings,
+    checkout: Path | None,
+) -> bool:
     try:
-        raw: str | None = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raw = None
+        plan, request = _recorded_plan({"plan": recorded})
+        return preview(manifest, trusted, request, repo=plan.repo, checkout=checkout).digest == plan.digest
+    except (ValueError, GitCheckoutError):
+        return False
+
+
+def _save_carried(
+    path: Path,
+    progress: dict[str, Any],
+    command: str,
+    doing: str,
+    replans: Callable[[object], bool],
+) -> dict[str, Any]:
+    raw = _read_text(path)
     try:
         prior = _parse_progress(path, raw) if raw is not None else {}
     except ValueError:
         prior = {}
     stages = {name: prior[name] for name, _ in _STAGES if name in prior}
+    stale = []
+    if "plan" in stages and not replans(stages["plan"]):
+        del stages["plan"]
+        stale.append("plan")
     kept, dropped = _reconcile({**progress, **stages})
     if not _save_progress(path, json.dumps(kept, indent=2, sort_keys=True) + "\n", expected=raw):
         raise ValueError(f"{path} changed while {doing}; run orch project {command} again")
-    _report_stages([name for name, _ in _STAGES if name in kept], dropped)
+    _report_stages([name for name, _ in _STAGES if name in kept], [*stale, *dropped])
     return kept
 
 
@@ -521,7 +548,9 @@ def _init(args: argparse.Namespace) -> int:
             "record_sha256": sha256(record).hexdigest(),
         },
     }
-    progress = _save_carried(path, progress, "init", "initializing")
+    progress = _save_carried(
+        path, progress, "init", "initializing", lambda plan: _replans_to(plan, manifest, trusted, None),
+    )
     if args.json:
         print(json.dumps(progress, indent=2, sort_keys=True))
     else:
@@ -585,7 +614,9 @@ def _adopt(args: argparse.Namespace) -> int:
             "revision": report.revision,
         },
     }
-    progress = _save_carried(path, progress, "adopt", "adopting")
+    progress = _save_carried(
+        path, progress, "adopt", "adopting", lambda plan: _replans_to(plan, manifest, trusted, checkout),
+    )
     if args.json:
         print(json.dumps({"progress": progress, "report": asdict(report)}, indent=2, sort_keys=True))
     else:

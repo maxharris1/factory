@@ -1221,8 +1221,72 @@ def test_repeated_init_and_plan_reuse_recorded_progress(project, capsys, monkeyp
     assert PROGRESS.read_text() == "concurrent"
 
     usage = " ".join(cli.USAGE.split())
-    assert "carrying forward recorded plan, approval, apply and activation entries" in usage
+    assert "carrying forward a recorded plan whose request still plans to the same digest" in usage
     assert "keeps approval, apply and activation entries when the digest is unchanged" in usage
+
+
+def test_adopt_reuses_plan_while_its_base_branch_holds(project, capsys):
+    checkout = project / "shop-web"
+    _checkout(checkout)
+    _git(checkout, "branch", "release")
+    (checkout / "src/orders.py").write_text("ORDERS = [1]\n")
+    _git(checkout, "commit", "-qam", "advance main past release")
+    Path("orch.yml").write_text("linear: {api_key_env: LINEAR_API_KEY}\n" + ORCH.replace(
+        "intake: {label: factory:ready}",
+        "linear_project_ids: [lin-1]\n    intake: {linear_state: Ready, base_branches: {lin-1: release}}",
+    ))
+    adopt = [
+        "project", "adopt", "--checkout", str(checkout), "--orch", "orch.yml", "--state", "state",
+        "--as-of", "2026-12-14",
+    ]
+    plan = ["project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python", "--visibility", "private"]
+    assert cli.main(adopt) == 0
+    assert cli.main(plan) == 0
+    progress = json.loads(PROGRESS.read_text())
+    digest = progress["plan"]["digest"]
+    assert progress["plan"]["plan"]["revision"] != progress["discovery"]["revision"]
+    PROGRESS.write_text(json.dumps({**progress, "approval": {"approver": "alice", "digest": digest}}))
+    capsys.readouterr()
+
+    assert cli.main(adopt) == 0
+    assert capsys.readouterr().err == "Reusing recorded plan, approval\n"
+    assert json.loads(PROGRESS.read_text())["plan"]["digest"] == digest
+
+    _git(checkout, "checkout", "-q", "release")
+    (checkout / "src/orders.py").write_text("ORDERS = [2]\n")
+    _git(checkout, "commit", "-qam", "advance release")
+    _git(checkout, "checkout", "-q", "main")
+    assert cli.main(adopt) == 0
+    assert capsys.readouterr().err == "Dropped stale plan, approval (re-run orch project plan, apply)\n"
+    assert not {"plan", "approval"} & json.loads(PROGRESS.read_text()).keys()
+
+
+def test_init_refuses_progress_created_concurrently(project, capsys, monkeypatch):
+    real_reconcile = project_commands._reconcile
+
+    def race(*args, **kwargs):
+        PROGRESS.parent.mkdir(exist_ok=True)
+        PROGRESS.write_text("concurrent")
+        return real_reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(project_commands, "_reconcile", race)
+    assert cli.main(INIT) == 2
+    assert "changed while initializing; run orch project init again" in capsys.readouterr().err
+    assert PROGRESS.read_text() == "concurrent"
+
+
+def test_init_refuses_progress_removed_concurrently(project, capsys, monkeypatch):
+    assert cli.main(INIT) == 0
+    real_reconcile = project_commands._reconcile
+
+    def race(*args, **kwargs):
+        PROGRESS.unlink()
+        return real_reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(project_commands, "_reconcile", race)
+    assert cli.main(INIT) == 2
+    assert "changed while initializing; run orch project init again" in capsys.readouterr().err
+    assert not PROGRESS.exists()
 
 
 def test_changed_manifest_drops_recorded_plan_and_approval(project, capsys):
