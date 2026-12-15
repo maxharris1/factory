@@ -1,4 +1,7 @@
+import json
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -15,6 +18,7 @@ PROJECT = "acme/widgets"
 H1, H2, H3 = "1" * 40, "2" * 40, "3" * 40
 T0 = 1_796_000_000.0
 SINCE, UNTIL = "2026-11-30T00:00:00Z", "2026-12-31T00:00:00Z"
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "qa_fix_wait.py"
 
 
 class Snapshot:
@@ -614,3 +618,127 @@ def test_what_if_known_slot_exhaustion_outranks_an_unplaced_worker(snap, unplace
     assert result["partition"]["no_capacity"] == 900
     assert all(result["reviews"][0]["dispatch"][wait][bound] == T0 + 1200
                for wait in ("5m", "10m", "20m") for bound in ("lower", "upper"))
+
+
+def test_controls_pass_with_known_answers():
+    controls = eval_qa_fix_wait.controls()
+
+    assert {name: control["passed"] for name, control in controls.items()} == {
+        "no-slot": True, "simultaneous": True, "late-defect": True, "clean-retry": True}
+    assert controls["no-slot"]["observed"]["partition"]["no_capacity"] == 1200
+    assert controls["late-defect"]["observed"]["delayed_findings"] == {
+        "unchanged": 0, "5m": 1, "10m": 1, "20m": 0}
+
+
+def test_controls_match_the_snapshot_pipeline(snap):
+    snap.verdict("no-slot", handled=0)
+    snap.qa("busy-qa", start=-100, finish=1200, result="PASS")
+    snap.fix("f1", "no-slot", created=1200)
+    snap.worker("busy", -100, -100, 1200)
+    snap.verdict("simultaneous", ticket="8", handled=0)
+    snap.qa("same-second", ticket="8", start=-100, finish=0, result="PASS")
+    snap.fix("f8", "simultaneous", created=0, ticket="8")
+    snap.verdict("retry", ticket="9", handled=0)
+    snap.qa("retried", ticket="9", start=-100, finish=900, result="PASS", lanes=(1, 2))
+    snap.fix("f9", "retry", created=900, ticket="9")
+
+    result = eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL, slots={"claude": 1})
+    reviews = {review["comment_id"]: review for review in result["reviews"]}
+    controls = result["controls"]
+
+    assert reviews["no-slot"]["partition"] == controls["no-slot"]["observed"]["partition"]
+    assert reviews["simultaneous"]["partition"] == controls["simultaneous"]["observed"]["partition"]
+    assert all(reviews[comment]["dispatch"][wait]["lower"] == reviews[comment]["dispatch"]["unchanged"]
+               for comment in ("no-slot", "simultaneous") for wait in ("5m", "10m", "20m"))
+    assert (result["counts"]["lane_retries"], result["counts"]["qa_restarts"]) == (1, 0)
+    assert result["what_if"]["5m"]["lower"]["delayed_findings"] == 0
+
+
+def _report(included=5, recovered=(600, 300, 0), upper=None, findings=(0, 0, 0), base=0, **statuses):
+    upper = upper or recovered
+
+    def scenario(seconds, delayed):
+        return {"recovered_seconds": seconds, "delayed_findings": delayed}
+
+    what_if = {"unchanged": scenario(0, base), **{
+        f"{wait}m": {"lower": scenario(low, delayed), "upper": scenario(high, delayed)}
+        for wait, low, high, delayed in zip((5, 10, 20), recovered, upper, findings)}}
+    return dict.fromkeys(eval_qa_fix_wait.STATUSES, 0) | {"joined": included, **statuses}, what_if
+
+
+PASSED = {name: {"passed": True} for name in ("no-slot", "simultaneous", "late-defect", "clean-retry")}
+
+
+def test_recommend_warranted_at_the_shortest_wait_without_added_findings():
+    statuses, what_if = _report(findings=(1, 0, 0))
+    assert eval_qa_fix_wait.recommend(statuses, what_if, PASSED, []) == {
+        "decision": "warranted", "reasons": [], "wait_minutes": 10, "reviews": 5,
+        "recovered_minutes_per_review": {"lower": 1.0, "upper": 1.0}}
+    statuses, what_if = _report(findings=(2, 1, 1), base=1)
+    assert eval_qa_fix_wait.recommend(statuses, what_if, PASSED, [])["wait_minutes"] == 10
+
+
+@pytest.mark.parametrize(("report", "reasons"), [
+    (_report(recovered=(0, 0, 0)), ["no-qa-only-time"]),
+    (_report(findings=(1, 1, 1)), ["delayed-findings"]),
+])
+def test_recommend_not_warranted(report, reasons):
+    assert eval_qa_fix_wait.recommend(*report, PASSED, []) == {"decision": "not-warranted", "reasons": reasons}
+
+
+@pytest.mark.parametrize(("report", "controls", "missing", "reasons"), [
+    (_report(), PASSED | {"simultaneous": {"passed": False}}, [], ["control-failed:simultaneous"]),
+    (_report(), PASSED, ["claude"], ["missing-slots:claude"]),
+    (_report(included=4), PASSED, [], ["sample:4<5"]),
+    (_report(included=8, **{"unfinished-qa": 2, "later-head": 1}), PASSED, [], ["coverage:8/11"]),
+    (_report(recovered=(0, 0, 0), upper=(60, 0, 0)), PASSED, [], ["unknown-time"]),
+])
+def test_recommend_withholds_when_evidence_is_missing(report, controls, missing, reasons):
+    assert eval_qa_fix_wait.recommend(*report, controls, missing) == {"decision": "withheld", "reasons": reasons}
+
+
+def test_collect_withholds_without_slots_for_the_fix_recipient(snap):
+    for ticket in "12345":
+        snap.verdict(f"r{ticket}", ticket=ticket, handled=900)
+        snap.qa(f"q{ticket}", ticket=ticket, start=-100, finish=900, result="PASS")
+        snap.fix(f"f{ticket}", f"r{ticket}", created=900, ticket=ticket)
+
+    assert eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL)["recommendation"] == {
+        "decision": "withheld", "reasons": ["missing-slots:claude"]}
+    assert eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL, slots={"claude": 1})["recommendation"] == {
+        "decision": "warranted", "reasons": [], "wait_minutes": 5, "reviews": 5,
+        "recovered_minutes_per_review": {"lower": 10.0, "upper": 10.0}}
+
+
+def test_cli_reports_controls_and_recommendation(snap, tmp_path):
+    snap.verdict("r", handled=900)
+    snap.qa("q", start=-100, finish=900, result="PASS")
+    snap.fix("f", "r", created=900)
+    command = [sys.executable, str(SCRIPT), "--db", str(snap.path), "--project", PROJECT,
+               "--since", SINCE, "--until", UNTIL, "--slots", "claude=1", "--slots", "codex=2"]
+
+    result = json.loads(subprocess.run(command, capture_output=True, check=True).stdout)
+
+    assert result["recommendation"] == {"decision": "withheld", "reasons": ["sample:1<5"]}
+    assert all(control["passed"] for control in result["controls"].values())
+    out = tmp_path / "report.json"
+    subprocess.run([*command, "--out", str(out)], check=True)
+    assert json.loads(out.read_text()) == result
+    controls = subprocess.run([sys.executable, str(SCRIPT), "--controls"], capture_output=True, check=True)
+    assert json.loads(controls.stdout) == result["controls"]
+
+
+@pytest.mark.parametrize("extra", [["--slots", "claude"], ["--slots", "claude=-1"], ["--out", "SNAPSHOT"]])
+def test_cli_refuses_bad_slots_and_overwriting_the_snapshot(snap, extra):
+    snap.verdict("r")
+    extra = [str(snap.path) if arg == "SNAPSHOT" else arg for arg in extra]
+    refused = subprocess.run([sys.executable, str(SCRIPT), "--db", str(snap.path), "--project", PROJECT,
+                              "--since", SINCE, "--until", UNTIL, *extra], capture_output=True, text=True)
+    assert refused.returncode == 2
+    assert refused.stdout == ""
+
+
+def test_cli_requires_a_snapshot_unless_running_controls():
+    refused = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)
+    assert refused.returncode == 2
+    assert "--db" in refused.stderr
