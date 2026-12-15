@@ -31,6 +31,9 @@ def test_update_brief_names_base_head_and_one_side_per_hunk() -> None:
     assert "Bring `origin/dev` into PR #42 by a merge commit, nothing else." in text
     assert f"Check out the PR branch at {HEAD}" in text
     assert "`git merge origin/dev`: a merge commit only, no rebase, no force-push." in text
+    assert "Compare each side with the merge base" in text
+    assert "resolve its inputs first" in text
+    assert "fail without pushing" in text
     assert "taking exactly one side" in text
     assert "keeping both sides of a hunk, one after the other and unchanged" in text
     assert "Any other edit sends the PR back to review." in text

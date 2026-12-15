@@ -232,8 +232,16 @@ def routing(rows: dict[int, Row], now: datetime) -> tuple[list[Item], list[str]]
     return items, stale
 
 
-def report(rows: dict[int, Row], runs: list[Row], tip: str, cutoff: datetime, pulls: Sequence[Row] = ()) -> str:
-    items, stale = routing(rows, cutoff)
+def report(
+    rows: dict[int, Row],
+    runs: list[Row],
+    tip: str,
+    cutoff: datetime,
+    pulls: Sequence[Row] = (),
+    *,
+    now: datetime | None = None,
+) -> str:
+    items, stale = routing(rows, now or cutoff)
     lines = movement(rows, pulls, runs, tip, cutoff)
     lines += ["", f"### Routing work ({len(items)} items)", ""]
     for status in STATUSES:
@@ -268,13 +276,14 @@ def report(rows: dict[int, Row], runs: list[Row], tip: str, cutoff: datetime, pu
 
 def main() -> None:
     if len(sys.argv) > 1:
-        cutoff = datetime.fromisoformat(sys.argv[1]).astimezone(timezone.utc)
+        cutoff = now = datetime.fromisoformat(sys.argv[1]).astimezone(timezone.utc)
     else:
-        cutoff = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        now = datetime.now(timezone.utc)
+        cutoff = now.replace(minute=0, second=0, microsecond=0)
     rows = _recent()
     tip = _read("commits/main")["sha"]
     runs = _read("actions/workflows/main.yml/runs?branch=main&per_page=100")["workflow_runs"]
-    print(report(rows, runs, tip, cutoff, _closed_pulls(cutoff - WINDOW)), end="")
+    print(report(rows, runs, tip, cutoff, _closed_pulls(cutoff - WINDOW), now=now), end="")
 
 
 if __name__ == "__main__":

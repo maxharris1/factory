@@ -1659,15 +1659,49 @@ def unfed_main_fix(tmp_path: Path, **kwargs):
     return github, poll
 
 
-def test_green_main_closes_a_never_fed_main_fix_with_one_comment(tmp_path: Path) -> None:
-    github, poll = unfed_main_fix(tmp_path)
+@pytest.mark.parametrize("rerun", ["pending", "missing", "success"])
+def test_main_fix_closes_once_without_claiming_a_pass(tmp_path: Path, rerun: str) -> None:
+    now = [10_000.0]
+    feeder, _, github, _ = make_feeder(
+        tmp_path, orch=UNTRUSTED_ORCH, factory_text=REQUIRED_MD, now=now
+    )
+    logs: list[str] = []
+    feeder.log = logs.append
+    first = "test (1/8)"
+    passing = {
+        f"test ({n}/8)": BaseCheck(f"test ({n}/8)", "success", "900", str(n), RED_SHA)
+        for n in range(2, 9)
+    }
+    failure = BaseCheck(first, "failure", "900", "1", RED_SHA)
+    retry = replace(failure, job_id="9", conclusion=None)
+    success = replace(retry, conclusion="success")
+    github.main_checks[MAIN] = {**passing, first: failure}
+    github.run_logs[MAIN[0], "900"] = {first: RED_LOG}
 
-    assert poll() == 0
-    assert poll() == 0
+    assert feeder.feed_once().errors == 0
+    assert main_fix_rows(tmp_path / "orch.db") == [("open", 900)]
+    assert "900" not in rows(tmp_path / "orch.db")
+    assert issue_comments(github) == []
 
+    now[0] += 60
+    github.main_checks[MAIN] = {
+        "pending": {**passing, first: retry},
+        "missing": {},
+        "success": {**passing, first: success},
+    }[rerun]
+    assert feeder.feed_once().errors == 0
     assert github.filed[MAIN[0], 900]["state"] == "closed"
     [comment] = issue_comments(github)
-    assert "`main` is green" in comment
+    assert "no reported failures for required checks on `main`" in comment
+    assert "feeder: closed never-fed main-fix owner/app#900 on main" in logs
+    assert main_fix_rows(tmp_path / "orch.db") == [("closed-unfed", 900)]
+
+    now[0] += 60
+    github.main_checks[MAIN] = {**passing, first: success}
+    assert feeder.feed_once().errors == 0
+    assert github.check_reads == [MAIN] * 3
+    assert main_fixes(github) == [900]
+    assert issue_comments(github) == [comment]
     assert main_fix_rows(tmp_path / "orch.db") == [("closed-unfed", 900)]
 
 
@@ -1794,6 +1828,7 @@ def test_a_feed_that_starts_while_green_closes_the_issue_does_not_begin(tmp_path
     assert closer._file_main_fixes(green, now[0]) == 0
 
     assert fed_and_closed(tmp_path, github) == ("waiting-blocked", "closed")
+    assert rows(tmp_path / "orch.db")["900"]["waiting_reason"] == "#900 is closing or already closed"
     assert ("owner/app", "factory/issue-900") not in github.branches
     assert len(issue_comments(github)) == 1
 

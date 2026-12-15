@@ -111,6 +111,10 @@ def _boundary(events: tuple[ReviewEvent, ...]) -> tuple[datetime, str, str]:
     return first, base, head
 
 
+def _reviewed(event: ReviewEvent, base: str, head: str) -> bool:
+    return event.head == head and (not event.base or event.base == base)
+
+
 def _artifacts(
     events: tuple[ReviewEvent, ...], boundary: datetime, base: str, head: str,
 ) -> tuple[str, list[dict[str, str]], set[str]]:
@@ -125,7 +129,7 @@ def _artifacts(
             continue
         if event.actor:
             actors.add(event.actor)
-        if event.kind == "ready" or event.head != head or (event.base and event.base != base):
+        if event.kind == "ready" or not _reviewed(event, base, head):
             continue
         if event.contaminated:
             raise _Ineligible("contaminated-input")

@@ -3854,8 +3854,8 @@ def test_replay_scrubs_whole_text_before_clipping_and_never_copies_unlisted_fiel
     assert {event["kind"] for event in events} == {"assistant", "tool_start", "tool_end", "plan", "subagent", "error"}
     assistant = [event["text"] for event in events if event["kind"] == "assistant"]
     assert assistant[0] == "visible [redacted-env] joined"
-    assert len(assistant[1].encode("utf-8")) <= 4096
-    assert assistant[2] == telemetry.HIDDEN
+    assert assistant[1] == "é" * 2050 + "[redacted-env]"
+    assert assistant[2] == "x" * (telemetry.SCRUB_LIMIT + 1) + "[redacted-env]"
     output = next(event["output_preview"] for event in events if event["kind"] == "tool_end")
     assert output.startswith("output [redacted-env]")
     agent_start = next(event for event in events if event["kind"] == "tool_start" and event["title"] == "Agent")

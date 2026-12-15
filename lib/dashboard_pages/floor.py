@@ -11,7 +11,7 @@ from typing import NamedTuple
 from lib.ci_lane import ci_lane
 from lib.dashboard_pages import accounts, ci, machine, mc_shell, slots, tickets
 from lib.dashboard_pages.common import (
-    PX_STATE, _bot, _chip, _e, _panel, _short, _span, _ticket, _tile_label, _when, duration, px_strip,
+    PX_STATE, _bot, _chip, _e, _panel, _span, _ticket, _tile_label, _when, duration, px_strip,
     qa_lane_id, qa_lane_page_href, qa_lane_tone, ticket_page_href,
 )
 from lib.dashboard_pages.report import _utc
@@ -69,7 +69,8 @@ STAGES = (
 CI_COUNTED = ("running", "queued")
 RUNNER_PENDING = "Running · runner not known yet"
 TAPE_ROWS = 6
-TONE_TINT = {"ok": "#9ece6a", "warn": "#ff9e64", "bad": "#f7768e", "neutral": "#8b93b8", "muted": "#8b93b8"}
+TONE_TINT = {"ok": "#9ece6a", "warn": "#ff9e64", "bad": "#f7768e", "neutral": "#8b93b8", "muted": "#8b93b8",
+             "qa": tickets.GLYPH_TINT}
 FLOOR = next(page for page in mc_shell.MC_PAGES if page.name == "index.html")
 
 CSS = read_asset("css/floor.css")
@@ -255,26 +256,49 @@ def ci_row(snapshot: dict) -> str:
     )
 
 
-def _qa_item(lane: dict) -> str:
-    if lane.get("repo") and lane.get("ticket_id"):
-        label = f"{_short(lane['repo'])}#{lane['ticket_id']}"
-        ref = f'<a href="{_e(ticket_page_href(lane))}">{_span("ticket", label)}</a>'
-    else:
-        ref = _span("ticket", f"lane {lane['lane_no']}")
-    what = f"{lane['runner']} · lane {lane['lane_no']}"
-    href = qa_lane_page_href(lane)
-    link = f'<a class="qa-lane-link" href="{_e(href)}">Open lane {_e(lane["lane_no"])}</a>' if href else ""
-    return f'<li>{ref}{_span("what", what)}{_chip(lane["state"], qa_lane_tone(lane))}{link}</li>'
+def _qa_tile(lane: dict, href: str, title: str | None) -> str:
+    label = _tile_label(lane) + (f" · {title}" if title else "")
+    telemetry = lane.get("telemetry") or {}
+    activity = telemetry.get("live_activity") or "Starting"
+    elapsed = lane.get("elapsed_seconds", telemetry.get("elapsed_seconds"))
+    count = len(lane.get("scenarios") or [])
+    strip = px_strip(f"qa-{qa_lane_id(lane)}", effect="scan", tint=TONE_TINT["qa"], seed=lane["lane_no"], height=16)
+    return (
+        f'<a class="tile qa" href="{_e(href)}">{strip}<div class="tile-body">'
+        f'<div class="tile-l3">{_chip("qa", "fl-qa-chip")}<span>lane {_e(lane["lane_no"])}</span>'
+        f'<span class="t">T+ <b>{duration(elapsed)}</b></span></div>'
+        f'<div class="tile-l1"><span class="ticket" title="{_e(label)}">{_e(label)}</span></div>'
+        f'<div class="tile-l2"><span class="verb live activity" title="{_e(activity)}">{_e(activity)}</span></div>'
+        f'<div class="tile-l4"><span class="fl-segments" aria-hidden="true">{"<i></i>" * count}</span>'
+        f'<span>0 of {count} scenarios</span></div>'
+        f'{_span("muted", lane["runner"])}</div></a>'
+    )
 
 
 def qa_row(snapshot: dict) -> str:
     lanes = [lane for lane in snapshot.get("qa", {}).get("lanes", []) if qa_lane_id(lane)]
     if not lanes:
         return ""
+    by_ticket = tickets._first(snapshot.get("tickets"))
+    tiles, other = [], []
+    for lane in lanes:
+        href = qa_lane_page_href(lane)
+        if href and lane["state"] in ("launching", "running"):
+            tiles.append(_qa_tile(lane, href, by_ticket.get(tickets._join(lane), {}).get("title")))
+        elif href:
+            label = f"{_tile_label(lane)} · lane {lane['lane_no']} · {lane['runner']} · {lane['state']}"
+            other.append(f'<a class="chip {qa_lane_tone(lane)}" href="{_e(href)}">{_e(label)}</a>')
+        else:
+            label = _tile_label(lane) if lane.get("repo") and lane.get("ticket_id") else f"lane {lane['lane_no']}"
+            other.append(
+                _span("ticket", label) + _span("muted", lane["runner"]) + _chip(lane["state"], qa_lane_tone(lane))
+            )
+    if other:
+        tiles.append(f'<div class="fl-chips">{"".join(other)}</div>')
     return (
         '<div class="fl-dev fl-qa" id="fl-qa" data-device="qa"><div class="fl-dhead"><span class="fl-dname"><b>QA</b>'
         f'</span><span>{len(lanes)} lane{"" if len(lanes) == 1 else "s"}</span></div>'
-        f'<ul class="fl-feed">{"".join(_qa_item(lane) for lane in lanes)}</ul></div>'
+        f'<div class="fl-tgrid">{"".join(tiles)}</div></div>'
     )
 
 
@@ -294,6 +318,7 @@ def working_now(snapshot: dict) -> str:
                if device["enabled"] and not _out_of_reach(snapshot, device["name"]))
     warn = ' class="warn"' if held else ""
     count = (
+        f'<a href="tickets.html#merge-queue">Merge queue ({len(tickets.merge_rows(snapshot))}) →</a> · '
         f'<b class="ok">{len(snapshot["running"])}</b> running · <b{warn}>{held}</b> held · '
         f"<b>{idle}</b> idle · <b>{len(snapshot['queued'])}</b> queued"
     )
