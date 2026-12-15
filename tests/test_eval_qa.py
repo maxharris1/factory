@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -10,7 +11,7 @@ from pathlib import Path
 from lib import cli
 from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatcher import CIResult, Comment
-from lib.eval_report import build_metrics, render_metrics, render_qa
+from lib.eval_report import build_metrics, render_metrics, render_metrics_json, render_qa
 from lib.poll_source import _linear_comment
 from tests.qa_support import REPO as QA_REPO
 from tests.qa_support import TICKET as QA_TICKET
@@ -18,6 +19,7 @@ from tests.qa_support import HEAD_A, Harness, qa_config, qa_report, ready, scena
 from tests.test_dispatcher import setup
 
 REPO = "owner/repo"
+IDENTITY = {"scenarios": ["qa-1"], "base_commit": "f" * 40}
 DAY = datetime(2026, 11, 10, tzinfo=timezone.utc).timestamp()
 SINCE = "2026-11-09T00:00:00Z"
 UNTIL = "2026-11-15T23:59:59Z"
@@ -42,21 +44,61 @@ def _run(
     minutes: float = 10,
     started_at: float = DAY,
     comment_id: str | None = None,
+    review_round: int = 1,
+    attempt: int = 1,
+    detail: dict | None = None,
 ) -> None:
     finished = None if state in ("queued", "running") else started_at + minutes * 60
+    job_id = None if scope == "none" else f"job-{run_id}"
     connection.execute(
         """
         INSERT INTO qa_runs (
-            run_id, repo, ticket_id, head, round, scope, runner, arm, job_id,
+            run_id, repo, ticket_id, head, round, attempt, scope, runner, arm, job_id,
             state, result, comment_id, started_at, finished_at
-        ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            run_id, REPO, ticket, head, scope, runner, arm,
-            None if scope == "none" else f"job-{run_id}",
+            run_id, REPO, ticket, head, review_round, attempt, scope, runner, arm, job_id,
             state, result if state == "reported" else None,
             comment_id or f"c-{run_id}", started_at, finished,
         ),
+    )
+    if job_id is None or detail is None:
+        return
+    connection.execute(
+        """
+        INSERT INTO jobs (
+            id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,
+            timeout_seconds, generation, attempt, head, detail, state, created_at, last_activity_at
+        ) VALUES (?, ?, ?, ?, 'qa', 'orchestrator', 'src', 60, 1, ?, ?, ?, 'done', ?, ?)
+        """,
+        (
+            job_id, job_id, REPO, ticket, attempt, head,
+            json.dumps(detail),
+            started_at, started_at,
+        ),
+    )
+
+
+def _pair(connection: sqlite3.Connection, name: str, ticket: str, **arms: dict) -> None:
+    _run(connection, f"{name}-p", ticket=ticket, **{"detail": IDENTITY, **arms.get("primary", {})})
+    _run(
+        connection, f"{name}-s", ticket=ticket,
+        **{"detail": IDENTITY, "runner": "cursor", "arm": "shootout", **arms.get("shootout", {})},
+    )
+
+
+def _pairs(db: Path) -> list[str]:
+    return [line for line in _section(db) if line.startswith("qa pairs")]
+
+
+def _excluded(**counts: int) -> str:
+    names = (
+        "insufficient-identity", "missing-counterpart", "mismatched-identity",
+        "same-runner", "incomplete-result", "ambiguous-arms",
+    )
+    return "qa pairs excluded " + " ".join(
+        f"{name} {counts.get(name.replace('-', '_'), 0)}" for name in names
     )
 
 
@@ -169,25 +211,27 @@ def test_pairs_report_agreement_and_list_each_disagreeing_ticket_with_both_links
     db = _db(tmp_path)
     agree, disagree = "d" * 40, "e" * 40
     with sqlite3.connect(db) as connection:
-        _run(connection, "p1", ticket="20", head=agree, result="PASS", comment_id="101")
+        _run(connection, "p1", ticket="20", head=agree, result="PASS", detail=IDENTITY, comment_id="101")
         _run(
             connection, "s1", ticket="20", head=agree, runner="cursor", arm="shootout",
-            result="PASS", comment_id="102",
+            result="PASS", detail=IDENTITY, comment_id="102",
         )
-        _run(connection, "p2", ticket="21", head=disagree, result="PASS", comment_id="201")
+        _run(connection, "p2", ticket="21", head=disagree, result="PASS", detail=IDENTITY, comment_id="201")
         _run(
             connection, "s2", ticket="21", head=disagree, runner="cursor", arm="shootout",
-            result="FAIL", comment_id="202",
+            result="FAIL", detail=IDENTITY, comment_id="202",
         )
-        _run(connection, "p3", ticket="22", result="FAIL", comment_id="301")
+        _run(connection, "p3", ticket="22", result="FAIL", detail=IDENTITY, comment_id="301")
         _run(
-            connection, "s3", ticket="22", runner="cursor", arm="shootout", state="running",
+            connection, "s3", ticket="22", runner="cursor", arm="shootout", state="running", detail=IDENTITY,
         )
 
     lines = _section(db)
 
-    pairs = lines.index("qa pairs agreed 1 disagreed 1")
+    pairs = lines.index("qa pairs comparable 2 agreed 1 disagreed 1")
     assert lines[pairs + 1 :] == [
+        "qa pairs excluded insufficient-identity 0 missing-counterpart 1 mismatched-identity 0"
+        " same-runner 0 incomplete-result 0 ambiguous-arms 0",
         f"disagreed {REPO} 21 {disagree[:12]}"
         f" codex PASS https://github.com/{REPO}/pull/21#issuecomment-201"
         f" cursor FAIL https://github.com/{REPO}/pull/21#issuecomment-202",
@@ -333,3 +377,147 @@ def test_a_disagreeing_pair_keeps_its_pr_after_the_ticket_moves_to_another_pr(
         f" claude-cloud PASS https://github.com/{QA_REPO}/pull/812#issuecomment-101"
         f" cursor-cloud FAIL https://github.com/{QA_REPO}/pull/812#issuecomment-102"
     ]
+
+
+def test_controls_and_ambiguous_arms_never_count_as_comparable_verdicts(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        _pair(connection, "blocked", "30", primary={"result": "BLOCKED"}, shootout={"result": "BLOCKED"})
+        _pair(connection, "scope", "31", shootout={"scope": "targeted"})
+        _pair(connection, "same", "32", shootout={"runner": "codex"})
+        _run(connection, "retry-p1", ticket="33", state="cancelled")
+        _pair(connection, "retry", "33", primary={"attempt": 2})
+        _pair(connection, "dup", "34")
+        _run(connection, "dup-p2", ticket="34", runner="claude", detail=IDENTITY)
+        _pair(connection, "legacy", "35", primary={"detail": {}}, shootout={"detail": None})
+        _run(connection, "alone", ticket="36", detail=IDENTITY)
+
+    lines = _section(db)
+
+    assert [line for line in lines if line.startswith("qa pairs")] == [
+        "qa pairs comparable 0 agreed 0 disagreed 0",
+        _excluded(
+            insufficient_identity=2, missing_counterpart=1, mismatched_identity=4,
+            same_runner=2, incomplete_result=2, ambiguous_arms=3,
+        ),
+    ]
+    codex = lines[lines.index("runner codex") + 1 : lines.index("runner codex") + 4]
+    assert codex == [
+        "runs full 9 targeted 0 smoke 0",
+        "results PASS 7 FAIL 0 BLOCKED 1 PARTIAL 0",
+        "median-minutes 10.00",
+    ]
+    payload = json.loads(render_metrics_json(build_metrics(db, since=SINCE, until=UNTIL)))["qa"]
+    assert (payload["comparable"], payload["agreed"], payload["disagreed"]) == (0, 0, [])
+    assert payload["excluded"] == {
+        "insufficient-identity": 2, "missing-counterpart": 1, "mismatched-identity": 4,
+        "same-runner": 2, "incomplete-result": 2, "ambiguous-arms": 3,
+    }
+
+
+def test_a_matching_pair_counts_once_as_agreement_or_disagreement(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    no_base = {"scenarios": ["qa-2", "qa-1"]}
+    with sqlite3.connect(db) as connection:
+        _pair(
+            connection, "agree", "40",
+            primary={"detail": no_base}, shootout={"detail": {"scenarios": ["qa-1", "qa-2"]}},
+        )
+        _pair(connection, "disagree", "41", shootout={"result": "FAIL"})
+        _pair(
+            connection, "round", "42",
+            primary={"review_round": 2, "attempt": 3}, shootout={"review_round": 2, "attempt": 3, "result": "FAIL"},
+        )
+        _pair(connection, "base", "43", shootout={"detail": {"scenarios": ["qa-1"], "base_commit": "0" * 40}})
+        _pair(connection, "base-gap", "44", shootout={"detail": {"scenarios": ["qa-1"]}})
+        _pair(connection, "set", "45", shootout={"detail": {"scenarios": ["qa-1", "qa-2"], "base_commit": "f" * 40}})
+
+    assert _pairs(db) == [
+        "qa pairs comparable 3 agreed 1 disagreed 2",
+        _excluded(mismatched_identity=6),
+    ]
+    assert [line.split()[1:5] for line in _section(db) if line.startswith("disagreed ")] == [
+        [REPO, "41", "a" * 12, "codex"],
+        [REPO, "42", "a" * 12, "codex"],
+    ]
+
+
+def test_with_no_comparable_pair_the_denominator_is_an_explicit_zero(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        _run(connection, "p1", result="FAIL", detail=IDENTITY)
+
+    assert _pairs(db) == ["qa pairs comparable 0 agreed 0 disagreed 0", _excluded(missing_counterpart=1)]
+
+
+def _messy_history(connection: sqlite3.Connection, order: list[int]) -> None:
+    shootout = {"runner": "cursor", "arm": "shootout"}
+    runs: list[tuple[str, str, dict]] = [
+        ("retry-p1", "50", {"state": "cancelled"}),
+        ("retry-s1", "50", {**shootout, "state": "cancelled"}),
+        ("retry-p2", "50", {"attempt": 2}),
+        ("retry-s2", "50", {**shootout, "attempt": 2, "result": "FAIL"}),
+        ("cancel-p", "51", {}),
+        ("cancel-s", "51", {**shootout, "state": "cancelled"}),
+        ("move-p", "52", {"runner": "claude", "attempt": 2}),
+        ("move-s", "52", {**shootout, "runner": "claude", "attempt": 2}),
+        ("move-s1", "52", shootout),
+        ("partial-p", "53", {"result": "PARTIAL"}),
+        ("partial-s", "53", shootout),
+        ("legacy-p", "54", {"detail": None}),
+        ("legacy-s", "54", {**shootout, "detail": {"scenarios": "qa-1"}}),
+    ]
+    for position, index in enumerate(order):
+        run_id, ticket, fields = runs[index]
+        _run(
+            connection, run_id, ticket=ticket, started_at=DAY + position * 60,
+            **{"detail": IDENTITY, **fields},
+        )
+
+
+def test_retries_cancellation_runner_movement_partials_and_legacy_rows_are_order_independent(
+    tmp_path: Path,
+) -> None:
+    forward, backward = _db(tmp_path / "forward"), _db(tmp_path / "backward")
+    with sqlite3.connect(forward) as connection:
+        _messy_history(connection, list(range(13)))
+    with sqlite3.connect(backward) as connection:
+        _messy_history(connection, list(reversed(range(13))))
+
+    expected = [
+        "qa pairs comparable 1 agreed 0 disagreed 1",
+        _excluded(
+            insufficient_identity=2, missing_counterpart=1, mismatched_identity=1,
+            same_runner=2, incomplete_result=2,
+        ),
+    ]
+    assert _pairs(forward) == expected
+    assert _pairs(backward) == expected
+    assert [line for line in _section(forward) if line.startswith("disagreed ")] == [
+        line for line in _section(backward) if line.startswith("disagreed ")
+    ]
+
+
+def test_a_duplicate_arm_missing_identity_fields_keeps_the_pair_ambiguous(tmp_path: Path) -> None:
+    for blanked in ("job-dup-p", "job-dup-p2"):
+        db = _db(tmp_path / blanked)
+        with sqlite3.connect(db) as connection:
+            _pair(connection, "dup", "34")
+            _run(connection, "dup-p2", ticket="34", runner="claude", result="FAIL", detail=IDENTITY)
+            connection.execute(
+                "UPDATE jobs SET detail = json_remove(detail, '$.scenarios') WHERE id = ?", (blanked,)
+            )
+
+        assert _pairs(db) == ["qa pairs comparable 0 agreed 0 disagreed 0", _excluded(ambiguous_arms=3)]
+
+
+def test_a_blank_runner_is_insufficient_identity_for_pairing(tmp_path: Path) -> None:
+    for runner in ("", "  "):
+        db = _db(tmp_path / str(len(runner)))
+        with sqlite3.connect(db) as connection:
+            _pair(connection, "legacy", "35", shootout={"runner": runner})
+
+        assert _pairs(db) == [
+            "qa pairs comparable 0 agreed 0 disagreed 0",
+            _excluded(insufficient_identity=1, missing_counterpart=1),
+        ]

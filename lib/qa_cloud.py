@@ -31,10 +31,10 @@ from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from typing import IO, Literal, Protocol, get_args
 
-from lib import attention, device_pool, job_detail, lane_limit, live_settings, qa_exploration, telemetry
+from lib import attention, device_pool, job_detail, lane_limit, live_settings, qa_capabilities as caps, qa_exploration, telemetry
 from lib.browser_stream import FrameStore
 from lib.brief.qa import (
-    AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, Scenario, pack_ids, render_qa_brief,
+    AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, PostBoot, Scenario, pack_ids, render_qa_brief,
 )
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
@@ -46,7 +46,7 @@ from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, SQLiteJobQueue, claim_order, job_from_row
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit, canonical_path
-from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane
+from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane, valid_scratch_path
 from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, lane_dir, record_evidence_dir, recycle,
     run_dir, stored, verdict_checkpoint,
@@ -81,6 +81,9 @@ BUCKET_BACKOFF_SECONDS = 900
 BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 LOCAL_DOCKER_RUNNER = "local-docker"
+_POST_BOOT_RUNNERS = frozenset({"claude-cloud", "cursor-cloud"})
+_MEASUREMENT_RECORD = "exploration/measurement.json"
+_RECEIPT_CAPABILITIES = frozenset({caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS})
 _LOCAL_DOCKER_TELEMETRY_COMMAND = ("claude", "-p", "--output-format", "stream-json", "--verbose")
 TELEMETRY_FINISH_TIMEOUT = 0.5
 TELEMETRY_POLL_TIMEOUT = 0.2
@@ -1013,10 +1016,27 @@ def unsigned_pack(rows: Sequence[LaneRow], detail: Detail) -> str | None:
     return None
 
 
+_UNRESOLVED_BASE = {
+    "inconclusive": "inconclusive at the base commit",
+    "needs-human": "needs human at the base commit",
+    "drift": "drift at the base commit",
+    "unverified": "unverified at the base commit",
+}
+
+
+def _unresolved_base_reason(outcome: str | None, *, unverified: bool) -> str:
+    if outcome in _UNRESOLVED_BASE:
+        return _UNRESOLVED_BASE[outcome]
+    if unverified:
+        return "unverified at the base commit"
+    return "no base result"
+
+
 def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
     latest = list(newest(rows).values())
     gaps: list[str] = [] if detail.ids else ["no scenarios"]
     unverified: set[str] = set()
+    base_unverified: set[str] = set()
     for row in latest:
         if row.state in GAPS:
             gap = f"lane {row.lane_no} ({row.kind}): {row.state}, {row.reason}"
@@ -1026,6 +1046,8 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
                 gap += f" ({missing})"
                 if row.kind == "head":
                     unverified.update(row.scenarios)
+                elif row.kind in _ON_BASE:
+                    base_unverified.update(row.scenarios)
             gaps.append(gap)
         elif row.state == "reported" and row.result is not None and row.result["status"] == "BLOCKED":
             gaps.append(f"lane {row.lane_no} ({row.kind}): reported BLOCKED")
@@ -1037,15 +1059,29 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
          _WORDS.get(head.get(item, ""), "Unverified" if item in unverified else "Not run"))
         for item in detail.ids
     )
-    findings = tuple(
-        f"- [blocking] {item} ({criterion}): failed at the head commit on a journey new in this pull request"
-        if item in detail.new
-        else f"- [follow-up] {item} ({criterion}): failed at the head commit and also on the base commit"
-        if base.get(item) == "failed"
-        else f"- [blocking] {item} ({criterion}): failed at the head commit and not on the base commit"
-        for item, criterion, word in table
-        if word == "Failed"
-    ) + tuple(
+    findings: list[str] = []
+    for item, criterion, word in table:
+        if word != "Failed":
+            continue
+        if item in detail.new:
+            findings.append(
+                f"- [blocking] {item} ({criterion}): failed at the head commit on a journey new in this pull request"
+            )
+        elif base.get(item) == "verified":
+            findings.append(
+                f"- [blocking] {item} ({criterion}): failed at the head commit and not on the base commit"
+            )
+        elif base.get(item) == "failed":
+            findings.append(
+                f"- [follow-up] {item} ({criterion}): failed at the head commit and also on the base commit"
+            )
+        else:
+            reason = _unresolved_base_reason(base.get(item), unverified=item in base_unverified)
+            findings.append(
+                f"- [unresolved] {item} ({criterion}): failed at the head commit; base comparison unresolved ({reason})"
+            )
+            gaps.append(f"{item}: base comparison unresolved ({reason})")
+    findings.extend(
         f"- [drift] {item} ({criterion}): the verify skill or its map no longer matches the app; "
         "maintain-verification-skill owns it, not a product change"
         for item, criterion, word in table
@@ -1059,7 +1095,7 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
         result = "PARTIAL"
     else:
         result = "PASS"
-    return Decision(result, table, findings, tuple(gaps))
+    return Decision(result, table, tuple(findings), tuple(gaps))
 
 
 def asked(detail: Detail) -> tuple[AskedScenario, ...]:
@@ -1323,6 +1359,7 @@ class QaWorker:
     _bucket_retry_at: dict[str, float] = field(default_factory=dict)
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
+    _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _owed_polls: SimpleQueue[str] = field(default_factory=SimpleQueue, repr=False)
     _replay_notes: dict[str, str] = field(default_factory=dict)
     _telemetry_ready: bool = False
@@ -1349,9 +1386,10 @@ class QaWorker:
             now = self.queue.now()
         with self._progress_lock:
             try:
-                observable = self._streams_activity(row.runner) and hasattr(self.runners.get(row.runner), "activity")
-                observer = "available" if self.environ.get(telemetry.REPLAY_ROOT_ENV) else "unavailable"
-                if unavailable:
+                collecting = self._streams_activity(row.runner)
+                observable = collecting and hasattr(self.runners.get(row.runner), "activity")
+                observer = "available" if collecting else "unavailable"
+                if unavailable or (milestone is None and not collecting):
                     result = recorder.mark_unavailable(
                         attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
                         started_at=row.started_at, agent_id=row.agent_id,
@@ -1403,9 +1441,25 @@ class QaWorker:
             waiting = self._claim()
         except Exception as exc:
             self.log(f"qa claim: {type(exc).__name__}: {exc}")
+        pending: list[tuple[Job, RunPlan, list[LaneRow]]] = []
         for job in self._active_jobs():
             try:
-                self._advance(job, waiting)
+                final = self._advance(job, waiting)
+                if final:
+                    pending.append((job, *final))
+                    continue
+                if self._job_state(job.id) == "running":
+                    self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
+            except Exception as exc:
+                self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
+        if not pending:
+            return
+        self._observe_final([(row, plan.repo) for _, plan, rows in pending for row in rows])
+        for job, plan, rows in pending:
+            try:
+                for row in rows:
+                    self._close(row, "timed-out", "no-result-in-time")
+                self._settle_lanes(job, plan)
                 if self._job_state(job.id) == "running":
                     self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
             except Exception as exc:
@@ -1584,7 +1638,7 @@ class QaWorker:
             if room <= 0:
                 break
 
-    def _advance(self, job: Job, waiting: Counter[str]) -> None:
+    def _advance(self, job: Job, waiting: Counter[str]) -> tuple[RunPlan, list[LaneRow]] | None:
         detail = Detail.of(json.loads(job.request.detail or "{}"))
         if job.state != "running" or self._run_cancelled(detail.run_id):
             self._cancel(job, detail)
@@ -1594,10 +1648,17 @@ class QaWorker:
             if row.state == "launching" and self._launch(job, plan, row) == "requeued":
                 return
         self._grant(job, plan, waiting)
+        pending: list[LaneRow] = []
         for row in self._lanes(detail.run_id):
             if row.state == "running":
                 self._owe_activity(row)
-                self._watch(plan, row)
+                self._watch(plan, row, pending)
+        if pending:
+            return plan, pending
+        self._settle_lanes(job, plan)
+
+    def _settle_lanes(self, job: Job, plan: RunPlan) -> None:
+        detail = plan.detail
         rows = self._lanes(detail.run_id)
         if any(row.state in OPEN for row in rows):
             return
@@ -1706,8 +1767,59 @@ class QaWorker:
         )
         return scenarios, manifest, offer
 
+    def _post_boot_eligible(
+        self,
+        plan: RunPlan,
+        row: LaneRow,
+        runner: str,
+        config: qa_exploration.Config | None,
+        scenarios: tuple[Scenario, ...],
+    ) -> bool:
+        return (
+            self.environment_manifest is None
+            and config is not None
+            and config.action == "read"
+            and plan.qa.exploration is not None
+            and row.kind == "head"
+            and row.attempt == 1
+            and config.minutes * 2 <= plan.qa.timeout_minutes
+            and config.minutes + qa_exploration.HANDOVER_MARGIN_MINUTES < plan.qa.timeout_minutes
+            and bool(plan.qa.fixtures_load and plan.qa.fixtures_load.strip())
+            and runner in _POST_BOOT_RUNNERS
+            and bool(qa_exploration.offered_probes(config, scenarios, lane=row.lane_id, attempt=row.attempt))
+        )
+
+    def _post_boot(
+        self,
+        plan: RunPlan,
+        row: LaneRow,
+        runner: str,
+        config: qa_exploration.Config | None,
+        scenarios: tuple[Scenario, ...],
+    ) -> PostBoot | None:
+        if not self._post_boot_eligible(plan, row, runner, config, scenarios):
+            return None
+        assert config is not None
+        request = json.dumps({
+            "kind": row.kind,
+            "exploration": plan.detail.exploration,
+            "live": [plan.detail.live[item] for item in row.scenarios],
+        })
+        return PostBoot(
+            revision=plan.detail.head,
+            run_id=row.run_id,
+            lane_id=row.lane_id,
+            lane_no=row.lane_no,
+            attempt=row.attempt,
+            runner=runner,
+            deadline_epoch=self.queue.now() + plan.qa.timeout_minutes * 60,
+            timeout_minutes=min(config.minutes, plan.qa.timeout_minutes - qa_exploration.HANDOVER_MARGIN_MINUTES),
+            request=request,
+        )
+
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
-        scenarios, manifest, offer = self._lane_inputs(plan, row, runner, qa_exploration.config(plan.detail.exploration))
+        exploration = qa_exploration.config(plan.detail.exploration)
+        scenarios, manifest, offer = self._lane_inputs(plan, row, runner, exploration)
         links = links_for_lane(
             row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
             storage=self.storage(plan.repo), repo=plan.repo,
@@ -1729,6 +1841,7 @@ class QaWorker:
             design_refs=plan.detail.design_refs,
             environment_manifest=manifest.lane_view() if manifest is not None else None,
             knowledge=plan.detail.knowledge,
+            post_boot=self._post_boot(plan, row, runner, exploration, scenarios),
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
         brief = render_qa_brief(facts, runner)
@@ -1746,7 +1859,7 @@ class QaWorker:
             commits=tuple(dict.fromkeys(sha for sha in (facts.commit, facts.base_commit) if sha)),
         ), links
 
-    def _watch(self, plan: RunPlan, row: LaneRow) -> None:
+    def _watch(self, plan: RunPlan, row: LaneRow, pending: list[LaneRow]) -> None:
         runner = self.runners[row.runner]
         trigger = row.reason
         try:
@@ -1782,6 +1895,11 @@ class QaWorker:
             if observed and result is None:
                 self._progress(row, Milestone.CHECKPOINT)
             if trigger == "timeout-final-intake":
+                if not observed and row.runner == "claude-cloud" and self.progress is not None:
+                    if self._streams_activity(row.runner):
+                        pending.append(row)
+                        return
+                    self._progress(row, unavailable=True)
                 self._close(row, "timed-out", "handover-timeout" if observed else "no-result-in-time", result=result)
             else:
                 self._close(row, "gap", "handover-ended" if observed else "ended-without-result", result=result)
@@ -1791,13 +1909,74 @@ class QaWorker:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
 
+    def _progress_only(self) -> bool:
+        env = self._environ()
+        root = env.get("ORCH_QA_PROGRESS_ROOT")
+        return bool(root) and root == env.get(telemetry.REPLAY_ROOT_ENV)
+
     def _streams_activity(self, runner: str) -> bool:
+        if self._progress_only() and runner != "claude-cloud":
+            return False
         return bool(self.environ.get(telemetry.REPLAY_ROOT_ENV)) and (
             hasattr(self.runners.get(runner), "activity") or self._gets_checkpoints(runner)
         )
 
     def _gets_checkpoints(self, runner: str) -> bool:
         return runner != LOCAL_DOCKER_RUNNER and self.storage is not None
+
+    def _observe_final(self, pending: list[tuple[LaneRow, str]]) -> None:
+        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
+        probes: dict[str, threading.Thread] = {}
+        results: dict[str, Milestone] = {}
+
+        def probe(row: LaneRow, repo: str) -> None:
+            try:
+                target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
+                if target.refused is not None or not target.shared_root:
+                    return
+                with self._stream_lock:
+                    current = self._streams.get(row.lane_id)
+                    if current is None or current.replay.log.path.parent != target.directory:
+                        stream = self._open_stream(row, target)
+                        if stream is None:
+                            return
+                        stream.replay.log.close()
+                results[row.lane_id] = self._live_stage(row, repo)
+            except Exception:
+                return
+
+        for row, repo in pending:
+            try:
+                thread = threading.Thread(target=probe, args=(row, repo), daemon=True)
+                thread.start()
+            except Exception:
+                continue
+            probes[row.lane_id] = thread
+        for row, _ in pending:
+            if thread := probes.get(row.lane_id):
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            milestone = results.get(row.lane_id)
+            self._progress(row, milestone, unavailable=milestone is None)
+
+    def _live_stage(self, row: LaneRow, repo: str) -> Milestone:
+        storage = self.storage(repo)
+        sids, pairs = _checkpoint_pairs(row, repo, storage)
+        failed = False
+        for sid, halves in pairs.items():
+            for kind, key in halves.items():
+                try:
+                    data = _fetch(storage, key, CHECKPOINT_NOTE_CAP if kind == "json" else CHECKPOINT_IMAGE_CAP)
+                except StorageError:
+                    data = None
+                if data is None:
+                    failed = True
+                    continue
+                valid = _checkpoint_note(data, sids, sid) is not None if kind == "json" else _png_ok(data)
+                if valid:
+                    return Milestone.CHECKPOINT
+        if failed:
+            raise StorageError("checkpoint unavailable")
+        return Milestone.RUNNER_ACCEPTED
 
     def _owe_activity(self, row: LaneRow) -> None:
         if self._streams_activity(row.runner):
@@ -1856,11 +2035,10 @@ class QaWorker:
         target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
         times = max(owed, 1) if closed else owed
         try:
-            if target.refused is not None:
-                self._note(row, f"replay log off ({target.refused})")
+            if target.refused is not None or not self._streams_activity(row.runner):
+                if target.refused is not None:
+                    self._note(row, f"replay log off ({target.refused})")
                 self._progress(row, unavailable=True)
-                polled, whole = times, True
-            elif activity is None and not self._gets_checkpoints(row.runner):
                 polled, whole = times, True
             else:
                 polled, whole = self._poll(row, repo, target, activity, times)
@@ -1887,20 +2065,35 @@ class QaWorker:
                         (polled, row.lane_id),
                     )
         except Exception as exc:
+            self._progress(row, unavailable=True)
             self.log(
                 f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
-                f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                f"{type(exc).__name__}: {_stream_error(row, exc)}"
             )
 
     def _poll(
         self, row: LaneRow, repo: str, target: telemetry.ReplayTarget,
         activity: Callable[[str], list[ActivityEntry]] | None, times: int,
     ) -> tuple[int, bool]:
-        stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
-        if stream is None:
-            self._progress(row, unavailable=True)
-            return 0, False
-        self._streams[row.lane_id] = stream
+        with self._stream_lock:
+            stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
+            if stream is None:
+                self._progress(row, unavailable=True)
+                return 0, False
+            self._streams[row.lane_id] = stream
+        if self._progress_only():
+            if stream.recorded:
+                return times, True
+            try:
+                milestone = self._live_stage(row, repo)
+            except Exception:
+                self._progress(row, unavailable=True)
+                self._note(row, "checkpoints unavailable")
+                return times, row.state not in OPEN
+            if milestone == Milestone.CHECKPOINT:
+                self._progress(row, milestone)
+                stream.recorded = True
+            return times, True
         replay = stream.replay
         if activity is not None and not stream.recorded:
             with self.queue.connect() as connection:
@@ -1911,9 +2104,10 @@ class QaWorker:
                 try:
                     entries = activity(row.agent_id)
                 except Exception as exc:
+                    self._progress(row, unavailable=True)
                     self.log(
                         f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
-                        f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                        f"{type(exc).__name__}: {_stream_error(row, exc)}"
                     )
                     continue
                 new_activity = False
@@ -1924,7 +2118,8 @@ class QaWorker:
                     observed_at = self.queue.now()
                     replay.emit(observed_at, entry.kind, text=replay.preview(entry.text), id=key)
                     if not replay.log.available:
-                        del self._streams[row.lane_id]
+                        self._progress(row, unavailable=True)
+                        self._end_stream(row)
                         return polled, False
                     stream.written.add(key)
                     if not new_activity:
@@ -1941,18 +2136,23 @@ class QaWorker:
         where = f"qa lane {row.lane_no} of {row.run_id}"
         storage = self.storage(repo)
         try:
-            prefix = lane_prefix(repo, row.run_id, row.lane_no) + LIVE_DIR
-            keys = storage.list_keys(prefix)
+            sids, pairs = _checkpoint_pairs(row, repo, storage)
         except (StorageError, ValueError) as exc:
-            self._note(row, f"checkpoints: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            self._progress(row, unavailable=True)
+            self._note(row, f"checkpoints: {type(exc).__name__}: {_stream_error(row, exc)}")
             return False
-        sids = {s_id(item): s_id(item) for item in row.scenarios} | {item: s_id(item) for item in row.scenarios}
-        pairs: dict[str, dict[str, str]] = {}
-        for key in keys:
-            if (found := _CHECKPOINT_KEY.fullmatch(key.removeprefix(prefix))) and found[1] in sids:
-                pairs.setdefault(sids[found[1]], {})[found[2]] = key
         closed = row.state not in OPEN
         replay = stream.replay
+
+        def fetch(key: str, cap: int) -> bytes | None:
+            try:
+                data = _fetch(storage, key, cap)
+            except StorageError:
+                self._progress(row, unavailable=True)
+                raise
+            if data is None:
+                self._progress(row, unavailable=True)
+            return data
 
         def wait(key: str) -> bool:
             if closed or key in stream.waited:
@@ -1963,6 +2163,7 @@ class QaWorker:
         def emit(kind: str, **fields: object) -> bool:
             replay.emit(self.queue.now(), kind, **fields)
             if not replay.log.available:
+                self._progress(row, unavailable=True)
                 self._end_stream(row)
                 return False
             stream.written.add(str(fields["id"]))
@@ -1979,25 +2180,23 @@ class QaWorker:
             image = None
             if "png" in pending and frame_key not in stream.written:
                 try:
-                    image = _fetch(storage, pending["png"], CHECKPOINT_IMAGE_CAP)
+                    image = fetch(pending["png"], CHECKPOINT_IMAGE_CAP)
                 except StorageError as exc:
                     if wait(pending["png"]):
                         continue
-                    self.log(f"{where}: checkpoint image for {sid} skipped ({_safe_log_detail(exc)})")
+                    self.log(f"{where}: checkpoint image for {sid} skipped ({_stream_error(row, exc)})")
                 else:
                     if image is not None and not _png_ok(image):
                         image = None
                         self.log(f"{where}: checkpoint image for {sid} skipped (not a PNG)")
             checkpoint = None
             if "json" in pending and not {sid, note_key} <= stream.written:
-                try:
-                    checkpoint = _checkpoint_note(_fetch(storage, pending["json"], CHECKPOINT_NOTE_CAP), sids, sid)
-                except StorageError:
-                    pass
+                with suppress(StorageError):
+                    checkpoint = _checkpoint_note(fetch(pending["json"], CHECKPOINT_NOTE_CAP), sids, sid)
                 if checkpoint is None:
                     self.log(f"{where}: checkpoint note for {sid} skipped")
-                else:
-                    self._progress(row, Milestone.CHECKPOINT)
+            if checkpoint is not None or image is not None:
+                self._progress(row, Milestone.CHECKPOINT)
             if checkpoint is not None and sid not in stream.written:
                 if not emit("scenario", id=sid, phase="end", result=checkpoint[0]):
                     return False
@@ -2037,18 +2236,23 @@ class QaWorker:
     def _open_stream(self, row: LaneRow, target: telemetry.ReplayTarget) -> LaneStream | None:
         path = target.directory / telemetry.REPLAY_LOG_NAME
         log = telemetry.EventLog(
-            path, log=lambda line: self._note(row, line), shared_root=target.shared_root, whole_lines=True
+            path, log=lambda _: self._note(row, "replay log off"), shared_root=target.shared_root, whole_lines=True
         )
         if not log.available:
             return None
         self._replay_notes.pop(row.lane_id, None)
         replay = telemetry.Replay(log, telemetry.Scrubber(self.environ))
-        replay.seq, written = _written(path)
+        try:
+            replay.seq, written = _written(path)
+        except Exception:
+            log.close()
+            raise
         return LaneStream(replay, written)
 
     def _end_stream(self, row: LaneRow) -> None:
         self._replay_notes.pop(row.lane_id, None)
-        stream = self._streams.pop(row.lane_id, None)
+        with self._stream_lock:
+            stream = self._streams.pop(row.lane_id, None)
         if stream is not None:
             stream.replay.log.close()
             if stream.frames is not None:
@@ -2144,18 +2348,58 @@ class QaWorker:
             connection.commit()
         self._log_stall(row)
 
+    def _post_boot_record(
+        self,
+        plan: RunPlan,
+        row: LaneRow,
+        config: qa_exploration.Config,
+        scenarios: tuple[Scenario, ...],
+    ) -> qa_exploration.Exploration | qa_exploration.Refused:
+        folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
+        data = _read_measurement(folder)
+        if data is None:
+            return qa_exploration.Refused("no post-boot receipt")
+        offer_status = data.get("offer")
+        if not isinstance(offer_status, str) or not offer_status.strip():
+            return qa_exploration.Refused("no post-boot receipt")
+        receipt = data.get("receipt")
+        if receipt is not None:
+            if not isinstance(receipt, Mapping) or not isinstance(receipt.get("binding"), Mapping):
+                return qa_exploration.Refused("no post-boot receipt")
+            stale = _stale_binding_fields(receipt["binding"], row)
+            if stale:
+                return qa_exploration.Refused(f"stale measurement ({', '.join(stale)})")
+        if offer_status != "offered":
+            reason = " ".join(qa_exploration._clean(offer_status).split())[:240]
+            return qa_exploration.Refused(f"declined: {reason}")
+        if not isinstance(receipt, Mapping):
+            return qa_exploration.Refused("no post-boot receipt")
+        manifest = _manifest_from_receipt(receipt, row)
+        if manifest is None:
+            return qa_exploration.Refused("no post-boot receipt")
+        offer = qa_exploration.offer(config, scenarios, manifest, plan.qa, kind=row.kind, attempt=row.attempt)
+        if not isinstance(offer, qa_exploration.Offer):
+            return qa_exploration.Refused(f"declined: {offer.reason}")
+        return qa_exploration.read(folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit)
+
     def _exploration_blocks(self, plan: RunPlan, rows: Sequence[LaneRow]) -> tuple[str, ...]:
         config = qa_exploration.config(plan.detail.exploration)
-        if config is None or self.environment_manifest is None:
+        if config is None:
             return ()
         blocks = []
         for row in head_lanes(rows):
             try:
-                _, _, offer = self._lane_inputs(plan, row, row.runner, config)
-                if not isinstance(offer, qa_exploration.Offer):
-                    continue
-                folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
-                record = qa_exploration.read(folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit)
+                if self.environment_manifest is not None:
+                    _, _, offer = self._lane_inputs(plan, row, row.runner, config)
+                    if not isinstance(offer, qa_exploration.Offer):
+                        continue
+                    folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
+                    record = qa_exploration.read(folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit)
+                else:
+                    scenarios = tuple(_scenario(plan.detail.live[item]) for item in row.scenarios)
+                    if not self._post_boot_eligible(plan, row, row.runner, config, scenarios):
+                        continue
+                    record = self._post_boot_record(plan, row, config, scenarios)
                 blocks.append(qa_exploration.render(record, lane=row.lane_no))
             except Exception as exc:
                 self.log(f"qa exploration {row.run_id} lane {row.lane_no}: {type(exc).__name__}")
@@ -2466,7 +2710,7 @@ class QaWorker:
     def _log_stream_opener(self, row: LaneRow) -> Callable[[str], _LogProc] | None:
         if row.runner != LOCAL_DOCKER_RUNNER or not row.agent_id:
             return None
-        if not self._environ().get(telemetry.REPLAY_ROOT_ENV):
+        if not self._environ().get(telemetry.REPLAY_ROOT_ENV) or self._progress_only():
             return None
         opener = getattr(self.runners.get(row.runner), "open_log_stream", None)
         return opener if callable(opener) else None
@@ -2677,6 +2921,25 @@ _PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 _ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
 
 
+def _stream_error(row: LaneRow, exc: Exception) -> str:
+    if row.state == "timed-out":
+        return "unavailable"
+    if isinstance(exc, (StorageError, ValueError)):
+        status = re.fullmatch(r"(list|fetch) qa/.*: ((?:HTTP )?[0-9]{3})", str(exc))
+        return f"{status[1]} qa/: {status[2]}" if status else "unavailable"
+    return _safe_log_detail(exc)
+
+
+def _checkpoint_pairs(row: LaneRow, repo: str, storage: Storage) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    prefix = lane_prefix(repo, row.run_id, row.lane_no) + LIVE_DIR
+    sids = {s_id(item): s_id(item) for item in row.scenarios} | {item: s_id(item) for item in row.scenarios}
+    pairs: dict[str, dict[str, str]] = {}
+    for key in storage.list_keys(prefix):
+        if (found := _CHECKPOINT_KEY.fullmatch(key.removeprefix(prefix))) and found[1] in sids:
+            pairs.setdefault(sids[found[1]], {})[found[2]] = key
+    return sids, pairs
+
+
 def _fetch(storage: Storage, key: str, cap: int) -> bytes | None:
     with tempfile.TemporaryDirectory() as scratch:
         dest = Path(scratch, "object")
@@ -2795,6 +3058,83 @@ def _upsert_lane_telemetry(
             max(0.0, now - row.started_at), replay.seq, str(replay.log.path.parent.absolute()), row.job_id,
             activity, 1 if browser else None,
         ),
+    )
+
+
+def _read_measurement(folder: Path) -> Mapping[str, object] | None:
+    exploration_dir = folder / "exploration"
+    path = folder / _MEASUREMENT_RECORD
+    if exploration_dir.is_symlink() or path.is_symlink() or not path.is_file():
+        return None
+    try:
+        if path.stat().st_size > qa_exploration.RECORD_CAP:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, Mapping) else None
+
+
+def _stale_binding_fields(binding: Mapping[str, object], row: LaneRow) -> tuple[str, ...]:
+    expected = (
+        ("revision", row.commit),
+        ("run_id", row.run_id),
+        ("lane", row.lane_id),
+        ("attempt", row.attempt),
+        ("runner", row.runner),
+        ("origin", "dispatched"),
+    )
+    changed = [
+        name for name, want in expected
+        if type(binding.get(name)) is not type(want) or binding.get(name) != want
+    ]
+    owner = binding.get("owner")
+    owner_ok = (
+        isinstance(owner, Mapping)
+        and type(owner.get("pid")) is int and owner["pid"] >= 1
+        and type(owner.get("started")) is int and owner["started"] >= 0
+        and valid_scratch_path(owner.get("root"), row.lane_id)
+    )
+    if not owner_ok:
+        changed.append("owner")
+    return tuple(changed)
+
+
+def _manifest_from_receipt(receipt: Mapping[str, object], row: LaneRow) -> EnvironmentManifest | None:
+    raw_caps = receipt.get("capabilities")
+    raw_manifest = receipt.get("manifest")
+    if not isinstance(raw_caps, Mapping) or not isinstance(raw_manifest, Mapping):
+        return None
+    if (
+        raw_manifest.get("runner") != row.runner
+        or raw_manifest.get("lane") != row.lane_id
+        or raw_manifest.get("run_id") != row.run_id
+        or raw_manifest.get("origin") != "dispatched"
+        or type(raw_manifest.get("complete")) is not bool
+    ):
+        return None
+    capabilities: list[caps.Capability] = []
+    statuses: dict[str, str] = {}
+    for name, entry in raw_caps.items():
+        if not isinstance(name, str) or not isinstance(entry, Mapping):
+            return None
+        status = entry.get("status")
+        if type(status) is not str or status not in (caps.MEASURED, caps.INAPPLICABLE):
+            return None
+        capabilities.append(caps.Capability(name, status))
+        statuses[name] = status
+    if set(statuses) != _RECEIPT_CAPABILITIES or raw_manifest.get("capabilities") != statuses:
+        return None
+    return EnvironmentManifest(
+        runner=row.runner,
+        lane=row.lane_id,
+        run_id=row.run_id,
+        capabilities=tuple(capabilities),
+        optional=(),
+        untestable=(),
+        complete=raw_manifest["complete"],
+        diagnostics=(),
+        origin="dispatched",
     )
 
 

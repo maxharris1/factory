@@ -149,6 +149,14 @@ enabled. Unknown keys inside qa.exploration always count as exploration
 problems, and with strict=False exploration problems warn and disable only
 qa.exploration without turning qa off.
 
+qa.allocation is an optional, inactive cloud-runner distribution (issue
+#5917): revision (an integer of at least 1) and weights, one {runner,
+weight} entry for each runner qa.runners names, each weight an integer from
+0 to 100 with a positive total. Weights are stored in QA_RUNNERS order,
+whatever order the YAML uses. It cannot be combined with shootout or with
+local-docker. Without it qa.runners keeps its order and its first runner
+stays primary.
+
 Unknown fields are errors by default, as check-config reads them. The
 poller, feeder and waiter read factory.md with strict=False (issue #288):
 an unknown field is a warning there, so a just-merged factory.md naming a
@@ -281,8 +289,11 @@ _QA_KEYS = {
     "timeout_minutes",
     "evidence",
     "exploration",
+    "allocation",
     *(name.replace("-", "_") for name in QA_RUNNERS),
 }
+_QA_ALLOCATION_KEYS = {"revision", "weights"}
+_QA_WEIGHT_KEYS = {"runner", "weight"}
 _QA_EXPLORATION_KEYS = {"enabled", "journeys", "minutes", "actions"}
 _JOURNEY_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _URL = re.compile(r"^https?://\S+$")
@@ -335,6 +346,12 @@ class QaExploration:
 
 
 @dataclass(frozen=True)
+class QaAllocation:
+    revision: int
+    weights: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
 class QaConfig:
     runners: tuple[QaRunner, ...]
     lane: QaLane
@@ -353,6 +370,7 @@ class QaConfig:
     timeout_minutes: int = 60
     evidence: QaEvidence = QaEvidence()
     exploration: QaExploration | None = None
+    allocation: QaAllocation | None = None
 
 
 @dataclass(frozen=True)
@@ -1347,6 +1365,9 @@ def _qa_config(
         problems.append(Finding("error", "qa.shootout needs two runners"))
     elif shootout and gate != "report":
         problems.append(Finding("error", "qa.shootout needs gate: report"))
+    allocation = None
+    if "allocation" in value:
+        allocation = _qa_allocation(value, shootout, problems, unknown)
     if required and value.get("profile") is None:
         problems.append(Finding("error", "missing required field 'qa.profile'"))
     profile = _qa_choice(value.get("profile"), "qa.profile", QA_PROFILES, problems)
@@ -1396,7 +1417,79 @@ def _qa_config(
         timeout_minutes=timeout_minutes,
         evidence=QaEvidence(video=video or "multi-step", trace=trace or "on-failure"),
         exploration=exploration,
+        allocation=allocation,
     )
+
+
+def _qa_allocation(
+    qa: dict, shootout: object, problems: list[Finding], unknown: str
+) -> QaAllocation | None:
+    value = qa["allocation"]
+    if not isinstance(value, dict):
+        problems.append(Finding("error", "qa.allocation must be a mapping"))
+        return None
+    start = len(problems)
+    problems.extend(_unknown(value, _QA_ALLOCATION_KEYS, "qa.allocation", unknown))
+    raw_runners = qa.get("runners")
+    listed = [name for name in raw_runners if name in QA_RUNNERS] if isinstance(raw_runners, list) else []
+    if shootout is True:
+        problems.append(Finding("error", "qa.allocation cannot be combined with qa.shootout"))
+    if "local-docker" in listed:
+        problems.append(Finding("error", "qa.allocation cannot be combined with local-docker"))
+    revision = value.get("revision")
+    if revision is None:
+        problems.append(Finding("error", "missing required field 'qa.allocation.revision'"))
+    else:
+        revision = _qa_int(revision, "qa.allocation.revision", 1, None, 0, problems)
+    weights = _qa_weights(value, listed, problems, unknown)
+    if any(item.severity == "error" for item in problems[start:]):
+        return None
+    return QaAllocation(revision=revision, weights=weights)
+
+
+def _qa_weights(
+    allocation: dict, listed: list[str], problems: list[Finding], unknown: str
+) -> tuple[tuple[str, int], ...]:
+    if "weights" not in allocation:
+        problems.append(Finding("error", "missing required field 'qa.allocation.weights'"))
+        return ()
+    raw = allocation["weights"]
+    if not isinstance(raw, list) or not raw:
+        problems.append(Finding("error", "qa.allocation.weights must be a non-empty list"))
+        return ()
+    start = len(problems)
+    named: set[str] = set()
+    weights: dict[str, int] = {}
+    for index, entry in enumerate(raw):
+        field = f"qa.allocation.weights[{index}]"
+        if not isinstance(entry, dict):
+            problems.append(Finding("error", f"{field} must be a mapping"))
+            continue
+        problems.extend(_unknown(entry, _QA_WEIGHT_KEYS, field, unknown))
+        for key in sorted(_QA_WEIGHT_KEYS - entry.keys()):
+            problems.append(Finding("error", f"missing required field '{field}.{key}'"))
+        runner, weight = entry.get("runner"), entry.get("weight")
+        if "runner" in entry and runner not in QA_RUNNERS:
+            problems.append(Finding("error", f"{field}.runner must be {_either(QA_RUNNERS)}"))
+            runner = None
+        elif runner in named:
+            problems.append(Finding("error", f"qa.allocation.weights names {runner} twice"))
+        elif runner is not None:
+            named.add(runner)
+            if runner not in listed:
+                problems.append(Finding("error", f"{field}.runner {runner} is not in qa.runners"))
+        if "weight" in entry and (not is_strict_int(weight) or not 0 <= weight <= 100):
+            problems.append(Finding("error", f"{field}.weight must be an integer from 0 to 100"))
+        elif runner in named and runner in listed and "weight" in entry:
+            weights[runner] = int(weight)
+    for name in listed:
+        if name not in named:
+            problems.append(Finding("error", f"qa.allocation.weights has no entry for {name}"))
+    if any(item.severity == "error" for item in problems[start:]):
+        return ()
+    if sum(weights.values()) <= 0:
+        problems.append(Finding("error", "qa.allocation.weights must sum to more than 0"))
+    return tuple((name, weights[name]) for name in QA_RUNNERS if name in weights)
 
 
 def _qa_runners(

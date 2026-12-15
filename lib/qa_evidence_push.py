@@ -7,7 +7,8 @@ moved into place only when whole. A run on the PC whose files have not
 changed since its last send to this destination and remote_dir
 (`.qa-push.json` beside the snapshot) is not sent again. A symlink, a
 hard-linked file or a folder outside the evidence root is never sent: the run
-is refused with one log line and the others still go. `plan()` decides which
+is refused with one log line and the others still go. A pruned run goes as
+its notice page alone, never its surviving files. `plan()` decides which
 runs leave the PC first (#921): runs gone from the box, then closed tickets'
 runs, oldest first, while over budget.
 """
@@ -32,7 +33,7 @@ from typing import NamedTuple
 from lib import epoch
 from lib.redact import redact
 from lib.dashboard_config import valid_remote_dir
-from lib.dashboard_pages.qa_evidence import run_page
+from lib.dashboard_pages.qa_evidence import PRUNED, RunContext, run_page, status_page
 from lib.dashboard_push import SEND_TIMEOUT_SECONDS, TEMP_SUFFIX, PushError, SshTransport
 from lib.qa_evidence import CLOSED_STATES, EvidenceRefused, RunFile, _open_root, _resolve, walk_run, write_run_tar
 from lib.qa_storage import check_id
@@ -57,16 +58,24 @@ class SettledRun(NamedTuple):
     ticket_closed: bool
     started_at: float
     rowid: int
+    context: RunContext
+    pruned: bool
 
 
 @dataclass(frozen=True)
 class Ready:
+    """A pruned run sends only its notice page: no root, folder or files."""
+
     real_root: str
-    root_fd: int
+    root_fd: int | None
     parts: tuple[str, ...]
     files: tuple[RunFile, ...]
     mark: str
     bytes: int
+    pruned: bool = False
+
+
+PRUNED_NOTICE = Ready("", None, (), (), "pruned", 0, pruned=True)
 
 
 @dataclass(frozen=True)
@@ -102,14 +111,19 @@ def settled_runs(connection: sqlite3.Connection) -> list[SettledRun]:
     closed = ", ".join(f"'{state}'" for state in CLOSED_STATES)
     epoch.register(connection)
     return [
-        SettledRun(run_id, repo, evidence_dir, bool(is_closed), epoch.read(started_at), rowid)
-        for run_id, repo, evidence_dir, is_closed, started_at, rowid in connection.execute(
+        SettledRun(
+            run_id, repo, evidence_dir, bool(is_closed), epoch.read(started_at), rowid,
+            RunContext(repo, ticket_id, round_no, state, result), bool(pruned),
+        )
+        for run_id, repo, evidence_dir, is_closed, started_at, rowid, ticket_id, round_no, state, result, pruned
+        in connection.execute(
             f"""
             SELECT r.run_id, r.repo, r.evidence_dir, EXISTS (
                 SELECT 1 FROM ticket_state s
                 WHERE lower(s.repo) = r.repo AND s.ticket_id = r.ticket_id
                     AND s.workflow_state IN ({closed})
-            ), r.started_at, r.rowid
+            ), r.started_at, r.rowid, r.ticket_id, r.round, r.state, r.result,
+                r.bucket_deleted_at IS NOT NULL
             FROM qa_runs r
             WHERE r.evidence_dir IS NOT NULL AND r.state NOT IN ('queued', 'running')
             ORDER BY {epoch.sql('r.started_at')} DESC, r.rowid DESC
@@ -132,14 +146,20 @@ def plan(
     budget_bytes: int | None,
 ) -> Plan:
     """What one push removes from the PC and sends to it. An empty `all_ids`
-    (no qa_runs rows read) names nothing, and a Held run is never named."""
+    (no qa_runs rows read) names nothing, and a Held run is never named. A
+    pruned run whose copy on the PC is not its notice leaves before any send,
+    so a deadline that stops the sends cannot leave its old files live."""
     local = {run.run_id: run.local for run in runs}
     remove = [
         run_id
         for run_id in pc
         if _nameable(run_id)
         and not isinstance(local.get(run_id), Held)
-        and ((all_ids and run_id not in all_ids) or isinstance(local.get(run_id), Gone))
+        and (
+            (all_ids and run_id not in all_ids)
+            or isinstance(ready := local.get(run_id), Gone)
+            or (isinstance(ready, Ready) and ready.pruned and sent.get(run_id) != ready.mark)
+        )
     ]
     newest_first = sorted(runs, key=lambda run: (run.started_at, run.rowid), reverse=True)
     sends = [
@@ -160,7 +180,7 @@ def plan(
                 break
             if run.evictable and isinstance(run.local, Ready) and run.run_id in size and _nameable(run.run_id):
                 total -= size.pop(run.run_id)
-                if run.run_id in pc:
+                if run.run_id in pc and run.run_id not in remove:
                     remove.append(run.run_id)
                 if run.run_id in sends:
                     sends.remove(run.run_id)
@@ -270,7 +290,8 @@ def _push_locked(
     state.sent = {run_id: mark for run_id, mark in state.sent.items() if run_id in pc}
     opened: dict[str, tuple[str, int | None]] = {}
     try:
-        runs = [_box_run(row, opened, roots, log) for row in settled_runs(connection)]
+        settled = settled_runs(connection)
+        runs = [_box_run(row, opened, roots, log) for row in settled]
         planned = plan(all_ids=all_ids, runs=runs, pc=pc, sent=state.sent, budget_bytes=budget_bytes)
         if planned.remove:
             transport.remote(remove_script(transport.remote_dir, planned.remove))
@@ -280,6 +301,7 @@ def _push_locked(
         if planned.over_budget:
             log("dashboard push: qa evidence stays over qa_budget_gib; nothing more can be removed for budget")
         local = {run.run_id: run.local for run in runs}
+        contexts = {row.run_id: row.context for row in settled}
         for run_id in planned.sends:
             if clock() - started >= deadline:
                 log("dashboard push: qa evidence deadline reached; the rest goes next push")
@@ -287,7 +309,10 @@ def _push_locked(
             ready = local[run_id]
             try:
                 script = upload_script(transport.remote_dir, run_id)
-                page = run_page(Path(ready.real_root, *ready.parts), run_id).encode()
+                if ready.pruned:
+                    page = status_page(run_id, PRUNED, contexts[run_id]).encode()
+                else:
+                    page = run_page(Path(ready.real_root, *ready.parts), run_id, contexts[run_id]).encode()
                 with tempfile.TemporaryFile() as spool:
                     write_run_tar(spool, ready.root_fd, ready.parts, ready.files, page)
                     size = spool.tell()
@@ -319,6 +344,8 @@ def _box_run(
 
 
 def _local(row: SettledRun, real_root: str, root_fd: int | None, log: Callable[[str], None]) -> Local:
+    if row.pruned:
+        return PRUNED_NOTICE
     if root_fd is None:
         return Held("evidence root not open")
     parts = _resolve(row.run_id, row.evidence_dir, real_root)

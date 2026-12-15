@@ -1,4 +1,5 @@
 import builtins
+import html
 import json
 import os
 import re
@@ -7,7 +8,9 @@ from pathlib import Path
 import pytest
 
 from lib import dashboard, exposure
-from lib.dashboard import render_page
+from lib.dashboard import render_page, render_static_assets
+from lib.dashboard_pages import accounts
+from lib.dispatch.qa import _arms
 from lib.factory_md import parse_factory_md
 from lib.role_router import (
     BUDGETS, BUILD_ROLES, KNOWN_HARNESSES, ROLE_SLOTS, ROUTING_PATH, WAITER_BOTS, RepoRouting, RoutingError,
@@ -16,7 +19,7 @@ from lib.role_router import (
 from lib.pstack_pin import ROOT
 from lib.wait import OWNING_BOTS
 from tests.test_dashboard import snapshot_for
-from tests.dashboard_test_support import _inner, _run_page, needs_node
+from tests.dashboard_test_support import POLL_HARNESS, _inner, _run_page, needs_node, run_harness
 
 ROUTING = """\
 budget: medium
@@ -696,3 +699,162 @@ def test_a_script_backed_waiter_is_opaque_not_cli_default(tmp_path: Path, waiter
     assert matrix["waiters"] == {"claude-bot": "opaque", "orchestrator": "opaque"}
     assert exposure.parsed(list(waiter), "claude") is None
     assert exposure.parsed(["claude-harness", "--model", "x"], "claude") == exposure.Chosen("x", exposure.UNKNOWN)
+
+
+QA_ROUTING = ROUTING.replace("  qa: inherit\n", """\
+  qa:
+    - harness: claude
+      model: claude-sonnet-4-6
+    - harness: cursor
+      model: grok-4.7-xhigh
+""")
+OUT_OF_100 = "Out of every 100 qa jobs"
+ALPHA_ORDER = "first claude-cloud (claude-sonnet-4-6) · then cursor-cloud"
+BETA_ORDER = "first cursor-cloud · then claude-cloud (claude-sonnet-4-6)"
+
+
+def _qa_block(runners: str, extra: str = "") -> str:
+    return (f"qa:\n  enabled: true\n  runners: [{runners}]\n{extra}  claude_cloud:\n    environment: qa-cloud\n"
+            "    model: claude-sonnet-4-6\n  cursor_cloud:\n    environment: qa-cursor\n  profile: none\n"
+            "  lane:\n    boot: npm run dev\n    base_url: http://127.0.0.1:3000\n")
+
+
+QA_REPOS = {
+    "org/alpha": _factory(_qa_block("claude-cloud, cursor-cloud")),
+    "org/beta": _factory(_qa_block("cursor-cloud, claude-cloud")),
+    "org/off": _factory(),
+}
+
+
+def _project(repo: str, status: str = "ok", reason: str | None = None) -> dict:
+    return {"repo": repo, "status": status, "tracker": "github" if status == "ok" else "unknown",
+            "ship": "merge" if status == "ok" else "unknown", "approver": None,
+            "rounds": {"low": 1, "high": 3} if status == "ok" else None, "reason": reason,
+            "read_age_seconds": None, "ready": None, "hold": None}
+
+
+def _qa_seat(model: str, share: int) -> dict:
+    return {"model": model, "listed": True, "on": True, "share": share, "flag": None}
+
+
+def qa_mix_snapshot(base: dict, tmp_path: Path, cursor_share: int = 95, repos: dict | None = None) -> dict:
+    repos = QA_REPOS if repos is None else repos
+    matrix = _matrix(tmp_path, QA_ROUTING, repos={repo: RepoRouting.of(c) for repo, c in repos.items()})
+    return {
+        **base,
+        "routing": matrix,
+        "projects": [_project("Org/Alpha"), _project("org/beta"), _project("org/off"),
+                     _project("org/new", "unknown", "not read by the poller yet")],
+        "mix": {"version": 3, "saved_at": base["generated_at_epoch"] - 60, "name": "cursor qa"},
+        "routing_editor": {
+            "state": "ok", "version": 3, "name": "cursor qa", "pools": {}, "catalog": {}, "saved_by": "max",
+            "saved_at": base["generated_at_epoch"] - 60, "audit": [],
+            "live": {"state": "missing", "since": None, "computed_at": None, "roles": None},
+            "rows": [
+                {"harness": "claude", "difficulty": "any", "build": _qa_seat("claude-opus-4-6", 100),
+                 "review": _qa_seat("claude-opus-4-6", 0), "qa": _qa_seat("claude-sonnet-4-6", 100 - cursor_share)},
+                {"harness": "codex", "difficulty": "any", "build": _qa_seat("gpt-5.4", 0),
+                 "review": _qa_seat("gpt-5.4", 100), "qa": {**_qa_seat(None, None), "listed": False, "on": False}},
+                {"harness": "cursor", "difficulty": "any", "build": {**_qa_seat(None, None), "on": False},
+                 "review": {**_qa_seat(None, None), "on": False}, "qa": _qa_seat("grok-4.7-xhigh", cursor_share)},
+            ],
+        },
+    }
+
+
+QA_ROW = re.compile(
+    r'<li class="mc-a-rt-qa-row" data-state="([a-z]+)" data-repo="([^"]+)"><b class="mc-a-rt-qa-repo">[^<]*</b>'
+    r'<span class="mc-a-rt-qa-src">([^<]*)</span><span class="mc-a-rt-qa-order">([^<]*)</span></li>'
+)
+
+
+def qa_policy(panel: str) -> list[tuple[str, ...]]:
+    return QA_ROW.findall(panel)
+
+
+def _qa_panel(tmp_path: Path, snapshot: dict, render: str) -> list[str]:
+    if render == "server":
+        view = accounts.routing_model(snapshot)
+        return [accounts.routing_panel(view, role) for role in ("qa", "build", "qa")]
+    out = run_harness(tmp_path, POLL_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "accounts",
+                      ["routing"], [step for role in ("qa", "build", "qa")
+                                    for step in (["press", ["data-role", role]], ["snap", ["routing"]])])
+    return [step["snap"]["routing"] for step in out["steps"] if "snap" in step]
+
+
+@pytest.mark.parametrize("render", BOTH)
+def test_qa_shows_each_projects_factory_md_runner_order_not_the_saved_share(
+    tmp_path: Path, base: dict, render: str,
+) -> None:
+    qa, build, qa_again = _qa_panel(tmp_path, qa_mix_snapshot(base, tmp_path), render)
+    assert qa_policy(qa) == [
+        ("configured", "Org/Alpha", "factory.md qa.runners", ALPHA_ORDER),
+        ("configured", "org/beta", "factory.md qa.runners", BETA_ORDER),
+        ("disabled", "org/off", "factory.md qa.runners", "cloud QA off"),
+        ("unknown", "org/new", "unknown", "not read by the poller yet"),
+    ]
+    text = accounts.ROUTING_CONFIG["text"]
+    for phrase in (text["qaLead"], text["qaShareNote"], text["qaFootApply"], accounts.ROUTING_CONFIG["rules"]["qa"]):
+        assert html.escape(phrase, quote=False) in qa
+    assert '<b class="mc-a-rt-val mc-a-rt-live">95%</b>' in qa
+    for promise in (OUT_OF_100, "of every 100 jobs", text["footApply"], "govern QA routing"):
+        assert promise not in qa
+    assert "mc-a-rt-qa" not in build and "Out of every 100 build jobs" in build
+    assert qa_policy(qa_again) == qa_policy(qa)
+
+
+@pytest.mark.parametrize("render", BOTH)
+@pytest.mark.parametrize("unread", ["no-runners-list", "routing-invalid"])
+def test_qa_runner_facts_missing_reads_unknown_never_off(tmp_path: Path, base: dict, render: str, unread: str) -> None:
+    snapshot = qa_mix_snapshot(base, tmp_path)
+    if unread == "no-runners-list":
+        for row in snapshot["routing"]["roles"]:
+            row.pop("runners", None)
+    else:
+        snapshot["routing"] = {"state": "invalid", "roles": [], "waiters": {}, "errors": ["broken"]}
+    qa = _qa_panel(tmp_path, snapshot, render)[0]
+    assert qa_policy(qa) == [
+        ("unknown", "Org/Alpha", "unknown", "runner order not read"),
+        ("unknown", "org/beta", "unknown", "runner order not read"),
+        ("unknown", "org/off", "unknown", "runner order not read"),
+        ("unknown", "org/new", "unknown", "not read by the poller yet"),
+    ]
+
+
+def test_the_panel_primary_is_the_runner_qa_dispatch_launches(tmp_path: Path, base: dict) -> None:
+    rows = qa_policy(accounts.routing_panel(accounts.routing_model(qa_mix_snapshot(base, tmp_path)), "qa"))
+    for repo, config in QA_REPOS.items():
+        shown = next(order for _, shown_repo, _, order in rows if shown_repo.lower() == repo)
+        arms = _arms(config.qa) if config.qa else ()
+        assert shown.startswith(f"first {arms[0][0]}") if arms else shown == "cloud QA off"
+
+
+SHOOTOUT_REPOS = {**QA_REPOS, "org/alpha": _factory(_qa_block("claude-cloud, cursor-cloud", "  gate: report\n  shootout: true\n"))}
+
+
+@pytest.mark.parametrize("render", BOTH)
+def test_qa_runner_labels_hold_whether_later_runners_fall_back_or_run_in_parallel(
+    tmp_path: Path, base: dict, render: str,
+) -> None:
+    qa = _qa_panel(tmp_path, qa_mix_snapshot(base, tmp_path, repos=SHOOTOUT_REPOS), render)[0]
+    shown = {repo.lower(): order for _, repo, _, order in qa_policy(qa)}
+    for repo, config in SHOOTOUT_REPOS.items():
+        if not config.qa:
+            continue
+        names = [runner.name for runner in config.qa.runners]
+        assert re.sub(r" \([^)]*\)", "", shown[repo]) == "first " + " · then ".join(names)
+        assert "primary" not in shown[repo] and "fallback" not in shown[repo]
+        arms = _arms(config.qa)
+        assert [name for name, _ in arms] == (names if config.qa.shootout else names[:1])
+    assert dict(_arms(SHOOTOUT_REPOS["org/alpha"].qa)) == {"claude-cloud": "primary", "cursor-cloud": "shootout"}
+    rule = html.escape(accounts.ROUTING_CONFIG["rules"]["qa"], quote=False)
+    assert rule in qa and "fallback" in rule and "qa.shootout" in rule and "parallel" in rule
+
+
+@pytest.mark.parametrize("render", BOTH)
+def test_qa_rule_never_promises_the_first_runner_launches(tmp_path: Path, base: dict, render: str) -> None:
+    qa = _qa_panel(tmp_path, qa_mix_snapshot(base, tmp_path, repos=SHOOTOUT_REPOS), render)[0]
+    rule = html.escape(accounts.ROUTING_CONFIG["rules"]["qa"], quote=False)
+    assert rule in qa
+    assert "always" not in rule.lower()
+    assert "first runner is the primary" in rule and "cannot launch" in rule

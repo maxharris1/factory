@@ -329,6 +329,9 @@ def chrome(binary: Path, size: tuple[int, int], timeout: float):
             browser.close()
 
 
+FAILED_QA_CELL = "qa 1 · failed"
+
+
 def by_text(selector: str, text: str) -> str:
     return f"[...document.querySelectorAll({json.dumps(selector)})].find(e => e.textContent.trim() === {json.dumps(text)})"
 
@@ -373,7 +376,7 @@ def journey(browser: Chrome, url: str, live_job: str, size: tuple[int, int], out
                  " && document.querySelector('#run-composer textarea.rv-input') !== null"
                  " && document.querySelector('#run-head .sd-badge')?.textContent.trim() === 'LIVE'", "qa-approver LIVE")
     browser.send("Page.navigate", url=f"{url}/ticket.html#t=maxharris1%2Ffactory%237")
-    browser.click(by_text("a.tb-pick[href*='%237&']", "qa r1 failed"), "qa r1 failed")
+    browser.click(by_text("a.tb-pick[href*='%237&']", FAILED_QA_CELL), FAILED_QA_CELL)
     return inspect(browser, url, size, out, started)
 
 

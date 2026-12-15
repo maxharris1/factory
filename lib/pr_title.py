@@ -93,6 +93,22 @@ def prefixed(source: str, title: str) -> str:
     return f"{source}: {rest}" if rest else source
 
 
+def initial_pr_title(repo: str, source: str, title: str) -> str:
+    if repo.casefold() != "maxharris1/factory":
+        return prefixed(source, title[:180])
+
+    candidate = prefixed(source, title)
+    if _CONVENTIONAL_TITLE.fullmatch(candidate) is None:
+        subject = candidate.partition(": ")[2] or "Implement ticket"
+        candidate = f"{source}: chore(factory): {subject}"
+    elif len(candidate) > TITLE_LIMIT and not _CONVENTIONAL_TITLE.fullmatch(candidate[:TITLE_LIMIT]):
+        kind, rest = candidate.split("(", 1)
+        scope, suffix = rest.split(")", 1)
+        scope_limit = max(1, TITLE_LIMIT - len(kind) - len(suffix) - 2)
+        candidate = f"{kind}({scope[:scope_limit]}){suffix}"
+    return candidate[:TITLE_LIMIT].rstrip()
+
+
 def label(repo: str, ticket_id: str, source: str | None, pr_number: str | None) -> str:
     """`owner/repo#115 (PR #116)`: the source issue first, the PR second."""
     first = source.removeprefix("#") if source else ticket_id

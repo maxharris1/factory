@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 import importlib.util
 import os
@@ -29,6 +30,9 @@ if [[ "${1:-}" == --now ]]; then
     shift
 fi
 unit="${1:-}"
+if [[ "$verb" == show ]]; then
+    unit="${!#}"
+fi
 if [[ -f "$dir/fail.$verb${unit:+.$unit}" ]]; then
     echo "Interactive authentication required." >&2
     exit 1
@@ -40,6 +44,12 @@ start() {
     done
 }
 case "$verb" in
+    show)
+        if [[ -f "$dir/replacement" ]]; then
+            mv "$dir/replacement" "$DASHBOARD_LIB_DIR/factory-dashboard-http.py"
+        fi
+        cat "$dir/show.$unit"
+        ;;
     daemon-reload) ;;
     is-active)
         state="$(cat "$dir/active.$unit" 2>/dev/null || echo inactive)"
@@ -115,6 +125,10 @@ class Units:
     def fail(self, *call: str) -> None:
         (self.dir / ".".join(("fail", *call))).touch()
 
+    def process(self, start: str, pid: int = 42) -> None:
+        (self.dir / f"show.{HTTP_UNIT}").write_text(
+            f"MainPID={pid}\nExecMainStartTimestamp={start}\n", encoding="utf-8")
+
     def calls(self) -> list[str]:
         log = self.dir / "calls.log"
         return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
@@ -126,21 +140,29 @@ class Units:
         return read("active", "inactive"), read("enabled", "disabled")
 
 
-def _listener(server_version: str) -> HTTPServer:
+class Listener(HTTPServer):
+    status = 200
+
+    def __init__(self, handler):
+        super().__init__(("127.0.0.1", 0), handler)
+        self.requests = []
+
+
+def _listener(server_version: str) -> Listener:
     class Handler(BaseHTTPRequestHandler):
         sys_version = ""
 
         def do_GET(self) -> None:
-            self.send_response(200)
+            self.send_response(server.status)
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
 
-        def log_message(self, format: str, *args: object) -> None:
-            pass
+        def log_request(self, *args) -> None:
+            server.requests.append((self.command, self.path, set(self.headers.keys())))
 
     Handler.server_version = server_version
-    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server = Listener(Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -348,7 +370,7 @@ def test_restart_refuses_a_disabled_unit_without_a_cutover(units: Units, app: HT
 def test_an_unknown_command_prints_usage_and_exits_2(units: Units, args: tuple[str, ...]) -> None:
     result = _run(units, *args)
     assert result.returncode == 2
-    assert "usage: dashboard-http-service.sh {install|status|restart|rollback}" in result.stderr
+    assert "usage: dashboard-http-service.sh {install|status|verify|restart|rollback}" in result.stderr
 
 
 REQUIRED_KEYS = ["TAILNET_IP", "DASHBOARD_DIR", "DASHBOARD_PORT"]
@@ -376,6 +398,7 @@ class Node:
         self.dashboard.chmod(0o700)
         self.unit_dir = root / "systemd"
         self.lib_dir = root / "lib"
+        self.proc = root / "proc"
         units.set(STATIC_UNIT, active="active", enabled="enabled")
         units.set(HTTP_UNIT, active="inactive", enabled="disabled")
 
@@ -388,6 +411,17 @@ class Node:
 
     def install(self, script: Path = SERVICE, **env: str) -> subprocess.CompletedProcess:
         return self._verb("install", script, **env)
+
+    def verify(self, code: int, verdict: str, **env: str) -> str:
+        result = self._verb("verify", SERVICE, DASHBOARD_PROC_DIR=str(self.proc), **env)
+        assert "SENTINEL" not in result.stdout + result.stderr
+        assert result.returncode == code, result.stdout + result.stderr
+        assert result.stdout.startswith("not live: " if code == 3 else "responsive: ")
+        if code != 3:
+            assert f"\nrelease: {verdict}:" in result.stdout
+        if verdict != "verified current":
+            assert "\nnext: " in result.stdout
+        return result.stdout
 
     def rollback(self, **env: str) -> subprocess.CompletedProcess:
         return self._verb("rollback", SERVICE, **env)
@@ -440,6 +474,145 @@ class Node:
 @pytest.fixture
 def node(tmp_path: Path, units: Units) -> Node:
     return Node(tmp_path, units)
+
+
+@pytest.fixture
+def deployed(node: Node, app: HTTPServer) -> Node:
+    _live(node.units)
+    node.write_env(app.server_port, DASHBOARD_APPROVER="SENTINEL-approver")
+    node.lib_dir.mkdir()
+    node.write_static_unit()
+    shutil.copyfile(UNIT, node.installed_unit)
+    shutil.copyfile(APP, node.installed_app)
+    (node.proc / "42").mkdir(parents=True)
+    (node.proc / "42/cmdline").write_bytes(b"python3\0-I\0" + bytes(node.installed_app) + b"\0")
+    node.units.process(f"@{int(node.installed_app.stat().st_ctime) + 60}")
+    return node
+
+
+def test_verify_distinguishes_current_older_installed_and_stale_process(deployed: Node) -> None:
+    node = deployed
+    node.installed_app.write_bytes(b"older handler")
+    status = node._verb("status", SERVICE)
+    assert status.returncode == 0 and status.stdout.startswith("live: ")
+    drift = node.verify(4, "drift")
+    assert "differs from trusted release" in drift and "restart does not copy" in drift
+
+    shutil.copyfile(APP, node.installed_app)
+    os.utime(node.installed_app, (1, 1))
+    changed = int(node.installed_app.stat().st_ctime)
+    node.units.process(f"@{changed - 1}.999999")
+    assert "predates" in node.verify(4, "drift")
+    node.units.process(str(changed))
+    assert "pid 42" in node.verify(0, "verified current")
+    os.utime(node.installed_app, (1, changed + 60.5))
+    node.units.process(f"@{changed + 60}.4")
+    assert "predates" in node.verify(4, "drift")
+    node.units.process(f"@{changed + 60}.6")
+    node.verify(0, "verified current")
+    (node.proc / "42/cmdline").write_bytes(b"python3\0/other/SENTINEL.py\0")
+    assert "cmdline" in node.verify(4, "drift")
+
+
+def test_verify_replacement_during_process_lookup_is_unknown(deployed: Node) -> None:
+    (deployed.units.dir / "replacement").write_bytes(b"other release")
+    assert "changed during verification" in deployed.verify(5, "unknown")
+
+
+def test_verify_absent_release_metadata_and_inaccessible_process_report_unknown(
+        deployed: Node, tmp_path: Path) -> None:
+    node = deployed
+    meta = tmp_path / "release"
+    assert "DASHBOARD_RELEASE_APP" in node.verify(5, "unknown", DASHBOARD_RELEASE_APP=str(meta))
+    for contents in (None, "sha256=SENTINEL", "sha256=" + "0" * 64 + "\nsha256=" + "1" * 64):
+        if contents is not None:
+            meta.write_text(contents)
+        assert "metadata" in node.verify(5, "unknown", DASHBOARD_RELEASE_META=str(meta))
+    digest = hashlib.sha256(APP.read_bytes()).hexdigest()
+    meta.write_text(f"release=dec11\nsha256={digest.upper()}\n")
+    node.units.process("Fri 2100-01-01 00:00:00 UTC")
+    node.verify(0, "verified current", DASHBOARD_RELEASE_META=str(meta), DASHBOARD_RELEASE_APP="missing")
+    for start, pid in [("", 42), ("invalid", 42), ("@123", 0)]:
+        node.units.process(start, pid)
+        assert "systemctl show" in node.verify(5, "unknown")
+    node.units.process("@2000000000")
+    cmdline = node.proc / "42/cmdline"
+    cmdline.write_bytes(b"")
+    assert "cmdline" in node.verify(5, "unknown")
+    cmdline.unlink()
+    assert "cmdline" in node.verify(5, "unknown")
+    node.units.fail("show", HTTP_UNIT)
+    assert "systemctl show" in node.verify(5, "unknown")
+    node.installed_app.unlink()
+    assert "installed app" in node.verify(5, "unknown")
+
+
+def test_verify_intentionally_pinned_deployments(deployed: Node, tmp_path: Path) -> None:
+    node = deployed
+    pin = node.lib_dir / "release-pin"
+    digest = hashlib.sha256(APP.read_bytes()).hexdigest()
+    pin.write_text(f"sha256={digest}\nreason=QA hold\n")
+    assert "pin" in node.verify(0, "verified current")
+    newer = tmp_path / "new.py"
+    newer.write_bytes(b"next release")
+    held = node.verify(0, "pinned", DASHBOARD_RELEASE_APP=str(newer))
+    assert "QA hold" in held and "differs from trusted" in held
+    assert "unavailable" in node.verify(0, "pinned", DASHBOARD_RELEASE_META="missing")
+    override = tmp_path / "pin"
+    assert "pin" in node.verify(5, "unknown", DASHBOARD_RELEASE_PIN_FILE=str(override))
+    override.write_text("sha256=" + "a" * 64)
+    assert "differs from pinned" in node.verify(4, "drift", DASHBOARD_RELEASE_PIN_FILE=str(override))
+    node.units.process("@1")
+    assert "predates" in node.verify(4, "drift")
+    node.units.fail("show", HTTP_UNIT)
+    assert "process" in node.verify(5, "unknown")
+    pin.write_text("reason=SENTINEL")
+    assert "pin" in node.verify(5, "unknown")
+
+
+def test_verify_not_live_and_unauthorized_http_responses(deployed: Node, app: Listener) -> None:
+    for app.status in (401, 403, 404):
+        deployed.verify(0, "verified current")
+    deployed.units.set(HTTP_UNIT, active="inactive")
+    assert HTTP_UNIT in deployed.verify(3, "not live")
+    assert len(app.requests) == 3
+
+
+def test_verify_is_read_only_no_secrets_no_account_or_unit_changes(
+        deployed: Node, tmp_path: Path, app: Listener) -> None:
+    node = deployed
+    secret = node.etc / "private"
+    secret.write_bytes(b"SENTINEL")
+    secret.chmod(0)
+    pin = tmp_path / "hold"
+    pin.write_text("sha256=" + hashlib.sha256(APP.read_bytes()).hexdigest())
+    old = tmp_path / "old.py"
+    old.write_bytes(b"old")
+    log = node.units.dir / "calls.log"
+    log.touch()
+
+    def snapshot():
+        return {p: (p.stat().st_mode, p.stat().st_mtime_ns,
+                    p.read_bytes() if p.is_file() and p != secret else None)
+                for p in tmp_path.rglob("*") if p != log}
+
+    node.lib_dir.chmod(0o555)
+    node.unit_dir.chmod(0o555)
+    try:
+        before = snapshot()
+        node.verify(0, "verified current")
+        node.verify(4, "drift", DASHBOARD_RELEASE_APP=str(old))
+        node.verify(0, "pinned", DASHBOARD_RELEASE_APP=str(old), DASHBOARD_RELEASE_PIN_FILE=str(pin))
+        node.verify(5, "unknown", DASHBOARD_RELEASE_META="missing")
+        assert snapshot() == before
+    finally:
+        node.lib_dir.chmod(0o755)
+        node.unit_dir.chmod(0o755)
+    assert app.requests == [("GET", "/", {"Host", "Accept-Encoding"})] * 4
+    assert not node.user_added()
+    assert all(call.split()[0] in ("is-active", "show") for call in node.units.calls())
+    assert node.units.state(HTTP_UNIT) == ("active", "enabled")
+    assert node.units.state(STATIC_UNIT) == ("inactive", "enabled")
 
 
 @pytest.fixture

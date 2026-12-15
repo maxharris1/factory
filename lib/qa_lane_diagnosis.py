@@ -102,6 +102,23 @@ _STATES = {
     "running": "active",
 }
 _IDENTITY = ("repo", "pr", "kind", "slice", "head")
+_ACTIVE_STATES = frozenset(state for state, outcome in _STATES.items() if outcome == "active")
+WARNING_STATUSES: tuple[str, ...] = (
+    "flagged",
+    "pending",
+    "cleared",
+    "censored",
+    "unaccepted",
+    "missing-acceptance-time",
+    "unavailable",
+    "ambiguous",
+)
+_FLAGGED_VERDICTS = {
+    "product": "late-product-report",
+    "no-result": "no-result-timeout",
+    "cancelled": "censored-cancellation",
+    "active": "still-active",
+}
 _TIMED = frozenset(OUTCOMES) - {"active", "unknown"}
 _LOST_OUTCOMES = _TIMED - {"product"}
 _MILESTONES_BY_NAME: dict[str, Milestone] = {m.name: m for m in Milestone}
@@ -203,6 +220,16 @@ class RecoveryReplay:
 
 
 @dataclass(frozen=True)
+class SlowAttemptWarning:
+    threshold_seconds: float
+    cutoff: str
+    attempts: int
+    status_counts: dict[str, int]
+    outcomes_by_status: dict[str, dict[str, int]]
+    stages_by_status: dict[str, dict[str, int]]
+
+
+@dataclass(frozen=True)
 class LaneDiagnosisReport:
     project: str
     since: str
@@ -212,6 +239,7 @@ class LaneDiagnosisReport:
     runners: dict[str, RunnerDiagnosis]
     delay_finding: DelayFinding
     recovery_replays: tuple[RecoveryReplay, ...]
+    slow_warning: SlowAttemptWarning | None = None
 
 
 @dataclass(frozen=True)
@@ -281,19 +309,19 @@ def _infer_obs_activity_observable(last: list[dict]) -> bool | None:
     explicit = [o["activity_observable"] for o in last if isinstance(o.get("activity_observable"), bool)]
     if explicit and len(set(explicit)) == 1:
         return explicit[0]
-    if all("activity_polls" in o for o in last):
+    if all("activity_polls" in o and o["runner"] != "claude-cloud" for o in last):
         flags = {o["activity_polls"] is not None for o in last}
         if len(flags) == 1:
             return flags.pop()
     return None
 
 
-def _resolve_attempt(lane_id: str, seen: list[dict], until: float) -> _ResolvedAttempt:
+def _resolve_attempt(lane_id: str, seen: list[dict], until: float, *, inclusive: bool = False) -> _ResolvedAttempt:
     identities = {tuple(str(o[key]).lower() if key == "repo" else o[key] for key in _IDENTITY) for o in seen}
     if len(identities) > 1 or not _valid_runner_history(seen):
         raise EvalLaneHealthError(f"lane {lane_id} changes identity between observations")
     timed = [o for o in seen if o["at"] is not None]
-    before = [o for o in timed if o["at"] < until]
+    before = [o for o in timed if o["at"] < until or (inclusive and o["at"] == until)]
     candidates = before or timed or seen
     last_at = max((o["at"] for o in candidates if o["at"] is not None), default=None)
     last = [o for o in candidates if o["at"] == last_at]
@@ -382,19 +410,33 @@ def _parse_progress_record(
     return Attempt(lane_id=lane_id, run_id=run_id, attempt=attempt_no, runner=runner), observed, None, observer
 
 
-def _index_progress(
+def _progress_variants(
     progress_records: Iterable[LaneProgress | Mapping[str, object]],
-) -> dict[tuple[str, str], _ProgressEntry | None]:
-    indexed: dict[tuple[str, str], _ProgressEntry | None] = {}
+) -> dict[tuple[str, str], list[_ProgressEntry]]:
+    variants: dict[tuple[str, str], list[_ProgressEntry]] = {}
     for raw in progress_records:
         parsed = _parse_progress_record(raw)
         if parsed is None:
             continue
-        key = (parsed[0].lane_id, parsed[0].runner)
-        if key not in indexed:
-            indexed[key] = parsed
-        elif indexed[key] != parsed:
-            indexed[key] = None
+        seen = variants.setdefault((parsed[0].lane_id, parsed[0].runner), [])
+        if parsed not in seen:
+            seen.append(parsed)
+    return variants
+
+
+def _agreed_progress(
+    variants: Mapping[tuple[str, str], list[_ProgressEntry]],
+    *,
+    at: float | None = None,
+) -> dict[tuple[str, str], _ProgressEntry | None]:
+    """One entry per attempt, or None where records disagree on evidence stamped at or before `at`."""
+    indexed: dict[tuple[str, str], _ProgressEntry | None] = {}
+    for key, entries in variants.items():
+        visible = [
+            (attempt, {m: ts for m, ts in observed.items() if at is None or ts <= at}, explicit, observer)
+            for attempt, observed, explicit, observer in entries
+        ]
+        indexed[key] = visible[0] if all(entry == visible[0] for entry in visible) else None
     return indexed
 
 
@@ -404,13 +446,14 @@ def _progress_before_cutoff(
     *,
     until: float,
     activity_observable_runners: frozenset[str],
+    inclusive: bool = False,
 ) -> LaneProgress | None:
     if entry is None:
         return None
     prog_attempt, observed, explicit_observable, observer = entry
     if prog_attempt.runner != attempt.runner:
         return None
-    before = {m: ts for m, ts in observed.items() if ts < until}
+    before = {m: ts for m, ts in observed.items() if ts < until or (inclusive and ts == until)}
     if not before:
         return None
     if explicit_observable is not None:
@@ -741,6 +784,104 @@ def _assess_delay_concentration(
     )
 
 
+def _slow_attempt_status(
+    attempt: _ResolvedAttempt,
+    seen: Iterable[dict],
+    entry: _ProgressEntry | None,
+    *,
+    conflicting: bool,
+    cutoff: float,
+    threshold: float,
+    activity_observable_runners: frozenset[str],
+) -> tuple[str, str | None]:
+    """Classify one attempt as an operator would have seen it at `cutoff`.
+
+    Only evidence stamped at or before the cutoff counts; a bundle or finish at
+    exactly acceptance + threshold preempts the warning.
+    """
+    if conflicting or attempt.outcome == "unknown":
+        return "ambiguous", None
+
+    def visible(at: float) -> LaneProgress | None:
+        return _progress_before_cutoff(
+            attempt,
+            entry,
+            until=at,
+            activity_observable_runners=activity_observable_runners,
+            inclusive=True,
+        )
+
+    progress = visible(cutoff)
+    if progress is None:
+        return "unavailable", None
+    accepted = progress.observed.get(Milestone.RUNNER_ACCEPTED)
+    if accepted is None:
+        status = "missing-acceptance-time" if max(progress.observed) > Milestone.RUNNER_ACCEPTED else "unaccepted"
+        return status, diagnose(progress).stage
+
+    alert_at = accepted + threshold
+    early = visible(min(alert_at, cutoff))
+    assert early is not None
+    stage = diagnose(early).stage
+    ends = sorted(
+        (o["at"] if o.get("finished_at") is None else o["finished_at"], o["state"] != "cancelled")
+        for o in seen
+        if o["at"] is not None and o["at"] <= cutoff and o["state"] not in _ACTIVE_STATES
+    )
+    bundle = early.observed.get(Milestone.BUNDLE)
+    if bundle is not None:
+        ends.append((bundle, True))
+    first_end = min(ends, default=None)
+    if first_end is not None and first_end[0] <= alert_at:
+        return ("cleared" if first_end[1] else "censored"), stage
+    return ("flagged" if alert_at <= cutoff else "pending"), stage
+
+
+def _assess_slow_attempts(
+    lane_ids: Sequence[str],
+    by_lane: Mapping[str, Mapping[str, dict]],
+    progress_variants: Mapping[tuple[str, str], list[_ProgressEntry]],
+    *,
+    cutoff: datetime,
+    threshold: float,
+    activity_observable_runners: frozenset[str],
+) -> SlowAttemptWarning:
+    statuses: Counter[str] = Counter()
+    outcomes: dict[str, Counter[str]] = defaultdict(Counter)
+    stages: dict[str, Counter[str]] = defaultdict(Counter)
+    cutoff_epoch = _epoch(cutoff)
+    progress_index = _agreed_progress(progress_variants, at=cutoff_epoch)
+    for lane_id in lane_ids:
+        seen = by_lane[lane_id]
+        attempt = _resolve_attempt(lane_id, [seen[k] for k in sorted(seen)], cutoff_epoch, inclusive=True)
+        key = (attempt.id, attempt.runner)
+        status, stage = _slow_attempt_status(
+            attempt,
+            seen.values(),
+            progress_index.get(key),
+            conflicting=key in progress_index and progress_index[key] is None,
+            cutoff=cutoff_epoch,
+            threshold=threshold,
+            activity_observable_runners=activity_observable_runners,
+        )
+        statuses[status] += 1
+        outcomes[status][attempt.outcome] += 1
+        if stage is not None:
+            stages[status][stage] += 1
+    return SlowAttemptWarning(
+        threshold_seconds=threshold,
+        cutoff=_iso_utc(cutoff),
+        attempts=len(lane_ids),
+        status_counts={s: statuses[s] for s in WARNING_STATUSES},
+        outcomes_by_status={
+            s: {o: outcomes[s][o] for o in OUTCOMES if outcomes[s][o]} for s in WARNING_STATUSES if statuses[s]
+        },
+        stages_by_status={
+            s: {g: stages[s][g] for g in STAGES if stages[s][g]} for s in WARNING_STATUSES if stages[s]
+        },
+    )
+
+
 def canonical_recovery_cases(
     *,
     required: frozenset[str] = DEFAULT_REQUIRED_CHECKS,
@@ -926,6 +1067,7 @@ def build_diagnosis(
     activity_observable_runners: Iterable[str] = DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS,
     min_concentration_samples: int = MIN_CONCENTRATION_SAMPLES,
     concentration_threshold: float = CONCENTRATION_SHARE_THRESHOLD,
+    slow_warning_seconds: float | None = None,
 ) -> LaneDiagnosisReport:
     obs_list = list(observations)
     start_epoch, stop_epoch = _epoch(since), _epoch(until)
@@ -947,7 +1089,8 @@ def build_diagnosis(
             lanes.setdefault(attempt.lane, []).append(attempt)
 
     reconciliation = _reconcile(census, lanes)
-    progress_index = _index_progress(progress_records)
+    progress_variants = _progress_variants(progress_records)
+    progress_index = _agreed_progress(progress_variants)
     observable_runners = frozenset(activity_observable_runners)
 
     runner_lanes: dict[str, list[list[_ResolvedAttempt]]] = defaultdict(list)
@@ -1114,6 +1257,18 @@ def build_diagnosis(
     )
     cases = canonical_recovery_cases() if recovery_cases is None else tuple(recovery_cases)
     replays = replay_recovery(cases)
+    slow_warning = (
+        None
+        if slow_warning_seconds is None
+        else _assess_slow_attempts(
+            [attempt.id for tries in lanes.values() for attempt in tries],
+            by_lane,
+            progress_variants,
+            cutoff=until,
+            threshold=slow_warning_seconds,
+            activity_observable_runners=observable_runners,
+        )
+    )
     return LaneDiagnosisReport(
         project=repo,
         since=_iso_utc(since),
@@ -1123,6 +1278,7 @@ def build_diagnosis(
         runners=runners_out,
         delay_finding=overall_finding,
         recovery_replays=replays,
+        slow_warning=slow_warning,
     )
 
 
@@ -1428,7 +1584,27 @@ def render_text(report: LaneDiagnosisReport) -> str:
         )
         lines.append(f"    evidence: {entry.evidence}")
         lines.append(f"    reason: {entry.reason}")
+    if report.slow_warning is not None:
+        lines.extend(["", *_render_slow_warning(report.slow_warning)])
     return "\n".join(lines) + "\n"
+
+
+def _render_slow_warning(warning: SlowAttemptWarning) -> list[str]:
+    lines = [
+        f"Slow attempt warning (opt-in): alert {warning.threshold_seconds:g}s after acceptance, "
+        f"cutoff {warning.cutoff}, {warning.attempts} attempts"
+    ]
+    for status in WARNING_STATUSES:
+        outcomes = warning.outcomes_by_status.get(status, {})
+        labels = _FLAGGED_VERDICTS if status == "flagged" else {}
+        line = f"  {status} {warning.status_counts[status]}/{warning.attempts}"
+        if outcomes:
+            line += ": " + ", ".join(f"{labels.get(o, o)}={c}" for o, c in outcomes.items())
+        stages = warning.stages_by_status.get(status)
+        if stages:
+            line += " | stages: " + ", ".join(f"{s}={c}" for s, c in stages.items())
+        lines.append(line)
+    return lines
 
 
 def _dist_to_dict(dist: DurationDistribution) -> dict[str, object]:
@@ -1458,7 +1634,7 @@ def _finding_to_dict(finding: DelayFinding) -> dict[str, object]:
 
 
 def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "project": report.project,
         "since": report.since,
         "until": report.until,
@@ -1516,3 +1692,14 @@ def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
             for entry in report.recovery_replays
         ],
     }
+    if report.slow_warning is not None:
+        warning = report.slow_warning
+        payload["slow_warning"] = {
+            "threshold_seconds": warning.threshold_seconds,
+            "cutoff": warning.cutoff,
+            "attempts": warning.attempts,
+            "status_counts": dict(warning.status_counts),
+            "outcomes_by_status": {k: dict(v) for k, v in warning.outcomes_by_status.items()},
+            "stages_by_status": {k: dict(v) for k, v in warning.stages_by_status.items()},
+        }
+    return payload

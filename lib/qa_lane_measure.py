@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -315,6 +316,19 @@ class _Unavailable(Exception):
     pass
 
 
+class DeadlineExceeded(TimeoutError):
+    pass
+
+
+def _remaining_seconds(deadline: float | None, clock: Callable[[], float]) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise DeadlineExceeded("lane measurement deadline exceeded")
+    return remaining
+
+
 def _default_read_owner(binding: LaneBinding, target: LaneTarget) -> ScratchOwner:
     pid = binding.owner.pid
     if target.handle is not None:
@@ -328,10 +342,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _default_http_get(url: str) -> int:
+def _default_http_get(url: str, *, timeout: float = _HTTP_TIMEOUT_SECONDS) -> int:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(urllib.request.Request(url, method="GET"), timeout=_HTTP_TIMEOUT_SECONDS) as response:
+        with opener.open(urllib.request.Request(url, method="GET"), timeout=timeout) as response:
             return int(response.status)
     except urllib.error.HTTPError as exc:
         exc.close()
@@ -413,7 +427,15 @@ def _is_loopback_http(url: str) -> bool:
     return loopback_origin(url) is not None
 
 
-def _probe_app_services(binding: LaneBinding, target: LaneTarget, probes: LaneProbes) -> tuple[str, str]:
+def _probe_app_services(
+    binding: LaneBinding,
+    target: LaneTarget,
+    probes: LaneProbes,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str, str]:
+    _remaining_seconds(deadline, clock)
     if target.base_url is None:
         return INAPPLICABLE, "no base_url configured"
     if not _is_loopback_http(target.base_url):
@@ -421,13 +443,22 @@ def _probe_app_services(binding: LaneBinding, target: LaneTarget, probes: LanePr
     try:
         owner = probes.read_owner(binding, target)
     except Exception as exc:
+        if isinstance(exc, DeadlineExceeded) or (deadline is not None and clock() >= deadline):
+            raise DeadlineExceeded("lane measurement deadline exceeded") from exc
         return UNAVAILABLE, f"scratch owner unavailable ({type(exc).__name__})"
     if owner != binding.owner:
         return UNAVAILABLE, "scratch owner changed"
+    remaining = _remaining_seconds(deadline, clock)
     try:
-        status = probes.http_get(target.base_url)
+        if remaining is not None and probes.http_get is _default_http_get:
+            status = _default_http_get(target.base_url, timeout=min(_HTTP_TIMEOUT_SECONDS, remaining))
+        else:
+            status = probes.http_get(target.base_url)
     except Exception as exc:
+        if isinstance(exc, DeadlineExceeded) or (deadline is not None and clock() >= deadline):
+            raise DeadlineExceeded("lane measurement deadline exceeded") from exc
         return UNAVAILABLE, f"http probe failed ({type(exc).__name__})"
+    _remaining_seconds(deadline, clock)
     if type(status) is not int or not 100 <= status <= 599:
         return UNAVAILABLE, "http probe returned invalid status"
     if 200 <= status < 300:
@@ -520,6 +551,8 @@ def _probe_artifacts(binding: LaneBinding, target: LaneTarget) -> tuple[str, str
             os.close(dir_fd)
     except _Unavailable as exc:
         return UNAVAILABLE, str(exc), None
+    except DeadlineExceeded:
+        raise
     except OSError as exc:
         return UNAVAILABLE, f"artifact probe failed ({_errno_name(exc)})", None
     return MEASURED, f"wrote and read back {size} bytes", raw
@@ -552,7 +585,14 @@ def _lane_document_problem(base_url: str, page: Any, main: Any) -> str | None:
     return None
 
 
-def _probe_browser(target: LaneTarget, probes: LaneProbes) -> tuple[str, str, dict[str, object] | None]:
+def _probe_browser(
+    target: LaneTarget,
+    probes: LaneProbes,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str, str, dict[str, object] | None]:
+    _remaining_seconds(deadline, clock)
     if not target.browser:
         return INAPPLICABLE, "browser not requested", None
     if target.base_url is None:
@@ -562,14 +602,22 @@ def _probe_browser(target: LaneTarget, probes: LaneProbes) -> tuple[str, str, di
     raw = None
     try:
         with probes.open_page() as page:
+            remaining = _remaining_seconds(deadline, clock)
             with qa_browser_evidence.capture_action(page, "navigate", expected=_BROWSER_EXPECTED) as raw:
-                main = page.goto(target.base_url)
+                if remaining is not None and remaining * 1000 < _BROWSER_TIMEOUT_MS:
+                    main = page.goto(target.base_url, timeout=remaining * 1000)
+                else:
+                    main = page.goto(target.base_url)
+            _remaining_seconds(deadline, clock)
             document_problem = _lane_document_problem(target.base_url, page, main)
     except Exception as exc:
+        if isinstance(exc, DeadlineExceeded) or (deadline is not None and clock() >= deadline):
+            raise DeadlineExceeded("lane measurement deadline exceeded") from exc
         if raw is None and isinstance(exc, ImportError):
             return UNAVAILABLE, f"no browser driver ({type(exc).__name__})", None
         report = None if raw is None else qa_browser_evidence.sanitize_report(raw)
         return UNAVAILABLE, f"browser probe failed ({type(exc).__name__})", report
+    _remaining_seconds(deadline, clock)
     report = qa_browser_evidence.sanitize_report(raw)
     instrumentation = report["instrumentation"]
     missing = [signal for signal in _REQUIRED_BROWSER_SIGNALS if instrumentation[signal] != MEASURED]
@@ -588,6 +636,8 @@ def _fixture_gate(binding: LaneBinding, target: LaneTarget) -> tuple[str, str] |
         return INAPPLICABLE, "no fixture database handle"
     try:
         qa_fixture_db.check(handle, env=target.env)
+    except DeadlineExceeded:
+        raise
     except Exception as exc:
         return UNAVAILABLE, f"fixture isolation refused ({type(exc).__name__})"
     if os.path.realpath(handle.root) != os.path.realpath(binding.owner.root):
@@ -605,6 +655,8 @@ def _probe_isolation(binding: LaneBinding, target: LaneTarget) -> _FixtureResult
     assert handle is not None and baseline is not None
     try:
         current = qa_fixture_db.aggregate(handle, env=target.env)
+    except DeadlineExceeded:
+        raise
     except Exception as exc:
         return UNAVAILABLE, f"fixture isolation failed ({type(exc).__name__})", None
     record = qa_fixture_db.evidence(handle, baseline, current)
@@ -614,22 +666,44 @@ def _probe_isolation(binding: LaneBinding, target: LaneTarget) -> _FixtureResult
     return MEASURED, f"{len(current)} tables match claim baseline", record
 
 
-def _probe_reset(binding: LaneBinding, target: LaneTarget, probes: LaneProbes) -> _ResetResult:
+def _probe_reset(
+    binding: LaneBinding,
+    target: LaneTarget,
+    probes: LaneProbes,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> _ResetResult:
+    _remaining_seconds(deadline, clock)
     gate = _fixture_gate(binding, target)
     if gate is not None:
         return *gate, None, None
     handle, raw_baseline, env = target.handle, target.baseline, target.env
     assert handle is not None and raw_baseline is not None
     baseline = dict(raw_baseline)
+    mutated = False
     try:
         before = qa_fixture_db.aggregate(handle, env=env)
+        _remaining_seconds(deadline, clock)
         probes.mutate(handle, env)
+        mutated = True
         if not qa_fixture_db.compare(before, qa_fixture_db.aggregate(handle, env=env)):
+            mutated = False
             return UNAVAILABLE, "probe mutation changed nothing", None, None
+        mutated = False
         probes.restore(handle, env)
+        _remaining_seconds(deadline, clock)
         after = qa_fixture_db.aggregate(handle, env=env)
     except Exception as exc:
+        if mutated and (deadline is None or clock() < deadline):
+            try:
+                probes.restore(handle, env)
+            except Exception:
+                pass
+        if isinstance(exc, DeadlineExceeded) or (deadline is not None and clock() >= deadline):
+            raise DeadlineExceeded("lane measurement deadline exceeded") from exc
         return UNAVAILABLE, f"fixture reset failed ({type(exc).__name__})", None, None
+    _remaining_seconds(deadline, clock)
     record = qa_fixture_db.evidence(handle, baseline, after)
     changed = qa_fixture_db.compare(baseline, after)
     if changed:
@@ -645,6 +719,8 @@ def measure(
     claims: Sequence[ClaimRequirement] = (),
     optional: Iterable[str] = (),
     probes: LaneProbes | None = None,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> LaneMeasurement:
     if not isinstance(binding, LaneBinding):
         raise ValueError("binding must be a LaneBinding")
@@ -664,12 +740,17 @@ def measure(
     if any(overlaps_production_state(Path(path), state_dirs) for path in paths):
         raise ValueError("scratch path leaves the lane or overlaps production state")
 
+    _remaining_seconds(deadline, clock)
     job = probe_job_for(binding.runner, qa, binding.lane, binding.run_id, browser=target.browser)
-    app_services = _probe_app_services(binding, target, probes)
-    browser_status, browser_reason, browser_report = _probe_browser(target, probes)
+    app_services = _probe_app_services(binding, target, probes, deadline=deadline, clock=clock)
+    browser_status, browser_reason, browser_report = _probe_browser(target, probes, deadline=deadline, clock=clock)
+    _remaining_seconds(deadline, clock)
     artifacts_status, artifacts_reason, artifact_dir = _probe_artifacts(binding, target)
+    _remaining_seconds(deadline, clock)
     isolation = _probe_isolation(binding, target)
-    reset_status, reset_reason, reset_record, reset_baseline = _probe_reset(binding, target, probes)
+    reset_status, reset_reason, reset_record, reset_baseline = _probe_reset(
+        binding, target, probes, deadline=deadline, clock=clock,
+    )
     results = {
         caps.APP_SERVICES: app_services,
         caps.BROWSER: (browser_status, browser_reason),

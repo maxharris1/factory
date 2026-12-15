@@ -56,7 +56,7 @@ from markdown_it.token import Token
 
 from lib.approve_rule import approve_refusal, open_blocking
 from lib.brief import brief_kind
-from lib.brief.common import BOTS, BriefError, detail_of, facts_of, finding_items
+from lib.brief.common import BOTS, BriefError, detail_of, facts_of, fix_finding_ids
 from lib.evidence.receipt import (
     VERSION as RECEIPT_VERSION,
     EvidenceReceipt,
@@ -266,11 +266,7 @@ def expected_for(job: Job, bot: str) -> Expected:
             if handoff == "verdict" and not facts.get("qa_evidence_check") and not facts.get("update")
             else ()
         ),
-        fix_findings=(
-            _ids((item["id"] for item in finding_items(detail)), _FINDING_ID)
-            if job.request.action == "fix"
-            else ()
-        ),
+        fix_findings=fix_finding_ids(detail) if job.request.action == "fix" else (),
     )
 
 
@@ -427,6 +423,11 @@ def _slim_job_request(
         if not isinstance(proof, list):
             raise ExpectedError("brief ## Job data 'proof' must be a list or null")
         detail_map["proof"] = proof
+    fix_findings = payload.get("fix_findings")
+    if fix_findings is not None:
+        if not isinstance(fix_findings, list) or not all(isinstance(item, str) for item in fix_findings):
+            raise ExpectedError("brief ## Job data 'fix_findings' must be a list of strings or null")
+        detail_map["evidence"] = {"findings": {"findings": [{"id": item, "text": item} for item in fix_findings]}}
     source = payload.get("source")
     if source is not None:
         if not isinstance(source, str):

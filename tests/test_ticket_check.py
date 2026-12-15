@@ -1361,14 +1361,15 @@ Show inbox empty state and document deployment steps.
     assert res.intake_accepted is True
     assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in res.criteria] == [
         ("ac-1", "qa", "qa-tag", "covered"),
-        ("ac-2", "review", "review-mapped", "not-applicable"),
+        ("ac-2", "review", "review-mapped", "uncovered"),
         ("ac-3", "review", "review-mapped", "not-applicable"),
         ("ac-4", "review", "review-default", "not-applicable"),
         (None, "operator", "ops-tag", "not-applicable"),
         (None, "operator", "ops-inferred", "not-applicable"),
     ]
-    assert res.uncovered_criteria == ()
+    assert [c.id for c in res.uncovered_criteria] == ["ac-2"]
     assert [(w.code, w.field) for w in res.warnings] == [
+        ("qa-gate-uncovered", "Acceptance criteria"),
         ("inferred-operator-criterion", "Acceptance criteria"),
     ]
     payload = json.loads(json.dumps(res.to_dict()))
@@ -1590,7 +1591,7 @@ Verify backlog filters.
     assert preview_ticket(out_of_scope_only, repo=REPO).warnings == ()
 
 
-def test_explicit_proof_mapping_and_backend_criteria_avoid_false_warnings() -> None:
+def test_proof_mapping_preserves_review_ownership_but_only_visible_claims_need_live_proof() -> None:
     fixed_4461 = """\
 Risk: low
 Plan first: no
@@ -1637,12 +1638,15 @@ An operator can read replay narration on a phone without losing the frame or the
         feature_ids=("dashboard-session-drawer",),
     )
     assert mapped_res.ok is True
-    assert mapped_res.warnings == ()
+    assert [(w.code, w.value) for w in mapped_res.warnings] == [
+        ("qa-gate-uncovered", "ac-3"),
+        ("qa-gate-uncovered", "ac-4"),
+    ]
     assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in mapped_res.criteria] == [
         ("ac-1", "qa", "qa-tag", "covered"),
         ("ac-2", "qa", "qa-tag", "covered"),
-        ("ac-3", "review", "review-mapped", "not-applicable"),
-        ("ac-4", "review", "review-mapped", "not-applicable"),
+        ("ac-3", "review", "review-mapped", "uncovered"),
+        ("ac-4", "review", "review-mapped", "uncovered"),
     ]
 
     mismatched_proof_section = BUG_DRAFT.replace(
@@ -1672,7 +1676,10 @@ An operator can read replay narration on a phone without losing the frame or the
         factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
         feature_ids=("dashboard-session-drawer",),
     )
-    assert [c.id for c in parenthetical_res.uncovered_criteria] == ["ac-4"]
+    assert [(c.id, c.assignment) for c in parenthetical_res.uncovered_criteria] == [
+        ("ac-3", "review-mapped"),
+        ("ac-4", "review-default"),
+    ]
 
     self_contained_same_page = fixed_4461.replace(
         "both key-step controls measure at least 44 CSS px tall.",
@@ -2086,10 +2093,17 @@ Verify button visibility via review proof mapping.
 """
     mapped_review_res = _assert_parser_parity(proof_mapped_review_ui, factory=factory, feature_ids=("upload-flow",))
     assert mapped_review_res.ok is True
-    assert mapped_review_res.warnings == ()
+    assert [(w.code, w.value) for w in mapped_review_res.warnings] == [
+        ("ui-no-executable-journey", None),
+        ("qa-gate-uncovered", "ac-1"),
+        ("qa-gate-uncovered", "ac-2"),
+    ]
+    for warning in mapped_review_res.warnings[1:]:
+        assert "add a `Features:` journey" in warning.message
+        assert "upload-flow" not in warning.message
     assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in mapped_review_res.criteria] == [
-        ("ac-1", "review", "review-mapped", "not-applicable"),
-        ("ac-2", "review", "review-mapped", "not-applicable"),
+        ("ac-1", "review", "review-mapped", "uncovered"),
+        ("ac-2", "review", "review-mapped", "uncovered"),
     ]
 
 
@@ -2156,6 +2170,108 @@ def _blocking_factory(gate: str = "block") -> FactoryConfig:
     return _factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate=gate)
 
 
+@pytest.mark.parametrize("split", [False, True], ids=["direct", "split"])
+@pytest.mark.parametrize(
+    ("journey", "live", "claim", "result", "requirement"),
+    [
+        (
+            "dashboard-qa-run",
+            "Open the drawer for a finished run. (req: frame, proof: live)",
+            "review: The run view shows a pruned notice instead of media. (req: pruned-reason, proof: page-test)",
+            "pruned notice",
+            "pruned-reason",
+        ),
+        (
+            "dashboard-mission-control",
+            "Open Routing and switch to QA.",
+            "review: The Routing panel shows the project's effective runner order.",
+            "effective runner order",
+            "ac-2",
+        ),
+        (
+            "dashboard-qa-lane",
+            "At 390 wide, the tap targets measure at least 44px.",
+            "At 1440 wide the three views are unchanged.",
+            "three views are unchanged",
+            "ac-2",
+        ),
+    ],
+    ids=["unavailable-run", "routing", "desktop"],
+)
+def test_review_visible_claim_handoffs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], split: bool,
+    journey: str, live: str, claim: str, result: str, requirement: str,
+) -> None:
+    from lib.commands.config import _check_ticket
+    from lib.followups import SplitPart, split_issue
+
+    qa = f"qa({journey}): {live}"
+    if split:
+        part = SplitPart("Dashboard", (f"ac-1: {qa}", f"ac-2: {claim}"), 80, ())
+        _, body = split_issue("5904", "https://example.test/plan", "77", 1, part, "low", (), (Journey(journey),))
+    else:
+        body = f"""\
+Risk: low
+Plan first: no
+Depends on: none
+Features: {journey}
+
+## Acceptance criteria
+- {qa}
+- {claim}
+"""
+    root = Path(__file__).resolve().parents[1]
+    draft = tmp_path / "draft.md"
+    draft.write_text(body, encoding="utf-8")
+    args = [
+        "--repo", REPO, "--draft", str(draft), "--handoffs", "--factory", str(root / "factory.md"),
+        "--features-dir", str(root / "skills/factory/verify-factory/features"),
+    ]
+    assert _check_ticket([*args, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["intake_accepted"] and payload["start_state"] == "building"
+    assert payload["proof_assignments"]["uncovered"] == ["ac-2"]
+    [warning] = payload["warnings"]
+    assert (warning["code"], warning["value"]) == ("qa-gate-uncovered", "ac-2")
+    message = warning["message"]
+    assert requirement in message and result in message and "assigned to review" in message
+    assert f"qa({journey}):" in message and "supporting proof" in message
+    handoffs = payload["handoffs"]
+    assert handoffs["review_owners"] == [
+        {"id": "ac-1", "kind": "qa", "journeys": [journey]},
+        {"id": "ac-2", "kind": "review", "journeys": []},
+    ]
+    assert claim in handoffs["brief"]
+    assert [(s["criterion"], s["pass_test"]) for s in handoffs["lane_pass_tests"]] == [("ac-1", live)]
+    assert _check_ticket(args) == 0
+    text = capsys.readouterr().out
+    assert message in text and "ac-2 [review]" in text
+
+
+def test_review_visible_claim_names_the_missing_result_until_a_matching_live_check_is_reachable() -> None:
+    body = """\
+Risk: low
+Plan first: no
+Depends on: none
+Features: dashboard-qa-run
+
+## Acceptance criteria
+- review: The run page shows `Run unavailable`. (req: reason, proof: page-test)
+- qa(dashboard-qa-run): Open a pruned run and check its message. (req: reason, proof: live)
+"""
+    missing = preview_ticket(body, repo=REPO, factory=_blocking_factory(), feature_ids=())
+    [warning] = [w for w in missing.warnings if w.code == "qa-gate-uncovered"]
+    assert warning.value == "ac-1" and "Run unavailable" in warning.message
+    assert "missing from the feature map" in warning.message
+
+    paired = _assert_parser_parity(body, factory=_blocking_factory(), feature_ids=("dashboard-qa-run",))
+    assert paired.warnings == ()
+    [review] = paired.review_criteria
+    assert (review.id, review.assignment, review.journeys) == ("ac-1", "review-mapped", ())
+    assert review.qa_gate_reason and "ac-2" in review.qa_gate_reason
+    assert [c.id for c in paired.covered_criteria] == ["ac-2"]
+
+
 @pytest.mark.parametrize(
     ("draft", "expected", "uncovered", "journey"),
     [
@@ -2193,7 +2309,8 @@ def test_mixed_ui_tickets_name_each_omitted_visible_check_with_a_correction(
         assert evidence in message
         assert "qa.gate: block" in message
         assert f"`qa({journey}):`" in message
-        assert "`review:`" in message
+        assert "supporting proof" in message
+        assert "or prefix `review:`" not in message
 
 
 @pytest.mark.parametrize(

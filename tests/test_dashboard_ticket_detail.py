@@ -422,8 +422,9 @@ def test_two_live_jobs_whose_shown_ids_collide_open_their_own_records(tmp_path: 
         key = f"{repo}#7"
         view = _story_view(tmp_path, snapshot, key)
         assert f'data-ticket="{key}"' in view, key
-        assert f'{action} claude live' in view, key
-        assert f'{other} claude live' not in view, key
+        cells = [html.unescape(re.sub(r"<[^>]+>", "", cell))
+                 for cell in re.findall(r'<li class="tb-cell(?! tb-then)[^"]*"[^>]*>(.*?)</li>', view)]
+        assert cells == [f"{action} claude · live"], key
         assert f'data-px-key="job-{job_id}"' in _run_view(view), key
 
 

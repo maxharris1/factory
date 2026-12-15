@@ -1539,9 +1539,29 @@ def test_bot_for_job_and_expected_error_hierarchy() -> None:
         (_job("fix", detail={"pr_number": 7}), "claude-bot"),
         (_job("fix", detail={"pr_number": 7, "proof": to_detail(REVIEW_ITEMS[:1])}), "claude-bot"),
         (_job("fix", detail={"pr_number": 7, "kind": "rebase"}), "claude-bot"),
+        (
+            _job(
+                "fix",
+                detail={
+                    "pr_number": 7,
+                    "evidence": {
+                        "findings": {
+                            "findings": [
+                                {"id": "f-2", "text": "f-2. Owner: brief. Rule: ac-3 needs Owner: qa."},
+                                {"id": "f-1", "text": "f-1: the poller writes the row directly."},
+                            ]
+                        }
+                    },
+                },
+            ),
+            "claude-bot",
+        ),
         (_job("update-from-main", detail={"pr_number": 7, "gitBranchName": "factory/issue-7"}), "claude-bot"),
     ],
-    ids=["build-proof", "plan-r1", "plan-r2", "review", "review-qa-evidence", "fix", "fix-proof", "fix-rebase", "update-from-main"],
+    ids=[
+        "build-proof", "plan-r1", "plan-r2", "review", "review-qa-evidence", "fix", "fix-proof", "fix-rebase",
+        "fix-findings", "update-from-main",
+    ],
 )
 def test_expected_from_brief_round_trips_render_brief(job: Job, bot: str) -> None:
     rendered = render_brief(job, bot=bot, context=None, factory_root="/srv/orch/factory")
@@ -1634,13 +1654,16 @@ def test_expected_from_brief_parses_slim_payloads(bot: str, payload: dict[str, o
         (["- job id: job-42", "- bot: codex-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "review", "source": 123}),
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "plan", "round": "3/2"}),
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "proof": "ac-1"}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "fix", "fix_findings": "f-1"}),
+        (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "fix", "fix_findings": [1]}),
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "detail": {"pr_number": 7}}),
         (["- job id: job-42", "- bot: claude-bot"], {"job_id": "job-42", "repo": "owner/repo", "action": "build", "recipient": "claude"}),
         (["- job id: job-42", "- bot: claude-bot"], {"repo": "owner/repo", "action": "build"}),
     ],
     ids=[
         "mismatched-job-id", "missing-bot", "unknown-bot", "qa-wrong-bot", "bool-pr", "non-str-base",
-        "non-str-branch", "non-str-source", "invalid-plan-round", "non-list-proof", "detail-in-slim", "hybrid-slim-legacy",
+        "non-str-branch", "non-str-source", "invalid-plan-round", "non-list-proof", "non-list-fix-findings",
+        "non-str-fix-finding", "detail-in-slim", "hybrid-slim-legacy",
         "missing-both-discriminators",
     ],
 )

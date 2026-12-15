@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from dataclasses import replace
@@ -46,6 +47,7 @@ from lib.handoff_check import (
     ReceiptContext,
     ReusedReceiptRef,
     body_problems,
+    expected_for,
     expected_from_brief,
     validate_handoff_delta,
 )
@@ -1364,3 +1366,249 @@ def test_remote_completion_marker_survives_compact_and_legacy_briefs(
     _, body = _multi_round_comments(legacy=legacy)[2]
     transcript = f"Posted the handoff.\n\n{body}\nORCH-HANDOFF: 123456\n"
     assert handoff_marker(transcript) == "123456"
+
+
+FIX_PROOF = [{"id": "ac-1", "kind": "review", "journeys": []}]
+DELTA_LINE = "If you post a `## Handoff delta`, its `fixes` need one entry for each of "
+NO_FALSE_ASKS = ("edit the brief", "edit the trusted brief", "empty commit", "commit an empty", "claim a pass")
+
+
+def _code_text(finding: str) -> str:
+    return f"{finding}: the poller writes the row directly. Rule: every write goes through the queue."
+
+
+def _brief_text(finding: str) -> str:
+    return f"{finding}. Owner: brief. Rule: ac-3 needs Owner: qa instead of Owner: review; only the brief can change it."
+
+
+def _finding_item(finding: str, text: str) -> dict[str, object]:
+    return {"id": finding, "rule": None, "text": text, "round": 1, "url": VERDICT_URL_1}
+
+
+def _mixed_fix_job(items: list[dict[str, object]], *, fix_delta: FixDelta | None = None, **extra: object):
+    snap = _snapshot()
+    ctx = build_role_context("fix", CanonicalFacts(intent=snap, fix_delta=fix_delta or FixDelta(head=HEAD_1, round="2/3")))
+    detail = {
+        "instruction": VERDICT_URL_1,
+        "round": "2/3",
+        "proof": FIX_PROOF,
+        "brief": "Ticket prose quoting an old verdict: [blocking] f-9: not a finding of this job.",
+        "evidence": _evidence(
+            findings={"findings": items, "reviewed_head": HEAD_1, "reviewed_base": None, "verdict_url": VERDICT_URL_1}
+        ),
+        "role_context": role_context.to_record(ctx),
+        **extra,
+    }
+    return _job("fix", "claude", 1, HEAD_1, detail)
+
+
+def _render_fix(job) -> str:
+    return render_brief(job, bot="claude-bot", context=_context_factory(), factory_root="/srv/orch/factory")
+
+
+def _delta_line(brief: str) -> str:
+    return next(line for line in brief.splitlines() if line.startswith(DELTA_LINE))
+
+
+def _named(text: str) -> list[str]:
+    return re.findall(r"`(f-[0-9]+)`", text)
+
+
+MIXED_ORDERS = [
+    pytest.param("f-1", "f-2", id="code-first"),
+    pytest.param("f-2", "f-1", id="brief-first"),
+]
+
+
+def _mixed_items(code: str, owned: str) -> list[dict[str, object]]:
+    items = [_finding_item(code, _code_text(code)), _finding_item(owned, _brief_text(owned))]
+    return sorted(items, key=lambda item: str(item["id"]))
+
+
+@pytest.mark.parametrize(("code", "owned"), MIXED_ORDERS)
+def test_mixed_code_and_brief_owned_findings_name_every_id_in_both_orders(code: str, owned: str) -> None:
+    job = _mixed_fix_job(_mixed_items(code, owned))
+    brief = _render_fix(job)
+    line = _delta_line(brief)
+    required, ownership = line.split("; the pre-post check rejects a delta that omits one.")
+
+    assert expected_for(job, "claude-bot").fix_findings == ("f-1", "f-2")
+    assert _named(required) == ["f-1", "f-2"]
+    assert _named(ownership) == [owned]
+    assert "The brief owns" in ownership and '`"result": "blocked"`' in ownership
+    assert "f-9" not in line
+    assert brief.count(_code_text(code)) == 1
+    assert brief.count(_brief_text(owned)) == 1
+    assert "with one `fixes` entry per finding id listed above" in brief
+    assert expected_from_brief(brief, job.id).fix_findings == ("f-1", "f-2")
+
+
+def _check_handoff(tmp_path: Path, brief: str, job_id: str, handoff: str) -> subprocess.CompletedProcess[str]:
+    brief_file = tmp_path / "brief.md"
+    handoff_file = tmp_path / "handoff.md"
+    brief_file.write_text(brief, encoding="utf-8")
+    handoff_file.write_text(handoff, encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, "bin/orch", "check-handoff", "--brief", str(brief_file), "--job-id", job_id, "--file", str(handoff_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _fix_handoff(fixes: tuple[HandoffFixDelta, ...]) -> str:
+    return render_fix_handoff(
+        bot="claude-bot",
+        head=HEAD_1,
+        summary="Corrected the queue write; the brief-owned coverage finding stays open for its owner.",
+        proofs=(ReadyProofEntry(id="ac-1", kind="review", command=PYTEST_COMMAND, output="14 passed"),),
+        fixes=fixes,
+    )
+
+
+def _code_fix(finding: str, result: str = "unverified") -> HandoffFixDelta:
+    return HandoffFixDelta(finding=finding, change="route the write through the queue", result=result, evidence_revision=HEAD_1)
+
+
+def _blocked(finding: str, result: str = "blocked") -> HandoffFixDelta:
+    return HandoffFixDelta(finding=finding, change="no PR change: the brief owns it", result=result, evidence_revision=HEAD_1)
+
+
+@pytest.mark.parametrize(("code", "owned"), MIXED_ORDERS)
+def test_mixed_fix_delta_passes_pre_post_check_and_omission_names_missing_id(
+    tmp_path: Path, code: str, owned: str
+) -> None:
+    job = _mixed_fix_job(_mixed_items(code, owned))
+    brief = _render_fix(job)
+    expected = expected_from_brief(brief, job.id)
+
+    complete = _fix_handoff((_code_fix(code), _blocked(owned)))
+    check = _check_handoff(tmp_path, brief, job.id, complete)
+    assert check.returncode == 0, check.stdout + check.stderr
+    parsed = validate_handoff_delta(complete, expected_findings=expected.fix_findings)
+    assert parsed.delta is not None
+    assert {fix.finding: fix.result for fix in parsed.delta.fixes} == {code: "unverified", owned: "blocked"}
+
+    for kept, missing_id in ((_code_fix(code), owned), (_blocked(owned), code)):
+        check = _check_handoff(tmp_path, brief, job.id, _fix_handoff((kept,)))
+        assert check.returncode != 0
+        assert f"fix delta omits original finding {missing_id}" in check.stdout + check.stderr
+
+    check = _check_handoff(tmp_path, brief, job.id, _fix_handoff((_code_fix(code), _blocked(owned, "pass"))))
+    assert check.returncode != 0
+    assert f"passing fix for {owned} must reference at least one verified receipt" in check.stdout + check.stderr
+
+
+def test_fix_finding_guidance_keeps_the_legacy_no_delta_contract(tmp_path: Path) -> None:
+    job = _mixed_fix_job(_mixed_items("f-1", "f-2"))
+    brief = _render_fix(job)
+    legacy = _fix_handoff(())
+    assert "## Handoff delta" not in legacy
+    check = _check_handoff(tmp_path, brief, job.id, legacy)
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert not any(phrase in brief for phrase in NO_FALSE_ASKS)
+
+
+def test_fix_finding_guidance_follows_evidence_over_a_stale_compact_context() -> None:
+    stale = FixDelta(
+        head=HEAD_1,
+        round="2/3",
+        open_findings=(Finding("f-3", None, "f-3: an earlier round's finding.", 1, VERDICT_URL_1),),
+    )
+    job = _mixed_fix_job(_mixed_items("f-1", "f-2"), fix_delta=stale)
+    brief = _render_fix(job)
+    assert _named(_delta_line(brief)) == ["f-1", "f-2", "f-2"]
+    assert expected_from_brief(brief, job.id).fix_findings == ("f-1", "f-2")
+
+
+def test_unverified_code_correction_passes_and_unproven_pass_still_fails(tmp_path: Path) -> None:
+    job = _mixed_fix_job([_finding_item("f-1", _code_text("f-1"))])
+    brief = _render_fix(job)
+    assert "The brief owns" not in _delta_line(brief)
+    assert _check_handoff(tmp_path, brief, job.id, _fix_handoff((_code_fix("f-1"),))).returncode == 0
+    failed = _check_handoff(tmp_path, brief, job.id, _fix_handoff((_code_fix("f-1", "pass"),)))
+    assert failed.returncode != 0
+    assert "passing fix for f-1 must reference at least one verified receipt" in failed.stdout + failed.stderr
+
+
+def test_closed_and_follow_up_findings_are_not_required() -> None:
+    def verdict(round_text: str, head: str, findings: tuple[VerdictFinding, ...]) -> str:
+        return render_verdict_handoff(
+            bot="codex-bot",
+            round_text=round_text,
+            head=head,
+            ac="unmet",
+            verdict="REVISE",
+            risk="low",
+            criteria=(CriterionVerdict("ac-1", "unmet", "review", "Coverage is disputed"),),
+            findings=findings,
+            could_delete="nothing",
+            changed_lines=40,
+            plan_estimate=100,
+        )
+
+    r1 = verdict("1/3", HEAD_1, (VerdictFinding("f-1", "blocking", "The poller writes the row directly"),))
+    r2 = verdict(
+        "2/3",
+        HEAD_2,
+        (
+            VerdictFinding("f-1", "closed", "The write goes through the queue"),
+            VerdictFinding("f-2", "blocking", "Owner: brief. Rule: ac-3 needs Owner: qa"),
+            VerdictFinding("f-3", "follow-up", "Rename the helper later"),
+        ),
+    )
+    comments = (
+        Comment(id="101", author="codex-app[bot]", body=r1, created_at=1_700_000_100.0, url=VERDICT_URL_1),
+        Comment(id="103", author="codex-app[bot]", body=r2, created_at=1_700_000_300.0, url=VERDICT_URL_2),
+    )
+    found = findings_evidence(
+        comments=comments,
+        trusted_logins={"github": {"codex-app[bot]": frozenset({"codex-bot"})}},
+        reviewers={"codex-bot"},
+        current_round=3,
+        bases={},
+    )
+    items = [_finding_item(item.id, item.text) for item in found.findings]
+    job = _mixed_fix_job(items)
+    brief = _render_fix(job)
+    line = _delta_line(brief)
+    assert _named(line) == ["f-2", "f-2"]
+    assert "The brief owns `f-2`" in line
+    assert expected_for(job, "claude-bot").fix_findings == ("f-2",)
+
+
+def test_same_id_raised_with_and_without_owner_is_a_builder_finding() -> None:
+    items = [_finding_item("f-1", _brief_text("f-1")), _finding_item("f-1", _code_text("f-1"))]
+    line = _delta_line(_render_fix(_mixed_fix_job(items)))
+    assert _named(line) == ["f-1"]
+    assert "The brief owns" not in line
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param(
+            {
+                "instruction": "failed: pytest",
+                "evidence": _evidence(ci={"failed_checks": ["pytest"], "runs": [], "jobs": []}),
+            },
+            id="ci-only",
+        ),
+        pytest.param(
+            {
+                "instruction": "comment:901",
+                "qa_findings": {"link": "comment:901", "evidence_link": "https://example.test/run/1", "failed": ["qa-1"]},
+                "evidence": _evidence(),
+            },
+            id="qa-only",
+        ),
+    ],
+)
+def test_ci_and_qa_only_fixes_render_no_finding_ids(extra: dict[str, object]) -> None:
+    job = _mixed_fix_job([], **extra)
+    brief = _render_fix(job)
+    assert DELTA_LINE not in brief
+    assert "fix_findings" not in brief
+    assert "per finding id listed above" not in brief
+    assert expected_from_brief(brief, job.id).fix_findings == ()
+    assert not any(phrase in brief for phrase in NO_FALSE_ASKS)

@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
@@ -41,11 +42,12 @@ from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
 from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
-    BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
+    BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
     audited, decide, newest,
     plan_slices, qa_id, render_comment, s_id, save_name, _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
+from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, report_to_dict
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
@@ -1400,6 +1402,234 @@ def test_failure_on_a_new_journey_is_blocking_with_no_base_check(tmp_path: Path)
         lab.only_comment()
     )
     assert "[follow-up]" not in lab.only_comment()
+
+
+def test_timed_out_base_check_keeps_head_failure_and_withholds_regression_claim(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    lab.head_outcome["qa-2"] = "failed"
+    lab.silent.add((1, 1))
+    lab.tick(4)
+    lab.run.now[0] += 300
+    lab.tick(2)
+
+    decision, expected = _decided_comment(lab)
+    comment = lab.only_comment()
+    assert comment == expected
+    assert decision.result == "BLOCKED"
+    assert decision.cause is None
+    assert lab.header()["result"] == "BLOCKED"
+    assert "cause" not in lab.header()
+    assert decision.table == (("qa-1", "ac-1", "Verified"), ("qa-2", "ac-2", "Failed"))
+    assert "| qa-1 | ac-1 | Verified |" in comment and "| qa-2 | ac-2 | Failed |" in comment
+    assert "lane 2 (base-check): timed-out, no-result-in-time" in decision.gaps
+    assert "- lane 2 (base-check): timed-out, no-result-in-time" in comment
+    finding = "- [unresolved] qa-2 (ac-2): failed at the head commit; base comparison unresolved (no base result)"
+    assert decision.findings == (finding,)
+    assert finding in comment
+    assert "not on the base commit" not in comment
+    assert all("not on the base commit" not in item for item in decision.findings)
+    assert "[blocking]" not in comment
+    assert "[follow-up]" not in comment
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("inconclusive", "inconclusive at the base commit"),
+        ("needs-human", "needs human at the base commit"),
+        ("drift", "drift at the base commit"),
+        ("unverified-verified", "unverified at the base commit"),
+        ("unverified-failed", "unverified at the base commit"),
+    ],
+)
+def test_unresolved_base_outcomes_never_attribute_or_turn_head_green(
+    tmp_path: Path, case: str, reason: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    lab.head_outcome["qa-2"] = "failed"
+    if case in ("inconclusive", "needs-human"):
+        lab.base_outcome["qa-2"] = case
+        lab.tick(5)
+    elif case == "drift":
+        with_verify(lab)
+        lab.broken[(1, 1)] = drifted(0)
+        lab.tick(5)
+    else:
+        lab.base_outcome["qa-2"] = "verified" if case == "unverified-verified" else "failed"
+        lab.unbundled.add((1, 1))
+        lab.tick(4)
+        lab.run.now[0] += 300
+        lab.tick(2)
+
+    decision, expected = _decided_comment(lab)
+    comment = lab.only_comment()
+    assert comment == expected
+    assert decision.result == "BLOCKED"
+    assert decision.result not in ("PASS", "PARTIAL")
+    assert decision.cause is None
+    assert lab.header()["result"] == "BLOCKED"
+    assert ("qa-2", "ac-2", "Failed") in decision.table
+    assert "| qa-2 | ac-2 | Failed |" in comment
+    finding = f"- [unresolved] qa-2 (ac-2): failed at the head commit; base comparison unresolved ({reason})"
+    assert decision.findings == (finding,)
+    assert finding in comment
+    assert f"qa-2: base comparison unresolved ({reason})" in decision.gaps
+    assert "not on the base commit" not in comment
+    assert "also on the base commit" not in comment
+    assert "[blocking]" not in comment
+    assert "[follow-up]" not in comment
+    assert "[drift]" not in comment
+
+
+def _lane_row(
+    *,
+    slice_no: int,
+    kind: str,
+    lane_no: int,
+    scenarios: tuple[str, ...],
+    state: str = "reported",
+    reason: str | None = None,
+    result: dict | None = None,
+) -> LaneRow:
+    return LaneRow(
+        lane_id=f"lane-{lane_no}",
+        run_id="run-5897",
+        job_id="job-5897",
+        slice=slice_no,
+        kind=kind,
+        lane_no=lane_no,
+        scenarios=scenarios,
+        commit=HEAD_A if kind == "head" else BASE,
+        base_commit=BASE,
+        runner="claude-cloud",
+        agent_id=f"agent-{lane_no}",
+        agent_url=f"https://example.invalid/lane-{lane_no}",
+        state=state,
+        attempt=1,
+        reason=reason,
+        result=result,
+        started_at=1000.0,
+        launch_called_at=1000.0,
+        pack_keys=None,
+    )
+
+
+def _detail(ids: tuple[str, ...], *, new: tuple[str, ...] = ()) -> Detail:
+    return Detail(
+        head=HEAD_A,
+        scope="full",
+        runner="claude-cloud",
+        arm="primary",
+        run_id="run-5897",
+        pr=833,
+        ids=ids,
+        live={item: {"id": item, "criterion": f"ac-{item.removeprefix('qa-')}"} for item in ids},
+        regression=(),
+        new=new,
+        base_commit=BASE,
+    )
+
+
+@pytest.mark.parametrize(
+    ("base_rows", "reason"),
+    [
+        ((), "no base result"),
+        (
+            (
+                _lane_row(
+                    slice_no=1,
+                    kind="base-check",
+                    lane_no=2,
+                    scenarios=("qa-2",),
+                    state="gap",
+                    reason="handover-ended",
+                    result=None,
+                ),
+            ),
+            "unverified at the base commit",
+        ),
+        (
+            (
+                _lane_row(
+                    slice_no=1,
+                    kind="base-check",
+                    lane_no=2,
+                    scenarios=("qa-2",),
+                    state="reported",
+                    result={"status": "PASS", "scenarios": [{"id": "s-2", "result": "unverified"}]},
+                ),
+            ),
+            "unverified at the base commit",
+        ),
+    ],
+    ids=["missing-base", "checkpoint-only-unverified", "reported-unverified"],
+)
+def test_decide_missing_and_unverified_base_inputs_stay_blocked_and_unresolved(
+    base_rows: tuple[LaneRow, ...], reason: str
+) -> None:
+    head = _lane_row(
+        slice_no=0,
+        kind="head",
+        lane_no=1,
+        scenarios=("qa-1", "qa-2"),
+        result={
+            "status": "ISSUES",
+            "scenarios": [scenario("s-1", "verified"), scenario("s-2", "failed")],
+        },
+    )
+    decision = decide((head, *base_rows), _detail(("qa-1", "qa-2")))
+
+    assert decision.result == "BLOCKED"
+    assert decision.cause is None
+    assert decision.table == (("qa-1", "ac-1", "Verified"), ("qa-2", "ac-2", "Failed"))
+    assert decision.findings == (
+        f"- [unresolved] qa-2 (ac-2): failed at the head commit; base comparison unresolved ({reason})",
+    )
+    assert f"qa-2: base comparison unresolved ({reason})" in decision.gaps
+    assert all("[blocking]" not in item and "[follow-up]" not in item for item in decision.findings)
+
+
+def test_mixed_report_uses_each_scenarios_own_base_comparison(tmp_path: Path) -> None:
+    resolved = Lab(tmp_path / "resolved", lanes=1)
+    resolved.enqueue(ids=4, new=("qa-3",))
+    resolved.head_outcome.update({"qa-1": "failed", "qa-2": "failed", "qa-3": "failed"})
+    resolved.base_outcome.update({"qa-1": "verified", "qa-2": "failed"})
+    resolved.tick(6)
+
+    resolved_decision, resolved_expected = _decided_comment(resolved)
+    resolved_comment = resolved.only_comment()
+    assert resolved_comment == resolved_expected
+    assert (resolved_decision.result, resolved_decision.cause) == ("FAIL", "product")
+    assert resolved_decision.gaps == ()
+    assert resolved_decision.findings == (
+        "- [blocking] qa-1 (ac-1): failed at the head commit and not on the base commit",
+        "- [follow-up] qa-2 (ac-2): failed at the head commit and also on the base commit",
+        "- [blocking] qa-3 (ac-3): failed at the head commit on a journey new in this pull request",
+    )
+    assert brief_ids(resolved.launched()[-1].brief) == {"s-1", "s-2"}
+
+    mixed = Lab(tmp_path / "mixed", lanes=1)
+    mixed.enqueue(ids=5, new=("qa-3",))
+    mixed.head_outcome.update({"qa-1": "failed", "qa-2": "failed", "qa-3": "failed", "qa-4": "failed"})
+    mixed.base_outcome.update({"qa-1": "verified", "qa-2": "failed", "qa-4": "inconclusive"})
+    mixed.tick(6)
+
+    mixed_decision, mixed_expected = _decided_comment(mixed)
+    mixed_comment = mixed.only_comment()
+    assert mixed_comment == mixed_expected
+    assert mixed_decision.result == "BLOCKED"
+    assert mixed_decision.cause is None
+    assert mixed_decision.findings == (
+        "- [blocking] qa-1 (ac-1): failed at the head commit and not on the base commit",
+        "- [follow-up] qa-2 (ac-2): failed at the head commit and also on the base commit",
+        "- [blocking] qa-3 (ac-3): failed at the head commit on a journey new in this pull request",
+        "- [unresolved] qa-4 (ac-4): failed at the head commit; base comparison unresolved (inconclusive at the base commit)",
+    )
+    assert mixed_decision.gaps == ("qa-4: base comparison unresolved (inconclusive at the base commit)",)
+    for finding in mixed_decision.findings:
+        assert finding in mixed_comment
 
 
 NEW_JOURNEY_BRIEF = Comment(
@@ -3599,6 +3829,336 @@ def lane_telemetry(lab: Lab) -> list[tuple]:
     if not lab.run.rows("SELECT name FROM sqlite_master WHERE name = ?", telemetry.TABLE):
         return []
     return lab.run.rows(f"SELECT job_id, bot, replay_dir, parent_job_id, finished_at FROM {telemetry.TABLE}")
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    "case,stage",
+    [
+        ("early", "checkpoint-without-bundle"),
+        ("pair", "checkpoint-without-bundle"),
+        ("json", "checkpoint-without-bundle"),
+        ("png", "checkpoint-without-bundle"),
+        ("verdict", "checkpoint-without-bundle"),
+        ("result", "checkpoint-without-bundle"),
+        ("empty", "accepted-without-checkpoint"),
+        ("invalid", "accepted-without-checkpoint"),
+        ("unset", "accepted-observer-unavailable"),
+        ("refused", "accepted-observer-unavailable"),
+        ("unreadable", "accepted-observer-unavailable"),
+        ("list-error", "accepted-observer-unavailable"),
+        ("fetch-error", "accepted-observer-unavailable"),
+    ],
+)
+def test_timeout_observation(tmp_path: Path, replay_root: Path, case: str, stage: str) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, note, png
+
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    job = lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+            " VALUES ('run-784-claude-cloud', ?, '784', ?, 1, 'full', 'claude-cloud', 'primary', ?, 'running', ?)",
+            (REPO, HEAD_A, job, start),
+        )
+    lab.tick()
+    objects = lab.storage.objects
+    raw = f"private session {STREAM_SECRET} {tmp_path}"
+    if case != "early":
+        lab.worker.stream_activity()
+    if case not in ("empty", "invalid", "png", "verdict", "result"):
+        objects[live_key("s-1.json")] = note("s-1", raw)
+    if case in ("early", "pair", "png"):
+        objects[live_key("s-1.png")] = png()
+    if case == "early":
+        lab.worker.stream_activity()
+        objects.clear()
+    if case == "invalid":
+        objects[live_key("s-1.png")] = b"not a png"
+        objects[live_key("s-2.json")] = note("s-2", raw)
+    if case == "verdict":
+        objects["qa/factory/run-784-claude-cloud/lane-1/" + VERDICT_NAME] = json.dumps(
+            {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
+        ).encode()
+    if case == "result":
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+
+    lab.worker = lab.new_worker()
+    root = {"unset": "", "refused": "relative", "unreadable": str(replay_root / "missing")}
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: root.get(case, str(replay_root))}
+    if case == "list-error":
+        def fail_list(prefix: str) -> list[str]:
+            raise StorageError(raw)
+
+        lab.storage.list_keys = fail_list
+    if case == "fetch-error":
+        fetch = lab.storage.fetch
+
+        def fail_fetch(key: str, dest: Path, cap: int) -> bool:
+            if LIVE_DIR in key:
+                raise StorageError(raw)
+            return fetch(key, dest, cap)
+
+        lab.storage.fetch = fail_fetch
+
+    _poll_at(lab, start + 300)
+    reason = "handover-timeout" if case in ("verdict", "result") else "no-result-in-time"
+    assert lab.lanes() == [(0, "head", 1, "timed-out", reason, "claude-cloud")]
+    assert lab.header()["result"] == "BLOCKED"
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+    [stall] = [line for line in lab.logs if "stalled at" in line]
+    assert f"stalled at {stage};" in stall
+    db = lab.run.queue.path
+    [saved] = load_progress(db.parent / "qa-progress")
+    assert saved["observer"] == ("unavailable" if "unavailable" in stage else "available")
+    assert saved["reached"] == ("CHECKPOINT" if stage == "checkpoint-without-bundle" else "RUNNER_ACCEPTED")
+    if case == "early":
+        assert saved["observed"]["CHECKPOINT"] == start + 30
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: root.get(case, str(replay_root))}
+    lab.worker.stream_activity()
+    progress = load_progress(db.parent / "qa-progress")
+    assert progress == [saved]
+    until = datetime.fromtimestamp(start + 301, timezone.utc)
+    report = build_diagnosis(
+        load_observations_from_db(db, repo=REPO, until=until), progress,
+        repo=REPO, since=datetime.fromtimestamp(start - 1, timezone.utc), until=until,
+    )
+    assert report.runners["claude-cloud"].stage_counts == {stage: 1}
+    published = json.dumps([lab.logs, progress, report_to_dict(report), lab.only_comment()])
+    for canary in ("private session", STREAM_SECRET, str(tmp_path), str(replay_root)):
+        assert canary not in published
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+def test_refused_launch_never_reaches_acceptance(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed("bad image"))
+    lab.tick()
+
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert saved["reached"] == "LAUNCH_CALLED"
+    assert lab.run.rows("SELECT agent_id, state, reason FROM qa_lanes") == [(None, "gap", "launch-failed:LaunchFailed")]
+    assert not lab.launched()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize(
+    "case,stage,reason",
+    [
+        ("silent", "accepted-without-checkpoint", "no-result-in-time"),
+        ("already-ended", "accepted-without-checkpoint", "no-result-in-time"),
+        ("interrupted", "checkpoint-without-bundle", "no-result-in-time"),
+        ("verdict-only", "checkpoint-without-bundle", "handover-timeout"),
+        ("result-only", "checkpoint-without-bundle", "handover-timeout"),
+    ],
+)
+def test_cloud_timeout_evidence_after_restart(
+    tmp_path: Path, replay_root: Path, case: str, stage: str, reason: str,
+) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, note
+
+    lab = Lab(tmp_path, lanes=1)
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lab.worker.environ = env
+    lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.tick()
+    runner = lab.fakes["claude-cloud"]
+    agent = lab.agent_id(1)
+    if case in ("already-ended", "interrupted"):
+        (tmp_path / "claude-cli-state/next_stop_err").write_text(f"Error: session {agent} has already ended")
+    if case == "interrupted":
+        lab.storage.objects[live_key("s-1.json")] = note("s-1", STREAM_SECRET)
+    lab.worker.stream_activity()
+    lab.storage.objects.clear()
+    if case == "verdict-only":
+        lab.storage.objects["qa/factory/run-784-claude-cloud/lane-1/" + VERDICT_NAME] = json.dumps(
+            {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
+        ).encode()
+    if case == "result-only":
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    assert runner.status(agent) == "running"
+    _poll_at(lab, start + 300)
+    assert runner.status(agent) == "ended"
+    assert lab.run.rows("SELECT state, reason, result IS NOT NULL FROM qa_lanes") == [
+        ("timed-out", reason, case == "result-only")
+    ]
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert saved["observer"] == "available"
+    if case == "interrupted":
+        assert saved["observed"]["CHECKPOINT"] == start + 30
+    assert any(f"stalled at {stage};" in line for line in lab.logs)
+    assert lab.header()["result"] == "BLOCKED"
+    assert STREAM_SECRET not in json.dumps([lab.logs, saved, lab.only_comment()])
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("progress_only", [True, False], ids=["progress", "replay"])
+@pytest.mark.parametrize("failure", ["list", "fetch", "vanished"])
+def test_failed_checkpoint_poll_before_empty_timeout(
+    tmp_path: Path, replay_root: Path, progress_only: bool, failure: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    if progress_only:
+        env["ORCH_QA_PROGRESS_ROOT"] = str(replay_root)
+    lab.worker.environ = env
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.tick()
+
+    def list_keys(prefix: str) -> list[str]:
+        if failure == "list":
+            raise StorageError("list failed")
+        return [prefix + "s-1.json", prefix + "s-1.png"]
+
+    with monkeypatch.context() as transport:
+        transport.setattr(lab.storage, "list_keys", list_keys)
+        if failure == "fetch":
+            transport.setattr(lab.storage, "fail", [StorageError("fetch failed")] * 2)
+        lab.worker.stream_activity()
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    _poll_at(lab, start + 300)
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert (saved["reached"], saved["observer"]) == ("RUNNER_ACCEPTED", "unavailable")
+    assert any("stalled at accepted-observer-unavailable" in line for line in lab.logs)
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    assert lab.header()["result"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_timeout_observation_during_older_stream_poll(tmp_path: Path, replay_root: Path) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, png
+
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.tick()
+    entered = threading.Event()
+    release = threading.Event()
+    list_keys = lab.storage.list_keys
+
+    def first_list(prefix: str) -> list[str]:
+        keys = list_keys(prefix)
+        lab.storage.list_keys = list_keys
+        entered.set()
+        release.wait(5)
+        return keys
+
+    lab.storage.list_keys = first_list
+    stream = threading.Thread(target=lab.worker.stream_activity)
+    stream.start()
+    try:
+        assert entered.wait(2)
+        lab.storage.objects[live_key("s-1.png")] = png()
+        _poll_at(lab, start + 300)
+        assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+    finally:
+        release.set()
+        stream.join(2)
+    lab.worker.stream_activity()
+    assert [r["kind"] for r in stream_records(replay_root, lab)] == ["browser"]
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(-1,)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_timeout_observation_does_not_block_other_intake(tmp_path: Path, replay_root: Path) -> None:
+    lab = Lab(tmp_path, lanes=2)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    lab.enqueue(ids=2)
+    lab.silent.update({(0, 1), (1, 1)})
+    start = lab.run.now[0]
+    lab.tick()
+    lab.silent.remove((1, 1))
+    entered = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+
+    def slow_list(prefix: str) -> list[str]:
+        entered.set()
+        release.wait(5)
+        done.set()
+        raise StorageError("private session")
+
+    lab.storage.list_keys = slow_list
+    try:
+        _poll_at(lab, start + 300)
+        assert entered.is_set() and not done.is_set()
+        assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time"), ("reported", None)]
+        assert any("stalled at accepted-observer-unavailable" in line for line in lab.logs)
+        assert lab.header()["result"] == "BLOCKED"
+    finally:
+        release.set()
+        if entered.is_set():
+            assert done.wait(2)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("mode", ["default", "override", "symlink"])
+def test_worker_service_replay_root(tmp_path: Path, replay_root: Path, mode: str) -> None:
+    state = replay_root.parent / "state"
+    state.mkdir()
+    state.chmod(0o750)
+    config = tmp_path / "empty"
+    config.touch(mode=0o600)
+    orch = tmp_path / ".local/bin/orch"
+    orch.parent.mkdir(parents=True)
+    orch.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$ORCH_REPLAY_ROOT" "$ORCH_QA_PROGRESS_ROOT" > "$HOME/root"\n'
+        'touch "$ORCH_STATE_DIR/qa-worker.stopped"\n'
+    )
+    orch.chmod(0o700)
+    env = {
+        "HOME": str(tmp_path), "ORCH_STATE_DIR": str(state), "ORCH_QA_CLOUD_ENV_FILE": str(config),
+        "PATH": os.environ["PATH"], "ORCH_QA_WORKER_POLL_SEC": "0.05",
+    }
+    default = state / "qa-replay"
+    if mode == "override":
+        env["ORCH_REPLAY_ROOT"] = str(replay_root)
+    if mode == "symlink":
+        default.symlink_to(tmp_path)
+    service = Path(__file__).resolve().parents[1] / "deploy/qa-worker-service.sh"
+    subprocess.run(["bash", service, "_supervise", state], env=env, check=True, timeout=10)
+    root, progress_root = (tmp_path / "root").read_text().splitlines()
+    if mode == "symlink":
+        assert not root and not (tmp_path / "qa").exists()
+        return
+    assert root == str(replay_root if mode == "override" else default)
+    assert Path(root).stat().st_uid == os.geteuid()
+    from tests.test_qa_cloud_checkpoints import live_key, note, png
+
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: root, "ORCH_QA_PROGRESS_ROOT": progress_root}
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    lab.storage.objects[live_key("s-1.json")] = note("s-1", "private session")
+    lab.storage.objects[live_key("s-1.png")] = png()
+    lab.worker.stream_activity()
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert saved["reached"] == "CHECKPOINT" and saved["observer"] == "available"
+    if mode == "default":
+        assert lane_telemetry(lab) == []
+        assert not any(path.is_file() and path.stat().st_size for path in default.rglob("*"))
+    else:
+        assert {event["kind"] for event in stream_records(replay_root, lab)} == {"scenario", "browser", "assistant"}
 
 
 def test_lane_activity_is_appended_once_across_ticks_and_a_restart(tmp_path: Path, replay_root: Path) -> None:

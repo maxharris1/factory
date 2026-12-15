@@ -99,11 +99,13 @@ def test_preview_names_the_one_visible_requirement_dropped_from_the_qa_map() -> 
     assert [(c.id, c.owner, c.qa_gate_status) for c in preview.criteria] == [
         ("ac-1", "qa", "covered"),
         ("ac-2", "review", "uncovered"),
-        ("ac-3", "review", "not-applicable"),
+        ("ac-3", "review", "uncovered"),
         ("ac-4", "review", "not-applicable"),
     ]
-    [warning] = preview.warnings
+    warning, supporting = preview.warnings
     assert (warning.code, warning.value) == ("qa-gate-uncovered", "ac-2")
+    assert (supporting.code, supporting.value) == ("qa-gate-uncovered", "ac-3")
+    assert all("tap-size" in w.message for w in preview.warnings)
     assert '("measure at least 44 CSS px")' in warning.message
     assert f"tag it `qa({JOURNEY}):`" in warning.message
 
@@ -124,7 +126,10 @@ def test_a_brief_only_correction_keeps_the_code_defect_owned(
 ) -> None:
     corrected = MIXED.replace(SIZE, f"review: {_untag(SIZE)}")
     preview = _preview(corrected)
-    assert not preview.warnings
+    assert [(w.code, w.value) for w in preview.warnings] == [
+        ("qa-gate-uncovered", "ac-2"),
+        ("qa-gate-uncovered", "ac-3"),
+    ]
     assert [(c.id, c.owner) for c in preview.criteria if c.text == NO_FRAMES] == [("ac-4", "review")]
 
     flow = _flow(tmp_path, corrected)

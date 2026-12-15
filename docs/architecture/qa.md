@@ -2,6 +2,89 @@
 
 A direct host with DASHBOARD_QA_EVIDENCE_DIR set serves /qa/runs/<run_id> and its lane files without a copy. It looks the run up read-only in orch.db and reads the evidence root through serve_qa in lib/qa_evidence.py. No index.html is written. A host that leaves the variable unset serves the pushed qa/ tree under DASHBOARD_DIR as before. Setting the variable without direct mode is a configuration error. `--check` refuses a root that is missing, not a directory, or reached through a symlink. A database or root that cannot be opened answers 503 with snapshot-unavailable. When signed-in reads are required, a request without a session gets 401 before any evidence is touched.
 
+## Worker to dashboard replay readiness
+
+Check each worker and provider before reporting silence or advertising playback.
+On `/api/session`, `qa_detail` means the dashboard has a direct source and
+`replay` means it pinned a replay root. Neither flag proves that a QA lane
+reached it. The report separates `detail`, artifact `evidence`, worker
+`collection` and `replay` for `claude-cloud` and `cursor-cloud`.
+
+### Check offline
+
+Start with a capabilities file or pass JSON on standard input. This example
+models matching roots and sign-in with no observed lanes. Expect
+`not-yet-observed` for both providers.
+
+```bash
+python3 -B scripts/qa_replay_readiness.py --capabilities /dev/stdin <<'JSON'
+{"worker":{"replay_root":"set"},"dashboard":{"direct":true,"replay_pinned":true,"signin":true},"roots_match":true}
+JSON
+```
+
+Use only booleans, enums and counts. The report trusts these inputs.
+For the default offline host check, omit `--capabilities`.
+
+1. Point `--state-dir` at worker state and `--db` at a consistent scratch
+   snapshot of the dashboard's `orch.db`. SQLite can create WAL sidecars even
+   on a read-only connection. Keep production mounts read-only and preserve
+   the original replay paths.
+2. Supply the actual `--worker-replay-root`, `--worker-progress-root` and
+   `--dashboard-replay-root` values or their environment equivalents. Use
+   `--service-default` to model the worker fallback when its roots are unset.
+   Do not source service files or print secrets.
+3. Set `--dashboard-direct` and `--dashboard-signin` only if confirmed.
+   These flags describe the deployment. The check never contacts a provider
+   or dashboard, launches work or changes QA verdicts.
+
+Exit 0 means both providers are proven, 1 means at least one is unproven
+and 2 means invalid input or a read error.
+
+### Follow the first missing link
+
+Read `state` and `first_missing` together. Recheck after each correction.
+
+| State | First missing link | Next step |
+| --- | --- | --- |
+| `unset` or `progress-only` | `worker-collection` | Confirm the worker has an explicit publication root if playback is intended. Leave diagnostics private. |
+| `refused` or `root-mismatch` | `publication-root` | Check the path and ownership policy below. Compare the exact worker and dashboard root strings. |
+| `unset`, `refused` or `progress-only` | `dashboard-pin` | Check direct mode and the dashboard's separate read-only pin to the approved root. |
+| `not-yet-observed` | `observed-lane` | Check the provider's QA telemetry and stream. Wait for a checkpoint on this route if none has arrived. |
+| `unset` with `replay=unauthorized` | `authorized-read` | Confirm GitHub actions are enabled and the approver is signed in from an allowed client. Keep access restrictions intact. |
+
+For `proven`, require a `job_telemetry` row with `bot=qa` for that provider
+whose `replay_dir` points under the matching pin to a readable `stream.jsonl`
+or `stream.jsonl.1` with a `scenario` record. An ordinary job or another
+provider's lane cannot establish readiness. The offline check uses configured
+sign-in. Before claiming live playback, confirm the signed-in approver sees
+the expected scenario on `/api/jobs/<lane_id>/stream` for that same lane.
+An unavailable observer means missing measurement. Never infer provider idle
+time from it.
+
+### Publication and rollback
+
+The QA worker service defaults to `$STATE/qa-replay` with `ORCH_QA_PROGRESS_ROOT`
+equal to `ORCH_REPLAY_ROOT`. This stores diagnostic progress for Claude only.
+Cursor shows `not-collected`. Never pin, copy or expose this private store for
+playback, even if it contains a stream.
+
+For approved publication, follow the [README replay policy](../../README.md#dashboard).
+Use the same normalized absolute path for `ORCH_REPLAY_ROOT` and
+`DASHBOARD_REPLAY_ROOT`. Choose a separate, symlink-free tree outside private
+state and `DASHBOARD_DIR`, away from home directories. Use a root-owned
+directory (0755). The worker owns `<root>/qa` with group `factory-dash`
+(2750). Streams use 0640. Check that `factory-dash` can read and traverse the
+path. Direct mode requires both `DASHBOARD_DB_PATH` and `DASHBOARD_FACTORY_DIR`.
+During an approved deployment, `deploy/dashboard-http-service.sh install`
+validates the root and binds it read-only. It refuses unsafe roots without
+changing their permissions.
+
+To roll back, restore the previous settings through the same deployment
+process. Unset `DASHBOARD_REPLAY_ROOT` to disable dashboard replay for all
+jobs, including retained streams. Unset the QA service's `ORCH_REPLAY_ROOT`
+to resume private progress on its next start. Rerun the check after the
+affected services restart.
+
 ## Verification upkeep cadence and scope
 
 Every seven days the poller queues one verification-upkeep pass for each registered project that is eligible, idle projects included. The inventory is the cycle's `factory_reads()`: every `projects[]` entry in orch.yml, read at its `factory_ref`, whether or not it has an active ticket or PR. A project is eligible when it has a `factory_ref` and its factory.md sets `qa.enabled: true` with a `qa.verify` skill that resolves on that ref. A project without `qa.verify` gets no scope read, no pass and no checkpoint. A due project's scope is read fresh at its `factory_ref` head before anything else, even when a pass is already open, so only a project that is eligible now consumes its week. Each due, eligible project then goes through the same `verify_upkeep` pass and `verify-upkeep` wake that a trusted ready or merge uses, so a due week joins an open pass instead of starting a second one, and a PR event joins an open weekly pass the same way. `verify_upkeep_cadence` holds one `last_at` per repo. It is written in the same transaction that creates or joins the pass, and set to the time of that run, so after downtime a project owes one overdue pass, not one per missed week. A failed read writes no checkpoint, so the next cycle retries it, and it does not hold back other projects. The failure is recorded in one of two places. When the inventory cannot read a project's factory.md at all, the project's `project_rules` row carries the reason, as for every factory read, and the project gets no scope read. When the scope read fails, because factory.md no longer parses at the head, its `qa.verify` skill does not resolve, or the skill tree cannot be read, the failure is a `verify-upkeep:` poll error under `<repo>/weekly`. A scope read that finds no `qa.verify` writes no checkpoint and no error. The pass brief limits edits to the resolved skill directory. Creating a verification skill and fixing product regressions are out of scope.
@@ -40,3 +123,23 @@ ORCH_LIVE_QA_CURSOR=1 pytest tests/test_cursor_qa_capabilities.py -k test_live_c
 ```
 
 Optional overrides: `ORCH_LIVE_QA_CURSOR_TIMEOUT` (collection deadline in seconds, default 30), `ORCH_LIVE_QA_REPO` (default `maxharris1/factory`) and `ORCH_LIVE_QA_BASE_REF` (default `main`). The check rejects a timeout that is not a finite number >= 0 before it contacts Cursor. It then runs `runner.ping()`, launches `cursor_probe_prompt` as the lane brief and collects with the live deadline. It then asserts that the agent run has ended (`runner.status(agent_id) == "ended"`) and that there is no `cleanup failed` diagnostic. A run that finished within the deadline must report all five capabilities in the common shape. A run that did not must come back with `complete` false and a `collection interrupted` diagnostic, which is the result to expect at the 30 s default. Raise `ORCH_LIVE_QA_CURSOR_TIMEOUT` to see a complete run.
+
+## Dashboard HTTP release verification
+
+On the dashboard host, run `deploy/dashboard-http-service.sh verify` from a trusted checkout before relying on the QA detail API. The check is read-only. It never installs a handler, restarts a unit, switches to the static server or changes accounts. Keep using `status` for liveness alone (0 live, 3 unavailable).
+
+`responsive` means the units and the `Server: factory-dashboard` header passed the existing liveness check. The only HTTP request is an unauthenticated `GET /`. A 401, 403 or 404 with that header still counts as responsive. Use `DASHBOARD_PROBE_ADDR=host:port` if the listener address in `http.env` is unavailable.
+
+By default the check compares the SHA-256 of `deploy/factory-dashboard-http.py` with the installed copy under `/usr/local/lib/factory-dashboard` (override with `DASHBOARD_LIB_DIR`). Set `DASHBOARD_RELEASE_APP` to another trusted script or `DASHBOARD_RELEASE_META` to a trusted text file containing `sha256=<64 hex digits>` and an optional `release=<label>` on separate lines. Metadata takes precedence, even if unreadable.
+
+For an intentional hold, the check reads `release-pin` in the installation directory or the file named by `DASHBOARD_RELEASE_PIN_FILE`. Use the same digest format with an optional `reason=<public explanation>` in place of the label. The reason appears in the output. An explicit pin file must exist.
+
+| Result | Exit | Operator action |
+| --- | --- | --- |
+| `verified current` | 0 | The installation matches the trusted release and the process checks passed. |
+| `pinned` | 0 | The installation and process match the pin. Review the hold and the difference from the trusted release, which may be unavailable. |
+| `not live` | 3 | Check `systemctl status factory-dashboard-http.service` and the listener. |
+| `drift` | 4 | Diff the installed handler against the expected release or pin. If the file matches, inspect the unit command and start time. A restart alone cannot copy an updated handler. Obtain approval before installing or restarting, then rerun `verify`. |
+| `unknown` | 5 | Follow the printed `next:` step. Check the release and pin files and rerun with read access to the installed app, `systemctl show` and `/proc/<MainPID>/cmdline`. |
+
+The process check looks for the installed path in the main process arguments and compares `ExecMainStartTimestamp` with the later of the script’s modification and metadata change times. This is a timestamp check. A change within the same second can go undetected when systemd reports only whole seconds. A metadata-only change after startup can also flag drift. For a fixture, `DASHBOARD_PROC_DIR` can point to a temporary proc tree.

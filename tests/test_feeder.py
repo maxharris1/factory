@@ -37,13 +37,14 @@ from lib.feeder import (
 )
 from lib.feeder import runner as feeder_runner
 from lib.feeder.template import _pull_title, _start_commit_message
-from lib.feeder_gates import Progress, Ref, RefStatus
-from lib.followups import has_marker, split_parent
+from lib.feeder_gates import Progress, Ref, RefStatus, github_ref
+from lib.followups import has_marker, split_issue, split_parent, split_parts
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.handoff import Handoff, format_comment, parse_comment
 from lib.machines_yml import load_machines_yml
 from lib.main_fix import VERIFY_SECONDS
 from lib.orch_yml import load_orch_yml
+from lib.pr_title import TITLE_LIMIT, validate_factory_pr_title
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.github_skip_rules import has_bracket_directive, skips_workflows
 from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, factory
@@ -78,6 +79,7 @@ LINEAR_FACTORY_MD = FACTORY_MD.replace("base_branch: main", "base_branch: dev").
 REQUIRED_MD = FACTORY_MD.replace("feeder:\n", "feeder:\n  required_checks: [\"test (*)\"]\n")
 
 BASE_SHA = "a" * 40
+FACTORY_REPO = "maxharris1/factory"
 
 
 def orch_config(tmp_path: Path, body: str):
@@ -616,6 +618,98 @@ def test_a_labelled_issue_from_a_trusted_login_opens_one_draft_pr_with_brief_and
     item = rows(tmp_path / "orch.db")["85"]
     assert item["state"] == "fed"
     assert item["pr_number"] == "501"
+
+
+@pytest.mark.parametrize("base", ["main", "factory/issue-5916"])
+def test_split_child_opens_with_valid_factory_title(tmp_path: Path, base: str) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path, orch=GITHUB_ORCH.replace("owner/app", FACTORY_REPO))
+    subject = "qa.allocation config schema and validation"
+    plan = f"""## Proposed split
+### Read the configuration
+- ac-1: Load the configuration.
+### {subject}
+Depends on: part 1
+Goal: Reject invalid allocations.
+- ac-2: Reject a negative allocation.
+"""
+    _, part = split_parts(plan)
+    plan_url = f"https://github.com/{FACTORY_REPO}/pull/5915#issuecomment-123"
+    title, body = split_issue("5914", plan_url, "123", 2, part, "low", (5916,))
+    if base == "main":
+        github.statuses[github_ref(FACTORY_REPO, 5916)] = RefStatus(Progress.DONE)
+    else:
+        github.issues[FACTORY_REPO] = [issue(5916, repo=FACTORY_REPO)]
+        assert len(feeder.feed_once().fed) == 1
+        body = f"Target branch: {base}\n{body}"
+    child = issue(5917, repo=FACTORY_REPO, title=title, body=body, template=False)
+    github.issues[FACTORY_REPO] = [child]
+
+    (fed,) = feeder.feed_once().fed
+    key = (FACTORY_REPO, int(fed.ticket_id))
+    pull = github.pulls[key]
+    assert pull["base"] == base
+    if base != "main":
+        assert "Stacked on #501" in pull["body"]
+    assert validate_factory_pr_title(pull["title"]) is None
+    expected = f"#5917: chore(factory): {subject}"
+    assert pull["title"] == expected
+    assert "Fixes #5917" in pull["body"]
+    brief = github.posted[key][0].body
+    assert f"- Goal: {subject}" in brief
+    assert f"Split from #5914 (plan {plan_url})." in brief
+    assert "Depends on: #5916" in brief
+    assert "Reject invalid allocations." in brief
+    assert "Reject a negative allocation." in brief
+    assert "<!-- orch-split plan=123 part=2 -->" in brief
+    (original,) = github.issues[FACTORY_REPO]
+    assert (original.title, original.body) == (subject, body)
+    assert body in brief
+    assert feeder.feed_once().fed == ()
+    assert [p["title"] for p in github.pulls.values() if p["head"] == "factory/issue-5917"] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("fix(qa): reject bad keys", "fix(qa): reject bad keys"),
+        (" #5917:  feat(qa.config)!:\n  validate\tlimits ", "feat(qa.config)!: validate limits"),
+        ("[#5917] docs: explain [Skip   CI] handling", "docs: explain (Skip CI) handling"),
+        ("#5917: stop [actions skip] leaks", "chore(factory): stop (actions skip) leaks"),
+        ("refactor(qa): " + "x" * 240, "refactor(qa): " + "x" * 240),
+        ("y" * 256, "chore(factory): " + "y" * 256),
+        ("fix(" + "a" * 243 + ")!: warn", "fix(" + "a" * 237 + ")!: warn"),
+    ],
+    ids=["scoped", "prefixed", "directive", "plain-directive", "long-scoped", "long-plain", "oversize-scope"],
+)
+def test_factory_title_keeps_subject(title: str, expected: str) -> None:
+    result = _pull_title(issue(5917, title=title, repo=FACTORY_REPO))
+
+    assert validate_factory_pr_title(result) is None
+    assert result == f"#5917: {expected}"[:TITLE_LIMIT]
+    assert not has_bracket_directive(result)
+
+
+@pytest.mark.parametrize("repo", [FACTORY_REPO, "owner/factory"])
+@pytest.mark.parametrize("tracker", ["github", "linear"])
+def test_initial_title_on_replay(tmp_path: Path, repo: str, tracker: str) -> None:
+    if tracker == "linear":
+        feeder, _, github, linear = make_feeder(
+            tmp_path, orch=LINEAR_ORCH.replace("acme/linear-app", repo), factory_text=LINEAR_FACTORY_MD
+        )
+        source = "AUT-7"
+        linear.issues = [replace(linear_issue(), repo=repo, title="[AUT-7] Linear work")]
+        subject = "Linear work"
+    else:
+        feeder, _, github, _ = make_feeder(tmp_path, orch=GITHUB_ORCH.replace("owner/app", repo))
+        source = "#85"
+        github.issues[repo] = [issue(85, repo=repo, title="#85: Ordinary work")]
+        subject = "Ordinary work"
+
+    assert len(feeder.feed_once().fed) == 1
+    expected = f"{source}: chore(factory): {subject}" if repo == FACTORY_REPO else f"{source}: {subject}"
+    assert github.pulls[repo, 501]["title"] == expected
+    assert feeder.feed_once().fed == ()
+    assert [pull["title"] for pull in github.pulls.values()] == [expected]
 
 
 def test_an_untrusted_label_is_ignored(tmp_path: Path) -> None:

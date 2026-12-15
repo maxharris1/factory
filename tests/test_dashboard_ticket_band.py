@@ -44,7 +44,7 @@ def test_the_band_shows_the_id_title_and_one_cell_per_job_oldest_first_then_the_
     assert band["first"]
     assert (band["id"], band["title"]) == ("cleffy#40", TITLE)
     runs = [c for c in band["cells"] if "tb-then" not in c["cls"]]
-    assert [c["text"] for c in runs] == ["build claude", "review r1 codex", "fix claude", "review r2 codex live"]
+    assert [c["text"] for c in runs] == ["build claude", "review 1 codex", "fix claude", "review 2 codex · live"]
     assert [("live" in c["cls"], c["current"]) for c in runs] == [(False, False)] * 3 + [(True, True)]
     then = [c["text"] for c in band["cells"] if "tb-then" in c["cls"]]
     assert then == list(story.BAND_THEN[story.LANE["review"]]) == ["qa", "ship"]
@@ -67,7 +67,7 @@ def test_a_qa_cell_reads_its_result(tmp_path: Path) -> None:
     job = _running(snapshot)["flow"]["visits"][3]["jobs"][0]
     job.update(action="qa", recipient="qa", qa={"result": "PASS"}, exposure={**job["exposure"], "round": "1"})
     cells = _band(_run(tmp_path, snapshot, _query(RUNNING))["html"]["storyview"])["cells"]
-    assert cells[2]["text"] == "qa r1 passed"
+    assert cells[2]["text"] == "qa 1 · passed"
 
 
 @needs_node

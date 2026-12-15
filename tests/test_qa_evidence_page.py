@@ -10,7 +10,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import pytest
 
-from lib.dashboard_pages.qa_evidence import run_page, visual_media
+from lib.dashboard_pages.qa_evidence import RunContext, run_page, visual_media
 from lib.qa_evidence import collect
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, lane_prefix
 from tests.test_qa_evidence import REPO, RUN, TICKET, FakeStorage, _bundle, _file
@@ -22,6 +22,8 @@ EVIDENCE = {"shot.png": PNG, "flow.webm": WEBM, "dom.html": DOM}
 LANES = {1: {"login": "pass", "cart #2": "fail"}, 2: {"search": "pass", "profile": "blocked"}}
 MISSING = "evidence recycled or missing"
 PAGE_URL = f"http://dashboard/qa/runs/{RUN}"
+TICKET_LINK = "/ticket.html#t="
+FAILED = RunContext("maxharris1/factory", "7", 1, "reported", "FAIL")
 
 
 def collect_run(root: Path) -> Path:
@@ -77,6 +79,8 @@ class Page(HTMLParser):
 def linked_files(page: Page, run: Path) -> set[tuple[str, str]]:
     found = set()
     for tag, link in page.links:
+        if link.startswith(TICKET_LINK):
+            continue
         assert not link.startswith("/") and not urlsplit(link).scheme, link
         resolved = urlsplit(urljoin(PAGE_URL, link))
         assert resolved.path.startswith("/qa/runs/") and not resolved.query and not resolved.fragment, link
@@ -109,6 +113,51 @@ def test_page_names_every_scenario_and_links_its_evidence(run: Path) -> None:
     assert linked_files(page, run) == expected_links(LANES)
     assert MISSING not in page.text
     assert "script" not in page.tags
+
+
+def test_header_names_run_verdict_and_ticket_link(run: Path) -> None:
+    markup = run_page(run, RUN, FAILED)
+    page = Page(markup)
+
+    assert '<meta name="viewport" content="width=device-width,initial-scale=1">' in markup
+    assert "QA run r1 \u00b7 FAIL on maxharris1/factory#7" in page.text
+    assert "4 scenarios: 2 pass, 1 fail, 1 blocked" in page.text
+    assert f"Run {RUN}" in page.body_text.replace("  ", " ")
+    assert [link for _, link in page.links if link.startswith("/")] == [
+        f"/ticket.html#t=maxharris1%2Ffactory%237&qa={RUN}"
+    ]
+    order = [markup.index(mark) for mark in ("<h1>", 'class="meaning"', 'class="back"', "<article>", "<video")]
+    assert order == sorted(order)
+    assert linked_files(page, run) == expected_links(LANES)
+
+
+def test_a_cloud_lane_scenario_shows_its_qa_folder_files(run: Path) -> None:
+    lane = run / "lane-1"
+    (lane / "qa-2").mkdir()
+    (lane / "qa-2" / "after-screenshot.png").write_bytes(PNG)
+    (lane / RESULT_NAME).write_text(json.dumps({"scenarios": [{"id": "s-2", "result": "failed"}]}))
+    _rewrite_manifest(lane, ["qa-2/after-screenshot.png"])
+    page = Page(run_page(run, RUN))
+
+    assert "qa-2 failed" in " ".join(page.text.split()) and "s-2" not in page.text
+    assert ("img", "lane-1/qa-2/after-screenshot.png") in linked_files(page, run)
+
+
+@pytest.mark.parametrize("repo, ticket", [
+    ('acme/"<shop>', "7"),
+    ("acme/shop", "7/../8"),
+    ("acme", "7"),
+    ("acme/shop/extra", "7"),
+    ("acme/shop", "7#qa=x"),
+    ("acme/shop", "abc-1"),
+])
+def test_unsafe_ticket_address_has_no_link(run: Path, repo: str, ticket: str) -> None:
+    markup = run_page(run, RUN, RunContext(repo, ticket, 2, "reported", "PASS"))
+    page = Page(markup)
+
+    assert f"QA run r2 \u00b7 PASS on {repo}#{ticket}" in page.text
+    assert not [link for _, link in page.links if link.startswith("/")]
+    assert "<shop>" not in markup
 
 
 def _rewrite_manifest(lane: Path, paths: list[object]) -> None:

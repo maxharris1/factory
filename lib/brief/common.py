@@ -58,6 +58,7 @@ REQUIREMENT = "requirement "
 QA_SPLIT = "qa-split "
 _QA_SPLIT_PARTS = re.compile(r"^[1-9][0-9]*(?:,[1-9][0-9]*)*$")
 _AC = re.compile(r"ac-[1-9][0-9]*")
+_FINDING_ID = re.compile(r"f-[1-9][0-9]*")
 _URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _GH_PULL_URL = re.compile(r"^(https://[^/]+)/([^/]+/[^/]+)/pull/[1-9][0-9]*(?:[/?#].*)?$")
 _GH_ISSUE_REF = re.compile(r"^#([1-9][0-9]{0,9})$")
@@ -693,6 +694,8 @@ def data_section(job: Job, detail: dict[str, object], facts: dict) -> str:
     if job.request.action in ("build", "fix", "update-from-main"):
         if (proof := from_detail(detail.get("proof"))) is not None:
             payload["proof"] = to_detail(proof)
+    if job.request.action == "fix" and (fix_ids := fix_finding_ids(detail)):
+        payload["fix_findings"] = list(fix_ids)
     if facts["ticket_text"].brief is None:
         brief_url = next(
             (
@@ -1279,6 +1282,11 @@ def finding_items(detail: dict[str, object]) -> tuple[dict[str, object], ...]:
         for item in items
         if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("text"), str)
     )
+
+
+def fix_finding_ids(detail: dict[str, object]) -> tuple[str, ...]:
+    ids = (str(item["id"]) for item in finding_items(detail))
+    return tuple(dict.fromkeys(finding for finding in ids if _FINDING_ID.fullmatch(finding)))
 
 
 def _cut(value: object) -> object:

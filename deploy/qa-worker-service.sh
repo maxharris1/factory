@@ -183,6 +183,16 @@ run_while_wanted() {
     pause=""
 }
 
+default_replay_root() {
+    local root="${STATE}/qa-replay" dir
+    for dir in "$root" "$root/qa"; do
+        [[ ! -L "$dir" ]] || return 1
+        [[ -d "$dir" ]] || mkdir -m 0750 "$dir" || return 1
+        [[ -O "$dir" ]] || return 1
+    done
+    export ORCH_REPLAY_ROOT="$root" ORCH_QA_PROGRESS_ROOT="$root"
+}
+
 supervise() {
     local worker="" pause="" stable="" status delay="$RESTART_SEC"
     stopping=""
@@ -195,6 +205,9 @@ supervise() {
     printf '%s\n' "$$" >"${PIDFILE}.$$"
     mv -f "${PIDFILE}.$$" "$PIDFILE"
     export ORCH_DB="${ORCH_DB:-${STATE}/orch.db}"
+    if [[ -z "${ORCH_REPLAY_ROOT:-}" ]]; then
+        default_replay_root 2>/dev/null || say "QA replay unavailable"
+    fi
     export PYTHONUNBUFFERED=1
     while should_run; do
         if retired; then
