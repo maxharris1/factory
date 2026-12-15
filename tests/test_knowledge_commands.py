@@ -40,6 +40,7 @@ from lib.factory_md import parse_factory_md
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
+    ClaimResolutionQuery,
     ClaimRevision,
     ClaimScope,
     ClaimSource,
@@ -1910,9 +1911,11 @@ def test_protected_supersede_requires_review_and_records_reasons(tmp_path: Path)
     assert edit.target_state is ClaimState.SUPERSEDED
     assert edit.human_review_required is True
     assert edit.protected_reasons == expected
-    evidence, = edit.record.evidence
-    assert evidence.summary.endswith(f" | Protected: {','.join(expected)}")
-    assert len(evidence.summary) <= 1024
+    assert edit.record.evidence[0].summary.endswith(f" | Protected: {','.join(expected)}")
+    assert all(len(ev.summary) <= 1024 for ev in edit.record.evidence)
+    assert _reconstruct_reason([{"kind": ev.kind, "summary": ev.summary} for ev in edit.record.evidence]) == (
+        "Tightened gate " + "r" * 2000
+    )
 
 
 def test_project_only_protected_supersede_and_direct_validate_guards(tmp_path: Path):
@@ -2819,3 +2822,194 @@ def test_cli_knowledge_usage_and_setup_errors(tmp_path: Path, capsys, monkeypatc
     bad.write_text("projects: nope\n", encoding="utf-8")
     code, _, _ = _cli(capsys, "--caller", "maxharris1", "--repo", "acme/web", "--orch", str(bad), "--db", str(missing))
     assert code == 2
+
+
+def _reconstruct_reason(evidence_items: list[dict[str, object]]) -> str:
+    parts: list[str] = []
+    for index, item in enumerate(evidence_items):
+        if item["kind"] != "decision_record":
+            continue
+        summary = str(item["summary"])
+        marker = " | Reason: " if index == 0 else "Reason: "
+        if marker not in summary:
+            continue
+        body = summary.split(marker, 1)[1]
+        if " | Protected: " in body:
+            body = body.rsplit(" | Protected: ", 1)[0]
+        if " | Part " in body:
+            body = body.rsplit(" | Part ", 1)[0]
+        parts.append(body)
+    return "".join(parts)
+
+
+@pytest.mark.parametrize("cmd", ["challenge", "supersede"])
+def test_cli_long_reason_is_persisted_in_full_without_truncation(tmp_path: Path, capsys, cmd: str):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    long_reason = "A" * 1200 + " FINAL_REASON"
+    boundary_reason = "B" * 965 + " FINAL_REASON"
+
+    for name, reason in (("long", long_reason), ("boundary", boundary_reason)):
+        sub = tmp_path / name
+        sub.mkdir()
+        prior = _unprotected_claim("fact1", scope, claim_key="fact.temp", statement="Temporary instruction.")
+        setup, db = _cli_setup(sub, prior)
+        base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+
+        code, out, err = _cli(
+            capsys,
+            *base,
+            "--claim-id", "fact1",
+            "--expected-fingerprint", claim_fingerprint(prior),
+            "--statement", "Corrected temporary instruction.",
+            "--ref", "issue:7",
+            "--reason", reason,
+            "--json",
+            command=cmd,
+        )
+        assert (code, err) == (0, "")
+        payload = json.loads(out)
+        evidence = payload["record"]["evidence"]
+        assert all(len(item["summary"]) <= 1024 for item in evidence)
+        assert _reconstruct_reason(evidence) == reason
+        assert any("FINAL_REASON" in item["summary"] for item in evidence)
+
+        code, inspect_out, err = _cli(
+            capsys, *base, "--include", "superseded", "--include", "conflicting", "--json",
+        )
+        assert (code, err) == (0, "")
+        assert "FINAL_REASON" in inspect_out
+        inspected = {item["claim_id"]: item for item in json.loads(inspect_out)["claims"]}
+        assert _reconstruct_reason(inspected[payload["record"]["claim_id"]]["claim"]["evidence"]) == reason
+
+        with closing(sqlite3.connect(db)) as conn:
+            row = conn.execute(
+                "SELECT evidence_json FROM knowledge_claims WHERE claim_id = ?",
+                (payload["record"]["claim_id"],),
+            ).fetchone()
+        assert row is not None and "FINAL_REASON" in row[0]
+
+    over_dir = tmp_path / "over-limit"
+    over_dir.mkdir()
+    prior = _unprotected_claim("fact1", scope, claim_key="fact.temp", statement="Temporary instruction.")
+    setup, db = _cli_setup(over_dir, prior)
+    before = db.read_bytes()
+    code, out, err = _cli(
+        capsys,
+        "--caller", "maxharris1", "--repo", "acme/web", *setup,
+        "--claim-id", "fact1",
+        "--expected-fingerprint", claim_fingerprint(prior),
+        "--statement", "Corrected temporary instruction.",
+        "--ref", "issue:7",
+        "--reason", "Z" * 4097,
+        "--json",
+        command=cmd,
+    )
+    assert (code, err) == (1, "")
+    assert json.loads(out)["error"]["code"] == "invalid-edit"
+    assert db.read_bytes() == before
+
+
+def test_long_reason_with_long_prior_and_protected_backing_preserves_full_reason(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    op = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+
+    long_prior = _unprotected_claim(
+        "long-prior", ClaimScope.for_project(alpha), claim_key="fact.long", statement="S" * 2000,
+    )
+    store = _store(tmp_path, long_prior, name="medium.sqlite")
+    medium_reason = "M" * 680 + " END_MEDIUM"
+    edit = supersede_knowledge(
+        op, store, claim_id=long_prior.claim_id, expected_fingerprint=claim_fingerprint(long_prior),
+        statement="Shortened.", reason=medium_reason, ref="issue:8", now=T2,
+    )
+    (ev,) = edit.record.evidence
+    assert len(ev.summary) <= 1024
+    assert ev.summary.endswith(f" | Reason: {medium_reason}")
+
+    protected = _claim("max-prot", ClaimScope.for_project(alpha), claim_key="credential.rotate", statement="Rotate " + "x" * 2000)
+    backing = ClaimEvidence(kind="test_run", locator="tests/t.py::test_ok", summary="verified")
+    store2 = _store(tmp_path, protected, name="max.sqlite")
+    max_reason = "R" * 4080 + "   TAIL_REASON_4096"[:16]
+    assert len(max_reason) == 4096
+    edit2 = supersede_knowledge(
+        op, store2, claim_id=protected.claim_id, expected_fingerprint=claim_fingerprint(protected),
+        statement="Rotate weekly.", reason=max_reason, ref="pr:99", now=T2,
+        base_revision="abcdef1234567", supporting_evidence=(backing,),
+    )
+    assert all(len(item.summary) <= 1024 for item in edit2.record.evidence)
+    assert edit2.record.evidence[0].summary.endswith(
+        " | Protected: approved-doc,approved-intent,protected-key:credential."
+    )
+    assert edit2.record.evidence[-1] == backing
+    decision_payload = [{"kind": item.kind, "summary": item.summary} for item in edit2.record.evidence[:-1]]
+    assert _reconstruct_reason(decision_payload) == max_reason
+
+
+def test_cli_edits_preserve_expiry_of_time_limited_claims(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    expires_at = datetime(2099, 1, 1, tzinfo=timezone.utc)
+    reg = ProjectIdentityRegistry.empty().register_project(web).bind_repo(web, "acme/web", trusted_ref="main")
+    query = ClaimResolutionQuery(requester_repo="acme/web")
+
+    sup_dir = tmp_path / "supersede"
+    sup_dir.mkdir()
+    prior = _unprotected_claim(
+        "fact1", scope, claim_key="fact.temp", statement="Temporary instruction.", expires_at=expires_at,
+    )
+    setup, db = _cli_setup(sup_dir, prior)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+    assert KnowledgeStore(db).read(query, registry=reg, now=expires_at).active == ()
+
+    code, out, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", "fact1",
+        "--expected-fingerprint", claim_fingerprint(prior),
+        "--statement", "Corrected temporary instruction.",
+        "--ref", "issue:7",
+        "--reason", "Correct typo",
+        "--json",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert payload["record"]["expires_at"] == "2099-01-01T00:00:00+00:00"
+
+    before_exp = KnowledgeStore(db).read(query, registry=reg, now=expires_at - timedelta(seconds=1))
+    assert [claim.statement for claim in before_exp.active] == ["Corrected temporary instruction."]
+    at_exp = KnowledgeStore(db).read(query, registry=reg, now=expires_at)
+    assert at_exp.active == ()
+    assert [item.claim.claim_id for item in at_exp.expired] == [payload["record"]["claim_id"]]
+
+    code, inspect_out, err = _cli(capsys, *base, "--json")
+    assert (code, err) == (0, "")
+    (inspected,) = json.loads(inspect_out)["claims"]
+    assert inspected["why_current"]["freshness"] == "valid-until-expiry"
+    assert inspected["why_current"]["expires_at"] == "2099-01-01T00:00:00+00:00"
+
+    chal_dir = tmp_path / "challenge"
+    chal_dir.mkdir()
+    prior_c = _unprotected_claim(
+        "fact1", scope, claim_key="fact.temp", statement="Temporary instruction.", expires_at=expires_at,
+    )
+    setup_c, db_c = _cli_setup(chal_dir, prior_c)
+    code, out, err = _cli(
+        capsys,
+        "--caller", "maxharris1", "--repo", "acme/web", *setup_c,
+        "--claim-id", "fact1",
+        "--expected-fingerprint", claim_fingerprint(prior_c),
+        "--statement", "Disputed temporary instruction.",
+        "--ref", "issue:7",
+        "--reason", "Dispute temporary guidance",
+        "--json",
+        command="challenge",
+    )
+    assert (code, err) == (0, "")
+    chal_payload = json.loads(out)
+    assert chal_payload["record"]["expires_at"] == "2099-01-01T00:00:00+00:00"
+    at_exp_c = KnowledgeStore(db_c).read(query, registry=reg, now=expires_at)
+    assert at_exp_c.conflicting == ()
+    assert {item.claim.claim_id for item in at_exp_c.expired} == {"fact1", chal_payload["record"]["claim_id"]}
