@@ -47,6 +47,7 @@ class Delivery:
     scan: bool
     blockers: tuple[Row, ...] = ()
     uncertainty: str | None = None
+    priority: tuple[Row, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -351,6 +352,7 @@ def _fallback(
     evidence: Mapping[int, str],
 ) -> Delivery:
     last_scans: deque[tuple[datetime, Row]] = deque()
+    expired: list[Row] = []
     previous: datetime | None = None
     for created, row in [*pushes, (current, None)]:
         status = evidence.get(row["id"]) if row else None
@@ -360,7 +362,9 @@ def _fallback(
         if unseen is not None and _fallback_due(created, unseen):
             unseen = None
         while last_scans and _fallback_due(created, last_scans[0][0]):
-            last_scans.popleft()
+            _, candidate = last_scans.popleft()
+            if row is None:
+                expired.append(candidate)
             due = True
         if row is None:
             break
@@ -375,7 +379,20 @@ def _fallback(
         if due and status != "skipped":
             last_scans.append((created, row))
         previous = created
-    return Delivery(gap, due, tuple(row for _, row in reversed(last_scans)))
+    blockers = tuple(row for _, row in reversed(last_scans))
+    remaining_probes = max(0, MAX_RECEIPT_PROBES - len(evidence))
+    if sum(r["id"] not in evidence for r in blockers) <= remaining_probes:
+        return Delivery(gap, due, blockers)
+
+    # A failed workflow can contain a successful report. Also check the first
+    # candidate in this slot and the receipts that would release the cooldown.
+    priority = [r for r in blockers if r.get("conclusion") in FAILED_CONCLUSIONS]
+    slot_start = FALLBACK_EPOCH + _slot(current) * INTERVAL
+    if last_scans[-1][0] >= slot_start:
+        priority.append(next(r for t, r in pushes if t >= slot_start))
+        # Skips among the newest pushes cannot rule out earlier coverage.
+        due = False
+    return Delivery(gap, due, blockers, priority=(*priority, *expired))
 
 
 def delivery(
@@ -537,9 +554,10 @@ def _push_scan(now: datetime, run_id: str | None) -> bool:
     evidence: dict[int, str] = {}
     while True:
         result = delivery(history, now, run_id, event="push", complete=complete, evidence=evidence)
-        blocker = next((row for row in result.blockers if row["id"] not in evidence), None)
+        candidates = result.priority + result.blockers
+        candidate = next((row for row in candidates if row["id"] not in evidence), None)
         more_pages = not complete and len(history) < PAGE_SIZE * MAX_HISTORY_PAGES
-        probes_done = blocker is None or len(evidence) == MAX_RECEIPT_PROBES
+        probes_done = candidate is None or len(evidence) == MAX_RECEIPT_PROBES
         unresolved = result.scan and bool(result.blockers) and probes_done
         if more_pages and (result.uncertainty or unresolved):
             history, complete = _audit_history(history)
@@ -547,18 +565,19 @@ def _push_scan(now: datetime, run_id: str | None) -> bool:
         if result.uncertainty:
             print(f"uncertainty={result.uncertainty}", file=sys.stderr)
         if probes_done:
-            if blocker is not None:
-                print(f"uncertainty=unverified push {blocker['id']}", file=sys.stderr)
+            if candidate is not None:
+                print(f"uncertainty=unverified push {candidate['id']}", file=sys.stderr)
             return result.scan
-        status, receipt = _probe(blocker)
-        evidence[blocker["id"]] = status
+        status, receipt = _probe(candidate)
+        evidence[candidate["id"]] = status
         if receipt is not None:
             ts = receipt.created.isoformat().replace("+00:00", "Z")
             exc = "true" if receipt.exceptions else "false"
             print(f"receipt={receipt.run_id}/{receipt.attempt} created={ts} exceptions={exc}", file=sys.stderr)
-            return False
+            if candidate in result.blockers:
+                return False
         if status in {"unreadable", "unbound", "pending"}:
-            print(f"uncertainty=push {blocker['id']} {status}", file=sys.stderr)
+            print(f"uncertainty=push {candidate['id']} {status}", file=sys.stderr)
 
 
 def decide(now: datetime | None = None) -> int:

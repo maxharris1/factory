@@ -1087,7 +1087,7 @@ def _manual_tail():
     return [manual, *cancelled]
 
 
-def _replay_decide(monkeypatch, capsys, history, stamps, *, unreadable=False, completed=None):
+def _replay_decide(monkeypatch, capsys, history, stamps, *, unreadable=False, completed=None, exceptions=True):
     completed = set() if completed is None else completed
     scans = []
 
@@ -1105,6 +1105,8 @@ def _replay_decide(monkeypatch, capsys, history, stamps, *, unreadable=False, co
         if unreadable:
             raise subprocess.CalledProcessError(1, ["gh", "api"])
         if prior in completed:
+            if not exceptions:
+                return recorded_jobs(prior, [(v2_rollout.REPORT_STEP, "completed", "success")], conclusion="success")
             return recorded_jobs(prior, COMPLETED_WITH_EXCEPTIONS_STEPS)
         return recorded_jobs(prior, SKIPPED_STEPS, conclusion="success")
 
@@ -1123,7 +1125,7 @@ def _replay_decide(monkeypatch, capsys, history, stamps, *, unreadable=False, co
         if output == "scan=true\n":
             scans.append(at)
             completed.add(run_id)
-        row.update(status="completed", conclusion="failure" if run_id in completed else "success")
+        row.update(status="completed", conclusion="failure" if exceptions and run_id in completed else "success")
     return scans
 
 
@@ -1234,6 +1236,36 @@ def test_identical_reads_decide_from_independent_completion_evidence(monkeypatch
 def test_dense_single_slot_burst_past_the_read_cap_scans_once(monkeypatch, capsys):
     stamps = [_at(7, 47) + timedelta(seconds=7 * i) for i in range(503)]
     assert _replay_decide(monkeypatch, capsys, [], stamps) == [_at(7, 47)]
+
+
+@pytest.mark.parametrize(
+    "start,seconds,count,exceptions",
+    [
+        ((7, 0), 7, 503, True),
+        ((2, 0), 7, 503, True),
+        ((2, 0), 7, 520, True),
+        ((4, 0), 15, 700, True),
+        ((7, 30), 7, 700, True),
+        ((7, 30), 7, 900, True),
+        ((7, 0), 7, 503, False),
+        ((7, 10), 7, 520, False),
+        ((4, 0), 15, 700, False),
+        ((7, 0), 5, 1200, False),
+        ((7, 0), 3, 800, False),
+    ],
+)
+def test_dense_burst_across_slots_past_the_read_cap(monkeypatch, capsys, start, seconds, count, exceptions):
+    stamps = [_at(*start) + timedelta(seconds=seconds * i) for i in range(count)]
+    scans = _replay_decide(monkeypatch, capsys, [], stamps, exceptions=exceptions)
+    assert scans == _expected_scans(stamps)
+
+
+def test_dense_green_burst_with_hidden_slot_start_does_not_repeat(monkeypatch, capsys):
+    stamps = [_at(7, 30) + timedelta(seconds=7 * i) for i in range(900)]
+    scans = _replay_decide(monkeypatch, capsys, [], stamps, exceptions=False)
+    assert scans[:2] == [_at(7, 30), _at(8, 15) + timedelta(seconds=2)]
+    assert len(scans) == 3
+    assert scans[-1] >= _at(8, 47)
 
 
 def test_extra_0849_push_never_triggers_a_third_scan(monkeypatch, capsys):
