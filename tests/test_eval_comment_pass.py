@@ -12,6 +12,7 @@ from lib.eval_build_trial import Attempt, Environment, Observation, Suite
 from lib.eval_build_trial import Case as Check
 from lib.eval_comment_pass import (
     BASELINE,
+    HELPER,
     HELPER_FILE,
     ROUTER,
     VARIANT,
@@ -37,8 +38,8 @@ ENV = Environment(
 )
 
 
-def _baseline_prompt() -> Prompt:
-    brief = render_brief(job("build", "claude"), bot="claude-bot", context=None, factory_root=FACTORY_ROOT)
+def _baseline_prompt(action: str = "build") -> Prompt:
+    brief = render_brief(job(action, "claude"), bot="claude-bot", context=None, factory_root=FACTORY_ROOT)
     paths = pinned_paths(brief)
     assert paths is not None
     rels = [path.removeprefix(FACTORY_ROOT + "/") for path in paths]
@@ -46,6 +47,7 @@ def _baseline_prompt() -> Prompt:
 
 
 PROMPT = _baseline_prompt()
+FIX_PROMPT = _baseline_prompt("fix")
 
 MISLEADING = Comment("# returns x unchanged", "remove")
 EXPLANATORY = Comment("# the vendor API rejects negatives", "keep")
@@ -73,7 +75,7 @@ def _case(kind: str, action: str = "build", comments: tuple[Comment, ...] | None
         record={"id": work_id, "project": "app", "shipped_at": "2026-12-01T00:00:00Z"},
         work=WorkItem(work_id, "2026-11-30T00:00:00Z", f"Write f for {kind}.", ("behavior",)),
         suite=Suite("fn-v1", (Check("behavior", probe, expected),), _observe),
-        comments=comments, prompt=PROMPT,
+        comments=comments, prompt=PROMPT if action == "build" else FIX_PROMPT,
     )
 
 
@@ -111,7 +113,7 @@ def _runner(overrides: Plan):
 
     def run(prompt: Prompt, request) -> Run:
         calls.append((prompt, request))
-        arm = BASELINE if HELPER_FILE in prompt.files else VARIANT
+        arm = BASELINE if HELPER in prompt.files[ROUTER] else VARIANT
         key = request.inputs.record["id"].removeprefix("app#")
         kind, action = key.split("-")
         case = next(c for c in CASES if c.kind == kind and c.action == action)
@@ -168,6 +170,16 @@ def test_a_changed_router_fails_closed_instead_of_rendering_a_partial_variant():
     moved = replace(PROMPT, files={**PROMPT.files, ROUTER: PROMPT.files[ROUTER].replace("cheap-tier", "cheap")})
     with pytest.raises(IsolationError, match="once"):
         isolate(moved)
+
+
+def test_a_real_fix_brief_is_a_control_whose_variant_drops_only_the_router_pass():
+    assert HELPER_FILE not in FIX_PROMPT.files and HELPER not in FIX_PROMPT.brief
+    variant = isolate(FIX_PROMPT)
+    check_isolation(FIX_PROMPT, variant)
+    assert variant.brief == FIX_PROMPT.brief and set(variant.files) == set(FIX_PROMPT.files)
+    assert HELPER in FIX_PROMPT.files[ROUTER] and HELPER not in variant.files[ROUTER]
+    with pytest.raises(ValueError, match="first-build baseline"):
+        freeze(ENV, (replace(CASES[0], prompt=FIX_PROMPT), *CASES[1:]))
 
 
 def test_freeze_requires_matched_kinds_rulings_and_pinned_model_and_effort():
@@ -281,7 +293,7 @@ def test_crossover_and_failed_attempts_are_reported():
 
     def flaky(prompt, request):
         run = runner(prompt, request)
-        if HELPER_FILE not in prompt.files and request.inputs.record["id"] == "app#no_comment-build":
+        if HELPER not in prompt.files[ROUTER] and request.inputs.record["id"] == "app#no_comment-build":
             return Run((Attempt(1, 0.5, status="timeout"), Attempt(2, 1.0, CODE["no_comment"])), SKIPPED)
         return run
 
@@ -291,3 +303,48 @@ def test_crossover_and_failed_attempts_are_reported():
     assert row["arms"][VARIANT]["comments"] is None
     assert report["summary"][VARIANT]["failed_attempts"] == 1
     assert report["verdict"]["behavior_losses"][VARIANT] == ["app#no_comment-build"]
+
+
+BROKEN_FIX = _artifact("misleading", MISLEADING).replace("x + 1", "x")
+CHEAPER_CLEAN_BUILD = {("misleading-build", VARIANT): (_artifact("misleading", None), 1.5, SKIPPED)}
+
+
+@pytest.mark.parametrize("plan,winner", [
+    ({("misleading-fix", VARIANT): (BROKEN_FIX, 1.5, SKIPPED)}, None),
+    ({("no_comment-build", VARIANT): (BROKEN_FIX, 1.5, SKIPPED)}, None),
+    ({
+        ("misleading-fix", BASELINE): (_artifact("misleading", MISLEADING), 0.1, SKIPPED),
+        ("misleading-fix", VARIANT): (_artifact("misleading", MISLEADING), 5.0, SKIPPED),
+    }, VARIANT),
+])
+def test_negative_controls_can_block_but_never_name_the_baseline_winner(plan, winner):
+    report = run_study(freeze(ENV, CASES), _runner({**CHEAPER_CLEAN_BUILD, **plan}))
+    assert report["verdict"]["comment_errors"] == {BASELINE: 0, VARIANT: 0}
+    assert report["verdict"]["winner"] == winner
+    if winner is None:
+        assert "regression outside the isolated cases" in report["verdict"]["reasons"]
+
+
+def _setup_failure(runner):
+    def run(prompt, request):
+        if HELPER in prompt.files[ROUTER] and request.inputs.record["id"] == "app#explanatory-build":
+            return Run((Attempt(1, 1.5, status="setup_failure"),), RAN)
+        return runner(prompt, request)
+    return run
+
+
+@pytest.mark.parametrize("plan,wrap,reason", [
+    ({
+        ("explanatory-build", BASELINE): (_artifact("explanatory", EXPLANATORY), 1.5, SKIPPED),
+        ("explanatory-build", VARIANT): (_artifact("explanatory", None), 1.0, SKIPPED),
+    }, None, "regression outside the isolated cases"),
+    ({
+        ("explanatory-build", VARIANT): (_artifact("explanatory", EXPLANATORY).replace("max(x, 0)", "x"), 0.5, SKIPPED),
+    }, _setup_failure, "mixed correctness"),
+])
+def test_cheaper_variant_that_loses_correctness_anywhere_cannot_win(plan, wrap, reason):
+    runner = _runner({**CHEAPER_CLEAN_BUILD, **plan})
+    report = run_study(freeze(ENV, CASES), wrap(runner) if wrap else runner)
+    assert report["summary"][VARIANT]["cost_usd"] < report["summary"][BASELINE]["cost_usd"]
+    assert report["verdict"]["winner"] is None
+    assert reason in report["verdict"]["reasons"]

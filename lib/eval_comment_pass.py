@@ -61,10 +61,10 @@ def _edit(text: str, old: str, new: str) -> str:
 
 def isolate(baseline: Prompt) -> Prompt:
     """The baseline without the conditional comment pass and its required reads."""
-    if ROUTER not in baseline.files or HELPER_FILE not in baseline.files:
-        raise IsolationError("the baseline must read the builder router and the comment-sicko reference")
-    if len(_BRIEF_READ.findall(baseline.brief)) != 1:
-        raise IsolationError("the baseline brief must list the comment-sicko read once")
+    if ROUTER not in baseline.files:
+        raise IsolationError("the baseline must read the builder router")
+    if len(_BRIEF_READ.findall(baseline.brief)) != (HELPER_FILE in baseline.files):
+        raise IsolationError("the baseline brief must list the comment-sicko read once, exactly when it pins it")
     router = baseline.files[ROUTER]
     for old, new in ROUTER_EDITS:
         router = _edit(router, old, new)
@@ -166,6 +166,8 @@ def freeze(environment: Environment, cases: Sequence[Case]) -> Study:
             raise ValueError("a misleading case needs a comment ruled for removal")
         if case.kind == "explanatory" and rulings != {"keep"}:
             raise ValueError("an explanatory case has only comments ruled to keep")
+        if case.action == "build" and HELPER_FILE not in case.prompt.files:
+            raise ValueError("a first-build baseline reads the comment-sicko reference")
     if {case.kind for case in cases if case.action == "build"} != set(KINDS):
         raise ValueError("a study needs first-build misleading, explanatory and no-comment cases")
     if len({case.work.id for case in cases}) != len(cases):
@@ -256,24 +258,27 @@ def _run_case(study: Study, case: Case, variant: Prompt, runner: Runner) -> dict
     }
 
 
-def _losses(rows: list[dict[str, Any]], arm: str, other: str) -> list[str]:
-    return [
-        row["id"] for row in rows
-        if row["arms"][other]["status"] == "passed" and row["arms"][arm]["status"] != "passed"
-    ]
+def _loss(row: dict[str, Any], arm: str, other: str) -> bool:
+    status = row["arms"][arm]["status"]
+    return status != "passed" and status != row["arms"][other]["status"]
 
 
-def _comment_errors(rows: list[dict[str, Any]], arm: str) -> int:
-    known = [
-        row for row in rows
-        if row["isolated"] and all(row["arms"][name]["comments"] is not None for name in (BASELINE, VARIANT))
-    ]
-    return sum(row["arms"][arm]["comments"]["false_removals"] + row["arms"][arm]["comments"]["missed"] for row in known)
+def _errors(row: dict[str, Any], arm: str) -> int | None:
+    comments = row["arms"][arm]["comments"]
+    return None if comments is None else comments["false_removals"] + comments["missed"]
 
 
-def _verdict(rows: list[dict[str, Any]], costs: dict[str, float | None]) -> dict[str, object]:
+def _regressed(row: dict[str, Any], arm: str, other: str) -> bool:
+    mine, theirs = _errors(row, arm), _errors(row, other)
+    return _loss(row, arm, other) or (
+        not row["control"] and mine is not None and theirs is not None and mine > theirs
+    )
+
+
+def _verdict(rows: list[dict[str, Any]]) -> dict[str, object]:
+    """Only isolated cases can establish a winner; any other case can only block one."""
     reasons = []
-    if any(cost is None for cost in costs.values()):
+    if any(row["arms"][arm]["cost_usd"] is None for row in rows for arm in (BASELINE, VARIANT)):
         reasons.append("missing cost")
     helpers = [row["arms"][arm]["helper"] for row in rows for arm in (BASELINE, VARIANT)]
     for flag, reason in (("crossover", "crossover"), ("unconfirmed", "unconfirmed execution")):
@@ -281,26 +286,39 @@ def _verdict(rows: list[dict[str, Any]], costs: dict[str, float | None]) -> dict
             reasons.append(reason)
     if any(helper["status"] == "unknown" for helper in helpers):
         reasons.append("unknown helper execution")
-    if not any(row["isolated"] for row in rows):
+    evidence = [row for row in rows if row["isolated"]]
+    if not evidence:
         reasons.append("no case isolates the comment pass")
-    losses = {BASELINE: _losses(rows, BASELINE, VARIANT), VARIANT: _losses(rows, VARIANT, BASELINE)}
-    errors = {arm: _comment_errors(rows, arm) for arm in (BASELINE, VARIANT)}
+    pairs = ((BASELINE, VARIANT), (VARIANT, BASELINE))
+    losses = {arm: [row["id"] for row in rows if _loss(row, arm, other)] for arm, other in pairs}
+    errors = {
+        arm: sum(_errors(row, arm) for row in evidence if None not in (_errors(row, BASELINE), _errors(row, VARIANT)))
+        for arm in (BASELINE, VARIANT)
+    }
     verdict: dict[str, object] = {"winner": None, "reasons": reasons, "behavior_losses": losses, "comment_errors": errors}
     if reasons:
         return verdict
     no_worse = {
-        arm: not losses[arm] and errors[arm] <= errors[other]
-        for arm, other in ((BASELINE, VARIANT), (VARIANT, BASELINE))
+        arm: not any(_loss(row, arm, other) for row in evidence) and errors[arm] <= errors[other]
+        for arm, other in pairs
     }
+    costs = {arm: sum(row["arms"][arm]["cost_usd"] for row in evidence) for arm in (BASELINE, VARIANT)}
+    winner = None
     if no_worse[BASELINE] and no_worse[VARIANT]:
         if costs[BASELINE] != costs[VARIANT]:
-            verdict["winner"] = min(costs, key=lambda arm: costs[arm])
+            winner = min(costs, key=lambda arm: costs[arm])
         else:
             reasons.append("no difference")
     elif no_worse[BASELINE] or no_worse[VARIANT]:
-        verdict["winner"] = BASELINE if no_worse[BASELINE] else VARIANT
+        winner = BASELINE if no_worse[BASELINE] else VARIANT
     else:
         reasons.append("mixed correctness")
+    if winner:
+        other = VARIANT if winner == BASELINE else BASELINE
+        if any(_regressed(row, winner, other) for row in rows if not row["isolated"]):
+            reasons.append("regression outside the isolated cases")
+        else:
+            verdict["winner"] = winner
     return verdict
 
 
@@ -327,5 +345,5 @@ def run_study(study: Study, runner: Runner) -> dict[str, Any]:
             }
             for arm in (BASELINE, VARIANT)
         },
-        "verdict": _verdict(rows, costs),
+        "verdict": _verdict(rows),
     }
