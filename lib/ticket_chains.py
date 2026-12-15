@@ -246,11 +246,12 @@ def tree_tickets(
             "tracker": tracker,
         }
 
+    split_again = {(join_key[0], parent) for join_key, parent in parents.items()}
     tops: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for join_key in order:
         top = _top_of(join_key, parents)
         members = tops.setdefault(top, [])
-        if top != join_key and join_key in tiles:
+        if top != join_key and (join_key in tiles or join_key in split_again):
             members.append(join_key)
 
     built: list[tuple[tuple[str, str], dict[str, Any], list[Mapping[str, Any]]]] = []
@@ -258,9 +259,11 @@ def tree_tickets(
     for top, slices in tops.items():
         own = tiles.get(top)
         own_item = items_by_id.get(top)
-        if slices:
-            slices.sort(key=lambda join_key: _issue_number(join_key[1]))
-            slice_tiles = [tiles[join_key] for join_key in slices]
+        slices.sort(key=lambda join_key: _issue_number(join_key[1]))
+        slice_tiles = [tiles[k] for k in slices if k in tiles and k not in split_again] or [
+            tiles[k] for k in slices if k in tiles
+        ]
+        if slice_tiles:
             state = _rolled_up_state([tile["state"] for tile in slice_tiles])
             pending = [tile for tile in slice_tiles if tile["state"] != "done"]
             if pending:
@@ -333,11 +336,10 @@ def tree_tickets(
     result: list[dict[str, Any]] = []
     for top, tile, member_items in built:
         ticket_key = tile["key"]
-        refs: list[str | None] = []
         source_tid = leftover_source.get(top)
-        if source_tid is not None:
-            refs.append(resolve(top[0], source_tid))
-        for item in member_items:
+        refs = [] if source_tid is None else [resolve(top[0], source_tid)]
+        orphaned = refs == [None]
+        for item in () if orphaned else member_items:
             for ref in item.get("depends_on") or ():
                 if isinstance(ref, (list, tuple)) and len(ref) == 3:
                     refs.append(resolve(ref[1], ref[2], ref[0]))

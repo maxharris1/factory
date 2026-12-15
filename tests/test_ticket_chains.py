@@ -627,6 +627,52 @@ class TestSlices:
         )
         assert [(t["key"], t["state"]) for t in result] == [("maxharris1/factory#10", "progress")]
 
+    def _nested_split(self, extra_rows: list[dict]) -> dict[str, dict]:
+        result = tree_tickets(
+            [
+                _item("5", state="done"),
+                _item("10", state="split-parent"),
+                _item(
+                    "11",
+                    state="split-parent",
+                    split_parent="10",
+                    depends_on=[["github", "maxharris1/factory", "5"]],
+                ),
+                _item("12", state="fed", split_parent="11"),
+                _item("13", state="fed", split_parent="11"),
+                _item("14", state="fed", split_parent="10"),
+                _item("15", state="fed", split_parent="10"),
+                _item("20", state="waiting-blocked", depends_on=[["github", "maxharris1/factory", "11"]]),
+            ],
+            [
+                _shipped("112", "#12", days_ago=4),
+                _shipped("113", "#13", days_ago=3),
+                _shipped("114", "#14", days_ago=2),
+                _shipped("115", "#15", days_ago=1),
+                *extra_rows,
+            ],
+            [],
+            now=NOW,
+        )
+        return {t["key"]: t for t in result}
+
+    def test_split_again_slice_takes_its_children_state(self) -> None:
+        parent = self._nested_split([])["maxharris1/factory#10"]
+        assert parent["state"] == "done"
+        assert parent["address"] == "maxharris1/factory#115"
+        assert parent["done_days_ago"] == 1
+
+    def test_auto_split_slice_keeps_its_dependencies_in_the_fold(self) -> None:
+        by_key = self._nested_split([_row("111", source="#11", pr="111", state="abandoned")])
+        assert sorted(by_key) == [
+            "maxharris1/factory#10",
+            "maxharris1/factory#20",
+            "maxharris1/factory#5",
+        ]
+        assert by_key["maxharris1/factory#10"]["state"] == "done"
+        assert by_key["maxharris1/factory#10"]["depends_on"] == ["maxharris1/factory#5"]
+        assert by_key["maxharris1/factory#20"]["depends_on"] == ["maxharris1/factory#10"]
+
     def test_slice_dependencies_fold_into_the_parent(self) -> None:
         result = tree_tickets(
             [
@@ -735,6 +781,27 @@ class TestLeftovers:
         assert by_key["maxharris1/factory#300"]["title"] == "Fixes left by the review of #100"
         assert by_key["maxharris1/factory#301"]["depends_on"] == []
         assert by_key["maxharris1/factory#301"]["state"] == "not-started"
+
+    def test_fed_leftover_of_unreturned_source_drops_its_other_links(self) -> None:
+        result = tree_tickets(
+            [
+                _item("5", state="fed"),
+                _item(
+                    "60",
+                    state="fed",
+                    depends_on=[
+                        ["github", "maxharris1/factory", "51"],
+                        ["github", "maxharris1/factory", "5"],
+                    ],
+                ),
+            ],
+            [],
+            [_filing("51", 60, status="filed")],
+            now=NOW,
+        )
+        by_key = {t["key"]: t for t in result}
+        assert by_key["maxharris1/factory#60"]["leftover"] is True
+        assert by_key["maxharris1/factory#60"]["depends_on"] == []
 
     def test_leftover_of_a_slice_belongs_to_the_parent(self) -> None:
         result = tree_tickets(
