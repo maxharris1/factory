@@ -8,10 +8,11 @@ import pytest
 
 from lib.dashboard import render_static_assets
 from lib.dashboard_page import render_page
+from lib.dashboard_static import read_asset
 from tests.dashboard_test_support import needs_node, run_harness
 from tests.test_dashboard_mc_shell import seeded as mc_seeded
 from tests.test_dashboard_tickets import VIEW_HARNESS, _panel_body, _panel_views, _views
-from tests.test_dashboard_tree_layout import _layout, _pack
+from tests.test_dashboard_tree_layout import _chain, _layout, _pack, _ticket
 
 seeded = mc_seeded
 
@@ -51,6 +52,26 @@ const placedIn = root => {
   walk(root);
   return out;
 };
+const strokesIn = root => {
+  const lines = [], arrows = [], caps = [];
+  const walk = n => {
+    const cls = n.className.split(' ')[0];
+    if (cls === 'mc-tt-line') {
+      lines.push({tag: n.tagName, cls: n.className, kind: n.attrs['data-kind'] || null,
+        hidden: n.attrs['aria-hidden'] || null, x: parseFloat(n.style.left), y: parseFloat(n.style.top),
+        w: parseFloat(n.style.width), h: parseFloat(n.style.height)});
+    } else if (cls === 'mc-tt-arrow') {
+      arrows.push({tag: n.tagName, cls: n.className, kind: n.attrs['data-kind'] || null,
+        hidden: n.attrs['aria-hidden'] || null, x: parseFloat(n.style.left), y: parseFloat(n.style.top)});
+    } else if (cls === 'mc-tt-cap') {
+      caps.push({tag: n.tagName, cls: n.className, hidden: n.attrs['aria-hidden'] || null,
+        x: parseFloat(n.style.left), y: parseFloat(n.style.top)});
+    }
+    n.children.forEach(walk);
+  };
+  walk(root);
+  return {lines, arrows, caps};
+};
 console.error = (...args) => errors.push(args.map(String).join(' '));
 pane.setAttribute('data-pane', 'tree');
 ids['mc-tk-body'].appendChild(pane);
@@ -58,10 +79,11 @@ eval(script);""",
 ).replace(
     "steps.push({view:",
     "const placed = placedIn(pane); "
+    "const strokes = strokesIn(pane); "
     "const tiles = placed.filter(p => p[0] === 'a'); "
     "const keptTiles = tiles.filter(p => tileNodes.get(p[1]) === p[6]).map(p => p[1]); "
     "tileNodes = new Map(tiles.map(p => [p[1], p[6]])); "
-    "steps.push({placed: placed.map(p => p.slice(0, 6)), keptTiles, "
+    "steps.push({placed: placed.map(p => p.slice(0, 6)), strokes, keptTiles, "
     "sameTree: pane === ids['mc-tt'] && pane.parentNode === ids['mc-tk-body'], "
     "kept: pane.children.length > 0 && pane.children.every((c, i) => c === drawn[i]), "
     "drawn: (drawn = pane.children.slice()).length, "
@@ -86,6 +108,7 @@ def _assert_tree_empty(view: dict) -> None:
     assert EMPTY_SENTENCE in html
     assert EMPTY_BODY in html
     assert "mc-tt-scroll" not in html
+    assert "mc-tt-legend" not in html
 
 
 @needs_node
@@ -286,3 +309,138 @@ def test_a_poll_keeps_the_tiles_it_leaves_in_place(tmp_path: Path, seeded: dict)
     keys = {p[1] for p in polled["placed"] if p[0] == "a"}
     assert set(polled["keptTiles"]) == keys - {"maxharris1/factory#212"}
     assert _tiles(polled)["maxharris1/factory#212"].get("data-state") == "progress"
+
+
+LEGEND_INTRO = (
+    "A tile is a ticket. The strip on top is green when it is done, "
+    "moving while it is in progress and grey while it waits."
+)
+LEGEND_ITEMS = [
+    ("done", "the path already done"),
+    ("flow", "waiting for work in progress"),
+    ("wait", "waiting for something that is also waiting"),
+    ("leftover", "fixes a review left behind"),
+]
+
+
+@needs_node
+def test_lines_arrows_and_caps_match_tree_layout(tmp_path: Path, seeded: dict) -> None:
+    snapshot = dict(seeded, tree=_pack())
+    out = run_harness(tmp_path / "folded", TREE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "tickets",
+                      TREE_IDS, [["press", ["data-tk-view", "tree"]], ["view", None]])
+    (view,) = _views(out)
+    layout = _layout(tmp_path / "folded", _pack(), fn="treeLayout")
+    assert view["errors"] == []
+    assert [
+        {"kind": n["kind"], "x": n["x"], "y": n["y"], "w": n["w"], "h": n["h"]}
+        for n in view["strokes"]["lines"]
+    ] == [
+        {"kind": ln["kind"], "x": ln["x"], "y": ln["y"], "w": ln["w"], "h": ln["h"]}
+        for ln in layout["lines"]
+    ]
+    assert [
+        {"kind": n["kind"], "x": n["x"], "y": n["y"]}
+        for n in view["strokes"]["arrows"]
+    ] == layout["arrows"]
+    assert view["strokes"]["caps"] == []
+    assert all(n["tag"] == "i" and n["hidden"] == "true" for n in view["strokes"]["lines"])
+    assert all(n["tag"] == "i" and n["hidden"] == "true" for n in view["strokes"]["arrows"])
+
+    root = ET.fromstring(f"<div>{view['tree']}</div>")
+    timeline = root.find(".//div[@class='mc-tt-timeline']")
+    assert timeline is not None
+    classes = [child.get("class", "").split()[0] for child in timeline]
+    assert max(i for i, c in enumerate(classes) if c in ("mc-tt-line", "mc-tt-arrow")) < min(
+        i for i, c in enumerate(classes) if c in ("mc-tt-tile", "mc-tt-pile")
+    )
+
+    script_all = render_static_assets(snapshot)["app.js"].replace(
+        "{back: 0, compact: false", "{back: 'all', compact: false"
+    )
+    out_all = run_harness(tmp_path / "all", TREE_HARNESS, script_all, snapshot, "tickets", TREE_IDS,
+                          [["press", ["data-tk-view", "tree"]], ["view", None]])
+    (view_all,) = _views(out_all)
+    layout_all = _layout(tmp_path / "all", _pack(), back="all", fn="treeLayout")
+    assert view_all["errors"] == []
+    assert len(layout_all["caps"]) == 1
+    assert [{"x": n["x"], "y": n["y"]} for n in view_all["strokes"]["caps"]] == layout_all["caps"]
+    assert all(n["tag"] == "i" and n["hidden"] == "true" for n in view_all["strokes"]["caps"])
+    assert len(view_all["strokes"]["lines"]) == len(layout_all["lines"])
+    assert len(view_all["strokes"]["arrows"]) == len(layout_all["arrows"])
+
+    rising_tree = {"days": 0, "chains": [_chain(1, "Fork", None, [
+        _ticket(1, "a", "progress"), _ticket(2, "b", "progress"), _ticket(3, "c", "progress"),
+        _ticket(4, "d", "waiting", (1, 3)),
+    ])]}
+    rising_snapshot = dict(seeded, tree=rising_tree)
+    out_rising = run_harness(tmp_path / "rising", TREE_HARNESS, render_static_assets(rising_snapshot)["app.js"],
+                             rising_snapshot, "tickets", TREE_IDS,
+                             [["press", ["data-tk-view", "tree"]], ["view", None]])
+    (view_rising,) = _views(out_rising)
+    layout_rising = _layout(tmp_path / "rising", rising_tree, fn="treeLayout")
+    assert view_rising["errors"] == []
+    vertical_pairs = [
+        (node, expected)
+        for node, expected in zip(view_rising["strokes"]["lines"], layout_rising["lines"])
+        if expected["h"] > expected["w"]
+    ]
+    assert len(vertical_pairs) == 2
+    assert any(expected["up"] and "mc-tt-v" in node["cls"].split() and "mc-tt-up" in node["cls"].split()
+               for node, expected in vertical_pairs)
+    assert any(not expected["up"] and "mc-tt-v" in node["cls"].split() and "mc-tt-up" not in node["cls"].split()
+               for node, expected in vertical_pairs)
+
+
+def test_flow_lines_stop_animating_under_reduced_motion(seeded: dict) -> None:
+    tree_css = read_asset("css/tickets_tree.css")
+    assert ".mc-tt-line[data-kind=\"done\"]" in tree_css and "#4f7a4a" in tree_css
+    assert ".mc-tt-line[data-kind=\"flow\"]" in tree_css and ".8s steps(8) infinite" in tree_css
+    assert "animation-direction:reverse" in tree_css
+    assert ".mc-tt-arrow" in tree_css and "border-left:8px solid" in tree_css
+    assert ".mc-tt-cap" in tree_css and "width:10px;height:10px" in tree_css
+
+    reduced = re.search(r"@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}", tree_css)
+    assert reduced is not None
+    block = reduced.group(1)
+    assert 'data-kind="flow"' in block and "animation:none" in block.replace(" ", "")
+
+    app_css = render_static_assets(seeded)["app.css"]
+    tail = app_css[app_css.rindex("@media (prefers-reduced-motion: reduce)") :]
+    assert "animation: none !important" in tail
+
+
+@needs_node
+def test_legend_shows_with_chains_and_is_absent_when_empty(tmp_path: Path, seeded: dict) -> None:
+    snapshot = dict(seeded, tree=_pack())
+    empty_snapshot = dict(snapshot, tree={"days": 0, "chains": []},
+                          generated_at_epoch=snapshot["generated_at_epoch"] + 5)
+    actions = [
+        ["press", ["data-tk-view", "tree"]], ["view", None],
+        ["poll", empty_snapshot], ["view", None],
+    ]
+    out = run_harness(tmp_path, TREE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "tickets",
+                      TREE_IDS, actions)
+    populated, empty = _views(out)
+    assert populated["errors"] == empty["errors"] == []
+
+    pane = ET.fromstring(populated["tree"])
+    assert [child.get("class") for child in pane] == ["mc-tt-say", "mc-tt-legend", "mc-tt-scroll"]
+    legend = pane.find("div[@class='mc-tt-legend']")
+    assert legend is not None
+    assert legend.findtext("span") == LEGEND_INTRO
+    items = legend.findall("span[@class='mc-tt-legend-item']")
+    assert [
+        (item.find("i").get("data-kind"), "".join(item.itertext()))
+        for item in items
+    ] == LEGEND_ITEMS
+    assert all(
+        item.find("i").get("class") == "mc-tt-sample" and item.find("i").get("aria-hidden") == "true"
+        for item in items
+    )
+
+    _assert_tree_empty(empty)
+    assert "mc-tt-legend" not in empty["tree"]
+    assert "mc-tt-sample" not in empty["tree"]
+    assert LEGEND_INTRO not in empty["tree"]
+    for _, words in LEGEND_ITEMS:
+        assert words not in empty["tree"]
