@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import socket
@@ -11,9 +12,29 @@ from pathlib import Path
 
 import pytest
 
+from lib import telemetry
 from lib.qa_lane_progress import Attempt, ProgressRecorder
+from lib.qa_storage import StorageError, lane_prefix
 from lib.queue import QA_RECIPIENT
 from scripts import qa_replay_readiness as readiness
+from tests.qa_support import REPO
+from tests.test_dashboard_http import (
+    END,
+    MAX_TOKEN,
+    Client,
+    FakeGitHub,
+    _direct_env,
+    _frames,
+    actions_site,
+    fake_github,
+    serve_actions,
+    server_module,
+    site,
+)
+from tests.test_qa_cloud import Lab, replay_root
+from tests.test_qa_cloud_checkpoints import note, png
+
+__all__ = ["actions_site", "fake_github", "replay_root", "serve_actions", "site"]
 
 
 def _create_db(db_path: Path, rows: list[tuple[str, str, str, str, str]]) -> None:
@@ -894,3 +915,301 @@ def test_cli_script_runs_directly_from_subprocess(tmp_path: Path) -> None:
     assert payload["all_proven"] is True
     assert payload["providers"]["claude-cloud"]["state"] == "proven"
     assert payload["providers"]["cursor-cloud"]["state"] == "proven"
+
+
+SCENARIO = {"claude-cloud": "s-1", "cursor-cloud": "s-2"}
+OTHER = {"claude-cloud": "cursor-cloud", "cursor-cloud": "claude-cloud"}
+
+
+class Rehearsal:
+    """One real QaWorker running a lane per cloud provider, publishing to a shared replay root."""
+
+    def __init__(self, tmp_path: Path, root: Path) -> None:
+        self.root = root
+        self.home = tmp_path / "home"
+        self.lab = Lab(tmp_path, lanes=1, runners=readiness.PROVIDERS)
+        self.db = self.lab.run.queue.path
+        make = self.lab.new_worker
+
+        def new_worker():
+            worker = make()
+            worker.environ = {"HOME": str(self.home), telemetry.REPLAY_ROOT_ENV: str(root)}
+            return worker
+
+        self.lab.new_worker = new_worker
+        self.lab.worker = new_worker()
+        for provider in readiness.PROVIDERS:
+            self.lab.enqueue(ids=2, runner=provider)
+        self.lab.silent.add((0, 1))
+        self.start = self.lab.run.now[0]
+
+    def poll(self, count: int = 1) -> None:
+        for _ in range(count):
+            self.lab.worker.tick()
+            self.lab.worker.stream_activity()
+            self.lab.run.now[0] += 30
+
+    def checkpoint(self, provider: str) -> None:
+        sid = SCENARIO[provider]
+        prefix = lane_prefix(REPO, f"run-784-{provider}", 1) + "live/"
+        self.lab.storage.objects[prefix + f"{sid}.json"] = note(sid, f"{provider} checkpoint")
+        self.lab.storage.objects[prefix + f"{sid}.png"] = png()
+
+    def finish(self) -> None:
+        self.lab.silent.clear()
+        self.poll(3)
+        assert [lane[3] for lane in self.lab.lanes()] == ["reported", "reported"]
+
+    def lane(self, provider: str) -> str:
+        [(lane_id,)] = self.lab.run.rows("SELECT lane_id FROM qa_lanes WHERE runner = ?", provider)
+        return lane_id
+
+    def dashboard(self, serve_actions, actions_site: Path, monkeypatch: pytest.MonkeyPatch,
+                  pinned: Path | None = None) -> Client:
+        monkeypatch.setenv("ORCH_STATE_DIR", str(self.db.parent))
+        env = _direct_env(actions_site, self.db, DASHBOARD_REPLAY_ROOT=str(pinned or self.root))
+        return serve_actions(direct=server_module.load_config(env, process_user="factory-dash")[3])
+
+    def readiness(self, **env: str) -> dict[str, readiness.ProviderRow]:
+        environ = {
+            "HOME": str(self.home),
+            "ORCH_STATE_DIR": str(self.db.parent),
+            "ORCH_REPLAY_ROOT": str(self.root),
+            "DASHBOARD_DIRECT": "1",
+            "DASHBOARD_REPLAY_ROOT": str(self.root),
+            "DASHBOARD_SIGNIN": "1",
+            **env,
+        }
+        return readiness.assess(readiness.collect_host_capabilities(env=environ, db_path=self.db))
+
+
+def _stream(client: Client, job_id: str) -> tuple[int, list[dict]]:
+    status, body = client.raw("GET", f"/api/jobs/{job_id}/stream")
+    if status != 200:
+        return status, [json.loads(body)]
+    frames = _frames(body)
+    assert frames[-1] == END
+    records = [json.loads(frame["data"]) for frame in frames[:-1]]
+    assert [int(frame["id"]) for frame in frames[:-1]] == [record["seq"] for record in records]
+    return status, records
+
+
+def _scenarios(records: list[dict]) -> list[tuple[str, str, str]]:
+    return [(r["id"], r["phase"], r["result"]) for r in records if r.get("kind") == "scenario"]
+
+
+def _signed_in(client: Client, fake_github: FakeGitHub) -> Client:
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    return client
+
+
+def _states(rows: dict[str, readiness.ProviderRow]) -> dict[str, tuple[str, str | None, str]]:
+    return {provider: (row.state, row.first_missing, row.replay) for provider, row in rows.items()}
+
+
+@pytest.mark.parametrize("provider", readiness.PROVIDERS)
+def test_checkpoint_reaches_signed_in_lane(
+    tmp_path: Path, replay_root: Path, actions_site: Path, serve_actions, fake_github: FakeGitHub,
+    monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    rehearsal = Rehearsal(tmp_path, replay_root)
+    rehearsal.checkpoint(provider)
+    rehearsal.poll()
+    rehearsal.finish()
+
+    client = _signed_in(rehearsal.dashboard(serve_actions, actions_site, monkeypatch), fake_github)
+    session = client.session()
+    assert (session["direct"], session["replay"], session["qa_detail"]) == (True, True, True)
+    status, records = _stream(client, rehearsal.lane(provider))
+    assert status == 200
+    assert _scenarios(records) == [(SCENARIO[provider], "end", "verified")]
+    assert [r["text"] for r in records if r["kind"] == "assistant"] == [f"{provider} checkpoint"]
+    assert {r["scenario"] for r in records if r["kind"] in ("browser", "assistant")} == {SCENARIO[provider]}
+    assert _stream(client, rehearsal.lane(OTHER[provider])) == (404, [{"error": "not-found"}])
+
+    assert _states(rehearsal.readiness()) == {
+        provider: ("proven", None, "ok"),
+        OTHER[provider]: ("not-yet-observed", "observed-lane", "not-yet-observed"),
+    }
+
+
+def _proven_rehearsal(tmp_path: Path, root: Path) -> Rehearsal:
+    rehearsal = Rehearsal(tmp_path, root)
+    for provider in readiness.PROVIDERS:
+        rehearsal.checkpoint(provider)
+    rehearsal.poll()
+    rehearsal.finish()
+    return rehearsal
+
+
+def test_rehearsal_snapshot_mode_serves_no_lane(
+    tmp_path: Path, replay_root: Path, serve_actions, fake_github: FakeGitHub,
+) -> None:
+    rehearsal = _proven_rehearsal(tmp_path, replay_root)
+    client = _signed_in(serve_actions(), fake_github)
+    session = client.session()
+    assert (session["direct"], session["replay"], session["qa_detail"]) == (False, False, False)
+    for provider in readiness.PROVIDERS:
+        assert _stream(client, rehearsal.lane(provider)) == (404, [{"error": "not-found"}])
+
+    rows = rehearsal.readiness(DASHBOARD_DIRECT="0", DASHBOARD_REPLAY_ROOT="")
+    for provider in readiness.PROVIDERS:
+        assert (rows[provider].state, rows[provider].first_missing) == ("unset", "dashboard-pin")
+        assert (rows[provider].detail, rows[provider].replay) == ("unset", "unset")
+
+
+@pytest.mark.parametrize("provider", readiness.PROVIDERS)
+def test_rehearsal_unreadable_lane_is_not_observed(
+    tmp_path: Path, replay_root: Path, actions_site: Path, serve_actions, fake_github: FakeGitHub,
+    monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    rehearsal = _proven_rehearsal(tmp_path, replay_root)
+    client = _signed_in(rehearsal.dashboard(serve_actions, actions_site, monkeypatch), fake_github)
+    lane_dir = replay_root / QA_RECIPIENT / rehearsal.lane(provider)
+    lane_dir.chmod(0o000)
+    try:
+        assert _stream(client, rehearsal.lane(provider)) == (404, [{"error": "not-found"}])
+        assert _stream(client, rehearsal.lane(OTHER[provider]))[0] == 200
+        assert _states(rehearsal.readiness()) == {
+            provider: ("not-yet-observed", "observed-lane", "not-yet-observed"),
+            OTHER[provider]: ("proven", None, "ok"),
+        }
+    finally:
+        lane_dir.chmod(0o750)
+
+
+def test_rehearsal_different_roots_hide_every_lane(
+    tmp_path: Path, replay_root: Path, actions_site: Path, serve_actions, fake_github: FakeGitHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rehearsal = _proven_rehearsal(tmp_path, replay_root)
+    other_root = replay_root.parent / "other-replay"
+    other_root.mkdir(mode=0o755)
+    client = _signed_in(
+        rehearsal.dashboard(serve_actions, actions_site, monkeypatch, pinned=other_root), fake_github
+    )
+    assert client.session()["replay"] is True
+    for provider in readiness.PROVIDERS:
+        assert _stream(client, rehearsal.lane(provider)) == (404, [{"error": "not-found"}])
+
+    rows = rehearsal.readiness(DASHBOARD_REPLAY_ROOT=str(other_root))
+    for provider in readiness.PROVIDERS:
+        assert _states(rows)[provider] == ("root-mismatch", "publication-root", "root-mismatch")
+
+
+def test_rehearsal_sign_out_closes_the_lane(
+    tmp_path: Path, replay_root: Path, actions_site: Path, serve_actions, fake_github: FakeGitHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rehearsal = _proven_rehearsal(tmp_path, replay_root)
+    client = rehearsal.dashboard(serve_actions, actions_site, monkeypatch)
+    lane = rehearsal.lane("claude-cloud")
+    assert _stream(client, lane) == (401, [{"error": "no-session"}])
+    _signed_in(client, fake_github)
+    assert _stream(client, lane)[0] == 200
+    assert client.post("/api/signout")[0] == 200
+    for provider in readiness.PROVIDERS:
+        assert _stream(client, rehearsal.lane(provider)) == (401, [{"error": "no-session"}])
+
+    rows = rehearsal.readiness(DASHBOARD_SIGNIN="0")
+    for provider in readiness.PROVIDERS:
+        assert _states(rows)[provider] == ("unset", "authorized-read", "unauthorized")
+
+
+def test_rehearsal_lanes_without_a_checkpoint_have_no_stream(
+    tmp_path: Path, replay_root: Path, actions_site: Path, serve_actions, fake_github: FakeGitHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rehearsal = Rehearsal(tmp_path, replay_root)
+    rehearsal.poll()
+    rehearsal.finish()
+    client = _signed_in(rehearsal.dashboard(serve_actions, actions_site, monkeypatch), fake_github)
+    rows = rehearsal.readiness()
+    for provider in readiness.PROVIDERS:
+        assert _stream(client, rehearsal.lane(provider)) == (404, [{"error": "not-found"}])
+        assert _states(rows)[provider] == ("not-yet-observed", "observed-lane", "not-yet-observed")
+        assert (rows[provider].lanes_seen, rows[provider].measurement) == (0, "available")
+
+
+@pytest.mark.parametrize("fault", ["checkpoint-listing", "replay-write"])
+def test_rehearsal_storage_fault_is_never_proof(
+    tmp_path: Path, replay_root: Path, actions_site: Path, serve_actions, fake_github: FakeGitHub,
+    monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    rehearsal = Rehearsal(tmp_path, replay_root)
+    for provider in readiness.PROVIDERS:
+        rehearsal.checkpoint(provider)
+    if fault == "checkpoint-listing":
+        def unavailable(prefix: str) -> list[str]:
+            raise StorageError("list qa/: 503")
+
+        rehearsal.lab.storage.list_keys = unavailable
+    else:
+        (replay_root / QA_RECIPIENT).chmod(0o550)
+    try:
+        rehearsal.poll(2)
+        rehearsal.lab.run.now[0] = rehearsal.start + 300
+        rehearsal.lab.worker.tick()
+        assert [lane[3:5] for lane in rehearsal.lab.lanes()] == [("timed-out", "no-result-in-time")] * 2
+
+        client = _signed_in(rehearsal.dashboard(serve_actions, actions_site, monkeypatch), fake_github)
+        rows = rehearsal.readiness()
+        for provider in readiness.PROVIDERS:
+            status, records = _stream(client, rehearsal.lane(provider))
+            assert _scenarios(records if status == 200 else []) == []
+            assert _states(rows)[provider] == ("not-yet-observed", "observed-lane", "not-yet-observed")
+            assert rows[provider].measurement == "missing-measurement"
+    finally:
+        (replay_root / QA_RECIPIENT).chmod(0o750)
+
+
+def test_rehearsal_restart_continues_the_lane_without_repeating_the_checkpoint(
+    tmp_path: Path, replay_root: Path, actions_site: Path, serve_actions, fake_github: FakeGitHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rehearsal = Rehearsal(tmp_path, replay_root)
+    for provider in readiness.PROVIDERS:
+        rehearsal.checkpoint(provider)
+    rehearsal.poll()
+    rehearsal.lab.worker = rehearsal.lab.new_worker()
+    rehearsal.poll(2)
+    rehearsal.finish()
+
+    client = _signed_in(rehearsal.dashboard(serve_actions, actions_site, monkeypatch), fake_github)
+    for provider in readiness.PROVIDERS:
+        status, records = _stream(client, rehearsal.lane(provider))
+        assert status == 200
+        assert _scenarios(records) == [(SCENARIO[provider], "end", "verified")]
+        seqs = [r["seq"] for r in records]
+        assert seqs == list(range(1, len(seqs) + 1))
+    assert {row.state for row in rehearsal.readiness().values()} == {"proven"}
+
+
+def test_rehearsal_ordinary_job_stream_works_while_qa_replay_is_missing(
+    tmp_path: Path, replay_root: Path, actions_site: Path, serve_actions, fake_github: FakeGitHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rehearsal = Rehearsal(tmp_path, replay_root)
+    rehearsal.finish()
+    bot = replay_root / "claude-bot"
+    bot.mkdir(mode=0o2750)
+    job = "job-ordinary-1"
+    session = telemetry.start_session(
+        connect=lambda: sqlite3.connect(rehearsal.db), database=rehearsal.db, job_id=job, bot=bot.name,
+        repo=REPO, command=["claude", "-p", "go"], log=lambda line: None,
+        environ={"ORCH_JOB_STATE_DIR": str(tmp_path / "private"), telemetry.REPLAY_ROOT_ENV: str(replay_root)},
+        stdout=io.BytesIO(),
+    )
+    assert session is not None
+    event = {"type": "assistant", "message": {"content": [{"type": "text", "text": "ordinary work"}]}}
+    session.consume(io.BytesIO(json.dumps(event).encode() + b"\n"))
+    session.finish(0)
+
+    client = _signed_in(rehearsal.dashboard(serve_actions, actions_site, monkeypatch), fake_github)
+    status, records = _stream(client, job)
+    assert status == 200
+    assert "ordinary work" in json.dumps(records)
+    rows = rehearsal.readiness()
+    for provider in readiness.PROVIDERS:
+        assert _stream(client, rehearsal.lane(provider)) == (404, [{"error": "not-found"}])
+        assert _states(rows)[provider] == ("not-yet-observed", "observed-lane", "not-yet-observed")
