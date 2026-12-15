@@ -1,4 +1,5 @@
 import json
+import shutil
 import socket
 import stat
 import subprocess
@@ -844,6 +845,77 @@ def test_adopt_apply_names_remaining_operator_steps(project, capsys):
     assert not Path("rehearsal").exists()
 
 
+def _check_planned_checkout(capsys, discovery, target, repo, *select):
+    revision = _git(target, "rev-parse", "HEAD")
+    settings = Path("orch.yml").read_bytes()
+    assert cli.main(discovery) == 0
+    assert cli.main([*ADOPT_PLAN, *select, "--checkout", f"{target.name}/docs"]) == 0
+    plan, _ = _recorded_plan(_load_progress(PROGRESS.parent))
+    assert plan.ready
+    capsys.readouterr()
+
+    assert cli.main(_adopt_apply(plan.digest)) == 1
+    assert capsys.readouterr().err == ""
+    saved = PROGRESS.read_bytes()
+    progress = json.loads(saved)
+    assert progress["plan"]["checkout"] == str(target.resolve())
+    assert progress["apply"]["repo"] == repo
+    assert progress["apply"]["revision"] == revision
+    assert progress["apply"]["remaining"] == [f"{op.kind}: {op.target}" for op in plan.operations]
+    assert cli.main(discovery) == 0
+    assert PROGRESS.read_bytes() == saved
+    assert Path("orch.yml").read_bytes() == settings
+    assert not Path("rehearsal").exists()
+    return plan
+
+
+def test_adopt_apply_uses_planned_checkout_for_second_repo(project, capsys):
+    repo = "acme/shop-api"
+    config = yaml.safe_load(ORCH)
+    config["projects"].append({**config["projects"][0], "repo": repo})
+    Path("orch.yml").write_text(yaml.safe_dump(config))
+    manifest = yaml.safe_load(ADOPT_MANIFEST)
+    manifest["repos"].append({"repo": repo, "base": "main"})
+    Path("manifest.yml").write_text(yaml.safe_dump(manifest))
+    _checkout(project / "shop-web")
+    target = project / "shop-api"
+    _checkout(target, repo)
+    (target / "skills/verify-shop/features/api.md").write_text("# API\n")
+    _git(target, "add", ".")
+    _git(target, "commit", "-qm", "API journey")
+
+    _check_planned_checkout(capsys, ADOPT, target, repo, "--repo", repo)
+
+
+def test_adopt_apply_uses_planned_checkout_after_init(project, capsys):
+    Path("manifest.yml").write_text(INTAKE_MANIFEST)
+    target = project / "book-vote"
+    _checkout(target, "acme/book-vote")
+
+    plan = _check_planned_checkout(capsys, BASE_INIT, target, "acme/book-vote")
+    assert plan.operations[-1].kind == "register-project"
+
+
+@pytest.mark.parametrize("command", ["apply", "adopt"])
+def test_adopt_rejects_drift_in_planned_checkout(project, capsys, command):
+    _checkout(project / "shop-web")
+    alternate = shutil.copytree(project / "shop-web", project / "alternate")
+    Path("manifest.yml").write_text(ADOPT_MANIFEST)
+    assert cli.main(ADOPT) == 0
+    assert cli.main([*ADOPT_PLAN, "--checkout", "alternate"]) == 0
+    saved = PROGRESS.read_bytes()
+    _git(alternate, "commit", "--allow-empty", "-qm", "advance alternate only")
+    capsys.readouterr()
+
+    if command == "apply":
+        assert cli.main(_adopt_apply(json.loads(saved)["plan"]["digest"])) == 1
+        assert "halted: stale-plan" in capsys.readouterr().err
+        assert PROGRESS.read_bytes() == saved
+    else:
+        assert cli.main(ADOPT) == 0
+        assert "plan" not in _load_progress(PROGRESS.parent)
+
+
 def test_adopt_apply_refuses_changed_or_unapproved_plan(project, capsys):
     checkout = project / "shop-web"
     _checkout(checkout)
@@ -870,10 +942,19 @@ def test_adopt_apply_refuses_changed_or_unapproved_plan(project, capsys):
     inside.write_bytes(saved)
     refused(_adopt_apply(digest, state="shop-web"), "would write into the checkout", 2, inside)
 
-    for checkout_path, message, code in (("", "halted: stale-plan", 1), ("missing", "checkout directory not found", 2)):
-        changed = {**progress, "discovery": {**progress["discovery"], "checkout": checkout_path}}
-        PROGRESS.write_text(json.dumps(changed))
-        refused(_adopt_apply(digest), message, code)
+    legacy = json.loads(saved)
+    del legacy["plan"]["checkout"]
+    for original, stage in ((progress, "plan"), (legacy, "discovery")):
+        for checkout_path, message, code in (
+            ("", "halted: stale-plan", 1), ("missing", "checkout directory not found", 2),
+        ):
+            changed = {**original, stage: {**original[stage], "checkout": checkout_path}}
+            PROGRESS.write_text(json.dumps(changed))
+            refused(_adopt_apply(digest), message, code)
+
+    PROGRESS.write_text(json.dumps(legacy))
+    assert cli.main(_adopt_apply(digest)) == 1
+    assert _load_progress(PROGRESS.parent)["apply"]["revision"] == progress["discovery"]["revision"]
 
     progress["plan"]["plan"]["operations"].clear()
     PROGRESS.write_text(json.dumps(progress))

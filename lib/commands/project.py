@@ -456,14 +456,23 @@ def _report_stages(reused: list[str], dropped: list[str]) -> None:
         print(f"Dropped stale {', '.join(dropped)} (re-run orch project {redo})", file=sys.stderr)
 
 
+def _planned_checkout(progress: Mapping[str, Any]) -> Path:
+    recorded = progress["plan"].get("checkout", _at(progress, ("discovery", "checkout"), None))
+    if not isinstance(recorded, str) or not recorded:
+        raise ProvisionHaltError("stale-plan")
+    return Path(recorded)
+
+
 def _replans_to(
-    recorded: object,
+    progress: Mapping[str, Any],
     manifest: ProjectManifest,
-    trusted: TrustedSettings,
-    checkout: Path | None,
+    config: OrchConfig,
+    features_dir: Path | None,
 ) -> bool:
     try:
-        plan, request = _recorded_plan({"plan": recorded})
+        plan, request = _recorded_plan(progress)
+        checkout = _resolve_checkout(_planned_checkout(progress)) if plan.mode == ADOPT else None
+        trusted = _trusted(config, features_dir, checkout=checkout, data=progress["manifest"]["data"])
         return preview(manifest, trusted, request, repo=plan.repo, checkout=checkout).digest == plan.digest
     except (ValueError, GitCheckoutError):
         return False
@@ -474,19 +483,19 @@ def _save_carried(
     progress: dict[str, Any],
     command: str,
     doing: str,
-    replans: Callable[[object], bool],
+    replans: Callable[[Mapping[str, Any]], bool],
 ) -> dict[str, Any]:
     raw = _read_text(path)
     try:
         prior = _parse_progress(path, raw) if raw is not None else {}
     except ValueError:
         prior = {}
-    stages = {name: prior[name] for name, _ in _STAGES if name in prior}
+    candidate = progress | {name: prior[name] for name, _ in _STAGES if name in prior}
     stale = []
-    if "plan" in stages and not replans(stages["plan"]):
-        del stages["plan"]
+    if "plan" in candidate and not replans(candidate):
+        del candidate["plan"]
         stale.append("plan")
-    kept, dropped = _reconcile({**progress, **stages})
+    kept, dropped = _reconcile(candidate)
     if not _save_progress(path, json.dumps(kept, indent=2, sort_keys=True) + "\n", expected=raw):
         raise ValueError(f"{path} changed while {doing}; run orch project {command} again")
     _report_stages([name for name, _ in _STAGES if name in kept], [*stale, *dropped])
@@ -550,7 +559,7 @@ def _init(args: argparse.Namespace) -> int:
         },
     }
     progress = _save_carried(
-        path, progress, "init", "initializing", lambda plan: _replans_to(plan, manifest, trusted, None),
+        path, progress, "init", "initializing", lambda saved: _replans_to(saved, manifest, config, args.features_dir),
     )
     if args.json:
         print(json.dumps(progress, indent=2, sort_keys=True))
@@ -616,7 +625,7 @@ def _adopt(args: argparse.Namespace) -> int:
         },
     }
     progress = _save_carried(
-        path, progress, "adopt", "adopting", lambda plan: _replans_to(plan, manifest, trusted, checkout),
+        path, progress, "adopt", "adopting", lambda saved: _replans_to(saved, manifest, config, args.features_dir),
     )
     if args.json:
         print(json.dumps({"progress": progress, "report": asdict(report)}, indent=2, sort_keys=True))
@@ -773,6 +782,8 @@ def _plan(args: argparse.Namespace) -> int:
         "dry_run": dry_run,
         "manifest_sha256": manifest_entry["sha256"],
     }
+    if checkout is not None:
+        plan_record["checkout"] = str(checkout.resolve())
     updated, dropped = _reconcile({**progress, "plan": plan_record}, _STAGES[1:])
     if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=raw_progress):
         raise ValueError(f"{path} changed while planning; run orch project plan again")
@@ -917,10 +928,9 @@ def _apply_locked(args: argparse.Namespace) -> int:
             raise ProvisionHaltError("unsupported-mode")
         checkout_path = checkout = None
         if plan.mode == ADOPT:
-            recorded = _at(progress, ("discovery", "checkout"), None)
-            if request.mode != ADOPT or not isinstance(recorded, str) or not recorded:
+            if request.mode != ADOPT:
                 raise ProvisionHaltError("stale-plan")
-            checkout_path = Path(recorded)
+            checkout_path = _planned_checkout(progress)
             checkout = _resolve_checkout(checkout_path)
         data = manifest_entry["data"]
         trusted = _trusted(common._runtime_config(args.orch), args.features_dir, checkout=checkout, data=data)
