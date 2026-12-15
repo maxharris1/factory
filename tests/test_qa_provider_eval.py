@@ -1451,3 +1451,159 @@ def test_metrics_unreported_launch_counts_but_ambiguous_attempt_and_launch_stay_
     assert (score.first_return.successes, score.first_return.total) == (0, 1)
     assert score.no_result_minutes == 9 / 60 and score.accuracy.rate is None
     assert report.excluded == {"unreported": 1, "unknown-launch": 1, "conflicting-attempt": 1}
+
+
+def _pairs(n, *, claude="PASS", cursor="PASS", truth="PASS", attempt=1, swap=False, start=0):
+    rules, cases = _rules(), (_case(),)
+    runners = ((CLAUDE, claude), (CURSOR, cursor))
+    candidates = []
+    for i in range(start, start + n):
+        arms = runners[::-1] if swap and i % 2 else runners
+        for arm, (runner, result) in zip(("primary", "shootout"), arms):
+            candidates.append(_candidate(ticket_id=str(i), runner=runner, arm=arm, result=result, attempt=attempt,
+                                         cases=cases, grading_rules=rules, truth_result=truth))
+    return candidates
+
+
+def _paired(*groups, effect=0.1, left=CLAUDE, right=CURSOR):
+    from lib.qa_provider_eval import compare_matched_pairs, compare_paired
+
+    return compare_paired(compare_matched_pairs([c for group in groups for c in group]), left, right, effect)
+
+
+def _unpaired(tmp_path, *samples, left=CLAUDE, right=CURSOR, effect=0.1):
+    from lib.qa_provider_eval import compare_unpaired
+
+    return compare_unpaired(_score(tmp_path, *samples, effect=effect), left, right)
+
+
+def _randomized(seed=5979, *, prs=40, cursor_wrong=1.0):
+    import random
+
+    rng = random.Random(seed)
+    samples = []
+    for pr in range(prs):
+        runner = rng.choice((CLAUDE, CURSOR))
+        wrong = runner == CURSOR and rng.random() < cursor_wrong
+        samples.append(_assessment(f"{runner}-{pr}", pr=pr, runner=runner, actual="FAIL" if wrong else "PASS"))
+    return samples
+
+
+def test_paired_positive_control_finds_accuracy_difference_and_mirrors_under_relabel():
+    verdict = _paired(_pairs(20, cursor="FAIL"))
+    assert (verdict.design, verdict.verdict, verdict.favors, verdict.reasons) == ("paired", "difference", CLAUDE, ())
+    mirrored = _paired(_pairs(20, cursor="FAIL"), left=CURSOR, right=CLAUDE)
+    assert (mirrored.verdict, mirrored.favors) == ("difference", CLAUDE)
+    assert mirrored.effects[0].delta == -verdict.effects[0].delta
+    equal = _paired(_pairs(20), effect=0.2)
+    assert (equal.verdict, equal.favors) == ("equivalent", None)
+
+
+def test_paired_provider_swaps_between_arms_cannot_change_the_verdict():
+    fixed = _paired(_pairs(20, cursor="FAIL"))
+    swapped = _paired(_pairs(20, cursor="FAIL", swap=True))
+    assert swapped == fixed
+    same_provider = [replace(c, runner=CLAUDE) for c in _pairs(20, cursor="FAIL")]
+    assert _paired(same_provider).reasons == ("no-overlap",)
+
+
+def test_paired_one_sided_traffic_and_two_blocked_arms_are_inconclusive():
+    one_sided = [c for c in _pairs(20, cursor="FAIL") if c.runner == CLAUDE]
+    assert (_paired(one_sided).verdict, _paired(one_sided).reasons) == ("inconclusive", ("no-overlap",))
+    blocked = _pairs(40, claude="BLOCKED", cursor="BLOCKED", truth=None)
+    decisive = _pairs(1, cursor="FAIL", start=40)
+    verdict = _paired(blocked, decisive)
+    assert (verdict.verdict, verdict.favors, verdict.reasons) == ("inconclusive", None, ("imprecise",))
+
+
+def test_paired_later_retries_cannot_supply_a_win():
+    blocked = _pairs(20, cursor="BLOCKED", truth=None)
+    retried = _pairs(20, cursor="FAIL", attempt=2)
+    assert _paired(blocked, retried).reasons == ("no-overlap",)
+    counted = [replace(c, attempt=1) for c in retried]
+    assert _paired(counted).favors == CLAUDE
+
+
+def test_paired_ambiguous_truth_and_pr_clustered_precision_are_inconclusive():
+    unknown = _pairs(20, cursor="FAIL", truth=None)
+    assert _paired(unknown).reasons == ("no-overlap",)
+    conflicting = [replace(c, truth_result="FAIL" if c.runner == CURSOR else "PASS") for c in _pairs(20, cursor="FAIL")]
+    assert _paired(conflicting).reasons == ("no-overlap",)
+    clustered = [replace(c, ticket_id=str(int(c.ticket_id) % 2), round=int(c.ticket_id) + 1)
+                 for c in _pairs(20, cursor="FAIL")]
+    verdict = _paired(clustered)
+    assert (verdict.verdict, verdict.reasons) == ("inconclusive", ("imprecise",))
+    assert _paired(_pairs(3, cursor="FAIL")).reasons == ("imprecise",)
+
+
+def test_unpaired_randomized_positive_control_and_equivalence(tmp_path):
+    verdict = _unpaired(tmp_path, *_randomized())
+    assert (verdict.design, verdict.verdict, verdict.favors, verdict.reasons) == ("unpaired", "difference", CLAUDE, ())
+    assert _unpaired(tmp_path, *_randomized(cursor_wrong=0), effect=0.25).verdict == "equivalent"
+
+
+def test_unpaired_one_sided_traffic_and_ambiguous_truth_are_inconclusive(tmp_path):
+    one_sided = [_assessment(str(pr), pr=pr) for pr in range(40)]
+    assert _unpaired(tmp_path, *one_sided).reasons == ("no-overlap",)
+    ambiguous = _randomized()
+    for sample in ambiguous:
+        sample["truth"].append(replace(sample["truth"][0], result="FAIL" if sample["truth"][0].result == "PASS"
+                                       else "PASS"))
+    assert _unpaired(tmp_path, *ambiguous).reasons == ("no-overlap",)
+
+
+def test_unpaired_provider_swap_and_unrandomized_assignment_cannot_win(tmp_path):
+    swapped = _randomized()
+    selected = swapped[0]["jobs"][0]["detail"]["assignment"]["selected"]
+    selected["runner"] = CURSOR if selected["runner"] == CLAUDE else CLAUDE
+    verdict = _unpaired(tmp_path, *swapped)
+    assert (verdict.verdict, verdict.favors, verdict.reasons) == ("inconclusive", None, ("provider-swap",))
+    legacy = _randomized()
+    for sample in legacy:
+        del sample["jobs"][0]["detail"]["assignment"]
+    verdict = _unpaired(tmp_path, *legacy)
+    assert (verdict.verdict, verdict.reasons) == ("inconclusive", ("unrandomized",))
+
+
+def test_unpaired_later_retries_cannot_supply_a_win(tmp_path):
+    first = [_assessment(f"{runner}-{pr}", pr=pr, runner=runner, actual="FAIL" if pr // 2 % 2 else "PASS")
+             for pr, runner in enumerate([CLAUDE, CURSOR] * 20)]
+    retries = [_assessment(f"retry-{pr}", pr=pr, attempt=2, created=30) for pr in range(40, 120)]
+    assert _unpaired(tmp_path, *first, *retries).verdict != "difference"
+    for sample in retries:
+        sample["jobs"][0]["attempt"] = sample["qa_runs"][0]["attempt"] = 1
+    assert _unpaired(tmp_path, *first, *retries).favors == CLAUDE
+
+
+def test_unpaired_uneven_scenario_difficulty_never_decides_from_pooled_rate(tmp_path):
+    easy = [_assessment(f"easy-{pr}", pr=pr, passes="Banner shows Saved") for pr in range(20)]
+    hard = [_assessment(f"hard-{pr}", pr=100 + pr, runner=CURSOR, passes="Fallback succeeds", actual="FAIL")
+            for pr in range(20)]
+    report = _score(tmp_path, *easy, *hard)
+    assert report.effects[0].metric == "accuracy" and report.effects[0].clears_minimum
+    assert _unpaired(tmp_path, *easy, *hard).reasons == ("no-overlap",)
+    sparse = [_assessment(f"easy-cursor-{pr}", pr=200 + pr, runner=CURSOR) for pr in range(2)]
+    sparse += [_assessment(f"hard-claude-{pr}", pr=300 + pr, passes="Fallback succeeds", actual="FAIL")
+               for pr in range(2)]
+    assert _score(tmp_path, *easy, *hard, *sparse).effects[0].clears_minimum
+    verdict = _unpaired(tmp_path, *easy, *hard, *sparse)
+    assert (verdict.verdict, verdict.reasons) == ("inconclusive", ("imprecise",))
+
+
+def test_unpaired_fast_but_inaccurate_provider_cannot_win(tmp_path):
+    fast = [_assessment(f"fast-{pr}", pr=pr, runner=CURSOR, created=90, actual="FAIL") for pr in range(20)]
+    slow = [_assessment(f"slow-{pr}", pr=100 + pr, created=10) for pr in range(20)]
+    report = _score(tmp_path, *fast, *slow)
+    assert report.providers[CURSOR].p90_seconds < report.providers[CLAUDE].p50_seconds
+    assert _unpaired(tmp_path, *fast, *slow).favors == CLAUDE
+    quick = [_assessment(f"quick-{pr}", pr=pr, runner=CURSOR, created=90) for pr in range(2)]
+    assert _unpaired(tmp_path, *quick, *slow[:2]).verdict == "inconclusive"
+
+
+def test_comparison_rejects_identical_providers_and_invalid_effect():
+    from lib.qa_provider_eval import compare_matched_pairs, compare_paired
+
+    with pytest.raises(ValueError):
+        compare_paired(compare_matched_pairs(_pairs(2)), CLAUDE, CLAUDE, 0.1)
+    with pytest.raises(ValueError):
+        compare_paired(compare_matched_pairs(_pairs(2)), CLAUDE, CURSOR, 0)
