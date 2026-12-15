@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import re
 import sqlite3
+import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from contextlib import closing
@@ -11,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+from lib.commands import common
 from lib.knowledge_claims import (
     _ALLOWED_AUTHORITY_BY_SOURCE,
     _GIT_SHA,
@@ -53,6 +57,7 @@ from lib.knowledge_store import (
     KnowledgeStoreError,
     _build_read_query,
     _claim_columns,
+    _claim_payload,
     _immediate_transaction,
     _tuple_to_claim,
     claim_fingerprint,
@@ -70,6 +75,7 @@ from lib.project_identity import (
 from lib.project_identity import project_id as validate_project_id
 from lib.project_manifest import ProjectManifest
 from lib.project_rules import FactoryRead
+from lib.wait import WaitError
 
 CallerRole = Literal["operator", "driver"]
 ErrorCode = Literal[
@@ -1092,3 +1098,156 @@ def challenge_knowledge(
         scoped, store, claim_id=claim_id, expected_fingerprint=expected_fingerprint,
         expected_version=expected_version, now=now, build=build,
     )
+
+
+_INCLUDE_FLAGS = {
+    "superseded": "include_superseded",
+    "expired": "include_expired",
+    "conflicting": "include_conflicting",
+    "overridden": "include_overridden",
+    "revoked": "include_revoked",
+}
+
+
+def _scope_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--caller", required=True)
+    parser.add_argument("--role", choices=("operator", "driver"))
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--repo")
+    target.add_argument("--project")
+    parser.add_argument("--owner")
+    parser.add_argument("--subsystem", action="append", default=[])
+    parser.add_argument("--initiative")
+    parser.add_argument("--ticket")
+    parser.add_argument("--include-global", action="store_true")
+    parser.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--json", action="store_true")
+
+
+def _scoped(args: argparse.Namespace, config: OrchConfig) -> ScopedKnowledgeQuery:
+    return build_scoped_query(
+        config,
+        caller=args.caller,
+        role=args.role,
+        repo=args.repo,
+        project_id=args.project,
+        owner_id=args.owner,
+        subsystems=tuple(args.subsystem),
+        initiative_id=args.initiative,
+        ticket_id=args.ticket,
+        include_global=args.include_global,
+    )
+
+
+def _iso(value: datetime | None) -> str | None:
+    return None if value is None else value.isoformat()
+
+
+def _inspection_payload(result: InspectionResult) -> dict[str, object]:
+    claims = []
+    for item in sorted(result.claims, key=lambda inspection: inspection.claim.claim_id):
+        why = item.why_current
+        claims.append({
+            "claim_id": item.claim.claim_id,
+            "fingerprint": item.fingerprint,
+            "status": item.status,
+            "withheld_reason": None if item.withheld_reason is None else item.withheld_reason.value,
+            "withheld_detail": item.withheld_detail,
+            "related_claim_ids": sorted(item.related_claim_ids),
+            "protected_reasons": sorted(item.protected_reasons),
+            "claim": _claim_payload(item.claim),
+            "why_current": None if why is None else {
+                "scope_match": why.scope_match,
+                "authority": why.authority.value,
+                "authority_rank": why.authority_rank,
+                "overridden_claim_ids": sorted(why.overridden_claim_ids),
+                "supersedes": list(why.supersedes),
+                "freshness": why.freshness,
+                "expires_at": _iso(why.expires_at),
+                "evaluated_at": _iso(why.evaluated_at),
+                "conflicts": sorted(why.conflicts),
+                "revision_anchor": why.revision_anchor,
+                "summary": why.summary,
+            },
+        })
+    return {
+        "ok": True,
+        "command": "inspect",
+        "project_id": result.project_id,
+        "repo": result.repo,
+        "evaluated_at": _iso(result.evaluated_at),
+        "claims": claims,
+    }
+
+
+def _render_inspection(payload: dict[str, object]) -> str:
+    claims = payload["claims"]
+    if not claims:
+        return f"no claims in scope for {payload['project_id']}\n"
+    blocks = []
+    for item in claims:
+        claim = item["claim"]
+        source = claim["source"]
+        why = item["why_current"]
+        if why is not None:
+            reason = why["summary"]
+        else:
+            reason = f"withheld ({item['withheld_reason']}): {item['withheld_detail']}"
+        lines = [
+            f"{item['claim_id']}  {item['status']}  {claim['claim_key']}  "
+            f"{claim['authority']} v{claim['revision']['version']}",
+            f"  statement: {claim['statement']}",
+            f"  why: {reason}",
+            f"  source: {source['kind']} by {source['actor']} ({source['ref']})",
+        ]
+        lines.extend(f"  evidence: {evidence['summary']}" for evidence in claim["evidence"])
+        if item["protected_reasons"]:
+            lines.append(f"  protected: {', '.join(item['protected_reasons'])}")
+        lines.append(f"  fingerprint: {item['fingerprint']}")
+        blocks.append("\n".join(lines) + "\n")
+    return "\n".join(blocks)
+
+
+def _inspect(args: argparse.Namespace, config: OrchConfig, db: Path) -> dict[str, object]:
+    included = {_INCLUDE_FLAGS[name]: True for name in args.include}
+    result = inspect_knowledge(
+        _scoped(args, config),
+        KnowledgeStore(db),
+        claim_key=args.claim_key,
+        claim_id=args.claim_id,
+        **included,
+    )
+    return _inspection_payload(result)
+
+
+def knowledge_command(argv: list[str]) -> int:
+    parser = common._Parser(prog="orch knowledge")
+    inspect = parser.add_subparsers(dest="command", required=True).add_parser("inspect", allow_abbrev=False)
+    _scope_args(inspect)
+    claim = inspect.add_mutually_exclusive_group()
+    claim.add_argument("--claim-key")
+    claim.add_argument("--claim-id")
+    inspect.add_argument("--include", action="append", choices=tuple(_INCLUDE_FLAGS), default=[])
+    args = parser.parse_args(argv)
+
+    config = common._runtime_config(args.orch)
+    try:
+        db = common._db_path(args.db)
+    except WaitError as exc:
+        print(f"orch knowledge {args.command}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        payload = _inspect(args, config, db)
+    except KnowledgeCommandError as exc:
+        if args.json:
+            refusal = {"ok": False, "command": args.command, "error": {"code": exc.code, "message": exc.message}}
+            print(json.dumps(refusal, sort_keys=True, indent=2))
+        else:
+            print(f"orch knowledge {args.command}: refused ({exc.code}): {exc.message}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(payload, sort_keys=True, indent=2))
+    else:
+        print(_render_inspection(payload), end="")
+    return 0

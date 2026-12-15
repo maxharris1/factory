@@ -68,6 +68,7 @@ from lib.commands.wait import (
 )
 from lib.commands.experiments import experiments_command
 from lib.commands.initiative import initiative_command
+from lib.commands.knowledge import knowledge_command
 from lib.commands.project import project_command
 from lib.commands.ops import (
     _accounts,
@@ -114,6 +115,7 @@ commands:
   experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
   initiative       preview ready layers, authorize staged publication, and inspect initiative evidence status
   project          validate discovery records and project manifests
+  knowledge        inspect project-scoped knowledge claims and why each is current
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -288,6 +290,18 @@ project init --record PATH --manifest PATH --state DIR
   and feature maps. Registered repositories require adoption. On success,
   write only DIR/progress.json and print a summary or the stored JSON.
   Exits 0 on success, 1 on findings, and 2 on usage, configuration or I/O errors.
+
+knowledge inspect --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
+                  [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]
+                  [--include-global] [--claim-key K | --claim-id ID]
+                  [--include superseded|expired|conflicting|overridden|revoked]...
+                  [--orch PATH] [--db PATH] [--json]
+  Read-only: authorize --caller against orch.yml trust roots, then list the
+  claims in one registered project's scope from the claim store in --db
+  (default $ORCH_DB) with why each is current, its provenance and the
+  fingerprint and version an edit must name. Exits 0 on success, 1 on a
+  refusal (its code and message, as JSON on stdout with --json, else on
+  stderr), and 2 on usage or configuration errors.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]
@@ -871,6 +885,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(initiative_command, argv[1:])
     if argv[0] == "project":
         return _call(project_command, argv[1:])
+    if argv[0] == "knowledge":
+        return _call(knowledge_command, argv[1:])
     if argv[0] == "log-message":
         return _call(_log_message, argv[1:])
     if argv[0] == "poll":
