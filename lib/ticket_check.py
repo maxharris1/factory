@@ -503,6 +503,65 @@ _CONCRETE_FIXTURE_SPEC = re.compile(
     r"|#drawer-[a-z0-9-]+)",
     re.IGNORECASE,
 )
+_SEED_FIXTURE_SPEC = re.compile(
+    r"(?:\b[A-Z][A-Z0-9_]*(?:_PACK|_FIXTURE|_SEED)\b"
+    r"|(?:^|(?<=[\s(\[`\"'=]))(?:[A-Za-z0-9_.-]+/)*(?:fixtures?|seeds?)/[A-Za-z0-9_./-]+"
+    r"|(?:^|(?<=[\s(\[`\"'=]))(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*(?:fixture|seed)[A-Za-z0-9_.-]*\.(?:json|sql|db|ya?ml|csv|toml|py|mjs|js))",
+    re.IGNORECASE,
+)
+_TEST_FILE_SEGMENT = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+)$", re.IGNORECASE)
+_SEED_CLAUSE_SPLIT = re.compile(
+    r"(?:(?<!\be\.g)(?<!\bi\.e)[.!?]+(?=\s|$)"
+    r"|;"
+    r"|[()]"
+    r"|\s+[—–-]\s+"
+    r"|,\s*(?=(?:not|no|without|never|but|however|whereas|while|though|although|instead\s+of|rather\s+than)\b)"
+    r"|\s+(?:but|however|whereas|while)\s+)",
+    re.IGNORECASE,
+)
+_SEED_PREFIX_NEGATION = re.compile(
+    r"\b(?:"
+    r"no|not|never|none|zero|without|neither|nor|lacks?|lacking|missing|absent|unseeded"
+    r"|excluding|excluded|omitting|omitted|except(?:ing)?|skipping|ignoring"
+    r"|cannot|can't|won't|wouldn't|shouldn't|doesn't|don't|didn't|isn't|aren't|wasn't|weren't|hasn't|haven't"
+    r"|instead\s+of|rather\s+than|unable\s+to|fails?\s+to|failed\s+to|todo"
+    r")\b"
+    r"|(?<![a-z0-9#])0\b"
+    r"|\bnon-$",
+    re.IGNORECASE,
+)
+_SEED_NEEDS_PREFIX = re.compile(r"\b(?:needs?|requires?)\b", re.IGNORECASE)
+_SEED_PREDICATE_SUBORDINATOR = re.compile(r"\b(?:that|which|where|whose|so)\b", re.IGNORECASE)
+_SEED_SUFFIX_NEGATION = re.compile(
+    r"\b(?:"
+    r"(?:is|are|was|were|has\s+been|have\s+been)\s+(?:not(?:\s+yet)?|never|missing|absent|unseeded|excluded|omitted)"
+    r"|(?:isn't|aren't|wasn't|weren't|hasn't|haven't)"
+    r"|(?:does|do|did)\s+not\s+(?:exist|seed|load|include|provide|contain|have)"
+    r"|(?:doesn't|don't|didn't)\s+(?:exist|seed|load|include|provide|contain|have)"
+    r")\b"
+    r"|:\s*(?:no|none|not|missing|absent|unseeded|n/a|tbd|todo)\b",
+    re.IGNORECASE,
+)
+_SEED_SUFFIX_UNAVAILABLE = re.compile(
+    r"\b(?:is|are|was|were|has\s+been|have\s+been)\s+unavailable\b",
+    re.IGNORECASE,
+)
+_SEED_COORD_NON_SEED = re.compile(
+    r"\b(?:and|then)\s+(?:open|check|verify|show|render|enable|disable|set|run|click|visit|navigate|sign|assert|confirm|expect|test|return|refuse|block|display)\b",
+    re.IGNORECASE,
+)
+_ENV_SEED_VERB = (
+    r"(?:pre-?seed(?:s|ed|ing)?|seed(?:s|ed|ing)?|pre-?load(?:s|ed|ing)?|load(?:s|ed|ing)?|"
+    r"provision(?:s|ed|ing)?|populat(?:e|es|ed|ing)|provid(?:e|es|ed|ing)|suppl(?:y|ies|ied|ying)|"
+    r"creat(?:e|es|ed|ing)|insert(?:s|ed|ing)?|generat(?:e|es|ed|ing)|stag(?:e|es|ed|ing)|"
+    r"inject(?:s|ed|ing)?|prepar(?:e|es|ed|ing)|includ(?:e|es|ed|ing)|contain(?:s|ed|ing)?|"
+    r"set(?:s|ting)?\s+up|boot(?:s|ed|ing)?\s+with)"
+)
+_ENV_SEED_PARTICIPLE = (
+    r"(?:pre-?seeded|seeded|pre-?loaded|loaded|provisioned|populated|provided|supplied|"
+    r"created|inserted|generated|staged|injected|prepared|included)"
+)
+_CRITERION_SEED_VERB = r"(?:pre-?seed(?:s|ed|ing)?|seed(?:s|ed|ing)?)"
 _UNAVAILABLE_WORDS = r"pruned|expired|purged|deleted|unavailable"
 _STATE_ENTITY = (
     r"runs?|sessions?|items?|records?|entr(?:y|ies)|files?|artifacts?|archives?|"
@@ -1325,27 +1384,109 @@ def _unavailable_state(text: str) -> tuple[str, str] | None:
     return None
 
 
-def _assumed_names_state(assumed_environment: Sequence[str], state: str) -> bool:
-    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(state)}(?![a-z0-9])", re.IGNORECASE)
-    return any(pattern.search(line) for line in assumed_environment)
+def _clause_negated_at(clause: str, state: str, pos: int, end: int, *, concrete: bool) -> bool:
+    before = clause[:pos]
+    if _SEED_PREFIX_NEGATION.search(before):
+        return True
+    if not concrete and _SEED_NEEDS_PREFIX.search(before):
+        return True
+    after = clause[end:]
+    sub = _SEED_PREDICATE_SUBORDINATOR.search(after)
+    if sub is not None:
+        after = after[:sub.start()]
+    if _SEED_SUFFIX_NEGATION.search(after):
+        return True
+    if state != "unavailable" and _SEED_SUFFIX_UNAVAILABLE.search(after):
+        return True
+    if not concrete and _SEED_NEEDS_PREFIX.search(after):
+        return True
+    return False
+
+
+def _clause_seeds_state(clause: str, state: str, *, env: bool) -> bool:
+    clean = clause.replace("`", "")
+    token_re = re.compile(rf"(?<![a-z0-9]){re.escape(state)}(?![a-z0-9])", re.IGNORECASE)
+    if not token_re.search(clean):
+        return False
+
+    for match in _SEED_FIXTURE_SPEC.finditer(clean):
+        if _TEST_FILE_SEGMENT.search(match.group(0)):
+            continue
+        if token_re.search(match.group(0)) and not _clause_negated_at(
+            clean, state, match.start(), match.end(), concrete=True
+        ):
+            return True
+
+    for match in _PACK_REF.finditer(clean):
+        pack_id = match.group(1)
+        if pack_id.lower() in _PACK_STOPWORDS:
+            continue
+        if token_re.search(pack_id) and not _clause_negated_at(
+            clean, state, match.start(), match.end(), concrete=True
+        ):
+            return True
+
+    verb_pat = _ENV_SEED_VERB if env else _CRITERION_SEED_VERB
+    active_re = re.compile(
+        rf"\b{verb_pat}\b(?P<mid>(?:\s+[\w#/@:.'-]+){{0,6}}\s+)(?P<state>{re.escape(state)})(?![a-z0-9_])",
+        re.IGNORECASE,
+    )
+    for match in active_re.finditer(clean):
+        if _SEED_COORD_NON_SEED.search(match.group("mid")):
+            continue
+        if not _clause_negated_at(
+            clean, state, match.start("state"), match.end("state"), concrete=False
+        ):
+            return True
+
+    if env:
+        passive_re = re.compile(
+            rf"(?<![a-z0-9_])(?P<state>{re.escape(state)})(?![a-z0-9_])"
+            rf"(?:\s+[\w#/@:.'-]+){{0,5}}\s+(?:is|are|was|were|has\s+been|have\s+been)\s+{_ENV_SEED_PARTICIPLE}\b",
+            re.IGNORECASE,
+        )
+        for match in passive_re.finditer(clean):
+            if not _clause_negated_at(
+                clean, state, match.start("state"), match.end("state"), concrete=False
+            ):
+                return True
+
+        noun_re = re.compile(
+            rf"(?<![a-z0-9_])(?P<s1>{re.escape(state)})(?![a-z0-9_])(?:\s+[\w-]+){{0,2}}\s+(?:fixtures?|seeds?)\b"
+            rf"|\b(?:fixtures?|seeds?)\s+(?:for|with|of)(?:\s+[\w-]+){{0,2}}\s+(?P<s2>{re.escape(state)})(?![a-z0-9_])",
+            re.IGNORECASE,
+        )
+        for match in noun_re.finditer(clean):
+            group = "s1" if match.group("s1") is not None else "s2"
+            if not _clause_negated_at(
+                clean, state, match.start(group), match.end(group), concrete=False
+            ):
+                return True
+
+    return False
+
+
+def _text_seeds_state(lines: Sequence[str], state: str, *, env: bool) -> bool:
+    for line in lines:
+        for clause in _SEED_CLAUSE_SPLIT.split(line):
+            if clause.strip() and _clause_seeds_state(clause, state, env=env):
+                return True
+    return False
 
 
 def _missing_state_seed(
     claim_text: str,
-    raw_text: str,
     assumed_environment: Sequence[str],
+    *,
+    allow_criterion_seed: bool = True,
 ) -> str | None:
     found = _unavailable_state(claim_text)
     if found is None:
         return None
     state, phrase = found
-    has_concrete = any(
-        not match.group(0).lower().startswith("tests/test_")
-        for match in _CONCRETE_FIXTURE_SPEC.finditer(raw_text)
-    )
-    if has_concrete or _pack_ids(_INLINE_CODE.sub(" ", claim_text)):
+    if allow_criterion_seed and _text_seeds_state((claim_text,), state, env=False):
         return None
-    if _assumed_names_state(assumed_environment, state):
+    if _text_seeds_state(assumed_environment, state, env=True):
         return None
     return phrase
 
@@ -1423,7 +1564,9 @@ def _review_coverage(
             elif qa_gate == "report":
                 reason += " `qa.gate: report` notes this in review."
             reason += f" {_qa_tag_correction(journeys, missing, unreachable)}"
-            if phrase := _missing_state_seed(claim_text, item.text, assumed_environment):
+            if phrase := _missing_state_seed(
+                claim_text, assumed_environment, allow_criterion_seed=False
+            ):
                 reason += f" Live proof {_state_seed_clause([j.id for j in journeys], phrase)}."
         yield replace(item, qa_gate_status="uncovered", qa_gate_reason=reason)
 
@@ -1768,7 +1911,7 @@ def _proof_advisory_warnings(
             _, claim_text = _extract_req_tags(item.text)
             qa_tagged = qa_tag(claim_text)
             body_text = qa_tagged.text if qa_tagged is not None else claim_text
-            if phrase := _missing_state_seed(body_text, item.text, assumed_environment):
+            if phrase := _missing_state_seed(body_text, assumed_environment):
                 _add_fixture_warning(
                     "Assumed environment",
                     f"QA criterion `{item.id}` {_state_seed_clause(item.journeys or (), phrase)}",

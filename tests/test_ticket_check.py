@@ -2740,25 +2740,6 @@ _PENDING_ONLY_JOURNEY = """\
 - `lib/qa_run_detail.py`
 """
 
-_SYNTHETIC_PRUNED_DRAFT = """\
-Risk: low
-Plan first: no
-Depends on: none
-Touches: lib/dashboard_static/js/qa_run.js, tests/test_dashboard_qa_run.py, lib/qa_run_detail.py, tests/test_qa_run_detail.py
-Features: dashboard-qa-run
-
-## Goal
-Show a pruned notice when a QA run's artifacts are pruned and refuse raw media fetches.
-
-## Acceptance criteria
-- qa(dashboard-qa-run): Sign in and open a pruned run on ticket #7. The page shows the pruned notice and no screenshot. Save a screenshot and pass-test output. (req: pruned-notice, proof: live-notice)
-- review: `tests/test_dashboard_qa_run.py` checks that a pruned run page shows the pruned notice and no screenshot. (req: pruned-notice, proof: page-notice)
-- review: `GET /api/runs/7/media` returns HTTP 410 for a pruned run. (req: no-media, proof: unit-no-media)
-
-## Out of scope
-- Retention policy changes.
-"""
-
 
 def _write_pending_only_features(tmp_path: Path) -> Path:
     features_dir = tmp_path / "features"
@@ -2786,9 +2767,22 @@ def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
         "QA criterion `ac-1` needs `dashboard-qa-run` to reach a pruned run; "
         "name the fixture that seeds it or file that seeding as a prerequisite before dispatch"
     )
+    expected_warning_dict = {
+        "severity": "warning",
+        "code": "missing-fixture-info",
+        "field": "Assumed environment",
+        "message": expected_warning,
+        "value": "ac-1",
+    }
+
+    blocks = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
+    assert len(blocks) == 4
+    seeded_text = blocks[3]
+    unseeded_text = re.sub(r"## Assumed environment\n.*?\n\n", "", seeded_text, flags=re.DOTALL)
+    assert unseeded_text != seeded_text
 
     draft = tmp_path / "synthetic.md"
-    draft.write_text(_SYNTHETIC_PRUNED_DRAFT, encoding="utf-8")
+    draft.write_text(unseeded_text, encoding="utf-8")
     args = [
         "--repo", REPO, "--draft", str(draft), "--handoffs",
         "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
@@ -2806,22 +2800,42 @@ def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
         "uncovered": [],
         "unreachable": [],
     }
-    assert payload["warnings"] == [{
-        "severity": "warning",
-        "code": "missing-fixture-info",
-        "field": "Assumed environment",
-        "message": expected_warning,
-        "value": "ac-1",
-    }]
+    assert payload["warnings"] == [expected_warning_dict]
     assert _check_ticket(args) == 0
     text = capsys.readouterr().out
     assert "ac-1 [qa: dashboard-qa-run]" in text and "ac-2 [review]" in text and "ac-3 [review]" in text
     assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in text
 
-    blocks = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
-    assert len(blocks) == 4
+    for label, mutated in (
+        (
+            "negative-env",
+            unseeded_text.replace(
+                "## Acceptance criteria",
+                "## Assumed environment\n"
+                "- Seeds only a pending run on ticket #7. No pruned run is seeded by default.\n\n"
+                "## Acceptance criteria",
+            ),
+        ),
+        (
+            "nav-session-drawer",
+            unseeded_text.replace("Sign in and open", "Sign in via `/session-drawer/` and open"),
+        ),
+    ):
+        mut_draft = tmp_path / f"{label}.md"
+        mut_draft.write_text(mutated, encoding="utf-8")
+        mut_args = [
+            "--repo", REPO, "--draft", str(mut_draft), "--handoffs",
+            "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
+        ]
+        assert _check_ticket([*mut_args, "--json"]) == 0
+        mut_payload = json.loads(capsys.readouterr().out)
+        assert mut_payload["ok"] is True and mut_payload["intake_accepted"] is True
+        assert mut_payload["warnings"] == [expected_warning_dict], label
+        assert _check_ticket(mut_args) == 0
+        assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in capsys.readouterr().out, label
+
     skill_draft = tmp_path / "skill-unavailable.md"
-    skill_draft.write_text(blocks[3], encoding="utf-8")
+    skill_draft.write_text(seeded_text, encoding="utf-8")
     skill_args = [
         "--repo", REPO, "--draft", str(skill_draft), "--handoffs",
         "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
@@ -2836,20 +2850,6 @@ def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
     skill_text = capsys.readouterr().out
     assert "warnings (0): none" in skill_text
     assert "ac-1 [qa: dashboard-qa-run]" in skill_text and "ac-2 [review]" in skill_text and "ac-3 [review]" in skill_text
-
-    unseeded = re.sub(r"## Assumed environment\n.*?\n\n", "", blocks[3], flags=re.DOTALL)
-    assert unseeded != blocks[3]
-    unseeded_draft = tmp_path / "skill-unseeded.md"
-    unseeded_draft.write_text(unseeded, encoding="utf-8")
-    unseeded_args = [
-        "--repo", REPO, "--draft", str(unseeded_draft), "--handoffs",
-        "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
-    ]
-    assert _check_ticket([*unseeded_args, "--json"]) == 0
-    unseeded_payload = json.loads(capsys.readouterr().out)
-    assert unseeded_payload["warnings"] == payload["warnings"]
-    assert _check_ticket(unseeded_args) == 0
-    assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in capsys.readouterr().out
 
     assert _qa_gate_step("block", True) == (
         "QA coverage (factory.md `qa.gate: block`). A criterion observable in the UI that "
@@ -2872,11 +2872,46 @@ def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
         ("qa(dashboard-qa-run): Load `tests/fixtures/pruned.sql` and open a pruned run.", "", None),
         ("qa(dashboard-qa-run): Run pack pruned-run and open a pruned run.", "Seed `pack pruned-run`.", None),
         ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed a pruned run.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed a pruned run with no screenshot in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "A pruned run is seeded in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "No pruned run is seeded by default. Seed a pruned run in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open an unavailable run and check the banner.", "Seed an unavailable run in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Load `tests/fixtures/pruned.sql`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed ticket #7's pruned run.", None),
         ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Enable `FEATURE_X=1`.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds only a pending run on ticket #7. No pruned run is seeded by default.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "A pruned run is not seeded by default.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "The default lane does not seed a pruned run.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run, not a pruned run.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run (no pruned run).", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned run fixture is missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned run fixture: none.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run excluding pruned runs.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned runs are excluded from the default seed.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Needs a pruned run seeded before QA.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Enable `SHOW_PRUNED_NOTICE=1`.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed a pending run and enable `SHOW_PRUNED_NOTICE=1`.", "a pruned run"),
+        ("qa(dashboard-qa-run): Sign in via `/session-drawer/` and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Read run from `#drawer-qa-run` and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Open `/inbox-order/` and inspect a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Verify `lib/dashboard_static/js/qa_run.js` renders a pruned run notice.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Run `scripts/verify_dashboard.py` and check a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Boot `deploy/qa-dashboard-lane.py` and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Load `tests/fixtures/pending.sql` and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Run pack default and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run; the page includes a pruned notice.", "", "a pruned run"),
     ],
     ids=[
         "expired", "purged", "deleted", "unavailable", "not-deleted", "non-expired",
-        "concrete-fixture", "pack-id", "assumed-matches", "assumed-unrelated",
+        "concrete-fixture", "pack-id", "assumed-matches", "assumed-no-screenshot",
+        "assumed-passive", "assumed-gap-then-seed", "assumed-unavailable-seed",
+        "assumed-fixture-file", "assumed-possessive", "assumed-unrelated", "assumed-negative-copy",
+        "assumed-not-seeded", "assumed-does-not-seed", "assumed-comma-not",
+        "assumed-paren-no", "assumed-fixture-missing", "assumed-fixture-colon-none", "assumed-excluding", "assumed-excluded",
+        "assumed-needs-seed", "assumed-flag-mention", "assumed-pending-plus-flag",
+        "criterion-session-drawer", "criterion-drawer-id", "criterion-inbox-route",
+        "criterion-source-js", "criterion-verify-script", "criterion-boot-lane",
+        "criterion-pending-fixture", "criterion-default-pack", "criterion-ui-includes",
     ],
 )
 def test_unavailable_state_fixture_rules(criterion: str, assumed: str, expected_phrase: str | None) -> None:
@@ -2891,9 +2926,9 @@ Features: dashboard-qa-run
 - {criterion}
 """
     res = preview_ticket(
-        body, repo=REPO, factory=_blocking_factory(), feature_ids=(_RUN,), fixture_packs=("pruned-run",),
+        body, repo=REPO, factory=_blocking_factory(), feature_ids=(_RUN,), fixture_packs=("pruned-run", "default"),
     )
-    warnings = [w for w in res.warnings if w.code == "missing-fixture-info"]
+    warnings = [w for w in res.warnings if w.code == "missing-fixture-info" and w.value == "ac-1"]
     if expected_phrase is None:
         assert warnings == []
     else:
@@ -2913,6 +2948,22 @@ def test_uncovered_review_claim_appends_unavailable_state_prerequisite() -> None
     assert "needs `dashboard-qa-run` to reach a pruned run;" in warning.message
     assert "prerequisite before dispatch" in warning.message
     assert not any(w.code == "missing-fixture-info" for w in res.warnings)
+
+    for variant in (
+        body.replace(
+            "## Acceptance criteria",
+            "## Assumed environment\n"
+            "- Seeds only a pending run on ticket #7. No pruned run is seeded by default.\n\n"
+            "## Acceptance criteria",
+        ),
+        body.replace("verifies the run page", "signs in via `/session-drawer/` and verifies the run page"),
+        body.replace("`tests/test_dashboard_qa_run.py`", "`lib/qa_run_detail.py`"),
+        body.replace("`tests/test_dashboard_qa_run.py`", "`tests/dashboard/test_qa_run.py`"),
+    ):
+        variant_res = _assert_parser_parity(variant, factory=_blocking_factory(), feature_ids=(_RUN,))
+        [variant_warning] = [w for w in variant_res.warnings if w.code == "qa-gate-uncovered"]
+        assert "needs `dashboard-qa-run` to reach a pruned run;" in variant_warning.message
+        assert "prerequisite before dispatch" in variant_warning.message
 
     seeded = body.replace(
         "## Acceptance criteria",
