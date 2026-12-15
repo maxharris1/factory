@@ -143,7 +143,7 @@ return {
 """
 
 CHECKPOINT_PHONE = BOX + r"""
-const head = document.querySelector('#tk-view .ql-head'), pad = getComputedStyle(head);
+const head = document.querySelector('#tk-view .ql-head'), body = head.querySelector('.ql-head-body'), pad = getComputedStyle(body);
 const sel = document.querySelector('tr.qa-sel'), shown = n => n && n.checkVisibility();
 return {
   page: document.scrollingElement.scrollWidth,
@@ -154,7 +154,7 @@ return {
   selected: sel.querySelector('th').textContent,
   note: box(sel.querySelector('.qc-note')), inline: box(sel.querySelector('.qc-inline img')),
   open: box([...head.querySelectorAll('a')].filter(a => a.textContent === 'Open cloud session ↗' && shown(a))[0]),
-  inner: head.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight),
+  inner: body.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight),
   links: [...head.querySelectorAll('a')].filter(shown).length,
   afterItRan: document.querySelector('#tk-view').textContent.includes('after it ran'),
 }; })()
