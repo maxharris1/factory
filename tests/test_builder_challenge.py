@@ -175,7 +175,7 @@ IMPLEMENTATIONS = {
 }
 CONTROLS = Controls(
     "dedupe-controls-v1",
-    (Control("keeps-order", "fixed", defective=False), Control("keeps-order", "broken", defective=True)),
+    (Control("keeps-order", "fixed", defective=False), Control("keeps-order", "broken", defective=True, condition="ordering")),
     lambda test, revision: Observation(_run_pytest_source(IMPLEMENTATIONS[revision], test), 0.1),
 )
 BASELINE = ("def test_dedupe_removes_repeats():\n    assert dedupe([2, 2]) == [2]\n",)
@@ -277,3 +277,61 @@ def test_challenge_requires_both_control_kinds_and_a_pinned_model():
             challenge(controls=replace(CONTROLS, cases=cases))
     with pytest.raises(ValueError, match="model"):
         challenge(env=replace(ENV, tools=("python3.12",)))
+
+
+RENAMED_LOCALS = "def test_old():\n    got = dedupe([3, 1, 3])\n    assert got == [3, 1]\n"
+
+
+@pytest.mark.parametrize("baseline, test", [
+    (RENAMED_LOCALS, RENAMED_LOCALS.replace("test_old", "test_new").replace("got", "actual")),
+    (
+        "class TestA:\n    def test_x(self):\n        assert dedupe([3, 1, 3]) == [3, 1]\n",
+        "class TestB:\n    def test_x(me):\n        assert dedupe([3, 1, 3]) == [3, 1]\n",
+    ),
+    (
+        "def test_a():\n    assert dedupe([2, 2]) == [2]\n\n\ndef test_b():\n    assert dedupe([3, 1, 3]) == [3, 1]\n",
+        TARGETED,
+    ),
+])
+def test_a_baseline_test_with_renamed_function_locals_or_class_earns_no_hit(baseline, test):
+    result = run_challenge(
+        RECORD, WORK, ENV, BUDGET, CONTROLS, (baseline,),
+        runner(general=proposal(GENERAL), targeted=proposal(test, "ordering")),
+    )
+    assert result["arms"]["targeted"]["verdict"] == "renamed-duplicate"
+
+
+@pytest.mark.parametrize("test", [GENERAL + "\n\n" + TARGETED, "def helper():\n    assert dedupe([3, 1, 3]) == [3, 1]\n"])
+def test_each_arm_proposes_exactly_one_test(test):
+    assert challenge(targeted=proposal(test, "ordering"))["arms"]["targeted"]["verdict"] == "not-one-test"
+
+
+def test_targeted_hit_needs_a_failing_negative_control_for_its_named_condition():
+    assert challenge(targeted=proposal(TARGETED, "timing"))["arms"]["targeted"]["verdict"] == "invalid-condition"
+    for condition in (None, "load"):
+        with pytest.raises(ValueError, match="condition"):
+            challenge(controls=replace(CONTROLS, cases=(CONTROLS.cases[0], replace(CONTROLS.cases[1], condition=condition))))
+    with pytest.raises(ValueError, match="condition"):
+        challenge(controls=replace(CONTROLS, cases=(replace(CONTROLS.cases[0], condition="ordering"), CONTROLS.cases[1])))
+
+
+@pytest.mark.parametrize("pin", ["model:", "model:   ", "model:\t"])
+def test_an_empty_model_pin_is_rejected_before_either_arm_runs(pin):
+    calls = []
+    with pytest.raises(ValueError, match="model"):
+        run_challenge(
+            RECORD, WORK, replace(ENV, tools=(pin,)), BUDGET, CONTROLS, BASELINE,
+            lambda arm, request: calls.append(arm) or proposal(TARGETED, "ordering"),
+        )
+    assert calls == []
+
+
+def test_equal_spend_at_the_cost_ceiling_is_within_budget_for_both_arms():
+    def arm(first, second, condition=None):
+        return ChallengeRun((Attempt(1, first, TARGETED), Attempt(2, second, TARGETED)), condition)
+
+    result = run_challenge(
+        RECORD, WORK, ENV, Budget(2, 0.30), CONTROLS, BASELINE,
+        runner(general=arm(0.15, 0.15), targeted=arm(0.10, 0.20, "ordering")),
+    )
+    assert [(a["spent_usd"], a["verdict"]) for a in result["arms"].values()] == [(0.3, "hit"), (0.3, "hit")]

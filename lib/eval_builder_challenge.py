@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import ast
+import copy
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 from lib.eval_build_trial import Attempt, Builder, BuildRequest, Case, Environment, Observation, Suite, run_trial
@@ -187,11 +189,15 @@ class Control:
     requirement: str
     revision: str
     defective: bool
+    condition: str | None = None
 
 
 @dataclass(frozen=True)
 class Controls:
-    """Hidden revisions the proposed test must pass on (positive) and fail on (negative, defective)."""
+    """Hidden revisions the proposed test must pass on (positive) and fail on (negative, defective).
+
+    Each negative control names the one condition from CONDITIONS its defect varies.
+    """
 
     version: str
     cases: tuple[Control, ...]
@@ -208,22 +214,63 @@ class ChallengeRun:
 ChallengeRunner = Callable[[str, BuildRequest], ChallengeRun]
 
 
-class _Anonymous(ast.NodeTransformer):
-    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.AST:
-        node.name = "_"
-        first = node.body[0] if node.body else None
-        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
-            node.body = node.body[1:]
-        return self.generic_visit(node)
-
-    visit_AsyncFunctionDef = visit_FunctionDef
+_Test = ast.FunctionDef | ast.AsyncFunctionDef
 
 
-def _signature(source: str) -> str:
+def _tests(source: str) -> list[_Test] | None:
     try:
-        return ast.dump(_Anonymous().visit(ast.parse(source)))
+        module = ast.parse(source)
     except SyntaxError:
-        return " ".join(source.split())
+        return None
+    scopes = [module.body] + [node.body for node in module.body if isinstance(node, ast.ClassDef)]
+    return [
+        node for body in scopes for node in body
+        if isinstance(node, _Test) and node.name.startswith("test")
+    ]
+
+
+def _bound(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+        return node.id
+    if isinstance(node, ast.arg):
+        return node.arg
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return node.name
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return node.name
+    if isinstance(node, ast.alias):
+        return node.asname or node.name.partition(".")[0]
+    return None
+
+
+def _signature(test: _Test) -> str:
+    """Dump one test with its name, docstring and every name it binds made anonymous."""
+    test = copy.deepcopy(test)
+    test.name = "_"
+    first = test.body[0]
+    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+        test.body = test.body[1:]
+    names: dict[str, str] = {}
+    for node in ast.walk(test):
+        name = _bound(node)
+        if name is not None and node is not test:
+            names.setdefault(name, f"_{len(names)}")
+    for node in ast.walk(test):
+        if isinstance(node, ast.Name) and node.id in names:
+            node.id = names[node.id]
+        elif isinstance(node, ast.arg) and node.arg in names:
+            node.arg = names[node.arg]
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not test:
+            node.name = names[node.name]
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name in names:
+            node.name = names[node.name]
+        elif isinstance(node, ast.alias):
+            node.asname = names[node.asname or node.name.partition(".")[0]]
+    return ast.dump(test)
+
+
+def _usd(costs: Sequence[float]) -> Decimal:
+    return sum((Decimal(str(cost)) for cost in costs), Decimal(0))
 
 
 def _verdict(
@@ -233,16 +280,22 @@ def _verdict(
     if run is None or scored["attempts"][0]["status"] != "built" or any(c["observed"] is None for c in checks):
         return scored["status"]
     costs = [a["cost_usd"] for a in scored["attempts"]]
-    if len(costs) > budget.max_attempts or None in costs or math.fsum(costs) > budget.max_cost_usd:
+    if len(costs) > budget.max_attempts or None in costs or _usd(costs) > _usd([budget.max_cost_usd]):
         return "over-budget"
-    if not (run.condition in CONDITIONS if arm == "targeted" else run.condition is None):
+    targeted = arm == "targeted"
+    if not (run.condition in CONDITIONS if targeted else run.condition is None):
         return "invalid-condition"
-    test = next(a.artifact for a in run.attempts if a.number == 1)
-    if _signature(test) in baseline:
+    negatives = [c for c in checks if c["control"] == "negative" and (not targeted or c["condition"] == run.condition)]
+    if not negatives:
+        return "invalid-condition"
+    tests = _tests(next(a.artifact for a in run.attempts if a.number == 1))
+    if tests is None or len(tests) != 1:
+        return "not-one-test"
+    if _signature(tests[0]) in baseline:
         return "renamed-duplicate"
     if any(c["control"] == "positive" and c["observed"] != "pass" for c in checks):
         return "false-alarm"
-    if any(c["control"] == "negative" and c["observed"] != "fail" for c in checks):
+    if any(c["observed"] != "fail" for c in negatives):
         return "vacuous"
     return "hit"
 
@@ -258,19 +311,27 @@ def run_challenge(
 ) -> dict[str, Any]:
     """Run the general and targeted arms and score each proposed test on hidden controls.
 
-    A hit needs a first-attempt test within budget that is no renamed baseline test, passes every
-    positive control and fails every negative one. The targeted arm names exactly one condition from
-    CONDITIONS; the general arm names none. The runner's report is never read.
+    A hit needs a first-attempt source holding exactly one test, within budget, that is no baseline
+    test with its names changed, and that passes every positive control. The general arm names no
+    condition and must fail every negative control. The targeted arm names exactly one condition from
+    CONDITIONS and must fail the negative controls of that condition, of which there is at least one.
+    The runner's report is never read.
     """
     models = [pin for pin in environment.tools if pin.startswith("model:")]
-    if len(models) != 1:
+    if len(models) != 1 or not models[0].removeprefix("model:").strip():
         raise ValueError("both arms need one pinned model")
     if {c.defective for c in controls.cases} != {True, False}:
         raise ValueError("hidden controls need a positive and a negative case")
-    cases = {}
+    if any((c.condition not in CONDITIONS) if c.defective else (c.condition is not None) for c in controls.cases):
+        raise ValueError("each negative control names one condition and each positive control none")
+    cases: dict[str, Case] = {}
+    conditions: dict[str, str | None] = {}
     for control in controls.cases:
         case = Case(control.requirement, control.revision, "fail" if control.defective else "pass")
-        cases[_sha256(asdict(case))] = case
+        key = _sha256(asdict(case))
+        if conditions.setdefault(key, control.condition) != control.condition:
+            raise ValueError("a hidden control names one condition")
+        cases[key] = case
 
     def observe(test: str, revision: str) -> Observation:
         observed = controls.observe(test, revision)
@@ -288,7 +349,7 @@ def run_challenge(
 
     suite = Suite(controls.version, tuple(cases.values()), observe)
     trial = run_trial(record, work, environment, builder("general"), builder("targeted"), suite)
-    signatures = {_signature(test) for test in baseline}
+    signatures = {_signature(test) for source in baseline for test in _tests(source) or ()}
     arms = {}
     for arm in ARMS:
         scored = trial["arms"][arm]
@@ -300,7 +361,7 @@ def run_challenge(
                 observed = expected if check["passed"] else {"pass": "fail", "fail": "pass"}[expected]
             checks.append({
                 "requirement": check["requirement"], "control": "negative" if expected == "fail" else "positive",
-                "expected": expected, "observed": observed,
+                "condition": conditions[check["case_sha256"]], "expected": expected, "observed": observed,
             })
         costs = [a["cost_usd"] for a in scored["attempts"]]
         run = runs.get(arm)
@@ -308,7 +369,7 @@ def run_challenge(
             "verdict": _verdict(arm, run, scored, checks, budget, signatures),
             "condition": run.condition if run else None,
             "attempts": scored["attempts"],
-            "spent_usd": None if None in costs else math.fsum(costs),
+            "spent_usd": None if None in costs else float(_usd(costs)),
             "checks": checks,
         }
     return {
