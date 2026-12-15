@@ -19,6 +19,7 @@ from lib.brief.qa import Scenario as LaneScenario
 from lib.factory_md import QaConfig
 from lib.qa_charter import Capture, Probe
 from lib.qa_exploration import Observation
+from lib.qa_fixture_db import LaneHandle
 from lib.qa_lane_measure import LaneBinding, LaneMeasurement, LaneTarget, gate_exploration, loopback_origin
 from lib.qa_storage import RESULT_CAP, RESULT_NAME
 
@@ -70,10 +71,31 @@ class Eligible:
     probes: tuple[Probe, ...]
 
 
+class RestoreFn(Protocol):
+    def __call__(self, handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> None: ...
+
+
+class ReadbackCheck(Protocol):
+    def __call__(self, handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ResetReport:
+    attempted: bool
+    command: str
+    exit_code: int
+    verified: bool
+    detail: str
+    evidence: Mapping[str, object] | None = None
+
+
 @dataclass(frozen=True)
 class Investigated:
     exploration: qa_exploration.Exploration | qa_exploration.Refused
     actions: int
+    reset: ResetReport
+    cleanup_ran: bool = True
+    cleanup_error: str | None = None
 
 
 def _read_result(path: Path) -> object | Declined:
@@ -327,13 +349,55 @@ def _valid_artifact(work_dir: Path, name: str) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
+def _reset_and_verify(
+    request: InvestigationRequest, command: str, restore: RestoreFn, readback_check: ReadbackCheck | None
+) -> ResetReport:
+    handle, env = request.target.handle, request.target.env
+    baseline = request.measurement.measured_baseline
+    assert handle is not None and baseline is not None
+    try:
+        restore(handle, env=env)
+    except Exception as exc:
+        return ResetReport(True, command, 1, False, f"fixture reset failed ({type(exc).__name__})")
+
+    try:
+        after = qa_fixture_db.aggregate(handle, env=env)
+        evidence = qa_fixture_db.evidence(handle, baseline, after)
+        qa_fixture_db.check_record(evidence)
+        changed = qa_fixture_db.compare(baseline, after)
+    except Exception as exc:
+        return ResetReport(True, command, 0, False, f"reset readback failed ({type(exc).__name__})")
+
+    if changed:
+        detail = f"reset left {len(changed)} table{'s' if len(changed) != 1 else ''} changed"
+        return ResetReport(True, command, 0, False, detail, evidence)
+    if readback_check is not None:
+        try:
+            ok = readback_check(handle, env=env)
+        except Exception as exc:
+            return ResetReport(True, command, 0, False, f"readback check failed ({type(exc).__name__})", evidence)
+        if ok is not True:
+            return ResetReport(True, command, 0, False, "readback check did not confirm reset", evidence)
+
+    detail = f"reset restored {len(after)} table{'s' if len(after) != 1 else ''} to claim baseline"
+    return ResetReport(True, command, 0, True, detail, evidence)
+
+
 def investigate(
-    request: InvestigationRequest, runners: Mapping[str, ProbeRunner], *, clock: Callable[[], float] = time.monotonic
+    request: InvestigationRequest,
+    runners: Mapping[str, ProbeRunner],
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    cleanup: Callable[[], None] | None = None,
+    restore: RestoreFn | None = qa_fixture_db.restore,
+    readback_check: ReadbackCheck | None = None,
 ) -> Investigated | Declined:
     """Each runner spends one attempt and must bound its I/O by the supplied monotonic deadline."""
     eligible = check_eligibility(request, clock=clock)
     if isinstance(eligible, Declined):
         return eligible
+    if not callable(restore):
+        return Declined("no fixture reset runner")
 
     record = request.work_dir / qa_exploration.RECORD
     try:
@@ -350,33 +414,46 @@ def investigate(
     actions = 0
     observations = []
     stopped = "charter-done"
-    for probe in eligible.probes:
-        run = runners.get(probe.id)
-        if run is None:
-            continue
-        if actions >= offer.actions:
-            stopped = "action-budget"
-            break
-        if clock() >= deadline:
-            stopped = "time-budget"
-            break
-        actions += 1
-        try:
-            outcome = run(probe, record.parent, deadline)
-            if outcome.probe != probe.id or not all(
-                _valid_artifact(request.work_dir, path) for path in outcome.artifacts
-            ):
+    cleanup_error = None
+    try:
+        for probe in eligible.probes:
+            run = runners.get(probe.id)
+            if run is None:
+                continue
+            if actions >= offer.actions:
+                stopped = "action-budget"
+                break
+            if clock() >= deadline:
+                stopped = "time-budget"
+                break
+            actions += 1
+            try:
+                outcome = run(probe, record.parent, deadline)
+                if outcome.probe != probe.id or not all(
+                    _valid_artifact(request.work_dir, path) for path in outcome.artifacts
+                ):
+                    stopped = "probe-error"
+                    break
+                observations.append(asdict(outcome))
+            except TimeoutError:
+                stopped = "time-budget"
+                break
+            except Exception:
                 stopped = "probe-error"
                 break
-            observations.append(asdict(outcome))
-        except Exception:
-            stopped = "probe-error"
-            break
+            finally:
+                end = clock()
+            if end >= deadline:
+                stopped = "time-budget"
+                break
+    finally:
+        try:
+            if cleanup is not None:
+                cleanup()
+        except Exception as exc:
+            cleanup_error = type(exc).__name__
         finally:
-            end = clock()
-        if end >= deadline:
-            stopped = "time-budget"
-            break
+            reset = _reset_and_verify(request, offer.reset, restore, readback_check)
 
     ended_at = started_at + timedelta(seconds=end - start)
     binding = request.binding
@@ -388,12 +465,15 @@ def investigate(
         "ended_at": ended_at.isoformat(),
         "stopped": stopped,
         "observations": observations,
+        "reset": {"command": reset.command, "exit_code": reset.exit_code, "verified": reset.verified},
     }
+    parsed: qa_exploration.Exploration | qa_exploration.Refused
     try:
         _write_json(record, data)
     except OSError:
-        return Investigated(qa_exploration.Refused("cannot write exploration record"), actions)
-    parsed = qa_exploration.read(
-        request.work_dir, offer, run_id=binding.run_id, lane=request.lane_no, commit=binding.revision
-    )
-    return Investigated(parsed, actions)
+        parsed = qa_exploration.Refused("cannot write exploration record")
+    else:
+        parsed = qa_exploration.read(
+            request.work_dir, offer, run_id=binding.run_id, lane=request.lane_no, commit=binding.revision
+        )
+    return Investigated(parsed, actions, reset, cleanup_error=cleanup_error)
