@@ -1208,6 +1208,7 @@ STORY_LAYOUT = r"""
   return {
     band: box(art.querySelector('.tb-band')), view: box(art.querySelector('#tk-view')),
     run: box(art.querySelector('#tk-view .rv-main')),
+    strip: box(art.querySelector('#tk-view .rv-strip')),
     rail: box(art.querySelector('#tk-view .rv-side')),
     kids: [...art.children].map(n => n.id || n.className),
     view_secs: [...art.querySelectorAll('#tk-view > section')].map(n => n.getAttribute('data-sec')),
@@ -1302,8 +1303,9 @@ def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     assert seen["tabs"] is False
 
 
-def test_the_story_with_a_run_is_one_column_of_band_and_run_at_390(tmp_path: Path) -> None:
-    with _story_chrome(tmp_path, width=390) as (chrome, site):
+@pytest.mark.parametrize("width", [320, 390, 480])
+def test_the_phone_story_stacks_the_band_and_run_edge_to_edge(tmp_path: Path, width: int) -> None:
+    with _story_chrome(tmp_path, width=width, height=844) as (chrome, site):
         _open_story(chrome, site)
         seen = chrome.run(STORY_LAYOUT)
         scroll = chrome.run(SCROLL)
@@ -1311,8 +1313,12 @@ def test_the_story_with_a_run_is_one_column_of_band_and_run_at_390(tmp_path: Pat
     assert scroll == {"page": 0, "wider": []}
     assert seen["kids"] == ["tb-band", "tk-view"], seen
     assert seen["rail"] == hidden, seen
-    assert (seen["run"][0], seen["run"][2]) == (seen["band"][0], seen["band"][2]) == (12, 378), seen
-    assert seen["band"][3] < seen["view"][1] and seen["view"][3] <= 900, seen
+    left, _, right, bottom = seen["band"]
+    assert (left, right) == (0, width), seen
+    assert seen["run"] == seen["view"], seen
+    assert seen["view"][:3] == [0, bottom, width], seen
+    assert seen["strip"] == [0, bottom, width, bottom + 10], seen
+    assert seen["view"][3] <= 844, seen
     assert seen["tabs"] is True
 
 

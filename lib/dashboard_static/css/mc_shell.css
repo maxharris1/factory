@@ -98,3 +98,6 @@ background-position:0 0,0 100%,100% 0,0 0}
 .mc-pulse a:is([data-metric=shipped],[data-metric=slowest],[data-metric=driver]),.mc-waits-on{display:none}
 .mc-tabs{display:flex}
 body:has(.mc-tabs) .statusline{position:relative}}
+@media (max-width:480px){
+body:has(.st-page .rv) :is(#mc-pulse,.statusline){display:none}
+}
