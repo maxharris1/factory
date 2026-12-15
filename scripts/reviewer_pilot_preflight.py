@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -40,6 +41,9 @@ SHORTFALLS = (
     "wrong-head", "missing-revision", "future-evidence", "missing-judgment", "synthetic", "shadow-only",
 )
 _JUDGMENT_FIELDS = frozenset({"case_id", "family", "blinded", "verdict", "disposition", "material_miss"})
+_JUDGMENT_META_FIELDS = frozenset({"judged_at", "reviewed_head", "input_sha256"})
+_ROW_TIMESTAMPS = (*reviewer_pilot._ROW_TIMESTAMP_FIELDS, "shipped_at")
+_POST_SHIP_TIMESTAMPS = (*reviewer_pilot._ROW_TIMESTAMP_FIELDS, "shipped_at", "settled_at")
 _BLOCKING_REPORT_PREFIXES = (
     "material-miss:", "mature-escape:", "missing-evidence:", "mixed-version-unit:", "immature-follow-up:",
 )
@@ -68,9 +72,8 @@ def _first_attempt(spec: trial.TrialSpec, rows: list[dict], excluded: Counter) -
         return []
     first, retries = [], set()
     for row in scoped:
-        attempt = row.get("attempt", 1)
-        if attempt != 1 or row.get("work_kind") == "retry" or row.get("retry") is True:
-            retries.add(attempt)
+        if not reviewer_pilot._is_first_attempt(row):
+            retries.add(row.get("attempt", 1))
         else:
             first.append(row)
     excluded["retry"] += len(retries)
@@ -84,12 +87,20 @@ def _assignment(spec: trial.TrialSpec, work: str, rows: list[dict]) -> dict | st
         return "missing-assignment"
     if len(routes) != 1:
         return "conflicting-assignment"
-    intake = reviewer_pilot._intake(spec, work, routes.pop(), assigned)
+    try:
+        intake = reviewer_pilot._intake(spec, work, routes.pop(), assigned)
+    except ValueError:
+        return "conflicting-assignment"
+    assert intake is not None
     for field in ("model_version", "prompt_version"):
         value = intake[field]
         if not value or not value.strip() or value.strip().lower() in UNPINNED_VERSION_TOKENS:
             return "missing-" + field.replace("_", "-")
-    verdicts = {r["first_review_verdict"] for r in rows if r.get("first_review_verdict") is not None}
+    verdicts = {
+        r.get("first_review_verdict") if r.get("first_review_verdict") is not None else r.get("first_decision")
+        for r in rows
+        if r.get("first_review_verdict") is not None or r.get("first_decision") is not None
+    }
     if len(verdicts) > 1:
         return "retry"
     if trial._version(intake) not in {pin.comparison for pin in spec.routes}:
@@ -97,14 +108,55 @@ def _assignment(spec: trial.TrialSpec, work: str, rows: list[dict]) -> dict | st
     return intake
 
 
+def _route_state(row: dict) -> str:
+    raw = row.get("route")
+    return raw.strip().lower() if isinstance(raw, str) else ""
+
+
+def _executed_route(row: dict) -> str | None:
+    for key in ("executed_route", "executed"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _is_fallback(row: dict, route: str) -> bool:
+    executed = _executed_route(row)
+    return (
+        row.get("fallback") is True
+        or _route_state(row) == "fallback"
+        or (executed is not None and executed != route)
+    )
+
+
+def _builder_issue(case: dict, review: review_cohort._FirstReview, rows: list[dict], families: set) -> str | None:
+    builders = {trial.model_family(r["builder_family"]) for r in rows if "builder_family" in r}
+    if builders & families or "cross-family-ineligible" in case["challengers"].values():
+        return "same-family"
+    expected = trial.model_family(review.subject.harness)
+    if None in builders or builders - {expected}:
+        return "builder-not-eligible"
+    return None
+
+
 def _verified(assignment: dict, rows: list[dict], primary: tuple[str, str] | None) -> bool:
     route = assignment["route"]
     if primary != (assignment["work_key"], route.partition("/")[0]):
         return False
-    executions = [row for row in rows if row.get("executed_route") or row.get("first_review_verdict") is not None]
+    if any(
+        row.get("executed") is False or row.get("missing_execution") or _route_state(row) == "missing-execution"
+        for row in rows
+    ):
+        return False
+    executions = [
+        row for row in rows
+        if _executed_route(row) is not None
+        or row.get("first_review_verdict") is not None
+        or row.get("first_decision") is not None
+    ]
     return bool(executions) and all(
-        row.get("executed_route") == route and row.get("executed") is not False
-        and not row.get("missing_execution") and row.get("route") != "missing-execution"
+        _executed_route(row) == route
         and all(row.get(key, assignment[key]) == assignment[key] for key in ("model_version", "prompt_version"))
         for row in executions
     )
@@ -135,6 +187,7 @@ def _case_of(spec: trial.TrialSpec, row: dict) -> tuple[str, str, str]:
 
 def _timestamp_issues(rows: list[dict], fields: tuple[str, ...], cutoff: float) -> tuple[bool, bool]:
     future = bad = False
+    check_span = "started_at" in fields or "created_at" in fields
     for row in rows:
         for key in fields:
             if key in row and row[key] is not None:
@@ -143,7 +196,42 @@ def _timestamp_issues(rows: list[dict], fields: tuple[str, ...], cutoff: float) 
                     bad = True
                 elif ts > cutoff:
                     future = True
+        if check_span:
+            started = epoch.cell(row.get("started_at"))
+            if started is None:
+                started = epoch.cell(row.get("created_at"))
+            finished = epoch.cell(row.get("finished_at"))
+            if finished is None:
+                finished = epoch.cell(row.get("completed_at"))
+            if started is not None and finished is not None and finished < started:
+                bad = True
+            wall = row.get("wall_seconds")
+            if wall is not None:
+                if isinstance(wall, bool) or not isinstance(wall, (int, float)) or not math.isfinite(wall) or wall < 0:
+                    bad = True
+                elif started is not None and started + wall > cutoff:
+                    future = True
     return future, bad
+
+
+def _min_judged_at(spec: trial.TrialSpec, boundary: float, rows: list[dict]) -> float:
+    times = [boundary]
+    for row in rows:
+        for key in reviewer_pilot._ROW_TIMESTAMP_FIELDS:
+            if key in row and row[key] is not None:
+                ts = epoch.cell(row[key])
+                if ts is not None and ts <= spec.cutoff:
+                    times.append(ts)
+        started = epoch.cell(row.get("started_at"))
+        if started is None:
+            started = epoch.cell(row.get("created_at"))
+        wall = row.get("wall_seconds")
+        if (started is not None and not isinstance(wall, bool)
+                and isinstance(wall, (int, float)) and math.isfinite(wall) and wall >= 0):
+            inferred = started + wall
+            if inferred <= spec.cutoff:
+                times.append(inferred)
+    return max(times)
 
 
 def _bucket_cases(
@@ -171,8 +259,11 @@ def _open_ledger(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, director
 
 
 def _primary_verdict(row: dict) -> str | None:
+    raw = row.get("first_review_verdict")
+    if raw is None:
+        raw = row.get("first_decision")
     try:
-        verdict = eval_route_outcomes._norm_verdict(row["first_review_verdict"])
+        verdict = eval_route_outcomes._norm_verdict(raw)
     except ValueError:
         return None
     return {None: None, "approve": APPROVE, "revise": BLOCK}[verdict]
@@ -191,12 +282,13 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
     excluded = Counter(dict.fromkeys(EXCLUSIONS, 0))
     rejected = {row["case_id"]: row["reason"] for row in summary["exclusions"]}
     cases = {row["case_id"]: row for row in summary["cases"]}
+    review_by_case = {review_cohort._case_id(spec.shadow, key): review for key, review in reviews.items()}
     families = {route.family for route in spec.routes}
     by_work = defaultdict(list)
     for row in outcomes["rows"]:
         project, work = trial._key(row)
-        at = epoch.cell(row.get("at"))
-        if project != spec.project or (at is not None and at > spec.cutoff) or row.get("synthetic"):
+        row_future, row_bad = _timestamp_issues([row], reviewer_pilot._ROW_TIMESTAMP_FIELDS, spec.cutoff)
+        if project != spec.project or row_future or row_bad or row.get("synthetic"):
             continue
         if "case_id" in row and row["case_id"] != review_cohort._case_id(spec.shadow, f"{project}#{work}"):
             raise ValueError("outcome case id does not match work key")
@@ -212,16 +304,13 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
         rows = _first_attempt(spec, by_work[work], excluded)
         if not rows:
             continue
+        builder_issue = _builder_issue(cases[case], review, rows, families)
+        if builder_issue is not None:
+            excluded[builder_issue] += 1
+            continue
         assignment = _assignment(spec, work, rows)
         if isinstance(assignment, str):
             excluded[assignment] += 1
-            continue
-        builders = {trial.model_family(r["builder_family"]) for r in rows if "builder_family" in r}
-        if builders & families or "cross-family-ineligible" in cases[case]["challengers"].values():
-            excluded["same-family"] += 1
-            continue
-        if builders - {assignment["builder_family"]}:
-            excluded["builder-not-eligible"] += 1
             continue
         intake.append(assignment)
         first[work] = rows
@@ -232,12 +321,27 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
     for label in judgments:
         if not isinstance(label, dict) or not isinstance(label.get("case_id"), str):
             raise ValueError("expected a judgment keyed by opaque case id")
-        primary = plan.primary_by_case.get(label["case_id"])
+        case_id = label["case_id"]
+        primary = plan.primary_by_case.get(case_id)
         judged_at = epoch.cell(label.get("judged_at"))
         if (label.get("synthetic") or label.get("blinded") is not True or label.get("family") != "xai"
+                or ("judged_at" in label and label["judged_at"] is not None and judged_at is None)
                 or (judged_at is not None and judged_at > spec.cutoff)):
             continue
         if primary and primary[0] in first:
+            review = review_by_case.get(case_id)
+            case = cases.get(case_id)
+            if "reviewed_head" in label:
+                rh = label["reviewed_head"]
+                if not isinstance(rh, str) or not review or rh.strip() != review.head:
+                    continue
+            if "input_sha256" in label:
+                ih = label["input_sha256"]
+                if not isinstance(ih, str) or not case or ih.strip() != case["input_sha256"]:
+                    continue
+            if judged_at is not None and review is not None:
+                if judged_at < _min_judged_at(spec, review.boundary.timestamp(), first[primary[0]]):
+                    continue
             labels.append({**label, "project": spec.project, "work_key": primary[0]})
     units, _, _ = trial._units(spec, {
         "intake": intake, "judgments": labels, "post_ship": [r for r in delivery.values() if not r.get("synthetic")],
@@ -295,11 +399,20 @@ def _check_ledger_record(
     return ledger_ok, future
 
 
-def _check_review_revision(first_rows: list[dict], expected_head: str, synthetic: bool, issues: set[str]) -> list[dict]:
-    review_rows = [r for r in first_rows if r.get("first_review_verdict") is not None]
-    if any(isinstance(r.get("reviewed_head"), str) and r["reviewed_head"].strip()
-           and r["reviewed_head"].strip() != expected_head for r in first_rows):
-        issues.add("wrong-head")
+def _check_review_revision(
+    first_rows: list[dict], ship_rows: list[dict], expected_head: str, synthetic: bool, issues: set[str],
+) -> list[dict]:
+    review_rows = [
+        r for r in first_rows
+        if r.get("first_review_verdict") is not None or r.get("first_decision") is not None
+    ]
+    for row in (*first_rows, *ship_rows):
+        if "reviewed_head" in row and row["reviewed_head"] is not None:
+            raw_head = row["reviewed_head"]
+            if not isinstance(raw_head, str) or not raw_head.strip():
+                issues.add("missing-revision")
+            elif raw_head.strip() != expected_head:
+                issues.add("wrong-head")
     if not review_rows:
         if not synthetic:
             issues.add("missing-revision")
@@ -314,27 +427,22 @@ def _check_review_revision(first_rows: list[dict], expected_head: str, synthetic
 
 
 def _exportable_primary(
-    first_rows: list[dict], review_rows: list[dict], ship_rows: list[dict], route: str,
-    ledger_ok: bool, issues: set[str],
+    review_rows: list[dict], ship_rows: list[dict], route: str, ledger_ok: bool, issues: set[str],
 ) -> str | None:
-    if not ledger_ok or issues & {"wrong-head", "missing-revision", "future-evidence", "synthetic"}:
+    if not ledger_ok or (issues - {"shadow-only"}):
         return None
     if len(review_rows) != 1 or len(ship_rows) > 1:
         return None
     review = review_rows[0]
-    if review.get("executed_route") != route or review.get("executed") is False or review.get("missing_execution"):
+    if (_executed_route(review) != route or review.get("executed") is False or review.get("missing_execution")
+            or _route_state(review) == "missing-execution" or _is_fallback(review, route)):
         return None
-    assigned = [r["assigned_route"] for r in first_rows if r.get("assigned_route")]
-    if any(name != route for name in assigned):
-        return None
-    for key in ("model_version", "prompt_version"):
-        if len({r[key] for r in first_rows if isinstance(r.get(key), str)}) > 1:
-            return None
     return _primary_verdict(review)
 
 
 def _check_judgment(
-    spec: trial.TrialSpec, label_rows: list[dict], review_rows: list[dict], primary: str | None,
+    spec: trial.TrialSpec, label_rows: list[dict], review_rows: list[dict], first_rows: list[dict],
+    primary: str | None, expected_head: str, expected_input_sha256: str, review_boundary: float,
     synthetic: bool, issues: set[str],
 ) -> dict | None:
     if _timestamp_issues(label_rows, ("judged_at",), spec.cutoff)[0]:
@@ -347,7 +455,7 @@ def _check_judgment(
     label = label_rows[0]
     keys = set(label)
     valid_body = (
-        keys in (_JUDGMENT_FIELDS, _JUDGMENT_FIELDS | {"judged_at"})
+        _JUDGMENT_FIELDS <= keys <= (_JUDGMENT_FIELDS | _JUDGMENT_META_FIELDS)
         and label.get("blinded") is True
         and label.get("family") == "xai"
         and label.get("verdict") in (APPROVE, BLOCK)
@@ -355,6 +463,30 @@ def _check_judgment(
     )
     judged_at = epoch.cell(label.get("judged_at")) if "judged_at" in label else None
     if not valid_body or judged_at is None:
+        issues.add("missing-judgment")
+        return None
+    has_head = "reviewed_head" in label
+    has_input = "input_sha256" in label
+    if not has_head and not has_input:
+        issues.add("missing-revision")
+        return None
+    if has_head:
+        raw_head = label["reviewed_head"]
+        if not isinstance(raw_head, str) or not raw_head.strip():
+            issues.add("missing-revision")
+            return None
+        if raw_head.strip() != expected_head:
+            issues.add("wrong-head")
+            return None
+    if has_input:
+        raw_input = label["input_sha256"]
+        if not isinstance(raw_input, str) or not raw_input.strip():
+            issues.add("missing-revision")
+            return None
+        if raw_input.strip() != expected_input_sha256:
+            issues.add("wrong-head")
+            return None
+    if judged_at < _min_judged_at(spec, review_boundary, first_rows):
         issues.add("missing-judgment")
         return None
     check_primary = primary or (_primary_verdict(review_rows[0]) if len(review_rows) == 1 else None)
@@ -377,6 +509,7 @@ def coverage(
         raise ValueError("expected route outcome rows")
     pinned = json.loads(plan.canonical)
     routes = {r.route.split("/")[0]: r.route for r in spec.routes}
+    families = {route.family for route in spec.routes}
     review_by_case = {review_cohort._case_id(spec.shadow, work): review for work, review in reviews.items()}
     known_cases = set(review_by_case)
 
@@ -425,7 +558,7 @@ def coverage(
                 case_failed[case_id] = issues
                 shortfalls["missing-revision"] += 1
                 continue
-            _, primary_harness = primary_info
+            work, primary_harness = primary_info
             route = routes[primary_harness]
             rows = rows_by_case[case_id]
             ship_rows = post_ship_by_case[case_id]
@@ -434,28 +567,44 @@ def coverage(
                 case_failed[case_id] = issues
                 continue
 
-            row_future, row_bad = _timestamp_issues(rows, ("at", "as_of", "shipped_at"), spec.cutoff)
-            ship_future, ship_bad = _timestamp_issues(ship_rows, ("shipped_at", "at", "as_of"), spec.cutoff)
+            row_future, row_bad = _timestamp_issues(rows, _ROW_TIMESTAMPS, spec.cutoff)
+            ship_future, ship_bad = _timestamp_issues(ship_rows, _POST_SHIP_TIMESTAMPS, spec.cutoff)
             ledger_ok, ledger_future = _check_ledger_record(spec, case, ledger, primary_harness, routes, issues)
             if review.boundary.timestamp() > spec.cutoff or row_future or ship_future or ledger_future:
                 issues.add("future-evidence")
             if row_bad or ship_bad:
                 issues.add("missing-revision")
 
-            first_rows = [
-                r for r in rows
-                if r.get("attempt", 1) == 1 and r.get("work_kind") != "retry" and r.get("retry") is not True
-            ]
-            review_rows = _check_review_revision(first_rows, review.head, is_synthetic, issues)
-            if not any(r.get("assigned_route") for r in first_rows) and (case_id in ledger.recorded or bool(review_rows)) and not is_synthetic:
+            first_rows = [r for r in rows if reviewer_pilot._is_first_attempt(r)]
+            review_rows = _check_review_revision(first_rows, ship_rows, review.head, is_synthetic, issues)
+            has_assignment = any(r.get("assigned_route") for r in first_rows)
+            if not has_assignment and (case_id in ledger.recorded or bool(review_rows)) and not is_synthetic:
                 issues.add("shadow-only")
 
-            primary = _exportable_primary(first_rows, review_rows, ship_rows, route, ledger_ok, issues)
+            builder_issue = _builder_issue(case, review, first_rows, families)
+            if builder_issue is not None:
+                issues.add(builder_issue)
+            if has_assignment:
+                assignment = _assignment(spec, work, first_rows)
+                if isinstance(assignment, str):
+                    if not is_synthetic:
+                        issues.add(assignment)
+                elif assignment["route"] != route:
+                    issues.add("conflicting-assignment")
+                elif any(_is_fallback(r, route) for r in first_rows):
+                    issues.add("fallback")
+                elif not _verified(assignment, first_rows, primary_info):
+                    issues.add("unverified-execution")
+
+            primary = _exportable_primary(review_rows, ship_rows, route, ledger_ok, issues)
             if primary is not None:
                 export_rows.extend(first_rows)
                 export_post_ship.extend(ship_rows)
 
-            clean_label = _check_judgment(spec, label_rows, review_rows, primary, is_synthetic, issues)
+            clean_label = _check_judgment(
+                spec, label_rows, review_rows, first_rows, primary,
+                review.head, case["input_sha256"], review.boundary.timestamp(), is_synthetic, issues,
+            )
             if clean_label is not None:
                 export_judgments.append(clean_label)
 
@@ -476,27 +625,37 @@ def coverage(
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
+    sibling_count = sum(max(0, len(u["work_keys"]) - 1) for u in export_report["units"])
+    if sibling_count:
+        shortfalls["sibling"] += sibling_count
+    for unit in export_report["units"]:
+        if unit["fell_back"]:
+            shortfalls["fallback"] += 1
+        if not unit["cross_family"]:
+            shortfalls["same-family"] += 1
+
     complete_units = [
         u for u in export_report["units"]
-        if u["pinned"] and u["cross_family"] and all(u["stages"].values())
+        if u["pinned"] and u["cross_family"] and not u["fell_back"] and all(u["stages"].values())
     ]
-    complete_works = {wk for u in complete_units for wk in u["work_keys"]}
+    work_to_case = {wk: cid for cid, (wk, _) in plan.primary_by_case.items()}
     complete = sum(
-        not case_failed.get(case["case_id"])
-        and case["case_id"] in plan.primary_by_case
-        and plan.primary_by_case[case["case_id"]][0] in complete_works
-        for case in pinned["cases"]
+        bool(u["work_keys"])
+        and all(wk in work_to_case and not case_failed.get(work_to_case[wk]) for wk in u["work_keys"])
+        for u in complete_units
     )
     required = len(pinned["cases"])
-    shortfalls_dict = {key: shortfalls[key] for key in sorted(SHORTFALLS)}
+    shortfall_keys = set(SHORTFALLS) | {k for k, v in shortfalls.items() if v > 0}
+    shortfalls_dict = {key: shortfalls[key] for key in sorted(shortfall_keys)}
 
-    reasons = [key for key in SHORTFALLS if shortfalls_dict[key] > 0]
+    ordered_shortfalls = [*SHORTFALLS, *sorted(shortfall_keys - set(SHORTFALLS))]
+    reasons = [key for key in ordered_shortfalls if shortfalls_dict[key] > 0]
     if required == 0:
         reasons.append("no-eligible-cases")
     for reason in export_report["reasons"]:
         if (reason in _BLOCKING_REPORT_REASONS or reason.startswith(_BLOCKING_REPORT_PREFIXES)) and reason not in reasons:
             reasons.append(reason)
-    if complete < required and not reasons:
+    if (complete < required or len(complete_units) < required) and not reasons:
         reasons.append("incomplete-coverage")
     readiness = "ready" if not reasons else "withhold"
 

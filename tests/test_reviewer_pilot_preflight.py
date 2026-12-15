@@ -30,12 +30,14 @@ def _run(tmp_path, inputs, outcomes, judgments, *, include_private=False):
     ], text=True, stderr=subprocess.PIPE)
 
 
-def _with_coverage_fields(outcomes, judgments, head, *, judged_at=B + 2):
+def _with_coverage_fields(outcomes, judgments, head, *, judged_at=B + 2, bind_head=True):
     for row in outcomes["rows"]:
         if row.get("first_review_verdict") is not None:
             row["reviewed_head"] = head
     for label in judgments:
         label["judged_at"] = judged_at
+        if bind_head:
+            label["reviewed_head"] = head
     return outcomes, judgments
 
 
@@ -380,3 +382,187 @@ def test_withholds_on_immature_delivery_or_safety_breach(tmp_path, inputs, recor
     safety_report = json.loads(_run(tmp_path, inputs, outcomes, missed, include_private=True))
     assert safety_report["readiness"] == "withhold"
     assert "material-miss:codex/gpt-5" in safety_report["reasons"]
+
+
+def test_withholds_on_stale_or_unbound_judgment_after_revision_change(
+    tmp_path, inputs, spec, recorded, paired, capsys, monkeypatch,
+):
+    from lib import epoch, reviewer_pilot
+    from lib.reviewer_trial import Assessment
+    from scripts import reviewer_pilot as pilot_cli
+    from tests.test_reviewer_pilot import _adapter
+
+    head = recorded[0]["events"][-1]["head"]
+    plan = json.loads((tmp_path / "pilot" / "plan.json").read_bytes())
+    input_by_case = {c["case_id"]: c["input_sha256"] for c in plan["cases"]}
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+
+    by_input = json.loads(json.dumps(judgments))
+    for label in by_input:
+        label.pop("reviewed_head", None)
+        label["input_sha256"] = input_by_case[label["case_id"]]
+    ok = json.loads(_run(tmp_path, inputs, outcomes, by_input, include_private=True))
+    assert ok["readiness"] == "ready"
+    assert ok["coverage"]["complete"] == 2
+    assert ok["coverage"]["production_comparisons"] == 2
+
+    unbound = json.loads(json.dumps(judgments))
+    del unbound[0]["reviewed_head"]
+    res_unbound = json.loads(_run(tmp_path, inputs, outcomes, unbound, include_private=True))
+    assert res_unbound["readiness"] == "withhold"
+    assert "missing-revision" in res_unbound["reasons"]
+    assert res_unbound["coverage"]["shortfalls"]["missing-revision"] == 1
+    assert res_unbound["coverage"]["complete"] == 1
+    assert res_unbound["coverage"]["production_comparisons"] == 1
+
+    bad_input = json.loads(json.dumps(by_input))
+    bad_input[0]["input_sha256"] = "0" * 64
+    res_bad_input = json.loads(_run(tmp_path, inputs, outcomes, bad_input, include_private=True))
+    assert res_bad_input["readiness"] == "withhold"
+    assert "wrong-head" in res_bad_input["reasons"]
+    assert res_bad_input["coverage"]["shortfalls"]["wrong-head"] == 1
+    assert res_bad_input["coverage"]["complete"] == 1
+    assert res_bad_input["coverage"]["production_comparisons"] == 1
+
+    predates_boundary = json.loads(json.dumps(judgments))
+    predates_boundary[0]["judged_at"] = epoch.read("2026-11-01T00:00:00Z")
+    res_nov = json.loads(_run(tmp_path, inputs, outcomes, predates_boundary, include_private=True))
+    assert res_nov["readiness"] == "withhold"
+    assert "missing-judgment" in res_nov["reasons"]
+    assert res_nov["coverage"]["shortfalls"]["missing-judgment"] == 1
+    assert res_nov["coverage"]["complete"] == 1
+    assert res_nov["coverage"]["production_comparisons"] == 1
+    assert res_nov["reconciliation"]["funnel"]["mature_outcome"] == 1
+
+    with closing(sqlite3.connect(tmp_path / "snapshot.db")) as db, db:
+        repair = db.execute("SELECT head FROM jobs WHERE id='8-review-2'").fetchone()[0]
+        db.execute("UPDATE jobs SET head=? WHERE id='8-review-1'", (repair,))
+    for ev in recorded[1]["events"]:
+        if ev.get("head") == head:
+            ev["head"] = repair
+    (tmp_path / "history.jsonl").write_text("".join(json.dumps(row) + "\n" for row in recorded))
+    pilot2 = tmp_path / "pilot2"
+    inputs2 = [*inputs[:-1], str(pilot2)]
+    assert pilot_cli.main(inputs2) == 0
+    capsys.readouterr()
+
+    def review(request):
+        return Assessment(request.model_id, "approve" if request.model_id == "gpt-5" else "block", cost_usd=0.1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reviewer_pilot.time, "time", lambda: B)
+        assert pilot_cli.main(
+            ["run", *inputs2, "--launch", "--spare-capacity"],
+            adapters=(_adapter(review), _adapter(review, "codex")),
+        ) == 0
+        capsys.readouterr()
+
+    moved = json.loads(json.dumps(outcomes))
+    moved["rows"][1]["reviewed_head"] = repair
+    moved["rows"][1]["at"] = B + 1801
+    moved["post_ship"][0]["shipped_at"] = B + 2000
+
+    res_old_head = json.loads(_run(tmp_path, inputs2, moved, judgments, include_private=True))
+    assert res_old_head["readiness"] == "withhold"
+    assert "wrong-head" in res_old_head["reasons"]
+    assert res_old_head["coverage"]["shortfalls"]["wrong-head"] == 1
+    assert res_old_head["coverage"]["complete"] == 1
+    assert res_old_head["coverage"]["production_comparisons"] == 1
+
+    res_old_input = json.loads(_run(tmp_path, inputs2, moved, by_input, include_private=True))
+    assert res_old_input["readiness"] == "withhold"
+    assert "wrong-head" in res_old_input["reasons"]
+    assert res_old_input["coverage"]["shortfalls"]["wrong-head"] == 1
+    assert res_old_input["coverage"]["complete"] == 1
+    assert res_old_input["coverage"]["production_comparisons"] == 1
+
+    stale_ts = json.loads(json.dumps(judgments))
+    stale_ts[0]["reviewed_head"] = repair
+    res_stale = json.loads(_run(tmp_path, inputs2, moved, stale_ts, include_private=True))
+    assert res_stale["readiness"] == "withhold"
+    assert "missing-judgment" in res_stale["reasons"]
+    assert res_stale["coverage"]["shortfalls"]["missing-judgment"] == 1
+    assert res_stale["coverage"]["complete"] == 1
+    assert res_stale["coverage"]["production_comparisons"] == 1
+
+
+@pytest.mark.parametrize("field", [
+    "created_at", "started_at", "finished_at", "completed_at", "updated_at", "last_event_at", "wall_seconds",
+])
+def test_withholds_on_all_supported_future_route_timestamps(tmp_path, inputs, spec, recorded, paired, field):
+    head = recorded[0]["events"][-1]["head"]
+    cutoff = route_trial_report.parse_spec(spec).cutoff
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+
+    if field == "wall_seconds":
+        outcomes["rows"][0].pop("at", None)
+        outcomes["rows"][0]["started_at"] = cutoff - 10
+        outcomes["rows"][0]["wall_seconds"] = 20
+    elif field in ("finished_at", "completed_at"):
+        outcomes["rows"][0].pop("at", None)
+        outcomes["rows"][0]["started_at"] = B
+        outcomes["rows"][0][field] = cutoff + 1
+    else:
+        outcomes["rows"][0].pop("at", None)
+        outcomes["rows"][0][field] = cutoff + 1
+
+    report = json.loads(_run(tmp_path, inputs, outcomes, judgments, include_private=True))
+    assert report["readiness"] == "withhold"
+    assert "future-evidence" in report["reasons"]
+    cov = report["coverage"]
+    assert cov["required"] == 2
+    assert cov["complete"] == 1
+    assert cov["production_comparisons"] == 1
+    assert cov["shortfalls"]["future-evidence"] == 1
+    assert report["reconciliation"]["funnel"]["mature_outcome"] == 1
+
+
+@pytest.mark.parametrize("scenario,shortfall", [
+    ("same-family-builder", "same-family"),
+    ("conflicting-builder", "builder-not-eligible"),
+    ("fallback-flag", "fallback"),
+    ("fallback-route-state", "fallback"),
+    ("missing-execution-route", "unverified-execution"),
+    ("executed-false", "unverified-execution"),
+    ("execution-pin-mismatch", "unverified-execution"),
+    ("unpinned-prompt", "missing-prompt-version"),
+    ("sibling-merge", "sibling"),
+])
+def test_withholds_on_ineligible_builder_fallback_or_unverified_execution(
+    tmp_path, inputs, recorded, paired, scenario, shortfall,
+):
+    head = recorded[0]["events"][-1]["head"]
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+
+    if scenario == "same-family-builder":
+        outcomes["rows"][0]["builder_family"] = "openai"
+    elif scenario == "conflicting-builder":
+        outcomes["rows"][0]["builder_family"] = "xai"
+    elif scenario == "fallback-flag":
+        outcomes["rows"][1]["fallback"] = True
+    elif scenario == "fallback-route-state":
+        outcomes["rows"][1]["route"] = "fallback"
+    elif scenario == "missing-execution-route":
+        outcomes["rows"][1]["route"] = "missing-execution"
+    elif scenario == "executed-false":
+        outcomes["rows"][1]["executed"] = False
+    elif scenario == "execution-pin-mismatch":
+        outcomes["rows"][1]["model_version"] = "m2"
+    elif scenario == "unpinned-prompt":
+        outcomes["rows"][0]["prompt_version"] = "unknown"
+    elif scenario == "sibling-merge":
+        for row in outcomes["rows"]:
+            row["initiative_id"] = "shared"
+
+    report = json.loads(_run(tmp_path, inputs, outcomes, judgments, include_private=True))
+    assert report["readiness"] == "withhold"
+    assert shortfall in report["reasons"]
+    cov = report["coverage"]
+    assert cov["required"] == 2
+    expected_complete = 0 if scenario == "sibling-merge" else 1
+    assert cov["complete"] == expected_complete
+    assert cov["production_comparisons"] == expected_complete
+    assert cov["shortfalls"][shortfall] == 1
+    assert report["reconciliation"]["funnel"]["mature_outcome"] == expected_complete
+    expected_reconcile_exclusions = 2 if scenario == "sibling-merge" else 1
+    assert report["reconciliation"]["exclusions"][shortfall] == expected_reconcile_exclusions

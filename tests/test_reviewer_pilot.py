@@ -622,3 +622,26 @@ def test_export_never_relabels_unpinned_production_as_pinned(tmp_path, inputs, p
     with pytest.raises(SystemExit):
         _export(tmp_path, inputs, capsys, outcomes, judgments, "ambiguous")
     assert "conflicting" in capsys.readouterr().err
+
+
+def test_export_filters_future_intake_rows_and_preserves_builder_family(tmp_path, inputs, spec, paired, capsys):
+    outcomes, judgments = paired
+    cutoff = parse_spec(spec).cutoff
+
+    future = json.loads(json.dumps(outcomes))
+    future["rows"][0].pop("at", None)
+    future["rows"][0]["created_at"] = cutoff + 1
+    pins, evidence = _export(tmp_path, inputs, capsys, future, judgments, "future-intake")
+    by_work_future = {row["work_key"]: row for row in evidence["intake"]}
+    assert by_work_future["8"]["model_version"] is None
+    assert by_work_future["8"]["prompt_version"] is None
+    assert route_trial_report.build(pins, evidence)["rehearsal"]["units"] == 1
+
+    same_family = json.loads(json.dumps(outcomes))
+    same_family["rows"][0]["builder_family"] = "openai"
+    pins, evidence = _export(tmp_path, inputs, capsys, same_family, judgments, "same-family")
+    by_work = {row["work_key"]: row["builder_family"] for row in evidence["intake"]}
+    assert by_work == {"8": "openai", "9": "google"}
+    report = route_trial_report.build(pins, evidence)
+    assert report["recommendation"] == "withhold"
+    assert "same-family-review" in report["reasons"]
