@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -3883,11 +3884,11 @@ def test_timeout_observation_does_not_block_other_intake(tmp_path: Path, replay_
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-@pytest.mark.parametrize("mode", ["default", "override", "symlink"])
+@pytest.mark.parametrize("mode", ["default", "private", "override", "symlink"])
 def test_worker_service_replay_root(tmp_path: Path, replay_root: Path, mode: str) -> None:
     state = replay_root.parent / "state"
     state.mkdir()
-    state.chmod(0o750)
+    state.chmod(0o700 if mode == "private" else 0o750)
     config = tmp_path / "empty"
     config.touch(mode=0o600)
     orch = tmp_path / ".local/bin/orch"
@@ -3916,21 +3917,65 @@ def test_worker_service_replay_root(tmp_path: Path, replay_root: Path, mode: str
     assert Path(root).stat().st_uid == os.geteuid()
     from tests.test_qa_cloud_checkpoints import live_key, note, png
 
+    env = {telemetry.REPLAY_ROOT_ENV: root, "ORCH_QA_PROGRESS_ROOT": progress_root}
     lab = Lab(tmp_path, lanes=1)
-    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: root, "ORCH_QA_PROGRESS_ROOT": progress_root}
+    lab.worker.environ = env
     lab.enqueue(ids=1)
     lab.silent.add((0, 1))
+    start = lab.run.now[0]
     lab.tick()
     lab.storage.objects[live_key("s-1.json")] = note("s-1", "private session")
     lab.storage.objects[live_key("s-1.png")] = png()
     lab.worker.stream_activity()
     [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
     assert saved["reached"] == "CHECKPOINT" and saved["observer"] == "available"
-    if mode == "default":
-        assert lane_telemetry(lab) == []
-        assert not any(path.is_file() and path.stat().st_size for path in default.rglob("*"))
-    else:
+    if mode == "override":
         assert {event["kind"] for event in stream_records(replay_root, lab)} == {"scenario", "browser", "assistant"}
+        return
+    fetched = len(lab.storage.fetched)
+    lab.worker.stream_activity()
+    assert len(lab.storage.fetched) == fetched
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    _poll_at(lab, start + 300)
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert (saved["reached"], saved["observer"]) == ("CHECKPOINT", "available")
+    assert any("stalled at checkpoint-without-bundle;" in line for line in lab.logs)
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    lab.worker.stream_activity()
+    assert lane_telemetry(lab) == []
+    assert [path.relative_to(default) for path in default.rglob("*")] == [Path("qa")]
+    assert stat.S_IMODE((default / "qa").stat().st_mode) == 0o750
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+def test_private_progress_beside_healthy_lane(tmp_path: Path, replay_root: Path) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, note
+
+    replay_root.parent.chmod(0o700)
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lab = Lab(tmp_path, lanes=2)
+    lab.worker.environ = env
+    lab.enqueue(ids=2)
+    lab.silent.update({(0, 1), (1, 1)})
+    start = lab.run.now[0]
+    lab.tick()
+    lab.storage.objects[live_key("s-1.json")] = note("s-1", "private session")
+    lab.worker.stream_activity()
+    lab.silent.remove((1, 1))
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    _poll_at(lab, start + 300)
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time"), ("reported", None)]
+    assert lab.run.rows("SELECT finished_at - started_at FROM qa_lanes WHERE state = 'timed-out'") == [(300,)]
+    [stall] = [line for line in lab.logs if "stalled at" in line]
+    assert "stalled at checkpoint-without-bundle;" in stall
+    assert lab.header()["result"] == "BLOCKED"
+    lab.worker.stream_activity()
+    assert lane_telemetry(lab) == []
+    assert [path.relative_to(replay_root) for path in replay_root.rglob("*")] == [Path("qa")]
 
 
 def test_lane_activity_is_appended_once_across_ticks_and_a_restart(tmp_path: Path, replay_root: Path) -> None:

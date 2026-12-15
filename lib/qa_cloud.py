@@ -1326,6 +1326,7 @@ class QaWorker:
     _bucket_retry_at: dict[str, float] = field(default_factory=dict)
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
+    _checkpointed: set[str] = field(default_factory=set, repr=False)
     _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _owed_polls: SimpleQueue[str] = field(default_factory=SimpleQueue, repr=False)
     _replay_notes: dict[str, str] = field(default_factory=dict)
@@ -1901,6 +1902,10 @@ class QaWorker:
                 target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
                 if target.refused is not None or not target.shared_root:
                     return
+                if self._progress_only():
+                    observed = row.lane_id in self._checkpointed
+                    results[row.lane_id] = Milestone.CHECKPOINT if observed else self._live_stage(row, repo)
+                    return
                 with self._stream_lock:
                     current = self._streams.get(row.lane_id)
                     if current is None or current.replay.log.path.parent != target.directory:
@@ -2042,25 +2047,14 @@ class QaWorker:
         self, row: LaneRow, repo: str, target: telemetry.ReplayTarget,
         activity: Callable[[str], list[ActivityEntry]] | None, times: int,
     ) -> tuple[int, bool]:
+        if self._progress_only():
+            return times, self._poll_progress(row, repo)
         with self._stream_lock:
             stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
             if stream is None:
                 self._progress(row, unavailable=True)
                 return 0, False
             self._streams[row.lane_id] = stream
-        if self._progress_only():
-            if stream.recorded:
-                return times, True
-            try:
-                milestone = self._live_stage(row, repo)
-            except Exception:
-                self._progress(row, unavailable=True)
-                self._note(row, "checkpoints unavailable")
-                return times, row.state not in OPEN
-            if milestone == Milestone.CHECKPOINT:
-                self._progress(row, milestone)
-                stream.recorded = True
-            return times, True
         replay = stream.replay
         if activity is not None and not stream.recorded:
             with self.queue.connect() as connection:
@@ -2098,6 +2092,20 @@ class QaWorker:
             with self.queue.connect() as connection:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
         return times, True
+
+    def _poll_progress(self, row: LaneRow, repo: str) -> bool:
+        if row.lane_id in self._checkpointed:
+            return True
+        try:
+            milestone = self._live_stage(row, repo)
+        except Exception:
+            self._progress(row, unavailable=True)
+            self._note(row, "checkpoints unavailable")
+            return row.state not in OPEN
+        if milestone == Milestone.CHECKPOINT:
+            self._progress(row, milestone)
+            self._checkpointed.add(row.lane_id)
+        return True
 
     def _checkpoints(self, row: LaneRow, repo: str, target: telemetry.ReplayTarget, stream: LaneStream) -> bool:
         where = f"qa lane {row.lane_no} of {row.run_id}"
@@ -2218,6 +2226,7 @@ class QaWorker:
 
     def _end_stream(self, row: LaneRow) -> None:
         self._replay_notes.pop(row.lane_id, None)
+        self._checkpointed.discard(row.lane_id)
         with self._stream_lock:
             stream = self._streams.pop(row.lane_id, None)
         if stream is not None:
