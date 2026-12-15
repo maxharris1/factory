@@ -1337,6 +1337,14 @@ def test_unknown_qa_runner_model_only_warns() -> None:
             "qa.allocation.weights[2].runner must be claude-cloud, cursor-cloud or local-docker",
         ),
         (
+            _weights(("claude-cloud", 50), (["cursor-cloud"], 50)),
+            "qa.allocation.weights[1].runner must be claude-cloud, cursor-cloud or local-docker",
+        ),
+        (
+            _weights(("claude-cloud", 50), ({"name": "cursor-cloud"}, 50)),
+            "qa.allocation.weights[1].runner must be claude-cloud, cursor-cloud or local-docker",
+        ),
+        (
             {**MIN_QA, "allocation": _weights(("claude-cloud", 50), ("cursor-cloud", 50))["allocation"]},
             "qa.allocation.weights[1].runner cursor-cloud is not in qa.runners",
         ),
@@ -1412,6 +1420,8 @@ def test_unknown_qa_runner_model_only_warns() -> None:
         "allocation-with-shootout",
         "allocation-with-local-docker",
         "allocation-unknown-runner",
+        "allocation-list-runner",
+        "allocation-mapping-runner",
         "allocation-unlisted-runner",
         "allocation-duplicate-runner",
         "allocation-missing-runner",
@@ -1534,6 +1544,21 @@ def test_lenient_bad_qa_allocation_turns_qa_off() -> None:
     assert config.qa is None
     assert [(f.severity, f.message) for f in findings] == [
         ("warning", "qa.allocation.weights must sum to more than 0"),
+        ("warning", "qa is off: its block is invalid"),
+    ]
+
+
+@pytest.mark.parametrize("runner", [["cursor-cloud"], {"name": "cursor-cloud"}], ids=["list", "mapping"])
+def test_lenient_unhashable_allocation_runner_turns_only_qa_off(runner: object) -> None:
+    config, findings = parse_factory_md(
+        qa_text({**MIN_QA, **_weights(("claude-cloud", 50), (runner, 50))}), strict=False
+    )
+    assert config is not None
+    assert config.qa is None
+    assert config.base_branch == "main"
+    assert [(f.severity, f.message) for f in findings] == [
+        ("warning", "qa.allocation.weights[1].runner must be claude-cloud, cursor-cloud or local-docker"),
+        ("warning", "qa.allocation.weights has no entry for cursor-cloud"),
         ("warning", "qa is off: its block is invalid"),
     ]
 

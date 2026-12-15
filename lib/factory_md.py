@@ -1471,6 +1471,7 @@ def _qa_weights(
         runner, weight = entry.get("runner"), entry.get("weight")
         if "runner" in entry and runner not in QA_RUNNERS:
             problems.append(Finding("error", f"{field}.runner must be {_either(QA_RUNNERS)}"))
+            runner = None
         elif runner in named:
             problems.append(Finding("error", f"qa.allocation.weights names {runner} twice"))
         elif runner is not None:
