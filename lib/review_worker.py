@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -346,6 +347,61 @@ def parse_codex_stream(
     return disposition, usage, usage_coverage, None, "missing"
 
 
+# Runs the worker as the child of a Linux child subreaper, so every orphan it leaves (detached, untagged, holding no
+# pipe) is reparented here rather than to init. Once the worker exits, or on SIGTERM, it kills its children until it
+# has none left, and only then exits: with the worker's status, or 128 + SIGTERM. It exits 125 without starting the
+# worker where it cannot become a subreaper.
+_REAPER = """\
+import ctypes, os, signal, sys, time
+stop = []
+signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+try:
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+except (OSError, AttributeError):
+    os._exit(125)
+if not sys.platform.startswith("linux") or prctl(36, 1, 0, 0, 0) != 0:
+    os._exit(125)
+worker = os.fork()
+if worker == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        os.execv(sys.argv[1], sys.argv[1:])
+    finally:
+        os._exit(127)
+null = os.open(os.devnull, os.O_RDWR)
+os.dup2(null, 0)
+os.dup2(null, 1)
+me = str(os.getpid())
+code = None
+def children():
+    for name in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/stat" % name, "rb") as fh:
+                stat = fh.read().decode(errors="replace")
+        except OSError:
+            continue
+        if stat[stat.rfind(")") + 2:].split()[1] == me:
+            yield int(name)
+while True:
+    try:
+        pid, status = os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        break
+    if pid == worker:
+        code = os.waitstatus_to_exitcode(status)
+    if pid:
+        continue
+    if stop or code is not None:
+        for pid in children():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    time.sleep(0.02)
+os._exit(128 + signal.SIGTERM if stop or code is None else code if code >= 0 else 128 - code)
+"""
+
+
 def _tags_readable() -> bool:
     return os.path.isdir("/proc/self")
 
@@ -386,7 +442,20 @@ def _tracking_scan(pipes: frozenset[int]) -> Callable[[str | None], dict[int, Pr
 
 
 def _terminate(proc: subprocess.Popen[bytes], tree: Tree, deadline: float) -> bool:
-    """SIGKILL the worker's whole tree; whether a look after `deadline` at the latest found it gone."""
+    """End the worker's whole tree; whether its reaper contained it and a look after `deadline` at the latest found it gone.
+
+    The reaper is asked first, since only it holds the worker's orphans: killing it first would hand them to init.
+    """
+    if proc.poll() is None:
+        try:
+            proc.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=max(deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
+        except subprocess.TimeoutExpired:
+            pass
+    contained = proc.returncode is not None and proc.returncode >= 0
     gone = expired = False
     while not expired:
         expired = time.monotonic() >= deadline
@@ -407,7 +476,7 @@ def _terminate(proc: subprocess.Popen[bytes], tree: Tree, deadline: float) -> bo
         proc.wait(timeout=max(deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
     except subprocess.TimeoutExpired:
         return False
-    return gone
+    return gone and contained
 
 
 def _run_worker(
@@ -420,9 +489,15 @@ def _run_worker(
         _tracking_scan(frozenset())(None)
     except ProcessesUnknown as exc:
         raise ValueError(f"review worker process tracking unavailable: {exc}") from exc
+    executable = shutil.which(argv[0], path=env.get("PATH", os.defpath))
+    if executable is None:
+        raise FileNotFoundError(f"review worker command not found: {argv[0]}")
+    if cancel_event.is_set():
+        raise InterruptedError("review worker cancelled")
     tag = f"review-worker-{uuid.uuid4().hex}"
     proc = subprocess.Popen(
-        list(argv), cwd=cwd, env={**env, RUN_TAG_ENV: tag}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        [sys.executable, "-I", "-S", "-c", _REAPER, os.path.abspath(executable), *argv[1:]], cwd=cwd,
+        env={**env, RUN_TAG_ENV: tag}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, start_new_session=True,
     )
     assert proc.stdin is not None and proc.stdout is not None
@@ -463,12 +538,13 @@ def _run_worker(
         threading.Thread(target=_write_stdin, daemon=True),
         threading.Thread(target=_read_stdout, daemon=True),
     )
-    for thread in threads:
-        thread.start()
-
     deadline = time.monotonic() + timeout_seconds
     next_track = 0.0
     try:
+        if cancel_event.is_set():
+            raise InterruptedError("review worker cancelled")
+        for thread in threads:
+            thread.start()
         while True:
             if time.monotonic() >= next_track:
                 tree.track_if_listable()
@@ -491,7 +567,11 @@ def _run_worker(
         teardown_deadline = time.monotonic() + kill_grace_seconds
         gone = _terminate(proc, tree, teardown_deadline)
         for thread in threads:
-            thread.join(timeout=max(teardown_deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
+            if thread.ident is None:
+                for stream in (proc.stdin, proc.stdout):
+                    stream.close()
+            else:
+                thread.join(timeout=max(teardown_deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
         if not gone or any(thread.is_alive() for thread in threads):
             raise ValueError("review worker processes were not confirmed gone")
 

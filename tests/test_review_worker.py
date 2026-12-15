@@ -682,6 +682,86 @@ def test_cancellation_reaps_an_untagged_escapee_holding_stdout(monkeypatch, tmp_
         _kill_leftovers(worker_marker, escapee_marker)
 
 
+@launches
+def test_cancellation_reaps_a_detached_orphan_holding_no_pipe(tmp_path: Path):
+    worker_marker, orphan_marker = tmp_path / "worker.pid", tmp_path / "orphan.pid"
+    helper = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', {_ESCAPEE!r}, sys.argv[1]], start_new_session=True, env={{}},\n"
+        "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    )
+    script = _make_scripted_double(tmp_path, "claude", (
+        f"subprocess.run([sys.executable, '-c', {helper!r}, {str(orphan_marker)!r}], check=True)\n"
+        f"while not os.path.exists({str(orphan_marker)!r}):\n"
+        "    time.sleep(0.01)\n"
+        "time.sleep(0.4)\n"
+        f"mark({str(worker_marker)!r}, os.getpid())\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    ))
+    built = build_review_adapter(replace(_config("claude", script), kill_grace_seconds=0.5))
+    trial = ReviewerTrial(SPEC, built.adapter)
+    try:
+        handle = trial.submit(CASE, primary_harness="codex", spare_capacity=True)
+        worker_pid, orphan_pid = _wait_for_pid(worker_marker), _wait_for_pid(orphan_marker)
+        assert _alive(worker_pid) and _alive(orphan_pid)
+
+        handle.cancel()
+        outcome = handle.result(timeout=5)
+        trial.close()
+
+        assert (outcome.status, outcome.reason) == ("interrupted", "cancelled")
+        assert not _alive(worker_pid) and not _alive(orphan_pid)
+    finally:
+        _kill_leftovers(worker_marker, orphan_marker)
+
+
+@launches
+def test_cancel_during_prelaunch_scan_starts_no_worker(monkeypatch, tmp_path: Path):
+    script, capture = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id))
+    built = build_review_adapter(_config("claude", script))
+    assert _launches(script) == [["--help"]]
+    scanning, release, finished = Event(), Event(), Event()
+    scan, run = review_worker.processes, review_worker._run_worker
+
+    def paused_scan(tag):
+        if tag is None and not release.is_set():
+            scanning.set()
+            release.wait(5)
+        return scan(tag)
+
+    def tracked_run(*args, **kwargs):
+        try:
+            return run(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(review_worker, "processes", paused_scan)
+    monkeypatch.setattr(review_worker, "_run_worker", tracked_run)
+    trial = ReviewerTrial(SPEC, built.adapter, bounds=ShadowBounds(max_inflight=1, timeout_seconds=0.5))
+    handle = trial.submit(CASE, primary_harness="codex", spare_capacity=True)
+    assert scanning.wait(5)
+    handle.cancel()
+    outcome = handle.result(timeout=5)
+    trial.close()
+    release.set()
+    assert finished.wait(5)
+
+    assert (outcome.status, outcome.reason) == ("interrupted", "cancelled")
+    assert _launches(script) == [["--help"]] and not capture.exists()
+
+
+@launches
+def test_unavailable_subreaper_refuses_before_any_launch(monkeypatch, tmp_path: Path):
+    assert "prctl(36, 1, 0, 0, 0) != 0" in review_worker._REAPER
+    monkeypatch.setattr(review_worker, "_REAPER", review_worker._REAPER.replace("prctl(36, 1, 0, 0, 0) != 0", "True"))
+    script, capture = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id))
+    built = build_review_adapter(_config("claude", script))
+    assert built.refused[0] == built.bounds.reason == "launch_blocked: ValueError"
+    assert built.adapter.reviewed is False and built.adapter.isolated is False
+    assert _launches(script) == [] and not capture.exists()
+
+
 def _event_lines(harness: str, edit) -> list[str]:
     events = [json.loads(line) for line in _stream_lines(harness, MODELS[harness].model_id)]
     edit(events)
