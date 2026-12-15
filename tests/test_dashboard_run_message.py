@@ -289,6 +289,96 @@ def test_cut_flag_appends_message_cut_line_only_when_true(tmp_path: Path) -> Non
 
 
 @needs_node
+def test_multi_backtick_inline_code_preserves_contents(tmp_path: Path) -> None:
+    js_snippet = "const msg = `Hi ${name}`;"
+    double, padded, triple, in_bold, in_italic, in_link, unclosed_in_bold, html_in_double = _render(
+        tmp_path,
+        {"text": f"Use ``{js_snippet}`` here."},
+        {"text": "Wrap `` `Hi ${name}` `` and `  ` and ` a`."},
+        {"text": "Nested ```const x = ``a `b` c``;``` ok."},
+        {"text": "**``const x = `a**b`;``**"},
+        {"text": "*``const x = `a*b`;``*"},
+        {"text": "[``const x = `a]b`;``](https://example.com/code)"},
+        {"text": "**foo ``bar `baz**` qux**"},
+        {"text": "``<img src=x onerror=alert(1)> `safe` ``"},
+    )
+    assert js_snippet in double["text"]
+    assert double["tree"]["kids"] == [{
+        "tag": "p",
+        "cls": "rm-p",
+        "kids": [
+            "Use ",
+            {"tag": "code", "cls": "rm-code", "kids": [js_snippet]},
+            " here.",
+        ],
+    }]
+    assert padded["tree"]["kids"] == [{
+        "tag": "p",
+        "cls": "rm-p",
+        "kids": [
+            "Wrap ",
+            {"tag": "code", "cls": "rm-code", "kids": ["`Hi ${name}`"]},
+            " and ",
+            {"tag": "code", "cls": "rm-code", "kids": ["  "]},
+            " and ",
+            {"tag": "code", "cls": "rm-code", "kids": [" a"]},
+            ".",
+        ],
+    }]
+    assert triple["tree"]["kids"] == [{
+        "tag": "p",
+        "cls": "rm-p",
+        "kids": [
+            "Nested ",
+            {"tag": "code", "cls": "rm-code", "kids": ["const x = ``a `b` c``;"]},
+            " ok.",
+        ],
+    }]
+    assert in_bold["tree"]["kids"] == [{
+        "tag": "p",
+        "cls": "rm-p",
+        "kids": [{"tag": "strong", "kids": [{"tag": "code", "cls": "rm-code", "kids": ["const x = `a**b`;"]}]}],
+    }]
+    assert in_italic["tree"]["kids"] == [{
+        "tag": "p",
+        "cls": "rm-p",
+        "kids": [{"tag": "em", "kids": [{"tag": "code", "cls": "rm-code", "kids": ["const x = `a*b`;"]}]}],
+    }]
+    assert in_link["tree"]["kids"] == [{
+        "tag": "p",
+        "cls": "rm-p",
+        "kids": [{
+            "tag": "a",
+            "cls": "rm-link",
+            "attrs": {
+                "href": "https://example.com/code",
+                "target": "_blank",
+                "rel": "noopener noreferrer",
+            },
+            "kids": [{"tag": "code", "cls": "rm-code", "kids": ["const x = `a]b`;"]}],
+        }],
+    }]
+    assert unclosed_in_bold["tree"]["kids"] == [{
+        "tag": "p",
+        "cls": "rm-p",
+        "kids": [{
+            "tag": "strong",
+            "kids": [
+                "foo ``bar ",
+                {"tag": "code", "cls": "rm-code", "kids": ["baz**"]},
+                " qux",
+            ],
+        }],
+    }]
+    assert "img" not in html_in_double["tags"]
+    assert html_in_double["tree"]["kids"] == [{
+        "tag": "p",
+        "cls": "rm-p",
+        "kids": [{"tag": "code", "cls": "rm-code", "kids": ["<img src=x onerror=alert(1)> `safe` "]}],
+    }]
+
+
+@needs_node
 def test_unclosed_and_malformed_delimiters_fall_back_to_literal_text(tmp_path: Path) -> None:
     sample = "Stray ` tick, **unclosed bold, 2 * 3 * 4, `` empty, **** stars, and [link](https://"
     (out,) = _render(tmp_path, {"text": sample, "cut": True})
@@ -334,4 +424,3 @@ def test_run_view_renders_assistant_messages_via_run_message(tmp_path: Path) -> 
     assert '<code class="rm-code">&lt;img src=x onerror=alert(1)&gt;</code> and [x](javascript:alert(1))' in html
     assert "<img " not in html
     assert 'href="javascript:' not in html
-
