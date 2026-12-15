@@ -3,9 +3,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -1046,3 +1050,74 @@ def test_prior_window_boundary_is_not_double_counted(tmp_path):
     assert (ncomp["prior_n"], ncomp["current_n"]) == (9, 10)
     assert ncomp["status"] == "held"
     assert "sparse-cohort" in ncomp["held_reasons"]
+
+
+def _cli(path, cutoff: float, seed: str) -> bytes:
+    argv = [
+        sys.executable, str(Path(scorecard.__file__)), "--db", str(path), "--project", REPO,
+        "--since", SINCE, "--until", UNTIL, "--cutoff", eval_corpus._iso(cutoff),
+    ]
+    env = {**os.environ, "PYTHONHASHSEED": seed}
+    return subprocess.run(argv, check=True, capture_output=True, env=env).stdout
+
+
+def test_frozen_fixture_reproduces_and_later_activity_reaches_only_later_snapshots(measured, tmp_path):
+    with closing(sqlite3.connect(measured)) as db, db:
+        _verdict(db, "2", "c2-old", H2, "REVISE", T0 + 600, accepted=False, handled=T0 + 610)
+        db.execute("UPDATE job_telemetry SET cost_usd = NULL WHERE started_at = ?", (T0 + 3110,))
+        db.execute("CREATE TABLE shipped_outcomes (repo TEXT, ticket_id TEXT, revert INTEGER, recorded_at REAL)")
+        db.execute("INSERT INTO shipped_outcomes VALUES (?, '2', 1, ?)", (REPO, T0 + 5000))
+        db.executemany(
+            "INSERT INTO decisions (repo, ticket_id, question_id, position, answerer, answered_at) VALUES (?, ?, 'q', ?, ?, ?)",
+            [(REPO, "2", 1, "Alice", T0 + 50), (REPO, "2", 2, "claude-bot", T0 + 60)],
+        )
+        _job(db, "j3qa", "3", "qa", T0 + 3150)
+    frozen = tmp_path / "frozen"
+    frozen.mkdir()
+    week1 = frozen / "orch-week1.db"
+    shutil.copy(measured, week1)
+    week1.chmod(0o444)
+    frozen.chmod(0o555)
+    try:
+        digest = hashlib.sha256(week1.read_bytes()).hexdigest()
+        first, second = _cli(week1, MATURE, "1"), _cli(week1, MATURE, "2")
+        assert sorted(p.name for p in frozen.iterdir()) == ["orch-week1.db"]
+        assert hashlib.sha256(week1.read_bytes()).hexdigest() == digest
+    finally:
+        frozen.chmod(0o755)
+    assert first == second
+    ledger = json.loads(first)
+
+    prs = {row["ticket"]: row for row in ledger["prs"]}
+    initiatives = {row["initiative"].rsplit(":", 1)[-1]: row for row in ledger["initiatives"]}
+    assert initiatives["101"]["attempt_tickets"] == ["1", "2"]
+    assert (prs["2"]["first_head"], prs["2"]["latest_head"], prs["2"]["first_verdict"]["head"]) == (H2, H3, H2)
+    assert ledger["metrics"]["cost_usd"]["missing"] == 1
+    assert ledger["metrics"]["escaped_defects"]["numerator"] == 1
+    assert initiatives["101"]["known_human_interventions"] == 1
+    assert ledger["denominators"]["delivery"]["by_status"] == {"escaped": 1, "lost": 1, "pending": 1}
+    assert ledger["metrics"]["cost_usd"]["expected"] == 8
+
+    week2 = tmp_path / "orch-week2.db"
+    shutil.copy(week1, week2)
+    week2.chmod(0o644)
+    later = MATURE + HOUR
+    with closing(sqlite3.connect(week2)) as db, db:
+        _job(db, "j4b", "4", "build", later)
+        _verdict(db, "4", "c4", H5, "APPROVE", later, accepted=True, handled=later)
+        _move(db, "4", "merged", later + 60)
+        db.execute("INSERT INTO shipped_outcomes VALUES (?, '3', 1, ?)", (REPO, later))
+        db.execute(
+            "INSERT INTO decisions (repo, ticket_id, question_id, position, answerer, answered_at) "
+            "VALUES (?, '4', 'q', 1, 'Alice', ?)",
+            (REPO, later),
+        )
+    assert _cli(week1, MATURE, "3") == first
+    replayed = json.loads(_cli(week2, MATURE, "4"))
+    for report in (ledger, replayed):
+        del report["manifest"]["source"]
+        del report["manifest"]["ledger_sha256"]
+    assert replayed == ledger
+    assert (prs["4"]["merged_at"], prs["4"]["review_rounds"]) == (None, None)
+    advanced = {row["ticket"]: row for row in json.loads(_cli(week2, later + 120, "5"))["prs"]}
+    assert (advanced["4"]["merged_at"], advanced["4"]["review_rounds"]) == (later + 60, 1)
