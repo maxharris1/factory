@@ -2203,6 +2203,10 @@ def test_mixed_ui_tickets_name_each_omitted_visible_check_with_a_correction(
         "The log record lists each selected row and its fields.",
         "The worker writes one log line per row with its colour field.",
         "The report counts rows per verdict and stores the fields in sqlite.",
+        "The log record shows the value of the buttons field.",
+        "The log record shows the value of the button field.",
+        "The log entry displays the buttons that were offered.",
+        "The JSON output shows the dialogs key for each run.",
     ],
 )
 def test_internal_rows_and_fields_stay_review_only(criterion: str) -> None:
@@ -2254,6 +2258,29 @@ Match the board.
     assert [(c.owner, c.qa_gate_status) for c in res.criteria] == [("review", "uncovered")]
     message = next(w.message for w in res.warnings if w.code == "qa-gate-uncovered")
     assert "add a `Features:` journey and tag it `qa(<journey>):`" in message
+
+
+def test_log_field_beside_signed_out_buttons_flags_only_the_visible_check() -> None:
+    draft = ISSUE_5405_DRAFT.replace(
+        "- ac-3: Signed out",
+        "- ac-2: The log record shows the value of the buttons field.\n- ac-3: Signed out",
+    )
+    res = _assert_parser_parity(draft, factory=_blocking_factory(), feature_ids=_MIXED_UI_FEATURES)
+    assert [(c.id, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "covered"),
+        ("ac-2", "not-applicable"),
+        ("ac-3", "uncovered"),
+    ]
+    assert [w.value for w in res.warnings if w.code == "qa-gate-uncovered"] == ["ac-3"]
+
+    tagged = draft.replace("- ac-3: Signed out", "- ac-3: qa(dashboard-ticket-run): Signed out")
+    res = _assert_parser_parity(tagged, factory=_blocking_factory(), feature_ids=_MIXED_UI_FEATURES)
+    assert [(c.id, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "covered"),
+        ("ac-2", "not-applicable"),
+        ("ac-3", "covered"),
+    ]
+    assert [w for w in res.warnings if w.code == "qa-gate-uncovered"] == []
 
 
 def test_tagging_one_scenario_clears_only_its_own_warning() -> None:
