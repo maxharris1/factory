@@ -95,11 +95,13 @@ def _progress_record(
     run_id: str = "run-1",
     attempt: int = 1,
     milestones: dict[str, float],
+    observer: str | None = "available",
+    legacy: bool = False,
 ) -> dict:
     observed = {name: T + offset for name, offset in milestones.items()}
     order = [m.name for m in Milestone]
     reached = max(observed, key=order.index) if observed else None
-    return {
+    record: dict[str, object] = {
         "lane_id": lane_id,
         "run_id": run_id,
         "attempt": attempt,
@@ -107,6 +109,9 @@ def _progress_record(
         "reached": reached,
         "observed": observed,
     }
+    if not legacy:
+        record["observer"] = observer
+    return record
 
 
 def _seed_qa_db(db_path: Path) -> None:
@@ -1062,7 +1067,7 @@ def test_delay_concentration_counts_only_attempts_contributing_measured_cost(tmp
     runner_diag = payload["runners"]["cursor-cloud"]
     assert runner_diag["delay_finding"]["status"] == "withheld"
     assert runner_diag["delay_finding"]["stage"] is None
-    assert runner_diag["stage_counts"] == {"accepted-without-activity": 3}
+    assert runner_diag["stage_counts"] == {"accepted-observer-unknown": 3}
     assert runner_diag["unknown_attempt_seconds"] == pytest.approx(600.0)
 
     # Non-lost (product) attempts and zero-cost interval samples must not inflate concentration counts.
@@ -1254,3 +1259,76 @@ def test_wal_snapshot_read_leaves_frozen_inputs_unchanged(tmp_path: Path):
         for child in ro_snap_dir.iterdir():
             os.chmod(child, 0o644)
     assert _dir_snapshot(ro_snap_dir) == before_ro
+
+
+def test_offline_observer_states():
+    observations = [
+        *_attempt_obs("obs-legacy", 10, 310, "timed-out", "no-result-in-time", slice=0),
+        *_attempt_obs("obs-unavail", 20, 320, "timed-out", "no-result-in-time", slice=1),
+        *_attempt_obs("obs-avail", 30, 330, "timed-out", "no-result-in-time", slice=2),
+        *_attempt_obs("obs-bundle", 40, 240, "reported", slice=3),
+    ]
+    progress = [
+        _progress_record("obs-legacy", milestones={"RUNNER_ACCEPTED": 10}, legacy=True),
+        _progress_record("obs-unavail", milestones={"RUNNER_ACCEPTED": 20}, observer="unavailable"),
+        _progress_record("obs-avail", milestones={"RUNNER_ACCEPTED": 30}, observer="available"),
+        _progress_record(
+            "obs-bundle",
+            milestones={"LAUNCH_CALLED": 35, "RUNNER_ACCEPTED": 40, "CHECKPOINT": 140, "BUNDLE": 240},
+            observer="unavailable",
+        ),
+    ]
+
+    report = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+    cursor = report.runners["cursor-cloud"]
+    assert cursor.stage_counts == {
+        "accepted-observer-unknown": 1,
+        "accepted-observer-unavailable": 1,
+        "accepted-without-activity": 1,
+        "handover-complete": 1,
+    }
+
+    replays = {
+        entry.case_id: entry
+        for entry in replay_recovery(
+            (
+                RecoveryCase(
+                    case_id="unavail-no-product",
+                    label="Unavailable observer cannot invent product-defect",
+                    head=HEAD,
+                    current=QaFailure("r-unavail", HEAD, "product-defect"),
+                    proof=True,
+                    attempts_left=1,
+                    stage="accepted-observer-unavailable",
+                    outcome="missing-handover",
+                ),
+                RecoveryCase(
+                    case_id="unknown-no-product",
+                    label="Unknown observer cannot invent product-defect",
+                    head=HEAD,
+                    current=QaFailure("r-unknown", HEAD, "product-defect"),
+                    proof=True,
+                    attempts_left=1,
+                    stage="accepted-observer-unknown",
+                    outcome="missing-handover",
+                ),
+            )
+        )
+    }
+    for case_id in ("unavail-no-product", "unknown-no-product"):
+        assert replays[case_id].cause != "product-defect"
+        assert replays[case_id].cause == "unknown"
+        assert replays[case_id].action == "review"
+        assert replays[case_id].owner == "qa"
+
+    cutoff = SINCE + timedelta(seconds=90)
+    truncated = build_diagnosis(
+        [_obs("obs-bundle", 40, "running", started=40, slice=3)],
+        [progress[-1]],
+        repo=REPO,
+        since=SINCE,
+        until=cutoff,
+    )
+    truncated_cursor = truncated.runners["cursor-cloud"]
+    assert truncated_cursor.stage_counts == {"accepted-observer-unavailable": 1}
+    assert truncated_cursor.intervals["accept→activity"].unknown_counts == {"unknown:not-observable": 1}

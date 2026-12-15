@@ -6,7 +6,7 @@ import math
 import os
 import tempfile
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -18,27 +18,40 @@ Stage = Literal[
     "no-runner-response",
     "accepted-without-activity",
     "accepted-without-checkpoint",
+    "accepted-observer-unavailable",
+    "accepted-observer-unknown",
     "activity-without-checkpoint",
     "checkpoint-without-bundle",
     "handover-complete",
 ]
 
+ObserverState = Literal["available", "unavailable"]
+
 UnknownReason = Literal[
     "unknown:not-reported",
     "unknown:not-observable",
+    "unknown:not-recorded",
     "unknown:implied",
     "unknown:not-reached",
 ]
 
 IntervalValue = float | UnknownReason
 
-SERIALIZED_KEYS: frozenset[str] = frozenset({
+LEGACY_SERIALIZED_KEYS: frozenset[str] = frozenset({
     "lane_id",
     "run_id",
     "attempt",
     "runner",
     "reached",
     "observed",
+})
+
+SERIALIZED_KEYS: frozenset[str] = LEGACY_SERIALIZED_KEYS | frozenset({"observer"})
+
+_OBSERVER_PRIORITY: Mapping[ObserverState | None, int] = MappingProxyType({
+    "available": 0,
+    None: 1,
+    "unavailable": 2,
 })
 
 
@@ -67,8 +80,11 @@ class LaneProgress:
     reached: Milestone | None = None
     observed: Mapping[Milestone, float] = field(default_factory=lambda: MappingProxyType({}))
     activity_observable: bool = True
+    observer: ObserverState | None = "available"
 
     def __post_init__(self) -> None:
+        if self.observer not in _OBSERVER_PRIORITY:
+            raise ValueError(f"invalid observer state: {self.observer!r}")
         if not isinstance(self.observed, MappingProxyType):
             object.__setattr__(self, "observed", MappingProxyType(dict(self.observed)))
 
@@ -92,6 +108,33 @@ def _finite_float(value: object) -> float:
     return result
 
 
+def _merge_observer(
+    existing: ObserverState | None,
+    incoming: ObserverState | None,
+) -> ObserverState | None:
+    if existing not in _OBSERVER_PRIORITY:
+        raise ValueError(f"invalid observer state: {existing!r}")
+    if incoming not in _OBSERVER_PRIORITY:
+        raise ValueError(f"invalid observer state: {incoming!r}")
+    return existing if _OBSERVER_PRIORITY[existing] >= _OBSERVER_PRIORITY[incoming] else incoming
+
+
+def parse_observer_field(raw: Mapping[str, object]) -> tuple[ObserverState | None, str | None]:
+    keys = set(raw.keys())
+    if keys == LEGACY_SERIALIZED_KEYS:
+        return None, None
+    if keys != SERIALIZED_KEYS:
+        return None, "payload keys do not match allowlist"
+    raw_observer = raw["observer"]
+    if raw_observer is None:
+        return None, None
+    if raw_observer == "available":
+        return "available", None
+    if raw_observer == "unavailable":
+        return "unavailable", None
+    return None, "invalid observer state"
+
+
 def observe(
     progress: LaneProgress,
     attempt: Attempt,
@@ -111,6 +154,7 @@ def observe(
         reached=milestone,
         observed=updated_observed,
         activity_observable=progress.activity_observable,
+        observer=progress.observer,
     )
 
 
@@ -122,20 +166,51 @@ def _interval(progress: LaneProgress, start: Milestone, end: Milestone) -> Inter
     return max(0.0, progress.observed[end] - progress.observed[start])
 
 
+def _observed_interval(
+    progress: LaneProgress,
+    start: Milestone,
+    end: Milestone,
+    fallback: UnknownReason,
+) -> IntervalValue:
+    if (
+        progress.reached is not None
+        and progress.reached >= end
+        and start in progress.observed
+        and end in progress.observed
+    ):
+        return max(0.0, progress.observed[end] - progress.observed[start])
+    return fallback
+
+
 def diagnose(progress: LaneProgress) -> Diagnosis:
     reached = progress.reached
     if reached is None or reached == Milestone.LAUNCH_CALLED:
         stage: Stage = "no-runner-response"
-    elif reached == Milestone.RUNNER_ACCEPTED:
-        stage = "accepted-without-activity" if progress.activity_observable else "accepted-without-checkpoint"
-    elif reached == Milestone.FIRST_ACTIVITY:
-        stage = "activity-without-checkpoint"
+    elif reached in (Milestone.RUNNER_ACCEPTED, Milestone.FIRST_ACTIVITY):
+        if progress.observer == "unavailable":
+            stage = "accepted-observer-unavailable"
+        elif progress.observer is None:
+            stage = "accepted-observer-unknown"
+        elif reached == Milestone.RUNNER_ACCEPTED:
+            stage = "accepted-without-activity" if progress.activity_observable else "accepted-without-checkpoint"
+        else:
+            stage = "activity-without-checkpoint"
     elif reached == Milestone.CHECKPOINT:
         stage = "checkpoint-without-bundle"
     else:
         stage = "handover-complete"
 
-    if progress.activity_observable:
+    if progress.observer != "available":
+        fallback: UnknownReason = (
+            "unknown:not-observable" if progress.observer == "unavailable" else "unknown:not-recorded"
+        )
+        accept_to_activity = _observed_interval(
+            progress, Milestone.RUNNER_ACCEPTED, Milestone.FIRST_ACTIVITY, fallback
+        )
+        activity_to_checkpoint = _observed_interval(
+            progress, Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT, fallback
+        )
+    elif progress.activity_observable:
         accept_to_activity = _interval(progress, Milestone.RUNNER_ACCEPTED, Milestone.FIRST_ACTIVITY)
         activity_to_checkpoint = _interval(progress, Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT)
     else:
@@ -175,6 +250,7 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
         "runner": progress.attempt.runner,
         "reached": None if progress.reached is None else progress.reached.name,
         "observed": {m.name: progress.observed[m] for m in sorted(progress.observed)},
+        "observer": progress.observer,
     }
 
 
@@ -186,8 +262,9 @@ def _parse_payload(
 ) -> tuple[LaneProgress | None, str | None]:
     if not isinstance(raw, dict):
         return None, "payload is not an object"
-    if set(raw.keys()) != SERIALIZED_KEYS:
-        return None, "payload keys do not match allowlist"
+    observer, observer_error = parse_observer_field(raw)
+    if observer_error is not None:
+        return None, observer_error
 
     raw_attempt = raw["attempt"]
     if (
@@ -231,6 +308,7 @@ def _parse_payload(
             reached=reached,
             observed=observed,
             activity_observable=activity_observable,
+            observer=observer,
         ),
         None,
     )
@@ -291,17 +369,40 @@ class ProgressRecorder:
             return None
         return parsed
 
+    def _prepare_base(
+        self,
+        attempt: Attempt,
+        *,
+        activity_observable: bool,
+        observer: ObserverState | None,
+    ) -> tuple[LaneProgress | None, LaneProgress]:
+        disk = self._read_disk(attempt, activity_observable=activity_observable)
+        if disk is not None:
+            merged = _merge_observer(disk.observer, observer)
+            base = disk if merged == disk.observer else replace(disk, observer=merged)
+        else:
+            base = LaneProgress(
+                attempt=attempt,
+                activity_observable=activity_observable,
+                observer=observer,
+            )
+        return disk, base
+
     def load(
         self,
         attempt: Attempt,
         *,
         activity_observable: bool = True,
+        observer: ObserverState | None = "available",
         launch_called_at: float | None = None,
         started_at: float | None = None,
         agent_id: str | None = None,
     ) -> LaneProgress:
-        disk = self._read_disk(attempt, activity_observable=activity_observable)
-        base = disk if disk is not None else LaneProgress(attempt=attempt, activity_observable=activity_observable)
+        _, base = self._prepare_base(
+            attempt,
+            activity_observable=activity_observable,
+            observer=observer,
+        )
         return _fold_seeds(
             base,
             launch_called_at=launch_called_at,
@@ -326,6 +427,35 @@ class ProgressRecorder:
             raise
         return target
 
+    def mark_unavailable(
+        self,
+        attempt: Attempt,
+        *,
+        activity_observable: bool = True,
+        launch_called_at: float | None = None,
+        started_at: float | None = None,
+        agent_id: str | None = None,
+    ) -> LaneProgress:
+        disk, base = self._prepare_base(
+            attempt,
+            activity_observable=activity_observable,
+            observer="unavailable",
+        )
+        updated = _fold_seeds(
+            base,
+            launch_called_at=launch_called_at,
+            started_at=started_at,
+            agent_id=agent_id,
+        )
+        if (
+            disk is None
+            or updated.reached != disk.reached
+            or updated.observed != disk.observed
+            or updated.observer != disk.observer
+        ):
+            self.save(updated)
+        return updated
+
     def record(
         self,
         attempt: Attempt,
@@ -333,12 +463,16 @@ class ProgressRecorder:
         now: float,
         *,
         activity_observable: bool = True,
+        observer: ObserverState | None = "available",
         launch_called_at: float | None = None,
         started_at: float | None = None,
         agent_id: str | None = None,
     ) -> LaneProgress:
-        disk = self._read_disk(attempt, activity_observable=activity_observable)
-        base = disk if disk is not None else LaneProgress(attempt=attempt, activity_observable=activity_observable)
+        disk, base = self._prepare_base(
+            attempt,
+            activity_observable=activity_observable,
+            observer=observer,
+        )
         seeded = _fold_seeds(
             base,
             launch_called_at=launch_called_at,
@@ -346,6 +480,11 @@ class ProgressRecorder:
             agent_id=agent_id,
         )
         updated = observe(seeded, attempt, milestone, now)
-        if disk is None or updated.reached != disk.reached or updated.observed != disk.observed:
+        if (
+            disk is None
+            or updated.reached != disk.reached
+            or updated.observed != disk.observed
+            or updated.observer != disk.observer
+        ):
             self.save(updated)
         return updated
