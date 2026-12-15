@@ -6,6 +6,7 @@ from pathlib import Path
 
 from lib.dashboard_page import app_css
 from lib.dashboard_static import STATIC_DIR
+from lib.telemetry import Replay, Scrubber
 from tests.dashboard_test_support import NODE, needs_node
 from tests.test_dashboard_run_view import SIGNED_IN, _frames, _job_snapshot, _threads
 
@@ -715,3 +716,61 @@ def test_run_view_renders_assistant_messages_via_run_message(tmp_path: Path) -> 
     assert '<pre class="rm-pre"><code>print(1)</code></pre>' in html
     assert "<img " not in html
     assert 'href="javascript:' not in html
+
+
+@needs_node
+def test_recorded_assistant_message_preserves_markdown_blocks_and_redaction(tmp_path: Path) -> None:
+    msg = (
+        "# Build results\n\n"
+        "- First\n"
+        "  - Nested detail\n"
+        "- Second\n\n"
+        "```py\n"
+        "def run():\n"
+        "    return 1\n"
+        "```\n\n"
+        "> Quoted note\n\n"
+        "---\n\n"
+        "`check` **passed** with secret-val-99 [details](https://example.org/run)"
+    )
+    scrub = Scrubber({"DEPLOY_SECRET": "secret-val-99"})
+    direct_record = Replay(None, scrub).assistant_text(msg)
+
+    streamed = Replay(None, Scrubber({"DEPLOY_SECRET": "secret-val-99"}))
+    emitted: list[dict] = []
+    streamed.emit = lambda now, kind, **fields: emitted.append({"seq": 1, "ts": now, "kind": kind, **fields}) or 1
+    for cut in (14, 24, 34, 60, len(msg)):
+        prev = 0 if cut == 14 else {24: 14, 34: 24, 60: 34, len(msg): 60}[cut]
+        streamed.assistant(100.0, "assistant", msg[prev:cut], done=cut == len(msg))
+    assert len(emitted) == 1
+    streamed_record = emitted[0]
+
+    for rec in (direct_record, streamed_record):
+        assert "secret-val-99" not in rec["text"]
+        assert "https://example.org/run" not in rec["text"]
+        assert "[redacted-env]" in rec["text"]
+        assert "[redacted-url]" in rec["text"]
+
+    recorded_direct, recorded_streamed = _render(tmp_path, direct_record, streamed_record)
+    expected_tags = ["h3", "ul", "li", "ul", "li", "li", "pre", "code", "blockquote", "p", "hr", "p", "code", "strong"]
+    for out in (recorded_direct, recorded_streamed):
+        assert out["tags"] == expected_tags
+        kids = out["tree"]["kids"]
+        assert kids[0] == {"tag": "h3", "cls": "rm-h rm-h1", "kids": ["Build results"]}
+        assert kids[2] == {"tag": "pre", "cls": "rm-pre", "kids": [{"tag": "code", "kids": ["def run():\n    return 1"]}]}
+        for node in _walk_nodes(out["tree"]):
+            assert node["tag"] not in {"script", "style", "iframe", "img"}
+            for attr in node.get("attrs", {}):
+                assert not attr.lower().startswith("on")
+                assert attr.lower() != "style"
+
+    _, view_out = _threads(tmp_path, _job_snapshot(tmp_path), SIGNED_IN, actions=_frames(streamed_record))
+    html = view_out["html"]["storyview"]
+    assert '<h3 class="rm-h rm-h1">Build results</h3>' in html
+    assert '<ul class="rm-list"><li>First<ul class="rm-list"><li>Nested detail</li></ul></li><li>Second</li></ul>' in html
+    assert '<pre class="rm-pre"><code>def run():\n    return 1</code></pre>' in html
+    assert '<blockquote class="rm-quote"><p class="rm-p">Quoted note</p></blockquote>' in html
+    assert '<hr class="rm-hr">' in html
+    assert '<code class="rm-code">check</code> <strong>passed</strong> with [redacted-env]' in html
+    assert "secret-val-99" not in html
+    assert "https://example.org/run" not in html
