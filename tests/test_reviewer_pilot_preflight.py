@@ -654,6 +654,84 @@ def test_no_call_export_publishes_shortfalls_for_conflicting_first_rows(
         assert report["reconciliation"]["exclusions"][shortfall] == 1
 
 
+@pytest.mark.parametrize("scenario,shortfall", [
+    ("executed-alias-wrong-head", "wrong-head"),
+    ("executed-alias-missing-head", "missing-revision"),
+    ("standard-wrong-head", "wrong-head"),
+    ("standard-duplicate-head", "missing-revision"),
+    ("first-decision-alias-wrong-head", "wrong-head"),
+])
+def test_no_call_export_contains_ambiguous_repeated_first_review(
+    tmp_path, inputs, recorded, paired, scenario, shortfall,
+):
+    head = recorded[0]["events"][-1]["head"]
+    stale = recorded[0]["events"][0]["head"]
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+    row = outcomes["rows"][1]
+
+    if scenario.startswith("executed-alias-"):
+        row["executed"] = row.pop("executed_route")
+    other = dict(row, attempt_id="other")
+    if scenario.endswith("-wrong-head"):
+        other["reviewed_head"] = stale
+    elif scenario == "executed-alias-missing-head":
+        other.pop("reviewed_head")
+    if scenario == "first-decision-alias-wrong-head":
+        other["first_decision"] = other.pop("first_review_verdict")
+    outcomes["rows"].append(other)
+
+    first_output = _run(tmp_path, inputs, outcomes, judgments, include_private=True)
+    report = json.loads(first_output)
+    assert report["applied"] is False
+    assert report["readiness"] == "withhold"
+    assert report["reasons"] == [shortfall]
+    cov = report["coverage"]
+    assert cov["required"] == 2
+    assert cov["complete"] == 1
+    assert cov["production_comparisons"] == 1
+    assert cov["shortfalls"][shortfall] == 1
+    assert cov["export"]["intake"] == 1
+    assert cov["export"]["shadow_pairs"] == 1
+    assert report["reconciliation"]["funnel"]["mature_outcome"] == 1
+    assert report["reconciliation"]["exclusions"]["retry"] == 1
+    assert report["decision"]["identical_case"]["pairs"] == 1
+
+    outcomes["rows"].reverse()
+    assert _run(tmp_path, inputs, outcomes, judgments, include_private=True) == first_output
+
+
+def test_shadow_pairs_excludes_ambiguous_first_decision_and_ignores_kind_retry(
+    tmp_path, inputs, recorded, paired,
+):
+    head = recorded[0]["events"][-1]["head"]
+    stale = recorded[0]["events"][0]["head"]
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+
+    shadow_outcomes = json.loads(json.dumps(outcomes))
+    for row in shadow_outcomes["rows"]:
+        row.pop("assigned_route", None)
+    other = dict(shadow_outcomes["rows"][1], attempt_id="other", reviewed_head=stale)
+    other["first_decision"] = other.pop("first_review_verdict")
+    shadow_outcomes["rows"].append(other)
+
+    first_output = _run(tmp_path, inputs, shadow_outcomes, judgments, include_private=True)
+    report = json.loads(first_output)
+    assert report["readiness"] == "withhold"
+    assert "wrong-head" in report["reasons"]
+    assert "shadow-only" in report["reasons"]
+    assert report["coverage"]["export"]["shadow_pairs"] == 1
+    assert report["decision"]["identical_case"]["pairs"] == 1
+    shadow_outcomes["rows"].reverse()
+    assert _run(tmp_path, inputs, shadow_outcomes, judgments, include_private=True) == first_output
+
+    retry_outcomes = json.loads(json.dumps(outcomes))
+    retry_outcomes["rows"].append(dict(retry_outcomes["rows"][1], attempt_id="retry", kind="retry"))
+    retry_report = json.loads(_run(tmp_path, inputs, retry_outcomes, judgments, include_private=True))
+    assert retry_report["readiness"] == "ready"
+    assert retry_report["coverage"]["complete"] == 2
+    assert retry_report["decision"]["identical_case"]["pairs"] == 2
+
+
 def test_paired_win_warrants_only_a_primary_trial():
     shadow = _valid_mapping(mode="replay")
     shadow["sample_rule"]["min_units_per_arm"] = 5

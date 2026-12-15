@@ -61,8 +61,11 @@ def _cohort_reason(reason: str, review: review_cohort._FirstReview, families: se
     return {"sibling-allocation": "sibling", "conflicting-retry": "retry"}.get(reason, reason)
 
 
-def _is_retry(row: dict) -> bool:
-    return row.get("attempt", 1) != 1 or row.get("work_kind") == "retry" or row.get("retry") is True
+def _review_rows(rows: list[dict]) -> list[dict]:
+    return [
+        row for row in rows
+        if row.get("first_review_verdict") is not None or row.get("first_decision") is not None
+    ]
 
 
 def _first_attempt(spec: trial.TrialSpec, rows: list[dict], excluded: Counter) -> list[dict]:
@@ -108,8 +111,7 @@ def _assignment(spec: trial.TrialSpec, work: str, rows: list[dict]) -> dict | st
             return "missing-" + field.replace("_", "-")
     verdicts = {
         r.get("first_review_verdict") if r.get("first_review_verdict") is not None else r.get("first_decision")
-        for r in rows
-        if r.get("first_review_verdict") is not None or r.get("first_decision") is not None
+        for r in _review_rows(rows)
     }
     if len(verdicts) > 1:
         return "retry"
@@ -315,6 +317,9 @@ def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: d
         if isinstance(assignment, str):
             excluded[assignment] += 1
             continue
+        if len(_review_rows(rows)) > 1:
+            excluded["retry"] += 1
+            continue
         intake.append(assignment)
         first[work] = rows
         if _verified(assignment, rows, plan.primary_by_case.get(case)):
@@ -492,9 +497,7 @@ def _shadow_pairs(
     pinned = json.loads(plan.canonical)
     shadow = spec.shadow
     assert shadow is not None
-    fd = os.open(private / "ledger.jsonl", os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as stream:
-        ledger = reviewer_pilot.PilotLedger(stream, plan, shadow.limits)
+    ledger = _open_ledger(spec, plan, private)
     if ledger.stopped:
         raise ValueError("pilot stopped after safety breach")
     if not ledger.recorded:
@@ -521,7 +524,7 @@ def _shadow_pairs(
         if not _check_ledger_record(spec, case, ledger, harness, routes, set())[0]:
             continue
         route = routes[harness]
-        rows = [row for row in by_case[case_id] if not _is_retry(row)]
+        rows = [row for row in by_case[case_id] if reviewer_pilot._is_first_attempt(row)]
         if not rows:
             continue
         builders = {trial.model_family(row["builder_family"]) for row in rows if "builder_family" in row}
@@ -535,7 +538,7 @@ def _shadow_pairs(
             for row in rows
         ):
             continue
-        verdicts = [row for row in rows if row.get("first_review_verdict") is not None]
+        verdicts = _review_rows(rows)
         if len(verdicts) != 1 or verdicts[0].get("executed_route") != route:
             continue
         primary, cost = reviewer_pilot._first_review(rows, route)
@@ -589,10 +592,7 @@ def _check_ledger_record(
 def _check_review_revision(
     first_rows: list[dict], ship_rows: list[dict], expected_head: str, synthetic: bool, issues: set[str],
 ) -> list[dict]:
-    review_rows = [
-        r for r in first_rows
-        if r.get("first_review_verdict") is not None or r.get("first_decision") is not None
-    ]
+    review_rows = _review_rows(first_rows)
     for row in (*first_rows, *ship_rows):
         if "reviewed_head" in row and row["reviewed_head"] is not None:
             raw_head = row["reviewed_head"]
