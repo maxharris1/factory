@@ -456,14 +456,23 @@ def _report_stages(reused: list[str], dropped: list[str]) -> None:
         print(f"Dropped stale {', '.join(dropped)} (re-run orch project {redo})", file=sys.stderr)
 
 
+def _planned_checkout(progress: Mapping[str, Any]) -> Path:
+    recorded = progress["plan"].get("checkout", _at(progress, ("discovery", "checkout"), None))
+    if not isinstance(recorded, str) or not recorded:
+        raise ProvisionHaltError("stale-plan")
+    return Path(recorded)
+
+
 def _replans_to(
-    recorded: object,
+    progress: Mapping[str, Any],
     manifest: ProjectManifest,
-    trusted: TrustedSettings,
-    checkout: Path | None,
+    config: OrchConfig,
+    features_dir: Path | None,
 ) -> bool:
     try:
-        plan, request = _recorded_plan({"plan": recorded})
+        plan, request = _recorded_plan(progress)
+        checkout = _resolve_checkout(_planned_checkout(progress)) if plan.mode == ADOPT else None
+        trusted = _trusted(config, features_dir, checkout=checkout, data=progress["manifest"]["data"])
         return preview(manifest, trusted, request, repo=plan.repo, checkout=checkout).digest == plan.digest
     except (ValueError, GitCheckoutError):
         return False
@@ -474,19 +483,19 @@ def _save_carried(
     progress: dict[str, Any],
     command: str,
     doing: str,
-    replans: Callable[[object], bool],
+    replans: Callable[[Mapping[str, Any]], bool],
 ) -> dict[str, Any]:
     raw = _read_text(path)
     try:
         prior = _parse_progress(path, raw) if raw is not None else {}
     except ValueError:
         prior = {}
-    stages = {name: prior[name] for name, _ in _STAGES if name in prior}
+    candidate = progress | {name: prior[name] for name, _ in _STAGES if name in prior}
     stale = []
-    if "plan" in stages and not replans(stages["plan"]):
-        del stages["plan"]
+    if "plan" in candidate and not replans(candidate):
+        del candidate["plan"]
         stale.append("plan")
-    kept, dropped = _reconcile({**progress, **stages})
+    kept, dropped = _reconcile(candidate)
     if not _save_progress(path, json.dumps(kept, indent=2, sort_keys=True) + "\n", expected=raw):
         raise ValueError(f"{path} changed while {doing}; run orch project {command} again")
     _report_stages([name for name, _ in _STAGES if name in kept], [*stale, *dropped])
@@ -550,7 +559,7 @@ def _init(args: argparse.Namespace) -> int:
         },
     }
     progress = _save_carried(
-        path, progress, "init", "initializing", lambda plan: _replans_to(plan, manifest, trusted, None),
+        path, progress, "init", "initializing", lambda saved: _replans_to(saved, manifest, config, args.features_dir),
     )
     if args.json:
         print(json.dumps(progress, indent=2, sort_keys=True))
@@ -616,7 +625,7 @@ def _adopt(args: argparse.Namespace) -> int:
         },
     }
     progress = _save_carried(
-        path, progress, "adopt", "adopting", lambda plan: _replans_to(plan, manifest, trusted, checkout),
+        path, progress, "adopt", "adopting", lambda saved: _replans_to(saved, manifest, config, args.features_dir),
     )
     if args.json:
         print(json.dumps({"progress": progress, "report": asdict(report)}, indent=2, sort_keys=True))
@@ -773,6 +782,8 @@ def _plan(args: argparse.Namespace) -> int:
         "dry_run": dry_run,
         "manifest_sha256": manifest_entry["sha256"],
     }
+    if checkout is not None:
+        plan_record["checkout"] = str(checkout.resolve())
     updated, dropped = _reconcile({**progress, "plan": plan_record}, _STAGES[1:])
     if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=raw_progress):
         raise ValueError(f"{path} changed while planning; run orch project plan again")
@@ -816,9 +827,37 @@ class _CountingTracker:
         self._inner.stage_registration(registration)
 
 
+def _verify_adopt_plan(
+    plan: ProvisionPlan,
+    manifest: ProjectManifest,
+    trusted: TrustedSettings,
+    request: ProvisionRequest,
+    approval: ProvisionApproval,
+    checkout: Path,
+) -> None:
+    if (
+        approval.digest != plan.digest
+        or approval.approver.casefold() not in {login.casefold() for login in trusted.reviewers}
+    ):
+        raise ProvisionHaltError("unapproved")
+    if not plan.ready:
+        raise ProvisionHaltError("blocked")
+    try:
+        current = preview(manifest, trusted, request, repo=plan.repo, checkout=checkout)
+    except ValueError as exc:
+        raise ProvisionHaltError("stale-plan") from exc
+    if current.digest != plan.digest:
+        raise ProvisionHaltError("stale-plan")
+    if current != plan:
+        raise ProvisionHaltError("plan-mismatch")
+
+
 def _remaining(
-    plan: ProvisionPlan, tracker: ProvisionTracker, *, wanted: Mapping[str, RemoteFile] | None = None,
+    plan: ProvisionPlan, tracker: ProvisionTracker | None = None, *, wanted: Mapping[str, RemoteFile] | None = None,
 ) -> list[str]:
+    if plan.mode == ADOPT:
+        return [f"{op.kind}: {op.target}" for op in plan.operations]
+    assert tracker is not None
     repo, branch = plan.repo, plan.branch
     remote = tracker.get_repo(repo)
     marker = remote.marker if remote else None
@@ -850,12 +889,17 @@ def _format_apply(record: Mapping[str, Any], path: Path, *, as_json: bool) -> No
     if as_json:
         print(json.dumps(record, indent=2, sort_keys=True))
         return
-    if record["halt"] is None:
+    if record["mode"] == ADOPT:
+        summary = f"Adopt apply for {record['repo']} ({record['branch']}). No remote or checkout writes"
+    elif record["halt"] is None:
         labels = ", ".join(record["labels"]) or "none"
-        summary = f"Rehearsed {record['repo']}: {len(record['seeded'])} files on {record['branch']}, labels {labels},"
+        summary = (
+            f"Rehearsed {record['repo']}: {len(record['seeded'])} files on {record['branch']}, "
+            f"labels {labels}, in {record['rehearse']}"
+        )
     else:
-        summary = f"Partial apply of {record['repo']}"
-    print(f"{summary} in {record['rehearse']}. Saved progress to {path}")
+        summary = f"Partial apply of {record['repo']} in {record['rehearse']}"
+    print(f"{summary}. Saved progress to {path}")
     for title, entries in (("Host-only tasks", record["host_tasks"]), ("remaining", record["remaining"])):
         print(f"{title}:" if entries else f"{title}: none")
         for entry in entries:
@@ -874,16 +918,23 @@ def _apply_locked(args: argparse.Namespace) -> int:
     progress, raw_progress = _read_progress(args.state)
     plan, request = _recorded_plan(progress)
     manifest_entry = progress["manifest"]
-    tracker = _CountingTracker(LocalTracker(args.rehearse))
+    tracker = None
     halt = None
     try:
         record = progress["plan"]
         if record.get("digest") != plan.digest or record.get("manifest_sha256") != manifest_entry["sha256"]:
             raise ProvisionHaltError("stale-plan")
-        if plan.mode != CREATE:
+        if plan.mode not in (CREATE, ADOPT):
             raise ProvisionHaltError("unsupported-mode")
-        trusted = _trusted(common._runtime_config(args.orch), args.features_dir)
-        result = validate_manifest(manifest_entry["data"], trusted)
+        checkout_path = checkout = None
+        if plan.mode == ADOPT:
+            if request.mode != ADOPT:
+                raise ProvisionHaltError("stale-plan")
+            checkout_path = _planned_checkout(progress)
+            checkout = _resolve_checkout(checkout_path)
+        data = manifest_entry["data"]
+        trusted = _trusted(common._runtime_config(args.orch), args.features_dir, checkout=checkout, data=data)
+        result = validate_manifest(data, trusted)
         if result.findings:
             print(*(f"{f.field} {f.code}: {f.message}" for f in result.findings), sep="\n", file=sys.stderr)
             return 1
@@ -892,22 +943,32 @@ def _apply_locked(args: argparse.Namespace) -> int:
         path = _guard_state(
             args.state,
             inputs=(args.orch,),
-            directories=((args.rehearse, "the rehearsal directory"), (args.features_dir, "the feature map")),
+            directories=(
+                (args.rehearse, "the rehearsal directory"),
+                (args.features_dir, "the feature map"),
+                (checkout_path, "the checkout"),
+                (checkout, "the checkout"),
+            ),
         )
         approval = ProvisionApproval(args.approver, args.digest)
-        outcome = apply_plan(plan, manifest, trusted, request, approval, tracker)
+        if checkout is not None:
+            _verify_adopt_plan(plan, manifest, trusted, request, approval, checkout)
+        else:
+            tracker = _CountingTracker(LocalTracker(args.rehearse))
+            outcome = apply_plan(plan, manifest, trusted, request, approval, tracker)
     except ProvisionHaltError as exc:
         print(f"orch project apply: halted: {exc.code}", file=sys.stderr)
-        if not tracker.writes:
+        if tracker is None or not tracker.writes:
             return 1
         halt = exc.code
     except (OSError, ValueError) as exc:
-        if not tracker.writes:
+        if tracker is None or not tracker.writes:
             raise
         halt = "tracker-error"
         print(f"orch project apply: halted: {halt}: {exc}", file=sys.stderr)
 
     apply_record: dict[str, Any] = {
+        "mode": plan.mode,
         "rehearse": str(args.rehearse.resolve()),
         "repo": plan.repo,
         "branch": plan.branch,
@@ -915,7 +976,9 @@ def _apply_locked(args: argparse.Namespace) -> int:
         "host_tasks": list(plan.host_tasks),
         "halt": halt,
     }
-    if halt is None:
+    if plan.mode == ADOPT:
+        apply_record.update(revision=plan.revision, remaining=_remaining(plan))
+    elif halt is None:
         apply_record.update(
             repo_id=outcome.repo_id,
             seeded=list(outcome.seeded),
@@ -934,7 +997,7 @@ def _apply_locked(args: argparse.Namespace) -> int:
     if text != raw_progress:
         _write_atomic(path, text)
     _format_apply(apply_record, path, as_json=args.json)
-    return 0 if halt is None else 1
+    return 0 if halt is None and not apply_record["remaining"] else 1
 
 
 def _coerce(hint: Any, raw: object, where: str) -> Any:
