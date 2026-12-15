@@ -9,6 +9,7 @@ import html
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.parse
@@ -21,9 +22,11 @@ from lib.dashboard import _blocked_by, render_pages, tickets_json, write_snapsho
 from lib.dashboard_evals import evals_json
 from lib.dashboard_pages import backlog, inbox, mc_shell
 from lib.schema import EFFORTS
+from scripts import verify_dashboard
 from tests import test_dashboard_machine as machine_test
 from tests import test_dashboard_mc_accounts as accounts_test
 from tests import test_dashboard_tickets as tickets_test
+from tests import test_verify_dashboard as verifier
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
@@ -585,6 +588,45 @@ SLOTS = r"""
   };
 })()
 """
+
+
+verify_lane = verifier.lane
+
+
+def test_signed_in_journey_observes_ticket_7_failed_qa_proof(tmp_path: Path) -> None:
+    evidence = tmp_path / "evidence"
+    code, report = verifier.verify(
+        "--out-dir", evidence, "--timeout", "120", timeout=480, TMPDIR=str(tmp_path), QA_LANE_PACK="missing.json"
+    )
+    print(json.dumps(report))
+    assert code == 0 and report["ok"] is True and report["stage"] == "journey"
+    assert report["qa_run"] == "7" * 32
+    assert (report["selected_scenario_id"], report["proof_scenario_id"], report["proof_criterion_id"]) == (
+        "qa-2", "qa-2", "ac-2")
+    assert report["viewport"] == "1440x900" and report["tested_revision"] and report["revision"]
+    assert 0 < report["time_to_first_proof_seconds"] < 120
+    shot = Path(report["screenshot"])
+    assert shot == evidence.resolve() / "after-screenshot.png"
+    assert shot.read_bytes()[16:24] == (1440).to_bytes(4, "big") + (900).to_bytes(4, "big")
+    assert json.loads(Path(report["browser_events"]).read_text()) == []
+    assert not list(tmp_path.glob("verify-dashboard-*"))
+    url = urllib.parse.urlsplit(report["url"])
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection((url.hostname, url.port), timeout=1)
+
+
+def test_browser_answers_favicon_and_blocks_non_loopback_requests(verify_lane) -> None:
+    args, pages, requests = verify_lane
+    origin = args[1]
+    pages["/page"] = (200, "<script>fetch('http://192.0.2.1/x').catch(() => {})</script>")
+    with verify_dashboard.chrome(CHROME, (800, 600), 30) as browser:
+        browser.send("Page.navigate", url=f"{origin}/page")
+        browser.wait("document.readyState === 'complete'", "page")
+        assert browser.evaluate("fetch('/favicon.ico').then(r => r.status)") == 204
+        browser.wait("new Promise(done => setTimeout(() => done(true), 200))", "settle")
+    assert ("GET", "/page") in requests and ("GET", "/favicon.ico") not in requests
+    assert {"kind": "blocked", "url": "http://192.0.2.1/x"} in browser.events
+    assert browser.process.poll() is not None
 
 
 @pytest.fixture
