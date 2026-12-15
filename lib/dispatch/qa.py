@@ -36,6 +36,7 @@ from lib.factory_md import QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
 from lib.qa_evidence import MANIFEST_NAME, has_visual_evidence
+from lib.qa_runner_policy import QaRunnerDecision, decide_qa_runner
 from lib.qa_storage import PASS_OUTPUT, pack_key
 from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, cancel_queued
 from lib.redact import redact
@@ -108,6 +109,7 @@ class _RerunPlan:
     review_round: int
     attempt: int
     live: LiveScenarios | None
+    assignment: QaRunnerDecision | None = None
     base_commit: str | None = None
     targets: Mapping[str, dict] | None = None
     visual_gaps: tuple[dict, ...] = ()
@@ -333,11 +335,10 @@ def decide_gate(
     raise ValueError(f"no QA gate row for {verdict!r}")
 
 
-def _arms(qa: QaConfig) -> tuple[tuple[str, str], ...]:
-    primary, *others = qa.runners
-    arms = [(primary.name, "primary")]
+def _arms(qa: QaConfig, primary: str | None = None) -> tuple[tuple[str, str], ...]:
+    arms = [(primary or qa.runners[0].name, "primary")]
     if qa.shootout:
-        arms.extend((runner.name, "shootout") for runner in others)
+        arms.extend((runner.name, "shootout") for runner in qa.runners[1:])
     return tuple(arms)
 
 
@@ -682,6 +683,7 @@ class QaCoordinator:
             if isinstance(decision, Run)
             else ({}, ())
         )
+        primary, assignment = self._primary(qa, ticket)
         generation = self.port._generation(ticket.repo, ticket.ticket_id)
         now = self.queue.now()
         with self.connect() as connection:
@@ -698,19 +700,36 @@ class QaCoordinator:
                     ) VALUES (?, ?, ?, ?, ?, ?, 'none', ?, 'primary', 'reported', ?, ?, ?, ?)
                     """,
                     (
-                        uuid.uuid4().hex, *key, head, patch_id, review_round, qa.runners[0].name,
+                        uuid.uuid4().hex, *key, head, patch_id, review_round, primary,
                         decision.result, decision.reason, now, now,
                     ),
                 )
             else:
-                for runner, arm in _arms(qa):
+                for runner, arm in _arms(qa, primary):
                     self._queue_run(
                         connection, ticket, qa, comment, head, patch_id, review_round,
                         generation, decision, runner, arm, live, base_commit=base_commit,
                         targets=targets, visual_gaps=visual_gaps,
-                        exploration_ticket=fresh,
+                        exploration_ticket=fresh, assignment=assignment,
                     )
             connection.commit()
+
+    def _primary(
+        self, qa: QaConfig, ticket: TrackedTicket, connection: sqlite3.Connection | None = None
+    ) -> tuple[str, QaRunnerDecision | None]:
+        try:
+            assignment = decide_qa_runner(qa, ticket.repo, ticket.ticket_id)
+        except ValueError as exc:
+            error = f"qa-allocation:{type(exc).__name__}"
+            if connection is None:
+                self.port.record_poll_error(ticket.repo, ticket.ticket_id, error)
+            else:
+                connection.execute(
+                    "INSERT INTO poll_errors (repo, ticket_id, error, recorded_at) VALUES (?, ?, ?, ?)",
+                    (ticket.repo.lower(), ticket.ticket_id, error, self.queue.now()),
+                )
+            assignment = None
+        return (assignment.selected if assignment else qa.runners[0].name), assignment
 
     def _head_diff(self, ticket: TrackedTicket, since: str | None, head: str) -> HeadDiff | None:
         if self.qa_diff is None:
@@ -761,6 +780,7 @@ class QaCoordinator:
         targets: Mapping[str, dict] | None = None,
         visual_gaps: Sequence[dict] = (),
         exploration_ticket: TrackedTicket | None = None,
+        assignment: QaRunnerDecision | None = None,
     ) -> Job:
         run_id = uuid.uuid4().hex
         retry = "" if attempt == 1 else f":attempt-{attempt}"
@@ -790,6 +810,8 @@ class QaCoordinator:
             "run_id": run_id,
             "pr_number": ticket.pr_number,
         }
+        if assignment is not None:
+            payload["assignment"] = assignment.record()
         if base_commit is not None:
             payload["base_commit"] = base_commit
         if visual_gaps:
@@ -1248,9 +1270,11 @@ class QaCoordinator:
         live_ids = () if live is None else tuple(scenario.id for scenario in live.scenarios)
         if not live_ids:
             return None
+        primary, assignment = self._primary(qa, ticket, connection)
         return _RerunPlan(
             run=Run("full", live_ids),
-            runner=qa.runners[0].name,
+            runner=primary,
+            assignment=assignment,
             patch_id=head_patch_id,
             review_round=head_round if head_round is not None else int(row["review_round"]),
             attempt=int(last["attempt"]) + 1 if last is not None and last["head"] == head else 1,
@@ -1328,6 +1352,7 @@ class QaCoordinator:
             plan.runner,
             "primary",
             plan.live,
+            assignment=plan.assignment,
             attempt=plan.attempt,
             dedupe_key=f"qa-rerun:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}",
             base_commit=plan.base_commit,

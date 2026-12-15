@@ -37,5 +37,9 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
 Which harness was assigned to build or review? Which cloud runner actually executed
 the QA lane? Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
-An allocation algorithm can exist before the live path uses it. Compare requested,
-assigned and observed runner, fallback reason and worker revision.
+With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
+primary per repository and ticket. Dispatch stores the original draw in
+`jobs.detail.assignment`. The worker loads the selected runner's environment and
+model from the project at launch. Compare the assignment with `qa_lanes.runner`
+to see which provider served each lane after a [fallback](../tests/test_qa_cloud.py).
+Without allocation the first configured runner stays primary.
