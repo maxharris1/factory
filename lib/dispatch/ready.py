@@ -113,6 +113,7 @@ _RERUN_STATES = (None, "building", "fixing", "review")
 _AFTER_BUILD_STATES = frozenset({"review", "fixing", "awaiting-ok", "handed-off", "merge-queue"})
 _UNANNOUNCED_GREEN_STATES = frozenset({"building", "fixing", "review"})
 _UNANNOUNCED_GREEN_SOURCE = "unannounced-green-head"
+_QUEUED_STATES = frozenset({"merge-queue", "waiting-external"})
 _CI_LOG_READS = 64
 MAIN_FIX_PROOF_TRIGGER = "main-fix-proof"
 _SHARD_FRACTION = re.compile(r"^(.*)\(([1-9][0-9]*)/([1-9][0-9]*)\)(.*)$")
@@ -1590,9 +1591,20 @@ class ReadyMixin:
         if head is None or result is None or result.status != "success":
             return
         state, completed = self._review_context(ticket)
-        if state not in _UNANNOUNCED_GREEN_STATES:
+        queued = state in _QUEUED_STATES
+        if state not in _UNANNOUNCED_GREEN_STATES and not queued:
             return
-        if self._is_stuck(ticket) or self._names_head(ticket, head, ("ready", "verdict")):
+        if self._is_stuck(ticket):
+            return
+        named = self._named_head_comment(ticket, head, ("ready", "verdict"))
+        # A ready that T2 flagged past the cap leaves the ticket queued on its
+        # old approval; only this path moves it to an actionable capped stop.
+        capped_ready = (
+            queued
+            and named is not None
+            and self._handled_outcome(ticket, named.id) == "ready-after-cap"
+        )
+        if named is not None and not capped_ready:
             return
         with self._connect() as connection:
             held = connection.execute(
@@ -1630,6 +1642,11 @@ class ReadyMixin:
             return
         if self._open_job_at(ticket, head):
             return
+        approved = self._uncovered_queue_head(ticket, head) if queued else None
+        if queued:
+            if approved is None:
+                return
+            completed = _approved_round(self._shipped_approval(ticket), completed)
         source = self._latest_trusted_comment(ticket, kinds=("ready", "go"))
         if source is None:
             return
@@ -1645,15 +1662,25 @@ class ReadyMixin:
                 return
             ticket = replace(ticket, factory=replace(ticket.factory, base_branch=base))
         review_round = completed + 1
-        if review_round > self._effective_cap(ticket):
+        cap = self._effective_cap(ticket)
+        if review_round > cap:
             detail = (
                 f"head {head[:12]} was pushed with no ready and went green past the "
                 "review cap; nothing was queued"
             )
-            with self._connect() as connection:
-                self._flag_attention_once(
-                    connection, ticket.repo, ticket.ticket_id, UNANNOUNCED_AFTER_CAP, detail
+            if approved is not None:
+                detail = (
+                    f"head {head[:12]} is a new patch the approval at {approved[:12]} does "
+                    f"not cover, and review round {review_round} is past the cap "
+                    f"({completed}/{cap} rounds); it left the merge queue"
                 )
+                if not self._leave_queue_uncovered(ticket, "capped", approved, completed):
+                    return
+            if not capped_ready:
+                with self._connect() as connection:
+                    self._flag_attention_once(
+                        connection, ticket.repo, ticket.ticket_id, UNANNOUNCED_AFTER_CAP, detail
+                    )
             self.wake_grok_once(
                 ticket,
                 reason="capped",
@@ -1671,6 +1698,10 @@ class ReadyMixin:
                 return
             if proof_rows is not None and not self._post_main_fix_proof_evidence(
                 ticket, head, proof_rows
+            ):
+                return
+            if approved is not None and not self._leave_queue_uncovered(
+                ticket, "review", approved, completed
             ):
                 return
             self._record_ci_result(ticket, head, "success")

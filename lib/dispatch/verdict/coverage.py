@@ -16,6 +16,19 @@ class ApprovalCoverageMixin:
         stable patch id. A patch id that cannot be read does not cover."""
         if _matching_head(approved_head, head) is not None:
             return True
+        patches = self._read_patches(ticket, approved_head, head)
+        return patches is not None and patches[0] == patches[1]
+
+    def _patch_changed(self, ticket: TrackedTicket, approved_head: str, head: str) -> bool:
+        """Both stable patch ids read, and head's differs: an unread one never counts."""
+        if _matching_head(approved_head, head) is not None:
+            return False
+        patches = self._read_patches(ticket, approved_head, head)
+        return patches is not None and patches[0] != patches[1]
+
+    def _read_patches(
+        self, ticket: TrackedTicket, approved_head: str, head: str
+    ) -> tuple[str, str] | None:
         try:
             actions = self._review_actions(ticket)
             approved_patch = actions.stable_patch_id(
@@ -23,12 +36,10 @@ class ApprovalCoverageMixin:
             )
             current_patch = actions.stable_patch_id(ticket, head)
         except Exception:
-            return False
-        return (
-            _is_patch_id(approved_patch)
-            and _is_patch_id(current_patch)
-            and approved_patch.lower() == current_patch.lower()
-        )
+            return None
+        if not (_is_patch_id(approved_patch) and _is_patch_id(current_patch)):
+            return None
+        return approved_patch.lower(), current_patch.lower()
 
     def _registered_review_head(self, ticket: TrackedTicket, approved_head: str) -> str:
         if _is_full_sha(approved_head):

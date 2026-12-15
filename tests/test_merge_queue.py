@@ -4,15 +4,16 @@ oldest approval first."""
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from lib.device_pool import DevicePool
-from lib.dispatch.constants import UPDATE_READY_GRACE_SECONDS
+from lib.dispatch.constants import STOPPED_POLL_SECONDS, UPDATE_READY_GRACE_SECONDS
 from lib.dispatch.types import CIChange, CIResult
-from lib.dispatcher import ShipError
+from lib.dispatcher import Dispatcher, ShipError
 from lib.factory_md import HoldConfig
 from lib.queue import retire_requeued
 from lib.update_check import UpdateClass
@@ -807,3 +808,193 @@ def test_a_retryable_merge_refusal_waits_for_the_next_poll(tmp_path: Path) -> No
     board.actions.merge_error = None
     board.poll()
     assert board.actions.merges == [(True, sha(1))]
+
+
+NEW = "c0ffee" + sha(3)[6:]
+
+
+def _uncovered_pair(board: Board, *, proven: bool = True):
+    older = board.open("1", sha(1))
+    younger = board.open("2", sha(2))
+    board.build_and_approve(older, mergeable=None)
+    board.build_and_approve(younger, mergeable=None)
+    older.push(NEW)
+    if proven:
+        board.actions.patch_ids.update({sha(1): "a" * 40, NEW: "b" * 40})
+    younger.mergeable, younger.mergeable_state = True, "clean"
+    return older, younger
+
+
+def test_uncovered_green_head_releases_unrelated_pr_and_routes_to_review(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    older, younger = _uncovered_pair(board)
+
+    for _ in range(5):
+        board.poll()
+
+    assert board.actions.merges == [(True, sha(2))]
+    assert not older.closed
+    row = board.state("1")
+    assert row["workflow_state"] == "review"
+    assert row["approved_head"] is None
+    [review] = [job for job in board.jobs("review", "1") if job["head"] == NEW]
+    assert json.loads(review["detail"])["round"] == "2/3"
+    assert (True, sha(1)) not in board.actions.merges
+    assert (True, NEW) not in board.actions.merges
+
+
+def _restart(board: Board) -> None:
+    board.dispatcher = Dispatcher(
+        board.queue.path,
+        board.queue,
+        trusted_logins=board.dispatcher.trusted_logins,
+        review_actions=board.actions,
+        grok_delivery=board.grok,
+        update_classifier=board.dispatcher.update_classifier,
+    )
+
+
+def _attention(board: Board, number: str) -> list[tuple[str, str]]:
+    with board.queue.connect() as connection:
+        return [
+            (str(row["reason"]), str(row["detail"]))
+            for row in connection.execute(
+                "SELECT reason, detail FROM needs_attention "
+                "WHERE ticket_id = ? AND reason != 'unverified-handoff'",
+                (number,),
+            )
+        ]
+
+
+@pytest.mark.parametrize("unread", ["malformed", "error"])
+def test_uncovered_head_with_unread_patch_ids_passes_unrelated_prs_behind_overlap(
+    tmp_path: Path, unread: str
+) -> None:
+    board = Board(tmp_path, hold=HoldConfig())
+    older, middle, overlapping = _queue_of(board, "1", "2", "3")
+    older.changed_files = overlapping.changed_files = ("lib/shared.py",)
+    middle.changed_files = ("lib/apart.py",)
+    older.push(sha(9))
+    board.actions.patch_ids[sha(1)] = "a" * 40
+    if unread == "malformed":
+        board.actions.patch_ids[sha(9)] = "not-a-patch-id"
+    else:
+        board.actions.patch_errors.add(sha(9))
+
+    for _ in range(3):
+        board.poll()
+
+    assert board.actions.merges == [(True, sha(2))]
+    row = board.state("1")
+    assert (row["workflow_state"], row["approved_head"]) == ("merge-queue", sha(1))
+    assert board.state("3")["workflow_state"] == "merge-queue"
+    assert [job["head"] for job in board.jobs("review", "1")] == [sha(1)]
+
+
+def test_uncovered_head_routes_to_next_round_once_across_polls_restart_and_racing_ready(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path)
+    older, _younger = _uncovered_pair(board)
+    board.poll()
+    board.poll()
+    _restart(board)
+    board.poll()
+    assert board.state("1")["workflow_state"] == "review"
+    assert board.actions.merges == [(True, sha(2))]
+    racing = board.ready(older, NEW)
+    board.poll()
+    _restart(board)
+    board.poll()
+
+    reviews = [job for job in board.jobs("review", "1") if job["head"] == NEW]
+    assert [json.loads(job["detail"])["round"] for job in reviews] == ["2/3"]
+    assert board.outcome(racing) is not None
+    assert board.state("1")["workflow_state"] == "review"
+    assert board.state("1")["review_round"] == 1
+
+    board.finish("codex")
+    board.approve(older, "2/3")
+    board.poll()
+    board.poll()
+    assert board.actions.merges == [(True, sha(2)), (True, NEW)]
+    assert board.state("1")["workflow_state"] == "merged"
+
+
+def test_uncovered_head_racing_ready_in_the_same_poll_queues_one_review(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    older, _younger = _uncovered_pair(board)
+    board.ready(older, NEW)
+    for _ in range(3):
+        board.poll()
+
+    reviews = [job for job in board.jobs("review", "1") if job["head"] == NEW]
+    assert [json.loads(job["detail"])["round"] for job in reviews] == ["2/3"]
+    assert board.actions.merges == [(True, sha(2))]
+
+
+@pytest.mark.parametrize("racing_ready", [False, True])
+def test_uncovered_head_past_the_cap_stops_once_and_resumes_on_go(
+    tmp_path: Path, racing_ready: bool
+) -> None:
+    board = Board(tmp_path)
+    board.factory = replace(board.factory, rounds_high=1)
+    older, _younger = _uncovered_pair(board)
+    if racing_ready:
+        ready = board.ready(older, NEW)
+    for _ in range(2):
+        board.poll()
+    _restart(board)
+    board.poll()
+
+    assert board.actions.merges == [(True, sha(2))]
+    row = board.state("1")
+    assert (row["workflow_state"], row["approved_head"], row["review_round"]) == ("capped", None, 1)
+    assert [job["head"] for job in board.jobs("review", "1")] == [sha(1)]
+    flags = _attention(board, "1")
+    assert len(flags) == 1
+    assert NEW[:12] in flags[0][1]
+    if racing_ready:
+        assert board.outcome(ready) == "ready-after-cap"
+        assert flags[0][0] == "ready-after-cap"
+    else:
+        assert flags[0][0] == "unannounced-head-after-cap"
+        assert "1/1" in flags[0][1]
+    [wake] = board.wakes("capped")
+    assert NEW[:12] in wake["detail"]
+
+    board.go(older, "go-extra")
+    board.now[0] += STOPPED_POLL_SECONDS
+    board.poll()
+    assert board.outcome("go-extra") == "queued-fix"
+    assert board.state("1")["workflow_state"] == "fixing"
+    assert board.state("1")["review_round"] == 1
+    assert len(board.wakes("capped")) == 1
+
+
+def test_stable_patch_carry_still_waits_on_ci_and_merges_without_review(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    older, _younger = _uncovered_pair(board, proven=False)
+    board.actions.patch_ids.update({sha(1): "a" * 40, NEW: "A" * 40})
+    older.ci[NEW] = "pending"
+    board.poll()
+    assert board.actions.merges == [(True, sha(2))]
+
+    older.ci[NEW] = "success"
+    board.poll()
+    assert board.actions.merges == [(True, sha(2)), (True, NEW)]
+    assert [job["head"] for job in board.jobs("review", "1")] == [sha(1)]
+
+
+def test_an_updating_member_is_not_moved_to_review_by_a_new_patch(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    older = board.open("1", sha(1))
+    board.build_and_approve(older, mergeable=False)
+    board.poll()
+    assert board.state("1")["workflow_state"] == "updating"
+    older.push(NEW)
+    board.actions.patch_ids.update({sha(1): "a" * 40, NEW: "b" * 40})
+    board.poll()
+
+    assert board.state("1")["workflow_state"] == "updating"
+    assert [job["head"] for job in board.jobs("review", "1")] == [sha(1)]
