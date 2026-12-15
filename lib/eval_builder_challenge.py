@@ -325,8 +325,10 @@ def run_challenge(
 
     def builder(arm: str) -> Builder:
         def build(request: BuildRequest) -> Sequence[Attempt]:
-            runs[arm] = runner(arm, request)
-            return [replace(a, artifact=_ArmSource.tag(a.artifact, arm)) for a in runs[arm].attempts]
+            run = runner(arm, request)
+            attempts = tuple(replace(a, artifact=_ArmSource.tag(a.artifact, arm)) for a in run.attempts)
+            runs[arm] = replace(run, attempts=attempts)
+            return runs[arm].attempts
         return Builder(arm, build)
 
     suite = Suite(controls.version, tuple(cases.values()), observe)

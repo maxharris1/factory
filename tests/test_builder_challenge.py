@@ -473,3 +473,23 @@ def test_end_to_end_a_new_test_that_separates_the_controls_hits_with_either_cons
         ("pass", "pass", 1), ("fail", "fail", 1),
     ]
     assert (result["arms"]["general"]["verdict"], targeted["verdict"]) == ("vacuous", "hit")
+
+
+def test_end_to_end_identity_describes_the_test_each_arm_executed_when_the_runner_reuses_its_attempts(pytest_controls):
+    renamed = KEYWORD.replace("test_old", "test_new").replace("xs", "items")
+    shared = []
+
+    def reuse(test, condition=None):
+        def run(request):
+            shared[:] = [Attempt(1, 1.0, test)]
+            return ChallengeRun(shared, condition)
+        return run
+
+    result = challenge(
+        general=reuse(renamed), targeted=reuse(TARGETED, "ordering"), controls=pytest_controls, baseline=(KEYWORD,),
+    )
+    general = result["arms"]["general"]
+    assert [c["observed"] for c in general["checks"]] == ["pass", "fail"]
+    assert general["attempts"][0]["artifact_sha256"] == _sha256(renamed)
+    assert (general["verdict"], general["identity"]["status"]) == ("renamed-duplicate", "duplicate")
+    assert result["arms"]["targeted"]["verdict"] == "hit"
