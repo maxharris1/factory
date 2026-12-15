@@ -71,14 +71,12 @@ def _fixture(path) -> None:
         )
         db.execute(exposure.DDL)
         feeder = "INSERT INTO feeder_items VALUES (?, ?, ?, 'feat: x', 0, 'low', ?, ?, ?, ?, '[]')"
-        # PR 1: split parent, closed without delivering; its first verdict is on the first head.
         db.execute(feeder, (REPO, "101", "1", "split-parent", T0 - 60, T0, "1"))
         _move(db, "1", "building", T0)
         _job(db, "j1b", "1", "build", T0 + 10)
         _job(db, "j1r", "1", "review", T0 + 100, H1)
         _verdict(db, "1", "c1", H1, "REVISE", T0 + 200, accepted=False, handled=T0 + 210)
         _move(db, "1", "closed", T0 + 300)
-        # PR 2: split part of #101; head changes before the verdict, then merges.
         db.execute(feeder, (REPO, "102", "2", "open", T0 + 250, T0 + 260, "2"))
         _move(db, "2", "building", T0 + 400)
         _job(db, "j2b", "2", "build", T0 + 410, brief="Split from #101")
@@ -86,13 +84,11 @@ def _fixture(path) -> None:
         _job(db, "j2r2", "2", "review", T0 + 900, H3, brief="Split from #101")
         _verdict(db, "2", "c2", H3, "APPROVE", T0 + 1000, accepted=True, handled=T0 + 1010)
         _move(db, "2", "merged", T0 + 2000)
-        # PR 3: its only timely verdict was never accepted (stale), so it has no timely verdict.
         db.execute(feeder, (REPO, "103", "3", "open", T0 + 3000, T0 + 3010, "3"))
         _move(db, "3", "building", T0 + 3100)
         _job(db, "j3b", "3", "build", T0 + 3110)
         _job(db, "j3r", "3", "review", T0 + 3200, H4)
         _verdict(db, "3", "c3", H4, "APPROVE", T0 + 3300, accepted=False, handled=T0 + 3310)
-        # PR 4: started two hours before the cutoff, so both follow-ups are censored.
         db.execute(feeder, (REPO, "104", "4", "open", END - 2 * HOUR, END - 2 * HOUR, "4"))
         _move(db, "4", "building", END - HOUR)
         _job(db, "j4r", "4", "review", END - HOUR, H5)
