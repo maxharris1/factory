@@ -2,16 +2,21 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 from threading import Event
+import time
 from unittest.mock import Mock
 
 import pytest
 
 from lib.eval_review_inputs import Challenger, freeze_review_inputs
-from lib.experiment_shadow import ModelDescriptor
+from lib.experiment_shadow import ModelDescriptor, ShadowBounds
+from lib import review_worker
 from lib.orch_yml import Approvals
+from lib.process_tree import ProcessesUnknown, Tree
 from lib.review_worker import (
     REQUIRED_FLAGS,
     REVIEW_RESPONSE_SCHEMA,
@@ -24,6 +29,7 @@ from lib.review_worker import (
 )
 from lib.reviewer_trial import ReviewerTrial, ReviewRequest
 from tests.test_eval_review_inputs import EVENTS, LATER, _candidate
+from tests.procs import alive as _alive
 from tests.test_experiment_shadow import _spec
 
 SPEC = _spec(sample_rate=0.20, max_budget_usd=0.50)
@@ -38,6 +44,9 @@ SECRETS = {
     "FACTORY_WEBHOOK_SECRET": "whsec_test", "ANTHROPIC_API_KEY": "sk-ant-test-secret",
     "OPENAI_API_KEY": "sk-openai-test-secret",
 }
+launches = pytest.mark.skipif(
+    not review_worker._tags_readable(), reason="review workers launch only where run tags are readable",
+)
 BYPASS_FLAGS = {
     "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
     "--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto",
@@ -142,6 +151,7 @@ def _frozen_case(harness: str):
     return case, next(c for c in case.challengers if c.harness == harness)
 
 
+@launches
 @pytest.mark.parametrize("harness", ["claude", "codex"])
 def test_double_receives_only_the_frozen_payload(monkeypatch, tmp_path: Path, harness: str):
     for key, value in SECRETS.items():
@@ -172,6 +182,7 @@ def test_double_receives_only_the_frozen_payload(monkeypatch, tmp_path: Path, ha
     assert SECRETS.keys().isdisjoint(seen["env_keys"])
 
 
+@launches
 @pytest.mark.parametrize("harness", ["claude", "codex"])
 def test_worker_cannot_write_trackers_mutate_checkout_or_dispatch(monkeypatch, tmp_path: Path, harness: str):
     from lib.dispatch.verdict.t3 import T3Mixin
@@ -211,6 +222,7 @@ def test_worker_cannot_write_trackers_mutate_checkout_or_dispatch(monkeypatch, t
         spy.assert_not_called()
 
 
+@launches
 @pytest.mark.parametrize(("harness", "use_structured_output"), [("claude", True), ("claude", False), ("codex", True)])
 def test_record_binds_model_case_disposition_elapsed_usage_and_cost_coverage(
     tmp_path: Path, harness: str, use_structured_output: bool,
@@ -249,6 +261,7 @@ def test_record_binds_model_case_disposition_elapsed_usage_and_cost_coverage(
         assert (second.status, second.reason) == ("skipped", "budget_exhausted:max_budget_usd")
 
 
+@launches
 @pytest.mark.parametrize(("harness", "kwargs"), [
     ("claude", {"model_id": "claude-sonnet-4"}),
     ("claude", {"model_id": "claude-opus-5-5", "model_usage_key": "claude-haiku-4"}),
@@ -321,6 +334,7 @@ def test_preflight_refuses_without_launch(monkeypatch, tmp_path: Path, harness: 
     assert _launches(script) == []
 
 
+@launches
 def test_private_inputs_never_reach_worker(tmp_path: Path):
     script, capture = _make_double(tmp_path, "claude", [])
     built = build_review_adapter(_config("claude", script))
@@ -332,6 +346,7 @@ def test_private_inputs_never_reach_worker(tmp_path: Path):
     assert _launches(script) == [["--help"]] and not capture.exists()
 
 
+@launches
 def test_unmet_cli_bound_forces_unreviewed(tmp_path: Path):
     help_text = "--model --output-schema --sandbox --cd --json --skip-git-repo-check --max-budget-usd-extra"
     script, capture = _make_double(tmp_path, "codex", [], help_text=help_text)
@@ -344,6 +359,7 @@ def test_unmet_cli_bound_forces_unreviewed(tmp_path: Path):
     assert _launches(script) == [["exec", "--help"]] and not capture.exists()
 
 
+@launches
 def test_refused_adapter_review_raises(tmp_path: Path):
     script, capture = _make_double(tmp_path, "codex", [])
     config = _config("codex", script)
@@ -359,8 +375,21 @@ def test_refused_adapter_review_raises(tmp_path: Path):
     assert _launches(script) == [["exec", "--help"]] and not capture.exists()
 
 
-@pytest.mark.parametrize("failure", ["missing", "nonzero"])
-def test_blocked_launch_is_refused_or_errors(tmp_path: Path, failure: str):
+@pytest.mark.parametrize("failure", ["missing", "nonzero", pytest.param("runtime_chmod000", marks=launches)])
+def test_blocked_launch_is_refused_or_errors(monkeypatch, tmp_path: Path, failure: str):
+    if failure == "runtime_chmod000":
+        scratch_parent = tmp_path / "scratch"
+        scratch_parent.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(scratch_parent))
+        script, capture = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id))
+        built = build_review_adapter(_config("claude", script))
+        assert built.adapter.reviewed and built.adapter.isolated
+        script.chmod(0o000)
+        outcome = ReviewerTrial(SPEC, built.adapter).submit(CASE, primary_harness="codex", spare_capacity=True).result(5)
+        assert (outcome.status, outcome.reason) == ("error", "candidate_error")
+        assert outcome.record is None and built.observations() == ()
+        assert not capture.exists() and list(scratch_parent.iterdir()) == []
+        return
     config = _config("claude", tmp_path / "absent")
     if failure == "nonzero":
         config = replace(config, command=(sys.executable, "-c", "raise SystemExit(1)"))
@@ -373,6 +402,7 @@ def test_blocked_launch_is_refused_or_errors(tmp_path: Path, failure: str):
     assert outcome.status == "skipped"
 
 
+@launches
 def test_timed_out_probe_reports_no_enforced_bounds(tmp_path: Path):
     report = probe_worker_bounds(
         "codex", (sys.executable, "-c", "import time; time.sleep(5)"),
@@ -382,6 +412,7 @@ def test_timed_out_probe_reports_no_enforced_bounds(tmp_path: Path):
     assert report.enforced == () and report.unmet == tuple(REQUIRED_FLAGS["codex"])
 
 
+@launches
 def test_missing_claude_cost_and_strict_jsonl_rejection(tmp_path: Path):
     model = MODELS["claude"]
     no_cost, _ = _make_double(tmp_path, "claude", _stream_lines("claude", model.model_id, cost_usd=None), name="claude-no-cost")
@@ -395,3 +426,405 @@ def test_missing_claude_cost_and_strict_jsonl_rejection(tmp_path: Path):
     bad_outcome = ReviewerTrial(SPEC, bad_built.adapter).submit(CASE, primary_harness="codex", spare_capacity=True).result(5)
     assert (bad_outcome.status, bad_outcome.reason) == ("error", "candidate_error")
     assert bad_outcome.record is None and bad_built.observations() == ()
+
+
+_GRANDCHILD = (
+    "import os, signal, sys, time\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "with open(sys.argv[1] + '.tmp', 'w') as fh:\n"
+    "    fh.write(str(os.getpid()))\n"
+    "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+    "while True:\n"
+    "    time.sleep(1)\n"
+)
+
+
+def _make_scripted_double(tmp_path: Path, harness: str, code: str, name: str | None = None) -> Path:
+    script = tmp_path / (name or harness)
+    help_text = " ".join(REQUIRED_FLAGS[harness].values())
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, signal, subprocess, sys, time\n"
+        "if '--help' in sys.argv:\n"
+        f"    print({help_text!r})\n"
+        "    sys.exit(0)\n"
+        "def mark(path, pid):\n"
+        "    with open(path + '.tmp', 'w') as fh:\n"
+        "        fh.write(str(pid))\n"
+        "    os.replace(path + '.tmp', path)\n"
+        "def spawn_grandchild(marker):\n"
+        f"    subprocess.Popen([sys.executable, '-c', {_GRANDCHILD!r}, marker], start_new_session=True)\n"
+        "    while not os.path.exists(marker):\n"
+        "        time.sleep(0.01)\n"
+        + code,
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _wait_for_pid(marker: Path, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while not marker.exists():
+        assert time.monotonic() < deadline, f"{marker} never appeared"
+        time.sleep(0.01)
+    return int(marker.read_text(encoding="utf-8"))
+
+
+def _kill_leftovers(*markers: Path) -> None:
+    for marker in markers:
+        if marker.exists():
+            try:
+                os.kill(int(marker.read_text(encoding="utf-8")), 9)
+            except (OSError, ValueError):
+                pass
+
+
+def _scratch_parent(monkeypatch, tmp_path: Path) -> Path:
+    scratch_parent = tmp_path / "scratch"
+    scratch_parent.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch_parent))
+    return scratch_parent
+
+
+@launches
+def test_cancellation_reaps_whole_tree(monkeypatch, tmp_path: Path):
+    scratch_parent = _scratch_parent(monkeypatch, tmp_path)
+    worker_marker, grandchild_marker = tmp_path / "worker.pid", tmp_path / "grandchild.pid"
+    script = _make_scripted_double(tmp_path, "claude", (
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"spawn_grandchild({str(grandchild_marker)!r})\n"
+        f"mark({str(worker_marker)!r}, os.getpid())\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    ))
+    built = build_review_adapter(replace(_config("claude", script), kill_grace_seconds=0.15))
+    trial = ReviewerTrial(SPEC, built.adapter)
+    try:
+        handle = trial.submit(CASE, primary_harness="codex", spare_capacity=True)
+        worker_pid, grandchild_pid = _wait_for_pid(worker_marker), _wait_for_pid(grandchild_marker)
+        assert _alive(worker_pid) and _alive(grandchild_pid)
+
+        handle.cancel()
+        outcome = handle.result(timeout=5)
+        trial.close()
+
+        assert (outcome.status, outcome.reason) == ("interrupted", "cancelled")
+        assert outcome.record is None and built.observations() == ()
+        assert not _alive(worker_pid) and not _alive(grandchild_pid)
+        assert list(scratch_parent.iterdir()) == []
+    finally:
+        _kill_leftovers(worker_marker, grandchild_marker)
+
+
+@launches
+def test_normal_exit_reaps_stray_descendant(tmp_path: Path):
+    grandchild_marker = tmp_path / "grandchild.pid"
+    lines = _stream_lines("claude", MODELS["claude"].model_id)
+    script = _make_scripted_double(tmp_path, "claude", (
+        f"spawn_grandchild({str(grandchild_marker)!r})\n"
+        f"for line in {lines!r}:\n"
+        "    print(line, flush=True)\n"
+    ))
+    built = build_review_adapter(replace(_config("claude", script), kill_grace_seconds=0.15))
+    try:
+        outcome = ReviewerTrial(SPEC, built.adapter).submit(
+            CASE, primary_harness="codex", spare_capacity=True,
+        ).result(timeout=5)
+        assert outcome.status == "recorded"
+        assert not _alive(_wait_for_pid(grandchild_marker))
+    finally:
+        _kill_leftovers(grandchild_marker)
+
+
+@launches
+@pytest.mark.parametrize("expiry", ["adapter_timeout", "trial_timeout"])
+def test_expired_execution_kills_worker(monkeypatch, tmp_path: Path, expiry: str):
+    scratch_parent = _scratch_parent(monkeypatch, tmp_path)
+    worker_marker = tmp_path / "worker.pid"
+    script = _make_scripted_double(tmp_path, "claude", (
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"mark({str(worker_marker)!r}, os.getpid())\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    ))
+    config = replace(_config("claude", script), kill_grace_seconds=0.05)
+    bounds = ShadowBounds(max_inflight=1)
+    if expiry == "adapter_timeout":
+        config = replace(config, timeout_seconds=0.3)
+    else:
+        bounds = ShadowBounds(max_inflight=1, timeout_seconds=0.5)
+    built = build_review_adapter(config)
+    trial = ReviewerTrial(SPEC, built.adapter, bounds=bounds)
+    try:
+        outcome = trial.submit(CASE, primary_harness="codex", spare_capacity=True).result(timeout=5)
+        worker_pid = _wait_for_pid(worker_marker)
+        trial.close()
+
+        assert (outcome.status, outcome.reason) == ("timed_out", "timeout")
+        assert outcome.record is None and built.observations() == ()
+        assert not _alive(worker_pid)
+        assert list(scratch_parent.iterdir()) == []
+    finally:
+        _kill_leftovers(worker_marker)
+
+
+@launches
+def test_cancelled_worker_is_gone_within_the_close_window(monkeypatch, tmp_path: Path):
+    from lib.reviewer_trial import _PILOT_SLOT
+
+    worker_marker = tmp_path / "worker.pid"
+    script = _make_scripted_double(tmp_path, "claude", (
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"mark({str(worker_marker)!r}, os.getpid())\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    ))
+    built = build_review_adapter(_config("claude", script))
+    trial = ReviewerTrial(SPEC, built.adapter, bounds=ShadowBounds(max_inflight=1, timeout_seconds=1.0))
+    try:
+        handle = trial.submit(CASE, primary_harness="codex", spare_capacity=True)
+        worker_pid = _wait_for_pid(worker_marker)
+        handle.cancel()
+        outcome = handle.result(timeout=5)
+        trial.close()
+
+        assert (outcome.status, outcome.reason) == ("interrupted", "cancelled")
+        assert not _alive(worker_pid)
+        assert _PILOT_SLOT.acquire(blocking=False)
+        _PILOT_SLOT.release()
+    finally:
+        _kill_leftovers(worker_marker)
+
+
+@launches
+def test_worker_exit_seen_after_its_deadline_is_not_recorded(monkeypatch, tmp_path: Path):
+    lines = _stream_lines("claude", MODELS["claude"].model_id)
+    script = _make_scripted_double(tmp_path, "claude", "time.sleep(0.09)\n" + _print_lines(lines))
+    built = build_review_adapter(replace(_config("claude", script), timeout_seconds=0.05))
+    track = Tree.track_if_listable
+
+    def slow_track(self: Tree) -> None:
+        track(self)
+        time.sleep(0.5)
+
+    monkeypatch.setattr(Tree, "track_if_listable", slow_track)
+    outcome = ReviewerTrial(SPEC, built.adapter).submit(
+        CASE, primary_harness="codex", spare_capacity=True,
+    ).result(timeout=5)
+    assert (outcome.status, outcome.reason) == ("timed_out", "timeout")
+    assert outcome.record is None and built.observations() == ()
+
+
+def _deny_process_listing(monkeypatch) -> None:
+    def denied(*_args):
+        raise ProcessesUnknown("ps exited 1: operation not permitted")
+
+    monkeypatch.setattr("lib.process_tree._proc_processes", denied)
+    monkeypatch.setattr("lib.process_tree._ps_processes", denied)
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("unavailable", ["listing_denied", "tags_unreadable"])
+def test_unavailable_tracking_refuses_before_any_launch(monkeypatch, tmp_path: Path, unavailable: str):
+    if unavailable == "listing_denied":
+        _deny_process_listing(monkeypatch)
+    else:
+        monkeypatch.setattr(review_worker, "_tags_readable", lambda: False)
+    script, capture = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id))
+    built = build_review_adapter(_config("claude", script))
+    assert built.refused[0] == built.bounds.reason == "launch_blocked: ValueError"
+    assert built.adapter.reviewed is False and built.adapter.isolated is False
+    outcome = ReviewerTrial(SPEC, built.adapter).submit(CASE, primary_harness="codex", spare_capacity=True).result(5)
+    assert outcome.status == "skipped"
+    assert _launches(script) == [] and not capture.exists()
+
+
+_ESCAPEE = (
+    "import os, sys, time\n"
+    "with open(sys.argv[1] + '.tmp', 'w') as fh:\n"
+    "    fh.write(str(os.getpid()))\n"
+    "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+    "while True:\n"
+    "    time.sleep(1)\n"
+)
+
+
+@launches
+def test_cancellation_reaps_an_untagged_escapee_holding_stdout(monkeypatch, tmp_path: Path):
+    worker_marker, escapee_marker = tmp_path / "worker.pid", tmp_path / "escapee.pid"
+    helper = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', {_ESCAPEE!r}, sys.argv[1]], start_new_session=True, env={{}})\n"
+    )
+    script = _make_scripted_double(tmp_path, "claude", (
+        f"subprocess.run([sys.executable, '-c', {helper!r}, {str(escapee_marker)!r}], check=True)\n"
+        f"while not os.path.exists({str(escapee_marker)!r}):\n"
+        "    time.sleep(0.01)\n"
+        f"mark({str(worker_marker)!r}, os.getpid())\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    ))
+    built = build_review_adapter(replace(_config("claude", script), kill_grace_seconds=0.5))
+    trial = ReviewerTrial(SPEC, built.adapter)
+    try:
+        handle = trial.submit(CASE, primary_harness="codex", spare_capacity=True)
+        worker_pid, escapee_pid = _wait_for_pid(worker_marker), _wait_for_pid(escapee_marker)
+        assert _alive(worker_pid) and _alive(escapee_pid)
+
+        handle.cancel()
+        outcome = handle.result(timeout=5)
+        trial.close()
+
+        assert (outcome.status, outcome.reason) == ("interrupted", "cancelled")
+        assert not _alive(worker_pid) and not _alive(escapee_pid)
+    finally:
+        _kill_leftovers(worker_marker, escapee_marker)
+
+
+@launches
+def test_cancellation_reaps_a_detached_orphan_holding_no_pipe(tmp_path: Path):
+    worker_marker, orphan_marker = tmp_path / "worker.pid", tmp_path / "orphan.pid"
+    helper = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', {_ESCAPEE!r}, sys.argv[1]], start_new_session=True, env={{}},\n"
+        "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    )
+    script = _make_scripted_double(tmp_path, "claude", (
+        f"subprocess.run([sys.executable, '-c', {helper!r}, {str(orphan_marker)!r}], check=True)\n"
+        f"while not os.path.exists({str(orphan_marker)!r}):\n"
+        "    time.sleep(0.01)\n"
+        "time.sleep(0.4)\n"
+        f"mark({str(worker_marker)!r}, os.getpid())\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    ))
+    built = build_review_adapter(replace(_config("claude", script), kill_grace_seconds=0.5))
+    trial = ReviewerTrial(SPEC, built.adapter)
+    try:
+        handle = trial.submit(CASE, primary_harness="codex", spare_capacity=True)
+        worker_pid, orphan_pid = _wait_for_pid(worker_marker), _wait_for_pid(orphan_marker)
+        assert _alive(worker_pid) and _alive(orphan_pid)
+
+        handle.cancel()
+        outcome = handle.result(timeout=5)
+        trial.close()
+
+        assert (outcome.status, outcome.reason) == ("interrupted", "cancelled")
+        assert not _alive(worker_pid) and not _alive(orphan_pid)
+    finally:
+        _kill_leftovers(worker_marker, orphan_marker)
+
+
+@launches
+def test_cancel_during_prelaunch_scan_starts_no_worker(monkeypatch, tmp_path: Path):
+    script, capture = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id))
+    built = build_review_adapter(_config("claude", script))
+    assert _launches(script) == [["--help"]]
+    scanning, release, finished = Event(), Event(), Event()
+    scan, run = review_worker.processes, review_worker._run_worker
+
+    def paused_scan(tag):
+        if tag is None and not release.is_set():
+            scanning.set()
+            release.wait(5)
+        return scan(tag)
+
+    def tracked_run(*args, **kwargs):
+        try:
+            return run(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(review_worker, "processes", paused_scan)
+    monkeypatch.setattr(review_worker, "_run_worker", tracked_run)
+    trial = ReviewerTrial(SPEC, built.adapter, bounds=ShadowBounds(max_inflight=1, timeout_seconds=0.5))
+    handle = trial.submit(CASE, primary_harness="codex", spare_capacity=True)
+    assert scanning.wait(5)
+    handle.cancel()
+    outcome = handle.result(timeout=5)
+    trial.close()
+    release.set()
+    assert finished.wait(5)
+
+    assert (outcome.status, outcome.reason) == ("interrupted", "cancelled")
+    assert _launches(script) == [["--help"]] and not capture.exists()
+
+
+@launches
+def test_unavailable_subreaper_refuses_before_any_launch(monkeypatch, tmp_path: Path):
+    assert "prctl(36, 1, 0, 0, 0) != 0" in review_worker._REAPER
+    monkeypatch.setattr(review_worker, "_REAPER", review_worker._REAPER.replace("prctl(36, 1, 0, 0, 0) != 0", "True"))
+    script, capture = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id))
+    built = build_review_adapter(_config("claude", script))
+    assert built.refused[0] == built.bounds.reason == "launch_blocked: ValueError"
+    assert built.adapter.reviewed is False and built.adapter.isolated is False
+    assert _launches(script) == [] and not capture.exists()
+
+
+def _event_lines(harness: str, edit) -> list[str]:
+    events = [json.loads(line) for line in _stream_lines(harness, MODELS[harness].model_id)]
+    edit(events)
+    return [json.dumps(event) for event in events]
+
+
+def _set(index: int, **fields):
+    return lambda events: events[index].update(fields)
+
+
+def _print_lines(lines: list[str], exit_code: int = 0) -> str:
+    return f"for line in {lines!r}:\n    print(line, flush=True)\nsys.exit({exit_code})\n"
+
+
+_BAD_DISPOSITION = {"verdict": "maybe", "summary": "x", "findings": []}
+_EXTRA_KEY = {**DISPOSITION, "score": 3}
+
+
+@launches
+@pytest.mark.parametrize(("harness", "code"), [
+    ("claude", _print_lines(["not-json"])),
+    ("claude", _print_lines(_stream_lines("claude", MODELS["claude"].model_id)[:1])),
+    ("claude", _print_lines(_stream_lines("claude", MODELS["claude"].model_id, disposition=_BAD_DISPOSITION))),
+    ("claude", _print_lines(_stream_lines("claude", MODELS["claude"].model_id, disposition=_EXTRA_KEY))),
+    ("claude", _print_lines(_event_lines("claude", _set(-1, is_error=True)))),
+    ("claude", _print_lines(_event_lines("claude", _set(-1, subtype="error_max_budget_usd")))),
+    ("codex", _print_lines(_stream_lines("codex", MODELS["codex"].model_id)[:3])),
+    ("codex", _print_lines(_event_lines("codex", _set(-1, type="turn.failed")))),
+    ("codex", _print_lines(_stream_lines("codex", MODELS["codex"].model_id), exit_code=3)),
+    ("codex", "chunk = 'x' * 65536\nwhile True:\n    sys.stdout.write(chunk)\n    sys.stdout.flush()\n"),
+], ids=[
+    "non_json", "claude_truncated", "invalid_verdict", "extra_schema_key", "claude_is_error",
+    "claude_error_subtype", "codex_truncated", "codex_turn_failed", "nonzero_exit", "stdout_overflow",
+])
+def test_malformed_response_not_recorded(tmp_path: Path, harness: str, code: str):
+    script = _make_scripted_double(tmp_path, harness, code)
+    built = build_review_adapter(replace(_config(harness, script), kill_grace_seconds=0.05))
+    outcome = ReviewerTrial(SPEC, built.adapter).submit(
+        CASE, primary_harness=PRIMARY[harness], spare_capacity=True,
+    ).result(timeout=5)
+    assert (outcome.status, outcome.reason) == ("error", "candidate_error")
+    assert outcome.record is None and built.observations() == ()
+
+
+def _drop_usage(events: list[dict]) -> None:
+    events[-1].pop("usage")
+
+
+@launches
+@pytest.mark.parametrize(("harness", "edit", "usage", "coverage"), [
+    ("claude", _drop_usage, None, "missing"),
+    ("codex", _drop_usage, None, "missing"),
+    ("claude", _set(-1, usage={"output_tokens": 300}), {"tokens_in": None, "tokens_cached": None, "tokens_out": 300}, "partial"),
+    ("codex", _set(-1, usage={"output_tokens": 122}), {"tokens_in": None, "tokens_cached": None, "tokens_out": 122}, "partial"),
+])
+def test_missing_usage_is_reported_not_zeroed(tmp_path: Path, harness: str, edit, usage, coverage: str):
+    script = _make_scripted_double(tmp_path, harness, _print_lines(_event_lines(harness, edit)))
+    built = build_review_adapter(_config(harness, script))
+    outcome = ReviewerTrial(SPEC, built.adapter).submit(
+        CASE, primary_harness=PRIMARY[harness], spare_capacity=True,
+    ).result(timeout=5)
+    assert outcome.status == "recorded"
+    assert (outcome.record["usage"], outcome.record["usage_coverage"]) == (usage, coverage)
+    obs, = built.observations()
+    assert obs.usage_coverage == coverage
+    assert (None if obs.usage is None else obs.usage.__dict__) == usage
