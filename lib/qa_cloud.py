@@ -1818,6 +1818,17 @@ class QaWorker:
             request=request,
         )
 
+    def _brief_with_post_boot(
+        self, facts: LaneFacts, runner: str, plan: RunPlan, row: LaneRow, exploration: qa_exploration.Config | None,
+    ) -> str:
+        try:
+            scope = self._post_boot(plan, row, runner, exploration, facts.scenarios)
+            if scope is not None:
+                return render_qa_brief(replace(facts, post_boot=scope), runner)
+        except Exception as exc:
+            self.log(f"qa post-boot {row.run_id} lane {row.lane_no}: dropped: {type(exc).__name__}")
+        return render_qa_brief(facts, runner)
+
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
         exploration = qa_exploration.config(plan.detail.exploration)
         scenarios, manifest, offer = self._lane_inputs(plan, row, runner, exploration)
@@ -1842,10 +1853,9 @@ class QaWorker:
             design_refs=plan.detail.design_refs,
             environment_manifest=manifest.lane_view() if manifest is not None else None,
             knowledge=plan.detail.knowledge,
-            post_boot=self._post_boot(plan, row, runner, exploration, scenarios),
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
-        brief = render_qa_brief(facts, runner)
+        brief = self._brief_with_post_boot(facts, runner, plan, row, exploration)
         if isinstance(offer, qa_exploration.Offer):
             brief = qa_exploration.with_exploration(
                 brief, qa_exploration.brief_section(offer, plan.qa.timeout_minutes)
