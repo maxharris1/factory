@@ -37,7 +37,7 @@ def _phone(tmp_path: Path, width: int = 390, height: int = 844):
     return _lane_page(tmp_path, width, height, DETAIL, [], hash=RUN, ticket=HELD)
 
 
-def test_at_390_the_sign_off_stacks_and_the_proof_opens_under_its_scenario(tmp_path: Path) -> None:
+def test_at_390_the_sign_off_is_two_up_and_the_proof_opens_under_its_scenario(tmp_path: Path) -> None:
     with _phone(tmp_path) as chrome:
         _ready(chrome, LOADED)
         first = chrome.run(PHONE)
@@ -49,10 +49,9 @@ def test_at_390_the_sign_off_stacks_and_the_proof_opens_under_its_scenario(tmp_p
         moved = chrome.run("document.querySelector('tr.qa-sel').getBoundingClientRect().top") - tapped
     assert first["page"] <= 390, first
     assert [b[0] for b in first["buttons"]] == BUTTONS, first
-    for (_, above), (_, below) in zip(first["buttons"], first["buttons"][1:]):
-        assert below["top"] >= above["bottom"], first
-    assert all(abs(b["left"] - first["acts"]["left"]) < 1 and abs(b["width"] - first["acts"]["width"]) < 1
-               for _, b in first["buttons"]), first
+    (_, merge), (_, ask), (_, rerun) = first["buttons"]
+    assert merge["top"] == ask["top"] and merge["right"] < ask["left"] and rerun["top"] >= merge["bottom"], first
+    assert abs(rerun["left"] - first["acts"]["left"]) < 1 and abs(rerun["width"] - first["acts"]["width"]) < 1, first
     assert first["proofs"] == 1 and first["after"] == "qa-2" and first["heading"].startswith("qa-2"), first
     assert first["labels"] == ["should", "saw, in its own words"], first
     assert 0 <= first["proofTop"] - first["rowBottom"] < 1, first

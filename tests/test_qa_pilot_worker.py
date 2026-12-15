@@ -1018,6 +1018,158 @@ def test_post_boot_only_for_opted_in_first_head_cloud_lanes(
         assert "Exploratory observations" not in fx.posted[0][1]
 
 
+_ADVISORY = "Exploratory observations, lane 1 (advisory, not PASS/FAIL evidence):"
+
+
+def _finish_mandatory_result(
+    fx: _RuntimeHarness, detail: dict, row: LaneRow, folder: Path, expected: str,
+) -> tuple[dict, str]:
+    assert not fx.posted
+    fx.upload(row, folder)
+    fx.worker.tick()
+    if expected == "FAIL":
+        assert not fx.posted
+        fx.worker.tick()
+        _, base = fx.rows()
+        assert base.kind == "base-check"
+        base_folder = fx.root / "worker-2"
+        fx.write_result(base, base_folder)
+        fx.upload(base, base_folder)
+        fx.worker.tick()
+
+    [(_, body)] = fx.posted
+    fields = parse_comment(body).as_dict()
+    assert fields["result"] == decide(fx.rows(), Detail.of(detail)).result == expected
+    return fields, body
+
+
+def _no_pilot_baseline(
+    tmp_path: Path, server: str, page: _RowsPage, *, runner: str = "claude-cloud",
+    fixtures_load: str | None = "make seed", outcome: str = "verified",
+) -> tuple[str, dict]:
+    root = tmp_path / "baseline"
+    root.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        fx = _RuntimeHarness(
+            root, patch, server, page, runners=(runner,), fixtures_load=fixtures_load, exploration_enabled=False,
+        )
+        detail = fx.enqueue(runner=runner, exploration=None)
+        fx.worker.tick()
+        [lane] = fx.runners[runner].launched
+        [row] = fx.rows()
+        folder = root / "worker-1"
+        fx.write_result(row, folder, outcome=outcome)
+        expected = "FAIL" if outcome == "failed" else "PASS"
+        fields, body = _finish_mandatory_result(fx, detail, row, folder, expected)
+        assert POST_BOOT_HEADING not in lane.brief
+        assert "Exploratory observations" not in body
+        return lane.brief, fields
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("no-pilot", None),
+    ("no-capability-local-docker", None),
+    ("no-capability-no-fixtures-load", None),
+    ("measurement-failed", "declined: fixture reset is not measured"),
+    ("lane-command-error", "declined: error: RuntimeError"),
+    ("interrupted-no-receipt", "no post-boot receipt"),
+    ("interrupted-tmp-only", "no post-boot receipt"),
+    ("interrupted-truncated-exploration", "malformed exploration record"),
+    ("post-boot-build-error", "no post-boot receipt"),
+    ("post-boot-invalid-scope", "no post-boot receipt"),
+])
+def test_mandatory_result_survives_absent_or_failed_optional_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, case: str, reason: str | None,
+) -> None:
+    runner = "local-docker" if case == "no-capability-local-docker" else "claude-cloud"
+    fixtures_load = None if case == "no-capability-no-fixtures-load" else "make seed"
+    baseline, header = _no_pilot_baseline(tmp_path, server, page, runner=runner, fixtures_load=fixtures_load)
+    fx = _RuntimeHarness(
+        tmp_path, monkeypatch, server, page, runners=(runner,), fixtures_load=fixtures_load,
+        exploration_enabled=case != "no-pilot",
+    )
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("optional step failed")
+
+    if case == "post-boot-build-error":
+        monkeypatch.setattr(fx.worker, "_post_boot", broken)
+    elif case == "post-boot-invalid-scope":
+        monkeypatch.setattr(fx.worker, "_post_boot", lambda *args: replace(SCOPE, timeout_minutes=0))
+    elif case == "lane-command-error":
+        monkeypatch.setattr(qa_command, "_investigate_lane", broken)
+
+    detail = fx.enqueue(runner=runner)
+    fx.worker.tick()
+    [lane] = fx.runners[runner].launched
+    [row] = fx.rows()
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder)
+    if reason is None or case.startswith("post-boot-"):
+        assert lane.brief == baseline
+    else:
+        assert POST_BOOT_HEADING in lane.brief
+
+    if case in ("measurement-failed", "lane-command-error"):
+        _run_delivered_command(lane.brief, folder)
+    elif case == "interrupted-tmp-only":
+        (folder / "exploration").mkdir()
+        (folder / "exploration/.measurement.json.0123456789abcdef.tmp").write_bytes(b'{"offer":')
+    elif case == "interrupted-truncated-exploration":
+        fx.seed_lane(row.lane_id)
+        _run_delivered_command(lane.brief, folder)
+        assert json.loads((folder / "exploration/measurement.json").read_bytes())["offer"] == "offered"
+        (folder / qa_exploration.RECORD).write_bytes(b'{"observations":')
+
+    fields, body = _finish_mandatory_result(fx, detail, row, folder, "PASS")
+    assert fields == header
+    blocks = [part for part in body.split("\n\n") if "Exploratory observations" in part]
+    assert blocks == ([] if reason is None else [f"{_ADVISORY} {reason}"])
+    assert "`selection-rapid-switch`" not in body
+
+
+@pytest.mark.parametrize("offered", [False, True], ids=["absent", "offered"])
+def test_optional_proof_cannot_change_a_failed_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, offered: bool,
+) -> None:
+    _, header = _no_pilot_baseline(tmp_path, server, page, outcome="failed")
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page)
+    detail = fx.enqueue()
+    fx.worker.tick()
+    [lane] = fx.runners["claude-cloud"].launched
+    [row] = fx.rows()
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder, outcome="failed")
+    if offered:
+        fx.seed_lane(row.lane_id)
+        _run_delivered_command(lane.brief, folder)
+
+    fields, body = _finish_mandatory_result(fx, detail, row, folder, "FAIL")
+    assert fields == header
+    [block] = [part for part in body.split("\n\n") if "Exploratory observations" in part]
+    assert block.startswith(_ADVISORY)
+    assert not re.search(r"\b(PASS|verified)\b", block.removeprefix(_ADVISORY))
+    if offered:
+        assert "`selection-rapid-switch`" in block and "reset confirmed" in block
+    else:
+        assert block == f"{_ADVISORY} no post-boot receipt"
+
+
+def test_optional_step_timeout_leaves_handover_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
+) -> None:
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page, timeout_minutes=8)
+    fx.enqueue()
+    fx.worker.tick()
+    [lane] = fx.runners["claude-cloud"].launched
+    assert lane.brief.count("## Hand-over\n") == 1
+    assert lane.brief.index(POST_BOOT_HEADING) < lane.brief.index("## Hand-over\n")
+    command = _command(sections(lane.brief)[SECTION])
+    assert command[0] == "timeout" and command[1].endswith("m")
+    minutes = int(command[1][:-1])
+    assert 0 < minutes <= fx.factory.qa.timeout_minutes - qa_exploration.HANDOVER_MARGIN_MINUTES
+
+
 @pytest.mark.parametrize("seeded", [True, False], ids=["seeded", "unseeded"])
 def test_late_proof_preserves_handover_when_below_reserve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, seeded: bool,
