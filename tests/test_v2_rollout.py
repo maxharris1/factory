@@ -187,22 +187,8 @@ def test_dense_pushes_do_not_hide_fresh_receipt_or_repeat_fallback(monkeypatch, 
     receipt = NOW.replace(minute=7)
     history = [audit_run(0, "schedule", receipt)]
 
-    def read(path):
-        page = int(path.partition("&page=")[2] or "1")
-        assert page <= 5
-        return {"workflow_runs": history[(page - 1) * 100 : page * 100]}
-
-    monkeypatch.setattr(v2_rollout, "_read", read)
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
-    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
-    scans = []
-    for run_id in range(1, 6 * 3600 // seconds + 1):
-        at = receipt + timedelta(seconds=run_id * seconds)
-        history.insert(0, audit_run(run_id, "push", at))
-        monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
-        assert v2_rollout.decide(at) == 0
-        if capsys.readouterr().out == "scan=true\n":
-            scans.append(at)
+    stamps = [receipt + timedelta(seconds=i * seconds) for i in range(1, 6 * 3600 // seconds + 1)]
+    scans = _replay_decide(monkeypatch, capsys, history, stamps)
 
     assert scans[0] == receipt + timedelta(minutes=90, seconds=seconds)
     assert scans[-1] >= receipt + timedelta(hours=5)
@@ -1075,3 +1061,248 @@ def test_decide_exposes_receipt_uncertainty_on_stderr_only(monkeypatch, capsys, 
         captured = capsys.readouterr()
         assert captured.out == "scan=true\n"
         assert captured.err == ""
+
+
+def _at(hour, minute):
+    return NOW.replace(hour=hour, minute=minute)
+
+
+def _read_cap_stamps(first, burst, shift=None, burst_at=(8, 3)):
+    def every(start, count, seconds=30):
+        return [start + timedelta(seconds=seconds * i) for i in range(count)]
+
+    stamps = [_at(*first), _at(2, 20)]
+    for hour in range(2, 7):
+        stamps += every(_at(hour, 46), 90)
+    stamps += [_at(7, 46), *every(_at(*burst_at), burst), _at(8, 47), _at(8, 48)]
+    if shift is not None:
+        stamps[3:92] = every(_at(*shift), 89, seconds=15)
+    assert len(stamps) == 455 + burst
+    return stamps
+
+
+def _manual_tail():
+    manual = audit_run(1, "workflow_dispatch", _at(0, 45))
+    cancelled = [audit_run(2 + i, "push", _at(0, 44) - timedelta(minutes=i), "cancelled") for i in range(95)]
+    return [manual, *cancelled]
+
+
+def _replay_decide(monkeypatch, capsys, history, stamps, *, unreadable=False, completed=None, exceptions=True):
+    completed = set() if completed is None else completed
+    scans = []
+
+    def read(path):
+        if path.startswith(v2_rollout.AUDIT_RUNS_PATH):
+            page = int(path.partition("&page=")[2] or "1")
+            assert page == len(pages) + 1 and page <= 5
+            pages.append(page)
+            return {"workflow_runs": history[(page - 1) * 100 : page * 100]}
+        prior = int(path.split("/")[2])
+        assert path == f"actions/runs/{prior}/attempts/1/jobs"
+        assert 1000 <= prior < run_id and prior not in probes
+        probes.add(prior)
+        assert len(probes) <= 3
+        if unreadable:
+            raise subprocess.CalledProcessError(1, ["gh", "api"])
+        if prior in completed:
+            if not exceptions:
+                return recorded_jobs(prior, [(v2_rollout.REPORT_STEP, "completed", "success")], conclusion="success")
+            return recorded_jobs(prior, COMPLETED_WITH_EXCEPTIONS_STEPS)
+        return recorded_jobs(prior, SKIPPED_STEPS, conclusion="success")
+
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    for run_id, at in enumerate(stamps, start=1000 + len(history)):
+        pages = []
+        probes = set()
+        row = recorded_run(run_id, created_at=at.isoformat(), conclusion=None, status="in_progress")
+        history.insert(0, row)
+        monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
+        assert v2_rollout.decide(at) == 0
+        output = capsys.readouterr().out
+        assert output in ("scan=true\n", "scan=false\n")
+        if output == "scan=true\n":
+            scans.append(at)
+            completed.add(run_id)
+        row.update(status="completed", conclusion="failure" if exceptions and run_id in completed else "success")
+    return scans
+
+
+@pytest.mark.parametrize("start", [1, 3])
+def test_sparse_pushes_respect_fallback_cooldown(monkeypatch, capsys, start):
+    stamps = [_at(hour, minute) for hour in (start, start + 1) for minute in (46, 47)]
+    history = _manual_tail() if start == 3 else []
+    assert _replay_decide(monkeypatch, capsys, history, stamps) == stamps[::2]
+
+
+@pytest.mark.parametrize("setup,report", [("failure", "skipped"), ("success", "failure"), ("success", "cancelled")])
+def test_failed_report_leaves_slot_open(monkeypatch, capsys, setup, report):
+    history = [recorded_run(100, created_at=_at(1, 46).isoformat())]
+    steps = [("Set up job", "completed", setup), (v2_rollout.REPORT_STEP, "completed", report)]
+    payloads = {
+        v2_rollout.AUDIT_RUNS_PATH: {"workflow_runs": history},
+        "actions/runs/100/attempts/1/jobs": recorded_jobs(100, steps),
+    }
+    monkeypatch.setattr(v2_rollout, "_read", payloads.__getitem__)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_RUN_ID", "101")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    assert v2_rollout.decide(_at(1, 47)) == 0
+    assert capsys.readouterr().out == "scan=true\n"
+
+
+def test_completed_receipt_resets_cooldown_even_when_replay_predicted_a_skip():
+    earlier = recorded_run(10, created_at=_at(7, 46).isoformat())
+    completed = recorded_run(11, created_at=_at(8, 3).isoformat())
+    history = [completed, earlier]
+    assert v2_rollout.delivery(history, _at(8, 47)).scan
+    assert not v2_rollout.delivery(history, _at(8, 47), evidence={11: "completed"}).scan
+    assert v2_rollout.delivery(history, _at(8, 48), evidence={11: "completed"}).scan
+
+
+def _expected_scans(stamps):
+    scans = []
+    for at in stamps:
+        slot_start = (at - timedelta(minutes=47)).replace(minute=47, second=0, microsecond=0)
+        if not scans or (scans[-1] < slot_start and at - scans[-1] >= timedelta(minutes=45)):
+            scans.append(at)
+    return scans
+
+
+@pytest.mark.parametrize("first", [(1, 46), (2, 19)])
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("shift", [None, (3, 2), (3, 4), (3, 8)])
+def test_read_cap_keeps_one_eligible_scan_per_slot(monkeypatch, capsys, first, tail, shift):
+    history = _manual_tail() if tail else []
+    completed = set()
+    prefix = _read_cap_stamps(first, 0, shift)[:-2]
+    scans = _replay_decide(monkeypatch, capsys, history, prefix, completed=completed)
+    cases = [(count, 3) for count in range(44, 49)] + [(47, 4), (47, 5)]
+    for burst, minute in cases:
+        stamps = _read_cap_stamps(first, burst, shift, burst_at=(8, minute))
+        suffix = stamps[len(prefix) :]
+        later = _replay_decide(monkeypatch, capsys, history.copy(), suffix, completed=completed.copy())
+        assert scans + later == _expected_scans(stamps), (burst, minute)
+
+
+@pytest.mark.parametrize("burst", [45, 46])
+def test_earlier_0100_push_follows_evidence(monkeypatch, capsys, burst):
+    stamps = [_at(1, 0), *_read_cap_stamps((1, 46), burst)]
+    scans = _replay_decide(monkeypatch, capsys, [], stamps)
+    assert scans == _expected_scans(stamps)
+    assert scans[-2:] == [_at(8, 3), _at(8, 48)]
+
+
+@pytest.mark.parametrize("minute,decision_minute", [(3, 47), (3, 48), (4, 47), (4, 48), (5, 47), (5, 48)])
+def test_identical_reads_decide_from_independent_completion_evidence(monkeypatch, capsys, minute, decision_minute):
+    original = _read_cap_stamps((1, 46), 46 if minute == 3 else 47, burst_at=(8, minute))
+    other = [_at(1, 0), *original] if minute == 3 else [_at(2, 19), *original[1:]]
+    now = _at(8, decision_minute)
+    failed = _at(8, 47) if minute > 3 and decision_minute == 48 else None
+    pages = []
+    results = []
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_RUN_ID", "2000")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    for stamps in (original, other):
+        expected = _expected_scans([at for at in stamps if at != failed])
+        history = [
+            recorded_run(2000 - i, created_at=at.isoformat(), conclusion="failure" if at == failed else "success")
+            for i, at in enumerate(reversed(stamps[: stamps.index(now) + 1]))
+        ]
+        history[0].update(status="in_progress", conclusion=None)
+        pages.append(history[:500])
+        monkeypatch.setattr(v2_rollout, "_audit_history", lambda: (pages[-1], False))
+
+        def read(path):
+            prior = int(path.split("/")[2])
+            assert path == f"actions/runs/{prior}/attempts/1/jobs"
+            trigger = datetime.fromisoformat(history[2000 - prior]["created_at"])
+            if trigger == failed:
+                return recorded_jobs(prior, [("Set up job", "completed", "failure"), SKIPPED_STEPS[5]])
+            steps = [(v2_rollout.REPORT_STEP, "completed", "success")] if trigger in expected else SKIPPED_STEPS
+            return recorded_jobs(prior, steps, conclusion="success")
+
+        monkeypatch.setattr(v2_rollout, "_read", read)
+        assert v2_rollout.decide(now) == 0
+        results.append(capsys.readouterr().out)
+        assert results[-1] == ("scan=true\n" if now in expected else "scan=false\n")
+    assert len(pages[0]) == 500 and pages[0] == pages[1]
+    assert results[0] != results[1]
+
+
+def test_dense_single_slot_burst_past_the_read_cap_scans_once(monkeypatch, capsys):
+    stamps = [_at(7, 47) + timedelta(seconds=7 * i) for i in range(503)]
+    assert _replay_decide(monkeypatch, capsys, [], stamps) == [_at(7, 47)]
+
+
+@pytest.mark.parametrize(
+    "start,seconds,count,exceptions",
+    [
+        ((7, 0), 7, 503, True),
+        ((2, 0), 7, 503, True),
+        ((2, 0), 7, 520, True),
+        ((4, 0), 15, 700, True),
+        ((7, 30), 7, 700, True),
+        ((7, 30), 7, 900, True),
+        ((7, 0), 7, 503, False),
+        ((7, 10), 7, 520, False),
+        ((4, 0), 15, 700, False),
+        ((7, 0), 5, 1200, False),
+        ((7, 0), 3, 800, False),
+    ],
+)
+def test_dense_burst_across_slots_past_the_read_cap(monkeypatch, capsys, start, seconds, count, exceptions):
+    stamps = [_at(*start) + timedelta(seconds=seconds * i) for i in range(count)]
+    scans = _replay_decide(monkeypatch, capsys, [], stamps, exceptions=exceptions)
+    assert scans == _expected_scans(stamps)
+
+
+def test_dense_green_burst_with_hidden_slot_start_does_not_repeat(monkeypatch, capsys):
+    stamps = [_at(7, 30) + timedelta(seconds=7 * i) for i in range(900)]
+    scans = _replay_decide(monkeypatch, capsys, [], stamps, exceptions=False)
+    assert scans[:2] == [_at(7, 30), _at(8, 15) + timedelta(seconds=2)]
+    assert len(scans) == 3
+    assert scans[-1] >= _at(8, 47)
+
+
+def test_extra_0849_push_never_triggers_a_third_scan(monkeypatch, capsys):
+    stamps = _read_cap_stamps((1, 46), 45) + [_at(8, 49)]
+    assert _replay_decide(monkeypatch, capsys, [], stamps) == _expected_scans(stamps)
+
+
+@pytest.mark.parametrize("burst", [44, 45, 46])
+def test_unreadable_evidence_bounds_repeats_at_0849(monkeypatch, capsys, burst):
+    stamps = _read_cap_stamps((1, 46), burst) + [_at(8, 49)]
+    scans = _replay_decide(monkeypatch, capsys, [], stamps, unreadable=True)
+    expected = _expected_scans(stamps)
+    assert scans == expected or (burst in (45, 46) and scans == [*expected, _at(8, 48)])
+
+
+@pytest.mark.parametrize("seconds", [2699, 2700])
+def test_fallback_cooldown_uses_trigger_even_if_job_started_late(monkeypatch, capsys, seconds):
+    trigger = _at(8, 3)
+    previous = recorded_run(20, created_at=trigger.isoformat(), run_started_at=_at(8, 10).isoformat(), attempt=2)
+    current = recorded_run(21, created_at=(trigger + timedelta(seconds=seconds)).isoformat())
+    paths = []
+
+    def read(path):
+        paths.append(path)
+        if path == v2_rollout.AUDIT_RUNS_PATH:
+            return {"workflow_runs": [current, previous, dict(previous, run_attempt=1)]}
+        assert path == "actions/runs/20/attempts/2/jobs"
+        return recorded_jobs(20, COMPLETED_WITH_EXCEPTIONS_STEPS, attempt=2)
+
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_RUN_ID", "21")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    assert v2_rollout.decide(_at(9, 0)) == 0
+    if seconds == 2699:
+        assert capsys.readouterr().out == "scan=false\n"
+        assert len(paths) == 2
+    else:
+        assert capsys.readouterr().out == "scan=true\n"
+        assert paths == [v2_rollout.AUDIT_RUNS_PATH]
