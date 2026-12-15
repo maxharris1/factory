@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 import sqlite3
+import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -164,7 +166,7 @@ class RecoveryCase:
     head: str
     current: QaFailure | None = None
     history: tuple[QaFailure, ...] = ()
-    proof: bool = True
+    proof: bool = False
     attempts_left: int = 1
     required: frozenset[str] = DEFAULT_REQUIRED_CHECKS
     doctor_ok: bool | None = None
@@ -589,8 +591,9 @@ def _assess_delay_concentration(
     total_attempts: int,
     observed_attempts: int,
     intervals: Mapping[str, DurationDistribution],
+    interval_cost_counts: Mapping[str, int],
     unknown_attempt_seconds: float,
-    stage_counts: Mapping[str, int],
+    stage_lost_counts: Mapping[str, int],
     stage_lost_seconds: Mapping[str, float],
     lost_attempt_seconds: float,
     min_samples: int,
@@ -625,11 +628,15 @@ def _assess_delay_concentration(
     measured_names = [name for name, _, _ in MEASURED_INTERVALS]
     measured_total = sum(intervals[name].total_seconds for name in measured_names)
     accounted_total = measured_total + unknown_attempt_seconds
-    best_interval = max(measured_names, key=lambda n: (intervals[n].total_seconds, intervals[n].sample_size))
+    best_interval = max(
+        measured_names,
+        key=lambda n: (intervals[n].total_seconds, interval_cost_counts.get(n, 0)),
+    )
     best_dist = intervals[best_interval]
+    best_interval_count = interval_cost_counts.get(best_interval, 0)
     if (
         accounted_total > 0
-        and best_dist.sample_size >= min_samples
+        and best_interval_count >= min_samples
         and best_dist.total_seconds / accounted_total >= concentration_threshold
     ):
         share = best_dist.total_seconds / accounted_total
@@ -638,24 +645,26 @@ def _assess_delay_concentration(
             kind="measured-interval",
             stage=best_interval,
             measured_cost_seconds=best_dist.total_seconds,
-            sample_size=best_dist.sample_size,
+            sample_size=best_interval_count,
             total_attempts=total_attempts,
             share=share,
             reason=(
                 f"measured delays concentrate in {best_interval} ({best_dist.total_seconds:g}s "
-                f"across n={best_dist.sample_size}, {share:.1%} of observed+unknown time); "
+                f"across n={best_interval_count}, {share:.1%} of observed+unknown time); "
                 "timing identifies cost, not root cause"
             ),
         )
 
+    best_stall_count = 0
     if lost_attempt_seconds > 0:
         stall_candidates = [
-            (stage, stage_lost_seconds.get(stage, 0.0), stage_counts.get(stage, 0))
+            (stage, stage_lost_seconds.get(stage, 0.0), stage_lost_counts.get(stage, 0))
             for stage in sorted(STALL_STAGES)
             if stage_lost_seconds.get(stage, 0.0) > 0
         ]
         if stall_candidates:
             best_stage, best_lost, best_count = max(stall_candidates, key=lambda item: (item[1], item[2]))
+            best_stall_count = best_count
             if best_count >= min_samples and best_lost / lost_attempt_seconds >= concentration_threshold:
                 share = best_lost / lost_attempt_seconds
                 return DelayFinding(
@@ -680,7 +689,7 @@ def _assess_delay_concentration(
             kind=None,
             stage=None,
             measured_cost_seconds=None,
-            sample_size=observed_attempts,
+            sample_size=max(best_interval_count, best_stall_count),
             total_attempts=total_attempts,
             share=None,
             reason=(
@@ -688,17 +697,17 @@ def _assess_delay_concentration(
                 f"{accounted_total:g}s, {unknown_share:.1%} charged to unknown)"
             ),
         )
-    if best_dist.sample_size < min_samples:
+    if best_interval_count < min_samples:
         return DelayFinding(
             status="withheld",
             kind=None,
             stage=None,
             measured_cost_seconds=None,
-            sample_size=best_dist.sample_size,
+            sample_size=best_interval_count,
             total_attempts=total_attempts,
             share=None,
             reason=(
-                f"withheld: sparse stage samples (largest measured interval n={best_dist.sample_size} "
+                f"withheld: sparse stage samples (largest measured interval n={best_interval_count} "
                 f"< {min_samples} minimum)"
             ),
         )
@@ -846,8 +855,8 @@ def _evaluate_recovery_case(case: RecoveryCase) -> RecoveryReplay:
         current,
         case.history,
         head=case.head,
-        proof=case.proof,
-        attempts_left=case.attempts_left,
+        proof=case.proof is True,
+        attempts_left=case.attempts_left if type(case.attempts_left) is int else 0,
         required=case.required,
     )
 
@@ -932,8 +941,9 @@ def build_diagnosis(
 
     runners_out: dict[str, RunnerDiagnosis] = {}
     overall_interval_values: dict[str, list[float]] = {name: [] for name in ALL_INTERVALS}
+    overall_interval_cost_counts: Counter[str] = Counter()
     overall_interval_unknowns: dict[str, Counter[str]] = {name: Counter() for name in ALL_INTERVALS}
-    overall_stage_counts: Counter[str] = Counter()
+    overall_stage_lost_counts: Counter[str] = Counter()
     overall_stage_lost: Counter[str] = Counter()
     overall_unknown_seconds = 0.0
     overall_observed = 0
@@ -946,6 +956,7 @@ def build_diagnosis(
         outcomes: Counter[str] = Counter()
         outcome_seconds: Counter[str] = Counter()
         stage_counts: Counter[str] = Counter()
+        stage_lost_counts: Counter[str] = Counter()
         stage_lost: Counter[str] = Counter()
         milestone_cov: Counter[str] = Counter()
         attempt_durations: list[float] = []
@@ -953,6 +964,7 @@ def build_diagnosis(
         first_evidence_vals: list[float] = []
         first_evidence_unknowns: Counter[str] = Counter()
         interval_vals: dict[str, list[float]] = {name: [] for name in ALL_INTERVALS}
+        interval_cost_counts: Counter[str] = Counter()
         interval_unknowns: dict[str, Counter[str]] = {name: Counter() for name in ALL_INTERVALS}
         within_measured: Counter[str] = Counter()
         unknown_attempt_secs = 0.0
@@ -995,15 +1007,20 @@ def build_diagnosis(
                     if isinstance(value, float):
                         interval_vals[name].append(value)
                         overall_interval_values[name].append(value)
+                        if value > 0:
+                            interval_cost_counts[name] += 1
+                            overall_interval_cost_counts[name] += 1
                     else:
                         interval_unknowns[name][value] += 1
                         overall_interval_unknowns[name][value] += 1
 
             stage_counts[stage] += 1
-            overall_stage_counts[stage] += 1
             if duration is not None and attempt.outcome in _LOST_OUTCOMES:
                 stage_lost[stage] += duration
                 overall_stage_lost[stage] += duration
+                if duration > 0:
+                    stage_lost_counts[stage] += 1
+                    overall_stage_lost_counts[stage] += 1
 
             fe_val, fe_unknown = _first_evidence_seconds(attempt, progress)
             if fe_val is not None:
@@ -1027,8 +1044,9 @@ def build_diagnosis(
             total_attempts=total_attempts,
             observed_attempts=observed_count,
             intervals=interval_dists,
+            interval_cost_counts=interval_cost_counts,
             unknown_attempt_seconds=unknown_attempt_secs,
-            stage_counts=stage_counts,
+            stage_lost_counts=stage_lost_counts,
             stage_lost_seconds=stage_lost,
             lost_attempt_seconds=lost_secs,
             min_samples=min_concentration_samples,
@@ -1071,8 +1089,9 @@ def build_diagnosis(
         total_attempts=reconciliation.attempts,
         observed_attempts=overall_observed,
         intervals=overall_intervals,
+        interval_cost_counts=overall_interval_cost_counts,
         unknown_attempt_seconds=overall_unknown_seconds,
-        stage_counts=overall_stage_counts,
+        stage_lost_counts=overall_stage_lost_counts,
         stage_lost_seconds=overall_stage_lost,
         lost_attempt_seconds=reconciliation.lost_attempt_seconds,
         min_samples=min_concentration_samples,
@@ -1119,18 +1138,21 @@ def load_observations(path: Path) -> list[dict]:
     return _read_json_records(path)
 
 
-def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> list[dict]:
-    until_epoch = _epoch(until)
-    resolved = db_path.resolve()
-    has_wal = Path(f"{resolved}-wal").exists()
-    uri = f"{resolved.as_uri()}?mode=ro" if has_wal else f"{resolved.as_uri()}?mode=ro&immutable=1"
+def _query_qa_lanes(
+    uri: str,
+    *,
+    repo: str,
+    recover_journal: bool = False,
+) -> tuple[bool, list[sqlite3.Row]]:
     conn = sqlite3.connect(uri, uri=True)
     try:
+        if recover_journal:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
         conn.execute("PRAGMA query_only = ON")
         conn.row_factory = sqlite3.Row
         lane_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(qa_lanes)")}
         if not lane_cols:
-            return []
+            return False, []
         has_activity = "activity_polls" in lane_cols
         activity_expr = "l.activity_polls" if has_activity else "NULL AS activity_polls"
         rows = conn.execute(
@@ -1141,7 +1163,7 @@ def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> l
                 r.ticket_id AS pr,
                 l.kind,
                 l.slice,
-                l.commit_sha AS head,
+                r.head AS head,
                 l.runner,
                 l.started_at,
                 l.finished_at,
@@ -1155,8 +1177,33 @@ def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> l
             """,
             (repo,),
         ).fetchall()
+        return has_activity, rows
     finally:
         conn.close()
+
+
+def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> list[dict]:
+    until_epoch = _epoch(until)
+    resolved = db_path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"database snapshot not found: {db_path}")
+    wal_path = Path(f"{resolved}-wal")
+    shm_path = Path(f"{resolved}-shm")
+    journal_path = Path(f"{resolved}-journal")
+    if wal_path.exists() or shm_path.exists() or journal_path.exists():
+        with tempfile.TemporaryDirectory(prefix="qa-lane-health-db-") as tmp:
+            copy_path = Path(tmp) / resolved.name
+            shutil.copyfile(resolved, copy_path)
+            if wal_path.exists():
+                shutil.copyfile(wal_path, Path(f"{copy_path}-wal"))
+            if journal_path.exists():
+                shutil.copyfile(journal_path, Path(f"{copy_path}-journal"))
+            uri = copy_path.as_uri() if journal_path.exists() else f"{copy_path.as_uri()}?mode=ro"
+            has_activity, rows = _query_qa_lanes(uri, repo=repo, recover_journal=journal_path.exists())
+    else:
+        has_activity, rows = _query_qa_lanes(f"{resolved.as_uri()}?mode=ro&immutable=1", repo=repo)
+    if not rows:
+        return []
 
     observations: list[dict] = []
     for row in rows:
@@ -1206,12 +1253,21 @@ def load_progress(path: Path) -> list[dict]:
     return _read_json_records(path)
 
 
+def _parse_check(raw: object) -> Check | None:
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("ok"), bool):
+        return None
+    detail = raw.get("detail")
+    if not isinstance(detail, str):
+        return None
+    return Check(raw["ok"], detail)
+
+
 def _parse_checks(raw: Mapping[str, object] | None) -> LaneChecks | None:
     if raw is None:
         return None
-    boot = Check(bool(raw["boot"]["ok"]), str(raw["boot"]["detail"])) if raw.get("boot") else None
-    fixture = Check(bool(raw["fixture"]["ok"]), str(raw["fixture"]["detail"])) if raw.get("fixture") else None
-    artifact = Check(bool(raw["artifact"]["ok"]), str(raw["artifact"]["detail"])) if raw.get("artifact") else None
+    boot = _parse_check(raw.get("boot"))
+    fixture = _parse_check(raw.get("fixture"))
+    artifact = _parse_check(raw.get("artifact"))
     app_raw = raw.get("app")
     app = (
         ScenarioResult(
@@ -1240,6 +1296,10 @@ def load_recovery_cases(path: Path) -> tuple[RecoveryCase, ...]:
     for raw in _read_json_records(path):
         required_raw = raw.get("required")
         required = frozenset(required_raw) if required_raw is not None else DEFAULT_REQUIRED_CHECKS
+        attempts_left_raw = raw.get("attempts_left", 1)
+        attempts_left = attempts_left_raw if type(attempts_left_raw) is int else 0
+        doctor_ok_raw = raw.get("doctor_ok")
+        doctor_ok = doctor_ok_raw if isinstance(doctor_ok_raw, bool) else None
         cases.append(
             RecoveryCase(
                 case_id=str(raw["case_id"]),
@@ -1247,10 +1307,10 @@ def load_recovery_cases(path: Path) -> tuple[RecoveryCase, ...]:
                 head=str(raw["head"]),
                 current=_parse_failure(raw["current"]) if raw.get("current") else None,
                 history=tuple(_parse_failure(item) for item in raw.get("history", ())),
-                proof=bool(raw.get("proof", True)),
-                attempts_left=int(raw.get("attempts_left", 1)),
+                proof=raw.get("proof") is True,
+                attempts_left=attempts_left,
                 required=required,
-                doctor_ok=raw.get("doctor_ok"),
+                doctor_ok=doctor_ok,
                 doctor_detail=raw.get("doctor_detail"),
                 stage=raw.get("stage"),
                 outcome=raw.get("outcome"),

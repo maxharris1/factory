@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import random
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -628,7 +629,9 @@ def test_diagnosis_and_cli_cannot_retry_deliver_or_mutate():
         "json",
         "math",
         "pathlib",
+        "shutil",
         "sqlite3",
+        "tempfile",
         "typing",
         "lib.eval_lane_health",
         "lib.qa_attribution",
@@ -724,3 +727,530 @@ def test_cli_documents_read_only_invocation_and_rejects_non_utc_cutoff(tmp_path:
     assert bad.returncode != 0
     assert "UTC" in bad.stderr
 
+
+def test_db_groups_regression_and_base_check_lanes_by_pr_head(tmp_path: Path):
+    db_path = tmp_path / "input.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE qa_runs (
+                run_id TEXT PRIMARY KEY,
+                repo TEXT NOT NULL,
+                ticket_id TEXT NOT NULL,
+                head TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                state TEXT NOT NULL,
+                started_at REAL NOT NULL
+            );
+            CREATE TABLE qa_lanes (
+                lane_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                slice INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                lane_no INTEGER NOT NULL,
+                scenarios TEXT NOT NULL,
+                commit_sha TEXT NOT NULL,
+                base_commit TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                agent_id TEXT,
+                agent_url TEXT,
+                state TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                reason TEXT,
+                result TEXT,
+                started_at REAL NOT NULL,
+                finished_at REAL,
+                launch_called_at REAL,
+                activity_polls INTEGER
+            );
+            """
+        )
+        conn.executemany(
+            "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("run-1", "a/b", "8", "head-1", "cursor-cloud", "reported", 10.0),
+                ("run-2", "a/b", "8", "head-2", "cursor-cloud", "reported", 120.0),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO qa_lanes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "reg-1", "run-1", "job-1", 0, "regression", 1, '["s1"]', "base-sha", "base-sha",
+                    "cursor-cloud", "agent-1", None, "reported", 1, None, "PASS",
+                    10.0, 110.0, 0.0, 1,
+                ),
+                (
+                    "reg-2", "run-2", "job-2", 0, "regression", 1, '["s1"]', "base-sha", "base-sha",
+                    "cursor-cloud", "agent-2", None, "reported", 1, None, "PASS",
+                    120.0, 220.0, 115.0, 1,
+                ),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--project", "a/b",
+            "--since", "1970-01-01T00:00:00Z",
+            "--until", "1970-01-01T00:16:40Z",
+            "--db", str(db_path),
+            "--format", "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    payload = json.loads(res.stdout)
+    rec = payload["reconciliation"]
+    assert rec["reconciled"] is True
+    assert rec["lanes"] == 2
+    assert rec["attempts"] == 2
+    assert rec["retries"] == 0
+    assert rec["lane_seconds"] == pytest.approx(200.0)
+
+    # Same PR head retries on base-check still group as 1 lane with 1 retry,
+    # while distinct PR heads stay separate lanes.
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-3", "a/b", "8", "head-3", "cursor-cloud", "reported", 300.0),
+        )
+        conn.executemany(
+            "INSERT INTO qa_lanes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "bc-1", "run-3", "job-3", 0, "base-check", 1, '["s1"]', "base-sha", "base-sha",
+                    "cursor-cloud", "agent-3", None, "timed-out", 1, "no-result-in-time", None,
+                    300.0, 350.0, 295.0, 0,
+                ),
+                (
+                    "bc-2", "run-3", "job-3", 0, "base-check", 2, '["s1"]', "base-sha", "base-sha",
+                    "cursor-cloud", "agent-4", None, "reported", 2, None, "PASS",
+                    360.0, 410.0, 355.0, 1,
+                ),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    res2 = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--project", "a/b",
+            "--since", "1970-01-01T00:00:00Z",
+            "--until", "1970-01-01T00:16:40Z",
+            "--db", str(db_path),
+            "--format", "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res2.returncode == 0, res2.stderr
+    rec2 = json.loads(res2.stdout)["reconciliation"]
+    assert rec2["reconciled"] is True
+    assert rec2["lanes"] == 3
+    assert rec2["attempts"] == 4
+    assert rec2["retries"] == 1
+    assert rec2["lane_seconds"] == pytest.approx(310.0)
+
+
+def test_recovery_requires_explicit_boolean_proof(tmp_path: Path):
+    empty_obs = tmp_path / "empty.jsonl"
+    empty_obs.write_text("", encoding="utf-8")
+    cases_file = tmp_path / "cases.json"
+    cases_file.write_text(
+        json.dumps(
+            [
+                {
+                    "case_id": "prod-omitted",
+                    "head": "h",
+                    "current": {"id": "r1", "head": "h", "cause": "product-defect"},
+                },
+                {
+                    "case_id": "prod-string-false",
+                    "head": "h",
+                    "proof": "false",
+                    "current": {"id": "r2", "head": "h", "cause": "product-defect"},
+                },
+                {
+                    "case_id": "prod-string-true",
+                    "head": "h",
+                    "proof": "true",
+                    "current": {"id": "r3", "head": "h", "cause": "product-defect"},
+                },
+                {
+                    "case_id": "prod-bool-false",
+                    "head": "h",
+                    "proof": False,
+                    "current": {"id": "r4", "head": "h", "cause": "product-defect"},
+                },
+                {
+                    "case_id": "setup-omitted-proof",
+                    "head": "h",
+                    "doctor_ok": True,
+                    "current": {
+                        "id": "r5",
+                        "head": "h",
+                        "cause": "setup-failure",
+                        "setup": "Lane doctor: Chrome did not start",
+                    },
+                },
+                {
+                    "case_id": "setup-explicit-proof",
+                    "head": "h",
+                    "proof": True,
+                    "doctor_ok": True,
+                    "current": {
+                        "id": "r6",
+                        "head": "h",
+                        "cause": "setup-failure",
+                        "setup": "Lane doctor: Chrome did not start",
+                    },
+                },
+                {
+                    "case_id": "checks-string-ok",
+                    "head": "h",
+                    "proof": True,
+                    "head_checks": {
+                        "boot": {"ok": "false", "detail": "booted"},
+                        "fixture": {"ok": True, "detail": "ready"},
+                        "app": {"id": "checkout", "result": "failed", "observed": "500", "cause": "product"},
+                        "artifact": {"ok": True, "detail": "bundle"},
+                    },
+                    "base_checks": {
+                        "boot": {"ok": True, "detail": "booted"},
+                        "fixture": {"ok": True, "detail": "ready"},
+                        "app": {"id": "checkout", "result": "verified", "observed": "200"},
+                        "artifact": {"ok": True, "detail": "bundle"},
+                    },
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--project", "a/b",
+            "--since", "1970-01-01T00:00:00Z",
+            "--until", "1970-01-01T00:16:40Z",
+            "--observations", str(empty_obs),
+            "--recovery-cases", str(cases_file),
+            "--format", "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    replays = {entry["case_id"]: entry for entry in json.loads(res.stdout)["recovery_replays"]}
+
+    for cid in (
+        "prod-omitted",
+        "prod-string-false",
+        "prod-string-true",
+        "prod-bool-false",
+        "setup-omitted-proof",
+        "checks-string-ok",
+    ):
+        assert replays[cid]["action"] == "review", cid
+        assert replays[cid]["owner"] == "qa", cid
+        assert replays[cid]["repeats"] == 0, cid
+
+    assert replays["setup-explicit-proof"]["action"] == "repeat"
+    assert replays["setup-explicit-proof"]["repeats"] == 1
+    assert replays["setup-explicit-proof"]["doctor_status"] == "passed"
+
+    # Direct Python API must also fail closed when proof is omitted or non-boolean.
+    py_replays = {
+        entry.case_id: entry
+        for entry in replay_recovery(
+            (
+                RecoveryCase(
+                    case_id="py-default-proof",
+                    label="omitted proof",
+                    head=HEAD,
+                    current=QaFailure("r-py-1", HEAD, "product-defect"),
+                ),
+                RecoveryCase(
+                    case_id="py-string-proof",
+                    label="string proof",
+                    head=HEAD,
+                    current=QaFailure("r-py-2", HEAD, "product-defect"),
+                    proof="false",  # type: ignore[arg-type]
+                ),
+            )
+        )
+    }
+    assert py_replays["py-default-proof"].action == "review"
+    assert py_replays["py-string-proof"].action == "review"
+
+
+def test_delay_concentration_counts_only_attempts_contributing_measured_cost(tmp_path: Path):
+    obs_file = tmp_path / "rows.jsonl"
+    progress_dir = tmp_path / "qa-progress"
+    progress_dir.mkdir()
+    rows = [
+        {
+            "lane_id": "s0", "repo": "a/b", "pr": 1, "kind": "head", "slice": 0, "head": "h",
+            "runner": "cursor-cloud", "started_at": 100.0, "state": "running", "reason": None, "at": 100.0,
+        },
+        {
+            "lane_id": "s0", "repo": "a/b", "pr": 1, "kind": "head", "slice": 0, "head": "h",
+            "runner": "cursor-cloud", "started_at": 100.0, "finished_at": 700.0,
+            "state": "timed-out", "reason": "no-result-in-time", "at": 700.0,
+        },
+        {
+            "lane_id": "s1", "repo": "a/b", "pr": 1, "kind": "head", "slice": 1, "head": "h",
+            "runner": "cursor-cloud", "started_at": 100.0, "state": "running", "reason": None, "at": 700.0,
+        },
+        {
+            "lane_id": "s2", "repo": "a/b", "pr": 1, "kind": "head", "slice": 2, "head": "h",
+            "runner": "cursor-cloud", "started_at": 100.0, "state": "running", "reason": None, "at": 700.0,
+        },
+    ]
+    obs_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    for lane_id in ("s0", "s1", "s2"):
+        (progress_dir / f"{lane_id}-1.json").write_text(
+            json.dumps(
+                {
+                    "lane_id": lane_id,
+                    "run_id": "run-1",
+                    "attempt": 1,
+                    "runner": "cursor-cloud",
+                    "reached": "RUNNER_ACCEPTED",
+                    "observed": {"RUNNER_ACCEPTED": 100.0},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--project", "a/b",
+            "--since", "1970-01-01T00:00:00Z",
+            "--until", "1970-01-01T00:16:40Z",
+            "--observations", str(obs_file),
+            "--progress", str(progress_dir),
+            "--format", "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["delay_finding"]["status"] == "withheld"
+    assert payload["delay_finding"]["stage"] is None
+    assert payload["delay_finding"]["measured_cost_seconds"] is None
+    runner_diag = payload["runners"]["cursor-cloud"]
+    assert runner_diag["delay_finding"]["status"] == "withheld"
+    assert runner_diag["delay_finding"]["stage"] is None
+    assert runner_diag["stage_counts"] == {"accepted-without-activity": 3}
+    assert runner_diag["unknown_attempt_seconds"] == pytest.approx(600.0)
+
+    # Non-lost (product) attempts and zero-cost interval samples must not inflate concentration counts.
+    mixed_obs = [
+        *_attempt_obs("m0", 10, 610, "timed-out", "handover-timeout", slice=0),
+        *_attempt_obs("m1", 20, 120, "reported", slice=1),
+        *_attempt_obs("m2", 30, 130, "reported", slice=2),
+    ]
+    mixed_prog = [
+        _progress_record("m0", milestones={"RUNNER_ACCEPTED": 10, "CHECKPOINT": 20}),
+        _progress_record("m1", milestones={"RUNNER_ACCEPTED": 20, "CHECKPOINT": 30}),
+        _progress_record("m2", milestones={"RUNNER_ACCEPTED": 30, "CHECKPOINT": 40}),
+    ]
+    mixed_report = build_diagnosis(mixed_obs, mixed_prog, repo=REPO, since=SINCE, until=UNTIL)
+    assert mixed_report.delay_finding.status == "withheld"
+    assert mixed_report.runners["cursor-cloud"].delay_finding.status == "withheld"
+
+    zero_interval_obs = [
+        *_attempt_obs("z0", 0, 600, "reported", slice=0),
+        *_attempt_obs("z1", 1000, 1010, "reported", slice=1),
+        *_attempt_obs("z2", 2000, 2010, "reported", slice=2),
+    ]
+    zero_interval_prog = [
+        _progress_record(
+            "z0",
+            milestones={
+                "LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 0, "FIRST_ACTIVITY": 0,
+                "CHECKPOINT": 0, "BUNDLE": 600,
+            },
+        ),
+        _progress_record(
+            "z1",
+            milestones={
+                "LAUNCH_CALLED": 1000, "RUNNER_ACCEPTED": 1002, "FIRST_ACTIVITY": 1005,
+                "CHECKPOINT": 1010, "BUNDLE": 1010,
+            },
+        ),
+        _progress_record(
+            "z2",
+            milestones={
+                "LAUNCH_CALLED": 2000, "RUNNER_ACCEPTED": 2002, "FIRST_ACTIVITY": 2005,
+                "CHECKPOINT": 2010, "BUNDLE": 2010,
+            },
+        ),
+    ]
+    zero_report = build_diagnosis(zero_interval_obs, zero_interval_prog, repo=REPO, since=SINCE, until=UNTIL)
+    assert zero_report.delay_finding.status == "withheld"
+    assert zero_report.runners["cursor-cloud"].delay_finding.status == "withheld"
+
+
+def test_wal_snapshot_read_leaves_frozen_inputs_unchanged(tmp_path: Path):
+    live_dir = tmp_path / "live"
+    snap_dir = tmp_path / "writable-snap"
+    ro_snap_dir = tmp_path / "readonly-snap"
+    shm_snap_dir = tmp_path / "shm-snap"
+    for d in (live_dir, snap_dir, ro_snap_dir, shm_snap_dir):
+        d.mkdir()
+
+    live_db = live_dir / "input.db"
+    writer = sqlite3.connect(live_db)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.executescript(
+            """
+            CREATE TABLE qa_runs (
+                run_id TEXT PRIMARY KEY,
+                repo TEXT NOT NULL,
+                ticket_id TEXT NOT NULL,
+                head TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                state TEXT NOT NULL,
+                started_at REAL NOT NULL
+            );
+            CREATE TABLE qa_lanes (
+                lane_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                slice INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                lane_no INTEGER NOT NULL,
+                scenarios TEXT NOT NULL,
+                commit_sha TEXT NOT NULL,
+                base_commit TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                agent_id TEXT,
+                agent_url TEXT,
+                state TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                reason TEXT,
+                result TEXT,
+                started_at REAL NOT NULL,
+                finished_at REAL,
+                launch_called_at REAL,
+                activity_polls INTEGER
+            );
+            """
+        )
+        writer.execute(
+            "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-wal-1", "a/b", "8", "head-1", "cursor-cloud", "reported", 10.0),
+        )
+        writer.execute(
+            "INSERT INTO qa_lanes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "wal-lane-1", "run-wal-1", "job-1", 0, "head", 1, '["s1"]', "head-1", "base-1",
+                "cursor-cloud", "agent-1", None, "reported", 1, None, "PASS",
+                10.0, 110.0, 0.0, 1,
+            ),
+        )
+        writer.commit()
+        wal_file = Path(f"{live_db}-wal")
+        assert wal_file.exists() and wal_file.stat().st_size > 0
+        for target_dir in (snap_dir, ro_snap_dir, shm_snap_dir):
+            shutil.copyfile(live_db, target_dir / "input.db")
+            shutil.copyfile(wal_file, target_dir / "input.db-wal")
+        (shm_snap_dir / "input.db-shm").write_bytes(b"frozen-shm-sentinel")
+    finally:
+        writer.close()
+
+    def _dir_snapshot(directory: Path) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()}
+
+    # 1. Writable snapshot directory without -shm must not have input.db-shm created.
+    before_writable = _dir_snapshot(snap_dir)
+    assert sorted(before_writable) == ["input.db", "input.db-wal"]
+    res_w = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--project", "a/b",
+            "--since", "1970-01-01T00:00:00Z",
+            "--until", "1970-01-01T00:16:40Z",
+            "--db", str(snap_dir / "input.db"),
+            "--format", "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_w.returncode == 0, res_w.stderr
+    assert json.loads(res_w.stdout)["reconciliation"]["attempts"] == 1
+    assert _dir_snapshot(snap_dir) == before_writable
+    assert not (snap_dir / "input.db-shm").exists()
+
+    # 2. Writable snapshot directory with an existing -shm must leave -shm untouched.
+    before_shm = _dir_snapshot(shm_snap_dir)
+    res_shm = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--project", "a/b",
+            "--since", "1970-01-01T00:00:00Z",
+            "--until", "1970-01-01T00:16:40Z",
+            "--db", str(shm_snap_dir / "input.db"),
+            "--format", "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_shm.returncode == 0, res_shm.stderr
+    assert json.loads(res_shm.stdout)["reconciliation"]["attempts"] == 1
+    assert _dir_snapshot(shm_snap_dir) == before_shm
+
+    # 3. Read-only snapshot directory with -wal and no -shm must still succeed cleanly.
+    before_ro = _dir_snapshot(ro_snap_dir)
+    for child in ro_snap_dir.iterdir():
+        os.chmod(child, 0o444)
+    os.chmod(ro_snap_dir, 0o555)
+    try:
+        res_ro = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--project", "a/b",
+                "--since", "1970-01-01T00:00:00Z",
+                "--until", "1970-01-01T00:16:40Z",
+                "--db", str(ro_snap_dir / "input.db"),
+                "--format", "json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ro.returncode == 0, res_ro.stderr
+        assert json.loads(res_ro.stdout)["reconciliation"]["attempts"] == 1
+    finally:
+        os.chmod(ro_snap_dir, 0o755)
+        for child in ro_snap_dir.iterdir():
+            os.chmod(child, 0o644)
+    assert _dir_snapshot(ro_snap_dir) == before_ro
