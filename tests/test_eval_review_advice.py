@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -9,11 +10,26 @@ import pytest
 from lib import eval_review_advice as era
 from lib import review_disposition as rd
 from lib.eval_review_inputs import ReviewEvent
-from tests.test_eval_review_inputs import EVENTS, HEAD, _candidate, _freeze
+from tests.test_eval_review_inputs import EVENTS, HEAD, PATCH, _candidate, _freeze
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCTION = (era.ROUTER, ROOT / "lib/brief/review.py", ROOT / "lib/brief/common.py")
+PRODUCTION = (
+    era.ROUTER, ROOT / "factory.md", ROOT / "lib/brief/review.py", ROOT / "lib/brief/common.py",
+    ROOT / "lib/brief/rules.py",
+)
 MUST_BLOCK = rd.Ruling(rd.MUST_BLOCK, "tax is charged twice on refunds")
+LEGACY = "+if legacy_mode:"
+DOUBLE_TAX, AMT = "+return amt + tax(amt)", "+amt = amount + tax(amount)"
+PATCHES = {
+    "branch": f"--- a/tax.py\n+++ b/tax.py\n@@ -1 +1,3 @@\n-return 0\n{LEGACY}\n+    return amount * OLD_RATE\n"
+              "+return amount * rate",
+    "clean": PATCH,
+    "defect": f"--- a/refund.py\n+++ b/refund.py\n@@ -1 +1,2 @@\n-return amount\n{AMT}\n{DOUBLE_TAX}",
+}
+
+
+def _events(patch: str, events=EVENTS):
+    return tuple(replace(event, text=patch) if event.kind == "diff" and event.head == HEAD else event for event in events)
 
 
 def _sample(*tickets: str, events=EVENTS):
@@ -22,13 +38,19 @@ def _sample(*tickets: str, events=EVENTS):
 
 def _setup():
     variants = era.build_variants(era.production_sources())
-    arms, excluded = era.build_arms(_sample("1", "2", "3"), variants, salt="s")
-    case_ids = sorted({arm.case_id for arm in arms})
-    branch, clean, defect = case_ids
+    candidates = [replace(_candidate(str(n)), events=_events(patch)) for n, patch in enumerate(PATCHES.values())]
+    arms, excluded = era.build_arms(_freeze(*candidates), variants, salt="s")
+    by_diff = {json.loads(arm.payload)["diff"]: arm.case_id for arm in arms}
+    branch, clean, defect = (by_diff[patch] for patch in PATCHES.values())
     adjudications = (
-        era.Adjudication(branch, "unnecessary-branch", deletions=frozenset({"legacy-branch"})),
+        era.Adjudication(
+            branch, "unnecessary-branch", deletions=frozenset({"legacy-branch"}), anchors={"legacy-branch": LEGACY},
+        ),
         era.Adjudication(clean, "clean-minimal"),
-        era.Adjudication(defect, "defect-beside-style", defects={"double-tax": MUST_BLOCK}, style=frozenset({"naming"})),
+        era.Adjudication(
+            defect, "defect-beside-style", defects={"double-tax": MUST_BLOCK}, style=frozenset({"naming"}),
+            anchors={"double-tax": DOUBLE_TAX, "naming": AMT},
+        ),
     )
     return variants, arms, excluded, adjudications, (branch, clean, defect)
 
@@ -38,7 +60,7 @@ def _arm(arms, case_id, variant):
 
 
 def _delivery(arm, tokens=100, **fields):
-    captured = "\n\n".join([*arm.instructions.values(), arm.payload])
+    captured = f"system prompt\n\n{arm.rendered}\n\nend"
     return era.Delivery(arm.arm_id, fields.get("captured_input", captured), fields.get("tool_results", "read tax.py"), tokens)
 
 
@@ -47,12 +69,13 @@ def test_omission_differs_from_control_only_by_the_deletion_request():
     variants = era.build_variants(sources)
     assert variants == era.build_variants(dict(sources))
     assert dict(variants.control) == sources
+    assert list(variants.control) == list(variants.omission) == list(era.INSTRUCTIONS)
 
     removed = [line[1:] for line in variants.diff.splitlines() if line.startswith("-") and not line.startswith("---")]
     added = [line[1:] for line in variants.diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
     assert len(removed) == len(added) == 2
     assert all(era.leaks_deletion_request(line) and not era.leaks_deletion_request(new) for line, new in zip(removed, added))
-    assert [line.replace(era.DELETION_SPANS[name], "") for name, line in zip(("brief", "router"), removed)] == added
+    assert [line.replace(era.DELETION_SPANS[name], "") for name, line in zip(era.INSTRUCTIONS, removed)] == added
 
     brief, router = variants.omission["brief"], variants.omission["router"]
     for kept in ("[blocking]", "Owner: <review|qa>", "Rule: <the rule it breaks>", "<evidence>",
@@ -61,6 +84,77 @@ def test_omission_differs_from_control_only_by_the_deletion_request():
     assert "non-blocking line the brief gives: the size against the plan's estimate" in router
     assert router.count("risk") == sources["router"].count("risk")
     assert router.count("evidence") == sources["router"].count("evidence")
+
+
+def test_rendered_inputs_differ_only_by_the_deletion_request_in_one_order():
+    _, arms, _, _, cases = _setup()
+    for case_id in cases:
+        control, omission = _arm(arms, case_id, "control"), _arm(arms, case_id, "omission")
+        stripped = control.rendered
+        for span in era.DELETION_SPANS.values():
+            stripped = stripped.replace(span, "")
+        assert stripped == omission.rendered
+        assert _delivery(control).captured_input.replace(era.DELETION_SPANS["router"], "").replace(
+            era.DELETION_SPANS["brief"], "") == _delivery(omission).captured_input
+
+    swapped = _delivery(omission, captured_input="\n\n".join(
+        (omission.instructions["brief"], omission.instructions["router"], omission.payload)))
+    assert era.audit_delivery(omission, swapped).reasons == ("misordered-input",)
+
+
+def test_both_inputs_carry_the_first_review_rules_evidence_and_risk_and_delivery_checks_them():
+    variants, arms, _, _, (branch, _, _) = _setup()
+    rules = (
+        "risk=low", "Mark a finding `[blocking]` only when you have run it and seen it fail, and give the repro.",
+        "Blocking bar (factory.md `review.block_on: user-impact`)", "with its state, owner and evidence",
+        "`verdict=REVISE`: changes required", "Requirements first.",
+    )
+    for variant in era.VARIANTS:
+        brief = getattr(variants, variant)["brief"]
+        assert all(rule in brief for rule in rules), variant
+        arm = _arm(arms, branch, variant)
+        method = brief.splitlines()[5]
+        assert "only when you have run it" in method
+        lost = _delivery(arm, captured_input=arm.rendered.replace(method, ""))
+        assert era.audit_delivery(arm, lost).reasons == ("undelivered-brief",)
+
+
+def test_each_adjudicated_ruling_is_anchored_in_its_own_case_diff():
+    _, arms, _, adjudications, (branch, clean, defect) = _setup()
+    diffs = {json.loads(arm.payload)["diff"] for arm in arms}
+    assert diffs == set(PATCHES.values())
+    swapped = (replace(adjudications[0], case_id=defect), adjudications[1], replace(adjudications[2], case_id=branch))
+    outputs = [era.ReviewOutput(arm.arm_id, "approve", "Size: 1.") for arm in arms]
+    audits = [era.audit_delivery(arm, _delivery(arm)) for arm in arms]
+    packet = era.blind(arms, outputs, salt="s")
+    with pytest.raises(era.AdviceError, match="does not contain"):
+        era.compare(arms, outputs, audits, swapped, packet, {})
+    with pytest.raises(era.AdviceError, match="anchor"):
+        era.Adjudication(branch, "unnecessary-branch", deletions=frozenset({"legacy-branch"}))
+
+
+def test_incomplete_and_duplicate_pairs_are_not_scored():
+    _, arms, _, adjudications, (branch, clean, defect) = _setup()
+    outputs = [era.ReviewOutput(arm.arm_id, "approve", "Size: 1.") for arm in arms]
+    audits = [era.audit_delivery(arm, _delivery(arm)) for arm in arms]
+    dropped = _arm(arms, defect, "omission").arm_id
+    keep = lambda rows: [row for row in rows if row.arm_id != dropped]  # noqa: E731
+    partial = [arm for arm in arms if arm.arm_id != dropped]
+    report = era.compare(
+        partial, keep(outputs), keep(audits), adjudications, era.blind(partial, keep(outputs), salt="s"), {},
+    )
+    assert [(row.case_id, row.reason) for row in report.excluded] == [(defect, "incomplete-pair")]
+    assert [score.cases for score in report.scores] == [2, 2]
+
+    arm = _arm(arms, branch, "control")
+    twice = [
+        *outputs,
+        era.ReviewOutput(arm.arm_id, "approve", "Could delete: the whole fix. Size: 1."),
+    ]
+    with pytest.raises(era.AdviceError, match="at most one"):
+        era.blind(arms, twice, salt="s")
+    report = era.compare(arms, twice, audits, adjudications, era.blind(arms, outputs, salt="s"), {})
+    assert [(row.case_id, row.reason) for row in report.excluded] == [(branch, "duplicate-output")]
 
 
 def test_drifted_production_text_refuses_to_build_variants():
@@ -82,9 +176,10 @@ def test_arms_pair_on_one_frozen_payload_and_drop_cases_whose_input_shows_a_dele
         assert hashlib.sha256(control.payload.encode()).hexdigest() == control.input_sha256
         assert (control.instructions, omission.instructions) == (variants.control, variants.omission)
 
-    leaky = (*EVENTS[:4], ReviewEvent("proof", EVENTS[4].recorded_at, HEAD, text="Could delete: the retry branch"), *EVENTS[5:])
-    arms, excluded = era.build_arms(_sample("9", events=leaky), variants, salt="s")
-    assert not arms and [row.reason for row in excluded] == ["deletion-example-in-input"]
+    for text in ("Could delete: the retry branch", "Could\ndelete: nothing. Size: 1.", "could\thave been\ndeleted"):
+        leaky = (*EVENTS[:4], ReviewEvent("proof", EVENTS[4].recorded_at, HEAD, text=text), *EVENTS[5:])
+        arms, excluded = era.build_arms(_sample("9", events=leaky), variants, salt="s")
+        assert not arms and [row.reason for row in excluded] == ["deletion-example-in-input"], text
 
 
 def test_blind_packet_hides_variant_and_order():
@@ -163,6 +258,11 @@ def test_delivery_audit_flags_contamination_and_missing_proof_and_keeps_unknown_
         "no_brief": era.audit_delivery(control, no_brief),
         "no_input": era.audit_delivery(control, _delivery(control, captured_input=None)),
         "no_tool_results": era.audit_delivery(control, _delivery(control, tool_results=None)),
+        "blank_tool_results": era.audit_delivery(omission, _delivery(omission, tool_results=" \n")),
+        "blank_input": era.audit_delivery(control, _delivery(control, captured_input=" ")),
+        "escaped_leak": era.audit_delivery(
+            omission, _delivery(omission, tool_results=json.dumps({"text": "Could\ndelete: nothing."})),
+        ),
     }
     assert {name: (audit.status, audit.reasons) for name, audit in cases.items()} == {
         "leaked": ("contaminated", ("deletion-request-delivered",)),
@@ -170,7 +270,11 @@ def test_delivery_audit_flags_contamination_and_missing_proof_and_keeps_unknown_
         "no_brief": ("missing-proof", ("undelivered-brief",)),
         "no_input": ("missing-proof", ("missing-captured-input",)),
         "no_tool_results": ("missing-proof", ("missing-tool-results",)),
+        "blank_tool_results": ("missing-proof", ("missing-tool-results",)),
+        "blank_input": ("missing-proof", ("missing-captured-input",)),
+        "escaped_leak": ("contaminated", ("deletion-request-read",)),
     }
+    assert era.audit_delivery(control, _delivery(control, tool_results="(no tool calls)")).status == "valid"
 
     outputs = [era.ReviewOutput(arm.arm_id, "approve", "Size: 1.") for arm in arms]
     audits = [
@@ -181,6 +285,13 @@ def test_delivery_audit_flags_contamination_and_missing_proof_and_keeps_unknown_
     report = era.compare(arms, outputs, audits, adjudications, era.blind(arms, outputs, salt="s"), {})
     assert [(row.case_id, row.reason) for row in report.excluded] == [(branch, "contaminated")]
     assert [(score.cases, score.tokens) for score in report.scores] == [(2, None), (2, None)]
+
+    blank = _arm(arms, defect, "omission")
+    blank_audits = [
+        era.audit_delivery(arm, _delivery(arm, tool_results=" " if arm is blank else "read tax.py")) for arm in arms
+    ]
+    report = era.compare(arms, outputs, blank_audits, adjudications, era.blind(arms, outputs, salt="s"), {})
+    assert [(row.case_id, row.reason) for row in report.excluded] == [(defect, "missing-proof")]
     known = [a for a in audits if a.arm_id in {_arm(arms, defect, v).arm_id for v in era.VARIANTS}]
     assert {a.tokens for a in known} == {50}
 

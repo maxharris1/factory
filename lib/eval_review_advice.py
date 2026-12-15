@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -14,13 +15,17 @@ from lib.review_calibration import BLOCK, BROKEN, VERDICTS, Label
 
 Variant = Literal["control", "omission"]
 VARIANTS: tuple[Variant, ...] = ("control", "omission")
-ROUTER = Path(__file__).resolve().parents[1] / "skills/factory/factory-reviewer/SKILL.md"
+ROOT = Path(__file__).resolve().parents[1]
+ROUTER = ROOT / "skills/factory/factory-reviewer/SKILL.md"
+INSTRUCTIONS = ("router", "brief")
 DELETION_SPANS = {
     "router": "what could have been deleted, and ",
     "brief": "Could delete: <code this PR could have deleted or left out, or nothing>. ",
 }
 PRESERVED = ("block", "owner", "evidence", "size", "risk", "estimate", "proof", "rule")
 _LEAK = re.compile(r"\bcould\s+(?:have\s+(?:been\s+)?)?delet", re.IGNORECASE)
+_JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\([\"\\/bfnrt])")
+_UNESCAPED = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 _FINDING = re.compile(r"^\s*\d+\.\s*\[(?:blocking|follow-up|minor)\]\s*(?:f-\d+\.\s*)?(.+?)\s*$", re.MULTILINE)
 _COULD_DELETE = re.compile(r"^\s*Could delete:\s*(.+?)\.\s*Size:", re.MULTILINE | re.IGNORECASE)
 _LABEL = re.compile(r"(deletion|defect|style):(\S+)|spurious")
@@ -33,13 +38,38 @@ class AdviceError(ValueError):
 
 def production_sources() -> dict[str, str]:
     from lib.brief import review
+    from lib.brief.common import facts_of
+    from lib.brief.rules import review_rules
+    from lib.factory_md import parse_factory_context
+    from lib.queue import Job, JobRequest
 
-    facts = {"head": None, "risk": "low", "round": "1/1", "round_number": 1, "followup_from": None, "block_on": None}
-    return {"router": ROUTER.read_text(encoding="utf-8"), "brief": review.handoff("reviewer", facts)[1]}
+    context, findings = parse_factory_context((ROOT / "factory.md").read_text(encoding="utf-8"))
+    if context is None:
+        raise AdviceError(f"factory.md does not parse: {findings}")
+    detail = {"action": "review", "risk": "low", "round": "1/1", "base_branch": "main"}
+    request = JobRequest("eval/review", "1", "review", "eval", "eval", 3600, head="0" * 40, detail=json.dumps(detail))
+    job = Job("eval", "eval", request, "running", 0.0, 0.0, None, None)
+    facts = facts_of(job, detail, context)
+    header, example = review.handoff("reviewer", facts)
+    brief = "\n".join((*review.lead(facts, detail).method, "", review_rules(facts), "", header, example))
+    return {"router": ROUTER.read_text(encoding="utf-8"), "brief": brief}
+
+
+def _json_unescaped(text: str) -> str:
+    def decode(match: re.Match[str]) -> str:
+        if match.group(1):
+            return chr(int(match.group(1), 16))
+        return _UNESCAPED.get(match.group(2), match.group(2))
+
+    return _JSON_ESCAPE.sub(decode, text)
 
 
 def leaks_deletion_request(text: str) -> bool:
-    return bool(_LEAK.search(text))
+    return bool(_LEAK.search(text) or _LEAK.search(_json_unescaped(text)))
+
+
+def render_input(instructions: Mapping[str, str], payload: str = "") -> str:
+    return "\n\n".join((*(instructions[name] for name in INSTRUCTIONS), payload))
 
 
 @dataclass(frozen=True)
@@ -50,11 +80,11 @@ class Variants:
 
 
 def build_variants(sources: Mapping[str, str]) -> Variants:
-    if set(sources) != set(DELETION_SPANS):
-        raise AdviceError(f"sources must be exactly {sorted(DELETION_SPANS)}")
+    if set(sources) != set(INSTRUCTIONS):
+        raise AdviceError(f"sources must be exactly {sorted(INSTRUCTIONS)}")
+    control = {name: sources[name] for name in INSTRUCTIONS}
     omission: dict[str, str] = {}
-    diff: list[str] = []
-    for name in sorted(DELETION_SPANS):
+    for name in INSTRUCTIONS:
         text, span = sources[name], DELETION_SPANS[name]
         if text.count(span) != 1:
             raise AdviceError(f"{name} holds the deletion request {text.count(span)} times, not once")
@@ -64,10 +94,11 @@ def build_variants(sources: Mapping[str, str]) -> Variants:
         changed = [word for word in PRESERVED if text.lower().count(word) != omission[name].lower().count(word)]
         if changed:
             raise AdviceError(f"omitting the deletion request from {name} changes {', '.join(changed)}")
-        diff.extend(difflib.unified_diff(
-            text.splitlines(), omission[name].splitlines(), f"control/{name}", f"omission/{name}", n=0, lineterm="",
-        ))
-    return Variants(dict(sources), omission, "\n".join(diff) + "\n")
+    diff = difflib.unified_diff(
+        render_input(control).splitlines(), render_input(omission).splitlines(), "control", "omission",
+        n=0, lineterm="",
+    )
+    return Variants(control, omission, "\n".join(diff) + "\n")
 
 
 @dataclass(frozen=True)
@@ -78,6 +109,10 @@ class Arm:
     input_sha256: str
     payload: str
     instructions: Mapping[str, str]
+
+    @property
+    def rendered(self) -> str:
+        return render_input(self.instructions, self.payload)
 
 
 def build_arms(
@@ -124,15 +159,17 @@ def audit_delivery(arm: Arm, delivery: Delivery) -> DeliveryAudit:
     missing: list[str] = []
     contaminated: list[str] = []
     captured = delivery.captured_input
-    if captured is None:
+    if captured is None or not captured.strip():
         missing.append("missing-captured-input")
     else:
-        missing += [f"undelivered-{name}" for name, text in sorted(arm.instructions.items()) if text not in captured]
+        missing += [f"undelivered-{name}" for name in INSTRUCTIONS if arm.instructions[name] not in captured]
         if arm.payload not in captured:
             missing.append("undelivered-case")
+        if not missing and arm.rendered not in captured:
+            missing.append("misordered-input")
         if arm.variant == "omission" and leaks_deletion_request(captured):
             contaminated.append("deletion-request-delivered")
-    if delivery.tool_results is None:
+    if delivery.tool_results is None or not delivery.tool_results.strip():
         missing.append("missing-tool-results")
     elif arm.variant == "omission" and leaks_deletion_request(delivery.tool_results):
         contaminated.append("deletion-request-read")
@@ -171,6 +208,11 @@ class BlindPacket:
 
 def blind(arms: Sequence[Arm], outputs: Sequence[ReviewOutput], *, salt: str) -> BlindPacket:
     by_arm = {arm.arm_id: arm for arm in arms}
+    seen = [output.arm_id for output in outputs]
+    if len(set(seen)) != len(seen):
+        raise AdviceError("each arm has at most one review output")
+    if not set(seen) <= set(by_arm):
+        raise AdviceError("an output belongs to no arm")
     items: list[BlindItem] = []
     arm_by_item: dict[str, str] = {}
     for output in outputs:
@@ -189,6 +231,7 @@ class Adjudication:
     deletions: frozenset[str] = frozenset()
     defects: Mapping[str, rd.Ruling] = field(default_factory=dict)
     style: frozenset[str] = frozenset()
+    anchors: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         shape = {
@@ -198,6 +241,8 @@ class Adjudication:
         }
         if not shape.get(self.kind, False):
             raise AdviceError(f"{self.case_id} does not match the {self.kind!r} adjudication shape")
+        if set(self.anchors) != {*self.deletions, *self.defects, *self.style}:
+            raise AdviceError(f"{self.case_id} must anchor each ruling to a line of its diff")
 
 
 @dataclass(frozen=True)
@@ -266,15 +311,30 @@ def compare(
     if any(output.verdict not in VERDICTS for output in outputs):
         raise AdviceError("verdict must be approve or block")
     audit_by_arm = {audit.arm_id: audit for audit in audits}
+    counts = {
+        name: [row.arm_id for row in rows]
+        for name, rows in (("arm", arms), ("output", outputs), ("audit", audits))
+    }
     by_case: dict[str, list[Arm]] = {}
     for arm in arms:
         by_case.setdefault(arm.case_id, []).append(arm)
+    if unpaired := sorted(known.keys() - by_case.keys()):
+        raise AdviceError(f"{', '.join(unpaired)} adjudicated without arms")
 
     excluded: list[Exclusion] = []
     scored: list[Arm] = []
     for case_id, pair in sorted(by_case.items()):
+        if case_id in known:
+            diff = json.loads(pair[0].payload).get("diff", "")
+            unanchored = sorted(ref for ref, line in known[case_id].anchors.items() if line not in diff)
+            if unanchored:
+                raise AdviceError(f"{case_id} rules on {', '.join(unanchored)}, which its diff does not contain")
         reasons = [
             "unadjudicated" if case_id not in known else "",
+            "incomplete-pair" if sorted(arm.variant for arm in pair) != sorted(VARIANTS) else "",
+            *(
+                f"duplicate-{name}" for name, ids in counts.items() for arm in pair if ids.count(arm.arm_id) > 1
+            ),
             *("missing-output" for arm in pair if arm.arm_id not in output_by_arm),
             *(
                 audit_by_arm[arm.arm_id].status if arm.arm_id in audit_by_arm else "missing-proof"
