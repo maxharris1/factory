@@ -589,7 +589,7 @@ factory:
   headless-review/SKILL.md: d2dc95bedf1831153dc1262a224413f40bee51bc965604fe190e3eeedf43dd8d
   init-project/SKILL.md: f9e53b0239f54935e211feba7e140c143a57a02ccece5dffb5335dcb479e0bc7
   orchestrator/SKILL.md: 68f79a2bf1ee82a4cae1b09e4aa482da87041a068c4fb255da0c0580d416a43f
-  verify-factory/SKILL.md: 2e284c85a43f125126c3c39c5050e8f25f6d320ead3beccad5912ed2bd1f2acd
+  verify-factory/SKILL.md: 48cef5a6cb77735b3014ddd24f7fb0c08ee63c68ea4c101fb7472e8f9fb32e1a
   verify-factory/browser_errors.py: 0d9daee3ebd281780056359f8d5323f09aef608121f5e1e804b4ac416c61f4dc
   verify-factory/features/README.md: 07bd4d060c7018e26578aaa5f757b061d75f7e9eaf44264b4075948167342680
   verify-factory/features/cli-scratch-db.md: 348cf60d8df590d9739c5d90a20553c7fc1b88936c0bb290219057dae94396b9
@@ -599,7 +599,7 @@ factory:
   verify-factory/features/dashboard-inbox-repos.md: 9386ea1da82f605ba04ba889663b851d91b272feb6071fac6b4928d0dc47441e
   verify-factory/features/dashboard-mission-control.md: 81482b537c9c79b692328af3575369d362692f0f490907e746d6d7635f810406
   verify-factory/features/dashboard-qa-lane.md: 91a40e95b8ed2d2466e7c39516f1278524bfd56e51d9af8d171f6023ba25d216
-  verify-factory/features/dashboard-qa-run.md: 257a11235c2b3bdb39cd0a411dc63e0079a5ddeb5dd362deec8b0f25c22143bc
+  verify-factory/features/dashboard-qa-run.md: 30d4097b9d9ef46901590a39390a4ebfd1aa5ad4618baf363bdc87652b5a88b2
   verify-factory/features/dashboard-ticket-run.md: 1e28b0a43aae05149e34b0c3b34d482d5fbc4270b286371260d18fcc0ca62f76
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
