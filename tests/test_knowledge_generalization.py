@@ -13,6 +13,7 @@ import pytest
 from lib import knowledge_store
 from lib.knowledge_claims import (
     ClaimAuthority,
+    ClaimId,
     ClaimEvidence,
     ClaimResolutionQuery,
     ClaimRevision,
@@ -20,6 +21,7 @@ from lib.knowledge_claims import (
     ClaimSource,
     ClaimState,
     KnowledgeClaim,
+    WithheldReason,
 )
 from lib.knowledge_generalization import (
     EligibilityError,
@@ -29,10 +31,14 @@ from lib.knowledge_generalization import (
     OriginPrivacyContext,
     PreferenceNotGeneralizableError,
     ProposalStatus,
+    RevocationConflictError,
+    RevocationRequest,
+    RevokedLessonError,
     SanitizationError,
     lookup_origin_link,
     propose_generalization,
     publish_general_lesson,
+    revoke_general_lesson,
     verify_sanitized,
 )
 from lib.knowledge_retrieval import RetrievalRequest, rebuild_index, retrieve
@@ -810,3 +816,176 @@ def test_origin_link_lookup_refuses_foreign_or_withheld_audit_rows(world: World,
         is None
     )
     assert _snapshot(world.store) == before
+
+
+REVOKED_AT = NOW - timedelta(minutes=30)
+SIBLING = f"Use {LESSON_WORDS} with a capped delay for flaky upstream calls."
+
+
+def _revocation(published, **overrides) -> RevocationRequest:
+    digest = published.lesson.revision.content_hash.removeprefix("sha256:")
+    fields = dict(lesson_claim_id=published.lesson.claim_id, proposal_digest=digest, reviewer=REVIEWER,
+                  requested_at=REVOKED_AT)
+    fields.update(overrides)
+    return RevocationRequest(**fields)
+
+
+def _revoke(world: World, request: RevocationRequest):
+    return revoke_general_lesson(request, trusted=world.trusted, store=world.store, now=NOW)
+
+
+def test_revocation_removes_future_retrieval(world: World):
+    published = _publish(world, _approval(world, _propose(world)))
+    lesson_id = published.lesson.claim_id
+    rebuild_index(world.index, store=world.store, built_at=NOW)
+    assert lesson_id in _visible(world, OTHER_REPO)["retrieve"]
+
+    result = _revoke(world, _revocation(published))
+    assert result.previous_fingerprint == claim_fingerprint(published.lesson)
+    for rebuilt in (False, True):
+        if rebuilt:
+            rebuild_index(world.index, store=world.store, built_at=NOW)
+        for repo in (ORIGIN_REPO, OTHER_REPO):
+            for lookup, seen in _visible(world, repo).items():
+                assert lesson_id not in seen, (rebuilt, repo, lookup)
+
+    read = world.store.read(ClaimResolutionQuery(requester_repo=OTHER_REPO), registry=world.trusted.registry, now=NOW)
+    assert [(w.claim.claim_id, w.reason) for w in read.withheld if w.claim.claim_id == lesson_id] == [
+        (lesson_id, WithheldReason.REVOKED)
+    ]
+    stored = next(c for c in world.store.all_claims() if c.claim_id == lesson_id)
+    assert claim_fingerprint(stored) == result.revoked_fingerprint
+    assert (stored.state, stored.expires_at, result.revoked_at) == (ClaimState.REVOKED, REVOKED_AT, REVOKED_AT)
+
+    lookup = dict(trusted=world.trusted, store=world.store, now=NOW)
+    origin = lookup_origin_link(lesson_id, query=ClaimResolutionQuery(requester_repo=ORIGIN_REPO), **lookup)
+    assert origin is not None and origin.audit_claim_id == published.audit_claim.claim_id
+    assert lookup_origin_link(lesson_id, query=ClaimResolutionQuery(requester_repo=OTHER_REPO), **lookup) is None
+
+    before = _snapshot(world.store)
+    with pytest.raises(RevocationConflictError):
+        _revoke(world, _revocation(published))
+    assert _snapshot(world.store) == before
+
+
+def _republish_original(world: World, published) -> None:
+    _publish(world, _approval(world, _propose(world)))
+
+
+def _sibling_approved_before(world: World, published) -> None:
+    draft = _propose(world, proposed_statement=SIBLING)
+    _publish(world, _approval(world, draft, approved_at=REVOKED_AT - timedelta(minutes=1)), proposed_statement=SIBLING)
+
+
+def _sibling_after_undated_revocation(world: World, published) -> None:
+    draft = _propose(world, proposed_statement=SIBLING)
+    _publish(world, _approval(world, draft, approved_at=NOW - timedelta(minutes=1)), proposed_statement=SIBLING)
+
+
+@pytest.mark.parametrize("resurrect", [_republish_original, _sibling_approved_before, _sibling_after_undated_revocation])
+def test_stale_approval_cannot_resurrect_a_revoked_lesson(world: World, resurrect):
+    if resurrect is _sibling_after_undated_revocation:
+        published = _planned_publication(world)
+        world.store.record(replace(published.lesson, state=ClaimState.REVOKED))
+    else:
+        published = _publish(world, _approval(world, _propose(world)))
+        _revoke(world, _revocation(published))
+    before = _snapshot(world.store)
+    with pytest.raises(RevokedLessonError):
+        resurrect(world, published)
+    assert _snapshot(world.store) == before
+    rebuild_index(world.index, store=world.store, built_at=NOW)
+    assert not any(cid.startswith("general-") for cid in _visible(world, OTHER_REPO)["read"])
+
+
+def test_approval_after_revocation_publishes_new_wording(world: World):
+    published = _publish(world, _approval(world, _propose(world)))
+    _revoke(world, _revocation(published))
+    draft = _propose(world, proposed_statement=SIBLING)
+    fresh = _publish(world, _approval(world, draft, approved_at=REVOKED_AT + timedelta(minutes=1)),
+                     proposed_statement=SIBLING)
+    assert fresh.lesson.claim_key == published.lesson.claim_key
+    active = world.store.read(ClaimResolutionQuery(requester_repo=OTHER_REPO), registry=world.trusted.registry, now=NOW)
+    assert {claim.claim_id for claim in active.active} == {world.other.claim_id, fresh.lesson.claim_id}
+
+
+def _hand_written(world: World, published) -> RevocationRequest:
+    row = _general_row(world, claim_id="general-" + "a" * 32, claim_key="general.retry.manual")
+    return _revocation(published, lesson_claim_id=row.claim_id, proposal_digest="a" * 64)
+
+
+@pytest.mark.parametrize(
+    "request_for",
+    [
+        lambda w, p: _revocation(p, reviewer="mallory"),
+        lambda w, p: _revocation(p, reviewer="rev-owner[bot]"),
+        lambda w, p: _revocation(p, requested_at=NOW + timedelta(minutes=1)),
+        lambda w, p: _revocation(p, requested_at=p.lesson.source.recorded_at),
+        lambda w, p: _revocation(p, requested_at=p.lesson.source.recorded_at - timedelta(minutes=1)),
+        lambda w, p: _revocation(p, lesson_claim_id=ClaimId("general-" + "b" * 32), proposal_digest="b" * 64),
+        _hand_written,
+    ],
+)
+def test_revocation_refuses_untrusted_stale_or_foreign_requests(world: World, request_for):
+    published = _publish(world, _approval(world, _propose(world)))
+    request = request_for(world, published)
+    before = _snapshot(world.store)
+    with pytest.raises((EligibilityError, RevocationConflictError)):
+        _revoke(world, request)
+    assert _snapshot(world.store) == before
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(requested_at=REVOKED_AT.replace(tzinfo=None)),
+        dict(reviewer=" "),
+        dict(proposal_digest="not-a-digest"),
+        dict(lesson_claim_id="general-" + "c" * 32),
+    ],
+)
+def test_revocation_request_rejects_malformed_fields(world: World, overrides):
+    published = _planned_publication(world)
+    with pytest.raises(EligibilityError):
+        _revocation(published, **overrides)
+
+
+def test_revocation_racing_a_publication_cannot_leave_its_stale_approval_live(world: World, monkeypatch):
+    """Publish and revoke A on the key while B sits between its eligibility check and its write; B's approval
+    predates that revocation, so B must either finish before A can start or never become live."""
+    from lib import knowledge_generalization as gen
+
+    racer = KnowledgeStore(world.store.path, connect=lambda: sqlite3.connect(world.store.path, timeout=0))
+    raced: list[object] = []
+    check = gen._check_unpublished
+
+    def check_then_race(*args, **kwargs):
+        check(*args, **kwargs)
+        if raced:
+            return
+        raced.append("racing")
+        try:
+            draft = _propose(world, proposed_statement=SIBLING)
+            approval = _approval(world, draft, approved_at=NOW - timedelta(hours=2))
+            rival = publish_general_lesson(
+                _candidate(world, proposed_statement=SIBLING), approval, trusted=world.trusted, store=racer, now=NOW
+            )
+            raced.append(revoke_general_lesson(_revocation(rival), trusted=world.trusted, store=racer, now=NOW))
+        except (sqlite3.OperationalError, EligibilityError) as exc:
+            raced.append(exc)
+
+    monkeypatch.setattr(gen, "_check_unpublished", check_then_race)
+    stale = _approval(world, _propose(world), approved_at=REVOKED_AT - timedelta(minutes=10))
+    try:
+        published = _publish(world, stale)
+    except RevokedLessonError:
+        published = None
+
+    revoked_first = any(not isinstance(item, (str, Exception)) for item in raced)
+    rebuild_index(world.index, store=world.store, built_at=NOW)
+    live = _visible(world, OTHER_REPO)
+    if revoked_first:
+        assert published is None
+        assert not any(cid.startswith("general-") for seen in live.values() for cid in seen), live
+    else:
+        assert published is not None and published.lesson.claim_id in live["retrieve"]
