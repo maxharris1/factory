@@ -2184,9 +2184,9 @@ def test_html_is_self_contained(tmp_path: Path) -> None:
     assert '<script src="/app.js" defer></script>' in html
     assert "<script>" not in html and "<style>" not in html
     assert "http://" not in html and "http://" not in script
-    # #563: the only https:// text is a link to github.com, never an asset.
+    # #563: the only https:// text is a link to github.com or a Linear issue (#5376), never an asset.
     assert set(re.findall(r"https://[^/'\"]*/", html)) <= {"https://github.com/"}
-    assert set(re.findall(r"https://[^/'\"]*/", script)) <= {"https://github.com/"}
+    assert set(re.findall(r"https://[^/'\"]*/", script)) <= {"https://github.com/", "https://linear.app/"}
     assert re.findall(r"fetch\(([^,)]+)", script) == [
         "path", "'/api/session'", "'evals.json'", "'tickets.json'", "'inbox.json'", "url", "STATUS_URL"]
     assert all(path.startswith("/api/") for path in re.findall(r"ghPost\('([^']*)'", script))

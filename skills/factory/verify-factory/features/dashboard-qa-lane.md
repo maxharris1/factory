@@ -12,7 +12,7 @@ Replay what a QA lane saw at each scenario or follow a cloud lane as it reports 
 ## How to get to it (user POV)
 
 1. Open `http://127.0.0.1:${QA_LANE_PORT:-8787}/session-drawer/` and note the `live` job. Click `Open the Floor`, then its tile and `Sign in with GitHub`.
-2. Open `/ticket.html#t=maxharris1%2Ffactory%237` and click the `qa r1 failed` cell.
+2. Open `/ticket.html#t=maxharris1%2Ffactory%237` and click the `qa 1 · failed` cell.
 3. Under `Lanes` click `replay` for `1 · this change · reported`. Pick a scenario in `Plan` to jump to its frame.
 
 ## Driving it with verify-factory

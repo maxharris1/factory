@@ -13,7 +13,7 @@ import pytest
 from lib.brief import render_brief, render_qa_brief
 from lib.factory_md import load_factory_md
 from lib.journeys import Journey, QaCheck, QaPlan, load_feature_map
-from scripts.verify_dashboard import DASHBOARD_READY, boot, by_text, chrome, doctor, lane_env, preflight
+from scripts.verify_dashboard import DASHBOARD_READY, FAILED_QA_CELL, boot, by_text, chrome, doctor, lane_env, preflight
 from tests.dashboard_test_support import CHROME, needs_chrome
 from tests.regenerate_brief_snapshots import QA_FACTS, _job
 
@@ -109,7 +109,7 @@ def test_manual_switch(tmp_path_factory, lane):
         browser.wait("document.querySelector('#run-thread')?.innerText.includes('qa-approver')"
                      " && document.querySelector('#run-head .sd-badge')?.textContent.trim() === 'LIVE'", "qa-approver")
         browser.send("Page.navigate", url=url + "/ticket.html#t=maxharris1%2Ffactory%237")
-        browser.click(by_text("a.tb-pick", "qa r1 failed"), "failed QA cell")
+        browser.click(by_text("a.tb-pick", FAILED_QA_CELL), "failed QA cell")
         browser.wait(DASHBOARD_READY, "live ticket")
         for n, name in [(2, "after-screenshot.png"), (4, "qa-4.png"), (2, "qa-2-return.png")]:
             if observations:
@@ -136,7 +136,7 @@ def test_unavailable_browser_preserves_manual_fallback(tmp_path):
     print(report)
     assert not report["ok"] and report["error_kind"] == "chrome_missing"
     assert "unverified" in GUIDE and "manual" in GUIDE.lower()
-    assert "Open the Floor" in GUIDE and "qa r1 failed" in GUIDE
+    assert "Open the Floor" in GUIDE and f"`{FAILED_QA_CELL}`" in GUIDE
     assert "python3 deploy/qa-dashboard-lane.py" in (SKILL / "SKILL.md").read_text()
 
 

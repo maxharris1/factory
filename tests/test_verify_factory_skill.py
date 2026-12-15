@@ -648,12 +648,12 @@ def test_mission_control_journey_selects_by_address_and_falls_back_on_a_foreign_
     doc = (FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8")
     step = _driving_step(doc, "Ticket selection.")
     for phrase in (
-        "Click the oldest cell, `build r1 claude`: the address becomes `#t=maxharris1%2Ffactory%234&job=`",
+        "Click the oldest cell, `build 1 claude`: the address becomes `#t=maxharris1%2Ffactory%234&job=`",
         "Press the browser's Back button: the address is `#t=maxharris1%2Ffactory%234` again and only the "
-        "`fix r1 claude live` cell has `aria-current=\"true\"`",
-        "the `qa r1 passed` cell's link",
+        "`fix 1 claude · live` cell has `aria-current=\"true\"`",
+        "the `qa 1 · passed` cell's link",
         "Open `/ticket.html#t=maxharris1%2Ffactory%234&job=<that id>`",
-        "only the `fix r1 claude live` cell has `aria-current=\"true\"`, the run view (`#tk-view .rv`) shows "
+        "only the `fix 1 claude · live` cell has `aria-current=\"true\"`, the run view (`#tk-view .rv`) shows "
         "the running job's `patch` PixelStrip (`data-px=\"patch\"`) with no `Open live transcript` button, "
         "and the address still ends `&job=<that id>`",
         "the click and Back load no new document",
