@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import tempfile
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -417,7 +417,22 @@ def _winning_challengers(report: Mapping[str, Any], spec: trial.TrialSpec) -> li
     return [route for route, _, _ in favorable]
 
 
-def decision(report: Mapping[str, Any], spec: trial.TrialSpec) -> dict[str, Any]:
+def decision(
+    report: Mapping[str, Any], spec: trial.TrialSpec, *, coverage_reasons: Sequence[str] = (),
+) -> dict[str, Any]:
+    assigned = report["assigned"]
+    comparisons = {
+        route.route: assigned["routes"][route.route]
+        for route in (spec.incumbent, *spec.tier("established"))
+    }
+    missing_cost = [f"missing-cost:{route}" for route, stats in comparisons.items() if not stats["cost_complete"]]
+    measured = not missing_cost and all(stats["units"] for stats in comparisons.values())
+    recommendation = report["recommendation"]
+    reasons = list(report["reasons"])
+    if recommendation != "rollback" and (coverage_reasons or missing_cost):
+        recommendation = "withhold"
+        reasons = list(dict.fromkeys([*reasons, *coverage_reasons, *missing_cost]))
+
     shadow = report.get("identical_case")
     identical_case = None
     if isinstance(shadow, Mapping):
@@ -434,7 +449,7 @@ def decision(report: Mapping[str, Any], spec: trial.TrialSpec) -> dict[str, Any]
         }
 
     promotion_rehearsal = None
-    if report.get("recommendation") == "propose-mix":
+    if report["recommendation"] == "propose-mix":
         winners = _winning_challengers(report, spec)
         if winners:
             winner = winners[0]
@@ -461,6 +476,7 @@ def decision(report: Mapping[str, Any], spec: trial.TrialSpec) -> dict[str, Any]
                 infeasible_reasons.append("cross-family-violation")
             infeasible_reasons.extend(f"drift-exceeds:{tier}" for tier in simulation["drift_exceeds"])
             promotion_rehearsal = {
+                "counterfactual": recommendation != "propose-mix",
                 "proposed_incumbent": winner.route,
                 "prior_incumbent": prior_incumbent.route,
                 "rollback": {
@@ -483,8 +499,10 @@ def decision(report: Mapping[str, Any], spec: trial.TrialSpec) -> dict[str, Any]
             }
 
     return {
-        "recommendation": report["recommendation"],
-        "reasons": list(report["reasons"]),
+        "recommendation": recommendation,
+        "reasons": reasons,
+        "economic_readiness": "measured" if measured else "unknown",
+        "assigned": assigned,
         "identical_case": identical_case,
         "promotion_rehearsal": promotion_rehearsal,
         "applied": False,
@@ -875,7 +893,7 @@ def preflight(spec: trial.TrialSpec, *, db: Path, history: Path, checkout: Path,
         "scope": {"project": spec.project, "role": spec.role, "risk": spec.risk, "work_type": spec.work_type},
         "readiness": readiness, "reasons": reasons,
         "reconciliation": reconciliation, "coverage": cov,
-        "decision": decision(report, spec),
+        "decision": decision(report, spec, coverage_reasons=reasons),
     }
 
 

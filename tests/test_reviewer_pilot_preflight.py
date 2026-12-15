@@ -22,6 +22,7 @@ rtr = route_trial_report
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/reviewer_pilot_preflight.py"
 CODEX = "codex/gpt-5"
 CLAUDE = "claude/claude-opus-4-6"
+NO_SHADOW_SALT = "no-shadow-62310"
 
 
 def _run(tmp_path, inputs, outcomes, judgments, *, include_private=False):
@@ -909,27 +910,76 @@ def _qualifying_production(tmp_path, recorded, spec, *, claude_count=30):
     return parsed, private, outcomes, judgments
 
 
-def test_preflight_promotes_qualifying_production_without_applying(
-    tmp_path, inputs, recorded, spec, no_worker_calls,
+@pytest.mark.parametrize("include_private", [False, True], ids=["public", "private"])
+@pytest.mark.parametrize("evidence,cost,expected,expected_reasons", [
+    pytest.param("incomplete", "measured", "withhold", ["missing-revision"], id="missing-revision"),
+    pytest.param("complete", "missing", "withhold", [f"missing-cost:{CLAUDE}"], id="missing-cost"),
+    pytest.param("complete", "partial", "withhold", [f"missing-cost:{CLAUDE}"], id="partial-cost"),
+    pytest.param("incomplete", "missing", "withhold", ["missing-revision", f"missing-cost:{CLAUDE}"], id="missing-both"),
+    pytest.param("complete", "zero", "propose-mix", [], id="zero-cost"),
+    pytest.param("complete", "measured", "propose-mix", [], id="measured"),
+    pytest.param("material-miss", "missing", "rollback", [f"material-miss:{CLAUDE}"], id="material-miss"),
+])
+def test_preflight_promotion_decision(
+    tmp_path, inputs, recorded, spec, no_worker_calls, include_private, evidence, cost, expected, expected_reasons,
 ):
+    incomplete = evidence != "complete"
+    if not incomplete:
+        spec["shadow_experiment"]["sample_rule"]["salt"] = NO_SHADOW_SALT
     parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec)
-    before = {p: p.read_bytes() for p in private.iterdir()}
+    _with_coverage_fields(outcomes, judgments, recorded[0]["events"][-1]["head"])
+    challenger = [row for row in outcomes["rows"] if row.get("executed_route") == CLAUDE]
+    if cost == "missing":
+        for row in challenger:
+            del row["cost_usd"]
+    elif cost == "partial":
+        challenger[-1]["cost_usd"] = None
+    elif cost == "zero":
+        for row in challenger:
+            row["cost_usd"] = 0.0
+    if evidence == "material-miss":
+        judgments[58].update(verdict="block", disposition="false-approval", material_miss=True)
 
-    for priv in (None, private):
-        report = reviewer_pilot_preflight.preflight(
-            parsed, db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
-            checkout=tmp_path / "checkout", max_cost_usd=0.5,
-            outcomes=outcomes, judgments=judgments, private=priv,
-        )
-        rehearsal = report["decision"]["promotion_rehearsal"]
-        assert report["applied"] is False
-        assert report["reconciliation"]["funnel"]["mature_outcome"] == 60
-        assert report["decision"]["recommendation"] == "propose-mix"
-        assert rehearsal["proposed_incumbent"] == CLAUDE
-        assert rehearsal["rollback"]["route"] == CODEX
-        assert rehearsal["feasible"] is True
-        assert rehearsal["routes"][CLAUDE] > rehearsal["routes"][CODEX]
-    assert {p: p.read_bytes() for p in private.iterdir()} == before
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in private.iterdir()}
+    report = reviewer_pilot_preflight.preflight(
+        parsed, db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
+        checkout=tmp_path / "checkout", max_cost_usd=0.5,
+        outcomes=outcomes, judgments=judgments, private=private if include_private else None,
+    )
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in private.iterdir()} == before
+    decision = report["decision"]
+    assert report["applied"] is decision["applied"] is False
+    assert report["reconciliation"]["funnel"]["mature_outcome"] == 60
+    assert not any(report["reconciliation"]["exclusions"].values())
+    coverage = report["coverage"]
+    assert coverage["required"] == 60
+    assert coverage["complete"] == (47 if incomplete else 60)
+    assert report["readiness"] == ("withhold" if incomplete else "ready")
+    assert report["reasons"] == (["missing-revision"] if incomplete else [])
+    assert coverage["report"]["recommendation"] == ("withhold" if incomplete else "propose-mix")
+    assert decision["recommendation"] == expected
+    assert decision["reasons"] == expected_reasons
+    measured = cost in {"zero", "measured"}
+    assert decision["economic_readiness"] == ("measured" if measured else "unknown")
+    assigned = decision["assigned"]
+    assert assigned["challengers"][CLAUDE]["effect"] == 0.5
+    assert assigned["challengers"][CLAUDE]["ci"][0] > 0
+    routes = assigned["routes"]
+    assert routes[CODEX]["complete_mature_units"] == routes[CLAUDE]["complete_mature_units"] == 30
+    assert routes[CLAUDE]["cost_complete"] is measured
+    if cost == "zero":
+        assert routes[CLAUDE]["cost_usd"] == 0.0
+
+    rehearsal = decision["promotion_rehearsal"]
+    if expected == "rollback":
+        assert rehearsal is None
+        return
+    assert rehearsal["counterfactual"] is (expected == "withhold")
+    assert rehearsal["applied"] is False
+    assert rehearsal["proposed_incumbent"] == CLAUDE
+    assert rehearsal["rollback"]["route"] == CODEX
+    assert rehearsal["feasible"] is True
+    assert rehearsal["routes"][CLAUDE] > rehearsal["routes"][CODEX]
 
 
 def test_preflight_withholds_same_family_challenger_in_both_modes(
@@ -992,6 +1042,7 @@ def test_preflight_excludes_single_ineligible_unit_without_disjoint_evidence(
     tmp_path, inputs, recorded, spec, no_worker_calls, mutation, expected_exclusion,
 ):
     parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec, claude_count=31)
+    _with_coverage_fields(outcomes, judgments, recorded[0]["events"][-1]["head"])
     for row in outcomes["rows"]:
         if row["work_key"] == "60" and row.get("executed_route") == CLAUDE:
             row.update(mutation)
@@ -1004,7 +1055,10 @@ def test_preflight_excludes_single_ineligible_unit_without_disjoint_evidence(
         )
         assert report["reconciliation"]["exclusions"][expected_exclusion] == 1
         assert report["reconciliation"]["funnel"]["mature_outcome"] == 60
-        assert report["decision"]["recommendation"] == "propose-mix"
+        assert report["decision"]["recommendation"] == "withhold"
+        assert expected_exclusion in report["decision"]["reasons"]
+        assert "disjoint-evidence" not in report["decision"]["reasons"]
+        assert report["decision"]["assigned"]["routes"][CLAUDE]["units"] == 30
         assert report["decision"]["promotion_rehearsal"]["proposed_incumbent"] == CLAUDE
         assert report["decision"]["promotion_rehearsal"]["feasible"] is True
 
@@ -1035,7 +1089,9 @@ def test_preflight_cli_rejects_unadjudicated_and_inconsistent_dispositions_in_bo
 def test_preflight_enforces_judgment_disposition_contract_across_all_paths(
     tmp_path, inputs, recorded, spec, no_worker_calls,
 ):
+    spec["shadow_experiment"]["sample_rule"]["salt"] = NO_SHADOW_SALT
     parsed, private, outcomes, judgments = _qualifying_production(tmp_path, recorded, spec)
+    _with_coverage_fields(outcomes, judgments, recorded[0]["events"][-1]["head"])
     kwargs = dict(
         db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
         checkout=tmp_path / "checkout", max_cost_usd=0.5,
