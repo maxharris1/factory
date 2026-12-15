@@ -29,7 +29,8 @@ RECORD_CAP = 1024 * 1024
 HANDOVER_MARGIN_MINUTES = 5
 HEADING = "## Exploration (optional)"
 RECORD = "exploration/exploration.json"
-_HANDOVER = "\n\n## Hand-over\n"
+_HANDOVER = "## Hand-over"
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 Stopped = Literal["time-budget", "action-budget", "charter-done"]
 _STOPPED = frozenset(get_args(Stopped))
 _HOME_PATH = re.compile(r"(?:/home/|/Users/)\S+|/root(?![^\s/])\S*")
@@ -42,6 +43,7 @@ class Config:
     action: Action
     consequences: frozenset[Consequence]
     fixtures: frozenset[str]
+    scenarios: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,23 @@ def _names(value: object) -> frozenset[str] | None:
     return frozenset(value)
 
 
+def _scenario_key(raw: str) -> str:
+    key = raw.strip()
+    while key.startswith("qa-"):
+        key = key.removeprefix("qa-")
+    if key.startswith("s-"):
+        key = key.removeprefix("s-")
+    return f"qa-{key}" if key else raw.strip()
+
+
+def _scenarios(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, list) or not value:
+        return None
+    if not all(isinstance(item, str) and bool(item.strip()) for item in value):
+        return None
+    return tuple(dict.fromkeys(_scenario_key(item) for item in value))
+
+
 def config(raw: object) -> Config | None:
     if not isinstance(raw, Mapping):
         return None
@@ -101,12 +120,30 @@ def config(raw: object) -> Config | None:
     action = raw.get("action", "read")
     consequences = _names(raw.get("consequences", []))
     fixtures = _names(raw.get("fixtures", []))
+    scenarios: tuple[str, ...] | None = None
+    if "scenarios" in raw:
+        scenarios = _scenarios(raw["scenarios"])
+        if scenarios is None:
+            return None
     if (
         minutes is None or actions is None or consequences is None or fixtures is None
         or action not in get_args(Action) or not consequences <= set(get_args(Consequence))
     ):
         return None
-    return Config(minutes, actions, action, consequences, fixtures)
+    return Config(minutes, actions, action, consequences, fixtures, scenarios)
+
+
+def _eligible_scenarios(
+    found: Config, scenarios: Sequence[LaneScenario]
+) -> tuple[LaneScenario, ...] | None:
+    if found.scenarios is None:
+        return tuple(scenarios)
+    if not found.scenarios:
+        return None
+    allowed = frozenset(found.scenarios)
+    if not any(_scenario_key(item.id) == found.scenarios[0] for item in scenarios):
+        return None
+    return tuple(item for item in scenarios if _scenario_key(item.id) in allowed)
 
 
 def offer(
@@ -116,11 +153,14 @@ def offer(
     qa: QaConfig,
     *,
     kind: str,
+    attempt: int = 1,
 ) -> Offer | Unavailable:
     if found is None:
         return Unavailable("not requested")
     if kind != "head":
         return Unavailable(f"{kind} lanes do not explore")
+    if type(attempt) is not int or attempt != 1:
+        return Unavailable("replacement lane does not repeat exploration")
     if manifest is None or not manifest.complete:
         return Unavailable("no complete environment manifest")
     statuses = {cap.name: cap.status for cap in manifest.capabilities}
@@ -128,10 +168,15 @@ def offer(
         return Unavailable("fixture reset is not measured")
     if found.minutes * 2 > qa.timeout_minutes:
         return Unavailable("budget exceeds half the lane timeout")
+    if found.minutes + HANDOVER_MARGIN_MINUTES >= qa.timeout_minutes:
+        return Unavailable("budget leaves no time for the required checks and Hand-over")
+    eligible = _eligible_scenarios(found, scenarios)
+    if eligible is None:
+        return Unavailable("another head lane holds the exploration")
     budget = Budget(min(found.actions, MAX_PROBES))
     charters = tuple(
         item
-        for item in (_charter(found, scenario, manifest.lane, budget) for scenario in scenarios)
+        for item in (_charter(found, scenario, manifest.lane, budget) for scenario in eligible)
         if item.probes
     )
     if not charters:
@@ -144,11 +189,17 @@ def offered_probes(
     scenarios: Sequence[LaneScenario],
     *,
     lane: str = "",
+    attempt: int = 1,
 ) -> frozenset[str]:
+    if type(attempt) is not int or attempt != 1:
+        return frozenset()
+    eligible = _eligible_scenarios(found, scenarios)
+    if not eligible:
+        return frozenset()
     budget = Budget(min(found.actions, MAX_PROBES))
     return frozenset(
         probe.id
-        for scenario in scenarios
+        for scenario in eligible
         for probe in _charter(found, scenario, lane, budget).probes
     )
 
@@ -207,10 +258,29 @@ def brief_section(found: Offer, timeout_minutes: int) -> str:
     )
 
 
+def _handovers(lines: Sequence[str]) -> list[int] | None:
+    found: list[int] = []
+    fence: str | None = None
+    for index, line in enumerate(lines):
+        marker = _FENCE.fullmatch(line)
+        if fence is not None:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip(" \t"):
+                fence = None
+        elif marker and not (marker[1][0] == "`" and "`" in marker[2]):
+            fence = marker[1]
+        elif line == _HANDOVER and index > 0 and lines[index - 1] == "":
+            found.append(index)
+    return None if fence is not None else found
+
+
 def with_exploration(brief: str, section: str) -> str:
-    if brief.count(_HANDOVER) != 1:
-        raise ValueError("the brief needs exactly one Hand-over section")
-    return brief.replace(_HANDOVER, f"\n\n{section.rstrip()}{_HANDOVER}")
+    """brief with section before its one top-level Hand-over; unchanged when that heading is missing or ambiguous."""
+    lines = brief.split("\n")
+    found = _handovers(lines)
+    if found is None or len(found) != 1:
+        return brief
+    [index] = found
+    return "\n".join([*lines[:index], section.rstrip(), "", *lines[index:]])
 
 
 def _clean(text: str) -> str:

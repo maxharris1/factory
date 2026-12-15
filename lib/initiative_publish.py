@@ -8,8 +8,6 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal, Protocol, cast
 
-from markdown_it import MarkdownIt
-
 from lib.factory_md import FactoryConfig
 from lib.feeder.template import parse_intake
 from lib.feeder_gates import (
@@ -21,12 +19,12 @@ from lib.feeder_gates import (
     Ref,
     Tracker,
     Wait,
-    _visible_gate_lines,
     github_ref,
     github_refs,
     linear_status,
     matches_at_or_under,
     parse_gate_lines,
+    visible_gate_entries,
 )
 from lib.initiative_graph import DEFAULT_SEARCH_BUDGET, InitiativeGraph, Ticket
 from lib.orch_yml import DEFAULT_INTAKE_LABEL
@@ -568,8 +566,6 @@ def plan_batch(
     )
 
 
-_MARKDOWN = MarkdownIt("commonmark")
-_HIDDEN_BLOCKS = ("fence", "code_block", "html_block", "blockquote_open")
 _GATE_HEADERS = {
     "Depends on": "depends on",
     "Blocked by": "depends on",
@@ -582,16 +578,20 @@ def _lines(body: str) -> list[str]:
     return re.sub(r"\r\n?", "\n", body).split("\n")
 
 
-def _top_level_gate_lines(lines: Sequence[str]) -> Iterable[tuple[int, re.Match[str]]]:
-    hidden: set[int] = set()
-    for token in _MARKDOWN.parse("\n".join(lines)):
-        if token.map and (
-            token.type in _HIDDEN_BLOCKS or (token.type == "heading_open" and token.markup.startswith("#"))
-        ):
-            hidden.update(range(*token.map))
-    for index, line in enumerate(lines):
-        if index not in hidden and (match := _GATE_LINE.match(line)) is not None and _match_header(line):
-            yield index, match
+def _top_level_gate_lines(lines: Sequence[str]) -> Iterable[tuple[int, re.Match[str], str]]:
+    """Raw gate lines the feeder reads, each with the comment text after its header that must stay hidden."""
+    seen: set[int] = set()
+    for index, visible, hidden in visible_gate_entries("\n".join(lines)):
+        if index is None or index in seen or index >= len(lines):
+            continue
+        raw = lines[index]
+        match = _GATE_LINE.match(raw)
+        if match is None or _match_header(raw) is None or _GATE_LINE.match(visible) is None:
+            continue
+        if any(column < match.start("rest") for column in hidden):
+            continue
+        seen.add(index)
+        yield index, match, "".join(raw[column] for column in hidden)
 
 
 def _gate_headers(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
@@ -621,7 +621,8 @@ def _unresolved(value: str, repo: str, linear_drafts: frozenset[str] | None) -> 
 
 
 def _gate_values(body: str) -> Iterator[tuple[str, str]]:
-    return ((kind, value) for kind, value in _gate_headers(_visible_gate_lines(body)) if kind != "touches")
+    visible = (text for _index, text, _hidden in visible_gate_entries(body))
+    return ((kind, value) for kind, value in _gate_headers(visible) if kind != "touches")
 
 
 def _unresolved_gates(body: str, repo: str, linear_drafts: frozenset[str] | None) -> list[str]:
@@ -645,16 +646,27 @@ def _ref_list(refs: Iterable[Ref], home: str) -> str:
 
 
 def substitute_github_refs(
-    body: str, repo: str, *, dependencies: Iterable[Ref], conflicts: Iterable[Ref], touches: Iterable[str], key: str
+    body: str,
+    repo: str,
+    *,
+    dependencies: Iterable[Ref],
+    conflicts: Iterable[Ref],
+    touches: Iterable[str],
+    key: str,
+    comments: bool = True,
 ) -> str:
+    """`comments=False` drops the comment after each gate line it rewrites or removes, as earlier publishes did."""
     values = {"depends on": _ref_list(dependencies, repo), "conflicts with": _ref_list(conflicts, repo)}
     lines = _lines(body)
     seen: set[str] = set()
     dropped: set[int] = set()
-    for index, match in _top_level_gate_lines(lines):
+    for index, match, comment in _top_level_gate_lines(lines):
         kind = _gate_kind(match)
+        comment = comment if comments else ""
         if kind not in values:
             seen.add(kind)
+        elif kind in seen and comment:
+            lines[index] = comment
         elif kind in seen:
             dropped.add(index)
         else:
@@ -667,6 +679,7 @@ def substitute_github_refs(
                 + line[match.end("kind") : match.start("rest")]
                 + (separator if ":" in separator else ": ")
                 + values[kind]
+                + (" " + comment if comment else "")
             )
     kept = [line for index, line in enumerate(lines) if index not in dropped]
     missing = ["Depends on: " + values["depends on"]] if "depends on" not in seen else []
@@ -679,6 +692,34 @@ def substitute_github_refs(
         missing.extend(("", program_key_marker(key)))
     text = "\n".join(kept).rstrip("\n")
     return text + ("\n\n" + "\n".join(missing) if missing else "") + "\n"
+
+
+def _gate_form(body: str, repo: str) -> tuple[str, GateLines, dict[str, frozenset[str]]]:
+    """A body's text without its gate lines, the gates the feeder reads, and the gate ids that are not refs.
+
+    Earlier publishes appended a gate line instead of rewriting one inside HTML.
+    """
+    lines = _lines(body)
+    dropped: set[int] = set()
+    for index, _match, comment in _top_level_gate_lines(lines):
+        if comment:
+            lines[index] = comment
+        else:
+            dropped.add(index)
+    text = "\n".join(line for index, line in enumerate(lines) if index not in dropped)
+    others: dict[str, set[str]] = {}
+    for kind, value in _gate_values(body):
+        others.setdefault(kind, set()).update(token for token in _tokens(value) if not github_refs(token, repo))
+    return text, parse_gate_lines(body, repo), {kind: frozenset(ids) for kind, ids in others.items() if ids}
+
+
+def _matches_activated(
+    draft: DraftTicket, dependencies: Iterable[Ref], conflicts: Iterable[Ref], key: str, stored: str
+) -> bool:
+    repo = draft.ticket.repo
+    form = _gate_form(stored, repo)
+    bodies = (_resolved_body(draft, dependencies, conflicts, key, comments=comments) for comments in (True, False))
+    return any(form == _gate_form(body, repo) for body in bodies)
 
 
 def _topological(drafts: Sequence[DraftTicket]) -> list[DraftTicket]:
@@ -718,7 +759,9 @@ def _gate_refs(
     return tuple(sorted(dependencies, key=Ref.sort_key)), tuple(sorted(conflicts, key=Ref.sort_key))
 
 
-def _resolved_body(draft: DraftTicket, dependencies: Iterable[Ref], conflicts: Iterable[Ref], key: str) -> str:
+def _resolved_body(
+    draft: DraftTicket, dependencies: Iterable[Ref], conflicts: Iterable[Ref], key: str, *, comments: bool = True
+) -> str:
     return substitute_github_refs(
         draft.body,
         draft.ticket.repo,
@@ -726,6 +769,7 @@ def _resolved_body(draft: DraftTicket, dependencies: Iterable[Ref], conflicts: I
         conflicts=conflicts,
         touches=draft.ticket.touches,
         key=key,
+        comments=comments,
     )
 
 
@@ -1161,7 +1205,7 @@ def _publish(
         body = _resolved_body(draft, dependencies, conflicts, keys[tid])
         entry = entries[tid]
         if entry.activated:
-            if body != created[tid].body:
+            if not _matches_activated(draft, dependencies, conflicts, keys[tid], created[tid].body):
                 raise halt(tid, "activated ticket body differs from resolved draft")
             entries[tid] = replace(entry, dependencies=dependencies, conflicts=conflicts)
             continue

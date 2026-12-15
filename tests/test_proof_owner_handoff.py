@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from lib.evidence.criteria import numbered
+from lib.evidence.scenarios import from_plan
+from lib.factory_md import parse_factory_context
+from lib.feeder.template import parse_intake
+from lib.journeys import QaPlan, qa_plan
+from lib.split_coverage import claims_from_child
+from lib.ticket_check import preview_ticket
+from tests.test_dispatch_split import QaPathSplitFlow, _child_feeder_brief, _no_tracker_writes
+from tests.test_feed_ticket_skill import SKILL_MD, _markdown_blocks
+from tests.test_feeder import BASE_SHA
+from tests.test_plan_size import estimated
+
+ROOT = Path(__file__).resolve().parents[1]
+MIXED = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))[1]
+JOURNEY = "dashboard-qa-lane"
+SCROLL, SIZE, BROWSER, NO_FRAMES = parse_intake(MIXED, ()).criteria
+CSS = "lib/dashboard_static/css/qa_lane.css"
+BROWSER_TEST = "tests/test_dashboard_qa_lane_phone.py"
+UI_PATHS = f"{CSS}, {BROWSER_TEST}"
+DATA_PATHS = "lib/qa_run_detail.py, tests/test_qa_run_detail.py"
+
+
+def _untag(criterion: str) -> str:
+    return criterion.removeprefix(f"qa({JOURNEY}): ")
+
+
+def _split(*parts: tuple[str, tuple[str, ...]]) -> str:
+    sections, first = [], 1
+    for touches, criteria in parts:
+        lines = "".join(f"- ac-{n}: {text}\n" for n, text in enumerate(criteria, first))
+        sections.append(f"### Part {len(sections) + 1}\n{lines}Touches: {touches}\nDepends on: none\nEstimate: 150\n")
+        first += len(criteria)
+    return "## Proposed split\n\n" + "\n".join(sections)
+
+
+def _flow(tmp_path: Path, parent: str) -> QaPathSplitFlow:
+    checks = ((c.id, c.text) for c in numbered(parent))
+    plan = qa_plan("verify-factory", BASE_SHA, parse_intake(parent, ()).journeys, checks)
+    return QaPathSplitFlow(tmp_path, issue_body=parent, qa_plan_obj=plan)
+
+
+def _preview(body: str):
+    context, findings = parse_factory_context((ROOT / "factory.md").read_text(encoding="utf-8"))
+    assert context is not None, findings
+    return preview_ticket(body, repo="maxharris1/factory", factory=context.config, feature_ids={JOURNEY})
+
+
+def test_split_children_keep_each_visible_claim_live_and_the_nonvisual_claim_reviewable(tmp_path: Path) -> None:
+    assert not _preview(MIXED).warnings
+    flow = _flow(tmp_path, MIXED)
+
+    plan = _split((UI_PATHS, (SCROLL, SIZE, BROWSER)), (DATA_PATHS, (NO_FRAMES,)))
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    (ui_number, (ui_title, ui_body, _)), (data_number, (data_title, data_body, _)) = flow.actions.issues.items()
+
+    ui = parse_intake(ui_body, ())
+    assert [j.id for j in ui.journeys] == [JOURNEY]
+    child_plan = qa_plan("verify-factory", BASE_SHA, ui.journeys, ((c.id, c.text) for c in numbered(ui_body)))
+    ui_brief = _child_feeder_brief(flow.factory, ui_number, ui_title, ui_body, qa=child_plan)
+    rendered = QaPlan.parse(ui_brief)
+    assert rendered == child_plan
+    assert [check.journeys for check in rendered.checks] == [(JOURNEY,), (JOURNEY,)]
+    scroll, size = from_plan(rendered).scenarios
+    assert [scroll.passes, size.passes] == [_untag(SCROLL), _untag(SIZE)]
+    for passes, action, measure, proof in (
+        (scroll.passes, "Scroll the narration", "visible and stationary", "Save before/after screenshots"),
+        (size.passes, "both key-step controls", "at least 44 CSS px", "Record both heights"),
+    ):
+        assert "At 390x844" in passes and "ticket #7" in passes and "lane 1 replay" in passes
+        assert action in passes and measure in passes and proof in passes
+    assert BROWSER in ui_brief and BROWSER.removeprefix("review: ") not in "".join(c.text for c in rendered.checks)
+    ui_claims = [(c.label, c.outcome_id, c.proof_ids) for c in claims_from_child("ui", ui_body)]
+    assert ui_claims == [
+        ("ac-1", "phone-scroll", ("live-scroll",)),
+        ("ac-2", "tap-size", ("live-size",)),
+        ("ac-3", "tap-size", ("browser-size",)),
+    ]
+
+    data = _preview(data_body)
+    assert not data.journeys and not data.warnings and not data.defects
+    assert [(c.owner, c.qa_gate_status) for c in data.criteria] == [("review", "not-applicable")]
+    assert [(c.outcome_id, c.proof_ids) for c in claims_from_child("data", data_body)] == [
+        ("no-frames", ("unit-no-frames",))
+    ]
+    data_brief = _child_feeder_brief(flow.factory, data_number, data_title, data_body)
+    assert NO_FRAMES in data_brief and "### QA criteria" not in data_brief
+
+
+def test_preview_names_the_one_visible_requirement_dropped_from_the_qa_map() -> None:
+    omitted = MIXED.replace(SIZE, _untag(SIZE))
+    preview = _preview(omitted)
+
+    assert [(c.id, c.owner, c.qa_gate_status) for c in preview.criteria] == [
+        ("ac-1", "qa", "covered"),
+        ("ac-2", "review", "uncovered"),
+        ("ac-3", "review", "not-applicable"),
+        ("ac-4", "review", "not-applicable"),
+    ]
+    [warning] = preview.warnings
+    assert (warning.code, warning.value) == ("qa-gate-uncovered", "ac-2")
+    assert '("measure at least 44 CSS px")' in warning.message
+    assert f"tag it `qa({JOURNEY}):`" in warning.message
+
+
+def test_a_split_that_drops_one_visible_check_is_refused_by_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flow = _flow(tmp_path, MIXED)
+
+    plan = _split((UI_PATHS, (SCROLL, _untag(SIZE), BROWSER)), (DATA_PATHS, (NO_FRAMES,)))
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "waiting-max-size"
+    assert flow.actions.issues == {}
+    assert f"qa-unowned: ac-2 [{JOURNEY}]: {_untag(SIZE)}" in capsys.readouterr().err
+
+
+def test_a_brief_only_correction_keeps_the_code_defect_owned(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    corrected = MIXED.replace(SIZE, f"review: {_untag(SIZE)}")
+    preview = _preview(corrected)
+    assert not preview.warnings
+    assert [(c.id, c.owner) for c in preview.criteria if c.text == NO_FRAMES] == [("ac-4", "review")]
+
+    flow = _flow(tmp_path, corrected)
+    plan = _split((CSS, (SCROLL,)), (BROWSER_TEST, (f"review: {_untag(SIZE)}", BROWSER)))
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "queued-plan-gap"
+    _no_tracker_writes(flow)
+    assert "auto-split rejected: requirement-lost: no-frames (missing)" in capsys.readouterr().err

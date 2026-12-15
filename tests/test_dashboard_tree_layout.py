@@ -10,9 +10,9 @@ from tests.dashboard_test_support import NODE, needs_node
 
 RUN = r"""
 const fs = require('fs');
-const treeColumns = new Function(fs.readFileSync(process.argv[2], 'utf8') + '\nreturn treeColumns;')();
+const fn = new Function(fs.readFileSync(process.argv[2], 'utf8') + '\nreturn ' + process.argv[4] + ';')();
 const input = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
-process.stdout.write(JSON.stringify(treeColumns(input.tree, input.opts)));
+process.stdout.write(JSON.stringify(fn(input.tree, input.opts)));
 """
 
 NOW = int(datetime(2026, 12, 13, 20, tzinfo=timezone.utc).timestamp())
@@ -54,12 +54,13 @@ def _pack() -> dict:
     ]}
 
 
-def _layout(tmp_path: Path, tree: dict | None, back: int | str = 0, compact: bool = False) -> dict:
+def _layout(tmp_path: Path, tree: dict | None, back: int | str = 0, compact: bool = False,
+            fn: str = "treeColumns") -> dict:
     (tmp_path / "run.js").write_text(RUN, encoding="utf-8")
     (tmp_path / "input.json").write_text(
         json.dumps({"tree": tree, "opts": {"back": back, "compact": compact, "now": NOW}}), encoding="utf-8")
     result = subprocess.run(
-        [NODE, str(tmp_path / "run.js"), str(STATIC_DIR / "js" / "tickets_tree_layout.js"), str(tmp_path / "input.json")],
+        [NODE, str(tmp_path / "run.js"), str(STATIC_DIR / "js" / "tickets_tree_layout.js"), str(tmp_path / "input.json"), fn],
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
@@ -201,3 +202,157 @@ def test_no_tree_or_nothing_shown_returns_nothing(tmp_path: Path) -> None:
     assert _layout(tmp_path, {"days": 0, "chains": []}) == empty
     gone = {"days": 2, "chains": [_chain(9, "Old", None, [_ticket(9, "old", "done", days_ago=1)])]}
     assert _layout(tmp_path, gone)["columns"] == []
+
+
+def _tree_layout(tmp_path: Path, tree: dict | None, back: int | str = 0, compact: bool = False) -> dict:
+    return _layout(tmp_path, tree, back, compact, fn="treeLayout")
+
+
+def _tiles(out: dict) -> dict:
+    return {t["key"].split("/factory")[1]: t for t in out["tiles"]}
+
+
+def _band(out: dict, issue: int) -> dict:
+    return next(b for b in out["bands"] if b["chain"] == f"maxharris1/factory#{issue}")
+
+
+def _no_shared_cell(out: dict) -> None:
+    cells = [(t["x"], t["y"]) for t in out["tiles"]]
+    assert len(cells) == len(set(cells))
+
+
+def _line_into(out: dict, tile: dict) -> list[dict]:
+    mid = tile["y"] + tile["h"] // 2 - 1
+    return [ln for ln in out["lines"] if ln["h"] == 2 and ln["y"] == mid and ln["x"] + ln["w"] in (tile["x"] - 8, tile["x"])]
+
+
+def _ahead_board() -> dict:
+    links = {4443: (4437,), 4444: (4439,), 4445: (4440,), 4446: (4442,), 4447: (4445,), 4448: (4441, 4446),
+             4449: (4446, 4436, 4444), 4450: (4447, 4436), 4451: (4448,), 4452: (4448, 4439), 4453: (4449, 4435),
+             4454: (4449, 4448), 4455: (4449, 4438), 4456: (4451, 4452), 4457: (4453, 4443, 4438), 4458: (4454, 4450),
+             4459: (4456,), 4460: (4457,), 4461: (4458,), 4462: (4459, 4461, 4455, 4460), 4463: (4462,),
+             4464: (4462, 4463)}
+    tickets = [_ticket(n, str(n), "progress" if n <= 4441 else "waiting", links.get(n, ())) for n in range(4435, 4465)]
+    return {"days": 0, "chains": [_chain(4435, "Mission Control live run and QA view", "feature", tickets)]}
+
+
+@needs_node
+def test_rows_for_the_folded_pack(tmp_path: Path) -> None:
+    out = _tree_layout(tmp_path, _pack())
+    tiles = _tiles(out)
+    assert tiles["#204"]["y"] == tiles["#205"]["y"] == tiles["#206"]["y"] == tiles["#203"]["y"]
+    assert tiles["#207"]["x"] == tiles["#205"]["x"]
+    assert tiles["#207"]["y"] == tiles["#205"]["y"] + 100
+    for tile in out["tiles"]:
+        top = next(b["y"] for b in out["bands"] if b["chain"] == tile["chain"]) + 14
+        assert (tile["y"] - top) % 100 == 0 and tile["y"] >= top
+        assert (tile["w"], tile["h"]) == (236, 88)
+    assert tiles["#204"]["y"] == _band(out, 201)["y"] + 14
+    assert tiles["#204"] | {"x": 0, "y": 0} == {
+        "key": "maxharris1/factory#204", "chain": "maxharris1/factory#201", "x": 0, "y": 0, "w": 236, "h": 88,
+        "state": "progress", "type": "feature", "leftover": False, "label": "factory#204", "title": "Draw the tiles",
+        "address": "maxharris1/factory#204"}
+    _no_shared_cell(out)
+    assert out["columns"] == _layout(tmp_path, _pack())["columns"]
+
+
+@needs_node
+def test_ahead_board_has_no_shared_cells_or_negative_lines(tmp_path: Path) -> None:
+    for compact in (False, True):
+        out = _tree_layout(tmp_path, _ahead_board(), compact=compact)
+        assert len(out["tiles"]) == 30
+        assert [c["key"] for c in out["columns"]][-1] == "ahead-9"
+        _no_shared_cell(out)
+        assert out["lines"] and all(ln["w"] > 0 and ln["h"] > 0 for ln in out["lines"])
+        assert all(t["y"] + t["h"] <= out["bands"][0]["y"] + out["bands"][0]["h"] - 14 for t in out["tiles"])
+    assert _tree_layout(tmp_path, _ahead_board()) == _tree_layout(tmp_path, _ahead_board())
+
+
+@needs_node
+def test_line_kinds_and_arrows_for_the_pack(tmp_path: Path) -> None:
+    out = _tree_layout(tmp_path, _pack())
+    tiles = _tiles(out)
+    pile = next(p for p in out["piles"] if p["chain"] == "maxharris1/factory#201")
+    assert _line_into(out, tiles["#203"]) == [
+        {"kind": "done", "x": pile["x"] + 236, "y": pile["y"] + 43, "w": 40, "h": 2, "up": False}]
+    assert _line_into(out, tiles["#204"]) == [{"kind": "done", "x": 758, "y": tiles["#204"]["y"] + 43, "w": 40, "h": 2, "up": False}]
+    for earlier, later, kind in (("#204", "#205", "flow"), ("#211", "#212", "flow"), ("#205", "#206", "wait")):
+        a, b = tiles[earlier], tiles[later]
+        assert _line_into(out, b) == [{"kind": kind, "x": a["x"] + 236, "y": b["y"] + 43, "w": b["x"] - 8 - a["x"] - 236, "h": 2, "up": False}]
+        assert {"kind": kind, "x": b["x"] - 8, "y": b["y"] + 44 - 5} in out["arrows"]
+    left = tiles["#207"]
+    assert [ln for ln in out["lines"] if ln["kind"] == "leftover"] == [
+        {"kind": "leftover", "x": 1034, "y": tiles["#204"]["y"] + 43, "w": 20, "h": 2, "up": False},
+        {"kind": "leftover", "x": 1053, "y": tiles["#204"]["y"] + 44, "w": 2, "h": 100, "up": False},
+        {"kind": "leftover", "x": 1054, "y": left["y"] + 43, "w": 20, "h": 2, "up": False}]
+    assert len(out["arrows"]) == 3
+    assert all(a["kind"] in ("flow", "wait") for a in out["arrows"])
+
+
+@needs_node
+def test_rising_line_sets_up_and_compact_turns_14_before_the_tile(tmp_path: Path) -> None:
+    tree = {"days": 0, "chains": [_chain(1, "Fork", None, [
+        _ticket(1, "a", "progress"), _ticket(2, "b", "progress"), _ticket(3, "c", "progress"),
+        _ticket(4, "d", "waiting", (1, 3)),
+    ])]}
+    out = _tree_layout(tmp_path, tree, compact=True)
+    tiles = _tiles(out)
+    assert [tiles[f"#{n}"]["y"] - tiles["#1"]["y"] for n in (2, 3, 4)] == [100, 200, 100]
+    runs = [ln for ln in out["lines"] if ln["w"] == 2]
+    assert runs == [
+        {"kind": "flow", "x": tiles["#4"]["x"] - 15, "y": tiles["#1"]["y"] + 44, "w": 2, "h": 100, "up": False},
+        {"kind": "flow", "x": tiles["#4"]["x"] - 15, "y": tiles["#2"]["y"] + 44, "w": 2, "h": 100, "up": True}]
+    _no_shared_cell(out)
+
+
+@needs_node
+def test_links_into_the_pile_and_to_unshown_tickets(tmp_path: Path) -> None:
+    tree = {"days": 3, "chains": [_chain(1, "Piled", None, [
+        _ticket(1, "a", "done", days_ago=2), _ticket(2, "b", "progress", (1, 99)), _ticket(3, "c", "waiting", (2, 98)),
+    ])]}
+    out = _tree_layout(tmp_path, tree, back=1)
+    tiles, pile = _tiles(out), out["piles"][0]
+    assert pile["count"] == 1 and pile["y"] == tiles["#2"]["y"]
+    assert _line_into(out, tiles["#2"]) == [
+        {"kind": "done", "x": pile["x"] + 236, "y": pile["y"] + 43, "w": tiles["#2"]["x"] - pile["x"] - 236, "h": 2, "up": False}]
+    assert [ln["kind"] for ln in out["lines"]] == ["done", "flow"]
+    assert len(out["arrows"]) == 1
+
+
+@needs_node
+def test_bands_height_and_the_finished_chain_cap(tmp_path: Path) -> None:
+    out = _tree_layout(tmp_path, _pack())
+    bands = out["bands"]
+    assert bands[0]["y"] == 50
+    assert all(b["h"] >= 132 for b in bands)
+    assert all(b2["y"] == b1["y"] + b1["h"] + 10 for b1, b2 in zip(bands, bands[1:]))
+    assert out["height"] == bands[-1]["y"] + bands[-1]["h"] + 12
+    assert _band(out, 201)["h"] == 14 + 188 + 14
+    assert {k: v for k, v in _band(out, 221).items() if k not in ("y", "h")} == {
+        "chain": "maxharris1/factory#221", "finished": True, "name": "Rename the report columns", "more": 0,
+        "type": "refactor", "summary": "All 2 done · finished Sun, Dec 13",
+        "bar": {"done": 2, "progress": 0, "needsYou": 0, "waiting": 0, "notStarted": 0}, "label": {"w": 226, "h": 132}}
+    assert out["caps"] == []
+
+    out = _tree_layout(tmp_path, _pack(), back="all")
+    last = _tiles(out)["#222"]
+    assert out["caps"] == [{"x": last["x"] + 236 + 16, "y": last["y"] + 44 - 5}]
+    assert {"kind": "done", "x": last["x"] + 236, "y": last["y"] + 43, "w": 16, "h": 2, "up": False} in out["lines"]
+    assert _tree_layout(tmp_path, _pack(), back=2)["caps"] == []
+
+
+@needs_node
+def test_compact_bands_have_a_label_strip_and_no_minimum(tmp_path: Path) -> None:
+    out = _tree_layout(tmp_path, _pack(), compact=True)
+    solo = _band(out, 231)
+    assert solo["h"] == 62 + 14 + 88 + 14
+    assert solo["label"] == {"w": 342, "h": 62}
+    assert _tiles(out)["#231"]["y"] == solo["y"] + 62 + 14
+    assert (_tiles(out)["#231"]["w"], _tiles(out)["#231"]["h"]) == (208, 88)
+
+
+@needs_node
+def test_tree_layout_with_nothing_to_show(tmp_path: Path) -> None:
+    out = _tree_layout(tmp_path, None)
+    assert {k: out[k] for k in ("height", "bands", "tiles", "piles", "lines", "arrows", "caps", "chains")} == {
+        "height": 0, "bands": [], "tiles": [], "piles": [], "lines": [], "arrows": [], "caps": [], "chains": []}

@@ -47,7 +47,10 @@ def _snapshot(tmp_path: Path, other: bool = False) -> dict:
 
 
 def test_tickets_json_matches_the_bytes_from_4ed347f7(tmp_path: Path) -> None:
-    data = tickets_json(_snapshot(tmp_path)).encode()
+    snapshot = _snapshot(tmp_path)
+    for record in snapshot["ticket_records"].values():
+        assert record.pop("knowledge") == {"jobs": [], "more": 0}
+    data = tickets_json(snapshot).encode()
     assert hashlib.sha256(data).hexdigest() == "24920e353aac81e7cd6881b10af1f51df82e005c1e0de74a85482e3db1d44538"
 
 

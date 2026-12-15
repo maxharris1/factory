@@ -15,6 +15,8 @@ Unset all live-database environment variables before launching the dashboard or 
 unset ORCH_DB ORCH_STATE_DIR ORCH_DASHBOARD_DIR ORCH_POLL_LOG ORCH_DB_BACKUP
 ```
 
+For [dashboard-qa-run](features/dashboard-qa-run.md#check-the-failed-proof-on-ticket-7), builders and QA can use `scripts/verify_dashboard.py` before launch.
+
 In a cloud QA lane where `factory.md`'s `qa.lane.boot` already started `deploy/qa-dashboard-lane.py` on `http://127.0.0.1:8787/` with scratch state in `/tmp/factory-qa-lane/run` and packages in `/tmp/factory-qa-lane/pkgs`, adopt that scratch root and dependency path without starting another instance:
 
 ```bash

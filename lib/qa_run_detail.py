@@ -655,6 +655,9 @@ def _read_lane_exploration(
 ) -> _ExplorationRead | None:
     if exp_config is None:
         return None
+    attempt = head_lane.get("attempt", 1)
+    if type(attempt) is not int or attempt != 1:
+        return None
     head_short = _short_sha(head_lane.get("commit_sha"))
 
     def _summary(
@@ -721,7 +724,9 @@ def _read_lane_exploration(
     commit = head_lane.get("commit_sha")
     if not isinstance(commit, str):
         return _summary("refused", reason="record is for another run, lane or commit")
-    allowed = qa_exploration.offered_probes(exp_config, lane_scenarios, lane=f"lane-{lane_no}")
+    allowed = qa_exploration.offered_probes(
+        exp_config, lane_scenarios, lane=f"lane-{lane_no}", attempt=attempt
+    )
     parsed = qa_exploration.parse_record(
         data,
         run_id=run_id,

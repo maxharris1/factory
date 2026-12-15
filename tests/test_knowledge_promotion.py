@@ -160,6 +160,19 @@ def test_authorized_correction_supersedes_with_lineage(registry: ProjectIdentity
     assert [w.claim.claim_id for w in result.superseded] == [lesson.claim_id]
 
 
+def test_authorized_correction_preserves_expiry(registry: ProjectIdentityRegistry) -> None:
+    [proposal] = propose([sighting(registry, "1"), sighting(registry, "2")], contracts=CONTRACTS).proposals
+    expires_at = T0 + timedelta(days=60)
+    lesson = replace(accept(proposal, human()), expires_at=expires_at)
+
+    old, new = correct(lesson, "The parser keeps empty rows", human("decision-2"), claim_id_value="lesson-exp-fix")
+    assert new.expires_at == expires_at
+
+    query = ClaimResolutionQuery(requester_repo="acme/web")
+    assert resolve_claims([old, new], registry=registry, query=query, now=T0 + timedelta(days=59)).effective_for(KEY) == new
+    assert resolve_claims([old, new], registry=registry, query=query, now=expires_at).effective_for(KEY) is None
+
+
 def test_only_tickets_agreeing_on_the_behavior_count(registry: ProjectIdentityRegistry) -> None:
     one = sighting(registry, "1")
     keeps = "The parser keeps empty rows"

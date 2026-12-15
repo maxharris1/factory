@@ -112,7 +112,7 @@ def test_the_default_boot_serves_the_tree_sites(tmp_path: Path) -> None:
         assert _get_json(f"{url}status.json").get("tree") != _tree("status.json")
         repos = _get_json(f"{url}inbox-repos/status.json")
         assert repos["tickets"] == json.loads(lane.REPOS_PACK.read_text(encoding="utf-8"))["tickets"]
-        assert "tree" not in repos
+        assert repos.get("tree") is None
     finally:
         process.kill()
         process.wait(timeout=10)

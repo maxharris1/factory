@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
@@ -13,6 +14,7 @@ from types import MappingProxyType
 
 import pytest
 
+from lib.commands import common
 from lib.commands.knowledge import (
     CallerAuth,
     ClaimInspection,
@@ -20,20 +22,25 @@ from lib.commands.knowledge import (
     GuidanceRequest,
     InspectionResult,
     KnowledgeCommandError,
+    PolicyProtection,
     ScopedKnowledgeQuery,
     WhyCurrent,
     _collect_supersedes_lineage,
+    assess_policy_protection,
     authorize_caller,
     build_scoped_query,
     challenge_knowledge,
     inspect_knowledge,
     supersede_knowledge,
+    validate_policy_change,
 )
 from lib.dispatch.decisions import Decision
+from lib.dispatch.schema import StateSchema
 from lib.factory_md import parse_factory_md
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
+    ClaimResolutionQuery,
     ClaimRevision,
     ClaimScope,
     ClaimSource,
@@ -47,9 +54,10 @@ from lib.knowledge_claims import (
 )
 from lib.knowledge_store import KnowledgeStore, claim_fingerprint, downgrade, upgrade
 from lib.orch_yml import GitHubApp, GitHubApps, OrchConfig, Project
-from lib.project_identity import ProjectIdentityRegistry, RepoKey, default_project_id, project_id
+from lib.project_identity import ProjectIdentityRegistry, RepoBinding, RepoKey, default_project_id, project_id
 from lib.project_manifest import ProjectManifest, TrustedSettings, validate_manifest
 from lib.project_rules import FactoryRead
+from lib.queue import SQLiteJobQueue
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 T1 = T0 + timedelta(hours=1)
@@ -1147,18 +1155,21 @@ def test_supersede_records_prior_value_reason_and_provenance(tmp_path: Path, obs
     store = _store(tmp_path, prior)
     before, = inspect_knowledge(scoped, store, now=T1).claims
     url = "https://github.com/acme/web/issues/42"
+    extra = {} if observation else {"base_revision": "abcdef1234567"}
     edit = supersede_knowledge(
         scoped, store, claim_id=prior.claim_id, expected_fingerprint=before.fingerprint, expected_version=1,
-        statement="Require review.", reason="Policy changed.", ref="issue:42", url=url, now=T2,
+        statement="Require review.", reason="Policy changed.", ref="issue:42", url=url, now=T2, **extra,
     )
 
     record = edit.record
+    expected_reasons = () if observation else ("approved-doc", "approved-intent")
     assert edit.project_id == scoped.project_id
     assert edit.prior == prior
     assert edit.prior_fingerprint == before.fingerprint
     assert edit.record_fingerprint == claim_fingerprint(record)
     assert edit.target_state is ClaimState.SUPERSEDED
-    assert not edit.human_review_required
+    assert edit.human_review_required is (not observation)
+    assert edit.protected_reasons == expected_reasons
     assert (record.scope, record.claim_key, record.statement) == (prior.scope, prior.claim_key, "Require review.")
     assert record.authority is (ClaimAuthority.VERIFIED_FACT if observation else prior.authority)
     assert record.revision == replace(prior.revision, version=2)
@@ -1169,7 +1180,12 @@ def test_supersede_records_prior_value_reason_and_provenance(tmp_path: Path, obs
     assert evidence.digest == f"sha256:{before.fingerprint}"
     assert evidence.observed_at == T2
     assert evidence.summary.startswith(f"Prior: {prior.statement[:40]}")
-    assert evidence.summary.endswith(" | Reason: Policy changed.")
+    expected_suffix = (
+        " | Reason: Policy changed."
+        if observation
+        else " | Reason: Policy changed. | Protected: approved-doc,approved-intent"
+    )
+    assert evidence.summary.endswith(expected_suffix)
     assert len(evidence.summary) <= 1024
 
     current, history = inspect_knowledge(scoped, store, now=T2, include_superseded=True).claims
@@ -1204,11 +1220,13 @@ def test_challenge_records_provenance_and_conflicts_target(tmp_path: Path, obser
     )
 
     record = edit.record
+    expected_reasons = () if observation else ("approved-doc", "approved-intent")
     assert edit.prior == prior
     assert edit.prior_fingerprint == before.fingerprint
     assert edit.record_fingerprint == claim_fingerprint(record)
     assert edit.target_state is ClaimState.CONFLICTING
-    assert not edit.human_review_required
+    assert edit.human_review_required is (not observation)
+    assert edit.protected_reasons == expected_reasons
     assert record.state is ClaimState.CONFLICTING
     assert (record.scope, record.claim_key, record.statement) == (prior.scope, prior.claim_key, "Review is optional.")
     assert record.authority is (ClaimAuthority.VERIFIED_FACT if observation else prior.authority)
@@ -1217,7 +1235,12 @@ def test_challenge_records_provenance_and_conflicts_target(tmp_path: Path, obser
     evidence, = record.evidence
     assert (evidence.kind, evidence.locator) == ("decision_record", "knowledge:policy@v1")
     assert evidence.digest == f"sha256:{before.fingerprint}"
-    assert evidence.summary == f"Prior: {prior.statement} | Reason: Contradicts the runbook."
+    expected_summary = (
+        f"Prior: {prior.statement} | Reason: Contradicts the runbook."
+        if observation
+        else f"Prior: {prior.statement} | Reason: Contradicts the runbook. | Protected: approved-doc,approved-intent"
+    )
+    assert evidence.summary == expected_summary
 
     assert inspect_knowledge(scoped, store, now=T2).claims == ()
     withheld = inspect_knowledge(scoped, store, now=T2, include_conflicting=True).claims
@@ -1266,7 +1289,14 @@ def correction(tmp_path: Path):
     return scoped, store, dict(
         claim_id=prior.claim_id, expected_fingerprint=before.fingerprint,
         statement="Require review.", reason="Policy changed.", ref="issue:42", now=T2,
+        base_revision="abcdef1234567",
     )
+
+
+def _for_edit(edit, args: dict) -> dict:
+    if edit is supersede_knowledge:
+        return args
+    return {key: value for key, value in args.items() if key != "base_revision"}
 
 
 _REFUSAL_MESSAGES = {
@@ -1275,6 +1305,7 @@ _REFUSAL_MESSAGES = {
     "stale-edit": "claim is no longer current",
     "schema-mismatch": "knowledge store schema does not match",
     "store-unavailable": "knowledge store is not available",
+    "unsupported-policy-change": "policy change is not supported",
 }
 
 
@@ -1299,13 +1330,13 @@ def _unknown_claim(edit, scoped, store, args, tmp_path):
 
 def _already_edited(edit, scoped, store, args, tmp_path):
     peer = build_scoped_query(_config(), caller="linear:op-1", repo="acme/web")
-    edit(scoped, store, **args)
+    edit(scoped, store, **_for_edit(edit, args))
     return peer, store, args | {"statement": "Peer correction."}
 
 
 def _already_challenged(edit, scoped, store, args, tmp_path):
     driver = build_scoped_query(_config(), caller="driver-user", role="driver", repo="acme/web")
-    challenge_knowledge(driver, store, **args)
+    challenge_knowledge(driver, store, **_for_edit(challenge_knowledge, args))
     return driver, store, args | {"statement": "Second challenge."}
 
 
@@ -1335,7 +1366,7 @@ def _missing_store(edit, scoped, store, args, tmp_path):
 
 def _fingerprint_collision(edit, scoped, store, args, tmp_path):
     dry = _store(tmp_path, _claim("policy", ClaimScope.for_project(scoped.project_id)), name="dry.sqlite")
-    taken = edit(scoped, dry, **args).record_fingerprint
+    taken = edit(scoped, dry, **_for_edit(edit, args)).record_fingerprint
     foreign = build_scoped_query(_config(), caller="maxharris1", repo="other/web")
     store.record(_claim("decoy", ClaimScope.for_project(foreign.project_id)))
     with closing(sqlite3.connect(store.path)) as conn, conn:
@@ -1373,7 +1404,7 @@ def test_cas_edit_refusals(correction, tmp_path: Path, edit, arrange, code):
     scoped, store, args = arrange(edit, *correction, tmp_path)
     before = _dump(store)
     with pytest.raises(KnowledgeCommandError) as error:
-        edit(scoped, store, **args)
+        edit(scoped, store, **_for_edit(edit, args))
     assert (error.value.code, str(error.value)) == (code, _REFUSAL_MESSAGES[code])
     assert _dump(store) == before
 
@@ -1407,8 +1438,11 @@ def _states(store: KnowledgeStore) -> list[tuple[str]]:
 def test_concurrent_writers_exactly_one_wins(correction):
     scoped, store, args = correction
     edits = [
-        partial(supersede_knowledge if i % 2 else challenge_knowledge, scoped, store, **(args | {"statement": f"Edit {i}"}))
+        partial(
+            fn, scoped, store, **_for_edit(fn, args | {"statement": f"Edit {i}"}),
+        )
         for i in range(6)
+        for fn in (supersede_knowledge if i % 2 else challenge_knowledge,)
     ]
     assert _race(edits) == ["ok"] + ["stale-edit"] * 5
     assert _states(store) in ([("active",), ("superseded",)], [("conflicting",), ("conflicting",)])
@@ -1417,7 +1451,8 @@ def test_concurrent_writers_exactly_one_wins(correction):
 def test_concurrent_driver_challenges_exactly_one_wins(correction):
     _, store, args = correction
     driver = build_scoped_query(_config(), caller="driver-user", role="driver", repo="acme/web")
-    edits = [partial(challenge_knowledge, driver, store, **(args | {"statement": f"Edit {i}"})) for i in range(6)]
+    challenge_args = _for_edit(challenge_knowledge, args)
+    edits = [partial(challenge_knowledge, driver, store, **(challenge_args | {"statement": f"Edit {i}"})) for i in range(6)]
     assert _race(edits) == ["ok"] + ["stale-edit"] * 5
     assert _states(store) == [("active",), ("conflicting",)]
 
@@ -1429,17 +1464,23 @@ def test_edit_rolls_back_if_write_is_ignored(correction, operation, edit):
     with closing(sqlite3.connect(store.path)) as conn:
         conn.execute(f"CREATE TRIGGER skip BEFORE {operation} ON knowledge_claims BEGIN SELECT RAISE(IGNORE); END")
     original = _dump(store)
-    _refused("stale-edit", edit, scoped, store, **args)
+    _refused("stale-edit", edit, scoped, store, **_for_edit(edit, args))
     assert _dump(store) == original
 
 
 @pytest.mark.parametrize("edit", _EDITS.values(), ids=_EDITS.keys())
 def test_edit_refuses_invalid_edits_before_opening_store(correction, tmp_path: Path, edit):
     scoped, store, args = correction
+    call_args = _for_edit(edit, args)
     missing = KnowledgeStore(tmp_path / "missing.sqlite")
-    _refused("invalid-edit", edit, scoped, missing, **args, expected_version=True)
-    _refused("invalid-edit", edit, scoped, missing, **(args | {"reason": " "}))
-    _refused("foreign-project", edit, replace(scoped, repo=None), missing, **args)
+    _refused("invalid-edit", edit, scoped, missing, **call_args, expected_version=True)
+    _refused("invalid-edit", edit, scoped, missing, **(call_args | {"reason": " "}))
+    _refused("foreign-project", edit, replace(scoped, repo=None), missing, **call_args)
+    if edit is supersede_knowledge:
+        _refused("invalid-edit", edit, scoped, missing, **call_args, authority="approved_intent")
+        _refused("invalid-edit", edit, scoped, missing, **call_args, scope="project")
+        _refused("invalid-edit", edit, scoped, missing, **call_args, supporting_evidence="ev")
+        _refused("invalid-edit", edit, scoped, missing, **call_args, supporting_evidence=("ev",))
     assert not missing.path.exists()
 
 
@@ -1460,7 +1501,7 @@ def test_supersede_respects_hidden_lineage(tmp_path: Path):
         _claim("private", ClaimScope.for_project(private.project_id)), _claim("shared", ClaimScope.for_global())
     )
     store = _store(tmp_path, prior, successor)
-    args = dict(statement="Updated", reason="Policy changed", ref="issue:42", now=T2)
+    args = dict(statement="Updated", reason="Policy changed", ref="issue:42", now=T2, base_revision="abcdef1234567")
     hidden, = inspect_knowledge(private, store, now=T1).claims
     _refused(
         "stale-edit", supersede_knowledge, private, store, claim_id=prior.claim_id,
@@ -1472,3 +1513,1503 @@ def test_supersede_respects_hidden_lineage(tmp_path: Path):
     )
     assert edit.prior == visible.claim
     assert edit.prior_fingerprint == claim_fingerprint(successor)
+    assert edit.human_review_required is True
+    assert edit.protected_reasons == ("approved-doc", "approved-intent", "global-scope")
+
+
+def _unprotected_claim(
+    cid: str,
+    scope: ClaimScope,
+    *,
+    claim_key: str = "fact.note",
+    authority: ClaimAuthority = ClaimAuthority.VERIFIED_FACT,
+    source_kind: str = "test_proof",
+    actor: str = "gemini-bot",
+    revision: ClaimRevision | None = None,
+    **overrides,
+) -> KnowledgeClaim:
+    return _claim(
+        cid,
+        scope,
+        claim_key=claim_key,
+        authority=authority,
+        source=ClaimSource(source_kind, actor, f"ref:{cid}", T0),
+        revision=revision or ClaimRevision(version=1, git_sha="abcdef1234567", ref="main"),
+        **overrides,
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        pytest.param(
+            {"authority": ClaimAuthority.VERIFIED_FACT, "source_kind": "test_proof", "claim_key": "fact.plain"},
+            (),
+            id="unprotected",
+        ),
+        pytest.param(
+            {"authority": ClaimAuthority.APPROVED_INTENT, "source_kind": "human_decision", "claim_key": "fact.plain"},
+            ("approved-intent",),
+            id="approved-intent",
+        ),
+        pytest.param(
+            {"authority": ClaimAuthority.VERIFIED_FACT, "source_kind": "approved_doc", "claim_key": "fact.plain"},
+            ("approved-doc",),
+            id="approved-doc",
+        ),
+        pytest.param(
+            {"scope": ClaimScope.for_global(), "authority": ClaimAuthority.VERIFIED_FACT, "source_kind": "test_proof", "claim_key": "fact.plain"},
+            ("global-scope",),
+            id="global-scope",
+        ),
+        *(
+            pytest.param(
+                {"authority": ClaimAuthority.CODE_OBSERVATION, "source_kind": "code_observation", "claim_key": f"{prefix}item"},
+                (f"protected-key:{prefix}",),
+                id=f"prefix-{prefix}",
+            )
+            for prefix in (
+                "policy.",
+                "trust.",
+                "approval.",
+                "approver.",
+                "hold.",
+                "gate.",
+                "workflow.",
+                "rule_engine",
+                "factory_md.",
+                "orch_yml.",
+                "credential.",
+                "redaction.",
+            )
+        ),
+        pytest.param(
+            {"authority": ClaimAuthority.CODE_OBSERVATION, "source_kind": "code_observation", "claim_key": "rule_engine"},
+            ("protected-key:rule_engine",),
+            id="exact-rule_engine",
+        ),
+        pytest.param(
+            {
+                "scope": ClaimScope.for_global(),
+                "authority": ClaimAuthority.APPROVED_INTENT,
+                "source_kind": "approved_doc",
+                "claim_key": "policy.gate",
+            },
+            ("approved-doc", "approved-intent", "global-scope", "protected-key:policy."),
+            id="combined-sorted",
+        ),
+    ],
+)
+def test_assess_policy_protection_reasons(overrides, expected: PolicyProtection):
+    alpha = project_id("proj-alpha")
+    opts = dict(overrides)
+    scope = opts.pop("scope", ClaimScope.for_project(alpha))
+    claim = _unprotected_claim("c", scope, **opts)
+    assert assess_policy_protection(claim) == expected
+
+
+def test_inspect_reports_protected_reasons(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    scope = ClaimScope.for_project(alpha)
+    protected_v1 = _claim("p1", scope, claim_key="policy.gate", statement="Rule v1.")
+    protected_v2 = _claim(
+        "p2",
+        scope,
+        claim_key="policy.gate",
+        statement="Rule v2.",
+        source=ClaimSource("human_decision", "maxharris1", "pr:1", T0),
+        supersedes=(protected_v1.claim_id,),
+    )
+    plain = _unprotected_claim("plain", scope, claim_key="fact.plain")
+    conflicting = _unprotected_claim(
+        "wf-conf",
+        scope,
+        claim_key="workflow.ship",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        source_kind="code_observation",
+        state=ClaimState.CONFLICTING,
+    )
+    store = _store(tmp_path, protected_v1, protected_v2, plain, conflicting)
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+
+    res = inspect_knowledge(scoped, store, now=T1, include_superseded=True, include_conflicting=True)
+    by_id = {str(item.claim.claim_id): item for item in res.claims}
+    assert by_id["p2"].status == "current"
+    assert by_id["p2"].protected_reasons == ("approved-intent", "protected-key:policy.")
+    assert by_id["p1"].status == "withheld"
+    assert by_id["p1"].protected_reasons == ("approved-doc", "approved-intent", "protected-key:policy.")
+    assert by_id["plain"].status == "current"
+    assert by_id["plain"].protected_reasons == ()
+    assert by_id["wf-conf"].status == "withheld"
+    assert by_id["wf-conf"].protected_reasons == ("protected-key:workflow.",)
+
+    foreign = build_scoped_query(_config(), caller="maxharris1", repo="other/web", registry=reg)
+    assert inspect_knowledge(
+        foreign, store, now=T1, include_superseded=True, include_conflicting=True
+    ).claims == ()
+    _refused("untrusted-caller", build_scoped_query, _config(), caller="stranger", repo="acme/web", registry=reg)
+
+
+def _policy_case_setup(tmp_path: Path, case: str):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    beta = project_id("proj-beta")
+    api_key = reg.resolve_binding("acme/api").repo_key
+    op = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+    base_edit = dict(statement="Updated.", reason="Change policy.", ref="issue:99", now=T2)
+
+    if case == "missing-base":
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return op, target, base_edit, "unsupported-policy-change"
+    if case == "malformed-base":
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return op, target, base_edit | {"base_revision": "not-a-sha"}, "unsupported-policy-change"
+    if case == "malformed-base-newline":
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return op, target, base_edit | {"base_revision": "abcdef1234567\n"}, "unsupported-policy-change"
+    if case == "mismatched-base":
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return op, target, base_edit | {"base_revision": "1234567abcdef"}, "unsupported-policy-change"
+    if case == "untrusted-ref":
+        target = _claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            claim_key="policy.gate",
+            revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="feature"),
+        )
+        return op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "no-anchor":
+        target = _claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            claim_key="policy.gate",
+            revision=ClaimRevision(version=1, git_sha=None, ref="main"),
+        )
+        return op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "unbacked-elevation":
+        target = _unprotected_claim("t", ClaimScope.for_project(alpha))
+        return (
+            op,
+            target,
+            base_edit | {"authority": ClaimAuthority.APPROVED_INTENT, "base_revision": "abcdef1234567"},
+            "unsupported-policy-change",
+        )
+    if case == "inferred-elevation":
+        target = _unprotected_claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            authority=ClaimAuthority.INFERRED_PREFERENCE,
+            source_kind="agent_inference",
+        )
+        return op, target, base_edit | {"authority": ClaimAuthority.VERIFIED_FACT}, "unsupported-policy-change"
+    if case == "inferred-implicit-elevation":
+        target = _unprotected_claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            authority=ClaimAuthority.INFERRED_PREFERENCE,
+            source_kind="agent_inference",
+        )
+        return op, target, base_edit, "unsupported-policy-change"
+    if case == "cross-project-scope":
+        target = _unprotected_claim("t", ClaimScope.for_project(alpha))
+        return op, target, base_edit | {"scope": ClaimScope.for_project(beta)}, "unsupported-policy-change"
+    if case == "cross-repo-key-scope":
+        target = _unprotected_claim("t", ClaimScope.for_project(alpha))
+        return (
+            op,
+            target,
+            base_edit | {"scope": ClaimScope.for_project(alpha, repo_key=api_key)},
+            "unsupported-policy-change",
+        )
+    if case == "global-scope":
+        target = _unprotected_claim("t", ClaimScope.for_project(alpha))
+        return op, target, base_edit | {"scope": ClaimScope.for_global()}, "unsupported-policy-change"
+    if case == "personal-to-project":
+        op_personal = build_scoped_query(
+            _config(), caller="maxharris1", repo="acme/web", registry=reg, owner_id="maxharris1"
+        )
+        target = _unprotected_claim("t", ClaimScope.for_personal("maxharris1", project_id=alpha))
+        return op_personal, target, base_edit | {"scope": ClaimScope.for_project(alpha)}, "unsupported-policy-change"
+    if case == "personal-to-other-owner":
+        op_personal = build_scoped_query(
+            _config(), caller="maxharris1", repo="acme/web", registry=reg, owner_id="maxharris1"
+        )
+        target = _unprotected_claim("t", ClaimScope.for_personal("maxharris1", project_id=alpha))
+        return (
+            op_personal,
+            target,
+            base_edit | {"scope": ClaimScope.for_personal("someone-else", project_id=alpha)},
+            "unsupported-policy-change",
+        )
+    if case == "driver-promotion":
+        driver = build_scoped_query(_config(), caller="driver-user", role="driver", repo="acme/web", registry=reg)
+        target = _unprotected_claim("t", ClaimScope.for_project(alpha))
+        return (
+            driver,
+            target,
+            base_edit
+            | {
+                "authority": ClaimAuthority.APPROVED_INTENT,
+                "scope": ClaimScope.for_project(alpha),
+                "base_revision": "abcdef1234567",
+            },
+            "untrusted-caller",
+        )
+    if case == "foreign-project-promote":
+        other_op = build_scoped_query(_config(), caller="maxharris1", repo="other/web", registry=reg)
+        target = _unprotected_claim("t", ClaimScope.for_project(alpha))
+        return (
+            other_op,
+            target,
+            base_edit | {"authority": ClaimAuthority.APPROVED_INTENT, "base_revision": "abcdef1234567"},
+            "claim-unavailable",
+        )
+    if case == "project-only-untrusted-ref":
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=reg)
+        target = _claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            claim_key="policy.gate",
+            revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="feature"),
+        )
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-missing-ref":
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=reg)
+        target = _claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            claim_key="policy.gate",
+            revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref=None),
+        )
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-ambiguous-trusted-ref":
+        split_reg = (
+            ProjectIdentityRegistry.empty()
+            .register_project("proj-alpha")
+            .bind_repo("proj-alpha", "acme/web", trusted_ref="main", repo_id="gh-100")
+            .bind_repo("proj-alpha", "acme/api", trusted_ref="dev", repo_id="gh-101")
+        )
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=split_reg)
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-mixed-unset-trusted-ref":
+        mixed_reg = (
+            ProjectIdentityRegistry.empty()
+            .register_project("proj-alpha")
+            .bind_repo("proj-alpha", "acme/web", trusted_ref="main", repo_id="gh-100")
+            .bind_repo("proj-alpha", "acme/api", trusted_ref=None, repo_id="gh-101")
+        )
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=mixed_reg)
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-no-repos":
+        empty_reg = ProjectIdentityRegistry.empty().register_project("proj-alpha")
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=empty_reg)
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-elevate-untrusted-ref":
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=reg)
+        target = _unprotected_claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="feature"),
+        )
+        backing = ClaimEvidence(kind="test_run", locator="tests/test_deploy.py::test_gate", summary="verified")
+        return (
+            project_op,
+            target,
+            base_edit
+            | {
+                "authority": ClaimAuthority.APPROVED_INTENT,
+                "base_revision": "abcdef1234567",
+                "supporting_evidence": (backing,),
+            },
+            "unsupported-policy-change",
+        )
+    raise AssertionError(f"unknown case {case}")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-base",
+        "malformed-base",
+        "malformed-base-newline",
+        "mismatched-base",
+        "untrusted-ref",
+        "no-anchor",
+        "unbacked-elevation",
+        "inferred-elevation",
+        "inferred-implicit-elevation",
+        "cross-project-scope",
+        "cross-repo-key-scope",
+        "global-scope",
+        "personal-to-project",
+        "personal-to-other-owner",
+        "driver-promotion",
+        "foreign-project-promote",
+        "project-only-untrusted-ref",
+        "project-only-missing-ref",
+        "project-only-ambiguous-trusted-ref",
+        "project-only-mixed-unset-trusted-ref",
+        "project-only-no-repos",
+        "project-only-elevate-untrusted-ref",
+    ],
+)
+def test_unsupported_policy_change_refusals(tmp_path: Path, case: str):
+    scoped, target, extra, expected_code = _policy_case_setup(tmp_path, case)
+    store = _store(tmp_path, target)
+    before = _dump(store)
+    with pytest.raises(KnowledgeCommandError) as error:
+        supersede_knowledge(
+            scoped,
+            store,
+            claim_id=target.claim_id,
+            expected_fingerprint=claim_fingerprint(target),
+            **extra,
+        )
+    assert (error.value.code, str(error.value)) == (expected_code, _REFUSAL_MESSAGES[expected_code])
+    for leak in ("proj-alpha", "proj-beta", "acme/web", "other/web", "someone-else", "policy.gate"):
+        assert leak not in str(error.value)
+    assert _dump(store) == before
+
+    if case in ("cross-project-scope", "cross-repo-key-scope", "global-scope"):
+        missing = KnowledgeStore(tmp_path / "never-opened.sqlite")
+        _refused(
+            "unsupported-policy-change",
+            supersede_knowledge,
+            scoped,
+            missing,
+            claim_id=target.claim_id,
+            expected_fingerprint=claim_fingerprint(target),
+            **extra,
+        )
+        assert not missing.path.exists()
+
+
+def test_protected_supersede_requires_review_and_records_reasons(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    op = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+    target = _claim("gate", ClaimScope.for_project(alpha), claim_key="policy.gate", statement="Rule " + "x" * 2000)
+    store = _store(tmp_path, target)
+    before, = inspect_knowledge(op, store, now=T1).claims
+
+    edit = supersede_knowledge(
+        op,
+        store,
+        claim_id=target.claim_id,
+        expected_fingerprint=before.fingerprint,
+        statement="Require two approvals.",
+        reason="Tightened gate " + "r" * 2000,
+        ref="pr:5490",
+        now=T2,
+        base_revision="ABCDEF1234567",
+    )
+    expected = ("approved-doc", "approved-intent", "protected-key:policy.")
+    assert edit.target_state is ClaimState.SUPERSEDED
+    assert edit.human_review_required is True
+    assert edit.protected_reasons == expected
+    assert edit.record.evidence[0].summary.endswith(f" | Protected: {','.join(expected)}")
+    assert all(len(ev.summary) <= 1024 for ev in edit.record.evidence)
+    assert _reconstruct_reason([{"kind": ev.kind, "summary": ev.summary} for ev in edit.record.evidence]) == (
+        "Tightened gate " + "r" * 2000
+    )
+
+
+def test_project_only_protected_supersede_and_direct_validate_guards(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    beta = project_id("proj-beta")
+    project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=reg)
+    repo_op = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+    target = _claim("gate", ClaimScope.for_project(alpha), claim_key="policy.gate")
+    store = _store(tmp_path, target)
+
+    edit = supersede_knowledge(
+        project_op,
+        store,
+        claim_id=target.claim_id,
+        expected_fingerprint=claim_fingerprint(target),
+        statement="Require two approvals.",
+        reason="Project-wide update on trusted ref.",
+        ref="pr:5490",
+        now=T2,
+        base_revision="abcdef1234567",
+    )
+    assert edit.target_state is ClaimState.SUPERSEDED
+    assert edit.human_review_required is True
+    assert edit.protected_reasons == ("approved-doc", "approved-intent", "protected-key:policy.")
+
+    untrusted_target = replace(target, revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="feature"))
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        repo_op,
+        None,
+        untrusted_target,
+        base_revision="abcdef1234567",
+    )
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        repo_op,
+        reg.resolve_binding("other/web"),
+        target,
+        base_revision="abcdef1234567",
+    )
+    forged = RepoBinding(project_id=alpha, repo="acme/web", trusted_ref="feature", repo_id="gh-100")
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        repo_op,
+        forged,
+        untrusted_target,
+        base_revision="abcdef1234567",
+    )
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        repo_op,
+        reg.resolve_binding("acme/web"),
+        _claim("foreign", ClaimScope.for_project(beta), claim_key="policy.gate"),
+        base_revision="abcdef1234567",
+    )
+    split_reg = (
+        ProjectIdentityRegistry.empty()
+        .register_project("proj-alpha")
+        .bind_repo("proj-alpha", "acme/web", trusted_ref="main", repo_id="gh-100")
+        .bind_repo("proj-alpha", "acme/api", trusted_ref="dev", repo_id="gh-101")
+    )
+    split_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=split_reg)
+    api_key = split_reg.resolve_binding("acme/api").repo_key
+    api_target = _claim(
+        "api-gate",
+        ClaimScope.for_project(alpha, repo_key=api_key),
+        claim_key="policy.gate",
+        revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="main"),
+    )
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        split_op,
+        None,
+        api_target,
+        base_revision="abcdef1234567",
+    )
+    assert validate_policy_change(
+        split_op,
+        None,
+        replace(api_target, revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="dev")),
+        base_revision="abcdef1234567",
+    ) == ("approved-doc", "approved-intent", "protected-key:policy.")
+    _refused(
+        "invalid-edit",
+        validate_policy_change,
+        repo_op,
+        "acme/web",
+        target,
+        base_revision="abcdef1234567",
+    )
+
+
+def test_backed_elevation_succeeds(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    op = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+    binding = reg.resolve_binding("acme/web")
+    verified = _unprotected_claim("v1", ClaimScope.for_project(alpha), claim_key="fact.deploy")
+    inferred = _unprotected_claim(
+        "inf1",
+        ClaimScope.for_project(alpha),
+        claim_key="fact.style",
+        authority=ClaimAuthority.INFERRED_PREFERENCE,
+        source_kind="agent_inference",
+        revision=ClaimRevision(version=1, git_sha=None, ref="main"),
+    )
+    backing = ClaimEvidence(kind="test_run", locator="tests/test_deploy.py::test_gate", summary="verified")
+    store = _store(tmp_path, verified, inferred)
+
+    assert validate_policy_change(
+        op,
+        binding,
+        verified,
+        authority=ClaimAuthority.APPROVED_INTENT,
+        scope=None,
+        base_revision="abcdef1234567",
+        supporting_evidence=(backing,),
+    ) == ("approved-intent",)
+
+    elevated = supersede_knowledge(
+        op,
+        store,
+        claim_id=verified.claim_id,
+        expected_fingerprint=claim_fingerprint(verified),
+        statement="Deploy only from main.",
+        reason="Promoted to policy.",
+        ref="pr:5490",
+        now=T2,
+        authority=ClaimAuthority.APPROVED_INTENT,
+        base_revision="abcdef1234567",
+        supporting_evidence=(backing,),
+    )
+    assert elevated.human_review_required is True
+    assert elevated.protected_reasons == ("approved-intent",)
+    assert elevated.record.authority is ClaimAuthority.APPROVED_INTENT
+    assert len(elevated.record.evidence) == 2
+    assert elevated.record.evidence[0].kind == "decision_record"
+    assert elevated.record.evidence[0].summary.endswith(" | Protected: approved-intent")
+    assert elevated.record.evidence[1] == backing
+
+    promoted_inf = supersede_knowledge(
+        op,
+        store,
+        claim_id=inferred.claim_id,
+        expected_fingerprint=claim_fingerprint(inferred),
+        statement="Use explicit dataclasses.",
+        reason="Backed by test.",
+        ref="pr:5490",
+        now=T2,
+        authority=ClaimAuthority.VERIFIED_FACT,
+        supporting_evidence=(backing,),
+    )
+    assert promoted_inf.human_review_required is False
+    assert promoted_inf.protected_reasons == ()
+    assert promoted_inf.record.authority is ClaimAuthority.VERIFIED_FACT
+    assert len(promoted_inf.record.evidence) == 2
+    assert promoted_inf.record.evidence[1] == backing
+
+
+def test_driver_challenge_of_protected_observation_keeps_target_active(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    driver = build_scoped_query(_config(), caller="driver-user", role="driver", repo="acme/web", registry=reg)
+    protected_obs = _unprotected_claim(
+        "wf-obs",
+        ClaimScope.for_project(alpha),
+        claim_key="workflow.gate",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        source_kind="code_observation",
+    )
+    plain_obs = _unprotected_claim(
+        "plain-obs",
+        ClaimScope.for_project(alpha),
+        claim_key="fact.note",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        source_kind="code_observation",
+    )
+    store = _store(tmp_path, protected_obs, plain_obs)
+    with closing(sqlite3.connect(store.path)) as conn:
+        before_row = conn.execute(
+            "SELECT * FROM knowledge_claims WHERE claim_id = ?", (protected_obs.claim_id,)
+        ).fetchone()
+
+    edit = challenge_knowledge(
+        driver,
+        store,
+        claim_id=protected_obs.claim_id,
+        expected_fingerprint=claim_fingerprint(protected_obs),
+        statement="Gate skipped on branch.",
+        reason="Observed in scan.",
+        ref="scan:8",
+        now=T2,
+    )
+    assert edit.target_state is ClaimState.ACTIVE
+    assert edit.human_review_required is True
+    assert edit.protected_reasons == ("protected-key:workflow.",)
+    assert edit.record.state is ClaimState.CONFLICTING
+    assert edit.record.evidence[0].summary.endswith(" | Protected: protected-key:workflow.")
+    with closing(sqlite3.connect(store.path)) as conn:
+        after_row = conn.execute(
+            "SELECT * FROM knowledge_claims WHERE claim_id = ?", (protected_obs.claim_id,)
+        ).fetchone()
+    assert after_row == before_row
+
+    plain_edit = challenge_knowledge(
+        driver,
+        store,
+        claim_id=plain_obs.claim_id,
+        expected_fingerprint=claim_fingerprint(plain_obs),
+        statement="Note outdated.",
+        reason="Observed in scan.",
+        ref="scan:9",
+        now=T2,
+    )
+    assert plain_edit.target_state is ClaimState.CONFLICTING
+    assert plain_edit.human_review_required is False
+    assert plain_edit.protected_reasons == ()
+
+
+def test_operator_challenge_of_protected_claim_flags_review(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    op = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+    target = _unprotected_claim(
+        "gate-obs",
+        ClaimScope.for_project(alpha),
+        claim_key="rule_engine.ship",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        source_kind="code_observation",
+    )
+    store = _store(tmp_path, target)
+
+    edit = challenge_knowledge(
+        op,
+        store,
+        claim_id=target.claim_id,
+        expected_fingerprint=claim_fingerprint(target),
+        statement="Ship gate requires human review.",
+        reason="Conflicts with invariant.",
+        ref="issue:5284",
+        now=T2,
+    )
+    assert edit.target_state is ClaimState.CONFLICTING
+    assert edit.human_review_required is True
+    assert edit.protected_reasons == ("protected-key:rule_engine",)
+    assert edit.record.evidence[0].summary.endswith(" | Protected: protected-key:rule_engine")
+
+
+def test_policy_edits_leave_bot_trust_and_workflow_tables_untouched(tmp_path: Path):
+    db_path = tmp_path / "shared.sqlite"
+    queue = SQLiteJobQueue(db_path, clock=lambda: 1.0)
+    StateSchema(state_path=db_path, connect=queue.connect).initialize()
+    with queue.connect() as conn:
+        conn.execute(
+            "INSERT INTO jobs ("
+            "id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id, "
+            "timeout_seconds, generation, attempt, state, created_at, last_activity_at"
+            ") VALUES ('job-1', 'dk-1', 'acme/web', '5284', 'build', 'gemini-bot', 'c-1', 3600, 1, 1, 'queued', 1.0, 1.0)"
+        )
+        conn.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES ('acme/web', '5284', 'building')"
+        )
+        conn.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+            "VALUES ('acme/web', '5284', 'planning', 'building', 1.0, 'poller')"
+        )
+
+    def _workflow_snapshot() -> dict[str, list[tuple]]:
+        with closing(sqlite3.connect(db_path)) as conn:
+            return {
+                table: conn.execute(f"SELECT * FROM {table}").fetchall()
+                for table in ("jobs", "ticket_state", "ticket_transitions")
+            }
+
+    config = _config()
+    trust_before = (
+        dict(config.trusted_logins),
+        config.approver_logins,
+        dict(config.trusted_linear_users),
+        config.approver_linear_users,
+    )
+    tables_before = _workflow_snapshot()
+
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    op = build_scoped_query(config, caller="maxharris1", repo="acme/web", registry=reg)
+    driver = build_scoped_query(config, caller="driver-user", role="driver", repo="acme/web", registry=reg)
+    store = KnowledgeStore(db_path)
+
+    policy_claim = _claim("pol", ClaimScope.for_project(alpha), claim_key="policy.gate")
+    obs_claim = _unprotected_claim(
+        "wf",
+        ClaimScope.for_project(alpha),
+        claim_key="workflow.ship",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        source_kind="code_observation",
+    )
+    gate_claim = _unprotected_claim(
+        "gt",
+        ClaimScope.for_project(alpha),
+        claim_key="rule_engine.ship",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        source_kind="code_observation",
+    )
+    elev_claim = _unprotected_claim("ev", ClaimScope.for_project(alpha), claim_key="fact.deploy")
+    for claim in (policy_claim, obs_claim, gate_claim, elev_claim):
+        store.record(claim)
+
+    inspect_knowledge(op, store, now=T1)
+    _refused(
+        "unsupported-policy-change",
+        supersede_knowledge,
+        op,
+        store,
+        claim_id=policy_claim.claim_id,
+        expected_fingerprint=claim_fingerprint(policy_claim),
+        statement="Bad.",
+        reason="Missing base.",
+        ref="issue:1",
+        now=T2,
+    )
+    supersede_knowledge(
+        op,
+        store,
+        claim_id=policy_claim.claim_id,
+        expected_fingerprint=claim_fingerprint(policy_claim),
+        statement="Updated gate.",
+        reason="Approved.",
+        ref="pr:1",
+        now=T2,
+        base_revision="abcdef1234567",
+    )
+    supersede_knowledge(
+        op,
+        store,
+        claim_id=elev_claim.claim_id,
+        expected_fingerprint=claim_fingerprint(elev_claim),
+        statement="Promoted.",
+        reason="Backed.",
+        ref="pr:2",
+        now=T2,
+        authority=ClaimAuthority.APPROVED_INTENT,
+        base_revision="abcdef1234567",
+        supporting_evidence=(ClaimEvidence(kind="test_run", locator="tests/t.py::test_ok", summary="ok"),),
+    )
+    challenge_knowledge(
+        driver,
+        store,
+        claim_id=obs_claim.claim_id,
+        expected_fingerprint=claim_fingerprint(obs_claim),
+        statement="Disputed.",
+        reason="Scan mismatch.",
+        ref="scan:1",
+        now=T2,
+    )
+    challenge_knowledge(
+        op,
+        store,
+        claim_id=gate_claim.claim_id,
+        expected_fingerprint=claim_fingerprint(gate_claim),
+        statement="Confirmed conflict.",
+        reason="Review required.",
+        ref="issue:2",
+        now=T2,
+    )
+
+    assert _workflow_snapshot() == tables_before
+    assert (
+        dict(config.trusted_logins),
+        config.approver_logins,
+        dict(config.trusted_linear_users),
+        config.approver_linear_users,
+    ) == trust_before
+
+
+_CLI_ORCH = """\
+poll_seconds: 30
+projects:
+  - repo: acme/web
+  - repo: other/web
+    grok_bot: custom-bot
+trusted_logins:
+  maxharris1: [grok-bot]
+  driver-user: [custom-bot]
+  plain-user: [not-a-bot]
+"""
+_FOREIGN_STATEMENT = "Other project's restricted rollout secret."
+
+
+def _cli_setup(tmp_path: Path, *claims: KnowledgeClaim) -> tuple[list[str], Path]:
+    orch = tmp_path / "orch.yml"
+    orch.write_text(_CLI_ORCH, encoding="utf-8")
+    foreign = _claim(
+        "foreign", ClaimScope.for_project(default_project_id("other/web")), statement=_FOREIGN_STATEMENT
+    )
+    store = _store(tmp_path, foreign, *claims)
+    return ["--orch", str(orch), "--db", str(store.path)], store.path
+
+
+def _cli(capsys, *argv: str, command: str = "inspect") -> tuple[int, str, str]:
+    from lib.cli import main
+
+    code = main(["knowledge", command, *argv])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def test_cli_inspect_explains_why_current(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    current = _claim("c3", scope, claim_key="policy.gate", statement="Rule v3.", supersedes=(claim_id("c2"),))
+    setup, db = _cli_setup(
+        tmp_path,
+        _claim("c2", scope, claim_key="policy.gate", statement="Rule v2."),
+        current,
+        _claim(
+            "low", scope, claim_key="policy.gate", statement="Outranked.", authority=ClaimAuthority.VERIFIED_FACT,
+            source=ClaimSource(kind="test_proof", actor="gemini-bot", ref="test:1", recorded_at=T0),
+        ),
+    )
+    before = db.read_bytes()
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+
+    code, out, err = _cli(capsys, *base, "--json")
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert (payload["ok"], payload["command"], payload["project_id"], payload["repo"]) == (
+        True, "inspect", web, "acme/web"
+    )
+    (item,) = payload["claims"]
+    assert (item["claim_id"], item["status"], item["withheld_reason"]) == ("c3", "current", None)
+    assert item["fingerprint"] == claim_fingerprint(current)
+    assert item["claim"]["statement"] == "Rule v3."
+    assert item["protected_reasons"] == ["approved-doc", "approved-intent", "protected-key:policy."]
+    why = item["why_current"]
+    assert why["scope_match"] == "permitted-project"
+    assert (why["authority"], why["authority_rank"]) == ("approved_intent", ClaimAuthority.APPROVED_INTENT.rank)
+    assert (why["supersedes"], why["overridden_claim_ids"], why["conflicts"]) == (["c2"], ["low"], [])
+    assert (why["freshness"], why["expires_at"]) == ("no-expiry", None)
+    assert why["revision_anchor"] == "main@abcdef1234567 (v1)"
+    assert "supersedes 1; overrides 1" in why["summary"]
+
+    code, out, err = _cli(capsys, *base)
+    assert (code, err) == (0, "")
+    assert out.splitlines()[:2] == ["c3  current  policy.gate  approved_intent v1", "  statement: Rule v3."]
+    assert f"  why: {why['summary']}" in out
+    assert "  source: approved_doc by maxharris1 (ref:c3)" in out
+    assert "  protected: approved-doc, approved-intent, protected-key:policy." in out
+    assert f"  fingerprint: {claim_fingerprint(current)}" in out
+
+    code, out, _ = _cli(capsys, *base, "--claim-key", "fact.none")
+    assert (code, out) == (0, f"no claims in scope for {web}\n")
+    assert db.read_bytes() == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["knowledge.sqlite", "orch.yml"]
+
+
+def test_cli_inspect_shows_correction_and_stale_token_is_refused(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    prior = _claim("policy", ClaimScope.for_project(web), statement="Ship on green CI.")
+    setup, db = _cli_setup(tmp_path, prior)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup, "--json"]
+
+    _code, out, _ = _cli(capsys, *base)
+    (token,) = json.loads(out)["claims"]
+    scoped = build_scoped_query(common._runtime_config(tmp_path / "orch.yml"), caller="maxharris1", repo="acme/web")
+    edit = {
+        "claim_id": token["claim_id"],
+        "expected_fingerprint": token["fingerprint"],
+        "expected_version": token["claim"]["revision"]["version"],
+        "statement": "Ship after human review.",
+        "reason": "Risk policy changed.",
+        "ref": "issue:42",
+        "base_revision": "abcdef1234567",
+    }
+    record = supersede_knowledge(scoped, KnowledgeStore(db), **edit).record
+
+    code, out, _ = _cli(capsys, *base, "--include", "superseded")
+    assert code == 0
+    history, current = sorted(json.loads(out)["claims"], key=lambda item: item["status"] == "current")
+    assert (current["claim_id"], current["status"]) == (record.claim_id, "current")
+    assert current["claim"]["revision"]["version"] == 2
+    assert current["claim"]["statement"] == "Ship after human review."
+    assert (current["claim"]["source"]["actor"], current["claim"]["source"]["ref"]) == ("maxharris1", "issue:42")
+    (evidence,) = current["claim"]["evidence"]
+    assert evidence["summary"].startswith("Prior: Ship on green CI. | Reason: Risk policy changed.")
+    assert evidence["digest"] == f"sha256:{token['fingerprint']}"
+    assert current["why_current"]["supersedes"] == ["policy"]
+    assert (history["claim_id"], history["withheld_reason"]) == ("policy", "superseded")
+    assert history["related_claim_ids"] == [record.claim_id]
+
+    _code, out, _ = _cli(capsys, *base[:-1], "--include", "superseded")
+    assert "  evidence: Prior: Ship on green CI. | Reason: Risk policy changed." in out
+    assert "  source: human_decision by maxharris1 (issue:42)" in out
+    assert "  why: withheld (superseded):" in out
+
+    _refused("stale-edit", supersede_knowledge, scoped, KnowledgeStore(db), **edit)
+
+
+@pytest.mark.parametrize(
+    ("args", "code"),
+    [
+        (["--caller", "maxharris1", "--repo", "stranger/app"], "foreign-project"),
+        (["--caller", "maxharris1", "--project", "repo:nobody:nothing"], "foreign-project"),
+        (["--caller", "stranger", "--repo", "acme/web"], "untrusted-caller"),
+        (["--caller", "plain-user", "--role", "driver", "--repo", "acme/web"], "untrusted-caller"),
+        (["--caller", "maxharris1", "--repo", "acme/web", "--owner", "someone-else"], "foreign-owner"),
+    ],
+)
+def test_cli_inspect_refusals_are_structured_and_leak_nothing(tmp_path: Path, capsys, args, code):
+    setup, _db = _cli_setup(tmp_path, _claim("mine", ClaimScope.for_project(default_project_id("acme/web"))))
+
+    status, out, err = _cli(capsys, *args, *setup, "--json")
+    assert (status, err) == (1, "")
+    refusal = json.loads(out)
+    assert (refusal["ok"], refusal["command"], refusal["error"]["code"]) == (False, "inspect", code)
+    assert set(refusal) == {"ok", "command", "error"}
+
+    status, human_out, human_err = _cli(capsys, *args, *setup)
+    assert (status, human_out) == (1, "")
+    assert human_err == f"orch knowledge inspect: refused ({code}): {refusal['error']['message']}\n"
+    for text in (out, human_err):
+        assert _FOREIGN_STATEMENT not in text and "Restricted fact mine" not in text
+
+
+def test_cli_inspect_never_shows_foreign_claims(tmp_path: Path, capsys):
+    setup, _db = _cli_setup(tmp_path, _claim("mine", ClaimScope.for_project(default_project_id("acme/web"))))
+    includes = [arg for name in ("superseded", "expired", "conflicting", "overridden", "revoked")
+                for arg in ("--include", name)]
+    base = ["--caller", "maxharris1", "--repo", "acme/web", "--include-global", *includes, *setup]
+
+    code, out, _ = _cli(capsys, *base, "--json")
+    assert code == 0
+    assert [item["claim_id"] for item in json.loads(out)["claims"]] == ["mine"]
+    code, human, _ = _cli(capsys, *base)
+    assert code == 0
+    for text in (out, human):
+        assert _FOREIGN_STATEMENT not in text and "foreign" not in text
+
+
+def test_cli_supersede_records_prior_reason_and_provenance(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    prior = _unprotected_claim("fact1", scope, claim_key="fact.deploy", statement="Deploy via script.")
+    setup, _db = _cli_setup(tmp_path, prior)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+
+    code, out, err = _cli(capsys, *base, "--json")
+    assert (code, err) == (0, "")
+    (token,) = json.loads(out)["claims"]
+
+    code, out, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", token["claim_id"],
+        "--expected-fingerprint", token["fingerprint"],
+        "--expected-version", str(token["claim"]["revision"]["version"]),
+        "--statement", "Deploy via CI workflow.",
+        "--reason", "Migrated to GitHub Actions.",
+        "--ref", "pr:5630",
+        "--url", "https://example.com/pr/5630",
+        "--json",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    first = json.loads(out)
+    assert (first["ok"], first["command"], first["project_id"]) == (True, "supersede", web)
+    assert first["prior"] == {
+        "claim_id": "fact1",
+        "fingerprint": token["fingerprint"],
+        "version": 1,
+        "statement": "Deploy via script.",
+    }
+    assert (first["target_state"], first["human_review_required"], first["protected_reasons"]) == (
+        "superseded", False, []
+    )
+    rec1 = first["record"]
+    assert rec1["claim_id"].startswith("supersede:")
+    assert (rec1["statement"], rec1["revision"]["version"]) == ("Deploy via CI workflow.", 2)
+    assert (rec1["source"]["actor"], rec1["source"]["ref"], rec1["source"]["url"]) == (
+        "maxharris1", "pr:5630", "https://example.com/pr/5630"
+    )
+    (ev1,) = rec1["evidence"]
+    assert ev1["summary"] == "Prior: Deploy via script. | Reason: Migrated to GitHub Actions."
+    assert ev1["digest"] == f"sha256:{token['fingerprint']}"
+
+    code, human, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", rec1["claim_id"],
+        "--expected-fingerprint", first["record_fingerprint"],
+        "--expected-version", "2",
+        "--statement", "Deploy via signed workflow.",
+        "--reason", "Require signed artifacts.",
+        "--ref", "pr:5631",
+        "--url", "https://example.com/pr/5631",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    lines = human.splitlines()
+    assert lines[0].startswith(f"supersede  {rec1['claim_id']} v2 -> supersede:")
+    assert lines[0].endswith("  fact.deploy  verified_fact  target=superseded")
+    assert "  prior: Deploy via CI workflow." in lines
+    assert "  statement: Deploy via signed workflow." in lines
+    assert "  source: human_decision by maxharris1 (pr:5631) https://example.com/pr/5631" in lines
+    assert "  evidence: Prior: Deploy via CI workflow. | Reason: Require signed artifacts." in lines
+    assert "  human review required: no" in lines
+    assert any(line.startswith("  fingerprint: ") for line in lines)
+
+    code, out, err = _cli(capsys, *base, "--include", "superseded", "--json")
+    assert (code, err) == (0, "")
+    items = json.loads(out)["claims"]
+    current = [item for item in items if item["status"] == "current"]
+    assert len(current) == 1
+    assert current[0]["claim"]["revision"]["version"] == 3
+    assert current[0]["claim"]["statement"] == "Deploy via signed workflow."
+    assert f"  fingerprint: {current[0]['fingerprint']}" in lines
+    assert set(current[0]["why_current"]["supersedes"]) == {"fact1", rec1["claim_id"]}
+    superseded_ids = {item["claim_id"] for item in items if item["withheld_reason"] == "superseded"}
+    assert superseded_ids == {"fact1", rec1["claim_id"]}
+
+
+def test_cli_challenge_records_provenance(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    obs = _unprotected_claim(
+        "obs", scope, claim_key="fact.lint", statement="Linter runs flake8.",
+        authority=ClaimAuthority.CODE_OBSERVATION, source_kind="code_observation",
+    )
+    verified = _unprotected_claim(
+        "ver", scope, claim_key="fact.ci", statement="CI requires pytest.",
+        authority=ClaimAuthority.VERIFIED_FACT, source_kind="test_proof",
+    )
+    setup, _db = _cli_setup(tmp_path, obs, verified)
+
+    code, out, err = _cli(
+        capsys,
+        "--caller", "maxharris1", "--repo", "acme/web", *setup,
+        "--claim-id", "obs",
+        "--expected-fingerprint", claim_fingerprint(obs),
+        "--statement", "Linter uses ruff.",
+        "--reason", "Config switched to ruff.",
+        "--ref", "issue:101",
+        "--json",
+        command="challenge",
+    )
+    assert (code, err) == (0, "")
+    op_edit = json.loads(out)
+    assert (op_edit["ok"], op_edit["command"], op_edit["target_state"]) == (True, "challenge", "conflicting")
+    assert (op_edit["human_review_required"], op_edit["protected_reasons"]) == (False, [])
+    assert op_edit["prior"]["statement"] == "Linter runs flake8."
+    assert op_edit["record"]["state"] == "conflicting"
+    assert op_edit["record"]["source"]["actor"] == "maxharris1"
+    assert op_edit["record"]["evidence"][0]["summary"] == (
+        "Prior: Linter runs flake8. | Reason: Config switched to ruff."
+    )
+
+    code, human, err = _cli(
+        capsys,
+        "--caller", "driver-user", "--role", "driver", "--repo", "acme/web", *setup,
+        "--claim-id", "ver",
+        "--expected-fingerprint", claim_fingerprint(verified),
+        "--statement", "CI also runs ruff.",
+        "--reason", "Observed in workflow file.",
+        "--ref", "scan:1",
+        command="challenge",
+    )
+    assert (code, err) == (0, "")
+    lines = human.splitlines()
+    assert lines[0].startswith("challenge  ver v1 -> challenge:")
+    assert lines[0].endswith("  fact.ci  code_observation  target=active")
+    assert "  prior: CI requires pytest." in lines
+    assert "  statement: CI also runs ruff." in lines
+    assert "  source: code_observation by driver-user (scan:1)" in lines
+    assert "  evidence: Prior: CI requires pytest. | Reason: Observed in workflow file." in lines
+    assert "  human review required: yes" in lines
+
+    code, out, _ = _cli(
+        capsys, "--caller", "maxharris1", "--repo", "acme/web", *setup,
+        "--claim-key", "fact.ci", "--include", "conflicting", "--json",
+    )
+    assert code == 0
+    by_status = {item["status"]: item for item in json.loads(out)["claims"]}
+    assert by_status["current"]["claim_id"] == "ver"
+    assert by_status["withheld"]["withheld_reason"] == "conflicting"
+    assert by_status["current"]["why_current"]["conflicts"] == [by_status["withheld"]["claim_id"]]
+
+
+def test_cli_stale_edit_is_refused(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    prior = _unprotected_claim("fact1", ClaimScope.for_project(web), statement="Original fact.")
+    setup, db = _cli_setup(tmp_path, prior)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+    fp1 = claim_fingerprint(prior)
+
+    code, out, err = _cli(
+        capsys, *base, "--claim-id", "fact1", "--expected-fingerprint", fp1,
+        "--statement", "Updated fact.", "--reason", "Correction.", "--ref", "pr:1", "--json",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    rec2 = json.loads(out)
+    before = db.read_bytes()
+
+    stale_cases = [
+        ("supersede", "fact1", fp1, []),
+        ("challenge", "fact1", fp1, []),
+        ("supersede", rec2["record"]["claim_id"], rec2["record_fingerprint"], ["--expected-version", "1"]),
+        ("challenge", rec2["record"]["claim_id"], rec2["record_fingerprint"], ["--expected-version", "1"]),
+    ]
+    for cmd, cid, fp, extra in stale_cases:
+        args = [
+            *base, "--claim-id", cid, "--expected-fingerprint", fp, *extra,
+            "--statement", "Stale write.", "--reason", "Race.", "--ref", "pr:2",
+        ]
+        code, out, err = _cli(capsys, *args, "--json", command=cmd)
+        assert (code, err) == (1, "")
+        refusal = json.loads(out)
+        assert (refusal["ok"], refusal["command"], refusal["error"]["code"]) == (False, cmd, "stale-edit")
+
+        code, human_out, human_err = _cli(capsys, *args, command=cmd)
+        assert (code, human_out) == (1, "")
+        assert human_err == f"orch knowledge {cmd}: refused (stale-edit): {refusal['error']['message']}\n"
+        assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("cmd", "target", "scope_args", "extra_args", "code"),
+    [
+        ("challenge", "mine", ["--caller", "maxharris1", "--repo", "stranger/app"], [], "foreign-project"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "stranger/app"], [], "foreign-project"),
+        ("challenge", "mine", ["--caller", "maxharris1", "--project", "repo:nobody:nothing"], [], "foreign-project"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--project", "repo:nobody:nothing"], [], "foreign-project"),
+        ("challenge", "mine", ["--caller", "stranger", "--repo", "acme/web"], [], "untrusted-caller"),
+        ("supersede", "mine", ["--caller", "stranger", "--repo", "acme/web"], [], "untrusted-caller"),
+        ("supersede", "mine", ["--caller", "driver-user", "--role", "driver", "--repo", "acme/web"],
+         ["--evidence", "bogus", "", ""], "untrusted-caller"),
+        ("challenge", "mine", ["--caller", "maxharris1", "--repo", "acme/web", "--owner", "someone-else"],
+         [], "foreign-owner"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web", "--owner", "someone-else"],
+         [], "foreign-owner"),
+        ("challenge", "foreign", ["--caller", "maxharris1", "--repo", "acme/web"], [], "claim-unavailable"),
+        ("supersede", "foreign", ["--caller", "maxharris1", "--repo", "acme/web"], [], "claim-unavailable"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--authority", "approved_intent", "--base-revision", "abcdef1234567"], "unsupported-policy-change"),
+        ("supersede", "policy", ["--caller", "maxharris1", "--repo", "acme/web"], [], "unsupported-policy-change"),
+        ("supersede", "policy", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--base-revision", "0000000000000"], "unsupported-policy-change"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--evidence", "bogus", "loc", "summary"], "invalid-edit"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--evidence", "test_run", "   ", "summary"], "invalid-edit"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--authority", "code_observation"], "invalid-edit"),
+    ],
+)
+def test_cli_edit_refusals_are_structured_and_leak_nothing(
+    tmp_path: Path, capsys, cmd, target, scope_args, extra_args, code
+):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    mine = _unprotected_claim("mine", scope, statement="Restricted fact mine.")
+    policy = _claim("policy", scope, claim_key="policy.gate", statement="Restricted gate rule.")
+    setup, db = _cli_setup(tmp_path, mine, policy)
+    fingerprints = {
+        "mine": claim_fingerprint(mine),
+        "policy": claim_fingerprint(policy),
+        "foreign": "a" * 64,
+    }
+    before = db.read_bytes()
+    args = [
+        *scope_args, *setup,
+        "--claim-id", target,
+        "--expected-fingerprint", fingerprints[target],
+        "--statement", "Attempted change.",
+        "--reason", "Should refuse.",
+        "--ref", "pr:9",
+        *extra_args,
+    ]
+
+    status, out, err = _cli(capsys, *args, "--json", command=cmd)
+    assert (status, err) == (1, "")
+    refusal = json.loads(out)
+    assert (refusal["ok"], refusal["command"], refusal["error"]["code"]) == (False, cmd, code)
+    assert set(refusal) == {"ok", "command", "error"}
+
+    status, human_out, human_err = _cli(capsys, *args, command=cmd)
+    assert (status, human_out) == (1, "")
+    assert human_err == f"orch knowledge {cmd}: refused ({code}): {refusal['error']['message']}\n"
+    for text in (out, human_err):
+        assert _FOREIGN_STATEMENT not in text
+        assert "Restricted gate rule." not in text
+        assert "Restricted fact mine." not in text
+    assert db.read_bytes() == before
+
+
+def test_cli_backed_promotion_succeeds(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    ev1 = _unprotected_claim("ev1", scope, claim_key="fact.one", statement="Fact one.")
+    ev2 = _unprotected_claim("ev2", scope, claim_key="fact.two", statement="Fact two.")
+    setup, _db = _cli_setup(tmp_path, ev1, ev2)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+
+    code, out, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", "ev1",
+        "--expected-fingerprint", claim_fingerprint(ev1),
+        "--statement", "Promoted fact one.",
+        "--reason", "Backed by test suite.",
+        "--ref", "pr:77",
+        "--authority", "approved_intent",
+        "--base-revision", "abcdef1234567",
+        "--evidence", "test_run", "tests/t.py::test_ok", "Verified by CI",
+        "--json",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    promoted = json.loads(out)
+    assert (promoted["ok"], promoted["command"], promoted["target_state"]) == (True, "supersede", "superseded")
+    assert (promoted["human_review_required"], promoted["protected_reasons"]) == (True, ["approved-intent"])
+    assert promoted["record"]["authority"] == "approved_intent"
+    assert len(promoted["record"]["evidence"]) == 2
+    assert promoted["record"]["evidence"][0]["summary"] == (
+        "Prior: Fact one. | Reason: Backed by test suite. | Protected: approved-intent"
+    )
+    assert promoted["record"]["evidence"][1] == {
+        "digest": None,
+        "kind": "test_run",
+        "locator": "tests/t.py::test_ok",
+        "observed_at": None,
+        "summary": "Verified by CI",
+    }
+
+    code, human, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", "ev2",
+        "--expected-fingerprint", claim_fingerprint(ev2),
+        "--statement", "Promoted fact two.",
+        "--reason", "Backed by test suite.",
+        "--ref", "pr:78",
+        "--authority", "approved_intent",
+        "--base-revision", "abcdef1234567",
+        "--evidence", "test_run", "tests/t.py::test_ok", "Verified by CI",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    assert "  evidence: Verified by CI\n" in human
+    assert "  human review required: yes (approved-intent)\n" in human
+    assert "  fingerprint: " in human
+
+    code, out, _ = _cli(capsys, *base, "--claim-id", promoted["record"]["claim_id"], "--json")
+    assert code == 0
+    (inspected,) = json.loads(out)["claims"]
+    assert inspected["claim"]["authority"] == "approved_intent"
+    assert len(inspected["claim"]["evidence"]) == 2
+
+
+def test_cli_knowledge_usage_and_setup_errors(tmp_path: Path, capsys, monkeypatch):
+    from lib.cli import USAGE, main
+
+    assert "  knowledge        " in USAGE
+    assert "knowledge inspect --caller ID" in USAGE
+    assert "knowledge challenge --caller ID" in USAGE
+    assert "knowledge supersede --caller ID" in USAGE
+    assert main(["knowledge"]) == 2
+    setup, _db = _cli_setup(tmp_path)
+    orch_args = setup[:2]
+
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    code, out, err = _cli(capsys, "--caller", "maxharris1", "--repo", "acme/web", *orch_args)
+    assert (code, out) == (2, "")
+    assert "pass --db or set ORCH_DB" in err
+
+    edit_args = [
+        "--caller", "maxharris1", "--repo", "acme/web", *orch_args,
+        "--claim-id", "c1", "--expected-fingerprint", "a" * 64,
+        "--statement", "New.", "--reason", "Why.", "--ref", "pr:1",
+    ]
+    missing = tmp_path / "missing.sqlite"
+    for cmd in ("challenge", "supersede"):
+        code, out, err = _cli(capsys, *edit_args, command=cmd)
+        assert (code, out) == (2, "")
+        assert "pass --db or set ORCH_DB" in err
+
+        code, out, _ = _cli(capsys, *edit_args, "--db", str(missing), "--json", command=cmd)
+        assert code == 1
+        assert json.loads(out)["error"]["code"] == "store-unavailable"
+        assert not missing.exists()
+
+    code, out, _ = _cli(capsys, "--caller", "maxharris1", "--repo", "acme/web", *orch_args, "--db", str(missing), "--json")
+    assert code == 1
+    assert json.loads(out)["error"]["code"] == "store-unavailable"
+    assert not missing.exists()
+
+    bad = tmp_path / "bad.yml"
+    bad.write_text("projects: nope\n", encoding="utf-8")
+    code, _, _ = _cli(capsys, "--caller", "maxharris1", "--repo", "acme/web", "--orch", str(bad), "--db", str(missing))
+    assert code == 2
+
+
+def _reconstruct_reason(evidence_items: list[dict[str, object]]) -> str:
+    parts: list[str] = []
+    for index, item in enumerate(evidence_items):
+        if item["kind"] != "decision_record":
+            continue
+        summary = str(item["summary"])
+        marker = " | Reason: " if index == 0 else "Reason: "
+        if marker not in summary:
+            continue
+        body = summary.split(marker, 1)[1]
+        if " | Protected: " in body:
+            body = body.rsplit(" | Protected: ", 1)[0]
+        if " | Part " in body:
+            body = body.rsplit(" | Part ", 1)[0]
+        parts.append(body)
+    return "".join(parts)
+
+
+@pytest.mark.parametrize("cmd", ["challenge", "supersede"])
+def test_cli_long_reason_is_persisted_in_full_without_truncation(tmp_path: Path, capsys, cmd: str):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    long_reason = "A" * 1200 + " FINAL_REASON"
+    boundary_reason = "B" * 965 + " FINAL_REASON"
+
+    for name, reason in (("long", long_reason), ("boundary", boundary_reason)):
+        sub = tmp_path / name
+        sub.mkdir()
+        prior = _unprotected_claim("fact1", scope, claim_key="fact.temp", statement="Temporary instruction.")
+        setup, db = _cli_setup(sub, prior)
+        base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+
+        code, out, err = _cli(
+            capsys,
+            *base,
+            "--claim-id", "fact1",
+            "--expected-fingerprint", claim_fingerprint(prior),
+            "--statement", "Corrected temporary instruction.",
+            "--ref", "issue:7",
+            "--reason", reason,
+            "--json",
+            command=cmd,
+        )
+        assert (code, err) == (0, "")
+        payload = json.loads(out)
+        evidence = payload["record"]["evidence"]
+        assert all(len(item["summary"]) <= 1024 for item in evidence)
+        assert _reconstruct_reason(evidence) == reason
+        assert any("FINAL_REASON" in item["summary"] for item in evidence)
+
+        code, inspect_out, err = _cli(
+            capsys, *base, "--include", "superseded", "--include", "conflicting", "--json",
+        )
+        assert (code, err) == (0, "")
+        assert "FINAL_REASON" in inspect_out
+        inspected = {item["claim_id"]: item for item in json.loads(inspect_out)["claims"]}
+        assert _reconstruct_reason(inspected[payload["record"]["claim_id"]]["claim"]["evidence"]) == reason
+
+        with closing(sqlite3.connect(db)) as conn:
+            row = conn.execute(
+                "SELECT evidence_json FROM knowledge_claims WHERE claim_id = ?",
+                (payload["record"]["claim_id"],),
+            ).fetchone()
+        assert row is not None and "FINAL_REASON" in row[0]
+
+    over_dir = tmp_path / "over-limit"
+    over_dir.mkdir()
+    prior = _unprotected_claim("fact1", scope, claim_key="fact.temp", statement="Temporary instruction.")
+    setup, db = _cli_setup(over_dir, prior)
+    before = db.read_bytes()
+    code, out, err = _cli(
+        capsys,
+        "--caller", "maxharris1", "--repo", "acme/web", *setup,
+        "--claim-id", "fact1",
+        "--expected-fingerprint", claim_fingerprint(prior),
+        "--statement", "Corrected temporary instruction.",
+        "--ref", "issue:7",
+        "--reason", "Z" * 4097,
+        "--json",
+        command=cmd,
+    )
+    assert (code, err) == (1, "")
+    assert json.loads(out)["error"]["code"] == "invalid-edit"
+    assert db.read_bytes() == before
+
+
+def test_long_reason_with_long_prior_and_protected_backing_preserves_full_reason(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    op = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+
+    long_prior = _unprotected_claim(
+        "long-prior", ClaimScope.for_project(alpha), claim_key="fact.long", statement="S" * 2000,
+    )
+    store = _store(tmp_path, long_prior, name="medium.sqlite")
+    medium_reason = "M" * 680 + " END_MEDIUM"
+    edit = supersede_knowledge(
+        op, store, claim_id=long_prior.claim_id, expected_fingerprint=claim_fingerprint(long_prior),
+        statement="Shortened.", reason=medium_reason, ref="issue:8", now=T2,
+    )
+    (ev,) = edit.record.evidence
+    assert len(ev.summary) <= 1024
+    assert ev.summary.endswith(f" | Reason: {medium_reason}")
+
+    protected = _claim("max-prot", ClaimScope.for_project(alpha), claim_key="credential.rotate", statement="Rotate " + "x" * 2000)
+    backing = ClaimEvidence(kind="test_run", locator="tests/t.py::test_ok", summary="verified")
+    store2 = _store(tmp_path, protected, name="max.sqlite")
+    max_reason = "R" * 4080 + "   TAIL_REASON_4096"[:16]
+    assert len(max_reason) == 4096
+    edit2 = supersede_knowledge(
+        op, store2, claim_id=protected.claim_id, expected_fingerprint=claim_fingerprint(protected),
+        statement="Rotate weekly.", reason=max_reason, ref="pr:99", now=T2,
+        base_revision="abcdef1234567", supporting_evidence=(backing,),
+    )
+    assert all(len(item.summary) <= 1024 for item in edit2.record.evidence)
+    assert edit2.record.evidence[0].summary.endswith(
+        " | Protected: approved-doc,approved-intent,protected-key:credential."
+    )
+    assert edit2.record.evidence[-1] == backing
+    decision_payload = [{"kind": item.kind, "summary": item.summary} for item in edit2.record.evidence[:-1]]
+    assert _reconstruct_reason(decision_payload) == max_reason
+
+
+def test_cli_edits_preserve_expiry_of_time_limited_claims(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    expires_at = datetime(2099, 1, 1, tzinfo=timezone.utc)
+    reg = ProjectIdentityRegistry.empty().register_project(web).bind_repo(web, "acme/web", trusted_ref="main")
+    query = ClaimResolutionQuery(requester_repo="acme/web")
+
+    sup_dir = tmp_path / "supersede"
+    sup_dir.mkdir()
+    prior = _unprotected_claim(
+        "fact1", scope, claim_key="fact.temp", statement="Temporary instruction.", expires_at=expires_at,
+    )
+    setup, db = _cli_setup(sup_dir, prior)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+    assert KnowledgeStore(db).read(query, registry=reg, now=expires_at).active == ()
+
+    code, out, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", "fact1",
+        "--expected-fingerprint", claim_fingerprint(prior),
+        "--statement", "Corrected temporary instruction.",
+        "--ref", "issue:7",
+        "--reason", "Correct typo",
+        "--json",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert payload["record"]["expires_at"] == "2099-01-01T00:00:00+00:00"
+
+    before_exp = KnowledgeStore(db).read(query, registry=reg, now=expires_at - timedelta(seconds=1))
+    assert [claim.statement for claim in before_exp.active] == ["Corrected temporary instruction."]
+    at_exp = KnowledgeStore(db).read(query, registry=reg, now=expires_at)
+    assert at_exp.active == ()
+    assert [item.claim.claim_id for item in at_exp.expired] == [payload["record"]["claim_id"]]
+
+    code, inspect_out, err = _cli(capsys, *base, "--json")
+    assert (code, err) == (0, "")
+    (inspected,) = json.loads(inspect_out)["claims"]
+    assert inspected["why_current"]["freshness"] == "valid-until-expiry"
+    assert inspected["why_current"]["expires_at"] == "2099-01-01T00:00:00+00:00"
+
+    chal_dir = tmp_path / "challenge"
+    chal_dir.mkdir()
+    prior_c = _unprotected_claim(
+        "fact1", scope, claim_key="fact.temp", statement="Temporary instruction.", expires_at=expires_at,
+    )
+    setup_c, db_c = _cli_setup(chal_dir, prior_c)
+    code, out, err = _cli(
+        capsys,
+        "--caller", "maxharris1", "--repo", "acme/web", *setup_c,
+        "--claim-id", "fact1",
+        "--expected-fingerprint", claim_fingerprint(prior_c),
+        "--statement", "Disputed temporary instruction.",
+        "--ref", "issue:7",
+        "--reason", "Dispute temporary guidance",
+        "--json",
+        command="challenge",
+    )
+    assert (code, err) == (0, "")
+    chal_payload = json.loads(out)
+    assert chal_payload["record"]["expires_at"] == "2099-01-01T00:00:00+00:00"
+    at_exp_c = KnowledgeStore(db_c).read(query, registry=reg, now=expires_at)
+    assert at_exp_c.conflicting == ()
+    assert {item.claim.claim_id for item in at_exp_c.expired} == {"fact1", chal_payload["record"]["claim_id"]}

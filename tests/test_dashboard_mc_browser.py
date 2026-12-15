@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import contextlib
+import concurrent.futures
 import functools
 import http.server
 import html
 import json
 import os
 import re
+import socket
+import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -21,9 +25,11 @@ from lib.dashboard import _blocked_by, render_pages, tickets_json, write_snapsho
 from lib.dashboard_evals import evals_json
 from lib.dashboard_pages import backlog, inbox, mc_shell
 from lib.schema import EFFORTS
+from scripts import verify_dashboard
 from tests import test_dashboard_machine as machine_test
 from tests import test_dashboard_mc_accounts as accounts_test
 from tests import test_dashboard_tickets as tickets_test
+from tests import test_verify_dashboard as verifier
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
@@ -585,6 +591,109 @@ SLOTS = r"""
   };
 })()
 """
+
+
+verify_lane = verifier.lane
+
+
+def test_signed_in_journey_observes_ticket_7_failed_qa_proof(tmp_path: Path) -> None:
+    evidence = tmp_path / "evidence"
+    code, report = verifier.verify(
+        "--out-dir", evidence, "--timeout", "120", timeout=480, TMPDIR=str(tmp_path), QA_LANE_PACK="missing.json"
+    )
+    print(json.dumps(report))
+    assert code == 0 and report["ok"] is True and report["stage"] == "journey"
+    assert report["qa_run"] == "7" * 32
+    assert (report["selected_scenario_id"], report["proof_scenario_id"], report["proof_criterion_id"]) == (
+        "qa-2", "qa-2", "ac-2")
+    assert report["viewport"] == "1440x900" and report["tested_revision"] and report["revision"]
+    assert 0 < report["time_to_first_proof_seconds"] < 120
+    shot = Path(report["screenshot"])
+    assert shot == evidence.resolve() / "after-screenshot.png"
+    assert shot.read_bytes()[16:24] == (1440).to_bytes(4, "big") + (900).to_bytes(4, "big")
+    assert json.loads(Path(report["browser_events"]).read_text()) == []
+    assert not list(tmp_path.glob("verify-dashboard-*"))
+    url = urllib.parse.urlsplit(report["url"])
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection((url.hostname, url.port), timeout=1)
+
+
+def _refused(url: str) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    try:
+        socket.create_connection((parts.hostname, parts.port), timeout=1).close()
+    except ConnectionRefusedError:
+        return True
+    return False
+
+
+def _healthy(url: str) -> bool:
+    with urllib.request.urlopen(url.rstrip("/") + "/status.json", timeout=5) as response:
+        return response.status == 200 and "generated_at" in json.load(response)
+
+
+@pytest.fixture
+def prebooted_lane(tmp_path: Path):
+    process = boot(tmp_path)
+    try:
+        yield process, ready_url(process, timeout=60).rstrip("/"), tmp_path / "lane"
+    finally:
+        process.kill()
+        process.wait()
+
+
+def _journey(tmp_path: Path, *args) -> dict:
+    code, report = verifier.verify(*args, "--timeout", "120", timeout=480, TMPDIR=str(tmp_path))
+    print(json.dumps(report))
+    assert code == 0 and report["ok"] is True and report["stage"] == "journey"
+    assert (report["selected_scenario_id"], report["proof_scenario_id"]) == ("qa-2", "qa-2")
+    return report
+
+
+def test_fresh_roots_repeat_and_run_concurrently_cleaning_up_only_owned_processes(
+    tmp_path: Path, prebooted_lane
+) -> None:
+    foreign, foreign_url, _ = prebooted_lane
+    roots = [tmp_path / f"root-{n}" for n in range(3)]
+    started = time.monotonic()
+    first = _journey(tmp_path, "--scratch-dir", roots[0], "--out-dir", tmp_path / "out-0")
+    assert 0.5 * (time.monotonic() - started) < first["time_to_first_proof_seconds"] < time.monotonic() - started
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        reports = [first, *pool.map(
+            lambda n: _journey(tmp_path, "--scratch-dir", roots[n], "--out-dir", tmp_path / f"out-{n}"), (1, 2))]
+    assert len({r["url"] for r in reports} | {foreign_url}) == 4
+    assert len({r["live_job"] for r in reports}) == 3
+    assert len({Path(r["screenshot"]).parent for r in reports}) == 3
+    for root in roots:
+        assert (root / "run/orch.db").is_file()
+    assert all(_refused(r["url"]) for r in reports)
+    assert not list(tmp_path.glob("verify-dashboard-chrome-*"))
+    ps = subprocess.run(["ps", "-Ao", "command"], capture_output=True, text=True, check=True).stdout
+    assert str(tmp_path) not in ps
+    assert foreign.poll() is None and _healthy(foreign_url)
+
+
+def test_adopted_prebooted_lane_outlives_the_journey(tmp_path: Path, prebooted_lane) -> None:
+    lane, url, lane_dir = prebooted_lane
+    before = {p.relative_to(lane_dir) for p in lane_dir.rglob("*")}
+    report = _journey(tmp_path, "--adopt-url", url, "--lane-dir", lane_dir, "--out-dir", tmp_path / "out")
+    assert report["url"] == url and report["time_to_first_proof_seconds"] > 0
+    assert lane.poll() is None and _healthy(url)
+    assert before <= {p.relative_to(lane_dir) for p in lane_dir.rglob("*")}
+
+
+def test_browser_answers_favicon_and_blocks_non_loopback_requests(verify_lane) -> None:
+    args, pages, requests = verify_lane
+    origin = args[1]
+    pages["/page"] = (200, "<script>fetch('http://192.0.2.1/x').catch(() => {})</script>")
+    with verify_dashboard.chrome(CHROME, (800, 600), 30) as browser:
+        browser.send("Page.navigate", url=f"{origin}/page")
+        browser.wait("document.readyState === 'complete'", "page")
+        assert browser.evaluate("fetch('/favicon.ico').then(r => r.status)") == 204
+        browser.wait("new Promise(done => setTimeout(() => done(true), 200))", "settle")
+    assert ("GET", "/page") in requests and ("GET", "/favicon.ico") not in requests
+    assert {"kind": "blocked", "url": "http://192.0.2.1/x"} in browser.events
+    assert browser.process.poll() is not None
 
 
 @pytest.fixture
@@ -1300,6 +1409,7 @@ TICKET_VIEWS = r"""
 (() => ({
   board: document.querySelector('.mc-tk-board').checkVisibility(),
   table: document.querySelector('.mc-tk-table').checkVisibility(),
+  tree: document.querySelector('#mc-tt').checkVisibility(),
   pressed: [...document.querySelectorAll('#mc-tk-views button')]
     .map(b => [b.getAttribute('data-tk-view'), b.getAttribute('aria-pressed')]),
   rows: document.querySelectorAll('.mc-tk-table tbody tr[data-row]').length,
@@ -1341,8 +1451,11 @@ def _pick_view(chrome: _Chrome, view: str) -> dict:
 
 
 def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Path) -> None:
-    board_pressed = [["board", "true"], ["table", "false"]]
-    table_pressed = [["board", "false"], ["table", "true"]]
+    def check_view(seen: dict, active: str) -> None:
+        views = ("board", "table", "tree")
+        assert [v for v in views if seen[v]] == [active], seen
+        assert seen["pressed"] == [[v, str(v == active).lower()] for v in views], seen
+
     with _chrome(tmp_path) as (chrome, site):
         _open(chrome, site, "tickets.html")
         chrome.run("window.__marker = 1; true")
@@ -1350,16 +1463,40 @@ def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Pa
         picked = _pick_view(chrome, "table")
         _open(chrome, site, "tickets.html")
         reloaded = chrome.run(TICKET_VIEWS)
+        tree = _pick_view(chrome, "tree")
+        _open(chrome, site, "tickets.html")
+        tree_reloaded = chrome.run(TICKET_VIEWS)
         _pick_view(chrome, "board")
         _open(chrome, site, "tickets.html")
         back = chrome.run(TICKET_VIEWS)
-    assert (start["board"], start["table"], start["pressed"]) == (True, False, board_pressed), start
+    check_view(start, "board")
     assert start["rows"] > 0, start
-    assert (picked["board"], picked["table"], picked["pressed"]) == (False, True, table_pressed), picked
+    check_view(picked, "table")
     assert (picked["marker"], picked["navigations"]) == (True, 1), picked
-    assert (reloaded["board"], reloaded["table"], reloaded["pressed"]) == (False, True, table_pressed), reloaded
+    check_view(reloaded, "table")
     assert not reloaded["marker"], reloaded
-    assert (back["board"], back["table"], back["pressed"]) == (True, False, board_pressed), back
+    check_view(tree, "tree")
+    check_view(tree_reloaded, "tree")
+    check_view(back, "board")
+
+
+def test_tree_labels_stay_at_the_left_as_the_timeline_scrolls(tmp_path: Path) -> None:
+    pack = Path(__file__).parent / "fixtures/dashboard_tree/status.json"
+    with _chrome(tmp_path, width=900, overlay=json.loads(pack.read_text())) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        _pick_view(chrome, "tree")
+        geometry = chrome.run("""
+          (() => {
+            const box = document.querySelector('.mc-tt-scroll');
+            const labels = [...box.querySelectorAll('.mc-tt-label')];
+            const left = box.getBoundingClientRect().left;
+            const now = box.querySelector('.mc-tt-now');
+            box.scrollLeft = 310;
+            return [box.scrollLeft, now.offsetWidth, now.offsetHeight === box.scrollHeight,
+                    labels.map(n => [n.getBoundingClientRect().left - left, n.offsetWidth])];
+          })()
+        """)
+    assert geometry == [310, 276, True, [[0, 226]] * 4]
 
 
 def _paint_under_a_pinned_clock(chrome: _Chrome, site: _Site) -> None:
@@ -3000,3 +3137,85 @@ def test_redrawing_the_report_keeps_still_frames_under_reduced_motion(tmp_path: 
     assert set(first) == {"caret", "band"}
     assert all(strip["lit"] for strip in first.values()), first
     assert after == first
+
+
+TREE_PACK = Path(__file__).parent / "fixtures/dashboard_tree/status.json"
+TREE_STRIPS = r"""
+Object.fromEntries([...document.querySelectorAll('#mc-tt canvas.px')]
+  .map(c => [c.getAttribute('data-px-key'), c.toDataURL()]))
+"""
+TILE_204 = "document.querySelector('a.mc-tt-tile[data-ticket=\"maxharris1/factory#204\"]')"
+
+
+def _open_tree(chrome, site) -> None:
+    _open(chrome, site, "tickets.html")
+    _pick_view(chrome, "tree")
+
+
+@pytest.mark.parametrize("reduced", [False, True], ids=["motion", "reduced"])
+def test_only_the_in_progress_strips_move(tmp_path: Path, reduced: bool) -> None:
+    with _chrome(tmp_path, overlay=json.loads(TREE_PACK.read_text()), reduced=reduced) as (chrome, site):
+        _open_tree(chrome, site)
+        first = chrome.run(TREE_STRIPS)
+        time.sleep(1)
+        later = chrome.run(TREE_STRIPS)
+    assert len(first) == 9 and "maxharris1/factory#207" not in first and len(set(first.values())) > 1
+    moved = {key for key in first if later[key] != first[key]}
+    assert moved == (set() if reduced else {"maxharris1/factory#204", "maxharris1/factory#231"})
+
+
+def test_a_poll_that_moves_another_ticket_keeps_the_tile_and_its_strip_running(tmp_path: Path) -> None:
+    with _chrome(tmp_path, overlay=json.loads(TREE_PACK.read_text()), clock=True) as (chrome, site):
+        _open_tree(chrome, site)
+        chrome.run(f"window.__clock = 9000; window.__tile = {TILE_204}; "
+                   "window.__scroll = document.querySelector('.mc-tt-scroll'); true")
+        time.sleep(0.3)
+        before = chrome.run(TREE_STRIPS)
+        site.snapshot["tree"]["chains"][1]["tickets"][1]["state"] = "progress"
+        site.next_snapshot()
+        chrome.wait_for("document.querySelector('.mc-tt-scroll') !== window.__scroll", "tree redrawn by a poll")
+        time.sleep(0.3)
+        after = chrome.run(TREE_STRIPS)
+        kept = chrome.run(f"{TILE_204} === window.__tile && window.__tile.isConnected")
+        chrome.run("window.__clock = 9500; true")
+        time.sleep(0.3)
+        moved = chrome.run(TREE_STRIPS)
+    key = "maxharris1/factory#204"
+    assert kept
+    assert after[key] == before[key]
+    assert moved[key] != before[key]
+
+
+TILE_BOXES = r"""
+(() => {
+  const box = n => { const r = n.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top),
+    Math.round(r.width), Math.round(r.height)]; };
+  const tile = document.querySelector('a.mc-tt-tile[data-ticket="maxharris1/factory#205"]');
+  const title = tile.querySelector('.mc-tt-title'), id = tile.querySelector('.mc-tt-id');
+  return {
+    tile: box(tile), strip: box(tile.querySelector('canvas.px')), now: box(document.querySelector('.mc-tt-now')),
+    t204: box(document.querySelector('a.mc-tt-tile[data-ticket="maxharris1/factory#204"]')),
+    titleLines: Math.round(title.getBoundingClientRect().height / parseFloat(getComputedStyle(title).lineHeight)),
+    titleInside: title.getBoundingClientRect().bottom <= tile.getBoundingClientRect().bottom,
+    idClipped: id.scrollWidth > id.clientWidth && getComputedStyle(id).textOverflow === 'ellipsis',
+    idInside: id.getBoundingClientRect().right <= tile.getBoundingClientRect().right,
+    dashed: getComputedStyle(document.querySelector('a.mc-tt-tile[data-state="not-started"]')).outlineStyle,
+  };
+})()
+"""
+
+
+def test_long_titles_clip_at_two_lines_and_long_labels_end_with_an_ellipsis(tmp_path: Path) -> None:
+    pack = json.loads(TREE_PACK.read_text())
+    ticket = pack["tree"]["chains"][0]["tickets"][4]
+    ticket["title"] = "Draw the lines between every pair of tiles that depend on each other " * 2
+    ticket["label"] = "a-very-long-repository-name-for-this-test#205"
+    with _chrome(tmp_path, overlay=pack) as (chrome, site):
+        _open_tree(chrome, site)
+        seen = chrome.run(TILE_BOXES)
+    assert seen["tile"][2:] == [236, 88] and seen["t204"][2:] == [236, 88], seen
+    assert seen["strip"] == [*seen["tile"][:2], 236, 12], seen
+    assert seen["now"][0] < seen["t204"][0] and seen["t204"][0] + 236 < seen["now"][0] + seen["now"][2], seen
+    assert seen["titleLines"] == 2 and seen["titleInside"], seen
+    assert seen["idClipped"] and seen["idInside"], seen
+    assert seen["dashed"] == "dashed", seen

@@ -253,6 +253,7 @@ class UnitOutcome:
     delivery_status: DeliveryStatus
     verified_delivery: bool
     first_review_verdict: Literal["approve", "revise", "unknown"]
+    first_review_work_key: str | None
     has_filed_followup: bool
     first_approval_bucket: FirstApprovalBucket
     escape_status: EscapeStatus
@@ -880,7 +881,7 @@ def _parse_row(
         known_tokens = None
         cost_estimated = False
         unknown_price = False
-        row_status = "pending"
+        row_status = "running"
         if shipped_at is not None and cutoff_ts is not None and shipped_at > cutoff_ts:
             shipped_at = None
             post_ship_source = None
@@ -1487,6 +1488,7 @@ def _evaluate_unit(
     if verdict_candidates:
         verdict_candidates.sort()
         first_review_verdict: Literal["approve", "revise", "unknown"] = verdict_candidates[0][3]
+        first_review_work_key: str | None = verdict_candidates[0][2]
     else:
         inline_verdicts = [
             (r.attempt, r.started_at if r.started_at is not None else math.inf, r.work_key or "", r.first_review_verdict)
@@ -1497,8 +1499,10 @@ def _evaluate_unit(
         if inline_verdicts:
             inline_verdicts.sort()
             first_review_verdict = inline_verdicts[0][3]
+            first_review_work_key = inline_verdicts[0][2] or None
         else:
             first_review_verdict = "unknown"
+            first_review_work_key = None
 
     has_filed_followup = (
         any((unit.project, wk) in followup_keys for wk in unit.work_keys)
@@ -1590,6 +1594,7 @@ def _evaluate_unit(
         delivery_status=delivery_status,
         verified_delivery=delivery_status == "verified",
         first_review_verdict=first_review_verdict,
+        first_review_work_key=first_review_work_key,
         has_filed_followup=has_filed_followup,
         first_approval_bucket=first_approval_bucket,
         escape_status=escape_status,
@@ -2853,7 +2858,7 @@ def from_snapshot(
                     continue
                 route_state = traced_attempt.get("route", UNKNOWN)
                 crossed = bool(tel.get("crossed_cutoff"))
-                status = "pending" if crossed else ("failed" if jstate == "failed" else "complete")
+                status = "running" if crossed else ("failed" if jstate == "failed" else "complete")
                 started = tel.get("started_at") if tel.get("started_at") is not None else (jcreated or ticket_start)
                 finished = None if crossed else (tel.get("finished_at") if tel.get("finished_at") is not None else ship_ts)
                 if started is not None and finished is not None and finished < started:
@@ -2995,7 +3000,12 @@ def from_snapshot(
                 finished = None if finished_after_cutoff else raw_finished
                 if started is not None and finished is not None and finished < started:
                     finished = started
-                row_status = "failed" if (is_lost or (jstate == "failed" and not finished_after_cutoff)) else "pending"
+                if is_lost or (jstate == "failed" and not finished_after_cutoff):
+                    row_status = "failed"
+                elif tel.get("started_at") is not None and finished is None:
+                    row_status = "running"
+                else:
+                    row_status = "pending"
                 rows.append(
                     {
                         "event_id": f"{project}:{tid}:{jid}:{pos}",

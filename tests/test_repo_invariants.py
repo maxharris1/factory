@@ -128,6 +128,7 @@ def test_validate_factory_pr_title_accepts_valid(title: str) -> None:
     [
         "",
         "feat(dispatch): missing issue prefix",
+        "#5565: Integrated receipt rules, window-bounded escape rescission",
         "#115: badtype(dispatch): unknown conventional type",
         "#115: feat(dispatch) missing colon",
         "#115: feat(dispatch): line1\nline2",
@@ -737,8 +738,140 @@ def test_dependency_manifest_lint_allows_stdlib_first_party_and_canonical_names(
     assert inv.check_dependency_manifest(tmp_path) == []
 
 
+def test_gate_line_visibility_is_defined_once() -> None:
+    assert inv.check_gate_line_visibility(ROOT) == []
+
+
+def test_gate_line_visibility_lint_catches_the_publish_walker(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "feeder_gates.py").write_text(
+        "def visible_gate_entries(body):\n    return ()\n",
+        encoding="utf-8",
+    )
+    (lib / "initiative_publish.py").write_text(
+        "_HIDDEN_BLOCKS = (\"fence\", \"code_block\", \"html_block\", \"blockquote_open\")\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_gate_line_visibility(tmp_path)
+    assert errors == [
+        "lib/initiative_publish.py:1: gate-line visibility copied here; "
+        "use `lib.feeder_gates.visible_gate_entries`"
+    ]
+
+
 def test_private_import_ratchet_holds_for_repo() -> None:
     assert inv.check_private_import_ratchet(ROOT) == []
+
+
+def test_knowledge_scope_sql_is_written_once() -> None:
+    assert inv.check_knowledge_scope_sql(ROOT) == []
+
+
+def test_knowledge_scope_sql_lint_catches_the_retrieval_copy(tmp_path: Path) -> None:
+    copied = tmp_path / "lib"
+    copied.mkdir()
+    (copied / "knowledge_store.py").write_text(
+        "def scope_filter_clauses(project, query):\n"
+        "    return f\"{project} AND scope_kind = 'project'\"\n",
+        encoding="utf-8",
+    )
+    (copied / "knowledge_retrieval.py").write_text(
+        "def _build_candidate_query(project, query):\n"
+        "    branches = [\"(d.project_id = ? AND d.scope_kind = 'project')\"]\n"
+        "    if query.ticket_id is not None:\n"
+        "        branches.append(\"(d.project_id = ? AND d.scope_kind = 'ticket' AND d.ticket_id = ?)\")\n"
+        "    return branches\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_knowledge_scope_sql(tmp_path)
+    assert any(
+        err.startswith("lib/knowledge_retrieval.py:2:") and "lib.knowledge_store.scope_filter_clauses" in err
+        for err in errors
+    )
+    assert not any("knowledge_store.py" in err for err in errors)
+
+
+def _scope_sql_repo(tmp_path: Path, retrieval: str) -> list[str]:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "knowledge_store.py").write_text(
+        "def scope_filter_clauses(project, query):\n"
+        "    return f\"{project} AND scope_kind = 'project'\"\n",
+        encoding="utf-8",
+    )
+    (lib / "knowledge_retrieval.py").write_text(retrieval, encoding="utf-8")
+    return inv.check_knowledge_scope_sql(tmp_path)
+
+
+def test_knowledge_scope_sql_lint_ignores_spacing(tmp_path: Path) -> None:
+    errors = _scope_sql_repo(
+        tmp_path,
+        "def _build_candidate_query(project, query):\n"
+        "    branches = [\"(d.project_id = ? AND d.scope_kind='project')\"]\n"
+        "    branches.append(\"(d.project_id = ? AND d.scope_kind\\t=  'ticket' AND d.ticket_id = ?)\")\n"
+        "    return branches\n",
+    )
+    assert [err.split(":")[:2] for err in errors] == [
+        ["lib/knowledge_retrieval.py", "2"],
+        ["lib/knowledge_retrieval.py", "3"],
+    ]
+    assert all("lib.knowledge_store.scope_filter_clauses" in err for err in errors)
+
+
+def test_knowledge_scope_sql_lint_catches_a_branch_appended_to_the_helper(tmp_path: Path) -> None:
+    errors = _scope_sql_repo(
+        tmp_path,
+        "from lib.knowledge_store import scope_filter_clauses\n"
+        "def _build_candidate_query(project, query):\n"
+        "    clauses = [expr for expr, _ in scope_filter_clauses(project, query)]\n"
+        "    if query.include_global:\n"
+        "        clauses.append(\"(d.project_id IS NULL AND d.scope_kind = 'global')\")\n"
+        "    return clauses\n",
+    )
+    assert [err.split(":")[:2] for err in errors] == [["lib/knowledge_retrieval.py", "5"]]
+
+
+def test_knowledge_scope_sql_lint_requires_the_helper(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "knowledge_store.py").write_text(
+        "def _build_read_query(project, query):\n"
+        "    return \"project_id = ? AND scope_kind ='project'\"\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_knowledge_scope_sql(tmp_path)
+    assert errors[0].startswith("lib/knowledge_store.py:2:")
+    assert errors[-1] == (
+        "lib/knowledge_store.py: define `scope_filter_clauses` here; "
+        "store reads and retrieval indexes both call it"
+    )
+
+
+def test_read_and_retrieval_queries_share_scope_clauses() -> None:
+    from lib.knowledge_claims import ClaimResolutionQuery
+    from lib.knowledge_retrieval import _build_candidate_query
+    from lib.knowledge_store import _build_read_query, scope_filter_clauses
+
+    query = ClaimResolutionQuery(
+        requester_repo="acme/web",
+        ticket_id="12",
+        subsystems=("lib/a",),
+        initiative_id="init",
+        owner_id="maxharris1",
+        include_global=True,
+    )
+    bare = scope_filter_clauses("proj-alpha", query)
+    qualified = scope_filter_clauses("proj-alpha", query, qualifier="d")
+    assert [params for _expr, params in qualified] == [params for _expr, params in bare]
+    read_sql, read_params = _build_read_query("proj-alpha", query)
+    assert read_params == tuple(param for _expr, params in bare for param in params)
+    for expr, _params in bare:
+        assert expr in read_sql
+    candidate_sql, candidate_params = _build_candidate_query('"fact"', "proj-alpha", "acme/web", query)
+    assert candidate_params == ('"fact"', "acme/web", *read_params)
+    for expr, _params in qualified:
+        assert f"({expr})" in candidate_sql
 
 
 def test_private_import_ratchet_counts_cross_module_private_names(tmp_path: Path) -> None:

@@ -15,6 +15,7 @@ from lib.feeder_gates import parse_gate_lines
 from lib.journeys import QaPlan, qa_plan
 from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, SKILL_DIRS, install_skills, load_pin, verify_pin
+from lib.split_coverage import claims_from_child
 from tests.test_feeder import BASE_SHA, issue
 
 SKILL_ROOT = ROOT / "skills" / "factory" / "feed-ticket"
@@ -96,7 +97,7 @@ def test_feed_ticket_skill_documents_intake_contract() -> None:
 
 
 def test_examples_pass_intake_and_name_real_paths() -> None:
-    ui, bug = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
+    ui, _, bug = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
     for example in (ui, bug):
         intake = parse_intake(example, ())
         gates = parse_gate_lines(example, "owner/repo")
@@ -110,6 +111,16 @@ def test_examples_pass_intake_and_name_real_paths() -> None:
     assert "## Design & UX Specification" in ui and "## Design" not in bug
     small = parse_intake(bug, ())
     assert small.ticket_type == "bug-fix" and not small.qa_criteria and not small.design_refs
+
+
+def test_mixed_example_gives_every_criterion_one_claim_and_standalone_examples_none() -> None:
+    ui, mixed, bug = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
+    intake = parse_intake(mixed, ())
+    assert not intake.defects and not intake.warnings and intake.plan_first is True
+    assert all((ROOT / path).is_file() for path in parse_gate_lines(mixed, "owner/repo").touches)
+    assert len(intake.qa_criteria) == 2
+    assert [claim.label for claim in claims_from_child("mixed", mixed)] == ["ac-1", "ac-2", "ac-3", "ac-4"]
+    assert claims_from_child("ui", ui) == claims_from_child("bug", bug) == ()
 
 
 def test_phone_example_retains_its_reference_and_both_pass_tests_in_the_brief() -> None:

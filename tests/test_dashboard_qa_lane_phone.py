@@ -14,7 +14,7 @@ import pytest
 
 from lib.dashboard import render_pages, tickets_json
 from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
-from tests.test_dashboard_qa_lane import JOB, REPLAY, RUN, STREAM, _frame
+from tests.test_dashboard_qa_lane import JOB, LANE, REPLAY, RUN, STREAM, _frame
 from tests.test_dashboard_qa_lane_checkpoints import CLOUD, RUNNING, _checkpoint, _end
 from tests.test_dashboard_qa_run import QA_SESSION, RUN_ID
 from tests.test_dashboard_story import LIVE_ROW, RUNNING as TICKET, _live_snapshot
@@ -143,7 +143,7 @@ return {
 """
 
 CHECKPOINT_PHONE = BOX + r"""
-const head = document.querySelector('#tk-view .ql-head'), pad = getComputedStyle(head);
+const head = document.querySelector('#tk-view .ql-head'), body = head.querySelector('.ql-head-body'), pad = getComputedStyle(body);
 const sel = document.querySelector('tr.qa-sel'), shown = n => n && n.checkVisibility();
 return {
   page: document.scrollingElement.scrollWidth,
@@ -154,7 +154,7 @@ return {
   selected: sel.querySelector('th').textContent,
   note: box(sel.querySelector('.qc-note')), inline: box(sel.querySelector('.qc-inline img')),
   open: box([...head.querySelectorAll('a')].filter(a => a.textContent === 'Open cloud session ↗' && shown(a))[0]),
-  inner: head.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight),
+  inner: body.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight),
   links: [...head.querySelectorAll('a')].filter(shown).length,
   afterItRan: document.querySelector('#tk-view').textContent.includes('after it ran'),
 }; })()
@@ -395,3 +395,186 @@ def test_timed_out_lane_keeps_its_notice_across_the_breakpoint(tmp_path: Path) -
             chrome.run("new Promise(r => setTimeout(() => r(true), 300))")
             seen = chrome.run("({notice: " + TIMED_OUT + ", head: !!document.querySelector('#tk-view .ql-head')})")
             assert seen == {"notice": True, "head": False}, (width, seen)
+
+
+RESULTS = (("qa-1", "verified"), ("qa-2", "failed"), ("qa-3", "verified"))
+
+
+def _reported_records() -> list[dict]:
+    records = []
+    for n, (scenario, result) in enumerate(RESULTS):
+        seq = 10 * (n + 1)
+        records += [{"kind": "scenario", "seq": seq, "ts": 1800000000 + seq, "id": scenario, "phase": "start"},
+                    _frame(seq + 1, "navigate")[1],
+                    {"kind": "scenario", "seq": seq + 2, "ts": 1800000002 + seq, "id": scenario, "phase": "end",
+                     "result": result}]
+    return records + [{"kind": "assistant", "seq": 50, "text": "qa-3 holds."}]
+
+
+HEADER = r"""(() => {
+const view = document.querySelector('#tk-view'), head = view.querySelector('.ql-head-replay');
+const style = n => getComputedStyle(n), state = head.querySelector('.ql-state');
+const heading = [...view.querySelectorAll('.ql-heading')], id = heading[0].querySelector('.ql-scen-id');
+const strip = head.firstElementChild, canvas = strip.querySelector('canvas.px');
+const tabs = [...view.querySelectorAll('.ql-tab')], now = view.querySelector('.ql-now');
+const words = [...view.querySelectorAll('.qa-panel')].find(p => p.textContent.startsWith('In its own words'));
+const plan = [...view.querySelectorAll('.qa-panel')].find(p => p.querySelector('.ql-plan'));
+return {
+  strip: [strip.className, canvas.getBoundingClientRect().height, canvas.getBoundingClientRect().top -
+          head.getBoundingClientRect().top],
+  state: [state.textContent, style(state).borderTopWidth, style(state).backgroundColor, style(state).color,
+          style(state).fontWeight],
+  headings: heading.length, size: style(heading[0]).fontSize, text: heading[0].textContent,
+  id: [id.textContent, style(id).fontSize, style(id).fontFamily.includes('Mono'), id === heading[0].firstChild],
+  chips: view.querySelectorAll('.ql-head-replay .chip.bad').length,
+  bar: [...head.querySelectorAll('.ql-bar span')].map(s => style(s).backgroundColor),
+  right: head.querySelector('.ql-head-right').textContent,
+  plan: plan.querySelector('.ql-panel-h').textContent,
+  transcript: (a => a && [a.textContent, a.getAttribute('href')])(words.querySelector('a.ql-transcript')),
+  now: now ? [!now.checkVisibility(), now.textContent] : null,
+  gap: view.querySelector('.ql-layout.ql-replay').getBoundingClientRect().top - head.getBoundingClientRect().bottom,
+  tabs: tabs.map(t => [t.textContent, t.getAttribute('aria-current'), style(t).boxShadow,
+                       !!t.querySelector('.ql-dot')]),
+  passes: view.textContent.includes('Passes when'),
+}; })()
+"""
+
+MUTED, GREEN, RED, CYAN, GREY = "rgb(139, 147, 184)", "rgb(158, 206, 106)", "rgb(247, 118, 142)", \
+    "rgb(125, 207, 255)", "rgb(65, 72, 104)"
+AMBER = "rgb(255, 158, 100)"
+JOB_ID = JOB.rsplit("/", 1)[1]
+
+
+def test_reported_replay_header_and_side_column_match_the_board(tmp_path: Path) -> None:
+    with _lane_page(tmp_path, 1280, 900, REPLAY, _reported_records()) as chrome:
+        _ready(chrome, "document.querySelectorAll('.ql-shot').length === 3 && "
+                       "document.querySelector('.ql-words').textContent.includes('qa-3 holds.')")
+        seen = chrome.run(HEADER)
+    assert seen["strip"] == ["ql-strip", 14, 0], seen
+    assert seen["state"] == ["REPORTED", "0px", "rgba(0, 0, 0, 0)", MUTED, "600"], seen
+    assert seen["headings"] == 1 and seen["size"] == "22px", seen
+    assert seen["text"] == "qa-3The arrow key turns the page" and not seen["passes"], seen
+    assert seen["id"] == ["qa-3", "13px", True, True] and seen["chips"] == 0, seen
+    assert seen["bar"] == [GREEN, RED, GREEN, AMBER], seen
+    assert "verdicts arrive" not in seen["right"] and "41s" in seen["right"], seen
+    assert seen["plan"] == "Plan4 of 4 done", seen
+    assert seen["transcript"] == ["full transcript", LANE_HASH + "&job=" + JOB_ID], seen
+    assert seen["now"][0], seen
+    assert seen["gap"] == 14, seen
+    (current, other) = seen["tabs"]
+    assert current == ["lane 1 · this change · reported", "page", f"{CYAN} 0px -2px 0px 0px inset", True], seen
+    assert other == ["lane 2 · before it · reported", None, "none", False], seen
+
+
+def test_running_replay_header_counts_the_scenario_and_says_what_it_is_doing(tmp_path: Path) -> None:
+    live = {**REPLAY, "state": "running", "lanes": [{**LANE, "state": "running"}, REPLAY["lanes"][1]],
+            "scenarios": [{k: v for k, v in s.items() if not k.endswith("result")} for s in REPLAY["scenarios"]]}
+    gate = threading.Event()
+    records = [*_reported_records()[:3],
+               {"kind": "scenario", "seq": 20, "ts": 1800000020, "id": "qa-2", "phase": "start"},
+               {**_frame(21, "error")[1], "detail": "Next failed"}]
+    try:
+        with _lane_page(tmp_path, 1280, 900, live, records, gate=gate) as chrome:
+            _ready(chrome, "document.querySelectorAll('.ql-shot').length === 2")
+            seen = chrome.run(HEADER)
+    finally:
+        gate.set()
+    assert seen["state"][0] == "RUNNING" and seen["state"][1:4] == ["0px", "rgba(0, 0, 0, 0)", GREEN], seen
+    assert seen["text"] == "qa-2On the last page, Next is disabledbrowser error" and seen["chips"] == 1, seen
+    assert seen["bar"] == [GREEN, CYAN, GREY, GREY], seen
+    assert "41s in" in seen["right"] and "last event" in seen["right"], seen
+    assert "scenario 2 of 4 · verdicts arrive when it reports" in seen["right"], seen
+    assert seen["now"] == [False, "qa-2 · running"], seen
+    assert seen["plan"] == "Plan1 of 4 done", seen
+
+
+SIGNED_OUT = r"""(() => {
+const view = document.querySelector('#tk-view'), button = view.querySelector('button');
+const style = getComputedStyle(button);
+return [view.querySelector('.rv-notice').textContent, button.textContent, button.className,
+        style.backgroundColor, style.borderTopColor];
+})()
+"""
+
+
+def test_signed_out_lane_asks_to_sign_in_with_the_page_button(tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(globals(), "QA_SESSION", {"body": {"signed_in": False, "qa_detail": True}})
+    with _lane_page(tmp_path, 1280, 900, REPLAY, _reported_records()) as chrome:
+        _ready(chrome, "!!document.querySelector('#tk-view button')")
+        seen = chrome.run(SIGNED_OUT)
+    assert seen == ["Sign in to watch this lane.", "Sign in with GitHub", "qa-act", "rgb(19, 20, 28)", GREY], seen
+
+PANEL_HI = "rgb(36, 40, 59)"
+LIVE_CLOUD = {**RUNNING, "lanes": [CLOUD]}
+
+CHECKPOINT_HEAD = BOX + r"""
+const view = document.getElementById('tk-view'), head = view.querySelector('.ql-head');
+const css = n => getComputedStyle(n), top = head.querySelector('.ql-top'), title = head.querySelector('h2');
+const words = [...top.children].map(n => [n.textContent, box(n).left, css(n).fontWeight, css(n).borderTopWidth]);
+const bar = head.querySelector('.qc-bar'), cells = [...bar.children].map(box);
+const open = [...head.querySelectorAll('a')].find(a => a.textContent === 'Open cloud session ↗' && a.checkVisibility());
+const sel = view.querySelector('tr.qa-sel'), shot = view.querySelector('.qa-left .qc-shot');
+const table = view.querySelector('.qc-table').closest('.qa-panel'), side = view.querySelector('.qa-left');
+return {
+  head: box(head), strip: box(head.querySelector('.ql-strip')), words,
+  canvas: (c => [c.width, c.height, c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+    .filter((v, i) => i % 4 === 3 && v > 0).length])(head.querySelector('.ql-strip canvas.px')), title: box(title),
+  said: box(title.firstChild), chip: title.querySelector('.chip') && [title.querySelector('.chip').textContent,
+                                                                     box(title.querySelector('.chip'))],
+  heading: title.firstChild.textContent, bar: box(bar), cells,
+  open: [box(open), css(open).borderTopWidth, css(open).borderTopColor, css(open).color],
+  main: box(head.querySelector('.ql-head-main')),
+  selected: [sel.querySelector('th').textContent, css(sel).backgroundColor, css(sel.querySelector('th')).boxShadow],
+  others: [...view.querySelectorAll('tr.qa-row:not(.qa-sel)')].map(tr => css(tr).backgroundColor),
+  shot: css(shot).boxShadow, table: box(table), side: box(side),
+}; })()
+"""
+
+
+def _checkpoint_head(chrome: _Chrome) -> dict:
+    return chrome.run(CHECKPOINT_HEAD)
+
+
+def test_header_and_selection_match_the_board_at_1440(tmp_path: Path) -> None:
+    with _lane_page(tmp_path, 1440, 900, LIVE_CLOUD, _checkpoint_records()) as chrome:
+        _ready(chrome, "!!document.querySelector('tr.qa-sel') && !!document.querySelector('.qa-left .qc-shot img')")
+        failed = _checkpoint_head(chrome)
+        chrome.run("document.querySelector('tr.qa-row').click()")
+        _ready(chrome, "document.querySelector('tr.qa-sel th').textContent === 'qa-1'")
+        verified = _checkpoint_head(chrome)
+    seen = failed
+    assert abs(seen["strip"]["top"] - seen["head"]["top"]) < 1 and seen["strip"]["height"] == 14, seen
+    for painted in (failed, verified):
+        width, height, lit = painted["canvas"]
+        assert height == 14 and width > 300 and lit > 0, painted["canvas"]
+    words = seen["words"]
+    assert [w[0] for w in words] == ["qa", "head 123abcd", "RUNNING", "claude-cloud · 41s in"], words
+    assert int(words[2][2]) >= 600 and words[2][3] == "0px", words
+    assert [w[1] for w in words] == sorted(w[1] for w in words), words
+    assert words[-1][1] < seen["head"]["left"] + seen["head"]["width"] / 2, words
+    assert seen["heading"] == "2 of 4 scenarios checked" and seen["chip"][0] == "1 failed", seen
+    assert abs(seen["chip"][1]["left"] - seen["said"]["right"] - 12) < 1, seen
+    assert seen["bar"]["top"] >= seen["title"]["bottom"], seen
+    assert seen["bar"]["width"] <= 420 and seen["bar"]["width"] < seen["head"]["width"] / 2, seen
+    assert seen["bar"]["height"] == 6 and len(seen["cells"]) == 4, seen
+    assert all(abs(b["left"] - a["right"] - 3) < 0.5 for a, b in zip(seen["cells"], seen["cells"][1:])), seen
+    out, width, color, text = seen["open"]
+    assert width == "1px" and color == CYAN and text == CYAN, seen["open"]
+    assert out["right"] > seen["head"]["right"] - 40, (out, seen["head"])
+    assert abs((out["top"] + out["bottom"]) / 2 - (seen["main"]["top"] + seen["main"]["bottom"]) / 2) < 1, seen
+    assert seen["selected"][:2] == ["qa-2", PANEL_HI] and CYAN + " 2px 0px 0px 0px inset" in seen["selected"][2], seen
+    assert PANEL_HI not in seen["others"], seen
+    assert seen["shot"] == RED + " 0px 0px 0px 1px", seen
+    assert seen["table"]["top"] - seen["head"]["bottom"] == 14, seen
+    assert seen["side"]["left"] - seen["table"]["right"] == 14, seen
+    assert verified["selected"][:2] == ["qa-1", PANEL_HI] and CYAN in verified["selected"][2], verified
+    assert verified["shot"] == "none", verified
+
+
+def test_needs_you_checkpoint_has_an_orange_outline(tmp_path: Path) -> None:
+    records = [_end(1, "s-1", "needs-human")[1], _checkpoint(2, "s-1")[1]]
+    with _lane_page(tmp_path, 1440, 900, LIVE_CLOUD, records) as chrome:
+        _ready(chrome, "!!document.querySelector('.qa-left .qc-shot img')")
+        seen = _checkpoint_head(chrome)
+    assert seen["selected"][0] == "qa-1" and seen["shot"] == AMBER + " 0px 0px 0px 1px", seen

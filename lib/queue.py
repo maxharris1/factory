@@ -85,6 +85,7 @@ ACTIONS = (
     "maint-weekly-failed",
     "passed-to-driver",
     "fault-to-driver",
+    "main-fix-proof-unavailable",
 )
 HARNESS_ACTIONS = ("plan", "build", "review", "fix", "update-from-main")
 FINISHING_ACTIONS = ("review", "fix", "update-from-main", "qa")
@@ -1696,6 +1697,18 @@ def _validate_request(request: JobRequest) -> None:
         raise QueueError("attempt must be 1 or 2")
 
 
+# QA dispatch stores qa.timeout_minutes * 60, which factory.md bounds to 5..120 minutes.
+QA_TIMEOUTS = range(5 * 60, 120 * 60 + 1, 60)
+QA_FALLBACK_TIMEOUT_SECONDS = QA_TIMEOUTS[-1]
+
+
+def stored_timeout(action: str, value: object) -> int:
+    """A QA job's stored budget outside QA_TIMEOUTS reads as the longest one; any other job's must be an integer."""
+    if action != "qa":
+        return int(value)
+    return value if type(value) is int and value in QA_TIMEOUTS else QA_FALLBACK_TIMEOUT_SECONDS
+
+
 def job_from_row(row: sqlite3.Row, connection: sqlite3.Connection) -> Job:
     return _job(row, connection)
 
@@ -1708,7 +1721,7 @@ def _job(row: sqlite3.Row, connection: sqlite3.Connection) -> Job:
         action=str(row["action"]),
         recipient=str(row["recipient"]),
         source_comment_id=str(row["source_comment_id"]),
-        timeout_seconds=int(row["timeout_seconds"]),
+        timeout_seconds=stored_timeout(str(row["action"]), row["timeout_seconds"]),
         generation=int(row["generation"]),
         attempt=int(row["attempt"]),
         head=str(row["head"]) if row["head"] is not None else None,

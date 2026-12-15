@@ -31,6 +31,7 @@ from lib.feeder_gates import (
     parse_gate_lines,
     paths_collide,
     stacked_lines,
+    visible_gate_entries,
 )
 from lib.ticket_check import preview_ticket
 from tests.test_feeder import (
@@ -171,6 +172,37 @@ def test_parse_ignores_prose_backticks_and_fences() -> None:
 )
 def test_parse_gate_lines_respects_commonmark_fence_rules(body: str) -> None:
     assert parse_gate_lines(body, HOME).blocked_by == frozenset({ref(300)})
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "\u00a0\nDepends on: a",
+        "Intro\n\n\u00a0\n\u2003\nDepends on: a\nmore",
+        "- \u00a0\n  Depends on: a",
+        "<div>\n\u00a0\nDepends on: a <!-- x -->\n</div>",
+        "Setext\n\n\u00a0\nDepends on: a\n---",
+        "- Notes\n\tmore\n Depends on: a",
+        "- Notes\n\tmore\n  Depends on: a",
+        "-\tDepends on: a",
+        ">\tquote\n\nDepends on: a",
+        "x\0y\nDepends on: a",
+    ],
+)
+def test_visible_gate_entries_index_the_raw_source_line(body: str) -> None:
+    lines = body.split("\n")
+    gates = [(index, text) for index, text, _hidden in visible_gate_entries(body) if "Depends on" in text]
+    assert len(gates) == 1
+    index, text = gates[0]
+    assert index is not None and "Depends on: a" in lines[index]
+    assert text.strip().startswith("Depends on: a")
+
+
+def test_visible_gate_entries_report_the_comment_columns_of_the_line() -> None:
+    body = "<div>\nDepends on: a <!-- x --> <!-- y\nz -->\n</div>"
+    entries = {index: hidden for index, text, hidden in visible_gate_entries(body) if "Depends" in text}
+    line = body.split("\n")[1]
+    assert "".join(line[column] for column in entries[1]) == "<!-- x --><!-- y"
 
 
 @pytest.mark.parametrize(

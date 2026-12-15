@@ -598,6 +598,9 @@ _RUN_SECRETS = frozenset({PROOF_ENV, TAG_ENV})
 _FLAG_VALUES = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
 _QUOTING = frozenset("'\"\\")
 _SPACE_RUN = re.compile(r"\s+")
+_LINE_BREAK = re.compile(r"\r\n|[\r\n]")
+_HSPACE = re.compile(r"[^\S\r\n]+")
+MESSAGE_MAX_INDENT = 32
 _ESCAPES = {
     "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "a": "\a", "e": "\x1b", "E": "\x1b",
     "/": "/", "\\": "\\", "'": "'", '"': '"',
@@ -831,19 +834,95 @@ class Scrubber:
             text,
         )
 
-    def _scrub_core(self, text: str, limit: int) -> str:
+    def _squeeze_hrun(self, run: str, front: int) -> str:
+        keep = self.space_run
+        return run if len(run) <= front + keep else run[:front] + (run[len(run) - keep :] if keep else "")
+
+    def _squeeze_message_run(self, run: str, *, at_line_start: bool) -> str:
+        keep, indent_front = self.space_run, max(self.space_run + 1, MESSAGE_MAX_INDENT)
+        if "\n" not in run and "\r" not in run:
+            return self._squeeze_hrun(run, indent_front if at_line_start else keep + 1)
+        last_nl = max(run.rfind("\n"), run.rfind("\r"))
+        lead, rest = run[: last_nl + 1], run[last_nl + 1 :]
+        s_after = self._squeeze_hrun(rest, indent_front)
+        if keep == 0:
+            breaks = min(len(_LINE_BREAK.findall(lead)), 2)
+            return ("\n" * (breaks - 1) + "\r" if not rest and lead.endswith("\r") else "\n" * breaks) + s_after
+        if len(lead) <= 2 * keep + 1:
+            return lead + s_after
+        prefix, tail = lead[: keep + 1], lead[-keep:]
+        mid = "\n" if len(_LINE_BREAK.findall(prefix + tail)) < min(len(_LINE_BREAK.findall(lead)), 2) else ""
+        return prefix + mid + tail + s_after
+
+    def squeeze_message(self, text: str, *, at_line_start: bool = True) -> str:
+        """`squeeze` for assistant messages: bounds padding runs while keeping line breaks, blank lines and indent."""
+        return _SPACE_RUN.sub(lambda m: self._squeeze_message_run(m[0], at_line_start=at_line_start and m.start() == 0), text)
+
+    def _h_extends(self, hrun: str, tail: str, front: int) -> bool:
+        keep = self.space_run
+        return hrun.startswith(tail) or (
+            len(tail) == front + keep and len(hrun) > len(tail)
+            and hrun.startswith(tail[:front]) and (not keep or tail[front:] in hrun[front + 1 :])
+        )
+
+    def _run_extends_squeezed(self, run: str, tail: str, *, at_line_start: bool) -> bool:
+        keep, indent_front = self.space_run, max(self.space_run + 1, MESSAGE_MAX_INDENT)
+        if "\n" not in tail and "\r" not in tail:
+            m = _LINE_BREAK.search(run)
+            return self._h_extends(run[: m.start() if m else len(run)], tail, indent_front if at_line_start else keep + 1)
+        if "\n" not in run and "\r" not in run:
+            return False
+        t_last = max(tail.rfind("\n"), tail.rfind("\r"))
+        t_before, t_after = tail[: t_last + 1], tail[t_last + 1 :]
+        target_nls, breaks_iter = min(len(_LINE_BREAK.findall(t_before)), 2), _LINE_BREAK.finditer(run)
+        first_break = next(breaks_iter)
+        if keep == 0:
+            start = 0 if target_nls == 1 else first_break.end()
+            if not t_after:
+                return ("\r" if t_before.endswith("\r") else "\n") in run[start:]
+            return re.search(r"(?:\r\n|[\r\n])" + re.escape(t_after), run[start:]) is not None
+        if not run.startswith(t_before[: min(len(t_before), keep + 1)]):
+            return False
+        def after_ok(end: int) -> bool:
+            m = _LINE_BREAK.search(run, end) if t_after else None
+            return not t_after or self._h_extends(run[end : m.start() if m else len(run)], t_after, indent_front)
+        if len(t_before) <= 2 * keep + 1 and run.startswith(t_before) and after_ok(len(t_before)):
+            return True
+        if len(t_before) < 2 * keep + 1 or len(run) <= 2 * keep + 1:
+            return False
+        suffix_k, second_break = t_before[-keep:], next(breaks_iter, None)
+        if target_nls == 1:
+            hi = second_break.start() if second_break else len(run)
+            return any(
+                2 * keep + 1 < end <= hi and run.endswith(suffix_k, 0, end) and after_ok(end)
+                for end in (first_break.start() + 1, first_break.end())
+            )
+        if second_break is None:
+            return False
+        min_end, pos = max(2 * keep + 2, second_break.start() + 1), max(second_break.start() + 1 - keep, keep + 1)
+        while (idx := run.find(suffix_k, pos)) >= 0:
+            if idx + keep >= min_end and after_ok(idx + keep):
+                return True
+            pos = idx + 1
+        return False
+
+    def _scrub_core(self, text: str, limit: int, *, preserve_lines: bool = False) -> str:
         if self.blind or len(text) > max(limit, SCRUB_LIMIT):
             return HIDDEN
-        return _clip(self._redact(" ".join(self._cut(text).split())), limit)
+        cut = self._cut(text)
+        return _clip(self._redact(_normalize_message(cut) if preserve_lines else " ".join(cut.split())), limit)
 
-    def _format_core(self, text: str, limit: int, cut_paths: bool) -> str:
-        scrubbed = self._scrub_core(text, limit)
+    def _format_core(self, text: str, limit: int, cut_paths: bool, *, preserve_lines: bool = False) -> str:
+        scrubbed = self._scrub_core(text, limit, preserve_lines=preserve_lines)
         return cut_host_paths(scrubbed) if cut_paths else scrubbed
 
     def __call__(self, value: object, limit: int = LABEL_LIMIT) -> str:
         text = str(value)
         override = self._prior_redacted.get((text, limit, False))
         return self._scrub_core(text if override is None else override, limit)
+
+    def scrub_message(self, value: object, limit: int = ASSISTANT_SCAN_CHARS) -> str:
+        return self._scrub_core(str(value), limit, preserve_lines=True)
 
     def scrub_live(self, value: object, limit: int = TASK_TEXT_LIMIT) -> str:
         text = str(value)
@@ -858,19 +937,20 @@ class Scrubber:
         limit: int = TASK_TEXT_LIMIT,
         cut_paths: bool = True,
         store_override: bool = True,
+        preserve_lines: bool = False,
     ) -> bool:
         if not raw or HIDDEN not in prior:
             return False
-        target = self._format_core(prior, limit, cut_paths)
+        target = self._format_core(prior, limit, cut_paths, preserve_lines=preserve_lines)
         learned = False
         if target != HIDDEN and HIDDEN in target:
             clipped = target.endswith("…")
             match_target = target[:-1] if clipped else target
-            cand_base = self._scrub_core(raw, SCRUB_LIMIT if clipped else limit)
+            cand_base = self._scrub_core(raw, SCRUB_LIMIT if clipped else limit, preserve_lines=preserve_lines)
             cand = cut_host_paths(cand_base) if (cut_paths and "[path]" in match_target) else cand_base
             learned = self._add_redacted_values(_extract_hidden_spans(cand, match_target, prefix_only=clipped))
         if store_override:
-            current = self._format_core(raw, limit, cut_paths)
+            current = self._format_core(raw, limit, cut_paths, preserve_lines=preserve_lines)
             if current != target:
                 key = (raw, limit, cut_paths)
                 if self._prior_redacted.get(key) != target:
@@ -904,6 +984,24 @@ class Scrubber:
             "[redacted-env]" if gone else "".join(char for char, _ in run)
             for gone, run in itertools.groupby(zip(text, hidden), key=lambda pair: pair[1])
         )
+
+
+def _normalize_message(text: str) -> str:
+    """Keep Markdown line breaks, single blank lines and bounded leading indent while collapsing inline runs."""
+    lines: list[str] = []
+    blank = False
+    for raw in _LINE_BREAK.split(text):
+        stripped = raw.rstrip()
+        if not stripped:
+            blank = blank or bool(lines)
+            continue
+        if blank:
+            lines.append("")
+            blank = False
+        body = stripped.lstrip()
+        indent = "".join("    " if ch == "\t" else " " for ch in stripped[: len(stripped) - len(body)])[:MESSAGE_MAX_INDENT]
+        lines.append(indent + _HSPACE.sub(" ", body))
+    return "\n".join(lines)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -1637,10 +1735,10 @@ class Replay:
 
     def assistant_text(self, value: str) -> dict[str, Any]:
         """The whole message is scrubbed before it is cut: a secret across the cut is still matched whole."""
-        value = self.scrub.squeeze(value)
+        value = self.scrub.squeeze_message(value)
         if len(value) > ASSISTANT_SCAN_CHARS:
             return {"text": HIDDEN, "cut": True}
-        data = self.scrub(value, ASSISTANT_SCAN_CHARS).encode("utf-8", errors="replace")
+        data = self.scrub.scrub_message(value, ASSISTANT_SCAN_CHARS).encode("utf-8", errors="replace")
         if len(data) <= ASSISTANT_TEXT_BYTES:
             return {"text": data.decode("utf-8")}
         return {"text": data[:ASSISTANT_TEXT_BYTES].decode("utf-8", errors="ignore"), "cut": True}
@@ -1804,21 +1902,29 @@ class Replay:
         self._thinking_closed.clear()
 
     def _extends(self, before: str, text: str) -> bool:
-        """Whether `text` starts with the message squeezed into `before`. Its trailing whitespace run may go on in
-        `text`, and squeezed that longer run keeps only its first `space_run + 1` characters."""
+        """Whether `text` starts with the message squeezed into `before`."""
+        if not before:
+            return True
         head = before.rstrip()
-        squeezed = self.scrub.squeeze(text)
-        if not squeezed.startswith(head):
+        if head and not self.scrub.squeeze_message(text).startswith(head):
             return False
-        tail, rest = before[len(head) :], squeezed[len(head) :]
-        run = rest[: len(rest) - len(rest.lstrip())]
-        keep = self.scrub.space_run
-        return run.startswith(tail) or (len(run) == 2 * keep + 1 and run.startswith(tail[: keep + 1]))
+        tail = before[len(head) :]
+        if not tail:
+            return True
+        pos = len(head)
+        run = ""
+        for match in _SPACE_RUN.finditer(text):
+            if match.start() >= pos:
+                if match.start() == pos:
+                    run = match[0]
+                break
+            pos += len(match[0]) - len(self.scrub._squeeze_message_run(match[0], at_line_start=match.start() == 0))
+        return run.startswith(tail) or self.scrub._run_extends_squeezed(run, tail, at_line_start=not head)
 
     def _squeeze_onto(self, before: str, text: str) -> str:
-        """`squeeze(before + text)`, rescanning only the whitespace that ends the already squeezed `before`."""
+        """`squeeze_message(before + text)`, rescanning only the whitespace that ends the already squeezed `before`."""
         head = before.rstrip()
-        return (head + self.scrub.squeeze(before[len(head) :] + text))[: ASSISTANT_SCAN_CHARS + 1]
+        return (head + self.scrub.squeeze_message(before[len(head) :] + text, at_line_start=not head))[: ASSISTANT_SCAN_CHARS + 1]
 
     def _check_space_run(self) -> None:
         """A pending message was squeezed for the secrets known then; a longer whitespace run in a new one hides it."""
@@ -3968,7 +4074,8 @@ class Summary:
                 and HIDDEN in prior_text
                 and len(raw_text.encode("utf-8", errors="replace")) <= PREVIEW_BYTES
             ):
-                if learn(raw_text, prior_text, limit=SCRUB_LIMIT, cut_paths=False, store_override=False):
+                preserve_lines = kind == "assistant" and ("\n" in prior_text or "\n" not in raw_text)
+                if learn(raw_text, prior_text, limit=SCRUB_LIMIT, cut_paths=False, store_override=False, preserve_lines=preserve_lines):
                     self._rescrub_accumulated()
         self._prune_prior_replay(seq)
 

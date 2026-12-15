@@ -1,5 +1,31 @@
 .ql-head,.ql-plan{overflow-wrap:anywhere}
-.ql-pass{display:block;margin:6px 0 0;color:var(--text-2);font:14px/1.5 var(--sans)}
+.ql-head-replay{padding:0}
+.ql-strip{height:14px;overflow:hidden}
+.ql-strip canvas{display:block;width:100%}
+.ql-head-body{display:flex;flex-wrap:wrap;align-items:flex-start;gap:12px 28px;padding:14px 18px 16px}
+.ql-head-main{flex:999 1 520px;min-width:0;display:flex;flex-direction:column;gap:6px}
+.ql-top{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font:12px/1.5 var(--mono);color:var(--muted)}
+.ql-commit{color:var(--text)}
+.ql-state{font-weight:600;letter-spacing:.06em}
+.ql-heading{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:2px 0 0;font:500 22px/1.3 var(--sans);color:var(--text)}
+.ql-scen-id{font:13px/1.3 var(--mono);color:var(--muted)}
+.ql-head-right{flex:1 1 300px;min-width:0;display:flex;flex-direction:column;gap:8px;font:12px/1.5 var(--mono);color:var(--muted)}
+.ql-times{display:flex;justify-content:space-between;gap:10px}
+.ql-times b{font-weight:600;color:var(--text)}
+.ql-bar{display:flex;gap:2px;height:4px}
+.ql-bar span{flex:1;background:currentColor}
+.ql-wait{color:var(--line-hi)}
+.ql-panel-h{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin-bottom:12px}
+.ql-sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:var(--ok)}
+.ql-sub,.ql-transcript{font-weight:400;font-size:12px;color:var(--muted)}
+.ql-transcript{color:var(--accent);text-decoration:none}
+.ql-transcript:hover{text-decoration:underline}
+.ql-now{display:flex;align-items:center;gap:10px;margin-top:6px;padding:7px 10px;background:var(--bg);
+box-shadow:inset 0 0 0 1px var(--accent);font:12px/1.5 var(--mono);color:var(--text-2)}
+.ql-now[hidden]{display:none}
+.ql-now b{color:var(--accent)}
+.ql-now-sq{flex:none;width:8px;height:8px;background:var(--accent)}
+.ql-auth .qa-act{min-height:36px;padding:7px 12px;background:var(--dim);font-weight:500}
 .ql-plan{list-style:none;margin:0;padding:0;font:13px/1.5 var(--sans)}
 .ql-plan li{display:grid;grid-template-columns:7px auto 1fr;gap:10px;align-items:baseline;padding:6px 8px}
 .ql-plan li[aria-current]{background:var(--panel-hi)}
@@ -7,6 +33,7 @@
 .ql-words{max-height:50vh;overflow-y:auto;font:14px/1.5 var(--sans)}
 .ql-words p{margin:0;padding:5px 0}
 .ql-words p:not(:last-child){color:var(--text-2)}
+.ql-replay{margin-top:14px}
 .ql-layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px;align-items:start}
 .ql-layout>.qa-left:only-child{grid-column:1/-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
 .ql-browser{font:12px/1.5 var(--mono)}
@@ -32,10 +59,13 @@
 color:var(--text-2);font:11px/1.5 var(--mono);overflow-wrap:anywhere;cursor:pointer}
 .ql-shot:hover,.ql-shot[aria-current]{border-color:var(--accent)}
 .ql-preview{margin-bottom:4px}
-.ql-lanes{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;margin-bottom:12px;font:12px/1.5 var(--mono)}
-.ql-tab{color:var(--muted);text-decoration:none}
+.tk-view:has(>*>.ql-lanes){gap:14px}
+.ql-lanes{display:flex;flex-wrap:wrap;align-items:stretch;gap:2px;font:12px/1.5 var(--mono)}
+.ql-verdicts{align-self:center;margin-right:12px;color:var(--text-2);text-decoration:underline}
+.ql-tab{display:flex;align-items:center;gap:7px;padding:6px 12px;background:var(--panel);color:var(--text-2);text-decoration:none}
 .ql-tab:hover{color:var(--accent)}
-.ql-tab[aria-current=page]{color:var(--text);text-decoration:underline;text-underline-offset:4px}
+.ql-tab[aria-current=page]{background:var(--panel-hi);box-shadow:inset 0 -2px 0 var(--accent);color:var(--text);font-weight:600}
+.ql-dot{width:6px;height:6px;background:currentColor}
 .ql-jump{padding:0;border:0;background:none;color:inherit;font-size:inherit;line-height:inherit;text-align:left;
 text-decoration:underline;cursor:pointer}
 .ql-jump:hover{color:var(--accent)}
@@ -48,7 +78,8 @@ text-decoration:underline;cursor:pointer}
 .ql-crumbs a:first-child{font-weight:600}
 .ql-crumbs a:nth-of-type(2){text-decoration:underline}
 .ql-crumbs a[aria-current]{color:var(--text-2)}
-.ql-head .qa-says{font-size:19px}
+.ql-head .qa-says,.ql-heading{font-size:19px}
+.ql-head-body{padding:12px 14px}
 .ql-controls button{min-width:44px;min-height:44px}
 .ql-shot{flex-basis:96px}
 body:has(.ql-replay){height:100dvh;overflow:hidden}

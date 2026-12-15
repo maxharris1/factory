@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from lib import qa_capabilities as caps, qa_exploration
+from lib import qa_capabilities as caps, qa_cloud, qa_exploration
+from lib.brief.common import fenced
 from lib.brief.qa import Scenario as LaneScenario
 from lib.qa_charter import CATALOG
 from lib.qa_cloud import LaneRow, RunPlan
@@ -48,14 +49,18 @@ def _lab(
     fixtures_load: str | None = "make seed",
     timeout: int = 10,
     lanes: int = 1,
+    boot: str | None = None,
 ) -> Lab:
     lab = Lab(tmp_path, lanes=lanes, gate="block")
     base = lab.run.thread.base.factory
-    factory = replace(base, qa=replace(base.qa, fixtures_load=fixtures_load, timeout_minutes=timeout))
+    qa = replace(base.qa, fixtures_load=fixtures_load, timeout_minutes=timeout)
+    if boot is not None:
+        qa = replace(qa, lane=replace(qa.lane, boot=boot))
+    factory = replace(base, qa=qa)
     lab.worker.factory = lambda repo: factory
     if manifest:
         lab.worker.environment_manifest = _manifest(status)
-    job = lab.enqueue(ids=lanes)
+    job = lab.enqueue(ids=lanes, timeout_seconds=timeout * 60)
     detail = json.loads(lab.run.rows("SELECT detail FROM jobs WHERE id = ?", job)[0][0])
     detail["live"] = [{**item, **LIST_SCENARIO} for item in detail["live"]]
     if exploration is not None:
@@ -91,8 +96,9 @@ def _offer(
     manifest: bool = True,
     complete: bool = True,
     scenario: LaneScenario | None = None,
+    timeout: int = 10,
 ):
-    qa = replace(Lab(tmp_path / "lab").run.thread.base.factory.qa, fixtures_load="make seed", timeout_minutes=10)
+    qa = replace(Lab(tmp_path / "lab").run.thread.base.factory.qa, fixtures_load="make seed", timeout_minutes=timeout)
     found = build_manifest(
         probe_job_for("claude-cloud", qa, "lane-1", "run", browser=True),
         Observations((caps.Capability(caps.FIXTURES, caps.MEASURED),), (), (), complete, ()), (), origin="dispatched",
@@ -148,7 +154,23 @@ def test_journey_scenario_charters_from_its_pass_test(tmp_path: Path) -> None:
 def test_budget_over_half_the_lane_timeout_offers_nothing(tmp_path: Path) -> None:
     over = _brief(tmp_path / "over", {**EXPLORE, "minutes": 6}, timeout=10)
     assert over == _brief(tmp_path / "plain", timeout=10)
-    assert "## Exploration (optional)" in _brief(tmp_path / "edge", {**EXPLORE, "minutes": 5}, timeout=10)
+    assert _brief(tmp_path / "edge", {**EXPLORE, "minutes": 5}, timeout=10) == over
+
+
+@pytest.mark.parametrize(("minutes", "timeout", "offered"), [
+    (2, 5, False), (5, 10, False), (2, 10, True), (6, 10, False), (11, 20, False), (10, 20, True),
+])
+def test_budget_must_fit_after_mandatory_work_and_hand_over(
+    tmp_path: Path, minutes: int, timeout: int, offered: bool
+) -> None:
+    found = _offer(tmp_path, {**EXPLORE, "minutes": minutes}, timeout=timeout)
+    assert isinstance(found, qa_exploration.Offer) is offered, found
+
+
+def test_unfit_budget_keeps_the_plain_brief_and_a_fit_one_checks_the_clock(tmp_path: Path) -> None:
+    assert _brief(tmp_path / "unfit", {**EXPLORE, "minutes": 5}) == _brief(tmp_path / "plain")
+    section = sections(_brief(tmp_path / "fit", EXPLORE))["Exploration (optional)"]
+    assert "Start it only if at least 7 minutes remain of the 10-minute lane limit" in section
 
 
 def test_offered_brief_names_budgets_stop_rule_and_reset_command(tmp_path: Path) -> None:
@@ -197,9 +219,83 @@ def test_malformed_exploration_fails_closed(raw: object) -> None:
     assert qa_exploration.config(raw) is None
 
 
-def test_section_lands_before_the_real_hand_over_only() -> None:
-    with pytest.raises(ValueError):
-        qa_exploration.with_exploration("## Result file\nx\n", "## Exploration (optional)\ny")
+SECTION = "## Exploration (optional)\ny\n"
+
+
+@pytest.mark.parametrize("brief", [
+    "## Result file\nx\n",
+    "## Result file\nx\n\n## Hand-over\na\n\n## Hand-over\nb\n",
+    "## Boot\n\n````\nmake\n\n## Hand-over\n````\n",
+    "## Boot\n\n~~~\nmake\n\n## Hand-over\n~~~\n",
+    "## Boot\n\n```\nmake\n\n## Hand-over\n",
+])
+def test_ambiguous_hand_over_attaches_nothing(brief: str) -> None:
+    assert qa_exploration.with_exploration(brief, SECTION) == brief
+
+
+def test_section_lands_before_the_one_unquoted_hand_over() -> None:
+    quoted = "`````\n```\n\n## Hand-over\n```\n`````"
+    brief = f"## Boot\n\n{quoted}\n\n## Hand-over\nreal\n"
+    assert qa_exploration.with_exploration(brief, SECTION) == (
+        f"## Boot\n\n{quoted}\n\n{SECTION}\n## Hand-over\nreal\n"
+    )
+
+
+def test_quoted_hand_over_in_boot_text_keeps_one_section_before_the_real_hand_over(tmp_path: Path) -> None:
+    boot = "make boot\n\n## Hand-over\nquoted"
+    lab = _lab(tmp_path / "offered", EXPLORE, boot=boot)
+    lab.tick(2)
+    [lane] = lab.launched()
+    assert [row[3] for row in lab.lanes()] != ["gap"]
+    brief = lane.brief.replace(lane.lane_id, "<lane id>")
+
+    assert fenced(boot) in brief
+    assert brief.count(qa_exploration.HEADING) == 1
+    start = brief.index(qa_exploration.HEADING)
+    end = brief.index("\n\n## Hand-over\n", start)
+    assert end == brief.rindex("\n\n## Hand-over\n")
+    assert brief[:start] + brief[end + 2:] == _brief(tmp_path / "plain", boot=boot)
+
+
+def test_ambiguous_brief_still_launches_the_mandatory_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    render = qa_cloud.render_qa_brief
+    monkeypatch.setattr(qa_cloud, "render_qa_brief", lambda *args: render(*args) + "\n\n## Hand-over\nagain\n")
+    lab = _lab(tmp_path, EXPLORE)
+    lab.tick(2)
+    [lane] = lab.launched()
+    assert qa_exploration.HEADING not in lane.brief
+    lab.tick(3)
+    assert lab.header()["result"] == "PASS"
+
+
+@pytest.mark.parametrize("options", [{}, {"exploration": EXPLORE, "fixtures_load": None}])
+def test_default_off_and_missing_reset_keep_the_mandatory_brief_and_verdict(
+    tmp_path: Path, options: dict[str, object]
+) -> None:
+    opted, plain = _lab(tmp_path / "opted", **options), _lab(tmp_path / "plain", fixtures_load=options.get("fixtures_load"))
+    for lab in (opted, plain):
+        lab.tick(6)
+    briefs = [[lane.brief.replace(lane.lane_id, "<lane id>") for lane in lab.launched()] for lab in (opted, plain)]
+    assert briefs[0] == briefs[1]
+    assert "Exploration" not in "".join(briefs[0])
+    assert opted.header()["result"] == plain.header()["result"] == "PASS"
+    assert opted.only_comment() == plain.only_comment()
+
+
+def _base_check_brief(lab: Lab) -> str:
+    [(lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes WHERE kind = 'base-check'")
+    [lane] = [lane for lane in lab.launched() if lane.lane_id == lane_id]
+    return lane.brief.replace(lane_id, "<lane id>")
+
+
+def test_base_check_lane_keeps_the_mandatory_brief_and_verdict(tmp_path: Path) -> None:
+    opted, plain = _lab(tmp_path / "opted", EXPLORE), _lab(tmp_path / "plain")
+    for lab in (opted, plain):
+        lab.head_outcome["qa-1"] = "failed"
+        lab.tick(6)
+    assert _base_check_brief(opted) == _base_check_brief(plain)
+    assert "Exploration" not in _base_check_brief(opted)
+    assert opted.header()["result"] == plain.header()["result"] == "FAIL"
 
 
 _IDENTITY = {"run_id": "run-1", "lane": 1, "commit": "abc1234"}

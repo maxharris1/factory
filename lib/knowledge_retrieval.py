@@ -32,7 +32,13 @@ from lib.knowledge_claims import (
     _validate_utc,
 )
 from lib.knowledge_sources import GuidanceEntry, GuidanceIndex
-from lib.knowledge_store import KnowledgeMigrationError, KnowledgeStore, KnowledgeStoreError, claim_fingerprint
+from lib.knowledge_store import (
+    KnowledgeMigrationError,
+    KnowledgeStore,
+    KnowledgeStoreError,
+    claim_fingerprint,
+    scope_filter_clauses,
+)
 from lib.project_identity import ProjectId, ProjectIdentityRegistry, RepoKey, normalize_repo
 
 Role = Literal["builder", "reviewer", "qa"]
@@ -474,37 +480,16 @@ def _build_candidate_query(
     else:
         repo_clause = "d.repo_key IS NULL"
 
-    scope_branches: list[str] = ["(d.project_id = ? AND d.scope_kind = 'project')"]
-    params.append(resolved_project_id)
-
-    if query.ticket_id is not None:
-        scope_branches.append("(d.project_id = ? AND d.scope_kind = 'ticket' AND d.ticket_id = ?)")
-        params.extend((resolved_project_id, query.ticket_id))
-
-    if query.subsystems:
-        scope_branches.append("(d.project_id = ? AND d.scope_kind = 'subsystem')")
-        params.append(resolved_project_id)
-
-    if query.initiative_id is not None:
-        scope_branches.append("(d.project_id = ? AND d.scope_kind = 'initiative' AND d.initiative_id = ?)")
-        params.extend((resolved_project_id, query.initiative_id))
-
-    if query.owner_id is not None:
-        scope_branches.append("(d.project_id = ? AND d.scope_kind = 'personal' AND d.owner_id = ?)")
-        params.extend((resolved_project_id, query.owner_id))
-        scope_branches.append("(d.project_id IS NULL AND d.scope_kind = 'personal' AND d.owner_id = ?)")
-        params.append(query.owner_id)
-
-    if query.include_global:
-        scope_branches.append("(d.project_id IS NULL AND d.scope_kind = 'global')")
-
+    clauses = scope_filter_clauses(resolved_project_id, query, qualifier="d")
+    params.extend(param for _expr, clause_params in clauses for param in clause_params)
+    scope = " OR ".join(f"({expr})" for expr, _params in clauses)
     sql = (
         f"SELECT {_SELECT_CANDIDATE_COLUMNS} "
         "FROM docs_fts "
         "JOIN docs AS d ON d.doc_id = docs_fts.rowid "
         "WHERE docs_fts MATCH ? "
         f"AND {repo_clause} "
-        f"AND ({' OR '.join(scope_branches)})"
+        f"AND ({scope})"
     )
     return sql, tuple(params)
 
