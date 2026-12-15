@@ -176,6 +176,34 @@ def test_head_moved_after_fix_stays_identifiable_and_cancel_is_no_result(snap):
     assert counts["late_results"] == 0
 
 
+def test_duplicate_verdict_or_rerun_on_an_old_head_is_no_move(snap):
+    snap.verdict("r1", at=0)
+    snap.fix("f1", "r1", created=60, finished=100)
+    snap.verdict("r2", at=200, head=H2)
+    snap.fix("f2", "r2", created=260, head=H2)
+    snap.verdict("dup", at=300, handled_as="duplicate-verdict")
+    snap.verdict("stale", at=310, outcome=None)
+    snap.qa("rerun", start=320, finish=400, result="PASS")
+
+    counts, reviews = _collect(snap)
+
+    assert reviews["r1"]["later_heads_after_fix"] == (H2,)
+    assert (reviews["r2"]["later_heads"], reviews["r2"]["later_heads_after_fix"]) == ((), ())
+    assert (counts["later_heads"], counts["later_heads_after_fix"]) == (0, 1)
+
+
+def test_a_head_and_its_prefix_are_one_later_head(snap):
+    snap.verdict("r1", at=0)
+    snap.fix("f1", "r1", created=60, finished=100)
+    snap.qa("b", head=H2, start=150, finish=190, result="PASS")
+    snap.verdict("r2", at=200, head=H2[:9], handled=None)
+
+    counts, reviews = _collect(snap)
+
+    assert reviews["r1"]["later_heads_after_fix"] == (H2,)
+    assert counts["later_heads_after_fix"] == 1
+
+
 def test_late_result_counts_once_per_run(snap):
     snap.verdict("r1", at=0)
     snap.verdict("r2", at=65)

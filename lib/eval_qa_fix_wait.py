@@ -10,8 +10,10 @@ counts once.
 A review joins only QA on its own head that had not finished when it was
 posted. QA and verdicts on a different head seen after it are later heads,
 never part of it; those seen before its fix was dispatched are kept apart from
-those seen after. Rows at or after `until` are ignored, so a QA run or fix job
-still open then is unfinished, and a fix created then is not yet dispatched.
+those seen after. Only a head first seen after the review's own is a move, a
+duplicate or stale verdict is no sighting, and a head and its prefixes are one.
+Rows at or after `until` are ignored, so a QA run or fix job still open then is
+unfinished, and a fix created then is not yet dispatched.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from lib import epoch, eval_corpus, eval_report, types
 from lib.handoff import matching_head
 
 FIX_OUTCOMES = frozenset({"queued-review-fix", "answered-fix"})
+REJECTED = frozenset({"duplicate-verdict", "stale-revise"})
 STATUSES = ("joined", "no-qa", "undispatched", "unfinished-qa", "later-head",
             "not-eligible", "unaccepted", "stale-verdict", "duplicate")
 _TABLES = ("verdict_heads", "handled_comments", "handled_times", "review_events",
@@ -139,11 +142,17 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
         ORDER BY epoch(j.created_at), j.id""", stop, project, stop)
 
     seen: dict[str, list[tuple[float, str]]] = {}
-    for ticket, head, at in [(v["ticket_id"], v["head"], v["posted_at"]) for v in verdicts] + \
+    for ticket, head, at in [(v["ticket_id"], v["head"], v["posted_at"]) for v in verdicts
+                             if v["handled"] not in REJECTED] + \
             [(r["ticket_id"], r["head"], r["started_at"]) for r in runs] + \
             [(j["ticket_id"], j["head"], j["created_at"]) for j in jobs]:
         if head and at is not None and at < stop:
             seen.setdefault(ticket, []).append((at, head))
+    for ticket, sightings in seen.items():
+        names = {head for _, head in sightings}
+        seen[ticket] = sorted((at, max((name for name in names if _same(name, head)), key=len))
+                              for at, head in sightings)
+    first = {(ticket, head): at for ticket, sightings in seen.items() for at, head in reversed(sightings)}
 
     reviews = []
     for v in verdicts:
@@ -155,7 +164,10 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
                  for j in jobs if j["ticket_id"] == ticket and j["action"] == "fix"
                  and j["source_comment_id"] == v["comment_id"] and _same(j["head"], head)]
         dispatched = fixes[0].created_at if fixes else stop
-        moved = [(at, other) for at, other in sorted(seen.get(ticket, ())) if posted < at and not _same(other, head)]
+        sightings = seen.get(ticket, [])
+        born = min((at for at, other in sightings if _same(other, head)), default=-math.inf)
+        moved = [(at, other) for at, other in sightings
+                 if posted < at and not _same(other, head) and first[ticket, other] > born]
         later = list(dict.fromkeys(other for at, other in moved if at < dispatched))
         after_fix = list(dict.fromkeys(other for at, other in moved if at >= dispatched))
         qa = [QaRun(r["run_id"], r["head"], r["round"], r["attempt"], r["started_at"], end,
