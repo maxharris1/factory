@@ -186,6 +186,15 @@ def evidence_status(evidence_dir: str | None, bucket_deleted_at: float | None) -
     return "none" if evidence_dir is None else "present"
 
 
+def evidence_notice(evidence_dir: str | None, bucket_deleted_at: float | None, state: str) -> str | None:
+    status = evidence_status(evidence_dir, bucket_deleted_at)
+    if status == "pruned":
+        return PRUNED
+    if status == "none":
+        return PENDING if state in ("queued", "running") else NO_EVIDENCE
+    return None
+
+
 def record_evidence_dir(connection: sqlite3.Connection, run_id: str, folder: Path) -> None:
     connection.execute(
         "UPDATE qa_runs SET evidence_dir = ? WHERE run_id = ? AND evidence_dir IS NULL",
@@ -746,11 +755,9 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
         return QaMissing("run")
     evidence_dir, bucket_deleted_at, *fields = row
     context = RunContext(*fields)
-    status = evidence_status(evidence_dir, bucket_deleted_at)
-    if status == "pruned":
-        return QaPage(status_page(run_id, PRUNED, context))
-    if status == "none":
-        return QaPage(status_page(run_id, PENDING if context.state in ("queued", "running") else NO_EVIDENCE, context))
+    notice = evidence_notice(evidence_dir, bucket_deleted_at, context.state)
+    if notice is not None:
+        return QaPage(status_page(run_id, notice, context))
     try:
         root_fd = open_evidence_root(evidence_root)
     except OSError:
