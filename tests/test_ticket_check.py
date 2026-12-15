@@ -2335,6 +2335,22 @@ def _split_child(criterion: str) -> str:
             ),
             (_RUN,), "ac-2", ("retry",),
         ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and a Retry button (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test), "
+                "a Retry button (req: retry, proof: page-retry) and a Cancel button (req: cancel, proof: page-cancel).",
+            ),
+            (_RUN,), "ac-2", ("retry", "cancel"),
+        ),
         (_pairing_draft(_LIVE_REASON, _PAGE_REASON), (), "ac-2", ("reason",)),
         (
             _pairing_draft(_LIVE_REASON.replace(_RUN, "dashboard-qa-lane"), _PAGE_REASON),
@@ -2345,6 +2361,7 @@ def _split_child(criterion: str) -> str:
     ids=[
         "matching-live-proof", "default-owned-match", "server-half-of-covered-claim", "server-assertion",
         "rendered-html", "file-policy", "unrelated-req", "untagged-scenario", "unmatched-visible-half",
+        "shared-display-verb", "shared-display-verb-list",
         "missing-from-feature-map", "unbound-journey", "split-sibling-part",
     ],
 )

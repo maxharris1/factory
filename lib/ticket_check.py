@@ -1266,9 +1266,12 @@ def _qa_gate_mode(factory: FactoryConfig | None) -> QaGateMode | None:
 def _visible_reqs(criterion: str, reqs: tuple[str, ...]) -> tuple[str, ...]:
     visible: set[str] = set()
     start = 0
+    shared_verb = ""
     for tag in _REQ_TAG_GROUP.finditer(criterion):
-        if _ui_evidence(criterion[start:tag.start()]):
+        segment = criterion[start:tag.start()]
+        if _ui_evidence(segment) or (shared_verb and _ui_evidence(f"{shared_verb} {segment}")):
             visible.update(req for ids, _ in _extract_req_tags(tag.group(0))[0] for req in ids)
+            shared_verb = ([shared_verb] + _UI_DISPLAY_VERB.findall(_INLINE_CODE.sub(" ", segment)))[-1]
         start = tag.end()
     if _ui_evidence(criterion[start:]):
         return reqs
