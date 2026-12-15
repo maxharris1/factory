@@ -78,7 +78,7 @@ text-overflow:ellipsis}
 .ql-crumbs a{color:var(--text);text-decoration:none}
 .ql-crumbs a:first-child{font-weight:600}
 .ql-crumbs a:nth-of-type(2){text-decoration:underline}
-.ql-crumbs a[aria-current]{color:var(--text-2)}
+.ql-crumbs a[aria-current]{color:var(--text-2);text-decoration:none}
 .ql-head .qa-says,.ql-heading{font-size:19px}
 .ql-head-body{padding:12px 14px}
 .ql-controls button{min-width:44px;min-height:44px}
