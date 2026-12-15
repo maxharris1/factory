@@ -118,19 +118,27 @@ def _fallback_due(created: datetime, last_scan: datetime | None) -> bool:
     return last_scan is None or (_slot(created) > _slot(last_scan) and created - last_scan >= BURST_COOLDOWN)
 
 
-def _fallback_scan(pushes: list[datetime], created: datetime, unread_before: datetime | None) -> bool | None:
-    """Whether a push at created scans after pushes, or None when unread runs before unread_before could change it."""
+def _fallback_scan(pushes: list[datetime], created: datetime, unread_before: datetime | None) -> tuple[bool, bool]:
+    """Whether a push at created scans after pushes, and whether unread runs before unread_before cannot change that.
+
+    A push the unread runs leave open follows the pushes already decided in this replay.
+    """
     states: set[datetime | None] = {None} if unread_before is None else set()
-    for push in pushes:
+    last_scan = None
+    for push in [*pushes, created]:
+        due = {_fallback_due(push, state) for state in states}
+        if unread_before is not None:
+            due |= {True, _fallback_due(push, unread_before)}
+        settled = len(due) == 1
+        scan = due.pop() if settled else _fallback_due(push, last_scan)
+        if scan:
+            last_scan = push
         states = {push if _fallback_due(push, state) else state for state in states}
         if unread_before is not None:
             states.add(push)
             if _fallback_due(push, unread_before):
                 unread_before = None
-    due = {_fallback_due(created, state) for state in states}
-    if unread_before is not None:
-        due |= {True, _fallback_due(created, unread_before)}
-    return due.pop() if len(due) == 1 else None
+    return scan, settled
 
 
 def delivery(
@@ -190,15 +198,8 @@ def delivery(
     )
     partial = floor is None and not complete and len(history) >= AUDIT_PAGE
     unread_before = min(_time(r["created_at"]) for r in history if r.get("created_at")) if partial else None
-    scan = _fallback_scan(prior_pushes, self_created, unread_before)
-    if scan is not None:
-        return Delivery(gap=gap, scan=scan)
-
-    # The read cap left the decision open. Replay from the oldest read run, and keep the cooldown
-    # from the previous push: the next run cannot tell whether that push scanned.
-    previous = bool(prior_pushes) and _fallback_scan(prior_pushes[:-1], prior_pushes[-1], unread_before) is not False
-    scan = bool(_fallback_scan(prior_pushes, self_created, None)) and not previous
-    return Delivery(gap=gap, scan=scan, settled=False)
+    scan, settled = _fallback_scan(prior_pushes, self_created, unread_before)
+    return Delivery(gap=gap, scan=scan, settled=settled)
 
 
 def members(rows: dict[int, Row]) -> tuple[set[int], dict[int, int]]:

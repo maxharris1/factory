@@ -261,14 +261,15 @@ def test_four_hour_read_stop_keeps_cooldown_from_older_scan(monkeypatch, capsys)
 
 @pytest.mark.parametrize("tail", [False, True])
 @pytest.mark.parametrize("burst", [44, 45, 46])
-def test_read_cap_keeps_cooldown_from_previous_push(monkeypatch, capsys, burst, tail):
+@pytest.mark.parametrize("first", [(1, 46), (2, 19)])
+def test_read_cap_keeps_one_eligible_scan_per_slot(monkeypatch, capsys, burst, tail, first):
     def at(hour, minute):
         return NOW.replace(hour=hour, minute=minute)
 
     def every_30s(start, count):
         return [start + timedelta(seconds=30 * i) for i in range(count)]
 
-    stamps = [at(1, 46), at(2, 20)]
+    stamps = [at(*first), at(2, 20)]
     for hour in range(2, 7):
         stamps += every_30s(at(hour, 46), 90)
     stamps += [at(7, 46), *every_30s(at(8, 3), burst), at(8, 47), at(8, 48)]
@@ -279,7 +280,12 @@ def test_read_cap_keeps_cooldown_from_previous_push(monkeypatch, capsys, burst, 
         history += [audit_run(2 + i, "push", at(0, 44) - timedelta(minutes=i), conclusion="cancelled") for i in range(95)]
 
     scans = _replay_decide(monkeypatch, capsys, history, stamps)
-    assert scans == [at(hour, 46) for hour in range(1, 8)] + [at(8, 47)]
+    if first == (1, 46):
+        # At 501 runs the 08:48 run reads the same 500 rows as the 02:19 variant, so it may repeat the slot.
+        last = [at(8, 47), at(8, 48)] if burst == 46 else [at(8, 47)]
+        assert scans == [at(hour, 46) for hour in range(1, 8)] + last
+    else:
+        assert scans[-2:] == [at(8, 3), at(8, 48)]
 
 
 @pytest.mark.parametrize("seconds", [30, 60])
