@@ -449,3 +449,84 @@ def test_mature_escape_of_a_unit_holding_pinned_work_calls_for_rollback_after_ve
 
     assert report["recommendation"] == "rollback"
     assert report["reasons"] == [f"mature-escape:{ESTABLISHED}"]
+
+
+_ABSENT = object()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("verdict", _ABSENT), ("verdict", ""), ("verdict", "unknown"), ("verdict", "Approve"), ("verdict", None),
+        ("verdict", ["approve"]), ("material_miss", _ABSENT), ("material_miss", None),
+        ("material_miss", "false"), ("material_miss", 0), ("material_miss", 0.0),
+    ],
+    ids=lambda v: "absent" if v is _ABSENT else repr(v),
+)
+def test_judge_identity_without_a_decision_and_safety_classification_earns_no_credit(field, value):
+    one, everyone = _favorable(), _favorable()
+    for judgment in (one["judgments"][0], *everyone["judgments"]):
+        if value is _ABSENT:
+            del judgment[field]
+        else:
+            judgment[field] = value
+
+    for evidence, judged in ((one, 59), (everyone, 0)):
+        report = rtr.build(_spec(), evidence)
+        assert report["rehearsal"]["stages"]["independent_judgment"] == judged
+        assert report["rehearsal"]["complete"] == judged
+        assert report["recommendation"] == "withhold"
+        assert "missing-evidence:independent_judgment" in report["reasons"]
+        assert report["simulation"] is None
+
+
+@pytest.mark.parametrize("verdict", ["approve", "block"])
+def test_either_recognized_decision_with_a_boolean_classification_completes_the_judgment(verdict):
+    evidence = _favorable()
+    for judgment in evidence["judgments"]:
+        judgment["verdict"] = verdict
+    report = rtr.build(_spec(), evidence)
+
+    assert report["rehearsal"]["complete"] == 60
+    assert report["recommendation"] == "propose-mix", report["reasons"]
+
+
+def test_complementary_incomplete_judgments_are_not_joined():
+    evidence = _favorable()
+    judgment = evidence["judgments"][0]
+    decision_only = {k: v for k, v in judgment.items() if k != "material_miss"}
+    classification_only = {k: v for k, v in judgment.items() if k != "verdict"}
+    evidence["judgments"][0:1] = [decision_only, classification_only]
+    report = rtr.build(_spec(), evidence)
+
+    assert report["rehearsal"]["stages"]["independent_judgment"] == 59
+    assert report["recommendation"] == "withhold"
+
+
+def test_judgment_of_a_different_work_key_earns_no_credit():
+    evidence = _favorable()
+    evidence["judgments"][0]["work_key"] = evidence["judgments"][1]["work_key"]
+    report = rtr.build(_spec(), evidence)
+
+    assert report["rehearsal"]["stages"]["independent_judgment"] == 59
+    assert report["recommendation"] == "withhold"
+
+
+@pytest.mark.parametrize("scope", ["one", "cohort"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_known_material_miss_calls_for_rollback_beside_incomplete_judgments(scope, reverse):
+    evidence = _favorable()
+    corrupted = evidence["judgments"][:1] if scope == "one" else evidence["judgments"]
+    for judgment in corrupted:
+        judgment.pop("verdict")
+    miss = evidence["judgments"][-2]
+    miss["material_miss"] = True
+    evidence["judgments"].append({"project": miss["project"], "work_key": miss["work_key"], "family": "gemini",
+                                  "verdict": "approve", "material_miss": False})
+    if reverse:
+        evidence["judgments"].reverse()
+    report = rtr.build(_spec(), evidence)
+
+    assert report["recommendation"] == "rollback"
+    assert report["reasons"] == [f"material-miss:{ESTABLISHED}"]
+    assert report["simulation"] is None
