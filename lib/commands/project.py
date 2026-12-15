@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import date
 from hashlib import sha256
@@ -120,6 +122,9 @@ class LocalTracker:
         )
         return RemoteRepo(data["repo"], data["repo_id"], data["visibility"], marker)
 
+    def assigned_repo_id(self, repo: str) -> str:
+        return f"local-{sha256(normalize_repo(repo).encode('utf-8')).hexdigest()[:16]}"
+
     def create_repo(self, repo: str, visibility: str, marker: ProvisionMarker) -> RemoteRepo:
         name = normalize_repo(repo)
         repo_dir = self._repo_dir(name)
@@ -131,8 +136,7 @@ class LocalTracker:
             repo_dir.mkdir(exist_ok=False)
         except FileExistsError as exc:
             raise ProvisionHaltError("repository-exists") from exc
-        repo_id = f"local-{sha256(name.encode('utf-8')).hexdigest()[:16]}"
-        remote = RemoteRepo(name, repo_id, visibility, marker)
+        remote = RemoteRepo(name, self.assigned_repo_id(name), visibility, marker)
         try:
             with path.open("x", encoding="utf-8") as handle:
                 handle.write(json.dumps(asdict(remote), indent=2, sort_keys=True) + "\n")
@@ -351,6 +355,26 @@ def _write_atomic(path: Path, text: str) -> None:
         raise
 
 
+@contextmanager
+def _locked(directory: Path) -> Iterator[None]:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _save_progress(path: Path, text: str, *, expected: str | None = None) -> bool:
+    """Replace progress.json; with `expected`, only while it still holds that text."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(path.parent):
+        if expected is not None and path.read_text(encoding="utf-8") != expected:
+            return False
+        _write_atomic(path, text)
+    return True
+
+
 def _format_adoption(report: AdoptionReport, path: Path) -> str:
     lines = [
         f"Adopted {report.project_id} ({report.repo} at {report.revision})",
@@ -408,7 +432,7 @@ def _init(args: argparse.Namespace) -> int:
         },
     }
     text = json.dumps(progress, indent=2, sort_keys=True) + "\n"
-    _write_atomic(path, text)
+    _save_progress(path, text)
     if args.json:
         print(text, end="")
     else:
@@ -472,7 +496,7 @@ def _adopt(args: argparse.Namespace) -> int:
             "revision": report.revision,
         },
     }
-    _write_atomic(path, json.dumps(progress, indent=2, sort_keys=True) + "\n")
+    _save_progress(path, json.dumps(progress, indent=2, sort_keys=True) + "\n")
     if args.json:
         print(json.dumps({"progress": progress, "report": asdict(report)}, indent=2, sort_keys=True))
     else:
@@ -481,6 +505,10 @@ def _adopt(args: argparse.Namespace) -> int:
 
 
 def _load_progress(state: Path) -> dict[str, Any]:
+    return _read_progress(state)[0]
+
+
+def _read_progress(state: Path) -> tuple[dict[str, Any], str]:
     progress_path = state / "progress.json"
     raw_progress = progress_path.read_text(encoding="utf-8")
     try:
@@ -499,7 +527,7 @@ def _load_progress(state: Path) -> dict[str, Any]:
     discovery = progress.get("discovery")
     if discovery is not None and not isinstance(discovery, dict):
         raise ValueError(f"{progress_path}: invalid discovery record")
-    return progress
+    return progress, raw_progress
 
 
 def _recorded_plan(progress: Mapping[str, Any]) -> tuple[ProvisionPlan, ProvisionRequest]:
@@ -549,7 +577,7 @@ def _recorded_plan(progress: Mapping[str, Any]) -> tuple[ProvisionPlan, Provisio
 
 
 def _plan(args: argparse.Namespace) -> int:
-    progress = _load_progress(args.state)
+    progress, raw_progress = _read_progress(args.state)
     manifest_entry = progress["manifest"]
     discovery = progress.get("discovery")
 
@@ -624,7 +652,8 @@ def _plan(args: argparse.Namespace) -> int:
     for key in _STALE_PLAN_KEYS:
         updated.pop(key, None)
     updated["plan"] = plan_record
-    _write_atomic(path, json.dumps(updated, indent=2, sort_keys=True) + "\n")
+    if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=raw_progress):
+        raise ValueError(f"{path} changed while planning; run orch project plan again")
     if args.json:
         print(json.dumps(plan_record, indent=2, sort_keys=True))
     else:
@@ -636,7 +665,7 @@ def _apply(args: argparse.Namespace) -> int:
     if args.rehearse is None:
         print("orch project apply: live provisioning is not available; rehearse with --rehearse DIR", file=sys.stderr)
         return 2
-    progress = _load_progress(args.state)
+    progress, raw_progress = _read_progress(args.state)
     plan, request = _recorded_plan(progress)
     manifest_entry = progress["manifest"]
     try:
@@ -659,22 +688,23 @@ def _apply(args: argparse.Namespace) -> int:
         )
         approval = ProvisionApproval(args.approver, args.digest)
         outcome = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(args.rehearse))
+        apply_record = {
+            "rehearse": str(args.rehearse.resolve()),
+            "repo": plan.repo,
+            "repo_id": outcome.repo_id,
+            "branch": outcome.branch,
+            "seeded": list(outcome.seeded),
+            "labels": list(outcome.labels),
+            "registration": asdict(outcome.registration),
+            "digest": plan.digest,
+        }
+        updated = {**progress, "approval": asdict(approval), "apply": apply_record}
+        if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=raw_progress):
+            raise ProvisionHaltError("stale-plan")
     except ProvisionHaltError as exc:
         print(f"orch project apply: halted: {exc.code}", file=sys.stderr)
         return 1
 
-    apply_record = {
-        "rehearse": str(args.rehearse.resolve()),
-        "repo": plan.repo,
-        "repo_id": outcome.repo_id,
-        "branch": outcome.branch,
-        "seeded": list(outcome.seeded),
-        "labels": list(outcome.labels),
-        "registration": asdict(outcome.registration),
-        "digest": plan.digest,
-    }
-    updated = {**progress, "approval": asdict(approval), "apply": apply_record}
-    _write_atomic(path, json.dumps(updated, indent=2, sort_keys=True) + "\n")
     if args.json:
         print(json.dumps(apply_record, indent=2, sort_keys=True))
     else:

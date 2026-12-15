@@ -11,6 +11,7 @@ import yaml
 
 from lib import cli
 from lib.commands import common
+from lib.commands import project as project_commands
 from lib.commands.project import LocalTracker, _load_progress, _recorded_plan, _trusted
 from lib.project_manifest import validate_manifest
 from lib.project_profiles import render_profile
@@ -821,3 +822,42 @@ def test_apply_rehearses_create_into_local_directory(project, capsys):
     ]) == 0
     replanned = json.loads(PROGRESS.read_text())
     assert "approval" not in replanned and "apply" not in replanned
+
+
+def test_apply_never_overwrites_a_plan_saved_during_rehearsal(project, capsys, monkeypatch):
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    digest = progress["plan"]["digest"]
+    real_apply = project_commands.apply_plan
+
+    def replan_midway(*args):
+        result = real_apply(*args)
+        assert cli.main([
+            "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+            "--visibility", "public", "--create-owner", "acme", "--features-dir", "features",
+        ]) == 0
+        return result
+
+    monkeypatch.setattr(project_commands, "apply_plan", replan_midway)
+    capsys.readouterr()
+    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 1
+    assert "halted: stale-plan" in capsys.readouterr().err
+    saved = json.loads(PROGRESS.read_text())
+    assert saved["plan"]["request"]["visibility"] == "public"
+    assert saved["plan"]["digest"] != digest
+    assert "approval" not in saved and "apply" not in saved
+
+
+def test_apply_halts_on_pinned_id_before_creating_rehearsal_repo(project, capsys):
+    pinned = INTAKE_MANIFEST.replace("base: main}", "base: main, repo_id: '12345'}")
+    progress, _, _ = _ready_progress(pinned)
+    saved = PROGRESS.read_bytes()
+    capsys.readouterr()
+    assert cli.main(_apply_args(progress["plan"]["digest"], "--rehearse", "rehearsal")) == 1
+    assert "halted: identity-mismatch" in capsys.readouterr().err
+    assert PROGRESS.read_bytes() == saved
+    assert not (project / "rehearsal" / "acme").exists()
+
+    unpinned, _, _ = _ready_progress(INTAKE_MANIFEST)
+    capsys.readouterr()
+    assert cli.main(_apply_args(unpinned["plan"]["digest"], "--rehearse", "rehearsal")) == 0
+    assert "approval" in json.loads(PROGRESS.read_text())
