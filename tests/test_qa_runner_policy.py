@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import json
 from typing import Any
 
 import pytest
@@ -9,6 +10,8 @@ import yaml
 
 from lib.factory_md import QaAllocation, QaConfig, QaLane, QaRunner, parse_factory_md
 from lib.qa_runner_policy import (
+    MAX_RECORD_LENGTH,
+    MAX_TOKEN_LENGTH,
     MAX_UNIT_LENGTH,
     POLICY_SCHEME,
     QaRunnerDecision,
@@ -360,3 +363,102 @@ def test_direct_invalid_qa_allocation_configs_raise_value_error() -> None:
             CORPUS_REPO,
             "1",
         )
+
+
+def test_decision_carries_requested_distribution_and_runner_restrictions() -> None:
+    qa = _parsed_qa(weights=[("claude-cloud", 95), ("cursor-cloud", 5)], revision=3)
+    for ticket in CORPUS_TICKETS[:200]:
+        decision = decide_qa_runner(qa, CORPUS_REPO, ticket)
+        assert decision is not None
+        assert decision.requested == (("claude-cloud", 95), ("cursor-cloud", 5))
+        by_name = {runner.name: runner for runner in qa.runners}
+        selected = by_name[decision.selected]
+        assert (decision.environment, decision.model) == (selected.environment, selected.model)
+        assert decision.fallbacks == tuple(
+            runner for name, runner in sorted(by_name.items()) if name != decision.selected
+        )
+
+
+def test_zero_weight_runner_is_never_selected_but_stays_an_eligible_fallback() -> None:
+    qa = _parsed_qa(weights=[("claude-cloud", 100), ("cursor-cloud", 0)])
+    for ticket in CORPUS_TICKETS[:200]:
+        decision = decide_qa_runner(qa, CORPUS_REPO, ticket)
+        assert decision is not None
+        assert decision.selected == "claude-cloud"
+        assert decision.environment == "qa-claude"
+        assert decision.model == "claude-sonnet-4-6"
+        assert decision.fallbacks == (
+            QaRunner(name="cursor-cloud", environment="qa-cursor", model=None),
+        )
+
+
+def test_single_runner_decision_has_no_fallbacks() -> None:
+    qa = _parsed_qa(runners=["cursor-cloud"], weights=[("cursor-cloud", 1)])
+    decision = decide_qa_runner(qa, CORPUS_REPO, "7")
+    assert decision is not None
+    assert decision.fallbacks == ()
+    assert decision.requested == (("cursor-cloud", 1),)
+
+
+def test_record_is_a_bounded_json_safe_reconciliation_payload() -> None:
+    qa = _parsed_qa(weights=[("claude-cloud", 0), ("cursor-cloud", 100)], revision=2)
+    decision = decide_qa_runner(qa, CORPUS_REPO, "5919")
+    assert decision is not None
+    record = decision.record()
+    assert record == {
+        "policy_version": decision.policy_version,
+        "revision": 2,
+        "assignment_id": decision.assignment_id,
+        "unit": "example/app#5919",
+        "requested": [
+            {"runner": "claude-cloud", "weight": 0},
+            {"runner": "cursor-cloud", "weight": 100},
+        ],
+        "selected": {"runner": "cursor-cloud", "environment": "qa-cursor", "model": None},
+        "fallbacks": [
+            {"runner": "claude-cloud", "environment": "qa-claude", "model": "claude-sonnet-4-6"},
+        ],
+    }
+    assert json.loads(json.dumps(record)) == record
+    assert len(json.dumps(record)) <= MAX_RECORD_LENGTH
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        QaRunner(name="claude-cloud", environment="e" * 65),
+        QaRunner(name="claude-cloud", environment="qa-claude", model="m" * 65),
+        QaRunner(name="claude-cloud", environment="qa claude"),
+        QaRunner(name="claude-cloud", environment="qa-claude", model="sk\n"),
+    ],
+    ids=["long-environment", "long-model", "spaced-environment", "control-model"],
+)
+def test_unsafe_runner_restrictions_raise_value_error(runner: QaRunner) -> None:
+    qa = QaConfig(
+        runners=(runner,),
+        lane=QaLane(boot="echo boot", base_url="http://127.0.0.1:8080"),
+        profile="none",
+        allocation=QaAllocation(revision=1, weights=(("claude-cloud", 1),)),
+    )
+    with pytest.raises(ValueError, match="claude-cloud"):
+        decide_qa_runner(qa, CORPUS_REPO, "1")
+
+
+def test_record_stays_bounded_at_maximum_field_lengths() -> None:
+    token = "t" * MAX_TOKEN_LENGTH
+    qa = QaConfig(
+        runners=(
+            QaRunner(name="claude-cloud", environment=token, model=token),
+            QaRunner(name="cursor-cloud", environment=token, model=token),
+        ),
+        lane=QaLane(boot="echo boot", base_url="http://127.0.0.1:8080"),
+        profile="none",
+        allocation=QaAllocation(
+            revision=10**9, weights=(("claude-cloud", 100), ("cursor-cloud", 100))
+        ),
+    )
+    ticket = "9" * (MAX_UNIT_LENGTH - len(CORPUS_REPO) - 1)
+    decision = decide_qa_runner(qa, CORPUS_REPO, ticket)
+    assert decision is not None
+    assert len(decision.unit) == MAX_UNIT_LENGTH
+    assert len(json.dumps(decision.record())) <= MAX_RECORD_LENGTH

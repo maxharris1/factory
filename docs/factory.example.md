@@ -39,7 +39,7 @@ ship: merge
 #   shootout: true  # every run goes to both runners; needs gate: report
 #   # allocation:  # optional, not yet dispatched; a weighted split instead of shootout, cloud runners only
 #   #   revision: 1  # bump when the weights change
-#   #   weights:  # one entry per runner in runners; integers 0-100, total above 0
+#   #   weights:  # one entry per runner in runners; integers 0-100, total above 0. A weight of 0 is never chosen first but stays an eligible fallback
 #   #     - {runner: claude-cloud, weight: 95}
 #   #     - {runner: cursor-cloud, weight: 5}
 #   profile: full-stack  # full-stack | supabase | none
