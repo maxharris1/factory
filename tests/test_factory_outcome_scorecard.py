@@ -540,3 +540,321 @@ def test_missing_head_keeps_rounds_and_late_receipt_does_not_inflate_them(measur
     ledger = _mature(measured)
     assert ledger["prs"][0]["first_review"] == "unknown"
     assert ledger["metrics"]["review_rounds"]["known_total"] == 3
+
+
+def test_ledger_and_summary_carry_denominators_case_mix_and_links(measured):
+    _edit(
+        measured,
+        ("UPDATE feeder_items SET title = 'SECRET_TITLE_DO_NOT_LEAK', bug = 1, risk = 'high' WHERE ticket_id = '3'",),
+        (
+            "INSERT INTO decisions (repo, ticket_id, question_id, position, question, answerer, answered_at) "
+            "VALUES (?, '2', 'q1', 1, 'SECRET_DECISION_BODY', 'Alice', ?)",
+            REPO,
+            T0 + 60,
+        ),
+    )
+    ledger = _mature(measured)
+    raw_json = scorecard.render_json(ledger)
+    summary = scorecard.render_text(ledger)
+
+    assert json.loads(raw_json) == ledger
+    assert "SECRET_TITLE_DO_NOT_LEAK" not in raw_json
+    assert "SECRET_TITLE_DO_NOT_LEAK" not in summary
+    assert "SECRET_DECISION_BODY" not in raw_json
+    assert "SECRET_DECISION_BODY" not in summary
+
+    case_mix = ledger["case_mix"]
+    assert case_mix["initiatives"] == 3
+    assert case_mix["by_risk"] == {"high": 1, "low": 2}
+    assert case_mix["by_task_class"] == {"bug-fix": 1, "feature": 2}
+    assert case_mix["strata"] == [
+        {"risk": "high", "task_class": "bug-fix", "initiatives": 1},
+        {"risk": "low", "task_class": "feature", "initiatives": 2},
+    ]
+
+    initiatives = {row["initiative"].rsplit(":", 1)[-1]: row for row in ledger["initiatives"]}
+    assert f"https://github.com/{REPO}/issues/101" in initiatives["101"]["links"]
+    assert f"https://github.com/{REPO}/pull/1" in initiatives["101"]["links"]
+    assert f"https://github.com/{REPO}/pull/2" in initiatives["101"]["links"]
+    assert initiatives["3"]["links"] == [f"https://github.com/{REPO}/pull/3"]
+
+    metrics = ledger["metrics"]
+    for name in ("verified_delivery", "escaped_defects"):
+        interval = metrics[name]["interval"]
+        assert interval is not None
+        assert interval["method"] == "wilson"
+        assert 0.0 <= interval["low"] <= metrics[name]["value"] <= interval["high"] <= 1.0
+    for name in ("first_review_exact_head", "merge_within_followup"):
+        interval = metrics[name]["interval"]
+        assert interval is not None
+        assert interval["method"] == "cluster-robust-normal"
+        assert interval["cluster_unit"] == "initiative"
+        assert metrics[name]["denominator"] == 4
+        assert interval["clusters"] == 3
+        assert 0.0 <= interval["low"] <= metrics[name]["value"] <= interval["high"] <= 1.0
+    for name in ("cost_usd", "active_seconds"):
+        interval = metrics[name]["interval"]
+        assert interval is not None
+        assert interval["method"] == "cluster-robust-normal"
+        assert interval["cluster_unit"] == "initiative"
+        assert interval["clusters"] == 3
+        assert 0.0 <= interval["low"] <= metrics[name]["per_verified"] <= interval["high"]
+
+    assert "Denominators" in summary
+    assert "Case mix" in summary
+    assert "Bot labels" in summary
+    assert "Executed models" in summary
+    assert "Comparison" in summary
+    assert f"https://github.com/{REPO}/pull/2" in summary
+    assert f"https://github.com/{REPO}/issues/101" in summary
+
+
+def test_models_distinct_from_bot_labels(measured):
+    with closing(sqlite3.connect(measured)) as db, db:
+        db.execute("UPDATE jobs SET recipient = 'claude-bot' WHERE ticket_id = '3'")
+        db.execute("UPDATE jobs SET recipient = 'cursor-bot' WHERE ticket_id = '4'")
+        jobs = dict(db.execute("SELECT ticket_id || ':' || action || ':' || attempt, id FROM jobs"))
+        exp_insert = (
+            "INSERT INTO job_exposure "
+            "(job_id, model, cli_version, brief_sha256, skill_paths, host, factory_revision, recorded_at, effort, harness) "
+            "VALUES (?, ?, '1.0.0', 'abc', '[]', 'h', 'rev', ?, 'high', ?)"
+        )
+        db.execute(exp_insert, (jobs["1:build:1"], "gpt-5.4", T0 + 15, "codex"))
+        db.execute(exp_insert, (jobs["2:build:1"], "claude-sonnet-4-5", T0 + 415, "cursor"))
+        db.execute(exp_insert, (jobs["3:build:1"], "claude-opus-4-6", T0 + 3115, "claude"))
+        db.execute(exp_insert, (jobs["3:review:1"], "gpt-5.4", MATURE + 60, "codex"))
+        db.execute(
+            "INSERT INTO job_exposure "
+            "(job_id, model, cli_version, brief_sha256, skill_paths, host, factory_revision, recorded_at, effort, harness) "
+            "VALUES (?, 'gemini-2.5-pro', '1.0.0', 'abc', '[]', 'h', 'rev', '', 'high', 'gemini')",
+            (jobs["4:review:1"],),
+        )
+    ledger = _mature(measured)
+    executions = ledger["executions"]
+    assert executions["bot_labels"]["counts"] == {"claude-bot": 2, "codex": 5, "cursor-bot": 1}
+    assert executions["models"]["counts"] == {"claude-opus-4-6": 1, "claude-sonnet-4-5": 1, "gpt-5.4": 1}
+    assert executions["models"]["observed"] == 3
+    assert executions["models"]["missing"] == 5
+    assert executions["models"]["missing_reasons"] == {"exposure": 5}
+    assert "claude-bot" not in executions["models"]["counts"]
+    assert "cursor-bot" not in executions["models"]["counts"]
+    assert "codex" not in executions["models"]["counts"]
+    assert "gemini-2.5-pro" not in executions["models"]["counts"]
+
+    pairs = {(row["bot_label"], row["executed_model"]): row["attempts"] for row in executions["by_bot_and_model"]}
+    assert pairs[("codex", "gpt-5.4")] == 1
+    assert pairs[("codex", "claude-sonnet-4-5")] == 1
+    assert pairs[("codex", "unknown")] == 3
+    assert pairs[("claude-bot", "claude-opus-4-6")] == 1
+    assert pairs[("claude-bot", "unknown")] == 1
+    assert pairs[("cursor-bot", "unknown")] == 1
+
+    initiatives = {row["initiative"].rsplit(":", 1)[-1]: row for row in ledger["initiatives"]}
+    assert initiatives["3"]["bot_labels"] == {"claude-bot": 2}
+    assert initiatives["3"]["model_executions"] == {"claude-opus-4-6": 1}
+    assert initiatives["4"]["bot_labels"] == {"cursor-bot": 1}
+    assert initiatives["4"]["model_executions"] == {}
+
+    summary = scorecard.render_text(ledger)
+    assert "claude-bot" in summary
+    assert "claude-opus-4-6" in summary
+    assert "claude-sonnet-4-5" in summary
+
+
+def _populate_cohort_window(
+    path,
+    *,
+    prior_specs: list[tuple[str, int, bool]],
+    current_specs: list[tuple[str, int, bool]],
+) -> tuple[str, str, str]:
+    span = 2 * 24 * HOUR
+    prior_start = T0 - span
+    cur_start = T0
+    cur_end = T0 + span
+    cutoff = cur_end + 10 * 86400
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL);
+            CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT, merged_head TEXT);
+            CREATE TABLE jobs (id TEXT PRIMARY KEY, repo TEXT, ticket_id TEXT, action TEXT, state TEXT,
+                               created_at REAL, recipient TEXT, attempt INTEGER, detail TEXT, head TEXT);
+            CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, bot TEXT, harness TEXT, repo TEXT,
+                                        started_at REAL, finished_at REAL, elapsed_seconds REAL,
+                                        tokens_in INTEGER, tokens_cached INTEGER, tokens_out INTEGER,
+                                        tokens_unknown INTEGER, cost_usd REAL, cost_estimated INTEGER);
+            CREATE TABLE feeder_items (repo TEXT, issue TEXT, ticket_id TEXT, title TEXT, bug INTEGER,
+                                       risk TEXT, state TEXT, issue_created_at REAL, seen_at REAL,
+                                       pr_number TEXT, touches TEXT);
+            CREATE TABLE verdict_heads (repo TEXT, ticket_id TEXT, comment_id TEXT, head TEXT,
+                                        verdict TEXT, review_round INTEGER, posted_at REAL);
+            CREATE TABLE ship_intents (repo TEXT, ticket_id TEXT, comment_id TEXT);
+            CREATE TABLE handled_times (repo TEXT, ticket_id TEXT, comment_id TEXT, handled_at REAL);
+            CREATE TABLE decisions (repo TEXT, ticket_id TEXT, answer_id TEXT, position INTEGER,
+                                    question_id TEXT, question TEXT, options TEXT, choice TEXT,
+                                    answerer TEXT, answered_at REAL, url TEXT);
+            """
+        )
+        db.execute(exposure.DDL)
+        idx = 1
+        for base_at, specs in ((prior_start, prior_specs), (cur_start, current_specs)):
+            for offset, (risk, bug, merged) in enumerate(specs):
+                at = base_at + 600 + offset * 60
+                tid = str(idx)
+                issue = str(1000 + idx)
+                db.execute(
+                    "INSERT INTO feeder_items VALUES (?, ?, ?, 'work', ?, ?, 'open', ?, ?, ?, '[]')",
+                    (REPO, issue, tid, bug, risk, at - 30, at, tid),
+                )
+                _move(db, tid, "building", at)
+                _job(db, f"jb{idx}", tid, "build", at + 10)
+                if merged:
+                    _move(db, tid, "merged", at + 100)
+                else:
+                    _move(db, tid, "abandoned", at + 100)
+                idx += 1
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '9999', NULL, 'obs', 0, 'low', 'eligible', ?, ?, NULL, '[]')",
+            (REPO, cur_start, cutoff - 60),
+        )
+    return eval_corpus._iso(cur_start), eval_corpus._iso(cur_end), eval_corpus._iso(cutoff)
+
+
+def test_sparse_or_disjoint_cohorts_hold_conclusion(tmp_path):
+    sparse_db = tmp_path / "sparse.db"
+    since, until, cutoff = _populate_cohort_window(
+        sparse_db,
+        prior_specs=[("low", 0, True)] * 4,
+        current_specs=[("low", 0, True)] * 4,
+    )
+    sparse = scorecard.build(sparse_db, [REPO], since=since, until=until, cutoff=cutoff)
+    comp = sparse["comparison"]
+    assert comp["status"] == "held"
+    assert "sparse-cohort" in comp["held_reasons"]
+    assert comp["metrics"]["verified_delivery"]["status"] == "held"
+    assert comp["metrics"]["verified_delivery"]["delta"] is None
+    assert comp["metrics"]["verified_delivery"]["interval"] is None
+    assert "held" in scorecard.render_text(sparse).lower()
+
+    disjoint_db = tmp_path / "disjoint.db"
+    since, until, cutoff = _populate_cohort_window(
+        disjoint_db,
+        prior_specs=[("low", 0, True)] * 12,
+        current_specs=[("high", 1, True)] * 12,
+    )
+    disjoint = scorecard.build(disjoint_db, [REPO], since=since, until=until, cutoff=cutoff)
+    comp = disjoint["comparison"]
+    assert comp["status"] == "held"
+    assert "disjoint-strata" in comp["held_reasons"]
+    assert comp["matched_strata"] == []
+    assert len(comp["unmatched_strata"]) == 2
+    assert comp["metrics"]["verified_delivery"]["status"] == "held"
+    assert comp["metrics"]["verified_delivery"]["delta"] is None
+
+    paired_db = tmp_path / "paired.db"
+    since, until, cutoff = _populate_cohort_window(
+        paired_db,
+        prior_specs=[("low", 0, True)] * 6 + [("low", 0, False)] * 4 + [("high", 1, True)] * 2 + [("high", 1, False)] * 2,
+        current_specs=[("low", 0, True)] * 9 + [("low", 0, False)] * 1 + [("high", 1, True)] * 3 + [("high", 1, False)] * 1,
+    )
+    paired = scorecard.build(paired_db, [REPO], since=since, until=until, cutoff=cutoff)
+    comp = paired["comparison"]
+    assert comp["status"] == "measured"
+    assert comp["held_reasons"] == []
+    assert len(comp["matched_strata"]) == 2
+    vd = comp["metrics"]["verified_delivery"]
+    assert vd["status"] == "measured"
+    assert vd["delta"] is not None and vd["delta"] > 0
+    assert vd["interval"] is not None
+    assert vd["interval"]["low"] <= vd["delta"] <= vd["interval"]["high"]
+
+
+def test_github_only_replay_leaves_unsupported_unknown(tmp_path):
+    gh_db = tmp_path / "github_only.db"
+    with closing(sqlite3.connect(gh_db)) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL);
+            CREATE TABLE feeder_items (repo TEXT, issue TEXT, ticket_id TEXT, title TEXT, bug INTEGER,
+                                       risk TEXT, state TEXT, issue_created_at REAL, seen_at REAL,
+                                       pr_number TEXT, touches TEXT);
+            CREATE TABLE verdict_heads (repo TEXT, ticket_id TEXT, comment_id TEXT, head TEXT,
+                                        verdict TEXT, review_round INTEGER, posted_at REAL);
+            CREATE TABLE ship_intents (repo TEXT, ticket_id TEXT, comment_id TEXT);
+            CREATE TABLE handled_times (repo TEXT, ticket_id TEXT, comment_id TEXT, handled_at REAL);
+            """
+        )
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '101', '1', 'feat: gh', 0, 'low', 'open', ?, ?, '1', '[]')",
+            (REPO, T0 - 60, T0),
+        )
+        _move(db, "1", "building", T0)
+        _verdict(db, "1", "c1", H1, "APPROVE", T0 + 200, accepted=True, handled=T0 + 210)
+        _move(db, "1", "merged", T0 + 1000)
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '102', '2', 'fix: gh', 1, 'high', 'open', ?, ?, '2', '[]')",
+            (REPO, T0 + 500, MATURE - HOUR),
+        )
+        _move(db, "2", "building", T0 + 600)
+        _move(db, "2", "abandoned", T0 + 1200)
+
+    ledger = scorecard.build(gh_db, [REPO], since=SINCE, until=UNTIL, cutoff=eval_corpus._iso(MATURE))
+    assert ledger["manifest"]["source"]["kind"] == "github-replay"
+    assert ledger["denominators"]["delivery"]["initiatives"] == 2
+    assert ledger["denominators"]["merge"] == {"eligible": 2, "numerator": 1, "outcomes": {"merged": 1, "not-merged": 1}}
+
+    metrics = ledger["metrics"]
+    assert metrics["verified_delivery"]["status"] == "measured"
+    assert metrics["verified_delivery"]["numerator"] == 1
+    assert metrics["merge_within_followup"]["status"] == "measured"
+    assert metrics["review_rounds"]["known_total"] == 1
+
+    for unsupported in (
+        "first_review_exact_head",
+        "time_to_delivery_seconds",
+        "retries",
+        "human_interventions",
+        "cost_usd",
+        "active_seconds",
+    ):
+        metric = metrics[unsupported]
+        assert metric["status"] == "unknown", unsupported
+        assert metric["value"] is None, unsupported
+        assert metric["missing"] == 2, unsupported
+        assert metric["missing_reasons"] == {"source": 2}, unsupported
+        assert metric["expected"] == metric["observed"] + metric["missing"]
+
+    assert ledger["executions"]["status"] == "unknown"
+    assert ledger["executions"]["bot_labels"]["status"] == "unknown"
+    assert ledger["executions"]["bot_labels"]["missing_reasons"] == {"source": 2}
+    assert ledger["executions"]["models"]["status"] == "unknown"
+    assert ledger["executions"]["models"]["missing_reasons"] == {"source": 2}
+
+    summary = scorecard.render_text(ledger)
+    assert "github-replay" in summary
+    assert "unknown" in summary
+
+
+def test_cluster_robust_interval_reflects_initiative_clusters():
+    single = scorecard._cluster_ratio_interval([(1.0, 1.0), (0.0, 1.0)], upper=1.0)
+    replicated = scorecard._cluster_ratio_interval([(5.0, 5.0), (0.0, 5.0)], upper=1.0)
+    assert single is not None and replicated is not None
+    assert single["clusters"] == replicated["clusters"] == 2
+    assert single["standard_error"] == replicated["standard_error"]
+    assert (single["low"], single["high"]) == (replicated["low"], replicated["high"])
+    assert scorecard._cluster_ratio_interval([(3.0, 4.0)], upper=1.0) is None
+
+
+def test_cli_format_text_and_json_and_no_prior_window(measured, capsys):
+    cutoff = eval_corpus._iso(MATURE)
+    assert scorecard.main(["--db", str(measured), "--project", REPO, "--cutoff", cutoff, "--format", "json"]) == 0
+    json_out = capsys.readouterr().out
+    parsed = json.loads(json_out)
+    assert parsed["comparison"]["status"] == "held"
+    assert parsed["comparison"]["held_reasons"] == ["no-prior-window"]
+
+    assert scorecard.main(["--db", str(measured), "--project", REPO, "--cutoff", cutoff, "--format", "text"]) == 0
+    text_out = capsys.readouterr().out
+    assert "Factory Outcome Scorecard" in text_out
+    assert "no-prior-window" in text_out
+    assert f"https://github.com/{REPO}/pull/1" in text_out
