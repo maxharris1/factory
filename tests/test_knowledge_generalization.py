@@ -353,6 +353,19 @@ def _recorded(world: World, **overrides) -> KnowledgeClaim:
             ORIGIN, "orion-payments", repo_key=w.source.scope.repo_key), claim_key="orion-payments.retry")),
          f"For orion-payments, {REVIEWER} verified randomized retry delays.", ["orion", REVIEWER]),
         (lambda w: {}, "Use jitter. See build_{sha10}.zip and v{sha10}x.", ["{sha7}"]),
+        (lambda w: dict(privacy=replace(w.privacy, private_copy=("Project Bluefin", "Bluefin launches on Thursday"))),
+         "Use jitter. Project Bluefin launches on Thursday", ["bluefin", "launches", "thursday"]),
+        (lambda w: dict(privacy=replace(w.privacy, private_copy=(
+            "Project [Bluefin](https://example.test) launches Thursday",))),
+         "Use jitter. Project [Bluefin](https://example.test) launches Thursday",
+         ["bluefin", "launches", "thursday", "example.test"]),
+        (lambda w: dict(privacy=replace(w.privacy, private_copy=("Project Bluefin  launches Thursday",))),
+         "Use jitter. Project [Bluefin](https://example.test) launches\nThursday", ["bluefin", "launches", "thursday"]),
+        (lambda w: {}, "Use jitter. Call +1 (415) 555-0123. 2026-12-15 report.", ["415", "555-0123"]),
+        (lambda w: {}, "Use jitter. Call 415 555 0123 or (415) 555 0199 or 020 7946 0958 for help.",
+         ["415", "555 0123", "0199", "7946"]),
+        (lambda w: {}, r'Use jitter. Home "C:\Users\Drew Sloan" holds it.', ["drew", "sloan"]),
+        (lambda w: {}, "Use jitter. Home '/home/Drew Sloan' and `/Users/Drew Sloan/x` hold it.", ["drew", "sloan"]),
     ],
 )
 def test_strips_whole_private_spans_and_user_data(world: World, change, statement: str, leaked: list[str]):
@@ -382,3 +395,34 @@ def test_rejects_escaped_private_copy(world: World, statement: str):
     privacy = replace(world.privacy, private_copy=("Café Azul",))
     with pytest.raises(SanitizationError):
         _propose(world, privacy=privacy, proposed_statement=statement)
+
+
+@pytest.mark.parametrize(
+    ("statement", "kept"),
+    [
+        (r"Use jitter. Logs in C:\Users\Drew\log.txt. Never retry POST /orders.", "Never retry POST /orders."),
+        (r"Use jitter. Logs in C:\Users\Drew Sloan\log.txt, never retry POST /orders.", "never retry POST /orders."),
+        ("Use jitter. Call +1 (415) 555-0123. 2026-12-15 report.", "2026-12-15 report."),
+    ],
+)
+def test_redaction_keeps_the_rest_of_the_lesson(world: World, statement: str, kept: str):
+    proposal = _propose(world, proposed_statement=statement).proposal
+    assert kept in proposal.statement and "drew" not in proposal.statement.lower(), proposal.statement
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        r"Use jitter. Project \ud83d\ude80 launches Thursday",
+        r"Use jitter. Project \ud83d launches Thursday",
+        "Use jitter. Project &#xd83d;&#xde80; launches Thursday",
+        "Use jitter. Project \ud83d launches Thursday",
+    ],
+)
+def test_rejects_escaped_or_unpaired_surrogates(world: World, statement: str):
+    privacy = replace(world.privacy, private_copy=("Project \U0001F680 launches Thursday",))
+    with pytest.raises(SanitizationError):
+        _propose(world, privacy=privacy, proposed_statement=statement)
+    proposal = _propose(world).proposal
+    with pytest.raises(SanitizationError):
+        verify_sanitized(replace(proposal, statement=f"{proposal.statement} \ud83d"))

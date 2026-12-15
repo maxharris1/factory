@@ -59,9 +59,12 @@ _URL = re.compile(
     r"[^\s'\"<>)\]]*"
 )
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+_WIN_HOME = r"[A-Za-z]:[\\/](?i:users)"
+_PATH_WORD = r"[^\\/\s'\"`<>|*?]*[^\\/\s'\"`<>|*?.,;:!)\]]"
 _HOME_PATH = re.compile(
-    r"(?:/Users/|/home/|~/)[^\s'\"<>)\]]*"
-    r"|[A-Za-z]:[\\/]Users[\\/](?:[^\\/\r\n'\"<>|]+[\\/])*[^\s'\"<>)\]\\/]*"
+    rf"(?<=([\"'`]))(?:/Users/|/home/|~/|{_WIN_HOME}[\\/])[^\r\n\"'`]*(?=\1)"
+    rf"|{_WIN_HOME}\\(?:{_PATH_WORD}(?: {_PATH_WORD})*\\|{_PATH_WORD}/)*(?:{_PATH_WORD})?"
+    rf"|(?:/Users/|/home/|~/|{_WIN_HOME}/)[^\s'\"`<>)\]]*"
 )
 _REPO_REF = re.compile(r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:#\d+|@[0-9a-fA-F]{7,64}(?::[^\s'\"<>)\]]*)?)")
 _HANDLE = re.compile(r"(?<![\w.@/])@[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?")
@@ -75,13 +78,15 @@ _IPV6 = re.compile(
 )
 _IPV4 = re.compile(r"(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\w]|\.\d)")
 _PHONE = re.compile(
-    r"(?<![\w+])(?:\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?|\(\d{1,4}\)[\s.-]?)\d[\d\s.-]{4,}\d(?!\w)"
-    r"|(?<![\w.-])\d{3}[-.]\d{3}[-.]\d{4}(?![\w]|[.-]\d)"
+    r"(?<![\w+])\+\d{1,3}(?:[\s.-]?(?:\(\d{1,4}\)|\d{1,5})){2,6}(?!\w)"
+    r"|(?<![\w.+-])(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?![\w]|[.-]\d)"
+    r"|(?<![\w.+-])0\d{1,4}[\s.-]\d{3,4}[\s.-]\d{3,4}(?![\w]|[.-]\d)"
 )
 _CATEGORIES = frozenset({
     "url", "email", "home-path", "handle", "repo-ref", "private-copy",
     "user-data", "origin-identifier", "commit-sha", "ticket-ref",
 })
+_SURROGATE = re.compile("[\ud800-\udfff]")
 _ESCAPE = re.compile(
     r"\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})|\\x([0-9A-Fa-f]{2})"
     r"|&#[xX]([0-9A-Fa-f]{1,6});|&#(\d{1,7});|\\([/\"'])"
@@ -239,6 +244,7 @@ def _decode_or_none(text: str) -> str | None:
     current = text
     for _ in range(DECODE_ROUNDS):
         decoded = _ESCAPE.sub(_unescape, urllib.parse.unquote(current))
+        decoded = decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
         if decoded == current:
             return current
         current = decoded
@@ -251,11 +257,13 @@ def _normalize(text: str) -> str:
 
 
 def _term_pattern(terms: Iterable[str]) -> re.Pattern[str] | None:
-    unique = sorted({_normalize(t).strip() for t in terms if t and t.strip()}, key=lambda t: (-len(t), t))
+    """Match every declared term at every start, overlaps included, in text whose Markdown links are unwrapped."""
+    normalized = {_normalize(t).strip() for t in terms if t and t.strip()}
+    unique = sorted({v for t in normalized for v in (t, _MARKDOWN_LINK.sub(r"\1", t))}, key=lambda t: (-len(t), t))
     if not unique:
         return None
-    body = "|".join(re.escape(t) for t in unique)
-    return re.compile(rf"(?i)(?<![A-Za-z0-9])(?:{body})(?![A-Za-z0-9])")
+    body = "|".join(r"\s+".join(map(re.escape, t.split())) for t in unique)
+    return re.compile(rf"(?i)(?<![A-Za-z0-9])(?=(?P<term>{body})(?![A-Za-z0-9]))")
 
 
 @dataclass(frozen=True)
@@ -323,7 +331,7 @@ def _rules(forbidden: _Forbidden, *, fold_case: bool) -> list[_Rule]:
         ("origin-identifier", forbidden.origin, _always),
         ("user-data", _IPV6, _is_ip),
         ("user-data", _IPV4, _always),
-        ("user-data", _PHONE, lambda m: 7 <= sum(ch.isdigit() for ch in m[0]) <= 15),
+        ("user-data", _PHONE, lambda m: sum(ch.isdigit() for ch in m[0]) >= 7),
         ("commit-sha", _SHA, _always),
         ("commit-sha", _HEX, lambda m: any(sha[:7] in m[0].lower() for sha in forbidden.shas)),
     ]
@@ -332,7 +340,7 @@ def _rules(forbidden: _Forbidden, *, fold_case: bool) -> list[_Rule]:
 
 def _matches(text: str, forbidden: _Forbidden, *, fold_case: bool) -> list[tuple[int, int, str]]:
     return [
-        (match.start(), match.end(), category)
+        (*match.span("term" if "term" in pattern.groupindex else 0), category)
         for category, pattern, applies in _rules(forbidden, fold_case=fold_case)
         for match in pattern.finditer(text)
         if applies(match)
@@ -376,9 +384,16 @@ def _check_content(name: str, value: str, forbidden: _Forbidden, *, fold_case: b
         raise SanitizationError(f"{name} still holds {', '.join(sorted(leaks))}")
 
 
+def _reject_surrogates(name: str, text: str) -> None:
+    if _SURROGATE.search(text):
+        raise SanitizationError(f"{name} holds an unpaired or escaped surrogate")
+
+
 def _check_proposal(proposal: GeneralizationProposal, forbidden: _Forbidden) -> None:
     if not isinstance(proposal, GeneralizationProposal):
         raise SanitizationError(f"expected GeneralizationProposal, got {type(proposal).__name__}")
+    for name in ("lesson_key", "statement"):
+        _reject_surrogates(name, str(getattr(proposal, name)))
     if proposal.version != GENERALIZATION_VERSION:
         raise SanitizationError(f"unsupported proposal version {proposal.version!r}")
     if _DIGEST.fullmatch(proposal.proposal_digest) is None or proposal.proposal_digest != proposal_digest(
@@ -536,6 +551,8 @@ def propose_generalization(
     raw_key = candidate.proposed_key or claim.claim_key
     raw_statement = candidate.proposed_statement or claim.statement
     for name, raw in (("lesson key", raw_key), ("statement", raw_statement)):
+        _reject_surrogates(name, raw)
+        _reject_surrogates(name, _decode_or_none(raw) or "")
         if _has_secret(raw) or _has_secret(_decode_or_none(raw) or ""):
             raise SanitizationError(f"{name} holds a secret")
 
