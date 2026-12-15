@@ -5,8 +5,9 @@ Input is a frozen snapshot of `qa_lanes` observations: dicts with `lane_id`,
 `started_at`, `state`, `reason`, `at` (epoch seconds the row was read) and
 optionally `finished_at`.
 Each `lane_id` is one physical attempt. Attempts with the same repo, pr, kind,
-slice, head and runner form one logical lane, so a new head or a provider
-fallback starts a new lane instead of rescuing an old one.
+slice, head and runner form one logical lane. A launch redirect keeps the
+same attempt. Its latest observation before the cutoff, if any, determines
+the runner.
 
 Only attempts of `repo` that started in [since, until) count, whatever the job's
 later fate (active, cancelled, failed, unmerged). An attempt's outcome is its
@@ -26,6 +27,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from itertools import pairwise
 
 OUTCOMES = ("no-result", "missing-handover", "product", "failed", "cancelled", "active", "unknown")
 _REASONS = {
@@ -36,7 +38,7 @@ _REASONS = {
 }
 _STATES = {"reported": "product", "dropped": "failed", "cancelled": "cancelled",
            "pending": "active", "launching": "active", "running": "active"}
-_IDENTITY = ("repo", "pr", "kind", "slice", "head", "runner")
+_IDENTITY = ("repo", "pr", "kind", "slice", "head")
 _TIMED = frozenset(OUTCOMES) - {"active", "unknown"}
 
 
@@ -91,22 +93,35 @@ def _agreed(values: Iterable) -> object:
     return distinct.pop() if len(distinct) == 1 else None
 
 
+def _valid_runner_history(seen: list[dict]) -> bool:
+    if len({o["runner"] for o in seen}) == 1:
+        return True
+    if any(o["at"] is None for o in seen):
+        return False
+    launching = True
+    for previous, current in pairwise(sorted(seen, key=lambda o: o["at"])):
+        launching = launching and previous["state"] == "launching"
+        if previous["runner"] != current["runner"] and (not launching or previous["at"] == current["at"]):
+            return False
+    return True
+
+
 def _attempt(lane_id: str, seen: list[dict], until: float) -> _Attempt:
-    lanes = {tuple(str(o[key]).lower() if key == "repo" else o[key] for key in _IDENTITY) for o in seen}
-    if len(lanes) > 1:
+    identities = {tuple(str(o[key]).lower() if key == "repo" else o[key] for key in _IDENTITY) for o in seen}
+    if len(identities) > 1 or not _valid_runner_history(seen):
         raise EvalLaneHealthError(f"lane {lane_id} changes identity between observations")
-    lane = lanes.pop()
     timed = [o for o in seen if o["at"] is not None]
     before = [o for o in timed if o["at"] < until]
-    latest = before or timed or seen
-    top = max((o["at"] for o in latest if o["at"] is not None), default=None)
-    started = _agreed(o["started_at"] for o in latest if o["at"] == top)
+    candidates = before or timed or seen
+    last_at = max((o["at"] for o in candidates if o["at"] is not None), default=None)
+    last = [o for o in candidates if o["at"] == last_at]
+    lane = (*identities.pop(), last[0]["runner"])
+    started = _agreed(o["started_at"] for o in last)
     start = min((o["at"] for o in timed), default=None) if started is None else started
     if not before or len(timed) < len(seen):
         return _Attempt(lane_id, lane, start, "unknown", None, started)
-    last_at = max(o["at"] for o in before)
-    final = _agreed((o["state"], o["reason"]) for o in before if o["at"] == last_at)
-    finishes = {o.get("finished_at") for o in before if o["at"] == last_at}
+    final = _agreed((o["state"], o["reason"]) for o in last)
+    finishes = {o.get("finished_at") for o in last}
     if started is None or final is None or len(finishes) > 1 or last_at < started:
         return _Attempt(lane_id, lane, start, "unknown", None, started)
     outcome = _outcome(*final)

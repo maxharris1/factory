@@ -38,8 +38,31 @@ FALLBACK_PASS = _attempt("f1", 3800, 4400, "reported", runner="cursor-cloud")
 SNAPSHOT = TIMED_OUT_TWICE_THEN_PASS + UNFINISHED + NEW_HEAD_PASS + FALLBACK_PASS
 
 
-def _build(observations):
-    return eval_lane_health.build(observations, repo=REPO, since=SINCE, until=UNTIL)
+def _build(observations, *, until=UNTIL):
+    return eval_lane_health.build(observations, repo=REPO, since=SINCE, until=until)
+
+
+@pytest.mark.parametrize("source,target", [("claude-cloud", "cursor-cloud"), ("cursor-cloud", "claude-cloud")])
+def test_launch_redirect_counts_once_on_the_runner_at_the_cutoff(source, target):
+    first = _obs("l1", 0, "launching", runner=source)
+    redirected = [
+        _obs("l1", 1, "launching", runner=target),
+        _obs("l1", 32, "running", runner=target, started=30),
+        {**_obs("l1", 92, "reported", runner=target, started=30), "finished_at": T + 89},
+    ]
+    history = [first, *redirected]
+    completed = _build(redirected)
+    active = _build([first])
+    assert completed.groups == {(target, "head"): Tally(
+        lanes=1, attempts=1, retries=0, attempt_outcomes={"product": 1}, attempt_seconds={"product": 59},
+        first_outcomes={"product": 1}, final_outcomes={"product": 1}, timed_lanes=1, lane_seconds=59,
+    )}
+    assert active.groups == {(source, "head"): Tally(
+        lanes=1, attempts=1, attempt_outcomes={"active": 1}, first_outcomes={"active": 1}, final_outcomes={"active": 1},
+    )}
+    for replay in (history, history[::-1], history + history):
+        assert _build(replay) == completed
+        assert _build(replay, until=SINCE + timedelta(seconds=1)) == active
 
 
 def test_retries_and_time_count_once_without_joining_new_heads_or_fallbacks():
@@ -137,11 +160,23 @@ def test_bounds_must_be_utc_aware():
         eval_lane_health.build(SNAPSHOT, repo=REPO, since=datetime(2026, 12, 14), until=UNTIL)
 
 
-def test_one_attempt_cannot_change_identity():
-    moved = {**UNFINISHED[0], "head": H2, "at": T + 200}
+@pytest.mark.parametrize("change", [{"head": H2}, {"runner": "cursor-cloud"}])
+def test_one_attempt_cannot_change_identity_after_start(change):
+    moved = {**UNFINISHED[0], **change, "at": T + 200}
 
     with pytest.raises(eval_lane_health.EvalLaneHealthError, match="u1"):
         _build(UNFINISHED + [moved])
+
+
+@pytest.mark.parametrize("change", [
+    {"head": H2}, {"slice": 1}, {"kind": "regression"}, {"pr": 8}, {"at": T}, {"at": None},
+])
+def test_launch_redirect_rejects_incompatible_observations(change):
+    first = _obs("l1", 0, "launching")
+    moved = {**_obs("l1", 1, "launching", runner="cursor-cloud"), **change}
+
+    with pytest.raises(eval_lane_health.EvalLaneHealthError, match="l1"):
+        _build([first, moved])
 
 
 def test_rereading_a_closed_row_adds_no_time():
