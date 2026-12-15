@@ -52,6 +52,9 @@ case "$verb" in
         ;;
     daemon-reload) ;;
     is-active)
+        if [[ -f "$dir/replacement.is-active" ]]; then
+            mv "$dir/replacement.is-active" "$DASHBOARD_LIB_DIR/factory-dashboard-http.py"
+        fi
         state="$(cat "$dir/active.$unit" 2>/dev/null || echo inactive)"
         echo "$state"
         [[ "$state" == active ]]
@@ -1645,21 +1648,21 @@ class Preview:
     def digest(self) -> str:
         return hashlib.sha256(self.approved.read_bytes()).hexdigest()
 
-    def set_interpreter(self, interpreter: str) -> None:
+    def set_interpreter(self, interpreter: str, handler: Path | None = None) -> None:
         unit = self.node.installed_unit
         unit.write_text("".join(
-            f"ExecStart={interpreter} -I {self.node.installed_app}\n" if line.startswith("ExecStart=")
+            f"ExecStart={interpreter} -I {handler or self.node.installed_app}\n" if line.startswith("ExecStart=")
             else line for line in unit.read_text(encoding="utf-8").splitlines(keepends=True)),
             encoding="utf-8")
 
     def run(self, digest: str | None = None, **env: str) -> subprocess.CompletedProcess:
-        return _run(self.node.units, "refresh-preview", digest or self.digest,
-                    PATH=f"{self.node.bin}:{os.environ['PATH']}",
-                    DASHBOARD_ENV_FILE=str(self.node.env_file),
-                    DASHBOARD_UNIT_DIR=str(self.node.unit_dir),
-                    DASHBOARD_LIB_DIR=str(self.node.lib_dir),
-                    DASHBOARD_PROC_DIR=str(self.node.proc),
-                    DASHBOARD_RELEASE_APP=str(self.approved), **env)
+        return _run(self.node.units, "refresh-preview", digest or self.digest, **{
+            "PATH": f"{self.node.bin}:{os.environ['PATH']}",
+            "DASHBOARD_ENV_FILE": str(self.node.env_file),
+            "DASHBOARD_UNIT_DIR": str(self.node.unit_dir),
+            "DASHBOARD_LIB_DIR": str(self.node.lib_dir),
+            "DASHBOARD_PROC_DIR": str(self.node.proc),
+            "DASHBOARD_RELEASE_APP": str(self.approved), **env})
 
     def snapshot(self) -> dict:
         log = self.node.units.dir / "calls.log"
@@ -1742,6 +1745,32 @@ def _pinned_older_build(p: Preview) -> None:
     pin.write_text(f"sha256={hashlib.sha256(b'held handler').hexdigest()}\nreason=QA hold\n")
 
 
+STALE = b"# 79925c3d handler without QA run detail\n"
+
+
+def _other_handler(p: Preview) -> Path:
+    p.node.installed_app.write_bytes(STALE)
+    other = p.root / "other" / "factory-dashboard-http.py"
+    other.parent.mkdir()
+    shutil.copyfile(p.approved, other)
+    return other
+
+
+def _unit_runs_other_handler(p: Preview) -> None:
+    p.set_interpreter(sys.executable, _other_handler(p))
+
+
+def _process_runs_other_handler(p: Preview) -> None:
+    other = _other_handler(p)
+    (p.node.proc / "42/cmdline").write_bytes(b"python3\0-I\0" + bytes(other) + b"\0")
+
+
+def _service_runs_other_handler(p: Preview) -> None:
+    _unit_runs_other_handler(p)
+    other = p.root / "other" / "factory-dashboard-http.py"
+    (p.node.proc / "42/cmdline").write_bytes(b"python3\0-I\0" + bytes(other) + b"\0")
+
+
 REFUSALS = {
     "wrong-digest": (_wrong_digest, "approved source"),
     "symlinked-source": (_symlinked_source, "approved source"),
@@ -1757,6 +1786,9 @@ REFUSALS = {
     "source-does-not-compile": (_uncompilable_source, "runtime"),
     "process-stale": (lambda p: p.node.units.process("@1"), "identity"),
     "pin-holds-other-build": (_pinned_older_build, "identity"),
+    "unit-runs-other-handler": (_unit_runs_other_handler, "destination"),
+    "process-runs-other-handler": (_process_runs_other_handler, "destination"),
+    "service-runs-other-handler": (_service_runs_other_handler, "destination"),
 }
 
 
@@ -1798,11 +1830,70 @@ def test_refresh_preview_runs_no_handler_code(preview: Preview, tmp_path: Path) 
     preview.approved.write_text(f"open({str(marker)!r}, 'w').write('ran')\n", encoding="utf-8")
     log = tmp_path / "interpreter.log"
     shim = tmp_path / "python-shim"
-    shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "$1 $2" >>{log}\nexec {sys.executable} "$@"\n')
+    shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "$1 $2 $3 $4" >>{log}\nexec {sys.executable} "$@"\n')
     shim.chmod(0o755)
     preview.set_interpreter(str(shim))
     result = preview.run()
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.splitlines()[-1].startswith("would refresh: ")
     assert not marker.exists()
-    assert log.read_text().splitlines() == ["-I -c"]
+    assert log.read_text().splitlines() == ["-I -S -B -c"]
+
+
+def test_refresh_preview_refuses_a_handler_replaced_during_the_preview(preview: Preview) -> None:
+    (preview.node.units.dir / "replacement.is-active").write_bytes(STALE)
+    result = preview.run()
+    assert result.returncode == 3, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-2].startswith("refused: identity: "), result.stdout
+    assert lines[-1] == "next: rerun dashboard-http-service.sh refresh-preview after deployment finishes"
+    assert not any(line.startswith(("no-op", "would refresh")) for line in lines)
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "//", "/."])
+def test_refresh_preview_refuses_a_symlinked_installation_directory(preview: Preview, suffix: str) -> None:
+    preview.node.installed_app.write_bytes(STALE)
+    link = preview.root / "lib-link"
+    link.symlink_to(preview.node.lib_dir)
+    before = preview.snapshot()
+    result = preview.run(DASHBOARD_LIB_DIR=f"{link}{suffix}")
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-2].startswith("refused: destination: "), result.stdout
+    preview.assert_read_only(before)
+
+
+def test_refresh_preview_accepts_a_trailing_slash_on_a_real_installation_directory(
+        preview: Preview) -> None:
+    preview.node.installed_app.write_bytes(STALE)
+    result = preview.run(DASHBOARD_LIB_DIR=f"{preview.node.lib_dir}/")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1].startswith("would refresh: ")
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_refresh_preview_honours_a_pin_of_the_approved_build(preview: Preview, stale: bool) -> None:
+    if stale:
+        preview.node.installed_app.write_bytes(STALE)
+    old = _sha12(preview.node.installed_app)
+    (preview.node.lib_dir / "release-pin").write_text(f"sha256={preview.digest}\n")
+    before = preview.snapshot()
+    result = preview.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == (
+        f"would refresh: installed {old} -> approved {preview.digest[:12]}" if stale
+        else f"no-op: verified current {preview.digest[:12]}")
+    preview.assert_read_only(before)
+
+
+def test_refresh_preview_runtime_check_writes_no_bytecode_or_runs_site_hooks(preview: Preview) -> None:
+    venv = preview.node.lib_dir / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    site = next(venv.glob("lib/python3*/site-packages"))
+    (site / "hook.py").write_text("x = 1\n")
+    (site / "hook.pth").write_text("import hook\n")
+    preview.set_interpreter(str(venv / "bin" / "python"))
+    before = preview.snapshot()
+    result = preview.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == f"no-op: verified current {preview.digest[:12]}"
+    preview.assert_read_only(before)

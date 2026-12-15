@@ -27,10 +27,14 @@
 # refresh-preview returns 0 when the last line is "would refresh" or "no-op"
 # and 3 with "refused:" and "next:" lines otherwise. The approved build is
 # DASHBOARD_RELEASE_APP, else the app beside this script, and must have the
-# given sha256. The preview only reads files, asks systemctl is-active,
+# given sha256. DASHBOARD_LIB_DIR must not end in a symlink, and the unit's
+# ExecStart and main process must run the app in it. A release pin must be the
+# approved build. The preview only reads files, asks systemctl is-active,
 # is-enabled and show, compiles the approved build with the unit's interpreter
-# without running it, and sends anonymous GETs to the live address: / for the
-# Server header and one QA run detail path, whose status it only reports.
+# (-I -S -B, so no site hooks or bytecode) without running it, and sends
+# anonymous GETs to the live address: / for the Server header and one QA run
+# detail path, whose status it only reports. It says "no-op" only when verify
+# reports the approved build current and the app did not change meanwhile.
 #
 # Live means factory-dashboard-http.service is active, factory-dashboard.service
 # is not, and the tailnet address answers with Server: factory-dashboard.
@@ -519,10 +523,28 @@ preview_refuse() {
     echo "next: $3"
 }
 
+# The canonical path of directory $1, unless its last component is a symlink,
+# "." or "..".
+real_dir() {
+    local dir parent
+    dir="$(realpath -e -- "$1" 2>/dev/null)" && [[ -d "$dir" ]] &&
+        parent="$(realpath -e -- "$(dirname -- "$1")" 2>/dev/null)" &&
+        [[ "$dir" == "${parent%/}/$(basename -- "$1")" ]] && printf '%s\n' "$dir"
+}
+
+# Whether any absolute NUL-separated argument on stdin resolves to $1.
+runs_handler() {
+    local arg
+    while IFS= read -r -d '' arg || [[ -n "$arg" ]]; do
+        [[ "$arg" == /* && "$(realpath -m -- "$arg")" == "$1" ]] && return 0
+    done
+    return 1
+}
+
 refresh_preview() {
-    local approved="$1" source dest unit_file interp reason addr out code release digest installed
+    local approved="$1" source lib dest unit_file interp reason addr out code release digest installed
+    local target pid pin current now same
     source="${DASHBOARD_RELEASE_APP:-${SOURCE_DIR}/${APP}}"
-    dest="${LIB_DIR}/${APP}"
     unit_file="${UNIT_DIR}/${HTTP_UNIT}"
 
     if [[ -L "$source" || ! -f "$source" ]]; then
@@ -541,8 +563,10 @@ refresh_preview() {
     fi
     echo "preview: approved source ${source} is ${approved:0:12}"
 
-    if [[ -L "$LIB_DIR" || ! -d "$LIB_DIR" || -L "$dest" || ! -f "$dest" ]]; then
-        preview_refuse destination "${dest} is not a regular file in a real directory" \
+    lib="$(real_dir "$LIB_DIR")" || lib=
+    dest="${lib}/${APP}"
+    if [[ -z "$lib" || -L "$dest" || ! -f "$dest" ]]; then
+        preview_refuse destination "${LIB_DIR}/${APP} is not a regular file in a real directory" \
             "check DASHBOARD_LIB_DIR; a first deployment is dashboard-http-service.sh install"
         return 3
     fi
@@ -552,9 +576,9 @@ refresh_preview() {
     fi
     echo "preview: destination ${dest} keeps owner $(stat -c '%u:%g mode %04a' -- "$dest")"
 
-    if [[ ! -w "$LIB_DIR" ]]; then
-        preview_refuse privileges "uid ${EUID} cannot write ${LIB_DIR}" \
-            "rerun as the account that owns ${LIB_DIR}"
+    if [[ ! -w "$lib" ]]; then
+        preview_refuse privileges "uid ${EUID} cannot write ${lib}" \
+            "rerun as the account that owns ${lib}"
         return 3
     fi
     if [[ ! -O "$dest" ]] && ((EUID != 0)); then
@@ -584,7 +608,7 @@ refresh_preview() {
             "check the installed unit"
         return 3
     fi
-    if ! out="$("$interp" -I -c '
+    if ! out="$("$interp" -I -S -B -c '
 import sys
 with open(sys.argv[1], "rb") as f:
     compile(f.read(), sys.argv[1], "exec")
@@ -595,12 +619,42 @@ with open(sys.argv[1], "rb") as f:
     fi
     echo "preview: runtime ${interp} compiles the approved source"
 
+    target="$(realpath -e -- "$dest")"
+    if ! runs_handler "$target" < <(sed -n 's/^ExecStart=//p' "$unit_file" | tail -n 1 | tr ' ' '\0'); then
+        preview_refuse destination "ExecStart= in ${unit_file} does not run ${dest}" \
+            "check the installed unit and DASHBOARD_LIB_DIR"
+        return 3
+    fi
+    pid="$("$SYSTEMCTL" show --no-pager -p MainPID "$HTTP_UNIT" 2>/dev/null | sed -n 's/^MainPID=//p')" || pid=
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] ||
+        ! { runs_handler "$target" <"${DASHBOARD_PROC_DIR:-/proc}/${pid}/cmdline"; } 2>/dev/null; then
+        preview_refuse destination "${HTTP_UNIT} main pid ${pid:-unknown} does not run ${dest}" \
+            "check systemctl status ${HTTP_UNIT} and DASHBOARD_LIB_DIR"
+        return 3
+    fi
+    echo "preview: handler ${dest} is what ExecStart and pid ${pid} run"
+
     code=0
     out="$(unset DASHBOARD_RELEASE_META; DASHBOARD_RELEASE_APP="$source" verify)" || code=$?
     release="$(sed -n 's/^release: //p' <<<"$out")"
+    now="$(sha256_of "$dest")" || now=
+    if [[ "$now" != "$installed" ]]; then
+        preview_refuse identity "${dest} changed during the preview" \
+            "rerun dashboard-http-service.sh refresh-preview after deployment finishes"
+        return 3
+    fi
     case "${code}:${release}" in
-        "0:verified current: "*) ;;
-        "4:drift: installed app "*" differs from trusted release "*) ;;
+        "0:verified current: "*" match trusted release ${approved:0:12}"*) current=1 ;;
+        "4:drift: installed app ${installed:0:12} differs from trusted release ${approved:0:12}") current= ;;
+        "4:drift: installed app ${installed:0:12} differs from pinned ${approved:0:12}")
+            pin="$(sed -n 's/^sha256=//p' -- "${DASHBOARD_RELEASE_PIN_FILE:-${lib}/release-pin}" 2>/dev/null)" || pin=
+            if [[ "${pin,,}" != "$approved" ]]; then
+                preview_refuse identity "release pin ${pin:0:12} is not the approved ${approved:0:12}" \
+                    "dashboard-http-service.sh verify"
+                return 3
+            fi
+            current=
+            ;;
         "4:drift: on-disk app matches "*)
             preview_refuse identity "${release#drift: }" "dashboard-http-service.sh restart"
             return 3
@@ -610,13 +664,19 @@ with open(sys.argv[1], "rb") as f:
             return 3
             ;;
     esac
+    [[ "$installed" == "$approved" ]] && same=1 || same=
+    if [[ "$current" != "$same" ]]; then
+        preview_refuse identity "verify saw ${release#*: } but ${dest} is ${installed:0:12}" \
+            "rerun dashboard-http-service.sh refresh-preview after deployment finishes"
+        return 3
+    fi
 
     case "$(response_status "$addr" "/api/qa/runs/00000000000000000000000000000000")" in
         401 | 403) echo "preview: qa detail: present (denied without a session)" ;;
         404) echo "preview: qa detail: route absent (stale handler or not direct mode)" ;;
         *) echo "preview: qa detail: broken or unreachable" ;;
     esac
-    if [[ "$installed" == "$approved" ]]; then
+    if [[ -n "$current" ]]; then
         echo "no-op: verified current ${approved:0:12}"
     else
         echo "would refresh: installed ${installed:0:12} -> approved ${approved:0:12}"
