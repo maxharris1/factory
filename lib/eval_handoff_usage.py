@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
@@ -16,6 +17,16 @@ from lib.telemetry import owner_job
 FORMATS = ("compact", "legacy", "not_applicable")
 UNRECORDED = "unrecorded"
 _ACTIONS = frozenset(queue.ACTIONS)
+_MODEL = re.compile(
+    r"(?:gpt-[0-9]+(?:\.[0-9]+)?(?:-astra|-sol|-luna|-codex|-mini|-nano)?"
+    r"|claude-(?:haiku|sonnet|opus)-[0-9]+(?:-[0-9]+)?"
+    r"|gemini-[0-9]+(?:\.[0-9]+)?-(?:pro|flash|neon|hydrogen)"
+    r"|grok-[0-9]+(?:\.[0-9]+)?(?:-xhigh)?)"
+)
+_MEASURES = (
+    "estimated_tokens", "rendered_bytes", "tokens_in_uncached", "tokens_cached", "tokens_out",
+    "cost_usd_measured", "cost_usd_estimated",
+)
 STRATUM = ("harness", "model", "effort", "risk", "task_type", "revision", "role", "attempt")
 INCLUSION = (
     "Attempts are the project's jobs created inside the UTC bounds, whatever their outcome.",
@@ -27,6 +38,14 @@ INCLUSION = (
     "feeder row; revision is the factory revision that rendered the brief; anything unrecorded is unknown.",
     "A stratum is matched when it holds both compact and legacy attempts and none of its dimensions is unknown; "
     "mixed work has attempts in both.",
+    "Coverage counts attempts with a complete measure, including secondary telemetry. "
+    "Missing amounts may be estimated from complete counters at known rates.",
+    "Deltas are compact minus legacy per distinct work item within each matched stratum. "
+    "They require complete measures, a common cost basis and no mixed or unrecorded work. "
+    "They describe observed differences only.",
+    "Sequence comparisons count every in-window handoff attempt for work with one recorded format "
+    "and the same set of known strata on both sides. Repeated later attempts count in full. "
+    "Jobs marked not_applicable contribute only to the descriptive aggregates.",
 )
 
 
@@ -37,6 +56,7 @@ class Usage:
     tokens_out: int | None
     cost_usd_measured: float | None
     cost_usd_estimated: float | None
+    cost_basis: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -69,6 +89,7 @@ def _sum_usage(rows: list[Usage]) -> Usage:
         _total(row.tokens_out for row in rows),
         _total(row.cost_usd_measured for row in rows),
         _total(row.cost_usd_estimated for row in rows),
+        frozenset(basis for row in rows for basis in row.cost_basis),
     )
 
 
@@ -80,17 +101,19 @@ def _row_usage(
     harness: str | None, tokens_in: int | None, tokens_cached: int | None, tokens_out: int | None,
     tokens_unknown: int | None, cost_usd: float | None, cost_estimated: int | None,
 ) -> Usage:
-    if any(_count(value) is None for value in (tokens_in, tokens_cached, tokens_out)):
-        tokens_unknown = 1
     total, uncached, cached, out = eval_report._normalize_tokens(harness, tokens_in, tokens_cached, tokens_out)
+    if cached > total or any(_count(value) is None for value in (tokens_in, tokens_cached, tokens_out)):
+        tokens_unknown = 1
     counts = dict(tokens_in=total, tokens_cached=cached, tokens_out=out)
     usd = resolve_cost(harness or "", cost_usd, cost_estimated=cost_estimated, tokens_unknown=tokens_unknown, **counts)
     measured = estimated = None
+    basis = frozenset()
     if usd.cost_usd is not None:
         measured, estimated = (0.0, usd.cost_usd) if usd.estimated else (usd.cost_usd, 0.0)
+        basis = frozenset({"estimated" if usd.estimated else "measured"})
     if not tokens_known(tokens_unknown, **counts):
-        return Usage(None, None, None, measured, estimated)
-    return Usage(uncached, cached, out, measured, estimated)
+        return Usage(None, None, None, measured, estimated, basis)
+    return Usage(uncached, cached, out, measured, estimated, basis)
 
 
 def _usage(db: sqlite3.Connection, owners: set[str]) -> dict[str, Usage]:
@@ -143,10 +166,13 @@ def _attempts(db: sqlite3.Connection, project: str, window: eval_report.MetricWi
         ran = executed[job]["executed"] or {}
         harness = eval_route_trace._harness(ran.get("harness"))
         model = eval_route_trace._model(ran.get("model"))
+        if not _MODEL.fullmatch(model):
+            model = UNKNOWN
         feeder = tickets.get((project, ticket))
         stratum = (
             harness, model, eval_route_trace._effort(ran.get("effort"), harness, model),
-            feeder.risk if feeder else UNKNOWN, feeder.work_type if feeder else UNKNOWN,
+            feeder.risk if feeder and feeder.risk in ("low", "medium", "high") else UNKNOWN,
+            feeder.work_type if feeder else UNKNOWN,
             eval_route_trace._fingerprint(prompt.get("factory_revision")), role, position,
         )
         attempts.append(Attempt(
@@ -158,12 +184,17 @@ def _attempts(db: sqlite3.Connection, project: str, window: eval_report.MetricWi
 
 
 def _measures(attempts: list[Attempt]) -> dict:
+    usage = _sum_usage([row.usage for row in attempts])
     return {
         "attempts": len(attempts),
         "independent_work": len({row.ticket for row in attempts}),
         "estimated_tokens": _total(row.estimated_tokens for row in attempts),
         "rendered_bytes": _total(row.rendered_bytes for row in attempts),
-        **asdict(_sum_usage([row.usage for row in attempts])),
+        "tokens_in_uncached": usage.tokens_in_uncached,
+        "tokens_cached": usage.tokens_cached,
+        "tokens_out": usage.tokens_out,
+        "cost_usd_measured": usage.cost_usd_measured,
+        "cost_usd_estimated": usage.cost_usd_estimated,
     }
 
 
@@ -182,6 +213,81 @@ def _matched(stratum: tuple[str, ...], found: set[str]) -> bool:
     return UNKNOWN not in stratum and {"compact", "legacy"} <= found
 
 
+def _group(rows: list[Attempt], work: dict[str, set[str]]) -> dict:
+    counts = _coverage(rows)
+    counts["estimated_tokens"] = sum(row.estimated_tokens is not None for row in rows)
+    total = counts.pop("attempts")
+    tickets = {row.ticket for row in rows}
+    basis = UNKNOWN
+    if counts["cost"] == total:
+        bases = {name for row in rows for name in row.usage.cost_basis}
+        basis = next(iter(bases)) if len(bases) == 1 else "mixed"
+    return {
+        **_measures(rows),
+        "mixed_work": sum({"compact", "legacy"} <= work[ticket] for ticket in tickets),
+        "unrecorded_work": sum(UNRECORDED in work[ticket] for ticket in tickets),
+        "cost_basis": basis,
+        "coverage": {key: {"covered": count, "total": total} for key, count in counts.items()},
+    }
+
+
+def _comparison(compact: dict, legacy: dict) -> dict:
+    missing = {
+        name for group in (compact, legacy) for name, count in group["coverage"].items()
+        if count["covered"] < count["total"]
+    }
+    for key in ("mixed_work", "unrecorded_work"):
+        if compact[key] or legacy[key]:
+            missing.add(key)
+    if "cost" not in missing and (compact["cost_basis"] == "mixed" or compact["cost_basis"] != legacy["cost_basis"]):
+        missing.add("cost_basis")
+    if missing:
+        return {"claim": "insufficient", "missing": sorted(missing)}
+    return {
+        "claim": "comparable",
+        "cost_basis": compact["cost_basis"],
+        "delta_per_work": {
+            name: compact[name] / compact["independent_work"] - legacy[name] / legacy["independent_work"]
+            for name in _MEASURES
+        },
+    }
+
+
+def _sequences(attempts: list[Attempt], work: dict[str, set[str]]) -> list[dict]:
+    tickets: dict[str, list[Attempt]] = defaultdict(list)
+    for row in attempts:
+        if row.format in ("compact", "legacy"):
+            tickets[row.ticket].append(row)
+    cohorts = defaultdict(lambda: defaultdict(list))
+    for ticket, rows in tickets.items():
+        if work[ticket] - {"not_applicable"} != {rows[0].format}:
+            continue
+        strata = tuple(sorted({row.stratum for row in rows}))
+        if all(UNKNOWN not in stratum for stratum in strata):
+            cohorts[strata][rows[0].format].extend(rows)
+    results = []
+    for strata, sides in sorted(cohorts.items()):
+        if len(sides) < 2:
+            continue
+        compact, legacy = _group(sides["compact"], work), _group(sides["legacy"], work)
+        results.append({
+            "strata": [dict(zip(STRATUM, stratum)) for stratum in strata],
+            "compact_work": compact["independent_work"],
+            "legacy_work": legacy["independent_work"],
+            **_comparison(compact, legacy),
+        })
+    return results
+
+
+def reproduce(since: str | None, until: str | None) -> str:
+    since = since or '"$SINCE"'
+    until = until or '"$UNTIL"'
+    return (
+        'python3 scripts/handoff_usage.py --db "$SNAPSHOT" --project "$PROJECT" '
+        f'--since {since} --until {until} --out "$OUT"'
+    )
+
+
 def collect(db: Path, project: str, since: str | None = None, until: str | None = None) -> dict:
     window = eval_report.metric_window(since, until)
     slug = types.repo_slug(project).lower()
@@ -195,18 +301,28 @@ def collect(db: Path, project: str, since: str | None = None, until: str | None 
         cells[row.stratum, row.format].append(row)
         formats[row.stratum].add(row.format)
         work[row.ticket].add(row.format)
+    groups = {key: _group(rows, work) for key, rows in sorted(cells.items())}
+    comparisons = [
+        {
+            **dict(zip(STRATUM, stratum)),
+            **_comparison(groups[stratum, "compact"], groups[stratum, "legacy"]),
+        }
+        for stratum, found in sorted(formats.items()) if _matched(stratum, found)
+    ]
     return {
-        "project": slug,
+        "reproduce": reproduce(since, until),
         "since": since,
         "until": until,
         "inclusion": list(INCLUSION),
         "totals": _measures(attempts),
         "coverage": _coverage(attempts),
         "groups": [
-            {**dict(zip(STRATUM, stratum)), "format": format, **_measures(rows)}
-            for (stratum, format), rows in sorted(cells.items())
+            {**dict(zip(STRATUM, stratum)), "format": format, **group}
+            for (stratum, format), group in groups.items()
         ],
-        "matched_strata": sum(_matched(stratum, found) for stratum, found in formats.items()),
+        "matched_strata": len(comparisons),
+        "comparisons": comparisons,
+        "sequence_comparisons": _sequences(attempts, work),
         "unmatched": [
             {**dict(zip(STRATUM, stratum)), "formats": sorted(found)}
             for stratum, found in sorted(formats.items())
