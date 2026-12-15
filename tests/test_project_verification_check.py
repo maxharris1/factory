@@ -343,9 +343,13 @@ def _replay(receipt, workdir, overlay):
     return subprocess.run(["/bin/sh", "-c", script], cwd=workdir, env=env, capture_output=True).returncode
 
 
-def _replays_agree(receipt, path, tmp_path):
+def _receipt_control_env(receipt):
+    return dict(entry.split("=", 1) for entry in receipt.negative_control if "=" in entry)
+
+
+def _replays_agree(receipt, tmp_path):
     subject = _replay(receipt, tmp_path / "replay-subject", {})
-    control = _replay(receipt, tmp_path / "replay-control", path.negative_control)
+    control = _replay(receipt, tmp_path / "replay-control", _receipt_control_env(receipt))
     return subject == 0 and control != 0
 
 
@@ -355,7 +359,7 @@ def test_onboarding_check_compares_against_the_expected_output(shout, tmp_path):
 
     assert "KNOWN INPUT" in step
     assert " && ".join(receipt.check) in step
-    assert _replays_agree(receipt, shout, tmp_path)
+    assert _replays_agree(receipt, tmp_path)
 
 
 def _shout_long_arg(notes, shout, tmp_path):
@@ -370,6 +374,21 @@ def _reader_status_matters(notes, shout, tmp_path):
     return _write_ok_path(read=("/bin/sh", "-c", 'cat result; test -z "$BAD"'), negative_control={"BAD": "1"})
 
 
+def _fixture_control_path(control):
+    return _write_ok_path(
+        act=("/bin/sh", "-c", 'printf "%s" "${FIXTURE:-ok}" > result'),
+        negative_control=control,
+    )
+
+
+def _notes_project_check_long_control(notes, shout, tmp_path):
+    return _long_note_path(
+        notes,
+        check=_notes_project_check(notes, tmp_path, "x" * 65536),
+        negative_control={"NOTES_TRUNCATE": "x" * 512},
+    )
+
+
 @pytest.mark.parametrize(
     "build, demonstrated",
     [
@@ -377,18 +396,43 @@ def _reader_status_matters(notes, shout, tmp_path):
         (lambda notes, shout, tmp_path: notes, True),
         (_notes_with_project_check, True),
         (_reader_status_matters, True),
+        (lambda notes, shout, tmp_path: _fixture_control_path({"FIXTURE": "x" * 504}), True),
+        (lambda notes, shout, tmp_path: _fixture_control_path({"FIXTURE": "x" * 505}), False),
+        (lambda notes, shout, tmp_path: _fixture_control_path({"FIXTURE": "x" * 512}), False),
+        (lambda notes, shout, tmp_path: _fixture_control_path({"A": "1", "FIXTURE": "x" * 512}), False),
+        (
+            lambda notes, shout, tmp_path: _fixture_control_path(
+                {"A": "x" * 500, "B": "y" * 500, "FIXTURE": "z" * 500}
+            ),
+            False,
+        ),
+        (_notes_project_check_long_control, False),
         (_shout_long_arg, False),
         (lambda notes, shout, tmp_path: _long_note_path(notes), False),
     ],
-    ids=["shout", "notes", "notes-project-check", "reader-status", "shout-long-arg", "notes-long-arg"],
+    ids=[
+        "shout",
+        "notes",
+        "notes-project-check",
+        "reader-status",
+        "control-at-limit",
+        "control-over-limit",
+        "control-512",
+        "control-mixed-long",
+        "control-total-over-limit",
+        "project-check-long-control",
+        "shout-long-arg",
+        "notes-long-arg",
+    ],
 )
 def test_only_a_check_that_reproduces_the_rehearsal_is_demonstrated(notes, shout, tmp_path, build, demonstrated):
     path = build(notes, shout, tmp_path)
     receipt = rehearse(path)
 
     assert receipt.demonstrated is demonstrated
+    assert len(onboarding_step(receipt)) < 2048
     if demonstrated:
-        assert _replays_agree(receipt, path, tmp_path)
+        assert _replays_agree(receipt, tmp_path)
     else:
         assert receipt.status == CHECK_NOT_REPRODUCIBLE
         assert not demonstrated_for([receipt], path.project_id, path.revision)

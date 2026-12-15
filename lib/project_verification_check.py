@@ -2,9 +2,9 @@
 
 The path runs cold in a fresh workdir, once on the subject and once on a known-bad negative control.
 It is demonstrated only when the subject passes and the control is caught by the check itself, not by a
-missing or hung tool, and the check onboarding prints replays to the same verdict. A check with an
-abbreviated argument cannot replay, so a large payload needs the project's own check command.
-A rehearsal is onboarding evidence, never a live delivery.
+missing or hung tool, and the check onboarding prints replays to the same verdict. A check or negative
+control with an abbreviated value cannot replay, so a large payload needs the project's own check command
+and a compact control. A rehearsal is onboarding evidence, never a live delivery.
 """
 
 from __future__ import annotations
@@ -137,6 +137,8 @@ class Receipt:
 
 def rehearse(path: VerificationPath) -> Receipt:
     overlay = {k: v for k, v in (path.negative_control or {}).items() if _inherited_env().get(k) != v}
+    check = _check(path)
+    negative_control = _negative_control(overlay)
     subject = _run(path, {})
     control = None
     if subject.outage:
@@ -151,7 +153,7 @@ def rehearse(path: VerificationPath) -> Receipt:
             status = CONTROL_OUTAGE
         elif control.passed:
             status = NOT_DISCRIMINATING
-        elif not _reproduces(path, overlay):
+        elif not _reproduces(path, check, negative_control, overlay):
             status = CHECK_NOT_REPRODUCIBLE
         else:
             status = DEMONSTRATED
@@ -160,8 +162,8 @@ def rehearse(path: VerificationPath) -> Receipt:
         revision=path.revision,
         feature=path.feature,
         status=status,
-        check=_check(path),
-        negative_control=tuple(_bounded(f"{key}={value}") for key, value in sorted(overlay.items())),
+        check=check,
+        negative_control=negative_control,
         subject=subject,
         control=control,
         gaps=tuple(c for c in CAPABILITIES if c not in path.exercises and c not in path.inapplicable),
@@ -216,12 +218,30 @@ def _check(path: VerificationPath, bound: bool = True) -> tuple[str, ...]:
     return (*commands, f'actual=$({command(path.read)}) && test "$actual" = {shlex.quote(expect)}')
 
 
-def _reproduces(path: VerificationPath, overlay: Mapping[str, str]) -> bool:
-    check = _check(path)
+def _negative_control(overlay: Mapping[str, str], bound: bool = True) -> tuple[str, ...]:
+    raw = tuple(f"{key}={value}" for key, value in sorted(overlay.items()))
+    if not bound:
+        return raw
+    items = tuple(_bounded(entry) for entry in raw)
+    joined = ", ".join(items)
+    if len(joined) > COMMAND_LIMIT:
+        return (_bounded(joined, COMMAND_LIMIT),)
+    return items
+
+
+def _reproduces(
+    path: VerificationPath,
+    check: tuple[str, ...],
+    negative_control: tuple[str, ...],
+    overlay: Mapping[str, str],
+) -> bool:
     if check != _check(path, bound=False):
         return False
+    if negative_control != _negative_control(overlay, bound=False):
+        return False
+    control_env = dict(entry.split("=", 1) for entry in negative_control)
     script = ("/bin/sh", "-c", " && ".join(check))
-    subject, control = (_replay(script, path.project_id, env) for env in ({}, overlay))
+    subject, control = (_replay(script, path.project_id, env) for env in ({}, control_env))
     return subject == 0 and control not in (0, *_NOT_RUNNABLE)
 
 
