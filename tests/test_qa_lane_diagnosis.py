@@ -1,0 +1,726 @@
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import os
+import random
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from lib import eval_lane_health
+from lib.qa_attribution import Check, LaneChecks, ScenarioResult
+from lib.qa_lane_diagnosis import (
+    ALL_INTERVALS,
+    DEFAULT_REQUIRED_CHECKS,
+    RecoveryCase,
+    build_diagnosis,
+    canonical_recovery_cases,
+    render_text,
+    replay_recovery,
+)
+from lib.qa_lane_progress import Attempt, Milestone, ProgressRecorder
+from lib.qa_recovery import QaFailure
+
+REPO = "acme/app"
+HEAD = "a" * 40
+OTHER_HEAD = "b" * 40
+SINCE = datetime(2026, 12, 14, tzinfo=timezone.utc)
+UNTIL = SINCE + timedelta(days=1)
+T = SINCE.timestamp()
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "qa_lane_health.py"
+LIB_FILE = Path(__file__).resolve().parent.parent / "lib" / "qa_lane_diagnosis.py"
+
+
+def _obs(
+    lane_id: str,
+    at: float | None,
+    state: str,
+    *,
+    reason: str | None = None,
+    started: float | None = 0,
+    finished: float | None = None,
+    runner: str = "cursor-cloud",
+    kind: str = "head",
+    head: str = HEAD,
+    slice: int = 0,
+    pr: int = 7,
+    repo: str = REPO,
+    extra: dict | None = None,
+) -> dict:
+    row = {
+        "lane_id": lane_id,
+        "repo": repo,
+        "pr": pr,
+        "kind": kind,
+        "slice": slice,
+        "head": head,
+        "runner": runner,
+        "started_at": None if started is None else T + started,
+        "state": state,
+        "reason": reason,
+        "at": None if at is None else T + at,
+    }
+    if finished is not None:
+        row["finished_at"] = T + finished
+    if extra:
+        row.update(extra)
+    return row
+
+
+def _attempt_obs(
+    lane_id: str,
+    start: float,
+    end: float,
+    state: str,
+    reason: str | None = None,
+    **kwargs,
+) -> list[dict]:
+    return [
+        _obs(lane_id, start, "running", started=start, **kwargs),
+        _obs(lane_id, end, state, reason=reason, started=start, finished=end, **kwargs),
+    ]
+
+
+def _progress_record(
+    lane_id: str,
+    *,
+    runner: str = "cursor-cloud",
+    run_id: str = "run-1",
+    attempt: int = 1,
+    milestones: dict[str, float],
+) -> dict:
+    observed = {name: T + offset for name, offset in milestones.items()}
+    order = [m.name for m in Milestone]
+    reached = max(observed, key=order.index) if observed else None
+    return {
+        "lane_id": lane_id,
+        "run_id": run_id,
+        "attempt": attempt,
+        "runner": runner,
+        "reached": reached,
+        "observed": observed,
+    }
+
+
+def _seed_qa_db(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE qa_runs (
+                run_id TEXT PRIMARY KEY,
+                repo TEXT NOT NULL,
+                ticket_id TEXT NOT NULL,
+                head TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                state TEXT NOT NULL,
+                started_at REAL NOT NULL
+            );
+            CREATE TABLE qa_lanes (
+                lane_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                slice INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                lane_no INTEGER NOT NULL,
+                scenarios TEXT NOT NULL,
+                commit_sha TEXT NOT NULL,
+                base_commit TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                agent_id TEXT,
+                agent_url TEXT,
+                state TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                reason TEXT,
+                result TEXT,
+                started_at REAL NOT NULL,
+                finished_at REAL,
+                launch_called_at REAL,
+                activity_polls INTEGER
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-1", REPO, "7", HEAD, "cursor-cloud", "reported", T + 10.0),
+        )
+        conn.execute(
+            "INSERT INTO qa_lanes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "db-lane-1", "run-1", "job-1", 0, "head", 1, '["s1"]', HEAD, OTHER_HEAD,
+                "cursor-cloud", "agent-1", None, "reported", 1, None, "PASS",
+                T + 10.0, T + 110.0, T + 0.0, 2,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_reconciles_totals_to_census_and_reports_per_runner_distributions():
+    observations = [
+        *_attempt_obs("c1", 10, 310, "reported", runner="cursor-cloud", slice=0),
+        *_attempt_obs("c2", 20, 620, "timed-out", "no-result-in-time", runner="cursor-cloud", slice=0),
+        *_attempt_obs("c3", 30, 180, "reported", runner="cursor-cloud", slice=1),
+        *_attempt_obs("k1", 15, 215, "reported", runner="claude-cloud", slice=0),
+        *_attempt_obs("k2", 25, 425, "timed-out", "handover-timeout", runner="claude-cloud", slice=1),
+        _obs("k3", 50, "running", started=50, runner="claude-cloud", slice=2),
+        *_attempt_obs("other-repo", 0, 100, "reported", repo="acme/other"),
+        *_attempt_obs("after-cutoff", 86400 + 10, 86400 + 200, "reported", slice=9),
+    ]
+    progress = [
+        _progress_record(
+            "c1",
+            runner="cursor-cloud",
+            milestones={
+                "LAUNCH_CALLED": 0,
+                "RUNNER_ACCEPTED": 10,
+                "FIRST_ACTIVITY": 30,
+                "CHECKPOINT": 250,
+                "BUNDLE": 310,
+            },
+        ),
+        _progress_record(
+            "c2",
+            runner="cursor-cloud",
+            milestones={
+                "LAUNCH_CALLED": 10,
+                "RUNNER_ACCEPTED": 20,
+                "FIRST_ACTIVITY": 50,
+            },
+        ),
+        _progress_record(
+            "k1",
+            runner="claude-cloud",
+            milestones={
+                "LAUNCH_CALLED": 5,
+                "RUNNER_ACCEPTED": 15,
+                "CHECKPOINT": 175,
+                "BUNDLE": 215,
+            },
+        ),
+        _progress_record(
+            "k2",
+            runner="claude-cloud",
+            milestones={
+                "LAUNCH_CALLED": 15,
+                "RUNNER_ACCEPTED": 25,
+                "CHECKPOINT": 125,
+                "BUNDLE": 86400 + 50,
+            },
+        ),
+    ]
+    obs_before = copy.deepcopy(observations)
+    prog_before = copy.deepcopy(progress)
+
+    census = eval_lane_health.build(observations, repo=REPO, since=SINCE, until=UNTIL)
+    report = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+
+    assert observations == obs_before
+    assert progress == prog_before
+    assert report.census == census
+    assert report.reconciliation.reconciled is True
+    assert report.reconciliation.mismatches == ()
+    assert report.reconciliation.lanes == sum(t.lanes for t in census.groups.values())
+    assert report.reconciliation.attempts == sum(t.attempts for t in census.groups.values())
+    assert report.reconciliation.retries == sum(t.retries for t in census.groups.values())
+    assert report.reconciliation.lost_attempt_seconds == pytest.approx(600.0 + 400.0)
+    assert report.reconciliation.untimed_attempts == 1
+
+    cursor = report.runners["cursor-cloud"]
+    assert cursor.attempts == 3
+    assert cursor.observed_attempts == 2
+    assert cursor.unobserved_attempts == 1
+    assert cursor.stage_counts["handover-complete"] == 1
+    assert cursor.stage_counts["activity-without-checkpoint"] == 1
+    assert cursor.stage_counts["unobserved"] == 1
+    assert cursor.attempt_duration.sample_size == 3
+    assert cursor.attempt_duration.total_attempts == 3
+    assert cursor.attempt_duration.min_seconds == pytest.approx(150.0)
+    assert cursor.attempt_duration.p50_seconds == pytest.approx(300.0)
+    assert cursor.attempt_duration.max_seconds == pytest.approx(600.0)
+    assert cursor.time_to_first_evidence.sample_size == 1
+    assert cursor.time_to_first_evidence.total_attempts == 3
+    assert cursor.time_to_first_evidence.p50_seconds == pytest.approx(250.0)
+    assert cursor.intervals["accept→activity"].sample_size == 2
+    assert cursor.intervals["accept→activity"].unknown_counts == {"unknown:no-progress": 1}
+    assert cursor.intervals["boot"].sample_size == 0
+    assert cursor.intervals["boot"].unknown_counts == {"unknown:not-reported": 2, "unknown:no-progress": 1}
+    assert cursor.intervals["doctor"].sample_size == 0
+    assert cursor.intervals["doctor"].unknown_counts == {"unknown:not-reported": 2, "unknown:no-progress": 1}
+    assert sum(cursor.within_attempt_measured_seconds.values()) + cursor.unknown_attempt_seconds == pytest.approx(1050.0)
+    assert cursor.unknown_attempt_seconds == pytest.approx(570.0 + 150.0)
+
+    claude = report.runners["claude-cloud"]
+    assert claude.attempts == 3
+    assert claude.observed_attempts == 2
+    assert claude.unobserved_attempts == 1
+    assert claude.stage_counts["handover-complete"] == 1
+    assert claude.stage_counts["checkpoint-without-bundle"] == 1
+    assert claude.stage_counts["unobserved"] == 1
+    assert claude.intervals["accept→activity"].sample_size == 0
+    assert claude.intervals["accept→activity"].unknown_counts == {
+        "unknown:not-observable": 2,
+        "unknown:no-progress": 1,
+    }
+    assert claude.intervals["checkpoint→bundle"].sample_size == 1
+    assert claude.intervals["checkpoint→bundle"].unknown_counts == {
+        "unknown:not-reached": 1,
+        "unknown:no-progress": 1,
+    }
+    assert sum(claude.within_attempt_measured_seconds.values()) + claude.unknown_attempt_seconds == pytest.approx(600.0)
+    assert claude.unknown_attempt_seconds == pytest.approx(160.0 + 400.0)
+    assert claude.time_to_first_evidence.sample_size == 2
+    assert claude.time_to_first_evidence.min_seconds == pytest.approx(110.0)
+    assert claude.time_to_first_evidence.max_seconds == pytest.approx(170.0)
+
+    text = render_text(report)
+    assert "Census reconciliation: OK" in text
+    assert "cursor-cloud" in text and "claude-cloud" in text
+    assert "time to first evidence" in text.lower()
+    for interval in ALL_INTERVALS:
+        assert interval in text
+
+
+def test_recovery_replay_covers_all_seven_scenarios_and_preserves_boundaries():
+    cases = canonical_recovery_cases()
+    replays = {entry.case_id: entry for entry in replay_recovery(cases)}
+
+    expected_ids = {
+        "setup-failure-with-doctor",
+        "repeated-setup-failure",
+        "silent-timeout",
+        "missing-upload",
+        "moved-head",
+        "exhausted-budget",
+        "measured-regression",
+    }
+    assert set(replays) == expected_ids
+
+    setup = replays["setup-failure-with-doctor"]
+    assert (setup.action, setup.owner, setup.repeats, setup.doctor_status) == (
+        "repeat", "lane-operator", 1, "passed",
+    )
+    assert setup.health_check and setup.evidence
+
+    repeated = replays["repeated-setup-failure"]
+    assert (repeated.action, repeated.owner, repeated.repeats) == ("stop", "lane-operator", 0)
+    assert repeated.evidence
+
+    silent = replays["silent-timeout"]
+    assert (silent.action, silent.owner, silent.repeats) == ("review", "qa", 0)
+    assert silent.action != "product-repair"
+    assert silent.evidence
+
+    missing = replays["missing-upload"]
+    assert (missing.action, missing.owner, missing.repeats) == ("review", "qa", 0)
+    assert missing.evidence
+
+    moved = replays["moved-head"]
+    assert (moved.action, moved.owner, moved.repeats) == ("review", "qa", 0)
+    assert "head" in moved.reason.lower()
+
+    exhausted = replays["exhausted-budget"]
+    assert (exhausted.action, exhausted.owner, exhausted.repeats) == ("review", "qa", 0)
+    assert "budget" in exhausted.reason.lower()
+
+    regression = replays["measured-regression"]
+    assert (regression.action, regression.owner, regression.repeats) == ("product-repair", "builder", 0)
+    assert regression.cause == "product-defect"
+    assert regression.evidence
+
+    for entry in replays.values():
+        assert entry.required == DEFAULT_REQUIRED_CHECKS
+        assert entry.repeats in (0, 1)
+
+
+def test_recovery_never_advises_product_rewrite_from_silence_or_unverified_doctor():
+    required = frozenset({"ci", "qa-evidence", "review", "visual-qa"})
+    cases = (
+        RecoveryCase(
+            case_id="silent-mislabeled",
+            label="Silent timeout mistakenly labeled product-defect",
+            head=HEAD,
+            current=QaFailure("run-silent", HEAD, "product-defect"),
+            proof=True,
+            attempts_left=2,
+            required=required,
+            stage="activity-without-checkpoint",
+            outcome="no-result",
+            evidence="timed out after activity with no checkpoint or bundle",
+        ),
+        RecoveryCase(
+            case_id="doctor-failed",
+            label="Setup failure with failed doctor",
+            head=HEAD,
+            current=QaFailure("run-doc-fail", HEAD, "setup-failure", "Lane doctor: Chrome did not start"),
+            proof=True,
+            attempts_left=2,
+            required=required,
+            doctor_ok=False,
+            doctor_detail="Chrome exited 1 on fresh lane",
+            evidence="setup failure with failed doctor",
+        ),
+        RecoveryCase(
+            case_id="doctor-unverified",
+            label="Setup failure without doctor run",
+            head=HEAD,
+            current=QaFailure("run-doc-none", HEAD, "setup-failure", "Lane doctor: Chrome did not start"),
+            proof=True,
+            attempts_left=2,
+            required=required,
+            doctor_ok=None,
+            evidence="setup failure before doctor ran",
+        ),
+    )
+    replays = {entry.case_id: entry for entry in replay_recovery(cases)}
+
+    assert replays["silent-mislabeled"].action == "review"
+    assert replays["silent-mislabeled"].action != "product-repair"
+    assert replays["silent-mislabeled"].owner == "qa"
+    assert replays["silent-mislabeled"].required == required
+
+    assert replays["doctor-failed"].action == "stop"
+    assert replays["doctor-failed"].repeats == 0
+    assert replays["doctor-failed"].doctor_status == "failed"
+    assert replays["doctor-failed"].required == required
+
+    assert replays["doctor-unverified"].action == "review"
+    assert replays["doctor-unverified"].repeats == 0
+    assert replays["doctor-unverified"].doctor_status == "unverified"
+    assert replays["doctor-unverified"].required == required
+
+
+def test_concentrated_measured_stage_delay_identifies_stage_and_cost():
+    observations = []
+    progress = []
+    for i in range(4):
+        lane_id = f"slow-bundle-{i}"
+        base = i * 1000
+        observations.extend(
+            _attempt_obs(lane_id, base + 5, base + 425, "reported", runner="cursor-cloud", slice=i)
+        )
+        progress.append(
+            _progress_record(
+                lane_id,
+                runner="cursor-cloud",
+                milestones={
+                    "LAUNCH_CALLED": base,
+                    "RUNNER_ACCEPTED": base + 5,
+                    "FIRST_ACTIVITY": base + 15,
+                    "CHECKPOINT": base + 25,
+                    "BUNDLE": base + 425,
+                },
+            )
+        )
+
+    report = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+
+    finding = report.delay_finding
+    assert finding.status == "concentrated"
+    assert finding.kind == "measured-interval"
+    assert finding.stage == "checkpoint→bundle"
+    assert finding.measured_cost_seconds == pytest.approx(1600.0)
+    assert finding.sample_size == 4
+    assert finding.share is not None and finding.share > 0.9
+
+    runner_finding = report.runners["cursor-cloud"].delay_finding
+    assert runner_finding.status == "concentrated"
+    assert runner_finding.stage == "checkpoint→bundle"
+    assert runner_finding.measured_cost_seconds == pytest.approx(1600.0)
+
+
+def test_concentrated_stall_stage_identifies_stage_and_measured_lost_cost():
+    observations = []
+    progress = []
+    for i in range(4):
+        lane_id = f"stall-cp-{i}"
+        base = i * 1000
+        observations.extend(
+            _attempt_obs(
+                lane_id,
+                base + 10,
+                base + 610,
+                "timed-out",
+                "handover-timeout",
+                runner="cursor-cloud",
+                slice=i,
+            )
+        )
+        progress.append(
+            _progress_record(
+                lane_id,
+                runner="cursor-cloud",
+                milestones={
+                    "LAUNCH_CALLED": base,
+                    "RUNNER_ACCEPTED": base + 10,
+                    "FIRST_ACTIVITY": base + 20,
+                    "CHECKPOINT": base + 40,
+                },
+            )
+        )
+
+    report = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+
+    finding = report.delay_finding
+    assert finding.status == "concentrated"
+    assert finding.kind == "stall-stage"
+    assert finding.stage == "checkpoint-without-bundle"
+    assert finding.measured_cost_seconds == pytest.approx(2400.0)
+    assert finding.sample_size == 4
+    assert report.runners["cursor-cloud"].intervals["checkpoint→bundle"].sample_size == 0
+    assert report.runners["cursor-cloud"].intervals["checkpoint→bundle"].unknown_counts == {
+        "unknown:not-reached": 4
+    }
+
+
+def test_sparse_observations_explicitly_withhold_a_cause():
+    sparse_obs = [
+        *_attempt_obs("s1", 10, 410, "reported", runner="cursor-cloud", slice=0),
+        *_attempt_obs("s2", 20, 420, "reported", runner="cursor-cloud", slice=1),
+    ]
+    sparse_progress = [
+        _progress_record(
+            "s1",
+            runner="cursor-cloud",
+            milestones={
+                "LAUNCH_CALLED": 0,
+                "RUNNER_ACCEPTED": 10,
+                "FIRST_ACTIVITY": 20,
+                "CHECKPOINT": 30,
+                "BUNDLE": 410,
+            },
+        ),
+        _progress_record(
+            "s2",
+            runner="cursor-cloud",
+            milestones={
+                "LAUNCH_CALLED": 10,
+                "RUNNER_ACCEPTED": 20,
+                "FIRST_ACTIVITY": 30,
+                "CHECKPOINT": 40,
+                "BUNDLE": 420,
+            },
+        ),
+    ]
+    report = build_diagnosis(sparse_obs, sparse_progress, repo=REPO, since=SINCE, until=UNTIL)
+    assert report.delay_finding.status == "withheld"
+    assert report.delay_finding.stage is None
+    assert "sparse" in report.delay_finding.reason.lower()
+    assert "withheld" in render_text(report).lower()
+
+    mostly_unobserved = [
+        obs
+        for i in range(5)
+        for obs in _attempt_obs(f"u{i}", i * 100, i * 100 + 50, "timed-out", "no-result-in-time", slice=i)
+    ]
+    report_unobserved = build_diagnosis(mostly_unobserved, (), repo=REPO, since=SINCE, until=UNTIL)
+    assert report_unobserved.delay_finding.status == "withheld"
+    assert report_unobserved.delay_finding.stage is None
+    assert report_unobserved.runners["cursor-cloud"].unknown_attempt_seconds == pytest.approx(250.0)
+
+
+def test_cli_invocation_is_read_only_and_reproducible(tmp_path: Path):
+    obs_file = tmp_path / "observations.jsonl"
+    progress_dir = tmp_path / "qa-progress"
+    progress_dir.mkdir()
+    db_file = tmp_path / "snapshot.db"
+    _seed_qa_db(db_file)
+
+    observations = [
+        *_attempt_obs("a1", 10, 310, "reported", runner="cursor-cloud", slice=0),
+        *_attempt_obs("a2", 20, 620, "timed-out", "no-result-in-time", runner="cursor-cloud", slice=1),
+    ]
+    obs_file.write_text("\n".join(json.dumps(row) for row in observations) + "\n", encoding="utf-8")
+
+    recorder = ProgressRecorder(progress_dir)
+    attempt = Attempt("a1", "run-1", 1, "cursor-cloud")
+    recorder.record(attempt, Milestone.LAUNCH_CALLED, T + 0)
+    recorder.record(attempt, Milestone.RUNNER_ACCEPTED, T + 10)
+    recorder.record(attempt, Milestone.FIRST_ACTIVITY, T + 25)
+    recorder.record(attempt, Milestone.CHECKPOINT, T + 110)
+    recorder.record(attempt, Milestone.BUNDLE, T + 310)
+
+    db_recorder = ProgressRecorder(progress_dir)
+    db_attempt = Attempt("db-lane-1", "run-1", 1, "cursor-cloud")
+    db_recorder.record(db_attempt, Milestone.LAUNCH_CALLED, T + 0)
+    db_recorder.record(db_attempt, Milestone.RUNNER_ACCEPTED, T + 10)
+    db_recorder.record(db_attempt, Milestone.FIRST_ACTIVITY, T + 20)
+    db_recorder.record(db_attempt, Milestone.CHECKPOINT, T + 50)
+    db_recorder.record(db_attempt, Milestone.BUNDLE, T + 110)
+
+    def _snapshot_tree(root: Path) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(root)): p.read_bytes()
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }
+
+    before_tree = _snapshot_tree(tmp_path)
+
+    all_paths = [tmp_path, progress_dir, *tmp_path.rglob("*")]
+    for p in reversed(all_paths):
+        os.chmod(p, 0o555 if p.is_dir() else 0o444)
+    try:
+        cmd_obs = [
+            sys.executable,
+            str(SCRIPT),
+            "--project", REPO,
+            "--since", "2026-12-14T00:00:00Z",
+            "--until", "2026-12-15T00:00:00Z",
+            "--observations", str(obs_file),
+            "--progress", str(progress_dir),
+        ]
+        res1 = subprocess.run(cmd_obs, capture_output=True, text=True, check=False)
+        res2 = subprocess.run(cmd_obs, capture_output=True, text=True, check=False)
+        assert res1.returncode == 0, res1.stderr
+        assert res1.stdout == res2.stdout
+        assert "Census reconciliation: OK" in res1.stdout
+        assert "setup-failure-with-doctor" in res1.stdout
+        assert "measured-regression" in res1.stdout
+
+        res_json = subprocess.run(
+            [*cmd_obs, "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_json.returncode == 0, res_json.stderr
+        payload = json.loads(res_json.stdout)
+        assert payload["reconciliation"]["reconciled"] is True
+        assert len(payload["recovery_replays"]) == 7
+
+        cmd_db = [
+            sys.executable,
+            str(SCRIPT),
+            "--project", REPO,
+            "--since", "2026-12-14T00:00:00Z",
+            "--until", "2026-12-15T00:00:00Z",
+            "--db", str(db_file),
+            "--progress", str(progress_dir),
+            "--format", "json",
+        ]
+        res_db = subprocess.run(cmd_db, capture_output=True, text=True, check=False)
+        assert res_db.returncode == 0, res_db.stderr
+        db_payload = json.loads(res_db.stdout)
+        assert db_payload["reconciliation"]["attempts"] == 1
+        assert db_payload["reconciliation"]["reconciled"] is True
+    finally:
+        for p in all_paths:
+            os.chmod(p, 0o755 if p.is_dir() else 0o644)
+
+    assert _snapshot_tree(tmp_path) == before_tree
+
+
+def test_diagnosis_and_cli_cannot_retry_deliver_or_mutate():
+    allowed_lib = {
+        "__future__",
+        "collections",
+        "collections.abc",
+        "dataclasses",
+        "datetime",
+        "json",
+        "math",
+        "pathlib",
+        "sqlite3",
+        "typing",
+        "lib.eval_lane_health",
+        "lib.qa_attribution",
+        "lib.qa_lane_progress",
+        "lib.qa_recovery",
+    }
+    allowed_script = {
+        "__future__",
+        "argparse",
+        "datetime",
+        "json",
+        "pathlib",
+        "sys",
+        "lib.eval_lane_health",
+        "lib.qa_lane_diagnosis",
+    }
+    for path, allowed in ((LIB_FILE, allowed_lib), (SCRIPT, allowed_script)):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        imported = {
+            name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for name in ([node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names])
+        }
+        assert imported <= allowed, f"unexpected imports in {path.name}: {imported - allowed}"
+
+
+def test_launch_redirect_joins_only_runner_at_cutoff_and_replay_is_order_independent():
+    observations = [
+        _obs("r1", 0, "launching", started=0, runner="claude-cloud"),
+        _obs("r1", 2, "launching", started=0, runner="cursor-cloud"),
+        _obs("r1", 20, "running", started=15, runner="cursor-cloud"),
+        _obs("r1", 120, "reported", started=15, finished=115, runner="cursor-cloud"),
+    ]
+    progress = [
+        _progress_record("r1", runner="claude-cloud", milestones={"LAUNCH_CALLED": 0}),
+        _progress_record(
+            "r1",
+            runner="cursor-cloud",
+            milestones={
+                "LAUNCH_CALLED": 2,
+                "RUNNER_ACCEPTED": 15,
+                "FIRST_ACTIVITY": 35,
+                "CHECKPOINT": 85,
+                "BUNDLE": 115,
+            },
+        ),
+    ]
+    expected = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+    assert list(expected.runners) == ["cursor-cloud"]
+    cursor = expected.runners["cursor-cloud"]
+    assert cursor.stage_counts == {"handover-complete": 1}
+    assert cursor.intervals["launch→accept"].p50_seconds == pytest.approx(13.0)
+    assert cursor.intervals["checkpoint→bundle"].p50_seconds == pytest.approx(30.0)
+    assert expected.reconciliation.reconciled is True
+
+    for seed in range(5):
+        obs_shuffled = list(observations) + observations[:2]
+        prog_shuffled = list(progress) + progress[:1]
+        random.Random(seed).shuffle(obs_shuffled)
+        random.Random(seed + 100).shuffle(prog_shuffled)
+        actual = build_diagnosis(obs_shuffled, prog_shuffled, repo=REPO, since=SINCE, until=UNTIL)
+        assert actual == expected
+        assert render_text(actual) == render_text(expected)
+
+
+def test_cli_documents_read_only_invocation_and_rejects_non_utc_cutoff(tmp_path: Path):
+    help_res = subprocess.run(
+        [sys.executable, str(SCRIPT), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_res.returncode == 0
+    assert "--project" in help_res.stdout
+    assert "--until" in help_res.stdout
+    assert "read-only" in help_res.stdout.lower()
+
+    obs_file = tmp_path / "obs.jsonl"
+    obs_file.write_text("", encoding="utf-8")
+    bad = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--project", REPO,
+            "--until", "2026-12-15T00:00:00-05:00",
+            "--observations", str(obs_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+    assert "UTC" in bad.stderr
+
