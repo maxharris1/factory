@@ -2533,3 +2533,158 @@ def test_qa_split_leaves_non_features_zero_qa_and_no_verify_parents_unchanged(tm
     )
     assert no_verify.plan("500", "ac=met", estimated(300, no_verify_split)) == "auto-split"
     assert list(no_verify.actions.issues) == [300, 301]
+
+
+def test_qa_split_refuses_part_naming_qa_path_only_in_goal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent_body = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n\n"
+        "## Acceptance criteria\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "- Update the drawer.\n"
+    )
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+    flow = QaPathSplitFlow(tmp_path / "goal-write", issue_body=parent_body, qa_plan_obj=plan_obj)
+    bad_split = _two_part_plan(
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}",
+        "Goal: Update lib/dashboard_static/js/x.js.\n- ac-2: Update the drawer.",
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, bad_split)) == "queued-plan-gap"
+    _no_tracker_writes(flow)
+    assert "auto-split rejected: qa-missing: part 2 touches qa paths and has no qa criterion" in capsys.readouterr().err
+    second = flow.claim("plan")
+    assert json.loads(second.request.detail)["unmapped"] == "qa-split 2"
+
+    ro_flow = QaPathSplitFlow(tmp_path / "goal-readonly", issue_body=parent_body, qa_plan_obj=plan_obj)
+    ro_split = _two_part_plan(
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}",
+        "Goal: Read from lib/dashboard_static/js/x.js and update lib/telemetry.py.\n- ac-2: Emit telemetry.",
+    )
+    assert ro_flow.plan("500", "ac=met", estimated(300, ro_split)) == "auto-split"
+    assert list(ro_flow.actions.issues) == [300, 301]
+
+
+def test_qa_split_checks_missing_qa_parts_before_unowned_while_preserving_ownership(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent_body = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n\n"
+        "## Acceptance criteria\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "- Update the drawer.\n"
+    )
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+
+    flow = QaPathSplitFlow(tmp_path / "both-broken", issue_body=parent_body, qa_plan_obj=plan_obj)
+    untagged_ui = _two_part_plan(
+        f"- ac-1: {REPLAY_TEXT}",
+        "- ac-2: Update the drawer.\nTouches: lib/dashboard_static/js/x.js",
+    )
+    assert flow.plan("500", "ac=met", estimated(300, untagged_ui)) == "queued-plan-gap"
+    _no_tracker_writes(flow)
+    assert "auto-split rejected: qa-missing: part 2 touches qa paths and has no qa criterion" in capsys.readouterr().err
+    second = flow.claim("plan")
+    assert json.loads(second.request.detail)["unmapped"] == "qa-split 2"
+
+    unowned_flow = QaPathSplitFlow(tmp_path / "only-unowned", issue_body=parent_body, qa_plan_obj=plan_obj)
+    unowned_only = _two_part_plan(
+        f"- ac-1: {REPLAY_TEXT}",
+        "- ac-2: Emit counters in `lib/telemetry.py`.\nTouches: lib/telemetry.py",
+    )
+    assert unowned_flow.plan("500", "ac=met", estimated(300, unowned_only)) == "waiting-max-size"
+    assert unowned_flow.state()["workflow_state"] == "waiting-max"
+    assert unowned_flow.actions.issues == {}
+    assert f"qa-unowned: ac-1 [{REPLAY_JOURNEY}]: {REPLAY_TEXT}" in capsys.readouterr().err
+
+
+def test_qa_split_brief_rule_matches_intake_fallback_for_formatted_criteria_heading(tmp_path: Path) -> None:
+    from lib.evidence.criteria import numbered
+    from lib.factory_md import parse_factory_context
+    from lib.feeder.template import IntakeIssue, _brief
+    from lib.journeys import qa_plan
+    from tests.regenerate_brief_snapshots import FACTORY_MD, _job
+
+    body_fmt = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n\n"
+        "## **Acceptance criteria**\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "- Update `lib/dashboard_static/js/x.js`.\n"
+    )
+    intake = parse_intake(body_fmt, ())
+    assert len(intake.qa_criteria) == 1
+    assert intake.defects == ()
+    qp = qa_plan("verify-factory", "a" * 40, intake.journeys, ((c.id, c.text) for c in numbered(body_fmt)))
+    assert qp.checks == ()
+
+    ctx, _ = parse_factory_context(FACTORY_MD)
+    issue = IntakeIssue(
+        repo="owner/repo",
+        tracker="github",
+        key="42",
+        title="Drawer replay",
+        body=body_fmt,
+        labels=("factory:ready",),
+        created_at=0.0,
+        applied_by="maxharris1",
+        url="https://github.com/owner/repo/issues/42",
+    )
+    brief_text = _brief(
+        issue,
+        ctx,
+        number=42,
+        branch="factory/issue-42",
+        base="dev",
+        risk="high",
+        state="planning",
+        visible=False,
+        template=intake,
+        qa=qp,
+    )
+    rendered = render_brief(
+        _job("plan", "claude", 1, None, {"brief_text": brief_text, "brief_url": "https://github.com/o/r/pull/42#issuecomment-1"}),
+        bot="claude-bot",
+        context=None,
+        factory_root=FACTORY_ROOT,
+    )
+    assert "Every part whose write set matches `qa.paths` must carry at least one `qa:` criterion" in rendered
+
+    flow = QaPathSplitFlow(tmp_path, issue_body=body_fmt, qa_plan_obj=qp)
+    split = _two_part_plan(
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}",
+        "- ac-2: Update `lib/dashboard_static/js/x.js`.",
+    )
+    assert flow.plan("500", "ac=met", estimated(300, split)) == "queued-plan-gap"
+
+    body_no_qa = body_fmt.replace(f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}", f"- {REPLAY_TEXT}")
+    intake_no_qa = parse_intake(body_no_qa, ())
+    qp_no_qa = qa_plan("verify-factory", "a" * 40, intake_no_qa.journeys, ())
+    brief_no_qa = _brief(
+        replace(issue, body=body_no_qa),
+        ctx,
+        number=42,
+        branch="factory/issue-42",
+        base="dev",
+        risk="high",
+        state="planning",
+        visible=False,
+        template=intake_no_qa,
+        qa=qp_no_qa,
+    )
+    rendered_no_qa = render_brief(
+        _job("plan", "claude", 1, None, {"brief_text": brief_no_qa, "brief_url": "https://github.com/o/r/pull/42#issuecomment-1"}),
+        bot="claude-bot",
+        context=None,
+        factory_root=FACTORY_ROOT,
+    )
+    assert "Every part whose write set matches `qa.paths`" not in rendered_no_qa

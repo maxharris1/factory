@@ -667,7 +667,7 @@ def _split_write_paths(part: SplitPart) -> tuple[str, ...]:
     if part.touches is not None:
         return part.touches
     named: list[str] = []
-    for sentence in _SENTENCE_END.split("\n".join((part.title, part.scope, *part.criteria))):
+    for sentence in _SENTENCE_END.split("\n".join((part.title, part.goal or "", part.scope, *part.criteria))):
         words = sentence.split()
         read_only = _read_only_words(words)
         named += [path for i, word in enumerate(words) if i not in read_only for path in path_tokens(word)]

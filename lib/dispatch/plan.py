@@ -938,16 +938,7 @@ def _child_contract_defect(
 @dataclass(frozen=True)
 class _SplitCheck:
     parts: tuple[SplitPart, ...] = ()
-    lost: str | None = None
-    missing_qa: tuple[int, ...] = ()
-
-    @property
-    def unmapped(self) -> str | None:
-        if self.lost is not None:
-            return f"requirement {self.lost}"
-        if self.missing_qa:
-            return f"qa-split {','.join(str(number) for number in self.missing_qa)}"
-        return None
+    unmapped: str | None = None
 
 
 def _intake_split(
@@ -1012,6 +1003,14 @@ def _intake_split(
         )
         return _SplitCheck()
     parent_qa = QaPlan.parse(ticket.brief_comment.body) if ticket.brief_comment is not None else None
+    if missing_qa := missing_qa_parts(parts, _parent_qa_paths(ticket, parent_journeys, parent_qa), contract[2]):
+        reasons = "; ".join(f"part {number} touches qa paths and has no qa criterion" for number in missing_qa)
+        print(
+            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: qa-missing: {reasons}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _SplitCheck(unmapped=f"qa-split {','.join(str(number) for number in missing_qa)}")
     if parent_qa is not None:
         child_plans = [_child_qa_plan(parent_qa, child, body) for child, body in children]
         if (missing := _unowned(parent_qa, child_plans)) is not None:
@@ -1023,14 +1022,6 @@ def _intake_split(
                 flush=True,
             )
             return _SplitCheck()
-    if missing_qa := missing_qa_parts(parts, _parent_qa_paths(ticket, parent_journeys, parent_qa), contract[2]):
-        reasons = "; ".join(f"part {number} touches qa paths and has no qa criterion" for number in missing_qa)
-        print(
-            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: qa-missing: {reasons}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return _SplitCheck(missing_qa=missing_qa)
     required = claims_from_child("parent", _parent_body(ticket) or "")
     carried = (
         claim for number, (_, body) in enumerate(children, 1) for claim in claims_from_child(f"part-{number}", body)
@@ -1042,7 +1033,7 @@ def _intake_split(
             file=sys.stderr,
             flush=True,
         )
-        return _SplitCheck(lost=outcome)
+        return _SplitCheck(unmapped=f"requirement {outcome}")
     return _SplitCheck(parts)
 
 

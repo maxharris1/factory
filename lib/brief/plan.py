@@ -63,7 +63,7 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
                 "give it one of the parent's `qa:` criteria if it delivers it, else write a new standalone "
                 "`qa:` criterion for what that part makes visible, naming where to go, what to do and what "
                 "must be seen, drivable with the journey's fixtures. "
-                if facts["qa_plan"] and facts["qa_plan"].checks
+                if _has_qa_split_rule(facts)
                 else ""
             )
             + "With GitHub tickets and an intake label, the dispatcher files each "
@@ -86,6 +86,35 @@ _STANCE = (
     "its implementation suggestions are yours to revise. Name each material unknown (one that "
     "changes the work or a proof) and how you settled it, or say none."
 )
+
+
+def _brief_ticket_body(body: str) -> str | None:
+    lines = body.splitlines()
+    for index, line in enumerate(lines[:-1]):
+        fence = lines[index + 1]
+        if line == "### Ticket" and len(fence) >= 3 and set(fence) == {"`"}:
+            rest = lines[index + 2 :]
+            return "\n".join(rest[: rest.index(fence)]) if fence in rest else None
+    return None
+
+
+def _has_qa_split_rule(facts: dict) -> bool:
+    qa_plan = facts["qa_plan"]
+    if qa_plan is None:
+        return False
+    if qa_plan.checks:
+        return True
+    ticket_text = facts["ticket_text"]
+    from lib.feeder.template import parse_intake
+
+    for text in (
+        _brief_ticket_body(ticket_text.brief) if ticket_text.brief else None,
+        ticket_text.criteria_text,
+        ticket_text.brief,
+    ):
+        if text and parse_intake(text, ()).qa_criteria:
+            return True
+    return False
 
 
 def _first_plan_lines(facts: dict) -> list[str]:
