@@ -1,9 +1,4 @@
-"""Read-only drift check between a project's registration, its trusted guidance and the environment it was tested in.
-
-Each scan observes every project on its own, so one unreachable checkout never blocks the rest. The incident
-ledger keeps one open incident per problem across scans and marks it resolved, with provenance, once a scan
-no longer sees it.
-"""
+"""Read-only drift check between a project's registration, its trusted guidance and the environment it was tested in."""
 
 from __future__ import annotations
 
