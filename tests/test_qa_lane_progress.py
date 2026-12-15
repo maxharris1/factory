@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import math
 from datetime import datetime, timezone
@@ -24,9 +25,9 @@ from lib.qa_lane_progress import (
     observe,
 )
 from lib.qa_runners import ActivityEntry, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
-from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, VERDICT_NAME, StorageError, lane_prefix
+from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError, lane_prefix
 from tests.qa_support import REPO, SIGNATURE, STORE
-from tests.test_qa_cloud import STREAM_SECRET, Activity, Lab, replay_root
+from tests.test_qa_cloud import STREAM_SECRET, Activity, Lab, lane_telemetry, replay_root
 from tests.test_qa_cloud_checkpoints import note, png
 
 __all__ = ["replay_root"]
@@ -1271,10 +1272,13 @@ def _observer_lab(tmp_path: Path, runner: str, replay_root: Path, observer: str)
         lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(no_bot_dir)}
     elif observer == "unset":
         lab.worker.environ = {}
+    elif observer == "private":
+        lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
     return lab
 
 
 def _timed_out_with_checkpoint(lab: Lab, runner: str, *, checkpoint: bool) -> None:
+    start = lab.run.now[0]
     lab.tick()
     if runner == "cursor-cloud" and checkpoint:
         lab.fakes[runner].activity.say("WORKER_CONTENT_CANARY_2291")
@@ -1282,9 +1286,15 @@ def _timed_out_with_checkpoint(lab: Lab, runner: str, *, checkpoint: bool) -> No
         _checkpoint(lab)
     else:
         lab.worker.stream_activity()
-    lab.run.now[0] += 300
+    [lane] = lab.worker._lanes(_saved(lab).attempt.run_id)
+    lab.worker._end_stream(lane)
+    env = lab.worker.environ
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    lab.run.now[0] = start + 300
     lab.tick()
     lab.worker.stream_activity()
+    lab.worker._end_stream(lane)
 
 
 def _offline_report(lab: Lab) -> tuple[RunnerDiagnosis, str, str]:
@@ -1321,9 +1331,12 @@ def test_worker_unobservable_checkpoint_is_not_silence(
 ) -> None:
     lab = _observer_lab(tmp_path / observer, runner, replay_root, observer)
     _timed_out_with_checkpoint(lab, runner, checkpoint=True)
+    _assert_unavailable(lab, replay_root)
+
+
+def _assert_unavailable(lab: Lab, replay_root: Path) -> None:
     assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
 
-    lab.worker = lab.new_worker()
     saved = _saved(lab)
     assert saved.observer == "unavailable"
     assert set(saved.observed) == {Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED}
@@ -1342,8 +1355,135 @@ def test_worker_unobservable_checkpoint_is_not_silence(
     progress_files = list((lab.run.queue.path.parent / "qa-progress").glob("*"))
     published = [stall, text, payload, *(path.read_text(encoding="utf-8") for path in progress_files)]
     for canary in (_REFUSED_ROOT, str(replay_root), "replay root", "replay log", "WORKER_CONTENT_CANARY_2291",
-                   "title visible", "Error", "Traceback"):
+                   "title visible", "private session", "Error", "Traceback"):
         assert not any(canary in item for item in published), canary
+
+
+def _fail_collection(lab: Lab, runner: str, replay_root: Path, monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    failures: list[bool] = []
+    if runner == "cursor-cloud":
+        def full(log: telemetry.EventLog, data: bytes) -> NoReturn:
+            failures.append(log.available and b"WORKER_CONTENT_CANARY_2291" in data)
+            raise OSError(errno.ENOSPC, f"No space left on device at {log.path}")
+
+        monkeypatch.setattr(telemetry.EventLog, "_write_raw", full)
+    else:
+        list_keys = lab.storage.list_keys
+
+        def unavailable(prefix: str) -> list[str]:
+            if prefix.endswith(LIVE_DIR):
+                failures.append(bool(list_keys(prefix)))
+                raise StorageError(f"private session {replay_root}")
+            return list_keys(prefix)
+
+        monkeypatch.setattr(lab.storage, "list_keys", unavailable)
+    return failures
+
+
+_collectors = pytest.mark.parametrize(
+    "runner,mode", [("cursor-cloud", "enabled"), ("claude-cloud", "enabled"), ("claude-cloud", "private")]
+)
+
+
+@_collectors
+def test_worker_collection_failure_is_not_silence(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, runner: str, mode: str
+) -> None:
+    lab = _observer_lab(tmp_path, runner, replay_root, mode)
+    failures = _fail_collection(lab, runner, replay_root, monkeypatch)
+    _timed_out_with_checkpoint(lab, runner, checkpoint=True)
+    assert len(failures) >= 2 and all(failures)
+    _assert_unavailable(lab, replay_root)
+    assert lab.lanes() == [(0, "head", 1, "timed-out", "no-result-in-time", runner)]
+    assert lab.run.rows("SELECT finished_at - started_at FROM qa_lanes") == [(300,)]
+    assert lab.header()["result"] == "BLOCKED"
+    assert len(lab.launched()) == len(lab.fakes[runner].stopped) == 1
+    for canary in ("private session", str(replay_root), "WORKER_CONTENT_CANARY_2291", "title visible"):
+        assert not any(canary in line for line in lab.logs)
+
+
+@_collectors
+@pytest.mark.parametrize("bundle", [False, True], ids=["pending", "bundle"])
+def test_worker_collection_recovery_keeps_proof(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, runner: str, mode: str, bundle: bool
+) -> None:
+    lab = _observer_lab(tmp_path, runner, replay_root, mode)
+    start = lab.run.now[0]
+    lab.tick()
+    if runner == "cursor-cloud":
+        lab.fakes[runner].activity.say("WORKER_CONTENT_CANARY_2291")
+    with monkeypatch.context() as patch:
+        failures = _fail_collection(lab, runner, replay_root, patch)
+        _checkpoint(lab)
+    assert failures == [True]
+    assert _saved(lab).observer == "unavailable"
+    lab.tick()
+    seen = lab.run.now[0]
+    lab.worker.stream_activity()
+    assert _saved(lab).observed[Milestone.CHECKPOINT] == seen
+
+    lab.run.now[0] = start + 300
+    lab.silent.clear()
+    if not bundle:
+        lab.unbundled.add((0, 1))
+    lab.tick()
+    lab.worker.stream_activity()
+    assert len(lab.launched()) == len(lab.fakes[runner].stopped) == 1
+    assert _saved(lab).observed[Milestone.CHECKPOINT] == seen
+    if bundle:
+        assert lab.lanes()[0][3:5] == ("reported", None)
+        assert lab.header()["result"] == "PASS"
+        assert diagnose(_saved(lab)).stage == "handover-complete"
+        assert not any("stalled at" in line for line in lab.logs)
+    else:
+        assert lab.lanes()[0][3:5] == ("timed-out", "handover-timeout")
+        assert lab.header()["result"] == "BLOCKED"
+        assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+        assert _offline_report(lab)[0].stage_counts == {"checkpoint-without-bundle": 1}
+
+
+@pytest.mark.parametrize("checkpoint", [False, True], ids=["activity", "checkpoint"])
+def test_worker_collection_failure_preserves_prior_progress(
+    tmp_path: Path, replay_root: Path, checkpoint: bool
+) -> None:
+    lab = _running(tmp_path, "cursor-cloud", replay_root)
+    lab.tick()
+    activity = lab.fakes["cursor-cloud"].activity
+    activity.say("observed")
+    if checkpoint:
+        _checkpoint(lab)
+    else:
+        lab.worker.stream_activity()
+    prior = _saved(lab)
+    assert prior.reached is (Milestone.CHECKPOINT if checkpoint else Milestone.FIRST_ACTIVITY)
+    activity.error = RuntimeError("activity unavailable")
+    lab.tick()
+    lab.worker.stream_activity()
+    lab.run.now[0] += 300
+    lab.tick()
+    lab.worker.stream_activity()
+    assert _saved(lab) == dataclasses.replace(prior, observer="unavailable")
+    stage = "checkpoint-without-bundle" if checkpoint else "accepted-observer-unavailable"
+    assert any(f"stalled at {stage}" in line for line in lab.logs)
+    assert _offline_report(lab)[0].stage_counts == {stage: 1}
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_worker_private_progress_only(tmp_path: Path, replay_root: Path, runner: str) -> None:
+    lab = _observer_lab(tmp_path, runner, replay_root, "private")
+    _timed_out_with_checkpoint(lab, runner, checkpoint=True)
+    if runner == "cursor-cloud":
+        assert lab.fakes[runner].activity.calls == 0
+        assert not any(prefix.endswith(LIVE_DIR) for prefix in lab.storage.listed)
+        _assert_unavailable(lab, replay_root)
+    else:
+        assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+        saved = _saved(lab)
+        assert saved.observer == "available"
+        assert saved.reached is Milestone.CHECKPOINT
+        assert _offline_report(lab)[0].stage_counts == {"checkpoint-without-bundle": 1}
+    assert lane_telemetry(lab) == []
+    assert not any(path.is_file() and path.stat().st_size for path in replay_root.rglob("*"))
 
 
 @pytest.mark.parametrize(
@@ -1362,7 +1502,6 @@ def test_worker_observable_controls_keep_measured_stage(
     lab = _observer_lab(tmp_path, runner, replay_root, "enabled")
     _timed_out_with_checkpoint(lab, runner, checkpoint=checkpoint)
 
-    lab.worker = lab.new_worker()
     saved = _saved(lab)
     assert saved.observer == "available"
     assert any(f"stalled at {stage}" in line for line in lab.logs)

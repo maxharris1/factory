@@ -1353,9 +1353,10 @@ class QaWorker:
             now = self.queue.now()
         with self._progress_lock:
             try:
-                observable = self._streams_activity(row.runner) and hasattr(self.runners.get(row.runner), "activity")
-                observer = "available" if self.environ.get(telemetry.REPLAY_ROOT_ENV) else "unavailable"
-                if unavailable:
+                collecting = self._streams_activity(row.runner)
+                observable = collecting and hasattr(self.runners.get(row.runner), "activity")
+                observer = "available" if collecting else "unavailable"
+                if unavailable or (milestone is None and not collecting):
                     result = recorder.mark_unavailable(
                         attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
                         started_at=row.started_at, agent_id=row.agent_id,
@@ -2001,11 +2002,10 @@ class QaWorker:
         target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
         times = max(owed, 1) if closed else owed
         try:
-            if target.refused is not None:
-                self._note(row, f"replay log off ({target.refused})")
+            if target.refused is not None or not self._streams_activity(row.runner):
+                if target.refused is not None:
+                    self._note(row, f"replay log off ({target.refused})")
                 self._progress(row, unavailable=True)
-                polled, whole = times, True
-            elif not self._streams_activity(row.runner):
                 polled, whole = times, True
             else:
                 polled, whole = self._poll(row, repo, target, activity, times)
@@ -2032,6 +2032,7 @@ class QaWorker:
                         (polled, row.lane_id),
                     )
         except Exception as exc:
+            self._progress(row, unavailable=True)
             self.log(
                 f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
                 f"{type(exc).__name__}: {_stream_error(row, exc)}"
@@ -2070,6 +2071,7 @@ class QaWorker:
                 try:
                     entries = activity(row.agent_id)
                 except Exception as exc:
+                    self._progress(row, unavailable=True)
                     self.log(
                         f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
                         f"{type(exc).__name__}: {_stream_error(row, exc)}"
@@ -2083,6 +2085,7 @@ class QaWorker:
                     observed_at = self.queue.now()
                     replay.emit(observed_at, entry.kind, text=replay.preview(entry.text), id=key)
                     if not replay.log.available:
+                        self._progress(row, unavailable=True)
                         self._end_stream(row)
                         return polled, False
                     stream.written.add(key)
@@ -2127,6 +2130,7 @@ class QaWorker:
         def emit(kind: str, **fields: object) -> bool:
             replay.emit(self.queue.now(), kind, **fields)
             if not replay.log.available:
+                self._progress(row, unavailable=True)
                 self._end_stream(row)
                 return False
             stream.written.add(str(fields["id"]))
@@ -2199,7 +2203,7 @@ class QaWorker:
     def _open_stream(self, row: LaneRow, target: telemetry.ReplayTarget) -> LaneStream | None:
         path = target.directory / telemetry.REPLAY_LOG_NAME
         log = telemetry.EventLog(
-            path, log=lambda line: self._note(row, line), shared_root=target.shared_root, whole_lines=True
+            path, log=lambda _: self._note(row, "replay log off"), shared_root=target.shared_root, whole_lines=True
         )
         if not log.available:
             return None
@@ -2885,7 +2889,12 @@ _ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), 
 
 
 def _stream_error(row: LaneRow, exc: Exception) -> str:
-    return "unavailable" if row.state == "timed-out" else _safe_log_detail(exc)
+    if row.state == "timed-out":
+        return "unavailable"
+    if isinstance(exc, (StorageError, ValueError)):
+        status = re.fullmatch(r"(list|fetch) qa/.*: ((?:HTTP )?[0-9]{3})", str(exc))
+        return f"{status[1]} qa/: {status[2]}" if status else "unavailable"
+    return _safe_log_detail(exc)
 
 
 def _checkpoint_pairs(row: LaneRow, repo: str, storage: Storage) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
