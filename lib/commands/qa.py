@@ -9,28 +9,34 @@ import os
 import signal
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import get_args
 
-from lib import health, worktrees
+from lib import health, qa_exploration, qa_fixture_db, qa_lane_investigation, qa_lane_measure, worktrees
 from lib import qa_runners, qa_smoke, verify_upkeep
-from lib.factory_md import QA_RUNNERS, FactoryConfig
+from lib.brief.qa import LaneKind
+from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, load_factory_md
 from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
 from lib.poll_source import LivePollSource
 from lib.linear_upload import HttpLinear
 from lib.machines_yml import orch_host
-from lib.qa_cloud import QaWorker, db_account_reader, latest_machines, recipient_serving, serving_accounts_for
-from lib.qa_storage import S3Storage, StorageError, sweep
+from lib.qa_cloud import QaWorker, _scenario, db_account_reader, latest_machines, recipient_serving, serving_accounts_for
+from lib.qa_lane_measure import LaneBinding, LaneMeasurement, LaneProbes, LaneTarget, ScratchOwner
+from lib.qa_storage import S3Storage, StorageError, check_id, sweep
 from lib.queue import QueueError
 from lib.update_check import merge_base
 from lib.wait import WaitError, open_queue
 from lib.commands.common import (
     _Parser, _db_path, _device_pool, _exit_on_term, _machines_config, _machines_path, _runtime_config,
 )
+
+_SCRATCH = Path("/tmp")
 
 
 def _qa_worker(argv: list[str]) -> int:
@@ -102,6 +108,16 @@ def _qa(argv: list[str]) -> int:
     smoke.add_argument("--orch", type=Path)
     smoke.add_argument("--probe-project", type=Path, metavar="CHECKOUT",
                        help="probe the committed HEAD offline in the configured local-docker image")
+    lane = commands.add_parser("lane-investigate", allow_abbrev=False)
+    lane.add_argument("--run", required=True)
+    lane.add_argument("--lane", required=True)
+    lane.add_argument("--lane-no", type=int, required=True)
+    lane.add_argument("--attempt", type=int, required=True)
+    lane.add_argument("--runner", required=True)
+    lane.add_argument("--commit", required=True)
+    lane.add_argument("--folder", type=Path, required=True)
+    lane.add_argument("--deadline-epoch", type=float, required=True)
+    lane.add_argument("--request", required=True)
     sweeper = commands.add_parser("sweep", allow_abbrev=False)
     sweeper.add_argument("--repo", required=True)
     sweeper.add_argument("--orch", type=Path)
@@ -120,6 +136,8 @@ def _qa(argv: list[str]) -> int:
     for command in (request, show, complete):
         command.add_argument("--db", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "lane-investigate":
+        return _qa_lane_investigate(args)
     if args.command.startswith("upkeep-"):
         return _qa_upkeep(args)
     if args.command == "sweep":
@@ -140,6 +158,90 @@ def _qa(argv: list[str]) -> int:
     if args.probe_project is not None and first:
         print(f"first issue: {first.name}: {first.detail}")
     return int(first is not None)
+
+
+def _probes() -> LaneProbes:
+    return LaneProbes()
+
+
+def _measure_lane(args: argparse.Namespace, qa: QaConfig) -> tuple[LaneBinding, LaneMeasurement]:
+    probes = _probes()
+    root = _SCRATCH / check_id(args.lane, "lane")
+    handle = baseline = None
+    if (root / "fixture.db").is_file():
+        handle = qa_fixture_db.claim(root, "fixture.db", lane=args.lane, run_id=args.run)
+        owner = ScratchOwner.read(os.getpid(), handle)
+        qa_fixture_db.snapshot(handle)
+        baseline = qa_fixture_db.aggregate(handle)
+    else:
+        started = qa_lane_measure._parse_proc_stat_started(Path("/proc/self/stat").read_bytes())
+        owner = ScratchOwner(os.getpid(), started, str(root))
+    binding = LaneBinding(args.commit, args.run, args.lane, args.attempt, args.runner, owner, "dispatched")
+    with tempfile.TemporaryDirectory(dir=_SCRATCH) as scratch:
+        artifacts = Path(scratch) / args.lane
+        artifacts.mkdir()
+        target = LaneTarget(
+            base_url=qa.lane.base_url, handle=handle, artifact_dir=artifacts, env=os.environ, baseline=baseline,
+        )
+        return binding, qa_lane_measure.measure(binding, target, qa, probes=probes)
+
+
+def _lane_offer(args: argparse.Namespace) -> tuple[str, dict[str, object] | None]:
+    loaded = qa_lane_investigation._read_result(args.folder)
+    if isinstance(loaded, qa_lane_investigation.Declined):
+        reason = "mandatory result not written" if loaded.reason == "no mandatory result" else loaded.reason
+        return reason, None
+    result, _ = loaded
+    if (
+        not isinstance(result, dict) or type(result.get("lane")) is not int
+        or result["lane"] != args.lane_no or result.get("run_id") != args.run or result.get("commit") != args.commit
+    ):
+        return "mandatory result does not match lane", None
+    try:
+        request = json.loads(args.request)
+        kind = request["kind"]
+        live = request["live"]
+        found = qa_exploration.config(request["exploration"])
+        if kind not in get_args(LaneKind) or found is None or not isinstance(live, list):
+            return "malformed request", None
+        fields = ("id", "criterion", "steps", "passes")
+        if any(not isinstance(item[key], str) for item in live for key in fields):
+            return "malformed request", None
+        scenarios = tuple(_scenario(item) for item in live)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "malformed request", None
+    factory, _ = load_factory_md(Path("factory.md"))
+    if factory is None or factory.qa is None or factory.qa.exploration is None:
+        return "exploration not enabled", None
+    qa = factory.qa
+    binding, measurement = _measure_lane(args, qa)
+    offer = qa_lane_measure.gate_exploration(measurement, binding, found, scenarios, qa, kind=kind)
+    if isinstance(offer, qa_exploration.Unavailable):
+        decision = offer.reason
+    elif not qa_exploration.has_handover_reserve(args.deadline_epoch - time.time(), offer.minutes):
+        decision = "too little lane time for the budget and Hand-over"
+    else:
+        decision = "offered"
+    return decision, measurement.receipt()
+
+
+def _qa_lane_investigate(args: argparse.Namespace) -> int:
+    error = None
+    try:
+        offer, receipt = _lane_offer(args)
+    except Exception as exc:
+        error = type(exc).__name__
+        offer, receipt = f"error: {error}", None
+    try:
+        folder = args.folder / "exploration"
+        folder.mkdir(parents=True, exist_ok=True)
+        qa_lane_investigation._write_json(
+            folder / "measurement.json", {"offer": offer, "receipt": receipt, "error": error},
+        )
+    except OSError as exc:
+        offer = f"error: {type(exc).__name__}"
+    print("lane-investigate: " + (offer if offer == "offered" else f"declined: {offer}"))
+    return 0
 
 
 def _qa_project(config: OrchConfig, repo: str) -> Project:
