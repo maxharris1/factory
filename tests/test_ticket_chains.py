@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from lib.ticket_chains import tree_tickets
+from lib.ticket_chains import tree_chains, tree_tickets
 
 NY = ZoneInfo("America/New_York")
 NOW = datetime(2026, 12, 14, 12, 0, tzinfo=NY).timestamp()
@@ -839,3 +839,389 @@ class TestLeftovers:
         assert sorted(by_key) == ["maxharris1/factory#10", "maxharris1/factory#300"]
         assert by_key["maxharris1/factory#300"]["depends_on"] == ["maxharris1/factory#10"]
         assert by_key["maxharris1/factory#300"]["title"] == "Fixes left by the review of #11"
+
+
+def _ticket(
+    issue: str,
+    *,
+    repo: str = "maxharris1/factory",
+    title: str | None = None,
+    ticket_type: str | None = "feature",
+    state: str = "progress",
+    leftover: bool = False,
+    depends_on: list[str] | None = None,
+    done_days_ago: int | None = None,
+    label: str | None = None,
+    address: str | None = None,
+    extra: dict | None = None,
+) -> dict:
+    key = f"{repo}#{issue}"
+    ticket = {
+        "key": key,
+        "address": address or key,
+        "label": label or f"{repo.rsplit('/', 1)[-1]}#{issue}",
+        "title": f"Ticket {issue}" if title is None else title,
+        "type": ticket_type,
+        "state": state,
+        "leftover": leftover,
+        "depends_on": list(depends_on or []),
+        "done_days_ago": done_days_ago,
+    }
+    if extra:
+        ticket.update(extra)
+    return ticket
+
+
+class TestTreeChainsGrouping:
+    def test_joins_tickets_by_depends_on_in_either_direction_and_isolates_unlinked(self) -> None:
+        a = _ticket("1", state="done", done_days_ago=1)
+        b = _ticket("2", state="progress", depends_on=[a["key"]])
+        c = _ticket("3", state="waiting", depends_on=[a["key"]])
+        d = _ticket("4", state="waiting", depends_on=[b["key"]])
+        e = _ticket("5", state="progress")
+
+        result = tree_chains([d, e, c, b, a])
+        assert result["days"] == 2
+        assert [[t["key"] for t in ch["tickets"]] for ch in result["chains"]] == [
+            [a["key"], b["key"], c["key"], d["key"]],
+            [e["key"]],
+        ]
+
+    def test_tickets_inside_chain_sorted_lowest_issue_first_numeric_and_linear(self) -> None:
+        t100 = _ticket("100", state="waiting", depends_on=["maxharris1/factory#12"])
+        t9 = _ticket("9", state="done", done_days_ago=0)
+        t12 = _ticket("12", state="progress", depends_on=["maxharris1/factory#9"])
+
+        numeric = tree_chains([t100, t12, t9])
+        assert [t["key"] for t in numeric["chains"][0]["tickets"]] == [
+            "maxharris1/factory#9",
+            "maxharris1/factory#12",
+            "maxharris1/factory#100",
+        ]
+
+        lin2 = _ticket("AUT-2", repo="owner/app", label="AUT-2", state="progress", depends_on=["owner/app#AUT-10"])
+        lin10 = _ticket("AUT-10", repo="owner/app", label="AUT-10", state="done", done_days_ago=0)
+        lin_eng = _ticket("ENG-1", repo="owner/app", label="ENG-1", state="waiting", depends_on=["owner/app#AUT-2"])
+
+        linear = tree_chains([lin_eng, lin2, lin10])
+        assert [t["key"] for t in linear["chains"][0]["tickets"]] == [
+            "owner/app#AUT-10",
+            "owner/app#AUT-2",
+            "owner/app#ENG-1",
+        ]
+
+    def test_drops_private_fields_and_external_or_duplicate_depends_on_without_mutating_input(self) -> None:
+        a = _ticket(
+            "10",
+            state="done",
+            done_days_ago=1,
+            extra={"split_parent": "5", "tracker": "github", "shipped": 12345},
+        )
+        b = _ticket(
+            "11",
+            state="progress",
+            depends_on=[
+                "maxharris1/factory#10",
+                "maxharris1/factory#999",
+                "maxharris1/factory#11",
+                "maxharris1/factory#10",
+            ],
+            extra={"split_parent": None, "private_flag": True},
+        )
+        original_deps = list(b["depends_on"])
+
+        result = tree_chains([a, b])
+        expected_keys = {
+            "key",
+            "address",
+            "label",
+            "title",
+            "type",
+            "state",
+            "leftover",
+            "depends_on",
+            "done_days_ago",
+        }
+        for ticket in result["chains"][0]["tickets"]:
+            assert set(ticket) == expected_keys
+        assert result["chains"][0]["tickets"][1]["depends_on"] == ["maxharris1/factory#10"]
+        assert b["depends_on"] == original_deps
+        assert "split_parent" in a
+
+    def test_empty_input_returns_zero_days_and_no_chains(self) -> None:
+        assert tree_chains([]) == {"days": 0, "chains": []}
+
+
+class TestTreeChainsRoots:
+    def test_multiple_roots_picks_lowest_numbered_root_and_counts_more(self) -> None:
+        r30 = _ticket("30", title="Later root", ticket_type="bug fix", state="done", done_days_ago=1)
+        r12 = _ticket("12", title="Primary root", ticket_type="feature", state="done", done_days_ago=2)
+        child = _ticket(
+            "40",
+            title="Joined child",
+            ticket_type="refactor",
+            state="progress",
+            depends_on=[r30["key"], r12["key"]],
+        )
+
+        result = tree_chains([r30, child, r12])
+        assert len(result["chains"]) == 1
+        chain = result["chains"][0]
+        assert chain["id"] == "maxharris1/factory#12"
+        assert chain["name"] == "Primary root"
+        assert chain["type"] == "feature"
+        assert chain["more"] == 1
+
+    def test_numeric_root_comparison_beats_lexicographic(self) -> None:
+        r9 = _ticket("9", title="Single digit", ticket_type="perf", state="progress")
+        r12 = _ticket("12", title="Two digits", ticket_type="feature", state="progress")
+        r100 = _ticket("100", title="Three digits", ticket_type="docs", state="progress")
+        join = _ticket(
+            "101",
+            state="waiting",
+            depends_on=[r100["key"], r12["key"], r9["key"]],
+        )
+
+        chain = tree_chains([r100, r12, join, r9])["chains"][0]
+        assert chain["id"] == "maxharris1/factory#9"
+        assert chain["name"] == "Single digit"
+        assert chain["type"] == "perf"
+        assert chain["more"] == 2
+
+    def test_linear_roots_compare_as_text(self) -> None:
+        r2 = _ticket("AUT-2", repo="owner/app", label="AUT-2", title="Two", ticket_type="bug fix", state="progress")
+        r10 = _ticket("AUT-10", repo="owner/app", label="AUT-10", title="Ten", ticket_type="feature", state="progress")
+        child = _ticket(
+            "AUT-99",
+            repo="owner/app",
+            label="AUT-99",
+            state="waiting",
+            depends_on=[r2["key"], r10["key"]],
+        )
+
+        chain = tree_chains([r2, child, r10])["chains"][0]
+        assert chain["id"] == "owner/app#AUT-10"
+        assert chain["name"] == "Ten"
+        assert chain["type"] == "feature"
+        assert chain["more"] == 1
+
+    def test_older_done_root_keeps_chain_id_name_and_type_stable(self) -> None:
+        root = _ticket("10", title="Original root", ticket_type="feature", state="done", done_days_ago=20)
+        child = _ticket(
+            "20",
+            title="Active follow-up",
+            ticket_type="bug fix",
+            state="progress",
+            depends_on=[root["key"]],
+        )
+
+        chain = tree_chains([root, child])["chains"][0]
+        assert chain["id"] == "maxharris1/factory#10"
+        assert chain["name"] == "Original root"
+        assert chain["type"] == "feature"
+        assert chain["more"] == 0
+        assert chain["older_done"] == 1
+        assert [t["key"] for t in chain["tickets"]] == ["maxharris1/factory#20"]
+        assert chain["tickets"][0]["depends_on"] == []
+
+    def test_cycle_without_root_falls_back_to_lowest_ticket(self) -> None:
+        a = _ticket("10", title="Cycle A", ticket_type="feature", state="progress", depends_on=["maxharris1/factory#20"])
+        b = _ticket("20", title="Cycle B", ticket_type="bug fix", state="waiting", depends_on=["maxharris1/factory#10"])
+
+        chain = tree_chains([b, a])["chains"][0]
+        assert chain["id"] == "maxharris1/factory#10"
+        assert chain["name"] == "Cycle A"
+        assert chain["type"] == "feature"
+        assert chain["more"] == 0
+
+
+class TestTreeChainsWindowAndDays:
+    def test_done_ticket_at_14_days_excluded_counted_in_older_done_and_dropped_from_deps(self) -> None:
+        old14 = _ticket("10", state="done", done_days_ago=14)
+        old20 = _ticket("11", state="done", done_days_ago=20, depends_on=[old14["key"]])
+        recent13 = _ticket("12", state="done", done_days_ago=13, depends_on=[old14["key"], old20["key"]])
+        active = _ticket("13", state="progress", depends_on=[old14["key"], recent13["key"]])
+
+        result = tree_chains([old14, old20, recent13, active])
+        assert result["days"] == 14
+        chain = result["chains"][0]
+        assert chain["older_done"] == 2
+        assert [t["key"] for t in chain["tickets"]] == [recent13["key"], active["key"]]
+        assert chain["tickets"][0]["depends_on"] == []
+        assert chain["tickets"][1]["depends_on"] == [recent13["key"]]
+
+    def test_days_is_zero_when_no_done_ticket_is_listed_and_one_for_today(self) -> None:
+        no_done = tree_chains([_ticket("1", state="progress")])
+        assert no_done["days"] == 0
+
+        only_older = tree_chains(
+            [
+                _ticket("1", state="done", done_days_ago=14),
+                _ticket("2", state="progress", depends_on=["maxharris1/factory#1"]),
+            ]
+        )
+        assert only_older["days"] == 0
+        assert only_older["chains"][0]["older_done"] == 1
+
+        today_done = tree_chains(
+            [
+                _ticket("1", state="done", done_days_ago=0),
+                _ticket("2", state="progress", depends_on=["maxharris1/factory#1"]),
+            ]
+        )
+        assert today_done["days"] == 1
+
+    def test_done_ticket_with_missing_done_days_ago_counted_in_older_done(self) -> None:
+        unknown = _ticket("1", state="done", done_days_ago=None)
+        active = _ticket("2", state="progress", depends_on=[unknown["key"]])
+
+        result = tree_chains([unknown, active])
+        assert result["days"] == 0
+        assert result["chains"][0]["older_done"] == 1
+        assert [t["key"] for t in result["chains"][0]["tickets"]] == [active["key"]]
+        assert result["chains"][0]["tickets"][0]["depends_on"] == []
+
+
+class TestTreeChainsPublishedFinished:
+    def test_finished_chain_published_only_when_shipped_today_without_unfinished_done(self) -> None:
+        today = _ticket("10", state="done", done_days_ago=0)
+        yesterday = _ticket("11", state="done", done_days_ago=1)
+        active_no_done = _ticket("20", state="progress")
+
+        result = tree_chains([today, yesterday, active_no_done])
+        assert [ch["id"] for ch in result["chains"]] == [
+            "maxharris1/factory#20",
+            "maxharris1/factory#10",
+        ]
+        assert result["days"] == 1
+
+        only_finished = tree_chains([today, yesterday])
+        assert [ch["id"] for ch in only_finished["chains"]] == ["maxharris1/factory#10"]
+        assert only_finished["days"] == 1
+
+    def test_finished_chain_published_up_to_oldest_listed_done_of_unfinished_chain(self) -> None:
+        u_done = _ticket("1", state="done", done_days_ago=4)
+        u_open = _ticket("2", state="waiting", depends_on=[u_done["key"]])
+
+        f_edge = _ticket("10", state="done", done_days_ago=4)
+        f_too_old = _ticket("11", state="done", done_days_ago=5)
+        f_span_root = _ticket("12", state="done", done_days_ago=10)
+        f_span_leaf = _ticket("13", state="done", done_days_ago=3, depends_on=[f_span_root["key"]])
+        f_mid = _ticket("14", state="done", done_days_ago=6)
+
+        result = tree_chains([u_done, u_open, f_edge, f_too_old, f_span_root, f_span_leaf, f_mid])
+        assert [ch["id"] for ch in result["chains"]] == [
+            "maxharris1/factory#1",
+            "maxharris1/factory#10",
+            "maxharris1/factory#12",
+        ]
+        assert result["days"] == 11
+
+    def test_unfinished_chain_with_only_older_done_does_not_extend_finished_cutoff(self) -> None:
+        u_old = _ticket("1", state="done", done_days_ago=20)
+        u_open = _ticket("2", state="progress", depends_on=[u_old["key"]])
+        f_yesterday = _ticket("10", state="done", done_days_ago=1)
+        f_today = _ticket("11", state="done", done_days_ago=0)
+
+        result = tree_chains([u_old, u_open, f_yesterday, f_today])
+        assert [ch["id"] for ch in result["chains"]] == [
+            "maxharris1/factory#1",
+            "maxharris1/factory#11",
+        ]
+
+    def test_finished_chain_with_older_done_root_and_today_leaf_keeps_root_and_counts_older_done(self) -> None:
+        old_root = _ticket("10", title="Long running", ticket_type="feature", state="done", done_days_ago=15)
+        today_leaf = _ticket("11", state="done", done_days_ago=0, depends_on=[old_root["key"]])
+
+        result = tree_chains([old_root, today_leaf])
+        assert result["days"] == 1
+        assert len(result["chains"]) == 1
+        chain = result["chains"][0]
+        assert chain["id"] == "maxharris1/factory#10"
+        assert chain["name"] == "Long running"
+        assert chain["older_done"] == 1
+        assert [t["key"] for t in chain["tickets"]] == ["maxharris1/factory#11"]
+        assert chain["tickets"][0]["depends_on"] == []
+
+
+class TestTreeChainsOrdering:
+    def test_three_groups_and_lowest_root_first_inside_each_group(self) -> None:
+        tickets = [
+            _ticket("5", state="done", done_days_ago=0),
+            _ticket("30", state="done", done_days_ago=0),
+            _ticket("8", state="done", done_days_ago=1),
+            _ticket("80", state="not-started", leftover=True, depends_on=["maxharris1/factory#8"]),
+            _ticket("15", state="not-started", leftover=True),
+            _ticket("100", state="progress"),
+            _ticket("20", state="waiting"),
+            _ticket("9", state="needs-you"),
+        ]
+
+        result = tree_chains(tickets)
+        assert [ch["id"] for ch in result["chains"]] == [
+            "maxharris1/factory#9",
+            "maxharris1/factory#20",
+            "maxharris1/factory#100",
+            "maxharris1/factory#8",
+            "maxharris1/factory#15",
+            "maxharris1/factory#5",
+            "maxharris1/factory#30",
+        ]
+
+    def test_readme_qa_pack_order_and_days(self) -> None:
+        tickets = [
+            _ticket("201", title="Publish the tree block", ticket_type="feature", state="done", done_days_ago=2),
+            _ticket("202", title="Lay out the columns", state="done", done_days_ago=1, depends_on=["maxharris1/factory#201"]),
+            _ticket("203", title="Lay out the rows", state="done", done_days_ago=0, depends_on=["maxharris1/factory#202"]),
+            _ticket("204", title="Draw the tiles", state="progress", depends_on=["maxharris1/factory#203"]),
+            _ticket("205", title="Draw the lines", state="waiting", depends_on=["maxharris1/factory#204"]),
+            _ticket("206", title="Add the controls", state="waiting", depends_on=["maxharris1/factory#205"]),
+            _ticket(
+                "207",
+                title="Fixes left by the review of #204",
+                ticket_type=None,
+                state="not-started",
+                leftover=True,
+                depends_on=["maxharris1/factory#204"],
+            ),
+            _ticket("211", title="Read the clock once per poll", ticket_type="bug fix", state="needs-you"),
+            _ticket("212", title="Show the poll time on Machine", state="waiting", depends_on=["maxharris1/factory#211"]),
+            _ticket("231", title="Record the poll time", ticket_type=None, state="progress"),
+            _ticket("221", title="Rename the report columns", ticket_type="refactor", state="done", done_days_ago=0),
+            _ticket("222", title="Drop the unused report totals", state="done", done_days_ago=0, depends_on=["maxharris1/factory#221"]),
+        ]
+
+        result = tree_chains(tickets)
+        assert result["days"] == 3
+        assert [(ch["id"], ch["name"], ch["type"], ch["more"], ch["older_done"]) for ch in result["chains"]] == [
+            ("maxharris1/factory#201", "Publish the tree block", "feature", 0, 0),
+            ("maxharris1/factory#211", "Read the clock once per poll", "bug fix", 0, 0),
+            ("maxharris1/factory#231", "Record the poll time", None, 0, 0),
+            ("maxharris1/factory#221", "Rename the report columns", "refactor", 0, 0),
+        ]
+
+    def test_end_to_end_from_tree_tickets(self) -> None:
+        tickets = tree_tickets(
+            [
+                _item("10", state="done", title="feat(tree): Build model"),
+                _item("11", state="eligible", title="feat(tree): Wire snapshot", depends_on=[["github", "maxharris1/factory", "10"]]),
+                _item("20", state="done", title="fix(poller): Retry timeout"),
+            ],
+            [
+                _shipped("110", "#10", days_ago=2),
+                _shipped("120", "#20", days_ago=1),
+            ],
+            [_filing("110", 300, status="filed")],
+            now=NOW,
+        )
+        result = tree_chains(tickets)
+        assert result["days"] == 3
+        assert [ch["id"] for ch in result["chains"]] == [
+            "maxharris1/factory#10",
+            "maxharris1/factory#20",
+        ]
+        assert [t["key"] for t in result["chains"][0]["tickets"]] == [
+            "maxharris1/factory#10",
+            "maxharris1/factory#11",
+            "maxharris1/factory#300",
+        ]

@@ -1,6 +1,6 @@
-"""Pure Tree view ticket model: join feeder items and ticket rows into tiles.
+"""Pure Tree view ticket and chain model.
 
-Contract: docs/design/mission-control/tree-view/README.md ("Data").
+Contract: docs/design/mission-control/tree-view/README.md ("Data", "Chains").
 """
 
 from __future__ import annotations
@@ -16,7 +16,9 @@ from lib.pr_title import CONVENTIONAL_TYPES
 
 NEW_YORK = ZoneInfo("America/New_York")
 TITLE_LIMIT = 120
+DONE_WINDOW_DAYS = 14
 
+_ACTIVE_STATES = frozenset({"progress", "waiting", "needs-you"})
 _EXCLUDED_FEEDER_STATES = frozenset({"abandoned", "closed"})
 _WAITING_FEEDER_STATES = frozenset({"eligible", "waiting-capacity", "waiting-blocked"})
 _TICKET_TYPE_MAP = {
@@ -368,3 +370,156 @@ def tree_tickets(
             }
         )
     return result
+
+
+def _key_sort_key(key: str) -> tuple[int, int, str, str, str]:
+    repo, sep, issue = key.rpartition("#")
+    if not sep:
+        repo, issue = "", key
+    if issue.isascii() and issue.isdigit():
+        return (0, int(issue), "", repo.casefold(), key)
+    return (1, 0, issue, repo.casefold(), key)
+
+
+def _is_older_done(ticket: Mapping[str, Any]) -> bool:
+    if ticket["state"] != "done":
+        return False
+    days_ago = ticket.get("done_days_ago")
+    return days_ago is None or days_ago >= DONE_WINDOW_DAYS
+
+
+def _chain_group(members: Iterable[Mapping[str, Any]]) -> int:
+    states = {ticket["state"] for ticket in members}
+    if states & _ACTIVE_STATES:
+        return 0
+    if any(state != "done" for state in states):
+        return 1
+    return 2
+
+
+def _public_ticket(ticket: Mapping[str, Any], listed_keys: set[str]) -> dict[str, Any]:
+    key = str(ticket["key"])
+    depends_on: list[str] = []
+    for dep in ticket.get("depends_on") or ():
+        if dep in listed_keys and dep != key and dep not in depends_on:
+            depends_on.append(dep)
+    return {
+        "key": key,
+        "address": ticket["address"],
+        "label": ticket["label"],
+        "title": ticket["title"],
+        "type": ticket["type"],
+        "state": ticket["state"],
+        "leftover": ticket["leftover"],
+        "depends_on": depends_on,
+        "done_days_ago": ticket["done_days_ago"],
+    }
+
+
+def tree_chains(tickets: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    by_key: dict[str, Mapping[str, Any]] = {}
+    for ticket in tickets:
+        key = str(ticket["key"])
+        if key not in by_key:
+            by_key[key] = ticket
+    if not by_key:
+        return {"days": 0, "chains": []}
+
+    neighbors: dict[str, list[str]] = {key: [] for key in by_key}
+    for key, ticket in by_key.items():
+        for dep in ticket.get("depends_on") or ():
+            if dep in by_key and dep != key:
+                neighbors[key].append(dep)
+                neighbors[dep].append(key)
+
+    visited: set[str] = set()
+    entries: list[tuple[int, int | None, dict[str, Any]]] = []
+    for start in by_key:
+        if start in visited:
+            continue
+        component: set[str] = set()
+        stack = [start]
+        visited.add(start)
+        while stack:
+            current = stack.pop()
+            component.add(current)
+            for nxt in neighbors[current]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append(nxt)
+
+        roots = sorted(
+            (
+                key
+                for key in component
+                if not any(
+                    dep in component and dep != key
+                    for dep in (by_key[key].get("depends_on") or ())
+                )
+            ),
+            key=_key_sort_key,
+        )
+        if roots:
+            root_key = roots[0]
+            more = len(roots) - 1
+        else:
+            root_key = min(component, key=_key_sort_key)
+            more = 0
+        root = by_key[root_key]
+
+        listed_keys = {key for key in component if not _is_older_done(by_key[key])}
+        older_done = len(component) - len(listed_keys)
+        published_tickets = [
+            _public_ticket(by_key[key], listed_keys)
+            for key in sorted(listed_keys, key=_key_sort_key)
+        ]
+        group = _chain_group(by_key[key] for key in component)
+        last_shipped: int | None = None
+        if group == 2:
+            done_days = [
+                by_key[key]["done_days_ago"]
+                for key in component
+                if by_key[key].get("done_days_ago") is not None
+            ]
+            last_shipped = min(done_days) if done_days else None
+
+        entries.append(
+            (
+                group,
+                last_shipped,
+                {
+                    "id": root_key,
+                    "name": root["title"],
+                    "more": more,
+                    "type": root["type"],
+                    "older_done": older_done,
+                    "tickets": published_tickets,
+                },
+            )
+        )
+
+    unfinished_done_days = [
+        ticket["done_days_ago"]
+        for group, _, chain in entries
+        if group < 2
+        for ticket in chain["tickets"]
+        if ticket["state"] == "done" and ticket["done_days_ago"] is not None
+    ]
+    finished_cutoff = max(unfinished_done_days, default=0)
+
+    published = [
+        (group, chain)
+        for group, last_shipped, chain in entries
+        if group < 2 or (last_shipped is not None and last_shipped <= finished_cutoff)
+    ]
+    published.sort(key=lambda item: (item[0], _key_sort_key(item[1]["id"])))
+    chains = [chain for _, chain in published]
+
+    listed_done_days = [
+        ticket["done_days_ago"]
+        for chain in chains
+        for ticket in chain["tickets"]
+        if ticket["state"] == "done" and ticket["done_days_ago"] is not None
+    ]
+    days = max(listed_done_days) + 1 if listed_done_days else 0
+    return {"days": days, "chains": chains}
