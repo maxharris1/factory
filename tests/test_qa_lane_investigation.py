@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -25,14 +26,17 @@ from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
 from lib.qa_charter import Capture, Probe
 from lib.qa_fixture_db import LaneHandle
 from lib.qa_lane_investigation import (
+    ArtifactIntegrity,
     Declined,
     Eligible,
+    HandoverOutcome,
     Investigated,
     InvestigationRequest,
     check_eligibility,
     drive_selection_rapid_switch,
     evaluate_selection_captures,
     investigate,
+    investigate_and_handover,
 )
 from lib.qa_lane_measure import LaneBinding, LaneProbes, LaneTarget, ScratchOwner, measure
 from lib.qa_storage import RESULT_CAP, RESULT_NAME
@@ -890,6 +894,13 @@ def test_no_attempt_when_only_handover_time_remains_after_eligibility(lane: Simp
     assert result.exploration.stopped == "time-budget"
 
 
+def _write_artifact(work_dir: Path, rel: str, payload: bytes) -> dict[str, object]:
+    target = work_dir / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payload)
+    return {"path": rel, "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
+
+
 @pytest.mark.parametrize(
     ("outcome", "stopped"),
     [
@@ -902,14 +913,19 @@ def test_no_attempt_when_only_handover_time_remains_after_eligibility(lane: Simp
     ],
 )
 def test_cleanup_and_verified_reset_across_outcomes(lane: SimpleNamespace, outcome: str, stopped: str) -> None:
-    artifact = lane.work_dir / "qa-1" / "trace.txt"
-    artifact.parent.mkdir()
-    artifact.write_bytes(b"mandatory evidence")
-    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-    entry = {"path": "qa-1/trace.txt", "sha256": digest, "size": artifact.stat().st_size}
-    _write_result(lane.work_dir, scenarios=[{"id": "qa-1", "artifacts": [entry]}])
+    top_entry = _write_artifact(lane.work_dir, "summary.txt", b"lane summary evidence")
+    scenario_entry = _write_artifact(lane.work_dir, "qa-1/trace.txt", b"mandatory evidence")
+    _write_result(
+        lane.work_dir,
+        artifacts=[top_entry, scenario_entry],
+        scenarios=[{"id": "qa-1", "artifacts": [scenario_entry]}],
+    )
     mandatory = lane.work_dir / RESULT_NAME
-    before = hashlib.sha256(mandatory.read_bytes()).hexdigest()
+    expected_digests = {
+        RESULT_NAME: hashlib.sha256(mandatory.read_bytes()).hexdigest(),
+        "summary.txt": top_entry["sha256"],
+        "qa-1/trace.txt": scenario_entry["sha256"],
+    }
     events = []
     now = NOW
 
@@ -944,21 +960,36 @@ def test_cleanup_and_verified_reset_across_outcomes(lane: SimpleNamespace, outco
         with urllib.request.urlopen(lane.request.url, timeout=5) as response:
             return json.load(response) == ["1", "2"]
 
-    def handover() -> None:
+    def handover() -> str:
         events.append("handover")
-        assert hashlib.sha256(mandatory.read_bytes()).hexdigest() == before
-        listed = json.loads(mandatory.read_bytes())["scenarios"][0]["artifacts"][0]
-        assert hashlib.sha256((lane.work_dir / listed["path"]).read_bytes()).hexdigest() == listed["sha256"]
+        for rel, digest in expected_digests.items():
+            assert hashlib.sha256((lane.work_dir / rel).read_bytes()).hexdigest() == digest
+        return "handed-over"
 
     request = lane.request
     runners = {"list-last-item": run}
     if outcome == "action-budget":
         request = replace(request, scenarios=(TICKETS, DETAIL), exploration=replace(EXPLORE, actions=1))
         runners = {"list-refresh-while-scrolled": run, "selection-rapid-switch": run}
-    result = investigate(request, runners, clock=lambda: now, cleanup=cleanup, restore=restore, readback_check=readback)
-    handover()
+    if outcome == "success":
+        eligible = check_eligibility(request, clock=lambda: now)
+        assert isinstance(eligible, Eligible)
+        assert eligible.required == (
+            (RESULT_NAME, mandatory.stat().st_size, expected_digests[RESULT_NAME]),
+            ("summary.txt", top_entry["size"], top_entry["sha256"]),
+            ("qa-1/trace.txt", scenario_entry["size"], scenario_entry["sha256"]),
+        )
+    handover_outcome = investigate_and_handover(
+        request, runners, handover, clock=lambda: now, cleanup=cleanup, restore=restore, readback_check=readback
+    )
     assert events == ["probe", "cleanup", "restore", "readback", "handover"]
+    assert isinstance(handover_outcome, HandoverOutcome)
+    assert handover_outcome.handover_result == "handed-over"
+    assert handover_outcome.investigation_error is None
+    assert handover_outcome.artifacts == ArtifactIntegrity(intact=True, mismatches=())
+    result = handover_outcome.investigation
     assert isinstance(result, Investigated)
+    assert result.artifacts == ArtifactIntegrity(intact=True, mismatches=())
     assert result.actions == 1
     assert result.cleanup_ran is True
     assert result.cleanup_error == ("RuntimeError" if outcome == "cleanup-error" else None)
@@ -970,6 +1001,8 @@ def test_cleanup_and_verified_reset_across_outcomes(lane: SimpleNamespace, outco
     assert result.exploration.stopped == stopped
     assert result.exploration.reset_confirmed is True
     assert "reset confirmed" in qa_exploration.render(result.exploration, lane=1)
+    for rel, digest in expected_digests.items():
+        assert hashlib.sha256((lane.work_dir / rel).read_bytes()).hexdigest() == digest
 
 
 def test_non_callable_restore_declines_without_running(lane: SimpleNamespace) -> None:
@@ -1169,3 +1202,204 @@ def test_declined_runs_nothing(lane: SimpleNamespace, symlink: bool) -> None:
     assert not (folder / "exploration.json").exists()
     if not symlink:
         _assert_untouched(lane)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "symlinked-file",
+        "symlinked-parent",
+        "hardlinked",
+        "directory",
+        "size-mismatch",
+        "sha-mismatch",
+        "escaping",
+        "absolute",
+        "exploration",
+        "listed-result",
+        "hardlinked-result",
+        "non-list-artifacts",
+        "non-list-scenario-artifacts",
+        "non-mapping-entry",
+        "bool-size",
+        "uppercase-sha",
+        "conflicting-duplicate",
+    ],
+)
+def test_preflight_refuses_bad_required_artifact(lane: SimpleNamespace, case: str) -> None:
+    if case == "hardlinked-result":
+        os.link(lane.work_dir / RESULT_NAME, lane.work_dir / "result-alias.json")
+    elif case == "non-list-artifacts":
+        _write_result(lane.work_dir, artifacts="qa-1/trace.txt")
+    elif case == "non-list-scenario-artifacts":
+        _write_result(lane.work_dir, scenarios=[{"id": "qa-1", "artifacts": "qa-1/trace.txt"}])
+    elif case == "non-mapping-entry":
+        _write_result(lane.work_dir, artifacts=["qa-1/trace.txt"])
+    elif case == "conflicting-duplicate":
+        entry = _write_artifact(lane.work_dir, "qa-1/trace.txt", b"mandatory")
+        other = {**entry, "sha256": "0" * 64}
+        _write_result(lane.work_dir, artifacts=[entry], scenarios=[{"id": "qa-1", "artifacts": [other]}])
+    else:
+        entry = _write_artifact(lane.work_dir, "qa-1/trace.txt", b"mandatory")
+        artifact = lane.work_dir / "qa-1" / "trace.txt"
+        if case == "missing":
+            artifact.unlink()
+        elif case == "symlinked-file":
+            outside = lane.work_dir.parent / "target.txt"
+            artifact.rename(outside)
+            artifact.symlink_to(outside)
+        elif case == "symlinked-parent":
+            real_dir = lane.work_dir.parent / "real-qa-1"
+            artifact.parent.rename(real_dir)
+            artifact.parent.symlink_to(real_dir)
+        elif case == "hardlinked":
+            os.link(artifact, lane.work_dir / "trace-alias.txt")
+        elif case == "directory":
+            artifact.unlink()
+            artifact.mkdir()
+        elif case == "size-mismatch":
+            entry["size"] = int(entry["size"]) + 1
+        elif case == "bool-size":
+            entry["size"] = True
+        elif case == "sha-mismatch":
+            entry["sha256"] = "0" * 64
+        elif case == "uppercase-sha":
+            entry["sha256"] = str(entry["sha256"]).upper()
+        elif case == "escaping":
+            outside = lane.work_dir.parent / "outside.txt"
+            outside.write_bytes(b"mandatory")
+            entry["path"] = "../outside.txt"
+        elif case == "absolute":
+            entry["path"] = str(artifact)
+        elif case == "exploration":
+            entry["path"] = "exploration/note.txt"
+        elif case == "listed-result":
+            raw = (lane.work_dir / RESULT_NAME).read_bytes()
+            entry = {"path": RESULT_NAME, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+        _write_result(lane.work_dir, scenarios=[{"id": "qa-1", "artifacts": [entry]}])
+
+    declined = check_eligibility(lane.request, clock=lambda: NOW)
+    assert isinstance(declined, Declined)
+    if case == "hardlinked-result":
+        assert declined == Declined("no mandatory result")
+    result = investigate(
+        lane.request, {"list-last-item": lambda *_: pytest.fail("ran probe")}, clock=lambda: NOW
+    )
+    assert result == declined
+    _assert_untouched(lane)
+
+
+@pytest.mark.parametrize(
+    ("tamper", "expected"),
+    [
+        ("result-modified", ("result.json: modified",)),
+        ("artifact-modified", ("qa-1/trace.txt: modified",)),
+        ("artifact-deleted", ("qa-1/trace.txt: missing",)),
+        ("artifact-symlinked", ("qa-1/trace.txt: symlinked",)),
+        ("parent-symlinked", ("qa-1/trace.txt: symlinked",)),
+        ("result-symlinked", ("result.json: symlinked",)),
+        ("artifact-hardlinked", ("qa-1/trace.txt: hardlinked",)),
+        ("artifact-dir", ("qa-1/trace.txt: not a file",)),
+    ],
+)
+def test_post_run_tampering_detected(lane: SimpleNamespace, tamper: str, expected: tuple[str, ...]) -> None:
+    entry = _write_artifact(lane.work_dir, "qa-1/trace.txt", b"mandatory evidence")
+    _write_result(lane.work_dir, scenarios=[{"id": "qa-1", "artifacts": [entry]}])
+    artifact = lane.work_dir / "qa-1" / "trace.txt"
+    mandatory = lane.work_dir / RESULT_NAME
+    handover_calls = []
+
+    def run(probe: Probe, folder: Path, deadline: float) -> qa_exploration.Observation:
+        if tamper == "result-modified":
+            mandatory.write_bytes(mandatory.read_bytes() + b" ")
+        elif tamper == "artifact-modified":
+            artifact.write_bytes(b"tampered evidence!")
+        elif tamper == "artifact-deleted":
+            artifact.unlink()
+        elif tamper == "artifact-symlinked":
+            moved = lane.work_dir.parent / "moved-trace.txt"
+            artifact.rename(moved)
+            artifact.symlink_to(moved)
+        elif tamper == "parent-symlinked":
+            moved = lane.work_dir.parent / "moved-qa-1"
+            artifact.parent.rename(moved)
+            artifact.parent.symlink_to(moved)
+        elif tamper == "result-symlinked":
+            moved = lane.work_dir.parent / "moved-result.json"
+            mandatory.rename(moved)
+            mandatory.symlink_to(moved)
+        elif tamper == "artifact-hardlinked":
+            os.link(artifact, lane.work_dir / "hardlinked-trace.txt")
+        elif tamper == "artifact-dir":
+            artifact.unlink()
+            artifact.mkdir()
+        return qa_exploration.Observation(probe.id, (), "read", None, ())
+
+    def handover() -> str:
+        handover_calls.append("handover")
+        return "done"
+
+    outcome = investigate_and_handover(
+        lane.request, {"list-last-item": run}, handover, clock=lambda: NOW
+    )
+    assert handover_calls == ["handover"]
+    assert outcome.handover_result == "done"
+    assert outcome.investigation_error is None
+    assert isinstance(outcome.investigation, Investigated)
+    assert outcome.artifacts == ArtifactIntegrity(intact=False, mismatches=expected)
+    assert outcome.investigation.artifacts == outcome.artifacts
+
+
+def test_handover_guaranteed_on_decline_and_crash(lane: SimpleNamespace) -> None:
+    mandatory = lane.work_dir / RESULT_NAME
+    before = hashlib.sha256(mandatory.read_bytes()).hexdigest()
+
+    declined_calls = []
+    declined_outcome = investigate_and_handover(
+        replace(lane.request, exploration=None),
+        {"list-last-item": lambda *_: pytest.fail("ran on decline")},
+        lambda: (declined_calls.append("handover"), "declined-ok")[1],
+        clock=lambda: NOW,
+    )
+    assert declined_calls == ["handover"]
+    assert declined_outcome == HandoverOutcome(
+        investigation=Declined("not requested"), handover_result="declined-ok", investigation_error=None
+    )
+    assert declined_outcome.artifacts is None
+
+    crash_calls = []
+
+    def broken_clock() -> float:
+        raise RuntimeError("private details")
+
+    crash_outcome = investigate_and_handover(
+        lane.request,
+        {"list-last-item": lambda *_: pytest.fail("ran with broken clock")},
+        lambda: (crash_calls.append("handover"), "crash-ok")[1],
+        clock=broken_clock,
+    )
+    assert crash_calls == ["handover"]
+    assert crash_outcome == HandoverOutcome(
+        investigation=None, handover_result="crash-ok", investigation_error="RuntimeError"
+    )
+    assert crash_outcome.artifacts is None
+    assert "private details" not in (crash_outcome.investigation_error or "")
+    assert hashlib.sha256(mandatory.read_bytes()).hexdigest() == before
+
+    def interrupt_clock() -> float:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        investigate_and_handover(
+            lane.request,
+            {},
+            lambda: pytest.fail("handover ran after BaseException"),
+            clock=interrupt_clock,
+        )
+
+    def failing_handover() -> None:
+        raise ValueError("handover failed")
+
+    with pytest.raises(ValueError, match="handover failed"):
+        investigate_and_handover(lane.request, {}, failing_handover, clock=lambda: NOW)
