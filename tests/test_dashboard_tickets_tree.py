@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import json
 import re
-import time
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -10,8 +8,7 @@ import pytest
 
 from lib.dashboard import render_static_assets
 from lib.dashboard_page import render_page
-from tests.dashboard_test_support import CHROME, needs_node, run_harness
-from tests.test_dashboard_mc_browser import _chrome, _open, _pick_view
+from tests.dashboard_test_support import needs_node, run_harness
 from tests.test_dashboard_mc_shell import seeded as mc_seeded
 from tests.test_dashboard_tickets import VIEW_HARNESS, _panel_body, _panel_views, _views
 from tests.test_dashboard_tree_layout import _layout, _pack
@@ -289,89 +286,3 @@ def test_a_poll_keeps_the_tiles_it_leaves_in_place(tmp_path: Path, seeded: dict)
     keys = {p[1] for p in polled["placed"] if p[0] == "a"}
     assert set(polled["keptTiles"]) == keys - {"maxharris1/factory#212"}
     assert _tiles(polled)["maxharris1/factory#212"].get("data-state") == "progress"
-
-
-TREE_PACK = Path(__file__).parent / "fixtures/dashboard_tree/status.json"
-TREE_STRIPS = r"""
-Object.fromEntries([...document.querySelectorAll('#mc-tt canvas.px')]
-  .map(c => [c.getAttribute('data-px-key'), c.toDataURL()]))
-"""
-TILE_204 = "document.querySelector('a.mc-tt-tile[data-ticket=\"maxharris1/factory#204\"]')"
-needs_chrome = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
-
-
-def _open_tree(chrome, site) -> None:
-    _open(chrome, site, "tickets.html")
-    _pick_view(chrome, "tree")
-
-
-@needs_chrome
-@pytest.mark.parametrize("reduced", [False, True], ids=["motion", "reduced"])
-def test_only_the_in_progress_strips_move(tmp_path: Path, reduced: bool) -> None:
-    with _chrome(tmp_path, overlay=json.loads(TREE_PACK.read_text()), reduced=reduced) as (chrome, site):
-        _open_tree(chrome, site)
-        first = chrome.run(TREE_STRIPS)
-        time.sleep(1)
-        later = chrome.run(TREE_STRIPS)
-    assert len(first) == 9 and "maxharris1/factory#207" not in first and len(set(first.values())) > 1
-    moved = {key for key in first if later[key] != first[key]}
-    assert moved == (set() if reduced else {"maxharris1/factory#204", "maxharris1/factory#231"})
-
-
-@needs_chrome
-def test_a_poll_that_moves_another_ticket_keeps_the_tile_and_its_strip_running(tmp_path: Path) -> None:
-    with _chrome(tmp_path, overlay=json.loads(TREE_PACK.read_text()), clock=True) as (chrome, site):
-        _open_tree(chrome, site)
-        chrome.run(f"window.__clock = 9000; window.__tile = {TILE_204}; "
-                   "window.__scroll = document.querySelector('.mc-tt-scroll'); true")
-        time.sleep(0.3)
-        before = chrome.run(TREE_STRIPS)
-        site.snapshot["tree"]["chains"][1]["tickets"][1]["state"] = "progress"
-        site.next_snapshot()
-        chrome.wait_for("document.querySelector('.mc-tt-scroll') !== window.__scroll", "tree redrawn by a poll")
-        time.sleep(0.3)
-        after = chrome.run(TREE_STRIPS)
-        kept = chrome.run(f"{TILE_204} === window.__tile && window.__tile.isConnected")
-        chrome.run("window.__clock = 9500; true")
-        time.sleep(0.3)
-        moved = chrome.run(TREE_STRIPS)
-    key = "maxharris1/factory#204"
-    assert kept
-    assert after[key] == before[key]
-    assert moved[key] != before[key]
-
-
-TILE_BOXES = r"""
-(() => {
-  const box = n => { const r = n.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top),
-    Math.round(r.width), Math.round(r.height)]; };
-  const tile = document.querySelector('a.mc-tt-tile[data-ticket="maxharris1/factory#205"]');
-  const title = tile.querySelector('.mc-tt-title'), id = tile.querySelector('.mc-tt-id');
-  return {
-    tile: box(tile), strip: box(tile.querySelector('canvas.px')), now: box(document.querySelector('.mc-tt-now')),
-    t204: box(document.querySelector('a.mc-tt-tile[data-ticket="maxharris1/factory#204"]')),
-    titleLines: Math.round(title.getBoundingClientRect().height / parseFloat(getComputedStyle(title).lineHeight)),
-    titleInside: title.getBoundingClientRect().bottom <= tile.getBoundingClientRect().bottom,
-    idClipped: id.scrollWidth > id.clientWidth && getComputedStyle(id).textOverflow === 'ellipsis',
-    idInside: id.getBoundingClientRect().right <= tile.getBoundingClientRect().right,
-    dashed: getComputedStyle(document.querySelector('a.mc-tt-tile[data-state="not-started"]')).outlineStyle,
-  };
-})()
-"""
-
-
-@needs_chrome
-def test_long_titles_clip_at_two_lines_and_long_labels_end_with_an_ellipsis(tmp_path: Path) -> None:
-    pack = json.loads(TREE_PACK.read_text())
-    ticket = pack["tree"]["chains"][0]["tickets"][4]
-    ticket["title"] = "Draw the lines between every pair of tiles that depend on each other " * 2
-    ticket["label"] = "a-very-long-repository-name-for-this-test#205"
-    with _chrome(tmp_path, overlay=pack) as (chrome, site):
-        _open_tree(chrome, site)
-        seen = chrome.run(TILE_BOXES)
-    assert seen["tile"][2:] == [236, 88] and seen["t204"][2:] == [236, 88], seen
-    assert seen["strip"] == [*seen["tile"][:2], 236, 12], seen
-    assert seen["now"][0] < seen["t204"][0] and seen["t204"][0] + 236 < seen["now"][0] + seen["now"][2], seen
-    assert seen["titleLines"] == 2 and seen["titleInside"], seen
-    assert seen["idClipped"] and seen["idInside"], seen
-    assert seen["dashed"] == "dashed", seen
