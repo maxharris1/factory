@@ -4,6 +4,7 @@ import json
 import math
 import sqlite3
 import threading
+import urllib.parse
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -243,6 +244,8 @@ def lane(tmp_path: Path, server: str) -> SimpleNamespace:
         scenarios=(TICKETS,),
         work_dir=work_dir,
         lane_deadline=NOW + RESERVE,
+        target=target,
+        url=server,
     )
     return SimpleNamespace(
         env=env, handle=handle, baseline=baseline, target=target, probes=probes, request=request, work_dir=work_dir
@@ -258,12 +261,37 @@ def test_eligible_on_a_safe_lane(lane: SimpleNamespace) -> None:
     result = check_eligibility(lane.request, clock=lambda: NOW)
 
     assert isinstance(result, Eligible)
+    assert lane.request.url == lane.target.base_url
     assert result.offer.reset == QA.fixtures_load
     ids = [probe.id for probe in result.probes]
     assert "selection-rapid-switch" in ids
     assert len(ids) == len(set(ids))
     assert set(ids) == qa_exploration.offered_probes(EXPLORE, (TICKETS,), lane="lane-a")
     assert not any(probe.writes for probe in result.probes)
+
+    subpath = check_eligibility(
+        replace(lane.request, url=f"{lane.target.base_url}tickets/1?tab=detail"), clock=lambda: NOW
+    )
+    assert subpath == result
+    _assert_untouched(lane)
+
+
+def test_requested_probes_limit_eligible(lane: SimpleNamespace) -> None:
+    full = check_eligibility(lane.request, clock=lambda: NOW)
+    assert isinstance(full, Eligible)
+    offered_ids = [probe.id for probe in full.probes]
+    assert len(offered_ids) >= 2
+
+    single = check_eligibility(replace(lane.request, requested=("selection-rapid-switch",)), clock=lambda: NOW)
+    assert isinstance(single, Eligible)
+    assert [probe.id for probe in single.probes] == ["selection-rapid-switch"]
+    assert not any(probe.writes for probe in single.probes)
+
+    reordered = check_eligibility(
+        replace(lane.request, requested=(offered_ids[-1], offered_ids[0], offered_ids[-1])), clock=lambda: NOW
+    )
+    assert isinstance(reordered, Eligible)
+    assert [probe.id for probe in reordered.probes] == [offered_ids[0], offered_ids[-1]]
     _assert_untouched(lane)
 
 
@@ -285,6 +313,57 @@ def _raw_result(raw: bytes) -> Callable[[SimpleNamespace], InvestigationRequest]
 
 def _request(**changes: object) -> Callable[[SimpleNamespace], InvestigationRequest]:
     return lambda lane: replace(lane.request, **changes)
+
+
+def _target(**changes: object) -> Callable[[SimpleNamespace], InvestigationRequest]:
+    return lambda lane: replace(lane.request, target=replace(lane.target, **changes))
+
+
+def _other_run_handle(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, target=replace(lane.target, handle=replace(lane.handle, run_id="run-2")))
+
+
+def _other_lane_handle(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, target=replace(lane.target, handle=replace(lane.handle, lane="lane-b")))
+
+
+def _other_root_handle(lane: SimpleNamespace) -> InvestigationRequest:
+    other_root = lane.handle.root.parent / "lane-other"
+    other_db = other_root / "run" / "orch.db"
+    other_db.parent.mkdir(parents=True)
+    sqlite3.connect(other_db).close()
+    other = qa_fixture_db.claim(other_root, "run/orch.db", lane="lane-a", run_id="run-1", env=lane.env)
+    return replace(lane.request, target=replace(lane.target, handle=other))
+
+
+def _check_refused(lane: SimpleNamespace) -> InvestigationRequest:
+    lane.handle = qa_fixture_db.claim(lane.handle.root, "run/orch.db", lane="lane-a", run_id="run-2", env=lane.env)
+    return lane.request
+
+
+def _port_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    port = 1 if parts.port == 65535 else (parts.port or 80) + 1
+    return replace(lane.request, url=f"http://{parts.hostname}:{port}/")
+
+
+def _host_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    return replace(lane.request, url=f"http://localhost:{parts.port}/")
+
+
+def _https_target(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    return replace(lane.request, url=f"https://{parts.hostname}:{parts.port}/")
+
+
+def _userinfo_target(lane: SimpleNamespace) -> InvestigationRequest:
+    parts = urllib.parse.urlsplit(lane.target.base_url)
+    return replace(lane.request, url=f"http://user@{parts.hostname}:{parts.port}/")
+
+
+def _control_char_target(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, url=f"{lane.target.base_url}\n")
 
 
 def _missing_result(lane: SimpleNamespace) -> InvestigationRequest:
@@ -357,6 +436,33 @@ def _reset_left_changes(lane: SimpleNamespace) -> InvestigationRequest:
             _request(qa=replace(QA, fixtures_load=None)), "fixture reset is not measured", id="reset-unmeasured"
         ),
         pytest.param(_request(scenarios=(HEALTH,)), "no runnable probe", id="no-runnable-probe"),
+        pytest.param(_target(handle=None), "no fixture handle", id="no-handle"),
+        pytest.param(_other_run_handle, "fixture handle belongs to another lane or run", id="other-run-handle"),
+        pytest.param(_other_lane_handle, "fixture handle belongs to another lane or run", id="other-lane-handle"),
+        pytest.param(_other_root_handle, "fixture handle belongs to another lane or run", id="other-root-handle"),
+        pytest.param(_target(baseline=None), "no claim-time baseline", id="no-baseline"),
+        pytest.param(_check_refused, "fixture isolation refused (FixtureRefused)", id="check-refused"),
+        pytest.param(_target(base_url=None), "no measured lane origin", id="no-measured-origin"),
+        pytest.param(_port_mismatch, "target is not the measured lane origin", id="port-mismatch"),
+        pytest.param(_host_mismatch, "target is not the measured lane origin", id="host-mismatch"),
+        pytest.param(_request(url="http://example.com/"), "target is not loopback http", id="non-loopback"),
+        pytest.param(_https_target, "target is not loopback http", id="https-target"),
+        pytest.param(_userinfo_target, "target is not loopback http", id="userinfo-target"),
+        pytest.param(_control_char_target, "target is not loopback http", id="control-char-target"),
+        pytest.param(
+            _request(requested=("save-double-submit",)), "write probe refused: save-double-submit", id="write-probe"
+        ),
+        pytest.param(
+            _request(requested=("list-change-while-scrolled",)),
+            "write probe refused: list-change-while-scrolled",
+            id="list-write-probe",
+        ),
+        pytest.param(
+            _request(requested=("invented-probe",)), "probe outside the charter: invented-probe", id="unknown-probe"
+        ),
+        pytest.param(
+            _request(requested=("list-empty",)), "probe outside the charter: list-empty", id="unoffered-read-probe"
+        ),
     ],
 )
 def test_declines(
@@ -391,6 +497,17 @@ def test_reserve_boundary(lane: SimpleNamespace, deadline: float, eligible: bool
 
 
 def test_request_rejects_invalid_fields(lane: SimpleNamespace) -> None:
-    for changes in ({"lane_no": 0}, {"lane_no": True}, {"work_dir": "work"}, {"lane_deadline": True}):
+    for changes in (
+        {"lane_no": 0},
+        {"lane_no": True},
+        {"work_dir": "work"},
+        {"lane_deadline": True},
+        {"target": "not-a-target"},
+        {"url": 123},
+        {"url": None},
+        {"requested": ["selection-rapid-switch"]},
+        {"requested": "selection-rapid-switch"},
+        {"requested": (123,)},
+    ):
         with pytest.raises(ValueError):
             replace(lane.request, **changes)

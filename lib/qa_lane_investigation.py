@@ -1,7 +1,7 @@
-"""Whether a clean lane may investigate past its mandatory result (#5792).
+"""Whether a clean lane may investigate past its mandatory result (#5792, #5789).
 
-Pure eligibility: it reads only the lane's `result.json`, writes nothing, runs no probe and never
-extends the lane deadline.
+Pure eligibility: it reads only `result.json` and the fixture lane marker, writes nothing, runs no
+probe and never extends the lane deadline.
 """
 
 from __future__ import annotations
@@ -10,19 +10,22 @@ import json
 import os
 import stat
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from lib import qa_exploration
+from lib import qa_charter, qa_exploration, qa_fixture_db
 from lib.brief.qa import Scenario as LaneScenario
 from lib.factory_md import QaConfig
 from lib.qa_charter import Probe
-from lib.qa_lane_measure import LaneBinding, LaneMeasurement, gate_exploration
+from lib.qa_lane_measure import LaneBinding, LaneMeasurement, LaneTarget, gate_exploration
 from lib.qa_storage import RESULT_CAP, RESULT_NAME
 
 _RESULT_STATUSES = frozenset({"PASS", "ISSUES", "BLOCKED"})
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_WRITE_PROBES = frozenset(probe.id for probe in qa_charter.CATALOG if probe.writes)
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,9 @@ class InvestigationRequest:
     scenarios: tuple[LaneScenario, ...]
     work_dir: Path
     lane_deadline: float
+    target: LaneTarget
+    url: str
+    requested: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.lane_no) is not int or self.lane_no < 1:
@@ -44,6 +50,12 @@ class InvestigationRequest:
             raise ValueError("work_dir must be a Path")
         if isinstance(self.lane_deadline, bool) or not isinstance(self.lane_deadline, (int, float)):
             raise ValueError("lane_deadline must be a time.monotonic() reading")
+        if not isinstance(self.target, LaneTarget):
+            raise ValueError("target must be a LaneTarget")
+        if type(self.url) is not str:
+            raise ValueError("url must be a string")
+        if not isinstance(self.requested, tuple) or not all(type(item) is str for item in self.requested):
+            raise ValueError("requested must be a tuple of strings")
 
 
 @dataclass(frozen=True)
@@ -110,6 +122,65 @@ def _remaining(deadline: float, clock: Callable[[], float]) -> float | None:
     return deadline - now
 
 
+def _check_isolated_reset(binding: LaneBinding, target: LaneTarget) -> Declined | None:
+    handle = target.handle
+    if handle is None:
+        return Declined("no fixture handle")
+    if target.baseline is None:
+        return Declined("no claim-time baseline")
+    if (handle.lane, handle.run_id) != (binding.lane, binding.run_id) or (
+        os.path.realpath(handle.root) != os.path.realpath(binding.owner.root)
+    ):
+        return Declined("fixture handle belongs to another lane or run")
+    try:
+        qa_fixture_db.check(handle, env=target.env)
+    except Exception as exc:
+        return Declined(f"fixture isolation refused ({type(exc).__name__})")
+    return None
+
+
+def _loopback_origin(url: str) -> tuple[str, str, int] | None:
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname
+    if parts.scheme != "http" or "@" in parts.netloc or host is None or host not in _LOOPBACK_HOSTS or port == 0:
+        return None
+    return parts.scheme, host, port or 80
+
+
+def _check_target_origin(url: str, target: LaneTarget) -> Declined | None:
+    measured = None if target.base_url is None else _loopback_origin(target.base_url)
+    if measured is None:
+        return Declined("no measured lane origin")
+    requested = _loopback_origin(url)
+    if requested is None:
+        return Declined("target is not loopback http")
+    if requested != measured:
+        return Declined("target is not the measured lane origin")
+    return None
+
+
+def _select_probes(offer: qa_exploration.Offer, requested: tuple[str, ...]) -> tuple[Probe, ...] | Declined:
+    offered = tuple(dict.fromkeys(probe for item in offer.charters for probe in item.probes if not probe.writes))
+    offered_ids = {probe.id for probe in offered}
+    for probe_id in requested:
+        if probe_id in _WRITE_PROBES:
+            return Declined(f"write probe refused: {probe_id}")
+        if probe_id not in offered_ids:
+            return Declined(f"probe outside the charter: {probe_id}")
+    if not offered:
+        return Declined("no runnable probe")
+    if not requested:
+        return offered
+    wanted = set(requested)
+    return tuple(probe for probe in offered if probe.id in wanted)
+
+
 def check_eligibility(
     request: InvestigationRequest, *, clock: Callable[[], float] = time.monotonic
 ) -> Eligible | Declined:
@@ -133,5 +204,15 @@ def check_eligibility(
     if remaining is None or not qa_exploration.has_handover_reserve(remaining, gated.minutes):
         return Declined("too little lane time for the budget and Hand-over")
 
-    probes = tuple(dict.fromkeys(probe for item in gated.charters for probe in item.probes))
+    refused = _check_isolated_reset(request.binding, request.target)
+    if refused is not None:
+        return refused
+
+    refused = _check_target_origin(request.url, request.target)
+    if refused is not None:
+        return refused
+
+    probes = _select_probes(gated, request.requested)
+    if isinstance(probes, Declined):
+        return probes
     return Eligible(offer=gated, probes=probes)
