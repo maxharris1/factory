@@ -7,7 +7,9 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -26,7 +28,9 @@ FALLBACK_EPOCH = datetime(1970, 1, 1, 0, 17, tzinfo=timezone.utc) + GRACE
 BURST_COOLDOWN = timedelta(minutes=45)
 STALE_PR = timedelta(hours=2)
 PENDING_STATUSES = frozenset({"queued", "waiting", "pending"})
-AUDIT_RUNS_PATH = "actions/workflows/v2-rollout.yml/runs?per_page=100"
+PAGE_SIZE = 100
+MAX_HISTORY_PAGES = 5
+AUDIT_RUNS_PATH = f"actions/workflows/v2-rollout.yml/runs?per_page={PAGE_SIZE}"
 DECIDE_STEP = "Decide whether to run fallback scan"
 REPORT_STEP = "Report queue and main integration exceptions"
 FLAG_STEP = "Flag report exceptions"
@@ -41,6 +45,8 @@ Row = dict[str, Any]
 class Delivery:
     gap: str | None
     scan: bool
+    blockers: tuple[Row, ...] = ()
+    uncertainty: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,14 +94,14 @@ def _time(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
-def _audit_history() -> tuple[list[Row], bool]:
-    history: list[Row] = []
+def _audit_history(history: list[Row] | None = None) -> tuple[list[Row], bool]:
+    history = [] if history is None else history
     complete = False
-    for page in range(1, 6):
+    for page in range(len(history) // PAGE_SIZE + 1, MAX_HISTORY_PAGES + 1):
         path = AUDIT_RUNS_PATH if page == 1 else f"{AUDIT_RUNS_PATH}&page={page}"
         batch = _read(path)["workflow_runs"]
         history.extend(batch)
-        if len(batch) < 100:
+        if len(batch) < PAGE_SIZE:
             complete = True
             break
         if sum(r["event"] == "schedule" for r in history) >= 2:
@@ -202,13 +208,27 @@ def _exceptions_flagged(job: Row) -> bool:
     return bool(flag is not None and flag.get("conclusion") == "failure")
 
 
-def latest_receipt(
-    history: list[Row],
-    self_created: datetime,
-    self_id: int | str | None,
-    *,
-    complete: bool,
-) -> Lookup:
+def _probe(row: Row) -> tuple[str, Receipt | None]:
+    if not _run_bound(row):
+        return "unbound", None
+    run_id, attempt = row["id"], row["run_attempt"]
+    try:
+        payload = _read(f"actions/runs/{run_id}/attempts/{attempt}/jobs")
+        if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
+            return "unreadable", None
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError, KeyError):
+        return "unreadable", None
+    result = outcome(row, payload)
+    if result != "completed":
+        return result, None
+    job = _bound_job(row, payload)
+    assert job is not None
+    return result, Receipt(run_id, attempt, row["event"], _time(row["created_at"]), _exceptions_flagged(job))
+
+
+def _prior_pushes(
+    history: list[Row], self_created: datetime, self_id: int | str | None
+) -> list[tuple[datetime, Row]]:
     by_id: dict[int, tuple[datetime, Row]] = {}
     for row in history:
         if row.get("event") != "push":
@@ -233,12 +253,22 @@ def latest_receipt(
             if new_attempt > old_attempt:
                 by_id[row_id] = (created, row)
 
-    candidates = sorted(by_id.values(), key=lambda pair: (pair[0], pair[1]["id"]), reverse=True)
+    return sorted(by_id.values(), key=lambda pair: (pair[0], pair[1]["id"]))
+
+
+def latest_receipt(
+    history: list[Row],
+    self_created: datetime,
+    self_id: int | str | None,
+    *,
+    complete: bool,
+) -> Lookup:
+    candidates = _prior_pushes(history, self_created, self_id)
     reads = 0
     uncertainty: str | None = None
     exhausted = False
 
-    for created, row in candidates:
+    for _, row in reversed(candidates):
         run_id = row["id"]
         if not _run_bound(row):
             if uncertainty is None:
@@ -247,31 +277,12 @@ def latest_receipt(
         if reads >= MAX_RECEIPT_PROBES:
             exhausted = True
             break
-        attempt = row["run_attempt"]
         reads += 1
-        try:
-            payload = _read(f"actions/runs/{run_id}/attempts/{attempt}/jobs")
-            if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
-                raise KeyError("jobs")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError, KeyError):
-            if uncertainty is None:
-                uncertainty = f"newer push {run_id} unreadable; latest receipt may be newer"
-            continue
-
-        result = outcome(row, payload)
-        if result == "completed":
-            job = _bound_job(row, payload)
-            receipt = Receipt(
-                run_id=run_id,
-                attempt=attempt,
-                event=row["event"],
-                created=created,
-                exceptions=_exceptions_flagged(job) if job is not None else False,
-            )
+        result, receipt = _probe(row)
+        if receipt is not None:
             return Lookup(receipt=receipt, uncertainty=uncertainty, reads=reads)
-        if result == "unbound":
-            if uncertainty is None:
-                uncertainty = f"newer push {run_id} unbound; latest receipt may be newer"
+        if result in {"unbound", "unreadable"} and uncertainty is None:
+            uncertainty = f"newer push {run_id} {result}; latest receipt may be newer"
 
     if uncertainty is None:
         if exhausted:
@@ -326,12 +337,55 @@ def _schedule_times(history: list[Row]) -> list[datetime]:
     )
 
 
+def _could_be_first(created: datetime, previous: datetime, unseen: datetime) -> bool:
+    slot_start = FALLBACK_EPOCH + _slot(created) * INTERVAL
+    latest_anchor = min(unseen, slot_start - datetime.resolution, created - BURST_COOLDOWN)
+    return not _fallback_due(previous, latest_anchor)
+
+
+def _fallback(
+    gap: str,
+    pushes: list[tuple[datetime, Row]],
+    current: datetime,
+    unseen: datetime | None,
+    evidence: Mapping[int, str],
+) -> Delivery:
+    last_scans: deque[tuple[datetime, Row]] = deque()
+    previous: datetime | None = None
+    for created, row in [*pushes, (current, None)]:
+        status = evidence.get(row["id"]) if row else None
+        if status in {"cancelled", "setup_failed", "report_failed"}:
+            continue
+        due = previous is None or (unseen is not None and _could_be_first(created, previous, unseen))
+        if unseen is not None and _fallback_due(created, unseen):
+            unseen = None
+        while last_scans and _fallback_due(created, last_scans[0][0]):
+            last_scans.popleft()
+            due = True
+        if row is None:
+            break
+        if status == "completed":
+            last_scans.clear()
+            unseen = None
+            due = True
+        if status == "skipped" and not last_scans and unseen is None:
+            remaining = [(t, r) for t, r in pushes if evidence.get(r["id"]) != "skipped"]
+            fallback = _fallback(gap, remaining, current, None, evidence)
+            return replace(fallback, uncertainty="skipped push contradicts replay")
+        if due and status != "skipped":
+            last_scans.append((created, row))
+        previous = created
+    return Delivery(gap, due, tuple(row for _, row in reversed(last_scans)))
+
+
 def delivery(
     history: list[Row],
     now: datetime,
     self_id: int | str | None = None,
     *,
     event: str | None = None,
+    complete: bool = True,
+    evidence: Mapping[int, str] | None = None,
 ) -> Delivery:
     self_row = _self_row(history, self_id)
     self_event = event if event is not None else (self_row.get("event", "push") if self_row else "push")
@@ -366,27 +420,17 @@ def delivery(
 
     floor = receipts[0] + window if receipts else None
 
-    prior_pushes = sorted(
-        t
-        for r in history
-        if r.get("event") == "push"
-        and not _same_id(r.get("id"), self_id)
-        and r.get("conclusion") != "cancelled"
-        and r.get("status") not in PENDING_STATUSES
-        and r.get("created_at")
-        and _is_earlier(r, (t := _time(r["created_at"])), self_created, self_id)
-        and (floor is None or t > floor)
-    )
-    if floor is None and prior_pushes:
-        oldest_slot = _slot(prior_pushes[0])
-        if _slot(self_created) - oldest_slot >= 2:
-            prior_pushes = [t for t in prior_pushes if _slot(t) > oldest_slot]
-
-    last_scan: datetime | None = None
-    for created in prior_pushes:
-        if _fallback_due(created, last_scan):
-            last_scan = created
-    return Delivery(gap=gap, scan=_fallback_due(self_created, last_scan))
+    pushes = [
+        (created, row)
+        for created, row in _prior_pushes(history, self_created, self_id)
+        if row.get("conclusion") != "cancelled"
+        and row.get("status") not in PENDING_STATUSES
+        and (floor is None or created > floor)
+    ]
+    unseen = None
+    if pushes and not complete and floor is None:
+        unseen = min(pushes[0][0], _time(history[-1]["created_at"]))
+    return _fallback(gap, pushes, self_created, unseen, evidence or {})
 
 
 def members(rows: dict[int, Row]) -> tuple[set[int], dict[int, int]]:
@@ -488,6 +532,35 @@ def _write_output(key: str, value: str) -> None:
         handle.write(f"{key}={value}\n")
 
 
+def _push_scan(now: datetime, run_id: str | None) -> bool:
+    history, complete = _audit_history()
+    evidence: dict[int, str] = {}
+    while True:
+        result = delivery(history, now, run_id, event="push", complete=complete, evidence=evidence)
+        blocker = next((row for row in result.blockers if row["id"] not in evidence), None)
+        more_pages = not complete and len(history) < PAGE_SIZE * MAX_HISTORY_PAGES
+        probes_done = blocker is None or len(evidence) == MAX_RECEIPT_PROBES
+        unresolved = result.scan and bool(result.blockers) and probes_done
+        if more_pages and (result.uncertainty or unresolved):
+            history, complete = _audit_history(history)
+            continue
+        if result.uncertainty:
+            print(f"uncertainty={result.uncertainty}", file=sys.stderr)
+        if probes_done:
+            if blocker is not None:
+                print(f"uncertainty=unverified push {blocker['id']}", file=sys.stderr)
+            return result.scan
+        status, receipt = _probe(blocker)
+        evidence[blocker["id"]] = status
+        if receipt is not None:
+            ts = receipt.created.isoformat().replace("+00:00", "Z")
+            exc = "true" if receipt.exceptions else "false"
+            print(f"receipt={receipt.run_id}/{receipt.attempt} created={ts} exceptions={exc}", file=sys.stderr)
+            return False
+        if status in {"unreadable", "unbound", "pending"}:
+            print(f"uncertainty=push {blocker['id']} {status}", file=sys.stderr)
+
+
 def decide(now: datetime | None = None) -> int:
     event = os.environ.get("GITHUB_EVENT_NAME") or "push"
     if event != "push":
@@ -496,23 +569,7 @@ def decide(now: datetime | None = None) -> int:
         return 0
     now = now or datetime.now(timezone.utc)
     run_id = os.environ.get("GITHUB_RUN_ID") or None
-    history, complete = _audit_history()
-    result = delivery(history, now, run_id, event=event)
-    self_row = _self_row(history, run_id)
-    self_created = _time(self_row["created_at"]) if self_row and self_row.get("created_at") else now
-    schedules = _schedule_times(history)
-    if result.gap is not None and not (schedules and self_created - schedules[0] <= INTERVAL + GRACE):
-        lookup = latest_receipt(history, self_created, run_id, complete=complete)
-        if lookup.receipt is not None:
-            ts = lookup.receipt.created.isoformat().replace("+00:00", "Z")
-            exc = "true" if lookup.receipt.exceptions else "false"
-            print(
-                f"receipt={lookup.receipt.run_id}/{lookup.receipt.attempt} created={ts} exceptions={exc}",
-                file=sys.stderr,
-            )
-        if lookup.uncertainty is not None:
-            print(f"uncertainty={lookup.uncertainty}", file=sys.stderr)
-    value = "true" if result.scan else "false"
+    value = "true" if _push_scan(now, run_id) else "false"
     _write_output("scan", value)
     print(f"scan={value}")
     return 0
