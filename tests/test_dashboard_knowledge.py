@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from lib.dashboard import PAGES, collect_snapshot, snapshot_text, tickets_json
+from lib.dispatch.decisions import Decision
 from lib.cli import main as orch_main
 from lib.knowledge_claims import (
     ClaimAuthority,
@@ -16,12 +18,13 @@ from lib.knowledge_claims import (
     ClaimSource,
     ClaimState,
     KnowledgeClaim,
+    claim_from_ticket_decision,
     claim_id,
 )
 from lib.knowledge_store import KnowledgeStore
 from lib.knowledge_store import upgrade as knowledge_upgrade
 from lib.orch_yml import OrchConfig, Project
-from lib.project_identity import ProjectIdentityRegistry, default_project_id
+from lib.project_identity import ProjectIdentityRegistry, RepoBinding, default_project_id
 from lib.role_context import KnowledgeContext, KnowledgeFact, knowledge_record
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db, seeded
 
@@ -337,6 +340,7 @@ def test_rendered_screens_unchanged(tmp_path: Path) -> None:
         assert snapshot_text(snap_rich, name) == snapshot_text(snap_plain, name), name
 
 
+UNREADABLE_LINK = "[unreadable link]"
 CLAIM_T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 PROJECT_ID = default_project_id(REPO)
 CALLER = "<caller>"
@@ -429,22 +433,15 @@ def test_snapshot_explains_supplied_claim(tmp_path: Path, capsys) -> None:
     }
     assert fact["correct"] == {
         "via": "orch knowledge",
-        "inspect": _inspect_cmd("--project", PROJECT_ID, "--claim-key", "policy.redaction.tickets"),
+        "inspect": _inspect_cmd("--repo", REPO, "--claim-key", "policy.redaction.tickets"),
         "then": ["challenge", "supersede"],
     }
 
-    orch_yml = tmp_path / "orch.yml"
-    orch_yml.write_text(
-        f"poll_seconds: 30\nprojects:\n  - repo: {REPO}\ntrusted_logins:\n  maxharris1: [claude-bot]\n",
-        encoding="utf-8",
-    )
-    argv = [part.replace(CALLER, "maxharris1") for part in fact["correct"]["inspect"][1:]]
-    assert orch_main([*argv, "--orch", str(orch_yml), "--db", str(db), "--json"]) == 0
-    (inspected,) = json.loads(capsys.readouterr().out)["claims"]
+    (inspected,) = _inspect(fact, tmp_path, db, capsys)
     assert (inspected["claim_id"], inspected["status"]) == (cid, "current")
 
 
-def test_correction_path_matches_claim_scope(tmp_path: Path) -> None:
+def test_correction_path_matches_claim_scope(tmp_path: Path, capsys) -> None:
     db, log = _base_db(tmp_path)
     claims = {
         "c-global": _claim("c-global", ClaimScope(kind="global"), claim_key="global.rule"),
@@ -461,11 +458,13 @@ def test_correction_path_matches_claim_scope(tmp_path: Path) -> None:
     key = "policy.redaction.tickets"
     assert [fact["correct"]["inspect"] for fact in facts] == [
         _inspect_cmd("--repo", REPO, "--include-global", "--claim-key", "global.rule"),
-        _inspect_cmd("--project", PROJECT_ID, "--ticket", "12", "--claim-key", key),
-        _inspect_cmd("--project", PROJECT_ID, "--subsystem", "dashboard", "--claim-key", key),
-        _inspect_cmd("--project", PROJECT_ID, "--initiative", "p07", "--claim-key", key),
-        _inspect_cmd("--project", PROJECT_ID),
+        _inspect_cmd("--repo", REPO, "--ticket", "12", "--claim-key", key),
+        _inspect_cmd("--repo", REPO, "--subsystem", "dashboard", "--claim-key", key),
+        _inspect_cmd("--repo", REPO, "--initiative", "p07", "--claim-key", key),
+        _inspect_cmd("--repo", REPO),
     ]
+    for cid, fact in zip(claims, facts):
+        assert cid in [item["claim_id"] for item in _inspect(fact, tmp_path, db, capsys)]
     assert facts[-1]["provenance"]["claim_key"] == "fact.[redacted]"
     assert [fact["provenance"]["scope"] for fact in facts] == ["global", "ticket", "subsystem", "initiative", "project"]
 
@@ -567,3 +566,100 @@ def test_corrupt_claim_row_is_unknown(tmp_path: Path) -> None:
 
     (fact,) = _claim_facts(db, log, "c-corrupt")["facts"]
     assert (fact["status"], fact["provenance"], fact["correct"]) == ("unknown", None, None)
+
+
+def _decision_claims(registry: ProjectIdentityRegistry) -> tuple[KnowledgeClaim, KnowledgeClaim]:
+    def decide(answer_id: str, choice: str, at: float) -> Decision:
+        return Decision(
+            question="Keep the legacy flag?", options=("Yes", "No"), choice=choice, answerer="maxharris1",
+            answered_at=at, url=f"https://github.com/{REPO}/pull/12#issuecomment-{answer_id}",
+            answer_id=answer_id, position=0,
+        )
+
+    kept = claim_from_ticket_decision(
+        decide("201", "Keep flag", CLAIM_T0.timestamp()), registry=registry, repo=REPO, ticket_id="12",
+        claim_key="decision.legacy-flag",
+    )
+    dropped = claim_from_ticket_decision(
+        decide("202", "Drop flag", CLAIM_T0.timestamp() + 60), registry=registry, repo=REPO, ticket_id="12",
+        claim_key="decision.legacy-flag",
+    )
+    return kept, replace(dropped, supersedes=(kept.claim_id,))
+
+
+def _inspect(fact: dict, tmp_path: Path, db: Path, capsys) -> list[dict]:
+    orch_yml = tmp_path / "orch.yml"
+    orch_yml.write_text(
+        f"poll_seconds: 30\nprojects:\n  - repo: {REPO}\ntrusted_logins:\n  maxharris1: [claude-bot]\n",
+        encoding="utf-8",
+    )
+    argv = [part.replace(CALLER, "maxharris1") for part in fact["correct"]["inspect"][1:]]
+    assert orch_main([*argv, "--orch", str(orch_yml), "--db", str(db), "--json"]) == 0
+    return json.loads(capsys.readouterr().out)["claims"]
+
+
+def test_repo_bound_claim_correction_finds_the_claim(tmp_path: Path, capsys) -> None:
+    db, log = _base_db(tmp_path)
+    registry = ProjectIdentityRegistry.from_bindings([RepoBinding(project_id=PROJECT_ID, repo=REPO)])
+    kept, _dropped = _decision_claims(registry)
+    _record_claims(db, kept)
+
+    (fact,) = _claim_facts(db, log, kept.claim_id)["facts"]
+    assert fact["status"] == "current"
+    assert fact["correct"]["inspect"] == _inspect_cmd(
+        "--repo", REPO, "--ticket", "12", "--claim-key", "decision.legacy-flag"
+    )
+    (inspected,) = _inspect(fact, tmp_path, db, capsys)
+    assert (inspected["claim_id"], inspected["status"]) == (kept.claim_id, "current")
+    assert inspected["fingerprint"]
+
+
+def test_claim_superseded_by_incoming_link_is_historical(tmp_path: Path, capsys) -> None:
+    db, log = _base_db(tmp_path)
+    registry = ProjectIdentityRegistry.from_bindings([RepoBinding(project_id=PROJECT_ID, repo=REPO)])
+    kept, dropped = _decision_claims(registry)
+    _record_claims(db, kept, dropped)
+
+    old, new = _claim_facts(db, log, kept.claim_id, dropped.claim_id)["facts"]
+    assert old["status"] == "historical"
+    assert old["superseded_by"] == {
+        "kind": "claim", "id_hash": hashlib.sha256(dropped.claim_id.encode()).hexdigest()[:16]
+    }
+    assert old["correct"] is None
+    assert (new["status"], new["superseded_by"]) == ("current", None)
+    (inspected,) = _inspect(new, tmp_path, db, capsys)
+    assert inspected["claim_id"] == dropped.claim_id
+
+
+def test_disagreeing_equal_authority_claims_are_conflicting(tmp_path: Path) -> None:
+    db, log = _base_db(tmp_path)
+    scope = ClaimScope(kind="project", project_id=PROJECT_ID)
+    _record_claims(db, _claim("c-yes", scope, statement="Ship it."), _claim("c-no", scope, statement="Hold it."))
+
+    facts = _claim_facts(db, log, "c-yes", "c-no")["facts"]
+    assert [(fact["status"], fact["correct"]) for fact in facts] == [("conflicting", None), ("conflicting", None)]
+
+
+def test_malformed_locator_does_not_abort_snapshot(tmp_path: Path) -> None:
+    db, log = _base_db(tmp_path)
+    bad = "https://[host]/docs"
+    claim = _claim(
+        "c-bad-ref",
+        ClaimScope(kind="project", project_id=PROJECT_ID),
+        source=ClaimSource(
+            kind="human_decision", actor="maxharris1", ref=bad, recorded_at=CLAIM_T0,
+            url=f"https://github.com/{REPO}/pull/12",
+        ),
+        evidence=(ClaimEvidence(kind="pr_comment", locator=bad, summary="bad"),),
+    )
+    _record_claims(db, claim)
+    packet = _packet((_fact("c-bad-ref", "Supplied", links=(bad, f"https://github.com/{REPO}/pull/12")),))
+    with sqlite3.connect(db) as connection:
+        add_job(connection, "j-claims", ticket_id="12", created_at=NOW - 100, detail=_role_detail(packet))
+
+    (fact,) = _tickets(db, log)[f"{REPO}#12"]["knowledge"]["jobs"][0]["facts"]
+    assert "[host]" not in json.dumps(fact)
+    assert fact["links"] == [UNREADABLE_LINK, {"repo": REPO, "path": "pull/12"}]
+    assert fact["provenance"]["source"]["ref"] == UNREADABLE_LINK
+    assert fact["provenance"]["evidence"] == [{"kind": "pr_comment", "locator": UNREADABLE_LINK}]
+    assert fact["status"] == "current"

@@ -297,19 +297,22 @@ render via `redact`, and cross-project refs in snippets become
 
 Each fact explains itself (#5678). `kind` is `guidance` (a repo anchor) or
 `claim`. A guidance fact is `current`, its `provenance` is the anchor and its
-`correct` is `{via: "pull-request", repo, path, line}`. A claim fact is looked
-up in `knowledge_claims` read-only: `status` is `revoked`, `historical`
-(superseded; `superseded_by` is the superseder's `{kind, id_hash}`),
-`expired` (stored or `expires_at` at or before the snapshot), `conflicting`,
-`current`, or `unknown` (no row or unreadable row, with null `provenance`).
+`correct` is `{via: "pull-request", repo, path, line}`. A claim fact is
+resolved read-only by the resolver `orch knowledge inspect` runs, in the
+claim's own scope and repository binding at the snapshot time: `status` is
+`current`, `historical` (superseded, also by a successor's incoming link;
+`superseded_by` is the successor's `{kind, id_hash}`), `expired`,
+`conflicting`, `overridden`, `revoked`, or `unknown` (no row, unreadable row
+or unresolvable scope; null `provenance` when the row is unreadable).
 Personal, owner-bound and other-project claims are dropped and counted in
 `foreign`. `provenance` is `{kind, claim_key, scope, authority, source: {kind,
 ref, recorded_at}, revision: {version, git_sha, ref}, evidence: [{kind,
-locator}], more_evidence}` with up to 4 same-project evidence items. Only a
-`current` claim carries `correct`: `{via: "orch knowledge", inspect: argv,
-then: ["challenge", "supersede"]}`, where `inspect` is the `orch knowledge
-inspect` call that shows the claim to an authorized `--caller`, and its
-fingerprint for the edit. Old-snapshot contract: a tickets.json record with no
+locator}], more_evidence}` with up to 4 same-project evidence items; a locator
+no URL parser reads publishes as `[unreadable link]`. Only a `current` claim
+carries `correct`: `{via: "orch knowledge", inspect: argv, then: ["challenge",
+"supersede"]}`, where `inspect` is the `orch knowledge inspect --repo` call
+that shows the claim to an authorized `--caller`, and its fingerprint for the
+edit. Old-snapshot contract: a tickets.json record with no
 `knowledge` key means unavailable.
 
 A key is the stored repo and ticket id, redacted but not cut short, so it

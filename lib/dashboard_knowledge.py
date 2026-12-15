@@ -8,12 +8,22 @@ import time
 import urllib.parse
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, NamedTuple, get_args
 
 from lib import epoch
-from lib.knowledge_claims import ClaimAuthority, EvidenceKind, SourceKind
-from lib.project_identity import ProjectIdentityError, ProjectIdentityRegistry, default_project_id
+from lib.knowledge_claims import (
+    ClaimAuthority,
+    ClaimResolutionQuery,
+    EvidenceKind,
+    KnowledgeClaimError,
+    SourceKind,
+    WithheldReason,
+    _authorize_query,
+    resolve_claims,
+)
+from lib.knowledge_store import _build_read_query, _tuple_to_claim
+from lib.project_identity import ProjectIdentityError, ProjectIdentityRegistry, RepoBinding, default_project_id
 from lib.redact import redact
 from lib.role_context import KnowledgeContext, KnowledgeFact, read_knowledge
 
@@ -28,11 +38,19 @@ SNIPPET_LIMIT = 300
 LINE_LIMIT = 300
 KNOWLEDGE_REASONS = ("required-policy", "retrieved", "trusted-fallback")
 OTHER_PROJECT_MARK = "[other project]"
+UNREADABLE_LINK = "[unreadable link]"
 EMPTY: dict[str, object] = {"jobs": [], "more": 0}
 PROJECT_SCOPES = ("project", "subsystem", "initiative", "ticket")
 CLAIM_AUTHORITIES = tuple(item.value for item in ClaimAuthority)
 SOURCE_KINDS = get_args(SourceKind)
 EVIDENCE_KINDS = get_args(EvidenceKind)
+WITHHELD_STATUS = {
+    WithheldReason.SUPERSEDED: "historical",
+    WithheldReason.EXPIRED: "expired",
+    WithheldReason.CONFLICTING: "conflicting",
+    WithheldReason.OVERRIDDEN_BY_AUTHORITY: "overridden",
+    WithheldReason.REVOKED: "revoked",
+}
 
 _DIGEST = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _WAIT_REPO = r"[\w.-]{1,39}/[\w.-]{1,100}"
@@ -69,6 +87,7 @@ class _ClaimRow(NamedTuple):
     subsystem: str | None
     initiative_id: str | None
     ticket_id: str | None
+    repo_key: str | None
     claim_key: str
     authority: str
     state: str
@@ -84,6 +103,14 @@ class _TicketScope:
     repo: str
     repos: frozenset[str]
     project_id: str | None
+    registry: ProjectIdentityRegistry | None
+    repo_by_key: Mapping[str, str]
+
+
+class _Resolved(NamedTuple):
+    status: str
+    superseded_by: str | None
+    query: ClaimResolutionQuery | None
 
 
 def _clean(value: object, limit: int = LINE_LIMIT) -> str:
@@ -124,21 +151,31 @@ def _project_registry(
 
 def _ticket_scope(repo: str, registry: ProjectIdentityRegistry | None) -> _TicketScope:
     own = repo.casefold()
+    if registry is not None:
+        try:
+            binding = registry.resolve_binding(repo)
+        except ProjectIdentityError:
+            pass
+        else:
+            project = registry.get_project(binding.project_id)
+            bindings = (binding,) if project is None else project.repos
+            return _TicketScope(
+                repo,
+                frozenset({own, *(item.normalized_repo for item in bindings)}),
+                str(binding.project_id),
+                registry,
+                {item.repo_key: item.normalized_repo for item in bindings},
+            )
     try:
-        fallback_project = str(default_project_id(repo))
+        binding = RepoBinding(project_id=default_project_id(repo), repo=repo)
     except ProjectIdentityError:
-        fallback_project = None
-    if registry is None:
-        return _TicketScope(repo, frozenset({own}), fallback_project)
-    try:
-        binding = registry.resolve_binding(repo)
-        project = registry.get_project(binding.project_id)
-    except ProjectIdentityError:
-        return _TicketScope(repo, frozenset({own}), fallback_project)
-    if project is None:
-        return _TicketScope(repo, frozenset({own}), str(binding.project_id))
+        return _TicketScope(repo, frozenset({own}), None, None, {})
     return _TicketScope(
-        repo, frozenset({own, *(item.normalized_repo for item in project.repos)}), str(binding.project_id)
+        repo,
+        frozenset({own}),
+        str(binding.project_id),
+        ProjectIdentityRegistry.from_bindings([binding]),
+        {binding.repo_key: binding.normalized_repo},
     )
 
 
@@ -198,8 +235,11 @@ def _publish_link(link: str, allowed_repos: frozenset[str]) -> dict[str, object]
     if link.startswith("claim:"):
         return {"kind": "claim", "id_hash": _id_hash(link[len("claim:") :])}
     if _URL_SCHEME.match(link):
-        parsed = urllib.parse.urlsplit(link)
-        host = (parsed.hostname or "").lower()
+        try:
+            parsed = urllib.parse.urlsplit(link)
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            return UNREADABLE_LINK
         if parsed.scheme.lower() in ("http", "https") and host in ("github.com", "www.github.com"):
             segments = [segment for segment in parsed.path.split("/") if segment]
             if len(segments) >= 2 and ".." not in segments:
@@ -233,28 +273,61 @@ def _claim_visible(row: _ClaimRow, project_id: str | None) -> bool:
     return row.scope_kind in PROJECT_SCOPES and project_id is not None and row.project_id == project_id
 
 
-def _expired_at(expires_at: str | None, now: float) -> bool:
-    if not expires_at:
-        return False
+def _claim_query(row: _ClaimRow, scope: _TicketScope) -> ClaimResolutionQuery | None:
+    repo = scope.repo if row.repo_key is None else scope.repo_by_key.get(row.repo_key)
+    if repo is None:
+        return None
+    if row.scope_kind == "global":
+        return ClaimResolutionQuery(requester_repo=repo, include_global=True)
+    return ClaimResolutionQuery(
+        requester_repo=repo,
+        subsystems=() if row.subsystem is None else (row.subsystem,),
+        initiative_id=row.initiative_id,
+        ticket_id=row.ticket_id,
+        include_global=False,
+    )
+
+
+def _resolve_scope(
+    connection: sqlite3.Connection, registry: ProjectIdentityRegistry, query: ClaimResolutionQuery, now: float
+) -> dict[str, tuple[str, str | None]]:
+    project_id, _repo, _repo_key = _authorize_query(registry, query)
+    sql, params = _build_read_query(project_id, query)
+    result = resolve_claims(
+        (_tuple_to_claim(row) for row in connection.execute(sql, params)),
+        registry=registry,
+        query=query,
+        now=datetime.fromtimestamp(now, tz=timezone.utc),
+    )
+    outcomes: dict[str, tuple[str, str | None]] = {claim.claim_id: ("current", None) for claim in result.active}
+    for item in result.withheld:
+        superseded = item.reason is WithheldReason.SUPERSEDED and item.related_claim_ids
+        successor = item.related_claim_ids[0] if superseded else None
+        outcomes[item.claim.claim_id] = (WITHHELD_STATUS.get(item.reason, "unknown"), successor)
+    return outcomes
+
+
+def _resolve_claim(
+    connection: sqlite3.Connection,
+    row: _ClaimRow,
+    scope: _TicketScope,
+    now: float,
+    cache: dict[ClaimResolutionQuery, dict[str, tuple[str, str | None]] | None],
+) -> _Resolved:
     try:
-        moment = datetime.fromisoformat(expires_at)
-    except ValueError:
-        return False
-    return moment.tzinfo is not None and now >= moment.timestamp()
-
-
-def _claim_status(row: _ClaimRow, now: float) -> str:
-    if row.state == "revoked":
-        return "revoked"
-    if row.state == "superseded" or row.superseded_by:
-        return "historical"
-    if row.state == "expired" or _expired_at(row.expires_at, now):
-        return "expired"
-    if row.state == "conflicting":
-        return "conflicting"
-    if row.state == "active":
-        return "current"
-    return "unknown"
+        query = _claim_query(row, scope)
+    except KnowledgeClaimError:
+        query = None
+    if query is None or scope.registry is None:
+        return _Resolved("unknown", None, None)
+    if query not in cache:
+        try:
+            cache[query] = _resolve_scope(connection, scope.registry, query, now)
+        except (ValueError, KeyError, TypeError, sqlite3.Error):
+            cache[query] = None
+    outcomes = cache[query]
+    status, successor = ("unknown", None) if outcomes is None else outcomes.get(row.claim_id, ("unknown", None))
+    return _Resolved(status, successor, query)
 
 
 def _claim_provenance(row: _ClaimRow, allowed_repos: frozenset[str]) -> dict[str, object] | None:
@@ -303,15 +376,16 @@ def _key_survives_scrub(claim_key: str) -> bool:
     return "[redacted" not in claim_key and OTHER_PROJECT_MARK not in claim_key
 
 
-def _claim_correct(row: _ClaimRow, scope: _TicketScope, claim_key: str) -> dict[str, object]:
-    if row.scope_kind == "global":
-        flags = ["--repo", _clean(scope.repo), "--include-global"]
-    else:
-        flags = ["--project", _clean(row.project_id)]
-        narrower = {"ticket": ("--ticket", row.ticket_id), "subsystem": ("--subsystem", row.subsystem),
-                    "initiative": ("--initiative", row.initiative_id)}.get(row.scope_kind)
-        if narrower is not None:
-            flags += [narrower[0], _clean(narrower[1])]
+def _claim_correct(query: ClaimResolutionQuery, claim_key: str) -> dict[str, object]:
+    flags = ["--repo", _clean(query.requester_repo)]
+    for subsystem in query.subsystems:
+        flags += ["--subsystem", _clean(subsystem)]
+    if query.initiative_id is not None:
+        flags += ["--initiative", _clean(query.initiative_id)]
+    if query.ticket_id is not None:
+        flags += ["--ticket", _clean(query.ticket_id)]
+    if query.include_global:
+        flags.append("--include-global")
     if _key_survives_scrub(claim_key):
         flags += ["--claim-key", claim_key]
     return {
@@ -321,26 +395,24 @@ def _claim_correct(row: _ClaimRow, scope: _TicketScope, claim_key: str) -> dict[
     }
 
 
-def _explain_claim(row: _ClaimRow | None, scope: _TicketScope, now: float) -> dict[str, object]:
+def _explain_claim(row: _ClaimRow | None, resolved: _Resolved | None, scope: _TicketScope) -> dict[str, object]:
     provenance = None if row is None else _claim_provenance(row, scope.repos)
-    if row is None or provenance is None:
+    if resolved is None or provenance is None:
         return {"kind": "claim", "status": "unknown", "superseded_by": None, "provenance": None, "correct": None}
-    status = _claim_status(row, now)
+    query = resolved.query if resolved.status == "current" else None
     return {
         "kind": "claim",
-        "status": status,
+        "status": resolved.status,
         "superseded_by": (
-            {"kind": "claim", "id_hash": _id_hash(row.superseded_by)}
-            if status == "historical" and row.superseded_by
-            else None
+            None if resolved.superseded_by is None else {"kind": "claim", "id_hash": _id_hash(resolved.superseded_by)}
         ),
         "provenance": provenance,
-        "correct": _claim_correct(row, scope, str(provenance["claim_key"])) if status == "current" else None,
+        "correct": None if query is None else _claim_correct(query, str(provenance["claim_key"])),
     }
 
 
 def _publish_fact(
-    fact: KnowledgeFact, scope: _TicketScope, claims: Mapping[str, _ClaimRow], now: float
+    fact: KnowledgeFact, scope: _TicketScope, claims: Mapping[str, _ClaimRow], resolved: Mapping[str, _Resolved]
 ) -> dict[str, object] | None:
     anchor = _parse_anchor(fact.ref_id)
     if anchor is not None:
@@ -361,7 +433,7 @@ def _publish_fact(
         if row is not None and not _claim_visible(row, scope.project_id):
             return None
         ref = {"kind": "claim", "id_hash": _id_hash(cid)}
-        explained = _explain_claim(row, scope, now)
+        explained = _explain_claim(row, resolved.get(cid), scope)
     kept_links: list[dict[str, object] | str] = []
     for raw_link in fact.links:
         published = _publish_link(raw_link, scope.repos)
@@ -425,7 +497,7 @@ def _job_entry(
     packet: KnowledgeContext | None,
     scope: _TicketScope,
     claims: Mapping[str, _ClaimRow],
-    now: float,
+    resolved: Mapping[str, _Resolved],
 ) -> dict[str, object]:
     job_id = _clean(raw_job_id[:8], 8)
     if packet is None:
@@ -444,7 +516,7 @@ def _job_entry(
     kept: list[dict[str, object]] = []
     foreign = 0
     for fact in packet.facts:
-        published = _publish_fact(fact, scope, claims, now)
+        published = _publish_fact(fact, scope, claims, resolved)
         if published is None:
             foreign += 1
         else:
@@ -540,10 +612,19 @@ def ticket_knowledge(
 
     claims = _load_claims(connection, tables, claim_ids)
     at = time.time() if now is None else now
-    return {
-        key: {
-            "jobs": [_job_entry(*row, scope_cache[key[0]], claims, at) for row in rows],
+    cache: dict[ClaimResolutionQuery, dict[str, tuple[str, str | None]] | None] = {}
+    snapshot: dict[tuple[str, str], dict[str, object]] = {}
+    for key, rows in rows_by_ticket.items():
+        scope = scope_cache[key[0]]
+        resolved = {
+            cid: _resolve_claim(connection, claims[cid], scope, at, cache)
+            for *_head, packet in rows
+            if packet is not None
+            for cid in (fact.ref_id.removeprefix("claim:") for fact in packet.facts)
+            if cid in claims and _claim_visible(claims[cid], scope.project_id)
+        }
+        snapshot[key] = {
+            "jobs": [_job_entry(*row, scope, claims, resolved) for row in rows],
             "more": more_by_ticket.get(key, 0),
         }
-        for key, rows in rows_by_ticket.items()
-    }
+    return snapshot
