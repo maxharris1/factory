@@ -8,13 +8,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TypeVar
 
-from lib import epoch, eval_corpus, eval_report, eval_route_trace, job_detail, report_measures, types
+from lib import epoch, eval_corpus, eval_report, eval_route_trace, job_detail, queue, report_measures, types
 from lib.post_ship import UNKNOWN
 from lib.pricing import resolve_cost, tokens_known
 from lib.telemetry import owner_job
 
 FORMATS = ("compact", "legacy", "not_applicable")
 UNRECORDED = "unrecorded"
+_ACTIONS = frozenset(queue.ACTIONS)
 STRATUM = ("harness", "model", "effort", "risk", "task_type", "revision", "role", "attempt")
 INCLUSION = (
     "Attempts are the project's jobs created inside the UTC bounds, whatever their outcome.",
@@ -24,7 +25,8 @@ INCLUSION = (
     "inferred from a date.",
     "harness, model and effort are what a dated job_exposure row recorded; risk and task_type come from the "
     "feeder row; revision is the factory revision that rendered the brief; anything unrecorded is unknown.",
-    "A stratum is matched when it holds both compact and legacy attempts; mixed work has attempts in both.",
+    "A stratum is matched when it holds both compact and legacy attempts and none of its dimensions is unknown; "
+    "mixed work has attempts in both.",
 )
 
 
@@ -116,15 +118,18 @@ def _attempts(db: sqlite3.Connection, project: str, window: eval_report.MetricWi
     action = "action" if "action" in columns else "NULL"
     jobs = db.execute(
         f"SELECT id, ticket_id, {action}, epoch(created_at) FROM jobs WHERE lower(repo) = ? "
-        "ORDER BY epoch(created_at), id",
+        "ORDER BY epoch(created_at) IS NULL, epoch(created_at), id",
         (project,),
     ).fetchall()
     seen: set[tuple[str, str]] = set()
     selected = []
     for job, ticket, role, created in jobs:
-        role = role if role in eval_route_trace.ROLES else UNKNOWN
-        position = "later" if (str(ticket), role) in seen else "initial"
-        seen.add((str(ticket), role))
+        role = role if role in _ACTIONS else UNKNOWN
+        if role == UNKNOWN or created is None:
+            position = UNKNOWN
+        else:
+            position = "later" if (str(ticket), role) in seen else "initial"
+            seen.add((str(ticket), role))
         if window.contains(created):
             selected.append((str(job), str(ticket), role, position))
     ids = [job for job, *_ in selected]
@@ -166,11 +171,15 @@ def _coverage(attempts: list[Attempt]) -> dict[str, int]:
     return {
         "attempts": len(attempts),
         "format": sum(row.format != UNRECORDED for row in attempts),
-        "exposure": sum(row.stratum[0] != UNKNOWN for row in attempts),
+        "exposure": sum(UNKNOWN not in row.stratum[:3] for row in attempts),
         "tokens": sum(row.usage.tokens_out is not None for row in attempts),
         "cost": sum(row.usage.cost_usd_measured is not None for row in attempts),
         "rendered_bytes": sum(row.rendered_bytes is not None for row in attempts),
     }
+
+
+def _matched(stratum: tuple[str, ...], found: set[str]) -> bool:
+    return UNKNOWN not in stratum and {"compact", "legacy"} <= found
 
 
 def collect(db: Path, project: str, since: str | None = None, until: str | None = None) -> dict:
@@ -197,11 +206,11 @@ def collect(db: Path, project: str, since: str | None = None, until: str | None 
             {**dict(zip(STRATUM, stratum)), "format": format, **_measures(rows)}
             for (stratum, format), rows in sorted(cells.items())
         ],
-        "matched_strata": sum({"compact", "legacy"} <= found for found in formats.values()),
+        "matched_strata": sum(_matched(stratum, found) for stratum, found in formats.items()),
         "unmatched": [
             {**dict(zip(STRATUM, stratum)), "formats": sorted(found)}
             for stratum, found in sorted(formats.items())
-            if not {"compact", "legacy"} <= found
+            if not _matched(stratum, found)
         ],
         "mixed_work": sum({"compact", "legacy"} <= found for found in work.values()),
     }

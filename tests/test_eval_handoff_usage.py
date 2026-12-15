@@ -195,3 +195,73 @@ def test_script_output_is_byte_identical_across_runs(snapshot, tmp_path):
     out = tmp_path / "usage.json"
     subprocess.run([*command, "--out", str(out)], capture_output=True, check=True)
     assert out.read_bytes() == runs[0]
+
+
+def test_preserves_distinct_known_actions_and_leaves_unknown_roles_uncounted(tmp_path):
+    path = tmp_path / "actions.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE jobs (id TEXT PRIMARY KEY, repo, ticket_id, action, state, created_at, attempt, detail);
+            CREATE TABLE job_telemetry (
+                job_id TEXT PRIMARY KEY, parent_job_id, harness, tokens_in, tokens_cached, tokens_out,
+                tokens_unknown, cost_usd, cost_estimated
+            );
+            CREATE TABLE job_exposure (job_id TEXT PRIMARY KEY, harness, model, effort, recorded_at);
+            CREATE TABLE feeder_items (repo, ticket_id, issue, state, bug, risk, seen_at);
+            INSERT INTO jobs VALUES ('j1', 'acme/widgets', '7', 'qa', 'done', 1, 1, NULL);
+            INSERT INTO jobs VALUES ('j2', 'acme/widgets', '7', 'update-from-main', 'done', 2, 1, NULL);
+            INSERT INTO jobs VALUES ('j3', 'acme/widgets', '7', 'update-from-main', 'done', 3, 2, NULL);
+            INSERT INTO jobs VALUES ('j4', 'acme/widgets', '8', NULL, 'done', 1, 1, NULL);
+            INSERT INTO jobs VALUES ('j5', 'acme/widgets', '8', 'not-a-role', 'done', 2, 1, NULL);
+        """)
+    first = eval_handoff_usage.collect(path, PROJECT, "1970-01-01T00:00:02Z", "1970-01-01T00:00:02Z")
+    assert [(g["role"], g["attempt"], g["attempts"]) for g in first["groups"]] == [
+        ("unknown", "unknown", 1),
+        ("update-from-main", "initial", 1),
+    ]
+    both = eval_handoff_usage.collect(path, PROJECT, "1970-01-01T00:00:02Z", "1970-01-01T00:00:03Z")
+    assert [(g["role"], g["attempt"], g["attempts"]) for g in both["groups"]] == [
+        ("unknown", "unknown", 1),
+        ("update-from-main", "initial", 1),
+        ("update-from-main", "later", 1),
+    ]
+
+
+@pytest.mark.parametrize("missing", ["exposure", "model", "effort", "feeder", "revision", "role"])
+def test_incomplete_strata_stay_visible_but_never_count_as_matched(tmp_path, missing):
+    path = tmp_path / f"{missing}.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE jobs (id TEXT PRIMARY KEY, repo, ticket_id, action, state, created_at, attempt, detail);
+            CREATE TABLE job_telemetry (
+                job_id TEXT PRIMARY KEY, parent_job_id, harness, tokens_in, tokens_cached, tokens_out,
+                tokens_unknown, cost_usd, cost_estimated
+            );
+            CREATE TABLE job_exposure (job_id TEXT PRIMARY KEY, harness, model, effort, recorded_at);
+            CREATE TABLE feeder_items (repo, ticket_id, issue, state, bug, risk, seen_at);
+        """)
+        for idx, (job, ticket, form) in enumerate((("b1", "1", "compact"), ("b2", "2", "legacy")), start=1):
+            prompt = {"job_id": job, "handoff_format": form}
+            if missing != "revision":
+                prompt["factory_revision"] = REV_A
+            action = None if missing == "role" else "build"
+            db.execute(
+                "INSERT INTO jobs VALUES (?, ?, ?, ?, 'done', ?, 1, ?)",
+                (job, PROJECT, ticket, action, FIRST, json.dumps({"prompt_cost": prompt})),
+            )
+            if missing != "feeder":
+                db.execute("INSERT INTO feeder_items VALUES (?, ?, ?, 'merged', 0, 'low', 0)", (PROJECT, ticket, idx))
+            if missing != "exposure":
+                model = "unknown" if missing == "model" else "gpt-5.5"
+                effort = "unknown" if missing == "effort" else "high"
+                db.execute("INSERT INTO job_exposure VALUES (?, 'codex', ?, ?, 1)", (job, model, effort))
+    out = subprocess.run(
+        [sys.executable, str(SCRIPT), "--db", str(path), "--project", PROJECT, "--since", FIRST, "--until", LAST],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    result = json.loads(out)
+    assert result["matched_strata"] == 0
+    assert sorted(g["format"] for g in result["groups"]) == ["compact", "legacy"]
+    assert len(result["unmatched"]) == 1
+    assert result["unmatched"][0]["formats"] == ["compact", "legacy"]
+    assert result["coverage"]["exposure"] == (0 if missing in ("exposure", "model", "effort") else 2)
