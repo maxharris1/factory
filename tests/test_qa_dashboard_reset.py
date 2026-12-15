@@ -16,6 +16,8 @@ REPO = "maxharris1/factory"
 SEEDED = "Show the live run on the ticket page"
 PROBE = "reset-probe-run-1"
 
+Setup = Callable[[Path, Path, pytest.MonkeyPatch], Path]
+
 
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
@@ -125,32 +127,32 @@ def tree(top: Path) -> dict[str, str]:
     return state
 
 
-def reclaim(lane: str, run_id: str) -> Callable[[Path, Path], Path]:
-    def setup(a: Path, b: Path) -> Path:
+def reclaim(lane: str, run_id: str) -> Setup:
+    def setup(a: Path, b: Path, mp: pytest.MonkeyPatch) -> Path:
         qa_fixture_db.claim(a, "orch.db", lane=lane, run_id=run_id, env=os.environ)
         return a
 
     return setup
 
 
-def unclaimed_copy(a: Path, b: Path) -> Path:
+def unclaimed_copy(a: Path, b: Path, mp: pytest.MonkeyPatch) -> Path:
     root = a.parent / "copy"
     root.mkdir()
     shutil.copy(a / "orch.db", root / "orch.db")
     return root
 
 
-def symlink_to_a(a: Path, b: Path) -> Path:
+def symlink_to_a(a: Path, b: Path, mp: pytest.MonkeyPatch) -> Path:
     link = a.parent.parent / "link"
     link.symlink_to(a, target_is_directory=True)
     return link
 
 
-def parent_of_a(a: Path, b: Path) -> Path:
+def parent_of_a(a: Path, b: Path, mp: pytest.MonkeyPatch) -> Path:
     return a.parent
 
 
-def nested_in_a(a: Path, b: Path) -> Path:
+def nested_in_a(a: Path, b: Path, mp: pytest.MonkeyPatch) -> Path:
     root = a / "nested"
     root.mkdir()
     shutil.copy(a / "orch.db", root / "orch.db")
@@ -158,7 +160,7 @@ def nested_in_a(a: Path, b: Path) -> Path:
     return root
 
 
-def marker_over_b_db(a: Path, b: Path) -> Path:
+def marker_over_b_db(a: Path, b: Path, mp: pytest.MonkeyPatch) -> Path:
     root = a.parent / "forged"
     root.mkdir()
     shutil.copy(a / qa_fixture_db.MARKER_NAME, root / qa_fixture_db.MARKER_NAME)
@@ -166,7 +168,7 @@ def marker_over_b_db(a: Path, b: Path) -> Path:
     return root
 
 
-def claimed_without_baseline(a: Path, b: Path) -> Path:
+def claimed_without_baseline(a: Path, b: Path, mp: pytest.MonkeyPatch) -> Path:
     root = a.parent / "bare"
     root.mkdir()
     shutil.copy(a / "orch.db", root / "orch.db")
@@ -174,15 +176,15 @@ def claimed_without_baseline(a: Path, b: Path) -> Path:
     return root
 
 
-def inherited(name: str, value: Callable[[Path], str]) -> Callable[[Path, Path], Path]:
-    def setup(a: Path, b: Path) -> Path:
-        os.environ[name] = value(a)
+def inherited(name: str, value: Callable[[Path], str]) -> Setup:
+    def setup(a: Path, b: Path, mp: pytest.MonkeyPatch) -> Path:
+        mp.setenv(name, value(a))
         return a
 
     return setup
 
 
-def home_state_is_a(a: Path, b: Path) -> Path:
+def home_state_is_a(a: Path, b: Path, mp: pytest.MonkeyPatch) -> Path:
     state = Path(os.environ["HOME"]) / ".local" / "state"
     state.mkdir(parents=True)
     (state / "factory").symlink_to(a, target_is_directory=True)
@@ -207,14 +209,19 @@ REFUSALS = {
 @pytest.mark.parametrize("command", ["roundtrip", "reset"])
 @pytest.mark.parametrize("case", sorted(REFUSALS))
 def test_refuses_before_mutation(
-    tmp_path: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str], case: str, command: str
+    tmp_path: Path,
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    command: str,
 ) -> None:
     lanes, out = tmp_path / "lanes", tmp_path / "out"
     a, b = lanes / "a", lanes / "b"
     assert qa_dashboard_reset.main(["seed", *lane_args(a)]) == 0
     assert qa_dashboard_reset.main(["seed", "--root", str(b), "--lane", "other", "--run-id", "run-1"]) == 0
     setup, reason = REFUSALS[case]
-    root = setup(a, b)
+    root = setup(a, b, monkeypatch)
     before = tree(lanes)
     capsys.readouterr()
 
@@ -225,6 +232,16 @@ def test_refuses_before_mutation(
     assert tree(lanes) == before
     assert not out.exists()
     assert fresh_title(a) == fresh_title(b) == SEEDED
+
+
+@pytest.mark.parametrize("case", ["inherited-orch-db", "inherited-state-dir"])
+def test_inherited_location_setup_is_undone_with_the_test(tmp_path: Path, env: dict[str, str], case: str) -> None:
+    lanes = tmp_path / "lanes"
+    with pytest.MonkeyPatch.context() as mp:
+        REFUSALS[case][0](lanes / "a", lanes / "b", mp)
+        assert any(name in os.environ for name in ("ORCH_DB", "ORCH_STATE_DIR"))
+
+    assert not any(name in os.environ for name in ("ORCH_DB", "ORCH_STATE_DIR"))
 
 
 def test_refusal_after_the_probe_write_is_not_a_decline(
