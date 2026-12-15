@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import json
 import os
 from pathlib import Path
@@ -27,7 +27,7 @@ from lib.review_worker import (
     parse_codex_stream,
     probe_worker_bounds,
 )
-from lib.reviewer_trial import ReviewerTrial, ReviewRequest
+from lib.reviewer_trial import ReviewAdapter, ReviewerTrial, ReviewRequest
 from tests.test_eval_review_inputs import EVENTS, LATER, _candidate
 from tests.procs import alive as _alive
 from tests.test_experiment_shadow import _spec
@@ -47,11 +47,30 @@ SECRETS = {
 launches = pytest.mark.skipif(
     not review_worker._tags_readable(), reason="review workers launch only where run tags are readable",
 )
+ROOT = Path(__file__).resolve().parents[1]
+DOC = ROOT / "docs" / "architecture" / "review-worker.md"
 BYPASS_FLAGS = {
     "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
     "--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto",
     "--add-dir", "bypassPermissions",
 }
+
+
+PREFLIGHT_REFUSALS = [
+    ("claude", {"isolated": False}, "isolation_required"),
+    ("claude", {"reviewed": False}, "unreviewed_config"),
+    ("claude", {"max_cost_usd": None}, "missing_limit:max_cost_usd"),
+    ("claude", {"max_cost_usd": 0}, "missing_limit:max_cost_usd"),
+    ("claude", {"max_cost_usd": float("nan")}, "missing_limit:max_cost_usd"),
+    ("claude", {"timeout_seconds": 0}, "missing_limit:timeout_seconds"),
+    ("claude", {"kill_grace_seconds": 0}, "missing_limit:kill_grace_seconds"),
+    ("claude", {"model": replace(MODELS["claude"], paid=True)}, "paid_provider_disabled"),
+    ("claude", {"model": replace(MODELS["claude"], available=False)}, "model_unavailable"),
+    ("claude", {"model": ModelDescriptor("bad id!")}, "model_invalid"),
+    ("claude", {"model": MODELS["codex"]}, "model_family_mismatch"),
+    ("codex", {"model": MODELS["claude"]}, "model_family_mismatch"),
+    ("codex", {"approvals": Approvals(app_trust=True, gh_config_dir=Path("gh"))}, "approver_profile_exposed"),
+]
 
 
 def _stream_lines(
@@ -305,21 +324,7 @@ def test_default_config_stays_disabled(tmp_path: Path, harness: str):
     assert not capture.exists()
 
 
-@pytest.mark.parametrize(("harness", "changes", "reason"), [
-    ("claude", {"isolated": False}, "isolation_required"),
-    ("claude", {"reviewed": False}, "unreviewed_config"),
-    ("claude", {"max_cost_usd": None}, "missing_limit:max_cost_usd"),
-    ("claude", {"max_cost_usd": 0}, "missing_limit:max_cost_usd"),
-    ("claude", {"max_cost_usd": float("nan")}, "missing_limit:max_cost_usd"),
-    ("claude", {"timeout_seconds": 0}, "missing_limit:timeout_seconds"),
-    ("claude", {"kill_grace_seconds": 0}, "missing_limit:kill_grace_seconds"),
-    ("claude", {"model": replace(MODELS["claude"], paid=True)}, "paid_provider_disabled"),
-    ("claude", {"model": replace(MODELS["claude"], available=False)}, "model_unavailable"),
-    ("claude", {"model": ModelDescriptor("bad id!")}, "model_invalid"),
-    ("claude", {"model": MODELS["codex"]}, "model_family_mismatch"),
-    ("codex", {"model": MODELS["claude"]}, "model_family_mismatch"),
-    ("codex", {"approvals": Approvals(app_trust=True, gh_config_dir=Path("gh"))}, "approver_profile_exposed"),
-])
+@pytest.mark.parametrize(("harness", "changes", "reason"), PREFLIGHT_REFUSALS)
 def test_preflight_refuses_without_launch(monkeypatch, tmp_path: Path, harness: str, changes: dict, reason: str):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
@@ -332,6 +337,70 @@ def test_preflight_refuses_without_launch(monkeypatch, tmp_path: Path, harness: 
     ).result(5)
     assert outcome.status == "skipped"
     assert _launches(script) == []
+
+
+def _doc_section(heading: str) -> str:
+    text = DOC.read_text(encoding="utf-8")
+    start = text.index(f"\n## {heading}\n")
+    end = text.find("\n## ", start + 1)
+    return text[start:] if end == -1 else text[start:end]
+
+
+def test_doc_names_the_validation_command():
+    section = _doc_section("Local validation")
+    command = section.split("```sh\n", 1)[1].split("```", 1)[0]
+    assert 'env -i PATH= HOME="$home"' in command
+    assert "-m pytest -q -p no:cacheprovider tests/test_review_worker.py" in command
+    assert 'ls -A "$home"' in command
+
+
+def test_doc_covers_every_bound_and_refusal():
+    rows = {
+        cells[0].strip("`"): cells
+        for line in _doc_section("Bound matrix").splitlines() if line.startswith("| `")
+        for cells in [[cell.strip() for cell in line.strip("|").split("|")]]
+    }
+    for column, harness in enumerate(("claude", "codex"), start=1):
+        for bound, flag in REQUIRED_FLAGS[harness].items():
+            assert rows[bound][column] == f"`{flag}`", (harness, bound)
+    refusals = _doc_section("Preflight refusals")
+    for reason in {r for _, _, r in PREFLIGHT_REFUSALS} | {"launch_blocked: <error>", "unmet_bound:<bound>"}:
+        assert f"| `{reason}` |" in refusals, reason
+    assert _doc_section("Enablement checklist") and "Rollback:" in _doc_section("Default-off and rollback invariants")
+
+
+def test_worker_is_off_by_default_and_unwired():
+    for cls in (ReviewWorkerConfig, ReviewAdapter):
+        defaults = {f.name: f.default for f in fields(cls)}
+        assert (defaults["reviewed"], defaults["isolated"], defaults["max_cost_usd"]) == (False, False, None)
+    sources = [*(ROOT / "lib").rglob("*.py"), *(ROOT / "scripts").rglob("*.py"), *(ROOT / "bin").iterdir()]
+    callers = {
+        path.relative_to(ROOT).as_posix() for path in sources
+        if path.is_file() and "build_review_adapter(" in path.read_text(encoding="utf-8", errors="replace")
+    }
+    assert callers == {"lib/review_worker.py"}
+
+
+@launches
+def test_no_cli_login_or_quota_dependence(monkeypatch, tmp_path: Path):
+    home = tmp_path / "home"
+    home.mkdir()
+    for key in SECRETS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    script, capture = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id))
+
+    installed = build_review_adapter(replace(_config("claude", script), command=None))
+    assert installed.bounds.reason == installed.refused[0] == "launch_blocked: FileNotFoundError"
+    assert installed.adapter.reviewed is False and installed.adapter.isolated is False
+
+    built = build_review_adapter(_config("claude", script))
+    outcome = ReviewerTrial(SPEC, built.adapter).submit(CASE, primary_harness="codex", spare_capacity=True).result(5)
+    assert outcome.status == "recorded" and len(built.observations()) == 1
+    assert json.loads(capture.read_text(encoding="utf-8"))["argv"][0] == str(script)
+    assert list(home.iterdir()) == []
 
 
 @launches
