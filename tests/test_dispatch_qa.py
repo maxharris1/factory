@@ -14,6 +14,7 @@ from lib.dispatch.qa import NOT_QA_REASON, EnvFailed, Running, _carried, _live_f
 from lib.dispatcher import Comment
 from lib.evidence.scenarios import LiveScenarios, NotLive
 from lib.factory_md import HoldConfig, QaAllocation, QaRunner
+from lib.handoff import parse_comment
 from lib.qa_runners import UsageLimit
 from lib.queue import SQLiteJobQueue, job_from_row
 from lib.update_check import HeadDiff
@@ -367,13 +368,26 @@ def test_a_superseded_open_run_is_stale_and_does_not_count_as_an_env_failure(tmp
 CURSOR_ONLY = QaAllocation(1, (("claude-cloud", 0), ("cursor-cloud", 100)))
 CLAUDE_ONLY = QaAllocation(1, (("claude-cloud", 100), ("cursor-cloud", 0)))
 CURSOR_ONLY_R2 = QaAllocation(2, (("claude-cloud", 0), ("cursor-cloud", 100)))
+CURSOR_ALONE_R2 = QaAllocation(2, (("cursor-cloud", 100),))
 
 
-def _set_allocation(lab: Lab, allocation: QaAllocation | None) -> None:
+def _set_allocation(
+    lab: Lab,
+    allocation: QaAllocation | None,
+    *,
+    runners: tuple[str, ...] | None = None,
+) -> None:
     factory = lab.run.thread.base.factory
+    qa = factory.qa
+    assert qa is not None
+    updated_runners = (
+        tuple(item for item in qa.runners if item.name in runners)
+        if runners is not None
+        else qa.runners
+    )
     lab.run.thread.base = replace(
         lab.run.thread.base,
-        factory=replace(factory, qa=replace(factory.qa, allocation=allocation)),
+        factory=replace(factory, qa=replace(qa, runners=updated_runners, allocation=allocation)),
     )
 
 
@@ -537,6 +551,109 @@ def test_new_head_rerun_redraws_only_when_prior_carried_assignment(tmp_path: Pat
         assert "assignment" not in rerun
 
 
+def _last_header(lab: Lab) -> dict[str, str]:
+    _, body = list(lab.posted.values())[-1]
+    return parse_comment(body).as_dict()
+
+
+@pytest.mark.parametrize("mode", ["env-retry", "resume", "rerun-qa"])
+def test_removed_assigned_runner_keeps_assignment_and_runs_configured_fallback(
+    tmp_path: Path, mode: str
+) -> None:
+    lab, original = _fallback_lab(tmp_path, hold=mode == "rerun-qa")
+    if mode == "env-retry":
+        lab.broken[0, 1] = doctor_failed
+        lab.tick(3)
+        assert lab.header()["result"] == "BLOCKED"
+        assert lab.header()["runner"] == "cursor-cloud"
+        _set_allocation(lab, CURSOR_ALONE_R2, runners=("cursor-cloud",))
+        comment_id, (_, body) = list(lab.posted.items())[-1]
+        lab.run.post(comment_id, body)
+        lab.run.poll(3)
+        lab.broken.clear()
+    elif mode == "resume":
+        lab.broken[0, 1] = doctor_failed
+        _publish(lab)
+        lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+        _publish(lab)
+        assert lab.run.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
+        _set_allocation(lab, CURSOR_ALONE_R2, runners=("cursor-cloud",))
+        lab.broken.clear()
+        lab.run.post("a1", "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nRetry QA.")
+        lab.run.poll(2)
+    else:
+        _publish(lab)
+        assert lab.run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+        _set_allocation(lab, CURSOR_ALONE_R2, runners=("cursor-cloud",))
+        lab.run.post("rr-1", _rerun_qa())
+        lab.run.poll(2)
+
+    lab.run.now[0] += 301
+    _publish(lab)
+
+    retried = lab.run.qa_jobs()[-1]
+    assert retried["runner"] == "cursor-cloud"
+    assert retried["assignment"] == original["assignment"]
+    latest = _last_header(lab)
+    assert latest["result"] == "PASS"
+    assert latest["runner"] == "cursor-cloud"
+    assert lab.run.rows("SELECT workflow_state FROM ticket_state") != [("waiting-max",)]
+    assert lab.fakes["claude-cloud"].launched == []
+    expected_launches = 3 if mode == "resume" else 2
+    assert len(lab.fakes["cursor-cloud"].launched) == expected_launches
+
+
+def test_new_head_rerun_uses_current_allocation_when_prior_head_predates_opt_in(
+    tmp_path: Path,
+) -> None:
+    lab, _original = _fallback_lab(tmp_path, allocation=None, hold=True)
+    lab.fakes["claude-cloud"].launch_errors.clear()
+    run = lab.run
+    factory = run.thread.base.factory
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(factory, qa=replace(factory.qa, paths=("src/**",))),
+    )
+    run.dispatcher.qa.qa_diff = FakeDiff({
+        (None, HEAD_A): HeadDiff("p1", (("src/app.tsx", 12),)),
+        (HEAD_A, HEAD_B): HeadDiff("p2", (("docs/readme.md", 4),)),
+    })
+    _publish(lab)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+    assert len(lab.fakes["claude-cloud"].launched) == 1
+    assert lab.fakes["cursor-cloud"].launched == []
+
+    _set_allocation(lab, CURSOR_ONLY_R2)
+    lab.current_head = HEAD_B
+    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE"))
+    run.poll(3)
+    assert run.rows("SELECT scope, runner, result FROM qa_runs WHERE head = ?", HEAD_B) == [
+        ("none", "cursor-cloud", "PASS")
+    ]
+
+    run.post("rr-new", _rerun_qa())
+    run.poll(2)
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-new'") == [
+        ("queued-rerun-qa",)
+    ]
+
+    rerun = run.qa_jobs()[-1]
+    assert rerun["head"] == HEAD_B
+    assert rerun["runner"] == "cursor-cloud"
+    assert rerun["assignment"]["revision"] == 2
+    assert rerun["assignment"]["selected"]["runner"] == "cursor-cloud"
+
+    _publish(lab)
+    latest = _last_header(lab)
+    assert latest["result"] == "PASS"
+    assert latest["runner"] == "cursor-cloud"
+    assert len(lab.fakes["claude-cloud"].launched) == 1
+    assert len(lab.fakes["cursor-cloud"].launched) == 1
+
+
 def test_exhausted_retry_and_superseded_head_stay_separate(tmp_path: Path) -> None:
     lab, _original = _fallback_lab(tmp_path)
     lab.broken[0, 1] = doctor_failed
@@ -601,9 +718,26 @@ def test_exhausted_retry_and_superseded_head_stay_separate(tmp_path: Path) -> No
     ],
 )
 def test_carried_assignment_rejects_malformed_records(detail: object) -> None:
-    assert _carried(detail, "cursor-cloud") == ("cursor-cloud", None)
-    valid = {"assignment": {"selected": {"runner": "claude-cloud"}, "assignment_id": "abc"}}
-    assert _carried(valid, "cursor-cloud") == ("claude-cloud", valid["assignment"])
+    qa = qa_config()
+    assert _carried(detail, "cursor-cloud", qa) == ("cursor-cloud", None)
+
+
+def test_carried_uses_configured_fallback_when_selected_runner_was_removed() -> None:
+    both = qa_config()
+    cursor_only = replace(both, runners=(QaRunner("cursor-cloud", "full-stack"),))
+    local_only = replace(both, runners=(QaRunner("local-docker", "full-stack"),))
+    claude_only = replace(both, runners=(QaRunner("claude-cloud", "full-stack"),))
+    valid = {
+        "assignment": {
+            "selected": {"runner": "claude-cloud"},
+            "fallbacks": [{"runner": "cursor-cloud"}],
+            "assignment_id": "abc",
+        }
+    }
+    assert _carried(valid, "cursor-cloud", both) == ("claude-cloud", valid["assignment"])
+    assert _carried(valid, "claude-cloud", cursor_only) == ("cursor-cloud", valid["assignment"])
+    assert _carried(valid, "claude-cloud", local_only) == ("local-docker", valid["assignment"])
+    assert _carried({}, "cursor-cloud", claude_only) == ("claude-cloud", None)
 
 
 def test_unallocated_env_retry_after_fallback_keeps_moved_runner_and_no_assignment(tmp_path: Path) -> None:

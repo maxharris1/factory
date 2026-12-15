@@ -441,19 +441,34 @@ def _preserved_base_commit(
     return _base_commit(None, ticket, head)
 
 
+def _configured_runner(candidates: Sequence[str], qa: QaConfig) -> str:
+    configured = tuple(item.name for item in qa.runners)
+    configured_set = set(configured)
+    for name in candidates:
+        if name in configured_set:
+            return name
+    return configured[0]
+
+
 def _carried(
-    detail: Mapping[str, object], runner: str
+    detail: Mapping[str, object], runner: str, qa: QaConfig
 ) -> tuple[str, Mapping[str, object] | None]:
     assignment = detail.get("assignment") if isinstance(detail, Mapping) else None
     if not isinstance(assignment, dict):
-        return runner, None
+        return _configured_runner((runner,), qa), None
     selected = assignment.get("selected")
     if not isinstance(selected, dict):
-        return runner, None
+        return _configured_runner((runner,), qa), None
     chosen = selected.get("runner")
     if not isinstance(chosen, str) or chosen not in QA_RUNNERS:
-        return runner, None
-    return chosen, assignment
+        return _configured_runner((runner,), qa), None
+    fallbacks = assignment.get("fallbacks")
+    fallback_names = [
+        item["runner"]
+        for item in (fallbacks if isinstance(fallbacks, list) else ())
+        if isinstance(item, dict) and isinstance(item.get("runner"), str)
+    ]
+    return _configured_runner((chosen, *fallback_names, runner), qa), assignment
 
 
 def _exploration_request(
@@ -1143,7 +1158,7 @@ class QaCoordinator:
             scenarios = tuple(detail.get("scenarios") or ())
             live = _live_from_detail(detail)
             targets, visual_gaps = _preserved_visuals(detail)
-            runner, assignment = _carried(detail, str(last["runner"]))
+            runner, assignment = _carried(detail, str(last["runner"]), qa)
             connection.execute(
                 """
                 UPDATE qa_runs SET state = 'cancelled', reason = 'env-retry'
@@ -1215,7 +1230,7 @@ class QaCoordinator:
         scenarios = tuple(detail.get("scenarios") or ())
         live = _live_from_detail(detail)
         targets, visual_gaps = _preserved_visuals(detail)
-        runner, assignment = _carried(detail, str(last["runner"]))
+        runner, assignment = _carried(detail, str(last["runner"]), qa)
         self._queue_run(
             connection,
             ticket,
@@ -1271,14 +1286,14 @@ class QaCoordinator:
                 live = _live_from_detail(detail)
                 same_head = last["head"] == head
                 targets, visual_gaps = _preserved_visuals(detail) if same_head else ({}, ())
-                carried_runner, carried_assignment = _carried(detail, str(last["runner"]))
+                carried_runner, carried_assignment = _carried(detail, str(last["runner"]), qa)
                 if same_head:
                     runner, assignment = carried_runner, carried_assignment
-                elif carried_assignment is not None:
+                elif carried_assignment is not None or qa.allocation is not None:
                     runner, decision = self._primary(qa, ticket, connection)
                     assignment = decision.record() if decision is not None else None
                 else:
-                    runner, assignment = str(last["runner"]), None
+                    runner, assignment = carried_runner, None
                 return _RerunPlan(
                     run=Run(last["scope"], scenarios),
                     runner=runner,
