@@ -5,10 +5,11 @@ import pytest
 
 from lib.eval_build_trial import Attempt, Environment
 from lib.eval_builder_challenge import (
-    Budget, ChallengeRun, Control, Controls, DatedArtifact, FrozenRules, HoldoutCandidate, pin_holdout, run_challenge,
+    ARMS, OUTCOMES, AdjudicatedTrial, Adjudication, Budget, ChallengeRun, Control, Controls, DatedArtifact, FrozenRules,
+    HoldoutCandidate, PinnedCase, pin_holdout, run_challenge, score_challenges,
 )
 from lib.eval_challenge_observation import ControlObservation, PytestControl
-from lib.experiment_replay import WorkItem, _sha256
+from lib.experiment_replay import WorkItem, _sha256, as_of_input
 from lib.experiment_spec import AssignmentSubject
 
 pytest_plugins = ["pytester"]
@@ -493,3 +494,101 @@ def test_end_to_end_identity_describes_the_test_each_arm_executed_when_the_runne
     assert general["attempts"][0]["artifact_sha256"] == _sha256(renamed)
     assert (general["verdict"], general["identity"]["status"]) == ("renamed-duplicate", "duplicate")
     assert result["arms"]["targeted"]["verdict"] == "hit"
+
+
+FLAGS = ControlObservation(1, ("fail",), 0.1, False)
+PASSES = ControlObservation(1, ("pass",), 0.1, False)
+PINNED = PinnedCase(WORK.id, "initiative:a", "b" * 40, WORK.recorded_at, as_of_input(RECORD, WORK), ())
+
+
+def trial(initiative="a", defective=True, general=FLAGS, targeted=FLAGS, result=None, seconds=(30.0, 40.0), number=9):
+    work_id = f"app#{number}"
+    case = replace(PINNED, work_id=work_id, initiative=f"initiative:{initiative}")
+    evidence = Adjudication(case.first_revision, defective, "reproduction", "dedupe([3, 1, 3]) returned [1, 3]")
+    return AdjudicatedTrial(
+        case, evidence, {**(result or challenge()), "id": work_id},
+        {"general": general, "targeted": targeted}, dict(zip(ARMS, seconds)),
+    )
+
+
+def outcomes(report):
+    return [(row["arms"]["general"]["outcome"], row["arms"]["targeted"]["outcome"]) for row in report["trials"]]
+
+
+@pytest.mark.parametrize("evidence", ["historical_approval", "reviewer_agreement", "approved", ""])
+def test_neither_approval_nor_reviewer_agreement_adjudicates_behavior(evidence):
+    with pytest.raises(ValueError, match="evidence"):
+        Adjudication("b" * 40, False, evidence, "reviewer approved the change")
+
+
+@pytest.mark.parametrize("defective, detail", [(1, "observed"), (True, " ")])
+def test_an_adjudication_needs_a_defect_label_and_the_observed_behavior(defective, detail):
+    with pytest.raises(ValueError, match="observed behavior"):
+        Adjudication("b" * 40, defective, "hidden_test", detail)
+
+
+def test_adjudication_must_describe_the_pinned_first_revision_of_the_scored_work():
+    good = trial()
+    for bad in (replace(good, adjudication=replace(good.adjudication, revision="c" * 40)),
+                replace(good, challenge={**good.challenge, "id": "app#10"})):
+        with pytest.raises(ValueError, match="first revision"):
+            score_challenges([bad])
+
+
+def test_every_arm_lands_in_one_adjudicated_outcome_with_its_spend_time_and_repeats():
+    timed_out = challenge(targeted=lambda request: (_ for _ in ()).throw(TimeoutError))
+    retried = challenge(targeted=ChallengeRun((Attempt(1, 1.0, TARGETED), Attempt(2, 1.0, TARGETED)), "ordering"))
+    report = score_challenges([
+        trial("a", True),
+        trial("b", False, general=PASSES, targeted=FLAGS, number=10),
+        trial("c", True, general=PASSES, targeted=None, result=timed_out, seconds=(30.0, None), number=11),
+        trial("d", False, general=PASSES, targeted=PASSES, result=retried, number=12),
+    ])
+    assert outcomes(report) == [
+        ("missed_defect", "caught"), ("correct_abstention", "false_alarm"),
+        ("missed_defect", "incomplete"), ("correct_abstention", "correct_abstention"),
+    ]
+    general, targeted = report["arms"]["general"], report["arms"]["targeted"]
+    assert general == {
+        "outcomes": {**dict.fromkeys(OUTCOMES, 0), "missed_defect": 2, "correct_abstention": 2},
+        "spent_usd": 5.2, "seconds": 120.0, "repeats": 0,
+    }
+    assert targeted["outcomes"] == {
+        **dict.fromkeys(OUTCOMES, 0), "caught": 1, "false_alarm": 1, "incomplete": 1, "correct_abstention": 1,
+    }
+    assert (targeted["spent_usd"], targeted["seconds"], targeted["repeats"]) == (None, None, 1)
+    assert report["trials"][3]["arms"]["targeted"] == {
+        "outcome": "correct_abstention", "spent_usd": 2.3, "seconds": 40.0, "repeats": 1,
+    }
+    assert json.loads(json.dumps(report)) == report
+
+
+def test_an_unavailable_checker_is_never_credited_as_a_correct_abstention():
+    crashed = ControlObservation(1, ("pass",), 0.1, True)
+
+    def unscorable(test, revision):
+        raise OSError("sandbox gone")
+
+    report = score_challenges([
+        trial("a", False, general=None, targeted=crashed),
+        trial("b", False, general=PASSES, targeted=PASSES, result=challenge(controls=replace(CONTROLS, observe=unscorable))),
+    ])
+    assert outcomes(report) == [("checker_unavailable",) * 2] * 2
+    assert report["paired"]["correct_abstention"]["pairs"] == 2
+    assert {arm["outcomes"]["correct_abstention"] for arm in report["arms"].values()} == {0}
+
+
+def test_paired_differences_count_each_independent_initiative_once():
+    units = [trial(name, True, number=n) for n, name in enumerate("abcdef")]
+    siblings = [trial(name, False, general=FLAGS, targeted=PASSES, number=10 + n) for n, name in enumerate("abcdef")]
+    report = score_challenges(units + siblings)
+    assert report["initiatives"] == 6 and report["difference"] == "targeted minus general"
+    caught = report["paired"]["caught"]
+    assert (caught["pairs"], caught["effect"], caught["estimator"]) == (6, 1.0, "paired-binary-exact")
+    assert caught["ci"][0] > 0
+    assert report["paired"]["false_alarm"]["effect"] == -1.0
+    assert report["paired"]["seconds"] == {
+        "pairs": 6, "estimator": "paired-normal", "effect": 10.0, "ci": [10.0, 10.0], "standard_error": 0.0,
+    }
+    assert score_challenges(units)["paired"]["caught"] == caught
+    assert score_challenges(units[:5])["paired"]["caught"]["ci"][0] < 0
