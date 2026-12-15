@@ -8,8 +8,9 @@
 .mc-tk-body .mc-tt-timeline{position:relative;min-width:100%}
 .mc-tk-body .mc-tt-now{position:absolute;top:0;bottom:0;background:rgba(122,162,247,.10);
 border-inline:1px solid rgba(122,162,247,.45)}
-.mc-tk-body .mc-tt-head{position:absolute;top:8px;display:flex;align-items:baseline;gap:10px;white-space:nowrap}
-.mc-tk-body .mc-tt-head b{letter-spacing:.05em;text-transform:uppercase}
+.mc-tk-body .mc-tt-divider{position:absolute;top:0;bottom:0;width:1px;background:var(--line-hi)}
+.mc-tk-body .mc-tt-head{position:absolute;top:8px;display:flex;align-items:baseline;gap:10px;white-space:nowrap;color:var(--text)}
+.mc-tk-body .mc-tt-head b{font-size:14px;letter-spacing:.05em;text-transform:uppercase}
 .mc-tk-body .mc-tt-head span{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
 .mc-tk-body .mc-tt-head[data-col="earlier"]{color:var(--muted)}
 .mc-tk-body .mc-tt-head[data-col="last-done"],.mc-tk-body .mc-tt-head[data-col^="day-"]{color:var(--ok)}
