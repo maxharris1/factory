@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 
 from lib.dispatch.constants import (
@@ -13,6 +13,8 @@ from lib.dispatch.constants import (
     FINISHED_STATES,
     HANDED_OFF_EXTERNALLY,
     PAUSE_CLEARS,
+    STOPPED_STATES,
+    TERMINAL_STATES,
 )
 from lib.dispatch.decisions import (
     Decision,
@@ -41,7 +43,13 @@ from lib.dispatch.helpers import (
     red_checks,
 )
 from lib.dispatch.plan import gap_of
-from lib.dispatch.retry import _has_running_job
+from lib.dispatch.retry import (
+    _action_role,
+    _collect_attempts,
+    _harness_job_rows,
+    _has_running_job,
+    changed_conditions,
+)
 from lib.dispatch.shared_rules import RebaseStep
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, Registration, RouteError, RoundGrant, TrackedTicket
@@ -61,6 +69,7 @@ _LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 _CLASSIFIED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
 _DEFAULT = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
 _STOP_DEFAULTS = {"repeat": "Another round", "unsat": "Change the criterion"}
+_NO_REUSE_STATES = TERMINAL_STATES | {*STOPPED_STATES, HANDED_OFF_EXTERNALLY, "waiting-max"}
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,69 @@ class _Offer:
     options: tuple[str, ...]
     tag: str | None = None
     default: str | None = None
+
+
+@dataclass(frozen=True)
+class _AskedOffer:
+    text: str
+    block: tuple[str, ...]
+
+
+def _norm_text(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _question_text(lines: list[str], index: int) -> str | None:
+    """A tagged item, a line with `?`, or a list item with nested options; never fewer."""
+    line = lines[index]
+    item = _LIST_ITEM.match(line)
+    classified = _CLASSIFIED.fullmatch(item.group(2)) if item else None
+    if classified:
+        return classified.group(2)
+    if item and _options_after(lines[index + 1 :], len(item.group(1)))[0]:
+        return item.group(2)
+    if "?" not in line:
+        return None
+    return item.group(2) if item else line.strip()
+
+
+def _asked_offers(asked: str) -> tuple[_AskedOffer, ...]:
+    """Each question asked; its terms are the lines before the first question plus its own lines."""
+    lines = asked.splitlines()
+    starts: list[tuple[int, str]] = []
+    index = 0
+    while index < len(lines):
+        text = _question_text(lines, index)
+        item = _LIST_ITEM.match(lines[index])
+        if text is not None:
+            starts.append((index, text))
+        index += 1
+        if text is not None and item:
+            index += _option_span(lines[index:], len(item.group(1)))
+    if not starts:
+        return ()
+    ends = [index for index, _ in starts[1:]] + [len(lines)]
+    shared = tuple(_norm_text(line) for line in lines[: starts[0][0]] if line.strip())
+    return tuple(
+        _AskedOffer(
+            _norm_text(text),
+            shared + tuple(_norm_text(line) for line in lines[start:end] if line.strip()),
+        )
+        for (start, text), end in zip(starts, ends)
+    )
+
+
+def _answers_question(question: str, text: str) -> bool:
+    return _norm_text(question) == text or [offer.text for offer in _asked_offers(question)] == [text]
+
+
+def _decided_offer(
+    row: sqlite3.Row, comments: Mapping[str, Comment], text: str
+) -> _AskedOffer | None:
+    question = comments.get(str(row["question_id"]))
+    if question is None or question.edited_at is not None:
+        return None
+    return next((offer for offer in _asked_offers(_handoff_body(question)) if offer.text == text), None)
 
 
 def decisions_of(question: Comment | None, answer: Comment) -> list[Decision]:
@@ -145,19 +217,28 @@ def extract_open_questions(raw_body: str, *, limit: int = 8) -> list[dict[str, o
     ]
 
 
-def _options_after(lines: list[str], depth: int) -> tuple[tuple[str, ...], str | None]:
-    options: list[str] = []
-    first_default: str | None = None
-    for line in lines:
+def _option_lines(lines: list[str], depth: int) -> Iterator[tuple[int, re.Match[str], re.Match[str] | None]]:
+    for offset, line in enumerate(lines):
         item = _LIST_ITEM.match(line)
         default = _DEFAULT.match(line)
         found = item or default
         if found is None:
             if line.strip():
-                break
+                return
             continue
         if len(found.group(1)) <= depth or (item and _CLASSIFIED.fullmatch(item.group(2))):
-            break
+            return
+        yield offset, found, default
+
+
+def _option_span(lines: list[str], depth: int) -> int:
+    return max((offset + 1 for offset, _, _ in _option_lines(lines, depth)), default=0)
+
+
+def _options_after(lines: list[str], depth: int) -> tuple[tuple[str, ...], str | None]:
+    options: list[str] = []
+    first_default: str | None = None
+    for _, found, default in _option_lines(lines, depth):
         options.append(found.group(2))
         named = default or _DEFAULT.match(found.group(2))
         if named and first_default is None:
@@ -178,6 +259,30 @@ def _every_option(offers: list[_Offer]) -> tuple[str, ...]:
     loose = [offer.text for offer in offers if offer.depth >= 0 and not offer.classified]
     nested = [option for offer in offers if offer.classified for option in offer.options]
     return tuple(dict.fromkeys(loose + nested))
+
+
+def _plan_fields(
+    action: str,
+    state: sqlite3.Row,
+    question: Comment | None,
+    prior: Mapping[str, object] | None,
+) -> dict[str, object]:
+    paused_plan = gap_of(question) if question is not None else None
+    if action == "build" and state["paused_plan_text"] is not None:
+        plan_text = state["paused_plan_text"]
+    elif action == "build" and paused_plan is not None:
+        plan_text = paused_plan[0]
+    elif action in ("build", "plan"):
+        plan_text = (prior or {}).get("plan_text")
+    else:
+        plan_text = None
+    unmapped = (prior or {}).get("unmapped") if action == "plan" else None
+    return {
+        "plan_text": plan_text if isinstance(plan_text, str) and plan_text else None,
+        "plan_round": int(state["plan_gap_count"]) + 1 if action == "plan" else None,
+        "plan_mode": _stored_plan_mode(prior) if action == "plan" else None,
+        "unmapped": unmapped if isinstance(unmapped, str) and unmapped else None,
+    }
 
 
 def _prior_answer_id(prior: Mapping[str, object]) -> str | None:
@@ -269,13 +374,65 @@ class QuestionsMixin:
     ) -> str:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if connection.execute(
+                """
+                SELECT 1 FROM review_events
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = 'reused-decision'
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, comment.id),
+            ).fetchone():
+                connection.commit()
+                return "reused-decision"
             waiting = connection.execute(
                 """
-                SELECT workflow_state, paused_question_id, stuck, stuck_reason FROM ticket_state
+                SELECT workflow_state, paused_question_id, stuck, stuck_reason,
+                       paused_plan_text, plan_gap_count
+                FROM ticket_state
                 WHERE repo = ? AND ticket_id = ?
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone()
+            if (
+                waiting is not None
+                and not waiting["stuck"]
+                and waiting["workflow_state"] not in _NO_REUSE_STATES
+                and not evidence_check
+                and action != "clarify"
+                and recipient != "grok"
+                and (answer := self._reusable_answer(connection, ticket, comment, action, recipient, generation))
+                is not None
+            ):
+                prior = self._resumed_step_detail(connection, ticket, comment, action, comment.id)
+                step = PausedStep(
+                    question_id=comment.id,
+                    action=action,
+                    recipient=recipient,
+                    generation=generation,
+                    head=head,
+                    round_number=None if action == "plan" else self._review_context(ticket)[1] + 1,
+                    **_plan_fields(action, waiting, comment, prior),
+                    prior=prior,
+                )
+                self._cancel_paused_step(connection, ticket, comment, action, recipient)
+                self._resume_step(
+                    connection,
+                    ticket,
+                    answer,
+                    step,
+                    [],
+                    None,
+                    source_comment=comment,
+                    keep_state=str(waiting["workflow_state"]),
+                )
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO review_events (repo, ticket_id, comment_id, outcome)
+                    VALUES (?, ?, ?, 'reused-decision')
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id, comment.id),
+                )
+                connection.commit()
+                return "reused-decision"
             if waiting is not None and waiting["workflow_state"] == "blocked":
                 connection.commit()
                 return "questions-while-blocked"
@@ -346,6 +503,104 @@ class QuestionsMixin:
             )
             connection.commit()
         return "waiting-max"
+
+    def _reusable_answer(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment: Comment,
+        action: str,
+        recipient: str,
+        generation: int,
+    ) -> Comment | None:
+        asked = _asked_offers(_handoff_body(comment))
+        if not asked:
+            return None
+        comments = {item.id: item for item in ticket.comments}
+        rows = connection.execute(
+            """
+            SELECT question_id, question, choice, answer_id FROM decisions
+            WHERE repo = ? AND ticket_id = ?
+            ORDER BY answered_at DESC, answer_id DESC, position DESC
+            """,
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchall()
+        answer_ids: set[str] = set()
+        for offer in asked:
+            latest = next((row for row in rows if _answers_question(str(row["question"]), offer.text)), None)
+            if (
+                latest is None
+                or not str(latest["choice"]).strip()
+                or _decided_offer(latest, comments, offer.text) != offer
+            ):
+                return None
+            answer_ids.add(str(latest["answer_id"]))
+        answers = [
+            self._answer_in_scope(
+                connection, ticket, comments.get(answer_id), action, recipient, generation
+            )
+            for answer_id in answer_ids
+        ]
+        if any(answer is None for answer in answers):
+            return None
+        return max(answers, key=_comment_order)
+
+    def _answer_in_scope(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        answer: Comment | None,
+        action: str,
+        recipient: str,
+        generation: int,
+    ) -> Comment | None:
+        if answer is None or answer.edited_at is not None:
+            return None
+        try:
+            fields = parse_comment(answer.body).as_dict()
+        except HandoffError:
+            return None
+        if fields["kind"] != "answers" or not self._trusted(
+            ticket, answer, fields, "grok-bot", role="orchestrator"
+        ):
+            return None
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        handled = connection.execute(
+            "SELECT outcome FROM handled_comments WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+            (*key, answer.id),
+        ).fetchone()
+        if handled is None or not str(handled["outcome"]).startswith("resumed-"):
+            return None
+        scope = connection.execute(
+            """
+            SELECT id, action, recipient, generation FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ?
+              AND source_comment_id = ? AND dedupe_key LIKE 't5:%'
+            ORDER BY created_at ASC, rowid ASC LIMIT 1
+            """,
+            (*key, answer.id),
+        ).fetchone()
+        if (
+            scope is None
+            or int(scope["generation"]) != generation
+            or scope["recipient"] != recipient
+            or _action_role(str(scope["action"])) != _action_role(action)
+        ):
+            return None
+        jobs = _harness_job_rows(connection, key)
+        since = next((index for index, job in enumerate(jobs) if job.id == scope["id"]), None)
+        if since is None:
+            return None
+        attempts = _collect_attempts(connection, jobs[since:], ticket=ticket, trusted=self._trusted)
+        if any(
+            item.state in ("failed", "stuck") and _action_role(item.action) == _action_role(action)
+            for item in attempts
+        ) or any(
+            condition.startswith("harness-changed:")
+            for condition in changed_conditions(attempts, ticket, None, step_action=action, recipient=recipient)
+        ):
+            return None
+        return answer
 
     def _cancel_paused_step(
         self,
@@ -462,17 +717,6 @@ class QuestionsMixin:
             decisions = [self._stop_decision(ticket, question, stop, comment, _STOP_DEFAULTS[stop])]
         else:
             decisions = decisions_of(question, comment)
-        paused_plan = gap_of(question) if question is not None else None
-        if action == "build" and paused["paused_plan_text"] is not None:
-            plan_text = paused["paused_plan_text"]
-        elif action == "build" and paused_plan is not None:
-            plan_text = paused_plan[0]
-        elif action in ("build", "plan"):
-            plan_text = (prior or {}).get("plan_text")
-        else:
-            plan_text = None
-        plan_mode = _stored_plan_mode(prior) if action == "plan" else None
-        unmapped = (prior or {}).get("unmapped") if action == "plan" else None
         fresh = self._fresh_issue(ticket)
         head = str(paused["paused_head"]) if paused["paused_head"] is not None else None
         if action == "review" and fresh.current_head is not None:
@@ -484,10 +728,7 @@ class QuestionsMixin:
             generation=int(paused["paused_generation"]),
             head=head,
             round_number=None if action == "plan" else self._review_context(ticket)[1] + 1,
-            plan_text=plan_text if isinstance(plan_text, str) and plan_text else None,
-            plan_round=int(paused["plan_gap_count"]) + 1 if action == "plan" else None,
-            plan_mode=plan_mode,
-            unmapped=unmapped if isinstance(unmapped, str) and unmapped else None,
+            **_plan_fields(action, paused, question, prior),
             prior=prior,
         )
         with self._connect() as connection:
@@ -567,7 +808,11 @@ class QuestionsMixin:
         step: PausedStep,
         decisions: list[Decision],
         grant: RoundGrant | None,
+        *,
+        source_comment: Comment | None = None,
+        keep_state: str | None = None,
     ) -> str:
+        source_comment = comment if source_comment is None else source_comment
         record_decisions(connection, ticket, step.question_id, decisions)
         prior = step.prior or {}
         rebase = prior.get("rebase") if prior.get("kind") == "rebase" else None
@@ -604,13 +849,13 @@ class QuestionsMixin:
             self._enqueue_step(
                 connection,
                 ticket,
-                comment,
+                source_comment,
                 JobRequest(
                     repo=ticket.repo,
                     ticket_id=ticket.ticket_id,
                     action=step.action,
                     recipient=step.recipient,
-                    source_comment_id=comment.id,
+                    source_comment_id=source_comment.id,
                     timeout_seconds=ticket.job_timeout_minutes * 60,
                     generation=step.generation,
                     head=step.head,
@@ -654,7 +899,12 @@ class QuestionsMixin:
             "SELECT paused_evidence_state, paused_qa_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
             (ticket.repo.lower(), ticket.ticket_id),
         ).fetchone()
-        resumed_state = paused["paused_evidence_state"] or paused["paused_qa_state"] or _state_for_action(step.action)
+        resumed_state = (
+            keep_state
+            or paused["paused_evidence_state"]
+            or paused["paused_qa_state"]
+            or _state_for_action(step.action)
+        )
         write_workflow_state(
             connection,
             ticket.repo,
