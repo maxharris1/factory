@@ -27,14 +27,14 @@ class Snapshot:
             db.execute(sql, args)
 
     def verdict(self, comment, *, head=H1, at=0, ticket="7", repo=PROJECT, verdict="REVISE",
-                handled=60, outcome="queued-review-fix"):
+                handled=60, outcome="queued-review-fix", handled_as=None):
         self._write("INSERT INTO verdict_heads (repo, ticket_id, comment_id, head, review_round, posted_at, verdict)"
                     " VALUES (?, ?, ?, ?, 1, ?, ?)", repo, ticket, comment, head, T0 + at, verdict)
         if handled is not None:
             self._write("INSERT INTO handled_times VALUES (?, ?, ?, ?)", repo, ticket, comment, T0 + handled)
             self._write("INSERT INTO handled_comments VALUES (?, ?, ?, ?)", repo, ticket, comment,
-                        outcome or "stale-revise")
-        if outcome is not None and handled is not None:
+                        handled_as or outcome or "stale-revise")
+        if outcome is not None and handled is not None and handled_as is None:
             self._write("INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, ?, ?)",
                         repo, ticket, comment, outcome)
 
@@ -51,7 +51,8 @@ class Snapshot:
                         " (?, ?, 'qa-job', 1, 'head', 1, '[]', ?, 'base', 'codex', 'reported', ?, ?)",
                         f"{run_id}-{lane_attempt}", run_id, head, lane_attempt, T0 + start)
 
-    def fix(self, job_id, comment, *, created, finished=None, attempt=1, head=H1, ticket="7", requeues=()):
+    def fix(self, job_id, comment, *, created, finished=None, attempt=1, head=H1, ticket="7", requeues=(),
+            event="requeued"):
         self._write("INSERT INTO jobs (id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,"
                     " timeout_seconds, generation, attempt, head, state, created_at, last_activity_at, finished_at)"
                     " VALUES (?, ?, ?, ?, 'fix', 'claude', ?, 3600, 1, ?, ?, ?, ?, ?, ?)",
@@ -60,8 +61,8 @@ class Snapshot:
                     None if finished is None else T0 + finished)
         for at in requeues:
             self._write("INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail,"
-                        " recorded_at) VALUES (?, ?, ?, 'fix', 'claude', 'requeued', '', ?)",
-                        job_id, PROJECT, ticket, T0 + at)
+                        " recorded_at) VALUES (?, ?, ?, 'fix', 'claude', ?, '', ?)",
+                        job_id, PROJECT, ticket, event, T0 + at)
 
 
 @pytest.fixture
@@ -144,6 +145,68 @@ def test_later_head_stale_verdict_late_result_and_unfinished_stay_distinct(snap)
         "late_results", "unfinished_qa_runs", "unfinished_fix_jobs", "later_heads",
     )} == {"late_results": 1, "unfinished_qa_runs": 1, "unfinished_fix_jobs": 1, "later_heads": 1}
     assert sum(counts["statuses"].values()) == counts["reviews"] == 6
+
+
+def test_fix_on_another_head_is_not_the_reviews_dispatch(snap):
+    snap.verdict("r1")
+    snap.qa("a", finish=95, result="PASS")
+    snap.fix("wrong", "r1", created=60, finished=80, head=H2)
+
+    counts, reviews = _collect(snap)
+
+    assert reviews["r1"]["status"] == "later-head"
+    assert reviews["r1"]["later_heads"] == (H2,)
+    assert reviews["r1"]["fix_jobs"] == ()
+    assert (counts["fix_jobs"], counts["late_results"]) == (0, 0)
+
+
+def test_head_moved_after_fix_stays_identifiable_and_cancel_is_no_result(snap):
+    snap.verdict("r1", at=0)
+    snap.qa("a", start=0, finish=1691, state="cancelled")
+    snap.fix("f1", "r1", created=1631, finished=1680)
+    snap.verdict("r2", at=1691, head=H2, handled=None)
+    snap.qa("b", head=H2, start=1691)
+
+    counts, reviews = _collect(snap)
+
+    assert reviews["r1"]["status"] == "joined"
+    assert reviews["r1"]["later_heads"] == ()
+    assert reviews["r1"]["later_heads_after_fix"] == (H2,)
+    assert (counts["later_heads"], counts["later_heads_after_fix"]) == (0, 1)
+    assert counts["late_results"] == 0
+
+
+def test_late_result_counts_once_per_run(snap):
+    snap.verdict("r1", at=0)
+    snap.verdict("r2", at=65)
+    snap.qa("a", start=0, finish=230, result="PASS")
+    snap.fix("f1", "r1", created=60, finished=100)
+    snap.fix("f2", "r2", created=90, finished=120)
+
+    counts, _ = _collect(snap)
+
+    assert (counts["qa_runs"], counts["late_results"]) == (1, 1)
+
+
+def test_recorded_duplicate_verdict_is_a_duplicate_review(snap):
+    snap.verdict("r1", at=0)
+    snap.verdict("dup", at=30, handled_as="duplicate-verdict")
+    snap.fix("f1", "r1", created=60, finished=100)
+
+    counts, reviews = _collect(snap)
+
+    assert reviews["dup"]["status"] == "duplicate"
+    assert counts["duplicate_reviews"] == 1
+
+
+@pytest.mark.parametrize("event", ["requeued-link-drop", "released-unstarted", "requeued-usage-limit"])
+def test_same_job_requeue_events_are_restarts(snap, event):
+    snap.verdict("r1")
+    snap.fix("f1", "r1", created=60, finished=300, requeues=(120,), event=event)
+
+    counts, _ = _collect(snap)
+
+    assert (counts["fix_jobs"], counts["fix_restarts"]) == (1, 1)
 
 
 def test_rows_at_or_after_until_are_ignored(snap):

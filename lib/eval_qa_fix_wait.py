@@ -3,12 +3,14 @@
 Input is a frozen read-only snapshot of the dispatcher database. A review is
 one REVISE verdict, keyed by project, work, head and comment. It is accepted
 when the dispatcher handled it, and its fix is eligible when the accepted
-review queued one. QA runs are keyed by `run_id` and fix jobs by job `id`, so a
-run or job shared by two reviews counts once.
+review queued one. A fix job joins only on the review's head. QA runs are keyed
+by `run_id` and fix jobs by job `id`, so a run or job shared by two reviews
+counts once.
 
 A review joins only QA on its own head that had not finished when it was
 posted. QA and verdicts on a different head seen after it are later heads,
-never part of it. Rows at or after `until` are ignored, so a QA run or fix job
+never part of it; those seen before its fix was dispatched are kept apart from
+those seen after. Rows at or after `until` are ignored, so a QA run or fix job
 still open then is unfinished, and a fix created then is not yet dispatched.
 """
 
@@ -26,7 +28,7 @@ from lib.handoff import matching_head
 
 FIX_OUTCOMES = frozenset({"queued-review-fix", "answered-fix"})
 STATUSES = ("joined", "no-qa", "undispatched", "unfinished-qa", "later-head",
-            "not-eligible", "unaccepted", "stale-verdict")
+            "not-eligible", "unaccepted", "stale-verdict", "duplicate")
 _TABLES = ("verdict_heads", "handled_comments", "handled_times", "review_events",
            "qa_runs", "qa_lanes", "jobs", "job_events")
 
@@ -72,6 +74,7 @@ class Review:
     qa_runs: tuple[QaRun, ...]
     fix_jobs: tuple[FixJob, ...]
     later_heads: tuple[str, ...]
+    later_heads_after_fix: tuple[str, ...]
 
 
 def _same(left: str | None, right: str | None) -> bool:
@@ -88,6 +91,8 @@ def _status(handled: str | None, accepted: float | None, outcome: str | None,
         return "unaccepted"
     if handled == "stale-revise":
         return "stale-verdict"
+    if handled == "duplicate-verdict":
+        return "duplicate"
     if outcome not in FIX_OUTCOMES:
         return "not-eligible"
     if later:
@@ -128,7 +133,7 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
     jobs = _rows(connection, """
         SELECT j.ticket_id, j.id, j.action, j.source_comment_id, j.head, j.attempt, j.generation,
                epoch(j.created_at) AS created_at, epoch(j.finished_at) AS finished_at,
-               (SELECT count(*) FROM job_events e WHERE e.job_id = j.id AND e.event IN ('requeued', 'requeued-unstarted')
+               (SELECT count(*) FROM job_events e WHERE e.job_id = j.id AND (e.event LIKE 'requeued%' OR e.event LIKE 'released-%')
                 AND epoch(e.recorded_at) < ?) AS requeues
         FROM jobs j WHERE lower(j.repo) = ? AND epoch(j.created_at) < ?
         ORDER BY epoch(j.created_at), j.id""", stop, project, stop)
@@ -148,10 +153,11 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
         fixes = [FixJob(j["id"], j["head"], j["attempt"], j["generation"], j["created_at"],
                         closed(j["finished_at"]), j["requeues"])
                  for j in jobs if j["ticket_id"] == ticket and j["action"] == "fix"
-                 and j["source_comment_id"] == v["comment_id"]]
+                 and j["source_comment_id"] == v["comment_id"] and _same(j["head"], head)]
         dispatched = fixes[0].created_at if fixes else stop
-        later = list(dict.fromkeys(other for at, other in sorted(seen.get(ticket, ()))
-                                   if posted < at < dispatched and not _same(other, head)))
+        moved = [(at, other) for at, other in sorted(seen.get(ticket, ())) if posted < at and not _same(other, head)]
+        later = list(dict.fromkeys(other for at, other in moved if at < dispatched))
+        after_fix = list(dict.fromkeys(other for at, other in moved if at >= dispatched))
         qa = [QaRun(r["run_id"], r["head"], r["round"], r["attempt"], r["started_at"], end,
                     *((r["result"], r["cause"]) if end is not None else (None, None)), r["lane_retries"])
               for r in runs for end in [closed(r["finished_at"])] if r["ticket_id"] == ticket and _same(r["head"], head)
@@ -160,7 +166,7 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
         outcome = v["outcome"] if accepted is not None else None
         reviews.append(Review(project, ticket, head, v["comment_id"], posted, accepted, outcome,
                               _status(v["handled"], accepted, outcome, qa, fixes, later),
-                              tuple(qa), tuple(fixes), tuple(later)))
+                              tuple(qa), tuple(fixes), tuple(later), tuple(after_fix)))
     return reviews
 
 
@@ -169,19 +175,24 @@ def counts(reviews: Iterable[Review]) -> dict[str, object]:
     runs: dict[str, tuple[str, QaRun]] = {}
     fixes: dict[str, FixJob] = {}
     heads: set[tuple[str, str]] = set()
+    heads_after_fix: set[tuple[str, str]] = set()
+    late: set[str] = set()
     eligible: list[Review] = []
-    duplicate_reviews = duplicate_fixes = late_results = 0
+    duplicate_reviews = duplicate_fixes = 0
     statuses = dict.fromkeys(STATUSES, 0)
     for review in reviews:
         statuses[review.status] += 1
         if review.outcome in FIX_OUTCOMES:
             duplicate_reviews += any(r.work == review.work and _same(r.head, review.head) for r in eligible)
             eligible.append(review)
+        duplicate_reviews += review.status == "duplicate"
         heads.update((review.work, head) for head in review.later_heads)
+        heads_after_fix.update((review.work, head) for head in review.later_heads_after_fix)
         dispatched = review.fix_jobs[0].created_at if review.fix_jobs else math.inf
         for run in review.qa_runs:
             runs.setdefault(run.run_id, (review.work, run))
-            late_results += run.finished_at is not None and run.finished_at > dispatched
+            if run.result is not None and run.finished_at is not None and run.finished_at > dispatched:
+                late.add(run.run_id)
         duplicate_fixes += max(0, sum(job.attempt == 1 for job in review.fix_jobs) - 1)
         fixes.update((job.job_id, job) for job in review.fix_jobs)
     tries: set[tuple[str, str, int, int]] = set()
@@ -198,12 +209,13 @@ def counts(reviews: Iterable[Review]) -> dict[str, object]:
         "qa_restarts": sum(run.attempt > 1 for _, run in runs.values()),
         "lane_retries": sum(run.lane_retries for _, run in runs.values()),
         "unfinished_qa_runs": sum(run.finished_at is None for _, run in runs.values()),
-        "late_results": late_results,
+        "late_results": len(late),
         "fix_jobs": len(fixes),
         "duplicate_fix_jobs": duplicate_fixes,
         "fix_restarts": sum((job.attempt > 1) + job.requeues for job in fixes.values()),
         "unfinished_fix_jobs": sum(job.finished_at is None for job in fixes.values()),
         "later_heads": len(heads),
+        "later_heads_after_fix": len(heads_after_fix),
     }
 
 
