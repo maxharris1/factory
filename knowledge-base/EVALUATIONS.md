@@ -18,6 +18,20 @@ evidence separately.
 | Did QA judge correctly? | Wrong judgments / independently adjudicated assignments | False passes and false failures separately, unassigned scope, missing fixtures, base result and observation gaps |
 | Did knowledge help? | Correct facts found / expected facts on frozen queries, then repeated work per comparable ticket | Stale and foreign hits, empty cases, omitted facts, latency and actual exposure |
 
+## Which provider served a QA job?
+
+The [frozen export](../lib/qa_provider_eval.py) counts every physical attempt.
+`launch_observed` records a launch call by the cutoff. Service requires the
+[worker's acceptance evidence](../lib/qa_cloud.py), a nonempty agent ID and a
+start time by the cutoff. A timeout after acceptance counts as exposure.
+Use `head_served` and `base_served` to distinguish where each provider ran.
+Keep `unknown` separate from `unserved` when comparing results. A report alone
+cannot establish which provider served it.
+
+A rerun preserves the earlier report. The replacement's creation time determines
+when it superseded that report. A null `superseded` means the snapshot cannot
+establish the timing. See the [cutoff and worker tests](../tests/test_qa_provider_eval.py).
+
 ## Which revision passed?
 
 [First-pass approval](../lib/eval_report.py) counts each reviewed PR once. If the
