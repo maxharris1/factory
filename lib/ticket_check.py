@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from markdown_it import MarkdownIt
@@ -29,6 +29,7 @@ from lib.feeder.template import (
 )
 from lib.feeder_gates import Progress, Ref, github_refs, is_main_fix, linear_status, parse_gate_lines
 from lib.journeys import NO_VERIFY, FeatureMap, Journey, map_problems, match_pr_surface, qa_tag
+from lib.split_coverage import _extract_req_tags
 
 CriterionOwner = Literal["review", "qa", "operator"]
 CriterionAssignment = Literal[
@@ -259,6 +260,13 @@ _UI_VISUAL_STATE = re.compile(
     r"does\s+not\s+scroll|no\s+(?:horizontal|sideways)\s+(?:scroll|overflow)|"
     r"spans?\s+the\s+(?:full\s+)?width|"
     r"measures?\s+at\s+least\s+\d+(?:\.\d+)?\s*(?:css\s+)?px)\b)",
+    re.IGNORECASE,
+)
+_UI_VIEW_RESULT = re.compile(
+    r"\bat\s+\d{3,4}\s+wide\b"
+    r"|\b(?:panels?|views?)\s+(?:shows?|displays?|renders?|hides?)\b"
+    r"|\bnotices?\s+(?:appears?|disappears?|is\s+(?:visible|hidden|shown))\b"
+    r"|\b(?:shows?|displays?|renders?)\s+(?:[\w-]+\s+){0,3}notices?\b",
     re.IGNORECASE,
 )
 _UI_WIDGET = re.compile(
@@ -1194,6 +1202,8 @@ def _ui_evidence(text: str) -> str | None:
     verb = _UI_DISPLAY_VERB.search(shown)
     if widget and verb:
         return shown[min(widget.start(), verb.start()):max(widget.end(), verb.end())]
+    if _UI_VIEW_RESULT.search(shown):
+        return shown.strip()
     metric = _ui_metric(plain)
     if metric is None:
         return None
@@ -1217,14 +1227,31 @@ def _format_journey_names(ids: Sequence[str]) -> str:
     return ", ".join(f"`{item}`" for item in ids)
 
 
-def _qa_tag_correction(journeys: Sequence[Journey]) -> str:
+def _qa_tag_correction(
+    journeys: Sequence[Journey], missing: Sequence[str], unreachable: Mapping[str, CriterionPreview]
+) -> str:
+    advice = ["Keep this check as supporting proof."]
+    unpaired = []
+    for req in missing:
+        if check := unreachable.get(req):
+            advice.append(f"For `{req}`, `{check.id}` is {check.qa_gate_reason}.")
+        else:
+            unpaired.append(req)
+    if missing and not unpaired:
+        return " ".join(advice)
+
     if len(journeys) == 1:
         tag = f"tag it `qa({journeys[0].id}):`"
     elif journeys:
         tag = f"tag it `qa(<journey>):` with one of {_format_journey_names([j.id for j in journeys])}"
     else:
         tag = "add a `Features:` journey and tag it `qa(<journey>):`"
-    return f"{tag} to check it live, or prefix `review:` if a deterministic test decides it"
+    advice.append(f"For a separate live check, {tag}.")
+    if unpaired:
+        advice.append("Reuse " + ", ".join(f"`(req: {req})`" for req in unpaired) + ".")
+    else:
+        advice.append("Give both checks the same `(req: <id>)`.")
+    return " ".join(advice)
 
 
 def _qa_gate_mode(factory: FactoryConfig | None) -> QaGateMode | None:
@@ -1233,6 +1260,67 @@ def _qa_gate_mode(factory: FactoryConfig | None) -> QaGateMode | None:
     if factory.qa is None:
         return "off"
     return "block" if factory.qa.gate == "block" else "report"
+
+
+def _review_coverage(
+    items: Sequence[CriterionPreview],
+    journeys: tuple[Journey, ...],
+    qa_mapped_ids: frozenset[str],
+    qa_gate: QaGateMode | None,
+) -> Iterator[CriterionPreview]:
+    claims = []
+    live: dict[str, CriterionPreview] = {}
+    unreachable: dict[str, CriterionPreview] = {}
+    for item in items:
+        tags, text = _extract_req_tags(item.text)
+        reqs = tuple(dict.fromkeys(req for ids, _ in tags for req in ids))
+        claims.append((item, text, reqs))
+        if item.owner == "qa":
+            target = live if item.qa_gate_status == "covered" else unreachable
+            target.update(dict.fromkeys(reqs, item))
+
+    for item, text, reqs in claims:
+        if item.owner != "review":
+            yield item
+            continue
+        text = _AC_PREFIX.sub("", text)
+        inline = _REVIEW_TAG.match(text)
+        claim_text = text[inline.end():] if inline else text
+        evidence = _ui_evidence(claim_text)
+        if evidence is None and item.id not in qa_mapped_ids:
+            yield item
+            continue
+
+        missing = [req for req in reqs if req not in live]
+        if reqs and not missing:
+            links = ", ".join(
+                f"`{req}` via `{live[req].id}` ({_format_journey_names(live[req].journeys or ())})"
+                for req in reqs
+            )
+            yield replace(item, qa_gate_reason=f"supporting review proof for {links}")
+            continue
+
+        if evidence and item.assignment == "review-mapped":
+            evidence = claim_text
+        subject = (
+            f'UI-observable criterion ("{" ".join(evidence.split())}")'
+            if evidence else "criterion mapped to QA in proof notes"
+        )
+        source = "by default"
+        if inline:
+            source = "by the `review:` prefix"
+        elif item.assignment == "review-mapped":
+            source = "by proof mapping"
+        reason = f"{subject} is assigned to review {source} and lacks live proof under `### QA criteria`."
+        if qa_gate == "off":
+            reason += " `factory.md` has QA disabled."
+        else:
+            if qa_gate == "block":
+                reason += " `qa.gate: block` treats this as `[blocking]` in review."
+            elif qa_gate == "report":
+                reason += " `qa.gate: report` notes this in review."
+            reason += f" {_qa_tag_correction(journeys, missing, unreachable)}"
+        yield replace(item, qa_gate_status="uncovered", qa_gate_reason=reason)
 
 
 def _criteria_preview(
@@ -1314,70 +1402,21 @@ def _criteria_preview(
             )
             continue
 
-        inline_review = _REVIEW_TAG.match(criterion_body) is not None
-        if inline_review or criterion_id in review_mapped_ids:
-            out.append(
-                CriterionPreview(
-                    id=criterion_id,
-                    owner="review",
-                    text=item,
-                    journeys=(),
-                    assignment="review-mapped",
-                    qa_gate_status="not-applicable",
-                    qa_gate_reason="explicitly mapped to review proof (not under `### QA criteria`)",
-                )
+        mapped = _REVIEW_TAG.match(criterion_body) is not None or criterion_id in review_mapped_ids
+        out.append(
+            CriterionPreview(
+                id=criterion_id,
+                owner="review",
+                text=item,
+                assignment="review-mapped" if mapped else "review-default",
+                qa_gate_reason=(
+                    "explicitly mapped to review proof (not under `### QA criteria`)"
+                    if mapped else "deterministic non-UI criterion verified by review"
+                ),
             )
-            continue
+        )
 
-        evidence = _ui_evidence(criterion_body)
-        if evidence is not None or criterion_id in qa_mapped_ids:
-            subject = (
-                "criterion mapped to QA in proof notes"
-                if evidence is None
-                else f'UI-observable criterion ("{" ".join(evidence.split())}")'
-            )
-            correction = _qa_tag_correction(journeys)
-            if qa_gate == "block":
-                reason = (
-                    f"{subject} is assigned to review, not under `### QA criteria`; "
-                    f"current `qa.gate: block` treats it as uncovered (`[blocking]` in review); {correction}"
-                )
-            elif qa_gate == "report":
-                reason = (
-                    f"{subject} is assigned to review, not under `### QA criteria`; "
-                    f"current `qa.gate: report` notes it as uncovered in review; {correction}"
-                )
-            elif qa_gate == "off":
-                reason = f"{subject} has no live QA coverage (`factory.md` has QA disabled)"
-            else:
-                reason = (
-                    f"{subject} is assigned to review, not under `### QA criteria`; "
-                    "QA gate will treat it as uncovered unless tagged `qa:` or explicitly mapped"
-                )
-            out.append(
-                CriterionPreview(
-                    id=criterion_id,
-                    owner="review",
-                    text=item,
-                    journeys=(),
-                    assignment="review-default",
-                    qa_gate_status="uncovered",
-                    qa_gate_reason=reason,
-                )
-            )
-        else:
-            out.append(
-                CriterionPreview(
-                    id=criterion_id,
-                    owner="review",
-                    text=item,
-                    journeys=(),
-                    assignment="review-default",
-                    qa_gate_status="not-applicable",
-                    qa_gate_reason="deterministic non-UI criterion verified by review",
-                )
-            )
-
+    out = list(_review_coverage(out, journeys, qa_mapped_ids, qa_gate))
     for index, item in enumerate(ops_items):
         assignment = ops_assignments[index] if index < len(ops_assignments) else "ops-inferred"
         reason = (
@@ -1429,16 +1468,10 @@ def _proof_advisory_warnings(
     advisory: list[TicketFinding] = []
     builder = [item for item in criteria if item.owner != "operator"]
     qa_items = [item for item in criteria if item.owner == "qa"]
-    has_ui_contract = (
-        bool(design_refs)
-        or _has_design_heading(body)
-        or any(
-            item.qa_gate_status == "uncovered"
-            for item in builder
-            if item.owner == "review"
-        )
-    )
     all_review_mapped = bool(builder) and all(item.assignment == "review-mapped" for item in builder)
+    has_ui_contract = any(item.qa_gate_status == "uncovered" for item in builder) or (
+        not all_review_mapped and (bool(design_refs) or _has_design_heading(body))
+    )
 
     if journeys and known_ids is None and not verify_missing:
         names = _format_journey_names([j.id for j in journeys])
@@ -1470,7 +1503,7 @@ def _proof_advisory_warnings(
                         )
                     )
 
-    if has_ui_contract and not all_review_mapped:
+    if has_ui_contract:
         if qa_gate == "off":
             advisory.append(
                 TicketFinding(

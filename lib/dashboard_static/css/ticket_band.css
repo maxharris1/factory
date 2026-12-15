@@ -68,8 +68,9 @@
 .st-page:has(.rv) .tb-band>:not(.tb-open,.tb-strip){display:none}
 .st-page:has(.rv) .tb-open{display:flex;flex:none;align-items:center;padding:0 8px;border:1px solid var(--line-hi);background:var(--field);color:var(--text);font:600 12px var(--mono);cursor:pointer}
 .st-page:has(.rv) .tb-strip{flex:none;flex-wrap:nowrap;overflow:visible}
-.st-page:has(.rv) .tb-cell{display:flex;align-items:center;min-height:44px}
-.st-page:has(.rv) .tb-pick{align-self:stretch;display:flex;align-items:center}
+.st-page:has(.rv) .tb-cell{display:flex;align-items:center;min-height:44px;padding-block:0}
+.st-page:has(.rv) .tb-pick{display:flex;align-items:center;min-height:44px}
+.rr-sheet .tb-toggle{min-height:44px}
 .tb-next-when{flex-basis:100%;min-width:0}
 .tb-act{margin-left:0;min-height:44px}
 .tb-ask-box{font-size:16px}
