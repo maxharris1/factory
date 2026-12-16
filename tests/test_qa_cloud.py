@@ -209,11 +209,15 @@ def _qa_runner_backend(
     monkeypatch: pytest.MonkeyPatch,
     _claude_cli_assets: Path,
 ) -> Iterator[str]:
+    yield from _use_runner_backend(request.param, monkeypatch, _claude_cli_assets)
+
+
+def _use_runner_backend(runner: str, monkeypatch: pytest.MonkeyPatch, assets: Path) -> Iterator[str]:
     module = __import__(__name__, fromlist=["_ACTIVE_CLAUDE_BACKEND"])
-    monkeypatch.setattr(module, "_ACTIVE_CLAUDE_BACKEND", _claude_cli_assets if request.param == "claude-cloud" else None)
-    apis: list[CursorApiFake] | None = [] if request.param == "cursor-cloud" else None
+    monkeypatch.setattr(module, "_ACTIVE_CLAUDE_BACKEND", assets if runner == "claude-cloud" else None)
+    apis: list[CursorApiFake] | None = [] if runner == "cursor-cloud" else None
     monkeypatch.setattr(module, "_CURSOR_APIS", apis)
-    yield str(request.param)
+    yield runner
     for api in apis or ():
         api.close()
 
@@ -988,6 +992,13 @@ def _saved_startup(lab: Lab, row: LaneRow) -> qa_lane_progress.LaneProgress:
     return recorder.load(qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
 
 
+def _assert_private_startup(lab: Lab, runner: str, replay_root: Path) -> None:
+    activity = getattr(lab.fakes[runner], "activity", None)
+    assert isinstance(activity, Activity) and activity.calls == 0
+    assert lane_telemetry(lab) == []
+    assert not list(replay_root.rglob(telemetry.REPLAY_LOG_NAME))
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 @pytest.mark.parametrize("private", [True, False])
 @pytest.mark.parametrize("failure", [StorageError, ValueError, None])
@@ -1134,8 +1145,7 @@ def test_startup_interrupts_show_last_boundary(
         if "doctor-failed" in phases:
             assert result.intervals["doctor"] == 30.0
     if private:
-        assert lab.fakes[runner].activity.calls == 0 and lane_telemetry(lab) == []
-        assert not list(replay_root.rglob(telemetry.REPLAY_LOG_NAME))
+        _assert_private_startup(lab, runner, replay_root)
     else:
         assert stream_records(replay_root, lab) == []
 
@@ -1190,8 +1200,7 @@ def test_final_observation_reads_late_receipts(
         crossed = {"checkout": "checkout", "ready": "boot", "doctor-failed": "doctor"}
         assert all(result.intervals[crossed[p]] == "unknown:implied" for p in phases if p in crossed)
     if private:
-        assert lab.fakes[runner].activity.calls == 0 and lane_telemetry(lab) == []
-        assert not list(replay_root.rglob(telemetry.REPLAY_LOG_NAME))
+        _assert_private_startup(lab, runner, replay_root)
     else:
         assert stream_records(replay_root, lab) == []
 
@@ -1202,17 +1211,26 @@ def test_final_observation_reads_late_receipts(
 def test_final_observation_abandons_a_hanging_listing(
     tmp_path: Path, replay_root: Path, private: bool, end: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from lib import qa_cloud
-
     runner = _backend()
     lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
     lab.storage.objects[_first_live_key(runner, "startup/checkout-start.json")] = receipts["checkout-start"]
     lab.worker.stream_activity()
     lab.storage.objects[_first_live_key(runner, "startup/ready.json")] = receipts["ready"]
+    _end_with_hanging_listing(lab, row, end, monkeypatch)
+    saved = _saved_startup(lab, row)
+    assert (diagnose(saved).stage, saved.observer) == ("checkout-in-progress", "unavailable")
+    assert lab.lanes()[0][3:5] == _CLOSES[end]
+
+
+def _end_with_hanging_listing(lab: Lab, row: LaneRow, end: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib import qa_cloud
+
+    entered = threading.Event()
     release = threading.Event()
     listing = lab.storage.list_keys
 
     def hang(prefix: str) -> list[str]:
+        entered.set()
         release.wait(5)
         return listing(prefix)
 
@@ -1220,13 +1238,66 @@ def test_final_observation_abandons_a_hanging_listing(
     monkeypatch.setattr(lab.storage, "list_keys", hang)
     try:
         began = time.monotonic()
-        _end_lane(lab, row, runner, end)
+        _end_lane(lab, row, row.runner, end)
         assert time.monotonic() - began < 1
+        assert entered.is_set()
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("end", ["timeout", "ended"])
+@pytest.mark.parametrize("case,stage,observer", [
+    ("receipts", "ready-without-doctor", "available"),
+    ("hang", "accepted-observer-unavailable", "unavailable"),
+    ("partial", "checkout-without-boot", "unavailable"),
+    ("wrong-attempt", "checkout-without-boot", "available"),
+    ("corrupt", "checkout-without-boot", "available"),
+])
+def test_final_observation_without_prior_poll(
+    tmp_path: Path, replay_root: Path, private: bool, end: str, case: str, stage: str, observer: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    if case == "wrong-attempt":
+        for phase in ("boot", "ready"):
+            receipts[phase] = json.dumps(json.loads(receipts[phase]) | {"attempt": 2}).encode()
+    elif case == "corrupt":
+        receipts["boot"] += b"x"
+        receipts["ready"] = b"{"
+    for phase in ("checkout-start", "checkout", "boot", "ready"):
+        lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts[phase]
+
+    if case == "partial":
+        fetch = lab.storage.fetch
+
+        def unavailable(key: str, dest: Path, cap: int) -> bool:
+            if key.endswith(("/boot.json", "/ready.json")):
+                raise StorageError(STREAM_SECRET)
+            return fetch(key, dest, cap)
+
+        monkeypatch.setattr(lab.storage, "fetch", unavailable)
+
+    if case == "hang":
+        _end_with_hanging_listing(lab, row, end, monkeypatch)
+    else:
+        _end_lane(lab, row, runner, end)
+
     saved = _saved_startup(lab, row)
-    assert (diagnose(saved).stage, saved.observer) == ("checkout-in-progress", "unavailable")
+    result = diagnose(saved)
+    assert (result.stage, saved.observer) == (stage, observer)
+    assert Milestone.FIRST_ACTIVITY not in saved.observed
+    observable = observer == "available" and runner == "cursor-cloud" and not private
+    assert result.intervals["accept→activity"] == ("unknown:implied" if observable else "unknown:not-observable")
+    if case == "hang":
+        assert set(saved.observed) == {Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED}
+    assert STREAM_SECRET not in str(lab.logs)
     assert lab.lanes()[0][3:5] == _CLOSES[end]
+    assert lab.header()["result"] == "BLOCKED"
+    if private:
+        _assert_private_startup(lab, runner, replay_root)
 
 
 def _restart(lab: Lab) -> None:
