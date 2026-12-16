@@ -176,7 +176,16 @@ def _without_allocation(path: Path, findings: list[Finding]) -> tuple[FactoryCon
         return None, ()
     del qa["allocation"]
     config, _ = parse_factory_md(f"---\n{yaml.safe_dump(data, sort_keys=False)}---\n")
-    return config, errors if config else ()
+    return config, _redacted(errors) if config else ()
+
+
+def _redacted(errors: tuple[str, ...], shown: int = 5) -> tuple[str, ...]:
+    redacted = list(dict.fromkeys(
+        "qa.allocation has an unknown field" if message.startswith("unknown field ") else message
+        for message in errors
+    ))
+    hidden = len(redacted) - shown
+    return (*redacted[:shown], *([f"{hidden} more qa.allocation findings"] if hidden > 0 else []))
 
 
 class SnapshotError(ValueError):

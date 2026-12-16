@@ -1,4 +1,9 @@
+import hashlib
 import json
+import re
+import shlex
+import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -11,7 +16,7 @@ import pytest
 from lib import routing_settings
 from lib.factory_md import QaAllocation, QaConfig, load_factory_md
 from lib.role_router import load_routing_yml
-from scripts.qa_routing_explain import _text, explain
+from scripts.qa_routing_explain import _text, explain, main
 from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, ready, scenarios, verdict
 from tests.test_dispatch_qa import CURSOR_ONLY_R2, _fallback_lab, _publish, _set_allocation
 from tests.test_qa_cloud import Lab
@@ -299,3 +304,100 @@ def test_explain_2_latest_unallocated_head_shows_no_earlier_launch(tmp_path: Pat
     for report in (queued, launched):
         assert report["tickets"][0]["recorded"] is None
         assert "Ticket 1 recorded: none" in _text(report)
+
+
+PRIVATE = "/Users/operator/.ssh/prompt-secret"
+HOSTILE_ALLOCATION = (
+    f"  allocation:\n    revision: 1\n    weights:\n      - {{runner: claude-cloud, weight: 1, '{PRIVATE}': 1}}\n"
+    + "".join(f"      - x{index}\n" for index in range(200))
+)
+DOC = ROOT / "docs/architecture/qa-routing-explain.md"
+
+
+def _fingerprint(folder: Path) -> dict[str, str]:
+    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(folder.iterdir())}
+
+
+def _strings(value: object) -> set[str]:
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, dict):
+        return set().union(*map(_strings, value.values()), set())
+    if isinstance(value, list):
+        return set().union(*map(_strings, value), set())
+    return set()
+
+
+def _forbidden(db: Path, tmp_path: Path) -> set[str]:
+    with closing(sqlite3.connect(db)) as connection:
+        found = {REPO, TICKET, PRIVATE, str(tmp_path), str(Path.home()), ROOT.name}
+        for job_id, raw in connection.execute("SELECT id, detail FROM jobs"):
+            detail = json.loads(raw or "{}")
+            found |= {job_id, detail.get("run_id") or job_id, *_strings(detail.get("live"))}
+            assignment = detail.get("assignment") or {}
+            found |= {assignment.get("assignment_id") or job_id, assignment.get("policy_version") or job_id}
+        for row in connection.execute("SELECT lane_id, run_id, agent_id, agent_url FROM qa_lanes"):
+            found |= {value for value in row if value}
+    return found - {"ac-1", "demo"}
+
+
+def _doc_usage() -> tuple[list[str], str]:
+    blocks = re.findall(r"```(?:sh|text)\n(.*?)```", DOC.read_text(), re.S)
+    [command] = [line for line in blocks[1].splitlines() if "qa_routing_explain.py" in line]
+    return shlex.split(command), blocks[2]
+
+
+def test_explain_3_read_only_bounded_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    lab, _original = _fallback_lab(tmp_path / "lab")
+    lab.tick(4)
+    _set_allocation(lab, CURSOR_ONLY_R2)
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    db = snapshot_with_mix(lab.run.queue.path, snapshot / "snapshot.db")
+    shutil.copy(ROOT / "config/routing.yml", snapshot / "routing.yml")
+    (snapshot / "factory.md").write_text(_with_qa(FACTORY, "  allocation:\n    revision: 2\n    weights: "
+        "[{runner: claude-cloud, weight: 0}, {runner: cursor-cloud, weight: 100}]\n"))
+    (snapshot / "hostile.md").write_text(_with_qa(FACTORY, HOSTILE_ALLOCATION))
+    with closing(sqlite3.connect(db)) as connection:
+        counts = [connection.execute(f"SELECT count(*) FROM {table}").fetchone() for table in ("jobs", "qa_runs", "qa_lanes")]
+    forbidden = _forbidden(db, tmp_path)
+    before = _fingerprint(snapshot)
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("explainer made a live call")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    tickets = [arg for number in [TICKET, *map(str, range(1, 20))] for arg in ("--ticket", number)]
+    outputs = []
+    for factory, code in (("factory.md", 0), ("hostile.md", 1)):
+        for output in ("text", "json"):
+            argv = ["--factory-md", str(snapshot / factory), "--routing", str(snapshot / "routing.yml"),
+                    "--db", str(db), "--repo", REPO, *tickets, "--format", output]
+            assert main(argv) == code
+            captured = capsys.readouterr()
+            assert not captured.err
+            outputs.append(captured.out)
+    monkeypatch.undo()
+
+    assert _fingerprint(snapshot) == before
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as connection:
+        assert [connection.execute(f"SELECT count(*) FROM {table}").fetchone() for table in ("jobs", "qa_runs", "qa_lanes")] == counts
+    assert "Ticket 1 recorded: assigned claude-cloud | actual cursor-cloud | reason launch-usage-limit" in outputs[0]
+    hostile = json.loads(outputs[3])
+    assert hostile["policy"] == "invalid"
+    assert "qa.allocation has an unknown field" in hostile["policy_findings"]
+    for out in outputs:
+        assert len(out.encode()) <= 4096 and len(out.splitlines()) <= 80, (len(out), out)
+        assert not [value for value in forbidden if value in out]
+
+    command, sample = _doc_usage()
+    assert command[:2] == ["python3", "scripts/qa_routing_explain.py"]
+    usage = subprocess.run(
+        [sys.executable, ROOT / command[1], *command[2:]], text=True, capture_output=True, cwd=snapshot,
+    )
+    assert usage.returncode == 0, usage.stderr
+    assert usage.stdout == sample
+    assert _fingerprint(snapshot) == before

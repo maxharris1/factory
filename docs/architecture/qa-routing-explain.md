@@ -1,0 +1,57 @@
+# Explaining a QA runner choice
+
+The saved QA share in routing settings does not choose the cloud QA runner. The
+dispatcher uses `qa.allocation` when `factory.md` has one. Otherwise it uses the
+first entry in `qa.runners`.
+[`scripts/qa_routing_explain.py`](../../scripts/qa_routing_explain.py) shows the
+saved shares beside the dispatcher's prediction for each ticket and any recorded
+assignment. Run it before changing routing.
+
+## Usage
+
+Copy the worker database to a standalone file first. The explainer refuses
+`$ORCH_DB` itself and any file with `-wal`, `-shm` or `-journal` files next to it.
+
+```sh
+sqlite3 "$ORCH_DB" ".backup snapshot.db"
+```
+
+From the repository root, pass trusted project config, the snapshot, the
+repository and up to 20 tickets:
+
+```sh
+python3 scripts/qa_routing_explain.py --factory-md factory.md --db snapshot.db --repo maxharris1/factory --ticket 763
+```
+
+With a 40/30/30 saved mix and a `qa.allocation` revision 2 that sends every new
+ticket to Cursor, a ticket that already moved from Claude to Cursor prints:
+
+```text
+Requested QA shares (routing v1): claude 30%, cursor 40%, gemini 30%
+The saved QA shares do not select the cloud QA runner.
+Policy: qa.allocation r2 | qa.gate: block
+1. claude-cloud: fallback (model unknown)
+2. cursor-cloud: eligible (model unknown)
+codex: unsupported
+gemini: unsupported
+Ticket 1 predicted primary: cursor-cloud | fallbacks: claude-cloud
+Ticket 1 recorded: assigned claude-cloud | actual cursor-cloud | reason launch-usage-limit | state terminal | same policy: no
+```
+
+Add `--format json` for the same fields as JSON. The exit code is `0` when the
+policy is valid, `1` when `qa.allocation` is invalid (the report still prints the
+dispatcher's `qa.runners` fallback) and `2` for bad arguments or unreadable input.
+
+## Guarantees
+
+- It is read-only. It opens the snapshot with `mode=ro&immutable=1`, writes no
+  rows or files, starts no process and opens no network connection.
+- The output is bounded. There are at most 20 tickets and a fixed runner list.
+  It shows at most 5 policy findings and a count of the rest.
+- The output is redacted. Tickets are labelled by argument position. It never
+  prints the repository, ticket, job, run, assignment or agent ids, the policy
+  digest, paths or QA prompt steps. An unknown `qa.allocation` key is reported
+  without its text.
+
+[`test_explain_3_read_only_bounded_redacted`](../../tests/test_qa_routing_explain.py)
+checks these guarantees and runs the usage command above as written.
