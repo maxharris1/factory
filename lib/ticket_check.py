@@ -622,9 +622,15 @@ _STATE_OUTCOME_OBJECT = (
 )
 _STATE_OUTCOME = re.compile(
     r"\b(?:omit(?:s|ted)?|drops?|hides?|leaves?\s+out|suppress(?:es)?|no\s+longer\s+(?:shows?|offers?)|"
-    r"shows?|displays?|renders?|surfaces?|distinguish(?:es)?)\s+"
+    r"shows?|displays?|renders?|surfaces?|distinguish(?:es)?|has|have|contains?|includes?)\s+"
     rf"(?:(?:the|a|an|any|its|their)\s+)?(?P<object>{_STATE_OUTCOME_OBJECT})"
-    rf"|\b(?P<subject>{_STATE_OUTCOME_OBJECT})\s+(?:is|are)\s+(?:omitted|hidden|dropped|suppressed|not\s+shown)\b",
+    rf"|\b(?P<subject>{_STATE_OUTCOME_OBJECT})\s+(?:is|are)\s+"
+    r"(?:omitted|hidden|dropped|suppressed|absent|missing|not\s+(?:shown|displayed|rendered|present|visible))\b",
+    re.IGNORECASE,
+)
+_UI_ACTION = re.compile(
+    r"\b(?P<verb>click|tap|press|select|choose|toggle|submit|hover)(?:s|es|ed|ped|ing|ping)?\s+"
+    r"(?:on\s+|over\s+)?(?:(?:the|a|an)\s+)?(?P<target>`[^`]+`|\"[^\"]+\"|'[^']+'|[\w-]+)",
     re.IGNORECASE,
 )
 _OMISSION_VERB = re.compile(r"(?:omit|drop|hide|leave|suppress|no\s+longer)", re.IGNORECASE)
@@ -1623,33 +1629,50 @@ def _observed(outcome: re.Match[str], text: str) -> tuple[bool, str]:
     return shown, " ".join([*words[:-1], words[-1].removesuffix("s")])
 
 
-def _states_in(text: str) -> Iterator[str]:
+def _states_in(text: str) -> Iterator[tuple[int, str]]:
     for match in _RECOVERY_STATE.finditer(text):
         if not _STATE_NEGATION.search(text[:match.start()]):
-            yield str(match.lastgroup)
+            yield match.start(), str(match.lastgroup)
+
+
+def _actions_in(text: str) -> frozenset[tuple[str, str]]:
+    return frozenset(
+        (match.group("verb").lower(), match.group("target").strip("`\"'").lower()) for match in _UI_ACTION.finditer(text)
+    )
+
+
+def _bound_outcomes(text: str) -> Iterator[tuple[str | None, frozenset[tuple[str, str]], bool, str]]:
+    """Each outcome with the state it follows (else the first after it) and the actions since the previous outcome."""
+    states = list(_states_in(text))
+    previous_end = 0
+    for match in _STATE_OUTCOME.finditer(text):
+        before = [state for pos, state in states if pos < match.start()]
+        state = before[-1] if before else next((state for pos, state in states if pos >= match.end()), None)
+        yield (state, _actions_in(text[previous_end:match.start()]), *_observed(match, text))
+        previous_end = match.end()
 
 
 @dataclass(frozen=True)
 class _StateOutcome:
     state: str
     phrase: str
+    actions: frozenset[tuple[str, str]]
     shown: bool
     result: str
 
     def reached_by(self, pass_text: str) -> bool:
-        return self.state in _states_in(pass_text) and any(
-            _observed(match, pass_text) == (self.shown, self.result) for match in _STATE_OUTCOME.finditer(pass_text)
-        )
+        return (self.state, self.actions, self.shown, self.result) in _bound_outcomes(pass_text)
 
 
 def _state_outcome(text: str) -> _StateOutcome | None:
     if _STATIC_SURFACE.search(text) or _BACKEND_ASSERTION.search(text):
         return None
     outcome = _STATE_OUTCOME.search(text)
-    state = next(_states_in(text), None)
+    state = next(_states_in(text), (0, None))[1]
     if outcome is None or state is None:
         return None
-    return _StateOutcome(state, " ".join(outcome.group(0).split()), *_observed(outcome, text))
+    phrase = " ".join(outcome.group(0).split())
+    return _StateOutcome(state, phrase, _actions_in(text[:outcome.start()]), *_observed(outcome, text))
 
 
 def _clause_negated_at(clause: str, state: str, pos: int, end: int) -> bool:

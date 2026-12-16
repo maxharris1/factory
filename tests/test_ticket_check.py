@@ -3484,8 +3484,23 @@ _MATCHED_DEAD_LINK = (
         _MATCHED_DEAD_LINK.replace("confirm the page shows no archive link", "click the archive link to download logs"),
         _MATCHED_DEAD_LINK.replace("shows no archive link", "shows no archive badge"),
         _MATCHED_DEAD_LINK.replace("shows no archive link", "does not omit the archive link"),
+        _MATCHED_DEAD_LINK.replace("the page shows no archive link", "the page has the archive link"),
+        _MATCHED_DEAD_LINK.replace("the page shows no archive link", "the archive link is not absent"),
+        _MATCHED_DEAD_LINK.replace(
+            "Open a pruned run and confirm the page shows no archive link.",
+            "Open a pruned run and confirm the page shows the archive link. "
+            "Open an expired run and confirm the page shows no archive link.",
+        ),
+        _MATCHED_DEAD_LINK.replace(
+            "Open a pruned run and confirm the page shows no archive link.",
+            "Open a pruned run and confirm the page shows the archive link, "
+            "then open an expired run and confirm the page shows no archive link.",
+        ),
     ],
-    ids=["opposite-result", "different-action", "different-object", "negated-omission"],
+    ids=[
+        "opposite-result", "different-action", "different-object", "negated-omission",
+        "has-the-link", "not-absent", "state-and-result-in-separate-sentences", "state-and-result-in-separate-clauses",
+    ],
 )
 def test_a_pass_test_with_a_different_action_or_result_does_not_clear_the_warning(live: str) -> None:
     res = _assert_parser_parity(_pairing_draft(live, _DEAD_LINK), factory=_blocking_factory(), feature_ids=(_RUN,))
@@ -3498,8 +3513,11 @@ def test_a_pass_test_with_a_different_action_or_result_does_not_clear_the_warnin
     [
         _MATCHED_DEAD_LINK.replace("confirm the page shows no archive link", "confirm the page omits the archive link"),
         _MATCHED_DEAD_LINK.replace("shows no archive link", "does not show the archive link"),
+        _MATCHED_DEAD_LINK.replace("the page shows no archive link", "the page has no archive link"),
+        _MATCHED_DEAD_LINK.replace("the page shows no archive link", "the archive link is absent"),
+        _MATCHED_DEAD_LINK.replace("the page shows no archive link", "the archive link is missing"),
     ],
-    ids=["omits", "does-not-show"],
+    ids=["omits", "does-not-show", "has-no", "is-absent", "is-missing"],
 )
 def test_an_equivalent_omission_phrase_clears_the_warning(live: str) -> None:
     res = _assert_parser_parity(_pairing_draft(live, _DEAD_LINK), factory=_blocking_factory(), feature_ids=(_RUN,))
@@ -3542,3 +3560,47 @@ def test_a_matching_pass_test_clears_the_warning_in_any_order(order: tuple[str, 
     assert res.to_dict()["proof_assignments"]["uncovered"] == []
     [review] = res.review_criteria
     assert review.qa_gate_reason and "`archive-link` via `ac-2`" in review.qa_gate_reason
+
+
+@pytest.mark.parametrize(
+    ("live", "uncovered"),
+    [
+        (
+            "Open an expired run and confirm the page shows the archive link. "
+            "Open a pruned run and confirm the page shows no archive link.",
+            [],
+        ),
+        (
+            "Open an expired run and confirm the page shows the archive link, "
+            "then open a pruned run and confirm the page shows no archive link.",
+            [],
+        ),
+    ],
+    ids=["matched-second-sentence", "matched-second-clause"],
+)
+def test_a_pass_test_binds_each_result_to_the_state_it_follows(live: str, uncovered: list[str]) -> None:
+    pass_test = f"ac-2: qa({_RUN}): {live} (req: archive-link, proof: live)"
+    res = _assert_parser_parity(_pairing_draft(pass_test, _DEAD_LINK), factory=_blocking_factory(), feature_ids=(_RUN,))
+
+    assert res.to_dict()["proof_assignments"]["uncovered"] == uncovered
+
+
+_RETRY_CLAIM = (
+    "ac-7: review: During session recovery click Retry and verify the dashboard shows a temporary failure. "
+    "(req: recovery, proof: page-test)"
+)
+
+
+@pytest.mark.parametrize(
+    ("action", "uncovered"),
+    [("click Retry", []), ("click Cancel", ["ac-7"]), ("wait", ["ac-7"])],
+    ids=["same-action", "different-action", "no-action"],
+)
+def test_a_pass_test_must_take_the_same_explicit_action(action: str, uncovered: list[str]) -> None:
+    live = (
+        f"ac-2: qa({_RUN}): During session recovery {action} and verify the dashboard shows a temporary failure. "
+        "(req: recovery, proof: live)"
+    )
+    res = _assert_parser_parity(_pairing_draft(live, _RETRY_CLAIM), factory=_blocking_factory(), feature_ids=(_RUN,))
+
+    assert res.to_dict()["proof_assignments"]["uncovered"] == uncovered
