@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -57,8 +58,8 @@ from lib.qa_runners import (
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, check_brief
 from lib.qa_storage import (
-    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, LaneLinks, Storage, StorageError,
-    StoredObject, lane_prefix, links_for_lane, pack_key, run_prefix,
+    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, UPLOAD_LAUNCH_ALLOWANCE, LaneLinks,
+    Storage, StorageError, StoredObject, lane_prefix, links_for_lane, pack_key, run_prefix,
 )
 from lib.role_context import KnowledgeContext, read_knowledge
 
@@ -905,6 +906,15 @@ class RunPlan:
 
 def _deadline(plan: RunPlan, row: LaneRow) -> float:
     return row.started_at + plan.qa.timeout_minutes * 60
+
+
+def _upload_window_shortfall(row: LaneRow, accepted_at: float) -> str | None:
+    if row.launch_called_at is None or (launch := accepted_at - row.launch_called_at) <= UPLOAD_LAUNCH_ALLOWANCE:
+        return None
+    return (
+        f"lane {row.lane_no} ({row.lane_id}): launch {math.ceil(launch)}s exceeds the {UPLOAD_LAUNCH_ALLOWANCE}s "
+        f"upload allowance; uploads may expire up to {math.ceil(launch - UPLOAD_LAUNCH_ALLOWANCE)}s before the deadline"
+    )
 
 
 @dataclass(frozen=True)
@@ -2135,7 +2145,12 @@ class QaWorker:
                     0 if self._streams_activity(runner) else None, row.lane_id,
                 ),
             ).rowcount
+            shortfall = _upload_window_shortfall(row, accepted_at) if updated == 1 else None
+            if shortfall is not None:
+                record_job_event(connection, row.job_id, "qa-upload-window-short", shortfall, accepted_at)
             connection.commit()
+        if shortfall is not None:
+            self.log(f"qa lane {row.lane_no} of {row.run_id}: {shortfall}")
         if updated == 1:
             row = replace(
                 row, agent_id=launched.agent_id, agent_url=launched.url, state="running", started_at=accepted_at,

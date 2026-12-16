@@ -20,7 +20,11 @@ from lib.qa_storage import (
     CHECKPOINT_IMAGE_CAP,
     CHECKPOINT_NOTE_CAP,
     RESULT_CAP,
+    STARTUP_RECEIPT_CAP,
+    UPLOAD_LAUNCH_ALLOWANCE,
     VERDICT_CAP,
+    _FETCH_EXPIRES,
+    _MAX_EXPIRES,
     LaneLinks,
     S3Storage,
     StorageError,
@@ -125,9 +129,39 @@ def test_ac1_links_for_lane_signs_three_capped_uploads_and_one_download_per_pack
     ]
     assert [link.max_bytes for link in uploads] == [1024 * 1024, 500 * 1024 * 1024, 4096]
     assert (RESULT_CAP, BUNDLE_CAP, VERDICT_CAP) == (1024 * 1024, 500 * 1024 * 1024, 4096)
-    assert [link.expires_s for link in uploads] == [1800, 1800, 1800]
+    assert [link.expires_s for link in uploads] == [1800 + UPLOAD_LAUNCH_ALLOWANCE] * 3
     assert [(link.key, link.expires_s) for link in links.packs] == [("packs/pack-a", 1800),
                                                                     ("packs/pack-b", 1800)]
+
+
+def test_lane_uploads_use_bounded_launch_allowance_and_downloads_stay_unchanged():
+    assert (UPLOAD_LAUNCH_ALLOWANCE, _FETCH_EXPIRES) == (300, 300)
+    links = links_for_lane("run-42", 3, ["pack-a"], 1800, storage=_storage(), repo="acme/widgets",
+                           scenario_ids=["qa-1"], include_startup=True)
+    prefix = "qa/widgets/run-42/lane-3/"
+    uploads = [links.result, links.bundle, links.verdict, links.checkpoints[0].image, links.checkpoints[0].note,
+               *(s.link for s in links.startup)]
+    assert [(link.key.removeprefix(prefix), link.max_bytes) for link in uploads[:5]] == [
+        ("result.json", RESULT_CAP), ("bundle.tar.gz", BUNDLE_CAP), ("verdict.json", VERDICT_CAP),
+        ("live/qa-1.png", CHECKPOINT_IMAGE_CAP), ("live/qa-1.json", CHECKPOINT_NOTE_CAP),
+    ]
+    assert {link.max_bytes for link in uploads[5:]} == {STARTUP_RECEIPT_CAP}
+    for link in uploads:
+        assert link.expires_s == 1800 + UPLOAD_LAUNCH_ALLOWANCE
+        policy = json.loads(base64.b64decode(link.fields["policy"]))
+        assert policy["expiration"] == "2026-11-17T13:05:05Z"
+        assert {"key": link.key} in policy["conditions"]
+        assert ["content-length-range", 0, link.max_bytes] in policy["conditions"]
+    [pack] = links.packs
+    assert (pack.key, pack.expires_s) == ("packs/pack-a", 1800)
+    assert dict(parse_qsl(urlsplit(pack.url).query))["X-Amz-Expires"] == "1800"
+
+    for bad in (0, -100, True, _MAX_EXPIRES - UPLOAD_LAUNCH_ALLOWANCE + 1):
+        storage = FakeStorage()
+        with pytest.raises(ValueError, match="expires_s"):
+            links_for_lane("run-42", 3, ["pack-a"], bad, storage=storage, repo="acme/widgets",
+                           scenario_ids=["qa-1"], include_startup=True)
+        assert storage.signed == []
 
 
 @pytest.mark.parametrize("bad", ["../x", "a/b", "..", "."])
@@ -153,7 +187,7 @@ def test_ac1_checkpoint_links_sign_one_capped_image_and_note_per_scenario():
     ]
     assert [(i.max_bytes, n.max_bytes) for i, n in pairs] == [(2 * 1024 * 1024, 4096)] * 2
     assert (CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP) == (2 * 1024 * 1024, 4096)
-    assert {link.expires_s for pair in pairs for link in pair} == {1800}
+    assert {link.expires_s for pair in pairs for link in pair} == {1800 + UPLOAD_LAUNCH_ALLOWANCE}
 
 
 def test_ac1_checkpoint_post_policy_pins_key_and_size():
@@ -163,7 +197,7 @@ def test_ac1_checkpoint_post_policy_pins_key_and_size():
 
     for link, key, cap in ((image, "live/qa-1.png", 2097152), (note, "live/qa-1.json", 4096)):
         policy = json.loads(base64.b64decode(link.fields["policy"]))
-        assert policy["expiration"] == "2026-11-17T12:35:05Z"
+        assert policy["expiration"] == "2026-11-17T12:40:05Z"
         assert {"key": f"qa/widgets/run-42/lane-3/{key}"} in policy["conditions"]
         assert ["content-length-range", 0, cap] in policy["conditions"]
 
@@ -361,7 +395,7 @@ def test_verdict_post_policy_pins_key_size_and_expiry():
     link = links_for_lane("run-42", 3, [], 300, storage=_storage(), repo="acme/widgets").verdict
     policy = json.loads(base64.b64decode(link.fields["policy"]))
 
-    assert policy["expiration"] == "2026-11-17T12:35:05Z"
+    assert policy["expiration"] == "2026-11-17T12:40:05Z"
     assert {"key": "qa/widgets/run-42/lane-3/verdict.json"} in policy["conditions"]
     assert ["content-length-range", 0, 4096] in policy["conditions"]
 
