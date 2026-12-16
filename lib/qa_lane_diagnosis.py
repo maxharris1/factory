@@ -905,12 +905,18 @@ def _spacing_outcomes(attempts: Sequence[tuple[str, str | None]]) -> SpacingOutc
     )
 
 
+def _known_retry(observations: Iterable[dict]) -> bool:
+    return any(type(o.get("attempt")) is int and o["attempt"] > 1 for o in observations)
+
+
 def _first_attempts(
-    attempts: Sequence[_ResolvedAttempt], progress: Mapping[tuple[str, str], list[_ProgressEntry]],
+    attempts: Sequence[_ResolvedAttempt],
+    by_lane: Mapping[str, Mapping[str, dict]],
+    progress: Mapping[tuple[str, str], list[_ProgressEntry]],
 ) -> set[str]:
     firsts, seen = set(), set()
     for attempt in sorted(attempts, key=lambda a: (a.start is None, a.start or 0, a.id)):
-        if attempt.lane in seen:
+        if attempt.lane in seen or _known_retry(by_lane[attempt.id].values()):
             continue
         seen.add(attempt.lane)
         if all(entry[0].attempt == 1 for entry in progress.get((attempt.id, attempt.runner), [])):
@@ -931,7 +937,7 @@ def _assess_launch_spacing(
         raise EvalLaneHealthError("launch spacing must be a positive finite number of seconds")
     start, stop = _epoch(since), _epoch(until)
     agreed = _agreed_progress(progress, at=math.nextafter(stop, -math.inf))
-    firsts = _first_attempts(attempts, progress)
+    firsts = _first_attempts(attempts, by_lane, progress)
     launches: dict[str, Counter[float]] = defaultdict(Counter)
     accepted: dict[str, list[tuple[_ResolvedAttempt, float | None]]] = defaultdict(list)
     totals: Counter[str] = Counter()
@@ -1539,6 +1545,7 @@ def _query_qa_lanes(
         activity_expr = "l.activity_polls" if has_activity else "NULL AS activity_polls"
         launch_expr = "l.launch_called_at" if "launch_called_at" in lane_cols else "NULL"
         agent_expr = "length(trim(l.agent_id)) > 0" if "agent_id" in lane_cols else "NULL"
+        attempt_expr = "l.attempt" if "attempt" in lane_cols else "NULL"
         rows = conn.execute(
             f"""
             SELECT
@@ -1555,6 +1562,7 @@ def _query_qa_lanes(
                 l.reason,
                 {launch_expr} AS launch_called_at,
                 {agent_expr} AS has_agent_id,
+                {attempt_expr} AS attempt,
                 {activity_expr}
             FROM qa_lanes AS l
             JOIN qa_runs AS r ON r.run_id = l.run_id
@@ -1614,6 +1622,7 @@ def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> l
             "timing_source": "qa_lanes",
             "launch_called_at": _finite_float(row["launch_called_at"]),
             "has_agent_id": bool(row["has_agent_id"]),
+            "attempt": row["attempt"],
             "state": str(row["state"]),
             "reason": row["reason"],
             "at": at,
