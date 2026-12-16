@@ -465,6 +465,24 @@ def test_bucket_deleted_run_notice_follows_the_local_folder(
     assert not {"img", "video"} & set(page.tags)
 
 
+@pytest.mark.parametrize("pruned_at", [None, 1.0])
+@pytest.mark.parametrize("name", [RESULT_NAME, MANIFEST_NAME])
+def test_manifests_left_after_recycle_still_stream(
+    db: sqlite3.Connection, root: Path, name: str, pruned_at: float | None,
+) -> None:
+    run = collect_run(root)
+    strip_to_manifests(run)
+    _row(db, RUN, str(run), pruned_at=pruned_at)
+
+    with serve_qa(_db_path(db), root, RUN, ()) as page:
+        assert isinstance(page, QaPage)
+    with serve_qa(_db_path(db), root, RUN, ("lane-1", name)) as lane:
+        assert isinstance(lane, QaFile)
+        assert lane.handle.read() == (run / "lane-1" / name).read_bytes()
+
+    assert MANIFESTS_ONLY in Page(page.html).text
+
+
 def test_retained_run_with_a_missing_file(db: sqlite3.Connection, root: Path, present: Path) -> None:
     present.joinpath(*SHOT).unlink()
 

@@ -905,18 +905,19 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     run_fd = _open_run(root_fd, parts)
     if run_fd is not None:
         stack.callback(os.close, run_fd)
+        if lane_parts:
+            try:
+                handle = stack.enter_context(_open_file(run_fd, lane_parts))
+            except OSError:
+                pass
+            else:
+                return QaFile(handle, os.fstat(handle.fileno()).st_size)
     notice = evidence_notice(evidence_status(evidence_dir, context.state, local_evidence(run_fd)), context.state)
     if notice is not None:
         return QaPage(status_page(run_id, notice, context))
-    if not lane_parts:
-        return QaPage(run_page(run_fd, run_id, context))
-    if run_fd is None:
+    if lane_parts:
         return QaMissing("file")
-    try:
-        handle = stack.enter_context(_open_file(run_fd, lane_parts))
-    except OSError:
-        return QaMissing("file")
-    return QaFile(handle, os.fstat(handle.fileno()).st_size)
+    return QaPage(run_page(run_fd, run_id, context))
 
 
 @contextmanager
