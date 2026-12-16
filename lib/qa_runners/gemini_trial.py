@@ -396,17 +396,19 @@ def _outside_hashes(paths: tuple[Path, ...]) -> set[str]:
     return hashes
 
 
-def _blinding_violation(ws: TrialWorkspace) -> bool:
+def _blinding_violation(ws: TrialWorkspace, *, brief: str | None = None) -> bool:
     if not ws.outside:
         return False
     worker_forms = _path_forms(ws.worker_root)
     outside_forms = [form for path in ws.outside for form in _path_forms(path)]
     if any(_overlap(w, o) for w in worker_forms for o in outside_forms):
         return True
-    if not os.path.lexists(ws.worker_root):
-        return False
     try:
         forbidden = _outside_hashes(ws.outside)
+        if brief is not None and forbidden and hashlib.sha256(brief.encode("utf-8")).hexdigest() in forbidden:
+            return True
+        if not os.path.lexists(ws.worker_root):
+            return False
         root_stat = ws.worker_root.lstat()
         if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
             return False
@@ -440,12 +442,15 @@ def preflight(ws: TrialWorkspace, lane: Lane, environ: Mapping[str, str] | None 
         refusals.append("browser-absent")
     if not (_worker_isolated(ws, env) and _checkout_immutable(ws.checkout, ws.revision)):
         refusals.append("isolation-missing")
-    if _blinding_violation(ws):
+    blinding_failed = _blinding_violation(ws, brief=lane.brief)
+    if blinding_failed:
         refusals.append("blinding-violation")
     try:
         ws.reset_fixture()
     except Exception:
         refusals.append("fixture-reset-failed")
+    if not blinding_failed and _blinding_violation(ws, brief=lane.brief):
+        refusals.append("blinding-violation")
     return tuple(refusals)
 
 
@@ -541,6 +546,8 @@ def run_arm(
     stream_path = ws.evidence / "stream.jsonl"
     try:
         inv = _prepare_worker_files(ws, lane, env)
+        if _blinding_violation(ws):
+            return ArmRun(refusals=("blinding-violation",), returncode=None, reported_model=None, stream_path=None)
         resolved_root = ws.worker_root.resolve(strict=True)
         stdin_file = _open_isolated_file(inv.stdin_path, resolved_root / "brief.md", write=False)
         try:
@@ -875,6 +882,8 @@ class GeminiTrialRunner:
                 st = root.lstat()
             except OSError as exc:
                 raise LaunchFailed("isolation-missing") from exc
+            if _blinding_violation(ws):
+                raise LaunchFailed("blinding-violation")
             nonce = secrets.token_hex(12)
             now = self.clock()
             rec = _Attempt(
@@ -900,7 +909,7 @@ class GeminiTrialRunner:
             rec.save(directory)
             return rec.launched(adopted=False)
 
-    def _status(self, directory: int, rec: _Attempt) -> AgentStatus:
+    def _status(self, directory: int, rec: _Attempt, *, teardown: bool = True) -> AgentStatus:
         if rec.state == "shutdown-unknown":
             raise RunnerOutage(f"shutdown-unknown: {rec.agent_id}")
         if rec.state in ("reserved", "ambiguous"):
@@ -908,7 +917,7 @@ class GeminiTrialRunner:
         if rec.state == "torn-down" or rec.outcome == "completed":
             return "ended"
         if not rec.started_at <= self.clock() < rec.deadline_at:
-            self._stop_record(directory, rec, "timeout")
+            self._stop_record(directory, rec, "timeout", remove_root=teardown)
             return "ended"
         try:
             poll = self.transport.poll(rec.handle)
@@ -953,7 +962,20 @@ class GeminiTrialRunner:
             else:
                 rec.reported_model = _reported_model(rec.stream) or rec.reported_model
 
-    def _stop_record(self, directory: int, rec: _Attempt, outcome: Outcome) -> None:
+    def _finish_teardown(self, directory: int, rec: _Attempt) -> None:
+        if self._worker_present(rec):
+            _remove_worker_tree(rec.worker_root)
+        rec.state = "torn-down"
+        rec.save(directory)
+
+    def _stop_record(
+        self,
+        directory: int,
+        rec: _Attempt,
+        outcome: Outcome,
+        *,
+        remove_root: bool = True,
+    ) -> None:
         if rec.state == "torn-down":
             return
         rec.outcome = rec.outcome or outcome
@@ -969,19 +991,17 @@ class GeminiTrialRunner:
             raise RunnerOutage(f"shutdown-unknown: {rec.agent_id}")
         self._snapshot(rec)
         rec.save(directory)
-        if self._worker_present(rec):
-            _remove_worker_tree(rec.worker_root)
-        rec.state = "torn-down"
-        rec.save(directory)
+        if remove_root:
+            self._finish_teardown(directory, rec)
 
-    def _result(self, directory: int, rec: _Attempt) -> AttemptResult:
-        status = self._status(directory, rec)
-        if rec.state != "torn-down":
+    def _result(self, directory: int, rec: _Attempt, *, teardown: bool = True) -> AttemptResult:
+        status = self._status(directory, rec, teardown=teardown)
+        if rec.state == "started":
             self._snapshot(rec)
             if status == "running":
                 if rec.reported_model in (None, NEON_LOW):
                     raise RunnerOutage("attempt-running")
-                self._stop_record(directory, rec, "cancelled")
+                self._stop_record(directory, rec, "cancelled", remove_root=teardown)
             else:
                 rec.save(directory)
         assert rec.outcome is not None
@@ -1070,32 +1090,38 @@ class GeminiTrialRunner:
                 raise LaunchFailed("identity-mismatch")
             rec = records[agent_id]
             dest = self._validate_out_dir(out_dir, rec, records)
-            attempt = self._result(directory, rec)
-            root = Path(rec.worker_root)
-            files = _read_evidence_files(root) if self._worker_present(rec) else {}
-            probes = tuple(name for name, needed in qa_capabilities.describe(qa, browser=True).items() if needed)
-            job = ProbeJob(lane=rec.lane_id, run_id=run_id, runner=_OBSERVATION_RUNNER, probes=probes)
-            observations = read_observations(job, files.get("observations.jsonl", b""), qa, browser=True)
-            result_status = _result_status(files.get("stream.jsonl", b""))
-            env_manifest = self._build_env_manifest(job, observations, dest, root)
-            commit = rec.revision or (self.workspace.revision if isinstance(self.workspace, TrialWorkspace) else "")
-            result_path, bundle_path = write_lane_evidence(
-                dest,
-                run_id=run_id,
-                lane_no=lane_no,
-                result={
-                    "commit": commit,
-                    "provider": PROVIDER,
-                    "nonce": rec.nonce,
-                    "agent_id": rec.agent_id,
-                    "origin": "rehearsal",
-                    "outcome": attempt.outcome,
-                    "reported_model": attempt.reported_model,
-                    "refusals": list(attempt.refusals),
-                },
-                files=files,
-            )
-            self._stop_record(directory, rec, attempt.outcome)
+            attempt = self._result(directory, rec, teardown=False)
+            shutdown_confirmed = rec.state == "shutdown-unknown"
+            try:
+                root = Path(rec.worker_root)
+                files = _read_evidence_files(root) if self._worker_present(rec) else {}
+                probes = tuple(name for name, needed in qa_capabilities.describe(qa, browser=True).items() if needed)
+                job = ProbeJob(lane=rec.lane_id, run_id=run_id, runner=_OBSERVATION_RUNNER, probes=probes)
+                observations = read_observations(job, files.get("observations.jsonl", b""), qa, browser=True)
+                result_status = _result_status(files.get("stream.jsonl", b""))
+                env_manifest = self._build_env_manifest(job, observations, dest, root)
+                commit = rec.revision or (self.workspace.revision if isinstance(self.workspace, TrialWorkspace) else "")
+                result_path, bundle_path = write_lane_evidence(
+                    dest,
+                    run_id=run_id,
+                    lane_no=lane_no,
+                    result={
+                        "commit": commit,
+                        "provider": PROVIDER,
+                        "nonce": rec.nonce,
+                        "agent_id": rec.agent_id,
+                        "origin": "rehearsal",
+                        "outcome": attempt.outcome,
+                        "reported_model": attempt.reported_model,
+                        "refusals": list(attempt.refusals),
+                    },
+                    files=files,
+                )
+            finally:
+                if shutdown_confirmed:
+                    self._finish_teardown(directory, rec)
+            if not shutdown_confirmed:
+                self._stop_record(directory, rec, attempt.outcome)
             final_attempt = replace(attempt, state=rec.state, torn_down=rec.state == "torn-down")
             return ArmOutcome(
                 provider=PROVIDER,

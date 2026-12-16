@@ -1076,3 +1076,204 @@ def test_neon_3_answer_key_outside_worker_allows_launch(trial_env: dict[str, obj
     launched = runner.launch(_lane())
     assert launched.adopted is False
     assert len(transport.starts) == 1
+
+
+class _RecordingTransport(FakeTransport):
+    def start(self, invocation: Invocation, nonce: str, stream_path: Path) -> WorkerHandle:
+        self.starts.append(nonce)
+        return WorkerHandle(nonce, "worker-1")
+
+
+@pytest.mark.parametrize("case", ["brief-contains-key", "reset-copies-peer"])
+def test_neon_3_f1_refuses_prepared_root_blinding_leaks(trial_env: dict[str, object], case: str) -> None:
+    tmp_path: Path = trial_env["tmp_path"]
+    ws: TrialWorkspace = trial_env["ws"]
+    caller_env: dict[str, str] = trial_env["caller_env"]
+    record_path: Path = trial_env["record_path"]
+
+    if case == "brief-contains-key":
+        key = tmp_path / "answer-key.json"
+        key.write_text('{"answer": "redacted-defect-id"}\n', encoding="utf-8")
+        bad_ws = replace(ws, outside=(key,))
+        lane = replace(_lane(), brief=key.read_text(encoding="utf-8"))
+    else:
+        peer_dir = tmp_path / "peer-evidence"
+        peer_dir.mkdir()
+        peer_report = peer_dir / "report.json"
+        peer_report.write_text('{"peer": "verdict"}\n', encoding="utf-8")
+        orig_reset = ws.reset_fixture
+
+        def _leaky_reset() -> None:
+            orig_reset()
+            ws.evidence.mkdir(parents=True, exist_ok=True)
+            (ws.evidence / "copy").write_bytes(peer_report.read_bytes())
+
+        bad_ws = replace(ws, outside=(peer_dir,), reset_fixture=_leaky_reset)
+        lane = _lane()
+
+    arm_run = run_arm(bad_ws, lane, environ=caller_env)
+    assert "blinding-violation" in arm_run.refusals
+    assert (arm_run.returncode, arm_run.reported_model, arm_run.stream_path) == (None, None, None)
+    assert not record_path.exists()
+
+    fresh_root = tmp_path / f"worker-launch-{case}"
+    if case == "brief-contains-key":
+        launch_ws = replace(bad_ws, worker_root=fresh_root)
+    else:
+        peer_report = tmp_path / "peer-evidence" / "report.json"
+        orig_reset = ws.reset_fixture
+
+        def _leaky_launch_reset() -> None:
+            orig_reset()
+            (fresh_root / "evidence").mkdir(parents=True, exist_ok=True)
+            (fresh_root / "evidence" / "copy").write_bytes(peer_report.read_bytes())
+
+        launch_ws = replace(bad_ws, worker_root=fresh_root, reset_fixture=_leaky_launch_reset)
+
+    transport = _RecordingTransport()
+    runner = GeminiTrialRunner(
+        launch_ws,
+        transport,
+        tmp_path / f"attempts-f1-{case}",
+        clock=lambda: transport.now,
+        timeout_seconds=10,
+        environ=caller_env,
+    )
+    with pytest.raises(LaunchFailed, match="blinding-violation"):
+        runner.launch(lane)
+    assert transport.starts == []
+    assert runner.attempt_id_for_lane(lane.lane_id) is None
+
+
+def test_neon_3_f1_blind_brief_and_clean_reset_still_succeeds(trial_env: dict[str, object]) -> None:
+    tmp_path: Path = trial_env["tmp_path"]
+    ws: TrialWorkspace = trial_env["ws"]
+    caller_env: dict[str, str] = trial_env["caller_env"]
+
+    key = tmp_path / "answer-key.json"
+    key.write_text('{"answer": "redacted-defect-id"}\n', encoding="utf-8")
+    peer_dir = tmp_path / "peer-evidence"
+    peer_dir.mkdir()
+    (peer_dir / "report.json").write_text('{"peer": "verdict"}\n', encoding="utf-8")
+    clean_ws = replace(ws, outside=(key, peer_dir))
+
+    arm_run = run_arm(clean_ws, _lane(), environ=caller_env)
+    assert (arm_run.refusals, arm_run.returncode, arm_run.reported_model) == ((), 0, NEON_LOW)
+
+
+def test_neon_3_f2_collect_preserves_evidence_on_timeout(trial_runner, tmp_path: Path) -> None:
+    create, transport, ws = trial_runner
+    runner = create()
+    agent_id = runner.launch(_lane()).agent_id
+    stream_bytes = _recorded_stream(
+        {"event": "init", "init": {"model": NEON_LOW}},
+        {"event": "result", "result": {"status": "SUCCESS"}},
+    )
+    obs_bytes = _recorded_observations()
+    (ws.evidence / "stream.jsonl").write_bytes(stream_bytes)
+    (ws.evidence / "observations.jsonl").write_bytes(obs_bytes)
+    transport.poll_state = "exited"
+    transport.now += 11
+
+    out_dir = tmp_path / "collected-timeout"
+    outcome = runner.collect(agent_id, qa=_qa_config(), run_id="run-timeout", lane_no=1, out_dir=out_dir)
+
+    assert outcome.attempt.outcome == "timeout"
+    assert outcome.attempt.returncode is None
+    assert outcome.attempt.reported_model == NEON_LOW
+    assert outcome.attempt.refusals == ()
+    assert outcome.attempt.state == "torn-down" and outcome.attempt.torn_down is True
+    assert outcome.result_status == "SUCCESS"
+    assert outcome.observations.complete is True
+    assert outcome.env_manifest["complete"] is True
+    result_doc = json.loads(outcome.result_path.read_text(encoding="utf-8"))
+    assert result_doc["outcome"] == "timeout"
+    assert result_doc["artifacts"] == [
+        {
+            "path": "observations.jsonl",
+            "sha256": hashlib.sha256(obs_bytes).hexdigest(),
+            "size": len(obs_bytes),
+        },
+        {
+            "path": "stream.jsonl",
+            "sha256": hashlib.sha256(stream_bytes).hexdigest(),
+            "size": len(stream_bytes),
+        },
+    ]
+    with tarfile.open(outcome.bundle_path, "r:gz") as tar:
+        assert sorted(tar.getnames()) == ["observations.jsonl", "stream.jsonl"]
+    assert not ws.worker_root.exists()
+    handle = WorkerHandle(outcome.nonce, "worker-1")
+    assert transport.terminated == transport.confirmed == [handle]
+
+
+def test_neon_3_f2_collect_preserves_evidence_on_running_model_substitution(trial_runner, tmp_path: Path) -> None:
+    create, transport, ws = trial_runner
+    runner = create()
+    agent_id = runner.launch(_lane()).agent_id
+    stream_bytes = _recorded_stream(
+        {"event": "init", "init": {"model": "other"}},
+        {"event": "result", "result": {"status": "SUCCESS"}},
+    )
+    obs_bytes = _recorded_observations()
+    (ws.evidence / "stream.jsonl").write_bytes(stream_bytes)
+    (ws.evidence / "observations.jsonl").write_bytes(obs_bytes)
+    transport.poll_state = "running"
+
+    out_dir = tmp_path / "collected-sub"
+    outcome = runner.collect(agent_id, qa=_qa_config(), run_id="run-sub", lane_no=1, out_dir=out_dir)
+
+    assert outcome.attempt.outcome == "cancelled"
+    assert outcome.attempt.reported_model == "other"
+    assert outcome.attempt.refusals == ("model-substituted",)
+    assert outcome.attempt.state == "torn-down" and outcome.attempt.torn_down is True
+    assert outcome.result_status == "SUCCESS"
+    assert outcome.observations.complete is True
+    result_doc = json.loads(outcome.result_path.read_text(encoding="utf-8"))
+    assert [a["path"] for a in result_doc["artifacts"]] == ["observations.jsonl", "stream.jsonl"]
+    assert not ws.worker_root.exists()
+    handle = WorkerHandle(outcome.nonce, "worker-1")
+    assert transport.terminated == transport.confirmed == [handle]
+
+
+def test_neon_3_f2_collect_timeout_still_enforces_confirmed_shutdown(trial_runner, tmp_path: Path) -> None:
+    create, transport, ws = trial_runner
+    runner = create()
+    agent_id = runner.launch(_lane()).agent_id
+    (ws.evidence / "stream.jsonl").write_bytes(
+        _recorded_stream(
+            {"event": "init", "init": {"model": NEON_LOW}},
+            {"event": "result", "result": {"status": "SUCCESS"}},
+        )
+    )
+    (ws.evidence / "observations.jsonl").write_bytes(_recorded_observations())
+    transport.poll_state = "exited"
+    transport.gone = False
+    transport.now += 11
+
+    out_dir = tmp_path / "collected-unconfirmed"
+    with pytest.raises(RunnerOutage, match="shutdown-unknown"):
+        runner.collect(agent_id, qa=_qa_config(), run_id="run-unconfirmed", lane_no=1, out_dir=out_dir)
+    assert not out_dir.exists()
+    assert ws.worker_root.exists()
+    with pytest.raises(RunnerOutage, match="shutdown-unknown-blocks-start"):
+        runner.launch(replace(_lane(), lane_id="other"))
+
+
+def test_neon_3_f2_collect_timeout_with_unsafe_evidence_still_finishes_teardown(trial_runner, tmp_path: Path) -> None:
+    create, transport, ws = trial_runner
+    runner = create()
+    agent_id = runner.launch(_lane()).agent_id
+    secret = tmp_path / "outside-secret.txt"
+    secret.write_text("secret\n", encoding="utf-8")
+    (ws.evidence / "leak.txt").symlink_to(secret)
+    transport.now += 11
+
+    out_dir = tmp_path / "collected-timeout-unsafe"
+    with pytest.raises(RunnerOutage, match="isolation-missing"):
+        runner.collect(agent_id, qa=_qa_config(), run_id="run-timeout-unsafe", lane_no=1, out_dir=out_dir)
+    assert not out_dir.exists()
+    assert not ws.worker_root.exists()
+    assert secret.is_file()
+    assert runner.collect_result(agent_id).state == "torn-down"
+    assert runner.ping() == f"gemini-trial:{NEON_LOW}"
