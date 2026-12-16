@@ -668,10 +668,13 @@ def _unaudited_possible(arm: str, tickets: Sequence[Ticket]) -> int:
         first = ticket.first_return
         if first is None or first.served != arm or first.evidence_ok is False:
             continue
+        grade = ticket.independent_grade
+        if grade is not None and not grade.evidence_ok:
+            continue
         if first.result is None:
             count += 1
             continue
-        if ticket.independent_grade is not None or first.evidence_ok is True:
+        if grade is not None or first.evidence_ok is True:
             continue
         if ticket.defect_present is None or ticket.defect_present == (first.result == "FAIL"):
             count += 1

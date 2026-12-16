@@ -744,6 +744,33 @@ def test_one_arm_exposure_deficit_above_budget_cannot_flip_a_verdict(arm):
             assert (comparison.verdict, comparison.reasons) == ("no-difference", ())
 
 
+@pytest.mark.parametrize("rejected_by", ["grade", "attempt", None])
+def test_audited_invalid_verdictless_return_is_not_unknown(rejected_by):
+    raw = _powered_cohort()
+    tickets = {ticket["ticket"]: ticket for ticket in raw["tickets"]}
+    tickets["claude-088"]["attempts"], tickets["claude-088"]["grade"] = [], None
+    del tickets["claude-089"]["attempts"][0]["result"]
+    if rejected_by == "grade":
+        tickets["claude-089"]["grade"]["evidence_ok"] = False
+    elif rejected_by == "attempt":
+        tickets["claude-089"]["attempts"][0]["evidence_ok"] = False
+    cohort = three_arm.cohort_from_mapping(raw)
+
+    report = three_arm.decide(cohort, frozen_digest=three_arm.criteria_digest(cohort.criteria))
+
+    cursor = report.comparisons["cursor"]
+    seen = cursor.exposure["claude"]
+    if rejected_by:
+        assert (seen.intended_service, seen.usable_evidence, seen.invalid_evidence, seen.unknown_evidence) == (
+            89, 88, 1, 0)
+        assert (cursor.verdict, cursor.favors, cursor.reasons) == ("difference", "cursor", ())
+    else:
+        assert (seen.intended_service, seen.usable_evidence, seen.invalid_evidence, seen.unknown_evidence) == (
+            89, 88, 0, 1)
+        assert (cursor.verdict, cursor.favors) == ("inconclusive", None)
+        assert "unexposed" in cursor.reasons
+
+
 @pytest.mark.parametrize("claude_correct, cursor_correct, favors", [
     (90, 50, "claude"), (45, 114, "cursor"),
 ])
