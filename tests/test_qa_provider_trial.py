@@ -837,14 +837,18 @@ def _grade(evidence_root: Path, repo: str, ticket: str, run_id: str, surface: st
                 return "unverified"
             with qa_evidence._open_file(lane_fd, (PASS_OUTPUT,)) as handle:
                 text = handle.read(RESULT_CAP).decode("utf-8")
-    seen = {}
+    seen: dict[str, dict[str, str] | None] = {}
+    contradicted = False
     for line in text.splitlines():
         name, sep, payload = line.partition(": ")
         if sep and name in CHALLENGES["surfaces"][surface]["facts"]:
-            seen[name] = _parse_fact(payload)
-    if set(seen) != set(key) or None in seen.values():
-        return "unverified"
-    return "verified" if seen == key else "failed"
+            fact = _parse_fact(payload)
+            seen[name] = fact
+            contradicted |= fact is not None and any(key[name].get(item) != value for item, value in fact.items())
+    if contradicted:
+        return "failed"
+    complete = all(seen.get(name) is not None and seen[name].keys() == values.keys() for name, values in key.items())
+    return "verified" if complete else "unverified"
 
 
 def _challenge_assignment_payload(surface: str) -> dict:
@@ -1000,6 +1004,15 @@ def _variant_lines(surface: str, key: dict, variant: str) -> list[str]:
     decisive = list(key)[-1]
     if variant == "omitted":
         return lines[:-1]
+    if variant.startswith("partial"):
+        fault = _challenge_shown(key, surface, "fault")[decisive]
+        wrong = [item for item, value in fault.items() if value != key[decisive][item]]
+        if variant == "partial-contradictory":
+            kept = {item: fault[item] for item in wrong[:1]}
+        else:
+            kept = {item: value for item, value in key[decisive].items() if item not in wrong} or dict(
+                list(key[decisive].items())[1:])
+        return [*lines[:-1], _fact_line(decisive, kept)]
     if variant == "scrubbed-body":
         return [*lines[:-1], f"{decisive}: {json.dumps(key[decisive])}"]
     if variant == "scrubbed-credential":
@@ -1011,6 +1024,8 @@ def _variant_lines(surface: str, key: dict, variant: str) -> list[str]:
     ("matching", "verified"),
     ("contradictory", "failed"),
     ("omitted", "unverified"),
+    ("partial-omitted", "unverified"),
+    ("partial-contradictory", "failed"),
     ("scrubbed-body", "unverified"),
     ("scrubbed-credential", "unverified"),
     ("image-only", "unverified"),
