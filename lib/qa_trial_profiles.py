@@ -110,9 +110,18 @@ def _model_ids(values: object) -> tuple[str, ...] | None:
     return tuple(dict.fromkeys(values))
 
 
+def _entry_ids(entries: object) -> tuple[str, ...] | None:
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+        return None
+    return _model_ids([entry.get("id") if isinstance(entry, Mapping) else None for entry in entries])
+
+
 def cursor_capabilities(reply: object) -> Capabilities | None:
-    """Read a Cursor list-models reply, `{"models": ["<id>", ...]}`; the reply carries no effort."""
-    ids = _model_ids(reply.get("models")) if isinstance(reply, Mapping) else None
+    """Read a Cursor `GET /v1/models` reply, `{"items": [{"id": "<id>", "variants": [...]}, ...]}`.
+
+    The runner sends only the model id, so no variant params are advertised as an effort.
+    """
+    ids = _entry_ids(reply.get("items")) if isinstance(reply, Mapping) else None
     if ids is None:
         return None
     return Capabilities(
@@ -124,10 +133,7 @@ def cursor_capabilities(reply: object) -> Capabilities | None:
 
 def claude_capabilities(reply: object) -> Capabilities | None:
     """Read an Anthropic Models API list reply, `{"data": [{"id": "<id>", ...}, ...]}`; it carries no effort."""
-    data = reply.get("data") if isinstance(reply, Mapping) else None
-    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)):
-        return None
-    ids = _model_ids([entry.get("id") if isinstance(entry, Mapping) else None for entry in data])
+    ids = _entry_ids(reply.get("data")) if isinstance(reply, Mapping) else None
     if ids is None:
         return None
     return Capabilities(

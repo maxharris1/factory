@@ -26,7 +26,22 @@ from lib.qa_trial_profiles import (
 from lib.qa_trial_readiness import PairReadinessReport
 from tests.cursor_api_fake import CursorApiFake
 
-CURSOR_MODELS_REPLY = {"models": ["claude-4-sonnet-thinking", "o3", "gemini-2.5-pro", "auto"]}
+
+
+def _cursor_model(model_id: str, *params: dict[str, str]) -> dict[str, object]:
+    variants = [{"params": [], "displayName": model_id, "isDefault": True}]
+    variants += [{"params": [param], "displayName": f"{model_id} {param['value']}"} for param in params]
+    return {"id": model_id, "displayName": model_id, "variants": variants}
+
+
+CURSOR_MODELS_REPLY = {
+    "items": [
+        _cursor_model("claude-4-sonnet-thinking"),
+        _cursor_model("o3", {"id": "reasoning", "value": "high"}),
+        _cursor_model("gemini-2.5-pro"),
+        _cursor_model("auto"),
+    ]
+}
 CLAUDE_MODELS_REPLY = {
     "data": [
         {"type": "model", "id": "claude-opus-4-1-20250805", "display_name": "Claude Opus 4.1"},
@@ -125,8 +140,42 @@ def test_default_alias_and_omitted_effort_are_distinguishable_from_pin(provider:
     assert _lane(bind_profile(_request(provider, None), capabilities, READY).profile).model is None
 
 
+def test_cursor_v1_items_reply_binds_exact_id_as_pin() -> None:
+    reply = {
+        "items": [
+            {
+                "id": "claude-4.6-sonnet-thinking",
+                "displayName": "Claude 4.6 Sonnet (Thinking)",
+                "variants": [{"params": [], "displayName": "Claude 4.6 Sonnet (Thinking)", "isDefault": True}],
+            }
+        ]
+    }
+    with CursorApiFake() as fake:
+        fake.queue_response(200, reply)
+        req = urllib.request.Request(f"{fake.base_url}/v1/models", headers={"Authorization": "Bearer test-cursor-key"})
+        with urllib.request.urlopen(req, timeout=2.0) as response:
+            capabilities = cursor_capabilities(json.loads(response.read()))
+
+    binding = bind_profile(_request("cursor-cloud", "claude-4.6-sonnet-thinking"), capabilities, READY)
+
+    assert binding.refusals == ()
+    assert binding.profile is not None
+    assert (binding.profile.model, binding.profile.model_kind, binding.profile.effort_kind) == (
+        "claude-4.6-sonnet-thinking",
+        "pin",
+        "omitted",
+    )
+
+
+def test_cursor_variant_params_the_runner_cannot_send_are_refused() -> None:
+    binding = bind_profile(_request("cursor-cloud", "o3", "high"), _capabilities("cursor-cloud"), READY)
+
+    assert binding.profile is None
+    assert [(r.code, r.field) for r in binding.refusals] == [("unsupported_effort", "effort")]
+
+
 def test_cursor_alias_binds_only_when_advertised() -> None:
-    capabilities = cursor_capabilities({"models": ["o3"]})
+    capabilities = cursor_capabilities({"items": [_cursor_model("o3")]})
 
     binding = bind_profile(_request("cursor-cloud", "auto"), capabilities, READY)
 
@@ -192,10 +241,12 @@ def test_binding_requires_capable_readiness(readiness: object) -> None:
     [
         None,
         {},
-        {"models": []},
-        {"models": "o3"},
-        {"models": ["o3", 7]},
-        {"models": ["../etc"]},
+        {"items": []},
+        {"items": "o3"},
+        {"items": [{"id": "o3"}, {"id": 7}]},
+        {"items": [{"id": "o3"}, "gemini-2.5-pro"]},
+        {"items": [{"id": "../etc"}]},
+        {"models": ["o3"]},
         {"data": [{"id": "o3"}]},
     ],
 )
@@ -225,7 +276,7 @@ def test_lane_refuses_an_environment_other_than_the_bound_one() -> None:
 
 def test_binding_refusal_reasons_are_bounded() -> None:
     hostile_model = "sk-ant-api03-SECRETSECRETSECRET"
-    hostile_payload = {"models": ["/home/alice/.credentials", "acct_12345@example.com"]}
+    hostile_payload = {"items": [{"id": "/home/alice/.credentials"}, {"id": "acct_12345@example.com"}]}
     hostile_provider = "/home/alice/acct_12345@example.com"
     cases = [
         bind_profile(_request("cursor-cloud", hostile_model), _capabilities("cursor-cloud"), READY),
