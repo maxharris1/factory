@@ -14,7 +14,7 @@ import sqlite3
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -1329,6 +1329,26 @@ def _slow_attempt_status(
     return ("flagged" if alert_at <= cutoff else "pending"), stage
 
 
+def _running_until_finish(
+    attempt: _ResolvedAttempt, seen: Sequence[dict], entry: _ProgressEntry | None, cutoff: float
+) -> bool:
+    if attempt.outcome != "unknown" or entry is None or len(seen) != 1:
+        return False
+    (row,) = seen
+    accepted = entry[1].get(Milestone.RUNNER_ACCEPTED)
+    return (
+        row.get("timing_source") == "qa_lanes"
+        and row.get("has_agent_id") is True
+        and row["state"] not in _ACTIVE_STATES
+        and _outcome(row["state"], row["reason"]) != "unknown"
+        and row["at"] is not None
+        and row.get("finished_at") == row["at"]
+        and accepted is not None
+        and accepted == row["started_at"]
+        and accepted <= cutoff < row["at"]
+    )
+
+
 def _assess_slow_attempts(
     lane_ids: Sequence[str],
     by_lane: Mapping[str, Mapping[str, dict]],
@@ -1345,8 +1365,11 @@ def _assess_slow_attempts(
     progress_index = _agreed_progress(progress_variants, at=cutoff_epoch)
     for lane_id in lane_ids:
         seen = by_lane[lane_id]
-        attempt = _resolve_attempt(lane_id, [seen[k] for k in sorted(seen)], cutoff_epoch, inclusive=True)
+        rows = [seen[k] for k in sorted(seen)]
+        attempt = _resolve_attempt(lane_id, rows, cutoff_epoch, inclusive=True)
         key = (attempt.id, attempt.runner)
+        if _running_until_finish(attempt, rows, progress_index.get(key), cutoff_epoch):
+            attempt = replace(attempt, outcome="active")
         status, stage = _slow_attempt_status(
             attempt,
             seen.values(),

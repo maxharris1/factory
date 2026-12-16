@@ -1626,6 +1626,139 @@ def test_slow_warning_cli_snapshot_honors_a_finish_at_the_cutoff(tmp_path: Path)
     assert warning_at("2026-12-14T00:01:51Z") == at_finish
 
 
+def _slow_lane_db(
+    path: Path,
+    *,
+    runner: str = "cursor-cloud",
+    state: str = "running",
+    reason: str | None = None,
+    finished: float | None = None,
+    started: float = 10.0,
+    agent_id: str | None = "agent-1",
+) -> Path:
+    _seed_qa_db(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            """
+            UPDATE qa_lanes SET runner = ?, state = ?, reason = ?, result = NULL, started_at = ?,
+                finished_at = ?, launch_called_at = ?, agent_id = ?, activity_polls = ?
+            """,
+            (
+                runner, state, reason, T + started,
+                None if finished is None else T + finished, T + 2.0, agent_id,
+                0 if runner == "cursor-cloud" else None,
+            ),
+        )
+    return path
+
+
+def _slow_db_warning(db: Path, progress: list[dict], *, cutoff: float) -> dict:
+    until = SINCE + timedelta(seconds=cutoff)
+    warning = build_diagnosis(
+        load_observations_from_db(db, repo=REPO, until=until),
+        progress,
+        repo=REPO,
+        since=SINCE,
+        until=until,
+        slow_warning_seconds=420,
+    ).slow_warning
+    assert warning is not None
+    return {k: getattr(warning, k) for k in ("status_counts", "outcomes_by_status", "stages_by_status")}
+
+
+def _db_accepted(runner: str = "cursor-cloud", **extra: float) -> dict:
+    return _progress_record(
+        "db-lane-1", runner=runner, milestones={"LAUNCH_CALLED": 2, "RUNNER_ACCEPTED": 10, **extra}
+    )
+
+
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+def test_slow_warning_replays_a_later_db_snapshot_as_the_operator_saw_it(tmp_path: Path, runner: str):
+    progress = [_db_accepted(runner)]
+    active = _slow_lane_db(tmp_path / "active.db", runner=runner)
+    seen = {cutoff: _slow_db_warning(active, progress, cutoff=cutoff) for cutoff in (429, 430)}
+    assert seen[429]["outcomes_by_status"] == {"pending": {"active": 1}}
+    assert seen[430]["outcomes_by_status"] == {"flagged": {"active": 1}}
+    stage = seen[430]["stages_by_status"]["flagged"]
+
+    endings = {
+        "product": ("reported", None, 630),
+        "no-result": ("timed-out", "no-result-in-time", 1810),
+        "cancelled": ("cancelled", None, 630),
+    }
+    for outcome, (state, reason, finished) in endings.items():
+        later = _slow_lane_db(
+            tmp_path / f"{outcome}.db", runner=runner, state=state, reason=reason, finished=finished
+        )
+        for cutoff, expected in seen.items():
+            assert _slow_db_warning(later, progress, cutoff=cutoff) == expected, (outcome, cutoff)
+        eventual = _slow_db_warning(later, progress, cutoff=finished + 1)
+        assert eventual["outcomes_by_status"] == {"flagged": {outcome: 1}}
+        assert eventual["stages_by_status"] == {"flagged": stage}
+
+
+def test_slow_warning_db_replay_ends_at_the_threshold_only_on_evidence_by_then(tmp_path: Path):
+    def at_threshold(name: str, progress: dict, **row) -> dict:
+        return _slow_db_warning(_slow_lane_db(tmp_path / f"{name}.db", **row), [progress], cutoff=430)
+
+    reported = {"state": "reported", "finished": 470}
+    assert at_threshold("bundle-430", _db_accepted(BUNDLE=430), **reported)["status_counts"]["cleared"] == 1
+    finish = at_threshold("finish-430", _db_accepted(), state="reported", finished=430)
+    assert finish["outcomes_by_status"] == {"cleared": {"product": 1}}
+    cancel = at_threshold("cancel-430", _db_accepted(), state="cancelled", finished=430)
+    assert cancel["outcomes_by_status"] == {"censored": {"cancelled": 1}}
+    late = at_threshold("bundle-431", _db_accepted(BUNDLE=431), **reported)
+    assert late["outcomes_by_status"] == {"flagged": {"active": 1}}
+
+
+@pytest.mark.parametrize(
+    ("progress", "row"),
+    [
+        pytest.param([_db_accepted()], {"agent_id": None}, id="no-agent-id"),
+        pytest.param([_db_accepted()], {"finished": None}, id="undated-finish"),
+        pytest.param([_db_accepted()], {"state": "timed-out", "reason": "unrecognised"}, id="unknown-result"),
+        pytest.param([_db_accepted()], {"started": 12.0}, id="acceptance-mismatch"),
+        pytest.param([_db_accepted(runner="claude-cloud")], {}, id="other-runner"),
+        pytest.param([_db_accepted(), _db_accepted(FIRST_ACTIVITY=30)], {}, id="conflicting-progress"),
+        pytest.param([], {}, id="no-progress"),
+        pytest.param([_db_accepted()], {"finished": 300.0}, id="finished-before-cutoff"),
+    ],
+)
+def test_slow_warning_db_replay_assumes_no_running_interval_without_corroboration(
+    tmp_path: Path, progress: list[dict], row: dict
+):
+    kwargs = {"state": "reported", "finished": 630.0, **row}
+    db = _slow_lane_db(tmp_path / "later.db", **kwargs)
+    warning = _slow_db_warning(db, progress, cutoff=430)
+    assert warning["status_counts"]["flagged"] == 0
+    assert "active" not in {o for by in warning["outcomes_by_status"].values() for o in by}
+
+
+def test_slow_warning_cli_reads_a_later_frozen_db_without_changing_it(tmp_path: Path):
+    db = _slow_lane_db(tmp_path / "later.db", state="reported", finished=630)
+    progress_file = tmp_path / "progress.jsonl"
+    progress_file.write_text(json.dumps(_db_accepted()) + "\n", encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def run(*extra: str) -> dict:
+        res = subprocess.run(
+            [
+                sys.executable, str(SCRIPT), "--project", REPO, "--db", str(db), "--progress", str(progress_file),
+                "--until", "2026-12-14T00:07:10Z", "--format", "json", *extra,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        return json.loads(res.stdout)
+
+    plain = run()
+    warned = run("--slow-warning-seconds", "420")
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert "slow_warning" not in plain
+    assert {k: v for k, v in warned.items() if k != "slow_warning"} == plain
+    assert warned["slow_warning"]["outcomes_by_status"] == {"flagged": {"active": 1}}
+
+
 def _spacing(observations, progress=(), *, seconds=30, until=1000):
     return build_diagnosis(
         observations, progress, repo=REPO, since=SINCE, until=SINCE + timedelta(seconds=until),
