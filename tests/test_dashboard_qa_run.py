@@ -22,6 +22,8 @@ HARNESS = _patched(PICK_HARNESS, [
      "        rows: host ? (function walk(n, out) { if (n.tagName === 'tr' && n.children[0].tagName === 'th'"
      " && n.children[0].attrs.scope === 'row') out.push(n.children.map(c => c.textContent));"
      " (n.children || []).forEach(c => walk(c, out)); return out; })(host, []) : [],\n"
+     "        selectable: host ? (function walk(n, out) { if (n.tagName === 'tr' && 'aria-selected' in n.attrs)"
+     " out.push(n.children[0].textContent); (n.children || []).forEach(c => walk(c, out)); return out; })(host, []) : [],\n"
      "        selected: host ? (function walk(n) { if (n.attrs['aria-selected'] === 'true') return n.children[0].textContent;"
      " for (const c of n.children || []) { const f = walk(c); if (f) return f; } return null; })(host) : null,\n"
      "        sessionAsks: global.sessionAsks || 0,\n"
@@ -337,8 +339,43 @@ def test_a_waiting_run_is_read_again_until_it_reports(tmp_path: Path) -> None:
 
 
 @needs_node
+@pytest.mark.parametrize("base_result", [None, "verified"], ids=["missing", "stale"])
+def test_blocked_base_timeout_keeps_head_results_and_failed_proof(tmp_path: Path, base_result: str | None) -> None:
+    first, failed, third, fourth = GRADED["scenarios"]
+    head, base = GRADED["lanes"]
+    output = f"/qa/runs/{RUN_ID}/lane-1/qa-2/pass-test-output.txt"
+    blocked = {
+        **GRADED, "verdict": "BLOCKED", "reason": "Base comparison could not finish.",
+        "lanes": [head, {**base, "state": "timed-out", "reason": "Lane exceeded its deadline."}],
+        "scenarios": [
+            {"id": "qa-5", "pass_test": "Go back", "result": None}, first,
+            {**failed, "base_result": base_result, "asked_lane_no": 1, "observed": "Next stayed enabled.",
+             "files": [{"path": "qa-2/pass-test-output.txt", "lane_no": 1, "exists": True, "url": output}]},
+            third, fourth,
+        ],
+    }
+    opened, picked = _qa_cell(tmp_path, {
+        "/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": blocked},
+        output: "Last page check failed.",
+    }, clicks=[{"attr": {"data-tone": "ok", "aria-selected": "false"}}])
+    assert "BLOCKED" in opened["view"] and blocked["reason"] in opened["view"]
+    assert " of 5 verified" not in opened["view"] and "without this change" not in opened["view"]
+    assert [(row[0], row[2]) for row in opened["rows"]] == [
+        ("qa-2", "failed"), ("qa-4", "needs you"), ("qa-1", "verified"), ("qa-3", "verified"),
+        ("qa-5", "not run"), ("ac-5", "not run live"),
+    ]
+    assert opened["selectable"] == ["qa-2", "qa-4", "qa-1", "qa-3"]
+    assert "2 · before it · timed-out" in opened["view"] and "Lane exceeded its deadline." in opened["view"]
+    assert "replay" in opened["view"]
+    assert opened["selected"] == "qa-2" and "qa-2 · ac-2" in opened["proof"]
+    assert "Next stayed enabled." in opened["proof"] and "Last page check failed." in opened["proof"]
+    assert picked["selected"] == "qa-1" and "qa-1 · ac-1" in picked["proof"]
+
+
+@needs_node
 def test_a_blocked_run_shows_its_reason_and_each_lanes_doctor_line(tmp_path: Path) -> None:
     blocked = {**GRADED, "verdict": "BLOCKED", "reason": "No lane could boot the dashboard.",
+               "scenarios": [{**s, "result": None} for s in GRADED["scenarios"]],
                "lanes": [{**lane, "doctor": f"doctor {lane['lane_no']}: docker is not running"}
                          for lane in GRADED["lanes"]]}
     (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
@@ -346,6 +383,7 @@ def test_a_blocked_run_shows_its_reason_and_each_lanes_doctor_line(tmp_path: Pat
     assert "BLOCKED" in strip["view"] and "No lane could boot the dashboard." in strip["view"]
     assert "doctor 1: docker is not running" in strip["view"] and "doctor 2" in strip["view"]
     assert strip["rows"] == [] and "verified" not in strip["view"]
+    assert strip["proof"] is None
 
 
 SESSION_HARNESS = _patched(HARNESS_BASE, [
