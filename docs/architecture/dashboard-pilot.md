@@ -142,7 +142,7 @@ benefit claim, and a rehearsal result never stands in for a live one.
 
 A replacement lane, a base check and a regression lane never count. A head
 branched before activation reads its own `factory.md` and records
-`exploration not enabled`. Record it as a skip.
+`declined: exploration not enabled`. Record it as a skip.
 
 ### What to record per attempt
 
@@ -154,7 +154,7 @@ exposure with `scripts/verification_pilot.py`.
 | Field | Record |
 | --- | --- |
 | Runner | `claude-cloud` or `cursor-cloud`, as the lane ran it. Record both runner identities only when each occurs naturally. Never force a fallback. A runner not observed stays pending. |
-| Skipped reason | The exact `stage_reason`. On today's lane expect `declined: fixture reset is not measured`. Others include `exploration not enabled`, `too little lane time for the budget and Hand-over`, `replacement lane does not repeat exploration` and `no post-boot receipt`. |
+| Skipped reason | The exact `stage_reason`. On today's lane expect `declined: fixture reset is not measured`. Others include `declined: exploration not enabled`, `declined: too little lane time for the budget and Hand-over`, `replacement lane does not repeat exploration` and `no post-boot receipt`. |
 | Lost handover | Whether the lane reached Hand-over after an offer. Record each lost handover, with the lane's timeout. |
 | Counterexample | A finding counts as a verified counterexample only after a replay on the same head reproduces it. A replay on a moved head reports `stale measurement (revision)` and does not count. |
 

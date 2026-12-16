@@ -426,8 +426,8 @@ def test_monitoring_doc_names_sample_and_stop_rules() -> None:
     assert RESET in section
     for reason in (
         "declined: fixture reset is not measured",
-        "exploration not enabled",
-        "too little lane time for the budget and Hand-over",
+        "declined: exploration not enabled",
+        "declined: too little lane time for the budget and Hand-over",
         "replacement lane does not repeat exploration",
         "stale measurement (lane, owner)",
         "required proof changed during exploration",
