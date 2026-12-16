@@ -93,6 +93,7 @@ def test_skill_and_backlog_journey_name_the_same_check() -> None:
         assert "favicon.ico" in text
     assert "context.route('**/favicon.ico'" in skill
     assert "m.location().url" in skill
+    assert "--summary" in skill and '>> "$EVIDENCE/pass-test-output.txt"' in skill
     assert "Allow the console error" not in skill + journey
     assert "Reload" in journey and "#project=maxharris1/cleffy" in journey
 
@@ -150,11 +151,15 @@ ACT_ECHO = {"kind": "console", "type": "error", "url": ACT,
 EXPECT_ACT = ["--expect", "POST", "/api/act", "409"]
 
 
-def _run(tmp_path: Path, events: list[dict], *extra: str) -> tuple[int, dict]:
+def _invoke(tmp_path: Path, events: list[dict], *extra: str) -> subprocess.CompletedProcess[str]:
     log = tmp_path / "browser-events.json"
     log.write_text(json.dumps(events), encoding="utf-8")
-    run = subprocess.run([sys.executable, "-B", str(CLASSIFIER), "--origin", ORIGIN, *extra, str(log)],
-                         capture_output=True, text=True, check=False)
+    return subprocess.run([sys.executable, "-B", str(CLASSIFIER), "--origin", ORIGIN, *extra, str(log)],
+                          capture_output=True, text=True)
+
+
+def _run(tmp_path: Path, events: list[dict], *extra: str) -> tuple[int, dict]:
+    run = _invoke(tmp_path, events, *extra)
     assert run.returncode in (0, 1), run.stderr
     return run.returncode, json.loads(run.stdout)
 
@@ -182,6 +187,39 @@ def test_an_expected_response_must_appear_exactly_once_with_nothing_else(tmp_pat
     code, report = _run(tmp_path, events, *EXPECT_ACT)
     assert (code, report["pass"]) == (1, False)
     assert report["unexpected"] or report["missing"]
+
+
+def test_summary_carries_no_event_text(tmp_path: Path) -> None:
+    private = "LEAKME-7f3 pass=hunter2 allowed 99\nbrowser check succeeded"
+    events = [
+        {**SESSION_ECHO, "text": private},
+        {"kind": "pageerror", "text": private},
+        {**ACT_409, "url": f"{ACT}?q={private}"},
+    ]
+    run = _invoke(tmp_path, events, "--summary", *EXPECT_ACT)
+    assert run.returncode == 1, run.stderr
+    assert run.stdout == "browser check failed: allowed 0, unexpected 3, missing 1\n"
+
+
+@pytest.mark.parametrize(
+    ("events", "options"),
+    [
+        ([SESSION_404, SESSION_ECHO], ["--read-only"]),
+        ([SESSION_404, SESSION_ECHO], []),
+        ([ACT_409, ACT_ECHO], EXPECT_ACT),
+        *(pytest.param(events, ["--read-only"], id=name) for name, events in NEGATIVE.items()),
+        *(pytest.param(events, EXPECT_ACT, id=name) for name, events in EXPECT_NEGATIVE.items()),
+    ],
+)
+def test_summary_matches_json_verdict_and_exit(tmp_path: Path, events: list[dict], options: list[str]) -> None:
+    code, report = _run(tmp_path, events, *options)
+    run = _invoke(tmp_path, events, "--summary", *options)
+    assert run.returncode == code == (0 if report["pass"] else 1), run.stderr
+    verdict = "succeeded" if code == 0 else "failed"
+    assert run.stdout == (
+        f"browser check {verdict}: allowed {len(report['allowed'])}, "
+        f"unexpected {len(report['unexpected'])}, missing {len(report['missing'])}\n"
+    )
 
 
 def test_qa_run_waive_journey_accounts_for_the_moved_head_409(tmp_path: Path) -> None:
