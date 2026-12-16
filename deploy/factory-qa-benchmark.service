@@ -4,6 +4,5 @@ Description=Factory offline QA benchmark against isolated local main
 [Service]
 Type=oneshot
 TimeoutStartSec=30m
-RuntimeMaxSec=30m
 PrivateTmp=yes
-ExecStart=%h/factory/deploy/qa-benchmark.sh run
+ExecStart=/usr/bin/env -i HOME=%h PATH=/usr/bin:/bin LANG=C.UTF-8 %h/factory/deploy/qa-benchmark.sh run

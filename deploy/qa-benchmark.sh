@@ -15,8 +15,26 @@ case "$1" in
     *) usage; exit 2 ;;
 esac
 
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
-    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
+CALLER_HOME="${HOME:-}"
+RUN_PATH="${PATH:-/usr/bin:/bin}"
+TMP_BASE_RAW="${TMPDIR:-/tmp}"
+CALLER_STATE_DIR="${ORCH_STATE_DIR:-}"
+CALLER_REPO="${ORCH_QA_BENCHMARK_REPO:-}"
+CALLER_PYTHON="${ORCH_QA_BENCHMARK_PYTHON:-}"
+TIMEOUT="${ORCH_QA_BENCHMARK_TIMEOUT:-30m}"
+CALLER_ORCH_DB="${ORCH_DB:-}"
+CALLER_XDG_STATE="${XDG_STATE_HOME:-}"
+CALLER_XDG_CONFIG="${XDG_CONFIG_HOME:-}"
+
+IFS=$' \t\n'
+for env_name in $(compgen -e); do
+    case "$env_name" in
+        PATH | LANG) ;;
+        *) unset "$env_name" 2>/dev/null || true ;;
+    esac
+done
+export PATH="$RUN_PATH"
+export LANG="C.UTF-8"
 
 resolve_path() {
     local target="$1"
@@ -57,9 +75,9 @@ paths_overlap() {
 
 acquire_lock_nb() {
     if command -v flock >/dev/null 2>&1; then
-        flock -n -E 75 9
+        env -i "PATH=${RUN_PATH}" "LANG=C.UTF-8" flock -n -E 75 9
     elif command -v perl >/dev/null 2>&1; then
-        LC_ALL=C perl -MFcntl=:flock -e '
+        env -i "PATH=${RUN_PATH}" "LANG=C.UTF-8" "LC_ALL=C" perl -MFcntl=:flock -e '
             open(my $fh, ">&=", 9) or exit 2;
             flock($fh, LOCK_EX | LOCK_NB) or exit 75;
         '
@@ -69,15 +87,43 @@ acquire_lock_nb() {
     fi
 }
 
+run_git() {
+    env -i \
+        "HOME=${SCRATCH_HOME}" \
+        "TMPDIR=${SCRATCH_DIR}" \
+        "PATH=${RUN_PATH}" \
+        "LANG=C.UTF-8" \
+        "GIT_CONFIG_NOSYSTEM=1" \
+        "GIT_CONFIG_GLOBAL=/dev/null" \
+        "GIT_TERMINAL_PROMPT=0" \
+        git "$@"
+}
+
 run_with_timeout() {
     local limit="$1"
     shift
     if command -v timeout >/dev/null 2>&1; then
-        timeout --kill-after=30s "$limit" "$@"
+        env -i \
+            "HOME=${SCRATCH_HOME}" \
+            "TMPDIR=${SCRATCH_DIR}" \
+            "PATH=${RUN_PATH}" \
+            "LANG=C.UTF-8" \
+            timeout --kill-after=30s "$limit" "$@"
     elif command -v gtimeout >/dev/null 2>&1; then
-        gtimeout --kill-after=30s "$limit" "$@"
+        env -i \
+            "HOME=${SCRATCH_HOME}" \
+            "TMPDIR=${SCRATCH_DIR}" \
+            "PATH=${RUN_PATH}" \
+            "LANG=C.UTF-8" \
+            gtimeout --kill-after=30s "$limit" "$@"
     elif command -v perl >/dev/null 2>&1; then
-        LC_ALL=C perl -MPOSIX=:sys_wait_h -MTime::HiRes=time,sleep -e '
+        env -i \
+            "HOME=${SCRATCH_HOME}" \
+            "TMPDIR=${SCRATCH_DIR}" \
+            "PATH=${RUN_PATH}" \
+            "LANG=C.UTF-8" \
+            "LC_ALL=C" \
+            perl -MPOSIX=:sys_wait_h -MTime::HiRes=time,sleep -e '
             my ($spec, @cmd) = @ARGV;
             my $secs;
             if ($spec =~ /\A(\d+(?:\.\d+)?)([smhd]?)\z/) {
@@ -122,26 +168,32 @@ run_with_timeout() {
 }
 
 SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO_ROOT="${ORCH_QA_BENCHMARK_REPO:-$(cd -P -- "${SCRIPT_DIR}/.." && pwd -P)}"
-STATE_DIR="${ORCH_STATE_DIR:-${HOME}/.local/state/factory}"
-TIMEOUT="${ORCH_QA_BENCHMARK_TIMEOUT:-30m}"
-TMP_BASE_RAW="${TMPDIR:-/tmp}"
+REPO_ROOT="${CALLER_REPO:-$(cd -P -- "${SCRIPT_DIR}/.." && pwd -P)}"
+if [[ -z "$CALLER_STATE_DIR" && -z "$CALLER_HOME" ]]; then
+    echo "qa-benchmark: HOME or ORCH_STATE_DIR is required" >&2
+    exit 1
+fi
+STATE_DIR="${CALLER_STATE_DIR:-${CALLER_HOME}/.local/state/factory}"
 
 RESOLVED_TMP_BASE="$(resolve_path "$TMP_BASE_RAW")"
 FORBIDDEN_DIRS=(
     "$(resolve_path "$STATE_DIR")"
-    "$(resolve_path "${HOME}/.local/state/factory")"
-    "$(resolve_path "${HOME}/.config")"
     "/srv/orch"
 )
-if [[ -n "${ORCH_DB:-}" ]]; then
-    FORBIDDEN_DIRS+=("$(resolve_path "$(dirname -- "$ORCH_DB")")")
+if [[ -n "$CALLER_HOME" ]]; then
+    FORBIDDEN_DIRS+=(
+        "$(resolve_path "${CALLER_HOME}/.local/state/factory")"
+        "$(resolve_path "${CALLER_HOME}/.config")"
+    )
 fi
-if [[ -n "${XDG_STATE_HOME:-}" ]]; then
-    FORBIDDEN_DIRS+=("$(resolve_path "${XDG_STATE_HOME}/factory")")
+if [[ -n "$CALLER_ORCH_DB" ]]; then
+    FORBIDDEN_DIRS+=("$(resolve_path "$(dirname -- "$CALLER_ORCH_DB")")")
 fi
-if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
-    FORBIDDEN_DIRS+=("$(resolve_path "${XDG_CONFIG_HOME}")")
+if [[ -n "$CALLER_XDG_STATE" ]]; then
+    FORBIDDEN_DIRS+=("$(resolve_path "${CALLER_XDG_STATE}/factory")")
+fi
+if [[ -n "$CALLER_XDG_CONFIG" ]]; then
+    FORBIDDEN_DIRS+=("$(resolve_path "${CALLER_XDG_CONFIG}")")
 fi
 
 for forbidden in "${FORBIDDEN_DIRS[@]}"; do
@@ -167,18 +219,17 @@ elif [[ "$lock_rc" -ne 0 ]]; then
     exit "$lock_rc"
 fi
 
-RAW_PYTHON="${ORCH_QA_BENCHMARK_PYTHON:-${HOME}/.local/share/factory/venv/bin/python}"
+if [[ -z "$CALLER_PYTHON" && -z "$CALLER_HOME" ]]; then
+    echo "qa-benchmark: python interpreter not executable" >&2
+    exit 1
+fi
+RAW_PYTHON="${CALLER_PYTHON:-${CALLER_HOME}/.local/share/factory/venv/bin/python}"
 if [[ ! -x "$RAW_PYTHON" ]]; then
     echo "qa-benchmark: python interpreter not executable" >&2
     exit 1
 fi
 VENV_BIN="$(cd -P -- "$(dirname -- "$RAW_PYTHON")" && pwd -P)"
 PYTHON_BIN="${VENV_BIN}/$(basename -- "$RAW_PYTHON")"
-
-MAIN_SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/main^{commit}")" || {
-    echo "qa-benchmark: refs/heads/main not found" >&2
-    exit 1
-}
 
 SCRATCH_DIR=""
 cleanup() {
@@ -205,8 +256,14 @@ done
 CLONE_DIR="${SCRATCH_DIR}/repo"
 SCRATCH_HOME="${SCRATCH_DIR}/home"
 mkdir -m 0700 -p "$SCRATCH_HOME"
-git -c core.hooksPath=/dev/null clone --quiet --no-checkout -- "$REPO_ROOT" "$CLONE_DIR"
-git -c core.hooksPath=/dev/null -C "$CLONE_DIR" checkout --quiet --detach "$MAIN_SHA"
+
+MAIN_SHA="$(run_git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/main^{commit}")" || {
+    echo "qa-benchmark: refs/heads/main not found" >&2
+    exit 1
+}
+
+run_git -c core.hooksPath=/dev/null clone --quiet --no-checkout -- "$REPO_ROOT" "$CLONE_DIR"
+run_git -c core.hooksPath=/dev/null -C "$CLONE_DIR" checkout --quiet --detach "$MAIN_SHA"
 
 status=0
 (
@@ -218,5 +275,5 @@ status=0
             "PATH=${VENV_BIN}:/usr/bin:/bin" \
             "LANG=C.UTF-8" \
             "$PYTHON_BIN" -I scripts/qa_benchmark.py run --format json
-) 9>&- || status=$?
+) || status=$?
 exit "$status"
