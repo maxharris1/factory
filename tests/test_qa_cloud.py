@@ -917,11 +917,11 @@ def _python_server(port: int, host: str = "127.0.0.1") -> str:
 
 
 @contextlib.contextmanager
-def _stranger(port: int, handler: type[BaseHTTPRequestHandler] = BaseHTTPRequestHandler) -> Iterator[None]:
+def _stranger(port: int = 0, handler: type[BaseHTTPRequestHandler] = BaseHTTPRequestHandler) -> Iterator[int]:
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        yield
+        yield server.server_address[1]
     finally:
         server.shutdown()
         server.server_close()
@@ -968,12 +968,11 @@ def test_cloud_boot_reaches_doctor_and_reuses_its_healthy_instance(
 @pytest.mark.parametrize("lane", sorted(_LANES))
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 def test_unrelated_listener_cannot_satisfy_cloud_boot(tmp_path: Path, runner: str, lane: str) -> None:
-    port = free_port()
     counter = tmp_path / "boots"
-    brief = _startup_brief(
-        tmp_path, runner, f"echo booted >> {counter}; echo ready", f"http://127.0.0.1:{port}/", ids=_LANES[lane],
-    )
-    with _stranger(port):
+    with _stranger() as port:
+        brief = _startup_brief(
+            tmp_path, runner, f"echo booted >> {counter}; echo ready", f"http://127.0.0.1:{port}/", ids=_LANES[lane],
+        )
         booted = _run_lane_block(brief, "Boot", tmp_path)
 
     assert booted.returncode != 0
