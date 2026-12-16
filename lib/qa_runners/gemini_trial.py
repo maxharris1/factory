@@ -563,6 +563,20 @@ def _overlap(a: Path, b: Path) -> bool:
     return a.is_relative_to(b) or b.is_relative_to(a)
 
 
+def _remove_worker_tree(root: str) -> None:
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        mode = os.lstat(directory).st_mode
+        if not stat.S_ISDIR(mode):
+            continue
+        if mode & 0o700 != 0o700:
+            os.chmod(directory, stat.S_IMODE(mode) | 0o700, follow_symlinks=False)
+        with os.scandir(directory) as entries:
+            pending.extend(entry.path for entry in entries if entry.is_dir(follow_symlinks=False))
+    shutil.rmtree(root)
+
+
 class GeminiTrialRunner:
     def __init__(
         self,
@@ -751,9 +765,10 @@ class GeminiTrialRunner:
 
     def _snapshot(self, rec: _Attempt) -> None:
         if self._worker_present(rec) and rec.reported_model in (None, NEON_LOW):
-            if not _safe_isolated_file(rec.stream, rec.stream):
-                raise RunnerOutage("isolation-missing")
-            rec.reported_model = _reported_model(rec.stream) or rec.reported_model
+            if os.path.islink(rec.stream.parent) or not _safe_isolated_file(rec.stream, rec.stream):
+                rec.reported_model = None
+            else:
+                rec.reported_model = _reported_model(rec.stream) or rec.reported_model
 
     def _stop_record(self, directory: int, rec: _Attempt, outcome: Outcome) -> None:
         if rec.state == "torn-down":
@@ -772,7 +787,7 @@ class GeminiTrialRunner:
         self._snapshot(rec)
         rec.save(directory)
         if self._worker_present(rec):
-            shutil.rmtree(rec.worker_root)
+            _remove_worker_tree(rec.worker_root)
         rec.state = "torn-down"
         rec.save(directory)
 

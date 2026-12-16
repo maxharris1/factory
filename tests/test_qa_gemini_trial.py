@@ -776,3 +776,62 @@ def test_neon_2_never_removes_replaced_workspace(trial_runner, tmp_path):
     with pytest.raises(RunnerOutage, match="isolation-missing"):
         create().stop(agent_id)
     assert ws.worker_root.exists()
+
+
+def _stop_and_relaunch(create, agent_id, ws):
+    runner = create()
+    runner.stop(agent_id)
+    create().stop(agent_id)
+    assert not ws.worker_root.exists()
+    result = runner.collect_result(agent_id)
+    assert result.torn_down
+    assert runner.ping() == f"gemini-trial:{NEON_LOW}"
+    assert not runner.launch(replace(_lane(), lane_id="other")).adopted
+    return result
+
+
+@pytest.mark.parametrize("location", ["home", "evidence"])
+def test_neon_2_stop_removes_readonly_cache(trial_runner, location):
+    create, _, ws = trial_runner
+    agent_id = create().launch(_lane()).agent_id
+    cache = ws.worker_root / location / "go/pkg/mod/cache"
+    cache.mkdir(parents=True)
+    archive = cache / "mod.zip"
+    archive.write_bytes(b"module")
+    archive.chmod(0o444)
+    (cache / "outside").symlink_to(ws.checkout)
+    cache.chmod(0o555)
+    cache.parent.chmod(0o555)
+
+    assert _stop_and_relaunch(create, agent_id, ws).outcome == "cancelled"
+    assert not ws.checkout.stat().st_mode & 0o222
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory", "fifo", "evidence-symlink", "evidence-loop"])
+def test_neon_2_stop_skips_unsafe_stream(trial_runner, tmp_path, kind):
+    create, transport, ws = trial_runner
+    runner = create()
+    agent_id = runner.launch(_lane()).agent_id
+    transport.poll_state = "exited"
+    assert runner.status(agent_id) == "ended"
+    stream = ws.evidence / "stream.jsonl"
+    outside = tmp_path / "stream.jsonl"
+    outside.write_text(json.dumps({"event": "init", "init": {"model": NEON_LOW}}))
+    if kind == "symlink":
+        stream.write_text(outside.read_text())
+        assert runner.collect_result(agent_id).reported_model == NEON_LOW
+        stream.unlink()
+        stream.symlink_to(outside)
+    elif kind == "directory":
+        stream.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(stream)
+    else:
+        ws.evidence.rmdir()
+        ws.evidence.symlink_to(tmp_path if kind == "evidence-symlink" else ws.evidence)
+
+    result = _stop_and_relaunch(create, agent_id, ws)
+    assert outside.is_file()
+    assert result.outcome == "completed"
+    assert result.reported_model is None
+    assert result.refusals == ("model-substituted",)
