@@ -163,7 +163,12 @@ A passing trial has six stopped arms, two agreeing pairs and two setup exclusion
 The [benchmark](../docs/architecture/qa-benchmark.md) also requires five blind
 checks and four independent replay checks. The [benchmark tests](../tests/test_qa_benchmark.py)
 verify that a missing, skipped or broken case fails the run even when the trial
-passes. Routing remains inconclusive.
+passes. Routing remains inconclusive. For recurring host runs, the opt-in
+[benchmark timer](../deploy/factory-qa-benchmark.timer) and
+[service](../deploy/factory-qa-benchmark.service) run
+[`deploy/qa-benchmark.sh run`](../deploy/qa-benchmark.sh) four times daily in UTC
+against an isolated detached checkout of local `main` with a non-overlapping lock
+and allowlisted environment (see the [schedule tests](../tests/test_qa_benchmark_schedule.py)).
 
 ## How much QA traffic should we plan for?
 
