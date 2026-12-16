@@ -830,12 +830,15 @@ _TARGET_HINT = re.compile(
     r")",
     re.IGNORECASE,
 )
-_MALFORMED_TARGET_START = re.compile(
+_MALFORMED_ID_START = re.compile(
+    r"^(?:`|\*\*)?(?:qa|f)-(?:0[0-9]*|[1-9][0-9]*(?:[a-z_]|-[0-9]|\.[0-9])|(?![1-9a-z]))",
+    re.IGNORECASE,
+)
+_LOOSE_TARGET_START = re.compile(
     r"^(?:`|\*\*)?(?:"
-    r"(?:qa|f)-(?:0[0-9]*|[1-9][0-9]*(?:[a-z_]|-[0-9]|\.[0-9])|(?![1-9a-z]))"
-    r"|(?:qa|f)(?:[ \t_#]+|(?=[0-9]))[0-9]"
-    r"|(?:scenario|finding)[ \t]*#?[ \t]*[0-9]"
-    r")",
+    r"(?:qa|f)(?:[ \t_#]+|(?=[0-9]))[0-9]+(?:[a-z_][a-z0-9_]*)?"
+    r"|(?:scenario|finding)[ \t]*#?[ \t]*[0-9]+(?:[a-z_][a-z0-9_]*)?"
+    r")(?:`|\*\*)?",
     re.IGNORECASE,
 )
 _URL = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -852,6 +855,7 @@ _TARGET_LABEL = (
     rf"(?:{_EXPLICIT_LABEL}"
     r"|overrule(?:[ \t]+(?:the[ \t]+)?(?:finding|scenario))?(?:[ \t]*[:.,;\-\u2013\u2014][ \t]*|[ \t]+))"
 )
+_TARGET_LABEL_PREFIX = re.compile(rf"^{_TARGET_LABEL}(?:`|\*\*)?", re.IGNORECASE)
 _REASON_STARTER = r"(?:because|since|as|for|due[ \t]+to|given|while|though|although|per|but|except)\b"
 _TARGET_END = (
     rf"(?:[ \t]+only)?(?=(?:[ \t]*(?:$|[\n:;,()\-\u2013\u2014]|\.(?![0-9]))|[ \t]+{_REASON_STARTER}))"
@@ -861,13 +865,30 @@ _LEADING_TARGETS = re.compile(
     rf"(?:\([ \t]*(?P<paren_items>{_TARGET_LIST})[ \t]*\)|(?P<items>{_TARGET_LIST})){_TARGET_END}",
     re.IGNORECASE,
 )
-_OPTION_SEPARATOR = re.compile(r"^(?:[ \t]*[:.,;\-\u2013\u2014]\s*|\s+|(?=\())")
-_EMPTY_PAREN = re.compile(r"^[ \t]*\([ \t]*\)")
-_CLAUSE_TARGET_CONTINUATION = re.compile(
-    r"^[ \t]*(?:[:,;\-\u2013\u2014][ \t]*(?:(?:and|&|or)[ \t]+)?|\([ \t]*(?:(?:and|&|or)[ \t]+)?|[ \t]+(?:and|&|or)[ \t]+)(?:`|\*\*)?",
+_TARGET_LIST_START = re.compile(
+    rf"^(?:\([ \t]*{_TARGET_LIST}[ \t]*\)|{_TARGET_LIST})",
     re.IGNORECASE,
 )
-_SENTENCE_SEP = re.compile(r"^[ \t]*(?:\.\s*|\n\s*)")
+_TARGET_CLAUSE_END = re.compile(
+    rf"^(?:[ \t]+only)?(?:"
+    rf"[ \t]*(?:$|[\n:;,()\-\u2013\u2014]|\.(?![0-9]))"
+    rf"|[ \t]+{_REASON_STARTER}"
+    rf"|(?:[ \t]*[,+/|][ \t]*|[ \t]+(?:and|&|or)[ \t]+)(?:`|\*\*)?(?={_TARGET_HINT.pattern})"
+    r")",
+    re.IGNORECASE,
+)
+_OPTION_SEPARATOR = re.compile(r"^(?:[ \t]*[:.,;\-\u2013\u2014]\s*|\s+|(?=\())")
+_EMPTY_PAREN = re.compile(r"^[ \t]*\([ \t]*\)")
+_LIST_TARGET_CONTINUATION = re.compile(
+    r"^[ \t]*(?:,[ \t]*(?:(?:and|&|or)[ \t]+)?|[ \t]+(?:and|&|or)[ \t]+)(?:`|\*\*)?",
+    re.IGNORECASE,
+)
+_CLAUSE_OR_SENTENCE_SEP = re.compile(r"^[ \t]*(?:[:;\-\u2013\u2014][ \t]*|\([ \t]*|\.\s*|\n\s*)")
+_ADDITIVE_TARGET_PREFIX = re.compile(
+    r"^(?:(?:or|plus|also)[ \t]+|\+[ \t]*)(?:`|\*\*)?",
+    re.IGNORECASE,
+)
+_CONJUNCTION_PREFIX = re.compile(r"^(?:and|&)[ \t]+", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -877,18 +898,36 @@ class _ParsedTargets:
     unparsed: bool = False
 
 
+def _starts_additional_target(after: str) -> bool:
+    if _EXPLICIT_LABEL_PREFIX.match(after) is not None:
+        return True
+    label = _TARGET_LABEL_PREFIX.match(after)
+    if label is not None and _TARGET_HINT.match(after[label.end() :]) is not None:
+        return True
+    additive = _ADDITIVE_TARGET_PREFIX.match(after)
+    if additive is not None:
+        return _TARGET_HINT.match(after[additive.end() :]) is not None
+    conj = _CONJUNCTION_PREFIX.match(after)
+    candidate = after[conj.end() :] if conj is not None else after
+    if _MALFORMED_ID_START.match(candidate) is not None:
+        return True
+    loose = _LOOSE_TARGET_START.match(candidate)
+    if loose is not None:
+        return _TARGET_CLAUSE_END.match(candidate[loose.end() :]) is not None
+    targets = _TARGET_LIST_START.match(candidate)
+    if targets is not None:
+        return _TARGET_CLAUSE_END.match(candidate[targets.end() :]) is not None
+    return False
+
+
 def _ambiguous_target_remainder(remainder: str) -> bool:
     cleaned = _EMPTY_PAREN.sub("", _URL.sub("", remainder), count=1)
-    continuation = _CLAUSE_TARGET_CONTINUATION.match(cleaned)
+    continuation = _LIST_TARGET_CONTINUATION.match(cleaned)
     if continuation is not None:
         return _TARGET_HINT.match(cleaned[continuation.end() :]) is not None
-    sentence = _SENTENCE_SEP.match(cleaned)
-    if sentence is not None:
-        after = cleaned[sentence.end() :]
-        return (
-            _LEADING_TARGETS.match(after) is not None
-            or _MALFORMED_TARGET_START.match(after) is not None
-        )
+    clause = _CLAUSE_OR_SENTENCE_SEP.match(cleaned)
+    if clause is not None:
+        return _starts_additional_target(cleaned[clause.end() :])
     return False
 
 

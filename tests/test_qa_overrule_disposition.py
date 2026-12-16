@@ -3,11 +3,12 @@ from __future__ import annotations
 import dataclasses
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
 
+from lib.dispatch.caps.resume import _ParsedTargets, _explicit_overrule_targets
 from lib.dispatch.qa import Failed, FixFromQa, report_revision
 from tests.qa_support import REPO, TICKET, Harness, qa_report, ready, scenarios, verdict
 from tests.test_qa_gate_table import blocking
@@ -260,13 +261,29 @@ def test_overrule_records_disposition_for_capped_qa_stop(tmp_path: Path) -> None
     assert run.dispatcher.qa.gate(ticket, "APPROVE", HEAD_3) == FixFromQa("q3-later")
 
 
-def _capped_qa_stop(root: Path, failed: Sequence[str], *, review_blocking: str = "") -> Harness:
+def _capped_qa_stop(
+    root: Path,
+    failed: Sequence[str],
+    *,
+    review_blocking: str = "",
+    before_verdict: Callable[[Harness], None] | None = None,
+) -> Harness:
     run = Harness(root, blocking())
     run.thread.base = dataclasses.replace(
         run.thread.base,
         factory=dataclasses.replace(run.thread.base.factory, rounds_high=1),
     )
-    if not review_blocking:
+    if before_verdict is not None:
+        head = "1" * 40
+        run.post("r1", ready(head, "1/1", body=scenarios("qa-1", "qa-2")), head=head)
+        run.poll()
+        run.post("q1", qa_report(head, "FAIL", body=_qa_fail_body(failed), cause="product"))
+        run.poll(2)
+        before_verdict(run)
+        run.finish("codex", "v1")
+        run.post("v1", verdict(head, "APPROVE", "1/1"))
+        run.poll(3)
+    elif not review_blocking:
         _qa_round(run, 1, failed, cap=1)
     else:
         head = "1" * 40
@@ -472,30 +489,21 @@ def test_edited_qa_report_has_distinct_identity_and_does_not_inherit_stop(tmp_pa
     assert edited_repeat.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
     assert edited_repeat.rows("SELECT * FROM qa_overrules") == []
 
-    edited_before = Harness(tmp_path / "edited-before", blocking())
-    edited_before.thread.base = dataclasses.replace(
-        edited_before.thread.base,
-        factory=dataclasses.replace(edited_before.thread.base.factory, rounds_high=1),
-    )
-    head = "1" * 40
-    edited_before.post("r1", ready(head, "1/1", body=scenarios("qa-1", "qa-2")), head=head)
-    edited_before.poll()
-    edited_before.post("q1", qa_report(head, "FAIL", body=_qa_fail_body(["qa-1"]), cause="product"))
-    edited_before.poll(2)
-    edited_before.thread.comments = [
-        dataclasses.replace(
-            c,
-            edited_at=edited_before.now[0] + 1,
-            body=c.body.replace("saved draft disappears", "different failure").replace("run/1", "run/changed"),
-        )
-        if c.id == "q1"
-        else c
-        for c in edited_before.thread.comments
-    ]
-    edited_before.finish("codex", "v1")
-    edited_before.post("v1", verdict(head, "APPROVE", "1/1"))
-    edited_before.poll(3)
-    assert edited_before.rows("SELECT workflow_state FROM ticket_state") == [("capped",)]
+    def _edit_q1(run: Harness) -> None:
+        run.thread.comments = [
+            dataclasses.replace(
+                c,
+                edited_at=run.now[0] + 1,
+                body=c.body.replace("saved draft disappears", "different failure").replace(
+                    "run/1", "run/changed"
+                ),
+            )
+            if c.id == "q1"
+            else c
+            for c in run.thread.comments
+        ]
+
+    edited_before = _capped_qa_stop(tmp_path / "edited-before", ["qa-1"], before_verdict=_edit_q1)
     edited_before.post("go-edited-before", "/go\nOverrule the finding: qa-1.")
     edited_before.now[0] += 3600
     edited_before.poll()
@@ -522,21 +530,11 @@ def _duplicate_primary_run(run: Harness, comment_id: str) -> None:
 
 
 def test_ambiguous_primary_qa_attempts_stay_blocked_without_disposition(tmp_path: Path) -> None:
-    run = Harness(tmp_path / "ambiguous-at-stop", blocking())
-    run.thread.base = dataclasses.replace(
-        run.thread.base,
-        factory=dataclasses.replace(run.thread.base.factory, rounds_high=1),
+    run = _capped_qa_stop(
+        tmp_path / "ambiguous-at-stop",
+        ["qa-1"],
+        before_verdict=lambda harness: _duplicate_primary_run(harness, "q1"),
     )
-    head = "1" * 40
-    run.post("r1", ready(head, "1/1", body=scenarios("qa-1", "qa-2")), head=head)
-    run.poll()
-    run.post("q1", qa_report(head, "FAIL", body=_qa_fail_body(["qa-1"]), cause="product"))
-    run.poll(2)
-    _duplicate_primary_run(run, "q1")
-    run.finish("codex", "v1")
-    run.post("v1", verdict(head, "APPROVE", "1/1"))
-    run.poll(3)
-    assert run.rows("SELECT workflow_state FROM ticket_state") == [("capped",)]
 
     run.post("go-ambiguous", "/go\nOverrule the finding: qa-1.")
     run.now[0] += 3600
@@ -759,7 +757,11 @@ def _sole_qa1_stop(tmp_path: Path, stop_kind: str) -> tuple[Harness, str, str, s
         "/go\nOverrule the finding. qa-02 only.",
         "/go\nOverrule the finding, qa-0 only.",
         "/go\nOverrule the finding: qa-1, qa-02",
+        "/go\nOverrule the finding: qa-1, qa-2 are flaky.",
         "/go\nOverrule the finding: qa-1 or qa-2",
+        "/go\nOverrule the finding: qa-1 (qa-2)",
+        "/go\nOverrule the finding: qa-1 (qa-02)",
+        "/go\nOverrule the finding: qa-1; qa-2 only.",
         "/go\nOverrule the finding: qa-1. qa-2 only.",
         "/go\nOverrule the finding! qa-2 only.",
         "/go\nOverrule the finding. Accept this, keep qa-1 blocking.",
@@ -797,6 +799,10 @@ def test_unresolved_or_mismatched_overrule_keeps_sole_qa1_stop_after_repoll(
         "/go\nOverrule the finding: qa-1. Keep qa-2 blocking.",
         "/go\nOverrule the finding. qa-1. Keep qa-2 blocking.",
         "/go\nOverrule the finding, qa-1. Keep qa-2 blocking.",
+        "/go\nOverrule the finding: qa-1 only (qa-2 already passed).",
+        "/go\nOverrule the finding: qa-1; qa-2 stays blocking.",
+        "/go\nOverrule the finding: qa-1 — qa-2 already passed.",
+        "/go\nOverrule the finding: qa-1: qa-2 already passed.",
         "/go\nOverrule the finding",
     ],
 )
@@ -825,6 +831,8 @@ def test_valid_qa1_and_plain_overrule_controls_record_qa1(
         "/go\nOverrule the finding: qa-1. Keep qa-2 blocking.",
         "/go\nOverrule the finding. qa-1. Keep qa-2 blocking.",
         "/go\nOverrule the finding, qa-1. Keep qa-2 blocking.",
+        "/go\nOverrule the finding: qa-1 only (qa-2 already passed).",
+        "/go\nOverrule the finding: qa-1; qa-2 stays blocking.",
     ],
 )
 def test_valid_qa1_controls_select_only_qa1_when_multiple_scenarios_fail(
@@ -857,3 +865,66 @@ def test_plain_overrule_stays_blocked_when_multiple_scenarios_fail(tmp_path: Pat
     assert run.rows("SELECT id FROM jobs WHERE action = 'review' ORDER BY rowid") == review_jobs_before
     assert run.actions.states == states_before
     assert run.actions.handoffs == handoffs_before
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        "Overrule the finding: qa-1 only (qa-2 already passed).",
+        "Overrule the finding: qa-1 (qa-2 already passed).",
+        "Overrule the finding: qa-1 (`qa-2` already passed).",
+        "Overrule the finding: qa-1 (**qa-2** already passed).",
+        "Overrule the finding: qa-1 only (and qa-2 already passed).",
+        "Overrule the finding: qa-1 only (qa-2 and qa-3 already passed).",
+        "Overrule the finding: (qa-1) (qa-2 already passed).",
+        "Overrule the finding: qa-1 (scenario 2 already passed).",
+        "Overrule the finding: qa-1. Scenario 2 already passed.",
+        "Overrule the finding: qa-1. Overrule nothing else; keep qa-2 blocking.",
+        "Overrule the finding: qa-1; qa-2 stays blocking.",
+        "Overrule the finding: qa-1; and qa-2 stays blocking.",
+        "Overrule the finding: qa-1 — qa-2 already passed.",
+        "Overrule the finding: qa-1 - qa-2 already passed.",
+        "Overrule the finding: qa-1: qa-2 already passed.",
+    ],
+)
+def test_explicit_overrule_targets_keeps_qa1_when_other_id_is_only_explanation(choice: str) -> None:
+    assert _explicit_overrule_targets(choice) == _ParsedTargets(qa=frozenset({"qa-1"}))
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        "Overrule the finding: qa-1 (qa-2)",
+        "Overrule the finding: qa-1 (qa-2).",
+        "Overrule the finding: qa-1 (`qa-2`).",
+        "Overrule the finding: qa-1 (qa-2 only)",
+        "Overrule the finding: qa-1 (qa-2, f-1)",
+        "Overrule the finding: qa-1 (and qa-2)",
+        "Overrule the finding: qa-1 (or qa-2)",
+        "Overrule the finding: qa-1 (or qa-2 already passed).",
+        "Overrule the finding: qa-1 (plus qa-2)",
+        "Overrule the finding: qa-1 (also qa-2)",
+        "Overrule the finding: qa-1 (qa-2 or f-1)",
+        "Overrule the finding: qa-1 (qa-2 and qa-02)",
+        "Overrule the finding: qa-1 (qa-2 / f-1)",
+        "Overrule the finding: qa-1 (qa-0)",
+        "Overrule the finding: qa-1 (qa-02)",
+        "Overrule the finding: qa-1 (qa-02 already passed).",
+        "Overrule the finding: qa-1 (scenario 2)",
+        "Overrule the finding: qa-1 (Target: qa-2)",
+        "Overrule the finding: qa-1 (Target: unknown)",
+        "Overrule the finding: qa-1 (overrule qa-2 too)",
+        "Overrule the finding: qa-1; qa-2",
+        "Overrule the finding: qa-1; qa-2 only.",
+        "Overrule the finding: qa-1; qa-02",
+        "Overrule the finding: qa-1 - qa-2",
+        "Overrule the finding: qa-1 — qa-2",
+        "Overrule the finding: qa-1: qa-2",
+        "Overrule the finding: qa-1, qa-2 are flaky.",
+        "Overrule the finding: qa-1. Overrule qa-2 too.",
+        "Overrule the finding: qa-1. Scenario 2 only.",
+        "Overrule the finding: (qa-1) (qa-2).",
+    ],
+)
+def test_explicit_overrule_targets_rejects_additional_or_malformed_targets_in_clauses(choice: str) -> None:
+    assert _explicit_overrule_targets(choice) == _ParsedTargets(unparsed=True)
