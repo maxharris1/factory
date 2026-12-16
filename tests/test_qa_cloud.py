@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
@@ -72,8 +73,8 @@ from tests.test_qa_brief import _clone_without_remotes, _git, brief_block, free_
 from tests.test_qa_storage import _storage as _s3_storage
 from lib.poll_source import HTTPResult
 from lib.qa_storage import (
-    BUNDLE_NAME, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, VERDICT_NAME, StorageError,
-    StoredObject, lane_prefix, links_for_lane,
+    BUNDLE_NAME, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE,
+    VERDICT_NAME, StorageError, StoredObject, UploadLink, lane_prefix, links_for_lane,
 )
 from lib.queue import QA_FALLBACK_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue, job_from_row
 from lib.dispatcher import Comment
@@ -685,6 +686,14 @@ def assert_no_signed_link(lab: Lab) -> None:
     assert [text for text in texts if SIGNATURE in text] == []
 
 
+def _lifetimes(signed: Sequence[tuple[str, str, int]]) -> set[tuple[str, int]]:
+    return {(kind, expires) for kind, _, expires in signed}
+
+
+def _signed_for(timeout: int, *, downloads: bool = True) -> set[tuple[str, int]]:
+    return {("upload", timeout + UPLOAD_LAUNCH_ALLOWANCE), *((("download", timeout),) if downloads else ())}
+
+
 def brief_ids(brief: str) -> set[str]:
     return set(_BRIEF_IDS.findall(brief.split("## Scenarios are fixed", 1)[1].split("## One repeat", 1)[0]))
 
@@ -851,7 +860,7 @@ def test_lane_brief_carries_signed_links(tmp_path: Path) -> None:
         downloads = re.findall(rf"{re.escape(STORE)}/packs/([^?]+)\?down={SIGNATURE}", lane.brief)
         assert sorted(downloads) == sorted(packs[n])
         assert SIGNATURE not in repr(lane)
-    assert {expires for _, _, expires in lab.storage.signed} == {5 * 60}
+    assert _lifetimes(lab.storage.signed) == _signed_for(5 * 60)
     assert lab.header()["result"] == "PASS"
     assert all(SIGNATURE not in line for line in lab.logs)
     assert all(SIGNATURE not in body for _, body in lab.posted.values())
@@ -868,7 +877,7 @@ def test_links_for_lane_signs_startup_receipts_only_on_request() -> None:
     prefix = "qa/factory/run-1/lane-2/"
     assert [s.phase for s in links.startup] == list(STARTUP_PHASES)
     assert [s.link.key for s in links.startup] == [f"{prefix}live/startup/{phase}.json" for phase in STARTUP_PHASES]
-    assert {(s.link.max_bytes, s.link.expires_s) for s in links.startup} == {(STARTUP_RECEIPT_CAP, 600)}
+    assert {(s.link.max_bytes, s.link.expires_s) for s in links.startup} == {(STARTUP_RECEIPT_CAP, 600 + UPLOAD_LAUNCH_ALLOWANCE)}
     assert SIGNATURE not in repr(links)
 
     for bad in ({"run_id": "../x"}, {"lane": 0}):
@@ -2055,7 +2064,7 @@ def test_assigned_timeout_survives_a_setting_change_and_restart(
         lab.worker = lab.new_worker()
     lab.tick(3)
     assert len(lab.launched()) == 2
-    assert {expires for _, _, expires in lab.storage.signed} == {before * 60}
+    assert _lifetimes(lab.storage.signed) == _signed_for(before * 60, downloads=False)
 
     [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes WHERE slice = 1")
     if restart:
@@ -2077,7 +2086,7 @@ def test_assigned_timeout_survives_a_setting_change_and_restart(
     signed = len(lab.storage.signed)
     lab.tick()
     assert len(lab.launched()) == 3
-    assert {expires for _, _, expires in lab.storage.signed[signed:]} == {after * 60}
+    assert _lifetimes(lab.storage.signed[signed:]) == _signed_for(after * 60, downloads=False)
 
 
 def test_staggered_lanes_keep_their_deadlines_and_outcomes_through_a_restart(tmp_path: Path) -> None:
@@ -2181,7 +2190,7 @@ def test_an_invalid_stored_qa_budget_reads_as_the_longest_allowed(tmp_path: Path
     lab.silent.add((0, 1))
     lab.tick()
 
-    assert {expires for _, _, expires in lab.storage.signed} == {QA_FALLBACK_TIMEOUT_SECONDS}
+    assert _lifetimes(lab.storage.signed) == _signed_for(QA_FALLBACK_TIMEOUT_SECONDS)
     [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
     _run_out_the_budget(lab, job_id, started, QA_FALLBACK_TIMEOUT_SECONDS, posts)
 
@@ -2278,6 +2287,8 @@ def test_final_intake_storage_error_retries_after_restart(tmp_path: Path, ended:
     lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
         {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
     ).encode()
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    lab.storage.stamp(prefix + VERDICT_NAME, started + 60)
     lab.storage.fetch = fetch
     lab.worker = lab.new_worker()
     lab.run.now[0] += 300
@@ -11581,6 +11592,7 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
         lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
             {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
         ).encode()
+        lab.storage.stamp(prefix + VERDICT_NAME, start + 299)
     if restart:
         post = lab.worker.post
         lab.worker = lab.new_worker()
@@ -12605,6 +12617,8 @@ def test_unconfirmed_timeout_stop_storage_fault_excludes_late_pass(
         lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
             {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
         ).encode()
+        [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+        lab.storage.stamp(prefix + VERDICT_NAME, started + 60)
     _upload_pass_bundle(lab, prefix)
 
     lab.worker = lab.new_worker()
@@ -13009,6 +13023,315 @@ def test_pool_member_failure_is_inert(
         assert got_timeout_logs == base_timeout_logs
         assert got_pass_logs == base_pass_logs
         assert got_retry_logs == base_retry_logs
+
+
+class ExpiringStorage(LabStorage):
+    def __init__(self, lab: Lab) -> None:
+        super().__init__(lab)
+        self.grants: dict[str, tuple[str, int, float, int]] = {}
+        self.accepted_uploads: list[str] = []
+
+    def sign_upload(self, key: str, max_bytes: int, expires_s: int) -> UploadLink:
+        link = super().sign_upload(key, max_bytes, expires_s)
+        token = f"grant{len(self.grants):04d}x"
+        self.grants[token] = (key, max_bytes, self.lab.run.now[0], expires_s)
+        return replace(link, url=f"{link.url}&t={token}")
+
+    def post(self, url: str, data: bytes) -> bool:
+        grant = self.grants.get(url.rpartition("&t=")[2])
+        if grant is None:
+            return False
+        key, cap, signed_at, expires_s = grant
+        when = self.lab.run.now[0]
+        if len(data) > cap or when > signed_at + expires_s:
+            return False
+        self.objects[key] = data
+        self.accepted_uploads.append(key)
+        return True
+
+
+def _brief_upload_urls(brief: str) -> dict[str, str]:
+    found = re.findall(rf"({re.escape(STORE)}/(qa/[^?'\s]+)\?up=[^'\s]+)", brief)
+    return {key: url for url, key in found}
+
+
+def _delay_launch(lab: Lab, runner: str, *delays: int, crash_once: bool = False) -> None:
+    fake = lab.fakes[runner]
+    launch = fake.launch
+    pending = list(delays)
+    crashed: list[str] = []
+
+    def delayed(lane: Lane) -> Launched:
+        lab.run.now[0] += pending.pop(0) if pending else 0
+        launched = launch(lane)
+        if crash_once and not crashed:
+            crashed.append(lane.lane_id)
+            raise SystemExit("worker killed")
+        return launched
+
+    fake.launch = delayed
+
+
+def _pass_pair(run_id: str, lane: int) -> tuple[bytes, bytes]:
+    data, artifacts = receipts_bundle(["s-1"])
+    result = {
+        "run_id": run_id, "lane": lane, "kind": "head", "commit": HEAD_A, "base_commit": BASE,
+        "method": "fallback-playwright", "status": "PASS",
+        "scenarios": [{**scenario("s-1", "verified"), "artifacts": artifacts}], "artifacts": artifacts,
+    }
+    return json.dumps(result).encode(), data
+
+
+def _post_lane_evidence(storage: ExpiringStorage, urls: Mapping[str, str], run_id: str, lane: int) -> list[bool]:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    prefix = lane_prefix(REPO, run_id, lane)
+    result, data = _pass_pair(run_id, lane)
+    verdict_marker = json.dumps({"run_id": run_id, "lane": lane, "commit": HEAD_A}).encode()
+    uploads = {
+        f"{LIVE_DIR}s-1.png": png(), f"{LIVE_DIR}s-1.json": note("s-1", "title shown"),
+        VERDICT_NAME: verdict_marker, RESULT_NAME: result, BUNDLE_NAME: data,
+    }
+    return [storage.post(urls[prefix + name], body) for name, body in uploads.items()]
+
+
+def _shortfall_events(lab: Lab) -> list[tuple[str, str]]:
+    return lab.run.rows(
+        "SELECT ticket_id, detail FROM job_events WHERE event = 'qa-upload-window-short' ORDER BY id"
+    )
+
+
+def _launch_lane(lab: Lab, *, crash: bool) -> None:
+    if crash:
+        with pytest.raises(SystemExit):
+            lab.worker.tick()
+        assert lab.run.rows("SELECT state FROM qa_lanes") == [("launching",)]
+        lab.worker = lab.new_worker()
+    lab.worker.tick()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("mode", ["continuous", "reconstructed-after-accept", "crash-mid-launch"])
+@pytest.mark.parametrize("delay", [0, 14, 90])
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_signed_uploads_survive_launch_delay_at_deadline_minus_5s(
+    tmp_path: Path, runner: str, delay: int, mode: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,), gate="block", timeout_minutes=30)
+    lab.storage = storage = ExpiringStorage(lab)
+    lab.enqueue(ids=1, runner=runner, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    crash = mode == "crash-mid-launch"
+    _delay_launch(lab, runner, *((delay, delay) if crash else (delay,)), crash_once=crash)
+    _launch_lane(lab, crash=crash)
+    if mode == "reconstructed-after-accept":
+        lab.worker = lab.new_worker()
+    posts = _counting_posts(lab)
+
+    [(started, called)] = lab.run.rows("SELECT started_at, launch_called_at FROM qa_lanes")
+    assert started - called == delay * (2 if crash else 1)
+    [lane] = lab.fakes[runner].launched
+    urls = _brief_upload_urls(lane.brief)
+    run_id = f"run-784-{runner}"
+    lab.run.now[0] = started + 1795
+    assert _post_lane_evidence(storage, urls, run_id, 1) == [True] * 5
+    assert verdict_checkpoint(run_id, 1, HEAD_A, storage=storage, repo=REPO) is True
+
+    _poll_at(lab, started + 1796)
+    lab.tick(2)
+
+    assert Counter(storage.accepted_uploads) == Counter(
+        {lane_prefix(REPO, run_id, 1) + name: 1
+         for name in (f"{LIVE_DIR}s-1.png", f"{LIVE_DIR}s-1.json", VERDICT_NAME, RESULT_NAME, BUNDLE_NAME)}
+    )
+    assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+    assert lab.header()["result"] == "PASS"
+    assert len(posts) == 1 and len(lab.launched()) == 1
+    assert _shortfall_events(lab) == []
+    lab.run.now[0] = called + 1800 + UPLOAD_LAUNCH_ALLOWANCE + 1
+    assert storage.post(urls[lane_prefix(REPO, run_id, 1) + RESULT_NAME], b"{}") is False
+
+
+def _assert_no_upload_link(lab: Lab) -> None:
+    texts = [*lab.logs, *(body for _, body in lab.posted.values())]
+    texts += [detail for (detail,) in lab.run.rows("SELECT detail FROM job_events")]
+    assert [text for text in texts if any(leak in text for leak in (SIGNATURE, STORE, "?up=", "&t=grant"))] == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("recovered", [False, True], ids=["continuous", "recovered"])
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_launch_past_allowance_records_redacted_shortfall_and_keeps_deadline(
+    tmp_path: Path, runner: str, recovered: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,), gate="block", timeout_minutes=30)
+    lab.storage = storage = ExpiringStorage(lab)
+    lab.enqueue(ids=1, runner=runner, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    _delay_launch(lab, runner, UPLOAD_LAUNCH_ALLOWANCE + 60, crash_once=recovered)
+    _launch_lane(lab, crash=recovered)
+
+    [(lane_id, started, called)] = lab.run.rows("SELECT lane_id, started_at, launch_called_at FROM qa_lanes")
+    assert started - called == 360
+    detail = (
+        f"lane 1 ({lane_id}): launch 360s exceeds the 300s upload allowance; "
+        "uploads may expire up to 60s before the deadline"
+    )
+    assert [event for _, event in _shortfall_events(lab)] == [detail]
+    assert [line for line in lab.logs if "upload allowance" in line] == [f"qa lane 1 of run-784-{runner}: {detail}"]
+
+    [lane] = lab.fakes[runner].launched
+    lab.run.now[0] = started + 1795
+    assert storage.post(_brief_upload_urls(lane.brief)[lane_prefix(REPO, f"run-784-{runner}", 1) + RESULT_NAME],
+                        b"{}") is False
+    _poll_at(lab, started + 1799)
+    assert lab.run.rows("SELECT state FROM qa_lanes") == [("running",)]
+    _poll_at(lab, started + 1800)
+    lab.tick(2)
+    assert lab.run.rows("SELECT started_at, state, reason FROM qa_lanes") == [
+        (started, "timed-out", "no-result-in-time")
+    ]
+    assert lab.header()["result"] == "BLOCKED"
+    assert len(_shortfall_events(lab)) == 1
+    _assert_no_upload_link(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_replacement_attempt_gets_fresh_window_without_inheriting_shortfall_or_evidence(
+    tmp_path: Path, runner: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,), gate="block", timeout_minutes=30)
+    lab.storage = storage = ExpiringStorage(lab)
+    lab.enqueue(ids=1, runner=runner, timeout_seconds=1800)
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.silent.add((0, 2))
+    _delay_launch(lab, runner, UPLOAD_LAUNCH_ALLOWANCE + 60, 14)
+    lab.tick(3)
+
+    rows = lab.run.rows(
+        "SELECT attempt, lane_no, lane_id, state, reason, started_at, launch_called_at FROM qa_lanes ORDER BY attempt"
+    )
+    assert [row[:2] + row[3:5] for row in rows] == [(1, 1, "dropped", "wrong-commit"), (2, 2, "running", None)]
+    (_, _, first_id, *_), (_, _, second_id, _, _, started, called) = rows
+    assert first_id != second_id and started - called == 14
+    assert [event.split(":", 1)[0] for _, event in _shortfall_events(lab)] == [f"lane 1 ({first_id})"]
+
+    first, second = lab.fakes[runner].launched
+    run_id = f"run-784-{runner}"
+    urls = _brief_upload_urls(second.brief)
+    assert set(urls) & set(_brief_upload_urls(first.brief)) == set()
+    assert all(key.startswith(lane_prefix(REPO, run_id, 2)) for key in urls)
+    posts = _counting_posts(lab)
+    lab.run.now[0] = started + 1795
+    assert _post_lane_evidence(storage, urls, run_id, 2) == [True] * 5
+    _poll_at(lab, started + 1796)
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("dropped", "wrong-commit"), ("reported", None)]
+    assert lab.header()["result"] == "PASS"
+    assert len(posts) == 1
+    assert all(key.startswith(lane_prefix(REPO, run_id, 2)) for key in storage.accepted_uploads)
+    assert len(_shortfall_events(lab)) == 1
+    _assert_no_upload_link(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_runner_fallback_after_slow_outage_signs_a_fresh_window(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block", timeout_minutes=30)
+    lab.storage = storage = ExpiringStorage(lab)
+    lab.enqueue(ids=1, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage("provider down"))
+    _delay_launch(lab, "claude-cloud", UPLOAD_LAUNCH_ALLOWANCE + 60)
+    _delay_launch(lab, "cursor-cloud", 14)
+    lab.worker.tick()
+
+    [(runner, started, called)] = lab.run.rows("SELECT runner, started_at, launch_called_at FROM qa_lanes")
+    assert (runner, started - called) == ("cursor-cloud", 14)
+    assert _shortfall_events(lab) == []
+    [lane] = lab.fakes["cursor-cloud"].launched
+    run_id = "run-784-claude-cloud"
+    lab.run.now[0] = started + 1795
+    assert _post_lane_evidence(storage, _brief_upload_urls(lane.brief), run_id, 1) == [True] * 5
+    _poll_at(lab, started + 1796)
+    lab.tick(2)
+
+    assert [row[3:6] for row in lab.lanes()] == [("reported", None, "cursor-cloud")]
+    assert lab.header()["result"] == "PASS"
+    _assert_no_upload_link(lab)
+
+
+def _silent_expiring_lane(tmp_path: Path, runner: str) -> tuple[Lab, ExpiringStorage, float, str, dict[str, str]]:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,), gate="block", timeout_minutes=30)
+    lab.storage = storage = ExpiringStorage(lab)
+    lab.enqueue(ids=1, runner=runner, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    lab.worker.tick()
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    [lane] = lab.fakes[runner].launched
+    run_id = f"run-784-{runner}"
+    prefix = lane_prefix(REPO, run_id, 1)
+    return lab, storage, started, run_id, {
+        name: url for key, url in _brief_upload_urls(lane.brief).items()
+        if (name := key.removeprefix(prefix)) != key
+    }
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_intake_that_crosses_the_deadline_does_not_publish_a_late_bundle(tmp_path: Path, runner: str) -> None:
+    lab, storage, started, run_id, urls = _silent_expiring_lane(tmp_path, runner)
+    result, data = _pass_pair(run_id, 1)
+    lab.run.now[0] = started + 1795
+    assert storage.post(urls[RESULT_NAME], result)
+    fetch = storage.fetch
+
+    def crossing(key: str, dest: Path, max_bytes: int) -> bool:
+        found = fetch(key, dest, max_bytes)
+        if key.endswith(RESULT_NAME) and lab.run.now[0] < started + 1801:
+            lab.run.now[0] = started + 1801
+            assert storage.post(urls[BUNDLE_NAME], data)
+        return found
+
+    storage.fetch = crossing
+    _poll_at(lab, started + 1799)
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "handover-timeout")]
+    assert lab.header()["result"] == "BLOCKED"
+    assert len(lab.launched()) == 1
+    [(evidence,)] = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-deadline-evidence'")
+    assert evidence.endswith("result=timely -5s; bundle=late +1s")
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("commit", [HEAD_A, HEAD_B], ids=["same-commit", "other-commit"])
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_a_verdict_marker_stored_after_the_deadline_does_not_grade_or_retry(
+    tmp_path: Path, runner: str, commit: str
+) -> None:
+    lab, storage, started, run_id, urls = _silent_expiring_lane(tmp_path, runner)
+    lab.run.now[0] = started + 1801
+    assert storage.post(urls[VERDICT_NAME], json.dumps({"run_id": run_id, "lane": 1, "commit": commit}).encode())
+    _poll_at(lab, started + 1830)
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    assert len(lab.launched()) == 1
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_a_verdict_marker_stored_by_the_deadline_still_marks_a_handover(tmp_path: Path, runner: str) -> None:
+    lab, storage, started, run_id, urls = _silent_expiring_lane(tmp_path, runner)
+    lab.run.now[0] = started + 1795
+    assert storage.post(urls[VERDICT_NAME], json.dumps({"run_id": run_id, "lane": 1, "commit": HEAD_A}).encode())
+    _poll_at(lab, started + 1830)
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "handover-timeout")]
+    assert len(lab.launched()) == 1
 
 
 def _normalized_job_events(lab: Lab) -> list[tuple[str, str]]:

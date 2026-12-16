@@ -225,12 +225,21 @@ def record_evidence_dir(connection: sqlite3.Connection, run_id: str, folder: Pat
         connection.execute("UPDATE qa_runs SET visual = 1 WHERE run_id = ?", (run_id,))
 
 
-def verdict_checkpoint(run_id: str, lane: int, commit: str, *, storage: Storage, repo: str) -> bool:
-    """Check whether the lane posted its verdict marker for this commit."""
-    key = lane_prefix(repo, run_id, lane) + VERDICT_NAME
+def verdict_checkpoint(
+    run_id: str, lane: int, commit: str, *, storage: Storage, repo: str, deadline: float | None = None
+) -> bool:
+    """Check whether the lane posted its verdict marker for this commit.
+
+    With `deadline`, a marker whose stored version is later counts as absent."""
+    prefix = lane_prefix(repo, run_id, lane)
+    key = prefix + VERDICT_NAME
     with tempfile.TemporaryDirectory() as folder:
         marker = Path(folder) / VERDICT_NAME
         if not storage.fetch(key, marker, VERDICT_CAP):
+            return False
+        if deadline is not None and not any(
+            obj.key == key and obj.modified.timestamp() <= deadline for obj in storage.list_objects(prefix)
+        ):
             return False
         data = _read_identity(marker, run_id, lane)
         if data.get("commit") != commit:
@@ -243,6 +252,7 @@ def collect(
     on_result: Callable[[dict[str, Any]], None] | None = None,
     versions: Mapping[str, StoredObject] | None = None,
     confirm: Callable[[], Mapping[str, StoredObject]] | None = None,
+    check_read: Callable[[], None] | None = None,
 ) -> dict[str, Any] | PendingBundle | None:
     """Store lane `lane`'s evidence at root/<owner>/<name>/<ticket>/<run_id>/lane-<n>.
 
@@ -250,7 +260,8 @@ def collect(
     the result is available. Otherwise return the parsed result with
     "mismatches" set to the artifact and scrub findings. on_result runs
     with the parsed result after the result identity and format checks,
-    before the bundle fetch."""
+    before the bundle fetch. Without `versions`, check_read runs after
+    each fetch that found an object and may raise to stop the intake."""
     dest = lane_dir(root, repo, ticket, run_id, lane)
     prefix = lane_prefix(repo, run_id, lane)
     fetched: dict[str, StoredObject] = {}
@@ -260,7 +271,10 @@ def collect(
         nonlocal current
         key = prefix + path.name
         if versions is None:
-            return storage.fetch(key, path, cap)
+            found = storage.fetch(key, path, cap)
+            if found and check_read is not None:
+                check_read()
+            return found
         if path.name not in versions or current.get(path.name) != versions[path.name]:
             return False
         if confirm is None or not storage.fetch(key, path, cap):
