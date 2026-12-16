@@ -17,7 +17,10 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
 [the cross-harness replay](../docs/architecture/handoff-replay.md) to trace what survives.
 An accepted overrule of a failed QA stop records a `qa_overrules` disposition linking the
 decision to the originating head, primary QA run, QA report revision, and scenario ID while
-leaving the stored QA result unchanged ([disposition tests](../tests/test_qa_overrule_disposition.py)).
+leaving the stored QA result unchanged. At the same-head `APPROVE` gate,
+[the QA coordinator](../lib/dispatch/qa.py) recomputes the report's failed scenarios and honors
+the disposition via `HonorOverrule` only when every failure matches the stop origin
+([disposition tests](../tests/test_qa_overrule_disposition.py)).
 
 ## Where knowledge lives
 

@@ -177,6 +177,11 @@ class Wait:
 
 
 @dataclass(frozen=True)
+class HonorOverrule:
+    report_id: str
+
+
+@dataclass(frozen=True)
 class FixFromQa:
     report_id: str
 
@@ -218,7 +223,17 @@ class CheckEvidence:
 
 
 GateAction = (
-    Proceed | Wait | FixFromQa | ReviewFix | EnsureQa | RetryQa | ParkQa | MaintainSkill | CancelQa | CheckEvidence
+    Proceed
+    | HonorOverrule
+    | Wait
+    | FixFromQa
+    | ReviewFix
+    | EnsureQa
+    | RetryQa
+    | ParkQa
+    | MaintainSkill
+    | CancelQa
+    | CheckEvidence
 )
 
 ENV_RETRIES = 1
@@ -381,14 +396,83 @@ def _approving_carried(
     return approving is not None and _carried_report(connection, approving) == report_id
 
 
+def _overrule_honored(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    head: str,
+    report_id: str,
+) -> bool:
+    key = (ticket.repo.lower(), ticket.ticket_id)
+    run_id = unique_primary_qa_run(connection, key, head, report_id)
+    if run_id is None:
+        return False
+    report = next((comment for comment in ticket.comments if comment.id == report_id), None)
+    if report is None:
+        return False
+    rows = _scenario_rows(report.body)
+    if not rows or any(word is None for _, word in rows):
+        return False
+    if len({qa_id for qa_id, _ in rows}) != len(rows):
+        return False
+    failed = {qa_id for qa_id, word in rows if word == "Failed"}
+    if not failed:
+        return False
+    revision = report_revision(report)
+    matched = connection.execute(
+        """
+        SELECT o.scenario_id, stop.qa_failed
+        FROM qa_overrules AS o
+        JOIN review_events AS stop
+          ON stop.repo = o.repo
+         AND stop.ticket_id = o.ticket_id
+         AND stop.comment_id = o.verdict_id
+         AND stop.outcome IN ('waiting-max-repeat', 'capped-review')
+         AND stop.qa_report_id = o.report_id
+         AND stop.qa_head = o.head
+         AND stop.qa_run_id = o.qa_run_id
+         AND stop.qa_report_revision = o.report_revision
+        JOIN review_events AS overrule
+          ON overrule.repo = o.repo
+         AND overrule.ticket_id = o.ticket_id
+         AND overrule.comment_id = o.comment_id
+         AND overrule.outcome = 'overruled-finding'
+        WHERE o.repo = ?
+          AND o.ticket_id = ?
+          AND o.head = ?
+          AND o.qa_run_id = ?
+          AND o.report_id = ?
+          AND o.report_revision = ?
+        """,
+        (*key, head, run_id, report_id, revision),
+    ).fetchall()
+    overruled: set[str] = set()
+    for row in matched:
+        if not row["qa_failed"]:
+            continue
+        try:
+            stop_failed = json.loads(row["qa_failed"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(stop_failed, list) and row["scenario_id"] in stop_failed:
+            overruled.add(str(row["scenario_id"]))
+    return failed <= overruled
+
+
 def decide_gate(
-    verdict: str, status: QaStatus, *, waited_out: bool = False, checked: bool = False
+    verdict: str,
+    status: QaStatus,
+    *,
+    waited_out: bool = False,
+    checked: bool = False,
+    overruled: bool = False,
 ) -> GateAction:
     match verdict, status:
         case "APPROVE", Covered(report_id) if report_id and not checked:
             return CheckEvidence(report_id)
         case "APPROVE", Covered():
             return Proceed()
+        case "APPROVE", Failed(report_id) if overruled:
+            return HonorOverrule(report_id)
         case "APPROVE", Failed(report_id):
             return FixFromQa(report_id)
         case "APPROVE", Drifted(report_id):
@@ -1174,7 +1258,13 @@ class QaCoordinator:
                 )
             )
         )
-        return decide_gate(verdict, status, waited_out=waited_out, checked=checked)
+        overruled = False
+        if verdict == "APPROVE" and isinstance(status, Failed):
+            with self.connect() as connection:
+                overruled = _overrule_honored(connection, ticket, head, status.report_id)
+        return decide_gate(
+            verdict, status, waited_out=waited_out, checked=checked, overruled=overruled
+        )
 
     def _evidence_checked(
         self, ticket: TrackedTicket, approve_id: str, head: str, report_id: str
