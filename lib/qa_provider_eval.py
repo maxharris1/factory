@@ -738,7 +738,7 @@ class MatchCandidate:
     truth_result: str | None = None
     ruling: str | None = None
     ruled_by: str | None = None
-    evidence_valid: bool | None = True
+    evidence_valid: bool | None = None
 
 
 @dataclass(frozen=True)
