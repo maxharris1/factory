@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from typing import Literal
 
@@ -9,11 +10,12 @@ from lib.dispatch.bookkeeping import locked_write
 from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _matching_head, _scope, grant_open, red_checks
-from lib.dispatch.qa import Failed, QaEvidence, _scenario_rows, _status
+from lib.dispatch.qa import QaEvidence, _scenario_rows
 from lib.dispatch.retry import _has_running_job
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.shared_rules import (
     OVERRULE,
+    Stop,
     _approved_round,
     _format_choice,
     _held_kind,
@@ -92,15 +94,16 @@ class ResumeMixin:
                 round_number = int(state["review_round"])
                 now = self.queue.now()
                 record_decisions(connection, ticket, verdict.id, [decision])
-                if stop == "repeat":
-                    _record_qa_overrules(
-                        connection,
-                        ticket,
-                        verdict_id=verdict.id,
-                        comment=comment,
-                        paused_head=state["paused_head"],
-                        overruled_at=now,
-                    )
+                _record_qa_overrules(
+                    connection,
+                    ticket,
+                    stop=stop,
+                    verdict_id=verdict.id,
+                    choice=decision.choice,
+                    comment=comment,
+                    paused_head=state["paused_head"],
+                    overruled_at=now,
+                )
                 connection.execute(
                     """
                     INSERT INTO review_events (repo, ticket_id, comment_id, outcome)
@@ -812,44 +815,94 @@ def _overrule_state(
     return replayed is not None, state
 
 
+_QA_SCENARIO_ID = re.compile(r"(?<![\w-])qa-[1-9][0-9]*(?![\w-])", re.IGNORECASE)
+_REVIEW_FINDING_ID = re.compile(r"(?<![\w-])f-[1-9][0-9]*(?![\w-])", re.IGNORECASE)
+
+
+def _overruled_qa_scenarios(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    *,
+    stop: Stop,
+    verdict_id: str,
+    qa_failed: frozenset[str],
+    review_blocking: frozenset[str],
+    choice: str,
+) -> frozenset[str]:
+    named_qa = frozenset(match.group(0).lower() for match in _QA_SCENARIO_ID.finditer(choice))
+    named_review = frozenset(match.group(0).lower() for match in _REVIEW_FINDING_ID.finditer(choice))
+    if stop == "repeat":
+        repeated = _repeat_finding(connection, ticket, verdict_id) & qa_failed
+        if not repeated:
+            return frozenset()
+        if named_qa:
+            return repeated & named_qa
+        if named_review & review_blocking:
+            return frozenset()
+        return repeated
+    if stop not in ("stalled", "capped"):
+        return frozenset()
+    if named_qa:
+        return qa_failed & named_qa
+    if review_blocking or named_review:
+        return frozenset()
+    return qa_failed if len(qa_failed) == 1 else frozenset()
+
+
 def _record_qa_overrules(
     connection: sqlite3.Connection,
     ticket: TrackedTicket,
     *,
+    stop: Stop,
     verdict_id: str,
+    choice: str,
     comment: Comment,
     paused_head: str | None,
     overruled_at: float,
 ) -> None:
-    if not isinstance(paused_head, str):
+    key = (ticket.repo.lower(), ticket.ticket_id)
+    stop_row = connection.execute(
+        """
+        SELECT qa_failed, qa_report_id, qa_head, finding_ids
+        FROM review_events
+        WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+        """,
+        (*key, verdict_id),
+    ).fetchone()
+    if stop_row is None or not stop_row["qa_failed"]:
         return
-    head = _matching_head(paused_head, ticket.current_head)
+    report_id = stop_row["qa_report_id"]
+    if not isinstance(report_id, str) or not report_id:
+        return
+    stop_head = stop_row["qa_head"] or paused_head
+    if not isinstance(stop_head, str):
+        return
+    head = _matching_head(stop_head, ticket.current_head)
     if head is None:
         return
     go_head = _go_head(comment.body)
     if go_head is not None and _matching_head(go_head, head) is None:
         return
-    key = (ticket.repo.lower(), ticket.ticket_id)
-    stop_row = connection.execute(
-        "SELECT qa_failed FROM review_events WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
-        (*key, verdict_id),
-    ).fetchone()
-    if stop_row is None or not stop_row["qa_failed"]:
-        return
     qa_failed = frozenset(json.loads(stop_row["qa_failed"]))
-    repeated = _repeat_finding(connection, ticket, verdict_id) & qa_failed
-    if not repeated:
+    review_blocking = frozenset(json.loads(stop_row["finding_ids"] or "[]")) - qa_failed
+    target = _overruled_qa_scenarios(
+        connection,
+        ticket,
+        stop=stop,
+        verdict_id=verdict_id,
+        qa_failed=qa_failed,
+        review_blocking=review_blocking,
+        choice=choice,
+    )
+    if not target:
         return
-    status = _status(connection, *key, head)
-    if not isinstance(status, Failed) or not status.report_id:
-        return
-    report = next((item for item in ticket.comments if item.id == status.report_id), None)
+    report = next((item for item in ticket.comments if item.id == report_id), None)
     if report is None:
         return
     failed_in_report = frozenset(
         qa_id for qa_id, word in _scenario_rows(report.body) if word == "Failed"
     )
-    scenarios = sorted(repeated & failed_in_report)
+    scenarios = sorted(target & failed_in_report)
     if not scenarios:
         return
     connection.executemany(
@@ -860,7 +913,7 @@ def _record_qa_overrules(
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
-            (*key, head, status.report_id, scenario_id, verdict_id, comment.id, comment.author, overruled_at)
+            (*key, head, report_id, scenario_id, verdict_id, comment.id, comment.author, overruled_at)
             for scenario_id in scenarios
         ],
     )

@@ -274,6 +274,12 @@ def failed_column(qa: QaFix | None) -> str | None:
     return json.dumps(sorted(qa.failed)) if qa is not None and qa.failed else None
 
 
+def report_id_column(qa: QaFix | None) -> str | None:
+    if qa is None or qa.diagnosis is None or not qa.diagnosis.source.comment_id:
+        return None
+    return qa.diagnosis.source.comment_id
+
+
 def _carried_report(connection: sqlite3.Connection, job: sqlite3.Row) -> str | None:
     detail = json.loads(job_detail.load_row(connection, job["id"], job["detail"]) or "{}")
     evidence = detail.get("evidence")

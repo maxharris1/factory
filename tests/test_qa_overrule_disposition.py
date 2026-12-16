@@ -13,6 +13,7 @@ from tests.qa_support import REPO, TICKET, Harness, qa_report, ready, scenarios,
 from tests.test_qa_gate_table import blocking
 
 HEAD_2 = "2" * 40
+HEAD_3 = "3" * 40
 OVERRULE_GO = (
     "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
     "Overrule the finding: qa-1 (https://github.com/maxharris1/factory/pull/812#issuecomment-q2).\n"
@@ -103,13 +104,17 @@ def test_overrule_records_a_head_report_scenario_disposition(tmp_path: Path) -> 
     assert run.rows("SELECT count(*) FROM qa_overrules") == [(1,)]
 
 
-def test_a_later_report_at_the_same_head_is_judged_on_its_own(tmp_path: Path) -> None:
-    run = _parked_qa_repeat(tmp_path)
-    run.post("go-overrule", OVERRULE_GO)
-    run.poll()
-
-    later_body = _qa_fail_body(["qa-1"], report_url="https://example.test/run/2")
-    run.post("q2-later", qa_report(HEAD_2, "FAIL", runner="cursor-cloud", body=later_body, cause="product"))
+def _seed_later_qa_report(
+    run: Harness,
+    *,
+    head: str,
+    report_id: str,
+    run_id: str,
+    round_number: int,
+    failed: Sequence[str] = ("qa-1",),
+) -> None:
+    later_body = _qa_fail_body(failed, report_url="https://example.test/run/2")
+    run.post(report_id, qa_report(head, "FAIL", runner="cursor-cloud", body=later_body, cause="product"))
     with run.queue.connect() as connection:
         connection.execute(
             """
@@ -117,13 +122,32 @@ def test_a_later_report_at_the_same_head_is_judged_on_its_own(tmp_path: Path) ->
                 run_id, repo, ticket_id, head, round, scope, runner, arm,
                 state, result, cause, comment_id, started_at, finished_at, job_id
             ) VALUES (
-                'qa-later', ?, ?, ?, 2, 'full', 'cursor-cloud', 'primary',
-                'reported', 'FAIL', 'product', 'q2-later', 1100.0, 1110.0, 'job-qa-later'
+                ?, ?, ?, ?, ?, 'full', 'cursor-cloud', 'primary',
+                'reported', 'FAIL', 'product', ?, 1100.0, 1110.0, ?
             )
             """,
-            (REPO.lower(), TICKET, HEAD_2),
+            (run_id, REPO.lower(), TICKET, head, round_number, report_id, f"job-{run_id}"),
         )
         connection.commit()
+
+
+def _parked_qa_stalled(tmp_path: Path, *, round3_failed: Sequence[str] = ("qa-1",)) -> Harness:
+    run = _converging_qa(tmp_path)
+    for number, failed in enumerate((["qa-1"], ["qa-2"], list(round3_failed)), start=1):
+        _qa_round(run, number, failed)
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("capped", 3)]
+    assert run.rows("SELECT outcome, stop FROM review_events WHERE comment_id = 'v3'") == [
+        ("capped-review", "stalled")
+    ]
+    return run
+
+
+def test_a_later_report_at_the_same_head_is_judged_on_its_own(tmp_path: Path) -> None:
+    run = _parked_qa_repeat(tmp_path)
+    run.post("go-overrule", OVERRULE_GO)
+    run.poll()
+
+    _seed_later_qa_report(run, head=HEAD_2, report_id="q2-later", run_id="qa-later", round_number=2)
 
     ticket = run.thread.snapshot()
     assert run.dispatcher.qa.status(ticket, HEAD_2) == Failed("q2-later")
@@ -137,6 +161,144 @@ def test_a_later_report_at_the_same_head_is_judged_on_its_own(tmp_path: Path) ->
         "SELECT comment_id, state, result FROM qa_runs WHERE head = ? ORDER BY rowid",
         HEAD_2,
     ) == [("q2", "reported", "FAIL"), ("q2-later", "reported", "FAIL")]
+
+
+def test_overrule_binds_to_originating_report_when_later_report_exists(tmp_path: Path) -> None:
+    run = _parked_qa_repeat(tmp_path)
+    _seed_later_qa_report(run, head=HEAD_2, report_id="q2-later", run_id="qa-later", round_number=2)
+
+    run.post("go-overrule", OVERRULE_GO)
+    run.poll()
+
+    assert run.rows("SELECT verdict_id, report_id, scenario_id FROM qa_overrules") == [
+        ("v2", "q2", "qa-1")
+    ]
+    ticket = run.thread.snapshot()
+    assert run.dispatcher.qa.status(ticket, HEAD_2) == Failed("q2-later")
+    assert run.dispatcher.qa.gate(ticket, "APPROVE", HEAD_2) == FixFromQa("q2-later")
+
+
+def test_overrule_records_disposition_for_stalled_qa_stop(tmp_path: Path) -> None:
+    run = _parked_qa_stalled(tmp_path)
+    qa_runs_before = run.rows("SELECT * FROM qa_runs ORDER BY rowid")
+
+    run.post("go-overrule", OVERRULE_GO.replace("q2", "q3"))
+    run.now[0] += 3600
+    run.poll()
+
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("review",)]
+    assert run.rows("SELECT outcome FROM review_events WHERE comment_id = 'go-overrule'") == [
+        ("overruled-finding",)
+    ]
+    assert run.rows("SELECT head, report_id, scenario_id, verdict_id FROM qa_overrules") == [
+        (HEAD_3, "q3", "qa-1", "v3")
+    ]
+    assert run.rows("SELECT * FROM qa_runs ORDER BY rowid") == qa_runs_before
+    assert run.rows("SELECT * FROM qa_waivers") == []
+
+
+def test_overrule_records_disposition_for_capped_qa_stop(tmp_path: Path) -> None:
+    run = Harness(tmp_path, blocking())
+    for number, failed in enumerate((["qa-1"], ["qa-2"], ["qa-1"]), start=1):
+        _qa_round(run, number, failed)
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("capped", 3)]
+    assert run.rows("SELECT outcome, stop FROM review_events WHERE comment_id = 'v3'") == [
+        ("capped-review", None)
+    ]
+    _seed_later_qa_report(run, head=HEAD_3, report_id="q3-later", run_id="qa-later-3", round_number=3)
+
+    run.post(
+        "go-overrule",
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
+        "Overrule the finding: accept this behavior.\n",
+    )
+    run.now[0] += 3600
+    run.poll()
+
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("review",)]
+    assert run.rows("SELECT head, report_id, scenario_id, verdict_id FROM qa_overrules") == [
+        (HEAD_3, "q3", "qa-1", "v3")
+    ]
+    ticket = run.thread.snapshot()
+    assert run.dispatcher.qa.gate(ticket, "APPROVE", HEAD_3) == FixFromQa("q3-later")
+
+
+def test_capped_and_stalled_qa_overrule_scopes_scenario_and_rejects_head_move(tmp_path: Path) -> None:
+    def _capped_two_scenarios(root: Path) -> Harness:
+        run = Harness(root, blocking())
+        run.thread.base = dataclasses.replace(
+            run.thread.base,
+            factory=dataclasses.replace(run.thread.base.factory, rounds_high=1),
+        )
+        _qa_round(run, 1, ["qa-1", "qa-2"], cap=1)
+        assert run.rows("SELECT workflow_state FROM ticket_state") == [("capped",)]
+        return run
+
+    named = _capped_two_scenarios(tmp_path / "named")
+    named.post("go-qa1", OVERRULE_GO.replace("q2", "q1"))
+    named.now[0] += 3600
+    named.poll()
+    assert named.rows("SELECT head, report_id, scenario_id FROM qa_overrules") == [
+        ("1" * 40, "q1", "qa-1")
+    ]
+
+    unnamed = _capped_two_scenarios(tmp_path / "unnamed")
+    unnamed.post(
+        "go-unnamed",
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
+        "Overrule the finding: accept this.\n",
+    )
+    unnamed.now[0] += 3600
+    unnamed.poll()
+    assert unnamed.rows("SELECT * FROM qa_overrules") == []
+
+    moved = _parked_qa_stalled(tmp_path / "moved")
+    moved.post("go-moved", OVERRULE_GO.replace("q2", "q3"), head="4" * 40)
+    moved.now[0] += 3600
+    moved.poll()
+
+    assert moved.rows("SELECT * FROM qa_overrules") == []
+
+
+def test_capped_mixed_stop_records_only_overruled_qa_finding(tmp_path: Path) -> None:
+    def _parked_mixed_cap(root: Path) -> Harness:
+        run = Harness(root, blocking())
+        run.thread.base = dataclasses.replace(
+            run.thread.base,
+            factory=dataclasses.replace(run.thread.base.factory, rounds_high=1),
+        )
+        head = "1" * 40
+        run.post("r1", ready(head, "1/1", body=scenarios("qa-1", "qa-2")), head=head)
+        run.poll()
+        run.finish("codex", "v1")
+        revise_body = verdict(head, "REVISE", "1/1") + "- [blocking] f-1: fix validation.\n"
+        run.post("v1", revise_body)
+        run.post("q1", qa_report(head, "FAIL", body=_qa_fail_body(["qa-1"]), cause="product"))
+        run.poll(3)
+        assert run.rows("SELECT workflow_state FROM ticket_state") == [("capped",)]
+        return run
+
+    review_overrule = _parked_mixed_cap(tmp_path / "review-only")
+    review_overrule.post(
+        "go-f1",
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
+        "Overrule the finding: f-1.\n",
+    )
+    review_overrule.now[0] += 3600
+    review_overrule.poll()
+    assert review_overrule.rows("SELECT * FROM qa_overrules") == []
+
+    qa_overrule = _parked_mixed_cap(tmp_path / "qa-named")
+    qa_overrule.post(
+        "go-qa1",
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
+        "Overrule the finding: qa-1.\n",
+    )
+    qa_overrule.now[0] += 3600
+    qa_overrule.poll()
+    assert qa_overrule.rows("SELECT head, report_id, scenario_id, verdict_id FROM qa_overrules") == [
+        ("1" * 40, "q1", "qa-1", "v1")
+    ]
 
 
 def test_unauthorized_overrule_writes_no_disposition(tmp_path: Path) -> None:
@@ -220,10 +382,14 @@ def test_qa_overrules_schema_primary_key_and_idempotent_migration(tmp_path: Path
     run = Harness(tmp_path, blocking())
     with run.queue.connect() as connection:
         connection.execute("DROP TABLE qa_overrules")
+        connection.execute("ALTER TABLE review_events DROP COLUMN qa_report_id")
+        connection.execute("ALTER TABLE review_events DROP COLUMN qa_head")
         connection.commit()
 
     upgraded = Harness(tmp_path, blocking())
     with upgraded.queue.connect() as connection:
+        review_cols = {row["name"] for row in connection.execute("PRAGMA table_info(review_events)").fetchall()}
+        assert {"qa_report_id", "qa_head"} <= review_cols
         info = connection.execute("PRAGMA table_info(qa_overrules)").fetchall()
         assert [(row["name"], row["pk"]) for row in info] == [
             ("repo", 1),

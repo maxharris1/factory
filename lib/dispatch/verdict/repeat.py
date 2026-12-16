@@ -10,7 +10,7 @@ from typing import Literal
 
 from lib.dispatch.constants import APPROVE_ROUND_STATES, REVISE_ROUND_STATES
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice
-from lib.dispatch.qa import QaFix, failed_column
+from lib.dispatch.qa import QaFix, failed_column, report_id_column
 from lib.dispatch.helpers import (
     _comment_link,
     _comment_order,
@@ -273,7 +273,17 @@ class RepeatBlockMixin:
 
         fields, body = _handoff(verdict.body)
         if stop in ("capped", "stalled"):
-            return blocking_ids(body)
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT qa_failed FROM review_events WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+                    (ticket.repo.lower(), ticket.ticket_id, verdict.id),
+                ).fetchone()
+            qa_failed = (
+                frozenset(json.loads(row["qa_failed"]))
+                if row is not None and row["qa_failed"]
+                else frozenset()
+            )
+            return blocking_ids(body) | qa_failed
         if stop == "unsat":
             return frozenset({fields["unsat"]}) if fields.get("unsat") else brief_owned_ids(body)
         with self._connect() as connection:
@@ -488,12 +498,21 @@ class RepeatBlockMixin:
                 )
                 if state["workflow_state"] == "merge-queue":
                     self._clear_approval(connection, ticket, "waiting-max-repeat")
+            qa_report_id = report_id_column(qa)
             connection.execute(
                 """
-                INSERT INTO review_events (repo, ticket_id, comment_id, outcome, qa_failed, finding_ids)
-                VALUES (?, ?, ?, 'waiting-max-repeat', ?, ?)
+                INSERT INTO review_events (
+                    repo, ticket_id, comment_id, outcome, qa_failed, qa_report_id, qa_head, finding_ids
+                ) VALUES (?, ?, ?, 'waiting-max-repeat', ?, ?, ?, ?)
                 """,
-                (*key, comment.id, failed_column(qa), json.dumps(sorted(repeated_ids))),
+                (
+                    *key,
+                    comment.id,
+                    failed_column(qa),
+                    qa_report_id,
+                    ticket.current_head if qa_report_id is not None else None,
+                    json.dumps(sorted(repeated_ids)),
+                ),
             )
             granted = engine and self.review.on_repeat(
                 connection,
