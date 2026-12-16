@@ -467,6 +467,8 @@ def _boot(facts: LaneFacts) -> str:
         f"{code_span(facts.lane_config.base_url)} answers, so a long-lived service keeps running. "
         "It refuses to boot while something it did not start answers there, never counts a listener the boot "
         "command did not start as ready, and run again it reuses the healthy instance it started. "
+        "It credits a loopback answer only to the process that accepted that probe's connection, so it refuses a "
+        "loopback `https` base URL. "
         "Record the `boot_seconds` it prints. A non-zero exit means the boot never reported ready:\n\n"
         + fenced(_boot_script(facts, _KINDS[facts.kind]))
     )
@@ -479,32 +481,50 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
     parts = urlsplit(lane.base_url)
     loopback = parts.hostname in ("127.0.0.1", "localhost", "::1")
     port = parts.port or (443 if parts.scheme == "https" else 80)
+    host = parts.netloc.rpartition("@")[2]
+    target = f"telnet://{'[::1]' if parts.hostname == '::1' else parts.hostname}:{port}"
+    request = shlex.join((f"GET {parts.path or '/'}{'?' + parts.query if parts.query else ''} HTTP/1.0",
+                          f"Host: {host}", "Connection: close", ""))
     healthy = " && ".join((
         "answers", *(('ours "$(sed -n 2p "$S/owner")"',) if loopback else ()),
         *(f"sh -c {shlex.quote(command)}" for command in lane.doctor),
     ))
     stranger = f"something this lane did not start already answers at {lane.base_url}"
+    unowned = f"cannot tell which process answers https at {lane.base_url}; give the lane an http base_url"
 
     def receipt(phase: str) -> tuple[str, ...]:
         return (_receipt(facts, kind, phase),) if facts.links.startup else ()
 
-    return "\n".join((
-        "(",
-        f'S={_startup_folder(facts)}; mkdir -p "$S"',
-        f"answers() {{ {'L=$(rows); ' if loopback else ''}"
-        f"A=$(curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{{remote_ip}}' {url} 2>/dev/null); }}",
-        'stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }',
-        *((
-            'pick() { awk -v A="$A" \'A != "" { a = $1; sub(/:[0-9]+$/, "", a); gsub(/\\[|\\]/, "", a); '
-            'sub(/%.*/, "", a); sub(/^::ffff:/, "", a); v4 = !index(A, ":"); r = 0; if (a == A) r = 3; '
-            'else if (v4 && (a == "0.0.0.0" || (a == "*" && $3 == "IPv4"))) r = 2; else if (v4 && a == "*") r = 1; '
-            'else if (!v4 && (a == "::" || (a == "*" && $3 != "IPv4"))) r = 2; '
-            'if (r > b) { b = r; s = "" } if (r && r == b) s = s " " $2 } END { print s }\'; }',
-            "rows() {",
-            f"  if command -v ss >/dev/null; then ss -Hltnp 'sport = :{port}' 2>/dev/null | awk '{{ n = split($0, a, "
-            '"pid="); if (n < 2) print $4, 0; for (i = 2; i <= n; i++) { sub(/[^0-9].*/, "", a[i]); print $4, a[i] } }\'',
-            f"  else lsof -nP -iTCP:{port} -sTCP:LISTEN -Fptn 2>/dev/null | awk '/^p/ {{ p = substr($0, 2) }} "
-            "/^t/ { t = substr($0, 2) } /^n/ { print substr($0, 2), p, t }'; fi",
+    if not loopback:
+        answers = f"answers() {{ curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null {url} 2>/dev/null; }}"
+        probe: tuple[str, ...] = (answers,)
+    else:
+        probe = (
+            "conns() {",
+            f"  if command -v ss >/dev/null; then ss -Htnp state established '( sport = :{port} or dport = :{port} )' "
+            '2>/dev/null | awk \'{ l = ""; r = ""; for (i = 1; i <= NF; i++) if ($i ~ /:[0-9]+$/) { l = r; r = $i } '
+            'n = split($0, a, "pid="); if (n < 2) print 0, l, r; '
+            'for (i = 2; i <= n; i++) { sub(/[^0-9].*/, "", a[i]); print a[i], l, r } }\'',
+            f"  else lsof -nP -iTCP:{port} -sTCP:ESTABLISHED -Fpn 2>/dev/null | awk '/^p/ {{ p = substr($0, 2) }} "
+            '/^n/ { split(substr($0, 2), e, "->"); print p, e[1], e[2] }\'; fi',
+            "}",
+            "served() {",
+            '  conns | awk -v c="$1" \'{ gsub(/\\[|\\]|::ffff:/, ""); k[NR] = $2 " " $3; p[NR] = $1; if ($1 == c) m = $3 " " $2 } '
+            'END { for (i = 1; i <= NR; i++) if (m != "" && k[i] == m && p[i] != c) o = o " " p[i]; print o }\'',
+            "}",
+            "answers() {",
+            '  rm -f "$S/probe" "$S/answer"; mkfifo "$S/probe" || return 1',
+            f'  curl -qsSN --connect-timeout 2 --max-time 5 {target} <"$S/probe" >"$S/answer" 2>/dev/null & c=$!',
+            '  exec 4>"$S/probe"; O=; i=0',
+            '  while [ -z "$O" ] && [ $i -lt 20 ] && kill -0 "$c" 2>/dev/null; do',
+            '    O=$(served "$c"); i=$((i + 1)); [ -n "$O" ] || sleep 0.1',
+            "  done",
+            f"  ( printf '%s\\r\\n' {request} >&4 ) 2>/dev/null",
+            '  i=0; while [ $i -lt 50 ] && kill -0 "$c" 2>/dev/null && ! head -n 1 "$S/answer" | grep -q \'^HTTP/\'; do',
+            "    i=$((i + 1)); sleep 0.1",
+            "  done",
+            '  exec 4>&-; kill "$c" 2>/dev/null; wait "$c" 2>/dev/null',
+            '  head -n 1 "$S/answer" | grep -q \'^HTTP/\'; r=$?; rm -f "$S/probe" "$S/answer"; return $r',
             "}",
             "started() {",
             '  q=$2; while [ "${q:-1}" -gt 1 ]; do',
@@ -512,11 +532,15 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
             "    q=$(ps -o ppid= -p \"$q\" | tr -d ' ')",
             "  done; return 1",
             "}",
-            'ours() {',
-            '  s=$(printf \'%s\\n\' "$L" | pick); [ "$s" = "$(rows | pick)" ] || return 1',
-            '  n=; for q in $s; do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]',
-            "}",
-        ) if loopback else ()),
+            'ours() { n=; for q in $O; do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }',
+        )
+
+    return "\n".join((
+        "(",
+        f'S={_startup_folder(facts)}; mkdir -p "$S"',
+        *((f"echo {shlex.quote(unowned)} >&2; exit 1",) if loopback and parts.scheme == "https" else ()),
+        *probe,
+        'stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }',
         f'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = {owner} ]; then',
         f'  if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
         '  stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1',

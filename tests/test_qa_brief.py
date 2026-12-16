@@ -960,42 +960,40 @@ _FAKE_PROBE_CURL = (
     '  fi\n'
     'done\n'
     '[ -s "$LANE" ] && [ -f "$ANSWER" ] || exit 7\n'
-    'if [ -f "$FLIP" ]; then\n'
-    '  n=$(cat "$FLIP"); [ "$n" -le 1 ] && cat "$FLIP.rows" > "$ROWS" && rm "$FLIP" || echo $((n - 1)) > "$FLIP"\n'
-    'fi\n'
-    'cat "$ANSWER"\n'
+    'read -r addr owner < "$ANSWER"\n'
+    '[[ "$addr" == *:* ]] && client="[::1]:40000" server="[$addr]:$PORT" || client="127.0.0.1:40000" server="$addr:$PORT"\n'
+    '[ "$owner" = mapped ] && owner=lane server="[::ffff:$addr]:$PORT"\n'
+    'printf "%s %s %s\\n" $$ "$client" "$server" > "$CONNS"\n'
+    '[ "$owner" = none ] || printf "%s %s %s\\n" "$owner" "$server" "$client" >> "$CONNS"\n'
+    'while IFS= read -r line && [ "$line" != $\'\\r\' ]; do :; done\n'
+    "printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'\n"
 )
 _FAKE_SS = (
     '#!/bin/bash\n'
-    'while IFS=" " read -r addr pid family; do\n'
+    'while IFS=" " read -r pid local peer; do\n'
     '  [ "$pid" = lane ] && pid=$(cat "$LANE")\n'
     '  [ "$pid" = - ] && users= || users="users:((\\"sleep\\",pid=$pid,fd=3))"\n'
-    '  echo "LISTEN 0 128 $addr 0.0.0.0:* $users"\n'
-    'done < "$ROWS"\n'
+    '  echo "0 0 $local $peer $users"\n'
+    'done < "$CONNS"\n'
 )
 _FAKE_LSOF = (
     '#!/bin/bash\n'
-    'while IFS=" " read -r addr pid family; do\n'
+    'while IFS=" " read -r pid local peer; do\n'
     '  [ "$pid" = lane ] && pid=$(cat "$LANE")\n'
-    '  printf "p%s\\nf3\\nt%s\\nn%s\\n" "$pid" "$family" "$addr"\n'
-    'done < "$ROWS"\n'
+    '  [ "$pid" = - ] || printf "p%s\\nf3\\nn%s->%s\\n" "$pid" "$local" "$peer"\n'
+    'done < "$CONNS"\n'
 )
 _TOOLS = (
     "bash", "sh", "awk", "sed", "ps", "sleep", "date", "mkdir", "rm", "cat", "tail", "head", "tr", "setsid",
-    "perl", "basename", "printf", "kill", "env", "grep",
+    "perl", "basename", "printf", "kill", "env", "grep", "mkfifo",
 )
-_LANE_ROWS = {
-    "exact v4": {"ss": "127.0.0.1:{port} lane", "lsof": "127.0.0.1:{port} lane IPv4"},
-    "any v4": {"ss": "0.0.0.0:{port} lane", "lsof": "*:{port} lane IPv4"},
-    "no pid": {"ss": "127.0.0.1:{port} -"},
-}
-_STRANGER_ROWS = {"ss": "[::]:{port} stranger", "lsof": "*:{port} stranger IPv6"}
 _FAMILY_CASES = {
-    "localhost answered over v6 by a stranger": ("exact v4", True, "::1", False),
-    "v4 answer is not vetoed by a v6-only stranger": ("any v4", True, "127.0.0.1", True),
-    "single-family control": ("exact v4", False, "127.0.0.1", True),
-    "no answering address": ("exact v4", False, "", False),
-    "ownership unknown": ("no pid", False, "127.0.0.1", False),
+    "localhost answered over v6 by a stranger": ("::1 stranger", False),
+    "v4 answer is not vetoed by a v6 stranger": ("127.0.0.1 lane", True),
+    "v6 answer from the lane": ("::1 lane", True),
+    "v4 answer accepted on a dual-stack lane socket": ("127.0.0.1 mapped", True),
+    "nobody owns the accepted connection": ("127.0.0.1 none", False),
+    "ownership unknown": ("127.0.0.1 -", False),
 }
 
 
@@ -1007,13 +1005,9 @@ class _Probe:
     env: dict[str, str]
     stranger: subprocess.Popen[bytes]
 
-    def rows(self, lane: str, stranger: bool) -> None:
-        rows = [_LANE_ROWS[lane].get(self.backend), stranger and _STRANGER_ROWS.get(self.backend)]
-        text = "\n".join(row for row in rows if row).format(port=self.port).replace("stranger", str(self.stranger.pid))
-        (self.root / "rows").write_text(text + "\n" if text else "")
-
-    def answer(self, address: str) -> None:
-        (self.root / "answer").write_text(address)
+    def answer(self, address: str, owner: str) -> None:
+        owner = str(self.stranger.pid) if owner == "stranger" else owner
+        (self.root / "answer").write_text(f"{address} {owner}\n")
 
     def lane_pid(self) -> int:
         return int((self.root / "lane.pid").read_text())
@@ -1032,13 +1026,14 @@ def _probe(tmp_path: Path, backend: str) -> Iterator[_Probe]:
     for tool in _TOOLS:
         if found := shutil.which(tool):
             (tools / tool).symlink_to(found)
+    port = free_port()
     env = {
         "PATH": f"{fake}:{tools}", "LOG": str(tmp_path / "posted"), "LANE": str(tmp_path / "lane.pid"),
-        "ANSWER": str(tmp_path / "answer"), "ROWS": str(tmp_path / "rows"), "FLIP": str(tmp_path / "flip"),
+        "ANSWER": str(tmp_path / "answer"), "CONNS": str(tmp_path / "conns"), "PORT": str(port),
     }
     stranger = subprocess.Popen(["sleep", "60"])
     try:
-        yield _Probe(tmp_path, free_port(), backend, env, stranger)
+        yield _Probe(tmp_path, port, backend, env, stranger)
     finally:
         stranger.kill()
         stranger.wait()
@@ -1081,13 +1076,12 @@ def _gone(pid: int) -> bool:
 
 @pytest.mark.parametrize(("backend", "case"), [
     *((backend, case) for backend in ("ss", "lsof") for case in sorted(_FAMILY_CASES)),
-    ("neither", "ownership unknown"),
+    ("neither", "v4 answer is not vetoed by a v6 stranger"),
 ])
-def test_boot_selects_the_listener_for_the_answering_family(tmp_path: Path, backend: str, case: str) -> None:
-    lane, stranger, address, ready = _FAMILY_CASES[case]
+def test_boot_credits_only_the_process_that_accepted_the_probe(tmp_path: Path, backend: str, case: str) -> None:
+    answer, ready = _FAMILY_CASES[case] if backend != "neither" else ("127.0.0.1 lane", False)
     with _probe(tmp_path, backend) as probe:
-        probe.rows(lane, stranger)
-        probe.answer(address)
+        probe.answer(*answer.split())
         facts, block = _probe_brief(probe)
         booted = _run_probe_boot(probe, facts, block)
 
@@ -1106,76 +1100,182 @@ def test_boot_selects_the_listener_for_the_answering_family(tmp_path: Path, back
 
 
 @pytest.mark.parametrize("backend", ["ss", "lsof"])
-@pytest.mark.parametrize(("lane", "replayed", "reused"), [
-    ("exact v4", "::1", False),
-    ("any v4", "127.0.0.1", True),
-])
-def test_replay_rechecks_the_answering_family(
-    tmp_path: Path, backend: str, lane: str, replayed: str, reused: bool,
+@pytest.mark.parametrize(("replayed", "reused"), [("::1 stranger", False), ("127.0.0.1 lane", True)])
+def test_replay_credits_only_the_process_that_accepted_the_probe(
+    tmp_path: Path, backend: str, replayed: str, reused: bool,
 ) -> None:
     with _probe(tmp_path, backend) as probe:
-        probe.rows(lane, stranger=True)
-        probe.answer("127.0.0.1")
+        probe.answer("127.0.0.1", "lane")
         facts, block = _probe_brief(probe)
         booted = _run_probe_boot(probe, facts, block)
         assert booted.returncode == 0, booted.stderr
 
-        probe.answer(replayed)
+        probe.answer(*replayed.split())
         again = _run_probe_boot(probe, facts, block)
 
         assert ("reused" in again.stdout) is reused, again
         assert (again.returncode == 0) is reused
+        assert reused or "did not start already answers" in again.stderr
         assert (tmp_path / "boots").read_text() == "booted\n"
         assert _alive(probe.stranger.pid)
         assert _gone(probe.lane_pid()) is not reused
         assert (tmp_path / "swarm" / "startup-1" / "owner").exists() is reused
 
 
-_HANDOVER = {
-    "ss": ("[::1]:{port} stranger", "127.0.0.1:{port} stranger", "[::]:{port} lane"),
-    "lsof": ("[::1]:{port} stranger IPv6", "127.0.0.1:{port} stranger IPv4", "*:{port} lane IPv6"),
-}
+def test_https_loopback_lane_fails_before_booting(tmp_path: Path) -> None:
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, boot=f"touch {tmp_path / 'booted'}", base_url=f"https://localhost:{free_port()}/",
+    ))
+    (tmp_path / "wt").mkdir()
+    proc = run_brief_block(
+        render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt", {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"},
+        env=recording_env(tmp_path), timeout=15,
+    )
+
+    assert proc.returncode == 1 and "cannot tell which process answers https" in proc.stderr
+    assert not (tmp_path / "booted").exists() and not (tmp_path / "posted").exists()
 
 
-def _hand_over(probe: _Probe, probes: int) -> None:
-    rows = [row.format(port=probe.port).replace("stranger", str(probe.stranger.pid)) for row in _HANDOVER[probe.backend]]
-    (probe.root / "rows").write_text("\n".join(rows) + "\n")
-    (probe.root / "flip.rows").write_text("\n".join(rows[1:]) + "\n")
-    (probe.root / "flip").write_text(str(probes))
-    probe.answer("::1")
+_REUSE = [getattr(socket, "SO_REUSEPORT", None), socket.SO_REUSEADDR]
+_V6_LANE = (
+    "import socket, sys\n"
+    "s = socket.socket(socket.AF_INET6)\n"
+    "s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)\n"
+    "for o in (socket.SO_REUSEADDR, socket.SO_REUSEPORT): s.setsockopt(socket.SOL_SOCKET, o, 1)\n"
+    "s.bind(('::', int(sys.argv[1]))); s.listen(8)\n"
+    "while True:\n"
+    "    c, _ = s.accept(); c.recv(4096); open(sys.argv[2], 'a').write('hit\\n')\n"
+    "    c.sendall(b'HTTP/1.0 200 OK\\r\\nContent-Length: 0\\r\\n\\r\\n'); c.close()\n"
+)
+_ARMING_CURL = (
+    '#!/bin/bash\n'
+    'if [ -f "$ARMED" ] && [[ " $* " == *":$PORT"* ]]; then\n'
+    '  rm -f "$LISTENING"; touch "$ARM"\n'
+    '  for _ in $(seq 50); do [ -f "$LISTENING" ] && break; sleep 0.1; done\n'
+    'fi\n'
+    'exec "$NEXT_CURL" "$@"\n'
+)
 
 
-@pytest.mark.parametrize("backend", ["ss", "lsof"])
-def test_boot_fails_closed_when_the_answering_listener_changes_during_the_probe(tmp_path: Path, backend: str) -> None:
-    with _probe(tmp_path, backend) as probe:
-        _hand_over(probe, probes=2)
-        facts, block = _probe_brief(probe)
-        booted = _run_probe_boot(probe, facts, block)
+class _TransientStranger:
+    """Binds [::1]:port only while a probe is in flight and closes that listener on accept."""
 
+    def __init__(self, root: Path, port: int) -> None:
+        self.root, self.port, self.served = root, port, 0
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _listen(self) -> socket.socket:
+        listener = socket.socket(socket.AF_INET6)
+        for option in _REUSE:
+            if option is not None:
+                listener.setsockopt(socket.SOL_SOCKET, option, 1)
+        listener.bind(("::1", self.port))
+        listener.listen(1)
+        return listener
+
+    def _run(self) -> None:
+        while not self.done.is_set():
+            if not (self.root / "arm").exists():
+                time.sleep(0.01)
+                continue
+            (self.root / "arm").unlink()
+            listener = self._listen()
+            listener.settimeout(5)
+            (self.root / "listening").touch()
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                listener.close()
+                continue
+            listener.close()
+            with conn:
+                conn.settimeout(5)
+                with suppress(OSError):
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    self.served += 1
+
+
+@contextmanager
+def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, dict[str, str]]]:
+    if not shutil.which("curl") or not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("needs curl and a listener backend")
+    port = free_port()
+    stranger = _TransientStranger(tmp_path, port)
+    try:
+        lane_probe = socket.socket(socket.AF_INET6)
+        lane_probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        for option in _REUSE:
+            if option is not None:
+                lane_probe.setsockopt(socket.SOL_SOCKET, option, 1)
+        lane_probe.bind(("::", port))
+        lane_probe.listen(1)
+        stranger._listen().close()
+        lane_probe.close()
+    except (OSError, AttributeError):
+        pytest.skip("this host cannot share an IPv6 port between a wildcard and a ::1 listener")
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "curl").write_text(_ARMING_CURL)
+    (fake / "curl").chmod(0o755)
+    (tmp_path / "lane.py").write_text(_V6_LANE)
+    pid = tmp_path / "lane.pid"
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://localhost:{port}/",
+        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {tmp_path / 'hits'}",
+    ))
+    recording = recording_env(tmp_path)
+    env = {
+        **recording, "PATH": f"{fake}:{recording['PATH']}", "NEXT_CURL": str(tmp_path / "bin" / "curl"),
+        "PORT": str(port), "ARMED": str(tmp_path / "armed"), "ARM": str(tmp_path / "arm"),
+        "LISTENING": str(tmp_path / "listening"),
+    }
+    stranger.thread.start()
+    try:
+        yield stranger, facts, env
+    finally:
+        stranger.done.set()
+        stranger.thread.join(10)
+        with suppress(FileNotFoundError, ValueError, ProcessLookupError):
+            os.killpg(int(pid.read_text()), 9)
+
+
+def _hits(root: Path) -> int:
+    return len((root / "hits").read_text().splitlines()) if (root / "hits").exists() else 0
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_boot_refuses_a_stranger_whose_listener_exists_only_during_the_probe(tmp_path: Path, runner: str) -> None:
+    with _transient(tmp_path) as (stranger, facts, env):
+        block = brief_block(render_qa_brief(facts, runner), "Boot").replace(
+            "launch sh -c", f"touch {tmp_path / 'armed'}; launch sh -c", 1,
+        )
+        booted = run_script(block, tmp_path, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=env, timeout=60)
+
+        assert stranger.served >= 1 and _hits(tmp_path) == 0
         assert booted.returncode == 1 and "did not start answers" in booted.stderr, booted
         assert "boot_seconds" not in booted.stdout
         assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
-        assert _alive(probe.stranger.pid) and _gone(probe.lane_pid())
+        assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
 
 
-@pytest.mark.parametrize("backend", ["ss", "lsof"])
-def test_replay_fails_closed_when_the_answering_listener_changes_during_the_probe(
-    tmp_path: Path, backend: str,
-) -> None:
-    with _probe(tmp_path, backend) as probe:
-        (probe.root / "rows").write_text(_HANDOVER[backend][2].format(port=probe.port) + "\n")
-        probe.answer("::1")
-        facts, block = _probe_brief(probe)
-        assert _run_probe_boot(probe, facts, block).returncode == 0
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_replay_refuses_a_stranger_whose_listener_exists_only_during_the_probe(tmp_path: Path, runner: str) -> None:
+    with _transient(tmp_path) as (stranger, facts, env):
+        block = brief_block(render_qa_brief(facts, runner), "Boot")
+        paths = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}
+        booted = run_script(block, tmp_path, paths, env=env, timeout=60)
+        assert booted.returncode == 0 and stranger.served == 0, booted.stderr
+        lane_hits = _hits(tmp_path)
 
-        _hand_over(probe, probes=1)
-        again = _run_probe_boot(probe, facts, block)
+        (tmp_path / "armed").touch()
+        again = run_script(block, tmp_path, paths, env=env, timeout=60)
 
+        assert stranger.served >= 1 and _hits(tmp_path) == lane_hits
         assert again.returncode == 1 and "reused" not in again.stdout, again
         assert "did not start already answers" in again.stderr
-        assert (tmp_path / "boots").read_text() == "booted\n"
         assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
-        assert _alive(probe.stranger.pid) and _gone(probe.lane_pid())
 
 
 class _V6OnlyServer(ThreadingHTTPServer):
