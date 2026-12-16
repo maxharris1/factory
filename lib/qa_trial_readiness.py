@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from lib.factory_md import QA_RUNNERS
-from lib.qa_capabilities import APP_SERVICES, ARTIFACTS, BROWSER, DATASTORE, FIXTURES
+from lib.qa_capabilities import APP_SERVICES, ARTIFACTS, BROWSER, DATASTORE, FIXTURES, MEASURED
 from lib.qa_env_manifest import COMPARABLE_RECEIPT_KEYS
 from lib.qa_trial_limits import MAX_ARM_TIMEOUT_SECONDS, MAX_BUNDLE_BYTES, MAX_RESULT_BYTES, TRIAL_PROVIDERS
 from lib.redact import redact
@@ -239,6 +239,42 @@ def _check_present_hex(value: object, field: str, provider: str, length: int) ->
     return None
 
 
+def _check_object(value: object, expected_type: type, field: str, provider: str) -> ReadinessRefusal | None:
+    if value is None:
+        return _refusal("missing_field", field, provider)
+    if not isinstance(value, expected_type):
+        return _refusal("invalid_field", field, provider)
+    return None
+
+
+def _check_text(value: object, field: str, provider: str) -> ReadinessRefusal | None:
+    if value is None:
+        return _refusal("missing_field", field, provider)
+    if not _text(value):
+        return _refusal("invalid_field", field, provider)
+    return None
+
+
+def _check_texts(value: object, field: str, provider: str) -> ReadinessRefusal | None:
+    if value is None:
+        return _refusal("missing_field", field, provider)
+    if not _texts(value):
+        return _refusal("invalid_field", field, provider)
+    return None
+
+
+def _check_instrumentation(value: object, provider: str) -> ReadinessRefusal | None:
+    if value is None:
+        return _refusal("missing_field", "browser.instrumentation", provider)
+    if not isinstance(value, Mapping):
+        return _refusal("invalid_field", "browser.instrumentation", provider)
+    for signal in REQUIRED_BROWSER_SIGNALS:
+        status = value.get(signal)
+        if type(status) is not str or status != MEASURED:
+            return _refusal("capability_unverified", "browser.instrumentation", provider)
+    return None
+
+
 def _check_true(value: object, field: str, provider: str) -> ReadinessRefusal | None:
     if value is True:
         return None
@@ -380,6 +416,67 @@ def _check_origin(arm: ArmReadinessReceipt, provider: str, target: str) -> list[
     return refusals
 
 
+def _check_nested_arm(arm: ArmReadinessReceipt, provider: str) -> list[ReadinessRefusal]:
+    checks: list[ReadinessRefusal | None] = []
+
+    def check_section(value: object, expected_type: type, field: str) -> bool:
+        refusal = _check_object(value, expected_type, field, provider)
+        if refusal is not None:
+            checks.append(refusal)
+            return False
+        return True
+
+    if check_section(arm.control, ControlSpec, "control"):
+        checks.extend(
+            [
+                _check_text(arm.control.control_id, "control.control_id", provider),
+                _check_present_hex(arm.control.case_bundle_hash, "control.case_bundle_hash", provider, 64),
+            ]
+        )
+
+    if check_section(arm.browser, BrowserCheck, "browser"):
+        checks.extend(
+            [
+                _check_text(arm.browser.profile, "browser.profile", provider),
+                _check_instrumentation(arm.browser.instrumentation, provider),
+                _check_true(arm.browser.healthy, "browser.healthy", provider),
+                _check_true(arm.browser.console_collected, "browser.console_collected", provider),
+                _check_true(arm.browser.network_collected, "browser.network_collected", provider),
+            ]
+        )
+
+    if check_section(arm.reset, ResetCheck, "reset"):
+        checks.append(_check_texts(arm.reset.commands, "reset.commands", provider))
+        for flag in ("seed_ok", "query_ok", "snapshot_ok", "restore_ok", "digest_matched", "verified"):
+            checks.append(_check_true(getattr(arm.reset, flag), f"reset.{flag}", provider))
+
+    for name in ("boot", "doctor"):
+        command = getattr(arm, name)
+        if check_section(command, CommandCheck, name):
+            checks.extend(
+                [
+                    _check_texts(command.commands, f"{name}.commands", provider),
+                    _check_true(command.healthy, f"{name}.healthy", provider),
+                ]
+            )
+
+    if check_section(arm.evidence, EvidenceCheck, "evidence"):
+        checks.extend(
+            [
+                _check_true(arm.evidence.collected, "evidence.collected", provider),
+                _check_true(arm.evidence.manifest_verified, "evidence.manifest_verified", provider),
+                _check_texts(arm.evidence.artifacts, "evidence.artifacts", provider),
+            ]
+        )
+
+    if check_section(arm.paths, WorkspacePaths, "paths"):
+        for root in ("workspace_root", "datastore_root", "evidence_root"):
+            checks.append(_check_text(getattr(arm.paths, root), f"paths.{root}", provider))
+        checks.append(_check_true(arm.paths.evidence_root_fresh, "paths.evidence_root_fresh", provider))
+
+    return [refusal for refusal in checks if refusal is not None]
+
+
 def _validate_arm(
     arm: ArmReadinessReceipt, provider: str, *, now: float, max_age_seconds: float, target: str
 ) -> list[ReadinessRefusal]:
@@ -391,7 +488,11 @@ def _validate_arm(
         _check_limits(arm.limits, provider),
         _check_true(arm.service_ready, "service_ready", provider),
     ]
-    return _check_origin(arm, provider, target) + [refusal for refusal in checks if refusal is not None]
+    return (
+        _check_origin(arm, provider, target)
+        + [refusal for refusal in checks if refusal is not None]
+        + _check_nested_arm(arm, provider)
+    )
 
 
 def _shared(arms: list[ArmReadinessReceipt], field: str) -> str | None:
