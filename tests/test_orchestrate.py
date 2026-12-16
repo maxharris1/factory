@@ -1,7 +1,12 @@
 import ast
+import http.client
 import json
+import os
 import re
+import socket
 import sqlite3
+import subprocess
+import urllib.request
 from dataclasses import fields, replace
 from pathlib import Path
 from typing import get_args
@@ -13,17 +18,22 @@ from lib import cli
 from lib.factory_md import EXAMPLE_PATHS, FactoryConfig, FactoryRouting
 from lib.handoff import labels_for, parse_comment
 from lib.orchestrate import (
+    HELD_INTENTS,
     QUESTION_CLASSES,
     RECOMMENDED_NEXT,
+    REQUEST_ORIGINS,
     STOP_ACTIONS,
+    STOP_TRIGGERS,
     STOPS,
     ClassifiedQuestion,
     FitChoice,
     GoBlocked,
+    HeldIntent,
     OrchestrateError,
     QuestionClass,
     QuestionError,
     ReadResult,
+    RequestOrigin,
     RouteDecision,
     RouteError,
     RouteRequest,
@@ -781,3 +791,303 @@ def test_cli_orchestrator_help_mentions_stop_action(
     assert "stop-action" in capsys.readouterr().out
     assert cli.main(["--help"]) == 0
     assert "orchestrator stop-action" in capsys.readouterr().out
+
+
+HELD_HEAD = "a" * 40
+OTHER_HEAD = "b" * 40
+PRIVATE_SENTINEL = "SYNTHETIC-PRIVATE-NOTE-9f8e7d"
+RELAYED_TEXT = (
+    f"Relayed from factory-approver (from=grok-bot): please investigate {PRIVATE_SENTINEL}? "
+    "Should we /ok this head?"
+)
+
+
+def test_decide_stop_action_awaiting_ok_intent_and_auth() -> None:
+    assert "awaiting-ok" in STOP_TRIGGERS
+    assert get_args(HeldIntent) == HELD_INTENTS
+    assert HELD_INTENTS == ("request-changes", "approve", "overrule")
+    assert get_args(RequestOrigin) == REQUEST_ORIGINS
+    assert REQUEST_ORIGINS == ("factory", "relayed-factory", "owner", "ambiguous")
+
+    gh_app_go = decide_stop_action(
+        stop="awaiting-ok", tickets="github", github_app_enabled=True,
+        approver_senders=("MaxHarris1", "factory-app[bot]", "factory-approver"),
+        max_senders=("maxharris1",), held_intent="request-changes",
+        request_origin="factory", held_head=HELD_HEAD, target_head=HELD_HEAD.upper(),
+    )
+    assert (gh_app_go.action, gh_app_go.command, gh_app_go.sender, gh_app_go.visible) == (
+        "go", "kind=go", "factory-approver", False,
+    )
+
+    gh_legacy_go = decide_stop_action(
+        stop="awaiting-ok", tickets="github", github_app_enabled=False,
+        trusted_senders=("MaxHarris1", "grok-bot"), approver_senders=("factory-approver",),
+        max_senders=("maxharris1",), held_intent="request-changes",
+        request_origin="factory", held_head=HELD_HEAD, target_head=HELD_HEAD,
+    )
+    assert (gh_legacy_go.action, gh_legacy_go.command, gh_legacy_go.sender, gh_legacy_go.visible) == (
+        "go", "kind=go", "grok-bot", False,
+    )
+
+    for app_on in (False, True):
+        lin_go = decide_stop_action(
+            stop="awaiting-ok", tickets="linear", github_app_enabled=app_on,
+            trusted_senders=("linear:max", "linear:grok"), max_senders=("linear:max",),
+            held_intent="request-changes", request_origin="factory",
+            held_head=HELD_HEAD, target_head=HELD_HEAD,
+        )
+        assert (lin_go.action, lin_go.command, lin_go.sender, lin_go.visible) == (
+            "go", "kind=go", "linear:grok", True,
+        )
+
+    for intent in (None, "approve", "overrule"):
+        for origin in (None, "factory", "relayed-factory", "owner", "ambiguous"):
+            decision = decide_stop_action(
+                stop="awaiting-ok", tickets="github", github_app_enabled=True,
+                approver_senders=("factory-approver",), trusted_senders=("grok-bot",),
+                held_intent=intent, request_origin=origin,
+                held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT,
+            )
+            assert (decision.action, decision.command, decision.sender, decision.visible) == (
+                "escalate", None, None, False,
+            )
+            assert PRIVATE_SENTINEL not in decision.reason
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(stop="stuck", tickets="github", held_intent="request-changes"),
+        dict(stop="blocked", tickets="github", request_origin="factory"),
+        dict(stop="capped", tickets="github", held_head=HELD_HEAD),
+        dict(stop="stuck", tickets="github", target_head=HELD_HEAD),
+        dict(stop="stuck", tickets="github", request_text=RELAYED_TEXT),
+        dict(stop="awaiting-ok", tickets="github", held_intent=PRIVATE_SENTINEL),
+        dict(stop="awaiting-ok", tickets="github", request_origin=PRIVATE_SENTINEL),
+        dict(stop="awaiting-ok", tickets="github", held_head=f"bad-{PRIVATE_SENTINEL}"),
+        dict(stop="awaiting-ok", tickets="github", target_head="abc123"),
+        dict(stop="awaiting-ok", tickets="github", held_head=123),
+        dict(stop="awaiting-ok", tickets="github", request_text=123),
+    ],
+)
+def test_decide_stop_action_awaiting_ok_rejects_invalid_inputs_without_leak(
+    kwargs: dict[str, object],
+) -> None:
+    with pytest.raises(OrchestrateError) as excinfo:
+        decide_stop_action(**kwargs)
+    assert PRIVATE_SENTINEL not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, approver_senders=("MaxHarris1", "factory-app[bot]", "factory-approver"), max_senders=("maxharris1",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("go", "kind=go", "factory-approver", False)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=False, trusted_senders=("MaxHarris1", "grok-bot"), max_senders=("maxharris1",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("go", "kind=go", "grok-bot", False)),
+        (dict(stop="awaiting-ok", tickets="linear", github_app_enabled=True, trusted_senders=("linear:max", "linear:grok"), max_senders=("linear:max",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("go", "kind=go", "linear:grok", True)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, approver_senders=("MaxHarris1", "factory-app[bot]"), trusted_senders=("grok-bot",), max_senders=("maxharris1",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=False, trusted_senders=("MaxHarris1",), approver_senders=("factory-approver",), max_senders=("maxharris1",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="linear", github_app_enabled=False, trusted_senders=("linear:max",), max_senders=("linear:max",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="linear", trusted_senders=("linear:Max",), max_senders=("linear:max",), held_intent="request-changes", request_origin="factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("go", "kind=go", "linear:Max", True)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, approver_senders=("factory-approver",), held_intent="request-changes", request_origin="ambiguous", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="linear", trusted_senders=("linear:grok",), held_intent="request-changes", request_origin=None, held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, approver_senders=("factory-approver",), held_intent="request-changes", request_origin="factory", held_head=HELD_HEAD, target_head=OTHER_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="linear", trusted_senders=("linear:grok",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=None, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, retries=5, adds_round=True, approver_senders=("factory-approver",), held_intent="request-changes", request_origin="owner", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="linear", retries=5, trusted_senders=("linear:grok",), held_intent="request-changes", request_origin="owner", held_head=HELD_HEAD, target_head=OTHER_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="github", retries=5, adds_round=True, approver_senders=("factory-approver",), held_intent="approve", request_origin="owner", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, retries=1, max_retries=2, approver_senders=("factory-approver",), held_intent="request-changes", request_origin="factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("go", "kind=go", "factory-approver", False)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, retries=2, max_retries=2, approver_senders=("factory-approver",), held_intent="request-changes", request_origin="relayed-factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("replan", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="linear", adds_round=True, trusted_senders=("linear:grok",), held_intent="request-changes", request_origin="factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("replan", None, None, False)),
+        (dict(stop="awaiting-ok", tickets="github", github_app_enabled=True, survived_replan=True, approver_senders=("factory-approver",), held_intent="request-changes", request_origin="factory", held_head=HELD_HEAD, target_head=HELD_HEAD, request_text=RELAYED_TEXT), ("escalate", None, None, False)),
+    ],
+)
+def test_decide_stop_action_awaiting_ok_attribution_and_redaction(
+    kwargs: dict[str, object],
+    expected: tuple[str, str | None, str | None, bool],
+) -> None:
+    decision = decide_stop_action(**kwargs)
+    assert (decision.action, decision.command, decision.sender, decision.visible) == expected
+    assert decision.reason.strip() != ""
+    assert PRIVATE_SENTINEL not in decision.reason
+    if kwargs.get("request_origin") == "relayed-factory" and decision.action == "go":
+        assert "not owner words" in decision.reason.casefold()
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (
+            [
+                "--stop", "awaiting-ok", "--tickets", "github", "--github-app-enabled",
+                "--approver-sender", "MaxHarris1", "--approver-sender", "factory-app[bot]",
+                "--approver-sender", "factory-approver", "--max-sender", "maxharris1",
+                "--held-intent", "request-changes", "--request-origin", "relayed-factory",
+                "--held-head", HELD_HEAD, "--target-head", HELD_HEAD,
+                "--request-text", RELAYED_TEXT,
+            ],
+            ("go", "kind=go", "factory-approver", False),
+        ),
+        (
+            [
+                "--stop", "awaiting-ok", "--tickets", "linear",
+                "--trusted-sender", "linear:max", "--trusted-sender", "linear:grok",
+                "--max-sender", "linear:max",
+                "--held-intent", "request-changes", "--request-origin", "relayed-factory",
+                "--held-head", HELD_HEAD, "--target-head", HELD_HEAD,
+                "--request-text", RELAYED_TEXT,
+            ],
+            ("go", "kind=go", "linear:grok", True),
+        ),
+        (
+            [
+                "--stop", "awaiting-ok", "--tickets", "github",
+                "--held-intent", "request-changes", "--request-origin", "ambiguous",
+                "--held-head", HELD_HEAD, "--target-head", HELD_HEAD,
+                "--request-text", RELAYED_TEXT,
+            ],
+            ("escalate", None, None, False),
+        ),
+        (
+            [
+                "--stop", "awaiting-ok", "--tickets", "github", "--github-app-enabled",
+                "--approver-sender", "factory-approver",
+                "--held-intent", "request-changes", "--request-origin", "factory",
+                "--held-head", HELD_HEAD, "--target-head", OTHER_HEAD,
+                "--request-text", RELAYED_TEXT,
+            ],
+            ("escalate", None, None, False),
+        ),
+        (
+            [
+                "--stop", "awaiting-ok", "--tickets", "github",
+                "--held-intent", "approve", "--request-origin", "owner",
+                "--held-head", HELD_HEAD, "--target-head", HELD_HEAD,
+                "--request-text", RELAYED_TEXT,
+            ],
+            ("escalate", None, None, False),
+        ),
+        (
+            ["--stop", "awaiting-ok", "--tickets", "linear", "--request-text", RELAYED_TEXT],
+            ("escalate", None, None, False),
+        ),
+    ],
+)
+def test_cli_orchestrator_stop_action_awaiting_ok_no_private_leak(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    expected: tuple[str, str | None, str | None, bool],
+) -> None:
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    rc = cli.main(["orchestrator", "stop-action", *argv])
+    out = capsys.readouterr()
+    assert rc == 0
+    assert out.err == ""
+    assert PRIVATE_SENTINEL not in out.out
+    payload = json.loads(out.out)
+    assert set(payload) == {"action", "command", "sender", "visible", "reason"}
+    assert (payload["action"], payload["command"], payload["sender"], payload["visible"]) == expected
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--stop", "awaiting-ok", "--tickets", "github", "--held-intent", PRIVATE_SENTINEL],
+        ["--stop", "awaiting-ok", "--tickets", "github", "--request-origin", PRIVATE_SENTINEL],
+        ["--stop", "awaiting-ok", "--tickets", "github", "--held-head", PRIVATE_SENTINEL],
+        ["--stop", "awaiting-ok", "--tickets", "github", "--target-head", PRIVATE_SENTINEL],
+        ["--stop", "stuck", "--tickets", "github", "--request-text", PRIVATE_SENTINEL],
+    ],
+)
+def test_cli_orchestrator_stop_action_awaiting_ok_invalid_flags_no_private_leak(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    rc = cli.main(["orchestrator", "stop-action", *argv])
+    out = capsys.readouterr()
+    assert rc == 2
+    assert out.out == ""
+    assert "orch orchestrator stop-action:" in out.err
+    assert PRIVATE_SENTINEL not in out.err
+
+
+def test_stop_action_matrix_and_awaiting_ok_have_no_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def forbid(name: str):
+        def _fail(*_args, **_kwargs):
+            raise AssertionError(f"stop-action must not call {name}")
+
+        return _fail
+
+    missing_dir = tmp_path / "no-side-effects"
+    monkeypatch.setenv("ORCH_DB", str(missing_dir / "orch.db"))
+    monkeypatch.setattr(sqlite3, "connect", forbid("sqlite3.connect"))
+    monkeypatch.setattr(subprocess, "run", forbid("subprocess.run"))
+    monkeypatch.setattr(subprocess, "Popen", forbid("subprocess.Popen"))
+    monkeypatch.setattr(os, "system", forbid("os.system"))
+    monkeypatch.setattr(socket, "create_connection", forbid("socket.create_connection"))
+    monkeypatch.setattr(socket.socket, "connect", forbid("socket.socket.connect"))
+    monkeypatch.setattr(urllib.request, "urlopen", forbid("urllib.request.urlopen"))
+    monkeypatch.setattr(http.client.HTTPConnection, "request", forbid("HTTPConnection.request"))
+    monkeypatch.setattr(http.client.HTTPSConnection, "request", forbid("HTTPSConnection.request"))
+
+    cli_cases = [
+        (["--stop", "stuck", "--tickets", "github", "--trusted-sender", "grok-bot"], "retry"),
+        (["--stop", "blocked", "--tickets", "github", "--approver-sender", "factory-approver"], "go"),
+        (["--stop", "repeat-block", "--repeat-for", "factory", "--tickets", "linear", "--trusted-sender", "linear:grok", "--approver-sender", "linear:grok"], "go"),
+        (["--stop", "capped", "--tickets", "github"], "replan"),
+        (
+            [
+                "--stop", "awaiting-ok", "--tickets", "github", "--github-app-enabled",
+                "--approver-sender", "factory-approver",
+                "--held-intent", "request-changes", "--request-origin", "relayed-factory",
+                "--held-head", HELD_HEAD, "--target-head", HELD_HEAD,
+            ],
+            "go",
+        ),
+        (
+            [
+                "--stop", "awaiting-ok", "--tickets", "linear",
+                "--held-intent", "approve", "--request-origin", "owner",
+                "--held-head", HELD_HEAD, "--target-head", HELD_HEAD,
+            ],
+            "escalate",
+        ),
+    ]
+    for argv, expected_action in cli_cases:
+        assert cli.main(["orchestrator", "stop-action", *argv]) == 0
+        out = capsys.readouterr()
+        assert out.err == ""
+        assert json.loads(out.out)["action"] == expected_action
+
+    assert not missing_dir.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_skill_documents_held_pr_preflight_example_and_lifecycle() -> None:
+    text = SKILL.read_text(encoding="utf-8")
+    wakes_lines = text.split("\n## Wakes\n", 1)[1].split("\n## ", 1)[0].splitlines()
+    awaiting_row = next(line for line in wakes_lines if line.startswith("| `awaiting-ok` |"))
+    assert "Stalled ticket" in awaiting_row
+
+    stalled = " ".join(text.split("\n## Stalled ticket\n", 1)[1].split("\n## ", 1)[0].split())
+    for phrase in (
+        "--stop awaiting-ok",
+        "--held-intent",
+        "--request-origin",
+        "--held-head",
+        "--target-head",
+        "relayed-factory",
+        "factory-attributed",
+        "superseded-hold-changes",
+        "ship_holds",
+        "temporary absence of the old approval record",
+        "fresh review and verification",
+        "new `awaiting-ok` hold",
+    ):
+        assert phrase in stalled, f"Stalled ticket missing {phrase!r}"
