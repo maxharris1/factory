@@ -22,6 +22,7 @@ from lib.redact import redact
 
 Arm = Literal["pilot", "comparison"]
 ExposureClass = Literal["disabled", "offered", "executed", "contaminated", "unknown"]
+MatchStatus = Literal["matched", "unmatched", "excluded", "ineligible"]
 ARMS: tuple[Arm, ...] = ("pilot", "comparison")
 EXPOSURE_CLASSES: tuple[ExposureClass, ...] = ("disabled", "offered", "executed", "contaminated", "unknown")
 RISKS = ("low", "medium", "high")
@@ -275,21 +276,21 @@ def _cell(assignment: Assignment, edges: tuple[int, ...]) -> tuple[str, ...]:
     )
 
 
-def _pair(protocol: Protocol, classes: dict[str, ExposureClass]) -> dict[str, str]:
+def _pair(protocol: Protocol, classes: dict[str, ExposureClass]) -> dict[str, tuple[MatchStatus, str | None]]:
     excluded = {e.unit for e in protocol.exclusions}
     pools: dict[tuple, dict[Arm, list[str]]] = {}
-    match: dict[str, str] = {}
+    match: dict[str, tuple[MatchStatus, str | None]] = {}
     for a in protocol.assignments:
         if a.unit in excluded:
-            match[a.unit] = "excluded"
+            match[a.unit] = ("excluded", None)
         elif a.arm == "comparison" and classes[a.unit] != "disabled":
-            match[a.unit] = "ineligible"
+            match[a.unit] = ("ineligible", None)
         else:
-            match[a.unit] = "unmatched"
+            match[a.unit] = ("unmatched", None)
             pools.setdefault(_cell(a, protocol.size_buckets), {"pilot": [], "comparison": []})[a.arm].append(a.unit)
     for pool in pools.values():
         for p, c in zip(pool["pilot"], pool["comparison"]):
-            match[p], match[c] = c, p
+            match[p], match[c] = ("matched", c), ("matched", p)
     return match
 
 
@@ -306,7 +307,7 @@ def freeze(protocol: Protocol) -> dict:
         {
             "unit": a.unit, "arm": a.arm, "exposure": classes[a.unit],
             "finished": a.finished_at is not None and _instant(a.finished_at, "finished_at") <= cutoff,
-            "excluded": excluded.get(a.unit), "match": match[a.unit],
+            "excluded": excluded.get(a.unit), "match": match[a.unit][0], "partner": match[a.unit][1],
             "cell": dict(zip(MATCH_ON, _cell(a, protocol.size_buckets))),
         }
         for a in protocol.assignments
