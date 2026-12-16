@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -62,6 +63,33 @@ def test_pair_parity_freezes_one_comparison_per_unit_and_runs_both_doubles(tmp_p
 
 def test_rehearsal_replays_identically(tmp_path):
     assert rehearsal.rehearse(tmp_path / "one") == rehearsal.rehearse(tmp_path / "two")
+
+
+def _git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env).stdout
+
+
+@pytest.mark.parametrize("hostile", ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_CONFIG_GLOBAL"])
+def test_caller_git_environment_cannot_reach_outside_the_fixture(tmp_path, monkeypatch, hostile):
+    clean = rehearsal.rehearse(tmp_path / "clean")
+    foreign = tmp_path / "foreign"
+    _git(tmp_path, "init", "-q", str(foreign))
+    (foreign / "feature").write_text("pending\n")
+    _git(foreign, "add", "feature")
+    config = tmp_path / "gitconfig"
+    config.write_text("[diff]\n\tnoprefix = true\n")
+    value = {"GIT_DIR": foreign / ".git", "GIT_INDEX_FILE": foreign / ".git" / "index", "GIT_WORK_TREE": foreign,
+             "GIT_CONFIG_GLOBAL": config}[hostile]
+    files = sorted(foreign.rglob("*"))
+    before = {path: path.read_bytes() for path in files if path.is_file()}
+    monkeypatch.setenv(hostile, str(value))
+    report = rehearsal.rehearse(tmp_path / "fixture")
+    assert report["status"] == "passed", report["failure_reasons"]
+    assert report["plan_sha256"] == clean["plan_sha256"]
+    assert sorted(foreign.rglob("*")) == files
+    assert {path: path.read_bytes() for path in files if path.is_file()} == before
+    assert os.environ[hostile] == str(value)
 
 
 def test_both_units_review_the_same_pre_fix_patch_not_the_later_repair(tmp_path):

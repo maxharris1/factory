@@ -12,8 +12,8 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -169,7 +169,24 @@ class Fixture:
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", "-C", str(self.checkout), *args], check=True, capture_output=True,
-                              text=True, env={**os.environ, **_GIT_ENV}).stdout
+                              text=True, env=_git_env()).stdout
+
+
+def _git_env() -> dict[str, str]:
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **_GIT_ENV}
+
+
+@contextmanager
+def _isolated_git() -> Iterator[None]:
+    """Keep the caller's Git environment and config from steering the cohort's reads of the fixture."""
+    saved = os.environ.copy()
+    os.environ.clear()
+    os.environ.update(_git_env())
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 def build_fixture(root: Path) -> Fixture:
@@ -232,6 +249,11 @@ def local_doubles(fixture: Fixture) -> tuple[ReviewAdapter, ...]:
 
 
 def rehearse(root: Path, *, adapter_factory: Callable[[Fixture], Sequence[ReviewAdapter]] = local_doubles) -> dict:
+    with _isolated_git():
+        return _rehearse(root, adapter_factory)
+
+
+def _rehearse(root: Path, adapter_factory: Callable[[Fixture], Sequence[ReviewAdapter]]) -> dict:
     fixture = build_fixture(root)
     inputs = fixture.inputs()
     plan = reviewer_pilot.preview(**inputs)
