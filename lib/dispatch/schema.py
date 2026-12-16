@@ -841,6 +841,22 @@ class StateSchema:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS qa_overrules (
+                    repo TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    head TEXT NOT NULL,
+                    report_id TEXT NOT NULL,
+                    scenario_id TEXT NOT NULL,
+                    verdict_id TEXT NOT NULL,
+                    comment_id TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    overruled_at REAL NOT NULL,
+                    PRIMARY KEY (repo, ticket_id, head, report_id, scenario_id)
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS eval_log_cursor (
                     source TEXT PRIMARY KEY,
                     last INTEGER NOT NULL

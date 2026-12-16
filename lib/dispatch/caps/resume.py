@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Literal
 
@@ -8,7 +9,7 @@ from lib.dispatch.bookkeeping import locked_write
 from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _matching_head, _scope, grant_open, red_checks
-from lib.dispatch.qa import QaEvidence
+from lib.dispatch.qa import Failed, QaEvidence, _scenario_rows, _status
 from lib.dispatch.retry import _has_running_job
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.shared_rules import (
@@ -17,6 +18,7 @@ from lib.dispatch.shared_rules import (
     _format_choice,
     _held_kind,
     _held_row,
+    _repeat_finding,
     _starts_with_option,
 )
 from lib.dispatch.types import Comment, RouteError, RoundGrant, TrackedTicket
@@ -88,7 +90,17 @@ class ResumeMixin:
                 if _has_running_job(connection, key):
                     return "rejected-overrule-state"
                 round_number = int(state["review_round"])
+                now = self.queue.now()
                 record_decisions(connection, ticket, verdict.id, [decision])
+                if stop == "repeat":
+                    _record_qa_overrules(
+                        connection,
+                        ticket,
+                        verdict_id=verdict.id,
+                        comment=comment,
+                        paused_head=state["paused_head"],
+                        overruled_at=now,
+                    )
                 connection.execute(
                     """
                     INSERT INTO review_events (repo, ticket_id, comment_id, outcome)
@@ -133,7 +145,7 @@ class ResumeMixin:
                     ticket.ticket_id,
                     "review",
                     source="overrule-review",
-                    at=self.queue.now(),
+                    at=now,
                     also={
                         "review_round": round_number - 1,
                         "paused_action": None,
@@ -794,10 +806,64 @@ def _overrule_state(
         (*key, comment.id),
     ).fetchone()
     state = connection.execute(
-        "SELECT review_round, generation FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+        "SELECT review_round, generation, paused_head FROM ticket_state WHERE repo = ? AND ticket_id = ?",
         key,
     ).fetchone()
     return replayed is not None, state
+
+
+def _record_qa_overrules(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    *,
+    verdict_id: str,
+    comment: Comment,
+    paused_head: str | None,
+    overruled_at: float,
+) -> None:
+    if not isinstance(paused_head, str):
+        return
+    head = _matching_head(paused_head, ticket.current_head)
+    if head is None:
+        return
+    go_head = _go_head(comment.body)
+    if go_head is not None and _matching_head(go_head, head) is None:
+        return
+    key = (ticket.repo.lower(), ticket.ticket_id)
+    stop_row = connection.execute(
+        "SELECT qa_failed FROM review_events WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+        (*key, verdict_id),
+    ).fetchone()
+    if stop_row is None or not stop_row["qa_failed"]:
+        return
+    qa_failed = frozenset(json.loads(stop_row["qa_failed"]))
+    repeated = _repeat_finding(connection, ticket, verdict_id) & qa_failed
+    if not repeated:
+        return
+    status = _status(connection, *key, head)
+    if not isinstance(status, Failed) or not status.report_id:
+        return
+    report = next((item for item in ticket.comments if item.id == status.report_id), None)
+    if report is None:
+        return
+    failed_in_report = frozenset(
+        qa_id for qa_id, word in _scenario_rows(report.body) if word == "Failed"
+    )
+    scenarios = sorted(repeated & failed_in_report)
+    if not scenarios:
+        return
+    connection.executemany(
+        """
+        INSERT OR IGNORE INTO qa_overrules (
+            repo, ticket_id, head, report_id, scenario_id,
+            verdict_id, comment_id, author, overruled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (*key, head, status.report_id, scenario_id, verdict_id, comment.id, comment.author, overruled_at)
+            for scenario_id in scenarios
+        ],
+    )
 
 
 def _overrule_choice(body: str) -> str | None:

@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Literal
 
-from lib import job_detail
 from lib.dispatch.constants import APPROVE_ROUND_STATES, REVISE_ROUND_STATES
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice
 from lib.dispatch.qa import QaFix, failed_column
@@ -29,6 +28,7 @@ from lib.dispatch.shared_rules import (
     _format_choice,
     _held_kind,
     _held_row,
+    _repeat_finding,
     _starts_with_option,
 )
 from lib.dispatch.transitions import write_workflow_state
@@ -137,27 +137,6 @@ def _stop_choice(stop: Stop, words: str, default: str) -> str:
     named = leading or [name for name in names if name.lower() in words.lower()]
     name = named[0] if len(named) == 1 else default
     return _format_choice(name, words)
-
-
-def _stopped_rule(wake: str) -> str:
-    return str(json.loads(wake)["detail"]).split(", ", 1)[0].removeprefix("repeat-block: ")
-
-
-def _repeat_finding(connection: sqlite3.Connection, ticket: TrackedTicket, verdict_id: str) -> frozenset[str]:
-    wake = connection.execute(
-        "SELECT id, detail FROM jobs WHERE dedupe_key = ?",
-        (f"t3-repeat:{_scope(ticket.repo, ticket.ticket_id)}:{verdict_id}",),
-    ).fetchone()
-    if wake is not None:
-        return frozenset({_stopped_rule(str(job_detail.load_row(connection, wake["id"], wake["detail"])))})
-    ruled = connection.execute(
-        """
-        SELECT finding_ids FROM engine_decisions
-        WHERE lower(repo) = ? AND ticket_id = ? AND site = 'repeat' AND subject = ?
-        """,
-        (ticket.repo.lower(), ticket.ticket_id, verdict_id),
-    ).fetchone()
-    return frozenset() if ruled is None else frozenset(json.loads(ruled["finding_ids"]))
 
 
 def _released_by(
