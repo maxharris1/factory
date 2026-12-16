@@ -11043,6 +11043,147 @@ def test_unconfirmed_timeout_stop_keeps_deadline_evidence(tmp_path: Path, case: 
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_stop_retry_budget_flags_attention_and_reconciles_once(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=2, runners=("claude-cloud", "cursor-cloud"), gate="block")
+    job = lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    lab.tick()
+    fake = lab.fakes["claude-cloud"]
+    fake.stop_errors.append(ConnectionError("reset"))
+    lab.run.now[0] += 300
+    lab.tick()
+    assert [row[3:5] for row in lab.lanes()] == [
+        ("running", "timeout-stop-unconfirmed:empty"), ("reported", None),
+    ]
+    assert fake.stopped == [lab.agent_id(2)]
+
+    fake.stop_errors.extend(ConnectionError("reset") for _ in range(5))
+    lab.tick(2)
+    lab.worker = lab.new_worker()
+    lab.tick()
+    assert _circuit_flags(lab) == []
+    fifth = lab.run.now[0]
+    lab.tick()
+    [(repo, runner, detail, raised)] = _circuit_flags(lab)
+    assert (repo, runner, raised) == (REPO, "claude-cloud", fifth)
+    assert "run-784-claude-cloud" in detail and "lane 1" in detail and "5 unconfirmed stops" in detail
+    assert "capacity" in detail and "300s" in detail
+    assert lab.run.rows("SELECT * FROM qa_runner_backoff") == []
+
+    lab.worker = lab.new_worker()
+    posts = _counting_posts(lab)
+    lab.tick(3)
+    sixth = fifth + BACKOFF_SECONDS
+    _poll_at(lab, sixth - 1)
+    assert len(fake.stop_errors) == 1
+    assert lab.run.rows("SELECT state, last_activity_at FROM jobs WHERE id = ?", job) == [("running", sixth - 1)]
+    _poll_at(lab, sixth)
+    assert not fake.stop_errors
+    _poll_at(lab, sixth + BACKOFF_SECONDS - 1)
+    assert _circuit_flags(lab)[0][3] == fifth
+    assert lab.worker._open_count("claude-cloud") == 1
+    assert not posts and not lab.posted
+
+    _poll_at(lab, sixth + BACKOFF_SECONDS)
+    lab.tick(3)
+    assert _circuit_flags(lab) == []
+    assert lab.worker._open_count("claude-cloud") == 0
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    assert fake.stopped == [lab.agent_id(2), lab.agent_id(1)]
+    assert lab.run.rows(
+        "SELECT event, COUNT(*) FROM job_events WHERE job_id = ? AND event LIKE 'qa-stop-%' GROUP BY event ORDER BY event",
+        job,
+    ) == [("qa-stop-confirmed", 1), ("qa-stop-unconfirmed", 6)]
+    assert len(lab.launched()) == 2
+    assert len(posts) == 1 and lab.header()["result"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_stop_retry_budget_is_per_lane_and_survives_a_healthy_run(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=2)
+    lab.enqueue(ids=2)
+    lab.silent.update({(0, 1), (1, 1)})
+    lab.tick(2)
+    lab.run.now[0] += 300
+    fake = lab.fakes["claude-cloud"]
+    fake.stop_errors.extend(ConnectionError("reset") for _ in range(10))
+    lab.tick(4)
+    assert _circuit_flags(lab) == []
+    lab.tick()
+    assert len(_circuit_flags(lab)) == 1
+    lab.silent.clear()
+    lab.enqueue(ids=1, ticket="785")
+    lab.tick(2)
+    assert lab.header()["result"] == "PASS"
+    assert lab.worker._open_count("claude-cloud") == 2
+    assert len(_circuit_flags(lab)) == 1
+
+    fake.stop_errors.append(ConnectionError("reset"))
+    lab.run.now[0] += BACKOFF_SECONDS
+    lab.tick()
+    assert lab.worker._open_count("claude-cloud") == 1
+    assert "lane 1" in _circuit_flags(lab)[0][2]
+    lab.run.now[0] += BACKOFF_SECONDS
+    lab.tick()
+    assert _circuit_flags(lab) == []
+    assert len(lab.posted) == 2
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_stop_retry_budget_replays_confirmation_after_interrupted_close(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    fake = lab.fakes["claude-cloud"]
+    fake.stop_errors.extend(ConnectionError("reset") for _ in range(5))
+    lab.run.now[0] += 300
+    lab.tick(5)
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "CREATE TRIGGER interrupt_close BEFORE UPDATE OF state ON qa_lanes "
+            "BEGIN SELECT RAISE(FAIL, 'interrupted'); END"
+        )
+    lab.run.now[0] += BACKOFF_SECONDS
+    lab.tick()
+    assert fake.stopped == [lab.agent_id(1)]
+    assert lab.lanes()[0][3] == "running"
+    assert not lab.posted
+    with lab.run.queue.connect() as connection:
+        connection.execute("DROP TRIGGER interrupt_close")
+    fake.stop_errors.append(ConnectionError("unexpected second stop"))
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+    assert len(fake.stop_errors) == 1
+    assert lab.run.rows("SELECT COUNT(*) FROM job_events WHERE event = 'qa-stop-confirmed'") == [(1,)]
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    assert lab.header()["result"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_stop_retry_budget_on_cancellation_preserves_launch_circuit(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    _ready_thread(lab)
+    lab.silent.add((0, 1))
+    lab.tick()
+    lab.run.now[0] += 300
+    fake = lab.fakes["claude-cloud"]
+    fake.stop_errors.extend(ConnectionError("reset") for _ in range(5))
+    lab.tick(5)
+    assert len(_circuit_flags(lab)) == 1
+    _open_circuit(lab, "claude-cloud")
+    _cancel_by_new_head(lab)
+    lab.tick()
+    assert lab.worker._open_count("claude-cloud") == 1
+    lab.run.now[0] += BACKOFF_SECONDS
+    lab.tick(2)
+    assert [row[3] for row in lab.lanes()] == ["cancelled"]
+    assert fake.stopped == [lab.agent_id(1)]
+    assert not lab.posted
+    assert "5 consecutive" in _circuit_flags(lab)[0][2]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 def test_unconfirmed_timeout_stop_defers_refused_relaunch(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=1)

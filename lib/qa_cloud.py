@@ -3,9 +3,8 @@
 `orch qa-worker` calls QaWorker.tick on a timer. A tick claims queued `qa`
 jobs under the per-runner lane cap, then advances every run: launch reserved
 lanes, grant extra lanes while the cap has room, read results, apply the swarm
-rules, and post one `kind=qa` comment when the run is decided. Every fact a
-restarted worker needs is in the jobs, qa_runs and qa_lanes rows, so a fresh
-worker carries on where the last one stopped. docs/SPEC.md section 4.2.2.
+rules, and post one `kind=qa` comment when the run is decided. See docs/SPEC.md
+section 4.2.2.
 """
 
 from __future__ import annotations
@@ -106,6 +105,7 @@ FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
 LANE_STATUSES = ("PASS", "ISSUES", "BLOCKED")
 BACKOFF_SECONDS = 300
+STOP_RETRY_BUDGET = 5
 CIRCUIT_THRESHOLD = 5
 CIRCUIT_BACKOFF_SECONDS = 3600
 BUCKET_BACKOFF_SECONDS = 900
@@ -1486,6 +1486,7 @@ class QaWorker:
     _skips_logged: set[tuple[str, str]] = field(default_factory=set)
     _no_linear_logged: set[str] = field(default_factory=set)
     _bucket_retry_at: dict[str, float] = field(default_factory=dict)
+    _stop_retry_at: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
     _checkpointed: set[str] = field(default_factory=set, repr=False)
@@ -2236,16 +2237,41 @@ class QaWorker:
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
 
     def _stop_at_timeout(self, row: LaneRow, previous: str | None) -> bool:
-        if previous is None:
-            self._finish_telemetry(row)
-            self._mark_timeout_stop_unconfirmed(row, "unread")
+        repo = self._plans[row.run_id].repo
+        if previous is not None:
+            return self._retry_timeout_stop(repo, row, previous)
+        self._finish_telemetry(row)
+        self._mark_timeout_stop_unconfirmed(row, "unread")
         try:
             self.runners[row.runner].stop(row.agent_id)
         except Exception as exc:
-            self._record_stop_unconfirmed(row, exc)
+            self._record_stop_unconfirmed(row, exc, repo=repo, attempts=1)
             return False
-        if previous is not None:
-            self._record_stop_confirmed(row, previous)
+        return True
+
+    def _retry_timeout_stop(self, repo: str, row: LaneRow, observed: str) -> bool:
+        now = self.queue.now()
+        if now < self._stop_retry_at.get(row.lane_id, 0):
+            return False
+        with self.queue.connect() as connection:
+            attempts, last, confirmed = _stop_history(connection, row.job_id, row.lane_id)
+        self._stop_retry_at.pop(row.lane_id, None)
+        if confirmed:
+            return True
+        if attempts >= STOP_RETRY_BUDGET and now < last + BACKOFF_SECONDS:
+            self._stop_retry_at[row.lane_id] = last + BACKOFF_SECONDS
+            return False
+        try:
+            self.runners[row.runner].stop(row.agent_id)
+        except Exception as exc:
+            self._record_stop_unconfirmed(row, exc, repo=repo, attempts=attempts + 1)
+            return False
+        detail = f"lane {row.lane_no} ({row.lane_id}): {observed}"
+        with self.queue.connect() as connection:
+            now = self.queue.now()
+            record_job_event(connection, row.job_id, "qa-stop-confirmed", detail, now)
+            if attempts >= STOP_RETRY_BUDGET:
+                _sync_runner_attention(connection, repo, row.runner, now)
         return True
 
     def _watch_timeout(
@@ -2333,19 +2359,17 @@ class QaWorker:
         else:
             self._close(row, "timed-out", "no-result-in-time")
 
-    def _record_stop_unconfirmed(self, row: LaneRow, exc: Exception) -> None:
+    def _record_stop_unconfirmed(self, row: LaneRow, exc: Exception, *, repo: str, attempts: int) -> None:
         detail = f"lane {row.lane_no} ({row.lane_id}): {type(exc).__name__}"
         self.log(
             f"qa lane {row.lane_no} of {row.run_id}: timeout stop unconfirmed: "
             f"{type(exc).__name__}: {_safe_log_detail(exc)}"
         )
         with self.queue.connect() as connection:
-            record_job_event(connection, row.job_id, "qa-stop-unconfirmed", detail, self.queue.now())
-
-    def _record_stop_confirmed(self, row: LaneRow, observed: str) -> None:
-        detail = f"lane {row.lane_no} ({row.lane_id}): {observed}"
-        with self.queue.connect() as connection:
-            record_job_event(connection, row.job_id, "qa-stop-confirmed", detail, self.queue.now())
+            now = self.queue.now()
+            record_job_event(connection, row.job_id, "qa-stop-unconfirmed", detail, now)
+            if attempts >= STOP_RETRY_BUDGET:
+                _sync_runner_attention(connection, repo, row.runner, now)
 
     def _mark_timeout_stop_unconfirmed(
         self, row: LaneRow, observed: str, *, result: dict | None = None
@@ -2957,7 +2981,7 @@ class QaWorker:
             if outcome.result == "BLOCKED":
                 _runner_failed(connection, job.request.repo, runner, _launch_error(rows), self.queue.now())
             else:
-                _runner_recovered(connection, job.request.repo, runner)
+                _runner_recovered(connection, job.request.repo, runner, self.queue.now())
         self._plans.pop(detail.run_id, None)
 
     def _ledger(self, plan: RunPlan, rows: Sequence[LaneRow]) -> None:
@@ -3069,6 +3093,8 @@ class QaWorker:
         if row.runner not in self.runners:
             self.log(f"qa lane {row.lane_id}: runner {row.runner} is not registered; cleanup kept")
             return False
+        if _unconfirmed_timeout_stop(row.reason) is not None:
+            return self._retry_timeout_stop(job.request.repo, row, "cancelled")
         runner = self.runners[row.runner]
         try:
             agent_id = row.agent_id
@@ -4171,18 +4197,59 @@ def _runner_failed(connection: sqlite3.Connection, repo: str, runner: str, error
     if failures < CIRCUIT_THRESHOLD:
         return
     _back_off(connection, runner, now + CIRCUIT_BACKOFF_SECONDS)
-    attention.raise_flag(
-        connection,
-        (repo, runner, attention.QA_RUNNER_CIRCUIT_OPEN),
-        f"{runner} failed {failures} consecutive QA runs on {repo}; last error {error}; "
-        f"launches paused for {CIRCUIT_BACKOFF_SECONDS}s",
-        now,
-    )
+    _sync_runner_attention(connection, repo, runner, now)
 
 
-def _runner_recovered(connection: sqlite3.Connection, repo: str, runner: str) -> None:
+def _runner_recovered(connection: sqlite3.Connection, repo: str, runner: str, now: float) -> None:
     connection.execute("DELETE FROM qa_runner_failures WHERE repo = ? AND runner = ?", (repo.lower(), runner))
-    attention.clear_flag(connection, (repo, runner, attention.QA_RUNNER_CIRCUIT_OPEN))
+    _sync_runner_attention(connection, repo, runner, now)
+
+
+def _stop_history(connection: sqlite3.Connection, job_id: str, lane_id: str) -> tuple[int, float, bool]:
+    attempts, last, confirmed = connection.execute(
+        """
+        SELECT COUNT(*) FILTER (WHERE event = 'qa-stop-unconfirmed'), MAX(recorded_at),
+               MAX(event = 'qa-stop-confirmed')
+        FROM job_events WHERE job_id = ? AND event IN ('qa-stop-unconfirmed', 'qa-stop-confirmed')
+          AND instr(detail, ?) > 0
+        """,
+        (job_id, f"({lane_id})"),
+    ).fetchone()
+    return attempts, last or 0, bool(confirmed)
+
+
+def _sync_runner_attention(connection: sqlite3.Connection, repo: str, runner: str, now: float) -> None:
+    repo = repo.lower()
+    key = (repo, runner, attention.QA_RUNNER_CIRCUIT_OPEN)
+    details = []
+    circuit = connection.execute(
+        "SELECT failures, last_error FROM qa_runner_failures WHERE repo = ? AND runner = ? AND failures >= ?",
+        (repo, runner, CIRCUIT_THRESHOLD),
+    ).fetchone()
+    if circuit:
+        failures, error = circuit
+        details.append(
+            f"{runner} failed {failures} consecutive QA runs on {repo}; last error {error}; "
+            f"launches paused for {CIRCUIT_BACKOFF_SECONDS}s"
+        )
+    for job_id, lane_id, run_id, lane_no in connection.execute(
+        """
+        SELECT l.job_id, l.lane_id, l.run_id, l.lane_no FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
+        WHERE l.runner = ? AND l.state IN ('launching', 'running') AND l.reason LIKE ? AND lower(j.repo) = ?
+        ORDER BY l.started_at, l.lane_no
+        """,
+        (runner, TIMEOUT_STOP_UNCONFIRMED_PREFIX + "%", repo),
+    ):
+        attempts, _, confirmed = _stop_history(connection, job_id, lane_id)
+        if attempts >= STOP_RETRY_BUDGET and not confirmed:
+            details.append(
+                f"{run_id} lane {lane_no} holds capacity after {attempts} unconfirmed stops. "
+                f"Check {runner} shutdown. Retrying every {BACKOFF_SECONDS}s."
+            )
+    if details:
+        attention.raise_flag(connection, key, " ".join(details), now)
+    else:
+        attention.clear_flag(connection, key)
 
 
 def _restart_wait(connection: sqlite3.Connection, job_id: str, now: float) -> None:

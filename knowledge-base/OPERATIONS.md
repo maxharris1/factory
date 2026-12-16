@@ -32,6 +32,7 @@ to inspect the full proposed brief locally.
 | No launch recorded | Eligibility, queue, cancellation and runner availability |
 | Accepted, no checkpoint observed | Observer state, collection errors, last positive milestone and worker changes. Acceptance alone cannot prove execution. |
 | Checkpoint, no bundle | Last assigned scenario, result presence and collection status. Missing data cannot prove a failed upload. |
+| Unconfirmed stop at the deadline | After five failed stops, the [worker](../lib/qa_cloud.py) flags the run and lane under `qa-runner-circuit-open` and retries every five minutes. Check provider shutdown. The [lane keeps its capacity](../tests/test_qa_cloud.py) until confirmation. Other launches can continue unless the flag also reports a launch pause. |
 | Bundle, no report | Collection, evidence validation and publication time. Separate lane closure from tracker publication. |
 | Browser check result | Read the journey's retained `pass-test-output.txt` for the verdict and allowed, unexpected and missing counts. The [verification recipe](../skills/factory/verify-factory/SKILL.md) uses `--summary` so the [collector preserves these fields](../tests/test_qa_evidence.py) without event details. |
 | BLOCKED after a base timeout | Open the [completed head scenarios and proof](../tests/test_dashboard_qa_run.py) to inspect the failure. The timeout leaves the comparison unresolved. The [run and ticket actions](../tests/test_dashboard_qa_run_actions.py) omit Merge OK while viewing the blocked run. |
