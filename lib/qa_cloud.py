@@ -4056,7 +4056,8 @@ def _startup_milestones(
             failed = True
             continue
         milestone = _startup_receipt(data, row, phase)
-        if settled is not None and milestone != Milestone.BOOT_REFUSED:
+        awaiting_boot = milestone == Milestone.BOOT_REFUSED or (milestone is None and reached == Milestone.BOOT_REFUSED)
+        if settled is not None and not awaiting_boot:
             settled.add(key)
         if milestone:
             highest = milestone

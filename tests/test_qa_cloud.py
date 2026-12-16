@@ -1711,11 +1711,21 @@ def test_startup_milestones_poll_twice_keeps_one_refusal(
     assert diagnosis.stage == "boot-refused"
     assert json.loads(first)["observed"].keys() >= {"BOOT_REFUSED"}
 
+    stale = json.loads(receipts["boot"]) | {"outcome": "refused", "attempt": row.attempt + 1}
+    lab.storage.objects[boot] = json.dumps(stale).encode()
+    lab.worker.stream_activity()
+    lab.tick()
+    assert path.read_bytes() == first
+
     lab.storage.objects[boot] = receipts["boot"]
     lab.worker.stream_activity()
     booted = _saved_startup(lab, row)
     assert diagnose(booted).stage == "boot-without-ready"
     assert booted.observed[Milestone.BOOT_REFUSED] == saved.observed[Milestone.BOOT_REFUSED]
+    lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
+    lab.tick()
+    lab.worker.stream_activity()
+    assert isinstance(diagnose(_saved_startup(lab, row)).intervals["boot"], float)
 
 
 _HTTP_SERVER = (
