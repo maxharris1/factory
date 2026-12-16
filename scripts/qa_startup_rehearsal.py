@@ -281,7 +281,12 @@ def _tail(text: str) -> str:
 
 
 def _remaining(spec: StartupSpec) -> float:
-    return min(BOOT_WAIT_SECONDS, max(1.0, spec.deadline_epoch - time.time()))
+    return min(BOOT_WAIT_SECONDS, max(0.0, spec.deadline_epoch - time.time()))
+
+
+def _in_time(spec: StartupSpec, step: str, failure: str) -> None:
+    if spec.deadline_epoch <= time.time():
+        raise _Blocked("doctor", f"the deadline passed before {step}: {failure}")
 
 
 def _proc_addr(text: str) -> tuple[str, int]:
@@ -336,13 +341,36 @@ def _serving_pids(local: tuple[str, int], remote: tuple[str, int]) -> set[int]:
 
 
 _STATUS = re.compile(rb"HTTP/[0-9]+\.[0-9]+ ([1-5][0-9][0-9])(?: |$)")
+_CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]+)[ \t]*(?:;.*)?")
+
+
+def _chunks_whole(data: bytes, pos: int) -> bool:
+    """Whether `data[pos:]` holds every chunk, the terminating chunk and the trailer section."""
+    size = None
+    while size != 0:
+        end = data.find(b"\n", pos)
+        match = _CHUNK_SIZE.fullmatch(data[pos:end].removesuffix(b"\r")) if end >= 0 else None
+        if match is None:
+            return False
+        size, pos = int(match.group(1), 16), end + 1
+        if size:
+            if data[pos + size:pos + size + 2] != b"\r\n":
+                return False
+            pos += size + 2
+    while True:
+        end = data.find(b"\n", pos)
+        if end < 0:
+            return False
+        if not data[pos:end].removesuffix(b"\r"):
+            return True
+        pos = end + 1
 
 
 def _whole(data: bytes, closed: bool) -> bool:
     """Whether `data` holds complete headers and a complete final HTTP response."""
     pos = 0
     while True:
-        status, length, chunked = b"", None, False
+        status, length, encoded, chunked = b"", None, False, False
         while True:
             end = data.find(b"\n", pos)
             if end < 0:
@@ -365,16 +393,20 @@ def _whole(data: bytes, closed: bool) -> bool:
                 elif name == b"transfer-encoding":
                     if not value:
                         return False
-                    chunked = True
+                    encoded, chunked = True, value.lower().rpartition(b",")[2].strip() == b"chunked"
         if not status.startswith(b"1"):
             break
     if status in (b"204", b"304"):
         return True
-    return len(data) - pos >= length if length is not None and not chunked else closed
+    if chunked:
+        return _chunks_whole(data, pos)
+    return len(data) - pos >= length if length is not None and not encoded else closed
 
 
 def _probe(url: str, budget: float, attribute: bool = False) -> tuple[bool, set[int]]:
     """Whether `url` sends a whole response within `budget` seconds, and, if `attribute`, the pids serving it."""
+    if budget <= 0:
+        return False, set()
     deadline = time.monotonic() + budget
     parts = urlsplit(url)
     https = parts.scheme == "https"
@@ -450,6 +482,8 @@ def _stop(pgid: int) -> None:
 
 
 def _sh(spec: StartupSpec, command: str) -> subprocess.CompletedProcess | None:
+    if _remaining(spec) <= 0:
+        return None
     proc = subprocess.Popen(["sh", "-c", command], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
                             start_new_session=True)
@@ -544,11 +578,13 @@ def _health(run: _Run) -> None:
     failure = _doctor(spec)
     if failure is not None:
         run.post("doctor-failed")
+        _in_time(spec, "recovery", failure)
         run.recovery_attempts = 1
         if spec.lane.recover is None:
             _boot(run)
         else:
             _sh(spec, spec.lane.recover)
+        _in_time(spec, "the recheck", failure)
         failure = _doctor(spec)
         if failure is not None:
             raise _Blocked("doctor", failure)

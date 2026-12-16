@@ -403,10 +403,11 @@ s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", int(sys.argv[1])))
 s.listen(8)
-while True:
+responses = [bytes.fromhex(h) for h in sys.argv[2:]]
+for n in range(10 ** 6):
     c, _ = s.accept()
     c.recv(65536)
-    c.sendall(bytes.fromhex(sys.argv[2]))
+    c.sendall(responses[min(n, len(responses) - 1)])
     c.close()
 """
 
@@ -420,6 +421,12 @@ while True:
     (b"HTTP/1.0 204 No Content\r\n\r\n", True),
     (b"HTTP/1.0 404 Not Found\r\nContent-Length: 2\r\n\r\nno", True),
     (b"HTTP/1.0 200 OK\r\n\r\nclose-delimited", True),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe", False),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", False),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n", False),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhello\r\n0\r\n\r\n", False),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", True),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA;x=1\r\n0123456789\r\n0\r\nX-T: 1\r\n\r\n", True),
 ])
 def test_default_health_check_needs_complete_headers_and_final_response(tmp_path, response, ready):
     target, port = make_repo(tmp_path), free_port()
@@ -481,3 +488,54 @@ def test_default_health_recheck_is_bounded_by_the_deadline(tmp_path, gap, ready)
     assert ("doctor-passed" in accepted) is ready
     if not ready:
         assert result.stage == "doctor" and elapsed < 4, (elapsed, result)
+
+
+def test_default_doctor_needs_a_whole_chunked_body_after_a_whole_ready_answer(tmp_path):
+    target, port = make_repo(tmp_path), free_port()
+    (tmp_path / "lane.py").write_text(_CANNED)
+    whole = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    cut = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe"
+    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {whole.hex()} {cut.hex()}"
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=time.time() + 3,
+                                           lane=dict(boot=boot, doctor=[], recover="true",
+                                                     base_url=f"http://127.0.0.1:{port}/")))
+        result = run_candidate_startup(spec)
+        accepted = [r.phase for r in collector.observed() if r.accepted]
+    assert (result.status, result.stage, result.recovery_attempts) == ("BLOCKED", "doctor", 1), result
+    assert "ready" in accepted and "doctor-passed" not in accepted
+
+
+_SLOW_DOCTOR = """\
+import socket, sys, threading, time
+port = int(sys.argv[1])
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+def serve(c, delay):
+    c.recv(65536)
+    time.sleep(delay)
+    c.sendall(b"HTTP/1.0 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok")
+    c.close()
+for n in range(10 ** 6):
+    c, _ = s.accept()
+    threading.Thread(target=serve, args=(c, (0.0, 3.0)[n] if n < 2 else 0.7), daemon=True).start()
+"""
+
+
+def test_recovery_is_not_started_once_the_deadline_has_passed(tmp_path):
+    target, port = make_repo(tmp_path), free_port()
+    (tmp_path / "lane.py").write_text(_SLOW_DOCTOR)
+    retried = tmp_path / "worktree" / "retried"
+    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port}"
+    started = time.time()
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=started + 2,
+                                           lane=dict(boot=boot, doctor=[], recover="echo x >> retried",
+                                                     base_url=f"http://127.0.0.1:{port}/")))
+        result = run_candidate_startup(spec)
+        accepted = [r.phase for r in collector.observed() if r.accepted]
+    elapsed = time.time() - started
+    assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "doctor"), result
+    assert not retried.exists() and "doctor-passed" not in accepted and elapsed < 2.5, (elapsed, result)
