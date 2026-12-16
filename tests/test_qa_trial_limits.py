@@ -454,7 +454,9 @@ CORRUPT_TAILS = {
     "wrong-schema": _line(schema=2, seq=2, event="launch_started"),
     "seq-gap": _line(seq=5, event="reserve"),
     "seq-float": _line(seq=2.0, event="reserve"),
-    "unknown-event": _line(seq=2, event="stop_requested", reservation_id="r", provider="claude-cloud"),
+    "unknown-event": _line(seq=2, event="unknown_event", reservation_id="r", provider="claude-cloud"),
+    "bad-reason": _line(seq=2, event="stop_requested", reason="unknown"),
+    "bad-trigger": _line(seq=2, event="stop_requested", reason="operator_cancelled", trigger_reservation_id="other"),
     "bad-cost": _line(seq=2, event="reserve", reservation_id="r2", provider="cursor-cloud", worst_case_cost="-1", revision=REV, manifest_digest=DIGEST),
     "float-cost": _line(seq=2, event="reserve", reservation_id="r2", provider="cursor-cloud", worst_case_cost=1.5, revision=REV, manifest_digest=DIGEST),
     "other-target": _line(seq=2, event="reserve", reservation_id="r2", provider="cursor-cloud", worst_case_cost="1", revision="c" * 40, manifest_digest=DIGEST),
@@ -531,3 +533,304 @@ def test_ledger_cannot_share_a_path_with_orch_db(tmp_path: Path, monkeypatch: py
 def test_ledger_beside_orch_db_tree_is_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ORCH_DB", str(tmp_path / "orch" / "orch.db"))
     assert not TrialLedger(tmp_path / "trial").snapshot().integrity_uncertain
+
+
+class FakeStopper:
+    def __init__(self, fail: str | None = None) -> None:
+        self.calls: list[tuple[str, str, str | None, limits.StopReason]] = []
+        self.fail = fail
+
+    def request_stop(self, reservation_id: str, provider: str, arm_id: str | None, reason: limits.StopReason) -> None:
+        self.calls.append((reservation_id, provider, arm_id, reason))
+        if reservation_id == self.fail:
+            raise RuntimeError("stop unavailable")
+
+
+def assert_starts_refused(path: Path) -> None:
+    ledger = TrialLedger(path)
+    launcher = LedgerLauncher()
+    before = ledger_bytes(path)
+    for provider in TRIAL_PROVIDERS:
+        refused = ledger.reserve(good_auth(), provider=provider, worst_case_cost=1)
+        assert not refused.allowed and refused.reasons == ("trial-stopped",)
+        refused = ledger.launch(good_auth(), launcher, provider=provider, worst_case_cost=1)
+        assert not refused.allowed and refused.reasons == ("trial-stopped",)
+    assert not launcher.calls and ledger_bytes(path) == before
+
+
+@pytest.mark.parametrize(
+    ("reason", "observation"),
+    [
+        ("operator_cancelled", {}),
+        ("isolation_lost", {}),
+        ("provider_outage", {}),
+        ("timeout_exceeded", {"elapsed_seconds": 1800.01}),
+        ("result_limit_exceeded", {"result_bytes": limits.MAX_RESULT_BYTES + 1}),
+        ("bundle_limit_exceeded", {"bundle_bytes": limits.MAX_BUNDLE_BYTES + 1}),
+    ],
+)
+def test_stop_persists_unconfirmed_arm_and_blocks_unused_slot_after_restart(
+    tmp_path: Path, reason: str, observation: dict,
+) -> None:
+    ledger = TrialLedger(tmp_path)
+    rid = ledger.launch(good_auth(), LedgerLauncher(), provider="claude-cloud", worst_case_cost=2).reservation_id
+    stopper = FakeStopper()
+    expected = limits.StopReason(reason)
+    if observation:
+        result = ledger.observe_arm_limits(**observation, reservation_id=rid, stopper=stopper)
+    else:
+        result = ledger.request_stop(expected, stopper=stopper)
+    assert result.stopped and result.persisted and result.unconfirmed_reservations == (rid,)
+    assert stopper.calls == [(rid, "claude-cloud", "arm-1", expected)]
+    snap = TrialLedger(tmp_path).snapshot()
+    assert snap.stopped and snap.stop_requests == (limits.StopRecord(3, expected, rid if observation else None),)
+    assert snap.unconfirmed_stops == {rid} and not snap.stop_confirmations
+    assert_starts_refused(tmp_path)
+
+
+def test_stop_before_any_reservation_and_strict_reason(tmp_path: Path) -> None:
+    ledger = TrialLedger(tmp_path)
+    with pytest.raises(ValueError):
+        ledger.request_stop("operator_cancelled")
+    assert not ledger_bytes(tmp_path)
+    assert ledger.request_stop(limits.StopReason.ISOLATION_LOST).persisted
+    assert_starts_refused(tmp_path)
+
+
+def test_limit_boundaries_and_simultaneous_violations(tmp_path: Path) -> None:
+    ledger = TrialLedger(tmp_path)
+    launcher = LedgerLauncher()
+    arms = [ledger.launch(good_auth(), launcher, provider=p, worst_case_cost=2) for p in TRIAL_PROVIDERS]
+    stopper = FakeStopper()
+    caps = dict(elapsed_seconds=1800, result_bytes=limits.MAX_RESULT_BYTES, bundle_bytes=limits.MAX_BUNDLE_BYTES)
+    before = ledger_bytes(tmp_path)
+    for value in (True, -1, float("nan"), "0", None):
+        with pytest.raises(ValueError):
+            ledger.observe_arm_limits(elapsed_seconds=value, stopper=stopper)
+    assert not ledger.observe_arm_limits(**caps, stopper=stopper).stopped
+    assert not stopper.calls and ledger_bytes(tmp_path) == before
+    result = ledger.observe_arm_limits(**{k: v + 1 for k, v in caps.items()}, stopper=stopper)
+    assert result.persisted and result.shutdown_requested == tuple(arm.reservation_id for arm in arms)
+    assert [call[:3] for call in stopper.calls] == [
+        (arm.reservation_id, provider, arm.arm_id) for provider, arm in zip(TRIAL_PROVIDERS, arms, strict=True)
+    ]
+    assert [r.reason for r in ledger.snapshot().stop_requests] == [
+        limits.StopReason.TIMEOUT_EXCEEDED,
+        limits.StopReason.RESULT_LIMIT_EXCEEDED,
+        limits.StopReason.BUNDLE_LIMIT_EXCEEDED,
+    ]
+
+
+def test_stop_synced_before_dispatch_and_failed_launch_skipped(tmp_path: Path) -> None:
+    path = tmp_path / "trial"
+    ledger = TrialLedger(path)
+    ledger.launch(good_auth(), LedgerLauncher(RuntimeError()), provider="claude-cloud", worst_case_cost=1)
+    rid = ledger.reserve(good_auth(), provider="cursor-cloud", worst_case_cost=2).reservation_id
+    events, sync = _synced_names(tmp_path, path)
+    seen = []
+
+    class InspectStop:
+        def request_stop(self, reservation_id, provider, arm_id, reason):
+            events.append("stop")
+            seen.append(TrialLedger(path).snapshot().unconfirmed_stops)
+
+    result = TrialLedger(path, sync=sync).request_stop(limits.StopReason.PROVIDER_OUTAGE, stopper=InspectStop())
+    assert result.shutdown_requested == (rid,) and seen == [{rid}]
+    assert events[-1] == "stop" and {"parent", "dir", "file"} <= set(events[:-1])
+
+
+class FakeTerminalObserver:
+    def __init__(self, answers: dict[str, object]) -> None:
+        self.answers = answers
+        self.calls = []
+
+    def confirm_stopped(self, reservation_id: str, provider: str, arm_id: str | None) -> object:
+        self.calls.append((reservation_id, provider, arm_id))
+        answer = self.answers[reservation_id]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def test_shutdown_errors_do_not_skip_peers_and_only_terminal_observation_confirms(tmp_path: Path) -> None:
+    ledger = TrialLedger(tmp_path)
+    started = ledger.launch(good_auth(), LedgerLauncher(), provider="claude-cloud", worst_case_cost=2).reservation_id
+    pending = ledger.reserve(good_auth(), provider="cursor-cloud", worst_case_cost=1).reservation_id
+    reason = limits.StopReason.ISOLATION_LOST
+    stopper = FakeStopper(fail=started)
+    result = ledger.request_stop(reason, stopper=stopper)
+    assert result.shutdown_errors == (started,)
+    assert stopper.calls == [(started, "claude-cloud", "arm-1", reason), (pending, "cursor-cloud", None, reason)]
+    snap = TrialLedger(tmp_path).snapshot()
+    assert snap.stopped and snap.stop_requests == (limits.StopRecord(4, reason),)
+    assert snap.unconfirmed_stops == {started, pending}
+    assert_starts_refused(tmp_path)
+    for answer in (False, None, 1, "true", RuntimeError()):
+        observed = ledger.confirm_stop(FakeTerminalObserver({started: answer, pending: answer}))
+        assert not observed.confirmed and set(observed.unconfirmed) == {started, pending}
+        assert TrialLedger(tmp_path).snapshot() == snap
+
+    observer = FakeTerminalObserver({started: RuntimeError(), pending: True})
+    observed = ledger.confirm_stop(observer)
+    assert observer.calls == [(started, "claude-cloud", "arm-1"), (pending, "cursor-cloud", None)]
+    assert observed.confirmed == (pending,) and observed.unconfirmed == (started,)
+    snap = TrialLedger(tmp_path).snapshot()
+    assert snap.unconfirmed_stops == {started}
+    assert snap.stop_confirmations == {pending: limits.StopConfirmation(5, pending, "cursor-cloud", None)}
+    assert not ledger.record_started(pending, "late") and not ledger.record_failed(pending, "Error")
+    retry = FakeStopper()
+    ledger.request_stop(reason, stopper=retry)
+    assert retry.calls == [(started, "claude-cloud", "arm-1", reason)]
+    assert not ledger.confirm_stop(FakeTerminalObserver({started: True})).unconfirmed
+    snap = TrialLedger(tmp_path).snapshot()
+    assert snap.stopped and not snap.unconfirmed_stops and snap.total_reserved == 3
+    assert set(snap.stop_confirmations) == {started, pending}
+    assert_starts_refused(tmp_path)
+
+
+@pytest.mark.parametrize("failure", ["corrupt", "write", "partial", "sync", "directory"])
+def test_stop_persistence_failure_still_dispatches_and_refuses_unused_slot(tmp_path: Path, failure: str) -> None:
+    ledger = TrialLedger(tmp_path)
+    rid = ledger.launch(good_auth(), LedgerLauncher(), provider="claude-cloud", worst_case_cost=2).reservation_id
+    if failure == "corrupt":
+        with ledger.ledger_path.open("ab") as f:
+            f.write(b"{")
+    before = ledger_bytes(tmp_path)
+
+    def write(fd: int, data: bytes) -> None:
+        if failure == "partial":
+            os.write(fd, data[:10])
+        if failure in ("write", "partial"):
+            raise OSError("out of space")
+        os.write(fd, data)
+
+    def sync(fd: int) -> None:
+        if failure == ("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "sync"):
+            raise OSError("sync failed")
+        os.fsync(fd)
+
+    stopper = FakeStopper()
+    reason = limits.StopReason.OPERATOR_CANCELLED
+    result = TrialLedger(tmp_path, write=write, sync=sync).request_stop(reason, stopper=stopper)
+    assert result.stopped and not result.persisted and result.reasons
+    assert result.unconfirmed_reservations == (rid,)
+    assert stopper.calls == [(rid, "claude-cloud", "arm-1", reason)]
+    if failure == "corrupt":
+        assert ledger_bytes(tmp_path) == before
+    restarted = TrialLedger(tmp_path)
+    assert restarted.snapshot().unconfirmed_stops == {rid}
+    assert not restarted.reserve(good_auth(), provider="cursor-cloud", worst_case_cost=1).allowed
+
+
+@pytest.mark.parametrize("stopper_fails", [True, False])
+def test_stop_during_launch_also_targets_returned_arm(tmp_path: Path, stopper_fails: bool) -> None:
+    stopper = FakeStopper()
+    reason = limits.StopReason.PROVIDER_OUTAGE
+
+    def cancel(provider: str) -> None:
+        result = TrialLedger(tmp_path).request_stop(reason, stopper=stopper)
+        if stopper_fails:
+            stopper.fail = result.shutdown_requested[0]
+
+    result = TrialLedger(tmp_path).launch(
+        good_auth(), LedgerLauncher(on_launch=cancel), provider="claude-cloud", worst_case_cost=1, stopper=stopper,
+    )
+    rid = result.reservation_id
+    assert not result.allowed and result.reasons[0] == "trial-stopped-during-launch"
+    assert ("shutdown-request-failed" in result.reasons) == stopper_fails
+    assert stopper.calls == [(rid, "claude-cloud", None, reason), (rid, "claude-cloud", "arm-1", reason)]
+    snap = TrialLedger(tmp_path).snapshot()
+    assert snap.reservations[rid].arm_id == result.arm_id == "arm-1"
+    assert snap.unconfirmed_stops == {rid} and not snap.integrity_uncertain
+    assert_starts_refused(tmp_path)
+
+
+def test_stale_terminal_observation_cannot_confirm_a_new_arm(tmp_path: Path) -> None:
+    ledger = TrialLedger(tmp_path)
+    rid = ledger.reserve(good_auth(), provider="cursor-cloud", worst_case_cost=1).reservation_id
+    ledger.request_stop(limits.StopReason.ISOLATION_LOST, stopper=FakeStopper())
+
+    class RacingObserver:
+        def confirm_stopped(self, reservation_id, provider, arm_id):
+            TrialLedger(tmp_path).record_started(reservation_id, "new-arm")
+            return True
+
+    result = ledger.confirm_stop(RacingObserver())
+    assert not result.confirmed and result.unconfirmed == (rid,)
+    snap = TrialLedger(tmp_path).snapshot()
+    assert snap.reservations[rid].arm_id == "new-arm" and not snap.stop_confirmations
+
+
+@pytest.mark.parametrize("invalid", ["premature", "provider", "arm", "missing-arm", "failed", "duplicate", "started", "failure", "reserve"])
+def test_replay_rejects_invalid_stop_transitions(tmp_path: Path, invalid: str) -> None:
+    ledger = TrialLedger(tmp_path)
+    rid = ledger.reserve(good_auth(), provider="claude-cloud", worst_case_cost=2).reservation_id
+    if invalid == "failed":
+        assert ledger.record_failed(rid, "Error")
+    if invalid != "premature":
+        ledger.request_stop(limits.StopReason.OPERATOR_CANCELLED, stopper=FakeStopper())
+    if invalid in ("duplicate", "started", "failure"):
+        assert ledger.confirm_stop(FakeTerminalObserver({rid: True})).confirmed == (rid,)
+    snap = ledger.snapshot()
+    tail = dict(seq=snap.next_seq, reservation_id=rid, provider="claude-cloud", event="stop_confirmed", arm_id=None)
+    if invalid == "provider":
+        tail.update(provider="cursor-cloud")
+    elif invalid == "arm":
+        tail.update(arm_id="other")
+    elif invalid == "missing-arm":
+        del tail["arm_id"]
+    elif invalid == "started":
+        tail.update(event="launch_started", arm_id="late")
+    elif invalid == "failure":
+        tail.update(event="launch_failed", error_type="Error")
+    elif invalid == "reserve":
+        tail.update(event="reserve", reservation_id="r2", provider="cursor-cloud", worst_case_cost="1", revision=REV, manifest_digest=DIGEST)
+    with ledger.ledger_path.open("ab") as f:
+        f.write(_line(**tail))
+    replay = TrialLedger(tmp_path).snapshot()
+    assert replay.integrity_reasons == (("record-after-stop",) if invalid == "reserve" else ("record-transition-invalid",))
+    assert replay.reservations == snap.reservations and replay.unconfirmed_stops == snap.unconfirmed_stops
+
+
+def test_confirmed_pending_reservation_cannot_hide_late_arm(tmp_path: Path) -> None:
+    stopper = FakeStopper()
+    reason = limits.StopReason.OPERATOR_CANCELLED
+
+    def cancel_and_confirm(provider: str) -> None:
+        other = TrialLedger(tmp_path)
+        (rid,) = other.request_stop(reason, stopper=stopper).unconfirmed_reservations
+        other.confirm_stop(FakeTerminalObserver({rid: True}))
+
+    result = TrialLedger(tmp_path).launch(
+        good_auth(), LedgerLauncher(on_launch=cancel_and_confirm), provider="claude-cloud", worst_case_cost=1, stopper=stopper,
+    )
+    snap = TrialLedger(tmp_path).snapshot()
+    rid = result.reservation_id
+    assert not result.allowed and not snap.integrity_uncertain
+    assert snap.reservations[rid].arm_id == "arm-1" and snap.unconfirmed_stops == {rid}
+    assert stopper.calls[-1] == (rid, "claude-cloud", "arm-1", reason)
+    assert [json.loads(line)["event"] for line in ledger_bytes(tmp_path).splitlines()].count("stop_confirmed") == 1
+
+
+def test_stop_between_reservation_and_launch_prevents_launcher_call(tmp_path: Path) -> None:
+    class CancelAfterReservation(TrialLedger):
+        def reserve(self, *args, **kwargs):
+            decision = super().reserve(*args, **kwargs)
+            TrialLedger(tmp_path).request_stop(limits.StopReason.ISOLATION_LOST, stopper=FakeStopper())
+            return decision
+
+    launcher = LedgerLauncher()
+    result = CancelAfterReservation(tmp_path).launch(good_auth(), launcher, provider="claude-cloud", worst_case_cost=1)
+    assert not result.allowed and result.reasons == ("trial-stopped",)
+    assert not launcher.calls and TrialLedger(tmp_path).snapshot().total_reserved == 1
+
+
+def test_no_stopper_leaves_all_arms_unconfirmed_and_observer_requires_a_stop(tmp_path: Path) -> None:
+    ledger = TrialLedger(tmp_path)
+    rid = ledger.reserve(good_auth(), provider="cursor-cloud", worst_case_cost=1).reservation_id
+    observer = FakeTerminalObserver({rid: True})
+    assert not ledger.confirm_stop(observer).confirmed and not observer.calls
+    result = ledger.request_stop(limits.StopReason.OPERATOR_CANCELLED)
+    assert result.shutdown_errors == result.unconfirmed_reservations == (rid,)
+    assert not result.shutdown_requested
+    assert TrialLedger(tmp_path).snapshot().unconfirmed_stops == {rid}

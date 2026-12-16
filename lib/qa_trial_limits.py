@@ -10,7 +10,7 @@ import stat
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, DecimalException, Inexact, Rounded, localcontext
 from enum import StrEnum
 from pathlib import Path
@@ -299,6 +299,55 @@ class ReservationStatus(StrEnum):
     FAILED = "failed"
 
 
+class StopReason(StrEnum):
+    OPERATOR_CANCELLED = "operator_cancelled"
+    ISOLATION_LOST = "isolation_lost"
+    PROVIDER_OUTAGE = "provider_outage"
+    TIMEOUT_EXCEEDED = "timeout_exceeded"
+    RESULT_LIMIT_EXCEEDED = "result_limit_exceeded"
+    BUNDLE_LIMIT_EXCEEDED = "bundle_limit_exceeded"
+
+
+class ArmStopper(Protocol):
+    def request_stop(self, reservation_id: str, provider: str, arm_id: str | None, reason: StopReason) -> None: ...
+
+
+class TerminalObserver(Protocol):
+    def confirm_stopped(self, reservation_id: str, provider: str, arm_id: str | None) -> bool: ...
+
+
+@dataclass(frozen=True)
+class StopRecord:
+    seq: int
+    reason: StopReason
+    trigger_reservation_id: str | None = None
+
+
+@dataclass(frozen=True)
+class StopConfirmation:
+    seq: int
+    reservation_id: str
+    provider: str
+    arm_id: str | None = None
+
+
+@dataclass(frozen=True)
+class StopDispatchResult:
+    stopped: bool
+    persisted: bool
+    reasons: tuple[str, ...]
+    shutdown_requested: tuple[str, ...] = ()
+    shutdown_errors: tuple[str, ...] = ()
+    unconfirmed_reservations: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class StopConfirmationResult:
+    confirmed: tuple[str, ...]
+    unconfirmed: tuple[str, ...]
+    reasons: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class ReservationRecord:
     reservation_id: str
@@ -320,6 +369,44 @@ class LedgerSnapshot:
     next_seq: int = 1
     integrity_uncertain: bool = False
     integrity_reasons: tuple[str, ...] = ()
+    stop_requests: tuple[StopRecord, ...] = ()
+    stop_confirmations: Mapping[str, StopConfirmation] = field(default_factory=dict)
+    failed_stop_reason: StopReason | None = None
+
+    @property
+    def stop_reason(self) -> StopReason | None:
+        return self.stop_requests[-1].reason if self.stop_requests else self.failed_stop_reason
+
+    @property
+    def stopped(self) -> bool:
+        return self.stop_reason is not None
+
+    @property
+    def start_refusal(self) -> tuple[str, ...]:
+        if self.integrity_uncertain:
+            return ("ledger-integrity-uncertain",)
+        return ("trial-stopped",) if self.stopped else ()
+
+    @property
+    def outstanding(self) -> tuple[ReservationRecord, ...]:
+        return tuple(
+            record for rid, record in self.reservations.items()
+            if record.status is not ReservationStatus.FAILED and rid not in self.stop_confirmations
+        )
+
+    @property
+    def unconfirmed_stops(self) -> frozenset[str]:
+        return frozenset(r.reservation_id for r in self.outstanding) if self.stopped else frozenset()
+
+
+def _request_shutdown(stopper: ArmStopper | None, record: ReservationRecord, reason: StopReason) -> bool:
+    if stopper is None:
+        return False
+    try:
+        stopper.request_stop(record.reservation_id, record.provider, record.arm_id, reason)
+    except Exception:
+        return False
+    return True
 
 
 class LedgerPathError(ValueError):
@@ -352,6 +439,8 @@ class _Replay:
         self.provider_reserved = dict.fromkeys(TRIAL_PROVIDERS, Decimal(0))
         self.total_reserved = Decimal(0)
         self.next_seq = 1
+        self.stops: list[StopRecord] = []
+        self.confirmations: dict[str, StopConfirmation] = {}
 
     def apply(self, raw: bytes) -> None:
         try:
@@ -364,10 +453,35 @@ class _Replay:
         if type(seq) is not int or seq != self.next_seq:
             raise _LedgerCorrupt("record-seq-invalid")
         rid, provider, event = entry.get("reservation_id"), entry.get("provider"), entry.get("event")
-        if not _identifier(rid) or provider not in TRIAL_PROVIDERS:
+        if event == "stop_requested":
+            trigger = entry.get("trigger_reservation_id")
+            if trigger is not None and (not _identifier(trigger) or trigger not in self.records):
+                raise _LedgerCorrupt("record-fields-invalid")
+            try:
+                reason = StopReason(entry.get("reason"))
+            except ValueError as exc:
+                raise _LedgerCorrupt("record-fields-invalid") from exc
+            self.stops.append(StopRecord(seq, reason, trigger))
+        elif not _identifier(rid) or provider not in TRIAL_PROVIDERS:
             raise _LedgerCorrupt("record-fields-invalid")
-        if event == "reserve":
+        elif event == "reserve":
+            if self.stops:
+                raise _LedgerCorrupt("record-after-stop")
             self._reserve(entry, rid, provider)
+        elif event == "late_arm_discovered":
+            if rid not in self.confirmations or self.confirmations[rid].arm_id is not None:
+                raise _LedgerCorrupt("record-transition-invalid")
+            self._outcome(entry, rid, provider, "launch_started")
+            del self.confirmations[rid]
+        elif rid in self.confirmations:
+            raise _LedgerCorrupt("record-transition-invalid")
+        elif event == "stop_confirmed":
+            record = self.records.get(rid)
+            if not self.stops or record is None or record.status is ReservationStatus.FAILED:
+                raise _LedgerCorrupt("record-transition-invalid")
+            if record.provider != provider or "arm_id" not in entry or entry["arm_id"] != record.arm_id:
+                raise _LedgerCorrupt("record-transition-invalid")
+            self.confirmations[rid] = StopConfirmation(seq, rid, provider, record.arm_id)
         elif event in ("launch_started", "launch_failed"):
             self._outcome(entry, rid, provider, event)
         else:
@@ -421,6 +535,8 @@ class _Replay:
             next_seq=self.next_seq,
             integrity_uncertain=bool(reasons),
             integrity_reasons=reasons,
+            stop_requests=tuple(self.stops),
+            stop_confirmations=MappingProxyType(dict(self.confirmations)),
         )
 
 
@@ -451,6 +567,7 @@ class TrialLedger:
         self.lock_path = self.dir / LOCK_FILE
         self._write = write
         self._sync = sync
+        self._failed_stop: StopReason | None = None
         self._reject_orch_db()
         self._prepare_dir()
         for path in (self.lock_path, self.ledger_path):
@@ -539,9 +656,26 @@ class TrialLedger:
             return False
         return True
 
+    def _mark_failed_stop(self, reason: StopReason) -> None:
+        self._failed_stop = reason
+        try:
+            fd = os.open(self.dir / f"stop-failed-{reason}", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            self._sync_names()
+        except OSError:
+            pass
+
+    def _snapshot(self, fd: int) -> LedgerSnapshot:
+        snap = _replay(self._read(fd))
+        if snap.stopped:
+            return snap
+        names = os.listdir(self.dir)
+        failed = next((r for r in StopReason if f"stop-failed-{r}" in names), self._failed_stop)
+        return replace(snap, failed_stop_reason=failed) if failed else snap
+
     def snapshot(self) -> LedgerSnapshot:
         with self._locked() as fd:
-            return _replay(self._read(fd))
+            return self._snapshot(fd)
 
     def reserve(
         self,
@@ -552,9 +686,9 @@ class TrialLedger:
         meter_probe: MeterProbe | None = None,
     ) -> LaunchBudgetDecision:
         with self._locked() as fd:
-            snap = _replay(self._read(fd))
-            if snap.integrity_uncertain:
-                return LaunchBudgetDecision(False, ("ledger-integrity-uncertain",))
+            snap = self._snapshot(fd)
+            if snap.start_refusal:
+                return LaunchBudgetDecision(False, snap.start_refusal)
             decision = check_launch_budget(
                 validate_preflight(_with_fresh_meter(auth, meter_probe)),
                 provider=provider,
@@ -585,20 +719,125 @@ class TrialLedger:
                 return LaunchBudgetDecision(False, ("ledger-write-failed",), decision.worst_case_cost)
             return LaunchBudgetDecision(True, (), decision.worst_case_cost, reservation_id=rid)
 
-    def _record_outcome(self, reservation_id: str, event: str, detail: dict) -> bool:
+    def _record_outcome(
+        self, reservation_id: str, event: str, detail: dict, *, completing_launch: bool = False,
+    ) -> tuple[bool, StopReason | None]:
         with self._locked() as fd:
-            snap = _replay(self._read(fd))
+            snap = self._snapshot(fd)
             record = snap.reservations.get(reservation_id)
             if snap.integrity_uncertain or record is None or record.status is not ReservationStatus.RESERVED:
-                return False
+                return False, snap.stop_reason
+            if reservation_id in snap.stop_confirmations:
+                if not completing_launch:
+                    return False, snap.stop_reason
+                event = "late_arm_discovered"
             entry = {"seq": snap.next_seq, "event": event, "reservation_id": reservation_id, "provider": record.provider, **detail}
-            return self._append(fd, entry)
+            return self._append(fd, entry), snap.stop_reason
 
     def record_started(self, reservation_id: str, arm_id: str) -> bool:
-        return self._record_outcome(reservation_id, "launch_started", {"arm_id": arm_id})
+        recorded, _ = self._record_outcome(reservation_id, "launch_started", {"arm_id": arm_id})
+        return recorded
 
     def record_failed(self, reservation_id: str, error_type: str) -> bool:
-        return self._record_outcome(reservation_id, "launch_failed", {"error_type": error_type})
+        recorded, _ = self._record_outcome(reservation_id, "launch_failed", {"error_type": error_type})
+        return recorded
+
+    def request_stop(
+        self,
+        reason: StopReason,
+        *,
+        stopper: ArmStopper | None = None,
+        trigger_reservation_id: str | None = None,
+    ) -> StopDispatchResult:
+        if not isinstance(reason, StopReason):
+            raise ValueError("expected a StopReason")
+        return self._request_stops((reason,), stopper, trigger_reservation_id)
+
+    def observe_arm_limits(
+        self,
+        *,
+        elapsed_seconds: object = 0,
+        result_bytes: object = 0,
+        bundle_bytes: object = 0,
+        reservation_id: str | None = None,
+        stopper: ArmStopper | None = None,
+    ) -> StopDispatchResult:
+        limits = (
+            (elapsed_seconds, MAX_ARM_TIMEOUT_SECONDS, StopReason.TIMEOUT_EXCEEDED),
+            (result_bytes, MAX_RESULT_BYTES, StopReason.RESULT_LIMIT_EXCEEDED),
+            (bundle_bytes, MAX_BUNDLE_BYTES, StopReason.BUNDLE_LIMIT_EXCEEDED),
+        )
+        reasons = tuple(reason for value, cap, reason in limits if parse_non_negative_amount(value) > cap)
+        if not reasons:
+            snap = self.snapshot()
+            return StopDispatchResult(
+                snap.stopped, bool(snap.stop_requests), snap.integrity_reasons,
+                unconfirmed_reservations=tuple(sorted(snap.unconfirmed_stops)),
+            )
+        return self._request_stops(reasons, stopper, reservation_id)
+
+    def _request_stops(
+        self, reasons: tuple[StopReason, ...], stopper: ArmStopper | None, trigger: str | None,
+    ) -> StopDispatchResult:
+        with self._locked() as fd:
+            snap = _replay(self._read(fd))
+            errors = snap.integrity_reasons
+            if not errors:
+                if trigger is not None and (not _identifier(trigger) or trigger not in snap.reservations):
+                    raise ValueError("unknown trigger reservation")
+                synced = self._sync_names()
+                for seq, reason in enumerate(reasons, snap.next_seq):
+                    entry = {"seq": seq, "event": "stop_requested", "reason": reason}
+                    if trigger is not None:
+                        entry["trigger_reservation_id"] = trigger
+                    if not self._append(fd, entry) or not synced:
+                        errors = ("ledger-write-failed",)
+                        break
+            if errors and not snap.stopped:
+                self._mark_failed_stop(reasons[-1])
+
+        requested, failed = [], []
+        for record in snap.outstanding:
+            if _request_shutdown(stopper, record, reasons[-1]):
+                requested.append(record.reservation_id)
+            else:
+                failed.append(record.reservation_id)
+        return StopDispatchResult(
+            True, not errors, errors, tuple(requested), tuple(failed),
+            tuple(record.reservation_id for record in snap.outstanding),
+        )
+
+    def confirm_stop(self, observer: TerminalObserver) -> StopConfirmationResult:
+        snap = self.snapshot()
+        if not snap.stop_requests or snap.integrity_uncertain:
+            reason = "ledger-write-failed" if snap.stopped else "trial-not-stopped"
+            return StopConfirmationResult((), tuple(sorted(snap.unconfirmed_stops)), snap.integrity_reasons or (reason,))
+        confirmed = []
+        errors = []
+        for record in snap.outstanding:
+            rid = record.reservation_id
+            try:
+                if observer.confirm_stopped(rid, record.provider, record.arm_id) is not True:
+                    continue
+            except Exception:
+                errors.append("terminal-observation-failed")
+                continue
+            with self._locked() as fd:
+                current = _replay(self._read(fd))
+                if current.integrity_uncertain:
+                    errors.extend(current.integrity_reasons)
+                    break
+                if rid not in current.unconfirmed_stops or current.reservations[rid] != record:
+                    continue
+                entry = {
+                    "seq": current.next_seq, "event": "stop_confirmed", "reservation_id": rid,
+                    "provider": record.provider, "arm_id": record.arm_id,
+                }
+                if not self._append(fd, entry):
+                    errors.append("ledger-write-failed")
+                    break
+                confirmed.append(rid)
+        return StopConfirmationResult(tuple(confirmed), tuple(sorted(self.snapshot().unconfirmed_stops)), tuple(errors))
 
     def launch(
         self,
@@ -608,11 +847,15 @@ class TrialLedger:
         provider: str,
         worst_case_cost: object,
         meter_probe: MeterProbe | None = None,
+        stopper: ArmStopper | None = None,
     ) -> LaunchBudgetDecision:
         decision = self.reserve(auth, provider=provider, worst_case_cost=worst_case_cost, meter_probe=meter_probe)
         if not decision.allowed:
             return decision
         cost, rid = decision.worst_case_cost, decision.reservation_id
+        refusal = self.snapshot().start_refusal
+        if refusal:
+            return LaunchBudgetDecision(False, refusal, cost, reservation_id=rid)
         try:
             arm_id = launcher.launch(provider, cost)
         except Exception as exc:
@@ -621,5 +864,12 @@ class TrialLedger:
         if not _identifier(arm_id):
             self.record_failed(rid, "InvalidArmId")
             return LaunchBudgetDecision(False, ("launch-arm-id-invalid",), cost, reservation_id=rid)
-        reasons = () if self.record_started(rid, arm_id) else ("ledger-outcome-unrecorded",)
+        recorded, stop_reason = self._record_outcome(rid, "launch_started", {"arm_id": arm_id}, completing_launch=True)
+        reasons = () if recorded else ("ledger-outcome-unrecorded",)
+        if stop_reason is not None:
+            reasons = ("trial-stopped-during-launch", *reasons)
+            record = ReservationRecord(rid, provider, cost, ReservationStatus.STARTED, arm_id)
+            if not _request_shutdown(stopper, record, stop_reason):
+                reasons += ("shutdown-request-failed",)
+            return LaunchBudgetDecision(False, reasons, cost, arm_id, rid)
         return LaunchBudgetDecision(True, reasons, cost, arm_id, rid)
