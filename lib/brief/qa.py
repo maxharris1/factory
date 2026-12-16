@@ -550,7 +550,8 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         "(",
         f'S={_startup_folder(facts)}; mkdir -p "$S"',
         *probe,
-        'stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }',
+        'stop() { for s in TERM 0 0 0 KILL; do { kill -$s -- "-$1" || kill -$s "$1"; } 2>/dev/null || return 0; '
+        '[ $s = KILL ] || sleep 0.2; done; }',
         f'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = {owner} ]; then',
         f'  if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
         '  stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1',

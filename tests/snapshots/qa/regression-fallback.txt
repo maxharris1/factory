@@ -58,7 +58,7 @@ started() {
   done; return 1
 }
 ours() { n=; for q in $O; do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }
-stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }
+stop() { for s in TERM 0 0 0 KILL; do { kill -$s -- "-$1" || kill -$s "$1"; } 2>/dev/null || return 0; [ $s = KILL ] || sleep 0.2; done; }
 if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = 'qa-run-7 2 1 9b8a7c6d5e4f3021fedcba9876543210abcdef01' ]; then
   if answers && ours "$(sed -n 2p "$S/owner")" && sh -c 'bash scripts/qa/doctor.sh' && sh -c 'curl --fail http://127.0.0.1:8080/health'; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi
   stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1

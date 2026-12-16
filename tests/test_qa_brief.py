@@ -957,6 +957,145 @@ def test_boot_that_never_answers_is_stopped_after_the_wait(tmp_path: Path, monke
             time.sleep(0.1)
 
 
+_HUNG_LANE = (
+    "import signal, socket, sys\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "s = socket.socket()\n"
+    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+    "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(8)\n"
+    "held = []\n"
+    "while True:\n"
+    "    held.append(s.accept()[0])\n"
+)
+_STUBBORN_LANE = (
+    "import http.server, signal, sys\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "class H(http.server.BaseHTTPRequestHandler):\n"
+    "    def do_GET(self):\n"
+    "        self.send_response(200); self.send_header('Content-Length', '2'); self.end_headers()\n"
+    "        self.wfile.write(b'ok')\n"
+    "    def log_message(self, *a):\n"
+    "        pass\n"
+    "http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n"
+)
+
+
+def _kill_all(*pids: int) -> None:
+    for pid in pids:
+        with suppress(ProcessLookupError):
+            os.killpg(pid, 9)
+        with suppress(ProcessLookupError):
+            os.kill(pid, 9)
+
+
+def _stubborn_lane(tmp_path: Path, *, attempt: int = 1, boot_prefix: str = "") -> tuple[LaneFacts, dict[str, Path]]:
+    port = free_port()
+    facts = _with_startup(attempt=attempt, verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=("test -f healthy",), base_url=f"http://127.0.0.1:{port}/",
+        boot=f"{boot_prefix}echo $$ >> {tmp_path / 'launches'}; "
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(_STUBBORN_LANE)} {port}",
+    ))
+    (tmp_path / "wt").mkdir(exist_ok=True)
+    return facts, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}
+
+
+def _launches(tmp_path: Path) -> list[int]:
+    log = tmp_path / "launches"
+    return [int(line) for line in log.read_text().split()] if log.exists() else []
+
+
+def test_boot_that_hangs_and_ignores_sigterm_is_killed_after_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 2)
+    port, pid, child = free_port(), tmp_path / "boot.pid", tmp_path / "child.pid"
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
+        boot=f"trap '' TERM; sleep 300 & echo $! > {child}; echo $$ > {pid}; "
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(_HUNG_LANE)} {port}",
+    ))
+    (tmp_path / "wt").mkdir()
+    started = time.monotonic()
+    try:
+        proc = run_brief_block(
+            render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt",
+            {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=recording_env(tmp_path), timeout=30,
+        )
+        elapsed = time.monotonic() - started
+
+        assert proc.returncode == 1 and "no answer within 2 seconds" in proc.stderr, proc
+        assert elapsed < 2 + 7 + 0.8 + 3, elapsed
+        assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+        assert _gone(int(pid.read_text()))
+        assert _gone(int(child.read_text()))
+    finally:
+        _kill_all(*(int(p.read_text()) for p in (pid, child) if p.exists()))
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "blocked"])
+def test_boot_rerun_recovers_a_sigterm_ignoring_unhealthy_instance_once(tmp_path: Path, outcome: str) -> None:
+    second = f"[ -s {tmp_path / 'launches'} ] && touch healthy; " if outcome == "recovered" else ""
+    facts, paths = _stubborn_lane(tmp_path, boot_prefix=second)
+    brief = render_qa_brief(facts, "claude-cloud")
+    assert "rerun the Boot block once" in sections(brief)["Health check"]
+    assert "If it still fails, stop and report `BLOCKED`" in sections(brief)["Health check"]
+    env, wt = recording_env(tmp_path), tmp_path / "wt"
+    try:
+        booted = run_brief_block(brief, "Boot", wt, paths, env=env, timeout=30)
+        assert booted.returncode == 0, booted.stderr
+        assert run_brief_block(brief, "Health check", wt, paths, env=env).returncode != 0
+
+        rerun = run_brief_block(brief, "Boot", wt, paths, env=env, timeout=30)
+        rechecked = run_brief_block(brief, "Health check", wt, paths, env=env)
+
+        assert rerun.returncode == 0 and "reused" not in rerun.stdout, rerun
+        first, relaunched = _launches(tmp_path)
+        assert _gone(first)
+        assert _alive(relaunched)
+        assert (tmp_path / "swarm" / "startup-1" / "owner").read_text().splitlines()[1] == str(relaunched)
+        assert (rechecked.returncode == 0) is (outcome == "recovered")
+        assert len(_launches(tmp_path)) == 2
+    finally:
+        _kill_all(*_launches(tmp_path))
+
+
+@pytest.mark.parametrize("case", ["live earlier attempt", "stale earlier attempt"])
+def test_boot_never_reuses_or_stops_another_attempts_instance(tmp_path: Path, case: str) -> None:
+    earlier, paths = _stubborn_lane(tmp_path, attempt=1, boot_prefix="touch healthy; ")
+    facts, _ = _stubborn_lane(tmp_path, attempt=2, boot_prefix="touch healthy; ")
+    facts = replace(facts, lane_config=earlier.lane_config)
+    owner = tmp_path / "swarm" / "startup-1" / "owner"
+    env, wt = recording_env(tmp_path), tmp_path / "wt"
+    bystander = subprocess.Popen(["sleep", "60"])
+    try:
+        if case == "live earlier attempt":
+            booted = run_brief_block(render_qa_brief(earlier, "claude-cloud"), "Boot", wt, paths, env=env, timeout=30)
+            assert booted.returncode == 0, booted.stderr
+            recorded = owner.read_bytes()
+        else:
+            owner.parent.mkdir(parents=True)
+            header = f"{earlier.run_id} {earlier.lane} 1 {earlier.commit}"
+            owner.write_text(f"{header}\n{bystander.pid}\n")
+
+        again = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Boot", wt, paths, env=env, timeout=30)
+
+        assert "reused" not in again.stdout
+        assert _alive(bystander.pid)
+        if case == "live earlier attempt":
+            assert again.returncode == 1 and "did not start already answers" in again.stderr, again
+            assert _launches(tmp_path) == [int(recorded.decode().splitlines()[1])]
+            assert _alive(_launches(tmp_path)[0])
+            assert owner.read_bytes() == recorded
+        else:
+            assert again.returncode == 0, again.stderr
+            [launched] = _launches(tmp_path)
+            assert owner.read_text().splitlines() == [f"{facts.run_id} {facts.lane} 2 {facts.commit}", str(launched)]
+    finally:
+        bystander.kill()
+        bystander.wait()
+        _kill_all(*_launches(tmp_path))
+
+
 _FAKE_PROBE_CURL = (
     '#!/bin/bash\n'
     'for arg in "$@"; do\n'
