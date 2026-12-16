@@ -43,5 +43,9 @@ The snapshot's bytes never change. Every query filters on `lower(repo)`, so
 another repository's rows never appear.
 
 The output holds only aggregate counts, the categories above, PR numbers and
-10-character short heads. It never prints a run, job, comment, lane, agent,
-session or provider identifier, a full head or a raw reason string.
+10-character short heads. It never prints the repository, the interval, a run,
+job, comment, lane, agent, session or provider identifier, a full head or a
+raw reason string. An in-window decision gets a line in `in_window_heads` only
+when its ticket is a plain PR number and its head is a full 40- or
+64-character hex revision. Any other in-window decision still counts, and
+`withheld_heads` gives how many were left out of the list.

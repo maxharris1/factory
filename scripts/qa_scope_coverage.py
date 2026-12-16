@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sqlite3
 import sys
@@ -36,6 +37,8 @@ from lib.qa_lane_diagnosis import parse_utc  # noqa: E402
 
 UNAVAILABLE = "unavailable"
 SHORT_HEAD = 10
+PR_NUMBER = re.compile(r"[1-9][0-9]*")
+FULL_HEAD = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 Key = tuple[str, str, str]
 
 
@@ -116,12 +119,10 @@ def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) 
     decision_rows, ready_rows = _read(db_path, repo)
     lo, hi = since.timestamp(), until.timestamp()
     report: dict = {
-        "repo": repo.lower(),
-        "since": since.isoformat().replace("+00:00", "Z"),
-        "until": until.isoformat().replace("+00:00", "Z"),
         "decisions": UNAVAILABLE,
         "categories": UNAVAILABLE,
         "in_window_heads": UNAVAILABLE,
+        "withheld_heads": UNAVAILABLE,
         "expected_attempts": UNAVAILABLE,
     }
     if decision_rows is not None:
@@ -136,18 +137,21 @@ def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) 
             categories[category] = categories.get(category, 0) + 1
         report["decisions"] = _counts(decisions, lo, hi)
         report["categories"] = dict(sorted(categories.items()))
-        report["in_window_heads"] = [
-            {"pr": ticket, "head": head[:SHORT_HEAD], "category": category}
+        listed = [
+            {"pr": ticket, "head": head.lower()[:SHORT_HEAD], "category": category}
             for (_, ticket, head), category in in_window
+            if PR_NUMBER.fullmatch(ticket) and FULL_HEAD.fullmatch(head.lower())
         ]
+        report["in_window_heads"] = listed
+        report["withheld_heads"] = len(in_window) - len(listed)
     if ready_rows is not None:
         report["expected_attempts"] = _counts(_earliest_per_head(ready_rows), lo, hi)
     return report
 
 
 def render_text(report: dict) -> str:
-    lines = [f"QA scope coverage for {report['repo']} in [{report['since']}, {report['until']})"]
-    for section in ("decisions", "expected_attempts", "categories"):
+    lines = ["QA scope coverage"]
+    for section in ("decisions", "expected_attempts", "categories", "withheld_heads"):
         value = report[section]
         if isinstance(value, dict):
             value = ", ".join(f"{name}={count}" for name, count in value.items()) or "none"

@@ -196,3 +196,54 @@ def test_output_has_no_raw_identifiers(tmp_path: Path, capsys: pytest.CaptureFix
         assert {len(item["head"]) for item in report["in_window_heads"]} == {10}
     else:
         assert "#500 " + _head(5000)[:10] + " carried" in out
+
+
+REPORT_KEYS = {"categories", "decisions", "expected_attempts", "in_window_heads", "withheld_heads"}
+CATEGORIES = {"carried", "other", "qa-no-scenarios", "qa-not-required", "run"}
+
+
+def _real_schema_snapshot(path: Path) -> Path:
+    from lib.dispatch.schema import _qa_runs_table
+
+    conn = sqlite3.connect(path)
+    conn.execute(_qa_runs_table("qa_runs"))
+    rows = [
+        ("run-valid", "42", _head(42), "none", None, "qa-not-required"),
+        ("run-session", "session-demo", "job-demo", "none", None, "unknown-reason-text"),
+        ("run-short", "43", "abc1234", "none", None, "qa-not-required"),
+        ("run-prefixed", "maxharris1/factory#44", _head(44), "full", "job-xyz", None),
+    ]
+    for run_id, ticket, head, scope, job_id, reason in rows:
+        conn.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, reason,"
+            " started_at) VALUES (?, 'demo/a', ?, ?, 1, ?, 'provider-agent-xyz', 'primary', ?, 'reported', ?, ?)",
+            (run_id, ticket, head, scope, job_id, reason, LO + 60),
+        )
+    conn.commit()
+    conn.close()
+    return path
+
+
+@pytest.mark.parametrize("fmt", ["json", "text"])
+def test_output_is_only_the_allowlist(tmp_path: Path, capsys: pytest.CaptureFixture[str], fmt: str) -> None:
+    path = _real_schema_snapshot(tmp_path / "factory.db")
+
+    code = coverage.main(["--project", "demo/a", "--db", str(path), "--since", "2026-12-08T00:00:00Z",
+                          "--until", "2026-12-15T00:00:00Z", "--format", fmt])
+    out = capsys.readouterr().out
+
+    assert code == 0
+    for raw in ("demo/a", "2026-12-08", "2026-12-15", "session-demo", "job-demo", "abc1234", "maxharris1",
+                "unknown-reason-text", "provider", _head(42), _head(44)):
+        assert raw not in out
+    if fmt == "json":
+        report = json.loads(out)
+        assert set(report) == REPORT_KEYS
+        assert report["decisions"] == {"carried_in": 0, "in_window": 4, "after_window": 0}
+        assert set(report["categories"]) <= CATEGORIES
+        assert report["in_window_heads"] == [{"pr": "42", "head": _head(42)[:10], "category": "qa-not-required"}]
+        assert report["withheld_heads"] == 3
+    else:
+        detail = [line for line in out.splitlines() if line.startswith("  ")]
+        assert detail == ["  #42 " + _head(42)[:10] + " qa-not-required"]
+        assert "withheld_heads: 3" in out
