@@ -122,6 +122,7 @@ _TIMEOUT_SPLIT = {
     "conflicting-progress": "observer-gap",
 }
 SPACING_STRATA = ("head", "head-first-attempt", "base-check")
+POOL_STRATA = ("head-first-assignment", "head-environment-retry", "head-retry-unknown", "base-check")
 WARNING_STATUSES: tuple[str, ...] = (
     "flagged",
     "pending",
@@ -274,6 +275,39 @@ class LaunchSpacingReport:
 
 
 @dataclass(frozen=True)
+class Reconciled:
+    settled: int
+    reported: int
+    timed_out: int
+    timeouts: dict[str, int]
+    failed: int
+    cancelled: int
+    active: int
+    unknown: int
+    rate: float | None
+
+
+@dataclass(frozen=True)
+class OutcomeTable:
+    launches: Reconciled
+    accepted: Reconciled
+    provider_confirmed_start: Literal["unknown"] = "unknown"
+
+
+@dataclass(frozen=True)
+class ProviderPoolBreakdown:
+    totals: OutcomeTable
+    strata: dict[str, dict[str, OutcomeTable]]
+
+
+@dataclass(frozen=True)
+class PoolBreakdownReport:
+    since: str
+    until: str
+    providers: dict[str, ProviderPoolBreakdown]
+
+
+@dataclass(frozen=True)
 class LaneDiagnosisReport:
     project: str
     since: str
@@ -285,6 +319,7 @@ class LaneDiagnosisReport:
     recovery_replays: tuple[RecoveryReplay, ...]
     slow_warning: SlowAttemptWarning | None = None
     launch_spacing: LaunchSpacingReport | None = None
+    pool_breakdown: PoolBreakdownReport | None = None
 
 
 @dataclass(frozen=True)
@@ -926,6 +961,96 @@ def _first_attempts(
     return firsts
 
 
+def _spacing_outcome(
+    attempt: _ResolvedAttempt,
+    agreed: Mapping[tuple[str, str], _ProgressEntry | None],
+    stop: float,
+    activity_observable_runners: frozenset[str],
+) -> tuple[str, str | None]:
+    outcome = _SPACING_OUTCOME.get(attempt.outcome, attempt.outcome)
+    if outcome != "timed-out":
+        return outcome, None
+    key = (attempt.id, attempt.runner)
+    if key in agreed and agreed[key] is None:
+        return outcome, "conflicting-progress"
+    visible = _progress_before_cutoff(
+        attempt, agreed.get(key), until=stop, activity_observable_runners=activity_observable_runners,
+    )
+    return outcome, "unobserved" if visible is None else diagnose(visible).stage
+
+
+def _retry_stratum(
+    attempt: _ResolvedAttempt, firsts: set[str], observations: Iterable[dict], progress: Sequence[_ProgressEntry],
+) -> str:
+    if attempt.kind != "head":
+        return attempt.kind
+    if attempt.id in firsts:
+        return "head-first-assignment"
+    if _known_retry(observations) or (progress and all(entry[0].attempt > 1 for entry in progress)):
+        return "head-environment-retry"
+    return "head-retry-unknown"
+
+
+def _reconciled(attempts: Sequence[tuple[str, str | None]]) -> Reconciled:
+    outcomes = Counter(outcome for outcome, _ in attempts)
+    splits = Counter(_TIMEOUT_SPLIT[stage] for _, stage in attempts if stage is not None)
+    settled = outcomes["reported"] + outcomes["timed-out"] + outcomes["failed"]
+    return Reconciled(
+        settled=settled,
+        reported=outcomes["reported"],
+        timed_out=outcomes["timed-out"],
+        timeouts={s: splits[s] for s in TIMEOUT_SPLITS},
+        failed=outcomes["failed"],
+        cancelled=outcomes["cancelled"],
+        active=outcomes["active"],
+        unknown=outcomes["unknown"],
+        rate=outcomes["reported"] / settled if settled else None,
+    )
+
+
+def _outcome_table(attempts: Sequence[tuple[str, str | None, bool]]) -> OutcomeTable:
+    return OutcomeTable(
+        launches=_reconciled([(outcome, stage) for outcome, stage, _ in attempts]),
+        accepted=_reconciled([(outcome, stage) for outcome, stage, accepted in attempts if accepted]),
+    )
+
+
+def _assess_pool_breakdown(
+    attempts: Sequence[_ResolvedAttempt],
+    by_lane: Mapping[str, Mapping[str, dict]],
+    progress: Mapping[tuple[str, str], list[_ProgressEntry]],
+    since: datetime,
+    until: datetime,
+    activity_observable_runners: frozenset[str],
+) -> PoolBreakdownReport:
+    start, stop = _epoch(since), _epoch(until)
+    agreed = _agreed_progress(progress, at=math.nextafter(stop, -math.inf))
+    firsts = _first_attempts(attempts, by_lane, progress)
+    rows: dict[str, dict[str, list[tuple[str, str | None, bool]]]] = defaultdict(lambda: defaultdict(list))
+    for attempt in attempts:
+        if attempt.runner not in ("claude-cloud", "cursor-cloud"):
+            continue
+        if attempt.start is None or not start <= attempt.start < stop:
+            continue
+        entries = progress.get((attempt.id, attempt.runner), [])
+        _, accepted = _launch_evidence(attempt, by_lane[attempt.id].values(), entries, stop)
+        outcome, stage = _spacing_outcome(attempt, agreed, stop, activity_observable_runners)
+        stratum = _retry_stratum(attempt, firsts, by_lane[attempt.id].values(), entries)
+        rows[attempt.runner][stratum].append((outcome, stage, accepted))
+
+    providers = {
+        runner: ProviderPoolBreakdown(
+            totals=_outcome_table([row for stratum in strata.values() for row in stratum]),
+            strata={
+                stratum: {"unknown": _outcome_table(strata[stratum])}
+                for stratum in (*POOL_STRATA, *sorted(set(strata) - set(POOL_STRATA)))
+            },
+        )
+        for runner, strata in sorted(rows.items())
+    }
+    return PoolBreakdownReport(_iso_utc(since), _iso_utc(until), providers)
+
+
 def _assess_launch_spacing(
     attempts: Sequence[_ResolvedAttempt],
     by_lane: Mapping[str, Mapping[str, dict]],
@@ -969,16 +1094,7 @@ def _assess_launch_spacing(
         for attempt, launch in accepted[runner]:
             status = statuses[launch] if launch is not None else "missing-launch-time"
             counts[status] += 1
-            outcome = _SPACING_OUTCOME.get(attempt.outcome, attempt.outcome)
-            stage = None
-            key = (attempt.id, attempt.runner)
-            if outcome == "timed-out" and key in agreed and agreed[key] is None:
-                stage = "conflicting-progress"
-            elif outcome == "timed-out":
-                visible = _progress_before_cutoff(
-                    attempt, agreed.get(key), until=stop, activity_observable_runners=activity_observable_runners,
-                )
-                stage = "unobserved" if visible is None else diagnose(visible).stage
+            outcome, stage = _spacing_outcome(attempt, agreed, stop, activity_observable_runners)
             cells[attempt.kind][status].append((outcome, stage))
             if attempt.kind == "head" and attempt.id in firsts:
                 cells["head-first-attempt"][status].append((outcome, stage))
@@ -1280,7 +1396,10 @@ def build_diagnosis(
     concentration_threshold: float = CONCENTRATION_SHARE_THRESHOLD,
     slow_warning_seconds: float | None = None,
     launch_spacing_seconds: float | None = None,
+    pool_breakdown: bool = False,
 ) -> LaneDiagnosisReport:
+    if pool_breakdown and launch_spacing_seconds is None:
+        raise EvalLaneHealthError("the pool breakdown extends launch spacing and needs launch spacing seconds")
     obs_list = list(observations)
     start_epoch, stop_epoch = _epoch(since), _epoch(until)
     census = build_census(obs_list, repo=repo, since=since, until=until)
@@ -1497,6 +1616,11 @@ def build_diagnosis(
             else _assess_launch_spacing(
                 resolved, by_lane, progress_variants, since, until, launch_spacing_seconds, observable_runners,
             )
+        ),
+        pool_breakdown=(
+            _assess_pool_breakdown(resolved, by_lane, progress_variants, since, until, observable_runners)
+            if pool_breakdown
+            else None
         ),
     )
 
@@ -1817,6 +1941,8 @@ def render_text(report: LaneDiagnosisReport) -> str:
         lines.extend(["", *_render_slow_warning(report.slow_warning)])
     if report.launch_spacing is not None:
         lines.extend(["", *_render_launch_spacing(report.launch_spacing)])
+    if report.pool_breakdown is not None:
+        lines.extend(["", *_render_pool_breakdown(report.pool_breakdown)])
     return "\n".join(lines) + "\n"
 
 
@@ -1845,6 +1971,32 @@ def _render_launch_spacing(spacing: LaunchSpacingReport) -> list[str]:
                 if any(cell.timeouts.values()):
                     line += f" | timeouts: {_counts(cell.timeouts)}"
                 lines.append(line)
+    return lines
+
+
+def _render_reconciled(label: str, row: Reconciled) -> str:
+    rate = "n/a" if row.rate is None else f"{row.rate:.1%}"
+    line = f"{label} {row.reported}/{row.settled} settled reported ({rate}); timed-out {row.timed_out}"
+    if row.timed_out:
+        line += f" ({_counts(row.timeouts)})"
+    return line + f", failed {row.failed}; cancelled {row.cancelled}, active {row.active}, unknown {row.unknown}"
+
+
+def _render_pool_breakdown(breakdown: PoolBreakdownReport) -> list[str]:
+    lines = [
+        f"Pool breakdown (opt-in): reported over settled launches and accepted launches, "
+        f"window [{breakdown.since}, {breakdown.until})"
+    ]
+    if not breakdown.providers:
+        lines.append("  (no cloud attempts in window)")
+    for runner, provider in breakdown.providers.items():
+        lines.append(f"  {runner} total: provider-confirmed starts {provider.totals.provider_confirmed_start}")
+        lines.append(_render_reconciled("    launches", provider.totals.launches))
+        lines.append(_render_reconciled("    accepted", provider.totals.accepted))
+        for stratum, buckets in provider.strata.items():
+            for member, table in buckets.items():
+                lines.append(_render_reconciled(f"    {stratum}/{member} launches", table.launches))
+                lines.append(_render_reconciled(f"    {stratum}/{member} accepted", table.accepted))
     return lines
 
 
@@ -1963,4 +2115,6 @@ def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
         }
     if report.launch_spacing is not None:
         payload["launch_spacing"] = asdict(report.launch_spacing)
+    if report.pool_breakdown is not None:
+        payload["pool_breakdown"] = asdict(report.pool_breakdown)
     return payload
