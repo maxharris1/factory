@@ -15,6 +15,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+from lib import qa_fixture_db
 from lib import qa_trial_readiness as readiness
 from lib.qa_trial_readiness import (
     ArmReadinessReceipt,
@@ -1742,3 +1743,129 @@ def test_evidence_root_claimed_by_another_run(tmp_path: Path, monkeypatch: pytes
     assert list(root.iterdir()) == [root / "sentinel"]
     assert not receipt.paths.evidence_root_fresh
     assert not receipt.evidence.collected
+
+
+def _arm_paths(tmp_path: Path, workspace: str, db: str, evidence: str) -> WorkspacePaths:
+    return WorkspacePaths(*(str(tmp_path / part) for part in (workspace, db, evidence)), True)
+
+
+def _shared(field: str, code: str = "shared_workspace") -> tuple[ReadinessRefusal, ...]:
+    return tuple(refusal(code, f"paths.{field}", provider) for provider in PROVIDERS)
+
+
+@pytest.mark.parametrize(
+    "claude, cursor, expected",
+    [
+        (("a/ws", "a/db", "a/ev"), ("a/ws", "b/db", "b/ev"), _shared("workspace_root")),
+        (("a/ws", "s/db", "a/ev"), ("b/ws", "s/db", "b/ev"), _shared("datastore_root")),
+        (("a/ws", "a/db", "s/ev"), ("b/ws", "b/db", "s/ev"), _shared("evidence_root", "reused_evidence_root")),
+        (("a/ws", "s/db", "a/ev"), ("b/ws", "s/db/inner", "b/ev"), _shared("datastore_root")),
+        (("a/ws", "s/db/inner", "a/ev"), ("b/ws", "s/db", "b/ev"), _shared("datastore_root")),
+        (
+            ("a/ws", "a/db", "a/ev"),
+            ("b/ws", "b/db", "a/ws/ev"),
+            (
+                refusal("shared_workspace", "paths.workspace_root", CLAUDE),
+                refusal("shared_workspace", "paths.evidence_root", CURSOR),
+            ),
+        ),
+        (("a/ws", "a/db", "a/ev"), ("b/ws", "link-db", "b/ev"), _shared("datastore_root")),
+        (("a/ws", "missing/db", "a/ev"), ("b/ws", "link-missing", "b/ev"), _shared("datastore_root")),
+        (
+            ("a/ws", "a/db", "a/ev"),
+            ("link-ws/child", "b/db", "b/ev"),
+            _shared("workspace_root"),
+        ),
+    ],
+    ids=[
+        "same-workspace",
+        "same-datastore",
+        "same-evidence",
+        "datastore-nested-in-peer",
+        "peer-datastore-nested",
+        "evidence-in-peer-workspace",
+        "symlink-to-peer-datastore",
+        "dangling-symlink-to-peer-datastore",
+        "symlinked-parent-into-peer-workspace",
+    ],
+)
+def test_cross_arm_overlap_refuses(tmp_path: Path, claude, cursor, expected) -> None:
+    for name in ("a/ws", "a/db", "a/ev"):
+        (tmp_path / name).mkdir(parents=True, exist_ok=True)
+    (tmp_path / "link-db").symlink_to(tmp_path / "a/db")
+    (tmp_path / "link-missing").symlink_to(tmp_path / "missing/db")
+    (tmp_path / "link-ws").symlink_to(tmp_path / "a/ws")
+    pair = fixture_pair()
+    pair[CLAUDE] = replace(pair[CLAUDE], paths=_arm_paths(tmp_path, *claude))
+    pair[CURSOR] = replace(pair[CURSOR], paths=_arm_paths(tmp_path, *cursor))
+    report = check(pair, target="fixture")
+    assert report.capable is False
+    assert report.refusals == expected
+
+
+@pytest.mark.parametrize(
+    "claude, cursor",
+    [
+        (("x/arm", "x/arm-db", "x/arm-ev"), ("x/arm2", "x/arm2-db", "x/arm2-ev")),
+        (("ws", "db", "ev"), ("ws-db", "db2", "ev2")),
+    ],
+)
+def test_cross_arm_sibling_prefix_paths_pass(tmp_path: Path, claude, cursor) -> None:
+    pair = fixture_pair()
+    pair[CLAUDE] = replace(pair[CLAUDE], paths=_arm_paths(tmp_path, *claude))
+    pair[CURSOR] = replace(pair[CURSOR], paths=_arm_paths(tmp_path, *cursor))
+    report = check(pair, target="fixture")
+    assert report.capable is True
+    assert report.refusals == ()
+
+
+def test_cross_arm_overlap_skips_already_refused_root(tmp_path: Path) -> None:
+    pair = fixture_pair()
+    for provider in PROVIDERS:
+        pair[provider] = _replace_nested(pair[provider], "paths.datastore_root", "relative")
+    report = check(pair, target="fixture")
+    assert report.refusals == _shared("datastore_root", "invalid_field")
+
+
+@pytest.mark.parametrize("mutated", PROVIDERS)
+def test_two_arm_cross_isolation(tmp_path: Path, mutated: str) -> None:
+    receipts = {provider: _demonstrate(provider, tmp_path) for provider in PROVIDERS}
+    report = check(receipts, target="fixture")
+    assert report.capable is True
+    assert report.refusals == ()
+
+    handles = {
+        provider: qa_fixture_db.claim(
+            arm.paths.datastore_root,
+            "fixture.sqlite",
+            lane=f"{provider}-readiness",
+            run_id=f"readiness-{DEMO_REVISION[:12]}",
+        )
+        for provider, arm in receipts.items()
+    }
+    (peer,) = (provider for provider in PROVIDERS if provider != mutated)
+
+    def workspace_files(provider: str) -> dict[Path, bytes]:
+        root = Path(receipts[provider].paths.workspace_root)
+        return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    baseline = qa_fixture_db.aggregate(handles[mutated])
+    peer_aggregate = qa_fixture_db.aggregate(handles[peer])
+    peer_files = workspace_files(peer)
+
+    with qa_fixture_db.open_readwrite(handles[mutated]) as conn:
+        conn.execute("UPDATE readiness_items SET state = ? WHERE id = 1", ("mutated",))
+        conn.execute("INSERT INTO readiness_items (id, control_id, state) VALUES (?, ?, ?)", (9, "x", "extra"))
+        conn.execute("DELETE FROM readiness_items WHERE id = 2")
+        conn.commit()
+    (Path(receipts[mutated].paths.workspace_root) / "scratch.txt").write_bytes(b"arm-local change")
+
+    assert qa_fixture_db.aggregate(handles[mutated]) != baseline
+    assert qa_fixture_db.aggregate(handles[peer]) == peer_aggregate
+    assert workspace_files(peer) == peer_files
+
+    qa_fixture_db.restore(handles[mutated])
+    assert qa_fixture_db.aggregate(handles[mutated]) == baseline
+    assert qa_fixture_db.snapshot_aggregate(handles[mutated]) == baseline
+    assert qa_fixture_db.aggregate(handles[peer]) == peer_aggregate
+    assert workspace_files(peer) == peer_files
