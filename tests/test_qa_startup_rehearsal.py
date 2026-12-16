@@ -395,3 +395,89 @@ def test_cli_recovers_once_when_doctor_prints_undecodable_bytes(tmp_path):
     assert json.loads(raw)["recovery_attempts"] == 1
     assert line.startswith("BLOCKED failure_class=setup stage=doctor: ")
     assert (tmp_path / "worktree" / "recovered").exists()
+
+
+_CANNED = """\
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(8)
+while True:
+    c, _ = s.accept()
+    c.recv(65536)
+    c.sendall(bytes.fromhex(sys.argv[2]))
+    c.close()
+"""
+
+
+@pytest.mark.parametrize("response, ready", [
+    (b"HTTP/1.1 103 Early Hints\r\nLink: </main.css>\r\n\r\n", False),
+    (b"HTTP/1.1 103 Early Hints\r\nLink: </main.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nxx", False),
+    (b"HTTP/1.0 200 OK\r\n", False),
+    (b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r", False),
+    (b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n" + b"x" * 20, True),
+    (b"HTTP/1.0 204 No Content\r\n\r\n", True),
+    (b"HTTP/1.0 404 Not Found\r\nContent-Length: 2\r\n\r\nno", True),
+    (b"HTTP/1.0 200 OK\r\n\r\nclose-delimited", True),
+])
+def test_default_health_check_needs_complete_headers_and_final_response(tmp_path, response, ready):
+    target, port = make_repo(tmp_path), free_port()
+    (tmp_path / "lane.py").write_text(_CANNED)
+    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {response.hex()}"
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=time.time() + 3,
+                                           lane=dict(boot=boot, doctor=[], base_url=f"http://127.0.0.1:{port}/")))
+        result = run_candidate_startup(spec)
+        accepted = [r.phase for r in collector.observed() if r.accepted]
+    assert (result.status == "READY") is ready, result
+    assert ("ready" in accepted, "doctor-passed" in accepted) == (ready, ready)
+
+
+_RETRIED = """\
+import socket, sys, threading, time
+from pathlib import Path
+port, retried, gap = int(sys.argv[1]), Path(sys.argv[2]), float(sys.argv[3])
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+def serve(c, first):
+    c.recv(65536)
+    if first:
+        c.sendall(b"HTTP/1.0 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok")
+    elif not retried.exists():
+        c.sendall(b"HTTP/1.0 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\n")
+    else:
+        c.sendall(b"HTTP/1.0 200 OK\\r\\nContent-Length: 9\\r\\n\\r\\n")
+        for _ in range(9):
+            time.sleep(gap)
+            c.sendall(b"x")
+    c.close()
+first = True
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=serve, args=(c, first), daemon=True).start()
+    first = False
+"""
+
+
+@pytest.mark.parametrize("gap, ready", [(1.0, False), (0.0, True)])
+def test_default_health_recheck_is_bounded_by_the_deadline(tmp_path, gap, ready):
+    target, port = make_repo(tmp_path), free_port()
+    (tmp_path / "lane.py").write_text(_RETRIED)
+    retried = tmp_path / "worktree" / "retried"
+    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {retried} {gap}"
+    started = time.time()
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), deadline_epoch=started + 2,
+                                           lane=dict(boot=boot, doctor=[], recover="touch retried",
+                                                     base_url=f"http://127.0.0.1:{port}/")))
+        result = run_candidate_startup(spec)
+        accepted = [r.phase for r in collector.observed() if r.accepted]
+    elapsed = time.time() - started
+    assert retried.exists() and result.recovery_attempts == 1, result
+    assert (result.status == "READY") is ready and accepted.count("doctor-failed") == 1, result
+    assert ("doctor-passed" in accepted) is ready
+    if not ready:
+        assert result.stage == "doctor" and elapsed < 4, (elapsed, result)

@@ -5,20 +5,21 @@ import json
 import os
 import re
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from email import policy
 from email.parser import BytesParser
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock, Thread
 from types import MappingProxyType
 from typing import Any, Literal, Mapping
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -334,44 +335,89 @@ def _serving_pids(local: tuple[str, int], remote: tuple[str, int]) -> set[int]:
     return pids
 
 
-def _answers(url: str) -> bool:
-    """Whether `url` sends a whole response, error statuses included."""
-    try:
-        with urlopen(url, timeout=5) as response:
-            response.read()
-        return True
-    except HTTPError as exc:
-        try:
-            exc.read()
-            return True
-        except (OSError, HTTPException):
-            return False
-        finally:
-            exc.close()
-    except (URLError, OSError, HTTPException, ValueError):
-        return False
+_STATUS = re.compile(rb"HTTP/[0-9]+\.[0-9]+ ([1-5][0-9][0-9])(?: |$)")
 
 
-def _probe(url: str) -> tuple[bool, set[int]]:
-    """Whether the http `url` sends a whole response, and the pids that served that exact connection."""
-    parts = urlsplit(url)
-    conn = HTTPConnection(parts.hostname, parts.port or 80, timeout=5)
-    try:
-        conn.connect()
-        local, remote = _norm(conn.sock.getsockname()), _norm(conn.sock.getpeername())
-        pids: set[int] = set()
-        for _ in range(20):
-            pids = _serving_pids(local, remote)
-            if pids:
+def _whole(data: bytes, closed: bool) -> bool:
+    """Whether `data` holds complete headers and a complete final HTTP response."""
+    pos = 0
+    while True:
+        status, length, chunked = b"", None, False
+        while True:
+            end = data.find(b"\n", pos)
+            if end < 0:
+                return False
+            line, pos = data[pos:end].removesuffix(b"\r"), end + 1
+            if not status:
+                match = _STATUS.match(line)
+                if match is None:
+                    return False
+                status = match.group(1)
+            elif not line:
                 break
-            time.sleep(0.1)
-        conn.request("GET", (parts.path or "/") + ("?" + parts.query if parts.query else ""))
-        conn.getresponse().read()
-        return True, pids
-    except (OSError, HTTPException, ValueError):
+            elif not status.startswith(b"1"):
+                name, _, value = line.partition(b":")
+                name, value = name.strip().lower(), value.strip()
+                if name == b"content-length":
+                    if not value.isdigit() or length not in (None, int(value)):
+                        return False
+                    length = int(value)
+                elif name == b"transfer-encoding":
+                    if not value:
+                        return False
+                    chunked = True
+        if not status.startswith(b"1"):
+            break
+    if status in (b"204", b"304"):
+        return True
+    return len(data) - pos >= length if length is not None and not chunked else closed
+
+
+def _probe(url: str, budget: float, attribute: bool = False) -> tuple[bool, set[int]]:
+    """Whether `url` sends a whole response within `budget` seconds, and, if `attribute`, the pids serving it."""
+    deadline = time.monotonic() + budget
+    parts = urlsplit(url)
+    https = parts.scheme == "https"
+    try:
+        sock = socket.create_connection((parts.hostname, parts.port or (443 if https else 80)), timeout=budget)
+    except (OSError, ValueError):
+        return False, set()
+    pids: set[int] = set()
+    try:
+        if attribute:
+            local, remote = _norm(sock.getsockname()), _norm(sock.getpeername())
+            while not pids and time.monotonic() < deadline:
+                pids = _serving_pids(local, remote)
+                if not pids:
+                    time.sleep(0.1)
+        if https:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)
+        target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        sock.sendall(f"GET {target} HTTP/1.1\r\nHost: {parts.netloc}\r\nConnection: close\r\n\r\n".encode())
+        data = b""
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False, set()
+            sock.settimeout(left)
+            chunk = sock.recv(65536)
+            data += chunk
+            if _whole(data, not chunk):
+                return True, pids
+            if not chunk:
+                return False, set()
+    except (OSError, ValueError):
         return False, set()
     finally:
-        conn.close()
+        sock.close()
+
+
+def _budget(spec: StartupSpec) -> float:
+    return min(5.0, _remaining(spec))
+
+
+def _answers(spec: StartupSpec) -> bool:
+    return _probe(spec.lane.base_url, _budget(spec))[0]
 
 
 def _started(pgid: int, pid: int) -> bool:
@@ -385,9 +431,9 @@ def _started(pgid: int, pid: int) -> bool:
     return False
 
 
-def _owned_answer(url: str, pgid: int) -> tuple[bool, bool]:
-    """Whether `url` answers whole, and whether a process `pgid` started served that answer."""
-    answered, pids = _probe(url)
+def _owned_answer(spec: StartupSpec, pgid: int) -> tuple[bool, bool]:
+    """Whether the lane answers whole, and whether a process `pgid` started served that answer."""
+    answered, pids = _probe(spec.lane.base_url, _budget(spec), attribute=True)
     return answered, answered and bool(pids) and all(_started(pgid, pid) for pid in pids)
 
 
@@ -418,7 +464,7 @@ def _sh(spec: StartupSpec, command: str) -> subprocess.CompletedProcess | None:
 
 def _doctor(spec: StartupSpec) -> str | None:
     if not spec.lane.doctor:
-        return None if _answers(spec.lane.base_url) else f"{spec.lane.base_url} did not answer"
+        return None if _answers(spec) else f"{spec.lane.base_url} did not answer"
     for command in spec.lane.doctor:
         proc = _sh(spec, command)
         if proc is None:
@@ -437,11 +483,11 @@ def _boot(run: _Run) -> None:
 
     def answer(pgid: int) -> tuple[bool, bool]:
         if not loopback:
-            answered = _answers(lane.base_url)
+            answered = _answers(spec)
             return answered, answered
         if parts.scheme != "http":
-            return _answers(lane.base_url), False
-        return _owned_answer(lane.base_url, pgid)
+            return _answers(spec), False
+        return _owned_answer(spec, pgid)
 
     recorded = owner.read_text().splitlines() if owner.exists() else []
     if len(recorded) == 2 and recorded[0] == identity and recorded[1].isdigit():
@@ -451,7 +497,7 @@ def _boot(run: _Run) -> None:
             return
         _stop(pgid)
         owner.unlink()
-    if loopback and _answers(lane.base_url):
+    if loopback and _answers(spec):
         raise _Blocked("boot", f"something this lane did not start already answers at {lane.base_url}")
 
     unowned = (f"cannot tell which process answers https at {lane.base_url}; give the lane an http base_url"
