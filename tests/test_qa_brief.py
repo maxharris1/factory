@@ -208,19 +208,19 @@ def brief_block(brief: str, section: str, index: int = 0) -> str:
 
 def run_brief_block(
     brief: str, section: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
-    errexit: bool = True,
+    errexit: bool = True, shell: str = "bash",
 ) -> subprocess.CompletedProcess[str]:
-    return run_script(brief_block(brief, section), cwd, paths, env=env, timeout=timeout, errexit=errexit)
+    return run_script(brief_block(brief, section), cwd, paths, env=env, timeout=timeout, errexit=errexit, shell=shell)
 
 
 def run_script(
     block: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
-    errexit: bool = True,
+    errexit: bool = True, shell: str = "bash",
 ) -> subprocess.CompletedProcess[str]:
     for old, new in paths.items():
         block = block.replace(old, str(new))
     return subprocess.run(
-        ["bash", *(["-e"] if errexit else []), "-c", block],
+        [shell, *(["-e"] if errexit else []), "-c", block],
         cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
     )
 
@@ -1004,10 +1004,27 @@ def _launches(tmp_path: Path) -> list[int]:
     return [int(line) for line in log.read_text().split()] if log.exists() else []
 
 
-def test_boot_that_hangs_and_ignores_sigterm_is_killed_after_the_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def _without(tmp_path: Path, env: dict[str, str], *names: str) -> dict[str, str]:
+    bin_dir = tmp_path / "filtered-bin"
+    bin_dir.mkdir()
+    for folder in env["PATH"].split(os.pathsep):
+        for tool in Path(folder).glob("*") if Path(folder).is_dir() else ():
+            if tool.name not in names and not (bin_dir / tool.name).exists() and os.access(tool, os.X_OK):
+                (bin_dir / tool.name).symlink_to(tool)
+    return {**env, "PATH": str(bin_dir)}
+
+
+def _dead(pid: int) -> bool:
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return not _alive(pid) or state.startswith("Z")
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+def test_boot_that_hangs_and_ignores_sigterm_is_killed_within_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str,
 ) -> None:
-    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 2)
+    wait = 4
+    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", wait)
     port, pid, child = free_port(), tmp_path / "boot.pid", tmp_path / "child.pid"
     facts = _with_startup(verify=None, lane_config=replace(
         QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
@@ -1019,17 +1036,35 @@ def test_boot_that_hangs_and_ignores_sigterm_is_killed_after_the_wait(
     try:
         proc = run_brief_block(
             render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt",
-            {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=recording_env(tmp_path), timeout=30,
+            {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=recording_env(tmp_path), timeout=30, shell=shell,
         )
-        elapsed = time.monotonic() - started
+        returned = time.monotonic() - started
 
-        assert proc.returncode == 1 and "no answer within 2 seconds" in proc.stderr, proc
-        assert elapsed < 2 + 7 + 0.8 + 3, elapsed
+        assert proc.returncode == 1 and f"no answer within {wait} seconds" in proc.stderr, proc
+        assert returned < wait, returned
+        time.sleep(max(0.0, started + wait - time.monotonic()))
+        assert _dead(int(pid.read_text()))
+        assert _dead(int(child.read_text()))
         assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
-        assert _gone(int(pid.read_text()))
-        assert _gone(int(child.read_text()))
     finally:
         _kill_all(*(int(p.read_text()) for p in (pid, child) if p.exists()))
+
+
+def test_boot_fails_safely_without_a_way_to_make_a_process_group(tmp_path: Path) -> None:
+    port, launched = free_port(), tmp_path / "launched"
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
+        boot=f"touch {launched}; sleep 300",
+    ))
+    (tmp_path / "wt").mkdir()
+
+    proc = run_brief_block(
+        render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt", {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"},
+        env=_without(tmp_path, recording_env(tmp_path), "setsid", "perl"), timeout=30,
+    )
+
+    assert proc.returncode == 1 and "the boot command failed" in proc.stderr and "perl" in proc.stderr, proc
+    assert not launched.exists()
 
 
 @pytest.mark.parametrize("outcome", ["recovered", "blocked"])
@@ -1743,7 +1778,7 @@ _RESET_DIAL = (
 def test_boot_probe_handles_reset_after_declared_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: str, ready: bool,
 ) -> None:
-    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 2)
+    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 3)
     with _probe(tmp_path, "ss") as probe:
         (tmp_path / "fake" / "bash").write_text(_RESET_DIAL)
         (tmp_path / "fake" / "bash").chmod(0o755)
@@ -1758,7 +1793,7 @@ def test_boot_probe_handles_reset_after_declared_body(
             assert owner.exists()
             assert (tmp_path / "posted").read_text().splitlines() == ["boot", "ready"]
         else:
-            assert booted.returncode == 1 and "no answer within 2 seconds" in booted.stderr, booted
+            assert booted.returncode == 1 and "no answer within 3 seconds" in booted.stderr, booted
             assert not owner.exists()
             assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
 

@@ -58,20 +58,20 @@ started() {
   done; return 1
 }
 ours() { n=; for q in $O; do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }
-stop() { for s in TERM 0 0 0 KILL; do { kill -$s -- "-$1" || kill -$s "$1"; } 2>/dev/null || return 0; [ $s = KILL ] || sleep 0.2; done; }
+stop() { for s in TERM 0 0 0 KILL; do kill -$s -$1 2>/dev/null || return 0; [ $s = KILL ] || sleep 0.2; done; }
 if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = 'qa-run-7 3 1 9b8a7c6d5e4f3021fedcba9876543210abcdef01' ]; then
   if answers && ours "$(sed -n 2p "$S/owner")" && sh -c 'bash scripts/qa/doctor.sh' && sh -c 'curl --fail http://127.0.0.1:8080/health'; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi
   stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1
 fi
 if answers; then echo 'something this lane did not start already answers at http://127.0.0.1:8080' >&2; exit 1; fi
 T=$(date +%s)
-launch() {
-  if command -v setsid >/dev/null; then exec setsid "$@"; fi
-  if command -v perl >/dev/null; then exec perl -e 'setpgrp(0, 0); exec @ARGV or die "$!\n"' "$@"; fi
-  exec "$@"
-}
+launch() { command -v setsid >/dev/null && exec setsid "$@"; exec perl -e 'setpgrp; exec @ARGV' "$@"; }
 launch sh -c 'bash scripts/qa/boot-lane.sh' </dev/null >"$S/boot.log" 2>&1 &
 P=$!
+( trap 'kill $w 2>&- || :' TERM; sleep 178 & w=$!; wait $w && stop $P ) &
+G=$!
+expired() { { kill $G; wait $G; } 2>/dev/null || return 0; echo "no answer within 180 seconds:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1; }
+trap expired EXIT
 while :; do
   if answers; then ours "$P" && break; stop "$P"; echo 'something this lane did not start answers at http://127.0.0.1:8080' >&2; exit 1; fi
   if ! kill -0 "$P" 2>/dev/null; then
@@ -79,13 +79,11 @@ while :; do
       if answers && ! ours "$P"; then echo 'something this lane did not start answers at http://127.0.0.1:8080' >&2; exit 1; fi
       break
     fi
-    echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1
-  fi
-  if [ $(($(date +%s) - T)) -ge 180 ]; then
-    stop "$P"; echo "no answer within 180 seconds:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1
+    expired; echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1
   fi
   sleep 1
 done
+expired
 printf '%s\n' 'qa-run-7 3 1 9b8a7c6d5e4f3021fedcba9876543210abcdef01' "$P" > "$S/owner"
 echo "boot_seconds=$(($(date +%s) - T))"
 )
