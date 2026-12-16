@@ -960,6 +960,9 @@ _FAKE_PROBE_CURL = (
     '  fi\n'
     'done\n'
     '[ -s "$LANE" ] && [ -f "$ANSWER" ] || exit 7\n'
+    'if [ -f "$FLIP" ]; then\n'
+    '  n=$(cat "$FLIP"); [ "$n" -le 1 ] && cat "$FLIP.rows" > "$ROWS" && rm "$FLIP" || echo $((n - 1)) > "$FLIP"\n'
+    'fi\n'
     'cat "$ANSWER"\n'
 )
 _FAKE_SS = (
@@ -1031,7 +1034,7 @@ def _probe(tmp_path: Path, backend: str) -> Iterator[_Probe]:
             (tools / tool).symlink_to(found)
     env = {
         "PATH": f"{fake}:{tools}", "LOG": str(tmp_path / "posted"), "LANE": str(tmp_path / "lane.pid"),
-        "ANSWER": str(tmp_path / "answer"), "ROWS": str(tmp_path / "rows"),
+        "ANSWER": str(tmp_path / "answer"), "ROWS": str(tmp_path / "rows"), "FLIP": str(tmp_path / "flip"),
     }
     stranger = subprocess.Popen(["sleep", "60"])
     try:
@@ -1126,6 +1129,53 @@ def test_replay_rechecks_the_answering_family(
         assert _alive(probe.stranger.pid)
         assert _gone(probe.lane_pid()) is not reused
         assert (tmp_path / "swarm" / "startup-1" / "owner").exists() is reused
+
+
+_HANDOVER = {
+    "ss": ("[::1]:{port} stranger", "127.0.0.1:{port} stranger", "[::]:{port} lane"),
+    "lsof": ("[::1]:{port} stranger IPv6", "127.0.0.1:{port} stranger IPv4", "*:{port} lane IPv6"),
+}
+
+
+def _hand_over(probe: _Probe, probes: int) -> None:
+    rows = [row.format(port=probe.port).replace("stranger", str(probe.stranger.pid)) for row in _HANDOVER[probe.backend]]
+    (probe.root / "rows").write_text("\n".join(rows) + "\n")
+    (probe.root / "flip.rows").write_text("\n".join(rows[1:]) + "\n")
+    (probe.root / "flip").write_text(str(probes))
+    probe.answer("::1")
+
+
+@pytest.mark.parametrize("backend", ["ss", "lsof"])
+def test_boot_fails_closed_when_the_answering_listener_changes_during_the_probe(tmp_path: Path, backend: str) -> None:
+    with _probe(tmp_path, backend) as probe:
+        _hand_over(probe, probes=2)
+        facts, block = _probe_brief(probe)
+        booted = _run_probe_boot(probe, facts, block)
+
+        assert booted.returncode == 1 and "did not start answers" in booted.stderr, booted
+        assert "boot_seconds" not in booted.stdout
+        assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+        assert _alive(probe.stranger.pid) and _gone(probe.lane_pid())
+
+
+@pytest.mark.parametrize("backend", ["ss", "lsof"])
+def test_replay_fails_closed_when_the_answering_listener_changes_during_the_probe(
+    tmp_path: Path, backend: str,
+) -> None:
+    with _probe(tmp_path, backend) as probe:
+        (probe.root / "rows").write_text(_HANDOVER[backend][2].format(port=probe.port) + "\n")
+        probe.answer("::1")
+        facts, block = _probe_brief(probe)
+        assert _run_probe_boot(probe, facts, block).returncode == 0
+
+        _hand_over(probe, probes=1)
+        again = _run_probe_boot(probe, facts, block)
+
+        assert again.returncode == 1 and "reused" not in again.stdout, again
+        assert "did not start already answers" in again.stderr
+        assert (tmp_path / "boots").read_text() == "booted\n"
+        assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+        assert _alive(probe.stranger.pid) and _gone(probe.lane_pid())
 
 
 class _V6OnlyServer(ThreadingHTTPServer):

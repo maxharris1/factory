@@ -64,12 +64,12 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 | QA report unavailable | reviewer, adapter | 8157/8533 · 8111/8486 · 8140/8516 · 8137/8513 | 7681/8095 · 7645/8058 · 7673/8087 · 7670/8084 |
 | builder root unavailable | none | 4813/5066 · 4806/5061 · 4813/5066 · 4813/5066 | 4548/4839 · 4541/4834 · 4548/4839 · 4548/4839 |
 | reviewer root unavailable | none | 5629/5984 · 5621/5978 · 5629/5984 · 5629/5984 | 5214/5607 · 5206/5601 · 5214/5607 · 5214/5607 |
-| QA head | verify-live | 14477 | 17030 |
-| QA head-fallback | none | 13901 | 16625 |
-| QA regression | verify-live | 14518 | 17071 |
-| QA regression-fallback | none | 13942 | 16666 |
-| QA base-check | verify-live | 14527 | 17080 |
-| QA base-check-fallback | none | 13951 | 16675 |
+| QA head | verify-live | 14477 | 17087 |
+| QA head-fallback | none | 13901 | 16682 |
+| QA regression | verify-live | 14518 | 17128 |
+| QA regression-fallback | none | 13942 | 16723 |
+| QA base-check | verify-live | 14527 | 17137 |
+| QA base-check-fallback | none | 13951 | 16732 |
 | Driver question | none | 1938 | 3324 |
 | Intake and triage wake | orchestrator | 862 | 862 |
 | Fresh upkeep pass | maintenance | 1304 | 1658 |

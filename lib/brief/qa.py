@@ -491,7 +491,8 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
     return "\n".join((
         "(",
         f'S={_startup_folder(facts)}; mkdir -p "$S"',
-        f"answers() {{ A=$(curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{{remote_ip}}' {url} 2>/dev/null); }}",
+        f"answers() {{ {'L=$(rows); ' if loopback else ''}"
+        f"A=$(curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{{remote_ip}}' {url} 2>/dev/null); }}",
         'stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }',
         *((
             'pick() { awk -v A="$A" \'A != "" { a = $1; sub(/:[0-9]+$/, "", a); gsub(/\\[|\\]/, "", a); '
@@ -499,11 +500,11 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
             'else if (v4 && (a == "0.0.0.0" || (a == "*" && $3 == "IPv4"))) r = 2; else if (v4 && a == "*") r = 1; '
             'else if (!v4 && (a == "::" || (a == "*" && $3 != "IPv4"))) r = 2; '
             'if (r > b) { b = r; s = "" } if (r && r == b) s = s " " $2 } END { print s }\'; }',
-            "listeners() {",
+            "rows() {",
             f"  if command -v ss >/dev/null; then ss -Hltnp 'sport = :{port}' 2>/dev/null | awk '{{ n = split($0, a, "
-            '"pid="); if (n < 2) print $4, 0; for (i = 2; i <= n; i++) { sub(/[^0-9].*/, "", a[i]); print $4, a[i] } }\' | pick',
+            '"pid="); if (n < 2) print $4, 0; for (i = 2; i <= n; i++) { sub(/[^0-9].*/, "", a[i]); print $4, a[i] } }\'',
             f"  else lsof -nP -iTCP:{port} -sTCP:LISTEN -Fptn 2>/dev/null | awk '/^p/ {{ p = substr($0, 2) }} "
-            "/^t/ { t = substr($0, 2) } /^n/ { print substr($0, 2), p, t }' | pick; fi",
+            "/^t/ { t = substr($0, 2) } /^n/ { print substr($0, 2), p, t }'; fi",
             "}",
             "started() {",
             '  q=$2; while [ "${q:-1}" -gt 1 ]; do',
@@ -511,7 +512,10 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
             "    q=$(ps -o ppid= -p \"$q\" | tr -d ' ')",
             "  done; return 1",
             "}",
-            'ours() { n=; for q in $(listeners); do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }',
+            'ours() {',
+            '  s=$(printf \'%s\\n\' "$L" | pick); [ "$s" = "$(rows | pick)" ] || return 1',
+            '  n=; for q in $s; do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]',
+            "}",
         ) if loopback else ()),
         f'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = {owner} ]; then',
         f'  if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
