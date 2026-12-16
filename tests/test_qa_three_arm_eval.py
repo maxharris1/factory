@@ -79,6 +79,42 @@ def test_share_drift_beyond_tolerance_is_flagged():
     assert arms["claude"].within_drift is True
 
 
+def test_a_fallback_on_an_earlier_attempt_is_counted_and_keeps_its_assignment():
+    raw = three_arm.synthetic_cohort()
+    for ticket in raw["tickets"]:
+        if ticket["ticket"] == "claude-01":
+            ticket["attempts"][0]["served"] = "gemini"
+
+    live = three_arm.reconcile(three_arm.cohort_from_mapping(raw)).live
+    baseline = three_arm.reconcile(three_arm.cohort_from_mapping(three_arm.synthetic_cohort())).live
+
+    claude, gemini = live.arms["claude"], live.arms["gemini"]
+    assert (claude.assigned, claude.fallbacks, claude.served) == (30, 1, 31)
+    assert (gemini.served, gemini.served_attempts) == (29, baseline.arms["gemini"].served_attempts + 1)
+    assert claude.served_attempts == baseline.arms["claude"].served_attempts - 1
+    assert baseline.arms["claude"].fallbacks == 0
+
+
+def _first_live(raw, counts):
+    kept = []
+    for ticket in raw["tickets"]:
+        if ticket["stream"] == "live" and counts[ticket["assigned"]] > 0:
+            counts[ticket["assigned"]] -= 1
+            kept.append(ticket)
+    raw["tickets"] = kept
+    return raw
+
+
+@pytest.mark.parametrize("cursor, within", [(7, True), (8, False)])
+def test_largest_share_gap_is_inclusive(cursor, within):
+    raw = _first_live(three_arm.synthetic_cohort(), {"cursor": cursor, "claude": 4, "gemini": 4})
+    raw["criteria"]["max_share_drift"] = 1 / 15
+
+    arm = three_arm.reconcile(three_arm.cohort_from_mapping(raw)).live.arms["cursor"]
+
+    assert arm.within_drift is within
+
+
 @pytest.mark.parametrize("edit, message", [
     (lambda raw: raw["tickets"].append(dict(raw["tickets"][0])), "duplicate ticket"),
     (lambda raw: raw["tickets"][0]["attempts"][0].update(served=None), "returned attempt"),

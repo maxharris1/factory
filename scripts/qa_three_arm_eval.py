@@ -161,6 +161,7 @@ class ArmReconciliation:
     requested: int
     assigned: int
     served: int
+    served_attempts: int
     target_share: float | None
     assigned_share: float | None
     share_drift: float | None
@@ -205,6 +206,7 @@ def _reconcile_stream(tickets: list[Ticket], target_shares: dict[str, float] | N
                       max_share_drift: float) -> StreamReconciliation:
     requested = Counter(ticket.requested for ticket in tickets)
     served = Counter(ticket.served for ticket in tickets)
+    served_attempts = Counter(attempt.served for ticket in tickets for attempt in ticket.attempts)
     arms = {}
     for arm in ARMS:
         assigned = [ticket for ticket in tickets if ticket.assigned == arm]
@@ -215,12 +217,14 @@ def _reconcile_stream(tickets: list[Ticket], target_shares: dict[str, float] | N
         if target_shares is not None and tickets:
             target = target_shares[arm]
             share = len(assigned) / len(tickets)
-            drift = round(abs(share - target), 6)
-            within = drift <= max_share_drift
+            gap = abs(share - target)
+            within = gap <= max_share_drift or math.isclose(gap, max_share_drift)
+            drift = round(gap, 6)
         arms[arm] = ArmReconciliation(
             requested=requested[arm], assigned=len(assigned), served=served[arm],
+            served_attempts=served_attempts[arm],
             target_share=target, assigned_share=share, share_drift=drift, within_drift=within,
-            fallbacks=sum(ticket.served not in (None, arm) for ticket in assigned),
+            fallbacks=sum(any(a.served not in (None, arm) for a in ticket.attempts) for ticket in assigned),
             attempts=len(attempts), repeat_attempts=len(repeats),
             cost_usd=_cost(attempts), repeat_attempt_cost_usd=_cost(repeats),
             outcomes={outcome: outcomes[outcome] for outcome in OUTCOMES},
