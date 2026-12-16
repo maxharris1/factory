@@ -62,6 +62,30 @@ and the rest of the report stays the same.
   an association, and each cell is small. Treat a difference as a hypothesis.
   Test it prospectively over a fixed window before changing concurrency.
 
+### Which pool members accepted those attempts?
+
+Add `--pool-breakdown` alongside `--launch-spacing-seconds N` and supply the
+frozen `--progress` records. For each provider in the selected project, compare
+reports over settled launches with reports over settled accepted attempts.
+Only reports, timeouts and failures count as settled. A launch refusal counts
+only in the launch table. Cancellations, active attempts and unknown outcomes
+stay separate. An empty denominator gives `n/a` in text and `null` in JSON.
+Provider-confirmed starts remain unknown.
+
+The [breakdown](../lib/qa_lane_diagnosis.py) keeps a failed first assignment
+even when an environment retry succeeds. Later head attempts without a known
+retry number and base checks each have their own group. Within these groups,
+`pool-1/member-2` identifies an observed member within one pool configuration.
+Claude Cloud progress records must agree on a valid member label and show
+acceptance before the cutoff with an available observer. Missing, legacy or
+conflicting evidence goes to `unknown`.
+
+The [replay tests](../tests/test_qa_lane_diagnosis.py) check that adding a
+project or reversing input leaves the selected project's results unchanged.
+Aliases apply to one report. Member numbering restarts in each configuration.
+Never link identities across configurations, projects or windows. These
+observations cannot establish a cause or rank providers.
+
 ## How reliable and accurate was the assigned provider?
 
 Use [provider_report](../lib/qa_provider_eval.py) with a frozen fixture or SQLite
