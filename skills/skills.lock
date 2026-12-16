@@ -580,7 +580,7 @@ factory:
   factory-builder/SKILL.md: d48ae837c74af69ff343c1da17d2aeb482662d993c1198d7adf6ac93cab125f1
   factory-qa/SKILL.md: e5b632ada2106ce7a1a52cfd6b8f99afe2e769538f694ca1d579b0b5dbfe6664
   factory-reviewer/SKILL.md: 3a72d3ce61dcf13ee01c75a24609541205f161ef3984af6808d35a187b6340d4
-  feed-ticket/SKILL.md: cfa1a41b5d44ff4973bb54a7112d8207d55be6f2fae0b762aa6348b3247513d0
+  feed-ticket/SKILL.md: b65f93bf879ab34f199d7693316983364f2f5b9a710aa373c8c406e93c0963a5
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: ef5b8bdd7f11fd914d4b0d401cc3752223d0315902a99abc25aad0fd6d1cf917
@@ -588,7 +588,7 @@ factory:
   headless-plan/SKILL.md: 4c282bfd2c3fa235f9aec400b9e32e6171c0a90386e13f42fb38a4f9a8e36d5c
   headless-review/SKILL.md: d2dc95bedf1831153dc1262a224413f40bee51bc965604fe190e3eeedf43dd8d
   init-project/SKILL.md: f9e53b0239f54935e211feba7e140c143a57a02ccece5dffb5335dcb479e0bc7
-  orchestrator/SKILL.md: 68f79a2bf1ee82a4cae1b09e4aa482da87041a068c4fb255da0c0580d416a43f
+  orchestrator/SKILL.md: 4e62125d73ef63d797a99dde257569177bb0a817e2a5780660e8d983e6cd7aef
   verify-factory/SKILL.md: c6ad96e31a6dd9e9d0b05e21eede7a66c1fa9f74bdf0097658bb028ec66c74c7
   verify-factory/browser_errors.py: b1cdcf98fefc74c5e09e0907106b3f591954fed2d0d85df61f88e15a1c911fab
   verify-factory/features/README.md: 04077256744871575a774e19ab4356e287b0e5366ef8376bc5ff5619bd0e6c4b

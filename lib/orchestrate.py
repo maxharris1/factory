@@ -47,10 +47,26 @@ StopKind = Literal["refused", "stuck", "blocked", "capped", "abandoned"]
 STOPS: tuple[StopKind, ...] = ("refused", "stuck", "blocked", "capped", "abandoned")
 StopActionKind = Literal["retry", "go", "replan", "escalate"]
 STOP_ACTIONS: tuple[StopActionKind, ...] = ("retry", "go", "replan", "escalate")
-StopTrigger = Literal["stuck", "blocked", "repeat-block", "capped"]
-STOP_TRIGGERS: tuple[StopTrigger, ...] = ("stuck", "blocked", "repeat-block", "capped")
+StopTrigger = Literal["stuck", "blocked", "repeat-block", "capped", "awaiting-ok"]
+STOP_TRIGGERS: tuple[StopTrigger, ...] = (
+    "stuck",
+    "blocked",
+    "repeat-block",
+    "capped",
+    "awaiting-ok",
+)
+HeldIntent = Literal["request-changes", "approve", "overrule"]
+HELD_INTENTS: tuple[HeldIntent, ...] = ("request-changes", "approve", "overrule")
+RequestOrigin = Literal["factory", "relayed-factory", "owner", "ambiguous"]
+REQUEST_ORIGINS: tuple[RequestOrigin, ...] = (
+    "factory",
+    "relayed-factory",
+    "owner",
+    "ambiguous",
+)
 RepeatOwner = Literal["factory", "max"]
 StopCommand = Literal["orch retry", "kind=retry", "/go", "kind=go"]
+_FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _ORDERED_MARKER = re.compile(r"^\d{1,9}(?=[.)])")
 _BACKTICK_FENCE = re.compile(r"^`{3,}[^`]*$")
 _OPENER_CHARACTERS = frozenset("-+*_=#>~<[")
@@ -879,6 +895,11 @@ def decide_stop_action(
     trusted_senders: Sequence[str] = (),
     approver_senders: Sequence[str] = (),
     max_senders: Sequence[str] = (),
+    held_intent: HeldIntent | None = None,
+    request_origin: RequestOrigin | None = None,
+    held_head: str | None = None,
+    target_head: str | None = None,
+    request_text: str | None = None,
 ) -> StopActionDecision:
     if stop not in STOP_TRIGGERS:
         raise OrchestrateError(f"unknown stop {stop!r}")
@@ -900,9 +921,48 @@ def decide_stop_action(
     ):
         if not isinstance(flag_value, bool):
             raise OrchestrateError(f"{flag_name} must be a boolean")
+    has_held_args = any(
+        value is not None
+        for value in (held_intent, request_origin, held_head, target_head, request_text)
+    )
+    if stop != "awaiting-ok" and has_held_args:
+        raise OrchestrateError("held-PR options are only valid for awaiting-ok")
     trusted = _sender_names(trusted_senders, "trusted_senders")
     approvers = _sender_names(approver_senders, "approver_senders")
     max_names = _sender_names(max_senders, "max_senders")
+
+    if stop == "awaiting-ok":
+        if held_intent is not None and (
+            not isinstance(held_intent, str) or held_intent not in HELD_INTENTS
+        ):
+            raise OrchestrateError(
+                "held_intent must be 'request-changes', 'approve', or 'overrule'"
+            )
+        if request_origin is not None and (
+            not isinstance(request_origin, str) or request_origin not in REQUEST_ORIGINS
+        ):
+            raise OrchestrateError(
+                "request_origin must be 'factory', 'relayed-factory', 'owner', or 'ambiguous'"
+            )
+        checked_held_head = _validate_sha(held_head, "held_head")
+        checked_target_head = _validate_sha(target_head, "target_head")
+        if request_text is not None and not isinstance(request_text, str):
+            raise OrchestrateError("request_text must be a string")
+        return _decide_held_action(
+            tickets=tickets,
+            retries=retries,
+            max_retries=max_retries,
+            github_app_enabled=github_app_enabled,
+            adds_round=adds_round,
+            survived_replan=survived_replan,
+            trusted=trusted,
+            approvers=approvers,
+            max_names=max_names,
+            held_intent=held_intent,
+            request_origin=request_origin,
+            held_head=checked_held_head,
+            target_head=checked_target_head,
+        )
 
     if stop == "repeat-block" and repeat_for == "max":
         return StopActionDecision("escalate", None, None, False, "repeat-block is marked for=max")
@@ -967,6 +1027,126 @@ def decide_stop_action(
     return StopActionDecision(
         "replan", None, None, False, "no authorized non-Max sender for Linear go"
     )
+
+
+def _validate_sha(value: str | None, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise OrchestrateError(f"{label} must be a 40-hex commit SHA")
+    cleaned = value.strip()
+    if not _FULL_SHA.fullmatch(cleaned):
+        raise OrchestrateError(f"{label} must be a 40-hex commit SHA")
+    return cleaned
+
+
+def _decide_held_action(
+    *,
+    tickets: Literal["github", "linear"],
+    retries: int,
+    max_retries: int,
+    github_app_enabled: bool,
+    adds_round: bool,
+    survived_replan: bool,
+    trusted: tuple[str, ...],
+    approvers: tuple[str, ...],
+    max_names: tuple[str, ...],
+    held_intent: HeldIntent | None,
+    request_origin: RequestOrigin | None,
+    held_head: str | None,
+    target_head: str | None,
+) -> StopActionDecision:
+    def escalate(reason: str) -> StopActionDecision:
+        return StopActionDecision("escalate", None, None, False, reason)
+
+    head_mismatch = (
+        held_head is not None
+        and target_head is not None
+        and held_head.casefold() != target_head.casefold()
+    )
+    if held_intent is None:
+        return escalate("awaiting-ok holds for owner approval; no factory change request specified")
+    if held_intent == "approve":
+        if head_mismatch:
+            return escalate(
+                "owner approval is bound to the exact held head; mismatched head cannot approve a different revision"
+            )
+        if request_origin in ("factory", "relayed-factory"):
+            return escalate(
+                "factory advice cannot approve a held PR; owner approval requires explicit owner /ok for the held head"
+            )
+        return escalate("owner-only approval on awaiting-ok; factory never posts /ok or approval")
+    if held_intent == "overrule":
+        if head_mismatch:
+            return escalate(
+                "owner overrule is bound to the exact held head; mismatched head cannot apply to a different revision"
+            )
+        if request_origin in ("factory", "relayed-factory"):
+            return escalate(
+                "factory advice cannot overrule a held PR; overrule is an owner-only decision"
+            )
+        return escalate("owner-only overrule on awaiting-ok; never posted via a factory route")
+    if request_origin in (None, "ambiguous"):
+        return escalate(
+            "ambiguous change-request origin on awaiting-ok; cannot infer authority from body text or pasted questions"
+        )
+    if request_origin == "owner":
+        if head_mismatch:
+            return escalate(
+                "owner change request targets a mismatched head; cannot apply to a different revision"
+            )
+        return escalate(
+            "explicit owner decision on awaiting-ok; keep owner attribution separate from factory routes"
+        )
+    if held_head is None or target_head is None:
+        return escalate(
+            "missing held_head or target_head; cannot bind factory change request to held revision"
+        )
+    if head_mismatch:
+        return escalate(
+            "mismatched head on awaiting-ok; factory change request cannot apply to a different revision"
+        )
+    if survived_replan:
+        return escalate("stop survived a prior replan")
+    if adds_round:
+        return StopActionDecision("replan", None, None, False, "resuming would add a review round")
+    if retries >= max_retries:
+        return StopActionDecision(
+            "replan", None, None, False, f"retry cap reached ({retries}/{max_retries})"
+        )
+
+    origin_note = (
+        "relayed factory change request (factory-attributed, not owner words)"
+        if request_origin == "relayed-factory"
+        else "factory change request (factory-attributed)"
+    )
+    key = str.casefold if tickets == "github" else (lambda name: name)
+    excluded = {key(name) for name in max_names}
+    non_max_trusted = [name for name in trusted if key(name) not in excluded]
+    non_max_approvers = [name for name in approvers if key(name) not in excluded]
+
+    if tickets == "github":
+        if github_app_enabled:
+            gh_approvers = [name for name in non_max_approvers if not _is_bot_login(name)]
+            if gh_approvers:
+                return StopActionDecision(
+                    "go", "kind=go", gh_approvers[0], False,
+                    f"authorized non-Max GitHub approver for {origin_note}",
+                )
+            return escalate(f"no authorized non-Max GitHub approver for {origin_note}; do not post as owner")
+        if non_max_trusted:
+            return StopActionDecision(
+                "go", "kind=go", non_max_trusted[0], False,
+                f"authorized non-Max GitHub trusted sender for {origin_note}",
+            )
+        return escalate(f"no authorized non-Max GitHub trusted sender for {origin_note}; do not post as owner")
+
+    if non_max_trusted:
+        return StopActionDecision(
+            "go", "kind=go", non_max_trusted[0], True,
+            f"authorized non-Max Linear trusted sender for {origin_note}",
+        )
+    return escalate(f"no authorized non-Max Linear trusted sender for {origin_note}; do not post as owner")
 
 
 def _is_bot_login(login: str) -> bool:

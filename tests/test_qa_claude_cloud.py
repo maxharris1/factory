@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
 import hashlib
 import http.server
+import itertools
 import json
+import math
 import os
 import re
 import shlex
@@ -37,6 +40,7 @@ from lib.orch_yml import OrchConfig, load_orch_yml
 from lib.qa_cloud import (
     db_account_reader, latest_machines, read_account_states, recipient_serving, serving_accounts_for,
 )
+from lib.qa_lane_progress import CONFIRMED_STOP_REPLY_CLASSES, STOP_REPLY_CLASSES, StopReply
 from lib.qa_runners import (
     AccountPool,
     AccountState,
@@ -284,6 +288,7 @@ def _runner(
     run: RunCommand = _default_run,
     run_pty: RunPtyCommand = _default_run_pty,
     account_states: AccountStateReader | None = None,
+    clock: Callable[[], float] = time.time,
 ) -> tuple[ClaudeCloudRunner, Path]:
     if source is None and repo_url_template is None:
         source, _ = _source_repo(tmp_path)
@@ -311,7 +316,13 @@ def _runner(
         else environments,
     )
     runner = ClaudeCloudRunner(
-        cfg, home=tmp_path / "home", environ=env, run=run, run_pty=run_pty, account_states=account_states
+        cfg,
+        home=tmp_path / "home",
+        environ=env,
+        run=run,
+        run_pty=run_pty,
+        account_states=account_states,
+        clock=clock,
     )
     return runner, state_dir
 
@@ -505,13 +516,14 @@ def test_launch_omits_model_when_none_and_recovers_dirty_checkout_when_base_adva
 
 
 def test_stop_queues_json_stop_message_and_second_stop_is_noop(tmp_path: Path) -> None:
-    runner, state_dir = _runner(tmp_path)
+    runner, state_dir = _runner(tmp_path, clock=itertools.count(100.0, 100.0).__next__)
     launched = runner.launch(_lane())
 
     runner.stop(launched.agent_id)
     assert runner.status(launched.agent_id) == "ended"
     # Second stop on an ended session raises nothing and does not invoke CLI again.
     runner.stop(launched.agent_id)
+    assert runner.stop_reply(launched.agent_id) == StopReply("acknowledged", 100.0)
 
     calls = _calls(state_dir)
     assert len(calls) == 2
@@ -531,7 +543,7 @@ def test_stop_treats_remote_already_ended_session_as_not_an_error(tmp_path: Path
 
 
 def test_stop_tls_certificate_expired_remains_retryable_until_delivery_succeeds(tmp_path: Path) -> None:
-    runner, state_dir = _runner(tmp_path)
+    runner, state_dir = _runner(tmp_path, clock=itertools.count(100.0, 100.0).__next__)
     launched = runner.launch(_lane())
 
     (state_dir / "mode.json").write_text(
@@ -541,14 +553,254 @@ def test_stop_tls_certificate_expired_remains_retryable_until_delivery_succeeds(
     with pytest.raises(RunnerOutage):
         runner.stop(launched.agent_id)
     assert runner.status(launched.agent_id) == "running"
+    assert runner.stop_reply(launched.agent_id) == StopReply("unknown", 100.0)
 
     # Restore healthy CLI and retry stop: it must deliver the stop message and mark ended.
     (state_dir / "mode.json").write_text("{}", encoding="utf-8")
     runner.stop(launched.agent_id)
     assert runner.status(launched.agent_id) == "ended"
+    assert runner.stop_reply(launched.agent_id) == StopReply("acknowledged", 200.0)
 
     stop_calls = [c for c in _calls(state_dir) if "-p" in c["argv"]]
     assert len(stop_calls) == 2
+
+
+def _session_record(tmp_path: Path, agent_id: str) -> dict:
+    return json.loads((tmp_path / "work" / "sessions" / f"{agent_id}.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("mode", "reply_class", "error"),
+    [
+        ({}, "acknowledged", None),
+        ({"stop_error": {"text": "Error: session {sid} has already ended"}}, "already-ended", None),
+        ({"session_config_dir": "/other/account"}, "missing-session", None),
+        ({"stop_error": {"text": "Error: usage limit reached"}}, "refused", UsageLimit),
+        ({"stop_error": {"text": "Error: permission denied"}}, "refused", LaunchFailed),
+        ({"stop_json_error": "stop rejected"}, "refused", LaunchFailed),
+        ({"stop_error": {"text": "stop rejected"}}, "refused", LaunchFailed),
+        ({"stop_error": {"text": "Error: Server rejected the stop request"}}, "refused", LaunchFailed),
+        ({"stop_json_error": "Error: Server rejected the stop request"}, "refused", LaunchFailed),
+        ({"stop_error": {"text": "TLS connection failed: certificate has expired"}}, "unknown", RunnerOutage),
+        ({"stop_error": {"text": "Error: The connection was refused"}}, "unknown", LaunchFailed),
+        ({"stop_error": {"text": "Error: SSL certificate problem: certificate rejected"}}, "unknown", LaunchFailed),
+        ({"stop_error": {"text": "Error: something unexpected"}}, "unknown", LaunchFailed),
+        ({"stop_json_error": "Error: something unexpected"}, "unknown", LaunchFailed),
+    ],
+)
+def test_stop_reply_classifies_each_reply_through_the_fake_cli(
+    tmp_path: Path, mode: dict, reply_class: str, error: type[Exception] | None
+) -> None:
+    runner, state_dir = _runner(tmp_path, clock=lambda: 1234.5)
+    launched = runner.launch(_lane())
+    (state_dir / "mode.json").write_text(json.dumps(mode).replace("{sid}", launched.agent_id), encoding="utf-8")
+
+    with pytest.raises(error) if error else contextlib.nullcontext():
+        runner.stop(launched.agent_id)
+
+    confirmed = reply_class in CONFIRMED_STOP_REPLY_CLASSES
+    record = _session_record(tmp_path, launched.agent_id)
+    assert runner.stop_reply(launched.agent_id) == StopReply(reply_class, 1234.5)
+    assert runner.status(launched.agent_id) == ("ended" if confirmed else "running")
+    assert record["state"] == ("ended" if confirmed else "running")
+    assert (record["stop_reply"], record["stop_observed_at"]) == (reply_class, 1234.5)
+    assert len([call for call in _calls(state_dir) if "-p" in call["argv"]]) == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "reply_class", "error"),
+    [
+        ({"stop_error": {"text": "stop rejected"}}, "refused", LaunchFailed),
+        ({"stop_json_error": "stop rejected"}, "refused", LaunchFailed),
+        ({"stop_error": {"text": "Error: Server rejected the stop request"}}, "refused", LaunchFailed),
+        ({"stop_json_error": "Error: Server rejected the stop request"}, "refused", LaunchFailed),
+        ({"stop_error": {"text": "Error: The connection was refused"}}, "unknown", LaunchFailed),
+        ({"stop_error": {"text": "Error: SSL certificate problem: certificate rejected"}}, "unknown", LaunchFailed),
+        ({"stop_error": {"text": "Error: something unexpected"}}, "unknown", LaunchFailed),
+        ({"stop_json_error": "Error: something unexpected"}, "unknown", LaunchFailed),
+    ],
+)
+def test_stop_reply_separates_refusal_from_unknown_through_the_exec_helper(
+    tmp_path: Path, mode: dict, reply_class: str, error: type[Exception]
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    runner = _ssh_runner(tmp_path, transport, clock=lambda: 5.0)
+    launched = runner.launch(_lane())
+    (bot_state / "mode.json").write_text(json.dumps(mode), encoding="utf-8")
+
+    with pytest.raises(error):
+        runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply(reply_class, 5.0)
+    assert runner.status(launched.agent_id) == "running"
+
+
+@pytest.mark.parametrize("reconstruct", [False, True])
+def test_stop_retains_a_refusal_across_an_inconclusive_retry(tmp_path: Path, reconstruct: bool) -> None:
+    clock = itertools.count(100.0, 1.0).__next__
+    runner, state_dir = _runner(tmp_path, clock=clock)
+    launched = runner.launch(_lane())
+    mode = state_dir / "mode.json"
+
+    mode.write_text(json.dumps({"stop_error": {"text": "Error: permission denied"}}), encoding="utf-8")
+    with pytest.raises(LaunchFailed):
+        runner.stop(launched.agent_id)
+    if reconstruct:
+        runner, _ = _runner(tmp_path, clock=clock)
+
+    mode.write_text(json.dumps({"stop_error": {"text": "TLS connection failed: certificate has expired"}}), encoding="utf-8")
+    with pytest.raises(RunnerOutage):
+        runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply("refused", 100.0)
+    assert _runner(tmp_path, clock=clock)[0].stop_reply(launched.agent_id) == StopReply("refused", 100.0)
+    record = _session_record(tmp_path, launched.agent_id)
+    assert (record["state"], record["stop_reply"], record["stop_observed_at"]) == ("running", "refused", 100.0)
+
+    mode.write_text("{}", encoding="utf-8")
+    runner.stop(launched.agent_id)
+    assert runner.stop_reply(launched.agent_id) == StopReply("acknowledged", 102.0)
+
+
+@pytest.mark.parametrize("reconstruct", [False, True])
+@pytest.mark.parametrize(
+    "first", ["Error: The connection was refused", "Error: SSL certificate problem: certificate rejected"]
+)
+def test_stop_keeps_a_transport_failure_unknown_across_a_retry(tmp_path: Path, first: str, reconstruct: bool) -> None:
+    clock = itertools.count(100.0, 1.0).__next__
+    runner, state_dir = _runner(tmp_path, clock=clock)
+    launched = runner.launch(_lane())
+    mode = state_dir / "mode.json"
+
+    mode.write_text(json.dumps({"stop_error": {"text": first}}), encoding="utf-8")
+    with pytest.raises(LaunchFailed):
+        runner.stop(launched.agent_id)
+    if reconstruct:
+        runner, _ = _runner(tmp_path, clock=clock)
+
+    mode.write_text(json.dumps({"stop_error": {"text": "Error: Connection refused"}}), encoding="utf-8")
+    with pytest.raises(RunnerOutage):
+        runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply("unknown", 101.0)
+    record = _session_record(tmp_path, launched.agent_id)
+    assert (record["state"], record["stop_reply"], record["stop_observed_at"]) == ("running", "unknown", 101.0)
+
+
+def test_stop_retains_a_refusal_remembered_only_in_memory_across_an_inconclusive_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, state_dir = _runner(tmp_path, clock=itertools.count(100.0, 1.0).__next__)
+    launched = runner.launch(_lane())
+    mode = state_dir / "mode.json"
+    mode.write_text(json.dumps({"stop_error": {"text": "Error: permission denied"}}), encoding="utf-8")
+    real_write = claude_cloud._write_json_atomic
+
+    def fail_write(path: Path, payload: Mapping[str, object]) -> None:
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    monkeypatch.setattr(claude_cloud, "_write_json_atomic", fail_write)
+    with pytest.raises(LaunchFailed):
+        runner.stop(launched.agent_id)
+    monkeypatch.setattr(claude_cloud, "_write_json_atomic", real_write)
+
+    mode.write_text(json.dumps({"stop_error": {"text": "TLS connection failed: certificate has expired"}}), encoding="utf-8")
+    with pytest.raises(RunnerOutage):
+        runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply("refused", 100.0)
+    assert _session_record(tmp_path, launched.agent_id)["stop_reply"] == "refused"
+
+
+def test_stop_keeps_the_original_error_and_remembers_the_reply_when_the_marker_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, state_dir = _runner(tmp_path, clock=lambda: 77.0)
+    launched = runner.launch(_lane())
+    (state_dir / "mode.json").write_text(
+        json.dumps({"stop_error": {"text": "TLS connection failed: certificate has expired"}}), encoding="utf-8"
+    )
+
+    def fail_write(path: Path, payload: Mapping[str, object]) -> None:
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    monkeypatch.setattr(claude_cloud, "_write_json_atomic", fail_write)
+    with pytest.raises(RunnerOutage, match="certificate has expired"):
+        runner.stop(launched.agent_id)
+
+    assert runner.status(launched.agent_id) == "running"
+    assert "stop_reply" not in _session_record(tmp_path, launched.agent_id)
+    assert runner.stop_reply(launched.agent_id) == StopReply("unknown", 77.0)
+
+
+def test_stop_of_a_legacy_ended_marker_never_fabricates_a_stop_reply(tmp_path: Path) -> None:
+    runner, state_dir = _runner(tmp_path)
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_legacy.json").write_text(
+        json.dumps({"agent_id": "session_legacy", "state": "ended"}), encoding="utf-8"
+    )
+
+    runner.stop("session_legacy")
+
+    assert _calls(state_dir) == []
+    assert runner.stop_reply("session_legacy") is None
+    assert _session_record(tmp_path, "session_legacy") == {"agent_id": "session_legacy", "state": "ended"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"stop_reply": "stopped", "stop_observed_at": 1.0},
+        {"stop_reply": "acknowledged"},
+        {"stop_observed_at": 1.0},
+        {"stop_reply": "acknowledged", "stop_observed_at": float("nan")},
+        {"stop_reply": "acknowledged", "stop_observed_at": True},
+        {"stop_reply": "acknowledged", "stop_observed_at": "1.0"},
+    ],
+)
+def test_stop_reply_reads_a_malformed_marker_as_absent(tmp_path: Path, fields: dict) -> None:
+    runner, _ = _runner(tmp_path)
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_bad.json").write_text(
+        json.dumps({"agent_id": "session_bad", "state": "ended", **fields}), encoding="utf-8"
+    )
+    assert runner.stop_reply("session_bad") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "reply_class"),
+    [
+        ("stop rejected", "refused"),
+        ("Error: stop request was denied", "refused"),
+        ("Error: Server rejected the stop request", "refused"),
+        ("Error: Server rejected stop", "refused"),
+        ("Error: server denied the request", "refused"),
+        ("Error: The server refused to stop the session", "refused"),
+        ("Error: proxy rejected the connection", "unknown"),
+        ("Error: peer refused the TLS handshake request", "unknown"),
+        ("Error: access denied", "refused"),
+        ("Error: you are not allowed to stop this session", "refused"),
+        ("Error: 403 Forbidden", "refused"),
+        ("Error: 401 Unauthorized", "refused"),
+        ("Error: The connection was refused", "unknown"),
+        ("Error: SSL certificate problem: certificate rejected", "unknown"),
+        ("Error: connection denied by proxy", "unknown"),
+        ("Error: Operation not permitted", "unknown"),
+    ],
+)
+def test_stop_refusal_needs_a_request_or_access_decision(text: str, reply_class: str) -> None:
+    assert claude_cloud._classify_stop_reply(1, "", text, under_launch_account=True)[0] == reply_class
+
+
+def test_stop_reply_classes_are_bounded() -> None:
+    assert STOP_REPLY_CLASSES == ("acknowledged", "already-ended", "missing-session", "refused", "unknown")
+    assert CONFIRMED_STOP_REPLY_CLASSES == frozenset({"acknowledged", "already-ended", "missing-session"})
+    with pytest.raises(ValueError):
+        StopReply("stopped", 1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        StopReply("acknowledged", math.inf)
 
 
 def test_silent_remote_exit_reclaims_lane_at_timeout_when_stop_sees_already_ended(
@@ -1168,6 +1420,8 @@ def test_stop_with_no_recorded_account_keeps_not_found_retryable(tmp_path: Path)
     with pytest.raises(LaunchFailed, match="not found"):
         runner.stop("session_01UnknownAccount")
     assert runner.status("session_01UnknownAccount") == "running"
+    assert runner.stop_reply("session_01UnknownAccount").reply_class == "unknown"
+    assert not (tmp_path / "work" / "sessions" / "session_01UnknownAccount.json").exists()
 
 
 def test_launch_takes_the_session_id_from_link_and_resume_line_not_the_title(tmp_path: Path) -> None:
@@ -2234,6 +2488,7 @@ def _ssh_runner(
     config_dir: Path | None = None,
     environments: EnvironmentMap | None = None,
     launch_timeout: int = 240,
+    clock: Callable[[], float] = time.time,
 ) -> ClaudeCloudRunner:
     source, _ = _source_repo(tmp_path)
     bot = target or _bot_target(tmp_path)
@@ -2245,7 +2500,9 @@ def _ssh_runner(
         environments={"qa-prod": "ccpool_qa_prod_01"} if environments is None else environments,
         launch_timeout_seconds=launch_timeout,
     )
-    return ClaudeCloudRunner(cfg, home=tmp_path / "home", environ={}, remote=lambda: bot, transport=transport)
+    return ClaudeCloudRunner(
+        cfg, home=tmp_path / "home", environ={}, remote=lambda: bot, transport=transport, clock=clock
+    )
 
 
 def _requests(transport: _FakeTransport | _CannedOpTransport, op: str) -> list[dict]:
@@ -2491,6 +2748,69 @@ def test_remote_stop_of_an_already_ended_session_marks_it_ended(tmp_path: Path) 
     assert runner.status("session_remote01") == "ended"
 
 
+def _cli_error(stderr: str) -> dict[str, object]:
+    return {"ok": False, "kind": "cli_error", "error": "claude stop failed", "returncode": 1, "stdout": "", "stderr": stderr}
+
+
+@pytest.mark.parametrize(
+    ("reply", "reply_class", "error"),
+    [
+        (CANNED_OK["stop"], "acknowledged", None),
+        (_cli_error("Error: session session_remote01 has already ended"), "already-ended", None),
+        (_cli_error("Error: session session_remote01 not found"), "missing-session", None),
+        (_cli_error("Error: usage limit reached"), "refused", UsageLimit),
+        (_cli_error("stop rejected"), "refused", LaunchFailed),
+        (_cli_error("Error: Server rejected the stop request"), "refused", LaunchFailed),
+        (_cli_error("Error: The connection was refused"), "unknown", LaunchFailed),
+        (_cli_error("Error: SSL certificate problem: certificate rejected"), "unknown", LaunchFailed),
+        (_cli_error("Error: something unexpected"), "unknown", LaunchFailed),
+        (_cli_error("TLS connection failed: certificate has expired"), "unknown", RunnerOutage),
+    ],
+)
+def test_stop_reply_classifies_each_reply_through_the_remote_helper(
+    tmp_path: Path, reply: dict, reply_class: str, error: type[Exception] | None
+) -> None:
+    transport = _CannedOpTransport({"stop": reply})
+    runner = _ssh_runner(tmp_path, transport, clock=lambda: 42.0)
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_remote01.json").write_text(
+        json.dumps(
+            {
+                "agent_id": "session_remote01",
+                "config_dir": "/home/claude-bot/.claude-qa",
+                "host": _bot_target(tmp_path).label,
+                "state": "running",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(error) if error else contextlib.nullcontext():
+        runner.stop("session_remote01")
+
+    assert runner.stop_reply("session_remote01") == StopReply(reply_class, 42.0)
+    assert runner.status("session_remote01") == ("ended" if reply_class in CONFIRMED_STOP_REPLY_CLASSES else "running")
+    assert len(_requests(transport, "stop")) == 1
+
+
+def test_remote_stop_reply_round_trips_through_the_exec_helper(tmp_path: Path) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    runner = _ssh_runner(tmp_path, transport, clock=lambda: 9.0)
+    launched = runner.launch(_lane())
+    (bot_state / "mode.json").write_text(
+        json.dumps({"stop_error": {"text": f"Error: session {launched.agent_id} has already ended"}}), encoding="utf-8"
+    )
+
+    runner.stop(launched.agent_id)
+    runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply("already-ended", 9.0)
+    assert runner.status(launched.agent_id) == "ended"
+    assert len(_requests(transport, "stop")) == 1
+    assert len([call for call in _calls(bot_state) if "-p" in call["argv"]]) == 1
+
+
 def test_remote_launch_replayed_after_a_lost_reply_returns_the_original_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2589,6 +2909,7 @@ def test_remote_stop_on_another_host_keeps_a_not_found_session_running(tmp_path:
     with pytest.raises(LaunchFailed, match="not found"):
         _ssh_runner(tmp_path, new_transport, target=new_host, config_dir=config_dir).stop(launched.agent_id)
     assert _ssh_runner(tmp_path, new_transport, target=new_host).status(launched.agent_id) == "running"
+    assert _ssh_runner(tmp_path, new_transport, target=new_host).stop_reply(launched.agent_id).reply_class == "unknown"
 
     _ssh_runner(tmp_path, old_transport, target=old_host, config_dir=config_dir).stop(launched.agent_id)
     assert len([call for call in _calls(old_state) if "-p" in call["argv"]]) == 1
@@ -2616,6 +2937,8 @@ def test_local_stop_of_a_session_launched_over_ssh_keeps_not_found_retryable(tmp
     with pytest.raises(LaunchFailed, match="not found"):
         runner.stop("session_remote01")
     assert runner.status("session_remote01") == "running"
+    assert runner.stop_reply("session_remote01").reply_class == "unknown"
+    assert _session_record(tmp_path, "session_remote01")["state"] == "running"
 
 
 SSH_VERSION = "2.1.400"
@@ -3844,3 +4167,360 @@ def test_unattended_lane_without_origin_reaches_the_commit_and_stores_its_result
     assert (stored["status"], stored["commit"], stored["mismatches"]) == ("PASS", sha, [])
     lane = qa_evidence.lane_dir(tmp_path / "evidence", facts.repo, "42", facts.run_id, facts.lane)
     assert json.loads((lane / "result.json").read_bytes())["commit"] == sha
+
+
+def _observing_runner(
+    tmp_path: Path,
+    kind: str,
+    environments: EnvironmentMap,
+    states: AccountStateReader | None = None,
+    *,
+    run: RunCommand = _default_run,
+) -> tuple[ClaudeCloudRunner, Path]:
+    if kind == "local":
+        runner, state_dir = _runner(tmp_path, environments=environments, account_states=states, run=run)
+    else:
+        transport, state_dir = _bot_transport(tmp_path)
+        runner = _ssh_runner(tmp_path, transport, environments=environments)
+        runner._account_states = states
+    runner.config = replace(runner.config, pool_observation=True)
+    return runner, state_dir
+
+
+def _fresh(runner: ClaudeCloudRunner) -> ClaudeCloudRunner:
+    return ClaudeCloudRunner(
+        runner.config,
+        home=runner._home,
+        environ=runner._environ,
+        remote=runner._remote,
+        transport=runner._transport,
+        account_states=runner._account_states,
+    )
+
+
+def _markers_pool_member(runner: ClaudeCloudRunner, lane: Lane, launched: Launched) -> tuple[object, object]:
+    lane_record = json.loads(runner._lane_marker(lane.lane_id).read_text(encoding="utf-8"))
+    session_record = json.loads(runner._session_marker(launched.agent_id).read_text(encoding="utf-8"))
+    return lane_record.get("pool_member"), session_record.get("pool_member")
+
+
+def _synthetic_labels(runner: ClaudeCloudRunner, *accounts: str) -> dict[str, str]:
+    key = (runner.config.work_root / "pool-observation.key").read_bytes()
+    return claude_cloud._pool_labels(key, "acme/widgets", "qa-pool", accounts)
+
+
+def _set_limited(state_dir: Path, *limited: Path) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    mode = {"limited_config_dirs": [str(path) for path in limited]}
+    (state_dir / "mode.json").write_text(json.dumps(mode), encoding="utf-8")
+
+
+B_FIRST = {"syn_a": AccountState(score=0.1), "syn_b": AccountState(score=0.9)}
+A_FIRST = {"syn_a": AccountState(score=0.9), "syn_b": AccountState(score=0.1)}
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_pool_member_label_names_only_the_accepting_member(tmp_path: Path, kind: str) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _observing_runner(tmp_path, kind, _pool(syn_a=account_a, syn_b=account_b))
+        cases = {
+            "lane-direct-b": (_pool(syn_a=account_a, syn_b=account_b), B_FIRST, ()),
+            "lane-reversed-config": (_pool(syn_b=account_b, syn_a=account_a), B_FIRST, ()),
+            "lane-a-refused-then-b": (_pool(syn_a=account_a, syn_b=account_b), A_FIRST, (account_a,)),
+        }
+        served: dict[str, str | None] = {}
+        for lane_id, (pool, states, limited) in cases.items():
+            runner.config = replace(runner.config, environments=pool)
+            runner._account_states = _states(**states)
+            _set_limited(state_dir, *limited)
+            lane = _lane(lane_id, environment="qa-pool")
+            launched = runner.launch(lane)
+            served[lane_id] = launched.served_by
+            assert _markers_pool_member(runner, lane, launched) == (launched.served_by, launched.served_by)
+
+        assert _launch_accounts(state_dir) == [str(account_b), str(account_b), str(account_a), str(account_b)]
+        labels = _synthetic_labels(runner, "syn-a", "syn-b")
+        assert set(served.values()) == {labels["syn-b"]}
+        assert labels["syn-a"] != labels["syn-b"]
+        assert _claude_cloud_exec.POOL_MEMBER.fullmatch(labels["syn-b"])
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_pool_fallback_counts_one_launch_per_lane(tmp_path: Path, kind: str) -> None:
+    log: list[tuple[list[str], Mapping[str, str] | None]] = []
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _observing_runner(
+            tmp_path, kind, _pool(syn_a=account_a, syn_b=account_b), _states(**A_FIRST), run=_recording_run(log)
+        )
+        _set_limited(state_dir, account_a)
+        lane = _lane(environment="qa-pool")
+
+        prepare = _claude_cloud_exec._prepare_checkout
+        with mock.patch.object(_claude_cloud_exec, "_prepare_checkout", wraps=prepare) as prep:
+            first = runner.launch(lane)
+            again = runner.launch(lane)
+            adopted = _fresh(runner).launch(lane)
+
+        assert _launch_accounts(state_dir) == [str(account_a), str(account_b)]
+        if kind == "local":
+            assert _checkouts_prepared(log) == 1
+        else:
+            assert prep.call_count == 1
+            assert len(_requests(runner._transport, "launch")) == 1  # type: ignore[arg-type]
+        assert [path.name for path in (tmp_path / "work" / "lanes").glob("*.json")] == [
+            runner._lane_marker(lane.lane_id).name
+        ]
+        assert first.served_by is not None
+        assert again.served_by == adopted.served_by == first.served_by
+
+
+def test_pool_observation_is_off_by_default(tmp_path: Path) -> None:
+    assert ClaudeCloudConfig.from_env({}).pool_observation is False
+    assert ClaudeCloudConfig.from_env({claude_cloud.POOL_OBSERVATION_ENV: "1"}).pool_observation is True
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, _ = _runner(
+            tmp_path, environments=_pool(syn_a=account_a, syn_b=account_b), account_states=_states(**B_FIRST)
+        )
+        lane = _lane(environment="qa-pool")
+
+        launched = runner.launch(lane)
+
+        assert launched.served_by is None
+        assert _markers_pool_member(runner, lane, launched) == (None, None)
+        assert not (tmp_path / "work" / "pool-observation.key").exists()
+
+
+def test_pool_labels_scope_by_project_and_membership_not_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = bytes(range(32))
+    labels = claude_cloud._pool_labels
+    base = labels(key, "acme/widgets", "qa-pool", ("syn-a", "syn-b"))
+    grown = labels(key, "acme/widgets", "qa-pool", ("syn-a", "syn-b", "syn-c"))
+    scope = base["syn-a"].split(".")[0]
+
+    assert labels(key, "acme/widgets", "qa-pool", ("syn-b", "syn-a")) == base
+    assert {label.split(".")[0] for label in base.values()} == {scope}
+    assert all(grown[a].split(".")[0] != scope for a in base)
+    assert labels(key, "acme/gadgets", "qa-pool", ("syn-a", "syn-b"))["syn-a"].split(".")[0] != scope
+    assert labels(key, "acme/widgets", "qa-other", ("syn-a", "syn-b"))["syn-a"].split(".")[0] != scope
+    assert labels(bytes(32), "acme/widgets", "qa-pool", ("syn-a", "syn-b")) != base
+    for label in (*base.values(), *grown.values()):
+        assert _claude_cloud_exec.POOL_MEMBER.fullmatch(label) and len(label) == 21
+        assert "syn" not in label
+
+    monkeypatch.setattr(claude_cloud, "_mac", lambda key, *parts: "0" * 64)
+    assert labels(key, "acme/widgets", "qa-pool", ("syn-a", "syn-b")) == {}
+
+
+@pytest.mark.parametrize(
+    "member",
+    [None, "0123456789.abcdefabcd", "SYN-B", ["0123456789.abcdefabcd"]],
+    ids=["missing", "unknown", "malformed", "list"],
+)
+def test_remote_reply_member_is_kept_only_when_it_names_a_current_pool_label(
+    tmp_path: Path, member: object
+) -> None:
+    account_a, account_b = tmp_path / "bot-claude-a", tmp_path / "bot-claude-b"
+    reply = {**CANNED_OK["launch"], "config_dir": str(account_b)}
+    if member is not None:
+        reply["member"] = member
+    transport = _CannedOpTransport({"launch": reply})
+    runner = _ssh_runner(tmp_path, transport, environments=_pool(syn_a=account_a, syn_b=account_b))
+    runner.config = replace(runner.config, pool_observation=True)
+    runner._account_states = _states(**B_FIRST)
+    lane = _lane(environment="qa-pool")
+
+    launched = runner.launch(lane)
+
+    [request] = _requests(transport, "launch")
+    labels = _synthetic_labels(runner, "syn-a", "syn-b")
+    assert [account["member"] for account in request["accounts"]] == [labels["syn-b"], labels["syn-a"]]
+    assert launched.served_by is None
+    assert _markers_pool_member(runner, lane, launched) == (None, None)
+
+
+@pytest.mark.parametrize("case", ["single-account", "unreadable-key", "short-key", "all-refused"])
+def test_pool_member_is_unknown_without_a_proven_label(tmp_path: Path, case: str) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        pool = {"qa-pool": str(account_a)} if case == "single-account" else _pool(syn_a=account_a, syn_b=account_b)
+        runner, state_dir = _observing_runner(tmp_path, "local", pool, _states(**B_FIRST))
+        key = tmp_path / "work" / "pool-observation.key"
+        key.parent.mkdir(parents=True)
+        if case == "unreadable-key":
+            key.mkdir()
+        elif case == "short-key":
+            key.write_bytes(b"\0" * 16)
+        elif case == "all-refused":
+            _set_limited(state_dir, account_a, account_b)
+        lane = _lane(environment="qa-pool")
+
+        if case == "all-refused":
+            with pytest.raises(UsageLimit):
+                runner.launch(lane)
+            assert not runner._lane_marker(lane.lane_id).exists()
+            return
+        launched = runner.launch(lane)
+
+        assert launched.served_by is None
+        assert _markers_pool_member(runner, lane, launched) == (None, None)
+
+
+def test_adopted_lane_keeps_proven_label_or_stays_unknown(tmp_path: Path) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _observing_runner(
+            tmp_path, "local", _pool(syn_a=account_a, syn_b=account_b), _states(**A_FIRST)
+        )
+        _set_limited(state_dir, account_a)
+        lane = _lane(environment="qa-pool")
+        launched = runner.launch(lane)
+        label = _synthetic_labels(runner, "syn-a", "syn-b")["syn-b"]
+        assert launched.served_by == label
+
+        assert _fresh(runner).launch(lane).served_by == label
+        runner._lane_marker(lane.lane_id).unlink()
+        assert _fresh(runner).launch(lane).served_by == label
+
+        for marker in (runner._lane_marker(lane.lane_id), runner._session_marker(launched.agent_id)):
+            record = json.loads(marker.read_text(encoding="utf-8"))
+            del record["pool_member"]
+            marker.write_text(json.dumps(record), encoding="utf-8")
+        legacy = _fresh(runner)
+        assert legacy.launch(lane).served_by is None
+        assert legacy.status(launched.agent_id) == "running"
+
+        stopped = runner.launch(_lane("lane-2", environment="qa-pool"))
+        runner.stop(stopped.agent_id)
+        ended = json.loads(runner._session_marker(stopped.agent_id).read_text(encoding="utf-8"))
+        assert (ended["state"], ended["pool_member"]) == ("ended", label)
+
+
+def _set_pool_member(marker: Path, label: str | None) -> None:
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    record.pop("pool_member", None)
+    if label is not None:
+        record["pool_member"] = label
+    marker.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize("lost", ["none", "lane", "session"])
+def test_adopted_lane_is_unknown_and_copies_no_label_once_observation_is_disabled(
+    tmp_path: Path, lost: str
+) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, _ = _observing_runner(tmp_path, "local", _pool(syn_a=account_a, syn_b=account_b), _states(**B_FIRST))
+        lane = _lane(environment="qa-pool")
+        launched = runner.launch(lane)
+        assert launched.served_by == _synthetic_labels(runner, "syn-a", "syn-b")["syn-b"]
+        if lost == "lane":
+            runner._lane_marker(lane.lane_id).unlink()
+        elif lost == "session":
+            runner._session_marker(launched.agent_id).unlink()
+        runner.config = replace(runner.config, pool_observation=False)
+
+        adopted = _fresh(runner).launch(lane)
+
+        assert (adopted.agent_id, adopted.url) == (launched.agent_id, launched.url)
+        assert adopted.served_by is None
+        rebuilt = {"lane": runner._lane_marker(lane.lane_id), "session": runner._session_marker(launched.agent_id)}
+        if lost != "none":
+            assert "pool_member" not in json.loads(rebuilt[lost].read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("first_adopter", ["observing", "not-observing"])
+@pytest.mark.parametrize("kind", ["local", "remote"])
+@pytest.mark.parametrize("lost", ["lane", "session"])
+@pytest.mark.parametrize("conflict", ["other-label", "session-missing-label", "lane-missing-label"])
+def test_adopted_lane_is_unknown_when_its_markers_disagree(
+    tmp_path: Path, conflict: str, lost: str, kind: str, first_adopter: str
+) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, _ = _observing_runner(tmp_path, kind, _pool(syn_a=account_a, syn_b=account_b), _states(**B_FIRST))
+        lane = _lane(environment="qa-pool")
+        launched = runner.launch(lane)
+        labels = _synthetic_labels(runner, "syn-a", "syn-b")
+        assert launched.served_by == labels["syn-b"]
+        lane_marker, session_marker = runner._lane_marker(lane.lane_id), runner._session_marker(launched.agent_id)
+        if conflict == "other-label":
+            _set_pool_member(session_marker, labels["syn-a"])
+        elif conflict == "session-missing-label":
+            _set_pool_member(session_marker, None)
+        else:
+            _set_pool_member(lane_marker, None)
+
+        first = _fresh(runner)
+        first.config = replace(first.config, pool_observation=first_adopter == "observing")
+        adopted = first.launch(lane)
+
+        assert (adopted.agent_id, adopted.url) == (launched.agent_id, launched.url)
+        assert adopted.served_by is None
+
+        (lane_marker if lost == "lane" else session_marker).unlink()
+        for _ in range(2):
+            readopted = _fresh(runner).launch(lane)
+            assert (readopted.agent_id, readopted.served_by) == (launched.agent_id, None)
+        assert _markers_pool_member(runner, lane, launched) == (None, None)
+
+
+@pytest.mark.parametrize("case", ["kept", "legacy-receipt", "changed-membership"])
+def test_remote_receipt_replay_keeps_the_proven_label_or_stays_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    account_a, account_b = tmp_path / "bot-claude-a", tmp_path / "bot-claude-b"
+    dispatch_reply = transport.exchange
+    lost: list[Exchanged] = []
+
+    def _lose_the_first_launch_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        reply = dispatch_reply(argv, timeout=timeout, input=input)
+        if json.loads(input)["op"] == "launch" and not lost:
+            lost.append(reply)
+            return Exchanged(255, b"", "Connection closed")
+        return reply
+
+    def _observing(environments: EnvironmentMap) -> ClaudeCloudRunner:
+        runner = _ssh_runner(tmp_path, transport, target=target, environments=environments)
+        runner.config = replace(runner.config, pool_observation=True)
+        return runner
+
+    monkeypatch.setattr(transport, "exchange", _lose_the_first_launch_reply)
+    lane = _lane(environment="qa-pool")
+    pool = _pool(syn_a=account_a, syn_b=account_b)
+    with pytest.raises(RunnerOutage):
+        _observing(pool).launch(lane)
+    [receipt] = (tmp_path / "bot-work" / "qa-claude" / "launches").glob("*.json")
+    if case == "legacy-receipt":
+        record = json.loads(receipt.read_text(encoding="utf-8"))
+        del record["member"]
+        receipt.write_text(json.dumps(record), encoding="utf-8")
+    if case == "changed-membership":
+        pool = _pool(syn_a=account_a, syn_b=account_b, syn_c=tmp_path / "bot-claude-c")
+
+    replay = _observing(pool)
+    replay._account_states = lambda ids: {i: AccountState(paused=True) for i in ids}
+    replayed = replay.launch(lane)
+
+    assert replayed.agent_id == "session_01TestClaude0001"
+    assert _launch_accounts(bot_state) == [str(account_a)]
+    expected = _synthetic_labels(replay, "syn-a", "syn-b")["syn-a"] if case == "kept" else None
+    assert replayed.served_by == expected
+
+
+def test_helper_validates_launch_account_members_and_replays_legacy_receipts(tmp_path: Path) -> None:
+    member = "0123456789.abcdefabcd"
+    assert _claude_cloud_exec._parse_launch_accounts([{"member": member}, {}]) == (
+        _claude_cloud_exec.LaunchAccount(member=member),
+        _claude_cloud_exec.LaunchAccount(),
+    )
+    for bad in ("SYN-B", "0123456789.ABCDEFABCD", 7):
+        with pytest.raises(_claude_cloud_exec._ExecError) as refused:
+            _claude_cloud_exec._parse_launch_accounts([{"member": bad}])
+        assert refused.value.kind == "invalid_request"
+
+    legacy = {
+        "lane_id": "lane-1", "session_id": "s", "url": "u", "machine": "m", "checkout": "c", "config_dir": None,
+    }
+    path = tmp_path / "receipt.json"
+    for stored, replayed in ((legacy, None), ({**legacy, "member": member}, member), ({**legacy, "member": "x"}, None)):
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        receipt = _claude_cloud_exec._read_launch_receipt(path, "lane-1")
+        assert receipt is not None and receipt["member"] == replayed

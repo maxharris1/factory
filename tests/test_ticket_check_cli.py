@@ -4,23 +4,29 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import sqlite3
 import stat
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 import pytest
 import yaml
 
 from lib import cli
+from lib.dispatch.schema import StateSchema
 from lib.evidence.criteria import numbered
 from lib.factory_md import load_factory_md
 from lib.feeder import parse_intake
 from lib.followups import SplitPart, split_issue
 from lib.journeys import Journey, qa_plan, read_feature_map
+from lib.queue import JobRequest, SQLiteJobQueue
 from lib.ticket_check import preview_ticket
 
 ROOT = Path(__file__).resolve().parents[1]
+OUTPUT_OPTIONS = [(), ("--json",), ("--handoffs",), ("--handoffs", "--json")]
 
 BASE_FACTORY = {
     "base_branch": "main",
@@ -353,46 +359,86 @@ def test_trusted_checkout_uses_factory_ref_and_ignores_pr_branch_and_dirty_workt
     assert any(d["code"] == "features-unknown" for d in payload["defects"])
 
 
-def test_no_live_issues_or_orch_db_touched(tmp_path: Path) -> None:
+def _seed_history(path: Path) -> None:
+    queue = SQLiteJobQueue(path, clock=lambda: 1.0)
+    StateSchema(state_path=path, connect=queue.connect).initialize()
+    request = JobRequest("maxharris1/factory", "7", "qa", "qa", "1", 600, head="a" * 40)
+    job = queue.enqueue(request, dedupe_key="prior-qa")
+    queue.claim("qa")
+    queue.finish(job.id, owner="qa", handoff_comment_id="prior-report")
+    with queue.connect() as db:
+        db.execute(
+            "INSERT INTO verdict_heads (repo, ticket_id, comment_id, head, verdict) VALUES (?, ?, '2', ?, 'APPROVE')",
+            (request.repo, request.ticket_id, request.head),
+        )
+        db.execute(
+            "INSERT INTO qa_evidence_approvals (repo, ticket_id, comment_id, job_id, report_id) "
+            "VALUES (?, ?, '3', ?, 'prior-report')",
+            (request.repo, request.ticket_id, job.id),
+        )
+
+
+@pytest.mark.parametrize("compare, options", [(False, ("--json",)), *((True, args) for args in OUTPUT_OPTIONS)])
+def test_no_live_issues_or_orch_db_touched(tmp_path: Path, compare: bool, options: tuple[str, ...]) -> None:
     draft = tmp_path / "draft.md"
     draft.write_text(GOOD_DRAFT, encoding="utf-8")
-    original_bytes = draft.read_bytes()
+    brief = _write_existing_brief(tmp_path / "brief.md", GOOD_DRAFT.replace("scratch setup", "old setup"))
+    args = ["check-ticket", "--repo", "maxharris1/factory", "--draft", str(draft), "--checkout", str(ROOT), *options]
+    if compare:
+        args.extend(["--existing-brief", str(brief)])
+    originals = {path: path.read_bytes() for path in (draft, brief)}
 
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     fake_gh = fake_bin / "gh"
-    fake_gh.write_text("#!/bin/sh\necho 'gh must not run' >&2\nexit 99\n", encoding="utf-8")
+    fake_gh.write_text("#!/bin/sh\ntouch \"$GH_CALLED\"\nexit 99\n", encoding="utf-8")
     fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
 
     missing_db = tmp_path / "never-created" / "orch.db"
+    history = tmp_path / "orch.db"
+    _seed_history(history)
+    originals[history] = history.read_bytes()
     env = dict(os.environ)
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
-    env["ORCH_DB"] = str(missing_db)
+    env["GH_CALLED"] = str(tmp_path / "gh-called")
     env.pop("GH_TOKEN", None)
     env.pop("GITHUB_TOKEN", None)
     env.pop("LINEAR_API_KEY", None)
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "bin" / "orch"),
-            "check-ticket",
-            "--repo",
-            "maxharris1/factory",
-            "--draft",
-            str(draft),
-            "--json",
-        ],
-        cwd=ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert not missing_db.exists()
-    assert not missing_db.parent.exists()
-    assert draft.read_bytes() == original_bytes
+    for db in (missing_db, history):
+        env["ORCH_DB"] = str(db)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "orch"), *args],
+            cwd=tmp_path, env=env, text=True, capture_output=True, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert ("brief-pass-test-drift" in result.stdout) == compare
+        assert not Path(env["GH_CALLED"]).exists()
+        assert not missing_db.parent.exists()
+        assert not list(tmp_path.glob("orch.db-*"))
+        for path, original in originals.items():
+            assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("options", OUTPUT_OPTIONS)
+def test_existing_brief_preview_is_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], options: tuple[str, ...],
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("preview attempted network or database access")
+
+    draft = tmp_path / "draft.md"
+    draft.write_text(GOOD_DRAFT, encoding="utf-8")
+    brief = _write_existing_brief(tmp_path / "brief.md", GOOD_DRAFT.replace("scratch setup", "old setup"))
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    assert cli.main([
+        "check-ticket", "--repo", "maxharris1/factory", "--draft", str(draft),
+        "--checkout", str(ROOT), "--existing-brief", str(brief), *options,
+    ]) == 0
+    assert "brief-pass-test-drift" in capsys.readouterr().out
 
 
 def test_split_issue_compatibility_boundary(tmp_path: Path) -> None:
@@ -633,8 +679,9 @@ def test_usage_and_input_errors_return_exit_2(tmp_path: Path) -> None:
     assert "features directory not found" in missing_fdir.stderr
 
 
-def test_json_output_matches_preview_ticket_to_dict_exactly(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("options", OUTPUT_OPTIONS)
+def test_ordinary_draft_output_matches_preview_ticket(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], options: tuple[str, ...],
 ) -> None:
     factory_path = _write_factory(tmp_path / "factory.md", BASE_FACTORY)
     orch_path = _write_orch(tmp_path / "orch.yml", "owner/app", factory_ref="main")
@@ -668,10 +715,15 @@ def test_json_output_matches_preview_ticket_to_dict_exactly(
         str(factory_path),
         "--features-dir",
         str(features_dir),
-        "--json",
+        *options,
     ])
     out = capsys.readouterr().out
     assert code == 0
+    assert "brief_comparison" not in out and "brief-" not in out and "[omitted]" not in out
+    assert "Signup submits once." in out and "Verify signup renders cleanly." in out
+    if "--json" not in options:
+        assert ("handoffs: rendered" in out) == ("--handoffs" in options)
+        return
 
     factory_cfg, _ = load_factory_md(factory_path)
     feature_map = read_feature_map(
@@ -687,7 +739,10 @@ def test_json_output_matches_preview_ticket_to_dict_exactly(
         factory=factory_cfg,
         feature_map=feature_map,
     ).to_dict()
-    assert json.loads(out) == expected
+    payload = json.loads(out)
+    if "--handoffs" in options:
+        assert draft_body.strip() in payload.pop("handoffs")["brief"]
+    assert payload == expected
 
 
 def test_missing_verify_skill_in_checkout_fails_closed_for_features_draft(
@@ -1229,7 +1284,7 @@ def test_existing_brief_reports_drift_for_bold_heading_checkbox_replay(tmp_path:
     assert "proposed_pass_test: Show exactly three rows." in text_run.stdout
 
 
-@pytest.mark.parametrize("options", [(), ("--json",), ("--handoffs",), ("--handoffs", "--json")])
+@pytest.mark.parametrize("options", OUTPUT_OPTIONS)
 def test_existing_brief_boundary_output_is_deterministic_and_private(tmp_path: Path, options: tuple[str, ...]) -> None:
     draft = GOOD_DRAFT.replace("- A CLI invocation", "- qa: PRIVATE-UNCHANGED\n- A CLI invocation")
     token = "ghp_" + "z" * 36

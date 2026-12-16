@@ -52,6 +52,10 @@ and the rest of the report stays the same.
   separately for each provider. Each attempt has one status. Within a stratum and
   status, the outcome counts add up to `attempts`. In-window attempts that were
   never accepted, and peers with no launch time, are reported, not dropped.
+- **First attempts.** `head-first-attempt` keeps the earliest head attempt of
+  each logical lane on each provider. A stored or recorded attempt above one
+  excludes it, and no later attempt of that lane takes its place. Snapshots
+  without `qa_lanes.attempt` rely on progress records.
 - **Cause.** The counts are observational, and launch spacing was never
   randomized. Bursts share confounders: one push starting several lanes,
   provider incidents, load by time of day and larger PRs. Untimed peers can hide
@@ -81,6 +85,16 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
   Compare the difference of opposing bounds with the chosen minimum. These
   pooled differences describe the sample. Check overlap and assignment before
   drawing conclusions about a provider.
+
+## What work do the two dashboard trial arms share?
+
+Run [qa_provider_trial.py](../scripts/qa_provider_trial.py) with `manifest --format json`
+to print the offline comparison. The digest covers the shared assignment, both
+synthetic provider records and the independent rulings. Give each arm only
+`blinded_case_payload()`. Keep the setup and grading records with the evaluator.
+The [control tests](../tests/test_qa_provider_trial.py) check the seeded title for
+ticket #4, a different ticket's title and an unavailable doctor. The last case
+has no product verdict. Unverified capabilities remain open until measured.
 
 ## How much QA traffic should we plan for?
 

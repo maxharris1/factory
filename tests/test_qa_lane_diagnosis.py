@@ -1860,6 +1860,127 @@ def test_launch_spacing_counts_first_attempts_ignore_post_acceptance_progress():
     assert strata["head-first-attempt"]["isolated"].attempts == 1
 
 
+def _first_attempt_count(provider):
+    return sum(cell.attempts for cell in provider.strata["head-first-attempt"].values())
+
+
+def _without_first_attempts(report):
+    payload = report_to_dict(report)
+    for provider in payload["launch_spacing"]["providers"].values():
+        provider["strata"].pop("head-first-attempt")
+    return payload
+
+
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+def test_launch_spacing_first_attempts_exclude_a_stored_retry_without_progress(tmp_path, runner):
+    reports = {}
+    for stored in (1, 2):
+        db = tmp_path / f"attempt-{stored}.db"
+        _seed_qa_db(db)
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE qa_lanes SET attempt = ?, runner = ?", (stored, runner))
+        conn.commit()
+        conn.close()
+        before = db.read_bytes()
+        reports[stored] = build_diagnosis(
+            load_observations_from_db(db, repo=REPO, until=UNTIL), repo=REPO, since=SINCE,
+            until=SINCE + timedelta(seconds=1000), launch_spacing_seconds=30,
+        )
+        assert db.read_bytes() == before
+
+    providers = {stored: report.launch_spacing.providers[runner] for stored, report in reports.items()}
+    assert [provider.accepted_attempts for provider in providers.values()] == [1, 1]
+    assert [_first_attempt_count(provider) for provider in providers.values()] == [1, 0]
+    assert providers[2].strata["head"]["incomplete-window"] == _no_timeouts(1, reported=1)
+    assert _without_first_attempts(reports[1]) == _without_first_attempts(reports[2])
+
+
+def test_launch_spacing_first_attempts_exclude_known_retries_whatever_the_progress(tmp_path):
+    accepted = {"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 1}
+
+    def retry(lane, launch, attempt, **kwargs):
+        return [{**row, "attempt": attempt} for row in _launched(lane, launch, "reported", end=launch + 50, **kwargs)]
+
+    observations = [
+        *retry("bare", 100, 2, slice=1),
+        *retry("claimed-first", 200, 2, slice=2),
+        *retry("original", 300, 1, slice=3),
+        *retry("rerun", 400, 2, slice=3),
+        *retry("claude-rerun", 300, 2, slice=3, runner="claude-cloud"),
+        *retry("base-rerun", 500, 2, slice=3, kind="base-check"),
+        *retry("stored-first", 600, 1, slice=4),
+    ]
+    progress = [
+        _progress_record("claimed-first", milestones={k: 200 + v for k, v in accepted.items()}),
+        _progress_record("stored-first", attempt=2, milestones={k: 600 + v for k, v in accepted.items()}),
+    ]
+
+    report = _spacing(observations, progress)
+    cursor, claude = report.providers["cursor-cloud"], report.providers["claude-cloud"]
+    assert cursor.strata["head"]["isolated"].attempts == 5
+    assert _first_attempt_count(cursor) == 1
+    assert cursor.strata["base-check"]["isolated"] == _no_timeouts(1, reported=1)
+    assert claude.strata["head"]["isolated"].attempts == 1
+    assert _first_attempt_count(claude) == 0
+    assert _spacing(observations[::-1], progress[::-1]) == report
+
+    legacy = tmp_path / "legacy.db"
+    _seed_qa_db(legacy)
+    conn = sqlite3.connect(legacy)
+    conn.execute("ALTER TABLE qa_lanes DROP COLUMN attempt")
+    conn.execute("UPDATE qa_runs SET ticket_id = '987654', head = ?", ("feedface" * 5,))
+    conn.commit()
+    conn.close()
+    before = legacy.read_bytes()
+    legacy_report = build_diagnosis(
+        load_observations_from_db(legacy, repo=REPO, until=UNTIL), repo=REPO, since=SINCE,
+        until=SINCE + timedelta(seconds=1000), launch_spacing_seconds=30,
+    )
+    assert legacy.read_bytes() == before
+    assert _first_attempt_count(legacy_report.launch_spacing.providers["cursor-cloud"]) == 1
+    rendered = render_text(legacy_report) + json.dumps(report_to_dict(legacy_report))
+    for private in ("db-lane-1", "run-1", "job-1", "agent-1", "987654", "feedface"):
+        assert private not in rendered
+
+
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+def test_launch_spacing_first_attempts_skip_a_lane_whose_earliest_attempt_is_a_stored_retry(tmp_path, runner):
+    db = tmp_path / "rerun.db"
+    _seed_qa_db(db)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE qa_lanes SET attempt = 2, runner = ?, state = 'timed-out', reason = 'no-result-in-time',"
+        " result = NULL, started_at = ?, finished_at = ?, launch_called_at = ?",
+        (runner, T + 101.0, T + 150.0, T + 100.0),
+    )
+    conn.execute("UPDATE qa_runs SET runner = ?", (runner,))
+    conn.execute("INSERT INTO qa_runs SELECT 'run-2', repo, ticket_id, head, runner, state, ? FROM qa_runs", (T + 200.0,))
+    conn.execute(
+        "INSERT INTO qa_lanes SELECT 'db-lane-2', 'run-2', job_id, slice, kind, lane_no, scenarios, commit_sha,"
+        " base_commit, runner, agent_id, agent_url, 'reported', 1, NULL, 'PASS', ?, ?, ?, activity_polls"
+        " FROM qa_lanes",
+        (T + 201.0, T + 250.0, T + 200.0),
+    )
+    conn.commit()
+    conn.close()
+    before = db.read_bytes()
+    observations = load_observations_from_db(db, repo=REPO, until=UNTIL)
+    accepted = {"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 101}
+    progress = [_progress_record("db-lane-1", runner=runner, attempt=2, milestones=accepted)]
+
+    for order in (1, -1):
+        report = build_diagnosis(
+            observations[::order], progress, repo=REPO, since=SINCE,
+            until=SINCE + timedelta(seconds=1000), launch_spacing_seconds=15,
+        )
+        provider = report.launch_spacing.providers[runner]
+        assert report.runners[runner].lanes == 1
+        assert report.runners[runner].retries == 1
+        assert sum(cell.attempts for cell in provider.strata["head"].values()) == 2
+        assert _first_attempt_count(provider) == 0
+    assert db.read_bytes() == before
+
+
 def test_launch_spacing_counts_membership_ignores_outcomes():
     launches = [100, 110, 120, 300, 300, 500, 990]
     endings = [

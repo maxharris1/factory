@@ -25,6 +25,9 @@ issue #780 (recorded in PR #1664):
   sends `ping`, `describe`, `launch` and `stop` to that bot's sign-in over the
   build jobs' SSH path by piping one JSON request to the stdlib exec helper run
   under the login shell.
+- ORCH_QA_CLAUDE_POOL_OBSERVATION=1: a pooled launch reports and records an
+  opaque label for the accepting account, keyed by a file that never leaves
+  this host.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -60,6 +64,7 @@ from lib.factory_md import QaConfig
 from lib.harness_env import account_environ
 from lib.machines_yml import MachinesConfig, is_placeholder
 from lib.qa_capabilities import APP_SERVICES, DATASTORE, UNAVAILABLE, Capability
+from lib.qa_lane_progress import CONFIRMED_STOP_REPLY_CLASSES, StopReply, StopReplyClass
 from lib.qa_observations import DETAIL_CAP, Observations, ProbeJob, needs_docker, read_observations
 from lib.qa_runners import (
     AgentInfo,
@@ -75,6 +80,7 @@ from lib.qa_runners import (
 )
 from lib.qa_runners import _claude_cloud_exec
 from lib.qa_runners._claude_cloud_exec import (
+    POOL_MEMBER,
     LaunchAccount,
     LaunchRequest,
     StopRequest,
@@ -118,6 +124,7 @@ BINARY_ENV = "ORCH_QA_CLAUDE_BINARY"
 LAUNCH_TIMEOUT_ENV = "ORCH_QA_CLAUDE_TIMEOUT_SECONDS"
 STOP_TIMEOUT_ENV = "ORCH_QA_CLAUDE_STOP_TIMEOUT_SECONDS"
 REPO_URL_TEMPLATE_ENV = "ORCH_QA_REPO_URL_TEMPLATE"
+POOL_OBSERVATION_ENV = "ORCH_QA_CLAUDE_POOL_OBSERVATION"
 
 DEFAULT_WORK_ROOT = Path("/tmp") / "factory-qa-claude"
 DEFAULT_REPO_CACHE = Path("/tmp") / "factory-qa-repos"
@@ -244,6 +251,14 @@ _ALREADY_ENDED_PATTERNS = (
 )
 _SESSION_NOT_FOUND_PATTERNS = (
     re.compile(r"\bsession(?:\s+[A-Za-z0-9._-]+)?\s+(?:is\s+)?not\s+found\b", re.IGNORECASE),
+)
+_STOP_REFUSED_PATTERN = re.compile(
+    r"\b(?:(?:stop|request|access)(?:\s+[\w-]+)?\s+(?:was\s+|is\s+|has\s+been\s+)?"
+    r"(?:rejected|refused|denied|forbidden|not\s+(?:allowed|permitted|authori[sz]ed))|"
+    r"(?:rejected|refused|denied)\s+(?:(?:the|this|your|our|a)\s+)?(?:stop|request|access)|"
+    r"(?:refused|declined)\s+to\s+stop|"
+    r"not\s+(?:allowed|permitted|authori[sz]ed)\s+to\s+stop|forbidden|unauthori[sz]ed)\b",
+    re.IGNORECASE,
 )
 
 
@@ -442,13 +457,40 @@ def _is_missing_remote_ref(text: str, ref: str) -> bool:
     )
 
 
-def _is_already_ended(text: str, *, under_launch_account: bool) -> bool:
-    plain = _message_text(text)
-    if is_usage_limit(plain) or _is_outage(plain):
-        return False
+def _classify_stop_reply(
+    returncode: int, stdout: str, stderr: str, *, under_launch_account: bool
+) -> tuple[StopReplyClass, str]:
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    if returncode == 0:
+        raw_out = stdout.strip()
+        data = None
+        if raw_out.startswith("{"):
+            try:
+                data = json.loads(raw_out)
+            except ValueError:
+                data = None
+        if not (isinstance(data, dict) and data.get("ok") is False):
+            return "acknowledged", combined
+        combined = str(data.get("error") or data.get("message") or combined)
+    plain = _message_text(combined)
+    if is_usage_limit(plain):
+        return "refused", combined
+    if _is_outage(plain):
+        return "unknown", combined
     if any(pattern.search(plain) for pattern in _ALREADY_ENDED_PATTERNS):
-        return True
-    return under_launch_account and any(pattern.search(plain) for pattern in _SESSION_NOT_FOUND_PATTERNS)
+        return "already-ended", combined
+    if any(pattern.search(plain) for pattern in _SESSION_NOT_FOUND_PATTERNS):
+        return ("missing-session" if under_launch_account else "unknown"), combined
+    if _is_access_denied(plain) or _STOP_REFUSED_PATTERN.search(plain):
+        return "refused", combined
+    return "unknown", combined
+
+
+def _recorded_stop_reply(saved: Mapping[str, object]) -> StopReply | None:
+    try:
+        return StopReply(saved.get("stop_reply"), saved.get("stop_observed_at"))  # type: ignore[arg-type]
+    except ValueError:
+        return None
 
 
 def _classify_cli_failure(prefix: str, text: str, returncode: int) -> LaunchFailed | RunnerOutage | UsageLimit:
@@ -567,6 +609,47 @@ def _write_json_if_absent(path: Path, data: Mapping[str, object]) -> bool:
             os.unlink(tmp_name)
         except OSError:
             pass
+
+
+def _observation_key(work_root: Path) -> bytes | None:
+    path = work_root / "pool-observation.key"
+    try:
+        if not path.exists():
+            work_root.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(work_root))
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(os.urandom(32))
+                try:
+                    os.link(tmp_name, path)
+                except FileExistsError:
+                    pass
+            finally:
+                os.unlink(tmp_name)
+        key = path.read_bytes()
+    except OSError:
+        return None
+    return key if len(key) == 32 else None
+
+
+def _mac(key: bytes, *parts: str) -> str:
+    return hmac.new(key, "\0".join(parts).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _pool_labels(key: bytes, repo: str, environment: str, accounts: Sequence[str]) -> dict[str, str]:
+    members = sorted(accounts)
+    scope = _mac(key, "scope", repo, environment, *members)[:10]
+    labels = {account: f"{scope}.{_mac(key, 'member', scope, account)[:10]}" for account in members}
+    return labels if len(set(labels.values())) == len(labels) else {}
+
+
+def _pool_member(record: Mapping[str, object]) -> str | None:
+    value = record.get("pool_member")
+    return value if isinstance(value, str) and POOL_MEMBER.fullmatch(value) else None
+
+
+def _without_pool_member(record: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in record.items() if key != "pool_member"}
 
 
 def _lane_record(session_record: Mapping[str, object]) -> dict[str, object]:
@@ -720,6 +803,7 @@ class _Started:
     machine: str
     checkout: str
     config_dir: str
+    pool_member: str | None = None
 
 
 def _started(proc: subprocess.CompletedProcess[str], checkout: str, config_dir: str) -> _Started:
@@ -943,6 +1027,7 @@ class ClaudeCloudConfig:
     repo_url_template: str = DEFAULT_REPO_URL_TEMPLATE
     stop_message: str = DEFAULT_STOP_MESSAGE
     environments: EnvironmentMap = field(default_factory=lambda: MappingProxyType({}))
+    pool_observation: bool = False
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> ClaudeCloudConfig:
@@ -965,6 +1050,7 @@ class ClaudeCloudConfig:
             stop_timeout_seconds=stop_timeout,
             repo_url_template=url_template,
             environments=environments,
+            pool_observation=env.get(POOL_OBSERVATION_ENV, "").strip() == "1",
         )
 
 
@@ -980,8 +1066,11 @@ class ClaudeCloudRunner:
         remote: Callable[[], BotSshTarget | None] = _no_remote,
         transport: ByteTransport | None = None,
         account_states: AccountStateReader | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.config = config or ClaudeCloudConfig.from_env(environ)
+        self._clock = clock
+        self._stop_replies: dict[str, StopReply] = {}
         self._account_states = account_states
         self._run = run
         self._run_pty = run_pty
@@ -1265,6 +1354,7 @@ class ClaudeCloudRunner:
         ]
 
     def _saved_lane(self, lane_id: str) -> Launched | None:
+        observing = self.config.pool_observation
         saved = _read_json(self._lane_marker(lane_id))
         if saved.get("lane_id") == lane_id:
             agent_id = saved.get("agent_id")
@@ -1272,11 +1362,19 @@ class ClaudeCloudRunner:
             if isinstance(agent_id, str) and isinstance(url, str) and agent_id and url:
                 session_marker = self._session_marker(agent_id)
                 config_dir = saved.get("config_dir")
-                if isinstance(config_dir, str) and config_dir:
-                    with self._lock(self._session_lock(agent_id)):
-                        if not session_marker.exists():
-                            _write_json_if_absent(session_marker, {**saved, "state": "running"})
-                return Launched(agent_id=agent_id, url=url)
+                member = _pool_member(saved)
+                with self._lock(self._session_lock(agent_id)):
+                    if isinstance(config_dir, str) and config_dir and not session_marker.exists():
+                        rebuilt = saved if observing else _without_pool_member(saved)
+                        _write_json_if_absent(session_marker, {**rebuilt, "state": "running"})
+                    session = _read_json(session_marker)
+                    if session and _pool_member(session) != member:
+                        # Drop the label from both markers, even when not observing, so losing either one
+                        # cannot promote the other's.
+                        _write_json_atomic(session_marker, _without_pool_member(session))
+                        _write_json_atomic(self._lane_marker(lane_id), _without_pool_member(saved))
+                        member = None
+                return Launched(agent_id=agent_id, url=url, served_by=member if observing else None)
         sessions_dir = self._sessions_dir()
         if sessions_dir.is_dir():
             for marker in sorted(sessions_dir.glob("*.json")):
@@ -1286,7 +1384,9 @@ class ClaudeCloudRunner:
                 agent_id = record.get("agent_id")
                 url = record.get("url")
                 if isinstance(agent_id, str) and isinstance(url, str) and agent_id and url:
-                    adopted = Launched(agent_id=agent_id, url=url)
+                    if not observing:
+                        record = _without_pool_member(record)
+                    adopted = Launched(agent_id=agent_id, url=url, served_by=_pool_member(record))
                     _write_json_atomic(self._lane_marker(lane_id), _lane_record(record))
                     return adopted
         return None
@@ -1312,6 +1412,8 @@ class ClaudeCloudRunner:
         }
         if host is not None:
             record["host"] = host
+        if launched.served_by is not None:
+            record["pool_member"] = launched.served_by
         _write_json_atomic(self._session_marker(launched.agent_id), record)
         _write_json_atomic(self._lane_marker(lane.lane_id), _lane_record(record))
 
@@ -1329,24 +1431,40 @@ class ClaudeCloudRunner:
 
             remote_url = self._validate_lane(lane)
             accounts = self._resolve_environment(lane)
+            labels = self._observed_labels(lane, accounts)
             helper = self._helper()
             if helper is None:
-                started = self._local_launch(lane, remote_url, accounts)
+                started = self._local_launch(lane, remote_url, accounts, labels)
             else:
-                started = self._remote_launch(helper, lane, remote_url, accounts)
+                started = self._remote_launch(helper, lane, remote_url, accounts, labels)
+            launched = replace(started.launched, served_by=started.pool_member)
             self._persist_markers(
                 lane,
-                started.launched,
+                launched,
                 checkout=started.checkout,
                 machine=started.machine,
                 config_dir=started.config_dir,
                 host=None if helper is None else helper.target.label,
             )
-            self._by_lane[lane.lane_id] = started.launched
-            return started.launched
+            self._by_lane[lane.lane_id] = launched
+            return launched
+
+    def _observed_labels(
+        self, lane: Lane, accounts: _Account | tuple[AccountTarget[_Account], ...]
+    ) -> Mapping[str, str]:
+        if not self.config.pool_observation or isinstance(accounts, _Account):
+            return {}
+        key = _observation_key(self._work_root())
+        if key is None:
+            return {}
+        return _pool_labels(key, lane.repo, lane.environment_name.strip(), [target.account for target in accounts])
 
     def _local_launch(
-        self, lane: Lane, remote_url: str, accounts: _Account | tuple[AccountTarget[_Account], ...]
+        self,
+        lane: Lane,
+        remote_url: str,
+        accounts: _Account | tuple[AccountTarget[_Account], ...],
+        labels: Mapping[str, str],
     ) -> _Started:
         checkout = self.checkout_path_for(lane.repo, lane.base_ref)
         checkout_lock = checkout.parent / f"{checkout.name}.lock"
@@ -1385,7 +1503,10 @@ class ClaudeCloudRunner:
         with self._lock(checkout_lock):
             if isinstance(accounts, _Account):
                 return attempt(accounts)
-            return AccountPool(accounts, self._account_states).launch(lambda target: attempt(target.target))
+            account, started = AccountPool(accounts, self._account_states).launch(
+                lambda target: (target.account, attempt(target.target))
+            )
+            return replace(started, pool_member=labels.get(account))
 
     def _remote_launch(
         self,
@@ -1393,6 +1514,7 @@ class ClaudeCloudRunner:
         lane: Lane,
         remote_url: str,
         accounts: _Account | tuple[AccountTarget[_Account], ...],
+        labels: Mapping[str, str],
     ) -> _Started:
         if isinstance(accounts, _Account):
             plan = AccountPlan((AccountTarget(lane.lane_id, accounts),), limited=False)
@@ -1411,7 +1533,10 @@ class ClaudeCloudRunner:
                     lane_id=lane.lane_id,
                     commits=lane.commits,
                     accounts=tuple(
-                        LaunchAccount(target.target.config_dir, target.target.cli_environment) for target in plan.order
+                        LaunchAccount(
+                            target.target.config_dir, target.target.cli_environment, labels.get(target.account)
+                        )
+                        for target in plan.order
                     ),
                     model=lane.model,
                     claude_binary=self.config.claude_binary,
@@ -1426,9 +1551,11 @@ class ClaudeCloudRunner:
         except _NoEligibleAccount:
             raise plan.exhausted(None) from None
         launch_config_dir = reply.get("config_dir", plan.order[0].target.config_dir if plan.order else None)
-        return _started(
+        started = _started(
             proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else ""
         )
+        member = reply.get("member")
+        return replace(started, pool_member=member if member in labels.values() else None)
 
     def status(self, agent_id: str) -> AgentStatus:
         """Return the locally recorded session state.
@@ -1438,21 +1565,25 @@ class ClaudeCloudRunner:
         and ``claude sessions`` do not exist, and ``attach``/``logs``/``stop``/
         ``rm``/``respawn`` apply to background sessions only). ``status()``
         therefore reflects the session marker written by ``launch()`` and
-        flipped to ``"ended"`` once ``stop()`` succeeds or observes an
-        already-ended session. Silent remote exits that never upload a result
-        are reclaimed by the worker's ``qa.timeout_minutes`` deadline, which
-        invokes ``stop()`` and records ``timed-out``.
+        flipped to ``"ended"`` once ``stop()`` gets a confirmed stop reply.
+        Silent remote exits that never upload a result are reclaimed by the
+        worker's ``qa.timeout_minutes`` deadline, which invokes ``stop()`` and
+        records ``timed-out``.
         """
         saved = _read_json(self._session_marker(agent_id))
         if saved.get("state") == "ended":
             return "ended"
         return "running"
 
-    def _mark_ended(self, agent_id: str, saved: Mapping[str, object]) -> None:
-        updated = dict(saved)
-        updated["agent_id"] = agent_id
-        updated["state"] = "ended"
-        _write_json_atomic(self._session_marker(agent_id), updated)
+    def stop_reply(self, agent_id: str) -> StopReply | None:
+        return self._latest_stop_reply(agent_id, _read_json(self._session_marker(agent_id)))
+
+    def _latest_stop_reply(self, agent_id: str, saved: Mapping[str, object]) -> StopReply | None:
+        recorded = _recorded_stop_reply(saved)
+        remembered = self._stop_replies.get(agent_id)
+        if recorded is None or (remembered is not None and remembered.observed_at > recorded.observed_at):
+            return remembered
+        return recorded
 
     def stop(self, agent_id: str) -> None:
         marker = self._session_marker(agent_id)
@@ -1471,28 +1602,26 @@ class ClaudeCloudRunner:
                 proc = self._local_stop(agent_id, saved, saved_config if under_launch_account else None)
             else:
                 proc = self._remote_stop(helper, agent_id, saved, saved_config if under_launch_account else None)
+            reply_class, err_text = _classify_stop_reply(
+                proc.returncode, proc.stdout or "", proc.stderr or "", under_launch_account=under_launch_account
+            )
+            reply = StopReply(reply_class, self._clock())
+            prior = self._latest_stop_reply(agent_id, saved)
+            if reply.reply_class == "unknown" and prior is not None and prior.reply_class == "refused":
+                reply = prior
+            fields = {"stop_reply": reply.reply_class, "stop_observed_at": reply.observed_at}
 
-            combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-            if proc.returncode == 0:
-                raw_out = (proc.stdout or "").strip()
-                if raw_out.startswith("{"):
-                    try:
-                        data = json.loads(raw_out)
-                    except ValueError:
-                        data = None
-                    if isinstance(data, dict) and data.get("ok") is False:
-                        err_text = str(data.get("error") or data.get("message") or combined)
-                        if _is_already_ended(err_text, under_launch_account=under_launch_account):
-                            self._mark_ended(agent_id, saved)
-                            return
-                        raise _classify_cli_failure("claude stop failed", err_text, proc.returncode)
-                self._mark_ended(agent_id, saved)
+            if reply.reply_class in CONFIRMED_STOP_REPLY_CLASSES:
+                _write_json_atomic(marker, {**saved, **fields, "agent_id": agent_id, "state": "ended"})
+                self._stop_replies.pop(agent_id, None)
                 return
-
-            if _is_already_ended(combined, under_launch_account=under_launch_account):
-                self._mark_ended(agent_id, saved)
-                return
-            raise _classify_cli_failure("claude stop failed", combined, proc.returncode)
+            self._stop_replies[agent_id] = reply
+            if saved:
+                try:
+                    _write_json_atomic(marker, {**saved, **fields})
+                except (OSError, LaunchFailed):
+                    pass
+            raise _classify_cli_failure("claude stop failed", err_text, proc.returncode)
 
     def _local_stop(
         self, agent_id: str, saved: Mapping[str, object], config_dir: str | None

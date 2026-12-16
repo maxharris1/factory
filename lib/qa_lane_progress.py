@@ -37,6 +37,20 @@ UnknownReason = Literal[
 
 IntervalValue = float | UnknownReason
 
+StopReplyClass = Literal["acknowledged", "already-ended", "missing-session", "refused", "unknown"]
+STOP_REPLY_CLASSES: tuple[StopReplyClass, ...] = (
+    "acknowledged",
+    "already-ended",
+    "missing-session",
+    "refused",
+    "unknown",
+)
+CONFIRMED_STOP_REPLY_CLASSES: frozenset[StopReplyClass] = frozenset({
+    "acknowledged",
+    "already-ended",
+    "missing-session",
+})
+
 LEGACY_SERIALIZED_KEYS: frozenset[str] = frozenset({
     "lane_id",
     "run_id",
@@ -98,6 +112,17 @@ class Diagnosis:
     def __post_init__(self) -> None:
         if not isinstance(self.intervals, MappingProxyType):
             object.__setattr__(self, "intervals", MappingProxyType(dict(self.intervals)))
+
+
+@dataclass(frozen=True)
+class StopReply:
+    reply_class: StopReplyClass
+    observed_at: float
+
+    def __post_init__(self) -> None:
+        if self.reply_class not in STOP_REPLY_CLASSES:
+            raise ValueError(f"invalid stop reply class: {self.reply_class!r}")
+        object.__setattr__(self, "observed_at", _finite_float(self.observed_at))
 
 
 def _finite_float(value: object) -> float:
