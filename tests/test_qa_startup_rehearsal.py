@@ -5,6 +5,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from http.client import HTTPConnection
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -291,3 +292,106 @@ def test_doctor_passes_after_one_recovery(tmp_path):
         assert result.status == "READY" and result.recovery_attempts == 1
         assert lines(spec.worktree_dir / "recovered") == ["r"]
         assert result.posted[-2:] == ("doctor-failed", "doctor-passed")
+
+
+_FOREIGN = """\
+import socket, sys, time
+from pathlib import Path
+go, port = Path(sys.argv[1]), int(sys.argv[2])
+while not go.exists():
+    time.sleep(0.02)
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", port))
+listener.listen(1)
+conn, _ = listener.accept()
+conn.recv(65536)
+listener.close()
+conn.sendall(b"HTTP/1.0 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok")
+Path(sys.argv[3]).touch()
+conn.close()
+"""
+
+_SILENT = "import socket, sys, time; s = socket.socket(); s.bind((sys.argv[1], int(sys.argv[2]))); s.listen(); time.sleep(60)"
+
+
+def test_answer_from_a_foreign_process_is_not_owned_even_when_boot_listens_on_the_port(tmp_path):
+    target, port = make_repo(tmp_path), free_port()
+    (tmp_path / "foreign.py").write_text(_FOREIGN)
+    go, served = tmp_path / "go", tmp_path / "served"
+    foreign = subprocess.Popen([sys.executable, tmp_path / "foreign.py", go, str(port), served])
+    try:
+        spec = boot_spec(tmp_path, {}, target, base_url=f"http://127.0.0.1:{port}/", doctor=["true"],
+                         boot=f"touch {go}; exec {shlex.quote(sys.executable)} -c {shlex.quote(_SILENT)} 127.0.0.2 {port}")
+        result = run_candidate_startup(spec)
+        foreign.wait(timeout=10)
+    finally:
+        foreign.kill()
+    assert served.exists()
+    assert (result.status, result.stage) == ("BLOCKED", "ready") and "did not start" in result.detail
+    assert not (spec.startup_dir / "owner").exists()
+
+
+def test_boot_answering_is_owned_while_a_stranger_listens_on_another_address(tmp_path):
+    target, port = make_repo(tmp_path), free_port()
+    with socket.socket(socket.AF_INET6) as stranger:
+        try:
+            stranger.bind(("::1", port))
+        except OSError:
+            pytest.skip("no IPv6 loopback here")
+        stranger.listen()
+        spec = boot_spec(tmp_path, {}, target, boot=server_boot(port), base_url=f"http://127.0.0.1:{port}/")
+        result = run_candidate_startup(spec)
+    assert result.status == "READY" and result.reached == ("checkout", "boot", "ready", "doctor"), result
+
+
+_TRUNCATED = """\
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(8)
+while True:
+    c, _ = s.accept()
+    c.recv(65536)
+    c.sendall(b"HTTP/1.0 200 OK\\r\\nContent-Length: %d\\r\\n\\r\\n" % int(sys.argv[2]) + b"x" * int(sys.argv[3]))
+    c.close()
+"""
+
+
+@pytest.mark.parametrize("sent, ready", [(0, False), (64, True)])
+def test_default_health_check_needs_the_whole_declared_body(tmp_path, sent, ready):
+    target, port = make_repo(tmp_path), free_port()
+    (tmp_path / "lane.py").write_text(_TRUNCATED)
+    boot = f"exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} 64 {sent}"
+    spec = StartupSpec.load(write_spec(tmp_path, target, {}, deadline_epoch=time.time() + 3,
+                                       lane=dict(boot=boot, doctor=[], base_url=f"http://127.0.0.1:{port}/")))
+    result = run_candidate_startup(spec)
+    assert (result.status == "READY") is ready, result
+    if not ready:
+        assert result.stage == "ready" and "doctor" not in result.reached
+
+
+def test_recover_timeout_stops_the_whole_command_group(tmp_path):
+    target = make_repo(tmp_path)
+    late = "import time; from pathlib import Path; time.sleep(2.5); Path('late').touch()"
+    started = time.time()
+    spec = StartupSpec.load(write_spec(
+        tmp_path, target, {}, deadline_epoch=started + 1.5,
+        lane=dict(boot="true", doctor=["false"], recover=f"{shlex.quote(sys.executable)} -c {shlex.quote(late)}; echo done"),
+    ))
+    result = run_candidate_startup(spec)
+    assert (result.status, result.stage, result.recovery_attempts) == ("BLOCKED", "doctor", 1)
+    time.sleep(max(0.0, started + 4 - time.time()))
+    assert not (spec.worktree_dir / "late").exists()
+
+
+def test_cli_recovers_once_when_doctor_prints_undecodable_bytes(tmp_path):
+    target = make_repo(tmp_path)
+    path = write_spec(tmp_path, target, {}, lane=dict(doctor=["printf '\\377' >&2; exit 1"], recover="touch recovered"))
+    proc = subprocess.run([sys.executable, SCRIPT, "startup", "--spec", path], capture_output=True, text=True)
+    assert proc.returncode == 1, proc.stderr
+    raw, line = proc.stdout.splitlines()
+    assert json.loads(raw)["recovery_attempts"] == 1
+    assert line.startswith("BLOCKED failure_class=setup stage=doctor: ")
+    assert (tmp_path / "worktree" / "recovered").exists()

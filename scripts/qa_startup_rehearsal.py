@@ -11,8 +11,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from email import policy
 from email.parser import BytesParser
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock, Thread
 from types import MappingProxyType
@@ -282,46 +283,95 @@ def _remaining(spec: StartupSpec) -> float:
     return min(BOOT_WAIT_SECONDS, max(1.0, spec.deadline_epoch - time.time()))
 
 
-def _answers(url: str) -> bool:
-    try:
-        with urlopen(url, timeout=5):
-            return True
-    except HTTPError:
-        return True
-    except (URLError, OSError, HTTPException, ValueError):
-        return False
+def _proc_addr(text: str) -> tuple[str, int]:
+    host, _, port = text.partition(":")
+    raw = bytes.fromhex(host)
+    packed = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+    ip = ip_address(packed)
+    return str(getattr(ip, "ipv4_mapped", None) or ip), int(port, 16)
 
 
-def _listener_pids(port: int) -> list[int]:
-    tables = [Path("/proc/net/tcp"), Path("/proc/net/tcp6")]
-    if not tables[0].exists():
+def _norm(addr: tuple) -> tuple[str, int]:
+    ip = ip_address(addr[0])
+    return str(getattr(ip, "ipv4_mapped", None) or ip), addr[1]
+
+
+def _serving_pids(local: tuple[str, int], remote: tuple[str, int]) -> set[int]:
+    """Pids holding the server end of the connection from `local` to `remote`."""
+    if not Path("/proc/net/tcp").exists():
         try:
-            out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            out = subprocess.run(["lsof", "-nP", f"-iTCP:{remote[1]}", "-sTCP:ESTABLISHED", "-Fpn"],
                                  capture_output=True, text=True, timeout=5).stdout
         except (OSError, subprocess.TimeoutExpired):
-            return []
-        return [int(pid) for pid in out.split()]
-    sockets: dict[str, int] = {}
-    for table in tables:
+            return set()
+        pids, pid = set(), 0
+        for line in out.splitlines():
+            if line.startswith("p"):
+                pid = int(line[1:])
+            elif line.startswith("n") and "->" in line:
+                ends = [e.rpartition(":") for e in line[1:].split("->")]
+                if [(_norm((h.strip("[]"), int(p)))) for h, _, p in ends] == [remote, local]:
+                    pids.add(pid)
+        return pids
+    inodes = set()
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
         try:
             rows = table.read_text().splitlines()[1:]
         except OSError:
             continue
         for row in rows:
             cols = row.split()
-            if cols[3] == "0A" and int(cols[1].rpartition(":")[2], 16) == port:
-                sockets[f"socket:[{cols[9]}]"] = 0
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
-            continue
+            if cols[9] != "0" and (_proc_addr(cols[1]), _proc_addr(cols[2])) == (remote, local):
+                inodes.add(f"socket:[{cols[9]}]")
+    pids = set()
+    for proc in Path("/proc").iterdir() if inodes else ():
+        if proc.name.isdigit():
+            try:
+                if any(os.readlink(fd) in inodes for fd in (proc / "fd").iterdir()):
+                    pids.add(int(proc.name))
+            except OSError:
+                continue
+    return pids
+
+
+def _answers(url: str) -> bool:
+    """Whether `url` sends a whole response, error statuses included."""
+    try:
+        with urlopen(url, timeout=5) as response:
+            response.read()
+        return True
+    except HTTPError as exc:
         try:
-            for fd in (proc / "fd").iterdir():
-                link = os.readlink(fd)
-                if link in sockets:
-                    sockets[link] = int(proc.name)
-        except OSError:
-            continue
-    return list(sockets.values())
+            exc.read()
+            return True
+        except (OSError, HTTPException):
+            return False
+        finally:
+            exc.close()
+    except (URLError, OSError, HTTPException, ValueError):
+        return False
+
+
+def _probe(url: str) -> tuple[bool, set[int]]:
+    """Whether the http `url` sends a whole response, and the pids that served that exact connection."""
+    parts = urlsplit(url)
+    conn = HTTPConnection(parts.hostname, parts.port or 80, timeout=5)
+    try:
+        conn.connect()
+        local, remote = _norm(conn.sock.getsockname()), _norm(conn.sock.getpeername())
+        pids: set[int] = set()
+        for _ in range(20):
+            pids = _serving_pids(local, remote)
+            if pids:
+                break
+            time.sleep(0.1)
+        conn.request("GET", (parts.path or "/") + ("?" + parts.query if parts.query else ""))
+        conn.getresponse().read()
+        return True, pids
+    except (OSError, HTTPException, ValueError):
+        return False, set()
+    finally:
+        conn.close()
 
 
 def _started(pgid: int, pid: int) -> bool:
@@ -335,9 +385,10 @@ def _started(pgid: int, pid: int) -> bool:
     return False
 
 
-def _ours(port: int, pgid: int) -> bool:
-    pids = _listener_pids(port)
-    return bool(pids) and all(_started(pgid, pid) for pid in pids)
+def _owned_answer(url: str, pgid: int) -> tuple[bool, bool]:
+    """Whether `url` answers whole, and whether a process `pgid` started served that answer."""
+    answered, pids = _probe(url)
+    return answered, answered and bool(pids) and all(_started(pgid, pid) for pid in pids)
 
 
 def _stop(pgid: int) -> None:
@@ -353,11 +404,16 @@ def _stop(pgid: int) -> None:
 
 
 def _sh(spec: StartupSpec, command: str) -> subprocess.CompletedProcess | None:
+    proc = subprocess.Popen(["sh", "-c", command], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                            start_new_session=True)
     try:
-        return subprocess.run(["sh", "-c", command], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=_remaining(spec))
+        out, err = proc.communicate(timeout=_remaining(spec))
     except subprocess.TimeoutExpired:
+        _stop(proc.pid)
+        proc.wait()
         return None
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
 def _doctor(spec: StartupSpec) -> str | None:
@@ -376,17 +432,21 @@ def _boot(run: _Run) -> None:
     spec, lane = run.spec, run.spec.lane
     parts = urlsplit(lane.base_url)
     loopback = parts.hostname in ("127.0.0.1", "localhost", "::1")
-    port = parts.port or (443 if parts.scheme == "https" else 80)
     owner = spec.startup_dir / "owner"
     identity = f"{spec.run_id} {spec.lane_no} {spec.attempt} {spec.commit}"
 
-    def ours(pgid: int) -> bool:
-        return parts.scheme == "http" and _ours(port, pgid)
+    def answer(pgid: int) -> tuple[bool, bool]:
+        if not loopback:
+            answered = _answers(lane.base_url)
+            return answered, answered
+        if parts.scheme != "http":
+            return _answers(lane.base_url), False
+        return _owned_answer(lane.base_url, pgid)
 
     recorded = owner.read_text().splitlines() if owner.exists() else []
     if len(recorded) == 2 and recorded[0] == identity and recorded[1].isdigit():
         pgid = int(recorded[1])
-        if _answers(lane.base_url) and (not loopback or ours(pgid)) and _doctor(spec) is None:
+        if answer(pgid)[1] and _doctor(spec) is None:
             run.instance_reused, run.boot_seconds = True, 0.0
             return
         _stop(pgid)
@@ -413,8 +473,9 @@ def _boot(run: _Run) -> None:
 
     while True:
         code = proc.poll()
-        if _answers(lane.base_url):
-            if not loopback or ours(proc.pid):
+        answered, owned = answer(proc.pid)
+        if answered:
+            if owned:
                 break
             _stop(proc.pid)
             raise _Blocked("ready", unowned)
