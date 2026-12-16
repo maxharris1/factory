@@ -1716,9 +1716,9 @@ class QaWorker:
                 self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
         if not pending:
             return
-        observed_at = self.queue.now()
         closing = [row.lane_id for _, _, rows in pending for row, close in rows if close]
         with self._closing_lock:
+            observed_at = self.queue.now()
             self._closing.update(dict.fromkeys(closing, observed_at))
         try:
             self._observe_final([(row, plan.repo) for _, plan, rows in pending for row, _ in rows], observed_at)

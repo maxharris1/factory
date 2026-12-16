@@ -1487,6 +1487,98 @@ def test_startup_read_spanning_close_is_stamped_at_closure(
     assert diagnose(saved).intervals["boot"] == "unknown:implied"
 
 
+class _ContendedLock:
+    def __init__(self, lock: threading.Lock, on_contended: Callable[[], None]) -> None:
+        self.lock = lock
+        self.on_contended = on_contended
+        self.owner: threading.Thread | None = None
+        self.contended = False
+
+    def __enter__(self) -> None:
+        if not self.lock.acquire(blocking=False):
+            if threading.current_thread() is threading.main_thread():
+                self.contended = True
+                self.on_contended()
+            assert self.lock.acquire(timeout=5)
+        self.owner = threading.current_thread()
+
+    def __exit__(self, *_: object) -> None:
+        self.owner = None
+        self.lock.release()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("end,at", [("timeout", 300), ("ended", 45)])
+@pytest.mark.parametrize("delay", [0.0, 0.25], ids=["zero-delay", "lock-wait"])
+def test_startup_ready_polled_before_closure_stays_inside_lane_lifetime(
+    tmp_path: Path, replay_root: Path, private: bool, end: str, at: float, delay: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    closes = row.started_at + at
+    lab.run.now[0] = row.started_at + 30
+    lab.storage.objects[_first_live_key(runner, "startup/boot.json")] = receipts["boot"]
+    lab.worker.stream_activity()
+    activity_before = _saved_startup(lab, row).observed.get(Milestone.FIRST_ACTIVITY)
+    _restart(lab)
+    _poll_at(lab, closes - 15)
+    lab.storage.objects[_first_live_key(runner, "startup/ready.json")] = receipts["ready"]
+
+    poll = threading.Thread(target=lab.worker.stream_activity)
+    paused = threading.Event()
+    release = threading.Event()
+    closed_at = lab.worker._closed_at
+
+    def pause(found: LaneRow) -> float | None:
+        if threading.current_thread() is poll and not paused.is_set():
+            paused.set()
+            assert release.wait(5)
+        return closed_at(found)
+
+    def contended() -> None:
+        lab.run.now[0] += delay
+        release.set()
+
+    lock = _ContendedLock(lab.worker._closing_lock, contended)
+    monkeypatch.setattr(lab.worker, "_closing_lock", lock)
+    monkeypatch.setattr(lab.worker, "_closed_at", pause)
+
+    def unlocked(read: Callable[..., Any]) -> Callable[..., Any]:
+        def checked(*args: Any) -> Any:
+            assert lock.owner is not threading.current_thread()
+            return read(*args)
+        return checked
+
+    monkeypatch.setattr(lab.storage, "list_keys", unlocked(lab.storage.list_keys))
+    monkeypatch.setattr(lab.storage, "fetch", unlocked(lab.storage.fetch))
+    if (activity := getattr(lab.fakes[runner], "activity", None)) is not None:
+        monkeypatch.setattr(lab.fakes[runner], "activity", unlocked(activity))
+
+    lab.run.now[0] = closes - 1
+    try:
+        poll.start()
+        assert paused.wait(5)
+        began = time.monotonic()
+        _end_at(lab, row, runner, end, at)
+        assert time.monotonic() - began < 5
+    finally:
+        release.set()
+        poll.join(5)
+    assert not poll.is_alive() and lock.contended
+
+    [closed] = lab.worker._lanes(row.run_id)
+    saved = _saved_startup(lab, row)
+    assert saved.observed[Milestone.APP_READY] <= closed.finished_at
+    assert (closed.started_at, closed.finished_at) == (row.started_at, closes + delay)
+    assert lab.lanes()[0][2:5] == (1, *_CLOSES[end]) and len(lab.launched()) == 1
+    assert lab.header()["result"] == "BLOCKED"
+    assert saved.observed.get(Milestone.FIRST_ACTIVITY) == activity_before
+    boot = saved.observed[Milestone.APP_READY] - saved.observed[Milestone.BOOT_STARTED]
+    assert diagnose(saved).intervals["boot"] == boot == at - 30 + delay
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["cursor-cloud"], indirect=True)
 @pytest.mark.parametrize("end", ["timeout", "ended"])
 def test_replayed_checkpoint_after_close_leaves_activity_interval_unknown(
