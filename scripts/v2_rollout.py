@@ -37,6 +37,18 @@ FLAG_STEP = "Flag report exceptions"
 WORKFLOW_PATH = ".github/workflows/v2-rollout.yml"
 JOB_NAME = "inspect"
 MAX_RECEIPT_PROBES = 3
+# A cache key is only a pointer to a push report; each is verified against the
+# run's own attempt and job steps before it counts.
+RECEIPT_KEY_PREFIX = "v2-rollout-report-v1-"
+RECEIPT_KEY_RE = re.compile(r"^v2-rollout-report-v1-([0-9]+)-([0-9]+)$")
+RECEIPT_CACHES_PATH = (
+    f"actions/caches?ref=refs/heads/main&key={RECEIPT_KEY_PREFIX}&sort=created_at&direction=desc&per_page=10"
+)
+MAX_CACHE_RECEIPT_PROBES = 4
+RECEIPT_ORDER_SKEW = timedelta(seconds=60)
+# Per push decision, independent of burst size: one cache listing, up to two
+# reads (attempt, jobs) per cached pointer, then the replay's blocker probes.
+MAX_RECEIPT_READS = 1 + 2 * MAX_CACHE_RECEIPT_PROBES + MAX_RECEIPT_PROBES
 FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
 Row = dict[str, Any]
 
@@ -48,6 +60,7 @@ class Delivery:
     blockers: tuple[Row, ...] = ()
     uncertainty: str | None = None
     priority: tuple[Row, ...] = ()
+    contested: bool = False
 
 
 @dataclass(frozen=True)
@@ -293,6 +306,92 @@ def latest_receipt(
     return Lookup(receipt=None, uncertainty=uncertainty, reads=reads)
 
 
+def _parse_receipt_key(entry: Any) -> tuple[int, int] | None:
+    if not isinstance(entry, dict) or entry.get("ref") != "refs/heads/main":
+        return None
+    match = RECEIPT_KEY_RE.match(str(entry.get("key", "")))
+    if match is None:
+        return None
+    run_id, attempt = int(match[1]), int(match[2])
+    return (run_id, attempt) if run_id > 0 and attempt > 0 else None
+
+
+def _cached_receipt(
+    history: list[Row], self_created: datetime, self_id: int | str | None
+) -> tuple[Lookup, dict[int, str]]:
+    try:
+        payload = _read(RECEIPT_CACHES_PATH)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return Lookup(None, "receipt cache unreadable", 1), {}
+    entries = payload.get("actions_caches") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return Lookup(None, "receipt cache unreadable", 1), {}
+
+    rows = {(r.get("id"), r.get("run_attempt")): r for r in history if isinstance(r, dict)}
+    reads, probes = 1, 0
+    best: Receipt | None = None
+    uncertainty: str | None = None
+    probed: dict[int, str] = {}
+    seen: set[tuple[int, int]] = set()
+
+    def doubt(reason: str) -> None:
+        nonlocal uncertainty
+        if best is None and uncertainty is None:
+            uncertainty = reason
+
+    for entry in entries:
+        pointer = _parse_receipt_key(entry)
+        try:
+            saved = _time(entry["created_at"])
+        except (TypeError, KeyError, ValueError):
+            saved = None
+        if best is not None and saved is not None and saved < best.created - RECEIPT_ORDER_SKEW:
+            break
+        if pointer is None or saved is None:
+            doubt("receipt cache entry malformed")
+            continue
+        if pointer in seen or _same_id(pointer[0], self_id):
+            continue
+        seen.add(pointer)
+        if probes >= MAX_CACHE_RECEIPT_PROBES:
+            doubt(f"no verified receipt in the {MAX_CACHE_RECEIPT_PROBES} newest cache entries")
+            break
+        probes += 1
+        run_id, attempt = pointer
+        row = rows.get(pointer)
+        in_history = row is not None
+        if row is None:
+            reads += 1
+            try:
+                row = _read(f"actions/runs/{run_id}/attempts/{attempt}")
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                doubt(f"cached receipt {run_id}/{attempt} unreadable")
+                continue
+        try:
+            created = _time(row["created_at"])
+        except (TypeError, KeyError, ValueError):
+            created = None
+        if not (
+            _run_bound(row)
+            and row["id"] == run_id
+            and row["run_attempt"] == attempt
+            and row.get("event") == "push"
+            and created is not None
+            and _is_earlier(row, created, self_created, self_id)
+        ):
+            doubt(f"cached receipt {run_id}/{attempt} unbound")
+            continue
+        reads += 1
+        status, receipt = _probe(row)
+        if in_history:
+            probed[run_id] = status
+        if receipt is None:
+            doubt(f"cached receipt {run_id}/{attempt} {status}")
+        elif best is None or (receipt.created, receipt.run_id) > (best.created, best.run_id):
+            best = receipt
+    return Lookup(best, uncertainty, reads), probed
+
+
 def _closed_pulls(start: datetime) -> list[Row]:
     pulls = []
     for page in range(1, 51):
@@ -331,6 +430,11 @@ def _self_row(history: list[Row], self_id: int | str | None) -> Row | None:
     return next((r for r in history if _same_id(r.get("id"), self_id)), None)
 
 
+def _self_created(history: list[Row], now: datetime, self_id: int | str | None) -> datetime:
+    self_row = _self_row(history, self_id)
+    return _time(self_row["created_at"]) if self_row and self_row.get("created_at") else now
+
+
 def _schedule_times(history: list[Row]) -> list[datetime]:
     return sorted(
         (_time(r["created_at"]) for r in history if r.get("event") == "schedule" and r.get("created_at")),
@@ -350,10 +454,12 @@ def _fallback(
     current: datetime,
     unseen: datetime | None,
     evidence: Mapping[int, str],
+    probes: int,
+    seed: tuple[datetime, Row] | None = None,
 ) -> Delivery:
-    last_scans: deque[tuple[datetime, Row]] = deque()
+    last_scans: deque[tuple[datetime, Row]] = deque([seed] if seed else [])
     expired: list[Row] = []
-    previous: datetime | None = None
+    previous: datetime | None = seed[0] if seed else None
     for created, row in [*pushes, (current, None)]:
         status = evidence.get(row["id"]) if row else None
         if status in {"cancelled", "setup_failed", "report_failed"}:
@@ -374,13 +480,13 @@ def _fallback(
             due = True
         if status == "skipped" and not last_scans and unseen is None:
             remaining = [(t, r) for t, r in pushes if evidence.get(r["id"]) != "skipped"]
-            fallback = _fallback(gap, remaining, current, None, evidence)
+            fallback = _fallback(gap, remaining, current, None, evidence, probes, seed)
             return replace(fallback, uncertainty="skipped push contradicts replay")
         if due and status != "skipped":
             last_scans.append((created, row))
         previous = created
     blockers = tuple(row for _, row in reversed(last_scans))
-    remaining_probes = max(0, MAX_RECEIPT_PROBES - len(evidence))
+    remaining_probes = max(0, MAX_RECEIPT_PROBES - probes)
     if sum(r["id"] not in evidence for r in blockers) <= remaining_probes:
         return Delivery(gap, due, blockers)
 
@@ -403,10 +509,12 @@ def delivery(
     event: str | None = None,
     complete: bool = True,
     evidence: Mapping[int, str] | None = None,
+    receipt: Receipt | None = None,
+    probes: int | None = None,
 ) -> Delivery:
     self_row = _self_row(history, self_id)
     self_event = event if event is not None else (self_row.get("event", "push") if self_row else "push")
-    self_created = _time(self_row["created_at"]) if self_row and self_row.get("created_at") else now
+    self_created = _self_created(history, now, self_id)
 
     window = INTERVAL + GRACE
     receipts = _schedule_times(history)
@@ -447,7 +555,25 @@ def delivery(
     unseen = None
     if pushes and not complete and floor is None:
         unseen = min(pushes[0][0], _time(history[-1]["created_at"]))
-    return _fallback(gap, pushes, self_created, unseen, evidence or {})
+    hidden = not complete and (floor is None or _time(history[-1]["created_at"]) > floor)
+    contested = hidden or any(not _fallback_due(self_created, t) for t, _ in pushes)
+    evidence = dict(evidence or {})
+    spent = len(evidence) if probes is None else probes
+    seed = None
+    if (
+        receipt is not None
+        and receipt.event == "push"
+        and _is_earlier({"id": receipt.run_id}, receipt.created, self_created, self_id)
+        and (floor is None or receipt.created > floor)
+    ):
+        anchor = (receipt.created, receipt.run_id)
+        pushes = [(t, r) for t, r in pushes if (t, r["id"]) > anchor]
+        if unseen is not None and not _fallback_due(unseen - datetime.resolution, receipt.created):
+            unseen = None
+        seed = (receipt.created, {"id": receipt.run_id, "event": "push", "run_attempt": receipt.attempt})
+        evidence[receipt.run_id] = "completed"
+    result = _fallback(gap, pushes, self_created, unseen, evidence, spent, seed)
+    return replace(result, contested=contested)
 
 
 def members(rows: dict[int, Row]) -> tuple[set[int], dict[int, int]]:
@@ -552,12 +678,35 @@ def _write_output(key: str, value: str) -> None:
 def _push_scan(now: datetime, run_id: str | None) -> bool:
     history, complete = _audit_history()
     evidence: dict[int, str] = {}
+    receipt: Receipt | None = None
+    looked_up = False
+    blocker_probes = 0
     while True:
-        result = delivery(history, now, run_id, event="push", complete=complete, evidence=evidence)
+        result = delivery(
+            history,
+            now,
+            run_id,
+            event="push",
+            complete=complete,
+            evidence=evidence,
+            receipt=receipt,
+            probes=blocker_probes,
+        )
+        if result.contested and not looked_up:
+            looked_up = True
+            lookup, probed = _cached_receipt(history, _self_created(history, now, run_id), run_id)
+            evidence.update(probed)
+            receipt = lookup.receipt
+            if receipt is not None:
+                evidence[receipt.run_id] = "completed"
+                _log_receipt(receipt)
+            if lookup.uncertainty:
+                print(f"uncertainty={lookup.uncertainty}", file=sys.stderr)
+            continue
         candidates = result.priority + result.blockers
         candidate = next((row for row in candidates if row["id"] not in evidence), None)
         more_pages = not complete and len(history) < PAGE_SIZE * MAX_HISTORY_PAGES
-        probes_done = candidate is None or len(evidence) == MAX_RECEIPT_PROBES
+        probes_done = candidate is None or blocker_probes == MAX_RECEIPT_PROBES
         unresolved = result.scan and bool(result.blockers) and probes_done
         if more_pages and (result.uncertainty or unresolved):
             history, complete = _audit_history(history)
@@ -568,16 +717,21 @@ def _push_scan(now: datetime, run_id: str | None) -> bool:
             if candidate is not None:
                 print(f"uncertainty=unverified push {candidate['id']}", file=sys.stderr)
             return result.scan
-        status, receipt = _probe(candidate)
+        status, found = _probe(candidate)
+        blocker_probes += 1
         evidence[candidate["id"]] = status
-        if receipt is not None:
-            ts = receipt.created.isoformat().replace("+00:00", "Z")
-            exc = "true" if receipt.exceptions else "false"
-            print(f"receipt={receipt.run_id}/{receipt.attempt} created={ts} exceptions={exc}", file=sys.stderr)
+        if found is not None:
+            _log_receipt(found)
             if candidate in result.blockers:
                 return False
         if status in {"unreadable", "unbound", "pending"}:
             print(f"uncertainty=push {candidate['id']} {status}", file=sys.stderr)
+
+
+def _log_receipt(receipt: Receipt) -> None:
+    ts = receipt.created.isoformat().replace("+00:00", "Z")
+    exc = "true" if receipt.exceptions else "false"
+    print(f"receipt={receipt.run_id}/{receipt.attempt} created={ts} exceptions={exc}", file=sys.stderr)
 
 
 def decide(now: datetime | None = None) -> int:

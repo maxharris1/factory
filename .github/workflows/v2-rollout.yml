@@ -42,6 +42,19 @@ jobs:
         run: |
           set -o pipefail
           python scripts/v2_rollout.py report | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Prepare fallback report receipt
+        if: github.event_name == 'push' && steps.decide.outputs.scan == 'true' && steps.report.outcome == 'success'
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/v2-rollout-receipt"
+          echo "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/v2-rollout-receipt/receipt.txt"
+      - name: Record fallback report receipt
+        if: github.event_name == 'push' && steps.decide.outputs.scan == 'true' && steps.report.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/v2-rollout-receipt
+          key: v2-rollout-report-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Flag report exceptions
         if: steps.decide.outputs.scan == 'true' && steps.report.outputs.exceptions != '0'
         env:

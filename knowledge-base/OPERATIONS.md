@@ -20,6 +20,7 @@
 | Accepted, no checkpoint observed | Observer state, collection errors, last positive milestone and worker changes. Acceptance alone cannot prove execution. |
 | Checkpoint, no bundle | Last assigned scenario, result presence and collection status. Missing data cannot prove a failed upload. |
 | Bundle, no report | Collection, evidence validation and publication time. Separate lane closure from tracker publication. |
+| BLOCKED after a base timeout | Open the [completed head scenarios and proof](../tests/test_dashboard_qa_run.py) to inspect the failure. The timeout leaves the comparison unresolved. The [run and ticket actions](../tests/test_dashboard_qa_run_actions.py) omit Merge OK while viewing the blocked run. |
 | QA PASS with review changes | Compare assigned scenario and head with the finding. Separate a code defect, a missing trusted scenario and a wrong QA judgment. |
 | Missing dashboard playback | With [run detail access](../tests/test_dashboard_qa_lane.py), the lane still shows its state, runner and plan. A [playback problem](../tests/test_dashboard_qa_lane_checkpoints.py) means the stream could not be read. Check the installed build, progress mode, replay publication and evidence availability separately. Preserve access controls. |
 
