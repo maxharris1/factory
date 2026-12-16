@@ -873,6 +873,11 @@ def test_startup_unknown_reasons_and_observer_states() -> None:
     assert missing_ready_diag.intervals["boot"] == "unknown:implied"
     assert missing_ready_diag.intervals["doctor"] == "unknown:implied"
 
+    one_observation = LaneProgress(attempt=attempt, activity_observable=True)
+    one_observation = observe(one_observation, attempt, Milestone.BOOT_STARTED, 30.0)
+    one_observation = observe(one_observation, attempt, Milestone.APP_READY, 30.0)
+    assert diagnose(one_observation).intervals["boot"] == "unknown:implied"
+
     no_first_activity = LaneProgress(attempt=attempt, activity_observable=False)
     no_first_activity = observe(no_first_activity, attempt, Milestone.RUNNER_ACCEPTED, 10.0)
     no_first_activity = observe(no_first_activity, attempt, Milestone.CHECKOUT_STARTED, 15.0)

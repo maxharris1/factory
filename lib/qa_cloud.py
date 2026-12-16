@@ -829,6 +829,7 @@ class LaneRow:
     started_at: float
     launch_called_at: float | None
     pack_keys: tuple[str, ...] | None
+    finished_at: float | None = None
 
     @classmethod
     def of(cls, row: sqlite3.Row) -> LaneRow:
@@ -852,6 +853,7 @@ class LaneRow:
             started_at=row["started_at"],
             launch_called_at=row["launch_called_at"],
             pack_keys=None if row["pack_keys"] is None else tuple(json.loads(row["pack_keys"])),
+            finished_at=row["finished_at"],
         )
 
 
@@ -1712,12 +1714,13 @@ class QaWorker:
                 self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
         if not pending:
             return
-        self._observe_final([(row, plan.repo) for _, plan, rows in pending for row, _ in rows])
+        observed_at = self.queue.now()
+        self._observe_final([(row, plan.repo) for _, plan, rows in pending for row, _ in rows], observed_at)
         for job, plan, rows in pending:
             try:
                 for row, close in rows:
                     if close:
-                        self._close(row, *close)
+                        self._close(row, *close, now=observed_at)
                 self._settle_lanes(job, plan)
                 if self._job_state(job.id) == "running":
                     self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
@@ -2566,9 +2569,8 @@ class QaWorker:
     def _observes_final_checkpoint(self, runner: str) -> bool:
         return self.progress is not None and self._gets_checkpoints(runner)
 
-    def _observe_final(self, pending: list[tuple[LaneRow, str]]) -> None:
+    def _observe_final(self, pending: list[tuple[LaneRow, str]], observed_at: float) -> None:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
-        observed_at = self.queue.now()
         probes: dict[str, tuple[threading.Thread, Future[_LiveResult], list[Milestone]]] = {}
         private = self._progress_only()
 
@@ -2862,10 +2864,10 @@ class QaWorker:
             milestones, failed = self._live_milestones(row, repo, seed_activity=row.state in OPEN)
         except Exception:
             milestones, failed = [], True
-        if prior and (not milestones or prior[-1] > milestones[-1]):
+        if prior and (not milestones or prior[-1] >= milestones[-1]):
             self._record_milestones(row, prior, failed, observed_at)
         else:
-            self._record_milestones(row, milestones, failed)
+            self._record_milestones(row, milestones, failed, _closed_at(row))
         if failed:
             self._note(row, "checkpoints unavailable")
             return row.state not in OPEN
@@ -2976,7 +2978,7 @@ class QaWorker:
                 milestones, startup_failed = _startup_milestones(
                     row, storage, pending_startup, self._reached(row), stream.settled, seed_activity=not closed,
                 )
-                self._record_milestones(row, milestones, failed or startup_failed)
+                self._record_milestones(row, milestones, failed or startup_failed, _closed_at(row))
             elif failed:
                 self._progress(row, unavailable=True)
         if browser or activity is not None:
@@ -3893,12 +3895,14 @@ class QaWorker:
         if row.runner == LOCAL_DOCKER_RUNNER:
             self._finalize_persisted_telemetry(row, exit_code=exit_code, deadline=deadline)
 
-    def _close(self, row: LaneRow, state: str, reason: str | None, *, result: dict | None = None) -> None:
+    def _close(
+        self, row: LaneRow, state: str, reason: str | None, *, result: dict | None = None, now: float | None = None,
+    ) -> None:
         exit_code = 0 if state == "reported" else None
         self._finish_telemetry(row, exit_code=exit_code)
         with self.queue.connect() as connection:
             _set_state(
-                connection, row.lane_id, state, reason, self.queue.now(), result=result,
+                connection, row.lane_id, state, reason, self.queue.now() if now is None else now, result=result,
                 streams=self._streams_activity(row.runner),
             )
             if row.runner == LOCAL_DOCKER_RUNNER:
@@ -4003,6 +4007,10 @@ def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone 
     if payload != expected or any(type(payload[k]) is not int for k in ("schema", "lane", "attempt")):
         return None
     return milestone
+
+
+def _closed_at(row: LaneRow) -> float | None:
+    return None if row.state in OPEN else row.finished_at
 
 
 def _startup_milestones(

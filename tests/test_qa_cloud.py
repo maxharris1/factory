@@ -1322,6 +1322,54 @@ def test_late_private_probe_keeps_its_observation_time(
     assert diagnose(saved).intervals["boot"] == closed_at - (row.started_at + 30)
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("end", ["timeout", "ended"])
+@pytest.mark.parametrize("live_boot", [False, True], ids=["boot-at-close", "boot-live"])
+def test_startup_read_after_close_excludes_post_close_delay(
+    tmp_path: Path, replay_root: Path, private: bool, end: str, live_boot: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lib import qa_cloud
+
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    if live_boot:
+        lab.run.now[0] = row.started_at + 30
+        lab.storage.objects[_first_live_key(runner, "startup/boot.json")] = receipts["boot"]
+    lab.worker.stream_activity()
+    _restart(lab)
+    for phase in ("boot", "ready"):
+        lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts[phase]
+    release = threading.Event()
+    fetch = lab.storage.fetch
+
+    def hold(key: str, dest: Path, cap: int) -> bool:
+        if key.endswith("/ready.json"):
+            release.wait(5)
+        return fetch(key, dest, cap)
+
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0.05)
+    monkeypatch.setattr(lab.storage, "fetch", hold)
+    try:
+        _end_at(lab, row, runner, end, 45)
+        closed_at = lab.run.now[0]
+        assert lab.lanes()[0][3:5] == _CLOSES[end]
+        lab.run.now[0] = closed_at + 1
+    finally:
+        release.set()
+    monkeypatch.setattr(lab.storage, "fetch", fetch)
+    for probe in lab.worker._late_probes.values():
+        probe[0].result(2)
+    lab.run.now[0] = closed_at + 60
+    lab.worker.stream_activity()
+
+    saved = _saved_startup(lab, row)
+    assert saved.reached == Milestone.APP_READY
+    assert saved.observed[Milestone.APP_READY] == closed_at
+    boot = diagnose(saved).intervals["boot"]
+    assert boot == (closed_at - (row.started_at + 30) if live_boot else "unknown:implied")
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["cursor-cloud"], indirect=True)
 @pytest.mark.parametrize("end", ["timeout", "ended"])
 def test_replayed_checkpoint_after_close_leaves_activity_interval_unknown(
