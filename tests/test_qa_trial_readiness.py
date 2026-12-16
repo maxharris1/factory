@@ -763,3 +763,181 @@ def test_pair_reasons_scrub_untrusted_text(token: str) -> None:
                 assert token not in value
                 assert not _HOME.search(value)
             assert redact(item.reason) == item.reason
+
+
+NESTED_OBJECT_FIELDS = ("control", "browser", "reset", "boot", "doctor", "evidence", "paths")
+NESTED_TEXT_FIELDS = (
+    "control.control_id",
+    "browser.profile",
+    "paths.workspace_root",
+    "paths.datastore_root",
+    "paths.evidence_root",
+)
+NESTED_TUPLE_FIELDS = ("reset.commands", "boot.commands", "doctor.commands", "evidence.artifacts")
+NESTED_HEALTH_FLAGS = (*(field for field in HEALTH_FLAGS if "." in field), "paths.evidence_root_fresh")
+
+
+def _replace_nested(arm: ArmReadinessReceipt, path: str, value: object) -> ArmReadinessReceipt:
+    parent, child = path.split(".")
+    return replace(arm, **{parent: replace(getattr(arm, parent), **{child: value})})
+
+
+def _measured_signals(**overrides: object) -> dict[str, object]:
+    return {**{signal: "measured" for signal in readiness.REQUIRED_BROWSER_SIGNALS}, **overrides}
+
+
+@pytest.mark.parametrize("field", NESTED_OBJECT_FIELDS)
+@pytest.mark.parametrize(
+    "value, code",
+    [(None, "missing_field"), ({}, "invalid_field"), ("bad", "invalid_field")],
+    ids=["none", "dict", "str"],
+)
+def test_nested_object_presence_and_type_refuses(field: str, value: object, code: str) -> None:
+    pair = fixture_pair()
+    pair[CURSOR] = fixture_receipt(CURSOR, **{field: value})
+
+    report = check(pair, target="fixture")
+
+    assert (report.capable, report.live_qualified, report.revision, report.fixture_digest) == (
+        False,
+        False,
+        None,
+        None,
+    )
+    assert report.refusals == (refusal(code, field, CURSOR),)
+
+
+@pytest.mark.parametrize(
+    "field, value, code",
+    [
+        ("control.case_bundle_hash", None, "missing_field"),
+        *[
+            ("control.case_bundle_hash", value, "invalid_field")
+            for value in ("A" * 64, "a" * 63, "g" * 64, "a" * 64 + "\n", 123)
+        ],
+        *[
+            (field, value, code)
+            for field in NESTED_TEXT_FIELDS
+            for value, code in (
+                (None, "missing_field"),
+                ("", "invalid_field"),
+                ("  ", "invalid_field"),
+                (123, "invalid_field"),
+            )
+        ],
+        *[
+            (field, value, code)
+            for field in NESTED_TUPLE_FIELDS
+            for value, code in (
+                (None, "missing_field"),
+                ((), "invalid_field"),
+                (("",), "invalid_field"),
+                (("ok", " "), "invalid_field"),
+                (["ok"], "invalid_field"),
+                ("ok", "invalid_field"),
+            )
+        ],
+        *[
+            (field, value, code)
+            for field in NESTED_HEALTH_FLAGS
+            for value, code in (
+                (False, "unhealthy_check"),
+                (None, "missing_field"),
+                (1, "invalid_field"),
+                ("true", "invalid_field"),
+            )
+        ],
+        ("browser.instrumentation", None, "missing_field"),
+        ("browser.instrumentation", ["console"], "invalid_field"),
+        ("browser.instrumentation", "measured", "invalid_field"),
+        ("browser.instrumentation", {}, "capability_unverified"),
+        *[
+            (
+                "browser.instrumentation",
+                {s: "measured" for s in readiness.REQUIRED_BROWSER_SIGNALS if s != missing},
+                "capability_unverified",
+            )
+            for missing in readiness.REQUIRED_BROWSER_SIGNALS
+        ],
+        *[
+            ("browser.instrumentation", _measured_signals(console=status), "capability_unverified")
+            for status in ("unverified", "unavailable", "inapplicable", "MEASURED", None, True)
+        ],
+    ],
+)
+def test_nested_arm_field_refuses(field: str, value: object, code: str) -> None:
+    pair = fixture_pair()
+    pair[CURSOR] = _replace_nested(pair[CURSOR], field, value)
+
+    report = check(pair, target="fixture")
+
+    assert (report.capable, report.live_qualified, report.revision, report.fixture_digest) == (
+        False,
+        False,
+        None,
+        None,
+    )
+    assert report.refusals == (refusal(code, field, CURSOR),)
+
+
+def test_extra_browser_signal_passes_and_multiple_nested_refusals_collect() -> None:
+    extra_pair = fixture_pair()
+    extra_pair[CURSOR] = _replace_nested(
+        extra_pair[CURSOR], "browser.instrumentation", _measured_signals(pageerror="measured")
+    )
+    extra_report = check(extra_pair, target="fixture")
+    assert extra_report.capable is True
+    assert extra_report.refusals == ()
+
+    bad_pair = fixture_pair()
+    arm = bad_pair[CURSOR]
+    bad_pair[CURSOR] = replace(
+        arm,
+        control=None,
+        browser=replace(arm.browser, instrumentation={}, healthy=False),
+        reset=replace(arm.reset, commands=()),
+        paths=replace(arm.paths, evidence_root_fresh=False),
+    )
+    bad_report = check(bad_pair, target="fixture")
+    assert (bad_report.capable, bad_report.live_qualified, bad_report.revision, bad_report.fixture_digest) == (
+        False,
+        False,
+        None,
+        None,
+    )
+    assert bad_report.refusals == (
+        refusal("missing_field", "control", CURSOR),
+        refusal("capability_unverified", "browser.instrumentation", CURSOR),
+        refusal("unhealthy_check", "browser.healthy", CURSOR),
+        refusal("invalid_field", "reset.commands", CURSOR),
+        refusal("unhealthy_check", "paths.evidence_root_fresh", CURSOR),
+    )
+
+
+@pytest.mark.parametrize("token", _untrusted_tokens(), ids=range(7))
+def test_nested_arm_reasons_scrub_untrusted_text(token: str) -> None:
+    base = fixture_receipt(CURSOR)
+    mutated_arms = [
+        *(replace(base, **{field: token}) for field in NESTED_OBJECT_FIELDS),
+        _replace_nested(base, "control.case_bundle_hash", token),
+        _replace_nested(base, "browser.instrumentation", token),
+        _replace_nested(base, "browser.instrumentation", {token: "measured"}),
+        _replace_nested(base, "browser.instrumentation", {s: token for s in readiness.REQUIRED_BROWSER_SIGNALS}),
+        _replace_nested(base, "browser.healthy", token),
+        _replace_nested(base, "reset.commands", token),
+        _replace_nested(base, "boot.commands", token),
+        _replace_nested(base, "doctor.commands", token),
+        _replace_nested(base, "evidence.artifacts", token),
+        _replace_nested(base, "paths.evidence_root_fresh", token),
+        *(_replace_nested(base, field, [token]) for field in NESTED_TEXT_FIELDS),
+    ]
+    clean = fixture_receipt(CLAUDE)
+    for bad in mutated_arms:
+        report = check({CLAUDE: clean, CURSOR: bad}, target="fixture")
+        assert report.capable is False
+        assert report.refusals
+        for item in report.refusals:
+            for value in (item.code, item.field, item.provider, item.reason):
+                assert token not in value
+                assert not _HOME.search(value)
+            assert redact(item.reason) == item.reason
