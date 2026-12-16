@@ -15,6 +15,7 @@ import re
 import sqlite3
 import stat
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -110,6 +111,7 @@ class DbProofState:
     ruled_at: object
     head: object
     evidence_dir: object
+    bucket_deleted_at: object
     standing: _RunStanding
     retention_expiry: float | None
     lane_commits: tuple[tuple[object, ...], ...]
@@ -171,8 +173,17 @@ def read_qa_run_detail(
     now_ts = time.time() if now is None else float(now)
     detail, timeout_seconds = _job_detail(connection, row["job_id"]) if "jobs" in tables else ({}, 0)
     lanes = _lane_rows(connection, run_id, tables)
-    standing = _run_standing(connection, row, row_rowid, tables, current_head, now_ts)
-    store = _read_store(evidence_root, run_id, row, detail, timeout_seconds // 60, lanes, standing, now_ts)
+    folder = (
+        qa_evidence.open_run_evidence(evidence_root, run_id, row.get("evidence_dir"))
+        if evidence_root is not None else nullcontext(None)
+    )
+    with folder as run_fd:
+        pruned = row.get("bucket_deleted_at") is not None and qa_evidence.local_evidence(run_fd) != "files"
+        standing = _run_standing(connection, row, row_rowid, tables, current_head, now_ts, pruned=pruned)
+        store = _read_store(
+            run_fd, run_id, detail, timeout_seconds // 60, lanes, standing, now_ts,
+            root_attached=evidence_root is not None,
+        )
     inventory: Inventory = {
         lane_no: [record.entry for record in lane_inv.files] if lane_inv.manifest_present else None
         for lane_no, lane_inv in store.lanes.items()
@@ -229,7 +240,9 @@ def db_proof_state(
     row_rowid = row.pop("_rowid")
     now_ts = time.time() if now is None else float(now)
     retention_expiry = _retention_expiry_at(connection, row, tables)
-    standing = _run_standing(connection, row, row_rowid, tables, None, now_ts, retention_expiry=retention_expiry)
+    standing = _run_standing(
+        connection, row, row_rowid, tables, None, now_ts, pruned=False, retention_expiry=retention_expiry
+    )
     lane_commits: tuple[tuple[object, ...], ...] = ()
     if "qa_lanes" in tables:
         lane_commits = tuple(
@@ -246,6 +259,7 @@ def db_proof_state(
         ruled_at=row.get("ruled_at"),
         head=row.get("head"),
         evidence_dir=row.get("evidence_dir"),
+        bucket_deleted_at=row.get("bucket_deleted_at"),
         standing=standing,
         retention_expiry=retention_expiry,
         lane_commits=lane_commits,
@@ -319,9 +333,9 @@ def _run_standing(
     current_head: str | None,
     now: float,
     *,
+    pruned: bool,
     retention_expiry: float | None = None,
 ) -> _RunStanding:
-    pruned = row.get("bucket_deleted_at") is not None
     deadline = _retention_expiry_at(connection, row, tables) if retention_expiry is None else retention_expiry
     retention_expired = deadline is not None and now >= deadline
     state = row.get("state")
@@ -450,14 +464,15 @@ def _latest_lanes(lanes: list[dict[str, object]]) -> dict[object, dict[str, obje
 
 
 def _read_store(
-    evidence_root: Path | None,
+    run_fd: int | None,
     run_id: str,
-    row: dict[str, object],
     detail: dict[str, object],
     timeout_minutes: int,
     lanes: list[dict[str, object]],
     standing: _RunStanding,
     now: float,
+    *,
+    root_attached: bool,
 ) -> _EvidenceStore:
     lane_nos: set[int] = set()
     head_by_lane_no: dict[int, dict[str, object]] = {}
@@ -469,7 +484,7 @@ def _read_store(
         if lane.get("kind") == "head":
             head_by_lane_no[number] = lane
 
-    def _without_evidence(root_attached: bool) -> _EvidenceStore:
+    if run_fd is None:
         exploration = {
             lane_no: read
             for lane_no, head_lane in head_by_lane_no.items()
@@ -481,29 +496,24 @@ def _read_store(
             root_attached=root_attached, run_folder_available=False, lanes={}, exploration=exploration,
         )
 
-    if evidence_root is None:
-        return _without_evidence(False)
-    with qa_evidence.open_run_evidence(evidence_root, run_id, row.get("evidence_dir")) as run_fd:
-        if run_fd is None:
-            return _without_evidence(True)
-        lane_map: dict[int, _LaneInventory] = {}
-        for lane_no in sorted(lane_nos):
-            lane_map[lane_no] = _read_lane_inventory(
-                run_fd,
-                run_id,
-                lane_no,
-                head_lane=head_by_lane_no.get(lane_no),
-                detail=detail,
-                timeout_minutes=timeout_minutes,
-                standing=standing,
-                now=now,
-            )
-        exploration = {
-            lane_no: inv.exploration for lane_no, inv in lane_map.items() if inv.exploration is not None
-        }
-        return _EvidenceStore(
-            root_attached=True, run_folder_available=True, lanes=lane_map, exploration=exploration,
+    lane_map: dict[int, _LaneInventory] = {}
+    for lane_no in sorted(lane_nos):
+        lane_map[lane_no] = _read_lane_inventory(
+            run_fd,
+            run_id,
+            lane_no,
+            head_lane=head_by_lane_no.get(lane_no),
+            detail=detail,
+            timeout_minutes=timeout_minutes,
+            standing=standing,
+            now=now,
         )
+    exploration = {
+        lane_no: inv.exploration for lane_no, inv in lane_map.items() if inv.exploration is not None
+    }
+    return _EvidenceStore(
+        root_attached=True, run_folder_available=True, lanes=lane_map, exploration=exploration,
+    )
 
 
 def _read_lane_inventory(
