@@ -124,11 +124,12 @@ def _query(uri: str, repo: str) -> Snapshot:
         lanes = None
         if DECISION_COLUMNS | {"run_id"} <= runs and EXPOSURE_COLUMNS <= columns["qa_lanes"]:
             finished = "qa_lanes.finished_at" if "finished_at" in columns["qa_lanes"] else "NULL"
+            agent = "qa_lanes.agent_id IS NOT NULL" if "agent_id" in columns["qa_lanes"] else "NULL"
             lanes = conn.execute(
                 "SELECT qa_runs.repo, qa_runs.ticket_id, qa_runs.head, qa_lanes.runner, qa_lanes.state,"
-                f" qa_lanes.launch_called_at, qa_lanes.reason, {finished}"
+                f" qa_lanes.launch_called_at, qa_lanes.reason, {finished}, {agent}"
                 " FROM qa_lanes JOIN qa_runs ON qa_lanes.run_id = qa_runs.run_id"
-                " WHERE lower(qa_runs.repo) = lower(?) AND qa_lanes.launch_called_at IS NOT NULL",
+                " WHERE lower(qa_runs.repo) = lower(?)",
                 (repo,),
             ).fetchall()
         return Snapshot(decisions, readies, waivers, lanes, missing)
@@ -247,16 +248,25 @@ def _tally(attempts: Iterable[tuple[object, str]]) -> dict:
 def _exposure(lanes: list[tuple], launched: set[Key]) -> dict:
     return _tally(
         (runner, LANE_OUTCOMES.get(state, "unsettled"))
-        for repo, ticket, head, runner, state, _, reason, _ in lanes
-        if _key(repo, ticket, head) in launched and not _failed_launch(reason)
+        for repo, ticket, head, runner, state, called, reason, _, _ in lanes
+        if called is not None and _key(repo, ticket, head) in launched and not _failed_launch(reason)
     )
+
+
+def _never_launched(state: object, reason: object, agent: object) -> bool:
+    return _failed_launch(reason) or state == "launching" or (agent == 0 and state != "reported")
 
 
 def _exposure_as_of(lanes: list[tuple], cohort: set[Key], cutoff: float) -> dict:
     attempts = []
     unavailable = 0
-    for repo, ticket, head, runner, state, called, reason, finished in lanes:
-        if _key(repo, ticket, head) not in cohort or float(called) >= cutoff:
+    for repo, ticket, head, runner, state, called, reason, finished, agent in lanes:
+        if _key(repo, ticket, head) not in cohort:
+            continue
+        if called is None:
+            unavailable += not _never_launched(state, reason, agent)
+            continue
+        if float(called) >= cutoff:
             continue
         if finished is None:
             if _failed_launch(reason) or state in LANE_OUTCOMES:

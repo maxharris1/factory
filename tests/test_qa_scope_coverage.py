@@ -887,3 +887,67 @@ def test_as_of_unavailable_without_finish_column(tmp_path: Path, capsys: pytest.
     assert report["exposure"] == {"launches": 1, "providers": RETURNED, "winner": None}
     assert report["exposure_as_of"] == "unavailable"
     assert "exposure (as of cutoff): unavailable\n" in text
+
+
+UNTIMED = [{"pr": 6326, "at": LO + 1, "lanes": [("claude-cloud", None, LO + 640, "reported", None)]}]
+
+
+@pytest.mark.parametrize("as_of", [430, 500, 641])
+def test_lane_without_launch_time_is_flagged_not_dropped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], as_of: int
+) -> None:
+    path = _timeline(tmp_path / "factory.db", UNTIMED)
+    args = ["--project", REPO, "--db", str(path), "--since", _iso(0), "--until", _iso(430), "--as-of", _iso(as_of)]
+
+    coverage.main([*args, "--format", "json"])
+    report = json.loads(capsys.readouterr().out)
+    coverage.main(args)
+    out = capsys.readouterr().out
+
+    assert report["exposure"] == {"launches": 0, "providers": {}, "winner": None}
+    assert report["exposure_as_of"] == {"launches": 0, "providers": {}, "timing_unavailable": 1, "winner": None}
+    assert "exposure (cohort): no exposure (0 launches)\n" in out
+    assert "exposure (as of cutoff): launches=0 timing_unavailable=1\n" in out
+
+
+@pytest.mark.parametrize(("state", "reason", "agent", "unavailable"), [
+    ("launching", None, None, 0),
+    ("gap", FAILED, None, 0),
+    ("cancelled", None, False, 0),
+    ("cancelled", None, True, 1),
+    ("cancelled", None, None, 1),
+    ("reported", None, False, 1),
+])
+def test_known_never_launched_lane_is_not_flagged(
+    tmp_path: Path, state: str, reason: str | None, agent: bool | None, unavailable: int
+) -> None:
+    path = _timeline(tmp_path / "factory.db", [{"pr": 80, "at": LO + 1, "lanes": [
+        ("claude-cloud", LO + 10, LO + 20, "reported", None),
+        ("codex-cloud", None, None if state == "launching" else LO + 30, state, reason),
+    ]}])
+    if agent is not None:
+        with sqlite3.connect(path) as conn:
+            conn.execute("ALTER TABLE qa_lanes ADD COLUMN agent_id TEXT")
+            conn.execute("UPDATE qa_lanes SET agent_id = 'agent' WHERE runner = 'claude-cloud'")
+            if agent:
+                conn.execute("UPDATE qa_lanes SET agent_id = 'agent' WHERE runner = 'codex-cloud'")
+        conn.close()
+
+    report = coverage.build_report(path, repo=REPO, since=SINCE, until=_at(500))
+
+    assert report["exposure"] == {"launches": 1, "providers": RETURNED, "winner": None}
+    assert report["exposure_as_of"] == {"launches": 1, "providers": RETURNED, "timing_unavailable": unavailable,
+                                        "winner": None}
+
+
+@pytest.mark.parametrize("column", ["scope", "state", "reason", "patch_id"])
+def test_as_of_reads_without_decision_category_columns(tmp_path: Path, column: str) -> None:
+    path = _timeline(tmp_path / "factory.db", REPRO)
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"ALTER TABLE qa_runs DROP COLUMN {column}")
+    conn.close()
+
+    report = coverage.build_report(path, repo=REPO, since=SINCE, until=_at(430), as_of=_at(500))
+
+    assert report["exposure_as_of"] == {"launches": 1, "providers": UNSETTLED, "timing_unavailable": 0,
+                                        "winner": None}
