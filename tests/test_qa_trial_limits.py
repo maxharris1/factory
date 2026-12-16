@@ -410,11 +410,12 @@ def test_restart_never_reuses_an_uncertain_reservation(tmp_path: Path) -> None:
     assert launcher.calls == [("cursor-cloud", Decimal(3))]
 
 
-def test_interrupted_reservation_write_launches_nothing_and_halts_the_ledger(tmp_path: Path) -> None:
-    def partial_write(fd: int, data: bytes) -> None:
-        os.write(fd, data[: len(data) // 2])
-        raise OSError(28, "No space left on device")
+def partial_write(fd: int, data: bytes) -> None:
+    os.write(fd, data[: len(data) // 2])
+    raise OSError(28, "No space left on device")
 
+
+def test_interrupted_reservation_write_launches_nothing_and_halts_the_ledger(tmp_path: Path) -> None:
     launcher = LedgerLauncher()
     result = TrialLedger(tmp_path, write=partial_write).launch(good_auth(), launcher, provider="claude-cloud", worst_case_cost=1)
     assert result.reasons == ("ledger-write-failed",) and launcher.calls == []
@@ -1014,6 +1015,31 @@ def test_separate_api_start_survives_restarts_and_repeated_notifications(tmp_pat
     assert final.total_attempts == 1 and final.total_reserved == 2
     assert final.provider_attempts == {"claude-cloud": 1, "cursor-cloud": 0}
     assert_starts_refused(tmp_path)
+
+
+@pytest.mark.parametrize("interrupted", ["request_stop", "confirm_stop", "record_started"])
+def test_late_start_requests_shutdown_after_partial_write(tmp_path: Path, interrupted: str) -> None:
+    provider = "claude-cloud"
+    reason = limits.StopReason.OPERATOR_CANCELLED
+    rid = TrialLedger(tmp_path).reserve(good_auth(), provider=provider, worst_case_cost=1).reservation_id
+    broken = TrialLedger(tmp_path, write=partial_write)
+    stopper = FakeStopper()
+    if interrupted == "request_stop":
+        assert not broken.request_stop(reason, stopper=stopper).persisted
+    else:
+        TrialLedger(tmp_path).request_stop(reason, stopper=stopper)
+        observer = FakeTerminalObserver({rid: True})
+        if interrupted == "confirm_stop":
+            assert not broken.confirm_stop(observer).confirmed
+        else:
+            assert TrialLedger(tmp_path).confirm_stop(observer).confirmed == (rid,)
+            assert not broken.record_started(rid, "arm-1")
+
+    before = ledger_bytes(tmp_path)
+    assert TrialLedger(tmp_path).snapshot().integrity_reasons == ("ledger-tail-incomplete",)
+    assert not TrialLedger(tmp_path).record_started(rid, "arm-1", stopper=stopper)
+    assert stopper.calls == [(rid, provider, None, reason), (rid, provider, "arm-1", reason)]
+    assert ledger_bytes(tmp_path) == before
 
 
 def test_late_start_requests_shutdown_even_if_recording_fails(tmp_path: Path) -> None:

@@ -764,8 +764,10 @@ class TrialLedger:
         with self._locked() as fd:
             snap = self._snapshot(fd)
             record = snap.reservations.get(reservation_id)
-            if snap.integrity_uncertain or record is None or record.status is not ReservationStatus.RESERVED:
+            if record is None or record.status is not ReservationStatus.RESERVED:
                 return False, None, snap.stop_reason
+            if snap.integrity_uncertain:
+                return False, record, snap.stop_reason
             if reservation_id in snap.stop_confirmations:
                 if event != "launch_started":
                     return False, None, snap.stop_reason
