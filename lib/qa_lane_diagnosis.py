@@ -916,10 +916,12 @@ def _first_attempts(
 ) -> set[str]:
     firsts, seen = set(), set()
     for attempt in sorted(attempts, key=lambda a: (a.start is None, a.start or 0, a.id)):
-        if attempt.lane in seen or _known_retry(by_lane[attempt.id].values()):
+        if attempt.lane in seen:
             continue
         seen.add(attempt.lane)
-        if all(entry[0].attempt == 1 for entry in progress.get((attempt.id, attempt.runner), [])):
+        if not _known_retry(by_lane[attempt.id].values()) and all(
+            entry[0].attempt == 1 for entry in progress.get((attempt.id, attempt.runner), [])
+        ):
             firsts.add(attempt.id)
     return firsts
 

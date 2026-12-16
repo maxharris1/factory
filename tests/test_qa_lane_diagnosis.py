@@ -1943,6 +1943,44 @@ def test_launch_spacing_first_attempts_exclude_known_retries_whatever_the_progre
         assert private not in rendered
 
 
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+def test_launch_spacing_first_attempts_skip_a_lane_whose_earliest_attempt_is_a_stored_retry(tmp_path, runner):
+    db = tmp_path / "rerun.db"
+    _seed_qa_db(db)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE qa_lanes SET attempt = 2, runner = ?, state = 'timed-out', reason = 'no-result-in-time',"
+        " result = NULL, started_at = ?, finished_at = ?, launch_called_at = ?",
+        (runner, T + 101.0, T + 150.0, T + 100.0),
+    )
+    conn.execute("UPDATE qa_runs SET runner = ?", (runner,))
+    conn.execute("INSERT INTO qa_runs SELECT 'run-2', repo, ticket_id, head, runner, state, ? FROM qa_runs", (T + 200.0,))
+    conn.execute(
+        "INSERT INTO qa_lanes SELECT 'db-lane-2', 'run-2', job_id, slice, kind, lane_no, scenarios, commit_sha,"
+        " base_commit, runner, agent_id, agent_url, 'reported', 1, NULL, 'PASS', ?, ?, ?, activity_polls"
+        " FROM qa_lanes",
+        (T + 201.0, T + 250.0, T + 200.0),
+    )
+    conn.commit()
+    conn.close()
+    before = db.read_bytes()
+    observations = load_observations_from_db(db, repo=REPO, until=UNTIL)
+    accepted = {"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 101}
+    progress = [_progress_record("db-lane-1", runner=runner, attempt=2, milestones=accepted)]
+
+    for order in (1, -1):
+        report = build_diagnosis(
+            observations[::order], progress, repo=REPO, since=SINCE,
+            until=SINCE + timedelta(seconds=1000), launch_spacing_seconds=15,
+        )
+        provider = report.launch_spacing.providers[runner]
+        assert report.runners[runner].lanes == 1
+        assert report.runners[runner].retries == 1
+        assert sum(cell.attempts for cell in provider.strata["head"].values()) == 2
+        assert _first_attempt_count(provider) == 0
+    assert db.read_bytes() == before
+
+
 def test_launch_spacing_counts_membership_ignores_outcomes():
     launches = [100, 110, 120, 300, 300, 500, 990]
     endings = [
