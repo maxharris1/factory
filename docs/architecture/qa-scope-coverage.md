@@ -77,8 +77,32 @@ env -u ORCH_DB python3 scripts/qa_scope_coverage.py \
     and any other decision that queued a run is `launch-unavailable`.
   - Without a `qa_waivers` table with `repo`, `ticket_id` and `head`, `waived`
     reads `unavailable`.
+  - Without the `qa_runs` `run_id` column, or a `qa_lanes` table with
+    `run_id`, `launch_called_at`, `reason`, `runner` and `state`, `exposure`
+    reads `unavailable`. It also reads `unavailable` when any in-window
+    decision is `launch-unavailable` or `scope-unavailable`, since a launch
+    could hide there.
 
   Decision counts, the other categories and the join stay measured.
+
+## Exposure
+
+`exposure` counts real cloud attempts. It takes only the in-window decisions
+whose category is `launched`, and within them only the lanes that launched:
+`launch_called_at` set and no `launch-failed:` reason. Each such lane is one
+attempt for the provider in its `qa_lanes.runner`. A lane in state `reported`
+succeeded, a `gap`, `dropped` or `timed-out` lane failed, and any other lane
+is `unsettled`.
+
+- `launches` is the number of attempts. With 0 launches, `providers` is empty
+  and `winner` is `null`, and the text output reads `no exposure` with no
+  percentage. A carried-in, after-window, cancelled or failed-launch decision
+  never adds exposure.
+- Each provider reports `attempts`, `succeeded`, `failed` and `unsettled`.
+  `success_rate` and `failure_rate` divide by the settled attempts and are
+  `null` while none have settled.
+- `winner` needs at least two providers with a rate and one strict leader on
+  `success_rate`. Otherwise it is `null`.
 
 ## Read-only and redaction contract
 
@@ -88,10 +112,13 @@ reader copies the database into a temporary directory and reads the copy.
 The snapshot's bytes never change. Every query filters on `lower(repo)`, so
 another repository's rows never appear.
 
-The output holds only aggregate counts, the categories above, PR numbers and
-10-character short heads. It never prints the repository, the interval, a run,
-job, comment, lane, agent, session or provider identifier, a full head or a
-raw reason string. An in-window decision gets a line in `in_window_heads` only
+The output holds only aggregate counts, the categories above, PR numbers,
+10-character short heads and provider names. It never prints the repository,
+the interval, a run, job, comment, lane, agent, session or provider
+identifier, a full head or a raw reason string. A provider name is printed
+only when it is lowercase words joined by hyphens, such as `claude-cloud`, of
+at most 32 characters. Any other runner counts under `unlisted`, which never
+wins. An in-window decision gets a line in `in_window_heads` only
 when its ticket is a plain PR number and its head is a full 40- or
 64-character hex revision. Any other in-window decision still counts, and
 `withheld_heads` gives how many were left out of the list. The same rule

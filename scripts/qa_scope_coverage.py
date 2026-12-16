@@ -42,7 +42,8 @@ PR_NUMBER = re.compile(r"[1-9][0-9]*")
 FULL_HEAD = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 Key = tuple[str, str, str]
 REPORT_KEYS = (
-    "categories", "decisions", "expected_attempts", "in_window_heads", "join", "unjoined_heads", "withheld_heads",
+    "categories", "decisions", "expected_attempts", "exposure", "in_window_heads", "join", "unjoined_heads",
+    "withheld_heads",
 )
 
 
@@ -50,17 +51,22 @@ DECISION_COLUMNS = {"repo", "ticket_id", "head", "started_at"}
 READY_COLUMNS = {"repo", "ticket_id", "head", "created_at", "action"}
 WAIVER_COLUMNS = {"repo", "ticket_id", "head"}
 LANE_COLUMNS = {"run_id", "launch_called_at", "reason"}
-LAUNCHED = (
-    "EXISTS (SELECT 1 FROM qa_lanes WHERE qa_lanes.run_id = qa_runs.run_id"
-    " AND qa_lanes.launch_called_at IS NOT NULL"
-    " AND (qa_lanes.reason IS NULL OR qa_lanes.reason NOT LIKE 'launch-failed:%'))"
+EXPOSURE_COLUMNS = LANE_COLUMNS | {"runner", "state"}
+LAUNCHED_LANE = (
+    "qa_lanes.launch_called_at IS NOT NULL"
+    " AND (qa_lanes.reason IS NULL OR qa_lanes.reason NOT LIKE 'launch-failed:%')"
 )
+LAUNCHED = f"EXISTS (SELECT 1 FROM qa_lanes WHERE qa_lanes.run_id = qa_runs.run_id AND {LAUNCHED_LANE})"
+LANE_OUTCOMES = {"reported": "succeeded", "gap": "failed", "dropped": "failed", "timed-out": "failed"}
+PROVIDER_NAME = re.compile(r"[a-z]+(-[a-z]+)*")
+UNLISTED_PROVIDER = "unlisted"
 
 
 class Snapshot(NamedTuple):
     decisions: list[tuple] | None
     readies: list[tuple] | None
     waivers: list[tuple] | None
+    lanes: list[tuple] | None
     missing: frozenset[str]
 
 
@@ -112,7 +118,15 @@ def _query(uri: str, repo: str) -> Snapshot:
             waivers = conn.execute(
                 "SELECT repo, ticket_id, head FROM qa_waivers WHERE lower(repo) = lower(?)", (repo,)
             ).fetchall()
-        return Snapshot(decisions, readies, waivers, missing)
+        lanes = None
+        if DECISION_COLUMNS | {"run_id"} <= runs and EXPOSURE_COLUMNS <= columns["qa_lanes"]:
+            lanes = conn.execute(
+                "SELECT qa_runs.repo, qa_runs.ticket_id, qa_runs.head, qa_lanes.runner, qa_lanes.state"
+                " FROM qa_lanes JOIN qa_runs ON qa_lanes.run_id = qa_runs.run_id"
+                f" WHERE lower(qa_runs.repo) = lower(?) AND {LAUNCHED_LANE}",
+                (repo,),
+            ).fetchall()
+        return Snapshot(decisions, readies, waivers, lanes, missing)
     finally:
         conn.close()
 
@@ -202,6 +216,33 @@ def _join(decisions: dict, readies: dict, waiver_rows: list[tuple] | None, since
     return counts, unjoined
 
 
+def _provider(runner: object) -> str:
+    name = str(runner)
+    return name if len(name) <= 32 and PROVIDER_NAME.fullmatch(name) else UNLISTED_PROVIDER
+
+
+def _exposure(lanes: list[tuple], launched: set[Key]) -> dict:
+    providers: dict[str, dict] = {}
+    for repo, ticket, head, runner, state in lanes:
+        if _key(repo, ticket, head) not in launched:
+            continue
+        row = providers.setdefault(_provider(runner), {"attempts": 0, "succeeded": 0, "failed": 0, "unsettled": 0})
+        row["attempts"] += 1
+        row[LANE_OUTCOMES.get(state, "unsettled")] += 1
+    for row in providers.values():
+        settled = row["succeeded"] + row["failed"]
+        row["success_rate"] = round(row["succeeded"] / settled, 4) if settled else None
+        row["failure_rate"] = round(row["failed"] / settled, 4) if settled else None
+    rated = sorted(
+        ((row["success_rate"], name) for name, row in providers.items()
+         if row["success_rate"] is not None and name != UNLISTED_PROVIDER),
+        reverse=True,
+    )
+    winner = rated[0][1] if len(rated) > 1 and rated[0][0] > rated[1][0] else None
+    launches = sum(row["attempts"] for row in providers.values())
+    return {"launches": launches, "providers": dict(sorted(providers.items())), "winner": winner}
+
+
 def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) -> dict:
     snapshot = _read(db_path, repo)
     lo, hi = since.timestamp(), until.timestamp()
@@ -222,6 +263,9 @@ def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) 
         ]
         report["in_window_heads"] = listed
         report["withheld_heads"] = len(in_window) - len(listed)
+        if snapshot.lanes is not None and categories.keys().isdisjoint({"launch-unavailable", "scope-unavailable"}):
+            launched = {key for key, category in in_window if category == "launched"}
+            report["exposure"] = _exposure(snapshot.lanes, launched)
     if snapshot.readies is not None:
         readies = _by_head(snapshot.readies)
         report["expected_attempts"] = _counts(readies, lo, hi)
@@ -236,6 +280,25 @@ def _detail(items: object, label: str) -> list[str]:
     return [f"  #{item['pr']} {item['head']} {item[label]}" for item in items]
 
 
+def _rate(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.1%}"
+
+
+def _exposure_lines(exposure: object) -> list[str]:
+    if not isinstance(exposure, dict):
+        return [f"exposure: {exposure}"]
+    if not exposure["launches"]:
+        return ["exposure: no exposure (0 launches)"]
+    lines = [f"exposure: launches={exposure['launches']}, winner={exposure['winner'] or 'none'}"]
+    for name, row in exposure["providers"].items():
+        lines.append(
+            f"  {name} attempts={row['attempts']} succeeded={row['succeeded']} failed={row['failed']}"
+            f" unsettled={row['unsettled']} success={_rate(row['success_rate'])}"
+            f" failure={_rate(row['failure_rate'])}"
+        )
+    return lines
+
+
 def render_text(report: dict) -> str:
     lines = ["QA scope coverage"]
     for section in ("decisions", "expected_attempts", "categories", "withheld_heads", "join"):
@@ -246,6 +309,7 @@ def render_text(report: dict) -> str:
         if section == "withheld_heads":
             lines.extend(_detail(report["in_window_heads"], "category"))
     lines.extend(_detail(report["unjoined_heads"], "bucket"))
+    lines.extend(_exposure_lines(report["exposure"]))
     return "\n".join(lines) + "\n"
 
 
