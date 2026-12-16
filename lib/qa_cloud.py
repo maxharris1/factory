@@ -48,8 +48,8 @@ from lib.queue import QA_RECIPIENT, Job, SQLiteJobQueue, claim_order, job_from_r
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit, canonical_path
 from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane, valid_scratch_path
 from lib.qa_evidence import (
-    CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, lane_dir, record_evidence_dir, recycle,
-    run_dir, stored, verdict_checkpoint,
+    CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, judge_arrivals, lane_dir, record_evidence_dir,
+    recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ProgressRecorder, diagnose
 from lib.qa_runners import (
@@ -58,8 +58,8 @@ from lib.qa_runners import (
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_storage import (
-    CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, LaneLinks, Storage, StorageError, lane_prefix, links_for_lane,
-    pack_key, run_prefix,
+    CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, LaneLinks, Storage, StorageError, StoredObject, lane_prefix,
+    links_for_lane, pack_key, run_prefix,
 )
 from lib.role_context import KnowledgeContext, read_knowledge
 
@@ -901,6 +901,10 @@ class RunPlan:
     evidence_root: Path
     base_commit: str
     slices: tuple[Slice, ...]
+
+
+def _deadline(plan: RunPlan, row: LaneRow) -> float:
+    return row.started_at + plan.qa.timeout_minutes * 60
 
 
 @dataclass(frozen=True)
@@ -2193,7 +2197,7 @@ class QaWorker:
         trigger = row.reason
         if trigger != "ended-final-intake":
             unconfirmed = _unconfirmed_timeout_stop(trigger)
-            expired = self.queue.now() - row.started_at >= plan.qa.timeout_minutes * 60
+            expired = self.queue.now() >= _deadline(plan, row)
             if unconfirmed is not None or trigger in FINAL_INTAKE or expired:
                 self._watch_timeout(plan, row, unconfirmed, pending)
                 return
@@ -2794,6 +2798,14 @@ class QaWorker:
         result_at: float | None = None
         parsed_result: dict | None = None
 
+        def timely_versions() -> dict[str, StoredObject]:
+            prefix = lane_prefix(plan.repo, row.run_id, row.lane_no)
+            arrivals = judge_arrivals(storage.list_objects(prefix), prefix, _deadline(plan, row))
+            return {
+                name: arrival.version for name, arrival in arrivals.items()
+                if arrival.state == "timely" and arrival.version is not None
+            }
+
         def observed_result(result: dict) -> None:
             nonlocal result_at, parsed_result
             result_at = self.queue.now()
@@ -2810,6 +2822,7 @@ class QaWorker:
             return collect(
                 row.run_id, row.lane_no, storage=storage, repo=plan.repo, ticket=plan.ticket,
                 root=plan.evidence_root, on_result=observed_result,
+                versions=timely_versions() if deadline else None, confirm=timely_versions if deadline else None,
             )
         except (EvidenceRefused, StorageError) as exc:
             if result_at is not None:

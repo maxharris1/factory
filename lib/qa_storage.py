@@ -120,6 +120,7 @@ class LaneLinks:
 class StoredObject:
     key: str
     modified: datetime
+    etag: str = ""
 
 
 class Storage(Protocol):
@@ -382,7 +383,8 @@ class S3Storage:
                     modified = None
                 if modified is None or modified.tzinfo is None:
                     raise StorageError(f"list {prefix}: bad response")
-                objects.append(StoredObject(node.findtext("{*}Key") or "", modified))
+                etag = (node.findtext("{*}ETag") or "").strip()
+                objects.append(StoredObject(node.findtext("{*}Key") or "", modified, etag))
             token = root.findtext("{*}NextContinuationToken")
             if root.findtext("{*}IsTruncated") != "true" or not token:
                 return objects

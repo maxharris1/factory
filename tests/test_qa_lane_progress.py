@@ -784,11 +784,14 @@ def test_worker_refusal_keeps_valid_checkpoint(tmp_path: Path, final: bool, refu
     else:
         lab.silent.clear()
         lab.malformed_bundle.add((0, 1))
+        lab.storage._upload(prefix.rstrip("/"))
     if final:
         lab.run.now[0] += 300
     seen = lab.run.now[0]
+    lab.storage.fetched.clear()
     lab.tick()
 
+    assert prefix + (RESULT_NAME if refused == "result" else BUNDLE_NAME) in lab.storage.fetched
     assert lab.lanes()[0][3:5] == ("dropped", "evidence-refused")
     progress = _saved(lab)
     assert progress.reached is Milestone.CHECKPOINT

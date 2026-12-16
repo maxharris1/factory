@@ -19,7 +19,7 @@ import tarfile
 import tempfile
 import time
 import zlib
-from collections.abc import Callable, Container, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
@@ -46,6 +46,8 @@ from lib.qa_storage import (
     VERDICT_CAP,
     VERDICT_NAME,
     Storage,
+    StorageError,
+    StoredObject,
     check_id,
     lane_prefix,
 )
@@ -111,6 +113,25 @@ class EvidenceRefused(Exception):
 @dataclass(frozen=True)
 class PendingBundle:
     result: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Arrival:
+    state: Literal["timely", "late", "missing"]
+    version: StoredObject | None
+
+
+def judge_arrivals(objects: Iterable[StoredObject], prefix: str, deadline: float) -> dict[str, Arrival]:
+    keys = {prefix + name: name for name in (RESULT_NAME, BUNDLE_NAME)}
+    arrivals = {name: Arrival("missing", None) for name in keys.values()}
+    for obj in objects:
+        name = keys.get(obj.key)
+        if name is None:
+            continue
+        if not obj.etag or arrivals[name].version is not None:
+            raise StorageError(f"list {prefix}: bad response")
+        arrivals[name] = Arrival("timely" if obj.modified.timestamp() <= deadline else "late", obj)
+    return arrivals
 
 
 @dataclass(frozen=True)
@@ -220,6 +241,8 @@ def verdict_checkpoint(run_id: str, lane: int, commit: str, *, storage: Storage,
 def collect(
     run_id: str, lane: int, *, storage: Storage, repo: str, ticket: str, root: Path,
     on_result: Callable[[dict[str, Any]], None] | None = None,
+    versions: Mapping[str, StoredObject] | None = None,
+    confirm: Callable[[], Mapping[str, StoredObject]] | None = None,
 ) -> dict[str, Any] | PendingBundle | None:
     """Store lane `lane`'s evidence at root/<owner>/<name>/<ticket>/<run_id>/lane-<n>.
 
@@ -230,13 +253,28 @@ def collect(
     before the bundle fetch."""
     dest = lane_dir(root, repo, ticket, run_id, lane)
     prefix = lane_prefix(repo, run_id, lane)
+    fetched: dict[str, StoredObject] = {}
+
+    def fetch(path: Path, cap: int) -> bool:
+        key = prefix + path.name
+        if versions is None:
+            return storage.fetch(key, path, cap)
+        if path.name not in versions:
+            return False
+        if confirm is None or not storage.fetch(key, path, cap):
+            raise StorageError("version unconfirmed")
+        fetched[path.name] = versions[path.name]
+        current = confirm()
+        if any(current.get(name) != version for name, version in fetched.items()):
+            raise StorageError("version changed")
+        return True
 
     staging_root = root / ".staging"
     staging_root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=staging_root))
     try:
         result_file = staging / RESULT_NAME
-        if not storage.fetch(prefix + RESULT_NAME, result_file, RESULT_CAP):
+        if not fetch(result_file, RESULT_CAP):
             return None
         result = _read_result(result_file, run_id, lane)
         if on_result is not None:
@@ -244,7 +282,7 @@ def collect(
         if dest.exists():
             raise EvidenceRefused(f"evidence for lane-{lane} is already stored")
         bundle = staging / BUNDLE_NAME
-        if not storage.fetch(prefix + BUNDLE_NAME, bundle, BUNDLE_CAP):
+        if not fetch(bundle, BUNDLE_CAP):
             return PendingBundle(result)
         unpack = staging / "unpack"
         mismatches = _intake(bundle, result_file, result, unpack, run_id, lane)
