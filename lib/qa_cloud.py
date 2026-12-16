@@ -97,6 +97,8 @@ _UNSET = object()
 
 OPEN = ("launching", "running")
 REPLAY_FINISHED = -1
+# Linux caps one execve argument at 131072 bytes, and claude-cloud passes the brief as one.
+LAUNCH_ARGUMENT_CAP = 131072
 GAPS = ("gap", "timed-out")
 FINAL_INTAKE = ("timeout-final-intake", "timeout-no-result-intake", "ended-final-intake")
 TIMEOUT_STOP_UNCONFIRMED_PREFIX = "timeout-stop-unconfirmed:"
@@ -2132,6 +2134,17 @@ class QaWorker:
             self.log(f"qa post-boot {row.run_id} lane {row.lane_no}: dropped: {type(exc).__name__}")
         return render_qa_brief(facts, runner)
 
+    def _lane_brief(
+        self, facts: LaneFacts, runner: str, plan: RunPlan, row: LaneRow, exploration: qa_exploration.Config | None,
+        offer: qa_exploration.Offer | qa_exploration.Unavailable,
+    ) -> str:
+        brief = self._brief_with_post_boot(facts, runner, plan, row, exploration)
+        if isinstance(offer, qa_exploration.Offer):
+            brief = qa_exploration.with_exploration(
+                brief, qa_exploration.brief_section(offer, plan.qa.timeout_minutes)
+            )
+        return brief
+
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
         exploration = qa_exploration.config(plan.detail.exploration)
         scenarios, manifest, offer = self._lane_inputs(plan, row, runner, exploration)
@@ -2139,6 +2152,7 @@ class QaWorker:
             row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
             storage=self.storage(plan.repo), repo=plan.repo,
             scenario_ids=() if runner == LOCAL_DOCKER_RUNNER else [s.id for s in scenarios],
+            include_startup=runner != LOCAL_DOCKER_RUNNER,
         )
         facts = LaneFacts(
             repo=plan.repo,
@@ -2156,13 +2170,14 @@ class QaWorker:
             design_refs=plan.detail.design_refs,
             environment_manifest=manifest.lane_view() if manifest is not None else None,
             knowledge=plan.detail.knowledge,
+            attempt=row.attempt,
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
-        brief = self._brief_with_post_boot(facts, runner, plan, row, exploration)
-        if isinstance(offer, qa_exploration.Offer):
-            brief = qa_exploration.with_exploration(
-                brief, qa_exploration.brief_section(offer, plan.qa.timeout_minutes)
-            )
+        brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+        if links.startup and len(brief.encode()) >= LAUNCH_ARGUMENT_CAP:
+            links = replace(links, startup=())
+            facts = replace(facts, links=links)
+            brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
         return Lane(
             lane_id=row.lane_id,
             brief=brief,

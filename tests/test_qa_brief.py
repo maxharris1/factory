@@ -4,8 +4,11 @@ import json
 import os
 import re
 import shlex
+import shutil
+import socket
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -15,9 +18,10 @@ from pathlib import Path
 import pytest
 
 from lib.brief import BriefError, render_qa_brief
+from lib.brief import qa as qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
 from lib.factory_md import QaLane
-from lib.qa_storage import CheckpointLinks, DownloadLink
+from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink, StartupLink
 from tests.regenerate_brief_snapshots import (
     BASE_COMMIT,
     HEAD,
@@ -193,11 +197,21 @@ def _git(*args: object, cwd: Path) -> str:
     return proc.stdout.strip()
 
 
+def brief_block(brief: str, section: str, index: int = 0) -> str:
+    return [m.group(2) for m in re.finditer(r"\n(`{4,})\n(.*?)\n\1", sections(brief)[section], re.S)][index]
+
+
 def run_brief_block(
     brief: str, section: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
     errexit: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    block = re.search(r"\n(`{4,})\n(.*?)\n\1", sections(brief)[section], re.S).group(2)
+    return run_script(brief_block(brief, section), cwd, paths, env=env, timeout=timeout, errexit=errexit)
+
+
+def run_script(
+    block: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
+    errexit: bool = True,
+) -> subprocess.CompletedProcess[str]:
     for old, new in paths.items():
         block = block.replace(old, str(new))
     return subprocess.run(
@@ -270,8 +284,8 @@ def test_brief_carries_every_point() -> None:
         f"git worktree add --detach /tmp/lane-worktree {HEAD}", "second worktree", "stays on the base branch",
     ))
     assert all(phrase in brief["Boot"] for phrase in (
-        "bash scripts/qa/boot-lane.sh", "in the second worktree", "Wait until it reports ready",
-        "boot time in seconds",
+        "bash scripts/qa/boot-lane.sh", "in the second worktree", "never reported ready",
+        "`boot_seconds`",
     ))
     assert all(phrase in brief["Health check"] for phrase in (
         "bash scripts/qa/doctor.sh", "curl --fail http://127.0.0.1:8080/health", "before the first scenario",
@@ -344,7 +358,7 @@ def _command(line: str) -> list[str]:
 def _form_post(link: object, path: str) -> list[str]:
     fields = [part for name, value in link.fields.items() for part in ("--form-string", f"{name}={value}")]
     return [
-        "curl", "--fail", "--silent", "--show-error", "--output", "/dev/null", "--write-out", "%{http_code}",
+        "curl", "-fsS", "-o", "/dev/null", "-w", "%{http_code}",
         *fields, "-F", f"file=@{path}", link.url, "|", "grep", "-qx", "2[0-9][0-9]",
     ]
 
@@ -580,7 +594,7 @@ def test_no_doctor_and_no_recover_fall_back_to_base_url_and_boot() -> None:
     lane = QaLane(boot="bash scripts/qa/boot-lane.sh", base_url="http://127.0.0.1:8080")
     health = sections(render_qa_brief(replace(QA_FACTS, lane_config=lane), "claude-cloud"))["Health check"]
     assert "the health check is loading `http://127.0.0.1:8080` and confirming it answers" in health
-    assert "rerun the boot command once" in health
+    assert "rerun the Boot block once" in health
 
 
 @pytest.mark.parametrize("case", sorted(QA_CASES))
@@ -796,3 +810,141 @@ def test_deduplicated_rules_are_stated_once(case: str) -> None:
     assert "Record the number of repeats in `repeats`." not in parts["One repeat"]
     assert "A boot that never reports ready is a failed health check." not in parts["Boot"]
     assert "do no optional work until it succeeds" not in parts["Hand-over"]
+
+
+def _with_startup(facts: LaneFacts = QA_FACTS, **changes: object) -> LaneFacts:
+    startup = tuple(StartupLink(phase, upload_link(f"live/startup/{phase}.json")) for phase in STARTUP_PHASES)
+    return replace(facts, links=replace(facts.links, startup=startup), **changes)
+
+
+_STARTUP = _with_startup().links.startup
+
+
+def _startup_links(*links: StartupLink) -> LaneFacts:
+    facts = _with_startup()
+    return replace(facts, links=replace(facts.links, startup=links))
+
+
+BAD_STARTUP = {
+    "attempt zero": _with_startup(attempt=0),
+    "attempt bool": _with_startup(attempt=True),
+    "attempt text": _with_startup(attempt="1"),
+    "phases out of order": _startup_links(_STARTUP[1], _STARTUP[0], *_STARTUP[2:]),
+    "missing phase": _startup_links(*_STARTUP[:-1]),
+    "http startup link": _startup_links(
+        replace(_STARTUP[0], link=replace(_STARTUP[0].link, url="http://uploads.example.com/a")), *_STARTUP[1:]
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BAD_STARTUP))
+def test_brief_rejects_bad_attempt_and_startup_links(case: str) -> None:
+    render_qa_brief(_with_startup(attempt=3), "claude-cloud")
+    with pytest.raises(BriefError):
+        render_qa_brief(BAD_STARTUP[case], "claude-cloud")
+
+
+_RECORDING_CURL = (
+    '#!/bin/bash\n'
+    'for arg in "$@"; do\n'
+    '  if [[ "$arg" == file=@* ]]; then\n'
+    '    file="${arg#file=@}"; name="$(basename "$file")"\n'
+    '    echo "${name%.json}" >> "$LOG"; cp "$file" "$LOG.$name"\n'
+    '    [ -n "$FAIL" ] && exit 22\n'
+    '    printf 204; exit 0\n'
+    '  fi\n'
+    'done\n'
+    'exec "$REAL_CURL" "$@"\n'
+)
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def recording_env(tmp_path: Path, *, fail: bool = False) -> dict[str, str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "curl").write_text(_RECORDING_CURL)
+    (bin_dir / "curl").chmod(0o755)
+    return {
+        **GIT_ENV, "PATH": f"{bin_dir}:{os.environ['PATH']}", "LOG": str(tmp_path / "posted"),
+        "FAIL": "1" * fail, "REAL_CURL": shutil.which("curl") or "curl",
+    }
+
+
+def _run_startup(tmp_path: Path, *, fail: bool) -> tuple[LaneFacts, str, subprocess.CompletedProcess[str], Path]:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    facts = _with_startup(commit=sha, verify=None, lane_config=replace(
+        QA_FACTS.lane_config, boot="echo ready > booted.txt", doctor=("test -f booted.txt",), recover=None,
+        base_url=f"http://127.0.0.1:{free_port()}/",
+    ))
+    brief = render_qa_brief(facts, "claude-cloud")
+    script = "\n".join((
+        brief_block(brief, "Exact commit"),
+        f"cd {WORKTREE}",
+        brief_block(brief, "Boot"),
+        brief_block(brief, "Health check"),
+        brief_block(brief, "Health check", 1),
+    ))
+    env = recording_env(tmp_path, fail=fail)
+    proc = run_script(script, clone, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}, env=env)
+    return facts, sha, proc, tmp_path
+
+
+def test_startup_receipts_follow_a_finite_boot_to_doctor(tmp_path: Path) -> None:
+    facts, sha, proc, root = _run_startup(tmp_path, fail=False)
+
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=root / "wt") == sha
+    phases = ["checkout-start", "checkout", "boot", "ready", "doctor-passed"]
+    assert (root / "posted").read_text().splitlines() == phases
+    for phase in phases:
+        posted = (root / f"posted.{phase}.json").read_bytes()
+        assert len(posted) <= STARTUP_RECEIPT_CAP
+        step, outcome = ("doctor", "passed") if phase == "doctor-passed" else (phase, "ok")
+        assert json.loads(posted) == {
+            "schema": 1, "run_id": facts.run_id, "lane": facts.lane, "attempt": 1, "commit": sha,
+            "phase": step, "outcome": outcome,
+        }
+    assert sorted(p.name for p in (root / "swarm" / "startup-1").iterdir()) == sorted(
+        ["boot.log", "owner", *(f"{p}.json" for p in phases)]
+    )
+    assert not (root / "swarm" / "worker-1").exists()
+
+
+def test_failed_receipt_posts_never_stop_the_lane(tmp_path: Path) -> None:
+    facts, sha, proc, root = _run_startup(tmp_path, fail=True)
+
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=root / "wt") == sha
+    assert (root / "wt" / "booted.txt").exists()
+    assert len((root / "posted").read_text().splitlines()) == 5
+    lines = [line for line in render_qa_brief(facts, "claude-cloud").splitlines() if "--max-time 10" in line]
+    assert len(lines) == len(STARTUP_PHASES)
+    for line in lines:
+        words = shlex.split(line)
+        assert words[words.index("--max-time") + 1] == "10" and words[-2:] == ["||", "true"]
+
+
+def test_boot_that_never_answers_is_stopped_after_the_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 2)
+    pid = tmp_path / "boot.pid"
+    facts = _with_startup(lane_config=replace(
+        QA_FACTS.lane_config, boot=f"echo $$ > {pid}; exec sleep 30", base_url=f"http://127.0.0.1:{free_port()}/",
+    ))
+    (tmp_path / "wt").mkdir()
+    proc = run_brief_block(
+        render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt", {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"},
+        env=recording_env(tmp_path), timeout=15,
+    )
+
+    assert proc.returncode == 1 and "no answer within 2 seconds" in proc.stderr
+    assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    with pytest.raises(ProcessLookupError):
+        for _ in range(20):
+            os.kill(int(pid.read_text()), 0)
+            time.sleep(0.1)

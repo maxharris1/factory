@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import tarfile
 from dataclasses import replace
 from pathlib import Path
@@ -9,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from lib import qa_capabilities as caps, qa_cloud, qa_exploration
-from lib.brief.common import fenced
 from lib.brief.qa import Scenario as LaneScenario
 from lib.qa_charter import CATALOG
 from lib.qa_cloud import LaneRow, RunPlan
@@ -249,9 +249,12 @@ def test_quoted_hand_over_in_boot_text_keeps_one_section_before_the_real_hand_ov
     assert [row[3] for row in lab.lanes()] != ["gap"]
     brief = lane.brief.replace(lane.lane_id, "<lane id>")
 
-    assert fenced(boot) in brief
+    quoted = brief.index(f"sh -c {shlex.quote(boot)} </dev/null")
+    opened = brief.index("\n````\n", brief.index("\n## Boot\n"))
+    assert opened < quoted < brief.index("\n````\n", quoted) < brief.index("\n## Health check\n")
     assert brief.count(qa_exploration.HEADING) == 1
     start = brief.index(qa_exploration.HEADING)
+    assert quoted < start
     end = brief.index("\n\n## Hand-over\n", start)
     assert end == brief.rindex("\n\n## Hand-over\n")
     assert brief[:start] + brief[end + 2:] == _brief(tmp_path / "plain", boot=boot)
