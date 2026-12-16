@@ -460,22 +460,14 @@ def _commit(facts: LaneFacts, kind: _Kind) -> str:
 
 
 def _boot(facts: LaneFacts) -> str:
-    if not facts.links.startup:
-        return (
-            "## Boot\n"
-            "Run the boot command in the second worktree:\n\n"
-            + fenced(facts.lane_config.boot)
-            + "\n\nWait until it reports ready. Record the elapsed boot time in seconds as `boot_seconds`."
-        )
-    folder = _startup_folder(facts)
     return (
         "## Boot\n"
         "Run this block in the second worktree. It starts the boot command in the background with its output in "
-        f"`{folder}/boot.log`. It returns once the command exits successfully or "
+        f"`{_startup_folder(facts)}/boot.log`. It returns once the command exits successfully or "
         f"{code_span(facts.lane_config.base_url)} answers, so a long-lived service keeps running. "
-        "It refuses to boot while something it did not start answers there, and run again it reuses the healthy "
-        "instance it started. Record the `boot_seconds` it prints. A non-zero exit means the boot never reported "
-        "ready:\n\n"
+        "It refuses to boot while something it did not start answers there, never counts a listener the boot "
+        "command did not start as ready, and run again it reuses the healthy instance it started. "
+        "Record the `boot_seconds` it prints. A non-zero exit means the boot never reported ready:\n\n"
         + fenced(_boot_script(facts, _KINDS[facts.kind]))
     )
 
@@ -484,26 +476,47 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
     lane = facts.lane_config
     owner = shlex.quote(f"{facts.run_id} {facts.lane} {facts.attempt} {_tested(facts, kind)}")
     url = shlex.quote(lane.base_url)
-    healthy = " && ".join(("answers", *(f"sh -c {shlex.quote(command)}" for command in lane.doctor)))
-    loopback = urlsplit(lane.base_url).hostname in ("127.0.0.1", "localhost", "::1")
-    stop = 'kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true'
+    parts = urlsplit(lane.base_url)
+    loopback = parts.hostname in ("127.0.0.1", "localhost", "::1")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    healthy = " && ".join((
+        "answers", *(('ours "$(sed -n 2p "$S/owner")"',) if loopback else ()),
+        *(f"sh -c {shlex.quote(command)}" for command in lane.doctor),
+    ))
+    stranger = f"something this lane did not start already answers at {lane.base_url}"
+
+    def receipt(phase: str) -> tuple[str, ...]:
+        return (_receipt(facts, kind, phase),) if facts.links.startup else ()
+
     return "\n".join((
         "(",
         f'S={_startup_folder(facts)}; mkdir -p "$S"',
         f"answers() {{ curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null {url} 2>/dev/null; }}",
-        f"stop() {{ {stop}; }}",
+        'stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }',
+        *((
+            f"listeners() {{ {{ lsof -nP -t -iTCP:{port} -sTCP:LISTEN 2>/dev/null || "
+            f"ss -Hltnp 'sport = :{port}' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -c5-; }} | sort -u; }}",
+            "started() {",
+            '  q=$2; while [ "${q:-1}" -gt 1 ]; do',
+            '    [ "$q" = "$1" ] || [ "$(ps -o pgid= -p "$q" | tr -d \' \')" = "$1" ] && return 0',
+            "    q=$(ps -o ppid= -p \"$q\" | tr -d ' ')",
+            "  done; return 1",
+            "}",
+            'ours() { for q in $(listeners); do started "$1" "$q" && return 0; done; return 1; }',
+        ) if loopback else ()),
         f'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = {owner} ]; then',
         f'  if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
         '  stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1',
-        *((
-            "elif answers; then",
-            f"  echo {shlex.quote(f'something this lane did not start already answers at {lane.base_url}')} >&2; exit 1",
-        ) if loopback else ()),
         "fi",
+        *((f"if answers; then echo {shlex.quote(stranger)} >&2; exit 1; fi",) if loopback else ()),
         "T=$(date +%s)",
-        _receipt(facts, kind, "boot"),
-        "L=; if command -v setsid >/dev/null; then L=setsid; fi",
-        f'$L sh -c {shlex.quote(lane.boot)} </dev/null >"$S/boot.log" 2>&1 &',
+        *receipt("boot"),
+        "launch() {",
+        '  if command -v setsid >/dev/null; then exec setsid "$@"; fi',
+        '  if command -v perl >/dev/null; then exec perl -e \'setpgrp(0, 0); exec @ARGV or die "$!\\n"\' "$@"; fi',
+        '  exec "$@"',
+        "}",
+        f'launch sh -c {shlex.quote(lane.boot)} </dev/null >"$S/boot.log" 2>&1 &',
         "P=$!",
         "while ! answers; do",
         '  if ! kill -0 "$P" 2>/dev/null; then',
@@ -515,9 +528,14 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         "  fi",
         "  sleep 1",
         "done",
+        *((
+            'if answers && ! ours "$P"; then',
+            f'  stop "$P"; echo {shlex.quote(f"something this lane did not start answers at {lane.base_url}")} >&2; exit 1',
+            "fi",
+        ) if loopback else ()),
         f'printf \'%s\\n\' {owner} "$P" > "$S/owner"',
         'echo "boot_seconds=$(($(date +%s) - T))"',
-        _receipt(facts, kind, "ready"),
+        *receipt("ready"),
         ")",
     ))
 
@@ -544,8 +562,7 @@ def _health(facts: LaneFacts) -> str:
         recover = "If the health check fails, run the recover command once:\n\n" + fenced(lane.recover) + "\n\n"
     else:
         recover = (
-            "If the health check fails, factory.md names no recover command, so rerun the "
-            + ("Boot block" if facts.links.startup else "boot command") + " once. "
+            "If the health check fails, factory.md names no recover command, so rerun the Boot block once. "
         )
     return (
         "## Health check\n"

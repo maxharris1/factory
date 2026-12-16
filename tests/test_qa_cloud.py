@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -836,15 +837,20 @@ _HTTP_SERVER = (
 )
 
 
-def _startup_brief(tmp_path: Path, runner: str, boot: str, url: str) -> str:
+def _startup_brief(tmp_path: Path, runner: str, boot: str, url: str, *, ids: int = 1) -> str:
     lab = Lab(tmp_path / "lab", lanes=1, runners=(runner,))
+    if ids > 1:
+        s3 = _s3_storage(endpoint="https://store.example")
+        lab.storage.sign_upload = s3.sign_upload
+        lab.storage.sign_download = s3.sign_download
     base = lab.run.thread.base.factory
     lane = replace(base.qa.lane, boot=boot, base_url=url, doctor=(f"curl -qfsS -o /dev/null {url}",), recover=None)
     factory = replace(base, qa=replace(base.qa, lane=lane))
     lab.worker.factory = lambda repo: factory
-    lab.enqueue(ids=1, runner=runner)
+    lab.enqueue(ids=ids, runner=runner)
     lab.tick()
     [launched] = lab.launched()
+    assert bool(_receipts(launched.brief)) is (ids == 1)
     return launched.brief
 
 
@@ -860,52 +866,132 @@ def _kill(pid_file: Path) -> None:
             os.kill(int(pid_file.read_text().split()[0]), signal.SIGTERM)
 
 
+def _posted(tmp_path: Path) -> list[str]:
+    return (tmp_path / "posted").read_text().splitlines() if (tmp_path / "posted").exists() else []
+
+
+def _python_server(port: int) -> str:
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(_HTTP_SERVER)} {port}"
+
+
+@contextlib.contextmanager
+def _stranger(port: int) -> Iterator[None]:
+    server = ThreadingHTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+_LANES = {"signed": 1, "receipts dropped": 35}
+
+
+@pytest.mark.parametrize("lane", sorted(_LANES))
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 @pytest.mark.parametrize("service", ["long-lived", "finite"])
-def test_cloud_boot_reaches_doctor_and_reuses_its_healthy_instance(tmp_path: Path, runner: str, service: str) -> None:
+def test_cloud_boot_reaches_doctor_and_reuses_its_healthy_instance(
+    tmp_path: Path, runner: str, service: str, lane: str,
+) -> None:
     port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
     url = f"http://127.0.0.1:{port}/"
-    server = f"{shlex.quote(sys.executable)} -c {shlex.quote(_HTTP_SERVER)} {port}"
     boot = f"echo booted >> {counter}; " + (
-        f"echo $$ > {pid}; exec {server}" if service == "long-lived" else
-        f"{server} </dev/null >/dev/null 2>&1 & echo $! > {pid}; until curl -qs -o /dev/null {url}; do sleep 0.2; done"
+        f"echo $$ > {pid}; exec {_python_server(port)}" if service == "long-lived" else
+        f"{_python_server(port)} </dev/null >/dev/null 2>&1 & echo $! > {pid}; "
+        f"until curl -qs -o /dev/null {url}; do sleep 0.2; done"
     )
-    brief = _startup_brief(tmp_path, runner, boot, url)
+    brief = _startup_brief(tmp_path, runner, boot, url, ids=_LANES[lane])
     try:
         booted = _run_lane_block(brief, "Boot", tmp_path)
         assert booted.returncode == 0, booted.stderr
         assert re.search(r"^boot_seconds=\d+$", booted.stdout, re.M)
         doctor = _run_lane_block(brief, "Health check", tmp_path)
-        passed = _run_lane_block(brief, "Health check", tmp_path, 1)
-        assert doctor.returncode == passed.returncode == 0, doctor.stderr
+        assert doctor.returncode == 0, doctor.stderr
+        if lane == "signed":
+            passed = _run_lane_block(brief, "Health check", tmp_path, 1)
+            assert passed.returncode == 0, passed.stderr
         with urllib.request.urlopen(url, timeout=5) as response:
             assert response.status == 200
 
         replayed = _run_lane_block(brief, "Boot", tmp_path)
         assert replayed.returncode == 0 and "reused" in replayed.stdout, replayed.stderr
         assert counter.read_text() == "booted\n"
-        assert (tmp_path / "posted").read_text().splitlines() == ["boot", "ready", "doctor-passed"]
+        assert _posted(tmp_path) == (["boot", "ready", "doctor-passed"] if lane == "signed" else [])
         assert brief.index("\n## Health check\n") < brief.index('"id": "s-1"')
     finally:
         _kill(pid)
 
 
+@pytest.mark.parametrize("lane", sorted(_LANES))
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
-def test_unrelated_listener_cannot_satisfy_cloud_boot(tmp_path: Path, runner: str) -> None:
-    stranger = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-    threading.Thread(target=stranger.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{stranger.server_address[1]}/"
+def test_unrelated_listener_cannot_satisfy_cloud_boot(tmp_path: Path, runner: str, lane: str) -> None:
+    port = free_port()
     counter = tmp_path / "boots"
-    try:
-        brief = _startup_brief(tmp_path, runner, f"echo booted >> {counter}; echo ready", url)
+    brief = _startup_brief(
+        tmp_path, runner, f"echo booted >> {counter}; echo ready", f"http://127.0.0.1:{port}/", ids=_LANES[lane],
+    )
+    with _stranger(port):
         booted = _run_lane_block(brief, "Boot", tmp_path)
-    finally:
-        stranger.shutdown()
-        stranger.server_close()
 
     assert booted.returncode != 0
     assert "did not start already answers" in booted.stderr
-    assert not counter.exists() and not (tmp_path / "posted").exists()
+    assert not counter.exists() and _posted(tmp_path) == []
+    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+
+
+@pytest.mark.parametrize("lane", sorted(_LANES))
+def test_listener_that_binds_during_boot_cannot_satisfy_readiness(tmp_path: Path, lane: str) -> None:
+    port, pid = free_port(), tmp_path / "boot.pid"
+    url = f"http://127.0.0.1:{port}/"
+    brief = _startup_brief(tmp_path, "claude-cloud", f"echo $$ > {pid}; exec sleep 15", url, ids=_LANES[lane])
+    (tmp_path / "wt").mkdir()
+    paths = {"/tmp/swarm-833": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}
+    script = brief_block(brief, "Boot")
+    for old, new in paths.items():
+        script = script.replace(old, str(new))
+    try:
+        boot = subprocess.Popen(
+            ["bash", "-c", script], cwd=tmp_path / "wt", env=recording_env(tmp_path), text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        for _ in range(100):
+            if pid.exists() and pid.read_text().strip():
+                break
+            time.sleep(0.05)
+        with _stranger(port):
+            out, err = boot.communicate(timeout=30)
+    finally:
+        _kill(pid)
+
+    assert boot.returncode != 0 and "did not start" in err, (out, err)
+    assert "boot_seconds" not in out
+    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    assert _posted(tmp_path) == (["boot"] if lane == "signed" else [])
+
+
+@pytest.mark.parametrize("lane", sorted(_LANES))
+def test_replayed_boot_never_reuses_a_listener_the_lane_did_not_start(tmp_path: Path, lane: str) -> None:
+    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    url = f"http://127.0.0.1:{port}/"
+    boot = f"echo booted >> {counter}; echo $$ > {pid}; exec {_python_server(port)}"
+    brief = _startup_brief(tmp_path, "claude-cloud", boot, url, ids=_LANES[lane])
+    try:
+        booted = _run_lane_block(brief, "Boot", tmp_path)
+        assert booted.returncode == 0, booted.stderr
+    finally:
+        _kill(pid)
+    for _ in range(50):
+        with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            time.sleep(0.1)
+            continue
+        break
+    with _stranger(port):
+        replayed = _run_lane_block(brief, "Boot", tmp_path)
+
+    assert replayed.returncode != 0 and "reused" not in replayed.stdout, replayed.stdout
+    assert "did not start already answers" in replayed.stderr
+    assert counter.read_text() == "booted\n"
     assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
 
 
@@ -919,7 +1005,7 @@ def test_long_cloud_lane_brief_fits_one_launch_argument(tmp_path: Path) -> None:
 
     [lane] = lab.launched()
     assert len(lane.brief.encode()) < 131072
-    assert "startup-1" not in lane.brief
+    assert _receipts(lane.brief) == {} and "--max-time 10" not in lane.brief
 
 
 def test_second_miss_makes_the_run_blocked(tmp_path: Path) -> None:
@@ -5347,7 +5433,7 @@ def test_local_docker_lane_gets_no_startup_receipts(tmp_path: Path, _local_docke
     lab.tick()
 
     [lane] = runner.launched
-    assert _receipts(lane.brief) == {} and "startup-" not in lane.brief and "--max-time" not in lane.brief
+    assert _receipts(lane.brief) == {} and "--max-time 10" not in lane.brief
     assert not any(STARTUP_DIR in key for _, key, _ in lab.storage.signed)
 
 

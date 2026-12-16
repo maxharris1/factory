@@ -284,8 +284,8 @@ def test_brief_carries_every_point() -> None:
         f"git worktree add --detach /tmp/lane-worktree {HEAD}", "second worktree", "stays on the base branch",
     ))
     assert all(phrase in brief["Boot"] for phrase in (
-        "bash scripts/qa/boot-lane.sh", "in the second worktree", "Wait until it reports ready",
-        "boot time in seconds",
+        "bash scripts/qa/boot-lane.sh", "in the second worktree", "never reported ready",
+        "`boot_seconds`",
     ))
     assert all(phrase in brief["Health check"] for phrase in (
         "bash scripts/qa/doctor.sh", "curl --fail http://127.0.0.1:8080/health", "before the first scenario",
@@ -594,7 +594,7 @@ def test_no_doctor_and_no_recover_fall_back_to_base_url_and_boot() -> None:
     lane = QaLane(boot="bash scripts/qa/boot-lane.sh", base_url="http://127.0.0.1:8080")
     health = sections(render_qa_brief(replace(QA_FACTS, lane_config=lane), "claude-cloud"))["Health check"]
     assert "the health check is loading `http://127.0.0.1:8080` and confirming it answers" in health
-    assert "rerun the boot command once" in health
+    assert "rerun the Boot block once" in health
 
 
 @pytest.mark.parametrize("case", sorted(QA_CASES))

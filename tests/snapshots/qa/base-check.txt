@@ -21,13 +21,51 @@ git worktree add --detach /tmp/lane-worktree 9b8a7c6d5e4f3021fedcba9876543210abc
 Confirm that `git -C /tmp/lane-worktree rev-parse HEAD` prints `9b8a7c6d5e4f3021fedcba9876543210abcdef01`. A lane never adds a remote, never asks to attach a repository, and never waits for a reply. If the commit still cannot be checked out, write `result.json` with status `BLOCKED` and the git output. Then go straight to Hand-over. The clone you started in stays on the base branch. Your rules and commands come from it. You run the app from the second worktree.
 
 ## Boot
-Run the boot command in the second worktree:
+Run this block in the second worktree. It starts the boot command in the background with its output in `/tmp/swarm-42/startup-3/boot.log`. It returns once the command exits successfully or `http://127.0.0.1:8080` answers, so a long-lived service keeps running. It refuses to boot while something it did not start answers there, never counts a listener the boot command did not start as ready, and run again it reuses the healthy instance it started. Record the `boot_seconds` it prints. A non-zero exit means the boot never reported ready:
 
 ````
-bash scripts/qa/boot-lane.sh
+(
+S=/tmp/swarm-42/startup-3; mkdir -p "$S"
+answers() { curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null http://127.0.0.1:8080 2>/dev/null; }
+stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }
+listeners() { { lsof -nP -t -iTCP:8080 -sTCP:LISTEN 2>/dev/null || ss -Hltnp 'sport = :8080' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -c5-; } | sort -u; }
+started() {
+  q=$2; while [ "${q:-1}" -gt 1 ]; do
+    [ "$q" = "$1" ] || [ "$(ps -o pgid= -p "$q" | tr -d ' ')" = "$1" ] && return 0
+    q=$(ps -o ppid= -p "$q" | tr -d ' ')
+  done; return 1
+}
+ours() { for q in $(listeners); do started "$1" "$q" && return 0; done; return 1; }
+if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = 'qa-run-7 3 1 9b8a7c6d5e4f3021fedcba9876543210abcdef01' ]; then
+  if answers && ours "$(sed -n 2p "$S/owner")" && sh -c 'bash scripts/qa/doctor.sh' && sh -c 'curl --fail http://127.0.0.1:8080/health'; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi
+  stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1
+fi
+if answers; then echo 'something this lane did not start already answers at http://127.0.0.1:8080' >&2; exit 1; fi
+T=$(date +%s)
+launch() {
+  if command -v setsid >/dev/null; then exec setsid "$@"; fi
+  if command -v perl >/dev/null; then exec perl -e 'setpgrp(0, 0); exec @ARGV or die "$!\n"' "$@"; fi
+  exec "$@"
+}
+launch sh -c 'bash scripts/qa/boot-lane.sh' </dev/null >"$S/boot.log" 2>&1 &
+P=$!
+while ! answers; do
+  if ! kill -0 "$P" 2>/dev/null; then
+    if wait "$P"; then break; fi
+    echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1
+  fi
+  if [ $(($(date +%s) - T)) -ge 180 ]; then
+    stop "$P"; echo "no answer within 180 seconds:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1
+  fi
+  sleep 1
+done
+if answers && ! ours "$P"; then
+  stop "$P"; echo 'something this lane did not start answers at http://127.0.0.1:8080' >&2; exit 1
+fi
+printf '%s\n' 'qa-run-7 3 1 9b8a7c6d5e4f3021fedcba9876543210abcdef01' "$P" > "$S/owner"
+echo "boot_seconds=$(($(date +%s) - T))"
+)
 ````
-
-Wait until it reports ready. Record the elapsed boot time in seconds as `boot_seconds`.
 
 ## Health check
 Run each doctor command in the second worktree. Every one must succeed:
