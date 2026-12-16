@@ -2570,6 +2570,7 @@ class QaWorker:
         private = self._progress_only()
 
         def probe(row: LaneRow, repo: str, result: Future[_LiveResult]) -> None:
+            observation: _LiveResult = ([], True)
             try:
                 target = qa_replay_target(row.lane_id, self.queue.path.parent, self.environ, progress_only=private)
                 if target.refused is not None or not target.shared_root:
@@ -2582,9 +2583,11 @@ class QaWorker:
                             if stream is None:
                                 return
                             stream.replay.log.close()
-                result.set_result(self._live_milestones(row, repo))
+                observation = self._live_milestones(row, repo)
             except Exception:
                 return
+            finally:
+                result.set_result(observation)
 
         for row, repo in pending:
             try:
@@ -2602,7 +2605,7 @@ class QaWorker:
                 if thread.is_alive():
                     if private:
                         self._late_probes[row.lane_id] = result
-                elif result.done():
+                else:
                     milestones, failed = result.result()
             if not milestones and not failed:
                 milestones = [Milestone.RUNNER_ACCEPTED]
@@ -2625,7 +2628,7 @@ class QaWorker:
             sids, pairs, startup = _live_keys(row, repo, storage)
         except (StorageError, ValueError):
             return [], True
-        milestones, failed = _startup_milestones(row, storage, startup, reached)
+        failed = False
         for sid, halves in pairs.items():
             for kind, key in halves.items():
                 try:
@@ -2637,8 +2640,9 @@ class QaWorker:
                     continue
                 valid = _checkpoint_note(data, sids, sid) is not None if kind == "json" else _png_ok(data)
                 if valid:
-                    return [*milestones, Milestone.CHECKPOINT], failed
-        return milestones, failed
+                    return [Milestone.CHECKPOINT], False
+        milestones, startup_failed = _startup_milestones(row, storage, startup, reached)
+        return milestones, failed or startup_failed
 
     def _owe_activity(self, row: LaneRow) -> None:
         if self._streams_activity(row.runner):
@@ -2775,6 +2779,7 @@ class QaWorker:
                 return 0, False
             self._streams[row.lane_id] = stream
         replay = stream.replay
+        first_activity_at = None
         if activity is not None and not stream.recorded:
             with self.queue.connect() as connection:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
@@ -2790,7 +2795,6 @@ class QaWorker:
                         f"{type(exc).__name__}: {_stream_error(row, exc)}"
                     )
                     continue
-                new_activity = False
                 for entry in entries:
                     key = _entry_key(row.lane_id, entry.id)
                     if key in stream.written:
@@ -2802,11 +2806,13 @@ class QaWorker:
                         self._end_stream(row)
                         return polled, False
                     stream.written.add(key)
-                    if not new_activity:
-                        self._progress(row, Milestone.FIRST_ACTIVITY, observed_at)
-                        new_activity = True
-        if self._gets_checkpoints(row.runner) and not self._checkpoints(row, repo, target, stream):
-            return times, False
+                    if first_activity_at is None:
+                        first_activity_at = observed_at
+        if self._gets_checkpoints(row.runner):
+            if not self._checkpoints(row, repo, target, stream, first_activity_at):
+                return times, False
+        elif first_activity_at is not None:
+            self._progress(row, Milestone.FIRST_ACTIVITY, first_activity_at)
         if activity is not None:
             with self.queue.connect() as connection:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
@@ -2824,45 +2830,57 @@ class QaWorker:
             return None
 
     def _poll_progress(self, row: LaneRow, repo: str) -> bool:
-        late = self._late_probes.pop(row.lane_id, None)
-        if late is not None and late.done():
-            self._record_milestones(row, *late.result())
+        prior: list[Milestone] = []
+        late = self._late_probes.get(row.lane_id)
+        if late is not None:
+            if not late.done():
+                return False
+            del self._late_probes[row.lane_id]
+            prior, failed = late.result()
+            if Milestone.CHECKPOINT in prior:
+                self._record_milestones(row, prior, failed)
+                return True
         if row.lane_id in self._checkpointed:
             return True
         try:
             milestones, failed = self._live_milestones(row, repo)
         except Exception:
             milestones, failed = [], True
+        if prior and (not milestones or prior[-1] > milestones[-1]):
+            milestones = prior
         self._record_milestones(row, milestones, failed)
         if failed:
             self._note(row, "checkpoints unavailable")
             return row.state not in OPEN
         return True
 
-    def _checkpoints(self, row: LaneRow, repo: str, target: telemetry.ReplayTarget, stream: LaneStream) -> bool:
+    def _checkpoints(
+        self, row: LaneRow, repo: str, target: telemetry.ReplayTarget, stream: LaneStream, first_activity_at: float | None,
+    ) -> bool:
         where = f"qa lane {row.lane_no} of {row.run_id}"
         storage = self.storage(repo)
         try:
             sids, pairs, startup = _live_keys(row, repo, storage)
         except (StorageError, ValueError) as exc:
+            if first_activity_at is not None:
+                self._progress(row, Milestone.FIRST_ACTIVITY, first_activity_at)
             self._progress(row, unavailable=True)
             self._note(row, f"checkpoints: {type(exc).__name__}: {_stream_error(row, exc)}")
             return False
-        pending_startup = {phase: key for phase, key in startup.items() if key not in stream.settled}
-        if pending_startup:
-            milestones, failed = _startup_milestones(row, storage, pending_startup, self._reached(row), stream.settled)
-            self._record_milestones(row, milestones, failed)
+        confirmed = False
+        failed = False
         closed = row.state not in OPEN
         replay = stream.replay
 
         def fetch(key: str, cap: int) -> bytes | None:
+            nonlocal failed
             try:
                 data = _fetch(storage, key, cap)
-            except StorageError:
-                self._progress(row, unavailable=True)
+            except (StorageError, ValueError):
+                failed = True
                 raise
             if data is None:
-                self._progress(row, unavailable=True)
+                failed = True
             return data
 
         def wait(key: str) -> bool:
@@ -2892,7 +2910,7 @@ class QaWorker:
             if "png" in pending and frame_key not in stream.written:
                 try:
                     image = fetch(pending["png"], CHECKPOINT_IMAGE_CAP)
-                except StorageError as exc:
+                except (StorageError, ValueError) as exc:
                     if wait(pending["png"]):
                         continue
                     self.log(f"{where}: checkpoint image for {sid} skipped ({_stream_error(row, exc)})")
@@ -2902,12 +2920,13 @@ class QaWorker:
                         self.log(f"{where}: checkpoint image for {sid} skipped (not a PNG)")
             checkpoint = None
             if "json" in pending and not {sid, note_key} <= stream.written:
-                with suppress(StorageError):
+                with suppress(StorageError, ValueError):
                     checkpoint = _checkpoint_note(fetch(pending["json"], CHECKPOINT_NOTE_CAP), sids, sid)
                 if checkpoint is None:
                     self.log(f"{where}: checkpoint note for {sid} skipped")
-            if checkpoint is not None or image is not None:
+            if not confirmed and (checkpoint is not None or image is not None):
                 self._progress(row, Milestone.CHECKPOINT)
+                confirmed = True
             if checkpoint is not None and sid not in stream.written:
                 if not emit("scenario", id=sid, phase="end", result=checkpoint[0]):
                     return False
@@ -2932,6 +2951,17 @@ class QaWorker:
                     return False
                 activity = text[:LIVE_ACTIVITY_LIMIT]
             stream.settled.update(pending.values())
+        if not confirmed:
+            if first_activity_at is not None:
+                self._progress(row, Milestone.FIRST_ACTIVITY, first_activity_at)
+            pending_startup = {phase: key for phase, key in startup.items() if key not in stream.settled}
+            if pending_startup:
+                milestones, startup_failed = _startup_milestones(
+                    row, storage, pending_startup, self._reached(row), stream.settled,
+                )
+                self._record_milestones(row, milestones, failed or startup_failed)
+            elif failed:
+                self._progress(row, unavailable=True)
         if browser or activity is not None:
             with self.queue.connect() as connection:
                 _upsert_lane_telemetry(
@@ -3978,6 +4008,7 @@ def _startup_milestones(
             settled.add(key)
         if milestone := _startup_receipt(data, row, phase):
             highest = milestone
+            failed = False
     if highest is None:
         return [], failed
     if reached is not None and reached >= Milestone.FIRST_ACTIVITY:

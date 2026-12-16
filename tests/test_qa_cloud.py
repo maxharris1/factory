@@ -1017,6 +1017,76 @@ def test_startup_fetch_failure_keeps_prior_boundary(
     assert diagnose(_saved_startup(lab, row)).stage == "boot-without-ready"
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("poll", ["first", "after-boot", "timeout", "cursor"])
+def test_startup_and_checkpoint_in_one_poll(
+    tmp_path: Path, replay_root: Path, private: bool, poll: str,
+) -> None:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    runner = "cursor-cloud" if poll == "cursor" else "claude-cloud"
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    if poll == "after-boot":
+        lab.storage.objects[_first_live_key(runner, "startup/boot.json")] = receipts["boot"]
+        lab.worker.stream_activity()
+        lab.tick()
+    if poll == "cursor":
+        lab.fakes[runner].activity.say("checking the page")
+    before = _saved_startup(lab, row)
+    phase = "ready" if poll == "after-boot" else "doctor-passed"
+    lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts[phase]
+    lab.storage.objects[_first_live_key(runner, "s-1.json")] = note("s-1", "visible")
+    lab.storage.objects[_first_live_key(runner, "s-1.png")] = png()
+    if poll == "timeout":
+        _poll_at(lab, row.started_at + 300)
+    else:
+        lab.worker.stream_activity()
+    saved = _saved_startup(lab, row)
+    intervals = diagnose(saved).intervals
+    if poll == "after-boot":
+        assert intervals["boot"] == "unknown:implied"
+        assert intervals["activity→checkpoint"] == 30.0
+    else:
+        assert intervals["activity→checkpoint"] == (
+            "unknown:implied" if saved.activity_observable else "unknown:not-observable"
+        )
+    assert saved.observed == {**before.observed, Milestone.CHECKPOINT: lab.run.now[0]}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("boundary", ["ready", "checkpoint"])
+@pytest.mark.parametrize("failure", [StorageError, ValueError])
+def test_superseded_fetch_failure_keeps_observer_available(
+    tmp_path: Path, replay_root: Path, private: bool, boundary: str, failure: type[Exception],
+) -> None:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, "claude-cloud", private)
+    lab.storage.objects[_first_live_key(row.runner, "startup/checkout-start.json")] = receipts["checkout-start"]
+    if boundary == "ready":
+        lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
+    else:
+        lab.storage.objects[_first_live_key(row.runner, "s-1.json")] = note("s-1", "visible")
+        lab.storage.objects[_first_live_key(row.runner, "s-1.png")] = png()
+    fetch = lab.storage.fetch
+
+    def unavailable(key: str, dest: Path, cap: int) -> bool:
+        if key.endswith(("/checkout-start.json", "/s-1.json")):
+            raise failure("503")
+        return fetch(key, dest, cap)
+
+    lab.storage.fetch = unavailable
+    lab.worker.stream_activity()
+    saved = _saved_startup(lab, row)
+    assert saved.reached == (Milestone.APP_READY if boundary == "ready" else Milestone.CHECKPOINT)
+    assert saved.observer == "available"
+    assert not any("checkpoints unavailable" in line for line in lab.logs)
+    if boundary == "ready":
+        assert diagnose(saved).intervals["doctor"] == "unknown:not-reached"
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
 @pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
 @pytest.mark.parametrize("stop,stage", [
@@ -6463,8 +6533,9 @@ def test_private_checkpoint_first_seen_at_timeout_is_read_once(tmp_path: Path, r
 
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
 @pytest.mark.parametrize("ancestor", [0o700, 0o750])
+@pytest.mark.parametrize("probe", ["late", "retry", "startup"])
 def test_late_private_timeout_checkpoint_is_saved_after_restart(
-    tmp_path: Path, replay_root: Path, ancestor: int, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, replay_root: Path, ancestor: int, probe: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from lib import qa_cloud
     from tests.test_qa_cloud_checkpoints import note
@@ -6483,13 +6554,26 @@ def test_late_private_timeout_checkpoint_is_saved_after_restart(
     lab.worker = lab.new_worker()
     lab.worker.environ = env
     key = _first_live_key(runner, "s-1.json")
-    lab.storage.objects[key] = note("s-1", "private session")
+    if probe == "startup":
+        held = _first_live_key(runner, "startup/ready.json")
+        lab.storage.objects[held] = json.dumps(_receipts(lab.launched()[0].brief)["ready"]).encode()
+    else:
+        held = key
+        lab.storage.objects[key] = note("s-1", "private session")
+    entered = threading.Event()
+    duplicate = threading.Event()
     release = threading.Event()
     fetch = lab.storage.fetch
 
     def held_fetch(name: str, dest: Path, max_bytes: int) -> bool:
-        if name == key:
+        if name == held and not release.is_set():
+            if entered.is_set():
+                duplicate.set()
+                raise StorageError("503")
+            entered.set()
             release.wait(5)
+            if probe == "retry":
+                raise OSError("interrupted")
         return fetch(name, dest, max_bytes)
 
     threads: list[threading.Thread] = []
@@ -6500,9 +6584,14 @@ def test_late_private_timeout_checkpoint_is_saved_after_restart(
             super().start()
 
     monkeypatch.setattr(qa_cloud.threading, "Thread", Tracked)
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0.05)
     lab.storage.fetch = held_fetch
     try:
         _poll_at(lab, start + 300)
+        assert entered.wait(2)
+        lab.worker.stream_activity()
+        assert not duplicate.is_set()
+        assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(0,)]
     finally:
         release.set()
     for thread in threads:
@@ -6510,10 +6599,14 @@ def test_late_private_timeout_checkpoint_is_saved_after_restart(
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
     [before_drain] = load_progress(lab.run.queue.path.parent / "qa-progress")
     assert (before_drain["reached"], before_drain["observer"]) == ("RUNNER_ACCEPTED", "unavailable")
+    if probe == "startup":
+        lab.storage.objects[key] = note("s-1", "private session")
     lab.worker.stream_activity()
     [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
     assert saved["reached"] == "CHECKPOINT"
+    assert set(saved["observed"]) == {"LAUNCH_CALLED", "RUNNER_ACCEPTED", "CHECKPOINT"}
     assert lab.storage.fetched.count(key) == 1
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(-1,)]
     assert lane_telemetry(lab) == []
     assert [path.relative_to(replay_root) for path in replay_root.rglob("*")] == [Path("qa")]
 
