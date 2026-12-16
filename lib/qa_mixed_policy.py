@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import TypeVar
 
 from lib import qa_capabilities, routing_settings
-from lib.factory_md import QaConfig, QaRunner
+from lib.factory_md import QA_PROFILES, QA_RUNNERS, QaConfig, QaRunner
 from lib.project_identity import InvalidRepoError, normalize_repo
 from lib.qa_runner_policy import (
     MAX_RECORD_LENGTH,
@@ -27,6 +27,7 @@ MIXED_POLICY_SCHEME = "qa-mixed-alloc/v1"
 MIXED_QA_RUNNERS = ("claude-cloud", "cursor-cloud", "gemini-cloud")
 _HARNESSES = {name: name.removesuffix("-cloud") for name in MIXED_QA_RUNNERS}
 _ALIASES = {alias: name for name, harness in _HARNESSES.items() for alias in (name, harness)}
+_PROJECT_CLOUD_RUNNERS = frozenset(QA_RUNNERS) - {"local-docker"}
 
 
 def canonical_provider(raw: str) -> str | None:
@@ -292,6 +293,13 @@ def _policy_identity(
     return f"{MIXED_POLICY_SCHEME}:s{version}:r{revision}:{policy[:16]}", policy
 
 
+def _supported_project(qa: QaConfig | None) -> bool:
+    if qa is None or qa.shootout or qa.profile not in QA_PROFILES:
+        return False
+    names = [r.name for r in qa.runners]
+    return 1 <= len(names) <= 2 and len(set(names)) == len(names) and set(names) <= _PROJECT_CLOUD_RUNNERS
+
+
 def stage_mixed_allocation(
     *,
     repo: str,
@@ -304,7 +312,7 @@ def stage_mixed_allocation(
     if opt_in is None or opt_in.enabled is not True:
         return StagingResult("not_opted_in", None, (), gate)
     errors: list[PolicyRefusal] = []
-    if qa is None or qa.shootout or not qa.runners or any(r.name == "local-docker" for r in qa.runners):
+    if not _supported_project(qa):
         error = PolicyRefusal("unsupported_config", "qa", None, "A cloud QA project is required")
         return StagingResult("refused", None, (error,), gate)
     try:

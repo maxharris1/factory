@@ -140,7 +140,6 @@ def test_policy_1_two_eligible_refuses_entire_mix_with_safe_reasons(inputs, read
     (dict(qa=replace(QA, allocation=QaAllocation(1, (("cursor-cloud", 50), ("claude-cloud", 50))))), "qa.allocation"),
     (dict(qa=replace(QA, runners=(QaRunner("cursor-cloud", "web", "other"),))), "qa.runners.model"),
     (dict(qa=replace(QA, runners=(QaRunner("cursor-cloud", "elsewhere"),))), "qa.runners.environment"),
-    (dict(qa=replace(QA, runners=(*QA.runners, QaRunner("cursor", "web")))), "qa.runners"),
     (dict(readiness=(*READY, replace(READY[2], provider=" GEMINI "))), "readiness"),
     (dict(opt_in=replace(OPT_IN, allowed_environments={**ENVIRONMENTS, "gemini-cloud": "ci"})), "allowed_environments"),
 ])
@@ -437,8 +436,15 @@ def test_policy_3_fresh_measured_readiness_previews_the_mixed_draw(inputs):
     dict(qa=replace(QA, runners=(QaRunner("local-docker", "dev"),))),
     dict(qa=replace(QA, runners=(QaRunner("cursor-cloud", "web"), QaRunner("local-docker", "dev")))),
     dict(qa=replace(QA, runners=())),
+    dict(qa=replace(QA, profile="fullstack")),
+    dict(qa=replace(QA, profile=None)),
+    dict(qa=replace(QA, runners=(*QA.runners, QaRunner("gemini-cloud", "ci")))),
+    dict(qa=replace(QA, runners=(QaRunner("gemini-cloud", "ci"),))),
+    dict(qa=replace(QA, runners=(QaRunner("claude", "ci"),))),
+    dict(qa=replace(QA, runners=(*QA.runners, QaRunner("cursor", "web")))),
+    dict(qa=replace(QA, runners=(QaRunner("claude-cloud", "ci"), QaRunner("claude-cloud", "ci")))),
 ])
-def test_policy_3_excludes_local_execution_shootout_and_missing_qa(inputs, changes):
+def test_policy_3_excludes_local_execution_shootout_and_unsupported_configs(inputs, changes):
     result = preview(inputs, **changes)
     qa = changes["qa"]
     assert result.status == "refused" and result.candidate is None
