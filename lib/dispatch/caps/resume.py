@@ -822,26 +822,52 @@ def _overrule_state(
 
 _TARGET_ID = r"(?:qa|f)-[1-9][0-9]*"
 _EXPLICIT_TARGET_ID = re.compile(rf"(?<![\w-])(?:{_TARGET_ID})(?![\w-])", re.IGNORECASE)
+_TARGET_HINT = re.compile(
+    r"(?<![\w-])(?:"
+    r"(?:qa|f)-(?![a-z])"
+    r"|(?:qa|f)(?:[ \t_#]+|(?=[0-9]))[0-9]"
+    r"|(?:scenario|finding)[ \t]*#?[ \t]*[0-9]"
+    r")",
+    re.IGNORECASE,
+)
+_MALFORMED_TARGET_START = re.compile(
+    r"^(?:`|\*\*)?(?:"
+    r"(?:qa|f)-(?:0[0-9]*|[1-9][0-9]*(?:[a-z_]|-[0-9]|\.[0-9])|(?![1-9a-z]))"
+    r"|(?:qa|f)(?:[ \t_#]+|(?=[0-9]))[0-9]"
+    r"|(?:scenario|finding)[ \t]*#?[ \t]*[0-9]"
+    r")",
+    re.IGNORECASE,
+)
 _URL = re.compile(r"https?://\S+", re.IGNORECASE)
 _WRAPPED_TARGET = rf"(?:`{_TARGET_ID}`|\*\*{_TARGET_ID}\*\*|{_TARGET_ID}(?![\w-]))"
 _TARGET_LIST_SEP = r"(?:[ \t]*,[ \t]*(?:(?:and|&)[ \t]+)?|[ \t]+(?:and|&)[ \t]+)"
 _TARGET_LIST = rf"{_WRAPPED_TARGET}(?:{_TARGET_LIST_SEP}{_WRAPPED_TARGET})*"
-_TARGET_LABEL = (
+_EXPLICIT_LABEL = (
     r"(?:\*\*(?:targets?|findings?|scenarios?)\*\*[ \t]*(?::[ \t]*|\n[ \t]*)"
     r"|\*\*(?:targets?|findings?|scenarios?):\*\*[ \t]*\n?[ \t]*"
-    r"|(?:targets?|findings?|scenarios?)[ \t]*:[ \t]*"
-    r"|overrule(?:[ \t]+(?:the[ \t]+)?(?:finding|scenario))?(?:[ \t]*:[ \t]*|[ \t]+))"
+    r"|(?:targets?|findings?|scenarios?)[ \t]*:[ \t]*)"
+)
+_EXPLICIT_LABEL_PREFIX = re.compile(rf"^{_EXPLICIT_LABEL}", re.IGNORECASE)
+_TARGET_LABEL = (
+    rf"(?:{_EXPLICIT_LABEL}"
+    r"|overrule(?:[ \t]+(?:the[ \t]+)?(?:finding|scenario))?(?:[ \t]*[:.,;\-\u2013\u2014][ \t]*|[ \t]+))"
 )
 _REASON_STARTER = r"(?:because|since|as|for|due[ \t]+to|given|while|though|although|per|but|except)\b"
 _TARGET_END = (
-    rf"(?:[ \t]+only)?(?=(?:[ \t]*(?:$|[\n.:;,()\-\u2013\u2014])|[ \t]+{_REASON_STARTER}))"
+    rf"(?:[ \t]+only)?(?=(?:[ \t]*(?:$|[\n:;,()\-\u2013\u2014]|\.(?![0-9]))|[ \t]+{_REASON_STARTER}))"
 )
 _LEADING_TARGETS = re.compile(
     rf"^(?:{_TARGET_LABEL})?"
-    rf"(?:\([ \t]*(?P<paren_items>{_TARGET_LIST})[ \t]*\)|(?P<items>{_TARGET_LIST}){_TARGET_END})",
+    rf"(?:\([ \t]*(?P<paren_items>{_TARGET_LIST})[ \t]*\)|(?P<items>{_TARGET_LIST})){_TARGET_END}",
     re.IGNORECASE,
 )
-_OPTION_SEPARATOR = re.compile(r"^(?:[ \t]*[:\-\u2013\u2014]\s*|\s+|(?=\())")
+_OPTION_SEPARATOR = re.compile(r"^(?:[ \t]*[:.,;\-\u2013\u2014]\s*|\s+|(?=\())")
+_EMPTY_PAREN = re.compile(r"^[ \t]*\([ \t]*\)")
+_CLAUSE_TARGET_CONTINUATION = re.compile(
+    r"^[ \t]*(?:[:,;\-\u2013\u2014][ \t]*(?:(?:and|&|or)[ \t]+)?|\([ \t]*(?:(?:and|&|or)[ \t]+)?|[ \t]+(?:and|&|or)[ \t]+)(?:`|\*\*)?",
+    re.IGNORECASE,
+)
+_SENTENCE_SEP = re.compile(r"^[ \t]*(?:\.\s*|\n\s*)")
 
 
 @dataclass(frozen=True)
@@ -851,17 +877,44 @@ class _ParsedTargets:
     unparsed: bool = False
 
 
+def _ambiguous_target_remainder(remainder: str) -> bool:
+    cleaned = _EMPTY_PAREN.sub("", _URL.sub("", remainder), count=1)
+    continuation = _CLAUSE_TARGET_CONTINUATION.match(cleaned)
+    if continuation is not None:
+        return _TARGET_HINT.match(cleaned[continuation.end() :]) is not None
+    sentence = _SENTENCE_SEP.match(cleaned)
+    if sentence is not None:
+        after = cleaned[sentence.end() :]
+        return (
+            _LEADING_TARGETS.match(after) is not None
+            or _MALFORMED_TARGET_START.match(after) is not None
+        )
+    return False
+
+
 def _explicit_overrule_targets(choice: str) -> _ParsedTargets:
     if not _starts_with_option(choice, OVERRULE.name):
         return _ParsedTargets()
     rest = choice[len(OVERRULE.name) :]
+    if not rest.strip():
+        return _ParsedTargets()
     separator = _OPTION_SEPARATOR.match(rest)
     if separator is None:
-        return _ParsedTargets()
+        return _ParsedTargets(unparsed=True)
     tail = rest[separator.end() :]
+    if not tail.strip():
+        return _ParsedTargets()
     match = _LEADING_TARGETS.match(tail)
     if match is None:
-        return _ParsedTargets(unparsed=_EXPLICIT_TARGET_ID.search(_URL.sub("", tail)) is not None)
+        stripped = _URL.sub("", tail)
+        return _ParsedTargets(
+            unparsed=(
+                _TARGET_HINT.search(stripped) is not None
+                or _EXPLICIT_LABEL_PREFIX.match(tail) is not None
+            )
+        )
+    if _ambiguous_target_remainder(tail[match.end() :]):
+        return _ParsedTargets(unparsed=True)
     items = match.group("paren_items") or match.group("items") or ""
     qa_ids: set[str] = set()
     review_ids: set[str] = set()

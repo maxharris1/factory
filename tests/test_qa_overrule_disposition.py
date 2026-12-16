@@ -739,3 +739,121 @@ def test_qa_overrules_schema_primary_key_and_idempotent_migration(tmp_path: Path
                 """,
                 (HEAD_2,),
             )
+
+
+def _sole_qa1_stop(tmp_path: Path, stop_kind: str) -> tuple[Harness, str, str, str, str]:
+    if stop_kind == "repeat":
+        return _parked_qa_repeat(tmp_path), "waiting-max", HEAD_2, "q2", "v2"
+    return _capped_qa_stop(tmp_path, ["qa-1"]), "capped", "1" * 40, "q1", "v1"
+
+
+@pytest.mark.parametrize("stop_kind", ["repeat", "cap"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "/go\nOverrule the finding. qa-2 only.",
+        "/go\nOverrule the finding, qa-2 only.",
+        "/go\nOverrule the finding: qa-2 only.",
+        "/go\nOverrule the finding: qa-0",
+        "/go\nOverrule the finding: qa-02",
+        "/go\nOverrule the finding. qa-02 only.",
+        "/go\nOverrule the finding, qa-0 only.",
+        "/go\nOverrule the finding: qa-1, qa-02",
+        "/go\nOverrule the finding: qa-1 or qa-2",
+        "/go\nOverrule the finding: qa-1. qa-2 only.",
+        "/go\nOverrule the finding! qa-2 only.",
+        "/go\nOverrule the finding. Accept this, keep qa-1 blocking.",
+        "/go\nOverrule the finding: Target: unknown",
+    ],
+)
+def test_unresolved_or_mismatched_overrule_keeps_sole_qa1_stop_after_repoll(
+    tmp_path: Path, stop_kind: str, body: str
+) -> None:
+    run, expected_state, _head, _report_id, _verdict_id = _sole_qa1_stop(tmp_path, stop_kind)
+    review_jobs_before = run.rows("SELECT id FROM jobs WHERE action = 'review' ORDER BY rowid")
+    qa_jobs_before = run.rows("SELECT id FROM jobs WHERE action = 'qa' ORDER BY rowid")
+    states_before = list(run.actions.states)
+    handoffs_before = list(run.actions.handoffs)
+
+    run.post("go-bad", body)
+    if stop_kind == "cap":
+        run.now[0] += 3600
+    run.poll(2)
+
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [(expected_state,)]
+    assert run.rows("SELECT * FROM decisions WHERE answer_id = 'go-bad'") == []
+    assert run.rows("SELECT * FROM qa_overrules") == []
+    assert run.rows("SELECT * FROM review_events WHERE comment_id = 'go-bad'") == []
+    assert run.rows("SELECT id FROM jobs WHERE action = 'review' ORDER BY rowid") == review_jobs_before
+    assert run.rows("SELECT id FROM jobs WHERE action = 'qa' ORDER BY rowid") == qa_jobs_before
+    assert run.actions.states == states_before
+    assert run.actions.handoffs == handoffs_before
+
+
+@pytest.mark.parametrize("stop_kind", ["repeat", "cap"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "/go\nOverrule the finding: qa-1. Keep qa-2 blocking.",
+        "/go\nOverrule the finding. qa-1. Keep qa-2 blocking.",
+        "/go\nOverrule the finding, qa-1. Keep qa-2 blocking.",
+        "/go\nOverrule the finding",
+    ],
+)
+def test_valid_qa1_and_plain_overrule_controls_record_qa1(
+    tmp_path: Path, stop_kind: str, body: str
+) -> None:
+    run, _expected_state, head, report_id, verdict_id = _sole_qa1_stop(tmp_path, stop_kind)
+    run.post("go-ok", body)
+    if stop_kind == "cap":
+        run.now[0] += 3600
+    run.poll(2)
+
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("review",)]
+    assert run.rows("SELECT verdict_id, head, report_id, scenario_id FROM qa_overrules") == [
+        (verdict_id, head, report_id, "qa-1")
+    ]
+    assert run.rows("SELECT answer_id FROM decisions WHERE answer_id = 'go-ok'") == [("go-ok",)]
+    assert run.rows("SELECT source_comment_id FROM jobs WHERE action = 'review' AND source_comment_id = 'go-ok'") == [
+        ("go-ok",)
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "/go\nOverrule the finding: qa-1. Keep qa-2 blocking.",
+        "/go\nOverrule the finding. qa-1. Keep qa-2 blocking.",
+        "/go\nOverrule the finding, qa-1. Keep qa-2 blocking.",
+    ],
+)
+def test_valid_qa1_controls_select_only_qa1_when_multiple_scenarios_fail(
+    tmp_path: Path, body: str
+) -> None:
+    run = _capped_qa_stop(tmp_path, ["qa-1", "qa-2"])
+    run.post("go-ok", body)
+    run.now[0] += 3600
+    run.poll(2)
+
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("review",)]
+    assert run.rows("SELECT verdict_id, head, report_id, scenario_id FROM qa_overrules") == [
+        ("v1", "1" * 40, "q1", "qa-1")
+    ]
+
+
+def test_plain_overrule_stays_blocked_when_multiple_scenarios_fail(tmp_path: Path) -> None:
+    run = _capped_qa_stop(tmp_path, ["qa-1", "qa-2"])
+    review_jobs_before = run.rows("SELECT id FROM jobs WHERE action = 'review' ORDER BY rowid")
+    states_before = list(run.actions.states)
+    handoffs_before = list(run.actions.handoffs)
+
+    run.post("go-plain", "/go\nOverrule the finding")
+    run.now[0] += 3600
+    run.poll(2)
+
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("capped",)]
+    assert run.rows("SELECT * FROM decisions WHERE answer_id = 'go-plain'") == []
+    assert run.rows("SELECT * FROM qa_overrules") == []
+    assert run.rows("SELECT id FROM jobs WHERE action = 'review' ORDER BY rowid") == review_jobs_before
+    assert run.actions.states == states_before
+    assert run.actions.handoffs == handoffs_before
