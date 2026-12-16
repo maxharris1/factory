@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
 import re
+import socket
+import urllib.request
+from collections import defaultdict
 from dataclasses import replace
 from collections.abc import Mapping
 from operator import attrgetter
-from types import MappingProxyType
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -1286,3 +1291,218 @@ def test_shared_mappings_compare_contents_with_strict_types(left, right) -> None
     mismatch = readiness._check_same("browser", {CLAUDE: left, CURSOR: right})
     assert_refusal(mismatch, "field_mismatch", "browser", "pair")
     assert readiness._check_same("browser", {CLAUDE: left, CURSOR: MappingProxyType(dict(left))}) is None
+
+
+DEMO_REVISION = "a1b2c3d4" * 5
+DEMO_FIXTURE_DIGEST = "12345678" * 8
+DEMO_GRADING_HASH = "9abcdef0" * 8
+DEMO_CONTROL = ControlSpec(control_id="clean-dashboard", case_bundle_hash="f0e1d2c3" * 8)
+
+
+class _FakeContext:
+    def __init__(self, *unsupported: str) -> None:
+        self.listeners: dict[str, list] = defaultdict(list)
+        self.unsupported = unsupported
+
+    def on(self, event: str, callback) -> None:
+        if event in self.unsupported:
+            raise NotImplementedError(event)
+        self.listeners[event].append(callback)
+
+    def remove_listener(self, event: str, callback) -> None:
+        self.listeners[event].remove(callback)
+
+    def emit(self, event: str, payload: object) -> None:
+        for callback in list(self.listeners[event]):
+            callback(payload)
+
+
+class _FakePage:
+    def __init__(self, *, unsupported: tuple[str, ...] = (), goto_error: Exception | None = None) -> None:
+        self.context = _FakeContext(*unsupported)
+        self.viewport_size = {"width": 1440, "height": 900}
+        self._goto_error = goto_error
+        self.visited: list[str] = []
+
+    def goto(self, url: str) -> None:
+        if self._goto_error is not None:
+            raise self._goto_error
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=5) as response:
+            body = response.read().decode("utf-8")
+            status = response.status
+        self.visited.append(url)
+        request = SimpleNamespace(method="GET", resource_type="document", is_navigation_request=lambda: True)
+        self.context.emit("response", SimpleNamespace(request=request, status=status))
+        if "console.log(" in body:
+            self.context.emit("console", SimpleNamespace(type="log"))
+
+
+def _demonstrate(
+    provider: str,
+    workspace: Path,
+    *,
+    page: _FakePage | None = None,
+    env: Mapping[str, str] | None = None,
+) -> ArmReadinessReceipt:
+    return readiness.demonstrate_arm_readiness(
+        provider,
+        revision=DEMO_REVISION,
+        fixture_digest=DEMO_FIXTURE_DIGEST,
+        grading_rules_hash=DEMO_GRADING_HASH,
+        control=DEMO_CONTROL,
+        limits=TrialLimits(),
+        workspace=workspace,
+        page=_FakePage() if page is None else page,
+        now=FIXTURE_NOW,
+        env=env,
+    )
+
+
+def _demonstrate_pair(tmp_path: Path) -> tuple[dict[str, ArmReadinessReceipt], dict[str, _FakePage]]:
+    pages = {provider: _FakePage() for provider in PROVIDERS}
+    receipts = {
+        provider: _demonstrate(provider, tmp_path / f"ws-{provider}", page=pages[provider])
+        for provider in PROVIDERS
+    }
+    return receipts, pages
+
+
+def _closed_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_demonstrated_pair_is_fixture_ready(tmp_path: Path) -> None:
+    assert "demonstrate_arm_readiness" in readiness.__all__
+    receipts, pages = _demonstrate_pair(tmp_path)
+
+    report = check(receipts, target="fixture")
+
+    assert report == PairReadinessReport(
+        capable=True,
+        target="fixture",
+        live_qualified=False,
+        pair_enabled=False,
+        launch_allowed=False,
+        revision=DEMO_REVISION,
+        fixture_digest=DEMO_FIXTURE_DIGEST,
+        providers=PROVIDERS,
+        refusals=(),
+    )
+    for root in ("workspace_root", "datastore_root", "evidence_root"):
+        assert len({getattr(arm.paths, root) for arm in receipts.values()}) == len(PROVIDERS)
+
+    for provider, arm in receipts.items():
+        assert pages[provider].visited
+        assert not any(pages[provider].context.listeners.values())
+        assert arm.provider == provider
+        assert arm.origin == "fixture"
+        assert arm.env_manifest["origin"] == "rehearsal"
+        assert arm.service_ready is True
+        assert arm.boot.healthy is True
+        assert arm.doctor.healthy is True
+        assert (
+            arm.reset.seed_ok,
+            arm.reset.query_ok,
+            arm.reset.snapshot_ok,
+            arm.reset.restore_ok,
+            arm.reset.digest_matched,
+            arm.reset.verified,
+        ) == (True, True, True, True, True, True)
+        assert (arm.browser.healthy, arm.browser.console_collected, arm.browser.network_collected) == (True, True, True)
+        assert (arm.evidence.collected, arm.evidence.manifest_verified) == (True, True)
+        assert arm.paths.evidence_root_fresh is True
+
+        manifests = list(Path(arm.paths.evidence_root).rglob("manifest.json"))
+        assert len(manifests) == 1
+        stored_manifest = json.loads(manifests[0].read_bytes())
+        assert stored_manifest["commit"] == DEMO_REVISION
+        assert stored_manifest["mismatches"] == []
+
+        stored_result = json.loads((manifests[0].parent / "result.json").read_bytes())
+        assert stored_result["commit"] == DEMO_REVISION
+        assert stored_result["provider"] == provider
+        assert stored_result["fixture_digest"] == DEMO_FIXTURE_DIGEST
+        assert (manifests[0].parent / "browser.json").is_file()
+        assert (manifests[0].parent / "datastore.json").is_file()
+
+
+def test_demonstrated_pair_refused_live(tmp_path: Path) -> None:
+    receipts, _ = _demonstrate_pair(tmp_path)
+
+    report = check(receipts, target="live")
+
+    assert (report.capable, report.target, report.live_qualified) == (False, "live", False)
+    assert (report.revision, report.fixture_digest) == (None, None)
+    assert report.refusals == tuple(
+        refusal(SIMULATED, field, provider)
+        for provider in PROVIDERS
+        for field in ("origin", "env_manifest.origin")
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_kind",
+    [
+        "goto_raises",
+        "doctor_cannot_connect",
+        "production_workspace_state_dir",
+        "production_workspace_orch_db",
+        "existing_evidence_root",
+    ],
+)
+def test_demonstration_failure_leaves_pair_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_kind: str
+) -> None:
+    claude_receipt = _demonstrate(CLAUDE, tmp_path / f"ws-{CLAUDE}")
+    cursor_ws = tmp_path / f"ws-{CURSOR}"
+    cursor_page = _FakePage()
+    cursor_env: dict[str, str] | None = None
+
+    if failure_kind == "goto_raises":
+        cursor_page = _FakePage(goto_error=RuntimeError("browser navigation failed"))
+    elif failure_kind == "doctor_cannot_connect":
+        real_probe = readiness._probe_healthz
+        closed_url = f"http://127.0.0.1:{_closed_loopback_port()}/healthz"
+        monkeypatch.setattr(
+            readiness, "_probe_healthz", lambda _url, *, timeout: real_probe(closed_url, timeout=timeout)
+        )
+    elif failure_kind == "production_workspace_state_dir":
+        cursor_env = {"ORCH_STATE_DIR": str(cursor_ws)}
+    elif failure_kind == "production_workspace_orch_db":
+        cursor_env = {"ORCH_DB": str(cursor_ws / "orch.db")}
+    elif failure_kind == "existing_evidence_root":
+        (cursor_ws / f"{CURSOR}-readiness" / "evidence").mkdir(parents=True)
+
+    cursor_receipt = _demonstrate(CURSOR, cursor_ws, page=cursor_page, env=cursor_env)
+
+    if failure_kind == "goto_raises":
+        assert cursor_receipt.browser.healthy is False
+        assert cursor_receipt.browser.console_collected is False
+        assert cursor_receipt.browser.network_collected is False
+        assert cursor_receipt.env_manifest["capabilities"][readiness.BROWSER] == "unavailable"
+    elif failure_kind == "doctor_cannot_connect":
+        assert cursor_receipt.doctor.healthy is False
+        assert cursor_receipt.service_ready is False
+        assert cursor_receipt.env_manifest["capabilities"][readiness.APP_SERVICES] == "unavailable"
+    elif failure_kind == "production_workspace_state_dir":
+        assert cursor_receipt.reset.verified is False
+        assert cursor_receipt.reset.seed_ok is False
+        assert cursor_receipt.env_manifest["capabilities"][readiness.DATASTORE] == "unavailable"
+    elif failure_kind == "production_workspace_orch_db":
+        assert cursor_receipt.env_manifest["complete"] is False
+        assert cursor_receipt.env_manifest["parity"] is False
+        assert cursor_receipt.env_manifest["capabilities"][readiness.DATASTORE] == "unavailable"
+    elif failure_kind == "existing_evidence_root":
+        assert cursor_receipt.paths.evidence_root_fresh is False
+        assert cursor_receipt.evidence.collected is False
+        assert cursor_receipt.evidence.manifest_verified is False
+        assert cursor_receipt.env_manifest["capabilities"][readiness.ARTIFACTS] == "unavailable"
+
+    report = check({CLAUDE: claude_receipt, CURSOR: cursor_receipt}, target="fixture")
+
+    assert (report.capable, report.live_qualified) == (False, False)
+    assert report.refusals
+
