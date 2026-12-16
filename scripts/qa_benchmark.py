@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -11,17 +12,17 @@ import time
 import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(ROOT))
 
-from lib import qa_env_manifest
-from lib.redact import redact
-from scripts import qa_provider_trial as trial
+if TYPE_CHECKING:
+    from scripts import qa_provider_trial as trial
 
 FIXTURES = ROOT / "tests/fixtures/qa_provider_trial"
 BLIND_CONTROLS = {
@@ -41,15 +42,64 @@ PYTEST_CONTROLS = {
     "tests.test_qa_outcome_replay": REPLAY_CONTROLS,
 }
 REQUIRED_CONTROLS = ("synthetic-trial", *BLIND_CONTROLS, *REPLAY_CONTROLS)
+PASS_COUNTS = dict(
+    synthetic_arms=6, stopped_synthetic_arms=6, comparable_pairs=2, agreed_pairs=2,
+    disagreed_pairs=0, setup_exclusions=2, provider_launches=0, github_comments=0,
+    blind_control_checks=len(BLIND_CONTROLS), outcome_replay_checks=len(REPLAY_CONTROLS),
+    controls_required=len(REQUIRED_CONTROLS), controls_passed=len(REQUIRED_CONTROLS),
+    controls_failed=0, controls_skipped=0, controls_missing=0,
+)
+DIGEST_PATTERN = re.compile(r"[0-9a-f]{16}(:[0-9a-f]{16}){3}")
+
+
+def parse_utc(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def format_revision(sha: str) -> str:
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("invalid revision")
+    return bytes.fromhex(sha).hex(":", 4)
+
+
+def is_passing_report(report: dict, revision: object) -> bool:
+    started = parse_utc(report.get("started_at_utc"))
+    finished = parse_utc(report.get("finished_at_utc"))
+    digest = report.get("manifest_digest")
+    counts = report.get("counts")
+    elapsed = report.get("elapsed_seconds")
+    return (
+        type(report.get("schema_version")) is int and report["schema_version"] == 1
+        and report.get("source") == "offline-control-suite" and report.get("status") == "passed"
+        and isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{8}(:[0-9a-f]{8}){4}", revision) is not None
+        and report.get("revision") == revision
+        and report.get("digest_valid") is True
+        and isinstance(digest, str) and DIGEST_PATTERN.fullmatch(digest) is not None
+        and report.get("routing_verdict") == "inconclusive" and report.get("gate_effect") == "none"
+        and "routing_favors" in report and report["routing_favors"] is None
+        and report.get("failure_reasons") == []
+        and report.get("controls") == dict.fromkeys(REQUIRED_CONTROLS, "passed")
+        and counts == PASS_COUNTS and all(type(value) is int for value in counts.values())
+        and started is not None and finished is not None and started <= finished
+        and type(elapsed) in (int, float) and 0 <= elapsed < math.inf
+        and report.get("exit_code", 0) == 0
+    )
 
 
 def _revision(root: Path, env: dict[str, str]) -> str:
     sha = subprocess.check_output(
         ["git", "rev-parse", "--verify", "HEAD"], cwd=root, env=env, stderr=subprocess.DEVNULL, text=True,
     ).strip()
-    if not re.fullmatch("[0-9a-f]{40}", sha):
-        raise ValueError("invalid revision")
-    return bytes.fromhex(sha).hex(":", 4)
+    return format_revision(sha)
 
 
 def _valid_score(score: trial.ProviderScore) -> bool:
@@ -63,6 +113,8 @@ def _valid_score(score: trial.ProviderScore) -> bool:
 
 
 def _check_trial(manifest: trial.TrialManifest, ledger: trial.TrialLedger, report: dict) -> bool:
+    from scripts import qa_provider_trial as trial
+
     records = ledger.arm_records
     expected = {
         (case.case_id, arm.provider): (case.expected_result or "BLOCKED", case.expected_cause)
@@ -168,6 +220,9 @@ def _pytest_controls(root: Path, scratch: Path, env: dict[str, str], report: dic
 
 
 def _run(args: argparse.Namespace, scratch: Path, report: dict) -> None:
+    from lib import qa_env_manifest
+    from scripts import qa_provider_trial as trial
+
     state_dirs = qa_env_manifest.production_state_dirs(os.environ, None)
     if qa_env_manifest.overlaps_production_state(scratch, state_dirs):
         report["failure_reasons"].append("unsafe-scratch")
@@ -176,7 +231,7 @@ def _run(args: argparse.Namespace, scratch: Path, report: dict) -> None:
     report["revision"] = _revision(args.repo_root, env)
     manifest = trial.build_manifest()
     digest = json.loads(trial.render(manifest))["manifest_digest"]
-    if not re.fullmatch(r"[0-9a-f]{16}(:[0-9a-f]{16}){3}", digest):
+    if not DIGEST_PATTERN.fullmatch(digest):
         raise ValueError("invalid digest")
     report["manifest_digest"] = digest
     try:
@@ -200,17 +255,13 @@ def _run(args: argparse.Namespace, scratch: Path, report: dict) -> None:
 
 
 def _now() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def run(args: argparse.Namespace) -> dict:
     start = time.monotonic()
     controls = dict.fromkeys(REQUIRED_CONTROLS, "not-run")
-    counts = dict(
-        synthetic_arms=0, stopped_synthetic_arms=0, comparable_pairs=0, agreed_pairs=0,
-        disagreed_pairs=0, setup_exclusions=0, provider_launches=0, github_comments=0,
-        blind_control_checks=0, outcome_replay_checks=0,
-    )
+    counts = dict.fromkeys(PASS_COUNTS, 0)
     report = {
         "schema_version": 1, "source": "offline-control-suite", "status": "failed",
         "started_at_utc": _now(), "revision": None, "manifest_digest": None, "digest_valid": False,
@@ -239,6 +290,8 @@ class _Parser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
+    from lib.redact import redact
+
     parser = _Parser(prog="qa_benchmark.py", description="Check the frozen offline QA trial.")
     parser.add_argument("command", choices=("run",))
     parser.add_argument("--format", choices=("json",), default="json")
