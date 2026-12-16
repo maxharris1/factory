@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -1171,6 +1172,124 @@ def _page_with_status_stub(snapshot: dict, page: str) -> str:
     )
 
 
+FIXTURE_LOAD_TIMEOUT = 15.0
+FIXTURE_POLL_INTERVAL = 0.02
+_NET_ERROR_RE = re.compile(r"\bnet::(ERR_[A-Z0-9_]{1,48})\b")
+
+
+class BrowserFixtureError(AssertionError):
+    def __init__(self, stage: str, category: str) -> None:
+        self.stage = stage
+        self.category = category
+        super().__init__(f"browser fixture setup failed at {stage}: {category}")
+
+
+def _navigation_error_category(error_text: object) -> str:
+    __tracebackhide__ = True
+    if isinstance(error_text, str):
+        match = _NET_ERROR_RE.search(error_text)
+        if match is not None:
+            return match.group(0)
+    return "navigation-error"
+
+
+def _status_class_category(link_class: object) -> str:
+    __tracebackhide__ = True
+    tokens = set(link_class.split()) if isinstance(link_class, str) else set()
+    if "link" in tokens and "lost" in tokens:
+        return "link lost"
+    if "link" in tokens and "stale" in tokens:
+        return "link stale"
+    return "unexpected-status-state"
+
+
+@contextlib.contextmanager
+def _serve_html_fixture(html: str):
+    __tracebackhide__ = True
+    body = html.encode("utf-8")
+    token = secrets.token_hex(8)
+    route = f"/fixture-{token}.html"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path == route:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self.wfile.write(body)
+                return
+            self.send_response(204 if req_path == "/favicon.ico" else 404)
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.02},
+        name=f"browser-fixture-{token}",
+        daemon=True,
+    )
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}{route}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _fixture_probe_script(url: str, *, require_live_link: bool) -> str:
+    __tracebackhide__ = True
+    expected = json.dumps(url)
+    if not require_live_link:
+        return (
+            "(function () {"
+            f" var href = String(location.href || ''), expected = {expected};"
+            " var scheme = href.indexOf(':') > 0 ? href.slice(0, href.indexOf(':')).toLowerCase() : '';"
+            " var link = document.getElementById('link');"
+            " var fontsLoaded = !document.fonts || document.fonts.status === 'loaded';"
+            " return {matched: href === expected, errorPage: scheme === 'chrome-error',"
+            " readyState: String(document.readyState || ''), hasLink: !!link,"
+            " linkClass: link ? String(link.className || '') : null,"
+            " fonts: fontsLoaded ? 'ready' : 'pending'};"
+            "})()"
+        )
+    return (
+        "(function () {"
+        f" var href = String(location.href || ''), expected = {expected};"
+        " var scheme = href.indexOf(':') > 0 ? href.slice(0, href.indexOf(':')).toLowerCase() : '';"
+        " var matched = href === expected;"
+        " var readyState = String(document.readyState || '');"
+        " var link = document.getElementById('link');"
+        " var linkClass = link ? String(link.className || '') : null;"
+        " var base = {matched: matched, errorPage: scheme === 'chrome-error',"
+        " readyState: readyState, hasLink: !!link, linkClass: linkClass, fonts: 'idle'};"
+        " if (!matched || readyState !== 'complete' || !link || / boot/.test(' ' + linkClass) || linkClass !== 'link live') return base;"
+        " if (!window.__factoryFontsState) {"
+        "   window.__factoryFontsState = 'pending';"
+        "   Promise.resolve(document.fonts && document.fonts.ready).then("
+        "     function () { window.__factoryFontsState = 'ready'; },"
+        "     function () { window.__factoryFontsState = 'failed'; }"
+        "   );"
+        " }"
+        " return Promise.resolve().then(function () { return Promise.resolve(); }).then(function () {"
+        "   base.fonts = window.__factoryFontsState;"
+        "   return base;"
+        " });"
+        "})()"
+    )
+
+
 class Browser:
     def __init__(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -1210,6 +1329,8 @@ class Browser:
             raw, self._buffer = self._buffer.split(b"\0", 1)
             reply = json.loads(raw)
             if reply.get("id") == self._id:
+                if reply.get("error", {}).get("message") == "Inspected target navigated or closed":
+                    raise TargetNavigated(reply)
                 assert "error" not in reply, reply["error"]
                 return reply["result"]
             if "method" in reply:
@@ -1232,17 +1353,94 @@ class Browser:
         assert "exceptionDetails" not in result, result["exceptionDetails"]
         return result["result"].get("value")
 
-    def open(self, html: str, width: int, height: int = 900) -> None:
-        page = Path(self.tmp.name) / "page.html"
-        page.write_text(html, encoding="utf-8")
-        # Chrome will not size a window below 500px wide.
-        self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
-        self.call("Page.navigate", url=page.as_uri())
-        state = self.eval("""new Promise(function (done) { (function wait() {
-          var link = document.getElementById('link');
-          if (link && !/ boot/.test(' ' + link.className)) document.fonts.ready.then(function () { done(link.className); });
-          else setTimeout(wait, 50); })(); })""")
-        assert state == "link live", f"the page settled on {state!r}, not 'link live'"
+    _serve_fixture = staticmethod(_serve_html_fixture)
+
+    def _open_fixture(
+        self,
+        html: str,
+        width: int,
+        height: int = 900,
+        *,
+        require_live_link: bool = True,
+        timeout: float = FIXTURE_LOAD_TIMEOUT,
+        poll_interval: float = FIXTURE_POLL_INTERVAL,
+    ) -> None:
+        __tracebackhide__ = True
+        with self._serve_fixture(html) as url:
+            # Chrome will not size a window below 500px wide.
+            self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
+            nav = self.call("Page.navigate", url=url)
+            if isinstance(nav, dict) and nav.get("errorText"):
+                raise BrowserFixtureError("navigation", _navigation_error_category(nav["errorText"]))
+            probe = _fixture_probe_script(url, require_live_link=require_live_link)
+            deadline = time.monotonic() + timeout
+            stage = "navigation"
+            category = "navigation-timeout"
+            while True:
+                state = None
+                try:
+                    state = self.eval(probe)
+                except TargetNavigated:
+                    state = None
+                if isinstance(state, dict):
+                    if state.get("errorPage"):
+                        raise BrowserFixtureError("navigation", "browser-error-document")
+                    if not state.get("matched"):
+                        stage, category = "navigation", "navigation-timeout"
+                    elif state.get("readyState") != "complete":
+                        stage, category = "document", "document-load-timeout"
+                    elif not state.get("hasLink"):
+                        raise BrowserFixtureError("shell", "missing-status-element")
+                    elif require_live_link:
+                        link_class = state.get("linkClass")
+                        link_str = link_class if isinstance(link_class, str) else ""
+                        if " boot" in f" {link_str}":
+                            stage, category = "shell", "status-boot-timeout"
+                        elif link_str != "link live":
+                            raise BrowserFixtureError("shell", _status_class_category(link_str))
+                        else:
+                            fonts = state.get("fonts")
+                            if fonts == "ready":
+                                return
+                            if fonts == "failed":
+                                raise BrowserFixtureError("fonts", "fonts-rejected")
+                            stage, category = "fonts", "fonts-timeout"
+                    else:
+                        if state.get("fonts") == "ready":
+                            return
+                        stage, category = "fonts", "fonts-timeout"
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BrowserFixtureError(stage, category)
+                time.sleep(min(poll_interval, remaining))
+
+    def open(
+        self,
+        html: str,
+        width: int,
+        height: int = 900,
+        *,
+        timeout: float = FIXTURE_LOAD_TIMEOUT,
+        poll_interval: float = FIXTURE_POLL_INTERVAL,
+    ) -> None:
+        __tracebackhide__ = True
+        self._open_fixture(
+            html, width, height, require_live_link=True, timeout=timeout, poll_interval=poll_interval
+        )
+
+    def open_static(
+        self,
+        html: str,
+        width: int,
+        height: int = 900,
+        *,
+        timeout: float = FIXTURE_LOAD_TIMEOUT,
+        poll_interval: float = FIXTURE_POLL_INTERVAL,
+    ) -> None:
+        __tracebackhide__ = True
+        self._open_fixture(
+            html, width, height, require_live_link=False, timeout=timeout, poll_interval=poll_interval
+        )
 
     def screenshot(self, path: Path, width: int, full_page: bool = True) -> None:
         if full_page:

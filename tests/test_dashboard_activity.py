@@ -2,9 +2,16 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
+import socket
 import sqlite3
+import subprocess
+import sys
+import threading
 import time
+import urllib.parse
+import urllib.request
 from collections import Counter
 from pathlib import Path
 
@@ -16,7 +23,7 @@ from lib.dashboard_pages.common import duration, ticket_page_href
 from tests import dashboard_test_support as layout
 from tests.dashboard_test_support import POLL_HARNESS as HARNESS, _inner
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db, seeded
-from tests.dashboard_test_support import Browser, _page_with_status_stub, needs_chrome
+from tests.dashboard_test_support import Browser, BrowserFixtureError, _page_with_status_stub, needs_chrome
 from tests.test_dispatcher import retry, seed_state, setup, ticket
 
 
@@ -846,20 +853,12 @@ def _log_load(browser: Browser, snapshot: dict, width: int, script: bool) -> Non
         browser.open(_page_with_status_stub(snapshot, "tickets.html"), width)
         return
     from lib.dashboard_page import app_css
-    bare = Path(browser.tmp.name) / f"bare-{width}.html"
-    bare.write_text(
+    browser.open_static(
         render_pages(snapshot)["tickets.html"].replace(
             '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
         ),
-        encoding="utf-8",
+        width,
     )
-    browser.call("Emulation.setDeviceMetricsOverride", width=width, height=900, deviceScaleFactor=1, mobile=False)
-    browser.call("Page.navigate", url=bare.as_uri())
-    deadline = time.monotonic() + 30
-    while not browser.eval(f"location.href === {json.dumps(bare.as_uri())} && document.readyState === 'complete' "
-                           "&& document.fonts.status === 'loaded'"):
-        assert time.monotonic() < deadline, f"{bare.name} never loaded"
-        time.sleep(0.05)
 
 
 LOG_ROWS = """[].map.call(document.querySelectorAll('#mc-tk-log-body .mc-tk-log-row'), function (row) {
@@ -937,3 +936,409 @@ def test_the_log_filter_is_one_row_of_equal_height_buttons_at_every_width_in_a_b
                 assert browser.eval("document.documentElement.scrollWidth") <= width, (script, width)
     finally:
         browser.close()
+
+
+class _FakeBrowser(Browser):
+    def __init__(
+        self,
+        *,
+        nav_result: dict[str, object] | None = None,
+        states: list[object] | None = None,
+        fetch_on_navigate: bool = False,
+    ) -> None:
+        self.evals: list[str] = []
+        self.navigated_urls: list[str] = []
+        self.fetched_bodies: list[str] = []
+        self._nav_result = {} if nav_result is None else nav_result
+        self._states = list(states or [])
+        self._fetch_on_navigate = fetch_on_navigate
+
+    def call(self, method: str, **params: object) -> dict:
+        if method == "Page.navigate":
+            url = str(params["url"])
+            self.navigated_urls.append(url)
+            if self._fetch_on_navigate:
+                with urllib.request.urlopen(url, timeout=2) as response:
+                    self.fetched_bodies.append(response.read().decode("utf-8"))
+            return dict(self._nav_result)
+        return {}
+
+    def eval(self, expression: str) -> object:
+        self.evals.append(expression)
+        if not self._states:
+            return None
+        if len(self._states) == 1:
+            return self._states[0]
+        return self._states.pop(0)
+
+
+def _assert_fixture_server_closed(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    assert parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port
+    assert not any(t.name.startswith("browser-fixture-") and t.is_alive() for t in threading.enumerate())
+    with pytest.raises(OSError):
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=1):
+            pass
+
+
+def _assert_safe_fixture_error(message: str, *, url: str, forbidden: tuple[str, ...]) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    for token in (url, str(parsed.port), "127.0.0.1", "http://", "file://", "chrome-error://", *forbidden):
+        assert token not in message, (token, message)
+
+
+@pytest.mark.parametrize(
+    ("nav_result", "states", "expected_category"),
+    [
+        (
+            {
+                "frameId": "f1",
+                "errorText": "net::ERR_ACCESS_DENIED /private/local/dir/page.html http://127.0.0.1:9999/secret",
+            },
+            [],
+            "net::ERR_ACCESS_DENIED",
+        ),
+        (
+            {"frameId": "f1", "errorText": "blocked /home/secret/fixture.html SECRET_NAV_TEXT"},
+            [],
+            "navigation-error",
+        ),
+        (
+            {"frameId": "f1"},
+            [{"matched": False, "errorPage": True, "readyState": "complete", "hasLink": False, "linkClass": None, "fonts": "idle"}],
+            "browser-error-document",
+        ),
+        (
+            {"frameId": "f1"},
+            [{"matched": False, "errorPage": False, "readyState": "complete", "hasLink": False, "linkClass": None, "fonts": "idle"}],
+            "navigation-timeout",
+        ),
+    ],
+)
+def test_browser_open_fails_promptly_on_navigation_error_without_leaking_details(
+    nav_result: dict[str, object],
+    states: list[object],
+    expected_category: str,
+) -> None:
+    secret_html = "<!doctype html><html><body>SECRET_PAGE_MARKER_99123</body></html>"
+    fake = _FakeBrowser(nav_result=nav_result, states=states)
+    started = time.monotonic()
+    with pytest.raises(BrowserFixtureError) as exc_info:
+        fake.open(secret_html, 1440, timeout=0.08, poll_interval=0.01)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert exc_info.value.stage == "navigation"
+    assert exc_info.value.category == expected_category
+    message = str(exc_info.value)
+    assert "navigation" in message and expected_category in message
+    assert len(fake.navigated_urls) == 1
+    _assert_safe_fixture_error(
+        message,
+        url=fake.navigated_urls[0],
+        forbidden=("/private/local/dir", "/home/secret", "page.html", "fixture.html", "SECRET_NAV_TEXT", "SECRET_PAGE_MARKER_99123"),
+    )
+    _assert_fixture_server_closed(fake.navigated_urls[0])
+
+
+def test_browser_open_fails_promptly_when_completed_document_misses_status_element() -> None:
+    secret_html = "<!doctype html><html><body>SECRET_BODY_CONTENT_441</body></html>"
+    fake = _FakeBrowser(
+        nav_result={"frameId": "f1"},
+        states=[
+            {"matched": True, "errorPage": False, "readyState": "loading", "hasLink": False, "linkClass": None, "fonts": "idle"},
+            {"matched": True, "errorPage": False, "readyState": "complete", "hasLink": False, "linkClass": None, "fonts": "idle"},
+        ],
+    )
+    started = time.monotonic()
+    with pytest.raises(BrowserFixtureError) as exc_info:
+        fake.open(secret_html, 1440, timeout=5.0, poll_interval=0.01)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert len(fake.evals) == 2
+    assert exc_info.value.stage == "shell"
+    assert exc_info.value.category == "missing-status-element"
+    message = str(exc_info.value)
+    assert "shell" in message and "missing-status-element" in message
+    _assert_safe_fixture_error(message, url=fake.navigated_urls[0], forbidden=("SECRET_BODY_CONTENT_441",))
+    _assert_fixture_server_closed(fake.navigated_urls[0])
+
+
+def test_browser_open_bounds_boot_wait_and_redacts_unexpected_status_classes() -> None:
+    boot_fake = _FakeBrowser(
+        nav_result={"frameId": "f1"},
+        states=[
+            {"matched": True, "errorPage": False, "readyState": "complete", "hasLink": True, "linkClass": "link boot", "fonts": "idle"},
+        ],
+    )
+    started = time.monotonic()
+    with pytest.raises(BrowserFixtureError) as boot_exc:
+        boot_fake.open("<html><body>SECRET_BOOT_77</body></html>", 1440, timeout=0.06, poll_interval=0.01)
+    assert time.monotonic() - started < 1.0
+    assert (boot_exc.value.stage, boot_exc.value.category) == ("shell", "status-boot-timeout")
+    _assert_safe_fixture_error(str(boot_exc.value), url=boot_fake.navigated_urls[0], forbidden=("SECRET_BOOT_77",))
+    _assert_fixture_server_closed(boot_fake.navigated_urls[0])
+
+    bad_fake = _FakeBrowser(
+        nav_result={"frameId": "f1"},
+        states=[
+            {
+                "matched": True,
+                "errorPage": False,
+                "readyState": "complete",
+                "hasLink": True,
+                "linkClass": "link SECRET_CLASS_LEAK",
+                "fonts": "ready",
+            },
+        ],
+    )
+    with pytest.raises(BrowserFixtureError) as bad_exc:
+        bad_fake.open("<html><body>SECRET_BAD_88</body></html>", 1440, timeout=5.0, poll_interval=0.01)
+    assert (bad_exc.value.stage, bad_exc.value.category) == ("shell", "unexpected-status-state")
+    _assert_safe_fixture_error(
+        str(bad_exc.value),
+        url=bad_fake.navigated_urls[0],
+        forbidden=("SECRET_CLASS_LEAK", "SECRET_BAD_88"),
+    )
+    _assert_fixture_server_closed(bad_fake.navigated_urls[0])
+
+
+def test_browser_open_waits_for_link_live_and_fonts_ready_and_cleans_up_fixture() -> None:
+    html = '<!doctype html><html><body><div id="link" class="link boot"></div></body></html>'
+    fake = _FakeBrowser(
+        nav_result={"frameId": "f1"},
+        states=[
+            {"matched": False, "errorPage": False, "readyState": "complete", "hasLink": False, "linkClass": None, "fonts": "idle"},
+            {"matched": True, "errorPage": False, "readyState": "interactive", "hasLink": True, "linkClass": "link boot", "fonts": "idle"},
+            {"matched": True, "errorPage": False, "readyState": "complete", "hasLink": True, "linkClass": "link boot", "fonts": "idle"},
+            {"matched": True, "errorPage": False, "readyState": "complete", "hasLink": True, "linkClass": "link live", "fonts": "pending"},
+            {"matched": True, "errorPage": False, "readyState": "complete", "hasLink": True, "linkClass": "link live", "fonts": "ready"},
+        ],
+        fetch_on_navigate=True,
+    )
+    fake.open(html, 1280, timeout=2.0, poll_interval=0.01)
+    assert len(fake.evals) == 5
+    assert fake.fetched_bodies == [html]
+    _assert_fixture_server_closed(fake.navigated_urls[0])
+
+    pending_fonts = _FakeBrowser(
+        nav_result={"frameId": "f1"},
+        states=[
+            {"matched": True, "errorPage": False, "readyState": "complete", "hasLink": True, "linkClass": "link live", "fonts": "pending"},
+        ],
+    )
+    started = time.monotonic()
+    with pytest.raises(BrowserFixtureError) as fonts_exc:
+        pending_fonts.open(html, 1280, timeout=0.06, poll_interval=0.01)
+    assert time.monotonic() - started < 1.0
+    assert (fonts_exc.value.stage, fonts_exc.value.category) == ("fonts", "fonts-timeout")
+    _assert_safe_fixture_error(str(fonts_exc.value), url=pending_fonts.navigated_urls[0], forbidden=())
+    _assert_fixture_server_closed(pending_fonts.navigated_urls[0])
+
+
+@needs_chrome
+def test_browser_open_waits_for_delayed_status_and_fonts_stub_in_chromium(monkeypatch: pytest.MonkeyPatch) -> None:
+    delayed_html = """<!doctype html>
+<html><head><meta charset="utf-8"></head>
+<body>
+  <div id="link" class="link boot"></div>
+  <script>
+    window.__statusReady = false;
+    window.__fontsReady = false;
+    window.__order = [];
+    var releaseFonts;
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: {
+        ready: new Promise(function (resolve) { releaseFonts = resolve; })
+      }
+    });
+    setTimeout(function () {
+      window.__statusReady = true;
+      window.__order.push('status');
+      document.getElementById('link').className = 'link live';
+      setTimeout(function () {
+        window.__fontsReady = true;
+        window.__order.push('fonts');
+        releaseFonts();
+      }, 120);
+    }, 120);
+  </script>
+</body></html>"""
+    seen_urls: list[str] = []
+    browser = Browser()
+    original_call = browser.call
+
+    def tracked_call(method: str, **params: object) -> dict:
+        if method == "Page.navigate":
+            seen_urls.append(str(params["url"]))
+        return original_call(method, **params)
+
+    monkeypatch.setattr(browser, "call", tracked_call)
+    try:
+        started = time.monotonic()
+        browser.open(delayed_html, 800, timeout=5.0, poll_interval=0.02)
+        elapsed = time.monotonic() - started
+        assert elapsed >= 0.15
+        assert browser.eval(
+            "({status: window.__statusReady, fonts: window.__fontsReady, order: window.__order,"
+            " cls: document.getElementById('link').className})"
+        ) == {
+            "status": True,
+            "fonts": True,
+            "order": ["status", "fonts"],
+            "cls": "link live",
+        }
+        _assert_fixture_server_closed(seen_urls[-1])
+
+        fail_started = time.monotonic()
+        with pytest.raises(BrowserFixtureError) as exc_info:
+            browser.open("<!doctype html><html><body>SECRET_MISSING_SHELL</body></html>", 800, timeout=5.0, poll_interval=0.02)
+        assert time.monotonic() - fail_started < 2.0
+        assert (exc_info.value.stage, exc_info.value.category) == ("shell", "missing-status-element")
+        _assert_safe_fixture_error(str(exc_info.value), url=seen_urls[-1], forbidden=("SECRET_MISSING_SHELL",))
+        _assert_fixture_server_closed(seen_urls[-1])
+    finally:
+        browser.close()
+
+
+@pytest.mark.parametrize(
+    ("link_class", "expected_category", "secret"),
+    [
+        ("link stale SECRET_STALE_TOKEN", "link stale", "SECRET_STALE_TOKEN"),
+        ("link lost SECRET_LOST_TOKEN", "link lost", "SECRET_LOST_TOKEN"),
+    ],
+)
+def test_browser_open_stale_and_lost_status_preserve_assertion_error_contract(
+    link_class: str,
+    expected_category: str,
+    secret: str,
+) -> None:
+    fake = _FakeBrowser(
+        nav_result={"frameId": "f1"},
+        states=[
+            {
+                "matched": True,
+                "errorPage": False,
+                "readyState": "complete",
+                "hasLink": True,
+                "linkClass": link_class,
+                "fonts": "ready",
+            },
+        ],
+    )
+    started = time.monotonic()
+    with pytest.raises(AssertionError, match=expected_category) as exc_info:
+        fake.open("<!doctype html><html><body>SECRET_STATUS_BODY</body></html>", 1440, timeout=5.0, poll_interval=0.01)
+    assert time.monotonic() - started < 1.0
+    assert len(fake.evals) == 1
+    assert isinstance(exc_info.value, BrowserFixtureError)
+    assert (exc_info.value.stage, exc_info.value.category) == ("shell", expected_category)
+    _assert_safe_fixture_error(
+        str(exc_info.value),
+        url=fake.navigated_urls[0],
+        forbidden=(secret, "SECRET_STATUS_BODY"),
+    )
+    _assert_fixture_server_closed(fake.navigated_urls[0])
+
+
+def _run_pytest_failure_report(tmp_path: Path, body: str) -> str:
+    test_file = tmp_path / "test_fixture_failure_report.py"
+    test_file.write_text(body, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "ORCH_DB"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-c", "pytest.ini", "-p", "no:cacheprovider", "-l", str(test_file)],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+    return proc.stdout + proc.stderr
+
+
+def test_browser_open_pytest_failure_report_hides_page_content_paths_and_address(tmp_path: Path) -> None:
+    report = _run_pytest_failure_report(
+        tmp_path,
+        """
+from tests.test_dashboard_activity import _FakeBrowser
+
+
+def _markup():
+    return "<body>" + "REVIEW_" + "CANARY</body>"
+
+
+def _nav_error():
+    return {"errorText": "net::ERR_FAILED " + "/private/" + "secret/page.html " + "http://127.0.0.1" + ":9999/tok"}
+
+
+def _unexpected_state():
+    return [{"matched": True, "errorPage": False, "readyState": "complete", "hasLink": True, "linkClass": "link " + "SECRET_" + "CLASS", "fonts": "idle"}]
+
+
+def _stale_state():
+    return [{"matched": True, "errorPage": False, "readyState": "complete", "hasLink": True, "linkClass": "link stale " + "SECRET_" + "STALE", "fonts": "idle"}]
+
+
+def test_nav_failure():
+    _FakeBrowser(nav_result=_nav_error()).open(_markup(), 800)
+
+
+def test_missing_link_open():
+    _FakeBrowser(states=[{"matched": True, "errorPage": False, "readyState": "complete", "hasLink": False, "linkClass": None, "fonts": "idle"}]).open(_markup(), 800)
+
+
+def test_missing_link_open_static():
+    _FakeBrowser(states=[{"matched": True, "errorPage": False, "readyState": "complete", "hasLink": False, "linkClass": None, "fonts": "idle"}]).open_static(_markup(), 800)
+
+
+def test_unexpected_status():
+    _FakeBrowser(states=_unexpected_state()).open(_markup(), 800)
+
+
+def test_stale_status():
+    _FakeBrowser(states=_stale_state()).open(_markup(), 800)
+""",
+    )
+    assert "browser fixture setup failed at navigation: net::ERR_FAILED" in report
+    assert "browser fixture setup failed at shell: missing-status-element" in report
+    assert "browser fixture setup failed at shell: unexpected-status-state" in report
+    assert "browser fixture setup failed at shell: link stale" in report
+    for forbidden in (
+        "REVIEW_CANARY",
+        "SECRET_CLASS",
+        "SECRET_STALE",
+        "/private/secret/page.html",
+        "http://127.0.0.1:",
+        "/fixture-",
+        "file://",
+        "chrome-error://",
+    ):
+        assert forbidden not in report, (forbidden, report)
+
+
+@needs_chrome
+def test_browser_open_chromium_pytest_failure_report_hides_page_content(tmp_path: Path) -> None:
+    report = _run_pytest_failure_report(
+        tmp_path,
+        """
+from tests.dashboard_test_support import Browser
+
+
+def _markup():
+    return "<!doctype html><html><body>" + "CHROME_" + "CANARY</body></html>"
+
+
+def test_missing_link_chromium():
+    browser = Browser()
+    try:
+        browser.open(_markup(), 800, timeout=5.0, poll_interval=0.02)
+    finally:
+        browser.close()
+""",
+    )
+    assert "browser fixture setup failed at shell: missing-status-element" in report
+    for forbidden in ("CHROME_CANARY", "http://127.0.0.1:", "/fixture-", "file://", "chrome-error://"):
+        assert forbidden not in report, (forbidden, report)
