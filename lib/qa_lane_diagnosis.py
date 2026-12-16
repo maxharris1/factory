@@ -29,16 +29,20 @@ from lib.eval_lane_health import (
 from lib.qa_attribution import Check, LaneChecks, Role, ScenarioResult, attribute_failure
 from lib.qa_lane_progress import (
     POOL_MEMBER,
+    STOP_REPLY_CLASSES,
     Attempt,
     LaneProgress,
     Milestone,
     ObserverState,
+    StopReply,
+    StopReplyClass,
     diagnose,
     parse_observer_field,
+    parse_stop_reply_fields,
 )
 from lib.qa_recovery import Action, QaFailure, recommend
 
-_ProgressEntry = tuple[Attempt, dict[Milestone, float], bool | None, ObserverState | None]
+_ProgressEntry = tuple[Attempt, dict[Milestone, float], bool | None, ObserverState | None, StopReply | None]
 _PoolOutcome = tuple[str, str | None, bool]
 
 STAGES: tuple[str, ...] = (
@@ -186,6 +190,15 @@ class DelayFinding:
 
 
 @dataclass(frozen=True)
+class AttemptStopReply:
+    attempt: int | None
+    outcome: str
+    stage: str
+    reply_class: StopReplyClass
+    observed_at: str | None
+
+
+@dataclass(frozen=True)
 class RunnerDiagnosis:
     runner: str
     lanes: int
@@ -205,6 +218,8 @@ class RunnerDiagnosis:
     within_attempt_measured_seconds: dict[str, float]
     unknown_attempt_seconds: float
     delay_finding: DelayFinding
+    stop_reply_counts: dict[str, int]
+    attempt_stop_replies: tuple[AttemptStopReply, ...]
 
 
 @dataclass(frozen=True)
@@ -360,6 +375,10 @@ def _iso_utc(bound: datetime) -> str:
     return bound.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _iso_utc_epoch(epoch: float) -> str:
+    return _iso_utc(datetime.fromtimestamp(epoch, timezone.utc))
+
+
 def _outcome(state: str, reason: str | None) -> str:
     if state == "timed-out":
         return _REASONS.get(reason or "", "unknown")
@@ -450,11 +469,14 @@ def _parse_progress_record(
     raw: LaneProgress | Mapping[str, object],
 ) -> _ProgressEntry | None:
     if isinstance(raw, LaneProgress):
-        return raw.attempt, dict(raw.observed), raw.activity_observable, raw.observer
+        return raw.attempt, dict(raw.observed), raw.activity_observable, raw.observer, raw.stop
     if not isinstance(raw, Mapping):
         return None
     observer, observer_error = parse_observer_field(raw)
     if observer_error is not None:
+        return None
+    stop, stop_error = parse_stop_reply_fields(raw)
+    if stop_error is not None:
         return None
     lane_id, run_id, attempt_no, runner = raw["lane_id"], raw["run_id"], raw["attempt"], raw["runner"]
     if (
@@ -491,7 +513,7 @@ def _parse_progress_record(
         return None
     attempt = Attempt(lane_id=lane_id, run_id=run_id, attempt=attempt_no, runner=runner)
     observable = raw.get("activity_observable")
-    return attempt, observed, observable if isinstance(observable, bool) else None, observer
+    return attempt, observed, observable if isinstance(observable, bool) else None, observer, stop
 
 
 def _progress_variants(
@@ -528,9 +550,18 @@ def _agreed_progress(
     for key, entries in variants.items():
         visible = [
             (attempt, {m: ts for m, ts in observed.items() if at is None or ts <= at}, explicit, observer)
-            for attempt, observed, explicit, observer in entries
+            for attempt, observed, explicit, observer, _ in entries
         ]
-        indexed[key] = visible[0] if all(entry == visible[0] for entry in visible) else None
+        if not all(entry == visible[0] for entry in visible):
+            indexed[key] = None
+            continue
+        stops = {
+            stop
+            for _, _, _, _, stop in entries
+            if stop is not None and (at is None or stop.observed_at <= at)
+        }
+        agreed_stop = stops.pop() if len(stops) == 1 else None
+        indexed[key] = (*visible[0], agreed_stop)
     return indexed
 
 
@@ -544,12 +575,17 @@ def _progress_before_cutoff(
 ) -> LaneProgress | None:
     if entry is None:
         return None
-    prog_attempt, observed, explicit_observable, observer = entry
+    prog_attempt, observed, explicit_observable, observer, stop = entry
     if prog_attempt.runner != attempt.runner:
         return None
     before = {m: ts for m, ts in observed.items() if ts < until or (inclusive and ts == until)}
     if not before:
         return None
+    visible_stop = (
+        stop
+        if stop is not None and (stop.observed_at < until or (inclusive and stop.observed_at == until))
+        else None
+    )
     if explicit_observable is not None:
         observable = explicit_observable
     elif Milestone.FIRST_ACTIVITY in before:
@@ -566,6 +602,7 @@ def _progress_before_cutoff(
         observed=before,
         activity_observable=observable,
         observer=observer,
+        stop=visible_stop,
     )
 
 
@@ -883,7 +920,7 @@ def _launch_evidence(
 ) -> tuple[float | None, bool]:
     launches: set[float] = set()
     acceptances: set[float] = set()
-    for _, observed, _, _ in progress:
+    for _, observed, _, _, _ in progress:
         called = _finite_float(observed.get(Milestone.LAUNCH_CALLED))
         if called is not None and called < until:
             launches.add(called)
@@ -1032,7 +1069,7 @@ def _accepting_member(
 ) -> str | None:
     if label is None or entry is None:
         return None
-    attempt, observed, _, observer = entry
+    attempt, observed, _, observer, _ = entry
     if observer != "available" or Milestone.RUNNER_ACCEPTED not in observed:
         return None
     for row in observations:
@@ -1471,7 +1508,7 @@ def build_diagnosis(
 
     reconciliation = _reconcile(census, lanes)
     progress_variants, members = _progress_variants(progress_records, pool_breakdown=pool_breakdown)
-    progress_index = _agreed_progress(progress_variants)
+    progress_index = _agreed_progress(progress_variants, at=math.nextafter(stop_epoch, -math.inf))
     observable_runners = frozenset(activity_observable_runners)
 
     runner_lanes: dict[str, list[list[_ResolvedAttempt]]] = defaultdict(list)
@@ -1508,6 +1545,8 @@ def build_diagnosis(
         within_measured: Counter[str] = Counter()
         unknown_attempt_secs = 0.0
         observed_count = 0
+        stop_reply_counts: Counter[str] = Counter()
+        attempt_stop_replies: list[AttemptStopReply] = []
 
         for attempt in attempts:
             outcomes[attempt.outcome] += 1
@@ -1531,6 +1570,9 @@ def build_diagnosis(
             if progress is None:
                 stage = "unobserved"
                 diagnosed_intervals = None
+                stop_reply_class: StopReplyClass = "unknown"
+                stop_observed_at: str | None = None
+                attempt_no: int | None = None
                 for name in ALL_INTERVALS:
                     interval_unknowns[name]["unknown:no-progress"] += 1
                     overall_interval_unknowns[name]["unknown:no-progress"] += 1
@@ -1539,6 +1581,11 @@ def build_diagnosis(
                 diag = diagnose(progress)
                 stage = diag.stage
                 diagnosed_intervals = diag.intervals
+                stop_reply_class = diag.stop_reply
+                stop_observed_at = (
+                    None if diag.stop_observed_at is None else _iso_utc_epoch(diag.stop_observed_at)
+                )
+                attempt_no = progress.attempt.attempt
                 for milestone in progress.observed:
                     milestone_cov[milestone.name] += 1
                 for name in ALL_INTERVALS:
@@ -1552,6 +1599,17 @@ def build_diagnosis(
                     else:
                         interval_unknowns[name][value] += 1
                         overall_interval_unknowns[name][value] += 1
+
+            stop_reply_counts[stop_reply_class] += 1
+            attempt_stop_replies.append(
+                AttemptStopReply(
+                    attempt=attempt_no,
+                    outcome=attempt.outcome,
+                    stage=stage,
+                    reply_class=stop_reply_class,
+                    observed_at=stop_observed_at,
+                )
+            )
 
             stage_counts[stage] += 1
             if duration is not None and attempt.outcome in _LOST_OUTCOMES:
@@ -1614,6 +1672,21 @@ def build_diagnosis(
             },
             unknown_attempt_seconds=unknown_attempt_secs,
             delay_finding=runner_finding,
+            stop_reply_counts={cls: stop_reply_counts[cls] for cls in STOP_REPLY_CLASSES},
+            attempt_stop_replies=tuple(
+                sorted(
+                    attempt_stop_replies,
+                    key=lambda r: (
+                        r.observed_at is None,
+                        r.observed_at or "",
+                        r.reply_class,
+                        r.attempt is None,
+                        r.attempt or 0,
+                        r.outcome,
+                        r.stage,
+                    ),
+                )
+            ),
         )
 
     overall_intervals = {
@@ -1960,6 +2033,17 @@ def render_text(report: LaneDiagnosisReport) -> str:
         lines.append(f"    stages: {stages or 'none'}")
         milestones = ", ".join(f"{m}={c}/{runner.attempts}" for m, c in runner.milestone_coverage.items())
         lines.append(f"    milestones: {milestones}")
+        stop_replies = ", ".join(
+            f"{cls}={count}/{runner.attempts}" for cls, count in runner.stop_reply_counts.items() if count
+        )
+        lines.append(f"    stop replies: {stop_replies or 'none'}")
+        for entry in runner.attempt_stop_replies:
+            attempt_label = "?" if entry.attempt is None else str(entry.attempt)
+            observed_label = "unknown" if entry.observed_at is None else entry.observed_at
+            lines.append(
+                f"    stop reply: attempt={attempt_label} class={entry.reply_class} "
+                f"observed_at={observed_label} stage={entry.stage} outcome={entry.outcome}"
+            )
         lines.append(f"    attempt duration: {_fmt_dist(runner.attempt_duration)}")
         lines.append(f"    time to first evidence: {_fmt_dist(runner.time_to_first_evidence)}")
         lines.append(
@@ -2133,6 +2217,8 @@ def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
                 "within_attempt_measured_seconds": dict(r.within_attempt_measured_seconds),
                 "unknown_attempt_seconds": r.unknown_attempt_seconds,
                 "delay_finding": _finding_to_dict(r.delay_finding),
+                "stop_reply_counts": dict(r.stop_reply_counts),
+                "attempt_stop_replies": [asdict(entry) for entry in r.attempt_stop_replies],
             }
             for name, r in report.runners.items()
         },
