@@ -449,6 +449,21 @@ def test_ac2_report_requires_frozen_protocol_and_bound_proof(capsys, tmp_path):
     assert row["delivery"] == "pending" and row["escaped"] is None
 
 
+@pytest.mark.parametrize("window, delivery, pending, missing", [
+    (86401, "pending", 1, 1),
+    (86400, "missing_proof", 0, 2),
+])
+def test_ac2_observing_release_at_maturity_boundary(capsys, tmp_path, window, delivery, pending, missing):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    bundle["maturity_window_seconds"] = window
+    bundle["observations"]["p-01"]["release"] = {"status": "observing", "observed_at": "2026-11-05T10:00:00Z"}
+    result = _report(capsys, tmp_path, bundle)
+    row = _units(result)["p-01"]
+    assert row["delivery"] == delivery and row["escaped"] is None
+    counts = result["matched"]["pilot"]["verified_delivery"]
+    assert (counts["pending"], counts["missing_proof"]) == (pending, missing)
+
+
 def test_ac2_output_exports_no_raw_tickets_or_recordings(capsys, tmp_path):
     bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
     private = "private-ticket-123"

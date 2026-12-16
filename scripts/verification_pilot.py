@@ -416,6 +416,8 @@ def _release(raw, attempt: dict, cutoff: datetime, window: int) -> verified_deli
         attempt.update(post_ship_source="clean-shipped", observed_seconds=elapsed)
         if elapsed < window:
             state = "observing"
+    elif state == "observing" and elapsed < window:
+        attempt.update(post_ship_source="immature", observed_seconds=elapsed)
     return verified_delivery.ReleaseObservation(attempt["project"], attempt["work_key"], state, _iso(observed))
 
 
