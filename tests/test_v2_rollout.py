@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from itertools import product
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -703,6 +705,36 @@ SKIPPED_STEPS = [
 ]
 
 
+def _time(stamp: str) -> datetime:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
+@cache
+def _workflow_receipt_template() -> str:
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / v2_rollout.WORKFLOW_PATH).read_text())
+    steps = workflow["jobs"]["inspect"]["steps"]
+    return next(step for step in steps if step.get("name") == "Record fallback report receipt")["with"]["key"]
+
+
+def workflow_receipt_key(run_id: int, attempt: int) -> str:
+    key = _workflow_receipt_template()
+    return key.replace("${{ github.run_id }}", str(run_id)).replace("${{ github.run_attempt }}", str(attempt))
+
+
+def cache_entry(run_id: int, attempt: int, saved: datetime, *, ref: str = "refs/heads/main") -> dict:
+    return {
+        "id": run_id % 100000,
+        "ref": ref,
+        "key": workflow_receipt_key(run_id, attempt),
+        "created_at": saved.isoformat().replace("+00:00", "Z"),
+        "size_in_bytes": 160,
+    }
+
+
+def cache_listing(entries: list[dict]) -> dict:
+    return {"total_count": len(entries), "actions_caches": entries}
+
+
 def test_outcome_classifies_recorded_runs():
     push_completed = recorded_run(49590489326, event="push", created_at="2026-12-15T16:32:15Z", conclusion="failure")
     push_jobs = recorded_jobs(49590489326, COMPLETED_WITH_EXCEPTIONS_STEPS, conclusion="failure")
@@ -1005,6 +1037,9 @@ def test_decide_exposes_receipt_uncertainty_on_stderr_only(monkeypatch, capsys, 
     def read_with_receipt(path: str):
         if path == v2_rollout.AUDIT_RUNS_PATH:
             return {"workflow_runs": gap_history}
+        if path == v2_rollout.RECEIPT_CACHES_PATH:
+            saved = datetime(2026, 12, 15, 16, 34, 0, tzinfo=timezone.utc)
+            return cache_listing([cache_entry(49590489326, 1, saved)])
         if path == "actions/runs/49590489326/attempts/1/jobs":
             return recorded_jobs(49590489326, COMPLETED_WITH_EXCEPTIONS_STEPS)
         raise AssertionError(f"unexpected path: {path}")
@@ -1092,6 +1127,7 @@ def _replay_decide(
     monkeypatch, capsys, history, stamps, *, unreadable=False, completed=None, exceptions=True, reads=None
 ):
     completed = set() if completed is None else completed
+    by_id = {row["id"]: row for row in history}
     scans = []
 
     def read(path):
@@ -1100,13 +1136,19 @@ def _replay_decide(
             assert page == len(pages) + 1 and page <= 5
             pages.append(page)
             return {"workflow_runs": history[(page - 1) * 100 : page * 100]}
-        prior = int(path.split("/")[2])
-        assert path == f"actions/runs/{prior}/attempts/1/jobs"
-        assert 1000 <= prior < run_id and prior not in probes
-        probes.add(prior)
-        assert len(probes) <= 3
+        lookups.append(path)
+        assert len(lookups) <= v2_rollout.MAX_RECEIPT_READS
         if unreadable:
             raise subprocess.CalledProcessError(1, ["gh", "api"])
+        if path == v2_rollout.RECEIPT_CACHES_PATH:
+            saved = [(_time(by_id[prior]["created_at"]) + timedelta(seconds=40), prior) for prior in completed]
+            return cache_listing([cache_entry(prior, 1, at) for at, prior in sorted(saved, reverse=True)[:10]])
+        prior = int(path.split("/")[2])
+        assert 1000 <= prior < run_id
+        if path == f"actions/runs/{prior}/attempts/1":
+            return by_id[prior]
+        assert path == f"actions/runs/{prior}/attempts/1/jobs" and prior not in probes
+        probes.add(prior)
         if prior in completed:
             if not exceptions:
                 return recorded_jobs(prior, [(v2_rollout.REPORT_STEP, "completed", "success")], conclusion="success")
@@ -1118,15 +1160,17 @@ def _replay_decide(
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     for run_id, at in enumerate(stamps, start=1000 + len(history)):
         pages = []
+        lookups = []
         probes = set()
         row = recorded_run(run_id, created_at=at.isoformat(), conclusion=None, status="in_progress")
         history.insert(0, row)
+        by_id[run_id] = row
         monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
         assert v2_rollout.decide(at) == 0
         if reads is not None:
-            reads.append((len(pages), len(probes)))
+            reads.append((len(pages), len(lookups)))
         captured = capsys.readouterr()
-        if unreadable and probes:
+        if unreadable and lookups:
             assert "uncertainty=" in captured.err
         output = captured.out
         assert output in ("scan=true\n", "scan=false\n")
@@ -1150,6 +1194,7 @@ def test_failed_report_leaves_slot_open(monkeypatch, capsys, setup, report):
     steps = [("Set up job", "completed", setup), (v2_rollout.REPORT_STEP, "completed", report)]
     payloads = {
         v2_rollout.AUDIT_RUNS_PATH: {"workflow_runs": history},
+        v2_rollout.RECEIPT_CACHES_PATH: cache_listing([]),
         "actions/runs/100/attempts/1/jobs": recorded_jobs(100, steps),
     }
     monkeypatch.setattr(v2_rollout, "_read", payloads.__getitem__)
@@ -1208,10 +1253,10 @@ def _read_cap_histories(monkeypatch, capsys, unreadable, reads):
 
 
 def _assert_read_budget(reads):
-    pages, probes = zip(*reads)
-    print(f"max_pages={max(pages)} max_probes={max(probes)} max_reads={max(map(sum, reads))}")
-    assert 0 < max(pages) <= 5
-    assert 0 < max(probes) <= 3
+    pages, lookups = zip(*reads)
+    print(f"max_pages={max(pages)} max_receipt_reads={max(lookups)} max_reads={max(map(sum, reads))}")
+    assert 0 < max(pages) <= v2_rollout.MAX_HISTORY_PAGES
+    assert 0 < max(lookups) <= v2_rollout.MAX_RECEIPT_READS == 12
 
 
 @pytest.mark.parametrize("unreadable", [False, True], ids=["delivered", "missing"])
@@ -1299,6 +1344,8 @@ def test_identical_reads_decide_from_independent_completion_evidence(monkeypatch
         monkeypatch.setattr(v2_rollout, "_audit_history", lambda: (pages[-1], False))
 
         def read(path):
+            if path == v2_rollout.RECEIPT_CACHES_PATH:
+                return cache_listing([])
             prior = int(path.split("/")[2])
             assert path == f"actions/runs/{prior}/attempts/1/jobs"
             trigger = datetime.fromisoformat(history[2000 - prior]["created_at"])
@@ -1384,6 +1431,8 @@ def test_fallback_cooldown_uses_trigger_even_if_job_started_late(monkeypatch, ca
         paths.append(path)
         if path == v2_rollout.AUDIT_RUNS_PATH:
             return {"workflow_runs": [current, previous, dict(previous, run_attempt=1)]}
+        if path == v2_rollout.RECEIPT_CACHES_PATH:
+            return cache_listing([cache_entry(20, 2, _at(8, 14))])
         assert path == "actions/runs/20/attempts/2/jobs"
         return recorded_jobs(20, COMPLETED_WITH_EXCEPTIONS_STEPS, attempt=2)
 
@@ -1394,7 +1443,327 @@ def test_fallback_cooldown_uses_trigger_even_if_job_started_late(monkeypatch, ca
     assert v2_rollout.decide(_at(9, 0)) == 0
     if seconds == 2699:
         assert capsys.readouterr().out == "scan=false\n"
-        assert len(paths) == 2
+        assert paths == [v2_rollout.AUDIT_RUNS_PATH, v2_rollout.RECEIPT_CACHES_PATH, "actions/runs/20/attempts/2/jobs"]
     else:
         assert capsys.readouterr().out == "scan=true\n"
         assert paths == [v2_rollout.AUDIT_RUNS_PATH]
+
+
+def github_reads(history, caches, *, runs=(), jobs=None, complete_pages=None):
+    """Serve recorded metadata; `caches=None` makes the cache listing fail."""
+    by_attempt = {(r["id"], r["run_attempt"]): r for r in runs}
+    jobs = jobs or {}
+    paths = []
+
+    def read(path):
+        paths.append(path)
+        if path.startswith(v2_rollout.AUDIT_RUNS_PATH):
+            page = int(path.partition("&page=")[2] or "1")
+            return {"workflow_runs": history[(page - 1) * 100 : page * 100]}
+        if path == v2_rollout.RECEIPT_CACHES_PATH:
+            if caches is None:
+                raise subprocess.CalledProcessError(1, ["gh", "api"])
+            return cache_listing(caches)
+        parts = path.split("/")
+        run_id, attempt = int(parts[2]), int(parts[4])
+        if path.endswith("/jobs"):
+            if run_id not in jobs:
+                raise subprocess.CalledProcessError(1, ["gh", "api"])
+            return recorded_jobs(run_id, jobs[run_id], attempt=attempt)
+        if (run_id, attempt) not in by_attempt:
+            raise subprocess.CalledProcessError(1, ["gh", "api"])
+        return by_attempt[run_id, attempt]
+
+    return read, paths
+
+
+def decide_push(monkeypatch, capsys, read, run_id, now):
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    assert v2_rollout.decide(now) == 0
+    return capsys.readouterr()
+
+
+REPORTED = [(v2_rollout.DECIDE_STEP, "completed", "success"), *COMPLETED_WITH_EXCEPTIONS_STEPS[5:]]
+
+
+def _receipt_paths(paths):
+    return [p for p in paths if not p.startswith(v2_rollout.AUDIT_RUNS_PATH)]
+
+
+def test_workflow_emits_verified_push_receipt_without_new_permissions():
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / v2_rollout.WORKFLOW_PATH).read_text())
+    assert workflow["permissions"] == {"actions": "read", "contents": "read", "issues": "read", "pull-requests": "read"}
+    steps = workflow["jobs"]["inspect"]["steps"]
+    names = [step.get("name") for step in steps]
+    report_idx = names.index(v2_rollout.REPORT_STEP)
+    prepare_idx = names.index("Prepare fallback report receipt")
+    record_idx = names.index("Record fallback report receipt")
+    assert report_idx < prepare_idx < record_idx < names.index(v2_rollout.FLAG_STEP)
+    guard = "github.event_name == 'push' && steps.decide.outputs.scan == 'true' && steps.report.outcome == 'success'"
+    for idx in (prepare_idx, record_idx):
+        assert steps[idx]["if"] == guard
+        assert steps[idx]["continue-on-error"] is True
+        assert "GH_TOKEN" not in str(steps[idx])
+    assert "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" in steps[prepare_idx]["run"]
+    assert '"$RUNNER_TEMP/v2-rollout-receipt' in steps[prepare_idx]["run"]
+    record = steps[record_idx]
+    assert record["uses"] == "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+    assert record["with"]["path"] == "${{ runner.temp }}/v2-rollout-receipt"
+    key = workflow_receipt_key(49590489326, 2)
+    assert v2_rollout._parse_receipt_key({"ref": "refs/heads/main", "key": key}) == (49590489326, 2)
+    assert key.startswith(v2_rollout.RECEIPT_KEY_PREFIX)
+    assert f"key={v2_rollout.RECEIPT_KEY_PREFIX}&" in v2_rollout.RECEIPT_CACHES_PATH
+    for bad in (
+        {"ref": "refs/heads/feature", "key": key},
+        {"ref": "refs/heads/main", "key": key + "-x"},
+        {"ref": "refs/heads/main", "key": workflow_receipt_key(0, 1)},
+        {"ref": "refs/heads/main", "key": workflow_receipt_key(1, 0)},
+        "not-an-entry",
+    ):
+        assert v2_rollout._parse_receipt_key(bad) is None
+    assert v2_rollout.MAX_RECEIPT_READS == 12
+
+
+def test_completed_push_behind_three_skipped_pushes(monkeypatch):
+    """Recorded order before 49572980479, with only the last three push attempts visible."""
+    completed = recorded_run(49567399318, created_at="2026-12-15T14:47:54Z")
+    skipped = [
+        recorded_run(49572418005, created_at="2026-12-15T15:10:56Z", conclusion="success"),
+        recorded_run(49571855443, created_at="2026-12-15T15:08:23Z", conclusion="success"),
+        recorded_run(49569609138, created_at="2026-12-15T14:58:17Z", conclusion="success"),
+    ]
+    current = recorded_run(49572980479, created_at="2026-12-15T15:13:29Z", status="in_progress", conclusion=None)
+    history = [current, *skipped]
+    now = datetime(2026, 12, 15, 15, 13, 40, tzinfo=timezone.utc)
+    jobs = {r["id"]: SKIPPED_STEPS for r in skipped} | {completed["id"]: COMPLETED_WITH_EXCEPTIONS_STEPS}
+    saved = datetime(2026, 12, 15, 14, 49, 30, tzinfo=timezone.utc)
+    read, paths = github_reads(history, [cache_entry(49567399318, 1, saved)], runs=[completed], jobs=jobs)
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    window = v2_rollout.latest_receipt(history, now, 49572980479, complete=False)
+    lookup, probed = v2_rollout._cached_receipt(history, now, 49572980479)
+    assert window.receipt is None and window.reads == 3
+    assert lookup.receipt == v2_rollout.Receipt(49567399318, 1, "push", _time(completed["created_at"]), True)
+    assert lookup.uncertainty is None and lookup.reads == 3 and probed == {}
+
+    result = v2_rollout.delivery(history, now, 49572980479, complete=False, receipt=lookup.receipt)
+    assert result.scan is False and [r["id"] for r in result.blockers] == [49567399318]
+    blind = v2_rollout.delivery(history, now, 49572980479, complete=False)
+    assert blind.contested
+
+
+@pytest.mark.parametrize("anchor,expected", [((8, 3), "scan=false\n"), ((7, 50), "scan=true\n")])
+def test_receipt_outside_all_five_pages_decides_identical_visible_runs(monkeypatch, capsys, anchor, expected):
+    now = _at(8, 47)
+    visible = [
+        recorded_run(5000 + i, created_at=(_at(8, 4) + timedelta(seconds=5 * i)).isoformat(), conclusion="success")
+        for i in range(499)
+    ]
+    current = recorded_run(5499, created_at=now.isoformat(), status="in_progress", conclusion=None)
+    history = [current, *reversed(visible)]
+    hidden = recorded_run(4000, created_at=_at(*anchor).isoformat())
+    jobs = {r["id"]: SKIPPED_STEPS for r in visible} | {4000: COMPLETED_WITH_EXCEPTIONS_STEPS}
+    entry = cache_entry(4000, 1, _at(*anchor) + timedelta(minutes=2))
+
+    read, paths = github_reads(history, [entry], runs=[hidden], jobs=jobs)
+    captured = decide_push(monkeypatch, capsys, read, 5499, now)
+    pages = [p for p in paths if p.startswith(v2_rollout.AUDIT_RUNS_PATH)]
+    assert captured.out == expected
+    assert f"receipt=4000/1 created={_at(*anchor):%Y-%m-%dT%H:%M:%S}Z" in captured.err
+    assert len(pages) == v2_rollout.MAX_HISTORY_PAGES
+    assert _receipt_paths(paths) == [
+        v2_rollout.RECEIPT_CACHES_PATH,
+        "actions/runs/4000/attempts/1",
+        "actions/runs/4000/attempts/1/jobs",
+    ]
+
+    for caches in ([], None):
+        read, paths = github_reads(history, caches, runs=[hidden], jobs=jobs)
+        missing = decide_push(monkeypatch, capsys, read, 5499, now)
+        assert "receipt=4000" not in missing.err and "uncertainty=" in missing.err
+        assert len(_receipt_paths(paths)) <= v2_rollout.MAX_RECEIPT_READS
+        assert "actions/runs/4000/attempts/1/jobs" not in paths
+
+
+def _stale_world(newer_steps):
+    old_schedule = recorded_run(10, event="schedule", created_at=_at(2, 17).isoformat(), conclusion="success")
+    older = recorded_run(100, created_at=_at(6, 50).isoformat())
+    newer = recorded_run(101, created_at=_at(7, 50).isoformat())
+    skipped = recorded_run(102, created_at=_at(8, 10).isoformat(), conclusion="success")
+    current = recorded_run(103, created_at=_at(8, 40).isoformat(), status="in_progress", conclusion=None)
+    history = [current, skipped, newer, older, old_schedule]
+    jobs = {100: COMPLETED_WITH_EXCEPTIONS_STEPS, 101: newer_steps, 102: SKIPPED_STEPS}
+    return history, jobs
+
+
+@pytest.mark.parametrize(
+    "newer_steps,expected",
+    [(COMPLETED_WITH_EXCEPTIONS_STEPS, "scan=false\n"), ([("Set up job", "completed", "failure"), SKIPPED_STEPS[5]], "scan=true\n")],
+    ids=["newer-uncached-completion", "newer-setup-failed"],
+)
+def test_stale_cache_receipt_still_checks_newer_visible_pushes(monkeypatch, capsys, newer_steps, expected):
+    history, jobs = _stale_world(newer_steps)
+    read, paths = github_reads(history, [cache_entry(100, 1, _at(6, 52))], jobs=jobs)
+    captured = decide_push(monkeypatch, capsys, read, 103, _at(8, 40))
+    assert captured.out == expected
+    assert "receipt=100/1" in captured.err
+    receipt_paths = _receipt_paths(paths)
+    assert receipt_paths[:2] == [v2_rollout.RECEIPT_CACHES_PATH, "actions/runs/100/attempts/1/jobs"]
+    assert "actions/runs/101/attempts/1/jobs" in receipt_paths
+    assert len(receipt_paths) == len(set(receipt_paths)) <= v2_rollout.MAX_RECEIPT_READS
+
+
+def test_present_receipt_skips_job_probes_of_visible_skips(monkeypatch, capsys):
+    history, jobs = _stale_world(COMPLETED_WITH_EXCEPTIONS_STEPS)
+    read, paths = github_reads(history, [cache_entry(101, 1, _at(7, 52)), cache_entry(100, 1, _at(6, 52))], jobs=jobs)
+    captured = decide_push(monkeypatch, capsys, read, 103, _at(8, 40))
+    assert captured.out == "scan=false\n"
+    assert _receipt_paths(paths) == [v2_rollout.RECEIPT_CACHES_PATH, "actions/runs/101/attempts/1/jobs"]
+    assert "uncertainty=" not in captured.err
+
+
+def test_pure_delivery_ignores_receipts_outside_the_fallback_window():
+    history, _ = _stale_world(SKIPPED_STEPS)
+    now = _at(8, 40)
+    plain = v2_rollout.delivery(history, now, 103)
+
+    def receipt(at, *, event="push", run_id=99):
+        return v2_rollout.Receipt(run_id, 1, event, at, False)
+
+    floor = _at(2, 17) + v2_rollout.INTERVAL + v2_rollout.GRACE
+    for ignored in (receipt(floor), receipt(_at(8, 30), event="schedule"), receipt(now, run_id=104), receipt(_at(8, 41))):
+        assert replace(v2_rollout.delivery(history, now, 103, receipt=ignored), contested=True) == replace(
+            plain, contested=True
+        )
+    honoured = v2_rollout.delivery(history, now, 103, receipt=receipt(_at(8, 30), run_id=102))
+    assert honoured.scan is False
+
+
+@pytest.mark.parametrize(
+    "pointer,run_overrides,steps,reason",
+    [
+        ((300, 2), {}, COMPLETED_WITH_EXCEPTIONS_STEPS, "300/2 unreadable"),
+        ((300, 1), {}, SKIPPED_STEPS, "300/1 skipped"),
+        ((300, 1), {"repo": "other/factory"}, COMPLETED_WITH_EXCEPTIONS_STEPS, "300/1 unbound"),
+        ((300, 1), {"event": "schedule"}, COMPLETED_WITH_EXCEPTIONS_STEPS, "300/1 unbound"),
+        ((300, 1), {"created_at": "2026-12-15T16:45:00Z"}, COMPLETED_WITH_EXCEPTIONS_STEPS, "300/1 unbound"),
+        ((300, 1), {}, None, "300/1 unreadable"),
+    ],
+    ids=["wrong-attempt", "skipped", "wrong-repo", "not-push", "after-self", "jobs-unreadable"],
+)
+def test_invalid_newer_pointer_falls_back_and_stays_uncertain(monkeypatch, pointer, run_overrides, steps, reason):
+    self_created = datetime(2026, 12, 15, 16, 40, tzinfo=timezone.utc)
+    bad = recorded_run(300, **{"created_at": "2026-12-15T16:30:00Z", **run_overrides})
+    good = recorded_run(200, created_at="2026-12-15T15:30:00Z")
+    jobs = {200: COMPLETED_WITH_EXCEPTIONS_STEPS} | ({300: steps} if steps else {})
+    caches = [
+        cache_entry(*pointer, datetime(2026, 12, 15, 16, 32, tzinfo=timezone.utc)),
+        cache_entry(200, 1, datetime(2026, 12, 15, 15, 32, tzinfo=timezone.utc)),
+    ]
+    read, _ = github_reads([], caches, runs=[bad, good], jobs=jobs)
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    lookup, _ = v2_rollout._cached_receipt([], self_created, 400)
+    assert lookup.receipt is not None and lookup.receipt.run_id == 200
+    assert lookup.uncertainty == f"cached receipt {reason}"
+
+
+def test_cache_listing_failures_and_malformed_entries_are_uncertain(monkeypatch):
+    self_created = datetime(2026, 12, 15, 16, 40, tzinfo=timezone.utc)
+    for payload in (None, {"actions_caches": "nope"}, []):
+        def read(path, payload=payload):
+            if payload is None:
+                raise subprocess.TimeoutExpired(["gh"], 40)
+            return payload
+
+        monkeypatch.setattr(v2_rollout, "_read", read)
+        lookup, probed = v2_rollout._cached_receipt([], self_created, 400)
+        assert lookup == v2_rollout.Lookup(None, "receipt cache unreadable", 1) and probed == {}
+
+    read, paths = github_reads([], [{"ref": "refs/heads/main", "key": "other", "created_at": "2026-12-15T16:00:00Z"}])
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    lookup, _ = v2_rollout._cached_receipt([], self_created, 400)
+    assert lookup == v2_rollout.Lookup(None, "receipt cache entry malformed", 1)
+
+
+def test_out_of_order_rerun_entry_and_constant_probe_cap(monkeypatch):
+    self_created = datetime(2026, 12, 15, 16, 40, tzinfo=timezone.utc)
+    rerun = recorded_run(200, created_at="2026-12-15T15:30:00Z", attempt=2)
+    newest = recorded_run(250, created_at="2026-12-15T16:20:00Z")
+    jobs = {200: COMPLETED_WITH_EXCEPTIONS_STEPS, 250: COMPLETED_WITH_EXCEPTIONS_STEPS}
+    caches = [
+        cache_entry(200, 2, datetime(2026, 12, 15, 16, 30, tzinfo=timezone.utc)),
+        cache_entry(250, 1, datetime(2026, 12, 15, 16, 22, tzinfo=timezone.utc)),
+        cache_entry(150, 1, datetime(2026, 12, 15, 14, 0, tzinfo=timezone.utc)),
+    ]
+    read, paths = github_reads([], caches, runs=[rerun, newest], jobs=jobs)
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    lookup, _ = v2_rollout._cached_receipt([], self_created, 400)
+    assert lookup.receipt is not None and lookup.receipt.run_id == 250
+    assert lookup.uncertainty is None and lookup.reads == 5
+    assert "actions/runs/150/attempts/1" not in paths
+
+    junk = [cache_entry(390 - i, 1, datetime(2026, 12, 15, 16, 39 - i, tzinfo=timezone.utc)) for i in range(10)]
+    runs = [recorded_run(390 - i, created_at="2026-12-15T16:00:00Z") for i in range(10)]
+    read, paths = github_reads([], junk, runs=runs, jobs={r["id"]: SKIPPED_STEPS for r in runs})
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    capped, _ = v2_rollout._cached_receipt([], self_created, 400)
+    assert capped.receipt is None
+    assert capped.reads == len(paths) == 1 + 2 * v2_rollout.MAX_CACHE_RECEIPT_PROBES
+    assert capped.uncertainty == "cached receipt 390/1 skipped"
+
+
+def test_bad_cache_pointers_do_not_starve_blocker_probes(monkeypatch, capsys):
+    now = _at(8, 40)
+    pushes = [
+        recorded_run(500 + i, created_at=(_at(7, 50) + timedelta(minutes=5 * i)).isoformat(), conclusion="success")
+        for i in range(10)
+    ]
+    current = recorded_run(600, created_at=now.isoformat(), status="in_progress", conclusion=None)
+    history = [current, *reversed(pushes)]
+    junk = [cache_entry(490 - i, 1, _at(7, 40) - timedelta(minutes=i)) for i in range(10)]
+    runs = [recorded_run(490 - i, created_at=_at(7, 30).isoformat()) for i in range(10)]
+    jobs = {r["id"]: SKIPPED_STEPS for r in runs} | {r["id"]: SKIPPED_STEPS for r in pushes}
+    jobs[500] = COMPLETED_WITH_EXCEPTIONS_STEPS
+    read, paths = github_reads(history, junk, runs=runs, jobs=jobs)
+    captured = decide_push(monkeypatch, capsys, read, 600, now)
+    receipt_paths = _receipt_paths(paths)
+    assert captured.out == "scan=false\n"
+    assert "receipt=500/1" in captured.err
+    assert receipt_paths[-1] == "actions/runs/500/attempts/1/jobs"
+    assert len(receipt_paths) <= v2_rollout.MAX_RECEIPT_READS
+
+
+def test_decide_runs_dependency_free_against_a_fake_gh(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    history, jobs = _stale_world(COMPLETED_WITH_EXCEPTIONS_STEPS)
+    responses = {
+        f"repos/{v2_rollout.REPO}/{v2_rollout.AUDIT_RUNS_PATH}": {"workflow_runs": history},
+        f"repos/{v2_rollout.REPO}/{v2_rollout.RECEIPT_CACHES_PATH}": cache_listing([cache_entry(101, 1, _at(7, 52))]),
+        f"repos/{v2_rollout.REPO}/actions/runs/101/attempts/1/jobs": recorded_jobs(101, jobs[101]),
+    }
+    (tmp_path / "responses.json").write_text(json.dumps(responses))
+    log = tmp_path / "calls.log"
+    gh = tmp_path / "gh"
+    gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"open({str(log)!r}, 'a').write(sys.argv[2] + '\\n')\n"
+        f"data = json.load(open({str(tmp_path / 'responses.json')!r}))\n"
+        "if sys.argv[2] not in data: sys.exit(1)\n"
+        "print(json.dumps(data[sys.argv[2]]))\n"
+    )
+    gh.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ID": "103"}
+    done = subprocess.run(
+        [sys.executable, "-IS", str(root / "scripts" / "v2_rollout.py"), "decide"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    assert done.stdout == "scan=false\n"
+    assert "receipt=101/1 created=2026-12-14T07:50:00Z exceptions=true" in done.stderr
+    assert log.read_text().splitlines() == list(responses)
