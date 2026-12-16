@@ -10,7 +10,13 @@ from typing import Literal
 
 from lib.dispatch.constants import APPROVE_ROUND_STATES, REVISE_ROUND_STATES
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice
-from lib.dispatch.qa import QaFix, failed_column, report_id_column
+from lib.dispatch.qa import (
+    QaFix,
+    failed_column,
+    report_id_column,
+    report_revision_for,
+    unique_primary_qa_run,
+)
 from lib.dispatch.helpers import (
     _comment_link,
     _comment_order,
@@ -499,11 +505,13 @@ class RepeatBlockMixin:
                 if state["workflow_state"] == "merge-queue":
                     self._clear_approval(connection, ticket, "waiting-max-repeat")
             qa_report_id = report_id_column(qa)
+            qa_run_id = unique_primary_qa_run(connection, key, ticket.current_head, qa_report_id)
             connection.execute(
                 """
                 INSERT INTO review_events (
-                    repo, ticket_id, comment_id, outcome, qa_failed, qa_report_id, qa_head, finding_ids
-                ) VALUES (?, ?, ?, 'waiting-max-repeat', ?, ?, ?, ?)
+                    repo, ticket_id, comment_id, outcome, qa_failed,
+                    qa_report_id, qa_head, qa_run_id, qa_report_revision, finding_ids
+                ) VALUES (?, ?, ?, 'waiting-max-repeat', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     *key,
@@ -511,6 +519,8 @@ class RepeatBlockMixin:
                     failed_column(qa),
                     qa_report_id,
                     ticket.current_head if qa_report_id is not None else None,
+                    qa_run_id,
+                    report_revision_for(ticket, qa_report_id),
                     json.dumps(sorted(repeated_ids)),
                 ),
             )

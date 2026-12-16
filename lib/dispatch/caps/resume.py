@@ -4,13 +4,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from dataclasses import dataclass
 from typing import Literal
 
 from lib.dispatch.bookkeeping import locked_write
 from lib.dispatch.constants import UNANNOUNCED_AFTER_CAP
 from lib.dispatch.decisions import Decision, chosen_words, explicit_choice, record_decisions
 from lib.dispatch.helpers import _comment_link, _matching_head, _scope, grant_open, red_checks
-from lib.dispatch.qa import QaEvidence, _scenario_rows
+from lib.dispatch.qa import QaEvidence, _scenario_rows, report_revision, unique_primary_qa_run
 from lib.dispatch.retry import _has_running_job
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.shared_rules import (
@@ -93,8 +94,7 @@ class ResumeMixin:
                     return "rejected-overrule-state"
                 round_number = int(state["review_round"])
                 now = self.queue.now()
-                record_decisions(connection, ticket, verdict.id, [decision])
-                _record_qa_overrules(
+                planned = _plan_qa_overrules(
                     connection,
                     ticket,
                     stop=stop,
@@ -104,6 +104,11 @@ class ResumeMixin:
                     paused_head=state["paused_head"],
                     overruled_at=now,
                 )
+                if planned == "reject":
+                    return "rejected-overrule-state"
+                record_decisions(connection, ticket, verdict.id, [decision])
+                if planned:
+                    _insert_qa_overrules(connection, planned)
                 connection.execute(
                     """
                     INSERT INTO review_events (repo, ticket_id, comment_id, outcome)
@@ -817,6 +822,7 @@ def _overrule_state(
 
 _TARGET_ID = r"(?:qa|f)-[1-9][0-9]*"
 _EXPLICIT_TARGET_ID = re.compile(rf"(?<![\w-])(?:{_TARGET_ID})(?![\w-])", re.IGNORECASE)
+_URL = re.compile(r"https?://\S+", re.IGNORECASE)
 _WRAPPED_TARGET = rf"(?:`{_TARGET_ID}`|\*\*{_TARGET_ID}\*\*|{_TARGET_ID}(?![\w-]))"
 _TARGET_LIST_SEP = r"(?:[ \t]*,[ \t]*(?:(?:and|&)[ \t]+)?|[ \t]+(?:and|&)[ \t]+)"
 _TARGET_LIST = rf"{_WRAPPED_TARGET}(?:{_TARGET_LIST_SEP}{_WRAPPED_TARGET})*"
@@ -826,7 +832,10 @@ _TARGET_LABEL = (
     r"|(?:targets?|findings?|scenarios?)[ \t]*:[ \t]*"
     r"|overrule(?:[ \t]+(?:the[ \t]+)?(?:finding|scenario))?(?:[ \t]*:[ \t]*|[ \t]+))"
 )
-_TARGET_END = r"(?:[ \t]+only)?(?=[ \t]*(?:$|[\n.:;,()\-\u2013\u2014]))"
+_REASON_STARTER = r"(?:because|since|as|for|due[ \t]+to|given|while|though|although|per|but|except)\b"
+_TARGET_END = (
+    rf"(?:[ \t]+only)?(?=(?:[ \t]*(?:$|[\n.:;,()\-\u2013\u2014])|[ \t]+{_REASON_STARTER}))"
+)
 _LEADING_TARGETS = re.compile(
     rf"^(?:{_TARGET_LABEL})?"
     rf"(?:\([ \t]*(?P<paren_items>{_TARGET_LIST})[ \t]*\)|(?P<items>{_TARGET_LIST}){_TARGET_END})",
@@ -835,16 +844,24 @@ _LEADING_TARGETS = re.compile(
 _OPTION_SEPARATOR = re.compile(r"^(?:[ \t]*[:\-\u2013\u2014]\s*|\s+|(?=\())")
 
 
-def _explicit_overrule_targets(choice: str) -> tuple[frozenset[str], frozenset[str]]:
+@dataclass(frozen=True)
+class _ParsedTargets:
+    qa: frozenset[str] = frozenset()
+    review: frozenset[str] = frozenset()
+    unparsed: bool = False
+
+
+def _explicit_overrule_targets(choice: str) -> _ParsedTargets:
     if not _starts_with_option(choice, OVERRULE.name):
-        return frozenset(), frozenset()
+        return _ParsedTargets()
     rest = choice[len(OVERRULE.name) :]
     separator = _OPTION_SEPARATOR.match(rest)
     if separator is None:
-        return frozenset(), frozenset()
-    match = _LEADING_TARGETS.match(rest[separator.end() :])
+        return _ParsedTargets()
+    tail = rest[separator.end() :]
+    match = _LEADING_TARGETS.match(tail)
     if match is None:
-        return frozenset(), frozenset()
+        return _ParsedTargets(unparsed=_EXPLICIT_TARGET_ID.search(_URL.sub("", tail)) is not None)
     items = match.group("paren_items") or match.group("items") or ""
     qa_ids: set[str] = set()
     review_ids: set[str] = set()
@@ -854,10 +871,10 @@ def _explicit_overrule_targets(choice: str) -> tuple[frozenset[str], frozenset[s
             qa_ids.add(token)
         else:
             review_ids.add(token)
-    return frozenset(qa_ids), frozenset(review_ids)
+    return _ParsedTargets(frozenset(qa_ids), frozenset(review_ids))
 
 
-def _overruled_qa_scenarios(
+def _resolve_overruled_qa_scenarios(
     connection: sqlite3.Connection,
     ticket: TrackedTicket,
     *,
@@ -866,26 +883,39 @@ def _overruled_qa_scenarios(
     qa_failed: frozenset[str],
     review_blocking: frozenset[str],
     choice: str,
-) -> frozenset[str]:
-    named_qa, named_review = _explicit_overrule_targets(choice)
+) -> frozenset[str] | Literal["reject"] | None:
+    parsed = _explicit_overrule_targets(choice)
     if stop == "repeat":
         repeated_all = _repeat_finding(connection, ticket, verdict_id)
-        repeated = repeated_all & qa_failed
-        if not repeated:
-            return frozenset()
-        if named_qa or named_review:
-            return repeated & named_qa
-        return repeated if len(repeated_all) == 1 else frozenset()
+        repeated_qa = repeated_all & qa_failed
+        repeated_review = repeated_all - qa_failed
+        if not repeated_qa:
+            return None
+        if parsed.unparsed:
+            return "reject"
+        if parsed.qa or parsed.review:
+            if not parsed.qa:
+                return None if parsed.review <= repeated_review else "reject"
+            if parsed.qa <= repeated_qa and parsed.review <= repeated_review:
+                return parsed.qa
+            return "reject"
+        return repeated_qa if len(repeated_all) == 1 else "reject"
     if stop not in ("stalled", "capped"):
-        return frozenset()
-    if named_qa or named_review:
-        return qa_failed & named_qa
+        return None
+    if parsed.unparsed:
+        return "reject"
+    if parsed.qa or parsed.review:
+        if not parsed.qa:
+            return None if parsed.review <= review_blocking else "reject"
+        if parsed.qa <= qa_failed and parsed.review <= review_blocking:
+            return parsed.qa
+        return "reject"
     if review_blocking:
-        return frozenset()
-    return qa_failed if len(qa_failed) == 1 else frozenset()
+        return "reject"
+    return qa_failed if len(qa_failed) == 1 else "reject"
 
 
-def _record_qa_overrules(
+def _plan_qa_overrules(
     connection: sqlite3.Connection,
     ticket: TrackedTicket,
     *,
@@ -895,33 +925,21 @@ def _record_qa_overrules(
     comment: Comment,
     paused_head: str | None,
     overruled_at: float,
-) -> None:
+) -> list[tuple[object, ...]] | Literal["reject"] | None:
     key = (ticket.repo.lower(), ticket.ticket_id)
     stop_row = connection.execute(
         """
-        SELECT qa_failed, qa_report_id, qa_head, finding_ids
+        SELECT qa_failed, qa_report_id, qa_head, qa_run_id, qa_report_revision, finding_ids
         FROM review_events
         WHERE repo = ? AND ticket_id = ? AND comment_id = ?
         """,
         (*key, verdict_id),
     ).fetchone()
     if stop_row is None or not stop_row["qa_failed"]:
-        return
-    report_id = stop_row["qa_report_id"]
-    if not isinstance(report_id, str) or not report_id:
-        return
-    stop_head = stop_row["qa_head"] or paused_head
-    if not isinstance(stop_head, str):
-        return
-    head = _matching_head(stop_head, ticket.current_head)
-    if head is None:
-        return
-    go_head = _go_head(comment.body)
-    if go_head is not None and _matching_head(go_head, head) is None:
-        return
+        return None
     qa_failed = frozenset(json.loads(stop_row["qa_failed"]))
     review_blocking = frozenset(json.loads(stop_row["finding_ids"] or "[]")) - qa_failed
-    target = _overruled_qa_scenarios(
+    target = _resolve_overruled_qa_scenarios(
         connection,
         ticket,
         stop=stop,
@@ -930,28 +948,65 @@ def _record_qa_overrules(
         review_blocking=review_blocking,
         choice=choice,
     )
-    if not target:
-        return
+    if target is None or target == "reject":
+        return target
+    report_id = stop_row["qa_report_id"]
+    qa_run_id = stop_row["qa_run_id"]
+    stop_revision = stop_row["qa_report_revision"]
+    if (
+        not isinstance(report_id, str)
+        or not report_id
+        or not isinstance(qa_run_id, str)
+        or not qa_run_id
+        or not isinstance(stop_revision, str)
+        or not stop_revision
+    ):
+        return "reject"
+    stop_head = stop_row["qa_head"] or paused_head
+    if not isinstance(stop_head, str):
+        return "reject"
+    head = _matching_head(stop_head, ticket.current_head)
+    if head is None:
+        return "reject"
+    go_head = _go_head(comment.body)
+    if go_head is not None and _matching_head(go_head, head) is None:
+        return "reject"
+    if unique_primary_qa_run(connection, key, head, report_id) != qa_run_id:
+        return "reject"
     report = next((item for item in ticket.comments if item.id == report_id), None)
-    if report is None:
-        return
+    if report is None or report_revision(report) != stop_revision:
+        return "reject"
     failed_in_report = frozenset(
         qa_id for qa_id, word in _scenario_rows(report.body) if word == "Failed"
     )
-    scenarios = sorted(target & failed_in_report)
-    if not scenarios:
-        return
+    if not (target <= failed_in_report):
+        return "reject"
+    return [
+        (
+            *key,
+            head,
+            qa_run_id,
+            report_id,
+            stop_revision,
+            scenario_id,
+            verdict_id,
+            comment.id,
+            comment.author,
+            overruled_at,
+        )
+        for scenario_id in sorted(target)
+    ]
+
+
+def _insert_qa_overrules(connection: sqlite3.Connection, rows: list[tuple[object, ...]]) -> None:
     connection.executemany(
         """
         INSERT OR IGNORE INTO qa_overrules (
-            repo, ticket_id, head, report_id, scenario_id,
+            repo, ticket_id, head, qa_run_id, report_id, report_revision, scenario_id,
             verdict_id, comment_id, author, overruled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        [
-            (*key, head, report_id, scenario_id, verdict_id, comment.id, comment.author, overruled_at)
-            for scenario_id in scenarios
-        ],
+        rows,
     )
 
 

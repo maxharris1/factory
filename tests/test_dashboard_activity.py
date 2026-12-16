@@ -184,10 +184,10 @@ def test_a_verdict_carries_the_time_its_qa_overrule_recorded(tmp_path: Path) -> 
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:
         connection.execute(
-            "INSERT INTO qa_overrules (repo, ticket_id, head, report_id, scenario_id, "
-            "verdict_id, comment_id, author, overruled_at) "
+            "INSERT INTO qa_overrules (repo, ticket_id, head, qa_run_id, report_id, report_revision, "
+            "scenario_id, verdict_id, comment_id, author, overruled_at) "
             "VALUES ('MaxHarris1/Cleffy', '42', '0123456789abcdef0123456789abcdef01234567', "
-            "'q-42', 'qa-1', 'v-42', 'go-42', 'maxharris1', ?)",
+            "'run-42', 'q-42', 'rev-42', 'qa-1', 'v-42', 'go-42', 'maxharris1', ?)",
             (NOW - 18,))
         _handled(connection, ("maxharris1/cleffy", "42", "go-42", "overruled-finding"))
     verdicts = {row["ticket_id"]: row["age_seconds"]

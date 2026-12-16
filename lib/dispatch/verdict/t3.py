@@ -17,7 +17,16 @@ from lib.dispatch.helpers import (
     red_checks,
     verdict_blocking,
 )
-from lib.dispatch.qa import QaFix, ReviewFix, Wait, _carried_report, failed_column, report_id_column
+from lib.dispatch.qa import (
+    QaFix,
+    ReviewFix,
+    Wait,
+    _carried_report,
+    failed_column,
+    report_id_column,
+    report_revision_for,
+    unique_primary_qa_run,
+)
 from lib.dispatch.shared_rules import answers_rebase_review
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, Registration, TrackedTicket
@@ -351,11 +360,15 @@ class T3Mixin:
                 if state["workflow_state"] == "merge-queue":
                     self._clear_approval(connection, ticket, outcome)
             qa_report_id = report_id_column(qa)
+            qa_run_id = unique_primary_qa_run(
+                connection, (ticket.repo.lower(), ticket.ticket_id), ticket.current_head, qa_report_id
+            )
             connection.execute(
                 """
                 INSERT INTO review_events (
-                    repo, ticket_id, comment_id, outcome, qa_failed, qa_report_id, qa_head, stop, finding_ids
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    repo, ticket_id, comment_id, outcome, qa_failed,
+                    qa_report_id, qa_head, qa_run_id, qa_report_revision, stop, finding_ids
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ticket.repo.lower(),
@@ -365,6 +378,8 @@ class T3Mixin:
                     failed_column(qa),
                     qa_report_id,
                     ticket.current_head if qa_report_id is not None else None,
+                    qa_run_id,
+                    report_revision_for(ticket, qa_report_id),
                     "stalled" if next_state == "capped" and isinstance(convergence, Stalled) else None,
                     json.dumps(sorted(verdict_blocking(comment))),
                 ),

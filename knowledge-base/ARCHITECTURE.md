@@ -16,8 +16,8 @@ Review and QA can overlap. A successful journey and a valid review defect can co
 A changed head or a resumed run needs its own evidence reconciliation. Use
 [the cross-harness replay](../docs/architecture/handoff-replay.md) to trace what survives.
 An accepted overrule of a failed QA stop records a `qa_overrules` disposition linking the
-decision to the originating head, QA report, and scenario ID while leaving the stored QA
-result unchanged ([disposition tests](../tests/test_qa_overrule_disposition.py)).
+decision to the originating head, primary QA run, QA report revision, and scenario ID while
+leaving the stored QA result unchanged ([disposition tests](../tests/test_qa_overrule_disposition.py)).
 
 ## Where knowledge lives
 
