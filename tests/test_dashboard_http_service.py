@@ -2,6 +2,7 @@ import fcntl
 import hashlib
 import http.client
 import importlib.util
+import json
 import os
 import socket
 import shutil
@@ -1748,6 +1749,53 @@ def test_refresh_preview_rehearses_the_stale_handler_and_changes_nothing(
     assert result.returncode == 0, result.stdout + result.stderr
     assert "qa detail: present (denied without a session)" in result.stdout
     preview.assert_read_only(before)
+
+
+@pytest.fixture
+def drawer(tmp_path: Path):
+    from tests.test_qa_dashboard_lane import _load_lane
+
+    lane = _load_lane()
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http_rehearsal", APP)
+    handler = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(handler)
+    fixture = lane.SessionDrawer(handler, tmp_path / "session-drawer", time.time())
+    fixture.lane = lane
+    threading.Thread(target=fixture.server.serve_forever, daemon=True).start()
+    yield fixture
+    fixture.stop()
+    for server in (fixture.server, fixture.server.github):
+        server.shutdown()
+        server.server_close()
+
+
+def test_refresh_rehearsal_tells_a_denied_probe_from_a_broken_feature(preview: Preview, drawer) -> None:
+    from tests.test_qa_dashboard_lane import _Browser
+
+    address = _addr(drawer.server)
+    preview.node.installed_app.write_bytes(b"# 79925c3d handler without QA run detail\n")
+    detail = f"/api/qa/runs/{drawer.qa_run}"
+    browser = _Browser(f"http://{address}")
+    assert json.loads(browser.call(detail, address_bar=True)[1]) == {"error": "no-session"}
+    browser.sign_in(drawer.lane)
+    assert browser.json("/api/session")[1]["qa_detail"] is True
+
+    db = drawer.run / "orch.db"
+    db.chmod(0)
+    try:
+        result = preview.run(DASHBOARD_PROBE_ADDR=address)
+        broken = browser.call(detail, address_bar=True)
+    finally:
+        db.chmod(0o600)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "qa detail: present (denied without a session)" in result.stdout
+    assert broken == (503, b'{"error": "unavailable"}')
+
+    result = preview.run(DASHBOARD_PROBE_ADDR=address)
+    assert "qa detail: present (denied without a session)" in result.stdout
+    status, body = browser.call(detail, address_bar=True)
+    assert status == 200, body
+    assert len(json.loads(body)["lanes"]) == 2
 
 
 def _wrong_digest(p: Preview) -> str:

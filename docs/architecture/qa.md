@@ -191,3 +191,24 @@ For an intentional hold, the check reads `release-pin` in the installation direc
 | `unknown` | 5 | Follow the printed `next:` step. Check the release and pin files and rerun with read access to the installed app, `systemctl show` and `/proc/<MainPID>/cmdline`. |
 
 The process check looks for the installed path in the main process arguments and compares `ExecMainStartTimestamp` with the later of the script’s modification and metadata change times. This is a timestamp check. A change within the same second can go undetected when systemd reports only whole seconds. A metadata-only change after startup can also flag drift. For a fixture, `DASHBOARD_PROC_DIR` can point to a temporary proc tree.
+
+## Refreshing the live dashboard handler
+
+A handler refresh is maintenance that an authorized host administrator runs only on an explicit request. It replaces `factory-dashboard-http.py` under `DASHBOARD_LIB_DIR` with an approved build and restarts only `factory-dashboard-http.service`. It does not reinstall, cut over the port, or change the unit, drop-in, environment file, accounts, storage, queue, workers or replay. None of the other verbs replaces only the handler. `restart` does not copy a file. `install` rewrites the service setup and moves the port. `rollback` returns the port to the static server. Those contracts are unchanged.
+
+1. **Preview.** From a trusted checkout of the approved build, run `deploy/dashboard-http-service.sh refresh-preview <sha256>` with the build's SHA-256. The preview changes nothing and runs no handler code. Exit 0 ends in `would refresh` or `no-op`. Exit 3 prints `refused:` and `next:`. Follow the `next:` step and do not run `refresh`.
+2. **Refresh.** Run `deploy/dashboard-http-service.sh refresh <sha256>`. It saves the running handler as `factory-dashboard-http.py.previous`, swaps in the approved build, restarts the HTTP unit and requires `verify` to report it current. Exit 0 is `refreshed` or `no-op`. Exit 3 means it refused before writing, including when another refresh holds the lock.
+3. **Verify.** Run `deploy/dashboard-http-service.sh verify` and expect `verified current`. Then sign in as the approver and open `/api/qa/runs/<run id>` for a known run. Expect HTTP 200 with that run's lanes. Open the run on the Ticket page and confirm that the proof panel renders.
+4. **Recover.** Exit 1 means it failed before the swap or restored the previous handler and found the service live. Read the `refresh failed at` line. Exit 6 means recovery failed. Inspect the saved `.previous` file and `systemctl status factory-dashboard-http.service`. To restore that saved handler, set `DASHBOARD_RELEASE_APP` to the `.previous` file and run `refresh` with its SHA-256. Recovery does not require the QA detail route, because older handlers lack it. Do not use `rollback` to recover a refresh. It replaces the HTTP service with the static server.
+
+### A denied probe is not a working feature
+
+The preview and the refresh send one anonymous `GET` to `/api/qa/runs/00000000000000000000000000000000`. They print one of three readings.
+
+| Preview line | Anonymous status | Meaning |
+| --- | --- | --- |
+| `qa detail: present (denied without a session)` | 401 or 403 | The route exists and refused the request. Its access gate runs before the database opens, so the feature itself was not exercised. |
+| `qa detail: route absent (...)` | 404 | An older handler, or direct mode or GitHub actions is off. |
+| `qa detail: broken or unreachable` | anything else | The handler failed or did not answer. |
+
+A `present` reading proves only that the route and its gate exist. A detail route that cannot read the database still returns the same denial to the anonymous probe, while a signed-in approver gets 503 `unavailable`. Only the signed-in check in step 3 can tell a working feature from a broken one. [The service tests](../../tests/test_dashboard_http_service.py) (`test_refresh_rehearsal_tells_a_denied_probe_from_a_broken_feature`) rehearse this against the current handler in the signed-in session-drawer fixture from `deploy/qa-dashboard-lane.py`, serving a held QA run with two lanes on loopback. The preview reports `present` in both cases. The signed-in request returns 503 when the database is unreadable and 200 with both lanes once it is readable again. To rehearse the current client too, run `deploy/qa-dashboard-lane.py`, open `/session-drawer/`, sign in, and open the held QA run in the dashboard.
