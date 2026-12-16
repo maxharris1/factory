@@ -226,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
         if not factory:
             factory, policy_findings = _without_allocation(args.factory_md, findings)
         routing, _ = load_routing_yml(args.routing)
-    except (OSError, ValueError):
+    except (OSError, ValueError, yaml.YAMLError):
         parser.error("cannot read project or routing configuration")
     if not factory or not routing:
         parser.error("invalid project or routing configuration")

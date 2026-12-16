@@ -306,6 +306,22 @@ def test_explain_2_latest_unallocated_head_shows_no_earlier_launch(tmp_path: Pat
         assert "Ticket 1 recorded: none" in _text(report)
 
 
+@pytest.mark.parametrize("output", ["text", "json"])
+def test_explain_3_malformed_yaml_names_no_private_location(tmp_path: Path, output: str) -> None:
+    lab = Lab(tmp_path, runners=("claude-cloud", "cursor-cloud"))
+    db = snapshot_with_mix(lab.run.queue.path, tmp_path / "snapshot.db")
+    factory = tmp_path / "factory.md"
+    factory.write_text(FACTORY.replace(
+        "qa:\n", f"qa:\n  allocation: # qa.allocation\n    revision: 1\n  allocation: {PRIVATE}\n",
+    ))
+
+    result = cli(factory, db, "--format", output)
+
+    assert (result.returncode, result.stdout) == (2, "")
+    assert result.stderr.endswith("error: cannot read project or routing configuration\n"), result.stderr
+    assert not [value for value in (PRIVATE, "allocation:", str(tmp_path), str(ROOT)) if value in result.stderr]
+
+
 PRIVATE = "/Users/operator/.ssh/prompt-secret"
 HOSTILE_ALLOCATION = (
     f"  allocation:\n    revision: 1\n    weights:\n      - {{runner: claude-cloud, weight: 1, '{PRIVATE}': 1}}\n"

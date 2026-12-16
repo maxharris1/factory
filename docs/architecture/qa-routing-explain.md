@@ -51,7 +51,8 @@ dispatcher's `qa.runners` fallback) and `2` for bad arguments or unreadable inpu
 - The output is redacted. Tickets are labelled by argument position. It never
   prints the repository, ticket, job, run, assignment or agent ids, the policy
   digest, paths or QA prompt steps. An unknown `qa.allocation` key is reported
-  without its text.
+  without its text. Unreadable or malformed input exits `2`
+  with a fixed message on stderr and nothing on stdout.
 
 [`test_explain_3_read_only_bounded_redacted`](../../tests/test_qa_routing_explain.py)
 checks these guarantees and runs the usage command above as written.
