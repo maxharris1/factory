@@ -7,6 +7,7 @@ facts.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -270,8 +271,88 @@ class QaEvidence:
     evidence_url: str | None
 
 
+def report_revision(comment: Comment) -> str:
+    payload = json.dumps(
+        {
+            "id": comment.id,
+            "edited_at": None if comment.edited_at is None else float(comment.edited_at),
+            "body": comment.body,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def failed_column(qa: QaFix | None) -> str | None:
     return json.dumps(sorted(qa.failed)) if qa is not None and qa.failed else None
+
+
+def report_id_column(qa: QaFix | None) -> str | None:
+    if qa is None or qa.diagnosis is None or not qa.diagnosis.source.comment_id:
+        return None
+    return qa.diagnosis.source.comment_id
+
+
+def report_revision_for(ticket: TrackedTicket, report_id: str | None) -> str | None:
+    if not report_id:
+        return None
+    report = next((comment for comment in ticket.comments if comment.id == report_id), None)
+    return None if report is None else report_revision(report)
+
+
+def unique_primary_qa_run(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    head: str | None,
+    report_id: str | None,
+) -> str | None:
+    if not head or not report_id:
+        return None
+    rows = connection.execute(
+        """
+        SELECT run_id, head, state, result
+        FROM qa_runs
+        WHERE repo = ? AND ticket_id = ? AND arm = 'primary' AND comment_id = ?
+        ORDER BY rowid
+        """,
+        (*key, report_id),
+    ).fetchall()
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if row["state"] != "reported" or row["result"] != "FAIL":
+        return None
+    run_id = str(row["run_id"])
+    if row["head"] == head:
+        return run_id
+    carried_rows = connection.execute(
+        """
+        SELECT run_id, reason
+        FROM qa_runs
+        WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary'
+          AND state = 'reported' AND result = 'FAIL' AND scope = 'none'
+          AND reason LIKE 'carried:%'
+        ORDER BY rowid DESC
+        """,
+        (*key, head),
+    ).fetchall()
+    for carried_row in carried_rows:
+        carried = str(carried_row["reason"]).removeprefix("carried:")
+        seen = {str(carried_row["run_id"])}
+        while carried and carried not in seen:
+            seen.add(carried)
+            if carried == run_id:
+                return run_id
+            source = connection.execute(
+                "SELECT reason FROM qa_runs WHERE run_id = ?",
+                (carried,),
+            ).fetchone()
+            if source is None:
+                break
+            reason = source["reason"] or ""
+            carried = reason.removeprefix("carried:") if reason.startswith("carried:") else ""
+    return None
 
 
 def _carried_report(connection: sqlite3.Connection, job: sqlite3.Row) -> str | None:
