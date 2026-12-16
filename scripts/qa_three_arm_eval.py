@@ -2,15 +2,20 @@ import argparse
 import math
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lib.qa_lane_diagnosis import parse_utc
-from lib.qa_provider_eval import _canonical_digest, _input_text, _load_json, _nonempty_str, _record, render
+from lib.qa_lane_diagnosis import _percentile, parse_utc
+from lib.qa_provider_eval import (
+    AssignmentYield, ClusterInterval, _canonical_digest, _input_text, _interval, _load_json,
+    _nonempty_str, _record, render,
+)
 
 ARMS = ("claude", "cursor", "gemini")
 STREAMS = ("control", "live")
@@ -55,6 +60,21 @@ class Attempt:
     served: str | None
     disposition: str
     cost_usd: float | None
+    result: str | None = None
+    created_at: datetime | None = None
+    returned_at: datetime | None = None
+    evidence_ok: bool | None = None
+
+
+@dataclass(frozen=True)
+class Grade:
+    graded_by: str
+    blinded: bool
+    correct: bool
+    evidence_ok: bool
+    detected: bool
+    false_findings: bool
+    resolved_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +84,8 @@ class Ticket:
     requested: str
     assigned: str
     attempts: tuple[Attempt, ...]
+    defect_present: bool | None = None
+    grade: Grade | None = None
 
     @property
     def outcome(self) -> str:
@@ -73,6 +95,20 @@ class Ticket:
     def served(self) -> str | None:
         return next((a.served for a in reversed(self.attempts) if a.served is not None), None)
 
+    @property
+    def first_return(self) -> Attempt | None:
+        if self.attempts and self.attempts[0].disposition == "returned":
+            return self.attempts[0]
+        return None
+
+    @property
+    def independent_grade(self) -> Grade | None:
+        if self.grade and self.grade.blinded and all(
+            self.grade.graded_by.casefold() != a.served for a in self.attempts
+        ):
+            return self.grade
+        return None
+
 
 @dataclass(frozen=True)
 class Cohort:
@@ -80,8 +116,21 @@ class Cohort:
     tickets: tuple[Ticket, ...]
 
 
+def _timestamp(value: object) -> datetime | None:
+    return None if value is None else parse_utc(_nonempty_str(value, "timestamp"))
+
+
+def _grade(raw: object) -> Grade:
+    row = _record(raw, Grade, optional=("resolved_at",))
+    flags = ("blinded", "correct", "evidence_ok", "detected", "false_findings")
+    if any(type(row[key]) is not bool for key in flags):
+        raise ValueError("grade flags must be boolean")
+    return Grade(_input_text(row["graded_by"], "graded_by"), row["blinded"], row["correct"],
+                 row["evidence_ok"], row["detected"], row["false_findings"], _timestamp(row.get("resolved_at")))
+
+
 def _attempt(raw: object) -> Attempt:
-    row = _record(raw, Attempt)
+    row = _record(raw, Attempt, optional=("result", "created_at", "returned_at", "evidence_ok"))
     served = None if row["served"] is None else _arm(row["served"], "served")
     if row["disposition"] not in ATTEMPT_DISPOSITIONS:
         raise ValueError("unknown attempt disposition")
@@ -90,18 +139,32 @@ def _attempt(raw: object) -> Attempt:
     cost = row["cost_usd"]
     if cost is not None and (type(cost) not in (int, float) or not 0 <= cost < math.inf):
         raise ValueError("cost_usd must be a finite nonnegative number or null")
-    return Attempt(served, row["disposition"], None if cost is None else float(cost))
+    result = row.get("result")
+    if result is not None and (result not in ("PASS", "FAIL") or row["disposition"] != "returned"):
+        raise ValueError("only a returned attempt can have a PASS or FAIL result")
+    evidence = row.get("evidence_ok")
+    if evidence is not None and type(evidence) is not bool:
+        raise ValueError("evidence_ok must be boolean")
+    created, returned = _timestamp(row.get("created_at")), _timestamp(row.get("returned_at"))
+    if created and returned and returned < created:
+        raise ValueError("return precedes assignment")
+    return Attempt(served, row["disposition"], None if cost is None else float(cost),
+                   result, created, returned, evidence)
 
 
 def _ticket(raw: object) -> Ticket:
-    row = _record(raw, Ticket)
+    row = _record(raw, Ticket, optional=("defect_present", "grade"))
     if row["stream"] not in STREAMS:
         raise ValueError("stream must be live or control")
     if not isinstance(row["attempts"], list):
         raise ValueError("attempts must be a list")
+    defect = row.get("defect_present")
+    if defect is not None and type(defect) is not bool:
+        raise ValueError("defect_present must be boolean")
     return Ticket(
         _input_text(row["ticket"], "ticket"), row["stream"], _arm(row["requested"], "requested"),
         _arm(row["assigned"], "assigned"), tuple(_attempt(attempt) for attempt in row["attempts"]),
+        defect, _grade(row["grade"]) if row.get("grade") is not None else None,
     )
 
 
@@ -144,16 +207,49 @@ def synthetic_cohort() -> dict:
         for n in range(1, count + 1):
             ticket = f"{arm}-{n:02d}"
             requested, attempts = special.get(ticket, (arm, [(arm, "returned", prices[arm])]))
-            tickets.append({
+            row = {
                 "ticket": ticket, "stream": "live", "requested": requested, "assigned": arm,
                 "attempts": [{"served": s, "disposition": d, "cost_usd": c} for s, d, c in attempts],
-            })
+            }
+            if ticket not in special:
+                defect = n % 2 == 0
+                row["defect_present"] = defect
+                row["attempts"][0].update(result="FAIL" if defect else "PASS", evidence_ok=True,
+                                          created_at="2026-12-02T00:00:00Z", returned_at="2026-12-02T00:01:00Z")
+                if n != 4:
+                    row["grade"] = {
+                        "graded_by": "auditor", "blinded": True, "correct": True, "evidence_ok": True,
+                        "detected": defect, "false_findings": False, "resolved_at": "2026-12-02T00:02:00Z",
+                    }
+            tickets.append(row)
     for arm in ARMS:
         tickets.append({
             "ticket": f"control-{arm}", "stream": "control", "requested": arm, "assigned": arm,
             "attempts": [{"served": arm, "disposition": "returned", "cost_usd": prices[arm]}],
         })
     return {"criteria": criteria, "tickets": tickets}
+
+
+@dataclass(frozen=True)
+class ResolutionTime:
+    timed: int
+    p50_seconds: float | None
+    p90_seconds: float | None
+
+
+@dataclass(frozen=True)
+class ArmScore:
+    pass_rate: ClusterInterval
+    correctness: ClusterInterval
+    evidence_valid: ClusterInterval
+    detection: ClusterInterval
+    clean_false_findings: ClusterInterval
+    first_return: ClusterInterval
+    verified_yield: AssignmentYield
+    time_to_verified_resolution: ResolutionTime
+    spend: str
+    total_metered_cost: float | None
+    cost_per_correct_eligible: float | None
 
 
 @dataclass(frozen=True)
@@ -172,6 +268,7 @@ class ArmReconciliation:
     cost_usd: float | None
     repeat_attempt_cost_usd: float | None
     outcomes: dict[str, int]
+    score: ArmScore
 
 
 @dataclass(frozen=True)
@@ -202,6 +299,59 @@ def _cost(attempts: list[Attempt]) -> float | None:
     return None if None in costs else round(math.fsum(costs), 6)
 
 
+def score_arm(tickets: Sequence[Ticket]) -> ArmScore:
+    returns, passes, evidence, judgments = [], [], [], []
+    detections, false_findings, confirmed, possible = [], [], [], []
+    seconds = []
+    for index, ticket in enumerate(tickets):
+        cluster = (0, index)
+        first = ticket.first_return
+        returns.append((cluster, first is not None))
+        result = first.result if first else None
+        grade = ticket.independent_grade if result else None
+        valid = False
+        if first:
+            audited = grade.evidence_ok if grade else first.evidence_ok is True
+            valid = result is not None and audited and first.evidence_ok is not False
+            evidence.append((cluster, valid))
+        if result:
+            passes.append((cluster, result == "PASS"))
+        consistent = ticket.defect_present is None or ticket.defect_present == (result == "FAIL")
+        supported = valid and consistent
+        verified = supported and grade is not None and grade.correct
+        if grade:
+            judgments.append((cluster, verified))
+            if verified and first.created_at and grade.resolved_at:
+                if grade.resolved_at < (first.returned_at or first.created_at):
+                    raise ValueError("resolution precedes the first assessment")
+                seconds.append((grade.resolved_at - first.created_at).total_seconds())
+
+        confirmed.append((cluster, verified))
+        possible.append((cluster, verified or (supported and grade is None)))
+        if ticket.defect_present is True:
+            detections.append((cluster, verified and grade.detected))
+        elif ticket.defect_present is False:
+            false_findings.append((cluster, grade is not None and grade.false_findings))
+
+    seconds.sort()
+    first_return, evidence_valid = _interval(returns), _interval(evidence)
+    lower, upper = _interval(confirmed), _interval(possible)
+    cost = _cost([attempt for ticket in tickets for attempt in ticket.attempts])
+    return ArmScore(
+        pass_rate=_interval(passes), correctness=_interval(judgments), evidence_valid=evidence_valid,
+        detection=_interval(detections), clean_false_findings=_interval(false_findings), first_return=first_return,
+        verified_yield=AssignmentYield(
+            len(tickets), first_return.successes, evidence_valid.successes, len(judgments),
+            lower.successes, upper.successes - lower.successes, lower, upper,
+        ),
+        time_to_verified_resolution=ResolutionTime(
+            len(seconds), _percentile(seconds, 0.5) if seconds else None, _percentile(seconds, 0.9) if seconds else None,
+        ),
+        spend="unknown" if cost is None else "metered", total_metered_cost=cost,
+        cost_per_correct_eligible=cost / lower.successes if cost is not None and lower.successes else None,
+    )
+
+
 def _reconcile_stream(tickets: list[Ticket], target_shares: dict[str, float] | None,
                       max_share_drift: float) -> StreamReconciliation:
     requested = Counter(ticket.requested for ticket in tickets)
@@ -210,8 +360,8 @@ def _reconcile_stream(tickets: list[Ticket], target_shares: dict[str, float] | N
     arms = {}
     for arm in ARMS:
         assigned = [ticket for ticket in tickets if ticket.assigned == arm]
-        attempts = [attempt for ticket in assigned for attempt in ticket.attempts]
         repeats = [attempt for ticket in assigned for attempt in ticket.attempts[1:]]
+        score = score_arm(assigned)
         outcomes = Counter(ticket.outcome for ticket in assigned)
         share = drift = within = target = None
         if target_shares is not None and tickets:
@@ -225,9 +375,10 @@ def _reconcile_stream(tickets: list[Ticket], target_shares: dict[str, float] | N
             served_attempts=served_attempts[arm],
             target_share=target, assigned_share=share, share_drift=drift, within_drift=within,
             fallbacks=sum(any(a.served not in (None, arm) for a in ticket.attempts) for ticket in assigned),
-            attempts=len(attempts), repeat_attempts=len(repeats),
-            cost_usd=_cost(attempts), repeat_attempt_cost_usd=_cost(repeats),
+            attempts=sum(len(ticket.attempts) for ticket in assigned), repeat_attempts=len(repeats),
+            cost_usd=score.total_metered_cost, repeat_attempt_cost_usd=_cost(repeats),
             outcomes={outcome: outcomes[outcome] for outcome in OUTCOMES},
+            score=score,
         )
     paths = Counter((ticket.requested, ticket.assigned, ticket.served) for ticket in tickets)
     transitions = tuple(
@@ -250,9 +401,9 @@ def reconcile(cohort: Cohort) -> Reconciliation:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Reconcile a frozen three-arm QA cohort offline as JSON.")
+    parser = argparse.ArgumentParser(description="Reconcile and score a frozen three-arm QA cohort offline as JSON.")
     modes = parser.add_subparsers(dest="mode", required=True)
-    report = modes.add_parser("report", help="Reconcile assignment, service and attempts")
+    report = modes.add_parser("report", help="Reconcile attempts and score assigned arms")
     source = report.add_mutually_exclusive_group(required=True)
     source.add_argument("--cohort", type=Path, help="Frozen cohort JSON with criteria and tickets")
     source.add_argument("--synthetic", action="store_true", help="Use the built-in synthetic 40/30/30 cohort")
