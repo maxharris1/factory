@@ -26,6 +26,7 @@ from lib.factory_md import QaLane
 from lib.qa_cloud import s_id
 from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink, StartupLink, links_for_lane
+from tests.procs import alive
 from tests.regenerate_brief_snapshots import (
     BASE_COMMIT,
     HEAD,
@@ -1016,7 +1017,7 @@ def _without(tmp_path: Path, env: dict[str, str], *names: str) -> dict[str, str]
 
 def _dead(pid: int) -> bool:
     state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return not _alive(pid) or state.startswith("Z")
+    return not alive(pid) or state.startswith("Z")
 
 
 @pytest.mark.parametrize("shell", ["bash", "sh"])
@@ -1119,7 +1120,7 @@ def test_boot_rerun_recovers_a_sigterm_ignoring_unhealthy_instance_once(tmp_path
         assert rerun.returncode == 0 and "reused" not in rerun.stdout, rerun
         first, relaunched = _launches(tmp_path)
         assert _gone(first)
-        assert _alive(relaunched)
+        assert alive(relaunched)
         assert (tmp_path / "swarm" / "startup-1" / "owner").read_text().splitlines()[1] == str(relaunched)
         assert (rechecked.returncode == 0) is (outcome == "recovered")
         assert len(_launches(tmp_path)) == 2
@@ -1148,11 +1149,11 @@ def test_boot_never_reuses_or_stops_another_attempts_instance(tmp_path: Path, ca
         again = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Boot", wt, paths, env=env, timeout=30)
 
         assert "reused" not in again.stdout
-        assert _alive(bystander.pid)
+        assert alive(bystander.pid)
         if case == "live earlier attempt":
             assert again.returncode == 1 and "did not start already answers" in again.stderr, again
             assert _launches(tmp_path) == [int(recorded.decode().splitlines()[1])]
-            assert _alive(_launches(tmp_path)[0])
+            assert alive(_launches(tmp_path)[0])
             assert owner.read_bytes() == recorded
         else:
             assert again.returncode == 0, again.stderr
@@ -1280,20 +1281,33 @@ def _run_probe_boot(probe: _Probe, facts: LaneFacts, block: str) -> subprocess.C
     )
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
 def _gone(pid: int) -> bool:
     for _ in range(20):
-        if not _alive(pid):
+        if not alive(pid):
             return True
         time.sleep(0.1)
     return False
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc to see an unreaped exit")
+@pytest.mark.parametrize("run", range(3))
+def test_gone_tells_an_exited_unreaped_child_from_a_running_one(run: int) -> None:
+    child = subprocess.Popen(["sleep", "60"])
+    try:
+        assert alive(child.pid)
+        assert not _gone(child.pid)
+
+        child.kill()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        assert Path(f"/proc/{child.pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
+        assert not alive(child.pid)
+        assert _gone(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+
+    assert not alive(child.pid)
+    assert _gone(child.pid)
 
 
 @pytest.mark.parametrize(("backend", "case"), [
@@ -1308,7 +1322,7 @@ def test_boot_credits_only_the_process_that_accepted_the_probe(tmp_path: Path, b
         booted = _run_probe_boot(probe, facts, block)
 
         owner = tmp_path / "swarm" / "startup-1" / "owner"
-        assert _alive(probe.stranger.pid)
+        assert alive(probe.stranger.pid)
         if ready:
             assert booted.returncode == 0, booted.stderr
             assert re.search(r"^boot_seconds=\d+$", booted.stdout, re.M)
@@ -1341,7 +1355,7 @@ def test_replay_credits_only_the_process_that_accepted_the_probe(
         assert (again.returncode == 0) is reused
         assert reused or "did not start already answers" in again.stderr
         assert (tmp_path / "boots").read_text() == "booted\n"
-        assert _alive(probe.stranger.pid)
+        assert alive(probe.stranger.pid)
         assert _gone(probe.lane_pid()) is not reused
         assert (tmp_path / "swarm" / "startup-1" / "owner").exists() is reused
 
