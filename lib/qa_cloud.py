@@ -1572,7 +1572,7 @@ class QaWorker:
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
     _checkpointed: set[str] = field(default_factory=set, repr=False)
-    _late_probes: dict[str, Future[_LiveResult]] = field(default_factory=dict, repr=False)
+    _late_probes: dict[str, tuple[Future[_LiveResult], float]] = field(default_factory=dict, repr=False)
     _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _owed_polls: SimpleQueue[LaneRow] = field(default_factory=SimpleQueue, repr=False)
     _poll_gap: tuple[float, int] | None = field(default=None, init=False, repr=False)
@@ -2568,10 +2568,11 @@ class QaWorker:
 
     def _observe_final(self, pending: list[tuple[LaneRow, str]]) -> None:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
-        probes: dict[str, tuple[threading.Thread, Future[_LiveResult]]] = {}
+        observed_at = self.queue.now()
+        probes: dict[str, tuple[threading.Thread, Future[_LiveResult], list[Milestone]]] = {}
         private = self._progress_only()
 
-        def probe(row: LaneRow, repo: str, result: Future[_LiveResult]) -> None:
+        def probe(row: LaneRow, repo: str, result: Future[_LiveResult], seen: list[Milestone]) -> None:
             observation: _LiveResult = ([], True)
             try:
                 target = qa_replay_target(row.lane_id, self.queue.path.parent, self.environ, progress_only=private)
@@ -2586,7 +2587,9 @@ class QaWorker:
                             if stream is None:
                                 return
                             stream.replay.log.close()
-                observation = self._live_milestones(row, repo, include_checkpoints=not receipts_only)
+                observation = self._live_milestones(
+                    row, repo, include_checkpoints=not receipts_only, seed_activity=False, seen=seen.append,
+                )
             except Exception:
                 return
             finally:
@@ -2595,34 +2598,41 @@ class QaWorker:
         for row, repo in pending:
             try:
                 result: Future[_LiveResult] = Future()
-                thread = threading.Thread(target=probe, args=(row, repo, result), daemon=True)
+                seen: list[Milestone] = []
+                thread = threading.Thread(target=probe, args=(row, repo, result, seen), daemon=True)
                 thread.start()
             except Exception:
                 continue
-            probes[row.lane_id] = thread, result
+            probes[row.lane_id] = thread, result, seen
         for row, _ in pending:
             milestones, failed = [], True
-            if pair := probes.get(row.lane_id):
-                thread, result = pair
+            if found := probes.get(row.lane_id):
+                thread, result, seen = found
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
                 if thread.is_alive():
+                    milestones = seen[-1:]
                     if private:
-                        self._late_probes[row.lane_id] = result
+                        self._late_probes[row.lane_id] = result, observed_at
                 else:
                     milestones, failed = result.result()
             if not milestones and not failed:
                 milestones = [Milestone.RUNNER_ACCEPTED]
-            self._record_milestones(row, milestones, failed)
+            self._record_milestones(row, milestones, failed, observed_at)
 
-    def _record_milestones(self, row: LaneRow, milestones: list[Milestone], failed: bool) -> None:
+    def _record_milestones(
+        self, row: LaneRow, milestones: list[Milestone], failed: bool, now: float | None = None,
+    ) -> None:
         for milestone in milestones:
-            self._progress(row, milestone)
+            self._progress(row, milestone, now)
             if milestone == Milestone.CHECKPOINT:
                 self._checkpointed.add(row.lane_id)
         if failed:
             self._progress(row, unavailable=True)
 
-    def _live_milestones(self, row: LaneRow, repo: str, *, include_checkpoints: bool = True) -> _LiveResult:
+    def _live_milestones(
+        self, row: LaneRow, repo: str, *, include_checkpoints: bool = True, seed_activity: bool = True,
+        seen: Callable[[Milestone], None] | None = None,
+    ) -> _LiveResult:
         reached = self._reached(row)
         if self._progress_only() and reached is not None and reached >= Milestone.CHECKPOINT:
             return [Milestone.CHECKPOINT], False
@@ -2644,7 +2654,9 @@ class QaWorker:
                 valid = _checkpoint_note(data, sids, sid) is not None if kind == "json" else _png_ok(data)
                 if valid:
                     return [Milestone.CHECKPOINT], False
-        milestones, startup_failed = _startup_milestones(row, storage, startup, reached)
+        milestones, startup_failed = _startup_milestones(
+            row, storage, startup, reached, seed_activity=seed_activity, seen=seen,
+        )
         return milestones, failed or startup_failed
 
     def _owe_activity(self, row: LaneRow) -> None:
@@ -2834,24 +2846,26 @@ class QaWorker:
 
     def _poll_progress(self, row: LaneRow, repo: str) -> bool:
         prior: list[Milestone] = []
-        late = self._late_probes.get(row.lane_id)
-        if late is not None:
-            if not late.done():
+        observed_at = None
+        if late := self._late_probes.get(row.lane_id):
+            result, observed_at = late
+            if not result.done():
                 return False
             del self._late_probes[row.lane_id]
-            prior, failed = late.result()
+            prior, failed = result.result()
             if Milestone.CHECKPOINT in prior:
-                self._record_milestones(row, prior, failed)
+                self._record_milestones(row, prior, failed, observed_at)
                 return True
         if row.lane_id in self._checkpointed:
             return True
         try:
-            milestones, failed = self._live_milestones(row, repo)
+            milestones, failed = self._live_milestones(row, repo, seed_activity=row.state in OPEN)
         except Exception:
             milestones, failed = [], True
         if prior and (not milestones or prior[-1] > milestones[-1]):
-            milestones = prior
-        self._record_milestones(row, milestones, failed)
+            self._record_milestones(row, prior, failed, observed_at)
+        else:
+            self._record_milestones(row, milestones, failed)
         if failed:
             self._note(row, "checkpoints unavailable")
             return row.state not in OPEN
@@ -2960,7 +2974,7 @@ class QaWorker:
             pending_startup = {phase: key for phase, key in startup.items() if key not in stream.settled}
             if pending_startup:
                 milestones, startup_failed = _startup_milestones(
-                    row, storage, pending_startup, self._reached(row), stream.settled,
+                    row, storage, pending_startup, self._reached(row), stream.settled, seed_activity=not closed,
                 )
                 self._record_milestones(row, milestones, failed or startup_failed)
             elif failed:
@@ -3993,6 +4007,7 @@ def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone 
 
 def _startup_milestones(
     row: LaneRow, storage: Storage, keys: Mapping[str, str], reached: Milestone | None, settled: set[str] | None = None,
+    *, seed_activity: bool = True, seen: Callable[[Milestone], None] | None = None,
 ) -> _LiveResult:
     highest = None
     failed = False
@@ -4012,9 +4027,11 @@ def _startup_milestones(
         if milestone := _startup_receipt(data, row, phase):
             highest = milestone
             failed = False
+            if seen is not None:
+                seen(milestone)
     if highest is None:
         return [], failed
-    if reached is not None and reached >= Milestone.FIRST_ACTIVITY:
+    if not seed_activity or (reached is not None and reached >= Milestone.FIRST_ACTIVITY):
         return [highest], failed
     return [Milestone.FIRST_ACTIVITY, highest], failed
 
