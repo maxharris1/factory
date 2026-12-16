@@ -12,6 +12,12 @@
 | Independent checks | Review verdict and QA scenario outcomes for the correct revision and scope | [Review](../lib/brief/review.py), [QA packet](../lib/brief/qa.py), [gate decision](../lib/dispatch/qa.py) |
 | Integration | Effective head, required checks, holds and queue position after base movement | [Transitions](../lib/dispatch/transitions.py), [merge queue](../lib/dispatch/merge_queue.py), [project rules](../factory.md) |
 
+When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
+the full pass test to the integrating part, which depends on every prerequisite.
+Each prerequisite keeps the source criterion ID and requirement tag and names a
+check that can run on its own revision. The [split tests](../tests/test_dispatch_split.py)
+trace those obligations and the integration proof into the filed tickets.
+
 Review and QA can overlap. A successful journey and a valid review defect can coexist.
 A changed head or a resumed run needs its own evidence reconciliation. Use
 [the cross-harness replay](../docs/architecture/handoff-replay.md) to trace what survives.
