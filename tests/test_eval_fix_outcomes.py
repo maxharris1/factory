@@ -6,7 +6,13 @@ from itertools import permutations
 
 import pytest
 
-from lib.eval_fix_outcomes import HandoffRecord, VerifierInput, classify_fix_evidence, link_review_returns
+from lib.eval_fix_outcomes import (
+    HandoffRecord,
+    VerifierInput,
+    classify_fix_evidence,
+    evaluate_fix_outcomes,
+    link_review_returns,
+)
 from lib.evidence import CriteriaEvidence, Criterion
 from lib.evidence.receipt import EvidenceReceipt
 from lib.handoff import format_header
@@ -286,3 +292,73 @@ def test_proof_matrix_separates_brief_only_and_mixed_reviews():
     delta = replace(INLINE, fixes=(PASS, replace(brief_fix, result="blocked", receipts=())))
     result = classify(delta, blockers=mixed)
     assert result.work_kind == "code_fix" and result.category == "verified_current_revision"
+
+
+def outcome_history(pr, delta, next_review, blockers=CODE):
+    revise = replace(review(1, "REVISE", A, "1/3"), body=review(1, "REVISE", A, "1/3").body + "\n" + blockers)
+    build = ready(2)
+    section = delta if isinstance(delta, str) else format_handoff_delta(delta)
+    records = [revise, replace(build, body=build.body + "\n" + section), next_review]
+    return [replace(record, pr=pr) for record in records]
+
+
+def bucket(counts, rounds, prs, approval=0, repeat=0, other=0, reused=0):
+    assert (counts.rounds, counts.prs) == (rounds, prs)
+    assert (counts.next_approval, counts.explicit_repeat, counts.other_return) == (approval, repeat, other)
+    assert counts.reused_id == reused
+
+
+def test_repeated_number_denominators_by_evidence_category():
+    reused = review(3, "REVISE", round="2/3")
+    records = [
+        *outcome_history(1, INLINE, review(3)),
+        *outcome_history(2, INLINE, replace(reused, body=reused.body + "\n" + CODE)),
+        *outcome_history(3, "", review(3, "REVISE", repeat="f-1")),
+        *outcome_history(4, "", review(3, "BLOCKED")),
+        *outcome_history(5, replace(INLINE, receipts=()), review(3)),
+    ]
+    report = evaluate_fix_outcomes(reversed(records), cutoff=4, verifier_inputs={
+        (project, pr, "2"): VERIFIER for project, pr in (("org/repo", 1), ("org/repo", 2))
+    })
+    assert report.links.eligible_returns == 5
+    verified = report.code_fix["verified_current_revision"]
+    bucket(verified, 2, 2, approval=1, other=1, reused=1)
+    assert verified.as_dict()["next_approval"] == {"count": 1, "denominator": 2}
+    assert verified.as_dict()["reused_id"] == {"count": 1, "denominator": 2}
+    bucket(report.code_fix["absent"], 2, 2, repeat=1, other=1)
+    bucket(report.code_fix["present_without_verified_pass"], 1, 1, approval=1)
+    for category in ("unusable", "unknown"):
+        bucket(report.code_fix[category], 0, 0)
+        assert report.code_fix[category].as_dict()["other_return"] == {"count": 0, "denominator": 0}
+    bucket(report.brief_only, 0, 0)
+
+
+def test_repeated_number_reused_id_is_not_an_explicit_repeat():
+    later = review(3, "REVISE", round="2/3")
+    reused = outcome_history(1, "", replace(later, body=later.body + "\n" + CODE))
+    first_line = outcome_history(2, "", replace(later, body=later.body + "\nrepeat=f-1\n" + CODE))
+    header = outcome_history(3, "", review(3, "REVISE", round="2/3", repeat="f-1"))
+    fresh = outcome_history(4, "", replace(later, body=later.body + "\n- [blocking] f-7: New defect"))
+    report = evaluate_fix_outcomes([*reused, *first_line, *header, *fresh], cutoff=4)
+    bucket(report.code_fix["absent"], 4, 4, repeat=2, other=2, reused=1)
+
+
+def test_repeated_number_breaks_out_brief_only_work():
+    records = [
+        *outcome_history(1, "", review(3), blockers=BRIEF),
+        *outcome_history(2, "", review(3, "REVISE", repeat="f-2"), blockers=BRIEF),
+        *outcome_history(3, "", review(3), blockers=CODE + "\n" + BRIEF),
+    ]
+    report = evaluate_fix_outcomes(records, cutoff=4)
+    bucket(report.brief_only, 2, 2, approval=1, repeat=1)
+    bucket(report.code_fix["absent"], 1, 1, approval=1)
+
+
+def test_repeated_number_counts_rounds_apart_from_prs():
+    second = review(4, "REVISE", B, "2/3")
+    history = [*outcome_history(1, "", second), ready(5, C), review(6, head=C, round="3/3")]
+    report = evaluate_fix_outcomes(history, cutoff=7)
+    bucket(report.code_fix["absent"], 2, 1, approval=1, other=1)
+    unlinked = evaluate_fix_outcomes([*history, replace(REVISE, pr=2)], cutoff=7)
+    assert unlinked.links.right_censored == 1
+    assert unlinked.code_fix == report.code_fix
