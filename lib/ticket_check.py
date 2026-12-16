@@ -633,6 +633,7 @@ _UI_ACTION = re.compile(
     r"(?:on\s+|over\s+)?(?:(?:the|a|an)\s+)?(?P<target>`[^`]+`|\"[^\"]+\"|'[^']+'|[\w-]+)",
     re.IGNORECASE,
 )
+_OUTCOME_CLAUSE_BREAK = re.compile(r"[.!?](?=\s|$)|[;,]")
 _OMISSION_VERB = re.compile(r"(?:omit|drop|hide|leave|suppress|no\s+longer)", re.IGNORECASE)
 _OUTCOME_NEGATION = re.compile(r"(?:\bnot|\bnever|n't)\s+$", re.IGNORECASE)
 _STATIC_SURFACE = re.compile(
@@ -1641,13 +1642,23 @@ def _actions_in(text: str) -> frozenset[tuple[str, str]]:
     )
 
 
+def _nearest_state(states: Sequence[tuple[int, str]], start: int, end: int, lo: int, hi: int) -> str | None:
+    before = [state for pos, state in states if lo <= pos < start]
+    return before[-1] if before else next((state for pos, state in states if end <= pos < hi), None)
+
+
 def _bound_outcomes(text: str) -> Iterator[tuple[str | None, frozenset[tuple[str, str]], bool, str]]:
-    """Each outcome with the state it follows (else the first after it) and the actions since the previous outcome."""
+    """Each outcome with the state in its own clause, else the state it follows (else the first after it),
+    and the actions since the previous outcome."""
     states = list(_states_in(text))
+    breaks = [match.end() for match in _OUTCOME_CLAUSE_BREAK.finditer(text)]
     previous_end = 0
     for match in _STATE_OUTCOME.finditer(text):
-        before = [state for pos, state in states if pos < match.start()]
-        state = before[-1] if before else next((state for pos, state in states if pos >= match.end()), None)
+        lo = max((pos for pos in breaks if pos <= match.start()), default=0)
+        hi = min((pos for pos in breaks if pos >= match.end()), default=len(text))
+        state = _nearest_state(states, match.start(), match.end(), lo, hi) or _nearest_state(
+            states, match.start(), match.end(), 0, len(text)
+        )
         yield (state, _actions_in(text[previous_end:match.start()]), *_observed(match, text))
         previous_end = match.end()
 
@@ -1668,11 +1679,12 @@ def _state_outcome(text: str) -> _StateOutcome | None:
     if _STATIC_SURFACE.search(text) or _BACKEND_ASSERTION.search(text):
         return None
     outcome = _STATE_OUTCOME.search(text)
-    state = next(_states_in(text), (0, None))[1]
-    if outcome is None or state is None:
+    if outcome is None:
         return None
-    phrase = " ".join(outcome.group(0).split())
-    return _StateOutcome(state, phrase, _actions_in(text[:outcome.start()]), *_observed(outcome, text))
+    state, actions, shown, result = next(_bound_outcomes(text))
+    if state is None:
+        return None
+    return _StateOutcome(state, " ".join(outcome.group(0).split()), actions, shown, result)
 
 
 def _clause_negated_at(clause: str, state: str, pos: int, end: int) -> bool:

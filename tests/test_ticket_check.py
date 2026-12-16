@@ -3496,10 +3496,16 @@ _MATCHED_DEAD_LINK = (
             "Open a pruned run and confirm the page shows the archive link, "
             "then open an expired run and confirm the page shows no archive link.",
         ),
+        _MATCHED_DEAD_LINK.replace(
+            "Open a pruned run and confirm the page shows no archive link.",
+            "Open the run page and confirm it shows the archive link for a pruned run. "
+            "Confirm it shows no archive link for an expired run.",
+        ),
     ],
     ids=[
         "opposite-result", "different-action", "different-object", "negated-omission",
         "has-the-link", "not-absent", "state-and-result-in-separate-sentences", "state-and-result-in-separate-clauses",
+        "state-after-result-in-each-sentence",
     ],
 )
 def test_a_pass_test_with_a_different_action_or_result_does_not_clear_the_warning(live: str) -> None:
@@ -3516,11 +3522,28 @@ def test_a_pass_test_with_a_different_action_or_result_does_not_clear_the_warnin
         _MATCHED_DEAD_LINK.replace("the page shows no archive link", "the page has no archive link"),
         _MATCHED_DEAD_LINK.replace("the page shows no archive link", "the archive link is absent"),
         _MATCHED_DEAD_LINK.replace("the page shows no archive link", "the archive link is missing"),
+        _MATCHED_DEAD_LINK.replace(
+            "Open a pruned run and confirm the page shows no archive link.",
+            "Open the run page and confirm it shows the archive link for an expired run. "
+            "Confirm it shows no archive link for a pruned run.",
+        ),
     ],
-    ids=["omits", "does-not-show", "has-no", "is-absent", "is-missing"],
+    ids=["omits", "does-not-show", "has-no", "is-absent", "is-missing", "state-after-result-in-each-sentence"],
 )
 def test_an_equivalent_omission_phrase_clears_the_warning(live: str) -> None:
     res = _assert_parser_parity(_pairing_draft(live, _DEAD_LINK), factory=_blocking_factory(), feature_ids=(_RUN,))
+
+    assert res.to_dict()["proof_assignments"]["uncovered"] == []
+
+
+def test_a_criterion_binds_its_result_to_the_state_in_its_own_clause() -> None:
+    criterion = (
+        "ac-4: review: Unlike an expired run, a pruned run's page omits the archive link. "
+        "(req: archive-link, proof: page-test)"
+    )
+    res = _assert_parser_parity(
+        _pairing_draft(_MATCHED_DEAD_LINK, criterion), factory=_blocking_factory(), feature_ids=(_RUN,)
+    )
 
     assert res.to_dict()["proof_assignments"]["uncovered"] == []
 
