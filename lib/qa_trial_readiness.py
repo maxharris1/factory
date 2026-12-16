@@ -3,15 +3,40 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import io
+import json
 import math
+import os
 import re
-from collections.abc import Mapping, Sequence
+import sqlite3
+import tarfile
+import threading
+import urllib.request
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import MappingProxyType
+from typing import Any
+from urllib.error import URLError
 
+from lib import qa_browser_evidence, qa_evidence, qa_fixture_db
 from lib.factory_md import QA_RUNNERS
-from lib.qa_capabilities import APP_SERVICES, ARTIFACTS, BROWSER, DATASTORE, FIXTURES, MEASURED
-from lib.qa_env_manifest import COMPARABLE_RECEIPT_KEYS
+from lib.qa_capabilities import APP_SERVICES, ARTIFACTS, BROWSER, DATASTORE, FIXTURES, MEASURED, UNAVAILABLE, Capability
+from lib.qa_env_manifest import (
+    COMPARABLE_RECEIPT_KEYS,
+    ClaimRequirement,
+    ScratchResources,
+    build_manifest,
+    scope_for_lane,
+)
+from lib.qa_evidence import EvidenceRefused
+from lib.qa_fixture_db import FixtureRefused
+from lib.qa_observations import Observations, ProbeJob
+from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, StorageError, lane_prefix
 from lib.qa_trial_limits import MAX_ARM_TIMEOUT_SECONDS, MAX_BUNDLE_BYTES, MAX_RESULT_BYTES, TRIAL_PROVIDERS
 from lib.redact import redact
 
@@ -46,6 +71,7 @@ __all__ = [
     "VALID_TARGETS",
     "WorkspacePaths",
     "check_pair_readiness",
+    "demonstrate_arm_readiness",
     "safe_reason",
 ]
 
@@ -617,4 +643,358 @@ def check_pair_readiness(
         fixture_digest=arms[0].fixture_digest if capable else None,
         providers=providers,
         refusals=tuple(refusals),
+    )
+
+
+_BOOT_COMMANDS: tuple[str, ...] = ("local-readiness-server",)
+_DOCTOR_COMMANDS: tuple[str, ...] = ("http-get:/healthz",)
+_RESET_COMMANDS: tuple[str, ...] = ("claim", "seed", "query", "snapshot", "restore")
+_BROWSER_PROFILE: str = "chromium-1440x900"
+_EVIDENCE_REPO: str = "factory/readiness"
+_EVIDENCE_TICKET: str = "readiness"
+_READINESS_PAGE: bytes = (
+    b'<!doctype html><html><head><title>readiness</title></head>'
+    b'<body><script>console.log("readiness-ok");</script><p>ok</p></body></html>\n'
+)
+
+
+class _ReadinessServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class _ReadinessHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == "/healthz":
+            status, content_type, body = 200, "text/plain; charset=utf-8", b"ok\n"
+        elif self.path == "/":
+            status, content_type, body = 200, "text/html; charset=utf-8", _READINESS_PAGE
+        else:
+            status, content_type, body = 404, "text/plain; charset=utf-8", b"not found\n"
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+@contextmanager
+def _readiness_service() -> Iterator[str | None]:
+    try:
+        server = _ReadinessServer(("127.0.0.1", 0), _ReadinessHandler)
+    except OSError:
+        yield None
+        return
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        yield f"http://{host}:{port}/"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def _probe_healthz(url: str, *, timeout: float) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=timeout) as response:
+        return response.status == 200
+
+
+class _ReadinessStorage:
+    def __init__(self, objects: Mapping[str, bytes]) -> None:
+        self._objects = dict(objects)
+
+    def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
+        data = self._objects.get(key)
+        if data is None:
+            return False
+        if len(data) > max_bytes:
+            raise StorageError(f"fetch {key}: exceeds {max_bytes} bytes")
+        dest.write_bytes(data)
+        return True
+
+
+def _pack_bundle(files: Mapping[str, bytes]) -> tuple[bytes, list[dict[str, object]]]:
+    buf = io.BytesIO()
+    artifacts: list[dict[str, object]] = []
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, content in sorted(files.items()):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(content))
+            artifacts.append({"path": name, "sha256": hashlib.sha256(content).hexdigest(), "size": len(content)})
+    return buf.getvalue(), artifacts
+
+
+def _demonstrate_datastore(
+    lane_root: Path, datastore_root: Path, *, lane: str, run_id: str, control_id: str, env: Mapping[str, str] | None
+) -> tuple[ResetCheck, dict[str, object] | None]:
+    seed_ok = query_ok = snapshot_ok = restore_ok = digest_matched = False
+    datastore_evidence: dict[str, object] | None = None
+    db_path = datastore_root / "fixture.sqlite"
+    effective_env = os.environ if env is None else env
+    try:
+        qa_fixture_db.check_not_production((lane_root, datastore_root, db_path), effective_env)
+        datastore_root.mkdir(parents=True, exist_ok=True)
+        handle = qa_fixture_db.claim(datastore_root, db_path.name, lane=lane, run_id=run_id, env=env)
+        seeded = [
+            {"id": 1, "control_id": control_id, "state": "seeded"},
+            {"id": 2, "control_id": control_id, "state": "ready"},
+        ]
+        with qa_fixture_db.open_readwrite(handle, env=env) as conn:
+            conn.execute(
+                "CREATE TABLE readiness_items (id INTEGER PRIMARY KEY, control_id TEXT NOT NULL, state TEXT NOT NULL)"
+            )
+            conn.executemany(
+                "INSERT INTO readiness_items (id, control_id, state) VALUES (?, ?, ?)",
+                [(row["id"], row["control_id"], row["state"]) for row in seeded],
+            )
+            conn.commit()
+        seed_ok = True
+        query_ok = qa_fixture_db.rows(handle, "readiness_items", where={"control_id": control_id}, env=env) == seeded
+        qa_fixture_db.snapshot(handle, env=env)
+        baseline = qa_fixture_db.snapshot_aggregate(handle, env=env)
+        before = qa_fixture_db.aggregate(handle, env=env)
+        snapshot_ok = baseline is not None and baseline == before
+        with qa_fixture_db.open_readwrite(handle, env=env) as conn:
+            conn.execute("UPDATE readiness_items SET state = ? WHERE id = 1", ("mutated",))
+            conn.execute(
+                "INSERT INTO readiness_items (id, control_id, state) VALUES (?, ?, ?)", (3, control_id, "extra")
+            )
+            conn.commit()
+        mutated_ok = baseline is not None and qa_fixture_db.aggregate(handle, env=env) != baseline
+        qa_fixture_db.restore(handle, env=env)
+        after = qa_fixture_db.aggregate(handle, env=env)
+        restore_ok = mutated_ok
+        digest_matched = baseline is not None and after == baseline
+        datastore_evidence = qa_fixture_db.evidence(handle, before, after)
+    except (FixtureRefused, sqlite3.Error):
+        pass
+    verified = seed_ok and query_ok and snapshot_ok and restore_ok and digest_matched
+    return (
+        ResetCheck(_RESET_COMMANDS, seed_ok, query_ok, snapshot_ok, restore_ok, digest_matched, verified),
+        datastore_evidence,
+    )
+
+
+def _demonstrate_browser(page: Any, base_url: str | None) -> tuple[BrowserCheck, dict[str, object]]:
+    goto_ok = False
+    with qa_browser_evidence.capture_action(page, "navigate") as raw_report:
+        if base_url is not None:
+            try:
+                page.goto(base_url)
+            except (OSError, URLError, HTTPException, RuntimeError):
+                goto_ok = False
+            else:
+                goto_ok = True
+    report = qa_browser_evidence.sanitize_report(raw_report)
+    observed = report["observed"]
+    console_collected = any(event.get("kind") == "console" for event in observed)
+    network_collected = any(event.get("kind") in {"response", "navigation"} for event in observed)
+    instrumentation = dict(report["instrumentation"])
+    signals_ok = all(instrumentation.get(signal) == MEASURED for signal in REQUIRED_BROWSER_SIGNALS)
+    healthy = goto_ok and console_collected and network_collected and signals_ok
+    return BrowserCheck(_BROWSER_PROFILE, instrumentation, healthy, console_collected, network_collected), report
+
+
+def _demonstrate_evidence(
+    evidence_root: Path,
+    *,
+    evidence_root_fresh: bool,
+    provider: str,
+    revision: str,
+    fixture_digest: str,
+    control_id: str,
+    run_id: str,
+    limits: TrialLimits,
+    browser_report: Mapping[str, object],
+    datastore_evidence: Mapping[str, object] | None,
+    env: Mapping[str, str] | None,
+) -> EvidenceCheck:
+    failed = EvidenceCheck(collected=False, manifest_verified=False, artifacts=())
+    if not evidence_root_fresh:
+        return failed
+    files: dict[str, bytes] = {"browser.json": (json.dumps(browser_report, sort_keys=True) + "\n").encode("utf-8")}
+    if datastore_evidence is not None:
+        files["datastore.json"] = (json.dumps(datastore_evidence, sort_keys=True) + "\n").encode("utf-8")
+    bundle_bytes, artifact_entries = _pack_bundle(files)
+    result_payload = {
+        "run_id": run_id,
+        "lane": 1,
+        "commit": revision,
+        "provider": provider,
+        "fixture_digest": fixture_digest,
+        "control_id": control_id,
+        "artifacts": artifact_entries,
+    }
+    result_bytes = (json.dumps(result_payload, sort_keys=True) + "\n").encode("utf-8")
+    if len(result_bytes) > limits.result_bytes or len(bundle_bytes) > limits.bundle_bytes:
+        return failed
+
+    prefix = lane_prefix(_EVIDENCE_REPO, run_id, 1)
+    storage = _ReadinessStorage({prefix + RESULT_NAME: result_bytes, prefix + BUNDLE_NAME: bundle_bytes})
+    effective_env = os.environ if env is None else env
+    try:
+        qa_fixture_db.check_not_production((evidence_root,), effective_env)
+        collected = qa_evidence.collect(
+            run_id, 1, storage=storage, repo=_EVIDENCE_REPO, ticket=_EVIDENCE_TICKET, root=evidence_root
+        )
+    except (EvidenceRefused, StorageError, FixtureRefused):
+        return failed
+    if not isinstance(collected, dict):
+        return failed
+
+    dest = qa_evidence.lane_dir(evidence_root, _EVIDENCE_REPO, _EVIDENCE_TICKET, run_id, 1)
+    try:
+        stored_manifest = json.loads((dest / qa_evidence.MANIFEST_NAME).read_bytes())
+    except (OSError, ValueError):
+        stored_manifest = None
+
+    manifest_verified = (
+        collected.get("mismatches") == []
+        and collected.get("provider") == provider
+        and collected.get("fixture_digest") == fixture_digest
+        and collected.get("commit") == revision
+        and isinstance(stored_manifest, dict)
+        and stored_manifest.get("commit") == revision
+        and stored_manifest.get("mismatches") == []
+    )
+    return EvidenceCheck(collected=True, manifest_verified=manifest_verified, artifacts=tuple(sorted(files)))
+
+
+def _build_readiness_manifest(
+    *,
+    provider: str,
+    lane: str,
+    run_id: str,
+    scratch_paths: tuple[str, ...],
+    cap_ok: Mapping[str, bool],
+    browser_report: Mapping[str, object],
+    datastore_evidence: Mapping[str, object] | None,
+    env: Mapping[str, str] | None,
+) -> dict[str, object]:
+    job = ProbeJob(lane=lane, run_id=run_id, runner=provider, probes=REQUIRED_CAPABILITIES)
+    observations = Observations(
+        capabilities=tuple(
+            Capability(name, MEASURED if cap_ok[name] else UNAVAILABLE) for name in REQUIRED_CAPABILITIES
+        ),
+        data=(dict(datastore_evidence),) if datastore_evidence is not None else (),
+        browser=(dict(browser_report),),
+        complete=all(cap_ok.values()),
+        diagnostics=(),
+    )
+    scratch = ScratchResources(lane=lane, run_id=run_id, paths=scratch_paths)
+    try:
+        manifest = build_manifest(
+            job,
+            observations,
+            (ClaimRequirement("arm-readiness", REQUIRED_CAPABILITIES),),
+            origin="rehearsal",
+            scratch=scratch,
+        )
+        scoped = scope_for_lane(manifest, lane=lane, run_id=run_id, runner=provider, origin="rehearsal", env=env)
+        return scoped.receipt()
+    except ValueError:
+        unavailable = {name: UNAVAILABLE for name in REQUIRED_CAPABILITIES}
+        return {
+            "origin": "rehearsal",
+            "lane": lane,
+            "run_id": run_id,
+            "runner": provider,
+            "complete": False,
+            "parity": False,
+            "capabilities": unavailable,
+            "untestable": {"arm-readiness": dict(unavailable)},
+            "missing_optional": {},
+        }
+
+
+def demonstrate_arm_readiness(
+    provider: str,
+    *,
+    revision: str,
+    fixture_digest: str,
+    grading_rules_hash: str,
+    control: ControlSpec,
+    limits: TrialLimits,
+    workspace: Path,
+    page: Any,
+    now: float,
+    env: Mapping[str, str] | None = None,
+) -> ArmReadinessReceipt:
+    """Demonstrate local arm readiness against loopback fixtures and return a fixture-origin receipt."""
+    lane = f"{provider}-readiness"
+    run_id = f"readiness-{revision[:12]}"
+    lane_root = Path(os.path.abspath(workspace)) / lane
+    datastore_root = lane_root / "db"
+    evidence_root = lane_root / "evidence"
+    evidence_root_fresh = not os.path.lexists(evidence_root)
+    timeout = min(max(float(limits.timeout_seconds), 0.1), 5.0)
+
+    boot_ok = doctor_ok = False
+    with _readiness_service() as base_url:
+        if base_url is not None:
+            boot_ok = True
+            try:
+                doctor_ok = _probe_healthz(f"{base_url}healthz", timeout=timeout)
+            except (OSError, URLError, HTTPException):
+                doctor_ok = False
+        browser_check, browser_report = _demonstrate_browser(page, base_url)
+
+    service_ready = boot_ok and doctor_ok
+    reset_check, datastore_evidence = _demonstrate_datastore(
+        lane_root, datastore_root, lane=lane, run_id=run_id, control_id=control.control_id, env=env
+    )
+    evidence_check = _demonstrate_evidence(
+        evidence_root,
+        evidence_root_fresh=evidence_root_fresh,
+        provider=provider,
+        revision=revision,
+        fixture_digest=fixture_digest,
+        control_id=control.control_id,
+        run_id=run_id,
+        limits=limits,
+        browser_report=browser_report,
+        datastore_evidence=datastore_evidence,
+        env=env,
+    )
+    cap_ok = {
+        APP_SERVICES: service_ready,
+        FIXTURES: reset_check.seed_ok and reset_check.query_ok,
+        DATASTORE: reset_check.verified,
+        BROWSER: browser_check.healthy,
+        ARTIFACTS: evidence_check.collected and evidence_check.manifest_verified and evidence_root_fresh,
+    }
+    env_manifest = _build_readiness_manifest(
+        provider=provider,
+        lane=lane,
+        run_id=run_id,
+        scratch_paths=(str(lane_root), str(datastore_root), str(evidence_root)),
+        cap_ok=cap_ok,
+        browser_report=browser_report,
+        datastore_evidence=datastore_evidence,
+        env=env,
+    )
+    return ArmReadinessReceipt(
+        provider=provider,
+        origin="fixture",
+        revision=revision,
+        fixture_digest=fixture_digest,
+        recorded_at=now,
+        control=control,
+        browser=browser_check,
+        reset=reset_check,
+        grading_rules_hash=grading_rules_hash,
+        limits=limits,
+        boot=CommandCheck(commands=_BOOT_COMMANDS, healthy=boot_ok),
+        doctor=CommandCheck(commands=_DOCTOR_COMMANDS, healthy=doctor_ok),
+        service_ready=service_ready,
+        evidence=evidence_check,
+        env_manifest=env_manifest,
+        paths=WorkspacePaths(str(lane_root), str(datastore_root), str(evidence_root), evidence_root_fresh),
     )
