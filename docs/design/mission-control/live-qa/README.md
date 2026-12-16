@@ -18,7 +18,7 @@ A dashed `+ NEW DATA` tag on a board marks a field that needed new backend work.
 
 | Board | Shows |
 |---|---|
-| `Main` | Ticket page on a live run: ticket band, run header, scrolling thread, pinned composer, side rail |
+| `Main` | Ticket page on a live run: ticket band, run header, the conversation thread, pinned composer, side rail with the Activity card |
 | `RunEnded` | Ticket page on an ended run (replay), with "How this run ended" and the pinned footer |
 | `TicketBand`, `BandSections` | The ticket band alone, and with each of its three sections open |
 | `Parts` | Every other run-view state: nudge states, thread atoms, header and control states, endings, no-thread states |
@@ -30,6 +30,14 @@ A dashed `+ NEW DATA` tag on a board marks a field that needed new backend work.
 | `RunPhone`, `RunEndedPhone` | Run views at 390 x 844: only the thread scrolls |
 | `QaPhone`, `QaLanePhone`, `QaCloudPhone` | QA views at 390 wide |
 | `TopBar`, `StatusLine`, `PixelStrip`, `NewTag` | Existing parts, unchanged |
+
+## The thread is the conversation (14 December)
+
+Max, after using the live thread: it should be what he would see as the user in the agent's own tool, the agent's output to a person, not tool calls and errors. The boards `Main`, `RunEnded`, `Parts`, `RunPhone`, `RunEndedPhone`, `QaLane` and `QaLanePhone` were redrawn for this on 14 December.
+
+- The thread holds the agent's messages (formatted: headings, lists, code, bold, links), what a person sent (a nudge as a block; pause, resume and stop as one-line markers), folded thinking, and one live status line at its end.
+- Tool calls, failed-tool output, stream errors, sub-agents and plan chapters are not thread rows. They are in the `Activity` card at the top of the rail: counts per tool kind, sub-agents, the error count with the latest error, and `show activity log`.
+- `Parts` draws every thread row kind and the Activity card's three states.
 
 ## Addresses
 

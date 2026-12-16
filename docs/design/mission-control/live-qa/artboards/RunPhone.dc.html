@@ -70,21 +70,17 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 
 <div class="scr" style="flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column-reverse; padding: 0 12px">
 <div style="padding: 8px 0 12px">
-<div class="stp" style="margin-top: 0; padding-top: 2px; border-top: 0"><span aria-hidden="true" style="width: 8px; height: 8px; background: #9ece6a"></span>Write a failing test<span style="margin-left: auto; font-weight: 400; color: #8b93b8">3m 05s</span></div>
-<p class="say" style="padding: 6px 0">The cap check reads the open-lane count before the claim is written, so two claims can both pass it. I wrote a test that makes two lanes claim at once. It fails the way the reviewer described.</p>
-<button type="button" class="grp" style="min-height: 44px; margin-top: 4px"><b style="color: #c0caf5">7 actions</b><span style="color: #f7768e">1 error</span><span style="margin-left: auto">1m 50s</span></button>
-<pre class="m" style="margin: 2px 0 0; padding: 8px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(247,118,142,.45); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; color: #a9b1d6">AssertionError: 3 lanes open on an account capped at 2
+<p class="say" style="padding: 6px 0">The cap check reads the open-lane count before the claim is written, so two claims can both pass it. I wrote a test that makes two lanes claim at once. It fails the way the reviewer described:</p>
+<pre class="m" style="margin: 2px 0 6px; padding: 8px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px #2a2e42; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; color: #a9b1d6">AssertionError: 3 lanes open on an account capped at 2
 1 failed, 48 passed in 9.41s</pre>
 
-<div class="stp"><span aria-hidden="true" style="width: 8px; height: 8px; background: #7dcfff"></span>Check the cap in one step<span style="margin-left: auto; font-weight: 400; color: #7dcfff">3m 55s</span></div>
 <p class="say" style="padding: 6px 0">I&#39;m moving the cap check inside the same transaction as the claim. One option is to change the signature and take the lock outside.</p>
 <div style="margin: 8px 0 8px 36px; padding: 10px 12px; background: #24283b; box-shadow: 0 0 0 1px #414868">
 <p class="m" style="display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0; font-size: 12px; color: #8b93b8"><b style="color: #c0caf5">maxharris1</b><span style="color: #9ece6a">delivered</span></p>
 <p style="margin: 6px 0 0; font-size: 15px">Keep the public signature of claim_account as it is. Cleffy&#39;s lane scripts call it.</p>
 </div>
 <p class="say" style="padding: 6px 0">Understood. The signature stays and the lock moves inside the function.</p>
-<button type="button" class="grp" style="min-height: 44px; margin-top: 4px"><b style="color: #c0caf5">12 actions</b><span>Read 5 · Edit 4 · command 3</span><span style="margin-left: auto">2m 31s</span></button>
-<div class="m" style="display: flex; align-items: center; gap: 10px; margin-top: 8px; padding: 9px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(125,207,255,.5); font-size: 12px"><span aria-hidden="true" style="width: 8px; height: 8px; background: #7dcfff"></span><b style="color: #7dcfff">command · running</b><span style="color: #a9b1d6">Running tests · 14s</span></div>
+<div class="m" style="display: flex; align-items: center; gap: 10px; margin-top: 10px; min-height: 28px; font-size: 12px; color: #8b93b8"><span aria-hidden="true" style="width: 8px; height: 8px; background: #7dcfff"></span><span style="color: #c0caf5">Running tests · 14s</span><span style="margin-left: auto">following live</span></div>
 </div>
 </div>
 

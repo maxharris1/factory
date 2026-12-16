@@ -44,6 +44,8 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 .scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
 .scr::-webkit-scrollbar-button{display:none}
 @supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+.nosb{scrollbar-width:none}
+.nosb::-webkit-scrollbar{display:none}
 </style>
 </helmet>
 <div style="height: 100vh; min-height: 720px; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
@@ -67,25 +69,12 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 
 <div class="scr" style="flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column-reverse; padding: 0 22px">
 <div style="padding: 6px 0 14px">
-<div style="display: flex; justify-content: flex-end"><button type="button" class="m" onClick="{{ flip }}" aria-pressed="{{ all }}" style="min-height: 28px; padding: 0; border: 0; background: transparent; color: #8b93b8; font-size: 12px; cursor: pointer">{{ flipWord }}</button></div>
-
-<div id="s1" class="stp" style="margin-top: 0; padding-top: 2px; border-top: 0"><span aria-hidden="true" style="width: 8px; height: 8px; background: #9ece6a"></span>Read the review findings<span style="margin-left: auto; font-weight: 400; color: #8b93b8">1m 12s</span></div>
-<p class="say" style="padding: 6px 0">Round 1 left two blocking findings. f-1: the pool can hand out an account that is already at its lane cap. f-2: no test covers two lanes asking at the same moment. I&#39;ll reproduce f-1 with a failing test before touching the pool.</p>
-<button type="button" class="grp" onClick="{{ g1.toggle }}" aria-expanded="{{ g1.open }}" style="margin-top: 4px"><b style="color: #c0caf5">9 actions</b><span>Read 6 · Grep 2 · command 1</span><span style="margin-left: auto">38s</span><span style="color: #8b93b8">{{ g1.word }}</span></button>
-<sc-if value="{{ g1.open }}" hint-placeholder-val="{{ false }}"><div style="background: #1a1b26"><sc-for list="{{ g1.rows }}" as="r" hint-placeholder-count="9"><div class="tl"><span style="flex: 0 0 74px; color: #c0caf5">{{ r.t }}</span><span style="flex: 1; min-width: 0; overflow-wrap: anywhere">{{ r.what }}</span><span style="color: {{ r.c }}">{{ r.s }}</span><span style="flex: 0 0 48px; text-align: right">{{ r.d }}</span></div></sc-for></div></sc-if>
-
-<div id="s2" class="stp"><span aria-hidden="true" style="width: 8px; height: 8px; background: #9ece6a"></span>Write a failing test for the lane cap<span style="margin-left: auto; font-weight: 400; color: #8b93b8">3m 05s</span></div>
-<p class="say" style="padding: 6px 0">The cap check reads the open-lane count before the claim is written, so two claims can both pass it. I wrote a test that makes two lanes claim at once. It fails the way the reviewer described.</p>
-<button type="button" class="grp" onClick="{{ g2.toggle }}" aria-expanded="{{ g2.open }}" style="margin-top: 4px"><b style="color: #c0caf5">7 actions</b><span>Read 3 · Edit 2 · command 2</span><span style="color: #f7768e">1 error</span><span style="margin-left: auto">1m 50s</span><span style="color: #8b93b8">{{ g2.word }}</span></button>
-<sc-if value="{{ g2.open }}" hint-placeholder-val="{{ false }}"><div style="background: #1a1b26"><sc-for list="{{ g2.rows }}" as="r" hint-placeholder-count="7"><div class="tl"><span style="flex: 0 0 74px; color: #c0caf5">{{ r.t }}</span><span style="flex: 1; min-width: 0; overflow-wrap: anywhere">{{ r.what }}</span><span style="color: {{ r.c }}">{{ r.s }}</span><span style="flex: 0 0 48px; text-align: right">{{ r.d }}</span></div></sc-for></div></sc-if>
-<div style="margin-top: 2px; padding: 8px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(247,118,142,.45)">
-<span class="m" style="font-size: 12px; color: #f7768e">command · Running tests · error · 12s</span>
-<pre class="m" style="margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; color: #a9b1d6">AssertionError: 3 lanes open on an account capped at 2
+<p class="say" style="padding: 6px 0">Round 1 left two blocking findings:</p>
+<ul style="margin: 0 0 6px; padding-left: 22px; font-size: 15px; line-height: 1.6"><li><b>f-1.</b> The pool can hand out an account that is already at its lane cap.</li><li><b>f-2.</b> No test covers two lanes asking at the same moment.</li></ul>
+<p class="say" style="padding: 6px 0">I&#39;ll reproduce f-1 with a test first, then fix it.</p>
+<p class="say" style="padding: 6px 0">Reproduced. The cap check reads the open-lane count before the claim is written, so two claims can both pass it. My new test makes two lanes claim at once and fails the way the reviewer described:</p>
+<pre class="m scr" style="margin: 2px 0 6px; padding: 10px 12px; background: #1a1b26; box-shadow: inset 0 0 0 1px #2a2e42; overflow-x: auto; white-space: pre; font-size: 12px; line-height: 1.6; color: #a9b1d6">AssertionError: 3 lanes open on an account capped at 2
 1 failed, 48 passed in 9.41s</pre>
-</div>
-<div class="m" style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-top: 8px; padding: 0 10px; font-size: 12px; color: #a9b1d6"><span style="color: #bb9af7">sub-agent</span><span>Explore: find all callers of claim_account</span><span style="margin-left: auto; color: #8b93b8">finished · 42s</span></div>
-
-<div id="s3" class="stp"><span aria-hidden="true" style="width: 8px; height: 8px; background: #7dcfff"></span>Check the cap and write the claim in one step<span style="margin-left: auto; font-weight: 400; color: #7dcfff">3m 55s so far</span></div>
 <button type="button" class="grp" onClick="{{ th.toggle }}" aria-expanded="{{ th.open }}" style="min-height: 28px; padding: 2px 0; background: transparent; box-shadow: none; color: #8b93b8"><span>thought for 9s</span><span style="margin-left: auto">{{ th.word }}</span></button>
 <sc-if value="{{ th.open }}" hint-placeholder-val="{{ false }}"><p class="m" style="margin: 0 0 4px; padding: 8px 10px; background: #1a1b26; font-size: 12px; line-height: 1.6; color: #8b93b8">Three callers pass their own connection. If the lock is taken outside, each of them has to change. If it is taken inside, the signature can stay. The reviewer only asked for the cap to hold.</p></sc-if>
 <p class="say" style="padding: 6px 0">I&#39;m moving the cap check inside the same transaction as the claim. Three callers pass their own connection, so one option is to change the signature and take the lock outside.</p>
@@ -94,9 +83,7 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 <p style="margin: 6px 0 0; font-size: 15px; line-height: 1.5">Keep the public signature of claim_account as it is. Cleffy&#39;s lane scripts call it.</p>
 </div></div>
 <p class="say" style="padding: 6px 0">Understood. The signature stays and the lock moves inside the function.</p>
-<button type="button" class="grp" onClick="{{ g3.toggle }}" aria-expanded="{{ g3.open }}" style="margin-top: 4px"><b style="color: #c0caf5">12 actions</b><span>Read 5 · Edit 4 · command 3</span><span style="margin-left: auto">2m 31s</span><span style="color: #8b93b8">{{ g3.word }}</span></button>
-<sc-if value="{{ g3.open }}" hint-placeholder-val="{{ false }}"><div style="background: #1a1b26"><sc-for list="{{ g3.rows }}" as="r" hint-placeholder-count="12"><div class="tl"><span style="flex: 0 0 74px; color: #c0caf5">{{ r.t }}</span><span style="flex: 1; min-width: 0; overflow-wrap: anywhere">{{ r.what }}</span><span style="color: {{ r.c }}">{{ r.s }}</span><span style="flex: 0 0 48px; text-align: right">{{ r.d }}</span></div></sc-for></div></sc-if>
-<div class="m" style="display: flex; align-items: center; gap: 10px; margin-top: 6px; padding: 7px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(125,207,255,.5); font-size: 12px"><span aria-hidden="true" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; width: 9px; height: 9px"><span style="background: {{ q.a }}"></span><span style="background: {{ q.b }}"></span><span style="background: {{ q.d }}"></span><span style="background: {{ q.c }}"></span></span><b style="color: #7dcfff">command · running</b><span style="color: #a9b1d6">Running tests · 14s</span><span style="margin-left: auto; color: #8b93b8">following live</span></div>
+<div class="m" style="display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 4px 0; font-size: 12px; color: #8b93b8"><span aria-hidden="true" style="display: grid; grid-template-columns: 4px 4px; gap: 2px"><span style="width: 4px; height: 4px; background: {{ q.a }}"></span><span style="width: 4px; height: 4px; background: {{ q.b }}"></span><span style="width: 4px; height: 4px; background: {{ q.c }}"></span><span style="width: 4px; height: 4px; background: {{ q.d }}"></span></span><span style="color: #c0caf5">Running tests · 14s</span><span style="margin-left: auto">following live</span></div>
 </div>
 </div>
 
@@ -108,6 +95,20 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 </section>
 
 <div class="scr" style="flex: 0 0 320px; min-width: 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding: 1px">
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #7dcfff"></span>Activity</span><span class="sub">28 actions</span></h2>
+<div class="kv" style="border-top: 0"><span>Read</span><b>14</b></div>
+<div class="kv"><span>Edit</span><b>6</b></div>
+<div class="kv"><span>command</span><b>6</b></div>
+<div class="kv"><span>Grep</span><b>2</b></div>
+<div class="kv"><span>sub-agents</span><b>1 finished</b></div>
+<div style="margin-top: 10px; padding: 8px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(247,118,142,.45)">
+<span class="m" style="font-size: 12px; color: #f7768e">1 error · command · 12s</span>
+<pre class="m" style="margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; color: #a9b1d6">AssertionError: 3 lanes open on an account capped at 2</pre>
+</div>
+<button type="button" class="btn" style="width: 100%; margin-top: 10px">show activity log</button>
+</section>
 
 <section class="pan">
 <h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Plan</span><span class="sub">2 of 5 done</span></h2>
@@ -132,9 +133,7 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 <div class="tile"><span class="big">184k</span><span class="m" style="font-size: 12px; color: #8b93b8">tokens in · 83% cached</span></div>
 </div>
 <div style="margin-top: 8px">
-<div class="kv"><span>tool calls</span><b>29</b></div>
 <div class="kv"><span>files touched</span><b>4</b></div>
-<div class="kv"><span>sub-agents</span><b>1 finished</b></div>
 </div>
 <details class="m" style="padding-top: 8px; border-top: 1px solid #24283b; font-size: 12px; color: #8b93b8"><summary style="cursor: pointer">run facts</summary><span style="display: block; padding-top: 6px; line-height: 1.7">9.4k tokens out · 7 commands<br>job 3f715b63 · cli 2.1.322<br>factory 6450e95 · 12 skill paths</span></details>
 </section>
