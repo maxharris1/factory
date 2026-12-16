@@ -831,7 +831,7 @@ def test_startup_receipts_are_not_checkpoints_or_results(tmp_path: Path) -> None
 
 _HTTP_SERVER = (
     "import http.server, sys\n"
-    "server = http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), http.server.SimpleHTTPRequestHandler)\n"
+    "server = http.server.HTTPServer((sys.argv[2], int(sys.argv[1])), http.server.SimpleHTTPRequestHandler)\n"
     "print('ready', flush=True)\n"
     "server.serve_forever()\n"
 )
@@ -870,13 +870,13 @@ def _posted(tmp_path: Path) -> list[str]:
     return (tmp_path / "posted").read_text().splitlines() if (tmp_path / "posted").exists() else []
 
 
-def _python_server(port: int) -> str:
-    return f"{shlex.quote(sys.executable)} -c {shlex.quote(_HTTP_SERVER)} {port}"
+def _python_server(port: int, host: str = "127.0.0.1") -> str:
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(_HTTP_SERVER)} {port} {host}"
 
 
 @contextlib.contextmanager
-def _stranger(port: int) -> Iterator[None]:
-    server = ThreadingHTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
+def _stranger(port: int, handler: type[BaseHTTPRequestHandler] = BaseHTTPRequestHandler) -> Iterator[None]:
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield
@@ -995,12 +995,90 @@ def test_replayed_boot_never_reuses_a_listener_the_lane_did_not_start(tmp_path: 
     assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
 
 
+class _HealthyStranger(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"stranger")
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def _other_loopback(port: int) -> None:
+    try:
+        socket.create_server(("127.0.0.2", port)).close()
+    except OSError:
+        pytest.skip("127.0.0.2 is not a local address here")
+
+
+def _listening(host: str, port: int) -> None:
+    for _ in range(100):
+        with contextlib.suppress(OSError), socket.create_connection((host, port), timeout=0.2):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"nothing listens on {host}:{port}")
+
+
+@pytest.mark.parametrize("lane", sorted(_LANES))
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_lane_listener_on_another_address_cannot_vouch_for_a_stranger(tmp_path: Path, runner: str, lane: str) -> None:
+    port, pid = free_port(), tmp_path / "server.pid"
+    _other_loopback(port)
+    url = f"http://127.0.0.1:{port}/"
+    boot = f"echo $$ > {pid}; exec {_python_server(port, '127.0.0.2')}"
+    brief = _startup_brief(tmp_path, runner, boot, url, ids=_LANES[lane])
+    (tmp_path / "wt").mkdir()
+    script = brief_block(brief, "Boot")
+    for old, new in {"/tmp/swarm-833": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}.items():
+        script = script.replace(old, str(new))
+    try:
+        boot_run = subprocess.Popen(
+            ["bash", "-c", script], cwd=tmp_path / "wt", env=recording_env(tmp_path), text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        _listening("127.0.0.2", port)
+        with _stranger(port, _HealthyStranger):
+            out, err = boot_run.communicate(timeout=30)
+    finally:
+        _kill(pid)
+
+    assert boot_run.returncode != 0 and "did not start" in err, (out, err)
+    assert "boot_seconds" not in out
+    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    assert _posted(tmp_path) == (["boot"] if lane == "signed" else [])
+
+
+@pytest.mark.parametrize("lane", sorted(_LANES))
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_replay_never_reuses_when_a_stranger_answers_in_front_of_the_lane(
+    tmp_path: Path, runner: str, lane: str,
+) -> None:
+    port, pid = free_port(), tmp_path / "server.pid"
+    _other_loopback(port)
+    url = f"http://127.0.0.1:{port}/"
+    boot = f"{_python_server(port, '127.0.0.2')} </dev/null >/dev/null 2>&1 & echo $! > {pid}"
+    brief = _startup_brief(tmp_path, runner, boot, url, ids=_LANES[lane])
+    try:
+        booted = _run_lane_block(brief, "Boot", tmp_path)
+        assert booted.returncode == 0, booted.stderr
+        _listening("127.0.0.2", port)
+        with _stranger(port, _HealthyStranger):
+            replayed = _run_lane_block(brief, "Boot", tmp_path)
+    finally:
+        _kill(pid)
+
+    assert replayed.returncode != 0 and "reused" not in replayed.stdout, replayed.stdout
+    assert "did not start already answers" in replayed.stderr
+    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+
+
 def test_long_cloud_lane_brief_fits_one_launch_argument(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     s3 = _s3_storage(endpoint="https://store.example")
     lab.storage.sign_upload = s3.sign_upload
     lab.storage.sign_download = s3.sign_download
-    lab.enqueue(ids=35)
+    lab.enqueue(ids=37)
     lab.tick()
 
     [lane] = lab.launched()

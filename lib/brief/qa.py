@@ -479,6 +479,7 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
     parts = urlsplit(lane.base_url)
     loopback = parts.hostname in ("127.0.0.1", "localhost", "::1")
     port = parts.port or (443 if parts.scheme == "https" else 80)
+    hosts = "127.0.0.1 ::1" if parts.hostname == "localhost" else parts.hostname
     healthy = " && ".join((
         "answers", *(('ours "$(sed -n 2p "$S/owner")"',) if loopback else ()),
         *(f"sh -c {shlex.quote(command)}" for command in lane.doctor),
@@ -494,15 +495,22 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         f"answers() {{ curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null {url} 2>/dev/null; }}",
         'stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }',
         *((
-            f"listeners() {{ {{ lsof -nP -t -iTCP:{port} -sTCP:LISTEN 2>/dev/null || "
-            f"ss -Hltnp 'sport = :{port}' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -c5-; }} | sort -u; }}",
+            f"pick() {{ awk -v h={shlex.quote(hosts)} '{{ a = $1; sub(/:[0-9]+$/, \"\", a); gsub(/\\[|\\]/, \"\", a); "
+            'sub(/%.*/, "", a); sub(/^::ffff:/, "", a); if (a == "*" || a == "0.0.0.0" || a == "::") w = w " " $2; '
+            'else if (index(" " h " ", " " a " ")) e = e " " $2 } END { print (e != "" ? e : w) }\'; }',
+            "listeners() {",
+            f"  if command -v ss >/dev/null; then ss -Hltnp 'sport = :{port}' 2>/dev/null | awk '{{ n = split($0, a, "
+            '"pid="); if (n < 2) print $4, 0; for (i = 2; i <= n; i++) { sub(/[^0-9].*/, "", a[i]); print $4, a[i] } }\' | pick',
+            f"  else lsof -nP -iTCP:{port} -sTCP:LISTEN -Fpn 2>/dev/null | awk '/^p/ {{ p = substr($0, 2) }} "
+            "/^n/ { print substr($0, 2), p }' | pick; fi",
+            "}",
             "started() {",
             '  q=$2; while [ "${q:-1}" -gt 1 ]; do',
             '    [ "$q" = "$1" ] || [ "$(ps -o pgid= -p "$q" | tr -d \' \')" = "$1" ] && return 0',
             "    q=$(ps -o ppid= -p \"$q\" | tr -d ' ')",
             "  done; return 1",
             "}",
-            'ours() { for q in $(listeners); do started "$1" "$q" && return 0; done; return 1; }',
+            'ours() { n=; for q in $(listeners); do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }',
         ) if loopback else ()),
         f'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = {owner} ]; then',
         f'  if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
@@ -905,7 +913,7 @@ def _post(link: UploadLink, path: str, *, bounded: bool = False) -> str:
     fields = "".join(f" --form-string {shlex.quote(f'{name}={value}')}" for name, value in link.fields.items())
     limits = " --connect-timeout 5 --max-time 10" if bounded else ""
     return (
-        f"curl --fail --silent --show-error{limits} --output /dev/null --write-out '%{{http_code}}'{fields} "
+        f"curl -fsS{limits} -o /dev/null -w '%{{http_code}}'{fields} "
         f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} | grep -qx '2[0-9][0-9]'"
     )
 

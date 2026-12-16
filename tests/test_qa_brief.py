@@ -358,7 +358,7 @@ def _command(line: str) -> list[str]:
 def _form_post(link: object, path: str) -> list[str]:
     fields = [part for name, value in link.fields.items() for part in ("--form-string", f"{name}={value}")]
     return [
-        "curl", "--fail", "--silent", "--show-error", "--output", "/dev/null", "--write-out", "%{http_code}",
+        "curl", "-fsS", "-o", "/dev/null", "-w", "%{http_code}",
         *fields, "-F", f"file=@{path}", link.url, "|", "grep", "-qx", "2[0-9][0-9]",
     ]
 

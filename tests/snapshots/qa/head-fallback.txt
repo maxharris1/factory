@@ -28,14 +28,18 @@ Run this block in the second worktree. It starts the boot command in the backgro
 S=/tmp/swarm-42/startup-1; mkdir -p "$S"
 answers() { curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null http://127.0.0.1:8080 2>/dev/null; }
 stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }
-listeners() { { lsof -nP -t -iTCP:8080 -sTCP:LISTEN 2>/dev/null || ss -Hltnp 'sport = :8080' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -c5-; } | sort -u; }
+pick() { awk -v h=127.0.0.1 '{ a = $1; sub(/:[0-9]+$/, "", a); gsub(/\[|\]/, "", a); sub(/%.*/, "", a); sub(/^::ffff:/, "", a); if (a == "*" || a == "0.0.0.0" || a == "::") w = w " " $2; else if (index(" " h " ", " " a " ")) e = e " " $2 } END { print (e != "" ? e : w) }'; }
+listeners() {
+  if command -v ss >/dev/null; then ss -Hltnp 'sport = :8080' 2>/dev/null | awk '{ n = split($0, a, "pid="); if (n < 2) print $4, 0; for (i = 2; i <= n; i++) { sub(/[^0-9].*/, "", a[i]); print $4, a[i] } }' | pick
+  else lsof -nP -iTCP:8080 -sTCP:LISTEN -Fpn 2>/dev/null | awk '/^p/ { p = substr($0, 2) } /^n/ { print substr($0, 2), p }' | pick; fi
+}
 started() {
   q=$2; while [ "${q:-1}" -gt 1 ]; do
     [ "$q" = "$1" ] || [ "$(ps -o pgid= -p "$q" | tr -d ' ')" = "$1" ] && return 0
     q=$(ps -o ppid= -p "$q" | tr -d ' ')
   done; return 1
 }
-ours() { for q in $(listeners); do started "$1" "$q" && return 0; done; return 1; }
+ours() { n=; for q in $(listeners); do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }
 if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = 'qa-run-7 1 1 3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6' ]; then
   if answers && ours "$(sed -n 2p "$S/owner")" && sh -c 'bash scripts/qa/doctor.sh' && sh -c 'curl --fail http://127.0.0.1:8080/health'; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi
   stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1
@@ -175,7 +179,7 @@ As soon as all scenario verdicts are final, post this checkpoint before formatti
 ````
 mkdir -p /tmp/swarm-42
 printf '%s\n' '{"run_id": "qa-run-7", "lane": 1, "commit": "3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6"}' > /tmp/swarm-42/verdict-1.json
-curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/verdict.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/verdict-1.json https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]'
+curl -fsS -o /dev/null -w '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/verdict.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/verdict-1.json https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]'
 ````
 
 ## Result file
@@ -276,9 +280,9 @@ Right after the verdict checkpoint, write `/tmp/swarm-42/worker-1/result.json` i
 Post `result.json` first, then pack the worker folder into one bundle outside it and post the bundle. Run this chain as one command; it stops on the first failure (including any non-2xx upload) and exits non-zero. If it fails, rerun it:
 
 ````
-curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-1/result.json https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]' &&
+curl -fsS -o /dev/null -w '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-1/result.json https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]' &&
 tar -czf /tmp/swarm-42/bundle-1.tar.gz -C /tmp/swarm-42/worker-1 . &&
-curl --fail --silent --show-error --output /dev/null --write-out '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-1.tar.gz https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]'
+curl -fsS -o /dev/null -w '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-1.tar.gz https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]'
 ````
 
 Leave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. Do optional work only after both posts succeed (such as a final health check or removing the scratch folder).
