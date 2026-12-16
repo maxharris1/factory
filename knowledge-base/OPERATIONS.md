@@ -25,6 +25,15 @@ pass tests. It omits criterion prose from the general preview and the rendered
 brief from combined `--handoffs` output. Run `--handoffs` on the draft alone
 to inspect the full proposed brief locally.
 
+## Explain a QA runner choice
+
+Use the [routing explainer](../scripts/qa_routing_explain.py) with a trusted
+`factory.md` and a standalone SQLite snapshot. It compares requested QA shares
+with the project gate and predicted primary for a new ticket. Without
+`qa.allocation`, the first runner in `qa.runners` takes priority even when
+[another harness has a larger saved share](../tests/test_qa_routing_explain.py).
+A prediction cannot establish which runner or model actually served a lane.
+
 ## Triage a slow QA lane
 
 | Observed fact | Check next |
