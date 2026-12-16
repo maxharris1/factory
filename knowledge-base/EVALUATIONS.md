@@ -271,6 +271,21 @@ round supersedes the attempt. Tied times, colliding head prefixes and competing
 reviews can make the link ambiguous. Work still awaiting a ready or review at
 the cutoff is right-censored.
 
+For each linked return, [classify_fix_evidence](../lib/eval_fix_outcomes.py)
+looks up frozen verifier inputs by normalized project, PR and ready comment ID.
+It records a posted pass, a reference to a declared receipt and a verified
+result separately. One finding can have a verified result while the round
+still lacks proof for another.
+
+The [proof matrix](../tests/test_eval_fix_outcomes.py) distinguishes an absent
+delta from an unusable one, such as a malformed section or one with no fixes.
+For a usable delta, `verified_current_revision` requires a passing fix for
+every blocking code finding (`f-<n>`) and verified receipts on the linked
+review head. Criterion lines (`ac-<n>`) require no fix entry. A criterion
+alone or a brief-only review earns no code credit. Partial coverage or stale
+proof counts as `present_without_verified_pass`. An otherwise complete claim
+with missing verifier inputs stays `unknown`.
+
 ## Repeatable checks
 
 From the repository root with the project's test dependencies installed, run

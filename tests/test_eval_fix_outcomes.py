@@ -1,11 +1,17 @@
+import hashlib
+import json
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime
 from itertools import permutations
 
 import pytest
 
-from lib.eval_fix_outcomes import HandoffRecord, link_review_returns
+from lib.eval_fix_outcomes import HandoffRecord, VerifierInput, classify_fix_evidence, link_review_returns
+from lib.evidence import CriteriaEvidence, Criterion
+from lib.evidence.receipt import EvidenceReceipt
 from lib.handoff import format_header
+from lib.handoff_check import FixDelta, HandoffDelta, ReusedReceiptRef, delta_to_record, format_handoff_delta
+from lib.intent_snapshot import freeze
 
 A, B, C = (letter * 40 for letter in "abc")
 
@@ -129,3 +135,154 @@ def test_join_matrix_counts_each_return_once_across_prs():
     assert result.total_returns == 6
     assert result.eligible_returns == result.unmatched == result.superseded == result.ambiguous == 1
     assert result.right_censored == 2
+
+
+INTENT = freeze(CriteriaEvidence("12", None, "issue", None, "", (Criterion("ac-1", "Retry once"),), None))
+ARTIFACT = b"test_retry passed"
+RECEIPT = EvidenceReceipt(
+    issue_key=INTENT.issue_key, intent_revision=INTENT.revision, requirement_id=INTENT.requirements[0].id,
+    tested_head=B, claim="Retry once", observation="Passed", environment="local", kind="test-result",
+    object_key="results/retry", sha256=hashlib.sha256(ARTIFACT).hexdigest(), expires_at=20,
+)
+PASS = FixDelta("f-1", "Limit retries", "pass", B, (RECEIPT.object_key,))
+INLINE = HandoffDelta(fixes=(PASS,), receipts=(RECEIPT,))
+REF = ReusedReceiptRef(RECEIPT.object_key, RECEIPT.sha256, RECEIPT.requirement_id)
+REUSED = HandoffDelta(fixes=(PASS,), reused_receipts=(REF,))
+VERIFIER = VerifierInput(snapshot=INTENT, fetch={RECEIPT.object_key: ARTIFACT}.get, now=10)
+CODE = "- [blocking] f-1: Retry loop"
+BRIEF = "- [blocking] f-2: Owner: brief. Clarify retry limit"
+
+
+def proof_link(delta, blockers=CODE, **fields):
+    revise = review(1, "REVISE", A, "1/3", **fields)
+    build = ready(2, B[:8])
+    section = delta if isinstance(delta, str) else format_handoff_delta(delta)
+    records = [
+        replace(revise, body=revise.body + "\n" + blockers),
+        replace(build, body=build.body + "\n" + section),
+        review(3),
+    ]
+    return link_review_returns(records, cutoff=4).linked[0]
+
+
+def classify(delta, verifier=VERIFIER, blockers=CODE, **fields):
+    link = proof_link(delta, blockers, **fields)
+    return classify_fix_evidence(link, verifier_inputs={("org/repo", 1, "2"): verifier})
+
+
+@pytest.mark.parametrize(("delta", "category", "posted", "referenced", "verified"), [
+    ("", "absent", False, False, False),
+    ("> ## Handoff delta\n> example", "absent", False, False, False),
+    (f"````\n{format_handoff_delta(INLINE)}````", "absent", False, False, False),
+    ("## Handoff delta\n```json\n{\n```", "unusable", False, False, False),
+    (format_handoff_delta(INLINE) * 2, "unusable", False, False, False),
+    (replace(INLINE, fixes=()), "unusable", False, False, False),
+    (replace(INLINE, fixes=(replace(PASS, result="bogus"),)), "unusable", False, False, False),
+    (replace(INLINE, fixes=(replace(PASS, result="fail"),)), "present_without_verified_pass", False, True, False),
+    (replace(INLINE, fixes=(replace(PASS, receipts=()),)), "present_without_verified_pass", True, False, False),
+    (replace(INLINE, receipts=()), "present_without_verified_pass", True, False, False),
+    (INLINE, "verified_current_revision", True, True, True),
+])
+def test_proof_matrix_observations(delta, category, posted, referenced, verified):
+    result = classify(delta)
+    assert result.category == category
+    assert (result.posted_pass, result.has_receipt_ref, result.verified_result) == (posted, referenced, verified)
+
+
+def test_proof_matrix_null_references_leave_a_pass_unsupported():
+    payload = delta_to_record(INLINE)
+    payload["fixes"][0]["receipts"] = None
+    result = classify(f"## Handoff delta\n```json\n{json.dumps(payload)}\n```")
+    assert result.category == "present_without_verified_pass"
+    assert result.posted_pass and not result.has_receipt_ref and not result.verified_result
+
+
+def test_proof_matrix_one_verified_receipt_cannot_cover_another():
+    second = replace(RECEIPT, object_key="results/backoff")
+    fix = replace(PASS, receipts=(RECEIPT.object_key, second.object_key))
+    result = classify(HandoffDelta(fixes=(fix,), receipts=(RECEIPT, second)))
+    assert result.category == "present_without_verified_pass"
+    assert result.has_receipt_ref and not result.verified_result
+
+
+@pytest.mark.parametrize(("delta", "verifier"), [
+    (INLINE, replace(VERIFIER, snapshot=None)),
+    (INLINE, replace(VERIFIER, fetch=None)),
+    (INLINE, replace(VERIFIER, now=None)),
+    (REUSED, VERIFIER),
+])
+def test_proof_matrix_missing_inputs(delta, verifier):
+    link = proof_link(delta)
+    for inputs in (None, {("org/repo", 1, "3"): VERIFIER}, {("org/repo", 1, "2"): verifier}):
+        result = classify_fix_evidence(link, verifier_inputs=inputs)
+        assert result.category == "unknown"
+        assert result.posted_pass and result.has_receipt_ref and not result.verified_result
+
+
+def test_proof_matrix_reuse_requires_a_matching_lookup():
+    assert classify(REUSED, replace(VERIFIER, known_receipts=(RECEIPT,))).category == "verified_current_revision"
+    for lookup in ({}, (replace(RECEIPT, sha256="0" * 64),)):
+        result = classify(REUSED, replace(VERIFIER, known_receipts=lookup))
+        assert result.category == "present_without_verified_pass"
+        assert result.has_receipt_ref and not result.verified_result
+
+
+@pytest.mark.parametrize(("delta", "verifier"), [
+    (INLINE, replace(VERIFIER, fetch={}.get)),
+    (INLINE, replace(VERIFIER, fetch=lambda _: b"changed")),
+    (INLINE, replace(VERIFIER, now=20)),
+    (replace(INLINE, receipts=(replace(RECEIPT, intent_revision="e" * 16),)), VERIFIER),
+    (replace(INLINE, receipts=(replace(RECEIPT, intent_revision="e" * 16),)), replace(VERIFIER, now=None)),
+    (replace(REUSED, reused_receipts=(replace(REF, intent_revision="e" * 16),)), VERIFIER),
+    (replace(INLINE, receipts=(replace(RECEIPT, requirement_id="req-" + "0" * 12),)), VERIFIER),
+    (replace(INLINE, receipts=(replace(RECEIPT, tested_head=A),)), VerifierInput()),
+    (replace(INLINE, fixes=(replace(PASS, evidence_revision=A),)), VERIFIER),
+    (replace(REUSED, reused_receipts=(replace(REF, tested_head=A),)), VerifierInput()),
+    (replace(INLINE, fixes=(replace(PASS, evidence_revision=B[:8] + "a" * 32),),
+             receipts=(replace(RECEIPT, tested_head=B[:8] + "a" * 32),)), VERIFIER),
+])
+def test_proof_matrix_rejects_invalid_or_stale_proof(delta, verifier):
+    result = classify(delta, verifier)
+    assert result.category == "present_without_verified_pass"
+    assert result.posted_pass and result.has_receipt_ref and not result.verified_result
+
+
+@pytest.mark.parametrize("status", ["unmet", "unverified", "unsatisfiable"])
+def test_proof_matrix_criteria_do_not_require_fix_entries(status):
+    blockers = f"- ac-1: {status}. Owner: review. Retry still loops.\n{CODE}"
+    assert classify(INLINE, blockers=blockers).category == "verified_current_revision"
+    assert classify(INLINE, VerifierInput(), blockers).category == "unknown"
+    partial = blockers + "\n- [blocking] f-2: Backoff"
+    assert classify(INLINE, blockers=partial).category == "present_without_verified_pass"
+
+
+def test_proof_matrix_criterion_alone_cannot_earn_fix_credit():
+    delta = replace(INLINE, fixes=(replace(PASS, finding="ac-1"),))
+    assert classify(delta, blockers="- ac-1: unmet").category == "present_without_verified_pass"
+
+
+def test_proof_matrix_covers_all_code_findings():
+    blockers = CODE + "\n- [blocking] f-2: Backoff"
+    assert classify(INLINE, VerifierInput(), blockers).category == "present_without_verified_pass"
+    partial = classify(INLINE, blockers=blockers)
+    assert partial.verified_result and partial.category == "present_without_verified_pass"
+    second = replace(PASS, finding="f-2")
+    for result in ("fail", "blocked", "unverified"):
+        delta = replace(INLINE, fixes=(PASS, replace(second, result=result)))
+        assert classify(delta, blockers=blockers).category == "present_without_verified_pass"
+    assert classify(replace(INLINE, fixes=(PASS, second)), blockers=blockers).category == "verified_current_revision"
+    assert classify(INLINE, blockers="").category == "present_without_verified_pass"
+
+
+def test_proof_matrix_separates_brief_only_and_mixed_reviews():
+    brief_fix = replace(PASS, finding="f-2")
+    brief_delta = replace(INLINE, fixes=(brief_fix,))
+    brief = classify(brief_delta, blockers=BRIEF)
+    assert brief.work_kind == "brief_only" and brief.category == "present_without_verified_pass"
+    assert classify("", blockers="- ac-1: unsatisfiable", unsat="ac-1").work_kind == "brief_only"
+    assert classify("", blockers=BRIEF + "\n- ac-1: unmet").work_kind == "code_fix"
+    mixed = CODE + "\n" + BRIEF
+    assert classify(brief_delta, blockers=mixed).category == "present_without_verified_pass"
+    delta = replace(INLINE, fixes=(PASS, replace(brief_fix, result="blocked", receipts=())))
+    result = classify(delta, blockers=mixed)
+    assert result.work_kind == "code_fix" and result.category == "verified_current_revision"
