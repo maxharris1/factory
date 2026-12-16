@@ -612,6 +612,10 @@ def _pool_member(record: Mapping[str, object]) -> str | None:
     return value if isinstance(value, str) and POOL_MEMBER.fullmatch(value) else None
 
 
+def _without_pool_member(record: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in record.items() if key != "pool_member"}
+
+
 def _lane_record(session_record: Mapping[str, object]) -> dict[str, object]:
     return {key: value for key, value in session_record.items() if key != "state"}
 
@@ -1311,6 +1315,7 @@ class ClaudeCloudRunner:
         ]
 
     def _saved_lane(self, lane_id: str) -> Launched | None:
+        observing = self.config.pool_observation
         saved = _read_json(self._lane_marker(lane_id))
         if saved.get("lane_id") == lane_id:
             agent_id = saved.get("agent_id")
@@ -1321,8 +1326,13 @@ class ClaudeCloudRunner:
                 if isinstance(config_dir, str) and config_dir:
                     with self._lock(self._session_lock(agent_id)):
                         if not session_marker.exists():
-                            _write_json_if_absent(session_marker, {**saved, "state": "running"})
-                return Launched(agent_id=agent_id, url=url, served_by=_pool_member(saved))
+                            rebuilt = saved if observing else _without_pool_member(saved)
+                            _write_json_if_absent(session_marker, {**rebuilt, "state": "running"})
+                member = _pool_member(saved) if observing else None
+                session = _read_json(session_marker)
+                if session and _pool_member(session) != member:
+                    member = None
+                return Launched(agent_id=agent_id, url=url, served_by=member)
         sessions_dir = self._sessions_dir()
         if sessions_dir.is_dir():
             for marker in sorted(sessions_dir.glob("*.json")):
@@ -1332,6 +1342,8 @@ class ClaudeCloudRunner:
                 agent_id = record.get("agent_id")
                 url = record.get("url")
                 if isinstance(agent_id, str) and isinstance(url, str) and agent_id and url:
+                    if not observing:
+                        record = _without_pool_member(record)
                     adopted = Launched(agent_id=agent_id, url=url, served_by=_pool_member(record))
                     _write_json_atomic(self._lane_marker(lane_id), _lane_record(record))
                     return adopted

@@ -4070,6 +4070,60 @@ def test_adopted_lane_keeps_proven_label_or_stays_unknown(tmp_path: Path) -> Non
         assert (ended["state"], ended["pool_member"]) == ("ended", label)
 
 
+def _set_pool_member(marker: Path, label: str | None) -> None:
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    record.pop("pool_member", None)
+    if label is not None:
+        record["pool_member"] = label
+    marker.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize("lost", ["none", "lane", "session"])
+def test_adopted_lane_is_unknown_and_copies_no_label_once_observation_is_disabled(
+    tmp_path: Path, lost: str
+) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, _ = _observing_runner(tmp_path, "local", _pool(syn_a=account_a, syn_b=account_b), _states(**B_FIRST))
+        lane = _lane(environment="qa-pool")
+        launched = runner.launch(lane)
+        assert launched.served_by == _synthetic_labels(runner, "syn-a", "syn-b")["syn-b"]
+        if lost == "lane":
+            runner._lane_marker(lane.lane_id).unlink()
+        elif lost == "session":
+            runner._session_marker(launched.agent_id).unlink()
+        runner.config = replace(runner.config, pool_observation=False)
+
+        adopted = _fresh(runner).launch(lane)
+
+        assert (adopted.agent_id, adopted.url) == (launched.agent_id, launched.url)
+        assert adopted.served_by is None
+        rebuilt = {"lane": runner._lane_marker(lane.lane_id), "session": runner._session_marker(launched.agent_id)}
+        if lost != "none":
+            assert "pool_member" not in json.loads(rebuilt[lost].read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("conflict", ["other-label", "session-missing-label", "lane-missing-label"])
+def test_adopted_lane_is_unknown_when_its_markers_disagree(tmp_path: Path, conflict: str) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, _ = _observing_runner(tmp_path, "local", _pool(syn_a=account_a, syn_b=account_b), _states(**B_FIRST))
+        lane = _lane(environment="qa-pool")
+        launched = runner.launch(lane)
+        labels = _synthetic_labels(runner, "syn-a", "syn-b")
+        assert launched.served_by == labels["syn-b"]
+        lane_marker, session_marker = runner._lane_marker(lane.lane_id), runner._session_marker(launched.agent_id)
+        if conflict == "other-label":
+            _set_pool_member(session_marker, labels["syn-a"])
+        elif conflict == "session-missing-label":
+            _set_pool_member(session_marker, None)
+        else:
+            _set_pool_member(lane_marker, None)
+
+        adopted = _fresh(runner).launch(lane)
+
+        assert (adopted.agent_id, adopted.url) == (launched.agent_id, launched.url)
+        assert adopted.served_by is None
+
+
 @pytest.mark.parametrize("case", ["kept", "legacy-receipt", "changed-membership"])
 def test_remote_receipt_replay_keeps_the_proven_label_or_stays_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
