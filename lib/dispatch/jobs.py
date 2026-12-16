@@ -33,6 +33,7 @@ from lib.dispatch.constants import (
     SETTLE_CLEARS,
     STACK_PARENT_CLOSED,
     STUCK_WAKE_FAILURE_LIMIT,
+    UPDATE_FAILURES_TO_STOP,
     _ABANDONED_JOB_DETAIL,
 )
 from lib.dispatch.decisions import explicit_choice, record_decisions
@@ -64,7 +65,7 @@ from lib.dispatch.helpers import (
     routing_after_failover,
 )
 from lib.dispatch.qa import _carried_report
-from lib.dispatch.retry import _cancelled_slot_held, _has_running_job
+from lib.dispatch.retry import _cancelled_slot_held, _harness_job_active, _has_running_job
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     BaseMismatch,
@@ -202,6 +203,31 @@ def _superseded(row: Mapping[str, Any], rows: list[dict[str, Any]]) -> bool:
         and other["handoff_comment_id"] is not None
         for other in rows
     )
+
+
+def _retargeted_merge_only_detail(
+    job: Job,
+    ticket: TrackedTicket,
+    head: str,
+    *,
+    held_update: bool,
+) -> str | None:
+    base_detail = _retry_detail(job)
+    try:
+        context = json.loads(base_detail) if base_detail else {}
+    except ValueError:
+        return base_detail
+    if not isinstance(context, dict):
+        return base_detail
+    base = ticket.factory.base_branch
+    context["head"] = head
+    context["instruction"] = (
+        f"The approved PR is {ticket.mergeable_state} against {base} "
+        f"while it waits for an ok: merge {base} in."
+        if held_update
+        else f"The PR conflicts with {base}, so GitHub ran no CI on {head}: merge {base} in."
+    )
+    return json.dumps(context, separators=(",", ":"), sort_keys=True)
 
 
 class JobsMixin:
@@ -1400,11 +1426,16 @@ class JobsMixin:
                 "the PR targets another base; no T6 retry until it is retargeted",
             )
             return
-        queue_owned = (
+        merge_only_fix = (
             job.request.action == "fix"
             and _merge_only(job.request.detail)
+        )
+        queue_owned = (
+            merge_only_fix
             and self._queue_owns_base_updates(job.request.repo, job.request.ticket_id)
         )
+        if merge_only_fix and not queue_owned and self._reconcile_failed_merge_only(job, polled):
+            return
         if not queue_owned and lagging is not None:
             self._lagging_handled(job, lagging)
             return
@@ -2101,6 +2132,184 @@ class JobsMixin:
             self._record_job_event(connection, job, "retry-skipped", detail, now)
             connection.commit()
         self._log_job_event(job, "retry-skipped", detail)
+
+    def _skip_merge_only_retry(self, job: Job, detail: str) -> None:
+        now = self.queue.now()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            release_link_dropped(connection, job.id)
+            changed = connection.execute(
+                """
+                UPDATE jobs SET failure_handled = 1
+                WHERE id = ? AND state = 'failed' AND failure_handled = 0
+                """,
+                (job.id,),
+            ).rowcount
+            if changed != 1:
+                connection.commit()
+                return
+            self._record_job_event(connection, job, "retry-skipped", detail, now)
+            connection.commit()
+        self._log_job_event(job, "retry-skipped", detail)
+
+    def _reconcile_failed_merge_only(self, job: Job, polled: TrackedTicket | None) -> bool:
+        """Reconcile a failed merge-only fix against the observed PR head before
+        any T6 requeue or retry replays the old head."""
+        if polled is None or job.request.head is None or polled.current_head is None:
+            return False
+        key = (job.request.repo.lower(), job.request.ticket_id)
+        current_head = polled.current_head
+        same_head = _matching_head(job.request.head, current_head) is not None
+        with self._connect() as connection:
+            active = _harness_job_active(connection, key)
+            held_update = self.retry._is_held_base_update(connection, polled, job)
+            if same_head:
+                already_repaired = (
+                    self._existing_conflict_repair(
+                        connection, polled, current_head, done_only=True
+                    )
+                    is not None
+                )
+            else:
+                already_repaired = False
+                existing = self._existing_conflict_repair(
+                    connection, polled, current_head, done_only=False
+                )
+                ci = polled.ci.get(current_head)
+                eligible = (
+                    polled.mergeable_state in ("dirty", "behind")
+                    and not self._queue_owns_base_updates(
+                        polled.repo, polled.ticket_id, connection=connection
+                    )
+                    if held_update
+                    else self._needs_conflict_base_update(
+                        polled, current_head, ci, connection=connection
+                    )
+                )
+                prior_repairs = (
+                    0 if held_update else self._consecutive_base_updates(connection, polled)
+                )
+        if same_head:
+            if active or already_repaired:
+                reason = (
+                    f"another harness job is active on {current_head[:12]}; "
+                    "no T6 retry merge-only fix"
+                    if active
+                    else f"head {current_head[:12]} already has a completed conflict repair; "
+                    "no T6 retry merge-only fix"
+                )
+                self._skip_merge_only_retry(job, reason)
+                return True
+            return False
+        if active or existing is not None:
+            detail = (
+                f"head {job.request.head[:12]} was replaced by {current_head[:12]} "
+                f"({'active harness job' if active else 'existing conflict repair'}); "
+                "no T6 retry merge-only fix"
+            )
+            self._skip_merge_only_retry(job, detail)
+            return True
+        ci_decided = ci is not None and ci.status in ("success", "failure")
+        mergeability_unknown = polled.mergeable_state in (None, "unknown")
+        if not eligible:
+            if (
+                mergeability_unknown
+                and not ci_decided
+                and (held_update or ci is None or not ci.reported)
+                and (held_update or polled.no_ci_base is None)
+            ):
+                self._record_job_event_once(
+                    job,
+                    "retry-deferred",
+                    f"head {job.request.head[:12]} moved to {current_head[:12]} "
+                    "with mergeability unknown; T6 waits before deciding whether to repair",
+                )
+                return True
+            self._skip_merge_only_retry(
+                job,
+                f"head {job.request.head[:12]} was replaced by {current_head[:12]} "
+                f"(mergeable_state={polled.mergeable_state or 'unknown'}); "
+                "no T6 retry merge-only fix",
+            )
+            return True
+        if not held_update and prior_repairs >= UPDATE_FAILURES_TO_STOP:
+            self._mark_stuck_and_wake(
+                repo=polled.repo,
+                ticket_id=polled.ticket_id,
+                source_comment_id=job.request.source_comment_id,
+                timeout_seconds=polled.job_timeout_minutes * 60,
+                reason="base-update-failed-2",
+                detail=self._project_wake_detail(
+                    polled,
+                    f"merge-only base update left the PR conflicting after "
+                    f"{UPDATE_FAILURES_TO_STOP} consecutive repairs; latest head {current_head}",
+                ),
+            )
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                release_link_dropped(connection, job.id)
+                connection.execute(
+                    "UPDATE jobs SET failure_handled = 1 WHERE id = ? AND state = 'failed' AND failure_handled = 0",
+                    (job.id,),
+                )
+                connection.commit()
+            return True
+        if job.request.attempt != 1:
+            self._mark_stuck_and_wake(
+                repo=job.request.repo,
+                ticket_id=job.request.ticket_id,
+                source_comment_id=job.request.source_comment_id,
+                timeout_seconds=job.request.timeout_seconds,
+                reason="job-failed-2",
+                detail=json.dumps(
+                    {
+                        "project_bot": _detail_project_bot(job.request.detail),
+                        "detail": f"{job.request.action} job failed twice",
+                        "job_id": job.id,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ),
+            )
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                release_link_dropped(connection, job.id)
+                connection.execute(
+                    "UPDATE jobs SET failure_handled = 1 WHERE id = ? AND state = 'failed' AND failure_handled = 0",
+                    (job.id,),
+                )
+                connection.commit()
+            return True
+        generation = job.request.generation + 1
+        request = JobRequest(
+            repo=job.request.repo,
+            ticket_id=job.request.ticket_id,
+            action=job.request.action,
+            recipient=job.request.recipient,
+            source_comment_id=job.request.source_comment_id,
+            timeout_seconds=job.request.timeout_seconds,
+            generation=generation,
+            attempt=2,
+            head=current_head,
+            detail=_retargeted_merge_only_detail(
+                job, polled, current_head, held_update=held_update
+            ),
+        )
+        try:
+            request = self._retarget_disabled_retry(job, request, polled)
+        except RoutingConfigError as error:
+            self._defer_routing_unavailable(error)
+            return True
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            release_link_dropped(connection, job.id)
+            connection.commit()
+        self.queue.enqueue_retry(
+            job.id,
+            request,
+            dedupe_key=f"t6-retry:{job.id}:g{generation}",
+        )
+        return True
 
     def _is_advisory_evidence_job(
         self, job: Job, ticket: TrackedTicket | None = None

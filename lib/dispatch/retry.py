@@ -1303,6 +1303,70 @@ class RetryCoordinator:
                     connection, ticket, comment, reason, job, "retried-stranded-posted",
                     at=self.queue.now(),
                 ), state
+            if job.request.action == "fix" and _merge_only(job.request.detail) and (
+                self.port._queue_owns_base_updates(
+                    ticket.repo, ticket.ticket_id, connection=connection
+                )
+                or (
+                    job.request.head is not None
+                    and ticket.current_head is not None
+                    and _matching_head(job.request.head, ticket.current_head) is None
+                )
+            ):
+                held_update = self._is_held_base_update(connection, ticket, job)
+                refusal = self._base_update_retry_refusal(
+                    connection, ticket, target=job, held_update=held_update
+                )
+                connection.execute(
+                    "UPDATE jobs SET failure_handled = 1 WHERE id = ? AND state = 'failed'",
+                    (job.id,),
+                )
+                if refusal is not None:
+                    self.port._record_job_event(
+                        connection,
+                        job,
+                        "retry-skipped",
+                        f"stranded merge-only fix at {(job.request.head or 'none')[:12]} "
+                        f"skipped at {(ticket.current_head or 'none')[:12]} ({refusal})",
+                        now,
+                    )
+                    return record_retry(
+                        connection, ticket, comment, reason, None, refusal, at=now
+                    ), state
+                generation = (int(row["generation"]) if row is not None else job.request.generation) + 1
+                replay_state = _replay_state(
+                    job, None if row is None else row["workflow_state"]
+                )
+                if row is not None:
+                    connection.execute(
+                        "UPDATE ticket_state SET generation = ? WHERE repo = ? AND ticket_id = ?",
+                        (generation, *key),
+                    )
+                request = self._retry_request(
+                    connection,
+                    ticket,
+                    comment,
+                    row if row is not None else {"stuck_reason": reason, "review_round": 0},
+                    "replay",
+                    job,
+                    generation,
+                    0,
+                    replay_state,
+                    reason=reason,
+                    prior_attempts=prior_attempts,
+                    memory=memory,
+                )
+                assert request is not None
+                retargeted, _ = self.port._enqueue_step(
+                    connection,
+                    ticket,
+                    comment,
+                    request,
+                    dedupe_key=f"retry:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}",
+                )
+                return record_retry(
+                    connection, ticket, comment, reason, retargeted, "queued-retry-fix", at=now
+                ), replay_state
             requeued = requeue_link_drop(
                 connection, job.id, now=now, reason=f"retry {comment.id}: {detail}"
             )
