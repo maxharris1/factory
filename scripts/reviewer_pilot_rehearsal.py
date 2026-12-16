@@ -43,12 +43,14 @@ _SIMULATED_MARKERS = {
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_JSON_FIELD = re.compile(r'("[A-Za-z0-9_]*_sha256"\s*:\s*)"[0-9a-f]{64}"')
 _ABS_PATH_RE = re.compile(
-    r"(?:^|[\s\"'=:(\[])(?:/(?:Users|home|tmp|var|private|opt|etc|root|Volumes|dev)/|[A-Za-z]:\\)"
+    r"(?:^|[\s\"'=:(\[,{])(?:\\?/+(?:[A-Za-z0-9._~-]+(?:/[^\s\"'<>]*)*|(?=$|[\s\"'<>)\],}]))"
+    r"|[A-Za-z]:[\\/]|\\{2,}[A-Za-z0-9._-]+\\)"
     r"|file://|reviewer-pilot-rehearsal-|rehearsal-worker-"
 )
 _RAW_PAYLOAD_RE = re.compile(r"diff --git |^@@ |Price item \d+|stale proof", re.MULTILINE)
 TICKETS = {"7": ("billing", "codex"), "8": ("billing", "codex"), "9": ("cart", "claude"),
            "10": ("calibration-control", "codex")}
+BLINDED_RULINGS = {"7": "approve", "8": "approve", "9": "approve", "10": "approve"}
 CALIBRATION = ("10",)
 _GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Rehearsal",
             "GIT_AUTHOR_EMAIL": "rehearsal@example.org", "GIT_COMMITTER_NAME": "Rehearsal",
@@ -296,6 +298,20 @@ def _recorded_verdicts(events: Sequence[dict]) -> list[str]:
     ]
 
 
+def _blinded_rulings(plan: reviewer_pilot.PilotPlan) -> dict[str, str]:
+    return {ticket: BLINDED_RULINGS[ticket] for _, (ticket, _) in plan.primary_by_case.items()}
+
+
+def _derive_disposition(primary_label: str, ruling: str) -> tuple[str, bool]:
+    if primary_label == ruling:
+        return "correct", False
+    if primary_label == "approve" and ruling == "block":
+        return "false-approval", True
+    if primary_label == "block" and ruling == "approve":
+        return "false-block", False
+    raise ValueError(f"unsupported verdict pair: {primary_label!r}, {ruling!r}")
+
+
 def _synthetic_outcomes(
     fixture: Fixture, plan: reviewer_pilot.PilotPlan, events: Sequence[dict],
 ) -> tuple[dict, dict[str, tuple[dict, dict]]]:
@@ -303,12 +319,15 @@ def _synthetic_outcomes(
         row["case_id"]: row["record"]["verdict"]
         for row in events if row.get("event") == "settle" and isinstance(row.get("record"), dict)
     }
+    rulings = _blinded_rulings(plan)
     rows, post_ship, judgments = [], [], {}
     for case_id, (ticket, primary_harness) in sorted(plan.primary_by_case.items(), key=lambda item: int(item[1][0])):
         route = f"{primary_harness}/{MODELS[primary_harness]}"
         scope = {"project": PROJECT, "role": "reviewer", "risk": "low", "task_class": "feature", "work_key": ticket}
         primary_verdict = "revise" if ticket == "8" and secondary.get(case_id) == "approve" else "approve"
         primary_label = "block" if primary_verdict == "revise" else "approve"
+        ruling = rulings[ticket]
+        disp, material_miss = _derive_disposition(primary_label, ruling)
         rows.extend([
             {**scope, "attempt": 1, "at": START, "assigned_route": route, "status": "assigned",
              "attempt_id": f"a-{ticket}", "model_version": "rehearsal-m1", "prompt_version": "rehearsal-p1",
@@ -321,8 +340,8 @@ def _synthetic_outcomes(
             "project": PROJECT, "work_key": ticket, "source": "clean-shipped", "shipped_at": SHIPPED,
             "reviewed_head": fixture.head,
         })
-        export_label = {"case_id": case_id, "family": "xai", "blinded": True, "verdict": primary_label,
-                        "disposition": "correct", "material_miss": False}
+        export_label = {"case_id": case_id, "family": "xai", "blinded": True, "verdict": ruling,
+                        "disposition": disp, "material_miss": material_miss}
         judgments[ticket] = (export_label, {**export_label, "judged_at": JUDGED, "reviewed_head": fixture.head})
     return {"rows": rows, "post_ship": post_ship}, judgments
 
@@ -593,10 +612,24 @@ def _check_adjudication(
     )
 
     judged_rows = exp_evidence["judgments"]
+    expected_rulings = _blinded_rulings(plan)
+    primary_labels = {
+        row["work_key"]: ("block" if row["first_review_verdict"] == "revise" else "approve")
+        for row in outcomes["rows"]
+        if row.get("status") == "complete" and row.get("first_review_verdict") in ("approve", "revise")
+    }
     expected_coverage = {"agreements": {"required": 1, "judged": 1}, "disagreements": {"required": 1, "judged": 1}}
     blinded_ok = (
         len(judged_rows) == 2
-        and all(row["family"] == "xai" and row["blinded"] is True for row in judged_rows)
+        and all(
+            row["family"] == "xai"
+            and row["blinded"] is True
+            and row["verdict"] == expected_rulings.get(row["work_key"])
+            and row["work_key"] in primary_labels
+            and (row["disposition"], row["material_miss"])
+            == _derive_disposition(primary_labels[row["work_key"]], row["verdict"])
+            for row in judged_rows
+        )
         and exported["coverage"] == expected_coverage
         and exported["shadow_pairs"] == 2
     )

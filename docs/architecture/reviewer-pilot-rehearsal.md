@@ -40,7 +40,7 @@ Each check reports a boolean in `controls`; any `false` entry is listed in
 | `missing_judgment` | Omitting a blinded judgment leaves a disagreement coverage gap and causes `route_trial_report.build` and `reviewer_pilot_preflight.preflight` to `withhold` without synthesizing a judgment. |
 | `nonreturn` | A timeout (`incomplete`) and a malformed stream (`failed`) record no verdict, no shadow pair and no synthesized approval. |
 | `repeat_run` | Re-running `reviewer_pilot.run` on the completed pilot directory skips with `duplicate_case`, makes zero adapter calls and leaves `ledger.jsonl` byte-identical. |
-| `blinded_adjudication` | Complete blinded `family="xai"` judgments cover both the agreeing pair and the disagreeing pair. |
+| `blinded_adjudication` | Complete blinded `family="xai"` judgments use case-pinned rulings independent of both reviewer arms, derive each disposition by comparing the primary verdict against the ruling, and cover both the agreeing pair and the disagreeing pair. |
 | `adjudication_replay` | `reviewer_pilot.export`, `route_trial_report.build` and `reviewer_pilot_preflight.preflight` produce matching recomputable aggregate counts in both forward and reversed input order. |
 
 ## Report schema and exit codes
