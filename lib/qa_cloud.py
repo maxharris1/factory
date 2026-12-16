@@ -2305,12 +2305,11 @@ class QaWorker:
                 self._reconcile_timeout(plan, row, previous, row.result)
             return
 
-        local_only = previous is not None or row.reason == "timeout-no-result-intake"
         if stopped and row.reason != "timeout-no-result-intake":
             self._mark_final_intake(row, "timeout-no-result-intake")
-        observed, partial = self._observe_deadline(plan, row, local_only=local_only)
-        if observed == "no-result" or (stopped and observed == "unread"):
-            observed = self._observe_deadline_checkpoint(plan, row, fallback=previous or observed)
+        observed, partial = self._observe_deadline(plan, row)
+        if observed == "no-result":
+            observed = self._observe_deadline_checkpoint(plan, row)
 
         if not stopped:
             self._mark_timeout_stop_unconfirmed(row, observed, result=partial)
@@ -2324,9 +2323,9 @@ class QaWorker:
         if stopped:
             self._reconcile_timeout(plan, row, observed, partial)
 
-    def _observe_deadline(self, plan: RunPlan, row: LaneRow, *, local_only: bool) -> tuple[str, dict | None]:
+    def _observe_deadline(self, plan: RunPlan, row: LaneRow) -> tuple[str, dict | None]:
         try:
-            found = self._intake(plan, row, deadline=True, local_only=local_only)
+            found = self._intake(plan, row, deadline=True)
         except StorageError as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
             return "unread", None
@@ -2352,7 +2351,7 @@ class QaWorker:
             return "bundle", None
         return "no-result", None
 
-    def _observe_deadline_checkpoint(self, plan: RunPlan, row: LaneRow, *, fallback: str) -> str:
+    def _observe_deadline_checkpoint(self, plan: RunPlan, row: LaneRow) -> str:
         try:
             if verdict_checkpoint(
                 row.run_id, row.lane_no, row.commit, storage=self.storage(plan.repo), repo=plan.repo,
@@ -2362,7 +2361,7 @@ class QaWorker:
             return "empty"
         except StorageError as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
-            return fallback
+            return "no-result"
         except EvidenceRefused as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
             return "refused"
@@ -2398,9 +2397,11 @@ class QaWorker:
     ) -> None:
         with self.queue.connect() as connection:
             connection.execute(
-                "UPDATE qa_lanes SET reason = ?, result = ? WHERE lane_id = ? AND state = 'running'",
+                "UPDATE qa_lanes SET reason = ?, result = CASE WHEN ? THEN result ELSE ? END "
+                "WHERE lane_id = ? AND state = 'running'",
                 (
                     f"{TIMEOUT_STOP_UNCONFIRMED_PREFIX}{observed}",
+                    observed == "unread",
                     None if result is None else json.dumps(result, sort_keys=True),
                     row.lane_id,
                 ),
@@ -2832,14 +2833,10 @@ class QaWorker:
         except Exception as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: stop failed: {type(exc).__name__}")
 
-    def _intake(
-        self, plan: RunPlan, row: LaneRow, *, deadline: bool = False, local_only: bool = False
-    ) -> dict | PendingBundle | None:
+    def _intake(self, plan: RunPlan, row: LaneRow, *, deadline: bool = False) -> dict | PendingBundle | None:
         folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
         if folder.exists():
             return stored(folder)
-        if local_only:
-            return PendingBundle(row.result) if row.result is not None else None
         storage = self.storage(plan.repo)
         result_at: float | None = None
         parsed_result: dict | None = None
@@ -2868,25 +2865,31 @@ class QaWorker:
                     )
 
         try:
-            return collect(
+            found = collect(
                 row.run_id, row.lane_no, storage=storage, repo=plan.repo, ticket=plan.ticket,
                 root=plan.evidence_root, on_result=observed_result,
                 versions=timely_versions() if deadline else None, confirm=timely_versions if deadline else None,
             )
+            if deadline and found is None and row.result is not None:
+                return PendingBundle(row.result)
+            return found
         except (EvidenceRefused, StorageError) as exc:
+            if result_at is not None:
+                self._progress(row, Milestone.CHECKPOINT, result_at)
             if deadline and isinstance(exc, StorageError):
+                version_changed = len(listed) > 1 and listed[0] != listed[-1]
                 unconfirmed.update((BUNDLE_NAME,) if result_at is not None else (RESULT_NAME, BUNDLE_NAME))
                 if listed:
                     # A version that vanished before its fetch shows only in a fresh listing.
                     with suppress(StorageError):
                         timely_versions()
-            if result_at is not None:
-                self._progress(row, Milestone.CHECKPOINT, result_at)
-                if deadline and isinstance(exc, StorageError) and parsed_result is not None:
+                rejected = parsed_result is not None and rejection(row, parsed_result, plan.qa.verify) is not None
+                if version_changed or rejected:
                     self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
-                    return PendingBundle(parsed_result)
+                    partial = parsed_result if parsed_result is not None else row.result
+                    return PendingBundle(partial) if partial is not None else None
             elif (
-                isinstance(exc, EvidenceRefused)
+                result_at is None and isinstance(exc, EvidenceRefused)
                 and self.progress is not None
                 and self._gets_checkpoints(row.runner)
             ):
