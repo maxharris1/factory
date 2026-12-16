@@ -1177,7 +1177,7 @@ FIXTURE_POLL_INTERVAL = 0.02
 _NET_ERROR_RE = re.compile(r"\bnet::(ERR_[A-Z0-9_]{1,48})\b")
 
 
-class BrowserFixtureError(RuntimeError):
+class BrowserFixtureError(AssertionError):
     def __init__(self, stage: str, category: str) -> None:
         self.stage = stage
         self.category = category
@@ -1185,6 +1185,7 @@ class BrowserFixtureError(RuntimeError):
 
 
 def _navigation_error_category(error_text: object) -> str:
+    __tracebackhide__ = True
     if isinstance(error_text, str):
         match = _NET_ERROR_RE.search(error_text)
         if match is not None:
@@ -1193,21 +1194,18 @@ def _navigation_error_category(error_text: object) -> str:
 
 
 def _status_class_category(link_class: object) -> str:
+    __tracebackhide__ = True
     tokens = set(link_class.split()) if isinstance(link_class, str) else set()
-    if "lost" in tokens:
-        return "link-lost"
-    if "stale" in tokens:
-        return "link-stale"
+    if "link" in tokens and "lost" in tokens:
+        return "link lost"
+    if "link" in tokens and "stale" in tokens:
+        return "link stale"
     return "unexpected-status-state"
-
-
-class _LoopbackFixtureServer(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
 
 
 @contextlib.contextmanager
 def _serve_html_fixture(html: str):
+    __tracebackhide__ = True
     body = html.encode("utf-8")
     token = secrets.token_hex(8)
     route = f"/fixture-{token}.html"
@@ -1234,7 +1232,7 @@ def _serve_html_fixture(html: str):
             self.send_header("Connection", "close")
             self.end_headers()
 
-    server = _LoopbackFixtureServer(("127.0.0.1", 0), Handler)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(
         target=server.serve_forever,
         kwargs={"poll_interval": 0.02},
@@ -1251,6 +1249,7 @@ def _serve_html_fixture(html: str):
 
 
 def _fixture_probe_script(url: str, *, require_live_link: bool) -> str:
+    __tracebackhide__ = True
     expected = json.dumps(url)
     if not require_live_link:
         return (
@@ -1366,6 +1365,7 @@ class Browser:
         timeout: float = FIXTURE_LOAD_TIMEOUT,
         poll_interval: float = FIXTURE_POLL_INTERVAL,
     ) -> None:
+        __tracebackhide__ = True
         with self._serve_fixture(html) as url:
             # Chrome will not size a window below 500px wide.
             self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
@@ -1423,6 +1423,7 @@ class Browser:
         timeout: float = FIXTURE_LOAD_TIMEOUT,
         poll_interval: float = FIXTURE_POLL_INTERVAL,
     ) -> None:
+        __tracebackhide__ = True
         self._open_fixture(
             html, width, height, require_live_link=True, timeout=timeout, poll_interval=poll_interval
         )
@@ -1436,6 +1437,7 @@ class Browser:
         timeout: float = FIXTURE_LOAD_TIMEOUT,
         poll_interval: float = FIXTURE_POLL_INTERVAL,
     ) -> None:
+        __tracebackhide__ = True
         self._open_fixture(
             html, width, height, require_live_link=False, timeout=timeout, poll_interval=poll_interval
         )

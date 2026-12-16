@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import socket
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -850,10 +853,12 @@ def _log_load(browser: Browser, snapshot: dict, width: int, script: bool) -> Non
         browser.open(_page_with_status_stub(snapshot, "tickets.html"), width)
         return
     from lib.dashboard_page import app_css
-    html = render_pages(snapshot)["tickets.html"].replace(
-        '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
+    browser.open_static(
+        render_pages(snapshot)["tickets.html"].replace(
+            '<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1
+        ),
+        width,
     )
-    browser.open_static(html, width)
 
 
 LOG_ROWS = """[].map.call(document.querySelectorAll('#mc-tk-log-body .mc-tk-log-row'), function (row) {
@@ -941,7 +946,6 @@ class _FakeBrowser(Browser):
         states: list[object] | None = None,
         fetch_on_navigate: bool = False,
     ) -> None:
-        self.calls: list[tuple[str, dict[str, object]]] = []
         self.evals: list[str] = []
         self.navigated_urls: list[str] = []
         self.fetched_bodies: list[str] = []
@@ -950,7 +954,6 @@ class _FakeBrowser(Browser):
         self._fetch_on_navigate = fetch_on_navigate
 
     def call(self, method: str, **params: object) -> dict:
-        self.calls.append((method, params))
         if method == "Page.navigate":
             url = str(params["url"])
             self.navigated_urls.append(url)
@@ -1198,3 +1201,144 @@ def test_browser_open_waits_for_delayed_status_and_fonts_stub_in_chromium(monkey
         _assert_fixture_server_closed(seen_urls[-1])
     finally:
         browser.close()
+
+
+@pytest.mark.parametrize(
+    ("link_class", "expected_category", "secret"),
+    [
+        ("link stale SECRET_STALE_TOKEN", "link stale", "SECRET_STALE_TOKEN"),
+        ("link lost SECRET_LOST_TOKEN", "link lost", "SECRET_LOST_TOKEN"),
+    ],
+)
+def test_browser_open_stale_and_lost_status_preserve_assertion_error_contract(
+    link_class: str,
+    expected_category: str,
+    secret: str,
+) -> None:
+    fake = _FakeBrowser(
+        nav_result={"frameId": "f1"},
+        states=[
+            {
+                "matched": True,
+                "errorPage": False,
+                "readyState": "complete",
+                "hasLink": True,
+                "linkClass": link_class,
+                "fonts": "ready",
+            },
+        ],
+    )
+    started = time.monotonic()
+    with pytest.raises(AssertionError, match=expected_category) as exc_info:
+        fake.open("<!doctype html><html><body>SECRET_STATUS_BODY</body></html>", 1440, timeout=5.0, poll_interval=0.01)
+    assert time.monotonic() - started < 1.0
+    assert len(fake.evals) == 1
+    assert isinstance(exc_info.value, BrowserFixtureError)
+    assert (exc_info.value.stage, exc_info.value.category) == ("shell", expected_category)
+    _assert_safe_fixture_error(
+        str(exc_info.value),
+        url=fake.navigated_urls[0],
+        forbidden=(secret, "SECRET_STATUS_BODY"),
+    )
+    _assert_fixture_server_closed(fake.navigated_urls[0])
+
+
+def _run_pytest_failure_report(tmp_path: Path, body: str) -> str:
+    test_file = tmp_path / "test_fixture_failure_report.py"
+    test_file.write_text(body, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "ORCH_DB"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-c", "pytest.ini", "-p", "no:cacheprovider", "-l", str(test_file)],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+    return proc.stdout + proc.stderr
+
+
+def test_browser_open_pytest_failure_report_hides_page_content_paths_and_address(tmp_path: Path) -> None:
+    report = _run_pytest_failure_report(
+        tmp_path,
+        """
+from tests.test_dashboard_activity import _FakeBrowser
+
+
+def _markup():
+    return "<body>" + "REVIEW_" + "CANARY</body>"
+
+
+def _nav_error():
+    return {"errorText": "net::ERR_FAILED " + "/private/" + "secret/page.html " + "http://127.0.0.1" + ":9999/tok"}
+
+
+def _unexpected_state():
+    return [{"matched": True, "errorPage": False, "readyState": "complete", "hasLink": True, "linkClass": "link " + "SECRET_" + "CLASS", "fonts": "idle"}]
+
+
+def _stale_state():
+    return [{"matched": True, "errorPage": False, "readyState": "complete", "hasLink": True, "linkClass": "link stale " + "SECRET_" + "STALE", "fonts": "idle"}]
+
+
+def test_nav_failure():
+    _FakeBrowser(nav_result=_nav_error()).open(_markup(), 800)
+
+
+def test_missing_link_open():
+    _FakeBrowser(states=[{"matched": True, "errorPage": False, "readyState": "complete", "hasLink": False, "linkClass": None, "fonts": "idle"}]).open(_markup(), 800)
+
+
+def test_missing_link_open_static():
+    _FakeBrowser(states=[{"matched": True, "errorPage": False, "readyState": "complete", "hasLink": False, "linkClass": None, "fonts": "idle"}]).open_static(_markup(), 800)
+
+
+def test_unexpected_status():
+    _FakeBrowser(states=_unexpected_state()).open(_markup(), 800)
+
+
+def test_stale_status():
+    _FakeBrowser(states=_stale_state()).open(_markup(), 800)
+""",
+    )
+    assert "browser fixture setup failed at navigation: net::ERR_FAILED" in report
+    assert "browser fixture setup failed at shell: missing-status-element" in report
+    assert "browser fixture setup failed at shell: unexpected-status-state" in report
+    assert "browser fixture setup failed at shell: link stale" in report
+    for forbidden in (
+        "REVIEW_CANARY",
+        "SECRET_CLASS",
+        "SECRET_STALE",
+        "/private/secret/page.html",
+        "http://127.0.0.1:",
+        "/fixture-",
+        "file://",
+        "chrome-error://",
+    ):
+        assert forbidden not in report, (forbidden, report)
+
+
+@needs_chrome
+def test_browser_open_chromium_pytest_failure_report_hides_page_content(tmp_path: Path) -> None:
+    report = _run_pytest_failure_report(
+        tmp_path,
+        """
+from tests.dashboard_test_support import Browser
+
+
+def _markup():
+    return "<!doctype html><html><body>" + "CHROME_" + "CANARY</body></html>"
+
+
+def test_missing_link_chromium():
+    browser = Browser()
+    try:
+        browser.open(_markup(), 800, timeout=5.0, poll_interval=0.02)
+    finally:
+        browser.close()
+""",
+    )
+    assert "browser fixture setup failed at shell: missing-status-element" in report
+    for forbidden in ("CHROME_CANARY", "http://127.0.0.1:", "/fixture-", "file://", "chrome-error://"):
+        assert forbidden not in report, (forbidden, report)
