@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(ROOT))
+
+from lib.factory_md import QA_RUNNERS, QaConfig, load_factory_md
+from lib.qa_runner_policy import assignment_unit, decide_qa_runner
+from lib.role_router import KNOWN_HARNESSES, ROUTING_PATH, RoutingConfig, load_routing_yml
+from lib.routing_settings import live_routing
+
+
+def _runners(qa: QaConfig | None) -> list[dict]:
+    rows = []
+    cloud = {name.removesuffix("-cloud"): name for name in QA_RUNNERS if name.endswith("-cloud")}
+    configured = qa.runners if qa else ()
+    weights = dict(qa.allocation.weights) if qa and qa.allocation else {}
+    for position, runner in enumerate(configured, 1):
+        if weights:
+            eligibility = "eligible" if weights[runner.name] else "fallback"
+        elif position == 1:
+            eligibility = "primary"
+        else:
+            eligibility = "shootout" if qa and qa.shootout else "fallback"
+        harness = runner.name.removesuffix("-cloud")
+        rows.append({
+            "harness": harness if harness in cloud else None,
+            "runner": runner.name, "position": position, "eligibility": eligibility, "model": "unknown",
+        })
+    for harness in KNOWN_HARNESSES:
+        name = cloud.get(harness)
+        if any(runner.name == name for runner in configured):
+            continue
+        rows.append({
+            "harness": harness, "runner": name, "position": None,
+            "eligibility": "not-configured" if name else "unsupported", "model": "unknown",
+        })
+    return rows
+
+
+def _prediction(qa: QaConfig | None, repo: str, ticket: str) -> dict:
+    decision = decide_qa_runner(qa, repo, ticket)
+    if decision:
+        return {"primary": decision.selected, "fallbacks": [runner.name for runner in decision.fallbacks]}
+    if not qa:
+        return {"primary": None, "fallbacks": []}
+    return {
+        "primary": qa.runners[0].name,
+        "fallbacks": [] if qa.shootout else [runner.name for runner in qa.runners[1:]],
+    }
+
+
+def explain(
+    qa: QaConfig | None, routing: RoutingConfig, connection: sqlite3.Connection, repo: str, tickets: list[str],
+) -> dict:
+    _, table = live_routing(connection, routing)
+    requested = {entry.harness: round(entry.share * 100) for entry in table.qa if entry.harness in KNOWN_HARNESSES}
+    policy = "qa.runners order" if qa else "disabled"
+    if qa and qa.allocation:
+        policy = f"qa.allocation r{qa.allocation.revision}"
+    return {
+        "requested": {"source": f"routing v{table.version}" if requested else "defaults", "percent": requested},
+        "policy": policy,
+        "blocking": qa.gate if qa else "disabled",
+        "note": "The saved QA shares do not select the cloud QA runner.",
+        "runners": _runners(qa),
+        "tickets": [{"prediction": _prediction(qa, repo, ticket)} for ticket in tickets],
+    }
+
+
+def _text(report: dict) -> str:
+    requested = report["requested"]
+    shares = ", ".join(f"{name} {value}%" for name, value in requested["percent"].items())
+    lines = [
+        f"Requested QA shares ({requested['source']}): {shares or 'none'}",
+        report["note"],
+        f"Policy: {report['policy']} | qa.gate: {report['blocking']}",
+    ]
+    for row in report["runners"]:
+        prefix = f"{row['position']}. " if row["position"] else ""
+        name = row["runner"] or row["harness"]
+        model = f" (model {row['model']})" if row["position"] else ""
+        lines.append(f"{prefix}{name}: {row['eligibility']}{model}")
+    for index, ticket in enumerate(report["tickets"], 1):
+        prediction = ticket["prediction"]
+        fallbacks = ", ".join(prediction["fallbacks"]) or "none"
+        lines.append(f"Ticket {index} predicted primary: {prediction['primary'] or 'none'} | fallbacks: {fallbacks}")
+    return "\n".join(lines)
+
+
+class SnapshotError(ValueError):
+    pass
+
+
+def _snapshot(path: Path) -> sqlite3.Connection:
+    path = path.resolve(strict=True)
+    live = os.getenv("ORCH_DB")
+    if live and Path(live).exists() and path.samefile(live):
+        raise SnapshotError("refusing ORCH_DB, supply a disposable snapshot")
+    if not path.is_file() or not path.stat().st_size:
+        raise SnapshotError("expected a nonempty SQLite snapshot")
+    if any(Path(f"{path}-{suffix}").exists() for suffix in ("wal", "shm", "journal")):
+        raise SnapshotError("supply a standalone SQLite backup without sidecar files")
+    return sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Explain new QA runner assignments offline from trusted config.")
+    parser.add_argument("--factory-md", type=Path, required=True)
+    parser.add_argument("--routing", type=Path, default=ROOT / ROUTING_PATH)
+    parser.add_argument("--db", type=Path, required=True, help="Standalone SQLite snapshot, never the worker database")
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--ticket", required=True, action="append", help="Repeat for up to 20 new tickets")
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    args = parser.parse_args(argv)
+    if len(args.ticket) > 20:
+        parser.error("at most 20 tickets")
+    try:
+        for ticket in args.ticket:
+            assignment_unit(args.repo, ticket)
+    except ValueError:
+        parser.error("invalid repository or ticket")
+    try:
+        factory, _ = load_factory_md(args.factory_md)
+        routing, _ = load_routing_yml(args.routing)
+    except (OSError, ValueError):
+        parser.error("cannot read project or routing configuration")
+    if not factory or not routing:
+        parser.error("invalid project or routing configuration")
+    try:
+        with closing(_snapshot(args.db)) as connection:
+            connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            report = explain(factory.qa, routing, connection, args.repo, args.ticket)
+    except SnapshotError as exc:
+        parser.error(str(exc))
+    except ValueError:
+        parser.error("invalid QA allocation")
+    except (OSError, sqlite3.Error):
+        parser.error("cannot read SQLite snapshot")
+    print(json.dumps(report) if args.format == "json" else _text(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
