@@ -918,6 +918,129 @@ def test_startup_unknown_reasons_and_observer_states() -> None:
         assert diag.intervals["doctor"] == unreached_reason
 
 
+_STARTUP_PATH = (
+    (Milestone.RUNNER_ACCEPTED, 10.0),
+    (Milestone.FIRST_ACTIVITY, 12.0),
+    (Milestone.CHECKOUT_STARTED, 13.0),
+    (Milestone.CHECKOUT_DONE, 16.0),
+    (Milestone.BOOT_STARTED, 17.0),
+    (Milestone.APP_READY, 21.0),
+)
+
+
+def test_recorder_isolates_wrong_attempt_startup_milestones(tmp_path: Path) -> None:
+    recorder = ProgressRecorder(tmp_path, log=lambda _: None)
+    first = _attempt(runner="claude-cloud")
+    for milestone, ts in _STARTUP_PATH:
+        recorder.record(first, milestone, ts)
+    first_path = recorder.path_for(first)
+    first_bytes = first_path.read_bytes()
+
+    second = dataclasses.replace(first, attempt=2)
+    for milestone, ts in (
+        (Milestone.RUNNER_ACCEPTED, 40.0),
+        (Milestone.CHECKOUT_STARTED, 41.0),
+        (Milestone.CHECKOUT_DONE, 43.0),
+        (Milestone.BOOT_STARTED, 44.0),
+        (Milestone.APP_READY, 50.0),
+        (Milestone.DOCTOR_FAILED, 52.5),
+    ):
+        recorder.record(second, milestone, ts)
+
+    assert recorder.path_for(second).name == "lane-1-2.json"
+    assert first_path.read_bytes() == first_bytes
+    first_diag = diagnose(recorder.load(first))
+    assert first_diag.stage == "ready-without-doctor"
+    assert first_diag.intervals["checkout"] == 3.0
+    assert first_diag.intervals["boot"] == 4.0
+    assert first_diag.intervals["doctor"] == "unknown:not-reached"
+    second_diag = diagnose(recorder.load(second))
+    assert second_diag.stage == "doctor-failed"
+    assert (second_diag.intervals["checkout"], second_diag.intervals["boot"], second_diag.intervals["doctor"]) == (
+        2.0, 6.0, 2.5,
+    )
+
+    assert observe(recorder.load(first), second, Milestone.DOCTOR_PASSED, 60.0) == recorder.load(first)
+
+    for foreign in (
+        dataclasses.replace(first, run_id="run-2"),
+        dataclasses.replace(first, runner="cursor-cloud"),
+    ):
+        logs: list[str] = []
+        first_path.write_bytes(first_bytes)
+        foreign_progress = LaneProgress(attempt=foreign)
+        for milestone, ts in (*_STARTUP_PATH, (Milestone.DOCTOR_PASSED, 23.0)):
+            foreign_progress = observe(foreign_progress, foreign, milestone, ts)
+        ProgressRecorder(tmp_path).save(foreign_progress)
+
+        loaded = ProgressRecorder(tmp_path, log=logs.append).load(first)
+
+        assert logs == ["qa progress: ignoring invalid file for lane-1 attempt 1: stored attempt does not match"]
+        assert loaded == LaneProgress(attempt=first)
+        diag = diagnose(loaded)
+        assert diag.stage == "no-runner-response"
+        assert {diag.intervals[k] for k in ("checkout", "boot", "doctor")} == {"unknown:not-reported"}
+
+        resumed = ProgressRecorder(tmp_path, log=logs.append).record(first, Milestone.CHECKPOINT, 30.0)
+        assert resumed.observed == {Milestone.CHECKPOINT: 30.0}
+        assert diagnose(resumed).intervals["doctor"] == "unknown:not-reported"
+
+
+_LEGACY = "legacy"
+_PARITY_RECORDS: dict[str, tuple[tuple[Milestone, float], ...]] = {
+    _LEGACY: ((Milestone.CHECKPOINT, 30.0), (Milestone.BUNDLE, 34.0)),
+    "healthy": (*_STARTUP_PATH, (Milestone.DOCTOR_PASSED, 23.0), (Milestone.CHECKPOINT, 30.0), (Milestone.BUNDLE, 34.0)),
+    "failed": (
+        *_STARTUP_PATH, (Milestone.DOCTOR_FAILED, 22.0), (Milestone.DOCTOR_PASSED, 26.0), (Milestone.BUNDLE, 34.0),
+    ),
+    "blocked": (*_STARTUP_PATH, (Milestone.DOCTOR_FAILED, 22.0), (Milestone.BUNDLE, 34.0)),
+}
+_PARITY_EXPECTED: dict[str, dict[str, object]] = {
+    _LEGACY: {"checkout": "unknown:not-reported", "boot": "unknown:not-reported", "doctor": "unknown:not-reported",
+              "checkpoint→bundle": 4.0},
+    "healthy": {"checkout": 3.0, "boot": 4.0, "doctor": 2.0, "checkpoint→bundle": 4.0},
+    "failed": {"checkout": 3.0, "boot": 4.0, "doctor": 5.0, "checkpoint→bundle": "unknown:implied"},
+    "blocked": {"checkout": 3.0, "boot": 4.0, "doctor": "unknown:implied", "checkpoint→bundle": "unknown:implied"},
+}
+
+
+def _parity_recorder(root: Path, attempt: Attempt, record: str) -> ProgressRecorder:
+    recorder = ProgressRecorder(root)
+    if record == _LEGACY:
+        recorder.path_for(attempt).parent.mkdir(parents=True, exist_ok=True)
+        payload = {"lane_id": attempt.lane_id, "run_id": attempt.run_id, "attempt": attempt.attempt,
+                   "runner": attempt.runner, "reached": "RUNNER_ACCEPTED", "observed": {"RUNNER_ACCEPTED": 10.0}}
+        assert set(payload) == LEGACY_SERIALIZED_KEYS
+        recorder.path_for(attempt).write_text(json.dumps(payload), encoding="utf-8")
+    for milestone, ts in _PARITY_RECORDS[record]:
+        recorder.record(attempt, milestone, ts)
+    return recorder
+
+
+@pytest.mark.parametrize("record", sorted(_PARITY_RECORDS))
+def test_recorder_parity_for_legacy_healthy_failed_and_blocked_records(tmp_path: Path, record: str) -> None:
+    attempt = _attempt(runner="claude-cloud")
+    pure = LaneProgress(attempt=attempt, observer=None if record == _LEGACY else "available")
+    for milestone, ts in ((Milestone.RUNNER_ACCEPTED, 10.0),) * (record == _LEGACY) + _PARITY_RECORDS[record]:
+        pure = observe(pure, attempt, milestone, ts)
+
+    recorder = _parity_recorder(tmp_path / "a", attempt, record)
+    twin = _parity_recorder(tmp_path / "b", attempt, record)
+    reloaded = ProgressRecorder(tmp_path / "a").load(attempt)
+
+    assert reloaded == pure
+    assert diagnose(reloaded) == diagnose(pure)
+    path = recorder.path_for(attempt)
+    assert path.read_bytes() == twin.path_for(attempt).read_bytes()
+    before, inode = path.read_bytes(), path.stat().st_ino
+    for milestone, ts in _PARITY_RECORDS[record]:
+        recorder.record(attempt, milestone, ts)
+    assert (path.read_bytes(), path.stat().st_ino) == (before, inode)
+    diag = diagnose(pure)
+    assert diag.stage == "handover-complete"
+    assert {k: diag.intervals[k] for k in _PARITY_EXPECTED[record]} == _PARITY_EXPECTED[record]
+
+
 @pytest.mark.parametrize(
     ("runner", "activity_observable"),
     [
