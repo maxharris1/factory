@@ -64,7 +64,7 @@ _NOTE = (
 )
 
 
-RETENTION = 7 * 86400.0
+RETENTION = 30 * 86400.0
 CLOSED_STATES = ("merged", "done", "abandoned")
 _LANE = re.compile(r"lane-[1-9][0-9]*")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

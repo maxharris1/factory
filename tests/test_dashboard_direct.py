@@ -669,6 +669,7 @@ def test_qa_run_details_cache_revalidates_expiry_retention_pruning_and_supersess
         cache_exp.close()
 
     # 2. Closed-ticket retention window expiring while cached invalidates cached proof.
+    assert qa_evidence.RETENTION == 30 * 86400
     db_ret = tmp_path / "ret.db"
     trd._seed(db_ret, detail={"live": trd.LIVE[:1]})
     with contextlib.closing(sqlite3.connect(db_ret)) as connection:
