@@ -30,6 +30,13 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
 - **Evidence storage** holds the proof. A dashboard summary, private checkpoint
   and playable stream have separate availability. Both [cloud runners](../tests/test_qa_cloud.py)
   record private checkpoint times without enabling [dashboard playback](../docs/architecture/qa.md).
+  In private and full collection, the [worker](../lib/qa_cloud.py) validates
+  startup receipts against the lane attempt and tested commit. Until a scenario
+  checkpoint appears, it records the first confirmed activity and the latest
+  startup step seen in each poll. A poll that confirms a checkpoint records only
+  that milestone and preserves earlier observations. [Restart and polling tests](../tests/test_qa_cloud.py)
+  cover unknown durations between steps first seen together. Startup receipts
+  cannot satisfy a scenario or pass a lane.
   After bucket deletion, [run detail](../tests/test_qa_run_detail.py) and the
   [dashboard](../tests/test_dashboard.py) still link retained local evidence.
   A folder with only manifests and lane results counts as pruned.

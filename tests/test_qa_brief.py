@@ -1191,6 +1191,12 @@ def test_https_loopback_answer_is_never_credited_to_the_lane(tmp_path: Path) -> 
 
 
 _REUSE = [getattr(socket, "SO_REUSEPORT", None), socket.SO_REUSEADDR]
+_ACCEPT_REQUEST = (
+    "    c, _ = s.accept()\n"
+    "    with c.makefile('rb') as request:\n"
+    "        for line in request:\n"
+    "            if line == b'\\r\\n': break\n"
+)
 _V6_LANE = (
     "import socket, sys\n"
     "s = socket.socket(socket.AF_INET6)\n"
@@ -1198,7 +1204,8 @@ _V6_LANE = (
     "for o in (socket.SO_REUSEADDR, socket.SO_REUSEPORT): s.setsockopt(socket.SOL_SOCKET, o, 1)\n"
     "s.bind(('::', int(sys.argv[1]))); s.listen(8)\n"
     "while True:\n"
-    "    c, _ = s.accept(); c.recv(4096); open(sys.argv[2], 'a').write('hit\\n')\n"
+    f"{_ACCEPT_REQUEST}"
+    "    open(sys.argv[2], 'a').write('hit\\n')\n"
     "    c.sendall(b'HTTP/1.0 200 OK\\r\\nContent-Length: 0\\r\\n\\r\\n'); c.close()\n"
 )
 _ARMING_DIAL = (
@@ -1209,6 +1216,13 @@ _ARMING_DIAL = (
     'fi\n'
     'exec "$REAL_BASH" "$@"\n'
 )
+
+
+def _read_request(conn: socket.socket) -> None:
+    with conn.makefile("rb") as request:
+        for line in request:
+            if line == b"\r\n":
+                break
 
 
 class _TransientStranger:
@@ -1246,7 +1260,7 @@ class _TransientStranger:
             with conn:
                 conn.settimeout(5)
                 with suppress(OSError):
-                    conn.recv(4096)
+                    _read_request(conn)
                     conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
                     self.served += 1
 
@@ -1276,7 +1290,7 @@ def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, 
     (tmp_path / "lane.py").write_text(_V6_LANE)
     pid = tmp_path / "lane.pid"
     facts = _with_startup(verify=None, lane_config=replace(
-        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://localhost:{port}/",
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://[::1]:{port}/",
         boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {tmp_path / 'hits'}",
     ))
     recording = recording_env(tmp_path)
@@ -1445,7 +1459,7 @@ def test_one_shot_v6_stranger_cannot_establish_readiness(tmp_path: Path, runner:
             listener.close()
             with conn:
                 conn.settimeout(5)
-                conn.recv(4096)
+                _read_request(conn)
                 conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 20\r\n\r\n" + body)
                 served.set()
         listener.close()
@@ -1483,7 +1497,7 @@ _SHORT_BODY_LANE = (
     "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(8)\n"
     "first = True\n"
     "while True:\n"
-    "    c, _ = s.accept(); c.recv(4096)\n"
+    f"{_ACCEPT_REQUEST}"
     "    body = b'x' * 20 if first and sys.argv[2] == 'replay' else b'xx'\n"
     "    c.sendall(b'HTTP/1.0 200 OK\\r\\nContent-Length: 20\\r\\n\\r\\n' + body); c.close(); first = False\n"
     "    if sys.argv[2] == 'short': sys.exit(7)\n"
