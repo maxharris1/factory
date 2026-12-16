@@ -57,7 +57,9 @@ from lib.qa_cloud import (
     audited, decide, newest, reconcile_assignments,
     plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _safe_log_detail,
 )
-from lib.qa_evidence import MANIFEST_NAME, Arrival, collect, judge_arrivals, lane_dir, record_evidence_dir, run_dir
+from lib.qa_evidence import (
+    MANIFEST_NAME, Arrival, collect, judge_arrivals, lane_dir, record_evidence_dir, run_dir, verdict_checkpoint,
+)
 from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, render_text, report_to_dict
 from lib.qa_runner_policy import decide_qa_runner
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
@@ -66,7 +68,7 @@ from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.remote import Exchanged
 from tests.qa_fakes import FakeRunner
-from tests.test_qa_brief import brief_block, free_port, recording_env, run_script
+from tests.test_qa_brief import _clone_without_remotes, _git, brief_block, free_port, recording_env, run_script
 from tests.test_qa_storage import _storage as _s3_storage
 from lib.poll_source import HTTPResult
 from lib.qa_storage import (
@@ -621,19 +623,20 @@ class Lab:
     def enqueue(self, *, ids: int = 5, regression: tuple[str, ...] = (), new: tuple[str, ...] = (), ticket: str = "784",
                 runner: str = "claude-cloud", arm: str = "primary",
                 packs: dict[str, str | None] | None = None, repo: str = REPO,
-                targets: dict[str, dict] | None = None, timeout_seconds: int = 300, pad: str = "") -> str:
+                targets: dict[str, dict] | None = None, timeout_seconds: int = 300, pad: str = "",
+                head: str = HEAD_A) -> str:
         items = [{**item, "target": (targets or {}).get(item["id"])} for item in live(ids, packs)]
         if pad:
             items[0]["passes"] += pad
         detail = {
-            "action": "qa", "head": HEAD_A, "scope": "full", "runner": runner, "arm": arm,
+            "action": "qa", "head": head, "scope": "full", "runner": runner, "arm": arm,
             "scenarios": [f"qa-{n}" for n in range(1, ids + 1)], "live": items,
             "regression": list(regression), "new": list(new), "run_id": f"run-{ticket}-{runner}", "pr_number": "833",
         }
         job = self.run.queue.enqueue(
             JobRequest(
                 repo=repo, ticket_id=ticket, action="qa", recipient="qa", source_comment_id=f"c-{ticket}",
-                timeout_seconds=timeout_seconds, head=HEAD_A, detail=json.dumps(detail),
+                timeout_seconds=timeout_seconds, head=head, detail=json.dumps(detail),
             ),
             dedupe_key=f"qa:{ticket}:{runner}:{arm}",
         )
@@ -1163,6 +1166,277 @@ def test_replay_never_reuses_when_a_stranger_answers_in_front_of_the_lane(
     assert replayed.returncode != 0 and "reused" not in replayed.stdout, replayed.stdout
     assert "did not start already answers" in replayed.stderr
     assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+
+
+_CANARY = "qa-canary-7d1e0b"
+_STARTUP_RECEIPTS = ("checkout-start", "checkout", "boot", "ready", "doctor-passed")
+
+
+class _Store:
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.uploads: list[str] = []
+        self.refused: list[str] = []
+
+
+def _form_fields(content_type: str, body: bytes) -> dict[str, bytes]:
+    boundary = b"--" + content_type.split("boundary=", 1)[1].strip('"').encode()
+    fields = {}
+    for part in body.split(boundary)[1:-1]:
+        head, _, value = part.removeprefix(b"\r\n").partition(b"\r\n\r\n")
+        fields[re.search(rb'name="([^"]+)"', head)[1].decode()] = value.removesuffix(b"\r\n")
+    return fields
+
+
+@contextlib.contextmanager
+def _upload_store(storage: LabStorage) -> Iterator[_Store]:
+    caps: dict[str, int] = {}
+    sign = storage.sign_upload
+
+    def capped(key: str, max_bytes: int, expires_s: int) -> Any:
+        caps[key] = max_bytes
+        return sign(key, max_bytes, expires_s)
+
+    storage.sign_upload = capped
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            key, _, query = self.path.removeprefix("/").partition("?")
+            fields = _form_fields(self.headers["Content-Type"], self.rfile.read(int(self.headers["Content-Length"])))
+            ok = (
+                query == f"up={SIGNATURE}" and fields.get("key") == key.encode()
+                and fields.get("policy") == SIGNATURE.encode() and "file" in fields and len(fields["file"]) <= caps[key]
+            )
+            with lock:
+                if ok:
+                    storage.objects[key] = fields["file"]
+                (store.uploads if ok else store.refused).append(key)
+            self.send_response(204 if ok else 403)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    store = _Store(f"http://127.0.0.1:{server.server_port}")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield store
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _Attempt:
+    def __init__(self, tmp_path: Path, runner: str, boot: str, url: str, stack: contextlib.ExitStack) -> None:
+        self.tmp = tmp_path
+        self.clone, self.sha = _clone_without_remotes(tmp_path, tag_pr=True)
+        self.lab = Lab(tmp_path / "lab", lanes=1, runners=(runner,))
+        assert type(self.lab.fakes[runner]) is (
+            ClaudeCloudCliAdapter if runner == "claude-cloud" else CursorCloudApiAdapter
+        )
+        base = self.lab.run.thread.base.factory
+        lane = replace(base.qa.lane, boot=boot, base_url=url, doctor=(f"curl -qfsS -o /dev/null {url}",), recover=None)
+        factory = replace(base, qa=replace(base.qa, lane=lane))
+        self.lab.worker.factory = lambda repo: factory
+        self.lab.current_head = self.sha
+        self.lab.silent.add((0, 1))
+        self.store = stack.enter_context(_upload_store(self.lab.storage))
+        self.lab.enqueue(ids=1, runner=runner, head=self.sha)
+        self.lab.tick()
+        [launched] = self.lab.launched()
+        self.brief = launched.brief
+        self.run_id = f"run-784-{runner}"
+        self.prefix = lane_prefix(REPO, self.run_id, 1)
+        self.swarm, self.wt = tmp_path / "swarm", tmp_path / "wt"
+        self.env = {**_GIT_ENV, "QA_SECRET_CANARY": _CANARY}
+
+    def run(self, section: str, index: int = 0, *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        block = brief_block(self.brief, section, index).replace(STORE, self.store.url)
+        return run_script(block, cwd or self.wt, {"/tmp/swarm-833": self.swarm, WORKTREE: self.wt}, env=self.env)
+
+    def startup(self) -> None:
+        for section, index, cwd in (
+            ("Exact commit", 0, self.clone), ("Boot", 0, None), ("Health check", 0, None), ("Health check", 1, None),
+        ):
+            done = self.run(section, index, cwd=cwd)
+            assert done.returncode == 0, (section, done.stderr)
+
+    def first_scenario_and_verdict(self, url: str) -> None:
+        from tests.test_qa_cloud_checkpoints import png
+
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert response.status == 200
+        scenario = self.swarm / "worker-1" / "s-1"
+        scenario.mkdir(parents=True)
+        (scenario / "after-screenshot.png").write_bytes(png())
+        (scenario / "pass-test-output.txt").write_text(f"GET {url} answered 200\n")
+        (self.swarm / "checkpoint-1-s-1.json").write_text(
+            json.dumps({"scenario": "s-1", "result": "verified", "note": "the page answered"})
+        )
+        for section in ("Evidence", "Verdict checkpoint"):
+            done = self.run(section)
+            assert done.returncode == 0, (section, done.stderr)
+
+    def hand_over(self) -> None:
+        worker = self.swarm / "worker-1"
+        artifacts = [
+            {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+            for path in ("s-1/after-screenshot.png", "s-1/pass-test-output.txt")
+            for data in [(worker / path).read_bytes()]
+        ]
+        (worker / RESULT_NAME).write_text(json.dumps({
+            "run_id": self.run_id, "lane": 1, "kind": "head", "commit": self.sha, "base_commit": BASE,
+            "method": "fallback-playwright", "status": "PASS", "artifacts": artifacts,
+            "scenarios": [{**scenario("s-1", "verified"), "artifacts": artifacts}],
+        }))
+        done = self.run("Hand-over")
+        assert done.returncode == 0, done.stderr
+
+    def startup_uploads(self) -> list[str]:
+        return [key.removeprefix(self.prefix + STARTUP_DIR) for key in self.store.uploads if STARTUP_DIR in key]
+
+    def assert_startup_receipts(self) -> None:
+        assert self.lab.run.rows("SELECT lane_no, attempt, commit_sha FROM qa_lanes") == [(1, 1, self.sha)]
+        assert self.startup_uploads() == [f"{phase}.json" for phase in _STARTUP_RECEIPTS]
+        for phase in _STARTUP_RECEIPTS:
+            raw = self.lab.storage.objects[f"{self.prefix}{STARTUP_DIR}{phase}.json"]
+            assert len(raw) <= STARTUP_RECEIPT_CAP
+            assert not any(leak in raw.decode() for leak in (SIGNATURE, _CANARY, str(self.tmp), "http"))
+            step, outcome = ("doctor", "passed") if phase == "doctor-passed" else (phase, "ok")
+            assert json.loads(raw) == {
+                "schema": 1, "run_id": self.run_id, "lane": 1, "attempt": 1, "commit": self.sha,
+                "phase": step, "outcome": outcome,
+            }
+
+    def lane_row(self) -> LaneRow:
+        with self.lab.run.queue.connect() as connection:
+            return LaneRow.of(connection.execute("SELECT * FROM qa_lanes").fetchone())
+
+
+@pytest.fixture
+def attempt(tmp_path: Path, _qa_runner_backend: str) -> Iterator[Callable[[str, str], _Attempt]]:
+    with contextlib.ExitStack() as stack:
+        yield lambda boot, url: _Attempt(tmp_path, _qa_runner_backend, boot, url, stack)
+
+
+def _service_boot(service: str, port: int, counter: Path, pid: Path) -> str:
+    url = f"http://127.0.0.1:{port}/"
+    return f"echo booted >> {counter}; " + (
+        f"echo $$ > {pid}; exec {_python_server(port)}" if service == "long-lived" else
+        f"{_python_server(port)} </dev/null >/dev/null 2>&1 & echo $! > {pid}; "
+        f"until curl -qs -o /dev/null {url}; do sleep 0.2; done"
+    )
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("service", ["long-lived", "finite"])
+def test_launch_contract_carries_one_signed_attempt_from_checkout_to_bundle(
+    tmp_path: Path, attempt: Callable[[str, str], _Attempt], service: str,
+) -> None:
+    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    url = f"http://127.0.0.1:{port}/"
+    lane = attempt(_service_boot(service, port, counter, pid), url)
+    lab = lane.lab
+    try:
+        lane.startup()
+        assert _git("rev-parse", "HEAD", cwd=lane.wt) == lane.sha
+        replayed = lane.run("Boot")
+        assert replayed.returncode == 0 and "reused" in replayed.stdout, replayed.stderr
+        assert counter.read_text() == "booted\n"
+        lane.assert_startup_receipts()
+
+        lab.tick()
+        assert [row[3] for row in lab.lanes()] == ["running"] and lab.posted == {}
+        assert _checkpoint_pairs(lane.lane_row(), REPO, lab.storage)[1] == {}
+
+        lane.first_scenario_and_verdict(url)
+        lane.hand_over()
+    finally:
+        _kill(pid)
+
+    after = [key.removeprefix(lane.prefix) for key in lane.store.uploads if STARTUP_DIR not in key]
+    assert after == ["live/s-1.png", "live/s-1.json", VERDICT_NAME, RESULT_NAME, BUNDLE_NAME]
+    assert lane.store.refused == []
+    assert verdict_checkpoint(lane.run_id, 1, lane.sha, storage=lab.storage, repo=REPO) is True
+    lab.tick(2)
+
+    assert [row[3] for row in lab.lanes()] == ["reported"]
+    assert lab.header()["result"] == "PASS"
+    startup = lane.swarm / "startup-1"
+    assert sorted(p.name for p in startup.iterdir()) == sorted(
+        ["boot.log", "owner", *(f"{phase}.json" for phase in _STARTUP_RECEIPTS)]
+    )
+    uploaded = lab.storage.objects[lane.prefix + BUNDLE_NAME]
+    assert uploaded == (lane.swarm / "bundle-1.tar.gz").read_bytes()
+    with tarfile.open(fileobj=io.BytesIO(uploaded), mode="r:gz") as tar:
+        assert sorted(tar.getnames()) == [
+            ".", "./result.json", "./s-1", "./s-1/after-screenshot.png", "./s-1/pass-test-output.txt",
+        ]
+    folder = lane_dir(lab.root, REPO, "784", lane.run_id, 1)
+    manifest = json.loads((folder / MANIFEST_NAME).read_text())
+    assert manifest["mismatches"] == [] and manifest["commit"] == lane.sha
+    assert [item["path"] for item in manifest["files"]] == [
+        RESULT_NAME, "s-1/after-screenshot.png", "s-1/pass-test-output.txt",
+    ]
+    assert "startup" not in json.dumps(manifest)
+    assert_no_signed_link(lab)
+    assert not any(_CANARY in text for text in [*lab.logs, *(body for _, body in lab.posted.values())])
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("stop_after", ["doctor", "verdict"])
+def test_launch_contract_stays_blocked_without_the_final_handoff(
+    tmp_path: Path, attempt: Callable[[str, str], _Attempt], _qa_runner_backend: str, stop_after: str,
+) -> None:
+    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    url = f"http://127.0.0.1:{port}/"
+    lane = attempt(_service_boot("long-lived", port, counter, pid), url)
+    lab = lane.lab
+    try:
+        lane.startup()
+        if stop_after == "verdict":
+            lane.first_scenario_and_verdict(url)
+    finally:
+        _kill(pid)
+    lane.assert_startup_receipts()
+    assert not any(key.endswith((RESULT_NAME, BUNDLE_NAME)) for key in lab.storage.objects)
+    lab.fakes[_qa_runner_backend].end(lab.agent_id(1))
+    lab.tick(2)
+
+    reason = "handover-ended" if stop_after == "verdict" else "ended-without-result"
+    assert [row[3:5] for row in lab.lanes()] == [("gap", reason)]
+    assert lab.run.rows("SELECT result FROM qa_lanes") == [(None,)]
+    assert lab.header()["result"] == "BLOCKED"
+    assert not lane_dir(lab.root, REPO, "784", lane.run_id, 1).exists()
+    if stop_after == "doctor":
+        assert _checkpoint_pairs(lane.lane_row(), REPO, lab.storage)[1] == {}
+    assert_no_signed_link(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+def test_launch_contract_refuses_readiness_from_an_unrelated_listener(
+    tmp_path: Path, attempt: Callable[[str, str], _Attempt], _qa_runner_backend: str,
+) -> None:
+    port, counter = free_port(), tmp_path / "boots"
+    lane = attempt(f"echo booted >> {counter}; echo ready", f"http://127.0.0.1:{port}/")
+    exact = lane.run("Exact commit", cwd=lane.clone)
+    assert exact.returncode == 0, exact.stderr
+    with _stranger(port, _HealthyStranger):
+        booted = lane.run("Boot")
+
+    assert booted.returncode != 0 and "did not start already answers" in booted.stderr
+    assert not counter.exists() and not (lane.swarm / "startup-1" / "owner").exists()
+    assert lane.startup_uploads() == ["checkout-start.json", "checkout.json"]
+    lane.lab.fakes[_qa_runner_backend].end(lane.lab.agent_id(1))
+    lane.lab.tick(2)
+    assert [row[3:5] for row in lane.lab.lanes()] == [("gap", "ended-without-result")]
+    assert lane.lab.header()["result"] == "BLOCKED"
 
 
 def _signed_lab(tmp_path: Path, runner: str = "claude-cloud", *, lanes: int = 1, gate: str = "report") -> Lab:
