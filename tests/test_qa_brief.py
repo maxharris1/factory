@@ -1050,6 +1050,39 @@ def test_boot_that_hangs_and_ignores_sigterm_is_killed_within_the_wait(
         _kill_all(*(int(p.read_text()) for p in (pid, child) if p.exists()))
 
 
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+@pytest.mark.parametrize("late", [0.05, 1.5])
+def test_boot_kills_a_hung_lane_whose_process_group_starts_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str, late: float,
+) -> None:
+    wait = 2
+    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", wait)
+    port, pid, child = free_port(), tmp_path / "boot.pid", tmp_path / "child.pid"
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
+        boot=f"trap '' TERM; sleep 300 & echo $! > {child}; echo $$ > {pid}; "
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(_HUNG_LANE)} {port}",
+    ))
+    env = recording_env(tmp_path)
+    setsid = tmp_path / "bin" / "setsid"
+    setsid.write_text(f'#!/bin/sh\nsleep {late}\nexec {shutil.which("setsid")} "$@"\n')
+    setsid.chmod(0o755)
+    (tmp_path / "wt").mkdir()
+    started = time.monotonic()
+    try:
+        proc = run_brief_block(
+            render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt",
+            {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=env, timeout=15, shell=shell,
+        )
+
+        assert proc.returncode == 1 and f"no answer within {wait} seconds" in proc.stderr, proc
+        time.sleep(max(0.0, started + wait - time.monotonic()))
+        assert all(_dead(int(p.read_text())) for p in (pid, child) if p.exists())
+        assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    finally:
+        _kill_all(*(int(p.read_text()) for p in (pid, child) if p.exists()))
+
+
 def test_boot_fails_safely_without_a_way_to_make_a_process_group(tmp_path: Path) -> None:
     port, launched = free_port(), tmp_path / "launched"
     facts = _with_startup(verify=None, lane_config=replace(

@@ -516,15 +516,15 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
             "  bash -c 'exec 3<>\"/dev/tcp/$1/$2\" && cat >&3 && exec cat <&3' dial "
             f'{shlex.quote(parts.hostname)} {port} <"$S/probe" >"$S/answer" 2>/dev/null & c=$!',
             '  exec 4>"$S/probe"; O=; i=0',
-            '  while [ $i -lt 20 ] && kill -0 "$c" 2>/dev/null; do',
+            '  while [ $i -lt 20 ] && kill -0 "$c" 2>&-; do',
             '    O=$(served "$c"); i=$((i + 1)); case "$O " in " " | *" 0 "*) sleep 0.1 ;; *) break ;; esac',
             "  done",
             '  cat "$S/req" >&4 2>/dev/null || true; exec 4>&-',
             '  r=1; i=0; while [ $i -lt 50 ]; do',
-            '    if ! kill -0 "$c" 2>/dev/null; then wait "$c" && e=1 || e=0; whole "$e" && r=0; break; fi',
+            '    if ! kill -0 "$c" 2>&-; then wait "$c" && e=1 || e=0; whole "$e" && r=0; break; fi',
             '    whole 0 && { r=0; break; }; i=$((i + 1)); sleep 0.1',
             "  done",
-            '  kill "$c" 2>/dev/null; wait "$c" 2>/dev/null; rm -f "$S/probe" "$S/answer" "$S/req"; return $r',
+            '  kill "$c" 2>&-; wait "$c" 2>&-; rm -f "$S/probe" "$S/answer" "$S/req"; return $r',
             "}",
             "whole() {",
             '  LC_ALL=C awk -v n="$(wc -c <"$S/answer")" -v e="$1" \''
@@ -550,7 +550,7 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         "(",
         f'S={_startup_folder(facts)}; mkdir -p "$S"',
         *probe,
-        'stop() { for s in TERM 0 0 0 KILL; do kill -$s -$1 2>/dev/null || return 0; '
+        'stop() { for s in TERM 0 0 0 KILL; do kill -$s -$1 2>&- || return 0; '
         '[ $s = KILL ] || sleep 0.2; done; }',
         f'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = {owner} ]; then',
         f'  if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
@@ -563,16 +563,17 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         'exec perl -e \'setpgrp; exec @ARGV\' "$@"; }',
         f'launch sh -c {shlex.quote(lane.boot)} </dev/null >"$S/boot.log" 2>&1 &',
         "P=$!",
-        f"( trap 'kill $w 2>&- || :' TERM; sleep {max(BOOT_WAIT_SECONDS - 2, 0)} & w=$!; wait $w && stop $P ) &",
+        f"( trap 'kill $w 2>&- || :' TERM; sleep {max(BOOT_WAIT_SECONDS - 2, BOOT_WAIT_SECONDS / 2):g} & w=$!; "
+        "wait $w && { kill -0 -$P 2>&- || kill -KILL $P 2>&-; stop $P; } ) &",
         "G=$!",
-        'expired() { { kill $G; wait $G; } 2>/dev/null || return 0; '
+        'expired() { { kill $G; wait $G; } 2>&- || return 0; '
         f'echo "no answer within {BOOT_WAIT_SECONDS} seconds:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1; }}',
         "trap expired EXIT",
         "while :; do",
         *((
             f'  if answers; then ours "$P" && break; stop "$P"; echo {shlex.quote(unowned)} >&2; exit 1; fi',
         ) if loopback else ("  if answers; then break; fi",)),
-        '  if ! kill -0 "$P" 2>/dev/null; then',
+        '  if ! kill -0 "$P" 2>&-; then',
         '    if wait "$P"; then',
         *((
             f'      if answers && ! ours "$P"; then echo {shlex.quote(unowned)} >&2; exit 1; fi',
