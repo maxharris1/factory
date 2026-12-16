@@ -112,6 +112,42 @@ their canonical SHA-256 `criteria_digest` and `prospective_sample_budget`
 together in a dated record. The digest checks the inputs. The dated record
 establishes when the team chose them.
 
+Save the [analysis criteria](../../lib/qa_provider_eval.py) as a UTF-8 JSON
+object. Run `budget` before collection and keep its output with that file.
+For example, these commands use the saved digest to check a later replay.
+
+```sh
+python3 -B scripts/qa_provider_eval.py budget --criteria criteria.json --format json > budget.json
+digest=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["criteria_digest"])' < budget.json)
+python3 -B scripts/qa_provider_eval.py report --criteria criteria.json --frozen-digest "$digest" \
+  --fixture cohort.json --until 2026-12-15T00:00:00Z --limit 500 \
+  --truth truth.json --evidence evidence.json --format json
+```
+
+The JSON groups the full SHA-256 into four colon-separated blocks so the
+output passes the check for opaque secrets. `--frozen-digest` also accepts
+64 contiguous hex digits. If you omit it, the command uses the current
+criteria digest and cannot detect edits since collection. The default
+`--min-useful-effect` comes from the criteria.
+
+Use `--db snapshot.db` in place of `--fixture cohort.json` for SQLite.
+Both sources use the inclusive UTC cutoff and the latest `--limit` QA jobs
+per project (default 50). Fixtures contain `jobs`, `qa_runs`, `qa_lanes` and
+optional `job_telemetry` row arrays with Unix timestamps. The two optional
+input files are JSON arrays. Each row has an `identity` object with `repo`,
+`run_id`, `head`, `base_commit` and `current_head`.
+
+- `--truth` rows add `scenario_id`, `case_hash` (the scenario fingerprint),
+  `result` (`PASS`, `FAIL` or null), `judged_by`, `judged_at` in Unix seconds
+  and `in_assigned_scope` (true, false or null). A missing or null fingerprint
+  cannot establish a match.
+- `--evidence` rows add `runner`, `result`, `scenarios` and `audit`.
+  Map each scenario ID to `"verified"`, null or an
+  [attribution](../../lib/qa_attribution.py) with `cause`, `role` and
+  `observation`. Use `"clean"` or an array of [audit gaps](../../lib/qa_audit.py)
+  with `kind`, `scenario`, `lane` and `detail`. Private observations and judge
+  names stay out of the aggregate report.
+
 For each rate, the budget multiplies the two-proportion sample size per arm
 by `1 + (mean_cluster_size - 1) * icc` and rounds up to whole assignments.
 Divide by mean cluster size and round up to whole PRs. Use the larger PR

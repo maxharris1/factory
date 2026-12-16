@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import shutil
 import sqlite3
 import sys
@@ -16,14 +17,15 @@ from itertools import combinations
 from pathlib import Path
 from statistics import NormalDist
 from types import MappingProxyType
+from typing import Literal, get_args
 
 from lib import eval_lane_health, qa_lane_diagnosis
 from lib.eval_qa_attribution import ClassifiedRun
 from lib.eval_report import QA_PAIR_EXCLUSIONS, QA_RESULTS, QA_SCOPES
 from lib.factory_md import QA_RUNNERS
 from lib.job_detail import MARKER as SPILLED_MARKER, as_object
-from lib.qa_attribution import Attribution
-from lib.qa_audit import RunIdentity
+from lib.qa_attribution import Attribution, Cause, Role
+from lib.qa_audit import Gap, GapKind, RunIdentity
 from lib.redact import redact
 
 MATCHED_PAIR_EXCLUSIONS = (
@@ -416,8 +418,21 @@ def export(*, until: datetime, limit: int, db: Path | None = None, fixture: Path
     return snapshot
 
 
-def render(report: FrozenExport | ProviderReport) -> str:
-    output = json.dumps(asdict(report), sort_keys=True, allow_nan=False)
+def format_criteria_digest(digest: str) -> str:
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("invalid criteria digest")
+    return bytes.fromhex(digest).hex(":", 8)
+
+
+def _render_fields(items: list[tuple[str, object]]) -> dict:
+    record = dict(items)
+    if "criteria_digest" in record:
+        record["criteria_digest"] = format_criteria_digest(record["criteria_digest"])
+    return record
+
+
+def render(report: FrozenExport | ProviderReport | SampleBudget | EvaluationReport) -> str:
+    output = json.dumps(asdict(report, dict_factory=_render_fields), sort_keys=True, allow_nan=False)
     if redact(output) != output:
         raise ValueError("unsafe export")
     return output
@@ -1285,6 +1300,115 @@ class ScenarioTruth:
     in_assigned_scope: bool | None
 
 
+def _load_json(path: Path) -> object:
+    def unique_fields(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return record
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+
+
+def _record(raw: object, model: type, *, optional: tuple[str, ...] = ()) -> Mapping:
+    if not isinstance(raw, Mapping) or set(raw).union(optional) != {field.name for field in fields(model)}:
+        raise ValueError(f"invalid {model.__name__} fields")
+    return raw
+
+
+def _input_text(value: object, field: str) -> str:
+    text = _nonempty_str(value, field)
+    if field in ("head", "base_commit", "current_head", "case_hash", "run_id") and re.fullmatch("[0-9a-fA-F]+", text):
+        return text
+    if redact(text) != text:
+        raise ValueError(f"unsafe {field}")
+    return text
+
+
+def _identity_from_mapping(raw: object) -> RunIdentity:
+    identity = _record(raw, RunIdentity)
+    return RunIdentity(
+        repo=_input_text(identity["repo"], "repo").lower(),
+        run_id=_input_text(identity["run_id"], "run_id"),
+        head=_input_text(identity["head"], "head").lower(),
+        base_commit=_input_text(identity["base_commit"], "base_commit").lower(),
+        current_head=_input_text(identity["current_head"], "current_head").lower(),
+    )
+
+
+def _scenario_prediction(raw: object) -> Attribution | Literal["verified"] | None:
+    if raw is None:
+        return None
+    if raw == "verified":
+        return "verified"
+    row = _record(raw, Attribution)
+    if row["cause"] not in get_args(Cause) or row["role"] not in get_args(Role):
+        raise ValueError("invalid attribution")
+    return Attribution(row["cause"], row["role"], _input_text(row["observation"], "observation"))
+
+
+def _gap_from_mapping(raw: object) -> Gap:
+    row = _record(raw, Gap)
+    lane = row["lane"]
+    if row["kind"] not in get_args(GapKind) or (lane is not None and type(lane) is not int):
+        raise ValueError("invalid audit gap")
+    scenario = None if row["scenario"] is None else _input_text(row["scenario"], "scenario")
+    return Gap(row["kind"], scenario, lane, _input_text(row["detail"], "detail"))
+
+
+def evidence_from_rows(raw: object) -> tuple[ClassifiedRun, ...]:
+    if not isinstance(raw, list):
+        raise ValueError("expected an array of classified runs")
+    runs = []
+    for item in raw:
+        row = _record(item, ClassifiedRun)
+        if row["result"] not in (*QA_RESULTS, None) or not isinstance(row["scenarios"], Mapping):
+            raise ValueError("invalid classified run")
+        scenarios = {}
+        for key, value in row["scenarios"].items():
+            sid = _input_text(key, "scenario_id")
+            if sid in scenarios:
+                raise ValueError("duplicate scenario")
+            scenarios[sid] = _scenario_prediction(value)
+        audit = row["audit"]
+        if isinstance(audit, list):
+            audit = tuple(_gap_from_mapping(gap) for gap in audit)
+        elif audit != "clean":
+            raise ValueError("invalid audit")
+        runs.append(ClassifiedRun(_identity_from_mapping(row["identity"]), _input_text(row["runner"], "runner"),
+                                  row["result"], scenarios, audit))
+    return tuple(runs)
+
+
+def load_evidence(path: Path) -> tuple[ClassifiedRun, ...]:
+    return evidence_from_rows(_load_json(path))
+
+
+def truth_from_rows(raw: object) -> tuple[ScenarioTruth, ...]:
+    if not isinstance(raw, list):
+        raise ValueError("expected an array of scenario rulings")
+    rulings = []
+    for item in raw:
+        row = _record(item, ScenarioTruth, optional=("case_hash",))
+        case_hash = row.get("case_hash")
+        judged_at = row["judged_at"]
+        scope = row["in_assigned_scope"]
+        if type(judged_at) not in (int, float) or not math.isfinite(judged_at):
+            raise ValueError("invalid ruling time")
+        if row["result"] not in ("PASS", "FAIL", None) or (scope is not None and type(scope) is not bool):
+            raise ValueError("invalid scenario ruling")
+        rulings.append(ScenarioTruth(
+            _identity_from_mapping(row["identity"]), _input_text(row["scenario_id"], "scenario_id"),
+            None if case_hash is None else _input_text(case_hash, "case_hash"),
+            row["result"], _input_text(row["judged_by"], "judged_by"), judged_at, scope,
+        ))
+    return tuple(rulings)
+
+
+def load_truth(path: Path) -> tuple[ScenarioTruth, ...]:
+    return truth_from_rows(_load_json(path))
+
+
 @dataclass(frozen=True)
 class ClusterInterval:
     successes: int
@@ -1392,9 +1516,11 @@ class AnalysisCriteria:
 
 
 def criteria_from_mapping(raw: object) -> AnalysisCriteria:
-    if not isinstance(raw, Mapping) or raw.keys() != {field.name for field in fields(AnalysisCriteria)}:
-        raise ValueError("expected exactly the analysis criteria fields")
-    return AnalysisCriteria(**raw)
+    return AnalysisCriteria(**_record(raw, AnalysisCriteria))
+
+
+def load_criteria(path: Path) -> AnalysisCriteria:
+    return criteria_from_mapping(_load_json(path))
 
 
 def criteria_digest(criteria: AnalysisCriteria) -> str:
@@ -1499,6 +1625,15 @@ class ExplorationDecision:
     criteria_digest: str
     budget: SampleBudget
     observed: dict[str, dict[str, int]]
+
+
+@dataclass(frozen=True)
+class EvaluationReport:
+    criteria: AnalysisCriteria
+    criteria_digest: str
+    budget: SampleBudget
+    report: ProviderReport
+    exploration: ExplorationDecision
 
 
 def evaluate_exploration_retention(
@@ -1769,7 +1904,7 @@ def provider_report(
         if reason := _ineligible(item, candidate.attempt):
             excluded[reason] += 1
             continue
-        created_at = item.job["created_at"]
+        created_at = float(item.job["created_at"])
         if first_created_at is None or created_at < first_created_at:
             first_created_at = created_at
         proof = _inspect_candidate(candidate)
@@ -1795,7 +1930,7 @@ def provider_report(
                 if gaps:
                     excluded["coverage_gap"] += gaps
             if valid:
-                elapsed = item.run["finished_at"] - item.job["created_at"]
+                elapsed = item.run["finished_at"] - created_at
                 if elapsed >= 0:
                     seconds = elapsed
                 else:

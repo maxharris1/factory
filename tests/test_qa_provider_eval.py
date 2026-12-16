@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -41,8 +42,8 @@ def lane(name, lane_id, **fields):
     }, **fields)
 
 
-def cli(*args):
-    return subprocess.run([sys.executable, str(SCRIPT), "export", *args], capture_output=True, text=True)
+def cli(*args, mode="export"):
+    return subprocess.run([sys.executable, str(SCRIPT), mode, *args], capture_output=True)
 
 
 def export(path, limit=10, source="--fixture", until=UNTIL):
@@ -287,7 +288,7 @@ def test_export_allowlist_redacts_even_in_visible_fields_and_cli_errors(tmp_path
         assert forbidden not in encoded
     path.write_text(secret)
     proc = cli("--fixture", str(path), "--until", UNTIL)
-    assert proc.returncode and not proc.stdout and "private" not in proc.stderr
+    assert proc.returncode and not proc.stdout and b"private" not in proc.stderr
 
 
 @pytest.mark.parametrize("until,limit", [("1970-01-01T00:01:40", 1), ("1970-01-01T01:01:40+01:00", 1), (UNTIL, 0)])
@@ -351,7 +352,7 @@ def test_export_fails_closed_on_duplicate_physical_attempt(tmp_path):
     duplicate = lane("selected", "private-lane")
     path = fixture(tmp_path, jobs=[job("selected", 10)], qa_lanes=[duplicate, duplicate])
     proc = cli("--fixture", str(path), "--until", UNTIL)
-    assert proc.returncode == 2 and not proc.stdout and "private" not in proc.stderr
+    assert proc.returncode == 2 and not proc.stdout and b"private" not in proc.stderr
 
 
 def _case(
@@ -1402,6 +1403,22 @@ def test_metrics_keep_assigned_cohort_and_reject_fallback_self_grading(tmp_path)
     assert report.providers[CURSOR].outcomes == {"unscored": 1}
 
 
+def _insert_assessment(db, sample):
+    assignment = sample["jobs"][0]
+    rows = {
+        "jobs": dict(assignment, dedupe_key="qa", recipient="qa", source_comment_id="private",
+                     timeout_seconds=900, generation=1, last_activity_at=98),
+        "qa_runs": dict(sample["qa_runs"][0], repo=assignment["repo"], ticket_id=assignment["ticket_id"],
+                        arm="primary"),
+        "qa_lanes": dict(sample["qa_lanes"][0], run_id=sample["qa_runs"][0]["run_id"], lane_no=1,
+                         scenarios='["qa-1"]', commit_sha=assignment["head"], base_commit="b" * 40),
+    }
+    for table, row in rows.items():
+        values = [json.dumps(v) if isinstance(v, dict) else v for v in row.values()]
+        db.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})", values)
+    db.commit()
+
+
 def test_metrics_sqlite_and_fixture_use_same_frozen_measurements(tmp_path):
     from lib.qa_provider_eval import provider_report
     from tests.dashboard_test_support import add_telemetry
@@ -1410,17 +1427,8 @@ def test_metrics_sqlite_and_fixture_use_same_frozen_measurements(tmp_path):
     expected = _score(tmp_path, sample)
     path = tmp_path / "frozen.db"
     make_db(path)
-    sample["jobs"][0].update(dedupe_key="qa", recipient="qa", source_comment_id="private",
-                             timeout_seconds=900, generation=1, last_activity_at=98)
-    sample["qa_runs"][0].update(repo="org/app", ticket_id="101", arm="primary")
-    sample["qa_lanes"][0].update(run_id="run-job", lane_no=1, scenarios='["qa-1"]',
-                                 commit_sha="a" * 40, base_commit="b" * 40)
     with closing(sqlite3.connect(path)) as db:
-        for table in ("jobs", "qa_runs", "qa_lanes"):
-            row = sample[table][0]
-            values = [json.dumps(v) if isinstance(v, dict) else v for v in row.values()]
-            db.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})", values)
-        db.commit()
+        _insert_assessment(db, sample)
     add_telemetry(path, **sample["job_telemetry"][0])
     before = path.read_bytes()
     report = provider_report(db=path, until=datetime.fromisoformat(UNTIL), limit=100, min_useful_effect=0.1,
@@ -1882,3 +1890,174 @@ def test_exploration_rule_deterministic_replay_no_writes(tmp_path):
     assert replay() == replay()
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     assert list(tmp_path.iterdir()) == [path]
+
+
+def _cli_files(tmp_path, samples):
+    inputs = _report_inputs(tmp_path, samples)
+    criteria = tmp_path / "criteria.json"
+    criteria.write_text(json.dumps(asdict(_exploration_criteria())))
+    for name in ("truth", "evidence"):
+        (tmp_path / f"{name}.json").write_text(json.dumps([asdict(row) for row in inputs[name]]))
+    args = ("--criteria", criteria, "--until", UNTIL, "--truth", tmp_path / "truth.json",
+            "--evidence", tmp_path / "evidence.json", "--format", "json")
+    return inputs["fixture"], args
+
+
+def _cli_output(mode, *args):
+    proc = cli(*args, mode=mode)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == redact(proc.stdout.decode()).encode()
+    return proc.stdout
+
+
+def test_cli_report_and_budget_json(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, prospective_sample_budget
+
+    samples = _exploration_samples()
+    samples[-1] = _assessment("private-run", pr=23, runner=CURSOR, result="FAIL", actual="FAIL")
+    path, args = _cli_files(tmp_path, samples)
+    criteria = _exploration_criteria()
+    budget = json.loads(_cli_output("budget", "--criteria", tmp_path / "criteria.json", "--format", "json"))
+    digest = budget["criteria_digest"]
+    assert digest.replace(":", "") == criteria_digest(criteria)
+    assert budget == asdict(prospective_sample_budget(criteria)) | {"criteria_digest": digest}
+
+    def report(*extra):
+        output = _cli_output("report", "--fixture", path, *args, *extra)
+        assert b"private" not in output and b"operator" not in output and b"org/app" not in output
+        return json.loads(output)
+
+    data = report("--frozen-digest", digest)
+    assert data == report() == report("--frozen-digest", criteria_digest(criteria))
+    assert data["criteria"] == asdict(criteria)
+    assert data["criteria_digest"] == data["exploration"]["criteria_digest"] == digest
+    assert data["budget"] == data["exploration"]["budget"] == budget
+    assert data["report"]["providers"][CURSOR]["outcomes"]["true_fail"] == 1
+    assert data["exploration"]["decision"] == "retain-exploration"
+    empty = json.loads(_cli_output("report", "--fixture", path, "--until", UNTIL,
+                                   "--criteria", tmp_path / "criteria.json"))
+    assert empty["exploration"]["reasons"] == ["no-traffic"]
+    override = report("--min-useful-effect", "0.3")
+    (tmp_path / "criteria.json").write_text(json.dumps(asdict(replace(criteria, min_accuracy=0.8))))
+    for changed in (override, report("--frozen-digest", digest)):
+        assert changed["exploration"]["decision"] == "inconclusive"
+        assert changed["exploration"]["reasons"] == ["criteria-mismatch"]
+
+
+def test_cli_report_holds_exploration_despite_all_passes(tmp_path):
+    samples = _exploration_samples()
+    for sample in samples:
+        if sample["evidence"][0].runner == CURSOR:
+            sample["truth"][0] = replace(sample["truth"][0], result="FAIL")
+    path, args = _cli_files(tmp_path, samples)
+    data = json.loads(_cli_output("report", "--fixture", path, *args))
+    assert data["report"]["providers"][CURSOR]["outcomes"]["miss"] == 23
+    assert data["exploration"]["decision"] == "hold-exploration"
+    assert "accuracy-below-floor" in data["exploration"]["reasons"]
+
+
+@pytest.mark.parametrize("name", ["criteria", "truth", "evidence"])
+def test_cli_report_rejects_invalid_inputs_privately(tmp_path, name):
+    path, args = _cli_files(tmp_path, [_assessment("job")])
+    file = tmp_path / f"{name}.json"
+    raw = json.loads(file.read_text())
+    row = raw if name == "criteria" else raw[0]
+    secret = "Bearer private-value"
+    row[{"criteria": "baseline", "truth": "judged_by", "evidence": "runner"}[name]] = secret
+    for content in (secret, json.dumps(raw)):
+        file.write_text(content)
+        proc = cli("--fixture", path, *args, mode="report")
+        assert proc.returncode == 2 and not proc.stdout and b"private" not in proc.stderr
+
+
+def test_cli_report_deterministic_replay(tmp_path):
+    from tests.dashboard_test_support import add_telemetry
+
+    sample = _assessment("job", result="FAIL", actual="FAIL", cost=2.5)
+    path, args = _cli_files(tmp_path, [sample])
+    db_path = tmp_path / "snapshot.db"
+    make_db(db_path)
+    with closing(sqlite3.connect(db_path)) as db:
+        _insert_assessment(db, sample)
+    add_telemetry(db_path, **sample["job_telemetry"][0])
+    first = _cli_output("report", "--db", db_path, *args)
+    assert first == _cli_output("report", "--db", db_path, *args)
+    assert first == _cli_output("report", "--fixture", path, *args)
+    assert json.loads(first)["report"]["providers"][CLAUDE]["cost_per_correct_usd"] == 2.5
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_cli_no_writes_to_source(tmp_path, journal):
+    sample = _assessment("job")
+    path, args = _cli_files(tmp_path, [sample])
+    db_path = tmp_path / "snapshot.db"
+    make_db(db_path)
+
+    def snapshot():
+        return {p.name: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_size, p.stat().st_mtime_ns)
+                for p in tmp_path.iterdir()}
+
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute(f"PRAGMA journal_mode={journal}").fetchone()[0] == journal.lower()
+        _insert_assessment(db, sample)
+        if journal == "WAL":
+            for suffix in ("-wal", "-shm"):
+                assert Path(f"{db_path}{suffix}").stat().st_size > 0
+        before = snapshot()
+        for source, file in (("--db", db_path), ("--fixture", path)):
+            assert export(file, source=source)["jobs"]
+            assert snapshot() == before
+            result = json.loads(_cli_output("report", source, file, *args))
+            assert result["report"]["providers"][CLAUDE]["accuracy"]["successes"] == 1
+            assert snapshot() == before
+        _cli_output("budget", "--criteria", tmp_path / "criteria.json")
+        assert snapshot() == before
+
+
+def test_cli_report_loaders_preserve_run_and_audit_identity():
+    from lib.qa_audit import Gap
+    from lib.qa_provider_eval import evidence_from_rows, truth_from_rows
+
+    sample = _assessment("MixedCase", result="FAIL")
+    audit = sample["evidence"][0]
+    ruling = sample["truth"][0]
+    identity = asdict(audit.identity) | {"repo": " ORG/APP ", "head": "A" * 40, "base_commit": "B" * 40}
+    assert truth_from_rows([asdict(ruling) | {"identity": identity}])[0] == ruling
+    assert evidence_from_rows([asdict(audit) | {"identity": identity}])[0] == audit
+    gap = Gap("head-moved", None, 1, "private detail")
+    moved = {"identity": identity | {"current_head": "C" * 40}, "audit": [asdict(gap)],
+             "scenarios": {"qa-1": None}, "result": None}
+    loaded = evidence_from_rows([asdict(audit) | moved])[0]
+    assert loaded.identity.current_head == "c" * 40 and loaded.moved
+    assert loaded.gaps == (gap,) and loaded.scenarios == {"qa-1": None}
+    unknown = asdict(ruling) | {"result": None, "in_assigned_scope": None}
+    del unknown["case_hash"]
+    assert truth_from_rows([unknown])[0] == replace(ruling, result=None, case_hash=None, in_assigned_scope=None)
+
+
+def test_cli_report_loaders_reject_malformed_rows():
+    from lib.qa_provider_eval import evidence_from_rows, truth_from_rows
+
+    sample = _assessment("job", result="FAIL")
+    evidence = asdict(sample["evidence"][0])
+    truth = asdict(sample["truth"][0])
+    for load, row in ((evidence_from_rows, evidence), (truth_from_rows, truth)):
+        for invalid in (row, [None], [{}], [row | {"extra": 1}], [row | {"identity": {}}],
+                        [row | {"identity": row["identity"] | {"extra": 1}}]):
+            with pytest.raises(ValueError):
+                load(invalid)
+    for field, invalid in (("scenario_id", " "), ("case_hash", ""), ("judged_by", None), ("result", "BLOCKED"),
+                           ("judged_at", True), ("judged_at", float("inf")), ("in_assigned_scope", 1)):
+        with pytest.raises(ValueError):
+            truth_from_rows([truth | {field: invalid}])
+    attribution = evidence["scenarios"]["qa-1"]
+    gap = {"kind": "scenario-missing", "lane": None, "scenario": "qa-1", "detail": "missing"}
+    for invalid in ({"result": "verified"}, {"runner": ""}, {"scenarios": []}, {"scenarios": {"": None}},
+                    {"audit": "ok"}, {"audit": [{}]}, {"audit": [gap | {"kind": "unknown"}]},
+                    {"audit": [gap | {"lane": True}]}):
+        with pytest.raises(ValueError):
+            evidence_from_rows([evidence | invalid])
+    for invalid in ("PASS", {}, attribution | {"cause": "bad"}, attribution | {"role": "bad"},
+                    attribution | {"observation": None}, attribution | {"extra": 1}):
+        with pytest.raises(ValueError):
+            evidence_from_rows([evidence | {"scenarios": {"qa-1": invalid}}])
