@@ -415,6 +415,7 @@ def _candidate(
     truth_result=None,
     ruling=None,
     ruled_by=None,
+    **fields,
 ):
     from lib.qa_provider_eval import MatchCandidate
 
@@ -435,6 +436,7 @@ def _candidate(
         truth_result=truth_result,
         ruling=ruling,
         ruled_by=ruled_by,
+        **fields,
     )
 
 
@@ -1465,7 +1467,7 @@ def test_metrics_unreported_launch_counts_but_ambiguous_attempt_and_launch_stay_
     assert report.excluded == {"unreported": 1, "unknown-launch": 1, "conflicting-attempt": 1}
 
 
-def _pairs(n, *, claude="PASS", cursor="PASS", truth="PASS", attempt=1, swap=False, start=0):
+def _pairs(n, *, claude="PASS", cursor="PASS", truth="PASS", attempt=1, swap=False, start=0, **fields):
     rules, cases = _rules(), (_case(),)
     runners = ((CLAUDE, claude), (CURSOR, cursor))
     candidates = []
@@ -1473,7 +1475,8 @@ def _pairs(n, *, claude="PASS", cursor="PASS", truth="PASS", attempt=1, swap=Fal
         arms = runners[::-1] if swap and i % 2 else runners
         for arm, (runner, result) in zip(("primary", "shootout"), arms):
             candidates.append(_candidate(ticket_id=str(i), runner=runner, arm=arm, result=result, attempt=attempt,
-                                         cases=cases, grading_rules=rules, truth_result=truth))
+                                         cases=cases, grading_rules=rules, truth_result=truth,
+                                         **fields))
     return candidates
 
 
@@ -1502,18 +1505,18 @@ def _randomized(seed=5979, *, prs=40, cursor_wrong=1.0):
 
 
 def test_paired_positive_control_finds_accuracy_difference_and_mirrors_under_relabel():
-    verdict = _paired(_pairs(40, cursor="FAIL"))
+    verdict = _paired(_pairs(40, cursor="FAIL", evidence_valid=True))
     assert (verdict.design, verdict.verdict, verdict.favors, verdict.reasons) == ("paired", "difference", CLAUDE, ())
-    mirrored = _paired(_pairs(40, cursor="FAIL"), left=CURSOR, right=CLAUDE)
+    mirrored = _paired(_pairs(40, cursor="FAIL", evidence_valid=True), left=CURSOR, right=CLAUDE)
     assert (mirrored.verdict, mirrored.favors) == ("difference", CLAUDE)
     assert mirrored.effects[0].delta == -verdict.effects[0].delta
-    equal = _paired(_pairs(20), effect=0.2)
+    equal = _paired(_pairs(20, evidence_valid=True), effect=0.2)
     assert (equal.verdict, equal.favors) == ("equivalent", None)
 
 
 def test_paired_provider_swaps_between_arms_cannot_change_the_verdict():
-    fixed = _paired(_pairs(40, cursor="FAIL"))
-    swapped = _paired(_pairs(40, cursor="FAIL", swap=True))
+    fixed = _paired(_pairs(40, cursor="FAIL", evidence_valid=True))
+    swapped = _paired(_pairs(40, cursor="FAIL", swap=True, evidence_valid=True))
     assert swapped == fixed and fixed.favors == CLAUDE
     same_provider = [replace(c, runner=CLAUDE) for c in _pairs(40, cursor="FAIL")]
     assert _paired(same_provider).reasons == ("no-overlap",)
@@ -1530,14 +1533,14 @@ def test_paired_one_sided_traffic_and_two_blocked_arms_are_inconclusive():
 
 def test_paired_later_retries_cannot_supply_a_win():
     blocked = _pairs(20, cursor="BLOCKED", truth=None)
-    retried = _pairs(40, cursor="FAIL", attempt=2)
+    retried = _pairs(40, cursor="FAIL", attempt=2, evidence_valid=True)
     assert _paired(blocked, retried).reasons == ("no-overlap",)
     counted = [replace(c, attempt=1) for c in retried]
     assert _paired(counted).favors == CLAUDE
 
 
 def test_paired_rulings_by_either_participant_cannot_supply_shared_truth():
-    rows = _pairs(40, cursor="FAIL", truth=None)
+    rows = _pairs(40, cursor="FAIL", truth=None, evidence_valid=True)
     for judge in (CLAUDE, CURSOR):
         ruled = [replace(c, ruling="wrong", ruled_by=judge) if c.runner == CURSOR else c for c in rows]
         assert _paired(ruled).reasons == ("no-overlap",)
@@ -1546,7 +1549,7 @@ def test_paired_rulings_by_either_participant_cannot_supply_shared_truth():
 
 
 def test_paired_participant_ruling_keeps_the_independent_truth_it_travels_with():
-    rows = _pairs(40, cursor="FAIL", truth=None)
+    rows = _pairs(40, cursor="FAIL", truth=None, evidence_valid=True)
     conflicting = [
         replace(c, truth_result="FAIL", ruling="wrong", ruled_by=CURSOR) if c.runner == CLAUDE
         else replace(c, truth_result="PASS")
@@ -2297,13 +2300,13 @@ def test_unpaired_verdict_guards_reliability_evidence_validity_and_uncertainty(t
 
 
 def test_paired_verdict_guards_reliability_evidence_validity_and_uncertainty():
-    base = _pairs(40, cursor="FAIL")
+    base = _pairs(40, cursor="FAIL", evidence_valid=True)
     ok = _paired(base)
     assert (ok.design, ok.verdict, ok.favors, ok.reasons) == ("paired", "difference", CLAUDE, ())
     mirrored = _paired(base, left=CURSOR, right=CLAUDE)
     assert (mirrored.verdict, mirrored.favors, mirrored.reasons) == ("difference", CLAUDE, ())
 
-    blocked_claude = _pairs(20, claude="BLOCKED", cursor="PASS", truth=None, start=100)
+    blocked_claude = _pairs(20, claude="BLOCKED", cursor="PASS", truth=None, start=100, evidence_valid=True)
     behind_rel = _paired(base, blocked_claude)
     assert (behind_rel.verdict, behind_rel.favors, behind_rel.reasons) == ("inconclusive", None, ("first_return-behind",))
     assert _paired(base, blocked_claude, left=CURSOR, right=CLAUDE).reasons == ("first_return-behind",)
@@ -2334,7 +2337,7 @@ def test_paired_verdict_guards_reliability_evidence_validity_and_uncertainty():
     zero_ev = [replace(c, evidence_valid=False) for c in base]
     assert _paired(zero_ev).reasons == ("evidence_valid-invalid",)
 
-    small_imprecise = _paired(_pairs(20, cursor="FAIL"))
+    small_imprecise = _paired(_pairs(20, cursor="FAIL", evidence_valid=True))
     assert small_imprecise.verdict == "inconclusive"
     assert small_imprecise.favors is None
     assert set(small_imprecise.reasons) == {"first_return-imprecise", "evidence_valid-imprecise"}
@@ -2610,3 +2613,65 @@ def test_possible_accuracy_credits_each_supported_scenario_in_an_invalid_return(
     assert decision == ("inconclusive", ("missing-grades",))
     assert decide("PASS")[1] == ("retain-exploration", ())
     assert decide("FAIL")[1] == ("hold-exploration", ("accuracy-below-floor",))
+
+
+def test_paired_verdict_never_treats_missing_evidence_grades_as_valid():
+    from lib.qa_provider_eval import candidate_from_rows, compare_matched_pairs
+
+    ungraded = _pairs(40, cursor="FAIL")
+    for groups, left, right in (
+        ((ungraded,), CLAUDE, CURSOR),
+        ((ungraded,), CURSOR, CLAUDE),
+        ((_pairs(40, cursor="FAIL", swap=True),), CLAUDE, CURSOR),
+    ):
+        verdict = _paired(*groups, left=left, right=right)
+        assert (verdict.verdict, verdict.favors, verdict.reasons) == (
+            "inconclusive", None, ("evidence_valid-unmeasured",),
+        )
+
+    graded = _pairs(40, cursor="FAIL", evidence_valid=True)
+    ungraded_report, graded_report = compare_matched_pairs(ungraded), compare_matched_pairs(graded)
+    assert (ungraded_report.comparable_pairs, ungraded_report.excluded, len(ungraded_report.assignments)) == (
+        graded_report.comparable_pairs, graded_report.excluded, len(graded_report.assignments),
+    )
+    bad = [replace(c, evidence_valid=False) for c in graded]
+    assert _paired(bad).reasons == ("evidence_valid-invalid",)
+    one_arm_missing = [replace(c, evidence_valid=None) if c.runner == CURSOR else c for c in graded]
+    for left, right in ((CLAUDE, CURSOR), (CURSOR, CLAUDE)):
+        assert _paired(one_arm_missing, left=left, right=right).reasons == ("evidence_valid-unmeasured",)
+    swapped_missing = [
+        replace(c, evidence_valid=None) if c.arm == "shootout" else c
+        for c in _pairs(40, cursor="FAIL", swap=True, evidence_valid=True)
+    ]
+    assert _paired(swapped_missing).reasons == ("evidence_valid-unmeasured",)
+
+    rows = []
+    for i in range(40):
+        (p_job, p_run), (s_job, s_run) = _row_pair(
+            p_job_extra={"ticket_id": f"t-{i}"}, s_job_extra={"ticket_id": f"t-{i}"},
+            p_run_extra={"ticket_id": f"t-{i}"}, s_run_extra={"ticket_id": f"t-{i}", "result": "FAIL"},
+        )
+        rows.append((p_job, p_run, s_job, s_run))
+    from_rows = [
+        candidate
+        for p_job, p_run, s_job, s_run in rows
+        for candidate in (
+            candidate_from_rows(p_job, p_run, truth_result="PASS"),
+            candidate_from_rows(s_job, s_run, truth_result="PASS"),
+        )
+    ]
+    row_verdict = _paired(from_rows)
+    assert (row_verdict.verdict, row_verdict.favors, row_verdict.reasons) == (
+        "inconclusive", None, ("evidence_valid-unmeasured",),
+    )
+    graded_rows = [
+        candidate
+        for p_job, p_run, s_job, s_run in rows
+        for candidate in (
+            candidate_from_rows(p_job, p_run, truth_result="PASS", evidence_valid=True),
+            candidate_from_rows(s_job, s_run, truth_result="PASS", evidence_valid=True),
+        )
+    ]
+    graded_verdict = _paired(graded_rows)
+    assert (graded_verdict.verdict, graded_verdict.favors, graded_verdict.reasons) == ("difference", CLAUDE, ())
+    assert _paired(graded_rows, left=CURSOR, right=CLAUDE).favors == CLAUDE
