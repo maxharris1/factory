@@ -1,16 +1,22 @@
+import ast
+import hashlib
 import inspect
 import json
+import socket
 import sqlite3
 import subprocess
 import sys
+import urllib.request
 from contextlib import closing
 from dataclasses import FrozenInstanceError, replace
 from itertools import permutations
+from pathlib import Path
 
 import pytest
 
-from lib import routing_settings
-from lib.factory_md import QaAllocation, QaConfig, QaLane, QaRunner
+import lib.qa_mixed_policy
+from lib import queue, routing_settings
+from lib.factory_md import QaAllocation, QaConfig, QaLane, QaRunner, load_factory_md
 from lib.qa_mixed_policy import (
     MIXED_QA_RUNNERS,
     ProjectMixOptIn,
@@ -20,12 +26,13 @@ from lib.qa_mixed_policy import (
     _select_from_draw,
     decide_mixed_qa_runner,
     preview_distribution,
+    preview_effective_policy,
     read_saved_qa_mix,
     saved_mix_from_live_routing,
     stage_mixed_allocation,
     verify_candidate,
 )
-from lib.qa_runner_policy import MAX_RECORD_LENGTH, MAX_UNIT_LENGTH
+from lib.qa_runner_policy import MAX_RECORD_LENGTH, MAX_UNIT_LENGTH, decide_qa_runner
 from lib.role_router import ReviewShare, ShareTable, central_routing
 
 PROFILES = (
@@ -133,7 +140,6 @@ def test_policy_1_two_eligible_refuses_entire_mix_with_safe_reasons(inputs, read
     (dict(qa=replace(QA, allocation=QaAllocation(1, (("cursor-cloud", 50), ("claude-cloud", 50))))), "qa.allocation"),
     (dict(qa=replace(QA, runners=(QaRunner("cursor-cloud", "web", "other"),))), "qa.runners.model"),
     (dict(qa=replace(QA, runners=(QaRunner("cursor-cloud", "elsewhere"),))), "qa.runners.environment"),
-    (dict(qa=replace(QA, runners=(*QA.runners, QaRunner("cursor", "web")))), "qa.runners"),
     (dict(readiness=(*READY, replace(READY[2], provider=" GEMINI "))), "readiness"),
     (dict(opt_in=replace(OPT_IN, allowed_environments={**ENVIRONMENTS, "gemini-cloud": "ci"})), "allowed_environments"),
 ])
@@ -386,3 +392,146 @@ def test_policy_2_batch_reports_actual_draws_without_quotas(candidate):
     assert dict(preview.observed) == pytest.approx({"claude-cloud": 30.76, "cursor-cloud": 39.88, "gemini-cloud": 29.36})
     empty = preview_distribution(candidate, [])
     assert empty.total == 0 and not any(dict(empty.observed).values())
+
+
+NOW = 160.0
+WEIGHTED = replace(QA, allocation=QaAllocation(3, (("cursor-cloud", 60), ("claude-cloud", 40))))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def preview(inputs, ticket="1", **changes):
+    return preview_effective_policy(**(inputs | dict(ticket=ticket, now=NOW) | changes))
+
+
+@pytest.mark.parametrize("opt_in", [None, replace(OPT_IN, enabled=False)])
+def test_policy_3_without_opt_in_preserves_ordered_and_weighted_byte_for_byte(inputs, opt_in):
+    stale = tuple(replace(r, recorded_at=-1e9, source="declared", capabilities={}) for r in READY)
+    inputs.update(opt_in=opt_in, readiness=stale)
+    project, _ = load_factory_md(REPO_ROOT / "factory.md")
+    for qa in (QA, project.qa):
+        result = preview(inputs, qa=qa)
+        assert (result.status, result.runner, result.assignment_record) == ("ordered", qa.runners[0].name, None)
+        assert (result.candidate, result.refusals, result.effective_gate) == (None, (), "block")
+    for ticket in map(str, range(1, 201)):
+        result = preview(inputs, ticket, qa=WEIGHTED)
+        decision = decide_qa_runner(WEIGHTED, inputs["repo"], ticket)
+        assert (result.status, result.runner) == ("weighted", decision.selected)
+        assert json.dumps(result.assignment_record).encode() == json.dumps(decision.record()).encode()
+    assert preview(inputs, qa=None).status == "no_qa"
+
+
+def test_policy_3_fresh_measured_readiness_previews_the_mixed_draw(inputs):
+    candidate = stage_mixed_allocation(**inputs).candidate
+    for now in (100, 100 + 3600):
+        result = preview(inputs, "1", now=now)
+        decision = decide_mixed_qa_runner(candidate, inputs["repo"], "1")
+        assert (result.status, result.runner, result.candidate) == ("mixed", "cursor-cloud", candidate)
+        assert result.assignment_record == decision.record()
+        assert result.effective_gate == "block" and not result.gate_weakened
+
+
+@pytest.mark.parametrize("changes", [
+    dict(qa=None),
+    dict(qa=replace(QA, shootout=True)),
+    dict(qa=replace(QA, runners=(QaRunner("local-docker", "dev"),))),
+    dict(qa=replace(QA, runners=(QaRunner("cursor-cloud", "web"), QaRunner("local-docker", "dev")))),
+    dict(qa=replace(QA, runners=())),
+    dict(qa=replace(QA, profile="fullstack")),
+    dict(qa=replace(QA, profile=None)),
+    dict(qa=replace(QA, runners=(*QA.runners, QaRunner("gemini-cloud", "ci")))),
+    dict(qa=replace(QA, runners=(QaRunner("gemini-cloud", "ci"),))),
+    dict(qa=replace(QA, runners=(QaRunner("claude", "ci"),))),
+    dict(qa=replace(QA, runners=(*QA.runners, QaRunner("cursor", "web")))),
+    dict(qa=replace(QA, runners=(QaRunner("claude-cloud", "ci"), QaRunner("claude-cloud", "ci")))),
+])
+def test_policy_3_excludes_local_execution_shootout_and_unsupported_configs(inputs, changes):
+    result = preview(inputs, **changes)
+    qa = changes["qa"]
+    assert result.status == "refused" and result.candidate is None
+    assert [r.code for r in result.refusals] == ["unsupported_config"]
+    assert result.effective_gate == (qa.gate if qa else None) and not result.gate_weakened
+
+
+@pytest.mark.parametrize("change", [
+    dict(shares=(("claude", 30), ("cursor", 40), ("codex", 30))),
+    dict(profiles=(*PROFILES[:2], QaProfile("codex", "codex", "gpt-6", "high"))),
+])
+def test_policy_3_excludes_unsupported_providers(inputs, change):
+    result = preview(inputs, saved_mix=replace(inputs["saved_mix"], **change))
+    assert result.status == "refused" and result.runner == "cursor-cloud" and result.assignment_record is None
+    assert "unsupported_provider" in {r.code for r in result.refusals}
+    assert result.effective_gate == "block" and not result.gate_weakened
+
+
+@pytest.mark.parametrize(("changes", "code"), [
+    (dict(now=100 + 3600.5), "stale_readiness"),
+    (dict(readiness=(*READY[:2], replace(READY[2], recorded_at=NOW + 1))), "future_readiness"),
+    (dict(readiness=(*READY[:2], replace(READY[2], recorded_at=float("nan")))), "invalid_time"),
+    (dict(readiness=(*READY[:2], replace(READY[2], recorded_at=float("inf")))), "invalid_time"),
+    (dict(readiness=(*READY[:2], replace(READY[2], recorded_at=True))), "invalid_time"),
+    (dict(readiness=(*READY[:2], replace(READY[2], source="declared"))), "unmeasured_readiness"),
+    (dict(readiness=(*READY[:2], replace(READY[2], capabilities={}))), "incomplete_capabilities"),
+    (dict(readiness=(*READY[:2], replace(READY[2], capabilities={"artifacts": "unverified"}))), "incomplete_capabilities"),
+    (dict(browser=True), "incomplete_capabilities"),
+    (dict(qa=replace(QA, profile="full-stack")), "incomplete_capabilities"),
+    (dict(now=float("nan")), "invalid_time"),
+    (dict(max_age_seconds=float("inf")), "invalid_time"),
+])
+def test_policy_3_stale_or_underspecified_readiness_keeps_blocking_qa(inputs, changes, code):
+    result = preview(inputs, **changes)
+    assert result.status == "refused" and result.candidate is None
+    assert code in {r.code for r in result.refusals}
+    assert result.runner == "cursor-cloud" and result.assignment_record is None
+    assert result.effective_gate == "block" and not result.gate_weakened
+
+
+def _sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _refuse(*_args, **_kwargs):
+    raise AssertionError("preview attempted a side effect")
+
+
+def test_policy_3_preview_cannot_enqueue_persist_or_contact_a_provider(inputs, tmp_path, monkeypatch):
+    db = tmp_path / "qa.db"
+    factory_md = REPO_ROOT / "factory.md"
+    before = (_sha256(db), _sha256(factory_md))
+    for target, name in [
+        (socket, "socket"), (socket, "create_connection"), (subprocess, "Popen"), (subprocess, "run"),
+        (urllib.request, "urlopen"), (routing_settings, "change"),
+    ]:
+        monkeypatch.setattr(target, name, _refuse)
+    for cls in vars(queue).values():
+        for attr in [a for a in vars(cls) if a.startswith("enqueue")] if isinstance(cls, type) else ():
+            monkeypatch.setattr(cls, attr, _refuse)
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as connection:
+        inputs["saved_mix"] = read_saved_qa_mix(connection, central_routing())
+    project, _ = load_factory_md(factory_md)
+    outcomes = {
+        preview(inputs).status,
+        preview(inputs, qa=project.qa).status,
+        preview(inputs, qa=WEIGHTED, opt_in=None).status,
+        preview(inputs, now=1e9).status,
+    }
+    assert outcomes == {"mixed", "refused", "weighted"}
+    assert (_sha256(db), _sha256(factory_md)) == before
+
+
+def test_policy_3_module_imports_no_side_effect_paths():
+    tree = ast.parse(Path(lib.qa_mixed_policy.__file__).read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported |= {f"{node.module}.{alias.name}" for alias in node.names} | {node.module}
+    forbidden = ("socket", "subprocess", "urllib", "http", "requests", "lib.queue", "lib.dispatch", "lib.github")
+    assert not [name for name in imported if name.startswith(forbidden)]
+    attributes = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    assert not attributes & {"change", "execute", "executemany", "executescript", "commit", "enqueue", "write_text"}
+    calls = {
+        node.attr for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "routing_settings"
+    }
+    assert calls == {"live_routing"}

@@ -79,3 +79,37 @@ the batch can differ from the requested shares. For example, the
 [fixed preview tests](../../tests/test_qa_mixed_policy.py) assign ticket 1 to
 Cursor and observe 39.88% Cursor across tickets 1 through 10,000 for the same
 40% request.
+
+## Preview the effective policy
+
+`preview_effective_policy` reports what one ticket would run under the mix. It
+takes the staging inputs plus `ticket`, `now` and optionally `max_age_seconds`
+and `browser`. The age limit defaults to one hour. The `EffectivePreview` status
+is one of five values.
+
+| Status | When | Runner | Assignment record |
+| --- | --- | --- | --- |
+| `no_qa` | No opt-in and no QA configuration | none | none |
+| `ordered` | No opt-in and no `qa.allocation` | `qa.runners[0]` | none |
+| `weighted` | No opt-in and `qa.allocation` is set | the project draw | `decide_qa_runner(qa, repo, ticket).record()` |
+| `mixed` | Opt-in staged with fresh measured readiness | the mixed draw | `MixedQaDecision.record()` |
+| `refused` | Opt-in that cannot stage | the project's current runner | the project's current record |
+
+Without an enabled opt-in, the preview matches the dispatcher exactly and ignores
+the saved mix and readiness. A refused opt-in reports refusals and leaves the
+project on its current ordered or weighted runner.
+
+The mix excludes a missing QA configuration, `qa.shootout`, any `local-docker`
+runner and any provider outside the three cloud providers. Before drawing, the
+preview rejects readiness recorded in the future or more than `max_age_seconds`
+before `now`. It also rejects readiness without a finite timestamp, from a source
+other than `measured`, or missing a measured result for a capability that
+[`qa_capabilities.describe`](../../lib/qa_capabilities.py) requires for the project.
+A refusal never changes the gate: `effective_gate` equals `qa.gate` and
+`gate_weakened` stays false, so blocking QA keeps blocking.
+
+The module is read-only. It reads the saved mix through `live_routing` and never
+calls `routing_settings.change`, opens a socket, starts a process, enqueues a job
+or writes `factory.md`. The [`test_policy_3` tests](../../tests/test_qa_mixed_policy.py)
+replace those paths with failing stubs, compare SHA-256 digests of the database
+and `factory.md` before and after, and audit the module's imports.
