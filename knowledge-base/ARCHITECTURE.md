@@ -32,6 +32,14 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
   record private checkpoint times without enabling [dashboard playback](../docs/architecture/qa.md).
   [Offline diagnosis](../tests/test_qa_lane_progress.py) uses the saved activity
   flag to distinguish checkpoint observation from activity collection.
+  At or after expiry, the [QA worker](../lib/qa_cloud.py) records each lane attempt's
+  first timely result and bundle identities in `qa-deadline-version` events using
+  the store timestamp and a hash of the ETag. If pinning fails, the worker writes
+  `qa-deadline-version-pending` events in the same transaction as the unreadable
+  diagnosis. [Retries after a restart](../tests/test_qa_cloud.py) must pin the
+  earliest recorded identities before fetching. The `qa-deadline-evidence` events
+  distinguish an unreadable store from a missing object and retain the original
+  offset on replacement.
 - **Tracker history** records human decisions and receipts. A comment alone cannot
   prove dispatch registration, execution, current configuration or an unreported attempt.
 

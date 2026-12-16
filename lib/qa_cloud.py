@@ -907,23 +907,33 @@ def _deadline(plan: RunPlan, row: LaneRow) -> float:
     return row.started_at + plan.qa.timeout_minutes * 60
 
 
-def _deadline_evidence(listed: list[dict[str, Arrival]], deadline: float, unconfirmed: set[str]) -> str:
-    """Per component: `<name>=<state> [<offset>s]`; `identity-changed` means a later listing
-    no longer matches the first timely version, and `unknown` means no listing or a timely
-    version a storage error left unconfirmed."""
+@dataclass(frozen=True)
+class _DeadlineVersion:
+    modified: float
+    etag_hash: str
+
+    def detail(self, lane_id: str, name: str) -> str:
+        return f"({lane_id}) {name} {self.modified} {self.etag_hash}"
+
+
+def _deadline_evidence(
+    listed: list[dict[str, Arrival]], deadline: float, unconfirmed: set[str],
+    changed: dict[str, _DeadlineVersion], pending: dict[str, _DeadlineVersion],
+) -> str:
     parts = []
     for name, label in ((RESULT_NAME, "result"), (BUNDLE_NAME, "bundle")):
-        if not listed:
-            parts.append(f"{label}=unknown")
+        if not listed or name in pending:
+            parts.append(f"{label}=unreadable")
             continue
         first = listed[0][name]
-        changed = first.state == "timely" and any(later[name] != first for later in listed[1:])
-        if first.state == "timely" and not changed and name in unconfirmed:
-            parts.append(f"{label}=unknown")
-            continue
-        state = "identity-changed" if changed else first.state
-        if first.version is not None:
-            state += f" {round(first.version.modified.timestamp() - deadline):+d}s"
+        if name in changed:
+            state = "identity-changed"
+            modified = changed[name].modified
+        else:
+            state = "unreadable" if first.state == "timely" and name in unconfirmed else first.state
+            modified = first.version.modified.timestamp() if first.version is not None else None
+        if modified is not None:
+            state += f" {round(modified - deadline):+d}s"
         parts.append(f"{label}={state}")
     return "; ".join(parts)
 
@@ -2278,7 +2288,7 @@ class QaWorker:
                 trigger = "ended-final-intake"
                 self._mark_final_intake(row, trigger)
 
-            found = self._intake(plan, row)
+            found = self._intake(plan, row, deadline=self.queue.now() >= _deadline(plan, row))
             if self._settle_intake(plan, row, found, release=False):
                 return
             result = found.result if isinstance(found, PendingBundle) else None
@@ -2875,6 +2885,37 @@ class QaWorker:
         except Exception as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: stop failed: {type(exc).__name__}")
 
+    def _pin_deadline_versions(
+        self, row: LaneRow, versions: dict[str, _DeadlineVersion]
+    ) -> dict[str, _DeadlineVersion]:
+        marker = f"({row.lane_id}) "
+        pins: dict[str, _DeadlineVersion] = {}
+        recorded: set[str] = set()
+        try:
+            with self.queue.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                for event, detail in connection.execute(
+                    """SELECT event, detail FROM job_events
+                       WHERE job_id = ? AND event IN ('qa-deadline-version', 'qa-deadline-version-pending')
+                         AND instr(detail, ?) = 1
+                       ORDER BY id""",
+                    (row.job_id, marker),
+                ):
+                    name, modified, etag_hash = detail.removeprefix(marker).split()
+                    pins.setdefault(name, _DeadlineVersion(float(modified), etag_hash))
+                    if event == "qa-deadline-version":
+                        recorded.add(name)
+                for name, version in versions.items():
+                    if name in recorded:
+                        continue
+                    first = pins.setdefault(name, version)
+                    detail = first.detail(row.lane_id, name)
+                    if not record_job_event(connection, row.job_id, "qa-deadline-version", detail, self.queue.now()):
+                        raise StorageError("deadline version not recorded")
+        except (sqlite3.Error, ValueError) as exc:
+            raise StorageError("deadline version unavailable") from exc
+        return pins
+
     def _intake(self, plan: RunPlan, row: LaneRow, *, deadline: bool = False) -> dict | PendingBundle | None:
         folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
         if folder.exists():
@@ -2884,15 +2925,31 @@ class QaWorker:
         parsed_result: dict | None = None
         listed: list[dict[str, Arrival]] = []
         unconfirmed: set[str] = set()
+        pins: dict[str, _DeadlineVersion] = {}
+        pending: dict[str, _DeadlineVersion] = {}
+        changed: dict[str, _DeadlineVersion] = {}
 
         def timely_versions() -> dict[str, StoredObject]:
+            nonlocal pins, pending
             prefix = lane_prefix(plan.repo, row.run_id, row.lane_no)
             arrivals = judge_arrivals(storage.list_objects(prefix), prefix, _deadline(plan, row))
-            listed.append(arrivals)
-            return {
+            timely = {
                 name: arrival.version for name, arrival in arrivals.items()
                 if arrival.state == "timely" and arrival.version is not None
             }
+            versions = {
+                name: _DeadlineVersion(obj.modified.timestamp(), hashlib.sha256(obj.etag.encode()).hexdigest())
+                for name, obj in timely.items()
+            }
+            pending = {name: version for name, version in versions.items() if name not in pins}
+            if not listed or pending:
+                pins = self._pin_deadline_versions(row, versions)
+                pending.clear()
+            listed.append(arrivals)
+            for name, pin in pins.items():
+                if versions.get(name) != pin:
+                    changed[name] = pin
+            return {name: obj for name, obj in timely.items() if name not in changed}
 
         def observed_result(result: dict) -> None:
             nonlocal result_at, parsed_result
@@ -2921,7 +2978,7 @@ class QaWorker:
             if deadline and isinstance(exc, StorageError):
                 version_changed = len(listed) > 1 and listed[0] != listed[-1]
                 unconfirmed.update((BUNDLE_NAME,) if result_at is not None else (RESULT_NAME, BUNDLE_NAME))
-                if listed:
+                if listed and not pending:
                     # A version that vanished before its fetch shows only in a fresh listing.
                     with suppress(StorageError):
                         timely_versions()
@@ -2941,11 +2998,17 @@ class QaWorker:
             raise
         finally:
             if deadline:
-                evidence = _deadline_evidence(listed, _deadline(plan, row), unconfirmed)
+                evidence = _deadline_evidence(listed, _deadline(plan, row), unconfirmed, changed, pending)
                 detail = f"lane {row.lane_no} ({row.lane_id}): {evidence}"
                 try:
                     with self.queue.connect() as connection:
                         record_job_event(connection, row.job_id, "qa-deadline-evidence", detail, self.queue.now())
+                        # A later listing may already contain a replacement when pinning recovers.
+                        for name, version in pending.items():
+                            record_job_event(
+                                connection, row.job_id, "qa-deadline-version-pending",
+                                version.detail(row.lane_id, name), self.queue.now(),
+                            )
                 except sqlite3.Error as error:
                     self.log(f"qa lane {row.lane_no} of {row.run_id}: qa-deadline-evidence not recorded: {error}")
 
