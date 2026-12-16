@@ -1706,3 +1706,187 @@ def test_file_only_sync_failure_preserves_unpersisted_status_and_escalation(tmp_
         assert within.stopped and within.persisted and within.reasons == ()
     assert TrialLedger(durable_dir).confirm_stop(FakeTerminalObserver({durable_rid: True})).confirmed == (durable_rid,)
     assert not limits.safe_summary(TrialLedger(durable_dir).snapshot())["escalation_required"]
+
+
+@pytest.mark.parametrize("provider", TRIAL_PROVIDERS)
+def test_delayed_confirmation_predating_new_stop_is_rejected(tmp_path: Path, provider: str) -> None:
+    ledger = TrialLedger(tmp_path)
+    rid = ledger.reserve(good_auth(), provider=provider, worst_case_cost=2).reservation_id
+    ledger.request_stop(limits.StopReason.OPERATOR_CANCELLED, stopper=FakeStopper())
+    working_stopper = FakeStopper()
+
+    def fail_write(fd: int, data: bytes) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    class FailingStopper:
+        def request_stop(self, reservation_id: str, prov: str, arm_id: str | None, reason: limits.StopReason) -> None:
+            raise RuntimeError("shutdown failed")
+
+    class DelayedPendingObserver:
+        def confirm_stopped(self, reservation_id: str, prov: str, arm_id: str | None) -> bool:
+            assert (reservation_id, prov, arm_id) == (rid, provider, None)
+            assert TrialLedger(tmp_path).confirm_stop(FakeTerminalObserver({rid: True})).confirmed == (rid,)
+            assert not TrialLedger(tmp_path, write=fail_write).record_started(
+                rid, "late-arm", stopper=FailingStopper(),
+            )
+            overrun = TrialLedger(tmp_path).observe_arm_limits(
+                reservation_id=rid, elapsed_seconds=99999, stopper=working_stopper,
+            )
+            assert overrun.stopped and overrun.persisted
+            assert overrun.shutdown_requested == (rid,) and overrun.unconfirmed_reservations == (rid,)
+            return True
+
+    stale_result = ledger.confirm_stop(DelayedPendingObserver())
+    assert stale_result.confirmed == () and stale_result.unconfirmed == (rid,)
+    assert working_stopper.calls == [(rid, provider, None, limits.StopReason.TIMEOUT_EXCEEDED)]
+
+    reopened = TrialLedger(tmp_path).snapshot()
+    assert reopened.unconfirmed_stops == {rid}
+    assert reopened.reservations[rid].status is ReservationStatus.RESERVED and reopened.reservations[rid].arm_id is None
+    summary = limits.safe_summary(reopened)
+    assert summary["unconfirmed_stop_count"] == 1 and summary["escalation_required"] is True
+    assert_starts_refused(tmp_path)
+
+    fresh_observer = FakeTerminalObserver({rid: True})
+    fresh_result = TrialLedger(tmp_path).confirm_stop(fresh_observer)
+    assert fresh_result.confirmed == (rid,) and fresh_result.unconfirmed == ()
+    assert fresh_observer.calls == [(rid, provider, None)]
+    final = TrialLedger(tmp_path).snapshot()
+    assert not final.unconfirmed_stops and not limits.safe_summary(final)["escalation_required"]
+
+    started_dir = tmp_path / "started"
+    started_ledger = TrialLedger(started_dir)
+    started_rid = started_ledger.launch(good_auth(), LedgerLauncher(), provider=provider, worst_case_cost=2).reservation_id
+    started_ledger.request_stop(limits.StopReason.OPERATOR_CANCELLED, stopper=FakeStopper())
+
+    class DelayedStartedObserver:
+        def confirm_stopped(self, reservation_id: str, prov: str, arm_id: str | None) -> bool:
+            TrialLedger(started_dir).observe_arm_limits(
+                reservation_id=started_rid, elapsed_seconds=99999, stopper=FakeStopper(),
+            )
+            return True
+
+    started_stale = started_ledger.confirm_stop(DelayedStartedObserver())
+    assert started_stale.confirmed == () and started_stale.unconfirmed == (started_rid,)
+    assert TrialLedger(started_dir).snapshot().unconfirmed_stops == {started_rid}
+    assert TrialLedger(started_dir).confirm_stop(FakeTerminalObserver({started_rid: True})).confirmed == (started_rid,)
+
+
+@pytest.mark.parametrize("provider", TRIAL_PROVIDERS)
+def test_stop_dispatches_shutdown_when_reread_fails_after_stop_write_failure(
+    tmp_path: Path, provider: str,
+) -> None:
+    writes = 0
+
+    def fail_second_write(fd: int, data: bytes) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            raise OSError(errno.EIO, "outcome write failed")
+        limits._write_all(fd, data)
+
+    launch_result = TrialLedger(tmp_path, write=fail_second_write).launch(
+        good_auth(), LedgerLauncher(), provider=provider, worst_case_cost=2,
+    )
+    rid = launch_result.reservation_id
+    assert launch_result.allowed and rid and launch_result.reasons == ("ledger-outcome-unrecorded",)
+
+    real_pread = os.pread
+    fail_pread = False
+
+    def fail_stop_write(fd: int, data: bytes) -> None:
+        nonlocal fail_pread
+        fail_pread = True
+        raise OSError(errno.EIO, "stop write failed")
+
+    def pread_after_write(fd: int, n: int, offset: int) -> bytes:
+        if fail_pread:
+            raise OSError(errno.EIO, "reread failed")
+        return real_pread(fd, n, offset)
+
+    stopper = FakeStopper()
+    with patch("os.pread", side_effect=pread_after_write):
+        dispatch = TrialLedger(tmp_path, write=fail_stop_write).observe_arm_limits(
+            reservation_id=rid, elapsed_seconds=99999, stopper=stopper,
+        )
+    assert dispatch.stopped and not dispatch.persisted and dispatch.reasons == ("ledger-write-failed",)
+    assert dispatch.shutdown_requested == (rid,) and not dispatch.shutdown_errors
+    assert dispatch.unconfirmed_reservations == (rid,)
+    assert stopper.calls == [(rid, provider, None, limits.StopReason.TIMEOUT_EXCEEDED)]
+
+    reopened = TrialLedger(tmp_path).snapshot()
+    assert reopened.stopped and reopened.unconfirmed_stops == {rid}
+    assert reopened.failed_stop_reasons == (limits.StopReason.TIMEOUT_EXCEEDED,)
+    assert limits.safe_summary(reopened)["escalation_required"] is True
+    assert_starts_refused(tmp_path)
+
+    confirmed_dir = tmp_path / "confirmed-pending"
+    confirmed_ledger = TrialLedger(confirmed_dir)
+    confirmed_rid = confirmed_ledger.reserve(good_auth(), provider=provider, worst_case_cost=2).reservation_id
+    confirmed_ledger.request_stop(limits.StopReason.OPERATOR_CANCELLED, stopper=FakeStopper())
+    assert confirmed_ledger.confirm_stop(FakeTerminalObserver({confirmed_rid: True})).confirmed == (confirmed_rid,)
+
+    fail_pread = False
+    confirmed_stopper = FakeStopper()
+    with patch("os.pread", side_effect=pread_after_write):
+        confirmed_dispatch = TrialLedger(confirmed_dir, write=fail_stop_write).observe_arm_limits(
+            reservation_id=confirmed_rid, elapsed_seconds=99999, stopper=confirmed_stopper,
+        )
+    assert confirmed_dispatch.stopped and not confirmed_dispatch.persisted
+    assert confirmed_dispatch.shutdown_requested == (confirmed_rid,)
+    assert confirmed_dispatch.unconfirmed_reservations == (confirmed_rid,)
+    assert confirmed_stopper.calls == [(confirmed_rid, provider, None, limits.StopReason.TIMEOUT_EXCEEDED)]
+    assert TrialLedger(confirmed_dir).snapshot().unconfirmed_stops == {confirmed_rid}
+
+
+@pytest.mark.parametrize("provider", TRIAL_PROVIDERS)
+def test_replay_preserves_late_arm_discovered_after_trigger_stop_invalidates_pending_confirmation(
+    tmp_path: Path, provider: str,
+) -> None:
+    ledger = TrialLedger(tmp_path)
+    rid = ledger.reserve(good_auth(), provider=provider, worst_case_cost=2).reservation_id
+    ledger.request_stop(limits.StopReason.OPERATOR_CANCELLED, stopper=FakeStopper())
+    assert ledger.confirm_stop(FakeTerminalObserver({rid: True})).confirmed == (rid,)
+    ledger.request_stop(limits.StopReason.PROVIDER_OUTAGE, trigger_reservation_id=rid, stopper=FakeStopper())
+    with ledger.ledger_path.open("ab") as stream:
+        stream.write(_line(
+            seq=5,
+            event="late_arm_discovered",
+            reservation_id=rid,
+            provider=provider,
+            arm_id="late-real-id",
+        ))
+
+    reopened = TrialLedger(tmp_path)
+    snap = reopened.snapshot()
+    assert not snap.integrity_uncertain and snap.integrity_reasons == ()
+    assert snap.reservations[rid] == ReservationRecord(
+        rid, provider, Decimal(2), ReservationStatus.STARTED, arm_id="late-real-id",
+    )
+    assert snap.unconfirmed_stops == {rid}
+
+    stopper = FakeStopper()
+    dispatch = reopened.request_stop(limits.StopReason.PROVIDER_OUTAGE, stopper=stopper)
+    assert dispatch.persisted and dispatch.shutdown_requested == (rid,)
+    assert stopper.calls == [(rid, provider, "late-real-id", limits.StopReason.PROVIDER_OUTAGE)]
+
+    observer = FakeTerminalObserver({rid: True})
+    confirmed = reopened.confirm_stop(observer)
+    assert confirmed.confirmed == (rid,) and confirmed.unconfirmed == ()
+    assert observer.calls == [(rid, provider, "late-real-id")]
+
+    invalid_dir = tmp_path / "no-prior-pending-confirmation"
+    invalid_ledger = TrialLedger(invalid_dir)
+    invalid_rid = invalid_ledger.reserve(good_auth(), provider=provider, worst_case_cost=2).reservation_id
+    invalid_ledger.request_stop(limits.StopReason.PROVIDER_OUTAGE, trigger_reservation_id=invalid_rid)
+    with invalid_ledger.ledger_path.open("ab") as stream:
+        stream.write(_line(
+            seq=3,
+            event="late_arm_discovered",
+            reservation_id=invalid_rid,
+            provider=provider,
+            arm_id="late-real-id",
+        ))
+    invalid_snap = TrialLedger(invalid_dir).snapshot()
+    assert invalid_snap.integrity_uncertain and invalid_snap.integrity_reasons == ("record-transition-invalid",)
+    assert invalid_snap.reservations[invalid_rid].arm_id is None

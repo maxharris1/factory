@@ -493,6 +493,7 @@ class _Replay:
         self.next_seq = 1
         self.stops: list[StopRecord] = []
         self.confirmations: dict[str, StopConfirmation] = {}
+        self.invalidated_pending_confirmations: set[str] = set()
 
     def apply(self, raw: bytes) -> None:
         try:
@@ -516,6 +517,7 @@ class _Replay:
             self.stops.append(StopRecord(seq, reason, trigger))
             if trigger is not None and trigger in self.confirmations and self.confirmations[trigger].arm_id is None:
                 del self.confirmations[trigger]
+                self.invalidated_pending_confirmations.add(trigger)
         elif not _identifier(rid) or provider not in TRIAL_PROVIDERS:
             raise _LedgerCorrupt("record-fields-invalid")
         elif event == "reserve":
@@ -523,10 +525,14 @@ class _Replay:
                 raise _LedgerCorrupt("record-after-stop")
             self._reserve(entry, rid, provider)
         elif event == "late_arm_discovered":
-            if rid not in self.confirmations or self.confirmations[rid].arm_id is not None:
+            if (
+                (rid not in self.confirmations or self.confirmations[rid].arm_id is not None)
+                and rid not in self.invalidated_pending_confirmations
+            ):
                 raise _LedgerCorrupt("record-transition-invalid")
             self._outcome(entry, rid, provider, "launch_started")
-            del self.confirmations[rid]
+            self.confirmations.pop(rid, None)
+            self.invalidated_pending_confirmations.discard(rid)
         elif rid in self.confirmations:
             raise _LedgerCorrupt("record-transition-invalid")
         elif event == "stop_confirmed":
@@ -536,8 +542,10 @@ class _Replay:
             if record.provider != provider or "arm_id" not in entry or entry["arm_id"] != record.arm_id:
                 raise _LedgerCorrupt("record-transition-invalid")
             self.confirmations[rid] = StopConfirmation(seq, rid, provider, record.arm_id)
+            self.invalidated_pending_confirmations.discard(rid)
         elif event in ("launch_started", "launch_failed"):
             self._outcome(entry, rid, provider, event)
+            self.invalidated_pending_confirmations.discard(rid)
         else:
             raise _LedgerCorrupt("record-event-unknown")
         self.next_seq += 1
@@ -946,7 +954,9 @@ class TrialLedger:
                 marker_failed = True
             if marker_failed:
                 errors.append("stop-marker-write-failed")
-            outstanding = self._snapshot(fd).outstanding
+            if trigger_conf is not None and trigger is not None:
+                snap = replace(snap, stale_confirmations=snap.stale_confirmations | {trigger})
+            outstanding = snap.outstanding
 
         requested, failed = [], []
         for record in outstanding:
@@ -987,6 +997,8 @@ class TrialLedger:
                     if "ledger-write-failed" not in errors:
                         errors.append("ledger-write-failed")
                     continue
+                if current.stop_requests != snap.stop_requests:
+                    break
                 if rid not in current.unconfirmed_stops or current.reservations[rid] != record:
                     continue
                 entry = {
