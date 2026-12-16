@@ -4,19 +4,25 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, NoReturn
+from statistics import median
+from typing import Literal, NoReturn, get_args
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(ROOT))
 
+from lib import initiative_acceptance, verified_delivery
+from lib.eval_proof_ownership import Ruling
+from lib.evidence.receipt import EvidenceReceipt, Status, Verification, read_record, to_record
+from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
 from lib.post_ship import OBSERVED_SECONDS
 from lib.redact import redact
 
@@ -25,6 +31,7 @@ ExposureClass = Literal["disabled", "offered", "executed", "contaminated", "unkn
 MatchStatus = Literal["matched", "unmatched", "excluded", "ineligible"]
 ARMS: tuple[Arm, ...] = ("pilot", "comparison")
 EXPOSURE_CLASSES: tuple[ExposureClass, ...] = ("disabled", "offered", "executed", "contaminated", "unknown")
+STAGES = ("required-qa", "pilot", "review", "post-merge", "undetected")
 RISKS = ("low", "medium", "high")
 MATCH_ON = ("project", "journey", "risk", "size_bucket", "harness")
 OFFERED_STAGES = frozenset({"requested", "eligible", "offered"})
@@ -201,7 +208,7 @@ def parse_bundle(raw) -> Protocol:
     raw = _fields(
         raw, "bundle",
         {"pilot_bounds", "comparison_bounds", "cutoff", "size_buckets", "assignments", "exclusions", "harm_thresholds"},
-        {"maturity_window_seconds"},
+        {"maturity_window_seconds", "observations"},
     )
     pilot, comparison = _window(raw["pilot_bounds"], "pilot_bounds"), _window(raw["comparison_bounds"], "comparison_bounds")
     if comparison[1] > pilot[0]:
@@ -336,6 +343,214 @@ def freeze(protocol: Protocol) -> dict:
     }
 
 
+def _initiative(unit: str, journey: str) -> Initiative:
+    return Initiative(
+        f"assignment-{unit}", 1, (Slice("work", unit),),
+        (Outcome("delivery", journey, "ac", "work", ("journey",)),),
+        (ProofMethod("journey", journey),),
+    )
+
+
+def _acceptance(a: Assignment, raw) -> verified_delivery.AcceptanceSpec:
+    raw = _fields(raw, "integrated", {"passed", "receipt", "verification"})
+    if raw["verification"] not in get_args(Status):
+        _fail("invalid receipt verification")
+    if type(raw["passed"]) is not bool or not isinstance(raw["receipt"], dict):
+        _fail("invalid integrated check")
+    initiative = _initiative(a.unit, a.journey)
+    receipt = read_record(raw["receipt"])
+    check = initiative_acceptance.Check(
+        "delivery", initiative.proof_methods[0], (), receipt.tested_head,
+        Verification(raw["verification"], receipt=receipt), raw["passed"],
+    )
+    head = a.head.replace(":", "") if a.head else None
+    return verified_delivery.AcceptanceSpec(initiative, head, ("work",), checks=(check,))
+
+
+def _ruling(raw) -> str | None:
+    if raw is None:
+        return None
+    raw = _fields(raw, "ruling", {"source", "requirement_met"}, {"defects"})
+    defects = raw.get("defects", [])
+    if type(raw["requirement_met"]) is not bool or not isinstance(defects, list):
+        _fail("invalid ruling")
+    return Ruling(_text(raw["source"], "source"), raw["requirement_met"],
+                  frozenset(_text(d, "defect") for d in defects)).verdict
+
+
+def _measures(raw: dict) -> dict:
+    verdict = raw.get("first_review_verdict")
+    stage = raw.get("detection_stage")
+    decision = raw.get("decision")
+    if verdict not in (None, "unknown", "approve", "revise") or stage not in (None, "unknown", *STAGES):
+        _fail("invalid pilot observation")
+    if decision not in (None, "approve", "block"):
+        _fail("invalid dispute decision")
+    ruling = _ruling(raw.get("ruling"))
+    lane = raw.get("lane")
+    seconds = None if lane is None else _fields(lane, "lane", {"unknown_seconds"})["unknown_seconds"]
+    if seconds is not None and (type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0):
+        _fail("invalid lane duration")
+    return {
+        "first_pass": None if verdict in (None, "unknown") else verdict == "approve",
+        "detection_stage": None if stage == "unknown" else stage,
+        "decision": decision,
+        "ruling": ruling,
+        "false_block": decision == "block" if ruling == "approve" and decision else None,
+        "no_result_seconds": seconds,
+    }
+
+
+def _release(raw, attempt: dict, cutoff: datetime, window: int) -> verified_delivery.ReleaseObservation | None:
+    raw = _fields(raw, "release", {"status", "observed_at"})
+    observed = _instant(raw["observed_at"], "observed_at")
+    state = raw["status"]
+    if state not in get_args(verified_delivery.Production):
+        _fail("invalid release")
+    if not attempt["shipped_at"] or observed > cutoff:
+        return None
+    elapsed = (observed - _instant(attempt["shipped_at"], "shipped_at")).total_seconds()
+    if elapsed <= 0:
+        return None
+    if state == "clean":
+        attempt.update(post_ship_source="clean-shipped", observed_seconds=elapsed)
+        if elapsed < window:
+            state = "observing"
+    return verified_delivery.ReleaseObservation(attempt["project"], attempt["work_key"], state, _iso(observed))
+
+
+def _attach_outcomes(protocol: Protocol, units: list[dict], observations: dict) -> None:
+    attempts, events, releases, specs = [], [], [], {}
+    cutoff = _instant(protocol.cutoff, "cutoff")
+    by_key = {}
+    for a, row in zip(protocol.assignments, units, strict=True):
+        raw = _fields(observations.get(a.unit, {}), "observation", set(), {
+            "status", "integrated", "release", "first_review_verdict", "detection_stage",
+            "decision", "ruling", "lane", "cost_usd", "interventions",
+        })
+        row.update(_measures(raw))
+        project = "pilot/" + row["cell"]["project"]
+        key = f"assignment-{a.unit}"
+        by_key[key] = row
+        status = raw.get("status")
+        if status not in (None, "merged", "failed"):
+            _fail("invalid work status")
+        status = (status or "unknown") if row["finished"] else "pending"
+        shipped = a.finished_at if status == "merged" else None
+        attempt = {
+            "project": project, "work_key": key, "initiative_id": key, "attempt_id": key,
+            "assigned_route": row["cell"]["harness"], "at": a.assigned_at, "status": status,
+            "shipped_at": shipped, "cost_usd": raw.get("cost_usd"),
+            "events_observed": raw.get("interventions") is not None,
+        }
+        attempts.append(attempt)
+        if raw.get("integrated") is not None:
+            specs[project, f"initiative:{key}"] = _acceptance(a, raw["integrated"])
+        if raw.get("release") is not None:
+            release = _release(raw["release"], attempt, cutoff, protocol.maturity_window_seconds)
+            if release is not None:
+                releases.append(release)
+        if raw.get("interventions") is not None:
+            if not isinstance(raw["interventions"], dict):
+                _fail("invalid interventions")
+            for event, at in raw["interventions"].items():
+                when = _instant(at, "decision time")
+                if when < _instant(a.assigned_at, "assigned_at"):
+                    _fail("intervention before assignment")
+                events.append(verified_delivery.HumanIntervention(
+                    project, key, "decision", "human", _text(event, "event"), _iso(when),
+                ))
+    snapshot = verified_delivery.evaluate(
+        attempts, cutoff=protocol.cutoff, observation_window_seconds=protocol.maturity_window_seconds,
+        acceptance=specs, release_observations=releases, events=events,
+    )
+    if not snapshot.reconciliation.reconciled or snapshot.counts.assigned != len(units):
+        _fail("unreconciled pilot assignments")
+    for delivery in snapshot.units:
+        by_key[delivery.work_keys[0]].update({
+            "delivery": delivery.outcome,
+            "escaped": delivery.production == "escaped" if delivery.production in ("clean", "escaped") else None,
+            "interventions": delivery.human_interventions,
+            "cost_usd": delivery.cost_usd,
+        })
+
+
+def _arm_outcome(rows: list[dict]) -> dict:
+    assigned = len(rows)
+    outcomes = Counter(row["delivery"] for row in rows)
+    verified = outcomes["verified"]
+    stages = Counter(row["detection_stage"] or "unknown" for row in rows)
+
+    def rate(key: str) -> dict:
+        values = [row[key] for row in rows if row[key] is not None]
+        observed = len(values)
+        if key == "false_block":
+            observed = sum(row["ruling"] is not None and row["decision"] is not None for row in rows)
+        return {
+            "observed": observed, "expected": assigned, "numerator": sum(values) if values else None,
+            "denominator": len(values), "rate": sum(values) / len(values) if values else None,
+        }
+
+    def amount(key: str) -> dict:
+        values = [row[key] for row in rows if row[key] is not None]
+        known = sum(values) if values else None
+        if key == "cost_usd" and values:
+            known = round(math.fsum(values), 6)
+        total = known if len(values) == assigned else None
+        result = {"observed": len(values), "expected": assigned, "known_total": known, "total": total}
+        if key == "cost_usd":
+            result["per_verified"] = total / verified if total is not None and verified else None
+        if key == "no_result_seconds":
+            result["p50"] = median(values) if values else None
+        return result
+
+    return {
+        "verified_delivery": {
+            **{state: outcomes[state] for state in ("verified", "failed", "pending", "missing_proof")},
+            "observed": verified + outcomes["failed"], "expected": assigned,
+            "verified_fraction_of_assigned": verified / assigned if assigned else None,
+        },
+        "first_pass_acceptance": rate("first_pass"),
+        "detection_stage": {
+            "counts": {stage: stages[stage] for stage in (*STAGES, "unknown")},
+            "observed": assigned - stages["unknown"], "expected": assigned,
+        },
+        "false_blocks": rate("false_block"),
+        "no_result_seconds": amount("no_result_seconds"),
+        "interventions": amount("interventions"),
+        "escapes": rate("escaped"),
+        "cost_usd": amount("cost_usd"),
+    }
+
+
+def report(protocol: Protocol, observations: dict) -> dict:
+    if not isinstance(observations, dict) or observations.keys() - {a.unit for a in protocol.assignments}:
+        _fail("observations name unassigned work")
+    frozen = freeze(protocol)
+    units = []
+    labels = {field: {} for field in ("project", "journey", "harness")}
+    for original in frozen["units"]:
+        row = {k: original[k] for k in ("unit", "arm", "exposure", "finished", "match", "partner")}
+        row["excluded"] = row["match"] == "excluded"
+        cell = original["cell"]
+        row["cell"] = {"risk": cell["risk"], "size_bucket": cell["size_bucket"]}
+        for field, aliases in labels.items():
+            row["cell"][field] = aliases.setdefault(cell[field], f"{field}-{len(aliases) + 1}")
+        units.append(row)
+    result = {
+        "schema_version": 1, "protocol_digest": frozen["protocol_digest"], "cohort": frozen["cohort"],
+        "cutoff": protocol.cutoff, "maturity_window_seconds": protocol.maturity_window_seconds,
+        "units": units, "rollout": "none",
+    }
+    _attach_outcomes(protocol, units, observations)
+    for scope, included in (("matched", {"matched"}), ("eligible", {"matched", "unmatched"})):
+        result[scope] = {
+            arm: _arm_outcome([r for r in units if r["arm"] == arm and r["match"] in included])
+            for arm in ARMS
+        }
+    return result
+
+
 def _dump(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -388,6 +603,58 @@ BUILTIN_BUNDLE = {
 }
 
 
+def _fixture_check(unit: str, journey: str) -> dict:
+    initiative = _initiative(unit, journey)
+    receipt = EvidenceReceipt(
+        issue_key=initiative_acceptance.acceptance_key(initiative),
+        intent_revision=initiative_acceptance.intent_revision(initiative), requirement_id="req-000000000001",
+        tested_head="1" * 40, claim=journey, observation="Journey passed", environment="fixture",
+        kind="test-result", object_key=f"pilot/{unit}.txt", sha256="a" * 64, expires_at=None,
+    )
+    return {"receipt": to_record(receipt), "verification": "verified", "passed": True}
+
+
+BUILTIN_BUNDLE["observations"] = {
+    "p-01": {
+        "status": "merged", "integrated": _fixture_check("p-01", "upload-file"),
+        "release": {"status": "clean", "observed_at": "2026-11-12T10:00:00Z"},
+        "first_review_verdict": "approve", "detection_stage": "pilot", "decision": "approve",
+        "ruling": {"source": "fixture", "requirement_met": True},
+        "lane": {"unknown_seconds": 0}, "cost_usd": 3, "interventions": {},
+    },
+    "p-02": {
+        "status": "merged", "integrated": _fixture_check("p-02", "upload-file"),
+        "release": {"status": "clean", "observed_at": "2026-11-14T10:00:00Z"},
+        "first_review_verdict": "revise", "detection_stage": "review", "decision": "block",
+        "ruling": {"source": "fixture", "requirement_met": True},
+        "lane": {"unknown_seconds": 60}, "cost_usd": 5,
+        "interventions": {"clarify": "2026-11-05T12:00:00Z", "resolve": "2026-11-05T13:00:00Z"},
+    },
+    "p-03": {
+        "status": "merged", "release": {"status": "clean", "observed_at": "2026-11-16T10:00:00Z"},
+        "decision": "block", "ruling": {"source": "fixture", "requirement_met": False},
+        "lane": {"unknown_seconds": 10}, "cost_usd": 4, "interventions": {"review": "2026-11-07T12:00:00Z"},
+    },
+    "c-01": {
+        "status": "merged", "integrated": _fixture_check("c-01", "upload-file"),
+        "release": {"status": "clean", "observed_at": "2026-10-12T10:00:00Z"},
+        "first_review_verdict": "approve", "decision": "approve",
+        "ruling": {"source": "fixture", "requirement_met": True},
+        "lane": {"unknown_seconds": 30}, "cost_usd": 2, "interventions": {},
+    },
+    "c-02": {
+        "status": "merged", "integrated": _fixture_check("c-02", "upload-file"),
+        "release": {"status": "escaped", "observed_at": "2026-10-07T10:00:00Z"},
+        "first_review_verdict": "approve", "detection_stage": "post-merge",
+        "lane": {"unknown_seconds": 0}, "cost_usd": 4, "interventions": {},
+    },
+    "c-03": {
+        "status": "failed", "first_review_verdict": "revise", "detection_stage": "required-qa",
+        "lane": {"unknown_seconds": 15}, "cost_usd": 3, "interventions": {"stop": "2026-10-07T15:00:00Z"},
+    },
+}
+
+
 def _load(source: str):
     if source == "builtin":
         return BUILTIN_BUNDLE
@@ -398,20 +665,23 @@ def _load(source: str):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="verification_pilot.py", description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("freeze",))
+    parser = argparse.ArgumentParser(prog="verification_pilot.py", description="Freeze or report the offline verification pilot.")
+    parser.add_argument("command", choices=("freeze", "report"))
     parser.add_argument("--bundle", default="builtin", help="cohort bundle JSON path, or 'builtin'")
     parser.add_argument("--digest", help="refuse unless the protocol hashes to this sha256")
     args = parser.parse_args(argv)
     try:
-        protocol = parse_bundle(_load(args.bundle))
-    except ValueError as exc:
-        print(f"invalid bundle: {exc}", file=sys.stderr)
+        bundle = _load(args.bundle)
+        protocol = parse_bundle(bundle)
+        if (args.command == "report" or args.digest is not None) and digest(protocol) != args.digest:
+            print("protocol-digest-mismatch", file=sys.stderr)
+            return 2
+        result = freeze(protocol) if args.command == "freeze" else report(protocol, bundle.get("observations", {}))
+        text = _dump(result)
+    except (ValueError, OverflowError) as exc:
+        reason = str(exc) if args.command == "freeze" else "invalid pilot report input"
+        print(f"invalid bundle: {reason}", file=sys.stderr)
         return 2
-    if args.digest is not None and digest(protocol) != args.digest:
-        print("protocol-digest-mismatch", file=sys.stderr)
-        return 2
-    text = _dump(freeze(protocol))
     if redact(text) != text:
         print("unsafe pilot output", file=sys.stderr)
         return 2

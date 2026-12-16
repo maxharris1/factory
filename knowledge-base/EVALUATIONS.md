@@ -18,6 +18,15 @@ evidence separately.
 | Did QA judge correctly? | Wrong judgments / independently adjudicated assignments | False passes and false failures separately, unassigned scope, missing fixtures, base result and observation gaps |
 | Did knowledge help? | Correct facts found / expected facts on frozen queries, then repeated work per comparable ticket | Stale and foreign hits, empty cases, omitted facts, latency and actual exposure |
 
+## How do we compare the verification pilot with earlier work?
+
+Freeze the [pilot cohort](../docs/architecture/verification-pilot.md) before
+collecting outcomes. Pass its digest to `verification_pilot.py report`. Compare
+the two `matched` arms and check `eligible` for the effect of including unpaired
+assignments. Pending work and missing proof stay in the delivery denominator.
+Missing spend prevents a cost per verified result. The [replication test](../tests/test_verification_pilot.py)
+rebuilds the measures from the anonymized unit rows.
+
 ## Which provider served a QA job?
 
 The [frozen export](../lib/qa_provider_eval.py) counts every physical attempt.
