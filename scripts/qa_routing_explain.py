@@ -13,7 +13,11 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(ROOT))
 
-from lib.factory_md import QA_RUNNERS, QaConfig, load_factory_md
+import yaml
+
+from lib import job_detail
+from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, load_factory_md, parse_factory_md
+from lib.load import Finding, load_yaml, split_front_matter
 from lib.qa_cloud import ReconciledJob, reconcile_assignments
 from lib.qa_runner_policy import QaRunnerDecision, assignment_unit, decide_qa_runner
 from lib.role_router import KNOWN_HARNESSES, ROUTING_PATH, RoutingConfig, load_routing_yml
@@ -68,16 +72,24 @@ def _prediction(qa: QaConfig | None, decision: QaRunnerDecision | None) -> dict:
     }
 
 
-def _latest(connection: sqlite3.Connection, repo: str) -> dict[str, ReconciledJob] | None:
+def _latest(connection: sqlite3.Connection, repo: str) -> dict[str, ReconciledJob | None] | None:
+    latest: dict[str, str] = {}
     try:
-        jobs = reconcile_assignments(connection).jobs
+        jobs = {job.job_id: job for job in reconcile_assignments(connection).jobs}
+        rows = connection.execute(
+            "SELECT id, ticket_id, detail FROM jobs WHERE action = 'qa' AND lower(repo) = ? ORDER BY created_at, rowid",
+            (repo.lower(),),
+        ).fetchall()
+        for job_id, ticket_id, raw in rows:
+            if json.loads(job_detail.load_row(connection, job_id, raw) or "{}").get("arm", "primary") == "primary":
+                latest[str(ticket_id)] = job_id
     except (ValueError, sqlite3.Error):
         return None
-    return {job.ticket_id: job for job in jobs if job.repo.lower() == repo.lower()}
+    return {ticket: jobs.get(job_id) for ticket, job_id in latest.items()}
 
 
 def _recorded(
-    latest: dict[str, ReconciledJob] | None, ticket: str, decision: QaRunnerDecision | None,
+    latest: dict[str, ReconciledJob | None] | None, ticket: str, decision: QaRunnerDecision | None,
 ) -> dict | str | None:
     if latest is None:
         return "unreadable"
@@ -92,10 +104,14 @@ def _recorded(
 
 def explain(
     qa: QaConfig | None, routing: RoutingConfig, connection: sqlite3.Connection, repo: str, tickets: list[str],
+    policy_findings: tuple[str, ...] = (),
 ) -> dict:
     _, table = live_routing(connection, routing)
     requested = {entry.harness: round(entry.share * 100) for entry in table.qa if entry.harness in KNOWN_HARNESSES}
-    decisions, error = _decisions(qa, repo, tickets)
+    if policy_findings:
+        decisions, error = [None] * len(tickets), "qa-allocation:config"
+    else:
+        decisions, error = _decisions(qa, repo, tickets)
     policy = "qa.runners order" if qa else "disabled"
     if error:
         policy = "invalid"
@@ -106,6 +122,7 @@ def explain(
         "requested": {"source": f"routing v{table.version}" if requested else "defaults", "percent": requested},
         "policy": policy,
         "policy_error": error,
+        "policy_findings": list(policy_findings),
         "blocking": qa.gate if qa else "disabled",
         "note": "The saved QA shares do not select the cloud QA runner.",
         "runners": _runners(qa, allocated=error is None),
@@ -129,7 +146,8 @@ def _recorded_text(recorded: dict | str | None) -> str:
 def _text(report: dict) -> str:
     requested = report["requested"]
     shares = ", ".join(f"{name} {value}%" for name, value in requested["percent"].items())
-    policy = report["policy"] + (f" ({report['policy_error']})" if report["policy_error"] else "")
+    error = ": ".join(filter(None, [report["policy_error"], "; ".join(report["policy_findings"])]))
+    policy = report["policy"] + (f" ({error})" if error else "")
     lines = [
         f"Requested QA shares ({requested['source']}): {shares or 'none'}",
         report["note"],
@@ -146,6 +164,18 @@ def _text(report: dict) -> str:
         lines.append(f"Ticket {index} predicted primary: {prediction['primary'] or 'none'} | fallbacks: {fallbacks}")
         lines.append(f"Ticket {index} recorded: {_recorded_text(ticket['recorded'])}")
     return "\n".join(lines)
+
+
+def _without_allocation(path: Path, findings: list[Finding]) -> tuple[FactoryConfig | None, tuple[str, ...]]:
+    errors = tuple(item.message for item in findings if item.severity == "error")
+    if not errors or not all("qa.allocation" in message for message in errors):
+        return None, ()
+    data = load_yaml(split_front_matter(path.read_text(encoding="utf-8"))[0])
+    qa = data.get("qa") if isinstance(data, dict) else None
+    if not isinstance(qa, dict) or qa.pop("allocation", None) is None:
+        return None, ()
+    config, _ = parse_factory_md(f"---\n{yaml.safe_dump(data, sort_keys=False)}---\n")
+    return config, errors if config else ()
 
 
 class SnapshotError(ValueError):
@@ -181,7 +211,10 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         parser.error("invalid repository or ticket")
     try:
-        factory, _ = load_factory_md(args.factory_md)
+        factory, findings = load_factory_md(args.factory_md)
+        policy_findings: tuple[str, ...] = ()
+        if not factory:
+            factory, policy_findings = _without_allocation(args.factory_md, findings)
         routing, _ = load_routing_yml(args.routing)
     except (OSError, ValueError):
         parser.error("cannot read project or routing configuration")
@@ -190,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with closing(_snapshot(args.db)) as connection:
             connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
-            report = explain(factory.qa, routing, connection, args.repo, args.ticket)
+            report = explain(factory.qa, routing, connection, args.repo, args.ticket, policy_findings)
     except SnapshotError as exc:
         parser.error(str(exc))
     except (OSError, sqlite3.Error):

@@ -9,12 +9,11 @@ from pathlib import Path
 import pytest
 
 from lib import routing_settings
-from lib.factory_md import QaAllocation, QaConfig, QaRunner, load_factory_md
+from lib.factory_md import QaAllocation, QaConfig, load_factory_md
 from lib.role_router import load_routing_yml
-from scripts import qa_routing_explain
 from scripts.qa_routing_explain import _text, explain
-from tests.qa_support import REPO, TICKET, Harness
-from tests.test_dispatch_qa import CURSOR_ONLY_R2, _fallback_lab, _set_allocation
+from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, ready, scenarios, verdict
+from tests.test_dispatch_qa import CURSOR_ONLY_R2, _fallback_lab, _publish, _set_allocation
 from tests.test_qa_cloud import Lab
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -210,31 +209,90 @@ def test_explain_2_missing_records_never_prove_launch(tmp_path: Path) -> None:
     assert explain_snapshot(qa, routing_only, [TICKET])["tickets"][0]["recorded"] == "unreadable"
 
 
-@pytest.mark.parametrize("runners, allocation", [
-    (("claude-cloud",), HALF),
-    (("claude-cloud", "local-docker"), QaAllocation(1, (("claude-cloud", 100),))),
+def _with_qa(text: str, extra: str) -> str:
+    return text.removesuffix("---\n") + extra + "---\n"
+
+
+CLAUDE_ONLY_FACTORY = FACTORY.replace("claude-cloud, cursor-cloud", "claude-cloud").replace(
+    "  cursor_cloud: {environment: factory-qa}\n", "",
+)
+HALF_YAML = """  allocation:
+    revision: 1
+    weights: [{runner: claude-cloud, weight: 50}, {runner: cursor-cloud, weight: 50}]
+"""
+DOCKER_YAML = """  local_docker: {environment: factory-qa}
+  allocation:
+    revision: 1
+    weights: [{runner: claude-cloud, weight: 100}]
+"""
+
+
+@pytest.mark.parametrize("text, rule", [
+    (_with_qa(CLAUDE_ONLY_FACTORY, HALF_YAML), "qa.allocation.weights[1].runner cursor-cloud is not in qa.runners"),
+    (
+        _with_qa(CLAUDE_ONLY_FACTORY.replace("[claude-cloud]", "[claude-cloud, local-docker]"), DOCKER_YAML),
+        "qa.allocation cannot be combined with local-docker",
+    ),
 ], ids=["runner-outside-qa-runners", "with-local-docker"])
-def test_explain_2_invalid_policy_is_explicit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runners: tuple[str, ...], allocation: QaAllocation,
-) -> None:
+def test_explain_2_invalid_policy_is_explicit(tmp_path: Path, text: str, rule: str) -> None:
     lab = Lab(tmp_path, runners=("claude-cloud",))
-    configured = (*lab.run.thread.base.factory.qa.runners, QaRunner("local-docker", "full-stack"))
-    qa = replace(
-        lab.run.thread.base.factory.qa,
-        runners=tuple(runner for runner in configured if runner.name in runners), allocation=allocation,
-    )
     db = snapshot_with_mix(lab.run.queue.path, tmp_path / "snapshot.db")
-
-    report = explain_snapshot(qa, db, [TICKET])
-
-    assert (report["policy"], report["policy_error"]) == ("invalid", "qa-allocation:ValueError")
-    assert report["tickets"][0]["prediction"]["primary"] == dispatcher_primary(lab, qa, TICKET) == "claude-cloud"
-    assert "Policy: invalid (qa-allocation:ValueError)" in _text(report)
-
     factory = tmp_path / "factory.md"
-    factory.write_text(FACTORY)
-    config, _ = load_factory_md(factory)
-    monkeypatch.setattr(qa_routing_explain, "load_factory_md", lambda path: (replace(config, qa=qa), []))
-    assert qa_routing_explain.main([
-        "--factory-md", str(factory), "--db", str(db), "--repo", REPO, "--ticket", TICKET,
-    ]) == 1
+    factory.write_text(text)
+    assert load_factory_md(factory)[0] is None
+
+    result = cli(factory, db, "--format", "json")
+
+    assert result.returncode == 1, result.stderr
+    report = json.loads(result.stdout)
+    assert (report["policy"], report["policy_error"]) == ("invalid", "qa-allocation:config")
+    assert rule in report["policy_findings"]
+    qa = lab.run.thread.base.factory.qa
+    assert report["tickets"][0]["prediction"]["primary"] == dispatcher_primary(lab, qa, TICKET) == "claude-cloud"
+    text_run = cli(factory, db)
+    assert text_run.returncode == 1
+    [policy] = [line for line in text_run.stdout.splitlines() if line.startswith("Policy: ")]
+    assert policy.startswith("Policy: invalid (qa-allocation:config: ") and rule in policy
+
+    unrelated = tmp_path / "unrelated.md"
+    unrelated.write_text(text.replace("gate: block", "gate: sometimes"))
+    refused = cli(unrelated, db, "--format", "json")
+    assert refused.returncode == 2 and not refused.stdout
+    assert "invalid project or routing configuration" in refused.stderr
+
+
+def test_explain_2_valid_allocation_file_reports_its_revision(tmp_path: Path) -> None:
+    db = tmp_path / "snapshot.db"
+    save_mix(db)
+    factory = tmp_path / "factory.md"
+    factory.write_text(_with_qa(FACTORY, HALF_YAML))
+    result = cli(factory, db, "--format", "json")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert (report["policy"], report["policy_error"], report["policy_findings"]) == ("qa.allocation r1", None, [])
+
+
+def test_explain_2_latest_unallocated_head_shows_no_earlier_launch(tmp_path: Path) -> None:
+    lab, _original = _fallback_lab(tmp_path, hold=True)
+    _publish(lab)
+    _set_allocation(lab, None)
+    run = lab.run
+    lab.current_head = HEAD_B
+    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE"))
+    run.poll(3)
+    assert [job["head"] for job in run.qa_jobs()] == [HEAD_A, HEAD_B]
+    qa = run.thread.base.factory.qa
+
+    queued = explain_snapshot(qa, snapshot_with_mix(run.queue.path, tmp_path / "queued.db"), [TICKET])
+    lab.tick(4)
+    launched = explain_snapshot(qa, snapshot_with_mix(run.queue.path, tmp_path / "launched.db"), [TICKET])
+
+    assert run.rows("SELECT runner FROM qa_lanes WHERE agent_id IS NOT NULL ORDER BY rowid DESC LIMIT 1") == [
+        ("claude-cloud",)
+    ]
+    for report in (queued, launched):
+        assert report["tickets"][0]["recorded"] is None
+        assert "Ticket 1 recorded: none" in _text(report)
