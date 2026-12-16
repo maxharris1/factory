@@ -1335,10 +1335,17 @@ def _running_until_finish(
     if attempt.outcome != "unknown" or entry is None or len(seen) != 1:
         return False
     (row,) = seen
-    accepted = entry[1].get(Milestone.RUNNER_ACCEPTED)
+    progress_attempt, observed = entry[0], entry[1]
+    accepted = observed.get(Milestone.RUNNER_ACCEPTED)
+    stamps = [observed[m] for m in sorted(observed)]
+    launch = row.get("launch_called_at")
     return (
         row.get("timing_source") == "qa_lanes"
         and row.get("has_agent_id") is True
+        and row.get("run_id") == progress_attempt.run_id
+        and row.get("attempt") == progress_attempt.attempt
+        and stamps == sorted(stamps)
+        and (launch is None or accepted is None or launch <= accepted)
         and row["state"] not in _ACTIVE_STATES
         and _outcome(row["state"], row["reason"]) != "unknown"
         and row["at"] is not None
@@ -1909,6 +1916,7 @@ def _query_qa_lanes(
             f"""
             SELECT
                 l.lane_id,
+                l.run_id,
                 r.repo,
                 r.ticket_id AS pr,
                 l.kind,
@@ -1971,6 +1979,7 @@ def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> l
             at = None
         entry: dict[str, object] = {
             "lane_id": str(row["lane_id"]),
+            "run_id": str(row["run_id"]),
             "repo": str(row["repo"]),
             "pr": row["pr"],
             "kind": str(row["kind"]),

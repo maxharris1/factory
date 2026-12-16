@@ -1635,6 +1635,7 @@ def _slow_lane_db(
     finished: float | None = None,
     started: float = 10.0,
     agent_id: str | None = "agent-1",
+    launch: float = 2.0,
 ) -> Path:
     _seed_qa_db(path)
     with sqlite3.connect(path) as conn:
@@ -1645,7 +1646,7 @@ def _slow_lane_db(
             """,
             (
                 runner, state, reason, T + started,
-                None if finished is None else T + finished, T + 2.0, agent_id,
+                None if finished is None else T + finished, T + launch, agent_id,
                 0 if runner == "cursor-cloud" else None,
             ),
         )
@@ -1722,6 +1723,17 @@ def test_slow_warning_db_replay_ends_at_the_threshold_only_on_evidence_by_then(t
         pytest.param([_db_accepted(), _db_accepted(FIRST_ACTIVITY=30)], {}, id="conflicting-progress"),
         pytest.param([], {}, id="no-progress"),
         pytest.param([_db_accepted()], {"finished": 300.0}, id="finished-before-cutoff"),
+        pytest.param(
+            [_progress_record("db-lane-1", run_id="run-2", milestones={"LAUNCH_CALLED": 2, "RUNNER_ACCEPTED": 10})],
+            {}, id="other-run",
+        ),
+        pytest.param(
+            [_progress_record("db-lane-1", attempt=2, milestones={"LAUNCH_CALLED": 2, "RUNNER_ACCEPTED": 10})],
+            {}, id="other-attempt",
+        ),
+        pytest.param([_db_accepted(LAUNCH_CALLED=12)], {}, id="progress-launch-after-acceptance"),
+        pytest.param([_db_accepted()], {"launch": 12.0}, id="row-launch-after-acceptance"),
+        pytest.param([_db_accepted(BUNDLE=8)], {}, id="bundle-before-acceptance"),
     ],
 )
 def test_slow_warning_db_replay_assumes_no_running_interval_without_corroboration(
