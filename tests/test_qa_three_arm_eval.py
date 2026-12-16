@@ -1,10 +1,12 @@
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from lib.qa_provider_eval import AnalysisCriteria, QA_RUNNERS, format_criteria_digest, prospective_sample_budget
 from scripts import qa_three_arm_eval as three_arm
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -273,3 +275,343 @@ def test_rejects_invalid_scoring_data(edit, message):
     edit(ticket)
     with pytest.raises(ValueError, match=message):
         _score(ticket)
+
+
+def _powered_cohort(*, cursor_correct=114, claude_correct=45, gemini_correct=45, include_controls=True):
+    criteria = dict(
+        three_arm.synthetic_cohort()["criteria"],
+        min_useful_effect=0.25,
+        baseline_correct_rate=0.7,
+        ticket_budget_per_arm=None,
+    )
+    specs = (("cursor", 120, cursor_correct), ("claude", 90, claude_correct), ("gemini", 90, gemini_correct))
+    tickets = []
+    for arm, total, wins in specs:
+        for index in range(total):
+            result = "FAIL" if index < wins else "PASS"
+            tickets.append(_judged(f"{arm}-{index:03d}", arm, True, result))
+    if include_controls:
+        for arm in three_arm.ARMS:
+            row = _judged(f"control-{arm}", arm, True, "FAIL")
+            row["stream"] = "control"
+            tickets.append(row)
+    return {"criteria": criteria, "tickets": tickets}
+
+
+def test_powered_verified_cohort_reaches_decisive_verdicts():
+    report = three_arm.decide(three_arm.cohort_from_mapping(_powered_cohort()))
+
+    assert report.conclusion.status == "difference"
+    assert report.conclusion.reasons == ()
+    assert (report.comparisons["cursor"].verdict, report.comparisons["cursor"].favors) == ("difference", "cursor")
+    assert (report.comparisons["gemini"].verdict, report.comparisons["gemini"].favors) == ("no-difference", None)
+    assert report.comparisons["cursor"].alpha == pytest.approx(0.025)
+    assert report.comparisons["gemini"].alpha == pytest.approx(0.025)
+
+
+@pytest.mark.parametrize("case, expected_reason", [
+    ("underpowered", "under-budget"),
+    ("drifted", "drifted"),
+    ("unverified", "unverified"),
+    ("incomplete-active", "incomplete"),
+    ("incomplete-missing", "incomplete"),
+    ("digest-mismatch", "criteria-mismatch"),
+])
+def test_underpowered_drifted_unverified_incomplete_are_inconclusive(case, expected_reason):
+    raw = _powered_cohort()
+    frozen_digest = None
+    if case == "underpowered":
+        raw = _first_live(raw, {"cursor": 40, "claude": 30, "gemini": 30})
+    elif case == "drifted":
+        moved = 0
+        for ticket in raw["tickets"]:
+            if ticket["stream"] == "live" and ticket["assigned"] == "cursor" and moved < 20:
+                ticket["assigned"] = "gemini"
+                ticket["requested"] = "gemini"
+                ticket["attempts"][0]["served"] = "gemini"
+                moved += 1
+    elif case == "unverified":
+        ungraded = 0
+        for ticket in raw["tickets"]:
+            if ticket["stream"] == "live" and ticket["assigned"] == "cursor" and ungraded < 60:
+                ticket["attempts"][0]["evidence_ok"] = True
+                ticket["grade"] = None
+                ungraded += 1
+    elif case == "incomplete-active":
+        for ticket in raw["tickets"]:
+            if ticket["stream"] == "live" and ticket["assigned"] == "claude":
+                ticket["attempts"] = [{"served": "claude", "disposition": "active", "cost_usd": None}]
+                ticket["grade"] = None
+                break
+    elif case == "incomplete-missing":
+        for ticket in raw["tickets"]:
+            if ticket["stream"] == "live" and ticket["assigned"] == "gemini":
+                ticket["attempts"] = [{"served": "gemini", "disposition": "missing-observation", "cost_usd": None}]
+                ticket["grade"] = None
+                break
+    elif case == "digest-mismatch":
+        frozen_digest = "0" * 64
+
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw), frozen_digest=frozen_digest)
+
+    assert report.conclusion.status == "insufficient-evidence"
+    assert expected_reason in report.conclusion.reasons
+    if case == "incomplete-missing":
+        assert report.comparisons["gemini"].verdict == "inconclusive"
+        assert expected_reason in report.comparisons["gemini"].reasons
+    elif case == "unverified":
+        assert report.comparisons["cursor"].verdict == "inconclusive"
+        assert expected_reason in report.comparisons["cursor"].reasons
+    else:
+        for comparison in report.comparisons.values():
+            assert comparison.verdict == "inconclusive"
+            assert expected_reason in comparison.reasons
+
+
+def _swap_arms(value, mapping):
+    if isinstance(value, str):
+        return mapping.get(value, value)
+    if isinstance(value, list):
+        return [_swap_arms(item, mapping) for item in value]
+    if isinstance(value, dict):
+        return {mapping.get(key, key): _swap_arms(item, mapping) for key, item in value.items()}
+    return value
+
+
+def _normalize_swapped_report(payload, mapping):
+    mapped = _swap_arms(payload, mapping)
+    for stream in ("live", "control"):
+        mapped[stream]["transitions"] = sorted(
+            mapped[stream]["transitions"],
+            key=lambda item: (item["requested"], item["assigned"], item["served"] or ""),
+        )
+    mapped["budget"]["limiting_arms"] = sorted(mapped["budget"]["limiting_arms"])
+    mapped["criteria"]["treatments"] = sorted(mapped["criteria"]["treatments"])
+    mapped.pop("criteria_digest")
+    mapped["budget"].pop("criteria_digest")
+    return mapped
+
+
+def test_relabeling_arms_permutes_report():
+    swap = {"cursor": "gemini", "gemini": "cursor"}
+    raw = _powered_cohort(cursor_correct=114, claude_correct=45, gemini_correct=80)
+    raw["tickets"][0]["requested"] = "gemini"
+    swapped = {
+        "criteria": {
+            **raw["criteria"],
+            "target_shares": {swap.get(k, k): v for k, v in raw["criteria"]["target_shares"].items()},
+            "treatments": [swap.get(arm, arm) for arm in raw["criteria"]["treatments"]],
+        },
+        "tickets": [
+            {
+                **ticket,
+                "requested": swap.get(ticket["requested"], ticket["requested"]),
+                "assigned": swap.get(ticket["assigned"], ticket["assigned"]),
+                "attempts": [
+                    {**attempt, "served": swap.get(attempt["served"], attempt["served"])}
+                    for attempt in ticket["attempts"]
+                ],
+            }
+            for ticket in raw["tickets"]
+        ],
+    }
+
+    original = json.loads(three_arm.render(three_arm.decide(three_arm.cohort_from_mapping(raw))))
+    relabeled = json.loads(three_arm.render(three_arm.decide(three_arm.cohort_from_mapping(swapped))))
+
+    assert _normalize_swapped_report(relabeled, swap) == _normalize_swapped_report(original, {})
+
+
+def test_matched_controls_do_not_enter_live_comparison():
+    base = _powered_cohort(include_controls=False)
+    with_controls = _powered_cohort(include_controls=False)
+    for index in range(100):
+        with_controls["tickets"].append({
+            "ticket": f"ctrl-active-{index}", "stream": "control", "requested": "cursor", "assigned": "cursor",
+            "defect_present": True,
+            "attempts": [{"served": "claude", "disposition": "active", "cost_usd": None,
+                          "created_at": "2026-11-01T00:00:00Z"}],
+            "grade": None,
+        })
+    for arm in three_arm.ARMS:
+        bad = _judged(f"ctrl-wrong-{arm}", arm, True, "PASS")
+        bad["stream"] = "control"
+        bad["attempts"][0]["created_at"] = "2026-11-15T00:00:00Z"
+        bad["attempts"][0]["returned_at"] = "2026-11-15T00:01:00Z"
+        bad["grade"]["resolved_at"] = "2026-11-15T00:02:00Z"
+        with_controls["tickets"].append(bad)
+
+    clean = three_arm.decide(three_arm.cohort_from_mapping(base))
+    polluted = three_arm.decide(three_arm.cohort_from_mapping(with_controls))
+
+    assert polluted.live == clean.live
+    assert polluted.comparisons == clean.comparisons
+    assert polluted.conclusion == clean.conclusion
+    assert polluted.conclusion.status == "difference"
+    assert polluted.control.tickets == 103
+    assert polluted.control.arms["cursor"].outcomes["active"] == 100
+
+
+@pytest.mark.parametrize("shares, icc, cluster_size, alpha, delta, baseline", [
+    ({"cursor": 0.4, "claude": 0.3, "gemini": 0.3}, 0.0, 1.0, 0.05, 0.1, 0.8),
+    ({"cursor": 0.5, "claude": 0.3, "gemini": 0.2}, 0.15, 2.5, 0.05, 0.15, 0.75),
+])
+def test_budget_reuses_prospective_sample_budget(shares, icc, cluster_size, alpha, delta, baseline, tmp_path):
+    raw_criteria = dict(
+        three_arm.synthetic_cohort()["criteria"],
+        target_shares=shares,
+        family_alpha=alpha,
+        min_useful_effect=delta,
+        baseline_correct_rate=baseline,
+        icc=icc,
+        mean_cluster_size=cluster_size,
+        ticket_budget_per_arm=None,
+    )
+    criteria = three_arm.criteria_from_mapping(raw_criteria)
+    carrier = AnalysisCriteria(
+        frozen_at=criteria.frozen_at,
+        baseline=QA_RUNNERS[0],
+        exploration=QA_RUNNERS[1],
+        min_reliability=baseline,
+        min_accuracy=baseline,
+        noninferiority_margin=delta,
+        min_useful_effect=delta,
+        alpha=alpha / 2,
+        power=criteria.power,
+        icc=icc,
+        mean_cluster_size=cluster_size,
+        baseline_reliability=baseline,
+        baseline_accuracy=baseline,
+    )
+    expected = prospective_sample_budget(carrier)
+
+    budget = three_arm.sample_budget(criteria)
+
+    assert budget.alpha_per_comparison == pytest.approx(alpha / 2)
+    assert budget.design_effect == pytest.approx(expected.design_effect)
+    assert budget.assignments_per_arm == expected.assignments_per_arm
+    assert budget.planned_tickets_per_arm == expected.prs_per_arm
+    assert budget.tickets_per_arm == expected.prs_per_arm
+    assert budget.limiting_arm_share == min(shares.values())
+    assert budget.total_tickets == math.ceil(expected.prs_per_arm / min(shares.values()))
+
+    criteria_path = tmp_path / "criteria.json"
+    criteria_path.write_text(json.dumps(raw_criteria), encoding="utf-8")
+    cli = json.loads(subprocess.check_output(
+        [sys.executable, "-B", ROOT / "scripts/qa_three_arm_eval.py", "budget", "--criteria", criteria_path,
+         "--format", "json"],
+        cwd=tmp_path, text=True,
+    ))
+    assert cli["tickets_per_arm"] == expected.prs_per_arm
+    assert cli["total_tickets"] == budget.total_tickets
+    assert cli["criteria_digest"] == format_criteria_digest(budget.criteria_digest)
+
+
+@pytest.mark.parametrize("frozen_at", ["2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z"])
+def test_criteria_after_collection_is_inconclusive(frozen_at):
+    raw = _powered_cohort()
+    raw["criteria"]["frozen_at"] = frozen_at
+
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw))
+
+    assert report.conclusion.status == "insufficient-evidence"
+    assert "criteria-after-collection" in report.conclusion.reasons
+    for comparison in report.comparisons.values():
+        assert comparison.verdict == "inconclusive"
+        assert "criteria-after-collection" in comparison.reasons
+
+
+@pytest.mark.parametrize("scale, graded", [(1, False), (12, False), (12, True)])
+def test_all_claude_fallbacks_stay_inconclusive_even_above_budget(scale, graded):
+    base = three_arm.synthetic_cohort()
+    tickets = []
+    for copy in range(scale):
+        for ticket in base["tickets"]:
+            if ticket["stream"] != "live":
+                continue
+            row = {
+                "ticket": f"{ticket['ticket']}-c{copy}",
+                "stream": "live",
+                "requested": ticket["assigned"],
+                "assigned": ticket["assigned"],
+                "attempts": [{
+                    "served": "claude",
+                    "disposition": "returned",
+                    "cost_usd": 0.8,
+                    "created_at": "2026-12-02T00:00:00Z",
+                    "returned_at": "2026-12-02T00:01:00Z",
+                }],
+            }
+            if graded:
+                row["defect_present"] = False
+                row["attempts"][0].update(result="PASS", evidence_ok=True)
+                row["grade"] = {
+                    "graded_by": "auditor", "blinded": True, "correct": True, "evidence_ok": True,
+                    "detected": False, "false_findings": False, "resolved_at": "2026-12-02T00:02:00Z",
+                }
+            tickets.append(row)
+    tickets.extend(ticket for ticket in base["tickets"] if ticket["stream"] == "control")
+    raw = {"criteria": base["criteria"], "tickets": tickets}
+
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw))
+
+    if scale == 12:
+        assert all(report.live.arms[arm].assigned >= report.budget.tickets_per_arm for arm in three_arm.ARMS)
+    assert all(report.live.arms[arm].within_drift is True for arm in three_arm.ARMS)
+    assert report.live.arms["cursor"].fallbacks == 40 * scale
+    assert report.live.arms["gemini"].fallbacks == 30 * scale
+    assert report.live.arms["claude"].fallbacks == 0
+    assert (report.live.arms["cursor"].served, report.live.arms["gemini"].served) == (0, 0)
+    assert report.live.arms["claude"].served == 100 * scale
+
+    for arm, count in (("cursor", 40 * scale), ("gemini", 30 * scale)):
+        score = report.live.arms[arm].score
+        assert score.first_return.rate == 1.0
+        assert score.total_metered_cost == pytest.approx(0.8 * count)
+        assert score.verified_yield.verified_correct == 0
+        assert score.verified_yield.ungraded_possible == 0
+        assert score.correctness.total == 0
+
+    assert report.control.tickets == 3
+    assert {arm: report.control.arms[arm].served for arm in three_arm.ARMS} == {
+        "claude": 1, "cursor": 1, "gemini": 1,
+    }
+    assert report.conclusion.status == "insufficient-evidence"
+    for comparison in report.comparisons.values():
+        assert comparison.verdict == "inconclusive"
+
+
+def test_report_cli_reports_insufficient_evidence_on_synthetic_and_checks_frozen_digest(tmp_path):
+    script = ROOT / "scripts/qa_three_arm_eval.py"
+    budget = json.loads(subprocess.check_output(
+        [sys.executable, "-B", script, "budget", "--synthetic", "--format", "json"],
+        cwd=tmp_path, text=True,
+    ))
+    matched = json.loads(subprocess.check_output(
+        [sys.executable, "-B", script, "report", "--synthetic", "--frozen-digest", budget["criteria_digest"],
+         "--format", "json"],
+        cwd=tmp_path, text=True,
+    ))
+    mismatched = json.loads(subprocess.check_output(
+        [sys.executable, "-B", script, "report", "--synthetic", "--frozen-digest", "0" * 64, "--format", "json"],
+        cwd=tmp_path, text=True,
+    ))
+
+    assert matched["conclusion"]["status"] == "insufficient-evidence"
+    assert "criteria-mismatch" not in matched["conclusion"]["reasons"]
+    assert "criteria-mismatch" in mismatched["conclusion"]["reasons"]
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda c: c.update(control="codex"), "control"),
+    (lambda c: c.update(treatments=["cursor", "claude"]), "treatments"),
+    (lambda c: c.update(family_alpha=1.0), "family_alpha"),
+    (lambda c: c.update(primary_outcome="pass_rate"), "primary_outcome"),
+    (lambda c: c.update(secondary_outcomes=["bogus"]), "secondary_outcomes"),
+    (lambda c: c.update(ticket_budget_per_arm=10), "prospective sample budget"),
+])
+def test_rejects_invalid_frozen_criteria(edit, message):
+    raw = three_arm.synthetic_cohort()
+    edit(raw["criteria"])
+    with pytest.raises(ValueError, match=message):
+        three_arm.cohort_from_mapping(raw)

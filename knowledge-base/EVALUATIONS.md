@@ -156,12 +156,21 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
 
 The [offline report](../docs/architecture/qa-three-arm-eval.md#scoring-each-assigned-arm)
 keeps every assignment in its original arm and scores live traffic and
-controls separately. Only a blinded grader independent of every serving
-profile can confirm a correct first verdict. An ungraded verdict with
-audited proof and no known error raises only the possible yield. All attempts
-contribute to cost per confirmed result, and one missing charge leaves cost
-unknown. The [hand-counted cases](../tests/test_qa_three_arm_eval.py) show
-why PASS rate and correctness can rank arms in opposite orders.
+controls separately. Freeze the two comparisons against Claude (`cursor` and
+`gemini`), outcomes, Bonferroni `family_alpha / 2`, minimum useful effect and
+independent ticket budget with `scripts/qa_three_arm_eval.py budget` before
+collection; the budget reuses `prospective_sample_budget` at `family_alpha / 2`
+and scales total live volume by `1 / min(target_shares)`. Only a blinded grader
+independent of every serving profile can confirm a correct first verdict served
+by the intended arm: fallbacks keep assignment-based return and spend visible
+without earning verified credit for their intended model. An ungraded verdict
+with audited proof and no known error raises only the possible yield. All
+attempts contribute to cost per confirmed result, and one missing charge leaves
+cost unknown. `decide()` reports `insufficient-evidence` when criteria are
+mismatched or frozen after collection, or when live arms are under-budget,
+drifted, unverified, incomplete or confounded by fallbacks. Matched controls
+never enter live comparisons, and reports are invariant under arm relabeling
+(see the [three-arm evaluation tests](../tests/test_qa_three_arm_eval.py)).
 
 ## What work do the two dashboard trial arms share?
 
