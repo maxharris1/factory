@@ -19,9 +19,14 @@ from scripts import qa_benchmark, qa_provider_trial as trial
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, str(ROOT / "scripts/qa_benchmark.py"), "run", "--format", "json"]
 DIGEST = ROOT / "tests/fixtures/qa_provider_trial/manifest.sha256"
+CONTROLS = (
+    "synthetic-trial", "blind-report-window", "blind-repository-inbox", "blind-ticket-tree",
+    "blind-set-390", "blind-set-1365", "replay-pass", "replay-truncated", "replay-overflow", "replay-setup-outage",
+)
 
 
-def test_synthetic_trial_repeat_and_redaction(tmp_path):
+@pytest.mark.timeout(360)
+def test_synthetic_trial_repeat_and_redaction_with_blind_controls_and_outcome_replay(tmp_path):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     live = tmp_path / "state" / "orch.db"
     live.parent.mkdir()
@@ -54,15 +59,15 @@ def test_synthetic_trial_repeat_and_redaction(tmp_path):
         "routing_verdict": "inconclusive",
         "routing_favors": None,
         "gate_effect": "none",
-        "controls": {"synthetic-trial": "passed"},
+        "controls": dict.fromkeys(CONTROLS, "passed"),
         "failure_reasons": [],
         "counts": {
-            "controls_required": 1, "controls_passed": 1, "controls_failed": 0,
+            "controls_required": 10, "controls_passed": 10, "controls_failed": 0,
             "controls_skipped": 0, "controls_missing": 0,
             "synthetic_arms": 6, "stopped_synthetic_arms": 6,
             "comparable_pairs": 2, "agreed_pairs": 2, "disagreed_pairs": 0,
             "setup_exclusions": 2, "provider_launches": 0, "github_comments": 0,
-            "blind_control_checks": 0, "outcome_replay_checks": 0,
+            "blind_control_checks": 5, "outcome_replay_checks": 4,
         },
     }
 
@@ -84,14 +89,15 @@ def test_digest_fails_before_rehearsal_or_scoring(tmp_path, monkeypatch, capsys,
     report = json.loads(out)
     assert report["status"] == "failed"
     assert report["digest_valid"] is False
-    assert report["controls"] == {"synthetic-trial": "not-run"}
+    assert report["controls"] == dict.fromkeys(CONTROLS, "not-run")
     assert report["counts"]["synthetic_arms"] == report["counts"]["comparable_pairs"] == 0
     assert report["routing_verdict"] is report["gate_effect"] is None
     expected = "manifest-digest-unreadable" if fault == "missing" else "manifest-digest-mismatch"
     assert report["failure_reasons"] == [expected]
 
 
-def test_isolation_only_git_scratch_databases_and_loopback(tmp_path, monkeypatch, capsys):
+@pytest.mark.timeout(180)
+def test_isolation_only_git_pytest_scratch_databases_and_loopback(tmp_path, monkeypatch, capsys):
     live = tmp_path / "state" / "orch.db"
     monkeypatch.setenv("ORCH_DB", str(live))
     monkeypatch.setenv("FACTORY_PROJECT", "private-project")
@@ -100,7 +106,12 @@ def test_isolation_only_git_scratch_databases_and_loopback(tmp_path, monkeypatch
     scratch, hosts, databases = [], [], []
 
     def local_process(argv, *args, **kwargs):
-        if argv[:2] != ["git", "rev-parse"]:
+        if argv[:3] == [sys.executable, "-m", "pytest"]:
+            assert kwargs["cwd"] == ROOT
+            assert "no:cacheprovider" in argv and "no:xdist" in argv
+            for option in ("--basetemp", "--junitxml"):
+                assert Path(argv[argv.index(option) + 1]).parent == scratch[0]
+        elif argv[:2] != ["git", "rev-parse"]:
             pytest.fail("unexpected provider or tracker process")
         env = kwargs["env"]
         assert not {"ORCH_DB", "FACTORY_PROJECT", "XDG_STATE_HOME"} & env.keys()
@@ -126,7 +137,7 @@ def test_isolation_only_git_scratch_databases_and_loopback(tmp_path, monkeypatch
     monkeypatch.setattr(sqlite3, "connect", scratch_db)
     assert qa_benchmark.main(["run"]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert len(scratch) == 1 and hosts and databases
+    assert len(scratch) == 2 and scratch[0] == scratch[1] and hosts and databases
     assert not scratch[0].exists()
     assert report["counts"]["provider_launches"] == report["counts"]["github_comments"] == 0
     assert report["gate_effect"] == "none"
@@ -145,6 +156,61 @@ def baseline(tmp_path_factory):
     manifest = trial.build_manifest()
     ledger = trial.rehearse(manifest, root=tmp_path_factory.mktemp("baseline"))
     return ledger, trial.evaluate(manifest, ledger)
+
+
+@pytest.mark.parametrize(("fault", "control", "status"), [
+    ("remove", "blind-set-1365", "missing"),
+    ("skip", "replay-setup-outage", "skipped"),
+    ("break", "replay-truncated", "failed"),
+    ("setup-error", "blind-ticket-tree", "failed"),
+])
+def test_required_control_failure(tmp_path, baseline, monkeypatch, capsys, fault, control, status):
+    ledger, result = baseline
+    monkeypatch.setattr(qa_benchmark, "_revision", lambda *args: "test")
+    monkeypatch.setattr(trial, "rehearse", lambda *a, **kw: ledger)
+    monkeypatch.setattr(trial, "evaluate", lambda *a: result)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    sets = [390, 13650 if fault == "remove" else 1365]
+    (tests / "test_qa_provider_trial.py").write_text(f"""
+import pytest
+
+@pytest.fixture(autouse=True)
+def setup(request):
+    if {fault == "setup-error"} and request.node.name.endswith("[ticket-tree]"):
+        raise RuntimeError("private-setup")
+
+@pytest.mark.parametrize("surface", ["report-window", "repository-inbox", "ticket-tree"])
+def test_challenge_pairs_share_brief_and_exercise_each_surface(surface):
+    pass
+
+@pytest.mark.parametrize("set_id", {sets})
+def test_challenge_blind_controls(set_id):
+    pass
+""")
+    (tests / "test_qa_outcome_replay.py").write_text(f"""
+import pytest
+
+@pytest.mark.parametrize("case", [
+    "pass-verified-parity-interaction-overflow0", "truncated-product-defect-parity-overflow1",
+    "overflow-product-defect-parity-interaction-overflow2",
+])
+def test_note_replay(case):
+    assert not ({fault == "break"} and case.startswith("truncated")), "private-output"
+
+@pytest.mark.skipif({fault == "skip"}, reason="private-reason")
+def test_setup_outage():
+    pass
+""")
+    assert qa_benchmark.main(["run", "--repo-root", str(tmp_path)]) == 1
+    out, err = capsys.readouterr()
+    assert not err and "private-" not in out and str(tmp_path) not in out
+    report = json.loads(out)
+    assert report["status"] == "failed"
+    assert report["controls"] == {**dict.fromkeys(CONTROLS, "passed"), control: status}
+    assert report["counts"]["controls_passed"] == 9
+    assert report["counts"][f"controls_{status}"] == 1
+    assert report["failure_reasons"] == [f"control-{status}:{control}"]
 
 
 @pytest.mark.parametrize("fault", ["stopped", "gate", "comments", "pair", "routing", "score"])

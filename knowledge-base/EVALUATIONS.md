@@ -152,8 +152,10 @@ to check the [frozen digest](../tests/fixtures/qa_provider_trial/manifest.sha256
 before either adapter runs. The [offline benchmark](../scripts/qa_benchmark.py)
 reports the revision, UTC interval, elapsed seconds and aggregate counts.
 A passing trial has six stopped arms, two agreeing pairs and two setup exclusions.
-Routing remains inconclusive. The [benchmark tests](../tests/test_qa_benchmark.py)
-check repeatability, isolation and failure before scoring.
+The [benchmark](../docs/architecture/qa-benchmark.md) also requires five blind
+checks and four independent replay checks. The [benchmark tests](../tests/test_qa_benchmark.py)
+verify that a missing, skipped or broken case fails the run even when the trial
+passes. Routing remains inconclusive.
 
 ## How much QA traffic should we plan for?
 
