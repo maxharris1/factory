@@ -47,8 +47,8 @@ from lib.queue import QA_RECIPIENT, Job, SQLiteJobQueue, claim_order, job_from_r
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit, canonical_path
 from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane, valid_scratch_path
 from lib.qa_evidence import (
-    CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, judge_arrivals, lane_dir, record_evidence_dir,
-    recycle, run_dir, stored, verdict_checkpoint,
+    CLOSED_STATES, MANIFEST_NAME, Arrival, EvidenceRefused, PendingBundle, collect, judge_arrivals, lane_dir,
+    record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ProgressRecorder, diagnose
 from lib.qa_runners import (
@@ -57,8 +57,8 @@ from lib.qa_runners import (
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_storage import (
-    CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, LaneLinks, Storage, StorageError, StoredObject, lane_prefix,
-    links_for_lane, pack_key, run_prefix,
+    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, LaneLinks, Storage, StorageError,
+    StoredObject, lane_prefix, links_for_lane, pack_key, run_prefix,
 )
 from lib.role_context import KnowledgeContext, read_knowledge
 
@@ -905,6 +905,23 @@ class RunPlan:
 
 def _deadline(plan: RunPlan, row: LaneRow) -> float:
     return row.started_at + plan.qa.timeout_minutes * 60
+
+
+def _deadline_evidence(listed: list[dict[str, Arrival]], deadline: float) -> str:
+    """Per component: `<name>=<state> [<offset>s]`; `identity-changed` means a later listing
+    no longer matches the first timely version."""
+    parts = []
+    for name, label in ((RESULT_NAME, "result"), (BUNDLE_NAME, "bundle")):
+        if not listed:
+            parts.append(f"{label}=unknown")
+            continue
+        first = listed[0][name]
+        changed = first.state == "timely" and any(later[name] != first for later in listed[1:])
+        state = "identity-changed" if changed else first.state
+        if first.version is not None:
+            state += f" {round(first.version.modified.timestamp() - deadline):+d}s"
+        parts.append(f"{label}={state}")
+    return "; ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -2821,10 +2838,12 @@ class QaWorker:
         storage = self.storage(plan.repo)
         result_at: float | None = None
         parsed_result: dict | None = None
+        listed: list[dict[str, Arrival]] = []
 
         def timely_versions() -> dict[str, StoredObject]:
             prefix = lane_prefix(plan.repo, row.run_id, row.lane_no)
             arrivals = judge_arrivals(storage.list_objects(prefix), prefix, _deadline(plan, row))
+            listed.append(arrivals)
             return {
                 name: arrival.version for name, arrival in arrivals.items()
                 if arrival.state == "timely" and arrival.version is not None
@@ -2849,6 +2868,10 @@ class QaWorker:
                 versions=timely_versions() if deadline else None, confirm=timely_versions if deadline else None,
             )
         except (EvidenceRefused, StorageError) as exc:
+            if deadline and isinstance(exc, StorageError) and listed:
+                # A version that vanished before its fetch shows only in a fresh listing.
+                with suppress(StorageError):
+                    timely_versions()
             if result_at is not None:
                 self._progress(row, Milestone.CHECKPOINT, result_at)
                 if deadline and isinstance(exc, StorageError) and parsed_result is not None:
@@ -2863,6 +2886,11 @@ class QaWorker:
                     if verdict_checkpoint(row.run_id, row.lane_no, row.commit, storage=storage, repo=plan.repo):
                         self._progress(row, Milestone.CHECKPOINT)
             raise
+        finally:
+            if deadline:
+                detail = f"lane {row.lane_no} ({row.lane_id}): {_deadline_evidence(listed, _deadline(plan, row))}"
+                with self.queue.connect() as connection:
+                    record_job_event(connection, row.job_id, "qa-deadline-evidence", detail, self.queue.now())
 
     def _drop(self, row: LaneRow, reason: str, *, stop: bool = True) -> None:
         self._finish_telemetry(row)

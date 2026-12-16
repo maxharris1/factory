@@ -1351,29 +1351,45 @@ def test_result_alone_closes_as_incomplete_handover(tmp_path: Path, ended: bool)
     assert reason in lab.only_comment()
 
 
-@pytest.mark.parametrize("ended", [False, True])
-def test_final_intake_collects_uploads_that_arrive_during_stop(tmp_path: Path, ended: bool) -> None:
-    lab = Lab(tmp_path, lanes=1)
+@pytest.mark.parametrize("stop", ["ended", "timeout-boundary", "timeout-late", "timeout-hidden-timely"])
+def test_final_intake_collects_uploads_that_arrive_during_stop(tmp_path: Path, stop: str) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
     lab.enqueue(ids=1)
     lab.silent.add((0, 1))
+    start = lab.run.now[0]
     lab.worker.tick()
     fake = lab.fakes["claude-cloud"]
-    stop = fake.stop
+    halt = fake.stop
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
 
     def upload_on_stop(agent_id: str) -> None:
-        lab.silent.clear()
-        stop(agent_id)
+        if stop == "timeout-late":
+            lab.run.now[0] = start + 330
+        halt(agent_id)
+        _upload_pass_bundle(lab, prefix, at=start + 290 if stop == "timeout-hidden-timely" else None)
 
     fake.stop = upload_on_stop
-    if ended:
+    if stop == "ended":
         fake.end(lab.agent_id(1))
     else:
-        lab.run.now[0] += 300
+        lab.run.now[0] = start + 300
     lab.tick(2)
 
-    assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+    if stop == "timeout-late":
+        assert lab.run.rows("SELECT state, reason, result FROM qa_lanes") == [
+            ("timed-out", "no-result-in-time", None)
+        ]
+        assert lab.header()["result"] == "BLOCKED"
+    else:
+        assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+        assert lab.header()["result"] == "PASS"
+    assert _deadline_events(lab) == {
+        "ended": [],
+        "timeout-boundary": ["result=timely +0s; bundle=timely +0s"],
+        "timeout-late": ["result=late +30s; bundle=late +30s"],
+        "timeout-hidden-timely": ["result=timely -10s; bundle=timely -10s"],
+    }[stop]
     assert len(lab.launched()) == 1
-    assert lab.header()["result"] == "PASS"
 
 
 @pytest.mark.parametrize("ended", [False, True])
@@ -10924,6 +10940,137 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
     assert len(lab.launched()) == 1
     assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
     assert len(posts) == 1
+
+
+@contextlib.contextmanager
+def _competing_writer(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr("lib.queue.BUSY_TIMEOUT_SECONDS", 0.05)
+    with closing(sqlite3.connect(lab.run.queue.path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            writer.rollback()
+    monkeypatch.undo()
+
+
+def _deadline_events(lab: Lab) -> list[str]:
+    return [
+        detail.split(": ", 1)[1]
+        for (detail,) in lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-deadline-evidence' ORDER BY id")
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("restart", [False, True], ids=["continuous", "restart"])
+@pytest.mark.parametrize(
+    "column, events",
+    [
+        ("offset_poll", ["result=late +10s; bundle=late +10s"]),
+        ("only_expiry", ["result=late +30s; bundle=late +30s"]),
+        ("free", ["result=missing; bundle=missing"]),
+        ("late7", ["result=unknown; bundle=unknown"]),
+        ("through_deadline", []),
+    ],
+)
+def test_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, column: str, events: list[str], restart: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block", timeout_minutes=30)
+    lab.enqueue(ids=1, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    posts: list[str] = []
+    post = lab.post
+    lab.post = lambda repo, pr, body, marker: posts.append(marker) or post(repo, pr, body, marker)
+    lab.worker = lab.new_worker()
+    lab.worker.tick()
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+
+    if column == "through_deadline":
+        lab.run.now[0] = started + 1770
+        _upload_pass_bundle(lab, prefix)
+        for offset in (1790, 1800):
+            with _competing_writer(lab, monkeypatch):
+                _poll_at(lab, started + offset)
+    else:
+        _poll_at(lab, started + 1790)
+        assert not lab.storage.objects
+        if column == "only_expiry":
+            with _competing_writer(lab, monkeypatch):
+                _poll_at(lab, started + 1800)
+        elif column in ("free", "late7"):
+            if column == "late7":
+                lab.storage.fail.append(StorageError("HTTP 503"))
+            _poll_at(lab, started + 1800)
+        lab.run.now[0] = started + {"offset_poll": 1810, "only_expiry": 1830}.get(column, 1807)
+        _upload_pass_bundle(lab, prefix)
+    if restart:
+        lab.worker = lab.new_worker()
+    _poll_at(lab, max(lab.run.now[0], started + 1820))
+    lab.run.now[0] += 30
+    lab.tick(2)
+
+    if column == "through_deadline":
+        assert lab.header()["result"] == "PASS"
+        assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+    else:
+        assert lab.header()["result"] == "BLOCKED"
+        assert lab.run.rows("SELECT state, reason, result FROM qa_lanes") == [
+            ("timed-out", "no-result-in-time", None)
+        ]
+        assert not lane_dir(lab.root, REPO, "784", "run-784-claude-cloud", 1).exists()
+    assert _deadline_events(lab) == events
+    assert any("database is locked" in line for line in lab.logs) == (column in ("only_expiry", "through_deadline"))
+    assert len(lab.launched()) == len(posts) == 1
+    assert lab.run.rows("SELECT timeout_seconds FROM jobs WHERE action = 'qa'") == [(1800,)]
+    assert lab.run.thread.base.factory.qa.gate == "block"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("state", ["missing", "late", "unknown", "identity-changed", "vanished"])
+def test_deadline_evidence_diagnostics(tmp_path: Path, state: str) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    if state == "late":
+        lab.run.now[0] = start + 310
+        _upload_pass_bundle(lab, prefix)
+    elif state == "unknown":
+        lab.storage.fail.append(StorageError("HTTP 503"))
+    elif state in ("identity-changed", "vanished"):
+        lab.run.now[0] = start + 299
+        _upload_pass_bundle(lab, prefix)
+        fetch = lab.storage.fetch
+
+        def overwrite(key: str, dest: Path, max_bytes: int) -> bool:
+            if key == prefix + BUNDLE_NAME and state == "vanished":
+                lab.storage.objects.pop(key)
+            elif key == prefix + BUNDLE_NAME:
+                lab.storage.objects[key] += b"\0"
+                lab.storage.stamp(key, start + 299)
+            return fetch(key, dest, max_bytes)
+
+        lab.storage.fetch = overwrite
+    _poll_at(lab, start + 330)
+    lab.tick(3)
+
+    detail = {
+        "missing": "result=missing; bundle=missing",
+        "late": "result=late +10s; bundle=late +10s",
+        "unknown": "result=unknown; bundle=unknown",
+        "identity-changed": "result=timely -1s; bundle=identity-changed -1s",
+        "vanished": "result=timely -1s; bundle=identity-changed -1s",
+    }[state]
+    [(event,)] = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-deadline-evidence'")
+    [(lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes")
+    assert event == f"lane 1 ({lane_id}): {detail}"
+    assert "qa/" not in event and SIGNATURE not in event
+    assert lab.header()["result"] == "BLOCKED"
+    assert len(lab.launched()) == 1
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
