@@ -1501,10 +1501,23 @@ class ClusterInterval:
 
 
 @dataclass(frozen=True)
+class AssignmentYield:
+    eligible: int
+    first_returns: int
+    usable_evidence: int
+    independently_graded: int
+    verified_correct: int
+    ungraded_possible: int
+    confirmed: ClusterInterval
+    possible: ClusterInterval
+
+
+@dataclass(frozen=True)
 class ProviderMetrics:
     first_return: ClusterInterval
     evidence_valid: ClusterInterval
     accuracy: ClusterInterval
+    verified_yield: AssignmentYield
     outcomes: dict[str, int]
     no_result_minutes: float
     missing_handover_minutes: float
@@ -1690,8 +1703,10 @@ def _effect(metric: str, left: str, right: str, a: ClusterInterval, b: ClusterIn
 def _effects(providers: dict[str, ProviderMetrics], minimum: float) -> tuple[Effect, ...]:
     results = []
     for left, right in combinations(sorted(providers), 2):
-        for metric in ("accuracy", "first_return", "evidence_valid"):
+        for metric in ("accuracy", "first_return", "evidence_valid", "verified_yield"):
             a, b = getattr(providers[left], metric), getattr(providers[right], metric)
+            if metric == "verified_yield":
+                a, b = a.confirmed, b.confirmed
             if a.rate is not None and b.rate is not None:
                 results.append(_effect(metric, left, right, a, b, minimum))
     return tuple(results)
@@ -1713,6 +1728,7 @@ class EvaluationReport:
     budget: SampleBudget
     report: ProviderReport
     exploration: ExplorationDecision
+    comparison: ComparisonVerdict
 
 
 def evaluate_exploration_retention(
@@ -1748,6 +1764,16 @@ def evaluate_exploration_retention(
         bounds.append((trial.low, trial.high, floor, f"{name}-below-floor"))
         bounds.append((effect.low, effect.high, -criteria.noninferiority_margin, f"{name}-inferior"))
     failed = [reason for _, high, threshold, reason in bounds if high < threshold]
+    trial_yield = report.providers[exploration].verified_yield
+    control_yield = report.providers[baseline].verified_yield
+    if trial_yield.ungraded_possible or control_yield.ungraded_possible:
+        margin, minimum = -criteria.noninferiority_margin, criteria.min_useful_effect
+        worst = _effect("verified_yield", exploration, baseline, trial_yield.confirmed, control_yield.possible, minimum)
+        best = _effect("verified_yield", exploration, baseline, trial_yield.possible, control_yield.confirmed, minimum)
+        if failed == ["accuracy-inferior"] and best.high >= margin:
+            return result("inconclusive", "missing-grades")
+        if not failed and worst.low < margin:
+            return result("inconclusive", "missing-grades")
     if failed:
         return result("hold-exploration", *failed)
     if all(low >= threshold for low, _, threshold, _ in bounds):
@@ -1764,6 +1790,7 @@ def _minimum(value: object) -> float:
 def _verdict(
     design: str, left: str, right: str, effects: list[Effect], minimum: float, blockers: set[str],
     *, missing: set[str] = (), zero_valid: set[str] = (),
+    yields: Sequence[tuple[AssignmentYield, AssignmentYield]] = (),
 ) -> ComparisonVerdict:
     if left == right:
         raise ValueError("compare two different providers")
@@ -1787,6 +1814,18 @@ def _verdict(
                         unmet.append(f"{metric}-different")
                     else:
                         unmet.append(f"{metric}-imprecise")
+            if not unmet and yields:
+                if any(a.ungraded_possible or b.ungraded_possible for a, b in yields):
+                    if not all(-minimum < a.confirmed.low - b.possible.high
+                               and a.possible.high - b.confirmed.low < minimum for a, b in yields):
+                        unmet.append("missing-grades")
+                else:
+                    yield_effects = [_effect("verified_yield", left, right, a.confirmed, b.confirmed, minimum)
+                                     for a, b in yields]
+                    if any(e.clears_minimum for e in yield_effects):
+                        unmet.append("verified_yield-different")
+                    elif not all(-minimum < e.low and e.high < minimum for e in yield_effects):
+                        unmet.append("verified_yield-imprecise")
             if unmet:
                 reasons = unmet
             else:
@@ -1810,11 +1849,25 @@ def _verdict(
                         unmet.append("evidence_valid-invalid")
                     elif any(low < -minimum for _, low in oriented):
                         unmet.append(f"{metric}-imprecise")
+            if reason := _yield_shortfall(yields if candidate == left else [(b, a) for a, b in yields], minimum):
+                unmet.append(reason)
             if unmet:
                 reasons = unmet
             else:
                 verdict, favors = "difference", candidate
     return ComparisonVerdict(design, left, right, verdict, favors, tuple(reasons), tuple(effects))
+
+
+def _yield_shortfall(yields: Sequence[tuple[AssignmentYield, AssignmentYield]], minimum: float) -> str | None:
+    worst = [_effect("verified_yield", "", "", a.confirmed, b.possible, minimum) for a, b in yields]
+    best = [_effect("verified_yield", "", "", a.possible, b.confirmed, minimum) for a, b in yields]
+    if any(e.delta < 0 for e in best):
+        return "verified_yield-behind"
+    if any(e.delta < 0 for e in worst):
+        return "missing-grades"
+    if any(e.low < -minimum for e in worst):
+        return "missing-grades" if all(e.low >= -minimum for e in best) else "verified_yield-imprecise"
+    return None
 
 
 def compare_paired(comparison: MatchedComparison, left: str, right: str, min_useful_effect: float) -> ComparisonVerdict:
@@ -1874,6 +1927,8 @@ def compare_unpaired(report: ProviderReport, left: str, right: str) -> Compariso
     accuracy_effects: list[Effect] = []
     return_effects: list[Effect] = []
     valid_effects: list[Effect] = []
+    yield_effects: list[Effect] = []
+    yields: list[tuple[AssignmentYield, AssignmentYield]] = []
     blockers: set[str] = set()
     missing: set[str] = set()
     zero_valid: set[str] = set()
@@ -1898,14 +1953,18 @@ def compare_unpaired(report: ProviderReport, left: str, right: str) -> Compariso
                 missing.add("evidence_valid")
         if has_return:
             return_effects.append(_effect("first_return", left, right, a.first_return, b.first_return, minimum))
+            yield_effects.append(_effect("verified_yield", left, right, a.verified_yield.confirmed,
+                                         b.verified_yield.confirmed, minimum))
+            yields.append((a.verified_yield, b.verified_yield))
         if has_valid:
             valid_effects.append(_effect("evidence_valid", left, right, a.evidence_valid, b.evidence_valid, minimum))
             if not a.evidence_valid.successes:
                 zero_valid.add(left)
             if not b.evidence_valid.successes:
                 zero_valid.add(right)
-    effects = [*accuracy_effects, *return_effects, *valid_effects]
-    return _verdict("unpaired", left, right, effects, minimum, blockers, missing=missing, zero_valid=zero_valid)
+    effects = [*accuracy_effects, *return_effects, *valid_effects, *yield_effects]
+    return _verdict("unpaired", left, right, effects, minimum, blockers, missing=missing, zero_valid=zero_valid,
+                    yields=yields)
 
 
 def _prediction(value: Attribution | str | None) -> str | None:
@@ -2024,12 +2083,28 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
                 scores.append((row.cluster, label in correct))
         if row.valid and row.cost is not None and all(label in correct for label in row.judgments.values()):
             correct_jobs += 1
+    graded = verified = ungraded = 0
+    confirmed, possible = [], []
+    for row in first:
+        labels = set(row.judgments.values()) if row.returned and not row.lane_retried else set()
+        graded += bool(labels) and "unscored" not in labels
+        is_verified = row.valid and bool(labels) and labels <= set(correct)
+        is_possible = row.valid and "unscored" in labels and labels <= {*correct, "unscored"}
+        verified += is_verified
+        ungraded += is_possible
+        confirmed.append((row.cluster, is_verified))
+        possible.append((row.cluster, is_verified or is_possible))
     costs = [row.cost for row in rows if row.cost is not None]
     spend = math.fsum(costs) if costs else None
     return ProviderMetrics(
         first_return=_interval([(r.cluster, r.returned) for r in first]),
         evidence_valid=_interval([(r.cluster, r.valid) for r in returned]),
-        accuracy=_interval(scores), outcomes=dict(sorted(outcomes.items())),
+        accuracy=_interval(scores),
+        verified_yield=AssignmentYield(
+            len(first), len(returned), sum(r.valid for r in returned), graded, verified, ungraded,
+            _interval(confirmed), _interval(possible),
+        ),
+        outcomes=dict(sorted(outcomes.items())),
         no_result_minutes=sum(r.lost["no-result"] for r in rows) / 60,
         missing_handover_minutes=sum(r.lost["missing-handover"] for r in rows) / 60,
         assignment_retries=len(rows) - len(first), lane_retries=sum(r.lane_retries for r in rows),

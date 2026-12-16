@@ -1356,7 +1356,7 @@ def test_mde_checks_effect_against_uncertainty_without_selecting_a_provider(tmp_
     small = _score(tmp_path, samples[0], samples[-1]).effects[0]
     assert small.metric == "accuracy" and small.delta == 1 and not small.clears_minimum
     report = _score(tmp_path, *samples, effect=0.5)
-    accuracy, reliability, validity = report.effects
+    accuracy, reliability, validity, verified = report.effects
     assert (accuracy.left, accuracy.right, accuracy.delta) == (CLAUDE, CURSOR, 1)
     assert accuracy.low > report.min_useful_effect and accuracy.clears_minimum
     assert not reliability.clears_minimum and not validity.clears_minimum
@@ -2342,3 +2342,181 @@ def test_paired_verdict_guards_reliability_evidence_validity_and_uncertainty():
     cancelled = [replace(c, state="cancelled", result=None) for c in _pairs(20, truth=None, start=300)]
     assert _paired(base, cancelled).favors == CLAUDE
 
+
+
+def _scenario(sample, qa_id, *, actual="PASS", graded=True):
+    extra = _case(qa_id, passes=f"{qa_id} passes")
+    detail = sample["jobs"][0]["detail"]
+    detail["scenarios"].append(extra.id)
+    detail["live"].append(extra.canonical_payload())
+    sample["evidence"][0].scenarios[extra.id] = "verified"
+    if graded:
+        sample["truth"].append(replace(sample["truth"][0], scenario_id=extra.id, case_hash=extra.fingerprint(),
+                                       result=actual))
+    return sample
+
+
+def _timeout(sample):
+    sample["qa_runs"][0]["result"] = "BLOCKED"
+    sample["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+    return sample
+
+
+def _ungraded(sample):
+    sample["truth"].clear()
+    return sample
+
+
+def _yield_counts(metrics):
+    y = metrics.verified_yield
+    return (y.eligible, y.first_returns, y.usable_evidence, y.independently_graded, y.verified_correct,
+            y.ungraded_possible)
+
+
+def test_assignment_yield_counts_multi_scenario_once_and_keeps_exclusions_visible(tmp_path):
+    correct = _scenario(_assessment("correct", pr=1), "qa-2")
+    missed = _scenario(_assessment("missed", pr=2), "qa-2", actual="FAIL")
+    ungraded = _scenario(_assessment("ungraded", pr=3), "qa-2", graded=False)
+    mixed = _scenario(_scenario(_assessment("mixed", pr=4), "qa-2", actual="FAIL"), "qa-3", graded=False)
+    unproven = _scenario(_assessment("unproven", pr=5), "qa-2")
+    unproven["evidence"].clear()
+    gap = _scenario(_assessment("gap", pr=6), "qa-2")
+    gap["truth"].append(replace(gap["truth"][0], scenario_id="qa-9", in_assigned_scope=False))
+    retry = _assessment("retry", pr=1, attempt=2, created=30)
+    relaunched = _scenario(_assessment("relaunched", pr=7), "qa-2")
+    first_lane = relaunched["qa_lanes"][0]
+    first_lane.update(state="dropped", reason="wrong-method")
+    relaunched["qa_lanes"].append(dict(first_lane, lane_id="relaunched-2", attempt=2, state="reported", reason=None,
+                                       started_at=91, finished_at=96))
+    timeout = _timeout(_scenario(_assessment("timeout", pr=8), "qa-2"))
+    never = _assessment("never", pr=9)
+    never["qa_lanes"].clear()
+    never["qa_runs"].clear()
+    fallback = _scenario(_assessment("fallback", pr=10), "qa-2")
+    fallback["jobs"][0]["detail"]["assignment"]["selected"]["runner"] = CURSOR
+    fallback["truth"] = [replace(row, judged_by=CLAUDE) for row in fallback["truth"]]
+
+    report = _score(tmp_path, correct, missed, ungraded, mixed, unproven, gap, retry, relaunched, timeout, never,
+                    fallback)
+    claude, cursor = report.providers[CLAUDE], report.providers[CURSOR]
+    assert _yield_counts(claude) == (8, 7, 6, 4, 2, 1)
+    assert (claude.verified_yield.confirmed.successes, claude.verified_yield.confirmed.total) == (2, 8)
+    assert (claude.verified_yield.possible.successes, claude.verified_yield.possible.total) == (3, 8)
+    assert claude.verified_yield.confirmed.n_clusters == 8
+    assert claude.first_return.total == 8 and claude.evidence_valid.successes == 6
+    assert (claude.assignment_retries, claude.lane_retries, claude.fallbacks) == (1, 1, 0)
+    assert claude.outcomes == {"coverage_gap": 1, "miss": 2, "true_pass": 7, "unproven": 2, "unscored": 2}
+    assert _yield_counts(cursor) == (1, 1, 1, 0, 0, 1)
+    assert cursor.fallbacks == 1 and cursor.outcomes == {"unscored": 2}
+    assert report.excluded == {"blocked": 1, "coverage_gap": 1, "lane-retry": 1, "never-launched": 1, "retry": 1,
+                               "unproven": 2, "unscored": 4}
+
+
+def _yield_cohort(a, b, *, a_missing="timeout", correct=112, start=0):
+    samples = []
+    for i in range(150):
+        sample = _assessment(f"a-{i}", pr=start + i, runner=a)
+        if i >= correct:
+            sample = _timeout(sample) if a_missing == "timeout" else _ungraded(sample)
+        samples.append(sample)
+    for i in range(150):
+        samples.append(_assessment(f"b-{i}", pr=start + 1000 + i, runner=b, actual="PASS" if i < 118 else "FAIL"))
+    return samples
+
+
+def _report_at_scale(tmp_path, samples, effect=0.1):
+    from lib.qa_provider_eval import provider_report
+
+    inputs = _report_inputs(tmp_path, samples)
+    inputs["limit"] = 400
+    return provider_report(**inputs, min_useful_effect=effect)
+
+
+def test_verified_yield_bounds_for_timeouts_missing_grades_and_mirrored_labels(tmp_path):
+    from lib.qa_provider_eval import compare_unpaired
+
+    def rates(metrics):
+        y = metrics.verified_yield
+        return (y.confirmed.successes, y.confirmed.total, y.possible.successes, y.possible.total,
+                metrics.accuracy.successes, metrics.accuracy.total)
+
+    timed_out = _report_at_scale(tmp_path, _yield_cohort(CLAUDE, CURSOR))
+    assert rates(timed_out.providers[CLAUDE]) == (112, 150, 112, 150, 112, 112)
+    assert rates(timed_out.providers[CURSOR]) == (118, 150, 118, 150, 118, 150)
+    assert timed_out.providers[CLAUDE].verified_yield.ungraded_possible == 0
+    yield_effect = next(e for e in timed_out.effects if e.metric == "verified_yield")
+    accuracy_effect = next(e for e in timed_out.effects if e.metric == "accuracy")
+    assert yield_effect.delta == pytest.approx(-6 / 150) and accuracy_effect.delta == pytest.approx(1 - 118 / 150)
+    verdict = compare_unpaired(timed_out, CLAUDE, CURSOR)
+    assert verdict.reasons == ("first_return-behind", "verified_yield-behind")
+
+    missing = _report_at_scale(tmp_path, _yield_cohort(CLAUDE, CURSOR, a_missing="ungraded"))
+    a, b = missing.providers[CLAUDE], missing.providers[CURSOR]
+    assert rates(a) == (112, 150, 150, 150, 112, 112)
+    assert a.verified_yield.ungraded_possible == 38
+    assert (a.first_return.rate, a.evidence_valid.rate) == (b.first_return.rate, b.evidence_valid.rate) == (1, 1)
+    assert a.verified_yield.possible.low > b.verified_yield.possible.high
+    assert a.verified_yield.confirmed.low < b.verified_yield.confirmed.low
+
+    mirrored = _report_at_scale(tmp_path, _yield_cohort(CURSOR, CLAUDE, a_missing="ungraded"))
+    assert mirrored.providers[CURSOR] == a and mirrored.providers[CLAUDE] == b
+    for original, swapped in zip(missing.effects, mirrored.effects, strict=True):
+        assert (swapped.metric, swapped.left, swapped.right) == (original.metric, CLAUDE, CURSOR)
+        assert (swapped.delta, swapped.low, swapped.high) == pytest.approx(
+            (-original.delta, -original.high, -original.low))
+    for report, left, right in ((missing, CLAUDE, CURSOR), (mirrored, CURSOR, CLAUDE)):
+        forward, backward = compare_unpaired(report, left, right), compare_unpaired(report, right, left)
+        assert (forward.verdict, forward.favors, forward.reasons) == ("inconclusive", None, ("missing-grades",))
+        assert (backward.verdict, backward.favors, backward.reasons) == ("inconclusive", None, ("missing-grades",))
+        assert [e.delta for e in forward.effects] == pytest.approx([-e.delta for e in backward.effects])
+
+
+def _yield_criteria(**changes):
+    return _criteria(frozen_at="1970-01-01T00:00:19Z", min_reliability=0.6, min_accuracy=0.6,
+                     noninferiority_margin=0.05, mean_cluster_size=1, baseline_reliability=0.99,
+                     baseline_accuracy=0.99, **changes)
+
+
+def test_missing_grades_render_inconclusive_decision_on_replay_and_preserve_controls(tmp_path):
+    def evaluate(samples, criteria, name):
+        root = tmp_path / name
+        root.mkdir()
+        inputs = _report_inputs(root, samples)
+        (root / "criteria.json").write_text(json.dumps(criteria))
+        for key in ("truth", "evidence"):
+            (root / f"{key}.json").write_text(json.dumps([asdict(row) for row in inputs[key]]))
+
+        def snapshot():
+            return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.iterdir()}
+
+        before = snapshot()
+        args = ("--fixture", inputs["fixture"], "--until", UNTIL, "--limit", "400", "--criteria",
+                root / "criteria.json", "--truth", root / "truth.json", "--evidence", root / "evidence.json")
+        first = _cli_output("report", *args)
+        assert first == _cli_output("report", *args)
+        assert snapshot() == before
+        return json.loads(first)
+
+    for trial, control in ((CURSOR, CLAUDE), (CLAUDE, CURSOR)):
+        criteria = _yield_criteria(baseline=control, exploration=trial)
+        for a, b, name in ((trial, control, "retain"), (control, trial, "hold")):
+            data = evaluate(_yield_cohort(a, b, a_missing="ungraded"), criteria, f"{trial}-{name}")
+            ours, theirs = data["report"]["providers"][a], data["report"]["providers"][b]
+            assert (ours["accuracy"]["successes"], ours["accuracy"]["total"]) == (112, 112)
+            assert (theirs["accuracy"]["successes"], theirs["accuracy"]["total"]) == (118, 150)
+            assert ours["first_return"]["rate"] == theirs["first_return"]["rate"] == 1
+            assert ours["evidence_valid"]["rate"] == theirs["evidence_valid"]["rate"] == 1
+            bounds = ours["verified_yield"]
+            assert (bounds["confirmed"]["successes"], bounds["possible"]["successes"]) == (112, 150)
+            assert 0 < bounds["confirmed"]["low"] < bounds["confirmed"]["rate"] < bounds["confirmed"]["high"]
+            accuracy = next(e for e in data["comparison"]["effects"] if e["metric"] == "accuracy")
+            assert accuracy["clears_minimum"]
+            for decision in (data["comparison"]["verdict"], data["exploration"]["decision"]):
+                assert decision == "inconclusive"
+            assert data["comparison"]["reasons"] == data["exploration"]["reasons"] == ["missing-grades"]
+
+            control_data = evaluate(_yield_cohort(a, b, correct=150), criteria, f"{trial}-{name}-control")
+            comparison = control_data["comparison"]
+            assert (comparison["verdict"], comparison["favors"], comparison["reasons"]) == ("difference", a, [])
+            expected = ("retain-exploration", []) if name == "retain" else ("hold-exploration", ["accuracy-inferior"])
+            assert (control_data["exploration"]["decision"], control_data["exploration"]["reasons"]) == expected

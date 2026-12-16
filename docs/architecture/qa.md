@@ -180,6 +180,47 @@ rates. For exploration minus baseline, the lower bound is
 - `hold-exploration` means at least one upper bound falls below its requirement.
 - Otherwise the intervals leave the decision `inconclusive` (`imprecise`).
 
+Graded accuracy only counts the cases that came back with an independent
+ruling. A provider can therefore lead on accuracy because it timed out or
+because some of its returns were never graded. Each provider and stratum
+also reports `verified_yield`, which counts each original eligible
+assignment once, however many scenarios it holds:
+
+- `eligible` counts first assignments, the same denominator as `first_return`.
+  `first_returns` and `usable_evidence` count the first returns and the
+  returns with valid evidence.
+- `independently_graded` counts returns where every assigned scenario has an
+  independent ruling. `verified_correct` counts returns with valid evidence
+  where every assigned scenario is graded and correct.
+- `ungraded_possible` counts returns with valid evidence and no known error
+  where at least one ruling is missing.
+- `confirmed` is the PR-clustered interval for `verified_correct / eligible`.
+  `possible` also counts `ungraded_possible` assignments as successes.
+
+A timeout, invalid proof, a lane retry or any incorrect scenario adds
+nothing to either bound. Assignment retries, fallbacks, exclusions and
+coverage gaps keep their existing counts. The report's `effects` add a
+`verified_yield` difference of the `confirmed` rates next to the separate
+graded `accuracy` difference.
+
+When either arm has `ungraded_possible` assignments, the decision compares
+the worst case (exploration `confirmed` against baseline `possible`) with the
+best case (exploration `possible` against baseline `confirmed`).
+`retain-exploration` becomes `inconclusive` (`missing-grades`) if the
+worst-case lower bound falls below the negative noninferiority margin. A
+hold whose only reason is `accuracy-inferior` becomes `inconclusive`
+(`missing-grades`) unless the best-case upper bound also falls below that
+margin. The floors still apply to the graded rates.
+
+The `report` command also prints `comparison`, the read-only
+`compare_unpaired` verdict for exploration against baseline. It needs a
+graded accuracy difference, and then checks that the favored provider is not
+behind on `first_return`, `evidence_valid` or `verified_yield`. If missing
+grades could reverse the yield ordering or push its worst-case lower bound
+below the negative minimum useful effect, it reports `inconclusive`
+(`missing-grades`). If the favored provider is behind even in its best case,
+it reports `verified_yield-behind`.
+
 The [replay tests](../../tests/test_qa_provider_eval.py) check that the same
 inputs give the same recommendation and leave the source unchanged. A human
 decides whether to act. This analysis never selects a winner, changes
