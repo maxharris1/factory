@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -17,7 +20,8 @@ from tests.golden.pages import (
     render, sha, snapshots, split, substitutions,
 )
 
-FACADE = Path(__file__).resolve().parents[2] / "lib" / "dashboard_page.py"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FACADE = REPO_ROOT / "lib" / "dashboard_page.py"
 SHELL_DIR = Path(__file__).parent / "shell"
 
 MC_PAGE_ORDER = (
@@ -118,6 +122,12 @@ def shell_parts() -> dict[str, dict[str, str]]:
     return parts
 
 
+def fixture_owners() -> list[str]:
+    if not SHELL_DIR.is_dir():
+        return []
+    return sorted(path.stem for path in SHELL_DIR.glob("*.json"))
+
+
 def load_fixtures() -> dict[str, dict[str, str]]:
     if not SHELL_DIR.is_dir():
         return {}
@@ -149,7 +159,7 @@ def test_every_shell_owner_has_one_fixture_file() -> None:
     )
 
 
-@pytest.mark.parametrize("owner", sorted(load_fixtures()))
+@pytest.mark.parametrize("owner", fixture_owners())
 def test_shell_part_is_byte_identical(owner: str) -> None:
     fixtures = load_fixtures()
     assert owner in fixtures, (
@@ -167,7 +177,7 @@ def test_shell_part_is_byte_identical(owner: str) -> None:
     )
 
 
-@pytest.mark.parametrize("owner", sorted(load_fixtures()))
+@pytest.mark.parametrize("owner", fixture_owners())
 def test_shell_fixture_matches_generator_output(owner: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert main([owner]) == 0
     assert capsys.readouterr().out == (SHELL_DIR / f"{owner}.json").read_text(encoding="utf-8")
@@ -319,6 +329,286 @@ def test_duplicate_entry_in_script_order_is_rejected(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(sys.modules[__name__], "SCRIPT_ORDER", SCRIPT_ORDER + ((machine, "SCRIPT"),))
     with pytest.raises(AssertionError):
         shell_parts()
+
+
+def _isolated_env(repo_root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    entries = [str(repo_root), str(REPO_ROOT)]
+    if existing:
+        entries.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(entries)
+    return env
+
+
+def _make_isolated_shell_repo(
+    tmp_path: Path,
+    *,
+    story_css_extra: str = "",
+    story_js_extra: str = "",
+) -> Path:
+    golden_dir = tmp_path / "tests" / "golden"
+    golden_dir.mkdir(parents=True)
+    shutil.copy2(Path(__file__), golden_dir / "test_shell_golden.py")
+    shutil.copytree(SHELL_DIR, golden_dir / "shell")
+    if story_css_extra or story_js_extra:
+        lib_dir = tmp_path / "lib"
+        lib_dir.mkdir()
+        for entry in (REPO_ROOT / "lib").iterdir():
+            if entry.name in {"dashboard_static", "__pycache__"}:
+                continue
+            (lib_dir / entry.name).symlink_to(entry)
+        static_dir = lib_dir / "dashboard_static"
+        shutil.copytree(
+            REPO_ROOT / "lib" / "dashboard_static",
+            static_dir,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        if story_css_extra:
+            css_path = static_dir / "css" / "story.css"
+            css_path.write_text(css_path.read_text(encoding="utf-8") + story_css_extra, encoding="utf-8")
+        if story_js_extra:
+            js_path = static_dir / "js" / "story.js"
+            js_path.write_text(js_path.read_text(encoding="utf-8") + story_js_extra, encoding="utf-8")
+    return tmp_path
+
+
+def _run_isolated_cli(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "tests.golden.test_shell_golden", *args],
+        cwd=repo_root,
+        env=_isolated_env(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+def _run_isolated_validation(repo_root: Path) -> subprocess.CompletedProcess[str]:
+    expr = " or ".join((
+        "test_every_shell_owner_has_one_fixture_file",
+        "test_shell_part_is_byte_identical",
+        "test_shell_fixture_matches_generator_output",
+        "test_every_part_and_substitution_is_pinned_by_a_golden_file",
+        "test_served_machine_and_story_assets_match_shell_golden",
+        "test_served_app_contains_pinned_mc_page_assets",
+    ))
+    return subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider",
+            "tests/golden/test_shell_golden.py", "-k", expr,
+        ],
+        cwd=repo_root,
+        env=_isolated_env(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+
+def _conflict_story_sides(base: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    side_a = {**base, "story.CSS": sha("side-a-css"), "story.SCRIPT": sha("side-a-script")}
+    side_b = {**base, "story.CSS": sha("side-b-css"), "story.SCRIPT": sha("side-b-script")}
+    return side_a, side_b
+
+
+def _conflict_story_fixture(base: dict[str, str]) -> str:
+    side_a, side_b = _conflict_story_sides(base)
+    return (
+        "<<<<<<< HEAD\n"
+        + json.dumps(side_a, indent=2, sort_keys=True) + "\n"
+        + "=======\n"
+        + json.dumps(side_b, indent=2, sort_keys=True) + "\n"
+        + ">>>>>>> feature-branch\n"
+    )
+
+
+def _render_expected_story_json(repo_root: Path) -> str:
+    code = (
+        "import hashlib, json; "
+        "import lib.dashboard_page as page; "
+        "from lib.dashboard_pages import story; "
+        "assets = page.render_static_assets({}); "
+        "assert '.story-side-a' in story.CSS and '.story-side-b' in story.CSS; "
+        "assert 'story-side-a' in story.SCRIPT and 'story-side-b' in story.SCRIPT; "
+        "assert story.CSS in assets['app.css']; "
+        "assert story.SCRIPT in assets['app.js']; "
+        "assert story.SCRIPT_CORE in assets['app.js']; "
+        "sha = lambda s: hashlib.sha256(s.encode('utf-8')).hexdigest(); "
+        "print(json.dumps({"
+        "'story.CSS': sha(story.CSS), "
+        "'story.SCRIPT': sha(story.SCRIPT), "
+        "'story.SCRIPT_CORE': sha(story.SCRIPT_CORE)"
+        "}, indent=2, sort_keys=True))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        env=_isolated_env(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return proc.stdout
+
+
+def test_scoped_write_repairs_conflicted_story_from_resolved_source(tmp_path: Path) -> None:
+    repo = _make_isolated_shell_repo(
+        tmp_path,
+        story_css_extra="\n.story-side-a { opacity: 1; }\n.story-side-b { opacity: 0.9; }\n",
+        story_js_extra="\n// story-side-a\n// story-side-b\n",
+    )
+    shell_dir = repo / "tests" / "golden" / "shell"
+    story_path = shell_dir / "story.json"
+    base_story = json.loads(story_path.read_text(encoding="utf-8"))
+    side_a, side_b = _conflict_story_sides(base_story)
+    conflict_text = _conflict_story_fixture(base_story)
+    story_path.write_text(conflict_text, encoding="utf-8")
+
+    expected_combined = _render_expected_story_json(repo)
+    expected_payload = json.loads(expected_combined)
+    assert expected_payload not in (base_story, side_a, side_b)
+
+    siblings_before = {
+        path.name: path.read_bytes()
+        for path in sorted(shell_dir.glob("*.json"))
+        if path.name != "story.json"
+    }
+
+    wrong_owner = _run_isolated_cli(repo, "--write", "floor")
+    assert wrong_owner.returncode == 0, wrong_owner.stderr
+    assert story_path.read_text(encoding="utf-8") == conflict_text
+    before_repair = _run_isolated_validation(repo)
+    assert before_repair.returncode == 1, before_repair.stdout + before_repair.stderr
+    assert "JSONDecodeError" in (before_repair.stdout + before_repair.stderr)
+
+    first = _run_isolated_cli(repo, "--write", "story")
+    assert first.returncode == 0, first.stderr
+    first_bytes = story_path.read_bytes()
+    assert first_bytes.decode("utf-8") == expected_combined
+
+    second = _run_isolated_cli(repo, "--write", "story")
+    assert second.returncode == 0, second.stderr
+    assert story_path.read_bytes() == first_bytes
+
+    siblings_after = {
+        path.name: path.read_bytes()
+        for path in sorted(shell_dir.glob("*.json"))
+        if path.name != "story.json"
+    }
+    assert siblings_after == siblings_before
+
+    validated = _run_isolated_validation(repo)
+    assert validated.returncode == 0, validated.stdout + validated.stderr
+
+
+def test_cli_rejects_invalid_owners_before_writing_and_preserves_interfaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_isolated_shell_repo(tmp_path)
+    shell_dir = repo / "tests" / "golden" / "shell"
+    story_path = shell_dir / "story.json"
+    base_story = json.loads(story_path.read_text(encoding="utf-8"))
+    conflict_text = _conflict_story_fixture(base_story)
+    story_path.write_text(conflict_text, encoding="utf-8")
+
+    snapshot = {path.name: path.read_bytes() for path in sorted(shell_dir.glob("*.json"))}
+
+    bad_cli = _run_isolated_cli(repo, "--write", "story", "nonexistent")
+    assert bad_cli.returncode == 2, (bad_cli.stdout, bad_cli.stderr)
+    assert "unknown shell golden owner" in bad_cli.stderr
+    assert {path.name: path.read_bytes() for path in sorted(shell_dir.glob("*.json"))} == snapshot
+
+    parts = shell_parts()
+    single = _run_isolated_cli(repo, "story")
+    assert single.returncode == 0, single.stderr
+    assert single.stdout == json.dumps(parts["story"], indent=2, sort_keys=True) + "\n"
+    assert {path.name: path.read_bytes() for path in sorted(shell_dir.glob("*.json"))} == snapshot
+
+    monkeypatch.setattr(sys.modules[__name__], "SHELL_DIR", shell_dir)
+    for bad_args, err_fragment in (
+        (["--write", "nonexistent"], "unknown shell golden owner"),
+        (["--write", "--all", "story"], "--all cannot be combined"),
+    ):
+        assert main(bad_args) == 2
+        assert err_fragment in capsys.readouterr().err
+        assert {path.name: path.read_bytes() for path in sorted(shell_dir.glob("*.json"))} == snapshot
+
+    assert main(["story", "floor"]) == 0
+    assert capsys.readouterr().out == json.dumps(
+        {"story": parts["story"], "floor": parts["floor"]}, indent=2, sort_keys=True,
+    ) + "\n"
+
+    all_expected = json.dumps(parts, indent=2, sort_keys=True) + "\n"
+    for all_args in (["--all"], []):
+        assert main(all_args) == 0
+        assert capsys.readouterr().out == all_expected
+    assert {path.name: path.read_bytes() for path in sorted(shell_dir.glob("*.json"))} == snapshot
+
+    write_all = _run_isolated_cli(repo, "--write", "--all")
+    assert write_all.returncode == 0, write_all.stderr
+    for owner, digests in parts.items():
+        assert (shell_dir / f"{owner}.json").read_text(encoding="utf-8") == (
+            json.dumps(digests, indent=2, sort_keys=True) + "\n"
+        )
+
+    story_path.write_text(conflict_text, encoding="utf-8")
+    assert main(["--write"]) == 0
+    assert story_path.read_text(encoding="utf-8") == json.dumps(parts["story"], indent=2, sort_keys=True) + "\n"
+
+
+def test_validation_rejects_malformed_missing_stale_and_mismatched_fixtures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shell_dir = tmp_path / "shell"
+    shutil.copytree(SHELL_DIR, shell_dir)
+    monkeypatch.setattr(sys.modules[__name__], "SHELL_DIR", shell_dir)
+
+    story_path = shell_dir / "story.json"
+    original_story = story_path.read_text(encoding="utf-8")
+    base_story = json.loads(original_story)
+
+    story_path.write_text(_conflict_story_fixture(base_story), encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        load_fixtures()
+    with pytest.raises(json.JSONDecodeError):
+        test_every_shell_owner_has_one_fixture_file()
+    with pytest.raises(json.JSONDecodeError):
+        test_shell_part_is_byte_identical("story")
+    with pytest.raises(json.JSONDecodeError):
+        test_every_part_and_substitution_is_pinned_by_a_golden_file()
+    with pytest.raises(AssertionError):
+        test_shell_fixture_matches_generator_output("story", capsys)
+
+    mismatched = {**base_story, "story.CSS": sha("wrong-digest")}
+    story_path.write_text(json.dumps(mismatched, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="shell golden mismatch for story"):
+        test_shell_part_is_byte_identical("story")
+    with pytest.raises(AssertionError):
+        test_shell_fixture_matches_generator_output("story", capsys)
+
+    story_path.unlink()
+    with pytest.raises(AssertionError, match="owners out of sync"):
+        test_every_shell_owner_has_one_fixture_file()
+    with pytest.raises(AssertionError, match="missing shell golden fixture"):
+        test_shell_part_is_byte_identical("story")
+    with pytest.raises(AssertionError):
+        test_every_part_and_substitution_is_pinned_by_a_golden_file()
+
+    story_path.write_text(original_story, encoding="utf-8")
+    stale_path = shell_dir / "stale.json"
+    stale_path.write_text(json.dumps({"stale.CSS": sha("stale")}, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="owners out of sync"):
+        test_every_shell_owner_has_one_fixture_file()
+    with pytest.raises(AssertionError, match="stale shell golden fixture"):
+        test_shell_part_is_byte_identical("stale")
 
 
 def main(argv: list[str] | None = None) -> int:
