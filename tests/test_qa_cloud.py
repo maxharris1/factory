@@ -11030,6 +11030,199 @@ def _deadline_events(lab: Lab) -> list[str]:
     ]
 
 
+def _timely_deadline_pair(lab: Lab) -> tuple[float, str]:
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    _upload_pass_bundle(lab, prefix, at=start + 299)
+    return start, prefix
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_deadline_version_write_failure_retries_before_fetch(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    start, prefix = _timely_deadline_pair(lab)
+    key = prefix + RESULT_NAME
+    versions = lab.storage.objects.versions
+    versions[key] = replace(versions[key], etag=prefix + SIGNATURE)
+    lab.storage.fetched.clear()
+    with lab.run.queue.connect() as connection:
+        connection.execute("""
+            CREATE TRIGGER fail_pin BEFORE INSERT ON job_events WHEN NEW.event = 'qa-deadline-version'
+            BEGIN SELECT RAISE(ABORT, 'pin failed'); END
+        """)
+    _poll_at(lab, start + 300)
+    assert not lab.storage.fetched
+    assert not lab.posted
+    assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-no-result-intake")]
+    with lab.run.queue.connect() as connection:
+        connection.execute("DROP TRIGGER fail_pin")
+    lab.worker = lab.new_worker()
+    _poll_at(lab, start + 330)
+    assert lab.header()["result"] == "PASS"
+    pins = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-deadline-version'")
+    assert len(pins) == 2
+    assert all("qa/" not in detail and SIGNATURE not in detail for (detail,) in pins)
+    assert len(lab.launched()) == 1
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_deadline_bundle_replaced_during_result_confirmation_is_never_fetched(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    start, prefix = _timely_deadline_pair(lab)
+    bundle = prefix + BUNDLE_NAME
+    fetch = lab.storage.fetch
+
+    def replace_bundle(key: str, dest: Path, max_bytes: int) -> bool:
+        if key == prefix + RESULT_NAME:
+            lab.storage.objects[bundle] += b"\0"
+            lab.storage.stamp(bundle, start + 299)
+        return fetch(key, dest, max_bytes)
+
+    lab.storage.fetch = replace_bundle
+    lab.storage.fetched.clear()
+    _poll_at(lab, start + 300)
+    assert bundle not in lab.storage.fetched
+    assert lab.header()["result"] == "BLOCKED"
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "handover-timeout")]
+    assert _deadline_events(lab) == ["result=timely -1s; bundle=identity-changed -1s"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_replaced_deadline_result_after_unconfirmed_stop_and_failed_fetch(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    start, prefix = _timely_deadline_pair(lab)
+    fake = lab.fakes["claude-cloud"]
+    fake.stop_errors.append(ConnectionError("reset"))
+    key = prefix + RESULT_NAME
+    fetch = lab.storage.fetch
+
+    def unavailable_result(name: str, dest: Path, max_bytes: int) -> bool:
+        if name == key:
+            raise StorageError("HTTP 503")
+        return fetch(name, dest, max_bytes)
+
+    lab.storage.fetch = unavailable_result
+    _poll_at(lab, start + 300)
+    assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-stop-unconfirmed:unread")]
+    lab.storage.fetch = fetch
+    lab.storage.fetched.clear()
+    lab.storage.objects[key] += b" "
+    lab.storage.stamp(key, start + 299)
+    lab.worker = lab.new_worker()
+    _poll_at(lab, start + 330)
+    assert key not in lab.storage.fetched
+    assert lab.header()["result"] == "BLOCKED"
+    assert lab.run.rows("SELECT state, reason, result FROM qa_lanes") == [("timed-out", "no-result-in-time", None)]
+    assert _deadline_events(lab) == [
+        "result=unreadable -1s; bundle=unreadable -1s", "result=identity-changed -1s; bundle=timely -1s",
+    ]
+    assert len(lab.launched()) == 1
+    assert fake.stopped == [lab.agent_id(1)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("restart", [False, True], ids=["continuous", "restart"])
+@pytest.mark.parametrize("change", ["timely", "late", "time-only"])
+@pytest.mark.parametrize("component", [RESULT_NAME, BUNDLE_NAME])
+def test_replaced_deadline_version_cannot_inherit_timely_status(
+    tmp_path: Path, component: str, change: str, restart: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    start, prefix = _timely_deadline_pair(lab)
+    original = json.loads(lab.storage.objects[prefix + RESULT_NAME])
+    fetch = lab.storage.fetch
+
+    def unavailable_bundle(key: str, dest: Path, max_bytes: int) -> bool:
+        if key == prefix + BUNDLE_NAME:
+            raise StorageError("HTTP 503")
+        return fetch(key, dest, max_bytes)
+
+    lab.storage.fetch = unavailable_bundle
+    _poll_at(lab, start + 300)
+    assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-no-result-intake")]
+    assert json.loads(lab.run.rows("SELECT result FROM qa_lanes")[0][0]) == original
+    assert not lab.posted
+
+    lab.storage.fetch = fetch
+    lab.storage.fetched.clear()
+    key = prefix + component
+    if change != "time-only":
+        if component == RESULT_NAME:
+            lab.storage.objects[key] = json.dumps({**original, "summary": "replacement"}).encode()
+        else:
+            lab.storage.objects[key] += b"\0"
+    lab.storage.stamp(key, start + {"timely": 299, "late": 330, "time-only": 298}[change])
+    objects = dict(lab.storage.objects)
+    if restart:
+        lab.worker = lab.new_worker()
+    posts = _counting_posts(lab)
+    lab.run.now[0] = start + 330
+    lab.tick(2)
+
+    assert lab.header()["result"] == "BLOCKED"
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "handover-timeout")]
+    assert json.loads(lab.run.rows("SELECT result FROM qa_lanes")[0][0]) == original
+    assert key not in lab.storage.fetched
+    assert lab.storage.objects == objects
+    assert not lane_dir(lab.root, REPO, "784", "run-784-claude-cloud", 1).exists()
+    changed = (
+        "result=identity-changed -1s; bundle=timely -1s" if component == RESULT_NAME
+        else "result=timely -1s; bundle=identity-changed -1s"
+    )
+    assert _deadline_events(lab) == ["result=timely -1s; bundle=unreadable -1s", changed]
+    assert len(lab.launched()) == len(posts) == 1
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("restart", [False, True], ids=["continuous", "restart"])
+@pytest.mark.parametrize("arrival", [250, 330, None], ids=["timely", "late", "unattested"])
+def test_ended_lane_after_deadline_judges_version_age(tmp_path: Path, arrival: int | None, restart: bool) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    fake = lab.fakes["claude-cloud"]
+    fake.end(lab.agent_id(1))
+    lab.storage.fail.append(StorageError("HTTP 503"))
+    _poll_at(lab, start + 60)
+    assert [row[3:5] for row in lab.lanes()] == [("running", "ended-final-intake")]
+    assert not lab.posted
+
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    _upload_pass_bundle(lab, prefix, at=start + (arrival or 250))
+    if arrival is None:
+        versions = lab.storage.objects.versions
+        versions[prefix + BUNDLE_NAME] = replace(versions[prefix + BUNDLE_NAME], etag="")
+    lab.storage.fetched.clear()
+    if restart:
+        lab.worker = lab.new_worker()
+    posts = _counting_posts(lab)
+    lab.run.now[0] = start + 330
+    lab.tick(2)
+
+    if arrival is None:
+        assert not lab.storage.fetched
+        assert [row[3:5] for row in lab.lanes()] == [("running", "ended-final-intake")]
+        assert _deadline_events(lab) == ["result=unreadable; bundle=unreadable"] * 2
+    elif arrival == 250:
+        assert lab.header()["result"] == "PASS"
+        assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+        assert _deadline_events(lab) == ["result=timely -50s; bundle=timely -50s"]
+    else:
+        assert lab.header()["result"] == "BLOCKED"
+        assert [row[3:5] for row in lab.lanes()] == [("gap", "ended-without-result")]
+        assert _deadline_events(lab) == ["result=late +30s; bundle=late +30s"]
+    assert len(lab.launched()) == 1
+    assert len(posts) == (0 if arrival is None else 1)
+    assert not fake.stopped
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
 @pytest.mark.parametrize("restart", [False, True], ids=["continuous", "restart"])
 @pytest.mark.parametrize(
@@ -11038,7 +11231,7 @@ def _deadline_events(lab: Lab) -> list[str]:
         ("offset_poll", ["result=late +10s; bundle=late +10s"]),
         ("only_expiry", ["result=late +30s; bundle=late +30s"]),
         ("free", ["result=missing; bundle=missing"]),
-        ("late7", ["result=unknown; bundle=unknown", "result=late +7s; bundle=late +7s"]),
+        ("late7", ["result=unreadable; bundle=unreadable", "result=late +7s; bundle=late +7s"]),
         ("through_deadline", ["result=timely -30s; bundle=timely -30s"]),
     ],
 )
@@ -11104,7 +11297,7 @@ def test_lock(
 @pytest.mark.parametrize(
     "state",
     [
-        "missing", "late", "unknown", "identity-changed", "vanished",
+        "missing", "late", "unreadable", "identity-changed", "vanished",
         "fetch-result-503", "confirm-list-503", "confirm-bad-etag", "vanished-relist-503",
     ],
 )
@@ -11118,7 +11311,7 @@ def test_deadline_evidence_diagnostics(tmp_path: Path, state: str) -> None:
     if state == "late":
         lab.run.now[0] = start + 310
         _upload_pass_bundle(lab, prefix)
-    elif state == "unknown":
+    elif state == "unreadable":
         lab.storage.fail.append(StorageError("HTTP 503"))
     elif state != "missing":
         lab.run.now[0] = start + 299
@@ -11153,21 +11346,20 @@ def test_deadline_evidence_diagnostics(tmp_path: Path, state: str) -> None:
     _poll_at(lab, start + 330)
     lab.tick(3)
 
-    unknown = "result=unknown; bundle=unknown"
+    unreadable = "result=unreadable -1s; bundle=unreadable -1s"
     missing = "result=missing; bundle=missing"
     timely = "result=timely -1s; bundle=timely -1s"
     changed = "result=timely -1s; bundle=identity-changed -1s"
-    partial = "result=timely -1s; bundle=missing"
     expected = {
         "missing": [missing],
         "late": ["result=late +10s; bundle=late +10s"],
-        "unknown": [unknown, missing],
+        "unreadable": ["result=unreadable; bundle=unreadable", missing],
         "identity-changed": [changed],
-        "vanished": [changed, partial],
-        "fetch-result-503": [unknown] * 4,
-        "confirm-list-503": [unknown, timely],
-        "confirm-bad-etag": [unknown, timely],
-        "vanished-relist-503": ["result=timely -1s; bundle=unknown", partial],
+        "vanished": [changed, changed],
+        "fetch-result-503": [unreadable] * 4,
+        "confirm-list-503": [unreadable, timely],
+        "confirm-bad-etag": [unreadable, timely],
+        "vanished-relist-503": ["result=timely -1s; bundle=unreadable -1s", changed],
     }[state]
     events = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-deadline-evidence' ORDER BY id")
     [(lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes")
@@ -11241,7 +11433,7 @@ def test_ordinary_timeout_restarts_with_unread_deadline_evidence(tmp_path: Path)
     lab.worker = lab.new_worker()
     lab.worker.tick()
 
-    assert _deadline_events(lab) == ["result=unknown; bundle=unknown", "result=late +30s; bundle=late +30s"]
+    assert _deadline_events(lab) == ["result=unreadable; bundle=unreadable", "result=late +30s; bundle=late +30s"]
     assert lab.storage.fetched == [prefix + VERDICT_NAME]
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
     assert lab.header()["result"] == "BLOCKED"
