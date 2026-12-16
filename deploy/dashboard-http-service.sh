@@ -18,6 +18,9 @@
 #                                       say whether replacing the live
 #                                       handler with the approved build is
 #                                       possible; never changes anything
+#   dashboard-http-service.sh refresh <sha256>
+#                                       replace only the live handler, restart
+#                                       HTTP and verify, restoring on failure
 #
 # Exit codes: 0 live, or for rollback the static server answers; 1 cutover
 # failed and reverted, a systemctl call failed, or rollback refused; 3 not
@@ -40,12 +43,19 @@
 # / for the Server header and one QA run detail path, whose status it only
 # reports. It says "no-op" only when verify reports the approved build current
 # and the app did not change meanwhile.
+# refresh returns 0 for a verified update or no-op, 3 for refusal before
+# writing, 1 for failure before replacement or after successful recovery,
+# and 6 if recovery failed. To reinstall an approved previous build, set
+# DASHBOARD_RELEASE_APP to the saved .previous file and supply its sha256.
+# Recovery rotates .previous only after verification and does not require
+# the QA detail route, which older handlers may lack.
 #
 # Live means factory-dashboard-http.service is active, factory-dashboard.service
 # is not, and the tailnet address answers with Server: factory-dashboard.
 # The env file is parsed as systemd 255 parses an EnvironmentFile. Only
-# TAILNET_IP, DASHBOARD_PORT and the path keys are read from it, and only the
-# address and the paths (in the drop-in) leave it. install refuses (exit 78)
+# TAILNET_IP, DASHBOARD_PORT, the path keys and DASHBOARD_GITHUB_CLIENT_ID
+# are used. Only the address and the paths (in the drop-in) leave it.
+# install refuses (exit 78)
 # before changing anything if a required key is missing, a path is unsafe,
 # DASHBOARD_SESSION_STORE is not a directory of mode 0700 owned by
 # factory-dash, only one of DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR is
@@ -553,9 +563,20 @@ runs_handler() {
     (($# == 1)) && [[ "$1" == /* && "$(realpath -m -- "$1")" == "$target" ]]
 }
 
-refresh_preview() {
+running_handler_pid() {
+    local pid argv
+    pid="$("$SYSTEMCTL" show --no-pager -p MainPID "$HTTP_UNIT" 2>/dev/null | sed -n 's/^MainPID=//p')" || pid=
+    echo "${pid:-unknown}"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+        mapfile -d '' -t argv <"${DASHBOARD_PROC_DIR:-/proc}/${pid}/cmdline" 2>/dev/null &&
+        runs_handler "$1" "$2" "${argv[@]}"
+}
+
+QA_DETAIL_PATH=/api/qa/runs/00000000000000000000000000000000
+
+refresh_preflight() {
     local approved="$1" source lib dest unit_file interp reason addr out code release digest installed
-    local target pid pin current now same argv
+    local target pid pin current now same argv db client_id
     source="${DASHBOARD_RELEASE_APP:-${SOURCE_DIR}/${APP}}"
     unit_file="${UNIT_DIR}/${HTTP_UNIT}"
 
@@ -586,7 +607,11 @@ refresh_preview() {
         preview_refuse destination "cannot read ${dest}" "rerun with read access to ${dest}"
         return 3
     fi
-    echo "preview: destination ${dest} keeps owner $(stat -c '%u:%g mode %04a' -- "$dest")"
+    if ! PF_OWNER_MODE="$(stat -c '%u:%g:%04a' -- "$dest")"; then
+        preview_refuse destination "cannot stat ${dest}" "check DASHBOARD_LIB_DIR"
+        return 3
+    fi
+    echo "preview: destination ${dest} keeps owner ${PF_OWNER_MODE%:*} mode ${PF_OWNER_MODE##*:}"
 
     if [[ ! -w "$lib" ]]; then
         preview_refuse privileges "uid ${EUID} cannot write ${lib}" \
@@ -599,6 +624,15 @@ refresh_preview() {
         return 3
     fi
     echo "preview: privileges uid ${EUID} can replace ${dest}"
+
+    if ! db="$(env_value DASHBOARD_DB_PATH)" || ! client_id="$(env_value DASHBOARD_GITHUB_CLIENT_ID)"; then
+        preview_refuse environment "cannot read or parse ${ENV_FILE}" "check the service environment file and permissions"
+        return 3
+    fi
+    PF_REQUIRE_DETAIL=
+    if [[ -n "$db" && -n "$client_id" ]]; then
+        PF_REQUIRE_DETAIL=1
+    fi
 
     reason="$(live_reason)"
     [[ -n "$reason" ]] || reason="$(cutover_reason)"
@@ -642,10 +676,7 @@ print("compiled", hashlib.sha256(data).hexdigest())
             "check the installed unit and DASHBOARD_LIB_DIR"
         return 3
     fi
-    pid="$("$SYSTEMCTL" show --no-pager -p MainPID "$HTTP_UNIT" 2>/dev/null | sed -n 's/^MainPID=//p')" || pid=
-    if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] ||
-        ! mapfile -d '' -t argv <"${DASHBOARD_PROC_DIR:-/proc}/${pid}/cmdline" 2>/dev/null ||
-        ! runs_handler "$target" "$interp" "${argv[@]}"; then
+    if ! pid="$(running_handler_pid "$target" "$interp")"; then
         preview_refuse destination "${HTTP_UNIT} main pid ${pid:-unknown} does not run ${dest} with ${interp}" \
             "check systemctl status ${HTTP_UNIT} and DASHBOARD_LIB_DIR"
         return 3
@@ -689,17 +720,161 @@ print("compiled", hashlib.sha256(data).hexdigest())
         return 3
     fi
 
-    case "$(response_status "$addr" "/api/qa/runs/00000000000000000000000000000000")" in
+    case "$(response_status "$addr" "$QA_DETAIL_PATH")" in
         401 | 403) echo "preview: qa detail: present (denied without a session)" ;;
-        404) echo "preview: qa detail: route absent (stale handler or not direct mode)" ;;
+        404) echo "preview: qa detail: route absent (older handler, direct mode off or GitHub actions off)" ;;
         *) echo "preview: qa detail: broken or unreachable" ;;
     esac
-    if [[ -n "$current" ]]; then
-        echo "no-op: verified current ${approved:0:12}"
+    PF_SOURCE="$source"
+    PF_LIB="$lib"
+    PF_DEST="$dest"
+    PF_INSTALLED="$installed"
+    PF_INTERP="$interp"
+    PF_ADDR="$addr"
+    PF_CURRENT="$current"
+}
+
+refresh_preview() {
+    refresh_preflight "$1" || return
+    if [[ -n "$PF_CURRENT" ]]; then
+        echo "no-op: verified current ${1:0:12}"
     else
-        echo "would refresh: installed ${installed:0:12} -> approved ${approved:0:12}"
+        echo "would refresh: installed ${PF_INSTALLED:0:12} -> approved ${1:0:12}"
     fi
 }
+
+handler_matches() {
+    [[ -f "$1" && ! -L "$1" && "$(stat -c '%u:%g:%04a' -- "$1")" == "$PF_OWNER_MODE" &&
+        "$(sha256_of "$1")" == "$2" ]]
+}
+
+stage_file() {
+    local -n file="$1"
+    local source="$2" expected="$3" owner="${PF_OWNER_MODE%:*}"
+    file="$(mktemp "${PF_LIB}/.${APP}.$1.XXXXXX")" || return 1
+    [[ -f "$source" && ! -L "$source" ]] || return 1
+    cat -- "$source" >"$file" && [[ "$(sha256_of "$file")" == "$expected" ]] || return 1
+    if [[ "$(stat -c '%u:%g' -- "$file")" != "$owner" ]]; then
+        chown -- "$owner" "$file" || return 1
+    fi
+    chmod -- "${PF_OWNER_MODE##*:}" "$file" &&
+        [[ "$(stat -c '%u:%g:%04a' -- "$file")" == "$PF_OWNER_MODE" ]]
+}
+
+verify_release_digest() {
+    local expected="$1" out pid
+    printf 'sha256=%s\n' "$expected" >"$meta" || return 1
+    out="$(
+        export DASHBOARD_RELEASE_META="$meta"
+        if [[ "$expected" == "$PF_INSTALLED" ]]; then
+            export DASHBOARD_RELEASE_PIN_FILE="$meta"
+        fi
+        verify
+    )" || return 1
+    pid="$(running_handler_pid "$PF_DEST" "$PF_INTERP")" &&
+        [[ "$out" == *$'\nrelease: verified current: '*"(pid ${pid}) match trusted release ${expected:0:12}"* ]] &&
+        handler_matches "$PF_DEST" "$expected"
+}
+
+restart_and_verify() {
+    local expected="$1"
+    step=swap
+    reason="installed handler does not match ${expected:0:12} or its original permissions"
+    handler_matches "$PF_DEST" "$expected" || return 1
+    step=restart
+    reason="$(cutover_reason)"
+    [[ -z "$reason" ]] || return 1
+    reason="systemctl restart ${HTTP_UNIT} failed"
+    "$SYSTEMCTL" restart "$HTTP_UNIT" || return 1
+    step=postcheck
+    wait_live
+    reason="$(live_reason)"
+    [[ -z "$reason" ]] || return 1
+    reason="cannot verify running handler ${expected:0:12}"
+    verify_release_digest "$expected" || return 1
+    if [[ "$expected" != "$PF_INSTALLED" && -n "$PF_REQUIRE_DETAIL" ]]; then
+        reason="anonymous QA detail probe did not return 401 or 403"
+        case "$(response_status "$PF_ADDR" "$QA_DETAIL_PATH")" in
+            401 | 403) ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
+restore_previous() {
+    local disk
+    echo "refresh failed at $step: $reason" >&2
+    step=swap
+    reason="cannot restore ${backup}"
+    if stage_file restored "$backup" "$PF_INSTALLED" &&
+        mv -fT -- "$restored" "$PF_DEST" &&
+        restart_and_verify "$PF_INSTALLED"; then
+        echo "restored previous handler ${PF_INSTALLED:0:12}; HTTP service live" >&2
+        return 1
+    fi
+    disk="$(sha256_of "$PF_DEST")" || disk=unknown
+    echo "RECOVERY FAILED at restore-${step}: ${reason}; on disk ${disk:0:12}," \
+        "${HTTP_UNIT} $(unit_state "$HTTP_UNIT"); next: inspect ${backup} and systemctl status ${HTTP_UNIT}" >&2
+    copy=  # Keep the reported backup if it is the staged copy.
+    return 6
+}
+
+refresh() (
+    local approved="$1" previous backup staged= copy= restored= meta= step reason
+    refresh_preflight "$approved" || return
+    if [[ -n "$PF_CURRENT" ]]; then
+        echo "no-op: verified current ${approved:0:12}"
+        return 0
+    fi
+    if [[ ! "$START_WAIT" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        preview_refuse restart "invalid DASHBOARD_START_WAIT" "use a whole number of seconds"
+        return 3
+    fi
+    previous="${PF_DEST}.previous"
+    if [[ -L "$previous" || ( -e "$previous" && ! -f "$previous" ) ]]; then
+        preview_refuse backup "${previous} is not a regular file" "check the previous handler path"
+        return 3
+    fi
+
+    trap 'rm -f -- "$staged" "$copy" "$restored" "$meta"' EXIT
+    if ! stage_file staged "$PF_SOURCE" "$approved" ||
+        ! meta="$(mktemp "${TMPDIR:-/tmp}/dashboard-release.XXXXXX")"; then
+        echo "refresh failed at stage: cannot prepare approved handler" >&2
+        return 1
+    fi
+    if ! stage_file copy "$PF_DEST" "$PF_INSTALLED"; then
+        echo "refresh failed at backup: cannot copy ${PF_DEST}" >&2
+        return 1
+    fi
+    backup="$previous"
+    if [[ "$PF_SOURCE" -ef "$previous" ]]; then
+        backup="$copy"
+        PF_REQUIRE_DETAIL=
+    elif ! mv -fT -- "$copy" "$backup" || ! handler_matches "$backup" "$PF_INSTALLED"; then
+        echo "refresh failed at backup: cannot save ${backup}" >&2
+        return 1
+    fi
+    if ! handler_matches "$PF_DEST" "$PF_INSTALLED"; then
+        echo "refresh failed at swap: ${PF_DEST} changed during staging" >&2
+        return 1
+    fi
+    if ! mv -fT -- "$staged" "$PF_DEST"; then
+        step=swap
+        reason="cannot replace ${PF_DEST}"
+        if handler_matches "$PF_DEST" "$PF_INSTALLED"; then
+            echo "refresh failed at $step: $reason" >&2
+            return 1
+        fi
+    elif restart_and_verify "$approved"; then
+        if [[ "$backup" == "$previous" ]] || mv -fT -- "$backup" "$previous"; then
+            echo "refreshed: ${PF_INSTALLED:0:12} -> ${approved:0:12}; previous saved at ${previous}; verified current"
+            return 0
+        fi
+        step=backup
+        reason="cannot save ${previous}"
+    fi
+    restore_previous
+)
 
 placeholder() {
     case "$1" in
@@ -987,21 +1162,24 @@ rollback() {
     echo "rolled back: python3 -m http.server serves $(probe_addr); Settings is read-only"
 }
 
+usage() {
+    echo "usage: $(basename "$0") {install|status|verify|restart|rollback|refresh-preview <sha256>|refresh <sha256>}" >&2
+    exit 2
+}
+
 case "${1:-}" in
     install) install_service ;;
     status) status ;;
     verify) verify ;;
     restart) restart ;;
     rollback) rollback ;;
-    refresh-preview)
-        if [[ $# -ne 2 || ! "$2" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "usage: $(basename "$0") {install|status|verify|restart|rollback|refresh-preview <sha256>}" >&2
-            exit 2
+    refresh-preview | refresh)
+        [[ $# -eq 2 && "$2" =~ ^[0-9a-fA-F]{64}$ ]] || usage
+        if [[ "$1" == refresh ]]; then
+            refresh "${2,,}"
+        else
+            refresh_preview "${2,,}"
         fi
-        refresh_preview "${2,,}"
         ;;
-    *)
-        echo "usage: $(basename "$0") {install|status|verify|restart|rollback|refresh-preview <sha256>}" >&2
-        exit 2
-        ;;
+    *) usage ;;
 esac

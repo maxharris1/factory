@@ -20,13 +20,34 @@
 | Accepted, no checkpoint observed | Observer state, collection errors, last positive milestone and worker changes. Acceptance alone cannot prove execution. |
 | Checkpoint, no bundle | Last assigned scenario, result presence and collection status. Missing data cannot prove a failed upload. |
 | Bundle, no report | Collection, evidence validation and publication time. Separate lane closure from tracker publication. |
+| BLOCKED after a base timeout | Open the [completed head scenarios and proof](../tests/test_dashboard_qa_run.py) to inspect the failure. The timeout leaves the comparison unresolved. The [run and ticket actions](../tests/test_dashboard_qa_run_actions.py) omit Merge OK while viewing the blocked run. |
 | QA PASS with review changes | Compare assigned scenario and head with the finding. Separate a code defect, a missing trusted scenario and a wrong QA judgment. |
-| Missing dashboard playback | Check the installed build, authorized view, progress mode, replay publication and evidence availability separately. Preserve access controls. |
+| Missing dashboard playback | With [run detail access](../tests/test_dashboard_qa_lane.py), the lane still shows its state, runner and plan. A [playback problem](../tests/test_dashboard_qa_lane_checkpoints.py) means the stream could not be read. Check the installed build, progress mode, replay publication and evidence availability separately. Preserve access controls. |
 
 Use [QA architecture](../docs/architecture/qa.md), [the worker](../lib/qa_cloud.py)
 and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
 health check establishes liveness only. A diagnostic threshold grants no authority
 to cancel or retry work.
+
+## Refresh a live dashboard handler
+
+For explicitly authorized maintenance, a host administrator can run
+[`dashboard-http-service.sh`](../deploy/dashboard-http-service.sh) with
+`refresh-preview <sha256>` to check an approved build, then `refresh <sha256>`
+to replace the handler and restart only the HTTP unit. A verified current
+build needs no restart. Both commands need read access to the service
+environment file even with `DASHBOARD_PROBE_ADDR` set. An upgrade checks
+for anonymous denial on QA detail only when direct mode and GitHub actions
+are both enabled.
+
+The command saves the prior handler as
+`factory-dashboard-http.py.previous` beside the installed file and attempts
+to restore it if restart or verification fails. Exit 6 means recovery failed.
+For manual recovery, set `DASHBOARD_RELEASE_APP` to that saved file and
+run `refresh` with its approved SHA-256. Recovery verifies health and release
+identity even for older handlers without QA detail. It replaces the saved
+file only after verification succeeds. The [service tests](../tests/test_dashboard_http_service.py)
+cover both recovery paths.
 
 ## Hand off without losing evidence
 

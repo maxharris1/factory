@@ -18,6 +18,69 @@ evidence separately.
 | Did QA judge correctly? | Wrong judgments / independently adjudicated assignments | False passes and false failures separately, unassigned scope, missing fixtures, base result and observation gaps |
 | Did knowledge help? | Correct facts found / expected facts on frozen queries, then repeated work per comparable ticket | Stale and foreign hits, empty cases, omitted facts, latency and actual exposure |
 
+## Which provider served a QA job?
+
+The [frozen export](../lib/qa_provider_eval.py) counts every physical attempt.
+`launch_observed` records a launch call by the cutoff. Service requires the
+[worker's acceptance evidence](../lib/qa_cloud.py), a nonempty agent ID and a
+start time by the cutoff. A timeout after acceptance counts as exposure.
+Use `head_served` and `base_served` to distinguish where each provider ran.
+Keep `unknown` separate from `unserved` when comparing results. A report alone
+cannot establish which provider served it.
+
+A rerun preserves the earlier report. The replacement's creation time determines
+when it superseded that report. A null `superseded` means the snapshot cannot
+establish the timing. See the [cutoff and worker tests](../tests/test_qa_provider_eval.py).
+
+## How reliable and accurate was the assigned provider?
+
+Use [provider_report](../lib/qa_provider_eval.py) with a frozen fixture or SQLite
+snapshot, audited [ClassifiedRun](../lib/eval_qa_attribution.py) records from the
+same cutoff, independent `ScenarioTruth` records and a minimum useful difference
+in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inputs.
+
+- Count a PASS or FAIL on assignment attempt one among known, launched head
+  assignments with a closed disposition. Exclude cancellations. Count clean,
+  complete evidence among those returns. Measure seconds from job creation to
+  the audited verdict. Track lost lane minutes and retries separately.
+- Match truth by project, run, head, base and immutable scenario. An omitted
+  variant is a coverage gap. Missing or conflicting truth stays unscored.
+  With known truth, missing proof counts against evidence-backed accuracy.
+- Divide measured spend, including retries, by fully correct first assignments
+  with measured cost. Keep unknown and estimated costs out of both counts.
+  Each journey slice includes its containing jobs, so use provider totals for
+  spend. Journey and environment numbers are local to the report.
+- Group observations by project and PR. Each 95% rate interval spans both the
+  Taylor interval and the Wilson interval using the Kish effective PR count.
+  Compare the difference of opposing bounds with the chosen minimum. These
+  pooled differences describe the sample. Check overlap and assignment before
+  drawing conclusions about a provider.
+
+## How much QA traffic should we plan for?
+
+Before the first eligible job, record the UTC freeze time, both runners, rate
+floors, noninferiority margin, minimum useful difference and planning assumptions
+with [`criteria_from_mapping`](../lib/qa_provider_eval.py). Save the criteria,
+their digest and the result of `prospective_sample_budget` together. The digest
+identifies the inputs. Keep the dated record to establish when they were fixed.
+
+Plan equal arms for two rates, first-assignment return and evidence-backed
+accuracy. For each baseline, use the minimum useful difference in the direction
+with higher variance. The two-sided normal calculation uses pooled variance
+under equality and separate variances under the alternative. Multiply the
+unrounded count by `1 + (mean_cluster_size - 1) * icc` to allow for correlation
+within a PR. Round assignments up, divide by mean assignments per PR and round
+up again. The [larger target](../tests/test_qa_provider_eval.py) sets the budget
+for each provider. Check that each metric has enough scored PRs in both arms.
+
+Recommend retaining exploration only when the digest and timing check out,
+both arms meet the budget and both lower rate bounds for exploration meet
+their floors. For each rate, the lower bound on exploration minus baseline
+must also be at least the negative noninferiority margin. With valid, sufficient
+data, an upper bound below a requirement calls for holding exploration.
+Otherwise unresolved comparisons remain inconclusive. Routing stays a human
+decision.
+
 ## Which revision passed?
 
 [First-pass approval](../lib/eval_report.py) counts each reviewed PR once. If the

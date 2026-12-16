@@ -580,7 +580,7 @@ factory:
   factory-builder/SKILL.md: d48ae837c74af69ff343c1da17d2aeb482662d993c1198d7adf6ac93cab125f1
   factory-qa/SKILL.md: e5b632ada2106ce7a1a52cfd6b8f99afe2e769538f694ca1d579b0b5dbfe6664
   factory-reviewer/SKILL.md: 3a72d3ce61dcf13ee01c75a24609541205f161ef3984af6808d35a187b6340d4
-  feed-ticket/SKILL.md: 1b2d59ad182026e5aa845701de893d30e95bbd12a0583806c75427405e1e1a13
+  feed-ticket/SKILL.md: cfa1a41b5d44ff4973bb54a7112d8207d55be6f2fae0b762aa6348b3247513d0
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: ef5b8bdd7f11fd914d4b0d401cc3752223d0315902a99abc25aad0fd6d1cf917
@@ -598,7 +598,7 @@ factory:
   verify-factory/features/dashboard-inbox-order.md: 33845509f95db543d0492936e44c1240f379ef297505a352f4531f3d280f35b4
   verify-factory/features/dashboard-inbox-repos.md: 9386ea1da82f605ba04ba889663b851d91b272feb6071fac6b4928d0dc47441e
   verify-factory/features/dashboard-mission-control.md: 229899b08de2106a8a87376ae7ec1008fa99a5e8ea41692b2e3e27cc8a7e258d
-  verify-factory/features/dashboard-qa-lane.md: b378449e67d89c9757931356dad072d393428b76411fa98d89cf6f29d8d4480b
+  verify-factory/features/dashboard-qa-lane.md: 478890509947fa38562373cd46149660ce61c6ff52bd8023e8367f97e46c8f5d
   verify-factory/features/dashboard-qa-run.md: 171d9a16feae954e39967a18858fa9242b0d87d0f89d245fceb78ea1f19928d2
   verify-factory/features/dashboard-ticket-run.md: bc65f7af54bd1036706f98d2886aa3c491e89568007500414a184b674c061386
   verify-factory/features/dashboard-tickets-tree.md: 8bd7627b5baa459f78cc54db78c3c6a296ae7abf6cfce7a2d0f8f222123126a9
