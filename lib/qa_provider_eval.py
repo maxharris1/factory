@@ -859,7 +859,7 @@ def _inspect_candidate(candidate: MatchCandidate) -> _CandidateProof:
 def _resolve_truth(candidate: MatchCandidate, participants: set[str]) -> str | None:
     ruled_by = _clean_token(candidate.ruled_by, lower=True)
     if ruled_by is not None and ruled_by in participants:
-        return None
+        ruled_by = None
     truth = candidate.truth_result
     if truth is not None and truth not in ("PASS", "FAIL"):
         raise ValueError("invalid truth result")

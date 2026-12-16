@@ -1533,6 +1533,18 @@ def test_paired_rulings_by_either_participant_cannot_supply_shared_truth():
     assert _paired(independent).favors == CLAUDE
 
 
+def test_paired_participant_ruling_keeps_the_independent_truth_it_travels_with():
+    rows = _pairs(20, cursor="FAIL", truth=None)
+    conflicting = [
+        replace(c, truth_result="FAIL", ruling="wrong", ruled_by=CURSOR) if c.runner == CLAUDE
+        else replace(c, truth_result="PASS")
+        for c in rows
+    ]
+    assert _paired(conflicting).reasons == ("no-overlap",)
+    sole = [replace(c, truth_result="PASS", ruling="right", ruled_by=CLAUDE) if c.runner == CLAUDE else c for c in rows]
+    assert _paired(sole).favors == CLAUDE
+
+
 def test_paired_ambiguous_truth_and_pr_clustered_precision_are_inconclusive():
     unknown = _pairs(20, cursor="FAIL", truth=None)
     assert _paired(unknown).reasons == ("no-overlap",)
