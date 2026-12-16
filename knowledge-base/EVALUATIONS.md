@@ -269,8 +269,9 @@ still lacks proof for another.
 The [proof matrix](../tests/test_eval_fix_outcomes.py) distinguishes an absent
 delta from an unusable one, such as a malformed section or one with no fixes.
 For a usable delta, `verified_current_revision` requires a passing fix for
-every code blocker and verified receipts on the linked review head. Brief-only
-reviews earn no code credit. A known gap such as partial coverage or stale
+every blocking code finding (`f-<n>`) and verified receipts on the linked
+review head. Criterion lines (`ac-<n>`) require no fix entry. A criterion
+alone or a brief-only review earns no code credit. Partial coverage or stale
 proof counts as `present_without_verified_pass`. An otherwise complete claim
 with missing verifier inputs stays `unknown`.
 

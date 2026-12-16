@@ -261,8 +261,9 @@ def classify_fix_evidence(
     brief = brief_owned_ids(revise.body)
     if unsat := revise.as_dict().get("unsat"):
         brief = brief | {unsat}
-    code = blocking_ids(revise.body) - brief
-    work_kind: WorkKind = "brief_only" if brief and not code else "code_fix"
+    blockers = blocking_ids(revise.body) - brief
+    work_kind: WorkKind = "brief_only" if brief and not blockers else "code_fix"
+    code = frozenset(item for item in blockers if item.startswith("f-"))
 
     ready = linked.ready
     verifier = (verifier_inputs or {}).get((ready.project, ready.pr, ready.comment_id), VerifierInput())

@@ -247,6 +247,20 @@ def test_proof_matrix_rejects_invalid_or_stale_proof(delta, verifier):
     assert result.posted_pass and result.has_receipt_ref and not result.verified_result
 
 
+@pytest.mark.parametrize("status", ["unmet", "unverified", "unsatisfiable"])
+def test_proof_matrix_criteria_do_not_require_fix_entries(status):
+    blockers = f"- ac-1: {status}. Owner: review. Retry still loops.\n{CODE}"
+    assert classify(INLINE, blockers=blockers).category == "verified_current_revision"
+    assert classify(INLINE, VerifierInput(), blockers).category == "unknown"
+    partial = blockers + "\n- [blocking] f-2: Backoff"
+    assert classify(INLINE, blockers=partial).category == "present_without_verified_pass"
+
+
+def test_proof_matrix_criterion_alone_cannot_earn_fix_credit():
+    delta = replace(INLINE, fixes=(replace(PASS, finding="ac-1"),))
+    assert classify(delta, blockers="- ac-1: unmet").category == "present_without_verified_pass"
+
+
 def test_proof_matrix_covers_all_code_findings():
     blockers = CODE + "\n- [blocking] f-2: Backoff"
     assert classify(INLINE, VerifierInput(), blockers).category == "present_without_verified_pass"
@@ -266,6 +280,7 @@ def test_proof_matrix_separates_brief_only_and_mixed_reviews():
     brief = classify(brief_delta, blockers=BRIEF)
     assert brief.work_kind == "brief_only" and brief.category == "present_without_verified_pass"
     assert classify("", blockers="- ac-1: unsatisfiable", unsat="ac-1").work_kind == "brief_only"
+    assert classify("", blockers=BRIEF + "\n- ac-1: unmet").work_kind == "code_fix"
     mixed = CODE + "\n" + BRIEF
     assert classify(brief_delta, blockers=mixed).category == "present_without_verified_pass"
     delta = replace(INLINE, fixes=(PASS, replace(brief_fix, result="blocked", receipts=())))
