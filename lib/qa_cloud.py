@@ -1434,6 +1434,26 @@ class _ProgressDefault:
 _AUTO_PROGRESS = _ProgressDefault()
 
 
+def qa_replay_target(
+    lane_id: str, state: Path, env: Mapping[str, str], *, progress_only: bool,
+) -> telemetry.ReplayTarget:
+    target = telemetry.replay_target(lane_id, QA_RECIPIENT, state, env)
+    if not progress_only or target.refused or not target.shared_root:
+        return target
+    root = Path(target.shared_root)
+    try:
+        parent_mode = root.parent.lstat().st_mode
+        if not stat.S_ISDIR(parent_mode) or parent_mode & stat.S_IWOTH:
+            return target._replace(refused="unsafe progress directory")
+        for path in (root, root / QA_RECIPIENT):
+            mode = path.lstat().st_mode
+            if not stat.S_ISDIR(mode) or mode & 0o022:
+                return target._replace(refused="unsafe progress directory")
+    except OSError:
+        return target._replace(refused="progress directory unavailable")
+    return target
+
+
 @dataclass
 class QaWorker:
     queue: SQLiteJobQueue
@@ -1492,7 +1512,9 @@ class QaWorker:
         with self._progress_lock:
             try:
                 collecting = self._streams_activity(row.runner)
-                observable = collecting and hasattr(self.runners.get(row.runner), "activity")
+                observable = (
+                    collecting and not self._progress_only() and hasattr(self.runners.get(row.runner), "activity")
+                )
                 observer = "available" if collecting else "unavailable"
                 if unavailable or (milestone is None and not collecting):
                     result = recorder.mark_unavailable(
@@ -2204,7 +2226,7 @@ class QaWorker:
             if observed and result is None:
                 self._progress(row, Milestone.CHECKPOINT)
             if trigger in ("timeout-final-intake", "timeout-no-result-intake"):
-                if not observed and row.runner == "claude-cloud" and self.progress is not None:
+                if not observed and self._observes_final_checkpoint(row.runner):
                     if self._streams_activity(row.runner):
                         pending.append((row, True))
                         return
@@ -2288,7 +2310,7 @@ class QaWorker:
             self._mark_timeout_stop_unconfirmed(row, "refused")
             return
         self._mark_timeout_stop_unconfirmed(row, "empty")
-        if row.runner == "claude-cloud" and self.progress is not None:
+        if self._observes_final_checkpoint(row.runner):
             if self._streams_activity(row.runner):
                 pending.append((row, False))
             else:
@@ -2341,14 +2363,19 @@ class QaWorker:
         return bool(root) and root == env.get(telemetry.REPLAY_ROOT_ENV)
 
     def _streams_activity(self, runner: str) -> bool:
-        if self._progress_only() and runner != "claude-cloud":
-            return False
+        if self._progress_only():
+            return self._gets_checkpoints(runner)
         return bool(self.environ.get(telemetry.REPLAY_ROOT_ENV)) and (
             hasattr(self.runners.get(runner), "activity") or self._gets_checkpoints(runner)
         )
 
     def _gets_checkpoints(self, runner: str) -> bool:
         return runner != LOCAL_DOCKER_RUNNER and self.storage is not None
+
+    def _observes_final_checkpoint(self, runner: str) -> bool:
+        return self.progress is not None and self._gets_checkpoints(runner) and (
+            self._progress_only() or runner == "claude-cloud"
+        )
 
     def _observe_final(self, pending: list[tuple[LaneRow, str]]) -> None:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
@@ -2357,7 +2384,9 @@ class QaWorker:
 
         def probe(row: LaneRow, repo: str) -> None:
             try:
-                target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
+                target = qa_replay_target(
+                    row.lane_id, self.queue.path.parent, self.environ, progress_only=self._progress_only(),
+                )
                 if target.refused is not None or not target.shared_root:
                     return
                 if self._progress_only():
@@ -2467,7 +2496,9 @@ class QaWorker:
         activity: Callable[[str], list[ActivityEntry]] | None = getattr(
             self.runners.get(row.runner), "activity", None
         )
-        target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
+        target = qa_replay_target(
+            row.lane_id, self.queue.path.parent, self.environ, progress_only=self._progress_only(),
+        )
         times = max(owed, 1) if closed else owed
         try:
             if target.refused is not None or not self._streams_activity(row.runner):

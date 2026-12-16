@@ -32,6 +32,9 @@ For the default offline host check, omit `--capabilities`.
 2. Supply the actual `--worker-replay-root`, `--worker-progress-root` and
    `--dashboard-replay-root` values or their environment equivalents. Use
    `--service-default` to model the worker fallback when its roots are unset.
+   An explicit `--worker-replay-root` or modeled fallback checks path rules
+   without requiring the worker tree on this host. For local private directory
+   checks, use the worker environment or let the report detect the service tree.
    Do not source service files or print secrets.
 3. Set `--dashboard-direct` and `--dashboard-signin` only if confirmed.
    These flags describe the deployment. The check never contacts a provider
@@ -64,9 +67,22 @@ time from it.
 ### Publication and rollback
 
 The QA worker service defaults to `$STATE/qa-replay` with `ORCH_QA_PROGRESS_ROOT`
-equal to `ORCH_REPLAY_ROOT`. This stores diagnostic progress for Claude only.
-Cursor shows `not-collected`. Never pin, copy or expose this private store for
-playback, even if it contains a stream.
+equal to `ORCH_REPLAY_ROOT`. Both `claude-cloud` and `cursor-cloud` report
+`collection=progress-only`. The [worker](../../lib/qa_cloud.py) records the
+first scenario checkpoint time in private lane progress. It skips activity
+text and publishes no replay events, frames or lane telemetry. The service
+creates `qa-replay` and `qa-replay/qa` with mode 0750. Neither may be a
+symlink or writable by group or others. Their state directory can be group
+writable (0775), but cannot be a symlink or world writable.
+A missing or refused root or a failed checkpoint poll makes the observer
+unavailable. With an available private observer, [lane health](../../lib/qa_lane_diagnosis.py)
+uses the saved `activity_observable=false` flag to report a silent accepted
+lane as `accepted-without-checkpoint` on both providers.
+
+Playback stays `unset` without a dashboard pin. Even if the dashboard pins
+the private root, [readiness](../../tests/test_qa_replay_readiness.py) reports
+`replay=progress-only` for both providers. Never pin, copy or expose this
+private store for playback, even if it contains a stream.
 
 For approved publication, follow the [README replay policy](../../README.md#dashboard).
 Use the same normalized absolute path for `ORCH_REPLAY_ROOT` and

@@ -525,6 +525,21 @@ def test_legacy_record_without_observer_is_unknown(tmp_path: Path) -> None:
     assert diagnose(cp_loaded).stage == "checkpoint-without-bundle"
 
 
+def test_activity_flag_is_optional_for_old_records_and_strictly_boolean(tmp_path: Path) -> None:
+    recorder = ProgressRecorder(tmp_path)
+    attempt = _attempt()
+    recorder.record(attempt, Milestone.CHECKPOINT, 10.0)
+    path = recorder.path_for(attempt)
+    raw = json.loads(path.read_text())
+    assert raw.pop("activity_observable") is True
+    path.write_text(json.dumps(raw))
+    loaded = recorder.load(attempt, activity_observable=False)
+    assert loaded.observer == "available" and loaded.reached == Milestone.CHECKPOINT
+    assert not loaded.activity_observable
+    path.write_text(json.dumps({**raw, "activity_observable": "false"}))
+    assert recorder.load(attempt).reached is None
+
+
 def test_observer_is_sticky(tmp_path: Path) -> None:
     attempt = _attempt()
     recorder = ProgressRecorder(tmp_path)
@@ -1300,21 +1315,23 @@ def _timed_out_with_checkpoint(lab: Lab, runner: str, *, checkpoint: bool) -> No
     lab.worker._end_stream(lane)
 
 
-def _offline_report(lab: Lab) -> tuple[RunnerDiagnosis, str, str]:
+def _offline_report(lab: Lab, *, with_polls: bool = True) -> tuple[RunnerDiagnosis, str, str]:
     queue_path = lab.run.queue.path
     [(started,)] = lab.run.rows("SELECT MIN(started_at) FROM qa_lanes")
     since = datetime.fromtimestamp(started - 3600, timezone.utc)
     until = datetime.fromtimestamp(lab.run.now[0] + 1, timezone.utc)
     lanes = lab.run.rows(
-        "SELECT lane_id, kind, slice, commit_sha, runner, started_at, finished_at, state, reason FROM qa_lanes"
+        "SELECT lane_id, kind, slice, commit_sha, runner, started_at, finished_at, state, reason, activity_polls "
+        "FROM qa_lanes"
     )
     observations = [
         {
             "lane_id": lane_id, "repo": REPO, "pr": 1, "kind": kind, "slice": lane_slice, "head": head,
             "runner": runner, "started_at": started_at, "finished_at": finished_at, "at": finished_at,
             "state": state, "reason": reason,
+            **({"activity_polls": polls} if with_polls else {}),
         }
-        for lane_id, kind, lane_slice, head, runner, started_at, finished_at, state, reason in lanes
+        for lane_id, kind, lane_slice, head, runner, started_at, finished_at, state, reason, polls in lanes
     ]
     report = build_diagnosis(
         observations,
@@ -1478,20 +1495,34 @@ def test_worker_collection_failure_preserves_prior_progress(
 
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("with_polls", [True, False], ids=["db", "without-polls"])
+def test_silent_private_lane_diagnosis(tmp_path: Path, replay_root: Path, runner: str, with_polls: bool) -> None:
+    lab = _observer_lab(tmp_path, runner, replay_root, "private")
+    _timed_out_with_checkpoint(lab, runner, checkpoint=False)
+    assert any("stalled at accepted-without-checkpoint;" in line for line in lab.logs)
+    offline, _, _ = _offline_report(lab, with_polls=with_polls)
+    assert offline.stage_counts == {"accepted-without-checkpoint": 1}
+    for interval in ("accept→activity", "activity→checkpoint"):
+        assert offline.intervals[interval].unknown_counts == {"unknown:not-observable": 1}
+    assert diagnose(_saved(lab)).stage == "accepted-without-checkpoint"
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 @pytest.mark.parametrize("mode", ["private", "private-ancestor"])
 def test_worker_private_progress_only(tmp_path: Path, replay_root: Path, runner: str, mode: str) -> None:
     lab = _observer_lab(tmp_path, runner, replay_root, mode)
     _timed_out_with_checkpoint(lab, runner, checkpoint=True)
     if runner == "cursor-cloud":
         assert lab.fakes[runner].activity.calls == 0
-        assert not any(prefix.endswith(LIVE_DIR) for prefix in lab.storage.listed)
-        _assert_unavailable(lab, replay_root)
-    else:
-        assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
-        saved = _saved(lab)
-        assert saved.observer == "available"
-        assert saved.reached is Milestone.CHECKPOINT
-        assert _offline_report(lab)[0].stage_counts == {"checkpoint-without-bundle": 1}
+    assert any(prefix.endswith(LIVE_DIR) for prefix in lab.storage.listed)
+    assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+    saved = _saved(lab)
+    assert saved.observer == "available"
+    assert saved.reached is Milestone.CHECKPOINT
+    offline, text, payload = _offline_report(lab)
+    assert offline.stage_counts == {"checkpoint-without-bundle": 1}
+    for marker in ("WORKER_CONTENT_CANARY_2291", "title visible"):
+        assert marker not in text and marker not in payload
     assert lane_telemetry(lab) == []
     assert [path.relative_to(replay_root) for path in replay_root.rglob("*")] == [Path("qa")]
     assert stat.S_IMODE((replay_root / "qa").stat().st_mode) == 0o750
