@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
@@ -55,7 +56,7 @@ from lib.qa_cloud import (
     audited, decide, newest, reconcile_assignments,
     plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _safe_log_detail,
 )
-from lib.qa_evidence import MANIFEST_NAME, collect, lane_dir, record_evidence_dir, run_dir
+from lib.qa_evidence import MANIFEST_NAME, Arrival, collect, judge_arrivals, lane_dir, record_evidence_dir, run_dir
 from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, report_to_dict
 from lib.qa_runner_policy import decide_qa_runner
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
@@ -67,7 +68,7 @@ from tests.test_qa_storage import _storage as _s3_storage
 from lib.poll_source import HTTPResult
 from lib.qa_storage import (
     BUNDLE_NAME, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, VERDICT_NAME, StorageError,
-    lane_prefix, links_for_lane,
+    StoredObject, lane_prefix, links_for_lane,
 )
 from lib.queue import QA_FALLBACK_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue, job_from_row
 from lib.dispatcher import Comment
@@ -402,10 +403,35 @@ def live(count: int, packs: dict[str, str | None] | None = None) -> list[dict]:
     ]
 
 
+class LabObjects(dict[str, bytes]):
+    def __init__(self, lab: Lab) -> None:
+        super().__init__()
+        self.lab = lab
+        self.versions: dict[str, StoredObject] = {}
+
+    def __setitem__(self, key: str, data: bytes) -> None:
+        super().__setitem__(key, data)
+        self.versions[key] = StoredObject(
+            key, datetime.fromtimestamp(self.lab.run.now[0], timezone.utc), hashlib.sha256(data).hexdigest()[:16]
+        )
+
+
 class LabStorage(FakeStorage):
     def __init__(self, lab: Lab) -> None:
         super().__init__()
         self.lab = lab
+        self.objects = LabObjects(lab)
+
+    def stamp(self, key: str, at: float) -> None:
+        versions = self.objects.versions
+        versions[key] = replace(versions[key], modified=datetime.fromtimestamp(at, timezone.utc))
+
+    def list_objects(self, prefix: str) -> list[StoredObject]:
+        if self.fail:
+            raise self.fail.pop(0)
+        if prefix + RESULT_NAME not in self.objects:
+            self._upload(prefix.rstrip("/"))
+        return [self.objects.versions[key] for key in self.objects if key.startswith(prefix)]
 
     def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
         folder = key.rsplit("/", 1)[0]
@@ -1330,7 +1356,7 @@ def test_final_intake_collects_uploads_that_arrive_during_stop(tmp_path: Path, e
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=1)
     lab.silent.add((0, 1))
-    lab.tick()
+    lab.worker.tick()
     fake = lab.fakes["claude-cloud"]
     stop = fake.stop
 
@@ -10609,7 +10635,7 @@ def test_render_comment_includes_audited_evidence_and_optional_evidence_url(tmp_
     assert f"Evidence: https://dashboard.example/qa/runs/{plan.detail.run_id}" in with_url
 
 
-def _upload_late_pass_bundle(lab: Lab, prefix: str) -> None:
+def _upload_pass_bundle(lab: Lab, prefix: str) -> None:
     lab.silent.clear()
     lab.unbundled.clear()
     late_data, late_artifacts = receipts_bundle(["s-1"])
@@ -10626,6 +10652,146 @@ def _upload_late_pass_bundle(lab: Lab, prefix: str) -> None:
     }
     lab.storage.objects[prefix + RESULT_NAME] = json.dumps(late_result).encode()
     lab.storage.objects[prefix + BUNDLE_NAME] = late_data
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_judge_arrivals_by_exact_version() -> None:
+    prefix = "qa/factory/run-1/lane-1/"
+    result = StoredObject(prefix + RESULT_NAME, datetime.fromtimestamp(1799, timezone.utc), "a")
+    bundle = StoredObject(prefix + BUNDLE_NAME, datetime.fromtimestamp(1800, timezone.utc), "b")
+    late = replace(result, modified=datetime.fromtimestamp(1801, timezone.utc))
+    other = replace(bundle, key="qa/factory/run-1/lane-2/" + BUNDLE_NAME)
+
+    assert judge_arrivals([result, bundle], prefix, 1800) == {
+        RESULT_NAME: Arrival("timely", result), BUNDLE_NAME: Arrival("timely", bundle)
+    }
+    assert judge_arrivals([late, other], prefix, 1800) == {
+        RESULT_NAME: Arrival("late", late), BUNDLE_NAME: Arrival("missing", None)
+    }
+    with pytest.raises(StorageError, match="bad response"):
+        judge_arrivals([result, late], prefix, 1800)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_s3_listing_reports_version_etag() -> None:
+    prefix = "qa/factory/run-1/lane-1/"
+
+    def listing(tag: str) -> list[StoredObject]:
+        xml = (
+            f'<ListBucketResult xmlns="urn:s3"><Contents><Key>{prefix}{RESULT_NAME}</Key>'
+            f'<LastModified>2026-10-01T12:00:00Z</LastModified>{tag}</Contents></ListBucketResult>'
+        )
+        return _s3_storage(lambda request, timeout: io.BytesIO(xml.encode())).list_objects(prefix)
+
+    assert listing('<ETag>"abc-2"</ETag>') == [
+        StoredObject(prefix + RESULT_NAME, datetime(2026, 10, 1, 12, tzinfo=timezone.utc), '"abc-2"')
+    ]
+    for missing in ("", "<ETag> </ETag>"):
+        with pytest.raises(StorageError, match="bad response"):
+            judge_arrivals(listing(missing), prefix, 1800)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("stop_error", [False, True], ids=["stopped", "unconfirmed"])
+@pytest.mark.parametrize("restart", [False, True], ids=["continuous", "reconstructed"])
+@pytest.mark.parametrize("arrival", [1799, 1801])
+def test_deadline_version_time_boundary(tmp_path: Path, arrival: int, restart: bool, stop_error: bool) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block", timeout_minutes=30)
+    lab.enqueue(ids=1, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    lab.worker.tick()
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    _poll_at(lab, started + 1790)
+    assert not lab.storage.objects and not lab.posted
+
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    lab.run.now[0] = started + arrival
+    _upload_pass_bundle(lab, prefix)
+    lab.storage.fetched.clear()
+    if stop_error:
+        lab.fakes["claude-cloud"].stop_errors.append(ConnectionError("reset"))
+    if restart:
+        lab.worker = lab.new_worker()
+    posts = _counting_posts(lab)
+    _poll_at(lab, started + 1830)
+    assert lab.run.now[0] == started + 1830
+    assert {obj.modified.timestamp() for obj in lab.storage.list_objects(prefix)} == {started + arrival}
+    assert bool(posts) == (not stop_error)
+    lab.run.now[0] += 30
+    lab.tick()
+
+    if arrival == 1799:
+        assert lab.header()["result"] == "PASS"
+        assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+        assert prefix + BUNDLE_NAME in lab.storage.fetched
+    else:
+        assert lab.header()["result"] == "BLOCKED"
+        assert lab.run.rows("SELECT state, reason, result FROM qa_lanes") == [
+            ("timed-out", "no-result-in-time", None)
+        ]
+        assert prefix + RESULT_NAME not in lab.storage.fetched
+    assert len(lab.launched()) == len(posts) == 1
+    assert lab.run.rows("SELECT timeout_seconds FROM jobs WHERE action = 'qa'") == [(1800,)]
+    assert lab.run.thread.base.factory.qa.gate == "block"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_deadline_version_time_preserves_result_with_late_bundle(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block", timeout_minutes=30)
+    lab.enqueue(ids=1, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    lab.run.now[0] = start + 1801
+    _upload_pass_bundle(lab, prefix)
+    lab.storage.stamp(prefix + RESULT_NAME, start + 1799)
+    lab.worker = lab.new_worker()
+    _poll_at(lab, start + 1830)
+
+    assert lab.header()["result"] == "BLOCKED"
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "handover-timeout")]
+    [(saved,)] = lab.run.rows("SELECT result FROM qa_lanes")
+    assert json.loads(saved) == json.loads(lab.storage.objects[prefix + RESULT_NAME])
+    assert prefix + BUNDLE_NAME not in lab.storage.fetched
+    assert len(lab.launched()) == 1
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("component", [RESULT_NAME, BUNDLE_NAME])
+@pytest.mark.parametrize("change", ["etag", "modified"])
+def test_collect_refuses_a_version_changed_after_listing(tmp_path: Path, component: str, change: str) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    lab.run.now[0] = start + 299
+    _upload_pass_bundle(lab, prefix)
+    fetch = lab.storage.fetch
+
+    def overwrite(key: str, dest: Path, max_bytes: int) -> bool:
+        if key == prefix + component:
+            if change == "etag":
+                lab.storage.objects[key] += b" " if component == RESULT_NAME else b"\0"
+                lab.storage.stamp(key, start + 299)
+            else:
+                lab.storage.stamp(key, start + 300)
+        return fetch(key, dest, max_bytes)
+
+    lab.storage.fetch = overwrite
+    _poll_at(lab, start + 330)
+
+    assert any("version changed" in line for line in lab.logs)
+    assert lab.header()["result"] == "BLOCKED"
+    assert not lane_dir(lab.root, REPO, "784", "run-784-claude-cloud", 1).exists()
+    [(saved,)] = lab.run.rows("SELECT result FROM qa_lanes")
+    if component == RESULT_NAME:
+        assert saved is None
+    else:
+        assert json.loads(saved) == json.loads(lab.storage.objects[prefix + RESULT_NAME])
+    assert len(lab.launched()) == 1
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
@@ -10663,7 +10829,7 @@ def test_ordinary_timeout_recovers_deadline_evidence(
     lab.storage.fetched.clear()
     lab.run.now[0] += 30
     if partial:
-        _upload_late_pass_bundle(lab, prefix)
+        _upload_pass_bundle(lab, prefix)
     else:
         lab.silent.add((0, 1))
     lab.worker = lab.new_worker()
@@ -10700,6 +10866,8 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
         lab.silent.clear()
         lab.unbundled.add((0, 1))
         lab.head_outcome["s-1"] = "inconclusive"
+    if fault in (RESULT_NAME, BUNDLE_NAME):
+        lab.storage.objects[prefix + fault] = b"unreadable"
 
     fetch = lab.storage.fetch
     failed = False
@@ -10711,6 +10879,7 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
             verdict_reads.append(lab.run.now[0])
         if fault and key == prefix + fault and not failed:
             failed = True
+            lab.storage.objects.pop(key, None)
             raise StorageError("HTTP 503")
         return fetch(key, dest, max_bytes)
 
@@ -10726,7 +10895,7 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
     assert prefix + BUNDLE_NAME not in lab.storage.objects
 
     lab.run.now[0] += 30
-    _upload_late_pass_bundle(lab, prefix)
+    _upload_pass_bundle(lab, prefix)
     if fault == VERDICT_NAME:
         lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
             {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
@@ -10770,7 +10939,7 @@ def test_ordinary_timeout_restarts_with_only_the_checkpoint_left_to_read(tmp_pat
     lab.run.now[0] += 30
     lab.storage.fail.clear()
     lab.storage.fetched.clear()
-    _upload_late_pass_bundle(lab, prefix)
+    _upload_pass_bundle(lab, prefix)
     lab.worker = lab.new_worker()
     lab.worker.tick()
 
@@ -10784,7 +10953,7 @@ def test_unconfirmed_timeout_stop_keeps_deadline_evidence(tmp_path: Path, case: 
     lab = Lab(tmp_path, lanes=1)
     job = lab.enqueue(ids=1)
     lab.silent.add((0, 1))
-    lab.tick()
+    lab.worker.tick()
     assert [row[3:5] for row in lab.lanes()] == [("running", None)]
 
     prefix = "qa/factory/run-784-claude-cloud/lane-1/"
@@ -10816,7 +10985,7 @@ def test_unconfirmed_timeout_stop_keeps_deadline_evidence(tmp_path: Path, case: 
         lab.storage.objects.clear()
         lab.silent.add((0, 1))
     else:
-        _upload_late_pass_bundle(lab, prefix)
+        _upload_pass_bundle(lab, prefix)
 
     lab.worker = lab.new_worker()
     lab.tick(2)
@@ -10874,7 +11043,7 @@ def test_unconfirmed_timeout_stop_defers_refused_relaunch(tmp_path: Path) -> Non
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=1)
     lab.silent.add((0, 1))
-    lab.tick()
+    lab.worker.tick()
 
     lab.silent.clear()
     lab.malformed_bundle.add((0, 1))
@@ -10922,7 +11091,7 @@ def test_unconfirmed_timeout_stop_retries_unread_storage_fault(tmp_path: Path) -
     lab.tick()
     assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-stop-unconfirmed:empty")]
 
-    _upload_late_pass_bundle(lab, "qa/factory/run-784-claude-cloud/lane-1/")
+    _upload_pass_bundle(lab, "qa/factory/run-784-claude-cloud/lane-1/")
 
     lab.worker = lab.new_worker()
     lab.tick()
@@ -10999,6 +11168,8 @@ def test_unconfirmed_timeout_stop_storage_fault_excludes_late_pass(
     orig_fetch = lab.storage.fetch
     verdict_failures = 2 if verdict_fail_on_confirm else 1
     result_failures = 1 if fault == "result" else 0
+    if fault == "result":
+        lab.storage.objects[prefix + RESULT_NAME] = b"unreadable"
 
     def flaky_fetch(key: str, dest: Path, max_bytes: int) -> bool:
         nonlocal verdict_failures, result_failures
@@ -11022,7 +11193,7 @@ def test_unconfirmed_timeout_stop_storage_fault_excludes_late_pass(
         lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
             {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
         ).encode()
-    _upload_late_pass_bundle(lab, prefix)
+    _upload_pass_bundle(lab, prefix)
 
     lab.worker = lab.new_worker()
     lab.tick()
@@ -11090,11 +11261,12 @@ def test_unconfirmed_timeout_stop_bundle_storage_fault_preserves_result(
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=1)
     lab.silent.add((0, 1))
-    lab.tick()
+    lab.worker.tick()
 
     prefix = "qa/factory/run-784-claude-cloud/lane-1/"
     lab.silent.clear()
     lab.unbundled.add((0, 1))
+    lab.storage.objects[prefix + BUNDLE_NAME] = b"unreadable"
     if variant == "partial-verdict":
         lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
             {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
@@ -11122,9 +11294,10 @@ def test_unconfirmed_timeout_stop_bundle_storage_fault_preserves_result(
     lab.tick()
 
     deadline_result = json.loads(lab.storage.objects[prefix + RESULT_NAME])
+    assert bundle_failures == 0
     lab.storage.fetch = orig_fetch  # type: ignore[method-assign]
     if variant == "partial-late-bundle":
-        _upload_late_pass_bundle(lab, prefix)
+        _upload_pass_bundle(lab, prefix)
 
     if variant == "rejected-result":
         assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-stop-unconfirmed:refused:wrong-commit")]
