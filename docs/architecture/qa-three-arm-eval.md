@@ -95,8 +95,29 @@ the criteria.
 Read `live.arms.<arm>.score` and `control.arms.<arm>.score` separately.
 Order attempts from first to last. The optional ticket grade judges the first
 attempt only. It counts when the grader was blinded and `graded_by` differs
-from **every** serving profile, including fallbacks and retries. Use the same
-profile labels throughout. The exporter must establish blinding and identities.
+from **every** serving profile, including fallbacks and retries.
+
+For self-grade checks, `Ticket.independent_grade` recognizes exact,
+case-insensitive, trimmed matches between each arm's short name and its
+canonical cloud runner alias from [`canonical_provider`](../../lib/qa_mixed_policy.py):
+
+- `claude` ↔ `claude-cloud`
+- `cursor` ↔ `cursor-cloud`
+- `gemini` ↔ `gemini-cloud`
+
+Arms represent runner platforms, so `cursor` (`cursor-cloud`) and `gemini`
+(`gemini-cloud`) stay distinct: a Gemini model served inside Cursor belongs to
+`cursor`, separate from the independent `gemini` runner. Rejecting an unblinded
+or self-graded entry treats the ticket as ungraded without changing traffic
+assignment, first return, raw verdict, exposure counts or metered attempt costs,
+so missing-grade `confirmed`/`possible` bounds remain honest.
+
+The exporter remains responsible for establishing blinding (`blinded: true`),
+mapping any other grader spellings (such as bot or account handles, human
+reviewer IDs, raw model IDs, or composite platform/model strings like
+`cursor/gemini-4-neon`) to the canonical provider label when the grader belongs
+to a serving provider, and enforcing any model-family separation policy beyond
+runner-platform identity.
 
 Only a returned `PASS` or `FAIL` served by the ticket's assigned arm can earn
 verified credit for that arm. Fallbacks stay in the assigned arm's `first_return`

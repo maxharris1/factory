@@ -87,6 +87,13 @@ def _record_primary_evidence(run: Harness, head: str, folder: Path) -> str:
     return run_id
 
 
+def _bound(run: Harness, report: str) -> str:
+    [(run_id,)] = run.rows(
+        "SELECT run_id FROM qa_runs WHERE state IN ('queued', 'running') ORDER BY rowid DESC LIMIT 1"
+    )
+    return f"{report}\n<!-- qa-run {run_id} -->"
+
+
 def _make_evidence(base: Path, *rel_paths: str) -> Path:
     base.mkdir(parents=True, exist_ok=True)
     for rel in rel_paths:
@@ -732,7 +739,7 @@ def test_an_evidence_approve_of_one_report_does_not_release_a_rerun_report(tmp_p
     ]
     run.finish("qa", None)
     _record_primary_evidence(run, HEAD_A, _make_evidence(tmp_path / "ev_b", "lane-1/qa-1/home.png"))
-    run.post("q2", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+    run.post("q2", _bound(run, qa_report(HEAD_A, "PASS", body=EVIDENCED)))
     run.poll(4)
     second = run.queue.claim("codex")
     assert second is not None
@@ -753,14 +760,14 @@ def test_a_newer_pass_keeps_a_runnable_check_when_an_older_check_pauses_for_ques
     run, _screen = _same_patch_rebase_held(tmp_path, "block")
     run.post("rr-1", _rerun_qa())
     run.poll()
-    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q2", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     asking = run.queue.claim("codex")
     assert asking is not None
     run.post("rr-2", _rerun_qa())
     run.poll()
-    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q3", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     assert run.rows(
@@ -796,14 +803,14 @@ def test_a_newer_pass_keeps_a_runnable_check_when_its_failed_check_retry_pauses_
     run, _screen = _same_patch_rebase_held(tmp_path, "block")
     run.post("rr-1", _rerun_qa())
     run.poll()
-    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q2", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     asking = run.queue.claim("codex")
     assert asking is not None
     run.post("rr-2", _rerun_qa())
     run.poll()
-    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q3", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     dropped = run.queue.claim("codex")
@@ -847,14 +854,14 @@ def test_a_failed_check_never_takes_an_unregistered_verdict_a_running_check_coul
     run, _screen = _same_patch_rebase_held(tmp_path, "block")
     run.post("rr-1", _rerun_qa())
     run.poll()
-    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q2", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     older = run.queue.claim("codex")
     assert older is not None
     run.post("rr-2", _rerun_qa())
     run.poll()
-    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q3", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     dropped = run.queue.claim("codex")
@@ -899,7 +906,7 @@ def test_a_failed_check_never_takes_an_unregistered_verdict_a_handled_failed_che
     for rerun, report in (("rr-1", "q2"), ("rr-2", "q3")):
         run.post(rerun, _rerun_qa())
         run.poll()
-        run.post(report, qa_report(HEAD_B, "PASS", body=EVIDENCED))
+        run.post(report, _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
         run.finish("qa", None)
         run.poll(3)
         check = run.queue.claim("codex")
@@ -936,7 +943,7 @@ def test_a_failed_check_settles_its_own_verdict_past_an_older_check_its_retry_su
     run, _screen = _same_patch_rebase_held(tmp_path, "block")
     run.post("rr-1", _rerun_qa())
     run.poll()
-    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q2", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     superseded = run.queue.claim("codex")
@@ -955,7 +962,7 @@ def test_a_failed_check_settles_its_own_verdict_past_an_older_check_its_retry_su
 
     run.post("rr-2", _rerun_qa())
     run.poll()
-    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q3", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     check = run.queue.claim("codex")
@@ -983,7 +990,7 @@ def test_a_failed_check_settles_its_own_verdict_past_a_released_check_a_question
     run, _screen = _same_patch_rebase_held(tmp_path, "block")
     run.post("rr-1", _rerun_qa())
     run.poll()
-    run.post("q2", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q2", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     released = run.queue.claim("codex")
@@ -991,7 +998,7 @@ def test_a_failed_check_settles_its_own_verdict_past_a_released_check_a_question
     assert json.loads(released.request.detail)["evidence"]["qa"]["report_id"] == "q2"
     run.post("rr-2", _rerun_qa())
     run.poll()
-    run.post("q3", qa_report(HEAD_B, "PASS", body=EVIDENCED))
+    run.post("q3", _bound(run, qa_report(HEAD_B, "PASS", body=EVIDENCED)))
     run.finish("qa", None)
     run.poll(3)
     asking = run.queue.claim("codex")

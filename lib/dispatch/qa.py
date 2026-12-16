@@ -1599,15 +1599,25 @@ class QaCoordinator:
             f"waiting-max-qa: QA at {head} failed on its environment {ENV_RETRIES + 1} times; "
             f"the APPROVE {_comment_link(comment)} waits for Max"
         )
+        with self.connect() as connection:
+            resumed_by = _resumed_by(connection, ticket.repo, ticket.ticket_id, head)
+        source_comment_id, once_key = comment.id, head
+        if resumed_by is not None:
+            source_comment_id, once_key = resumed_by, f"{head}:{resumed_by}"
+            link = next(
+                (_comment_link(item) for item in ticket.comments if item.id == resumed_by),
+                f"comment:{resumed_by}",
+            )
+            message += f" after the resume {link}"
         detail = json.loads(self.port._project_wake_detail(ticket, message))
         detail["diagnosis"] = asdict(self.diagnose(ticket, head=head))
         self.port.wake_grok_once(
             ticket,
             reason="qa-env-failed",
-            source_comment_id=comment.id,
+            source_comment_id=source_comment_id,
             detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
             head=head,
-            once_key=head,
+            once_key=once_key,
         )
 
     def pause(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
@@ -2515,6 +2525,8 @@ def _reported_run(
     ).fetchall()
     if run_id is None and "attempt" in fields and len(rows) > 1:
         return next((row for row in rows if row["handoff"] == comment_id), None)
+    if run_id is None and any(row["comment_id"] is not None for row in rows):
+        rows = [row for row in rows if row["handoff"] == comment_id or row["comment_id"] is not None]
     return rows[0] if rows else None
 
 
@@ -2548,6 +2560,24 @@ def _superseded(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def _resumed_by(connection: sqlite3.Connection, repo: str, ticket_id: str, head: str) -> str | None:
+    found = connection.execute(
+        """
+        SELECT jobs.source_comment_id FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
+        WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.head = ?
+          AND qa_runs.arm = 'primary'
+          AND qa_runs.rowid > (
+              SELECT MAX(rowid) FROM qa_runs
+              WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary'
+                AND reason = 'resumed-qa'
+          )
+        ORDER BY qa_runs.rowid LIMIT 1
+        """,
+        (repo.lower(), ticket_id, head) * 2,
+    ).fetchone()
+    return None if found is None else found["source_comment_id"]
 
 
 def _env_failure(row: sqlite3.Row) -> bool:

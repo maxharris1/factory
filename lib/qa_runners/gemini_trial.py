@@ -5,20 +5,29 @@ Not registered in lib/qa_runners/__init__.py; production registration is out of 
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal, Protocol, get_args
 
 from lib import exposure
 from lib.qa_env_manifest import overlaps_production_state, production_state_dirs
-from lib.qa_runners import Lane
+from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage
 
+PROVIDER = "gemini-trial"
+MAX_TIMEOUT_SECONDS = 1800
+_AGENT_ID_RE = re.compile(r"^gemini-trial-([0-9a-f]{24})$")
 NEON_LOW = "gemini-4-neon-low"
 ENV_ALLOWLIST = frozenset({
     "PATH",
@@ -343,7 +352,8 @@ def preflight(ws: TrialWorkspace, lane: Lane, environ: Mapping[str, str] | None 
 def _reported_model(stream_path: Path) -> str | None:
     seen: list[str | None] = []
     try:
-        lines = stream_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with _open_isolated_file(stream_path, stream_path.parent.resolve() / stream_path.name, write=False) as stream:
+            lines = stream.read().decode("utf-8", errors="replace").splitlines()
     except OSError:
         return None
     for line in lines:
@@ -381,35 +391,40 @@ def _open_isolated_file(path: Path, expected_resolved: Path, *, write: bool):
         raise
 
 
+def _prepare_worker_files(ws: TrialWorkspace, lane: Lane, env: Mapping[str, str]) -> Invocation:
+    if not _worker_isolated(ws, env):
+        raise OSError("isolation-missing")
+    inv = build_invocation(ws, lane)
+    ws.worker_root.mkdir(parents=True, exist_ok=True)
+    ws.home.mkdir(parents=True, exist_ok=True)
+    ws.evidence.mkdir(parents=True, exist_ok=True)
+    resolved_root = ws.worker_root.resolve(strict=True)
+    if not (
+        _safe_isolated_dir(ws.home, resolved_root / "home", require_empty=True)
+        and _safe_isolated_dir(ws.evidence, resolved_root / "evidence")
+    ):
+        raise OSError("isolation-missing")
+    with _open_isolated_file(inv.stdin_path, resolved_root / "brief.md", write=True) as brief_file:
+        brief_file.write(lane.brief.encode("utf-8"))
+    return inv
+
+
 def run_arm(
     ws: TrialWorkspace,
     lane: Lane,
     *,
     environ: Mapping[str, str] | None = None,
-    timeout: float = 1800,
+    timeout: float = MAX_TIMEOUT_SECONDS,
 ) -> ArmRun:
     env = os.environ if environ is None else environ
     refusals = preflight(ws, lane, env)
     if refusals:
         return ArmRun(refusals=refusals, returncode=None, reported_model=None, stream_path=None)
 
-    inv = build_invocation(ws, lane)
     stream_path = ws.evidence / "stream.jsonl"
-    if not _worker_isolated(ws, env):
-        return ArmRun(refusals=("isolation-missing",), returncode=None, reported_model=None, stream_path=None)
-
     try:
-        ws.worker_root.mkdir(parents=True, exist_ok=True)
-        ws.home.mkdir(parents=True, exist_ok=True)
-        ws.evidence.mkdir(parents=True, exist_ok=True)
+        inv = _prepare_worker_files(ws, lane, env)
         resolved_root = ws.worker_root.resolve(strict=True)
-        if not (
-            _safe_isolated_dir(ws.home, resolved_root / "home", require_empty=True)
-            and _safe_isolated_dir(ws.evidence, resolved_root / "evidence")
-        ):
-            return ArmRun(refusals=("isolation-missing",), returncode=None, reported_model=None, stream_path=None)
-        with _open_isolated_file(inv.stdin_path, resolved_root / "brief.md", write=True) as brief_file:
-            brief_file.write(lane.brief.encode("utf-8"))
         stdin_file = _open_isolated_file(inv.stdin_path, resolved_root / "brief.md", write=False)
         try:
             stdout_file = _open_isolated_file(stream_path, resolved_root / "evidence" / "stream.jsonl", write=True)
@@ -440,3 +455,358 @@ def run_arm(
         reported_model=reported,
         stream_path=stream_path,
     )
+
+
+AttemptState = Literal["reserved", "started", "ambiguous", "torn-down", "shutdown-unknown"]
+Outcome = Literal["completed", "ambiguous", "cancelled", "timeout"]
+PollState = Literal["running", "exited", "unknown"]
+
+
+@dataclass(frozen=True)
+class WorkerHandle:
+    nonce: str
+    handle_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PollResult:
+    state: PollState
+    nonce: str
+    returncode: int | None = None
+
+
+class WorkerTransport(Protocol):
+    def start(self, invocation: Invocation, nonce: str, stream_path: Path) -> WorkerHandle: ...
+    def poll(self, handle: WorkerHandle) -> PollResult: ...
+    def terminate(self, handle: WorkerHandle) -> None: ...
+    def confirm_gone(self, handle: WorkerHandle) -> bool | None: ...
+
+
+@dataclass(frozen=True)
+class AttemptResult:
+    agent_id: str
+    lane_id: str
+    nonce: str
+    state: AttemptState
+    outcome: Outcome
+    returncode: int | None
+    reported_model: str | None
+    refusals: tuple[str, ...]
+    stream_path: Path
+    torn_down: bool
+
+
+@dataclass
+class _Attempt:
+    lane_id: str
+    agent_id: str
+    nonce: str
+    worker_root: str
+    device: int
+    inode: int
+    started_at: float
+    deadline_at: float
+    state: AttemptState
+    handle_id: str | None = None
+    outcome: Outcome | None = None
+    returncode: int | None = None
+    reported_model: str | None = None
+
+    @property
+    def filename(self) -> str:
+        return hashlib.sha256(self.lane_id.encode()).hexdigest()[:32] + ".json"
+
+    @property
+    def handle(self) -> WorkerHandle:
+        return WorkerHandle(self.nonce, self.handle_id)
+
+    @property
+    def stream(self) -> Path:
+        return Path(self.worker_root) / "evidence" / "stream.jsonl"
+
+    def launched(self, adopted: bool) -> Launched:
+        return Launched(self.agent_id, f"local-trial://{self.agent_id}", adopted=adopted)
+
+    def save(self, directory: int) -> None:
+        name = self.filename if self.state == "reserved" else f".{secrets.token_hex(12)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with os.fdopen(os.open(name, flags, 0o600, dir_fd=directory), "w") as file:
+            json.dump(asdict(self), file)
+            file.flush()
+            os.fsync(file.fileno())
+        if name != self.filename:
+            os.replace(name, self.filename, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+
+    def valid(self, name: str) -> bool:
+        match = _AGENT_ID_RE.fullmatch(self.agent_id)
+        if not match or match[1] != self.nonce or not self.lane_id.strip() or self.filename != name:
+            return False
+        if self.handle_id is not None and not self.handle_id.strip():
+            return False
+        if self.state in ("reserved", "ambiguous"):
+            valid_state = self.handle_id is None and self.outcome is None
+        elif self.state == "started":
+            valid_state = self.handle_id is not None and self.outcome in (None, "completed")
+        else:
+            valid_state = self.state in ("shutdown-unknown", "torn-down") and self.outcome in get_args(Outcome)
+        return (
+            valid_state and _is_clean_absolute(Path(self.worker_root))
+            and type(self.device) is int and type(self.inode) is int
+            and self.started_at < self.deadline_at <= self.started_at + MAX_TIMEOUT_SECONDS
+            and (self.returncode is None or self.outcome == "completed" and type(self.returncode) is int)
+            and (self.reported_model is None or exposure.reported_model(self.reported_model) is not None)
+        )
+
+
+def _overlap(a: Path, b: Path) -> bool:
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _remove_worker_tree(root: str) -> None:
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        mode = os.lstat(directory).st_mode
+        if not stat.S_ISDIR(mode):
+            continue
+        if mode & 0o700 != 0o700:
+            os.chmod(directory, stat.S_IMODE(mode) | 0o700, follow_symlinks=False)
+        with os.scandir(directory) as entries:
+            pending.extend(entry.path for entry in entries if entry.is_dir(follow_symlinks=False))
+    shutil.rmtree(root)
+
+
+class GeminiTrialRunner:
+    def __init__(
+        self,
+        workspace_for_lane: TrialWorkspace | Callable[[Lane], TrialWorkspace],
+        transport: WorkerTransport,
+        attempts_dir: Path,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        timeout_seconds: float = MAX_TIMEOUT_SECONDS,
+        environ: Mapping[str, str] | None = None,
+        live: bool = False,
+    ) -> None:
+        if not 0 < timeout_seconds <= MAX_TIMEOUT_SECONDS:
+            raise ValueError("invalid timeout")
+        self.workspace = workspace_for_lane
+        self.transport = transport
+        self.clock = clock
+        self.timeout = timeout_seconds
+        self.env = os.environ if environ is None else environ
+        self.live = live
+        self.directory = attempts_dir
+        if not self._safe_root(attempts_dir):
+            raise ValueError("unsafe attempts directory")
+        attempts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def _safe_root(self, path: Path) -> bool:
+        return (
+            _is_clean_absolute(path) and path.resolve() == path
+            and not _overlaps_forbidden(path, _forbidden_profile_dirs(self.env), production_state_dirs(self.env, None))
+        )
+
+    def _read_records(self, directory: int) -> dict[str, _Attempt]:
+        records = {}
+        for name in os.listdir(directory):
+            if re.fullmatch(r"\.[0-9a-f]{24}\.tmp", name):
+                continue
+            path = self.directory / name
+            try:
+                with _open_isolated_file(path, path, write=False) as file:
+                    rec = _Attempt(**json.load(file))
+                if not rec.valid(name) or rec.agent_id in records:
+                    raise RunnerOutage("attempt-record-corrupt")
+            except (OSError, TypeError, ValueError, AttributeError) as exc:
+                raise RunnerOutage("attempt-record-corrupt") from exc
+            records[rec.agent_id] = rec
+        return records
+
+    @contextmanager
+    def _records(self) -> Iterator[tuple[int, dict[str, _Attempt]]]:
+        try:
+            if not self._safe_root(self.directory):
+                raise RunnerOutage("attempt-record-corrupt")
+            directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield directory, self._read_records(directory)
+            finally:
+                os.close(directory)
+        except BlockingIOError as exc:
+            raise RunnerOutage("attempt-busy") from exc
+        except OSError as exc:
+            raise RunnerOutage("attempt-storage-unavailable") from exc
+
+    @contextmanager
+    def _resolve_record(self, agent_id: str) -> Iterator[tuple[int, _Attempt]]:
+        with self._records() as (directory, records):
+            if not isinstance(agent_id, str) or agent_id not in records:
+                raise LaunchFailed("identity-mismatch")
+            yield directory, records[agent_id]
+
+    def attempt_id_for_lane(self, lane_id: str) -> str | None:
+        with self._records() as (_, records):
+            return next((r.agent_id for r in records.values() if r.lane_id == lane_id), None)
+
+    def describe(self, agent_id: str) -> AgentInfo:
+        with self._resolve_record(agent_id):
+            return AgentInfo("local-gemini-trial", NEON_LOW)
+
+    def _check_available(self, records: dict[str, _Attempt]) -> None:
+        if self.live:
+            raise LaunchFailed("live-not-authorized")
+        if any(r.state == "shutdown-unknown" for r in records.values()):
+            raise RunnerOutage("shutdown-unknown-blocks-start")
+
+    def ping(self) -> str:
+        with self._records() as (_, records):
+            self._check_available(records)
+            return f"{PROVIDER}:{NEON_LOW}"
+
+    def launch(self, lane: Lane) -> Launched:
+        with self._records() as (directory, records):
+            self._check_available(records)
+            if not lane.lane_id.strip():
+                raise LaunchFailed("invalid-lane-id")
+            for rec in records.values():
+                if rec.lane_id == lane.lane_id:
+                    if rec.state in ("reserved", "ambiguous"):
+                        raise RunnerOutage(f"attempt-uncertain: {rec.agent_id}")
+                    return rec.launched(adopted=True)
+
+            ws = self.workspace(lane) if callable(self.workspace) else self.workspace
+            root = ws.worker_root
+            if not self._safe_root(root) or _overlap(root, self.directory) or any(
+                r.state != "torn-down" and _overlap(root, Path(r.worker_root)) for r in records.values()
+            ):
+                raise LaunchFailed("isolation-missing")
+            if refusals := preflight(ws, lane, self.env):
+                raise LaunchFailed(",".join(refusals))
+            try:
+                if root.exists() and any(p not in (ws.home, ws.evidence) or any(p.iterdir()) for p in root.iterdir()):
+                    raise LaunchFailed("isolation-missing")
+                inv = _prepare_worker_files(ws, lane, self.env)
+                st = root.lstat()
+            except OSError as exc:
+                raise LaunchFailed("isolation-missing") from exc
+            nonce = secrets.token_hex(12)
+            now = self.clock()
+            rec = _Attempt(
+                lane.lane_id, f"{PROVIDER}-{nonce}", nonce, str(root), st.st_dev, st.st_ino,
+                now, now + self.timeout, "reserved",
+            )
+            rec.save(directory)
+            try:
+                handle = self.transport.start(inv, nonce, rec.stream)
+            except Exception as exc:
+                rec.state = "ambiguous"
+                rec.save(directory)
+                raise RunnerOutage(f"attempt-uncertain: {rec.agent_id}") from exc
+            if not (
+                isinstance(handle, WorkerHandle) and handle.nonce == nonce
+                and isinstance(handle.handle_id, str) and handle.handle_id.strip()
+            ):
+                rec.state = "ambiguous"
+                rec.save(directory)
+                raise RunnerOutage(f"identity-mismatch: {rec.agent_id}")
+            rec.handle_id = handle.handle_id
+            rec.state = "started"
+            rec.save(directory)
+            return rec.launched(adopted=False)
+
+    def _status(self, directory: int, rec: _Attempt) -> AgentStatus:
+        if rec.state == "shutdown-unknown":
+            raise RunnerOutage(f"shutdown-unknown: {rec.agent_id}")
+        if rec.state in ("reserved", "ambiguous"):
+            raise RunnerOutage(f"attempt-uncertain: {rec.agent_id}")
+        if rec.state == "torn-down" or rec.outcome == "completed":
+            return "ended"
+        if not rec.started_at <= self.clock() < rec.deadline_at:
+            self._stop_record(directory, rec, "timeout")
+            return "ended"
+        try:
+            poll = self.transport.poll(rec.handle)
+        except Exception as exc:
+            raise RunnerOutage("status-unknown") from exc
+        if not isinstance(poll, PollResult) or poll.nonce != rec.nonce:
+            raise LaunchFailed("identity-mismatch")
+        if poll.state == "running":
+            return "running"
+        if poll.state != "exited" or (poll.returncode is not None and type(poll.returncode) is not int):
+            raise RunnerOutage("status-unknown")
+        rec.outcome = "completed"
+        rec.returncode = poll.returncode
+        rec.save(directory)
+        return "ended"
+
+    def status(self, agent_id: str) -> AgentStatus:
+        with self._resolve_record(agent_id) as (directory, rec):
+            return self._status(directory, rec)
+
+    def stop(self, agent_id: str) -> None:
+        with self._resolve_record(agent_id) as (directory, rec):
+            outcome: Outcome = "ambiguous" if rec.state in ("reserved", "ambiguous") else "cancelled"
+            self._stop_record(directory, rec, outcome)
+
+    def _worker_present(self, rec: _Attempt) -> bool:
+        root = Path(rec.worker_root)
+        if not self._safe_root(root) or _overlap(root, self.directory):
+            raise RunnerOutage("isolation-missing")
+        try:
+            st = root.lstat()
+        except FileNotFoundError:
+            return False
+        if (st.st_dev, st.st_ino) != (rec.device, rec.inode):
+            raise RunnerOutage("isolation-missing")
+        return True
+
+    def _snapshot(self, rec: _Attempt) -> None:
+        if self._worker_present(rec) and rec.reported_model in (None, NEON_LOW):
+            if os.path.islink(rec.stream.parent) or not _safe_isolated_file(rec.stream, rec.stream):
+                rec.reported_model = None
+            else:
+                rec.reported_model = _reported_model(rec.stream) or rec.reported_model
+
+    def _stop_record(self, directory: int, rec: _Attempt, outcome: Outcome) -> None:
+        if rec.state == "torn-down":
+            return
+        rec.outcome = rec.outcome or outcome
+        rec.state = "shutdown-unknown"
+        rec.save(directory)
+        with suppress(Exception):
+            self.transport.terminate(rec.handle)
+        try:
+            gone = self.transport.confirm_gone(rec.handle)
+        except Exception:
+            gone = None
+        if gone is not True:
+            raise RunnerOutage(f"shutdown-unknown: {rec.agent_id}")
+        self._snapshot(rec)
+        rec.save(directory)
+        if self._worker_present(rec):
+            _remove_worker_tree(rec.worker_root)
+        rec.state = "torn-down"
+        rec.save(directory)
+
+    def collect_result(self, agent_id: str) -> AttemptResult:
+        with self._resolve_record(agent_id) as (directory, rec):
+            status = self._status(directory, rec)
+            if rec.state != "torn-down":
+                self._snapshot(rec)
+                if status == "running":
+                    if rec.reported_model in (None, NEON_LOW):
+                        raise RunnerOutage("attempt-running")
+                    self._stop_record(directory, rec, "cancelled")
+                else:
+                    rec.save(directory)
+            assert rec.outcome is not None
+            substituted = rec.reported_model != NEON_LOW and (
+                rec.outcome == "completed" or rec.reported_model is not None
+            )
+            return AttemptResult(
+                agent_id, rec.lane_id, rec.nonce, rec.state, rec.outcome, rec.returncode, rec.reported_model,
+                ("model-substituted",) if substituted else (), rec.stream, rec.state == "torn-down",
+            )

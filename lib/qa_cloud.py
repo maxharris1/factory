@@ -4010,23 +4010,23 @@ def _stream_error(row: LaneRow, exc: Exception) -> str:
     return _safe_log_detail(exc)
 
 
-_STARTUP_RECEIPT_PHASES = {
-    "checkout-start": ("checkout-start", "ok", Milestone.CHECKOUT_STARTED),
-    "checkout": ("checkout", "ok", Milestone.CHECKOUT_DONE),
-    "boot": ("boot", "ok", Milestone.BOOT_STARTED),
-    "ready": ("ready", "ok", Milestone.APP_READY),
-    "doctor-failed": ("doctor", "failed", Milestone.DOCTOR_FAILED),
-    "doctor-passed": ("doctor", "passed", Milestone.DOCTOR_PASSED),
+_STARTUP_RECEIPT_PHASES: Mapping[str, tuple[str, Mapping[str, Milestone]]] = {
+    "checkout-start": ("checkout-start", {"ok": Milestone.CHECKOUT_STARTED}),
+    "checkout": ("checkout", {"ok": Milestone.CHECKOUT_DONE}),
+    "boot": ("boot", {"ok": Milestone.BOOT_STARTED, "refused": Milestone.BOOT_REFUSED}),
+    "ready": ("ready", {"ok": Milestone.APP_READY}),
+    "doctor-failed": ("doctor", {"failed": Milestone.DOCTOR_FAILED}),
+    "doctor-passed": ("doctor", {"passed": Milestone.DOCTOR_PASSED}),
 }
 
 
 def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone | None:
     if not data or len(data) > STARTUP_RECEIPT_CAP or phase not in _STARTUP_RECEIPT_PHASES:
         return None
-    step, outcome, milestone = _STARTUP_RECEIPT_PHASES[phase]
+    step, outcomes = _STARTUP_RECEIPT_PHASES[phase]
     expected = {
         "schema": 1, "run_id": row.run_id, "lane": row.lane_no, "attempt": row.attempt,
-        "commit": row.commit, "phase": step, "outcome": outcome,
+        "commit": row.commit, "phase": step, "outcome": None,
     }
     try:
         payload = json.loads(
@@ -4034,9 +4034,12 @@ def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone 
         )
     except (ValueError, RecursionError):
         return None
-    if payload != expected or any(type(payload[k]) is not int for k in ("schema", "lane", "attempt")):
+    outcome = payload.get("outcome") if isinstance(payload, dict) else None
+    if type(outcome) is not str or outcome not in outcomes or payload != expected | {"outcome": outcome}:
         return None
-    return milestone
+    if any(type(payload[k]) is not int for k in ("schema", "lane", "attempt")):
+        return None
+    return outcomes[outcome]
 
 
 def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:
@@ -4054,10 +4057,11 @@ def _startup_milestones(
     failed = False
     for phase in STARTUP_PHASES:
         key = keys.get(phase)
+        final = max(_STARTUP_RECEIPT_PHASES[phase][1].values())
         if (
             key is None
             or (settled is not None and key in settled)
-            or (reached is not None and _STARTUP_RECEIPT_PHASES[phase][2] <= reached)
+            or (reached is not None and final <= reached)
         ):
             continue
         try:
@@ -4071,9 +4075,11 @@ def _startup_milestones(
         if data is None:
             failed = True
             continue
-        if settled is not None:
+        milestone = _startup_receipt(data, row, phase)
+        awaiting_boot = milestone == Milestone.BOOT_REFUSED or (milestone is None and reached == Milestone.BOOT_REFUSED)
+        if settled is not None and not awaiting_boot:
             settled.add(key)
-        if milestone := _startup_receipt(data, row, phase):
+        if milestone:
             highest = milestone
             failed = False
             if seen is not None:
