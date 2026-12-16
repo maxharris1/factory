@@ -34,6 +34,12 @@ with the project gate and predicted primary for a new ticket. Without
 [another harness has a larger saved share](../tests/test_qa_routing_explain.py).
 A prediction cannot establish which runner or model actually served a lane.
 
+For a queued retry, [pass the snapshot's UTC cutoff](../docs/architecture/qa-routing-explain.md#check-a-queued-retry)
+with `--as-of`. The [claim tests](../tests/test_qa_routing_explain.py) show why
+project order waits for the saved runner's pause to expire while a persisted
+assignment can allow a fallback at claim. Recheck at expiry. A runner-wide
+pause alone cannot identify which project caused it.
+
 ## Triage a slow QA lane
 
 | Observed fact | Check next |
