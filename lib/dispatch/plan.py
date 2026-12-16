@@ -7,7 +7,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from lib.dispatch.helpers import (
@@ -208,6 +208,17 @@ def _parent_body(ticket: TrackedTicket) -> str | None:
     if ticket.issue_body is None and ticket.brief_comment is not None:
         return _ticket_block(ticket.brief_comment.body)
     return ticket.issue_body
+
+
+def _refresh_split_ticket(ticket: TrackedTicket) -> TrackedTicket:
+    if ticket.read_issue_body is None:
+        return ticket
+    body = ticket.read_issue_body()
+    if body is None:
+        raise RetryableStateError(
+            f"could not read source issue body for {ticket.repo}#{ticket.ticket_id}"
+        )
+    return replace(ticket, issue_body=body, read_issue_body=None)
 
 
 def _parent_contract(ticket: TrackedTicket) -> _ParentContract:
@@ -966,6 +977,7 @@ def _intake_split(
     *,
     comment_id: str = "",
     plan_url: str = "",
+    parent_labels: Collection[str] = (),
 ) -> _SplitCheck:
     from lib.feeder import parse_intake
     from lib.feeder.template import BODY_LIMIT
@@ -1000,6 +1012,7 @@ def _intake_split(
             depends_on=(SPLIT_DEPENDS_WORST,) * len(depends[number - 1]),
             journeys=journeys[number - 1],
             design_refs=design_refs,
+            parent_labels=parent_labels,
         )
         child = parse_intake(body, (ticket.intake_label,))
         if len(body) >= BODY_LIMIT:
@@ -1466,10 +1479,17 @@ class PlanCoordinator:
         *,
         comment_id: str = "",
         plan_url: str = "",
+        parent_labels: Collection[str] = (),
     ) -> _SplitCheck:
         if ticket.factory.tickets != "github" or not ticket.intake_label:
             return _SplitCheck()
-        return _intake_split(ticket, plan_text, comment_id=comment_id, plan_url=plan_url)
+        return _intake_split(
+            ticket,
+            plan_text,
+            comment_id=comment_id,
+            plan_url=plan_url,
+            parent_labels=parent_labels,
+        )
 
     def _pending_split(self, ticket: TrackedTicket) -> _PendingSplit | None:
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -1626,16 +1646,21 @@ class PlanCoordinator:
                 ),
                 f"comment:{comment_id}",
             )
+            if ticket.factory.tickets != "github" or not ticket.intake_label:
+                self._park_rejected_split(ticket, pending, plan_url)
+                return
+            ticket = _refresh_split_ticket(ticket)
+            parent_labels = self._parent_issue_labels(ticket, actions)
             parts = self._auto_split_parts(
                 ticket,
                 pending.plan_text,
                 comment_id=comment_id,
                 plan_url=plan_url,
+                parent_labels=parent_labels,
             ).parts
             if not parts:
                 self._park_rejected_split(ticket, pending, plan_url)
                 return
-            parent_labels = self._parent_issue_labels(ticket, actions)
             labels = self._split_labels(ticket, parent_labels)
             numbers: list[int] = []
             journeys = split_journeys(parts, _parent_journeys(ticket))

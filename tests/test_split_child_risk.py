@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -9,11 +10,12 @@ from lib.dispatch.plan import _child_risk, _parent_contract, _render_split_child
 from lib.dispatch.types import TrackedTicket
 from lib.factory_md import HoldConfig
 from lib.feeder import parse_intake
-from lib.followups import SplitPart
+from lib.feeder.template import BODY_LIMIT
+from lib.followups import SLICE_SECTIONS, SplitPart
 from lib.intake_risk import INTAKE_RISK_TABLE, stored_risk
 from tests.test_dispatch_split import LabeledSplitFlow
 from tests.test_dispatcher import factory, ticket
-from tests.test_plan_size import estimated
+from tests.test_plan_size import estimated, size_wakes
 
 PLAN_URL = "https://github.com/owner/repo/pull/42#issuecomment-500"
 
@@ -65,13 +67,21 @@ class RiskSplitFlow(LabeledSplitFlow):
         risk: str = "low",
         issue_body: str | None = None,
         parent_labels: tuple[str, ...] = ("factory:ready",),
+        read_issue_body: Callable[[], str | None] | None = None,
+        fail_at: int = 0,
     ) -> None:
         self.risk = risk
         self.issue_body = issue_body
-        super().__init__(tmp_path, parent_labels=parent_labels)
+        self.read_issue_body = read_issue_body
+        super().__init__(tmp_path, parent_labels=parent_labels, fail_at=fail_at)
 
     def snapshot(self) -> TrackedTicket:
-        return replace(super().snapshot(), risk=self.risk, issue_body=self.issue_body)
+        return replace(
+            super().snapshot(),
+            risk=self.risk,
+            issue_body=self.issue_body,
+            read_issue_body=self.read_issue_body,
+        )
 
 
 def _render(
@@ -222,3 +232,132 @@ def test_split_leaves_stored_intake_risk_row_unchanged(tmp_path: Path) -> None:
     with flow.queue.connect() as connection:
         assert stored_risk(connection, "owner/repo", "42") == "low"
     assert flow.snapshot().risk == "low"
+
+
+@pytest.mark.parametrize(
+    ("cached_body", "refreshed_body", "expected_risk"),
+    [
+        (HIGH_BODY, LOW_BODY, "low"),
+        (LOW_BODY, HIGH_BODY, "high"),
+    ],
+    ids=["high-to-low", "low-to-high"],
+)
+def test_split_retry_refreshes_stale_source_body_once_for_validation_and_filing(
+    tmp_path: Path,
+    cached_body: str,
+    refreshed_body: str,
+    expected_risk: str,
+) -> None:
+    current = [cached_body]
+    reads = [0]
+
+    def read_body() -> str:
+        reads[0] += 1
+        return current[0]
+
+    flow = RiskSplitFlow(tmp_path, risk="low", issue_body=cached_body, read_issue_body=read_body)
+    flow.actions.fail_label_read = True
+
+    assert flow.plan("500", "ac=met", estimated(300, IMPL_SPLIT_PLAN)) == "auto-split"
+    assert flow.actions.issues == {}
+    assert flow.state()["workflow_state"] == "plan-check"
+
+    current[0] = refreshed_body
+    reads[0] = 0
+    flow.poll()
+
+    assert reads[0] == 1
+    assert flow.actions.label_reads == [4874]
+    assert list(flow.actions.issues) == [300, 301]
+    for _, filed_body, labels in flow.actions.issues.values():
+        assert f"Risk: {expected_risk}\n" in filed_body
+        assert parse_intake(filed_body, labels).risk == expected_risk
+    assert flow.state()["workflow_state"] == "abandoned"
+
+
+def test_split_transient_source_body_read_failure_retries_without_filing_stale_risk(tmp_path: Path) -> None:
+    responses: list[str | None] = [None, HIGH_BODY]
+    flow = RiskSplitFlow(tmp_path, risk="low", issue_body=LOW_BODY)
+    flow.read_issue_body = lambda: responses.pop(0)
+
+    assert flow.plan("500", "ac=met", estimated(300, IMPL_SPLIT_PLAN)) == "auto-split"
+    assert flow.actions.issues == {}
+    assert flow.state()["workflow_state"] == "plan-check"
+
+    flow.poll()
+
+    assert list(flow.actions.issues) == [300, 301]
+    for _, filed_body, labels in flow.actions.issues.values():
+        assert "Risk: high\n" in filed_body
+        assert parse_intake(filed_body, labels).risk == "high"
+    assert flow.state()["workflow_state"] == "abandoned"
+
+
+def test_split_partial_filing_retry_uses_refreshed_source_body_for_new_child(tmp_path: Path) -> None:
+    current = [LOW_BODY]
+    flow = RiskSplitFlow(
+        tmp_path,
+        risk="low",
+        issue_body=LOW_BODY,
+        read_issue_body=lambda: current[0],
+        fail_at=2,
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, IMPL_SPLIT_PLAN)) == "auto-split"
+    assert list(flow.actions.issues) == [300]
+    assert parse_intake(flow.actions.issues[300][1], flow.actions.issues[300][2]).risk == "low"
+    assert flow.state()["workflow_state"] == "plan-check"
+
+    current[0] = HIGH_BODY
+    flow.poll()
+
+    assert list(flow.actions.issues) == [300, 301]
+    assert parse_intake(flow.actions.issues[300][1], flow.actions.issues[300][2]).risk == "low"
+    assert "Risk: high\n" in flow.actions.issues[301][1]
+    assert parse_intake(flow.actions.issues[301][1], flow.actions.issues[301][2]).risk == "high"
+    assert flow.state()["workflow_state"] == "abandoned"
+
+
+def test_split_rejects_before_filing_when_label_or_refreshed_body_pushes_child_over_feeder_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sections = "".join(f"\n## {heading}\n\nSee #42.\n" for heading in SLICE_SECTIONS)
+    low_body = LOW_BODY + sections
+    high_body = HIGH_BODY + sections
+    plan = IMPL_SPLIT_PLAN.replace("### Gate\n", "### Gate\nGoal: " + "g" * 19596 + "\n")
+
+    labeled = RiskSplitFlow(
+        tmp_path / "label-high",
+        risk="low",
+        issue_body=low_body,
+        parent_labels=("factory:ready", "risk:high"),
+    )
+    assert labeled.plan("500", "ac=met", estimated(300, plan)) == "waiting-max-size"
+    assert labeled.actions.issues == {}
+    assert labeled.actions.label_reads == [4874]
+    assert labeled.state()["workflow_state"] == "waiting-max"
+    assert len(size_wakes(labeled)) == 1
+    assert f"too-long: 20141 characters, the feeder cuts at {BODY_LIMIT}" in capsys.readouterr().err
+
+    refreshed = RiskSplitFlow(
+        tmp_path / "refreshed-high",
+        risk="low",
+        issue_body=low_body,
+        read_issue_body=lambda: high_body,
+    )
+    assert refreshed.plan("500", "ac=met", estimated(300, plan)) == "waiting-max-size"
+    assert refreshed.actions.issues == {}
+    assert refreshed.actions.label_reads == [4874]
+    assert refreshed.state()["workflow_state"] == "waiting-max"
+    assert len(size_wakes(refreshed)) == 1
+    assert f"too-long: 20141 characters, the feeder cuts at {BODY_LIMIT}" in capsys.readouterr().err
+
+    low_control = RiskSplitFlow(
+        tmp_path / "low-control",
+        risk="low",
+        issue_body=low_body,
+        parent_labels=("factory:ready",),
+    )
+    assert low_control.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert list(low_control.actions.issues) == [300, 301]
+    assert len(low_control.actions.issues[300][1]) == BODY_LIMIT - 1
