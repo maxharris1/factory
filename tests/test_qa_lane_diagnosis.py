@@ -1711,9 +1711,67 @@ def test_launch_spacing_clock_separates_missing_conflicting_and_censored_times()
     assert provider.unobserved_launch_time_peers == 2
     assert provider.status_counts == {
         "first-in-group": 0, "later-in-group": 0, "tied": 0, "isolated": 1,
-        "missing-launch-time": 2, "incomplete-window": 1,
+        "missing-launch-time": 2, "incomplete-window": 1, "uncertain-isolation": 0,
     }
     assert _spacing(observations, progress, until=200.5).providers["cursor-cloud"].status_counts["isolated"] == 2
+
+
+def test_launch_spacing_conflicting_peer_prevents_confirmed_isolation():
+    observations = [
+        *_launched("known", 100, "reported", end=150),
+        _obs("peer", 120, "running", started=120),
+    ]
+    progress = [
+        _progress_record("peer", milestones={"LAUNCH_CALLED": launch, "RUNNER_ACCEPTED": 120})
+        for launch in (110, 111)
+    ]
+    report = _spacing(observations, progress)
+    provider = report.providers["cursor-cloud"]
+    assert provider.status_counts["isolated"] == 0
+    assert provider.accepted_attempts == sum(provider.status_counts.values()) == 2
+    assert provider.unobserved_launch_time_peers == 1
+    assert provider.status_counts["uncertain-isolation"] == provider.status_counts["missing-launch-time"] == 1
+    head = provider.strata["head"]
+    assert head["uncertain-isolation"] == _no_timeouts(1, reported=1)
+    assert head["missing-launch-time"] == _no_timeouts(1, active=1)
+    assert _spacing(observations[::-1] * 2, progress[::-1] * 2) == report
+
+
+@pytest.mark.parametrize(
+    ("known", "candidates", "runner", "expected"),
+    [
+        ([100], [130, 131], "cursor-cloud", {"uncertain-isolation": 1}),
+        ([100], [69, 70], "cursor-cloud", {"uncertain-isolation": 1}),
+        ([100], [69, 131], "cursor-cloud", {"isolated": 1}),
+        ([50, 100, 150, 200], [45, 151], "cursor-cloud", {"uncertain-isolation": 2, "isolated": 2}),
+        ([100], [100, 110], "cursor-cloud", {"uncertain-isolation": 1}),
+        ([100], [110, 111], "claude-cloud", {"isolated": 1}),
+        ([100, 100], [100, 110], "cursor-cloud", {"tied": 2}),
+        ([100, 130], [110, 111], "cursor-cloud", {"first-in-group": 1, "later-in-group": 1}),
+    ],
+)
+def test_launch_spacing_conflicting_unaccepted_peer(known, candidates, runner, expected):
+    observations = [_launched(str(i), launch)[0] for i, launch in enumerate(known)]
+    observations.extend(
+        _obs("peer", 180, "launching", started=180, runner=runner, extra={"launch_called_at": T + launch})
+        for launch in candidates
+    )
+    provider = _spacing(observations).providers["cursor-cloud"]
+    assert provider.accepted_attempts == len(known)
+    assert {k: v for k, v in provider.status_counts.items() if v} == expected
+
+
+def test_launch_spacing_conflict_first_seen_after_cutoff():
+    observations = [
+        *_launched("known", 100),
+        _obs("peer", 180, "launching", started=180, extra={"launch_called_at": T + 131}),
+        _obs("peer", 201, "launching", started=180, extra={"launch_called_at": T + 110}),
+    ]
+    before = _spacing(observations, until=200).providers["cursor-cloud"]
+    after = _spacing(observations, until=202).providers["cursor-cloud"]
+    assert before.status_counts["isolated"] == after.status_counts["uncertain-isolation"] == 1
+    assert before.unobserved_launch_time_peers == 0
+    assert after.unobserved_launch_time_peers == 1
 
 
 def test_launch_spacing_clock_short_window_preserves_observed_ties():
@@ -2037,7 +2095,7 @@ def test_launch_spacing_counts_membership_ignores_outcomes():
     baseline = run(0)
     assert baseline[0] == {
         "first-in-group": 1, "later-in-group": 2, "tied": 2, "isolated": 1,
-        "missing-launch-time": 0, "incomplete-window": 1,
+        "missing-launch-time": 0, "incomplete-window": 1, "uncertain-isolation": 0,
     }
     assert baseline[1][("head-first-attempt", "first-in-group")] == 1
     assert baseline[1][("head-first-attempt", "later-in-group")] == 2
@@ -2099,6 +2157,29 @@ def test_launch_spacing_replay_first_stall_second_success_and_unrelated_long_pai
     assert swapped_head["later-in-group"].outcomes["timed-out"] == 1
 
 
+def test_launch_spacing_conflict_reports_agree_and_are_opt_in():
+    observations = [*_launched("known", 100), *_launched("peer", 111)]
+    progress = [_progress_record("peer", milestones={"LAUNCH_CALLED": 110})]
+    plain = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+    spaced = build_diagnosis(
+        observations, progress, repo=REPO, since=SINCE, until=UNTIL, launch_spacing_seconds=30,
+    )
+    text = render_text(spaced)
+    assert "Launch spacing" not in render_text(plain)
+    assert text.startswith(render_text(plain))
+    assert "cursor-cloud: 2 in window, 2 accepted, 1 without a unique launch time" in text
+    assert "status: missing-launch-time=1, uncertain-isolation=1" in text
+    assert "head/uncertain-isolation 1: active=1" in text
+    payload = report_to_dict(spaced)
+    provider = payload.pop("launch_spacing")["providers"]["cursor-cloud"]
+    assert payload == report_to_dict(plain)
+    assert provider["in_window_attempts"] == provider["accepted_attempts"] == 2
+    assert sum(provider["status_counts"].values()) == 2
+    assert provider["unobserved_launch_time_peers"] == provider["status_counts"]["missing-launch-time"] == 1
+    assert provider["status_counts"]["uncertain-isolation"] == 1
+    assert provider["strata"]["head"]["uncertain-isolation"]["outcomes"]["active"] == 1
+
+
 def test_launch_spacing_cli_is_opt_in_offline_deterministic_and_redacted(tmp_path: Path):
     secret_pr, secret_head = 987654, "feedface" * 5
     observations, progress = _stall_then_success(("timed-out", "no-result-in-time"), ("dropped", "secret-reason-text"))
@@ -2148,7 +2229,7 @@ def test_launch_spacing_cli_is_opt_in_offline_deterministic_and_redacted(tmp_pat
     assert spaced[0].startswith(plain_text.rstrip("\n"))
     section = spaced[0][len(plain_text.rstrip("\n")):]
     assert "Launch spacing (opt-in): launches within 30s, window [2026-12-14T00:00:00Z, 2026-12-15T00:00:00Z)" in section
-    assert "  cursor-cloud: 4 in window, 4 accepted, 0 without a launch time" in section
+    assert "  cursor-cloud: 4 in window, 4 accepted, 0 without a unique launch time" in section
     assert "    head/first-in-group 1: timed-out=1 | timeouts: before-checkpoint=1" in section
     assert "    head/later-in-group 1: failed=1" in section
     assert "    head/isolated 2: reported=2" in section

@@ -140,6 +140,7 @@ _IDENTITY = ("repo", "pr", "kind", "slice", "head")
 _ACTIVE_STATES = frozenset(state for state, outcome in _STATES.items() if outcome == "active")
 SPACING_STATUSES = (
     "first-in-group", "later-in-group", "tied", "isolated", "missing-launch-time", "incomplete-window",
+    "uncertain-isolation",
 )
 SPACING_OUTCOMES = ("reported", "timed-out", "failed", "cancelled", "active", "unknown")
 _SPACING_OUTCOME = {"product": "reported", "no-result": "timed-out", "missing-handover": "timed-out"}
@@ -969,7 +970,7 @@ def _assess_delay_concentration(
 
 def _launch_evidence(
     attempt: _ResolvedAttempt, observations: Iterable[dict], progress: Iterable[_ProgressEntry], until: float,
-) -> tuple[float | None, bool]:
+) -> tuple[set[float], bool]:
     launches: set[float] = set()
     acceptances: set[float] = set()
     for _, observed, _, _, _ in progress:
@@ -1003,16 +1004,19 @@ def _launch_evidence(
         elif isinstance(row.get("has_agent_id"), bool):
             agents.add(row["has_agent_id"])
 
-    launch = launches.pop() if len(launches) == 1 else None
-    return launch, len(acceptances) == 1 or agents == {True}
+    return launches, len(acceptances) == 1 or agents == {True}
 
 
 def _spacing_by_time(
-    launches: Counter[float], since: float, until: float, spacing: float,
+    launches: Counter[float], conflicts: set[float], since: float, until: float, spacing: float,
 ) -> dict[float, str]:
     times = sorted(launches)
+    candidates = iter(sorted(conflicts))
+    candidate = next(candidates, math.inf)
     statuses = {}
     for i, t in enumerate(times):
+        while t - candidate > spacing:
+            candidate = next(candidates, math.inf)
         if launches[t] > 1:
             status = "tied"
         elif i and t - times[i - 1] <= spacing:
@@ -1023,6 +1027,8 @@ def _spacing_by_time(
             status = "first-in-group"
         elif t + spacing >= until:
             status = "incomplete-window"
+        elif candidate - t <= spacing:
+            status = "uncertain-isolation"
         else:
             status = "isolated"
         statuses[t] = status
@@ -1205,6 +1211,7 @@ def _assess_launch_spacing(
     agreed = _agreed_progress(progress, at=math.nextafter(stop, -math.inf))
     firsts = _first_attempts(attempts, by_lane, progress)
     launches: dict[str, Counter[float]] = defaultdict(Counter)
+    conflicts: dict[str, set[float]] = defaultdict(set)
     accepted: dict[str, list[tuple[_ResolvedAttempt, float | None]]] = defaultdict(list)
     totals: Counter[str] = Counter()
     missing: Counter[str] = Counter()
@@ -1212,11 +1219,14 @@ def _assess_launch_spacing(
         runner = attempt.runner
         if runner not in ("claude-cloud", "cursor-cloud"):
             continue
-        launch, is_accepted = _launch_evidence(
+        candidates, is_accepted = _launch_evidence(
             attempt, by_lane[attempt.id].values(), progress.get((attempt.id, runner), []), stop,
         )
+        launch = candidates.pop() if len(candidates) == 1 else None
         if launch is not None:
             launches[runner][launch] += 1
+        else:
+            conflicts[runner].update(candidates)
         if attempt.start is None or not start <= attempt.start < stop:
             continue
         totals[runner] += 1
@@ -1227,7 +1237,7 @@ def _assess_launch_spacing(
 
     providers = {}
     for runner in sorted(totals):
-        statuses = _spacing_by_time(launches[runner], start, stop, spacing)
+        statuses = _spacing_by_time(launches[runner], conflicts[runner], start, stop, spacing)
         counts: Counter[str] = Counter()
         cells: dict[str, dict[str, list[tuple[str, str | None]]]] = defaultdict(lambda: defaultdict(list))
         for attempt, launch in accepted[runner]:
@@ -2152,7 +2162,7 @@ def _render_launch_spacing(spacing: LaunchSpacingReport) -> list[str]:
     for runner, provider in spacing.providers.items():
         lines.append(
             f"  {runner}: {provider.in_window_attempts} in window, {provider.accepted_attempts} accepted, "
-            f"{provider.unobserved_launch_time_peers} without a launch time"
+            f"{provider.unobserved_launch_time_peers} without a unique launch time"
         )
         lines.append(f"    status: {_counts(provider.status_counts) or 'none'}")
         for stratum, cells in provider.strata.items():
