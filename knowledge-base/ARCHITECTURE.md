@@ -39,7 +39,10 @@ the QA lane? Follow the QA path from [configuration](../lib/factory_md.py) throu
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
-`jobs.detail.assignment`. The worker loads the selected runner's environment and
-model from the project at launch. Compare the assignment with `qa_lanes.runner`
-to see which provider served each lane after a [fallback](../tests/test_qa_cloud.py).
+`jobs.detail.assignment`. The worker traverses `assignment.order` intersected with
+`qa.runners` at claim and unaccepted launch, recording bounded `qa-runner-moved` and
+`qa-unserved` events in `job_events` without mutating the assignment or bypassing
+quotas, caps, circuits, or placement. The final QA receipt preserves both the assigned
+and accepted runner (with the bounded move reason) while `qa_lanes.runner` records which
+provider served each lane after a [fallback](../tests/test_qa_cloud.py).
 Without allocation the first configured runner stays primary.
