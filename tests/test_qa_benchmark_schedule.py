@@ -1110,3 +1110,395 @@ def test_history_keeps_120_newest_records(tmp_path: Path) -> None:
     latest_record = json.loads((bench_dir / "latest.json").read_text(encoding="utf-8"))
     assert latest_record == newest_record
     assert latest_record["finished_at_utc"] == "2026-12-16T12:00:00Z"
+
+
+def test_setup_failure_and_checkout_interruption_invalidate_prior_pass(tmp_path: Path) -> None:
+    if shutil.which("flock") is None and shutil.which("perl") is None:
+        pytest.skip("requires flock(1) or perl for advisory locking")
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    pass_stub = _write_stub_python(
+        tmp_path / "pass-python",
+        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T00:37:00Z"}\\n\'',
+    )
+    env = _base_env(tmp_path, repo, pass_stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+    status_env = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T06:38:00Z")
+
+    first = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+    ok_status = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+    )
+    assert ok_status.returncode == 0, ok_status.stderr
+    assert json.loads(ok_status.stdout)["healthy"] is True
+
+    missing_py_env = dict(env, ORCH_QA_BENCHMARK_PYTHON=str(tmp_path / "no-such-python"))
+    bad_py = subprocess.run(
+        [str(SCRIPT_PATH), "run"], env=missing_py_env, capture_output=True, text=True
+    )
+    assert bad_py.returncode == 1
+    assert (bench_dir / "pending.json").is_file()
+    st_bad_py = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+    )
+    assert st_bad_py.returncode == 1, st_bad_py.stderr
+    assert json.loads(st_bad_py.stdout) == {
+        "healthy": False,
+        "reason": "interrupted",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T00:37:00Z",
+    }
+    assert len(list((bench_dir / "runs").glob("*.json"))) == 1
+
+    recovered_1 = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert recovered_1.returncode == 0, recovered_1.stderr
+    assert not (bench_dir / "pending.json").exists()
+
+    subprocess.run(["git", "-C", str(repo), "branch", "-m", "main", "other"], check=True)
+    try:
+        missing_ref = subprocess.run(
+            [str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True
+        )
+        assert missing_ref.returncode == 1
+        assert "refs/heads/main not found" in missing_ref.stderr
+        assert (bench_dir / "pending.json").is_file()
+        st_missing_ref = subprocess.run(
+            [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+        )
+        assert st_missing_ref.returncode == 1, st_missing_ref.stderr
+        assert json.loads(st_missing_ref.stdout)["healthy"] is False
+        assert json.loads(st_missing_ref.stdout)["reason"] == "interrupted"
+    finally:
+        subprocess.run(["git", "-C", str(repo), "branch", "-m", "other", "main"], check=True)
+
+    recovered_2 = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert recovered_2.returncode == 0, recovered_2.stderr
+    assert not (bench_dir / "pending.json").exists()
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    shim_dir = tmp_path / "git-shim"
+    shim_dir.mkdir()
+    checkout_ready = tmp_path / "checkout-ready"
+    git_shim = shim_dir / "git"
+    git_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "if 'checkout' in sys.argv[1:]:\n"
+        f"    pathlib.Path({str(checkout_ready)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    time.sleep(30)\n"
+        f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    git_shim.chmod(0o755)
+    shim_env = dict(env, PATH=f"{shim_dir}:{env['PATH']}")
+
+    proc = subprocess.Popen(
+        [str(SCRIPT_PATH), "run"],
+        env=shim_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if checkout_ready.exists() and checkout_ready.read_text(encoding="utf-8").strip():
+                child_pid = int(checkout_ready.read_text(encoding="utf-8").strip())
+                break
+            time.sleep(0.05)
+        assert child_pid is not None, "git checkout shim did not pause"
+        assert (bench_dir / "pending.json").is_file()
+
+        during_status = subprocess.run(
+            [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+        )
+        assert during_status.returncode == 0, during_status.stderr
+        assert json.loads(during_status.stdout)["healthy"] is True
+
+        competing = subprocess.run(
+            [str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True
+        )
+        assert competing.returncode == 0, competing.stderr
+        assert competing.stdout.strip() == "skipped: run in progress"
+
+        _kill_run_and_child(proc, child_pid)
+    finally:
+        _kill_run_and_child(proc, child_pid)
+
+    assert (bench_dir / "pending.json").is_file()
+    after_kill = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+    )
+    assert after_kill.returncode == 1, after_kill.stderr
+    assert json.loads(after_kill.stdout) == {
+        "healthy": False,
+        "reason": "interrupted",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T00:37:00Z",
+    }
+
+    recovered_3 = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert recovered_3.returncode == 0, recovered_3.stderr
+    final_status = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+    )
+    assert final_status.returncode == 0, final_status.stderr
+    assert json.loads(final_status.stdout)["healthy"] is True
+
+
+def test_missing_latest_run_record_is_unhealthy(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    plan_file = tmp_path / "stub-plan.json"
+    plan_file.write_text(
+        json.dumps(
+            [
+                {
+                    "schema_version": 1,
+                    "source": "offline-control-suite",
+                    "status": "passed",
+                    "started_at_utc": "2026-12-16T00:37:00Z",
+                    "finished_at_utc": "2026-12-16T00:37:02Z",
+                    "failure_reasons": [],
+                },
+                {
+                    "schema_version": 1,
+                    "source": "offline-control-suite",
+                    "status": "passed",
+                    "started_at_utc": "2026-12-16T06:37:00Z",
+                    "finished_at_utc": "2026-12-16T06:37:02Z",
+                    "failure_reasons": [],
+                },
+                {
+                    "schema_version": 1,
+                    "source": "offline-control-suite",
+                    "status": "passed",
+                    "started_at_utc": "2026-12-16T06:37:00Z",
+                    "finished_at_utc": "2026-12-16T06:37:02Z",
+                    "failure_reasons": [],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    stub = tmp_path / "seq-python"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib\n"
+        f"p = pathlib.Path({str(plan_file)!r})\n"
+        "items = json.loads(p.read_text(encoding='utf-8'))\n"
+        "item = items.pop(0)\n"
+        "p.write_text(json.dumps(items), encoding='utf-8')\n"
+        "print(json.dumps(item, sort_keys=True, separators=(',', ':')))\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    env = _base_env(tmp_path, repo, stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+
+    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
+    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
+
+    status_0800 = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T08:00:00Z")
+    intact = subprocess.run([str(SCRIPT_PATH), "status"], env=status_0800, capture_output=True, text=True)
+    assert intact.returncode == 0, intact.stderr
+    assert json.loads(intact.stdout) == {
+        "healthy": True,
+        "reason": "ok",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T06:37:02Z",
+    }
+
+    run_files = sorted((bench_dir / "runs").glob("*.json"))
+    assert len(run_files) == 2
+    run_files[1].unlink()
+
+    missing_latest = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_0800, capture_output=True, text=True
+    )
+    assert missing_latest.returncode == 1, missing_latest.stderr
+    assert json.loads(missing_latest.stdout) == {
+        "healthy": False,
+        "reason": "interrupted",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T00:37:02Z",
+    }
+
+    missing_latest_early = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T07:00:00Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert missing_latest_early.returncode == 1, missing_latest_early.stderr
+    assert json.loads(missing_latest_early.stdout)["healthy"] is False
+
+    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
+    run_files = sorted((bench_dir / "runs").glob("*.json"))
+    assert len(run_files) == 2
+    run_files[0].unlink()
+    older_removed = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_0800, capture_output=True, text=True
+    )
+    assert older_removed.returncode == 0, older_removed.stderr
+    assert json.loads(older_removed.stdout) == {
+        "healthy": True,
+        "reason": "ok",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T06:37:02Z",
+    }
+
+    run_files[1].write_text("{corrupt\n", encoding="utf-8")
+    corrupt_latest = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_0800, capture_output=True, text=True
+    )
+    assert corrupt_latest.returncode == 1, corrupt_latest.stderr
+    assert json.loads(corrupt_latest.stdout)["healthy"] is False
+
+
+def test_status_reader_does_not_mask_orphaned_run_or_block_recovery(tmp_path: Path) -> None:
+    if shutil.which("flock") is None and shutil.which("perl") is None:
+        pytest.skip("requires flock(1) or perl for advisory locking")
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    invocations = tmp_path / "invocations.log"
+    pass_stub = _write_stub_python(
+        tmp_path / "pass-python",
+        f'printf "ran\\n" >> "{invocations}"\n'
+        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T12:00:00Z"}\\n\'',
+    )
+    env = _base_env(tmp_path, repo, pass_stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+
+    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
+
+    started_marker = tmp_path / "blocking-pid"
+    block_stub = _write_stub_python(
+        tmp_path / "block-python",
+        f'printf "%s\\n" "$$" > "{started_marker}"\nexec sleep 30',
+    )
+    proc = subprocess.Popen(
+        [str(SCRIPT_PATH), "run"],
+        env=dict(env, ORCH_QA_BENCHMARK_PYTHON=str(block_stub)),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if started_marker.exists() and started_marker.read_text(encoding="utf-8").strip():
+                child_pid = int(started_marker.read_text(encoding="utf-8").strip())
+                break
+            time.sleep(0.05)
+        assert child_pid is not None
+        _kill_run_and_child(proc, child_pid)
+    finally:
+        _kill_run_and_child(proc, child_pid)
+
+    assert (bench_dir / "pending.json").is_file()
+
+    real_python3 = shutil.which("python3")
+    assert real_python3 is not None
+    shim_dir = tmp_path / "py-shim"
+    shim_dir.mkdir()
+    paused_marker = tmp_path / "reader-paused"
+    release_marker = tmp_path / "reader-release"
+    py_shim = shim_dir / "python3"
+    py_shim.write_text(
+        f"#!{real_python3}\n"
+        "import fcntl, os, pathlib, sys, time\n"
+        f"paused = pathlib.Path({str(paused_marker)!r})\n"
+        f"release = pathlib.Path({str(release_marker)!r})\n"
+        "argv = sys.argv[1:]\n"
+        "if len(argv) >= 3 and argv[0] == '-I' and argv[1] == '-' and argv[2] == 'status':\n"
+        "    code = sys.stdin.read()\n"
+        "    real_flock = fcntl.flock\n"
+        "    real_fcntl = fcntl.fcntl\n"
+        "    def hooked_flock(fd, op):\n"
+        "        if op == fcntl.LOCK_UN:\n"
+        "            paused.write_text('flock', encoding='utf-8')\n"
+        "            while not release.exists():\n"
+        "                time.sleep(0.02)\n"
+        "        return real_flock(fd, op)\n"
+        "    def hooked_fcntl(fd, cmd, *args):\n"
+        "        res = real_fcntl(fd, cmd, *args)\n"
+        "        if cmd == fcntl.F_GETLK:\n"
+        "            paused.write_text('getlk', encoding='utf-8')\n"
+        "            while not release.exists():\n"
+        "                time.sleep(0.02)\n"
+        "        return res\n"
+        "    fcntl.flock = hooked_flock\n"
+        "    fcntl.fcntl = hooked_fcntl\n"
+        "    sys.argv = ['-', *argv[2:]]\n"
+        "    ns = {'__name__': '__main__'}\n"
+        "    exec(compile(code, '<status-helper>', 'exec'), ns)\n"
+        "else:\n"
+        f"    os.execv({real_python3!r}, [{real_python3!r}, *argv])\n",
+        encoding="utf-8",
+    )
+    py_shim.chmod(0o755)
+
+    paused_status_env = dict(
+        env,
+        PATH=f"{shim_dir}:{env['PATH']}",
+        ORCH_QA_BENCHMARK_NOW="2026-12-16T13:00:00Z",
+    )
+    normal_status_env = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T13:00:00Z")
+
+    reader_1 = subprocess.Popen(
+        [str(SCRIPT_PATH), "status"],
+        env=paused_status_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while not paused_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert paused_marker.exists(), "first status reader did not reach lock probe"
+
+        reader_2 = subprocess.run(
+            [str(SCRIPT_PATH), "status"], env=normal_status_env, capture_output=True, text=True
+        )
+        assert reader_2.returncode == 1, reader_2.stderr
+        assert json.loads(reader_2.stdout) == {
+            "healthy": False,
+            "reason": "interrupted",
+            "latest_status": "passed",
+            "last_success_at_utc": "2026-12-16T12:00:00Z",
+        }
+
+        recovery = subprocess.run(
+            [str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True
+        )
+        assert recovery.returncode == 0, recovery.stderr
+        assert recovery.stdout.strip() != "skipped: run in progress"
+        assert json.loads(recovery.stdout)["status"] == "passed"
+        assert len(invocations.read_text(encoding="utf-8").splitlines()) == 2
+        assert not (bench_dir / "pending.json").exists()
+
+        release_marker.write_text("go\n", encoding="utf-8")
+        r1_out, r1_err = reader_1.communicate(timeout=10)
+        assert reader_1.returncode == 1, r1_err
+        assert json.loads(r1_out)["reason"] == "interrupted"
+    finally:
+        release_marker.write_text("go\n", encoding="utf-8")
+        if reader_1.poll() is None:
+            reader_1.kill()
+            reader_1.wait(timeout=5)
+
+    after_recovery = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=normal_status_env, capture_output=True, text=True
+    )
+    assert after_recovery.returncode == 0, after_recovery.stderr
+    assert json.loads(after_recovery.stdout)["healthy"] is True

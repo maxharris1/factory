@@ -28,6 +28,7 @@ CALLER_NOW="${ORCH_QA_BENCHMARK_NOW:-}"
 CALLER_ORCH_DB="${ORCH_DB:-}"
 CALLER_XDG_STATE="${XDG_STATE_HOME:-}"
 CALLER_XDG_CONFIG="${XDG_CONFIG_HOME:-}"
+INTERNAL_LOCKED="${_QA_BENCHMARK_LOCKED:-}"
 
 IFS=$' \t\n'
 for env_name in $(compgen -e); do
@@ -99,7 +100,7 @@ run_git() {
         "GIT_CONFIG_NOSYSTEM=1" \
         "GIT_CONFIG_GLOBAL=/dev/null" \
         "GIT_TERMINAL_PROMPT=0" \
-        git "$@"
+        git "$@" 8>&-
 }
 
 run_with_timeout() {
@@ -111,14 +112,14 @@ run_with_timeout() {
             "TMPDIR=${SCRATCH_DIR}" \
             "PATH=${RUN_PATH}" \
             "LANG=C.UTF-8" \
-            timeout --kill-after=30s "$limit" "$@"
+            timeout --kill-after=30s "$limit" "$@" 8>&-
     elif command -v gtimeout >/dev/null 2>&1; then
         env -i \
             "HOME=${SCRATCH_HOME}" \
             "TMPDIR=${SCRATCH_DIR}" \
             "PATH=${RUN_PATH}" \
             "LANG=C.UTF-8" \
-            gtimeout --kill-after=30s "$limit" "$@"
+            gtimeout --kill-after=30s "$limit" "$@" 8>&-
     elif command -v perl >/dev/null 2>&1; then
         env -i \
             "HOME=${SCRATCH_HOME}" \
@@ -163,7 +164,7 @@ run_with_timeout() {
             kill("-KILL", $pid);
             waitpid($pid, 0);
             exit 124;
-        ' -- "$limit" "$@"
+        ' -- "$limit" "$@" 8>&-
     else
         echo "qa-benchmark: timeout(1) is required" >&2
         return 1
@@ -180,13 +181,14 @@ run_state_helper() {
     env -i \
         "PATH=${RUN_PATH}" \
         "LANG=C.UTF-8" \
-        "$HELPER_PYTHON" -I - "$@" 9>&- <<'PY'
+        "$HELPER_PYTHON" -I - "$@" 8>&- 9>&- <<'PY'
 import fcntl
 import json
 import math
 import os
 import re
 import secrets
+import struct
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -388,24 +390,27 @@ def normalize_record(raw_stdout, bench_rc, started_at_utc, now_dt, revision):
     return record
 
 
-def is_lock_held(lock_path):
+def is_writer_active(lock_path):
     if not lock_path.is_file():
         return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(lock_path), os.O_RDONLY)
+        fd = os.open(str(lock_path), flags)
     except OSError:
         return False
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        except OSError:
-            return False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if sys.platform == "darwin" or sys.platform.startswith(("freebsd", "openbsd", "netbsd")):
+            fmt = "qqihh"
+            req = struct.pack(fmt, 0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+            res = fcntl.fcntl(fd, fcntl.F_GETLK, req)
+            lock_type = struct.unpack(fmt, res)[3]
+        else:
+            fmt = "hhqqi0q"
+            req = struct.pack(fmt, fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0)
+            res = fcntl.fcntl(fd, fcntl.F_GETLK, req)
+            lock_type = struct.unpack(fmt, res)[0]
+        return lock_type != fcntl.F_UNLCK
+    except OSError:
         return False
     finally:
         os.close(fd)
@@ -516,30 +521,26 @@ def cmd_status(args):
             last_success_epoch = epoch
             last_success_at_utc = rec["finished_at_utc"]
 
-    if (
-        latest_record is not None
-        and latest_record["status"] == "passed"
-        and record_epoch(latest_record) > last_success_epoch
-    ):
-        last_success_epoch = record_epoch(latest_record)
-        last_success_at_utc = latest_record["finished_at_utc"]
-
-    latest_status = (
-        latest_record["status"]
-        if latest_record is not None
-        else (newest_run["status"] if newest_run is not None else None)
-    )
-    if (
+    newer_run_failed = (
         latest_record is not None
         and latest_record["status"] == "passed"
         and newest_run is not None
         and newest_run["status"] != "passed"
         and newest_run_epoch >= record_epoch(latest_record)
-    ):
-        latest_status = newest_run["status"]
+    )
+
+    latest_status = (
+        newest_run["status"]
+        if newer_run_failed
+        else (
+            latest_record["status"]
+            if latest_record is not None
+            else (newest_run["status"] if newest_run is not None else None)
+        )
+    )
 
     pending_exists = (bench_dir / "pending.json").exists()
-    if pending_exists and not is_lock_held(bench_dir / "lock"):
+    if pending_exists and not is_writer_active(bench_dir / "writer.lock"):
         return emit_status(False, "interrupted", latest_status, last_success_at_utc)
 
     if not latest_exists and not runs:
@@ -551,12 +552,10 @@ def cmd_status(args):
     if latest_record["status"] != "passed":
         return emit_status(False, "latest-failed", latest_record["status"], last_success_at_utc)
 
-    if not runs:
+    if newer_run_failed:
+        return emit_status(False, "latest-failed", "failed", last_success_at_utc)
+    if newest_run is None or newest_run != latest_record:
         return emit_status(False, "interrupted", "passed", last_success_at_utc)
-    if newest_run is None:
-        return emit_status(False, "latest-failed", "failed", last_success_at_utc)
-    if newest_run["status"] != "passed" and newest_run_epoch >= record_epoch(latest_record):
-        return emit_status(False, "latest-failed", "failed", last_success_at_utc)
 
     finished_dt = parse_utc(latest_record.get("finished_at_utc"))
     if finished_dt is None:
@@ -585,6 +584,7 @@ PY
 }
 
 SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_FILE="${SCRIPT_DIR}/$(basename -- "${BASH_SOURCE[0]}")"
 REPO_ROOT="${CALLER_REPO:-$(cd -P -- "${SCRIPT_DIR}/.." && pwd -P)}"
 if [[ -z "$CALLER_STATE_DIR" && -z "$CALLER_HOME" ]]; then
     echo "qa-benchmark: HOME or ORCH_STATE_DIR is required" >&2
@@ -627,19 +627,49 @@ for forbidden in "${FORBIDDEN_DIRS[@]}"; do
 done
 
 LOCK_FILE="${BENCHMARK_DIR}/lock"
-mkdir -p "$STATE_DIR"
-mkdir -m 0700 -p "$BENCHMARK_DIR"
-chmod 0700 "$BENCHMARK_DIR"
-exec 9>>"$LOCK_FILE"
+WRITER_LOCK_FILE="${BENCHMARK_DIR}/writer.lock"
+if [[ "$INTERNAL_LOCKED" != "1" ]] || ! { : >&9; } 2>/dev/null; then
+    mkdir -p "$STATE_DIR"
+    mkdir -m 0700 -p "$BENCHMARK_DIR"
+    chmod 0700 "$BENCHMARK_DIR"
+    exec 9>>"$LOCK_FILE"
 
-lock_rc=0
-acquire_lock_nb || lock_rc=$?
-if [[ "$lock_rc" -eq 75 ]]; then
-    printf 'skipped: run in progress\n'
-    exit 0
-elif [[ "$lock_rc" -ne 0 ]]; then
-    exit "$lock_rc"
+    lock_rc=0
+    acquire_lock_nb || lock_rc=$?
+    if [[ "$lock_rc" -eq 75 ]]; then
+        printf 'skipped: run in progress\n'
+        exit 0
+    elif [[ "$lock_rc" -ne 0 ]]; then
+        exit "$lock_rc"
+    fi
+
+    exec 8>>"$WRITER_LOCK_FILE"
+    exec env -i \
+        "PATH=${RUN_PATH}" \
+        "LANG=C.UTF-8" \
+        "HOME=${CALLER_HOME}" \
+        "TMPDIR=${TMP_BASE_RAW}" \
+        "ORCH_STATE_DIR=${CALLER_STATE_DIR}" \
+        "ORCH_QA_BENCHMARK_REPO=${CALLER_REPO}" \
+        "ORCH_QA_BENCHMARK_PYTHON=${CALLER_PYTHON}" \
+        "ORCH_QA_BENCHMARK_TIMEOUT=${TIMEOUT}" \
+        "ORCH_QA_BENCHMARK_NOW=${CALLER_NOW}" \
+        "ORCH_DB=${CALLER_ORCH_DB}" \
+        "XDG_STATE_HOME=${CALLER_XDG_STATE}" \
+        "XDG_CONFIG_HOME=${CALLER_XDG_CONFIG}" \
+        "_QA_BENCHMARK_LOCKED=1" \
+        "$HELPER_PYTHON" -I -c '
+import fcntl, os, sys
+try:
+    fcntl.lockf(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.stdout.write("skipped: run in progress\n")
+    raise SystemExit(0)
+os.execv(sys.argv[1], sys.argv[1:])
+' "$BASH" "$SCRIPT_FILE" "$SUBCOMMAND"
 fi
+
+run_state_helper pending "$BENCHMARK_DIR" "" "$CALLER_NOW"
 
 if [[ -z "$CALLER_PYTHON" && -z "$CALLER_HOME" ]]; then
     echo "qa-benchmark: python interpreter not executable" >&2
@@ -686,8 +716,6 @@ MAIN_SHA="$(run_git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/main^
 
 run_git -c core.hooksPath=/dev/null clone --quiet --no-checkout -- "$REPO_ROOT" "$CLONE_DIR"
 run_git -c core.hooksPath=/dev/null -C "$CLONE_DIR" checkout --quiet --detach "$MAIN_SHA"
-
-run_state_helper pending "$BENCHMARK_DIR" "$MAIN_SHA" "$CALLER_NOW"
 
 BENCH_STDOUT="${SCRATCH_DIR}/benchmark.stdout"
 bench_rc=0
