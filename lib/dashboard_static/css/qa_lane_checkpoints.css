@@ -6,7 +6,6 @@
 color:var(--accent);font:500 12px/1.4 var(--mono);text-decoration:none}
 .qc-out:hover{background:var(--panel-hi)}
 .qc-note{margin:0 0 4px;overflow-wrap:anywhere}
-.qc-mark{display:inline-block;margin-right:6px}
 .qc-title{display:flex;justify-content:space-between;gap:8px}
 .qc-title .muted{font-weight:400}
 .qc-shot{position:relative;display:grid;place-items:center;aspect-ratio:16/9;margin-bottom:8px;background:var(--field);color:var(--muted);font:12px/1.5 var(--mono)}
