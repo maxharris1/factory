@@ -32,6 +32,10 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
   record private checkpoint times without enabling [dashboard playback](../docs/architecture/qa.md).
   [Offline diagnosis](../tests/test_qa_lane_progress.py) uses the saved activity
   flag to distinguish checkpoint observation from activity collection.
+  [Run detail](../lib/qa_run_detail.py) checks post-boot exploration against the
+  saved job, lane attempt, measurement receipt and probe evidence using the
+  [worker's checks](../lib/qa_cloud.py). [After a restart](../tests/test_qa_pilot_collection.py),
+  each supported probe counts once and remains advisory.
   At or after expiry, the [QA worker](../lib/qa_cloud.py) records each lane attempt's
   first timely result and bundle identities in `qa-deadline-version` events using
   the store timestamp and a hash of the ETag. If pinning fails, the worker writes
