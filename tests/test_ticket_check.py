@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from lib.dispatcher import Comment
-from lib.evidence.criteria import issue_criteria, numbered
+from lib.evidence.criteria import canonical_brief, criteria_evidence, issue_criteria, numbered
 from lib.evidence.scenarios import EditedTag, LiveScenarios, from_plan, qa_scenarios
 from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
 from lib.feeder import BODY_LIMIT, parse_intake, plan_mode_for
@@ -3056,6 +3056,57 @@ def _brief_for_draft(draft: str, *, verify: str = "verify-factory", base_sha: st
     )
 
 
+def test_feed_ticket_phase_four_compares_active_tickets_before_requesting_a_new_brief() -> None:
+    skill = Path(__file__).resolve().parents[1] / "skills/factory/feed-ticket/SKILL.md"
+    phase = skill.read_text(encoding="utf-8").split("## Phase 4.", 1)[1].split("\n## ", 1)[0]
+    assert "orch check-ticket --repo <owner/repo> --draft ticket.md --checkout <path> --existing-brief brief.md" in phase
+    for term in (
+        "brief-pass-test-drift", "frozen pass test", "edited-tag", "EditedTag",
+        "fresh authorized `kind=brief` handoff", "trusted_logins",
+    ):
+        assert term in phase
+
+
+def test_comparison_preserves_ordinary_preview_and_trusted_execution_until_a_fresh_brief() -> None:
+    draft = UI_SLICE_DRAFT.replace('displays "Inbox clear"', 'displays "Nothing waiting"')
+    trusted = {"github": {"factory-app[bot]": frozenset({"grok-bot"})}}
+    original = Comment("1", "factory-app[bot]", _brief_for_draft(UI_SLICE_DRAFT), 1.0)
+    proposed = Comment("2", "builder", _brief_for_draft(draft), 2.0)
+    comments = (original, proposed)
+    assert canonical_brief(comments, trusted) == original
+    plan = QaPlan.parse(original.body)
+    assert plan is not None
+    requirements = proof_required(original.body, UI_SLICE_DRAFT)
+    factory = _factory()
+    preview = preview_ticket(draft, repo=REPO, factory=factory, feature_ids=("dashboard-inbox-order",))
+    before = preview.to_dict()
+    assert preview.ok and "brief_comparison" not in before
+
+    assert compare_brief_handoff(original.body, draft).status == "drift"
+
+    assert preview.to_dict() == before
+    assert preview_ticket(draft, repo=REPO, factory=factory, feature_ids=("dashboard-inbox-order",)) == preview
+    brief = canonical_brief(comments, trusted)
+    assert brief == original
+    assert QaPlan.parse(brief.body) == plan
+    assert proof_required(brief.body, draft) == requirements
+    review = criteria_evidence(
+        issue_key="7", issue_url=None, brief=brief, issue_body=draft, pr_body=None, ready_starts_review=False,
+    )
+    assert review.source == "issue" and "Nothing waiting" in review.criteria[1].text
+    assert review.qa_criteria == ("ac-2", "ac-3")
+    active = qa_scenarios(brief, review.criteria, ())
+    assert active == from_plan(plan)
+    assert "Inbox clear" in active.scenarios[0].passes
+
+    renewed = Comment("3", "factory-app[bot]", proposed.body, 3.0)
+    latest = canonical_brief((*comments, renewed), trusted)
+    assert latest == renewed
+    updated = qa_scenarios(latest, review.criteria, ())
+    assert isinstance(updated, LiveScenarios)
+    assert "Nothing waiting" in updated.scenarios[0].passes
+
+
 def test_compare_brief_handoff_detects_same_tag_outcome_drift_and_matches_renderer() -> None:
     existing_brief = _brief_for_draft(UI_SLICE_DRAFT)
     amended = UI_SLICE_DRAFT.replace(
@@ -3271,9 +3322,11 @@ def test_compare_brief_handoff_classifies_tag_edits(
     base = "Features: one, two\n\n## Acceptance criteria\n- review: first\n"
     brief = _brief_for_draft(base + "- " + old)
     draft = base + ("- " + new if new else "")
-    active = qa_scenarios(Comment(id="1", author="bot", body=brief, created_at=0), issue_criteria(draft), ())
+    comment = Comment(id="1", author="bot", body=brief, created_at=0)
+    active = qa_scenarios(comment, issue_criteria(draft), ())
     assert isinstance(active, EditedTag)
     result = compare_brief_handoff(brief, draft)
+    assert qa_scenarios(comment, issue_criteria(draft), ()) == active
     assert result.status == "edited-tag"
     assert result.pass_test_changes == ()
     [change] = result.tag_changes
