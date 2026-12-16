@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -21,17 +21,37 @@ from lib.qa_lane_diagnosis import (
     ALL_INTERVALS,
     DEFAULT_REQUIRED_CHECKS,
     SPACING_OUTCOMES,
+    AttemptStopReply,
     RecoveryCase,
     SpacingOutcomes,
+    _iso_utc_epoch,
+    _parse_progress_record,
     build_diagnosis,
     canonical_recovery_cases,
     load_observations_from_db,
+    load_progress,
     render_text,
     replay_recovery,
     report_to_dict,
 )
-from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ProgressRecorder
+from lib.qa_lane_progress import (
+    LEGACY_SERIALIZED_KEYS,
+    SERIALIZED_KEYS,
+    STOP_REPLY_CLASSES,
+    Attempt,
+    LaneProgress,
+    Milestone,
+    ProgressRecorder,
+    StopReply,
+)
 from lib.qa_recovery import QaFailure
+from tests.test_qa_lane_progress import (
+    REPO as LAB_REPO,
+    _CrashOnStopReplyRecorder,
+    _WorkerCrash,
+    _set_claude_stop_reply,
+    _silent_claude_cli_lab,
+)
 
 REPO = "acme/app"
 HEAD = "a" * 40
@@ -2320,11 +2340,12 @@ def test_pool_breakdown_second_project_cannot_change_or_reveal_the_first():
     assert providers["cursor-cloud"].strata["head-first-assignment"]["unknown"].accepted.reported == 1
     output = render_text(report) + json.dumps(report_to_dict(report))
     assert "head-first-assignment/pool-1/member-2 accepted" in output
-    private_values = {OTHER_REPO, app[0]["head"], "run-1", "pool-2", "refused", "winner", "ranking"}
+    private_values = {OTHER_REPO, app[0]["head"], "run-1", "pool-2", "launch-failed", "winner", "ranking"}
     private_values.update(row["lane_id"] for row in observations)
     private_values.update(part for p in progress for part in p["pool_member"].split("."))
     for private in private_values:
         assert private not in output
+    assert "refused" not in render_text(report) + json.dumps(report_to_dict(report)["pool_breakdown"])
 
 
 def test_pool_breakdown_replay_groups_reconcile_with_ungrouped_spacing():
@@ -2422,3 +2443,452 @@ def test_pool_breakdown_is_opt_in_and_needs_launch_spacing(tmp_path: Path):
         del record["pool_member"]
     progress_file.write_text(json.dumps(progress), encoding="utf-8")
     assert default_outputs() == defaults
+
+
+def _diagnose_silent_lab(lab, *, until_epoch: float | None = None):
+    db_path = lab.run.queue.path
+    before = db_path.read_bytes()
+    [(started,)] = lab.run.rows("SELECT MIN(started_at) FROM qa_lanes")
+    since = datetime.fromtimestamp(started - 3600, timezone.utc)
+    end_epoch = max(lab.run.now[0], started) + 10.0 if until_epoch is None else until_epoch
+    until = datetime.fromtimestamp(end_epoch, timezone.utc)
+    lanes = lab.run.rows(
+        "SELECT lane_id, kind, slice, commit_sha, runner, started_at, finished_at, state, reason, activity_polls "
+        "FROM qa_lanes"
+    )
+    observations = [
+        {
+            "lane_id": lane_id,
+            "repo": LAB_REPO,
+            "pr": 1,
+            "kind": kind,
+            "slice": lane_slice,
+            "head": head,
+            "runner": runner,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "at": finished_at,
+            "state": state,
+            "reason": reason,
+            "activity_polls": polls,
+        }
+        for lane_id, kind, lane_slice, head, runner, started_at, finished_at, state, reason, polls in lanes
+    ]
+    progress = load_progress(db_path.parent / "qa-progress")
+    report = build_diagnosis(observations, progress, repo=LAB_REPO, since=since, until=until)
+    assert db_path.read_bytes() == before
+    return report
+
+
+@pytest.mark.parametrize("reply_class", ["acknowledged", "already-ended", "missing-session"])
+def test_stop_survival_replay_continuous_and_reconstructed(tmp_path: Path, reply_class: str) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path / "continuous", adapter_clock=[9000.0])
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+    _set_claude_stop_reply(adapter, agent_id, reply_class)
+
+    lab.run.now[0] += 300
+    stop_tick = float(lab.run.now[0])
+    lab.tick()
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+
+    report = _diagnose_silent_lab(lab)
+    claude = report.runners["claude-cloud"]
+    expected_counts = {cls: (1 if cls == reply_class else 0) for cls in STOP_REPLY_CLASSES}
+    expected_iso = _iso_utc_epoch(stop_tick)
+    assert claude.stop_reply_counts == expected_counts
+    assert len(claude.attempt_stop_replies) == 1
+    row = claude.attempt_stop_replies[0]
+    assert row == AttemptStopReply(
+        attempt=1,
+        outcome="no-result",
+        stage=row.stage,
+        reply_class=reply_class,
+        observed_at=expected_iso,
+    )
+
+    text = render_text(report)
+    assert f"    stop replies: {reply_class}=1/1" in text
+    assert (
+        f"    stop reply: attempt=1 class={reply_class} observed_at={expected_iso} "
+        f"stage={row.stage} outcome=no-result"
+    ) in text
+    for other_class in ("acknowledged", "already-ended", "missing-session"):
+        if other_class != reply_class:
+            assert f"class={other_class}" not in text
+
+    payload = report_to_dict(report)["runners"]["claude-cloud"]
+    assert payload["stop_reply_counts"] == expected_counts
+    assert payload["attempt_stop_replies"] == [asdict(row)]
+
+    lab.worker = lab.new_worker()
+    lab.run.now[0] += 45
+    lab.tick(2)
+    after_repeat = _diagnose_silent_lab(lab)
+    assert after_repeat.runners["claude-cloud"].stop_reply_counts == expected_counts
+    assert after_repeat.runners["claude-cloud"].attempt_stop_replies == (row,)
+
+    runner_time = 7777.5
+    lab_b, adapter_b = _silent_claude_cli_lab(tmp_path / "crash-recover", adapter_clock=[runner_time])
+    lab_b.tick()
+    [(agent_id_b,)] = lab_b.run.rows("SELECT agent_id FROM qa_lanes")
+    _set_claude_stop_reply(adapter_b, agent_id_b, reply_class)
+
+    lab_b.run.now[0] += 300
+    lab_b.worker = replace(
+        lab_b.worker,
+        progress=_CrashOnStopReplyRecorder(lab_b.run.queue.path.parent / "qa-progress"),
+    )
+    with pytest.raises(_WorkerCrash):
+        lab_b.tick()
+
+    lab_b.run.now[0] += 90
+    rebuilt_now = float(lab_b.run.now[0])
+    assert rebuilt_now != runner_time
+    lab_b.worker = lab_b.new_worker()
+    lab_b.tick()
+    assert lab_b.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+
+    recovered = _diagnose_silent_lab(lab_b, until_epoch=max(lab_b.run.now[0], runner_time) + 10.0)
+    recovered_claude = recovered.runners["claude-cloud"]
+    provider_iso = _iso_utc_epoch(runner_time)
+    assert recovered_claude.stop_reply_counts == expected_counts
+    assert len(recovered_claude.attempt_stop_replies) == 1
+    assert recovered_claude.attempt_stop_replies[0].reply_class == reply_class
+    assert recovered_claude.attempt_stop_replies[0].observed_at == provider_iso
+    assert recovered_claude.attempt_stop_replies[0].observed_at != _iso_utc_epoch(rebuilt_now)
+    assert f"class={reply_class} observed_at={provider_iso}" in render_text(recovered)
+    assert report_to_dict(recovered)["runners"]["claude-cloud"]["attempt_stop_replies"][0]["observed_at"] == provider_iso
+
+
+def test_stop_survival_local_marker_alone_is_unknown(tmp_path: Path) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path, adapter_clock=[6000.0])
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+
+    adapter.end(agent_id)
+    lab.run.now[0] += 300
+    lab.tick()
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+
+    report = _diagnose_silent_lab(lab)
+    claude = report.runners["claude-cloud"]
+    expected_counts = {cls: (1 if cls == "unknown" else 0) for cls in STOP_REPLY_CLASSES}
+    assert claude.stop_reply_counts == expected_counts
+    assert len(claude.attempt_stop_replies) == 1
+    row = claude.attempt_stop_replies[0]
+    assert row.attempt == 1
+    assert row.outcome == "no-result"
+    assert row.reply_class == "unknown"
+    assert row.observed_at is None
+    text = render_text(report)
+    assert "    stop replies: unknown=1/1" in text
+    assert f"    stop reply: attempt=1 class=unknown observed_at=unknown stage={row.stage} outcome=no-result" in text
+    assert report_to_dict(report)["runners"]["claude-cloud"]["attempt_stop_replies"][0]["observed_at"] is None
+
+
+def test_stop_survival_older_records_unknown() -> None:
+    claude = {"runner": "claude-cloud"}
+    observations = [
+        *_attempt_obs("legacy-6", 10, 310, "timed-out", "no-result-in-time", slice=0, **claude),
+        *_attempt_obs("observer-7", 20, 320, "timed-out", "no-result-in-time", slice=1, **claude),
+        *_attempt_obs("current-8", 30, 330, "timed-out", "no-result-in-time", slice=2, **claude),
+        *_attempt_obs("unobserved", 40, 340, "timed-out", "no-result-in-time", slice=3, **claude),
+        *_attempt_obs("malformed-stop", 50, 350, "timed-out", "no-result-in-time", slice=4, **claude),
+    ]
+    rec_6 = _progress_record("legacy-6", milestones={"RUNNER_ACCEPTED": 10}, legacy=True, **claude)
+    rec_7 = _progress_record("observer-7", milestones={"RUNNER_ACCEPTED": 20}, observer="unavailable", **claude)
+    rec_8 = {
+        **_progress_record("current-8", milestones={"RUNNER_ACCEPTED": 30}, observer="unavailable", **claude),
+        "activity_observable": False,
+    }
+    assert set(rec_6.keys()) == LEGACY_SERIALIZED_KEYS
+    assert len(rec_7.keys()) == 7
+    assert set(rec_8.keys()) == SERIALIZED_KEYS
+
+    malformed_base = {
+        **_progress_record("malformed-stop", milestones={"RUNNER_ACCEPTED": 50}, observer="unavailable", **claude),
+        "activity_observable": False,
+    }
+    malformed_records = [
+        {**malformed_base, "stop_reply": "acknowledged"},
+        {**malformed_base, "stop_observed_at": T + 350},
+        {**malformed_base, "stop_reply": "bogus", "stop_observed_at": T + 350},
+        {**malformed_base, "stop_reply": "acknowledged", "stop_observed_at": True},
+        {**malformed_base, "stop_reply": "acknowledged", "stop_observed_at": float("nan")},
+    ]
+    for bad in malformed_records:
+        assert _parse_progress_record(bad) is None
+
+    report = build_diagnosis(
+        observations,
+        [rec_6, rec_7, rec_8, *malformed_records],
+        repo=REPO,
+        since=SINCE,
+        until=UNTIL,
+    )
+    runner = report.runners["claude-cloud"]
+    assert runner.stop_reply_counts == {cls: (5 if cls == "unknown" else 0) for cls in STOP_REPLY_CLASSES}
+    assert len(runner.attempt_stop_replies) == 5
+    assert all(entry.reply_class == "unknown" and entry.observed_at is None for entry in runner.attempt_stop_replies)
+    unobserved_rows = [entry for entry in runner.attempt_stop_replies if entry.stage == "unobserved"]
+    assert len(unobserved_rows) == 2
+    assert all(entry.attempt is None for entry in unobserved_rows)
+    text = render_text(report)
+    assert "    stop replies: unknown=5/5" in text
+    assert "    stop reply: attempt=? class=unknown observed_at=unknown stage=unobserved outcome=no-result" in text
+
+
+def test_stop_survival_cutoff_masks_without_false_conflict() -> None:
+    observations = _launched(
+        "cutoff-lane", 10, "timed-out", "no-result-in-time", end=310, slice=1, runner="claude-cloud"
+    )
+    pre_stop = {
+        **_progress_record(
+            "cutoff-lane",
+            runner="claude-cloud",
+            milestones={"LAUNCH_CALLED": 10, "RUNNER_ACCEPTED": 11},
+            observer="unavailable",
+        ),
+        "activity_observable": False,
+    }
+    post_stop = {
+        **pre_stop,
+        "stop_reply": "already-ended",
+        "stop_observed_at": T + 310,
+    }
+
+    for records in ([pre_stop, post_stop], [post_stop, pre_stop]):
+        before = build_diagnosis(
+            observations,
+            records,
+            repo=REPO,
+            since=SINCE,
+            until=SINCE + timedelta(seconds=200),
+            slow_warning_seconds=60,
+            launch_spacing_seconds=30,
+        )
+        claude_before = before.runners["claude-cloud"]
+        assert claude_before.stop_reply_counts["unknown"] == 1
+        assert claude_before.stop_reply_counts["already-ended"] == 0
+        assert claude_before.attempt_stop_replies[0].reply_class == "unknown"
+        assert claude_before.attempt_stop_replies[0].observed_at is None
+        assert before.slow_warning is not None
+        assert before.slow_warning.status_counts["ambiguous"] == 0
+        assert before.launch_spacing is not None
+        for stratum in before.launch_spacing.providers["claude-cloud"].strata.values():
+            for cell in stratum.values():
+                assert "conflicting-progress" not in cell.timeout_stages
+
+        exact = build_diagnosis(
+            observations,
+            records,
+            repo=REPO,
+            since=SINCE,
+            until=SINCE + timedelta(seconds=310),
+        )
+        assert exact.runners["claude-cloud"].attempt_stop_replies[0].reply_class == "unknown"
+        assert exact.runners["claude-cloud"].attempt_stop_replies[0].observed_at is None
+
+        after = build_diagnosis(
+            observations,
+            records,
+            repo=REPO,
+            since=SINCE,
+            until=SINCE + timedelta(seconds=400),
+            slow_warning_seconds=60,
+            launch_spacing_seconds=30,
+        )
+        claude_after = after.runners["claude-cloud"]
+        assert claude_after.stop_reply_counts["already-ended"] == 1
+        assert claude_after.stop_reply_counts["unknown"] == 0
+        assert claude_after.attempt_stop_replies[0].reply_class == "already-ended"
+        assert claude_after.attempt_stop_replies[0].observed_at == _iso_utc_epoch(T + 310)
+        assert after.slow_warning is not None
+        assert after.slow_warning.status_counts["ambiguous"] == 0
+        assert after.launch_spacing is not None
+        for stratum in after.launch_spacing.providers["claude-cloud"].strata.values():
+            for cell in stratum.values():
+                assert "conflicting-progress" not in cell.timeout_stages
+
+    refused_early = {**pre_stop, "stop_reply": "refused", "stop_observed_at": T + 150}
+    mid = build_diagnosis(
+        observations,
+        [refused_early, post_stop],
+        repo=REPO,
+        since=SINCE,
+        until=SINCE + timedelta(seconds=200),
+    )
+    assert mid.runners["claude-cloud"].attempt_stop_replies[0].reply_class == "refused"
+    assert mid.runners["claude-cloud"].attempt_stop_replies[0].observed_at == _iso_utc_epoch(T + 150)
+
+
+def test_stop_survival_multi_attempt_order_independent() -> None:
+    observations = [
+        *_launched("lane-a1", 10, "timed-out", "no-result-in-time", end=310, slice=1, runner="claude-cloud"),
+        *[
+            {**row, "attempt": 2}
+            for row in _launched("lane-a2", 320, "timed-out", "no-result-in-time", end=620, slice=1, runner="claude-cloud")
+        ],
+        *_launched("lane-disagree", 100, "timed-out", "no-result-in-time", end=400, slice=2, runner="claude-cloud"),
+    ]
+    base_disagree = {
+        **_progress_record(
+            "lane-disagree",
+            runner="claude-cloud",
+            attempt=1,
+            milestones={"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 101},
+            observer="unavailable",
+        ),
+        "activity_observable": False,
+    }
+    progress = [
+        {
+            **_progress_record(
+                "lane-a1",
+                runner="claude-cloud",
+                attempt=1,
+                milestones={"LAUNCH_CALLED": 10, "RUNNER_ACCEPTED": 11},
+                observer="unavailable",
+            ),
+            "activity_observable": False,
+            "stop_reply": "acknowledged",
+            "stop_observed_at": T + 310,
+        },
+        {
+            **_progress_record(
+                "lane-a2",
+                runner="claude-cloud",
+                attempt=2,
+                milestones={"LAUNCH_CALLED": 320, "RUNNER_ACCEPTED": 321},
+                observer="unavailable",
+            ),
+            "activity_observable": False,
+            "stop_reply": "missing-session",
+            "stop_observed_at": T + 620,
+        },
+        {**base_disagree, "stop_reply": "acknowledged", "stop_observed_at": T + 400},
+        {**base_disagree, "stop_reply": "already-ended", "stop_observed_at": T + 400},
+    ]
+
+    expected = build_diagnosis(
+        observations,
+        progress,
+        repo=REPO,
+        since=SINCE,
+        until=UNTIL,
+        slow_warning_seconds=60,
+        launch_spacing_seconds=30,
+    )
+    claude = expected.runners["claude-cloud"]
+    assert claude.stop_reply_counts == {
+        "acknowledged": 1,
+        "already-ended": 0,
+        "missing-session": 1,
+        "refused": 0,
+        "unknown": 1,
+    }
+    assert claude.attempt_stop_replies == (
+        AttemptStopReply(
+            attempt=1,
+            outcome="no-result",
+            stage="accepted-observer-unavailable",
+            reply_class="acknowledged",
+            observed_at=_iso_utc_epoch(T + 310),
+        ),
+        AttemptStopReply(
+            attempt=2,
+            outcome="no-result",
+            stage="accepted-observer-unavailable",
+            reply_class="missing-session",
+            observed_at=_iso_utc_epoch(T + 620),
+        ),
+        AttemptStopReply(
+            attempt=1,
+            outcome="no-result",
+            stage="accepted-observer-unavailable",
+            reply_class="unknown",
+            observed_at=None,
+        ),
+    )
+    assert expected.slow_warning is not None
+    assert expected.slow_warning.status_counts["ambiguous"] == 0
+    assert expected.launch_spacing is not None
+    for stratum in expected.launch_spacing.providers["claude-cloud"].strata.values():
+        for cell in stratum.values():
+            assert "conflicting-progress" not in cell.timeout_stages
+
+    expected_text = render_text(expected)
+    expected_json = json.dumps(report_to_dict(expected), sort_keys=True)
+    for seed in range(8):
+        obs_copy = list(observations)
+        prog_copy = list(progress)
+        random.Random(seed).shuffle(obs_copy)
+        random.Random(seed + 100).shuffle(prog_copy)
+        actual = build_diagnosis(
+            obs_copy,
+            prog_copy,
+            repo=REPO,
+            since=SINCE,
+            until=UNTIL,
+            slow_warning_seconds=60,
+            launch_spacing_seconds=30,
+        )
+        assert actual == expected
+        assert render_text(actual) == expected_text
+        assert json.dumps(report_to_dict(actual), sort_keys=True) == expected_json
+
+
+def test_stop_survival_output_redacted(tmp_path: Path) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path / "lab", adapter_clock=[9000.0])
+    lab.tick()
+    [(lab_lane_id, lab_agent_id, lab_head)] = lab.run.rows(
+        "SELECT lane_id, agent_id, commit_sha FROM qa_lanes"
+    )
+    stderr_canary = "stderr-canary-secret-token-7741"
+    link_canary = "https://private.invalid/session/secret-99"
+    (adapter._state / "next_stop_err").write_text(
+        f"Error: session {lab_agent_id} not found ({stderr_canary} {link_canary})\n",
+        encoding="utf-8",
+    )
+    lab.run.now[0] += 300
+    lab.tick()
+
+    lab_report = _diagnose_silent_lab(lab)
+    assert lab_report.runners["claude-cloud"].stop_reply_counts["missing-session"] == 1
+    lab_dict = report_to_dict(lab_report)
+    lab_output = render_text(lab_report) + "\n" + json.dumps(lab_dict, sort_keys=True)
+    for canary in (lab_lane_id, lab_agent_id, stderr_canary, link_canary):
+        assert canary not in lab_output
+    assert lab_head not in json.dumps(lab_dict["runners"], sort_keys=True)
+
+    canary_lane = "lane-canary-secret-99"
+    canary_agent = "session-canary-secret-42"
+    canary_head = "deadbeef" * 5
+    canary_pr = 987654
+    observations = _attempt_obs(
+        canary_lane,
+        10,
+        310,
+        "timed-out",
+        "no-result-in-time",
+        runner="claude-cloud",
+        head=canary_head,
+        pr=canary_pr,
+        extra={"agent_id": canary_agent},
+    )
+    progress = [
+        LaneProgress(
+            attempt=Attempt(lane_id=canary_lane, run_id="run-canary-secret", attempt=1, runner="claude-cloud"),
+            reached=Milestone.RUNNER_ACCEPTED,
+            observed={Milestone.LAUNCH_CALLED: T + 10, Milestone.RUNNER_ACCEPTED: T + 11},
+            activity_observable=False,
+            observer="unavailable",
+            stop=StopReply("missing-session", T + 310),
+        )
+    ]
+    report = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+    assert report.runners["claude-cloud"].stop_reply_counts["missing-session"] == 1
+    combined = render_text(report) + "\n" + json.dumps(report_to_dict(report), sort_keys=True)
+    for canary in (canary_lane, canary_agent, canary_head, str(canary_pr), "run-canary-secret", stderr_canary, link_canary):
+        assert canary not in combined
