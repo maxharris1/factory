@@ -30,7 +30,7 @@ from lib.qa_lane_diagnosis import (
     replay_recovery,
     report_to_dict,
 )
-from lib.qa_lane_progress import Attempt, Milestone, ProgressRecorder
+from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ProgressRecorder
 from lib.qa_recovery import QaFailure
 
 REPO = "acme/app"
@@ -2108,6 +2108,7 @@ def test_launch_spacing_cli_is_opt_in_offline_deterministic_and_redacted(tmp_pat
         spaced = [run(*base, "--launch-spacing-seconds", "30") for _ in range(2)]
         spaced_json = [run(*base, "--launch-spacing-seconds", "30", "--format", "json") for _ in range(2)]
         db_json = run(*window, "--db", str(db_file), "--launch-spacing-seconds", "30", "--format", "json")
+        pooled_db = run(*window, "--db", str(db_file), "--launch-spacing-seconds", "30", "--pool-breakdown")
         rejected = [
             subprocess.run([*base, "--launch-spacing-seconds", bad], capture_output=True, text=True, check=False)
             for bad in ("0", "-5", "nan", "inf")
@@ -2130,7 +2131,7 @@ def test_launch_spacing_cli_is_opt_in_offline_deterministic_and_redacted(tmp_pat
     assert "    head/later-in-group 1: failed=1" in section
     assert "    head/isolated 2: reported=2" in section
     for secret in ("lane-secret", "agent-secret", str(secret_pr), secret_head, "secret-reason-text", "agent-1"):
-        assert secret not in spaced[0] + spaced_json[0] + db_json
+        assert secret not in spaced[0] + spaced_json[0] + db_json + pooled_db
 
     payload = json.loads(spaced_json[0])
     assert {k: v for k, v in payload.items() if k != "launch_spacing"} == json.loads(plain_json)
@@ -2170,12 +2171,13 @@ def _nine_launches():
         *_launched("b-reported", 100, "reported", end=150, slice=1, repo=OTHER_REPO, **claude),
         *_launched("b-timeout", 200, "timed-out", "handover-timeout", end=250, slice=2, repo=OTHER_REPO, **claude),
         *_launched("b-base", 300, "reported", end=350, slice=2, kind="base-check", repo=OTHER_REPO, **claude),
-        *_launched("b-active", 400, slice=4, repo=OTHER_REPO, **claude),
+        *_launched("b-active", 100, slice=4, repo=OTHER_REPO, **claude),
     ]
     progress = [
         _progress_record("a-timeout", milestones={k: 200 + v for k, v in accepted.items()}, **claude),
         _progress_record(
-            "b-timeout", milestones={"LAUNCH_CALLED": 200, "RUNNER_ACCEPTED": 202, "CHECKPOINT": 220}, **claude,
+            "b-timeout", milestones={"LAUNCH_CALLED": 200, "RUNNER_ACCEPTED": 202, "CHECKPOINT": 220},
+            observer="unavailable", **claude,
         ),
     ]
     return app + other, progress
@@ -2188,9 +2190,50 @@ def _pool_report(observations, progress, repo):
     )
 
 
+def _member_replay():
+    observations, progress = _nine_launches()
+    observations.extend(_launched("a-cursor", 100, "reported", end=150))
+    for row in observations:
+        row["head"] = "feedface" * 5
+    claude = {"runner": "claude-cloud"}
+    progress.extend([
+        _progress_record("a-reported", milestones={"RUNNER_ACCEPTED": 102}, **claude),
+        _progress_record("a-recovery", milestones={"RUNNER_ACCEPTED": 302}, attempt=2, **claude),
+        _progress_record("a-cursor", milestones={"RUNNER_ACCEPTED": 102}),
+        _progress_record("b-reported", milestones={"RUNNER_ACCEPTED": 102}, **claude),
+        _progress_record("b-base", milestones={"RUNNER_ACCEPTED": 302}, **claude),
+    ])
+    labels = {
+        "a-reported": "b012345678.1111111111", "a-recovery": "b012345678.1111111111",
+        "a-timeout": "b012345678.2222222222", "a-cursor": "0000000000.3333333333",
+        "b-reported": "a012345678.2222222222", "b-base": "c012345678.2222222222",
+        "b-timeout": "0000000000.4444444444",
+    }
+    for record in progress:
+        record.update(activity_observable=True, pool_member=labels[record["lane_id"]])
+    return observations, progress
+
+
 def _summed(tables, field):
     keys = ("settled", "reported", "timed_out", "failed", "cancelled", "active", "unknown")
     return {k: sum(getattr(getattr(t, field), k) for t in tables) for k in keys}
+
+
+def _assert_pool_totals(provider, spacing):
+    tables = [table for buckets in provider.strata.values() for table in buckets.values()]
+    assert {t.provider_confirmed_start for t in [provider.totals, *tables]} == {"unknown"}
+    for field, count in (("launches", spacing.in_window_attempts), ("accepted", spacing.accepted_attempts)):
+        total = getattr(provider.totals, field)
+        assert total.settled + total.cancelled + total.active + total.unknown == count
+        assert _summed(tables, field) == _summed([provider.totals], field)
+        for split, expected in total.timeouts.items():
+            assert sum(getattr(t, field).timeouts[split] for t in tables) == expected
+    cells = [cell for kind in ("head", "base-check") for cell in spacing.strata[kind].values()]
+    accepted = provider.totals.accepted
+    for outcome in SPACING_OUTCOMES:
+        assert sum(c.outcomes[outcome] for c in cells) == getattr(accepted, outcome.replace("-", "_"))
+    for split, count in accepted.timeouts.items():
+        assert sum(c.timeouts[split] for c in cells) == count
 
 
 def test_pool_breakdown_reconciles_launches_and_acceptances_across_projects():
@@ -2213,16 +2256,8 @@ def test_pool_breakdown_reconciles_launches_and_acceptances_across_projects():
     assert (other.launches.reported, other.launches.settled, other.launches.active) == (2, 3, 1)
 
     for repo, report in reports.items():
-        spacing = report.launch_spacing.providers["claude-cloud"]
         provider = providers[repo]
-        launched = provider.totals.launches
-        assert launched.settled + launched.cancelled + launched.active + launched.unknown == spacing.in_window_attempts
-        accepted = provider.totals.accepted
-        assert accepted.settled + accepted.cancelled + accepted.active + accepted.unknown == spacing.accepted_attempts
-        tables = [table for buckets in provider.strata.values() for table in buckets.values()]
-        assert _summed(tables, "launches") == _summed([provider.totals], "launches")
-        assert _summed(tables, "accepted") == _summed([provider.totals], "accepted")
-        assert {t.provider_confirmed_start for t in [provider.totals, *tables]} == {"unknown"}
+        _assert_pool_totals(provider, report.launch_spacing.providers["claude-cloud"])
         assert all(set(buckets) == {"unknown"} for buckets in provider.strata.values())
 
     strata = providers[REPO].strata
@@ -2267,8 +2302,83 @@ def test_pool_breakdown_puts_an_unnumbered_later_attempt_in_retry_unknown():
     assert strata["head-environment-retry"]["unknown"].launches.rate is None
 
 
+def test_pool_breakdown_second_project_cannot_change_or_reveal_the_first():
+    observations, progress = _member_replay()
+    app = [row for row in observations if row["repo"] == REPO]
+    alone = _pool_report(app, [p for p in progress if p["lane_id"].startswith("a-")], REPO)
+    report = _pool_report(observations, iter(progress), REPO)
+    assert report_to_dict(report) == report_to_dict(alone)
+    assert render_text(report) == render_text(alone)
+    providers = report.pool_breakdown.providers
+    strata = providers["claude-cloud"].strata
+    first = strata["head-first-assignment"]
+    assert first["pool-1/member-1"].accepted.reported == 1
+    assert first["pool-1/member-2"].accepted.timeouts["before-checkpoint"] == 1
+    assert first["unknown"].launches.failed == 1
+    assert first["unknown"].accepted.failed == 0
+    assert strata["head-environment-retry"]["pool-1/member-1"].accepted.reported == 1
+    assert providers["cursor-cloud"].strata["head-first-assignment"]["unknown"].accepted.reported == 1
+    output = render_text(report) + json.dumps(report_to_dict(report))
+    assert "head-first-assignment/pool-1/member-2 accepted" in output
+    private_values = {OTHER_REPO, app[0]["head"], "run-1", "pool-2", "refused", "winner", "ranking"}
+    private_values.update(row["lane_id"] for row in observations)
+    private_values.update(part for p in progress for part in p["pool_member"].split("."))
+    for private in private_values:
+        assert private not in output
+
+
+def test_pool_breakdown_replay_groups_reconcile_with_ungrouped_spacing():
+    observations, progress = _member_replay()
+    for repo in (REPO, OTHER_REPO):
+        report = _pool_report(observations, progress, repo)
+        reverse = _pool_report(observations[::-1], progress[::-1], repo)
+        assert report_to_dict(report) == report_to_dict(reverse)
+        assert render_text(report) == render_text(reverse)
+        spacing = report.launch_spacing.providers
+        assert report.pool_breakdown.providers.keys() == spacing.keys()
+        for runner, provider in report.pool_breakdown.providers.items():
+            _assert_pool_totals(provider, spacing[runner])
+        claude = spacing["claude-cloud"]
+        if repo == REPO:
+            assert claude.strata["head"]["isolated"].timeouts["before-checkpoint"] == 1
+        else:
+            assert claude.status_counts["tied"] == 2
+            strata = report.pool_breakdown.providers["claude-cloud"].strata
+            first = strata["head-first-assignment"]
+            assert first["pool-1/member-1"].accepted.reported == 1
+            assert first["unknown"].accepted.timeouts["after-checkpoint"] == 1
+            assert strata["base-check"]["pool-2/member-1"].accepted.reported == 1
+
+
+def test_pool_breakdown_requires_agreed_linkage_without_changing_timeout_evidence():
+    observations, progress = _member_replay()
+    timeout = next(p for p in progress if p["lane_id"] == "a-timeout")
+    typed = LaneProgress(
+        Attempt("a-timeout", "run-1", 1, "claude-cloud"), Milestone.RUNNER_ACCEPTED,
+        {Milestone.LAUNCH_CALLED: T + 200, Milestone.RUNNER_ACCEPTED: T + 202}, pool_member=timeout["pool_member"],
+    )
+
+    def first(records):
+        report = _pool_report(observations, records, REPO)
+        return report.pool_breakdown.providers["claude-cloud"].strata["head-first-assignment"]
+
+    assert first([typed, timeout])["pool-1/member-1"].accepted.timed_out == 1
+    invalid = dict(timeout, pool_member="private-value")
+    assert first([invalid])["unknown"].accepted.timed_out == 1
+    for variant in (replace(typed, pool_member=None), invalid, dict(timeout, pool_member="b012345678.1111111111")):
+        for records in ([typed, variant], [variant, typed]):
+            assert first(records)["unknown"].accepted.timeouts["before-checkpoint"] == 1
+    future = replace(typed, observed={Milestone.RUNNER_ACCEPTED: T + 1000})
+    assert first([future])["unknown"].accepted.timed_out == 1
+    assert first([typed, dict(timeout, run_id="another-run")])["unknown"].accepted.timed_out == 1
+    for row in observations:
+        if row["lane_id"] == "a-timeout":
+            row["run_id"] = "another-run"
+    assert first([typed])["unknown"].accepted.timed_out == 1
+
+
 def test_pool_breakdown_is_opt_in_and_needs_launch_spacing(tmp_path: Path):
-    observations, progress = _nine_launches()
+    observations, progress = _member_replay()
     assert build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL).pool_breakdown is None
     with pytest.raises(eval_lane_health.EvalLaneHealthError, match="launch spacing"):
         build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL, pool_breakdown=True)
@@ -2292,7 +2402,23 @@ def test_pool_breakdown_is_opt_in_and_needs_launch_spacing(tmp_path: Path):
     assert "pool_breakdown" not in json.loads(spaced.stdout)
     payload = json.loads(pooled.stdout)
     assert {k: v for k, v in payload.items() if k != "pool_breakdown"} == json.loads(spaced.stdout)
-    assert payload["pool_breakdown"]["providers"]["claude-cloud"]["totals"]["accepted"]["settled"] == 3
+    claude = payload["pool_breakdown"]["providers"]["claude-cloud"]
+    assert claude["totals"]["accepted"]["settled"] == 3
+    assert "pool-1/member-2" in claude["strata"]["head-first-assignment"]
     assert "Pool breakdown (opt-in)" in pooled_text.stdout
+    assert "pool-1/member-2" in pooled_text.stdout
     assert rejected.returncode == 2
     assert "--pool-breakdown requires --launch-spacing-seconds" in rejected.stderr
+
+    def default_outputs():
+        return [
+            subprocess.check_output([*base, *args, "--format", fmt])
+            for args in ((), ("--launch-spacing-seconds", "30"))
+            for fmt in ("text", "json")
+        ]
+
+    defaults = default_outputs()
+    for record in progress:
+        del record["pool_member"]
+    progress_file.write_text(json.dumps(progress), encoding="utf-8")
+    assert default_outputs() == defaults

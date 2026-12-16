@@ -28,6 +28,7 @@ from lib.eval_lane_health import (
 )
 from lib.qa_attribution import Check, LaneChecks, Role, ScenarioResult, attribute_failure
 from lib.qa_lane_progress import (
+    POOL_MEMBER,
     Attempt,
     LaneProgress,
     Milestone,
@@ -38,6 +39,7 @@ from lib.qa_lane_progress import (
 from lib.qa_recovery import Action, QaFailure, recommend
 
 _ProgressEntry = tuple[Attempt, dict[Milestone, float], bool | None, ObserverState | None]
+_PoolOutcome = tuple[str, str | None, bool]
 
 STAGES: tuple[str, ...] = (
     "no-runner-response",
@@ -494,16 +496,26 @@ def _parse_progress_record(
 
 def _progress_variants(
     progress_records: Iterable[LaneProgress | Mapping[str, object]],
-) -> dict[tuple[str, str], list[_ProgressEntry]]:
+    *,
+    pool_breakdown: bool,
+) -> tuple[dict[tuple[str, str], list[_ProgressEntry]], dict[tuple[str, str], str | None]]:
     variants: dict[tuple[str, str], list[_ProgressEntry]] = {}
+    members: dict[tuple[str, str], str | None] = {}
     for raw in progress_records:
         parsed = _parse_progress_record(raw)
         if parsed is None:
             continue
-        seen = variants.setdefault((parsed[0].lane_id, parsed[0].runner), [])
+        attempt = parsed[0]
+        key = (attempt.lane_id, attempt.runner)
+        if pool_breakdown and attempt.runner == "claude-cloud":
+            value = raw.pool_member if isinstance(raw, LaneProgress) else raw.get("pool_member")
+            label = value if isinstance(value, str) and POOL_MEMBER.fullmatch(value) else None
+            if members.setdefault(key, label) != label:
+                members[key] = None
+        seen = variants.setdefault(key, [])
         if parsed not in seen:
             seen.append(parsed)
-    return variants
+    return variants, members
 
 
 def _agreed_progress(
@@ -1008,10 +1020,53 @@ def _reconciled(attempts: Sequence[tuple[str, str | None]]) -> Reconciled:
     )
 
 
-def _outcome_table(attempts: Sequence[tuple[str, str | None, bool]]) -> OutcomeTable:
+def _outcome_table(attempts: Sequence[_PoolOutcome]) -> OutcomeTable:
     return OutcomeTable(
         launches=_reconciled([(outcome, stage) for outcome, stage, _ in attempts]),
         accepted=_reconciled([(outcome, stage) for outcome, stage, accepted in attempts if accepted]),
+    )
+
+
+def _accepting_member(
+    label: str | None, entry: _ProgressEntry | None, observations: Iterable[dict],
+) -> str | None:
+    if label is None or entry is None:
+        return None
+    attempt, observed, _, observer = entry
+    if observer != "available" or Milestone.RUNNER_ACCEPTED not in observed:
+        return None
+    for row in observations:
+        if row["runner"] == attempt.runner and (
+            row.get("run_id") not in (None, attempt.run_id) or row.get("attempt") not in (None, attempt.attempt)
+        ):
+            return None
+    return label
+
+
+def _provider_pool_breakdown(rows: Sequence[tuple[str, str | None, _PoolOutcome]]) -> ProviderPoolBreakdown:
+    pools: dict[str, set[str]] = defaultdict(set)
+    for _, label, _ in rows:
+        if label is not None:
+            scope, _ = label.split(".")
+            pools[scope].add(label)
+    aliases = {
+        label: f"pool-{i}/member-{j}"
+        for i, scope in enumerate(sorted(pools), 1)
+        for j, label in enumerate(sorted(pools[scope]), 1)
+    }
+    strata: dict[str, dict[str, list[_PoolOutcome]]] = defaultdict(lambda: defaultdict(list))
+    for stratum, label, outcome in rows:
+        bucket = aliases[label] if label is not None else "unknown"
+        strata[stratum][bucket].append(outcome)
+    return ProviderPoolBreakdown(
+        totals=_outcome_table([outcome for _, _, outcome in rows]),
+        strata={
+            stratum: {
+                bucket: _outcome_table(group)
+                for bucket, group in sorted(strata.get(stratum, {"unknown": []}).items())
+            }
+            for stratum in (*POOL_STRATA, *sorted(set(strata) - set(POOL_STRATA)))
+        },
     )
 
 
@@ -1019,6 +1074,7 @@ def _assess_pool_breakdown(
     attempts: Sequence[_ResolvedAttempt],
     by_lane: Mapping[str, Mapping[str, dict]],
     progress: Mapping[tuple[str, str], list[_ProgressEntry]],
+    members: Mapping[tuple[str, str], str | None],
     since: datetime,
     until: datetime,
     activity_observable_runners: frozenset[str],
@@ -1026,28 +1082,22 @@ def _assess_pool_breakdown(
     start, stop = _epoch(since), _epoch(until)
     agreed = _agreed_progress(progress, at=math.nextafter(stop, -math.inf))
     firsts = _first_attempts(attempts, by_lane, progress)
-    rows: dict[str, dict[str, list[tuple[str, str | None, bool]]]] = defaultdict(lambda: defaultdict(list))
+    rows: dict[str, list[tuple[str, str | None, _PoolOutcome]]] = defaultdict(list)
     for attempt in attempts:
         if attempt.runner not in ("claude-cloud", "cursor-cloud"):
             continue
         if attempt.start is None or not start <= attempt.start < stop:
             continue
-        entries = progress.get((attempt.id, attempt.runner), [])
-        _, accepted = _launch_evidence(attempt, by_lane[attempt.id].values(), entries, stop)
+        key = (attempt.id, attempt.runner)
+        entries = progress.get(key, [])
+        observations = by_lane[attempt.id].values()
+        _, accepted = _launch_evidence(attempt, observations, entries, stop)
         outcome, stage = _spacing_outcome(attempt, agreed, stop, activity_observable_runners)
-        stratum = _retry_stratum(attempt, firsts, by_lane[attempt.id].values(), entries)
-        rows[attempt.runner][stratum].append((outcome, stage, accepted))
+        stratum = _retry_stratum(attempt, firsts, observations, entries)
+        label = _accepting_member(members.get(key), agreed.get(key), observations)
+        rows[attempt.runner].append((stratum, label, (outcome, stage, accepted)))
 
-    providers = {
-        runner: ProviderPoolBreakdown(
-            totals=_outcome_table([row for stratum in strata.values() for row in stratum]),
-            strata={
-                stratum: {"unknown": _outcome_table(strata[stratum])}
-                for stratum in (*POOL_STRATA, *sorted(set(strata) - set(POOL_STRATA)))
-            },
-        )
-        for runner, strata in sorted(rows.items())
-    }
+    providers = {runner: _provider_pool_breakdown(group) for runner, group in sorted(rows.items())}
     return PoolBreakdownReport(_iso_utc(since), _iso_utc(until), providers)
 
 
@@ -1420,7 +1470,7 @@ def build_diagnosis(
             lanes.setdefault(attempt.lane, []).append(attempt)
 
     reconciliation = _reconcile(census, lanes)
-    progress_variants = _progress_variants(progress_records)
+    progress_variants, members = _progress_variants(progress_records, pool_breakdown=pool_breakdown)
     progress_index = _agreed_progress(progress_variants)
     observable_runners = frozenset(activity_observable_runners)
 
@@ -1618,7 +1668,7 @@ def build_diagnosis(
             )
         ),
         pool_breakdown=(
-            _assess_pool_breakdown(resolved, by_lane, progress_variants, since, until, observable_runners)
+            _assess_pool_breakdown(resolved, by_lane, progress_variants, members, since, until, observable_runners)
             if pool_breakdown
             else None
         ),
