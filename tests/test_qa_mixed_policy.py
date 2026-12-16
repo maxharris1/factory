@@ -1,20 +1,31 @@
+import inspect
+import json
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from dataclasses import FrozenInstanceError, replace
+from itertools import permutations
 
 import pytest
 
 from lib import routing_settings
 from lib.factory_md import QaAllocation, QaConfig, QaLane, QaRunner
 from lib.qa_mixed_policy import (
+    MIXED_QA_RUNNERS,
     ProjectMixOptIn,
     ProviderReadiness,
     QaProfile,
+    StagedAllocationCandidate,
+    _select_from_draw,
+    decide_mixed_qa_runner,
+    preview_distribution,
     read_saved_qa_mix,
     saved_mix_from_live_routing,
     stage_mixed_allocation,
     verify_candidate,
 )
+from lib.qa_runner_policy import MAX_RECORD_LENGTH, MAX_UNIT_LENGTH
 from lib.role_router import ReviewShare, ShareTable, central_routing
 
 PROFILES = (
@@ -228,3 +239,150 @@ def test_policy_1_two_provider_save_is_not_a_three_provider_proposal(inputs):
     result = stage_mixed_allocation(**inputs)
     assert result.candidate is None
     assert any(r.provider == "gemini-cloud" and r.field == "shares" for r in result.refusals)
+
+
+@pytest.fixture
+def candidate(inputs):
+    return stage_mixed_allocation(**inputs).candidate
+
+
+@pytest.mark.parametrize(("ticket", "draw", "runner", "assignment_id"), [
+    ("1", "a32fbb263eb6833d", "cursor-cloud", "9be61156e8ac20f9"),
+    ("2", "c679cdad684cc951", "gemini-cloud", "66028d7d6c4ab9b0"),
+    ("3", "1bae1a2d20a1ac35", "claude-cloud", "6f1986108be61091"),
+    ("APP-29", "2fdc00a8cdd0fad1", "claude-cloud", "345ff56843e7d0d8"),
+    ("10000", "d2c48bc60fa55210", "gemini-cloud", "f75d2c8aaab8ed22"),
+])
+def test_policy_2_fixed_vectors(candidate, ticket, draw, runner, assignment_id):
+    decision = decide_mixed_qa_runner(candidate, " ORG/Repo ", f" {ticket} ")
+    assert decision.policy_version == "qa-mixed-alloc/v1:s1:r7:0a7f97812f695ffd"
+    assert decision.unit == f"org/repo#{ticket}"
+    assert decision.selected == runner
+    assert decision.assignment_id == assignment_id
+    record = decision.record()
+    assert record["draw"] == draw
+    profile = next(p for p in PROFILES if p.provider == runner)
+    assert record["selected"] == {
+        "runner": runner, "environment": candidate.allowed_environments[runner],
+        "model": profile.model, "effort": profile.effort,
+    }
+    assert record["fallbacks"] == [p.provider for p in PROFILES if p.provider != runner]
+    assert json.loads(json.dumps(record, allow_nan=False)) == record
+
+
+def test_policy_2_record_and_repo_limits(candidate):
+    ticket = "1" * (MAX_UNIT_LENGTH - len("org/repo#"))
+    decision = decide_mixed_qa_runner(candidate, candidate.repo, ticket)
+    assert len(json.dumps(decision.record())) <= MAX_RECORD_LENGTH
+    with pytest.raises(ValueError):
+        decide_mixed_qa_runner(candidate, candidate.repo, ticket + "1")
+    with pytest.raises(ValueError):
+        decide_mixed_qa_runner(candidate, "other/repo", "1")
+    with pytest.raises(ValueError):
+        replace(decision, model="x" * MAX_RECORD_LENGTH).record()
+
+
+@pytest.mark.parametrize(("weights", "cut", "before", "at"), [
+    ((30, 40, 30), 30, "claude-cloud", "cursor-cloud"),
+    ((30, 40, 30), 70, "cursor-cloud", "gemini-cloud"),
+    ((0, 50, 50), 50, "cursor-cloud", "gemini-cloud"),
+    ((25, 0, 75), 25, "claude-cloud", "gemini-cloud"),
+    ((75, 25, 0), 75, "claude-cloud", "cursor-cloud"),
+])
+def test_policy_2_exact_thresholds(weights, cut, before, at):
+    allocation = tuple(zip(MIXED_QA_RUNNERS, weights, strict=True))
+    scale = 1 << 64
+    boundary = (scale * cut + 99) // 100
+    eligible = [name for name, weight in allocation if weight]
+    assert _select_from_draw(0, allocation) == eligible[0]
+    assert _select_from_draw(boundary - 1, allocation) == before
+    assert _select_from_draw(boundary, allocation) == at
+    assert _select_from_draw(boundary + 1, allocation) == at
+    assert _select_from_draw(scale - 1, allocation) == eligible[-1]
+
+
+@pytest.mark.parametrize("winner", MIXED_QA_RUNNERS)
+def test_policy_2_zero_weight_stays_in_fallbacks(inputs, winner):
+    shares = tuple((name, 100 if name == winner else 0) for name in MIXED_QA_RUNNERS)
+    inputs["saved_mix"] = replace(inputs["saved_mix"], shares=shares)
+    staged = stage_mixed_allocation(**inputs).candidate
+    decision = decide_mixed_qa_runner(staged, staged.repo, "42")
+    assert decision.selected == winner
+    assert decision.fallbacks == tuple(name for name, weight in shares if not weight)
+    for draw in (0, (1 << 64) - 1):
+        assert _select_from_draw(draw, shares) == winner
+
+
+TICKETS = tuple(map(str, range(1, 10_001)))
+
+
+def test_policy_2_all_provider_orders_and_aliases(inputs, candidate):
+    expected = [decide_mixed_qa_runner(candidate, candidate.repo, t).selected for t in TICKETS]
+    weights = dict(candidate.weights)
+    for order in permutations(PROFILES):
+        shares = tuple((f" {p.harness.upper()} ", weights[p.provider]) for p in order)
+        profiles = tuple(replace(p, provider=p.harness) for p in order)
+        saved = replace(inputs["saved_mix"], shares=shares, profiles=profiles)
+        envs = {p.provider.upper(): candidate.allowed_environments[p.provider] for p in order}
+        ready = tuple(replace(READY[PROFILES.index(p)], provider=p.harness) for p in order)
+        staged = stage_mixed_allocation(
+            **dict(inputs, saved_mix=saved, opt_in=replace(OPT_IN, allowed_environments=envs), readiness=ready)
+        ).candidate
+        assert staged == candidate
+        assert [decide_mixed_qa_runner(staged, " ORG/REPO ", f" {t} ").selected for t in TICKETS] == expected
+
+
+def test_policy_2_reconstruct_in_fresh_processes(candidate):
+    payload = json.dumps(candidate.to_record(), sort_keys=True)
+    restored = StagedAllocationCandidate.from_record(json.loads(payload))
+    assert restored == candidate
+    expected = [decide_mixed_qa_runner(candidate, candidate.repo, t).selected for t in TICKETS]
+    script = """
+import json, sys
+from lib.qa_mixed_policy import StagedAllocationCandidate, decide_mixed_qa_runner
+candidate = StagedAllocationCandidate.from_record(json.load(sys.stdin))
+print(json.dumps([decide_mixed_qa_runner(candidate, candidate.repo, str(i)).selected for i in range(1, 10001)]))
+"""
+    for seed in ("1", "314159"):
+        result = subprocess.run(
+            [sys.executable, "-c", script], input=payload, text=True, capture_output=True,
+            check=True, env={"PYTHONHASHSEED": seed},
+        )
+        assert json.loads(result.stdout) == expected
+
+
+def test_policy_2_reconstruction_keeps_version_bound_to_canonical_policy(candidate):
+    record = candidate.to_record()
+    record["weights"].reverse()
+    record["profiles"].reverse()
+    assert StagedAllocationCandidate.from_record(record) == candidate
+    record["weights"][0][1] += 1
+    record["weights"][1][1] -= 1
+    with pytest.raises(ValueError, match="version"):
+        StagedAllocationCandidate.from_record(record)
+
+
+def test_policy_2_lanes_retries_and_later_heads_share_one_unit(candidate):
+    assert tuple(inspect.signature(decide_mixed_qa_runner).parameters) == ("candidate", "repo", "ticket")
+    runs = [
+        ("org/repo", "1", "head-a", 1, 1),
+        ("Org/Repo", " 1 ", "head-a", 2, 1),
+        ("org/repo", "1", "head-a", 1, 2),
+        (" ORG/REPO ", "1", "head-b", 1, 1),
+    ]
+    decisions = [decide_mixed_qa_runner(candidate, repo, ticket) for repo, ticket, *_ in runs]
+    assert decisions == [decisions[0]] * len(runs)
+    preview = preview_distribution(candidate, (run[:2] for run in runs))
+    assert preview.total == 1
+    assert preview.requested == candidate.weights
+    assert dict(preview.observed) == {"claude-cloud": 0, "cursor-cloud": 100, "gemini-cloud": 0}
+
+
+def test_policy_2_batch_reports_actual_draws_without_quotas(candidate):
+    preview = preview_distribution(candidate, ((candidate.repo, t) for t in TICKETS))
+    assert preview.total == 10_000
+    assert preview.requested == candidate.weights
+    assert dict(preview.counts) == {"claude-cloud": 3076, "cursor-cloud": 3988, "gemini-cloud": 2936}
+    assert dict(preview.observed) == pytest.approx({"claude-cloud": 30.76, "cursor-cloud": 39.88, "gemini-cloud": 29.36})
+    empty = preview_distribution(candidate, [])
+    assert empty.total == 0 and not any(dict(empty.observed).values())
