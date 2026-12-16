@@ -3844,3 +3844,293 @@ def test_unattended_lane_without_origin_reaches_the_commit_and_stores_its_result
     assert (stored["status"], stored["commit"], stored["mismatches"]) == ("PASS", sha, [])
     lane = qa_evidence.lane_dir(tmp_path / "evidence", facts.repo, "42", facts.run_id, facts.lane)
     assert json.loads((lane / "result.json").read_bytes())["commit"] == sha
+
+
+def _observing_runner(
+    tmp_path: Path,
+    kind: str,
+    environments: EnvironmentMap,
+    states: AccountStateReader | None = None,
+    *,
+    run: RunCommand = _default_run,
+) -> tuple[ClaudeCloudRunner, Path]:
+    if kind == "local":
+        runner, state_dir = _runner(tmp_path, environments=environments, account_states=states, run=run)
+    else:
+        transport, state_dir = _bot_transport(tmp_path)
+        runner = _ssh_runner(tmp_path, transport, environments=environments)
+        runner._account_states = states
+    runner.config = replace(runner.config, pool_observation=True)
+    return runner, state_dir
+
+
+def _fresh(runner: ClaudeCloudRunner) -> ClaudeCloudRunner:
+    return ClaudeCloudRunner(
+        runner.config,
+        home=runner._home,
+        environ=runner._environ,
+        remote=runner._remote,
+        transport=runner._transport,
+        account_states=runner._account_states,
+    )
+
+
+def _markers_pool_member(runner: ClaudeCloudRunner, lane: Lane, launched: Launched) -> tuple[object, object]:
+    lane_record = json.loads(runner._lane_marker(lane.lane_id).read_text(encoding="utf-8"))
+    session_record = json.loads(runner._session_marker(launched.agent_id).read_text(encoding="utf-8"))
+    return lane_record.get("pool_member"), session_record.get("pool_member")
+
+
+def _synthetic_labels(runner: ClaudeCloudRunner, *accounts: str) -> dict[str, str]:
+    key = (runner.config.work_root / "pool-observation.key").read_bytes()
+    return claude_cloud._pool_labels(key, "acme/widgets", "qa-pool", accounts)
+
+
+def _set_limited(state_dir: Path, *limited: Path) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    mode = {"limited_config_dirs": [str(path) for path in limited]}
+    (state_dir / "mode.json").write_text(json.dumps(mode), encoding="utf-8")
+
+
+B_FIRST = {"syn_a": AccountState(score=0.1), "syn_b": AccountState(score=0.9)}
+A_FIRST = {"syn_a": AccountState(score=0.9), "syn_b": AccountState(score=0.1)}
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_pool_member_label_names_only_the_accepting_member(tmp_path: Path, kind: str) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _observing_runner(tmp_path, kind, _pool(syn_a=account_a, syn_b=account_b))
+        cases = {
+            "lane-direct-b": (_pool(syn_a=account_a, syn_b=account_b), B_FIRST, ()),
+            "lane-reversed-config": (_pool(syn_b=account_b, syn_a=account_a), B_FIRST, ()),
+            "lane-a-refused-then-b": (_pool(syn_a=account_a, syn_b=account_b), A_FIRST, (account_a,)),
+        }
+        served: dict[str, str | None] = {}
+        for lane_id, (pool, states, limited) in cases.items():
+            runner.config = replace(runner.config, environments=pool)
+            runner._account_states = _states(**states)
+            _set_limited(state_dir, *limited)
+            lane = _lane(lane_id, environment="qa-pool")
+            launched = runner.launch(lane)
+            served[lane_id] = launched.served_by
+            assert _markers_pool_member(runner, lane, launched) == (launched.served_by, launched.served_by)
+
+        assert _launch_accounts(state_dir) == [str(account_b), str(account_b), str(account_a), str(account_b)]
+        labels = _synthetic_labels(runner, "syn-a", "syn-b")
+        assert set(served.values()) == {labels["syn-b"]}
+        assert labels["syn-a"] != labels["syn-b"]
+        assert _claude_cloud_exec.POOL_MEMBER.fullmatch(labels["syn-b"])
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_pool_fallback_counts_one_launch_per_lane(tmp_path: Path, kind: str) -> None:
+    log: list[tuple[list[str], Mapping[str, str] | None]] = []
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _observing_runner(
+            tmp_path, kind, _pool(syn_a=account_a, syn_b=account_b), _states(**A_FIRST), run=_recording_run(log)
+        )
+        _set_limited(state_dir, account_a)
+        lane = _lane(environment="qa-pool")
+
+        prepare = _claude_cloud_exec._prepare_checkout
+        with mock.patch.object(_claude_cloud_exec, "_prepare_checkout", wraps=prepare) as prep:
+            first = runner.launch(lane)
+            again = runner.launch(lane)
+            adopted = _fresh(runner).launch(lane)
+
+        assert _launch_accounts(state_dir) == [str(account_a), str(account_b)]
+        if kind == "local":
+            assert _checkouts_prepared(log) == 1
+        else:
+            assert prep.call_count == 1
+            assert len(_requests(runner._transport, "launch")) == 1  # type: ignore[arg-type]
+        assert [path.name for path in (tmp_path / "work" / "lanes").glob("*.json")] == [
+            runner._lane_marker(lane.lane_id).name
+        ]
+        assert first.served_by is not None
+        assert again.served_by == adopted.served_by == first.served_by
+
+
+def test_pool_observation_is_off_by_default(tmp_path: Path) -> None:
+    assert ClaudeCloudConfig.from_env({}).pool_observation is False
+    assert ClaudeCloudConfig.from_env({claude_cloud.POOL_OBSERVATION_ENV: "1"}).pool_observation is True
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, _ = _runner(
+            tmp_path, environments=_pool(syn_a=account_a, syn_b=account_b), account_states=_states(**B_FIRST)
+        )
+        lane = _lane(environment="qa-pool")
+
+        launched = runner.launch(lane)
+
+        assert launched.served_by is None
+        assert _markers_pool_member(runner, lane, launched) == (None, None)
+        assert not (tmp_path / "work" / "pool-observation.key").exists()
+
+
+def test_pool_labels_scope_by_project_and_membership_not_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = bytes(range(32))
+    labels = claude_cloud._pool_labels
+    base = labels(key, "acme/widgets", "qa-pool", ("syn-a", "syn-b"))
+    grown = labels(key, "acme/widgets", "qa-pool", ("syn-a", "syn-b", "syn-c"))
+    scope = base["syn-a"].split(".")[0]
+
+    assert labels(key, "acme/widgets", "qa-pool", ("syn-b", "syn-a")) == base
+    assert {label.split(".")[0] for label in base.values()} == {scope}
+    assert all(grown[a].split(".")[0] != scope for a in base)
+    assert labels(key, "acme/gadgets", "qa-pool", ("syn-a", "syn-b"))["syn-a"].split(".")[0] != scope
+    assert labels(key, "acme/widgets", "qa-other", ("syn-a", "syn-b"))["syn-a"].split(".")[0] != scope
+    assert labels(bytes(32), "acme/widgets", "qa-pool", ("syn-a", "syn-b")) != base
+    for label in (*base.values(), *grown.values()):
+        assert _claude_cloud_exec.POOL_MEMBER.fullmatch(label) and len(label) == 21
+        assert "syn" not in label
+
+    monkeypatch.setattr(claude_cloud, "_mac", lambda key, *parts: "0" * 64)
+    assert labels(key, "acme/widgets", "qa-pool", ("syn-a", "syn-b")) == {}
+
+
+@pytest.mark.parametrize(
+    "member",
+    [None, "0123456789.abcdefabcd", "SYN-B", ["0123456789.abcdefabcd"]],
+    ids=["missing", "unknown", "malformed", "list"],
+)
+def test_remote_reply_member_is_kept_only_when_it_names_a_current_pool_label(
+    tmp_path: Path, member: object
+) -> None:
+    account_a, account_b = tmp_path / "bot-claude-a", tmp_path / "bot-claude-b"
+    reply = {**CANNED_OK["launch"], "config_dir": str(account_b)}
+    if member is not None:
+        reply["member"] = member
+    transport = _CannedOpTransport({"launch": reply})
+    runner = _ssh_runner(tmp_path, transport, environments=_pool(syn_a=account_a, syn_b=account_b))
+    runner.config = replace(runner.config, pool_observation=True)
+    runner._account_states = _states(**B_FIRST)
+    lane = _lane(environment="qa-pool")
+
+    launched = runner.launch(lane)
+
+    [request] = _requests(transport, "launch")
+    labels = _synthetic_labels(runner, "syn-a", "syn-b")
+    assert [account["member"] for account in request["accounts"]] == [labels["syn-b"], labels["syn-a"]]
+    assert launched.served_by is None
+    assert _markers_pool_member(runner, lane, launched) == (None, None)
+
+
+@pytest.mark.parametrize("case", ["single-account", "unreadable-key", "short-key", "all-refused"])
+def test_pool_member_is_unknown_without_a_proven_label(tmp_path: Path, case: str) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        pool = {"qa-pool": str(account_a)} if case == "single-account" else _pool(syn_a=account_a, syn_b=account_b)
+        runner, state_dir = _observing_runner(tmp_path, "local", pool, _states(**B_FIRST))
+        key = tmp_path / "work" / "pool-observation.key"
+        key.parent.mkdir(parents=True)
+        if case == "unreadable-key":
+            key.mkdir()
+        elif case == "short-key":
+            key.write_bytes(b"\0" * 16)
+        elif case == "all-refused":
+            _set_limited(state_dir, account_a, account_b)
+        lane = _lane(environment="qa-pool")
+
+        if case == "all-refused":
+            with pytest.raises(UsageLimit):
+                runner.launch(lane)
+            assert not runner._lane_marker(lane.lane_id).exists()
+            return
+        launched = runner.launch(lane)
+
+        assert launched.served_by is None
+        assert _markers_pool_member(runner, lane, launched) == (None, None)
+
+
+def test_adopted_lane_keeps_proven_label_or_stays_unknown(tmp_path: Path) -> None:
+    with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
+        runner, state_dir = _observing_runner(
+            tmp_path, "local", _pool(syn_a=account_a, syn_b=account_b), _states(**A_FIRST)
+        )
+        _set_limited(state_dir, account_a)
+        lane = _lane(environment="qa-pool")
+        launched = runner.launch(lane)
+        label = _synthetic_labels(runner, "syn-a", "syn-b")["syn-b"]
+        assert launched.served_by == label
+
+        assert _fresh(runner).launch(lane).served_by == label
+        runner._lane_marker(lane.lane_id).unlink()
+        assert _fresh(runner).launch(lane).served_by == label
+
+        for marker in (runner._lane_marker(lane.lane_id), runner._session_marker(launched.agent_id)):
+            record = json.loads(marker.read_text(encoding="utf-8"))
+            del record["pool_member"]
+            marker.write_text(json.dumps(record), encoding="utf-8")
+        legacy = _fresh(runner)
+        assert legacy.launch(lane).served_by is None
+        assert legacy.status(launched.agent_id) == "running"
+
+        stopped = runner.launch(_lane("lane-2", environment="qa-pool"))
+        runner.stop(stopped.agent_id)
+        ended = json.loads(runner._session_marker(stopped.agent_id).read_text(encoding="utf-8"))
+        assert (ended["state"], ended["pool_member"]) == ("ended", label)
+
+
+@pytest.mark.parametrize("case", ["kept", "legacy-receipt", "changed-membership"])
+def test_remote_receipt_replay_keeps_the_proven_label_or_stays_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    account_a, account_b = tmp_path / "bot-claude-a", tmp_path / "bot-claude-b"
+    dispatch_reply = transport.exchange
+    lost: list[Exchanged] = []
+
+    def _lose_the_first_launch_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        reply = dispatch_reply(argv, timeout=timeout, input=input)
+        if json.loads(input)["op"] == "launch" and not lost:
+            lost.append(reply)
+            return Exchanged(255, b"", "Connection closed")
+        return reply
+
+    def _observing(environments: EnvironmentMap) -> ClaudeCloudRunner:
+        runner = _ssh_runner(tmp_path, transport, target=target, environments=environments)
+        runner.config = replace(runner.config, pool_observation=True)
+        return runner
+
+    monkeypatch.setattr(transport, "exchange", _lose_the_first_launch_reply)
+    lane = _lane(environment="qa-pool")
+    pool = _pool(syn_a=account_a, syn_b=account_b)
+    with pytest.raises(RunnerOutage):
+        _observing(pool).launch(lane)
+    [receipt] = (tmp_path / "bot-work" / "qa-claude" / "launches").glob("*.json")
+    if case == "legacy-receipt":
+        record = json.loads(receipt.read_text(encoding="utf-8"))
+        del record["member"]
+        receipt.write_text(json.dumps(record), encoding="utf-8")
+    if case == "changed-membership":
+        pool = _pool(syn_a=account_a, syn_b=account_b, syn_c=tmp_path / "bot-claude-c")
+
+    replay = _observing(pool)
+    replay._account_states = lambda ids: {i: AccountState(paused=True) for i in ids}
+    replayed = replay.launch(lane)
+
+    assert replayed.agent_id == "session_01TestClaude0001"
+    assert _launch_accounts(bot_state) == [str(account_a)]
+    expected = _synthetic_labels(replay, "syn-a", "syn-b")["syn-a"] if case == "kept" else None
+    assert replayed.served_by == expected
+
+
+def test_helper_validates_launch_account_members_and_replays_legacy_receipts(tmp_path: Path) -> None:
+    member = "0123456789.abcdefabcd"
+    assert _claude_cloud_exec._parse_launch_accounts([{"member": member}, {}]) == (
+        _claude_cloud_exec.LaunchAccount(member=member),
+        _claude_cloud_exec.LaunchAccount(),
+    )
+    for bad in ("SYN-B", "0123456789.ABCDEFABCD", 7):
+        with pytest.raises(_claude_cloud_exec._ExecError) as refused:
+            _claude_cloud_exec._parse_launch_accounts([{"member": bad}])
+        assert refused.value.kind == "invalid_request"
+
+    legacy = {
+        "lane_id": "lane-1", "session_id": "s", "url": "u", "machine": "m", "checkout": "c", "config_dir": None,
+    }
+    path = tmp_path / "receipt.json"
+    for stored, replayed in ((legacy, None), ({**legacy, "member": member}, member), ({**legacy, "member": "x"}, None)):
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        receipt = _claude_cloud_exec._read_launch_receipt(path, "lane-1")
+        assert receipt is not None and receipt["member"] == replayed
