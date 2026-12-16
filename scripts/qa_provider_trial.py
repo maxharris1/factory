@@ -16,6 +16,7 @@ import urllib.request
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType
@@ -25,7 +26,8 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lib import qa_attribution, qa_audit, qa_capabilities as caps, qa_cloud, qa_env_manifest, qa_evidence, qa_fixture_db
+from lib import eval_qa_attribution, qa_attribution, qa_audit, qa_capabilities as caps, qa_cloud
+from lib import qa_env_manifest, qa_evidence, qa_fixture_db, qa_provider_eval
 from lib.eval_qa_attribution import ClassifiedRun
 from lib.factory_md import QaConfig, QaLane, QaRunner
 from lib.qa_attribution import Attribution, Check, LaneChecks, ScenarioResult
@@ -168,6 +170,13 @@ class ArmRecord:
     observations_complete: bool
     db_isolated: bool
     db_reset_verified: bool
+
+    @property
+    def reproducible(self) -> bool:
+        return (
+            self.audit_clean and self.evidence_state == "collected" and self.observations_complete
+            and self.manifest_complete and self.manifest_parity and self.db_isolated and self.db_reset_verified
+        )
 
 
 @dataclass(frozen=True)
@@ -1458,27 +1467,175 @@ def render_ledger(ledger: TrialLedger) -> str:
     return _checked_json(payload)
 
 
+@dataclass(frozen=True)
+class ProviderScore:
+    detection: str
+    unsupported_findings: str
+    false_passes: str
+    false_failures: str
+    matched_accuracy: str
+    first_return: str
+    evidence_valid: str
+    reproducible_evidence: str
+    audit_gaps: int
+    refused_evidence: int
+    launch_failures: int
+    confusion: dict[str, dict[str, int]]
+
+
+@dataclass(frozen=True)
+class TrialEvaluation:
+    manifest_digest: str
+    min_useful_effect: float
+    coverage_runs: int
+    comparable_pairs: int
+    agreed_pairs: int
+    disagreed_pairs: int
+    excluded: dict[str, int]
+    paired: qa_provider_eval.ComparisonVerdict
+    providers: dict[str, ProviderScore]
+
+
+def _trial_pairs(
+    manifest: TrialManifest, ledger: TrialLedger, until: datetime,
+) -> tuple[qa_provider_eval.MatchedComparison, list[eval_qa_attribution.OperatorRuling]]:
+    cases = {case.case_id: case for case in manifest.cases}
+    jobs = {job["id"]: job for job in ledger.jobs}
+    records = {record.run_id: record for record in ledger.arm_records}
+    evidence = {run.identity.run_id: run for run in ledger.evidence}
+    truth = {row.identity.run_id: row for row in ledger.truth}
+    (scenario,) = manifest.assignment.scenarios
+    participants = {arm.provider.lower() for arm in manifest.arms}
+    rulings = []
+    candidates = []
+    for run in ledger.qa_runs:
+        record = records[run["run_id"]]
+        case = cases[record.case_id]
+        audit = evidence[record.run_id]
+        if record.provider != run["runner"] or audit.runner != record.provider:
+            raise ValueError("trial provider mismatch")
+        ruling = truth.get(record.run_id)
+        if (
+            ruling is None or ruling.identity != audit.identity or ruling.result != case.expected_result
+            or ruling.scenario_id != scenario.id or ruling.case_hash != scenario.fingerprint()
+            or ruling.in_assigned_scope is not True or ruling.judged_at > until.timestamp()
+            or ruling.judged_by != case.judged_by or not case.judged_by.strip()
+            or case.judged_by.strip().lower() in participants
+        ):
+            raise ValueError("trial truth mismatch")
+        rulings.append(eval_qa_attribution.OperatorRuling(
+            ruling.identity, case.judged_by, case.expected_result, {scenario.id: case.expected_cause},
+        ))
+        if run["state"] == "failed":
+            run = dict(run, state="unreported")
+        candidates.append(qa_provider_eval.candidate_from_rows(
+            jobs[run["job_id"]], run, truth_result=case.expected_result, evidence_valid=record.reproducible,
+        ))
+
+    return qa_provider_eval.compare_matched_pairs(candidates), rulings
+
+
+def evaluate(manifest: TrialManifest, ledger: TrialLedger, *, min_useful_effect: float = 0.10) -> TrialEvaluation:
+    if ledger.manifest_digest != json.loads(render(manifest))["manifest_digest"]:
+        raise ValueError("trial manifest mismatch")
+    left, right = (arm.provider for arm in manifest.arms)
+    until = datetime.fromtimestamp(max(run["finished_at"] for run in ledger.qa_runs), UTC)
+    matched, rulings = _trial_pairs(manifest, ledger, until)
+    paired = qa_provider_eval.compare_paired(matched, left, right, min_useful_effect)
+    with tempfile.TemporaryDirectory(prefix="qa-trial-eval-") as scratch:
+        fixture = Path(scratch) / "ledger.json"
+        fixture.write_text(json.dumps({
+            "jobs": ledger.jobs, "qa_runs": ledger.qa_runs, "qa_lanes": ledger.qa_lanes,
+        }), encoding="utf-8")
+        report = qa_provider_eval.provider_report(
+            until=until, limit=len(ledger.jobs), min_useful_effect=min_useful_effect,
+            fixture=fixture, evidence=ledger.evidence, truth=ledger.truth,
+        )
+
+    defects = sum(case.expected_result == "FAIL" for case in manifest.cases)
+    clean = sum(case.expected_result == "PASS" for case in manifest.cases)
+    scores = {}
+    for provider in (left, right):
+        arms = [record for record in ledger.arm_records if record.provider == provider]
+        metrics = report.providers[provider]
+        accuracy = matched.matched_accuracy_by_runner.get(provider)
+        attribution = eval_qa_attribution.build(ledger.evidence, rulings, runner=provider)
+        confusion: dict[str, dict[str, int]] = {}
+        for (actual, predicted), count in attribution.confusion.items():
+            confusion.setdefault(actual, {})[predicted] = count
+        scores[provider] = ProviderScore(
+            detection=f"{metrics.outcomes.get('true_fail', 0)}/{defects}",
+            unsupported_findings=f"{metrics.outcomes.get('false_alarm', 0)}/{clean}",
+            false_passes=str(attribution.false_passes),
+            false_failures=str(attribution.false_failures),
+            matched_accuracy=f"{accuracy.correct}/{accuracy.scored}" if accuracy else "0/0",
+            first_return=f"{metrics.first_return.successes}/{metrics.first_return.total}",
+            evidence_valid=f"{metrics.evidence_valid.successes}/{metrics.evidence_valid.total}",
+            reproducible_evidence=f"{sum(record.reproducible for record in arms)}/{len(arms)}",
+            audit_gaps=sum(not record.audit_clean for record in arms),
+            refused_evidence=sum(record.evidence_state == "evidence-refused" for record in arms),
+            launch_failures=sum(record.launch_error is not None for record in arms),
+            confusion=confusion,
+        )
+    return TrialEvaluation(
+        ledger.manifest_digest, min_useful_effect, matched.coverage_runs, matched.comparable_pairs,
+        matched.agreed_pairs, matched.disagreed_pairs, matched.excluded, paired, scores,
+    )
+
+
+def render_evaluation(evaluation: TrialEvaluation) -> str:
+    return _checked_json({
+        "schema_version": 1,
+        "source": "offline-rehearsal",
+        **asdict(evaluation),
+        "operator_runbook": {
+            "readiness": [
+                "Compare the manifest digest with tests/fixtures/qa_provider_trial/manifest.sha256.",
+                "Run scripts/qa_provider_trial.py with rehearse and evaluate offline.",
+                "Require both arms to verify the clean case, detect the defect and block on the failed doctor.",
+                "Check host capability parity, blinded inputs, doctor health and isolated database reset.",
+                "Enforce the frozen timeout and result and bundle byte limits on each arm.",
+                "Keep the canary outside the merge gate with no production writes or duplicate reviews.",
+            ],
+            "opt_in": "Disabled by default. Require explicit operator opt-in and human approval of a spend cap.",
+            "default_launches": 0,
+            "max_launches_per_provider": 1,
+            "budget": "One clean pair only. Count failed starts. No retries or extra lanes. Default spend is zero.",
+            "stop_conditions": [
+                "Stop at the launch or spend cap, timeout, failed boot, launch error or operator cancellation.",
+                "Stop on a false pass, unsupported finding, audit gap or refused evidence.",
+                "Cancel both arms immediately if isolation, blinding or redaction fails.",
+            ],
+        },
+    })
+
+
 class _TrialParser(argparse.ArgumentParser):
     def error(self, message):
         super().error("invalid trial arguments")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _TrialParser(prog="qa_provider_trial.py", description="Freeze and rehearse an offline dashboard QA comparison.")
+    parser = _TrialParser(prog="qa_provider_trial.py", description="Freeze, rehearse and score offline dashboard QA.")
     commands = parser.add_subparsers(dest="command", required=True)
     manifest_cmd = commands.add_parser("manifest")
     manifest_cmd.add_argument("--format", choices=("json",), default="json")
-    rehearse_cmd = commands.add_parser("rehearse")
-    rehearse_cmd.add_argument("--format", choices=("json",), default="json")
-    rehearse_cmd.add_argument("--fixtures", type=Path, default=None)
+    for name in ("rehearse", "evaluate"):
+        command = commands.add_parser(name)
+        command.add_argument("--format", choices=("json",), default="json")
+        command.add_argument("--fixtures", type=Path)
     args = parser.parse_args(argv)
     try:
+        manifest = build_manifest()
         if args.command == "manifest":
-            print(render(build_manifest()))
+            print(render(manifest))
         else:
             with tempfile.TemporaryDirectory(prefix="qa-trial-") as scratch_dir:
-                ledger = rehearse(build_manifest(), root=Path(scratch_dir), fixtures_dir=args.fixtures)
-                print(render_ledger(ledger))
+                ledger = rehearse(manifest, root=Path(scratch_dir), fixtures_dir=args.fixtures)
+                if args.command == "evaluate":
+                    print(render_evaluation(evaluate(manifest, ledger)))
+                else:
+                    print(render_ledger(ledger))
     except (ValueError, OSError):
         parser.exit(2, "unsafe trial manifest\n")
     return 0
