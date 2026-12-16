@@ -87,22 +87,38 @@ env -u ORCH_DB python3 scripts/qa_scope_coverage.py \
 
 ## Exposure
 
-`exposure` counts real cloud attempts. It takes only the in-window decisions
-whose category is `launched`, and within them only the lanes that launched:
-`launch_called_at` set and no `launch-failed:` reason. Each such lane is one
-attempt for the provider in its `qa_lanes.runner`. A lane in state `reported`
-succeeded, a `gap`, `dropped` or `timed-out` lane failed, and any other lane
-is `unsettled`.
+`exposure` is descriptive report-return telemetry for real cloud attempts. It
+does not rank providers or recommend routing; paired, independently graded
+provider comparisons live in [`lib/qa_provider_eval.py`](../../lib/qa_provider_eval.py)
+and [Evaluations](../../knowledge-base/EVALUATIONS.md) (#6281).
 
-- `launches` is the number of attempts. With 0 launches, `providers` is empty
-  and `winner` is `null`, and the text output reads `no exposure` with no
-  percentage. A carried-in, after-window, cancelled or failed-launch decision
-  never adds exposure.
-- Each provider reports `attempts`, `succeeded`, `failed` and `unsettled`.
-  `success_rate` and `failure_rate` divide by the settled attempts and are
-  `null` while none have settled.
-- `winner` needs at least two providers with a rate and one strict leader on
-  `success_rate`. Otherwise it is `null`.
+It takes only the in-window decisions whose category is `launched`, and within
+them only the lanes that launched: `launch_called_at` set and no
+`launch-failed:` reason. Each such lane is one attempt for the provider in its
+`qa_lanes.runner` (so each launched retry lane counts as an attempt, while
+`launch-failed:` lanes do not). A lane in state `reported` returned a QA report
+— including a reported product finding (`FAIL` or `BLOCKED`) as well as a
+`PASS`, never a product pass count. A `gap`, `dropped` or `timed-out` lane
+settled without returning a report, and any other lane is `unsettled`.
+
+- `launches` is the number of launched attempts. With 0 launches, `providers`
+  is empty and `winner` is `null`, and the text output reads
+  `exposure: no exposure (0 launches)` with no percentage. A carried-in,
+  after-window, cancelled or failed-launch decision never adds exposure.
+- Text output prints `exposure: launches=<n>` followed by one line per provider
+  with `attempts`, `reported`, `not_reported`, `unsettled`, `reported_rate` and
+  `not_reported_rate` (`n/a` while none have settled). It never names a winner
+  or calls a received report a product pass.
+- JSON output preserves the existing machine-readable keys for compatibility:
+  - `winner` is always `null`; this report never ranks providers.
+  - Under each provider in `providers`: `attempts` is the count of launched
+    lanes; `succeeded` is the count of returned reports (`state = 'reported'`,
+    not product passes); `failed` is the count of settled attempts that did not
+    return a report (`gap`, `dropped` or `timed-out`, not product failures);
+    `unsettled` is the count of attempts in any other state; `success_rate` and
+    `failure_rate` are the reported and not-reported fractions over settled
+    attempts (`succeeded + failed`), rounded to 4 decimals, or `null` while
+    none have settled.
 
 ## Read-only and redaction contract
 
@@ -117,9 +133,9 @@ The output holds only aggregate counts, the categories above, PR numbers,
 the interval, a run, job, comment, lane, agent, session or provider
 identifier, a full head or a raw reason string. A provider name is printed
 only when it is lowercase words joined by hyphens, such as `claude-cloud`, of
-at most 32 characters. Any other runner counts under `unlisted`, which never
-wins. An in-window decision gets a line in `in_window_heads` only
-when its ticket is a plain PR number and its head is a full 40- or
-64-character hex revision. Any other in-window decision still counts, and
-`withheld_heads` gives how many were left out of the list. The same rule
-applies to `unjoined_heads`, and `join` still counts every key.
+at most 32 characters. Any other runner counts under `unlisted`. An in-window
+decision gets a line in `in_window_heads` only when its ticket is a plain PR
+number and its head is a full 40- or 64-character hex revision. Any other
+in-window decision still counts, and `withheld_heads` gives how many were left
+out of the list. The same rule applies to `unjoined_heads`, and `join` still
+counts every key.
