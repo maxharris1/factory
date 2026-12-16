@@ -194,11 +194,17 @@ and allowlisted environment. Each run writes a private (`0600`) redacted record
 atomically under `${ORCH_STATE_DIR:-~/.local/state/factory}/qa-benchmark/runs/`
 (`0700`), updates `latest.json`, prunes completed history to the newest 120
 samples and clears `pending.json` only after the record lands.
-`deploy/qa-benchmark.sh status` computes health at read time without mutating
-state and exits `0` only when the latest completed run passed within seven hours
-and no orphaned `pending.json` remains, otherwise reporting `never-run`,
-`latest-failed`, `stale` or `interrupted` (see the
+The wrapper records a failure and exits nonzero if the child claims a pass
+with incomplete or contradictory [evidence](../scripts/qa_benchmark.py).
+
+`deploy/qa-benchmark.sh status` computes health without mutating state.
+To find the last success, it rechecks the controls, counts and digest validity
+and compares the reported revision with the wrapper's saved `checkout_revision`.
+Older records without that field cannot establish success (see the
 [schedule tests](../tests/test_qa_benchmark_schedule.py)).
+It exits `0` only when the latest completed run passed within seven hours
+and no orphaned `pending.json` remains, otherwise reporting `never-run`,
+`latest-failed`, `stale` or `interrupted`.
 
 ## How much QA traffic should we plan for?
 

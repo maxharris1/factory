@@ -167,7 +167,7 @@ run_state_helper() {
     env -i \
         "PATH=${RUN_PATH}" \
         "LANG=C.UTF-8" \
-        "$HELPER_PYTHON" -I - "$@" 8>&- 9>&- <<'PY'
+        "$HELPER_PYTHON" -I - "$@" "$SCRIPT_DIR/../scripts" 8>&- 9>&- <<'PY'
 import fcntl
 import json
 import math
@@ -180,26 +180,15 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv.pop())
+from qa_benchmark import format_revision, is_passing_report, parse_utc
+
 MAX_RETAINED_RUNS = 120
 MAX_FRESH_SECONDS = 7 * 3600
 MAX_FUTURE_SKEW_SECONDS = 60
 UNSAFE_RE = re.compile(r"/|run-\d+-|agent_id|hostname|gh[po]_|github_pat_|sk-ant-")
 STAMP_SEQ_RE = re.compile(r"^(\d{8}T\d{6}Z)-(\d+)-")
-
-
-def parse_utc(value):
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return None
-    return dt.astimezone(timezone.utc)
 
 
 def resolve_now(raw):
@@ -214,12 +203,6 @@ def resolve_now(raw):
 
 def format_utc(dt):
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def format_revision(sha):
-    if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
-        return ":".join(sha[i : i + 8] for i in range(0, 40, 8))
-    return None
 
 
 def reject_constant(token):
@@ -256,11 +239,18 @@ def atomic_write_json(path, payload):
         raise
 
 
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
 def read_json_dict(path):
     try:
         raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw, parse_constant=reject_constant)
-    except (OSError, UnicodeError, ValueError):
+        data = json.loads(raw, parse_constant=reject_constant, object_pairs_hook=unique_keys)
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -324,38 +314,30 @@ def make_fallback_record(reason, started_at_utc, finished_at_utc, revision, exit
     }
 
 
-def normalize_record(raw_stdout, bench_rc, started_at_utc, now_dt, revision):
+def normalize_record(stdout_path, bench_rc, started_at_utc, now_dt, revision):
     finished_default = format_utc(now_dt)
+
+    def failure(reason):
+        return make_fallback_record(reason, started_at_utc, finished_default, revision, bench_rc)
+
     if bench_rc == 124:
-        return make_fallback_record(
-            "benchmark-timeout", started_at_utc, finished_default, revision, bench_rc
-        )
-    text = raw_stdout.strip()
-    if not text:
-        return make_fallback_record(
-            "benchmark-unreadable", started_at_utc, finished_default, revision, bench_rc
-        )
+        return failure("benchmark-timeout")
+    record = read_json_dict(stdout_path)
+    if record is None or record.get("status") not in ("passed", "failed"):
+        return failure("benchmark-unreadable")
     try:
-        parsed = json.loads(text, parse_constant=reject_constant)
-    except ValueError:
-        return make_fallback_record(
-            "benchmark-unreadable", started_at_utc, finished_default, revision, bench_rc
-        )
-    if not isinstance(parsed, dict) or parsed.get("status") not in ("passed", "failed"):
-        return make_fallback_record(
-            "benchmark-unreadable", started_at_utc, finished_default, revision, bench_rc
-        )
-    try:
-        serialized = serialize_json(parsed)
-    except (TypeError, ValueError):
-        return make_fallback_record(
-            "benchmark-unreadable", started_at_utc, finished_default, revision, bench_rc
-        )
+        serialized = serialize_json(record)
+    except (ValueError, RecursionError):
+        return failure("benchmark-unreadable")
     if is_unsafe_text(serialized):
-        return make_fallback_record(
-            "benchmark-unsafe-output", started_at_utc, finished_default, revision, bench_rc
-        )
-    record = dict(parsed)
+        return failure("benchmark-unsafe-output")
+    if record["status"] == "passed":
+        if bench_rc:
+            return failure("benchmark-nonzero-exit")
+        if not is_passing_report(record, revision):
+            return failure("benchmark-inconsistent")
+        return record
+
     record.setdefault("schema_version", 1)
     record.setdefault("source", "offline-control-suite")
     record.setdefault("started_at_utc", started_at_utc)
@@ -365,14 +347,6 @@ def normalize_record(raw_stdout, bench_rc, started_at_utc, now_dt, revision):
     reasons = record.get("failure_reasons")
     if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
         record["failure_reasons"] = []
-    if bench_rc != 0 and record["status"] == "passed":
-        record["status"] = "failed"
-        record["failure_reasons"] = list(record["failure_reasons"]) + ["benchmark-nonzero-exit"]
-        record["exit_code"] = bench_rc
-    if is_unsafe_text(serialize_json(record)):
-        return make_fallback_record(
-            "benchmark-unsafe-output", started_at_utc, finished_default, revision, bench_rc
-        )
     return record
 
 
@@ -416,19 +390,16 @@ def cmd_record(args):
         if pending_data is not None and parse_utc(pending_data.get("started_at_utc")) is not None
         else format_utc(now_dt)
     )
-    try:
-        raw_stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        raw_stdout = ""
-
-    record = normalize_record(raw_stdout, bench_rc, started_at_utc, now_dt, revision)
+    record = normalize_record(stdout_path, bench_rc, started_at_utc, now_dt, revision)
     runs_dir = bench_dir / "runs"
     runs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(str(runs_dir), 0o700)
 
     finished_dt = parse_utc(record.get("finished_at_utc")) or now_dt
     target = next_record_path(runs_dir, finished_dt)
+    output = serialize_json(record)
     record["sample_file"] = target.name
+    record["checkout_revision"] = revision
     atomic_write_json(target, record)
     atomic_write_json(bench_dir / "latest.json", record)
 
@@ -447,7 +418,8 @@ def cmd_record(args):
         pending_path.unlink()
     except FileNotFoundError:
         pass
-    return 0
+    print(output)
+    return bench_rc or int(record["status"] != "passed")
 
 
 def emit_status(healthy, reason, latest_status, last_success_at_utc):
@@ -482,7 +454,6 @@ def cmd_status(args):
     newest_run_name = None
     newest_run_epoch = -math.inf
     last_success_at_utc = None
-    last_success_epoch = -math.inf
 
     for epoch, name, _, rec in runs:
         if rec is None or rec.get("status") not in ("passed", "failed"):
@@ -491,20 +462,20 @@ def cmd_status(args):
             newest_run = rec
             newest_run_name = name
             newest_run_epoch = epoch
-        if rec["status"] == "passed" and epoch > last_success_epoch:
-            last_success_epoch = epoch
+        if rec.get("sample_file") == name and is_passing_report(rec, rec.get("checkout_revision")):
             last_success_at_utc = rec["finished_at_utc"]
+            break
 
     newer_run_failed = (
         latest_record is not None
         and latest_record["status"] == "passed"
         and newest_run is not None
-        and newest_run["status"] != "passed"
+        and not is_passing_report(newest_run, newest_run.get("checkout_revision"))
         and newest_run_epoch >= record_epoch(latest_record)
     )
 
     latest_status = (
-        newest_run["status"]
+        "failed"
         if newer_run_failed
         else (
             latest_record["status"]
@@ -525,10 +496,7 @@ def cmd_status(args):
         return emit_status(False, "interrupted", latest_status, last_success_at_utc)
     if latest_record is None:
         return emit_status(False, "latest-failed", None, last_success_at_utc)
-    if latest_record["status"] != "passed":
-        return emit_status(False, "latest-failed", latest_record["status"], last_success_at_utc)
-
-    if newer_run_failed:
+    if newer_run_failed or not is_passing_report(latest_record, latest_record.get("checkout_revision")):
         return emit_status(False, "latest-failed", "failed", last_success_at_utc)
     sample_file = latest_record.get("sample_file")
     if (
@@ -544,9 +512,6 @@ def cmd_status(args):
         return emit_status(False, "interrupted", "passed", last_success_at_utc)
 
     finished_dt = parse_utc(latest_record.get("finished_at_utc"))
-    if finished_dt is None:
-        return emit_status(False, "stale", "passed", last_success_at_utc)
-
     age_seconds = (now_dt - finished_dt).total_seconds()
     if age_seconds >= MAX_FRESH_SECONDS or age_seconds < -MAX_FUTURE_SKEW_SECONDS:
         return emit_status(False, "stale", "passed", latest_record["finished_at_utc"])
@@ -782,7 +747,3 @@ bench_rc=0
 ) >"$BENCH_STDOUT" || bench_rc=$?
 
 run_state_helper record "$BENCHMARK_DIR" "$BENCH_STDOUT" "$bench_rc" "$MAIN_SHA" "$CALLER_NOW"
-if [[ -s "$BENCH_STDOUT" ]]; then
-    cat -- "$BENCH_STDOUT"
-fi
-exit "$bench_rc"

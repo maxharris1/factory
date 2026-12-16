@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts.qa_benchmark import FIXTURES, REQUIRED_CONTROLS
+
 ROOT = Path(__file__).resolve().parents[1]
 TIMER_PATH = ROOT / "deploy/factory-qa-benchmark.timer"
 SERVICE_PATH = ROOT / "deploy/factory-qa-benchmark.service"
@@ -66,6 +68,29 @@ def _write_stub_python(path: Path, body: str) -> Path:
     path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+def _passing_report(sha: str, finished: str = "12:00:00") -> dict:
+    return {
+        "schema_version": 1, "source": "offline-control-suite", "status": "passed",
+        "started_at_utc": f"2026-12-16T{finished}Z", "finished_at_utc": f"2026-12-16T{finished}Z",
+        "elapsed_seconds": 0.0, "revision": bytes.fromhex(sha).hex(":", 4),
+        "manifest_digest": (FIXTURES / "manifest.sha256").read_text().strip(), "digest_valid": True,
+        "routing_verdict": "inconclusive", "routing_favors": None, "gate_effect": "none",
+        "controls": dict.fromkeys(REQUIRED_CONTROLS, "passed"), "failure_reasons": [],
+        "counts": {
+            "controls_required": 10, "controls_passed": 10, "controls_failed": 0,
+            "controls_skipped": 0, "controls_missing": 0,
+            "synthetic_arms": 6, "stopped_synthetic_arms": 6, "comparable_pairs": 2,
+            "agreed_pairs": 2, "disagreed_pairs": 0, "setup_exclusions": 2,
+            "provider_launches": 0, "github_comments": 0,
+            "blind_control_checks": 5, "outcome_replay_checks": 4,
+        },
+    }
+
+
+def _emit(report: dict) -> str:
+    return f"echo {shlex.quote(json.dumps(report))}"
 
 
 def _base_env(tmp_path: Path, repo: Path, python_bin: Path, **extra: str) -> dict[str, str]:
@@ -201,18 +226,22 @@ def test_service_unit_bounds_and_isolation(tmp_path: Path) -> None:
 
     fake_home = tmp_path / "unit-home"
     fake_repo = fake_home / "factory"
-    _init_repo(
+    sha = _init_repo(
         fake_repo,
         {
             "deploy/qa-benchmark.sh": SCRIPT_PATH.read_text(encoding="utf-8"),
+            "scripts/qa_benchmark.py": (ROOT / "scripts/qa_benchmark.py").read_text(),
             "README.md": "clean\n",
         },
     )
     (fake_repo / "deploy/qa-benchmark.sh").chmod(0o755)
     fake_venv_py = fake_home / ".local/share/factory/venv/bin/python"
     fake_venv_py.parent.mkdir(parents=True, exist_ok=True)
+    observation = tmp_path / "service-env"
     fake_venv_py.write_text(
-        f"#!{sys.executable}\nimport json, os\nprint(json.dumps(dict(os.environ)))\n",
+        f"#!{sys.executable}\nimport json, os, pathlib\n"
+        f"pathlib.Path({str(observation)!r}).write_text(json.dumps(dict(os.environ)))\n"
+        f"print({json.dumps(_passing_report(sha))!r})\n",
         encoding="utf-8",
     )
     fake_venv_py.chmod(0o755)
@@ -227,7 +256,7 @@ def test_service_unit_bounds_and_isolation(tmp_path: Path) -> None:
     }
     res = subprocess.run(cmd, env=poisoned, capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
-    child_env = json.loads(res.stdout)
+    child_env = json.loads(observation.read_text())
     assert set(child_env) == {"HOME", "TMPDIR", "PATH", "LANG"}
     assert "ORCH_CONFIG" not in child_env
 
@@ -237,11 +266,11 @@ def test_no_duplicate_concurrent_runs(tmp_path: Path) -> None:
         pytest.skip("requires flock(1) or perl for advisory locking")
 
     repo = tmp_path / "repo"
-    _init_repo(repo)
+    report = _passing_report(_init_repo(repo))
     marker = tmp_path / "invocations.log"
     stub = _write_stub_python(
         tmp_path / "stub-python",
-        f'printf "ran\\n" >> "{marker}"\nprintf \'{{"status":"passed"}}\\n\'',
+        f'printf "ran\\n" >> "{marker}"\n{_emit(report)}',
     )
     env = _base_env(tmp_path, repo, stub)
 
@@ -263,7 +292,7 @@ def test_no_duplicate_concurrent_runs(tmp_path: Path) -> None:
     env["ORCH_STATE_DIR"] = str(fresh_state)
     slow_stub = _write_stub_python(
         tmp_path / "slow-stub-python",
-        f'printf "ran\\n" >> "{marker}"\nsleep 1\nprintf \'{{"status":"passed"}}\\n\'',
+        f'printf "ran\\n" >> "{marker}"\nsleep 1\n{_emit(report)}',
     )
     env["ORCH_QA_BENCHMARK_PYTHON"] = str(slow_stub)
 
@@ -281,7 +310,7 @@ def test_no_duplicate_concurrent_runs(tmp_path: Path) -> None:
     first_out, first_err = first.communicate(timeout=15)
 
     assert first.returncode == 0, first_err
-    assert json.loads(first_out) == {"status": "passed"}
+    assert json.loads(first_out) == report
     assert second.returncode == 0, second.stderr
     assert second.stdout.strip() == "skipped: run in progress"
     assert marker.read_text(encoding="utf-8").splitlines() == ["ran"]
@@ -293,18 +322,17 @@ def test_lock_held_after_wrapper_sigkill(tmp_path: Path) -> None:
         pytest.skip("requires flock(1) or perl for advisory locking")
 
     repo = tmp_path / "repo"
-    _init_repo(repo)
+    report = _passing_report(_init_repo(repo))
     pid_log = tmp_path / "pids.log"
     stop_file = tmp_path / "stop"
     hold_stub = _write_stub_python(
         tmp_path / "hold-python",
         f'printf "%s\\n" "$$" >> "{pid_log}"\n'
-        f'while [ ! -f "{stop_file}" ]; do sleep 0.05; done\n'
-        'printf \'{"status":"passed"}\\n\'',
+        f'while [ ! -f "{stop_file}" ]; do sleep 0.05; done\n{_emit(report)}',
     )
     fast_stub = _write_stub_python(
         tmp_path / "fast-python",
-        f'printf "second\\n" >> "{pid_log}"\nprintf \'{{"status":"passed"}}\\n\'',
+        f'printf "second\\n" >> "{pid_log}"\n{_emit(report)}',
     )
     env = _base_env(tmp_path, repo, hold_stub)
 
@@ -358,7 +386,7 @@ def test_lock_held_after_wrapper_sigkill(tmp_path: Path) -> None:
             if third_out != "skipped: run in progress":
                 break
             time.sleep(0.05)
-        assert json.loads(third_out) == {"status": "passed"}
+        assert json.loads(third_out) == report
     finally:
         stop_file.write_text("go\n", encoding="utf-8")
         if child_pid is not None:
@@ -373,7 +401,7 @@ def test_lock_held_after_wrapper_sigkill(tmp_path: Path) -> None:
 
 def test_setup_commands_receive_no_production_config(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    _init_repo(repo)
+    report = _passing_report(_init_repo(repo))
     shim_dir = tmp_path / "shims"
     shim_dir.mkdir()
     trace_log = tmp_path / "setup-trace.jsonl"
@@ -395,10 +423,7 @@ def test_setup_commands_receive_no_production_config(tmp_path: Path) -> None:
         )
         shim.chmod(0o755)
 
-    stub = _write_stub_python(
-        tmp_path / "stub-python",
-        'printf \'{"status":"passed"}\\n\'',
-    )
+    stub = _write_stub_python(tmp_path / "stub-python", _emit(report))
     env = _base_env(
         tmp_path,
         repo,
@@ -419,7 +444,7 @@ def test_setup_commands_receive_no_production_config(tmp_path: Path) -> None:
         [str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"status": "passed"}
+    assert json.loads(result.stdout) == report
 
     records = [
         json.loads(line)
@@ -462,12 +487,15 @@ def test_setup_commands_receive_no_production_config(tmp_path: Path) -> None:
 
 def test_clean_env_and_bounded_timeout(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    _init_repo(repo)
+    report = _passing_report(_init_repo(repo))
+    observation = tmp_path / "observed"
     inspect_stub = tmp_path / "inspect-python"
     inspect_stub.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        'print(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd()}))\n',
+        "import json, os, pathlib, sys\n"
+        'payload = {"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd()}\n'
+        f"pathlib.Path({str(observation)!r}).write_text(json.dumps(payload))\n"
+        f"print({json.dumps(report)!r})\n",
         encoding="utf-8",
     )
     inspect_stub.chmod(0o755)
@@ -491,7 +519,7 @@ def test_clean_env_and_bounded_timeout(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
 
-    payload = json.loads(result.stdout)
+    payload = json.loads(observation.read_text())
     assert payload["argv"] == ["-I", "scripts/qa_benchmark.py", "run", "--format", "json"]
 
     child_env = payload["env"]
@@ -543,9 +571,10 @@ def test_dirty_working_tree_ignored(tmp_path: Path) -> None:
     (repo / "README.md").write_text("staged-on-other-branch\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
 
+    observation = tmp_path / "observed"
     probe_stub = _write_stub_python(
         tmp_path / "probe-python",
-        f'exec "{sys.executable}" -c \''
+        f'"{sys.executable}" -c \''
         "import json, pathlib, subprocess; "
         "head = subprocess.check_output([\"git\", \"rev-parse\", \"HEAD\"], text=True).strip(); "
         "status = subprocess.check_output([\"git\", \"status\", \"--porcelain\"], text=True); "
@@ -555,7 +584,8 @@ def test_dirty_working_tree_ignored(tmp_path: Path) -> None:
         "print(json.dumps({"
         "\"head\": head, \"status\": status, \"detached\": sym.returncode != 0, "
         "\"manifest\": manifest, \"readme\": readme, "
-        "\"untracked\": pathlib.Path(\"untracked.txt\").exists()}))'",
+        "\"untracked\": pathlib.Path(\"untracked.txt\").exists()}))' "
+        f'> "{observation}" || exit 1\n{_emit(_passing_report(main_sha))}',
     )
     env = _base_env(tmp_path, repo, probe_stub)
 
@@ -563,7 +593,7 @@ def test_dirty_working_tree_ignored(tmp_path: Path) -> None:
         [str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
-    observed = json.loads(result.stdout)
+    observed = json.loads(observation.read_text())
     assert observed == {
         "head": main_sha,
         "status": "",
@@ -678,63 +708,100 @@ def _assert_private_tree(bench_dir: Path) -> list[Path]:
     return records
 
 
+@pytest.mark.parametrize("fault", [
+    "bare", "skipped", "absent", "digest", "revision", "malformed", "nonzero",
+    "totals", "reasons", "version", "source", "routing", "gate", "time", "duplicate",
+])
+def test_inconsistent_pass_preserves_last_success_and_recovers(tmp_path: Path, fault: str) -> None:
+    repo = tmp_path / "repo"
+    sha = _init_repo(repo)
+    stub = tmp_path / "child"
+    env = _base_env(tmp_path, repo, stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+
+    def check(now: str, body: str, healthy: bool) -> None:
+        _write_stub_python(stub, body)
+        env["ORCH_QA_BENCHMARK_NOW"] = f"2026-12-16T{now}Z"
+        run = subprocess.run([SCRIPT_PATH, "run"], env=env, capture_output=True, text=True)
+        status = subprocess.run([SCRIPT_PATH, "status"], env=env, capture_output=True, text=True)
+        assert (run.returncode, status.returncode) == ((0, 0) if healthy else (1, 1)), status.stdout
+        assert json.loads(run.stdout)["status"] == ("passed" if healthy else "failed")
+        assert json.loads(status.stdout) == {
+            "healthy": healthy, "reason": "ok" if healthy else "latest-failed",
+            "latest_status": "passed" if healthy else "failed",
+            "last_success_at_utc": env["ORCH_QA_BENCHMARK_NOW"] if healthy else "2026-12-16T12:00:00Z",
+        }
+
+    check("12:00:00", _emit(_passing_report(sha)), True)
+    report = _passing_report(sha, "13:00:00")
+    if fault == "bare":
+        report = {"status": "passed"}
+    elif fault == "skipped":
+        report["controls"]["replay-truncated"] = "skipped"
+        report["counts"].update(controls_passed=9, controls_skipped=1, outcome_replay_checks=3)
+    elif fault == "absent":
+        del report["controls"]["replay-overflow"]
+    elif fault == "digest":
+        report["digest_valid"] = False
+    elif fault == "revision":
+        report["revision"] = bytes(20).hex(":", 4)
+    elif fault == "totals":
+        report["counts"]["controls_passed"] = 9
+    elif fault == "reasons":
+        report["failure_reasons"] = ["benchmark-error"]
+    elif fault == "version":
+        report["schema_version"] = True
+    elif fault == "source":
+        report["source"] = "other"
+    elif fault == "routing":
+        report["routing_favors"] = "other"
+    elif fault == "gate":
+        report["gate_effect"] = "changed"
+    elif fault == "time":
+        del report["finished_at_utc"]
+    body = "echo not-json" if fault == "malformed" else _emit(report)
+    if fault == "duplicate":
+        body = body.replace('"replay-truncated":', '"replay-truncated": "skipped", "replay-truncated":')
+    check("13:00:00", body + ("\nexit 1" if fault == "nonzero" else ""), False)
+    records = _assert_private_tree(bench_dir)
+    assert len(records) == 2 and records[-1].stat().st_size < 512
+    failure = json.loads(records[-1].read_text())
+    assert failure == json.loads((bench_dir / "latest.json").read_text())
+    assert failure["status"] == "failed" and failure["failure_reasons"]
+    check("14:00:00", _emit(_passing_report(sha, "14:00:00")), True)
+
+
+@pytest.mark.parametrize("fault", ["controls", "revision", "legacy"])
+def test_status_rechecks_matching_latest_and_history(tmp_path: Path, fault: str) -> None:
+    repo = tmp_path / "repo"
+    sha = _init_repo(repo)
+    stub = tmp_path / "child"
+    env = _base_env(tmp_path, repo, stub, ORCH_QA_BENCHMARK_NOW="2026-12-16T14:00:00Z")
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+    for finished in ("12:00:00", "13:00:00"):
+        _write_stub_python(stub, _emit(_passing_report(sha, finished)))
+        subprocess.run([SCRIPT_PATH, "run"], env=env, capture_output=True, check=True)
+    latest = bench_dir / "latest.json"
+    record = json.loads(latest.read_text())
+    if fault == "controls":
+        record["controls"]["replay-truncated"] = "skipped"
+    elif fault == "revision":
+        record["revision"] = bytes(20).hex(":", 4)
+    else:
+        del record["checkout_revision"]
+    for path in (latest, bench_dir / "runs" / record["sample_file"]):
+        path.write_text(json.dumps(record))
+    status = subprocess.run([SCRIPT_PATH, "status"], env=env, capture_output=True, text=True)
+    assert status.returncode == 1, status.stdout
+    payload = json.loads(status.stdout)
+    assert payload["healthy"] is False
+    assert payload["last_success_at_utc"] == "2026-12-16T12:00:00Z"
+
+
 def test_two_passes_and_a_failure_leave_three_private_records(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    _init_repo(repo)
-    plan_file = tmp_path / "stub-plan.json"
-    plan_file.write_text(
-        json.dumps(
-            [
-                {
-                    "exit": 0,
-                    "record": {
-                        "schema_version": 1,
-                        "source": "offline-control-suite",
-                        "status": "passed",
-                        "started_at_utc": "2026-12-16T00:37:00Z",
-                        "finished_at_utc": "2026-12-16T00:37:10Z",
-                        "failure_reasons": [],
-                    },
-                },
-                {
-                    "exit": 0,
-                    "record": {
-                        "schema_version": 1,
-                        "source": "offline-control-suite",
-                        "status": "passed",
-                        "started_at_utc": "2026-12-16T06:37:00Z",
-                        "finished_at_utc": "2026-12-16T06:37:12Z",
-                        "failure_reasons": [],
-                    },
-                },
-                {
-                    "exit": 1,
-                    "record": {
-                        "schema_version": 1,
-                        "source": "offline-control-suite",
-                        "status": "failed",
-                        "started_at_utc": "2026-12-16T12:37:00Z",
-                        "finished_at_utc": "2026-12-16T12:37:05Z",
-                        "failure_reasons": ["control-failed:synthetic-trial"],
-                    },
-                },
-            ]
-        ),
-        encoding="utf-8",
-    )
-    stub = tmp_path / "seq-python"
-    stub.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
-        f"p = pathlib.Path({str(plan_file)!r})\n"
-        "items = json.loads(p.read_text(encoding='utf-8'))\n"
-        "item = items.pop(0)\n"
-        "p.write_text(json.dumps(items), encoding='utf-8')\n"
-        "print(json.dumps(item['record'], sort_keys=True, separators=(',', ':')))\n"
-        "sys.exit(item['exit'])\n",
-        encoding="utf-8",
-    )
-    stub.chmod(0o755)
+    sha = _init_repo(repo)
+    stub = _write_stub_python(tmp_path / "child", _emit(_passing_report(sha, "00:37:10")))
     env = _base_env(tmp_path, repo, stub)
     bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
 
@@ -756,6 +823,7 @@ def test_two_passes_and_a_failure_leave_three_private_records(tmp_path: Path) ->
         "last_success_at_utc": "2026-12-16T00:37:10Z",
     }
 
+    _write_stub_python(stub, _emit(_passing_report(sha, "06:37:12")))
     second = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
     assert second.returncode == 0, second.stderr
     assert len(_assert_private_tree(bench_dir)) == 2
@@ -773,6 +841,12 @@ def test_two_passes_and_a_failure_leave_three_private_records(tmp_path: Path) ->
         "last_success_at_utc": "2026-12-16T06:37:12Z",
     }
 
+    failed = {
+        "schema_version": 1, "source": "offline-control-suite", "status": "failed",
+        "started_at_utc": "2026-12-16T12:37:00Z", "finished_at_utc": "2026-12-16T12:37:05Z",
+        "failure_reasons": ["control-failed:synthetic-trial"],
+    }
+    _write_stub_python(stub, _emit(failed) + "\nexit 1")
     third = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
     assert third.returncode == 1, third.stderr
     assert not (bench_dir / "pending.json").exists()
@@ -837,7 +911,8 @@ def test_timeout_and_unreadable_output_record_private_failures(tmp_path: Path) -
     )
     env_leaky = dict(env_bad, ORCH_QA_BENCHMARK_PYTHON=str(leaky_stub))
     leaky = subprocess.run([str(SCRIPT_PATH), "run"], env=env_leaky, capture_output=True, text=True)
-    assert leaky.returncode == 0, leaky.stderr
+    assert leaky.returncode == 1, leaky.stderr
+    assert "/Users/private" not in leaky.stdout
     records = _assert_private_tree(bench_dir)
     assert len(records) == 3
     leaky_rec = json.loads((bench_dir / "latest.json").read_text(encoding="utf-8"))
@@ -888,7 +963,7 @@ def test_interrupted_and_missing_runs_are_unhealthy(tmp_path: Path) -> None:
         pytest.skip("requires flock(1) or perl for advisory locking")
 
     repo = tmp_path / "repo"
-    _init_repo(repo)
+    sha = _init_repo(repo)
     missing_state = tmp_path / "missing-state"
     missing_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -907,10 +982,7 @@ def test_interrupted_and_missing_runs_are_unhealthy(tmp_path: Path) -> None:
     }
     assert not missing_state.exists()
 
-    pass_stub = _write_stub_python(
-        tmp_path / "pass-python",
-        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T12:00:00Z"}\\n\'',
-    )
+    pass_stub = _write_stub_python(tmp_path / "pass-python", _emit(_passing_report(sha)))
     env = _base_env(tmp_path, repo, pass_stub)
     bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
 
@@ -1006,11 +1078,8 @@ def test_interrupted_and_missing_runs_are_unhealthy(tmp_path: Path) -> None:
 
 def test_success_older_than_seven_hours_is_unhealthy(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    _init_repo(repo)
-    pass_stub = _write_stub_python(
-        tmp_path / "pass-python",
-        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T12:00:00Z"}\\n\'',
-    )
+    report = _passing_report(_init_repo(repo), "12:00:00")
+    pass_stub = _write_stub_python(tmp_path / "pass-python", _emit(report))
     env = _base_env(tmp_path, repo, pass_stub)
     run_res = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
     assert run_res.returncode == 0, run_res.stderr
@@ -1060,11 +1129,8 @@ def test_success_older_than_seven_hours_is_unhealthy(tmp_path: Path) -> None:
 
 def test_history_keeps_120_newest_records(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    _init_repo(repo)
-    pass_stub = _write_stub_python(
-        tmp_path / "pass-python",
-        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T12:00:00Z"}\\n\'',
-    )
+    report = _passing_report(_init_repo(repo), "12:00:00")
+    pass_stub = _write_stub_python(tmp_path / "pass-python", _emit(report))
     env = _base_env(tmp_path, repo, pass_stub)
     bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
     runs_dir = bench_dir / "runs"
@@ -1118,11 +1184,8 @@ def test_setup_failure_and_checkout_interruption_invalidate_prior_pass(tmp_path:
         pytest.skip("requires flock(1) or perl for advisory locking")
 
     repo = tmp_path / "repo"
-    _init_repo(repo)
-    pass_stub = _write_stub_python(
-        tmp_path / "pass-python",
-        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T00:37:00Z"}\\n\'',
-    )
+    report = _passing_report(_init_repo(repo), "00:37:00")
+    pass_stub = _write_stub_python(tmp_path / "pass-python", _emit(report))
     env = _base_env(tmp_path, repo, pass_stub)
     bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
     status_env = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T06:38:00Z")
@@ -1254,56 +1317,14 @@ def test_setup_failure_and_checkout_interruption_invalidate_prior_pass(tmp_path:
 
 def test_missing_latest_run_record_is_unhealthy(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    _init_repo(repo)
-    plan_file = tmp_path / "stub-plan.json"
-    plan_file.write_text(
-        json.dumps(
-            [
-                {
-                    "schema_version": 1,
-                    "source": "offline-control-suite",
-                    "status": "passed",
-                    "started_at_utc": "2026-12-16T00:37:00Z",
-                    "finished_at_utc": "2026-12-16T00:37:02Z",
-                    "failure_reasons": [],
-                },
-                {
-                    "schema_version": 1,
-                    "source": "offline-control-suite",
-                    "status": "passed",
-                    "started_at_utc": "2026-12-16T06:37:00Z",
-                    "finished_at_utc": "2026-12-16T06:37:02Z",
-                    "failure_reasons": [],
-                },
-                {
-                    "schema_version": 1,
-                    "source": "offline-control-suite",
-                    "status": "passed",
-                    "started_at_utc": "2026-12-16T06:37:00Z",
-                    "finished_at_utc": "2026-12-16T06:37:02Z",
-                    "failure_reasons": [],
-                },
-            ]
-        ),
-        encoding="utf-8",
-    )
-    stub = tmp_path / "seq-python"
-    stub.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib\n"
-        f"p = pathlib.Path({str(plan_file)!r})\n"
-        "items = json.loads(p.read_text(encoding='utf-8'))\n"
-        "item = items.pop(0)\n"
-        "p.write_text(json.dumps(items), encoding='utf-8')\n"
-        "print(json.dumps(item, sort_keys=True, separators=(',', ':')))\n",
-        encoding="utf-8",
-    )
-    stub.chmod(0o755)
+    sha = _init_repo(repo)
+    stub = _write_stub_python(tmp_path / "child", _emit(_passing_report(sha, "00:37:02")))
     env = _base_env(tmp_path, repo, stub)
     bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
 
-    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
-    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
+    subprocess.run([SCRIPT_PATH, "run"], env=env, capture_output=True, check=True)
+    _write_stub_python(stub, _emit(_passing_report(sha, "06:37:02")))
+    subprocess.run([SCRIPT_PATH, "run"], env=env, capture_output=True, check=True)
 
     status_0800 = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T08:00:00Z")
     intact = subprocess.run([str(SCRIPT_PATH), "status"], env=status_0800, capture_output=True, text=True)
@@ -1367,12 +1388,11 @@ def test_status_reader_does_not_mask_orphaned_run_or_block_recovery(tmp_path: Pa
         pytest.skip("requires flock(1) or perl for advisory locking")
 
     repo = tmp_path / "repo"
-    _init_repo(repo)
+    report = _passing_report(_init_repo(repo))
     invocations = tmp_path / "invocations.log"
     pass_stub = _write_stub_python(
         tmp_path / "pass-python",
-        f'printf "ran\\n" >> "{invocations}"\n'
-        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T12:00:00Z"}\\n\'',
+        f'printf "ran\\n" >> "{invocations}"\n{_emit(report)}',
     )
     env = _base_env(tmp_path, repo, pass_stub)
     bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
@@ -1532,11 +1552,8 @@ def test_kill_after_writer_lock_before_second_entry_setup_is_interrupted(tmp_pat
         pytest.skip("requires flock(1) or perl for advisory locking")
 
     repo = tmp_path / "repo"
-    _init_repo(repo)
-    slow_pass_stub = _write_stub_python(
-        tmp_path / "pass-python",
-        'sleep 0.25\nprintf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T06:37:00Z"}\\n\'',
-    )
+    report = _passing_report(_init_repo(repo), "06:37:00")
+    slow_pass_stub = _write_stub_python(tmp_path / "pass-python", f"sleep 0.25\n{_emit(report)}")
     env = _base_env(tmp_path, repo, slow_pass_stub)
     bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
     writer_lock = bench_dir / "writer.lock"
@@ -1683,11 +1700,8 @@ def test_orphaned_pending_tmp_is_interrupted_and_recovers(tmp_path: Path) -> Non
         pytest.skip("requires flock(1) or perl for advisory locking")
 
     repo = tmp_path / "repo"
-    _init_repo(repo)
-    pass_stub = _write_stub_python(
-        tmp_path / "pass-python",
-        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T06:37:00Z"}\\n\'',
-    )
+    report = _passing_report(_init_repo(repo), "06:37:00")
+    pass_stub = _write_stub_python(tmp_path / "pass-python", _emit(report))
     env = _base_env(tmp_path, repo, pass_stub)
     bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
     status_env = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T08:00:00Z")
@@ -1769,13 +1783,8 @@ def test_orphaned_pending_tmp_is_interrupted_and_recovers(tmp_path: Path) -> Non
 
 def test_deleting_newer_identical_payload_run_is_unhealthy(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    _init_repo(repo)
-    identical_stub = _write_stub_python(
-        tmp_path / "identical-python",
-        'printf \'{"schema_version":1,"source":"offline-control-suite","status":"passed",'
-        '"started_at_utc":"2026-12-16T06:37:00Z","finished_at_utc":"2026-12-16T06:37:02Z",'
-        '"failure_reasons":[]}\\n\'',
-    )
+    report = _passing_report(_init_repo(repo), "06:37:02")
+    identical_stub = _write_stub_python(tmp_path / "pass-python", _emit(report))
     env = _base_env(tmp_path, repo, identical_stub)
     bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
     status_0800 = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T08:00:00Z")
