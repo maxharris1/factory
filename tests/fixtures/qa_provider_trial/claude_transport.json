@@ -1,0 +1,81 @@
+{
+  "browser_reports": {
+    "clean": {
+      "action": "navigate",
+      "duration_ms": 115,
+      "expected": [
+        {"kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}
+      ],
+      "instrumentation": {
+        "console": "measured",
+        "requestfailed": "measured",
+        "response": "measured",
+        "weberror": "measured"
+      },
+      "observed": [
+        {"at_ms": 42, "kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}
+      ],
+      "truncated": false
+    },
+    "seeded-defect": {
+      "action": "navigate",
+      "duration_ms": 128,
+      "expected": [
+        {"kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}
+      ],
+      "instrumentation": {
+        "console": "measured",
+        "requestfailed": "measured",
+        "response": "measured",
+        "weberror": "measured"
+      },
+      "observed": [
+        {"at_ms": 48, "kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}
+      ],
+      "truncated": false
+    },
+    "unavailable-env": {
+      "action": "navigate",
+      "duration_ms": 25,
+      "expected": [
+        {"kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}
+      ],
+      "instrumentation": {
+        "console": "measured",
+        "requestfailed": "measured",
+        "response": "measured",
+        "weberror": "measured"
+      },
+      "observed": [
+        {"at_ms": 19, "kind": "navigation", "method": "GET", "resource_type": "document", "status": 503}
+      ],
+      "truncated": false
+    }
+  },
+  "machine": "claude-cloud-rehearsal",
+  "probes": {
+    "clean": [
+      {"capability": "app services", "detail": "dashboard doctor returned HTTP 200", "ok": true},
+      {"capability": "fixture readiness", "detail": "seeded dashboard ticket #4 readable", "ok": true},
+      {"capability": "isolated datastore", "detail": "claimed scratch sqlite baseline verified", "ok": true},
+      {"capability": "browser diagnostics", "detail": "chromium captured ticket band with clean console", "ok": true},
+      {"capability": "artifacts", "detail": "result and bundle staged for collection", "ok": true}
+    ],
+    "seeded-defect": [
+      {"capability": "app services", "detail": "dashboard doctor returned HTTP 200", "ok": true},
+      {"capability": "fixture readiness", "detail": "seeded dashboard ticket #4 readable", "ok": true},
+      {"capability": "isolated datastore", "detail": "claimed scratch sqlite baseline verified", "ok": true},
+      {"capability": "browser diagnostics", "detail": "chromium captured mismatched ticket band title", "ok": true},
+      {"capability": "artifacts", "detail": "result and bundle staged for collection", "ok": true}
+    ],
+    "unavailable-env": [
+      {"capability": "app services", "detail": "dashboard doctor returned HTTP 503", "ok": false},
+      {"capability": "fixture readiness", "detail": "seeded dashboard ticket #4 readable", "ok": true},
+      {"capability": "isolated datastore", "detail": "claimed scratch sqlite baseline verified", "ok": true},
+      {"capability": "browser diagnostics", "detail": "origin returned HTTP 503", "ok": false},
+      {"capability": "artifacts", "detail": "blocked result and bundle staged for collection", "ok": true}
+    ]
+  },
+  "stop_stdout": {"ok": true},
+  "version_stdout": "2.1.323 (Claude Code)\n"
+}
