@@ -12766,6 +12766,202 @@ def test_unconfirmed_timeout_stop_bundle_storage_fault_preserves_result(
     assert not lane_dir(lab.root, REPO, "784", "run-784-claude-cloud", 1).exists()
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["normal", "transient", "superseded", "healthy", "replay-fault"])
+def test_timeout_stop_parity(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    def _normal_timeout(case_dir: Path) -> tuple[list[tuple[str, str | None]], str]:
+        base = Lab(case_dir, lanes=1)
+        base_job = base.enqueue(ids=2)
+        base.silent.add((0, 1))
+        base.tick(9)
+        assert base.posted == {}
+        base.tick(3)
+        assert [row[3:5] for row in base.lanes()] == [("timed-out", "no-result-in-time")]
+        assert base.fakes["claude-cloud"].stopped == [base.agent_id(1)]
+        assert base.worker._open_count("claude-cloud") == 0
+        assert len(base.launched()) == 1
+        assert len(base.posted) == 1
+        assert base.header()["result"] == "BLOCKED"
+        assert base.run.rows("SELECT event FROM job_events WHERE job_id = ? AND event LIKE 'qa-stop-%'", base_job) == []
+        assert _circuit_flags(base) == []
+        return [row[3:5] for row in base.lanes()], base.only_comment()
+
+    if case == "normal":
+        _normal_timeout(tmp_path)
+        return
+
+    if case == "transient":
+        expected_lanes, expected_comment = _normal_timeout(tmp_path / "baseline")
+        lab = Lab(tmp_path / "transient", lanes=1)
+        job = lab.enqueue(ids=2)
+        lab.silent.add((0, 1))
+        lab.tick()
+        fake = lab.fakes["claude-cloud"]
+        fake.stop_errors.append(ConnectionError("reset"))
+        lab.run.now[0] += 300
+        lab.tick()
+
+        assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-stop-unconfirmed:empty")]
+        assert lab.worker._open_count("claude-cloud") == 1
+        assert fake.stopped == []
+        assert lab.posted == {}
+        assert len(lab.launched()) == 1
+        assert _circuit_flags(lab) == []
+
+        lab.tick()
+        assert [row[3:5] for row in lab.lanes()] == expected_lanes
+        assert lab.only_comment() == expected_comment
+        assert lab.worker._open_count("claude-cloud") == 0
+        assert fake.stopped == [lab.agent_id(1)]
+        assert len(lab.launched()) == 1
+        assert len(lab.posted) == 1
+        assert lab.header()["result"] == "BLOCKED"
+        assert lab.run.rows(
+            "SELECT event, COUNT(*) FROM job_events WHERE job_id = ? AND event LIKE 'qa-stop-%' GROUP BY event ORDER BY event",
+            job,
+        ) == [("qa-stop-confirmed", 1), ("qa-stop-unconfirmed", 1)]
+        assert _circuit_flags(lab) == []
+        return
+
+    if case == "superseded":
+        lab = Lab(tmp_path, lanes=1, cap=1, gate="block")
+        old_run = _ready_thread(lab)
+        [(old_job,)] = lab.run.rows("SELECT id FROM jobs WHERE action = 'qa' AND head = ?", HEAD_A)
+        lab.silent.add((0, 1))
+        lab.tick()
+        assert [row[3:5] for row in lab.lanes()] == [("running", None)]
+
+        fake = lab.fakes["claude-cloud"]
+        fake.stop_errors.extend(ConnectionError(f"reset-{n}") for n in range(2))
+        lab.run.now[0] += 300
+        lab.tick()
+        assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE run_id = ?", old_run) == [
+            ("running", "timeout-stop-unconfirmed:empty")
+        ]
+        assert lab.worker._open_count("claude-cloud") == 1
+        assert lab.posted == {}
+
+        lab.run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_B)
+        lab.run.poll()
+        lab.current_head = HEAD_B
+        lab.silent.clear()
+
+        lab.tick()
+        assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE run_id = ?", old_run) == [
+            ("running", "timeout-stop-unconfirmed:empty")
+        ]
+        assert lab.worker._open_count("claude-cloud") == 1
+        assert len(lab.launched()) == 1
+        assert lab.run.rows("SELECT state FROM jobs WHERE action = 'qa' AND head = ?", HEAD_A) == [("failed",)]
+        assert lab.run.rows("SELECT state FROM jobs WHERE action = 'qa' AND head = ?", HEAD_B) == [("queued",)]
+        assert lab.posted == {}
+
+        lab.tick()
+        assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE run_id = ?", old_run) == [("cancelled", None)]
+        assert fake.stopped == [lab.agent_id(1)]
+        assert lab.posted == {}
+        [(confirmed,)] = lab.run.rows(
+            "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-stop-confirmed'", old_job
+        )
+        assert confirmed.endswith(": cancelled")
+
+        lab.tick(2)
+        [(new_run,)] = lab.run.rows("SELECT run_id FROM qa_runs WHERE head = ?", HEAD_B)
+        assert lab.run.rows("SELECT state, reason FROM qa_lanes WHERE run_id = ?", new_run) == [("reported", None)]
+        assert [lane.commits[0] for lane in lab.launched()] == [HEAD_A, HEAD_B]
+        assert len(lab.posted) == 1
+        assert lab.header()["head"] == HEAD_B
+        assert lab.header()["result"] == "PASS"
+        assert lab.worker._open_count("claude-cloud") == 0
+        assert _circuit_flags(lab) == []
+        return
+
+    if case == "healthy":
+        lab = Lab(tmp_path, lanes=1)
+        job = lab.enqueue(ids=2)
+        lab.tick(2)
+        assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+        assert lab.worker._open_count("claude-cloud") == 0
+        assert len(lab.launched()) == 1
+        assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+        assert len(lab.posted) == 1
+        assert lab.header()["result"] == "PASS"
+        assert lab.run.rows("SELECT event FROM job_events WHERE job_id = ? AND event LIKE 'qa-stop-%'", job) == []
+        assert _circuit_flags(lab) == []
+        return
+
+    def _fail_list(prefix: str) -> list[str]:
+        raise StorageError("replay unavailable")
+
+    baseline = Lab(tmp_path / "baseline", lanes=1)
+    baseline.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    baseline.enqueue(ids=2)
+    baseline.silent.add((0, 1))
+    baseline.tick()
+    baseline.storage.fail.append(StorageError("HTTP 503"))
+    monkeypatch.setattr(baseline.storage, "list_keys", _fail_list)
+    baseline.run.now[0] += 300
+    baseline.tick()
+    assert [row[3:5] for row in baseline.lanes()] == [("running", "timeout-no-result-intake")]
+    assert baseline.fakes["claude-cloud"].stopped == [baseline.agent_id(1)]
+    assert baseline.posted == {}
+    baseline.tick()
+    assert [row[3:5] for row in baseline.lanes()] == [("timed-out", "no-result-in-time")]
+    assert baseline.header()["result"] == "BLOCKED"
+    [saved_base] = load_progress(baseline.run.queue.path.parent / "qa-progress")
+    assert (saved_base["reached"], saved_base["observer"]) == ("RUNNER_ACCEPTED", "unavailable")
+    assert any("stalled at accepted-observer-unavailable;" in line for line in baseline.logs)
+
+    for child in (replay_root / "qa").iterdir():
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+    lab = Lab(tmp_path / "faulted", lanes=1)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    job = lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    lab.tick()
+    fake = lab.fakes["claude-cloud"]
+    fake.stop_errors.extend(ConnectionError(f"reset-{n}") for n in range(2))
+    lab.storage.fail.append(StorageError("HTTP 503"))
+    monkeypatch.setattr(lab.storage, "list_keys", _fail_list)
+    lab.run.now[0] += 300
+    lab.tick()
+
+    assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-stop-unconfirmed:unread")]
+    assert lab.worker._open_count("claude-cloud") == 1
+    assert fake.stopped == []
+    assert lab.posted == {}
+
+    lab.tick()
+    assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-stop-unconfirmed:empty")]
+    assert lab.worker._open_count("claude-cloud") == 1
+    assert fake.stopped == []
+    assert lab.posted == {}
+    [saved_during] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert (saved_during["reached"], saved_during["observer"]) == ("RUNNER_ACCEPTED", "unavailable")
+
+    lab.tick()
+    assert [row[3:5] for row in lab.lanes()] == [row[3:5] for row in baseline.lanes()]
+    assert lab.only_comment() == baseline.only_comment()
+    assert lab.header()["result"] == "BLOCKED"
+    assert lab.worker._open_count("claude-cloud") == 0
+    assert fake.stopped == [lab.agent_id(1)]
+    assert len(lab.launched()) == 1
+    [saved_after] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert (saved_after["reached"], saved_after["observer"]) == (saved_base["reached"], saved_base["observer"])
+    assert any("stalled at accepted-observer-unavailable;" in line for line in lab.logs)
+    assert lab.run.rows(
+        "SELECT event, COUNT(*) FROM job_events WHERE job_id = ? AND event LIKE 'qa-stop-%' GROUP BY event ORDER BY event",
+        job,
+    ) == [("qa-stop-confirmed", 1), ("qa-stop-unconfirmed", 2)]
+    assert _circuit_flags(lab) == []
+
+
 _SYNTHETIC_POOL_KEY = b"\x5a" * 32
 
 
