@@ -25,6 +25,7 @@ from lib import epoch, review_worker, reviewer_pilot
 from lib.experiment_shadow import ModelDescriptor
 from lib.experiment_spec import UNPINNED_VERSION_TOKENS, AssignmentSubject
 from lib.reviewer_trial import Assessment, ReviewAdapter, ReviewRequest
+from scripts import reviewer_pilot_preflight, route_trial_report
 from scripts.route_trial_report import parse_spec
 
 PROJECT = "maxharris1/factory"
@@ -32,6 +33,8 @@ MODELS = {"claude": "claude-opus-4-6", "codex": "gpt-5"}
 MAX_COST_USD = 0.5
 SALT = "rehearsal-14"
 BEFORE, START, AFTER = "2026-12-01T11:59:00Z", "2026-12-01T12:00:00Z", "2026-12-01T12:01:00Z"
+SHIPPED, JUDGED = "2026-12-02T12:00:00Z", "2026-12-03T12:00:00Z"
+_DOUBLE_MODES = ("ok", "timeout", "malformed_stream", "empty_stream")
 TICKETS = {"7": ("billing", "codex"), "8": ("billing", "codex"), "9": ("cart", "claude"),
            "10": ("calibration-control", "codex")}
 CALIBRATION = ("10",)
@@ -41,7 +44,7 @@ _GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AU
             "GIT_COMMITTER_DATE": "2026-11-30T12:00:00Z"}
 
 _DOUBLE = r"""
-import json, os, sys
+import json, os, sys, time
 config, args = json.loads(sys.argv[1]), sys.argv[2:]
 if "--help" in args:
     print(config["help"])
@@ -69,20 +72,39 @@ else:
               {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(disposition)}},
               {"type": "turn.completed", "usage": {"input_tokens": len(prompt), "cached_input_tokens": 0,
                                                    "output_tokens": 1}}]
+mode = config.get("mode", "ok")
+if mode == "timeout":
+    time.sleep(5)
+elif mode == "empty_stream":
+    sys.exit(0)
+elif mode == "malformed_stream":
+    print('{"type":"system","subtype":"init"\n{malformed')
+    sys.exit(0)
 print("\n".join(json.dumps(event) for event in events))
 """
 
 
-def double_command(harness: str, verdict: str = "approve") -> tuple[str, ...]:
+def double_command(harness: str, verdict: str = "approve", *, mode: str = "ok") -> tuple[str, ...]:
     """A worker command that runs the deterministic local double in place of the provider CLI."""
-    config = {"harness": harness, "verdict": verdict, "header": review_worker.build_review_prompt(""),
+    if mode not in _DOUBLE_MODES:
+        raise ValueError(f"unsupported local double mode: {mode}")
+    config = {"harness": harness, "verdict": verdict, "mode": mode, "header": review_worker.build_review_prompt(""),
               "help": " ".join(review_worker.REQUIRED_FLAGS[harness].values())}
     return (sys.executable, "-I", "-S", "-c", _DOUBLE, json.dumps(config, sort_keys=True))
 
 
-def local_double(harness: str, verdict: str = "approve") -> ReviewAdapter:
+def local_double(
+    harness: str,
+    verdict: str = "approve",
+    *,
+    mode: str = "ok",
+    available: bool = True,
+    reviewed: bool = True,
+    isolated: bool = True,
+    timeout: float = 30.0,
+) -> ReviewAdapter:
     """A ReviewAdapter running review_worker's prompt, env, argv, schema and stream parser around the double."""
-    command = double_command(harness, verdict)
+    command = double_command(harness, verdict, mode=mode)
 
     def review(request: ReviewRequest) -> Assessment:
         with tempfile.TemporaryDirectory(prefix="rehearsal-worker-") as scratch:
@@ -96,16 +118,19 @@ def local_double(harness: str, verdict: str = "approve") -> ReviewAdapter:
                 schema = Path(scratch, "schema.json")
                 schema.write_text(json.dumps(review_worker.REVIEW_RESPONSE_SCHEMA, sort_keys=True), encoding="utf-8")
                 argv = review_worker.build_codex_argv(command, request.model_id, cwd, schema, request.max_cost_usd)
-            stdout = subprocess.run(
-                argv, input=review_worker.build_review_prompt(request.payload).encode(), cwd=cwd, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True,
-            ).stdout
+            try:
+                stdout = subprocess.run(
+                    argv, input=review_worker.build_review_prompt(request.payload).encode(), cwd=cwd, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=True,
+                ).stdout
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError(f"{harness} local double timed out") from exc
         parse = review_worker.parse_claude_stream if harness == "claude" else review_worker.parse_codex_stream
         disposition, usage, _, cost_usd, _ = parse(stdout, request.model_id)
         return Assessment(request.model_id, disposition.verdict, cost_usd=cost_usd, usage=usage)
 
-    return ReviewAdapter(harness, ModelDescriptor(MODELS[harness]), review, max_cost_usd=MAX_COST_USD,
-                         reviewed=True, isolated=True)
+    return ReviewAdapter(harness, ModelDescriptor(MODELS[harness], available=available), review,
+                         max_cost_usd=MAX_COST_USD, reviewed=reviewed, isolated=isolated)
 
 
 def _pin(route: str) -> dict:
@@ -248,6 +273,282 @@ def local_doubles(fixture: Fixture) -> tuple[ReviewAdapter, ...]:
     return local_double("claude", "block"), local_double("codex", "approve")
 
 
+def _ledger_events(directory: Path) -> list[dict]:
+    return [json.loads(line) for line in (directory / "ledger.jsonl").read_bytes().splitlines()]
+
+
+def _recorded_verdicts(events: Sequence[dict]) -> list[str]:
+    return [
+        str(row["record"]["verdict"]) for row in events
+        if isinstance(row.get("record"), dict) and row["record"].get("verdict")
+    ]
+
+
+def _synthetic_outcomes(
+    fixture: Fixture, plan: reviewer_pilot.PilotPlan, events: Sequence[dict],
+) -> tuple[dict, dict[str, tuple[dict, dict]]]:
+    secondary = {
+        row["case_id"]: row["record"]["verdict"]
+        for row in events if row.get("event") == "settle" and isinstance(row.get("record"), dict)
+    }
+    rows, post_ship, judgments = [], [], {}
+    for case_id, (ticket, primary_harness) in sorted(plan.primary_by_case.items(), key=lambda item: int(item[1][0])):
+        route = f"{primary_harness}/{MODELS[primary_harness]}"
+        scope = {"project": PROJECT, "role": "reviewer", "risk": "low", "task_class": "feature", "work_key": ticket}
+        primary_verdict = "revise" if ticket == "8" and secondary.get(case_id) == "approve" else "approve"
+        primary_label = "block" if primary_verdict == "revise" else "approve"
+        rows.extend([
+            {**scope, "attempt": 1, "at": START, "assigned_route": route, "status": "assigned",
+             "attempt_id": f"a-{ticket}", "model_version": "rehearsal-m1", "prompt_version": "rehearsal-p1",
+             "builder_family": "google"},
+            {**scope, "attempt": 1, "at": AFTER, "assigned_route": route, "executed_route": route,
+             "status": "complete", "cost_usd": 0.1, "first_review_verdict": primary_verdict,
+             "reviewed_head": fixture.head},
+        ])
+        post_ship.append({
+            "project": PROJECT, "work_key": ticket, "source": "clean-shipped", "shipped_at": SHIPPED,
+            "reviewed_head": fixture.head,
+        })
+        export_label = {"case_id": case_id, "family": "xai", "blinded": True, "verdict": primary_label,
+                        "disposition": "correct", "material_miss": False}
+        judgments[ticket] = (export_label, {**export_label, "judged_at": JUDGED, "reviewed_head": fixture.head})
+    return {"rows": rows, "post_ship": post_ship}, judgments
+
+
+def _check_unavailable_adapter(
+    root: Path, inputs: dict, plan: reviewer_pilot.PilotPlan, adapters: Sequence[ReviewAdapter], selected: int,
+) -> tuple[bool, dict]:
+    directory = root / "neg-unavailable"
+    plan.pin(directory)
+    ledger = directory / "ledger.jsonl"
+    header = ledger.read_bytes()
+    unrev_calls: list[tuple[str, str]] = []
+    unrev_adapters = tuple(_observed(replace(adapter, reviewed=False), unrev_calls) for adapter in adapters)
+    unrev = reviewer_pilot.run(**inputs, directory=directory, adapters=unrev_adapters, launch=True,
+                               capacity=lambda: True)
+    unrev_reserved = ledger.read_bytes() != header
+
+    unavail_calls: list[tuple[str, str]] = []
+    unavail_adapters = tuple(
+        _observed(replace(adapter, model=replace(adapter.model, available=False)), unavail_calls)
+        for adapter in adapters
+    )
+    unavail = reviewer_pilot.run(**inputs, directory=directory, adapters=unavail_adapters, launch=True,
+                                 capacity=lambda: True)
+    events = _ledger_events(directory)
+    verdicts = _recorded_verdicts(events)
+    event_names = [row["event"] for row in events]
+    passed = (
+        unrev["skips"].get("isolation_required") == selected
+        and not unrev_reserved
+        and unavail["skips"].get("model_unavailable") == selected
+        and event_names == ["pin", *(["reserve", "release"] * selected)]
+        and unrev["completed"] == unavail["completed"] == 0
+        and unavail["spent_usd"] == 0.0
+        and not unrev_calls and not unavail_calls and not verdicts
+    )
+    return passed, {
+        "outcome": "refused", "reason": "model_unavailable", "isolation_reason": "isolation_required",
+        "model_unavailable_skips": unavail["skips"].get("model_unavailable", 0),
+        "isolation_required_skips": unrev["skips"].get("isolation_required", 0),
+        "ledger_events": event_names, "completed": unrev["completed"] + unavail["completed"],
+        "spent_usd": unavail["spent_usd"], "adapter_calls": len(unrev_calls) + len(unavail_calls),
+        "recorded_verdicts": len(verdicts), "synthesized_judgment": bool(verdicts),
+        "synthesized_approval": "approve" in verdicts,
+    }
+
+
+def _check_changed_inputs(
+    root: Path, inputs: dict, plan: reviewer_pilot.PilotPlan, adapters: Sequence[ReviewAdapter],
+) -> tuple[bool, dict]:
+    calls: list[tuple[str, str]] = []
+    observed = tuple(_observed(adapter, calls) for adapter in adapters)
+
+    mutated_history = root / "neg-changed-history.jsonl"
+    records = [json.loads(line) for line in inputs["history"].read_text(encoding="utf-8").splitlines()]
+    mutated_history.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    history_inputs = {**inputs, "history": mutated_history}
+    dir_history = root / "neg-changed-history"
+    reviewer_pilot.preview(**history_inputs).pin(dir_history)
+    history_header = (dir_history / "ledger.jsonl").read_bytes()
+    records[0]["opted_in"] = False
+    mutated_history.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    history_error = None
+    try:
+        reviewer_pilot.run(**history_inputs, directory=dir_history, adapters=observed, launch=True,
+                           capacity=lambda: True)
+    except ValueError as exc:
+        if "ledger does not match pinned plan" in str(exc):
+            history_error = "ledger_plan_mismatch"
+    history_unchanged = (dir_history / "ledger.jsonl").read_bytes() == history_header
+
+    dir_plan = root / "neg-changed-plan"
+    plan.pin(dir_plan)
+    plan_header = (dir_plan / "ledger.jsonl").read_bytes()
+    (dir_plan / "plan.json").write_text("{}\n", encoding="utf-8")
+    plan_error = None
+    try:
+        reviewer_pilot.run(**inputs, directory=dir_plan, adapters=observed, launch=True, capacity=lambda: True)
+    except PermissionError as exc:
+        if "pilot plan changed" in str(exc):
+            plan_error = "pilot_plan_changed"
+    plan_unchanged = (dir_plan / "ledger.jsonl").read_bytes() == plan_header
+
+    events = _ledger_events(dir_history) + _ledger_events(dir_plan)
+    reservations = sum(row.get("event") == "reserve" for row in events)
+    verdicts = _recorded_verdicts(events)
+    history_refused = history_error == "ledger_plan_mismatch" and history_unchanged
+    plan_refused = plan_error == "pilot_plan_changed" and plan_unchanged
+    passed = history_refused and plan_refused and not calls and reservations == 0 and not verdicts
+    return passed, {
+        "outcome": "refused", "reason": "changed_inputs",
+        "history_refused": history_refused, "history_error": history_error,
+        "plan_refused": plan_refused, "plan_error": plan_error,
+        "adapter_calls": len(calls), "reservations": reservations, "recorded_verdicts": len(verdicts),
+        "synthesized_judgment": bool(verdicts), "synthesized_approval": "approve" in verdicts,
+    }
+
+
+def _check_missing_judgment(
+    root: Path, fixture: Fixture, inputs: dict, plan: reviewer_pilot.PilotPlan,
+    outcomes: dict, judgments: dict[str, tuple[dict, dict]],
+) -> tuple[bool, dict]:
+    missing_case_id = next(cid for cid, (wk, _) in plan.primary_by_case.items() if wk == "8")
+    kept_export = [row for ticket, (row, _) in judgments.items() if ticket != "8"]
+    kept_preflight = [row for ticket, (_, row) in judgments.items() if ticket != "8"]
+
+    export_dir = root / "neg-missing-judgment-export"
+    exported = reviewer_pilot.export(
+        inputs["spec"], plan=plan, directory=fixture.private, outcomes=outcomes, judgments=kept_export,
+        output=export_dir,
+    )
+    exp_spec = json.loads((export_dir / "spec.json").read_bytes())
+    exp_evidence = json.loads((export_dir / "evidence.json").read_bytes())
+    trial_report = route_trial_report.build(exp_spec, exp_evidence)
+    judged_ids = {row["case_id"] for row in exp_evidence["judgments"]}
+
+    pf = reviewer_pilot_preflight.preflight(**inputs, outcomes=outcomes, judgments=kept_preflight,
+                                            private=fixture.private)
+    shortfall = pf["coverage"]["shortfalls"].get("missing-judgment", 0)
+    reconciled = pf["reconciliation"]["exclusions"].get("missing-judgment", 0)
+    synthesized_judgment = missing_case_id in judged_ids
+    synthesized_approval = (
+        synthesized_judgment
+        or trial_report["recommendation"] not in ("withhold", "rollback")
+        or pf["readiness"] != "withhold"
+        or pf["decision"]["recommendation"] not in ("withhold", "rollback")
+    )
+    passed = (
+        exported["coverage"]["disagreements"] == {"required": 1, "judged": 0}
+        and not synthesized_judgment
+        and trial_report["recommendation"] == "withhold"
+        and "missing-evidence:independent_judgment" in trial_report["reasons"]
+        and pf["readiness"] == "withhold"
+        and "missing-judgment" in pf["reasons"]
+        and shortfall == 1 and reconciled == 1
+        and pf["decision"]["recommendation"] == "withhold"
+    )
+    return passed, {
+        "outcome": "incomplete", "reason": "missing-judgment",
+        "export_coverage": exported["coverage"], "export_judgments": len(exp_evidence["judgments"]),
+        "report_recommendation": trial_report["recommendation"], "report_reasons": list(trial_report["reasons"]),
+        "preflight_readiness": pf["readiness"], "preflight_reasons": list(pf["reasons"]),
+        "preflight_shortfall": shortfall, "reconciliation_excluded": reconciled,
+        "decision_recommendation": pf["decision"]["recommendation"],
+        "synthesized_judgment": synthesized_judgment, "synthesized_approval": synthesized_approval,
+    }
+
+
+def _check_nonreturn(
+    root: Path, inputs: dict, plan: reviewer_pilot.PilotPlan, outcomes: dict,
+) -> tuple[bool, dict]:
+    directory = root / "neg-nonreturn"
+    plan.pin(directory)
+    faults = (local_double("claude", mode="timeout", timeout=0.25), local_double("codex", mode="malformed_stream"))
+    res = reviewer_pilot.run(**inputs, directory=directory, adapters=faults, launch=True, capacity=lambda: True)
+    events = _ledger_events(directory)
+    settles = [row for row in events if row.get("event") == "settle"]
+    timeout_event = next((row for row in settles if row.get("status") == "timed_out"), None)
+    malformed_event = next((row for row in settles if row.get("status") == "error"), None)
+    timeout_verdicts = _recorded_verdicts([timeout_event]) if timeout_event else []
+    malformed_verdicts = _recorded_verdicts([malformed_event]) if malformed_event else []
+    verdicts = _recorded_verdicts(events)
+
+    export_dir = root / "neg-nonreturn-export"
+    exported = reviewer_pilot.export(
+        inputs["spec"], plan=plan, directory=directory, outcomes=outcomes, judgments=(), output=export_dir,
+    )
+    exp_evidence = json.loads((export_dir / "evidence.json").read_bytes())
+    synthesized_judgment = bool(verdicts) or bool(exp_evidence["judgments"])
+    synthesized_approval = bool(verdicts) or exported["shadow_pairs"] > 0
+    passed = (
+        res["incomplete"] == 1 and res["failed"] == 1 and res["completed"] == 0
+        and timeout_event is not None and timeout_event.get("reason") == "timeout"
+        and timeout_event.get("record") is None
+        and malformed_event is not None and malformed_event.get("reason") == "candidate_error"
+        and malformed_event.get("record") is None
+        and not verdicts and exported["shadow_pairs"] == 0 and not exp_evidence["judgments"]
+    )
+    return passed, {
+        "outcome": "incomplete", "reason": "nonreturn",
+        "timeout": {
+            "outcome": "incomplete",
+            "status": timeout_event.get("status") if timeout_event else None,
+            "reason": timeout_event.get("reason") if timeout_event else None,
+            "incomplete": res["incomplete"],
+            "completed": len(timeout_verdicts),
+            "recorded_verdicts": len(timeout_verdicts),
+        },
+        "malformed_stream": {
+            "outcome": "incomplete",
+            "status": malformed_event.get("status") if malformed_event else None,
+            "reason": malformed_event.get("reason") if malformed_event else None,
+            "failed": res["failed"],
+            "completed": len(malformed_verdicts),
+            "recorded_verdicts": len(malformed_verdicts),
+        },
+        "completed": res["completed"], "incomplete": res["incomplete"], "failed": res["failed"],
+        "recorded_verdicts": len(verdicts), "shadow_pairs": exported["shadow_pairs"],
+        "export_judgments": len(exp_evidence["judgments"]),
+        "synthesized_judgment": synthesized_judgment, "synthesized_approval": synthesized_approval,
+    }
+
+
+def _check_repeat_run(
+    fixture: Fixture, inputs: dict, adapters: Sequence[ReviewAdapter],
+    primary_result: dict, ledger_before: bytes, primary_events: Sequence[dict],
+) -> tuple[bool, dict]:
+    reservations_before = sum(row.get("event") == "reserve" for row in primary_events)
+    repeat_calls: list[tuple[str, str]] = []
+    observed = tuple(_observed(adapter, repeat_calls) for adapter in adapters)
+    again = reviewer_pilot.run(**inputs, directory=fixture.private, adapters=observed, launch=True,
+                               capacity=lambda: True)
+    ledger_after = (fixture.private / "ledger.jsonl").read_bytes()
+    events_after = _ledger_events(fixture.private)
+    reservations_after = sum(row.get("event") == "reserve" for row in events_after)
+    new_verdicts = _recorded_verdicts(events_after[len(primary_events):])
+    duplicate_skips = again["skips"].get("duplicate_case", 0)
+    new_reservations = reservations_after - reservations_before
+    spent_delta = round(again["spent_usd"] - primary_result["spent_usd"], 6)
+    ledger_unchanged = ledger_after == ledger_before
+    passed = (
+        primary_result["completed"] > 0
+        and duplicate_skips == primary_result["completed"]
+        and new_reservations == 0
+        and ledger_unchanged
+        and not repeat_calls
+        and not new_verdicts
+        and spent_delta == 0.0
+    )
+    return passed, {
+        "outcome": "refused", "reason": "duplicate_case",
+        "duplicate_skips": duplicate_skips, "new_reservations": new_reservations,
+        "extra_adapter_calls": len(repeat_calls), "ledger_unchanged": ledger_unchanged,
+        "spent_usd_delta": spent_delta,
+        "synthesized_judgment": bool(new_verdicts), "synthesized_approval": "approve" in new_verdicts,
+    }
+
+
 def rehearse(root: Path, *, adapter_factory: Callable[[Fixture], Sequence[ReviewAdapter]] = local_doubles) -> dict:
     with _isolated_git():
         return _rehearse(root, adapter_factory)
@@ -267,9 +568,24 @@ def _rehearse(root: Path, adapter_factory: Callable[[Fixture], Sequence[ReviewAd
     default_reserved = ledger.read_bytes() != header
 
     requests: list[tuple[str, str]] = []
-    adapters = tuple(_observed(adapter, requests) for adapter in adapter_factory(fixture))
+    raw_adapters = tuple(adapter_factory(fixture))
+    adapters = tuple(_observed(adapter, requests) for adapter in raw_adapters)
     result = reviewer_pilot.run(**inputs, directory=fixture.private, adapters=adapters, launch=True,
                                 capacity=lambda: True)
+    primary_ledger = ledger.read_bytes()
+    primary_events = _ledger_events(fixture.private)
+    complete_adapters = tuple(
+        ({a.harness: a for a in local_doubles(fixture)} | {a.harness: a for a in raw_adapters}).values()
+    )
+    outcomes, judgments = _synthetic_outcomes(fixture, plan, primary_events)
+
+    unavailable_ok, unavailable_outcome = _check_unavailable_adapter(
+        root, inputs, plan, complete_adapters, summary["selected"],
+    )
+    changed_ok, changed_outcome = _check_changed_inputs(root, inputs, plan, complete_adapters)
+    missing_ok, missing_outcome = _check_missing_judgment(root, fixture, inputs, plan, outcomes, judgments)
+    nonreturn_ok, nonreturn_outcome = _check_nonreturn(root, inputs, plan, outcomes)
+    repeat_ok, repeat_outcome = _check_repeat_run(fixture, inputs, raw_adapters, result, primary_ledger, primary_events)
 
     diff = fixture.git("diff", "--full-index", fixture.base, fixture.head)
     payloads = [json.loads(payload) for _, payload in requests]
@@ -290,6 +606,18 @@ def _rehearse(root: Path, adapter_factory: Callable[[Fixture], Sequence[ReviewAd
         and default["completed"] == 0 and not default_reserved,
         "both_adapter_paths": calls == Counter(claude=1, codex=1) and result["completed"] == selected
         and result["failed"] == result["incomplete"] == 0,
+        "unavailable_adapter": unavailable_ok,
+        "changed_inputs": changed_ok,
+        "missing_judgment": missing_ok,
+        "nonreturn": nonreturn_ok,
+        "repeat_run": repeat_ok,
+    }
+    negative_outcomes = {
+        "unavailable_adapter": unavailable_outcome,
+        "changed_inputs": changed_outcome,
+        "missing_judgment": missing_outcome,
+        "nonreturn": nonreturn_outcome,
+        "repeat_run": repeat_outcome,
     }
     failures = sorted(name for name, passed in controls.items() if not passed)
     return {
@@ -299,6 +627,7 @@ def _rehearse(root: Path, adapter_factory: Callable[[Fixture], Sequence[ReviewAd
         "plan_sha256": plan.sha256, "worker_prompt_sha256": pinned["worker_prompt_sha256"],
         "pins": {route["route"]: {k: route[k] for k in ("model_version", "prompt_version")} for route in routes},
         "controls": controls,
+        "negative_outcomes": negative_outcomes,
         "counts": {
             "eligible": summary["eligible"], "selected": selected, "excluded": summary["excluded"],
             "completed": result["completed"], "failed": result["failed"], "incomplete": result["incomplete"],
