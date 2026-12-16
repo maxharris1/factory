@@ -191,8 +191,8 @@ def test_missing_tables_report_unavailable(tmp_path: Path) -> None:
 
     report = _report(path)
 
-    assert {report[k] for k in ("decisions", "categories", "in_window_heads", "expected_attempts", "join")} == {
-        "unavailable"}
+    assert {report[k] for k in ("decisions", "categories", "exposure", "in_window_heads", "expected_attempts",
+                                "join")} == {"unavailable"}
 
 
 @pytest.mark.parametrize("fmt", ["json", "text"])
@@ -500,46 +500,208 @@ def test_positive_control_attributes_provider(tmp_path: Path, capsys: pytest.Cap
                                       "success_rate": 1.0, "failure_rate": 0.0}},
         "winner": None,
     }
-    assert "  codex-cloud attempts=1 succeeded=1 failed=0 unsettled=0 success=100.0% failure=0.0%" in text
+    assert "exposure: launches=1\n" in text
+    assert (
+        "  codex-cloud attempts=1 reported=1 not_reported=0 unsettled=0 reported_rate=100.0% not_reported_rate=0.0%"
+    ) in text
+    for forbidden in ("winner", "succeeded", "success", "pass"):
+        assert forbidden not in text.lower()
 
 
-def test_winner_needs_a_strict_leader_among_settled_providers(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("claude_state", "cursor_state"), [
+    ("reported", "timed-out"),
+    ("timed-out", "reported"),
+])
+def test_two_head_exposure_never_names_winner_in_either_direction(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], claude_state: str, cursor_state: str
+) -> None:
     snap = Snapshot(tmp_path / "factory.db", launches=True)
-    lanes = [("codex-cloud", "reported"), ("codex-cloud", "timed-out"), ("claude-cloud", "reported"),
-             ("claude-cloud", "gap"), ("cursor-cloud", "running"), ("Provider-0042-a1b2", "reported")]
-    for pr, (runner, state) in enumerate(lanes, start=80):
-        snap.decision(pr, _head(pr), LO + pr, reason=None, launched=True, lane_runner=runner, lane_state=state)
+    snap.decision(80, _head(80), LO + 80, reason=None, launched=True,
+                  lane_runner="claude-cloud", lane_state=claude_state)
+    snap.decision(81, _head(81), LO + 81, reason=None, launched=True,
+                  lane_runner="cursor-cloud", lane_state=cursor_state)
+
+    report, text = _cli(snap.close(), capsys)
+
+    claude_reported = int(claude_state == "reported")
+    cursor_reported = int(cursor_state == "reported")
+    assert report["exposure"] == {
+        "launches": 2,
+        "providers": {
+            "claude-cloud": {
+                "attempts": 1, "succeeded": claude_reported, "failed": 1 - claude_reported, "unsettled": 0,
+                "success_rate": float(claude_reported), "failure_rate": float(1 - claude_reported),
+            },
+            "cursor-cloud": {
+                "attempts": 1, "succeeded": cursor_reported, "failed": 1 - cursor_reported, "unsettled": 0,
+                "success_rate": float(cursor_reported), "failure_rate": float(1 - cursor_reported),
+            },
+        },
+        "winner": None,
+    }
+    assert "exposure: launches=2\n" in text
+    assert (
+        f"  claude-cloud attempts=1 reported={claude_reported} not_reported={1 - claude_reported} unsettled=0"
+        f" reported_rate={claude_reported * 100:.1f}% not_reported_rate={(1 - claude_reported) * 100:.1f}%"
+    ) in text
+    assert (
+        f"  cursor-cloud attempts=1 reported={cursor_reported} not_reported={1 - cursor_reported} unsettled=0"
+        f" reported_rate={cursor_reported * 100:.1f}% not_reported_rate={(1 - cursor_reported) * 100:.1f}%"
+    ) in text
+    for forbidden in ("winner", "succeeded", "success", "pass"):
+        assert forbidden not in text.lower()
+
+
+def test_reported_product_finding_and_pass_both_count_as_returned(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests import test_qa_cloud as qa_cloud
+
+    lab = qa_cloud.Lab(tmp_path, lanes=1, gate="block")
+    qa_cloud._ready_thread(lab)
+    lab.tick(3)
+    lab.run.post("q1", lab.only_comment())
+    lab.run.poll()
+
+    lab.current_head = qa_cloud.HEAD_B
+    lab.head_outcome["qa-1"] = "failed"
+    lab.run.post("r2", qa_cloud.ready(qa_cloud.HEAD_B, body=qa_cloud.scenarios("qa-1", "qa-2", pack="demo")),
+                 head=qa_cloud.HEAD_B)
+    lab.run.poll()
+    lab.tick(8)
+    fail_comment = lab.posted["qa-comment-2"][1]
+    assert "result=FAIL" in fail_comment and "cause=product" in fail_comment
+    lab.run.post("q2", fail_comment)
+    lab.run.poll()
+    assert lab.run.rows("SELECT state, result FROM qa_runs ORDER BY started_at") == [
+        ("reported", "PASS"), ("reported", "FAIL"),
+    ]
+
+    db_path = lab.run.queue.path
+    before = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    args = ["--project", qa_cloud.REPO, "--db", str(db_path),
+            "--since", "1970-01-01T00:00:00Z", "--until", "1970-01-01T01:00:00Z"]
+    coverage.main([*args, "--format", "json"])
+    raw_json = capsys.readouterr().out
+    report = json.loads(raw_json)
+    coverage.main(args)
+    text = capsys.readouterr().out
+    after = hashlib.sha256(db_path.read_bytes()).hexdigest()
+
+    assert after == before
+    assert report["categories"] == {"launched": 2}
+    assert report["exposure"] == {
+        "launches": 3,
+        "providers": {
+            "claude-cloud": {
+                "attempts": 3, "succeeded": 3, "failed": 0, "unsettled": 0,
+                "success_rate": 1.0, "failure_rate": 0.0,
+            },
+        },
+        "winner": None,
+    }
+    assert "exposure: launches=3\n" in text
+    assert (
+        "  claude-cloud attempts=3 reported=3 not_reported=0 unsettled=0 reported_rate=100.0% not_reported_rate=0.0%"
+    ) in text
+    for forbidden in ("winner", "succeeded", "success", "pass"):
+        assert forbidden not in text.lower()
+    for secret in (qa_cloud.REPO, qa_cloud.HEAD_A, qa_cloud.HEAD_B):
+        assert secret not in raw_json
+        assert secret not in text
+
+
+def test_exposure_handles_unsettled_unlisted_retries_and_launch_failures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    snap.decision(82, _head(82), LO + 82, reason=None, launched=True,
+                  lane_runner="claude-cloud", lane_state="reported")
+    snap.decision(83, _head(83), LO + 83, reason=None, failed_launch=True, launched=True,
+                  lane_runner="claude-cloud", lane_state="reported")
+    snap.decision(84, _head(84), LO + 84, reason=None, failed_launch=True,
+                  lane_runner="claude-cloud")
+    snap.decision(85, _head(85), LO + 85, reason=None, launched=True,
+                  lane_runner="codex-cloud", lane_state="timed-out")
+    codex_run = snap.conn.execute("SELECT run_id FROM qa_runs WHERE ticket_id = '85'").fetchone()[0]
+    snap.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?, NULL, 'codex-cloud', 'reported')",
+                      (snap._id("lane"), codex_run, LO + 86))
+    snap.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?, NULL, 'codex-cloud', 'running')",
+                      (snap._id("lane"), codex_run, LO + 87))
+    snap.decision(86, _head(86), LO + 88, reason=None, launched=True,
+                  lane_runner="cursor-cloud", lane_state="running")
+    unlisted_long = "a" * 33
+    snap.decision(87, _head(87), LO + 89, reason=None, launched=True,
+                  lane_runner="Provider-0042-a1b2", lane_state="reported")
+    snap.decision(88, _head(88), LO + 90, reason=None, launched=True,
+                  lane_runner=unlisted_long, lane_state="gap")
     path = snap.close()
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
 
-    tied = _report(path)["exposure"]
-    conn = sqlite3.connect(path)
-    conn.execute("UPDATE qa_lanes SET state = 'reported' WHERE state = 'gap'")
-    conn.commit()
-    conn.close()
-    led = _report(path)["exposure"]
+    report, text = _cli(path, capsys)
+    after = hashlib.sha256(path.read_bytes()).hexdigest()
 
-    assert tied["launches"] == 6
-    assert tied["winner"] is None
-    assert tied["providers"]["cursor-cloud"] == {"attempts": 1, "succeeded": 0, "failed": 0, "unsettled": 1,
-                                                 "success_rate": None, "failure_rate": None}
-    assert tied["providers"]["unlisted"]["attempts"] == 1
-    assert "Provider-0042-a1b2" not in json.dumps(tied)
-    assert led["winner"] == "claude-cloud"
+    assert after == before
+    assert report["categories"] == {"launch-failed": 1, "launched": 6}
+    assert report["exposure"] == {
+        "launches": 8,
+        "providers": {
+            "claude-cloud": {
+                "attempts": 2, "succeeded": 2, "failed": 0, "unsettled": 0,
+                "success_rate": 1.0, "failure_rate": 0.0,
+            },
+            "codex-cloud": {
+                "attempts": 3, "succeeded": 1, "failed": 1, "unsettled": 1,
+                "success_rate": 0.5, "failure_rate": 0.5,
+            },
+            "cursor-cloud": {
+                "attempts": 1, "succeeded": 0, "failed": 0, "unsettled": 1,
+                "success_rate": None, "failure_rate": None,
+            },
+            "unlisted": {
+                "attempts": 2, "succeeded": 1, "failed": 1, "unsettled": 0,
+                "success_rate": 0.5, "failure_rate": 0.5,
+            },
+        },
+        "winner": None,
+    }
+    assert (
+        "  claude-cloud attempts=2 reported=2 not_reported=0 unsettled=0 reported_rate=100.0% not_reported_rate=0.0%"
+    ) in text
+    assert (
+        "  codex-cloud attempts=3 reported=1 not_reported=1 unsettled=1 reported_rate=50.0% not_reported_rate=50.0%"
+    ) in text
+    assert (
+        "  cursor-cloud attempts=1 reported=0 not_reported=0 unsettled=1 reported_rate=n/a not_reported_rate=n/a"
+    ) in text
+    assert (
+        "  unlisted attempts=2 reported=1 not_reported=1 unsettled=0 reported_rate=50.0% not_reported_rate=50.0%"
+    ) in text
+    for forbidden in ("winner", "succeeded", "success", "pass"):
+        assert forbidden not in text.lower()
+    raw_json = json.dumps(report)
+    for secret in (*snap.secrets, "Provider-0042-a1b2", unlisted_long):
+        assert secret not in raw_json
+        assert secret not in text
 
 
 @pytest.mark.parametrize(("table", "column", "categories"), [
     ("qa_lanes", "state", {"launched": 1}),
     ("qa_lanes", "runner", {"launched": 1}),
+    ("qa_lanes", "launch_called_at", {"launch-unavailable": 1}),
+    ("qa_lanes", "reason", {"launch-unavailable": 1}),
     ("qa_runs", "state", {"launch-unavailable": 1}),
     ("qa_runs", "scope", {"scope-unavailable": 1}),
 ])
-def test_exposure_unavailable_without_launch_evidence(tmp_path: Path, table: str, column: str,
+def test_exposure_unavailable_without_launch_evidence(tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                      table: str, column: str,
                                                       categories: dict[str, int]) -> None:
     snap = Snapshot(tmp_path / "factory.db", launches=True)
     snap.decision(90, _head(90), LO + 90, reason=None, launched=True)
     snap.conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
 
-    report = _report(snap.close())
+    report, text = _cli(snap.close(), capsys)
 
     assert report["categories"] == categories
     assert report["exposure"] == "unavailable"
+    assert "exposure: unavailable\n" in text

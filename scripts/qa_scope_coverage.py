@@ -233,14 +233,8 @@ def _exposure(lanes: list[tuple], launched: set[Key]) -> dict:
         settled = row["succeeded"] + row["failed"]
         row["success_rate"] = round(row["succeeded"] / settled, 4) if settled else None
         row["failure_rate"] = round(row["failed"] / settled, 4) if settled else None
-    rated = sorted(
-        ((row["success_rate"], name) for name, row in providers.items()
-         if row["success_rate"] is not None and name != UNLISTED_PROVIDER),
-        reverse=True,
-    )
-    winner = rated[0][1] if len(rated) > 1 and rated[0][0] > rated[1][0] else None
     launches = sum(row["attempts"] for row in providers.values())
-    return {"launches": launches, "providers": dict(sorted(providers.items())), "winner": winner}
+    return {"launches": launches, "providers": dict(sorted(providers.items())), "winner": None}
 
 
 def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) -> dict:
@@ -289,12 +283,12 @@ def _exposure_lines(exposure: object) -> list[str]:
         return [f"exposure: {exposure}"]
     if not exposure["launches"]:
         return ["exposure: no exposure (0 launches)"]
-    lines = [f"exposure: launches={exposure['launches']}, winner={exposure['winner'] or 'none'}"]
+    lines = [f"exposure: launches={exposure['launches']}"]
     for name, row in exposure["providers"].items():
         lines.append(
-            f"  {name} attempts={row['attempts']} succeeded={row['succeeded']} failed={row['failed']}"
-            f" unsettled={row['unsettled']} success={_rate(row['success_rate'])}"
-            f" failure={_rate(row['failure_rate'])}"
+            f"  {name} attempts={row['attempts']} reported={row['succeeded']} not_reported={row['failed']}"
+            f" unsettled={row['unsettled']} reported_rate={_rate(row['success_rate'])}"
+            f" not_reported_rate={_rate(row['failure_rate'])}"
         )
     return lines
 
