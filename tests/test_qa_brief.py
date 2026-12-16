@@ -961,7 +961,11 @@ _FAKE_PROBE_CURL = (
     '    file="${arg#file=@}"; name="$(basename "$file")"; echo "${name%.json}" >> "$LOG"; printf 204; exit 0\n'
     '  fi\n'
     'done\n'
-    '[ -s "$LANE" ] && [ -f "$ANSWER" ] || exit 7\n'
+)
+_FAKE_DIAL = (
+    '#!/bin/bash\n'
+    '[ "$3" = dial ] || exec "$REAL_BASH" "$@"\n'
+    '[ -s "$LANE" ] && [ -f "$ANSWER" ] || exit 1\n'
     'read -r addr owner silent < "$ANSWER"\n'
     'rest=$(tail -n +2 "$ANSWER"); [ -z "$rest" ] || printf "%s\\n" "$rest" > "$ANSWER"; rm -f "$CONNS.seen"\n'
     '[[ "$addr" == *:* ]] && client="[::1]:40000" server="[$addr]:$PORT" || client="127.0.0.1:40000" server="$addr:$PORT"\n'
@@ -1025,7 +1029,7 @@ def _probe(tmp_path: Path, backend: str) -> Iterator[_Probe]:
     fake, tools = tmp_path / "fake", tmp_path / "tools"
     fake.mkdir()
     tools.mkdir()
-    scripts = {"curl": _FAKE_PROBE_CURL, **({"ss": _FAKE_SS} if backend == "ss" else {}),
+    scripts = {"curl": _FAKE_PROBE_CURL, "bash": _FAKE_DIAL, **({"ss": _FAKE_SS} if backend == "ss" else {}),
                **({"lsof": _FAKE_LSOF} if backend == "lsof" else {})}
     for name, text in scripts.items():
         (fake / name).write_text(text)
@@ -1037,6 +1041,7 @@ def _probe(tmp_path: Path, backend: str) -> Iterator[_Probe]:
     env = {
         "PATH": f"{fake}:{tools}", "LOG": str(tmp_path / "posted"), "LANE": str(tmp_path / "lane.pid"),
         "ANSWER": str(tmp_path / "answer"), "CONNS": str(tmp_path / "conns"), "PORT": str(port),
+        "REAL_BASH": str(tools / "bash"),
     }
     stranger = subprocess.Popen(["sleep", "60"])
     try:
@@ -1196,13 +1201,13 @@ _V6_LANE = (
     "    c, _ = s.accept(); c.recv(4096); open(sys.argv[2], 'a').write('hit\\n')\n"
     "    c.sendall(b'HTTP/1.0 200 OK\\r\\nContent-Length: 0\\r\\n\\r\\n'); c.close()\n"
 )
-_ARMING_CURL = (
+_ARMING_DIAL = (
     '#!/bin/bash\n'
-    'if [ -f "$ARMED" ] && [[ " $* " == *":$PORT"* ]]; then\n'
+    'if [ -f "$ARMED" ] && [ "$3" = dial ] && [ "$5" = "$PORT" ]; then\n'
     '  rm -f "$LISTENING"; touch "$ARM"\n'
     '  for _ in $(seq 50); do [ -f "$LISTENING" ] && break; sleep 0.1; done\n'
     'fi\n'
-    'exec "$NEXT_CURL" "$@"\n'
+    'exec "$REAL_BASH" "$@"\n'
 )
 
 
@@ -1248,8 +1253,8 @@ class _TransientStranger:
 
 @contextmanager
 def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, dict[str, str]]]:
-    if not shutil.which("curl") or not (shutil.which("ss") or shutil.which("lsof")):
-        pytest.skip("needs curl and a listener backend")
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("needs a listener backend")
     port = free_port()
     stranger = _TransientStranger(tmp_path, port)
     try:
@@ -1266,8 +1271,8 @@ def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, 
         pytest.skip("this host cannot share an IPv6 port between a wildcard and a ::1 listener")
     fake = tmp_path / "fake"
     fake.mkdir()
-    (fake / "curl").write_text(_ARMING_CURL)
-    (fake / "curl").chmod(0o755)
+    (fake / "bash").write_text(_ARMING_DIAL)
+    (fake / "bash").chmod(0o755)
     (tmp_path / "lane.py").write_text(_V6_LANE)
     pid = tmp_path / "lane.pid"
     facts = _with_startup(verify=None, lane_config=replace(
@@ -1276,7 +1281,7 @@ def _transient(tmp_path: Path) -> Iterator[tuple[_TransientStranger, LaneFacts, 
     ))
     recording = recording_env(tmp_path)
     env = {
-        **recording, "PATH": f"{fake}:{recording['PATH']}", "NEXT_CURL": str(tmp_path / "bin" / "curl"),
+        **recording, "PATH": f"{fake}:{recording['PATH']}", "REAL_BASH": shutil.which("bash") or "bash",
         "PORT": str(port), "ARMED": str(tmp_path / "armed"), "ARM": str(tmp_path / "arm"),
         "LISTENING": str(tmp_path / "listening"),
     }
@@ -1469,3 +1474,86 @@ def test_one_shot_v6_stranger_cannot_establish_readiness(tmp_path: Path, runner:
     assert booted.returncode == 1 and "boot_seconds" not in booted.stdout, booted
     assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
     assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+
+
+_SHORT_BODY_LANE = (
+    "import socket, sys\n"
+    "s = socket.socket()\n"
+    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+    "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(8)\n"
+    "first = True\n"
+    "while True:\n"
+    "    c, _ = s.accept(); c.recv(4096)\n"
+    "    body = b'x' * 20 if first and sys.argv[2] == 'replay' else b'xx'\n"
+    "    c.sendall(b'HTTP/1.0 200 OK\\r\\nContent-Length: 20\\r\\n\\r\\n' + body); c.close(); first = False\n"
+    "    if sys.argv[2] == 'short': sys.exit(7)\n"
+)
+
+
+def _short_body_brief(tmp_path: Path, runner: str, mode: str) -> tuple[LaneFacts, str, Path]:
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    port, pid = free_port(), tmp_path / "lane.pid"
+    (tmp_path / "lane.py").write_text(_SHORT_BODY_LANE)
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
+        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port} {mode}",
+    ))
+    (tmp_path / "wt").mkdir()
+    return facts, brief_block(render_qa_brief(facts, runner), "Boot"), pid
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_boot_short_of_its_declared_body_is_not_ready(tmp_path: Path, runner: str) -> None:
+    facts, block, pid = _short_body_brief(tmp_path, runner, "short")
+    try:
+        booted = run_script(block, tmp_path / "wt", {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"},
+                            env=recording_env(tmp_path), timeout=60)
+    finally:
+        with suppress(FileNotFoundError, ValueError, ProcessLookupError):
+            os.killpg(int(pid.read_text()), 9)
+
+    assert booted.returncode != 0 and "boot_seconds" not in booted.stdout, booted
+    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_replay_short_of_its_declared_body_is_not_reused(tmp_path: Path, runner: str) -> None:
+    facts, block, pid = _short_body_brief(tmp_path, runner, "replay")
+    paths, env = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, recording_env(tmp_path)
+    try:
+        booted = run_script(block, tmp_path / "wt", paths, env=env, timeout=60)
+        assert booted.returncode == 0 and "boot_seconds" in booted.stdout, booted
+        first = int(pid.read_text())
+
+        again = run_script(block, tmp_path / "wt", paths, env=env, timeout=60)
+    finally:
+        with suppress(FileNotFoundError, ValueError, ProcessLookupError):
+            os.killpg(int(pid.read_text()), 9)
+
+    assert "reused" not in again.stdout, again
+    assert _gone(first)
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_boot_starts_the_lane_promptly_when_nothing_answers(tmp_path: Path, runner: str) -> None:
+    port, pid = free_port(), tmp_path / "lane.pid"
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
+        boot=f"echo $$ > {pid}; exec sleep 30",
+    ))
+    block = brief_block(render_qa_brief(facts, runner), "Boot").replace(f"/tmp/swarm-{facts.pr}", str(tmp_path / "swarm"))
+    (tmp_path / "wt").mkdir()
+    started = time.monotonic()
+    boot = subprocess.Popen(["bash", "-c", block], cwd=tmp_path / "wt", env=recording_env(tmp_path),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        while not pid.exists() and time.monotonic() - started < 10:
+            time.sleep(0.05)
+        assert pid.exists() and time.monotonic() - started < 2, time.monotonic() - started
+    finally:
+        boot.kill()
+        boot.wait()
+        with suppress(FileNotFoundError, ValueError, ProcessLookupError):
+            os.killpg(int(pid.read_text()), 9)
