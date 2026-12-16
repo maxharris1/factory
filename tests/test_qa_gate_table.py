@@ -9,12 +9,17 @@ import pytest
 from lib import job_detail
 from lib.dispatch.qa import CheckEvidence, Covered, Proceed, decide_gate
 from lib.dispatch.types import CIResult
+from lib.dispatcher import Dispatcher
+from lib.grok_delivery import PullDriverDelivery
 from lib.orch_yml import Approvals
 from lib.update_check import HeadDiff
 from tests.qa_support import (
     APPROVALS,
     HEAD_A,
     HEAD_B,
+    REPO,
+    TICKET,
+    TRUSTED,
     Harness,
     approve_evidence_check,
     evidence_verdict,
@@ -892,3 +897,167 @@ def test_replayed_overrule_on_a_blocked_qa_evidence_check_queues_no_second_revie
     _go(run, "g2", OVERRULE_GO.format(head=""))
     assert _outcome(run, "g2") == ("rejected-overrule-state",)
     assert _reviews_from(run, "g2") == []
+
+
+ANSWERS_RESUME = "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nQA env fixed; rerun QA."
+FIRST_STOP_KEY = f"t7:{REPO}\x1f{TICKET}:qa-env-failed:{HEAD_A}"
+
+
+def _pulling(run: Harness) -> Harness:
+    run.dispatcher = Dispatcher(
+        run.queue.path,
+        run.queue,
+        trusted_logins=TRUSTED,
+        review_actions=run.actions,
+        grok_delivery=PullDriverDelivery(),
+        approvals=APPROVALS,
+    )
+    run.thread.dispatcher = run.dispatcher
+    return run
+
+
+def _parked_once(run: Harness) -> None:
+    _reviewing(run)
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    _lane_reports(run, "q1", HEAD_A, "BLOCKED")
+    run.poll(2)
+    _lane_reports(run, "q2", HEAD_A, "BLOCKED")
+    run.poll(6)
+
+
+def _resume_by_answers(run: Harness) -> str:
+    run.post("ans-1", ANSWERS_RESUME)
+    run.poll(2)
+    return "ans-1"
+
+
+def _resume_by_go(run: Harness) -> str:
+    run.post("go-1", "/go", author="maxharris1")
+    run.poll(2)
+    return "go-1"
+
+
+def _env_wakes(run: Harness) -> list[tuple]:
+    return run.rows(
+        "SELECT source_comment_id, dedupe_key FROM jobs WHERE action = 'qa-env-failed' ORDER BY rowid"
+    )
+
+
+def _inbox_keys(run: Harness) -> list[tuple]:
+    return run.rows(
+        """
+        SELECT driver_inbox.logical_key FROM driver_inbox
+        JOIN jobs ON jobs.id = driver_inbox.job_id
+        WHERE jobs.action = 'qa-env-failed' ORDER BY jobs.rowid
+        """
+    )
+
+
+def _assert_parked_after_second_stop(run: Harness) -> None:
+    assert run.rows("SELECT workflow_state, paused_action, paused_head FROM ticket_state") == [
+        ("waiting-max", "qa", HEAD_A)
+    ]
+    assert run.rows("SELECT attempt FROM jobs WHERE action = 'qa' ORDER BY rowid") == [(1,), (2,), (1,), (2,)]
+    assert _fix_jobs(run) == []
+    assert _evidence_checks(run) == []
+    assert run.actions.handoffs == []
+
+
+@pytest.mark.parametrize("resume", [_resume_by_answers, _resume_by_go], ids=["answers", "go"])
+def test_a_resumed_qa_that_parks_again_on_the_same_head_wakes_the_driver_once_per_stop(
+    tmp_path: Path, resume
+) -> None:
+    run = _pulling(Harness(tmp_path, blocking()))
+    _parked_once(run)
+    assert _env_wakes(run) == [("v1", FIRST_STOP_KEY)]
+
+    resumed_by = resume(run)
+    _lane_reports(run, "q3", HEAD_A, "BLOCKED")
+    run.poll(2)
+    assert _env_wakes(run) == [("v1", FIRST_STOP_KEY)]
+    _lane_reports(run, "q4", HEAD_A, "BLOCKED")
+    run.poll(6)
+
+    _assert_parked_after_second_stop(run)
+    assert _env_wakes(run) == [
+        ("v1", FIRST_STOP_KEY),
+        (resumed_by, f"{FIRST_STOP_KEY}:{resumed_by}"),
+    ]
+    scope = f"{REPO}\x1f{TICKET}"
+    assert _inbox_keys(run) == [
+        (f"{scope}\x1fqa-env-failed\x1fv1",),
+        (f"{scope}\x1fqa-env-failed\x1f{resumed_by}",),
+    ]
+    with run.queue.connect() as connection:
+        second = connection.execute(
+            "SELECT id, detail FROM jobs WHERE action = 'qa-env-failed' ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        detail = json.loads(job_detail.load_row(connection, second["id"], second["detail"]))
+    assert detail["diagnosis"]["head"] == HEAD_A
+    assert detail["diagnosis"]["source"]["comment_id"] == "q4"
+
+    run.poll(3)
+    _pulling(run).poll(3)
+    assert len(_env_wakes(run)) == 2
+    assert len(_inbox_keys(run)) == 2
+    _assert_parked_after_second_stop(run)
+
+
+def test_a_resumed_qa_reaches_the_fake_delivery_boundary_once_per_stop(tmp_path: Path) -> None:
+    run = Harness(tmp_path, blocking())
+    _parked_once(run)
+    _resume_by_answers(run)
+    _lane_reports(run, "q3", HEAD_A, "BLOCKED")
+    run.poll(2)
+    _lane_reports(run, "q4", HEAD_A, "BLOCKED")
+    run.poll(6)
+
+    scope = f"{REPO}\x1f{TICKET}"
+    keys = [key for key in run.dispatcher.grok_delivery.logical_keys if "\x1fqa-env-failed\x1f" in key]
+    assert keys == [f"{scope}\x1fqa-env-failed\x1fv1", f"{scope}\x1fqa-env-failed\x1fans-1"]
+
+
+def _resumed_lane_times_out(run: Harness) -> None:
+    run.now[0] += blocking().timeout_minutes * 60 + 1
+
+
+def _resumed_lane_blocked(run: Harness) -> None:
+    _lane_reports(run, "q4", HEAD_A, "BLOCKED")
+
+
+@pytest.mark.parametrize(
+    "environment_fails", [_resumed_lane_blocked, _resumed_lane_times_out], ids=["blocked", "job-failed"]
+)
+def test_a_resumed_cycle_ending_with_or_without_a_report_wakes_the_driver_from_the_resume(
+    tmp_path: Path, environment_fails
+) -> None:
+    run = Harness(tmp_path, blocking())
+    _parked_once(run)
+    _resume_by_answers(run)
+    _lane_reports(run, "q3", HEAD_A, "BLOCKED")
+    run.poll(2)
+    environment_fails(run)
+    run.poll(6)
+
+    _assert_parked_after_second_stop(run)
+    assert [source for source, _ in _env_wakes(run)] == ["v1", "ans-1"]
+
+
+def test_duplicate_reports_and_a_rejected_resume_after_the_second_stop_wake_nothing(tmp_path: Path) -> None:
+    run = Harness(tmp_path, blocking())
+    _parked_once(run)
+    _resume_by_answers(run)
+    _lane_reports(run, "q3", HEAD_A, "BLOCKED")
+    run.poll(2)
+    _lane_reports(run, "q4", HEAD_A, "BLOCKED")
+    run.poll(6)
+    wakes = _env_wakes(run)
+
+    run.post("q4-dup", qa_report(HEAD_A, "BLOCKED"))
+    run.post("ans-2", ANSWERS_RESUME, author="mallory")
+    run.poll(6)
+
+    assert _outcome(run, "q4-dup") == ("qa-duplicate",)
+    assert _outcome(run, "ans-2") == ("rejected-answers-author",)
+    assert _env_wakes(run) == wakes
+    _assert_parked_after_second_stop(run)

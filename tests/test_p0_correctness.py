@@ -117,6 +117,7 @@ def test_qa_parked_ticket_resumes_via_answers_and_ships(tmp_path: Path) -> None:
 
     assert run.actions.handoffs == [HEAD_A]
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("handed-off",)]
+    assert run.rows("SELECT source_comment_id FROM jobs WHERE action = 'qa-env-failed'") == [("v1",)]
 
 
 def test_qa_parked_ticket_resumes_via_slash_go_and_resets_env_retry_budget(
@@ -148,6 +149,10 @@ def test_qa_parked_ticket_resumes_via_slash_go_and_resets_env_retry_budget(
     assert run.rows("SELECT workflow_state, paused_action FROM ticket_state") == [
         ("waiting-max", "qa")
     ]
+    assert run.rows(
+        "SELECT source_comment_id FROM jobs WHERE action = 'qa-env-failed' ORDER BY rowid"
+    ) == [("v1",), ("go-1",)]
+    assert len(run.qa_jobs()) == 4
 
 
 # ---------------------------------------------------------------------------
