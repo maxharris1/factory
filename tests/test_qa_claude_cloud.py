@@ -4524,3 +4524,56 @@ def test_helper_validates_launch_account_members_and_replays_legacy_receipts(tmp
         path.write_text(json.dumps(stored), encoding="utf-8")
         receipt = _claude_cloud_exec._read_launch_receipt(path, "lane-1")
         assert receipt is not None and receipt["member"] == replayed
+
+
+def _brief_of(size: int, char: str) -> str:
+    width = len(char.encode())
+    head = "# QA lane 1 brief\n" + "x" * ((size - 18) % width)
+    return head + char * ((size - len(head.encode())) // width)
+
+
+@pytest.mark.parametrize("path", ["local", "helper"])
+@pytest.mark.parametrize("char", ["a", "é", "𝄞"], ids=["ascii", "2-byte", "4-byte"])
+@pytest.mark.parametrize("size", [131070, 131071, 131072, 131073])
+def test_brief_cap_replay_refuses_before_spawn(tmp_path: Path, path: str, char: str, size: int) -> None:
+    brief = _brief_of(size, char)
+    assert len(brief.encode()) == size
+    assert len(brief) < 131071 or char == "a"
+    spawned: list[list[str]] = []
+
+    def fake_run_pty(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        spawned.append(argv)
+        return subprocess.CompletedProcess(argv, 0, MEASURED_780_TRANSCRIPT, "")
+
+    transport, _state = _bot_transport(tmp_path)
+    if path == "local":
+        runner, _ = _runner(tmp_path, run_pty=fake_run_pty)
+    else:
+        runner = _ssh_runner(tmp_path, transport)
+    lane = _lane(brief=brief)
+
+    if size <= 131071:
+        runner.launch(lane)
+        if path == "local":
+            [argv] = spawned
+            assert argv[argv.index("--cloud") + 1] == brief
+        else:
+            assert _requests(transport, "launch")[0]["brief"] == brief
+        return
+    with pytest.raises(claude_cloud.BriefTooLarge) as refused:
+        runner.launch(lane)
+    assert str(refused.value) == f"brief is {size} bytes; one claude launch argument holds at most 131071"
+    assert spawned == [] and transport.calls == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="MAX_ARG_STRLEN is a Linux bound")
+def test_brief_cap_matches_execve_bound() -> None:
+    true = shutil.which("true")
+    assert true is not None
+    assert subprocess.run([true, "x" * 131071], check=False).returncode == 0
+    with pytest.raises(OSError) as refused:
+        subprocess.run([true, "x" * 131072], check=False)
+    assert refused.value.errno == errno.E2BIG
+    claude_cloud.check_brief("x" * 131071)
+    with pytest.raises(claude_cloud.BriefTooLarge):
+        claude_cloud.check_brief("x" * 131072)

@@ -55,7 +55,7 @@ from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
-from lib.qa_runners.claude_cloud import ClaudeCloudRunner
+from lib.qa_runners.claude_cloud import RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, check_brief
 from lib.qa_storage import (
     BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, LaneLinks, Storage, StorageError,
     StoredObject, lane_prefix, links_for_lane, pack_key, run_prefix,
@@ -96,9 +96,8 @@ _UNSET = object()
 
 OPEN = ("launching", "running")
 REPLAY_FINISHED = -1
-# Linux caps one execve argument at 131072 bytes, and claude-cloud passes the brief as one.
-LAUNCH_ARGUMENT_CAP = 131072
 GAPS = ("gap", "timed-out")
+BRIEF_REFUSED = "launch-failed:BriefTooLarge"
 FINAL_INTAKE = ("timeout-final-intake", "timeout-no-result-intake", "ended-final-intake")
 TIMEOUT_STOP_UNCONFIRMED_PREFIX = "timeout-stop-unconfirmed:"
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
@@ -112,6 +111,7 @@ BUCKET_BACKOFF_SECONDS = 900
 BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 LOCAL_DOCKER_RUNNER = "local-docker"
+StartupObservation = Literal["requested", "omitted:argument-cap", "not-offered"]
 _POST_BOOT_RUNNERS = frozenset({"claude-cloud", "cursor-cloud"})
 _MEASUREMENT_RECORD = "exploration/measurement.json"
 _RECEIPT_CAPABILITIES = frozenset({caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS})
@@ -1519,6 +1519,7 @@ class QaWorker:
     progress: ProgressRecorder | _ProgressDefault | None = _AUTO_PROGRESS
     _progress_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _progress_errors: set[str] = field(default_factory=set, init=False, repr=False)
+    _startup: dict[str, StartupObservation] = field(default_factory=dict, init=False, repr=False)
     _usage_limited_until: dict[str, float] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -1579,6 +1580,8 @@ class QaWorker:
             f"{name}={value:.1f}s" if isinstance(value, float) else f"{name}={value}"
             for name, value in diagnosis.intervals.items()
         )
+        if row.lane_id in self._startup:
+            intervals += f" startup={self._startup[row.lane_id]}"
         self.log(
             f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: stalled at {diagnosis.stage}; {intervals}"
         )
@@ -2016,6 +2019,15 @@ class QaWorker:
             try:
                 lane, links = self._lane(plan, row, runner)
                 launched = self.runners[runner].launch(lane)
+            except BriefTooLarge as exc:
+                self.log(
+                    f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: "
+                    f"brief refused before launch on {runner}: {exc}"
+                )
+                with self.queue.connect() as connection:
+                    connection.execute("UPDATE qa_lanes SET launch_called_at = NULL WHERE lane_id = ?", (row.lane_id,))
+                self._close(replace(row, launch_called_at=None), "gap", BRIEF_REFUSED)
+                return "gap"
             except (RunnerOutage, UsageLimit) as exc:
                 if not first:
                     self.log(
@@ -2083,6 +2095,12 @@ class QaWorker:
             )
             self._progress(row, Milestone.RUNNER_ACCEPTED, accepted_at, pool_member=launched.served_by)
             self._start_telemetry(plan, row)
+            self._startup[row.lane_id] = startup = _startup_observation(runner, links)
+            if startup == "omitted:argument-cap":
+                self.log(
+                    f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: startup receipts omitted by design "
+                    "(argument-cap); startup milestones are not expected"
+                )
         return "launched"
 
     def _lane_inputs(
@@ -2201,10 +2219,14 @@ class QaWorker:
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
         brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
-        if links.startup and len(brief.encode()) >= LAUNCH_ARGUMENT_CAP:
-            links = replace(links, startup=())
-            facts = replace(facts, links=links)
-            brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+        if runner == CLAUDE_CLOUD_RUNNER:
+            try:
+                check_brief(brief)
+            except BriefTooLarge:
+                links = replace(links, startup=())
+                facts = replace(facts, links=links)
+                brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+                check_brief(brief)
         return Lane(
             lane_id=row.lane_id,
             brief=brief,
@@ -3019,7 +3041,8 @@ class QaWorker:
         self.queue.finish(job.id, owner=QA_RECIPIENT, handoff_comment_id=str(comment_id))
         with self.queue.connect() as connection:
             if outcome.result == "BLOCKED":
-                _runner_failed(connection, job.request.repo, runner, _launch_error(rows), self.queue.now())
+                if not _refused_before_launch(rows):
+                    _runner_failed(connection, job.request.repo, runner, _launch_error(rows), self.queue.now())
             else:
                 _runner_recovered(connection, job.request.repo, runner, self.queue.now())
         self._plans.pop(detail.run_id, None)
@@ -3897,6 +3920,12 @@ def _unconfirmed_timeout_stop(reason: str | None) -> str | None:
     return reason.removeprefix(TIMEOUT_STOP_UNCONFIRMED_PREFIX)
 
 
+def _startup_observation(runner: str, links: LaneLinks) -> StartupObservation:
+    if runner == LOCAL_DOCKER_RUNNER:
+        return "not-offered"
+    return "requested" if links.startup else "omitted:argument-cap"
+
+
 def _keys(links: LaneLinks) -> str:
     return json.dumps([link.key for link in links.packs])
 
@@ -4222,6 +4251,11 @@ def _launch_error(rows: Sequence[LaneRow]) -> str:
         if row.state in GAPS and row.reason and row.reason.startswith("launch-failed:")
     ]
     return failed[-1].removeprefix("launch-failed:") if failed else "BLOCKED"
+
+
+def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
+    gaps = {row.reason for row in newest(rows).values() if row.state in GAPS}
+    return gaps == {BRIEF_REFUSED}
 
 
 def _runner_failed(connection: sqlite3.Connection, repo: str, runner: str, error: str, now: float) -> None:

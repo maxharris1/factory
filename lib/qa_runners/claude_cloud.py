@@ -142,7 +142,8 @@ _PTY_ROWS = 40
 _PTY_COLS = 500
 _MAX_OUTPUT_BYTES = 256 * 1024
 _KILL_GRACE_SECONDS = 1.0
-# Linux caps one execve argument at 131072 bytes; the helper source rides in one.
+# Linux caps one execve argument at 131072 bytes, its trailing NUL included; the helper source rides in one.
+LAUNCH_ARGUMENT_CAP = 131072
 _MAX_HELPER_SCRIPT_BYTES = 120_000
 _HELPER_SOURCE = Path(_claude_cloud_exec.__file__)
 _HELPER_OPS: dict[type, str] = {VersionRequest: "version", LaunchRequest: "launch", StopRequest: "stop"}
@@ -280,6 +281,19 @@ def claude_probe_job(qa: QaConfig, lane: str, run_id: str, *, browser: bool) -> 
     return ProbeJob(
         lane=lane, run_id=run_id, runner=RUNNER_NAME, probes=tuple(probes), limitations=tuple(limitations)
     )
+
+
+class BriefTooLarge(LaunchFailed):
+    pass
+
+
+def check_brief(brief: str) -> None:
+    """Both launch paths pass the brief to `claude --cloud` as one argument."""
+    size = len(brief.encode())
+    if size >= LAUNCH_ARGUMENT_CAP:
+        raise BriefTooLarge(
+            f"brief is {size} bytes; one claude launch argument holds at most {LAUNCH_ARGUMENT_CAP - 1}"
+        )
 
 
 def _sanitize_diagnostic(text: str) -> str:
@@ -1429,6 +1443,7 @@ class ClaudeCloudRunner:
                 self._by_lane[lane.lane_id] = saved
                 return saved
 
+            check_brief(lane.brief)
             remote_url = self._validate_lane(lane)
             accounts = self._resolve_environment(lane)
             labels = self._observed_labels(lane, accounts)
