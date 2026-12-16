@@ -56,6 +56,31 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
   pooled differences describe the sample. Check overlap and assignment before
   drawing conclusions about a provider.
 
+## How much QA traffic should we plan for?
+
+Before the first eligible job, record the UTC freeze time, both runners, rate
+floors, noninferiority margin, minimum useful difference and planning assumptions
+with [`criteria_from_mapping`](../lib/qa_provider_eval.py). Save the criteria,
+their digest and the result of `prospective_sample_budget` together. The digest
+identifies the inputs. Keep the dated record to establish when they were fixed.
+
+Plan equal arms for two rates, first-assignment return and evidence-backed
+accuracy. For each baseline, use the minimum useful difference in the direction
+with higher variance. The two-sided normal calculation uses pooled variance
+under equality and separate variances under the alternative. Multiply the
+unrounded count by `1 + (mean_cluster_size - 1) * icc` to allow for correlation
+within a PR. Round assignments up, divide by mean assignments per PR and round
+up again. The [larger target](../tests/test_qa_provider_eval.py) sets the budget
+for each provider. Check that each metric has enough scored PRs in both arms.
+
+Recommend retaining exploration only when the digest and timing check out,
+both arms meet the budget and both lower rate bounds for exploration meet
+their floors. For each rate, the lower bound on exploration minus baseline
+must also be at least the negative noninferiority margin. With valid, sufficient
+data, an upper bound below a requirement calls for holding exploration.
+Otherwise unresolved comparisons remain inconclusive. Routing stays a human
+decision.
+
 ## Which revision passed?
 
 [First-pass approval](../lib/eval_report.py) counts each reviewed PR once. If the
