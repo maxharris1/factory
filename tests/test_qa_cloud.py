@@ -926,16 +926,37 @@ _STARTUP_STAGES = {
 }
 
 
+_REFUSED = {"phase": "boot", "outcome": "refused"}
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-@pytest.mark.parametrize("change", [
-    {"schema": 2}, {"schema": "1"}, {"schema": True}, {"run_id": "other"}, {"lane": True},
-    {"attempt": True}, {"attempt": 0}, {"commit": HEAD_A}, {"phase": "ready"}, {"outcome": "failed"},
-    {"private": "receipt-canary"},
+@pytest.mark.parametrize("phase,base,change", [
+    *(("doctor-passed", {"phase": "doctor", "outcome": "passed"}, change) for change in (
+        {"schema": 2}, {"schema": "1"}, {"schema": True}, {"run_id": "other"}, {"lane": True},
+        {"attempt": True}, {"attempt": 0}, {"commit": HEAD_A}, {"phase": "ready"}, {"outcome": "failed"},
+        {"private": "receipt-canary"},
+    )),
+    *(("boot", _REFUSED, change) for change in (
+        {"run_id": "other"}, {"lane": 2}, {"attempt": 2}, {"commit": HEAD_A}, {"outcome": "stopped"},
+        {"outcome": ["refused"]}, {"outcome": None}, {"private": "receipt-canary"}, {"attempt": True}, {"attempt": "1"},
+    )),
+    *((phase, {"phase": step, "outcome": "refused"}, {}) for phase, step in (
+        ("checkout-start", "checkout-start"), ("checkout", "checkout"), ("ready", "ready"),
+        ("doctor-failed", "doctor"), ("doctor-passed", "doctor"),
+    )),
 ])
-def test_startup_receipt_validator(change: dict) -> None:
+def test_startup_receipt_validator(phase: str, base: dict, change: dict) -> None:
     row = _lane_row(slice_no=0, kind="base-check", lane_no=1, scenarios=("qa-1",))
-    valid = dict(schema=1, run_id=row.run_id, lane=1, attempt=1, commit=BASE, phase="doctor", outcome="passed")
-    assert _startup_receipt(json.dumps(valid | change).encode(), row, "doctor-passed") is None
+    valid = dict(schema=1, run_id=row.run_id, lane=1, attempt=1, commit=BASE)
+    refused = json.dumps(valid | _REFUSED).encode()
+    assert _startup_receipt(refused, row, "boot") == Milestone.BOOT_REFUSED
+    assert _startup_receipt(refused.ljust(STARTUP_RECEIPT_CAP), row, "boot") == Milestone.BOOT_REFUSED
+    assert _startup_receipt(refused.ljust(STARTUP_RECEIPT_CAP + 1), row, "boot") is None
+    assert _startup_receipt(refused[:-1] + b', "outcome": "refused"}', row, "boot") is None
+    assert _startup_receipt(json.dumps(valid | _REFUSED | {"outcome": "ok"}).encode(), row, "boot") == (
+        Milestone.BOOT_STARTED
+    )
+    assert _startup_receipt(json.dumps(valid | base | change).encode(), row, phase) is None
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
@@ -1612,25 +1633,99 @@ def test_startup_ready_at_timeout(tmp_path: Path, replay_root: Path, private: bo
     assert lab.header()["result"] == "BLOCKED"
 
 
-def test_startup_receipts_are_not_checkpoints_or_results(tmp_path: Path, replay_root: Path) -> None:
+@pytest.mark.parametrize("refused", [False, True], ids=["doctor", "boot-refused"])
+def test_startup_receipts_are_not_checkpoints_or_results(
+    tmp_path: Path, replay_root: Path, refused: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
     lab.enqueue(ids=2)
     lab.silent.add((0, 1))
     lab.tick()
     prefix = "qa/factory/run-784-claude-cloud/lane-1/"
-    receipts = _receipts(lab.launched()[0].brief)
-    for phase in ("ready", "doctor-passed"):
+    brief = lab.launched()[0].brief
+    receipts = _receipts(brief)
+    receipts["boot"]["outcome"] = "refused"
+    stored = ("checkout-start", "checkout", "boot") if refused else ("ready", "doctor-passed")
+    for phase in stored:
         lab.storage.objects[f"{prefix}{STARTUP_DIR}{phase}.json"] = json.dumps(receipts[phase]).encode()
-    lab.worker.stream_activity()
+    fetches: list[tuple[str, int]] = []
+    fetch = lab.storage.fetch
+
+    def recording(key: str, dest: Path, cap: int) -> bool:
+        fetches.append((key, cap))
+        return fetch(key, dest, cap)
+
+    monkeypatch.setattr(lab.storage, "fetch", recording)
     [row] = lab.worker._lanes("run-784-claude-cloud")
-    assert diagnose(_saved_startup(lab, row)).stage == "doctor-without-checkpoint"
+    for _ in range(2):
+        fetches.clear()
+        lab.worker.stream_activity()
+        startup = [(key, cap) for key, cap in fetches if STARTUP_DIR in key]
+        assert len(startup) == len({key for key, _ in startup}) <= len(stored)
+        assert {cap for _, cap in startup} <= {STARTUP_RECEIPT_CAP}
+    assert diagnose(_saved_startup(lab, row)).stage == ("boot-refused" if refused else "doctor-without-checkpoint")
     lab.fakes["claude-cloud"].end(lab.agent_id(1))
     lab.tick(2)
 
     assert [row[3:5] for row in lab.lanes()] == [("gap", "ended-without-result")]
     assert lab.header()["result"] == "BLOCKED"
     assert _checkpoint_pairs(row, REPO, lab.storage)[1] == {}
+    assert STARTUP_PHASES == ("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed")
+    assert brief.count("--max-time 10") == len(STARTUP_PHASES)
+    if refused:
+        logs = "\n".join(lab.logs)
+        assert "stalled at boot-refused;" in logs
+        for leaked in ('"refused"', '"outcome"', '"phase"', json.dumps(receipts["boot"]), row.commit):
+            assert leaked not in logs
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("refused", [True, False], ids=["refused", "checkout-only"])
+def test_startup_milestones_poll_twice_keeps_one_refusal(
+    tmp_path: Path, replay_root: Path, private: bool, refused: bool,
+) -> None:
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, "claude-cloud", private)
+    for phase in ("checkout-start", "checkout"):
+        lab.storage.objects[_first_live_key(row.runner, f"startup/{phase}.json")] = receipts[phase]
+    boot = _first_live_key(row.runner, "startup/boot.json")
+    if refused:
+        lab.storage.objects[boot] = json.dumps(json.loads(receipts["boot"]) | {"outcome": "refused"}).encode()
+    lab.worker.stream_activity()
+    path = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress").path_for(
+        qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+    )
+    first = path.read_bytes()
+    lab.worker.stream_activity()
+    lab.tick()
+    saved = _saved_startup(lab, row)
+    assert path.read_bytes() == first
+    diagnosis = diagnose(saved)
+    assert diagnosis.intervals["boot"] == "unknown:not-reached"
+    assert Milestone.BOOT_STARTED not in saved.observed
+    if not refused:
+        assert diagnosis.stage == "checkout-without-boot"
+        assert Milestone.BOOT_REFUSED not in saved.observed
+        return
+    assert diagnosis.stage == "boot-refused"
+    assert json.loads(first)["observed"].keys() >= {"BOOT_REFUSED"}
+
+    stale = json.loads(receipts["boot"]) | {"outcome": "refused", "attempt": row.attempt + 1}
+    lab.storage.objects[boot] = json.dumps(stale).encode()
+    lab.worker.stream_activity()
+    lab.tick()
+    assert path.read_bytes() == first
+
+    lab.storage.objects[boot] = receipts["boot"]
+    lab.worker.stream_activity()
+    booted = _saved_startup(lab, row)
+    assert diagnose(booted).stage == "boot-without-ready"
+    assert booted.observed[Milestone.BOOT_REFUSED] == saved.observed[Milestone.BOOT_REFUSED]
+    lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
+    lab.tick()
+    lab.worker.stream_activity()
+    assert isinstance(diagnose(_saved_startup(lab, row)).intervals["boot"], float)
 
 
 _HTTP_SERVER = (

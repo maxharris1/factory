@@ -1158,6 +1158,7 @@ def test_startup_milestones_restart_persistence_and_allowlist(
 _STARTUP_STAGES = (
     "checkout-in-progress",
     "checkout-without-boot",
+    "boot-refused",
     "boot-without-ready",
     "ready-without-doctor",
     "doctor-failed",
@@ -1355,6 +1356,70 @@ def test_delay_share_counts_startup_seconds_outside_outer_intervals(tmp_path: Pa
     for finding in (low_diagnosis.delay_finding, low.delay_finding):
         assert (finding.kind, finding.stage) == ("measured-interval", "accept→activity")
         assert finding.share == pytest.approx(15.0 / 300.0), finding.reason
+
+
+_BEFORE_BOOT = (
+    (Milestone.LAUNCH_CALLED, 10.0),
+    (Milestone.RUNNER_ACCEPTED, 15.0),
+    (Milestone.FIRST_ACTIVITY, 20.0),
+    (Milestone.CHECKOUT_STARTED, 22.0),
+    (Milestone.CHECKOUT_DONE, 28.0),
+)
+
+
+def _before_boot(attempt: Attempt) -> LaneProgress:
+    progress = LaneProgress(attempt=attempt, activity_observable=False)
+    for milestone, ts in _BEFORE_BOOT:
+        progress = observe(progress, attempt, milestone, ts)
+    return progress
+
+
+def test_boot_refusal_stage_credits_no_boot(tmp_path: Path) -> None:
+    attempt = _attempt(runner="claude-cloud")
+    refused = observe(_before_boot(attempt), attempt, Milestone.BOOT_REFUSED, 30.0)
+    diagnosis = diagnose(refused)
+    assert diagnosis.stage == "boot-refused"
+    assert not {m for m in refused.observed if m >= Milestone.BOOT_STARTED}
+    assert (diagnosis.intervals["checkout"], diagnosis.intervals["boot"]) == (6.0, "unknown:not-reached")
+    assert diagnosis.intervals["doctor"] == "unknown:not-reached"
+
+    recorder = ProgressRecorder(tmp_path)
+    for milestone, ts in (*_BEFORE_BOOT[2:], (Milestone.BOOT_REFUSED, 30.0)):
+        recorder.record(attempt, milestone, ts, launch_called_at=10.0, started_at=15.0, agent_id="agent")
+    saved = json.loads(recorder.path_for(attempt).read_text(encoding="utf-8"))
+    assert saved["reached"] == "BOOT_REFUSED"
+    assert "BOOT_STARTED" not in saved["observed"]
+
+
+def test_boot_refusal_after_boot_credit_is_ignored() -> None:
+    attempt = _attempt(runner="claude-cloud")
+    booted = observe(_before_boot(attempt), attempt, Milestone.BOOT_STARTED, 29.0)
+    assert observe(booted, attempt, Milestone.BOOT_REFUSED, 30.0) is booted
+    assert diagnose(booted).stage == "boot-without-ready"
+
+    refused = observe(_before_boot(attempt), attempt, Milestone.BOOT_REFUSED, 29.0)
+    superseded = observe(refused, attempt, Milestone.BOOT_STARTED, 35.0)
+    assert diagnose(superseded).stage == "boot-without-ready"
+    assert superseded.observed[Milestone.BOOT_STARTED] == 35.0
+
+
+def test_boot_refusal_survives_reconstruction_and_repeat_polls(tmp_path: Path) -> None:
+    attempt = _attempt(runner="claude-cloud")
+    seeds = {"launch_called_at": 10.0, "started_at": 15.0, "agent_id": "agent"}
+    for milestone, ts in (*_BEFORE_BOOT[2:], (Milestone.BOOT_REFUSED, 30.0)):
+        ProgressRecorder(tmp_path).record(attempt, milestone, ts, **seeds)
+    path = ProgressRecorder(tmp_path).path_for(attempt)
+    before = path.read_bytes()
+    mtime = path.stat().st_mtime_ns
+
+    fresh = ProgressRecorder(tmp_path)
+    loaded = fresh.load(attempt)
+    assert (loaded.reached, diagnose(loaded).stage) == (Milestone.BOOT_REFUSED, "boot-refused")
+    for now in (40.0, 50.0):
+        again = fresh.record(attempt, Milestone.BOOT_REFUSED, now, **seeds)
+        assert again.observed[Milestone.BOOT_REFUSED] == 30.0
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, mtime)
+    assert qa_lane_diagnosis._parse_progress_record(json.loads(before))[1][Milestone.BOOT_REFUSED] == 30.0
 
 
 def test_offline_startup_stage_sets() -> None:
@@ -2703,6 +2768,22 @@ def test_legacy_and_current_progress_still_parse(tmp_path: Path) -> None:
 
         counts = readiness._count_unavailable_progress(case_dir)
         assert counts["claude-cloud"] == expected_unavail_count, name
+
+    refused_payload = {
+        **base_payload,
+        "observer": "available",
+        "activity_observable": False,
+        "reached": "BOOT_REFUSED",
+        "observed": {"RUNNER_ACCEPTED": 15.0, "CHECKOUT_DONE": 28.0, "BOOT_REFUSED": 30.0},
+    }
+    refused_dir = tmp_path / "current-boot-refused"
+    refused_dir.mkdir()
+    refused_recorder = ProgressRecorder(refused_dir)
+    refused_recorder.path_for(attempt).write_text(json.dumps(refused_payload), encoding="utf-8")
+    refused = refused_recorder.load(attempt, activity_observable=False)
+    assert (refused.reached, diagnose(refused).stage) == (Milestone.BOOT_REFUSED, "boot-refused")
+    refused_entry = qa_lane_diagnosis._parse_progress_record(refused_payload)
+    assert refused_entry is not None and Milestone.BOOT_REFUSED in refused_entry[1]
 
     malformed_stop_cases: list[tuple[str, dict[str, object]]] = [
         (

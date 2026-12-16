@@ -24,6 +24,7 @@ Stage = Literal[
     "activity-without-checkpoint",
     "checkout-in-progress",
     "checkout-without-boot",
+    "boot-refused",
     "boot-without-ready",
     "ready-without-doctor",
     "doctor-failed",
@@ -88,12 +89,13 @@ class Milestone(IntEnum):
     FIRST_ACTIVITY = 3
     CHECKOUT_STARTED = 4
     CHECKOUT_DONE = 5
-    BOOT_STARTED = 6
-    APP_READY = 7
-    DOCTOR_FAILED = 8
-    DOCTOR_PASSED = 9
-    CHECKPOINT = 10
-    BUNDLE = 11
+    BOOT_REFUSED = 6
+    BOOT_STARTED = 7
+    APP_READY = 8
+    DOCTOR_FAILED = 9
+    DOCTOR_PASSED = 10
+    CHECKPOINT = 11
+    BUNDLE = 12
 
 
 _MILESTONES_BY_NAME: Mapping[str, Milestone] = MappingProxyType({m.name: m for m in Milestone})
@@ -101,6 +103,7 @@ _MILESTONES_BY_NAME: Mapping[str, Milestone] = MappingProxyType({m.name: m for m
 _STARTUP_STAGE_BY_MILESTONE: Mapping[Milestone, Stage] = MappingProxyType({
     Milestone.CHECKOUT_STARTED: "checkout-in-progress",
     Milestone.CHECKOUT_DONE: "checkout-without-boot",
+    Milestone.BOOT_REFUSED: "boot-refused",
     Milestone.BOOT_STARTED: "boot-without-ready",
     Milestone.APP_READY: "ready-without-doctor",
     Milestone.DOCTOR_FAILED: "doctor-failed",
