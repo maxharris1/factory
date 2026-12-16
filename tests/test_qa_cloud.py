@@ -1370,6 +1370,52 @@ def test_startup_read_after_close_excludes_post_close_delay(
     assert boot == (closed_at - (row.started_at + 30) if live_boot else "unknown:implied")
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("end,at", [("timeout", 300), ("ended", 45)])
+def test_startup_read_spanning_close_is_stamped_at_closure(
+    tmp_path: Path, replay_root: Path, private: bool, end: str, at: float, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lib import qa_cloud
+
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    closes = row.started_at + at
+    _poll_at(lab, closes - 15)
+    for phase in ("boot", "ready"):
+        lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts[phase]
+    held = threading.Event()
+    release = threading.Event()
+    fetch = lab.storage.fetch
+
+    def hold(key: str, dest: Path, cap: int) -> bool:
+        if key.endswith("/ready.json"):
+            held.set()
+            release.wait(5)
+        return fetch(key, dest, cap)
+
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0.05)
+    monkeypatch.setattr(lab.storage, "fetch", hold)
+    lab.run.now[0] = closes - 1
+    poll = threading.Thread(target=lab.worker.stream_activity)
+    try:
+        poll.start()
+        assert held.wait(5)
+        _end_at(lab, row, runner, end, at)
+        assert lab.run.now[0] == closes and lab.lanes()[0][3:5] == _CLOSES[end]
+        lab.run.now[0] = closes + 3
+    finally:
+        release.set()
+        poll.join(5)
+    lab.run.now[0] = closes + 15
+    lab.worker.stream_activity()
+
+    saved = _saved_startup(lab, row)
+    assert saved.reached >= Milestone.APP_READY
+    assert saved.observed[Milestone.APP_READY] == closes
+    assert diagnose(saved).intervals["boot"] == "unknown:implied"
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["cursor-cloud"], indirect=True)
 @pytest.mark.parametrize("end", ["timeout", "ended"])
 def test_replayed_checkpoint_after_close_leaves_activity_interval_unknown(

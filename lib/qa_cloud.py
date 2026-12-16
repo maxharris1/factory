@@ -1583,6 +1583,8 @@ class QaWorker:
     environment_manifest: Callable[[RunPlan, LaneRow, str], EnvironmentManifest | None] | None = None
     progress: ProgressRecorder | _ProgressDefault | None = _AUTO_PROGRESS
     _progress_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _closing: dict[str, float] = field(default_factory=dict, init=False, repr=False)
+    _closing_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _progress_errors: set[str] = field(default_factory=set, init=False, repr=False)
     _startup: dict[str, StartupObservation] = field(default_factory=dict, init=False, repr=False)
     _usage_limited_until: dict[str, float] = field(default_factory=dict, init=False, repr=False)
@@ -1715,17 +1717,25 @@ class QaWorker:
         if not pending:
             return
         observed_at = self.queue.now()
-        self._observe_final([(row, plan.repo) for _, plan, rows in pending for row, _ in rows], observed_at)
-        for job, plan, rows in pending:
-            try:
-                for row, close in rows:
-                    if close:
-                        self._close(row, *close, now=observed_at)
-                self._settle_lanes(job, plan)
-                if self._job_state(job.id) == "running":
-                    self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
-            except Exception as exc:
-                self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
+        closing = [row.lane_id for _, _, rows in pending for row, close in rows if close]
+        with self._closing_lock:
+            self._closing.update(dict.fromkeys(closing, observed_at))
+        try:
+            self._observe_final([(row, plan.repo) for _, plan, rows in pending for row, _ in rows], observed_at)
+            for job, plan, rows in pending:
+                try:
+                    for row, close in rows:
+                        if close:
+                            self._close(row, *close, now=observed_at)
+                    self._settle_lanes(job, plan)
+                    if self._job_state(job.id) == "running":
+                        self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
+                except Exception as exc:
+                    self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
+        finally:
+            with self._closing_lock:
+                for lane in closing:
+                    self._closing.pop(lane, None)
 
     def _recycle(self) -> None:
         for repo, entry in self.evidence.items():
@@ -2631,6 +2641,21 @@ class QaWorker:
         if failed:
             self._progress(row, unavailable=True)
 
+    def _record_read(self, row: LaneRow, milestones: list[Milestone], failed: bool) -> None:
+        with self._closing_lock:
+            self._record_milestones(row, milestones, failed, self._closed_at(row))
+
+    def _closed_at(self, row: LaneRow) -> float | None:
+        if row.state not in OPEN:
+            return row.finished_at
+        if row.lane_id in self._closing:
+            return self._closing[row.lane_id]
+        with self.queue.connect() as connection:
+            found = connection.execute(
+                "SELECT state, finished_at FROM qa_lanes WHERE lane_id = ?", (row.lane_id,)
+            ).fetchone()
+        return None if found is None or found["state"] in OPEN else found["finished_at"]
+
     def _live_milestones(
         self, row: LaneRow, repo: str, *, include_checkpoints: bool = True, seed_activity: bool = True,
         seen: Callable[[Milestone], None] | None = None,
@@ -2867,7 +2892,7 @@ class QaWorker:
         if prior and (not milestones or prior[-1] >= milestones[-1]):
             self._record_milestones(row, prior, failed, observed_at)
         else:
-            self._record_milestones(row, milestones, failed, _closed_at(row))
+            self._record_read(row, milestones, failed)
         if failed:
             self._note(row, "checkpoints unavailable")
             return row.state not in OPEN
@@ -2978,7 +3003,7 @@ class QaWorker:
                 milestones, startup_failed = _startup_milestones(
                     row, storage, pending_startup, self._reached(row), stream.settled, seed_activity=not closed,
                 )
-                self._record_milestones(row, milestones, failed or startup_failed, _closed_at(row))
+                self._record_read(row, milestones, failed or startup_failed)
             elif failed:
                 self._progress(row, unavailable=True)
         if browser or activity is not None:
@@ -4007,10 +4032,6 @@ def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone 
     if payload != expected or any(type(payload[k]) is not int for k in ("schema", "lane", "attempt")):
         return None
     return milestone
-
-
-def _closed_at(row: LaneRow) -> float | None:
-    return None if row.state in OPEN else row.finished_at
 
 
 def _startup_milestones(
