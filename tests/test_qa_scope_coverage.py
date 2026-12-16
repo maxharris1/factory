@@ -221,8 +221,8 @@ def test_output_has_no_raw_identifiers(tmp_path: Path, capsys: pytest.CaptureFix
         assert "#500 " + _head(5000)[:10] + " carried" in out
 
 
-REPORT_KEYS = {"categories", "decisions", "expected_attempts", "exposure", "in_window_heads", "join",
-               "unjoined_heads", "withheld_heads"}
+REPORT_KEYS = {"categories", "decisions", "expected_attempts", "exposure", "exposure_as_of", "in_window_heads",
+               "join", "unjoined_heads", "withheld_heads"}
 CATEGORIES = {"cancelled", "carried", "launch-failed", "launch-unavailable", "launched", "no-scenarios-diff-unavailable",
               "no-scenarios-scope-changed", "no-scenarios-unavailable", "other", "pending", "qa-not-required",
               "scope-unavailable"}
@@ -482,7 +482,7 @@ def test_zero_launches_no_rates_no_winner(tmp_path: Path, capsys: pytest.Capture
     report, text = _cli(snap.close(), capsys)
 
     assert report["exposure"] == {"launches": 0, "providers": {}, "winner": None}
-    assert "exposure: no exposure (0 launches)" in text
+    assert "exposure (cohort): no exposure (0 launches)" in text
     assert "%" not in text
     assert "winner" not in text
 
@@ -500,7 +500,7 @@ def test_positive_control_attributes_provider(tmp_path: Path, capsys: pytest.Cap
                                       "success_rate": 1.0, "failure_rate": 0.0}},
         "winner": None,
     }
-    assert "exposure: launches=1\n" in text
+    assert "exposure (cohort): launches=1\n" in text
     assert (
         "  codex-cloud attempts=1 reported=1 not_reported=0 unsettled=0 reported_rate=100.0% not_reported_rate=0.0%"
     ) in text
@@ -539,7 +539,7 @@ def test_two_head_exposure_never_names_winner_in_either_direction(
         },
         "winner": None,
     }
-    assert "exposure: launches=2\n" in text
+    assert "exposure (cohort): launches=2\n" in text
     assert (
         f"  claude-cloud attempts=1 reported={claude_reported} not_reported={1 - claude_reported} unsettled=0"
         f" reported_rate={claude_reported * 100:.1f}% not_reported_rate={(1 - claude_reported) * 100:.1f}%"
@@ -600,7 +600,7 @@ def test_reported_product_finding_and_pass_both_count_as_returned(
         },
         "winner": None,
     }
-    assert "exposure: launches=3\n" in text
+    assert "exposure (cohort): launches=3\n" in text
     assert (
         "  claude-cloud attempts=3 reported=3 not_reported=0 unsettled=0 reported_rate=100.0% not_reported_rate=0.0%"
     ) in text
@@ -704,4 +704,280 @@ def test_exposure_unavailable_without_launch_evidence(tmp_path: Path, capsys: py
 
     assert report["categories"] == categories
     assert report["exposure"] == "unavailable"
-    assert "exposure: unavailable\n" in text
+    assert "exposure (cohort): unavailable\n" in text
+
+
+TIMED_SCHEMA = """
+CREATE TABLE qa_lanes (
+    lane_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, runner TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
+    started_at REAL NOT NULL, launch_called_at REAL, finished_at REAL
+);
+"""
+FAILED = "launch-failed:LaunchFailed"
+
+
+def _timeline(path: Path, decisions: list[dict], at: float | None = None) -> Path:
+    conn = sqlite3.connect(path)
+    conn.executescript(SCHEMA + TIMED_SCHEMA)
+    for n, decision in enumerate(decisions):
+        if at is not None and decision["at"] >= at:
+            continue
+        run_id = f"run-{n}"
+        state = decision.get("state", "reported") if at is None else "running"
+        conn.execute(
+            "INSERT INTO qa_runs VALUES (?, ?, ?, ?, NULL, 'full', 'provider-x', 'primary', 'job', ?, NULL, NULL, ?)",
+            (run_id, decision.get("repo", REPO), str(decision["pr"]), _head(decision["pr"]), state, decision["at"]),
+        )
+        for m, (runner, called, finished, final, reason) in enumerate(decision["lanes"]):
+            if at is not None and called - 1 >= at:
+                continue
+            if at is not None and (finished is None or finished >= at):
+                final, reason, finished = ("running", None, None) if called < at else ("launching", None, None)
+                called = called if called < at else None
+            conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (f"lane-{n}-{m}", run_id, runner, final, reason, called - 1 if called else LO, called,
+                          finished))
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _at(seconds: float) -> datetime:
+    return datetime.fromtimestamp(LO + seconds, timezone.utc)
+
+
+def _iso(seconds: float) -> str:
+    return _at(seconds).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+REPRO = [{"pr": 6326, "at": LO + 1, "lanes": [("claude-cloud", LO + 450, LO + 640, "reported", None)]}]
+RETURNED = {"claude-cloud": {"attempts": 1, "succeeded": 1, "failed": 0, "unsettled": 0, "success_rate": 1.0,
+                             "failure_rate": 0.0}}
+UNSETTLED = {"claude-cloud": {"attempts": 1, "succeeded": 0, "failed": 0, "unsettled": 1, "success_rate": None,
+                              "failure_rate": None}}
+
+
+@pytest.mark.parametrize(("as_of", "launches", "providers", "text"), [
+    (None, 0, {}, "exposure (as of cutoff): no exposure (0 launches)\n"),
+    (430, 0, {}, "exposure (as of cutoff): no exposure (0 launches)\n"),
+    (450, 0, {}, "exposure (as of cutoff): no exposure (0 launches)\n"),
+    (451, 1, UNSETTLED, "  claude-cloud attempts=1 reported=0 not_reported=0 unsettled=1 reported_rate=n/a"),
+    (500, 1, UNSETTLED, "  claude-cloud attempts=1 reported=0 not_reported=0 unsettled=1 reported_rate=n/a"),
+    (640, 1, UNSETTLED, "  claude-cloud attempts=1 reported=0 not_reported=0 unsettled=1 reported_rate=n/a"),
+    (641, 1, RETURNED, "  claude-cloud attempts=1 reported=1 not_reported=0 unsettled=0 reported_rate=100.0%"),
+])
+def test_as_of_reading_counts_only_events_before_the_cutoff(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], as_of: int | None, launches: int, providers: dict, text: str
+) -> None:
+    path = _timeline(tmp_path / "factory.db", REPRO)
+    args = ["--project", REPO, "--db", str(path), "--since", _iso(0), "--until", _iso(430)]
+    if as_of is not None:
+        args += ["--as-of", _iso(as_of)]
+
+    coverage.main([*args, "--format", "json"])
+    report = json.loads(capsys.readouterr().out)
+    coverage.main(args)
+    out = capsys.readouterr().out
+
+    assert report["decisions"] == {"carried_in": 0, "in_window": 1, "after_window": 0}
+    assert report["exposure"] == {"launches": 1, "providers": RETURNED, "winner": None}
+    assert report["exposure_as_of"] == {"launches": launches, "providers": providers, "timing_unavailable": 0,
+                                        "winner": None}
+    assert "exposure (cohort): launches=1\n" in out
+    assert text in out
+    if not launches:
+        assert out.count("%") == 2
+    for forbidden in ("winner", "succeeded", "success", "pass", "2026-12"):
+        assert forbidden not in out.lower()
+
+
+CONTEMPORANEOUS = [
+    {"pr": 60, "at": LO + 1, "lanes": [("claude-cloud", LO + 100, LO + 1200, "timed-out", None),
+                                       ("claude-cloud", LO + 1300, LO + 1500, "reported", None)]},
+    {"pr": 61, "at": LO + 2, "state": "cancelled",
+     "lanes": [("codex-cloud", LO + 200, LO + 1100, "cancelled", None)]},
+    {"pr": 62, "at": LO + 3, "lanes": [("claude-cloud", LO + 300, LO + 301, "gap", FAILED),
+                                       ("claude-cloud", LO + 400, LO + 900, "reported", None)]},
+    {"pr": 63, "at": LO - 50, "lanes": [("claude-cloud", LO + 500, LO + 600, "reported", None)]},
+    {"pr": 64, "at": LO + 4, "repo": OTHER, "lanes": [("claude-cloud", LO + 100, LO + 200, "reported", None)]},
+]
+
+
+@pytest.mark.parametrize("cutoff", [50, 150, 301, 302, 450, 1000])
+def test_as_of_matches_a_contemporaneous_snapshot(tmp_path: Path, cutoff: int) -> None:
+    final = _timeline(tmp_path / "final.db", CONTEMPORANEOUS)
+    then = _timeline(tmp_path / "then.db", CONTEMPORANEOUS, at=LO + cutoff)
+    for pr in (60, 61, 62, 65):
+        for path in (final, then):
+            with sqlite3.connect(path) as conn:
+                conn.execute("INSERT INTO jobs VALUES (?, ?, ?, 'review', 'codex-bot', 'c', ?, ?)",
+                             (f"job-{pr}", REPO, str(pr), _head(pr), LO + pr))
+            conn.close()
+
+    report = coverage.build_report(final, repo=REPO, since=SINCE, until=_at(1000), as_of=_at(cutoff))
+    snapshot = coverage.build_report(then, repo=REPO, since=SINCE, until=_at(1000), as_of=_at(cutoff))
+
+    as_of = report["exposure_as_of"]
+    assert as_of.pop("timing_unavailable") == 0
+    assert as_of == snapshot["exposure"]
+    assert report["decisions"] == snapshot["decisions"] == {"carried_in": 1, "in_window": 3, "after_window": 0}
+    assert report["join"] == snapshot["join"] == {"ready_and_decision": 3, "ready_without_decision": 1,
+                                                  "decision_without_ready": 0, "waived": "unavailable"}
+
+
+def test_later_events_neither_hide_nor_settle_earlier_attempts(tmp_path: Path) -> None:
+    path = _timeline(tmp_path / "factory.db", CONTEMPORANEOUS)
+
+    report = coverage.build_report(path, repo=REPO, since=SINCE, until=_at(1000), as_of=_at(1000))
+
+    assert report["categories"] == {"cancelled": 1, "launched": 2}
+    assert report["exposure"] == {
+        "launches": 3,
+        "providers": {"claude-cloud": {"attempts": 3, "succeeded": 2, "failed": 1, "unsettled": 0,
+                                       "success_rate": 0.6667, "failure_rate": 0.3333}},
+        "winner": None,
+    }
+    assert report["exposure_as_of"] == {
+        "launches": 3,
+        "providers": {
+            "claude-cloud": {"attempts": 2, "succeeded": 1, "failed": 0, "unsettled": 1, "success_rate": 1.0,
+                             "failure_rate": 0.0},
+            "codex-cloud": {"attempts": 1, "succeeded": 0, "failed": 0, "unsettled": 1, "success_rate": None,
+                            "failure_rate": None},
+        },
+        "timing_unavailable": 0,
+        "winner": None,
+    }
+    later = coverage.build_report(path, repo=REPO, since=SINCE, until=_at(1000), as_of=_at(2000))
+    assert later["exposure_as_of"]["providers"]["codex-cloud"]["unsettled"] == 1
+    assert later["exposure_as_of"]["providers"]["claude-cloud"]["attempts"] == 3
+    cohort = set(coverage.REPORT_KEYS) - {"exposure_as_of"}
+    assert {key: later[key] for key in cohort} == {key: report[key] for key in cohort}
+
+
+def test_missing_finish_time_marks_as_of_attribution_unavailable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _timeline(tmp_path / "factory.db", [
+        {"pr": 70, "at": LO + 1, "lanes": [("claude-cloud", LO + 10, None, "reported", None)]},
+        {"pr": 71, "at": LO + 2, "lanes": [("claude-cloud", LO + 10, None, "gap", FAILED),
+                                           ("codex-cloud", LO + 20, None, "running", None)]},
+        {"pr": 72, "at": LO + 3, "lanes": [("cursor-cloud", LO + 600, None, "reported", None)]},
+    ])
+    args = ["--project", REPO, "--db", str(path), "--since", _iso(0), "--until", _iso(500)]
+
+    coverage.main([*args, "--format", "json"])
+    report = json.loads(capsys.readouterr().out)
+    coverage.main(args)
+    out = capsys.readouterr().out
+
+    assert report["exposure_as_of"] == {"launches": 1, "providers": {"codex-cloud": UNSETTLED["claude-cloud"]},
+                                        "timing_unavailable": 2, "winner": None}
+    assert "exposure (as of cutoff): launches=1 timing_unavailable=2\n" in out
+
+
+def test_as_of_unavailable_without_finish_column(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _timeline(tmp_path / "factory.db", REPRO)
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE qa_lanes DROP COLUMN finished_at")
+    conn.close()
+
+    report, text = _cli(path, capsys)
+
+    assert report["exposure"] == {"launches": 1, "providers": RETURNED, "winner": None}
+    assert report["exposure_as_of"] == "unavailable"
+    assert "exposure (as of cutoff): unavailable\n" in text
+
+
+UNTIMED = [{"pr": 6326, "at": LO + 1, "lanes": [("claude-cloud", None, LO + 640, "reported", None)]}]
+
+
+@pytest.mark.parametrize("as_of", [430, 500, 641])
+def test_lane_without_launch_time_is_flagged_not_dropped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], as_of: int
+) -> None:
+    path = _timeline(tmp_path / "factory.db", UNTIMED)
+    args = ["--project", REPO, "--db", str(path), "--since", _iso(0), "--until", _iso(430), "--as-of", _iso(as_of)]
+
+    coverage.main([*args, "--format", "json"])
+    report = json.loads(capsys.readouterr().out)
+    coverage.main(args)
+    out = capsys.readouterr().out
+
+    assert report["exposure"] == {"launches": 0, "providers": {}, "winner": None}
+    assert report["exposure_as_of"] == {"launches": 0, "providers": {}, "timing_unavailable": 1, "winner": None}
+    assert "exposure (cohort): no exposure (0 launches)\n" in out
+    assert "exposure (as of cutoff): launches=0 timing_unavailable=1\n" in out
+
+
+@pytest.mark.parametrize(("reason", "as_of", "unavailable", "text"), [
+    (FAILED, 430, 1, "exposure (as of cutoff): launches=0 timing_unavailable=1\n"),
+    (FAILED, 440, 1, "exposure (as of cutoff): launches=0 timing_unavailable=1\n"),
+    (FAILED, 441, 0, "exposure (as of cutoff): no exposure (0 launches)\n"),
+    ("launch-failed:BriefTooLarge", 430, 0, "exposure (as of cutoff): no exposure (0 launches)\n"),
+])
+@pytest.mark.parametrize("agent_column", [False, True])
+def test_untimed_launch_failure_after_the_cutoff_is_flagged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], reason: str, as_of: int, unavailable: int, text: str,
+    agent_column: bool,
+) -> None:
+    path = _timeline(tmp_path / "factory.db", [
+        {"pr": 6326, "at": LO + 1, "lanes": [("claude-cloud", None, LO + 440, "gap", reason)]},
+    ])
+    if agent_column:
+        with sqlite3.connect(path) as conn:
+            conn.execute("ALTER TABLE qa_lanes ADD COLUMN agent_id TEXT")
+        conn.close()
+    args = ["--project", REPO, "--db", str(path), "--since", _iso(0), "--until", _iso(430), "--as-of", _iso(as_of)]
+
+    coverage.main([*args, "--format", "json"])
+    report = json.loads(capsys.readouterr().out)
+    coverage.main(args)
+    out = capsys.readouterr().out
+
+    assert report["exposure_as_of"] == {"launches": 0, "providers": {}, "timing_unavailable": unavailable,
+                                        "winner": None}
+    assert text in out
+
+
+@pytest.mark.parametrize(("state", "reason", "agent", "unavailable"), [
+    ("launching", None, None, 0),
+    ("gap", FAILED, None, 0),
+    ("cancelled", None, False, 0),
+    ("cancelled", None, True, 1),
+    ("cancelled", None, None, 1),
+    ("reported", None, False, 1),
+])
+def test_known_never_launched_lane_is_not_flagged(
+    tmp_path: Path, state: str, reason: str | None, agent: bool | None, unavailable: int
+) -> None:
+    path = _timeline(tmp_path / "factory.db", [{"pr": 80, "at": LO + 1, "lanes": [
+        ("claude-cloud", LO + 10, LO + 20, "reported", None),
+        ("codex-cloud", None, None if state == "launching" else LO + 30, state, reason),
+    ]}])
+    if agent is not None:
+        with sqlite3.connect(path) as conn:
+            conn.execute("ALTER TABLE qa_lanes ADD COLUMN agent_id TEXT")
+            conn.execute("UPDATE qa_lanes SET agent_id = 'agent' WHERE runner = 'claude-cloud'")
+            if agent:
+                conn.execute("UPDATE qa_lanes SET agent_id = 'agent' WHERE runner = 'codex-cloud'")
+        conn.close()
+
+    report = coverage.build_report(path, repo=REPO, since=SINCE, until=_at(500))
+
+    assert report["exposure"] == {"launches": 1, "providers": RETURNED, "winner": None}
+    assert report["exposure_as_of"] == {"launches": 1, "providers": RETURNED, "timing_unavailable": unavailable,
+                                        "winner": None}
+
+
+@pytest.mark.parametrize("column", ["scope", "state", "reason", "patch_id"])
+def test_as_of_reads_without_decision_category_columns(tmp_path: Path, column: str) -> None:
+    path = _timeline(tmp_path / "factory.db", REPRO)
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"ALTER TABLE qa_runs DROP COLUMN {column}")
+    conn.close()
+
+    report = coverage.build_report(path, repo=REPO, since=SINCE, until=_at(430), as_of=_at(500))
+
+    assert report["exposure_as_of"] == {"launches": 1, "providers": UNSETTLED, "timing_unavailable": 0,
+                                        "winner": None}

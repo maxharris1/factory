@@ -12,6 +12,9 @@ env -u ORCH_DB python3 scripts/qa_scope_coverage.py \
     --since 2026-12-08T00:00:00Z --until 2026-12-15T00:00:00Z --format json
 ```
 
+Add `--as-of <UTC>` to read the exposure observed before a cutoff other than
+`--until`.
+
 ## Counting
 
 - **One decision per head.** `QaCoordinator._decide` in
@@ -87,6 +90,25 @@ env -u ORCH_DB python3 scripts/qa_scope_coverage.py \
 
 ## Exposure
 
+The report gives exposure in two views of the same in-window decisions:
+
+- `exposure` is the **cohort** view, printed as `exposure (cohort)`. It
+  follows each in-window decision to the outcomes the snapshot holds, however
+  long after `--until` they happened.
+- `exposure_as_of` is the **as-of** view, printed as `exposure (as of
+  cutoff)`. It counts only what had happened before the cutoff: `--as-of`, or
+  `--until` when `--as-of` is not given. A decision at +1s whose lane launches
+  at +450s and reports at +640s reads 0 launches at a +430s cutoff, one
+  unsettled attempt at +500s and one returned report only after +640s.
+
+Use the cohort view to ask what eventually happened to a shift's decisions.
+Use the as-of view to reconcile with operations: it matches a snapshot taken
+at the cutoff, so compare it with what operators saw at that time. Neither
+view is a provider benchmark. When an operations count disagrees with the
+[provider evaluation](../../lib/qa_provider_eval.py), reconcile against the
+as-of view at the evaluation's cutoff, and take provider quality only from the
+evaluation.
+
 `exposure` is descriptive report-return telemetry for real cloud attempts. It
 does not rank providers or recommend routing; paired, independently graded
 provider comparisons live in [`lib/qa_provider_eval.py`](../../lib/qa_provider_eval.py)
@@ -103,9 +125,9 @@ settled without returning a report, and any other lane is `unsettled`.
 
 - `launches` is the number of launched attempts. With 0 launches, `providers`
   is empty and `winner` is `null`, and the text output reads
-  `exposure: no exposure (0 launches)` with no percentage. A carried-in,
+  `exposure (cohort): no exposure (0 launches)` with no percentage. A carried-in,
   after-window, cancelled or failed-launch decision never adds exposure.
-- Text output prints `exposure: launches=<n>` followed by one line per provider
+- Text output prints `exposure (cohort): launches=<n>` followed by one line per provider
   with `attempts`, `reported`, `not_reported`, `unsettled`, `reported_rate` and
   `not_reported_rate` (`n/a` while none have settled). It never names a winner
   or calls a received report a product pass.
@@ -120,6 +142,48 @@ settled without returning a report, and any other lane is `unsettled`.
     attempts (`succeeded + failed`), rounded to 4 decimals, or `null` while
     none have settled.
 
+### As of the cutoff
+
+`exposure_as_of` has the same keys plus `timing_unavailable`. It rebuilds each
+lane's state at the cutoff from its own times, so a later event never hides or
+settles an earlier attempt. It keeps the half-open convention: an event
+counts only when its time is before the cutoff, so an event at exactly the
+cutoff has not happened yet.
+
+- It takes every lane of an in-window decision whose `launch_called_at` is
+  before the cutoff, whatever the decision's category. A lane launched before
+  the cutoff on a run cancelled later still counts, and a retry launched after
+  the cutoff does not.
+- A lane with `finished_at` before the cutoff counts its final state as in
+  the cohort view. A `launch-failed:` lane that finished before the cutoff is
+  no attempt. Any lane not finished by the cutoff is `unsettled`, including a
+  `launch-failed:` lane whose failure the snapshot records later.
+- A lane in a settled state, or with a `launch-failed:` reason, that has no
+  `finished_at` cannot be placed before or after the cutoff. It counts in
+  `timing_unavailable`, not under a provider. Text output prints
+  `timing_unavailable=<n>` beside `launches` when it is not 0.
+- A lane with no `launch_called_at` also counts in `timing_unavailable`,
+  because it may have launched before or after the cutoff, unless it is known
+  never to have launched. A lane is known never to have launched when its
+  brief was refused before launch (`launch-failed:BriefTooLarge`) or it is
+  still `launching`. It is also known when the snapshot has a
+  `qa_lanes.agent_id` column, the lane's `agent_id` is null, it is not
+  `reported` and it has no `launch-failed:` reason. Any other
+  `launch-failed:` lane counts in `timing_unavailable` unless its
+  `finished_at` is before the cutoff: the worker records the launch call when
+  a launch fails, so the call may have been in flight at the cutoff. The
+  cohort view never counts a lane with no `launch_called_at`.
+- It reads `qa_runs` `run_id`, `repo`, `ticket_id`, `head` and `started_at`,
+  and `qa_lanes` `run_id`, `runner`, `state`, `reason`, `launch_called_at` and
+  `finished_at`, plus `qa_lanes.agent_id` when present. Without any of these,
+  `exposure_as_of` reads `unavailable`. It does not read `qa_runs` `scope`,
+  `state`, `reason` or `patch_id`, so it still counts lanes without them.
+  [Unavailable data](#counting) says what each of those columns does to the
+  categories and the cohort `exposure`.
+- The cutoff changes no decision count, category, expected attempt, join or
+  head list. Those stay grouped by earliest decision and ready, apart from
+  attempt counts.
+
 ## Read-only and redaction contract
 
 The reader opens the snapshot with `mode=ro&immutable=1` and `PRAGMA
@@ -130,7 +194,7 @@ another repository's rows never appear.
 
 The output holds only aggregate counts, the categories above, PR numbers,
 10-character short heads and provider names. It never prints the repository,
-the interval, a run, job, comment, lane, agent, session or provider
+the interval, the cutoff, a run, job, comment, lane, agent, session or provider
 identifier, a full head or a raw reason string. A provider name is printed
 only when it is lowercase words joined by hyphens, such as `claude-cloud`, of
 at most 32 characters. Any other runner counts under `unlisted`. An in-window

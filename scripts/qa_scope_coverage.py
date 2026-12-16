@@ -9,7 +9,8 @@ Usage (read-only; writes only to stdout):
         --since 2026-12-08T00:00:00Z \\
         --until 2026-12-15T00:00:00Z
 
-Add `--format json` for deterministic JSON output. See
+Add `--as-of <UTC>` to read exposure observed before another cutoff than
+`--until`, and `--format json` for deterministic JSON output. See
 docs/architecture/qa-scope-coverage.md for the counting and redaction contract.
 """
 
@@ -34,6 +35,7 @@ _ROOT = str(Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+from lib.qa_cloud import BRIEF_REFUSED  # noqa: E402
 from lib.qa_lane_diagnosis import parse_utc  # noqa: E402
 
 UNAVAILABLE = "unavailable"
@@ -42,8 +44,8 @@ PR_NUMBER = re.compile(r"[1-9][0-9]*")
 FULL_HEAD = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 Key = tuple[str, str, str]
 REPORT_KEYS = (
-    "categories", "decisions", "expected_attempts", "exposure", "in_window_heads", "join", "unjoined_heads",
-    "withheld_heads",
+    "categories", "decisions", "expected_attempts", "exposure", "exposure_as_of", "in_window_heads", "join",
+    "unjoined_heads", "withheld_heads",
 )
 
 
@@ -96,7 +98,9 @@ def _query(uri: str, repo: str) -> Snapshot:
             for table in ("qa_runs", "qa_lanes", "jobs", "qa_waivers")
         }
         runs = columns["qa_runs"]
-        missing = frozenset(name for name in ("scope", "reason", "patch_id", "state") if name not in runs)
+        missing = frozenset(name for name in ("scope", "reason", "patch_id", "state") if name not in runs) | (
+            {"finished_at"} - columns["qa_lanes"]
+        )
         decisions = None
         if DECISION_COLUMNS <= runs:
             launched = LAUNCHED if "run_id" in runs and LANE_COLUMNS <= columns["qa_lanes"] else "NULL"
@@ -120,10 +124,13 @@ def _query(uri: str, repo: str) -> Snapshot:
             ).fetchall()
         lanes = None
         if DECISION_COLUMNS | {"run_id"} <= runs and EXPOSURE_COLUMNS <= columns["qa_lanes"]:
+            finished = "qa_lanes.finished_at" if "finished_at" in columns["qa_lanes"] else "NULL"
+            agent = "qa_lanes.agent_id IS NOT NULL" if "agent_id" in columns["qa_lanes"] else "NULL"
             lanes = conn.execute(
-                "SELECT qa_runs.repo, qa_runs.ticket_id, qa_runs.head, qa_lanes.runner, qa_lanes.state"
+                "SELECT qa_runs.repo, qa_runs.ticket_id, qa_runs.head, qa_lanes.runner, qa_lanes.state,"
+                f" qa_lanes.launch_called_at, qa_lanes.reason, {finished}, {agent}"
                 " FROM qa_lanes JOIN qa_runs ON qa_lanes.run_id = qa_runs.run_id"
-                f" WHERE lower(qa_runs.repo) = lower(?) AND {LAUNCHED_LANE}",
+                " WHERE lower(qa_runs.repo) = lower(?)",
                 (repo,),
             ).fetchall()
         return Snapshot(decisions, readies, waivers, lanes, missing)
@@ -221,14 +228,16 @@ def _provider(runner: object) -> str:
     return name if len(name) <= 32 and PROVIDER_NAME.fullmatch(name) else UNLISTED_PROVIDER
 
 
-def _exposure(lanes: list[tuple], launched: set[Key]) -> dict:
+def _failed_launch(reason: object) -> bool:
+    return isinstance(reason, str) and reason.lower().startswith("launch-failed:")
+
+
+def _tally(attempts: Iterable[tuple[object, str]]) -> dict:
     providers: dict[str, dict] = {}
-    for repo, ticket, head, runner, state in lanes:
-        if _key(repo, ticket, head) not in launched:
-            continue
+    for runner, outcome in attempts:
         row = providers.setdefault(_provider(runner), {"attempts": 0, "succeeded": 0, "failed": 0, "unsettled": 0})
         row["attempts"] += 1
-        row[LANE_OUTCOMES.get(state, "unsettled")] += 1
+        row[outcome] += 1
     for row in providers.values():
         settled = row["succeeded"] + row["failed"]
         row["success_rate"] = round(row["succeeded"] / settled, 4) if settled else None
@@ -237,9 +246,52 @@ def _exposure(lanes: list[tuple], launched: set[Key]) -> dict:
     return {"launches": launches, "providers": dict(sorted(providers.items())), "winner": None}
 
 
-def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) -> dict:
+def _exposure(lanes: list[tuple], launched: set[Key]) -> dict:
+    return _tally(
+        (runner, LANE_OUTCOMES.get(state, "unsettled"))
+        for repo, ticket, head, runner, state, called, reason, _, _ in lanes
+        if called is not None and _key(repo, ticket, head) in launched and not _failed_launch(reason)
+    )
+
+
+def _never_launched(state: object, reason: object, agent: object, finished: object, cutoff: float) -> bool:
+    if reason == BRIEF_REFUSED:
+        return True
+    if _failed_launch(reason):
+        return finished is not None and float(finished) < cutoff
+    return state == "launching" or (agent == 0 and state != "reported")
+
+
+def _exposure_as_of(lanes: list[tuple], cohort: set[Key], cutoff: float) -> dict:
+    attempts = []
+    unavailable = 0
+    for repo, ticket, head, runner, state, called, reason, finished, agent in lanes:
+        if _key(repo, ticket, head) not in cohort:
+            continue
+        if called is None:
+            unavailable += not _never_launched(state, reason, agent, finished, cutoff)
+            continue
+        if float(called) >= cutoff:
+            continue
+        if finished is None:
+            if _failed_launch(reason) or state in LANE_OUTCOMES:
+                unavailable += 1
+            else:
+                attempts.append((runner, "unsettled"))
+        elif float(finished) >= cutoff:
+            attempts.append((runner, "unsettled"))
+        elif not _failed_launch(reason):
+            attempts.append((runner, LANE_OUTCOMES.get(state, "unsettled")))
+    exposure = _tally(attempts)
+    exposure["timing_unavailable"] = unavailable
+    return exposure
+
+
+def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime,
+                 as_of: datetime | None = None) -> dict:
     snapshot = _read(db_path, repo)
     lo, hi = since.timestamp(), until.timestamp()
+    cutoff = hi if as_of is None else as_of.timestamp()
     report: dict = dict.fromkeys(REPORT_KEYS, UNAVAILABLE)
     decisions = readies = None
     if snapshot.decisions is not None:
@@ -260,6 +312,8 @@ def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) 
         if snapshot.lanes is not None and categories.keys().isdisjoint({"launch-unavailable", "scope-unavailable"}):
             launched = {key for key, category in in_window if category == "launched"}
             report["exposure"] = _exposure(snapshot.lanes, launched)
+        if snapshot.lanes is not None and "finished_at" not in snapshot.missing:
+            report["exposure_as_of"] = _exposure_as_of(snapshot.lanes, {key for key, _ in in_window}, cutoff)
     if snapshot.readies is not None:
         readies = _by_head(snapshot.readies)
         report["expected_attempts"] = _counts(readies, lo, hi)
@@ -278,12 +332,14 @@ def _rate(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.1%}"
 
 
-def _exposure_lines(exposure: object) -> list[str]:
+def _exposure_lines(label: str, exposure: object) -> list[str]:
     if not isinstance(exposure, dict):
-        return [f"exposure: {exposure}"]
-    if not exposure["launches"]:
-        return ["exposure: no exposure (0 launches)"]
-    lines = [f"exposure: launches={exposure['launches']}"]
+        return [f"{label}: {exposure}"]
+    unavailable = exposure.get("timing_unavailable")
+    timing = f" timing_unavailable={unavailable}" if unavailable else ""
+    if not exposure["launches"] and not timing:
+        return [f"{label}: no exposure (0 launches)"]
+    lines = [f"{label}: launches={exposure['launches']}{timing}"]
     for name, row in exposure["providers"].items():
         lines.append(
             f"  {name} attempts={row['attempts']} reported={row['succeeded']} not_reported={row['failed']}"
@@ -303,7 +359,8 @@ def render_text(report: dict) -> str:
         if section == "withheld_heads":
             lines.extend(_detail(report["in_window_heads"], "category"))
     lines.extend(_detail(report["unjoined_heads"], "bucket"))
-    lines.extend(_exposure_lines(report["exposure"]))
+    lines.extend(_exposure_lines("exposure (cohort)", report["exposure"]))
+    lines.extend(_exposure_lines("exposure (as of cutoff)", report["exposure_as_of"]))
     return "\n".join(lines) + "\n"
 
 
@@ -313,13 +370,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", type=Path, required=True, help="Frozen Factory SQLite snapshot opened read-only.")
     parser.add_argument("--since", required=True, help="Window start, inclusive (UTC ISO-8601).")
     parser.add_argument("--until", required=True, help="Window end, exclusive (UTC ISO-8601).")
+    parser.add_argument("--as-of", help="Exposure cutoff, exclusive (UTC ISO-8601); defaults to --until.")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
     try:
         since, until = parse_utc(args.since), parse_utc(args.until)
         if since >= until:
             raise ValueError("--since must be earlier than --until")
-        report = build_report(args.db, repo=args.project, since=since, until=until)
+        as_of = None if args.as_of is None else parse_utc(args.as_of)
+        report = build_report(args.db, repo=args.project, since=since, until=until, as_of=as_of)
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
     if args.format == "json":
