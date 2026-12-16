@@ -146,10 +146,12 @@ branched before activation reads its own `factory.md` and records
 
 ### What to record per attempt
 
-Read each attempt on its Ticket page: run detail
-`evidence.exploratory.lanes[]` `stage` and `stage_reason`, the lane's
-`runner`, and the advisory line in the posted `kind=qa` comment. Classify its
-exposure with `scripts/verification_pilot.py`.
+The Ticket page does not show the exploration stage. Read each attempt from
+the run detail JSON at `GET /api/qa/runs/<run_id>` (`read_qa_run_detail`):
+`stage` and `stage_reason` from `evidence.exploratory.lanes[]`, and the
+runner from the top-level `lanes[]` entry with the same `lane_no`. Add the
+advisory line in the posted `kind=qa` comment. Classify its exposure with
+`scripts/verification_pilot.py`.
 
 | Field | Record |
 | --- | --- |
@@ -171,9 +173,13 @@ Stop immediately and open the rollback for Max on any of these:
   `exploration/`, or another lane's required result changing.
 - Required-proof drift: `required proof changed during exploration`, or a
   required verdict that differs from a run without the pilot.
-- Loss of handover reserve: `fixture reset skipped (handover reserve)`,
-  `reset readback skipped (handover reserve)`, or a lane timing out after an
-  offer.
+- Loss of handover reserve: stage `executed` with stage_reason
+  `reset unconfirmed` (`reset_confirmed: false`, and `reset unconfirmed` in
+  the `kind=qa` advisory line), or a lane timing out after an offer. A
+  reserve that is already gone before probes start shows as
+  `declined: too little lane time for the budget and Hand-over`: the pilot
+  kept the reserve by not starting, so record it as a skip. The runtime's
+  internal reset-skip details are not persisted, so do not wait for them.
 
 Attempts after a stop do not count toward the sample.
 

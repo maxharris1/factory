@@ -10,14 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from lib import qa_capabilities as caps, qa_exploration
+from lib import qa_capabilities as caps, qa_cloud, qa_exploration
 from lib.brief.qa import POST_BOOT_HEADING
 from lib.brief.qa import Scenario as LaneScenario
 from lib.dispatch import qa as dispatch_qa
 from lib.factory_md import FactoryConfig, QaExploration, load_factory_md, parse_factory_md
 from lib.handoff import parse_comment
 from lib.journeys import Journey
-from lib.qa_cloud import Detail, decide
+from lib.qa_cloud import Detail, ExplorationBinding, decide, exploration_status
 from lib.qa_env_manifest import ScratchResources, build_manifest, probe_job_for
 from lib.qa_observations import Observations, needs_docker
 from lib.qa_run_detail import read_qa_run_detail
@@ -426,12 +426,36 @@ def test_monitoring_doc_names_sample_and_stop_rules() -> None:
     assert RESET in section
     for reason in (
         "declined: fixture reset is not measured",
-        "declined: exploration not enabled",
-        "declined: too little lane time for the budget and Hand-over",
         "replacement lane does not repeat exploration",
         "stale measurement (lane, owner)",
         "required proof changed during exploration",
-        "fixture reset skipped (handover reserve)",
-        "reset readback skipped (handover reserve)",
+        "reset unconfirmed",
     ):
         assert f"`{reason}`" in section, reason
+    assert "GET /api/qa/runs/<run_id>" in section
+    assert "on its Ticket page" not in section
+
+
+def test_monitoring_doc_quotes_declined_reasons_as_the_run_detail_shows_them(tmp_path: Path) -> None:
+    section = _section((ROOT / "docs/architecture/dashboard-pilot.md").read_text(encoding="utf-8"), MONITORING)
+    qa = _proposed().qa
+    [job] = _queued(tmp_path, _proposed(), ("dashboard-qa-run",))
+    detail = Detail.of({**job, "run_id": "0" * 32})
+    scenarios = tuple(qa_cloud._scenario(detail.live[item]) for item in job["scenarios"])
+    binding = ExplorationBinding(HEAD, "0" * 32, "lane-1", 1, 1, "claude-cloud", "head")
+    for offer in ("exploration not enabled", "too little lane time for the budget and Hand-over"):
+        status = exploration_status(
+            qa_exploration.config(job["exploration"]),
+            scenarios,
+            binding=binding,
+            timeout_minutes=qa.timeout_minutes,
+            reset=qa.fixtures_load,
+            measurement={"offer": offer},
+            record=qa_exploration.Refused("no exploration record"),
+            resolve_artifact=lambda item: None,
+        )
+        assert status is not None and status.reason == f"declined: {offer}"
+        assert f"`{status.reason}`" in section, status.reason
+        assert f"`{offer}`" not in section, offer
+    for internal in ("fixture reset skipped (handover reserve)", "reset readback skipped (handover reserve)"):
+        assert internal not in section, internal
