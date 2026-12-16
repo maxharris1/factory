@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from lib.qa_runners import Lane
+from lib.qa_runners import AgentInfo, Lane
 from lib.qa_trial_limits import TRIAL_PROVIDERS
-from lib.qa_trial_readiness import PairReadinessReport, ReadinessRefusal
+from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS, PairReadinessReport, ReadinessRefusal
 from lib.redact import redact
 
 __all__ = [
@@ -17,13 +18,19 @@ __all__ = [
     "BINDING_REFUSAL_CODES",
     "BoundProfile",
     "Capabilities",
+    "ExecutionReceipt",
     "ProfileBinding",
     "ProfileRequest",
+    "ProfileVerdict",
+    "RECEIPT_REFUSAL_CODES",
     "bind_profile",
     "claude_capabilities",
+    "claude_receipt",
     "cursor_capabilities",
+    "cursor_receipt",
     "environment_fingerprint",
     "lane_for",
+    "qualify_attempt",
 ]
 
 PIN = "pin"
@@ -39,7 +46,7 @@ CURSOR_ALIASES: frozenset[str] = frozenset({"auto"})
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}")
 _FINGERPRINT = re.compile(r"[0-9a-f]{16}")
 
-_TEMPLATES: Mapping[str, str] = MappingProxyType(
+_BINDING_TEMPLATES: Mapping[str, str] = MappingProxyType(
     {
         "invalid_field": "{provider}: {field} is not valid",
         "invalid_provider": "{provider}: {field} names a provider outside the trial",
@@ -48,9 +55,21 @@ _TEMPLATES: Mapping[str, str] = MappingProxyType(
         "unsupported_effort": "{provider}: {field} is not advertised for the requested model",
     }
 )
-BINDING_REFUSAL_CODES: frozenset[str] = frozenset(_TEMPLATES)
+_RECEIPT_TEMPLATES = {
+    "receipt_missing": "{provider}: {field} are missing",
+    "receipt_swapped": "{provider}: {field} belongs to another attempt or provider",
+    "receipt_stale": "{provider}: {field} falls outside the allowed interval",
+    "receipt_contradictory": "{provider}: {field} conflicts with other evidence or a pin",
+    "environment_mismatch": "{provider}: {field} differs from the bound environment",
+}
+_TEMPLATES = MappingProxyType({**_BINDING_TEMPLATES, **_RECEIPT_TEMPLATES})
+BINDING_REFUSAL_CODES = frozenset(_BINDING_TEMPLATES)
+RECEIPT_REFUSAL_CODES = frozenset(_RECEIPT_TEMPLATES) | {"invalid_field"}
 _KNOWN_FIELDS: frozenset[str] = frozenset(
-    {"provider", "model", "effort", "environment_fingerprint", "capabilities", "readiness"}
+    {
+        "provider", "model", "effort", "environment_fingerprint", "capabilities", "readiness",
+        "receipts", "attempt_id", "source", "recorded_at", "launched_at", "now", "max_age_seconds",
+    }
 )
 
 
@@ -89,6 +108,34 @@ class BoundProfile:
 class ProfileBinding:
     profile: BoundProfile | None
     refusals: tuple[ReadinessRefusal, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExecutionReceipt:
+    source: str
+    attempt_id: str
+    provider: str
+    environment_fingerprint: str
+    model: str | None
+    effort: str | None
+    recorded_at: float
+
+
+@dataclass(frozen=True)
+class ProfileVerdict:
+    provider: str
+    returned: bool
+    platform_attributed: bool
+    model_attributed: bool
+    refusals: tuple[ReadinessRefusal, ...]
+
+    @property
+    def platform(self) -> str:
+        return self.provider
+
+    @property
+    def counts_in_reliability(self) -> bool:
+        return self.returned
 
 
 def _refusal(code: str, field: str, provider: object) -> ReadinessRefusal:
@@ -213,3 +260,114 @@ def lane_for(
         environment_name=environment_name,
         model=bound.model,
     )
+
+
+def _provider_receipt(
+    provider: str, identity: object, attempt_id: str, recorded_at: float
+) -> ExecutionReceipt | None:
+    if not isinstance(identity, str) or not identity.strip() or identity.strip() == "unknown":
+        return None
+    fingerprint = environment_fingerprint(provider, identity)
+    return ExecutionReceipt("provider", attempt_id, provider, fingerprint, None, None, recorded_at)
+
+
+def cursor_receipt(agent_body: object, attempt_id: str, recorded_at: float) -> ExecutionReceipt | None:
+    if not isinstance(agent_body, Mapping) or agent_body.get("id") != attempt_id:
+        return None
+    env = agent_body.get("env")
+    identity = env.get("id") if isinstance(env, Mapping) else None
+    return _provider_receipt("cursor-cloud", identity, attempt_id, recorded_at)
+
+
+def claude_receipt(info: AgentInfo, attempt_id: str, recorded_at: float) -> ExecutionReceipt | None:
+    if not isinstance(info, AgentInfo):
+        return None
+    return _provider_receipt("claude-cloud", info.machine, attempt_id, recorded_at)
+
+
+def _finite(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def qualify_attempt(
+    bound: BoundProfile,
+    attempt_id: str,
+    launched_at: float,
+    returned: bool,
+    receipts: Sequence[ExecutionReceipt | None],
+    *,
+    now: float,
+    max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+) -> ProfileVerdict:
+    provider = bound.provider
+
+    def refused(code: str, field: str) -> ProfileVerdict:
+        refusal = _refusal(code, field, provider)
+        return ProfileVerdict(refusal.provider, returned, False, False, (refusal,))
+
+    if provider not in TRIAL_PROVIDERS:
+        return refused("invalid_field", "provider")
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        return refused("invalid_field", "attempt_id")
+    if not _finite(launched_at):
+        return refused("invalid_field", "launched_at")
+    if not _finite(now):
+        return refused("invalid_field", "now")
+    if not _finite(max_age_seconds) or max_age_seconds < 0:
+        return refused("invalid_field", "max_age_seconds")
+    if not receipts:
+        return refused("receipt_missing", "receipts")
+    if not isinstance(receipts, Sequence) or isinstance(receipts, (str, bytes)):
+        return refused("invalid_field", "receipts")
+
+    settings_match = False
+    fingerprints: set[str] = set()
+    models: set[str] = set()
+    efforts: set[str] = set()
+    for receipt in receipts:
+        if receipt is None:
+            return refused("receipt_missing", "receipts")
+        if not isinstance(receipt, ExecutionReceipt):
+            return refused("invalid_field", "receipts")
+        if receipt.source not in ("provider", "independent"):
+            return refused("invalid_field", "source")
+        if receipt.attempt_id != attempt_id:
+            return refused("receipt_swapped", "attempt_id")
+        if receipt.provider != provider:
+            return refused("receipt_swapped", "provider")
+        if not _finite(receipt.recorded_at):
+            return refused("invalid_field", "recorded_at")
+        if not launched_at <= receipt.recorded_at <= now or now - receipt.recorded_at > max_age_seconds:
+            return refused("receipt_stale", "recorded_at")
+        fingerprint = receipt.environment_fingerprint
+        if not isinstance(fingerprint, str) or not _FINGERPRINT.fullmatch(fingerprint):
+            return refused("invalid_field", "environment_fingerprint")
+        fingerprints.add(fingerprint)
+        for field, setting, observed in (("model", receipt.model, models), ("effort", receipt.effort, efforts)):
+            if setting is None:
+                continue
+            if not isinstance(setting, str) or not setting.strip():
+                return refused("invalid_field", field)
+            observed.add(setting)
+        if receipt.model == bound.model and receipt.effort == bound.effort:
+            settings_match = True
+
+    refusals = []
+    if fingerprints != {bound.environment_fingerprint}:
+        refusals.append(_refusal("environment_mismatch", "environment_fingerprint", provider))
+    if len(fingerprints) > 1:
+        refusals.append(_refusal("receipt_contradictory", "environment_fingerprint", provider))
+    if len(models) > 1 or (bound.model_kind == PIN and models - {bound.model}):
+        refusals.append(_refusal("receipt_contradictory", "model", provider))
+    if efforts - {bound.effort}:
+        refusals.append(_refusal("receipt_contradictory", "effort", provider))
+    if refusals:
+        return ProfileVerdict(provider, returned, False, False, tuple(refusals))
+
+    model_attributed = bound.model_kind == PIN and settings_match
+    return ProfileVerdict(provider, returned, True, model_attributed, ())

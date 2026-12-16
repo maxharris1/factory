@@ -7,24 +7,30 @@ import urllib.request
 
 import pytest
 
-from lib.qa_runners import Lane
+from lib.qa_runners import AgentInfo, Lane
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.qa_trial_limits import TRIAL_PROVIDERS
 from lib.qa_trial_profiles import (
     BINDING_REFUSAL_CODES,
+    RECEIPT_REFUSAL_CODES,
     AdvertisedModel,
     BoundProfile,
     Capabilities,
+    ExecutionReceipt,
     ProfileRequest,
+    ProfileVerdict,
     bind_profile,
     claude_capabilities,
+    claude_receipt,
     cursor_capabilities,
+    cursor_receipt,
     environment_fingerprint,
     lane_for,
+    qualify_attempt,
 )
 from lib.qa_trial_readiness import PairReadinessReport
-from tests.cursor_api_fake import CursorApiFake
+from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 
 
 
@@ -296,4 +302,184 @@ def test_binding_refusal_reasons_are_bounded() -> None:
         assert leaked not in rendered
     for refusal in refusals:
         assert refusal.provider in (*TRIAL_PROVIDERS, "unknown_provider")
+        assert refusal.reason.startswith(f"{refusal.provider}: {refusal.field} ")
+
+
+def _bound(provider: str = "cursor-cloud", model: str | None = "o3") -> BoundProfile:
+    profile = bind_profile(_request(provider, model), _capabilities(provider), READY).profile
+    assert profile is not None
+    return profile
+
+
+def _receipt(bound: BoundProfile, **changes: object) -> ExecutionReceipt:
+    receipt = ExecutionReceipt(
+        "independent", "attempt-1", bound.provider, bound.environment_fingerprint, bound.model, bound.effort, 115
+    )
+    return dataclasses.replace(receipt, **changes)
+
+
+def _qualify(bound: BoundProfile, *receipts: object, returned: bool = True) -> ProfileVerdict:
+    return qualify_attempt(bound, "attempt-1", 100, returned, receipts, now=120, max_age_seconds=10)
+
+
+@pytest.mark.parametrize("source", ["provider", "independent"])
+@pytest.mark.parametrize("provider", TRIAL_PROVIDERS)
+def test_matching_receipt_qualifies_profile(provider: str, source: str) -> None:
+    bound = _bound(provider, PINS[provider])
+    verdict = _qualify(bound, _receipt(bound, source=source, recorded_at=110))
+
+    assert verdict.refusals == ()
+    assert verdict.platform_attributed and verdict.model_attributed
+    assert verdict.provider == verdict.platform == provider
+    assert verdict.counts_in_reliability
+
+
+@pytest.mark.parametrize(
+    ("changes", "code"),
+    [
+        ({"attempt_id": "attempt-2"}, "receipt_swapped"),
+        ({"provider": "claude-cloud"}, "receipt_swapped"),
+        ({"recorded_at": 99}, "receipt_stale"),
+        ({"recorded_at": 109}, "receipt_stale"),
+        ({"recorded_at": 121}, "receipt_stale"),
+        ({"recorded_at": float("nan")}, "invalid_field"),
+        ({"source": "requested"}, "invalid_field"),
+        ({"environment_fingerprint": _fingerprint("claude-cloud")}, "environment_mismatch"),
+        ({"model": "gemini-2.5-pro"}, "receipt_contradictory"),
+        ({"effort": "high"}, "receipt_contradictory"),
+    ],
+)
+def test_receipt_refusals(changes: dict[str, object], code: str) -> None:
+    bound = _bound()
+    bad = _receipt(bound, **changes)
+    for receipts in [(bad,), (_receipt(bound), bad), (bad, _receipt(bound))]:
+        verdict = _qualify(bound, *receipts)
+        assert code in {r.code for r in verdict.refusals}
+        assert not verdict.model_attributed and not verdict.platform_attributed
+        assert verdict.counts_in_reliability
+
+
+@pytest.mark.parametrize("returned", [True, False])
+def test_returned_unattributed_run_stays_in_reliability_denominator(returned: bool) -> None:
+    verdict = _qualify(_bound(), returned=returned)
+    assert [r.code for r in verdict.refusals] == ["receipt_missing"]
+    assert _qualify(_bound(), None, returned=returned) == verdict
+    assert not verdict.model_attributed and not verdict.platform_attributed
+    assert verdict.counts_in_reliability is verdict.returned is returned
+
+
+def test_gemini_model_in_cursor_is_cursor_platform() -> None:
+    bound = _bound(model="gemini-2.5-pro")
+    verdict = _qualify(bound, _receipt(bound))
+    assert verdict.model_attributed
+    assert verdict.platform == "cursor-cloud"
+    assert bound.environment_fingerprint == _fingerprint("cursor-cloud")
+
+
+@pytest.mark.parametrize("model", ["auto", None])
+def test_unpinned_model_only_attributes_platform(model: str | None) -> None:
+    bound = _bound(model=model)
+    receipt = _receipt(bound, model="o3")
+    verdict = _qualify(bound, receipt)
+    assert verdict.platform_attributed and not verdict.model_attributed
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("environment_fingerprint", _fingerprint("claude-cloud")), ("model", "o3"), ("effort", "low")],
+)
+def test_receipts_must_agree_on_observed_settings(field: str, value: str) -> None:
+    bound = _bound(model=None)
+    receipt = _receipt(bound, model="gemini-2.5-pro")
+    verdict = _qualify(bound, receipt, dataclasses.replace(receipt, **{field: value}))
+    assert ("receipt_contradictory", field) in {(r.code, r.field) for r in verdict.refusals}
+    assert not verdict.model_attributed and not verdict.platform_attributed
+
+
+def test_one_receipt_must_attest_both_pins() -> None:
+    bound = dataclasses.replace(_bound(), effort_kind="pin", effort="high")
+    assert _qualify(bound, _receipt(bound)).model_attributed
+    split = _qualify(bound, _receipt(bound, effort=None), _receipt(bound, model=None))
+    assert split.platform_attributed and not split.model_attributed
+    mismatch = _qualify(bound, _receipt(bound, effort="low"))
+    assert not mismatch.model_attributed
+    assert [r.field for r in mismatch.refusals] == ["effort"]
+
+
+def test_cursor_agent_receipt_binds_observed_environment_and_agent(tmp_path: Path) -> None:
+    bound = _bound()
+    expected = environment_fingerprint("cursor-cloud", RECORDED_ENV_ID)
+    matching = dataclasses.replace(bound, environment_fingerprint=expected)
+    with CursorApiFake() as fake:
+        agent = _cursor_runner(fake, tmp_path).launch(_lane(bound))
+        req = urllib.request.Request(
+            f"{fake.base_url}/v1/agents/{agent.agent_id}", headers={"Authorization": "Bearer test-cursor-key"}
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as response:
+            body = json.loads(response.read())
+
+    assert cursor_receipt(body, "different-agent", 115) is None
+    assert cursor_receipt({"id": agent.agent_id, "env": {"type": "cloud"}}, agent.agent_id, 115) is None
+    receipt = cursor_receipt(body, agent.agent_id, 115)
+    assert receipt is not None and receipt.model is receipt.effort is None
+    assert receipt.environment_fingerprint == expected
+    verdict = qualify_attempt(bound, agent.agent_id, 110, True, [receipt], now=120, max_age_seconds=10)
+    assert [r.code for r in verdict.refusals] == ["environment_mismatch"]
+    assert not verdict.platform_attributed
+
+    verdict = qualify_attempt(matching, agent.agent_id, 110, True, [receipt], now=120, max_age_seconds=10)
+    assert verdict.platform_attributed and not verdict.model_attributed
+
+
+def test_claude_machine_receipt_needs_independent_model_evidence() -> None:
+    bound = _bound("claude-cloud", PINS["claude-cloud"])
+    info = AgentInfo(ENVIRONMENTS["claude-cloud"], "v1")
+    receipt = claude_receipt(info, "attempt-1", 115)
+    verdict = _qualify(bound, receipt)
+    assert verdict.platform_attributed and not verdict.model_attributed
+    assert _qualify(bound, receipt, _receipt(bound)).model_attributed
+    assert claude_receipt(AgentInfo("unknown", "v1"), "attempt-1", 115) is None
+
+
+def test_receipt_must_be_after_launch_even_within_age_limit() -> None:
+    bound = _bound()
+    verdict = qualify_attempt(
+        bound, "attempt-1", 116, True, [_receipt(bound)], now=120, max_age_seconds=10
+    )
+    assert [r.code for r in verdict.refusals] == ["receipt_stale"]
+
+
+def test_receipt_refusal_reasons_are_bounded() -> None:
+    raw = "/home/alice/private-env-acct@example.com"
+    cursor = cursor_receipt({"id": "attempt-1", "env": {"id": raw}}, "attempt-1", 115)
+    claude = claude_receipt(AgentInfo(raw, "v1"), "attempt-1", 115)
+    assert cursor is not None and claude is not None
+    assert cursor.environment_fingerprint != claude.environment_fingerprint
+    for receipt in (cursor, claude):
+        assert receipt.environment_fingerprint == environment_fingerprint(receipt.provider, raw)
+        assert len(receipt.environment_fingerprint) == 16
+        assert "alice" not in repr(receipt)
+
+    bound = _bound()
+    verdicts = [
+        _qualify(bound),
+        _qualify(bound, cursor),
+        _qualify(bound, _receipt(bound, provider=raw)),
+        _qualify(bound, _receipt(bound, attempt_id=raw)),
+        _qualify(bound, _receipt(bound, recorded_at=0)),
+        _qualify(bound, _receipt(bound, source=raw)),
+        _qualify(bound, _receipt(bound, model=raw, effort=raw)),
+        _qualify(bound, _receipt(bound, environment_fingerprint=raw)),
+        _qualify(bound, {"payload": raw}),
+    ]
+    refusals = [r for verdict in verdicts for r in verdict.refusals]
+    assert {r.code for r in refusals} == RECEIPT_REFUSAL_CODES
+    rendered = json.dumps([dataclasses.asdict(v) for v in verdicts]) + repr(verdicts)
+    for leaked in ("/home", "alice", "private-env", "example.com", "payload"):
+        assert leaked not in rendered
+    for refusal in refusals:
+        assert refusal.provider == "cursor-cloud"
+        assert refusal.field in {
+            "receipts", "attempt_id", "provider", "source", "environment_fingerprint", "recorded_at", "model", "effort"
+        }
         assert refusal.reason.startswith(f"{refusal.provider}: {refusal.field} ")

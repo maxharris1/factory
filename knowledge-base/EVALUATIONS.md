@@ -152,6 +152,16 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
   pooled differences describe the sample. Check overlap and assignment before
   drawing conclusions about a provider.
 
+## Which trial runs can we attribute to a model?
+
+[Trial profiles](../lib/qa_trial_profiles.py) count returned attempts toward
+reliability even when attribution fails. Platform credit requires consistent,
+fresh receipts for the attempt, runner and environment fingerprint. A Gemini
+run on Cursor belongs to Cursor. Model credit also requires a single receipt
+that confirms the pinned model and matching effort setting. The
+[profile tests](../tests/test_qa_trial_profiles.py) show how a provider
+record can establish the environment while leaving the model unverified.
+
 ## What work do the two dashboard trial arms share?
 
 Run [qa_provider_trial.py](../scripts/qa_provider_trial.py) with `manifest --format json`
