@@ -11012,6 +11012,74 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
     assert len(posts) == 1
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("restart", [False, True], ids=["continuous", "restart"])
+@pytest.mark.parametrize("stop", ["ordinary", "unconfirmed"])
+@pytest.mark.parametrize("case", ["timely", "empty", "incomplete"])
+def test_readable_store_timeout_controls(tmp_path: Path, case: str, stop: str, restart: bool) -> None:
+    lab = Lab(tmp_path, lanes=2, gate="block")
+    lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    lab.worker.tick()
+    posts = _counting_posts(lab)
+    healthy = "SELECT state, reason, result FROM qa_lanes WHERE lane_no = 2"
+    [adjacent] = lab.run.rows(healthy)
+    assert adjacent[:2] == ("reported", None)
+
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    if case == "timely":
+        _upload_pass_bundle(lab, prefix, at=start + 299)
+    elif case == "incomplete":
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+    fake = lab.fakes["claude-cloud"]
+    assert fake.stopped == [lab.agent_id(2)]
+    if stop == "unconfirmed":
+        fake.stop_errors.append(ConnectionError("reset"))
+    _poll_at(lab, start + 300)
+    lane = {"timely": ("reported", None), "empty": ("timed-out", "no-result-in-time")}.get(
+        case, ("timed-out", "handover-timeout")
+    )
+    if stop == "unconfirmed":
+        suffix = {"timely": "bundle", "empty": "empty", "incomplete": "handover"}[case]
+        assert lab.lanes()[0][3:5] == ("running", f"timeout-stop-unconfirmed:{suffix}")
+    else:
+        assert lab.lanes()[0][3:5] == lane
+    observed = {
+        "timely": "result=timely -1s; bundle=timely -1s",
+        "empty": "result=missing; bundle=missing",
+        "incomplete": "result=timely +0s; bundle=missing",
+    }[case]
+    assert _deadline_events(lab) == [observed]
+    deadline_result = lab.storage.objects.get(prefix + RESULT_NAME)
+    assert (deadline_result is not None) == (case != "empty")
+
+    lab.run.now[0] += 30
+    if case != "timely":
+        _upload_pass_bundle(lab, prefix)
+    if restart:
+        post = lab.worker.post
+        lab.worker = lab.new_worker()
+        lab.worker.post = post
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [lane, ("reported", None)]
+    assert lab.header()["result"] == ("PASS" if case == "timely" else "BLOCKED")
+    [(saved,)] = lab.run.rows("SELECT result FROM qa_lanes WHERE lane_no = 1")
+    if case == "empty":
+        assert saved is None
+    else:
+        assert json.loads(saved).items() >= json.loads(deadline_result).items()
+    assert lane_dir(lab.root, REPO, "784", "run-784-claude-cloud", 1).exists() == (case == "timely")
+    assert lab.run.rows(healthy) == [adjacent]
+    assert len(lab.launched()) == 2
+    assert fake.stopped == [lab.agent_id(2), lab.agent_id(1)]
+    assert len(posts) == 1
+    assert _deadline_events(lab) == [observed]
+
+
 @contextlib.contextmanager
 def _competing_writer(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     with monkeypatch.context() as patch, closing(sqlite3.connect(lab.run.queue.path)) as writer:
