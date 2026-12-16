@@ -641,3 +641,472 @@ def test_changed_manifest_is_a_visible_stop(tmp_path: Path) -> None:
     assert report["digest_valid"] is False
     assert "manifest-digest-mismatch" in report["failure_reasons"]
     assert not list(Path(env["TMPDIR"]).iterdir())
+
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+    run_files = sorted((bench_dir / "runs").glob("*.json"))
+    assert len(run_files) == 1
+    saved = json.loads(run_files[0].read_text(encoding="utf-8"))
+    assert saved["status"] == "failed"
+    assert "manifest-digest-mismatch" in saved["failure_reasons"]
+    status_res = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=env, capture_output=True, text=True, check=False
+    )
+    assert status_res.returncode == 1, status_res.stderr
+    status_payload = json.loads(status_res.stdout)
+    assert status_payload == {
+        "healthy": False,
+        "reason": "latest-failed",
+        "latest_status": "failed",
+        "last_success_at_utc": None,
+    }
+
+
+def _assert_private_tree(bench_dir: Path) -> list[Path]:
+    assert stat.S_IMODE(bench_dir.stat().st_mode) == 0o700
+    runs_dir = bench_dir / "runs"
+    assert stat.S_IMODE(runs_dir.stat().st_mode) == 0o700
+    assert not list(bench_dir.rglob("*.tmp"))
+    records = sorted(runs_dir.glob("*.json"))
+    for path in records:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert "/" not in path.read_text(encoding="utf-8")
+    latest = bench_dir / "latest.json"
+    if latest.exists():
+        assert stat.S_IMODE(latest.stat().st_mode) == 0o600
+        assert "/" not in latest.read_text(encoding="utf-8")
+    return records
+
+
+def test_two_passes_and_a_failure_leave_three_private_records(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    plan_file = tmp_path / "stub-plan.json"
+    plan_file.write_text(
+        json.dumps(
+            [
+                {
+                    "exit": 0,
+                    "record": {
+                        "schema_version": 1,
+                        "source": "offline-control-suite",
+                        "status": "passed",
+                        "started_at_utc": "2026-12-16T00:37:00Z",
+                        "finished_at_utc": "2026-12-16T00:37:10Z",
+                        "failure_reasons": [],
+                    },
+                },
+                {
+                    "exit": 0,
+                    "record": {
+                        "schema_version": 1,
+                        "source": "offline-control-suite",
+                        "status": "passed",
+                        "started_at_utc": "2026-12-16T06:37:00Z",
+                        "finished_at_utc": "2026-12-16T06:37:12Z",
+                        "failure_reasons": [],
+                    },
+                },
+                {
+                    "exit": 1,
+                    "record": {
+                        "schema_version": 1,
+                        "source": "offline-control-suite",
+                        "status": "failed",
+                        "started_at_utc": "2026-12-16T12:37:00Z",
+                        "finished_at_utc": "2026-12-16T12:37:05Z",
+                        "failure_reasons": ["control-failed:synthetic-trial"],
+                    },
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    stub = tmp_path / "seq-python"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"p = pathlib.Path({str(plan_file)!r})\n"
+        "items = json.loads(p.read_text(encoding='utf-8'))\n"
+        "item = items.pop(0)\n"
+        "p.write_text(json.dumps(items), encoding='utf-8')\n"
+        "print(json.dumps(item['record'], sort_keys=True, separators=(',', ':')))\n"
+        "sys.exit(item['exit'])\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    env = _base_env(tmp_path, repo, stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+
+    first = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+    assert not (bench_dir / "pending.json").exists()
+    assert len(_assert_private_tree(bench_dir)) == 1
+    st1 = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T01:00:00Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert st1.returncode == 0, st1.stderr
+    assert json.loads(st1.stdout) == {
+        "healthy": True,
+        "reason": "ok",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T00:37:10Z",
+    }
+
+    second = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert second.returncode == 0, second.stderr
+    assert len(_assert_private_tree(bench_dir)) == 2
+    st2 = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T07:00:00Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert st2.returncode == 0, st2.stderr
+    assert json.loads(st2.stdout) == {
+        "healthy": True,
+        "reason": "ok",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T06:37:12Z",
+    }
+
+    third = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert third.returncode == 1, third.stderr
+    assert not (bench_dir / "pending.json").exists()
+    records = _assert_private_tree(bench_dir)
+    assert len(records) == 3
+    parsed = [json.loads(p.read_text(encoding="utf-8")) for p in records]
+    assert [r["status"] for r in parsed] == ["passed", "passed", "failed"]
+    assert all("healthy" not in r for r in parsed)
+
+    latest = json.loads((bench_dir / "latest.json").read_text(encoding="utf-8"))
+    assert latest["status"] == "failed"
+    assert latest["failure_reasons"] == ["control-failed:synthetic-trial"]
+    assert "healthy" not in latest
+
+    st3 = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T12:40:00Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert st3.returncode == 1, st3.stderr
+    assert json.loads(st3.stdout) == {
+        "healthy": False,
+        "reason": "latest-failed",
+        "latest_status": "failed",
+        "last_success_at_utc": "2026-12-16T06:37:12Z",
+    }
+
+
+def test_timeout_and_unreadable_output_record_private_failures(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    hang_stub = _write_stub_python(tmp_path / "hang-python", "exec sleep 30")
+    env = _base_env(tmp_path, repo, hang_stub, ORCH_QA_BENCHMARK_TIMEOUT="1s")
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+
+    timed_out = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert timed_out.returncode == 124, timed_out.stderr
+    assert not (bench_dir / "pending.json").exists()
+    records = _assert_private_tree(bench_dir)
+    assert len(records) == 1
+    timeout_rec = json.loads((bench_dir / "latest.json").read_text(encoding="utf-8"))
+    assert timeout_rec["schema_version"] == 1
+    assert timeout_rec["status"] == "failed"
+    assert "benchmark-timeout" in timeout_rec["failure_reasons"]
+
+    bad_stub = _write_stub_python(tmp_path / "bad-python", 'printf "not-json /secret/path\\n"; exit 1')
+    env_bad = dict(env, ORCH_QA_BENCHMARK_PYTHON=str(bad_stub))
+    env_bad.pop("ORCH_QA_BENCHMARK_TIMEOUT", None)
+    crashed = subprocess.run([str(SCRIPT_PATH), "run"], env=env_bad, capture_output=True, text=True)
+    assert crashed.returncode == 1, crashed.stderr
+    records = _assert_private_tree(bench_dir)
+    assert len(records) == 2
+    crash_rec = json.loads((bench_dir / "latest.json").read_text(encoding="utf-8"))
+    assert crash_rec["schema_version"] == 1
+    assert crash_rec["status"] == "failed"
+    assert "benchmark-unreadable" in crash_rec["failure_reasons"]
+
+    leaky_stub = _write_stub_python(
+        tmp_path / "leaky-python",
+        'printf \'{"status":"passed","note":"/Users/private/secret"}\\n\'',
+    )
+    env_leaky = dict(env_bad, ORCH_QA_BENCHMARK_PYTHON=str(leaky_stub))
+    leaky = subprocess.run([str(SCRIPT_PATH), "run"], env=env_leaky, capture_output=True, text=True)
+    assert leaky.returncode == 0, leaky.stderr
+    records = _assert_private_tree(bench_dir)
+    assert len(records) == 3
+    leaky_rec = json.loads((bench_dir / "latest.json").read_text(encoding="utf-8"))
+    assert leaky_rec["status"] == "failed"
+    assert "benchmark-unsafe-output" in leaky_rec["failure_reasons"]
+
+    st = subprocess.run([str(SCRIPT_PATH), "status"], env=env_leaky, capture_output=True, text=True)
+    assert st.returncode == 1, st.stderr
+    assert json.loads(st.stdout)["reason"] == "latest-failed"
+
+    nonzero_pass_stub = _write_stub_python(
+        tmp_path / "nonzero-pass-python",
+        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T12:00:00Z"}\\n\'; exit 1',
+    )
+    env_nonzero = dict(env_bad, ORCH_QA_BENCHMARK_PYTHON=str(nonzero_pass_stub))
+    nonzero = subprocess.run([str(SCRIPT_PATH), "run"], env=env_nonzero, capture_output=True, text=True)
+    assert nonzero.returncode == 1, nonzero.stderr
+    records = _assert_private_tree(bench_dir)
+    assert len(records) == 4
+    nonzero_rec = json.loads((bench_dir / "latest.json").read_text(encoding="utf-8"))
+    assert nonzero_rec["status"] == "failed"
+    assert "benchmark-nonzero-exit" in nonzero_rec["failure_reasons"]
+
+
+def _kill_run_and_child(proc: subprocess.Popen[str], child_pid: int | None) -> None:
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
+    if child_pid is not None:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+
+
+def test_interrupted_and_missing_runs_are_unhealthy(tmp_path: Path) -> None:
+    if shutil.which("flock") is None and shutil.which("perl") is None:
+        pytest.skip("requires flock(1) or perl for advisory locking")
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    missing_state = tmp_path / "missing-state"
+    missing_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path / "home"),
+        "ORCH_STATE_DIR": str(missing_state),
+    }
+    empty_status = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=missing_env, capture_output=True, text=True
+    )
+    assert empty_status.returncode == 1, empty_status.stderr
+    assert json.loads(empty_status.stdout) == {
+        "healthy": False,
+        "reason": "never-run",
+        "latest_status": None,
+        "last_success_at_utc": None,
+    }
+    assert not missing_state.exists()
+
+    pass_stub = _write_stub_python(
+        tmp_path / "pass-python",
+        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T12:00:00Z"}\\n\'',
+    )
+    env = _base_env(tmp_path, repo, pass_stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+
+    ok_run = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert ok_run.returncode == 0, ok_run.stderr
+
+    started_marker = tmp_path / "blocking-pid"
+    block_stub = _write_stub_python(
+        tmp_path / "block-python",
+        f'printf "%s\\n" "$$" > "{started_marker}"\nexec sleep 30',
+    )
+    block_env = dict(env, ORCH_QA_BENCHMARK_PYTHON=str(block_stub))
+    proc = subprocess.Popen(
+        [str(SCRIPT_PATH), "run"],
+        env=block_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if started_marker.exists() and started_marker.read_text(encoding="utf-8").strip():
+                child_pid = int(started_marker.read_text(encoding="utf-8").strip())
+                break
+            time.sleep(0.05)
+        assert child_pid is not None, "blocking stub did not start"
+        assert (bench_dir / "pending.json").is_file()
+        assert stat.S_IMODE((bench_dir / "pending.json").stat().st_mode) == 0o600
+
+        during = subprocess.run(
+            [str(SCRIPT_PATH), "status"],
+            env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T13:00:00Z"),
+            capture_output=True,
+            text=True,
+        )
+        assert during.returncode == 0, during.stderr
+        assert json.loads(during.stdout)["healthy"] is True
+
+        _kill_run_and_child(proc, child_pid)
+    finally:
+        _kill_run_and_child(proc, child_pid)
+
+    assert (bench_dir / "pending.json").is_file()
+    interrupted = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T13:00:00Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert interrupted.returncode == 1, interrupted.stderr
+    assert json.loads(interrupted.stdout) == {
+        "healthy": False,
+        "reason": "interrupted",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T12:00:00Z",
+    }
+
+    recovered = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert recovered.returncode == 0, recovered.stderr
+    assert not (bench_dir / "pending.json").exists()
+    after_recover = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T13:00:00Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert after_recover.returncode == 0, after_recover.stderr
+    assert json.loads(after_recover.stdout)["healthy"] is True
+
+    (bench_dir / "latest.json").write_text("{corrupt\n", encoding="utf-8")
+    corrupt_status = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T13:00:00Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert corrupt_status.returncode == 1, corrupt_status.stderr
+    assert json.loads(corrupt_status.stdout)["healthy"] is False
+
+    (bench_dir / "latest.json").unlink()
+    missing_latest_status = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T13:00:00Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert missing_latest_status.returncode == 1, missing_latest_status.stderr
+    assert json.loads(missing_latest_status.stdout)["healthy"] is False
+
+
+def test_success_older_than_seven_hours_is_unhealthy(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    pass_stub = _write_stub_python(
+        tmp_path / "pass-python",
+        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T12:00:00Z"}\\n\'',
+    )
+    env = _base_env(tmp_path, repo, pass_stub)
+    run_res = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert run_res.returncode == 0, run_res.stderr
+
+    fresh = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T18:59:59Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert fresh.returncode == 0, fresh.stderr
+    assert json.loads(fresh.stdout) == {
+        "healthy": True,
+        "reason": "ok",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T12:00:00Z",
+    }
+
+    exact = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T19:00:00Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert exact.returncode == 1, exact.stderr
+    assert json.loads(exact.stdout) == {
+        "healthy": False,
+        "reason": "stale",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T12:00:00Z",
+    }
+
+    stale = subprocess.run(
+        [str(SCRIPT_PATH), "status"],
+        env=dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T19:00:01Z"),
+        capture_output=True,
+        text=True,
+    )
+    assert stale.returncode == 1, stale.stderr
+    assert json.loads(stale.stdout) == {
+        "healthy": False,
+        "reason": "stale",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T12:00:00Z",
+    }
+
+
+def test_history_keeps_120_newest_records(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    pass_stub = _write_stub_python(
+        tmp_path / "pass-python",
+        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T12:00:00Z"}\\n\'',
+    )
+    env = _base_env(tmp_path, repo, pass_stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+    runs_dir = bench_dir / "runs"
+    runs_dir.mkdir(parents=True, mode=0o700)
+    bench_dir.chmod(0o700)
+    runs_dir.chmod(0o700)
+
+    base_dt = datetime(2026, 12, 1, 0, 0, 0)
+    seeded_names: list[str] = []
+    for idx in range(125):
+        dt = base_dt + timedelta(hours=idx)
+        stamp = dt.strftime("%Y%m%dT%H%M%SZ")
+        name = f"{stamp}-{idx:08d}-seed.json"
+        seeded_names.append(name)
+        record_path = runs_dir / name
+        record_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "source": "offline-control-suite",
+                    "status": "passed",
+                    "finished_at_utc": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "failure_reasons": [],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        record_path.chmod(0o600)
+
+    run_res = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert run_res.returncode == 0, run_res.stderr
+
+    kept = _assert_private_tree(bench_dir)
+    kept_names = {p.name for p in kept}
+    assert len(kept) == 120
+    for dropped in seeded_names[:6]:
+        assert dropped not in kept_names
+    for retained in seeded_names[6:]:
+        assert retained in kept_names
+    newest_files = kept_names - set(seeded_names)
+    assert len(newest_files) == 1
+    newest_record = json.loads((runs_dir / next(iter(newest_files))).read_text(encoding="utf-8"))
+    latest_record = json.loads((bench_dir / "latest.json").read_text(encoding="utf-8"))
+    assert latest_record == newest_record
+    assert latest_record["finished_at_utc"] == "2026-12-16T12:00:00Z"
