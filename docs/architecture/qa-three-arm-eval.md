@@ -43,8 +43,26 @@ is inclusive and is checked before `share_drift` is rounded for display. Matched
 {
   "criteria": {
     "frozen_at": "2026-12-01T00:00:00Z",
+    "control": "claude",
+    "treatments": ["cursor", "gemini"],
     "target_shares": {"cursor": 0.4, "claude": 0.3, "gemini": 0.3},
-    "max_share_drift": 0.05
+    "max_share_drift": 0.05,
+    "family_alpha": 0.05,
+    "power": 0.8,
+    "min_useful_effect": 0.1,
+    "baseline_correct_rate": 0.8,
+    "icc": 0.0,
+    "mean_cluster_size": 1.0,
+    "primary_outcome": "verified_correct",
+    "secondary_outcomes": [
+      "clean_false_findings",
+      "correctness",
+      "cost_per_correct_eligible",
+      "detection",
+      "first_return",
+      "time_to_verified_resolution"
+    ],
+    "ticket_budget_per_arm": 356
   },
   "tickets": [
     {
@@ -80,12 +98,15 @@ attempt only. It counts when the grader was blinded and `graded_by` differs
 from **every** serving profile, including fallbacks and retries. Use the same
 profile labels throughout. The exporter must establish blinding and identities.
 
-Only a returned `PASS` or `FAIL` can earn credit. The independent grade's
-`evidence_ok` records whether proof supports the assessment. An independent
-evidence audit can also set `evidence_ok` on the attempt before a grade exists.
-Either negative check rules out credit. Omit the grade or use `null` while
-waiting for adjudication. Older cohorts with only dispositions still count
-returns and spend.
+Only a returned `PASS` or `FAIL` served by the ticket's assigned arm can earn
+verified credit for that arm. Fallbacks stay in the assigned arm's `first_return`
+and `total_metered_cost` so assignment-based reliability and fallback spend remain
+visible, but a fallback is never credited as a verified observation of its intended
+model. The independent grade's `evidence_ok` records whether proof supports the
+assessment. An independent evidence audit can also set `evidence_ok` on the attempt
+before a grade exists. Either negative check rules out credit. Omit the grade or
+use `null` while waiting for adjudication. Older cohorts with only dispositions
+still count returns and spend.
 
 Each rate includes its counts and the provider evaluator's 95% interval,
 with one cluster per ticket. Empty denominators give a `null` rate.
@@ -111,14 +132,66 @@ Use `null` for absent or estimated charges. One such attempt sets `spend` to
 `verified_correct` for `cost_per_correct_eligible`. Zero verified results
 leave that ratio `null`.
 
+## Frozen comparisons and unequal-traffic assumptions
+
+Before collection starts, freeze the criteria JSON and save its SHA-256 digest
+and prospective budget from the `budget` subcommand. The frozen criteria fix:
+
+- **Two comparisons against Claude:** `control` (`claude`) compared separately
+  against each treatment in `treatments` (`cursor`, `gemini`). Matched `control`
+  stream tickets are reconciled and scored separately and never enter the live
+  comparisons or share-drift checks.
+- **Outcomes and error control:** `primary_outcome` (`verified_correct`, scored
+  via `verified_yield`), `secondary_outcomes`, `min_useful_effect`, `power`,
+  `baseline_correct_rate`, and `family_alpha` split Bonferroni across the two
+  comparisons (`alpha = family_alpha / 2`).
+- **Limiting-arm budget under unequal traffic:** `sample_budget()` reuses
+  [`prospective_sample_budget`](../../lib/qa_provider_eval.py) at
+  `alpha = family_alpha / 2` through a two-runner `AnalysisCriteria` carrier so
+  one formula stays the source of truth while the pair API remains unchanged.
+  Because live traffic is routed 40/30/30, the smallest arm share sets total
+  live volume: `total_tickets = ceil(tickets_per_arm / min(target_shares))`.
+  A frozen `ticket_budget_per_arm` cannot sit below the prospective per-arm
+  requirement.
+- **Ticket clustering:** Each independent ticket is one cluster in `score_arm()`,
+  and `icc` with `mean_cluster_size` enters the prospective design effect
+  `1 + (mean_cluster_size - 1) * icc`. Repeat attempts add attempts and cost on
+  the same ticket and never add independent tickets.
+- **Intent-to-treat (ITT) denominators and fallbacks:** Every live rate keeps
+  the assigned arm as its denominator through timeouts and fallbacks. Fallbacks
+  preserve assignment-based `first_return` and metered cost, never earn verified
+  credit for their intended model, and do not count toward an arm's intended-model
+  ticket budget (`assigned - fallbacks`).
+- **Inconclusive gates:** `decide()` evaluates each comparison with Bonferroni-adjusted
+  cluster-robust intervals at `family_alpha / 2` and marks a comparison `inconclusive`
+  (setting the report conclusion to `insufficient-evidence`) whenever any of these hold:
+  - `criteria-mismatch`: `--frozen-digest` does not match the cohort's criteria digest.
+  - `criteria-after-collection`: `frozen_at` is at or after the earliest live timestamp.
+  - `under-budget`: either arm has fewer assigned or non-fallback independent live
+    tickets than `tickets_per_arm`.
+  - `drifted`: any live arm exceeds `max_share_drift`.
+  - `incomplete`: either compared arm has `active` or `missing-observation` tickets
+    (or live attempts lack timestamps).
+  - `unverified`: confirmed and possible yield bounds disagree on the verdict
+    (counting pending unaudited intended-arm returns as possible wins in
+    `decide()`), returns were never independently audited/graded, or uncredited
+    fallbacks can flip the verdict (`provider-swap`).
+  - `imprecise`: the Bonferroni difference interval still straddles `±min_useful_effect`.
+- **Relabeling invariance:** Arms, transitions, limiting arms and comparisons are
+  keyed and ordered canonically by arm label, so permuting arm labels only permutes
+  the report.
+
 ## Commands
 
 ```sh
+python3 scripts/qa_three_arm_eval.py budget --synthetic --format json
+python3 scripts/qa_three_arm_eval.py budget --criteria criteria.json --format json
 python3 scripts/qa_three_arm_eval.py report --synthetic --format json
-python3 scripts/qa_three_arm_eval.py report --cohort cohort.json --format json
+python3 scripts/qa_three_arm_eval.py report --cohort cohort.json --frozen-digest <digest> --format json
 ```
 
 `--synthetic` uses `synthetic_cohort()`: 100 live tickets assigned 40/30/30
 plus one matched control per arm. It includes a fallback, a timeout, a
 retried ticket and one ticket in each fault bucket. Each live arm also has
-one audited verdict awaiting a grade.
+one audited verdict awaiting a grade, so `report --synthetic` concludes
+`insufficient-evidence`. Neither subcommand opens the live database.

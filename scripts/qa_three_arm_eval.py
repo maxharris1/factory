@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
+from statistics import NormalDist
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
@@ -13,21 +14,38 @@ if __name__ == "__main__":
 
 from lib.qa_lane_diagnosis import _percentile, parse_utc
 from lib.qa_provider_eval import (
-    AssignmentYield, ClusterInterval, _canonical_digest, _input_text, _interval, _load_json,
-    _nonempty_str, _record, render,
+    AnalysisCriteria, AssignmentYield, ClusterInterval, Effect, QA_RUNNERS, _canonical_digest,
+    _effect, _input_text, _interval, _load_json, _nonempty_str, _record, format_criteria_digest,
+    prospective_sample_budget, render,
 )
 
 ARMS = ("claude", "cursor", "gemini")
 STREAMS = ("control", "live")
+PRIMARY_OUTCOMES = ("verified_correct",)
+SECONDARY_OUTCOMES = (
+    "clean_false_findings",
+    "correctness",
+    "cost_per_correct_eligible",
+    "detection",
+    "first_return",
+    "time_to_verified_resolution",
+)
 ATTEMPT_DISPOSITIONS = (
     "returned", "cancelled", "active", "launch-failed", "setup-fault", "timeout", "missing-observation",
 )
 OUTCOMES = ("no-run", *ATTEMPT_DISPOSITIONS)
+INCOMPLETE_OUTCOMES = ("active", "missing-observation")
 
 
 def _fraction(value: object, field: str) -> float:
     if type(value) not in (int, float) or not 0 <= value <= 1:
         raise ValueError(f"{field} must be in [0, 1]")
+    return float(value) or 0.0
+
+
+def _open_fraction(value: object, field: str) -> float:
+    if type(value) not in (int, float) or not 0 < value < 1:
+        raise ValueError(f"{field} must be in (0, 1)")
     return float(value)
 
 
@@ -37,15 +55,48 @@ def _arm(value: object, field: str) -> str:
     return value
 
 
+def _budget_carrier(
+    frozen_at: str, family_alpha: float, comparisons: int, power: float,
+    min_useful_effect: float, baseline_correct_rate: float, icc: float, mean_cluster_size: float,
+) -> AnalysisCriteria:
+    return AnalysisCriteria(
+        frozen_at=frozen_at,
+        baseline=QA_RUNNERS[0],
+        exploration=QA_RUNNERS[1],
+        min_reliability=baseline_correct_rate,
+        min_accuracy=baseline_correct_rate,
+        noninferiority_margin=min_useful_effect,
+        min_useful_effect=min_useful_effect,
+        alpha=family_alpha / comparisons,
+        power=power,
+        icc=icc,
+        mean_cluster_size=mean_cluster_size,
+        baseline_reliability=baseline_correct_rate,
+        baseline_accuracy=baseline_correct_rate,
+    )
+
+
 @dataclass(frozen=True)
 class TrialCriteria:
     frozen_at: str
     target_shares: dict[str, float]
     max_share_drift: float
+    control: str = "claude"
+    treatments: tuple[str, ...] = ("cursor", "gemini")
+    family_alpha: float = 0.05
+    power: float = 0.8
+    min_useful_effect: float = 0.1
+    baseline_correct_rate: float = 0.8
+    icc: float = 0.0
+    mean_cluster_size: float = 1.0
+    primary_outcome: str = "verified_correct"
+    secondary_outcomes: tuple[str, ...] = SECONDARY_OUTCOMES
+    ticket_budget_per_arm: int | None = None
 
     def __post_init__(self) -> None:
         frozen = parse_utc(_nonempty_str(self.frozen_at, "frozen_at"))
-        object.__setattr__(self, "frozen_at", frozen.isoformat().replace("+00:00", "Z"))
+        frozen_text = frozen.isoformat().replace("+00:00", "Z")
+        object.__setattr__(self, "frozen_at", frozen_text)
         if not isinstance(self.target_shares, dict) or set(self.target_shares) != set(ARMS):
             raise ValueError("target_shares must name every arm")
         shares = {arm: _fraction(self.target_shares[arm], f"target_shares.{arm}") for arm in ARMS}
@@ -53,6 +104,50 @@ class TrialCriteria:
             raise ValueError("target_shares must be positive and sum to one")
         object.__setattr__(self, "target_shares", shares)
         object.__setattr__(self, "max_share_drift", _fraction(self.max_share_drift, "max_share_drift"))
+
+        control = _arm(self.control, "control")
+        object.__setattr__(self, "control", control)
+        if isinstance(self.treatments, (str, bytes)) or not isinstance(self.treatments, Sequence):
+            raise ValueError("treatments must be a sequence of two distinct non-control arms")
+        treatments = tuple(sorted(_arm(arm, "treatments") for arm in self.treatments))
+        if len(treatments) != 2 or len(set(treatments)) != 2 or set(treatments) != set(ARMS) - {control}:
+            raise ValueError("treatments must name both non-control arms without duplicates")
+        object.__setattr__(self, "treatments", treatments)
+
+        family_alpha = _open_fraction(self.family_alpha, "family_alpha")
+        power = _open_fraction(self.power, "power")
+        baseline = _open_fraction(self.baseline_correct_rate, "baseline_correct_rate")
+        effect = _open_fraction(self.min_useful_effect, "min_useful_effect")
+        if effect > max(baseline, 1 - baseline):
+            raise ValueError("min_useful_effect is unreachable from baseline_correct_rate")
+        icc = _fraction(self.icc, "icc")
+        if type(self.mean_cluster_size) not in (int, float) or not 1 <= self.mean_cluster_size < math.inf:
+            raise ValueError("mean_cluster_size must be a finite number >= 1")
+        cluster_size = float(self.mean_cluster_size)
+        object.__setattr__(self, "family_alpha", family_alpha)
+        object.__setattr__(self, "power", power)
+        object.__setattr__(self, "baseline_correct_rate", baseline)
+        object.__setattr__(self, "min_useful_effect", effect)
+        object.__setattr__(self, "icc", icc)
+        object.__setattr__(self, "mean_cluster_size", cluster_size)
+
+        if self.primary_outcome not in PRIMARY_OUTCOMES:
+            raise ValueError(f"primary_outcome must be one of {', '.join(PRIMARY_OUTCOMES)}")
+        if isinstance(self.secondary_outcomes, (str, bytes)) or not isinstance(self.secondary_outcomes, Sequence):
+            raise ValueError("secondary_outcomes must be a sequence of supported outcomes")
+        secondary = tuple(sorted(dict.fromkeys(self.secondary_outcomes)))
+        if len(secondary) != len(self.secondary_outcomes) or any(o not in SECONDARY_OUTCOMES for o in secondary):
+            raise ValueError("secondary_outcomes must contain unique supported outcomes")
+        object.__setattr__(self, "secondary_outcomes", secondary)
+
+        planned = prospective_sample_budget(_budget_carrier(
+            frozen_text, family_alpha, len(treatments), power, effect, baseline, icc, cluster_size,
+        ))
+        if self.ticket_budget_per_arm is not None:
+            if type(self.ticket_budget_per_arm) is not int or self.ticket_budget_per_arm < 1:
+                raise ValueError("ticket_budget_per_arm must be a positive integer or null")
+            if self.ticket_budget_per_arm < planned.prs_per_arm:
+                raise ValueError("ticket_budget_per_arm is below the prospective sample budget")
 
 
 @dataclass(frozen=True)
@@ -168,9 +263,21 @@ def _ticket(raw: object) -> Ticket:
     )
 
 
+def criteria_from_mapping(raw: object) -> TrialCriteria:
+    return TrialCriteria(**_record(raw, TrialCriteria, optional=("ticket_budget_per_arm",)))
+
+
+def load_criteria(path: Path) -> TrialCriteria:
+    return criteria_from_mapping(_load_json(path))
+
+
+def criteria_digest(criteria: TrialCriteria) -> str:
+    return _canonical_digest(asdict(criteria))
+
+
 def cohort_from_mapping(raw: object) -> Cohort:
     row = _record(raw, Cohort)
-    criteria = TrialCriteria(**_record(row["criteria"], TrialCriteria))
+    criteria = criteria_from_mapping(row["criteria"])
     if not isinstance(row["tickets"], list):
         raise ValueError("tickets must be a list")
     tickets = tuple(_ticket(ticket) for ticket in row["tickets"])
@@ -186,8 +293,19 @@ def load_cohort(path: Path) -> Cohort:
 def synthetic_cohort() -> dict:
     criteria = {
         "frozen_at": "2026-12-01T00:00:00Z",
+        "control": "claude",
+        "treatments": ["cursor", "gemini"],
         "target_shares": {"cursor": 0.4, "claude": 0.3, "gemini": 0.3},
         "max_share_drift": 0.05,
+        "family_alpha": 0.05,
+        "power": 0.8,
+        "min_useful_effect": 0.1,
+        "baseline_correct_rate": 0.8,
+        "icc": 0.0,
+        "mean_cluster_size": 1.0,
+        "primary_outcome": "verified_correct",
+        "secondary_outcomes": list(SECONDARY_OUTCOMES),
+        "ticket_budget_per_arm": 356,
     }
     prices = {"cursor": 0.5, "claude": 0.8, "gemini": 0.3}
     special = {
@@ -308,16 +426,18 @@ def score_arm(tickets: Sequence[Ticket]) -> ArmScore:
         first = ticket.first_return
         returns.append((cluster, first is not None))
         result = first.result if first else None
-        grade = ticket.independent_grade if result else None
+        served_intended = first is not None and first.served == ticket.assigned
+        raw_grade = ticket.independent_grade if result else None
         valid = False
         if first:
-            audited = grade.evidence_ok if grade else first.evidence_ok is True
+            audited = raw_grade.evidence_ok if raw_grade else first.evidence_ok is True
             valid = result is not None and audited and first.evidence_ok is not False
             evidence.append((cluster, valid))
         if result:
             passes.append((cluster, result == "PASS"))
+        grade = raw_grade if served_intended else None
         consistent = ticket.defect_present is None or ticket.defect_present == (result == "FAIL")
-        supported = valid and consistent
+        supported = served_intended and valid and consistent
         verified = supported and grade is not None and grade.correct
         if grade:
             judgments.append((cluster, verified))
@@ -388,34 +508,323 @@ def _reconcile_stream(tickets: list[Ticket], target_shares: dict[str, float] | N
     return StreamReconciliation(len(tickets), served[None], arms, transitions)
 
 
+@dataclass(frozen=True)
+class TrialBudget:
+    criteria_digest: str
+    alpha_per_comparison: float
+    design_effect: float
+    assignments_per_arm: int
+    planned_tickets_per_arm: int
+    tickets_per_arm: int
+    limiting_arm_share: float
+    limiting_arms: tuple[str, ...]
+    total_tickets: int
+
+
+@dataclass(frozen=True)
+class ComparisonResult:
+    treatment: str
+    control: str
+    outcome: str
+    alpha: float
+    verdict: str
+    favors: str | None
+    reasons: tuple[str, ...]
+    confirmed_effect: Effect | None
+    possible_effect: Effect | None
+
+
+@dataclass(frozen=True)
+class Conclusion:
+    status: str
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Report:
+    criteria: TrialCriteria
+    criteria_digest: str
+    budget: TrialBudget
+    live: StreamReconciliation
+    control: StreamReconciliation
+    comparisons: dict[str, ComparisonResult]
+    conclusion: Conclusion
+
+
 def reconcile(cohort: Cohort) -> Reconciliation:
     criteria = cohort.criteria
     streams = {
         stream: [ticket for ticket in cohort.tickets if ticket.stream == stream] for stream in STREAMS
     }
     return Reconciliation(
-        _canonical_digest(asdict(criteria)),
+        criteria_digest(criteria),
         live=_reconcile_stream(streams["live"], criteria.target_shares, criteria.max_share_drift),
         control=_reconcile_stream(streams["control"], None, criteria.max_share_drift),
     )
 
 
+def sample_budget(criteria: TrialCriteria) -> TrialBudget:
+    alpha = criteria.family_alpha / len(criteria.treatments)
+    carrier = _budget_carrier(
+        criteria.frozen_at, criteria.family_alpha, len(criteria.treatments), criteria.power,
+        criteria.min_useful_effect, criteria.baseline_correct_rate, criteria.icc, criteria.mean_cluster_size,
+    )
+    pair = prospective_sample_budget(carrier)
+    per_arm = max(pair.prs_per_arm, criteria.ticket_budget_per_arm or 0)
+    limiting_share = min(criteria.target_shares.values())
+    limiting_arms = tuple(arm for arm in ARMS if math.isclose(criteria.target_shares[arm], limiting_share))
+    return TrialBudget(
+        criteria_digest=criteria_digest(criteria),
+        alpha_per_comparison=alpha,
+        design_effect=pair.design_effect,
+        assignments_per_arm=pair.assignments_per_arm,
+        planned_tickets_per_arm=pair.prs_per_arm,
+        tickets_per_arm=per_arm,
+        limiting_arm_share=limiting_share,
+        limiting_arms=limiting_arms,
+        total_tickets=math.ceil(per_arm / limiting_share),
+    )
+
+
+def _adjusted_interval(ci: ClusterInterval, alpha: float) -> ClusterInterval:
+    if ci.rate is None:
+        return ci
+    z = -NormalDist().inv_cdf(alpha / 2)
+    effective, rate = ci.effective_clusters, ci.rate
+    center = (effective * rate + z**2 / 2) / (effective + z**2)
+    radius = z * math.sqrt(effective * rate * (1 - rate) + z**2 / 4) / (effective + z**2)
+    low, high = center - radius, center + radius
+    if ci.standard_error is not None:
+        low, high = min(low, rate - z * ci.standard_error), max(high, rate + z * ci.standard_error)
+    return ClusterInterval(
+        ci.successes, ci.total, rate, ci.n_clusters, effective, ci.standard_error,
+        max(0.0, low), min(1.0, high),
+    )
+
+
+def _uncredited_fallbacks(arm: str, tickets: Sequence[Ticket]) -> int:
+    return sum(
+        any(attempt.served not in (None, arm) for attempt in ticket.attempts)
+        and not (ticket.first_return is not None and ticket.first_return.served == arm)
+        for ticket in tickets
+    )
+
+
+def _upper_interval(base: ClusterInterval, extra_wins: int, alpha: float) -> ClusterInterval:
+    if not extra_wins or base.total == 0:
+        return _adjusted_interval(base, alpha)
+    wins = min(base.total, base.successes + extra_wins)
+    observations = [((0, index), index < wins) for index in range(base.total)]
+    return _adjusted_interval(_interval(observations), alpha)
+
+
+def _classify_pair(
+    treatment_ci: ClusterInterval, control_ci: ClusterInterval,
+    treatment: str, control: str, minimum: float,
+) -> tuple[str, str | None]:
+    if treatment_ci.rate is None or control_ci.rate is None:
+        return "inconclusive", None
+    eff = _effect("verified_correct", treatment, control, treatment_ci, control_ci, minimum)
+    if eff.low >= minimum:
+        return "difference", treatment
+    if eff.high <= -minimum:
+        return "difference", control
+    if -minimum < eff.low and eff.high < minimum:
+        return "no-difference", None
+    return "inconclusive", None
+
+
+def _unaudited_possible(arm: str, tickets: Sequence[Ticket]) -> int:
+    count = 0
+    for ticket in tickets:
+        first = ticket.first_return
+        if first is None or first.served != arm or first.evidence_ok is False:
+            continue
+        if first.result is None:
+            count += 1
+            continue
+        if ticket.independent_grade is not None or first.evidence_ok is True:
+            continue
+        if ticket.defect_present is None or ticket.defect_present == (first.result == "FAIL"):
+            count += 1
+    return count
+
+
+def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
+    criteria = cohort.criteria
+    digest = criteria_digest(criteria)
+    budget = sample_budget(criteria)
+    reconciled = reconcile(cohort)
+    live_tickets = [ticket for ticket in cohort.tickets if ticket.stream == "live"]
+    live_by_arm = {arm: [ticket for ticket in live_tickets if ticket.assigned == arm] for arm in ARMS}
+
+    shared_blockers: set[str] = set()
+    if frozen_digest is not None and frozen_digest not in (digest, format_criteria_digest(digest)):
+        shared_blockers.add("criteria-mismatch")
+    frozen_at = parse_utc(criteria.frozen_at)
+    live_times = [
+        ts
+        for ticket in live_tickets
+        for ts in (
+            *(attempt.created_at for attempt in ticket.attempts),
+            *(attempt.returned_at for attempt in ticket.attempts),
+            ticket.grade.resolved_at if ticket.grade else None,
+        )
+        if ts is not None
+    ]
+    if live_times and min(live_times) <= frozen_at:
+        shared_blockers.add("criteria-after-collection")
+    elif any(ticket.attempts for ticket in live_tickets) and not live_times:
+        shared_blockers.add("incomplete")
+    if any(arm.within_drift is not True for arm in reconciled.live.arms.values()):
+        shared_blockers.add("drifted")
+
+    unaudited_by_arm = {arm: _unaudited_possible(arm, live_by_arm[arm]) for arm in ARMS}
+    alpha = budget.alpha_per_comparison
+    control_arm = reconciled.live.arms[criteria.control]
+    control_confirmed = _adjusted_interval(control_arm.score.verified_yield.confirmed, alpha)
+    control_possible = _upper_interval(
+        control_arm.score.verified_yield.possible, unaudited_by_arm[criteria.control], alpha,
+    )
+    control_fb_upper = _upper_interval(
+        control_arm.score.verified_yield.possible,
+        unaudited_by_arm[criteria.control] + _uncredited_fallbacks(criteria.control, live_by_arm[criteria.control]),
+        alpha,
+    )
+
+    comparisons: dict[str, ComparisonResult] = {}
+    for treatment in criteria.treatments:
+        treatment_arm = reconciled.live.arms[treatment]
+        treatment_confirmed = _adjusted_interval(treatment_arm.score.verified_yield.confirmed, alpha)
+        treatment_possible = _upper_interval(
+            treatment_arm.score.verified_yield.possible, unaudited_by_arm[treatment], alpha,
+        )
+        treatment_fb_upper = _upper_interval(
+            treatment_arm.score.verified_yield.possible,
+            unaudited_by_arm[treatment] + _uncredited_fallbacks(treatment, live_by_arm[treatment]),
+            alpha,
+        )
+
+        confirmed_effect = (
+            _effect(criteria.primary_outcome, treatment, criteria.control,
+                    treatment_confirmed, control_confirmed, criteria.min_useful_effect)
+            if treatment_confirmed.rate is not None and control_confirmed.rate is not None else None
+        )
+        possible_effect = (
+            _effect(criteria.primary_outcome, treatment, criteria.control,
+                    treatment_possible, control_possible, criteria.min_useful_effect)
+            if treatment_possible.rate is not None and control_possible.rate is not None else None
+        )
+
+        blockers = set(shared_blockers)
+        for arm_name, arm_rec in ((treatment, treatment_arm), (criteria.control, control_arm)):
+            intended = arm_rec.assigned - arm_rec.fallbacks
+            if intended < budget.tickets_per_arm:
+                blockers.add("under-budget")
+                if arm_rec.fallbacks > 0:
+                    blockers.add("provider-swap")
+            if any(arm_rec.outcomes[bucket] > 0 for bucket in INCOMPLETE_OUTCOMES):
+                blockers.add("incomplete")
+            if (arm_rec.score.first_return.successes > 0
+                    and arm_rec.score.verified_yield.independently_graded == 0
+                    and (arm_rec.score.verified_yield.ungraded_possible > 0 or unaudited_by_arm[arm_name] > 0)):
+                blockers.add("unverified")
+
+        base_verdict = _classify_pair(
+            treatment_confirmed, control_confirmed, treatment, criteria.control, criteria.min_useful_effect,
+        )
+        grade_completions = {
+            base_verdict,
+            _classify_pair(treatment_possible, control_possible, treatment, criteria.control, criteria.min_useful_effect),
+            _classify_pair(treatment_confirmed, control_possible, treatment, criteria.control, criteria.min_useful_effect),
+            _classify_pair(treatment_possible, control_confirmed, treatment, criteria.control, criteria.min_useful_effect),
+        }
+        if len(grade_completions) > 1:
+            blockers.add("unverified")
+        if treatment_arm.fallbacks or control_arm.fallbacks:
+            fb_completions = {
+                base_verdict,
+                _classify_pair(treatment_fb_upper, control_fb_upper, treatment, criteria.control, criteria.min_useful_effect),
+                _classify_pair(treatment_confirmed, control_fb_upper, treatment, criteria.control, criteria.min_useful_effect),
+                _classify_pair(treatment_fb_upper, control_confirmed, treatment, criteria.control, criteria.min_useful_effect),
+            }
+            if len(fb_completions) > 1:
+                blockers.update(("provider-swap", "unverified"))
+
+        if blockers:
+            verdict, favors, reasons = "inconclusive", None, tuple(sorted(blockers))
+        else:
+            verdict, favors = base_verdict
+            reasons = ("imprecise",) if verdict == "inconclusive" else ()
+
+        comparisons[treatment] = ComparisonResult(
+            treatment=treatment,
+            control=criteria.control,
+            outcome=criteria.primary_outcome,
+            alpha=alpha,
+            verdict=verdict,
+            favors=favors,
+            reasons=reasons,
+            confirmed_effect=confirmed_effect,
+            possible_effect=possible_effect,
+        )
+
+    if any(comp.verdict == "inconclusive" for comp in comparisons.values()):
+        conclusion = Conclusion(
+            status="insufficient-evidence",
+            reasons=tuple(sorted({reason for comp in comparisons.values() for reason in comp.reasons})),
+        )
+    elif any(comp.verdict == "difference" for comp in comparisons.values()):
+        conclusion = Conclusion(status="difference", reasons=())
+    else:
+        conclusion = Conclusion(status="no-difference", reasons=())
+
+    return Report(
+        criteria=criteria,
+        criteria_digest=digest,
+        budget=budget,
+        live=reconciled.live,
+        control=reconciled.control,
+        comparisons=comparisons,
+        conclusion=conclusion,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Reconcile and score a frozen three-arm QA cohort offline as JSON.")
+    parser = argparse.ArgumentParser(description="Plan, reconcile and score a frozen three-arm QA cohort offline as JSON.")
     modes = parser.add_subparsers(dest="mode", required=True)
-    report = modes.add_parser("report", help="Reconcile attempts and score assigned arms")
+
+    budget_cmd = modes.add_parser("budget", help="Plan independent ticket budgets and criteria digest before collection")
+    budget_src = budget_cmd.add_mutually_exclusive_group(required=True)
+    budget_src.add_argument("--criteria", type=Path, help="Frozen trial criteria JSON")
+    budget_src.add_argument("--cohort", type=Path, help="Frozen cohort JSON with criteria and tickets")
+    budget_src.add_argument("--synthetic", action="store_true", help="Use the built-in synthetic 40/30/30 criteria")
+    budget_cmd.add_argument("--format", choices=("json",), default="json")
+
+    report = modes.add_parser("report", help="Reconcile attempts, score assigned arms and evaluate comparisons")
     source = report.add_mutually_exclusive_group(required=True)
     source.add_argument("--cohort", type=Path, help="Frozen cohort JSON with criteria and tickets")
     source.add_argument("--synthetic", action="store_true", help="Use the built-in synthetic 40/30/30 cohort")
+    report.add_argument("--frozen-digest", help="Criteria SHA-256 from the pre-collection budget")
     report.add_argument("--format", choices=("json",), default="json")
+
     args = parser.parse_args(argv)
     try:
-        cohort = cohort_from_mapping(synthetic_cohort()) if args.synthetic else load_cohort(args.cohort)
-        print(render(reconcile(cohort)))
+        if args.mode == "budget":
+            if args.synthetic:
+                criteria = criteria_from_mapping(synthetic_cohort()["criteria"])
+            elif args.criteria:
+                criteria = load_criteria(args.criteria)
+            else:
+                criteria = load_cohort(args.cohort).criteria
+            print(render(sample_budget(criteria)))
+        else:
+            cohort = cohort_from_mapping(synthetic_cohort()) if args.synthetic else load_cohort(args.cohort)
+            print(render(decide(cohort, frozen_digest=args.frozen_digest)))
     except OSError:
-        parser.error("cannot read the cohort")
-    except (ValueError, TypeError, KeyError):
-        parser.error("invalid cohort")
+        parser.error("cannot read the cohort or criteria")
+    except (ValueError, TypeError, KeyError, OverflowError):
+        parser.error("invalid cohort or criteria")
     return 0
 
 
