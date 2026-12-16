@@ -273,13 +273,54 @@ def test_reservation_is_fsynced_and_visible_to_a_fresh_ledger_before_launch(tmp_
     result = TrialLedger(tmp_path, sync=sync).launch(good_auth(), LedgerLauncher(on_launch=on_launch), provider="claude-cloud", worst_case_cost=3)
 
     assert result.allowed and result.arm_id == "arm-1" and result.reservation_id
-    assert events == ["fsync", "launch", "fsync"]
+    assert events == ["fsync", "fsync", "fsync", "launch", "fsync"]
     (before,) = seen
     assert before.reservations[result.reservation_id].status is ReservationStatus.RESERVED
     assert before.provider_reserved["claude-cloud"] == Decimal(3)
     after = TrialLedger(tmp_path).snapshot()
     assert after.reservations[result.reservation_id] == ReservationRecord(result.reservation_id, "claude-cloud", Decimal(3), ReservationStatus.STARTED, arm_id="arm-1")
     assert after.target == TrialTarget(REV, DIGEST) and not after.integrity_uncertain
+
+
+def _synced_names(tmp_path: Path, ledger_dir: Path, fail_dirs: bool = False) -> tuple[list[str], object]:
+    names = {(p.stat().st_dev, p.stat().st_ino): label for p, label in ((ledger_dir, "dir"), (tmp_path, "parent"))}
+    events: list[str] = []
+
+    def sync(fd: int) -> None:
+        st = os.fstat(fd)
+        label = names.get((st.st_dev, st.st_ino), "file")
+        if fail_dirs and label != "file":
+            raise OSError(5, "I/O error")
+        os.fsync(fd)
+        events.append(label)
+
+    return events, sync
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh-dir", "left-by-interrupted-initializer"])
+def test_ledger_and_directory_names_are_synced_before_launch(tmp_path: Path, fresh: bool) -> None:
+    ledger_dir = tmp_path / "trial"
+    if fresh:
+        TrialLedger(ledger_dir)
+    else:
+        ledger_dir.mkdir(mode=0o700)
+        (ledger_dir / LEDGER_FILE).touch(mode=0o600)
+        (ledger_dir / LOCK_FILE).touch(mode=0o600)
+    events, sync = _synced_names(tmp_path, ledger_dir)
+    launcher = LedgerLauncher(on_launch=lambda provider: events.append("launch"))
+
+    assert TrialLedger(ledger_dir, sync=sync).launch(good_auth(), launcher, provider="claude-cloud", worst_case_cost=1).allowed
+    before = events[: events.index("launch")]
+    assert {"dir", "parent", "file"} <= set(before)
+
+
+def test_failed_directory_sync_launches_nothing(tmp_path: Path) -> None:
+    ledger_dir = tmp_path / "trial"
+    TrialLedger(ledger_dir)
+    events, sync = _synced_names(tmp_path, ledger_dir, fail_dirs=True)
+    launcher = LedgerLauncher()
+    result = TrialLedger(ledger_dir, sync=sync).launch(good_auth(), launcher, provider="claude-cloud", worst_case_cost=1)
+    assert result.reasons == ("ledger-write-failed",) and launcher.calls == []
 
 
 def test_ledger_storage_is_private(tmp_path: Path) -> None:
@@ -390,7 +431,8 @@ def test_interrupted_reservation_write_launches_nothing_and_halts_the_ledger(tmp
 
 def test_failed_fsync_launches_nothing(tmp_path: Path) -> None:
     def failing_sync(fd: int) -> None:
-        raise OSError(5, "I/O error")
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "I/O error")
 
     launcher = LedgerLauncher()
     result = TrialLedger(tmp_path, sync=failing_sync).launch(good_auth(), launcher, provider="claude-cloud", worst_case_cost=1)

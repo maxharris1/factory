@@ -480,7 +480,6 @@ class TrialLedger:
             os.close(fd)
 
     def _open(self, path: Path) -> int:
-        created = not os.path.lexists(path)
         try:
             fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         except OSError as exc:
@@ -491,19 +490,23 @@ class TrialLedger:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise LedgerPathError(f"{path.name} must be a regular file")
             os.fchmod(fd, 0o600)
-            if created:
-                self._sync_dir()
         except BaseException:
             os.close(fd)
             raise
         return fd
 
-    def _sync_dir(self) -> None:
-        fd = os.open(self.dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    def _sync_names(self) -> bool:
+        """Persist the ledger's name and its directory's name; an earlier initializer may have died before doing so."""
         try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            for path in (self.dir, self.dir.parent):
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    self._sync(fd)
+                finally:
+                    os.close(fd)
+        except OSError:
+            return False
+        return True
 
     @contextmanager
     def _locked(self) -> Iterator[int]:
@@ -578,7 +581,7 @@ class TrialLedger:
                 "revision": auth.target.revision,
                 "manifest_digest": auth.target.manifest_digest,
             }
-            if not self._append(fd, entry):
+            if not (self._sync_names() and self._append(fd, entry)):
                 return LaunchBudgetDecision(False, ("ledger-write-failed",), decision.worst_case_cost)
             return LaunchBudgetDecision(True, (), decision.worst_case_cost, reservation_id=rid)
 
