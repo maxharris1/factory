@@ -1140,6 +1140,95 @@ def test_startup_interrupts_show_last_boundary(
         assert stream_records(replay_root, lab) == []
 
 
+def _end_lane(lab: Lab, row: LaneRow, runner: str, end: str) -> None:
+    if end == "timeout":
+        _poll_at(lab, row.started_at + 300)
+    else:
+        lab.fakes[runner].end(lab.agent_id(1))
+        lab.tick()
+
+
+_CLOSES = {"timeout": ("timed-out", "no-result-in-time"), "ended": ("gap", "ended-without-result")}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("end", ["timeout", "ended"])
+@pytest.mark.parametrize("stop,stage", [
+    (None, "accepted-without-checkpoint"), ("checkout-start", "checkout-in-progress"),
+    ("checkout", "checkout-without-boot"), ("boot", "boot-without-ready"),
+    ("ready", "ready-without-doctor"), ("doctor-failed", "doctor-failed"),
+])
+def test_final_observation_reads_late_receipts(
+    tmp_path: Path, replay_root: Path, private: bool, end: str, stop: str | None, stage: str,
+) -> None:
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    lab.worker.stream_activity()
+    phases = STARTUP_PHASES[:STARTUP_PHASES.index(stop) + 1] if stop else ()
+    for phase in phases:
+        lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts[phase]
+    lab.worker._end_stream(row)
+    env = lab.worker.environ
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    _end_lane(lab, row, runner, end)
+
+    saved = _saved_startup(lab, row)
+    result = diagnose(saved)
+    if not private and runner == "cursor-cloud" and not stop:
+        stage = "accepted-without-activity"
+    assert result.stage == stage
+    assert any(f"stalled at {stage};" in line for line in lab.logs)
+    assert lab.lanes()[0][3:5] == _CLOSES[end]
+    assert lab.header()["result"] == "BLOCKED"
+    if not stop:
+        assert set(saved.observed) == {Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED}
+        assert all(result.intervals[k] == "unknown:not-reported" for k in ("checkout", "boot", "doctor"))
+    else:
+        assert saved.observed[_STARTUP_STAGES[stop]] == lab.run.now[0] - (30 if end == "ended" else 0)
+        crossed = {"checkout": "checkout", "ready": "boot", "doctor-failed": "doctor"}
+        assert all(result.intervals[crossed[p]] == "unknown:implied" for p in phases if p in crossed)
+    if private:
+        assert lab.fakes[runner].activity.calls == 0 and lane_telemetry(lab) == []
+        assert not list(replay_root.rglob(telemetry.REPLAY_LOG_NAME))
+    else:
+        assert stream_records(replay_root, lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("end", ["timeout", "ended"])
+def test_final_observation_abandons_a_hanging_listing(
+    tmp_path: Path, replay_root: Path, private: bool, end: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lib import qa_cloud
+
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    lab.storage.objects[_first_live_key(runner, "startup/checkout-start.json")] = receipts["checkout-start"]
+    lab.worker.stream_activity()
+    lab.storage.objects[_first_live_key(runner, "startup/ready.json")] = receipts["ready"]
+    release = threading.Event()
+    listing = lab.storage.list_keys
+
+    def hang(prefix: str) -> list[str]:
+        release.wait(5)
+        return listing(prefix)
+
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0.05)
+    monkeypatch.setattr(lab.storage, "list_keys", hang)
+    try:
+        began = time.monotonic()
+        _end_lane(lab, row, runner, end)
+        assert time.monotonic() - began < 1
+    finally:
+        release.set()
+    saved = _saved_startup(lab, row)
+    assert (diagnose(saved).stage, saved.observer) == ("checkout-in-progress", "unavailable")
+    assert lab.lanes()[0][3:5] == _CLOSES[end]
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 @pytest.mark.parametrize("private", [True, False])
 def test_startup_ready_at_timeout(tmp_path: Path, replay_root: Path, private: bool) -> None:

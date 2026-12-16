@@ -1539,6 +1539,7 @@ def qa_replay_target(
 
 
 _LiveResult = tuple[list[Milestone], bool]
+_Close = tuple[str, str]
 
 
 @dataclass
@@ -1698,7 +1699,7 @@ class QaWorker:
             waiting = self._claim()
         except Exception as exc:
             self.log(f"qa claim: {type(exc).__name__}: {exc}")
-        pending: list[tuple[Job, RunPlan, list[tuple[LaneRow, bool]]]] = []
+        pending: list[tuple[Job, RunPlan, list[tuple[LaneRow, _Close | None]]]] = []
         for job in self._active_jobs():
             try:
                 final = self._advance(job, waiting)
@@ -1716,7 +1717,7 @@ class QaWorker:
             try:
                 for row, close in rows:
                     if close:
-                        self._close(row, "timed-out", "no-result-in-time")
+                        self._close(row, *close)
                 self._settle_lanes(job, plan)
                 if self._job_state(job.id) == "running":
                     self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
@@ -2030,7 +2031,7 @@ class QaWorker:
             if room <= 0:
                 break
 
-    def _advance(self, job: Job, waiting: Counter[str]) -> tuple[RunPlan, list[tuple[LaneRow, bool]]] | None:
+    def _advance(self, job: Job, waiting: Counter[str]) -> tuple[RunPlan, list[tuple[LaneRow, _Close | None]]] | None:
         detail = Detail.of(json.loads(job.request.detail or "{}"))
         if job.state != "running" or self._run_cancelled(detail.run_id):
             self._cancel(job, detail)
@@ -2040,7 +2041,7 @@ class QaWorker:
             if row.state == "launching" and self._launch(job, plan, row) == "requeued":
                 return
         self._grant(job, plan, waiting)
-        pending: list[tuple[LaneRow, bool]] = []
+        pending: list[tuple[LaneRow, _Close | None]] = []
         for row in self._lanes(detail.run_id):
             if row.state == "running":
                 if _unconfirmed_timeout_stop(row.reason) is None and row.reason != "timeout-no-result-intake":
@@ -2344,7 +2345,7 @@ class QaWorker:
             commits=tuple(dict.fromkeys(sha for sha in (facts.commit, facts.base_commit) if sha)),
         ), links
 
-    def _watch(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, bool]]) -> None:
+    def _watch(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, _Close | None]]) -> None:
         runner = self.runners[row.runner]
         trigger = row.reason
         if trigger != "ended-final-intake":
@@ -2381,6 +2382,9 @@ class QaWorker:
             )
             if observed and result is None:
                 self._progress(row, Milestone.CHECKPOINT)
+            if not observed and self._observes_final_checkpoint(row.runner) and self._streams_activity(row.runner):
+                pending.append((row, ("gap", "ended-without-result")))
+                return
             self._close(row, "gap", "handover-ended" if observed else "ended-without-result", result=result)
         except StorageError as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
@@ -2433,7 +2437,7 @@ class QaWorker:
         return True
 
     def _watch_timeout(
-        self, plan: RunPlan, row: LaneRow, previous: str | None, pending: list[tuple[LaneRow, bool]]
+        self, plan: RunPlan, row: LaneRow, previous: str | None, pending: list[tuple[LaneRow, _Close | None]]
     ) -> None:
         stopped = row.reason in FINAL_INTAKE or self._stop_at_timeout(row, previous)
         if previous is not None and previous not in ("unread", "no-result"):
@@ -2453,7 +2457,7 @@ class QaWorker:
             return
         if observed == "empty" and self._observes_final_checkpoint(row.runner):
             if self._streams_activity(row.runner):
-                pending.append((row, stopped))
+                pending.append((row, ("timed-out", "no-result-in-time") if stopped else None))
                 return
             self._progress(row, unavailable=True)
         if stopped:
@@ -2560,9 +2564,7 @@ class QaWorker:
         return runner != LOCAL_DOCKER_RUNNER and self.storage is not None
 
     def _observes_final_checkpoint(self, runner: str) -> bool:
-        return self.progress is not None and self._gets_checkpoints(runner) and (
-            self._progress_only() or runner == "claude-cloud"
-        )
+        return self.progress is not None and self._gets_checkpoints(runner)
 
     def _observe_final(self, pending: list[tuple[LaneRow, str]]) -> None:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
@@ -2575,7 +2577,8 @@ class QaWorker:
                 target = qa_replay_target(row.lane_id, self.queue.path.parent, self.environ, progress_only=private)
                 if target.refused is not None or not target.shared_root:
                     return
-                if not private:
+                receipts_only = not private and hasattr(self.runners.get(row.runner), "activity")
+                if not private and not receipts_only:
                     with self._stream_lock:
                         current = self._streams.get(row.lane_id)
                         if current is None or current.replay.log.path.parent != target.directory:
@@ -2583,7 +2586,7 @@ class QaWorker:
                             if stream is None:
                                 return
                             stream.replay.log.close()
-                observation = self._live_milestones(row, repo)
+                observation = self._live_milestones(row, repo, include_checkpoints=not receipts_only)
             except Exception:
                 return
             finally:
@@ -2619,7 +2622,7 @@ class QaWorker:
         if failed:
             self._progress(row, unavailable=True)
 
-    def _live_milestones(self, row: LaneRow, repo: str) -> _LiveResult:
+    def _live_milestones(self, row: LaneRow, repo: str, *, include_checkpoints: bool = True) -> _LiveResult:
         reached = self._reached(row)
         if self._progress_only() and reached is not None and reached >= Milestone.CHECKPOINT:
             return [Milestone.CHECKPOINT], False
@@ -2629,7 +2632,7 @@ class QaWorker:
         except (StorageError, ValueError):
             return [], True
         failed = False
-        for sid, halves in pairs.items():
+        for sid, halves in pairs.items() if include_checkpoints else ():
             for kind, key in halves.items():
                 try:
                     data = _fetch(storage, key, CHECKPOINT_NOTE_CAP if kind == "json" else CHECKPOINT_IMAGE_CAP)
