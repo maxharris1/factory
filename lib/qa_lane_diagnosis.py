@@ -14,7 +14,7 @@ import sqlite3
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -1329,6 +1329,34 @@ def _slow_attempt_status(
     return ("flagged" if alert_at <= cutoff else "pending"), stage
 
 
+def _running_until_finish(
+    attempt: _ResolvedAttempt, seen: Sequence[dict], entry: _ProgressEntry | None, cutoff: float
+) -> bool:
+    if attempt.outcome != "unknown" or entry is None or len(seen) != 1:
+        return False
+    (row,) = seen
+    progress_attempt, observed = entry[0], entry[1]
+    accepted = observed.get(Milestone.RUNNER_ACCEPTED)
+    stamps = [observed[m] for m in sorted(observed)]
+    launch = row.get("launch_called_at")
+    return (
+        row.get("timing_source") == "qa_lanes"
+        and row.get("has_agent_id") is True
+        and row.get("run_id") == progress_attempt.run_id
+        and row.get("attempt") == progress_attempt.attempt
+        and stamps == sorted(stamps)
+        and (launch is None or accepted is None or launch <= accepted)
+        and (launch is None or observed.get(Milestone.LAUNCH_CALLED) in (None, launch))
+        and row["state"] not in _ACTIVE_STATES
+        and _outcome(row["state"], row["reason"]) != "unknown"
+        and row["at"] is not None
+        and row.get("finished_at") == row["at"]
+        and accepted is not None
+        and accepted == row["started_at"]
+        and accepted <= cutoff < row["at"]
+    )
+
+
 def _assess_slow_attempts(
     lane_ids: Sequence[str],
     by_lane: Mapping[str, Mapping[str, dict]],
@@ -1345,8 +1373,11 @@ def _assess_slow_attempts(
     progress_index = _agreed_progress(progress_variants, at=cutoff_epoch)
     for lane_id in lane_ids:
         seen = by_lane[lane_id]
-        attempt = _resolve_attempt(lane_id, [seen[k] for k in sorted(seen)], cutoff_epoch, inclusive=True)
+        rows = [seen[k] for k in sorted(seen)]
+        attempt = _resolve_attempt(lane_id, rows, cutoff_epoch, inclusive=True)
         key = (attempt.id, attempt.runner)
+        if _running_until_finish(attempt, rows, progress_index.get(key), cutoff_epoch):
+            attempt = replace(attempt, outcome="active")
         status, stage = _slow_attempt_status(
             attempt,
             seen.values(),
@@ -1886,6 +1917,7 @@ def _query_qa_lanes(
             f"""
             SELECT
                 l.lane_id,
+                l.run_id,
                 r.repo,
                 r.ticket_id AS pr,
                 l.kind,
@@ -1948,6 +1980,7 @@ def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> l
             at = None
         entry: dict[str, object] = {
             "lane_id": str(row["lane_id"]),
+            "run_id": str(row["run_id"]),
             "repo": str(row["repo"]),
             "pr": row["pr"],
             "kind": str(row["kind"]),
