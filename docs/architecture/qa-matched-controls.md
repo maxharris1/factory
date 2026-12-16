@@ -15,9 +15,13 @@ whatever the live traffic shares are.
 
 The frozen inputs name a `seed`, three `profiles` (a `label` plus the
 `surface` and model `family` that must serve it) and at least two `journeys`.
-Each journey has a `revision`, `scenario`, `browser` (`engine`, `width`,
-`height`), `evidence` rules, `limits`, and `healthy` and `faulty` `fixtures`
-with an `expected` answer for each.
+The three serving identities must be exactly Claude on `claude-cloud`, Cursor
+on `cursor-cloud` and Gemini on `gemini-cli`, whatever the labels say, so a
+plan that puts Gemini inside Cursor is refused when it is frozen.
+Each journey has a `revision`, `scenario`, `browser` (only `engine`, `width`,
+`height`), `evidence` rules (strings), `limits` (numbers, including a positive
+`max_attempts`), and `healthy` and `faulty` `fixtures` with an `expected`
+answer for each.
 
 `build` turns every journey into two cases, a healthy twin and a faulty twin.
 Each case is bound to its revision, scenario, fixture identity, browser
@@ -40,15 +44,19 @@ The public brief is canonical JSON with exactly `schema_version`, `revision`,
 bytes for a case. Both twins share one brief, so the brief cannot carry the
 answer or the variant. Only the fixture behind the lane differs. `build`
 refuses a brief that contains a profile label, surface or family, a variant
-name, a case id, a fixture identity, the seed or the private digest. As a
-result, a scenario that names a provider or says "healthy" or "faulty" is
-refused.
+name, a case id, a fixture identity, the seed or the private digest. It also
+refuses any expected answer as a whole word (such as `FAIL`) and any word
+starting with `expect`, `answer`, `result`, `verdict`, `peer` or `variant`,
+in every nested field. As a result, a scenario that names a provider, says
+"healthy" or "faulty", or quotes an answer or a peer result is refused.
 
 ## Audit
 
 `audit` rebuilds the manifest from the frozen inputs and refuses with exit
 code 2 when the rebuilt digest differs from `--digest` or from the
-observations' `manifest_digest`. Each observed attempt names its `case`,
+observations' `manifest_digest`. `--synthetic` alone audits clean synthetic
+observations. With `--synthetic`, `--observations` and `--digest` must be given
+together and are honored, and one without the other is refused. Each observed attempt names its `case`,
 `profile`, `attempt` number, `disposition` (`returned`, `setup-fault`,
 `timeout` or `absent`), the `fixture` and `brief_digest` the lane delivered,
 the `browser` and `limits` it applied, and the `served` surface and family.
@@ -57,6 +65,7 @@ the `browser` and `limits` it applied, and the `served` surface and family.
 | --- | --- |
 | `missing` | A planned slot has no attempt |
 | `duplicate` | The same case, profile and attempt number appear twice |
+| `over-budget` | An attempt number exceeds the journey's `max_attempts` |
 | `crossed` | The fixture or brief belongs to a different planned case |
 | `changed-fixture`, `changed-brief` | The fixture or brief matches no planned case |
 | `changed-browser`, `changed-limits` | The applied geometry or limits differ from the journey |
@@ -99,8 +108,9 @@ cohort and tampering on synthetic data.
 - The audit trusts the harness that records the delivered fixture, brief
   digest, geometry, limits and serving identity. It cannot detect a harness
   that records the planned values in place of the real ones.
-- Leak checks match private tokens as substrings. They do not catch a
-  paraphrased hint such as "the broken build".
+- Leak checks match private tokens as substrings and answer words as whole
+  words. They do not catch a paraphrased hint such as "the broken build", and
+  they refuse a scenario that uses an answer word innocently, such as "pass".
 - Dispatch order within a block is planned but not audited.
 - The tool does not grade results or choose a winner. Matched blocks are the
   input to a later comparison.

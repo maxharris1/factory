@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -13,6 +14,9 @@ VARIANTS = ("healthy", "faulty")
 DISPOSITIONS = ("returned", "setup-fault", "timeout", "absent")
 BRIEF_KEYS = ("schema_version", "revision", "scenario", "browser", "evidence", "limits")
 ORDERS = tuple(permutations(range(3)))
+SERVING_IDENTITIES = frozenset({("claude-cloud", "claude"), ("cursor-cloud", "cursor"), ("gemini-cli", "gemini")})
+BROWSER_KEYS = frozenset({"engine", "width", "height"})
+RESULT_HINT = re.compile(r"(?<![a-z0-9])(expect|answer|result|verdict|peer|variant)")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -95,21 +99,30 @@ def _profiles(raw: object) -> tuple[Profile, ...]:
         Profile(_text(p.get("label"), "label"), _text(p.get("surface"), "surface"), _text(p.get("family"), "family"))
         for p in raw
     )
-    if len({p.label for p in profiles}) != 3 or len({(p.surface, p.family) for p in profiles}) != 3:
-        raise Refused("profiles must have distinct labels and serving identities")
+    if len({p.label for p in profiles}) != 3:
+        raise Refused("profiles must have distinct labels")
+    if {(p.surface, p.family) for p in profiles} != SERVING_IDENTITIES:
+        raise Refused("profiles must be the three isolated serving identities: "
+                      + ", ".join(f"{family} on {surface}" for surface, family in sorted(SERVING_IDENTITIES)))
     return profiles
+
+
+def _positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
 
 
 def _brief(journey: Mapping) -> bytes:
     browser = journey.get("browser")
-    if not isinstance(browser, dict) or not {"engine", "width", "height"} <= browser.keys():
-        raise Refused("browser must name engine, width and height")
+    if (not isinstance(browser, dict) or browser.keys() != BROWSER_KEYS or not isinstance(browser["engine"], str)
+            or not all(_positive_int(browser[k]) for k in ("width", "height"))):
+        raise Refused("browser must name only engine, width and height")
     evidence = journey.get("evidence")
-    if not isinstance(evidence, list) or not evidence:
-        raise Refused("evidence rules are required")
+    if not isinstance(evidence, list) or not evidence or not all(isinstance(e, str) and e.strip() for e in evidence):
+        raise Refused("evidence rules must be non-empty strings")
     limits = journey.get("limits")
-    if not isinstance(limits, dict) or not limits:
-        raise Refused("limits are required")
+    if (not isinstance(limits, dict) or not _positive_int(limits.get("max_attempts"))
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in limits.values())):
+        raise Refused("limits must be numbers and include a positive max_attempts")
     return _canonical({
         "schema_version": SCHEMA_VERSION,
         "revision": _text(journey.get("revision"), "revision"),
@@ -159,6 +172,7 @@ def build(inputs: Mapping) -> Manifest:
 
 def check_public(manifest: Manifest) -> None:
     private = {manifest.seed, manifest.digest, *VARIANTS}
+    answers = {case.expected.lower() for case in manifest.cases}
     for profile in manifest.profiles:
         private |= {profile.label, profile.surface, profile.family}
     for case in manifest.cases:
@@ -170,6 +184,9 @@ def check_public(manifest: Manifest) -> None:
         for token in private:
             if token.lower() in lowered:
                 raise Refused("public brief leaks private material")
+        words = set(re.findall(r"[a-z0-9]+", lowered))
+        if RESULT_HINT.search(lowered) or answers & words:
+            raise Refused("public brief carries an answer or result")
 
 
 def _slot_issues(case: Case, attempt: Mapping, profile: Profile, fixture_owner: Mapping[str, str],
@@ -228,6 +245,8 @@ def audit(inputs: Mapping, observations: Mapping, frozen_digest: str) -> dict:
         if seen[(*key, number)] > 1:
             slot["issues"].add("duplicate")
         slot["dispositions"].append(disposition)
+        if number > journeys[case.journey]["limits"]["max_attempts"]:
+            slot["issues"].add("over-budget")
         if disposition != "absent":
             slot["issues"].update(_slot_issues(case, attempt, profile, fixture_owner, brief_owner, journeys[case.journey]))
 
@@ -361,12 +380,12 @@ def main(argv: list[str] | None = None) -> int:
                 "slots": len(manifest.deliveries()),
             }
         else:
-            if args.synthetic:
+            if args.synthetic and not args.observations and not args.digest:
                 manifest = build(inputs)
                 observations, digest = clean_observations(manifest, inputs), manifest.digest
+            elif not args.observations or not args.digest:
+                raise Refused("audit needs --observations and --digest")
             else:
-                if not args.observations or not args.digest:
-                    raise Refused("audit needs --observations and --digest")
                 observations, digest = _load(args.observations), args.digest
             result = audit(inputs, observations, digest)
     except Refused as exc:

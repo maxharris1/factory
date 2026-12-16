@@ -296,3 +296,75 @@ def test_build_and_audit_make_no_hosted_calls_production_reads_tracker_writes_or
     assert mc.main(["build", "--synthetic"]) == 0
     assert mc.main(["audit", "--synthetic"]) == 0
     assert '"matched": 12' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", [
+    lambda j: j["browser"].update(expected="FAIL", peer_result="PASS"),
+    lambda j: j["limits"].update(peer_result=1),
+    lambda j: j["evidence"].append({"expected": "FAIL"}),
+    lambda j: j.update(scenario=j["scenario"] + " Expected answer: FAIL. Peer result: PASS."),
+    lambda j: j.update(scenario=j["scenario"] + " The right call here is FAIL."),
+    lambda j: j.update(scenario=j["scenario"] + " Another lane already reported its results."),
+])
+def test_build_refuses_answers_and_peer_results_in_nested_public_fields(change):
+    inputs = mc.synthetic_inputs()
+    change(inputs["journeys"][0])
+
+    with pytest.raises(mc.Refused):
+        mc.build(inputs)
+
+
+def test_answer_words_inside_ordinary_words_are_not_refused():
+    inputs = mc.synthetic_inputs()
+    inputs["journeys"][0]["scenario"] = "Open the password form and confirm the failover banner renders."
+
+    assert mc.build(inputs).cases
+
+
+def test_attempts_past_the_frozen_budget_make_the_block_noncomparable():
+    inputs, manifest, observations = _frozen()
+    first = observations["attempts"][0]
+    first["disposition"] = "timeout"
+    observations["attempts"].append(dict(first, attempt=2))
+
+    within = mc.audit(inputs, observations, manifest.digest)
+    assert within["blocks"] == {"planned": 12, "matched": 11, "incomplete": 1, "noncomparable": 0}
+
+    observations["attempts"].append(dict(first, attempt=3, disposition="returned"))
+    over = mc.audit(inputs, observations, manifest.digest)
+
+    assert over["blocks"] == {"planned": 12, "matched": 11, "incomplete": 0, "noncomparable": 1}
+    assert over["problems"] == [
+        {"case": first["case"], "profile": first["profile"], "status": "noncomparable", "issues": ["over-budget"]},
+    ]
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p[2].update(surface="cursor-cloud"),
+    lambda p: p[1].update(family="gemini"),
+    lambda p: p[0].update(surface="gemini-cli", family="gemini"),
+])
+def test_build_refuses_profiles_that_are_not_the_three_isolated_serving_identities(change):
+    inputs = mc.synthetic_inputs()
+    change(inputs["profiles"])
+
+    with pytest.raises(mc.Refused, match="serving identities"):
+        mc.build(inputs)
+
+
+def test_synthetic_audit_honors_a_supplied_digest_and_observations(tmp_path):
+    lone = _cli("audit", "--synthetic", "--digest", "sha256:bad")
+    assert (lone.returncode, lone.stdout, lone.stderr) == (2, "", "refused: audit needs --observations and --digest\n")
+
+    manifest = mc.build(mc.synthetic_inputs())
+    (tmp_path / "observations.json").write_text(json.dumps({"manifest_digest": manifest.digest, "attempts": []}))
+    empty = _cli("audit", "--synthetic", "--observations", str(tmp_path / "observations.json"), "--digest", manifest.digest)
+    assert empty.returncode == 0
+    assert json.loads(empty.stdout)["blocks"] == {"planned": 12, "matched": 0, "incomplete": 12, "noncomparable": 0}
+
+    (tmp_path / "clean.json").write_text(json.dumps(mc.clean_observations(manifest, mc.synthetic_inputs())))
+    bad = _cli("audit", "--synthetic", "--observations", str(tmp_path / "clean.json"), "--digest", "sha256:bad")
+    assert (bad.returncode, bad.stderr) == (2, "refused: frozen inputs do not reproduce the frozen manifest digest\n")
+
+    clean = _cli("audit", "--synthetic")
+    assert json.loads(clean.stdout)["blocks"]["matched"] == 12
