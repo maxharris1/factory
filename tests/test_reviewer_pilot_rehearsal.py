@@ -142,7 +142,9 @@ def test_a_double_refuses_argv_that_breaks_the_review_contract(monkeypatch):
 def test_a_missing_adapter_path_fails_the_rehearsal(tmp_path):
     report = rehearsal.rehearse(tmp_path, adapter_factory=lambda f: (rehearsal.local_double("claude"),))
     assert report["status"] == "failed"
-    assert report["failure_reasons"] == ["both_adapter_paths", "pre_fix_patch"]
+    assert report["failure_reasons"] == [
+        "adjudication_replay", "blinded_adjudication", "both_adapter_paths", "pre_fix_patch",
+    ]
     assert report["counts"]["adapter_calls"] == {"claude": 1}
     assert report["simulated"] is True and report["live_readiness"] is False
 
@@ -158,6 +160,13 @@ def test_cli_prints_a_simulated_json_report():
     assert set(negative) == {"unavailable_adapter", "changed_inputs", "missing_judgment", "nonreturn", "repeat_run"}
     assert all(not entry["synthesized_judgment"] and not entry["synthesized_approval"] for entry in negative.values())
     assert negative["repeat_run"]["ledger_unchanged"] is True and negative["repeat_run"]["new_reservations"] == 0
+    adjudication = report["adjudication"]
+    assert (adjudication["simulated"], adjudication["live_readiness"], adjudication["applied"]) == (True, False, False)
+    assert adjudication["export"]["coverage"] == {
+        "agreements": {"required": 1, "judged": 1},
+        "disagreements": {"required": 1, "judged": 1},
+    }
+    assert adjudication["replay_matches"] is True and adjudication["aggregates_match"] is True
 
 
 def test_negative_outcomes_report_separate_refused_and_incomplete_categories(tmp_path, offline):
@@ -224,7 +233,7 @@ def test_nonreturn_modes_never_synthesize_verdict_or_approval(tmp_path, harness,
     inputs = fixture.inputs()
     plan = reviewer_pilot.preview(**inputs)
     plan.pin(fixture.private)
-    adapter = rehearsal.local_double(harness, mode=mode, timeout=0.25)
+    adapter = rehearsal.local_double(harness, mode=mode, timeout=0.25 if mode == "timeout" else 30.0)
     result = reviewer_pilot.run(**inputs, directory=fixture.private, adapters=(adapter,), launch=True,
                                 capacity=lambda: True)
     assert result["completed"] == 0 and result[bucket] == 1
@@ -334,3 +343,256 @@ def test_review_worker_adapters_accept_the_local_doubles(tmp_path, offline):
     assert all(not result.refused for result in built.values()), {h: r.refused for h, r in built.items()}
     assert report["status"] == "passed", report["failure_reasons"]
     assert {h: len(r.observations()) for h, r in built.items()} == {"claude": 1, "codex": 1}
+
+
+def test_adjudication_replays_blinded_xai_aggregates_and_reversed_inputs(tmp_path, offline):
+    report = rehearsal.rehearse(tmp_path / "fixture")
+    assert report["status"] == "passed", report["failure_reasons"]
+    assert report["controls"]["blinded_adjudication"] is True
+    assert report["controls"]["adjudication_replay"] is True
+
+    adj = report["adjudication"]
+    for block in (report, adj, adj["export"], adj["route_trial"], adj["preflight"]):
+        assert block["simulated"] is True
+        assert block["source"] == "offline-synthetic-rehearsal"
+        assert block["live_readiness"] is False
+        assert block["applied"] is False
+        assert block["gate_effect"] == "none"
+
+    assert (adj["adjudicator_family"], adj["blinded"], adj["judged_pairs"]) == ("xai", True, 2)
+    assert adj["replay_matches"] is True
+    assert adj["aggregates_match"] is True
+    assert adj["export"]["coverage"] == {
+        "agreements": {"required": 1, "judged": 1},
+        "disagreements": {"required": 1, "judged": 1},
+    }
+    assert (adj["export"]["intake"], adj["export"]["shadow_pairs"], adj["export"]["excluded"]) == (2, 2, 2)
+    assert adj["route_trial"]["recommendation"] == "withhold"
+    assert adj["route_trial"]["rehearsal"]["complete"] == 2
+    assert adj["route_trial"]["identical_case"]["pairs"] == 2
+    assert adj["preflight"]["contract_readiness"] == "ready"
+    assert adj["preflight"]["reasons"] == []
+    assert (adj["preflight"]["required"], adj["preflight"]["complete"],
+            adj["preflight"]["production_comparisons"]) == (2, 2, 2)
+    assert all(count == 0 for count in adj["preflight"]["shortfalls"].values())
+    assert adj["preflight"]["reconciliation"]["funnel"]["independent_judgment"] == 2
+    assert adj["preflight"]["reconciliation"]["exclusions"]["calibration"] == 1
+    assert adj["preflight"]["reconciliation"]["exclusions"]["sibling"] == 1
+    assert adj["preflight"]["decision_recommendation"] == "withhold"
+
+    fixture = rehearsal.build_fixture(tmp_path / "independent")
+    inputs = fixture.inputs()
+    plan = reviewer_pilot.preview(**inputs)
+    plan.pin(fixture.private)
+    assert reviewer_pilot.run(**inputs, directory=fixture.private, adapters=rehearsal.local_doubles(fixture),
+                              launch=True, capacity=lambda: True)["completed"] == 2
+    events = [json.loads(line) for line in (fixture.private / "ledger.jsonl").read_bytes().splitlines()]
+    outcomes, judgments = rehearsal._synthetic_outcomes(fixture, plan, events)
+    rev_outcomes = {"rows": list(reversed(outcomes["rows"])), "post_ship": list(reversed(outcomes["post_ship"]))}
+    rev_export_j = list(reversed([row for row, _ in judgments.values()]))
+    rev_preflight_j = list(reversed([row for _, row in judgments.values()]))
+
+    exported = reviewer_pilot.export(
+        inputs["spec"], plan=plan, directory=fixture.private, outcomes=rev_outcomes, judgments=rev_export_j,
+        output=tmp_path / "independent-export",
+    )
+    spec_doc = json.loads((tmp_path / "independent-export" / "spec.json").read_bytes())
+    evidence_doc = json.loads((tmp_path / "independent-export" / "evidence.json").read_bytes())
+    trial_doc = route_trial_report.build(spec_doc, evidence_doc)
+    pf_doc = reviewer_pilot_preflight.preflight(**inputs, outcomes=rev_outcomes, judgments=rev_preflight_j,
+                                                private=fixture.private)
+
+    assert exported["coverage"] == adj["export"]["coverage"]
+    assert exported["plan_sha256"] == adj["export"]["plan_sha256"] == report["plan_sha256"]
+    assert trial_doc["rehearsal"] == adj["route_trial"]["rehearsal"]
+    assert trial_doc["identical_case"] == adj["route_trial"]["identical_case"]
+    assert trial_doc["recommendation"] == adj["route_trial"]["recommendation"]
+    assert pf_doc["reconciliation"] == adj["preflight"]["reconciliation"]
+    assert pf_doc["coverage"]["shortfalls"] == adj["preflight"]["shortfalls"]
+    assert pf_doc["decision"]["recommendation"] == adj["preflight"]["decision_recommendation"]
+
+
+@pytest.mark.parametrize("target", ["outcomes", "judgments"])
+def test_preflight_still_rejects_synthetic_tagged_inputs_as_non_live(tmp_path, target):
+    fixture = rehearsal.build_fixture(tmp_path / "fixture")
+    inputs = fixture.inputs()
+    plan = reviewer_pilot.preview(**inputs)
+    plan.pin(fixture.private)
+    assert reviewer_pilot.run(**inputs, directory=fixture.private, adapters=rehearsal.local_doubles(fixture),
+                              launch=True, capacity=lambda: True)["completed"] == 2
+    events = [json.loads(line) for line in (fixture.private / "ledger.jsonl").read_bytes().splitlines()]
+    outcomes, judgments = rehearsal._synthetic_outcomes(fixture, plan, events)
+    pf_judgments = [row for _, row in judgments.values()]
+    if target == "outcomes":
+        outcomes = {
+            "rows": [{**row, "synthetic": True} for row in outcomes["rows"]],
+            "post_ship": outcomes["post_ship"],
+        }
+    else:
+        pf_judgments = [{**row, "synthetic": True} for row in pf_judgments]
+
+    pf = reviewer_pilot_preflight.preflight(**inputs, outcomes=outcomes, judgments=pf_judgments,
+                                            private=fixture.private)
+    assert pf["readiness"] == "withhold"
+    assert "synthetic" in pf["reasons"]
+    assert pf["coverage"]["shortfalls"]["synthetic"] == 2
+    assert pf["decision"]["recommendation"] == "withhold"
+
+
+@pytest.fixture(scope="module")
+def sample_report(tmp_path_factory):
+    return rehearsal.rehearse(tmp_path_factory.mktemp("sample-report"))
+
+
+@pytest.mark.parametrize("tamper", [
+    lambda r: r.__setitem__("simulated", False),
+    lambda r: r.__setitem__("live_readiness", True),
+    lambda r: r.__setitem__("applied", True),
+    lambda r: r.__setitem__("gate_effect", "merge"),
+    lambda r: r["adjudication"]["preflight"].__setitem__("simulated", False),
+    lambda r: r["adjudication"]["export"].__setitem__("live_readiness", True),
+    lambda r: r.__setitem__("plan_sha256", "ghp_" + "a" * 36),
+    lambda r: r.__setitem__("leaked_secret", "ghp_" + "a" * 36),
+    lambda r: r.__setitem__("leaked_url", "https://example.invalid/token"),
+    lambda r: r.__setitem__("leaked_path", "/tmp/reviewer-pilot-rehearsal-123/checkout"),
+    lambda r: r.__setitem__("checkout", "/workspace/checkout"),
+    lambda r: r.__setitem__("checkout", "/srv/example/checkout"),
+    lambda r: r.__setitem__("checkout", "/équipe/checkout"),
+    lambda r: r.__setitem__("checkout", "/@workspace/checkout"),
+    lambda r: r.__setitem__("checkout", "/ space/checkout"),
+    lambda r: r.__setitem__("checkout", "/"),
+    lambda r: r.__setitem__("checkout", r"C:\workspace\checkout"),
+    lambda r: r.__setitem__("checkout", "C:/workspace/checkout"),
+    lambda r: r.__setitem__("checkout", r"\équipe\checkout"),
+    lambda r: r.__setitem__("checkout", r"\@workspace"),
+    lambda r: r.__setitem__("checkout", r"\\fileserver\share\checkout"),
+    lambda r: r.__setitem__("checkout", r"\\équipe\share"),
+    lambda r: r.__setitem__("checkout", r"\\?\C:\checkout"),
+    lambda r: r.__setitem__("note", "fixture at /workspace/checkout"),
+    lambda r: r.__setitem__("note", "fixture at /équipe/checkout"),
+    lambda r: r.__setitem__("note", "fixture at /@workspace/checkout"),
+    lambda r: r.__setitem__("note", r"fixture at \\?\C:\checkout"),
+    lambda r: r.__setitem__("/workspace/checkout", "ok"),
+    lambda r: r.__setitem__("/équipe/checkout", "ok"),
+    lambda r: r.__setitem__("leaked_diff", "diff --git a/price b/price"),
+])
+def test_report_validation_enforces_simulated_markers_redaction_and_no_leaks(sample_report, tamper):
+    assert json.loads(rehearsal.validate_report(sample_report)) == sample_report
+    bad = json.loads(json.dumps(sample_report))
+    tamper(bad)
+    with pytest.raises(ValueError, match="unsafe rehearsal output"):
+        rehearsal.validate_report(bad)
+
+
+def test_report_validation_allows_relative_paths_and_route_names(sample_report):
+    allowed = json.loads(json.dumps(sample_report))
+    allowed["route_label"] = "codex/gpt-5"
+    allowed["relative_doc"] = "docs/architecture/reviewer-pilot-rehearsal.md"
+    allowed["reason_sample"] = "insufficient-independent-units:claude/claude-opus-4-6"
+    allowed["unicode_label"] = "équipe"
+    allowed["unicode_relative"] = "équipe/checkout"
+    allowed["scoped_relative"] = "@workspace/checkout"
+    assert json.loads(rehearsal.validate_report(allowed)) == allowed
+
+
+def test_blinded_adjudication_ruling_stays_fixed_when_reviewer_arm_changes(tmp_path):
+    observed = {}
+    for verdict in ("block", "approve"):
+        root = tmp_path / verdict
+        report = rehearsal.rehearse(
+            root,
+            adapter_factory=lambda f, _v=verdict: (
+                rehearsal.local_double("claude", _v),
+                rehearsal.local_double("codex", "approve"),
+            ),
+        )
+        assert report["status"] == "passed", report["failure_reasons"]
+        assert report["controls"]["blinded_adjudication"] is True
+        evidence = json.loads((root / "adjudication-export" / "evidence.json").read_bytes())
+        by_ticket = {row["work_key"]: row for row in evidence["judgments"]}
+        pairs = {row["id"]: row for row in evidence["shadow_pairs"]}
+        observed[verdict] = (report["plan_sha256"], by_ticket, pairs)
+
+    plan_block, judgments_block, pairs_block = observed["block"]
+    plan_approve, judgments_approve, pairs_approve = observed["approve"]
+    assert plan_block == plan_approve
+
+    j8_block, j8_approve = judgments_block["8"], judgments_approve["8"]
+    assert j8_block["case_id"] == j8_approve["case_id"]
+    case8 = j8_block["case_id"]
+    assert pairs_block[case8]["baseline"]["outcomes"]["first_review_approval_rate"] == 1
+    assert pairs_approve[case8]["baseline"]["outcomes"]["first_review_approval_rate"] == 0
+    assert j8_block["verdict"] == j8_approve["verdict"] == "approve"
+    assert (j8_block["disposition"], j8_block["material_miss"]) == ("correct", False)
+    assert (j8_approve["disposition"], j8_approve["material_miss"]) == ("false-block", False)
+
+    j9_block, j9_approve = judgments_block["9"], judgments_approve["9"]
+    assert j9_block["verdict"] == j9_approve["verdict"] == "approve"
+    assert (j9_block["disposition"], j9_approve["disposition"]) == ("correct", "correct")
+
+
+def test_adjudication_control_rejects_verdict_copied_from_primary(tmp_path):
+    fixture = rehearsal.build_fixture(tmp_path / "fixture")
+    inputs = fixture.inputs()
+    plan = reviewer_pilot.preview(**inputs)
+    plan.pin(fixture.private)
+    adapters = (rehearsal.local_double("claude", "approve"), rehearsal.local_double("codex", "approve"))
+    assert reviewer_pilot.run(**inputs, directory=fixture.private, adapters=adapters, launch=True,
+                              capacity=lambda: True)["completed"] == 2
+    events = [json.loads(line) for line in (fixture.private / "ledger.jsonl").read_bytes().splitlines()]
+    outcomes, judgments = rehearsal._synthetic_outcomes(fixture, plan, events)
+    export8, pf8 = judgments["8"]
+    copied = {
+        **judgments,
+        "8": (
+            {**export8, "verdict": "block", "disposition": "correct", "material_miss": False},
+            {**pf8, "verdict": "block", "disposition": "correct", "material_miss": False},
+        ),
+    }
+    check_dir = tmp_path / "check"
+    check_dir.mkdir()
+    blinded_ok, _, _ = rehearsal._check_adjudication(check_dir, fixture, inputs, plan, outcomes, copied)
+    assert blinded_ok is False
+    assert rehearsal._derive_disposition("approve", "approve") == ("correct", False)
+    assert rehearsal._derive_disposition("block", "approve") == ("false-block", False)
+    assert rehearsal._derive_disposition("approve", "block") == ("false-approval", True)
+    assert rehearsal._derive_disposition("block", "block") == ("correct", False)
+
+
+def test_cli_exits_2_on_unsafe_output_or_live_flag(sample_report, monkeypatch, capsys):
+    bad = json.loads(json.dumps(sample_report))
+    bad["leaked_secret"] = "ghp_" + "b" * 36
+    monkeypatch.setattr(rehearsal, "rehearse", lambda root: bad)
+    rc = rehearsal.main(["run", "--format", "json"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "unsafe rehearsal output" in captured.err
+    assert "ghp_" not in captured.err
+
+    completed = subprocess.run([sys.executable, SCRIPT, "run", "--live"], capture_output=True, text=True)
+    assert completed.returncode == 2
+    assert completed.stdout == ""
+
+
+def test_rehearsal_runbook_distinguishes_offline_pass_from_live_readiness():
+    root = Path(__file__).resolve().parents[1]
+    runbook = root / "docs" / "architecture" / "reviewer-pilot-rehearsal.md"
+    assert runbook.is_file(), "missing rehearsal runbook"
+    text = runbook.read_text(encoding="utf-8")
+    assert "scripts/reviewer_pilot_rehearsal.py run --format json" in text
+    assert "review-worker.md" in text
+    assert "scripts/reviewer_pilot_preflight.py" in text
+    assert (root / "docs" / "architecture" / "review-worker.md").is_file()
+    assert (root / "scripts" / "reviewer_pilot_preflight.py").is_file()
+    for required in (
+        "Offline pass vs. live readiness",
+        "simulated",
+        "live_readiness",
+        "applied",
+        "gate_effect",
+        "exit 0",
+        "exit 1",
+        "exit 2",
+    ):
+        assert required.lower() in text.lower(), f"runbook missing {required!r}"

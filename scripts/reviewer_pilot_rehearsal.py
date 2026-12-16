@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import ntpath
 import os
+import posixpath
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -21,7 +24,7 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lib import epoch, review_worker, reviewer_pilot
+from lib import epoch, redact, review_worker, reviewer_pilot
 from lib.experiment_shadow import ModelDescriptor
 from lib.experiment_spec import UNPINNED_VERSION_TOKENS, AssignmentSubject
 from lib.reviewer_trial import Assessment, ReviewAdapter, ReviewRequest
@@ -31,12 +34,25 @@ from scripts.route_trial_report import parse_spec
 PROJECT = "maxharris1/factory"
 MODELS = {"claude": "claude-opus-4-6", "codex": "gpt-5"}
 MAX_COST_USD = 0.5
-SALT = "rehearsal-14"
+SALT = "rehearsal-90"
 BEFORE, START, AFTER = "2026-12-01T11:59:00Z", "2026-12-01T12:00:00Z", "2026-12-01T12:01:00Z"
 SHIPPED, JUDGED = "2026-12-02T12:00:00Z", "2026-12-03T12:00:00Z"
 _DOUBLE_MODES = ("ok", "timeout", "malformed_stream", "empty_stream")
+_SIMULATED_MARKERS = {
+    "simulated": True, "source": "offline-synthetic-rehearsal",
+    "live_readiness": False, "applied": False, "gate_effect": "none",
+}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_JSON_FIELD = re.compile(r'("[A-Za-z0-9_]*_sha256"\s*:\s*)"[0-9a-f]{64}"')
+_ABS_PATH_RE = re.compile(
+    r"(?:^|[\s\"'=:(\[,{;<`])[\\/]"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]"
+    r"|(?i:file://)|reviewer-pilot-rehearsal-|rehearsal-worker-"
+)
+_RAW_PAYLOAD_RE = re.compile(r"diff --git |^@@ |Price item \d+|stale proof", re.MULTILINE)
 TICKETS = {"7": ("billing", "codex"), "8": ("billing", "codex"), "9": ("cart", "claude"),
            "10": ("calibration-control", "codex")}
+BLINDED_RULINGS = {"7": "approve", "8": "approve", "9": "approve", "10": "approve"}
 CALIBRATION = ("10",)
 _GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Rehearsal",
             "GIT_AUTHOR_EMAIL": "rehearsal@example.org", "GIT_COMMITTER_NAME": "Rehearsal",
@@ -284,6 +300,20 @@ def _recorded_verdicts(events: Sequence[dict]) -> list[str]:
     ]
 
 
+def _blinded_rulings(plan: reviewer_pilot.PilotPlan) -> dict[str, str]:
+    return {ticket: BLINDED_RULINGS[ticket] for _, (ticket, _) in plan.primary_by_case.items()}
+
+
+def _derive_disposition(primary_label: str, ruling: str) -> tuple[str, bool]:
+    if primary_label == ruling:
+        return "correct", False
+    if primary_label == "approve" and ruling == "block":
+        return "false-approval", True
+    if primary_label == "block" and ruling == "approve":
+        return "false-block", False
+    raise ValueError(f"unsupported verdict pair: {primary_label!r}, {ruling!r}")
+
+
 def _synthetic_outcomes(
     fixture: Fixture, plan: reviewer_pilot.PilotPlan, events: Sequence[dict],
 ) -> tuple[dict, dict[str, tuple[dict, dict]]]:
@@ -291,12 +321,15 @@ def _synthetic_outcomes(
         row["case_id"]: row["record"]["verdict"]
         for row in events if row.get("event") == "settle" and isinstance(row.get("record"), dict)
     }
+    rulings = _blinded_rulings(plan)
     rows, post_ship, judgments = [], [], {}
     for case_id, (ticket, primary_harness) in sorted(plan.primary_by_case.items(), key=lambda item: int(item[1][0])):
         route = f"{primary_harness}/{MODELS[primary_harness]}"
         scope = {"project": PROJECT, "role": "reviewer", "risk": "low", "task_class": "feature", "work_key": ticket}
         primary_verdict = "revise" if ticket == "8" and secondary.get(case_id) == "approve" else "approve"
         primary_label = "block" if primary_verdict == "revise" else "approve"
+        ruling = rulings[ticket]
+        disp, material_miss = _derive_disposition(primary_label, ruling)
         rows.extend([
             {**scope, "attempt": 1, "at": START, "assigned_route": route, "status": "assigned",
              "attempt_id": f"a-{ticket}", "model_version": "rehearsal-m1", "prompt_version": "rehearsal-p1",
@@ -309,8 +342,8 @@ def _synthetic_outcomes(
             "project": PROJECT, "work_key": ticket, "source": "clean-shipped", "shipped_at": SHIPPED,
             "reviewed_head": fixture.head,
         })
-        export_label = {"case_id": case_id, "family": "xai", "blinded": True, "verdict": primary_label,
-                        "disposition": "correct", "material_miss": False}
+        export_label = {"case_id": case_id, "family": "xai", "blinded": True, "verdict": ruling,
+                        "disposition": disp, "material_miss": material_miss}
         judgments[ticket] = (export_label, {**export_label, "judged_at": JUDGED, "reviewed_head": fixture.head})
     return {"rows": rows, "post_ship": post_ship}, judgments
 
@@ -549,6 +582,193 @@ def _check_repeat_run(
     }
 
 
+def _check_adjudication(
+    root: Path, fixture: Fixture, inputs: dict, plan: reviewer_pilot.PilotPlan,
+    outcomes: dict, judgments: dict[str, tuple[dict, dict]],
+) -> tuple[bool, bool, dict]:
+    export_judgments = [row for row, _ in judgments.values()]
+    preflight_judgments = [row for _, row in judgments.values()]
+
+    export_dir = root / "adjudication-export"
+    exported = reviewer_pilot.export(
+        inputs["spec"], plan=plan, directory=fixture.private, outcomes=outcomes, judgments=export_judgments,
+        output=export_dir,
+    )
+    exp_spec = json.loads((export_dir / "spec.json").read_bytes())
+    exp_evidence = json.loads((export_dir / "evidence.json").read_bytes())
+    trial_report = route_trial_report.build(exp_spec, exp_evidence)
+    pf = reviewer_pilot_preflight.preflight(**inputs, outcomes=outcomes, judgments=preflight_judgments,
+                                            private=fixture.private)
+
+    rev_outcomes = {"rows": list(reversed(outcomes["rows"])), "post_ship": list(reversed(outcomes["post_ship"]))}
+    replay_dir = root / "adjudication-export-replay"
+    exported_replay = reviewer_pilot.export(
+        inputs["spec"], plan=plan, directory=fixture.private, outcomes=rev_outcomes,
+        judgments=list(reversed(export_judgments)), output=replay_dir,
+    )
+    replay_spec = json.loads((replay_dir / "spec.json").read_bytes())
+    replay_evidence = json.loads((replay_dir / "evidence.json").read_bytes())
+    trial_replay = route_trial_report.build(replay_spec, replay_evidence)
+    pf_replay = reviewer_pilot_preflight.preflight(
+        **inputs, outcomes=rev_outcomes, judgments=list(reversed(preflight_judgments)), private=fixture.private,
+    )
+
+    judged_rows = exp_evidence["judgments"]
+    expected_rulings = _blinded_rulings(plan)
+    primary_labels = {
+        row["work_key"]: ("block" if row["first_review_verdict"] == "revise" else "approve")
+        for row in outcomes["rows"]
+        if row.get("status") == "complete" and row.get("first_review_verdict") in ("approve", "revise")
+    }
+    expected_coverage = {"agreements": {"required": 1, "judged": 1}, "disagreements": {"required": 1, "judged": 1}}
+    blinded_ok = (
+        len(judged_rows) == 2
+        and all(
+            row["family"] == "xai"
+            and row["blinded"] is True
+            and row["verdict"] == expected_rulings.get(row["work_key"])
+            and row["work_key"] in primary_labels
+            and (row["disposition"], row["material_miss"])
+            == _derive_disposition(primary_labels[row["work_key"]], row["verdict"])
+            for row in judged_rows
+        )
+        and exported["coverage"] == expected_coverage
+        and exported["shadow_pairs"] == 2
+    )
+    replay_matches = (
+        exported == exported_replay
+        and exp_spec == replay_spec
+        and trial_report == trial_replay
+        and pf == pf_replay
+    )
+    funnel = pf["reconciliation"]["funnel"]
+    exclusions = pf["reconciliation"]["exclusions"]
+    aggregates_match = (
+        pf["plan_sha256"] == exported["plan_sha256"] == plan.sha256
+        and pf["coverage"]["export"] == {k: exported[k] for k in ("coverage", "intake", "shadow_pairs", "excluded")}
+        and pf["coverage"]["required"] == pf["coverage"]["complete"] == pf["coverage"]["production_comparisons"] == 2
+        and pf["coverage"]["report"]["rehearsal"] == trial_report["rehearsal"]
+        and pf["coverage"]["report"]["identical_case"] == trial_report["identical_case"]
+        and pf["coverage"]["report"]["recommendation"] == trial_report["recommendation"]
+        == pf["decision"]["recommendation"] == "withhold"
+        and trial_report["rehearsal"]["complete"] == 2
+        and trial_report["identical_case"]["pairs"] == 2
+        and funnel["candidates"] == 4 and funnel["eligible_intake"] == 2
+        and funnel["independent_judgment"] == 2 and funnel["mature_outcome"] == 2
+        and exclusions["calibration"] == 1 and exclusions["sibling"] == 1
+        and all(count == 0 for count in pf["coverage"]["shortfalls"].values())
+        and pf["readiness"] == "ready" and pf["reasons"] == []
+        and pf["applied"] is False and trial_report["applied"] is False and pf["decision"]["applied"] is False
+    )
+    adjudication = {
+        **_SIMULATED_MARKERS,
+        "adjudicator_family": "xai",
+        "blinded": all(row["blinded"] is True for row in judged_rows) and bool(judged_rows),
+        "judged_pairs": len(judged_rows),
+        "replay_matches": replay_matches,
+        "aggregates_match": aggregates_match,
+        "export": {
+            **_SIMULATED_MARKERS,
+            "plan_sha256": exported["plan_sha256"],
+            "coverage": exported["coverage"],
+            "intake": exported["intake"],
+            "shadow_pairs": exported["shadow_pairs"],
+            "excluded": exported["excluded"],
+        },
+        "route_trial": {
+            **_SIMULATED_MARKERS,
+            "spec_sha256": trial_report["spec_sha256"],
+            "recommendation": trial_report["recommendation"],
+            "reasons": list(trial_report["reasons"]),
+            "rehearsal": trial_report["rehearsal"],
+            "identical_case": trial_report["identical_case"],
+        },
+        "preflight": {
+            **_SIMULATED_MARKERS,
+            "plan_sha256": pf["plan_sha256"],
+            "contract_readiness": pf["readiness"],
+            "reasons": list(pf["reasons"]),
+            "required": pf["coverage"]["required"],
+            "complete": pf["coverage"]["complete"],
+            "production_comparisons": pf["coverage"]["production_comparisons"],
+            "shortfalls": pf["coverage"]["shortfalls"],
+            "reconciliation": pf["reconciliation"],
+            "decision_recommendation": pf["decision"]["recommendation"],
+            "decision_reasons": list(pf["decision"]["reasons"]),
+        },
+    }
+    return blinded_ok, replay_matches and aggregates_match, adjudication
+
+
+def _check_simulated_markers(block: object, name: str) -> None:
+    if not isinstance(block, Mapping):
+        raise ValueError(f"unsafe rehearsal output: missing {name} block")
+    for key, expected in _SIMULATED_MARKERS.items():
+        actual = block.get(key)
+        if actual != expected or type(actual) is not type(expected):
+            raise ValueError(f"unsafe rehearsal output: {name}.{key} must be {expected!r}")
+
+
+def _has_abs_path(value: str) -> bool:
+    stripped = value.strip()
+    return (
+        posixpath.isabs(stripped)
+        or ntpath.isabs(stripped)
+        or stripped.startswith(("/", "\\"))
+        or bool(_ABS_PATH_RE.search(value))
+    )
+
+
+def _check_text_safe(
+    value: str,
+    field: str,
+    forbidden_paths: Sequence[str],
+    *,
+    check_abs_paths: bool = True,
+) -> None:
+    if redact.redact(value) != value:
+        raise ValueError(f"unsafe rehearsal output: redaction triggered in {field}")
+    if any(path and path in value for path in forbidden_paths) or (
+        check_abs_paths and _has_abs_path(value)
+    ):
+        raise ValueError(f"unsafe rehearsal output: filesystem path in {field}")
+    if _RAW_PAYLOAD_RE.search(value):
+        raise ValueError(f"unsafe rehearsal output: raw fixture payload in {field}")
+
+
+def _walk_safe(value: object, path: str, key_name: str, forbidden_paths: Sequence[str]) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError(f"unsafe rehearsal output: non-string key at {path}")
+            _check_text_safe(key, f"{path}.{key}", forbidden_paths)
+            _walk_safe(item, f"{path}.{key}", key, forbidden_paths)
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _walk_safe(item, f"{path}[{index}]", "", forbidden_paths)
+    elif isinstance(value, str):
+        if key_name.endswith("_sha256"):
+            if not _SHA256_RE.fullmatch(value):
+                raise ValueError(f"unsafe rehearsal output: invalid digest in {path}")
+        else:
+            _check_text_safe(value, path, forbidden_paths)
+
+
+def validate_report(report: Mapping[str, object], *, forbidden_paths: Sequence[str] = ()) -> str:
+    """Enforce simulated-output markers, redaction, and no path/payload leaks before emitting JSON."""
+    _check_simulated_markers(report, "report")
+    adjudication = report.get("adjudication")
+    _check_simulated_markers(adjudication, "adjudication")
+    assert isinstance(adjudication, Mapping)
+    for sub in ("export", "route_trial", "preflight"):
+        _check_simulated_markers(adjudication.get(sub), f"adjudication.{sub}")
+    _walk_safe(report, "report", "", forbidden_paths)
+    text = json.dumps(report, sort_keys=True, indent=2, allow_nan=False)
+    sanitized = _SHA256_JSON_FIELD.sub(r'\1"' + "0" * 64 + '"', text)
+    _check_text_safe(sanitized, "json", forbidden_paths, check_abs_paths=False)
+    return text
+
+
 def rehearse(root: Path, *, adapter_factory: Callable[[Fixture], Sequence[ReviewAdapter]] = local_doubles) -> dict:
     with _isolated_git():
         return _rehearse(root, adapter_factory)
@@ -586,6 +806,7 @@ def _rehearse(root: Path, adapter_factory: Callable[[Fixture], Sequence[ReviewAd
     missing_ok, missing_outcome = _check_missing_judgment(root, fixture, inputs, plan, outcomes, judgments)
     nonreturn_ok, nonreturn_outcome = _check_nonreturn(root, inputs, plan, outcomes)
     repeat_ok, repeat_outcome = _check_repeat_run(fixture, inputs, raw_adapters, result, primary_ledger, primary_events)
+    blinded_ok, replay_ok, adjudication = _check_adjudication(root, fixture, inputs, plan, outcomes, judgments)
 
     diff = fixture.git("diff", "--full-index", fixture.base, fixture.head)
     payloads = [json.loads(payload) for _, payload in requests]
@@ -611,6 +832,8 @@ def _rehearse(root: Path, adapter_factory: Callable[[Fixture], Sequence[ReviewAd
         "missing_judgment": missing_ok,
         "nonreturn": nonreturn_ok,
         "repeat_run": repeat_ok,
+        "blinded_adjudication": blinded_ok,
+        "adjudication_replay": replay_ok,
     }
     negative_outcomes = {
         "unavailable_adapter": unavailable_outcome,
@@ -620,14 +843,14 @@ def _rehearse(root: Path, adapter_factory: Callable[[Fixture], Sequence[ReviewAd
         "repeat_run": repeat_outcome,
     }
     failures = sorted(name for name, passed in controls.items() if not passed)
-    return {
-        "schema_version": 1, "simulated": True, "source": "offline-synthetic-rehearsal",
-        "live_readiness": False, "applied": False, "gate_effect": "none",
+    report = {
+        "schema_version": 1, **_SIMULATED_MARKERS,
         "status": "failed" if failures else "passed", "failure_reasons": failures,
         "plan_sha256": plan.sha256, "worker_prompt_sha256": pinned["worker_prompt_sha256"],
         "pins": {route["route"]: {k: route[k] for k in ("model_version", "prompt_version")} for route in routes},
         "controls": controls,
         "negative_outcomes": negative_outcomes,
+        "adjudication": adjudication,
         "counts": {
             "eligible": summary["eligible"], "selected": selected, "excluded": summary["excluded"],
             "completed": result["completed"], "failed": result["failed"], "incomplete": result["incomplete"],
@@ -635,6 +858,8 @@ def _rehearse(root: Path, adapter_factory: Callable[[Fixture], Sequence[ReviewAd
         },
         "exclusions": sorted(row["reason"] for row in summary["exclusions"]),
     }
+    validate_report(report, forbidden_paths=(str(root),))
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -644,8 +869,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.parse_args(argv)
     with tempfile.TemporaryDirectory(prefix="reviewer-pilot-rehearsal-") as root:
         os.chmod(root, 0o700)
-        report = rehearse(Path(root))
-    print(json.dumps(report, sort_keys=True, indent=2))
+        try:
+            report = rehearse(Path(root))
+            text = validate_report(report, forbidden_paths=(root,))
+        except ValueError as exc:
+            print(redact.redact(str(exc)), file=sys.stderr)
+            return 2
+    print(text)
     return 0 if report["status"] == "passed" else 1
 
 
