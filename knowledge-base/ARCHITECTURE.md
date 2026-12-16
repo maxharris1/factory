@@ -18,6 +18,13 @@ Each prerequisite keeps the source criterion ID and requirement tag and names a
 check that can run on its own revision. The [split tests](../tests/test_dispatch_split.py)
 trace those obligations and the integration proof into the filed tickets.
 
+The [dispatcher](../lib/dispatch/plan.py) excludes the parent issue and PR in the
+same repository from the conflicts each child inherits. It records each filed
+child's issue number and its parent issue and PR in `split_lineage`.
+`read_split_ancestors` follows these records within one
+repository, nearest parent first. Editing the child's `Split from` text cannot
+change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
+
 Review and QA can overlap. A successful journey and a valid review defect can coexist.
 A changed head or a resumed run needs its own evidence reconciliation. Use
 [the cross-harness replay](../docs/architecture/handoff-replay.md) to trace what survives.
