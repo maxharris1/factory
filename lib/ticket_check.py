@@ -32,7 +32,17 @@ from lib.feeder.template import (
     ui_surface_warnings,
 )
 from lib.feeder_gates import Progress, Ref, github_refs, is_main_fix, linear_status, parse_gate_lines
-from lib.journeys import NO_VERIFY, FeatureMap, Journey, QaPlan, map_problems, match_pr_surface, qa_plan, qa_tag
+from lib.journeys import (
+    _QA_TAG,
+    NO_VERIFY,
+    FeatureMap,
+    Journey,
+    QaPlan,
+    map_problems,
+    match_pr_surface,
+    qa_plan,
+    qa_tag,
+)
 from lib.split_coverage import _extract_req_tags
 
 CriterionOwner = Literal["review", "qa", "operator"]
@@ -617,6 +627,8 @@ _STATE_OUTCOME = re.compile(
     rf"|\b(?P<subject>{_STATE_OUTCOME_OBJECT})\s+(?:is|are)\s+(?:omitted|hidden|dropped|suppressed|not\s+shown)\b",
     re.IGNORECASE,
 )
+_OMISSION_VERB = re.compile(r"(?:omit|drop|hide|leave|suppress|no\s+longer)", re.IGNORECASE)
+_OUTCOME_NEGATION = re.compile(r"(?:\bnot|\bnever|n't)\s+$", re.IGNORECASE)
 _STATIC_SURFACE = re.compile(
     r"\b(?:html|markup|templates?|json|apis?|endpoints?|responses?|payloads?|"
     r"storage|sqlite|database|ledger|logs?)\b",
@@ -1601,18 +1613,32 @@ def _unavailable_state(text: str) -> tuple[str, str] | None:
     return None
 
 
+def _observed(outcome: re.Match[str], text: str) -> tuple[bool, str]:
+    """Whether the outcome shows (True) or omits (False) its result, and that result."""
+    words = (outcome.group("object") or outcome.group("subject")).lower().split()
+    shown = bool(outcome.group("object")) and not _OMISSION_VERB.match(outcome.group(0)) and words[0] != "no"
+    if _OUTCOME_NEGATION.search(text[:outcome.start()]):
+        shown = not shown
+    words = [word for word in words if word != "no"][-2:]
+    return shown, " ".join([*words[:-1], words[-1].removesuffix("s")])
+
+
+def _states_in(text: str) -> Iterator[str]:
+    for match in _RECOVERY_STATE.finditer(text):
+        if not _STATE_NEGATION.search(text[:match.start()]):
+            yield str(match.lastgroup)
+
+
 @dataclass(frozen=True)
 class _StateOutcome:
     state: str
     phrase: str
+    shown: bool
     result: str
 
-    def reached_by(self, check: CriterionPreview) -> bool:
-        stem = _RECOVERY_STATES[self.state]
-        noun = re.escape(self.result.removesuffix("s"))
-        return bool(
-            re.search(rf"\b(?:{stem})\b", check.text, re.IGNORECASE)
-            and re.search(rf"\b{noun}s?\b", check.text, re.IGNORECASE)
+    def reached_by(self, pass_text: str) -> bool:
+        return self.state in _states_in(pass_text) and any(
+            _observed(match, pass_text) == (self.shown, self.result) for match in _STATE_OUTCOME.finditer(pass_text)
         )
 
 
@@ -1620,15 +1646,10 @@ def _state_outcome(text: str) -> _StateOutcome | None:
     if _STATIC_SURFACE.search(text) or _BACKEND_ASSERTION.search(text):
         return None
     outcome = _STATE_OUTCOME.search(text)
-    if outcome is None:
+    state = next(_states_in(text), None)
+    if outcome is None or state is None:
         return None
-    for match in _RECOVERY_STATE.finditer(text):
-        if _STATE_NEGATION.search(text[:match.start()]):
-            continue
-        state = str(match.lastgroup)
-        result = (outcome.group("object") or outcome.group("subject")).lower().split()[-2:]
-        return _StateOutcome(state, " ".join(outcome.group(0).split()), " ".join(result))
-    return None
+    return _StateOutcome(state, " ".join(outcome.group(0).split()), *_observed(outcome, text))
 
 
 def _clause_negated_at(clause: str, state: str, pos: int, end: int) -> bool:
@@ -1754,15 +1775,19 @@ def _review_coverage(
     assumed_environment: Sequence[str] = (),
 ) -> Iterator[CriterionPreview]:
     claims = []
-    live: dict[str, CriterionPreview] = {}
+    live: dict[str, list[tuple[CriterionPreview, str]]] = {}
     unreachable: dict[str, CriterionPreview] = {}
     for item in items:
         tags, text = _extract_req_tags(item.text)
         reqs = tuple(dict.fromkeys(req for ids, _ in tags for req in ids))
         claims.append((item, text, reqs))
-        if item.owner == "qa":
-            target = live if item.qa_gate_status == "covered" else unreachable
-            target.update(dict.fromkeys(reqs, item))
+        if item.owner == "qa" and item.qa_gate_status == "covered":
+            pass_text = _QA_TAG.sub("", _AC_PREFIX.sub("", text))
+            for req in reqs:
+                live.setdefault(req, []).append((item, pass_text))
+        elif item.owner == "qa":
+            unreachable.update(dict.fromkeys(reqs, item))
+    has_qa = any(item.owner == "qa" for item in items)
 
     for item, text, reqs in claims:
         if item.owner != "review":
@@ -1772,17 +1797,25 @@ def _review_coverage(
         inline = _REVIEW_TAG.match(text)
         claim_text = text[inline.end():] if inline else text
         evidence = _ui_evidence(claim_text)
-        outcome = _state_outcome(claim_text) if live or unreachable else None
+        outcome = _state_outcome(claim_text) if has_qa else None
         if evidence is None and outcome is None and item.id not in qa_mapped_ids:
             yield item
             continue
 
         reqs = _visible_reqs(item.text, reqs)
-        missing = [req for req in reqs if req not in live or (outcome and not outcome.reached_by(live[req]))]
+        credited = {
+            req: check
+            for req in reqs
+            if (check := next(
+                (check for check, pass_text in live.get(req, ()) if outcome is None or outcome.reached_by(pass_text)),
+                None,
+            ))
+        }
+        missing = [req for req in reqs if req not in credited]
         if reqs and not missing:
             links = ", ".join(
-                f"`{req}` via `{live[req].id}` ({_format_journey_names(live[req].journeys or ())})"
-                for req in reqs
+                f"`{req}` via `{check.id}` ({_format_journey_names(check.journeys or ())})"
+                for req, check in credited.items()
             )
             yield replace(item, qa_gate_reason=f"supporting review proof for {links}")
             continue
@@ -1811,8 +1844,9 @@ def _review_coverage(
             reason += f" {_qa_tag_correction(journeys, missing, unreachable)}"
             if outcome and (shared := [req for req in missing if req in live]):
                 reason += " " + " ".join(
-                    f"`{live[req].id}` shares `{req}` but its pass test does not reach "
-                    f"the {outcome.state} state and observe the {outcome.result}."
+                    f"{_format_journey_names([check.id for check, _ in live[req]])} share `{req}` but no pass test "
+                    f"reaches the {outcome.state} state and observes the {outcome.result} "
+                    f"{'shown' if outcome.shown else 'omitted'}."
                     for req in shared
                 )
             if phrase := _missing_state_seed(

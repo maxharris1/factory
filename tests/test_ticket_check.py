@@ -3460,3 +3460,85 @@ def test_internal_and_static_recovery_checks_stay_free_of_new_warnings(control: 
         ("ac-4", "review", "not-applicable"),
     ]
     assert [w for w in res.warnings if w.code == "qa-gate-uncovered"] == []
+
+
+def test_untagged_happy_path_still_flags_untested_visible_recovery_states() -> None:
+    untagged = _HAPPY.split(" (req:")[0]
+    res = _assert_parser_parity(
+        _pairing_draft(untagged, _DEAD_LINK, _RECOVERY), factory=_blocking_factory(), feature_ids=(_RUN,)
+    )
+
+    assert res.to_dict()["proof_assignments"]["uncovered"] == ["ac-4", "ac-7"]
+    assert {w.value for w in res.warnings if w.code == "qa-gate-uncovered"} == {"ac-4", "ac-7"}
+
+
+_MATCHED_DEAD_LINK = (
+    f"ac-2: qa({_RUN}): Open a pruned run and confirm the page shows no archive link. (req: archive-link, proof: live)"
+)
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        _MATCHED_DEAD_LINK.replace("shows no archive link", "shows the archive link"),
+        _MATCHED_DEAD_LINK.replace("confirm the page shows no archive link", "click the archive link to download logs"),
+        _MATCHED_DEAD_LINK.replace("shows no archive link", "shows no archive badge"),
+        _MATCHED_DEAD_LINK.replace("shows no archive link", "does not omit the archive link"),
+    ],
+    ids=["opposite-result", "different-action", "different-object", "negated-omission"],
+)
+def test_a_pass_test_with_a_different_action_or_result_does_not_clear_the_warning(live: str) -> None:
+    res = _assert_parser_parity(_pairing_draft(live, _DEAD_LINK), factory=_blocking_factory(), feature_ids=(_RUN,))
+
+    assert res.to_dict()["proof_assignments"]["uncovered"] == ["ac-4"]
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        _MATCHED_DEAD_LINK.replace("confirm the page shows no archive link", "confirm the page omits the archive link"),
+        _MATCHED_DEAD_LINK.replace("shows no archive link", "does not show the archive link"),
+    ],
+    ids=["omits", "does-not-show"],
+)
+def test_an_equivalent_omission_phrase_clears_the_warning(live: str) -> None:
+    res = _assert_parser_parity(_pairing_draft(live, _DEAD_LINK), factory=_blocking_factory(), feature_ids=(_RUN,))
+
+    assert res.to_dict()["proof_assignments"]["uncovered"] == []
+
+
+def test_recovery_pass_test_clears_the_temporary_failure_warning() -> None:
+    live = (
+        f"ac-2: qa({_RUN}): During session recovery confirm the dashboard shows a temporary failure. "
+        "(req: recovery, proof: live)"
+    )
+    res = _assert_parser_parity(_pairing_draft(live, _RECOVERY), factory=_blocking_factory(), feature_ids=(_RUN,))
+
+    assert res.to_dict()["proof_assignments"]["uncovered"] == []
+
+
+_FINISHED_LINK = (
+    f"ac-3: qa({_RUN}): Open a finished run and confirm the page shows the archive link. "
+    "(req: archive-link, proof: live-finished)"
+)
+
+
+@pytest.mark.parametrize(
+    "order",
+    [(_MATCHED_DEAD_LINK, _FINISHED_LINK), (_FINISHED_LINK, _MATCHED_DEAD_LINK)],
+    ids=["matched-first", "matched-last"],
+)
+def test_a_matching_pass_test_clears_the_warning_in_any_order(order: tuple[str, str]) -> None:
+    seeded = "## Assumed environment\n- Seed a pruned run on ticket #7.\n\n## Acceptance criteria"
+    res = _assert_parser_parity(
+        _pairing_draft(*order, _DEAD_LINK).replace("## Acceptance criteria", seeded),
+        factory=_blocking_factory(),
+        feature_ids=(_RUN,),
+    )
+
+    assert [(c.id, c.qa_gate_status) for c in res.criteria if c.owner == "qa"] == [
+        (c.split(":")[0], "covered") for c in order
+    ]
+    assert res.to_dict()["proof_assignments"]["uncovered"] == []
+    [review] = res.review_criteria
+    assert review.qa_gate_reason and "`archive-link` via `ac-2`" in review.qa_gate_reason
