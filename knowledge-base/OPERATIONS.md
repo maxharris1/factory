@@ -71,6 +71,28 @@ paths without a live manager. First installation requires a fresh manual
 pass before separately authorized enablement. Verify the first timer-driven
 sample independently and preserve weekly evaluation and benchmark history.
 
+## Recover a parked QA repeat stop
+
+When a ticket is parked in `waiting-max` at a QA repeat stop, ordinary polling
+keeps it parked rather than auto-releasing the gate.
+
+- **Post-migration stop (including a second repeat stop after an earlier overrule):**
+  Confirm that the active PR head matches `paused_head` and the originating QA
+  report is unchanged, then post a new head-specific overrule `go` naming that
+  head and the failed scenario. [Resume handling](../lib/dispatch/caps/resume.py)
+  queues one same-head independent review; its `APPROVE` honors the disposition
+  once via `HonorOverrule` in [the QA coordinator](../lib/dispatch/qa.py) while
+  keeping CI, holds, and the stored `FAIL` QA row unchanged.
+- **Pre-migration stop (missing stop-origin columns after schema upgrade):**
+  Rows recorded before origin binding have `NULL` report, head, run, and revision
+  columns and stay untrusted; neither polling nor a fresh scenario selection
+  creates a disposition or releases a gate. Never edit `review_events` or
+  `qa_overrules` by hand or guess an origin. Post `/go` with `Another round` so
+  the builder pushes a fresh head, QA records a uniquely bound primary report,
+  and either the run passes or a newly bound stop receives a fresh head-specific
+  overrule and independent review with all holds intact
+  ([recovery tests](../tests/test_qa_overrule_disposition.py)).
+
 ## Refresh a live dashboard handler
 
 For explicitly authorized maintenance, a host administrator can run

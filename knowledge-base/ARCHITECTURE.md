@@ -26,7 +26,10 @@ decision to the originating head, primary QA run, QA report revision, and scenar
 leaving the stored QA result unchanged. At the same-head `APPROVE` gate,
 [the QA coordinator](../lib/dispatch/qa.py) recomputes the report's failed scenarios and honors
 the disposition via `HonorOverrule` only when every failure matches the stop origin
-([disposition tests](../tests/test_qa_overrule_disposition.py)).
+([disposition tests](../tests/test_qa_overrule_disposition.py)). Already-parked repeat stops
+remain in `waiting-max` until an authorized operator step; pre-migration stops with `NULL`
+origin columns stay untrusted and require a fresh round rather than guessed origin
+([parked-stop recovery](OPERATIONS.md#recover-a-parked-qa-repeat-stop)).
 
 ## Where knowledge lives
 
