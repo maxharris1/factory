@@ -1083,12 +1083,17 @@ def test_nested_object_presence_and_type_refuses(field: str, value: object, code
             (field, value, code)
             for field in NESTED_HEALTH_FLAGS
             for value, code in (
-                (False, "unhealthy_check"),
                 (None, "missing_field"),
                 (1, "invalid_field"),
                 ("true", "invalid_field"),
             )
         ],
+        *[
+            (field, False, "unverified_reset" if field.startswith("reset.") else "unhealthy_check")
+            for field in HEALTH_FLAGS
+            if "." in field
+        ],
+        ("paths.evidence_root_fresh", False, "reused_evidence_root"),
         ("browser.instrumentation", None, "missing_field"),
         ("browser.instrumentation", ["console"], "invalid_field"),
         ("browser.instrumentation", "measured", "invalid_field"),
@@ -1153,7 +1158,7 @@ def test_extra_browser_signal_must_match_and_multiple_nested_refusals_collect() 
         refusal("capability_unverified", "browser.instrumentation", CURSOR),
         refusal("unhealthy_check", "browser.healthy", CURSOR),
         refusal("invalid_field", "reset.commands", CURSOR),
-        refusal("unhealthy_check", "paths.evidence_root_fresh", CURSOR),
+        refusal("reused_evidence_root", "paths.evidence_root_fresh", CURSOR),
     )
 
 
@@ -1343,6 +1348,7 @@ def _demonstrate(
     workspace: Path,
     *,
     page: _FakePage | None = None,
+    queue_db: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> ArmReadinessReceipt:
     return readiness.demonstrate_arm_readiness(
@@ -1356,6 +1362,7 @@ def _demonstrate(
         page=_FakePage() if page is None else page,
         now=FIXTURE_NOW,
         env=env,
+        queue_db=queue_db,
     )
 
 
@@ -1478,6 +1485,9 @@ def test_demonstration_failure_leaves_pair_disabled(
 
     cursor_receipt = _demonstrate(CURSOR, cursor_ws, page=cursor_page, env=cursor_env)
 
+    if failure_kind.startswith("production_workspace"):
+        assert not cursor_ws.exists()
+
     if failure_kind == "goto_raises":
         assert cursor_receipt.browser.healthy is False
         assert cursor_receipt.browser.console_collected is False
@@ -1506,3 +1516,229 @@ def test_demonstration_failure_leaves_pair_disabled(
     assert (report.capable, report.live_qualified) == (False, False)
     assert report.refusals
 
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("env", []),
+        ("env", {1: "value"}),
+        ("env", {"ORCH_DB": Path("/tmp/queue.db")}),
+        ("env", {"bad\x00key": "value"}),
+        ("env", {"HOME": "bad\x00value"}),
+        ("queue_db", "/tmp/queue.db"),
+        ("queue_db", Path("queue.db")),
+        ("queue_db", Path("/")),
+        ("queue_db", Path("/tmp/link/../queue.db")),
+        ("queue_db", Path("/tmp/bad\x00name")),
+    ],
+)
+def test_invalid_isolation_inputs(field, value) -> None:
+    report = check(fixture_pair(), target="fixture", **{field: value})
+    assert not report.capable
+    assert report.refusals == (refusal("invalid_field", field, "pair"),)
+
+
+def test_isolation_symlink_loop(tmp_path: Path) -> None:
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    for kwargs, field in (
+        ({"env": {"ORCH_STATE_DIR": str(loop)}}, "env"),
+        ({"env": {"ORCH_DB": str(loop)}}, "env"),
+        ({"queue_db": loop / "queue.db"}, "queue_db"),
+    ):
+        report = check(fixture_pair(), target="fixture", **kwargs)
+        assert report.refusals == (refusal("invalid_field", field, "pair"),)
+    pair = fixture_pair()
+    pair[CLAUDE] = _replace_nested(pair[CLAUDE], "paths.workspace_root", str(loop / "arm"))
+    report = check(pair, target="fixture")
+    assert report.refusals == (refusal("invalid_field", "paths.workspace_root", CLAUDE),)
+
+
+@pytest.mark.parametrize("root", ["workspace_root", "datastore_root", "evidence_root"])
+@pytest.mark.parametrize("raw", ["relative", "/tmp/link/../arm", "/tmp/arm\x00"])
+def test_isolation_invalid_root(root: str, raw: str) -> None:
+    pair = fixture_pair()
+    field = f"paths.{root}"
+    pair[CURSOR] = _replace_nested(pair[CURSOR], field, raw)
+    report = check(pair, target="fixture")
+    assert report.refusals == (refusal("invalid_field", field, CURSOR),)
+
+
+@pytest.mark.parametrize("root", ["workspace_root", "datastore_root", "evidence_root"])
+def test_production_destinations(tmp_path: Path, root: str) -> None:
+    home = tmp_path / "private-home"
+    state = tmp_path / "state"
+    state.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(state)
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(state / "missing")
+    db = tmp_path / "db" / "orch.db"
+    queue = tmp_path / "queue" / "queue.db"
+    env = {"HOME": str(home), "ORCH_STATE_DIR": str(state), "ORCH_DB": str(db)}
+    field = f"paths.{root}"
+    for path in (
+        Path("/"),
+        Path("/srv/orch/run"),
+        home,
+        home / ".local/state/factory",
+        state,
+        db.parent / "run",
+        queue.parent / "run",
+        alias,
+        dangling,
+        alias / "child",
+    ):
+        pair = fixture_pair()
+        pair[CLAUDE] = _replace_nested(pair[CLAUDE], field, str(path))
+        report = check(pair, target="fixture", env=env, queue_db=queue)
+        assert not report.capable
+        assert report.refusals == (refusal("production_destination", field, CLAUDE),), path
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_reused_evidence_root_leaf_symlink(tmp_path: Path, exists: bool) -> None:
+    target = tmp_path / "target"
+    if exists:
+        target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    pair = fixture_pair()
+    pair[CURSOR] = _replace_nested(pair[CURSOR], "paths.evidence_root", f"{link}/")
+    report = check(pair, target="fixture")
+    assert report.refusals == (refusal("reused_evidence_root", "paths.evidence_root", CURSOR),)
+
+
+@pytest.mark.parametrize(
+    "workspace, db, evidence, valid",
+    [
+        ("ws", "db", "db", False),
+        ("ws", "db", "db/ev", False),
+        ("ws", "ev/db", "ev", False),
+        ("ws", "ws", "ev", False),
+        ("db/ws", "db", "ev", False),
+        ("ws", "db", "ws", False),
+        ("ev/ws", "db", "ev", False),
+        ("ws", "alias", "ev", False),
+        ("ws", "ws/db", "ws/ev", True),
+        ("arm", "arm-db", "arm-ev", True),
+        ("ws", "db", "alias/child", True),
+    ],
+)
+def test_isolation_layout(tmp_path: Path, workspace: str, db: str, evidence: str, valid: bool) -> None:
+    (tmp_path / "alias").symlink_to(tmp_path / "ev")
+    paths = WorkspacePaths(*(str(tmp_path / part) for part in (workspace, db, evidence)), True)
+    pair = fixture_pair()
+    pair[CURSOR] = replace(pair[CURSOR], paths=paths)
+    report = check(pair, target="fixture")
+    assert report.capable is valid
+    assert report.refusals == (() if valid else (refusal("invalid_field", "paths", CURSOR),))
+
+
+@pytest.mark.parametrize("token", _untrusted_tokens(), ids=range(7))
+def test_isolation_refusals_scrub_untrusted_text(tmp_path: Path, token: str) -> None:
+    root = tmp_path / f"private-{token}"
+    pair = fixture_pair()
+    pair[CURSOR] = _replace_nested(pair[CURSOR], "paths.datastore_root", str(root))
+    for kwargs in ({"env": {"ORCH_STATE_DIR": str(root)}}, {"queue_db": root / "queue.db"}):
+        report = check(pair, target="fixture", **kwargs)
+        assert report.refusals == (refusal("production_destination", "paths.datastore_root", CURSOR),)
+        assert token not in repr(report)
+        assert str(tmp_path) not in repr(report)
+
+
+@pytest.mark.parametrize("destination", ["workspace", "db", "evidence"])
+def test_demonstration_production_alias_no_writes(tmp_path: Path, destination: str) -> None:
+    production = tmp_path / "protected"
+    production.mkdir()
+    workspace = tmp_path / "workspace"
+    lane = workspace / f"{CLAUDE}-readiness"
+    link = workspace if destination == "workspace" else lane / destination
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(production)
+    before = set(tmp_path.rglob("*"))
+    receipt = _demonstrate(CLAUDE, workspace, queue_db=production / "queue.db")
+    assert set(tmp_path.rglob("*")) == before
+    assert not receipt.reset.verified and not receipt.evidence.collected
+    assert not receipt.env_manifest["complete"]
+
+
+@pytest.mark.parametrize(
+    "invalid", ["env", "queue_db", "workspace", "relative", "provider", "loop", "file", "dangling_db"]
+)
+def test_demonstration_invalid_isolation_no_writes(
+    tmp_path: Path, invalid: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / "workspace"
+    provider = CLAUDE
+    kwargs = {}
+    if invalid == "env":
+        kwargs["env"] = {"ORCH_DB": "bad\x00name"}
+    elif invalid == "queue_db":
+        kwargs["queue_db"] = Path("relative")
+    elif invalid == "workspace":
+        workspace = tmp_path / "child/../workspace"
+    elif invalid == "relative":
+        workspace = Path("workspace")
+    elif invalid == "provider":
+        provider = "../other"
+    elif invalid == "loop":
+        workspace.symlink_to(workspace)
+    else:
+        db = workspace / f"{provider}-readiness" / "db"
+        db.parent.mkdir(parents=True)
+        if invalid == "file":
+            db.touch()
+        else:
+            db.symlink_to(tmp_path / "missing")
+    before = set(tmp_path.rglob("*"))
+    receipt = _demonstrate(provider, workspace, **kwargs)
+    assert set(tmp_path.rglob("*")) == before
+    assert not receipt.reset.verified and not receipt.evidence.collected
+    assert not receipt.env_manifest["complete"]
+
+
+@pytest.mark.parametrize("layout", ["existing", "db_alias", "evidence_alias", "repeat"])
+def test_demonstration_preserves_evidence_root(tmp_path: Path, layout: str) -> None:
+    lane = tmp_path / f"{CLAUDE}-readiness"
+    root = lane / "evidence"
+    if layout == "repeat":
+        assert _demonstrate(CLAUDE, tmp_path).evidence.manifest_verified
+    else:
+        lane.mkdir()
+        if layout == "evidence_alias":
+            root.symlink_to(tmp_path / "existing")
+        root.resolve().mkdir()
+        if layout == "db_alias":
+            (lane / "db").symlink_to(root)
+    (root / "sentinel").write_bytes(b"retain me")
+
+    def contents():
+        return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    before = contents()
+    receipt = _demonstrate(CLAUDE, tmp_path)
+    assert contents() == before
+    assert receipt.paths.evidence_root_fresh is False
+    assert receipt.evidence == EvidenceCheck(False, False, ())
+    report = check([receipt, fixture_receipt(CURSOR)], target="fixture")
+    assert refusal("reused_evidence_root", "paths.evidence_root_fresh", CLAUDE) in report.refusals
+
+
+def test_evidence_root_claimed_by_another_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / f"{CLAUDE}-readiness" / "evidence"
+    root.parent.mkdir()
+    mkdir = Path.mkdir
+
+    def competing_mkdir(path, *args, **kwargs):
+        if path == root and not root.exists():
+            mkdir(root)
+            (root / "sentinel").write_bytes(b"other run")
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", competing_mkdir)
+    receipt = _demonstrate(CLAUDE, tmp_path)
+    assert list(root.iterdir()) == [root / "sentinel"]
+    assert not receipt.paths.evidence_root_fresh
+    assert not receipt.evidence.collected
