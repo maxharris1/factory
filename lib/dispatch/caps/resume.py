@@ -815,8 +815,46 @@ def _overrule_state(
     return replayed is not None, state
 
 
-_QA_SCENARIO_ID = re.compile(r"(?<![\w-])qa-[1-9][0-9]*(?![\w-])", re.IGNORECASE)
-_REVIEW_FINDING_ID = re.compile(r"(?<![\w-])f-[1-9][0-9]*(?![\w-])", re.IGNORECASE)
+_TARGET_ID = r"(?:qa|f)-[1-9][0-9]*"
+_EXPLICIT_TARGET_ID = re.compile(rf"(?<![\w-])(?:{_TARGET_ID})(?![\w-])", re.IGNORECASE)
+_WRAPPED_TARGET = rf"(?:`{_TARGET_ID}`|\*\*{_TARGET_ID}\*\*|{_TARGET_ID}(?![\w-]))"
+_TARGET_LIST_SEP = r"(?:[ \t]*,[ \t]*(?:(?:and|&)[ \t]+)?|[ \t]+(?:and|&)[ \t]+)"
+_TARGET_LIST = rf"{_WRAPPED_TARGET}(?:{_TARGET_LIST_SEP}{_WRAPPED_TARGET})*"
+_TARGET_LABEL = (
+    r"(?:\*\*(?:targets?|findings?|scenarios?)\*\*[ \t]*(?::[ \t]*|\n[ \t]*)"
+    r"|\*\*(?:targets?|findings?|scenarios?):\*\*[ \t]*\n?[ \t]*"
+    r"|(?:targets?|findings?|scenarios?)[ \t]*:[ \t]*"
+    r"|overrule(?:[ \t]+(?:the[ \t]+)?(?:finding|scenario))?(?:[ \t]*:[ \t]*|[ \t]+))"
+)
+_TARGET_END = r"(?:[ \t]+only)?(?=[ \t]*(?:$|[\n.:;,()\-\u2013\u2014]))"
+_LEADING_TARGETS = re.compile(
+    rf"^(?:{_TARGET_LABEL})?"
+    rf"(?:\([ \t]*(?P<paren_items>{_TARGET_LIST})[ \t]*\)|(?P<items>{_TARGET_LIST}){_TARGET_END})",
+    re.IGNORECASE,
+)
+_OPTION_SEPARATOR = re.compile(r"^(?:[ \t]*[:\-\u2013\u2014]\s*|\s+|(?=\())")
+
+
+def _explicit_overrule_targets(choice: str) -> tuple[frozenset[str], frozenset[str]]:
+    if not _starts_with_option(choice, OVERRULE.name):
+        return frozenset(), frozenset()
+    rest = choice[len(OVERRULE.name) :]
+    separator = _OPTION_SEPARATOR.match(rest)
+    if separator is None:
+        return frozenset(), frozenset()
+    match = _LEADING_TARGETS.match(rest[separator.end() :])
+    if match is None:
+        return frozenset(), frozenset()
+    items = match.group("paren_items") or match.group("items") or ""
+    qa_ids: set[str] = set()
+    review_ids: set[str] = set()
+    for found in _EXPLICIT_TARGET_ID.finditer(items):
+        token = found.group(0).lower()
+        if token.startswith("qa-"):
+            qa_ids.add(token)
+        else:
+            review_ids.add(token)
+    return frozenset(qa_ids), frozenset(review_ids)
 
 
 def _overruled_qa_scenarios(
@@ -829,22 +867,20 @@ def _overruled_qa_scenarios(
     review_blocking: frozenset[str],
     choice: str,
 ) -> frozenset[str]:
-    named_qa = frozenset(match.group(0).lower() for match in _QA_SCENARIO_ID.finditer(choice))
-    named_review = frozenset(match.group(0).lower() for match in _REVIEW_FINDING_ID.finditer(choice))
+    named_qa, named_review = _explicit_overrule_targets(choice)
     if stop == "repeat":
-        repeated = _repeat_finding(connection, ticket, verdict_id) & qa_failed
+        repeated_all = _repeat_finding(connection, ticket, verdict_id)
+        repeated = repeated_all & qa_failed
         if not repeated:
             return frozenset()
-        if named_qa:
+        if named_qa or named_review:
             return repeated & named_qa
-        if named_review & review_blocking:
-            return frozenset()
-        return repeated
+        return repeated if len(repeated_all) == 1 else frozenset()
     if stop not in ("stalled", "capped"):
         return frozenset()
-    if named_qa:
+    if named_qa or named_review:
         return qa_failed & named_qa
-    if review_blocking or named_review:
+    if review_blocking:
         return frozenset()
     return qa_failed if len(qa_failed) == 1 else frozenset()
 

@@ -29,23 +29,38 @@ def _converging_qa(tmp_path: Path) -> Harness:
     return run
 
 
-def _qa_fail_body(failed: Sequence[str], *, report_url: str = "https://example.test/run/1") -> str:
+def _qa_fail_body(
+    failed: Sequence[str],
+    *,
+    report_url: str = "https://example.test/run/1",
+    all_scenarios: Sequence[str] = ("qa-1", "qa-2"),
+) -> str:
     rows = "".join(
         f"| {qa_id} | ac-1 | {'Failed' if qa_id in failed else 'Verified'} | {report_url} |\n"
-        for qa_id in ("qa-1", "qa-2")
+        for qa_id in all_scenarios
     )
     return f"- [blocking] f-1 saved draft disappears\nEvidence: {report_url}\n" + rows
 
 
-def _qa_round(run: Harness, number: int, failed: Sequence[str], cap: int = 3) -> None:
+def _qa_round(
+    run: Harness,
+    number: int,
+    failed: Sequence[str],
+    cap: int = 3,
+    *,
+    all_scenarios: Sequence[str] = ("qa-1", "qa-2"),
+) -> None:
     head = str(number) * 40
     if number > 1:
         run.finish("claude", f"r{number}")
-    run.post(f"r{number}", ready(head, f"{number}/{cap}", body=scenarios("qa-1", "qa-2")), head=head)
+    run.post(f"r{number}", ready(head, f"{number}/{cap}", body=scenarios(*all_scenarios)), head=head)
     run.poll()
     run.finish("codex", f"v{number}")
     run.post(f"v{number}", verdict(head, "APPROVE", f"{number}/{cap}"))
-    run.post(f"q{number}", qa_report(head, "FAIL", body=_qa_fail_body(failed), cause="product"))
+    run.post(
+        f"q{number}",
+        qa_report(head, "FAIL", body=_qa_fail_body(failed, all_scenarios=all_scenarios), cause="product"),
+    )
     run.poll(3)
 
 
@@ -131,10 +146,15 @@ def _seed_later_qa_report(
         connection.commit()
 
 
-def _parked_qa_stalled(tmp_path: Path, *, round3_failed: Sequence[str] = ("qa-1",)) -> Harness:
+def _parked_qa_stalled(
+    tmp_path: Path,
+    *,
+    rounds: Sequence[Sequence[str]] = (("qa-1",), ("qa-2",), ("qa-1",)),
+    all_scenarios: Sequence[str] = ("qa-1", "qa-2"),
+) -> Harness:
     run = _converging_qa(tmp_path)
-    for number, failed in enumerate((["qa-1"], ["qa-2"], list(round3_failed)), start=1):
-        _qa_round(run, number, failed)
+    for number, failed in enumerate(rounds, start=1):
+        _qa_round(run, number, failed, all_scenarios=all_scenarios)
     assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("capped", 3)]
     assert run.rows("SELECT outcome, stop FROM review_events WHERE comment_id = 'v3'") == [
         ("capped-review", "stalled")
@@ -223,18 +243,28 @@ def test_overrule_records_disposition_for_capped_qa_stop(tmp_path: Path) -> None
     assert run.dispatcher.qa.gate(ticket, "APPROVE", HEAD_3) == FixFromQa("q3-later")
 
 
-def test_capped_and_stalled_qa_overrule_scopes_scenario_and_rejects_head_move(tmp_path: Path) -> None:
-    def _capped_two_scenarios(root: Path) -> Harness:
-        run = Harness(root, blocking())
-        run.thread.base = dataclasses.replace(
-            run.thread.base,
-            factory=dataclasses.replace(run.thread.base.factory, rounds_high=1),
-        )
-        _qa_round(run, 1, ["qa-1", "qa-2"], cap=1)
-        assert run.rows("SELECT workflow_state FROM ticket_state") == [("capped",)]
-        return run
+def _capped_qa_stop(root: Path, failed: Sequence[str], *, review_blocking: str = "") -> Harness:
+    run = Harness(root, blocking())
+    run.thread.base = dataclasses.replace(
+        run.thread.base,
+        factory=dataclasses.replace(run.thread.base.factory, rounds_high=1),
+    )
+    if not review_blocking:
+        _qa_round(run, 1, failed, cap=1)
+    else:
+        head = "1" * 40
+        run.post("r1", ready(head, "1/1", body=scenarios("qa-1", "qa-2")), head=head)
+        run.poll()
+        run.finish("codex", "v1")
+        run.post("v1", verdict(head, "REVISE", "1/1") + review_blocking)
+        run.post("q1", qa_report(head, "FAIL", body=_qa_fail_body(failed), cause="product"))
+        run.poll(3)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("capped",)]
+    return run
 
-    named = _capped_two_scenarios(tmp_path / "named")
+
+def test_capped_and_stalled_qa_overrule_scopes_scenario_and_rejects_head_move(tmp_path: Path) -> None:
+    named = _capped_qa_stop(tmp_path / "named", ["qa-1", "qa-2"])
     named.post("go-qa1", OVERRULE_GO.replace("q2", "q1"))
     named.now[0] += 3600
     named.poll()
@@ -242,7 +272,7 @@ def test_capped_and_stalled_qa_overrule_scopes_scenario_and_rejects_head_move(tm
         ("1" * 40, "q1", "qa-1")
     ]
 
-    unnamed = _capped_two_scenarios(tmp_path / "unnamed")
+    unnamed = _capped_qa_stop(tmp_path / "unnamed", ["qa-1", "qa-2"])
     unnamed.post(
         "go-unnamed",
         "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
@@ -260,39 +290,102 @@ def test_capped_and_stalled_qa_overrule_scopes_scenario_and_rejects_head_move(tm
     assert moved.rows("SELECT * FROM qa_overrules") == []
 
 
-def test_capped_mixed_stop_records_only_overruled_qa_finding(tmp_path: Path) -> None:
-    def _parked_mixed_cap(root: Path) -> Harness:
-        run = Harness(root, blocking())
-        run.thread.base = dataclasses.replace(
-            run.thread.base,
-            factory=dataclasses.replace(run.thread.base.factory, rounds_high=1),
-        )
-        head = "1" * 40
-        run.post("r1", ready(head, "1/1", body=scenarios("qa-1", "qa-2")), head=head)
-        run.poll()
-        run.finish("codex", "v1")
-        revise_body = verdict(head, "REVISE", "1/1") + "- [blocking] f-1: fix validation.\n"
-        run.post("v1", revise_body)
-        run.post("q1", qa_report(head, "FAIL", body=_qa_fail_body(["qa-1"]), cause="product"))
-        run.poll(3)
-        assert run.rows("SELECT workflow_state FROM ticket_state") == [("capped",)]
-        return run
+@pytest.mark.parametrize(
+    "body",
+    [
+        "/go\nOverrule the finding: qa-1 only. Keep qa-2 blocking.",
+        (
+            "<!-- orch:v1 kind=go from=approver role=approver state=building -->\n\n"
+            "**Option**\nOverrule the finding\n\n"
+            "**Max's words** (Max 2026-12-15 8:00 PM ET)\n"
+            "> qa-1 only. Keep qa-2 blocking.\n"
+        ),
+        (
+            "<!-- orch:v1 kind=go from=approver role=approver state=building -->\n\n"
+            "**Max's words** (Max 2026-12-15 8:00 PM ET)\n"
+            "> Overrule the finding: qa-1 only. Keep qa-2 blocking.\n"
+        ),
+        (
+            "<!-- orch:v1 kind=go from=approver role=approver state=building -->\n\n"
+            "**Option**\nOverrule the finding\n\n"
+            "**Max's words** (Max 2026-12-15 8:00 PM ET)\n"
+            "> Target: qa-1\n"
+            "> Keep qa-2 blocking.\n"
+        ),
+    ],
+)
+def test_overrule_parses_explicit_target_separately_from_explanation(tmp_path: Path, body: str) -> None:
+    run = _capped_qa_stop(tmp_path / "capped", ["qa-1", "qa-2"])
+    run.post("go-qa1", body)
+    run.now[0] += 3600
+    run.poll()
+    assert run.rows("SELECT head, report_id, scenario_id FROM qa_overrules") == [
+        ("1" * 40, "q1", "qa-1")
+    ]
 
-    review_overrule = _parked_mixed_cap(tmp_path / "review-only")
-    review_overrule.post(
-        "go-f1",
-        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
-        "Overrule the finding: f-1.\n",
+    stalled = _parked_qa_stalled(
+        tmp_path / "stalled",
+        rounds=(("qa-3",), ("qa-4",), ("qa-1", "qa-2")),
+        all_scenarios=("qa-1", "qa-2", "qa-3", "qa-4"),
     )
+    stalled.post("go-qa1", body)
+    stalled.now[0] += 3600
+    stalled.poll()
+    assert stalled.rows("SELECT head, report_id, scenario_id FROM qa_overrules") == [
+        (HEAD_3, "q3", "qa-1")
+    ]
+
+
+def test_overrule_explanation_ids_do_not_select_untargeted_scenarios(tmp_path: Path) -> None:
+    prose_only = _capped_qa_stop(tmp_path / "prose-only", ["qa-1", "qa-2"])
+    prose_only.post("go-prose", "/go\nOverrule the finding: accept this, keep qa-2 blocking.")
+    prose_only.now[0] += 3600
+    prose_only.poll()
+    assert prose_only.rows("SELECT * FROM qa_overrules") == []
+
+    subject_clause = _capped_qa_stop(tmp_path / "subject-clause", ["qa-1", "qa-2"])
+    subject_clause.post("go-clause", "/go\nOverrule the finding: qa-2 stays blocking.")
+    subject_clause.now[0] += 3600
+    subject_clause.poll()
+    assert subject_clause.rows("SELECT * FROM qa_overrules") == []
+
+    other_target = _capped_qa_stop(tmp_path / "other-target", ["qa-1"])
+    other_target.post("go-other", "/go\nOverrule the finding: qa-2 only. Keep qa-1 blocking.")
+    other_target.now[0] += 3600
+    other_target.poll()
+    assert other_target.rows("SELECT * FROM qa_overrules") == []
+
+    repeat_other = _parked_qa_repeat(tmp_path / "repeat-other", round1_failed=("qa-1",), round2_failed=("qa-1",))
+    repeat_other.post("go-repeat-other", "/go\nOverrule the finding: f-1 only. Keep qa-1 blocking.")
+    repeat_other.poll()
+    assert repeat_other.rows("SELECT * FROM qa_overrules") == []
+
+    both_targeted = _capped_qa_stop(tmp_path / "both-targeted", ["qa-1", "qa-2"])
+    both_targeted.post("go-both", "/go\nOverrule the finding: qa-1 and qa-2. Both are acceptable.")
+    both_targeted.now[0] += 3600
+    both_targeted.poll()
+    assert both_targeted.rows("SELECT head, report_id, scenario_id FROM qa_overrules ORDER BY scenario_id") == [
+        ("1" * 40, "q1", "qa-1"),
+        ("1" * 40, "q1", "qa-2"),
+    ]
+
+
+def test_capped_mixed_stop_records_only_overruled_qa_finding(tmp_path: Path) -> None:
+    review_overrule = _capped_qa_stop(
+        tmp_path / "review-only", ["qa-1"], review_blocking="- [blocking] f-1: fix validation.\n"
+    )
+    review_overrule.post("go-f1", "/go\nOverrule the finding: f-1 only. Keep qa-1 blocking.")
     review_overrule.now[0] += 3600
     review_overrule.poll()
     assert review_overrule.rows("SELECT * FROM qa_overrules") == []
 
-    qa_overrule = _parked_mixed_cap(tmp_path / "qa-named")
+    qa_overrule = _capped_qa_stop(
+        tmp_path / "qa-named", ["qa-1"], review_blocking="- [blocking] f-1: fix validation.\n"
+    )
     qa_overrule.post(
         "go-qa1",
         "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
-        "Overrule the finding: qa-1.\n",
+        "Overrule the finding: qa-1. Keep f-1 blocking.\n",
     )
     qa_overrule.now[0] += 3600
     qa_overrule.poll()

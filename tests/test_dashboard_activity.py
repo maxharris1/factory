@@ -180,6 +180,27 @@ def test_a_verdict_carries_the_time_its_qa_waiver_recorded(tmp_path: Path) -> No
     assert verdicts == {"42": None}
 
 
+def test_a_verdict_carries_the_time_its_qa_overrule_recorded(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO qa_overrules (repo, ticket_id, head, report_id, scenario_id, "
+            "verdict_id, comment_id, author, overruled_at) "
+            "VALUES ('MaxHarris1/Cleffy', '42', '0123456789abcdef0123456789abcdef01234567', "
+            "'q-42', 'qa-1', 'v-42', 'go-42', 'maxharris1', ?)",
+            (NOW - 18,))
+        _handled(connection, ("maxharris1/cleffy", "42", "go-42", "overruled-finding"))
+    verdicts = {row["ticket_id"]: row["age_seconds"]
+                for row in collect_snapshot(db, log, now=NOW)["poller"]["verdicts"]}
+    assert verdicts == {"42": 18}
+
+    with sqlite3.connect(db) as connection:
+        connection.execute("DROP TABLE qa_overrules")
+    verdicts = {row["ticket_id"]: row["age_seconds"]
+                for row in collect_snapshot(db, log, now=NOW)["poller"]["verdicts"]}
+    assert verdicts == {"42": None}
+
+
 def test_every_table_that_times_a_comment_feeds_the_verdict_time(tmp_path: Path) -> None:
     db, _ = seeded(tmp_path)
     timed = set()
