@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import socket
@@ -5,6 +6,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -596,3 +598,72 @@ def test_rehearsal_runbook_distinguishes_offline_pass_from_live_readiness():
         "exit 2",
     ):
         assert required.lower() in text.lower(), f"runbook missing {required!r}"
+
+
+def _doubles_with_failures(failing: tuple[str, ...], reverse: bool):
+    def factory(fixture):
+        doubles = tuple(
+            rehearsal.local_double(harness, verdict, mode="empty_stream" if harness in failing else "ok")
+            for harness, verdict in (("claude", "block"), ("codex", "approve"))
+        )
+        return doubles[::-1] if reverse else doubles
+
+    return factory
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["claude-first", "codex-first"])
+@pytest.mark.parametrize("failing", [(), ("codex",), ("claude",), ("claude", "codex")],
+                         ids=["two-completed", "claude-completed", "codex-completed", "none-completed"])
+def test_repeat_reuse_is_judged_by_reservations_not_completed_responses(tmp_path, failing, reverse):
+    report = rehearsal.rehearse(tmp_path / "fixture", adapter_factory=_doubles_with_failures(failing, reverse))
+    repeat = report["negative_outcomes"]["repeat_run"]
+    assert report["controls"]["repeat_run"] is True
+    assert (repeat["original_reservations"], repeat["duplicate_skips"]) == (2, 2)
+    assert repeat["new_reservations"] == repeat["extra_adapter_calls"] == 0
+    assert repeat["ledger_unchanged"] is True and repeat["spent_usd_delta"] == 0.0
+    assert repeat["synthesized_judgment"] is False
+    assert report["controls"]["nonreturn"] is True
+    assert (report["counts"]["completed"], report["counts"]["failed"]) == (2 - len(failing), len(failing))
+    if failing:
+        assert report["status"] == "failed"
+        assert "both_adapter_paths" in report["failure_reasons"]
+        assert "repeat_run" not in report["failure_reasons"]
+    else:
+        assert report["status"] == "passed", report["failure_reasons"]
+
+
+def test_repeat_control_fails_without_original_reservations(tmp_path):
+    report = rehearsal.rehearse(tmp_path / "fixture", adapter_factory=lambda fixture: ())
+    repeat = report["negative_outcomes"]["repeat_run"]
+    assert repeat["original_reservations"] == repeat["duplicate_skips"] == repeat["new_reservations"] == 0
+    assert report["controls"]["repeat_run"] is False and "repeat_run" in report["failure_reasons"]
+
+
+@pytest.mark.parametrize("tamper", [None, "adapter_call", "ledger_append", "extra_reservation"])
+def test_repeat_control_fails_when_the_repeat_launches_or_writes(tmp_path, monkeypatch, tamper):
+    fixture = rehearsal.build_fixture(tmp_path / "fixture")
+    inputs = fixture.inputs()
+    reviewer_pilot.preview(**inputs).pin(fixture.private)
+    adapters = rehearsal.local_doubles(fixture)
+    primary = reviewer_pilot.run(**inputs, directory=fixture.private, adapters=adapters, launch=True,
+                                 capacity=lambda: True)
+    ledger = fixture.private / "ledger.jsonl"
+    ledger_before = ledger.read_bytes()
+    run = reviewer_pilot.run
+
+    def misbehaving_repeat(*args, adapters, **kwargs):
+        result = run(*args, adapters=adapters, **kwargs)
+        if tamper == "adapter_call":
+            with contextlib.suppress(AttributeError):
+                adapters[0].review(SimpleNamespace(payload="{}"))
+        elif tamper == "ledger_append":
+            ledger.write_bytes(ledger.read_bytes() + b'{"event":"note"}\n')
+        elif tamper == "extra_reservation":
+            ledger.write_bytes(ledger.read_bytes() + b'{"case_id":"extra","event":"reserve"}\n')
+        return result
+
+    monkeypatch.setattr(rehearsal.reviewer_pilot, "run", misbehaving_repeat)
+    passed, outcome = rehearsal._check_repeat_run(
+        fixture, inputs, adapters, primary, ledger_before, rehearsal._ledger_events(fixture.private),
+    )
+    assert passed is (tamper is None), outcome
