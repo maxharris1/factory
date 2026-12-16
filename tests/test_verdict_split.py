@@ -32,6 +32,7 @@ RULE_MODULE = {
     "_finish_revise": "t3",
     "_t3_unsat": "t3",
     "_criterion_text": "t3",
+    "_current_revise_round": "t3",
     "_revise_ci_gate": "t3",
     "_convergence": "repeat",
     "_accepted_revises": "repeat",
