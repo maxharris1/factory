@@ -4,6 +4,7 @@ import dataclasses
 import math
 import re
 from dataclasses import replace
+from collections.abc import Mapping
 from operator import attrgetter
 
 import pytest
@@ -445,3 +446,320 @@ def test_limits_require_bounded_positive_integers() -> None:
 def test_shared_values_require_matching_types(left, right) -> None:
     result = readiness._check_same("limits.timeout_seconds", {"claude-cloud": left, "cursor-cloud": right})
     assert_refusal(result, "field_mismatch", "limits.timeout_seconds", "pair")
+
+
+PROVIDERS = readiness.TRIAL_PROVIDERS
+CLAUDE, CURSOR = PROVIDERS
+SIMULATED = "simulated_or_unknown_receipt"
+UNKNOWN = "unknown_provider"
+DOCKER = "local-docker"
+
+
+def assert_no_authority(report: PairReadinessReport) -> None:
+    assert report.pair_enabled is False
+    assert report.launch_allowed is False
+    assert report.gate_effect == "none"
+    assert report.default_launches == 0
+
+
+def check(receipts, **kwargs) -> PairReadinessReport:
+    kwargs.setdefault("now", FIXTURE_NOW)
+    report = readiness.check_pair_readiness(receipts, **kwargs)
+    assert_no_authority(report)
+    for refusal in report.refusals:
+        assert refusal == readiness._refusal(refusal.code, refusal.field, refusal.provider)
+    return report
+
+
+def refusal(code: str, field: str, provider: str) -> ReadinessRefusal:
+    return ReadinessRefusal(code, field, provider, safe_reason(code, field, provider))
+
+
+def live_receipt(provider: str, **changes) -> ArmReadinessReceipt:
+    return fixture_receipt(provider, **{"origin": "live", "env_manifest": {"origin": "dispatched"}, **changes})
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        lambda pair: pair,
+        lambda pair: list(pair.values()),
+        lambda pair: tuple(pair.values()),
+        lambda pair: list(reversed(pair.values())),
+        lambda pair: dict(reversed(pair.items())),
+    ],
+    ids=["mapping", "list", "tuple", "reversed-list", "reversed-mapping"],
+)
+def test_fixture_pair_passes_in_both_forms(form) -> None:
+    report = check(form(fixture_pair()), target="fixture")
+
+    assert report == PairReadinessReport(
+        capable=True,
+        target="fixture",
+        live_qualified=False,
+        revision="b" * 40,
+        fixture_digest="c" * 64,
+        providers=PROVIDERS,
+        refusals=(),
+    )
+    assert "check_pair_readiness" in readiness.__all__
+
+
+def test_rehearsal_manifest_passes_fixture_target() -> None:
+    report = check(fixture_pair(env_manifest={"origin": "rehearsal"}), target="fixture")
+    assert report.capable is True
+
+
+def test_live_pair_qualifies_without_authority() -> None:
+    report = check([live_receipt(p) for p in PROVIDERS])
+    assert (report.capable, report.target, report.live_qualified) == (True, "live", True)
+    assert report.refusals == ()
+
+
+def test_default_target_refuses_fixture_pair() -> None:
+    report = check(fixture_pair())
+
+    assert (report.capable, report.target, report.live_qualified) == (False, "live", False)
+    assert (report.revision, report.fixture_digest) == (None, None)
+    assert report.providers == PROVIDERS
+    assert report.refusals == tuple(
+        refusal(SIMULATED, field, p) for p in PROVIDERS for field in ("origin", "env_manifest.origin")
+    )
+
+
+@pytest.mark.parametrize(
+    "target, changes, expected",
+    [
+        ("live", {"origin": "live", "env_manifest": {"origin": "rehearsal"}}, [(SIMULATED, "env_manifest.origin")]),
+        ("live", {"origin": "live", "env_manifest": {"origin": "fixture"}}, [(SIMULATED, "env_manifest.origin")]),
+        ("live", {"origin": "live", "env_manifest": {"origin": "other"}}, [(SIMULATED, "env_manifest.origin")]),
+        ("live", {"origin": "live", "env_manifest": {"origin": ["dispatched"]}}, [(SIMULATED, "env_manifest.origin")]),
+        ("live", {"origin": "rehearsal"}, [(SIMULATED, "origin")]),
+        ("live", {"origin": "other"}, [(SIMULATED, "origin")]),
+        ("live", {"origin": ["live"]}, [(SIMULATED, "origin")]),
+        ("live", {"origin": 1}, [(SIMULATED, "origin")]),
+        ("live", {"origin": None}, [("missing_field", "origin")]),
+        ("live", {"env_manifest": None}, [("missing_field", "env_manifest")]),
+        ("live", {"env_manifest": [("origin", "dispatched")]}, [("invalid_field", "env_manifest")]),
+        ("live", {"env_manifest": {}}, [("missing_field", "env_manifest.origin")]),
+        ("live", {"env_manifest": {"origin": None}}, [("missing_field", "env_manifest.origin")]),
+        ("fixture", {"origin": "live"}, [("invalid_field", "origin")]),
+        ("fixture", {"origin": "rehearsal"}, [(SIMULATED, "origin")]),
+        ("fixture", {"env_manifest": {"origin": "dispatched"}}, [(SIMULATED, "env_manifest.origin")]),
+    ],
+)
+def test_origin_gate_refuses(target, changes, expected) -> None:
+    clean = fixture_receipt(CLAUDE) if target == "fixture" else live_receipt(CLAUDE)
+    changed = (fixture_receipt if target == "fixture" else live_receipt)(CURSOR, **changes)
+
+    report = check({CLAUDE: clean, CURSOR: changed}, target=target)
+
+    assert (report.capable, report.live_qualified, report.revision) == (False, False, None)
+    assert report.refusals == tuple(refusal(code, field, CURSOR) for code, field in expected)
+
+
+@pytest.mark.parametrize("max_age", [readiness.DEFAULT_MAX_AGE_SECONDS, 0])
+@pytest.mark.parametrize(
+    "recorded_at, code",
+    [
+        (lambda age: FIXTURE_NOW - age, None),
+        (lambda age: FIXTURE_NOW - age - 1e-6, "stale_receipt"),
+        (lambda age: FIXTURE_NOW, None),
+        (lambda age: FIXTURE_NOW + 1e-6, "invalid_field"),
+        *[(lambda age, v=v: v, "invalid_field") for v in (math.nan, math.inf, -math.inf, True, "1765800000", 10**400)],
+        (lambda age: None, "missing_field"),
+    ],
+    ids=["boundary", "past-boundary", "now", "future", "nan", "inf", "-inf", "bool", "str", "huge-int", "none"],
+)
+def test_pair_freshness_boundaries(max_age, recorded_at, code) -> None:
+    pair = fixture_pair(recorded_at=FIXTURE_NOW)
+    pair[CURSOR] = fixture_receipt(CURSOR, recorded_at=recorded_at(max_age))
+
+    report = check(pair, target="fixture", max_age_seconds=max_age)
+
+    assert report.capable is (code is None)
+    expected = () if code is None else (refusal(code, "recorded_at", CURSOR),)
+    assert report.refusals == expected
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        *[("target", v) for v in ("rehearsal", "LIVE", None, 1, ["live"])],
+        *[("now", v) for v in (math.nan, math.inf, True, 0, -1, "1", None)],
+        *[("max_age_seconds", v) for v in (-1, math.nan, math.inf, True, "60", None)],
+        *[
+            ("expected_providers", v)
+            for v in (
+                list(PROVIDERS),
+                CLAUDE,
+                (CLAUDE,),
+                (CLAUDE, CLAUDE),
+                (CLAUDE, "local-docker"),
+                (),
+                (*PROVIDERS, CLAUDE),
+                ([CLAUDE], CURSOR),
+            )
+        ],
+    ],
+)
+def test_top_level_inputs_refuse(name, value) -> None:
+    kwargs = {"target": "fixture", name: value}
+
+    report = check(fixture_pair(), **kwargs)
+
+    assert report == PairReadinessReport(
+        target="live" if name == "target" else "fixture",
+        refusals=(refusal("invalid_field", name, "pair"),),
+    )
+
+
+def test_expected_providers_order_sets_report_order() -> None:
+    report = check(fixture_pair(), target="fixture", expected_providers=(CURSOR, CLAUDE))
+    assert (report.capable, report.providers) == (True, (CURSOR, CLAUDE))
+
+
+@pytest.mark.parametrize(
+    "receipts, expected",
+    [
+        ({**fixture_pair(), DOCKER: fixture_receipt(DOCKER)}, [("invalid_provider", "receipts", DOCKER)]),
+        ({**fixture_pair(), "other-cloud": fixture_receipt(CLAUDE)}, [("invalid_provider", "receipts", UNKNOWN)]),
+        ({**fixture_pair(), 7: None}, [("invalid_provider", "receipts", UNKNOWN)]),
+        ({CLAUDE: fixture_receipt(CLAUDE), CURSOR: None}, [("missing_field", "receipts", CURSOR)]),
+        ({CLAUDE: fixture_receipt(CLAUDE), CURSOR: {"provider": CURSOR}}, [("invalid_field", "receipts", CURSOR)]),
+        ({CLAUDE: fixture_receipt(CLAUDE), CURSOR: fixture_receipt(CLAUDE)},
+         [("invalid_provider", "provider", CURSOR)]),
+        ({CLAUDE: fixture_receipt(CLAUDE)}, [("missing_field", "receipts", CURSOR)]),
+        ({}, [("missing_field", "receipts", CLAUDE), ("missing_field", "receipts", CURSOR)]),
+        ([*fixture_pair().values(), fixture_receipt(CURSOR)], [("invalid_field", "receipts", CURSOR)]),
+        ([*fixture_pair().values(), {"provider": CURSOR}], [("invalid_field", "receipts", "pair")]),
+        ([*fixture_pair().values(), None], [("invalid_field", "receipts", "pair")]),
+        ([*fixture_pair().values(), fixture_receipt(DOCKER)], [("invalid_provider", "provider", DOCKER)]),
+        ([*fixture_pair().values(), fixture_receipt(["x"])], [("invalid_provider", "provider", UNKNOWN)]),
+        ([fixture_receipt(CLAUDE)], [("missing_field", "receipts", CURSOR)]),
+        ([], [("missing_field", "receipts", CLAUDE), ("missing_field", "receipts", CURSOR)]),
+        *[(value, [("invalid_field", "receipts", "pair")]) for value in ("receipts", b"receipts", None, 7, {CLAUDE})],
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_provider_binding_refuses(receipts, expected) -> None:
+    report = check(receipts, target="fixture")
+
+    assert (report.capable, report.revision, report.fixture_digest) == (False, None, None)
+    assert report.refusals == tuple(refusal(*item) for item in expected)
+
+
+def test_duplicate_does_not_replace_first_binding() -> None:
+    stale = fixture_receipt(CURSOR, recorded_at=FIXTURE_NOW - 10**6)
+    report = check([*fixture_pair().values(), stale], target="fixture")
+
+    assert report.providers == PROVIDERS
+    assert report.refusals == (refusal("invalid_field", "receipts", CURSOR),)
+
+
+class _RepeatedItems(Mapping):
+    def __init__(self, items):
+        self._items = items
+
+    def __getitem__(self, key):
+        return dict(self._items)[key]
+
+    def __iter__(self):
+        return (key for key, _ in self._items)
+
+    def __len__(self):
+        return len(self._items)
+
+    def items(self):
+        return list(self._items)
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        fixture_receipt(CURSOR, recorded_at=FIXTURE_NOW - 10**6),
+        fixture_receipt(CURSOR),
+        None,
+    ],
+    ids=["stale", "fresh", "none"],
+)
+def test_mapping_duplicate_provider_refuses_and_keeps_first_binding(duplicate) -> None:
+    receipts = _RepeatedItems([*fixture_pair().items(), (CURSOR, duplicate)])
+
+    report = check(receipts, target="fixture")
+
+    assert (report.capable, report.providers) == (False, PROVIDERS)
+    assert report.refusals == (refusal("invalid_field", "receipts", CURSOR),)
+
+
+def test_mapping_duplicate_after_refused_first_still_refuses() -> None:
+    receipts = _RepeatedItems([(CLAUDE, fixture_receipt(CLAUDE)), (CURSOR, None), (CURSOR, fixture_receipt(CURSOR))])
+
+    report = check(receipts, target="fixture")
+
+    assert report.capable is False
+    assert report.refusals == (
+        refusal("missing_field", "receipts", CURSOR),
+        refusal("invalid_field", "receipts", CURSOR),
+    )
+
+
+@pytest.mark.parametrize(
+    "field, value, code, refused_field",
+    [
+        *[
+            (name, value, code, name)
+            for name, length in (("revision", 40), ("fixture_digest", 64), ("grading_rules_hash", 64))
+            for value, code in (
+                (None, "missing_field"),
+                ("A" * length, "invalid_field"),
+                ("a" * (length - 1), "invalid_field"),
+            )
+        ],
+        ("limits", None, "missing_field", "limits"),
+        ("limits", {}, "invalid_field", "limits"),
+        ("limits", TrialLimits(readiness.MAX_TIMEOUT_SECONDS + 1), "invalid_field", "limits.timeout_seconds"),
+        ("limits", TrialLimits(timeout_seconds=0), "invalid_field", "limits.timeout_seconds"),
+        ("service_ready", False, "unhealthy_check", "service_ready"),
+        ("service_ready", None, "missing_field", "service_ready"),
+        ("service_ready", 1, "invalid_field", "service_ready"),
+    ],
+)
+def test_pair_arm_field_refuses(field, value, code, refused_field) -> None:
+    pair = fixture_pair()
+    pair[CURSOR] = fixture_receipt(CURSOR, **{field: value})
+
+    report = check(pair, target="fixture")
+
+    assert (report.capable, report.revision, report.fixture_digest) == (False, None, None)
+    assert report.refusals == (refusal(code, refused_field, CURSOR),)
+
+
+def test_capable_pair_withholds_unshared_digests() -> None:
+    pair = fixture_pair()
+    pair[CURSOR] = fixture_receipt(CURSOR, revision="e" * 40)
+
+    report = check(pair, target="fixture")
+
+    assert report.capable is True
+    assert (report.revision, report.fixture_digest) == (None, "c" * 64)
+
+
+@pytest.mark.parametrize("token", _untrusted_tokens(), ids=range(7))
+def test_pair_reasons_scrub_untrusted_text(token: str) -> None:
+    cases = [
+        {**fixture_pair(), token: fixture_receipt(CLAUDE)},
+        [*fixture_pair().values(), fixture_receipt(token)],
+        {CLAUDE: fixture_receipt(CLAUDE), CURSOR: fixture_receipt(token)},
+        fixture_pair(origin=token),
+        fixture_pair(env_manifest={"origin": token}),
+        fixture_pair(revision=token),
+    ]
+    for receipts in cases:
+        report = check(receipts, target="fixture")
+        assert report.refusals
+        for item in report.refusals:
+            for value in (item.code, item.field, item.provider, item.reason):
+                assert token not in value
+                assert not _HOME.search(value)
+            assert redact(item.reason) == item.reason
