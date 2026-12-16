@@ -971,16 +971,42 @@ def _prune(db, run_id: str) -> None:
     db.commit()
 
 
+def _bucket_deleted_6043_shape(db, root: Path, run_id: str) -> Path:
+    folder = run_dir(root, REPO, TICKET, run_id)
+    _lane(folder, 1, {"s-1": "pass"}, ["s-1/after-screenshot.png", "pass-test-output.txt"])
+    files = [{"path": "s-1/after-screenshot.png"}, {"path": "pass-test-output.txt"}]
+    (folder / "lane-1" / "manifest.json").write_text(json.dumps({"files": files}))
+    _run(db, run_id, folder)
+    return folder
+
+
 @pytest.mark.parametrize("pushed_first", [False, True])
-def test_a_pruned_run_reaches_the_pc_as_a_notice_without_its_surviving_files(
+def test_a_bucket_deleted_run_with_its_folder_intact_reaches_the_pc_with_its_surviving_files(
     db, root: Path, tmp_path: Path, pushed_first: bool
 ) -> None:
-    folder = _settled(db, root, "run-1")
-    _cloud_lane_with_a_listed_screenshot(folder)
+    folder = _bucket_deleted_6043_shape(db, root, "run-1")
     if pushed_first:
         _push_evidence(db, root, tmp_path)
-        assert '<img src="run-1/lane-1/qa-1/after-screenshot.png"' in _on_pc(tmp_path)["run-1/index.html"].decode()
     _prune(db, "run-1")
+
+    pc, lines = _push_evidence(db, root, tmp_path)
+
+    on_pc = _on_pc(tmp_path)
+    assert on_pc["run-1/lane-1/s-1/after-screenshot.png"] == (folder / "lane-1/s-1/after-screenshot.png").read_bytes()
+    assert {"run-1/lane-1/pass-test-output.txt", "run-1/lane-1/result.json", "run-1/lane-1/manifest.json"} < set(on_pc)
+    page = on_pc["run-1/index.html"].decode()
+    assert '<img src="run-1/lane-1/s-1/after-screenshot.png"' in page and "Evidence pruned" not in page
+    assert (len(_steps(pc)), lines) == (0 if pushed_first else 1, [])
+
+
+@pytest.mark.parametrize("gone", ["run", "ticket"])
+def test_a_bucket_deleted_run_whose_folder_was_recycled_reaches_the_pc_as_the_pruned_notice(
+    db, root: Path, tmp_path: Path, gone: str
+) -> None:
+    folder = _bucket_deleted_6043_shape(db, root, "run-1")
+    _push_evidence(db, root, tmp_path)
+    _prune(db, "run-1")
+    shutil.rmtree(folder if gone == "run" else folder.parent)
 
     pc, lines = _push_evidence(db, root, tmp_path)
 
@@ -988,17 +1014,33 @@ def test_a_pruned_run_reaches_the_pc_as_a_notice_without_its_surviving_files(
     assert list(on_pc) == ["run-1/index.html"]
     page = on_pc["run-1/index.html"].decode()
     assert "QA run r1 \u00b7 REPORTED on acme/shop#12" in page and "Evidence pruned for this run." in page
-    assert "<img" not in page and "after-screenshot" not in page and str(root) not in page
-    assert (len(_steps(pc)), lines) == (2 if pushed_first else 1, [])
-    assert (folder / "lane-1" / "qa-1" / "after-screenshot.png").is_file()
+    assert "<img" not in page and str(root) not in page
+    assert (len(_steps(pc)), lines) == (2, [])
     assert _steps(_push_evidence(db, root, tmp_path)[0]) == []
 
 
-def test_a_pruned_run_past_the_deadline_leaves_no_old_media_on_the_pc(db, root: Path, tmp_path: Path) -> None:
+def test_a_run_left_with_only_manifests_reaches_the_pc_as_that_notice(db, root: Path, tmp_path: Path) -> None:
+    folder = _bucket_deleted_6043_shape(db, root, "run-1")
+    _push_evidence(db, root, tmp_path)
+    _prune(db, "run-1")
+    shutil.rmtree(folder / "lane-1" / "s-1")
+    (folder / "lane-1" / "pass-test-output.txt").unlink()
+
+    _push_evidence(db, root, tmp_path)
+
+    on_pc = _on_pc(tmp_path)
+    assert list(on_pc) == ["run-1/index.html"]
+    assert "Only manifests remain for this run." in on_pc["run-1/index.html"].decode()
+
+
+def test_a_recycled_bucket_deleted_run_past_the_deadline_leaves_no_old_media_on_the_pc(
+    db, root: Path, tmp_path: Path
+) -> None:
     folder = _settled(db, root, "run-1")
     _cloud_lane_with_a_listed_screenshot(folder)
     _push_evidence(db, root, tmp_path)
     _prune(db, "run-1")
+    shutil.rmtree(folder)
     _closed(db, TICKET, "merged", NOW)
     for n in range(12):
         _settled(db, root, f"run-n{n}", ticket=str(100 + n), started_at=NOW - DAY + n + 1)
