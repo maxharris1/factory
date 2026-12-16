@@ -46,10 +46,22 @@ REPORT_KEYS = (
 )
 
 
+DECISION_COLUMNS = {"repo", "ticket_id", "head", "started_at"}
+READY_COLUMNS = {"repo", "ticket_id", "head", "created_at", "action"}
+WAIVER_COLUMNS = {"repo", "ticket_id", "head"}
+LANE_COLUMNS = {"run_id", "launch_called_at", "reason"}
+LAUNCHED = (
+    "EXISTS (SELECT 1 FROM qa_lanes WHERE qa_lanes.run_id = qa_runs.run_id"
+    " AND qa_lanes.launch_called_at IS NOT NULL"
+    " AND (qa_lanes.reason IS NULL OR qa_lanes.reason NOT LIKE 'launch-failed:%'))"
+)
+
+
 class Snapshot(NamedTuple):
     decisions: list[tuple] | None
     readies: list[tuple] | None
     waivers: list[tuple] | None
+    missing: frozenset[str]
 
 
 def _read(db_path: Path, repo: str) -> Snapshot:
@@ -72,34 +84,35 @@ def _read(db_path: Path, repo: str) -> Snapshot:
 def _query(uri: str, repo: str) -> Snapshot:
     conn = sqlite3.connect(uri, uri=True)
     try:
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         conn.execute("PRAGMA query_only = ON")
+        columns = {
+            table: {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for table in ("qa_runs", "qa_lanes", "jobs", "qa_waivers")
+        }
+        runs = columns["qa_runs"]
+        missing = frozenset(name for name in ("scope", "reason", "patch_id", "state") if name not in runs)
         decisions = None
-        if "qa_runs" in tables:
-            launched = "NULL"
-            if "qa_lanes" in tables:
-                launched = (
-                    "EXISTS (SELECT 1 FROM qa_lanes WHERE qa_lanes.run_id = qa_runs.run_id"
-                    " AND qa_lanes.launch_called_at IS NOT NULL)"
-                )
+        if DECISION_COLUMNS <= runs:
+            launched = LAUNCHED if "run_id" in runs and LANE_COLUMNS <= columns["qa_lanes"] else "NULL"
+            optional = ", ".join(name if name in runs else "NULL" for name in ("scope", "reason", "patch_id", "state"))
             decisions = conn.execute(
-                f"SELECT repo, ticket_id, head, started_at, scope, reason, patch_id, state, {launched}"
+                f"SELECT repo, ticket_id, head, started_at, {optional}, {launched}"
                 " FROM qa_runs WHERE lower(repo) = lower(?)",
                 (repo,),
             ).fetchall()
         readies = None
-        if "jobs" in tables:
+        if READY_COLUMNS <= columns["jobs"]:
             readies = conn.execute(
                 "SELECT repo, ticket_id, head, created_at FROM jobs"
                 " WHERE action = 'review' AND head IS NOT NULL AND lower(repo) = lower(?)",
                 (repo,),
             ).fetchall()
         waivers = None
-        if "qa_waivers" in tables:
+        if WAIVER_COLUMNS <= columns["qa_waivers"]:
             waivers = conn.execute(
                 "SELECT repo, ticket_id, head FROM qa_waivers WHERE lower(repo) = lower(?)", (repo,)
             ).fetchall()
-        return Snapshot(decisions, readies, waivers)
+        return Snapshot(decisions, readies, waivers, missing)
     finally:
         conn.close()
 
@@ -115,10 +128,14 @@ def _by_head(rows: Iterable[tuple]) -> dict[Key, list[tuple]]:
     return {key: sorted(items, key=lambda item: item[0]) for key, items in grouped.items()}
 
 
-def _category(rows: list[tuple]) -> str:
+def _category(rows: list[tuple], missing: frozenset[str]) -> str:
     _, scope, reason, patch_id, _, _ = rows[0]
+    if {"scope", "reason"} & missing:
+        return "scope-unavailable"
     if scope == "none":
         if reason == "qa-no-scenarios":
+            if "patch_id" in missing:
+                return "no-scenarios-unavailable"
             return "no-scenarios-scope-changed" if patch_id else "no-scenarios-diff-unavailable"
         if reason == "qa-not-required":
             return reason
@@ -126,6 +143,8 @@ def _category(rows: list[tuple]) -> str:
             return "carried"
         return "other"
     runs = [row for row in rows if row[1] != "none"]
+    if "state" in missing:
+        return "launch-unavailable"
     if all(state in ("cancelled", "stale") for *_, state, _ in runs):
         return "cancelled"
     if any(launched is None for *_, launched in runs):
@@ -188,7 +207,7 @@ def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) 
     decisions = readies = None
     if snapshot.decisions is not None:
         decisions = _by_head(snapshot.decisions)
-        in_window = sorted((key, _category(decisions[key])) for key in _in_window(decisions, lo, hi))
+        in_window = sorted((key, _category(decisions[key], snapshot.missing)) for key in _in_window(decisions, lo, hi))
         categories: dict[str, int] = {}
         for _, category in in_window:
             categories[category] = categories.get(category, 0) + 1

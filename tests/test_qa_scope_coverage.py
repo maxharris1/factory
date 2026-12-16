@@ -31,7 +31,7 @@ CREATE TABLE jobs (
 );
 """
 LAUNCH_SCHEMA = """
-CREATE TABLE qa_lanes (lane_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, launch_called_at REAL);
+CREATE TABLE qa_lanes (lane_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, launch_called_at REAL, reason TEXT);
 CREATE TABLE qa_waivers (repo TEXT NOT NULL, ticket_id TEXT NOT NULL, head TEXT NOT NULL);
 """
 
@@ -57,7 +57,7 @@ class Snapshot:
 
     def decision(self, pr: int, head: str, at: float, *, repo: str = REPO, reason: str | None = "qa-not-required",
                  arms: int = 1, patch_id: str | None = None, state: str = "reported",
-                 launched: bool = False) -> None:
+                 launched: bool = False, failed_launch: bool = False) -> None:
         for arm in range(arms):
             scope = "none" if reason is not None else "full"
             run_id = self._id("run")
@@ -68,7 +68,10 @@ class Snapshot:
                  state, reason, self._id("comment"), at + arm),
             )
             if self.launches and scope != "none":
-                self.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?)",
+                if failed_launch:
+                    self.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?, 'launch-failed:LaunchFailed')",
+                                      (self._id("lane"), run_id, at + 4))
+                self.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?, NULL)",
                                   (self._id("lane"), run_id, at + 5 if launched else None))
         self.secrets.append(head)
 
@@ -216,7 +219,8 @@ def test_output_has_no_raw_identifiers(tmp_path: Path, capsys: pytest.CaptureFix
 REPORT_KEYS = {"categories", "decisions", "expected_attempts", "in_window_heads", "join", "unjoined_heads",
                "withheld_heads"}
 CATEGORIES = {"cancelled", "carried", "launch-failed", "launch-unavailable", "launched", "no-scenarios-diff-unavailable",
-              "no-scenarios-scope-changed", "other", "pending", "qa-not-required"}
+              "no-scenarios-scope-changed", "no-scenarios-unavailable", "other", "pending", "qa-not-required",
+              "scope-unavailable"}
 
 
 def _real_schema_snapshot(path: Path) -> Path:
@@ -277,6 +281,8 @@ def test_categories_are_distinct(tmp_path: Path) -> None:
         "cancelled": {"reason": None, "arms": 2, "state": "cancelled"},
         "launched": {"reason": None, "launched": True},
         "launch-failed": {"reason": None},
+        "launched-after-retry": {"reason": None, "failed_launch": True, "launched": True},
+        "launch-failed-explicitly": {"reason": None, "failed_launch": True},
         "pending": {"reason": None, "state": "queued"},
     }
     for pr, (category, kwargs) in enumerate(cases.items(), start=10):
@@ -284,8 +290,9 @@ def test_categories_are_distinct(tmp_path: Path) -> None:
 
     report = _report(snap.close())
 
-    assert report["categories"] == dict.fromkeys(sorted(cases), 1)
-    assert {item["category"] for item in report["in_window_heads"]} == set(cases)
+    expected = {name.removesuffix("-after-retry").removesuffix("-explicitly") for name in cases}
+    assert report["categories"] == dict.fromkeys(sorted(expected), 1) | {"launched": 2, "launch-failed": 2}
+    assert {item["category"] for item in report["in_window_heads"]} == expected
 
 
 def test_missing_join_visible_when_totals_cancel(tmp_path: Path) -> None:
@@ -341,3 +348,77 @@ def test_text_lists_unjoined_heads(tmp_path: Path, capsys: pytest.CaptureFixture
 
     assert "join: ready_and_decision=0, ready_without_decision=1, decision_without_ready=0, waived=0" in out
     assert "  #21 " + _head(21)[:10] + " ready_without_decision" in out
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_failed_cloud_launch_is_not_launched(tmp_path: Path, fail: bool) -> None:
+    from lib.qa_runners import LaunchFailed
+    from tests import test_qa_cloud as qa_cloud
+
+    lab = qa_cloud.Lab(tmp_path, lanes=1, gate="block")
+    qa_cloud._ready_thread(lab)
+    if fail:
+        lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed("bad image"))
+    lab.tick(3)
+    lab.run.post("q1", lab.only_comment())
+    lab.run.poll()
+
+    report = coverage.build_report(lab.run.queue.path, repo=qa_cloud.REPO, since=datetime.fromtimestamp(0, timezone.utc),
+                                   until=datetime.fromtimestamp(2000, timezone.utc))
+
+    assert report["categories"] == {"launch-failed" if fail else "launched": 1}
+
+
+@pytest.mark.parametrize(("table", "column", "categories"), [
+    ("qa_runs", "patch_id", {"launched": 1, "no-scenarios-unavailable": 1, "qa-not-required": 1}),
+    ("qa_runs", "state", {"launch-unavailable": 1, "no-scenarios-diff-unavailable": 1, "qa-not-required": 1}),
+    ("qa_runs", "scope", {"scope-unavailable": 3}),
+    ("qa_lanes", "launch_called_at", {"launch-unavailable": 1, "no-scenarios-diff-unavailable": 1,
+                                      "qa-not-required": 1}),
+    ("qa_lanes", "reason", {"launch-unavailable": 1, "no-scenarios-diff-unavailable": 1, "qa-not-required": 1}),
+])
+def test_missing_column_marks_only_its_evidence_unavailable(tmp_path: Path, table: str, column: str,
+                                                            categories: dict[str, int]) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    snap.decision(30, _head(30), LO + 1, reason="qa-no-scenarios")
+    snap.decision(31, _head(31), LO + 2, reason=None, launched=True)
+    snap.decision(32, _head(32), LO + 3)
+    snap.ready(30, _head(30), LO + 1)
+    snap.ready(33, _head(33), LO + 4)
+    snap.conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+
+    report = _report(snap.close())
+
+    assert report["decisions"] == {"carried_in": 0, "in_window": 3, "after_window": 0}
+    assert report["categories"] == categories
+    assert report["join"] == {"ready_and_decision": 1, "ready_without_decision": 1, "decision_without_ready": 2,
+                              "waived": 0}
+
+
+@pytest.mark.parametrize(("table", "column", "fields"), [
+    ("qa_runs", "started_at", ("decisions", "categories", "join")),
+    ("jobs", "created_at", ("expected_attempts", "join")),
+])
+def test_missing_key_column_reports_its_side_unavailable(tmp_path: Path, table: str, column: str,
+                                                         fields: tuple[str, ...]) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    snap.decision(30, _head(30), LO + 1)
+    snap.ready(30, _head(30), LO + 1)
+    snap.conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+
+    report = _report(snap.close())
+
+    assert {field: report[field] for field in fields} == dict.fromkeys(fields, "unavailable")
+    measured = "expected_attempts" if table == "qa_runs" else "decisions"
+    assert report[measured]["in_window"] == 1
+
+
+def test_missing_waiver_column_reports_waived_unavailable(tmp_path: Path) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    snap.ready(21, _head(21), LO + 3)
+    snap.conn.execute("ALTER TABLE qa_waivers DROP COLUMN head")
+
+    report = _report(snap.close())
+
+    assert report["join"]["waived"] == "unavailable"
+    assert report["join"]["ready_without_decision"] == 1

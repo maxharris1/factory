@@ -40,9 +40,12 @@ env -u ORCH_DB python3 scripts/qa_scope_coverage.py \
 
   A decision that queued a run is classified across all of its rows:
   `cancelled` when every row is cancelled or stale, `launched` when a
-  `qa_lanes` row has `launch_called_at`, `pending` while a row is still queued
-  or running, and `launch-failed` otherwise. Without a `qa_lanes` table, a
-  run that was not cancelled is `launch-unavailable`.
+  `qa_lanes` row has `launch_called_at` and no `launch-failed:` reason,
+  `pending` while a row is still queued or running, and `launch-failed`
+  otherwise. The worker stamps `launch_called_at` before it calls the runner
+  and keeps it on a lane closed as a `launch-failed:` gap, so that lane is a
+  failed launch. A retry lane that launched still makes the decision
+  `launched`.
 - **Join.** `join` reconciles ready heads with decisions key by key, never by
   totals, so a ready with no decision and a decision with no ready both show
   even when the two totals are equal. It counts the in-window keys of either
@@ -50,13 +53,28 @@ env -u ORCH_DB python3 scripts/qa_scope_coverage.py \
   either side may fall outside the interval. `ready_without_decision` is an
   in-window ready with no decision. `decision_without_ready` is an in-window
   decision with no ready. `waived` is a ready with no decision because its
-  head has a `qa_waivers` row, since a waiver skips the decision. Without a
-  `qa_waivers` table, `waived` reads `unavailable` and those readies count as
-  `ready_without_decision`. `unjoined_heads` lists the two unmatched buckets
+  head has a `qa_waivers` row, since a waiver skips the decision. When
+  waivers are unavailable, `waived` reads `unavailable` and those readies
+  count as `ready_without_decision`. `unjoined_heads` lists the two unmatched buckets
   by PR and short head.
-- **Unavailable data.** When the snapshot has no `qa_runs` or no `jobs` table,
-  the matching fields read `unavailable`, never `0`. `join` and
-  `unjoined_heads` need both tables.
+- **Unavailable data.** The reader checks each table's columns before it
+  queries, and a missing column makes only the evidence it carries
+  unavailable, never `0`:
+  - With no `qa_runs` table, or no `repo`, `ticket_id`, `head` or
+    `started_at` column, the decision fields read `unavailable`. With no
+    `jobs` table, or no `repo`, `ticket_id`, `head`, `created_at` or `action`
+    column, `expected_attempts` reads `unavailable`. `join` and
+    `unjoined_heads` need both sides.
+  - Without `scope` or `reason`, every decision is `scope-unavailable`.
+  - Without `patch_id`, a `qa-no-scenarios` decision is
+    `no-scenarios-unavailable`.
+  - Without the `qa_runs` `state` or `run_id` column, or a `qa_lanes` table
+    with `run_id`, `launch_called_at` and `reason`, a decision that queued a
+    run is `launch-unavailable`.
+  - Without a `qa_waivers` table with `repo`, `ticket_id` and `head`, `waived`
+    reads `unavailable`.
+
+  Decision counts, the other categories and the join stay measured.
 
 ## Read-only and redaction contract
 
