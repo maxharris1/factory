@@ -74,6 +74,10 @@ floors, noninferiority margin, minimum useful difference and planning assumption
 with [`criteria_from_mapping`](../lib/qa_provider_eval.py). Save the criteria,
 their digest and the result of `prospective_sample_budget` together. The digest
 identifies the inputs. Keep the dated record to establish when they were fixed.
+The [evaluation CLI](../scripts/qa_provider_eval.py) exposes `budget` before
+collection and `report` for replay. Pass the saved digest to `--frozen-digest`
+to detect criteria changes. The [replay tests](../tests/test_qa_provider_eval.py)
+compare SQLite and fixture output and check that the source files stay unchanged.
 
 Plan equal arms for two rates, first-assignment return and evidence-backed
 accuracy. For each baseline, use the minimum useful difference in the direction
