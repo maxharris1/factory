@@ -2326,6 +2326,7 @@ def test_refresh_restores_previous_handler_on_restart_and_postcheck_failure(
     "stage",
     "meta",
     "backup-copy",
+    "changed-before-backup",
     "changed-during-staging",
     "backup-rename",
     "swap",
@@ -2353,6 +2354,8 @@ def test_refresh_fault_before_replacement_preserves_handler(
         extra_env["TMPDIR"] = str(stale.root / "missing-tmp" if os.access(ro_tmp, os.W_OK) else ro_tmp)
     elif fault == "backup-copy":
         _install_cat_fault(node, node.installed_app, "fail")
+    elif fault == "changed-before-backup":
+        _install_chmod_rewrite(node, "*.staged.*", node.installed_app, external_edit)
     elif fault == "changed-during-staging":
         _install_chmod_rewrite(node, "*.copy.*", node.installed_app, external_edit)
     elif fault == "backup-rename":
@@ -2372,19 +2375,24 @@ def test_refresh_fault_before_replacement_preserves_handler(
         "stage": "refresh failed at stage:",
         "meta": "refresh failed at stage:",
         "backup-copy": "refresh failed at backup:",
+        "changed-before-backup": f"refresh failed at backup: cannot copy {node.installed_app}",
         "backup-rename": "refresh failed at backup:",
         "changed-during-staging": f"refresh failed at swap: {node.installed_app} changed during staging",
         "swap": f"refresh failed at swap: cannot replace {node.installed_app}",
     }[fault]
     assert expected_prefix in result.stderr, result.stderr
-    assert f"previous handler {old} unchanged; {HTTP_UNIT} not restarted" in result.stderr, result.stderr
-    if fault == "changed-during-staging":
+    changed = fault in ("changed-before-backup", "changed-during-staging")
+    assert (f"previous handler {old} unchanged" in result.stderr) == (node.installed_app.read_bytes() == STALE)
+    if changed:
+        assert "unchanged" not in result.stderr, result.stderr
+        assert f"refresh skipped replacement; {HTTP_UNIT} not restarted" in result.stderr, result.stderr
         assert node.installed_app.read_bytes() == external_edit
     else:
+        assert f"previous handler {old} unchanged; {HTTP_UNIT} not restarted" in result.stderr, result.stderr
         assert node.installed_app.read_bytes() == STALE
         assert node.installed_app.stat().st_ino == old_inode
         assert _permissions(node.installed_app) == permissions
-    if fault in ("stage", "meta", "backup-copy", "backup-rename"):
+    if fault in ("stage", "meta", "backup-copy", "changed-before-backup", "backup-rename"):
         assert previous.read_bytes() == prior_previous
     else:
         assert previous.read_bytes() == STALE

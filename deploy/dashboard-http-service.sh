@@ -821,8 +821,13 @@ restore_previous() {
 }
 
 fail_before_swap() {
-    echo "refresh failed at $1: $2" >&2
-    echo "previous handler ${PF_INSTALLED:0:12} unchanged; ${HTTP_UNIT} not restarted" >&2
+    local step="$1" reason="$2" matched="${3:-}"
+    echo "refresh failed at ${step}: ${reason}" >&2
+    if [[ "$matched" != no ]] && { [[ "$matched" == yes ]] || handler_matches "$PF_DEST" "$PF_INSTALLED"; }; then
+        echo "previous handler ${PF_INSTALLED:0:12} unchanged; ${HTTP_UNIT} not restarted" >&2
+    else
+        echo "refresh skipped replacement; ${HTTP_UNIT} not restarted" >&2
+    fi
 }
 
 refresh() (
@@ -872,14 +877,14 @@ refresh() (
         return 1
     fi
     if ! handler_matches "$PF_DEST" "$PF_INSTALLED"; then
-        fail_before_swap swap "${PF_DEST} changed during staging"
+        fail_before_swap swap "${PF_DEST} changed during staging" no
         return 1
     fi
     if ! mv -fT -- "$staged" "$PF_DEST"; then
         step=swap
         reason="cannot replace ${PF_DEST}"
         if handler_matches "$PF_DEST" "$PF_INSTALLED"; then
-            fail_before_swap "$step" "$reason"
+            fail_before_swap "$step" "$reason" yes
             return 1
         fi
     elif restart_and_verify "$approved"; then
