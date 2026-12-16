@@ -1557,3 +1557,74 @@ def test_boot_starts_the_lane_promptly_when_nothing_answers(tmp_path: Path, runn
         boot.wait()
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
+
+
+_RESET_DIAL = (
+    '#!/bin/bash\n'
+    '[ "$3" = dial ] || exec "$REAL_BASH" "$@"\n'
+    '[ -s "$LANE" ] || exit 1\n'
+    'printf "%s 127.0.0.1:40000 127.0.0.1:%s\\n" $$ "$PORT" > "$CONNS"\n'
+    'printf "%s 127.0.0.1:%s 127.0.0.1:40000\\n" "$(cat "$LANE")" "$PORT" >> "$CONNS"\n'
+    'while IFS= read -r line && [ "$line" != $\'\\r\' ]; do :; done\n'
+    'printf "%b" "$RESPONSE"\n'
+    'exit 1\n'
+)
+
+
+@pytest.mark.parametrize(("response", "ready"), [
+    ("HTTP/1.0 200 OK\\r\\nContent-Length: 20\\r\\n\\r\\n" + "x" * 20, True),
+    ("HTTP/1.0 200 OK\\r\\nContent-Length: 20\\r\\n\\r\\nxx", False),
+    ("HTTP/1.0 200 OK\\r\\n\\r\\nok", False),
+])
+def test_boot_probe_handles_reset_after_declared_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: str, ready: bool,
+) -> None:
+    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 2)
+    with _probe(tmp_path, "ss") as probe:
+        (tmp_path / "fake" / "bash").write_text(_RESET_DIAL)
+        (tmp_path / "fake" / "bash").chmod(0o755)
+        probe.env["RESPONSE"] = response
+        facts, block = _probe_brief(probe)
+        block = block.replace("r=1; i=0;", "sleep 0.1; r=1; i=0;", 1)
+        booted = _run_probe_boot(probe, facts, block)
+
+        if ready:
+            assert booted.returncode == 0 and "boot_seconds" in booted.stdout, booted
+        else:
+            assert booted.returncode == 1 and "no answer within 2 seconds" in booted.stderr, booted
+
+
+_SINGLE_RECV_UNDELIMITED_LANE = (
+    "import socket, sys\n"
+    "s = socket.socket()\n"
+    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+    "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(8)\n"
+    "while True:\n"
+    "    c, _ = s.accept()\n"
+    "    req = c.recv(4096)\n"
+    "    if not req.endswith(b'\\r\\n\\r\\n'): c.close(); sys.exit(7)\n"
+    "    c.sendall(b'HTTP/1.0 200 OK\\r\\n\\r\\nok'); c.close()\n"
+)
+
+
+def test_boot_probe_sends_request_atomically_to_single_recv_lane(tmp_path: Path) -> None:
+    if not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("no listener backend here")
+    port, pid = free_port(), tmp_path / "lane.pid"
+    (tmp_path / "lane.py").write_text(_SINGLE_RECV_UNDELIMITED_LANE)
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://127.0.0.1:{port}/",
+        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port}",
+    ))
+    (tmp_path / "wt").mkdir()
+    block = brief_block(render_qa_brief(facts, "claude-cloud"), "Boot")
+    paths, env = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, recording_env(tmp_path)
+    try:
+        booted = run_script(block, tmp_path / "wt", paths, env=env, timeout=30)
+        assert booted.returncode == 0 and "boot_seconds" in booted.stdout, booted
+        for _ in range(5):
+            reused = run_script(block, tmp_path / "wt", paths, env=env, timeout=30)
+            assert reused.returncode == 0 and "reused" in reused.stdout, reused
+    finally:
+        with suppress(FileNotFoundError, ValueError, ProcessLookupError):
+            os.killpg(int(pid.read_text()), 9)
