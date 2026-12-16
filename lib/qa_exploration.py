@@ -9,7 +9,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
@@ -410,6 +410,7 @@ def parse_record(
     minutes: int,
     expected_reset: str | None,
     resolve_artifact: Callable[[object], str | None],
+    deduplicate_probes: bool = False,
 ) -> Exploration | Refused:
     if (data.get("run_id"), _count(data.get("lane")), data.get("commit")) != (run_id, lane, commit):
         return Refused("record is for another run, lane or commit")
@@ -424,12 +425,18 @@ def parse_record(
     ):
         return Refused("malformed exploration record")
     valid: list[Observation] = []
+    seen_probes: set[str] = set()
     dropped_out_of_charter = 0
     for entry in raw_observations:
         parsed = _parse_observation(entry, allowed, resolve_artifact)
         if parsed is None:
             dropped_out_of_charter += 1
+        elif deduplicate_probes and parsed.probe in seen_probes:
+            dropped_out_of_charter += 1
         else:
+            if deduplicate_probes:
+                seen_probes.add(parsed.probe)
+                parsed = replace(parsed, artifacts=tuple(dict.fromkeys(parsed.artifacts)))
             valid.append(parsed)
     kept = tuple(valid[:actions])
     dropped_over_budget = len(valid) - len(kept)

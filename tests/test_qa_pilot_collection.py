@@ -1,0 +1,531 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from lib import cli, qa_cloud, qa_exploration
+from lib.factory_md import load_factory_md
+from lib.handoff import parse_comment
+from lib.orch_yml import load_orch_yml
+from lib.qa_cloud import Detail, ExplorationBinding, decide, exploration_status
+from lib.qa_runners import Runner
+from lib.queue import job_from_row
+from tests.qa_fakes import FakeRunner
+from tests.regenerate_brief_snapshots import BASE_COMMIT
+from tests.test_factory_md import VALID, write_factory
+from tests.test_qa_pilot_worker import (
+    _ADVISORY,
+    _DISPATCH_EXPLORE,
+    _RowsPage,
+    _RuntimeHarness,
+    _finish_mandatory_result,
+    _no_pilot_baseline,
+    _run_delivered_command,
+    page as page,
+    server as server,
+)
+
+_UNTRUSTED_CASES = [
+    ("revision", "stale measurement (revision)"),
+    ("runner", "stale measurement (runner)"),
+    ("attempt", "stale measurement (attempt)"),
+    ("missing-measurement", "no post-boot receipt"),
+    ("missing-receipt", "no post-boot receipt"),
+    ("proof-changed", "required proof changed during exploration"),
+    ("malformed-record", "malformed exploration record"),
+    ("foreign-run", "record is for another run, lane or commit"),
+    ("out-of-scope-probe", "dropped: 1 out-of-charter"),
+    ("artifact-outside-exploration", "artifact outside exploration"),
+    ("old-bundle-without-receipt", "no post-boot receipt"),
+]
+
+
+@pytest.mark.parametrize(("case", "expected"), _UNTRUSTED_CASES, ids=[item[0] for item in _UNTRUSTED_CASES])
+def test_untrusted_exploration_inputs_cannot_add_findings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+    page: _RowsPage,
+    case: str,
+    expected: str,
+) -> None:
+    _, control_header = _no_pilot_baseline(tmp_path, server, page)
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page)
+    detail = fx.enqueue()
+    fx.worker.tick()
+
+    [lane] = fx.runners["claude-cloud"].launched
+    [row] = fx.rows()
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder)
+
+    if case != "missing-measurement":
+        fx.seed_lane(row.lane_id)
+        _run_delivered_command(lane.brief, folder)
+
+    measurement_path = folder / "exploration/measurement.json"
+    record_path = folder / qa_exploration.RECORD
+
+    if case in ("revision", "runner", "attempt"):
+        measurement = json.loads(measurement_path.read_bytes())
+        measurement["receipt"]["binding"][case] = {
+            "revision": BASE_COMMIT,
+            "runner": "cursor-cloud",
+            "attempt": 2,
+        }[case]
+        measurement_path.write_text(json.dumps(measurement), encoding="utf-8")
+    elif case == "missing-receipt":
+        measurement = json.loads(measurement_path.read_bytes())
+        measurement["receipt"] = None
+        measurement_path.write_text(json.dumps(measurement), encoding="utf-8")
+    elif case == "proof-changed":
+        measurement = json.loads(measurement_path.read_bytes())
+        measurement["investigation"]["artifacts_intact"] = False
+        measurement_path.write_text(json.dumps(measurement), encoding="utf-8")
+    elif case == "malformed-record":
+        record_path.write_bytes(b'{"observations":')
+    elif case == "foreign-run":
+        record = json.loads(record_path.read_bytes())
+        record["run_id"] = "qa-run-foreign"
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+    elif case == "out-of-scope-probe":
+        record = json.loads(record_path.read_bytes())
+        record["observations"][0]["probe"] = "unlisted-probe"
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+    elif case == "artifact-outside-exploration":
+        record = json.loads(record_path.read_bytes())
+        record["observations"][0]["artifacts"] = ["../result.json"]
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+    elif case == "old-bundle-without-receipt":
+        measurement_path.unlink()
+
+    fields, body = _finish_mandatory_result(fx, detail, row, folder, "PASS")
+    assert fields == control_header
+    assert decide(fx.rows(), Detail.of(detail)).result == control_header["result"]
+
+    [block] = [part for part in body.split("\n\n") if "Exploratory observations" in part]
+    if case == "out-of-scope-probe":
+        assert block.startswith(_ADVISORY)
+        assert expected in block
+    else:
+        assert block == f"{_ADVISORY} {expected}"
+    assert "`selection-rapid-switch`" not in body
+    assert "`unlisted-probe`" not in body
+    assert not re.search(r"^- `[^`]+`$", block, re.M)
+
+
+@pytest.mark.parametrize("actions", [1, 2], ids=["actions-1", "actions-2"])
+def test_repeated_intake_counts_each_probe_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+    page: _RowsPage,
+    actions: int,
+) -> None:
+    artifact = "exploration/selection-rapid-switch.json"
+
+    def mutate(folder: Path) -> None:
+        record_path = folder / qa_exploration.RECORD
+        record = json.loads(record_path.read_bytes())
+        obs = record["observations"][0]
+        assert obs["artifacts"] == [artifact]
+        duplicated = {**obs, "artifacts": [artifact, artifact]}
+        record["observations"] = [duplicated, dict(duplicated)]
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    _, _, block = _restart_and_collect(
+        tmp_path,
+        monkeypatch,
+        server,
+        page,
+        exploration={**_DISPATCH_EXPLORE, "actions": actions},
+        mutate=mutate,
+    )
+    assert block.count("`selection-rapid-switch`") == 1
+    assert "stopped: charter-done" in block
+    assert "action-budget" not in block
+    assert "dropped: 1 out-of-charter, 0 over-budget" in block
+    assert block.count(f"`{artifact}`") == 1
+    assert "reset confirmed" in block
+
+
+def _restart_and_collect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+    page: _RowsPage,
+    *,
+    exploration: dict[str, object] | None = None,
+    live: list[dict[str, object]] | None = None,
+    mutate: object = None,
+) -> tuple[dict[str, object], str, str]:
+    runners_by_name: dict[str, Runner] = {}
+
+    def reuse_runner(name: str) -> Runner:
+        return runners_by_name.setdefault(name, FakeRunner(name))
+
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page, make_runner=reuse_runner)
+    enqueue_kwargs: dict[str, object] = {}
+    if exploration is not None:
+        enqueue_kwargs["exploration"] = exploration
+    detail = fx.enqueue(**enqueue_kwargs)
+    if live is not None:
+        detail["live"] = live
+        with fx.worker.queue.connect() as conn:
+            job_id = conn.execute("SELECT id FROM jobs").fetchone()[0]
+            conn.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), job_id))
+            conn.commit()
+    fx.worker.tick()
+
+    [lane] = fx.runners["claude-cloud"].launched
+    [row] = fx.rows()
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder)
+    fx.seed_lane(row.lane_id)
+    _run_delivered_command(lane.brief, folder)
+
+    if callable(mutate):
+        mutate(folder)
+
+    fx.upload(row, folder)
+    with fx.worker.queue.connect() as conn:
+        job = job_from_row(conn.execute("SELECT * FROM jobs WHERE id = ?", (row.job_id,)).fetchone(), conn)
+    assert fx.worker._intake(fx.worker._plan(job), row) is not None
+    assert not fx.posted
+
+    write_factory(
+        tmp_path,
+        {
+            **VALID,
+            "qa": {
+                "enabled": True,
+                "profile": "none",
+                "runners": ["claude-cloud"],
+                "claude_cloud": {"environment": "qa-x"},
+                "lane": {"boot": "python app.py", "base_url": server},
+            },
+        },
+    )
+    updated_factory, findings = load_factory_md(tmp_path / "factory.md")
+    assert updated_factory is not None and findings == []
+    assert updated_factory.qa is not None
+    assert updated_factory.qa.exploration is None
+    assert updated_factory.qa.fixtures_load is None
+    fx.factory = updated_factory
+
+    orch_cfg, orch_findings = load_orch_yml(tmp_path / "orch.yml")
+    assert orch_findings == []
+    restarted = cli._qa_runtime(tmp_path / "orch.db", orch_cfg)
+    restarted.tick()
+    restarted.tick()
+
+    assert len(fx.posted) == 1
+    _, body = fx.posted[0]
+    header = parse_comment(body).as_dict()
+    assert header["result"] == "PASS"
+    assert decide(fx.rows(), Detail.of(detail)).result == "PASS"
+    [block] = [part for part in body.split("\n\n") if "Exploratory observations" in part]
+    return header, body, block
+
+
+@pytest.mark.parametrize(
+    ("case", "stale"),
+    [
+        ("deleted-capture", True),
+        ("null-capture", True),
+        ("empty-artifacts", True),
+        ("fabricated-counterevidence", False),
+        ("fabricated-observed", False),
+        ("fabricated-steps", False),
+        ("suppressed-counterevidence", True),
+        ("extra-artifact", False),
+        ("mismatched-capture-pair", False),
+        ("valid-stale-control", True),
+    ],
+)
+def test_missing_or_unusable_probe_evidence_cannot_support_finding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+    page: _RowsPage,
+    case: str,
+    stale: bool,
+) -> None:
+    page.stale = stale
+
+    def mutate(folder: Path) -> None:
+        capture_path = folder / "exploration/selection-rapid-switch.json"
+        record_path = folder / qa_exploration.RECORD
+        if case == "deleted-capture":
+            capture_path.unlink()
+        elif case == "null-capture":
+            capture_path.write_text("null", encoding="utf-8")
+        elif case == "empty-artifacts":
+            record = json.loads(record_path.read_bytes())
+            record["observations"][0]["artifacts"] = []
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+        elif case == "fabricated-counterevidence":
+            record = json.loads(record_path.read_bytes())
+            record["observations"][0]["counterevidence"] = "previous=1 requested=2 selected=2 shown=1"
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+        elif case == "fabricated-observed":
+            record = json.loads(record_path.read_bytes())
+            obs = record["observations"][0]
+            obs["observed"] = obs["observed"].replace("shown=2", "shown=1")
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+        elif case == "fabricated-steps":
+            record = json.loads(record_path.read_bytes())
+            record["observations"][0]["steps"] = ["Select 1", "Claimed stale detail panel"]
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+        elif case == "suppressed-counterevidence":
+            record = json.loads(record_path.read_bytes())
+            record["observations"][0]["counterevidence"] = None
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+        elif case == "extra-artifact":
+            (folder / "exploration/extra.json").write_text('{"ok": true}', encoding="utf-8")
+            record = json.loads(record_path.read_bytes())
+            record["observations"][0]["artifacts"].append("exploration/extra.json")
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+        elif case == "mismatched-capture-pair":
+            captures = json.loads(capture_path.read_bytes())
+            captures[1]["requested"] = "3"
+            captures[1]["selected"] = "3"
+            captures[1]["shown"] = "3"
+            capture_path.write_text(json.dumps(captures), encoding="utf-8")
+
+    _, body, block = _restart_and_collect(tmp_path, monkeypatch, server, page, mutate=mutate)
+    if case == "valid-stale-control":
+        assert "`selection-rapid-switch`" in block
+        assert "Counterevidence: previous=1 requested=2 selected=2 shown=1" in block
+        assert "`exploration/selection-rapid-switch.json`" in block
+    else:
+        assert block == f"{_ADVISORY} missing probe evidence"
+        assert "Observed:" not in body
+        assert "Counterevidence:" not in body
+        assert "`selection-rapid-switch`" not in body
+
+
+def test_exploration_status_requires_artifact_reader_for_observations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+    page: _RowsPage,
+) -> None:
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page)
+    detail = fx.enqueue()
+    fx.worker.tick()
+    [lane] = fx.runners["claude-cloud"].launched
+    [row] = fx.rows()
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder)
+    fx.seed_lane(row.lane_id)
+    _run_delivered_command(lane.brief, folder)
+
+    config = qa_exploration.config(detail["exploration"])
+    assert config is not None
+    parsed_detail = Detail.of(detail)
+    scenarios = tuple(qa_cloud._scenario(parsed_detail.live[item]) for item in row.scenarios)
+    root = folder.resolve()
+    binding = ExplorationBinding(
+        commit=row.commit,
+        run_id=row.run_id,
+        lane_id=row.lane_id,
+        lane_no=row.lane_no,
+        attempt=row.attempt,
+        runner=row.runner,
+        kind=row.kind,
+    )
+    status = exploration_status(
+        config,
+        scenarios,
+        binding=binding,
+        timeout_minutes=fx.factory.qa.timeout_minutes,
+        reset=fx.factory.qa.fixtures_load,
+        measurement=qa_cloud._read_measurement(folder),
+        record=qa_exploration._load_record(folder),
+        resolve_artifact=lambda item: qa_exploration._artifact(folder, root, item),
+        read_artifact=None,
+    )
+    assert status is not None
+    assert status.stage == "offered"
+    assert status.reason == "missing probe evidence"
+    assert status.record is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "actions-zero-time-budget",
+        "stopped-mismatch",
+        "probe-error-with-observation",
+        "reset-verified-false",
+        "agreed-reset-unverified",
+    ],
+)
+def test_measurement_and_record_must_agree_on_execution_and_reset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+    page: _RowsPage,
+    case: str,
+) -> None:
+    def mutate(folder: Path) -> None:
+        measurement_path = folder / "exploration/measurement.json"
+        record_path = folder / qa_exploration.RECORD
+        measurement = json.loads(measurement_path.read_bytes())
+        record = json.loads(record_path.read_bytes())
+        if case == "actions-zero-time-budget":
+            measurement["investigation"]["actions"] = 0
+            measurement["investigation"]["stopped"] = "time-budget"
+        elif case == "stopped-mismatch":
+            measurement["investigation"]["stopped"] = "time-budget"
+        elif case == "probe-error-with-observation":
+            measurement["investigation"]["stopped"] = "probe-error"
+            record["stopped"] = "probe-error"
+        elif case == "reset-verified-false":
+            measurement["investigation"]["reset_verified"] = False
+        elif case == "agreed-reset-unverified":
+            measurement["investigation"]["reset_verified"] = False
+            record["reset"]["verified"] = False
+        measurement_path.write_text(json.dumps(measurement), encoding="utf-8")
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    _, body, block = _restart_and_collect(tmp_path, monkeypatch, server, page, mutate=mutate)
+    if case == "agreed-reset-unverified":
+        assert "reset unconfirmed" in block
+        assert "reset confirmed" not in block
+    else:
+        assert block == f"{_ADVISORY} exploration record disagrees with measurement"
+        assert "`selection-rapid-switch`" not in body
+        assert "charter-done" not in body
+        assert "reset confirmed" not in body
+
+
+def test_recovery_restricts_to_post_boot_selected_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+    page: _RowsPage,
+) -> None:
+    live = [{
+        "id": "qa-1",
+        "criterion": "ac-1",
+        "steps": "Select a row from the list.",
+        "passes": "Its details appear.",
+        "saves": [],
+        "pack": "none",
+    }]
+
+    def mutate(folder: Path) -> None:
+        record_path = folder / qa_exploration.RECORD
+        record = json.loads(record_path.read_bytes())
+        record["observations"][0]["probe"] = "list-filter-clear"
+        record["observations"][0]["observed"] = "The list failed to clear."
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    _, body, block = _restart_and_collect(
+        tmp_path,
+        monkeypatch,
+        server,
+        page,
+        exploration={**_DISPATCH_EXPLORE, "actions": 3},
+        live=live,
+        mutate=mutate,
+    )
+    assert block.startswith(_ADVISORY)
+    assert "dropped: 1 out-of-charter" in block
+    assert "list-filter-clear" not in body
+    assert "The list failed to clear." not in body
+    assert not re.search(r"^- `[^`]+`$", block, re.M)
+
+
+def test_post_boot_skips_list_only_scenario_without_selected_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+    page: _RowsPage,
+) -> None:
+    fx = _RuntimeHarness(tmp_path, monkeypatch, server, page)
+    detail = fx.enqueue(exploration={**_DISPATCH_EXPLORE, "actions": 2})
+    detail["live"] = [{
+        "id": "qa-1",
+        "criterion": "ac-1",
+        "steps": "Scroll the list.",
+        "passes": "All rows appear.",
+        "saves": [],
+        "pack": "none",
+    }]
+    with fx.worker.queue.connect() as conn:
+        job_id = conn.execute("SELECT id FROM jobs").fetchone()[0]
+        conn.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), job_id))
+        conn.commit()
+    fx.worker.tick()
+
+    [lane] = fx.runners["claude-cloud"].launched
+    assert "Post-boot investigation (optional)" not in lane.brief
+    [row] = fx.rows()
+    folder = tmp_path / "worker-1"
+    fx.write_result(row, folder)
+    _, body = _finish_mandatory_result(fx, detail, row, folder, "PASS")
+    assert "Exploratory observations" not in body
+
+
+def test_parse_record_deduplicates_probes_before_action_budget() -> None:
+    def obs(probe: str) -> dict[str, object]:
+        return {
+            "probe": probe,
+            "steps": ["step"],
+            "observed": "ok",
+            "counterevidence": None,
+            "artifacts": ["exploration/p.json", "exploration/p.json"],
+        }
+
+    record = {
+        "run_id": "run-1",
+        "lane": 1,
+        "commit": "abc1234",
+        "started_at": "2026-12-14T10:00:00Z",
+        "ended_at": "2026-12-14T10:01:00Z",
+        "stopped": "charter-done",
+        "observations": [obs("p1"), obs("p1"), obs("p2")],
+        "reset": {"command": "make seed", "exit_code": 0, "verified": True},
+    }
+    two = qa_exploration.parse_record(
+        record,
+        run_id="run-1",
+        lane=1,
+        commit="abc1234",
+        allowed=frozenset({"p1", "p2"}),
+        actions=2,
+        minutes=2,
+        expected_reset="make seed",
+        resolve_artifact=lambda item: item if isinstance(item, str) else None,
+        deduplicate_probes=True,
+    )
+    assert isinstance(two, qa_exploration.Exploration)
+    assert [item.probe for item in two.observations] == ["p1", "p2"]
+    assert two.observations[0].artifacts == ("exploration/p.json",)
+    assert two.stopped == "charter-done"
+    assert two.dropped_out_of_charter == 1
+    assert two.dropped_over_budget == 0
+
+    one = qa_exploration.parse_record(
+        record,
+        run_id="run-1",
+        lane=1,
+        commit="abc1234",
+        allowed=frozenset({"p1", "p2"}),
+        actions=1,
+        minutes=2,
+        expected_reset="make seed",
+        resolve_artifact=lambda item: item if isinstance(item, str) else None,
+        deduplicate_probes=True,
+    )
+    assert isinstance(one, qa_exploration.Exploration)
+    assert [item.probe for item in one.observations] == ["p1"]
+    assert one.stopped == "action-budget"
+    assert one.dropped_out_of_charter == 1
+    assert one.dropped_over_budget == 1

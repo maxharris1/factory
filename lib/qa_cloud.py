@@ -31,7 +31,18 @@ from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from typing import IO, Literal, Protocol, get_args
 
-from lib import attention, device_pool, job_detail, lane_limit, live_settings, qa_capabilities as caps, qa_exploration, telemetry
+from lib import (
+    attention,
+    device_pool,
+    job_detail,
+    lane_limit,
+    live_settings,
+    qa_capabilities as caps,
+    qa_charter,
+    qa_exploration,
+    qa_lane_investigation,
+    telemetry,
+)
 from lib.browser_stream import FrameStore
 from lib.brief.qa import (
     AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, PostBoot, Scenario, pack_ids, render_qa_brief,
@@ -113,6 +124,7 @@ BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 LOCAL_DOCKER_RUNNER = "local-docker"
 StartupObservation = Literal["requested", "omitted:argument-cap", "not-offered", "unknown"]
+ExplorationStage = Literal["requested", "eligible", "offered", "executed", "reset-confirmed"]
 _POST_BOOT_RUNNERS = frozenset({"claude-cloud", "cursor-cloud"})
 _MEASUREMENT_RECORD = "exploration/measurement.json"
 _RECEIPT_CAPABILITIES = frozenset({caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS})
@@ -762,6 +774,24 @@ _GAP_PHRASES: dict[GapKind, str] = {
     "artifact-mismatch": "a receipt does not match its listed hash or size",
     "evidence-malformed": "the result or manifest is malformed",
 }
+
+
+@dataclass(frozen=True)
+class ExplorationBinding:
+    commit: str
+    run_id: str
+    lane_id: str
+    lane_no: int
+    attempt: int
+    runner: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class ExplorationStatus:
+    stage: ExplorationStage
+    reason: str | None
+    record: qa_exploration.Exploration | None = None
 
 
 @dataclass(frozen=True)
@@ -2191,16 +2221,18 @@ class QaWorker:
     ) -> bool:
         return (
             self.environment_manifest is None
-            and config is not None
-            and config.action == "read"
             and plan.qa.exploration is not None
-            and row.kind == "head"
-            and row.attempt == 1
-            and config.minutes * 2 <= plan.qa.timeout_minutes
-            and config.minutes + qa_exploration.HANDOVER_MARGIN_MINUTES < plan.qa.timeout_minutes
-            and bool(plan.qa.fixtures_load and plan.qa.fixtures_load.strip())
-            and runner in _POST_BOOT_RUNNERS
-            and bool(qa_exploration.offered_probes(config, scenarios, lane=row.lane_id, attempt=row.attempt))
+            and post_boot_skip(
+                config,
+                scenarios,
+                lane_id=row.lane_id,
+                kind=row.kind,
+                attempt=row.attempt,
+                runner=runner,
+                timeout_minutes=plan.qa.timeout_minutes,
+                reset=plan.qa.fixtures_load,
+            )
+            is None
         )
 
     def _post_boot(
@@ -3082,58 +3114,70 @@ class QaWorker:
             connection.commit()
         self._log_stall(row)
 
-    def _post_boot_record(
-        self,
-        plan: RunPlan,
-        row: LaneRow,
-        config: qa_exploration.Config,
-        scenarios: tuple[Scenario, ...],
-    ) -> qa_exploration.Exploration | qa_exploration.Refused:
-        folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
-        data = _read_measurement(folder)
-        if data is None:
-            return qa_exploration.Refused("no post-boot receipt")
-        offer_status = data.get("offer")
-        if not isinstance(offer_status, str) or not offer_status.strip():
-            return qa_exploration.Refused("no post-boot receipt")
-        receipt = data.get("receipt")
-        if receipt is not None:
-            if not isinstance(receipt, Mapping) or not isinstance(receipt.get("binding"), Mapping):
-                return qa_exploration.Refused("no post-boot receipt")
-            stale = _stale_binding_fields(receipt["binding"], row)
-            if stale:
-                return qa_exploration.Refused(f"stale measurement ({', '.join(stale)})")
-        if offer_status != "offered":
-            reason = " ".join(qa_exploration._clean(offer_status).split())[:240]
-            return qa_exploration.Refused(f"declined: {reason}")
-        if not isinstance(receipt, Mapping):
-            return qa_exploration.Refused("no post-boot receipt")
-        manifest = _manifest_from_receipt(receipt, row)
-        if manifest is None:
-            return qa_exploration.Refused("no post-boot receipt")
-        offer = qa_exploration.offer(config, scenarios, manifest, plan.qa, kind=row.kind, attempt=row.attempt)
-        if not isinstance(offer, qa_exploration.Offer):
-            return qa_exploration.Refused(f"declined: {offer.reason}")
-        return qa_exploration.read(folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit)
-
     def _exploration_blocks(self, plan: RunPlan, rows: Sequence[LaneRow]) -> tuple[str, ...]:
         config = qa_exploration.config(plan.detail.exploration)
         if config is None:
             return ()
+        reset = _exploration_reset(plan.detail.exploration)
+        disabled_in_factory = plan.qa.exploration is None or not (
+            plan.qa.fixtures_load and plan.qa.fixtures_load.strip()
+        )
         blocks = []
         for row in head_lanes(rows):
             try:
+                folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
                 if self.environment_manifest is not None:
                     _, _, offer = self._lane_inputs(plan, row, row.runner, config)
                     if not isinstance(offer, qa_exploration.Offer):
                         continue
-                    folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
-                    record = qa_exploration.read(folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit)
+                    record: qa_exploration.Exploration | qa_exploration.Refused = qa_exploration.read(
+                        folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit
+                    )
                 else:
-                    scenarios = tuple(_scenario(plan.detail.live[item]) for item in row.scenarios)
-                    if not self._post_boot_eligible(plan, row, row.runner, config, scenarios):
+                    measurement = _read_measurement(folder)
+                    raw_record = qa_exploration._load_record(folder)
+                    measurement_path = folder / _MEASUREMENT_RECORD
+                    has_measurement_path = (
+                        (folder / "exploration").is_symlink()
+                        or measurement_path.is_symlink()
+                        or measurement_path.exists()
+                    )
+                    if (
+                        disabled_in_factory
+                        and measurement is None
+                        and not has_measurement_path
+                        and raw_record == qa_exploration.Refused("no exploration record")
+                    ):
                         continue
-                    record = self._post_boot_record(plan, row, config, scenarios)
+                    scenarios = tuple(_scenario(plan.detail.live[item]) for item in row.scenarios)
+                    root = folder.resolve()
+                    binding = ExplorationBinding(
+                        commit=row.commit,
+                        run_id=row.run_id,
+                        lane_id=row.lane_id,
+                        lane_no=row.lane_no,
+                        attempt=row.attempt,
+                        runner=row.runner,
+                        kind=row.kind,
+                    )
+                    status = exploration_status(
+                        config,
+                        scenarios,
+                        binding=binding,
+                        timeout_minutes=plan.qa.timeout_minutes,
+                        reset=reset,
+                        measurement=measurement,
+                        record=raw_record,
+                        resolve_artifact=lambda item, f=folder, r=root: qa_exploration._artifact(f, r, item),
+                        read_artifact=lambda path, f=folder, r=root: _read_exploration_artifact(f, r, path),
+                    )
+                    if status is None or status.stage == "requested":
+                        continue
+                    record = (
+                        status.record
+                        if status.record is not None
+                        else qa_exploration.Refused(status.reason or "no post-boot receipt")
+                    )
                 blocks.append(qa_exploration.render(record, lane=row.lane_no))
             except Exception as exc:
                 self.log(f"qa exploration {row.run_id} lane {row.lane_no}: {type(exc).__name__}")
@@ -3976,7 +4020,304 @@ def _read_measurement(folder: Path) -> Mapping[str, object] | None:
     return data if isinstance(data, Mapping) else None
 
 
-def _stale_binding_fields(binding: Mapping[str, object], row: LaneRow) -> tuple[str, ...]:
+def _exploration_reset(raw: object) -> str | None:
+    if not isinstance(raw, Mapping):
+        return None
+    reset = raw.get("reset")
+    return reset if isinstance(reset, str) and reset.strip() else None
+
+
+def _exploration_artifact_path_ok(raw: object) -> bool:
+    if not isinstance(raw, str) or not raw or "\x00" in raw or "\\" in raw:
+        return False
+    canonical = canonical_path(raw)
+    pure = PurePosixPath(canonical)
+    return (
+        not pure.is_absolute()
+        and ".." not in pure.parts
+        and canonical.startswith("exploration/")
+        and canonical not in (qa_exploration.RECORD, _MEASUREMENT_RECORD)
+    )
+
+
+def _post_boot_probes(
+    config: qa_exploration.Config,
+    scenarios: Sequence[Scenario],
+    *,
+    lane_id: str,
+    attempt: int,
+) -> frozenset[str]:
+    offered = qa_exploration.offered_probes(config, scenarios, lane=lane_id, attempt=attempt)
+    requested = frozenset(qa_lane_investigation.POST_BOOT_PROBES)
+    return requested if requested <= offered else frozenset()
+
+
+def _read_exploration_artifact(folder: Path, root: Path, canonical: str) -> bytes | None:
+    if not _exploration_artifact_path_ok(canonical):
+        return None
+    pure = PurePosixPath(canonical)
+    current = folder
+    for part in pure.parts:
+        current = current / part
+        if current.is_symlink():
+            return None
+    try:
+        resolved = current.resolve(strict=True)
+        if not resolved.is_relative_to(root / "exploration"):
+            return None
+        info = resolved.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        if info.st_size <= 0 or info.st_size > qa_exploration.RECORD_CAP:
+            return None
+        return resolved.read_bytes()
+    except OSError:
+        return None
+
+
+_SELECTION_CAPTURE_KEYS = frozenset({"previous", "requested", "selected", "shown"})
+
+
+def _selection_capture_ok(payload: object, obs: qa_exploration.Observation) -> bool:
+    if not isinstance(payload, list) or len(payload) != 2:
+        return False
+    captures: list[qa_charter.Capture] = []
+    for item in payload:
+        if not isinstance(item, Mapping) or set(item) != _SELECTION_CAPTURE_KEYS:
+            return False
+        previous = item["previous"]
+        requested = item["requested"]
+        selected = item["selected"]
+        shown = item["shown"]
+        if (
+            type(previous) is not str
+            or not previous.strip()
+            or type(requested) is not str
+            or not requested.strip()
+            or previous == requested
+            or type(selected) is not str
+            or type(shown) is not str
+        ):
+            return False
+        captures.append(qa_charter.Capture(previous, requested, selected, shown))
+    settled, refreshed = captures
+    if settled.previous != refreshed.previous or settled.requested != refreshed.requested:
+        return False
+    expected = qa_lane_investigation.selection_observation((settled, refreshed))
+    expected_steps = tuple(qa_exploration._clean(step) for step in expected.steps)
+    expected_observed = qa_exploration._clean(expected.observed)
+    expected_counterevidence = (
+        None if expected.counterevidence is None else qa_exploration._clean(expected.counterevidence)
+    )
+    return (
+        obs.steps == expected_steps
+        and obs.observed == expected_observed
+        and obs.counterevidence == expected_counterevidence
+        and obs.artifacts == expected.artifacts
+    )
+
+
+def _usable_probe_evidence(
+    obs: qa_exploration.Observation,
+    raw_artifacts: Sequence[object],
+    resolve_artifact: Callable[[object], str | None],
+    read_artifact: Callable[[str], bytes | None] | None,
+) -> bool:
+    if not raw_artifacts or not obs.artifacts:
+        return False
+    if any(resolve_artifact(item) is None for item in raw_artifacts):
+        return False
+    if read_artifact is None:
+        return False
+    if obs.probe == qa_lane_investigation._SELECTION:
+        expected_path = f"exploration/{qa_lane_investigation._SELECTION}.json"
+        if obs.artifacts != (expected_path,):
+            return False
+        raw = read_artifact(expected_path)
+        if not raw:
+            return False
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return _selection_capture_ok(payload, obs)
+    for path in obs.artifacts:
+        raw = read_artifact(path)
+        if not raw:
+            return False
+        if PurePosixPath(path).suffix.lower() == ".json":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return False
+            if not isinstance(payload, (Mapping, list)) or not payload:
+                return False
+    return True
+
+
+def post_boot_skip(
+    config: qa_exploration.Config | None,
+    scenarios: Sequence[Scenario],
+    *,
+    lane_id: str,
+    kind: str,
+    attempt: int,
+    runner: str,
+    timeout_minutes: int,
+    reset: str | None,
+) -> str | None:
+    if config is None:
+        return "not requested"
+    if config.action != "read":
+        return "only read exploration is supported"
+    if kind != "head":
+        return f"{kind} lanes do not explore"
+    if type(attempt) is not int or attempt != 1:
+        return "replacement lane does not repeat exploration"
+    if runner not in _POST_BOOT_RUNNERS:
+        return f"{runner} does not run post-boot exploration"
+    if not isinstance(reset, str) or not reset.strip():
+        return "fixture reset is not configured"
+    if type(timeout_minutes) is not int or config.minutes * 2 > timeout_minutes:
+        return "budget exceeds half the lane timeout"
+    if config.minutes + qa_exploration.HANDOVER_MARGIN_MINUTES >= timeout_minutes:
+        return "budget leaves no time for the required checks and Hand-over"
+    if not _post_boot_probes(config, scenarios, lane_id=lane_id, attempt=attempt):
+        return "no runnable probe"
+    return None
+
+
+def exploration_status(
+    config: qa_exploration.Config | None,
+    scenarios: Sequence[Scenario],
+    *,
+    binding: ExplorationBinding | LaneRow,
+    timeout_minutes: int,
+    reset: str | None,
+    measurement: Mapping[str, object] | None,
+    record: Mapping[str, object] | qa_exploration.Refused,
+    resolve_artifact: Callable[[object], str | None],
+    read_artifact: Callable[[str], bytes | None] | None = None,
+) -> ExplorationStatus | None:
+    if config is None:
+        return None
+    skip = post_boot_skip(
+        config,
+        scenarios,
+        lane_id=binding.lane_id,
+        kind=binding.kind,
+        attempt=binding.attempt,
+        runner=binding.runner,
+        timeout_minutes=timeout_minutes,
+        reset=reset,
+    )
+    if skip is not None:
+        return ExplorationStatus("requested", skip)
+    if not isinstance(measurement, Mapping):
+        return ExplorationStatus("eligible", "no post-boot receipt")
+    offer_status = measurement.get("offer")
+    if not isinstance(offer_status, str) or not offer_status.strip():
+        return ExplorationStatus("eligible", "no post-boot receipt")
+    receipt = measurement.get("receipt")
+    if receipt is not None:
+        if not isinstance(receipt, Mapping) or not isinstance(receipt.get("binding"), Mapping):
+            return ExplorationStatus("eligible", "no post-boot receipt")
+        stale = _stale_binding_fields(receipt["binding"], binding)
+        if stale:
+            return ExplorationStatus("eligible", f"stale measurement ({', '.join(stale)})")
+    if offer_status != "offered":
+        reason = " ".join(qa_exploration._clean(offer_status).split())[:240]
+        return ExplorationStatus("eligible", f"declined: {reason}")
+    if not isinstance(receipt, Mapping):
+        return ExplorationStatus("eligible", "no post-boot receipt")
+    manifest = _manifest_from_receipt(receipt, binding)
+    if manifest is None:
+        return ExplorationStatus("eligible", "no post-boot receipt")
+    if not manifest.complete:
+        return ExplorationStatus("eligible", "declined: no complete environment manifest")
+    statuses = {cap.name: cap.status for cap in manifest.capabilities}
+    if statuses.get(caps.FIXTURES) != caps.MEASURED:
+        return ExplorationStatus("eligible", "declined: fixture reset is not measured")
+    allowed = _post_boot_probes(config, scenarios, lane_id=binding.lane_id, attempt=binding.attempt)
+    investigation = measurement.get("investigation")
+    if (
+        not isinstance(investigation, Mapping)
+        or type(investigation.get("artifacts_intact")) is not bool
+        or type(investigation.get("actions")) is not int
+        or not (0 <= investigation["actions"] <= min(config.actions, len(allowed)))
+        or type(investigation.get("stopped")) is not str
+        or not investigation["stopped"].strip()
+        or type(investigation.get("reset_verified")) is not bool
+    ):
+        return ExplorationStatus("eligible", "no post-boot receipt")
+    if investigation["artifacts_intact"] is False:
+        return ExplorationStatus("eligible", "required proof changed during exploration")
+    if isinstance(record, qa_exploration.Refused):
+        return ExplorationStatus("offered", record.reason)
+    if not isinstance(record, Mapping):
+        return ExplorationStatus("offered", "malformed exploration record")
+    parsed = qa_exploration.parse_record(
+        record,
+        run_id=binding.run_id,
+        lane=binding.lane_no,
+        commit=binding.commit,
+        allowed=allowed,
+        actions=config.actions,
+        minutes=config.minutes,
+        expected_reset=reset,
+        resolve_artifact=resolve_artifact,
+        deduplicate_probes=True,
+    )
+    if isinstance(parsed, qa_exploration.Refused):
+        return ExplorationStatus("offered", parsed.reason)
+    raw_observations = record.get("observations")
+    assert isinstance(raw_observations, list)
+    kept_raw_artifacts: dict[str, list[object]] = {}
+    for entry in raw_observations:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_artifacts = entry.get("artifacts", [])
+        if isinstance(raw_artifacts, list) and any(
+            not _exploration_artifact_path_ok(item) for item in raw_artifacts
+        ):
+            return ExplorationStatus("offered", "artifact outside exploration")
+        if (
+            qa_exploration._parse_observation(entry, allowed, resolve_artifact) is not None
+            and isinstance(raw_artifacts, list)
+            and entry["probe"] not in kept_raw_artifacts
+        ):
+            kept_raw_artifacts[entry["probe"]] = raw_artifacts
+    inv_actions = investigation["actions"]
+    inv_stopped = investigation["stopped"]
+    inv_reset_verified = investigation["reset_verified"]
+    raw_reset = record.get("reset")
+    max_observations = inv_actions - 1 if inv_stopped == "probe-error" else inv_actions
+    if (
+        inv_stopped not in qa_exploration._STOPPED
+        or record.get("stopped") != inv_stopped
+        or parsed.stopped != inv_stopped
+        or parsed.dropped_over_budget > 0
+        or len(parsed.observations) > max_observations
+        or not isinstance(raw_reset, Mapping)
+        or type(raw_reset.get("verified")) is not bool
+        or raw_reset["verified"] is not inv_reset_verified
+        or parsed.reset_confirmed is not inv_reset_verified
+    ):
+        return ExplorationStatus("offered", "exploration record disagrees with measurement")
+    for obs in parsed.observations:
+        if not _usable_probe_evidence(
+            obs,
+            kept_raw_artifacts.get(obs.probe, ()),
+            resolve_artifact,
+            read_artifact,
+        ):
+            return ExplorationStatus("offered", "missing probe evidence")
+    if parsed.reset_confirmed:
+        return ExplorationStatus("reset-confirmed", None, parsed)
+    return ExplorationStatus("executed", "reset unconfirmed", parsed)
+
+
+def _stale_binding_fields(binding: Mapping[str, object], row: LaneRow | ExplorationBinding) -> tuple[str, ...]:
     expected = (
         ("revision", row.commit),
         ("run_id", row.run_id),
@@ -4001,7 +4342,7 @@ def _stale_binding_fields(binding: Mapping[str, object], row: LaneRow) -> tuple[
     return tuple(changed)
 
 
-def _manifest_from_receipt(receipt: Mapping[str, object], row: LaneRow) -> EnvironmentManifest | None:
+def _manifest_from_receipt(receipt: Mapping[str, object], row: LaneRow | ExplorationBinding) -> EnvironmentManifest | None:
     raw_caps = receipt.get("capabilities")
     raw_manifest = receipt.get("manifest")
     if not isinstance(raw_caps, Mapping) or not isinstance(raw_manifest, Mapping):
