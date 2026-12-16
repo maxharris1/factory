@@ -31,7 +31,10 @@ CREATE TABLE jobs (
 );
 """
 LAUNCH_SCHEMA = """
-CREATE TABLE qa_lanes (lane_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, launch_called_at REAL, reason TEXT);
+CREATE TABLE qa_lanes (
+    lane_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, launch_called_at REAL, reason TEXT, runner TEXT NOT NULL,
+    state TEXT NOT NULL
+);
 CREATE TABLE qa_waivers (repo TEXT NOT NULL, ticket_id TEXT NOT NULL, head TEXT NOT NULL);
 """
 
@@ -57,7 +60,8 @@ class Snapshot:
 
     def decision(self, pr: int, head: str, at: float, *, repo: str = REPO, reason: str | None = "qa-not-required",
                  arms: int = 1, patch_id: str | None = None, state: str = "reported",
-                 launched: bool = False, failed_launch: bool = False) -> None:
+                 launched: bool = False, failed_launch: bool = False, lane_runner: str = "claude-cloud",
+                 lane_state: str = "reported") -> None:
         for arm in range(arms):
             scope = "none" if reason is not None else "full"
             run_id = self._id("run")
@@ -69,10 +73,11 @@ class Snapshot:
             )
             if self.launches and scope != "none":
                 if failed_launch:
-                    self.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?, 'launch-failed:LaunchFailed')",
-                                      (self._id("lane"), run_id, at + 4))
-                self.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?, NULL)",
-                                  (self._id("lane"), run_id, at + 5 if launched else None))
+                    self.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?, 'launch-failed:LaunchFailed', ?, 'gap')",
+                                      (self._id("lane"), run_id, at + 4, lane_runner))
+                self.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?, NULL, ?, ?)",
+                                  (self._id("lane"), run_id, at + 5 if launched else None, lane_runner,
+                                   lane_state if launched else "launching"))
         self.secrets.append(head)
 
     def waiver(self, pr: int, head: str, *, repo: str = REPO) -> None:
@@ -216,8 +221,8 @@ def test_output_has_no_raw_identifiers(tmp_path: Path, capsys: pytest.CaptureFix
         assert "#500 " + _head(5000)[:10] + " carried" in out
 
 
-REPORT_KEYS = {"categories", "decisions", "expected_attempts", "in_window_heads", "join", "unjoined_heads",
-               "withheld_heads"}
+REPORT_KEYS = {"categories", "decisions", "expected_attempts", "exposure", "in_window_heads", "join",
+               "unjoined_heads", "withheld_heads"}
 CATEGORIES = {"cancelled", "carried", "launch-failed", "launch-unavailable", "launched", "no-scenarios-diff-unavailable",
               "no-scenarios-scope-changed", "no-scenarios-unavailable", "other", "pending", "qa-not-required",
               "scope-unavailable"}
@@ -367,6 +372,10 @@ def test_failed_cloud_launch_is_not_launched(tmp_path: Path, fail: bool) -> None
                                    until=datetime.fromtimestamp(2000, timezone.utc))
 
     assert report["categories"] == {"launch-failed" if fail else "launched": 1}
+    providers = report["exposure"]["providers"]
+    assert report["exposure"]["launches"] == (0 if fail else 1)
+    assert {name: row["attempts"] for name, row in providers.items()} == ({} if fail else {"claude-cloud": 1})
+    assert report["exposure"]["winner"] is None
 
 
 @pytest.mark.parametrize(("table", "column", "categories"), [
@@ -450,3 +459,87 @@ def test_missing_column_keeps_known_queued_outcomes(tmp_path: Path, capsys: pyte
     assert ", ".join(f"{name}={count}" for name, count in report["categories"].items()) == categories
     assert report["join"] == {"ready_and_decision": 4, "ready_without_decision": 0, "decision_without_ready": 0,
                               "waived": 0}
+
+
+def _cli(path: Path, capsys: pytest.CaptureFixture[str]) -> tuple[dict, str]:
+    args = ["--project", REPO, "--db", str(path), "--since", "2026-12-08T00:00:00Z", "--until", "2026-12-15T00:00:00Z"]
+    coverage.main([*args, "--format", "json"])
+    report = json.loads(capsys.readouterr().out)
+    coverage.main(args)
+    return report, capsys.readouterr().out
+
+
+def test_zero_launches_no_rates_no_winner(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    for pr in range(50, 60):
+        snap.ready(pr, _head(pr), LO + pr)
+        snap.decision(pr, _head(pr), LO + pr, reason=("qa-not-required", "qa-no-scenarios")[pr % 2])
+    snap.decision(60, _head(60), LO + 60, reason=None, failed_launch=True)
+    snap.decision(61, _head(61), LO + 61, reason=None, state="cancelled", launched=True, lane_runner="codex-cloud")
+    snap.decision(62, _head(62), LO - 1, reason=None, launched=True, lane_runner="codex-cloud")
+    snap.decision(63, _head(63), HI, reason=None, launched=True, lane_runner="codex-cloud")
+
+    report, text = _cli(snap.close(), capsys)
+
+    assert report["exposure"] == {"launches": 0, "providers": {}, "winner": None}
+    assert "exposure: no exposure (0 launches)" in text
+    assert "%" not in text
+    assert "winner" not in text
+
+
+def test_positive_control_attributes_provider(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    snap.decision(70, _head(70), LO + 70, reason=None, launched=True, lane_runner="codex-cloud")
+    snap.decision(71, _head(71), LO + 71, reason="qa-not-required", lane_runner="claude-cloud")
+
+    report, text = _cli(snap.close(), capsys)
+
+    assert report["exposure"] == {
+        "launches": 1,
+        "providers": {"codex-cloud": {"attempts": 1, "succeeded": 1, "failed": 0, "unsettled": 0,
+                                      "success_rate": 1.0, "failure_rate": 0.0}},
+        "winner": None,
+    }
+    assert "  codex-cloud attempts=1 succeeded=1 failed=0 unsettled=0 success=100.0% failure=0.0%" in text
+
+
+def test_winner_needs_a_strict_leader_among_settled_providers(tmp_path: Path) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    lanes = [("codex-cloud", "reported"), ("codex-cloud", "timed-out"), ("claude-cloud", "reported"),
+             ("claude-cloud", "gap"), ("cursor-cloud", "running"), ("Provider-0042-a1b2", "reported")]
+    for pr, (runner, state) in enumerate(lanes, start=80):
+        snap.decision(pr, _head(pr), LO + pr, reason=None, launched=True, lane_runner=runner, lane_state=state)
+    path = snap.close()
+
+    tied = _report(path)["exposure"]
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE qa_lanes SET state = 'reported' WHERE state = 'gap'")
+    conn.commit()
+    conn.close()
+    led = _report(path)["exposure"]
+
+    assert tied["launches"] == 6
+    assert tied["winner"] is None
+    assert tied["providers"]["cursor-cloud"] == {"attempts": 1, "succeeded": 0, "failed": 0, "unsettled": 1,
+                                                 "success_rate": None, "failure_rate": None}
+    assert tied["providers"]["unlisted"]["attempts"] == 1
+    assert "Provider-0042-a1b2" not in json.dumps(tied)
+    assert led["winner"] == "claude-cloud"
+
+
+@pytest.mark.parametrize(("table", "column", "categories"), [
+    ("qa_lanes", "state", {"launched": 1}),
+    ("qa_lanes", "runner", {"launched": 1}),
+    ("qa_runs", "state", {"launch-unavailable": 1}),
+    ("qa_runs", "scope", {"scope-unavailable": 1}),
+])
+def test_exposure_unavailable_without_launch_evidence(tmp_path: Path, table: str, column: str,
+                                                      categories: dict[str, int]) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    snap.decision(90, _head(90), LO + 90, reason=None, launched=True)
+    snap.conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+
+    report = _report(snap.close())
+
+    assert report["categories"] == categories
+    assert report["exposure"] == "unavailable"
