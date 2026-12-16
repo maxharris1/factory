@@ -20,7 +20,9 @@ from lib.qa_attribution import Check, LaneChecks, ScenarioResult
 from lib.qa_lane_diagnosis import (
     ALL_INTERVALS,
     DEFAULT_REQUIRED_CHECKS,
+    SPACING_OUTCOMES,
     RecoveryCase,
+    SpacingOutcomes,
     build_diagnosis,
     canonical_recovery_cases,
     load_observations_from_db,
@@ -1607,6 +1609,19 @@ def _spacing(observations, progress=(), *, seconds=30, until=1000):
     ).launch_spacing
 
 
+def _membership(report):
+    return {
+        runner: (
+            provider.in_window_attempts,
+            provider.accepted_attempts,
+            provider.unobserved_launch_time_peers,
+            provider.status_counts,
+            {(k, status): b.attempts for k, buckets in provider.strata.items() for status, b in buckets.items()},
+        )
+        for runner, provider in report.providers.items()
+    }
+
+
 @pytest.mark.parametrize(
     ("launches", "expected"),
     [
@@ -1707,7 +1722,9 @@ def test_launch_spacing_clock_ignores_outcomes_and_evidence_at_or_after_cutoff()
         _obs("a", 200, "reported", started=120, extra={"launch_called_at": T + 90}),
         _obs("b", 200, "running", started=150, extra={"has_agent_id": True}),
     ])
-    assert _spacing(observations, progress, until=200) == report
+    after = _spacing(observations, progress, until=200)
+    assert _membership(after) == _membership(report)
+    assert after.providers["cursor-cloud"].strata["head"]["first-in-group"].outcomes["reported"] == 1
 
 
 def test_launch_spacing_clock_reads_redacted_timing_from_frozen_db(tmp_path):
@@ -1716,9 +1733,9 @@ def test_launch_spacing_clock_reads_redacted_timing_from_frozen_db(tmp_path):
     before = db.read_bytes()
     observations = load_observations_from_db(db, repo=REPO, until=UNTIL)
     assert "agent-1" not in repr(observations)
-    provider = _spacing(observations).providers["cursor-cloud"]
-    assert provider.status_counts["incomplete-window"] == 1
-    assert _spacing(observations, until=100).providers["cursor-cloud"] == provider
+    report = _spacing(observations)
+    assert report.providers["cursor-cloud"].status_counts["incomplete-window"] == 1
+    assert _membership(_spacing(observations, until=100)) == _membership(report)
     conflicting = _progress_record("db-lane-1", milestones={"LAUNCH_CALLED": 1})
     counts = _spacing(observations, [conflicting]).providers["cursor-cloud"].status_counts
     assert counts["missing-launch-time"] == 1
@@ -1730,3 +1747,158 @@ def test_launch_spacing_clock_requires_opt_in_and_positive_finite_seconds():
     for invalid in (0, -1, True, float("nan"), float("inf")):
         with pytest.raises(eval_lane_health.EvalLaneHealthError, match="spacing"):
             _spacing([], seconds=invalid)
+
+
+def _launched(lane, launch, state="running", reason=None, *, end=None, slice=None, **kwargs):
+    extra = {"launch_called_at": T + launch, "has_agent_id": True}
+    start = launch + 1
+    slice = launch if slice is None else slice
+    if end is None:
+        return [_obs(lane, start, state, reason=reason, started=start, slice=slice, extra=extra, **kwargs)]
+    return _attempt_obs(lane, start, end, state, reason, slice=slice, extra=extra, **kwargs)
+
+
+def _no_timeouts(attempts, **outcomes):
+    return SpacingOutcomes(
+        attempts=attempts,
+        outcomes={o: outcomes.get(o, 0) for o in SPACING_OUTCOMES},
+        timeouts={"before-checkpoint": 0, "after-checkpoint": 0, "observer-gap": 0},
+        timeout_stages={},
+    )
+
+
+def test_launch_spacing_counts_outcomes_and_timeout_split_by_provider():
+    accepted = {"LAUNCH_CALLED": 200, "RUNNER_ACCEPTED": 202}
+    observations = [
+        *_launched("reported", 100, "reported", end=150),
+        *_launched("before", 200, "timed-out", "no-result-in-time", end=250),
+        *_launched("after", 300, "timed-out", "handover-timeout", end=350),
+        *_launched("blind", 400, "timed-out", "no-result-in-time", end=450),
+        *_launched("silent", 500, "timed-out", "no-result-in-time", end=550),
+        *_launched("conflict", 600, "timed-out", "no-result-in-time", end=650),
+        *_launched("active", 700),
+        *_launched("cancelled", 750, "cancelled", end=760),
+        *_launched("unknown", 800, "timed-out", "mystery", end=850),
+        *_launched("failed", 900, "dropped", end=910),
+        *_launched("claude", 100, "timed-out", "no-result-in-time", end=150, runner="claude-cloud"),
+        *_launched("claude-ok", 300, "reported", end=350, runner="claude-cloud"),
+    ]
+    progress = [
+        _progress_record("before", milestones=accepted),
+        _progress_record("after", milestones={"LAUNCH_CALLED": 300, "RUNNER_ACCEPTED": 302, "CHECKPOINT": 320}),
+        _progress_record("blind", milestones={"LAUNCH_CALLED": 400, "RUNNER_ACCEPTED": 402}, observer="unavailable"),
+        _progress_record("conflict", milestones={"LAUNCH_CALLED": 600, "RUNNER_ACCEPTED": 602}),
+        _progress_record("conflict", milestones={"LAUNCH_CALLED": 600, "RUNNER_ACCEPTED": 602, "CHECKPOINT": 620}),
+    ]
+
+    report = _spacing(observations, progress)
+    cursor = report.providers["cursor-cloud"]
+    assert cursor.accepted_attempts == cursor.status_counts["isolated"] == 10
+    assert cursor.strata["head"]["isolated"] == SpacingOutcomes(
+        attempts=10,
+        outcomes={"reported": 1, "timed-out": 5, "failed": 1, "cancelled": 1, "active": 1, "unknown": 1},
+        timeouts={"before-checkpoint": 1, "after-checkpoint": 1, "observer-gap": 3},
+        timeout_stages={
+            "accepted-without-activity": 1,
+            "checkpoint-without-bundle": 1,
+            "accepted-observer-unavailable": 1,
+            "unobserved": 1,
+            "conflicting-progress": 1,
+        },
+    )
+    claude = report.providers["claude-cloud"].strata["head"]["isolated"]
+    assert claude.attempts == 2
+    assert claude.outcomes["reported"] == claude.outcomes["timed-out"] == 1
+    assert claude.timeouts == {"before-checkpoint": 0, "after-checkpoint": 0, "observer-gap": 1}
+    for provider in report.providers.values():
+        assert provider.strata["head-first-attempt"] == provider.strata["head"]
+    assert _spacing(observations[::-1], progress[::-1]) == report
+
+
+def test_launch_spacing_counts_separate_base_checks_and_first_head_attempts():
+    observations = [
+        *_launched("old", -100, "timed-out", "no-result-in-time", end=-50, slice=1),
+        *_launched("retry", 100, "reported", end=150, slice=1),
+        *_launched("first", 200, "timed-out", "no-result-in-time", end=250, slice=2),
+        *_launched("second", 300, "reported", end=350, slice=2),
+        *_launched("numbered", 400, "reported", end=450, slice=3),
+        *_launched("only", 500, "reported", end=550, slice=4),
+        *_launched("base", 600, "reported", end=650, slice=2, kind="base-check"),
+        *_launched("regression", 700, "cancelled", end=750, slice=2, kind="regression"),
+    ]
+    progress = [_progress_record("numbered", attempt=2, milestones={"LAUNCH_CALLED": 400, "RUNNER_ACCEPTED": 401})]
+
+    strata = _spacing(observations, progress).providers["cursor-cloud"].strata
+    assert list(strata) == ["head", "head-first-attempt", "base-check", "regression"]
+    assert strata["head"]["isolated"].attempts == 5
+    first = strata["head-first-attempt"]["isolated"]
+    assert first.attempts == 2
+    assert first.outcomes["timed-out"] == first.outcomes["reported"] == 1
+    assert strata["base-check"]["isolated"] == _no_timeouts(1, reported=1)
+    assert strata["regression"]["isolated"] == _no_timeouts(1, cancelled=1)
+
+
+def test_launch_spacing_counts_first_attempts_ignore_post_acceptance_progress():
+    observations = [
+        *_launched("retry", 100, "timed-out", "no-result-in-time", end=150, slice=1),
+        *_launched("mixed", 200, "timed-out", "no-result-in-time", end=250, slice=2),
+        *_launched("first", 300, "timed-out", "no-result-in-time", end=350, slice=3),
+    ]
+    accepted = {"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 1}
+
+    def progress(lane, launch, attempts):
+        milestones = {k: launch + v for k, v in accepted.items()}
+        return [
+            _progress_record(lane, attempt=attempts[0], milestones=milestones),
+            _progress_record(lane, attempt=attempts[1], milestones={**milestones, "CHECKPOINT": launch + 2}),
+        ]
+
+    records = [*progress("retry", 100, (2, 2)), *progress("mixed", 200, (1, 2)), *progress("first", 300, (1, 1))]
+    strata = _spacing(observations, records).providers["cursor-cloud"].strata
+    assert strata["head"]["isolated"].attempts == 3
+    assert strata["head-first-attempt"]["isolated"].attempts == 1
+
+
+def test_launch_spacing_counts_membership_ignores_outcomes():
+    launches = [100, 110, 120, 300, 300, 500, 990]
+    endings = [
+        ("running", None, None),
+        ("reported", None, 60),
+        ("cancelled", None, 60),
+        ("timed-out", "no-result-in-time", 60),
+        ("timed-out", "handover-timeout", 60),
+        ("dropped", None, 5),
+    ]
+
+    def run(seed):
+        rng = random.Random(seed)
+        observations, progress = [], []
+        for i, launch in enumerate(launches):
+            state, reason, after = rng.choice(endings)
+            end = None if after is None else min(launch + after, 999)
+            observations += _launched(str(i), launch, state, reason, end=end, slice=i % 3)
+            milestones = {"LAUNCH_CALLED": launch, "RUNNER_ACCEPTED": launch + 1}
+            if rng.random() < 0.5:
+                milestones["CHECKPOINT"] = launch + 2
+            progress.append(_progress_record(str(i), milestones=milestones))
+        report = _spacing(observations, progress)
+        provider = report.providers["cursor-cloud"]
+        for buckets in provider.strata.values():
+            for bucket in buckets.values():
+                assert sum(bucket.outcomes.values()) == bucket.attempts
+                assert sum(bucket.timeouts.values()) == bucket.outcomes["timed-out"]
+                assert sum(bucket.timeout_stages.values()) == bucket.outcomes["timed-out"]
+        return provider.status_counts, _membership(report)["cursor-cloud"][4], provider
+
+    baseline = run(0)
+    assert baseline[0] == {
+        "first-in-group": 1, "later-in-group": 2, "tied": 2, "isolated": 1,
+        "missing-launch-time": 0, "incomplete-window": 1,
+    }
+    assert baseline[1][("head-first-attempt", "first-in-group")] == 1
+    assert baseline[1][("head-first-attempt", "later-in-group")] == 2
+    assert baseline[1][("head-first-attempt", "tied")] == 0
+    assert baseline[1][("head", "tied")] == 2
+    variants = [run(seed) for seed in range(1, 20)]
+    assert all(variant[:2] == baseline[:2] for variant in variants)
+    assert len({repr(variant[2]) for variant in variants}) > 1

@@ -106,6 +106,22 @@ _ACTIVE_STATES = frozenset(state for state, outcome in _STATES.items() if outcom
 SPACING_STATUSES = (
     "first-in-group", "later-in-group", "tied", "isolated", "missing-launch-time", "incomplete-window",
 )
+SPACING_OUTCOMES = ("reported", "timed-out", "failed", "cancelled", "active", "unknown")
+_SPACING_OUTCOME = {"product": "reported", "no-result": "timed-out", "missing-handover": "timed-out"}
+TIMEOUT_SPLITS = ("before-checkpoint", "after-checkpoint", "observer-gap")
+_TIMEOUT_SPLIT = {
+    "accepted-without-activity": "before-checkpoint",
+    "accepted-without-checkpoint": "before-checkpoint",
+    "activity-without-checkpoint": "before-checkpoint",
+    "checkpoint-without-bundle": "after-checkpoint",
+    "handover-complete": "after-checkpoint",
+    "no-runner-response": "observer-gap",
+    "accepted-observer-unavailable": "observer-gap",
+    "accepted-observer-unknown": "observer-gap",
+    "unobserved": "observer-gap",
+    "conflicting-progress": "observer-gap",
+}
+SPACING_STRATA = ("head", "head-first-attempt", "base-check")
 WARNING_STATUSES: tuple[str, ...] = (
     "flagged",
     "pending",
@@ -233,11 +249,20 @@ class SlowAttemptWarning:
 
 
 @dataclass(frozen=True)
+class SpacingOutcomes:
+    attempts: int
+    outcomes: dict[str, int]
+    timeouts: dict[str, int]
+    timeout_stages: dict[str, int]
+
+
+@dataclass(frozen=True)
 class ProviderLaunchSpacing:
     in_window_attempts: int
     accepted_attempts: int
     unobserved_launch_time_peers: int
     status_counts: dict[str, int]
+    strata: dict[str, dict[str, SpacingOutcomes]]
 
 
 @dataclass(frozen=True)
@@ -868,19 +893,47 @@ def _spacing_by_time(
     return statuses
 
 
+def _spacing_outcomes(attempts: Sequence[tuple[str, str | None]]) -> SpacingOutcomes:
+    outcomes = Counter(outcome for outcome, _ in attempts)
+    stages = Counter(stage for _, stage in attempts if stage is not None)
+    splits = Counter(_TIMEOUT_SPLIT[stage] for stage in stages.elements())
+    return SpacingOutcomes(
+        attempts=len(attempts),
+        outcomes={o: outcomes[o] for o in SPACING_OUTCOMES},
+        timeouts={s: splits[s] for s in TIMEOUT_SPLITS},
+        timeout_stages={s: stages[s] for s in (*STAGES, "conflicting-progress") if stages[s]},
+    )
+
+
+def _first_attempts(
+    attempts: Sequence[_ResolvedAttempt], progress: Mapping[tuple[str, str], list[_ProgressEntry]],
+) -> set[str]:
+    firsts, seen = set(), set()
+    for attempt in sorted(attempts, key=lambda a: (a.start is None, a.start or 0, a.id)):
+        if attempt.lane in seen:
+            continue
+        seen.add(attempt.lane)
+        if all(entry[0].attempt == 1 for entry in progress.get((attempt.id, attempt.runner), [])):
+            firsts.add(attempt.id)
+    return firsts
+
+
 def _assess_launch_spacing(
-    attempts: Iterable[_ResolvedAttempt],
+    attempts: Sequence[_ResolvedAttempt],
     by_lane: Mapping[str, Mapping[str, dict]],
     progress: Mapping[tuple[str, str], list[_ProgressEntry]],
     since: datetime,
     until: datetime,
     spacing: float,
+    activity_observable_runners: frozenset[str],
 ) -> LaunchSpacingReport:
     if _finite_float(spacing) is None or spacing <= 0:
         raise EvalLaneHealthError("launch spacing must be a positive finite number of seconds")
     start, stop = _epoch(since), _epoch(until)
+    agreed = _agreed_progress(progress, at=math.nextafter(stop, -math.inf))
+    firsts = _first_attempts(attempts, progress)
     launches: dict[str, Counter[float]] = defaultdict(Counter)
-    accepted: dict[str, list[float | None]] = defaultdict(list)
+    accepted: dict[str, list[tuple[_ResolvedAttempt, float | None]]] = defaultdict(list)
     totals: Counter[str] = Counter()
     missing: Counter[str] = Counter()
     for attempt in attempts:
@@ -898,17 +951,38 @@ def _assess_launch_spacing(
         if launch is None:
             missing[runner] += 1
         if is_accepted:
-            accepted[runner].append(launch)
+            accepted[runner].append((attempt, launch))
 
     providers = {}
     for runner in sorted(totals):
         statuses = _spacing_by_time(launches[runner], start, stop, spacing)
-        counts = Counter(statuses[t] if t is not None else "missing-launch-time" for t in accepted[runner])
+        counts: Counter[str] = Counter()
+        cells: dict[str, dict[str, list[tuple[str, str | None]]]] = defaultdict(lambda: defaultdict(list))
+        for attempt, launch in accepted[runner]:
+            status = statuses[launch] if launch is not None else "missing-launch-time"
+            counts[status] += 1
+            outcome = _SPACING_OUTCOME.get(attempt.outcome, attempt.outcome)
+            stage = None
+            key = (attempt.id, attempt.runner)
+            if outcome == "timed-out" and key in agreed and agreed[key] is None:
+                stage = "conflicting-progress"
+            elif outcome == "timed-out":
+                visible = _progress_before_cutoff(
+                    attempt, agreed.get(key), until=stop, activity_observable_runners=activity_observable_runners,
+                )
+                stage = "unobserved" if visible is None else diagnose(visible).stage
+            cells[attempt.kind][status].append((outcome, stage))
+            if attempt.kind == "head" and attempt.id in firsts:
+                cells["head-first-attempt"][status].append((outcome, stage))
         providers[runner] = ProviderLaunchSpacing(
             in_window_attempts=totals[runner],
             accepted_attempts=len(accepted[runner]),
             unobserved_launch_time_peers=missing[runner],
             status_counts={status: counts[status] for status in SPACING_STATUSES},
+            strata={
+                stratum: {status: _spacing_outcomes(cells[stratum][status]) for status in SPACING_STATUSES}
+                for stratum in (*SPACING_STRATA, *sorted(set(cells) - set(SPACING_STRATA)))
+            },
         )
     return LaunchSpacingReport(spacing, _iso_utc(since), _iso_utc(until), providers)
 
@@ -1412,7 +1486,9 @@ def build_diagnosis(
         launch_spacing=(
             None
             if launch_spacing_seconds is None
-            else _assess_launch_spacing(resolved, by_lane, progress_variants, since, until, launch_spacing_seconds)
+            else _assess_launch_spacing(
+                resolved, by_lane, progress_variants, since, until, launch_spacing_seconds, observable_runners,
+            )
         ),
     )
 
