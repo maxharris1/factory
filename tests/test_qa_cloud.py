@@ -339,6 +339,8 @@ class CursorCloudApiAdapter:
 
     def launch(self, lane: Lane) -> Launched:
         already_launched = lane.lane_id in self._by_lane
+        if not already_launched and self.name == "claude-cloud":
+            claude_cloud.check_brief(lane.brief)
         if not already_launched and self.launch_errors:
             err = self.launch_errors.pop(0)
             if isinstance(err, UsageLimit):
@@ -380,6 +382,15 @@ class CursorCloudApiAdapter:
 RunnerDouble = FakeRunner | ClaudeCloudCliAdapter | CursorCloudApiAdapter
 
 
+class ClaudeCapFake(FakeRunner):
+    """Refuses an oversized fresh brief after adopting, as ClaudeCloudRunner.launch does."""
+
+    def launch(self, lane: Lane) -> Launched:
+        if lane.lane_id not in self._by_lane:
+            claude_cloud.check_brief(lane.brief)
+        return super().launch(lane)
+
+
 def _runner_double(name: str, tmp_path: Path) -> RunnerDouble:
     if _CURSOR_APIS is not None:
         api = CursorApiFake()
@@ -387,7 +398,7 @@ def _runner_double(name: str, tmp_path: Path) -> RunnerDouble:
         return CursorCloudApiAdapter(name, tmp_path / f"{name}-work", api)
     if name == "claude-cloud" and _ACTIVE_CLAUDE_BACKEND is not None:
         return ClaudeCloudCliAdapter(tmp_path, _ACTIVE_CLAUDE_BACKEND)
-    return FakeRunner(name)
+    return ClaudeCapFake(name) if name == "claude-cloud" else FakeRunner(name)
 
 
 def live(count: int, packs: dict[str, str | None] | None = None) -> list[dict]:
@@ -1105,8 +1116,8 @@ def test_replay_never_reuses_when_a_stranger_answers_in_front_of_the_lane(
     assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
 
 
-def _signed_lab(tmp_path: Path, runner: str = "claude-cloud") -> Lab:
-    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+def _signed_lab(tmp_path: Path, runner: str = "claude-cloud", *, lanes: int = 1, gate: str = "report") -> Lab:
+    lab = Lab(tmp_path, lanes=lanes, runners=(runner,), gate=gate)
     s3 = _s3_storage(endpoint="https://store.example")
     lab.storage.sign_upload = s3.sign_upload
     lab.storage.sign_download = s3.sign_download
@@ -1241,6 +1252,92 @@ def test_brief_visibility_replay_omission_differs_from_missing_milestone(tmp_pat
     assert omitted_stall.removesuffix(" startup=omitted:argument-cap").split(";")[0] == (
         requested.removesuffix(" startup=requested").split(";")[0]
     )
+
+
+def _crash_after_launch(lab: Lab) -> None:
+    fake = lab.fakes["claude-cloud"]
+    launch = fake.launch
+
+    def launch_then_crash(lane):
+        launch(lane)
+        raise SystemExit("worker killed")
+
+    fake.launch = launch_then_crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    fake.launch = launch
+
+
+def _restart_with_longer_boot(lab: Lab) -> None:
+    base = lab.run.thread.base.factory
+    lane = replace(base.qa.lane, boot=f"{base.qa.lane.boot}\ntrue")
+    factory = replace(base, qa=replace(base.qa, lane=lane))
+    lab.worker = lab.new_worker()
+    lab.worker.factory = lambda repo: factory
+
+
+@pytest.mark.parametrize("ids", [34, 37])
+def test_recovery_adopts_a_launched_session_whose_fresh_render_no_longer_fits(tmp_path: Path, ids: int) -> None:
+    probe = _signed_lab(tmp_path / "probe")
+    probe.enqueue(ids=ids)
+    probe.tick()
+    [unpadded] = probe.launched()
+    lab = _signed_lab(tmp_path / "run")
+    lab.enqueue(ids=ids, pad="x" * (131071 - len(unpadded.brief.encode())))
+    lab.silent.add((0, 1))
+    _crash_after_launch(lab)
+    [original] = lab.launched()
+    assert len(original.brief.encode()) == 131071
+    assert bool(_receipts(original.brief)) is (ids == 34)
+
+    _restart_with_longer_boot(lab)
+    lab.tick()
+
+    assert lab.run.rows("SELECT state, agent_id, launch_called_at IS NOT NULL FROM qa_lanes") == [
+        ("running", lab.agent_id(1), 1)
+    ]
+    assert lab.launched() == [original]
+    lab.tick(13)
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+    assert [row[3] for row in lab.lanes()] == ["timed-out"]
+    assert not [line for line in lab.logs if "refused" in line or "omitted by design" in line]
+    stalls = [line for line in lab.logs if " startup=" in line]
+    assert stalls and all(line.endswith(" startup=unknown") for line in stalls)
+    _assert_redacted(lab, tmp_path)
+
+
+def test_cancel_after_a_crash_before_an_oversized_launch_frees_the_lane(tmp_path: Path) -> None:
+    lab = _signed_lab(tmp_path, gate="block")
+    lab.run.post("r1", ready(HEAD_A, body=scenarios(*(f"qa-{n}" for n in range(1, 39)), pack="demo")), head=HEAD_A)
+    lab.run.poll()
+
+    def crash(*_args):
+        raise SystemExit("worker killed")
+
+    lab.worker._lane = crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    assert lab.run.rows("SELECT state, launch_called_at IS NOT NULL FROM qa_lanes") == [("launching", 1)]
+
+    _cancel_by_new_head(lab)
+    lab.worker = lab.new_worker()
+    lab.tick(4)
+
+    assert lab.launched() == []
+    assert [line for line in lab.logs if "stop failed" in line] == []
+    assert lab.run.rows("SELECT state FROM qa_lanes") == [("cancelled",)]
+
+
+def test_brief_refusal_beside_a_real_outage_charges_the_outage(tmp_path: Path) -> None:
+    lab = _signed_lab(tmp_path, lanes=3)
+    lab.enqueue(ids=38, regression=tuple(f"qa-{n}" for n in range(1, 39)))
+    lab.tick()
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage("upstream 503"))
+    lab.tick(4)
+
+    reasons = {row[1]: row[4] for row in lab.lanes() if row[3] in ("gap", "timed-out")}
+    assert "launch-failed:BriefTooLarge" in reasons.values() and "launch-failed:RunnerOutage" in reasons.values()
+    assert lab.run.rows("SELECT failures, last_error FROM qa_runner_failures") == [(1, "RunnerOutage")]
 
 
 def test_second_miss_makes_the_run_blocked(tmp_path: Path) -> None:

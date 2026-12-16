@@ -38,7 +38,10 @@ so the worker never invokes the provider, records no launch call and charges
 no outage. To fit that bound, Claude lanes drop their optional startup receipts
 and log `startup receipts omitted by design (argument-cap)`. Their stall lines
 end with `startup=omitted:argument-cap`, so a missing startup milestone there
-is expected. Cursor lanes keep their receipts. See the
+is expected. A restarted worker cannot know what an earlier process sent, so a
+recovered launch logs `startup=unknown`. The runner adopts a saved session
+before it checks the size, so a recovered lane keeps its session even when a
+fresh render no longer fits. Cursor lanes keep their receipts. See the
 [brief-cap tests](../tests/test_qa_cloud.py).
 
 ## How close together were QA launches?

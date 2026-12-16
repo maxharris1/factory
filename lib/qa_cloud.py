@@ -111,7 +111,7 @@ BUCKET_BACKOFF_SECONDS = 900
 BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 LOCAL_DOCKER_RUNNER = "local-docker"
-StartupObservation = Literal["requested", "omitted:argument-cap", "not-offered"]
+StartupObservation = Literal["requested", "omitted:argument-cap", "not-offered", "unknown"]
 _POST_BOOT_RUNNERS = frozenset({"claude-cloud", "cursor-cloud"})
 _MEASUREMENT_RECORD = "exploration/measurement.json"
 _RECEIPT_CAPABILITIES = frozenset({caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS})
@@ -1974,10 +1974,11 @@ class QaWorker:
             other.agent_id for other in self._lanes(row.run_id)
         )
         runner = row.runner
+        recovered = row.launch_called_at is not None and runner != LOCAL_DOCKER_RUNNER
         with self.queue.connect() as connection:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now()) is not None:
                 return "deferred"
-            if row.launch_called_at is None or runner == LOCAL_DOCKER_RUNNER:
+            if not recovered:
                 row = replace(row, launch_called_at=self.queue.now())
                 connection.execute(
                     "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (row.launch_called_at, row.lane_id)
@@ -2095,7 +2096,7 @@ class QaWorker:
             )
             self._progress(row, Milestone.RUNNER_ACCEPTED, accepted_at, pool_member=launched.served_by)
             self._start_telemetry(plan, row)
-            self._startup[row.lane_id] = startup = _startup_observation(runner, links)
+            self._startup[row.lane_id] = startup = "unknown" if recovered else _startup_observation(runner, links)
             if startup == "omitted:argument-cap":
                 self.log(
                     f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: startup receipts omitted by design "
@@ -2226,7 +2227,6 @@ class QaWorker:
                 links = replace(links, startup=())
                 facts = replace(facts, links=links)
                 brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
-                check_brief(brief)
         return Lane(
             lane_id=row.lane_id,
             brief=brief,
@@ -3163,7 +3163,10 @@ class QaWorker:
             agent_id = row.agent_id
             if agent_id is None:
                 lane, links = self._lane(self._plan(job), row, row.runner)
-                launched = runner.launch(lane)
+                try:
+                    launched = runner.launch(lane)
+                except BriefTooLarge:
+                    return True
                 agent_id = launched.agent_id
                 with self.queue.connect() as connection:
                     connection.execute(
@@ -4248,7 +4251,7 @@ def _back_off(connection: sqlite3.Connection, runner: str, until: float) -> None
 def _launch_error(rows: Sequence[LaneRow]) -> str:
     failed = [
         row.reason for row in newest(rows).values()
-        if row.state in GAPS and row.reason and row.reason.startswith("launch-failed:")
+        if row.state in GAPS and row.reason and row.reason.startswith("launch-failed:") and row.reason != BRIEF_REFUSED
     ]
     return failed[-1].removeprefix("launch-failed:") if failed else "BLOCKED"
 
