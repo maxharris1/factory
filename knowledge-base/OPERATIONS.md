@@ -12,6 +12,19 @@
 3. Record evidence on the relevant revision, what it covers and what remains
    unknown. Reuse a previous measurement only when its inputs still match.
 
+## Compare a draft with a QA brief
+
+Run `orch check-ticket --repo owner/name --draft draft.md --existing-brief brief.md`
+locally. In [the comparison](../lib/ticket_check.py), `drift` means a journey keeps
+its frozen pass test despite a wording edit. `edited-tag` identifies changes to
+QA assignments. Resolve missing, malformed or ambiguous inputs before relying on
+the comparison. It leaves the live QA plan unchanged.
+
+The [CLI](../tests/test_ticket_check_cli.py) shows scrubbed wording for changed
+pass tests. It omits criterion prose from the general preview and the rendered
+brief from combined `--handoffs` output. Run `--handoffs` on the draft alone
+to inspect the full proposed brief locally.
+
 ## Triage a slow QA lane
 
 | Observed fact | Check next |

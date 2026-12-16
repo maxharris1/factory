@@ -218,8 +218,8 @@ def _check_ticket(argv: list[str]) -> int:
         return _ticket_check_error(reason)
 
     comparison = compare_brief_handoff(existing_brief, body) if existing_brief is not None else None
-    if comparison is not None and comparison.pass_test_changes:
-        drift_warnings = tuple(
+    if comparison is not None:
+        warnings = [
             TicketFinding(
                 severity="warning",
                 code="brief-pass-test-drift",
@@ -231,11 +231,23 @@ def _check_ticket(argv: list[str]) -> int:
                 value=change.criterion,
             )
             for change in comparison.pass_test_changes
+        ]
+        warnings.extend(
+            TicketFinding("warning", f"brief-{edit.kind}", "Acceptance criteria", edit.criterion, edit.criterion)
+            for edit in comparison.tag_changes
         )
-        preview = replace(preview, warnings=(*preview.warnings, *drift_warnings))
+        warnings.extend(
+            TicketFinding("warning", f"brief-comparison-{comparison.status}", "Acceptance criteria", problem)
+            for problem in comparison.problems
+        )
+        preview = replace(
+            preview,
+            criteria=tuple(replace(item, text="[omitted]") for item in preview.criteria),
+            warnings=(*preview.warnings, *warnings),
+        )
 
     handoffs = (
-        _handoff_preview(body, preview, settings, title=args.title, labels=tuple(args.labels))
+        _handoff_preview(body, preview, settings, title=args.title, labels=tuple(args.labels), comparison=comparison)
         if args.handoffs
         else None
     )
@@ -272,7 +284,7 @@ def _ticket_check_parser() -> _Parser:
     parser.add_argument("--factory", type=Path, default=None)
     parser.add_argument("--checkout", type=Path, default=None)
     parser.add_argument("--features-dir", type=Path, default=None)
-    parser.add_argument("--existing-brief", type=Path, default=None)
+    parser.add_argument("--existing-brief", default=None)
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--handoffs", action="store_true")
     return parser
@@ -325,10 +337,13 @@ def _read_draft_body(draft_arg: str) -> str:
         raise _TicketCheckError(f"cannot read draft: {exc or type(exc).__name__}") from exc
 
 
-def _read_existing_brief(path: Path) -> str:
-    if not path.is_file():
-        raise _TicketCheckError(f"existing brief file not found: {path}")
+def _read_existing_brief(arg: str) -> str:
+    if not arg.strip() or arg.strip() == "-":
+        raise _TicketCheckError("existing brief requires a file path")
+    path = Path(arg)
     try:
+        if not path.is_file():
+            raise _TicketCheckError(f"existing brief file not found: {path}")
         return path.read_bytes().decode("utf-8")
     except (OSError, UnicodeError) as exc:
         raise _TicketCheckError(f"cannot read existing brief {path}: {exc or type(exc).__name__}") from exc
@@ -597,9 +612,12 @@ def _bare_url(url: str) -> str:
         parts = urlsplit(url)
     except ValueError:
         return redact(url)
-    host = parts.netloc.rpartition("@")[2]
+    host = redact(parts.netloc.rpartition("@")[2])
     query = "?[redacted]" if parts.query else ""
-    fragment = f"#{redact(parts.fragment)}" if parts.fragment else ""
+    fragment = ""
+    if parts.fragment:
+        signed = parts.query or "=" in parts.fragment or "?" in parts.fragment
+        fragment = "#[redacted]" if signed else f"#{redact(parts.fragment)}"
     return f"{parts.scheme}://{host}{redact(parts.path)}{query}{fragment}"
 
 
@@ -610,6 +628,7 @@ def _handoff_preview(
     *,
     title: str | None,
     labels: tuple[str, ...],
+    comparison: BriefComparison | None,
 ) -> dict[str, object] | None:
     """The brief and go the feeder would post, and what the dispatcher and QA read back; None if intake refuses."""
     if not preview.intake_accepted:
@@ -654,12 +673,13 @@ def _handoff_preview(
     plan = QaPlan.parse(brief)
     live = from_plan(plan) if plan is not None else None
     regression = set(live.regression) if live is not None else set()
+    changed = {change.criterion for change in comparison.pass_test_changes} if comparison else None
     lanes = [
         {
             "id": scenario.id,
             "criterion": scenario.criterion,
             "lane": "regression" if scenario.id in regression else "new",
-            "pass_test": scenario.passes,
+            "pass_test": scenario.passes if changed is None or scenario.criterion in changed else "[omitted]",
         }
         for scenario in (live.scenarios if live is not None else ())
     ]
@@ -684,7 +704,7 @@ def _handoff_preview(
         "design_refs": design_refs,
         "design_section_without_ref": not refs and _has_design_heading(body),
         "clipped": clipped,
-        "brief": brief,
+        "brief": brief if comparison is None else "[omitted]",
         "go": go,
     }
 
@@ -740,29 +760,23 @@ def _format_handoffs(handoffs: dict[str, object] | None) -> str:
 
 
 def _format_brief_comparison(comparison: BriefComparison) -> str:
-    if not comparison.has_qa_plan:
-        return "brief_comparison: no_qa_plan"
-    if comparison.edited_tag_criterion is not None:
-        reason = f" ({comparison.edited_tag_reason})" if comparison.edited_tag_reason else ""
-        return "\n".join(
-            [
-                "brief_comparison: edited_tag",
-                f"edited_tag: {comparison.edited_tag_criterion}{reason}",
-                "pass_test_changes (0): none",
-            ]
-        )
-    if not comparison.pass_test_changes:
-        return "brief_comparison: match\npass_test_changes (0): none"
+    def heading(name: str, items: Sequence[object]) -> str:
+        return f"{name} ({len(items)}):" if items else f"{name} (0): none"
 
-    lines = [
-        "brief_comparison: drift",
-        f"pass_test_changes ({len(comparison.pass_test_changes)}):",
-    ]
+    lines = [f"brief_comparison: {comparison.status}", heading("tag_changes", comparison.tag_changes)]
+    for edit in comparison.tag_changes:
+        lines.append(
+            f"  - {edit.criterion} {edit.kind} frozen=[{', '.join(edit.frozen_journeys)}] "
+            f"proposed=[{', '.join(edit.proposed_journeys)}]"
+        )
+    lines.append(heading("problems", comparison.problems))
+    lines.extend(f"  - {problem}" for problem in comparison.problems)
+    lines.append(heading("pass_test_changes", comparison.pass_test_changes))
     for change in comparison.pass_test_changes:
         scope = f"{change.lane}: {', '.join(change.journeys)}" if change.journeys else change.lane
         lines.extend(
             [
-                f"  - {change.scenario_id} ({change.criterion}) [{scope}]",
+                f"  - {change.scenario_id} ({change.criterion}) [{scope}] {change.kind}",
                 f"    frozen_pass_test: {change.frozen_pass_test}",
                 f"    proposed_pass_test: {change.proposed_pass_test}",
             ]

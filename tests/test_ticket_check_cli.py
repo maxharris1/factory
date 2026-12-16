@@ -930,10 +930,14 @@ def test_existing_brief_reports_same_tag_pass_test_drift_in_text_and_json(tmp_pa
     assert payload["brief_comparison"] == {
         "has_qa_plan": True,
         "has_drift": True,
+        "status": "drift",
+        "tag_changes": [],
+        "problems": [],
         "edited_tag_criterion": None,
         "edited_tag_reason": None,
         "pass_test_changes": [
             {
+                "kind": "pass-test-stale",
                 "scenario_id": "qa-1",
                 "criterion": "ac-2",
                 "lane": "regression",
@@ -1000,6 +1004,9 @@ def test_existing_brief_no_warning_on_identical_or_unrelated_prose_edit(tmp_path
         assert payload["brief_comparison"] == {
             "has_qa_plan": True,
             "has_drift": False,
+            "status": "match",
+            "tag_changes": [],
+            "problems": [],
             "edited_tag_criterion": None,
             "edited_tag_reason": None,
             "pass_test_changes": [],
@@ -1136,6 +1143,9 @@ def test_existing_brief_reports_drift_for_bold_heading_checkbox_replay(tmp_path:
         assert control_payload["brief_comparison"] == {
             "has_qa_plan": True,
             "has_drift": False,
+            "status": "match",
+            "tag_changes": [],
+            "problems": [],
             "edited_tag_criterion": None,
             "edited_tag_reason": None,
             "pass_test_changes": [],
@@ -1177,10 +1187,14 @@ def test_existing_brief_reports_drift_for_bold_heading_checkbox_replay(tmp_path:
     assert payload["brief_comparison"] == {
         "has_qa_plan": True,
         "has_drift": True,
+        "status": "drift",
+        "tag_changes": [],
+        "problems": [],
         "edited_tag_criterion": None,
         "edited_tag_reason": None,
         "pass_test_changes": [
             {
+                "kind": "pass-test-stale",
                 "scenario_id": "qa-1",
                 "criterion": "ac-1",
                 "lane": "regression",
@@ -1213,3 +1227,59 @@ def test_existing_brief_reports_drift_for_bold_heading_checkbox_replay(tmp_path:
     assert "qa-1 (ac-1) [regression: cli-scratch-db]" in text_run.stdout
     assert "frozen_pass_test: Show exactly two rows." in text_run.stdout
     assert "proposed_pass_test: Show exactly three rows." in text_run.stdout
+
+
+@pytest.mark.parametrize("options", [(), ("--json",), ("--handoffs",), ("--handoffs", "--json")])
+def test_existing_brief_boundary_output_is_deterministic_and_private(tmp_path: Path, options: tuple[str, ...]) -> None:
+    draft = GOOD_DRAFT.replace("- A CLI invocation", "- qa: PRIVATE-UNCHANGED\n- A CLI invocation")
+    token = "ghp_" + "z" * 36
+    url = "https://user:PRIVATE-PASSWORD@example.org/file?X-Amz-Signature=PRIVATE-SIGNATURE#sig=PRIVATE"
+    original = draft.replace("Run the", f"{token} {url} https://{token}.example.org/path Run the")
+    brief = _write_existing_brief(tmp_path / "brief.md", original)
+    with brief.open("a") as stream:
+        stream.write("### Ticket\n```\nPRIVATE-TICKET\n```\n### factory.md\nPRIVATE-CONTEXT\n")
+    args = ["check-ticket", "--repo", "maxharris1/factory", "--draft", "-", "--existing-brief", str(brief), *options]
+    first, second = [_run_orch(args, cwd=tmp_path, stdin=draft) for _ in range(2)]
+    assert first.returncode == second.returncode == 0
+    assert first.stderr == second.stderr == ""
+    assert first.stdout == second.stdout
+    assert "PRIVATE" not in first.stdout and token not in first.stdout
+    assert "https://example.org/file?[redacted]" in first.stdout
+    assert "pass-test-stale" in first.stdout
+
+
+@pytest.mark.parametrize("arg", [".", "bad.bin", "", "-"])
+def test_existing_brief_io_errors_exit_2(tmp_path: Path, arg: str) -> None:
+    (tmp_path / "bad.bin").write_bytes(b"PRIVATE\xff")
+    (tmp_path / "-").write_text("PRIVATE")
+    run = _run_orch(
+        ["check-ticket", "--repo", "maxharris1/factory", "--draft", "-", "--existing-brief", arg],
+        cwd=tmp_path, stdin=GOOD_DRAFT,
+    )
+    assert run.returncode == 2 and run.stdout == ""
+    assert "existing brief" in run.stderr and "PRIVATE" not in run.stderr
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_existing_brief_reports_tag_changes_and_problems_without_prose(tmp_path: Path, extra: tuple[str, ...]) -> None:
+    brief = _write_existing_brief(tmp_path / "brief.md", GOOD_DRAFT)
+    args = ["check-ticket", "--repo", "maxharris1/factory", "--draft", "-", "--existing-brief", str(brief), *extra]
+    removed = _run_orch(args, cwd=tmp_path, stdin=GOOD_DRAFT.replace("qa(cli-scratch-db):", "review:"))
+    draft = GOOD_DRAFT.split("## Acceptance criteria")[0] + "## Acceptance criteria\n- ac-2: qa: PRIVATE\n"
+    mismatch = _run_orch(args, cwd=tmp_path, stdin=draft)
+    assert removed.returncode == mismatch.returncode == 0
+    assert "brief-qa-tag-removed" in removed.stdout and "brief-pass-test-drift" not in removed.stdout
+    assert "brief-comparison-ambiguous" in mismatch.stdout and "PRIVATE" not in mismatch.stdout
+    problem = "draft-ac-prefix-mismatch:ac-1!=ac-2"
+    if extra:
+        assert json.loads(removed.stdout)["brief_comparison"]["tag_changes"] == [
+            {
+                "criterion": "ac-2", "kind": "qa-tag-removed",
+                "frozen_journeys": ["cli-scratch-db"], "proposed_journeys": [],
+            }
+        ]
+        assert json.loads(mismatch.stdout)["brief_comparison"]["problems"] == [problem]
+    else:
+        assert "brief_comparison: edited-tag\ntag_changes (1):" in removed.stdout
+        assert "ac-2 qa-tag-removed frozen=[cli-scratch-db] proposed=[]" in removed.stdout
+        assert f"problems (1):\n  - {problem}" in mismatch.stdout
