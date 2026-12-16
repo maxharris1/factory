@@ -640,6 +640,11 @@ def test_ac3_faster_but_harmful_variant_is_rejected(capsys, tmp_path, threshold)
     (lambda b: next(r for r in b["assignments"] if r["unit"] == "p-03").update(finished_at=None),
      "control broken-adjacent-label unobserved"),
     (lambda b: b["observations"]["c-01"].update(ruling=None), "comparison false-block measure unobserved"),
+    (lambda b: next(r for r in b["assignments"] if r["unit"] == "p-04").update(
+        exposure={"stage": "reset-confirmed", "reason": None, "head": None}), "control stale-proof unobserved"),
+    (lambda b: next(r for r in b["assignments"] if r["unit"] == "p-04").update(
+        head=None, exposure={"stage": "reset-confirmed", "reason": None, "head": "2" * 40}),
+     "control stale-proof unobserved"),
 ])
 def test_ac3_small_or_unobserved_pilot_is_inconclusive(capsys, tmp_path, mutate, missing):
     bundle = _sufficient(pilot.BUILTIN_BUNDLE)

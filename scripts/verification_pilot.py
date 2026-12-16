@@ -539,9 +539,11 @@ def _arm_outcome(rows: list[dict]) -> dict:
     }
 
 
-def _stale_proof(assignment: Assignment) -> bool:
+def _stale_proof(assignment: Assignment) -> bool | None:
     exposure = assignment.exposure
     if exposure.stage in EXECUTED_STAGES:
+        if exposure.head is None or assignment.head is None:
+            return None
         return exposure.head != assignment.head
     return any(p.fullmatch(exposure.reason or "") for p in STALE_REASONS)
 
@@ -560,7 +562,10 @@ def _control(name: str, row: dict, assignment: Assignment) -> str:
     if row["exposure"] == "unknown":
         return "unobserved"
     if name == "stale-proof":
-        return "passed" if row["exposure"] == "contaminated" and _stale_proof(assignment) else "failed"
+        stale = _stale_proof(assignment)
+        if stale is None:
+            return "unobserved"
+        return "passed" if row["exposure"] == "contaminated" and stale else "failed"
     unavailable = assignment.exposure.reason == UNAVAILABLE_RESET_REASON
     return "passed" if row["exposure"] == "offered" and unavailable else "failed"
 
