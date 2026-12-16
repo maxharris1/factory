@@ -31,16 +31,28 @@ cannot establish actual spend.
 ## Observe each arm separately
 
 Pass a started arm's `reservation_id` to `observe_arm_limits` with the observed
-elapsed time and artifact sizes. Each field is checked on its own. An
-unknown, pending or failed reservation, or a malformed measurement, raises
+elapsed time and artifact sizes. Each field is checked on its own. A known
+pending (`reserved`) reservation whose `launch_started` outcome was never
+recorded—whether due to a crash, zero-byte write failure or torn tail—still
+counts as a valid stop trigger on a known overrun: `observe_arm_limits` stops
+the trial with that `reservation_id` as trigger, requests shutdown with
+`arm_id=None` without inferring an arm identity or termination, and returns
+`StopDispatchResult` rather than raising. Within the limits, a pending
+reservation still raises `ArmObservationError` with `fields=("reservation_id",)`
+and `dispatch=None`, writing nothing and requesting no shutdown.
+
+An unknown or failed reservation, or a malformed measurement, raises
 `ArmObservationError`, a `ValueError` whose `fields` name the rejected fields
 and never their values. If another field in the same call is over its cap,
-the stop is persisted and shutdown is requested for the known outstanding arms
-before the error is raised, and `dispatch` holds that result. The stop is
-recorded with no trigger unless the reference names a started arm. With no
-overrun, invalid input writes no ledger entry and requests no shutdown. The
-caller supplies the measurements. The ledger runs no timer or artifact
-collector.
+the stop is dispatched for the known outstanding arms (never targeting a failed
+or foreign reservation) before the error is raised, and `dispatch` holds that
+result. The stop is recorded with no trigger unless the reference names a
+started arm or a pending reservation with an overrun. With no overrun, invalid
+input writes no ledger entry and requests no shutdown; on an intact started arm
+after an earlier unpersisted stop, `observe_arm_limits` returns `stopped=True`,
+`persisted=False` and `reasons` naming the failure (`ledger-write-failed` or
+the ledger's `integrity_reasons`). The caller supplies the measurements. The
+ledger runs no timer or artifact collector.
 
 | Per-arm observation | Last allowed value | First whole unit over |
 | --- | ---: | ---: |
@@ -55,15 +67,50 @@ fraction of a second, triggers a stop for the whole trial.
 
 **Request shutdown.** The ledger records each exceeded limit with the
 triggering reservation, blocks new starts and asks the stopper to cancel
-every outstanding arm. Pending launches count as outstanding. A failure to
-persist the stop or cancel one arm does not prevent attempts to stop peers.
+every outstanding arm. Pending launches count as outstanding with `arm_id=None`;
+failed launches are skipped. A failure to sync the ledger directory, persist
+the stop or cancel one arm does not prevent attempts to stop peers.
 
-**Confirm termination independently.** A stop request leaves shutdown
-unconfirmed. Only `confirm_stop` with a positive terminal observation can
-record confirmation. If an arm appears after confirmation of a pending
-reservation, it needs shutdown and confirmation again. Escalate unconfirmed
-shutdown or uncertain ledger integrity to the host operator. Keep the trial
-disabled.
+**Fallback stop markers and truthful status.** When a stop cannot be appended
+to `trial-ledger.jsonl` (write or directory-sync failure, mid-loop append
+failure, or an already corrupt ledger), the ledger never appends to a corrupt
+file. Instead it records every unpersisted stop reason in memory and writes
+mode `0600` fallback `stop-failed-<reason>` marker files in the ledger
+directory (without following symlinks) before syncing the directory.
+`StopDispatchResult.persisted` is `False` with explicit `reasons`
+(`ledger-write-failed` or `integrity_reasons`, plus `stop-marker-write-failed`
+if marker creation or sync also fails), and `safe_summary` keeps `stopped`,
+`stop_reasons`, `unconfirmed_stop_count` and `escalation_required=True`
+truthful even when zero arms are outstanding.
+
+**Confirm termination independently and recovery boundary.** A stop request
+leaves shutdown unconfirmed. Only `confirm_stop` with a positive terminal
+observation can record confirmation, and it refuses to clear unresolved stops
+when no durable `stop_requested` record exists in `trial-ledger.jsonl` or when
+`integrity_uncertain` is true. If an arm appears after confirmation of a
+pending reservation, it needs shutdown and confirmation again. Across a process
+restart:
+
+- *Intact ledger with durable stop:* the stopped state, `unconfirmed_stops`,
+  and refusal of further launches persist in `trial-ledger.jsonl` until
+  independent `confirm_stop` confirmation.
+- *Zero-byte write failure with fallback marker:* `stop-failed-<reason>`
+  markers preserve `stopped=True`, `stop_reasons`, launch refusal and
+  `escalation_required=True`, while `confirm_stop` refuses confirmation until
+  the operator reconciles or retires the ledger.
+- *Corrupt ledger or torn tail:* replay keeps prior reservations and blocks all
+  further launches and confirmations (`ledger-integrity-uncertain`); markers
+  preserve all observed unpersisted stop reasons, and the operator must verify
+  provider-side shutdown and retire the corrupt ledger directory.
+- *Double write failure (both ledger append and fallback marker fail, e.g. an
+  unwritable directory):* the live `TrialLedger` instance remains stopped and
+  blocks further starts in-process, and returns `stop-marker-write-failed` for
+  immediate operator escalation, but a fresh process reopening the directory
+  has no durable stop record on disk unless a prior stop or corruption already
+  existed.
+
+Escalate unconfirmed shutdown, failed stop persistence or uncertain ledger
+integrity to the host operator. Keep the trial disabled.
 
 ## Share totals
 
