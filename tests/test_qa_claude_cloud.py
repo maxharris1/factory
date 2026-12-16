@@ -4564,7 +4564,56 @@ def test_brief_cap_replay_refuses_before_spawn(tmp_path: Path, path: str, char: 
         runner.launch(lane)
     assert str(refused.value) == f"brief is {size} bytes; one claude launch argument holds at most 131071"
     assert spawned == [] and [call for call in _calls(_state) if "-p" not in call["argv"]] == []
-    assert [req["brief"] for req in _requests(transport, "launch")] == ([] if path == "local" else [brief])
+    assert _requests(transport, "launch") == []
+
+
+def test_fresh_helper_lane_refuses_an_oversized_brief_without_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    dispatch = transport.exchange
+
+    def lose_every_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        dispatch(argv, timeout=timeout, input=input)
+        return Exchanged(255, b"", "Connection closed")
+
+    monkeypatch.setattr(transport, "exchange", lose_every_reply)
+    lane = _lane(brief=_brief_of(132615, "a"))
+
+    for _ in range(3):
+        with pytest.raises(claude_cloud.BriefTooLarge):
+            _ssh_runner(tmp_path, transport, target=target).launch(lane)
+
+    assert _requests(transport, "launch") == []
+    assert [call for call in _calls(bot_state) if "-p" not in call["argv"]] == []
+
+
+def test_helper_refusal_of_a_dispatched_lane_stops_later_dispatches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    dispatch = transport.exchange
+
+    def drop_the_first_launch(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        if json.loads(input)["op"] == "launch" and not _requests(transport, "launch"):
+            raise SystemExit("worker killed before the helper ran")
+        return dispatch(argv, timeout=timeout, input=input)
+
+    lane = _lane(brief=_brief_of(131071, "a"))
+    monkeypatch.setattr(transport, "exchange", drop_the_first_launch)
+    with pytest.raises(SystemExit):
+        _ssh_runner(tmp_path, transport, target=target).launch(lane)
+    monkeypatch.setattr(transport, "exchange", dispatch)
+    grown = replace(lane, brief=lane.brief + "\ntrue")
+
+    for _ in range(3):
+        with pytest.raises(claude_cloud.BriefTooLarge):
+            _ssh_runner(tmp_path, transport, target=target).launch(grown)
+
+    assert [req["brief"] for req in _requests(transport, "launch")] == [grown.brief]
+    assert [call for call in _calls(bot_state) if "-p" not in call["argv"]] == []
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="MAX_ARG_STRLEN is a Linux bound")

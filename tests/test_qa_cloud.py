@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -64,6 +64,7 @@ from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched
 from lib.qa_runners import claude_cloud
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
+from lib.remote import Exchanged
 from tests.qa_fakes import FakeRunner
 from tests.test_qa_brief import brief_block, free_port, recording_env, run_script
 from tests.test_qa_storage import _storage as _s3_storage
@@ -1207,6 +1208,34 @@ def test_brief_cap_replay_38_scenarios_never_launches(tmp_path: Path) -> None:
     assert [row[3:] for row in lab.lanes()] == [("gap", "launch-failed:BriefTooLarge", "claude-cloud")]
     assert lab.header()["result"] != "PASS"
     assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+
+
+def test_brief_cap_replay_38_scenarios_never_reaches_the_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_qa_claude_cloud import _bot_transport, _requests, _ssh_runner
+
+    transport, _state = _bot_transport(tmp_path / "helper")
+    dispatch = transport.exchange
+
+    def lose_every_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        dispatch(argv, timeout=timeout, input=input)
+        return Exchanged(255, b"", "Connection closed")
+
+    monkeypatch.setattr(transport, "exchange", lose_every_reply)
+    lab = _signed_lab(tmp_path / "lab", gate="block")
+    lab.fakes["claude-cloud"] = _ssh_runner(
+        tmp_path / "helper", transport, environments={"full-stack": "ccpool_full_stack"}
+    )
+    lab.worker = lab.new_worker()
+    lab.enqueue(ids=38)
+    lab.tick(14)
+
+    assert _requests(transport, "launch") == []
+    assert [row[3:] for row in lab.lanes()] == [("gap", "launch-failed:BriefTooLarge", "claude-cloud")]
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+    assert lab.run.rows("SELECT * FROM qa_runner_backoff") == []
+    assert lab.run.rows("SELECT event FROM job_events WHERE event = 'qa-requeued'") == []
 
 
 def test_brief_visibility_replay_cursor_keeps_startup_receipts(tmp_path: Path) -> None:

@@ -1126,6 +1126,12 @@ class ClaudeCloudRunner:
             home=self._home,
         )
 
+    def _dispatch_marker(self, lane_id: str) -> Path:
+        return _assert_safe_host_path(
+            self._work_root() / "lanes" / f"{_lane_marker_stem(lane_id)}.dispatched",
+            home=self._home,
+        )
+
     def _sessions_dir(self) -> Path:
         return _assert_safe_host_path(self._work_root() / "sessions", home=self._home)
 
@@ -1448,8 +1454,9 @@ class ClaudeCloudRunner:
                 return saved
 
             helper = self._helper()
-            # The helper consults its launch receipt before it refuses an oversized brief.
-            if helper is None:
+            dispatched = self._dispatch_marker(lane.lane_id)
+            # Only a lane sent to the helper before can hold a receipt the helper adopts ahead of its size check.
+            if helper is None or not dispatched.exists():
                 check_brief(lane.brief)
             remote_url = self._validate_lane(lane)
             accounts = self._resolve_environment(lane)
@@ -1457,7 +1464,12 @@ class ClaudeCloudRunner:
             if helper is None:
                 started = self._local_launch(lane, remote_url, accounts, labels)
             else:
-                started = self._remote_launch(helper, lane, remote_url, accounts, labels)
+                _write_json_if_absent(dispatched, {"lane_id": lane.lane_id})
+                try:
+                    started = self._remote_launch(helper, lane, remote_url, accounts, labels)
+                except BriefTooLarge:
+                    dispatched.unlink(missing_ok=True)
+                    raise
             launched = replace(started.launched, served_by=started.pool_member, adopted=started.adopted)
             self._persist_markers(
                 lane,
