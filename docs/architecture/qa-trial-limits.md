@@ -71,37 +71,46 @@ every outstanding arm. Pending launches count as outstanding with `arm_id=None`;
 failed launches are skipped. A failure to sync the ledger directory, persist
 the stop or cancel one arm does not prevent attempts to stop peers.
 
-**Fallback stop markers and truthful status.** When a stop cannot be appended
-to `trial-ledger.jsonl` (write or directory-sync failure, mid-loop append
-failure, or an already corrupt ledger), the ledger never appends to a corrupt
-file. Instead it records every unpersisted stop reason in memory and writes
-mode `0600` fallback `stop-failed-<reason>` marker files in the ledger
-directory (without following symlinks) before syncing the directory.
-`StopDispatchResult.persisted` is `False` with explicit `reasons`
-(`ledger-write-failed` or `integrity_reasons`, plus `stop-marker-write-failed`
-if marker creation or sync also fails), and `safe_summary` keeps `stopped`,
-`stop_reasons`, `unconfirmed_stop_count` and `escalation_required=True`
-truthful even when zero arms are outstanding.
+**Fallback stop markers and truthful status.** When a stop cannot be durably
+appended to `trial-ledger.jsonl` (write, file-sync or directory-sync failure,
+mid-loop append failure, or an already corrupt ledger), the ledger never appends
+to a corrupt file. Instead it records every unpersisted stop reason in memory
+and writes mode `0600` fallback `stop-failed-<reason>` marker files in the
+ledger directory (without following symlinks) before syncing the directory.
+Even when an unsynced `stop_requested` line is readable in `trial-ledger.jsonl`,
+the marker preserves `failed_stop_reasons`, `persisted=False` with explicit
+`reasons` (`ledger-write-failed` or `integrity_reasons`, plus
+`stop-marker-write-failed` if marker creation or sync also fails), and
+`safe_summary` deduplicates `stop_reasons` while keeping `stopped`,
+`unconfirmed_stop_count` and `escalation_required=True` truthful even when zero
+arms are outstanding. If the ledger directory cannot be listed to inspect
+markers, `integrity_uncertain` is set with `stop-marker-unreadable` so starts
+and confirmations are refused.
 
 **Confirm termination independently and recovery boundary.** A stop request
 leaves shutdown unconfirmed. Only `confirm_stop` with a positive terminal
 observation can record confirmation, and it refuses to clear unresolved stops
-when no durable `stop_requested` record exists in `trial-ledger.jsonl` or when
-`integrity_uncertain` is true. If an arm appears after confirmation of a
-pending reservation, it needs shutdown and confirmation again. Across a process
-restart:
+when no durable `stop_requested` record exists in `trial-ledger.jsonl`, when any
+unpersisted `failed_stop_reasons` remain, or when `integrity_uncertain` is true.
+If an arm appears after confirmation of a pending reservation—or a pending
+reservation later triggers an overrun—the earlier `arm_id=None` confirmation is
+invalidated so shutdown and fresh confirmation are required; when recording
+`late_arm_discovered` fails, a mode `0600` `late-arm-failed-<seq>` marker keeps
+that prior pending confirmation unresolved across reopening without inferring an
+arm identity. Across a process restart:
 
 - *Intact ledger with durable stop:* the stopped state, `unconfirmed_stops`,
   and refusal of further launches persist in `trial-ledger.jsonl` until
   independent `confirm_stop` confirmation.
-- *Zero-byte write failure with fallback marker:* `stop-failed-<reason>`
-  markers preserve `stopped=True`, `stop_reasons`, launch refusal and
-  `escalation_required=True`, while `confirm_stop` refuses confirmation until
-  the operator reconciles or retires the ledger.
-- *Corrupt ledger or torn tail:* replay keeps prior reservations and blocks all
-  further launches and confirmations (`ledger-integrity-uncertain`); markers
-  preserve all observed unpersisted stop reasons, and the operator must verify
-  provider-side shutdown and retire the corrupt ledger directory.
+- *Write or sync failure with fallback marker:* `stop-failed-<reason>`
+  markers preserve `stopped=True`, `stop_reasons`, `persisted=False`, launch
+  refusal and `escalation_required=True`, while `confirm_stop` refuses
+  confirmation until the operator reconciles or retires the ledger.
+- *Corrupt ledger, torn tail or unreadable marker directory:* replay keeps prior
+  reservations and blocks all further launches and confirmations
+  (`ledger-integrity-uncertain`); markers preserve all observed unpersisted stop
+  reasons, and the operator must verify provider-side shutdown and retire the
+  corrupt ledger directory.
 - *Double write failure (both ledger append and fallback marker fail, e.g. an
   unwritable directory):* the live `TrialLedger` instance remains stopped and
   blocks further starts in-process, and returns `stop-marker-write-failed` for
