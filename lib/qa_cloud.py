@@ -4049,17 +4049,20 @@ def _read_exploration_artifact(folder: Path, root: Path, canonical: str) -> byte
         return None
 
 
-def _selection_capture_ok(payload: object, counterevidence: str | None) -> bool:
+_SELECTION_CAPTURE_KEYS = frozenset({"previous", "requested", "selected", "shown"})
+
+
+def _selection_capture_ok(payload: object, obs: qa_exploration.Observation) -> bool:
     if not isinstance(payload, list) or len(payload) != 2:
         return False
     captures: list[qa_charter.Capture] = []
     for item in payload:
-        if not isinstance(item, Mapping):
+        if not isinstance(item, Mapping) or set(item) != _SELECTION_CAPTURE_KEYS:
             return False
-        previous = item.get("previous")
-        requested = item.get("requested")
-        selected = item.get("selected")
-        shown = item.get("shown")
+        previous = item["previous"]
+        requested = item["requested"]
+        selected = item["selected"]
+        shown = item["shown"]
         if (
             type(previous) is not str
             or not previous.strip()
@@ -4071,12 +4074,21 @@ def _selection_capture_ok(payload: object, counterevidence: str | None) -> bool:
         ):
             return False
         captures.append(qa_charter.Capture(previous, requested, selected, shown))
-    contrary = "\n".join(
-        f"previous={c.previous} requested={c.requested} selected={c.selected} shown={c.shown}"
-        for c in qa_charter.contradictions(tuple(captures))
+    settled, refreshed = captures
+    if settled.previous != refreshed.previous or settled.requested != refreshed.requested:
+        return False
+    expected = qa_lane_investigation.selection_observation((settled, refreshed))
+    expected_steps = tuple(qa_exploration._clean(step) for step in expected.steps)
+    expected_observed = qa_exploration._clean(expected.observed)
+    expected_counterevidence = (
+        None if expected.counterevidence is None else qa_exploration._clean(expected.counterevidence)
     )
-    expected = qa_exploration._clean(contrary) if contrary else None
-    return counterevidence == expected
+    return (
+        obs.steps == expected_steps
+        and obs.observed == expected_observed
+        and obs.counterevidence == expected_counterevidence
+        and obs.artifacts == expected.artifacts
+    )
 
 
 def _usable_probe_evidence(
@@ -4090,8 +4102,19 @@ def _usable_probe_evidence(
     if any(resolve_artifact(item) is None for item in raw_artifacts):
         return False
     if read_artifact is None:
-        return True
-    selection_capture_verified = False
+        return False
+    if obs.probe == qa_lane_investigation._SELECTION:
+        expected_path = f"exploration/{qa_lane_investigation._SELECTION}.json"
+        if obs.artifacts != (expected_path,):
+            return False
+        raw = read_artifact(expected_path)
+        if not raw:
+            return False
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return _selection_capture_ok(payload, obs)
     for path in obs.artifacts:
         raw = read_artifact(path)
         if not raw:
@@ -4103,12 +4126,6 @@ def _usable_probe_evidence(
                 return False
             if not isinstance(payload, (Mapping, list)) or not payload:
                 return False
-            if obs.probe == qa_lane_investigation._SELECTION and _selection_capture_ok(
-                payload, obs.counterevidence
-            ):
-                selection_capture_verified = True
-    if obs.probe == qa_lane_investigation._SELECTION:
-        return selection_capture_verified
     return True
 
 

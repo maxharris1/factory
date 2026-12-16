@@ -485,10 +485,12 @@ class SelectionSession(Protocol):
         ...
 
 
-def evaluate_selection_captures(captures: tuple[Capture, ...], exploration_dir: Path) -> Observation:
+def selection_observation(
+    captures: tuple[Capture, Capture],
+    *,
+    artifact: str = f"exploration/{_SELECTION}.json",
+) -> Observation:
     settled, refreshed = captures
-    artifact = f"{_SELECTION}.json"
-    _write_json(exploration_dir / artifact, [asdict(c) for c in captures])
     contrary = "\n".join(
         f"previous={c.previous} requested={c.requested} selected={c.selected} shown={c.shown}"
         for c in qa_charter.contradictions(captures)
@@ -501,8 +503,15 @@ def evaluate_selection_captures(captures: tuple[Capture, ...], exploration_dir: 
             f"refreshed selected={refreshed.selected} shown={refreshed.shown}"
         ),
         counterevidence=contrary or None,
-        artifacts=(f"exploration/{artifact}",),
+        artifacts=(artifact,),
     )
+
+
+def evaluate_selection_captures(captures: tuple[Capture, ...], exploration_dir: Path) -> Observation:
+    settled, refreshed = captures
+    artifact = f"{_SELECTION}.json"
+    _write_json(exploration_dir / artifact, [asdict(c) for c in captures])
+    return selection_observation((settled, refreshed), artifact=f"exploration/{artifact}")
 
 
 def drive_selection_rapid_switch(
