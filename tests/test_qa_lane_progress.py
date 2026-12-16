@@ -44,7 +44,7 @@ from lib.qa_recovery import QaFailure
 from lib.qa_runners import ActivityEntry, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners import _claude_cloud_exec, claude_cloud
 from scripts import qa_replay_readiness as readiness
-from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError, lane_prefix
+from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, STARTUP_PHASES, VERDICT_NAME, StorageError, lane_prefix
 from tests.qa_support import REPO, SIGNATURE, STORE
 from tests.test_qa_cloud import (
     _GIT_ENV,
@@ -52,14 +52,22 @@ from tests.test_qa_cloud import (
     Activity,
     ClaudeCloudCliAdapter,
     Lab,
+    _assert_private_startup,
+    _claude_cli_assets,
+    _end_lane,
+    _first_live_key,
     _normalized_job_events,
     _operational_logs,
+    _restart,
+    _startup_lab,
+    _use_runner_backend,
     lane_telemetry,
     replay_root,
+    stream_records,
 )
 from tests.test_qa_cloud_checkpoints import note, png
 
-__all__ = ["replay_root"]
+__all__ = ["_claude_cli_assets", "replay_root"]
 
 
 def _attempt(
@@ -2040,6 +2048,75 @@ def _offline_report(lab: Lab, *, with_polls: bool = True) -> tuple[RunnerDiagnos
     )
     [runner_report] = report.runners.values()
     return runner_report, render_text(report), json.dumps(report_to_dict(report))
+
+
+@pytest.fixture(params=["claude-cloud", "cursor-cloud"])
+def startup_runner(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, _claude_cli_assets: Path,
+) -> Iterator[str]:
+    yield from _use_runner_backend(request.param, monkeypatch, _claude_cli_assets)
+
+
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize(
+    "stop,stage,measured",
+    [
+        (None, "accepted-without-checkpoint", {}),
+        ("checkout-start", "checkout-in-progress", {"accept→activity": 60.0}),
+        ("boot", "boot-without-ready", {"accept→activity": 60.0, "checkout": 30.0}),
+        ("ready", "ready-without-doctor", {"accept→activity": 60.0, "checkout": 30.0, "boot": 30.0}),
+        ("doctor-failed", "doctor-failed", {"accept→activity": 60.0, "checkout": 30.0, "boot": 30.0, "doctor": 30.0}),
+    ],
+    ids=["before-first-action", "during-checkout", "after-boot-start", "after-ready", "doctor-failed"],
+)
+def test_worker_startup_restart_matrix_offline_diagnosis(
+    tmp_path: Path, replay_root: Path, startup_runner: str, private: bool,
+    stop: str | None, stage: str, measured: dict[str, float],
+) -> None:
+    runner = startup_runner
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    lab.worker.stream_activity()
+    assert set(_saved(lab).observed) == {Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED}
+    phases = STARTUP_PHASES[:STARTUP_PHASES.index(stop) + 1] if stop else ()
+    for phase in phases:
+        lab.tick()
+        lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts[phase]
+        lab.worker.stream_activity()
+
+    before = _saved(lab)
+    lab.worker._end_stream(row)
+    _restart(lab)
+    _end_lane(lab, row, runner, "timeout")
+
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    assert lab.header()["result"] == "BLOCKED"
+    saved = _saved(lab)
+    assert saved.observed == before.observed
+    live = diagnose(saved)
+    offline, _, _ = _offline_report(lab)
+    observes_activity = runner == "cursor-cloud" and not private
+    if not stop and observes_activity:
+        stage = "accepted-without-activity"
+    assert live.stage == stage
+    assert offline.stage_counts == {stage: 1}
+    assert offline.within_attempt_measured_seconds == measured
+    assert sum(measured.values()) + offline.unknown_attempt_seconds == sum(offline.attempt_seconds.values()) == 300.0
+    expected: dict[str, float | str] = {
+        "accept→activity": "unknown:not-reached" if observes_activity else "unknown:not-observable",
+        **dict.fromkeys(("checkout", "boot", "doctor"), "unknown:not-reached" if stop else "unknown:not-reported"),
+        **measured,
+    }
+    for name, value in expected.items():
+        assert live.intervals[name] == value
+        interval = offline.intervals[name]
+        if isinstance(value, float):
+            assert (interval.sample_size, interval.p50_seconds) == (1, value)
+        else:
+            assert (interval.sample_size, interval.unknown_counts) == (0, {value: 1})
+    if private:
+        _assert_private_startup(lab, runner, replay_root)
+    else:
+        assert stream_records(replay_root, lab) == []
 
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
