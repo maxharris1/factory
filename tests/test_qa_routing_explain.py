@@ -9,17 +9,19 @@ import subprocess
 import sys
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from lib import routing_settings
+from lib import job_detail, routing_settings
 from lib.factory_md import QaAllocation, QaConfig, load_factory_md
+from lib.handoff import parse_comment
 from lib.role_router import load_routing_yml
 from scripts.qa_routing_explain import _text, explain, main
 from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, ready, scenarios, verdict
-from tests.test_dispatch_qa import CURSOR_ONLY_R2, _fallback_lab, _publish, _set_allocation
-from tests.test_qa_cloud import Lab
+from tests.test_dispatch_qa import CLAUDE_ONLY, CURSOR_ONLY_R2, _fallback_lab, _publish, _set_allocation
+from tests.test_qa_cloud import Lab, _audit, _enqueue_assigned, _ready_thread, _set_backoff
 
 ROOT = Path(__file__).resolve().parents[1]
 FACTORY = """---
@@ -144,11 +146,11 @@ def snapshot_with_mix(source: Path, db: Path) -> Path:
     return db
 
 
-def explain_snapshot(qa: QaConfig | None, db: Path, tickets: list[str]) -> dict:
+def explain_snapshot(qa: QaConfig | None, db: Path, tickets: list[str], *, as_of: float | None = None) -> dict:
     routing, findings = load_routing_yml()
     assert routing, findings
     with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
-        return explain(qa, routing, connection, REPO, tickets)
+        return explain(qa, routing, connection, REPO, tickets, as_of=as_of)
 
 
 def dispatcher_primary(lab: Lab, qa: QaConfig, ticket: str) -> str:
@@ -216,6 +218,194 @@ def test_explain_2_missing_records_never_prove_launch(tmp_path: Path) -> None:
 
 def _with_qa(text: str, extra: str) -> str:
     return text.removesuffix("---\n") + extra + "---\n"
+
+
+def _utc(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _five_reports(tmp_path: Path, allocation: QaAllocation | None, *, fifth_passes: bool = False) -> Lab:
+    lab = Lab(tmp_path, lanes=1, gate="block", runners=("claude-cloud", "cursor-cloud"), allocation=allocation)
+    run = lab.run
+    lab.silent.add((0, 1))
+    for ticket in ("900", "901", "902", "903"):
+        lab.enqueue(ticket=ticket, ids=2)
+        lab.worker.tick()
+        run.now[0] += 300
+        lab.worker.tick()
+    assert run.rows("SELECT * FROM qa_runner_backoff") == []
+    _ready_thread(lab)
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    if fifth_passes:
+        lab.silent.clear()
+    lab.worker.tick()
+    run.now[0] += 30 if fifth_passes else 300
+    lab.worker.tick()
+    results = [parse_comment(body).as_dict()["result"] for _, body in lab.posted.values()]
+    assert results == ["BLOCKED"] * 4 + ["PASS" if fifth_passes else "BLOCKED"]
+    assert len(lab.fakes["claude-cloud"].launched) == 5
+    assert not lab.fakes["cursor-cloud"].launched
+    return lab
+
+
+def test_fifth_success_avoids_pause(tmp_path: Path) -> None:
+    lab = _five_reports(tmp_path, None, fifth_passes=True)
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+    assert lab.run.rows("SELECT * FROM qa_runner_backoff") == []
+
+
+def test_queue_distinguishes_resume_from_independent_ticket_and_new_head(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, runners=("claude-cloud", "cursor-cloud"))
+    _set_backoff(lab, "claude-cloud")
+    for ticket, head in (("1", HEAD_A), ("2", HEAD_A), ("1", HEAD_A), ("2", HEAD_B), ("3", HEAD_A)):
+        _enqueue_assigned(lab, ticket, "claude-cloud", head=head)
+    lab.tick()
+    by_ticket = {job.ticket_id: job for job in _audit(lab).jobs}
+    db = snapshot_with_mix(lab.run.queue.path, tmp_path / "snapshot.db")
+    report = explain_snapshot(lab.run.thread.base.factory.qa, db, ["1", "2", "3"], as_of=lab.run.now[0])
+    assert [item["queue"]["kind"] for item in report["tickets"]] == ["retry", "new", "new"]
+    for ticket, item in zip(("1", "2", "3"), report["tickets"]):
+        assert item["recorded"]["state"] == by_ticket[ticket].state == "unserved"
+        assert item["queue"]["kind"] == by_ticket[ticket].kind
+
+
+def test_queue_observation_gaps(tmp_path: Path) -> None:
+    lab, _ = _fallback_lab(tmp_path)
+    qa = lab.run.thread.base.factory.qa
+    now = lab.run.now[0]
+    db = snapshot_with_mix(lab.run.queue.path, tmp_path / "snapshot.db")
+    first, absent = explain_snapshot(qa, db, [TICKET, "999"], as_of=now)["tickets"]
+    assert first["queue"]["kind"] == "new"
+    assert first["queue"]["backoff"] == "missing"
+    assert "until" not in first["queue"]
+    assert absent["queue"] == "not observed"
+    assert explain_snapshot(qa, db, [TICKET], as_of=0)["tickets"][0]["queue"] == "unknown"
+
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("DROP TABLE qa_runner_backoff")
+        connection.execute("UPDATE jobs SET detail = json_set(detail, '$.assignment.fallbacks', json('[]')) "
+                           "WHERE action = 'qa'")
+    [ticket] = explain_snapshot(qa, db, [TICKET], as_of=now)["tickets"]
+    assert ticket["prediction"]["fallbacks"] == ["cursor-cloud"]
+    assert ticket["queue"]["fallback_at_claim"] is False
+    assert ticket["queue"]["backoff"] == "unknown"
+    assert "remaining_seconds" not in ticket["queue"]
+
+    factory = tmp_path / "factory.md"
+    factory.write_text(FACTORY)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "UPDATE jobs SET detail = json_set(detail, '$.assignment.selected.runner', ?) WHERE action = 'qa'",
+            (PRIVATE,),
+        )
+    result = cli(factory, db, "--as-of", _utc(now), "--format", "json")
+    assert PRIVATE not in result.stdout + result.stderr
+    [ticket] = json.loads(result.stdout)["tickets"]
+    assert ticket["recorded"] == ticket["queue"] == "unreadable"
+    bad = cli(factory, db, "--as-of", PRIVATE)
+    assert bad.returncode == 2 and not bad.stdout and PRIVATE not in bad.stderr
+
+
+def test_queue_standalone_runner_wide_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    lab, _ = _fallback_lab(tmp_path / "lab", allocation=None)
+    now = lab.run.now[0]
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    db = snapshot_with_mix(lab.run.queue.path, snapshot / "snapshot.db")
+    factory = snapshot / "factory.md"
+    factory.write_text(_with_qa(FACTORY, HALF_YAML))
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("INSERT INTO qa_runner_backoff VALUES ('claude-cloud', ?)", (now + 90,))
+        connection.execute("INSERT INTO qa_runner_failures (repo, runner, failures, last_error) "
+                           "VALUES (?, 'claude-cloud', 5, ?)", ("other/project", PRIVATE))
+        connection.execute("UPDATE jobs SET detail = json_set(detail, '$.spilled', json('[\"brief_text\"]')) "
+                           "WHERE action = 'qa'")
+    before = _fingerprint(snapshot)
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("read outside the standalone inputs")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    monkeypatch.setattr(job_detail, "_spilled", refuse)
+    for output in ("text", "json"):
+        argv = ["--factory-md", str(factory), "--db", str(db), "--repo", REPO,
+                "--as-of", _utc(now), "--format", output, *(["--ticket", TICKET] * 20)]
+        assert main(argv) == 0
+        captured = capsys.readouterr()
+        assert not captured.err
+        assert len(captured.out.encode()) < 12000 and len(captured.out.splitlines()) <= 80
+        assert not any(value in captured.out for value in (PRIVATE, REPO, TICKET, "other/project", "circuit-open"))
+        if output == "text":
+            assert "runner-wide backoff" in captured.out and "fallback availability unknown" in captured.out
+            assert "claude-cloud paused for 90s" in captured.out
+        else:
+            queue = json.loads(captured.out)["tickets"][0]["queue"]
+            assert queue["source"] == "project order" and queue["fallback_at_claim"] is False
+    assert _fingerprint(snapshot) == before
+
+
+@pytest.mark.parametrize("allocation", [None, CLAUDE_ONLY], ids=["ordered", "allocated"])
+@pytest.mark.parametrize("seconds_left", [1, 0], ids=["before-expiry", "at-expiry"])
+def test_queued_retry_at_claim(tmp_path: Path, allocation: QaAllocation | None, seconds_left: int) -> None:
+    lab = _five_reports(tmp_path, allocation)
+    run = lab.run
+    until = run.now[0] + 3600
+    assert run.rows("SELECT runner, until FROM qa_runner_backoff") == [("claude-cloud", until)]
+    assert run.rows(
+        "SELECT reason, finished_at - started_at FROM qa_lanes WHERE agent_id IS NOT NULL"
+    ) == [("no-result-in-time", 300)] * 5
+    comment, (_, body) = list(lab.posted.items())[-1]
+    run.post(comment, body)
+    run.poll(3)
+    [(created,)] = run.rows("SELECT created_at FROM jobs WHERE action = 'qa' AND state = 'queued' AND attempt = 2")
+    cutoff = run.now[0] = until - seconds_left
+    if allocation is None and seconds_left:
+        lab.worker.tick()
+        assert run.rows("SELECT last_activity_at FROM jobs WHERE state = 'queued'") == [(cutoff,)]
+        assert len(lab.launched()) == 5
+
+    db = snapshot_with_mix(run.queue.path, tmp_path / "snapshot.db")
+    factory = tmp_path / "factory.md"
+    factory.write_text(FACTORY)
+    result = cli(factory, db, "--as-of", _utc(cutoff), "--format", "json", "--ticket", "900")
+    assert result.returncode == 0, result.stderr
+    retry, independent = json.loads(result.stdout)["tickets"]
+    assert independent["queue"] == "not queued"
+    assert retry["prediction"]["fallbacks"] == ["cursor-cloud"]
+    assert retry["queue"] == {
+        "kind": "retry", "age_seconds": cutoff - created,
+        "source": "persisted assignment" if allocation else "project order",
+        "runner": "claude-cloud", "fallback_at_claim": bool(allocation),
+        "backoff": "active" if seconds_left else "expired",
+        "remaining_seconds": seconds_left, "until": _utc(until),
+    }
+    if allocation:
+        assert retry["recorded"]["actual"] is None
+    else:
+        assert retry["recorded"] is None
+    text = cli(factory, db, "--as-of", _utc(cutoff)).stdout
+    assert f"queued retry ({retry['queue']['source']})" in text
+    assert f"fallback at claim: {'possible' if allocation else 'no'}" in text
+    if seconds_left:
+        assert f"claude-cloud paused for 1s until {_utc(until)}" in text
+    else:
+        assert "backoff expired" in text
+
+    lab.worker.tick()
+    if allocation is None and seconds_left:
+        assert len(lab.launched()) == 5
+        run.now[0] = until
+        lab.worker.tick()
+    runner = "cursor-cloud" if allocation and seconds_left else "claude-cloud"
+    assert run.rows("SELECT runner, started_at FROM qa_lanes WHERE state = 'running'") == [(runner, run.now[0])]
+    assert len(lab.launched()) == 6
+    moves = run.rows("SELECT json_extract(detail, '$.stage') FROM job_events WHERE event = 'qa-runner-moved'")
+    assert moves == ([("claim",)] if runner == "cursor-cloud" else [])
 
 
 CLAUDE_ONLY_FACTORY = FACTORY.replace("claude-cloud, cursor-cloud", "claude-cloud").replace(
