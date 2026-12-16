@@ -23,6 +23,7 @@ from lib.qa_lane_diagnosis import (
     RecoveryCase,
     build_diagnosis,
     canonical_recovery_cases,
+    load_observations_from_db,
     render_text,
     replay_recovery,
 )
@@ -1597,3 +1598,135 @@ def test_slow_warning_cli_snapshot_honors_a_finish_at_the_cutoff(tmp_path: Path)
     at_finish = warning_at("2026-12-14T00:01:50Z")
     assert at_finish["outcomes_by_status"] == {"cleared": {"product": 1}}
     assert warning_at("2026-12-14T00:01:51Z") == at_finish
+
+
+def _spacing(observations, progress=(), *, seconds=30, until=1000):
+    return build_diagnosis(
+        observations, progress, repo=REPO, since=SINCE, until=SINCE + timedelta(seconds=until),
+        launch_spacing_seconds=seconds,
+    ).launch_spacing
+
+
+@pytest.mark.parametrize(
+    ("launches", "expected"),
+    [
+        ([100, 129], {"first-in-group": 1, "later-in-group": 1}),
+        ([100, 130], {"first-in-group": 1, "later-in-group": 1}),
+        ([100, 131], {"isolated": 2}),
+        ([100, 100], {"tied": 2}),
+        ([100, 125, 150], {"first-in-group": 1, "later-in-group": 2}),
+        ([100, 120, 120], {"first-in-group": 1, "tied": 2}),
+        pytest.param([100, 500], {"isolated": 2}, id="long-running-peer"),
+        ([30, 969], {"isolated": 2}),
+        ([29, 970], {"incomplete-window": 2}),
+        ([10, 40], {"incomplete-window": 1, "later-in-group": 1}),
+        ([950, 980], {"first-in-group": 1, "later-in-group": 1}),
+    ],
+)
+def test_launch_spacing_clock_counts_each_accepted_attempt_once(launches, expected):
+    observations, progress = [], []
+    for i, launch in enumerate(launches):
+        lane = str(i)
+        accepted = launch + (40 if i == 0 else 1)
+        observations.append(_obs(lane, accepted, "running", started=accepted))
+        progress.append(_progress_record(lane, milestones={"LAUNCH_CALLED": launch, "RUNNER_ACCEPTED": accepted}))
+
+    report = _spacing(observations, progress)
+    assert report.spacing_seconds == 30
+    provider = report.providers["cursor-cloud"]
+    assert provider.accepted_attempts == sum(provider.status_counts.values()) == len(launches)
+    assert {k: v for k, v in provider.status_counts.items() if v} == expected
+    assert _spacing(observations[::-1] * 2, progress[::-1] * 2) == report
+
+
+def test_launch_spacing_clock_uses_only_observed_same_provider_launches():
+    observations = [
+        _obs("before", -5, "running", started=-5, extra={"launch_called_at": T - 10}),
+        _obs("early", 12, "running", started=12, extra={"launch_called_at": T + 10, "has_agent_id": True}),
+        _obs("slow", 180, "running", started=180, extra={"launch_called_at": T + 100, "agent_id": "private"}),
+        _obs("peer", 130, "launching", started=130, kind="base-check", extra={"launch_called_at": T + 130}),
+        _obs("other", 140, "running", started=140, runner="claude-cloud",
+             extra={"launch_called_at": T + 100, "has_agent_id": True}),
+        _obs("local", 140, "running", started=140, runner="local-docker", extra={"has_agent_id": True}),
+    ]
+    report = _spacing(observations)
+    assert set(report.providers) == {"cursor-cloud", "claude-cloud"}
+    cursor = report.providers["cursor-cloud"]
+    assert cursor.in_window_attempts == 3
+    assert cursor.accepted_attempts == 2
+    assert cursor.status_counts["later-in-group"] == cursor.status_counts["first-in-group"] == 1
+    assert report.providers["claude-cloud"].status_counts["isolated"] == 1
+    assert _spacing(observations, seconds=29).providers["cursor-cloud"].status_counts["isolated"] == 1
+    assert "private" not in repr(report)
+
+
+def test_launch_spacing_clock_separates_missing_conflicting_and_censored_times():
+    observations = [_obs(lane, 180, "running", started=180) for lane in ("missing", "conflict", "known", "edge")]
+    progress = [
+        _progress_record("missing", milestones={"RUNNER_ACCEPTED": 180}),
+        _progress_record("conflict", milestones={"LAUNCH_CALLED": 50, "RUNNER_ACCEPTED": 180}),
+        _progress_record("conflict", milestones={"LAUNCH_CALLED": 51, "RUNNER_ACCEPTED": 180}),
+        _progress_record("known", milestones={"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 180}),
+        _progress_record("edge", milestones={"LAUNCH_CALLED": 170, "RUNNER_ACCEPTED": 180}),
+    ]
+    provider = _spacing(observations, progress, until=200).providers["cursor-cloud"]
+    assert provider.unobserved_launch_time_peers == 2
+    assert provider.status_counts == {
+        "first-in-group": 0, "later-in-group": 0, "tied": 0, "isolated": 1,
+        "missing-launch-time": 2, "incomplete-window": 1,
+    }
+    assert _spacing(observations, progress, until=200.5).providers["cursor-cloud"].status_counts["isolated"] == 2
+
+
+def test_launch_spacing_clock_short_window_preserves_observed_ties():
+    rows = [
+        _obs(str(i), 15, "running", started=15, extra={"launch_called_at": T + launch, "has_agent_id": True})
+        for i, launch in enumerate([1, 10, 10])
+    ]
+    counts = _spacing(rows, until=20).providers["cursor-cloud"].status_counts
+    assert counts["incomplete-window"] == 1
+    assert counts["tied"] == 2
+    assert counts["isolated"] == 0
+
+
+def test_launch_spacing_clock_ignores_outcomes_and_evidence_at_or_after_cutoff():
+    observations = [_obs("a", 120, "running", started=120), _obs("b", 125, "launching", started=125)]
+    progress = [
+        _progress_record("a", milestones={"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 120}),
+        _progress_record("b", milestones={"LAUNCH_CALLED": 125, "RUNNER_ACCEPTED": 200}),
+    ]
+    report = _spacing(observations, progress, until=200)
+    assert report.providers["cursor-cloud"].accepted_attempts == 1
+    assert report.providers["cursor-cloud"].status_counts["first-in-group"] == 1
+    progress.extend([
+        _progress_record("a", milestones={"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 120, "BUNDLE": 190}),
+        _progress_record("a", milestones={"LAUNCH_CALLED": 200, "RUNNER_ACCEPTED": 201}),
+    ])
+    observations.extend([
+        _obs("a", 190, "reported", finished=190, started=120),
+        _obs("a", 200, "reported", started=120, extra={"launch_called_at": T + 90}),
+        _obs("b", 200, "running", started=150, extra={"has_agent_id": True}),
+    ])
+    assert _spacing(observations, progress, until=200) == report
+
+
+def test_launch_spacing_clock_reads_redacted_timing_from_frozen_db(tmp_path):
+    db = tmp_path / "lanes.db"
+    _seed_qa_db(db)
+    before = db.read_bytes()
+    observations = load_observations_from_db(db, repo=REPO, until=UNTIL)
+    assert "agent-1" not in repr(observations)
+    provider = _spacing(observations).providers["cursor-cloud"]
+    assert provider.status_counts["incomplete-window"] == 1
+    assert _spacing(observations, until=100).providers["cursor-cloud"] == provider
+    conflicting = _progress_record("db-lane-1", milestones={"LAUNCH_CALLED": 1})
+    counts = _spacing(observations, [conflicting]).providers["cursor-cloud"].status_counts
+    assert counts["missing-launch-time"] == 1
+    assert db.read_bytes() == before
+
+
+def test_launch_spacing_clock_requires_opt_in_and_positive_finite_seconds():
+    assert build_diagnosis([], repo=REPO, since=SINCE, until=UNTIL).launch_spacing is None
+    for invalid in (0, -1, True, float("nan"), float("inf")):
+        with pytest.raises(eval_lane_health.EvalLaneHealthError, match="spacing"):
+            _spacing([], seconds=invalid)

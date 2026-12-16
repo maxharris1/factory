@@ -32,6 +32,17 @@ A rerun preserves the earlier report. The replacement's creation time determines
 when it superseded that report. A null `superseded` means the snapshot cannot
 establish the timing. See the [cutoff and worker tests](../tests/test_qa_provider_eval.py).
 
+## How close together were QA launches?
+
+Pass a positive `launch_spacing_seconds` to [build_diagnosis](../lib/qa_lane_diagnosis.py).
+Each cloud provider counts accepted attempts starting in `[since, until)` once.
+Compare observed launch calls with all timed launches on that provider, including
+unaccepted calls. Equal times count as ties. A preceding call within the inclusive
+spacing makes a launch later in a group. With no such call and a complete lookback,
+a nearby following call makes it first. Isolation requires coverage on both sides.
+The [clock tests](../tests/test_qa_lane_diagnosis.py) distinguish incomplete windows
+from missing or conflicting launch times. Untimed peers can hide an association.
+
 ## How reliable and accurate was the assigned provider?
 
 Use [provider_report](../lib/qa_provider_eval.py) with a frozen fixture or SQLite
