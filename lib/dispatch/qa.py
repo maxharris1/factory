@@ -45,6 +45,8 @@ from lib.redact import redact
 from lib.update_check import HeadDiff
 
 if TYPE_CHECKING:
+    from markdown_it.token import Token
+
     from lib.evidence.scenarios import LiveScenarios
     from lib.qa_attribution import Cause, LaneChecks, Role
     from lib.role_context import KnowledgeContext
@@ -58,9 +60,18 @@ _QA_SCENARIO_ID = re.compile(r"^qa-[1-9][0-9]*$")
 _NON_FAILURE_RESULT_WORDS = frozenset({"Verified", "Passed", "Needs human"})
 _RESULT_WORDS = ("Verified", "Passed", "Needs human", "Failed", "Drift")
 _PIPE_CELL_SPLIT = re.compile(r"(?<!\\)\|")
-_HEADERLESS_QA_ROW = re.compile(r"^\s*qa-[0-9]+\s*\|")
-_TAGGED_CLAIM = re.compile(r"^\s*(?:[-*+]\s+)?\[(blocking|drift|unresolved)\](.*)$")
-_LEADING_CLAIM_QA = re.compile(r"^\s*(qa-[0-9]+)(?![\w-])", re.IGNORECASE)
+_HEADERLESS_QA_ROW = re.compile(r"^\s*qa-[0-9]+\s*\|", re.IGNORECASE)
+_TAGGED_CLAIM = re.compile(
+    r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?[*_]*\[(blocking|drift|unresolved)\][*_]*(.*)$",
+    re.IGNORECASE,
+)
+_CLAIM_QA_REF = re.compile(r"(?<![A-Za-z0-9_-])(qa-[0-9]+)(?![A-Za-z0-9_-])", re.IGNORECASE)
+_LEADING_CLAIM_QA = re.compile(r"^\s*(?:[`*_(\[]+\s*)*(qa-[0-9]+)(?![A-Za-z0-9_-])", re.IGNORECASE)
+_LEADING_LEGACY_FINDING = re.compile(r"^\s*(?:[`*_(\[]+\s*)*f-1(?![A-Za-z0-9_-])", re.IGNORECASE)
+_EXTRA_LEGACY_REF = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:f-[0-9]+|s-[0-9]+|scenario\s+[0-9]+)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
 _HTTPS_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _QA_RESULTS = ("PASS", "PARTIAL", "FAIL", "BLOCKED")
 NOT_QA_REASON = "not tagged qa: (verified outside live QA)"
@@ -415,11 +426,12 @@ def _overrule_honored(
     report = next((comment for comment in ticket.comments if comment.id == report_id), None)
     if report is None:
         return False
-    rows = _validated_scenario_rows(report.body)
+    tokens = MARKDOWN.parse(report.body)
+    rows = _validated_scenario_rows(tokens)
     if rows is None:
         return False
     failed = {qa_id for qa_id, word in rows if word == "Failed"}
-    if not failed or not _finding_claims_match(report.body, failed):
+    if not failed or not _finding_claims_match(tokens, failed):
         return False
     revision = report_revision(report)
     matched = connection.execute(
@@ -2271,8 +2283,7 @@ def _split_pipe_row(line: str) -> tuple[str, ...]:
     return tuple(part.replace(r"\|", "|").strip() for part in _PIPE_CELL_SPLIT.split(inner))
 
 
-def _table_rows(body: str) -> list[_ParsedTableRow]:
-    tokens = MARKDOWN.parse(body)
+def _table_rows(tokens: Sequence[Token]) -> list[_ParsedTableRow]:
     rows: list[_ParsedTableRow] = []
     quoted = 0
     in_thead = False
@@ -2356,8 +2367,8 @@ def _row_result_word(row: _ParsedTableRow) -> tuple[str | None, bool]:
     return matches[0], False
 
 
-def _validated_scenario_rows(body: str) -> list[tuple[str, str]] | None:
-    raw_rows = _table_rows(body)
+def _validated_scenario_rows(tokens: Sequence[Token]) -> list[tuple[str, str]] | None:
+    raw_rows = _table_rows(tokens)
     if not raw_rows:
         return None
     validated: list[tuple[str, str]] = []
@@ -2378,33 +2389,76 @@ def _validated_scenario_rows(body: str) -> list[tuple[str, str]] | None:
     return validated
 
 
-def _finding_claims_match(body: str, failed: set[str]) -> bool:
-    tokens = MARKDOWN.parse(body)
+def _extract_tagged_claims(tokens: Sequence[Token]) -> list[tuple[str, str]]:
+    claims: list[tuple[str, str]] = []
     quoted = 0
     for index, token in enumerate(tokens):
         if token.type == "blockquote_open":
             quoted += 1
         elif token.type == "blockquote_close":
             quoted -= 1
-        elif not quoted and token.type == "inline" and index > 0 and tokens[index - 1].type == "paragraph_open":
+        elif (
+            not quoted
+            and token.type == "inline"
+            and index > 0
+            and tokens[index - 1].type in ("paragraph_open", "heading_open")
+        ):
+            current: tuple[str, list[str]] | None = None
             for line in token.content.splitlines():
+                stripped = line.strip()
                 match = _TAGGED_CLAIM.match(line)
-                if match is None:
+                if match is not None:
+                    if current is not None:
+                        claims.append((current[0], " ".join(current[1])))
+                    current = (match.group(1).lower(), [match.group(2)])
                     continue
-                tag, rest = match.group(1), match.group(2)
-                if tag in ("drift", "unresolved"):
-                    return False
-                named = _LEADING_CLAIM_QA.match(rest)
-                if named is not None:
-                    qa_id = named.group(1).lower()
-                    if not _QA_SCENARIO_ID.fullmatch(qa_id) or qa_id not in failed:
-                        return False
+                if current is not None:
+                    if (
+                        not stripped
+                        or stripped.startswith("|")
+                        or _HEADERLESS_QA_ROW.match(stripped)
+                        or _EVIDENCE.match(line)
+                    ):
+                        claims.append((current[0], " ".join(current[1])))
+                        current = None
+                    else:
+                        current[1].append(stripped)
+            if current is not None:
+                claims.append((current[0], " ".join(current[1])))
+    return claims
+
+
+def _finding_claims_match(tokens: Sequence[Token], failed: set[str]) -> bool:
+    claims = _extract_tagged_claims(tokens)
+    if any(tag in ("drift", "unresolved") for tag, _ in claims):
+        return False
+    blocking = [rest for tag, rest in claims if tag == "blocking"]
+    if not blocking:
+        return True
+    for rest in blocking:
+        qa_refs = {ref.lower() for ref in _CLAIM_QA_REF.findall(rest)}
+        named = _LEADING_CLAIM_QA.match(rest)
+        if named is not None:
+            qa_id = named.group(1).lower()
+            if not _QA_SCENARIO_ID.fullmatch(qa_id) or qa_id not in failed or qa_refs != {qa_id}:
+                return False
+            continue
+        legacy = _LEADING_LEGACY_FINDING.match(rest)
+        if (
+            legacy is not None
+            and len(blocking) == 1
+            and len(failed) == 1
+            and not qa_refs
+            and _EXTRA_LEGACY_REF.search(rest[legacy.end() :]) is None
+        ):
+            continue
+        return False
     return True
 
 
 def _scenario_rows(body: str) -> list[tuple[str, str | None]]:
     rows: list[tuple[str, str | None]] = []
-    for row in _table_rows(body):
+    for row in _table_rows(MARKDOWN.parse(body)):
         if len(row.cells) < 2 or not _QA_SCENARIO_ID.fullmatch(row.cells[0]):
             continue
         word, _ambiguous = _row_result_word(row)

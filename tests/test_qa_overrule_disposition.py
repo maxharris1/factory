@@ -1379,6 +1379,76 @@ def _overruled_repeat_with_body(tmp_path: Path, body: str) -> Harness:
             "| qa-1 | ac-1 | Failed |\n"
             "| qa-2 | ac-1 | Verified |\n"
         ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] unidentified failure\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] `qa-2` (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] unidentified failure\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] f-1 extra failure\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 and qa-2 failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "1. [blocking] qa-1 (ac-1): failed\n"
+            "2. [BLOCKING] extra failure\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "## [blocking] unidentified failure\n\n"
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "  also breaks qa-2\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
     ],
     ids=[
         "missing-trailing-pipe",
@@ -1389,6 +1459,14 @@ def _overruled_repeat_with_body(tmp_path: Path, body: str) -> Harness:
         "conflicting-result-cells",
         "unknown-result-col-with-verified-evidence",
         "unlisted-blocking-finding",
+        "extra-unidentified-blocking-finding",
+        "backticked-unlisted-blocking-finding",
+        "sole-unidentified-blocking-finding",
+        "extra-legacy-f1-alongside-named-finding",
+        "multi-scenario-blocking-finding",
+        "ordered-uppercase-unidentified-finding",
+        "heading-unidentified-finding",
+        "continuation-line-mentions-other-scenario",
     ],
 )
 def test_markdown_table_unmatched_or_unidentified_failure_keeps_gate(tmp_path: Path, body: str) -> None:
@@ -1399,6 +1477,26 @@ def test_markdown_table_unmatched_or_unidentified_failure_keeps_gate(tmp_path: P
     run.poll(3)
     assert run.actions.handoffs == []
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
+
+
+def test_backticked_sole_overruled_blocking_finding_still_honors_overrule(tmp_path: Path) -> None:
+    body = (
+        "- [blocking] `qa-1` (ac-1): failed\n"
+        "Evidence: https://example.test/run/1\n\n"
+        "| Scenario | Criterion | Result |\n"
+        "| --- | --- | --- |\n"
+        "| qa-1 | ac-1 | Failed |\n"
+        "| qa-2 | ac-1 | Verified |\n"
+    )
+    run = _overruled_repeat_with_body(tmp_path, body)
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == (
+        HonorOverrule("q2")
+    )
+
+    run.poll(3)
+    assert run.actions.handoffs == [HEAD_2]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
 
 
 def test_markdown_table_missing_trailing_pipe_on_verified_sibling_still_honors_overrule(
