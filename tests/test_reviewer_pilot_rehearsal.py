@@ -457,12 +457,23 @@ def sample_report(tmp_path_factory):
     lambda r: r.__setitem__("leaked_path", "/tmp/reviewer-pilot-rehearsal-123/checkout"),
     lambda r: r.__setitem__("checkout", "/workspace/checkout"),
     lambda r: r.__setitem__("checkout", "/srv/example/checkout"),
+    lambda r: r.__setitem__("checkout", "/équipe/checkout"),
+    lambda r: r.__setitem__("checkout", "/@workspace/checkout"),
+    lambda r: r.__setitem__("checkout", "/ space/checkout"),
     lambda r: r.__setitem__("checkout", "/"),
     lambda r: r.__setitem__("checkout", r"C:\workspace\checkout"),
     lambda r: r.__setitem__("checkout", "C:/workspace/checkout"),
+    lambda r: r.__setitem__("checkout", r"\équipe\checkout"),
+    lambda r: r.__setitem__("checkout", r"\@workspace"),
     lambda r: r.__setitem__("checkout", r"\\fileserver\share\checkout"),
+    lambda r: r.__setitem__("checkout", r"\\équipe\share"),
+    lambda r: r.__setitem__("checkout", r"\\?\C:\checkout"),
     lambda r: r.__setitem__("note", "fixture at /workspace/checkout"),
+    lambda r: r.__setitem__("note", "fixture at /équipe/checkout"),
+    lambda r: r.__setitem__("note", "fixture at /@workspace/checkout"),
+    lambda r: r.__setitem__("note", r"fixture at \\?\C:\checkout"),
     lambda r: r.__setitem__("/workspace/checkout", "ok"),
+    lambda r: r.__setitem__("/équipe/checkout", "ok"),
     lambda r: r.__setitem__("leaked_diff", "diff --git a/price b/price"),
 ])
 def test_report_validation_enforces_simulated_markers_redaction_and_no_leaks(sample_report, tamper):
@@ -478,6 +489,9 @@ def test_report_validation_allows_relative_paths_and_route_names(sample_report):
     allowed["route_label"] = "codex/gpt-5"
     allowed["relative_doc"] = "docs/architecture/reviewer-pilot-rehearsal.md"
     allowed["reason_sample"] = "insufficient-independent-units:claude/claude-opus-4-6"
+    allowed["unicode_label"] = "équipe"
+    allowed["unicode_relative"] = "équipe/checkout"
+    allowed["scoped_relative"] = "@workspace/checkout"
     assert json.loads(rehearsal.validate_report(allowed)) == allowed
 
 

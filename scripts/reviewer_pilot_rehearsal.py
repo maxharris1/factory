@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import ntpath
 import os
+import posixpath
 import re
 import sqlite3
 import subprocess
@@ -43,9 +45,9 @@ _SIMULATED_MARKERS = {
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_JSON_FIELD = re.compile(r'("[A-Za-z0-9_]*_sha256"\s*:\s*)"[0-9a-f]{64}"')
 _ABS_PATH_RE = re.compile(
-    r"(?:^|[\s\"'=:(\[,{])(?:\\?/+(?:[A-Za-z0-9._~-]+(?:/[^\s\"'<>]*)*|(?=$|[\s\"'<>)\],}]))"
-    r"|[A-Za-z]:[\\/]|\\{2,}[A-Za-z0-9._-]+\\)"
-    r"|file://|reviewer-pilot-rehearsal-|rehearsal-worker-"
+    r"(?:^|[\s\"'=:(\[,{;<`])[\\/]"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]"
+    r"|(?i:file://)|reviewer-pilot-rehearsal-|rehearsal-worker-"
 )
 _RAW_PAYLOAD_RE = re.compile(r"diff --git |^@@ |Price item \d+|stale proof", re.MULTILINE)
 TICKETS = {"7": ("billing", "codex"), "8": ("billing", "codex"), "9": ("cart", "claude"),
@@ -707,10 +709,28 @@ def _check_simulated_markers(block: object, name: str) -> None:
             raise ValueError(f"unsafe rehearsal output: {name}.{key} must be {expected!r}")
 
 
-def _check_text_safe(value: str, field: str, forbidden_paths: Sequence[str]) -> None:
+def _has_abs_path(value: str) -> bool:
+    stripped = value.strip()
+    return (
+        posixpath.isabs(stripped)
+        or ntpath.isabs(stripped)
+        or stripped.startswith(("/", "\\"))
+        or bool(_ABS_PATH_RE.search(value))
+    )
+
+
+def _check_text_safe(
+    value: str,
+    field: str,
+    forbidden_paths: Sequence[str],
+    *,
+    check_abs_paths: bool = True,
+) -> None:
     if redact.redact(value) != value:
         raise ValueError(f"unsafe rehearsal output: redaction triggered in {field}")
-    if any(path and path in value for path in forbidden_paths) or _ABS_PATH_RE.search(value):
+    if any(path and path in value for path in forbidden_paths) or (
+        check_abs_paths and _has_abs_path(value)
+    ):
         raise ValueError(f"unsafe rehearsal output: filesystem path in {field}")
     if _RAW_PAYLOAD_RE.search(value):
         raise ValueError(f"unsafe rehearsal output: raw fixture payload in {field}")
@@ -745,7 +765,7 @@ def validate_report(report: Mapping[str, object], *, forbidden_paths: Sequence[s
     _walk_safe(report, "report", "", forbidden_paths)
     text = json.dumps(report, sort_keys=True, indent=2, allow_nan=False)
     sanitized = _SHA256_JSON_FIELD.sub(r'\1"' + "0" * 64 + '"', text)
-    _check_text_safe(sanitized, "json", forbidden_paths)
+    _check_text_safe(sanitized, "json", forbidden_paths, check_abs_paths=False)
     return text
 
 
