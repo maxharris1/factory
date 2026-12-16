@@ -10,9 +10,9 @@ import stat
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, get_args
 
 import pytest
 
@@ -40,6 +40,7 @@ from lib.qa_lane_progress import (
     parse_observer_field,
     parse_stop_reply_fields,
 )
+from lib.qa_recovery import QaFailure
 from lib.qa_runners import ActivityEntry, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners import _claude_cloud_exec, claude_cloud
 from scripts import qa_replay_readiness as readiness
@@ -1016,6 +1017,233 @@ def test_startup_milestones_restart_persistence_and_allowlist(
     raw = json.loads(raw_text)
     assert set(raw.keys()) == SERIALIZED_KEYS
     assert raw["reached"] == stop_at.name
+
+
+_STARTUP_STAGES = (
+    "checkout-in-progress",
+    "checkout-without-boot",
+    "boot-without-ready",
+    "ready-without-doctor",
+    "doctor-failed",
+    "doctor-without-checkpoint",
+)
+_STARTUP_SEQUENCE = (
+    (Milestone.RUNNER_ACCEPTED, 15.0),
+    (Milestone.FIRST_ACTIVITY, 20.0),
+    (Milestone.CHECKOUT_STARTED, 22.0),
+    (Milestone.CHECKOUT_DONE, 28.0),
+    (Milestone.BOOT_STARTED, 29.5),
+    (Milestone.APP_READY, 34.0),
+    (Milestone.DOCTOR_FAILED, 37.0),
+    (Milestone.DOCTOR_PASSED, 41.0),
+    (Milestone.CHECKPOINT, 60.0),
+    (Milestone.BUNDLE, 70.0),
+)
+_OFFLINE_SINCE = datetime(2026, 12, 14, tzinfo=timezone.utc)
+_OFFLINE_T = _OFFLINE_SINCE.timestamp()
+
+
+def _offline_startup_report(
+    tmp_path: Path,
+    runner: str,
+    activity_observable: bool,
+    stop_at: Milestone,
+    state: str,
+    reason: str | None,
+) -> qa_lane_diagnosis.LaneDiagnosisReport:
+    attempt = _attempt(lane_id="lane-startup", runner=runner)
+    recorder = ProgressRecorder(tmp_path)
+    for milestone, offset in _STARTUP_SEQUENCE:
+        recorder.record(
+            attempt,
+            milestone,
+            _OFFLINE_T + offset,
+            activity_observable=activity_observable,
+            launch_called_at=_OFFLINE_T + 10.0,
+        )
+        if milestone is stop_at:
+            break
+    observations = [
+        {
+            "lane_id": "lane-startup", "repo": REPO, "pr": 1, "kind": "head", "slice": 0, "head": "a" * 40,
+            "runner": runner, "started_at": _OFFLINE_T + 10.0, "at": _OFFLINE_T + at, "state": lane_state,
+            "reason": lane_reason, **({"finished_at": _OFFLINE_T + 600.0} if lane_state != "running" else {}),
+        }
+        for at, lane_state, lane_reason in ((10.0, "running", None), (600.0, state, reason))
+    ]
+    return build_diagnosis(
+        observations,
+        load_progress(tmp_path),
+        repo=REPO,
+        since=_OFFLINE_SINCE,
+        until=_OFFLINE_SINCE + timedelta(days=1),
+        launch_spacing_seconds=60.0,
+    )
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("activity_observable", [False, True])
+@pytest.mark.parametrize(
+    ("stop_at", "stage", "startup", "measured"),
+    [
+        (Milestone.RUNNER_ACCEPTED, None, ("unknown:not-reported",) * 3, {"launch→accept": 5.0}),
+        (
+            Milestone.CHECKOUT_STARTED,
+            "checkout-in-progress",
+            ("unknown:not-reached",) * 3,
+            {"launch→accept": 5.0, "accept→activity": 5.0},
+        ),
+        (
+            Milestone.BOOT_STARTED,
+            "boot-without-ready",
+            (6.0, "unknown:not-reached", "unknown:not-reached"),
+            {"launch→accept": 5.0, "accept→activity": 5.0, "checkout": 6.0},
+        ),
+        (
+            Milestone.APP_READY,
+            "ready-without-doctor",
+            (6.0, 4.5, "unknown:not-reached"),
+            {"launch→accept": 5.0, "accept→activity": 5.0, "checkout": 6.0, "boot": 4.5},
+        ),
+        (
+            Milestone.DOCTOR_FAILED,
+            "doctor-failed",
+            (6.0, 4.5, 3.0),
+            {"launch→accept": 5.0, "accept→activity": 5.0, "checkout": 6.0, "boot": 4.5, "doctor": 3.0},
+        ),
+    ],
+    ids=["before-first-action", "during-checkout", "after-boot-start", "after-ready", "doctor-failed"],
+)
+def test_offline_startup_interruption_last_boundary_and_conservation(
+    tmp_path: Path,
+    runner: str,
+    activity_observable: bool,
+    stop_at: Milestone,
+    stage: str | None,
+    startup: tuple[float | str, float | str, float | str],
+    measured: dict[str, float],
+) -> None:
+    report = _offline_startup_report(
+        tmp_path, runner, activity_observable, stop_at, "timed-out", "no-result-in-time"
+    )
+    if stage is None:
+        stage = "accepted-without-activity" if activity_observable else "accepted-without-checkpoint"
+    [diagnosis] = report.runners.values()
+
+    assert diagnosis.stage_counts == {stage: 1}
+    assert diagnosis.stage_lost_seconds == {stage: 590.0}
+    for name, expected in zip(("checkout", "boot", "doctor"), startup):
+        interval = diagnosis.intervals[name]
+        if isinstance(expected, float):
+            assert (interval.sample_size, interval.p50_seconds) == (1, expected)
+        else:
+            assert (interval.sample_size, interval.unknown_counts) == (0, {expected: 1})
+    assert diagnosis.within_attempt_measured_seconds == measured
+    assert sum(diagnosis.within_attempt_measured_seconds.values()) + diagnosis.unknown_attempt_seconds == (
+        pytest.approx(sum(diagnosis.attempt_seconds.values()))
+    )
+    assert report.launch_spacing is not None
+    [spacing] = report.launch_spacing.providers.values()
+    [cell] = [cell for cell in spacing.strata["head"].values() if cell.attempts]
+    assert cell.timeouts == {"before-checkpoint": 1, "after-checkpoint": 0, "observer-gap": 0}
+
+    text = render_text(report)
+    assert "interval checkout:" in text
+    assert f"{stage}=1/1" in text
+
+
+def test_offline_startup_recovery_attributes_once(tmp_path: Path) -> None:
+    report = _offline_startup_report(tmp_path, "cursor-cloud", True, Milestone.BUNDLE, "reported", None)
+    [diagnosis] = report.runners.values()
+
+    assert diagnosis.stage_counts == {"handover-complete": 1}
+    assert diagnosis.intervals["doctor"].p50_seconds == 41.0 - 34.0
+    assert diagnosis.within_attempt_measured_seconds == {
+        "launch→accept": 5.0,
+        "accept→activity": 5.0,
+        "checkout": 6.0,
+        "boot": 4.5,
+        "doctor": 7.0,
+        "activity→checkpoint": (60.0 - 20.0) - (6.0 + 4.5 + 7.0),
+        "checkpoint→bundle": 10.0,
+    }
+    assert list(diagnosis.within_attempt_measured_seconds) == [
+        "launch→accept", "accept→activity", "checkout", "boot", "doctor", "activity→checkpoint", "checkpoint→bundle",
+    ]
+    assert diagnosis.unknown_attempt_seconds == pytest.approx(590.0 - 60.0)
+    assert [name for name, _, _ in qa_lane_diagnosis.MEASURED_INTERVALS] == [
+        "launch→accept", "accept→activity", "activity→checkpoint", "checkpoint→bundle",
+    ]
+
+
+def test_delay_share_counts_startup_seconds_outside_outer_intervals(tmp_path: Path) -> None:
+    recorder = ProgressRecorder(tmp_path)
+    observations = []
+    for lane in range(3):
+        start = _OFFLINE_T + 1000.0 * lane
+        attempt = _attempt(lane_id=f"lane-{lane}", runner="cursor-cloud")
+        for milestone, offset in (
+            (Milestone.RUNNER_ACCEPTED, 0.0),
+            (Milestone.FIRST_ACTIVITY, 5.0),
+            (Milestone.CHECKOUT_STARTED, 5.0),
+            (Milestone.CHECKOUT_DONE, 99.0),
+        ):
+            recorder.record(attempt, milestone, start + offset, activity_observable=True, launch_called_at=start)
+        observations += [
+            {
+                "lane_id": f"lane-{lane}", "repo": REPO, "pr": lane + 1, "kind": "head", "slice": 0,
+                "head": "a" * 40, "runner": "cursor-cloud", "started_at": start, "at": start + at,
+                "state": state, "reason": reason, **({"finished_at": start + 100.0} if state != "running" else {}),
+            }
+            for at, state, reason in ((0.0, "running", None), (100.0, "timed-out", "no-result-in-time"))
+        ]
+    def diagnose_at(threshold: float) -> qa_lane_diagnosis.LaneDiagnosisReport:
+        return build_diagnosis(
+            observations,
+            load_progress(tmp_path),
+            repo=REPO,
+            since=_OFFLINE_SINCE,
+            until=_OFFLINE_SINCE + timedelta(days=1),
+            concentration_threshold=threshold,
+        )
+
+    report = diagnose_at(qa_lane_diagnosis.CONCENTRATION_SHARE_THRESHOLD)
+    [diagnosis] = report.runners.values()
+    assert diagnosis.within_attempt_measured_seconds == {"accept→activity": 15.0, "checkout": 282.0}
+    assert diagnosis.unknown_attempt_seconds == pytest.approx(3.0)
+    for finding in (diagnosis.delay_finding, report.delay_finding):
+        assert (finding.kind, finding.stage) == ("stall-stage", "checkout-without-boot"), finding.reason
+
+    low = diagnose_at(0.04)
+    [low_diagnosis] = low.runners.values()
+    for finding in (low_diagnosis.delay_finding, low.delay_finding):
+        assert (finding.kind, finding.stage) == ("measured-interval", "accept→activity")
+        assert finding.share == pytest.approx(15.0 / 300.0), finding.reason
+
+
+def test_offline_startup_stage_sets() -> None:
+    stages = qa_lane_diagnosis.STAGES
+    for stage in get_args(qa_lane_progress.Stage):
+        assert stage in stages
+        assert stage in qa_lane_diagnosis._TIMEOUT_SPLIT
+    assert [stage for stage in stages if stage in _STARTUP_STAGES] == list(_STARTUP_STAGES)
+    for stage in _STARTUP_STAGES:
+        assert stage in qa_lane_diagnosis.STALL_STAGES & qa_lane_diagnosis.SILENT_STAGES
+        assert qa_lane_diagnosis._TIMEOUT_SPLIT[stage] == "before-checkpoint"
+    full = LaneProgress(attempt=_attempt(), reached=Milestone.BUNDLE, observed=dict(_STARTUP_SEQUENCE))
+    assert set(qa_lane_diagnosis.ALL_INTERVALS) == set(diagnose(full).intervals)
+
+    replays = qa_lane_diagnosis.replay_recovery(
+        qa_lane_diagnosis.RecoveryCase(
+            case_id=stage,
+            label=stage,
+            head="a" * 40,
+            current=QaFailure(stage, "a" * 40, "product-defect"),
+            stage=stage,
+        )
+        for stage in _STARTUP_STAGES
+    )
+    assert {replay.case_id: replay.cause for replay in replays} == dict.fromkeys(_STARTUP_STAGES, "unknown")
 
 
 def _saved_path(lab: Lab, lane: int = 1) -> Path:

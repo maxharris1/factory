@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import collect_snapshot, write_snapshot_pages
+from lib.dashboard import collect_snapshot, snapshot_text, write_snapshot_pages
 from lib.dashboard_page import render_page, render_static_assets
 from lib.dashboard_pages import inbox
 from lib.dashboard_pages.qa_evidence import visual_media
@@ -571,7 +571,7 @@ def test_gallery_follows_the_held_heads_carried_source(tmp_path: Path) -> None:
     assert t42["visual_qa"]["run"] == [RUN_ID[:16], RUN_ID[16:]]
 
 
-def _prune(db: Path, run_id: str) -> None:
+def _delete_bucket_copy(db: Path, run_id: str) -> None:
     with SQLiteJobQueue(db, clock=lambda: NOW).connect() as conn:
         conn.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (NOW - 5, run_id))
         conn.commit()
@@ -591,25 +591,38 @@ def _assert_no_inbox_report(snap: dict, run_id: str) -> None:
     assert f"/qa/runs/{run_id}" not in page
 
 
+def test_bucket_deleted_held_run_links_local_visual_qa(tmp_path: Path) -> None:
+    evidence_dir = _make_lane_evidence(tmp_path / "qa-evidence")
+    db, log = _held_visual_db(tmp_path, HEAD_A, [(RUN_ID, HEAD_A, "full", None, evidence_dir, 1)])
+    _delete_bucket_copy(db, RUN_ID)
+
+    snap = collect_snapshot(db, log, now=NOW)
+    [t42] = [row for row in snap["tickets"] if row["ticket_id"] == "42"]
+    assert t42["visual_qa"]["run"] == [RUN_ID[:16], RUN_ID[16:]]
+    assert "qa-1/walkthrough.webm" in ["".join(item["path_parts"]) for item in t42["visual_qa"]["media"]]
+    packet = json.loads(snapshot_text(snap, "inbox.json"))["tickets"][KEY_42]
+    assert "".join(packet["history"]["qa"]["evidence"]) == f"/qa/runs/{RUN_ID}"
+
+
 def test_a_pruned_held_run_keeps_the_hold_but_offers_no_report_or_gallery(tmp_path: Path) -> None:
     evidence_dir = _make_lane_evidence(tmp_path / "qa-evidence")
     db, log = _held_visual_db(tmp_path, HEAD_A, [(RUN_ID, HEAD_A, "full", None, evidence_dir, 1)])
-    _prune(db, RUN_ID)
+    _delete_bucket_copy(db, RUN_ID)
+    shutil.rmtree(evidence_dir / "lane-1/qa-1")
 
-    assert (evidence_dir / "lane-1" / "qa-1" / "walkthrough.webm").is_file()
     snap = collect_snapshot(db, log, now=NOW)
     _assert_no_report(snap, RUN_ID)
     _assert_no_inbox_report(snap, RUN_ID)
 
 
 def test_a_carried_hold_whose_source_run_is_pruned_offers_no_report(tmp_path: Path) -> None:
-    source = _make_lane_evidence(tmp_path / "qa-src", RUN_ID)
+    source = tmp_path / "qa-src" / RUN_ID
     db, log = _held_visual_db(
         tmp_path,
         HEAD_B,
         [(RUN_ID, HEAD_A, "full", None, source, 1), (RUN_B, HEAD_B, "none", f"carried:{RUN_ID}", None, 0)],
     )
-    _prune(db, RUN_ID)
+    _delete_bucket_copy(db, RUN_ID)
 
     snap = collect_snapshot(db, log, now=NOW)
     _assert_no_report(snap, RUN_ID)

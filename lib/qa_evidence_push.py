@@ -5,8 +5,10 @@ Each settled run's lane files and a rendered index.html go as one tar over
 one ssh, unpacked into a temp folder beside `<remote_dir>/qa/<run_id>` and
 moved into place only when whole. A symlink, a hard-linked file or a
 folder outside the evidence root is never sent: the run
-is refused with one log line and the others still go. A pruned run goes as
-its notice page alone, never its surviving files. `plan()` decides which
+is refused with one log line and the others still go. A bucket delete does
+not touch the local folder, so a bucket-deleted run goes with whatever files
+survive there; a run whose folder holds only manifests, or nothing, goes as
+its notice page alone. `plan()` decides which
 runs leave the PC first (#921): runs gone from the box, then closed tickets'
 runs, oldest first, while over budget.
 """
@@ -25,7 +27,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 from lib import epoch
@@ -41,7 +43,10 @@ from lib.qa_evidence import (
     _open_unlinked,
     _owned,
     _resolve,
+    LocalEvidence,
     evidence_notice,
+    evidence_status,
+    kind,
     walk_run,
     write_run_tar,
 )
@@ -69,6 +74,7 @@ class SettledRun(NamedTuple):
     rowid: int
     context: RunContext
     notice: str | None
+    bucket_deleted: bool
 
 
 @dataclass(frozen=True)
@@ -116,7 +122,8 @@ def settled_runs(connection: sqlite3.Connection) -> list[SettledRun]:
     return [
         SettledRun(
             run_id, repo, evidence_dir, bool(is_closed), epoch.read(started_at), rowid,
-            RunContext(repo, ticket_id, round_no, state, result), evidence_notice(evidence_dir, deleted_at, state),
+            RunContext(repo, ticket_id, round_no, state, result),
+            evidence_notice(evidence_status(evidence_dir, state), state), deleted_at is not None,
         )
         for run_id, repo, evidence_dir, is_closed, started_at, rowid, ticket_id, round_no, state, result, deleted_at
         in connection.execute(
@@ -369,10 +376,22 @@ def _local(row: SettledRun, real_root: str, root_fd: int | None, log: Callable[[
             raise EvidenceRefused(parts)
         files = walk_run(root_fd, parts)
     except FileNotFoundError:
-        return Gone() if _recycled(real_root, parts) else Held("run folder is not there")
+        if not row.bucket_deleted:
+            return Gone() if _recycled(real_root, parts) else Held("run folder is not there")
+        files = ()
     except (EvidenceRefused, OSError) as exc:
         return Held(_refused(row.run_id, exc, log))
+    notice = evidence_notice(evidence_status(row.evidence_dir, row.context.state, _presence(files)), row.context.state)
+    if notice is not None:
+        return _notice(row, notice)
     return Ready(None, root_fd, parts, files, fingerprint(row.context, files), sum(file.size for file in files))
+
+
+def _presence(files: tuple[RunFile, ...]) -> LocalEvidence:
+    if not files:
+        return "missing"
+    lane_paths = (PurePosixPath(*PurePosixPath(file.path).parts[1:]) for file in files)
+    return "manifests" if all(kind(path) == "manifest" for path in lane_paths) else "files"
 
 
 def _refused(run_id: str, exc: Exception, log: Callable[[str], None]) -> str:

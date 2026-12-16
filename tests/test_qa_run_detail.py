@@ -1837,7 +1837,8 @@ def test_evidence_summary_exposes_claim_observations_replay_before_after_environ
 
     exp = ev["exploratory"]
     assert (exp["advisory"], exp["affects_verdict"]) == (True, False)
-    assert exp["lanes"] == []
+    [lane] = exp["lanes"]
+    assert (lane["stage"], lane["status"], lane["stage_reason"]) == ("requested", "skipped", "no runnable probe")
     assert exp["findings"] == []
     assert [f["tag"] for f in detail["scenarios"][0]["findings"]] == ["[blocking]"]
     assert detail["scenarios"][1]["findings"] == []
@@ -1985,7 +1986,76 @@ def test_superseded_head_cannot_be_presented_as_current_proof(tmp_path: Path) ->
     assert "stale" in stale["evidence"]["reason"]
 
 
-def test_expired_object_pruned_bucket_and_retention_expiry_cannot_be_current_proof(tmp_path: Path) -> None:
+def _local_pass(tmp_path: Path, db: Path) -> tuple[Path, Path]:
+    _seed(db, detail={"live": LIVE[:1]})
+    result = {**_reported(_item("s-1", "verified", observed="ok")), "status": "PASS"}
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE qa_runs SET result = 'PASS', cause = NULL WHERE run_id = ?", (RUN_ID,))
+        _add_lane(connection, lane_id=_lane_id(1), result=result)
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(folder, 1, {
+        "s-1/after-screenshot.png": b"png", "s-1/pass-test-output.txt": b"ok",
+        "result.json": json.dumps(result).encode(),
+    })
+    return root, folder / "lane-1"
+
+
+def _leave_only_manifest(lane: Path) -> None:
+    (lane / "s-1/after-screenshot.png").unlink()
+    (lane / "s-1/pass-test-output.txt").unlink()
+    (lane / "result.json").unlink()
+
+
+def _assert_local_pass(detail: dict) -> None:
+    evidence = detail["evidence"]
+    assert evidence["standing"] == "current"
+    assert evidence["current_proof"] is True
+    assert "evidence pruned from storage" not in _strings(detail)
+    files = detail["scenarios"][0]["files"]
+    assert _paths(files) == ["s-1/after-screenshot.png", "s-1/pass-test-output.txt"]
+    for entry in files:
+        assert entry["exists"] is True
+        assert entry["url"] == f"/qa/runs/{RUN_ID}/lane-1/{entry['path']}"
+    after = evidence["scenarios"][0]["after"]
+    assert after["status"] == "available"
+    assert after["url"] == files[0]["url"]
+
+
+def test_bucket_deleted_run_with_local_files_stays_current(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    root, _ = _local_pass(tmp_path, db)
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (NOW - 5, RUN_ID))
+
+    detail = _detail(db, evidence_root=root, now=NOW)
+    assert detail is not None
+    _assert_local_pass(detail)
+
+
+@pytest.mark.parametrize("local", ["manifests", "missing", "no-root"])
+def test_bucket_deleted_run_without_local_artifacts_is_pruned(tmp_path: Path, local: str) -> None:
+    db = tmp_path / "orch.db"
+    root, lane = _local_pass(tmp_path, db)
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (NOW - 5, RUN_ID))
+    if local == "manifests":
+        _leave_only_manifest(lane)
+    elif local == "missing":
+        lane.parent.rename(root / "moved")
+
+    detail = _detail(db, evidence_root=None if local == "no-root" else root, now=NOW)
+    assert detail is not None
+    evidence = detail["evidence"]
+    assert evidence["standing"] == "expired"
+    assert evidence["reason"] == "evidence pruned from storage"
+    assert evidence["current_proof"] is False
+    assert evidence["scenarios"][0]["after"]["status"] == "pruned"
+    assert evidence["scenarios"][0]["after"]["url"] is None
+    if local == "manifests":
+        assert detail["scenarios"][0]["files"][0]["exists"] is False
+
+
+def test_expired_object_and_retention_expiry_cannot_be_current_proof(tmp_path: Path) -> None:
     db = tmp_path / "expired-obj.db"
     _seed(db, detail={"live": LIVE[:1]})
     with sqlite3.connect(db) as connection:
@@ -2013,21 +2083,6 @@ def test_expired_object_pruned_bucket_and_retention_expiry_cannot_be_current_pro
     assert s1["after"]["url"] is None
     assert "expired" in s1["after"]["unavailable_reason"]
     assert detail["scenarios"][0]["files"][0]["exists"] is False
-
-    pruned_db = tmp_path / "pruned.db"
-    _seed(pruned_db, detail={"live": LIVE[:1]})
-    with sqlite3.connect(pruned_db) as connection:
-        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
-        connection.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (NOW - 5, RUN_ID))
-    pruned_root, pruned_folder = _evidence_root(tmp_path / "pruned", pruned_db)
-    _evidence(pruned_folder, 1, {"s-1/after-screenshot.png": b"png"})
-    pruned = _detail(pruned_db, evidence_root=pruned_root, now=NOW)
-    assert pruned is not None
-    assert pruned["evidence"]["standing"] == "expired"
-    assert pruned["evidence"]["current_proof"] is False
-    assert pruned["evidence"]["scenarios"][0]["after"]["status"] == "pruned"
-    assert pruned["evidence"]["scenarios"][0]["after"]["url"] is None
-    assert pruned["scenarios"][0]["files"][0]["exists"] is False
 
     assert qa_evidence.RETENTION == 30 * 86400
     ret_db = tmp_path / "retention.db"
@@ -2160,8 +2215,10 @@ def test_signed_urls_are_never_exposed_or_persisted_and_confinement_holds_for_ex
     assert detail["evidence"]["scenarios"][0]["after"]["url"] == f"/qa/runs/{RUN_ID}/lane-1/s-1/after-screenshot.png"
     assert detail["evidence"]["scenarios"][0]["before"]["available"] is False
     assert detail["evidence"]["exploratory"]["findings"] == []
-    assert detail["evidence"]["exploratory"]["lanes"][0]["status"] == "refused"
-    assert detail["evidence"]["exploratory"]["lanes"][0]["unavailable_reason"] == "malformed exploration record"
+    [lane] = detail["evidence"]["exploratory"]["lanes"]
+    assert (lane["stage"], lane["status"], lane["stage_reason"]) == (
+        "requested", "skipped", "fixture reset is not configured"
+    )
     assert set(detail["scenarios"][0]["files"][0]) == FILE_KEYS
 
 
@@ -2259,7 +2316,10 @@ def test_unscoped_exploration_is_hidden_and_lane_commit_mismatch_preserved(tmp_p
 
     exp = detail["evidence"]["exploratory"]
     assert exp["findings"] == []
-    assert exp["lanes"] == []
+    assert [(lane["lane_no"], lane["stage"], lane["status"], lane["stage_reason"]) for lane in exp["lanes"]] == [
+        (1, "requested", "skipped", "no runnable probe"),
+        (2, "requested", "skipped", "no runnable probe"),
+    ]
 
 
 def test_superseded_head_covers_carry_forward_waivers_and_distinguishes_same_head_reruns(tmp_path: Path) -> None:
@@ -2390,7 +2450,7 @@ def test_legacy_list_exploration_cannot_establish_findings_or_reset(tmp_path: Pa
     exp = detail["evidence"]["exploratory"]
     assert [o.probe for o in direct.observations] == ["list-last-item", "list-filter-clear"]
     assert exp["findings"] == []
-    assert exp["lanes"] == []
+    assert [(lane["stage"], lane["stage_reason"]) for lane in exp["lanes"]] == [("requested", "no runnable probe")]
 
     db_unchecked = tmp_path / "unchecked.db"
     _seed(db_unchecked, detail={"live": live, "exploration": explore_base})
@@ -2402,7 +2462,9 @@ def test_legacy_list_exploration_cannot_establish_findings_or_reset(tmp_path: Pa
     unchecked = _detail(db_unchecked, evidence_root=root2, now=NOW)
     assert unchecked is not None
     assert unchecked["evidence"]["exploratory"]["findings"] == []
-    assert unchecked["evidence"]["exploratory"]["lanes"] == []
+    assert [(lane["stage"], lane["stage_reason"]) for lane in unchecked["evidence"]["exploratory"]["lanes"]] == [
+        ("requested", "fixture reset is not configured")
+    ]
 
     db_ok = tmp_path / "ok.db"
     _seed(db_ok, detail={"live": live, "exploration": {**explore_base, "reset": "make seed"}})
@@ -2414,7 +2476,9 @@ def test_legacy_list_exploration_cannot_establish_findings_or_reset(tmp_path: Pa
     confirmed = _detail(db_ok, evidence_root=root3, now=NOW)
     assert confirmed is not None
     assert confirmed["evidence"]["exploratory"]["findings"] == []
-    assert confirmed["evidence"]["exploratory"]["lanes"] == []
+    assert [(lane["stage"], lane["stage_reason"]) for lane in confirmed["evidence"]["exploratory"]["lanes"]] == [
+        ("requested", "no runnable probe")
+    ]
 
     db_off = tmp_path / "off.db"
     _seed(db_off, detail={"live": live})

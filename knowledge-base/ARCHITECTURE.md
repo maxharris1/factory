@@ -37,12 +37,18 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
   that milestone and preserves earlier observations. [Restart and polling tests](../tests/test_qa_cloud.py)
   cover unknown durations between steps first seen together. Startup receipts
   cannot satisfy a scenario or pass a lane.
+  After bucket deletion, [run detail](../tests/test_qa_run_detail.py) and the
+  [dashboard](../tests/test_dashboard.py) still link retained local evidence.
+  A folder with only manifests and lane results counts as pruned.
   [Offline diagnosis](../tests/test_qa_lane_progress.py) uses the saved activity
   flag to distinguish checkpoint observation from activity collection.
   [Run detail](../lib/qa_run_detail.py) checks post-boot exploration against the
   saved job, lane attempt, measurement receipt and probe evidence using the
   [worker's checks](../lib/qa_cloud.py). [After a restart](../tests/test_qa_pilot_collection.py),
-  each supported probe counts once and remains advisory.
+  each supported probe counts once and remains advisory. Each lane that was asked
+  to explore reports its `stage` (requested, eligible, offered, executed or
+  reset-confirmed) and the `stage_reason` it stopped there, even when its
+  evidence never arrived. A replaced attempt keeps its stage but adds no findings.
   At or after expiry, the [QA worker](../lib/qa_cloud.py) records each lane attempt's
   first timely result and bundle identities in `qa-deadline-version` events using
   the store timestamp and a hash of the ETag. If pinning fails, the worker writes
