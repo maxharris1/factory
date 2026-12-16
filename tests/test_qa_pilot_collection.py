@@ -8,15 +8,16 @@ from pathlib import Path
 
 import pytest
 
-from lib import cli, linear_upload, qa_cloud, qa_evidence, qa_exploration
+from lib import cli, linear_upload, qa_charter, qa_cloud, qa_evidence, qa_exploration, qa_lane_investigation
 from lib.brief.qa import AFTER_SCREENSHOT
 from lib.dispatch import qa as dispatch_qa
 from lib.factory_md import load_factory_md
 from lib.handoff import parse_comment
 from lib.orch_yml import load_orch_yml
 from lib.qa_cloud import Detail, ExplorationBinding, decide, exploration_status
-from lib.qa_run_detail import LANE_FILES_MAX, next_evidence_expiry, read_qa_run_detail
+from lib.qa_run_detail import LANE_FILES_MAX, OBSERVED_LIMIT, next_evidence_expiry, read_qa_run_detail
 from lib.qa_runners import Runner
+from lib.qa_storage import RESULT_NAME
 from lib.queue import job_from_row
 from tests.qa_fakes import FakeRunner
 from tests.regenerate_brief_snapshots import BASE_COMMIT
@@ -35,18 +36,18 @@ from tests.test_qa_pilot_worker import (
 
 _RUN_ID = "a" * 32
 _UNTRUSTED_CASES = [
-    ("revision", "stale measurement (revision)"),
-    ("runner", "stale measurement (runner)"),
-    ("attempt", "stale measurement (attempt)"),
-    ("missing-measurement", "no post-boot receipt"),
-    ("missing-receipt", "no post-boot receipt"),
-    ("proof-changed", "required proof changed during exploration"),
-    ("malformed-record", "malformed exploration record"),
-    ("missing-record", "no exploration record"),
-    ("foreign-run", "record is for another run, lane or commit"),
-    ("out-of-scope-probe", "dropped: 1 out-of-charter"),
-    ("artifact-outside-exploration", "artifact outside exploration"),
-    ("old-bundle-without-receipt", "no post-boot receipt"),
+    ("revision", "eligible", "stale measurement (revision)"),
+    ("runner", "eligible", "stale measurement (runner)"),
+    ("attempt", "eligible", "stale measurement (attempt)"),
+    ("missing-measurement", "eligible", "no post-boot receipt"),
+    ("missing-receipt", "eligible", "no post-boot receipt"),
+    ("proof-changed", "eligible", "required proof changed during exploration"),
+    ("malformed-record", "offered", "malformed exploration record"),
+    ("missing-record", "offered", "no exploration record"),
+    ("foreign-run", "offered", "record is for another run, lane or commit"),
+    ("out-of-scope-probe", "reset-confirmed", "dropped: 1 out-of-charter"),
+    ("artifact-outside-exploration", "offered", "artifact outside exploration"),
+    ("old-bundle-without-receipt", "eligible", "no post-boot receipt"),
 ]
 
 
@@ -158,13 +159,14 @@ def test_advisory_artifacts_leave_required_outcomes_unchanged(
     assert collect(tmp_path / "with-advisory", advisory=True) == baseline
 
 
-@pytest.mark.parametrize(("case", "expected"), _UNTRUSTED_CASES, ids=[item[0] for item in _UNTRUSTED_CASES])
+@pytest.mark.parametrize(("case", "stage", "expected"), _UNTRUSTED_CASES, ids=[item[0] for item in _UNTRUSTED_CASES])
 def test_untrusted_exploration_inputs_cannot_add_findings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     server: str,
     page: _RowsPage,
     case: str,
+    stage: str,
     expected: str,
 ) -> None:
     _, control_header = _no_pilot_baseline(tmp_path, server, page)
@@ -243,6 +245,7 @@ def test_untrusted_exploration_inputs_cannot_add_findings(
     assert exp["findings"] == []
     [summary] = exp["lanes"]
     assert summary["finding_count"] == 0
+    assert summary["stage"] == stage
     if case == "out-of-scope-probe":
         assert summary["status"] == "recorded"
     else:
@@ -303,19 +306,21 @@ def test_repeated_intake_counts_each_probe_once(
 
 
 @pytest.mark.parametrize(
-    ("file", "damage", "reason"),
+    ("file", "damage", "stage", "reason"),
     [
-        ("measurement.json", "sha256", "exploration receipt failed integrity check (sha256)"),
-        ("measurement.json", "expired", "exploration receipt expired"),
-        ("measurement.json", "symlink", "no post-boot receipt"),
-        ("selection-rapid-switch.json", "sha256", "missing probe evidence"),
-        ("selection-rapid-switch.json", "expired", "missing probe evidence"),
-        ("selection-rapid-switch.json", "symlink", "missing probe evidence"),
+        ("measurement.json", "sha256", "eligible", "exploration receipt failed integrity check (sha256)"),
+        ("measurement.json", "expired", "eligible", "exploration receipt expired"),
+        ("measurement.json", "symlink", "eligible", "no post-boot receipt"),
+        ("exploration.json", "expired", "offered", "exploration record expired"),
+        ("exploration.json", "symlink", "offered", "malformed exploration record"),
+        ("selection-rapid-switch.json", "sha256", "offered", "missing probe evidence"),
+        ("selection-rapid-switch.json", "expired", "offered", "missing probe evidence"),
+        ("selection-rapid-switch.json", "symlink", "offered", "missing probe evidence"),
     ],
 )
 def test_run_detail_rechecks_exploration_evidence_after_collection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
-    file: str, damage: str, reason: str,
+    file: str, damage: str, stage: str, reason: str,
 ) -> None:
     _restart_and_collect(tmp_path, monkeypatch, server, page)
     [manifest_path] = (tmp_path / "evidence").rglob("lane-1/manifest.json")
@@ -338,7 +343,8 @@ def test_run_detail_rechecks_exploration_evidence_after_collection(
 
     exp = _run_detail(tmp_path)["evidence"]["exploratory"]
     assert exp["findings"] == []
-    assert exp["lanes"][0]["unavailable_reason"] == reason
+    [summary] = exp["lanes"]
+    assert (summary["stage"], summary["unavailable_reason"]) == (stage, reason)
 
 
 def _restart_and_collect(
@@ -350,7 +356,8 @@ def _restart_and_collect(
     exploration: dict[str, object] | None = None,
     live: list[dict[str, object]] | None = None,
     mutate: object = None,
-) -> tuple[dict[str, object], str, str]:
+    deliver: bool = True,
+) -> tuple[dict[str, object], str, str | None]:
     runners_by_name: dict[str, Runner] = {}
 
     def reuse_runner(name: str) -> Runner:
@@ -373,8 +380,9 @@ def _restart_and_collect(
     [row] = fx.rows()
     folder = tmp_path / "worker-1"
     fx.write_result(row, folder)
-    fx.seed_lane(row.lane_id)
-    _run_delivered_command(lane.brief, folder)
+    if deliver:
+        fx.seed_lane(row.lane_id)
+        _run_delivered_command(lane.brief, folder)
 
     if callable(mutate):
         mutate(folder)
@@ -417,8 +425,129 @@ def _restart_and_collect(
     _report_run(fx, header)
     assert header["result"] == "PASS"
     assert decide(fx.rows(), Detail.of(detail)).result == "PASS"
-    [block] = [part for part in body.split("\n\n") if "Exploratory observations" in part]
-    return header, body, block
+    blocks = [part for part in body.split("\n\n") if "Exploratory observations" in part]
+    assert len(blocks) <= 1
+    return header, body, blocks[0] if blocks else None
+
+
+def _rewrite_json(path: Path, change: object) -> None:
+    data = json.loads(path.read_bytes())
+    change(data)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _damage_after_collection(root: Path, path: str) -> None:
+    [manifest_path] = (root / "evidence").rglob("lane-1/manifest.json")
+    _rewrite_json(manifest_path, lambda manifest: manifest["mismatches"].append({"path": path, "reason": "sha256"}))
+
+
+def _unconfirm_reset(folder: Path) -> None:
+    _rewrite_json(folder / "exploration/measurement.json", lambda m: m["investigation"].update(reset_verified=False))
+    _rewrite_json(folder / qa_exploration.RECORD, lambda r: r["reset"].update(verified=False))
+
+
+_STAGE_CASES = {
+    "requested-write-action": (
+        "requested", "only read exploration is supported", {"exploration": {**_DISPATCH_EXPLORE, "action": "write"}},
+    ),
+    "requested-budget": (
+        "requested", "budget exceeds half the lane timeout", {"exploration": {**_DISPATCH_EXPLORE, "minutes": 31}},
+    ),
+    "eligible-interrupted": ("eligible", "no post-boot receipt", {"deliver": False}),
+    "eligible-proof-changed": (
+        "eligible",
+        "required proof changed during exploration",
+        {"mutate": lambda folder: _rewrite_json(
+            folder / "exploration/measurement.json", lambda m: m["investigation"].update(artifacts_intact=False),
+        )},
+    ),
+    "offered-no-record": (
+        "offered", "no exploration record", {"mutate": lambda folder: (folder / qa_exploration.RECORD).unlink()},
+    ),
+    "offered-record-tampered": ("offered", "exploration record failed integrity check (sha256)", {}),
+    "executed-reset-unconfirmed": ("executed", "reset unconfirmed", {"mutate": _unconfirm_reset}),
+    "reset-confirmed": ("reset-confirmed", None, {}),
+}
+
+
+@pytest.mark.parametrize("case", list(_STAGE_CASES))
+def test_restarted_worker_reports_each_exploration_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, case: str,
+) -> None:
+    stage, reason, kwargs = _STAGE_CASES[case]
+    deliver = stage != "requested"
+    _, _, block = _restart_and_collect(
+        tmp_path, monkeypatch, server, page, **{"deliver": deliver, **kwargs},
+    )
+    if case == "offered-record-tampered":
+        assert block is not None and "reset confirmed" in block
+        _damage_after_collection(tmp_path, qa_exploration.RECORD)
+    elif stage == "requested" or case == "eligible-interrupted":
+        assert block is None
+    elif stage in ("eligible", "offered"):
+        assert block == f"{_ADVISORY} {reason}"
+    else:
+        assert block is not None and block.startswith(_ADVISORY)
+        assert ("reset unconfirmed" if reason else "reset confirmed") in block
+
+    first = _run_detail(tmp_path)
+    assert first["verdict"] == "PASS"
+    exp = first["evidence"]["exploratory"]
+    assert (exp["advisory"], exp["affects_verdict"]) == (True, False)
+    [summary] = exp["lanes"]
+    assert (summary["stage"], summary["stage_reason"]) == (stage, reason)
+    if stage in ("executed", "reset-confirmed"):
+        assert summary["status"] == "recorded"
+        assert summary["reset_confirmed"] is (stage == "reset-confirmed")
+        [finding] = exp["findings"]
+        assert finding["probe"] == "selection-rapid-switch"
+        assert all(link["current_proof"] is False for link in finding["artifacts"])
+    else:
+        assert summary["unavailable_reason"] == reason
+        assert (summary["status"] == "skipped") is (stage == "requested")
+        assert exp["findings"] == []
+    assert _run_detail(tmp_path)["evidence"]["exploratory"] == exp
+
+
+def test_restart_keeps_one_bounded_counterexample_and_artifact_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
+) -> None:
+    artifact = "exploration/selection-rapid-switch.json"
+    shown = "stale-" + "z" * 5000
+
+    def mutate(folder: Path) -> None:
+        captures = json.loads((folder / artifact).read_bytes())
+        for capture in captures:
+            capture["shown"] = shown
+        (folder / artifact).write_text(json.dumps(captures), encoding="utf-8")
+        obs = qa_lane_investigation.selection_observation(tuple(qa_charter.Capture(**c) for c in captures))
+        _rewrite_json(folder / qa_exploration.RECORD, lambda record: record["observations"][0].update(
+            steps=list(obs.steps), observed=obs.observed, counterevidence=obs.counterevidence,
+            artifacts=list(obs.artifacts),
+        ))
+
+    _, body, block = _restart_and_collect(tmp_path, monkeypatch, server, page, mutate=mutate)
+    assert block is not None
+    prefix = f"shown={shown[:40]}"
+    [line] = [item for item in block.splitlines() if item.startswith("  Counterevidence: ")]
+    counter = line.removeprefix("  Counterevidence: ")
+    assert counter.startswith("previous=") and prefix in counter
+    assert len(counter) == qa_exploration.MAX_TEXT
+    assert body.count(counter[:200]) == 1
+    assert body.count(f"`{artifact}`") == 1
+
+    detail = _run_detail(tmp_path)
+    [finding] = detail["evidence"]["exploratory"]["findings"]
+    assert len(finding["counterevidence"]) <= OBSERVED_LIMIT
+    assert finding["counterevidence"].startswith(counter[:200])
+    assert json.dumps(detail).count(counter[:200]) == 1
+    [link] = finding["artifacts"]
+    assert (link["path"], link["status"], link["current_proof"]) == (artifact, "available", False)
+    assert link["url"] == f"/qa/runs/{_RUN_ID}/lane-1/{artifact}"
+    for scenario in detail["evidence"]["scenarios"]:
+        listed = [scenario.get(key) for key in ("before", "after", "visual")]
+        listed += scenario.get("unavailable_artifacts") or []
+        assert artifact not in json.dumps(listed)
 
 
 @pytest.mark.parametrize(
@@ -729,3 +858,76 @@ def test_parse_record_deduplicates_probes_before_action_budget() -> None:
     assert one.stopped == "action-budget"
     assert one.dropped_out_of_charter == 1
     assert one.dropped_over_budget == 1
+
+
+
+def _exploration_lanes(detail: dict) -> list[tuple[object, ...]]:
+    return [
+        (lane["lane_no"], lane["attempt"], lane["stage"], lane["stage_reason"], lane["status"], lane["finding_count"])
+        for lane in detail["evidence"]["exploratory"]["lanes"]
+    ]
+
+
+def test_replaced_attempt_keeps_its_exploration_stage_without_counting_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
+) -> None:
+    runners_by_name: dict[str, Runner] = {}
+    fx = _RuntimeHarness(
+        tmp_path, monkeypatch, server, page, make_runner=lambda name: runners_by_name.setdefault(name, FakeRunner(name)),
+    )
+    _enqueue_run(fx)
+    fx.worker.tick()
+    [first] = fx.rows()
+    [launched] = fx.runners["claude-cloud"].launched
+    folder = tmp_path / "worker-1"
+    fx.write_result(first, folder)
+    _rewrite_json(folder / RESULT_NAME, lambda result: result.update(method="unknown"))
+    fx.seed_lane(first.lane_id)
+    _run_delivered_command(launched.brief, folder)
+    fx.upload(first, folder)
+    fx.worker.tick()
+
+    orch_cfg, _ = load_orch_yml(tmp_path / "orch.yml")
+    restarted = cli._qa_runtime(tmp_path / "orch.db", orch_cfg)
+    restarted.tick()
+    dropped, second = fx.rows()
+    assert (dropped.state, dropped.reason, second.slice, second.attempt) == ("dropped", "wrong-method", 0, 2)
+    fx.write_result(second, tmp_path / "worker-2")
+    fx.upload(second, tmp_path / "worker-2")
+    restarted.tick()
+    restarted.tick()
+    [(_, body)] = fx.posted
+    _report_run(fx, parse_comment(body).as_dict())
+
+    detail = _run_detail(tmp_path)
+    assert detail["verdict"] == "PASS"
+    assert _exploration_lanes(detail) == [
+        (1, 1, "reset-confirmed", None, "replaced", 0),
+        (2, 2, "requested", "replacement lane does not repeat exploration", "skipped", 0),
+    ]
+    assert detail["evidence"]["exploratory"]["findings"] == []
+    assert detail["evidence"]["exploratory"]["lanes"][0]["unavailable_reason"] == "replaced after wrong-method"
+
+
+def test_lane_ended_before_upload_reports_its_exploration_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
+) -> None:
+    runners_by_name: dict[str, Runner] = {}
+    fx = _RuntimeHarness(
+        tmp_path, monkeypatch, server, page, make_runner=lambda name: runners_by_name.setdefault(name, FakeRunner(name)),
+    )
+    _enqueue_run(fx)
+    fx.worker.tick()
+    [first] = fx.rows()
+    fx.runners["claude-cloud"].end(first.agent_id)
+    orch_cfg, _ = load_orch_yml(tmp_path / "orch.yml")
+    restarted = cli._qa_runtime(tmp_path / "orch.db", orch_cfg)
+    restarted.tick()
+    [row] = fx.rows()
+    assert (row.state, row.reason) == ("gap", "ended-without-result")
+
+    expected = [(1, 1, "eligible", "ended-without-result", "unavailable", 0)]
+    assert _exploration_lanes(_run_detail(tmp_path)) == expected
+    with closing(sqlite3.connect(tmp_path / "orch.db")) as conn:
+        detached = read_qa_run_detail(conn, _RUN_ID, evidence_root=None)
+    assert detached is not None and _exploration_lanes(detached) == expected

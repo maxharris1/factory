@@ -1837,7 +1837,8 @@ def test_evidence_summary_exposes_claim_observations_replay_before_after_environ
 
     exp = ev["exploratory"]
     assert (exp["advisory"], exp["affects_verdict"]) == (True, False)
-    assert exp["lanes"] == []
+    [lane] = exp["lanes"]
+    assert (lane["stage"], lane["status"], lane["stage_reason"]) == ("requested", "skipped", "no runnable probe")
     assert exp["findings"] == []
     assert [f["tag"] for f in detail["scenarios"][0]["findings"]] == ["[blocking]"]
     assert detail["scenarios"][1]["findings"] == []
@@ -2160,8 +2161,10 @@ def test_signed_urls_are_never_exposed_or_persisted_and_confinement_holds_for_ex
     assert detail["evidence"]["scenarios"][0]["after"]["url"] == f"/qa/runs/{RUN_ID}/lane-1/s-1/after-screenshot.png"
     assert detail["evidence"]["scenarios"][0]["before"]["available"] is False
     assert detail["evidence"]["exploratory"]["findings"] == []
-    assert detail["evidence"]["exploratory"]["lanes"][0]["status"] == "refused"
-    assert detail["evidence"]["exploratory"]["lanes"][0]["unavailable_reason"] == "malformed exploration record"
+    [lane] = detail["evidence"]["exploratory"]["lanes"]
+    assert (lane["stage"], lane["status"], lane["stage_reason"]) == (
+        "requested", "skipped", "fixture reset is not configured"
+    )
     assert set(detail["scenarios"][0]["files"][0]) == FILE_KEYS
 
 
@@ -2259,7 +2262,10 @@ def test_unscoped_exploration_is_hidden_and_lane_commit_mismatch_preserved(tmp_p
 
     exp = detail["evidence"]["exploratory"]
     assert exp["findings"] == []
-    assert exp["lanes"] == []
+    assert [(lane["lane_no"], lane["stage"], lane["status"], lane["stage_reason"]) for lane in exp["lanes"]] == [
+        (1, "requested", "skipped", "no runnable probe"),
+        (2, "requested", "skipped", "no runnable probe"),
+    ]
 
 
 def test_superseded_head_covers_carry_forward_waivers_and_distinguishes_same_head_reruns(tmp_path: Path) -> None:
@@ -2390,7 +2396,7 @@ def test_legacy_list_exploration_cannot_establish_findings_or_reset(tmp_path: Pa
     exp = detail["evidence"]["exploratory"]
     assert [o.probe for o in direct.observations] == ["list-last-item", "list-filter-clear"]
     assert exp["findings"] == []
-    assert exp["lanes"] == []
+    assert [(lane["stage"], lane["stage_reason"]) for lane in exp["lanes"]] == [("requested", "no runnable probe")]
 
     db_unchecked = tmp_path / "unchecked.db"
     _seed(db_unchecked, detail={"live": live, "exploration": explore_base})
@@ -2402,7 +2408,9 @@ def test_legacy_list_exploration_cannot_establish_findings_or_reset(tmp_path: Pa
     unchecked = _detail(db_unchecked, evidence_root=root2, now=NOW)
     assert unchecked is not None
     assert unchecked["evidence"]["exploratory"]["findings"] == []
-    assert unchecked["evidence"]["exploratory"]["lanes"] == []
+    assert [(lane["stage"], lane["stage_reason"]) for lane in unchecked["evidence"]["exploratory"]["lanes"]] == [
+        ("requested", "fixture reset is not configured")
+    ]
 
     db_ok = tmp_path / "ok.db"
     _seed(db_ok, detail={"live": live, "exploration": {**explore_base, "reset": "make seed"}})
@@ -2414,7 +2422,9 @@ def test_legacy_list_exploration_cannot_establish_findings_or_reset(tmp_path: Pa
     confirmed = _detail(db_ok, evidence_root=root3, now=NOW)
     assert confirmed is not None
     assert confirmed["evidence"]["exploratory"]["findings"] == []
-    assert confirmed["evidence"]["exploratory"]["lanes"] == []
+    assert [(lane["stage"], lane["stage_reason"]) for lane in confirmed["evidence"]["exploratory"]["lanes"]] == [
+        ("requested", "no runnable probe")
+    ]
 
     db_off = tmp_path / "off.db"
     _seed(db_off, detail={"live": live})
