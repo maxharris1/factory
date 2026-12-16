@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -21,17 +23,19 @@ from lib.qa_cloud import Detail, ExplorationBinding, decide, exploration_status
 from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db
 from lib.qa_run_detail import read_qa_run_detail
 from lib.queue import job_from_row
+from tests.cursor_api_fake import CursorApiFake
 from tests.dashboard_test_support import CHROME, needs_chrome
-from tests.qa_fakes import FakeRunner
 from tests.qa_support import HEAD_B, Harness, ready
 from tests.qa_support import REPO as QA_REPO
 from tests.regenerate_brief_snapshots import HEAD
+from tests.test_qa_claude_cloud import CANNED_OK, _CannedOpTransport, _requests
 from tests.test_qa_exploration_dispatch import _brief_and_issue
 from tests.test_qa_pilot_worker import (
     _ADVISORY,
     _SELECTION_CRITERION,
     _RowsPage,
     _RuntimeHarness,
+    _cloud_runner,
     _no_pilot_baseline,
     _run_delivered_command,
     server as server,
@@ -40,6 +44,9 @@ from tests.test_verify_dashboard_handoff import ROOT, command
 
 _CAPTURES = "exploration/selection-rapid-switch.json"
 _RANDOM_IDS = ("run_id", "lane")
+_RUNNERS = ("claude-cloud", "cursor-cloud")
+_CONTROLS = ("healthy", "stale-proof", "unavailable-reset")
+_DECLINED = {"stage": "eligible", "reason": "declined: fixture reset is not measured", "confirmed": None}
 
 
 class _DelayedRowPage(_RowsPage):
@@ -67,13 +74,15 @@ class _DelayedRowPage(_RowsPage):
         return super().get_attribute(selector, name, timeout=timeout)
 
 
-def _pilot_run(root: Path, server: str, *, defective: bool, seeded: bool = True, restart: bool = False) -> dict:
+def _pilot_run(
+    root: Path, server: str, *, defective: bool, seeded: bool = True, restart: bool = False, runner: str = "claude-cloud",
+) -> dict:
     root.mkdir()
-    runners: dict[str, FakeRunner] = {}
-    with pytest.MonkeyPatch.context() as patch:
+    helper = _CannedOpTransport(CANNED_OK)
+    with pytest.MonkeyPatch.context() as patch, CursorApiFake() as api:
         fx = _RuntimeHarness(
             root, patch, server, _DelayedRowPage(defective=defective), repo=QA_REPO,
-            make_runner=lambda name: runners.setdefault(name, FakeRunner(name)),
+            runners=(runner,), make_runner=_cloud_runner(root, helper, api),
         )
         brief, issue_body = _brief_and_issue((Journey("details"),), (("ac-1", _SELECTION_CRITERION),))
         dispatch = Harness(root, replace(fx.factory.qa, gate="block"), brief=brief, issue_body=issue_body)
@@ -83,13 +92,19 @@ def _pilot_run(root: Path, server: str, *, defective: bool, seeded: bool = True,
         [queued] = dispatch.qa_jobs()
 
         fx.worker.tick()
-        [lane] = fx.runners["claude-cloud"].launched
         [row] = fx.rows()
+        assert queued["runner"] == row.runner == runner
+        if runner == "claude-cloud":
+            [launch] = _requests(helper, "launch")
+            delivered = launch["brief"]
+        else:
+            [post] = [r.json_body for r in api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
+            delivered = post["prompt"]["text"]
         folder = root / "worker-1"
         fx.write_result(row, folder)
         if seeded:
             fx.seed_lane(row.lane_id)
-        _run_delivered_command(lane.brief, folder)
+        _run_delivered_command(delivered, folder)
         fx.upload(row, folder)
         if restart:
             with fx.worker.queue.connect() as conn:
@@ -153,12 +168,72 @@ def _replay(fx: _RuntimeHarness, queued: dict, row: qa_cloud.LaneRow, stored: Pa
     )
 
 
-def test_same_required_check_passes_healthy_and_stale_proof(tmp_path: Path, server: str) -> None:
-    _, baseline = _no_pilot_baseline(tmp_path, server, _RowsPage())
-    healthy = _pilot_run(tmp_path / "healthy", server, defective=False)
-    stale = _pilot_run(tmp_path / "stale", server, defective=True)
+def test_doc_matches_controls_and_commands() -> None:
+    guide = (ROOT / "docs/architecture/dashboard-pilot.md").read_text()
+    rows = re.findall(r"^\| (\S+-cloud) \| (\S+) \| PASS \|", guide, re.M)
+    assert sorted(rows) == sorted((runner, case) for runner in _RUNNERS for case in _CONTROLS)
+    commands = re.findall(r"```sh\n(.*?)```", guide, re.S)
+    assert len(commands) == 2
+    for script, marker in zip(commands, ("'not browser'", "browser"), strict=True):
+        assert f"-m {marker} tests/{Path(__file__).name}" in script
+        assert "--basetemp=" in script
 
-    assert healthy["required"] == stale["required"] == {
+
+def _advisory_matches(case: str, run: dict) -> bool:
+    exp = run["exploration"]
+    if not exp["advisory"] or exp["affects_verdict"] or len(exp["lanes"]) != 1:
+        return False
+    [lane] = exp["lanes"]
+    block = run["advisory"]
+    if case == "unavailable-reset":
+        return (
+            block == f"{_ADVISORY} {_DECLINED['reason']}"
+            and lane["stage"] == _DECLINED["stage"]
+            and lane["stage_reason"] == _DECLINED["reason"]
+            and lane["reset_confirmed"] is None
+            and exp["findings"] == []
+        )
+
+    stale = case == "stale-proof"
+    capture = {"previous": "1", "requested": "2", "selected": "2", "shown": "1" if stale else "2"}
+    if not (
+        run["captures"] == [capture] * 2
+        and lane["stage"] == "reset-confirmed"
+        and lane["reset_confirmed"]
+        and "`selection-rapid-switch`" in block
+        and "reset confirmed" in block
+        and len(exp["findings"]) == 1
+        and exp["findings"][0]["probe"] == "selection-rapid-switch"
+    ):
+        return False
+    counter = exp["findings"][0]["counterevidence"]
+    if stale:
+        mismatch = "previous=1 requested=2 selected=2 shown=1"
+        return f"Counterevidence: {mismatch}" in block and (counter or "").startswith(mismatch)
+    return "Counterevidence:" not in block and counter is None
+
+
+def _recommendation(runner: str, runs: dict, required: dict) -> str:
+    for case in _CONTROLS:
+        run = runs.get(case)
+        if run is None or run["head"] != HEAD or run["required"] != required or not _advisory_matches(case, run):
+            return f"blocked: {case}/{runner}"
+    return "inconclusive: live evidence missing"
+
+
+@pytest.mark.parametrize("runner", _RUNNERS)
+def test_same_required_check_passes_healthy_and_stale_proof(
+    tmp_path_factory: pytest.TempPathFactory, server: str, runner: str,
+) -> None:
+    root = tmp_path_factory.mktemp(runner)
+    _, baseline = _no_pilot_baseline(root, server, _RowsPage(), runner=runner)
+    runs = {
+        case: _pilot_run(
+            root / case, server, runner=runner, defective=case == "stale-proof", seeded=case != "unavailable-reset",
+        )
+        for case in _CONTROLS
+    }
+    required = {
         "response": {key: value for key, value in baseline.items() if key != "head"},
         "durable": ("reported", "PASS"),
         "decision": "PASS",
@@ -166,21 +241,27 @@ def test_same_required_check_passes_healthy_and_stale_proof(tmp_path: Path, serv
         "verdict": "PASS",
         "scenarios": ["verified"],
     }
-    assert healthy["head"] == stale["head"] == HEAD
+    decision = _recommendation(runner, runs, required)
+    report = {
+        "source": "transport-simulation",
+        "runner": runner,
+        "recommendation": decision,
+        "controls": {
+            case: {key: run[key] for key in ("head", "required", "advisory", "exploration", "captures")}
+            for case, run in runs.items()
+        },
+    }
+    (root / "controls.json").write_text(json.dumps(report, indent=2))
+    assert decision == "inconclusive: live evidence missing"
 
-    assert healthy["captures"] == [{"previous": "1", "requested": "2", "selected": "2", "shown": "2"}] * 2
-    assert stale["captures"] == [{"previous": "1", "requested": "2", "selected": "2", "shown": "1"}] * 2
-    for case in (healthy, stale):
-        assert "`selection-rapid-switch`" in case["advisory"] and "reset confirmed" in case["advisory"]
-        exp = case["exploration"]
-        assert (exp["advisory"], exp["affects_verdict"]) == (True, False)
-        assert exp["lanes"][0]["stage"] == "reset-confirmed"
-    assert "Counterevidence:" not in healthy["advisory"]
-    assert "Counterevidence: previous=1 requested=2 selected=2 shown=1" in stale["advisory"]
-    [ok] = healthy["exploration"]["findings"]
-    [contrary] = stale["exploration"]["findings"]
-    assert ok["counterevidence"] is None
-    assert contrary["counterevidence"].startswith("previous=1 requested=2 selected=2 shown=1")
+    for case in _CONTROLS:
+        partial = {key: run for key, run in runs.items() if key != case}
+        wrong = runs["stale-proof" if case == "healthy" else "healthy"]
+        blocked = _recommendation(runner, {**partial, case: wrong}, required)
+        assert blocked == f"blocked: {case}/{runner}"
+        assert _recommendation(runner, partial, required) == blocked
+        print(f"{runner} {case} {runs[case]['required']['verdict']}, wrong or missing observation {blocked}")
+    print(f"{runner} {decision}")
 
 
 def test_stale_proof_counterexample_reproduces_and_stays_on_its_head(tmp_path: Path, server: str) -> None:
@@ -199,11 +280,10 @@ def test_stale_proof_counterexample_reproduces_and_stays_on_its_head(tmp_path: P
     assert (moved.stage, moved.reason, moved.record) == ("eligible", "stale measurement (revision)", None)
 
 
-
 def _measured_dashboard(out: Path, chrome: str) -> tuple[dict, subprocess.CompletedProcess]:
     out.mkdir()
     lane = out / "lane"
-    script = command(False).replace("--out-dir", f"--scratch-dir {lane} --out-dir")
+    script = command(False).replace("--out-dir", f"--scratch-dir {shlex.quote(str(lane))} --out-dir")
     subprocess.run(
         ["bash", "-c", script], cwd=ROOT, timeout=480, check=False,
         env={**os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
@@ -252,11 +332,11 @@ def _without_random_ids(record: dict) -> dict:
     return {**record, "proof": {key: value for key, value in record["proof"].items() if key not in _RANDOM_IDS}}
 
 
-_DECLINED = {"stage": "eligible", "reason": "declined: fixture reset is not measured", "confirmed": None}
-
-
 @needs_chrome
-def test_pilot_record_survives_restart_and_unavailable_reset(tmp_path: Path, server: str) -> None:
+def test_pilot_record_survives_restart_and_unavailable_reset(
+    tmp_path_factory: pytest.TempPathFactory, server: str,
+) -> None:
+    tmp_path = tmp_path_factory.mktemp("pilot")
     report, reset = _measured_dashboard(tmp_path / "browser", CHROME)
     steady = _pilot_run(tmp_path / "steady", server, defective=False, seeded=False)
     restarted = _pilot_run(tmp_path / "restarted", server, defective=False, seeded=False, restart=True)
@@ -275,6 +355,7 @@ def test_pilot_record_survives_restart_and_unavailable_reset(tmp_path: Path, ser
     checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     assert record["environment"]["source"] == "measured-browser"
     assert (record["environment"]["revision"], record["environment"]["viewport"]) == (checkout, "1440x900")
+    assert (record["environment"]["proof_scenario_id"], record["environment"]["proof_criterion_id"]) == ("qa-2", "ac-2")
     assert record["environment"]["tested_revision"] != checkout
     assert record["browser"]["errors"] == 0
     assert json.loads(Path(record["browser"]["events"]).read_bytes()) == []

@@ -1,70 +1,106 @@
 # Dashboard pilot rehearsal
 
-The [rehearsal](../../tests/test_qa_pilot_end_to_end.py) checks that the
-optional post-boot investigation can catch a planted defect next to the
-journey under test while the mandatory QA check stays unchanged. As in the
-[notes replay](qa-parity-proof.md), the posted `kind=qa` comment is only the
-response. The durable outcome is the `qa_runs` row that the dispatcher records
-from that comment, the `decide_gate` action it leads to, the run detail and the
-stored exploration record.
+Use the [pilot tests](../../tests/test_qa_pilot_end_to_end.py) to check whether
+an optional investigation catches stale proof while mandatory QA still passes.
+As in the [notes replay](qa-parity-proof.md), the posted `kind=qa` comment is
+only the response. Check the dispatcher's stored result and the evidence too.
 
-## Healthy and stale-proof runs
+## Cold start
 
-Each run starts from a trusted `factory.md` and `orch.yml` fixture. A `ready`
-handoff is dispatched normally, the real QA worker launches the lane, and the
-lane runs the delivered `bin/orch qa lane-investigate` command on a seeded
-scratch fixture. After the worker posts its report, the dispatcher reads it
-back and records the result.
+Start at the root of a clean checkout of the revision under test. Use Bash,
+Python 3.12 with [requirements.lock](../../requirements.lock) installed and
+Chrome or Chromium on `PATH` for the browser step. No cloud login is needed.
+Run both blocks in order. Each uses a fresh directory because pytest clears
+`--basetemp` at startup. Keep the directories outside Git until inspection,
+then discard them.
+
+### Runner rehearsal
 
 ```sh
-env -u ORCH_DB python3 -m pytest -q -p no:cacheprovider tests/test_qa_pilot_end_to_end.py
+git rev-parse HEAD
+controls=$(mktemp -d "${TMPDIR:-/tmp}/pilot-controls.XXXXXX")
+env -u ORCH_DB -u ORCH_STATE_DIR -u ORCH_DASHBOARD_DIR -u ORCH_POLL_LOG -u ORCH_DB_BACKUP \
+  python3 -m pytest -q -s -p no:cacheprovider --basetemp="$controls" \
+  -m 'not browser' tests/test_qa_pilot_end_to_end.py
 ```
 
-| Case | Page behavior | Mandatory check | Advisory `selection-rapid-switch` |
+Each case starts from trusted fixture versions of `factory.md` and `orch.yml`.
+A `ready` handoff goes through normal dispatch and the QA worker. The
+[runner harness](../../tests/test_qa_pilot_worker.py) uses the Claude adapter
+with `_CannedOpTransport` and the Cursor adapter with the loopback
+`CursorApiFake`. The test runs the `bin/orch qa lane-investigate` command
+from each captured launch request against a scripted page. The mandatory
+scenario has a verified fixture result. No cloud session or browser runs
+these controls.
+
+| Runner | Control | Required | Expected advisory evidence |
 | --- | --- | --- | --- |
-| healthy | The row 1 response arrives late, after row 2 is selected. The page drops it and shows row 2. | PASS, recorded `reported`, gate `Proceed`, same fields as a run without the pilot | No counterevidence |
-| stale-proof | The same late response overwrites the detail panel, so it keeps proof of row 1 after reload. | Same as healthy | `previous=1 requested=2 selected=2 shown=1`, bound to the dispatched head |
+| claude-cloud | healthy | PASS | Reset confirmed, row 2 selected and shown, no counterevidence |
+| claude-cloud | stale-proof | PASS | Reset confirmed, row 2 selected but row 1 shown, counterevidence |
+| claude-cloud | unavailable-reset | PASS | Reset unmeasured, investigation declined, no finding |
+| cursor-cloud | healthy | PASS | Reset confirmed, row 2 selected and shown, no counterevidence |
+| cursor-cloud | stale-proof | PASS | Reset confirmed, row 2 selected but row 1 shown, counterevidence |
+| cursor-cloud | unavailable-reset | PASS | Reset unmeasured, investigation declined, no finding |
 
-The defective case is run twice on fresh fixtures, and both runs capture the
-same values. When the stored record is replayed against another head, it is
-refused as `stale measurement (revision)` and yields no finding.
+Read `$controls/claude-cloud0/controls.json` and
+`$controls/cursor-cloud0/controls.json`. Each file records the mandatory
+outcome, advisory, captures and recommendation for one simulated transport.
 
-## Restart and unavailable reset
+In both seeded cases the response for row 1 arrives after row 2. The healthy
+page drops it. The defective page lets it overwrite the detail panel, even
+after reload. Inspect `exploration/selection-rapid-switch.json` under each
+case's `evidence` directory in `$controls`. Both stale captures must show
+`previous=1 requested=2 selected=2 shown=1`. A separate replay reproduces
+the observation on fresh fixtures and refuses it on a moved head with
+`stale measurement (revision)`. The unseeded case stays `eligible` with
+`declined: fixture reset is not measured`.
 
-The pilot record keeps six fields together. Each field names its source, so a
-pilot-runtime value is never shown as measured browser behavior.
+For every row the test compares the report with a run without the pilot,
+reads back `qa_runs` (`reported`, `PASS`), checks the gate (`Proceed`) and
+compares run detail with the advisory. The negative control substitutes the
+healthy observation for the stale one. Expect `blocked: stale-proof/<runner>`
+even though the required verdict still passes.
+
+### Local proof
 
 ```sh
-env -u ORCH_DB python3 -m pytest -q -s -p no:cacheprovider -m browser tests/test_qa_pilot_end_to_end.py -k survives
+browser=$(mktemp -d "${TMPDIR:-/tmp}/pilot-browser.XXXXXX")
+env -u ORCH_DB -u ORCH_STATE_DIR -u ORCH_DASHBOARD_DIR -u ORCH_POLL_LOG -u ORCH_DB_BACKUP \
+  python3 -m pytest -q -s -rs -p no:cacheprovider --basetemp="$browser" \
+  -m browser tests/test_qa_pilot_end_to_end.py
 ```
 
-The test runs the local
-[dashboard-qa-run](../../skills/factory/verify-factory/features/dashboard-qa-run.md)
-command with `--scratch-dir` in a local Chrome or Chromium, then runs
-`scripts/qa_dashboard_reset.py reset` on that lane. It runs the pilot twice on
-an unseeded lane: once with the normal worker and once where the first worker
-takes in the result and a new coordinator posts it. The test prints the record
-from the restarted run. Apart from the random run and lane ids, it equals the
-record from the run without a restart.
+Require one passing browser test. A skip leaves local proof unverified.
+Read the printed record or open `$browser/pilot0/pilot-record.json`.
+The [dashboard command](../../skills/factory/verify-factory/features/dashboard-qa-run.md)
+runs `scripts/verify_dashboard.py` on a disposable loopback lane. It opens
+ticket 7's failed QA run and checks the selected scenario against the proof
+heading. Compare `browser/pass-test-output.txt` and `browser/after-screenshot.png`
+beside the record. The planted delay belongs only to the runner rehearsal.
+
+The test tries `scripts/qa_dashboard_reset.py reset` on that lane. Separately,
+it compares a steady unseeded pilot with one where a new coordinator posts
+the result after intake. Only the generated run and lane IDs may differ.
 
 | Field | Source | Value after the restart |
 | --- | --- | --- |
-| `proof` | pilot runtime | revision, run, lane, attempt and runner from the lane's receipt, with verdict PASS |
-| `environment` | measured browser | dashboard origin, viewport `1440x900`, checkout revision, fixture `tested_revision`, proof scenario `qa-2` and criterion `ac-2` |
+| `proof` | pilot runtime | fixture revision, run, lane, attempt and runner from the lane's receipt, with verdict PASS |
+| `environment` | measured browser | dashboard origin, viewport `1440x900`, checkout `revision` matching Git, fixture `tested_revision`, proof scenario `qa-2` and criterion `ac-2` |
 | `browser` | measured browser | 0 unexpected errors and the empty `browser-events.json` |
 | `first_observation` | measured browser | `time_to_first_proof_seconds`, above zero |
 | `reset` | dashboard fixture and pilot runtime | `reset` exits 2 (`refused: no isolation: missing lane marker`). The pilot stays `eligible` with `declined: fixture reset is not measured` |
-| `cost` | pilot runtime | lane diagnosis withholds the measured cost: 0 of 1 attempts have progress milestones |
+| `cost` | pilot runtime | Lane diagnosis withholds measured cost because 0 of 1 attempts have progress milestones |
 
-When no browser is available, `test_missing_browser_leaves_environment_unverified`
-runs in normal CI. It records the environment, browser and first-observation
-fields as `unverified` with the command's error, never with a fixture or
-simulated value. PR CI skips the `browser` test, so its proof is a local run.
+PR CI skips the browser test. The missing-browser check in the first block
+keeps environment, browser and first observation `unverified` with the command
+error when Chrome is absent.
 
-## What is simulated
+## Missing live evidence
 
-The healthy and stale-proof runs and the pilot half of the record use a
-loopback lane server and a scripted page. They do not start a browser. The delayed row change and the stale detail panel are page
-simulations, and the cloud runner is a fake that records the launch. None of
-this counts as measured browser behavior. No cloud agent, container or paid
-service runs.
+**Any failed or missing control on either adapter blocks a recommendation
+to expand.** This rule leaves the mandatory QA decision unchanged. Even if
+all six controls and the local browser check pass, the result remains
+`inconclusive: live evidence missing`. For each runner we still need an
+actual cloud session on the pinned revision, measured cost with coverage,
+and evidence that enough time remained for handover after investigation
+and reset. Local timings and simulated launches cannot establish those facts.
