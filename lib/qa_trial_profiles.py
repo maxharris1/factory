@@ -5,7 +5,7 @@ import hashlib
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from types import MappingProxyType
 
 from lib.qa_runners import AgentInfo, Lane
@@ -20,8 +20,10 @@ __all__ = [
     "Capabilities",
     "ExecutionReceipt",
     "ProfileBinding",
+    "ProfileReport",
     "ProfileRequest",
     "ProfileVerdict",
+    "ProviderCoverage",
     "RECEIPT_REFUSAL_CODES",
     "bind_profile",
     "claude_capabilities",
@@ -30,6 +32,7 @@ __all__ = [
     "cursor_receipt",
     "environment_fingerprint",
     "lane_for",
+    "profile_report",
     "qualify_attempt",
 ]
 
@@ -37,6 +40,9 @@ PIN = "pin"
 ALIAS = "alias"
 PROVIDER_DEFAULT = "provider_default"
 OMITTED = "omitted"
+MODEL_COMPARISON = "model"
+PLATFORM_COMPARISON = "platform"
+NO_COMPARISON = "none"
 
 # The Claude Code CLI accepts these for --model without the Models API listing them; each tracks a moving target.
 CLAUDE_CLI_ALIASES: frozenset[str] = frozenset({"default", "sonnet", "opus", "haiku", "opusplan"})
@@ -69,6 +75,7 @@ _KNOWN_FIELDS: frozenset[str] = frozenset(
     {
         "provider", "model", "effort", "environment_fingerprint", "capabilities", "readiness",
         "receipts", "attempt_id", "source", "recorded_at", "launched_at", "now", "max_age_seconds",
+        "verdicts",
     }
 )
 
@@ -136,6 +143,26 @@ class ProfileVerdict:
     @property
     def counts_in_reliability(self) -> bool:
         return self.returned
+
+
+@dataclass(frozen=True)
+class ProviderCoverage:
+    provider: str
+    refused_before_launch: int
+    attempts: int
+    returned: int
+    platform_attributed: int
+    model_attributed: int
+
+
+_COVERAGE_COUNTS = tuple(field.name for field in fields(ProviderCoverage) if field.name != "provider")
+
+
+@dataclass(frozen=True)
+class ProfileReport:
+    comparison: str
+    coverage: tuple[ProviderCoverage, ...]
+    refusals: tuple[ReadinessRefusal, ...]
 
 
 def _refusal(code: str, field: str, provider: object) -> ReadinessRefusal:
@@ -371,3 +398,44 @@ def qualify_attempt(
 
     model_attributed = bound.model_kind == PIN and settings_match
     return ProfileVerdict(provider, returned, True, model_attributed, ())
+
+
+def _rerendered(refusal: object) -> ReadinessRefusal:
+    if not isinstance(refusal, ReadinessRefusal):
+        return _refusal("invalid_field", "verdicts", None)
+    code = refusal.code if isinstance(refusal.code, str) and refusal.code in _TEMPLATES else "invalid_field"
+    return _refusal(code, refusal.field if isinstance(refusal.field, str) else "", refusal.provider)
+
+
+def profile_report(outcomes: object) -> ProfileReport:
+    """`comparison` is `model` only when every attempt of both providers attributes its pinned model,
+    `platform` when every attempt attributes at least its environment, and `none` otherwise."""
+    counts = {provider: dict.fromkeys(_COVERAGE_COUNTS, 0) for provider in TRIAL_PROVIDERS}
+    refusals: list[ReadinessRefusal] = []
+    if not isinstance(outcomes, Sequence) or isinstance(outcomes, (str, bytes)):
+        outcomes = (None,)
+    for outcome in outcomes:
+        if isinstance(outcome, ProfileBinding) and outcome.profile is None and outcome.refusals:
+            rendered = [_rerendered(refusal) for refusal in outcome.refusals]
+            refusals.extend(rendered)
+            if rendered[0].provider in counts:
+                counts[rendered[0].provider]["refused_before_launch"] += 1
+        elif isinstance(outcome, ProfileVerdict) and outcome.provider in counts:
+            refusals.extend(_rerendered(refusal) for refusal in outcome.refusals)
+            row = counts[outcome.provider]
+            row["attempts"] += 1
+            row["returned"] += outcome.returned is True
+            row["platform_attributed"] += outcome.platform_attributed is True
+            row["model_attributed"] += outcome.platform_attributed is True and outcome.model_attributed is True
+        else:
+            refusals.append(_refusal("invalid_field", "verdicts", None))
+
+    coverage = tuple(ProviderCoverage(provider, **row) for provider, row in counts.items())
+    comparable = not refusals and all(c.attempts for c in coverage)
+    if comparable and all(c.model_attributed == c.attempts for c in coverage):
+        comparison = MODEL_COMPARISON
+    elif comparable and all(c.platform_attributed == c.attempts for c in coverage):
+        comparison = PLATFORM_COMPARISON
+    else:
+        comparison = NO_COMPARISON
+    return ProfileReport(comparison, coverage, tuple(dict.fromkeys(refusals)))

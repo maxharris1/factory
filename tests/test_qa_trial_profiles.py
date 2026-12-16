@@ -18,8 +18,11 @@ from lib.qa_trial_profiles import (
     BoundProfile,
     Capabilities,
     ExecutionReceipt,
+    ProfileBinding,
+    ProfileReport,
     ProfileRequest,
     ProfileVerdict,
+    ProviderCoverage,
     bind_profile,
     claude_capabilities,
     claude_receipt,
@@ -27,9 +30,10 @@ from lib.qa_trial_profiles import (
     cursor_receipt,
     environment_fingerprint,
     lane_for,
+    profile_report,
     qualify_attempt,
 )
-from lib.qa_trial_readiness import PairReadinessReport
+from lib.qa_trial_readiness import PairReadinessReport, ReadinessRefusal
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 
 
@@ -69,14 +73,14 @@ def _request(provider: str, model: str | None, effort: str | None = None) -> Pro
     return ProfileRequest(provider, model, effort, _fingerprint(provider))
 
 
-def _lane(bound: BoundProfile | None) -> Lane:
+def _lane(bound: BoundProfile | None, environment_name: str | None = None) -> Lane:
     return lane_for(
         bound,
         lane_id="lane-1",
         brief="Run the journey.",
         repo="acme/app",
         base_ref="main",
-        environment_name=ENVIRONMENTS["cursor-cloud" if bound is None else bound.provider],
+        environment_name=environment_name or ENVIRONMENTS["cursor-cloud" if bound is None else bound.provider],
     )
 
 
@@ -482,4 +486,207 @@ def test_receipt_refusal_reasons_are_bounded() -> None:
         assert refusal.field in {
             "receipts", "attempt_id", "provider", "source", "environment_fingerprint", "recorded_at", "model", "effort"
         }
+        assert refusal.reason.startswith(f"{refusal.provider}: {refusal.field} ")
+
+
+def _launch_both(
+    fake: CursorApiFake, work_root: Path, cursor: BoundProfile, claude: BoundProfile, cursor_env: str | None = None
+) -> str:
+    agent = _cursor_runner(fake, work_root).launch(_lane(cursor, cursor_env))
+    launch = _agent_launches(fake)[-1]
+    runner = ClaudeCloudRunner(ClaudeCloudConfig(config_dir=None, work_root=work_root), environ={})
+    argv = runner.build_launch_argv(_lane(claude), cli_environment=ENVIRONMENTS["claude-cloud"])
+    assert launch.json_body.get("model") == ({"id": cursor.model} if cursor.model else None)
+    assert ("--model" in argv) is (claude.model is not None)
+    return agent.agent_id
+
+
+def _fake_env_bound(model: str | None) -> BoundProfile:
+    request = ProfileRequest("cursor-cloud", model, None, environment_fingerprint("cursor-cloud", RECORDED_ENV_ID))
+    profile = bind_profile(request, _capabilities("cursor-cloud"), READY).profile
+    assert profile is not None
+    return profile
+
+
+def _report(*outcomes: object) -> ProfileReport:
+    return profile_report(list(outcomes))
+
+
+def _counts(report: ProfileReport) -> dict[str, tuple[int, ...]]:
+    return {c.provider: dataclasses.astuple(c)[1:] for c in report.coverage}
+
+
+def test_offline_pinned_pair_reports_a_model_comparison(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        cursor = bind_profile(_request("cursor-cloud", PINS["cursor-cloud"]), _cursor_advertised(fake), READY).profile
+        claude = _bound("claude-cloud", PINS["claude-cloud"])
+        assert cursor is not None
+        agent_id = _launch_both(fake, tmp_path, cursor, claude)
+
+    cursor_verdict = qualify_attempt(
+        cursor, agent_id, 100, True, [_receipt(cursor, attempt_id=agent_id)], now=120, max_age_seconds=10
+    )
+    report = _report(cursor_verdict, _qualify(claude, _receipt(claude)))
+
+    assert report.comparison == "model"
+    assert report.refusals == ()
+    assert _counts(report) == {"claude-cloud": (0, 1, 1, 1, 1), "cursor-cloud": (0, 1, 1, 1, 1)}
+
+
+def test_platform_comparison_without_model_comparison(tmp_path: Path) -> None:
+    cursor = _fake_env_bound(PINS["cursor-cloud"])
+    claude = _bound("claude-cloud", None)
+    with CursorApiFake() as fake:
+        agent_id = _launch_both(fake, tmp_path, cursor, claude, RECORDED_ENV_ID)
+        url = f"{fake.base_url}/v1/agents/{agent_id}"
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer test-cursor-key"})
+        with urllib.request.urlopen(req, timeout=2.0) as response:
+            body = json.loads(response.read())
+
+    cursor_verdict = qualify_attempt(
+        cursor, agent_id, 100, True, [cursor_receipt(body, agent_id, 115)], now=120, max_age_seconds=10
+    )
+    claude_verdict = _qualify(claude, claude_receipt(AgentInfo(ENVIRONMENTS["claude-cloud"], "v1"), "attempt-1", 115))
+    report = _report(cursor_verdict, claude_verdict)
+
+    assert report.comparison == "platform"
+    assert report.refusals == ()
+    assert _counts(report) == {"claude-cloud": (0, 1, 1, 1, 0), "cursor-cloud": (0, 1, 1, 1, 0)}
+
+
+def _binding_refusals(fake: CursorApiFake) -> dict[str, ProfileBinding]:
+    capabilities = _cursor_advertised(fake)
+    outside_trial = dataclasses.replace(_request("cursor-cloud", None), provider="gemini-cloud")
+    return {
+        "invalid_provider": bind_profile(outside_trial, capabilities, READY),
+        "readiness_not_capable": bind_profile(_request("cursor-cloud", None), capabilities, PairReadinessReport()),
+        "unsupported_model": bind_profile(_request("cursor-cloud", "gpt-9-unreleased"), capabilities, READY),
+        "unsupported_effort": bind_profile(_request("cursor-cloud", "o3", "high"), capabilities, READY),
+        "invalid_field": bind_profile(_request("cursor-cloud", None), None, READY),
+    }
+
+
+RECEIPT_EVIDENCE = {
+    "receipt_missing": lambda cursor, agent_id: (),
+    "receipt_swapped": lambda cursor, agent_id: (_receipt(cursor, attempt_id="attempt-2"),),
+    "receipt_stale": lambda cursor, agent_id: (_receipt(cursor, attempt_id=agent_id, recorded_at=99),),
+    "receipt_contradictory": lambda cursor, agent_id: (
+        _receipt(cursor, attempt_id=agent_id, model="gemini-2.5-pro"),
+    ),
+    "environment_mismatch": lambda cursor, agent_id: (
+        _receipt(cursor, attempt_id=agent_id, environment_fingerprint=_fingerprint("claude-cloud")),
+    ),
+}
+
+
+def test_each_refusal_is_reported_and_blocks_any_comparison(tmp_path: Path) -> None:
+    claude = _bound("claude-cloud", PINS["claude-cloud"])
+    claude_ok = _qualify(claude, _receipt(claude))
+    cursor = _fake_env_bound(PINS["cursor-cloud"])
+    with CursorApiFake() as fake:
+        outcomes: dict[str, object] = dict(_binding_refusals(fake))
+        assert _agent_launches(fake) == []
+        for code, evidence in RECEIPT_EVIDENCE.items():
+            agent_id = _launch_both(fake, tmp_path / code, cursor, claude, RECORDED_ENV_ID)
+            outcomes[code] = qualify_attempt(
+                cursor, agent_id, 100, True, evidence(cursor, agent_id), now=120, max_age_seconds=10
+            )
+        launched_ids = [req.json_body["model"] for req in _agent_launches(fake)]
+        assert launched_ids == [{"id": PINS["cursor-cloud"]}] * len(RECEIPT_EVIDENCE)
+
+    assert set(outcomes) == BINDING_REFUSAL_CODES | RECEIPT_REFUSAL_CODES
+    for code, outcome in outcomes.items():
+        report = _report(outcome, claude_ok)
+        assert report.comparison == "none", code
+        assert code in {r.code for r in report.refusals}, code
+        cursor_counts = _counts(report)["cursor-cloud"]
+        if isinstance(outcome, ProfileBinding):
+            assert cursor_counts[:2] == ((0, 0) if code == "invalid_provider" else (1, 0)), code
+        else:
+            assert cursor_counts == (0, 1, 1, 0, 0), code
+
+
+def test_launched_attempt_with_matching_evidence_still_compares(tmp_path: Path) -> None:
+    claude = _bound("claude-cloud", PINS["claude-cloud"])
+    cursor = _fake_env_bound(PINS["cursor-cloud"])
+    with CursorApiFake() as fake:
+        agent_id = _launch_both(fake, tmp_path, cursor, claude, RECORDED_ENV_ID)
+    verdict = qualify_attempt(
+        cursor, agent_id, 100, True, [_receipt(cursor, attempt_id=agent_id)], now=120, max_age_seconds=10
+    )
+    assert _report(verdict, _qualify(claude, _receipt(claude))).comparison == "model"
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        [],
+        "verdicts",
+        None,
+        [object()],
+        [ProfileBinding(None)],
+    ],
+)
+def test_missing_or_malformed_outcomes_report_no_comparison(outcomes: object) -> None:
+    claude = _bound("claude-cloud", PINS["claude-cloud"])
+    verdicts = outcomes if not isinstance(outcomes, list) else [*outcomes, _qualify(claude, _receipt(claude))]
+    report = profile_report(verdicts)
+    assert report.comparison == "none"
+    assert _counts(report)["cursor-cloud"] == (0, 0, 0, 0, 0)
+
+
+def test_an_unreadable_outcome_blocks_an_otherwise_attributed_pair() -> None:
+    claude = _bound("claude-cloud", PINS["claude-cloud"])
+    cursor = _bound("cursor-cloud", PINS["cursor-cloud"])
+    pair = [_qualify(claude, _receipt(claude)), _qualify(cursor, _receipt(cursor))]
+    assert profile_report(pair).comparison == "model"
+
+    report = profile_report([*pair, ProfileVerdict("gemini-cloud", True, True, True, ())])
+
+    assert report.comparison == "none"
+    assert [(r.code, r.field, r.provider) for r in report.refusals] == [
+        ("invalid_field", "verdicts", "unknown_provider")
+    ]
+
+
+def test_a_bound_profile_never_counts_as_an_attempt() -> None:
+    report = _report(bind_profile(_request("cursor-cloud", None), _capabilities("cursor-cloud"), READY))
+    assert report.comparison == "none"
+    assert [(r.code, r.field) for r in report.refusals] == [("invalid_field", "verdicts")]
+
+
+def test_one_unattributed_attempt_blocks_the_comparison() -> None:
+    claude = _bound("claude-cloud", PINS["claude-cloud"])
+    cursor = _bound("cursor-cloud", PINS["cursor-cloud"])
+    claude_ok = _qualify(claude, _receipt(claude))
+    report = _report(_qualify(cursor, _receipt(cursor)), _qualify(cursor, returned=False), claude_ok)
+    assert report.comparison == "none"
+    assert _counts(report)["cursor-cloud"] == (0, 2, 1, 1, 1)
+
+
+def test_report_never_leaks_payloads_or_locators() -> None:
+    raw = "/home/alice/sk-ant-api03-SECRET acct_12345@example.com https://api.cursor.com/v1/agents/bc-77"
+    cursor = _bound("cursor-cloud", PINS["cursor-cloud"])
+    forged_refusal = ReadinessRefusal(code=raw, field=raw, provider=raw, reason=raw)
+    outcomes = [
+        bind_profile(_request("cursor-cloud", raw), _capabilities("cursor-cloud"), READY),
+        bind_profile(ProfileRequest(raw, raw, raw, raw), {"items": [{"id": raw}]}, READY),
+        _qualify(cursor, _receipt(cursor, model=raw, effort=raw, environment_fingerprint=raw)),
+        _qualify(cursor, cursor_receipt({"id": "attempt-1", "env": {"id": raw}}, "attempt-1", 115)),
+        ProfileVerdict("cursor-cloud", True, True, True, (forged_refusal,)),
+        ProfileBinding(None, (forged_refusal,)),
+        ProfileVerdict(raw, True, True, True, ()),
+        {"payload": raw},
+    ]
+
+    report = profile_report(outcomes)
+
+    rendered = json.dumps(dataclasses.asdict(report)) + repr(report)
+    for leaked in ("/home", "alice", "sk-ant", "SECRET", "acct_", "example.com", "https", "bc-77", "payload"):
+        assert leaked not in rendered
+    assert report.comparison == "none"
+    assert all(isinstance(c, ProviderCoverage) for c in report.coverage)
+    for refusal in report.refusals:
+        assert refusal.code in BINDING_REFUSAL_CODES | RECEIPT_REFUSAL_CODES
+        assert refusal.provider in (*TRIAL_PROVIDERS, "unknown_provider")
         assert refusal.reason.startswith(f"{refusal.provider}: {refusal.field} ")
