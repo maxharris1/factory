@@ -157,7 +157,6 @@ class ReportCandidate(NamedTuple):
     report_id: str | None
     state: str
     reason: str | None
-    started_at: float
     finished_at: float
     identity_error: str | None
 
@@ -400,13 +399,13 @@ def _evaluate_job(
     job: ParsedEvidenceJob,
     *,
     cutoff: float,
-    run_started_at: float,
+    reported_at: float,
     approvals_by_job: dict[str, list[tuple[str, str, str, str]]],
     handled_comments: dict[CommentKey, str] | None,
     handled_times: dict[CommentKey, object] | None,
     approvals_available: bool,
 ) -> JobEvaluation:
-    if job.created_at < run_started_at:
+    if job.created_at < reported_at:
         return JobEvaluation("unknown", unknown_reason="incomplete_timing")
 
     if job.state in ("queued", "running"):
@@ -650,7 +649,6 @@ def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) 
                 report_id=comment_id,
                 state=state or "",
                 reason=reason,
-                started_at=started_at,
                 finished_at=finished_at,
                 identity_error=identity_error,
             )
@@ -861,7 +859,7 @@ def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) 
                 _evaluate_job(
                     job,
                     cutoff=hi,
-                    run_started_at=cand.started_at,
+                    reported_at=cand.finished_at,
                     approvals_by_job=approvals_by_job,
                     handled_comments=snapshot.handled_comments,
                     handled_times=snapshot.handled_times,

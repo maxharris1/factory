@@ -27,6 +27,13 @@ assignments. Pending work and missing proof stay in the delivery denominator.
 Missing spend prevents a cost per verified result. The [replication test](../tests/test_verification_pilot.py)
 rebuilds the measures from the anonymized unit rows.
 
+## Did an independent reviewer check the QA evidence?
+
+[Evidence coverage](../docs/architecture/qa-evidence-coverage.md) counts each
+active primary PASS or PARTIAL report once. A check can count from the moment
+the dispatcher records the report. The [replay tests](../tests/test_qa_evidence_coverage.py)
+show how earlier jobs affect unknowns and when a duplicate can prove approval.
+
 ## Which provider served a QA job?
 
 The [frozen export](../lib/qa_provider_eval.py) counts every physical attempt.
