@@ -8,6 +8,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -329,6 +330,90 @@ def test_states_per_provider(
             row.replay,
             row.measurement,
         ) == exp, f"{name}:{provider}"
+
+
+@pytest.mark.parametrize(("provider", "other"), [("claude-cloud", "cursor-cloud"), ("cursor-cloud", "claude-cloud")])
+@pytest.mark.parametrize(
+    ("worker", "roots_match", "state", "first_missing"),
+    [
+        (readiness.WorkerCapabilities(), None, "unset", "worker-collection"),
+        (readiness.WorkerCapabilities("set", refused=True), None, "refused", "publication-root"),
+        (readiness.WorkerCapabilities("set", progress_only=True), True, "progress-only", "worker-collection"),
+        (readiness.WorkerCapabilities("set"), False, "root-mismatch", "publication-root"),
+        (readiness.WorkerCapabilities("set"), True, "not-yet-observed", "observed-lane"),
+    ],
+)
+def test_unavailable_observer_across_roots(
+    provider: str,
+    other: str,
+    worker: readiness.WorkerCapabilities,
+    roots_match: bool | None,
+    state: str,
+    first_missing: str,
+) -> None:
+    caps = readiness.Capabilities(
+        worker=worker,
+        dashboard=readiness.DashboardCapabilities(direct=True, replay_pinned=True, signin=True, evidence_dir="set"),
+        roots_match=roots_match,
+        observations={
+            provider: readiness.ProviderObservation(lanes_seen=1, observer_unavailable_records=1),
+            other: readiness.ProviderObservation(lanes_seen=1),
+        },
+    )
+    rows = readiness.assess(caps)
+    empty = rows[other]
+    assert (empty.state, empty.first_missing, empty.measurement) == (state, first_missing, "available")
+    assert rows[provider] == replace(
+        empty, provider=provider, measurement="missing-measurement", observer_unavailable_records=1
+    )
+    report = readiness.report_to_dict(caps, rows)
+    assert report["providers"][provider]["measurement"] == "missing-measurement"
+    assert report["providers"][other]["measurement"] == "available"
+    text = readiness.render_text(caps, rows)
+    assert f"{provider}: state={state} (missing measurement)" in text
+    assert text.count("(missing measurement)") == 1
+
+
+def test_zero_observations_have_no_reported_gap() -> None:
+    caps = readiness.Capabilities()
+    rows = readiness.assess(caps)
+    for row in rows.values():
+        assert row.measurement == "available"
+        assert (row.lanes_seen, row.readable_scenario_lanes, row.observer_unavailable_records) == (0, 0, 0)
+    assert "measurement" not in readiness.render_text(caps, rows)
+
+
+@pytest.mark.parametrize("signin", [True, False])
+def test_partial_measurement_preserves_replay_proof(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], signin: bool
+) -> None:
+    path = tmp_path / "caps.json"
+    payload = {
+        "worker": {"replay_root": "set"},
+        "dashboard": {"direct": True, "replay_pinned": True, "signin": signin},
+        "roots_match": True,
+        "observations": {
+            provider: {"lanes_seen": 1, "readable_scenario_lanes": 1, "observer_unavailable_records": 2}
+            for provider in readiness.PROVIDERS
+        },
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    args = ["--capabilities", str(path)]
+    expected_exit = 0 if signin else 1
+    assert readiness.main([*args, "--format", "json"]) == expected_exit
+    report = json.loads(capsys.readouterr().out)
+    assert report["all_proven"] is signin
+    assert readiness.main(args) == expected_exit
+    text = capsys.readouterr().out
+    expected = ("proven", None, "ok") if signin else ("unset", "authorized-read", "unauthorized")
+    for provider in readiness.PROVIDERS:
+        row = report["providers"][provider]
+        assert (row["state"], row["first_missing"], row["replay"]) == expected
+        assert row["detail"] == ("ok" if signin else "unauthorized")
+        assert row["evidence"] == "unset"
+        assert row["measurement"] == "partial-measurement"
+        assert (row["lanes_seen"], row["readable_scenario_lanes"], row["observer_unavailable_records"]) == (1, 1, 2)
+        assert f"{provider}: state={row['state']} (partial measurement)" in text
 
 
 @pytest.mark.parametrize("bad_kind", ["relative", "dotdot", "home", "home-parent", "holds-state"])

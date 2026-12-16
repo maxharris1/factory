@@ -81,7 +81,7 @@ REPLAY_VALUES: tuple[str, ...] = (
     "not-yet-observed",
     "unauthorized",
 )
-MEASUREMENT_VALUES: tuple[str, ...] = ("available", "missing-measurement")
+MEASUREMENT_VALUES: tuple[str, ...] = ("available", "missing-measurement", "partial-measurement")
 
 RootState = Literal["unset", "set"]
 EvidenceState = Literal["unset", "set", "refused"]
@@ -198,6 +198,14 @@ def _assess_collection(worker: WorkerCapabilities) -> str:
     return "ok"
 
 
+def _assess_measurement(obs: ProviderObservation) -> str:
+    if not obs.observer_unavailable_records:
+        return "available"
+    if obs.readable_scenario_lanes:
+        return "partial-measurement"
+    return "missing-measurement"
+
+
 def assess(caps: Capabilities) -> dict[str, ProviderRow]:
     detail = _assess_detail(caps.dashboard)
     evidence = _assess_evidence(caps.dashboard)
@@ -206,7 +214,6 @@ def assess(caps: Capabilities) -> dict[str, ProviderRow]:
 
     for provider in PROVIDERS:
         obs = caps.observations.get(provider, ProviderObservation())
-        measurement = "available"
 
         if caps.worker.refused:
             state = "refused"
@@ -257,8 +264,6 @@ def assess(caps: Capabilities) -> dict[str, ProviderRow]:
             state = "not-yet-observed"
             first_missing = "observed-lane"
             replay = "not-yet-observed"
-            if obs.observer_unavailable_records > 0:
-                measurement = "missing-measurement"
         elif not caps.dashboard.signin:
             state = "unset"
             first_missing = "authorized-read"
@@ -276,7 +281,7 @@ def assess(caps: Capabilities) -> dict[str, ProviderRow]:
             evidence=evidence,
             collection=collection,
             replay=replay,
-            measurement=measurement,
+            measurement=_assess_measurement(obs),
             lanes_seen=obs.lanes_seen,
             readable_scenario_lanes=obs.readable_scenario_lanes,
             observer_unavailable_records=obs.observer_unavailable_records,
@@ -320,11 +325,9 @@ def render_text(caps: Capabilities, rows: Mapping[str, ProviderRow]) -> str:
     lines = [f"roots: {_roots_match_label(caps.roots_match)}"]
     for provider in PROVIDERS:
         row = rows[provider]
-        state_text = (
-            f"{row.state} (missing measurement)"
-            if row.state == "not-yet-observed" and row.measurement == "missing-measurement"
-            else row.state
-        )
+        state_text = row.state
+        if row.measurement != "available":
+            state_text += f" ({row.measurement.replace('-', ' ')})"
         missing = row.first_missing if row.first_missing is not None else "none"
         line = (
             f"{row.provider}: state={state_text} detail={row.detail} evidence={row.evidence} "

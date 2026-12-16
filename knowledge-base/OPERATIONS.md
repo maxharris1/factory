@@ -39,6 +39,13 @@ to inspect the full proposed brief locally.
 | QA PASS with review changes | Compare assigned scenario and head with the finding. Separate a code defect, a missing trusted scenario and a wrong QA judgment. |
 | Missing dashboard playback | With [run detail access](../tests/test_dashboard_qa_lane.py), the lane still shows its state, runner and plan. A [playback problem](../tests/test_dashboard_qa_lane_checkpoints.py) means the stream could not be read. Check the installed build, progress mode, replay publication and evidence availability separately. Preserve access controls. |
 
+The [replay readiness report](../scripts/qa_replay_readiness.py) checks measurement
+separately from publication. An unavailable observer record means `missing-measurement`
+unless the provider also has a readable scenario. Then the report shows
+`partial-measurement` and [keeps the replay evidence](../tests/test_qa_replay_readiness.py).
+Provider totals cannot identify which lane lost coverage. Check the counts before
+interpreting silence. With no records at all, measurement still reads `available`.
+
 Use [QA architecture](../docs/architecture/qa.md), [the worker](../lib/qa_cloud.py)
 and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
 health check establishes liveness only. A diagnostic threshold grants no authority
