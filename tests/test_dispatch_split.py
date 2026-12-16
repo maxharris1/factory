@@ -25,6 +25,8 @@ from lib.followups import has_marker, missing_qa_parts, split_issue, split_link_
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.orch_yml import Intake, Project
+from lib.proof import Required, required
+from lib.split_coverage import Claim, claims_from_child
 from tests.qa_support import HEAD_A, Harness, qa_config, ready
 from tests.test_approver_credential import MAX
 from tests.test_brief import FACTORY_ROOT
@@ -320,11 +322,13 @@ REPLAY_TEXT = "In the sign-in lane, click `replay` on lane 1: the page shows a f
 
 
 class QaSplitFlow(SplitFlow):
-    def __init__(self, tmp_path: Path, qa_plan: QaPlan, *, features: str) -> None:
+    def __init__(
+        self, tmp_path: Path, qa_plan: QaPlan, *, features: str, criteria: str = "- Placeholder."
+    ) -> None:
         self.qa_plan = qa_plan
         self.parent_body = (
             f"Risk: high\nPlan first: yes\nDepends on: none\nFeatures: {features}\n\n"
-            "## Acceptance criteria\n- Placeholder.\n"
+            f"## Acceptance criteria\n{criteria}\n"
         )
         super().__init__(tmp_path)
 
@@ -338,6 +342,33 @@ class QaSplitFlow(SplitFlow):
 
 def _qa_plan(journeys: tuple[Journey, ...], checks: tuple[QaCheck, ...]) -> QaPlan:
     return QaPlan("verify-app", QA_BASE, journeys, checks)
+
+
+def test_ordinary_split_keeps_qa_owned_pass_test_verbatim(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check = "Export a note and open the zip to see its text (req: export, proof: zip-contents)."
+    export = f"ac-1: qa(export-notes): {check}"
+    pin = "ac-2: Pins a note (req: pin, proof: pin-test)."
+    plan = _qa_plan((Journey("export-notes"),), (QaCheck("ac-1", ("export-notes",), check),))
+    flow = QaSplitFlow(tmp_path, plan, features="export-notes", criteria=f"- {export}\n- {pin}")
+    split = (
+        "## Proposed split\n\n"
+        f"### Export\n- {export}\nDepends on: none\nEstimate: 150\n\n"
+        f"### Pin\n- {pin}\nDepends on: none\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split)) == "auto-split"
+    assert "qa-unowned" not in capsys.readouterr().err
+    (_, exported, _), (_, pinned, _) = flow.actions.issues.values()
+    for body, criterion in ((exported, export), (pinned, pin)):
+        assert f"- {criterion}" in body.splitlines()
+        assert parse_intake(body, ()).depends_on == "none"
+    assert parse_intake(exported, ()).journeys == plan.journeys
+    assert required(exported) == (Required("ac-1", "qa", ("export-notes",)),)
+    assert required(pinned) == (Required("ac-2", "review"),)
+    assert claims_from_child("export", exported) == (Claim("export", "export", ("zip-contents",), "ac-1"),)
+    assert claims_from_child("pin", pinned) == (Claim("pin", "pin", ("pin-test",), "ac-2"),)
 
 
 def test_qa_unowned_split_repeating_check_without_tag_files_nothing(
@@ -1756,6 +1787,44 @@ def _no_tracker_writes(flow: DesignSplitFlow) -> None:
     assert flow.actions.pr_comments == []
     assert flow.actions.pulls_closed == []
     assert size_wakes(flow) == []
+
+
+def test_chain_split_gives_prerequisites_their_own_proof_and_the_checker_the_full_pair(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schema = "ac-1: lib/pair/schema.py rejects incomplete records in test_schema_rejects_unpaired (req: pair)."
+    refusal = "ac-1: lib/pair/refusal.py builds a refusal from a record in test_refusal_shape (req: pair)."
+    pair = "ac-1: lib/pair/check.py passes the end-to-end pair check (req: pair, proof: pair-e2e)."
+    parent = f"Risk: high\nPlan first: yes\nDepends on: none\n\n## Acceptance criteria\n- {pair}\n"
+    split = (
+        "## Proposed split\n\n"
+        f"### Schema\n- {schema}\nDepends on: none\nEstimate: 100\n\n"
+        f"### Refusal builder\n- {refusal}\nDepends on: part 1\nEstimate: 100\n\n"
+        f"### Pair checker\n- {pair}\nDepends on: part 1, 2\nEstimate: 100\n"
+    )
+    dropped = _mapped_flow(tmp_path / "dropped", parent)
+    missing = split.replace(", proof: pair-e2e", "")
+    assert dropped.plan("500", "ac=met", estimated(300, missing)) == "queued-plan-gap"
+    assert "requirement-lost: pair (proof dropped: pair-e2e)" in capsys.readouterr().err
+    _no_tracker_writes(dropped)
+
+    flow = _mapped_flow(tmp_path / "complete", parent)
+    assert flow.plan("500", "ac=met", estimated(300, split)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301, 302]
+    for number, criterion, depends, proofs in (
+        (300, schema, "none", ()),
+        (301, refusal, "#300", ()),
+        (302, pair, "#300, #301", ("pair-e2e",)),
+    ):
+        title, body, _ = flow.actions.issues[number]
+        child = parse_intake(body, ())
+        assert child.criteria == (criterion,)
+        assert child.depends_on == depends
+        assert child.risk == "high"
+        assert required(body) == (Required("ac-1", "review"),)
+        assert claims_from_child(title, body) == (Claim(title, "pair", proofs, "ac-1"),)
+        assert ("pair-e2e" in body) == (number == 302)
+        assert ("end-to-end pair check" in body) == (number == 302)
 
 
 def test_mapped_split_missing_requirement_is_corrected_then_files_once(

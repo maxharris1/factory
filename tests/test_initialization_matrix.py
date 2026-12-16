@@ -164,6 +164,13 @@ def check_worker(stage, brief, predecessor):
         assert "Depends on: none" in method and "Estimate: <n>" in method
         if not predecessor:
             assert "each material unknown" in method and "copied word for word" in method
+            assert "criteria the part delivers in full" in method
+            assert "the integrating part copies the criterion and its full pass test word for word" in method
+            assert "lists every prerequisite in `Depends on:`" in method
+            assert "an obligation testable on its own revision" in method
+            assert "same `ac-<n>` id and any `(req: <id>)` tag" in method
+            assert "without the parent's `proof:` IDs" in method
+            assert "A prerequisite never claims the integration proof" in method
     elif stage.startswith("review ") or stage == "QA report unavailable":
         mode = "evidence-check" if stage == "QA report unavailable" else stage.split()[1]
         assert f"Mode: `{mode}`" in method and "Do not push to the PR." in method

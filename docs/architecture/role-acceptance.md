@@ -42,8 +42,8 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 
 | Fixture | Reads or file | Predecessor bytes | Candidate bytes |
 | --- | --- | --- | --- |
-| plan full | builder, engineering, plan, adapter | 8709/8997 · 8679/8964 · 8695/8983 · 8692/8980 | 8680/9006 · 8660/8983 · 8675/9001 · 8672/8998 |
-| plan light | builder, adapter | 8413/8687 · 8368/8641 · 8396/8670 · 8393/8667 | 8362/8674 · 8327/8638 · 8354/8666 · 8351/8663 |
+| plan full | builder, engineering, plan, adapter | 8709/8997 · 8679/8964 · 8695/8983 · 8692/8980 | 9076/9402 · 9056/9379 · 9071/9397 · 9068/9394 |
+| plan light | builder, adapter | 8413/8687 · 8368/8641 · 8396/8670 · 8393/8667 | 8758/9070 · 8723/9034 · 8750/9062 · 8747/9059 |
 | build | builder, engineering, tdd, proof, comments, adapter | 8722/9031 · 8632/8935 · 8632/8941 · 8629/8938 | 8663/9010 · 8583/8924 · 8582/8929 · 8579/8926 |
 | fix | builder, tdd, proof, adapter | 7832/8127 · 7704/7995 · 7732/8027 · 7729/8024 | 8356/8689 · 8238/8567 · 8265/8598 · 8262/8595 |
 | CI fix | builder, tdd, proof, adapter | 13959/14247 · 13831/14116 · 13859/14147 · 13856/14144 | 13944/14270 · 13826/14149 · 13853/14179 · 13850/14176 |
@@ -54,7 +54,7 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 | review evidence-check | reviewer, adapter | 8630/9006 · 8584/8959 · 8613/8989 · 8610/8986 | 8289/8703 · 8253/8666 · 8281/8695 · 8278/8692 |
 | merge-only | none | 6100/6367 · 6009/6276 · 6017/6284 · 6017/6284 | 5835/6140 · 5744/6049 · 5752/6057 · 5752/6057 |
 | rebase | none | 6833/7100 · 6742/7009 · 6750/7017 · 6750/7017 | 6792/7097 · 6701/7006 · 6709/7014 · 6709/7014 |
-| plan round 2 | builder, engineering, plan, adapter | 8344/8632 · 8314/8599 · 8330/8618 · 8327/8615 | 8059/8385 · 8039/8362 · 8054/8380 · 8051/8377 |
+| plan round 2 | builder, engineering, plan, adapter | 8344/8632 · 8314/8599 · 8330/8618 · 8327/8615 | 8455/8781 · 8435/8758 · 8450/8776 · 8447/8773 |
 | QA fix | builder, tdd, proof, adapter | 7784/8079 · 7656/7947 · 7684/7979 · 7681/7976 | 8308/8641 · 8190/8519 · 8217/8550 · 8214/8547 |
 | reopen | builder, tdd, proof, adapter | 8003/8298 · 7875/8166 · 7903/8198 · 7900/8195 | 7970/8303 · 7852/8181 · 7879/8212 · 7876/8209 |
 | approved merge | none | 6342/6609 · 6251/6518 · 6259/6526 · 6259/6526 | 7250/7555 · 7159/7464 · 7167/7472 · 7167/7472 |
