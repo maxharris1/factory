@@ -142,6 +142,35 @@ data, an upper bound below a requirement calls for holding exploration.
 Otherwise unresolved comparisons remain inconclusive. Routing stays a human
 decision.
 
+Missing independent grades are the exception. Each arm's `verified_yield`
+counts original eligible assignments once. Its `confirmed` interval treats
+every `ungraded_possible` assignment as wrong, and its `possible` interval
+treats it as right. Only a first return with valid evidence and no known
+error counts as `ungraded_possible`. A timeout or an ungraded return without
+valid proof adds nothing to either bound. When either arm has
+`ungraded_possible` assignments, the decision is rerun for both completions.
+The accuracy margin uses the exploration `confirmed` yield against the
+baseline `possible` yield, and the reverse. The accuracy floor uses the
+exploration yield bounds only when exploration has `ungraded_possible`
+assignments. When only the baseline is missing grades, the floor keeps the
+exploration graded accuracy.
+
+Missing scenario rulings get the same check. Each arm's
+`accuracy_confirmed` counts every ungraded scenario as wrong, and its
+`accuracy_possible` counts it as right when the return supports that
+scenario's verdict, even if another scenario's evidence is missing.
+The decision is also rerun with exploration `accuracy_confirmed` against
+baseline `accuracy_possible`, and the reverse, for both the floor and the
+margin. If the graded decision and any completion disagree, the result is
+`inconclusive` (`missing-grades`), even when the graded upper bound alone
+calls for a hold. A first-return failure holds under every completion, so it
+still holds. The [replay tests](../tests/test_qa_provider_eval.py) cover the
+hold, the retain, the quality floor, missing scenario rulings and the
+reliability hold
+(`test_missing_grades_render_inconclusive_decision_on_replay_and_preserve_controls`,
+`test_missing_grades_that_can_breach_the_quality_floor_leave_the_decision_inconclusive`,
+`test_missing_scenario_grades_that_can_breach_the_accuracy_floor_leave_the_decision_inconclusive`).
+
 ## Which revision passed?
 
 [First-pass approval](../lib/eval_report.py) counts each reviewed PR once. If the

@@ -10,6 +10,7 @@ if __name__ == "__main__":
 from lib.qa_lane_diagnosis import parse_utc
 from lib.qa_provider_eval import (
     EvaluationReport,
+    compare_unpaired,
     criteria_digest,
     evaluate_exploration_retention,
     export,
@@ -36,7 +37,8 @@ def _evaluate(args: argparse.Namespace) -> EvaluationReport:
         truth=load_truth(args.truth) if args.truth else (),
     )
     decision = evaluate_exploration_retention(report, criteria, frozen_digest=frozen)
-    return EvaluationReport(criteria, digest, decision.budget, report, decision)
+    comparison = compare_unpaired(report, criteria.exploration, criteria.baseline)
+    return EvaluationReport(criteria, digest, decision.budget, report, decision, comparison)
 
 
 def main(argv: list[str] | None = None) -> int:
