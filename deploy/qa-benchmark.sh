@@ -4,7 +4,132 @@ umask 077
 
 usage() {
     echo "usage: deploy/qa-benchmark.sh {run|status}" >&2
+    echo "       deploy/qa-benchmark.sh units {plan|upgrade|rollback} STAGE" >&2
 }
+
+if [[ $# -eq 3 && $1 == units && $2 =~ ^(plan|upgrade|rollback)$ && -n $3 ]]; then
+    deploy="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    exec env -i PATH="$PATH" LANG=C.UTF-8 python3 -I - \
+        "$2" "$3" "$deploy" "${HOME:?}/.config" "$HOME/.local/share" \
+        "${XDG_CONFIG_HOME:-}" "${XDG_DATA_HOME:-}" "${XDG_RUNTIME_DIR:-}" <<'PY'
+import configparser
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+action, root, deploy, *live = sys.argv[1:]
+stage = Path(root).resolve()
+units = stage / "systemd/user"
+backup = stage / "previous"
+service = "factory-qa-benchmark.service"
+timer = "factory-qa-benchmark.timer"
+
+
+def inventory(directory):
+    if directory.is_symlink() or not directory.is_dir():
+        sys.exit("expected a staged directory")
+    files = {}
+    for path in directory.iterdir():
+        if path.is_symlink() or not path.is_file() or path.suffix not in (".service", ".timer"):
+            sys.exit("stage only regular service and timer files without links or drop-ins")
+        files[path.name] = path.read_bytes()
+    return files
+
+
+def runs_benchmark(command):
+    if "qa-benchmark.sh" not in command and "qa_benchmark.py" not in command:
+        return False
+    args = shlex.split(command)
+    if Path(args[0]).name == "env":
+        args.pop(0)
+        while args and (args[0] == "-i" or "=" in args[0]):
+            args.pop(0)
+    if args and Path(args[0]).name in ("sh", "bash", "python", "python3"):
+        args.pop(0)
+        if args[:1] == ["-I"]:
+            args.pop(0)
+    if len(args) < 2 or args[1] != "run" or Path(args[0]).name not in ("qa-benchmark.sh", "qa_benchmark.py"):
+        sys.exit("ambiguous benchmark command")
+    return True
+
+
+def benchmark_pair(files):
+    services = []
+    targets = {}
+    for name, data in files.items():
+        unit = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+        unit.optionxform = str
+        unit.read_string(data.decode())
+        if unit.defaults() or any(
+            "\n" in value for section in unit.values() for value in section.values()
+        ):
+            sys.exit("expected plain single-line unit directives")
+        if name.endswith(".timer"):
+            target = unit["Timer"].get("Unit", Path(name).stem + ".service")
+            if not re.fullmatch(r"[\w.-]+\.service", target):
+                sys.exit("expected a literal service target")
+            targets[name] = target
+        elif runs_benchmark(unit["Service"].get("ExecStart", "")):
+            services.append(name)
+    timers = [name for name, target in targets.items() if target in services]
+    if len(services) != 1 or len(timers) != 1:
+        sys.exit("expected exactly one offline benchmark service and one timer targeting it")
+    return {name: files[name] for name in services + timers}
+
+
+def migrate():
+    live_dirs = {(Path(path) / "systemd/user").resolve() for path in live if path}
+    if units in live_dirs or units.parent.is_symlink():
+        sys.exit("use a detached staging copy outside the user configuration")
+    current = inventory(units)
+    maintained = {name: (Path(deploy) / name).read_bytes() for name in (service, timer)}
+    outgoing = benchmark_pair(current)
+    if action == "rollback":
+        if outgoing != maintained:
+            sys.exit("maintained units have changed")
+        incoming = inventory(backup)
+        if len(incoming) != 2:
+            sys.exit("expected only the previous service and timer")
+    else:
+        if os.path.lexists(backup):
+            sys.exit("previous backup already exists")
+        incoming = maintained
+
+    if current.keys() & incoming.keys():
+        sys.exit("refusing to overwrite an existing unit")
+    remaining = {name: data for name, data in current.items() if name not in outgoing}
+    if benchmark_pair({**remaining, **incoming}) != incoming:
+        sys.exit("unexpected benchmark timer target")
+    print(" + ".join(sorted(outgoing)), "->", " + ".join(sorted(incoming)))
+    if action == "plan":
+        return
+
+    if action == "upgrade":
+        backup.mkdir(mode=0o700)
+        for name in outgoing:
+            os.link(units / name, backup / name)
+        for name, data in incoming.items():
+            with (units / name).open("xb") as dest:
+                dest.write(data)
+    else:
+        for name in incoming:
+            os.link(backup / name, units / name)
+    for name in outgoing:
+        (units / name).unlink()
+    if action == "rollback":
+        for name in incoming:
+            (backup / name).unlink()
+        backup.rmdir()
+
+
+try:
+    migrate()
+except (OSError, configparser.Error, KeyError, ValueError):
+    sys.exit("cannot migrate staged units, check the snapshot and retry in a fresh stage")
+PY
+fi
 
 if [[ $# -ne 1 ]]; then
     usage

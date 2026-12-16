@@ -261,6 +261,122 @@ def test_service_unit_bounds_and_isolation(tmp_path: Path) -> None:
     assert "ORCH_CONFIG" not in child_env
 
 
+@pytest.fixture
+def staged_units(tmp_path: Path) -> Path:
+    units = tmp_path / "stage/systemd/user"
+    units.mkdir(parents=True)
+    (units / "control.service").write_text("[Service]\nExecStart=/old/qa-benchmark.sh run\n")
+    (units / "custom.timer").write_text("[Timer]\nOnCalendar=daily\nUnit=control.service\n")
+    for weekly in (WEEKLY_SERVICE_PATH, WEEKLY_TIMER_PATH):
+        shutil.copy(weekly, units)
+    return units
+
+
+def _migrate(units: Path, action: str) -> subprocess.CompletedProcess:
+    stage = units.parents[1]
+    marker = stage.parent / "called"
+    ctl = _write_stub_python(stage.parent / "systemctl", f'touch "{marker}"\nexit 1')
+    result = subprocess.run(
+        [str(SCRIPT_PATH), "units", action, str(stage)],
+        env={
+            "PATH": f"{ctl.parent}:{os.environ['PATH']}",
+            "HOME": str(stage.parent),
+            "ORCH_SYSTEMCTL": str(ctl),
+        },
+        capture_output=True, text=True,
+    )
+    assert not marker.exists()
+    return result
+
+
+def _snapshot(stage: Path) -> dict[Path, bytes | str]:
+    contents = {}
+    for path in stage.rglob("*"):
+        if path.is_symlink():
+            value = os.readlink(path)
+        else:
+            value = path.read_bytes() if path.is_file() else "directory"
+        contents[path.relative_to(stage)] = value
+    return contents
+
+
+@pytest.mark.parametrize("implicit", [False, True])
+def test_units_plan_upgrade_and_rollback(staged_units: Path, implicit: bool) -> None:
+    units = staged_units
+    stage = units.parents[1]
+    if implicit:
+        (units / "custom.timer").rename(units / "control.timer")
+        (units / "control.timer").write_text("[Timer]\nOnCalendar=daily\n")
+        (units / "control.service").write_text(
+            "[Service]\nExecStart=/usr/bin/python3 /old/qa_benchmark.py run --format json\n"
+        )
+    before = _snapshot(stage)
+    plan = _migrate(units, "plan")
+    assert plan.returncode == 0, plan.stderr
+    assert "control.service" in plan.stdout and TIMER_PATH.name in plan.stdout
+    assert _snapshot(stage) == before
+
+    upgrade = _migrate(units, "upgrade")
+    assert upgrade.returncode == 0, upgrade.stderr
+    assert set(units.iterdir()) == {
+        units / path.name for path in (SERVICE_PATH, TIMER_PATH, WEEKLY_SERVICE_PATH, WEEKLY_TIMER_PATH)
+    }
+    for path in (SERVICE_PATH, TIMER_PATH, WEEKLY_SERVICE_PATH, WEEKLY_TIMER_PATH):
+        assert (units / path.name).read_bytes() == path.read_bytes()
+    after = _snapshot(stage)
+    assert _migrate(units, "upgrade").returncode == 1
+    assert _snapshot(stage) == after
+
+    rollback = _migrate(units, "rollback")
+    assert rollback.returncode == 0, rollback.stderr
+    assert _snapshot(stage) == before
+
+
+@pytest.mark.parametrize("conflict", [
+    "service", "timer", "link", "enabled", "duplicate", "canonical-target", "foreign",
+    "rollback-edit", "rollback-collision", "rollback-duplicate", "live", "lookalike",
+    "second-service", "specifier", "live-data", "live-alias",
+])
+def test_units_refuse_conflicts_without_writes(staged_units: Path, conflict: str) -> None:
+    units = staged_units
+    action = "rollback" if conflict.startswith("rollback-") else "upgrade"
+    if action == "rollback":
+        assert _migrate(units, "upgrade").returncode == 0
+    if conflict in ("service", "rollback-edit"):
+        (units / SERVICE_PATH.name).write_text("[Service]\nExecStart=/other/service\n")
+    elif conflict == "timer":
+        (units / TIMER_PATH.name).write_text("[Timer]\nUnit=factory-weekly-eval.service\n")
+    elif conflict == "link":
+        (units / SERVICE_PATH.name).symlink_to("absent")
+    elif conflict == "enabled":
+        wants = units / "timers.target.wants"
+        wants.mkdir()
+        (wants / "custom.timer").symlink_to("../custom.timer")
+    elif conflict in ("foreign", "rollback-collision"):
+        (units / "control.service").write_text("[Service]\nExecStart=/other/service\n")
+    elif conflict in ("live", "live-data", "live-alias"):
+        home = units.parents[2]
+        if conflict == "live":
+            units = units.parents[1].rename(home / ".config") / "systemd/user"
+        else:
+            live = home / (".local/share" if conflict == "live-data" else ".config")
+            (live / "systemd").mkdir(parents=True)
+            (live / "systemd/user").symlink_to(units)
+    elif conflict == "lookalike":
+        (units / "control.service").write_text("[Service]\nExecStart=/bin/echo qa-benchmark.sh run\n")
+    elif conflict == "second-service":
+        (units / "second.service").write_bytes((units / "control.service").read_bytes())
+        (units / "second.timer").write_text("[Timer]\nOnCalendar=hourly\n")
+    elif conflict == "specifier":
+        (units / "control.timer").write_text("[Timer]\nUnit=%p.service\n")
+    else:
+        target = SERVICE_PATH.name if conflict == "canonical-target" else "control.service"
+        (units / "extra.timer").write_text(f"[Timer]\nUnit={target}\n")
+    before = _snapshot(units.parents[1])
+    assert _migrate(units, action).returncode == 1
+    assert _snapshot(units.parents[1]) == before
+
+
 def test_no_duplicate_concurrent_runs(tmp_path: Path) -> None:
     if shutil.which("flock") is None and shutil.which("perl") is None:
         pytest.skip("requires flock(1) or perl for advisory locking")
