@@ -52,6 +52,10 @@ and the rest of the report stays the same.
   separately for each provider. Each attempt has one status. Within a stratum and
   status, the outcome counts add up to `attempts`. In-window attempts that were
   never accepted, and peers with no launch time, are reported, not dropped.
+- **First attempts.** `head-first-attempt` keeps the earliest head attempt of
+  each logical lane on each provider. A stored or recorded attempt above one
+  excludes it, and no later attempt of that lane takes its place. Snapshots
+  without `qa_lanes.attempt` rely on progress records.
 - **Cause.** The counts are observational, and launch spacing was never
   randomized. Bursts share confounders: one push starting several lanes,
   provider incidents, load by time of day and larger PRs. Untimed peers can hide
