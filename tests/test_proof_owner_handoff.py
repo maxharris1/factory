@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,9 @@ CSS = "lib/dashboard_static/css/qa_lane.css"
 BROWSER_TEST = "tests/test_dashboard_qa_lane_phone.py"
 UI_PATHS = f"{CSS}, {BROWSER_TEST}"
 DATA_PATHS = "lib/qa_run_detail.py, tests/test_qa_run_detail.py"
+DEAD_LINK = "review: For a pruned run, the lane replay omits the archive link. (req: archive-link, proof: page-test)"
+STORAGE = "review: The storage layer deletes the archive row for a pruned run. (req: prune-storage, proof: unit)"
+STATIC_HTML = "review: The rendered HTML for a pruned run omits the archive link. (req: no-link-html, proof: html-test)"
 
 
 def _untag(criterion: str) -> str:
@@ -137,3 +141,31 @@ def test_a_brief_only_correction_keeps_the_code_defect_owned(
     assert flow.plan("500", "ac=met", estimated(300, plan)) == "queued-plan-gap"
     _no_tracker_writes(flow)
     assert "auto-split rejected: requirement-lost: no-frames (missing)" in capsys.readouterr().err
+
+
+def test_mixed_brief_handoff_flags_only_the_untested_visible_recovery_state(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from lib.commands.config import _check_ticket
+
+    body = MIXED.replace(f"- {NO_FRAMES}\n", f"- {NO_FRAMES}\n- {STORAGE}\n- {STATIC_HTML}\n- {DEAD_LINK}\n")
+    assert [(w.code, w.value) for w in _preview(body).warnings] == [("qa-gate-uncovered", "ac-7")]
+
+    draft = tmp_path / "draft.md"
+    draft.write_text(body, encoding="utf-8")
+    args = [
+        "--repo", "maxharris1/factory", "--draft", str(draft), "--handoffs", "--json",
+        "--factory", str(ROOT / "factory.md"), "--features-dir", str(ROOT / "skills/factory/verify-factory/features"),
+    ]
+    assert _check_ticket(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    [warning] = payload["warnings"]
+    assert (warning["code"], warning["value"]) == ("qa-gate-uncovered", "ac-7")
+    assert "pruned state" in warning["message"] and "archive-link" in warning["message"]
+    assert payload["proof_assignments"]["uncovered"] == ["ac-7"]
+    handoffs = payload["handoffs"]
+    assert handoffs["review_owners"][3:] == [
+        {"id": f"ac-{n}", "kind": "review", "journeys": []} for n in range(4, 8)
+    ]
+    assert DEAD_LINK in handoffs["brief"] and STATIC_HTML in handoffs["brief"]
+    assert [s["criterion"] for s in handoffs["lane_pass_tests"]] == ["ac-1", "ac-2"]

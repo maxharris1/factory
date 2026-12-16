@@ -592,6 +592,36 @@ _UNAVAILABLE_ENTITY = re.compile(
 )
 _UNAVAILABLE_STATE = re.compile(rf"\b(?P<state>{_UNAVAILABLE_WORDS})\b", re.IGNORECASE)
 _STATE_NEGATION = re.compile(r"(?:\bnot\s+|\bnon-)$", re.IGNORECASE)
+_RECOVERY_STATES = {
+    "pruned": r"prun(?:e|es|ed|ing)",
+    "expired": r"expir(?:e|es|ed|ing|y)",
+    "purged": r"purg(?:e|es|ed|ing)",
+    "recovering": r"recover(?:s|y|ed|ing)?",
+    "reconnecting": r"reconnect(?:s|ed|ing)?",
+    "offline": r"offline",
+    "temporary": r"temporar(?:y|ily)|transient|outages?",
+}
+_RECOVERY_STATE = re.compile(
+    "|".join(rf"\b(?P<{state}>{stem})\b" for state, stem in _RECOVERY_STATES.items()),
+    re.IGNORECASE,
+)
+_STATE_OUTCOME_OBJECT = (
+    r"(?:(?!the\b|a\b|an\b|any\b|its\b|their\b)[\w-]+\s+){0,2}?"
+    r"(?:links?|buttons?|controls?|actions?|tabs?|badges?|banners?|notices?|messages?|"
+    r"thumbnails?|previews?|downloads?|failures?|outages?|errors?)\b"
+)
+_STATE_OUTCOME = re.compile(
+    r"\b(?:omit(?:s|ted)?|drops?|hides?|leaves?\s+out|suppress(?:es)?|no\s+longer\s+(?:shows?|offers?)|"
+    r"shows?|displays?|renders?|surfaces?|distinguish(?:es)?)\s+"
+    rf"(?:(?:the|a|an|any|its|their)\s+)?(?P<object>{_STATE_OUTCOME_OBJECT})"
+    rf"|\b(?P<subject>{_STATE_OUTCOME_OBJECT})\s+(?:is|are)\s+(?:omitted|hidden|dropped|suppressed|not\s+shown)\b",
+    re.IGNORECASE,
+)
+_STATIC_SURFACE = re.compile(
+    r"\b(?:html|markup|templates?|json|apis?|endpoints?|responses?|payloads?|"
+    r"storage|sqlite|database|ledger|logs?)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -1571,6 +1601,36 @@ def _unavailable_state(text: str) -> tuple[str, str] | None:
     return None
 
 
+@dataclass(frozen=True)
+class _StateOutcome:
+    state: str
+    phrase: str
+    result: str
+
+    def reached_by(self, check: CriterionPreview) -> bool:
+        stem = _RECOVERY_STATES[self.state]
+        noun = re.escape(self.result.removesuffix("s"))
+        return bool(
+            re.search(rf"\b(?:{stem})\b", check.text, re.IGNORECASE)
+            and re.search(rf"\b{noun}s?\b", check.text, re.IGNORECASE)
+        )
+
+
+def _state_outcome(text: str) -> _StateOutcome | None:
+    if _STATIC_SURFACE.search(text) or _BACKEND_ASSERTION.search(text):
+        return None
+    outcome = _STATE_OUTCOME.search(text)
+    if outcome is None:
+        return None
+    for match in _RECOVERY_STATE.finditer(text):
+        if _STATE_NEGATION.search(text[:match.start()]):
+            continue
+        state = str(match.lastgroup)
+        result = (outcome.group("object") or outcome.group("subject")).lower().split()[-2:]
+        return _StateOutcome(state, " ".join(outcome.group(0).split()), " ".join(result))
+    return None
+
+
 def _clause_negated_at(clause: str, state: str, pos: int, end: int) -> bool:
     before = clause[:pos]
     if _SEED_PREFIX_NEGATION.search(before) or _SEED_NEEDS_PREFIX.search(before):
@@ -1712,12 +1772,13 @@ def _review_coverage(
         inline = _REVIEW_TAG.match(text)
         claim_text = text[inline.end():] if inline else text
         evidence = _ui_evidence(claim_text)
-        if evidence is None and item.id not in qa_mapped_ids:
+        outcome = _state_outcome(claim_text) if live or unreachable else None
+        if evidence is None and outcome is None and item.id not in qa_mapped_ids:
             yield item
             continue
 
         reqs = _visible_reqs(item.text, reqs)
-        missing = [req for req in reqs if req not in live]
+        missing = [req for req in reqs if req not in live or (outcome and not outcome.reached_by(live[req]))]
         if reqs and not missing:
             links = ", ".join(
                 f"`{req}` via `{live[req].id}` ({_format_journey_names(live[req].journeys or ())})"
@@ -1728,10 +1789,12 @@ def _review_coverage(
 
         if evidence and item.assignment == "review-mapped":
             evidence = claim_text
-        subject = (
-            f'UI-observable criterion ("{" ".join(evidence.split())}")'
-            if evidence else "criterion mapped to QA in proof notes"
-        )
+        if evidence:
+            subject = f'UI-observable criterion ("{" ".join(evidence.split())}")'
+        elif outcome:
+            subject = f'UI-observable {outcome.state} state ("{outcome.phrase}")'
+        else:
+            subject = "criterion mapped to QA in proof notes"
         source = "by default"
         if inline:
             source = "by the `review:` prefix"
@@ -1746,6 +1809,12 @@ def _review_coverage(
             elif qa_gate == "report":
                 reason += " `qa.gate: report` notes this in review."
             reason += f" {_qa_tag_correction(journeys, missing, unreachable)}"
+            if outcome and (shared := [req for req in missing if req in live]):
+                reason += " " + " ".join(
+                    f"`{live[req].id}` shares `{req}` but its pass test does not reach "
+                    f"the {outcome.state} state and observe the {outcome.result}."
+                    for req in shared
+                )
             if phrase := _missing_state_seed(
                 claim_text, assumed_environment, allow_criterion_seed=False
             ):
