@@ -1226,13 +1226,17 @@ def _assessment(name, *, pr=101, runner=CLAUDE, result="PASS", actual="PASS", pa
                 evidence=[evidence], truth=[truth])
 
 
+def _report_inputs(tmp_path, samples):
+    rows = {key: [row for sample in samples for row in sample[key]] for key in samples[0]}
+    truth, evidence = rows.pop("truth"), rows.pop("evidence")
+    return dict(fixture=fixture(tmp_path, **rows), until=datetime.fromisoformat(UNTIL),
+                limit=100, evidence=evidence, truth=truth)
+
+
 def _score(tmp_path, *samples, effect=0.1):
     from lib.qa_provider_eval import provider_report
 
-    rows = {key: [row for sample in samples for row in sample[key]] for key in samples[0]}
-    truth, evidence = rows.pop("truth"), rows.pop("evidence")
-    return provider_report(fixture=fixture(tmp_path, **rows), until=datetime.fromisoformat(UNTIL),
-                           limit=100, evidence=evidence, truth=truth, min_useful_effect=effect)
+    return provider_report(**_report_inputs(tmp_path, samples), min_useful_effect=effect)
 
 
 @pytest.mark.parametrize("pr,original,failure", [
@@ -1750,3 +1754,131 @@ def test_budget_replay_preserves_source(tmp_path):
     assert replay() == replay()
     assert (source.read_bytes(), source.stat().st_mtime_ns) == before
     assert list(tmp_path.iterdir()) == [source]
+
+
+def _exploration_criteria(**changes):
+    from lib.qa_provider_eval import criteria_from_mapping
+
+    raw = _criteria(frozen_at="1970-01-01T00:00:19Z", min_accuracy=0.85, noninferiority_margin=0.15,
+                    min_useful_effect=0.4, mean_cluster_size=1)
+    return criteria_from_mapping(raw | changes)
+
+
+def _exploration_samples():
+    return [_assessment(f"{runner}-{pr}", runner=runner, pr=pr, created=20 + pr)
+            for runner in (CLAUDE, CURSOR) for pr in range(1, 24)]
+
+
+def test_exploration_rule_requires_prospective_matching_criteria(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    samples = _exploration_samples()
+    samples[-1]["jobs"][0]["created_at"] = 20
+    excluded = _assessment("never-launched", created=10)
+    excluded["qa_lanes"].clear()
+    report = _score(tmp_path, excluded, *samples, effect=0.4)
+    criteria = _exploration_criteria()
+    digest = criteria_digest(criteria)
+    assert report.first_created_at == 20
+    assert evaluate_exploration_retention(report, criteria, frozen_digest=digest).decision == "retain-exploration"
+
+    for second in (20, 21):
+        late = replace(criteria, frozen_at=f"1970-01-01T00:00:{second}Z")
+        result = evaluate_exploration_retention(report, late, frozen_digest=criteria_digest(late))
+        assert (result.decision, result.reasons) == ("inconclusive", ("criteria-after-collection",))
+
+    swapped = replace(criteria, min_accuracy=0.8)
+    result = evaluate_exploration_retention(report, swapped, frozen_digest=digest)
+    assert (result.decision, result.reasons) == ("inconclusive", ("criteria-mismatch",))
+    assert result.criteria_digest == criteria_digest(swapped) == result.budget.criteria_digest
+    changed = replace(report, min_useful_effect=0.5)
+    result = evaluate_exploration_retention(changed, criteria, frozen_digest=digest)
+    assert (result.decision, result.reasons) == ("inconclusive", ("criteria-mismatch",))
+
+
+def test_exploration_rule_retains_only_after_both_thresholds_clear(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    report = _score(tmp_path, *_exploration_samples(), effect=0.4)
+    low = report.providers[CURSOR].accuracy.low
+    for changes in ({"min_accuracy": 0.9}, {"min_reliability": 0.9}, {"noninferiority_margin": 0.1}):
+        criteria = _exploration_criteria(**changes)
+        result = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        assert (result.decision, result.reasons) == ("inconclusive", ("imprecise",))
+
+    boundary = _exploration_criteria(min_accuracy=low, min_reliability=low, noninferiority_margin=1 - low)
+    result = evaluate_exploration_retention(report, boundary, frozen_digest=criteria_digest(boundary))
+    assert (result.decision, result.reasons) == ("retain-exploration", ())
+    assert result.budget.prs_per_arm == 23
+    assert result.observed == {runner: {"first_return": 23, "accuracy": 23} for runner in (CLAUDE, CURSOR)}
+
+
+@pytest.mark.parametrize("metric", ["first_return", "accuracy"])
+def test_exploration_rule_holds_for_clear_absolute_or_relative_failure(tmp_path, metric):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    samples = _exploration_samples()
+    if metric == "first_return":
+        samples.extend(_assessment(f"blocked-{pr}", runner=CURSOR, pr=pr, result="BLOCKED") for pr in range(24, 70))
+    else:
+        for sample in samples[23:]:
+            sample["truth"][0] = replace(sample["truth"][0], result="FAIL")
+    report = _score(tmp_path, *samples, effect=0.4)
+    for criteria in (_exploration_criteria(noninferiority_margin=0.99),
+                     _exploration_criteria(min_reliability=0.01, min_accuracy=0.01)):
+        result = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        assert result.decision == "hold-exploration"
+        reversed_arms = replace(criteria, baseline=CURSOR, exploration=CLAUDE)
+        result = evaluate_exploration_retention(report, reversed_arms, frozen_digest=criteria_digest(reversed_arms))
+        assert result.decision == "retain-exploration"
+
+
+@pytest.mark.parametrize("index", [0, -1])
+def test_exploration_rule_requires_scored_prs_in_each_arm(tmp_path, index):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    criteria = _exploration_criteria()
+    samples = _exploration_samples()
+    samples[index]["truth"].clear()
+    runner = samples[index]["jobs"][0]["detail"]["runner"]
+    samples.append(_assessment("repeat", runner=runner, pr=2))
+    report = _score(tmp_path, *samples, effect=0.4)
+    assert report.providers[runner].accuracy.total == 23
+    result = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+    assert (result.decision, result.reasons) == ("inconclusive", ("under-budget",))
+    assert result.observed[runner] == {"first_return": 23, "accuracy": 22}
+
+
+def test_exploration_rule_needs_both_providers_and_independent_truth(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    criteria = _exploration_criteria()
+    samples = _exploration_samples()
+    for sample in samples:
+        sample["truth"].clear()
+    for group in (samples, _exploration_samples()[:23]):
+        report = _score(tmp_path, *group, effect=0.4)
+        result = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        assert (result.decision, result.reasons) == ("inconclusive", ("no-traffic",))
+
+
+def test_exploration_rule_deterministic_replay_no_writes(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention, provider_report, render
+
+    criteria = _exploration_criteria()
+    digest = criteria_digest(criteria)
+    inputs = _report_inputs(tmp_path, _exploration_samples())
+    path = inputs["fixture"]
+    before = path.read_bytes(), path.stat().st_mtime_ns
+
+    def replay():
+        report = provider_report(**inputs, min_useful_effect=criteria.min_useful_effect)
+        original = render(report)
+        result = evaluate_exploration_retention(report, criteria, frozen_digest=digest)
+        assert render(report) == original
+        assert set(asdict(result)) == {"decision", "reasons", "criteria_digest", "budget", "observed"}
+        return json.dumps(asdict(result), sort_keys=True, allow_nan=False)
+
+    assert replay() == replay()
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert list(tmp_path.iterdir()) == [path]
