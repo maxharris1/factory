@@ -150,7 +150,7 @@ VARIANTS = {
 def test_review_fix_carries_the_rule_first_instruction_and_inlines_the_findings():
     task = _task(_render(*REVIEW_FIX))
     assert "name the rule it breaks and its root cause, and find every path that breaks that rule." in task
-    assert "test of the rule" in task
+    assert "the failing reproduction, its result now and a nearby case that must still work" in task
     assert "f-2: the poller writes the row directly." in task
     assert "Rule: every write goes through the queue" in task
     assert VERDICT_URL in task
