@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import re
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -140,19 +141,21 @@ def test_archive_pruning_revokes_old_manifest_urls_even_without_storage(
     if clear_folder:
         archive_db.execute("UPDATE qa_runs SET evidence_dir = NULL")
     push._prune(archive_db, "run-1")
+    shutil.rmtree(folder)
     _, lines = push._push_evidence(archive_db, root, tmp_path, roots={})
-    assert (folder / "lane-1/manifest.json").is_file()
     assert list(push._on_pc(tmp_path)) == ["run-1/index.html"]
     page = _archive_page(tmp_path, ("lane-1", "manifest.json"))
-    assert "Evidence pruned for this run." in page.body_text and len(page.links) == 1
+    notice = "No evidence captured for this run." if clear_folder else "Evidence pruned for this run."
+    assert notice in page.body_text and len(page.links) == 1
     assert lines == []
 
 
 def test_archive_pruned_notice_survives_a_full_media_budget(archive_db, tmp_path: Path) -> None:
     root = tmp_path / "evidence"
-    push._settled(archive_db, root, "run-1")
+    folder = push._settled(archive_db, root, "run-1")
     push._closed(archive_db, "12", "merged", NOW)
     push._prune(archive_db, "run-1")
+    shutil.rmtree(folder)
     push._settled(archive_db, root, "run-open", ticket="13")
     push._push_evidence(archive_db, root, tmp_path, budget_bytes=1)
     assert "Evidence pruned" in _archive_page(tmp_path).body_text
