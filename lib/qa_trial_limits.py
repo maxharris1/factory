@@ -437,13 +437,7 @@ def _replay(data: bytes) -> LedgerSnapshot:
 
 
 class TrialLedger:
-    """Private append-only reservation ledger for one manual trial.
-
-    Every launch is reserved and fsynced before the launcher runs. Reserved,
-    started and failed attempts all keep their slot and worst-case cost, so a
-    crash, a failed start or a peer process can never free budget. Any
-    unreadable or interrupted record halts further reservations.
-    """
+    """Private append-only ledger that reserves each slot and worst-case cost before launch; nothing is ever refunded."""
 
     def __init__(
         self,
