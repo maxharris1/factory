@@ -227,7 +227,8 @@ except Exception as exc:
 # killed by a signal, whose status already says so.
 # Given an order socket (fd ORCH_RUN_ORDER_FD) it catches SIGCHLD, so the
 # command's exit lands there in the order the kernel delivered it against
-# the signals run catches (#3428).
+# the signals run catches (#3428), and the anchor reaps the command only
+# after that handler ran: a command that is gone has its exit there.
 # It reaps the command with waitpid, as macOS Python before 3.13 has no
 # waitid. It never exits on its own: only the run's kill round ends it.
 _ANCHOR = """\
@@ -235,9 +236,11 @@ import os, signal, subprocess, sys, time
 report = int(sys.argv[1])
 order = int(os.environ.pop("ORCH_RUN_ORDER_FD", "-1"))
 os.set_inheritable(report, False)
+woken = None
 if order >= 0:
     os.set_inheritable(order, False)
-    signal.signal(signal.SIGCHLD, lambda signum, frame: None)
+    woken, wake = os.pipe()
+    signal.signal(signal.SIGCHLD, lambda signum, frame: os.write(wake, b"c"))
     signal.set_wakeup_fd(order)
 child = None
 status = None
@@ -295,11 +298,14 @@ for signum in before_child:
 say(b"s")
 ready = True
 while status is None:
+    if woken is not None:
+        os.read(woken, 64)
     try:
-        pid, wait_status = os.waitpid(child.pid, 0)
+        pid, wait_status = os.waitpid(child.pid, 0 if woken is None else os.WNOHANG)
     except ChildProcessError:
         continue
-    status = os.waitstatus_to_exitcode(wait_status)
+    if pid:
+        status = os.waitstatus_to_exitcode(wait_status)
 if status >= 0:
     say(b"f" * owed)
 say(b"%d\\n" % status)

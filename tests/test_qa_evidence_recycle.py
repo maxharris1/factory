@@ -187,28 +187,36 @@ def test_running_newer_run_does_not_supersede(db: sqlite3.Connection, root: Path
     assert _snapshot(old) == before
 
 
-def test_closed_over_7_days_keeps_manifests_only(db: sqlite3.Connection, root: Path) -> None:
-    gone = run_dir(root, REPO, "12", "run-1")
-    _lane(gone, 1, {"s-a": "verified", "s-f": "failed"}, _files("s-a", "s-f") + ["lane.log"])
-    _lane(gone, 2, {"s-h": "needs-human"}, _files("s-h"))
-    _run(db, "run-1", gone, ticket="12")
-    _closed(db, "12", "merged", NOW - 8 * DAY)
-    abandoned = run_dir(root, REPO, "13", "run-2")
-    _lane(abandoned, 1, {"s-f": "failed"}, _files("s-f"))
-    _run(db, "run-2", abandoned, ticket="13")
-    _closed(db, "13", "abandoned", NOW - 7 * DAY - 1)
-    recent = run_dir(root, REPO, "14", "run-3")
-    _lane(recent, 1, {"s-f": "failed"}, _files("s-f"))
-    _run(db, "run-3", recent, ticket="14")
-    _closed(db, "14", "merged", NOW - 6 * DAY)
-    recent_before = _snapshot(recent)
+@pytest.mark.parametrize("state", ["merged", "abandoned"])
+@pytest.mark.parametrize("days", [8, 29, 31])
+def test_closed_ticket_retention_is_30_days(
+    db: sqlite3.Connection, root: Path, state: str, days: int
+) -> None:
+    folder = run_dir(root, REPO, TICKET, "run-1")
+    _lane(folder, 1, {"s-a": "verified", "s-f": "failed"}, _files("s-a", "s-f") + ["lane.log"])
+    _lane(folder, 2, {"s-h": "needs-human"}, _files("s-h"))
+    _run(db, "run-1", folder, ticket=TICKET)
+    _closed(db, TICKET, state, NOW - days * DAY)
 
     report = recycle(db, root=root, repo=REPO, now=NOW)
 
-    manifests = {"lane-1/result.json", "lane-1/manifest.json"}
-    assert _remaining(gone) == manifests | {"lane-2/result.json", "lane-2/manifest.json"}
-    assert _remaining(abandoned) == manifests
-    assert _snapshot(recent) == recent_before
+    manifests = {
+        "lane-1/result.json",
+        "lane-1/manifest.json",
+        "lane-2/result.json",
+        "lane-2/manifest.json",
+    }
+    if days > 30:
+        assert _remaining(folder) == manifests
+    else:
+        assert _remaining(folder) == manifests | {
+            "lane-1/lane.log",
+            "lane-1/s-a/shot.png",
+            "lane-1/s-a/step.jpg",
+            "lane-1/s-a/video.webm",
+            *(f"lane-1/{rel}" for rel in _files("s-f")),
+            *(f"lane-2/{rel}" for rel in _files("s-h")),
+        }
     assert report.skipped == ()
 
 

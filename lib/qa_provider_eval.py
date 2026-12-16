@@ -5,19 +5,25 @@ import json
 import math
 import shutil
 import sqlite3
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
+from itertools import combinations
 from pathlib import Path
+from statistics import NormalDist
 from types import MappingProxyType
 
-from lib import eval_lane_health
+from lib import eval_lane_health, qa_lane_diagnosis
+from lib.eval_qa_attribution import ClassifiedRun
 from lib.eval_report import QA_PAIR_EXCLUSIONS, QA_RESULTS, QA_SCOPES
 from lib.factory_md import QA_RUNNERS
 from lib.job_detail import MARKER as SPILLED_MARKER, as_object
+from lib.qa_attribution import Attribution
+from lib.qa_audit import RunIdentity
 from lib.redact import redact
 
 MATCHED_PAIR_EXCLUSIONS = (
@@ -117,14 +123,19 @@ def _read_db(uri: str, cutoff: float, limit: int):
             query = f"SELECT {fields} FROM {table} WHERE {key} IN (SELECT value FROM json_each(?))"
             return [dict(row) for row in db.execute(query, (ids,))]
 
-        jobs = rows("id, state, finished_at, detail", "jobs", "id")
+        jobs = rows("id, state, finished_at, detail, attempt", "jobs", "id")
         by_id = {job["id"]: job for job in jobs}
-        runs = rows("job_id, head, round, scope, runner, state, result, reason, started_at, finished_at",
+        runs = rows("job_id, run_id, repo, ticket_id, head, round, attempt, scope, runner, "
+                    "state, result, reason, started_at, finished_at",
                     "qa_runs", "job_id")
         lanes = rows("job_id, lane_id, kind, slice, runner, attempt, state, reason, "
                      "started_at, finished_at, launch_called_at, agent_id",
                      "qa_lanes", "job_id")
-        return [row | by_id[row["id"]] for row in selected], runs, lanes
+        usage = []
+        fields = ("job_id", "cost_usd", "tokens_unknown", "cost_estimated", "finished_at", "updated_at")
+        if set(fields) <= {row["name"] for row in db.execute("PRAGMA table_info(job_telemetry)")}:
+            usage = rows(", ".join(fields), "job_telemetry", "job_id")
+        return [row | by_id[row["id"]] for row in selected], runs, lanes, usage
 
 
 def _snapshot(path: Path, cutoff: float, limit: int):
@@ -283,9 +294,23 @@ def _index_runs(runs: list[dict], cutoff: float) -> dict[str, dict]:
     return by_job
 
 
-def _freeze(jobs: list[dict], runs: list[dict], lanes: list[dict], until: datetime, limit: int) -> FrozenExport:
+@dataclass(frozen=True)
+class _Assignment:
+    frozen: FrozenJob
+    job: dict
+    detail: dict
+    run: dict
+    lanes: list[dict]
+    usage: dict
+
+
+def _freeze(
+    jobs: list[dict], runs: list[dict], lanes: list[dict], usage: list[dict], until: datetime, limit: int,
+) -> tuple[FrozenExport, list[_Assignment]]:
     cutoff = until.timestamp()
     by_job = _index_runs(runs, cutoff)
+    telemetry = {row["job_id"]: row for row in usage}
+    assignments = []
     attempts = defaultdict(list)
     for row in lanes:
         lane = _lane_at(row, cutoff)
@@ -322,9 +347,11 @@ def _freeze(jobs: list[dict], runs: list[dict], lanes: list[dict], until: dateti
         state, result = _status(job, run, cutoff)
 
         physical = []
+        job_lanes = []
         for lane in sorted(attempts[job["id"]], key=lambda l: (l["started_at"], l["lane_id"])):
             obs = _observation(lane, repo, cluster, head, cutoff)
             observations[repo].append(obs)
+            job_lanes.append(obs)
             physical.append(_attempt(obs, lane, cutoff))
         assigned, source = _assignment(detail, run)
         served = _served(physical, state == "reported")
@@ -339,6 +366,7 @@ def _freeze(jobs: list[dict], runs: list[dict], lanes: list[dict], until: dateti
             base_served=_served([a for a in physical if a.kind != "head"]),
             state=state, result=result, superseded=superseded, attempts=tuple(physical),
         ))
+        assignments.append(_Assignment(frozen[-1], job, detail, run, job_lanes, telemetry.get(job["id"], {})))
 
     groups = _census(observations, projects, until)
     totals = {"head": 0, "base": 0}
@@ -346,7 +374,7 @@ def _freeze(jobs: list[dict], runs: list[dict], lanes: list[dict], until: dateti
         totals["head" if group["kind"] == "head" else "base"] += group["attempts"]
     assigned_counts = Counter(j.assigned for j in frozen)
     served_counts = Counter(j.served for j in frozen)
-    return FrozenExport(
+    snapshot = FrozenExport(
         until=until.isoformat().replace("+00:00", "Z"), limit=limit, jobs=tuple(frozen),
         zero_lane_jobs=sum(not j.attempts for j in frozen),
         assigned=dict(assigned_counts),
@@ -360,13 +388,14 @@ def _freeze(jobs: list[dict], runs: list[dict], lanes: list[dict], until: dateti
             and served_counts == sum(transitions.values(), Counter())
         ),
     )
+    return snapshot, assignments
 
 
-def export(*, until: datetime, limit: int, db: Path | None = None, fixture: Path | None = None) -> FrozenExport:
+def _load(until: datetime, limit: int, db: Path | None, fixture: Path | None) -> tuple[FrozenExport, list[_Assignment]]:
     if until.utcoffset() != timedelta(0) or type(limit) is not int or limit < 1:
         raise ValueError("expected a UTC cutoff and a positive limit")
     if db is not None and fixture is None:
-        jobs, runs, lanes = _snapshot(db, until.timestamp(), limit)
+        jobs, runs, lanes, usage = _snapshot(db, until.timestamp(), limit)
     elif fixture is not None and db is None:
         data = json.loads(fixture.read_text(encoding="utf-8"))
         shootouts = {r.get("job_id") for r in data.get("qa_runs", []) if r.get("arm") == "shootout"}
@@ -376,12 +405,18 @@ def export(*, until: datetime, limit: int, db: Path | None = None, fixture: Path
             raise ValueError("duplicate QA job")
         runs = [r for r in data.get("qa_runs", []) if r.get("job_id") in ids]
         lanes = [l for l in data.get("qa_lanes", []) if l["job_id"] in ids]
+        usage = [u for u in data.get("job_telemetry", []) if u["job_id"] in ids]
     else:
         raise ValueError("expected exactly one snapshot")
-    return _freeze(jobs, runs, lanes, until, limit)
+    return _freeze(jobs, runs, lanes, usage, until, limit)
 
 
-def render(report: FrozenExport) -> str:
+def export(*, until: datetime, limit: int, db: Path | None = None, fixture: Path | None = None) -> FrozenExport:
+    snapshot, _ = _load(until, limit, db, fixture)
+    return snapshot
+
+
+def render(report: FrozenExport | ProviderReport) -> str:
     output = json.dumps(asdict(report), sort_keys=True, allow_nan=False)
     if redact(output) != output:
         raise ValueError("unsafe export")
@@ -823,11 +858,10 @@ def _inspect_candidate(candidate: MatchCandidate) -> _CandidateProof:
     )
 
 
-def _resolve_truth(candidate: MatchCandidate) -> str | None:
-    runner = _clean_token(candidate.runner, lower=True)
+def _resolve_truth(candidate: MatchCandidate, participants: set[str]) -> str | None:
     ruled_by = _clean_token(candidate.ruled_by, lower=True)
-    if ruled_by is not None and runner is not None and ruled_by == runner:
-        return None
+    if ruled_by is not None and ruled_by in participants:
+        ruled_by = None
     truth = candidate.truth_result
     if truth is not None and truth not in ("PASS", "FAIL"):
         raise ValueError("invalid truth result")
@@ -1182,8 +1216,9 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
             excluded[verification.reason or "insufficient-identity"] += 2
             continue
 
-        p_truth = _resolve_truth(primary)
-        s_truth = _resolve_truth(shootout)
+        participants = {p_proof.runner_key, s_proof.runner_key}
+        p_truth = _resolve_truth(primary, participants)
+        s_truth = _resolve_truth(shootout, participants)
         pair_truth = None if (p_truth is not None and s_truth is not None and p_truth != s_truth) else (p_truth or s_truth)
         agreed = primary.result == shootout.result
         if agreed:
@@ -1236,4 +1271,565 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
         excluded={reason: excluded[reason] for reason in MATCHED_PAIR_EXCLUSIONS},
         pairs=tuple(pairs),
         verifications=tuple(verifications),
+    )
+
+
+@dataclass(frozen=True)
+class ScenarioTruth:
+    identity: RunIdentity
+    scenario_id: str
+    case_hash: str | None
+    result: str | None
+    judged_by: str
+    judged_at: float
+    in_assigned_scope: bool | None
+
+
+@dataclass(frozen=True)
+class ClusterInterval:
+    successes: int
+    total: int
+    rate: float | None
+    n_clusters: int
+    effective_clusters: float
+    standard_error: float | None
+    low: float | None
+    high: float | None
+
+
+@dataclass(frozen=True)
+class ProviderMetrics:
+    first_return: ClusterInterval
+    evidence_valid: ClusterInterval
+    accuracy: ClusterInterval
+    outcomes: dict[str, int]
+    no_result_minutes: float
+    missing_handover_minutes: float
+    assignment_retries: int
+    lane_retries: int
+    timed_verdicts: int
+    p50_seconds: float | None
+    p90_seconds: float | None
+    measured_jobs: int
+    measured_cost_usd: float | None
+    measured_correct_jobs: int
+    cost_per_correct_usd: float | None
+    fallbacks: int
+    unallocated: int
+
+
+@dataclass(frozen=True)
+class Effect:
+    metric: str
+    left: str
+    right: str
+    delta: float
+    low: float
+    high: float
+    clears_minimum: bool
+
+
+@dataclass(frozen=True)
+class Stratum:
+    journey: int | None
+    scope: str
+    environment_version: int | None
+    providers: dict[str, ProviderMetrics]
+
+
+@dataclass(frozen=True)
+class ProviderReport:
+    until: str
+    limit: int
+    providers: dict[str, ProviderMetrics]
+    strata: tuple[Stratum, ...]
+    excluded: dict[str, int]
+    min_useful_effect: float
+    effects: tuple[Effect, ...]
+    first_created_at: float | None
+
+
+@dataclass(frozen=True)
+class AnalysisCriteria:
+    frozen_at: str
+    baseline: str
+    exploration: str
+    min_reliability: float
+    min_accuracy: float
+    noninferiority_margin: float
+    min_useful_effect: float
+    alpha: float
+    power: float
+    icc: float
+    mean_cluster_size: float
+    baseline_reliability: float
+    baseline_accuracy: float
+
+    def __post_init__(self) -> None:
+        frozen = qa_lane_diagnosis.parse_utc(_nonempty_str(self.frozen_at, "frozen_at"))
+        object.__setattr__(self, "frozen_at", frozen.isoformat().replace("+00:00", "Z"))
+        if self.baseline not in QA_RUNNERS or self.exploration not in QA_RUNNERS or self.baseline == self.exploration:
+            raise ValueError("expected two distinct QA runners")
+        for field in fields(self):
+            name = field.name
+            if name in ("frozen_at", "baseline", "exploration"):
+                continue
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+                raise ValueError(f"{name} must be a finite nonnegative number")
+            if name == "mean_cluster_size":
+                if value < 1:
+                    raise ValueError("mean_cluster_size must be at least one")
+            elif name == "icc":
+                if value > 1:
+                    raise ValueError("icc must be in [0, 1]")
+            elif not 0 < value < 1:
+                raise ValueError(f"{name} must be in (0, 1)")
+            object.__setattr__(self, name, float(value) or 0.0)
+        for rate in (self.baseline_reliability, self.baseline_accuracy):
+            if self.min_useful_effect > max(rate, 1 - rate):
+                raise ValueError("minimum useful effect is unreachable from the baseline")
+
+
+def criteria_from_mapping(raw: object) -> AnalysisCriteria:
+    if not isinstance(raw, Mapping) or raw.keys() != {field.name for field in fields(AnalysisCriteria)}:
+        raise ValueError("expected exactly the analysis criteria fields")
+    return AnalysisCriteria(**raw)
+
+
+def criteria_digest(criteria: AnalysisCriteria) -> str:
+    return _canonical_digest(asdict(criteria))
+
+
+@dataclass(frozen=True)
+class MetricBudget:
+    assignments_per_arm: int
+    prs_per_arm: int
+
+
+@dataclass(frozen=True)
+class SampleBudget:
+    criteria_digest: str
+    design_effect: float
+    first_return: MetricBudget
+    accuracy: MetricBudget
+    assignments_per_arm: int
+    prs_per_arm: int
+
+
+def prospective_sample_budget(criteria: AnalysisCriteria) -> SampleBudget:
+    normal = NormalDist()
+    z_alpha = -normal.inv_cdf(criteria.alpha / 2)
+    z_power = normal.inv_cdf(criteria.power)
+    m = criteria.mean_cluster_size
+    design_effect = 1 + (m - 1) * criteria.icc
+    delta = criteria.min_useful_effect
+
+    def per_arm(baseline: float) -> MetricBudget:
+        alternative = baseline - delta if baseline >= 0.5 else baseline + delta
+        pooled = (baseline + alternative) / 2
+        null_sd = math.sqrt(2 * pooled * (1 - pooled))
+        alternative_sd = math.sqrt(baseline * (1 - baseline) + alternative * (1 - alternative))
+        try:
+            n = (max(0, z_alpha * null_sd + z_power * alternative_sd) / delta) ** 2
+            assignments = max(1, math.ceil(n * design_effect))
+        except OverflowError as exc:
+            raise ValueError("sample budget exceeds numeric range") from exc
+        return MetricBudget(assignments, math.ceil(assignments / m))
+
+    first_return = per_arm(criteria.baseline_reliability)
+    accuracy = per_arm(criteria.baseline_accuracy)
+    return SampleBudget(
+        criteria_digest(criteria), design_effect, first_return, accuracy,
+        max(first_return.assignments_per_arm, accuracy.assignments_per_arm),
+        max(first_return.prs_per_arm, accuracy.prs_per_arm),
+    )
+
+
+@dataclass(frozen=True)
+class ComparisonVerdict:
+    design: str
+    left: str
+    right: str
+    verdict: str
+    favors: str | None
+    reasons: tuple[str, ...]
+    effects: tuple[Effect, ...]
+
+
+def _interval(observations: list[tuple[tuple[int, int], bool]]) -> ClusterInterval:
+    if not observations:
+        return ClusterInterval(0, 0, None, 0, 0, None, None, None)
+    sizes = Counter(key for key, _ in observations)
+    wins = Counter(key for key, success in observations if success)
+    n, k = len(observations), len(sizes)
+    rate = wins.total() / n
+    effective = n**2 / sum(size**2 for size in sizes.values())
+    z = 1.96
+    center = (effective * rate + z**2 / 2) / (effective + z**2)
+    radius = z * math.sqrt(effective * rate * (1 - rate) + z**2 / 4) / (effective + z**2)
+    low, high = center - radius, center + radius
+    se = None
+    if k > 1:
+        residuals = (wins[key] - rate * size for key, size in sizes.items())
+        se = math.sqrt(k / (k - 1) * math.fsum(r**2 for r in residuals)) / n
+        low, high = min(low, rate - z * se), max(high, rate + z * se)
+    return ClusterInterval(wins.total(), n, rate, k, effective, se, max(0, low), min(1, high))
+
+
+def _effect(metric: str, left: str, right: str, a: ClusterInterval, b: ClusterInterval, minimum: float) -> Effect:
+    low, high = a.low - b.high, a.high - b.low
+    return Effect(metric, left, right, a.rate - b.rate, low, high, low >= minimum or high <= -minimum)
+
+
+def _effects(providers: dict[str, ProviderMetrics], minimum: float) -> tuple[Effect, ...]:
+    results = []
+    for left, right in combinations(sorted(providers), 2):
+        for metric in ("accuracy", "first_return", "evidence_valid"):
+            a, b = getattr(providers[left], metric), getattr(providers[right], metric)
+            if a.rate is not None and b.rate is not None:
+                results.append(_effect(metric, left, right, a, b, minimum))
+    return tuple(results)
+
+
+@dataclass(frozen=True)
+class ExplorationDecision:
+    decision: str
+    reasons: tuple[str, ...]
+    criteria_digest: str
+    budget: SampleBudget
+    observed: dict[str, dict[str, int]]
+
+
+def evaluate_exploration_retention(
+    report: ProviderReport, criteria: AnalysisCriteria, *, frozen_digest: str,
+) -> ExplorationDecision:
+    budget = prospective_sample_budget(criteria)
+    baseline, exploration = criteria.baseline, criteria.exploration
+    floors = {"first_return": criteria.min_reliability, "accuracy": criteria.min_accuracy}
+    observed = {}
+    for runner in (baseline, exploration):
+        provider = report.providers.get(runner)
+        observed[runner] = {name: getattr(provider, name).n_clusters if provider else 0 for name in floors}
+
+    def result(decision: str, *reasons: str) -> ExplorationDecision:
+        return ExplorationDecision(decision, reasons, budget.criteria_digest, budget, observed)
+
+    if frozen_digest != budget.criteria_digest or report.min_useful_effect != criteria.min_useful_effect:
+        return result("inconclusive", "criteria-mismatch")
+    frozen_at = qa_lane_diagnosis.parse_utc(criteria.frozen_at).timestamp()
+    if report.first_created_at is not None and frozen_at >= report.first_created_at:
+        return result("inconclusive", "criteria-after-collection")
+    fewest = min(count for arm in observed.values() for count in arm.values())
+    if not fewest or report.first_created_at is None:
+        return result("inconclusive", "no-traffic")
+    if fewest < budget.prs_per_arm:
+        return result("inconclusive", "under-budget")
+
+    bounds = []
+    for name, floor in floors.items():
+        trial = getattr(report.providers[exploration], name)
+        control = getattr(report.providers[baseline], name)
+        effect = _effect(name, exploration, baseline, trial, control, criteria.min_useful_effect)
+        bounds.append((trial.low, trial.high, floor, f"{name}-below-floor"))
+        bounds.append((effect.low, effect.high, -criteria.noninferiority_margin, f"{name}-inferior"))
+    failed = [reason for _, high, threshold, reason in bounds if high < threshold]
+    if failed:
+        return result("hold-exploration", *failed)
+    if all(low >= threshold for low, _, threshold, _ in bounds):
+        return result("retain-exploration")
+    return result("inconclusive", "imprecise")
+
+
+def _minimum(value: object) -> float:
+    if type(value) not in (int, float) or not 0 < value <= 1:
+        raise ValueError("minimum useful effect must be a proportion in (0, 1]")
+    return value
+
+
+def _verdict(
+    design: str, left: str, right: str, effects: list[Effect], minimum: float, blockers: set[str],
+) -> ComparisonVerdict:
+    if left == right:
+        raise ValueError("compare two different providers")
+    reasons = sorted(blockers) or ([] if effects else ["no-overlap"])
+    verdict, favors = "inconclusive", None
+    if not reasons:
+        if all(e.low >= minimum for e in effects):
+            verdict, favors = "difference", left
+        elif all(e.high <= -minimum for e in effects):
+            verdict, favors = "difference", right
+        elif all(-minimum < e.low and e.high < minimum for e in effects):
+            verdict = "equivalent"
+        else:
+            reasons = ["imprecise"]
+    return ComparisonVerdict(design, left, right, verdict, favors, tuple(reasons), tuple(effects))
+
+
+def compare_paired(comparison: MatchedComparison, left: str, right: str, min_useful_effect: float) -> ComparisonVerdict:
+    minimum = _minimum(min_useful_effect)
+    scored: dict[str, list] = {left: [], right: []}
+    for pair in comparison.pairs:
+        results = {pair.primary_runner: pair.primary_result, pair.shootout_runner: pair.shootout_result}
+        if pair.attempt != 1 or pair.truth_result is None or results.keys() != scored.keys():
+            continue
+        for runner, result in results.items():
+            scored[runner].append(((pair.repo, pair.ticket_id), result == pair.truth_result))
+    effects = [_effect("accuracy", left, right, _interval(scored[left]), _interval(scored[right]), minimum)
+               ] if scored[left] else []
+    return _verdict("paired", left, right, effects, minimum, set())
+
+
+def compare_unpaired(report: ProviderReport, left: str, right: str) -> ComparisonVerdict:
+    effects, blockers = [], set()
+    for stratum in report.strata:
+        a, b = stratum.providers.get(left), stratum.providers.get(right)
+        if a is None or b is None or not a.accuracy.total or not b.accuracy.total:
+            continue
+        if a.fallbacks or b.fallbacks:
+            blockers.add("provider-swap")
+        if a.unallocated or b.unallocated:
+            blockers.add("unrandomized")
+        effects.append(_effect("accuracy", left, right, a.accuracy, b.accuracy, report.min_useful_effect))
+    return _verdict("unpaired", left, right, effects, report.min_useful_effect, blockers)
+
+
+def _prediction(value: Attribution | str | None) -> str | None:
+    if value == "verified":
+        return "PASS"
+    if isinstance(value, Attribution) and not value.inconclusive:
+        return "FAIL"
+    return None
+
+
+def _run_identity(item: _Assignment, candidate: MatchCandidate) -> RunIdentity | None:
+    run_id = _clean_token(item.run.get("run_id"))
+    if not (run_id and candidate.repo and candidate.head and candidate.base_commit):
+        return None
+    if candidate.repo != item.job["repo"].lower() or candidate.ticket_id != str(item.job["ticket_id"]):
+        return None
+    if item.detail.get("run_id", run_id) != run_id:
+        return None
+    if any(_clean_token(row["head"], lower=True) != candidate.head for row in (item.job, item.detail) if "head" in row):
+        return None
+    return RunIdentity(candidate.repo, run_id, candidate.head, candidate.base_commit, candidate.head)
+
+
+def _judgments(
+    item: _Assignment, candidate: MatchCandidate, evidence: ClassifiedRun | None, truth: Sequence[ScenarioTruth],
+) -> tuple[bool, dict[str, str], int]:
+    job = item.frozen
+    cases = {case.id: case.fingerprint() for case in candidate.cases or ()}
+    predictions = {}
+    if (evidence and evidence.audit == "clean" and not evidence.moved
+            and evidence.runner in QA_RUNNERS and evidence.runner == job.head_served and evidence.result == job.result):
+        predictions = {sid: _prediction(evidence.scenarios.get(sid)) for sid in cases}
+    valid = bool(predictions) and None not in predictions.values()
+    if (valid or job.result == "PASS") and ("FAIL" in predictions.values()) != (job.result == "FAIL"):
+        valid = False
+        predictions.clear()
+
+    outcomes = {}
+    rulings = defaultdict(set)
+    gaps = set()
+    for ruling in truth:
+        operator = _clean_token(ruling.judged_by, lower=True)
+        if not operator or operator in (job.assigned, job.head_served, job.base_served, candidate.runner):
+            continue
+        sid = ruling.scenario_id
+        if ruling.in_assigned_scope is False or sid not in cases:
+            gaps.add((sid, ruling.case_hash))
+        elif ruling.in_assigned_scope is True and ruling.case_hash == cases[sid]:
+            rulings[sid].add(ruling.result)
+    for sid, fingerprint in cases.items():
+        expected = next(iter(rulings[sid])) if len(rulings[sid]) == 1 else None
+        actual = predictions.get(sid)
+        if expected not in ("PASS", "FAIL"):
+            outcomes[fingerprint] = "unscored"
+        elif actual is None:
+            outcomes[fingerprint] = "unproven"
+        elif actual == expected:
+            outcomes[fingerprint] = "true_pass" if actual == "PASS" else "true_fail"
+        else:
+            outcomes[fingerprint] = "miss" if actual == "PASS" else "false_alarm"
+    return valid, outcomes, len(gaps)
+
+
+def _measured_cost(row: dict, cutoff: float) -> float | None:
+    cost = row.get("cost_usd")
+    if (type(cost) in (int, float) and math.isfinite(cost) and cost >= 0
+            and row.get("tokens_unknown") == 0 and row.get("cost_estimated") == 0
+            and _finished(row, cutoff) and row["finished_at"] <= row.get("updated_at", cutoff) <= cutoff):
+        return cost
+    return None
+
+
+def _environment_version(detail: dict) -> str:
+    assignment = detail.get("assignment") or {}
+    selected = assignment.get("selected") or detail
+    version = (selected.get("environment"), selected.get("model"), assignment.get("policy_version"),
+               assignment.get("revision"))
+    return _canonical_digest(version) if any(version) else "unknown"
+
+
+@dataclass(frozen=True)
+class _Observation:
+    cluster: tuple[int, int]
+    retry: bool
+    returned: bool
+    valid: bool
+    judgments: dict[str, str]
+    coverage_gaps: int
+    seconds: float | None
+    cost: float | None
+    lost: Counter[str]
+    lane_retries: int
+    lane_retried: bool
+    fallback: bool
+    allocated: bool
+
+
+def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMetrics:
+    first = [row for row in rows if not row.retry]
+    returned = [row for row in first if row.returned]
+    times = sorted(row.seconds for row in returned if row.seconds is not None)
+    outcomes: Counter[str] = Counter()
+    scores = []
+    correct_jobs = 0
+    correct = ("true_pass", "true_fail")
+    for row in returned:
+        if row.lane_retried:
+            continue
+        if journey is None and row.coverage_gaps:
+            outcomes["coverage_gap"] += row.coverage_gaps
+        for case, label in row.judgments.items():
+            if journey is not None and case != journey:
+                continue
+            outcomes[label] += 1
+            if label != "unscored":
+                scores.append((row.cluster, label in correct))
+        if row.valid and row.cost is not None and all(label in correct for label in row.judgments.values()):
+            correct_jobs += 1
+    costs = [row.cost for row in rows if row.cost is not None]
+    spend = math.fsum(costs) if costs else None
+    return ProviderMetrics(
+        first_return=_interval([(r.cluster, r.returned) for r in first]),
+        evidence_valid=_interval([(r.cluster, r.valid) for r in returned]),
+        accuracy=_interval(scores), outcomes=dict(sorted(outcomes.items())),
+        no_result_minutes=sum(r.lost["no-result"] for r in rows) / 60,
+        missing_handover_minutes=sum(r.lost["missing-handover"] for r in rows) / 60,
+        assignment_retries=len(rows) - len(first), lane_retries=sum(r.lane_retries for r in rows),
+        timed_verdicts=len(times),
+        p50_seconds=qa_lane_diagnosis._percentile(times, 0.5) if times else None,
+        p90_seconds=qa_lane_diagnosis._percentile(times, 0.9) if times else None,
+        measured_jobs=len(costs), measured_cost_usd=spend, measured_correct_jobs=correct_jobs,
+        cost_per_correct_usd=spend / correct_jobs if correct_jobs and spend is not None else None,
+        fallbacks=sum(r.fallback for r in first), unallocated=sum(not r.allocated for r in first),
+    )
+
+
+def _ineligible(item: _Assignment, attempt: int | None) -> str | None:
+    job = item.frozen
+    if "attempt" in item.job and _positive_int(item.job["attempt"]) != attempt:
+        return "conflicting-attempt"
+    if job.assigned == "unknown" or job.scope not in QA_SCOPES or attempt is None:
+        return "unknown-assignment"
+    if job.state in ("open", "cancelled", "unknown"):
+        return job.state
+    head = [a for a in job.attempts if a.kind == "head"]
+    if not any(a.accepted or a.launch_observed for a in head):
+        return "unknown-launch" if any(a.accepted is None for a in head) else "never-launched"
+    return None
+
+
+def provider_report(
+    *, until: datetime, limit: int, min_useful_effect: float, db: Path | None = None, fixture: Path | None = None,
+    evidence: Sequence[ClassifiedRun] = (), truth: Sequence[ScenarioTruth] = (),
+) -> ProviderReport:
+    _minimum(min_useful_effect)
+    snapshot, assignments = _load(until, limit, db, fixture)
+    cutoff = until.timestamp()
+    audits = {}
+    for audit in evidence:
+        if audit.identity in audits and audit != audits[audit.identity]:
+            raise ValueError("conflicting QA evidence")
+        audits[audit.identity] = audit
+    rulings = defaultdict(list)
+    for ruling in truth:
+        if math.isfinite(ruling.judged_at) and ruling.judged_at <= cutoff:
+            rulings[ruling.identity].append(ruling)
+
+    groups = defaultdict(list)
+    strata = defaultdict(lambda: defaultdict(list))
+    excluded: Counter[str] = Counter()
+    first_created_at = None
+    for item in assignments:
+        job = item.frozen
+        candidate = candidate_from_rows(item.job, item.run)
+        if reason := _ineligible(item, candidate.attempt):
+            excluded[reason] += 1
+            continue
+        created_at = item.job["created_at"]
+        if first_created_at is None or created_at < first_created_at:
+            first_created_at = created_at
+        proof = _inspect_candidate(candidate)
+        retry = candidate.attempt != 1
+        returned = job.result in ("PASS", "FAIL")
+        valid, judgments, gaps = False, {}, 0
+        seconds = None
+        lane_retried = any(a.attempt > 1 and a.state == "reported" for a in job.attempts)
+        if retry:
+            excluded["retry"] += 1
+        elif not returned:
+            excluded[(job.result or job.state).lower()] += 1
+        elif not proof.verifiable:
+            excluded[proof.proof_error] += 1
+        elif (identity := _run_identity(item, candidate)) is None:
+            excluded["insufficient-identity"] += 1
+        else:
+            valid, judgments, gaps = _judgments(item, candidate, audits.get(identity), rulings[identity])
+            if lane_retried:
+                excluded["lane-retry"] += 1
+            else:
+                excluded.update(label for label in judgments.values() if label in ("unscored", "unproven"))
+                if gaps:
+                    excluded["coverage_gap"] += gaps
+            if valid:
+                elapsed = item.run["finished_at"] - item.job["created_at"]
+                if elapsed >= 0:
+                    seconds = elapsed
+                else:
+                    excluded["invalid-duration"] += 1
+
+        cost = _measured_cost(item.usage, cutoff)
+        if cost is None:
+            excluded["unmeasured-cost"] += 1
+        lost: Counter[str] = Counter()
+        for lane in item.lanes:
+            outcome = eval_lane_health._outcome(lane["state"], lane["reason"])
+            if outcome in ("no-result", "missing-handover"):
+                lost[outcome] += lane["finished_at"] - lane["started_at"]
+        row = _Observation((job.project, job.pr_cluster), retry, returned, valid, judgments, gaps, seconds, cost,
+                           lost, sum(a.attempt > 1 for a in job.attempts), lane_retried, job.fallback,
+                           job.assignment_source == "allocation")
+        groups[job.assigned].append(row)
+        environment = _environment_version(item.detail)
+        journeys = [case.fingerprint() for case in candidate.cases] if proof.case_bundle_hash else ["unknown"]
+        for journey in journeys:
+            strata[journey, job.scope, environment][job.assigned].append(row)
+
+    def summarize(group, journey=None):
+        return {provider: _metrics(rows, journey) for provider, rows in sorted(group.items())}
+
+    journey_ids, version_ids = {}, {}
+    breakdown = []
+    for (journey, scope, version), group in sorted(strata.items()):
+        journey_id = None if journey == "unknown" else journey_ids.setdefault(journey, len(journey_ids) + 1)
+        version_id = None if version == "unknown" else version_ids.setdefault(version, len(version_ids) + 1)
+        breakdown.append(Stratum(journey_id, scope, version_id, summarize(group, journey)))
+    providers = summarize(groups)
+    return ProviderReport(
+        until=snapshot.until, limit=snapshot.limit, providers=providers, strata=tuple(breakdown),
+        excluded=dict(sorted(excluded.items())), min_useful_effect=min_useful_effect,
+        effects=_effects(providers, min_useful_effect), first_created_at=first_created_at,
     )

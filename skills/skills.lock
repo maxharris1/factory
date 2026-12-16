@@ -580,7 +580,7 @@ factory:
   factory-builder/SKILL.md: d48ae837c74af69ff343c1da17d2aeb482662d993c1198d7adf6ac93cab125f1
   factory-qa/SKILL.md: e5b632ada2106ce7a1a52cfd6b8f99afe2e769538f694ca1d579b0b5dbfe6664
   factory-reviewer/SKILL.md: 3a72d3ce61dcf13ee01c75a24609541205f161ef3984af6808d35a187b6340d4
-  feed-ticket/SKILL.md: 1b2d59ad182026e5aa845701de893d30e95bbd12a0583806c75427405e1e1a13
+  feed-ticket/SKILL.md: cfa1a41b5d44ff4973bb54a7112d8207d55be6f2fae0b762aa6348b3247513d0
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: ef5b8bdd7f11fd914d4b0d401cc3752223d0315902a99abc25aad0fd6d1cf917
@@ -589,8 +589,8 @@ factory:
   headless-review/SKILL.md: d2dc95bedf1831153dc1262a224413f40bee51bc965604fe190e3eeedf43dd8d
   init-project/SKILL.md: f9e53b0239f54935e211feba7e140c143a57a02ccece5dffb5335dcb479e0bc7
   orchestrator/SKILL.md: 68f79a2bf1ee82a4cae1b09e4aa482da87041a068c4fb255da0c0580d416a43f
-  verify-factory/SKILL.md: 48cef5a6cb77735b3014ddd24f7fb0c08ee63c68ea4c101fb7472e8f9fb32e1a
-  verify-factory/browser_errors.py: 0d9daee3ebd281780056359f8d5323f09aef608121f5e1e804b4ac416c61f4dc
+  verify-factory/SKILL.md: 10859762af930de954277a70ccb02da2ad254ed40a50cbd5cd12305ab976e72c
+  verify-factory/browser_errors.py: b1cdcf98fefc74c5e09e0907106b3f591954fed2d0d85df61f88e15a1c911fab
   verify-factory/features/README.md: 04077256744871575a774e19ab4356e287b0e5366ef8376bc5ff5619bd0e6c4b
   verify-factory/features/cli-scratch-db.md: 348cf60d8df590d9739c5d90a20553c7fc1b88936c0bb290219057dae94396b9
   verify-factory/features/dashboard-backlog-gates.md: f6b0fdc2db6dd98ef216ff8247ac0fe97ab208016e51ff7db73d339632dc16ba

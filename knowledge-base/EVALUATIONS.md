@@ -32,6 +32,68 @@ A rerun preserves the earlier report. The replacement's creation time determines
 when it superseded that report. A null `superseded` means the snapshot cannot
 establish the timing. See the [cutoff and worker tests](../tests/test_qa_provider_eval.py).
 
+## How close together were QA launches?
+
+Pass a positive `launch_spacing_seconds` to [build_diagnosis](../lib/qa_lane_diagnosis.py).
+Each cloud provider counts accepted attempts starting in `[since, until)` once.
+Compare observed launch calls with all timed launches on that provider, including
+unaccepted calls. Equal times count as ties. A preceding call within the inclusive
+spacing makes a launch later in a group. With no such call and a complete lookback,
+a nearby following call makes it first. Isolation requires coverage on both sides.
+The [clock tests](../tests/test_qa_lane_diagnosis.py) distinguish incomplete windows
+from missing or conflicting launch times. Untimed peers can hide an association.
+
+## How reliable and accurate was the assigned provider?
+
+Use [provider_report](../lib/qa_provider_eval.py) with a frozen fixture or SQLite
+snapshot, audited [ClassifiedRun](../lib/eval_qa_attribution.py) records from the
+same cutoff, independent `ScenarioTruth` records and a minimum useful difference
+in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inputs.
+
+- Count a PASS or FAIL on assignment attempt one among known, launched head
+  assignments with a closed disposition. Exclude cancellations. Count clean,
+  complete evidence among those returns. Measure seconds from job creation to
+  the audited verdict. Track lost lane minutes and retries separately.
+- Match truth by project, run, head, base and immutable scenario. An omitted
+  variant is a coverage gap. Missing or conflicting truth stays unscored.
+  With known truth, missing proof counts against evidence-backed accuracy.
+- Divide measured spend, including retries, by fully correct first assignments
+  with measured cost. Keep unknown and estimated costs out of both counts.
+  Each journey slice includes its containing jobs, so use provider totals for
+  spend. Journey and environment numbers are local to the report.
+- Group observations by project and PR. Each 95% rate interval spans both the
+  Taylor interval and the Wilson interval using the Kish effective PR count.
+  Compare the difference of opposing bounds with the chosen minimum. These
+  pooled differences describe the sample. Check overlap and assignment before
+  drawing conclusions about a provider.
+
+## How much QA traffic should we plan for?
+
+Before the first eligible job, record the UTC freeze time, both runners, rate
+floors, noninferiority margin, minimum useful difference and planning assumptions
+with [`criteria_from_mapping`](../lib/qa_provider_eval.py). Save the criteria,
+their digest and the result of `prospective_sample_budget` together. The digest
+identifies the inputs. Keep the dated record to establish when they were fixed.
+
+Plan equal arms for two rates, first-assignment return and evidence-backed
+accuracy. For each baseline, use the minimum useful difference in the direction
+with higher variance. The two-sided normal calculation uses pooled variance
+under equality and separate variances under the alternative. Multiply the
+unrounded count by `1 + (mean_cluster_size - 1) * icc` to allow for correlation
+within a PR. Round assignments up, divide by mean assignments per PR and round
+up again. The [larger target](../tests/test_qa_provider_eval.py) sets the budget
+for each provider. Check that each metric has enough scored PRs in both arms.
+
+Run [`evaluate_exploration_retention`](../lib/qa_provider_eval.py) with the
+[saved digest](../docs/architecture/qa.md#frozen-qa-provider-evaluation).
+It recommends retaining exploration only when the digest, minimum useful
+effect and timing check out, both arms meet the budget and both exploration
+lower bounds meet their floors. For each rate, the lower bound on exploration minus baseline
+must also be at least the negative noninferiority margin. With valid, sufficient
+data, an upper bound below a requirement calls for holding exploration.
+Otherwise unresolved comparisons remain inconclusive. Routing stays a human
+decision.
+
 ## Which revision passed?
 
 [First-pass approval](../lib/eval_report.py) counts each reviewed PR once. If the

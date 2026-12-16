@@ -270,7 +270,15 @@ def test_an_act_that_returns_after_sign_out_does_not_hold_the_buttons_on_sign_in
 
 
 PARKED = {"state": "waiting-max", "wait": {"why": "qa-parked"}, "actions": ["answer", "waive-qa", "close", "hand-off"]}
-BLOCKED_RUN = {**SHOWN, "verdict": "BLOCKED", "reason": "No lane could boot the dashboard."}
+BLOCKED_RUN = {**SHOWN, "verdict": "BLOCKED", "reason": "No lane could boot the dashboard.", "scenarios": []}
+
+
+@needs_node
+def test_blocked_qa_cannot_offer_merge_ok_from_the_run_or_ticket_band(tmp_path: Path) -> None:
+    detail = {**SHOWN, "verdict": "BLOCKED", "reason": "Base lane timed out."}
+    _, opened = _held(tmp_path, detail=detail, then=(["click", {"cls": "tb-wait"}],))
+    assert [button[0] for button in opened["sign"]["buttons"]] == ["Request changes…", "Re-run QA"]
+    assert "ok" not in dict(opened["band"]["buttons"])
 
 
 def _cancelled(reason: str) -> dict:
