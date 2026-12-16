@@ -128,33 +128,78 @@ def test_ac1_unfinished_assignments_are_retained():
     assert result["cohort"]["assigned"]["pilot"] == result["cohort"]["unfinished"]["pilot"] == len(pilot_rows)
 
 
+def _check_pairing(result: dict) -> None:
+    units = _units(result)
+    for u, row in units.items():
+        if row["partner"] is None:
+            assert row["match"] in ("unmatched", "ineligible", "excluded"), u
+            continue
+        partner = units[row["partner"]]
+        assert row["match"] == partner["match"] == "matched", u
+        assert partner["partner"] == u and {row["arm"], partner["arm"]} == {"pilot", "comparison"}
+        assert (row if row["arm"] == "comparison" else partner)["exposure"] == "disabled"
+        assert row["cell"] == partner["cell"]
+    eligible = [row for row in units.values() if row["arm"] == "pilot" and not row["excluded"]]
+    paired = [row["unit"] for row in eligible if row["partner"] is not None]
+    assert result["cohort"]["match_coverage"] == {
+        "eligible": len(eligible), "matched": len(paired),
+        "unmatched": sorted(row["unit"] for row in eligible if row["partner"] is None),
+    }
+
+
 def test_ac1_match_coverage_shows_unmatched_units():
     result = _freeze(pilot.BUILTIN_BUNDLE)
     coverage = result["cohort"]["match_coverage"]
-    units = _units(result)
-    unmatched = [u for u, row in units.items() if row["arm"] == "pilot" and row["match"] == "unmatched"]
-    assert unmatched and coverage["unmatched"] == sorted(unmatched)
-    assert coverage["eligible"] == coverage["matched"] + len(unmatched)
-    assert 0 < coverage["matched"] < coverage["eligible"]
-    for u, row in units.items():
-        if row["match"] not in ("unmatched", "ineligible", "excluded"):
-            partner = units[row["match"]]
-            assert partner["match"] == u and {row["arm"], partner["arm"]} == {"pilot", "comparison"}
-            assert (row if row["arm"] == "comparison" else partner)["exposure"] == "disabled"
-            assert row["cell"] == partner["cell"]
+    assert coverage["unmatched"] and 0 < coverage["matched"] < coverage["eligible"]
+    _check_pairing(result)
+
+
+def _statuses(result: dict) -> list[tuple[str, str]]:
+    return sorted((row["arm"], row["match"]) for row in result["units"])
+
+
+def _rename(bundle: dict, old: str, new: str) -> dict:
+    bundle = copy.deepcopy(bundle)
+    for row in bundle["assignments"] + bundle["exclusions"]:
+        if row["unit"] == old:
+            row["unit"] = new
+    return bundle
+
+
+@pytest.mark.parametrize("name", ["unmatched", "matched", "excluded", "ineligible", "q-07"])
+@pytest.mark.parametrize("unit", ["c-01", "c-03", "c-04", "c-05", "p-01", "p-03", "p-05", "p-06"])
+def test_ac1_any_accepted_unit_id_keeps_pairing_and_coverage(unit, name):
+    base = _freeze(pilot.BUILTIN_BUNDLE)
+    result = _freeze(_rename(pilot.BUILTIN_BUNDLE, unit, name))
+    _check_pairing(result)
+    assert result["cohort"]["match_coverage"]["matched"] == base["cohort"]["match_coverage"]["matched"]
+    renamed, original = _units(result)[name], _units(base)[unit]
+    assert (renamed["arm"], renamed["exposure"], renamed["excluded"]) == (
+        original["arm"], original["exposure"], original["excluded"],
+    )
+    assert _statuses(result) == _statuses(base)
+
+
+def test_ac2_coverage_is_stable_across_reorder_and_replay():
+    bundle = _rename(pilot.BUILTIN_BUNDLE, "c-01", "unmatched")
+    base = _freeze(bundle)
+    shuffled = copy.deepcopy(bundle)
+    shuffled["assignments"].reverse()
+    shuffled["exclusions"].reverse()
+    assert _freeze(shuffled) == _freeze(copy.deepcopy(bundle)) == base
 
 
 def test_ac1_contaminated_comparison_never_serves_as_a_match():
     bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
-    matched = {u: row["match"] for u, row in _units(_freeze(bundle)).items()}
-    comparison = next(r for r in bundle["assignments"] if r["arm"] == "comparison" and matched[r["unit"]] != "unmatched")
-    partner = matched[comparison["unit"]]
+    partners = {u: row["partner"] for u, row in _units(_freeze(bundle)).items()}
+    comparison = next(r for r in bundle["assignments"] if r["arm"] == "comparison" and partners[r["unit"]])
+    partner = partners[comparison["unit"]]
     comparison["exposure"] = {"stage": "offered", "reason": "missing probe evidence", "head": None}
     result = _freeze(bundle)
     units = _units(result)
     assert units[comparison["unit"]]["exposure"] == "contaminated"
-    assert units[comparison["unit"]]["match"] == "ineligible"
-    assert comparison["unit"] not in {row["match"] for row in units.values()}
+    assert (units[comparison["unit"]]["match"], units[comparison["unit"]]["partner"]) == ("ineligible", None)
+    assert comparison["unit"] not in {row["partner"] for row in units.values()}
     assert result["cohort"]["match_coverage"]["matched"] == _freeze(pilot.BUILTIN_BUNDLE)["cohort"]["match_coverage"]["matched"] - 1
     assert partner in {u for u, row in units.items() if row["arm"] == "pilot"}
 
@@ -162,7 +207,7 @@ def test_ac1_contaminated_comparison_never_serves_as_a_match():
 def test_ac1_exclusions_are_listed_and_kept_out_of_matching():
     result = _freeze(pilot.BUILTIN_BUNDLE)
     excluded = [row for row in result["units"] if row["excluded"]]
-    assert excluded and all(row["match"] == "excluded" for row in excluded)
+    assert excluded and all((row["match"], row["partner"]) == ("excluded", None) for row in excluded)
     assert result["cohort"]["match_coverage"]["eligible"] == sum(
         row["arm"] == "pilot" and not row["excluded"] for row in result["units"]
     )
