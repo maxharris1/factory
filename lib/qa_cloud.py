@@ -1722,6 +1722,7 @@ class QaWorker:
                         repo=repo,
                         now=self.queue.now(),
                         budget_bytes=None if budget is None else budget * GIB,
+                        retention=entry.lifecycle_days * 86400.0,
                     )
             except Exception as exc:
                 self.log(f"qa recycle {repo}: {type(exc).__name__}: {exc}")
