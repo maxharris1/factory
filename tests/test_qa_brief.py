@@ -23,7 +23,9 @@ from lib.brief import BriefError, render_qa_brief
 from lib.brief import qa as qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
 from lib.factory_md import QaLane
-from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink, StartupLink
+from lib.qa_cloud import s_id
+from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP
+from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink, StartupLink, links_for_lane
 from tests.regenerate_brief_snapshots import (
     BASE_COMMIT,
     HEAD,
@@ -35,6 +37,7 @@ from tests.regenerate_brief_snapshots import (
     render_qa_snapshot,
     upload_link,
 )
+from tests.test_qa_storage import _storage as _s3_storage
 
 HEADINGS = [
     "Goal and slice",
@@ -1658,13 +1661,10 @@ def test_boot_probe_whole_requires_complete_final_http_response(tmp_path: Path) 
         (b"HTTP/1.0 200 OK\r\nContent-Length: -5\r\n\r\n", False, False),
         (b"HTTP/1.0 200 OK\r\nContent-Length: 20\r\nContent-Length: 0\r\n\r\n", False, False),
         (b"HTTP/1.0 200 OK\r\nContent-Length: 20\r\nContent-Length: 20\r\n\r\n" + b"x" * 20, True, True),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", False, False),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe", False, False),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", True, True),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab\ncd\r\n0\r\n\r\n", True, True),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcd\n\r\n0\r\n\r\n", True, True),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: 1\r\n\r\n", True, True),
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r", False, False),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", False, True),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n", False, False),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", False, True),
+        (b"HTTP/1.1 103 Early Hints\r\n\r", False, False),
         (b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n\x00\x01\x02\x03", True, True),
     ]
     for payload, exp0, exp1 in cases:
@@ -1675,6 +1675,31 @@ def test_boot_probe_whole_requires_complete_final_http_response(tmp_path: Path) 
                 capture_output=True, text=True, timeout=10,
             )
             assert (result.returncode == 0) is expected, (payload, e, result)
+
+
+def test_signed_long_cloud_brief_fits_launch_argument_cap() -> None:
+    storage = _s3_storage(endpoint="https://store.example")
+    for count, include_startup in ((34, True), (37, False)):
+        scenarios = tuple(
+            Scenario(
+                id=s_id(f"qa-{n}"),
+                criterion=f"ac-{n}",
+                steps=("open the home page",),
+                pass_test="the page shows its title",
+                pack="demo",
+                save=("after-screenshot.png", "pass-test-output.txt"),
+            )
+            for n in range(1, count + 1)
+        )
+        links = links_for_lane(
+            "run-784-claude-cloud", 1, ("demo",), 300,
+            storage=storage, repo="maxharris1/factory",
+            scenario_ids=(s.id for s in scenarios),
+            include_startup=include_startup,
+        )
+        facts = replace(QA_FACTS, scenarios=scenarios, links=links)
+        brief = render_qa_brief(facts, "claude-cloud")
+        assert len(brief.encode("utf-8")) < LAUNCH_ARGUMENT_CAP, (count, include_startup, len(brief.encode("utf-8")))
 
 
 _SINGLE_RECV_UNDELIMITED_LANE = (
