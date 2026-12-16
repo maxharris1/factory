@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "qa_scope_coverage.py"
+_spec = importlib.util.spec_from_file_location("qa_scope_coverage", SCRIPT)
+coverage = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(coverage)
+
+REPO = "maxharris1/factory"
+OTHER = "maxharris1/other"
+SINCE = datetime(2026, 12, 8, tzinfo=timezone.utc)
+UNTIL = datetime(2026, 12, 15, tzinfo=timezone.utc)
+LO, HI = SINCE.timestamp(), UNTIL.timestamp()
+SCHEMA = """
+CREATE TABLE qa_runs (
+    run_id TEXT PRIMARY KEY, repo TEXT NOT NULL, ticket_id TEXT NOT NULL, head TEXT NOT NULL,
+    patch_id TEXT, scope TEXT NOT NULL, runner TEXT NOT NULL, arm TEXT NOT NULL, job_id TEXT,
+    state TEXT NOT NULL, reason TEXT, comment_id TEXT, started_at REAL NOT NULL
+);
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY, repo TEXT NOT NULL, ticket_id TEXT NOT NULL, action TEXT NOT NULL,
+    recipient TEXT NOT NULL, source_comment_id TEXT NOT NULL, head TEXT, created_at REAL NOT NULL
+);
+"""
+
+
+def _head(n: int, prefix: str = "") -> str:
+    return (prefix + hashlib.sha1(str(n).encode()).hexdigest())[:40]
+
+
+class Snapshot:
+    def __init__(self, path: Path):
+        self.path = path
+        self.conn = sqlite3.connect(path)
+        self.conn.executescript(SCHEMA)
+        self.seq = 0
+        self.secrets: list[str] = []
+
+    def _id(self, kind: str) -> str:
+        self.seq += 1
+        value = f"{kind}-{self.seq:04d}-a1b2c3d4e5f6"
+        self.secrets.append(value)
+        return value
+
+    def decision(self, pr: int, head: str, at: float, *, repo: str = REPO, reason: str | None = "qa-not-required",
+                 arms: int = 1) -> None:
+        for arm in range(arms):
+            scope = "none" if reason is not None else "full"
+            self.conn.execute(
+                "INSERT INTO qa_runs VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 'reported', ?, ?, ?)",
+                (self._id("run"), repo, str(pr), head, scope, f"provider-{self._id('agent')}",
+                 "primary" if arm == 0 else "shootout", None if scope == "none" else self._id("job"),
+                 reason, self._id("comment"), at + arm),
+            )
+        self.secrets.append(head)
+
+    def ready(self, pr: int, head: str, at: float, *, repo: str = REPO) -> None:
+        self.conn.execute(
+            "INSERT INTO jobs VALUES (?, ?, ?, 'review', 'codex-bot', ?, ?, ?)",
+            (self._id("job"), repo, str(pr), self._id("comment"), head, at),
+        )
+        self.secrets.append(head)
+
+    def close(self) -> Path:
+        self.conn.commit()
+        self.conn.close()
+        return self.path
+
+
+def _report(path: Path, repo: str = REPO) -> dict:
+    return coverage.build_report(path, repo=repo, since=SINCE, until=UNTIL)
+
+
+def _frozen(tmp_path: Path) -> Snapshot:
+    snap = Snapshot(tmp_path / "factory.db")
+    snap.decision(1, _head(1), LO - 3600)
+    snap.decision(1, _head(1), LO + 60)
+    for i in range(84):
+        pr = 100 + i // 2
+        reason = ("qa-not-required", "qa-no-scenarios", None)[i % 3]
+        snap.decision(pr, _head(1000 + i), LO + i * 600, reason=reason, arms=2 if reason is None else 1)
+    for i in range(4):
+        snap.decision(300 + i, _head(2000 + i), HI + i)
+    snap.decision(400, _head(3000), LO + 10, repo=OTHER)
+    snap.decision(401, _head(3001), LO + 10, repo=OTHER.upper())
+    return snap
+
+
+def test_frozen_window_counts_each_head_once(tmp_path: Path) -> None:
+    report = _report(_frozen(tmp_path).close())
+
+    assert report["decisions"] == {"carried_in": 1, "in_window": 84, "after_window": 4}
+    assert report["categories"] == {"qa-no-scenarios": 28, "qa-not-required": 28, "run": 28}
+    heads = report["in_window_heads"]
+    assert len(heads) == len({(item["pr"], item["head"]) for item in heads}) == 84
+    assert "1" not in {item["pr"] for item in heads}
+
+
+def test_interval_is_half_open_and_full_head_distinguishes_shared_prefix(tmp_path: Path) -> None:
+    snap = Snapshot(tmp_path / "factory.db")
+    snap.decision(5, "abcdef0123" + "0" * 30, LO)
+    snap.decision(5, "abcdef0123" + "1" * 30, LO + 1)
+    snap.decision(6, _head(6), HI)
+    snap.decision(7, _head(7).upper(), LO + 2, repo=REPO.upper())
+
+    report = _report(snap.close())
+
+    assert report["decisions"] == {"carried_in": 0, "in_window": 3, "after_window": 1}
+
+
+def test_repeated_ready_same_head_one_expected_attempt(tmp_path: Path) -> None:
+    snap = Snapshot(tmp_path / "factory.db")
+    for offset in (0, 300, 900):
+        snap.ready(7, _head(7), LO + offset)
+    snap.ready(7, _head(8), LO + 1200)
+    snap.ready(9, _head(9), LO - 5)
+    snap.ready(9, _head(9), LO + 5)
+
+    report = _report(snap.close())
+
+    assert report["expected_attempts"] == {"carried_in": 1, "in_window": 2, "after_window": 0}
+
+
+@pytest.mark.parametrize("wal", [False, True])
+def test_snapshot_bytes_unchanged(tmp_path: Path, wal: bool) -> None:
+    path = _frozen(tmp_path).close()
+    writer = None
+    if wal:
+        writer = sqlite3.connect(path)
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute("UPDATE qa_runs SET reason = 'qa-no-scenarios' WHERE ticket_id = '300'")
+        writer.commit()
+        assert Path(f"{path}-wal").stat().st_size > 0
+    files = sorted(tmp_path.iterdir())
+    before = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+    try:
+        report = _report(path)
+    finally:
+        after = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(tmp_path.iterdir())}
+        if writer is not None:
+            writer.close()
+
+    assert after == before
+    assert report["decisions"]["in_window"] == 84
+
+
+def test_other_repo_excluded(tmp_path: Path) -> None:
+    path = _frozen(tmp_path).close()
+
+    other = _report(path, repo=OTHER)
+
+    assert other["decisions"] == {"carried_in": 0, "in_window": 2, "after_window": 0}
+    assert {item["pr"] for item in other["in_window_heads"]} == {"400", "401"}
+    assert {item["pr"] for item in _report(path)["in_window_heads"]}.isdisjoint({"400", "401"})
+
+
+def test_missing_tables_report_unavailable(tmp_path: Path) -> None:
+    path = tmp_path / "empty.db"
+    sqlite3.connect(path).close()
+
+    report = _report(path)
+
+    assert {report[k] for k in ("decisions", "categories", "in_window_heads", "expected_attempts")} == {"unavailable"}
+
+
+@pytest.mark.parametrize("fmt", ["json", "text"])
+def test_output_has_no_raw_identifiers(tmp_path: Path, capsys: pytest.CaptureFixture[str], fmt: str) -> None:
+    snap = _frozen(tmp_path)
+    snap.decision(500, _head(5000), LO + 30, reason="carried:" + "f" * 32)
+    for i in range(3):
+        snap.ready(500, _head(5000), LO + 40 + i)
+    secrets = snap.secrets + ["f" * 32]
+    path = snap.close()
+
+    code = coverage.main(["--project", REPO, "--db", str(path), "--since", "2026-12-08T00:00:00Z",
+                          "--until", "2026-12-15T00:00:00Z", "--format", fmt])
+    out = capsys.readouterr().out
+
+    assert code == 0
+    leaked = [secret for secret in secrets if secret in out]
+    assert leaked == []
+    assert "provider-" not in out
+    if fmt == "json":
+        report = json.loads(out)
+        assert report["categories"]["carried"] == 1
+        assert report["expected_attempts"]["in_window"] == 1
+        assert {len(item["head"]) for item in report["in_window_heads"]} == {10}
+    else:
+        assert "#500 " + _head(5000)[:10] + " carried" in out
