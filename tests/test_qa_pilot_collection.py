@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from lib import cli, qa_cloud, qa_exploration
+from lib import cli, linear_upload, qa_cloud, qa_evidence, qa_exploration
+from lib.brief.qa import AFTER_SCREENSHOT
+from lib.dispatch import qa as dispatch_qa
 from lib.factory_md import load_factory_md
 from lib.handoff import parse_comment
 from lib.orch_yml import load_orch_yml
@@ -59,9 +61,13 @@ def _enqueue_run(fx: _RuntimeHarness, **kwargs) -> dict:
     return detail
 
 
-def _report_run(fx: _RuntimeHarness, result: str) -> None:
+def _report_run(fx: _RuntimeHarness, header: dict) -> None:
     with fx.worker.queue.connect() as conn:
-        conn.execute("UPDATE qa_runs SET state = 'reported', result = ? WHERE run_id = ?", (result, _RUN_ID))
+        conn.execute(
+            "UPDATE qa_runs SET state = 'reported', result = ?, cause = ?, "
+            "comment_id = (SELECT handoff_comment_id FROM jobs WHERE id = qa_runs.job_id) WHERE run_id = ?",
+            (header["result"], header.get("cause"), _RUN_ID),
+        )
 
 
 def _run_detail(root: Path) -> dict:
@@ -69,6 +75,87 @@ def _run_detail(root: Path) -> dict:
         detail = read_qa_run_detail(conn, _RUN_ID, evidence_root=(root / "evidence").resolve())
     assert detail is not None
     return detail
+
+
+@pytest.mark.parametrize(("outcome", "expected"), [("verified", "PASS"), ("failed", "FAIL")])
+def test_advisory_artifacts_leave_required_outcomes_unchanged(
+    tmp_path: Path, server: str, page: _RowsPage, outcome: str, expected: str,
+) -> None:
+    def collect(root: Path, *, advisory: bool) -> dict:
+        root.mkdir()
+        with pytest.MonkeyPatch.context() as patch:
+            fx = _RuntimeHarness(root, patch, server, page)
+            detail = _enqueue_run(fx)
+            fx.worker.tick()
+            [head] = fx.rows()
+            folder = root / "worker-1"
+            result, files = fx.write_result(head, folder, outcome=outcome)
+            if advisory:
+                [launched] = fx.runners[head.runner].launched
+                fx.seed_lane(head.lane_id)
+                _run_delivered_command(launched.brief, folder)
+                (folder / "exploration" / AFTER_SCREENSHOT).write_bytes(b"optional screenshot")
+
+            required = {"result.json": result, **files}
+            for path, content in required.items():
+                assert (folder / path).read_bytes() == content
+            header, body = _finish_mandatory_result(fx, detail, head, folder, expected)
+            _report_run(fx, header)
+
+        rows = fx.rows()
+        decision = decide(rows, Detail.of(detail))
+        assert decision.cause == header.get("cause")
+        for row in rows:
+            assert row.attempt == 1
+            assert qa_cloud.rejection(row, row.result, fx.factory.qa.verify) is None
+        run = _run_detail(root)
+        with fx.worker.queue.connect() as conn:
+            status = dispatch_qa._status(conn, fx.repo, run["ticket_id"], detail["head"])
+            evidence_dir, visual = conn.execute("SELECT evidence_dir, visual FROM qa_runs").fetchone()
+        gate = dispatch_qa.decide_gate("APPROVE", status)
+        checked = dispatch_qa.decide_gate("APPROVE", status, checked=True)
+        if expected == "PASS":
+            assert isinstance(gate, dispatch_qa.CheckEvidence)
+            assert isinstance(checked, dispatch_qa.Proceed)
+        else:
+            assert isinstance(gate, dispatch_qa.FixFromQa)
+            assert checked == gate
+
+        run_folder = Path(evidence_dir)
+        lanes = [(row.lane_no, run_folder / f"lane-{row.lane_no}") for row in rows]
+        screenshots = qa_evidence.visual_evidence_files(run_folder)
+        uploads = tuple(pick.name for pick in linear_upload.subset(lanes).uploads)
+        assert visual == 1
+        assert screenshots == uploads == tuple(f"lane-{n}/s-1/{AFTER_SCREENSHOT}" for n, _ in lanes)
+
+        [block] = [part for part in body.split("\n\n") if part.startswith(_ADVISORY)]
+        exploration = run["evidence"].pop("exploratory")
+        if advisory:
+            assert "`selection-rapid-switch`" in block
+            [finding] = exploration["findings"]
+            assert finding["probe"] == "selection-rapid-switch"
+            assert (run_folder / "lane-1/exploration" / AFTER_SCREENSHOT).is_file()
+        else:
+            assert block == f"{_ADVISORY} no post-boot receipt"
+            assert exploration["findings"] == []
+
+        run.pop("started_at")
+        for lane in run["lanes"]:
+            for key in ("lane", "started_at", "finished_at", "elapsed_seconds"):
+                lane.pop(key)
+            lane["checkpoint_keys"] = sorted(lane["checkpoint_keys"].values())
+            lane["files"] = [item for item in lane["files"] if not item["path"].startswith("exploration/")]
+        return {
+            "required": required,
+            "stored": {path: (run_folder / "lane-1" / path).read_bytes() for path in required},
+            "report": body.replace(block, ""),
+            "decision": decision,
+            "gate": gate,
+            "run": run,
+        }
+
+    baseline = collect(tmp_path / "required", advisory=False)
+    assert collect(tmp_path / "with-advisory", advisory=True) == baseline
 
 
 @pytest.mark.parametrize(("case", "expected"), _UNTRUSTED_CASES, ids=[item[0] for item in _UNTRUSTED_CASES])
@@ -146,7 +233,7 @@ def test_untrusted_exploration_inputs_cannot_add_findings(
     assert "`unlisted-probe`" not in body
     assert not re.search(r"^- `[^`]+`$", block, re.M)
 
-    _report_run(fx, fields["result"])
+    _report_run(fx, fields)
     run = _run_detail(tmp_path)
     assert run["verdict"] == control_header["result"]
     assert [scenario["result"] for scenario in run["scenarios"]] == ["verified"]
@@ -327,7 +414,7 @@ def _restart_and_collect(
     assert len(fx.posted) == 1
     _, body = fx.posted[0]
     header = parse_comment(body).as_dict()
-    _report_run(fx, header["result"])
+    _report_run(fx, header)
     assert header["result"] == "PASS"
     assert decide(fx.rows(), Detail.of(detail)).result == "PASS"
     [block] = [part for part in body.split("\n\n") if "Exploratory observations" in part]
