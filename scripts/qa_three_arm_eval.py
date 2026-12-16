@@ -36,6 +36,7 @@ ATTEMPT_DISPOSITIONS = (
 )
 OUTCOMES = ("no-run", *ATTEMPT_DISPOSITIONS)
 INCOMPLETE_OUTCOMES = ("active", "missing-observation")
+SERVICE_DISPOSITIONS = ("returned", "timeout")
 
 
 def _fraction(value: object, field: str) -> float:
@@ -528,6 +529,15 @@ class TrialBudget:
 
 
 @dataclass(frozen=True)
+class Exposure:
+    assigned: int
+    intended_service: int
+    usable_evidence: int
+    unknown_evidence: int
+    invalid_evidence: int
+
+
+@dataclass(frozen=True)
 class ComparisonResult:
     treatment: str
     control: str
@@ -538,6 +548,7 @@ class ComparisonResult:
     reasons: tuple[str, ...]
     confirmed_effect: Effect | None
     possible_effect: Effect | None
+    exposure: dict[str, Exposure]
 
 
 @dataclass(frozen=True)
@@ -608,12 +619,23 @@ def _adjusted_interval(ci: ClusterInterval, alpha: float) -> ClusterInterval:
     )
 
 
-def _uncredited_fallbacks(arm: str, tickets: Sequence[Ticket]) -> int:
-    return sum(
-        any(attempt.served not in (None, arm) for attempt in ticket.attempts)
-        and not (ticket.first_return is not None and ticket.first_return.served == arm)
-        for ticket in tickets
-    )
+def _exposure(tickets: Sequence[Ticket]) -> Exposure:
+    served = usable = unknown = invalid = 0
+    for ticket in tickets:
+        first = ticket.attempts[0] if ticket.attempts else None
+        if first is None or first.served != ticket.assigned or first.disposition not in SERVICE_DISPOSITIONS:
+            continue
+        served += 1
+        if first.disposition != "returned":
+            continue
+        grade = ticket.independent_grade
+        if first.evidence_ok is False or (grade is not None and not grade.evidence_ok):
+            invalid += 1
+        elif first.result is not None and (first.evidence_ok or grade is not None):
+            usable += 1
+        else:
+            unknown += 1
+    return Exposure(len(tickets), served, usable, unknown, invalid)
 
 
 def _upper_interval(base: ClusterInterval, extra_wins: int, alpha: float) -> ClusterInterval:
@@ -686,16 +708,17 @@ def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
         shared_blockers.add("drifted")
 
     unaudited_by_arm = {arm: _unaudited_possible(arm, live_by_arm[arm]) for arm in ARMS}
+    exposure_by_arm = {arm: _exposure(live_by_arm[arm]) for arm in ARMS}
+    unserved_by_arm = {arm: exp.assigned - exp.intended_service for arm, exp in exposure_by_arm.items()}
     alpha = budget.alpha_per_comparison
     control_arm = reconciled.live.arms[criteria.control]
     control_confirmed = _adjusted_interval(control_arm.score.verified_yield.confirmed, alpha)
     control_possible = _upper_interval(
         control_arm.score.verified_yield.possible, unaudited_by_arm[criteria.control], alpha,
     )
-    control_fb_upper = _upper_interval(
+    control_exposed_upper = _upper_interval(
         control_arm.score.verified_yield.possible,
-        unaudited_by_arm[criteria.control] + _uncredited_fallbacks(criteria.control, live_by_arm[criteria.control]),
-        alpha,
+        unaudited_by_arm[criteria.control] + unserved_by_arm[criteria.control], alpha,
     )
 
     comparisons: dict[str, ComparisonResult] = {}
@@ -705,10 +728,9 @@ def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
         treatment_possible = _upper_interval(
             treatment_arm.score.verified_yield.possible, unaudited_by_arm[treatment], alpha,
         )
-        treatment_fb_upper = _upper_interval(
+        treatment_exposed_upper = _upper_interval(
             treatment_arm.score.verified_yield.possible,
-            unaudited_by_arm[treatment] + _uncredited_fallbacks(treatment, live_by_arm[treatment]),
-            alpha,
+            unaudited_by_arm[treatment] + unserved_by_arm[treatment], alpha,
         )
 
         confirmed_effect = (
@@ -724,8 +746,7 @@ def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
 
         blockers = set(shared_blockers)
         for arm_name, arm_rec in ((treatment, treatment_arm), (criteria.control, control_arm)):
-            intended = arm_rec.assigned - arm_rec.fallbacks
-            if intended < budget.tickets_per_arm:
+            if exposure_by_arm[arm_name].intended_service < budget.tickets_per_arm:
                 blockers.add("under-budget")
                 if arm_rec.fallbacks > 0:
                     blockers.add("provider-swap")
@@ -747,15 +768,20 @@ def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
         }
         if len(grade_completions) > 1:
             blockers.add("unverified")
-        if treatment_arm.fallbacks or control_arm.fallbacks:
-            fb_completions = {
+        if unserved_by_arm[treatment] or unserved_by_arm[criteria.control]:
+            exposure_completions = {
                 base_verdict,
-                _classify_pair(treatment_fb_upper, control_fb_upper, treatment, criteria.control, criteria.min_useful_effect),
-                _classify_pair(treatment_confirmed, control_fb_upper, treatment, criteria.control, criteria.min_useful_effect),
-                _classify_pair(treatment_fb_upper, control_confirmed, treatment, criteria.control, criteria.min_useful_effect),
+                _classify_pair(treatment_exposed_upper, control_exposed_upper, treatment, criteria.control,
+                               criteria.min_useful_effect),
+                _classify_pair(treatment_confirmed, control_exposed_upper, treatment, criteria.control,
+                               criteria.min_useful_effect),
+                _classify_pair(treatment_exposed_upper, control_confirmed, treatment, criteria.control,
+                               criteria.min_useful_effect),
             }
-            if len(fb_completions) > 1:
-                blockers.update(("provider-swap", "unverified"))
+            if len(exposure_completions) > 1:
+                blockers.add("unexposed")
+                if treatment_arm.fallbacks or control_arm.fallbacks:
+                    blockers.add("provider-swap")
 
         if blockers:
             verdict, favors, reasons = "inconclusive", None, tuple(sorted(blockers))
@@ -773,6 +799,7 @@ def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
             reasons=reasons,
             confirmed_effect=confirmed_effect,
             possible_effect=possible_effect,
+            exposure={arm: exposure_by_arm[arm] for arm in sorted((treatment, criteria.control))},
         )
 
     if any(comp.verdict == "inconclusive" for comp in comparisons.values()):

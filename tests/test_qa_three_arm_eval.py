@@ -1,3 +1,4 @@
+import copy
 import json
 import math
 import subprocess
@@ -611,6 +612,152 @@ def test_unaudited_bounds_stay_decisive_when_outcome_cannot_flip():
     assert (report.comparisons["gemini"].verdict, report.comparisons["gemini"].favors) == ("no-difference", None)
 
 
+def _live(raw, arm):
+    return [ticket for ticket in raw["tickets"] if ticket["stream"] == "live" and ticket["assigned"] == arm]
+
+
+def _equal_performance_cohort(case="intact"):
+    raw = _powered_cohort(cursor_correct=114, claude_correct=84, gemini_correct=84)
+    claude = _live(raw, "claude")
+    if case == "no-run":
+        for ticket in claude:
+            ticket["attempts"], ticket["grade"] = [], None
+    for ticket in claude[1:] if case.startswith("one-audited") else ():
+        first = ticket["attempts"][0]
+        if case == "one-audited-unblinded":
+            ticket["grade"]["blinded"] = False
+            continue
+        ticket["grade"] = None
+        if case == "one-audited-no-verdict":
+            first["result"] = None
+        elif case == "one-audited-invalid":
+            first["evidence_ok"] = False
+        elif case == "one-audited-awaiting-grade":
+            first["evidence_ok"] = True
+    return raw
+
+
+def _resolve_unknowns(raw, arm, win):
+    raw = copy.deepcopy(raw)
+    for index, ticket in enumerate(raw["tickets"]):
+        if ticket["stream"] != "live" or ticket["assigned"] != arm:
+            continue
+        first = ticket["attempts"][0] if ticket["attempts"] else {}
+        observed = ((ticket.get("grade") or {}).get("blinded") or first.get("evidence_ok") is False
+                    or first.get("result") == "PASS")
+        if not observed:
+            row = _judged(ticket["ticket"], arm, True, "FAIL")
+            if not win:
+                row["attempts"][0]["evidence_ok"] = False
+            raw["tickets"][index] = row
+    return raw
+
+
+def _verdicts(raw):
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw))
+    return {arm: (c.verdict, c.favors) for arm, c in report.comparisons.items()}
+
+
+@pytest.mark.parametrize("case, verdict, reasons, exposure", [
+    ("intact", ("no-difference", None), (), (90, 90, 90, 0, 0)),
+    ("no-run", ("inconclusive", None), ("under-budget", "unexposed"), (90, 0, 0, 0, 0)),
+    ("one-audited", ("inconclusive", None), ("unverified",), (90, 90, 1, 89, 0)),
+    ("one-audited-no-verdict", ("inconclusive", None), ("unverified",), (90, 90, 1, 89, 0)),
+    ("one-audited-unblinded", ("inconclusive", None), ("unverified",), (90, 90, 1, 89, 0)),
+    ("one-audited-awaiting-grade", ("inconclusive", None), ("unverified",), (90, 90, 90, 0, 0)),
+    ("one-audited-invalid", ("difference", "alternative"), (), (90, 90, 1, 0, 89)),
+])
+def test_claude_reproductions_need_observed_exposure_and_evidence(case, verdict, reasons, exposure):
+    raw = _equal_performance_cohort(case)
+
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw), frozen_digest=three_arm.criteria_digest(
+        three_arm.cohort_from_mapping(raw).criteria))
+
+    claude = report.live.arms["claude"]
+    assert (claude.assigned, claude.assigned_share, claude.within_drift) == (90, 0.3, True)
+    for treatment, comparison in report.comparisons.items():
+        favors = treatment if verdict[1] == "alternative" else verdict[1]
+        assert (comparison.verdict, comparison.favors, comparison.reasons) == (verdict[0], favors, reasons)
+        seen = comparison.exposure["claude"]
+        assert (seen.assigned, seen.intended_service, seen.usable_evidence, seen.unknown_evidence,
+                seen.invalid_evidence) == exposure
+        assert comparison.exposure[treatment].intended_service == comparison.exposure[treatment].assigned
+    if verdict[0] == "inconclusive":
+        assert _verdicts(_resolve_unknowns(raw, "claude", True)) != _verdicts(_resolve_unknowns(raw, "claude", False))
+    else:
+        assert _verdicts(_resolve_unknowns(raw, "claude", True)) == _verdicts(raw)
+        assert _verdicts(_resolve_unknowns(raw, "claude", False)) == _verdicts(raw)
+
+
+@pytest.mark.parametrize("unserved", [
+    pytest.param([], id="no-run"),
+    pytest.param([{"served": None, "disposition": "cancelled", "cost_usd": 0.1}], id="cancelled-before-service"),
+    pytest.param([{"served": None, "disposition": "launch-failed", "cost_usd": 0.0}], id="launch-failed"),
+    pytest.param([{"served": "cursor", "disposition": "returned", "cost_usd": 0.5, "result": "FAIL"}],
+                 id="fallback"),
+    pytest.param([{"served": "claude", "disposition": "timeout", "cost_usd": 0.8}], id="accepted-timeout"),
+])
+@pytest.mark.parametrize("returned", [0, 1, 90])
+def test_only_accepted_intended_service_counts_as_exposure(unserved, returned):
+    raw = _equal_performance_cohort()
+    for ticket in _live(raw, "claude")[returned:]:
+        ticket["attempts"], ticket["grade"] = [dict(attempt) for attempt in unserved], None
+    timeout = bool(unserved) and unserved[0]["disposition"] == "timeout"
+
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw))
+
+    claude = report.live.arms["claude"]
+    outcome = unserved[0]["disposition"] if unserved else "no-run"
+    assert (claude.assigned, claude.assigned_share, claude.attempts) == (90, 0.3, returned + (90 - returned) * len(unserved))
+    assert (claude.outcomes["returned"], claude.outcomes[outcome]) == (
+        (90, 90) if outcome == "returned" else (returned, 90 - returned))
+    assert claude.cost_usd == pytest.approx(0.75 * returned + (90 - returned) * sum(
+        a["cost_usd"] for a in unserved))
+    assert claude.fallbacks == (90 - returned if unserved and unserved[0]["served"] == "cursor" else 0)
+    service = 90 if timeout else returned
+    for treatment, comparison in report.comparisons.items():
+        assert comparison.exposure["claude"].intended_service == service
+        if returned == 90:
+            assert (comparison.verdict, comparison.reasons) == ("no-difference", ())
+        elif timeout:
+            assert (comparison.verdict, comparison.favors, comparison.reasons) == ("difference", treatment, ())
+        else:
+            assert comparison.verdict == "inconclusive"
+            assert {"under-budget", "unexposed"} <= set(comparison.reasons)
+
+
+@pytest.mark.parametrize("arm", ["claude", "cursor", "gemini"])
+def test_one_arm_exposure_deficit_above_budget_cannot_flip_a_verdict(arm):
+    raw = _equal_performance_cohort()
+    for ticket in _live(raw, arm)[:16]:
+        ticket["attempts"], ticket["grade"] = [], None
+
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw))
+
+    assert report.live.arms[arm].outcomes["no-run"] == 16
+    for treatment, comparison in report.comparisons.items():
+        if arm in comparison.exposure:
+            assert comparison.exposure[arm].intended_service == report.live.arms[arm].assigned - 16
+            assert comparison.exposure[arm].intended_service >= report.budget.tickets_per_arm
+            assert (comparison.verdict, comparison.reasons) == ("inconclusive", ("unexposed",))
+        else:
+            assert (comparison.verdict, comparison.reasons) == ("no-difference", ())
+
+
+@pytest.mark.parametrize("claude_correct, cursor_correct, favors", [
+    (90, 50, "claude"), (45, 114, "cursor"),
+])
+def test_known_differences_stay_decisive_in_both_directions(claude_correct, cursor_correct, favors):
+    raw = _powered_cohort(cursor_correct=cursor_correct, claude_correct=claude_correct,
+                          gemini_correct=claude_correct)
+
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw))
+
+    cursor = report.comparisons["cursor"]
+    assert (cursor.verdict, cursor.favors, cursor.reasons) == ("difference", favors, ())
+    assert (report.comparisons["gemini"].verdict, report.comparisons["gemini"].reasons) == ("no-difference", ())
+
+
 def _swap_arms(value, mapping):
     if isinstance(value, str):
         return mapping.get(value, value)
@@ -635,10 +782,13 @@ def _normalize_swapped_report(payload, mapping):
     return mapped
 
 
-def test_relabeling_arms_permutes_report():
+@pytest.mark.parametrize("unserved", [0, 20])
+def test_relabeling_arms_permutes_report(unserved):
     swap = {"cursor": "gemini", "gemini": "cursor"}
     raw = _powered_cohort(cursor_correct=114, claude_correct=45, gemini_correct=80)
     raw["tickets"][0]["requested"] = "gemini"
+    for ticket in _live(raw, "gemini")[:unserved]:
+        ticket["attempts"], ticket["grade"] = [], None
     swapped = {
         "criteria": {
             **raw["criteria"],
@@ -820,8 +970,11 @@ def test_all_claude_fallbacks_stay_inconclusive_even_above_budget(scale, graded)
         "claude": 1, "cursor": 1, "gemini": 1,
     }
     assert report.conclusion.status == "insufficient-evidence"
-    for comparison in report.comparisons.values():
+    for treatment, comparison in report.comparisons.items():
         assert comparison.verdict == "inconclusive"
+        assert {"provider-swap", "unexposed"} <= set(comparison.reasons)
+        assert comparison.exposure[treatment].intended_service == 0
+        assert comparison.exposure["claude"].intended_service == 30 * scale
 
 
 def test_report_cli_reports_insufficient_evidence_on_synthetic_and_checks_frozen_digest(tmp_path):
