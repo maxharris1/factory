@@ -27,7 +27,8 @@ quietly change the cohort it is judged on. An invalid bundle exits 2 with
 every field below. Input order does not matter: assignments and exclusions
 are sorted by unit and timestamps are normalised to UTC.
 
-- Timestamps keep up to microsecond precision; a finer one is refused.
+- Timestamps keep up to microsecond precision; a finer one is refused,
+  whether its fraction follows a point or a comma.
 - `pilot_bounds` and `comparison_bounds` are half-open UTC windows. The
   comparison window must end by the time the pilot starts, and every
   assignment must fall inside its own arm's window.

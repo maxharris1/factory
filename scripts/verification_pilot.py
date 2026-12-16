@@ -42,7 +42,7 @@ THRESHOLDS = (
 )
 UNIT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 HEAD = re.compile(r"[0-9a-f]{40}")
-OVERPRECISE = re.compile(r"\.\d{7,}")
+OVERPRECISE = re.compile(r"[.,]\d{7,}")
 
 
 @dataclass(frozen=True)

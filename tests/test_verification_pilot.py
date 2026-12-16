@@ -237,12 +237,30 @@ def test_ac1_subsecond_bounds_keep_their_precision(capsys, tmp_path):
     assert code == 2 and out == "" and "outside the pilot bounds" in err
 
 
-@pytest.mark.parametrize("stamp", ["2026-11-03T10:00:00.1234567Z", "2026-11-03T10:00:00.000000001+00:00"])
+@pytest.mark.parametrize("stamp", [
+    "2026-11-03T10:00:00.1234567Z", "2026-11-03T10:00:00.000000001+00:00",
+    "2026-11-03T10:00:00,1234567Z", "2026-11-03T10:00:00,000000001+00:00",
+])
 def test_ac1_unsupported_timestamp_precision_is_refused(capsys, tmp_path, stamp):
     bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
     bundle["assignments"][0]["assigned_at"] = stamp
     code, out, err = _run(capsys, "freeze", "--bundle", _write(tmp_path, bundle))
     assert code == 2 and out == "" and err.startswith("invalid bundle")
+
+
+@pytest.mark.parametrize("separator", [".", ","])
+def test_ac1_overprecise_bound_and_finish_are_refused_for_either_separator(capsys, tmp_path, separator):
+    base = _freeze(pilot.BUILTIN_BUNDLE)["protocol_digest"]
+    bounds = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    bounds["pilot_bounds"]["end"] = f"2026-12-01T00:00:00{separator}0000001Z"
+    code, out, err = _run(capsys, "freeze", "--bundle", _write(tmp_path, bounds), "--digest", base)
+    assert (code, out, err) == (2, "", "invalid bundle: pilot_bounds.end is finer than microseconds\n")
+    finish = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    next(r for r in finish["assignments"] if r["unit"] == "p-05")["finished_at"] = (
+        f"2026-12-15T00:00:00{separator}0000001Z"
+    )
+    code, out, err = _run(capsys, "freeze", "--bundle", _write(tmp_path, finish))
+    assert (code, out) == (2, "") and "finished_at is finer than microseconds" in err
 
 
 def test_ac1_work_finished_after_cutoff_counts_as_unfinished():
