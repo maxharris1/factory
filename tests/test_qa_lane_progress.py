@@ -296,18 +296,27 @@ def test_corrupt_or_foreign_file_starts_empty(tmp_path: Path, payload: str) -> N
 def test_boot_and_doctor_always_unknown() -> None:
     attempt = _attempt()
     stages_seen: set[str] = set()
+    legacy_milestones = (
+        Milestone.LAUNCH_CALLED,
+        Milestone.RUNNER_ACCEPTED,
+        Milestone.FIRST_ACTIVITY,
+        Milestone.CHECKPOINT,
+        Milestone.BUNDLE,
+    )
 
     for activity_observable in (True, False):
         progress = LaneProgress(attempt=attempt, activity_observable=activity_observable)
         diagnosis = diagnose(progress)
         stages_seen.add(diagnosis.stage)
+        assert diagnosis.intervals["checkout"] == "unknown:not-reported"
         assert diagnosis.intervals["boot"] == "unknown:not-reported"
         assert diagnosis.intervals["doctor"] == "unknown:not-reported"
 
-        for idx, milestone in enumerate(Milestone, start=1):
+        for idx, milestone in enumerate(legacy_milestones, start=1):
             progress = observe(progress, attempt, milestone, float(idx * 10))
             diagnosis = diagnose(progress)
             stages_seen.add(diagnosis.stage)
+            assert diagnosis.intervals["checkout"] == "unknown:not-reported"
             assert diagnosis.intervals["boot"] == "unknown:not-reported"
             assert diagnosis.intervals["doctor"] == "unknown:not-reported"
 
@@ -414,6 +423,7 @@ def test_full_lifecycle_intervals_and_allowlist(tmp_path: Path) -> None:
         "accept→activity": 5.5,
         "activity→checkpoint": 15.0,
         "checkpoint→bundle": 7.5,
+        "checkout": "unknown:not-reported",
         "boot": "unknown:not-reported",
         "doctor": "unknown:not-reported",
     }
@@ -595,6 +605,412 @@ def test_observer_is_sticky(tmp_path: Path) -> None:
     assert saved_same_ms.observer == "unavailable"
     assert saved_same_ms.observed == {Milestone.RUNNER_ACCEPTED: 10.0}
     assert json.loads(recorder.path_for(same_ms_attempt).read_text(encoding="utf-8"))["observer"] == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("runner", "activity_observable"),
+    [
+        ("cursor-cloud", True),
+        ("cursor-cloud", False),
+        ("claude-cloud", False),
+    ],
+    ids=["cursor-full", "cursor-private", "claude-cloud"],
+)
+@pytest.mark.parametrize(
+    ("stop_at", "expected_stage", "expected_intervals"),
+    [
+        (
+            Milestone.RUNNER_ACCEPTED,
+            None,
+            {
+                "launch→accept": 4.0,
+                "checkpoint→bundle": "unknown:not-reached",
+                "checkout": "unknown:not-reported",
+                "boot": "unknown:not-reported",
+                "doctor": "unknown:not-reported",
+            },
+        ),
+        (
+            Milestone.CHECKOUT_STARTED,
+            "checkout-in-progress",
+            {
+                "launch→accept": 4.0,
+                "accept→activity": 6.0,
+                "activity→checkpoint": "unknown:not-reached",
+                "checkpoint→bundle": "unknown:not-reached",
+                "checkout": "unknown:not-reached",
+                "boot": "unknown:not-reached",
+                "doctor": "unknown:not-reached",
+            },
+        ),
+        (
+            Milestone.CHECKOUT_DONE,
+            "checkout-without-boot",
+            {
+                "launch→accept": 4.0,
+                "accept→activity": 6.0,
+                "activity→checkpoint": "unknown:not-reached",
+                "checkpoint→bundle": "unknown:not-reached",
+                "checkout": 7.5,
+                "boot": "unknown:not-reached",
+                "doctor": "unknown:not-reached",
+            },
+        ),
+        (
+            Milestone.BOOT_STARTED,
+            "boot-without-ready",
+            {
+                "launch→accept": 4.0,
+                "accept→activity": 6.0,
+                "activity→checkpoint": "unknown:not-reached",
+                "checkpoint→bundle": "unknown:not-reached",
+                "checkout": 7.5,
+                "boot": "unknown:not-reached",
+                "doctor": "unknown:not-reached",
+            },
+        ),
+        (
+            Milestone.APP_READY,
+            "ready-without-doctor",
+            {
+                "launch→accept": 4.0,
+                "accept→activity": 6.0,
+                "activity→checkpoint": "unknown:not-reached",
+                "checkpoint→bundle": "unknown:not-reached",
+                "checkout": 7.5,
+                "boot": 5.5,
+                "doctor": "unknown:not-reached",
+            },
+        ),
+        (
+            Milestone.DOCTOR_FAILED,
+            "doctor-failed",
+            {
+                "launch→accept": 4.0,
+                "accept→activity": 6.0,
+                "activity→checkpoint": "unknown:not-reached",
+                "checkpoint→bundle": "unknown:not-reached",
+                "checkout": 7.5,
+                "boot": 5.5,
+                "doctor": 4.5,
+            },
+        ),
+        (
+            Milestone.DOCTOR_PASSED,
+            "doctor-without-checkpoint",
+            {
+                "launch→accept": 4.0,
+                "accept→activity": 6.0,
+                "activity→checkpoint": "unknown:not-reached",
+                "checkpoint→bundle": "unknown:not-reached",
+                "checkout": 7.5,
+                "boot": 5.5,
+                "doctor": 6.5,
+            },
+        ),
+        (
+            Milestone.CHECKPOINT,
+            "checkpoint-without-bundle",
+            {
+                "launch→accept": 4.0,
+                "accept→activity": 6.0,
+                "activity→checkpoint": 35.0,
+                "checkpoint→bundle": "unknown:not-reached",
+                "checkout": 7.5,
+                "boot": 5.5,
+                "doctor": 6.5,
+            },
+        ),
+        (
+            Milestone.BUNDLE,
+            "handover-complete",
+            {
+                "launch→accept": 4.0,
+                "accept→activity": 6.0,
+                "activity→checkpoint": 35.0,
+                "checkpoint→bundle": 6.0,
+                "checkout": 7.5,
+                "boot": 5.5,
+                "doctor": 6.5,
+            },
+        ),
+    ],
+    ids=[
+        "before-first-action",
+        "checkout-in-progress",
+        "checkout-without-boot",
+        "boot-without-ready",
+        "ready-without-doctor",
+        "doctor-failed",
+        "doctor-without-checkpoint",
+        "checkpoint-without-bundle",
+        "handover-complete",
+    ],
+)
+def test_startup_boundaries_stages_and_intervals(
+    runner: str,
+    activity_observable: bool,
+    stop_at: Milestone,
+    expected_stage: str | None,
+    expected_intervals: dict[str, float | str],
+) -> None:
+    attempt = _attempt(runner=runner)
+    progress = LaneProgress(attempt=attempt, activity_observable=activity_observable)
+    sequence = (
+        (Milestone.LAUNCH_CALLED, 10.0),
+        (Milestone.RUNNER_ACCEPTED, 14.0),
+        (Milestone.FIRST_ACTIVITY, 20.0),
+        (Milestone.CHECKOUT_STARTED, 22.0),
+        (Milestone.CHECKOUT_DONE, 29.5),
+        (Milestone.BOOT_STARTED, 31.0),
+        (Milestone.APP_READY, 36.5),
+        (Milestone.DOCTOR_FAILED, 41.0),
+        (Milestone.DOCTOR_PASSED, 43.0),
+        (Milestone.CHECKPOINT, 55.0),
+        (Milestone.BUNDLE, 61.0),
+    )
+    for milestone, ts in sequence:
+        if milestone is Milestone.DOCTOR_FAILED and stop_at is not Milestone.DOCTOR_FAILED:
+            continue
+        progress = observe(progress, attempt, milestone, ts)
+        if milestone is stop_at:
+            break
+
+    diagnosis = diagnose(progress)
+    if expected_stage is None:
+        stage = "accepted-without-activity" if activity_observable else "accepted-without-checkpoint"
+        activity_unknown = "unknown:not-reached" if activity_observable else "unknown:not-observable"
+        expected = {
+            **expected_intervals,
+            "accept→activity": activity_unknown,
+            "activity→checkpoint": activity_unknown,
+        }
+    else:
+        stage = expected_stage
+        expected = expected_intervals
+
+    assert diagnosis.stage == stage
+    assert diagnosis.intervals == expected
+
+
+def test_startup_doctor_failure_and_recovery_monotonic() -> None:
+    attempt = _attempt(runner="claude-cloud")
+    progress = LaneProgress(attempt=attempt, activity_observable=False)
+    for milestone, ts in (
+        (Milestone.LAUNCH_CALLED, 1.0),
+        (Milestone.RUNNER_ACCEPTED, 3.0),
+        (Milestone.FIRST_ACTIVITY, 5.0),
+        (Milestone.CHECKOUT_STARTED, 6.0),
+        (Milestone.CHECKOUT_DONE, 9.0),
+        (Milestone.BOOT_STARTED, 10.0),
+        (Milestone.APP_READY, 15.0),
+        (Milestone.DOCTOR_FAILED, 18.5),
+    ):
+        progress = observe(progress, attempt, milestone, ts)
+
+    failed_diag = diagnose(progress)
+    assert failed_diag.stage == "doctor-failed"
+    assert failed_diag.intervals["doctor"] == 3.5
+
+    recovered = observe(progress, attempt, Milestone.DOCTOR_PASSED, 24.0)
+    recovered_diag = diagnose(recovered)
+    assert recovered_diag.stage == "doctor-without-checkpoint"
+    assert recovered_diag.intervals["doctor"] == 9.0
+    assert recovered.observed[Milestone.DOCTOR_FAILED] == 18.5
+    assert recovered.observed[Milestone.DOCTOR_PASSED] == 24.0
+
+    after_late_fail = observe(recovered, attempt, Milestone.DOCTOR_FAILED, 30.0)
+    assert after_late_fail == recovered
+
+    skipped_pass = observe(progress, attempt, Milestone.CHECKPOINT, 40.0)
+    skipped_diag = diagnose(skipped_pass)
+    assert skipped_diag.stage == "checkpoint-without-bundle"
+    assert skipped_diag.intervals["doctor"] == "unknown:implied"
+    assert skipped_diag.intervals["boot"] == 5.0
+    assert skipped_diag.intervals["checkout"] == 3.0
+
+
+def test_startup_unknown_reasons_and_observer_states() -> None:
+    attempt = _attempt(runner="claude-cloud")
+
+    legacy = LaneProgress(attempt=attempt, activity_observable=False)
+    legacy = observe(legacy, attempt, Milestone.RUNNER_ACCEPTED, 10.0)
+    legacy = observe(legacy, attempt, Milestone.CHECKPOINT, 30.0)
+    legacy_diag = diagnose(legacy)
+    assert legacy_diag.intervals["checkout"] == "unknown:not-reported"
+    assert legacy_diag.intervals["boot"] == "unknown:not-reported"
+    assert legacy_diag.intervals["doctor"] == "unknown:not-reported"
+    assert legacy_diag.intervals["accept→activity"] == "unknown:not-observable"
+    assert legacy_diag.intervals["activity→checkpoint"] == "unknown:not-observable"
+
+    implied = LaneProgress(attempt=attempt, activity_observable=False)
+    for milestone, ts in (
+        (Milestone.FIRST_ACTIVITY, 12.0),
+        (Milestone.CHECKOUT_DONE, 18.0),
+        (Milestone.APP_READY, 25.0),
+        (Milestone.DOCTOR_PASSED, 28.0),
+    ):
+        implied = observe(implied, attempt, milestone, ts)
+    implied_diag = diagnose(implied)
+    assert implied_diag.stage == "doctor-without-checkpoint"
+    assert implied_diag.intervals["accept→activity"] == "unknown:implied"
+    assert implied_diag.intervals["activity→checkpoint"] == "unknown:not-reached"
+    assert implied_diag.intervals["checkout"] == "unknown:implied"
+    assert implied_diag.intervals["boot"] == "unknown:implied"
+    assert implied_diag.intervals["doctor"] == 3.0
+
+    missing_ready = LaneProgress(attempt=attempt, activity_observable=True)
+    missing_ready = observe(missing_ready, attempt, Milestone.BOOT_STARTED, 10.0)
+    missing_ready = observe(missing_ready, attempt, Milestone.DOCTOR_FAILED, 20.0)
+    missing_ready_diag = diagnose(missing_ready)
+    assert missing_ready_diag.stage == "doctor-failed"
+    assert missing_ready_diag.intervals["boot"] == "unknown:implied"
+    assert missing_ready_diag.intervals["doctor"] == "unknown:implied"
+
+    no_first_activity = LaneProgress(attempt=attempt, activity_observable=False)
+    no_first_activity = observe(no_first_activity, attempt, Milestone.RUNNER_ACCEPTED, 10.0)
+    no_first_activity = observe(no_first_activity, attempt, Milestone.CHECKOUT_STARTED, 15.0)
+    no_first_activity_diag = diagnose(no_first_activity)
+    assert no_first_activity_diag.stage == "checkout-in-progress"
+    assert no_first_activity_diag.intervals["accept→activity"] == "unknown:not-observable"
+    assert no_first_activity_diag.intervals["activity→checkpoint"] == "unknown:not-observable"
+    assert no_first_activity_diag.intervals["checkout"] == "unknown:not-reached"
+
+    for observer, unreached_reason in (
+        ("unavailable", "unknown:not-observable"),
+        (None, "unknown:not-recorded"),
+    ):
+        prog = LaneProgress(attempt=attempt, activity_observable=False, observer=observer)
+        for milestone, ts in (
+            (Milestone.RUNNER_ACCEPTED, 10.0),
+            (Milestone.FIRST_ACTIVITY, 14.0),
+            (Milestone.CHECKOUT_STARTED, 16.0),
+            (Milestone.CHECKOUT_DONE, 21.0),
+            (Milestone.BOOT_STARTED, 22.0),
+            (Milestone.APP_READY, 28.0),
+        ):
+            prog = observe(prog, attempt, milestone, ts)
+        diag = diagnose(prog)
+        assert diag.stage == "ready-without-doctor"
+        assert diag.intervals["accept→activity"] == 4.0
+        assert diag.intervals["activity→checkpoint"] == unreached_reason
+        assert diag.intervals["checkout"] == 5.0
+        assert diag.intervals["boot"] == 6.0
+        assert diag.intervals["doctor"] == unreached_reason
+
+
+@pytest.mark.parametrize(
+    ("runner", "activity_observable"),
+    [
+        ("cursor-cloud", True),
+        ("cursor-cloud", False),
+        ("claude-cloud", False),
+    ],
+    ids=["cursor-full", "cursor-private", "claude-cloud"],
+)
+@pytest.mark.parametrize(
+    ("stop_at", "expected_stage", "expected_checkout", "expected_boot", "expected_doctor"),
+    [
+        (Milestone.RUNNER_ACCEPTED, None, "unknown:not-reported", "unknown:not-reported", "unknown:not-reported"),
+        (Milestone.CHECKOUT_STARTED, "checkout-in-progress", "unknown:not-reached", "unknown:not-reached", "unknown:not-reached"),
+        (Milestone.BOOT_STARTED, "boot-without-ready", 6.0, "unknown:not-reached", "unknown:not-reached"),
+        (Milestone.APP_READY, "ready-without-doctor", 6.0, 4.5, "unknown:not-reached"),
+        (Milestone.DOCTOR_FAILED, "doctor-failed", 6.0, 4.5, 3.0),
+        (Milestone.DOCTOR_PASSED, "doctor-without-checkpoint", 6.0, 4.5, 7.0),
+    ],
+    ids=["before-first-action", "checkout-started", "boot-started", "app-ready", "doctor-failed", "doctor-passed"],
+)
+def test_startup_milestones_restart_persistence_and_allowlist(
+    tmp_path: Path,
+    runner: str,
+    activity_observable: bool,
+    stop_at: Milestone,
+    expected_stage: str | None,
+    expected_checkout: float | str,
+    expected_boot: float | str,
+    expected_doctor: float | str,
+) -> None:
+    attempt = _attempt(lane_id=f"lane-{stop_at.name.lower()}", runner=runner)
+    recorder_a = ProgressRecorder(tmp_path)
+    sequence = (
+        (Milestone.RUNNER_ACCEPTED, 15.0),
+        (Milestone.FIRST_ACTIVITY, 20.0),
+        (Milestone.CHECKOUT_STARTED, 22.0),
+        (Milestone.CHECKOUT_DONE, 28.0),
+        (Milestone.BOOT_STARTED, 29.5),
+        (Milestone.APP_READY, 34.0),
+        (Milestone.DOCTOR_FAILED, 37.0),
+        (Milestone.DOCTOR_PASSED, 41.0),
+    )
+
+    saved: LaneProgress | None = None
+    for milestone, ts in sequence:
+        saved = recorder_a.record(
+            attempt,
+            milestone,
+            ts,
+            activity_observable=activity_observable,
+            launch_called_at=10.0,
+            started_at=15.0,
+            agent_id="secret-agent-token",
+        )
+        if milestone is stop_at:
+            break
+
+    assert saved is not None
+    path = recorder_a.path_for(attempt)
+    bytes_before = path.read_bytes()
+    inode_before = path.stat().st_ino
+
+    recorder_b = ProgressRecorder(tmp_path)
+    reloaded = recorder_b.load(
+        attempt,
+        activity_observable=activity_observable,
+        launch_called_at=1.0,
+        started_at=2.0,
+        agent_id="secret-agent-token",
+    )
+    assert reloaded == saved
+    assert reloaded.reached is stop_at
+
+    late_milestone = Milestone.LAUNCH_CALLED if stop_at is Milestone.RUNNER_ACCEPTED else Milestone.CHECKOUT_STARTED
+    after_late = recorder_b.record(
+        attempt,
+        late_milestone,
+        99.0,
+        activity_observable=activity_observable,
+        launch_called_at=1.0,
+        started_at=2.0,
+        agent_id="secret-agent-token",
+    )
+    assert after_late == saved
+    assert path.read_bytes() == bytes_before
+    assert path.stat().st_ino == inode_before
+
+    diag = diagnose(reloaded)
+    if expected_stage is None:
+        stage = "accepted-without-activity" if activity_observable else "accepted-without-checkpoint"
+        accept_activity: float | str = "unknown:not-reached" if activity_observable else "unknown:not-observable"
+        activity_checkpoint: float | str = "unknown:not-reached" if activity_observable else "unknown:not-observable"
+    else:
+        stage = expected_stage
+        accept_activity = 5.0
+        activity_checkpoint = "unknown:not-reached"
+
+    assert diag.stage == stage
+    assert diag.intervals["launch→accept"] == 5.0
+    assert diag.intervals["accept→activity"] == accept_activity
+    assert diag.intervals["activity→checkpoint"] == activity_checkpoint
+    assert diag.intervals["checkpoint→bundle"] == "unknown:not-reached"
+    assert diag.intervals["checkout"] == expected_checkout
+    assert diag.intervals["boot"] == expected_boot
+    assert diag.intervals["doctor"] == expected_doctor
+
+    raw_text = path.read_text(encoding="utf-8")
+    assert "secret-agent-token" not in raw_text
+    raw = json.loads(raw_text)
+    assert set(raw.keys()) == SERIALIZED_KEYS
+    assert raw["reached"] == stop_at.name
 
 
 def _saved_path(lab: Lab, lane: int = 1) -> Path:
