@@ -1575,6 +1575,14 @@ _RESET_DIAL = (
     ("HTTP/1.0 200 OK\\r\\nContent-Length: 20\\r\\n\\r\\n" + "x" * 20, True),
     ("HTTP/1.0 200 OK\\r\\nContent-Length: 20\\r\\n\\r\\nxx", False),
     ("HTTP/1.0 200 OK\\r\\n\\r\\nok", False),
+    ("HTTP/1.0 204 No Content\\r\\n\\r", False),
+    ("HTTP/1.0 204 No Content\\r\\n\\r\\n", True),
+    ("HTTP/1.1 103 Early Hints\\r\\nLink: </main.css>\\r\\n\\r\\nHTTP/1.1 200 OK\\r\\nContent-Length: 20\\r\\n\\r\\nxx", False),
+    (
+        "HTTP/1.1 103 Early Hints\\r\\nLink: </main.css>\\r\\n\\r\\n"
+        "HTTP/1.1 200 OK\\r\\nContent-Length: 20\\r\\n\\r\\n" + "x" * 20,
+        True,
+    ),
 ])
 def test_boot_probe_handles_reset_after_declared_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: str, ready: bool,
@@ -1588,10 +1596,85 @@ def test_boot_probe_handles_reset_after_declared_body(
         block = block.replace("r=1; i=0;", "sleep 0.1; r=1; i=0;", 1)
         booted = _run_probe_boot(probe, facts, block)
 
+        owner = tmp_path / "swarm" / "startup-1" / "owner"
         if ready:
             assert booted.returncode == 0 and "boot_seconds" in booted.stdout, booted
+            assert owner.exists()
+            assert (tmp_path / "posted").read_text().splitlines() == ["boot", "ready"]
         else:
             assert booted.returncode == 1 and "no answer within 2 seconds" in booted.stderr, booted
+            assert not owner.exists()
+            assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+
+
+def test_boot_probe_whole_requires_complete_final_http_response(tmp_path: Path) -> None:
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url="http://127.0.0.1:8080/",
+    ))
+    block = brief_block(render_qa_brief(facts, "claude-cloud"), "Boot")
+    match = re.search(r"whole\(\) \{.*?\n\}", block, re.S)
+    assert match is not None
+    whole_fn = match.group(0)
+    answer = tmp_path / "answer"
+    cases = [
+        (b"", False, False),
+        (b"not http\r\n\r\n", False, False),
+        (b"HTTP/1.0 200 OK\r\n", False, False),
+        (b"HTTP/1.0 200 OK\r\n\r", False, False),
+        (b"HTTP/1.0 204 No Content\r\n\r", False, False),
+        (b"HTTP/1.0 304 Not Modified\r\n\r", False, False),
+        (b"HTTP/1.0 204 No Content\r\n\r\n", True, True),
+        (b"HTTP/1.0 304 Not Modified\r\nContent-Length: 500\r\n\r\n", True, True),
+        (b"HTTP/1.0 204\r\n\r\n", True, True),
+        (b"HTTP/1.0 204 No Content\n\n", True, True),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 20\r\n\r\n" + b"x" * 20, True, True),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 20\r\n\r\nxx", False, False),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", True, True),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r", False, False),
+        (b"HTTP/1.0 200 OK\r\n\r\nok", False, True),
+        (b"HTTP/1.1 100 Continue\r\n\r\n", False, False),
+        (b"HTTP/1.1 103 Early Hints\r\nLink: </main.css>\r\n\r\n", False, False),
+        (
+            b"HTTP/1.1 103 Early Hints\r\nLink: </main.css>\r\n\r\n"
+            b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nxx",
+            False, False,
+        ),
+        (
+            b"HTTP/1.1 103 Early Hints\r\nLink: </main.css>\r\n\r\n"
+            b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n" + b"x" * 20,
+            True, True,
+        ),
+        (
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n"
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            True, True,
+        ),
+        (b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r", False, False),
+        (b"HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\n\r\nok", False, True),
+        (b"HTTP/1.1 103 Early Hints\r\n\r\nnot-http\r\n\r\n", False, False),
+        (b"HTTP/1.0 2040 Bad\r\n\r\n", False, False),
+        (b"HTTP/1.0 abc\r\n\r\n", False, False),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: abc\r\n\r\n", False, False),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: -5\r\n\r\n", False, False),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 20\r\nContent-Length: 0\r\n\r\n", False, False),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 20\r\nContent-Length: 20\r\n\r\n" + b"x" * 20, True, True),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", False, False),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe", False, False),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", True, True),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab\ncd\r\n0\r\n\r\n", True, True),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcd\n\r\n0\r\n\r\n", True, True),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: 1\r\n\r\n", True, True),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r", False, False),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n\x00\x01\x02\x03", True, True),
+    ]
+    for payload, exp0, exp1 in cases:
+        answer.write_bytes(payload)
+        for e, expected in ((0, exp0), (1, exp1)):
+            result = subprocess.run(
+                ["bash", "-c", f'S={shlex.quote(str(tmp_path))}\n{whole_fn}\nwhole {e}'],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert (result.returncode == 0) is expected, (payload, e, result)
 
 
 _SINGLE_RECV_UNDELIMITED_LANE = (
