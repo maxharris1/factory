@@ -163,8 +163,10 @@ _TIMEOUT_SPLIT = {
     "unobserved": "observer-gap",
     "conflicting-progress": "observer-gap",
 }
+VALID_LANE_KINDS = frozenset({"head", "regression", "base-check"})
 SPACING_STRATA = ("head", "head-first-attempt", "base-check")
 POOL_STRATA = ("head-first-assignment", "head-environment-retry", "head-retry-unknown", "base-check")
+_OPTIONAL_STRATA = ("regression",)
 WARNING_STATUSES: tuple[str, ...] = (
     "flagged",
     "pending",
@@ -1086,11 +1088,20 @@ def _spacing_outcome(
     return outcome, "unobserved" if visible is None else diagnose(visible).stage
 
 
+def _require_valid_lane_kind(kind: object) -> str:
+    if not isinstance(kind, str) or kind not in VALID_LANE_KINDS:
+        raise EvalLaneHealthError(
+            "unsupported lane kind in launch spacing input; expected head, regression, or base-check"
+        )
+    return kind
+
+
 def _retry_stratum(
     attempt: _ResolvedAttempt, firsts: set[str], observations: Iterable[dict], progress: Sequence[_ProgressEntry],
 ) -> str:
-    if attempt.kind != "head":
-        return attempt.kind
+    kind = _require_valid_lane_kind(attempt.kind)
+    if kind != "head":
+        return kind
     if attempt.id in firsts:
         return "head-first-assignment"
     if _known_retry(observations) or (progress and all(entry[0].attempt > 1 for entry in progress)):
@@ -1160,7 +1171,7 @@ def _provider_pool_breakdown(rows: Sequence[tuple[str, str | None, _PoolOutcome]
                 bucket: _outcome_table(group)
                 for bucket, group in sorted(strata.get(stratum, {"unknown": []}).items())
             }
-            for stratum in (*POOL_STRATA, *sorted(set(strata) - set(POOL_STRATA)))
+            for stratum in (*POOL_STRATA, *(s for s in _OPTIONAL_STRATA if s in strata))
         },
     )
 
@@ -1216,18 +1227,23 @@ def _assess_launch_spacing(
     totals: Counter[str] = Counter()
     missing: Counter[str] = Counter()
     for attempt in attempts:
+        in_window = attempt.start is not None and start <= attempt.start < stop
+        if in_window:
+            _require_valid_lane_kind(attempt.kind)
         runner = attempt.runner
         if runner not in ("claude-cloud", "cursor-cloud"):
             continue
         candidates, is_accepted = _launch_evidence(
             attempt, by_lane[attempt.id].values(), progress.get((attempt.id, runner), []), stop,
         )
+        if candidates and not in_window:
+            _require_valid_lane_kind(attempt.kind)
         launch = candidates.pop() if len(candidates) == 1 else None
         if launch is not None:
             launches[runner][launch] += 1
         else:
             conflicts[runner].update(candidates)
-        if attempt.start is None or not start <= attempt.start < stop:
+        if not in_window:
             continue
         totals[runner] += 1
         if launch is None:
@@ -1254,7 +1270,7 @@ def _assess_launch_spacing(
             status_counts={status: counts[status] for status in SPACING_STATUSES},
             strata={
                 stratum: {status: _spacing_outcomes(cells[stratum][status]) for status in SPACING_STATUSES}
-                for stratum in (*SPACING_STRATA, *sorted(set(cells) - set(SPACING_STRATA)))
+                for stratum in (*SPACING_STRATA, *(s for s in _OPTIONAL_STRATA if s in cells))
             },
         )
     return LaunchSpacingReport(spacing, _iso_utc(since), _iso_utc(until), providers)
@@ -1549,7 +1565,10 @@ def build_diagnosis(
 ) -> LaneDiagnosisReport:
     if pool_breakdown and launch_spacing_seconds is None:
         raise EvalLaneHealthError("the pool breakdown extends launch spacing and needs launch spacing seconds")
-    obs_list = list(observations)
+    if launch_spacing_seconds is None:
+        obs_list = list(observations)
+    else:
+        obs_list = [row if isinstance(row.get("kind"), str) else dict(row, kind="") for row in observations]
     start_epoch, stop_epoch = _epoch(since), _epoch(until)
     census = build_census(obs_list, repo=repo, since=since, until=until)
 

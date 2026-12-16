@@ -58,6 +58,7 @@ from tests.test_qa_lane_progress import (
 REPO = "acme/app"
 HEAD = "a" * 40
 OTHER_HEAD = "b" * 40
+UNSUPPORTED_KIND = "sentinel-unsupported-kind-7f3a"
 SINCE = datetime(2026, 12, 14, tzinfo=timezone.utc)
 UNTIL = SINCE + timedelta(days=1)
 T = SINCE.timestamp()
@@ -1837,6 +1838,70 @@ def _launched(lane, launch, state="running", reason=None, *, end=None, slice=Non
     if end is None:
         return [_obs(lane, start, state, reason=reason, started=start, slice=slice, extra=extra, **kwargs)]
     return _attempt_obs(lane, start, end, state, reason, slice=slice, extra=extra, **kwargs)
+
+
+@pytest.mark.parametrize("source", ["--observations", "--db"])
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("pool_args", [(), ("--pool-breakdown",)])
+def test_launch_spacing_cli_refuses_unsupported_kind(tmp_path, source, fmt, pool_args):
+    if source == "--db":
+        path = tmp_path / "snapshot.db"
+        _seed_qa_db(path)
+        with sqlite3.connect(path) as conn:
+            conn.execute("UPDATE qa_lanes SET kind = ?", (UNSUPPORTED_KIND,))
+    else:
+        path = tmp_path / "observations.jsonl"
+        row = _launched("accepted", 100, kind=UNSUPPORTED_KIND)[0]
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    res = subprocess.run(
+        [
+            sys.executable, str(SCRIPT), "--project", REPO, "--until", "2026-12-15T00:00:00Z",
+            source, str(path), "--format", fmt, "--launch-spacing-seconds", "30", *pool_args,
+        ],
+        capture_output=True, text=True,
+    )
+    assert UNSUPPORTED_KIND not in res.stdout + res.stderr
+    assert res.returncode == 2
+    assert res.stdout == ""
+    assert "unsupported lane kind in launch spacing input" in res.stderr
+
+
+@pytest.mark.parametrize("invalid", [
+    *_launched("accepted", 100, kind=UNSUPPORTED_KIND),
+    _obs("unaccepted", 100, "launching", kind=UNSUPPORTED_KIND),
+    _obs("local", 100, "running", runner="local", kind=UNSUPPORTED_KIND),
+    *_launched("earlier-peer", -10, kind=UNSUPPORTED_KIND),
+    *(_obs("malformed", 100, "running", kind=kind)
+      for kind in (None, "", "HEAD", "head ", "head-first-attempt", [UNSUPPORTED_KIND])),
+])
+def test_launch_spacing_refuses_unsupported_kind(invalid):
+    with pytest.raises(eval_lane_health.EvalLaneHealthError, match="unsupported lane kind") as exc:
+        _spacing([*_launched("valid", 10), invalid])
+    assert UNSUPPORTED_KIND not in str(exc.value) + repr(exc.value)
+
+
+def test_launch_spacing_preserves_valid_kinds_duplicates_cutoff_and_default_reports():
+    kinds = ("head", "base-check", "regression")
+    rows = [_launched(kind, i * 100, kind=kind)[0] for i, kind in enumerate(kinds, 1)]
+    report = _pool_report(rows, [], REPO)
+    ignored = [
+        *_launched("future", 1000, kind=UNSUPPORTED_KIND),
+        *_launched("other", 100, kind=UNSUPPORTED_KIND, repo=OTHER_REPO),
+        _obs("old", -100, "running", started=-100, kind=UNSUPPORTED_KIND),
+    ]
+    assert _pool_report(rows + rows + ignored, [], REPO) == report
+    spacing = report.launch_spacing.providers["cursor-cloud"]
+    assert spacing.in_window_attempts == spacing.accepted_attempts == 3
+    for kind in (*kinds, "head-first-attempt"):
+        assert spacing.strata[kind]["isolated"].attempts == 1
+    pool = report.pool_breakdown.providers["cursor-cloud"]
+    for stratum in ("head-first-assignment", "base-check", "regression"):
+        assert pool.strata[stratum]["unknown"].accepted.active == 1
+
+    plain = build_diagnosis(rows, repo=REPO, since=SINCE, until=SINCE + timedelta(seconds=1000))
+    assert replace(report, launch_spacing=None, pool_breakdown=None) == plain
+    assert _spacing(_launched("legacy", 100, kind=UNSUPPORTED_KIND), seconds=None) is None
 
 
 def _no_timeouts(attempts, **outcomes):

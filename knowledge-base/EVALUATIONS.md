@@ -68,6 +68,12 @@ From a frozen snapshot, add `--launch-spacing-seconds N` to
 counts only, with no lane, PR, head, agent or reason text. The run writes nothing,
 and the rest of the report stays the same.
 
+Launch spacing accepts only `head`, `base-check` and `regression`. If an in-window
+attempt or a cloud peer with launch evidence before the cutoff has another kind,
+the CLI exits with status 2 without printing the kind or a partial report.
+The [snapshot tests](../tests/test_qa_lane_diagnosis.py) cover both formats
+with and without `--pool-breakdown`.
+
 - **Denominator.** Count cloud attempts accepted with a start in `[since, until)`,
   separately for each provider. Each attempt has one status. Within a stratum and
   status, the outcome counts add up to `attempts`. In-window attempts that were
