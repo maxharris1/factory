@@ -377,7 +377,7 @@ class ReadyMixin:
         pending = result is None or result.status == "pending"
         covering = self._red_ci_approval_covering(ticket, head)
         if self._needs_conflict_base_update(ticket, head, result):
-            return False, self._queue_base_update(
+            outcome = self._queue_base_update(
                 ticket,
                 comment,
                 head,
@@ -385,6 +385,7 @@ class ReadyMixin:
                 workflow_state=state if state in FIX_REPLAY_STATES else "fixing",
                 wait_outcome="approved-ci-pending" if covering is not None else "ci-pending",
             )
+            return outcome == "stuck-base-update-failed-2", outcome
         proof_rows: tuple[CheckRow, ...] | None = None
         if gate_red is None and covering is None:
             proved = self._main_fix_proof(ticket, head, result)

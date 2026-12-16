@@ -3344,4 +3344,92 @@ def test_post_repair_unresolved_conflict_follows_bounded_recovery_after_restart(
     assert board2.actions.merges == []
     assert rebuilt_actions2.pull_events == []
     assert ci_silent(board2) == []
+    assert [reason for reason, _ in needs_attention(board2)] == ["dedupe-dropped"]
     _assert_modeled_transitions_and_invariants(board2)
+
+
+@pytest.mark.parametrize("start", ["after_approve", "at_ready"])
+def test_consecutive_unsuccessful_conflict_repairs_across_heads_stop_bounded(
+    tmp_path: Path, start: str
+) -> None:
+    if start == "after_approve":
+        board, pr, _reported, _approve = _approve_conflict_repaired(tmp_path)
+    else:
+        board = board_with(tmp_path, on=True)
+        on_base(board, "main")
+        pr = built_with_ci_pending(board, sha(1))
+        pr.conflict()
+        board.ready(pr, sha(1), "ready-1")
+        board.now[0] += BASE_UPDATE_GRACE_SECONDS
+        board.poll()
+        assert len(_merge_only_fix_jobs(board)) == 1
+
+    fix1 = board.claim("claude")
+    pr.push(sha(2), ci="pending", state="dirty")
+    ready2 = board.ready(pr, sha(2), "ready-2")
+    board.queue.finish(fix1.id, owner="claude", handoff_comment_id=ready2)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert board.state("42")["stuck"] == 0
+
+    fix2 = board.claim("claude")
+    assert fix2.request.head == sha(2)
+    pr.push(sha(3), ci="pending", state="dirty")
+    ready3 = board.ready(pr, sha(3), "ready-3")
+    board.queue.finish(fix2.id, owner="claude", handoff_comment_id=ready3)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    rebuilt_actions = _rebuild_dispatcher(board)
+    board.poll()
+
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert board.state("42")["stuck"] == 1
+    assert board.state("42")["stuck_reason"] == "base-update-failed-2"
+    assert board.outcome(ready3) == "stuck-base-update-failed-2"
+    assert board.queue.claim("claude") is None
+    assert rebuilt_actions.pull_events == []
+    assert ci_silent(board) == []
+    _assert_modeled_transitions_and_invariants(board)
+
+    board.now[0] += CI_SILENT_SECONDS + 20
+    rebuilt_actions = _rebuild_dispatcher(board)
+    board.poll()
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert board.state("42")["stuck"] == 1
+    assert rebuilt_actions.pull_events == []
+    assert ci_silent(board) == []
+
+
+def test_base_movement_resets_consecutive_conflict_repair_limit(tmp_path: Path) -> None:
+    board, pr, _reported, _approve = _approve_conflict_repaired(tmp_path)
+
+    fix1 = board.claim("claude")
+    pr.push(sha(2), ci="pending", state="dirty")
+    ready2 = board.ready(pr, sha(2), "ready-2")
+    board.queue.finish(fix1.id, owner="claude", handoff_comment_id=ready2)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+    assert len(_merge_only_fix_jobs(board)) == 2
+
+    fix2 = board.claim("claude")
+    with board.queue.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source)
+            VALUES ('owner/repo', '99', 'merge-queue', 'merged', ?, 'merge-queue')
+            """,
+            (board.now[0] + 1,),
+        )
+        connection.commit()
+    pr.push(sha(3), ci="pending", state="dirty")
+    ready3 = board.ready(pr, sha(3), "ready-3")
+    board.queue.finish(fix2.id, owner="claude", handoff_comment_id=ready3)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert len(_merge_only_fix_jobs(board)) == 3
+    assert board.state("42")["stuck"] == 0
