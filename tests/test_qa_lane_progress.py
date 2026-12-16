@@ -46,6 +46,8 @@ from tests.test_qa_cloud import (
     Activity,
     ClaudeCloudCliAdapter,
     Lab,
+    _normalized_job_events,
+    _operational_logs,
     lane_telemetry,
     replay_root,
 )
@@ -954,6 +956,14 @@ class _MalformedRecorder:
         return {"not": "a-lane-progress"}
 
     def record(self, *args: object, **kwargs: object) -> object:
+        self.calls += 1
+        return "not-a-lane-progress"
+
+    def record_stop_reply(self, *args: object, **kwargs: object) -> object:
+        self.calls += 1
+        return "not-a-lane-progress"
+
+    def mark_unavailable(self, *args: object, **kwargs: object) -> object:
         self.calls += 1
         return "not-a-lane-progress"
 
@@ -1970,22 +1980,6 @@ def _silent_claude_cli_lab(
     return lab, adapter
 
 
-def _set_claude_stop_reply(adapter: ClaudeCloudCliAdapter, agent_id: str, reply_class: StopReplyClass) -> None:
-    err_path = adapter._state / "next_stop_err"
-    if reply_class == "acknowledged":
-        err_path.unlink(missing_ok=True)
-    elif reply_class == "already-ended":
-        err_path.write_text(f"Error: session {agent_id} has already ended\n", encoding="utf-8")
-    elif reply_class == "missing-session":
-        err_path.write_text(f"Error: session {agent_id} not found\n", encoding="utf-8")
-    elif reply_class == "refused":
-        err_path.write_text("Error: stop refused: permission denied\n", encoding="utf-8")
-    elif reply_class == "unknown":
-        err_path.write_text("Error: ECONNRESET connection reset by peer\n", encoding="utf-8")
-    else:
-        raise AssertionError(f"unexpected reply_class: {reply_class}")
-
-
 @pytest.mark.parametrize("reply_class", STOP_REPLY_CLASSES)
 def test_stop_reply_diagnosis_preserves_class_and_time(tmp_path: Path, reply_class: StopReplyClass) -> None:
     attempt = _attempt(lane_id=f"lane-stop-{reply_class}", runner="claude-cloud")
@@ -2169,7 +2163,7 @@ def test_worker_silent_claude_lane_records_stop_reply_continuously(
     lab, adapter = _silent_claude_cli_lab(tmp_path, adapter_clock=adapter_clock)
     lab.tick()
     [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
-    _set_claude_stop_reply(adapter, agent_id, reply_class)
+    adapter.set_stop_reply(agent_id, reply_class)
 
     lab.run.now[0] += 300
     stop_tick_now = float(lab.run.now[0])
@@ -2191,7 +2185,7 @@ def test_worker_silent_claude_replies_distinguish_classes_and_refused_retry(
         lab, adapter = _silent_claude_cli_lab(tmp_path / reply_class, adapter_clock=[9000.0])
         lab.tick()
         [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
-        _set_claude_stop_reply(adapter, agent_id, reply_class)
+        adapter.set_stop_reply(agent_id, reply_class)
         lab.run.now[0] += 300
         lab.tick()
         assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
@@ -2203,7 +2197,7 @@ def test_worker_silent_claude_replies_distinguish_classes_and_refused_retry(
     lab, adapter = _silent_claude_cli_lab(tmp_path / "refused-then-unknown", adapter_clock=refused_clock)
     lab.tick()
     [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
-    _set_claude_stop_reply(adapter, agent_id, "refused")
+    adapter.set_stop_reply(agent_id, "refused")
 
     lab.run.now[0] += 300
     first_refusal_now = float(lab.run.now[0])
@@ -2216,7 +2210,7 @@ def test_worker_silent_claude_replies_distinguish_classes_and_refused_retry(
     refusal_stat = refusal_path.stat()
 
     refused_clock[0] = 8100.0
-    _set_claude_stop_reply(adapter, agent_id, "unknown")
+    adapter.set_stop_reply(agent_id, "unknown")
     lab.run.now[0] += 10
     lab.tick()
     assert lab.lanes()[0][3] == "running"
@@ -2244,7 +2238,7 @@ def test_worker_silent_claude_replies_distinguish_classes_and_refused_retry(
     )
     unknown_lab.tick()
     [(unknown_agent_id,)] = unknown_lab.run.rows("SELECT agent_id FROM qa_lanes")
-    _set_claude_stop_reply(unknown_adapter, unknown_agent_id, "unknown")
+    unknown_adapter.set_stop_reply(unknown_agent_id, "unknown")
 
     unknown_lab.run.now[0] += 300
     first_unknown_now = float(unknown_lab.run.now[0])
@@ -2266,7 +2260,7 @@ def test_worker_silent_claude_replies_distinguish_classes_and_refused_retry(
 
     monkeypatch.setattr(unknown_adapter, "stop", orig_stop)
     unknown_clock[0] = 8100.0
-    _set_claude_stop_reply(unknown_adapter, unknown_agent_id, "refused")
+    unknown_adapter.set_stop_reply(unknown_agent_id, "refused")
     unknown_lab.run.now[0] += 10
     retry_refusal_now = float(unknown_lab.run.now[0])
     unknown_lab.tick()
@@ -2290,7 +2284,7 @@ def test_worker_reconstruction_keeps_stop_observation(
     lab_a, adapter_a = _silent_claude_cli_lab(tmp_path / "after-confirm", adapter_clock=[7000.0])
     lab_a.tick()
     [(agent_id_a,)] = lab_a.run.rows("SELECT agent_id FROM qa_lanes")
-    _set_claude_stop_reply(adapter_a, agent_id_a, reply_class)
+    adapter_a.set_stop_reply(agent_id_a, reply_class)
 
     lab_a.run.now[0] += 300
     stop_tick_a = float(lab_a.run.now[0])
@@ -2308,7 +2302,7 @@ def test_worker_reconstruction_keeps_stop_observation(
     lab_b, adapter_b = _silent_claude_cli_lab(tmp_path / "crash-recover", adapter_clock=[runner_time])
     lab_b.tick()
     [(agent_id_b,)] = lab_b.run.rows("SELECT agent_id FROM qa_lanes")
-    _set_claude_stop_reply(adapter_b, agent_id_b, reply_class)
+    adapter_b.set_stop_reply(agent_id_b, reply_class)
 
     lab_b.run.now[0] += 300
     lab_b.worker = dataclasses.replace(
@@ -2366,7 +2360,7 @@ def test_stop_reply_read_failure_leaves_stop_outcome_unchanged(
             lab.worker = dataclasses.replace(lab.worker, progress=_FailingRecorder())
         lab.tick()
         [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
-        _set_claude_stop_reply(adapter, agent_id, "already-ended")
+        adapter.set_stop_reply(agent_id, "already-ended")
 
         if mode == "raising-reader":
             def _boom(_agent_id: str) -> NoReturn:
@@ -2407,3 +2401,206 @@ def test_stop_reply_read_failure_leaves_stop_outcome_unchanged(
 
     assert _saved(bad_return_lab).stop is None
     assert not any(line.startswith("qa progress:") for line in bad_return_lab.logs)
+
+
+def _diagnostic_failure_modes() -> list[tuple[StopReplyClass, str]]:
+    return [
+        *((reply_class, mode) for reply_class in STOP_REPLY_CLASSES for mode in ("failing-recorder", "malformed-recorder")),
+        *((reply_class, "failing-marker") for reply_class in ("refused", "unknown")),
+    ]
+
+
+@pytest.mark.parametrize(("reply_class", "mode"), _diagnostic_failure_modes())
+def test_failed_diagnostic_write_matches_control(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reply_class: StopReplyClass,
+    mode: str,
+) -> None:
+    def _drive(name: str, *, case_mode: str) -> dict[str, object]:
+        runner_clock = [7100.0]
+        lab, adapter = _silent_claude_cli_lab(tmp_path / name, adapter_clock=runner_clock)
+        recorder: _FailingRecorder | _MalformedRecorder | None = None
+        if case_mode == "control":
+            lab.worker = dataclasses.replace(lab.worker, progress=None)
+        elif case_mode == "failing-recorder":
+            recorder = _FailingRecorder()
+            lab.worker = dataclasses.replace(lab.worker, progress=recorder)
+        elif case_mode == "malformed-recorder":
+            recorder = _MalformedRecorder()
+            lab.worker = dataclasses.replace(lab.worker, progress=recorder)
+        lab.tick()
+        [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+
+        marker_write_attempts = 0
+        orig_write_json = claude_cloud._write_json_atomic
+        with monkeypatch.context() as patch:
+            if case_mode == "failing-marker":
+                def _fail_unconfirmed_marker(path: Path, payload: dict[str, object]) -> None:
+                    nonlocal marker_write_attempts
+                    if payload.get("state") != "ended":
+                        marker_write_attempts += 1
+                        raise OSError(f"marker disk full {_RECORDER_SECRET} {_RECORDER_PRIVATE_LINK}")
+                    orig_write_json(path, payload)
+
+                patch.setattr(claude_cloud, "_write_json_atomic", _fail_unconfirmed_marker)
+
+            adapter.set_stop_reply(agent_id, reply_class)
+            lab.run.now[0] += 300
+            lab.tick()
+            after_stop = {
+                "snapshot": _worker_snapshot(lab),
+                "events": _normalized_job_events(lab),
+                "stop_calls": len(adapter.stop_calls),
+                "status": adapter.status(agent_id),
+            }
+            in_memory_reply = adapter.stop_reply(agent_id)
+            disk_marker_after_stop = json.loads(adapter._runner._session_marker(agent_id).read_text(encoding="utf-8"))
+
+            if reply_class not in CONFIRMED_STOP_REPLY_CLASSES:
+                adapter.set_stop_reply(agent_id, "acknowledged")
+            lab.tick()
+            after_retry = {
+                "snapshot": _worker_snapshot(lab),
+                "events": _normalized_job_events(lab),
+                "stop_calls": len(adapter.stop_calls),
+                "status": adapter.status(agent_id),
+            }
+
+        return {
+            "after_stop": after_stop,
+            "after_retry": after_retry,
+            "in_memory_reply": in_memory_reply,
+            "disk_marker_after_stop": disk_marker_after_stop,
+            "marker_write_attempts": marker_write_attempts,
+            "recorder_calls": 0 if recorder is None else recorder.calls,
+            "logs": list(lab.logs),
+        }
+
+    control = _drive("control", case_mode="control")
+    got = _drive(mode, case_mode=mode)
+
+    assert got["after_stop"] == control["after_stop"]
+    assert got["after_retry"] == control["after_retry"]
+
+    progress_logs = [line for line in got["logs"] if line.startswith("qa progress:")]
+    assert len(progress_logs) <= 1
+    if mode == "failing-recorder":
+        assert got["recorder_calls"] > 0
+        assert progress_logs == ["qa progress: RuntimeError"]
+    elif mode == "malformed-recorder":
+        assert got["recorder_calls"] > 0
+        assert progress_logs == ["qa progress: TypeError"]
+    else:
+        assert got["marker_write_attempts"] == 1
+        assert "stop_reply" not in got["disk_marker_after_stop"]
+        assert got["in_memory_reply"] == StopReply(reply_class, 7100.0)
+        assert got["after_stop"]["snapshot"]["qa_lanes"][0][3] == "running"
+        assert str(got["after_stop"]["snapshot"]["qa_lanes"][0][4]).startswith("timeout-stop-unconfirmed:")
+        assert progress_logs == []
+
+    assert _operational_logs(got["logs"]) == control["logs"]
+    assert all(_RECORDER_SECRET not in line and _RECORDER_PRIVATE_LINK not in line for line in got["logs"])
+
+
+@pytest.mark.parametrize("reply_class", STOP_REPLY_CLASSES)
+def test_stop_reply_keeps_pre_deadline_progress(tmp_path: Path, reply_class: StopReplyClass) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path, adapter_clock=[9000.0])
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+
+    before = _saved(lab)
+    before_diag = diagnose(before)
+    assert before.stop is None
+    assert before_diag.stop_reply == "unknown"
+    assert before_diag.stop_observed_at is None
+
+    adapter.set_stop_reply(agent_id, reply_class)
+    lab.run.now[0] += 300
+    stop_tick_now = float(lab.run.now[0])
+    lab.tick()
+
+    after = _saved(lab)
+    after_diag = diagnose(after)
+    assert after.reached == before.reached
+    assert after.observed == before.observed
+    assert dataclasses.replace(after, stop=None) == before
+    assert after.stop == StopReply(reply_class, stop_tick_now)
+
+    assert after_diag.stage == before_diag.stage
+    assert after_diag.intervals == before_diag.intervals
+    assert after_diag.intervals["boot"] == "unknown:not-reported"
+    assert after_diag.intervals["doctor"] == "unknown:not-reported"
+    assert str(after_diag.intervals["accept→activity"]).startswith("unknown:")
+    assert str(after_diag.intervals["activity→checkpoint"]).startswith("unknown:")
+    assert after_diag.intervals["checkpoint→bundle"] == "unknown:not-reached"
+    assert after_diag.stop_reply == reply_class
+    assert after_diag.stop_observed_at == stop_tick_now
+    assert (
+        dataclasses.replace(
+            after_diag,
+            stop_reply=before_diag.stop_reply,
+            stop_observed_at=before_diag.stop_observed_at,
+        )
+        == before_diag
+    )
+
+
+@pytest.mark.parametrize("reply_class", STOP_REPLY_CLASSES)
+def test_stop_reply_progress_and_logs_redacted(tmp_path: Path, reply_class: StopReplyClass) -> None:
+    raw_canary = "raw-stop-stderr-canary-7741"
+    cred_canary = "sk-ant-api03-canary-secret-9182"
+    link_canary = "https://private.invalid/stop/secret-99?sig=abc123"
+
+    lab, adapter = _silent_claude_cli_lab(tmp_path / "recorded", adapter_clock=[9000.0])
+    control, control_adapter = _silent_claude_cli_lab(tmp_path / "control", adapter_clock=[9000.0])
+    control.worker = dataclasses.replace(control.worker, progress=None)
+
+    lab.tick()
+    control.tick()
+    [(lane_id, agent_id)] = lab.run.rows("SELECT lane_id, agent_id FROM qa_lanes")
+    [(control_agent_id,)] = control.run.rows("SELECT agent_id FROM qa_lanes")
+
+    extra = f"{agent_id} {raw_canary} token={cred_canary} {link_canary}"
+    adapter.set_stop_reply(agent_id, reply_class, extra=extra)
+    control_adapter.set_stop_reply(control_agent_id, reply_class, extra=extra)
+
+    lab.run.now[0] += 300
+    control.run.now[0] += 300
+    stop_tick_now = float(lab.run.now[0])
+    lab.tick()
+    control.tick()
+
+    raw_text = _saved_path(lab).read_text(encoding="utf-8")
+    raw_payload = json.loads(raw_text)
+    assert set(raw_payload.keys()) == SERIALIZED_KEYS | STOP_KEYS
+    assert raw_payload["stop_reply"] == reply_class
+    assert raw_payload["stop_observed_at"] == stop_tick_now
+
+    forbidden_in_diagnostics = (
+        agent_id,
+        raw_canary,
+        cred_canary,
+        "sk-ant-",
+        link_canary,
+        "private.invalid",
+        "already ended",
+        "not found",
+        "permission denied",
+        "ECONNRESET",
+    )
+    for canary in forbidden_in_diagnostics:
+        assert canary not in raw_text
+
+    diag_logs = [line for line in lab.logs if line.startswith("qa progress:") or "stalled at " in line]
+    if reply_class in CONFIRMED_STOP_REPLY_CLASSES:
+        assert len(diag_logs) == 1
+    for line in diag_logs:
+        for canary in (*forbidden_in_diagnostics, lane_id):
+            assert canary not in line
+
+    for line in lab.logs:
+        for secret in (cred_canary, "sk-ant-", link_canary, "private.invalid"):
+            assert secret not in line
+
+    assert _operational_logs(lab.logs) == control.logs
