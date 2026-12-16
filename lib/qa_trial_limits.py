@@ -379,7 +379,12 @@ class LedgerSnapshot:
     integrity_reasons: tuple[str, ...] = ()
     stop_requests: tuple[StopRecord, ...] = ()
     stop_confirmations: Mapping[str, StopConfirmation] = field(default_factory=dict)
-    failed_stop_reason: StopReason | None = None
+    failed_stop_reasons: tuple[StopReason, ...] = ()
+    stale_confirmations: frozenset[str] = frozenset()
+
+    @property
+    def failed_stop_reason(self) -> StopReason | None:
+        return self.failed_stop_reasons[-1] if self.failed_stop_reasons else None
 
     @property
     def stop_reason(self) -> StopReason | None:
@@ -399,7 +404,8 @@ class LedgerSnapshot:
     def outstanding(self) -> tuple[ReservationRecord, ...]:
         return tuple(
             record for rid, record in self.reservations.items()
-            if record.status is not ReservationStatus.FAILED and rid not in self.stop_confirmations
+            if record.status is not ReservationStatus.FAILED
+            and (rid not in self.stop_confirmations or rid in self.stale_confirmations)
         )
 
     @property
@@ -417,8 +423,8 @@ def safe_summary(snapshot: LedgerSnapshot) -> dict:
     }
     reserved = {provider: str(snapshot.provider_reserved.get(provider, 0)) for provider in TRIAL_PROVIDERS}
     reasons = [stop.reason.value for stop in snapshot.stop_requests]
-    if snapshot.failed_stop_reason is not None:
-        reasons.append(snapshot.failed_stop_reason.value)
+    seen = set(reasons)
+    reasons.extend(reason.value for reason in snapshot.failed_stop_reasons if reason.value not in seen)
     unconfirmed = len(snapshot.unconfirmed_stops)
     return {
         "revision": revision if re.fullmatch(r"[0-9a-f]{40}", revision, re.IGNORECASE) else None,
@@ -441,7 +447,7 @@ def safe_summary(snapshot: LedgerSnapshot) -> dict:
         "stop_reasons": reasons,
         "unconfirmed_stop_count": unconfirmed,
         "integrity_uncertain": snapshot.integrity_uncertain,
-        "escalation_required": unconfirmed > 0 or snapshot.integrity_uncertain,
+        "escalation_required": unconfirmed > 0 or snapshot.integrity_uncertain or bool(snapshot.failed_stop_reasons),
     }
 
 
@@ -487,6 +493,7 @@ class _Replay:
         self.next_seq = 1
         self.stops: list[StopRecord] = []
         self.confirmations: dict[str, StopConfirmation] = {}
+        self.invalidated_pending_confirmations: set[str] = set()
 
     def apply(self, raw: bytes) -> None:
         try:
@@ -508,6 +515,9 @@ class _Replay:
             except ValueError as exc:
                 raise _LedgerCorrupt("record-fields-invalid") from exc
             self.stops.append(StopRecord(seq, reason, trigger))
+            if trigger is not None and trigger in self.confirmations and self.confirmations[trigger].arm_id is None:
+                del self.confirmations[trigger]
+                self.invalidated_pending_confirmations.add(trigger)
         elif not _identifier(rid) or provider not in TRIAL_PROVIDERS:
             raise _LedgerCorrupt("record-fields-invalid")
         elif event == "reserve":
@@ -515,10 +525,14 @@ class _Replay:
                 raise _LedgerCorrupt("record-after-stop")
             self._reserve(entry, rid, provider)
         elif event == "late_arm_discovered":
-            if rid not in self.confirmations or self.confirmations[rid].arm_id is not None:
+            if (
+                (rid not in self.confirmations or self.confirmations[rid].arm_id is not None)
+                and rid not in self.invalidated_pending_confirmations
+            ):
                 raise _LedgerCorrupt("record-transition-invalid")
             self._outcome(entry, rid, provider, "launch_started")
-            del self.confirmations[rid]
+            self.confirmations.pop(rid, None)
+            self.invalidated_pending_confirmations.discard(rid)
         elif rid in self.confirmations:
             raise _LedgerCorrupt("record-transition-invalid")
         elif event == "stop_confirmed":
@@ -528,8 +542,10 @@ class _Replay:
             if record.provider != provider or "arm_id" not in entry or entry["arm_id"] != record.arm_id:
                 raise _LedgerCorrupt("record-transition-invalid")
             self.confirmations[rid] = StopConfirmation(seq, rid, provider, record.arm_id)
+            self.invalidated_pending_confirmations.discard(rid)
         elif event in ("launch_started", "launch_failed"):
             self._outcome(entry, rid, provider, event)
+            self.invalidated_pending_confirmations.discard(rid)
         else:
             raise _LedgerCorrupt("record-event-unknown")
         self.next_seq += 1
@@ -613,7 +629,8 @@ class TrialLedger:
         self.lock_path = self.dir / LOCK_FILE
         self._write = write
         self._sync = sync
-        self._failed_stop: StopReason | None = None
+        self._failed_stops: list[StopReason] = []
+        self._failed_late_confirm_seqs: set[int] = set()
         self._reject_orch_db()
         self._prepare_dir()
         for path in (self.lock_path, self.ledger_path):
@@ -702,22 +719,66 @@ class TrialLedger:
             return False
         return True
 
-    def _mark_failed_stop(self, reason: StopReason) -> None:
-        self._failed_stop = reason
+    def _touch_marker(self, name: str) -> bool:
         try:
-            fd = os.open(self.dir / f"stop-failed-{reason}", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
-            self._sync_names()
+            fd = os.open(self.dir / name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         except OSError:
-            pass
+            return False
+        return True
+
+    def _mark_failed_stops(self, reasons: tuple[StopReason, ...]) -> bool:
+        all_synced = True
+        for reason in reasons:
+            if reason not in self._failed_stops:
+                self._failed_stops.append(reason)
+            if not self._touch_marker(f"stop-failed-{reason}"):
+                all_synced = False
+        if not self._sync_names():
+            all_synced = False
+        return all_synced
+
+    def _mark_failed_late_arm(self, confirm_seq: int) -> bool:
+        self._failed_late_confirm_seqs.add(confirm_seq)
+        created = self._touch_marker(f"late-arm-failed-{confirm_seq}")
+        return self._sync_names() and created
 
     def _snapshot(self, fd: int) -> LedgerSnapshot:
         snap = _replay(self._read(fd))
-        if snap.stopped:
+        marker_unreadable = False
+        try:
+            names = set(os.listdir(self.dir))
+        except OSError:
+            names = set()
+            marker_unreadable = True
+        failed = tuple(
+            dict.fromkeys(
+                (*self._failed_stops, *(r for r in StopReason if f"stop-failed-{r}" in names))
+            )
+        )
+        stale = frozenset(
+            rid
+            for rid, conf in snap.stop_confirmations.items()
+            if conf.arm_id is None
+            and (conf.seq in self._failed_late_confirm_seqs or f"late-arm-failed-{conf.seq}" in names)
+        )
+        integrity_reasons = (
+            (*snap.integrity_reasons, "stop-marker-unreadable")
+            if marker_unreadable and "stop-marker-unreadable" not in snap.integrity_reasons
+            else snap.integrity_reasons
+        )
+        if not failed and not stale and not marker_unreadable:
             return snap
-        names = os.listdir(self.dir)
-        failed = next((r for r in StopReason if f"stop-failed-{r}" in names), self._failed_stop)
-        return replace(snap, failed_stop_reason=failed) if failed else snap
+        return replace(
+            snap,
+            integrity_uncertain=snap.integrity_uncertain or marker_unreadable,
+            integrity_reasons=integrity_reasons,
+            failed_stop_reasons=failed,
+            stale_confirmations=stale,
+        )
 
     def snapshot(self) -> LedgerSnapshot:
         with self._locked() as fd:
@@ -773,14 +834,20 @@ class TrialLedger:
             record = snap.reservations.get(reservation_id)
             if record is None or record.status is not ReservationStatus.RESERVED:
                 return False, None, snap.stop_reason
+            conf = snap.stop_confirmations.get(reservation_id)
             if snap.integrity_uncertain:
+                if event == "launch_started" and conf is not None and conf.arm_id is None:
+                    self._mark_failed_late_arm(conf.seq)
                 return False, record, snap.stop_reason
-            if reservation_id in snap.stop_confirmations:
+            if conf is not None:
                 if event != "launch_started":
                     return False, None, snap.stop_reason
                 event = "late_arm_discovered"
             entry = {"seq": snap.next_seq, "event": event, "reservation_id": reservation_id, "provider": record.provider, **detail}
-            return self._append(fd, entry), record, snap.stop_reason
+            recorded = self._append(fd, entry)
+            if not recorded and conf is not None and conf.arm_id is None:
+                self._mark_failed_late_arm(conf.seq)
+            return recorded, record, snap.stop_reason
 
     def record_started(self, reservation_id: str, arm_id: str, *, stopper: ArmStopper | None = None) -> bool:
         if not _identifier(arm_id):
@@ -820,8 +887,9 @@ class TrialLedger:
         snap = self.snapshot()
         record = snap.reservations.get(reservation_id) if _identifier(reservation_id) else None
         started = record is not None and record.status is ReservationStatus.STARTED
-        invalid = [] if started else ["reservation_id"]
-        reasons = []
+        pending = record is not None and record.status is ReservationStatus.RESERVED
+        invalid: list[str] = []
+        reasons: list[StopReason] = []
         limits = (
             ("elapsed_seconds", elapsed_seconds, MAX_ARM_TIMEOUT_SECONDS, StopReason.TIMEOUT_EXCEEDED),
             ("result_bytes", result_bytes, MAX_RESULT_BYTES, StopReason.RESULT_LIMIT_EXCEEDED),
@@ -833,15 +901,22 @@ class TrialLedger:
                     reasons.append(reason)
             except ValueError:
                 invalid.append(name)
+        valid_ref = started or (pending and bool(reasons))
+        if not valid_ref:
+            invalid.insert(0, "reservation_id")
         dispatch = None
         if reasons:
-            dispatch = self._request_stops(tuple(reasons), stopper, reservation_id if started else None)
+            dispatch = self._request_stops(tuple(reasons), stopper, reservation_id if valid_ref else None)
         if invalid:
             raise ArmObservationError(tuple(invalid), dispatch)
         if dispatch is not None:
             return dispatch
+        persisted = bool(snap.stop_requests) and not snap.failed_stop_reasons and not snap.integrity_uncertain
+        status_reasons = snap.integrity_reasons or (("ledger-write-failed",) if snap.stopped and not persisted else ())
         return StopDispatchResult(
-            snap.stopped, bool(snap.stop_requests), snap.integrity_reasons,
+            snap.stopped,
+            persisted,
+            status_reasons,
             unconfirmed_reservations=tuple(sorted(snap.unconfirmed_stops)),
         )
 
@@ -849,42 +924,64 @@ class TrialLedger:
         self, reasons: tuple[StopReason, ...], stopper: ArmStopper | None, trigger: str | None,
     ) -> StopDispatchResult:
         with self._locked() as fd:
-            snap = _replay(self._read(fd))
-            errors = snap.integrity_reasons
-            if not errors:
+            snap = self._snapshot(fd)
+            errors = list(snap.integrity_reasons)
+            trigger_conf = snap.stop_confirmations.get(trigger) if trigger is not None else None
+            if trigger_conf is not None and trigger_conf.arm_id is not None:
+                trigger_conf = None
+            unpersisted: tuple[StopReason, ...] = ()
+            if errors:
+                unpersisted = reasons
+            else:
                 if trigger is not None and (not _identifier(trigger) or trigger not in snap.reservations):
                     raise ValueError("unknown trigger reservation")
-                synced = self._sync_names()
-                for seq, reason in enumerate(reasons, snap.next_seq):
-                    entry = {"seq": seq, "event": "stop_requested", "reason": reason}
-                    if trigger is not None:
-                        entry["trigger_reservation_id"] = trigger
-                    if not self._append(fd, entry) or not synced:
-                        errors = ("ledger-write-failed",)
-                        break
-            if errors and not snap.stopped:
-                self._mark_failed_stop(reasons[-1])
+                if not self._sync_names():
+                    errors.append("ledger-write-failed")
+                    unpersisted = reasons
+                else:
+                    for idx, reason in enumerate(reasons):
+                        entry = {"seq": snap.next_seq + idx, "event": "stop_requested", "reason": reason}
+                        if trigger is not None:
+                            entry["trigger_reservation_id"] = trigger
+                        if not self._append(fd, entry):
+                            errors.append("ledger-write-failed")
+                            unpersisted = reasons[idx:]
+                            break
+            marker_failed = False
+            if unpersisted and not self._mark_failed_stops(unpersisted):
+                marker_failed = True
+            if unpersisted and trigger_conf is not None and not self._mark_failed_late_arm(trigger_conf.seq):
+                marker_failed = True
+            if marker_failed:
+                errors.append("stop-marker-write-failed")
+            if trigger_conf is not None and trigger is not None:
+                snap = replace(snap, stale_confirmations=snap.stale_confirmations | {trigger})
+            outstanding = snap.outstanding
 
         requested, failed = [], []
-        for record in snap.outstanding:
+        for record in outstanding:
             if _request_shutdown(stopper, record, reasons[-1]):
                 requested.append(record.reservation_id)
             else:
                 failed.append(record.reservation_id)
         return StopDispatchResult(
-            True, not errors, errors, tuple(requested), tuple(failed),
-            tuple(record.reservation_id for record in snap.outstanding),
+            True, not errors, tuple(errors), tuple(requested), tuple(failed),
+            tuple(record.reservation_id for record in outstanding),
         )
 
     def confirm_stop(self, observer: TerminalObserver) -> StopConfirmationResult:
         snap = self.snapshot()
-        if not snap.stop_requests or snap.integrity_uncertain:
+        if not snap.stop_requests or snap.integrity_uncertain or snap.failed_stop_reasons:
             reason = "ledger-write-failed" if snap.stopped else "trial-not-stopped"
             return StopConfirmationResult((), tuple(sorted(snap.unconfirmed_stops)), snap.integrity_reasons or (reason,))
         confirmed = []
         errors = []
         for record in snap.outstanding:
             rid = record.reservation_id
+            if rid in snap.stale_confirmations:
+                if "ledger-write-failed" not in errors:
+                    errors.append("ledger-write-failed")
+                continue
             try:
                 if observer.confirm_stopped(rid, record.provider, record.arm_id) is not True:
                     continue
@@ -892,9 +989,15 @@ class TrialLedger:
                 errors.append("terminal-observation-failed")
                 continue
             with self._locked() as fd:
-                current = _replay(self._read(fd))
-                if current.integrity_uncertain:
-                    errors.extend(current.integrity_reasons)
+                current = self._snapshot(fd)
+                if current.integrity_uncertain or current.failed_stop_reasons:
+                    errors.extend(current.integrity_reasons or ("ledger-write-failed",))
+                    break
+                if rid in current.stale_confirmations:
+                    if "ledger-write-failed" not in errors:
+                        errors.append("ledger-write-failed")
+                    continue
+                if current.stop_requests != snap.stop_requests:
                     break
                 if rid not in current.unconfirmed_stops or current.reservations[rid] != record:
                     continue
