@@ -119,6 +119,8 @@ REJECTED = {
     "no-stop": good_auth(stop_capability=None),
     "stop-partial": good_auth(stop_capability=StopCapability(frozenset({"claude-cloud"}))),
     "stop-bare-string": good_auth(stop_capability=StopCapability("claude-cloud cursor-cloud")),
+    "stop-mapping-false": good_auth(stop_capability=StopCapability({"claude-cloud": False, "cursor-cloud": False})),
+    "stop-mapping-true": good_auth(stop_capability=StopCapability({"claude-cloud": True, "cursor-cloud": True})),
 }
 
 
@@ -145,6 +147,10 @@ def test_incomplete_authorization_permits_zero_launches(auth: PreflightAuthoriza
         {"provider": "claude-cloud", "worst_case_cost": 1, "total_reserved": Decimal("7.5")},
         {"provider": "claude-cloud", "worst_case_cost": 1, "provider_reserved": -1},
         {"provider": "claude-cloud", "worst_case_cost": 1, "total_reserved": None},
+        {"provider": "claude-cloud", "worst_case_cost": Decimal("5.0000000000000000000000000001")},
+        {"provider": "claude-cloud", "worst_case_cost": Decimal("4.0000000000000000000000000001"), "total_reserved": 4},
+        {"provider": "claude-cloud", "worst_case_cost": 1, "provider_reserved": Decimal("4.0000000000000000000000000001")},
+        {"provider": "claude-cloud", "worst_case_cost": Decimal("1E-1000000"), "provider_reserved": 5},
     ],
 )
 def test_invalid_or_over_cap_upper_bound_permits_zero_launches(kwargs: dict) -> None:
@@ -161,6 +167,25 @@ def test_upper_bound_equal_to_both_caps_launches_once() -> None:
     )
     assert result.allowed and result.arm_id == "arm-1" and result.worst_case_cost == Decimal("0.3")
     assert launcher.calls == [("cursor-cloud", Decimal("0.3"))]
+
+
+def test_approved_caps_are_snapshotted_when_the_approval_is_built() -> None:
+    caps = {"claude-cloud": 5, "cursor-cloud": 5}
+    auth = good_auth(approval=approval(provider_caps=caps))
+    launcher = FakeLauncher()
+    assert guarded_launch(auth, launcher, provider="claude-cloud", worst_case_cost=6).reasons == ("provider-cap-exceeded",)
+    caps["claude-cloud"] = 6
+    assert not guarded_launch(auth, launcher, provider="claude-cloud", worst_case_cost=6).allowed
+    assert launcher.calls == []
+
+
+def test_confirmed_stop_providers_are_snapshotted_when_built() -> None:
+    confirmed = {"claude-cloud"}
+    auth = good_auth(stop_capability=StopCapability(confirmed))
+    confirmed.add("cursor-cloud")
+    launcher = FakeLauncher()
+    assert not guarded_launch(auth, launcher, provider="claude-cloud", worst_case_cost=1).allowed
+    assert launcher.calls == []
 
 
 def test_check_launch_budget_rejects_a_disallowed_preflight() -> None:

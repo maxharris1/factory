@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, DecimalException, Inexact, Rounded, localcontext
 from types import MappingProxyType
 from typing import Protocol
 
@@ -39,6 +39,10 @@ class BudgetApproval:
     provider_caps: Mapping[str, object]
     total_cap: object
 
+    def __post_init__(self) -> None:
+        if isinstance(self.provider_caps, Mapping):
+            object.__setattr__(self, "provider_caps", MappingProxyType(dict(self.provider_caps)))
+
 
 @dataclass(frozen=True)
 class MeterObservation:
@@ -49,6 +53,11 @@ class MeterObservation:
 @dataclass(frozen=True)
 class StopCapability:
     confirmed_providers: frozenset[str]
+
+    def __post_init__(self) -> None:
+        confirmed = self.confirmed_providers
+        if isinstance(confirmed, (set, frozenset, list, tuple)) and all(isinstance(p, str) for p in confirmed):
+            object.__setattr__(self, "confirmed_providers", frozenset(confirmed))
 
 
 @dataclass(frozen=True)
@@ -140,9 +149,7 @@ def _validate_budget(approval: BudgetApproval) -> tuple[ValidatedBudget | None, 
 
 def _stop_confirmed(stop: StopCapability) -> bool:
     confirmed = stop.confirmed_providers
-    if isinstance(confirmed, (str, bytes)) or not isinstance(confirmed, Collection):
-        return False
-    return all(isinstance(p, str) for p in confirmed) and set(TRIAL_PROVIDERS) <= set(confirmed)
+    return isinstance(confirmed, frozenset) and set(TRIAL_PROVIDERS) <= confirmed
 
 
 def validate_preflight(auth: PreflightAuthorization | None) -> PreflightDecision:
@@ -213,9 +220,17 @@ def check_launch_budget(
         return LaunchBudgetDecision(False, ("amount-invalid",))
 
     reasons = []
-    if provider_spent + cost > budget.provider_caps[provider]:
+    try:
+        with localcontext() as exact:
+            exact.prec = 100
+            exact.traps[Inexact] = exact.traps[Rounded] = True
+            provider_total = provider_spent + cost
+            grand_total = total_spent + cost
+    except DecimalException:
+        return LaunchBudgetDecision(False, ("amount-invalid",))
+    if provider_total > budget.provider_caps[provider]:
         reasons.append("provider-cap-exceeded")
-    if total_spent + cost > budget.total_cap:
+    if grand_total > budget.total_cap:
         reasons.append("total-cap-exceeded")
     if reasons:
         return LaunchBudgetDecision(False, tuple(reasons), cost)
