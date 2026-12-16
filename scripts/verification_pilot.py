@@ -42,6 +42,7 @@ THRESHOLDS = (
 )
 UNIT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 HEAD = re.compile(r"[0-9a-f]{40}")
+OVERPRECISE = re.compile(r"\.\d{7,}")
 
 
 @dataclass(frozen=True)
@@ -123,13 +124,24 @@ def _instant(value, name: str) -> datetime:
         parsed = datetime.fromisoformat(_text(value, name).replace("Z", "+00:00"))
     except ValueError:
         _fail(f"{name} is not an ISO timestamp")
+    if OVERPRECISE.search(value):
+        _fail(f"{name} is finer than microseconds")
     if parsed.tzinfo is None:
         _fail(f"{name} has no timezone")
     return parsed.astimezone(UTC)
 
 
 def _iso(value: datetime) -> str:
-    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ" if value.microsecond else "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _commit(value, name: str) -> str | None:
+    """Group a full commit id with colons so redaction never reads it as an opaque key."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not HEAD.fullmatch(value):
+        _fail(f"{name} is not a full commit")
+    return bytes.fromhex(value).hex(":", 8)
 
 
 def _window(raw, name: str) -> tuple[datetime, datetime]:
@@ -148,7 +160,7 @@ def _exposure(raw, name: str) -> Exposure:
     raw = _fields(raw, name, {"stage", "reason", "head"})
     return Exposure(
         _optional(raw["stage"], f"{name}.stage"), _optional(raw["reason"], f"{name}.reason"),
-        _optional(raw["head"], f"{name}.head"),
+        _commit(raw["head"], f"{name}.head"),
     )
 
 
@@ -166,9 +178,7 @@ def _assignment(raw, bounds: dict[str, tuple[datetime, datetime]]) -> Assignment
         _fail(f"{name} arm is not pilot or comparison")
     if raw["risk"] not in RISKS:
         _fail(f"{name} risk is not low, medium or high")
-    head = _optional(raw["head"], f"{name}.head")
-    if head is not None and not HEAD.fullmatch(head):
-        _fail(f"{name} head is not a full commit")
+    head = _commit(raw["head"], f"{name}.head")
     assigned = _instant(raw["assigned_at"], f"{name}.assigned_at")
     start, end = bounds[raw["arm"]]
     if not start <= assigned < end:
@@ -291,9 +301,11 @@ def freeze(protocol: Protocol) -> dict:
     classes = {a.unit: exposure_class(a) for a in protocol.assignments}
     match = _pair(protocol, classes)
     excluded = {e.unit: e.reason for e in protocol.exclusions}
+    cutoff = _instant(protocol.cutoff, "cutoff")
     units = [
         {
-            "unit": a.unit, "arm": a.arm, "exposure": classes[a.unit], "finished": a.finished_at is not None,
+            "unit": a.unit, "arm": a.arm, "exposure": classes[a.unit],
+            "finished": a.finished_at is not None and _instant(a.finished_at, "finished_at") <= cutoff,
             "excluded": excluded.get(a.unit), "match": match[a.unit],
             "cell": dict(zip(MATCH_ON, _cell(a, protocol.size_buckets))),
         }

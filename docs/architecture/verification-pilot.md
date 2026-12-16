@@ -27,6 +27,7 @@ quietly change the cohort it is judged on. An invalid bundle exits 2 with
 every field below. Input order does not matter: assignments and exclusions
 are sorted by unit and timestamps are normalised to UTC.
 
+- Timestamps keep up to microsecond precision; a finer one is refused.
 - `pilot_bounds` and `comparison_bounds` are half-open UTC windows. The
   comparison window must end by the time the pilot starts, and every
   assignment must fall inside its own arm's window.
@@ -38,7 +39,8 @@ are sorted by unit and timestamps are normalised to UTC.
   `0-99`, `100-499` and `500+`.
 - `assignments` keeps one row per original assignment: an opaque unit id,
   the arm, the match fields, the head, `assigned_at`, `finished_at` (`null`
-  while unfinished) and the recorded exposure proof.
+  while unfinished) and the recorded exposure proof. Both heads must be full
+  commits and freeze as colon-grouped hex, so redaction keeps them intact.
 - `exclusions` are declared up front with a reason each.
 - `harm_thresholds` are the maximum escape, false-block and intervention
   deltas and the minimum executed pilot units, matched pairs and matured
@@ -62,7 +64,8 @@ plus the head its receipt is bound to.
 
 The `cohort` block counts assigned, unfinished and excluded units and the
 exposure classes per arm. Assigned-but-unfinished work stays in every count
-and in `units`. It is never dropped.
+and in `units`. It is never dropped. Work that finished after the cutoff
+counts as unfinished, as `verified_delivery` treats it as pending.
 
 Matching is exact on `match_on`. Within each cell, non-excluded pilot units
 are paired one-to-one, in unit order, with non-excluded comparison units

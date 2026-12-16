@@ -204,3 +204,54 @@ def test_no_live_code_imports_the_pilot_reader():
         if path != SCRIPT and "verification_pilot" in path.read_text(encoding="utf-8")
     ]
     assert hits == []
+
+
+@pytest.mark.parametrize("sha", ["57296e1e5461cefdac2a1043b5fc37a25b03ead0", "a6411b75f0c1d2e3f4a5b6c7d8e9f00112233445"])
+def test_ac1_real_commit_heads_freeze_bound(capsys, tmp_path, sha):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    row = next(r for r in bundle["assignments"] if r["unit"] == "p-01")
+    row["head"] = row["exposure"]["head"] = sha
+    code, out, err = _run(capsys, "freeze", "--bundle", _write(tmp_path, bundle))
+    assert (code, err) == (0, "")
+    result = json.loads(out)
+    assert _units(result)["p-01"]["exposure"] == "executed"
+    frozen = next(a for a in result["protocol"]["assignments"] if a["unit"] == "p-01")
+    assert frozen["head"] == frozen["exposure"]["head"]
+    assert frozen["head"].replace(":", "") == sha
+    row["exposure"]["head"] = "b" * 40
+    assert _units(_freeze(bundle))["p-01"]["exposure"] == "contaminated"
+
+
+def test_ac1_subsecond_bounds_keep_their_precision(capsys, tmp_path):
+    base = _freeze(pilot.BUILTIN_BUNDLE)["protocol_digest"]
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    bundle["pilot_bounds"]["end"] = "2026-12-01T00:00:00.500Z"
+    code, out, err = _run(capsys, "freeze", "--bundle", _write(tmp_path, bundle), "--digest", base)
+    assert (code, out, err) == (2, "", "protocol-digest-mismatch\n")
+    bundle["assignments"][0].update(assigned_at="2026-12-01T00:00:00.250Z", finished_at=None)
+    protocol = _freeze(bundle)["protocol"]
+    assert protocol["pilot_bounds"]["end"] == "2026-12-01T00:00:00.500000Z"
+    assert "2026-12-01T00:00:00.250000Z" in {a["assigned_at"] for a in protocol["assignments"]}
+    bundle["assignments"][0]["assigned_at"] = "2026-12-01T00:00:00.500Z"
+    code, out, err = _run(capsys, "freeze", "--bundle", _write(tmp_path, bundle))
+    assert code == 2 and out == "" and "outside the pilot bounds" in err
+
+
+@pytest.mark.parametrize("stamp", ["2026-11-03T10:00:00.1234567Z", "2026-11-03T10:00:00.000000001+00:00"])
+def test_ac1_unsupported_timestamp_precision_is_refused(capsys, tmp_path, stamp):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    bundle["assignments"][0]["assigned_at"] = stamp
+    code, out, err = _run(capsys, "freeze", "--bundle", _write(tmp_path, bundle))
+    assert code == 2 and out == "" and err.startswith("invalid bundle")
+
+
+def test_ac1_work_finished_after_cutoff_counts_as_unfinished():
+    base = _freeze(pilot.BUILTIN_BUNDLE)
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    row = next(r for r in bundle["assignments"] if r["unit"] == "p-05")
+    row["finished_at"] = "2026-12-16T00:00:00Z"
+    result = _freeze(bundle)
+    assert _units(result)["p-05"]["finished"] is False
+    assert result["cohort"]["unfinished"] == base["cohort"]["unfinished"]
+    row["finished_at"] = bundle["cutoff"]
+    assert _units(_freeze(bundle))["p-05"]["finished"] is True
