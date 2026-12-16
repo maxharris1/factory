@@ -1,18 +1,26 @@
 import hashlib
 import json
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import threading
 from dataclasses import FrozenInstanceError, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 from lib import qa_provider_eval
 from lib.factory_md import load_factory_md
+from lib.qa_attribution import Attribution
 from lib.qa_fixture_db import FixtureRefused
 from lib.qa_provider_eval import grading_rules_hash, scenario_bundle_hash
+from lib.qa_runners import RunnerOutage
+from lib.qa_runners.claude_cloud import ClaudeCloudRunner
+from lib.qa_runners.cursor_cloud import CursorCloudRunner
 from lib.qa_storage import BUNDLE_CAP, RESULT_CAP
 from lib.redact import redact
 from scripts import qa_dashboard_reset as dashboard, qa_provider_trial as trial
@@ -351,3 +359,144 @@ def test_rehearse_cli_and_no_github_network_or_gate_side_effects(tmp_path, monke
     assert len(data["manifests"]) == 6
     assert data["gate_effect"] == "none"
     assert data["github_comments"] == 0
+
+
+def test_rehearse_scores_each_arm_from_its_own_collected_evidence(tmp_path):
+    fixtures = tmp_path / "fixtures-boot"
+    fixtures.mkdir()
+    shutil.copy(FIXTURES / "claude_transport.json", fixtures / "claude_transport.json")
+    cursor_doc = json.loads((FIXTURES / "cursor_transport.json").read_text(encoding="utf-8"))
+    cursor_doc["probes"]["clean"] = cursor_doc["probes"]["unavailable-env"]
+    cursor_doc["browser_reports"]["clean"] = cursor_doc["browser_reports"]["unavailable-env"]
+    (fixtures / "cursor_transport.json").write_text(json.dumps(cursor_doc), encoding="utf-8")
+
+    manifest = trial.build_manifest()
+    ledger = trial.rehearse(manifest, root=tmp_path / "trial-boot", fixtures_dir=fixtures)
+    by_key = {(rec.case_id, rec.provider): rec for rec in ledger.arm_records}
+
+    claude_01 = by_key[("01", "claude-cloud")]
+    assert claude_01.decision == "PASS"
+    assert claude_01.attribution_cause == "verified"
+    assert claude_01.manifest_parity is True
+
+    cursor_01 = by_key[("01", "cursor-cloud")]
+    assert cursor_01.decision == "BLOCKED"
+    assert cursor_01.attribution_cause == "setup-failure"
+    assert cursor_01.attribution_role == "lane-operator"
+    assert cursor_01.manifest_parity is False
+
+    classified_by_run = {entry.identity.run_id: entry for entry in ledger.evidence}
+    cursor_pred = classified_by_run[cursor_01.run_id].scenarios["ticket-band"]
+    assert isinstance(cursor_pred, Attribution) and cursor_pred.inconclusive is True
+    assert classified_by_run[claude_01.run_id].scenarios["ticket-band"] == "verified"
+
+    candidates = [
+        qa_provider_eval.candidate_from_rows(job, run, truth_result=case.expected_result)
+        for job, run in zip(ledger.jobs, ledger.qa_runs)
+        for case in manifest.cases
+        if run["ticket_id"].endswith(f"-case-{case.case_id}")
+    ]
+    matched = qa_provider_eval.compare_matched_pairs(candidates)
+    assert matched.coverage_runs == 6
+    assert matched.comparable_pairs == 1
+    assert matched.agreed_pairs == 1
+
+    fixtures_browser = tmp_path / "fixtures-browser"
+    fixtures_browser.mkdir()
+    shutil.copy(FIXTURES / "cursor_transport.json", fixtures_browser / "cursor_transport.json")
+    claude_doc = json.loads((FIXTURES / "claude_transport.json").read_text(encoding="utf-8"))
+    claude_doc["browser_reports"]["clean"] = claude_doc["browser_reports"]["unavailable-env"]
+    (fixtures_browser / "claude_transport.json").write_text(json.dumps(claude_doc), encoding="utf-8")
+
+    ledger_browser = trial.rehearse(manifest, root=tmp_path / "trial-browser", fixtures_dir=fixtures_browser)
+    by_key_b = {(rec.case_id, rec.provider): rec for rec in ledger_browser.arm_records}
+    assert by_key_b[("01", "claude-cloud")].decision == "BLOCKED"
+    assert by_key_b[("01", "claude-cloud")].attribution_cause != "verified"
+    assert by_key_b[("01", "cursor-cloud")].decision == "PASS"
+    assert by_key_b[("01", "cursor-cloud")].attribution_cause == "verified"
+
+
+def test_rehearse_ignores_http_proxy_env_and_keeps_traffic_on_loopback(tmp_path, monkeypatch):
+    real_connect = socket.create_connection
+
+    def loopback_only(address, *args, **kwargs):
+        host = address[0] if isinstance(address, tuple) else str(address)
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise AssertionError(f"outbound non-loopback network blocked: {host}")
+        return real_connect(address, *args, **kwargs)
+
+    for var in ("NO_PROXY", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:8080")
+    monkeypatch.setattr(socket, "create_connection", loopback_only)
+
+    ledger = trial.rehearse(trial.build_manifest(), root=tmp_path / "proxy-invalid", fixtures_dir=FIXTURES)
+    assert len(ledger.arm_records) == 6
+
+    recorded_proxy_requests: list[str] = []
+
+    class _RecordingProxy(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _record(self) -> None:
+            recorded_proxy_requests.append(f"{self.command} {self.path}")
+            self.send_response(502)
+            self.end_headers()
+
+        do_GET = _record
+        do_POST = _record
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), _RecordingProxy)
+    proxy.daemon_threads = True
+    thread = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
+        monkeypatch.setenv("http_proxy", proxy_url)
+        monkeypatch.setenv("HTTP_PROXY", proxy_url)
+        ledger_local = trial.rehearse(trial.build_manifest(), root=tmp_path / "proxy-local", fixtures_dir=FIXTURES)
+        assert len(ledger_local.arm_records) == 6
+        assert recorded_proxy_requests == []
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        thread.join(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("runner_cls", "failing_provider", "healthy_provider"),
+    [
+        (CursorCloudRunner, "cursor-cloud", "claude-cloud"),
+        (ClaudeCloudRunner, "claude-cloud", "cursor-cloud"),
+    ],
+)
+def test_rehearse_retains_preflight_outage_arms_and_continues_comparison(
+    tmp_path, runner_cls, failing_provider, healthy_provider,
+):
+    with mock.patch.object(runner_cls, "ping", side_effect=RunnerOutage("synthetic preflight outage")):
+        ledger = trial.rehearse(trial.build_manifest(), root=tmp_path / failing_provider, fixtures_dir=FIXTURES)
+
+    assert len(ledger.arm_records) == 6
+    assert len(ledger.jobs) == 6
+    assert len(ledger.qa_runs) == 6
+    assert len(ledger.evidence) == 6
+    assert len(ledger.manifests) == 6
+    assert len(ledger.truth) == 6
+    assert json.loads(trial.render_ledger(ledger))["gate_effect"] == "none"
+
+    by_key = {(rec.case_id, rec.provider): rec for rec in ledger.arm_records}
+    for case_id in ("01", "02", "03"):
+        failed = by_key[(case_id, failing_provider)]
+        assert failed.decision == "BLOCKED"
+        assert failed.evidence_state == "launch-failed"
+        assert failed.launch_error == "synthetic preflight outage"
+        assert failed.observations_complete is False
+        assert failed.manifest_parity is False
+
+    assert by_key[("01", healthy_provider)].decision == "PASS"
+    assert by_key[("01", healthy_provider)].attribution_cause == "verified"
+    assert by_key[("02", healthy_provider)].decision == "FAIL"
+    assert by_key[("02", healthy_provider)].attribution_cause == "product-defect"
+    assert by_key[("03", healthy_provider)].decision == "BLOCKED"
+    assert by_key[("03", healthy_provider)].attribution_cause == "setup-failure"

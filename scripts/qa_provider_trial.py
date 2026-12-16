@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -450,6 +451,19 @@ class _AdapterOutcome:
     launch_error: str | None
 
 
+def _sanitize_error(exc: Exception) -> str:
+    cleaned = _HOME_PATH.sub("<path>/", redact(str(exc)))
+    text = " ".join(cleaned.split())[:160]
+    return text or type(exc).__name__
+
+
+def _disable_proxies(runner: CursorCloudRunner) -> None:
+    redirect_handlers = [
+        handler for handler in runner._opener.handlers if isinstance(handler, urllib.request.HTTPRedirectHandler)
+    ]
+    runner._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), *redirect_handlers)
+
+
 def _run_claude_adapter(
     *,
     lane: Lane,
@@ -503,35 +517,43 @@ def _run_claude_adapter(
 
     home_dir = lane_root / "home"
     home_dir.mkdir(parents=True, exist_ok=True)
-    config = ClaudeCloudConfig(
-        config_dir=lane_root / "config",
-        work_root=lane_root / "runner",
-        repo_cache_root=lane_root / "repos",
-        environments={lane.environment_name: "ccpool_trial_rehearsal"},
-    )
-    runner = ClaudeCloudRunner(
-        config,
-        run=fake_run,
-        run_pty=fake_run_pty,
-        home=home_dir,
-        environ={"PATH": "/usr/bin:/bin", "HOME": str(home_dir)},
-    )
-    ping_version = runner.ping()
+    ping_version: str | None = None
     try:
+        config = ClaudeCloudConfig(
+            config_dir=lane_root / "config",
+            work_root=lane_root / "runner",
+            repo_cache_root=lane_root / "repos",
+            environments={lane.environment_name: "ccpool_trial_rehearsal"},
+        )
+        runner = ClaudeCloudRunner(
+            config,
+            run=fake_run,
+            run_pty=fake_run_pty,
+            home=home_dir,
+            environ={"PATH": "/usr/bin:/bin", "HOME": str(home_dir)},
+        )
+        ping_version = runner.ping()
         launched = runner.launch(lane)
     except LaunchError as exc:
+        version_label = f"claude-{ping_version}" if ping_version else "claude-unknown"
         return _AdapterOutcome(
             delivered_brief=captured_brief,
-            adapter_version=f"claude-{ping_version}",
+            adapter_version=version_label,
             adapter_machine="unknown",
             agent_id=None,
             agent_url=None,
             observations=None,
             stopped=False,
-            launch_error=" ".join(redact(str(exc)).split())[:160],
+            launch_error=_sanitize_error(exc),
         )
 
-    info = runner.describe(launched.agent_id)
+    try:
+        info = runner.describe(launched.agent_id)
+        adapter_version = info.version
+        adapter_machine = info.machine
+    except LaunchError:
+        adapter_version = f"claude-{ping_version}"
+        adapter_machine = "unknown"
     chunks = iter(["".join(json.dumps(rec, sort_keys=True) + "\n" for rec in records).encode("utf-8")])
     now = [0.0]
 
@@ -551,14 +573,18 @@ def _run_claude_adapter(
         clock=clock,
         sleep=lambda _: None,
     )
+    try:
+        stopped = runner.status(launched.agent_id) == "ended"
+    except LaunchError:
+        stopped = False
     return _AdapterOutcome(
         delivered_brief=captured_brief,
-        adapter_version=info.version,
-        adapter_machine=info.machine,
+        adapter_version=adapter_version,
+        adapter_machine=adapter_machine,
         agent_id=launched.agent_id,
         agent_url=launched.url,
         observations=observations,
-        stopped=runner.status(launched.agent_id) == "ended",
+        stopped=stopped,
         launch_error=None,
     )
 
@@ -669,14 +695,16 @@ def _run_cursor_adapter(
     )
     try:
         port = server.server_address[1]
-        config = CursorCloudConfig(
-            api_base=f"http://127.0.0.1:{port}",
-            key_env=_TRIAL_CURSOR_KEY_ENV,
-            work_root=lane_root / "runner",
-        )
-        runner = CursorCloudRunner(config, environ={_TRIAL_CURSOR_KEY_ENV: _TRIAL_CURSOR_KEY_VALUE})
-        ping_version = runner.ping()
+        ping_version = "unknown"
         try:
+            config = CursorCloudConfig(
+                api_base=f"http://127.0.0.1:{port}",
+                key_env=_TRIAL_CURSOR_KEY_ENV,
+                work_root=lane_root / "runner",
+            )
+            runner = CursorCloudRunner(config, environ={_TRIAL_CURSOR_KEY_ENV: _TRIAL_CURSOR_KEY_VALUE})
+            _disable_proxies(runner)
+            ping_version = runner.ping()
             launched = runner.launch(lane)
         except LaunchError as exc:
             return _AdapterOutcome(
@@ -687,9 +715,15 @@ def _run_cursor_adapter(
                 agent_url=None,
                 observations=None,
                 stopped=False,
-                launch_error=" ".join(redact(str(exc)).split())[:160],
+                launch_error=_sanitize_error(exc),
             )
-        info = runner.describe(launched.agent_id)
+        try:
+            info = runner.describe(launched.agent_id)
+            adapter_version = info.version
+            adapter_machine = info.machine
+        except LaunchError:
+            adapter_version = ping_version
+            adapter_machine = "unknown"
         now = [0.0]
 
         def clock() -> float:
@@ -707,14 +741,18 @@ def _run_cursor_adapter(
             clock=clock,
             sleep=lambda _: None,
         )
+        try:
+            stopped = runner.status(launched.agent_id) == "ended"
+        except LaunchError:
+            stopped = False
         return _AdapterOutcome(
             delivered_brief=state["delivered_brief"],
-            adapter_version=info.version,
-            adapter_machine=info.machine,
+            adapter_version=adapter_version,
+            adapter_machine=adapter_machine,
             agent_id=launched.agent_id,
             agent_url=launched.url,
             observations=observations,
-            stopped=runner.status(launched.agent_id) == "ended",
+            stopped=stopped,
             launch_error=None,
         )
     finally:
@@ -730,6 +768,65 @@ def _cap_check(observations: Observations | None, name: str, fallback: str) -> C
         if cap.name == name:
             return Check(cap.status == caps.MEASURED, cap.detail or cap.status)
     return Check(False, fallback)
+
+
+def _browser_failure(observations: Observations | None) -> str | None:
+    if observations is None or not observations.browser:
+        return "browser report missing"
+    for report in observations.browser:
+        observed = report.get("observed")
+        expected = report.get("expected")
+        if not isinstance(observed, Sequence) or isinstance(observed, (str, bytes)):
+            return "browser report malformed"
+        for event in observed:
+            if not isinstance(event, Mapping):
+                continue
+            kind = event.get("kind")
+            if kind in ("requestfailed", "pageerror"):
+                return f"browser observed {kind}"
+            status = event.get("status")
+            if kind in ("navigation", "response") and isinstance(status, int) and status >= 400:
+                return f"browser {kind} returned HTTP {status}"
+        if isinstance(expected, Sequence) and not isinstance(expected, (str, bytes)):
+            for exp in expected:
+                if not isinstance(exp, Mapping):
+                    continue
+                if not any(
+                    isinstance(obs, Mapping) and all(obs.get(k) == v for k, v in exp.items())
+                    for obs in observed
+                ):
+                    return "browser did not observe expected event"
+    return None
+
+
+def _collected_blocker(
+    observations: Observations | None,
+    env_manifest: qa_env_manifest.EnvironmentManifest,
+    *,
+    boot_check: Check,
+    fixture_check: Check,
+    artifacts_check: Check,
+    browser_issue: str | None,
+    case: TrialCase,
+    head_title: str | None,
+) -> str | None:
+    if not boot_check.ok:
+        return boot_check.detail
+    if not fixture_check.ok:
+        return fixture_check.detail
+    if not artifacts_check.ok:
+        return artifacts_check.detail
+    if env_manifest.untestable:
+        return env_manifest.untestable[0].reason
+    if not env_manifest.complete:
+        return env_manifest.diagnostics[0] if env_manifest.diagnostics else "observations incomplete"
+    if observations is None or not observations.data:
+        return "missing lane database observation"
+    if browser_issue is not None:
+        return browser_issue
+    if case.doctor_status != 200 or head_title is None:
+        return f"dashboard doctor returned HTTP {case.doctor_status}"
+    return None
 
 
 def _rehearse_arm(
@@ -872,6 +969,10 @@ def _rehearse_arm(
     lane_evidences: list[LaneEvidence] = []
     head_app: ScenarioResult | None = None
     base_app: ScenarioResult | None = None
+    boot_check = _cap_check(outcome.observations, caps.APP_SERVICES, "boot unverified")
+    fixture_check = _cap_check(outcome.observations, caps.FIXTURES, "fixture unverified")
+    artifacts_cap_check = _cap_check(outcome.observations, caps.ARTIFACTS, "artifacts unverified")
+    browser_issue = _browser_failure(outcome.observations)
     artifact_check = Check(True, "bundle collected")
     evidence_state = "collected"
 
@@ -881,10 +982,24 @@ def _rehearse_arm(
         lane_rows.append(make_lane_row(1, "head", work.revision, "gap", reason="launch-failed"))
     else:
         storage = _MemoryStorage()
-        browser_report = transport["browser_reports"][case.kind]
-        if case.doctor_status != 200 or head_title is None:
+        head_browser_report: Mapping[str, object] = (
+            outcome.observations.browser[0]
+            if outcome.observations is not None and outcome.observations.browser
+            else {}
+        )
+        blocker = _collected_blocker(
+            outcome.observations,
+            env_manifest,
+            boot_check=boot_check,
+            fixture_check=fixture_check,
+            artifacts_check=artifacts_cap_check,
+            browser_issue=browser_issue,
+            case=case,
+            head_title=head_title,
+        )
+        if blocker is not None:
             head_result_word, head_status, head_cause = "inconclusive", "BLOCKED", None
-            head_observed = f"dashboard doctor returned HTTP {case.doctor_status}"
+            head_observed = blocker
         elif head_title == base_title:
             head_result_word, head_status, head_cause = "verified", "PASS", None
             head_observed = f"ticket title matched {head_title}"
@@ -896,7 +1011,7 @@ def _rehearse_arm(
             storage, repo=repo, run_id=run_id, lane_no=1, kind="head",
             commit=work.revision, base_commit=work.base_commit, scenario_id=scenario.id,
             scenario_result=head_result_word, lane_status=head_status, observed=head_observed,
-            browser_report=browser_report, cause=head_cause,
+            browser_report=head_browser_report, cause=head_cause,
             include_result=not fault.missing_result, include_bundle=not fault.missing_bundle,
         )
         try:
@@ -925,6 +1040,8 @@ def _rehearse_arm(
                 agent_id=outcome.agent_id, agent_url=outcome.agent_url,
             ))
         else:
+            if not artifacts_cap_check.ok:
+                artifact_check = artifacts_cap_check
             head_folder = qa_evidence.lane_dir(evidence_root, repo, ticket_slot, run_id, 1)
             head_manifest = json.loads((head_folder / MANIFEST_NAME).read_bytes())
             lane_evidences.append(LaneEvidence(
@@ -943,7 +1060,7 @@ def _rehearse_arm(
                     storage, repo=repo, run_id=run_id, lane_no=2, kind="regression",
                     commit=work.base_commit, base_commit=work.base_commit, scenario_id=scenario.id,
                     scenario_result="verified", lane_status="PASS", observed=base_observed,
-                    browser_report=transport["browser_reports"]["clean"],
+                    browser_report=head_browser_report,
                 )
                 collected_base = qa_evidence.collect(
                     run_id, 2, storage=storage, repo=repo, ticket=ticket_slot, root=evidence_root,
@@ -971,10 +1088,18 @@ def _rehearse_arm(
 
     audit_clean = audit_verdict == "clean"
     audit_gaps = () if audit_clean else tuple(gap.kind for gap in audit_verdict)
-    boot_check = _cap_check(outcome.observations, caps.APP_SERVICES, "boot unverified")
-    fixture_check = _cap_check(outcome.observations, caps.FIXTURES, "fixture unverified")
 
-    if audited_decision.result == "PASS" and audit_clean and head_app is not None and head_app.result == "verified":
+    if (
+        audited_decision.result == "PASS"
+        and audit_clean
+        and head_app is not None
+        and head_app.result == "verified"
+        and boot_check.ok
+        and fixture_check.ok
+        and artifact_check.ok
+        and env_manifest.parity
+        and browser_issue is None
+    ):
         scenario_prediction: Attribution | str = "verified"
         attribution_cause = "verified"
         attribution_role: str | None = None
