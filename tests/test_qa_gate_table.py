@@ -1088,3 +1088,49 @@ def test_a_replayed_report_while_the_resumed_retry_is_open_leaves_the_retry_open
     _assert_parked_after_second_stop(run)
     assert [source for source, _ in _env_wakes(run)] == ["v1", resumed_by]
 
+
+
+@pytest.mark.parametrize("resume", [_resume_by_answers, _resume_by_go], ids=["answers", "go"])
+def test_a_replayed_report_while_the_resumed_retry_runs_leaves_the_retry_running(
+    tmp_path: Path, resume
+) -> None:
+    run = _pulling(Harness(tmp_path, blocking()))
+    _parked_once(run)
+    resumed_by = resume(run)
+    _lane_reports(run, "q3", HEAD_A, "BLOCKED")
+    run.poll(2)
+    job = run.queue.claim("qa")
+    assert job is not None
+
+    run.post("q2-dup", next(c.body for c in run.thread.comments if c.id == "q2"))
+    run.poll(3)
+
+    assert _outcome(run, "q2-dup") == ("qa-duplicate",)
+    assert _env_wakes(run) == [("v1", FIRST_STOP_KEY)]
+    assert _inbox_keys(run) == [(f"{REPO}\x1f{TICKET}\x1fqa-env-failed\x1fv1",)]
+    assert run.rows("SELECT state FROM qa_runs ORDER BY rowid DESC LIMIT 1") == [("running",)]
+    assert run.rows("SELECT workflow_state FROM ticket_state") != [("waiting-max",)]
+
+    run.post("q4", qa_report(HEAD_A, "BLOCKED"))
+    run.queue.finish(job.id, owner="qa", handoff_comment_id="q4")
+    run.poll(6)
+    assert _outcome(run, "q4") == ("qa-reported",)
+    _assert_parked_after_second_stop(run)
+    assert [source for source, _ in _env_wakes(run)] == ["v1", resumed_by]
+
+
+def test_the_retry_takes_its_own_report_over_a_replay_polled_with_it(tmp_path: Path) -> None:
+    run = _pulling(Harness(tmp_path, blocking()))
+    _parked_once(run)
+    _resume_by_answers(run)
+    _lane_reports(run, "q3", HEAD_A, "BLOCKED")
+    run.poll(2)
+
+    run.post("q2-dup", next(c.body for c in run.thread.comments if c.id == "q2"))
+    _lane_reports(run, "q4", HEAD_A, "BLOCKED")
+    run.poll(6)
+
+    assert _outcome(run, "q2-dup") == ("qa-duplicate",)
+    assert _outcome(run, "q4") == ("qa-reported",)
+    _assert_parked_after_second_stop(run)
+    assert [source for source, _ in _env_wakes(run)] == ["v1", "ans-1"]

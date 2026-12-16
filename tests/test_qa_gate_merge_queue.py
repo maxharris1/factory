@@ -119,7 +119,7 @@ QA_FAILURE = "- [blocking] f-1 broken\n| qa-1 | ac-1 | Failed | https://example.
 
 def _qa_reports(board: Board, pr, comment_id: str, result: str) -> None:
     board.post(pr, comment_id, qa_report(sha(2), result, body=QA_FAILURE), "grok-login")
-    board.finish("qa")
+    board.queue.finish(board.claim("qa").id, owner="qa", handoff_comment_id=comment_id)
     for _ in range(4):
         board.poll()
 
