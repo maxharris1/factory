@@ -4102,10 +4102,13 @@ def test_adopted_lane_is_unknown_and_copies_no_label_once_observation_is_disable
             assert "pool_member" not in json.loads(rebuilt[lost].read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("first_adopter", ["observing", "not-observing"])
 @pytest.mark.parametrize("kind", ["local", "remote"])
 @pytest.mark.parametrize("lost", ["lane", "session"])
 @pytest.mark.parametrize("conflict", ["other-label", "session-missing-label", "lane-missing-label"])
-def test_adopted_lane_is_unknown_when_its_markers_disagree(tmp_path: Path, conflict: str, lost: str, kind: str) -> None:
+def test_adopted_lane_is_unknown_when_its_markers_disagree(
+    tmp_path: Path, conflict: str, lost: str, kind: str, first_adopter: str
+) -> None:
     with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
         runner, _ = _observing_runner(tmp_path, kind, _pool(syn_a=account_a, syn_b=account_b), _states(**B_FIRST))
         lane = _lane(environment="qa-pool")
@@ -4120,7 +4123,9 @@ def test_adopted_lane_is_unknown_when_its_markers_disagree(tmp_path: Path, confl
         else:
             _set_pool_member(lane_marker, None)
 
-        adopted = _fresh(runner).launch(lane)
+        first = _fresh(runner)
+        first.config = replace(first.config, pool_observation=first_adopter == "observing")
+        adopted = first.launch(lane)
 
         assert (adopted.agent_id, adopted.url) == (launched.agent_id, launched.url)
         assert adopted.served_by is None
