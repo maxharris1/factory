@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import lib.qa_evidence
+from lib.orch_yml import QaStorage
+from lib.qa_cloud import QaWorker
 from lib.qa_evidence import Recycled, record_evidence_dir, recycle, run_dir
 from tests.test_dispatcher import setup
 
@@ -37,6 +41,7 @@ def _run(
     run_id: str,
     folder: str | Path | None,
     *,
+    repo: str = REPO,
     ticket: str = TICKET,
     arm: str = "primary",
     state: str = "reported",
@@ -49,22 +54,22 @@ def _run(
             state, started_at
         ) VALUES (?, ?, ?, ?, 1, 'full', 'codex', ?, ?, ?, ?)
         """,
-        (run_id, REPO.lower(), ticket, run_id.ljust(40, "0"), arm, f"job-{run_id}", state, started_at),
+        (run_id, repo.lower(), ticket, run_id.ljust(40, "0"), arm, f"job-{run_id}", state, started_at),
     )
     if folder is not None:
         record_evidence_dir(db, run_id, Path(folder))
     db.commit()
 
 
-def _closed(db: sqlite3.Connection, ticket: str, state: str, at: float) -> None:
+def _closed(db: sqlite3.Connection, ticket: str, state: str, at: float, *, repo: str = REPO) -> None:
     db.execute(
         "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, ?, ?)",
-        (REPO, ticket, state),
+        (repo, ticket, state),
     )
     db.execute(
         "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
         "VALUES (?, ?, 'reviewing', ?, ?, 'test')",
-        (REPO, ticket, state, at),
+        (repo, ticket, state, at),
     )
     db.commit()
 
@@ -218,6 +223,45 @@ def test_closed_ticket_retention_is_30_days(
             *(f"lane-2/{rel}" for rel in _files("s-h")),
         }
     assert report.skipped == ()
+
+
+def test_worker_recycle_uses_repo_lifecycle_days(db: sqlite3.Connection, root: Path) -> None:
+    other_repo = "Beta/App"
+    artifacts = ["s-a/shot.png", "s-a/video.webm", "lane.log"]
+    manifests = {"lane-1/result.json", "lane-1/manifest.json"}
+    kept_all = manifests | {f"lane-1/{rel}" for rel in artifacts}
+
+    expired_15 = run_dir(root, REPO, "12", "run-15")
+    expired_14 = run_dir(root, REPO, "13", "run-14")
+    kept_13 = run_dir(root, REPO, "14", "run-13")
+    other_15 = run_dir(root, other_repo, "21", "run-other")
+
+    for run_id, folder, repo, ticket, closed_days in (
+        ("run-15", expired_15, REPO, "12", 15),
+        ("run-14", expired_14, REPO, "13", 14),
+        ("run-13", kept_13, REPO, "14", 13),
+        ("run-other", other_15, other_repo, "21", 15),
+    ):
+        _lane(folder, 1, {"s-a": "verified"}, artifacts)
+        _run(db, run_id, folder, repo=repo, ticket=ticket)
+        _closed(db, ticket, "merged", NOW - closed_days * DAY, repo=repo)
+
+    worker = SimpleNamespace(
+        evidence={
+            REPO.lower(): QaStorage("bucket", "us-east-1", None, "K", "S", root, lifecycle_days=14),
+            other_repo.lower(): QaStorage("bucket", "us-east-1", None, "K", "S", root),
+        },
+        queue=SimpleNamespace(connect=lambda: nullcontext(db), now=lambda: NOW),
+        log=lambda _msg: None,
+        _skips_logged=set(),
+    )
+
+    QaWorker._recycle(worker)
+
+    assert _remaining(expired_15) == manifests
+    assert _remaining(expired_14) == manifests
+    assert _remaining(kept_13) == kept_all
+    assert _remaining(other_15) == kept_all
 
 
 @pytest.mark.parametrize("where", ["sibling", "symlink", "dotdot"])

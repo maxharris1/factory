@@ -616,15 +616,23 @@ def _walk_visual(fd: int, rel: PurePosixPath) -> Iterator[PurePosixPath]:
 
 
 def recycle(
-    connection: sqlite3.Connection, *, root: Path, repo: str, now: float, budget_bytes: int | None = None
+    connection: sqlite3.Connection,
+    *,
+    root: Path,
+    repo: str,
+    now: float,
+    budget_bytes: int | None = None,
+    retention: float = RETENTION,
 ) -> Recycled:
     """Delete what the keep table rejects from each finished run's folder.
 
-    Then, while the repo's run folders total more than `budget_bytes`,
-    remove whole runs of closed tickets, oldest first. A run is found by its
-    recorded folder only. A folder that is not exactly
-    root/<owner>/<name>/<ticket>/<run_id>, with no link on the way, is
-    skipped and reported. A missing folder is nothing to do."""
+    A run expires once its ticket has been closed for at least `retention`
+    seconds (`qa_storage.lifecycle_days`, default 30 days). Then, while the
+    repo's run folders total more than `budget_bytes`, remove whole runs of
+    closed tickets, oldest first. A run is found by its recorded folder only.
+    A folder that is not exactly root/<owner>/<name>/<ticket>/<run_id>, with no
+    link on the way, is skipped and reported. A missing folder is nothing to
+    do."""
     closed = ", ".join(f"'{state}'" for state in CLOSED_STATES)
     rows = connection.execute(
         f"""
@@ -650,7 +658,7 @@ def recycle(
             AND r.state NOT IN ('queued', 'running')
         ORDER BY r.started_at, r.rowid
         """,
-        {"repo": repo.lower(), "cutoff": now - RETENTION},
+        {"repo": repo.lower(), "cutoff": now - retention},
     ).fetchall()
     deleted: list[str] = []
     skipped: list[tuple[str, str]] = []
