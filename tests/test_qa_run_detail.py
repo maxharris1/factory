@@ -1837,40 +1837,8 @@ def test_evidence_summary_exposes_claim_observations_replay_before_after_environ
 
     exp = ev["exploratory"]
     assert (exp["advisory"], exp["affects_verdict"]) == (True, False)
-    assert exp["lanes"] == [
-        {
-            "lane_no": 1,
-            "tested_head_short": HEAD[:12],
-            "status": "recorded",
-            "stopped": "charter-done",
-            "reset_confirmed": True,
-            "finding_count": 1,
-            "unavailable_reason": None,
-        }
-    ]
-    assert exp["findings"] == [
-        {
-            "lane_no": 1,
-            "tested_head_short": HEAD[:12],
-            "advisory": True,
-            "probe": "list-filter-clear",
-            "steps": ["Reload with empty filter", "Press Enter twice"],
-            "observed": "Flash of empty table before rows appear.",
-            "counterevidence": "Loading placeholder briefly disappears.",
-            "artifacts": [
-                {
-                    "available": True,
-                    "current_proof": False,
-                    "status": "available",
-                    "path": "exploration/probe-1.png",
-                    "url": f"/qa/runs/{RUN_ID}/lane-1/exploration/probe-1.png",
-                    "lane_no": 1,
-                    "kind": "screenshot",
-                    "unavailable_reason": None,
-                }
-            ],
-        }
-    ]
+    assert exp["lanes"] == []
+    assert exp["findings"] == []
     assert [f["tag"] for f in detail["scenarios"][0]["findings"]] == ["[blocking]"]
     assert detail["scenarios"][1]["findings"] == []
 
@@ -2197,7 +2165,7 @@ def test_signed_urls_are_never_exposed_or_persisted_and_confinement_holds_for_ex
     assert set(detail["scenarios"][0]["files"][0]) == FILE_KEYS
 
 
-def test_exploration_caps_scrubbing_identity_mismatch_and_lane_commit_mismatch(tmp_path: Path) -> None:
+def test_unscoped_exploration_is_hidden_and_lane_commit_mismatch_preserved(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     live = [
         {**LIVE[0], "steps": "Open the saved items list."},
@@ -2290,15 +2258,8 @@ def test_exploration_caps_scrubbing_identity_mismatch_and_lane_commit_mismatch(t
     assert s2["after"]["current_proof"] is False
 
     exp = detail["evidence"]["exploratory"]
-    assert len(exp["findings"]) == 2
-    assert [f["probe"] for f in exp["findings"]] == ["list-last-item", "list-filter-clear"]
-    assert exp["lanes"][0]["stopped"] == "action-budget"
-    assert [a["status"] for a in exp["findings"][0]["artifacts"]] == ["available", "missing"]
-    assert exp["findings"][0]["artifacts"][1]["url"] is None
-    assert exp["findings"][0]["artifacts"][1]["unavailable_reason"]
-    assert exp["lanes"][0]["reset_confirmed"] is False
-    assert exp["lanes"][1]["status"] == "refused"
-    assert "another run, lane or commit" in exp["lanes"][1]["unavailable_reason"]
+    assert exp["findings"] == []
+    assert exp["lanes"] == []
 
 
 def test_superseded_head_covers_carry_forward_waivers_and_distinguishes_same_head_reruns(tmp_path: Path) -> None:
@@ -2383,7 +2344,7 @@ def test_superseded_head_covers_carry_forward_waivers_and_distinguishes_same_hea
     assert waived["evidence"]["superseded_by_head_short"] == NEW_HEAD[:12]
 
 
-def test_exploration_matches_qa_exploration_charter_filtering_and_reset_validation(tmp_path: Path) -> None:
+def test_legacy_list_exploration_cannot_establish_findings_or_reset(tmp_path: Path) -> None:
     from lib import qa_exploration
     from tests import test_qa_exploration
 
@@ -2414,7 +2375,6 @@ def test_exploration_matches_qa_exploration_charter_filtering_and_reset_validati
         "reset": {"command": "make status", "exit_code": 0},
     }
 
-    # Case 1: configured reset 'make seed', record ran 'make status' -> matches qa_exploration.read.
     db = tmp_path / "configured.db"
     _seed(db, detail={"live": live, "exploration": {**explore_base, "reset": offer.reset}})
     with sqlite3.connect(db) as connection:
@@ -2428,14 +2388,10 @@ def test_exploration_matches_qa_exploration_charter_filtering_and_reset_validati
     detail = _detail(db, evidence_root=root, now=NOW)
     assert detail is not None
     exp = detail["evidence"]["exploratory"]
-    assert [f["probe"] for f in exp["findings"]] == [o.probe for o in direct.observations] == [
-        "list-last-item",
-        "list-filter-clear",
-    ]
-    assert exp["lanes"][0]["reset_confirmed"] is direct.reset_confirmed is False
-    assert exp["lanes"][0]["stopped"] == direct.stopped == "charter-done"
+    assert [o.probe for o in direct.observations] == ["list-last-item", "list-filter-clear"]
+    assert exp["findings"] == []
+    assert exp["lanes"] == []
 
-    # Case 2: configured reset omitted (cannot be checked) -> reset remains unconfirmed even if 'make seed' exits 0.
     db_unchecked = tmp_path / "unchecked.db"
     _seed(db_unchecked, detail={"live": live, "exploration": explore_base})
     with sqlite3.connect(db_unchecked) as connection:
@@ -2445,13 +2401,9 @@ def test_exploration_matches_qa_exploration_charter_filtering_and_reset_validati
     _write_exploration(folder2, 1, {**record_payload, "reset": {"command": "make seed", "exit_code": 0}})
     unchecked = _detail(db_unchecked, evidence_root=root2, now=NOW)
     assert unchecked is not None
-    assert [f["probe"] for f in unchecked["evidence"]["exploratory"]["findings"]] == [
-        "list-last-item",
-        "list-filter-clear",
-    ]
-    assert unchecked["evidence"]["exploratory"]["lanes"][0]["reset_confirmed"] is False
+    assert unchecked["evidence"]["exploratory"]["findings"] == []
+    assert unchecked["evidence"]["exploratory"]["lanes"] == []
 
-    # Case 3: configured reset matches 'make seed' with exit 0 -> reset_confirmed is True.
     db_ok = tmp_path / "ok.db"
     _seed(db_ok, detail={"live": live, "exploration": {**explore_base, "reset": "make seed"}})
     with sqlite3.connect(db_ok) as connection:
@@ -2461,9 +2413,9 @@ def test_exploration_matches_qa_exploration_charter_filtering_and_reset_validati
     _write_exploration(folder3, 1, {**record_payload, "reset": {"command": "make seed", "exit_code": 0}})
     confirmed = _detail(db_ok, evidence_root=root3, now=NOW)
     assert confirmed is not None
-    assert confirmed["evidence"]["exploratory"]["lanes"][0]["reset_confirmed"] is True
+    assert confirmed["evidence"]["exploratory"]["findings"] == []
+    assert confirmed["evidence"]["exploratory"]["lanes"] == []
 
-    # Case 4: unrequested exploration (no detail['exploration']) is ignored.
     db_off = tmp_path / "off.db"
     _seed(db_off, detail={"live": live})
     with sqlite3.connect(db_off) as connection:

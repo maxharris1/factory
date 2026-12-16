@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,7 @@ from lib.factory_md import load_factory_md
 from lib.handoff import parse_comment
 from lib.orch_yml import load_orch_yml
 from lib.qa_cloud import Detail, ExplorationBinding, decide, exploration_status
+from lib.qa_run_detail import LANE_FILES_MAX, next_evidence_expiry, read_qa_run_detail
 from lib.qa_runners import Runner
 from lib.queue import job_from_row
 from tests.qa_fakes import FakeRunner
@@ -28,6 +31,7 @@ from tests.test_qa_pilot_worker import (
     server as server,
 )
 
+_RUN_ID = "a" * 32
 _UNTRUSTED_CASES = [
     ("revision", "stale measurement (revision)"),
     ("runner", "stale measurement (runner)"),
@@ -36,11 +40,35 @@ _UNTRUSTED_CASES = [
     ("missing-receipt", "no post-boot receipt"),
     ("proof-changed", "required proof changed during exploration"),
     ("malformed-record", "malformed exploration record"),
+    ("missing-record", "no exploration record"),
     ("foreign-run", "record is for another run, lane or commit"),
     ("out-of-scope-probe", "dropped: 1 out-of-charter"),
     ("artifact-outside-exploration", "artifact outside exploration"),
     ("old-bundle-without-receipt", "no post-boot receipt"),
 ]
+
+
+def _enqueue_run(fx: _RuntimeHarness, **kwargs) -> dict:
+    detail = fx.enqueue(run_id=_RUN_ID, **kwargs)
+    with fx.worker.queue.connect() as conn:
+        conn.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at) "
+            "SELECT ?, repo, ticket_id, head, 1, ?, ?, ?, id, 'queued', created_at FROM jobs",
+            (_RUN_ID, detail["scope"], detail["runner"], detail["arm"]),
+        )
+    return detail
+
+
+def _report_run(fx: _RuntimeHarness, result: str) -> None:
+    with fx.worker.queue.connect() as conn:
+        conn.execute("UPDATE qa_runs SET state = 'reported', result = ? WHERE run_id = ?", (result, _RUN_ID))
+
+
+def _run_detail(root: Path) -> dict:
+    with closing(sqlite3.connect(root / "orch.db")) as conn:
+        detail = read_qa_run_detail(conn, _RUN_ID, evidence_root=(root / "evidence").resolve())
+    assert detail is not None
+    return detail
 
 
 @pytest.mark.parametrize(("case", "expected"), _UNTRUSTED_CASES, ids=[item[0] for item in _UNTRUSTED_CASES])
@@ -54,7 +82,7 @@ def test_untrusted_exploration_inputs_cannot_add_findings(
 ) -> None:
     _, control_header = _no_pilot_baseline(tmp_path, server, page)
     fx = _RuntimeHarness(tmp_path, monkeypatch, server, page)
-    detail = fx.enqueue()
+    detail = _enqueue_run(fx)
     fx.worker.tick()
 
     [lane] = fx.runners["claude-cloud"].launched
@@ -87,6 +115,8 @@ def test_untrusted_exploration_inputs_cannot_add_findings(
         measurement_path.write_text(json.dumps(measurement), encoding="utf-8")
     elif case == "malformed-record":
         record_path.write_bytes(b'{"observations":')
+    elif case == "missing-record":
+        record_path.unlink()
     elif case == "foreign-run":
         record = json.loads(record_path.read_bytes())
         record["run_id"] = "qa-run-foreign"
@@ -115,6 +145,23 @@ def test_untrusted_exploration_inputs_cannot_add_findings(
     assert "`selection-rapid-switch`" not in body
     assert "`unlisted-probe`" not in body
     assert not re.search(r"^- `[^`]+`$", block, re.M)
+
+    _report_run(fx, fields["result"])
+    run = _run_detail(tmp_path)
+    assert run["verdict"] == control_header["result"]
+    assert [scenario["result"] for scenario in run["scenarios"]] == ["verified"]
+    assert run["evidence"]["scenarios"][0]["current_proof"] is True
+    assert run["evidence"]["environment"]["manifest"] is None
+    exp = run["evidence"]["exploratory"]
+    assert exp["findings"] == []
+    [summary] = exp["lanes"]
+    assert summary["finding_count"] == 0
+    if case == "out-of-scope-probe":
+        assert summary["status"] == "recorded"
+    else:
+        missing = case in {"missing-measurement", "missing-receipt", "missing-record", "old-bundle-without-receipt"}
+        assert summary["status"] == ("unavailable" if missing else "refused")
+        assert summary["unavailable_reason"] == expected
 
 
 @pytest.mark.parametrize("actions", [1, 2], ids=["actions-1", "actions-2"])
@@ -151,6 +198,61 @@ def test_repeated_intake_counts_each_probe_once(
     assert block.count(f"`{artifact}`") == 1
     assert "reset confirmed" in block
 
+    for _ in range(2):
+        exp = _run_detail(tmp_path)["evidence"]["exploratory"]
+        [summary] = exp["lanes"]
+        assert summary["status"] == "recorded"
+        assert summary["reset_confirmed"] is True
+        assert summary["stopped"] == "charter-done"
+        assert summary["finding_count"] == 1
+        [finding] = exp["findings"]
+        assert finding["probe"] == "selection-rapid-switch"
+        assert finding["advisory"] is True
+        [link] = finding["artifacts"]
+        assert link["path"] == artifact
+        assert link["url"] == f"/qa/runs/{_RUN_ID}/lane-1/{artifact}"
+        assert link["status"] == "available"
+        assert link["current_proof"] is False
+
+
+@pytest.mark.parametrize(
+    ("file", "damage", "reason"),
+    [
+        ("measurement.json", "sha256", "exploration receipt failed integrity check (sha256)"),
+        ("measurement.json", "expired", "exploration receipt expired"),
+        ("measurement.json", "symlink", "no post-boot receipt"),
+        ("selection-rapid-switch.json", "sha256", "missing probe evidence"),
+        ("selection-rapid-switch.json", "expired", "missing probe evidence"),
+        ("selection-rapid-switch.json", "symlink", "missing probe evidence"),
+    ],
+)
+def test_run_detail_rechecks_exploration_evidence_after_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
+    file: str, damage: str, reason: str,
+) -> None:
+    _restart_and_collect(tmp_path, monkeypatch, server, page)
+    [manifest_path] = (tmp_path / "evidence").rglob("lane-1/manifest.json")
+    path = f"exploration/{file}"
+    if damage == "symlink":
+        source = manifest_path.parent / path
+        outside = source.rename(tmp_path / file)
+        source.symlink_to(outside)
+    else:
+        manifest = json.loads(manifest_path.read_bytes())
+        if damage == "expired":
+            next(item for item in manifest["files"] if item["path"] == path)["expires_at"] = 1
+        else:
+            manifest["mismatches"].append({"path": path, "reason": damage})
+        manifest["files"][:0] = [{"path": f"before-{n}"} for n in range(LANE_FILES_MAX)]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        if damage == "expired":
+            with closing(sqlite3.connect(tmp_path / "orch.db")) as conn:
+                assert next_evidence_expiry(conn, _RUN_ID, evidence_root=tmp_path / "evidence", now=0) == 1
+
+    exp = _run_detail(tmp_path)["evidence"]["exploratory"]
+    assert exp["findings"] == []
+    assert exp["lanes"][0]["unavailable_reason"] == reason
+
 
 def _restart_and_collect(
     tmp_path: Path,
@@ -171,7 +273,7 @@ def _restart_and_collect(
     enqueue_kwargs: dict[str, object] = {}
     if exploration is not None:
         enqueue_kwargs["exploration"] = exploration
-    detail = fx.enqueue(**enqueue_kwargs)
+    detail = _enqueue_run(fx, **enqueue_kwargs)
     if live is not None:
         detail["live"] = live
         with fx.worker.queue.connect() as conn:
@@ -225,6 +327,7 @@ def _restart_and_collect(
     assert len(fx.posted) == 1
     _, body = fx.posted[0]
     header = parse_comment(body).as_dict()
+    _report_run(fx, header["result"])
     assert header["result"] == "PASS"
     assert decide(fx.rows(), Detail.of(detail)).result == "PASS"
     [block] = [part for part in body.split("\n\n") if "Exploratory observations" in part]
@@ -297,11 +400,16 @@ def test_missing_or_unusable_probe_evidence_cannot_support_finding(
             capture_path.write_text(json.dumps(captures), encoding="utf-8")
 
     _, body, block = _restart_and_collect(tmp_path, monkeypatch, server, page, mutate=mutate)
+    exp = _run_detail(tmp_path)["evidence"]["exploratory"]
     if case == "valid-stale-control":
+        [finding] = exp["findings"]
+        assert "previous=1 requested=2 selected=2 shown=1" in finding["counterevidence"]
         assert "`selection-rapid-switch`" in block
         assert "Counterevidence: previous=1 requested=2 selected=2 shown=1" in block
         assert "`exploration/selection-rapid-switch.json`" in block
     else:
+        assert exp["findings"] == []
+        assert exp["lanes"][0]["unavailable_reason"] == "missing probe evidence"
         assert block == f"{_ADVISORY} missing probe evidence"
         assert "Observed:" not in body
         assert "Counterevidence:" not in body
@@ -394,10 +502,15 @@ def test_measurement_and_record_must_agree_on_execution_and_reset(
         record_path.write_text(json.dumps(record), encoding="utf-8")
 
     _, body, block = _restart_and_collect(tmp_path, monkeypatch, server, page, mutate=mutate)
+    exp = _run_detail(tmp_path)["evidence"]["exploratory"]
     if case == "agreed-reset-unverified":
+        assert exp["lanes"][0]["reset_confirmed"] is False
+        assert exp["lanes"][0]["status"] == "recorded"
         assert "reset unconfirmed" in block
         assert "reset confirmed" not in block
     else:
+        assert exp["findings"] == []
+        assert exp["lanes"][0]["unavailable_reason"] == "exploration record disagrees with measurement"
         assert block == f"{_ADVISORY} exploration record disagrees with measurement"
         assert "`selection-rapid-switch`" not in body
         assert "charter-done" not in body
