@@ -342,6 +342,13 @@ class StopDispatchResult:
     unconfirmed_reservations: tuple[str, ...] = ()
 
 
+class ArmObservationError(ValueError):
+    def __init__(self, fields: tuple[str, ...], dispatch: StopDispatchResult | None) -> None:
+        super().__init__("invalid arm observation: " + ", ".join(fields))
+        self.fields = fields
+        self.dispatch = dispatch
+
+
 @dataclass(frozen=True)
 class StopConfirmationResult:
     confirmed: tuple[str, ...]
@@ -811,21 +818,32 @@ class TrialLedger:
         stopper: ArmStopper | None = None,
     ) -> StopDispatchResult:
         snap = self.snapshot()
-        record = snap.reservations.get(reservation_id)
-        if record is None or record.status is not ReservationStatus.STARTED:
-            raise ValueError("expected a started arm reservation")
+        record = snap.reservations.get(reservation_id) if _identifier(reservation_id) else None
+        started = record is not None and record.status is ReservationStatus.STARTED
+        invalid = [] if started else ["reservation_id"]
+        reasons = []
         limits = (
-            (elapsed_seconds, MAX_ARM_TIMEOUT_SECONDS, StopReason.TIMEOUT_EXCEEDED),
-            (result_bytes, MAX_RESULT_BYTES, StopReason.RESULT_LIMIT_EXCEEDED),
-            (bundle_bytes, MAX_BUNDLE_BYTES, StopReason.BUNDLE_LIMIT_EXCEEDED),
+            ("elapsed_seconds", elapsed_seconds, MAX_ARM_TIMEOUT_SECONDS, StopReason.TIMEOUT_EXCEEDED),
+            ("result_bytes", result_bytes, MAX_RESULT_BYTES, StopReason.RESULT_LIMIT_EXCEEDED),
+            ("bundle_bytes", bundle_bytes, MAX_BUNDLE_BYTES, StopReason.BUNDLE_LIMIT_EXCEEDED),
         )
-        reasons = tuple(reason for value, cap, reason in limits if parse_non_negative_amount(value) > cap)
-        if not reasons:
-            return StopDispatchResult(
-                snap.stopped, bool(snap.stop_requests), snap.integrity_reasons,
-                unconfirmed_reservations=tuple(sorted(snap.unconfirmed_stops)),
-            )
-        return self._request_stops(reasons, stopper, reservation_id)
+        for name, value, cap, reason in limits:
+            try:
+                if parse_non_negative_amount(value) > cap:
+                    reasons.append(reason)
+            except ValueError:
+                invalid.append(name)
+        dispatch = None
+        if reasons:
+            dispatch = self._request_stops(tuple(reasons), stopper, reservation_id if started else None)
+        if invalid:
+            raise ArmObservationError(tuple(invalid), dispatch)
+        if dispatch is not None:
+            return dispatch
+        return StopDispatchResult(
+            snap.stopped, bool(snap.stop_requests), snap.integrity_reasons,
+            unconfirmed_reservations=tuple(sorted(snap.unconfirmed_stops)),
+        )
 
     def _request_stops(
         self, reasons: tuple[StopReason, ...], stopper: ArmStopper | None, trigger: str | None,

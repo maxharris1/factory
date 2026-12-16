@@ -631,19 +631,127 @@ def test_per_arm_boundary(tmp_path: Path, started_pair, field: str, cap: int, re
     ]
 
 
-@pytest.mark.parametrize("elapsed", [1800, 1801])
-def test_per_arm_observation_requires_a_started_arm(tmp_path: Path, elapsed: int) -> None:
+def test_per_arm_observation_requires_a_started_arm(tmp_path: Path) -> None:
     ledger = TrialLedger(tmp_path)
     failed = ledger.launch(good_auth(), LedgerLauncher(RuntimeError()), provider="claude-cloud", worst_case_cost=1)
     pending = ledger.reserve(good_auth(), provider="cursor-cloud", worst_case_cost=1)
     stopper = FakeStopper()
     before = ledger_bytes(tmp_path)
     with pytest.raises(TypeError):
-        ledger.observe_arm_limits(elapsed_seconds=elapsed, stopper=stopper)
-    for rid in ("unknown", failed.reservation_id, pending.reservation_id):
-        with pytest.raises(ValueError):
-            ledger.observe_arm_limits(reservation_id=rid, elapsed_seconds=elapsed, stopper=stopper)
+        ledger.observe_arm_limits(elapsed_seconds=1800, stopper=stopper)
+    for rid in ("unknown", failed.reservation_id, pending.reservation_id, ["unhashable"], None):
+        with pytest.raises(limits.ArmObservationError) as exc:
+            ledger.observe_arm_limits(reservation_id=rid, elapsed_seconds=1800, stopper=stopper)
+        assert exc.value.fields == ("reservation_id",) and exc.value.dispatch is None
     assert ledger_bytes(tmp_path) == before and not stopper.calls
+
+
+FOREIGN = "foreign-arm-9"
+
+
+def _assert_no_raw_input(exc: limits.ArmObservationError, path: Path) -> None:
+    raw = ledger_bytes(path)
+    assert str(exc) == "invalid arm observation: " + ", ".join(exc.fields)
+    for value in (FOREIGN, "bad", "not-a-number"):
+        assert value not in str(exc) and value.encode() not in raw
+
+
+@pytest.mark.parametrize(
+    ("foreign", "observation", "fields", "reason"),
+    [
+        (True, {"elapsed_seconds": 5000}, ("reservation_id",), limits.StopReason.TIMEOUT_EXCEEDED),
+        (False, {"result_bytes": 10**9, "elapsed_seconds": "bad"}, ("elapsed_seconds",), limits.StopReason.RESULT_LIMIT_EXCEEDED),
+    ],
+    ids=["foreign-reference", "malformed-elapsed"],
+)
+def test_known_overrun_stops_despite_invalid_peer_field(
+    tmp_path: Path, foreign: bool, observation: dict, fields: tuple, reason: limits.StopReason,
+) -> None:
+    ledger = TrialLedger(tmp_path)
+    rid = ledger.launch(good_auth(), LedgerLauncher(), provider="claude-cloud", worst_case_cost=2).reservation_id
+    stopper = FakeStopper()
+    with pytest.raises(limits.ArmObservationError) as exc:
+        ledger.observe_arm_limits(reservation_id=FOREIGN if foreign else rid, stopper=stopper, **observation)
+    assert exc.value.fields == fields
+    dispatch = exc.value.dispatch
+    assert dispatch.stopped and dispatch.persisted and dispatch.shutdown_requested == (rid,)
+    assert stopper.calls == [(rid, "claude-cloud", "arm-1", reason)]
+    snap = TrialLedger(tmp_path).snapshot()
+    assert snap.stop_requests == (limits.StopRecord(3, reason, None if foreign else rid),)
+    assert snap.unconfirmed_stops == {rid}
+    _assert_no_raw_input(exc.value, tmp_path)
+    assert_starts_refused(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("observation", "fields", "reason"),
+    [
+        ({"elapsed_seconds": 1801, "result_bytes": "not-a-number"}, ("result_bytes",), limits.StopReason.TIMEOUT_EXCEEDED),
+        ({"result_bytes": limits.MAX_RESULT_BYTES + 1, "elapsed_seconds": "bad"}, ("elapsed_seconds",), limits.StopReason.RESULT_LIMIT_EXCEEDED),
+        ({"bundle_bytes": "bad", "elapsed_seconds": 1801, "result_bytes": None}, ("result_bytes", "bundle_bytes"), limits.StopReason.TIMEOUT_EXCEEDED),
+        ({"reservation_id": FOREIGN, "elapsed_seconds": 1801}, ("reservation_id",), limits.StopReason.TIMEOUT_EXCEEDED),
+        ({"reservation_id": FOREIGN, "result_bytes": limits.MAX_RESULT_BYTES + 1, "elapsed_seconds": "bad"}, ("reservation_id", "elapsed_seconds"), limits.StopReason.RESULT_LIMIT_EXCEEDED),
+    ],
+    ids=["elapsed-over-result-bad", "result-over-elapsed-bad", "elapsed-over-two-bad", "foreign-elapsed-over", "foreign-result-over-elapsed-bad"],
+)
+def test_invalid_peer_field_order_repeat_and_restart(
+    tmp_path: Path, started_pair, observation: dict, fields: tuple, reason: limits.StopReason,
+) -> None:
+    ledger, arms = started_pair
+    a, b = (arm.reservation_id for arm in arms)
+    observation = {"reservation_id": a, **observation}
+    stopper = FakeStopper()
+    for _ in range(2):
+        with pytest.raises(limits.ArmObservationError) as exc:
+            TrialLedger(tmp_path).observe_arm_limits(stopper=stopper, **observation)
+        assert exc.value.fields == fields and exc.value.dispatch.persisted
+        assert exc.value.dispatch.shutdown_requested == (a, b)
+        _assert_no_raw_input(exc.value, tmp_path)
+    assert [call[0] for call in stopper.calls] == [a, b, a, b]
+    assert {call[3] for call in stopper.calls} == {reason}
+
+    snap = TrialLedger(tmp_path).snapshot()
+    assert snap.stopped and not snap.integrity_uncertain and snap.unconfirmed_stops == {a, b}
+    assert len(snap.stop_requests) == 2
+    assert TrialLedger(tmp_path).confirm_stop(FakeTerminalObserver({a: True, b: False})).confirmed == (a,)
+    assert TrialLedger(tmp_path).snapshot().unconfirmed_stops == {b}
+
+    stopper.calls.clear()
+    with pytest.raises(limits.ArmObservationError) as exc:
+        TrialLedger(tmp_path).observe_arm_limits(stopper=stopper, **observation)
+    assert exc.value.dispatch.shutdown_requested == (b,) and [call[0] for call in stopper.calls] == [b]
+    assert TrialLedger(tmp_path).snapshot().unconfirmed_stops == {b}
+    assert TrialLedger(tmp_path).confirm_stop(FakeTerminalObserver({b: False})).confirmed == ()
+    assert TrialLedger(tmp_path).snapshot().unconfirmed_stops == {b}
+    assert TrialLedger(tmp_path).confirm_stop(FakeTerminalObserver({b: True})).confirmed == (b,)
+    assert not TrialLedger(tmp_path).snapshot().unconfirmed_stops
+    assert_starts_refused(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("field", "cap"),
+    [("elapsed_seconds", 1800), ("result_bytes", limits.MAX_RESULT_BYTES), ("bundle_bytes", limits.MAX_BUNDLE_BYTES)],
+)
+@pytest.mark.parametrize("invalid", ["foreign", "bad", "not-a-number"])
+def test_exact_limit_with_invalid_peer_only_refuses(
+    tmp_path: Path, started_pair, field: str, cap: int, invalid: str,
+) -> None:
+    ledger, arms = started_pair
+    rid = arms[0].reservation_id
+    observation = {"reservation_id": rid, field: cap}
+    if invalid == "foreign":
+        observation["reservation_id"], expected = FOREIGN, "reservation_id"
+    else:
+        expected = "bundle_bytes" if field != "bundle_bytes" else "elapsed_seconds"
+        observation[expected] = invalid
+    stopper = FakeStopper()
+    before = ledger_bytes(tmp_path)
+    with pytest.raises(limits.ArmObservationError) as exc:
+        ledger.observe_arm_limits(stopper=stopper, **observation)
+    assert exc.value.fields == (expected,) and exc.value.dispatch is None
+    _assert_no_raw_input(exc.value, tmp_path)
+    assert ledger_bytes(tmp_path) == before and not stopper.calls
+    assert not TrialLedger(tmp_path).snapshot().stopped
 
 
 def test_per_arm_limits_are_not_summed(tmp_path: Path, started_pair) -> None:
