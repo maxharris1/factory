@@ -48,6 +48,7 @@ from lib.qa_lane_progress import (
     StopReplyClass,
 )
 from lib.qa_recovery import QaFailure
+from scripts import qa_lane_health
 from tests.test_qa_lane_progress import (
     REPO as LAB_REPO,
     _CrashOnStopReplyRecorder,
@@ -1748,6 +1749,57 @@ def test_slow_warning_db_replay_assumes_no_running_interval_without_corroboratio
     warning = _slow_db_warning(db, progress, cutoff=430)
     assert warning["status_counts"]["flagged"] == 0
     assert "active" not in {o for by in warning["outcomes_by_status"].values() for o in by}
+
+
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+@pytest.mark.parametrize(
+    ("identity", "milestones", "status"),
+    [
+        pytest.param({"run_id": "run-2"}, {"BUNDLE": 420}, "ambiguous", id="other-run"),
+        pytest.param({"attempt": 2}, {"BUNDLE": 420}, "ambiguous", id="other-attempt"),
+        pytest.param({}, {"BUNDLE": 8}, "ambiguous", id="bundle-before-acceptance"),
+        pytest.param({}, {}, "flagged", id="no-bundle"),
+        pytest.param({}, {"BUNDLE": 420}, "cleared", id="bundle-420"),
+        pytest.param({}, {"BUNDLE": 430}, "cleared", id="bundle-430"),
+        pytest.param({}, {"BUNDLE": 431}, "flagged", id="bundle-431"),
+        pytest.param({}, {"CHECKPOINT": 431, "BUNDLE": 420}, "cleared", id="future-checkpoint"),
+    ],
+)
+def test_slow_warning_cli_matches_frozen_active_and_reported_snapshots(
+    tmp_path: Path, capsys, runner: str, identity: dict, milestones: dict, status: str
+):
+    active = _slow_lane_db(tmp_path / "active.db", runner=runner)
+    later = _slow_lane_db(tmp_path / "later.db", runner=runner, state="reported", finished=650)
+    progress_file = tmp_path / "progress.jsonl"
+    progress = {**_db_accepted(runner, **milestones), **identity}
+    progress_file.write_text(json.dumps(progress) + "\n", encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def run(db: Path, *extra: str) -> dict:
+        args = [
+            "--project", REPO, "--db", str(db), "--progress", str(progress_file),
+            "--until", "2026-12-14T00:07:10Z", "--format", "json", "--launch-spacing-seconds", "30", *extra,
+        ]
+        assert qa_lane_health.main(args) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def warning(db: Path) -> dict:
+        plain = run(db)
+        warned = run(db, "--slow-warning-seconds", "420")
+        result = warned.pop("slow_warning")
+        assert "slow_warning" not in plain
+        assert warned == plain
+        return result
+
+    live = warning(active)
+    replay = warning(later)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    outcome = "unknown" if status == "ambiguous" else "active"
+    assert replay["outcomes_by_status"] == {status: {outcome: 1}}
+    assert live == replay
+    assert {key: n for key, n in live["status_counts"].items() if n} == {status: 1}
+    if status == "flagged":
+        assert "handover-complete" not in live["stages_by_status"][status]
 
 
 def test_slow_warning_cli_reads_a_later_frozen_db_without_changing_it(tmp_path: Path):

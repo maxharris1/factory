@@ -1329,32 +1329,37 @@ def _slow_attempt_status(
     return ("flagged" if alert_at <= cutoff else "pending"), stage
 
 
-def _running_until_finish(
+def _corroborate_running_attempt(
     attempt: _ResolvedAttempt, seen: Sequence[dict], entry: _ProgressEntry | None, cutoff: float
-) -> bool:
-    if attempt.outcome != "unknown" or entry is None or len(seen) != 1:
-        return False
+) -> _ResolvedAttempt:
+    if attempt.outcome not in ("active", "unknown") or entry is None or len(seen) != 1:
+        return attempt
     (row,) = seen
     progress_attempt, observed = entry[0], entry[1]
     accepted = observed.get(Milestone.RUNNER_ACCEPTED)
+    if row.get("timing_source") != "qa_lanes" or accepted is None:
+        return attempt
     stamps = [observed[m] for m in sorted(observed)]
     launch = row.get("launch_called_at")
-    return (
-        row.get("timing_source") == "qa_lanes"
-        and row.get("has_agent_id") is True
+    if not (
+        row.get("has_agent_id") is True
         and row.get("run_id") == progress_attempt.run_id
         and row.get("attempt") == progress_attempt.attempt
+        and accepted == row["started_at"]
         and stamps == sorted(stamps)
-        and (launch is None or accepted is None or launch <= accepted)
+        and (launch is None or launch <= accepted)
         and (launch is None or observed.get(Milestone.LAUNCH_CALLED) in (None, launch))
-        and row["state"] not in _ACTIVE_STATES
+    ):
+        return replace(attempt, outcome="unknown")
+    if (
+        row["state"] not in _ACTIVE_STATES
         and _outcome(row["state"], row["reason"]) != "unknown"
         and row["at"] is not None
         and row.get("finished_at") == row["at"]
-        and accepted is not None
-        and accepted == row["started_at"]
         and accepted <= cutoff < row["at"]
-    )
+    ):
+        return replace(attempt, outcome="active")
+    return attempt
 
 
 def _assess_slow_attempts(
@@ -1376,13 +1381,13 @@ def _assess_slow_attempts(
         rows = [seen[k] for k in sorted(seen)]
         attempt = _resolve_attempt(lane_id, rows, cutoff_epoch, inclusive=True)
         key = (attempt.id, attempt.runner)
-        if _running_until_finish(attempt, rows, progress_index.get(key), cutoff_epoch):
-            attempt = replace(attempt, outcome="active")
+        entry = progress_index.get(key)
+        attempt = _corroborate_running_attempt(attempt, rows, entry, cutoff_epoch)
         status, stage = _slow_attempt_status(
             attempt,
-            seen.values(),
-            progress_index.get(key),
-            conflicting=key in progress_index and progress_index[key] is None,
+            rows,
+            entry,
+            conflicting=key in progress_index and entry is None,
             cutoff=cutoff_epoch,
             threshold=threshold,
             activity_observable_runners=activity_observable_runners,
