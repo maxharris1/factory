@@ -246,6 +246,10 @@ _ALREADY_ENDED_PATTERNS = (
 _SESSION_NOT_FOUND_PATTERNS = (
     re.compile(r"\bsession(?:\s+[A-Za-z0-9._-]+)?\s+(?:is\s+)?not\s+found\b", re.IGNORECASE),
 )
+_STOP_REFUSED_PATTERN = re.compile(
+    r"\b(?:rejected|refused|denied|forbidden|unauthori[sz]ed|not\s+(?:allowed|permitted|authori[sz]ed))\b",
+    re.IGNORECASE,
+)
 
 
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -447,7 +451,6 @@ def _classify_stop_reply(
     returncode: int, stdout: str, stderr: str, *, under_launch_account: bool
 ) -> tuple[StopReplyClass, str]:
     combined = "\n".join(part for part in (stdout, stderr) if part)
-    structured = False
     if returncode == 0:
         raw_out = stdout.strip()
         data = None
@@ -458,7 +461,6 @@ def _classify_stop_reply(
                 data = None
         if not (isinstance(data, dict) and data.get("ok") is False):
             return "acknowledged", combined
-        structured = True
         combined = str(data.get("error") or data.get("message") or combined)
     plain = _message_text(combined)
     if is_usage_limit(plain):
@@ -469,7 +471,7 @@ def _classify_stop_reply(
         return "already-ended", combined
     if any(pattern.search(plain) for pattern in _SESSION_NOT_FOUND_PATTERNS):
         return ("missing-session" if under_launch_account else "unknown"), combined
-    if _is_access_denied(plain) or structured:
+    if _is_access_denied(plain) or _STOP_REFUSED_PATTERN.search(plain):
         return "refused", combined
     return "unknown", combined
 
@@ -1482,7 +1484,10 @@ class ClaudeCloudRunner:
         return "running"
 
     def stop_reply(self, agent_id: str) -> StopReply | None:
-        recorded = _recorded_stop_reply(_read_json(self._session_marker(agent_id)))
+        return self._latest_stop_reply(agent_id, _read_json(self._session_marker(agent_id)))
+
+    def _latest_stop_reply(self, agent_id: str, saved: Mapping[str, object]) -> StopReply | None:
+        recorded = _recorded_stop_reply(saved)
         remembered = self._stop_replies.get(agent_id)
         if recorded is None or (remembered is not None and remembered.observed_at > recorded.observed_at):
             return remembered
@@ -1509,6 +1514,9 @@ class ClaudeCloudRunner:
                 proc.returncode, proc.stdout or "", proc.stderr or "", under_launch_account=under_launch_account
             )
             reply = StopReply(reply_class, self._clock())
+            prior = self._latest_stop_reply(agent_id, saved)
+            if reply.reply_class == "unknown" and prior is not None and prior.reply_class == "refused":
+                reply = prior
             fields = {"stop_reply": reply.reply_class, "stop_observed_at": reply.observed_at}
 
             if reply.reply_class in CONFIRMED_STOP_REPLY_CLASSES:

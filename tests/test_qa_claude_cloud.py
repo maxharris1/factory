@@ -578,8 +578,10 @@ def _session_record(tmp_path: Path, agent_id: str) -> dict:
         ({"stop_error": {"text": "Error: usage limit reached"}}, "refused", UsageLimit),
         ({"stop_error": {"text": "Error: permission denied"}}, "refused", LaunchFailed),
         ({"stop_json_error": "stop rejected"}, "refused", LaunchFailed),
+        ({"stop_error": {"text": "stop rejected"}}, "refused", LaunchFailed),
         ({"stop_error": {"text": "TLS connection failed: certificate has expired"}}, "unknown", RunnerOutage),
         ({"stop_error": {"text": "Error: something unexpected"}}, "unknown", LaunchFailed),
+        ({"stop_json_error": "Error: something unexpected"}, "unknown", LaunchFailed),
     ],
 )
 def test_stop_reply_classifies_each_reply_through_the_fake_cli(
@@ -599,6 +601,82 @@ def test_stop_reply_classifies_each_reply_through_the_fake_cli(
     assert record["state"] == ("ended" if confirmed else "running")
     assert (record["stop_reply"], record["stop_observed_at"]) == (reply_class, 1234.5)
     assert len([call for call in _calls(state_dir) if "-p" in call["argv"]]) == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "reply_class", "error"),
+    [
+        ({"stop_error": {"text": "stop rejected"}}, "refused", LaunchFailed),
+        ({"stop_json_error": "stop rejected"}, "refused", LaunchFailed),
+        ({"stop_error": {"text": "Error: something unexpected"}}, "unknown", LaunchFailed),
+        ({"stop_json_error": "Error: something unexpected"}, "unknown", LaunchFailed),
+    ],
+)
+def test_stop_reply_separates_refusal_from_unknown_through_the_exec_helper(
+    tmp_path: Path, mode: dict, reply_class: str, error: type[Exception]
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    runner = _ssh_runner(tmp_path, transport, clock=lambda: 5.0)
+    launched = runner.launch(_lane())
+    (bot_state / "mode.json").write_text(json.dumps(mode), encoding="utf-8")
+
+    with pytest.raises(error):
+        runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply(reply_class, 5.0)
+    assert runner.status(launched.agent_id) == "running"
+
+
+@pytest.mark.parametrize("reconstruct", [False, True])
+def test_stop_retains_a_refusal_across_an_inconclusive_retry(tmp_path: Path, reconstruct: bool) -> None:
+    clock = itertools.count(100.0, 1.0).__next__
+    runner, state_dir = _runner(tmp_path, clock=clock)
+    launched = runner.launch(_lane())
+    mode = state_dir / "mode.json"
+
+    mode.write_text(json.dumps({"stop_error": {"text": "Error: permission denied"}}), encoding="utf-8")
+    with pytest.raises(LaunchFailed):
+        runner.stop(launched.agent_id)
+    if reconstruct:
+        runner, _ = _runner(tmp_path, clock=clock)
+
+    mode.write_text(json.dumps({"stop_error": {"text": "TLS connection failed: certificate has expired"}}), encoding="utf-8")
+    with pytest.raises(RunnerOutage):
+        runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply("refused", 100.0)
+    assert _runner(tmp_path, clock=clock)[0].stop_reply(launched.agent_id) == StopReply("refused", 100.0)
+    record = _session_record(tmp_path, launched.agent_id)
+    assert (record["state"], record["stop_reply"], record["stop_observed_at"]) == ("running", "refused", 100.0)
+
+    mode.write_text("{}", encoding="utf-8")
+    runner.stop(launched.agent_id)
+    assert runner.stop_reply(launched.agent_id) == StopReply("acknowledged", 102.0)
+
+
+def test_stop_retains_a_refusal_remembered_only_in_memory_across_an_inconclusive_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, state_dir = _runner(tmp_path, clock=itertools.count(100.0, 1.0).__next__)
+    launched = runner.launch(_lane())
+    mode = state_dir / "mode.json"
+    mode.write_text(json.dumps({"stop_error": {"text": "Error: permission denied"}}), encoding="utf-8")
+    real_write = claude_cloud._write_json_atomic
+
+    def fail_write(path: Path, payload: Mapping[str, object]) -> None:
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    monkeypatch.setattr(claude_cloud, "_write_json_atomic", fail_write)
+    with pytest.raises(LaunchFailed):
+        runner.stop(launched.agent_id)
+    monkeypatch.setattr(claude_cloud, "_write_json_atomic", real_write)
+
+    mode.write_text(json.dumps({"stop_error": {"text": "TLS connection failed: certificate has expired"}}), encoding="utf-8")
+    with pytest.raises(RunnerOutage):
+        runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply("refused", 100.0)
+    assert _session_record(tmp_path, launched.agent_id)["stop_reply"] == "refused"
 
 
 def test_stop_keeps_the_original_error_and_remembers_the_reply_when_the_marker_write_fails(
@@ -2623,6 +2701,8 @@ def _cli_error(stderr: str) -> dict[str, object]:
         (_cli_error("Error: session session_remote01 has already ended"), "already-ended", None),
         (_cli_error("Error: session session_remote01 not found"), "missing-session", None),
         (_cli_error("Error: usage limit reached"), "refused", UsageLimit),
+        (_cli_error("stop rejected"), "refused", LaunchFailed),
+        (_cli_error("Error: something unexpected"), "unknown", LaunchFailed),
         (_cli_error("TLS connection failed: certificate has expired"), "unknown", RunnerOutage),
     ],
 )
