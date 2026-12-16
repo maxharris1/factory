@@ -247,7 +247,9 @@ _SESSION_NOT_FOUND_PATTERNS = (
     re.compile(r"\bsession(?:\s+[A-Za-z0-9._-]+)?\s+(?:is\s+)?not\s+found\b", re.IGNORECASE),
 )
 _STOP_REFUSED_PATTERN = re.compile(
-    r"\b(?:rejected|refused|denied|forbidden|unauthori[sz]ed|not\s+(?:allowed|permitted|authori[sz]ed))\b",
+    r"\b(?:(?:stop|request|access)(?:\s+[\w-]+)?\s+(?:was\s+|is\s+|has\s+been\s+)?"
+    r"(?:rejected|refused|denied|forbidden|not\s+(?:allowed|permitted|authori[sz]ed))|"
+    r"not\s+(?:allowed|permitted|authori[sz]ed)\s+to\s+stop|forbidden|unauthori[sz]ed)\b",
     re.IGNORECASE,
 )
 

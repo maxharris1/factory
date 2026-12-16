@@ -580,6 +580,8 @@ def _session_record(tmp_path: Path, agent_id: str) -> dict:
         ({"stop_json_error": "stop rejected"}, "refused", LaunchFailed),
         ({"stop_error": {"text": "stop rejected"}}, "refused", LaunchFailed),
         ({"stop_error": {"text": "TLS connection failed: certificate has expired"}}, "unknown", RunnerOutage),
+        ({"stop_error": {"text": "Error: The connection was refused"}}, "unknown", LaunchFailed),
+        ({"stop_error": {"text": "Error: SSL certificate problem: certificate rejected"}}, "unknown", LaunchFailed),
         ({"stop_error": {"text": "Error: something unexpected"}}, "unknown", LaunchFailed),
         ({"stop_json_error": "Error: something unexpected"}, "unknown", LaunchFailed),
     ],
@@ -608,6 +610,8 @@ def test_stop_reply_classifies_each_reply_through_the_fake_cli(
     [
         ({"stop_error": {"text": "stop rejected"}}, "refused", LaunchFailed),
         ({"stop_json_error": "stop rejected"}, "refused", LaunchFailed),
+        ({"stop_error": {"text": "Error: The connection was refused"}}, "unknown", LaunchFailed),
+        ({"stop_error": {"text": "Error: SSL certificate problem: certificate rejected"}}, "unknown", LaunchFailed),
         ({"stop_error": {"text": "Error: something unexpected"}}, "unknown", LaunchFailed),
         ({"stop_json_error": "Error: something unexpected"}, "unknown", LaunchFailed),
     ],
@@ -652,6 +656,31 @@ def test_stop_retains_a_refusal_across_an_inconclusive_retry(tmp_path: Path, rec
     mode.write_text("{}", encoding="utf-8")
     runner.stop(launched.agent_id)
     assert runner.stop_reply(launched.agent_id) == StopReply("acknowledged", 102.0)
+
+
+@pytest.mark.parametrize("reconstruct", [False, True])
+@pytest.mark.parametrize(
+    "first", ["Error: The connection was refused", "Error: SSL certificate problem: certificate rejected"]
+)
+def test_stop_keeps_a_transport_failure_unknown_across_a_retry(tmp_path: Path, first: str, reconstruct: bool) -> None:
+    clock = itertools.count(100.0, 1.0).__next__
+    runner, state_dir = _runner(tmp_path, clock=clock)
+    launched = runner.launch(_lane())
+    mode = state_dir / "mode.json"
+
+    mode.write_text(json.dumps({"stop_error": {"text": first}}), encoding="utf-8")
+    with pytest.raises(LaunchFailed):
+        runner.stop(launched.agent_id)
+    if reconstruct:
+        runner, _ = _runner(tmp_path, clock=clock)
+
+    mode.write_text(json.dumps({"stop_error": {"text": "Error: Connection refused"}}), encoding="utf-8")
+    with pytest.raises(RunnerOutage):
+        runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply("unknown", 101.0)
+    record = _session_record(tmp_path, launched.agent_id)
+    assert (record["state"], record["stop_reply"], record["stop_observed_at"]) == ("running", "unknown", 101.0)
 
 
 def test_stop_retains_a_refusal_remembered_only_in_memory_across_an_inconclusive_retry(
@@ -734,6 +763,25 @@ def test_stop_reply_reads_a_malformed_marker_as_absent(tmp_path: Path, fields: d
         json.dumps({"agent_id": "session_bad", "state": "ended", **fields}), encoding="utf-8"
     )
     assert runner.stop_reply("session_bad") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "reply_class"),
+    [
+        ("stop rejected", "refused"),
+        ("Error: stop request was denied", "refused"),
+        ("Error: access denied", "refused"),
+        ("Error: you are not allowed to stop this session", "refused"),
+        ("Error: 403 Forbidden", "refused"),
+        ("Error: 401 Unauthorized", "refused"),
+        ("Error: The connection was refused", "unknown"),
+        ("Error: SSL certificate problem: certificate rejected", "unknown"),
+        ("Error: connection denied by proxy", "unknown"),
+        ("Error: Operation not permitted", "unknown"),
+    ],
+)
+def test_stop_refusal_needs_a_request_or_access_decision(text: str, reply_class: str) -> None:
+    assert claude_cloud._classify_stop_reply(1, "", text, under_launch_account=True)[0] == reply_class
 
 
 def test_stop_reply_classes_are_bounded() -> None:
@@ -2702,6 +2750,8 @@ def _cli_error(stderr: str) -> dict[str, object]:
         (_cli_error("Error: session session_remote01 not found"), "missing-session", None),
         (_cli_error("Error: usage limit reached"), "refused", UsageLimit),
         (_cli_error("stop rejected"), "refused", LaunchFailed),
+        (_cli_error("Error: The connection was refused"), "unknown", LaunchFailed),
+        (_cli_error("Error: SSL certificate problem: certificate rejected"), "unknown", LaunchFailed),
         (_cli_error("Error: something unexpected"), "unknown", LaunchFailed),
         (_cli_error("TLS connection failed: certificate has expired"), "unknown", RunnerOutage),
     ],
