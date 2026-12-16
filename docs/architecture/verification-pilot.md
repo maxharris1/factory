@@ -45,7 +45,9 @@ are sorted by unit and timestamps are normalised to UTC.
 - `exclusions` are declared up front with a reason each.
 - `harm_thresholds` are the maximum escape, false-block and intervention
   deltas and the minimum executed pilot units, matched pairs and matured
-  units. They are protocol inputs only. Nothing enforces them.
+  units. They decide the report's verdict and enforce nothing else.
+- `controls` maps each required control to one pilot assignment. The
+  bundle may omit it or leave a control out, and the verdict then blocks.
 
 ## Exposure classes
 
@@ -128,5 +130,41 @@ The report omits free text, proof objects, work keys and recording paths.
   Divide complete spend by verified deliveries for `cost_usd.per_verified`.
   With zero verified deliveries or missing spend this stays null.
 
+## Verdict
+
+`verdict.controls` checks each required control on its assigned unit, which
+must be a finished pilot unit that is not excluded.
+
+| Control | Passes when |
+| --- | --- |
+| `repaired-layout` | The independent ruling and the recorded decision are both `approve`. |
+| `broken-adjacent-label` | The planted defect is detected at `required-qa`, `pilot` or `review` and does not escape. A passing layout check cannot hide it. |
+| `stale-proof` | The exposure is `contaminated`, so the stale proof never counts as executed. |
+| `unavailable-reset` | The exposure is `offered`, as with `declined: fixture reset is not measured`. |
+
+A control is `missing` when it is undeclared or its unit is excluded,
+`unobserved` while its unit is unfinished or lacks the measure, and `failed`
+otherwise. `harm_delta` compares the matched arms, pilot minus comparison:
+escape and false-block rates in percentage points and intervention totals
+in decisions. Null means an arm lacks the measure.
+
+`verdict.decision` is the first of these that applies:
+
+1. `blocked`: a control is missing or failed.
+2. `inconclusive`: a control is unobserved, executed pilot units, matched
+   pairs or matured (verified or failed) units per arm fall below their
+   minimum, or an arm lacks a harm measure. `next_missing` names the first
+   gap, such as `executed pilot units 1 of 10`.
+3. `rejected`: a harm delta exceeds its maximum, however much faster the
+   pilot is. Each reason names the breached threshold.
+4. `supports-wider-trial`: every check passed. A person still decides.
+
+`reasons` lists what decided the verdict. The built-in fixture passes every
+control and is `inconclusive` because it is too small.
+
+The 13 passes in 16 reports came from merged work only. They are a
+sensitivity example and never enter a threshold or the verdict.
+
 The fixture and matched historical comparisons cannot establish causal lift.
-The report always returns `rollout` set to `none`.
+The report always returns `rollout` set to `none`, and no verdict changes a
+gate, route or live call.

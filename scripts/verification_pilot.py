@@ -32,6 +32,8 @@ MatchStatus = Literal["matched", "unmatched", "excluded", "ineligible"]
 ARMS: tuple[Arm, ...] = ("pilot", "comparison")
 EXPOSURE_CLASSES: tuple[ExposureClass, ...] = ("disabled", "offered", "executed", "contaminated", "unknown")
 STAGES = ("required-qa", "pilot", "review", "post-merge", "undetected")
+PRE_MERGE_STAGES = STAGES[:3]
+CONTROLS = ("repaired-layout", "broken-adjacent-label", "stale-proof", "unavailable-reset")
 RISKS = ("low", "medium", "high")
 MATCH_ON = ("project", "journey", "risk", "size_bucket", "harness")
 OFFERED_STAGES = frozenset({"requested", "eligible", "offered"})
@@ -97,6 +99,7 @@ class Protocol:
     assignments: tuple[Assignment, ...]
     exclusions: tuple[Exclusion, ...]
     harm_thresholds: dict[str, int]
+    controls: dict[str, str]
     match_on: tuple[str, ...] = MATCH_ON
     schema_version: int = 1
 
@@ -208,7 +211,7 @@ def parse_bundle(raw) -> Protocol:
     raw = _fields(
         raw, "bundle",
         {"pilot_bounds", "comparison_bounds", "cutoff", "size_buckets", "assignments", "exclusions", "harm_thresholds"},
-        {"maturity_window_seconds", "observations"},
+        {"maturity_window_seconds", "controls", "observations"},
     )
     pilot, comparison = _window(raw["pilot_bounds"], "pilot_bounds"), _window(raw["comparison_bounds"], "comparison_bounds")
     if comparison[1] > pilot[0]:
@@ -240,12 +243,21 @@ def parse_bundle(raw) -> Protocol:
     if len(set(excluded)) != len(excluded) or not set(excluded) <= set(units):
         _fail("exclusions repeat a unit or name an unassigned one")
     thresholds = _fields(raw["harm_thresholds"], "harm_thresholds", set(THRESHOLDS))
+    controls = raw.get("controls", {})
+    if not isinstance(controls, dict) or controls.keys() - set(CONTROLS):
+        _fail("controls name an unknown control")
+    arms = {a.unit: a.arm for a in assignments}
+    if not all(isinstance(u, str) and arms.get(u) == "pilot" for u in controls.values()) or (
+        len(set(controls.values())) != len(controls)
+    ):
+        _fail("controls do not name distinct pilot assignments")
     return Protocol(
         pilot_bounds=Window(_iso(pilot[0]), _iso(pilot[1])),
         comparison_bounds=Window(_iso(comparison[0]), _iso(comparison[1])),
         cutoff=_iso(cutoff), maturity_window_seconds=maturity, size_buckets=tuple(edges),
         assignments=tuple(assignments), exclusions=tuple(exclusions),
         harm_thresholds={k: _count(thresholds[k], f"harm_thresholds.{k}") for k in THRESHOLDS},
+        controls=dict(sorted(controls.items())),
     )
 
 
@@ -525,6 +537,70 @@ def _arm_outcome(rows: list[dict]) -> dict:
     }
 
 
+def _control(name: str, row: dict) -> str:
+    if not row["finished"]:
+        return "unobserved"
+    if name == "repaired-layout":
+        if row["ruling"] is None or row["decision"] is None:
+            return "unobserved"
+        return "passed" if row["ruling"] == row["decision"] == "approve" else "failed"
+    if name == "broken-adjacent-label":
+        if row["detection_stage"] is None:
+            return "unobserved"
+        return "passed" if row["detection_stage"] in PRE_MERGE_STAGES and not row["escaped"] else "failed"
+    if row["exposure"] == "unknown":
+        return "unobserved"
+    return "passed" if row["exposure"] == ("contaminated" if name == "stale-proof" else "offered") else "failed"
+
+
+HARMS = (
+    ("escape", "max_escape_delta", lambda arm: arm["escapes"]["rate"], 100),
+    ("false_block", "max_false_block_delta", lambda arm: arm["false_blocks"]["rate"], 100),
+    ("intervention", "max_intervention_delta", lambda arm: arm["interventions"]["total"], 1),
+)
+
+
+def _verdict(protocol: Protocol, result: dict) -> dict:
+    rows = {row["unit"]: row for row in result["units"]}
+    controls = {}
+    for name in CONTROLS:
+        unit = protocol.controls.get(name)
+        state = "missing" if unit is None or rows[unit]["excluded"] else _control(name, rows[unit])
+        controls[name] = {"unit": unit, "result": state}
+    limits, matched = protocol.harm_thresholds, result["matched"]
+    executed = sum(r["arm"] == "pilot" and not r["excluded"] and r["exposure"] == "executed" for r in rows.values())
+    gaps = [f"control {name} unobserved" for name, c in controls.items() if c["result"] == "unobserved"]
+    for label, have, need in (
+        ("executed pilot units", executed, limits["min_executed_pilot_units"]),
+        ("matched pairs", result["cohort"]["match_coverage"]["matched"], limits["min_matched_pairs"]),
+        *((f"matured {arm} units", matched[arm]["verified_delivery"]["observed"], limits["min_matured_units"])
+          for arm in ARMS),
+    ):
+        if have < need:
+            gaps.append(f"{label} {have} of {need}")
+    deltas, breaches = {}, []
+    for name, limit, measure, scale in HARMS:
+        values = {arm: measure(matched[arm]) for arm in ARMS}
+        gaps.extend(f"{arm} {name.replace('_', '-')} measure unobserved" for arm in ARMS if values[arm] is None)
+        delta = None if None in values.values() else round((values["pilot"] - values["comparison"]) * scale, 6)
+        deltas[name] = delta
+        if delta is not None and delta > limits[limit]:
+            breaches.append(f"{limit} {delta:g} > {limits[limit]}")
+    blockers = [f"control {name} {c['result']}" for name, c in controls.items() if c["result"] in ("missing", "failed")]
+    if blockers:
+        decision, reasons = "blocked", blockers
+    elif gaps:
+        decision, reasons = "inconclusive", gaps
+    elif breaches:
+        decision, reasons = "rejected", breaches
+    else:
+        decision, reasons = "supports-wider-trial", []
+    return {
+        "decision": decision, "reasons": reasons, "next_missing": gaps[0] if gaps else None,
+        "controls": controls, "harm_delta": deltas,
+    }
+
+
 def report(protocol: Protocol, observations: dict) -> dict:
     if not isinstance(observations, dict) or observations.keys() - {a.unit for a in protocol.assignments}:
         _fail("observations name unassigned work")
@@ -550,6 +626,7 @@ def report(protocol: Protocol, observations: dict) -> dict:
             arm: _arm_outcome([r for r in units if r["arm"] == arm and r["match"] in included])
             for arm in ARMS
         }
+    result["verdict"] = _verdict(protocol, result)
     return result
 
 
@@ -578,6 +655,9 @@ BUILTIN_BUNDLE = {
         "min_executed_pilot_units": 10, "min_matched_pairs": 10, "min_matured_units": 10,
     },
     "exclusions": [{"unit": "p-06", "reason": "reverted before review"}],
+    "controls": {
+        "repaired-layout": "p-01", "unavailable-reset": "p-02", "broken-adjacent-label": "p-03", "stale-proof": "p-04",
+    },
     "assignments": [
         _unit("p-01", "pilot", "upload-file", "low", 40, "claude", "2026-11-03T10:00:00Z", "2026-11-04T10:00:00Z",
               ("reset-confirmed", None, "1" * 40)),
@@ -634,7 +714,7 @@ BUILTIN_BUNDLE["observations"] = {
     },
     "p-03": {
         "status": "merged", "release": {"status": "clean", "observed_at": "2026-11-16T10:00:00Z"},
-        "decision": "block", "ruling": {"source": "fixture", "requirement_met": False},
+        "detection_stage": "review", "decision": "block", "ruling": {"source": "fixture", "requirement_met": False},
         "lane": {"unknown_seconds": 10}, "cost_usd": 4, "interventions": {"review": "2026-11-07T12:00:00Z"},
     },
     "c-01": {
