@@ -597,24 +597,83 @@ def test_stop_before_any_reservation_and_strict_reason(tmp_path: Path) -> None:
     assert_starts_refused(tmp_path)
 
 
-def test_limit_boundaries_and_simultaneous_violations(tmp_path: Path) -> None:
+@pytest.fixture
+def started_pair(tmp_path: Path) -> tuple[TrialLedger, list[limits.LaunchBudgetDecision]]:
     ledger = TrialLedger(tmp_path)
     launcher = LedgerLauncher()
     arms = [ledger.launch(good_auth(), launcher, provider=p, worst_case_cost=2) for p in TRIAL_PROVIDERS]
+    assert all(arm.allowed for arm in arms)
+    return ledger, arms
+
+
+@pytest.mark.parametrize(
+    ("field", "cap", "reason"),
+    [
+        ("elapsed_seconds", 1800, limits.StopReason.TIMEOUT_EXCEEDED),
+        ("result_bytes", 1048576, limits.StopReason.RESULT_LIMIT_EXCEEDED),
+        ("bundle_bytes", 524288000, limits.StopReason.BUNDLE_LIMIT_EXCEEDED),
+    ],
+)
+def test_per_arm_boundary(tmp_path: Path, started_pair, field: str, cap: int, reason: limits.StopReason) -> None:
+    ledger, arms = started_pair
+    rid = arms[1].reservation_id
+    stopper = FakeStopper()
+    before = ledger_bytes(tmp_path)
+    assert not ledger.observe_arm_limits(reservation_id=rid, stopper=stopper, **{field: cap}).stopped
+    assert ledger_bytes(tmp_path) == before and not stopper.calls
+
+    result = ledger.observe_arm_limits(reservation_id=rid, stopper=stopper, **{field: cap + 1})
+    assert result.stopped and result.persisted
+    assert TrialLedger(tmp_path).snapshot().stop_requests == (limits.StopRecord(5, reason, rid),)
+    assert stopper.calls == [
+        (arm.reservation_id, provider, arm.arm_id, reason) for provider, arm in zip(TRIAL_PROVIDERS, arms, strict=True)
+    ]
+
+
+@pytest.mark.parametrize("elapsed", [1800, 1801])
+def test_per_arm_observation_requires_a_started_arm(tmp_path: Path, elapsed: int) -> None:
+    ledger = TrialLedger(tmp_path)
+    failed = ledger.launch(good_auth(), LedgerLauncher(RuntimeError()), provider="claude-cloud", worst_case_cost=1)
+    pending = ledger.reserve(good_auth(), provider="cursor-cloud", worst_case_cost=1)
+    stopper = FakeStopper()
+    before = ledger_bytes(tmp_path)
+    with pytest.raises(TypeError):
+        ledger.observe_arm_limits(elapsed_seconds=elapsed, stopper=stopper)
+    for rid in ("unknown", failed.reservation_id, pending.reservation_id):
+        with pytest.raises(ValueError):
+            ledger.observe_arm_limits(reservation_id=rid, elapsed_seconds=elapsed, stopper=stopper)
+    assert ledger_bytes(tmp_path) == before and not stopper.calls
+
+
+def test_per_arm_limits_are_not_summed(tmp_path: Path, started_pair) -> None:
+    ledger, arms = started_pair
     stopper = FakeStopper()
     caps = dict(elapsed_seconds=1800, result_bytes=limits.MAX_RESULT_BYTES, bundle_bytes=limits.MAX_BUNDLE_BYTES)
     before = ledger_bytes(tmp_path)
+    for arm in arms:
+        assert not ledger.observe_arm_limits(reservation_id=arm.reservation_id, **caps, stopper=stopper).stopped
+    assert not stopper.calls and ledger_bytes(tmp_path) == before
+
+
+def test_per_arm_invalid_values_and_simultaneous_violations(tmp_path: Path, started_pair) -> None:
+    ledger, arms = started_pair
+    stopper = FakeStopper()
+    before = ledger_bytes(tmp_path)
+    rid = arms[0].reservation_id
     for value in (True, -1, float("nan"), "0", None):
         with pytest.raises(ValueError):
-            ledger.observe_arm_limits(elapsed_seconds=value, stopper=stopper)
-    assert not ledger.observe_arm_limits(**caps, stopper=stopper).stopped
+            ledger.observe_arm_limits(reservation_id=rid, elapsed_seconds=value, stopper=stopper)
     assert not stopper.calls and ledger_bytes(tmp_path) == before
-    result = ledger.observe_arm_limits(**{k: v + 1 for k, v in caps.items()}, stopper=stopper)
+    result = ledger.observe_arm_limits(
+        reservation_id=rid, elapsed_seconds=1801, result_bytes=1048577, bundle_bytes=524288001, stopper=stopper,
+    )
     assert result.persisted and result.shutdown_requested == tuple(arm.reservation_id for arm in arms)
     assert [call[:3] for call in stopper.calls] == [
         (arm.reservation_id, provider, arm.arm_id) for provider, arm in zip(TRIAL_PROVIDERS, arms, strict=True)
     ]
-    assert [r.reason for r in ledger.snapshot().stop_requests] == [
+    stops = ledger.snapshot().stop_requests
+    assert all(r.trigger_reservation_id == rid for r in stops)
+    assert [r.reason for r in stops] == [
         limits.StopReason.TIMEOUT_EXCEEDED,
         limits.StopReason.RESULT_LIMIT_EXCEEDED,
         limits.StopReason.BUNDLE_LIMIT_EXCEEDED,
@@ -650,6 +709,73 @@ class FakeTerminalObserver:
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+
+def test_safe_summary_reveals_only_totals(tmp_path: Path) -> None:
+    class PrivateLaunchError(Exception):
+        pass
+
+    path = tmp_path / "private-evidence"
+    ledger = TrialLedger(path)
+    launcher = LedgerLauncher("private-arm")
+    started = ledger.launch(good_auth(), launcher, provider="claude-cloud", worst_case_cost=Decimal("1.25"))
+    launcher.result = PrivateLaunchError("private-account")
+    failed = ledger.launch(good_auth(), launcher, provider="cursor-cloud", worst_case_cost=2)
+    stopper = FakeStopper()
+    ledger.request_stop(limits.StopReason.PROVIDER_OUTAGE, stopper=stopper, trigger_reservation_id=started.reservation_id)
+    snapshot = ledger.snapshot()
+    assert snapshot.reservations[failed.reservation_id].error_type == "PrivateLaunchError"
+    before = ledger_bytes(path), launcher.calls.copy(), stopper.calls.copy()
+
+    summary = limits.safe_summary(snapshot)
+    assert summary == {
+        "revision": REV,
+        "manifest_digest": DIGEST,
+        "attempts": {"total": "2/2", "claude-cloud": "1/1", "cursor-cloud": "1/1", "failed_starts": 1},
+        "spend": {
+            "reserved_worst_case": {"total": "3.25", "claude-cloud": "1.25", "cursor-cloud": "2"},
+            "measured": "unknown",
+        },
+        "limits": {"timeout_seconds": 1800, "result_bytes": 1048576, "bundle_bytes": 524288000},
+        "stopped": True,
+        "stop_reasons": ["provider_outage"],
+        "unconfirmed_stop_count": 1,
+        "integrity_uncertain": False,
+        "escalation_required": True,
+    }
+    encoded = json.dumps(summary)
+    for private in (*snapshot.reservations, started.arm_id, "PrivateLaunchError", "private-account", str(path)):
+        assert private not in encoded
+    assert (ledger_bytes(path), launcher.calls, stopper.calls) == before
+
+
+def test_safe_summary_restricts_target_to_hashes() -> None:
+    target = TrialTarget("private-account@host", "private/evidence")
+    summary = limits.safe_summary(LedgerSnapshot(target=target))
+    assert summary["revision"] is None and summary["manifest_digest"] is None
+    for digest in ("c" * 64, ":".join(["d" * 16] * 4)):
+        summary = limits.safe_summary(LedgerSnapshot(target=TrialTarget(REV, digest)))
+        assert summary["manifest_digest"] == digest
+
+
+def test_safe_summary_marks_escalation(tmp_path: Path) -> None:
+    ledger = TrialLedger(tmp_path)
+    empty = limits.safe_summary(ledger.snapshot())
+    assert empty["revision"] is None and empty["manifest_digest"] is None
+    assert empty["attempts"] == {"total": "0/2", "claude-cloud": "0/1", "cursor-cloud": "0/1", "failed_starts": 0}
+    assert not empty["stopped"] and not empty["escalation_required"]
+    rid = ledger.launch(good_auth(), LedgerLauncher(), provider="claude-cloud", worst_case_cost=1).reservation_id
+    ledger.request_stop(limits.StopReason.OPERATOR_CANCELLED, stopper=FakeStopper())
+    assert limits.safe_summary(ledger.snapshot())["escalation_required"]
+    ledger.confirm_stop(FakeTerminalObserver({rid: True}))
+    confirmed = limits.safe_summary(ledger.snapshot())
+    assert confirmed["stopped"] and not confirmed["escalation_required"]
+    assert confirmed["unconfirmed_stop_count"] == 0
+    with ledger.ledger_path.open("ab") as stream:
+        stream.write(b"private-evidence")
+    uncertain = limits.safe_summary(ledger.snapshot())
+    assert uncertain["integrity_uncertain"] and uncertain["escalation_required"]
+    assert "private-evidence" not in json.dumps(uncertain)
 
 
 def test_shutdown_errors_do_not_skip_peers_and_only_terminal_observation_confirms(tmp_path: Path) -> None:
@@ -718,7 +844,9 @@ def test_stop_persistence_failure_still_dispatches_and_refuses_unused_slot(tmp_p
     if failure == "corrupt":
         assert ledger_bytes(tmp_path) == before
     restarted = TrialLedger(tmp_path)
-    assert restarted.snapshot().unconfirmed_stops == {rid}
+    snapshot = restarted.snapshot()
+    assert snapshot.unconfirmed_stops == {rid}
+    assert limits.safe_summary(snapshot)["stop_reasons"] == ["operator_cancelled"]
     assert not restarted.reserve(good_auth(), provider="cursor-cloud", worst_case_cost=1).allowed
 
 

@@ -6,6 +6,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import stat
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -399,6 +400,44 @@ class LedgerSnapshot:
         return frozenset(r.reservation_id for r in self.outstanding) if self.stopped else frozenset()
 
 
+def safe_summary(snapshot: LedgerSnapshot) -> dict:
+    revision = snapshot.target.revision if snapshot.target else ""
+    digest = snapshot.target.manifest_digest if snapshot.target else ""
+    digest_pattern = r"(?:sha256:)?[0-9a-f]{64}|[0-9a-f]{16}(?::[0-9a-f]{16}){3}"
+    attempts = {
+        provider: f"{snapshot.provider_attempts.get(provider, 0)}/{MAX_ATTEMPTS_PER_PROVIDER}"
+        for provider in TRIAL_PROVIDERS
+    }
+    reserved = {provider: str(snapshot.provider_reserved.get(provider, 0)) for provider in TRIAL_PROVIDERS}
+    reasons = [stop.reason.value for stop in snapshot.stop_requests]
+    if snapshot.failed_stop_reason is not None:
+        reasons.append(snapshot.failed_stop_reason.value)
+    unconfirmed = len(snapshot.unconfirmed_stops)
+    return {
+        "revision": revision if re.fullmatch(r"[0-9a-f]{40}", revision, re.IGNORECASE) else None,
+        "manifest_digest": digest if re.fullmatch(digest_pattern, digest, re.IGNORECASE) else None,
+        "attempts": {
+            "total": f"{snapshot.total_attempts}/{MAX_TOTAL_ATTEMPTS}",
+            **attempts,
+            "failed_starts": sum(r.status is ReservationStatus.FAILED for r in snapshot.reservations.values()),
+        },
+        "spend": {
+            "reserved_worst_case": {"total": str(snapshot.total_reserved), **reserved},
+            "measured": "unknown",
+        },
+        "limits": {
+            "timeout_seconds": MAX_ARM_TIMEOUT_SECONDS,
+            "result_bytes": MAX_RESULT_BYTES,
+            "bundle_bytes": MAX_BUNDLE_BYTES,
+        },
+        "stopped": snapshot.stopped,
+        "stop_reasons": reasons,
+        "unconfirmed_stop_count": unconfirmed,
+        "integrity_uncertain": snapshot.integrity_uncertain,
+        "escalation_required": unconfirmed > 0 or snapshot.integrity_uncertain,
+    }
+
+
 def _request_shutdown(stopper: ArmStopper | None, record: ReservationRecord, reason: StopReason) -> bool:
     if stopper is None:
         return False
@@ -756,12 +795,16 @@ class TrialLedger:
     def observe_arm_limits(
         self,
         *,
+        reservation_id: str,
         elapsed_seconds: object = 0,
         result_bytes: object = 0,
         bundle_bytes: object = 0,
-        reservation_id: str | None = None,
         stopper: ArmStopper | None = None,
     ) -> StopDispatchResult:
+        snap = self.snapshot()
+        record = snap.reservations.get(reservation_id)
+        if record is None or record.status is not ReservationStatus.STARTED:
+            raise ValueError("expected a started arm reservation")
         limits = (
             (elapsed_seconds, MAX_ARM_TIMEOUT_SECONDS, StopReason.TIMEOUT_EXCEEDED),
             (result_bytes, MAX_RESULT_BYTES, StopReason.RESULT_LIMIT_EXCEEDED),
@@ -769,7 +812,6 @@ class TrialLedger:
         )
         reasons = tuple(reason for value, cap, reason in limits if parse_non_negative_amount(value) > cap)
         if not reasons:
-            snap = self.snapshot()
             return StopDispatchResult(
                 snap.stopped, bool(snap.stop_requests), snap.integrity_reasons,
                 unconfirmed_reservations=tuple(sorted(snap.unconfirmed_stops)),
