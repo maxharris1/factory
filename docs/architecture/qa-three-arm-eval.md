@@ -172,9 +172,10 @@ and prospective budget from the `budget` subcommand. The frozen criteria fix:
   - `drifted`: any live arm exceeds `max_share_drift`.
   - `incomplete`: either compared arm has `active` or `missing-observation` tickets
     (or live attempts lack timestamps).
-  - `unverified`: confirmed and possible yield bounds disagree on the verdict,
-    returns were never independently audited/graded, or uncredited fallbacks can
-    flip the verdict (`provider-swap`).
+  - `unverified`: confirmed and possible yield bounds disagree on the verdict
+    (counting pending unaudited intended-arm returns as possible wins in
+    `decide()`), returns were never independently audited/graded, or uncredited
+    fallbacks can flip the verdict (`provider-swap`).
   - `imprecise`: the Bonferroni difference interval still straddles `±min_useful_effect`.
 - **Relabeling invariance:** Arms, transitions, limiting arms and comparisons are
   keyed and ordered canonically by arm label, so permuting arm labels only permutes

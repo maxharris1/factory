@@ -313,6 +313,10 @@ def test_powered_verified_cohort_reaches_decisive_verdicts():
     ("underpowered", "under-budget"),
     ("drifted", "drifted"),
     ("unverified", "unverified"),
+    ("unverified-partially-graded-all", "unverified"),
+    ("unverified-partially-graded-control", "unverified"),
+    ("unverified-disposition-only", "unverified"),
+    ("unverified-tainted-grade", "unverified"),
     ("incomplete-active", "incomplete"),
     ("incomplete-missing", "incomplete"),
     ("digest-mismatch", "criteria-mismatch"),
@@ -337,6 +341,38 @@ def test_underpowered_drifted_unverified_incomplete_are_inconclusive(case, expec
                 ticket["attempts"][0]["evidence_ok"] = True
                 ticket["grade"] = None
                 ungraded += 1
+    elif case in ("unverified-partially-graded-all", "unverified-disposition-only", "unverified-tainted-grade"):
+        kept = set()
+        for ticket in raw["tickets"]:
+            if ticket["stream"] != "live":
+                continue
+            arm = ticket["assigned"]
+            if arm not in kept:
+                kept.add(arm)
+                continue
+            ticket["defect_present"] = None
+            ticket["attempts"][0]["evidence_ok"] = None
+            if case == "unverified-disposition-only":
+                ticket["attempts"][0]["result"] = None
+                ticket["grade"] = None
+            elif case == "unverified-tainted-grade":
+                ticket["attempts"][0]["result"] = "PASS"
+                ticket["grade"]["graded_by"] = arm
+            else:
+                ticket["attempts"][0]["result"] = "PASS"
+                ticket["grade"] = None
+    elif case == "unverified-partially-graded-control":
+        raw = _powered_cohort(cursor_correct=120, claude_correct=90, gemini_correct=90)
+        kept_claude = False
+        for ticket in raw["tickets"]:
+            if ticket["stream"] == "live" and ticket["assigned"] == "claude":
+                if not kept_claude:
+                    kept_claude = True
+                    continue
+                ticket["defect_present"] = None
+                ticket["attempts"][0]["result"] = "PASS"
+                ticket["attempts"][0]["evidence_ok"] = None
+                ticket["grade"] = None
     elif case == "incomplete-active":
         for ticket in raw["tickets"]:
             if ticket["stream"] == "live" and ticket["assigned"] == "claude":
@@ -366,6 +402,34 @@ def test_underpowered_drifted_unverified_incomplete_are_inconclusive(case, expec
         for comparison in report.comparisons.values():
             assert comparison.verdict == "inconclusive"
             assert expected_reason in comparison.reasons
+
+
+def test_unaudited_bounds_stay_decisive_when_outcome_cannot_flip():
+    raw = _powered_cohort()
+    unaudited_one = False
+    rejected_one = False
+    for ticket in raw["tickets"]:
+        if ticket["stream"] != "live":
+            continue
+        if ticket["assigned"] == "cursor" and not unaudited_one:
+            unaudited_one = True
+            ticket["defect_present"] = None
+            ticket["attempts"][0]["evidence_ok"] = None
+            ticket["grade"] = None
+        elif ticket["assigned"] == "cursor" and ticket["attempts"][0]["result"] == "PASS":
+            ticket["attempts"][0]["evidence_ok"] = None
+            ticket["grade"] = None
+        elif ticket["assigned"] == "claude" and ticket["attempts"][0]["result"] == "PASS" and not rejected_one:
+            rejected_one = True
+            ticket["attempts"][0]["evidence_ok"] = False
+            ticket["grade"] = None
+
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw))
+
+    assert report.conclusion.status == "difference"
+    assert report.conclusion.reasons == ()
+    assert (report.comparisons["cursor"].verdict, report.comparisons["cursor"].favors) == ("difference", "cursor")
+    assert (report.comparisons["gemini"].verdict, report.comparisons["gemini"].favors) == ("no-difference", None)
 
 
 def _swap_arms(value, mapping):

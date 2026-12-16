@@ -610,15 +610,11 @@ def _uncredited_fallbacks(arm: str, tickets: Sequence[Ticket]) -> int:
     )
 
 
-def _fallback_upper_interval(
-    arm_name: str, arm: ArmReconciliation, tickets: Sequence[Ticket], alpha: float,
-) -> ClusterInterval:
-    possible = arm.score.verified_yield.possible
-    uncredited = _uncredited_fallbacks(arm_name, tickets)
-    if not uncredited or possible.total == 0:
-        return _adjusted_interval(possible, alpha)
-    wins = min(possible.total, possible.successes + uncredited)
-    observations = [((0, index), index < wins) for index in range(possible.total)]
+def _upper_interval(base: ClusterInterval, extra_wins: int, alpha: float) -> ClusterInterval:
+    if not extra_wins or base.total == 0:
+        return _adjusted_interval(base, alpha)
+    wins = min(base.total, base.successes + extra_wins)
+    observations = [((0, index), index < wins) for index in range(base.total)]
     return _adjusted_interval(_interval(observations), alpha)
 
 
@@ -638,14 +634,20 @@ def _classify_pair(
     return "inconclusive", None
 
 
-def _has_unaudited_returns(arm: str, tickets: Sequence[Ticket]) -> bool:
-    return any(
-        ticket.first_return is not None
-        and ticket.first_return.served == arm
-        and ticket.independent_grade is None
-        and ticket.first_return.evidence_ok is None
-        for ticket in tickets
-    )
+def _unaudited_possible(arm: str, tickets: Sequence[Ticket]) -> int:
+    count = 0
+    for ticket in tickets:
+        first = ticket.first_return
+        if first is None or first.served != arm or first.evidence_ok is False:
+            continue
+        if first.result is None:
+            count += 1
+            continue
+        if ticket.independent_grade is not None or first.evidence_ok is True:
+            continue
+        if ticket.defect_present is None or ticket.defect_present == (first.result == "FAIL"):
+            count += 1
+    return count
 
 
 def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
@@ -677,18 +679,31 @@ def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
     if any(arm.within_drift is not True for arm in reconciled.live.arms.values()):
         shared_blockers.add("drifted")
 
+    unaudited_by_arm = {arm: _unaudited_possible(arm, live_by_arm[arm]) for arm in ARMS}
     alpha = budget.alpha_per_comparison
     control_arm = reconciled.live.arms[criteria.control]
     control_confirmed = _adjusted_interval(control_arm.score.verified_yield.confirmed, alpha)
-    control_possible = _adjusted_interval(control_arm.score.verified_yield.possible, alpha)
-    control_fb_upper = _fallback_upper_interval(criteria.control, control_arm, live_by_arm[criteria.control], alpha)
+    control_possible = _upper_interval(
+        control_arm.score.verified_yield.possible, unaudited_by_arm[criteria.control], alpha,
+    )
+    control_fb_upper = _upper_interval(
+        control_arm.score.verified_yield.possible,
+        unaudited_by_arm[criteria.control] + _uncredited_fallbacks(criteria.control, live_by_arm[criteria.control]),
+        alpha,
+    )
 
     comparisons: dict[str, ComparisonResult] = {}
     for treatment in criteria.treatments:
         treatment_arm = reconciled.live.arms[treatment]
         treatment_confirmed = _adjusted_interval(treatment_arm.score.verified_yield.confirmed, alpha)
-        treatment_possible = _adjusted_interval(treatment_arm.score.verified_yield.possible, alpha)
-        treatment_fb_upper = _fallback_upper_interval(treatment, treatment_arm, live_by_arm[treatment], alpha)
+        treatment_possible = _upper_interval(
+            treatment_arm.score.verified_yield.possible, unaudited_by_arm[treatment], alpha,
+        )
+        treatment_fb_upper = _upper_interval(
+            treatment_arm.score.verified_yield.possible,
+            unaudited_by_arm[treatment] + _uncredited_fallbacks(treatment, live_by_arm[treatment]),
+            alpha,
+        )
 
         confirmed_effect = (
             _effect(criteria.primary_outcome, treatment, criteria.control,
@@ -712,7 +727,7 @@ def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
                 blockers.add("incomplete")
             if (arm_rec.score.first_return.successes > 0
                     and arm_rec.score.verified_yield.independently_graded == 0
-                    and _has_unaudited_returns(arm_name, live_by_arm[arm_name])):
+                    and (arm_rec.score.verified_yield.ungraded_possible > 0 or unaudited_by_arm[arm_name] > 0)):
                 blockers.add("unverified")
 
         base_verdict = _classify_pair(
