@@ -164,16 +164,22 @@ cutoff has not happened yet.
   `timing_unavailable=<n>` beside `launches` when it is not 0.
 - A lane with no `launch_called_at` also counts in `timing_unavailable`,
   because it may have launched before or after the cutoff, unless it is known
-  never to have launched. A lane is known never to have launched when it has a
-  `launch-failed:` reason or is still `launching`. It is also known when the
-  snapshot has a `qa_lanes.agent_id` column, the lane's `agent_id` is null and
-  it is not `reported`. The cohort view never counts such a lane.
+  never to have launched. A lane is known never to have launched when its
+  brief was refused before launch (`launch-failed:BriefTooLarge`) or it is
+  still `launching`. It is also known when the snapshot has a
+  `qa_lanes.agent_id` column, the lane's `agent_id` is null, it is not
+  `reported` and it has no `launch-failed:` reason. Any other
+  `launch-failed:` lane counts in `timing_unavailable` unless its
+  `finished_at` is before the cutoff: the worker records the launch call when
+  a launch fails, so the call may have been in flight at the cutoff. The
+  cohort view never counts a lane with no `launch_called_at`.
 - It reads `qa_runs` `run_id`, `repo`, `ticket_id`, `head` and `started_at`,
   and `qa_lanes` `run_id`, `runner`, `state`, `reason`, `launch_called_at` and
   `finished_at`, plus `qa_lanes.agent_id` when present. Without any of these,
   `exposure_as_of` reads `unavailable`. It does not read `qa_runs` `scope`,
-  `state`, `reason` or `patch_id`. Without one of them the categories and the
-  cohort `exposure` read unavailable, but `exposure_as_of` still counts lanes.
+  `state`, `reason` or `patch_id`, so it still counts lanes without them.
+  [Unavailable data](#counting) says what each of those columns does to the
+  categories and the cohort `exposure`.
 - The cutoff changes no decision count, category, expected attempt, join or
   head list. Those stay grouped by earliest decision and ready, apart from
   attempt counts.

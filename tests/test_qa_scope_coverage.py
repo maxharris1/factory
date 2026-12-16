@@ -910,6 +910,36 @@ def test_lane_without_launch_time_is_flagged_not_dropped(
     assert "exposure (as of cutoff): launches=0 timing_unavailable=1\n" in out
 
 
+@pytest.mark.parametrize(("reason", "as_of", "unavailable", "text"), [
+    (FAILED, 430, 1, "exposure (as of cutoff): launches=0 timing_unavailable=1\n"),
+    (FAILED, 440, 1, "exposure (as of cutoff): launches=0 timing_unavailable=1\n"),
+    (FAILED, 441, 0, "exposure (as of cutoff): no exposure (0 launches)\n"),
+    ("launch-failed:BriefTooLarge", 430, 0, "exposure (as of cutoff): no exposure (0 launches)\n"),
+])
+@pytest.mark.parametrize("agent_column", [False, True])
+def test_untimed_launch_failure_after_the_cutoff_is_flagged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], reason: str, as_of: int, unavailable: int, text: str,
+    agent_column: bool,
+) -> None:
+    path = _timeline(tmp_path / "factory.db", [
+        {"pr": 6326, "at": LO + 1, "lanes": [("claude-cloud", None, LO + 440, "gap", reason)]},
+    ])
+    if agent_column:
+        with sqlite3.connect(path) as conn:
+            conn.execute("ALTER TABLE qa_lanes ADD COLUMN agent_id TEXT")
+        conn.close()
+    args = ["--project", REPO, "--db", str(path), "--since", _iso(0), "--until", _iso(430), "--as-of", _iso(as_of)]
+
+    coverage.main([*args, "--format", "json"])
+    report = json.loads(capsys.readouterr().out)
+    coverage.main(args)
+    out = capsys.readouterr().out
+
+    assert report["exposure_as_of"] == {"launches": 0, "providers": {}, "timing_unavailable": unavailable,
+                                        "winner": None}
+    assert text in out
+
+
 @pytest.mark.parametrize(("state", "reason", "agent", "unavailable"), [
     ("launching", None, None, 0),
     ("gap", FAILED, None, 0),

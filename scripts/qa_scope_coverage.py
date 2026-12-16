@@ -35,6 +35,7 @@ _ROOT = str(Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+from lib.qa_cloud import BRIEF_REFUSED  # noqa: E402
 from lib.qa_lane_diagnosis import parse_utc  # noqa: E402
 
 UNAVAILABLE = "unavailable"
@@ -253,8 +254,12 @@ def _exposure(lanes: list[tuple], launched: set[Key]) -> dict:
     )
 
 
-def _never_launched(state: object, reason: object, agent: object) -> bool:
-    return _failed_launch(reason) or state == "launching" or (agent == 0 and state != "reported")
+def _never_launched(state: object, reason: object, agent: object, finished: object, cutoff: float) -> bool:
+    if reason == BRIEF_REFUSED:
+        return True
+    if _failed_launch(reason):
+        return finished is not None and float(finished) < cutoff
+    return state == "launching" or (agent == 0 and state != "reported")
 
 
 def _exposure_as_of(lanes: list[tuple], cohort: set[Key], cutoff: float) -> dict:
@@ -264,7 +269,7 @@ def _exposure_as_of(lanes: list[tuple], cohort: set[Key], cutoff: float) -> dict
         if _key(repo, ticket, head) not in cohort:
             continue
         if called is None:
-            unavailable += not _never_launched(state, reason, agent)
+            unavailable += not _never_launched(state, reason, agent, finished, cutoff)
             continue
         if float(called) >= cutoff:
             continue
