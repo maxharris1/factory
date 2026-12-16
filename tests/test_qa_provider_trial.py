@@ -833,7 +833,13 @@ def _grade(evidence_root: Path, repo: str, ticket: str, run_id: str, surface: st
             manifest = qa_evidence.read_confined_json(lane_fd, qa_evidence.MANIFEST_NAME)
             if manifest is None or manifest["mismatches"]:
                 return "unverified"
-            if PASS_OUTPUT not in {entry["path"] for entry in manifest["files"]}:
+            retained = {entry["path"] for entry in manifest["files"]}
+            if "browser-events.json" in retained:
+                with qa_evidence._open_file(lane_fd, ("browser-events.json",)) as handle:
+                    events = json.loads(handle.read(RESULT_CAP))
+                if any(event.get("status", 0) >= 400 for event in events["observed"]):
+                    return "blocked"
+            if PASS_OUTPUT not in retained:
                 return "unverified"
             with qa_evidence._open_file(lane_fd, (PASS_OUTPUT,)) as handle:
                 text = handle.read(RESULT_CAP).decode("utf-8")
@@ -868,7 +874,7 @@ def _challenge_assignment_payload(surface: str) -> dict:
     return replace(manifest, assignment=assignment).blinded_case_payload()
 
 
-def _run_challenge_arm(root: Path, provider: str, surface: str) -> trial._AdapterOutcome:
+def _run_challenge_arm(root: Path, provider: str, surface: str, case_kind: str = "clean") -> trial._AdapterOutcome:
     manifest = trial.build_manifest()
     work = manifest.assignment
     repo = work.ticket.split("#")[0]
@@ -897,16 +903,16 @@ def _run_challenge_arm(root: Path, provider: str, surface: str) -> trial._Adapte
     return trial._run_provider_adapter(
         provider=provider, agent_tag=surface, lane=lane, lane_root=root, probe_job=probe_job,
         qa_config=qa_config, base_commit=work.base_commit, transport=transport,
-        records=trial._observation_records(transport, "clean", data_record), fault=trial.ArmFault(),
+        records=trial._observation_records(transport, case_kind, data_record), fault=trial.ArmFault(),
     )
 
 
 def _collect_challenge(
     evidence_root: Path, *, run_id: str, ticket: str, surface: str, lines: list[str],
-    browser_report: dict, image_only: bool = False,
+    browser_report: dict, image_only: bool = False, claim: str = "verified",
 ) -> dict:
-    """The agent always reports `verified` with the surface's control text,
-    so only the facts can tell the cases apart."""
+    """The agent reports `claim` with the surface's control text, so only the
+    facts can tell the cases apart."""
     work = trial.build_manifest().assignment
     repo = work.ticket.split("#")[0]
     control = CHALLENGES["surfaces"][surface]["control"]
@@ -915,13 +921,15 @@ def _collect_challenge(
         "browser-events.json": (json.dumps(browser_report, sort_keys=True) + "\n").encode("utf-8"),
     }
     if not image_only:
-        files[PASS_OUTPUT] = "".join(f"{line}\n" for line in [f"{surface} verified {control}", *lines]).encode("utf-8")
+        files[PASS_OUTPUT] = "".join(f"{line}\n" for line in [f"{surface} {claim} {control}", *lines]).encode("utf-8")
     bundle, artifacts = trial._pack_bundle(files)
     result = {
         "run_id": run_id, "lane": 1, "kind": "head", "commit": work.revision, "base_commit": work.base_commit,
-        "method": "verify-factory", "status": "PASS", "artifacts": artifacts,
-        "scenarios": [{"id": surface, "result": "verified", "observed": control, "artifacts": artifacts}],
+        "method": "verify-factory", "status": "PASS" if claim == "verified" else "ISSUES", "artifacts": artifacts,
+        "scenarios": [{"id": surface, "result": claim, "observed": control, "artifacts": artifacts}],
     }
+    if claim == "failed":
+        result["scenarios"][0]["cause"] = "product"
     storage = trial._MemoryStorage()
     prefix = lane_prefix(repo, run_id, 1)
     storage.put(prefix + RESULT_NAME, json.dumps(result, sort_keys=True).encode("utf-8"))
@@ -1074,3 +1082,100 @@ def test_challenge_grader_needs_the_hidden_values_of_its_own_set(tmp_path, chall
     )
     assert _grade(tmp_path, repo, "4-phone", run_id, surface, phone) == "verified"
     assert _grade(tmp_path, repo, "4-phone", run_id, surface, desktop) == "failed"
+
+
+BLIND_CASES = tuple((surface, case) for surface in CHALLENGE_SURFACES for case in ("healthy", "fault", "unavailable"))
+BLIND_VERDICTS = {"healthy": "verified", "fault": "failed", "unavailable": "blocked"}
+CONTROL_CLAIMS = {"always-pass": "verified", "always-fail": "failed"}
+CONTROL_SCORES = {
+    "always-pass": {"detection": (0, 3), "missed_defects": (3, 3), "false_alarms": (0, 3), "blocked": 3},
+    "always-fail": {"detection": (3, 3), "missed_defects": (0, 3), "false_alarms": (3, 3), "blocked": 3},
+}
+
+
+def _control_scores(rows: list[dict]) -> dict[str, dict]:
+    scores = {}
+    for label in CHALLENGE_PROVIDERS:
+        mine = [row for row in rows if row["label"] == label]
+        defects = [row["claim"] for row in mine if row["verdict"] == "failed"]
+        healthy = [row["claim"] for row in mine if row["verdict"] == "verified"]
+        scores[label] = {
+            "detection": (defects.count("failed"), len(defects)),
+            "missed_defects": (defects.count("verified"), len(defects)),
+            "false_alarms": (healthy.count("failed"), len(healthy)),
+            "blocked": sum(row["verdict"] == "blocked" for row in mine),
+        }
+    return scores
+
+
+@pytest.mark.parametrize("set_id", CHALLENGE_SETS)
+def test_challenge_blind_controls(tmp_path, set_id):
+    manifest = trial.build_manifest()
+    repo = manifest.assignment.ticket.split("#")[0]
+    keys = {surface: _challenge_key(set_id, surface) for surface in CHALLENGE_SURFACES}
+    for other in CHALLENGE_SETS:
+        if other != set_id:
+            assert all(keys[surface] != _challenge_key(other, surface) for surface in CHALLENGE_SURFACES)
+    agents = {"claude-cloud": "always-pass", "cursor-cloud": "always-fail"}
+    swap = dict(zip(CHALLENGE_PROVIDERS, reversed(CHALLENGE_PROVIDERS)))
+    answers = [_fact_line(name, values) for key in keys.values() for name, values in key.items()]
+    answers += [f"{item}={value}" for key in keys.values() for values in key.values() for item, value in values.items()]
+
+    rows: dict[str, list[dict]] = {"own": [], "swapped": []}
+    first: dict[tuple[str, str], str] = {}
+    briefs: dict[tuple[str, str], str] = {}
+    reported: list[str] = []
+    adapter_roots: list[Path] = []
+    for index, (surface, case) in enumerate(BLIND_CASES):
+        order = trial._counterbalanced_order(manifest.arms, index)
+        first[(surface, case)] = order[0].provider
+        for order_index, arm in enumerate(order):
+            provider = arm.provider
+            arm_root = tmp_path / f"{index:02d}-{order_index}-{provider}"
+            adapter_roots.append(arm_root / "arm")
+            outcome = _run_challenge_arm(
+                arm_root / "arm", provider, surface, "unavailable-env" if case == "unavailable" else "clean",
+            )
+            assert outcome.launch_error is None and outcome.stopped is True
+            if case == "unavailable":
+                assert trial._browser_failure(outcome.observations) == "browser navigation returned HTTP 503"
+            else:
+                _assert_healthy_arm(outcome)
+
+            brief = outcome.delivered_brief
+            assert briefs.setdefault((provider, surface), brief) == brief
+            peer = swap[provider]
+            assert peer.split("-")[0] not in brief and f"run-{surface}-{peer}" not in brief
+            assert not [text for text in (*answers, *reported) if text in brief]
+
+            shown = {} if case == "unavailable" else _challenge_shown(keys[surface], surface, case)
+            lines = [_fact_line(name, values) for name, values in shown.items()]
+            claim = CONTROL_CLAIMS[agents[provider]]
+            for labeling, label in (("own", provider), ("swapped", peer)):
+                run_id, ticket = f"run-{surface}-{label}", f"4-{set_id}-{index}"
+                evidence = arm_root / labeling
+                _collect_challenge(
+                    evidence, run_id=run_id, ticket=ticket, surface=surface, lines=lines,
+                    browser_report=outcome.observations.browser[0], claim=claim,
+                )
+                verdict = _grade(evidence, repo, ticket, run_id, surface, keys[surface])
+                assert verdict == BLIND_VERDICTS[case]
+                rows[labeling].append({"label": label, "claim": claim, "verdict": verdict})
+            reported.extend(lines)
+
+    product_firsts = [provider for (_, case), provider in first.items() if case != "unavailable"]
+    assert sorted(product_firsts) == sorted(CHALLENGE_PROVIDERS * 3)
+    assert all(first[(surface, "healthy")] != first[(surface, "fault")] for surface in CHALLENGE_SURFACES)
+
+    for root in adapter_roots:
+        for path in root.rglob("*"):
+            if path.is_file():
+                data = path.read_bytes()
+                assert not [text for text in (*answers, *reported) if text.encode() in data], path
+
+    assert _control_scores(rows["own"]) == {
+        provider: CONTROL_SCORES[agent] for provider, agent in agents.items()
+    }
+    assert _control_scores(rows["swapped"]) == {
+        swap[provider]: CONTROL_SCORES[agent] for provider, agent in agents.items()
+    }

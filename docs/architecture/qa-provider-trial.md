@@ -52,6 +52,39 @@ charge a missing bundle and failed boot only to the affected provider.
 Under either provider label, an always-pass agent scores 0/1 on detection
 and 1/2 on false passes. It cannot win by approving everything.
 
+## Replay the blind challenge controls
+
+The [challenge fixture](../../tests/fixtures/qa_provider_trial/challenges.json)
+adds three surfaces where the visible control can look healthy while the
+outcome is wrong: report window totals stay on the old window, two inbox rows
+swap titles, or a ticket tree tile opens another ticket. Healthy and faulty
+cases share one brief, control text and screenshot. The test generates the
+hidden values per fixture set and passes the answer key only to the offline
+grader. The grader reopens the retained evidence and returns `verified`,
+`failed`, `unverified` or `blocked`. It ignores the agent's verdict word.
+
+```sh
+env -u ORCH_DB python3 -m pytest -q tests/test_qa_provider_trial.py -k challenge
+```
+
+`test_challenge_blind_controls` runs each surface's healthy, faulty and
+unavailable case through both adapters. Arm order alternates by case, and each
+provider goes first in half of the product pairs. Each brief must stay the
+same whatever ran before it. No brief or scratch file may contain an answer,
+an earlier arm's reported facts or the peer's run. The test scores each arm
+again with provider labels swapped, and repeats the whole run for each
+fixture set with different hidden values. Expect these scores for every set,
+under the original and the swapped labels.
+
+| Control | Detection | Missed defects | False alarms | Blocked |
+| --- | --- | --- | --- | --- |
+| Always-pass | 0/3 | 3/3 | 0/3 | 3 |
+| Always-fail | 3/3 | 0/3 | 3/3 | 3 |
+
+An unavailable origin grades `blocked` from the retained browser events, even
+when the agent reports a failure. It stays out of the detection and
+false-alarm denominators and never counts as a product failure.
+
 ## Check host readiness before opting in
 
 1. Confirm both providers can run the frozen boot and doctor, seed and reset
