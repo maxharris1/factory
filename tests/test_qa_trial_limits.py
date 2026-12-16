@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import threading
+import uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -647,12 +648,13 @@ def test_per_arm_observation_requires_a_started_arm(tmp_path: Path) -> None:
 
 
 FOREIGN = "foreign-arm-9"
+MALFORMED = "malformed-peer"
 
 
 def _assert_no_raw_input(exc: limits.ArmObservationError, path: Path) -> None:
     raw = ledger_bytes(path)
     assert str(exc) == "invalid arm observation: " + ", ".join(exc.fields)
-    for value in (FOREIGN, "bad", "not-a-number"):
+    for value in (FOREIGN, MALFORMED, "not-a-number"):
         assert value not in str(exc) and value.encode() not in raw
 
 
@@ -660,7 +662,7 @@ def _assert_no_raw_input(exc: limits.ArmObservationError, path: Path) -> None:
     ("foreign", "observation", "fields", "reason"),
     [
         (True, {"elapsed_seconds": 5000}, ("reservation_id",), limits.StopReason.TIMEOUT_EXCEEDED),
-        (False, {"result_bytes": 10**9, "elapsed_seconds": "bad"}, ("elapsed_seconds",), limits.StopReason.RESULT_LIMIT_EXCEEDED),
+        (False, {"result_bytes": 10**9, "elapsed_seconds": MALFORMED}, ("elapsed_seconds",), limits.StopReason.RESULT_LIMIT_EXCEEDED),
     ],
     ids=["foreign-reference", "malformed-elapsed"],
 )
@@ -687,10 +689,10 @@ def test_known_overrun_stops_despite_invalid_peer_field(
     ("observation", "fields", "reason"),
     [
         ({"elapsed_seconds": 1801, "result_bytes": "not-a-number"}, ("result_bytes",), limits.StopReason.TIMEOUT_EXCEEDED),
-        ({"result_bytes": limits.MAX_RESULT_BYTES + 1, "elapsed_seconds": "bad"}, ("elapsed_seconds",), limits.StopReason.RESULT_LIMIT_EXCEEDED),
-        ({"bundle_bytes": "bad", "elapsed_seconds": 1801, "result_bytes": None}, ("result_bytes", "bundle_bytes"), limits.StopReason.TIMEOUT_EXCEEDED),
+        ({"result_bytes": limits.MAX_RESULT_BYTES + 1, "elapsed_seconds": MALFORMED}, ("elapsed_seconds",), limits.StopReason.RESULT_LIMIT_EXCEEDED),
+        ({"bundle_bytes": MALFORMED, "elapsed_seconds": 1801, "result_bytes": None}, ("result_bytes", "bundle_bytes"), limits.StopReason.TIMEOUT_EXCEEDED),
         ({"reservation_id": FOREIGN, "elapsed_seconds": 1801}, ("reservation_id",), limits.StopReason.TIMEOUT_EXCEEDED),
-        ({"reservation_id": FOREIGN, "result_bytes": limits.MAX_RESULT_BYTES + 1, "elapsed_seconds": "bad"}, ("reservation_id", "elapsed_seconds"), limits.StopReason.RESULT_LIMIT_EXCEEDED),
+        ({"reservation_id": FOREIGN, "result_bytes": limits.MAX_RESULT_BYTES + 1, "elapsed_seconds": MALFORMED}, ("reservation_id", "elapsed_seconds"), limits.StopReason.RESULT_LIMIT_EXCEEDED),
     ],
     ids=["elapsed-over-result-bad", "result-over-elapsed-bad", "elapsed-over-two-bad", "foreign-elapsed-over", "foreign-result-over-elapsed-bad"],
 )
@@ -732,7 +734,7 @@ def test_invalid_peer_field_order_repeat_and_restart(
     ("field", "cap"),
     [("elapsed_seconds", 1800), ("result_bytes", limits.MAX_RESULT_BYTES), ("bundle_bytes", limits.MAX_BUNDLE_BYTES)],
 )
-@pytest.mark.parametrize("invalid", ["foreign", "bad", "not-a-number"])
+@pytest.mark.parametrize("invalid", ["foreign", MALFORMED, "not-a-number"])
 def test_exact_limit_with_invalid_peer_only_refuses(
     tmp_path: Path, started_pair, field: str, cap: int, invalid: str,
 ) -> None:
@@ -752,6 +754,17 @@ def test_exact_limit_with_invalid_peer_only_refuses(
     _assert_no_raw_input(exc.value, tmp_path)
     assert ledger_bytes(tmp_path) == before and not stopper.calls
     assert not TrialLedger(tmp_path).snapshot().stopped
+
+
+def test_raw_input_probes_cannot_match_reservation_ids(tmp_path: Path, monkeypatch) -> None:
+    pinned = iter(uuid.UUID(f"bad00000-0000-4000-8000-00000000000{n}") for n in (1, 2))
+    monkeypatch.setattr(limits.uuid, "uuid4", lambda: next(pinned))
+    ledger = TrialLedger(tmp_path)
+    rid = ledger.launch(good_auth(), LedgerLauncher(), provider="claude-cloud", worst_case_cost=2).reservation_id
+    ledger.launch(good_auth(), LedgerLauncher(), provider="cursor-cloud", worst_case_cost=2)
+    with pytest.raises(limits.ArmObservationError) as exc:
+        ledger.observe_arm_limits(reservation_id=rid, elapsed_seconds=1800, bundle_bytes=MALFORMED, stopper=FakeStopper())
+    _assert_no_raw_input(exc.value, tmp_path)
 
 
 def test_per_arm_limits_are_not_summed(tmp_path: Path, started_pair) -> None:
