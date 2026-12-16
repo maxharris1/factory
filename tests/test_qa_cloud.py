@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -64,6 +64,7 @@ from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched
 from lib.qa_runners import claude_cloud
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
+from lib.remote import Exchanged
 from tests.qa_fakes import FakeRunner
 from tests.test_qa_brief import brief_block, free_port, recording_env, run_script
 from tests.test_qa_storage import _storage as _s3_storage
@@ -352,6 +353,8 @@ class CursorCloudApiAdapter:
 
     def launch(self, lane: Lane) -> Launched:
         already_launched = lane.lane_id in self._by_lane
+        if not already_launched and self.name == "claude-cloud":
+            claude_cloud.check_brief(lane.brief)
         if not already_launched and self.launch_errors:
             err = self.launch_errors.pop(0)
             if isinstance(err, UsageLimit):
@@ -393,6 +396,15 @@ class CursorCloudApiAdapter:
 RunnerDouble = FakeRunner | ClaudeCloudCliAdapter | CursorCloudApiAdapter
 
 
+class ClaudeCapFake(FakeRunner):
+    """Refuses an oversized fresh brief after adopting, as ClaudeCloudRunner.launch does."""
+
+    def launch(self, lane: Lane) -> Launched:
+        if lane.lane_id not in self._by_lane:
+            claude_cloud.check_brief(lane.brief)
+        return super().launch(lane)
+
+
 def _runner_double(name: str, tmp_path: Path) -> RunnerDouble:
     if _CURSOR_APIS is not None:
         api = CursorApiFake()
@@ -400,7 +412,7 @@ def _runner_double(name: str, tmp_path: Path) -> RunnerDouble:
         return CursorCloudApiAdapter(name, tmp_path / f"{name}-work", api)
     if name == "claude-cloud" and _ACTIVE_CLAUDE_BACKEND is not None:
         return ClaudeCloudCliAdapter(tmp_path, _ACTIVE_CLAUDE_BACKEND)
-    return FakeRunner(name)
+    return ClaudeCapFake(name) if name == "claude-cloud" else FakeRunner(name)
 
 
 def live(count: int, packs: dict[str, str | None] | None = None) -> list[dict]:
@@ -574,8 +586,10 @@ class Lab:
     def enqueue(self, *, ids: int = 5, regression: tuple[str, ...] = (), new: tuple[str, ...] = (), ticket: str = "784",
                 runner: str = "claude-cloud", arm: str = "primary",
                 packs: dict[str, str | None] | None = None, repo: str = REPO,
-                targets: dict[str, dict] | None = None, timeout_seconds: int = 300) -> str:
+                targets: dict[str, dict] | None = None, timeout_seconds: int = 300, pad: str = "") -> str:
         items = [{**item, "target": (targets or {}).get(item["id"])} for item in live(ids, packs)]
+        if pad:
+            items[0]["passes"] += pad
         detail = {
             "action": "qa", "head": HEAD_A, "scope": "full", "runner": runner, "arm": arm,
             "scenarios": [f"qa-{n}" for n in range(1, ids + 1)], "live": items,
@@ -892,7 +906,7 @@ def _startup_brief(tmp_path: Path, runner: str, boot: str, url: str, *, ids: int
     lab.enqueue(ids=ids, runner=runner)
     lab.tick()
     [launched] = lab.launched()
-    assert bool(_receipts(launched.brief)) is (ids == 1)
+    assert bool(_receipts(launched.brief)) is (ids == 1 or runner == "cursor-cloud")
     return launched.brief
 
 
@@ -959,7 +973,8 @@ def test_cloud_boot_reaches_doctor_and_reuses_its_healthy_instance(
         replayed = _run_lane_block(brief, "Boot", tmp_path)
         assert replayed.returncode == 0 and "reused" in replayed.stdout, replayed.stderr
         assert counter.read_text() == "booted\n"
-        assert _posted(tmp_path) == (["boot", "ready", "doctor-passed"] if lane == "signed" else [])
+        posted = ["boot", "ready", "doctor-passed"] if lane == "signed" else ["boot", "ready"]
+        assert _posted(tmp_path) == (posted if lane == "signed" or runner == "cursor-cloud" else [])
         assert brief.index("\n## Health check\n") < brief.index('"id": "s-1"')
     finally:
         _kill(pid)
@@ -1088,7 +1103,7 @@ def test_lane_listener_on_another_address_cannot_vouch_for_a_stranger(tmp_path: 
     assert boot_run.returncode != 0 and "did not start" in err, (out, err)
     assert "boot_seconds" not in out
     assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
-    assert _posted(tmp_path) == (["boot"] if lane == "signed" else [])
+    assert _posted(tmp_path) == (["boot"] if lane == "signed" or runner == "cursor-cloud" else [])
 
 
 @pytest.mark.parametrize("lane", sorted(_LANES))
@@ -1115,17 +1130,285 @@ def test_replay_never_reuses_when_a_stranger_answers_in_front_of_the_lane(
     assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
 
 
-def test_long_cloud_lane_brief_fits_one_launch_argument(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1)
+def _signed_lab(tmp_path: Path, runner: str = "claude-cloud", *, lanes: int = 1, gate: str = "report") -> Lab:
+    lab = Lab(tmp_path, lanes=lanes, runners=(runner,), gate=gate)
     s3 = _s3_storage(endpoint="https://store.example")
     lab.storage.sign_upload = s3.sign_upload
     lab.storage.sign_download = s3.sign_download
+    return lab
+
+
+_LANE_KEY = re.compile(r"qa/factory/run-784-(?:claude|cursor)-cloud/lane-1/([^\s'\"?]+)")
+
+
+def _required_content(brief: str) -> tuple[set[str], set[str], list[str]]:
+    keys = [key for key in _LANE_KEY.findall(brief) if not key.startswith("live/startup/")]
+    return brief_ids(brief), set(re.findall(r"\bac-[0-9]+\b", brief)), sorted(keys)
+
+
+def _assert_carries_every_required_item(brief: str, ids: int) -> None:
+    scenario_ids, criteria, keys = _required_content(brief)
+    assert scenario_ids == {s_id(f"qa-{n}") for n in range(1, ids + 1)}
+    assert criteria == {f"ac-{n}" for n in range(1, ids + 1)}
+    checkpoints = [f"live/{s_id(f'qa-{n}')}.{ext}" for n in range(1, ids + 1) for ext in ("json", "png")]
+    assert keys == sorted(["bundle.tar.gz", "result.json", "verdict.json", *checkpoints])
+
+
+def test_long_cloud_lane_brief_fits_one_launch_argument(tmp_path: Path) -> None:
+    lab = _signed_lab(tmp_path)
     lab.enqueue(ids=37)
     lab.tick()
 
     [lane] = lab.launched()
-    assert len(lane.brief.encode()) < 131072
+    assert len(lane.brief.encode()) <= 131071
     assert _receipts(lane.brief) == {} and "--max-time 10" not in lane.brief
+    _assert_carries_every_required_item(lane.brief, 37)
+
+
+def _refusal_lines(lab: Lab) -> list[str]:
+    return [line for line in lab.logs if "refused" in line or "startup" in line]
+
+
+def _assert_redacted(lab: Lab, tmp_path: Path) -> None:
+    assert_no_signed_link(lab)
+    secrets = [str(tmp_path), "https://", "store.example", "the page shows its title"]
+    secrets += [value for value in os.environ.values() if len(value) >= 8]
+    assert [line for line in _refusal_lines(lab) if any(secret in line for secret in secrets)] == []
+
+
+@pytest.mark.parametrize("size", [131071, 131072, 131073])
+def test_brief_cap_replay_refuses_when_still_too_large(tmp_path: Path, size: int) -> None:
+    probe = _signed_lab(tmp_path / "probe")
+    probe.enqueue(ids=37)
+    probe.tick()
+    pad_bytes = size - len(probe.launched()[0].brief.encode())
+    pad = "é" * (pad_bytes // 2) + "a" * (pad_bytes % 2)
+
+    lab = _signed_lab(tmp_path / "run")
+    lab.enqueue(ids=37, pad=pad)
+    lab.tick()
+
+    if size == 131071:
+        [lane] = lab.launched()
+        assert len(lane.brief.encode()) == size and pad in lane.brief
+        _assert_carries_every_required_item(lane.brief, 37)
+        return
+    assert lab.launched() == []
+    assert lab.lanes() == [(0, "head", 1, "gap", "launch-failed:BriefTooLarge", "claude-cloud")]
+    assert lab.run.rows("SELECT launch_called_at, agent_id FROM qa_lanes") == [(None, None)]
+    assert [(p["reached"], p["observed"]) for p in load_progress(lab.run.queue.path.parent / "qa-progress")] == [
+        (None, {})
+    ]
+    assert _refusal_lines(lab) == [
+        f"qa lane 1 of run-784-claude-cloud attempt 1: brief refused before launch on claude-cloud: "
+        f"brief is {size} bytes; one claude launch argument holds at most 131071"
+    ]
+    lab.tick(2)
+    assert lab.launched() == []
+    assert lab.header()["result"] != "PASS"
+    assert lab.run.rows("SELECT * FROM qa_runner_backoff") == []
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+    assert lab.run.rows("SELECT event FROM job_events WHERE event = 'qa-runner-moved'") == []
+    _assert_redacted(lab, tmp_path)
+
+
+def test_brief_cap_replay_38_scenarios_never_launches(tmp_path: Path) -> None:
+    lab = _signed_lab(tmp_path)
+    lab.enqueue(ids=38)
+    lab.tick(3)
+
+    assert lab.launched() == []
+    assert [row[3:] for row in lab.lanes()] == [("gap", "launch-failed:BriefTooLarge", "claude-cloud")]
+    assert lab.header()["result"] != "PASS"
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+
+
+def test_brief_cap_replay_38_scenarios_never_reaches_the_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_qa_claude_cloud import _bot_transport, _requests, _ssh_runner
+
+    transport, _state = _bot_transport(tmp_path / "helper")
+    dispatch = transport.exchange
+
+    def lose_every_reply(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        dispatch(argv, timeout=timeout, input=input)
+        return Exchanged(255, b"", "Connection closed")
+
+    monkeypatch.setattr(transport, "exchange", lose_every_reply)
+    lab = _signed_lab(tmp_path / "lab", gate="block")
+    lab.fakes["claude-cloud"] = _ssh_runner(
+        tmp_path / "helper", transport, environments={"full-stack": "ccpool_full_stack"}
+    )
+    lab.worker = lab.new_worker()
+    lab.enqueue(ids=38)
+    lab.tick(14)
+
+    assert _requests(transport, "launch") == []
+    assert [row[3:] for row in lab.lanes()] == [("gap", "launch-failed:BriefTooLarge", "claude-cloud")]
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+    assert lab.run.rows("SELECT * FROM qa_runner_backoff") == []
+    assert lab.run.rows("SELECT event FROM job_events WHERE event = 'qa-requeued'") == []
+
+
+def test_brief_visibility_replay_cursor_keeps_startup_receipts(tmp_path: Path) -> None:
+    briefs = {}
+    for runner in ("claude-cloud", "cursor-cloud"):
+        lab = _signed_lab(tmp_path / runner, runner)
+        qa = lab.run.thread.base.factory.qa
+        lab.enqueue(ids=37, runner=runner)
+        lab.tick()
+        [lane] = lab.launched()
+        briefs[runner] = lane.brief
+        assert lab.run.thread.base.factory.qa == qa
+
+    assert _receipts(briefs["claude-cloud"]) == {}
+    assert sorted(_receipts(briefs["cursor-cloud"])) == sorted(STARTUP_PHASES)
+    assert _required_content(briefs["claude-cloud"]) == _required_content(briefs["cursor-cloud"])
+    _assert_carries_every_required_item(briefs["cursor-cloud"], 37)
+
+
+def test_brief_visibility_replay_omission_differs_from_missing_milestone(tmp_path: Path) -> None:
+    stalls = {}
+    for ids in (37, 2):
+        lab = _signed_lab(tmp_path / str(ids))
+        lab.enqueue(ids=ids)
+        lab.silent.add((0, 1))
+        lab.tick()
+        receipts = _receipts(lab.launched()[0].brief)
+        assert sorted(receipts) == ([] if ids == 37 else sorted(STARTUP_PHASES))
+        lab.fakes["claude-cloud"].end(lab.agent_id(1))
+        lab.tick(2)
+        assert [row[3:5] for row in lab.lanes()] == [("gap", "ended-without-result")]
+        stalls[ids] = _refusal_lines(lab)
+        _assert_redacted(lab, tmp_path)
+
+    omitted, [requested] = stalls[37], stalls[2]
+    assert omitted[0] == (
+        "qa lane 1 of run-784-claude-cloud attempt 1: startup receipts omitted by design (argument-cap); "
+        "startup milestones are not expected"
+    )
+    [omitted_stall] = omitted[1:]
+    assert omitted_stall.endswith(" startup=omitted:argument-cap")
+    assert requested.endswith(" startup=requested")
+    assert omitted_stall.removesuffix(" startup=omitted:argument-cap").split(";")[0] == (
+        requested.removesuffix(" startup=requested").split(";")[0]
+    )
+
+
+def _crash_after_launch(lab: Lab) -> None:
+    fake = lab.fakes["claude-cloud"]
+    launch = fake.launch
+
+    def launch_then_crash(lane):
+        launch(lane)
+        raise SystemExit("worker killed")
+
+    fake.launch = launch_then_crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    fake.launch = launch
+
+
+def _restart_with_longer_boot(lab: Lab) -> None:
+    base = lab.run.thread.base.factory
+    lane = replace(base.qa.lane, boot=f"{base.qa.lane.boot}\ntrue")
+    factory = replace(base, qa=replace(base.qa, lane=lane))
+    lab.worker = lab.new_worker()
+    lab.worker.factory = lambda repo: factory
+
+
+@pytest.mark.parametrize("ids", [34, 37])
+def test_recovery_adopts_a_launched_session_whose_fresh_render_no_longer_fits(tmp_path: Path, ids: int) -> None:
+    probe = _signed_lab(tmp_path / "probe")
+    probe.enqueue(ids=ids)
+    probe.tick()
+    [unpadded] = probe.launched()
+    lab = _signed_lab(tmp_path / "run")
+    lab.enqueue(ids=ids, pad="x" * (131071 - len(unpadded.brief.encode())))
+    lab.silent.add((0, 1))
+    _crash_after_launch(lab)
+    [original] = lab.launched()
+    assert len(original.brief.encode()) == 131071
+    assert bool(_receipts(original.brief)) is (ids == 34)
+
+    _restart_with_longer_boot(lab)
+    lab.tick()
+
+    assert lab.run.rows("SELECT state, agent_id, launch_called_at IS NOT NULL FROM qa_lanes") == [
+        ("running", lab.agent_id(1), 1)
+    ]
+    assert lab.launched() == [original]
+    lab.tick(13)
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+    assert [row[3] for row in lab.lanes()] == ["timed-out"]
+    assert not [line for line in lab.logs if "refused" in line or "omitted by design" in line]
+    stalls = [line for line in lab.logs if " startup=" in line]
+    assert stalls and all(line.endswith(" startup=unknown") for line in stalls)
+    _assert_redacted(lab, tmp_path)
+
+
+@pytest.mark.parametrize("ids", [34, 37])
+def test_restart_after_a_crash_before_launch_reports_the_fresh_send(tmp_path: Path, ids: int) -> None:
+    lab = _signed_lab(tmp_path)
+    lab.enqueue(ids=ids)
+    lab.silent.add((0, 1))
+
+    def crash(*_args):
+        raise SystemExit("worker killed")
+
+    lab.worker._lane = crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    assert lab.launched() == []
+    assert lab.run.rows("SELECT launch_called_at IS NOT NULL FROM qa_lanes") == [(1,)]
+
+    lab.fakes["claude-cloud"] = _runner_double("claude-cloud", tmp_path / "restarted")
+    lab.worker = lab.new_worker()
+    lab.tick(14)
+
+    [lane] = lab.launched()
+    sent = "requested" if ids == 34 else "omitted:argument-cap"
+    assert bool(_receipts(lane.brief)) is (ids == 34)
+    stalls = [line for line in lab.logs if " startup=" in line]
+    assert stalls and all(line.endswith(f" startup={sent}") for line in stalls)
+    omitted = [line for line in lab.logs if "omitted by design" in line]
+    assert len(omitted) == (ids == 37)
+    _assert_redacted(lab, tmp_path)
+
+
+def test_cancel_after_a_crash_before_an_oversized_launch_frees_the_lane(tmp_path: Path) -> None:
+    lab = _signed_lab(tmp_path, gate="block")
+    lab.run.post("r1", ready(HEAD_A, body=scenarios(*(f"qa-{n}" for n in range(1, 39)), pack="demo")), head=HEAD_A)
+    lab.run.poll()
+
+    def crash(*_args):
+        raise SystemExit("worker killed")
+
+    lab.worker._lane = crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    assert lab.run.rows("SELECT state, launch_called_at IS NOT NULL FROM qa_lanes") == [("launching", 1)]
+
+    _cancel_by_new_head(lab)
+    lab.worker = lab.new_worker()
+    lab.tick(4)
+
+    assert lab.launched() == []
+    assert [line for line in lab.logs if "stop failed" in line] == []
+    assert lab.run.rows("SELECT state FROM qa_lanes") == [("cancelled",)]
+
+
+def test_brief_refusal_beside_a_real_outage_charges_the_outage(tmp_path: Path) -> None:
+    lab = _signed_lab(tmp_path, lanes=3)
+    lab.enqueue(ids=38, regression=tuple(f"qa-{n}" for n in range(1, 39)))
+    lab.tick()
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage("upstream 503"))
+    lab.tick(4)
+
+    reasons = {row[1]: row[4] for row in lab.lanes() if row[3] in ("gap", "timed-out")}
+    assert "launch-failed:BriefTooLarge" in reasons.values() and "launch-failed:RunnerOutage" in reasons.values()
+    assert lab.run.rows("SELECT failures, last_error FROM qa_runner_failures") == [(1, "RunnerOutage")]
 
 
 def test_second_miss_makes_the_run_blocked(tmp_path: Path) -> None:

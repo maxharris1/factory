@@ -40,6 +40,8 @@ DEFAULT_LAUNCH_TIMEOUT = 180.0
 DEFAULT_GIT_TIMEOUT = 180.0
 DEFAULT_STOP_TIMEOUT = 30.0
 DEFAULT_STOP_MESSAGE = "stop"
+# Linux caps one execve argument at 131072 bytes, its trailing NUL included; the brief rides in one.
+LAUNCH_ARGUMENT_CAP = 131072
 
 _PTY_ROWS = 40
 _PTY_COLS = 500
@@ -1341,6 +1343,13 @@ def _read_launch_receipt(path: Path, lane_id: str) -> dict[str, str | None] | No
     }
 
 
+def brief_too_large(brief: str) -> str | None:
+    size = len(brief.encode())
+    if size < LAUNCH_ARGUMENT_CAP:
+        return None
+    return f"brief is {size} bytes; one claude launch argument holds at most {LAUNCH_ARGUMENT_CAP - 1}"
+
+
 def _write_launch_receipt(path: Path, receipt: Mapping[str, str | None]) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -1375,7 +1384,11 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
                 "checkout": receipt["checkout"],
                 "config_dir": receipt["config_dir"],
                 "member": receipt["member"],
+                "adopted": True,
             }
+        too_large = brief_too_large(req.brief)
+        if too_large is not None:
+            raise _ExecError("brief_too_large", too_large)
         if not req.accounts:
             raise _ExecError("no_account", "no account is eligible to launch this lane")
         reply, account = _launch_session(req, environ, home, work_root)

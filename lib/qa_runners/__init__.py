@@ -35,6 +35,8 @@ class Launched:
     agent_id: str
     url: str
     served_by: str | None = field(default=None, compare=False)
+    # True when the runner returned a session an earlier launch call started, False on a fresh send.
+    adopted: bool | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

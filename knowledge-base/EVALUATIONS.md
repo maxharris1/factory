@@ -32,6 +32,18 @@ A rerun preserves the earlier report. The replacement's creation time determines
 when it superseded that report. A null `superseded` means the snapshot cannot
 establish the timing. See the [cutoff and worker tests](../tests/test_qa_provider_eval.py).
 
+A `launch-failed:BriefTooLarge` gap is a local refusal before launch, not
+provider instability. Claude receives the brief as one 131071-byte argument,
+so the worker never invokes the provider, records no launch call and charges
+no outage. To fit that bound, Claude lanes drop their optional startup receipts
+and log `startup receipts omitted by design (argument-cap)`. Their stall lines
+end with `startup=omitted:argument-cap`, so a missing startup milestone there
+is expected. A restarted worker cannot know what an earlier process sent, so a
+recovered launch logs `startup=unknown`. The runner adopts a saved session
+before it checks the size, so a recovered lane keeps its session even when a
+fresh render no longer fits. Cursor lanes keep their receipts. See the
+[brief-cap tests](../tests/test_qa_cloud.py).
+
 ## How close together were QA launches?
 
 Pass a positive `launch_spacing_seconds` to [build_diagnosis](../lib/qa_lane_diagnosis.py).

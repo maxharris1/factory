@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchError, register
 
 
@@ -18,13 +20,15 @@ class FakeRunner:
 
     def launch(self, lane: Lane) -> Launched:
         if lane.lane_id in self._by_lane:
-            return self._by_lane[lane.lane_id]
+            return replace(self._by_lane[lane.lane_id], adopted=True)
         if self.launch_errors:
             raise self.launch_errors.pop(0)
         self.launched.append(lane)
         agent_id = f"{self.name}-{len(self.launched)}"
         self.agents[agent_id] = "running"
-        self._by_lane[lane.lane_id] = Launched(agent_id, f"https://agents.invalid/{self.name}/{agent_id}")
+        self._by_lane[lane.lane_id] = Launched(
+            agent_id, f"https://agents.invalid/{self.name}/{agent_id}", adopted=False
+        )
         return self._by_lane[lane.lane_id]
 
     def status(self, agent_id: str) -> AgentStatus:
