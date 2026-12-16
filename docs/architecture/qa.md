@@ -85,6 +85,54 @@ jobs, including retained streams. Unset the QA service's `ORCH_REPLAY_ROOT`
 to resume private progress on its next start. Rerun the check after the
 affected services restart.
 
+## Frozen QA provider evaluation
+
+Before collecting jobs, use [`criteria_from_mapping`](../../lib/qa_provider_eval.py)
+to record the UTC `frozen_at`, baseline and exploration runners, minimum
+reliability and accuracy, noninferiority margin and minimum useful effect.
+Include both expected baseline rates, significance level (`alpha`), power,
+mean assignments per PR and within-PR correlation (`icc`). Keep the criteria,
+their canonical SHA-256 `criteria_digest` and `prospective_sample_budget`
+together in a dated record. The digest checks the inputs. The dated record
+establishes when the team chose them.
+
+For each rate, the budget multiplies the two-proportion sample size per arm
+by `1 + (mean_cluster_size - 1) * icc` and rounds up to whole assignments.
+Divide by mean cluster size and round up to whole PRs. Use the larger PR
+target for both rates in each arm. Repeated jobs on a PR cannot supply
+additional PRs. See the [planning assumptions](../../knowledge-base/EVALUATIONS.md#how-much-qa-traffic-should-we-plan-for).
+
+Build a `provider_report` from a frozen fixture or SQLite snapshot with
+audited evidence, independent scenario truth and the frozen minimum useful
+effect. Use the digest saved before collection when calling
+`evaluate_exploration_retention(report, criteria, frozen_digest=saved_digest)`.
+The decision includes the budget and
+observed PR counts for first-assignment return (`first_return`) and
+evidence-backed correctness (`accuracy`). A product FAIL can be a correct
+return. A high PASS rate alone cannot justify exploration.
+
+The result is `inconclusive` if the digest or minimum useful effect differs
+(`criteria-mismatch`), or if `frozen_at` is at or after the earliest
+eligible job's `created_at` (`criteria-after-collection`). A missing arm
+or unscored rate (`no-traffic`) and too few PRs (`under-budget`) also
+prevent either recommendation.
+
+With sufficient data, check the report's 95% PR-clustered intervals for both
+rates. For exploration minus baseline, the lower bound is
+`exploration.low - baseline.high` and the upper bound is
+`exploration.high - baseline.low`.
+
+- `retain-exploration` requires both exploration lower bounds to reach their
+  respective floors and both difference lower bounds to reach at least the
+  negative noninferiority margin.
+- `hold-exploration` means at least one upper bound falls below its requirement.
+- Otherwise the intervals leave the decision `inconclusive` (`imprecise`).
+
+The [replay tests](../../tests/test_qa_provider_eval.py) check that the same
+inputs give the same recommendation and leave the source unchanged. A human
+decides whether to act. This analysis never selects a winner, changes
+`qa.allocation` weights or switches `qa.gate`.
+
 ## Verification upkeep cadence and scope
 
 Every seven days the poller queues one verification-upkeep pass for each registered project that is eligible, idle projects included. The inventory is the cycle's `factory_reads()`: every `projects[]` entry in orch.yml, read at its `factory_ref`, whether or not it has an active ticket or PR. A project is eligible when it has a `factory_ref` and its factory.md sets `qa.enabled: true` with a `qa.verify` skill that resolves on that ref. A project without `qa.verify` gets no scope read, no pass and no checkpoint. A due project's scope is read fresh at its `factory_ref` head before anything else, even when a pass is already open, so only a project that is eligible now consumes its week. Each due, eligible project then goes through the same `verify_upkeep` pass and `verify-upkeep` wake that a trusted ready or merge uses, so a due week joins an open pass instead of starting a second one, and a PR event joins an open weekly pass the same way. `verify_upkeep_cadence` holds one `last_at` per repo. It is written in the same transaction that creates or joins the pass, and set to the time of that run, so after downtime a project owes one overdue pass, not one per missed week. A failed read writes no checkpoint, so the next cycle retries it, and it does not hold back other projects. The failure is recorded in one of two places. When the inventory cannot read a project's factory.md at all, the project's `project_rules` row carries the reason, as for every factory read, and the project gets no scope read. When the scope read fails, because factory.md no longer parses at the head, its `qa.verify` skill does not resolve, or the skill tree cannot be read, the failure is a `verify-upkeep:` poll error under `<repo>/weekly`. A scope read that finds no `qa.verify` writes no checkpoint and no error. The pass brief limits edits to the resolved skill directory. Creating a verification skill and fixing product regressions are out of scope.

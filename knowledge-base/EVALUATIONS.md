@@ -73,9 +73,11 @@ within a PR. Round assignments up, divide by mean assignments per PR and round
 up again. The [larger target](../tests/test_qa_provider_eval.py) sets the budget
 for each provider. Check that each metric has enough scored PRs in both arms.
 
-Recommend retaining exploration only when the digest and timing check out,
-both arms meet the budget and both lower rate bounds for exploration meet
-their floors. For each rate, the lower bound on exploration minus baseline
+Run [`evaluate_exploration_retention`](../lib/qa_provider_eval.py) with the
+[saved digest](../docs/architecture/qa.md#frozen-qa-provider-evaluation).
+It recommends retaining exploration only when the digest, minimum useful
+effect and timing check out, both arms meet the budget and both exploration
+lower bounds meet their floors. For each rate, the lower bound on exploration minus baseline
 must also be at least the negative noninferiority margin. With valid, sufficient
 data, an upper bound below a requirement calls for holding exploration.
 Otherwise unresolved comparisons remain inconclusive. Routing stays a human

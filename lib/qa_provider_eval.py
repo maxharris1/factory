@@ -1346,6 +1346,7 @@ class ProviderReport:
     excluded: dict[str, int]
     min_useful_effect: float
     effects: tuple[Effect, ...]
+    first_created_at: float | None
 
 
 @dataclass(frozen=True)
@@ -1489,6 +1490,55 @@ def _effects(providers: dict[str, ProviderMetrics], minimum: float) -> tuple[Eff
             if a.rate is not None and b.rate is not None:
                 results.append(_effect(metric, left, right, a, b, minimum))
     return tuple(results)
+
+
+@dataclass(frozen=True)
+class ExplorationDecision:
+    decision: str
+    reasons: tuple[str, ...]
+    criteria_digest: str
+    budget: SampleBudget
+    observed: dict[str, dict[str, int]]
+
+
+def evaluate_exploration_retention(
+    report: ProviderReport, criteria: AnalysisCriteria, *, frozen_digest: str,
+) -> ExplorationDecision:
+    budget = prospective_sample_budget(criteria)
+    baseline, exploration = criteria.baseline, criteria.exploration
+    floors = {"first_return": criteria.min_reliability, "accuracy": criteria.min_accuracy}
+    observed = {}
+    for runner in (baseline, exploration):
+        provider = report.providers.get(runner)
+        observed[runner] = {name: getattr(provider, name).n_clusters if provider else 0 for name in floors}
+
+    def result(decision: str, *reasons: str) -> ExplorationDecision:
+        return ExplorationDecision(decision, reasons, budget.criteria_digest, budget, observed)
+
+    if frozen_digest != budget.criteria_digest or report.min_useful_effect != criteria.min_useful_effect:
+        return result("inconclusive", "criteria-mismatch")
+    frozen_at = qa_lane_diagnosis.parse_utc(criteria.frozen_at).timestamp()
+    if report.first_created_at is not None and frozen_at >= report.first_created_at:
+        return result("inconclusive", "criteria-after-collection")
+    fewest = min(count for arm in observed.values() for count in arm.values())
+    if not fewest or report.first_created_at is None:
+        return result("inconclusive", "no-traffic")
+    if fewest < budget.prs_per_arm:
+        return result("inconclusive", "under-budget")
+
+    bounds = []
+    for name, floor in floors.items():
+        trial = getattr(report.providers[exploration], name)
+        control = getattr(report.providers[baseline], name)
+        effect = _effect(name, exploration, baseline, trial, control, criteria.min_useful_effect)
+        bounds.append((trial.low, trial.high, floor, f"{name}-below-floor"))
+        bounds.append((effect.low, effect.high, -criteria.noninferiority_margin, f"{name}-inferior"))
+    failed = [reason for _, high, threshold, reason in bounds if high < threshold]
+    if failed:
+        return result("hold-exploration", *failed)
+    if all(low >= threshold for low, _, threshold, _ in bounds):
+        return result("retain-exploration")
+    return result("inconclusive", "imprecise")
 
 
 def _minimum(value: object) -> float:
@@ -1712,12 +1762,16 @@ def provider_report(
     groups = defaultdict(list)
     strata = defaultdict(lambda: defaultdict(list))
     excluded: Counter[str] = Counter()
+    first_created_at = None
     for item in assignments:
         job = item.frozen
         candidate = candidate_from_rows(item.job, item.run)
         if reason := _ineligible(item, candidate.attempt):
             excluded[reason] += 1
             continue
+        created_at = item.job["created_at"]
+        if first_created_at is None or created_at < first_created_at:
+            first_created_at = created_at
         proof = _inspect_candidate(candidate)
         retry = candidate.attempt != 1
         returned = job.result in ("PASS", "FAIL")
@@ -1777,5 +1831,5 @@ def provider_report(
     return ProviderReport(
         until=snapshot.until, limit=snapshot.limit, providers=providers, strata=tuple(breakdown),
         excluded=dict(sorted(excluded.items())), min_useful_effect=min_useful_effect,
-        effects=_effects(providers, min_useful_effect),
+        effects=_effects(providers, min_useful_effect), first_created_at=first_created_at,
     )
