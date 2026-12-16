@@ -35,6 +35,9 @@ AFTER_SCREENSHOT = "after-screenshot.png"
 RECEIPTS = (AFTER_SCREENSHOT, PASS_OUTPUT)
 WORKTREE = "/tmp/lane-worktree"
 BOOT_WAIT_SECONDS = 180
+TELEMETRY_CONNECT_TIMEOUT = 5
+TELEMETRY_MAX_TIME = 15
+TELEMETRY_TOTAL_WAIT_SECONDS = 45
 SCENARIO_MARKER_CAP = 256
 SCENARIO_MARKER_TEMP = ".scenario.tmp"
 POST_BOOT_HEADING = "## Post-boot investigation (optional)"
@@ -383,6 +386,35 @@ def _folder(facts: LaneFacts) -> str:
 
 def _startup_folder(facts: LaneFacts) -> str:
     return f"/tmp/swarm-{facts.pr}/startup-{facts.lane}"
+
+
+def _telemetry_helper(facts: LaneFacts) -> str:
+    return f"/tmp/swarm-{facts.pr}/telemetry-{facts.lane}.sh"
+
+
+def _telemetry_wait(facts: LaneFacts) -> str:
+    return f"/tmp/swarm-{facts.pr}/telemetry-{facts.lane}.wait"
+
+
+def _telemetry_setup(facts: LaneFacts) -> str:
+    folder = f"/tmp/swarm-{facts.pr}"
+    helper = _telemetry_helper(facts)
+    wait = _telemetry_wait(facts)
+    return "\n".join((
+        f"mkdir -p {folder}",
+        f"cat <<'EOF' > {helper}",
+        f'w="{wait}"',
+        'u=0; [ -r "$w" ] && u=$(LC_ALL=C awk \'{s+=$1} END{printf "%.6f", s+0}\' "$w" 2>/dev/null || echo 0)',
+        f'cm=$(LC_ALL=C awk -v u="$u" -v b={TELEMETRY_TOTAL_WAIT_SECONDS:g} -v m={TELEMETRY_MAX_TIME:g} '
+        f'-v c={TELEMETRY_CONNECT_TIMEOUT:g} '
+        '\'BEGIN{r=b-u; if(r<0.01) exit 1; if(r<m) m=r; if(m<c) c=m; printf "%.3f %.3f", c, m}\') || exit 0',
+        'c=${cm% *}; m=${cm#* }',
+        't=$(LC_ALL=C curl -sS --connect-timeout "$c" --max-time "$m" -o /dev/null -w \'%{time_total}\' "$@" 2>/dev/null || true)',
+        'case "$t" in \'\'|*[!0-9.]*) t=0 ;; esac',
+        'printf \'%s\\n\' "$t" >> "$w" 2>/dev/null || true',
+        "exit 0",
+        "EOF",
+    ))
 
 
 def _receipt(facts: LaneFacts, kind: _Kind, phase: str) -> str:
@@ -830,20 +862,22 @@ def _checkpoints(facts: LaneFacts) -> str:
     if not facts.links.checkpoints:
         return ""
     note = f"/tmp/swarm-{facts.pr}/checkpoint-{facts.lane}-<scenario id>.json"
-    commands = "\n".join(
-        f"{_post(link, path)} || true"
+    posts = [
+        _telemetry_post(facts, link, path)
         for c in facts.links.checkpoints
         for link, path in (
             (c.image, f"{_folder(facts)}/{c.scenario_id}/{AFTER_SCREENSHOT}"),
             (c.note, note.replace("<scenario id>", c.scenario_id)),
         )
-    )
+    ]
+    commands = "\n".join((_telemetry_setup(facts), *posts))
     return (
         "\n\nPost one checkpoint per scenario, never per step, right after it saves "
         f"`{AFTER_SCREENSHOT}`: first that screenshot, then a note written to `{note}` holding "
         '`{"scenario": "<id>", "result": "verified|failed|inconclusive|needs-human", '
-        '"note": "<what you saw, at most 400 characters>"}`. Run each scenario\'s two lines below once and never '
-        "retry them. A failed upload never changes the scenario's result and never stops the lane.\n\n"
+        '"note": "<what you saw, at most 400 characters>"}`. Write the helper once, then run each scenario\'s '
+        "two lines below once and never retry them. Slow or failed telemetry is cut off, never changes the "
+        "scenario's result and never stops the lane.\n\n"
         + fenced(commands)
     )
 
@@ -863,14 +897,15 @@ def _verdict_checkpoint(facts: LaneFacts, kind: _Kind) -> str:
     path = f"{folder}/verdict-{facts.lane}.json"
     marker = json.dumps({"run_id": facts.run_id, "lane": facts.lane, "commit": _tested(facts, kind)})
     commands = "\n".join((
-        f"mkdir -p {folder}",
+        _telemetry_setup(facts),
         f"printf '%s\\n' {shlex.quote(marker)} > {path}",
-        _post(facts.links.verdict, path),
+        _telemetry_post(facts, facts.links.verdict, path),
     ))
     return (
         "## Verdict checkpoint\n"
-        "As soon as all scenario verdicts are final, post this checkpoint before formatting the result, "
-        "hashing artifacts or packing the bundle (skip if you stopped early with `BLOCKED`):\n\n"
+        "As soon as all scenario verdicts are final, post this checkpoint once before formatting the result, "
+        "hashing artifacts or packing the bundle (skip if you stopped early with `BLOCKED`). Slow or failed "
+        "telemetry is cut off and never blocks hand-over:\n\n"
         + fenced(commands)
     )
 
@@ -953,8 +988,20 @@ def _post_boot(facts: LaneFacts, scope: PostBoot) -> str:
     )
 
 
+def _form_fields(link: UploadLink) -> str:
+    return "".join(f" --form-string {shlex.quote(f'{name}={value}')}" for name, value in link.fields.items())
+
+
+def _telemetry_post(facts: LaneFacts, link: UploadLink, path: str) -> str:
+    fields = _form_fields(link)
+    return (
+        f"sh {_telemetry_helper(facts)}{fields} "
+        f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} || true"
+    )
+
+
 def _post(link: UploadLink, path: str, *, bounded: bool = False) -> str:
-    fields = "".join(f" --form-string {shlex.quote(f'{name}={value}')}" for name, value in link.fields.items())
+    fields = _form_fields(link)
     limits = " --connect-timeout 5 --max-time 10" if bounded else ""
     return (
         f"curl -fsS{limits} -o /dev/null -w '%{{http_code}}'{fields} "
