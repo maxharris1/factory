@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -199,3 +200,87 @@ def _refusal(code: str, field: str, provider: str) -> ReadinessRefusal:
 
 def safe_reason(code: str, field: str, provider: str) -> str:
     return _refusal(code, field, provider).reason
+
+
+def _strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _finite(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _hex(value: object, length: int) -> bool:
+    return isinstance(value, str) and len(value) == length and re.fullmatch(r"[0-9a-f]+", value) is not None
+
+
+def _text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _texts(value: object) -> bool:
+    return isinstance(value, tuple) and bool(value) and all(_text(item) for item in value)
+
+
+def _check_present_hex(value: object, field: str, provider: str, length: int) -> ReadinessRefusal | None:
+    if value is None:
+        return _refusal("missing_field", field, provider)
+    if not _hex(value, length):
+        return _refusal("invalid_field", field, provider)
+    return None
+
+
+def _check_true(value: object, field: str, provider: str) -> ReadinessRefusal | None:
+    if value is True:
+        return None
+    if value is None:
+        return _refusal("missing_field", field, provider)
+    if value is False:
+        return _refusal("unhealthy_check", field, provider)
+    return _refusal("invalid_field", field, provider)
+
+
+def _check_limits(limits: object, provider: str) -> ReadinessRefusal | None:
+    if limits is None:
+        return _refusal("missing_field", "limits", provider)
+    if not isinstance(limits, TrialLimits):
+        return _refusal("invalid_field", "limits", provider)
+    for name, value, cap in (
+        ("timeout_seconds", limits.timeout_seconds, MAX_TIMEOUT_SECONDS),
+        ("result_bytes", limits.result_bytes, MAX_RESULT_BYTES),
+        ("bundle_bytes", limits.bundle_bytes, MAX_BUNDLE_BYTES),
+    ):
+        if not _strict_int(value) or not 0 < value <= cap:
+            return _refusal("invalid_field", f"limits.{name}", provider)
+    return None
+
+
+def _check_fresh(
+    recorded_at: float | None, now: float, max_age_seconds: float, provider: str
+) -> ReadinessRefusal | None:
+    if not _finite(now):
+        return _refusal("invalid_field", "now", "pair")
+    if not _finite(max_age_seconds) or max_age_seconds < 0:
+        return _refusal("invalid_field", "max_age_seconds", "pair")
+    if recorded_at is None:
+        return _refusal("missing_field", "recorded_at", provider)
+    if not _finite(recorded_at) or recorded_at > now:
+        return _refusal("invalid_field", "recorded_at", provider)
+    if now - recorded_at > max_age_seconds:
+        return _refusal("stale_receipt", "recorded_at", provider)
+    return None
+
+
+def _check_same(field: str, values_by_provider: Mapping[str, object]) -> ReadinessRefusal | None:
+    if not isinstance(values_by_provider, Mapping):
+        return _refusal("field_mismatch", field, "pair")
+    values = iter(values_by_provider.values())
+    first = next(values, None)
+    if any(type(value) is not type(first) or value != first for value in values):
+        return _refusal("field_mismatch", field, "pair")
+    return None
