@@ -438,15 +438,15 @@ def cmd_record(args):
         except OSError:
             pass
 
-    try:
-        pending_path.unlink()
-    except FileNotFoundError:
-        pass
     for leftover in bench_dir.glob(".pending.json.*.tmp"):
         try:
             leftover.unlink()
         except OSError:
             pass
+    try:
+        pending_path.unlink()
+    except FileNotFoundError:
+        pass
     return 0
 
 
@@ -513,7 +513,9 @@ def cmd_status(args):
         )
     )
 
-    pending_exists = (bench_dir / "pending.json").exists()
+    pending_exists = any(bench_dir.glob(".pending.json.*.tmp")) or (
+        bench_dir / "pending.json"
+    ).exists()
     if pending_exists and not is_writer_active(bench_dir / "writer.lock"):
         return emit_status(False, "interrupted", latest_status, last_success_at_utc)
 
@@ -678,6 +680,13 @@ os.chmod(str(bench_dir), 0o700)
 runs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 os.chmod(str(runs_dir), 0o700)
 
+wfd = os.open(str(bench_dir / "writer.lock"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+if wfd != 8:
+    os.dup2(wfd, 8)
+    os.close(wfd)
+os.fchmod(8, 0o600)
+os.set_inheritable(8, True)
+
 payload = {
     "schema_version": 1,
     "source": "offline-control-suite",
@@ -694,16 +703,6 @@ try:
         handle.write(text + "\n")
         handle.flush()
         os.fsync(handle.fileno())
-    wfd = os.open(str(bench_dir / "writer.lock"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    if wfd != 8:
-        os.dup2(wfd, 8)
-        os.close(wfd)
-    os.set_inheritable(8, True)
-    try:
-        fcntl.lockf(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.stdout.write("skipped: run in progress\n")
-        raise SystemExit(0)
     os.replace(str(tmp_path), str(bench_dir / "pending.json"))
 except BaseException:
     try:
@@ -711,6 +710,12 @@ except BaseException:
     except OSError:
         pass
     raise
+
+try:
+    fcntl.lockf(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.stdout.write("skipped: run in progress\n")
+    raise SystemExit(0)
 
 os.environ["_QA_BENCHMARK_LOCKED"] = str(os.getpid())
 os.execv(exec_argv[0], exec_argv)

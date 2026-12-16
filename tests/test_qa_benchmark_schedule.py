@@ -1505,20 +1505,24 @@ def test_status_reader_does_not_mask_orphaned_run_or_block_recovery(tmp_path: Pa
     assert json.loads(after_recovery.stdout)["healthy"] is True
 
 
+def _probe_posix_lock_fd(fd: int) -> tuple[int, int]:
+    if sys.platform == "darwin" or sys.platform.startswith(("freebsd", "openbsd", "netbsd")):
+        fmt = "qqihh"
+        req = struct.pack(fmt, 0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+        res = fcntl.fcntl(fd, fcntl.F_GETLK, req)
+        _, _, l_pid, l_type, _ = struct.unpack(fmt, res)
+    else:
+        fmt = "hhqqi0q"
+        req = struct.pack(fmt, fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0)
+        res = fcntl.fcntl(fd, fcntl.F_GETLK, req)
+        l_type, _, _, _, l_pid = struct.unpack(fmt, res)
+    return l_type, l_pid
+
+
 def _probe_posix_lock(lock_path: Path) -> tuple[int, int]:
     fd = os.open(str(lock_path), os.O_RDONLY)
     try:
-        if sys.platform == "darwin" or sys.platform.startswith(("freebsd", "openbsd", "netbsd")):
-            fmt = "qqihh"
-            req = struct.pack(fmt, 0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
-            res = fcntl.fcntl(fd, fcntl.F_GETLK, req)
-            _, _, l_pid, l_type, _ = struct.unpack(fmt, res)
-        else:
-            fmt = "hhqqi0q"
-            req = struct.pack(fmt, fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0)
-            res = fcntl.fcntl(fd, fcntl.F_GETLK, req)
-            l_type, _, _, _, l_pid = struct.unpack(fmt, res)
-        return l_type, l_pid
+        return _probe_posix_lock_fd(fd)
     finally:
         os.close(fd)
 
@@ -1618,49 +1622,149 @@ def test_kill_after_writer_lock_before_second_entry_setup_is_interrupted(tmp_pat
         "last_success_at_utc": "2026-12-16T06:37:00Z",
     }
 
-    for _ in range(3):
-        recovered = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
-        assert recovered.returncode == 0, recovered.stderr
-        assert not (bench_dir / "pending.json").exists()
+    writer_lock_fd = os.open(str(writer_lock), os.O_RDONLY)
+    try:
+        for _ in range(8):
+            recovered = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+            assert recovered.returncode == 0, recovered.stderr
+            assert not (bench_dir / "pending.json").exists()
+            assert not list(bench_dir.glob(".pending.json.*.tmp"))
 
-        run_proc = subprocess.Popen(
-            [str(SCRIPT_PATH), "run"],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            deadline = time.monotonic() + 5.0
-            locked_by_wrapper = False
-            while time.monotonic() < deadline:
-                l_type, l_pid = _probe_posix_lock(writer_lock)
-                if l_type != fcntl.F_UNLCK and l_pid == run_proc.pid:
-                    locked_by_wrapper = True
-                    break
-                time.sleep(0.001)
-            assert locked_by_wrapper, "writer.lock did not name wrapper PID"
-            time.sleep(0.012)
-            os.killpg(run_proc.pid, signal.SIGSTOP)
-            os.killpg(run_proc.pid, signal.SIGKILL)
-            run_proc.wait(timeout=5)
-        finally:
-            if run_proc.poll() is None:
+            run_proc = subprocess.Popen(
+                [str(SCRIPT_PATH), "run"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                locked_by_wrapper = False
+                while time.monotonic() < deadline:
+                    l_type, l_pid = _probe_posix_lock_fd(writer_lock_fd)
+                    if l_type != fcntl.F_UNLCK and l_pid == run_proc.pid:
+                        locked_by_wrapper = True
+                        break
+                assert locked_by_wrapper, "writer.lock did not name wrapper PID"
+                os.killpg(run_proc.pid, signal.SIGSTOP)
+                _, stop_status = os.waitpid(run_proc.pid, os.WUNTRACED)
+                assert os.WIFSTOPPED(stop_status)
                 os.killpg(run_proc.pid, signal.SIGKILL)
                 run_proc.wait(timeout=5)
+            finally:
+                if run_proc.poll() is None:
+                    try:
+                        os.killpg(run_proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    run_proc.wait(timeout=5)
 
-        assert (bench_dir / "pending.json").is_file()
-        after_race_kill = subprocess.run(
+            l_type_after, _ = _probe_posix_lock_fd(writer_lock_fd)
+            assert l_type_after == fcntl.F_UNLCK
+            assert (bench_dir / "pending.json").is_file()
+            assert not list(bench_dir.glob(".pending.json.*.tmp"))
+            after_race_kill = subprocess.run(
+                [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+            )
+            assert after_race_kill.returncode == 1, after_race_kill.stderr
+            assert json.loads(after_race_kill.stdout) == {
+                "healthy": False,
+                "reason": "interrupted",
+                "latest_status": "passed",
+                "last_success_at_utc": "2026-12-16T06:37:00Z",
+            }
+    finally:
+        os.close(writer_lock_fd)
+
+
+def test_orphaned_pending_tmp_is_interrupted_and_recovers(tmp_path: Path) -> None:
+    if shutil.which("flock") is None and shutil.which("perl") is None:
+        pytest.skip("requires flock(1) or perl for advisory locking")
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    pass_stub = _write_stub_python(
+        tmp_path / "pass-python",
+        'printf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T06:37:00Z"}\\n\'',
+    )
+    env = _base_env(tmp_path, repo, pass_stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+    status_env = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T08:00:00Z")
+
+    first = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+
+    orphan_tmp = bench_dir / ".pending.json.orphaned.tmp"
+    orphan_tmp.write_text(
+        '{"revision":null,"schema_version":1,"source":"offline-control-suite",'
+        '"started_at_utc":"2026-12-16T07:59:00Z","status":"pending"}\n',
+        encoding="utf-8",
+    )
+    orphan_tmp.chmod(0o600)
+
+    orphaned = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+    )
+    assert orphaned.returncode == 1, orphaned.stderr
+    assert json.loads(orphaned.stdout) == {
+        "healthy": False,
+        "reason": "interrupted",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T06:37:00Z",
+    }
+
+    started_marker = tmp_path / "blocking-pid"
+    block_stub = _write_stub_python(
+        tmp_path / "block-python",
+        f'printf "%s\\n" "$$" > "{started_marker}"\nexec sleep 30',
+    )
+    block_env = dict(env, ORCH_QA_BENCHMARK_PYTHON=str(block_stub))
+    proc = subprocess.Popen(
+        [str(SCRIPT_PATH), "run"],
+        env=block_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if started_marker.exists() and started_marker.read_text(encoding="utf-8").strip():
+                child_pid = int(started_marker.read_text(encoding="utf-8").strip())
+                break
+            time.sleep(0.05)
+        assert child_pid is not None
+        active = subprocess.run(
             [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
         )
-        assert after_race_kill.returncode == 1, after_race_kill.stderr
-        assert json.loads(after_race_kill.stdout) == {
-            "healthy": False,
-            "reason": "interrupted",
+        assert active.returncode == 0, active.stderr
+        assert json.loads(active.stdout) == {
+            "healthy": True,
+            "reason": "ok",
             "latest_status": "passed",
             "last_success_at_utc": "2026-12-16T06:37:00Z",
         }
+        _kill_run_and_child(proc, child_pid)
+    finally:
+        _kill_run_and_child(proc, child_pid)
+
+    recovered = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert recovered.returncode == 0, recovered.stderr
+    assert not (bench_dir / "pending.json").exists()
+    assert not list(bench_dir.glob(".pending.json.*.tmp"))
+    healthy = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+    )
+    assert healthy.returncode == 0, healthy.stderr
+    assert json.loads(healthy.stdout) == {
+        "healthy": True,
+        "reason": "ok",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T06:37:00Z",
+    }
 
 
 def test_deleting_newer_identical_payload_run_is_unhealthy(tmp_path: Path) -> None:
