@@ -1449,6 +1449,48 @@ def _overruled_repeat_with_body(tmp_path: Path, body: str) -> Harness:
             "| qa-1 | ac-1 | Failed |\n"
             "| qa-2 | ac-1 | Verified |\n"
         ),
+        (
+            "- [blocking] qa-1 and _qa-2_ failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] **qa-1** and __qa-2__ failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] f-1 and _f-2_ failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "  also breaks _qa-2_\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- `[blocking]` _qa-2_ (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
     ],
     ids=[
         "missing-trailing-pipe",
@@ -1467,6 +1509,11 @@ def _overruled_repeat_with_body(tmp_path: Path, body: str) -> Harness:
         "ordered-uppercase-unidentified-finding",
         "heading-unidentified-finding",
         "continuation-line-mentions-other-scenario",
+        "emphasized-second-scenario-in-blocking-finding",
+        "strong-underscore-second-scenario-in-blocking-finding",
+        "emphasized-extra-legacy-finding",
+        "continuation-line-emphasized-other-scenario",
+        "backticked-tag-unlisted-blocking-finding",
     ],
 )
 def test_markdown_table_unmatched_or_unidentified_failure_keeps_gate(tmp_path: Path, body: str) -> None:
@@ -1482,6 +1529,45 @@ def test_markdown_table_unmatched_or_unidentified_failure_keeps_gate(tmp_path: P
 def test_backticked_sole_overruled_blocking_finding_still_honors_overrule(tmp_path: Path) -> None:
     body = (
         "- [blocking] `qa-1` (ac-1): failed\n"
+        "Evidence: https://example.test/run/1\n\n"
+        "| Scenario | Criterion | Result |\n"
+        "| --- | --- | --- |\n"
+        "| qa-1 | ac-1 | Failed |\n"
+        "| qa-2 | ac-1 | Verified |\n"
+    )
+    run = _overruled_repeat_with_body(tmp_path, body)
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == (
+        HonorOverrule("q2")
+    )
+
+    run.poll(3)
+    assert run.actions.handoffs == [HEAD_2]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "- [blocking] _qa-1_ (ac-1): failed",
+        "- [blocking] __qa-1__ (ac-1): failed",
+        "- [blocking] [qa-1](https://example.test/runs/qa-2) (ac-1): failed",
+        "- [blocking] _f-1_ failed",
+        "- [blocking] _qa-1_ failed on `foo_qa-2_bar`",
+    ],
+    ids=[
+        "underscore-emphasized-qa1",
+        "strong-underscore-qa1",
+        "linked-qa1-with-other-id-in-url",
+        "underscore-emphasized-legacy-f1",
+        "snake-case-identifier-mentions-qa2-substring",
+    ],
+)
+def test_formatted_sole_overruled_blocking_finding_still_honors_overrule(
+    tmp_path: Path, claim: str
+) -> None:
+    body = (
+        f"{claim}\n"
         "Evidence: https://example.test/run/1\n\n"
         "| Scenario | Criterion | Result |\n"
         "| --- | --- | --- |\n"

@@ -65,9 +65,10 @@ _TAGGED_CLAIM = re.compile(
     r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?[*_]*\[(blocking|drift|unresolved)\][*_]*(.*)$",
     re.IGNORECASE,
 )
+_HTML_BREAK = re.compile(r"^<br\s*/?>$", re.IGNORECASE)
 _CLAIM_QA_REF = re.compile(r"(?<![A-Za-z0-9_-])(qa-[0-9]+)(?![A-Za-z0-9_-])", re.IGNORECASE)
-_LEADING_CLAIM_QA = re.compile(r"^\s*(?:[`*_(\[]+\s*)*(qa-[0-9]+)(?![A-Za-z0-9_-])", re.IGNORECASE)
-_LEADING_LEGACY_FINDING = re.compile(r"^\s*(?:[`*_(\[]+\s*)*f-1(?![A-Za-z0-9_-])", re.IGNORECASE)
+_LEADING_CLAIM_QA = re.compile(r"^\s*(?:[(\[]+\s*)*(qa-[0-9]+)(?![A-Za-z0-9_-])", re.IGNORECASE)
+_LEADING_LEGACY_FINDING = re.compile(r"^\s*(?:[(\[]+\s*)*f-1(?![A-Za-z0-9_-])", re.IGNORECASE)
 _EXTRA_LEGACY_REF = re.compile(
     r"(?<![A-Za-z0-9_-])(?:f-[0-9]+|s-[0-9]+|scenario\s+[0-9]+)(?![A-Za-z0-9_-])",
     re.IGNORECASE,
@@ -2389,6 +2390,22 @@ def _validated_scenario_rows(tokens: Sequence[Token]) -> list[tuple[str, str]] |
     return validated
 
 
+def _inline_visible_text(token: Token) -> str:
+    if token.children is None:
+        return token.content
+    parts: list[str] = []
+    for child in token.children:
+        if child.type in ("text", "code_inline"):
+            parts.append(child.content)
+        elif child.type in ("softbreak", "hardbreak"):
+            parts.append("\n")
+        elif child.type == "image":
+            parts.append(_inline_visible_text(child))
+        elif child.type == "html_inline" and _HTML_BREAK.fullmatch(child.content.strip()):
+            parts.append("\n")
+    return "".join(parts)
+
+
 def _extract_tagged_claims(tokens: Sequence[Token]) -> list[tuple[str, str]]:
     claims: list[tuple[str, str]] = []
     quoted = 0
@@ -2404,7 +2421,7 @@ def _extract_tagged_claims(tokens: Sequence[Token]) -> list[tuple[str, str]]:
             and tokens[index - 1].type in ("paragraph_open", "heading_open")
         ):
             current: tuple[str, list[str]] | None = None
-            for line in token.content.splitlines():
+            for line in _inline_visible_text(token).splitlines():
                 stripped = line.strip()
                 match = _TAGGED_CLAIM.match(line)
                 if match is not None:
@@ -2433,8 +2450,6 @@ def _finding_claims_match(tokens: Sequence[Token], failed: set[str]) -> bool:
     if any(tag in ("drift", "unresolved") for tag, _ in claims):
         return False
     blocking = [rest for tag, rest in claims if tag == "blocking"]
-    if not blocking:
-        return True
     for rest in blocking:
         qa_refs = {ref.lower() for ref in _CLAIM_QA_REF.findall(rest)}
         named = _LEADING_CLAIM_QA.match(rest)
