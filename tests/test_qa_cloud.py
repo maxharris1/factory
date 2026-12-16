@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,7 +46,7 @@ from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, MOVE_REASONS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, UNSERVED_REASONS, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
-    audited, decide, newest,
+    audited, decide, newest, reconcile_assignments,
     plan_slices, qa_id, render_comment, s_id, save_name, _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, lane_dir, record_evidence_dir, run_dir
@@ -2758,6 +2759,153 @@ def test_assigned_runner_backoff_never_reads_factory_md_or_fails_on_outage(tmp_p
     lab.tick(2)
     assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
     assert run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job_id) == []
+
+
+def _enqueue_assigned(
+    lab: Lab,
+    ticket: str,
+    selected: str,
+    *fallbacks: str,
+    ids: int = 1,
+    head: str = HEAD_A,
+    attempt: int = 1,
+) -> str:
+    run_id = f"run-{ticket}-{head[:4]}-{attempt}-{len(lab.run.qa_jobs())}"
+    detail = {
+        "action": "qa", "head": head, "scope": "full", "runner": selected, "arm": "primary",
+        "scenarios": [f"qa-{n}" for n in range(1, ids + 1)], "live": live(ids, None),
+        "regression": [], "new": [], "run_id": run_id, "pr_number": ticket,
+        "assignment": {
+            "assignment_id": f"assign-{ticket}",
+            "policy_version": "v1",
+            "selected": {"runner": selected},
+            "fallbacks": [{"runner": runner} for runner in fallbacks],
+        },
+    }
+    return lab.run.queue.enqueue(
+        JobRequest(
+            repo=REPO, ticket_id=ticket, action="qa", recipient="qa", source_comment_id=f"c-{run_id}",
+            timeout_seconds=300, head=head, attempt=attempt, detail=json.dumps(detail),
+        ),
+        dedupe_key=f"qa:{run_id}",
+    ).id
+
+
+def _read_only(db: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
+    connection.execute("PRAGMA query_only = ON")
+    return connection
+
+
+def _audit(lab: Lab):
+    with closing(_read_only(lab.run.queue.path)) as connection:
+        return reconcile_assignments(connection)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_worker_and_read_only_audit_reconcile_every_assigned_job(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    run = lab.run
+    timed_out = _enqueue_assigned(lab, "4", "gemini-cloud")
+
+    served = _enqueue_assigned(lab, "1", "claude-cloud", "cursor-cloud", ids=2)
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.head_outcome["qa-2"] = "failed"
+    lab.tick(10)
+    lab.broken.clear()
+    lab.head_outcome.clear()
+    run.dispatcher.reconcile_jobs()
+
+    moved = _enqueue_assigned(lab, "2", "claude-cloud", "cursor-cloud")
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    lab.tick(4)
+
+    zero_slice = _enqueue_assigned(lab, "3", "cursor-cloud", ids=0)
+    lab.tick(3)
+
+    env_retry = _enqueue_assigned(lab, "1", "claude-cloud", attempt=2)
+    resumed = _enqueue_assigned(lab, "1", "claude-cloud")
+    new_head = _enqueue_assigned(lab, "1", "claude-cloud", head=HEAD_B)
+    _set_backoff(lab, "claude-cloud")
+    active = _enqueue_assigned(lab, "5", "cursor-cloud")
+    lab.silent.add((0, 1))
+    lab.tick(2)
+    with run.queue.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO qa_runs (
+                run_id, repo, ticket_id, head, patch_id, round, scope, runner, arm,
+                state, result, reason, started_at, finished_at
+            ) VALUES ('no-run', ?, '6', ?, NULL, 1, 'none', 'claude-cloud', 'primary', 'reported', 'PASS', 'docs', ?, ?)
+            """,
+            (REPO.lower(), HEAD_A, run.now[0], run.now[0]),
+        )
+    db = run.queue.path
+    before = db.read_bytes()
+
+    report = _audit(lab)
+
+    assert db.read_bytes() == before
+    assert run.rows("SELECT state FROM jobs WHERE id = ?", timed_out) == [("failed",)]
+    assert run.rows("SELECT state FROM jobs WHERE id = ?", zero_slice) == [("done",)]
+    by_id = {job.job_id: job for job in report.jobs}
+    assert {job_id: (job.state, job.kind, job.lane_count) for job_id, job in by_id.items()} == {
+        timed_out: ("terminal", "new", 0),
+        served: ("terminal", "new", 3),
+        moved: ("terminal", "new", 1),
+        zero_slice: ("terminal", "new", 0),
+        env_retry: ("unserved", "retry", 0),
+        resumed: ("unserved", "retry", 0),
+        new_head: ("unserved", "new", 0),
+        active: ("active", "new", 1),
+    }
+    assert (by_id[served].actual, by_id[served].move_reason) == ("claude-cloud", None)
+    assert (by_id[moved].assigned, by_id[moved].actual, by_id[moved].move_reason) == (
+        "claude-cloud", "cursor-cloud", "launch-usage-limit"
+    )
+    assert by_id[new_head].unserved_reasons == {"claude-cloud": "backoff"}
+    assert (report.total, report.terminal, report.active, report.unserved, report.unreconciled) == (8, 4, 1, 3, 0)
+    assert (report.new_assignments, report.retries, report.no_lane_jobs) == (6, 2, 5)
+    assert (report.head_lanes, report.regression_lanes, report.base_check_lanes, report.lane_retries) == (4, 0, 1, 1)
+    assert report.reconciled is True
+
+    export = qa_provider_eval.export(db=db, until=datetime.fromtimestamp(run.now[0], timezone.utc), limit=50)
+    assert export.reconciled is True
+    assert (len(export.jobs), export.zero_lane_jobs) == (report.total, report.no_lane_jobs)
+    assert export.attempts == {
+        "head": report.head_lanes, "base": report.regression_lanes + report.base_check_lanes
+    }
+    assert sum(group["attempts"] for group in export.lane_health if group["kind"] == "base-check") == (
+        report.base_check_lanes
+    )
+    assert sum(group["retries"] for group in export.lane_health) == report.lane_retries
+    assert db.read_bytes() == before
+
+
+def test_reconcile_assignments_flags_unreconciled_and_plan_outage_records_unserved(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    job_id = _enqueue_assigned(lab, "1", "claude-cloud", "cursor-cloud")
+
+    [never_claimed] = _audit(lab).jobs
+    assert (never_claimed.job_id, never_claimed.state, never_claimed.kind) == (job_id, "unreconciled", "new")
+    assert _audit(lab).reconciled is False
+
+    _set_backoff(lab, "claude-cloud")
+
+    def outage(repo: str):
+        raise OSError("factory.md returned HTTP 503")
+
+    lab.worker.factory = outage
+    lab.tick()
+
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+    assert _assignment_events(lab, job_id, "qa-unserved") == [
+        {"assigned": "claude-cloud", "reasons": {"claude-cloud": "backoff"}, "stage": "claim"}
+    ]
+    report = _audit(lab)
+    [job] = report.jobs
+    assert (job.state, job.unserved_reasons, job.lane_count) == ("unserved", {"claude-cloud": "backoff"}, 0)
+    assert report.reconciled is True
 
 
 def test_no_runner_registered_claims_nothing(tmp_path: Path) -> None:
