@@ -103,6 +103,9 @@ _STATES = {
 }
 _IDENTITY = ("repo", "pr", "kind", "slice", "head")
 _ACTIVE_STATES = frozenset(state for state, outcome in _STATES.items() if outcome == "active")
+SPACING_STATUSES = (
+    "first-in-group", "later-in-group", "tied", "isolated", "missing-launch-time", "incomplete-window",
+)
 WARNING_STATUSES: tuple[str, ...] = (
     "flagged",
     "pending",
@@ -230,6 +233,22 @@ class SlowAttemptWarning:
 
 
 @dataclass(frozen=True)
+class ProviderLaunchSpacing:
+    in_window_attempts: int
+    accepted_attempts: int
+    unobserved_launch_time_peers: int
+    status_counts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class LaunchSpacingReport:
+    spacing_seconds: float
+    since: str
+    until: str
+    providers: dict[str, ProviderLaunchSpacing]
+
+
+@dataclass(frozen=True)
 class LaneDiagnosisReport:
     project: str
     since: str
@@ -240,6 +259,7 @@ class LaneDiagnosisReport:
     delay_finding: DelayFinding
     recovery_replays: tuple[RecoveryReplay, ...]
     slow_warning: SlowAttemptWarning | None = None
+    launch_spacing: LaunchSpacingReport | None = None
 
 
 @dataclass(frozen=True)
@@ -784,6 +804,113 @@ def _assess_delay_concentration(
     )
 
 
+def _launch_evidence(
+    attempt: _ResolvedAttempt, observations: Iterable[dict], progress: Iterable[_ProgressEntry], until: float,
+) -> tuple[float | None, bool]:
+    launches: set[float] = set()
+    acceptances: set[float] = set()
+    for _, observed, _, _ in progress:
+        called = _finite_float(observed.get(Milestone.LAUNCH_CALLED))
+        if called is not None and called < until:
+            launches.add(called)
+        accepted = _finite_float(observed.get(Milestone.RUNNER_ACCEPTED))
+        if accepted is not None and accepted < until:
+            acceptances.add(accepted)
+
+    agents = set()
+    for row in observations:
+        if row["runner"] != attempt.runner:
+            continue
+        snapshot = row.get("timing_source") == "qa_lanes"
+        if not snapshot and (row["at"] is None or row["at"] >= until):
+            continue
+        called = _finite_float(row.get("launch_called_at"))
+        if called is not None and called < until:
+            launches.add(called)
+        started = _finite_float(row["started_at"])
+        if started is None or started >= until or (not snapshot and started > row["at"]):
+            continue
+        if row["state"] in ("pending", "launching"):
+            continue
+        if row["state"] == "gap" and (row["reason"] or "").partition(":")[0] == "launch-failed":
+            continue
+        if "agent_id" in row:
+            agent = row["agent_id"]
+            agents.add(isinstance(agent, str) and bool(agent.strip()))
+        elif isinstance(row.get("has_agent_id"), bool):
+            agents.add(row["has_agent_id"])
+
+    launch = launches.pop() if len(launches) == 1 else None
+    return launch, len(acceptances) == 1 or agents == {True}
+
+
+def _spacing_by_time(
+    launches: Counter[float], since: float, until: float, spacing: float,
+) -> dict[float, str]:
+    times = sorted(launches)
+    statuses = {}
+    for i, t in enumerate(times):
+        if launches[t] > 1:
+            status = "tied"
+        elif i and t - times[i - 1] <= spacing:
+            status = "later-in-group"
+        elif t - spacing < since:
+            status = "incomplete-window"
+        elif i + 1 < len(times) and times[i + 1] - t <= spacing:
+            status = "first-in-group"
+        elif t + spacing >= until:
+            status = "incomplete-window"
+        else:
+            status = "isolated"
+        statuses[t] = status
+    return statuses
+
+
+def _assess_launch_spacing(
+    attempts: Iterable[_ResolvedAttempt],
+    by_lane: Mapping[str, Mapping[str, dict]],
+    progress: Mapping[tuple[str, str], list[_ProgressEntry]],
+    since: datetime,
+    until: datetime,
+    spacing: float,
+) -> LaunchSpacingReport:
+    if _finite_float(spacing) is None or spacing <= 0:
+        raise EvalLaneHealthError("launch spacing must be a positive finite number of seconds")
+    start, stop = _epoch(since), _epoch(until)
+    launches: dict[str, Counter[float]] = defaultdict(Counter)
+    accepted: dict[str, list[float | None]] = defaultdict(list)
+    totals: Counter[str] = Counter()
+    missing: Counter[str] = Counter()
+    for attempt in attempts:
+        runner = attempt.runner
+        if runner not in ("claude-cloud", "cursor-cloud"):
+            continue
+        launch, is_accepted = _launch_evidence(
+            attempt, by_lane[attempt.id].values(), progress.get((attempt.id, runner), []), stop,
+        )
+        if launch is not None:
+            launches[runner][launch] += 1
+        if attempt.start is None or not start <= attempt.start < stop:
+            continue
+        totals[runner] += 1
+        if launch is None:
+            missing[runner] += 1
+        if is_accepted:
+            accepted[runner].append(launch)
+
+    providers = {}
+    for runner in sorted(totals):
+        statuses = _spacing_by_time(launches[runner], start, stop, spacing)
+        counts = Counter(statuses[t] if t is not None else "missing-launch-time" for t in accepted[runner])
+        providers[runner] = ProviderLaunchSpacing(
+            in_window_attempts=totals[runner],
+            accepted_attempts=len(accepted[runner]),
+            unobserved_launch_time_peers=missing[runner],
+            status_counts={status: counts[status] for status in SPACING_STATUSES},
+        )
+    return LaunchSpacingReport(spacing, _iso_utc(since), _iso_utc(until), providers)
+
+
 def _slow_attempt_status(
     attempt: _ResolvedAttempt,
     seen: Iterable[dict],
@@ -1068,6 +1195,7 @@ def build_diagnosis(
     min_concentration_samples: int = MIN_CONCENTRATION_SAMPLES,
     concentration_threshold: float = CONCENTRATION_SHARE_THRESHOLD,
     slow_warning_seconds: float | None = None,
+    launch_spacing_seconds: float | None = None,
 ) -> LaneDiagnosisReport:
     obs_list = list(observations)
     start_epoch, stop_epoch = _epoch(since), _epoch(until)
@@ -1279,6 +1407,11 @@ def build_diagnosis(
         delay_finding=overall_finding,
         recovery_replays=replays,
         slow_warning=slow_warning,
+        launch_spacing=(
+            None
+            if launch_spacing_seconds is None
+            else _assess_launch_spacing(resolved, by_lane, progress_variants, since, until, launch_spacing_seconds)
+        ),
     )
 
 
@@ -1326,6 +1459,8 @@ def _query_qa_lanes(
             return False, []
         has_activity = "activity_polls" in lane_cols
         activity_expr = "l.activity_polls" if has_activity else "NULL AS activity_polls"
+        launch_expr = "l.launch_called_at" if "launch_called_at" in lane_cols else "NULL"
+        agent_expr = "length(trim(l.agent_id)) > 0" if "agent_id" in lane_cols else "NULL"
         rows = conn.execute(
             f"""
             SELECT
@@ -1340,6 +1475,8 @@ def _query_qa_lanes(
                 l.finished_at,
                 l.state,
                 l.reason,
+                {launch_expr} AS launch_called_at,
+                {agent_expr} AS has_agent_id,
                 {activity_expr}
             FROM qa_lanes AS l
             JOIN qa_runs AS r ON r.run_id = l.run_id
@@ -1396,6 +1533,9 @@ def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> l
             "head": str(row["head"]),
             "runner": str(row["runner"]),
             "started_at": started_at,
+            "timing_source": "qa_lanes",
+            "launch_called_at": _finite_float(row["launch_called_at"]),
+            "has_agent_id": bool(row["has_agent_id"]),
             "state": str(row["state"]),
             "reason": row["reason"],
             "at": at,
