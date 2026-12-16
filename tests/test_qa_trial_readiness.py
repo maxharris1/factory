@@ -23,6 +23,7 @@ from lib.qa_trial_readiness import (
     WorkspacePaths,
     safe_reason,
 )
+from lib.qa_trial_limits import MAX_BUNDLE_BYTES, MAX_RESULT_BYTES
 from lib.redact import redact
 
 ALL_DATACLASSES = (
@@ -54,6 +55,21 @@ AC1_RECEIPT_FIELDS = frozenset(
 )
 
 FIXTURE_NOW = 1765800000.0
+ABSENT = object()
+
+
+def manifest(provider: str, **changes: object) -> dict[str, object]:
+    receipt: dict[str, object] = {
+        "origin": "fixture",
+        "runner": provider,
+        "complete": True,
+        "parity": True,
+        "capabilities": {name: "measured" for name in readiness.REQUIRED_CAPABILITIES},
+        "untestable": {},
+        "missing_optional": {},
+    }
+    receipt.update(changes)
+    return {key: value for key, value in receipt.items() if value is not ABSENT}
 
 
 def fixture_receipt(provider: str = "claude-cloud", **changes) -> ArmReadinessReceipt:
@@ -94,7 +110,7 @@ def fixture_receipt(provider: str = "claude-cloud", **changes) -> ArmReadinessRe
         doctor=CommandCheck(commands=("doctor",), healthy=True),
         service_ready=True,
         evidence=EvidenceCheck(collected=True, manifest_verified=True, artifacts=("result.json",)),
-        env_manifest={"origin": "fixture"},
+        env_manifest=manifest(provider),
         paths=paths,
     )
     return replace(receipt, **changes)
@@ -271,13 +287,14 @@ def _untrusted_tokens() -> list[str]:
     ]
 
 
+@pytest.mark.parametrize("code", sorted(readiness.REFUSAL_CODES))
 @pytest.mark.parametrize("slot", ["field", "provider", "both"])
 @pytest.mark.parametrize("token", _untrusted_tokens(), ids=range(7))
-def test_refusal_reason_never_echoes_untrusted_text(token: str, slot: str) -> None:
+def test_refusal_reason_never_echoes_untrusted_text(token: str, slot: str, code: str) -> None:
     field = token if slot in {"field", "both"} else "revision"
     provider = token if slot in {"provider", "both"} else "claude-cloud"
 
-    refusal = readiness._refusal("missing_field", field, provider)
+    refusal = readiness._refusal(code, field, provider)
 
     for value in (refusal.code, refusal.field, refusal.provider, refusal.reason):
         assert token not in value
@@ -369,27 +386,6 @@ def test_zero_age_requires_current_receipt() -> None:
     assert_refusal(result, "invalid_field", "max_age_seconds", "pair")
 
 
-@pytest.mark.parametrize("field", SHARED_FIELDS)
-def test_each_shared_field_mismatch_refuses(field: str) -> None:
-    pair = fixture_pair()
-    provider = "cursor-cloud"
-    arm = pair[provider]
-    changes = {
-        "revision": "e" * 40,
-        "fixture_digest": "f" * 64,
-        "control": replace(arm.control, control_id="other"),
-        "browser": replace(arm.browser, profile="other"),
-        "reset": replace(arm.reset, commands=("other",)),
-        "grading_rules_hash": "a" * 64,
-        "limits": replace(arm.limits, timeout_seconds=1),
-        "boot": replace(arm.boot, commands=("other",)),
-        "doctor": replace(arm.doctor, commands=("other",)),
-    }
-    pair[provider] = fixture_receipt(provider, **{field: changes[field]})
-    result = readiness._check_same(field, {p: getattr(receipt, field) for p, receipt in pair.items()})
-    assert_refusal(result, "field_mismatch", field, "pair")
-
-
 @pytest.mark.parametrize("field", HEALTH_FLAGS)
 @pytest.mark.parametrize("value, code", [(False, "unhealthy_check"), (None, "missing_field")])
 def test_each_health_flag_refuses_unhealthy(field, value, code) -> None:
@@ -476,7 +472,8 @@ def refusal(code: str, field: str, provider: str) -> ReadinessRefusal:
 
 
 def live_receipt(provider: str, **changes) -> ArmReadinessReceipt:
-    return fixture_receipt(provider, **{"origin": "live", "env_manifest": {"origin": "dispatched"}, **changes})
+    changes = {"origin": "live", "env_manifest": manifest(provider, origin="dispatched"), **changes}
+    return fixture_receipt(provider, **changes)
 
 
 @pytest.mark.parametrize(
@@ -506,7 +503,8 @@ def test_fixture_pair_passes_in_both_forms(form) -> None:
 
 
 def test_rehearsal_manifest_passes_fixture_target() -> None:
-    report = check(fixture_pair(env_manifest={"origin": "rehearsal"}), target="fixture")
+    pair = {p: fixture_receipt(p, env_manifest=manifest(p, origin="rehearsal")) for p in PROVIDERS}
+    report = check(pair, target="fixture")
     assert report.capable is True
 
 
@@ -530,10 +528,26 @@ def test_default_target_refuses_fixture_pair() -> None:
 @pytest.mark.parametrize(
     "target, changes, expected",
     [
-        ("live", {"origin": "live", "env_manifest": {"origin": "rehearsal"}}, [(SIMULATED, "env_manifest.origin")]),
-        ("live", {"origin": "live", "env_manifest": {"origin": "fixture"}}, [(SIMULATED, "env_manifest.origin")]),
-        ("live", {"origin": "live", "env_manifest": {"origin": "other"}}, [(SIMULATED, "env_manifest.origin")]),
-        ("live", {"origin": "live", "env_manifest": {"origin": ["dispatched"]}}, [(SIMULATED, "env_manifest.origin")]),
+        (
+            "live",
+            {"origin": "live", "env_manifest": manifest(CURSOR, origin="rehearsal")},
+            [(SIMULATED, "env_manifest.origin")],
+        ),
+        (
+            "live",
+            {"origin": "live", "env_manifest": manifest(CURSOR, origin="fixture")},
+            [(SIMULATED, "env_manifest.origin")],
+        ),
+        (
+            "live",
+            {"origin": "live", "env_manifest": manifest(CURSOR, origin="other")},
+            [(SIMULATED, "env_manifest.origin")],
+        ),
+        (
+            "live",
+            {"origin": "live", "env_manifest": manifest(CURSOR, origin=["dispatched"])},
+            [(SIMULATED, "env_manifest.origin")],
+        ),
         ("live", {"origin": "rehearsal"}, [(SIMULATED, "origin")]),
         ("live", {"origin": "other"}, [(SIMULATED, "origin")]),
         ("live", {"origin": ["live"]}, [(SIMULATED, "origin")]),
@@ -541,11 +555,11 @@ def test_default_target_refuses_fixture_pair() -> None:
         ("live", {"origin": None}, [("missing_field", "origin")]),
         ("live", {"env_manifest": None}, [("missing_field", "env_manifest")]),
         ("live", {"env_manifest": [("origin", "dispatched")]}, [("invalid_field", "env_manifest")]),
-        ("live", {"env_manifest": {}}, [("missing_field", "env_manifest.origin")]),
-        ("live", {"env_manifest": {"origin": None}}, [("missing_field", "env_manifest.origin")]),
+        ("live", {"env_manifest": manifest(CURSOR, origin=ABSENT)}, [("missing_field", "env_manifest.origin")]),
+        ("live", {"env_manifest": manifest(CURSOR, origin=None)}, [("missing_field", "env_manifest.origin")]),
         ("fixture", {"origin": "live"}, [("invalid_field", "origin")]),
         ("fixture", {"origin": "rehearsal"}, [(SIMULATED, "origin")]),
-        ("fixture", {"env_manifest": {"origin": "dispatched"}}, [(SIMULATED, "env_manifest.origin")]),
+        ("fixture", {"env_manifest": manifest(CURSOR, origin="dispatched")}, [(SIMULATED, "env_manifest.origin")]),
     ],
 )
 def test_origin_gate_refuses(target, changes, expected) -> None:
@@ -714,12 +728,20 @@ def test_mapping_duplicate_after_refused_first_still_refuses() -> None:
                 (None, "missing_field"),
                 ("A" * length, "invalid_field"),
                 ("a" * (length - 1), "invalid_field"),
+                ("g" * length, "invalid_field"),
+                ("a" * length + "\n", "invalid_field"),
+                (123, "invalid_field"),
             )
         ],
         ("limits", None, "missing_field", "limits"),
         ("limits", {}, "invalid_field", "limits"),
         ("limits", TrialLimits(readiness.MAX_TIMEOUT_SECONDS + 1), "invalid_field", "limits.timeout_seconds"),
         ("limits", TrialLimits(timeout_seconds=0), "invalid_field", "limits.timeout_seconds"),
+        *[
+            ("limits", TrialLimits(**{name: value}), "invalid_field", f"limits.{name}")
+            for name, cap in (("result_bytes", MAX_RESULT_BYTES), ("bundle_bytes", MAX_BUNDLE_BYTES))
+            for value in (cap + 1, float(cap), True)
+        ],
         ("service_ready", False, "unhealthy_check", "service_ready"),
         ("service_ready", None, "missing_field", "service_ready"),
         ("service_ready", 1, "invalid_field", "service_ready"),
@@ -735,14 +757,173 @@ def test_pair_arm_field_refuses(field, value, code, refused_field) -> None:
     assert report.refusals == (refusal(code, refused_field, CURSOR),)
 
 
-def test_capable_pair_withholds_unshared_digests() -> None:
+def test_unshared_revision_refuses_pair() -> None:
     pair = fixture_pair()
     pair[CURSOR] = fixture_receipt(CURSOR, revision="e" * 40)
 
     report = check(pair, target="fixture")
 
-    assert report.capable is True
-    assert (report.revision, report.fixture_digest) == (None, "c" * 64)
+    assert report.capable is False
+    assert (report.revision, report.fixture_digest) == (None, None)
+    assert report.refusals == (refusal("field_mismatch", "revision", "pair"),)
+
+
+def _with_manifest(provider: str, **changes: object) -> ArmReadinessReceipt:
+    return fixture_receipt(provider, env_manifest=manifest(provider, **changes))
+
+
+def _cross_arm_change(field: str) -> ArmReadinessReceipt:
+    arm = fixture_receipt(CURSOR)
+    changes = {
+        "revision": "e" * 40,
+        "fixture_digest": "f" * 64,
+        "control": replace(arm.control, control_id="other"),
+        "browser": replace(arm.browser, profile="other"),
+        "reset": replace(arm.reset, commands=("other",)),
+        "grading_rules_hash": "a" * 64,
+        "limits": replace(arm.limits, timeout_seconds=1),
+        "boot": replace(arm.boot, commands=("other",)),
+        "doctor": replace(arm.doctor, commands=("other",)),
+    }
+    if field in changes:
+        return replace(arm, **{field: changes[field]})
+    key = field.removeprefix("env_manifest.")
+    manifest_changes = {
+        "complete": False,
+        "parity": False,
+        "capabilities": {**manifest(CURSOR)["capabilities"], "extra probe": "measured"},
+        "untestable": {"login": {readiness.REQUIRED_CAPABILITIES[0]: "unavailable"}},
+        "missing_optional": {"pageerror": "unavailable"},
+    }
+    return _with_manifest(CURSOR, **{key: manifest_changes[key]})
+
+
+NEVER_VALID_ALONE = {
+    "env_manifest.complete": ("unhealthy_check", "env_manifest.complete"),
+    "env_manifest.parity": ("unhealthy_check", "env_manifest.parity"),
+    "env_manifest.untestable": ("capability_unverified", "env_manifest.untestable"),
+}
+
+
+def test_cross_arm_fields_cover_every_shared_section_and_comparable_key() -> None:
+    assert readiness._CROSS_ARM_FIELDS == (
+        "revision",
+        "fixture_digest",
+        "control",
+        "browser",
+        "reset",
+        "grading_rules_hash",
+        "limits",
+        "boot",
+        "doctor",
+        *(f"env_manifest.{key}" for key in readiness.COMPARABLE_RECEIPT_KEYS),
+    )
+
+
+@pytest.mark.parametrize("field", readiness._CROSS_ARM_FIELDS)
+def test_each_shared_field_mismatch_refuses(field: str) -> None:
+    pair = fixture_pair()
+    pair[CURSOR] = _cross_arm_change(field)
+
+    report = check(pair, target="fixture")
+
+    assert (report.capable, report.live_qualified, report.revision, report.fixture_digest) == (
+        False,
+        False,
+        None,
+        None,
+    )
+    if field in NEVER_VALID_ALONE:
+        assert report.refusals == (refusal(*NEVER_VALID_ALONE[field], CURSOR),)
+    else:
+        assert report.refusals == (refusal("field_mismatch", field, "pair"),)
+
+
+def test_cross_arm_mismatch_reports_beside_unrelated_arm_refusal() -> None:
+    pair = fixture_pair()
+    arm = pair[CURSOR]
+    pair[CURSOR] = replace(arm, revision="e" * 40, browser=replace(arm.browser, healthy=False))
+
+    report = check(pair, target="fixture")
+
+    assert report.refusals == (
+        refusal("unhealthy_check", "browser.healthy", CURSOR),
+        refusal("field_mismatch", "revision", "pair"),
+    )
+
+    one_arm = check({CLAUDE: fixture_receipt(CLAUDE, revision="e" * 40)}, target="fixture")
+    assert one_arm.refusals == (refusal("missing_field", "receipts", CURSOR),)
+
+
+def test_matching_extra_capability_on_both_arms_passes() -> None:
+    extra = {**manifest(CLAUDE)["capabilities"], "extra probe": "measured"}
+    pair = {p: _with_manifest(p, capabilities=extra, missing_optional={"pageerror": "unavailable"}) for p in PROVIDERS}
+
+    report = check(pair, target="fixture")
+
+    assert (report.capable, report.refusals) == (True, ())
+
+
+ENV_MANIFEST_BAD_TYPES = ([], "x", 1)
+
+
+@pytest.mark.parametrize(
+    "key, value, code",
+    [
+        *[("runner", value, "missing_field") for value in (ABSENT, None)],
+        *[("runner", value, "invalid_provider") for value in (CLAUDE, DOCKER, "other-cloud", 1, [CURSOR])],
+        *[
+            (key, value, code)
+            for key in ("complete", "parity")
+            for value, code in (
+                (ABSENT, "missing_field"),
+                (None, "missing_field"),
+                (False, "unhealthy_check"),
+                (1, "invalid_field"),
+                ("true", "invalid_field"),
+                ([], "invalid_field"),
+            )
+        ],
+        *[
+            (key, value, code)
+            for key in ("capabilities", "untestable", "missing_optional")
+            for value, code in (
+                (ABSENT, "missing_field"),
+                (None, "missing_field"),
+                *((bad, "invalid_field") for bad in ENV_MANIFEST_BAD_TYPES),
+            )
+        ],
+        ("capabilities", {}, "capability_unverified"),
+        *[
+            (
+                "capabilities",
+                {name: "measured" for name in readiness.REQUIRED_CAPABILITIES if name != dropped},
+                "capability_unverified",
+            )
+            for dropped in readiness.REQUIRED_CAPABILITIES
+        ],
+        *[
+            ("capabilities", {**manifest(CURSOR)["capabilities"], name: status}, "capability_unverified")
+            for name in readiness.REQUIRED_CAPABILITIES
+            for status in ("unverified", "unavailable", "inapplicable", "MEASURED", True)
+        ],
+        ("untestable", {"login": {readiness.BROWSER: "unavailable"}}, "capability_unverified"),
+        ("untestable", {"login": {}}, "capability_unverified"),
+    ],
+)
+def test_env_manifest_field_refuses(key: str, value: object, code: str) -> None:
+    pair = fixture_pair()
+    pair[CURSOR] = _with_manifest(CURSOR, **{key: value})
+
+    report = check(pair, target="fixture")
+
+    assert (report.capable, report.live_qualified, report.revision, report.fixture_digest) == (
+        False,
+        False,
+        None,
+        None,
+    )
+    assert report.refusals == (refusal(code, f"env_manifest.{key}", CURSOR),)
 
 
 @pytest.mark.parametrize("token", _untrusted_tokens(), ids=range(7))
@@ -752,8 +933,22 @@ def test_pair_reasons_scrub_untrusted_text(token: str) -> None:
         [*fixture_pair().values(), fixture_receipt(token)],
         {CLAUDE: fixture_receipt(CLAUDE), CURSOR: fixture_receipt(token)},
         fixture_pair(origin=token),
-        fixture_pair(env_manifest={"origin": token}),
+        {p: _with_manifest(p, origin=token) for p in PROVIDERS},
         fixture_pair(revision=token),
+        *(
+            {CLAUDE: fixture_receipt(CLAUDE), CURSOR: _with_manifest(CURSOR, **change)}
+            for change in (
+                {"runner": token},
+                {"complete": token},
+                {"capabilities": {token: "measured"}},
+                {"untestable": {token: {}}},
+                {"missing_optional": {token: "x"}},
+            )
+        ),
+        {
+            CLAUDE: fixture_receipt(CLAUDE),
+            CURSOR: fixture_receipt(CURSOR, control=ControlSpec(control_id=token, case_bundle_hash="a" * 64)),
+        },
     ]
     for receipts in cases:
         report = check(receipts, target="fixture")
@@ -880,14 +1075,15 @@ def test_nested_arm_field_refuses(field: str, value: object, code: str) -> None:
     assert report.refusals == (refusal(code, field, CURSOR),)
 
 
-def test_extra_browser_signal_passes_and_multiple_nested_refusals_collect() -> None:
-    extra_pair = fixture_pair()
-    extra_pair[CURSOR] = _replace_nested(
-        extra_pair[CURSOR], "browser.instrumentation", _measured_signals(pageerror="measured")
-    )
-    extra_report = check(extra_pair, target="fixture")
-    assert extra_report.capable is True
-    assert extra_report.refusals == ()
+def test_extra_browser_signal_must_match_and_multiple_nested_refusals_collect() -> None:
+    extra = _measured_signals(pageerror="measured")
+    both = {p: _replace_nested(fixture_receipt(p), "browser.instrumentation", extra) for p in PROVIDERS}
+    assert (check(both, target="fixture").capable, check(both, target="fixture").refusals) == (True, ())
+
+    one = fixture_pair()
+    one[CURSOR] = both[CURSOR]
+    one_report = check(one, target="fixture")
+    assert (one_report.capable, one_report.refusals) == (False, (refusal("field_mismatch", "browser", "pair"),))
 
     bad_pair = fixture_pair()
     arm = bad_pair[CURSOR]
