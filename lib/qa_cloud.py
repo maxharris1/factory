@@ -25,6 +25,7 @@ import uuid
 import zlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -70,8 +71,9 @@ from lib.qa_runners import (
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, check_brief
 from lib.qa_storage import (
-    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, UPLOAD_LAUNCH_ALLOWANCE, LaneLinks,
-    Storage, StorageError, StoredObject, lane_prefix, links_for_lane, pack_key, run_prefix,
+    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES,
+    STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, LaneLinks, Storage, StorageError, StoredObject, lane_prefix,
+    links_for_lane, pack_key, run_prefix,
 )
 from lib.role_context import KnowledgeContext, read_knowledge
 
@@ -1536,6 +1538,9 @@ def qa_replay_target(
     return target
 
 
+_LiveResult = tuple[list[Milestone], bool]
+
+
 @dataclass
 class QaWorker:
     queue: SQLiteJobQueue
@@ -1566,6 +1571,7 @@ class QaWorker:
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
     _checkpointed: set[str] = field(default_factory=set, repr=False)
+    _late_probes: dict[str, Future[_LiveResult]] = field(default_factory=dict, repr=False)
     _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _owed_polls: SimpleQueue[LaneRow] = field(default_factory=SimpleQueue, repr=False)
     _poll_gap: tuple[float, int] | None = field(default=None, init=False, repr=False)
@@ -2560,68 +2566,79 @@ class QaWorker:
 
     def _observe_final(self, pending: list[tuple[LaneRow, str]]) -> None:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
-        probes: dict[str, threading.Thread] = {}
-        results: dict[str, Milestone] = {}
+        probes: dict[str, tuple[threading.Thread, Future[_LiveResult]]] = {}
+        private = self._progress_only()
 
-        def probe(row: LaneRow, repo: str) -> None:
+        def probe(row: LaneRow, repo: str, result: Future[_LiveResult]) -> None:
             try:
-                target = qa_replay_target(
-                    row.lane_id, self.queue.path.parent, self.environ, progress_only=self._progress_only(),
-                )
+                target = qa_replay_target(row.lane_id, self.queue.path.parent, self.environ, progress_only=private)
                 if target.refused is not None or not target.shared_root:
                     return
-                if self._progress_only():
-                    if not self._checkpoint_seen(row):
-                        if self._live_stage(row, repo) != Milestone.CHECKPOINT:
-                            results[row.lane_id] = Milestone.RUNNER_ACCEPTED
-                            return
-                        self._progress(row, Milestone.CHECKPOINT)
-                        self._checkpointed.add(row.lane_id)
-                    results[row.lane_id] = Milestone.CHECKPOINT
-                    return
-                with self._stream_lock:
-                    current = self._streams.get(row.lane_id)
-                    if current is None or current.replay.log.path.parent != target.directory:
-                        stream = self._open_stream(row, target)
-                        if stream is None:
-                            return
-                        stream.replay.log.close()
-                results[row.lane_id] = self._live_stage(row, repo)
+                if not private:
+                    with self._stream_lock:
+                        current = self._streams.get(row.lane_id)
+                        if current is None or current.replay.log.path.parent != target.directory:
+                            stream = self._open_stream(row, target)
+                            if stream is None:
+                                return
+                            stream.replay.log.close()
+                result.set_result(self._live_milestones(row, repo))
             except Exception:
                 return
 
         for row, repo in pending:
             try:
-                thread = threading.Thread(target=probe, args=(row, repo), daemon=True)
+                result: Future[_LiveResult] = Future()
+                thread = threading.Thread(target=probe, args=(row, repo, result), daemon=True)
                 thread.start()
             except Exception:
                 continue
-            probes[row.lane_id] = thread
+            probes[row.lane_id] = thread, result
         for row, _ in pending:
-            if thread := probes.get(row.lane_id):
+            milestones, failed = [], True
+            if pair := probes.get(row.lane_id):
+                thread, result = pair
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
-            milestone = results.get(row.lane_id)
-            self._progress(row, milestone, unavailable=milestone is None)
+                if thread.is_alive():
+                    if private:
+                        self._late_probes[row.lane_id] = result
+                elif result.done():
+                    milestones, failed = result.result()
+            if not milestones and not failed:
+                milestones = [Milestone.RUNNER_ACCEPTED]
+            self._record_milestones(row, milestones, failed)
 
-    def _live_stage(self, row: LaneRow, repo: str) -> Milestone:
-        storage = self.storage(repo)
-        sids, pairs = _checkpoint_pairs(row, repo, storage)
-        failed = False
+    def _record_milestones(self, row: LaneRow, milestones: list[Milestone], failed: bool) -> None:
+        for milestone in milestones:
+            self._progress(row, milestone)
+            if milestone == Milestone.CHECKPOINT:
+                self._checkpointed.add(row.lane_id)
+        if failed:
+            self._progress(row, unavailable=True)
+
+    def _live_milestones(self, row: LaneRow, repo: str) -> _LiveResult:
+        reached = self._reached(row)
+        if self._progress_only() and reached is not None and reached >= Milestone.CHECKPOINT:
+            return [Milestone.CHECKPOINT], False
+        try:
+            storage = self.storage(repo)
+            sids, pairs, startup = _live_keys(row, repo, storage)
+        except (StorageError, ValueError):
+            return [], True
+        milestones, failed = _startup_milestones(row, storage, startup, reached)
         for sid, halves in pairs.items():
             for kind, key in halves.items():
                 try:
                     data = _fetch(storage, key, CHECKPOINT_NOTE_CAP if kind == "json" else CHECKPOINT_IMAGE_CAP)
-                except StorageError:
+                except (StorageError, ValueError):
                     data = None
                 if data is None:
                     failed = True
                     continue
                 valid = _checkpoint_note(data, sids, sid) is not None if kind == "json" else _png_ok(data)
                 if valid:
-                    return Milestone.CHECKPOINT
-        if failed:
-            raise StorageError("checkpoint unavailable")
-        return Milestone.RUNNER_ACCEPTED
+                    return [*milestones, Milestone.CHECKPOINT], failed
+        return milestones, failed
 
     def _owe_activity(self, row: LaneRow) -> None:
         if self._streams_activity(row.runner):
@@ -2795,44 +2812,46 @@ class QaWorker:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
         return times, True
 
-    def _checkpoint_seen(self, row: LaneRow) -> bool:
+    def _reached(self, row: LaneRow) -> Milestone | None:
         if row.lane_id in self._checkpointed:
-            return True
+            return Milestone.CHECKPOINT
         recorder = self.progress
-        if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
-            return False
+        if recorder is None or isinstance(recorder, _ProgressDefault):
+            return None
         try:
-            saved = recorder.load(Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
+            return recorder.load(Attempt(row.lane_id, row.run_id, row.attempt, row.runner)).reached
         except Exception:
-            return False
-        if saved.reached is None or saved.reached < Milestone.CHECKPOINT:
-            return False
-        self._checkpointed.add(row.lane_id)
-        return True
+            return None
 
     def _poll_progress(self, row: LaneRow, repo: str) -> bool:
-        if self._checkpoint_seen(row):
+        late = self._late_probes.pop(row.lane_id, None)
+        if late is not None and late.done():
+            self._record_milestones(row, *late.result())
+        if row.lane_id in self._checkpointed:
             return True
         try:
-            milestone = self._live_stage(row, repo)
+            milestones, failed = self._live_milestones(row, repo)
         except Exception:
-            self._progress(row, unavailable=True)
+            milestones, failed = [], True
+        self._record_milestones(row, milestones, failed)
+        if failed:
             self._note(row, "checkpoints unavailable")
             return row.state not in OPEN
-        if milestone == Milestone.CHECKPOINT:
-            self._progress(row, milestone)
-            self._checkpointed.add(row.lane_id)
         return True
 
     def _checkpoints(self, row: LaneRow, repo: str, target: telemetry.ReplayTarget, stream: LaneStream) -> bool:
         where = f"qa lane {row.lane_no} of {row.run_id}"
         storage = self.storage(repo)
         try:
-            sids, pairs = _checkpoint_pairs(row, repo, storage)
+            sids, pairs, startup = _live_keys(row, repo, storage)
         except (StorageError, ValueError) as exc:
             self._progress(row, unavailable=True)
             self._note(row, f"checkpoints: {type(exc).__name__}: {_stream_error(row, exc)}")
             return False
+        pending_startup = {phase: key for phase, key in startup.items() if key not in stream.settled}
+        if pending_startup:
+            milestones, failed = _startup_milestones(row, storage, pending_startup, self._reached(row), stream.settled)
+            self._record_milestones(row, milestones, failed)
         closed = row.state not in OPEN
         replay = stream.replay
 
@@ -2944,6 +2963,7 @@ class QaWorker:
     def _end_stream(self, row: LaneRow) -> None:
         self._replay_notes.pop(row.lane_id, None)
         self._checkpointed.discard(row.lane_id)
+        self._late_probes.pop(row.lane_id, None)
         with self._stream_lock:
             stream = self._streams.pop(row.lane_id, None)
         if stream is not None:
@@ -3909,13 +3929,81 @@ def _stream_error(row: LaneRow, exc: Exception) -> str:
     return _safe_log_detail(exc)
 
 
-def _checkpoint_pairs(row: LaneRow, repo: str, storage: Storage) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
-    prefix = lane_prefix(repo, row.run_id, row.lane_no) + LIVE_DIR
+_STARTUP_RECEIPT_PHASES = {
+    "checkout-start": ("checkout-start", "ok", Milestone.CHECKOUT_STARTED),
+    "checkout": ("checkout", "ok", Milestone.CHECKOUT_DONE),
+    "boot": ("boot", "ok", Milestone.BOOT_STARTED),
+    "ready": ("ready", "ok", Milestone.APP_READY),
+    "doctor-failed": ("doctor", "failed", Milestone.DOCTOR_FAILED),
+    "doctor-passed": ("doctor", "passed", Milestone.DOCTOR_PASSED),
+}
+
+
+def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone | None:
+    if not data or len(data) > STARTUP_RECEIPT_CAP or phase not in _STARTUP_RECEIPT_PHASES:
+        return None
+    step, outcome, milestone = _STARTUP_RECEIPT_PHASES[phase]
+    expected = {
+        "schema": 1, "run_id": row.run_id, "lane": row.lane_no, "attempt": row.attempt,
+        "commit": row.commit, "phase": step, "outcome": outcome,
+    }
+    try:
+        payload = json.loads(
+            data.decode("utf-8"), object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == len(expected) else None,
+        )
+    except (ValueError, RecursionError):
+        return None
+    if payload != expected or any(type(payload[k]) is not int for k in ("schema", "lane", "attempt")):
+        return None
+    return milestone
+
+
+def _startup_milestones(
+    row: LaneRow, storage: Storage, keys: Mapping[str, str], reached: Milestone | None, settled: set[str] | None = None,
+) -> _LiveResult:
+    highest = None
+    failed = False
+    for phase in STARTUP_PHASES:
+        key = keys.get(phase)
+        if key is None or (reached is not None and _STARTUP_RECEIPT_PHASES[phase][2] <= reached):
+            continue
+        try:
+            data = _fetch(storage, key, STARTUP_RECEIPT_CAP)
+        except (StorageError, ValueError):
+            data = None
+        if data is None:
+            failed = True
+            continue
+        if settled is not None:
+            settled.add(key)
+        if milestone := _startup_receipt(data, row, phase):
+            highest = milestone
+    if highest is None:
+        return [], failed
+    if reached is not None and reached >= Milestone.FIRST_ACTIVITY:
+        return [highest], failed
+    return [Milestone.FIRST_ACTIVITY, highest], failed
+
+
+def _live_keys(
+    row: LaneRow, repo: str, storage: Storage,
+) -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, str]]:
+    lane = lane_prefix(repo, row.run_id, row.lane_no)
+    prefix = lane + LIVE_DIR
+    phases = {f"{lane}{STARTUP_DIR}{phase}.json": phase for phase in STARTUP_PHASES}
+    startup: dict[str, str] = {}
     sids = {s_id(item): s_id(item) for item in row.scenarios} | {item: s_id(item) for item in row.scenarios}
     pairs: dict[str, dict[str, str]] = {}
     for key in storage.list_keys(prefix):
-        if (found := _CHECKPOINT_KEY.fullmatch(key.removeprefix(prefix))) and found[1] in sids:
+        if key in phases:
+            startup[phases[key]] = key
+        elif (found := _CHECKPOINT_KEY.fullmatch(key.removeprefix(prefix))) and found[1] in sids:
             pairs.setdefault(sids[found[1]], {})[found[2]] = key
+    return sids, pairs, startup
+
+
+def _checkpoint_pairs(row: LaneRow, repo: str, storage: Storage) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    sids, pairs, _ = _live_keys(row, repo, storage)
     return sids, pairs
 
 

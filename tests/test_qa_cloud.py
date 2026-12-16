@@ -57,12 +57,13 @@ from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, MOVE_REASONS, STOP_RETRY_BUDGET, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, UNSERVED_REASONS, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
     audited, decide, newest, reconcile_assignments,
-    plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _safe_log_detail,
+    plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _live_keys, _safe_log_detail, _startup_receipt,
 )
 from lib.qa_evidence import (
     MANIFEST_NAME, Arrival, collect, judge_arrivals, lane_dir, record_evidence_dir, run_dir, verdict_checkpoint,
 )
 from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, render_text, report_to_dict
+from lib.qa_lane_progress import Milestone, diagnose
 from lib.qa_runner_policy import decide_qa_runner
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners import claude_cloud
@@ -914,8 +915,175 @@ def test_cloud_lanes_get_startup_receipts_naming_their_attempt(tmp_path: Path, r
     assert [row[2] for row in lab.lanes()] == [1, 2]
 
 
-def test_startup_receipts_are_not_checkpoints_or_results(tmp_path: Path) -> None:
+_STARTUP_STAGES = {
+    "checkout-start": Milestone.CHECKOUT_STARTED, "checkout": Milestone.CHECKOUT_DONE,
+    "boot": Milestone.BOOT_STARTED, "ready": Milestone.APP_READY,
+    "doctor-failed": Milestone.DOCTOR_FAILED, "doctor-passed": Milestone.DOCTOR_PASSED,
+}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("change", [
+    {"schema": 2}, {"schema": "1"}, {"schema": True}, {"run_id": "other"}, {"lane": True},
+    {"attempt": True}, {"attempt": 0}, {"commit": HEAD_A}, {"phase": "ready"}, {"outcome": "failed"},
+    {"private": "receipt-canary"},
+])
+def test_startup_receipt_validator(change: dict) -> None:
+    row = _lane_row(slice_no=0, kind="base-check", lane_no=1, scenarios=("qa-1",))
+    valid = dict(schema=1, run_id=row.run_id, lane=1, attempt=1, commit=BASE, phase="doctor", outcome="passed")
+    assert _startup_receipt(json.dumps(valid | change).encode(), row, "doctor-passed") is None
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_startup_receipt_validator_bad_data(tmp_path: Path, replay_root: Path) -> None:
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, "claude-cloud", False)
+    raw = receipts["ready"]
+    assert _startup_receipt(raw.ljust(512), row, "ready") == Milestone.APP_READY
+    assert _startup_receipt(b'{"lane":2,' + raw[1:], row, "ready") is None
+    extra = json.dumps(json.loads(raw) | {"private": STREAM_SECRET}).encode()
+    missing = json.loads(raw)
+    del missing["commit"]
+    for data in (None, b"{", b"[]", b"\xff", raw.ljust(513), json.dumps(missing).encode(), extra):
+        assert _startup_receipt(data, row, "ready") is None
+    for phase in STARTUP_PHASES:
+        lab.storage.objects[_first_live_key(row.runner, f"startup/{phase}.json")] = extra
+    for _ in range(2):
+        lab.worker.stream_activity()
+        lab.tick()
+    assert _saved_startup(lab, row).reached == Milestone.RUNNER_ACCEPTED
+    assert lab.lanes()[0][3] == "running"
+    assert STREAM_SECRET not in str(lab.logs)
+    assert sum(STARTUP_DIR in k for k in lab.storage.fetched) == len(STARTUP_PHASES)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_live_keys_one_listing() -> None:
+    row = _lane_row(slice_no=0, kind="head", lane_no=1, scenarios=("qa-1",))
+    prefix = lane_prefix(REPO, row.run_id, 1)
+    startup = {phase: f"{prefix}{STARTUP_DIR}{phase}.json" for phase in STARTUP_PHASES}
+    pair = {"png": prefix + "live/qa-1.png", "json": prefix + "live/s-1.json"}
+    storage = FakeStorage(dict.fromkeys([*startup.values(), *pair.values(), prefix + "live/startup/x.json"], b""))
+    sids, pairs, receipts = _live_keys(row, REPO, storage)
+    assert storage.listed == [prefix + LIVE_DIR]
+    assert receipts == startup and pairs == {"s-1": pair}
+    assert _checkpoint_pairs(row, REPO, storage) == (sids, pairs)
+
+
+def _startup_lab(tmp_path: Path, root: Path, runner: str, private: bool) -> tuple[Lab, LaneRow, dict[str, bytes]]:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(root)}
+    if private:
+        lab.worker.environ["ORCH_QA_PROGRESS_ROOT"] = str(root)
+    if private or runner == "cursor-cloud":
+        lab.fakes[runner].activity = Activity()
+    lab.enqueue(ids=1, runner=runner)
+    lab.silent.add((0, 1))
+    lab.tick()
+    [row] = lab.worker._lanes(f"run-784-{runner}")
+    return lab, row, {k: json.dumps(v).encode() for k, v in _receipts(lab.launched()[0].brief).items()}
+
+
+def _saved_startup(lab: Lab, row: LaneRow) -> qa_lane_progress.LaneProgress:
+    recorder = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
+    return recorder.load(qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("failure", [StorageError, ValueError, None])
+def test_startup_fetch_failure_keeps_prior_boundary(
+    tmp_path: Path, replay_root: Path, private: bool, failure: type[Exception] | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, "claude-cloud", private)
+    for phase in ("checkout-start", "boot"):
+        lab.storage.objects[_first_live_key(row.runner, f"startup/{phase}.json")] = receipts[phase]
+    fetch = lab.storage.fetch
+
+    def unavailable(key: str, dest: Path, cap: int) -> bool:
+        if key.endswith("/boot.json"):
+            if failure:
+                raise failure(STREAM_SECRET)
+            return False
+        return fetch(key, dest, cap)
+
+    with monkeypatch.context() as transport:
+        transport.setattr(lab.storage, "fetch", unavailable)
+        lab.worker.stream_activity()
+    saved = _saved_startup(lab, row)
+    assert (diagnose(saved).stage, saved.observer) == ("checkout-in-progress", "unavailable")
+    assert lab.lanes()[0][3] == "running" and STREAM_SECRET not in str(lab.logs)
+    lab.tick()
+    lab.worker.stream_activity()
+    assert diagnose(_saved_startup(lab, row)).stage == "boot-without-ready"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("stop,stage", [
+    (None, "accepted-without-checkpoint"), ("checkout-start", "checkout-in-progress"),
+    ("checkout", "checkout-without-boot"), ("boot", "boot-without-ready"),
+    ("ready", "ready-without-doctor"), ("doctor-failed", "doctor-failed"),
+])
+def test_startup_interrupts_show_last_boundary(
+    tmp_path: Path, replay_root: Path, private: bool, stop: str | None, stage: str,
+) -> None:
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    phases = STARTUP_PHASES[:STARTUP_PHASES.index(stop) + 1] if stop else ()
+    for phase in phases:
+        if phase in ("ready", "doctor-failed") or phase == stop == "checkout":
+            lab.worker.stream_activity()
+            lab.tick()
+        lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts[phase]
+    lab.worker.stream_activity()
+    before = _saved_startup(lab, row)
+    if not private and runner == "cursor-cloud" and not stop:
+        stage = "accepted-without-activity"
+    assert diagnose(before).stage == stage
+    lab.worker._end_stream(row)
+    env = lab.worker.environ
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    _poll_at(lab, row.started_at + 300)
+    saved = _saved_startup(lab, row)
+    result = diagnose(saved)
+    assert result.stage == stage and saved.observed == before.observed
+    assert sum(STARTUP_DIR in key for key in lab.storage.fetched) == len(phases)
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    assert any(f"stalled at {stage};" in line for line in lab.logs)
+    assert lab.header()["result"] == "BLOCKED"
+    if not stop:
+        assert set(saved.observed) == {Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED}
+        assert all(result.intervals[k] == "unknown:not-reported" for k in ("checkout", "boot", "doctor"))
+    else:
+        assert result.intervals["accept→activity"] == 30.0
+        if "checkout" in phases:
+            assert result.intervals["checkout"] == (30.0 if stop == "checkout" else "unknown:implied")
+        if "ready" in phases:
+            assert result.intervals["boot"] == 30.0
+        if "doctor-failed" in phases:
+            assert result.intervals["doctor"] == 30.0
+    if private:
+        assert lab.fakes[runner].activity.calls == 0 and lane_telemetry(lab) == []
+        assert not list(replay_root.rglob(telemetry.REPLAY_LOG_NAME))
+    else:
+        assert stream_records(replay_root, lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("private", [True, False])
+def test_startup_ready_at_timeout(tmp_path: Path, replay_root: Path, private: bool) -> None:
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, "claude-cloud", private)
+    lab.worker.stream_activity()
+    lab.storage.objects[_first_live_key(row.runner, "startup/ready.json")] = receipts["ready"]
+    _poll_at(lab, row.started_at + 300)
+    assert diagnose(_saved_startup(lab, row)).stage == "ready-without-doctor"
+    assert lab.header()["result"] == "BLOCKED"
+
+
+def test_startup_receipts_are_not_checkpoints_or_results(tmp_path: Path, replay_root: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
     lab.enqueue(ids=2)
     lab.silent.add((0, 1))
     lab.tick()
@@ -923,13 +1091,14 @@ def test_startup_receipts_are_not_checkpoints_or_results(tmp_path: Path) -> None
     receipts = _receipts(lab.launched()[0].brief)
     for phase in ("ready", "doctor-passed"):
         lab.storage.objects[f"{prefix}{STARTUP_DIR}{phase}.json"] = json.dumps(receipts[phase]).encode()
+    lab.worker.stream_activity()
+    [row] = lab.worker._lanes("run-784-claude-cloud")
+    assert diagnose(_saved_startup(lab, row)).stage == "doctor-without-checkpoint"
     lab.fakes["claude-cloud"].end(lab.agent_id(1))
     lab.tick(2)
 
     assert [row[3:5] for row in lab.lanes()] == [("gap", "ended-without-result")]
     assert lab.header()["result"] == "BLOCKED"
-    with lab.run.queue.connect() as connection:
-        row = LaneRow.of(connection.execute("SELECT * FROM qa_lanes").fetchone())
     assert _checkpoint_pairs(row, REPO, lab.storage)[1] == {}
 
 
@@ -1359,6 +1528,11 @@ def test_launch_contract_carries_one_signed_attempt_from_checkout_to_bundle(
         assert replayed.returncode == 0 and "reused" in replayed.stdout, replayed.stderr
         assert counter.read_text() == "booted\n"
         lane.assert_startup_receipts()
+        row = lane.lane_row()
+        assert {
+            name: _startup_receipt(json.dumps(payload).encode(), row, name)
+            for name, payload in _receipts(lane.brief).items()
+        } == _STARTUP_STAGES
 
         lab.tick()
         assert [row[3] for row in lab.lanes()] == ["running"] and lab.posted == {}
@@ -6334,6 +6508,8 @@ def test_late_private_timeout_checkpoint_is_saved_after_restart(
     for thread in threads:
         thread.join(2)
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    [before_drain] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert (before_drain["reached"], before_drain["observer"]) == ("RUNNER_ACCEPTED", "unavailable")
     lab.worker.stream_activity()
     [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
     assert saved["reached"] == "CHECKPOINT"

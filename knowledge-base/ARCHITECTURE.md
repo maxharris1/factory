@@ -30,6 +30,11 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
 - **Evidence storage** holds the proof. A dashboard summary, private checkpoint
   and playable stream have separate availability. Both [cloud runners](../tests/test_qa_cloud.py)
   record private checkpoint times without enabling [dashboard playback](../docs/architecture/qa.md).
+  In private and full collection, the [worker](../lib/qa_cloud.py) validates
+  startup receipts against the lane attempt and tested commit. It records the
+  first confirmed activity and the latest startup step seen in each poll.
+  [Restart tests](../tests/test_qa_cloud.py) cover unknown durations between
+  steps first seen together. Startup receipts cannot satisfy a scenario or pass a lane.
   [Offline diagnosis](../tests/test_qa_lane_progress.py) uses the saved activity
   flag to distinguish checkpoint observation from activity collection.
   [Run detail](../lib/qa_run_detail.py) checks post-boot exploration against the
