@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import subprocess
 import tarfile
 import traceback
 from pathlib import Path
@@ -10,6 +13,7 @@ import pytest
 
 from lib import qa_evidence
 from lib.dispatch.errors_text import scrub_detail
+from lib.pstack_pin import ROOT
 from lib.qa_evidence import EvidenceRefused, collect
 from lib.qa_storage import BUNDLE_NAME, PASS_OUTPUT, RESULT_NAME, StorageError, lane_prefix
 from tests.qa_support import FakeStorage, bundle as _bundle
@@ -469,6 +473,45 @@ def test_untrusted_failure_text_never_reaches_the_refusal(root: Path, result: di
     assert SIGNATURE not in "".join(traceback.format_exception(error))
     assert error.__context__ is None and error.__cause__ is None
     _assert_nothing_stored(root)
+
+
+@pytest.mark.parametrize(
+    ("events", "expect", "succeeded", "counts"),
+    [
+        pytest.param([], False, True, (0, 0, 0), id="clean"),
+        pytest.param([{"kind": "response", "method": "POST", "url": "http://127.0.0.1:8787/api/act",
+                       "status": 409}], True, True, (1, 0, 0), id="expected"),
+        pytest.param([{"kind": "pageerror", "text": "LEAKME-7f3 allowed 99"}],
+                     False, False, (0, 1, 0), id="unexpected"),
+        pytest.param([], True, False, (0, 0, 1), id="missing"),
+    ],
+)
+def test_browser_check_summary_survives_collection(
+    root: Path, tmp_path: Path, events: list[dict], expect: bool, succeeded: bool, counts: tuple[int, ...],
+) -> None:
+    skill = (ROOT / "skills/factory/verify-factory/SKILL.md").read_text()
+    command, = (block for block in re.findall(r"```bash\n(.*?)```", skill, re.S) if "browser_errors.py" in block)
+    if expect:
+        command = command.replace("--read-only", "--expect POST /api/act 409")
+    (tmp_path / "browser-events.json").write_text(json.dumps(events))
+    output = tmp_path / PASS_OUTPUT
+    output.write_text("DOM checked\n")
+    run = subprocess.run(
+        ["bash", "-ec", command], cwd=ROOT, capture_output=True, text=True,
+        env={**os.environ, "EVIDENCE": str(tmp_path), "QA_LANE_PORT": "8787"},
+    )
+    assert run.returncode == (0 if succeeded else 1), run.stderr
+
+    path = f"qa-1/{PASS_OUTPUT}"
+    _collect(root, _storage(_result(), _bundle(_file(path, output.read_bytes()))))
+    retained = (_lane_dir(root) / path).read_text()
+    match = re.fullmatch(
+        r"DOM checked\nbrowser check (succeeded|failed): allowed ([0-9]+), unexpected ([0-9]+), missing ([0-9]+)\n",
+        retained,
+    )
+    assert match, retained
+    assert (match[1] == "succeeded") == succeeded
+    assert tuple(map(int, match.groups()[1:])) == counts
 
 
 HOME_TOKEN_TEXT = b"saw /home/alice/proj/out.txt and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab ok\n"
