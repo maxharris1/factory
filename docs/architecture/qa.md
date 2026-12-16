@@ -64,9 +64,18 @@ time from it.
 ### Publication and rollback
 
 The QA worker service defaults to `$STATE/qa-replay` with `ORCH_QA_PROGRESS_ROOT`
-equal to `ORCH_REPLAY_ROOT`. This stores diagnostic progress for Claude only.
-Cursor shows `not-collected`. Never pin, copy or expose this private store for
-playback, even if it contains a stream.
+equal to `ORCH_REPLAY_ROOT`. Both `claude-cloud` and `cursor-cloud` report
+`collection=progress-only`. The [worker](../../lib/qa_cloud.py) records the
+first scenario checkpoint time in private lane progress. It skips activity
+text and publishes no replay events, frames or lane telemetry. The private
+root and its parent must be directories without group or world write access.
+A missing or refused root or a failed checkpoint poll makes the observer
+unavailable. Only an available observer can establish silence.
+
+Playback stays `unset` without a dashboard pin. Even if the dashboard pins
+the private root, [readiness](../../tests/test_qa_replay_readiness.py) reports
+`replay=progress-only` for both providers. Never pin, copy or expose this
+private store for playback, even if it contains a stream.
 
 For approved publication, follow the [README replay policy](../../README.md#dashboard).
 Use the same normalized absolute path for `ORCH_REPLAY_ROOT` and

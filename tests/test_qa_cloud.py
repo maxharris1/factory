@@ -57,7 +57,7 @@ from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from tests.qa_fakes import FakeRunner
 from lib.poll_source import HTTPResult
-from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError
+from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError, lane_prefix
 from lib.queue import QA_FALLBACK_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue, job_from_row
 from lib.dispatcher import Comment
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
@@ -4962,17 +4962,18 @@ def test_cloud_timeout_evidence_after_restart(
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 @pytest.mark.parametrize("progress_only", [True, False], ids=["progress", "replay"])
 @pytest.mark.parametrize("failure", ["list", "fetch", "vanished"])
 def test_failed_checkpoint_poll_before_empty_timeout(
-    tmp_path: Path, replay_root: Path, progress_only: bool, failure: str, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, replay_root: Path, runner: str, progress_only: bool, failure: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    lab = Lab(tmp_path, lanes=1)
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
     if progress_only:
         env["ORCH_QA_PROGRESS_ROOT"] = str(replay_root)
     lab.worker.environ = env
-    lab.enqueue(ids=1)
+    lab.enqueue(ids=1, runner=runner)
     lab.silent.add((0, 1))
     start = lab.run.now[0]
     lab.tick()
@@ -5163,39 +5164,142 @@ def test_private_progress_beside_healthy_lane(tmp_path: Path, replay_root: Path)
     assert [path.relative_to(replay_root) for path in replay_root.rglob("*")] == [Path("qa")]
 
 
-@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
-def test_private_checkpoint_first_seen_at_timeout_is_read_once(tmp_path: Path, replay_root: Path) -> None:
-    from tests.test_qa_cloud_checkpoints import live_key, note
+def _first_live_key(runner: str, name: str) -> str:
+    return lane_prefix(REPO, f"run-784-{runner}", 1) + LIVE_DIR + name
 
-    replay_root.parent.chmod(0o700)
-    lab = Lab(tmp_path, lanes=1)
-    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
-    lab.enqueue(ids=1)
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("case", ["silent", "missing-root", "refused", "collection-error"])
+def test_private_mode_boundary(tmp_path: Path, replay_root: Path, case: str) -> None:
+    runner = _backend()
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    root = replay_root / "missing" if case == "missing-root" else replay_root
+    if case == "refused":
+        replay_root.parent.chmod(0o770)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(root), "ORCH_QA_PROGRESS_ROOT": str(root)}
+    adapter = lab.fakes[runner]
+    activity = Activity()
+    activity.say(STREAM_SECRET)
+    adapter.activity = adapter._runner.activity if isinstance(adapter, CursorCloudApiAdapter) else activity
+    lab.enqueue(ids=1, runner=runner)
     lab.silent.add((0, 1))
     start = lab.run.now[0]
     lab.tick()
-    lab.storage.objects[live_key("s-1.json")] = note("s-1", "private session")
+    if isinstance(adapter, CursorCloudApiAdapter):
+        adapter._api.set_conversation(lab.agent_id(1), [
+            {"id": "msg-1", "type": "assistant_message", "text": STREAM_SECRET},
+        ])
+    if case == "collection-error":
+        def fail_list(prefix: str) -> list[str]:
+            raise StorageError(STREAM_SECRET)
+
+        lab.storage.list_keys = fail_list
+    lab.worker.stream_activity()
+    _poll_at(lab, start + 300)
+    lab.worker.stream_activity()
+
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert saved["reached"] == "RUNNER_ACCEPTED"
+    assert saved["observer"] == ("available" if case == "silent" else "unavailable")
+    stage = "accepted-without-checkpoint" if case == "silent" else "accepted-observer-unavailable"
+    assert any(f"stalled at {stage};" in line for line in lab.logs)
+    if case == "missing-root":
+        assert any("replay log off (progress directory unavailable)" in line for line in lab.logs)
+    if case == "refused":
+        assert any("replay log off (unsafe progress directory)" in line for line in lab.logs)
+    if case == "collection-error":
+        assert any("checkpoints unavailable" in line for line in lab.logs)
+    assert activity.calls == 0
+    if isinstance(adapter, CursorCloudApiAdapter):
+        assert not any(request.path.endswith("/conversation") for request in adapter._api.requests)
+    assert STREAM_SECRET not in json.dumps([saved, lab.logs, lab.only_comment()])
+    assert list(replay_root.rglob("*")) == [replay_root / "qa"]
+    assert lane_telemetry(lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+def test_private_checkpoint_pair_parity(tmp_path: Path, replay_root: Path) -> None:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    runner = _backend()
+    lab = Lab(tmp_path, lanes=2, runners=(runner,))
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lab.worker.environ = env
+    lab.enqueue(ids=2, runner=runner)
+    lab.silent.update({(0, 1), (1, 1)})
+    start = lab.run.now[0]
+    lab.tick()
+    key = _first_live_key(runner, "s-1.json")
+    lab.storage.objects[key] = note("s-1", STREAM_SECRET)
+    lab.storage.objects[_first_live_key(runner, "s-1.png")] = png()
+    lab.worker.stream_activity()
+    lab.tick()
+    lab.worker.stream_activity()
+
+    progress = lab.run.queue.path.parent / "qa-progress"
+    [(first,), (silent,)] = lab.run.rows("SELECT lane_id FROM qa_lanes ORDER BY lane_no")
+    saved = {item["lane_id"]: item for item in load_progress(progress)}
+    assert saved[first]["observer"] == "available"
+    assert saved[first]["reached"] == "CHECKPOINT"
+    assert saved[first]["observed"]["CHECKPOINT"] == start + 30
+    assert saved[silent]["reached"] == "RUNNER_ACCEPTED"
+    assert lab.storage.fetched.count(key) == 1
+
+    lab.storage.objects.clear()
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    _poll_at(lab, start + 300)
+    assert lab.run.rows("SELECT state FROM qa_lanes WHERE lane_id = ?", silent) == [("running",)]
+    _poll_at(lab, start + 330)
+    lab.worker.stream_activity()
+    after = {item["lane_id"]: item for item in load_progress(progress)}
+    assert after[first]["observed"]["CHECKPOINT"] == saved[first]["observed"]["CHECKPOINT"]
+    assert after[silent]["observer"] == "available"
+    assert lab.run.rows("SELECT state, reason, finished_at - started_at FROM qa_lanes WHERE lane_id = ?", silent) == [
+        ("timed-out", "no-result-in-time", 300)
+    ]
+    assert any("lane 2 " in line and "stalled at accepted-without-checkpoint;" in line for line in lab.logs)
+    assert STREAM_SECRET not in json.dumps([saved, after, lab.logs, lab.only_comment()])
+    assert list(replay_root.rglob("*")) == [replay_root / "qa"]
+    assert lane_telemetry(lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+def test_private_checkpoint_first_seen_at_timeout_is_read_once(tmp_path: Path, replay_root: Path) -> None:
+    from tests.test_qa_cloud_checkpoints import note
+
+    replay_root.parent.chmod(0o700)
+    runner = _backend()
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lab.enqueue(ids=1, runner=runner)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.tick()
+    key = _first_live_key(runner, "s-1.json")
+    lab.storage.objects[key] = note("s-1", "private session")
     _poll_at(lab, start + 300)
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
     assert any("stalled at checkpoint-without-bundle;" in line for line in lab.logs)
     lab.worker.stream_activity()
-    assert lab.storage.fetched.count(live_key("s-1.json")) == 1
+    assert lab.storage.fetched.count(key) == 1
     assert lane_telemetry(lab) == []
 
 
-@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
 @pytest.mark.parametrize("ancestor", [0o700, 0o750])
 def test_late_private_timeout_checkpoint_is_saved_after_restart(
     tmp_path: Path, replay_root: Path, ancestor: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from lib import qa_cloud
-    from tests.test_qa_cloud_checkpoints import live_key, note
+    from tests.test_qa_cloud_checkpoints import note
 
     replay_root.parent.chmod(ancestor)
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
-    lab = Lab(tmp_path, lanes=1)
+    runner = _backend()
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
     lab.worker.environ = env
-    lab.enqueue(ids=1)
+    lab.enqueue(ids=1, runner=runner)
     lab.silent.add((0, 1))
     start = lab.run.now[0]
     lab.tick()
@@ -5203,7 +5307,7 @@ def test_late_private_timeout_checkpoint_is_saved_after_restart(
 
     lab.worker = lab.new_worker()
     lab.worker.environ = env
-    key = live_key("s-1.json")
+    key = _first_live_key(runner, "s-1.json")
     lab.storage.objects[key] = note("s-1", "private session")
     release = threading.Event()
     fetch = lab.storage.fetch
@@ -6947,6 +7051,22 @@ def test_local_docker_lane_emits_end_when_an_asked_receipt_is_written(
     assert lab.header()["result"] == "PASS"
     assert [(event["id"], event["phase"]) for event in scenarios()] == [("s-1", "end")]
     assert "swarm" not in json.dumps(scenarios())
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_local_docker_private_progress_does_not_stream(tmp_path: Path, replay_root: Path) -> None:
+    runner = _FakeLocalDockerRunner(lambda agent_id: _FakeLogProc(io.BytesIO(b""), already_exited=True))
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lab = _LocalDockerLab(tmp_path, runner, environ=env)
+    lab.enqueue(ids=1, runner="local-docker")
+    lab.tick(3)
+    lab.worker.stream_activity()
+
+    assert lab.header()["result"] == "PASS"
+    assert runner.open_log_stream_calls == []
+    assert lane_telemetry(lab) == []
+    assert list(replay_root.rglob("*")) == [replay_root / "qa"]
+    assert not (lab.run.queue.path.parent / "qa-progress").exists()
 
 
 def test_local_docker_telemetry_noop_when_replay_root_unset(tmp_path: Path) -> None:
@@ -10308,32 +10428,34 @@ def test_unconfirmed_timeout_stop_retries_unread_storage_fault(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-def test_unconfirmed_timeout_stop_observes_claude_milestone_without_closing(
-    tmp_path: Path, replay_root: Path
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_unconfirmed_timeout_stop_observes_private_milestone_without_closing(
+    tmp_path: Path, replay_root: Path, runner: str
 ) -> None:
-    from tests.test_qa_cloud_checkpoints import live_key, note
+    from tests.test_qa_cloud_checkpoints import note
 
-    lab = Lab(tmp_path, lanes=1)
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
     lab.worker.environ = env
-    lab.enqueue(ids=1)
+    lab.enqueue(ids=1, runner=runner)
     lab.silent.add((0, 1))
     start = lab.run.now[0]
     lab.tick()
 
-    fake = lab.fakes["claude-cloud"]
+    fake = lab.fakes[runner]
     fake.stop_errors.extend(ConnectionError("reset") for _ in range(2))
     lab.run.now[0] = start + 300
     lab.tick()
 
     assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-stop-unconfirmed:empty")]
-    assert lab.worker._open_count("claude-cloud") == 1
+    assert lab.worker._open_count(runner) == 1
+    assert any(prefix.endswith(LIVE_DIR) for prefix in lab.storage.listed)
     assert lab.posted == {}
     [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
     assert saved["reached"] == "RUNNER_ACCEPTED"
     assert saved["observer"] == "available"
 
-    lab.storage.objects[live_key("s-1.json")] = note("s-1", "late checkpoint")
+    lab.storage.objects[_first_live_key(runner, "s-1.json")] = note("s-1", "late checkpoint")
     lab.worker = lab.new_worker()
     lab.worker.environ = env
     lab.tick()

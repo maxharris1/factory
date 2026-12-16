@@ -28,7 +28,8 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
   store checks scope, currency and supersession. A stale or missing index can
   cause fallback to trusted guidance. See [store and rebuild semantics](../docs/architecture/knowledge-store.md).
 - **Evidence storage** holds the proof. A dashboard summary, private checkpoint
-  and playable stream have separate availability. Track them separately.
+  and playable stream have separate availability. Both [cloud runners](../tests/test_qa_cloud.py)
+  record private checkpoint times without enabling [dashboard playback](../docs/architecture/qa.md).
 - **Tracker history** records human decisions and receipts. A comment alone cannot
   prove dispatch registration, execution, current configuration or an unreported attempt.
 

@@ -1484,14 +1484,15 @@ def test_worker_private_progress_only(tmp_path: Path, replay_root: Path, runner:
     _timed_out_with_checkpoint(lab, runner, checkpoint=True)
     if runner == "cursor-cloud":
         assert lab.fakes[runner].activity.calls == 0
-        assert not any(prefix.endswith(LIVE_DIR) for prefix in lab.storage.listed)
-        _assert_unavailable(lab, replay_root)
-    else:
-        assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
-        saved = _saved(lab)
-        assert saved.observer == "available"
-        assert saved.reached is Milestone.CHECKPOINT
-        assert _offline_report(lab)[0].stage_counts == {"checkpoint-without-bundle": 1}
+    assert any(prefix.endswith(LIVE_DIR) for prefix in lab.storage.listed)
+    assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+    saved = _saved(lab)
+    assert saved.observer == "available"
+    assert saved.reached is Milestone.CHECKPOINT
+    offline, text, payload = _offline_report(lab)
+    assert offline.stage_counts == {"checkpoint-without-bundle": 1}
+    for marker in ("WORKER_CONTENT_CANARY_2291", "title visible"):
+        assert marker not in text and marker not in payload
     assert lane_telemetry(lab) == []
     assert [path.relative_to(replay_root) for path in replay_root.rglob("*")] == [Path("qa")]
     assert stat.S_IMODE((replay_root / "qa").stat().st_mode) == 0o750
