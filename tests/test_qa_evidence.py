@@ -476,6 +476,14 @@ def test_untrusted_failure_text_never_reaches_the_refusal(root: Path, result: di
 
 
 @pytest.mark.parametrize(
+    ("initial", "expected_prefix"),
+    [
+        pytest.param("", "", id="empty"),
+        pytest.param("DOM checked\n", "DOM checked\n", id="newline-text"),
+        pytest.param('DOM checked\n{"rows": 3}', "DOM checked\n<body omitted>\n", id="unterminated-json"),
+    ],
+)
+@pytest.mark.parametrize(
     ("events", "expect", "succeeded", "counts"),
     [
         pytest.param([], False, True, (0, 0, 0), id="clean"),
@@ -487,7 +495,14 @@ def test_untrusted_failure_text_never_reaches_the_refusal(root: Path, result: di
     ],
 )
 def test_browser_check_summary_survives_collection(
-    root: Path, tmp_path: Path, events: list[dict], expect: bool, succeeded: bool, counts: tuple[int, ...],
+    root: Path,
+    tmp_path: Path,
+    initial: str,
+    expected_prefix: str,
+    events: list[dict],
+    expect: bool,
+    succeeded: bool,
+    counts: tuple[int, ...],
 ) -> None:
     skill = (ROOT / "skills/factory/verify-factory/SKILL.md").read_text()
     command, = (block for block in re.findall(r"```bash\n(.*?)```", skill, re.S) if "browser_errors.py" in block)
@@ -495,7 +510,7 @@ def test_browser_check_summary_survives_collection(
         command = command.replace("--read-only", "--expect POST /api/act 409")
     (tmp_path / "browser-events.json").write_text(json.dumps(events))
     output = tmp_path / PASS_OUTPUT
-    output.write_text("DOM checked\n")
+    output.write_text(initial)
     run = subprocess.run(
         ["bash", "-ec", command], cwd=ROOT, capture_output=True, text=True,
         env={**os.environ, "EVIDENCE": str(tmp_path), "QA_LANE_PORT": "8787"},
@@ -505,8 +520,10 @@ def test_browser_check_summary_survives_collection(
     path = f"qa-1/{PASS_OUTPUT}"
     _collect(root, _storage(_result(), _bundle(_file(path, output.read_bytes()))))
     retained = (_lane_dir(root) / path).read_text()
+    assert "LEAKME" not in retained
     match = re.fullmatch(
-        r"DOM checked\nbrowser check (succeeded|failed): allowed ([0-9]+), unexpected ([0-9]+), missing ([0-9]+)\n",
+        re.escape(expected_prefix)
+        + r"browser check (succeeded|failed): allowed ([0-9]+), unexpected ([0-9]+), missing ([0-9]+)\n",
         retained,
     )
     assert match, retained

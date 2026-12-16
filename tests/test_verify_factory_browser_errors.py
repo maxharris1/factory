@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -88,12 +87,15 @@ def test_skill_and_backlog_journey_name_the_same_check() -> None:
     command = "python3 -B skills/factory/verify-factory/browser_errors.py"
     skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
     journey = (SKILL_ROOT / "features" / "dashboard-backlog-gates.md").read_text(encoding="utf-8")
+    assert command in skill
+    assert command not in journey
     for text in (skill, journey):
-        assert command in text
         assert "favicon.ico" in text
     assert "context.route('**/favicon.ico'" in skill
     assert "m.location().url" in skill
-    assert "--summary" in skill and '>> "$EVIDENCE/pass-test-output.txt"' in skill
+    assert "--summary" in skill and "$EVIDENCE/pass-test-output.txt" in skill and ">>" in skill
+    assert "the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`" in journey
+    assert "browser_errors.py --origin" in journey and "--read-only" in journey
     assert "Allow the console error" not in skill + journey
     assert "Reload" in journey and "#project=maxharris1/cleffy" in journey
 
@@ -222,20 +224,186 @@ def test_summary_matches_json_verdict_and_exit(tmp_path: Path, events: list[dict
     )
 
 
+STREAM_404_PATH = "/api/jobs/7777eeee7777ffff7777eeee7777ffff/stream"
+CLASSIFIER_JOURNEYS: dict[str, tuple[bool, tuple[tuple[str, str, int], ...], bool]] = {
+    "dashboard-backlog-gates.md": (True, (), False),
+    "dashboard-tickets-tree.md": (True, (), False),
+    "dashboard-mission-control.md": (True, (), False),
+    "dashboard-inbox-acts.md": (False, (), False),
+    "dashboard-qa-run.md": (False, (("POST", "/api/act", 409),), False),
+    "dashboard-ticket-run.md": (False, (), True),
+    "dashboard-qa-lane.md": (False, (("GET", STREAM_404_PATH, 404),), True),
+}
+SHARED_RECIPE_PHRASE = "the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`"
+
+
+def _skill_summary_recipe() -> str:
+    skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    blocks = [block for block in re.findall(r"```bash\n(.*?)```", skill, re.S) if "browser_errors.py" in block]
+    assert len(blocks) == 1, blocks
+    recipe = blocks[0].strip()
+    for token in ("python3 -B skills/factory/verify-factory/browser_errors.py", "--origin", "--read-only", "--summary"):
+        assert token in recipe, recipe
+    assert "$EVIDENCE/pass-test-output.txt" in recipe and ">>" in recipe, recipe
+    return recipe
+
+
+def _parse_journey_proof(text: str, name: str) -> tuple[str, bool, tuple[tuple[str, str, int], ...]]:
+    proof_match = re.search(r"^- \*\*Proof\.\*\*.*$", text, re.M)
+    assert proof_match is not None, f"{name} is missing a Proof bullet"
+    proof = proof_match.group(0)
+    for span in re.findall(r"`([^`]*browser_errors\.py[^`]*)`", text):
+        if span in ("browser_errors.py --origin", "skills/factory/verify-factory/browser_errors.py"):
+            continue
+        raise AssertionError(f"{name} carries a conflicting local classifier command: {span!r}")
+    assert "python3 -B skills/factory/verify-factory/browser_errors.py" not in text, (
+        f"{name} must reference SKILL.md rather than duplicating the classifier command"
+    )
+    assert SHARED_RECIPE_PHRASE in proof, f"{name} Proof must reference the shared SKILL.md recipe"
+    assert "`browser_errors.py --origin`" in proof, f"{name} Proof must name `browser_errors.py --origin`"
+    assert "--summary" in proof, f"{name} Proof must retain the `--summary` line"
+    without_ro = "without `--read-only`" in proof
+    with_ro = "with `--read-only`" in proof
+    assert without_ro != with_ro, f"{name} Proof must specify read-only or served-session unambiguously: {proof}"
+    expects = tuple(
+        (method, path, int(status))
+        for method, path, status in re.findall(r"`--expect ([A-Z]+) (\S+) (\d+)`", proof)
+    )
+    all_expects = set(
+        (method, path, int(status))
+        for method, path, status in re.findall(r"`--expect ([A-Z]+) (\S+) (\d+)`", text)
+    )
+    assert set(expects) == all_expects, f"{name} Proof --expect flags {expects} disagree with steps {all_expects}"
+    return proof, with_ro, expects
+
+
+def _build_journey_recipe(
+    recipe: str, *, read_only: bool, expects: tuple[tuple[str, str, int], ...],
+) -> str:
+    replacement: list[str] = []
+    if read_only:
+        replacement.append("--read-only")
+    for method, path, status in expects:
+        replacement.extend(["--expect", method, path, str(status)])
+    if replacement:
+        return recipe.replace("--read-only", " ".join(replacement), 1)
+    return recipe.replace("--read-only ", "", 1)
+
+
+def _run_recipe(tmp_path: Path, script: str, events: list[dict]) -> subprocess.CompletedProcess[str]:
+    (tmp_path / "browser-events.json").write_text(json.dumps(events), encoding="utf-8")
+    env = {
+        "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+        "EVIDENCE": str(tmp_path),
+        "QA_LANE_PORT": "8787",
+    }
+    return subprocess.run(["bash", "-ec", script], cwd=ROOT, env=env, capture_output=True, text=True)
+
+
+def _passing_fixture(read_only: bool, expects: tuple[tuple[str, str, int], ...]) -> list[dict]:
+    events: list[dict] = []
+    if read_only:
+        events.extend([SESSION_404, SESSION_ECHO])
+    for method, path, status in expects:
+        url = f"{ORIGIN}{path}"
+        events.append({"kind": "response", "method": method, "url": url, "status": status})
+        phrase = "Conflict" if status == 409 else "Not Found"
+        events.append({
+            "kind": "console",
+            "type": "error",
+            "url": url,
+            "text": f"Failed to load resource: the server responded with a status of {status} ({phrase})",
+        })
+    return events
+
+
+def test_classifier_journey_set_matches_expected_seven() -> None:
+    actual = {
+        path.name
+        for path in (SKILL_ROOT / "features").glob("*.md")
+        if "browser_errors.py" in path.read_text(encoding="utf-8")
+    }
+    assert actual == set(CLASSIFIER_JOURNEYS)
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_ro", "expected_expects", "has_second_check"),
+    [(name, *spec) for name, spec in CLASSIFIER_JOURNEYS.items()],
+    ids=list(CLASSIFIER_JOURNEYS),
+)
+def test_every_journey_runs_the_shared_summary_recipe(
+    tmp_path: Path,
+    name: str,
+    expected_ro: bool,
+    expected_expects: tuple[tuple[str, str, int], ...],
+    has_second_check: bool,
+) -> None:
+    recipe = _skill_summary_recipe()
+    text = (SKILL_ROOT / "features" / name).read_text(encoding="utf-8")
+    proof, read_only, expects = _parse_journey_proof(text, name)
+    assert read_only is expected_ro
+    assert expects == expected_expects
+    if has_second_check:
+        assert "both results" in proof and "separate" in proof
+    if name == "dashboard-qa-run.md":
+        assert "browser check succeeded" in proof
+        assert "`unexpected 0`" in proof and "`missing 0`" in proof
+        assert "never save that JSON" in proof
+
+    script = _build_journey_recipe(recipe, read_only=read_only, expects=expects)
+    events = _passing_fixture(read_only, expects)
+    run = _run_recipe(tmp_path, script, events)
+    assert run.returncode == 0, run.stderr
+    lines = (tmp_path / "pass-test-output.txt").read_text(encoding="utf-8").splitlines()
+    assert lines == [f"browser check succeeded: allowed {len(events)}, unexpected 0, missing 0"]
+
+    counter = tmp_path / "counter"
+    counter.mkdir()
+    bad_events = [{"kind": "pageerror", "text": "boom"}] if read_only else [*events, SESSION_404, SESSION_ECHO]
+    bad_run = _run_recipe(counter, script, bad_events)
+    assert bad_run.returncode == 1, bad_run.stderr
+    bad_lines = (counter / "pass-test-output.txt").read_text(encoding="utf-8").splitlines()
+    assert len(bad_lines) == 1 and bad_lines[0].startswith("browser check failed:")
+
+    if expects:
+        missing_dir = tmp_path / "missing"
+        missing_dir.mkdir()
+        missing_run = _run_recipe(missing_dir, script, [])
+        assert missing_run.returncode == 1, missing_run.stderr
+        missing_lines = (missing_dir / "pass-test-output.txt").read_text(encoding="utf-8").splitlines()
+        assert missing_lines == [f"browser check failed: allowed 0, unexpected 0, missing {len(expects)}"]
+
+
+def test_journey_recipe_checker_rejects_conflicting_local_command() -> None:
+    conflicting = (
+        f"- **Proof.** Collect events with {SHARED_RECIPE_PHRASE}. "
+        'Run `python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" '
+        '--read-only "$EVIDENCE/browser-events.json"`. Save `pass-test-output.txt`.'
+    )
+    with pytest.raises(AssertionError, match="conflicting local classifier command"):
+        _parse_journey_proof(conflicting, "synthetic-conflict.md")
+
+    missing_summary = (
+        f"- **Proof.** Collect events with {SHARED_RECIPE_PHRASE}. "
+        "Run `browser_errors.py --origin` with `--read-only` as shown there."
+    )
+    with pytest.raises(AssertionError, match="--summary"):
+        _parse_journey_proof(missing_summary, "synthetic-no-summary.md")
+
+
 def test_qa_run_waive_journey_accounts_for_the_moved_head_409(tmp_path: Path) -> None:
     journey = (SKILL_ROOT / "features" / "dashboard-qa-run.md").read_text(encoding="utf-8")
     waive = journey[journey.index("### Waive QA on parked runs"):]
-    proof = next(line for line in waive.splitlines() if line.startswith("- **Proof.**"))
-    command = re.search(r"`(python3 -B skills/factory/verify-factory/browser_errors\.py [^`]*)`", proof)
-    assert command is not None, proof
-    argv = shlex.split(command.group(1))[3:]
-    assert "--read-only" not in argv
-    origin = argv.index("--origin")
-    argv[origin + 1] = ORIGIN
-    argv = [arg for arg in argv if not arg.endswith("browser-events.json")]
-    log = tmp_path / "browser-events.json"
-    for events, code in (([ACT_409, ACT_ECHO], 0), ([ACT_409], 0), ([], 1), ([ACT_409, ACT_409], 1)):
-        log.write_text(json.dumps(events), encoding="utf-8")
-        run = subprocess.run([sys.executable, "-B", str(CLASSIFIER), *argv, str(log)],
-                             capture_output=True, text=True, check=False)
+    _proof, read_only, expects = _parse_journey_proof(waive, "dashboard-qa-run.md")
+    assert read_only is False
+    assert expects == (("POST", "/api/act", 409),)
+    script = _build_journey_recipe(_skill_summary_recipe(), read_only=read_only, expects=expects)
+    for idx, (events, code) in enumerate((([ACT_409, ACT_ECHO], 0), ([ACT_409], 0), ([], 1), ([ACT_409, ACT_409], 1))):
+        case_dir = tmp_path / f"case-{idx}"
+        case_dir.mkdir()
+        run = _run_recipe(case_dir, script, events)
         assert run.returncode == code, (events, run.stdout, run.stderr)
+        summary = (case_dir / "pass-test-output.txt").read_text(encoding="utf-8").strip()
+        assert summary.startswith("browser check succeeded:" if code == 0 else "browser check failed:"), summary
+        json_code, report = _run(case_dir, events, *(arg for m, p, s in expects for arg in ("--expect", m, p, str(s))))
+        assert json_code == code and report["pass"] == (code == 0)
