@@ -28,6 +28,7 @@ from lib.qa_lane_diagnosis import (
     load_observations_from_db,
     render_text,
     replay_recovery,
+    report_to_dict,
 )
 from lib.qa_lane_progress import Attempt, Milestone, ProgressRecorder
 from lib.qa_recovery import QaFailure
@@ -1902,3 +1903,127 @@ def test_launch_spacing_counts_membership_ignores_outcomes():
     variants = [run(seed) for seed in range(1, 20)]
     assert all(variant[:2] == baseline[:2] for variant in variants)
     assert len({repr(variant[2]) for variant in variants}) > 1
+
+
+def _stall_then_success(first, second):
+    observations = [
+        *_launched("first", 100, *first, end=160),
+        *_launched("second", 120, *second, end=170),
+        *_launched("long", 400, "reported", end=900),
+        *_launched("overlapped", 700, "reported", end=750),
+    ]
+    progress = [
+        _progress_record(lane, milestones={"LAUNCH_CALLED": launch, "RUNNER_ACCEPTED": launch + 1})
+        for lane, launch in (("first", 100), ("second", 120), ("long", 400), ("overlapped", 700))
+    ]
+    return observations, progress
+
+
+def _spacing_payload(observations, progress):
+    report = build_diagnosis(
+        observations, progress, repo=REPO, since=SINCE, until=SINCE + timedelta(seconds=1000),
+        launch_spacing_seconds=30,
+    )
+    return report_to_dict(report)["launch_spacing"]
+
+
+def test_launch_spacing_replay_first_stall_second_success_and_unrelated_long_pair():
+    stall, success = ("timed-out", "no-result-in-time"), ("reported", None)
+    observations, progress = _stall_then_success(stall, success)
+    report = _spacing(observations, progress)
+    head = report.providers["cursor-cloud"].strata["head"]
+    assert head["first-in-group"] == SpacingOutcomes(
+        attempts=1,
+        outcomes={**_no_timeouts(0).outcomes, "timed-out": 1},
+        timeouts={"before-checkpoint": 1, "after-checkpoint": 0, "observer-gap": 0},
+        timeout_stages={"accepted-without-activity": 1},
+    )
+    assert head["later-in-group"] == _no_timeouts(1, reported=1)
+    assert head["isolated"] == _no_timeouts(2, reported=2)
+
+    expected = _spacing_payload(observations, progress)
+    assert expected["providers"]["cursor-cloud"]["strata"]["head"]["isolated"]["attempts"] == 2
+    shuffled_obs, shuffled_progress = observations * 2, progress * 2
+    random.Random(11).shuffle(shuffled_obs)
+    random.Random(11).shuffle(shuffled_progress)
+    for rows, records in ((observations[::-1], progress[::-1]), (shuffled_obs, shuffled_progress)):
+        assert [_spacing_payload(rows, records) for _ in range(2)] == [expected, expected]
+
+    swapped = _spacing(*_stall_then_success(success, stall))
+    assert _membership(swapped) == _membership(report)
+    swapped_head = swapped.providers["cursor-cloud"].strata["head"]
+    assert swapped_head["first-in-group"] == _no_timeouts(1, reported=1)
+    assert swapped_head["later-in-group"].outcomes["timed-out"] == 1
+
+
+def test_launch_spacing_cli_is_opt_in_offline_deterministic_and_redacted(tmp_path: Path):
+    secret_pr, secret_head = 987654, "feedface" * 5
+    observations, progress = _stall_then_success(("timed-out", "no-result-in-time"), ("dropped", "secret-reason-text"))
+    for row in observations:
+        row.update(lane_id=f"lane-secret-{row['lane_id']}", pr=secret_pr, head=secret_head, agent_id="agent-secret")
+        row.pop("has_agent_id")
+    for record in progress:
+        record["lane_id"] = f"lane-secret-{record['lane_id']}"
+    obs_file = tmp_path / "observations.jsonl"
+    progress_file = tmp_path / "progress.jsonl"
+    db_file = tmp_path / "snapshot.db"
+    obs_file.write_text("\n".join(json.dumps(r) for r in observations) + "\n", encoding="utf-8")
+    progress_file.write_text("\n".join(json.dumps(r) for r in progress) + "\n", encoding="utf-8")
+    _seed_qa_db(db_file)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    window = [sys.executable, str(SCRIPT), "--project", REPO, "--until", "2026-12-15T00:00:00Z"]
+    base = [*window, "--since", "2026-12-14T00:00:00Z", "--observations", str(obs_file), "--progress", str(progress_file)]
+    paths = [tmp_path, *tmp_path.iterdir()]
+    for p in reversed(paths):
+        os.chmod(p, 0o555 if p.is_dir() else 0o444)
+    try:
+        def run(*args: str) -> str:
+            res = subprocess.run(list(args), capture_output=True, text=True, check=False)
+            assert res.returncode == 0, res.stderr
+            return res.stdout
+
+        plain_text, plain_json = run(*base), run(*base, "--format", "json")
+        spaced = [run(*base, "--launch-spacing-seconds", "30") for _ in range(2)]
+        spaced_json = [run(*base, "--launch-spacing-seconds", "30", "--format", "json") for _ in range(2)]
+        db_json = run(*window, "--db", str(db_file), "--launch-spacing-seconds", "30", "--format", "json")
+        rejected = [
+            subprocess.run([*base, "--launch-spacing-seconds", bad], capture_output=True, text=True, check=False)
+            for bad in ("0", "-5", "nan", "inf")
+        ]
+    finally:
+        for p in paths:
+            os.chmod(p, 0o755 if p.is_dir() else 0o644)
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert "Launch spacing" not in plain_text
+    assert "launch_spacing" not in json.loads(plain_json)
+
+    assert spaced[0] == spaced[1]
+    assert spaced_json[0] == spaced_json[1]
+    assert spaced[0].startswith(plain_text.rstrip("\n"))
+    section = spaced[0][len(plain_text.rstrip("\n")):]
+    assert "Launch spacing (opt-in): launches within 30s, window [2026-12-14T00:00:00Z, 2026-12-15T00:00:00Z)" in section
+    assert "  cursor-cloud: 4 in window, 4 accepted, 0 without a launch time" in section
+    assert "    head/first-in-group 1: timed-out=1 | timeouts: before-checkpoint=1" in section
+    assert "    head/later-in-group 1: failed=1" in section
+    assert "    head/isolated 2: reported=2" in section
+    for secret in ("lane-secret", "agent-secret", str(secret_pr), secret_head, "secret-reason-text", "agent-1"):
+        assert secret not in spaced[0] + spaced_json[0] + db_json
+
+    payload = json.loads(spaced_json[0])
+    assert {k: v for k, v in payload.items() if k != "launch_spacing"} == json.loads(plain_json)
+    spacing = payload["launch_spacing"]
+    assert spacing == _spacing_payload(observations, progress) | {
+        "since": "2026-12-14T00:00:00Z", "until": "2026-12-15T00:00:00Z",
+    }
+    cursor = spacing["providers"]["cursor-cloud"]
+    assert set(cursor) == {
+        "in_window_attempts", "accepted_attempts", "unobserved_launch_time_peers", "status_counts", "strata",
+    }
+    assert cursor["strata"]["head"]["later-in-group"]["outcomes"]["failed"] == 1
+    assert json.loads(db_json)["launch_spacing"]["providers"]["cursor-cloud"]["status_counts"]["isolated"] == 1
+
+    for res in rejected:
+        assert res.returncode == 2
+        assert "--launch-spacing-seconds" in res.stderr

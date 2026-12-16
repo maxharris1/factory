@@ -43,6 +43,21 @@ a nearby following call makes it first. Isolation requires coverage on both side
 The [clock tests](../tests/test_qa_lane_diagnosis.py) distinguish incomplete windows
 from missing or conflicting launch times. Untimed peers can hide an association.
 
+From a frozen snapshot, add `--launch-spacing-seconds N` to
+[qa_lane_health.py](../scripts/qa_lane_health.py). Text and JSON output gain
+counts only, with no lane, PR, head, agent or reason text. The run writes nothing,
+and the rest of the report stays the same.
+
+- **Denominator.** Count cloud attempts accepted with a start in `[since, until)`,
+  separately for each provider. Each attempt has one status. Within a stratum and
+  status, the outcome counts add up to `attempts`. In-window attempts that were
+  never accepted, and peers with no launch time, are reported, not dropped.
+- **Cause.** The counts are observational, and launch spacing was never
+  randomized. Bursts share confounders: one push starting several lanes,
+  provider incidents, load by time of day and larger PRs. Untimed peers can hide
+  an association, and each cell is small. Treat a difference as a hypothesis.
+  Test it prospectively over a fixed window before changing concurrency.
+
 ## How reliable and accurate was the assigned provider?
 
 Use [provider_report](../lib/qa_provider_eval.py) with a frozen fixture or SQLite
