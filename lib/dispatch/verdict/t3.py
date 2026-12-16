@@ -29,7 +29,7 @@ from lib.dispatch.qa import (
 )
 from lib.dispatch.shared_rules import answers_rebase_review
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, Registration, TrackedTicket
+from lib.dispatch.types import CIResult, Comment, Registration, TrackedTicket
 from lib.dispatch.verdict.convergence import Continue, Repeated, Stalled
 from lib.handoff import parse_comment
 from lib.queue import JobRequest
@@ -41,15 +41,10 @@ class ReviseCIGate:
     ci_failure: tuple[str, ...] = ()
 
 
-def _brief_only_dispute(
-    ticket: TrackedTicket, comment: Comment, fields: Mapping[str, str], qa: QaFix | None
-) -> dict[str, str]:
+def _brief_only_dispute(comment: Comment, fields: Mapping[str, str], qa: QaFix | None) -> dict[str, str]:
     from lib.evidence.findings import brief_owned_findings
 
     if fields.get("check") == "qa-evidence" or fields.get("ac") != "met" or qa is not None:
-        return {}
-    ci = ticket.ci.get(ticket.current_head)
-    if ci is not None and ci.status == "failure":
         return {}
     findings = brief_owned_findings(parse_comment(comment.body).body, require_all_blockers=True)
     return findings if findings and verdict_blocking(comment) == findings.keys() else {}
@@ -141,8 +136,8 @@ class T3Mixin:
         reported_round = _round_number(fields.get("round"))
         if self._over_cap(ticket, reported_round):
             return True, "rejected-over-cap"
-        verdict_head = fields.get("head")
-        if _matching_head(verdict_head or "", ticket.current_head) is None:
+        head = _matching_head(fields.get("head") or "", ticket.current_head)
+        if head is None:
             return True, "stale-revise"
         with self._connect() as connection:
             prior = self._prior_revise(connection, ticket, comment)
@@ -153,16 +148,29 @@ class T3Mixin:
                 ticket, comment, fields["unsat"], reported_round, evidence_check=evidence_check
             )
         qa = None
-        match self.qa.gate(ticket, "REVISE", ticket.current_head, since=comment.created_at):
+        match self.qa.gate(ticket, "REVISE", head, since=comment.created_at):
             case Wait(outcome):
                 return False, outcome
             case ReviewFix(report_id, drift_report_id):
                 if drift_report_id is not None:
-                    self.qa.wake_skill_drift(ticket, drift_report_id, ticket.current_head)
+                    self.qa.wake_skill_drift(ticket, drift_report_id, head)
                 if report_id is not None:
                     qa = self.qa.fix(ticket, report_id)
-        if dispute := _brief_only_dispute(ticket, comment, fields, qa):
-            return self._t3_unsat(ticket, comment, dispute, reported_round)
+        settled = None
+        if dispute := _brief_only_dispute(comment, fields, qa):
+            ci = ticket.ci.get(head)
+            if (
+                ticket.factory.start_before_ci
+                and ci is not None
+                and ci.status == "failure"
+                and self._current_revise_round(ticket, reported_round)
+            ):
+                settled = self._settled_red(ticket, comment, head, ci)
+                if isinstance(settled, str):
+                    return False, f"revise-{settled}"
+                ci = settled
+            if ci is None or ci.status != "failure":
+                return self._t3_unsat(ticket, comment, dispute, reported_round)
         qa_ids = frozenset(qa.failed) if qa is not None else frozenset()
         match self._convergence(ticket, comment, reported_round, qa_ids):
             case Repeated() as repeated:
@@ -177,7 +185,7 @@ class T3Mixin:
             case convergence:
                 ci_failure: tuple[str, ...] = ()
                 if ticket.factory.start_before_ci:
-                    gate = self._revise_ci_gate(ticket, comment, reported_round)
+                    gate = self._revise_ci_gate(ticket, comment, reported_round, settled)
                     if gate.outcome is not None:
                         return gate.outcome
                     ci_failure = gate.ci_failure
@@ -527,25 +535,30 @@ class T3Mixin:
             return f"{criterion_id} (not in the criteria)"
         return f"{criterion_id}: {text}"
 
+    def _current_revise_round(self, ticket: TrackedTicket, reported_round: int | None) -> bool:
+        state, completed = self._review_context(ticket)
+        return state in REVISE_ROUND_STATES and reported_round == completed + 1
+
     def _revise_ci_gate(
         self,
         ticket: TrackedTicket,
         comment: Comment,
         reported_round: int | None,
+        settled: CIResult | None,
     ) -> ReviseCIGate:
-        state, completed = self._review_context(ticket)
-        if state not in ("review", "awaiting-ok") or reported_round != completed + 1:
+        if not self._current_revise_round(ticket, reported_round):
             return ReviseCIGate()
         head = ticket.current_head
         assert head is not None
-        result = ticket.ci.get(head)
-        if result is None or result.status == "pending":
-            return ReviseCIGate(outcome=(False, "revise-ci-pending"))
-        if result.status == "not-run":
-            return ReviseCIGate()
-        settled = self._settled_red(ticket, comment, head, result)
-        if isinstance(settled, str):
-            return ReviseCIGate(outcome=(False, f"revise-{settled}"))
+        if settled is None:
+            result = ticket.ci.get(head)
+            if result is None or result.status == "pending":
+                return ReviseCIGate(outcome=(False, "revise-ci-pending"))
+            if result.status == "not-run":
+                return ReviseCIGate()
+            settled = self._settled_red(ticket, comment, head, result)
+            if isinstance(settled, str):
+                return ReviseCIGate(outcome=(False, f"revise-{settled}"))
         _status, count = self._record_ci_result(ticket, head, settled.status)
         if settled.status == "success":
             return ReviseCIGate()
