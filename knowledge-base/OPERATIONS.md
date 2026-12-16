@@ -60,6 +60,14 @@ and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
 health check establishes liveness only. A diagnostic threshold grants no authority
 to cancel or retry work.
 
+## Rehearse an offline QA timer migration
+
+Use the [benchmark runbook](../docs/architecture/qa-benchmark-ops.md) to plan,
+upgrade and roll back a detached copy of the user units. The [schedule tests](../tests/test_qa_benchmark_schedule.py)
+check for duplicate timers and occupied names in both directions. The host
+operator verifies live schedules and obtains separate authorization for
+installation and enablement.
+
 ## Refresh a live dashboard handler
 
 For explicitly authorized maintenance, a host administrator can run

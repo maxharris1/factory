@@ -20,6 +20,9 @@ DEFAULT_MAX_AGE_SECONDS: float = 3600.0
 REQUIRED_CAPABILITIES: tuple[str, ...] = (APP_SERVICES, FIXTURES, DATASTORE, BROWSER, ARTIFACTS)
 REQUIRED_BROWSER_SIGNALS: tuple[str, ...] = ("console", "requestfailed", "response", "weberror")
 VALID_TARGETS: tuple[str, ...] = ("live", "fixture")
+_REQUIRED_PROBES: frozenset[str] = frozenset(
+    {*REQUIRED_CAPABILITIES, *(f"browser:{signal}" for signal in REQUIRED_BROWSER_SIGNALS)}
+)
 _MANIFEST_ORIGINS_BY_TARGET: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {"live": ("dispatched",), "fixture": ("fixture", "rehearsal")}
 )
@@ -180,6 +183,7 @@ _KNOWN_FIELDS: frozenset[str] = frozenset(
         *(field.name for field in dataclasses.fields(ArmReadinessReceipt)),
         *(f"{name}.{field.name}" for name, cls in _NESTED.items() for field in dataclasses.fields(cls)),
         "env_manifest.origin",
+        "env_manifest.runner",
         *(f"env_manifest.{key}" for key in COMPARABLE_RECEIPT_KEYS),
         "receipts",
         "now",
@@ -187,6 +191,18 @@ _KNOWN_FIELDS: frozenset[str] = frozenset(
         "target",
         "expected_providers",
     }
+)
+_CROSS_ARM_FIELDS: tuple[str, ...] = (
+    "revision",
+    "fixture_digest",
+    "control",
+    "browser",
+    "reset",
+    "grading_rules_hash",
+    "limits",
+    "boot",
+    "doctor",
+    *(f"env_manifest.{key}" for key in COMPARABLE_RECEIPT_KEYS),
 )
 _KNOWN_PROVIDERS: tuple[str, ...] = (*QA_RUNNERS, "pair")
 _HOME_PATH = re.compile(r"/(?:Users|home|root)/|~/")
@@ -263,16 +279,22 @@ def _check_texts(value: object, field: str, provider: str) -> ReadinessRefusal |
     return None
 
 
-def _check_instrumentation(value: object, provider: str) -> ReadinessRefusal | None:
+def _check_measured(value: object, required: tuple[str, ...], field: str, provider: str) -> ReadinessRefusal | None:
     if value is None:
-        return _refusal("missing_field", "browser.instrumentation", provider)
+        return _refusal("missing_field", field, provider)
     if not isinstance(value, Mapping):
-        return _refusal("invalid_field", "browser.instrumentation", provider)
-    for signal in REQUIRED_BROWSER_SIGNALS:
-        status = value.get(signal)
+        return _refusal("invalid_field", field, provider)
+    for name in required:
+        status = value.get(name)
         if type(status) is not str or status != MEASURED:
-            return _refusal("capability_unverified", "browser.instrumentation", provider)
+            return _refusal("capability_unverified", field, provider)
+    if not _status_map(value):
+        return _refusal("invalid_field", field, provider)
     return None
+
+
+def _status_map(value: Mapping[object, object]) -> bool:
+    return all(type(key) is str and type(status) is str for key, status in value.items())
 
 
 def _check_true(value: object, field: str, provider: str) -> ReadinessRefusal | None:
@@ -321,9 +343,26 @@ def _check_same(field: str, values_by_provider: Mapping[str, object]) -> Readine
         return _refusal("field_mismatch", field, "pair")
     values = iter(values_by_provider.values())
     first = next(values, None)
-    if any(type(value) is not type(first) or value != first for value in values):
+    if not all(_same(first, value) for value in values):
         return _refusal("field_mismatch", field, "pair")
     return None
+
+
+def _same(left: object, right: object) -> bool:
+    if isinstance(left, Mapping) or isinstance(right, Mapping):
+        return (
+            isinstance(left, Mapping)
+            and isinstance(right, Mapping)
+            and left.keys() == right.keys()
+            and all(_same(value, right[key]) for key, value in left.items())
+        )
+    if type(left) is not type(right):
+        return False
+    if dataclasses.is_dataclass(left):
+        return all(_same(getattr(left, f.name), getattr(right, f.name)) for f in dataclasses.fields(left))
+    if isinstance(left, (tuple, list)):
+        return len(left) == len(right) and all(map(_same, left, right))
+    return left == right
 
 
 def _top_level_refusal(
@@ -413,7 +452,40 @@ def _check_origin(arm: ArmReadinessReceipt, provider: str, target: str) -> list[
             refusals.append(_refusal("missing_field", "env_manifest.origin", provider))
         elif not isinstance(manifest_origin, str) or manifest_origin not in _MANIFEST_ORIGINS_BY_TARGET[target]:
             refusals.append(_refusal("simulated_or_unknown_receipt", "env_manifest.origin", provider))
+        refusals += _check_env_manifest(manifest, provider)
     return refusals
+
+
+def _check_env_manifest(manifest: Mapping[str, object], provider: str) -> list[ReadinessRefusal]:
+    checks: list[ReadinessRefusal | None] = []
+    runner = manifest.get("runner")
+    if runner is None:
+        checks.append(_refusal("missing_field", "env_manifest.runner", provider))
+    elif type(runner) is not str or runner != provider:
+        checks.append(_refusal("invalid_provider", "env_manifest.runner", provider))
+    for flag in ("complete", "parity"):
+        checks.append(_check_true(manifest.get(flag), f"env_manifest.{flag}", provider))
+    checks.append(
+        _check_measured(manifest.get("capabilities"), REQUIRED_CAPABILITIES, "env_manifest.capabilities", provider)
+    )
+    untestable = manifest.get("untestable")
+    checks.append(_check_object(untestable, Mapping, "env_manifest.untestable", provider))
+    if isinstance(untestable, Mapping) and untestable:
+        checks.append(_refusal("capability_unverified", "env_manifest.untestable", provider))
+    checks.append(_check_missing_optional(manifest.get("missing_optional"), provider))
+    return [refusal for refusal in checks if refusal is not None]
+
+
+def _check_missing_optional(value: object, provider: str) -> ReadinessRefusal | None:
+    field = "env_manifest.missing_optional"
+    refusal = _check_object(value, Mapping, field, provider)
+    if refusal is not None:
+        return refusal
+    if any(name in _REQUIRED_PROBES for name in value):
+        return _refusal("capability_unverified", field, provider)
+    if not _status_map(value):
+        return _refusal("invalid_field", field, provider)
+    return None
 
 
 def _check_nested_arm(arm: ArmReadinessReceipt, provider: str) -> list[ReadinessRefusal]:
@@ -438,7 +510,9 @@ def _check_nested_arm(arm: ArmReadinessReceipt, provider: str) -> list[Readiness
         checks.extend(
             [
                 _check_text(arm.browser.profile, "browser.profile", provider),
-                _check_instrumentation(arm.browser.instrumentation, provider),
+                _check_measured(
+                    arm.browser.instrumentation, REQUIRED_BROWSER_SIGNALS, "browser.instrumentation", provider
+                ),
                 _check_true(arm.browser.healthy, "browser.healthy", provider),
                 _check_true(arm.browser.console_collected, "browser.console_collected", provider),
                 _check_true(arm.browser.network_collected, "browser.network_collected", provider),
@@ -495,9 +569,21 @@ def _validate_arm(
     )
 
 
-def _shared(arms: list[ArmReadinessReceipt], field: str) -> str | None:
-    values = [getattr(arm, field) for arm in arms]
-    return values[0] if values and all(value == values[0] for value in values) else None
+def _overlaps(field: str, refused: str) -> bool:
+    return field == refused or field.startswith(f"{refused}.") or refused.startswith(f"{field}.")
+
+
+def _check_cross_arm(arms: list[ArmReadinessReceipt], refusals: list[ReadinessRefusal]) -> list[ReadinessRefusal]:
+    mismatches: list[ReadinessRefusal] = []
+    for field in _CROSS_ARM_FIELDS:
+        if any(_overlaps(field, refusal.field) for refusal in refusals):
+            continue
+        section, _, key = field.partition(".")
+        values = {arm.provider: arm.env_manifest.get(key) if key else getattr(arm, section) for arm in arms}
+        mismatch = _check_same(field, values)
+        if mismatch is not None:
+            mismatches.append(mismatch)
+    return mismatches
 
 
 def check_pair_readiness(
@@ -518,14 +604,17 @@ def check_pair_readiness(
     for provider in providers:
         refusals += _validate_arm(bound[provider], provider, now=now, max_age_seconds=max_age_seconds, target=target)
 
-    capable = not refusals
     arms = [bound[provider] for provider in providers]
+    if len(arms) == len(expected_providers):
+        refusals += _check_cross_arm(arms, refusals)
+
+    capable = not refusals
     return PairReadinessReport(
         capable=capable,
         target=target,
         live_qualified=capable and target == "live",
-        revision=_shared(arms, "revision") if capable else None,
-        fixture_digest=_shared(arms, "fixture_digest") if capable else None,
+        revision=arms[0].revision if capable else None,
+        fixture_digest=arms[0].fixture_digest if capable else None,
         providers=providers,
         refusals=tuple(refusals),
     )

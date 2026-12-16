@@ -1,6 +1,6 @@
 # Offline three-arm QA evaluation
 
-[`scripts/qa_three_arm_eval.py`](../../scripts/qa_three_arm_eval.py) reconciles
+[`scripts/qa_three_arm_eval.py`](../../scripts/qa_three_arm_eval.py) reconciles and scores
 a frozen Cursor, Claude and Gemini QA cohort without opening the live database.
 Arms are profile labels, not `QA_RUNNERS`, so the two-runner
 [`AnalysisCriteria`](../../lib/qa_provider_eval.py) pair API stays unchanged.
@@ -52,7 +52,17 @@ is inclusive and is checked before `share_drift` is rounded for display. Matched
       "stream": "live",
       "requested": "gemini",
       "assigned": "cursor",
-      "attempts": [{"served": "claude", "disposition": "returned", "cost_usd": 0.8}]
+      "defect_present": true,
+      "attempts": [{
+        "served": "claude", "disposition": "returned", "cost_usd": 0.8,
+        "created_at": "2026-12-02T00:00:00Z", "returned_at": "2026-12-02T00:01:00Z",
+        "result": "FAIL", "evidence_ok": true
+      }],
+      "grade": {
+        "graded_by": "auditor", "blinded": true, "correct": true,
+        "evidence_ok": true, "detected": true, "false_findings": false,
+        "resolved_at": "2026-12-02T00:03:00Z"
+      }
     }
   ]
 }
@@ -61,6 +71,45 @@ is inclusive and is checked before `share_drift` is rounded for display. Matched
 `stream` is `live` or `control`. `served` is an arm or `null`, and a
 `returned` attempt must name one. The report includes the SHA-256 digest of
 the criteria.
+
+## Scoring each assigned arm
+
+Read `live.arms.<arm>.score` and `control.arms.<arm>.score` separately.
+Order attempts from first to last. The optional ticket grade judges the first
+attempt only. It counts when the grader was blinded and `graded_by` differs
+from **every** serving profile, including fallbacks and retries. Use the same
+profile labels throughout. The exporter must establish blinding and identities.
+
+Only a returned `PASS` or `FAIL` can earn credit. The independent grade's
+`evidence_ok` records whether proof supports the assessment. An independent
+evidence audit can also set `evidence_ok` on the attempt before a grade exists.
+Either negative check rules out credit. Omit the grade or use `null` while
+waiting for adjudication. Older cohorts with only dispositions still count
+returns and spend.
+
+Each rate includes its counts and the provider evaluator's 95% interval,
+with one cluster per ticket. Empty denominators give a `null` rate.
+
+| Metric | Numerator and denominator |
+| --- | --- |
+| `first_return` | First attempts marked `returned` / all assignments, including no-runs and timeouts |
+| `pass_rate` | First PASS verdicts / first PASS or FAIL verdicts |
+| `evidence_valid` | First verdicts with audited proof / first returns |
+| `correctness` | Correct first verdicts with valid proof and no conflict with known truth / independently graded first verdicts |
+| `detection` | Verified correct FAILs with `detected` true / assignments with `defect_present` true |
+| `clean_false_findings` | First verdicts independently flagged for one or more false findings / assignments with `defect_present` false |
+| `verified_yield` | Verified correct first verdicts / all assignments for `confirmed`. For `possible`, also count ungraded first verdicts with audited proof and no known error. |
+
+An unknown defect status contributes to neither defect nor clean counts.
+`time_to_verified_resolution` reports the count and interpolated p50 and p90
+seconds from first `created_at` to the grader's `resolved_at` among verified
+correct results with both UTC times. Missing times leave yield unchanged.
+
+`total_metered_cost` sums USD across **every** attempt on assigned tickets.
+Use `null` for absent or estimated charges. One such attempt sets `spend` to
+`unknown` and both cost measures to `null`. Otherwise divide the total by
+`verified_correct` for `cost_per_correct_eligible`. Zero verified results
+leave that ratio `null`.
 
 ## Commands
 
@@ -71,4 +120,5 @@ python3 scripts/qa_three_arm_eval.py report --cohort cohort.json --format json
 
 `--synthetic` uses `synthetic_cohort()`: 100 live tickets assigned 40/30/30
 plus one matched control per arm. It includes a fallback, a timeout, a
-retried ticket and one ticket in each fault bucket.
+retried ticket and one ticket in each fault bucket. Each live arm also has
+one audited verdict awaiting a grade.

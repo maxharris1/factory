@@ -162,6 +162,17 @@ that confirms the pinned model and matching effort setting. The
 [profile tests](../tests/test_qa_trial_profiles.py) show how a provider
 record can establish the environment while leaving the model unverified.
 
+## How do we score the three-arm QA trial?
+
+The [offline report](../docs/architecture/qa-three-arm-eval.md#scoring-each-assigned-arm)
+keeps every assignment in its original arm and scores live traffic and
+controls separately. Only a blinded grader independent of every serving
+profile can confirm a correct first verdict. An ungraded verdict with
+audited proof and no known error raises only the possible yield. All attempts
+contribute to cost per confirmed result, and one missing charge leaves cost
+unknown. The [hand-counted cases](../tests/test_qa_three_arm_eval.py) show
+why PASS rate and correctness can rank arms in opposite orders.
+
 ## What work do the two dashboard trial arms share?
 
 Run [qa_provider_trial.py](../scripts/qa_provider_trial.py) with `manifest --format json`
