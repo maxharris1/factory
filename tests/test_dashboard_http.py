@@ -8325,6 +8325,7 @@ def test_direct_qa_evidence_run_status(direct_qa: SimpleNamespace, qa_calls: dic
         _qa_row(direct_qa.where.db, None)
     elif case == "pruned":
         _qa_row(direct_qa.where.db, str(direct_qa.run), NOW)
+        shutil.rmtree(direct_qa.run)
     with _serving(direct_qa.site, direct_qa.env) as port:
         for path in (QA_PAGE, QA_SHOT, QA_LOG):
             status, headers, body = _qa_get(port, path)

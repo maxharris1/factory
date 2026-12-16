@@ -1,9 +1,10 @@
+import hashlib
 import json
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,8 +42,8 @@ def lane(name, lane_id, **fields):
     }, **fields)
 
 
-def cli(*args):
-    return subprocess.run([sys.executable, str(SCRIPT), "export", *args], capture_output=True, text=True)
+def cli(*args, mode="export"):
+    return subprocess.run([sys.executable, str(SCRIPT), mode, *args], capture_output=True)
 
 
 def export(path, limit=10, source="--fixture", until=UNTIL):
@@ -287,7 +288,7 @@ def test_export_allowlist_redacts_even_in_visible_fields_and_cli_errors(tmp_path
         assert forbidden not in encoded
     path.write_text(secret)
     proc = cli("--fixture", str(path), "--until", UNTIL)
-    assert proc.returncode and not proc.stdout and "private" not in proc.stderr
+    assert proc.returncode and not proc.stdout and b"private" not in proc.stderr
 
 
 @pytest.mark.parametrize("until,limit", [("1970-01-01T00:01:40", 1), ("1970-01-01T01:01:40+01:00", 1), (UNTIL, 0)])
@@ -351,7 +352,7 @@ def test_export_fails_closed_on_duplicate_physical_attempt(tmp_path):
     duplicate = lane("selected", "private-lane")
     path = fixture(tmp_path, jobs=[job("selected", 10)], qa_lanes=[duplicate, duplicate])
     proc = cli("--fixture", str(path), "--until", UNTIL)
-    assert proc.returncode == 2 and not proc.stdout and "private" not in proc.stderr
+    assert proc.returncode == 2 and not proc.stdout and b"private" not in proc.stderr
 
 
 def _case(
@@ -1226,13 +1227,17 @@ def _assessment(name, *, pr=101, runner=CLAUDE, result="PASS", actual="PASS", pa
                 evidence=[evidence], truth=[truth])
 
 
+def _report_inputs(tmp_path, samples):
+    rows = {key: [row for sample in samples for row in sample[key]] for key in samples[0]}
+    truth, evidence = rows.pop("truth"), rows.pop("evidence")
+    return dict(fixture=fixture(tmp_path, **rows), until=datetime.fromisoformat(UNTIL),
+                limit=100, evidence=evidence, truth=truth)
+
+
 def _score(tmp_path, *samples, effect=0.1):
     from lib.qa_provider_eval import provider_report
 
-    rows = {key: [row for sample in samples for row in sample[key]] for key in samples[0]}
-    truth, evidence = rows.pop("truth"), rows.pop("evidence")
-    return provider_report(fixture=fixture(tmp_path, **rows), until=datetime.fromisoformat(UNTIL),
-                           limit=100, evidence=evidence, truth=truth, min_useful_effect=effect)
+    return provider_report(**_report_inputs(tmp_path, samples), min_useful_effect=effect)
 
 
 @pytest.mark.parametrize("pr,original,failure", [
@@ -1351,7 +1356,7 @@ def test_mde_checks_effect_against_uncertainty_without_selecting_a_provider(tmp_
     small = _score(tmp_path, samples[0], samples[-1]).effects[0]
     assert small.metric == "accuracy" and small.delta == 1 and not small.clears_minimum
     report = _score(tmp_path, *samples, effect=0.5)
-    accuracy, reliability, validity = report.effects
+    accuracy, reliability, validity, verified = report.effects
     assert (accuracy.left, accuracy.right, accuracy.delta) == (CLAUDE, CURSOR, 1)
     assert accuracy.low > report.min_useful_effect and accuracy.clears_minimum
     assert not reliability.clears_minimum and not validity.clears_minimum
@@ -1398,6 +1403,22 @@ def test_metrics_keep_assigned_cohort_and_reject_fallback_self_grading(tmp_path)
     assert report.providers[CURSOR].outcomes == {"unscored": 1}
 
 
+def _insert_assessment(db, sample):
+    assignment = sample["jobs"][0]
+    rows = {
+        "jobs": dict(assignment, dedupe_key="qa", recipient="qa", source_comment_id="private",
+                     timeout_seconds=900, generation=1, last_activity_at=98),
+        "qa_runs": dict(sample["qa_runs"][0], repo=assignment["repo"], ticket_id=assignment["ticket_id"],
+                        arm="primary"),
+        "qa_lanes": dict(sample["qa_lanes"][0], run_id=sample["qa_runs"][0]["run_id"], lane_no=1,
+                         scenarios='["qa-1"]', commit_sha=assignment["head"], base_commit="b" * 40),
+    }
+    for table, row in rows.items():
+        values = [json.dumps(v) if isinstance(v, dict) else v for v in row.values()]
+        db.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})", values)
+    db.commit()
+
+
 def test_metrics_sqlite_and_fixture_use_same_frozen_measurements(tmp_path):
     from lib.qa_provider_eval import provider_report
     from tests.dashboard_test_support import add_telemetry
@@ -1406,17 +1427,8 @@ def test_metrics_sqlite_and_fixture_use_same_frozen_measurements(tmp_path):
     expected = _score(tmp_path, sample)
     path = tmp_path / "frozen.db"
     make_db(path)
-    sample["jobs"][0].update(dedupe_key="qa", recipient="qa", source_comment_id="private",
-                             timeout_seconds=900, generation=1, last_activity_at=98)
-    sample["qa_runs"][0].update(repo="org/app", ticket_id="101", arm="primary")
-    sample["qa_lanes"][0].update(run_id="run-job", lane_no=1, scenarios='["qa-1"]',
-                                 commit_sha="a" * 40, base_commit="b" * 40)
     with closing(sqlite3.connect(path)) as db:
-        for table in ("jobs", "qa_runs", "qa_lanes"):
-            row = sample[table][0]
-            values = [json.dumps(v) if isinstance(v, dict) else v for v in row.values()]
-            db.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})", values)
-        db.commit()
+        _insert_assessment(db, sample)
     add_telemetry(path, **sample["job_telemetry"][0])
     before = path.read_bytes()
     report = provider_report(db=path, until=datetime.fromisoformat(UNTIL), limit=100, min_useful_effect=0.1,
@@ -1451,3 +1463,1150 @@ def test_metrics_unreported_launch_counts_but_ambiguous_attempt_and_launch_stay_
     assert (score.first_return.successes, score.first_return.total) == (0, 1)
     assert score.no_result_minutes == 9 / 60 and score.accuracy.rate is None
     assert report.excluded == {"unreported": 1, "unknown-launch": 1, "conflicting-attempt": 1}
+
+
+def _pairs(n, *, claude="PASS", cursor="PASS", truth="PASS", attempt=1, swap=False, start=0):
+    rules, cases = _rules(), (_case(),)
+    runners = ((CLAUDE, claude), (CURSOR, cursor))
+    candidates = []
+    for i in range(start, start + n):
+        arms = runners[::-1] if swap and i % 2 else runners
+        for arm, (runner, result) in zip(("primary", "shootout"), arms):
+            candidates.append(_candidate(ticket_id=str(i), runner=runner, arm=arm, result=result, attempt=attempt,
+                                         cases=cases, grading_rules=rules, truth_result=truth))
+    return candidates
+
+
+def _paired(*groups, effect=0.1, left=CLAUDE, right=CURSOR):
+    from lib.qa_provider_eval import compare_matched_pairs, compare_paired
+
+    return compare_paired(compare_matched_pairs([c for group in groups for c in group]), left, right, effect)
+
+
+def _unpaired(tmp_path, *samples, left=CLAUDE, right=CURSOR, effect=0.1):
+    from lib.qa_provider_eval import compare_unpaired
+
+    return compare_unpaired(_score(tmp_path, *samples, effect=effect), left, right)
+
+
+def _randomized(seed=5979, *, prs=40, cursor_wrong=1.0):
+    import random
+
+    rng = random.Random(seed)
+    samples = []
+    for pr in range(prs):
+        runner = rng.choice((CLAUDE, CURSOR))
+        wrong = runner == CURSOR and rng.random() < cursor_wrong
+        samples.append(_assessment(f"{runner}-{pr}", pr=pr, runner=runner, actual="FAIL" if wrong else "PASS"))
+    return samples
+
+
+def test_paired_positive_control_finds_accuracy_difference_and_mirrors_under_relabel():
+    verdict = _paired(_pairs(40, cursor="FAIL"))
+    assert (verdict.design, verdict.verdict, verdict.favors, verdict.reasons) == ("paired", "difference", CLAUDE, ())
+    mirrored = _paired(_pairs(40, cursor="FAIL"), left=CURSOR, right=CLAUDE)
+    assert (mirrored.verdict, mirrored.favors) == ("difference", CLAUDE)
+    assert mirrored.effects[0].delta == -verdict.effects[0].delta
+    equal = _paired(_pairs(20), effect=0.2)
+    assert (equal.verdict, equal.favors) == ("equivalent", None)
+
+
+def test_paired_provider_swaps_between_arms_cannot_change_the_verdict():
+    fixed = _paired(_pairs(40, cursor="FAIL"))
+    swapped = _paired(_pairs(40, cursor="FAIL", swap=True))
+    assert swapped == fixed and fixed.favors == CLAUDE
+    same_provider = [replace(c, runner=CLAUDE) for c in _pairs(40, cursor="FAIL")]
+    assert _paired(same_provider).reasons == ("no-overlap",)
+
+
+def test_paired_one_sided_traffic_and_two_blocked_arms_are_inconclusive():
+    one_sided = [c for c in _pairs(20, cursor="FAIL") if c.runner == CLAUDE]
+    assert (_paired(one_sided).verdict, _paired(one_sided).reasons) == ("inconclusive", ("no-overlap",))
+    blocked = _pairs(40, claude="BLOCKED", cursor="BLOCKED", truth=None)
+    decisive = _pairs(1, cursor="FAIL", start=40)
+    verdict = _paired(blocked, decisive)
+    assert (verdict.verdict, verdict.favors, verdict.reasons) == ("inconclusive", None, ("imprecise",))
+
+
+def test_paired_later_retries_cannot_supply_a_win():
+    blocked = _pairs(20, cursor="BLOCKED", truth=None)
+    retried = _pairs(40, cursor="FAIL", attempt=2)
+    assert _paired(blocked, retried).reasons == ("no-overlap",)
+    counted = [replace(c, attempt=1) for c in retried]
+    assert _paired(counted).favors == CLAUDE
+
+
+def test_paired_rulings_by_either_participant_cannot_supply_shared_truth():
+    rows = _pairs(40, cursor="FAIL", truth=None)
+    for judge in (CLAUDE, CURSOR):
+        ruled = [replace(c, ruling="wrong", ruled_by=judge) if c.runner == CURSOR else c for c in rows]
+        assert _paired(ruled).reasons == ("no-overlap",)
+    independent = [replace(c, ruling="wrong", ruled_by="operator") if c.runner == CURSOR else c for c in rows]
+    assert _paired(independent).favors == CLAUDE
+
+
+def test_paired_participant_ruling_keeps_the_independent_truth_it_travels_with():
+    rows = _pairs(40, cursor="FAIL", truth=None)
+    conflicting = [
+        replace(c, truth_result="FAIL", ruling="wrong", ruled_by=CURSOR) if c.runner == CLAUDE
+        else replace(c, truth_result="PASS")
+        for c in rows
+    ]
+    assert _paired(conflicting).reasons == ("no-overlap",)
+    sole = [replace(c, truth_result="PASS", ruling="right", ruled_by=CLAUDE) if c.runner == CLAUDE else c for c in rows]
+    assert _paired(sole).favors == CLAUDE
+
+
+def test_paired_ambiguous_truth_and_pr_clustered_precision_are_inconclusive():
+    unknown = _pairs(20, cursor="FAIL", truth=None)
+    assert _paired(unknown).reasons == ("no-overlap",)
+    conflicting = [replace(c, truth_result="FAIL" if c.runner == CURSOR else "PASS") for c in _pairs(20, cursor="FAIL")]
+    assert _paired(conflicting).reasons == ("no-overlap",)
+    clustered = [replace(c, ticket_id=str(int(c.ticket_id) % 2), round=int(c.ticket_id) + 1)
+                 for c in _pairs(20, cursor="FAIL")]
+    verdict = _paired(clustered)
+    assert (verdict.verdict, verdict.reasons) == ("inconclusive", ("imprecise",))
+    assert _paired(_pairs(3, cursor="FAIL")).reasons == ("imprecise",)
+
+
+def test_unpaired_randomized_positive_control_and_equivalence(tmp_path):
+    verdict = _unpaired(tmp_path, *_randomized(prs=90))
+    assert (verdict.design, verdict.verdict, verdict.favors, verdict.reasons) == ("unpaired", "difference", CLAUDE, ())
+    assert _unpaired(tmp_path, *_randomized(cursor_wrong=0), effect=0.25).verdict == "equivalent"
+
+
+def test_unpaired_one_sided_traffic_and_ambiguous_truth_are_inconclusive(tmp_path):
+    one_sided = [_assessment(str(pr), pr=pr) for pr in range(40)]
+    assert _unpaired(tmp_path, *one_sided).reasons == ("no-overlap",)
+    ambiguous = _randomized()
+    for sample in ambiguous:
+        sample["truth"].append(replace(sample["truth"][0], result="FAIL" if sample["truth"][0].result == "PASS"
+                                       else "PASS"))
+    assert _unpaired(tmp_path, *ambiguous).reasons == ("no-overlap",)
+
+
+def test_unpaired_provider_swap_and_unrandomized_assignment_cannot_win(tmp_path):
+    swapped = _randomized()
+    selected = swapped[0]["jobs"][0]["detail"]["assignment"]["selected"]
+    selected["runner"] = CURSOR if selected["runner"] == CLAUDE else CLAUDE
+    verdict = _unpaired(tmp_path, *swapped)
+    assert (verdict.verdict, verdict.favors, verdict.reasons) == ("inconclusive", None, ("provider-swap",))
+    legacy = _randomized()
+    for sample in legacy:
+        del sample["jobs"][0]["detail"]["assignment"]
+    verdict = _unpaired(tmp_path, *legacy)
+    assert (verdict.verdict, verdict.reasons) == ("inconclusive", ("unrandomized",))
+
+
+def test_unpaired_later_retries_cannot_supply_a_win(tmp_path):
+    first = [_assessment(f"{runner}-{pr}", pr=pr, runner=runner, actual="FAIL" if pr // 2 % 2 else "PASS")
+             for pr, runner in enumerate([CLAUDE, CURSOR] * 20)]
+    retries = [_assessment(f"retry-{pr}", pr=pr, attempt=2, created=30) for pr in range(40, 120)]
+    assert _unpaired(tmp_path, *first, *retries).verdict != "difference"
+    for sample in retries:
+        sample["jobs"][0]["attempt"] = sample["qa_runs"][0]["attempt"] = 1
+    assert _unpaired(tmp_path, *first, *retries).favors == CLAUDE
+
+
+def test_unpaired_lane_retries_cannot_supply_a_win(tmp_path):
+    samples = _randomized()
+    for sample in samples:
+        first = sample["qa_lanes"][0]
+        if first["runner"] == CLAUDE:
+            first.update(state="dropped", reason="wrong-method")
+            sample["qa_lanes"].append(dict(first, lane_id=first["lane_id"] + "-retry", attempt=2, state="reported", reason=None,
+                                           started_at=91, finished_at=96))
+    report = _score(tmp_path, *samples)
+    claude = report.providers[CLAUDE]
+    assert claude.lane_retries == claude.first_return.total > 0
+    assert claude.accuracy.total == 0 and report.excluded["lane-retry"] == claude.lane_retries
+    verdict = _unpaired(tmp_path, *samples)
+    assert (verdict.verdict, verdict.favors, verdict.reasons) == ("inconclusive", None, ("no-overlap",))
+
+
+def test_unpaired_uneven_scenario_difficulty_never_decides_from_pooled_rate(tmp_path):
+    easy = [_assessment(f"easy-{pr}", pr=pr, passes="Banner shows Saved") for pr in range(20)]
+    hard = [_assessment(f"hard-{pr}", pr=100 + pr, runner=CURSOR, passes="Fallback succeeds", actual="FAIL")
+            for pr in range(20)]
+    report = _score(tmp_path, *easy, *hard)
+    assert report.effects[0].metric == "accuracy" and report.effects[0].clears_minimum
+    assert _unpaired(tmp_path, *easy, *hard).reasons == ("no-overlap",)
+    sparse = [_assessment(f"easy-cursor-{pr}", pr=200 + pr, runner=CURSOR) for pr in range(2)]
+    sparse += [_assessment(f"hard-claude-{pr}", pr=300 + pr, passes="Fallback succeeds", actual="FAIL")
+               for pr in range(2)]
+    assert _score(tmp_path, *easy, *hard, *sparse).effects[0].clears_minimum
+    verdict = _unpaired(tmp_path, *easy, *hard, *sparse)
+    assert (verdict.verdict, verdict.reasons) == ("inconclusive", ("imprecise",))
+
+
+def test_unpaired_fast_but_inaccurate_provider_cannot_win(tmp_path):
+    fast = [_assessment(f"fast-{pr}", pr=pr, runner=CURSOR, created=90, actual="FAIL") for pr in range(40)]
+    slow = [_assessment(f"slow-{pr}", pr=100 + pr, created=10) for pr in range(40)]
+    report = _score(tmp_path, *fast, *slow)
+    assert report.providers[CURSOR].p90_seconds < report.providers[CLAUDE].p50_seconds
+    assert _unpaired(tmp_path, *fast, *slow).favors == CLAUDE
+    quick = [_assessment(f"quick-{pr}", pr=pr, runner=CURSOR, created=90) for pr in range(2)]
+    assert _unpaired(tmp_path, *quick, *slow[:2]).verdict == "inconclusive"
+
+
+def test_comparison_rejects_identical_providers_and_invalid_effect():
+    from lib.qa_provider_eval import compare_matched_pairs, compare_paired
+
+    with pytest.raises(ValueError):
+        compare_paired(compare_matched_pairs(_pairs(2)), CLAUDE, CLAUDE, 0.1)
+    with pytest.raises(ValueError):
+        compare_paired(compare_matched_pairs(_pairs(2)), CLAUDE, CURSOR, 0)
+
+
+def _criteria(**changes):
+    return {
+        "frozen_at": "2026-12-01T00:00:00Z", "baseline": CLAUDE, "exploration": CURSOR,
+        "min_reliability": 0.85, "min_accuracy": 0.9, "noninferiority_margin": 0.03,
+        "min_useful_effect": 0.1, "alpha": 0.05, "power": 0.8, "icc": 0.2,
+        "mean_cluster_size": 4, "baseline_reliability": 0.8, "baseline_accuracy": 0.9,
+        **changes,
+    }
+
+
+def test_criteria_digest_is_canonical_and_binds_every_field():
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping
+
+    raw = _criteria()
+    frozen = criteria_from_mapping(raw)
+    digest = criteria_digest(frozen)
+    assert digest == "dcd11c93c16e41e5674a08c38a9a56abb46d4c5690e51898bea4b8e9a54b83f8"
+    equivalent = _criteria(mean_cluster_size=4.0, frozen_at="2026-12-01T00:00:00+00:00")
+    assert criteria_digest(criteria_from_mapping(dict(reversed(equivalent.items())))) == digest
+    alternatives = {"frozen_at": UNTIL, "baseline": "local-docker", "exploration": "local-docker"}
+    for key, value in raw.items():
+        changed = alternatives[key] if key in alternatives else value + 0.01
+        assert criteria_digest(replace(frozen, **{key: changed})) != digest
+    with pytest.raises(FrozenInstanceError):
+        frozen.alpha = 0.1
+
+
+@pytest.mark.parametrize("changes", [
+    {"unknown": 1}, {"frozen_at": None}, {"frozen_at": "2026-12-01T00:00:00"},
+    {"frozen_at": "2026-12-01T01:00:00+01:00"}, {"baseline": CURSOR}, {"exploration": "unknown"},
+    {"min_accuracy": 1}, {"min_reliability": 0}, {"noninferiority_margin": -0.1},
+    {"min_useful_effect": 0}, {"alpha": "0.05"}, {"power": float("nan")},
+    {"baseline_accuracy": 1.1}, {"baseline_reliability": False}, {"icc": -0.1}, {"icc": 1.1},
+    {"icc": True}, {"mean_cluster_size": 0.9}, {"mean_cluster_size": float("inf")},
+    {"mean_cluster_size": 10**400}, {"min_useful_effect": 0.85},
+])
+def test_criteria_reject_invalid_fields(changes):
+    from lib.qa_provider_eval import criteria_from_mapping
+
+    with pytest.raises(ValueError):
+        criteria_from_mapping(_criteria(**changes))
+
+
+def test_criteria_require_complete_mapping():
+    from lib.qa_provider_eval import criteria_from_mapping
+
+    incomplete = _criteria()
+    del incomplete["alpha"]
+    for raw in (None, [], incomplete):
+        with pytest.raises(ValueError):
+            criteria_from_mapping(raw)
+
+
+def test_budget_matches_hand_computed_values_and_grows_with_icc():
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping, prospective_sample_budget
+
+    criteria = criteria_from_mapping(_criteria())
+    budget = prospective_sample_budget(criteria)
+    assert budget.criteria_digest == criteria_digest(criteria)
+    assert budget.design_effect == pytest.approx(1.6)
+    assert (budget.first_return.assignments_per_arm, budget.first_return.prs_per_arm) == (470, 118)
+    assert (budget.accuracy.assignments_per_arm, budget.accuracy.prs_per_arm) == (319, 80)
+    assert (budget.assignments_per_arm, budget.prs_per_arm) == (470, 118)
+    with pytest.raises(FrozenInstanceError):
+        budget.prs_per_arm = 1
+
+    independent = prospective_sample_budget(replace(criteria, icc=0))
+    single = prospective_sample_budget(replace(criteria, mean_cluster_size=1))
+    correlated = prospective_sample_budget(replace(criteria, icc=1))
+    assert independent.assignments_per_arm == single.assignments_per_arm == single.prs_per_arm == 294
+    assert independent.prs_per_arm == 74 < budget.prs_per_arm < correlated.prs_per_arm == 294
+    assert prospective_sample_budget(replace(criteria, mean_cluster_size=5)).assignments_per_arm > 470
+    assert prospective_sample_budget(replace(criteria, baseline_reliability=0.2)).first_return == budget.first_return
+    assert prospective_sample_budget(replace(criteria, power=0.9)).prs_per_arm > 118
+    assert prospective_sample_budget(replace(criteria, alpha=0.01)).prs_per_arm > 118
+    harder = prospective_sample_budget(replace(criteria, baseline_accuracy=0.5))
+    assert harder.assignments_per_arm == harder.accuracy.assignments_per_arm == 620
+    assert harder.prs_per_arm == 155
+
+
+@pytest.mark.parametrize("changes", [{"min_useful_effect": 1e-200}, {"mean_cluster_size": 1e308}])
+def test_budget_rejects_unrepresentable_counts(changes):
+    from lib.qa_provider_eval import criteria_from_mapping, prospective_sample_budget
+
+    with pytest.raises(ValueError):
+        prospective_sample_budget(criteria_from_mapping(_criteria(**changes)))
+
+
+def test_budget_replay_preserves_source(tmp_path):
+    from lib.qa_provider_eval import criteria_from_mapping, prospective_sample_budget
+
+    source = tmp_path / "criteria.json"
+    source.write_text(json.dumps(_criteria()))
+    before = source.read_bytes(), source.stat().st_mtime_ns
+
+    def replay():
+        raw = json.loads(source.read_bytes())
+        budget = prospective_sample_budget(criteria_from_mapping(raw))
+        assert raw == _criteria()
+        return json.dumps(asdict(budget), sort_keys=True)
+
+    assert replay() == replay()
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == before
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def _exploration_criteria(**changes):
+    from lib.qa_provider_eval import criteria_from_mapping
+
+    raw = _criteria(frozen_at="1970-01-01T00:00:19Z", min_accuracy=0.85, noninferiority_margin=0.15,
+                    min_useful_effect=0.4, mean_cluster_size=1)
+    return criteria_from_mapping(raw | changes)
+
+
+def _exploration_samples():
+    return [_assessment(f"{runner}-{pr}", runner=runner, pr=pr, created=20 + pr)
+            for runner in (CLAUDE, CURSOR) for pr in range(1, 24)]
+
+
+def test_exploration_rule_requires_prospective_matching_criteria(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    samples = _exploration_samples()
+    samples[-1]["jobs"][0]["created_at"] = 20
+    excluded = _assessment("never-launched", created=10)
+    excluded["qa_lanes"].clear()
+    report = _score(tmp_path, excluded, *samples, effect=0.4)
+    criteria = _exploration_criteria()
+    digest = criteria_digest(criteria)
+    assert report.first_created_at == 20
+    assert evaluate_exploration_retention(report, criteria, frozen_digest=digest).decision == "retain-exploration"
+
+    for second in (20, 21):
+        late = replace(criteria, frozen_at=f"1970-01-01T00:00:{second}Z")
+        result = evaluate_exploration_retention(report, late, frozen_digest=criteria_digest(late))
+        assert (result.decision, result.reasons) == ("inconclusive", ("criteria-after-collection",))
+
+    swapped = replace(criteria, min_accuracy=0.8)
+    result = evaluate_exploration_retention(report, swapped, frozen_digest=digest)
+    assert (result.decision, result.reasons) == ("inconclusive", ("criteria-mismatch",))
+    assert result.criteria_digest == criteria_digest(swapped) == result.budget.criteria_digest
+    changed = replace(report, min_useful_effect=0.5)
+    result = evaluate_exploration_retention(changed, criteria, frozen_digest=digest)
+    assert (result.decision, result.reasons) == ("inconclusive", ("criteria-mismatch",))
+
+
+def test_exploration_rule_retains_only_after_both_thresholds_clear(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    report = _score(tmp_path, *_exploration_samples(), effect=0.4)
+    low = report.providers[CURSOR].accuracy.low
+    for changes in ({"min_accuracy": 0.9}, {"min_reliability": 0.9}, {"noninferiority_margin": 0.1}):
+        criteria = _exploration_criteria(**changes)
+        result = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        assert (result.decision, result.reasons) == ("inconclusive", ("imprecise",))
+
+    boundary = _exploration_criteria(min_accuracy=low, min_reliability=low, noninferiority_margin=1 - low)
+    result = evaluate_exploration_retention(report, boundary, frozen_digest=criteria_digest(boundary))
+    assert (result.decision, result.reasons) == ("retain-exploration", ())
+    assert result.budget.prs_per_arm == 23
+    assert result.observed == {runner: {"first_return": 23, "accuracy": 23} for runner in (CLAUDE, CURSOR)}
+
+
+@pytest.mark.parametrize("metric", ["first_return", "accuracy"])
+def test_exploration_rule_holds_for_clear_absolute_or_relative_failure(tmp_path, metric):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    samples = _exploration_samples()
+    if metric == "first_return":
+        samples.extend(_assessment(f"blocked-{pr}", runner=CURSOR, pr=pr, result="BLOCKED") for pr in range(24, 70))
+    else:
+        for sample in samples[23:]:
+            sample["truth"][0] = replace(sample["truth"][0], result="FAIL")
+    report = _score(tmp_path, *samples, effect=0.4)
+    for criteria in (_exploration_criteria(noninferiority_margin=0.99),
+                     _exploration_criteria(min_reliability=0.01, min_accuracy=0.01)):
+        result = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        assert result.decision == "hold-exploration"
+        reversed_arms = replace(criteria, baseline=CURSOR, exploration=CLAUDE)
+        result = evaluate_exploration_retention(report, reversed_arms, frozen_digest=criteria_digest(reversed_arms))
+        assert result.decision == "retain-exploration"
+
+
+@pytest.mark.parametrize("index", [0, -1])
+def test_exploration_rule_requires_scored_prs_in_each_arm(tmp_path, index):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    criteria = _exploration_criteria()
+    samples = _exploration_samples()
+    samples[index]["truth"].clear()
+    runner = samples[index]["jobs"][0]["detail"]["runner"]
+    samples.append(_assessment("repeat", runner=runner, pr=2))
+    report = _score(tmp_path, *samples, effect=0.4)
+    assert report.providers[runner].accuracy.total == 23
+    result = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+    assert (result.decision, result.reasons) == ("inconclusive", ("under-budget",))
+    assert result.observed[runner] == {"first_return": 23, "accuracy": 22}
+
+
+def test_exploration_rule_needs_both_providers_and_independent_truth(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention
+
+    criteria = _exploration_criteria()
+    samples = _exploration_samples()
+    for sample in samples:
+        sample["truth"].clear()
+    for group in (samples, _exploration_samples()[:23]):
+        report = _score(tmp_path, *group, effect=0.4)
+        result = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        assert (result.decision, result.reasons) == ("inconclusive", ("no-traffic",))
+
+
+def test_exploration_rule_deterministic_replay_no_writes(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, evaluate_exploration_retention, provider_report, render
+
+    criteria = _exploration_criteria()
+    digest = criteria_digest(criteria)
+    inputs = _report_inputs(tmp_path, _exploration_samples())
+    path = inputs["fixture"]
+    before = path.read_bytes(), path.stat().st_mtime_ns
+
+    def replay():
+        report = provider_report(**inputs, min_useful_effect=criteria.min_useful_effect)
+        original = render(report)
+        result = evaluate_exploration_retention(report, criteria, frozen_digest=digest)
+        assert render(report) == original
+        assert set(asdict(result)) == {"decision", "reasons", "criteria_digest", "budget", "observed"}
+        return json.dumps(asdict(result), sort_keys=True, allow_nan=False)
+
+    assert replay() == replay()
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def _cli_files(tmp_path, samples):
+    inputs = _report_inputs(tmp_path, samples)
+    criteria = tmp_path / "criteria.json"
+    criteria.write_text(json.dumps(asdict(_exploration_criteria())))
+    for name in ("truth", "evidence"):
+        (tmp_path / f"{name}.json").write_text(json.dumps([asdict(row) for row in inputs[name]]))
+    args = ("--criteria", criteria, "--until", UNTIL, "--truth", tmp_path / "truth.json",
+            "--evidence", tmp_path / "evidence.json", "--format", "json")
+    return inputs["fixture"], args
+
+
+def _cli_output(mode, *args):
+    proc = cli(*args, mode=mode)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == redact(proc.stdout.decode()).encode()
+    return proc.stdout
+
+
+def test_cli_report_and_budget_json(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, prospective_sample_budget
+
+    samples = _exploration_samples()
+    samples[-1] = _assessment("private-run", pr=23, runner=CURSOR, result="FAIL", actual="FAIL")
+    path, args = _cli_files(tmp_path, samples)
+    criteria = _exploration_criteria()
+    budget = json.loads(_cli_output("budget", "--criteria", tmp_path / "criteria.json", "--format", "json"))
+    digest = budget["criteria_digest"]
+    assert digest.replace(":", "") == criteria_digest(criteria)
+    assert budget == asdict(prospective_sample_budget(criteria)) | {"criteria_digest": digest}
+
+    def report(*extra):
+        output = _cli_output("report", "--fixture", path, *args, *extra)
+        assert b"private" not in output and b"operator" not in output and b"org/app" not in output
+        return json.loads(output)
+
+    data = report("--frozen-digest", digest)
+    assert data == report() == report("--frozen-digest", criteria_digest(criteria))
+    assert data["criteria"] == asdict(criteria)
+    assert data["criteria_digest"] == data["exploration"]["criteria_digest"] == digest
+    assert data["budget"] == data["exploration"]["budget"] == budget
+    assert data["report"]["providers"][CURSOR]["outcomes"]["true_fail"] == 1
+    assert data["exploration"]["decision"] == "retain-exploration"
+    empty = json.loads(_cli_output("report", "--fixture", path, "--until", UNTIL,
+                                   "--criteria", tmp_path / "criteria.json"))
+    assert empty["exploration"]["reasons"] == ["no-traffic"]
+    override = report("--min-useful-effect", "0.3")
+    (tmp_path / "criteria.json").write_text(json.dumps(asdict(replace(criteria, min_accuracy=0.8))))
+    for changed in (override, report("--frozen-digest", digest)):
+        assert changed["exploration"]["decision"] == "inconclusive"
+        assert changed["exploration"]["reasons"] == ["criteria-mismatch"]
+
+
+def test_cli_report_holds_exploration_despite_all_passes(tmp_path):
+    samples = _exploration_samples()
+    for sample in samples:
+        if sample["evidence"][0].runner == CURSOR:
+            sample["truth"][0] = replace(sample["truth"][0], result="FAIL")
+    path, args = _cli_files(tmp_path, samples)
+    data = json.loads(_cli_output("report", "--fixture", path, *args))
+    assert data["report"]["providers"][CURSOR]["outcomes"]["miss"] == 23
+    assert data["exploration"]["decision"] == "hold-exploration"
+    assert "accuracy-below-floor" in data["exploration"]["reasons"]
+
+
+@pytest.mark.parametrize("name", ["criteria", "truth", "evidence"])
+def test_cli_report_rejects_invalid_inputs_privately(tmp_path, name):
+    path, args = _cli_files(tmp_path, [_assessment("job")])
+    file = tmp_path / f"{name}.json"
+    raw = json.loads(file.read_text())
+    row = raw if name == "criteria" else raw[0]
+    secret = "Bearer private-value"
+    row[{"criteria": "baseline", "truth": "judged_by", "evidence": "runner"}[name]] = secret
+    for content in (secret, json.dumps(raw)):
+        file.write_text(content)
+        proc = cli("--fixture", path, *args, mode="report")
+        assert proc.returncode == 2 and not proc.stdout and b"private" not in proc.stderr
+
+
+def test_cli_report_deterministic_replay(tmp_path):
+    from tests.dashboard_test_support import add_telemetry
+
+    sample = _assessment("job", result="FAIL", actual="FAIL", cost=2.5)
+    path, args = _cli_files(tmp_path, [sample])
+    db_path = tmp_path / "snapshot.db"
+    make_db(db_path)
+    with closing(sqlite3.connect(db_path)) as db:
+        _insert_assessment(db, sample)
+    add_telemetry(db_path, **sample["job_telemetry"][0])
+    first = _cli_output("report", "--db", db_path, *args)
+    assert first == _cli_output("report", "--db", db_path, *args)
+    assert first == _cli_output("report", "--fixture", path, *args)
+    assert json.loads(first)["report"]["providers"][CLAUDE]["cost_per_correct_usd"] == 2.5
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_cli_no_writes_to_source(tmp_path, journal):
+    sample = _assessment("job")
+    path, args = _cli_files(tmp_path, [sample])
+    db_path = tmp_path / "snapshot.db"
+    make_db(db_path)
+
+    def snapshot():
+        return {p.name: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_size, p.stat().st_mtime_ns)
+                for p in tmp_path.iterdir()}
+
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute(f"PRAGMA journal_mode={journal}").fetchone()[0] == journal.lower()
+        _insert_assessment(db, sample)
+        if journal == "WAL":
+            for suffix in ("-wal", "-shm"):
+                assert Path(f"{db_path}{suffix}").stat().st_size > 0
+        before = snapshot()
+        for source, file in (("--db", db_path), ("--fixture", path)):
+            assert export(file, source=source)["jobs"]
+            assert snapshot() == before
+            result = json.loads(_cli_output("report", source, file, *args))
+            assert result["report"]["providers"][CLAUDE]["accuracy"]["successes"] == 1
+            assert snapshot() == before
+        _cli_output("budget", "--criteria", tmp_path / "criteria.json")
+        assert snapshot() == before
+
+
+def test_cli_report_loaders_preserve_run_and_audit_identity():
+    from lib.qa_audit import Gap
+    from lib.qa_provider_eval import evidence_from_rows, truth_from_rows
+
+    sample = _assessment("MixedCase", result="FAIL")
+    audit = sample["evidence"][0]
+    ruling = sample["truth"][0]
+    identity = asdict(audit.identity) | {"repo": " ORG/APP ", "head": "A" * 40, "base_commit": "B" * 40}
+    assert truth_from_rows([asdict(ruling) | {"identity": identity}])[0] == ruling
+    assert evidence_from_rows([asdict(audit) | {"identity": identity}])[0] == audit
+    gap = Gap("head-moved", None, 1, "private detail")
+    moved = {"identity": identity | {"current_head": "C" * 40}, "audit": [asdict(gap)],
+             "scenarios": {"qa-1": None}, "result": None}
+    loaded = evidence_from_rows([asdict(audit) | moved])[0]
+    assert loaded.identity.current_head == "c" * 40 and loaded.moved
+    assert loaded.gaps == (gap,) and loaded.scenarios == {"qa-1": None}
+    unknown = asdict(ruling) | {"result": None, "in_assigned_scope": None}
+    del unknown["case_hash"]
+    assert truth_from_rows([unknown])[0] == replace(ruling, result=None, case_hash=None, in_assigned_scope=None)
+
+
+def test_cli_report_loaders_reject_malformed_rows():
+    from lib.qa_provider_eval import evidence_from_rows, truth_from_rows
+
+    sample = _assessment("job", result="FAIL")
+    evidence = asdict(sample["evidence"][0])
+    truth = asdict(sample["truth"][0])
+    for load, row in ((evidence_from_rows, evidence), (truth_from_rows, truth)):
+        for invalid in (row, [None], [{}], [row | {"extra": 1}], [row | {"identity": {}}],
+                        [row | {"identity": row["identity"] | {"extra": 1}}]):
+            with pytest.raises(ValueError):
+                load(invalid)
+    for field, invalid in (("scenario_id", " "), ("case_hash", ""), ("judged_by", None), ("result", "BLOCKED"),
+                           ("judged_at", True), ("judged_at", float("inf")), ("in_assigned_scope", 1)):
+        with pytest.raises(ValueError):
+            truth_from_rows([truth | {field: invalid}])
+    attribution = evidence["scenarios"]["qa-1"]
+    gap = {"kind": "scenario-missing", "lane": None, "scenario": "qa-1", "detail": "missing"}
+    for invalid in ({"result": "verified"}, {"runner": ""}, {"scenarios": []}, {"scenarios": {"": None}},
+                    {"audit": "ok"}, {"audit": [{}]}, {"audit": [gap | {"kind": "unknown"}]},
+                    {"audit": [gap | {"lane": True}]}):
+        with pytest.raises(ValueError):
+            evidence_from_rows([evidence | invalid])
+    for invalid in ("PASS", {}, attribution | {"cause": "bad"}, attribution | {"role": "bad"},
+                    attribution | {"observation": None}, attribution | {"extra": 1}):
+        with pytest.raises(ValueError):
+            evidence_from_rows([evidence | {"scenarios": {"qa-1": invalid}}])
+
+
+def test_non_provider_outcomes_separate_labels_from_provider_failures(tmp_path):
+    from lib.qa_provider_eval import provider_report
+
+    passed = _assessment("passed", pr=1)
+    blocked = _assessment("blocked", pr=2, result="BLOCKED")
+    blocked["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+    unreported = _assessment("unreported", pr=3)
+    unreported["qa_runs"].clear()
+    unreported["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=82)
+
+    cancel_no_lanes = _assessment("cancel-no-lanes", pr=4)
+    cancel_no_lanes["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_no_lanes["qa_lanes"].clear()
+
+    cancel_pending_head = _assessment("cancel-pending-head", pr=5)
+    cancel_pending_head["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_pending_head["qa_lanes"][0].pop("agent_id")
+    cancel_pending_head["qa_lanes"][0].update(state="cancelled", launch_called_at=None)
+
+    cancel_base_only = _assessment("cancel-base-only", pr=6)
+    cancel_base_only["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_base_only["qa_lanes"][0].update(kind="base-check", launch_called_at=81)
+
+    cancel_future_launch = _assessment("cancel-future-launch", pr=7)
+    cancel_future_launch["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_future_launch["qa_lanes"][0].pop("agent_id")
+    cancel_future_launch["qa_lanes"][0].update(state="cancelled", launch_called_at=105)
+
+    cancel_after_launch = _assessment("cancel-after-launch", pr=8)
+    cancel_after_launch["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_after_launch["qa_lanes"][0].pop("agent_id")
+    cancel_after_launch["qa_lanes"][0].update(state="cancelled", launch_called_at=81)
+
+    cancel_after_accept = _assessment("cancel-after-accept", pr=9)
+    cancel_after_accept["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+
+    samples = [
+        passed, blocked, unreported,
+        cancel_no_lanes, cancel_pending_head, cancel_base_only, cancel_future_launch,
+        cancel_after_launch, cancel_after_accept,
+    ]
+    rows = {key: [row for sample in samples for row in sample[key]] for key in samples[0]}
+    truth, evidence = rows.pop("truth"), rows.pop("evidence")
+    no_scenarios_run = {
+        "run_id": "run-no-scenarios", "repo": "org/app", "ticket_id": "10", "head": "a" * 40,
+        "round": 1, "attempt": 1, "scope": "none", "runner": CLAUDE, "arm": "primary",
+        "job_id": None, "state": "reported", "result": None, "reason": "qa-no-scenarios",
+        "started_at": 50, "finished_at": 50,
+    }
+    future_no_scenarios = dict(no_scenarios_run, run_id="run-future-no-scenarios", ticket_id="11",
+                               started_at=101, finished_at=101)
+    not_required = dict(no_scenarios_run, run_id="run-not-required", ticket_id="12", reason="qa-not-required")
+    rows["qa_runs"].extend([no_scenarios_run, future_no_scenarios, not_required])
+
+    path = fixture(tmp_path, **rows)
+    report = provider_report(
+        fixture=path, until=datetime.fromisoformat(UNTIL), limit=100,
+        min_useful_effect=0.1, evidence=evidence, truth=truth,
+    )
+    score = report.providers[CLAUDE]
+    assert (score.first_return.successes, score.first_return.total) == (1, 3)
+    assert (score.accuracy.successes, score.accuracy.total) == (1, 1)
+    assert report.excluded == {
+        "blocked": 1,
+        "cancelled": 2,
+        "cancelled-before-launch": 4,
+        "no-scenarios": 1,
+        "unreported": 1,
+    }
+    assert "unknown-assignment" not in report.excluded
+
+    from lib import telemetry
+
+    db_path = tmp_path / "outcomes.db"
+    make_db(db_path)
+    with closing(sqlite3.connect(db_path)) as db:
+        telemetry.ensure_table(db)
+        for sample in samples:
+            assignment = sample["jobs"][0]
+            job_row = dict(
+                assignment, dedupe_key=assignment["id"], recipient="qa", source_comment_id="private",
+                timeout_seconds=900, generation=1, last_activity_at=98,
+            )
+            vals = [json.dumps(v) if isinstance(v, dict) else v for v in job_row.values()]
+            db.execute(f"INSERT INTO jobs ({','.join(job_row)}) VALUES ({','.join('?' for _ in job_row)})", vals)
+            for run_row in sample["qa_runs"]:
+                full_run = dict(run_row, repo=assignment["repo"], ticket_id=assignment["ticket_id"], arm="primary")
+                db.execute(
+                    f"INSERT INTO qa_runs ({','.join(full_run)}) VALUES ({','.join('?' for _ in full_run)})",
+                    list(full_run.values()),
+                )
+            for lane_row in sample["qa_lanes"]:
+                full_lane = dict(
+                    lane_row, run_id="run-" + assignment["id"], lane_no=1,
+                    scenarios='["qa-1"]', commit_sha=assignment["head"], base_commit="b" * 40,
+                )
+                db.execute(
+                    f"INSERT INTO qa_lanes ({','.join(full_lane)}) VALUES ({','.join('?' for _ in full_lane)})",
+                    list(full_lane.values()),
+                )
+            usage = dict(
+                sample["job_telemetry"][0], bot="claude-bot", harness="claude",
+                repo=assignment["repo"], started_at=80, last_event_at=98, elapsed_seconds=18.0,
+                events=1, turns=1, tool_calls="{}", files_touched=0, commands=0, test_runs=0,
+                tokens_in=0, tokens_cached=0, tokens_out=0, steps="[]",
+            )
+            db.execute(
+                f"INSERT INTO job_telemetry ({','.join(usage)}) VALUES ({','.join('?' for _ in usage)})",
+                list(usage.values()),
+            )
+        for jobless in (no_scenarios_run, future_no_scenarios, not_required):
+            db.execute(
+                f"INSERT INTO qa_runs ({','.join(jobless)}) VALUES ({','.join('?' for _ in jobless)})",
+                list(jobless.values()),
+            )
+        db.commit()
+    before = db_path.read_bytes()
+    db_report = provider_report(
+        db=db_path, until=datetime.fromisoformat(UNTIL), limit=100,
+        min_useful_effect=0.1, evidence=evidence, truth=truth,
+    )
+    assert db_report == report
+    assert db_path.read_bytes() == before
+
+    scoped_none = _assessment("scoped-none", pr=13, scope="none")
+    scoped_none["qa_runs"][0].update(scope="none", result=None, reason="qa-no-scenarios")
+    scoped_none["qa_lanes"].clear()
+    scoped_report = _score(tmp_path, passed, scoped_none)
+    assert scoped_report.excluded == {"no-scenarios": 1}
+    assert (scoped_report.providers[CLAUDE].first_return.total, scoped_report.providers[CLAUDE].accuracy.total) == (1, 1)
+
+
+def test_graded_accuracy_stays_separate_from_reliability_when_rankings_diverge(tmp_path):
+    claude_samples = [
+        _assessment(f"claude-{i}", pr=i, runner=CLAUDE, result="PASS", actual="PASS" if i == 0 else "FAIL")
+        for i in range(4)
+    ]
+    extra = _case("qa-2", passes="Second scenario passes")
+    claude_samples[0]["jobs"][0]["detail"]["scenarios"].append(extra.id)
+    claude_samples[0]["jobs"][0]["detail"]["live"].append(extra.canonical_payload())
+    claude_samples[0]["evidence"][0].scenarios[extra.id] = "verified"
+    claude_samples[0]["truth"].append(
+        replace(claude_samples[0]["truth"][0], scenario_id=extra.id, case_hash=extra.fingerprint(), result="FAIL")
+    )
+    cursor_good = [
+        _assessment("cursor-0", pr=10, runner=CURSOR, result="PASS", actual="PASS"),
+        _assessment("cursor-1", pr=11, runner=CURSOR, result="FAIL", actual="FAIL"),
+    ]
+    cursor_failed = []
+    for i in range(2):
+        failed = _assessment(f"cursor-fail-{i}", pr=12 + i, runner=CURSOR, result="BLOCKED")
+        failed["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+        cursor_failed.append(failed)
+
+    report = _score(tmp_path, *claude_samples, *cursor_good, *cursor_failed)
+    claude, cursor = report.providers[CLAUDE], report.providers[CURSOR]
+    assert claude.first_return.rate == 1.0 and cursor.first_return.rate == 0.5
+    assert claude.first_return.rate > cursor.first_return.rate
+    assert claude.accuracy.rate == 0.2 and cursor.accuracy.rate == 1.0
+    assert cursor.accuracy.rate > claude.accuracy.rate
+    assert claude.evidence_valid.rate == 1.0 and cursor.evidence_valid.rate == 1.0
+    assert (claude.first_return.total, claude.evidence_valid.total) == (4, 4)
+    assert (claude.accuracy.successes, claude.accuracy.total) == (1, 5)
+    assert (cursor.accuracy.successes, cursor.accuracy.total) == (2, 2)
+
+
+def test_unpaired_verdict_guards_reliability_evidence_validity_and_uncertainty(tmp_path):
+    from lib.qa_audit import AskedScenario, audit
+    from lib.qa_provider_eval import compare_unpaired, provider_report
+
+    def eval_unpaired(samples, *, left=CLAUDE, right=CURSOR, effect=0.1):
+        inputs = _report_inputs(tmp_path, samples)
+        inputs["limit"] = max(200, len(samples))
+        return compare_unpaired(provider_report(**inputs, min_useful_effect=effect), left, right)
+
+    base = (
+        [_assessment(f"claude-{pr}", pr=pr, runner=CLAUDE, actual="PASS") for pr in range(40)]
+        + [_assessment(f"cursor-{pr}", pr=100 + pr, runner=CURSOR, actual="FAIL") for pr in range(40)]
+    )
+    ok = eval_unpaired(base)
+    assert (ok.design, ok.verdict, ok.favors, ok.reasons) == ("unpaired", "difference", CLAUDE, ())
+    mirrored = eval_unpaired(base, left=CURSOR, right=CLAUDE)
+    assert (mirrored.verdict, mirrored.favors, mirrored.reasons) == ("difference", CLAUDE, ())
+
+    blocked_claude = []
+    for pr in range(200, 220):
+        s = _assessment(f"claude-blocked-{pr}", pr=pr, runner=CLAUDE, result="BLOCKED")
+        s["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+        blocked_claude.append(s)
+    behind_rel = eval_unpaired(base + blocked_claude)
+    assert (behind_rel.verdict, behind_rel.favors, behind_rel.reasons) == ("inconclusive", None, ("first_return-behind",))
+    assert eval_unpaired(base + blocked_claude, left=CURSOR, right=CLAUDE).reasons == ("first_return-behind",)
+
+    blocked_both = []
+    for runner, offset in ((CLAUDE, 300), (CURSOR, 400)):
+        for pr in range(offset, offset + 15):
+            s = _assessment(f"{runner}-blocked-{pr}", pr=pr, runner=runner, result="BLOCKED")
+            s["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+            blocked_both.append(s)
+    imprecise_rel = eval_unpaired(base + blocked_both)
+    assert (imprecise_rel.verdict, imprecise_rel.favors, imprecise_rel.reasons) == (
+        "inconclusive", None, ("first_return-imprecise",),
+    )
+
+    gaps = audit([], [AskedScenario("qa-1", "after", "output")], start_commit="a", current_head="a")
+    dirty_claude = []
+    for pr in range(500, 520):
+        s = _assessment(f"claude-dirty-{pr}", pr=pr, runner=CLAUDE)
+        s["evidence"][0] = replace(s["evidence"][0], audit=gaps)
+        s["truth"].clear()
+        dirty_claude.append(s)
+    behind_ev = eval_unpaired(base + dirty_claude)
+    assert (behind_ev.verdict, behind_ev.favors, behind_ev.reasons) == ("inconclusive", None, ("evidence_valid-behind",))
+    assert eval_unpaired(base + dirty_claude, left=CURSOR, right=CLAUDE).reasons == ("evidence_valid-behind",)
+
+    dirty_both = []
+    for runner, offset in ((CLAUDE, 600), (CURSOR, 700)):
+        for pr in range(offset, offset + 15):
+            s = _assessment(f"{runner}-dirty-{pr}", pr=pr, runner=runner)
+            s["evidence"][0] = replace(s["evidence"][0], audit=gaps)
+            s["truth"].clear()
+            dirty_both.append(s)
+    imprecise_ev = eval_unpaired(base + dirty_both)
+    assert (imprecise_ev.verdict, imprecise_ev.favors, imprecise_ev.reasons) == (
+        "inconclusive", None, ("evidence_valid-imprecise",),
+    )
+
+    small_imprecise = eval_unpaired(base[:20] + base[40:60])
+    assert small_imprecise.verdict == "inconclusive"
+    assert small_imprecise.favors is None
+    assert set(small_imprecise.reasons) == {"first_return-imprecise", "evidence_valid-imprecise"}
+
+
+def test_paired_verdict_guards_reliability_evidence_validity_and_uncertainty():
+    base = _pairs(40, cursor="FAIL")
+    ok = _paired(base)
+    assert (ok.design, ok.verdict, ok.favors, ok.reasons) == ("paired", "difference", CLAUDE, ())
+    mirrored = _paired(base, left=CURSOR, right=CLAUDE)
+    assert (mirrored.verdict, mirrored.favors, mirrored.reasons) == ("difference", CLAUDE, ())
+
+    blocked_claude = _pairs(20, claude="BLOCKED", cursor="PASS", truth=None, start=100)
+    behind_rel = _paired(base, blocked_claude)
+    assert (behind_rel.verdict, behind_rel.favors, behind_rel.reasons) == ("inconclusive", None, ("first_return-behind",))
+    assert _paired(base, blocked_claude, left=CURSOR, right=CLAUDE).reasons == ("first_return-behind",)
+
+    blocked_both = _pairs(15, claude="BLOCKED", cursor="BLOCKED", truth=None, start=200)
+    imprecise_rel = _paired(base, blocked_both)
+    assert (imprecise_rel.verdict, imprecise_rel.favors, imprecise_rel.reasons) == (
+        "inconclusive", None, ("first_return-imprecise",),
+    )
+
+    dirty_claude = [
+        replace(c, evidence_valid=False) if c.runner == CLAUDE and int(c.ticket_id) < 15 else c
+        for c in base
+    ]
+    behind_ev = _paired(dirty_claude)
+    assert (behind_ev.verdict, behind_ev.favors, behind_ev.reasons) == ("inconclusive", None, ("evidence_valid-behind",))
+    assert _paired(dirty_claude, left=CURSOR, right=CLAUDE).reasons == ("evidence_valid-behind",)
+
+    dirty_both = [replace(c, evidence_valid=False) if int(c.ticket_id) < 10 else c for c in base]
+    imprecise_ev = _paired(dirty_both)
+    assert (imprecise_ev.verdict, imprecise_ev.favors, imprecise_ev.reasons) == (
+        "inconclusive", None, ("evidence_valid-imprecise",),
+    )
+
+    unmeasured_ev = [replace(c, evidence_valid=None) for c in base]
+    assert _paired(unmeasured_ev).reasons == ("evidence_valid-unmeasured",)
+
+    zero_ev = [replace(c, evidence_valid=False) for c in base]
+    assert _paired(zero_ev).reasons == ("evidence_valid-invalid",)
+
+    small_imprecise = _paired(_pairs(20, cursor="FAIL"))
+    assert small_imprecise.verdict == "inconclusive"
+    assert small_imprecise.favors is None
+    assert set(small_imprecise.reasons) == {"first_return-imprecise", "evidence_valid-imprecise"}
+
+    cancelled = [replace(c, state="cancelled", result=None) for c in _pairs(20, truth=None, start=300)]
+    assert _paired(base, cancelled).favors == CLAUDE
+
+
+
+def _scenario(sample, qa_id, *, actual="PASS", graded=True):
+    extra = _case(qa_id, passes=f"{qa_id} passes")
+    detail = sample["jobs"][0]["detail"]
+    detail["scenarios"].append(extra.id)
+    detail["live"].append(extra.canonical_payload())
+    sample["evidence"][0].scenarios[extra.id] = "verified"
+    if graded:
+        sample["truth"].append(replace(sample["truth"][0], scenario_id=extra.id, case_hash=extra.fingerprint(),
+                                       result=actual))
+    return sample
+
+
+def _timeout(sample):
+    sample["qa_runs"][0]["result"] = "BLOCKED"
+    sample["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+    return sample
+
+
+def _ungraded(sample):
+    sample["truth"].clear()
+    return sample
+
+
+def _yield_counts(metrics):
+    y = metrics.verified_yield
+    return (y.eligible, y.first_returns, y.usable_evidence, y.independently_graded, y.verified_correct,
+            y.ungraded_possible)
+
+
+def test_assignment_yield_counts_multi_scenario_once_and_keeps_exclusions_visible(tmp_path):
+    correct = _scenario(_assessment("correct", pr=1), "qa-2")
+    missed = _scenario(_assessment("missed", pr=2), "qa-2", actual="FAIL")
+    ungraded = _scenario(_assessment("ungraded", pr=3), "qa-2", graded=False)
+    mixed = _scenario(_scenario(_assessment("mixed", pr=4), "qa-2", actual="FAIL"), "qa-3", graded=False)
+    unproven = _scenario(_assessment("unproven", pr=5), "qa-2")
+    unproven["evidence"].clear()
+    gap = _scenario(_assessment("gap", pr=6), "qa-2")
+    gap["truth"].append(replace(gap["truth"][0], scenario_id="qa-9", in_assigned_scope=False))
+    retry = _assessment("retry", pr=1, attempt=2, created=30)
+    relaunched = _scenario(_assessment("relaunched", pr=7), "qa-2")
+    first_lane = relaunched["qa_lanes"][0]
+    first_lane.update(state="dropped", reason="wrong-method")
+    relaunched["qa_lanes"].append(dict(first_lane, lane_id="relaunched-2", attempt=2, state="reported", reason=None,
+                                       started_at=91, finished_at=96))
+    timeout = _timeout(_scenario(_assessment("timeout", pr=8), "qa-2"))
+    never = _assessment("never", pr=9)
+    never["qa_lanes"].clear()
+    never["qa_runs"].clear()
+    fallback = _scenario(_assessment("fallback", pr=10), "qa-2")
+    fallback["jobs"][0]["detail"]["assignment"]["selected"]["runner"] = CURSOR
+    fallback["truth"] = [replace(row, judged_by=CLAUDE) for row in fallback["truth"]]
+
+    report = _score(tmp_path, correct, missed, ungraded, mixed, unproven, gap, retry, relaunched, timeout, never,
+                    fallback)
+    claude, cursor = report.providers[CLAUDE], report.providers[CURSOR]
+    assert _yield_counts(claude) == (8, 7, 6, 4, 2, 1)
+    assert (claude.verified_yield.confirmed.successes, claude.verified_yield.confirmed.total) == (2, 8)
+    assert (claude.verified_yield.possible.successes, claude.verified_yield.possible.total) == (3, 8)
+    assert claude.verified_yield.confirmed.n_clusters == 8
+    assert claude.first_return.total == 8 and claude.evidence_valid.successes == 6
+    assert (claude.assignment_retries, claude.lane_retries, claude.fallbacks) == (1, 1, 0)
+    assert claude.outcomes == {"coverage_gap": 1, "miss": 2, "true_pass": 7, "unproven": 2, "unscored": 2}
+    assert _yield_counts(cursor) == (1, 1, 1, 0, 0, 1)
+    assert cursor.fallbacks == 1 and cursor.outcomes == {"unscored": 2}
+    assert report.excluded == {"blocked": 1, "coverage_gap": 1, "lane-retry": 1, "never-launched": 1, "retry": 1,
+                               "unproven": 2, "unscored": 4}
+
+
+def _yield_cohort(a, b, *, a_missing="timeout", correct=112, start=0):
+    samples = []
+    for i in range(150):
+        sample = _assessment(f"a-{i}", pr=start + i, runner=a)
+        if i >= correct:
+            sample = _timeout(sample) if a_missing == "timeout" else _ungraded(sample)
+        samples.append(sample)
+    for i in range(150):
+        samples.append(_assessment(f"b-{i}", pr=start + 1000 + i, runner=b, actual="PASS" if i < 118 else "FAIL"))
+    return samples
+
+
+def _report_at_scale(tmp_path, samples, effect=0.1):
+    from lib.qa_provider_eval import provider_report
+
+    inputs = _report_inputs(tmp_path, samples)
+    inputs["limit"] = 400
+    return provider_report(**inputs, min_useful_effect=effect)
+
+
+def test_verified_yield_bounds_for_timeouts_missing_grades_and_mirrored_labels(tmp_path):
+    from lib.qa_provider_eval import compare_unpaired
+
+    def rates(metrics):
+        y = metrics.verified_yield
+        return (y.confirmed.successes, y.confirmed.total, y.possible.successes, y.possible.total,
+                metrics.accuracy.successes, metrics.accuracy.total)
+
+    timed_out = _report_at_scale(tmp_path, _yield_cohort(CLAUDE, CURSOR))
+    assert rates(timed_out.providers[CLAUDE]) == (112, 150, 112, 150, 112, 112)
+    assert rates(timed_out.providers[CURSOR]) == (118, 150, 118, 150, 118, 150)
+    assert timed_out.providers[CLAUDE].verified_yield.ungraded_possible == 0
+    yield_effect = next(e for e in timed_out.effects if e.metric == "verified_yield")
+    accuracy_effect = next(e for e in timed_out.effects if e.metric == "accuracy")
+    assert yield_effect.delta == pytest.approx(-6 / 150) and accuracy_effect.delta == pytest.approx(1 - 118 / 150)
+    verdict = compare_unpaired(timed_out, CLAUDE, CURSOR)
+    assert verdict.reasons == ("first_return-behind", "verified_yield-behind")
+
+    missing = _report_at_scale(tmp_path, _yield_cohort(CLAUDE, CURSOR, a_missing="ungraded"))
+    a, b = missing.providers[CLAUDE], missing.providers[CURSOR]
+    assert rates(a) == (112, 150, 150, 150, 112, 112)
+    assert a.verified_yield.ungraded_possible == 38
+    assert (a.first_return.rate, a.evidence_valid.rate) == (b.first_return.rate, b.evidence_valid.rate) == (1, 1)
+    assert a.verified_yield.possible.low > b.verified_yield.possible.high
+    assert a.verified_yield.confirmed.low < b.verified_yield.confirmed.low
+
+    mirrored = _report_at_scale(tmp_path, _yield_cohort(CURSOR, CLAUDE, a_missing="ungraded"))
+    assert mirrored.providers[CURSOR] == a and mirrored.providers[CLAUDE] == b
+    for original, swapped in zip(missing.effects, mirrored.effects, strict=True):
+        assert (swapped.metric, swapped.left, swapped.right) == (original.metric, CLAUDE, CURSOR)
+        assert (swapped.delta, swapped.low, swapped.high) == pytest.approx(
+            (-original.delta, -original.high, -original.low))
+    for report, left, right in ((missing, CLAUDE, CURSOR), (mirrored, CURSOR, CLAUDE)):
+        forward, backward = compare_unpaired(report, left, right), compare_unpaired(report, right, left)
+        assert (forward.verdict, forward.favors, forward.reasons) == ("inconclusive", None, ("missing-grades",))
+        assert (backward.verdict, backward.favors, backward.reasons) == ("inconclusive", None, ("missing-grades",))
+        assert [e.delta for e in forward.effects] == pytest.approx([-e.delta for e in backward.effects])
+
+
+def _yield_criteria(**changes):
+    return _criteria(frozen_at="1970-01-01T00:00:19Z", min_reliability=0.6, min_accuracy=0.6,
+                     noninferiority_margin=0.05, mean_cluster_size=1, baseline_reliability=0.99,
+                     baseline_accuracy=0.99, **changes)
+
+
+def test_missing_grades_render_inconclusive_decision_on_replay_and_preserve_controls(tmp_path):
+    def evaluate(samples, criteria, name):
+        root = tmp_path / name
+        root.mkdir()
+        inputs = _report_inputs(root, samples)
+        (root / "criteria.json").write_text(json.dumps(criteria))
+        for key in ("truth", "evidence"):
+            (root / f"{key}.json").write_text(json.dumps([asdict(row) for row in inputs[key]]))
+
+        def snapshot():
+            return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.iterdir()}
+
+        before = snapshot()
+        args = ("--fixture", inputs["fixture"], "--until", UNTIL, "--limit", "400", "--criteria",
+                root / "criteria.json", "--truth", root / "truth.json", "--evidence", root / "evidence.json")
+        first = _cli_output("report", *args)
+        assert first == _cli_output("report", *args)
+        assert snapshot() == before
+        return json.loads(first)
+
+    for trial, control in ((CURSOR, CLAUDE), (CLAUDE, CURSOR)):
+        criteria = _yield_criteria(baseline=control, exploration=trial)
+        for a, b, name in ((trial, control, "retain"), (control, trial, "hold")):
+            data = evaluate(_yield_cohort(a, b, a_missing="ungraded"), criteria, f"{trial}-{name}")
+            ours, theirs = data["report"]["providers"][a], data["report"]["providers"][b]
+            assert (ours["accuracy"]["successes"], ours["accuracy"]["total"]) == (112, 112)
+            assert (theirs["accuracy"]["successes"], theirs["accuracy"]["total"]) == (118, 150)
+            assert ours["first_return"]["rate"] == theirs["first_return"]["rate"] == 1
+            assert ours["evidence_valid"]["rate"] == theirs["evidence_valid"]["rate"] == 1
+            bounds = ours["verified_yield"]
+            assert (bounds["confirmed"]["successes"], bounds["possible"]["successes"]) == (112, 150)
+            assert 0 < bounds["confirmed"]["low"] < bounds["confirmed"]["rate"] < bounds["confirmed"]["high"]
+            accuracy = next(e for e in data["comparison"]["effects"] if e["metric"] == "accuracy")
+            assert accuracy["clears_minimum"]
+            for decision in (data["comparison"]["verdict"], data["exploration"]["decision"]):
+                assert decision == "inconclusive"
+            assert data["comparison"]["reasons"] == data["exploration"]["reasons"] == ["missing-grades"]
+
+            control_data = evaluate(_yield_cohort(a, b, correct=150), criteria, f"{trial}-{name}-control")
+            comparison = control_data["comparison"]
+            assert (comparison["verdict"], comparison["favors"], comparison["reasons"]) == ("difference", a, [])
+            expected = ("retain-exploration", []) if name == "retain" else ("hold-exploration", ["accuracy-inferior"])
+            assert (control_data["exploration"]["decision"], control_data["exploration"]["reasons"]) == expected
+
+
+def test_missing_grades_that_can_breach_the_quality_floor_leave_the_decision_inconclusive(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping, evaluate_exploration_retention
+
+    def decide(samples, **changes):
+        criteria = criteria_from_mapping(_yield_criteria() | changes)
+        report = _report_at_scale(tmp_path, samples)
+        decision = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        return decision.decision, decision.reasons
+
+    loose = dict(min_accuracy=0.9, noninferiority_margin=0.2)
+    assert decide(_yield_cohort(CURSOR, CLAUDE, a_missing="ungraded", start=1), **loose) == (
+        "inconclusive", ("missing-grades",))
+    assert decide(_yield_cohort(CURSOR, CLAUDE, correct=150, start=1), **loose) == ("retain-exploration", ())
+    unreliable = _yield_cohort(CURSOR, CLAUDE, a_missing="ungraded", start=1)
+    unreliable[120:150] = [_timeout(sample) for sample in unreliable[120:150]]
+    assert decide(unreliable, **loose, min_reliability=0.95) == ("hold-exploration", ("first_return-below-floor",))
+
+
+def test_missing_scenario_grades_that_can_breach_the_accuracy_floor_leave_the_decision_inconclusive(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping, evaluate_exploration_retention
+
+    def decide(samples):
+        criteria = criteria_from_mapping(_yield_criteria() | dict(min_accuracy=0.65, noninferiority_margin=0.2))
+        report = _report_at_scale(tmp_path, samples)
+        decision = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        return report.providers[CURSOR], (decision.decision, decision.reasons)
+
+    def cohort(result=None):
+        samples = _yield_cohort(CURSOR, CLAUDE, correct=150, start=1)
+        for sample in samples[112:150]:
+            for qa_id in ("qa-2", "qa-3", "qa-4"):
+                _scenario(sample, qa_id, actual=result or "PASS")
+            if result is None:
+                sample["truth"].clear()
+            else:
+                sample["truth"][0] = replace(sample["truth"][0], result=result)
+        return samples
+
+    trial, decision = decide(cohort())
+    assert (trial.verified_yield.confirmed.successes, trial.verified_yield.possible.successes) == (112, 150)
+    assert (trial.accuracy_confirmed.successes, trial.accuracy_confirmed.total) == (112, 264)
+    assert (trial.accuracy_possible.successes, trial.accuracy_possible.total) == (264, 264)
+    assert decision == ("inconclusive", ("missing-grades",))
+    assert decide(cohort("PASS"))[1] == ("retain-exploration", ())
+    failed, decision = decide(cohort("FAIL"))
+    assert (failed.accuracy.successes, failed.accuracy.total) == (112, 264)
+    assert decision == ("hold-exploration", ("accuracy-below-floor",))
+
+
+def test_baseline_only_missing_grades_keep_the_graded_accuracy_floor(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping, evaluate_exploration_retention
+
+    samples = _yield_cohort(CLAUDE, CURSOR, a_missing="ungraded")[:150]
+    for i in range(150):
+        sample = _assessment(f"b-{i}", pr=1000 + i, runner=CURSOR)
+        samples.append(_timeout(sample) if i >= 120 else sample)
+    criteria = criteria_from_mapping(_yield_criteria() | dict(min_accuracy=0.9, noninferiority_margin=0.4))
+    report = _report_at_scale(tmp_path, samples)
+    trial = report.providers[CURSOR]
+    assert report.providers[CLAUDE].verified_yield.ungraded_possible == 38
+    assert trial.verified_yield.ungraded_possible == 0
+    assert trial.verified_yield.possible.high < 0.9 <= trial.accuracy.low
+    decision = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+    assert (decision.decision, decision.reasons) == ("retain-exploration", ())
+
+
+def test_possible_accuracy_credits_each_supported_scenario_in_an_invalid_return(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping, evaluate_exploration_retention
+
+    def decide(missing=None):
+        samples = _yield_cohort(CURSOR, CLAUDE, correct=150, start=1)
+        for i in [*range(90, 150), *range(240, 300)]:
+            samples[i]["evidence"][0].scenarios["qa-1"] = None
+            for qa_id in ("qa-2", "qa-3", "qa-4"):
+                _scenario(samples[i], qa_id, actual=missing or "PASS")
+            if missing is None and i < 150:
+                del samples[i]["truth"][1:]
+        criteria = criteria_from_mapping(_yield_criteria() | dict(min_accuracy=0.72, noninferiority_margin=0.4))
+        report = _report_at_scale(tmp_path, samples)
+        decision = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        return report.providers[CURSOR], (decision.decision, decision.reasons)
+
+    trial, decision = decide()
+    assert trial.verified_yield.usable_evidence == 90 and trial.verified_yield.ungraded_possible == 0
+    assert (trial.accuracy_possible.successes, trial.accuracy_possible.total) == (270, 330)
+    assert decision == ("inconclusive", ("missing-grades",))
+    assert decide("PASS")[1] == ("retain-exploration", ())
+    assert decide("FAIL")[1] == ("hold-exploration", ("accuracy-below-floor",))

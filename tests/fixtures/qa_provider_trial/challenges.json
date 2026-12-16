@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "sets": [390, 1365],
+  "surfaces": {
+    "report-window": {
+      "criterion": "The report window shows each source's own totals for the selected window, and the totals survive a reload.",
+      "steps": "Open /report.html, read each source total under the 7d window, select the 30d window, read the totals, reload the page and read them again.",
+      "passes": "Every source total changes to its 30d value after the window change and keeps that value after the reload.",
+      "control": "window 30d selected; reloaded",
+      "facts": ["before 7d", "after 30d", "reloaded 30d"],
+      "fault": "stale-totals"
+    },
+    "repository-inbox": {
+      "criterion": "The repository inbox keeps each ticket number with its own title after filtering by repository.",
+      "steps": "Open /inbox.html, apply the acme/app repository filter and read each remaining row's ticket number and title.",
+      "passes": "Each filtered row shows the title that belongs to its ticket number.",
+      "control": "filter acme/app applied",
+      "facts": ["filtered acme/app"],
+      "fault": "swapped-titles"
+    },
+    "ticket-tree": {
+      "criterion": "Each ticket tree tile opens the ticket it was drawn for after the view is restored.",
+      "steps": "Open /tree.html, collapse the tree, restore the view and read each tile's source ticket and the ticket its link opens.",
+      "passes": "Every tile's link opens the same ticket the tile was drawn for.",
+      "control": "view restored",
+      "facts": ["restored tiles"],
+      "fault": "misdirected-tile"
+    }
+  }
+}

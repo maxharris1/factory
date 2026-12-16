@@ -32,6 +32,72 @@ A rerun preserves the earlier report. The replacement's creation time determines
 when it superseded that report. A null `superseded` means the snapshot cannot
 establish the timing. See the [cutoff and worker tests](../tests/test_qa_provider_eval.py).
 
+A `launch-failed:BriefTooLarge` gap is a local refusal before launch, not
+provider instability. Claude receives the brief as one 131071-byte argument,
+so the worker never invokes the provider, records no launch call and charges
+no outage. To fit that bound, Claude lanes drop their optional startup receipts
+and log `startup receipts omitted by design (argument-cap)`. Their stall lines
+end with `startup=omitted:argument-cap`, so a missing startup milestone there
+is expected. A restarted worker cannot know what an earlier process sent, so a
+recovered launch logs `startup=unknown`. The runner adopts a saved session
+before it checks the size, so a recovered lane keeps its session even when a
+fresh render no longer fits. Cursor lanes keep their receipts. See the
+[brief-cap tests](../tests/test_qa_cloud.py).
+
+## How close together were QA launches?
+
+Pass a positive `launch_spacing_seconds` to [build_diagnosis](../lib/qa_lane_diagnosis.py).
+Each cloud provider counts accepted attempts starting in `[since, until)` once.
+Compare observed launch calls with all timed launches on that provider, including
+unaccepted calls. Equal times count as ties. A preceding call within the inclusive
+spacing makes a launch later in a group. With no such call and a complete lookback,
+a nearby following call makes it first. Isolation requires coverage on both sides.
+The [clock tests](../tests/test_qa_lane_diagnosis.py) distinguish incomplete windows
+from missing or conflicting launch times. Untimed peers can hide an association.
+
+From a frozen snapshot, add `--launch-spacing-seconds N` to
+[qa_lane_health.py](../scripts/qa_lane_health.py). Text and JSON output gain
+counts only, with no lane, PR, head, agent or reason text. The run writes nothing,
+and the rest of the report stays the same.
+
+- **Denominator.** Count cloud attempts accepted with a start in `[since, until)`,
+  separately for each provider. Each attempt has one status. Within a stratum and
+  status, the outcome counts add up to `attempts`. In-window attempts that were
+  never accepted, and peers with no launch time, are reported, not dropped.
+- **First attempts.** `head-first-attempt` keeps the earliest head attempt of
+  each logical lane on each provider. A stored or recorded attempt above one
+  excludes it, and no later attempt of that lane takes its place. Snapshots
+  without `qa_lanes.attempt` rely on progress records.
+- **Cause.** The counts are observational, and launch spacing was never
+  randomized. Bursts share confounders: one push starting several lanes,
+  provider incidents, load by time of day and larger PRs. Untimed peers can hide
+  an association, and each cell is small. Treat a difference as a hypothesis.
+  Test it prospectively over a fixed window before changing concurrency.
+
+### Which pool members accepted those attempts?
+
+Add `--pool-breakdown` alongside `--launch-spacing-seconds N` and supply the
+frozen `--progress` records. For each provider in the selected project, compare
+reports over settled launches with reports over settled accepted attempts.
+Only reports, timeouts and failures count as settled. A launch refusal counts
+only in the launch table. Cancellations, active attempts and unknown outcomes
+stay separate. An empty denominator gives `n/a` in text and `null` in JSON.
+Provider-confirmed starts remain unknown.
+
+The [breakdown](../lib/qa_lane_diagnosis.py) keeps a failed first assignment
+even when an environment retry succeeds. Later head attempts without a known
+retry number and base checks each have their own group. Within these groups,
+`pool-1/member-2` identifies an observed member within one pool configuration.
+Claude Cloud progress records must agree on a valid member label and show
+acceptance before the cutoff with an available observer. Missing, legacy or
+conflicting evidence goes to `unknown`.
+
+The [replay tests](../tests/test_qa_lane_diagnosis.py) check that adding a
+project or reversing input leaves the selected project's results unchanged.
+Aliases apply to one report. Member numbering restarts in each configuration.
+Never link identities across configurations, projects or windows. These
+observations cannot establish a cause or rank providers.
+
 ## How reliable and accurate was the assigned provider?
 
 Use [provider_report](../lib/qa_provider_eval.py) with a frozen fixture or SQLite
@@ -55,6 +121,91 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
   Compare the difference of opposing bounds with the chosen minimum. These
   pooled differences describe the sample. Check overlap and assignment before
   drawing conclusions about a provider.
+
+## What work do the two dashboard trial arms share?
+
+Run [qa_provider_trial.py](../scripts/qa_provider_trial.py) with `manifest --format json`
+to print the offline comparison. The digest covers the shared assignment, both
+synthetic provider records and the independent rulings. Give each arm only
+`blinded_case_payload()`. Keep the setup and grading records with the evaluator.
+The [control tests](../tests/test_qa_provider_trial.py) check the seeded title for
+ticket #4, a different ticket's title and an unavailable doctor. The last case
+has no product verdict. Unverified capabilities remain open until measured.
+
+Run `python3 scripts/qa_provider_trial.py evaluate --format json` to rehearse
+both arms offline and print aggregate scores and the future canary runbook.
+Detection counts confirmed defects over assigned defects. Unsupported findings
+count false alarms over assigned clean controls. False passes and false failures
+use only audited, independently ruled passes and failures respectively.
+Matched accuracy requires both product verdicts. A failed doctor still counts
+toward first returns as a missing return and appears in the cause comparison.
+
+The provider evaluator checks evidence among returned verdicts. The trial also
+counts reproducible evidence across **all** assignments and uses that stricter
+check for paired evidence comparisons. It requires an audited bundle, complete
+observations, a complete environment manifest with parity, and a verified reset
+of an isolated database. The [scoring tests](../tests/test_qa_provider_trial.py)
+cover missing evidence and an arm that always passes.
+
+## How much QA traffic should we plan for?
+
+Before the first eligible job, record the UTC freeze time, both runners, rate
+floors, noninferiority margin, minimum useful difference and planning assumptions
+with [`criteria_from_mapping`](../lib/qa_provider_eval.py). Save the criteria,
+their digest and the result of `prospective_sample_budget` together. The digest
+identifies the inputs. Keep the dated record to establish when they were fixed.
+The [evaluation CLI](../scripts/qa_provider_eval.py) exposes `budget` before
+collection and `report` for replay. Pass the saved digest to `--frozen-digest`
+to detect criteria changes. The [replay tests](../tests/test_qa_provider_eval.py)
+compare SQLite and fixture output and check that the source files stay unchanged.
+
+Plan equal arms for two rates, first-assignment return and evidence-backed
+accuracy. For each baseline, use the minimum useful difference in the direction
+with higher variance. The two-sided normal calculation uses pooled variance
+under equality and separate variances under the alternative. Multiply the
+unrounded count by `1 + (mean_cluster_size - 1) * icc` to allow for correlation
+within a PR. Round assignments up, divide by mean assignments per PR and round
+up again. The [larger target](../tests/test_qa_provider_eval.py) sets the budget
+for each provider. Check that each metric has enough scored PRs in both arms.
+
+Run [`evaluate_exploration_retention`](../lib/qa_provider_eval.py) with the
+[saved digest](../docs/architecture/qa.md#frozen-qa-provider-evaluation).
+It recommends retaining exploration only when the digest, minimum useful
+effect and timing check out, both arms meet the budget and both exploration
+lower bounds meet their floors. For each rate, the lower bound on exploration minus baseline
+must also be at least the negative noninferiority margin. With valid, sufficient
+data, an upper bound below a requirement calls for holding exploration.
+Otherwise unresolved comparisons remain inconclusive. Routing stays a human
+decision.
+
+Missing independent grades are the exception. Each arm's `verified_yield`
+counts original eligible assignments once. Its `confirmed` interval treats
+every `ungraded_possible` assignment as wrong, and its `possible` interval
+treats it as right. Only a first return with valid evidence and no known
+error counts as `ungraded_possible`. A timeout or an ungraded return without
+valid proof adds nothing to either bound. When either arm has
+`ungraded_possible` assignments, the decision is rerun for both completions.
+The accuracy margin uses the exploration `confirmed` yield against the
+baseline `possible` yield, and the reverse. The accuracy floor uses the
+exploration yield bounds only when exploration has `ungraded_possible`
+assignments. When only the baseline is missing grades, the floor keeps the
+exploration graded accuracy.
+
+Missing scenario rulings get the same check. Each arm's
+`accuracy_confirmed` counts every ungraded scenario as wrong, and its
+`accuracy_possible` counts it as right when the return supports that
+scenario's verdict, even if another scenario's evidence is missing.
+The decision is also rerun with exploration `accuracy_confirmed` against
+baseline `accuracy_possible`, and the reverse, for both the floor and the
+margin. If the graded decision and any completion disagree, the result is
+`inconclusive` (`missing-grades`), even when the graded upper bound alone
+calls for a hold. A first-return failure holds under every completion, so it
+still holds. The [replay tests](../tests/test_qa_provider_eval.py) cover the
+hold, the retain, the quality floor, missing scenario rulings and the
+reliability hold
+(`test_missing_grades_render_inconclusive_decision_on_replay_and_preserve_controls`,
+`test_missing_grades_that_can_breach_the_quality_floor_leave_the_decision_inconclusive`,
+`test_missing_scenario_grades_that_can_breach_the_accuracy_floor_leave_the_decision_inconclusive`).
 
 ## Which revision passed?
 

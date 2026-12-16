@@ -22,8 +22,11 @@ HARNESS = _patched(PICK_HARNESS, [
      "        rows: host ? (function walk(n, out) { if (n.tagName === 'tr' && n.children[0].tagName === 'th'"
      " && n.children[0].attrs.scope === 'row') out.push(n.children.map(c => c.textContent));"
      " (n.children || []).forEach(c => walk(c, out)); return out; })(host, []) : [],\n"
+     "        selectable: host ? (function walk(n, out) { if (n.tagName === 'tr' && 'aria-selected' in n.attrs)"
+     " out.push(n.children[0].textContent); (n.children || []).forEach(c => walk(c, out)); return out; })(host, []) : [],\n"
      "        selected: host ? (function walk(n) { if (n.attrs['aria-selected'] === 'true') return n.children[0].textContent;"
      " for (const c of n.children || []) { const f = walk(c); if (f) return f; } return null; })(host) : null,\n"
+     "        sessionAsks: global.sessionAsks || 0,\n"
      "        rereads: held.filter(t => t.ms === 5000).length,\n"
      "        proof: ids['qa-proof'] && ids['qa-proof'].isConnected ? ids['qa-proof'].html() : null}});"),
     ("  const t = {fn}; held.push(t);", "  const t = {fn, ms}; held.push(t);"),
@@ -36,6 +39,7 @@ HARNESS = _patched(PICK_HARNESS, [
      "  }\n"
      "  if (String(url).startsWith('/api/')) {\n"),
     ("    const answer = (evalsAnswer || {})[path] ||",
+     "    if (path === '/api/session') global.sessionAsks = (global.sessionAsks || 0) + 1;\n"
      "    const given = (evalsAnswer || {})[path];\n"
      "    const answer = (Array.isArray(given) ? (given.length > 1 ? given.shift() : given[0]) : given) ||"),
 ])
@@ -77,18 +81,117 @@ SUMMARY_SESSIONS = {
 
 
 @needs_node
-@pytest.mark.parametrize("session", SUMMARY_SESSIONS.values(), ids=SUMMARY_SESSIONS.keys())
+@pytest.mark.parametrize(("name", "session"), SUMMARY_SESSIONS.items(), ids=SUMMARY_SESSIONS.keys())
 def test_the_qa_cell_opens_a_summary_and_never_asks_for_run_detail_without_qa_detail(
-        tmp_path: Path, session: dict) -> None:
+        tmp_path: Path, name: str, session: dict) -> None:
     strips = _qa_cell(tmp_path, {"/api/session": session}, polls=3)
     for strip in strips:
         assert "PASS" in strip["view"] and "2 of 2 verified" in strip["view"]
         assert "Summary only." in strip["view"]
-        assert f"/qa/runs/{RUN_ID}" in strip["pages"]
+        if name == "read-only lane (404)":
+            assert "This copy of the dashboard does not serve the full detail." in strip["view"]
+            assert "Limited mode." not in strip["view"]
+        else:
+            assert "Limited mode." in strip["view"]
+            assert "QA detail is disabled on this dashboard session." in strip["view"]
+            assert "This copy of the dashboard does not serve the full detail." not in strip["view"]
+        assert "No evidence files were saved for this run." in strip["view"]
+        assert f"/qa/runs/{RUN_ID}" not in strip["pages"]
         assert not [url for url in strip["asks"] if url.startswith("/api/qa/runs/")], strip["asks"]
 
 
 QA_SESSION = {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "x", "qa_detail": True}}
+
+
+@needs_node
+@pytest.mark.parametrize("evidence", ["none", "present"])
+def test_signed_in_detail_404_explains_missing_detail_and_recovers_via_try_again(
+        tmp_path: Path, evidence: str) -> None:
+    snap = {**QA_RUN, "result": "FAIL", "passed": 1, "scenarios": DETAIL["scenarios"], "evidence": evidence}
+    replies = [{"status": 404, "body": {}}, {"status": 200, "body": GRADED}]
+    missing, polled, recovered = _qa_cell(
+        tmp_path,
+        {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": replies},
+        qa=[snap],
+        then=(["poll", {}], ["click", {"button": "Try again", "cls": "qa-act"}]),
+    )
+    for strip in (missing, polled):
+        assert "FAIL" in strip["view"] and "1 of 2 verified" in strip["view"]
+        assert "This run's detail was not found." in strip["view"]
+        assert "Try again" in strip["view"]
+        assert "Summary only." not in strip["view"] and "Limited mode." not in strip["view"]
+        assert sorted(strip["rows"]) == [["qa-1", "verified"], ["qa-2", "failed"]]
+        assert _detail_reads(strip) == [f"/api/qa/runs/{RUN_ID}"]
+        assert (f"/qa/runs/{RUN_ID}" in strip["pages"]) is (evidence == "present")
+        if evidence == "none":
+            assert "No evidence files were saved for this run." in strip["view"]
+    assert _detail_reads(recovered) == [f"/api/qa/runs/{RUN_ID}"] * 2
+    assert "This run's detail was not found." not in recovered["view"]
+    assert "2 of 4 verified" in recovered["view"] and recovered["selected"] == "qa-2"
+
+
+@needs_node
+@pytest.mark.parametrize("recovered_session", [
+    QA_SESSION,
+    {"status": 200, "body": {"signed_in": False, "qa_detail": True}},
+], ids=["signed-in", "signed-out"])
+def test_session_503_shows_temporary_failure_without_background_retries_and_recovers(
+        tmp_path: Path, recovered_session: dict) -> None:
+    snap = {**QA_RUN, "result": "FAIL", "passed": 1, "scenarios": DETAIL["scenarios"], "evidence": "none"}
+    api = {
+        "/api/session": [{"status": 503, "body": {"error": "unavailable"}}, recovered_session],
+        f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": GRADED},
+    }
+    degraded, polled_1, polled_2, recovered = _qa_cell(
+        tmp_path, api, qa=[snap],
+        then=(["poll", {}], ["poll", {}], ["click", {"button": "Try again", "cls": "qa-act"}]),
+    )
+    for strip in (degraded, polled_1, polled_2):
+        assert "FAIL" in strip["view"] and "1 of 2 verified" in strip["view"]
+        assert "Could not check your dashboard session right now." in strip["view"]
+        assert "Try again" in strip["view"]
+        assert "Summary only." not in strip["view"]
+        assert "Limited mode." not in strip["view"]
+        assert "does not serve the full detail" not in strip["view"]
+        assert strip["sessionAsks"] == 1
+        assert _detail_reads(strip) == []
+        assert strip["rereads"] == 0
+    assert recovered["sessionAsks"] == 2
+    assert "Could not check your dashboard session right now." not in recovered["view"]
+    if recovered_session["body"]["signed_in"]:
+        assert _detail_reads(recovered) == [f"/api/qa/runs/{RUN_ID}"]
+        assert "2 of 4 verified" in recovered["view"] and recovered["selected"] == "qa-2"
+    else:
+        assert _detail_reads(recovered) == []
+        assert "Sign in to read this run's detail." in recovered["view"]
+
+
+@needs_node
+def test_unauthenticated_direct_host_prompts_sign_in_with_no_private_requests(tmp_path: Path) -> None:
+    session = {"status": 200, "body": {"signed_in": False, "qa_detail": True}}
+    strips = _qa_cell(tmp_path, {"/api/session": session}, polls=2)
+    for strip in strips:
+        assert "PASS" in strip["view"] and "2 of 2 verified" in strip["view"]
+        assert "Sign in to read this run's detail." in strip["view"]
+        assert "Sign in with GitHub" in strip["view"]
+        assert "Summary only." not in strip["view"]
+        assert "Limited mode." not in strip["view"]
+        assert "Could not check your dashboard session right now." not in strip["view"]
+        assert strip["sessionAsks"] == 1
+        assert _detail_reads(strip) == []
+        assert strip["rereads"] == 0
+
+
+@needs_node
+@pytest.mark.parametrize("status", [404, 405, 501])
+def test_static_host_without_api_uses_static_summary_with_no_private_requests(tmp_path: Path, status: int) -> None:
+    strips = _qa_cell(tmp_path, {"/api/session": {"status": status, "body": {"error": "not-found"}}}, polls=2)
+    for strip in strips:
+        assert "Summary only. This copy of the dashboard does not serve the full detail." in strip["view"]
+        assert "Limited mode." not in strip["view"]
+        assert "Could not check your dashboard session right now." not in strip["view"]
+        assert strip["sessionAsks"] == 1
+        assert _detail_reads(strip) == []
 
 
 @needs_node
@@ -236,8 +339,43 @@ def test_a_waiting_run_is_read_again_until_it_reports(tmp_path: Path) -> None:
 
 
 @needs_node
+@pytest.mark.parametrize("base_result", [None, "verified"], ids=["missing", "stale"])
+def test_blocked_base_timeout_keeps_head_results_and_failed_proof(tmp_path: Path, base_result: str | None) -> None:
+    first, failed, third, fourth = GRADED["scenarios"]
+    head, base = GRADED["lanes"]
+    output = f"/qa/runs/{RUN_ID}/lane-1/qa-2/pass-test-output.txt"
+    blocked = {
+        **GRADED, "verdict": "BLOCKED", "reason": "Base comparison could not finish.",
+        "lanes": [head, {**base, "state": "timed-out", "reason": "Lane exceeded its deadline."}],
+        "scenarios": [
+            {"id": "qa-5", "pass_test": "Go back", "result": None}, first,
+            {**failed, "base_result": base_result, "asked_lane_no": 1, "observed": "Next stayed enabled.",
+             "files": [{"path": "qa-2/pass-test-output.txt", "lane_no": 1, "exists": True, "url": output}]},
+            third, fourth,
+        ],
+    }
+    opened, picked = _qa_cell(tmp_path, {
+        "/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": blocked},
+        output: "Last page check failed.",
+    }, clicks=[{"attr": {"data-tone": "ok", "aria-selected": "false"}}])
+    assert "BLOCKED" in opened["view"] and blocked["reason"] in opened["view"]
+    assert " of 5 verified" not in opened["view"] and "without this change" not in opened["view"]
+    assert [(row[0], row[2]) for row in opened["rows"]] == [
+        ("qa-2", "failed"), ("qa-4", "needs you"), ("qa-1", "verified"), ("qa-3", "verified"),
+        ("qa-5", "not run"), ("ac-5", "not run live"),
+    ]
+    assert opened["selectable"] == ["qa-2", "qa-4", "qa-1", "qa-3"]
+    assert "2 · before it · timed-out" in opened["view"] and "Lane exceeded its deadline." in opened["view"]
+    assert "replay" in opened["view"]
+    assert opened["selected"] == "qa-2" and "qa-2 · ac-2" in opened["proof"]
+    assert "Next stayed enabled." in opened["proof"] and "Last page check failed." in opened["proof"]
+    assert picked["selected"] == "qa-1" and "qa-1 · ac-1" in picked["proof"]
+
+
+@needs_node
 def test_a_blocked_run_shows_its_reason_and_each_lanes_doctor_line(tmp_path: Path) -> None:
     blocked = {**GRADED, "verdict": "BLOCKED", "reason": "No lane could boot the dashboard.",
+               "scenarios": [{**s, "result": None} for s in GRADED["scenarios"]],
                "lanes": [{**lane, "doctor": f"doctor {lane['lane_no']}: docker is not running"}
                          for lane in GRADED["lanes"]]}
     (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
@@ -245,6 +383,7 @@ def test_a_blocked_run_shows_its_reason_and_each_lanes_doctor_line(tmp_path: Pat
     assert "BLOCKED" in strip["view"] and "No lane could boot the dashboard." in strip["view"]
     assert "doctor 1: docker is not running" in strip["view"] and "doctor 2" in strip["view"]
     assert strip["rows"] == [] and "verified" not in strip["view"]
+    assert strip["proof"] is None
 
 
 SESSION_HARNESS = _patched(HARNESS_BASE, [
@@ -254,6 +393,7 @@ SESSION_HARNESS = _patched(HARNESS_BASE, [
      "    if (how === 'throws') throw new Error('bad fetch ' + url);\n"
      "    if (how === 'rejects') return Promise.reject(new Error('offline'));\n"
      "    if (how === 'pending') return new Promise(() => {});\n"
+     "    if (how === '503') return Promise.resolve({ok: false, status: 503, json: () => Promise.resolve({error: 'unavailable'})});\n"
      "    return Promise.resolve({ok: false, status: 404, json: () => Promise.resolve({error: 'not-found'})}); }\n"),
     ("process.stdout.write(JSON.stringify({fetches, steps,",
      "process.stdout.write(JSON.stringify({renders: global.renders || 0, fetches, steps,"),
@@ -274,7 +414,7 @@ def _renders(tmp_path: Path, page: str, how: str) -> int:
 
 
 @needs_node
-@pytest.mark.parametrize("how", ["throws", "rejects", "404"])
+@pytest.mark.parametrize("how", ["throws", "rejects", "404", "503"])
 @pytest.mark.parametrize("page", SESSION_PAGES)
 def test_a_session_that_settles_without_an_answer_does_not_repaint_the_page(
         tmp_path: Path, page: str, how: str) -> None:

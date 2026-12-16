@@ -31,7 +31,7 @@ from typing import NamedTuple
 from lib import epoch
 from lib.redact import redact
 from lib.dashboard_config import valid_remote_dir
-from lib.dashboard_pages.qa_evidence import UNSUPPORTED, RunContext, run_page, status_page
+from lib.dashboard_pages.qa_evidence import PRUNED, UNSUPPORTED, RunContext, run_page, status_page
 from lib.dashboard_push import SEND_TIMEOUT_SECONDS, TEMP_SUFFIX, PushError, SshTransport
 from lib.qa_evidence import (
     CLOSED_STATES,
@@ -42,6 +42,7 @@ from lib.qa_evidence import (
     _owned,
     _resolve,
     evidence_notice,
+    evidence_status,
     walk_run,
     write_run_tar,
 )
@@ -116,7 +117,9 @@ def settled_runs(connection: sqlite3.Connection) -> list[SettledRun]:
     return [
         SettledRun(
             run_id, repo, evidence_dir, bool(is_closed), epoch.read(started_at), rowid,
-            RunContext(repo, ticket_id, round_no, state, result), evidence_notice(evidence_dir, deleted_at, state),
+            RunContext(repo, ticket_id, round_no, state, result),
+            PRUNED if deleted_at is not None and evidence_dir is not None
+            else evidence_notice(evidence_status(evidence_dir, state), state),
         )
         for run_id, repo, evidence_dir, is_closed, started_at, rowid, ticket_id, round_no, state, result, deleted_at
         in connection.execute(

@@ -15,13 +15,14 @@ import re
 import sqlite3
 import stat
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import get_args
 from urllib.parse import quote
 
-from lib import qa_evidence, qa_exploration
+from lib import qa_cloud, qa_evidence, qa_exploration
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, Scenario as LaneScenario, design_ref_ok
 from lib.dashboard import _id_parts, _qa_agent_url
 from lib.dashboard_telemetry import _text
@@ -110,6 +111,7 @@ class DbProofState:
     ruled_at: object
     head: object
     evidence_dir: object
+    bucket_deleted_at: object
     standing: _RunStanding
     retention_expiry: float | None
     lane_commits: tuple[tuple[object, ...], ...]
@@ -143,6 +145,7 @@ class _EvidenceStore:
     root_attached: bool
     run_folder_available: bool
     lanes: dict[int, _LaneInventory]
+    exploration: dict[int, _ExplorationRead]
 
 
 Inventory = dict[int, list[dict[str, object]] | None]
@@ -168,10 +171,19 @@ def read_qa_run_detail(
     row = dict(zip([column[0] for column in cursor.description], found))
     row_rowid = row.pop("_rowid")
     now_ts = time.time() if now is None else float(now)
-    detail = _job_detail(connection, row["job_id"]) if "jobs" in tables else {}
+    detail, timeout_seconds = _job_detail(connection, row["job_id"]) if "jobs" in tables else ({}, 0)
     lanes = _lane_rows(connection, run_id, tables)
-    standing = _run_standing(connection, row, row_rowid, tables, current_head, now_ts)
-    store = _read_store(evidence_root, run_id, row, detail, lanes, standing, now_ts)
+    folder = (
+        qa_evidence.open_run_evidence(evidence_root, run_id, row.get("evidence_dir"))
+        if evidence_root is not None else nullcontext(None)
+    )
+    with folder as run_fd:
+        pruned = row.get("bucket_deleted_at") is not None and qa_evidence.local_evidence(run_fd) != "files"
+        standing = _run_standing(connection, row, row_rowid, tables, current_head, now_ts, pruned=pruned)
+        store = _read_store(
+            run_fd, run_id, detail, timeout_seconds // 60, lanes, standing, now_ts,
+            root_attached=evidence_root is not None,
+        )
     inventory: Inventory = {
         lane_no: [record.entry for record in lane_inv.files] if lane_inv.manifest_present else None
         for lane_no, lane_inv in store.lanes.items()
@@ -228,7 +240,9 @@ def db_proof_state(
     row_rowid = row.pop("_rowid")
     now_ts = time.time() if now is None else float(now)
     retention_expiry = _retention_expiry_at(connection, row, tables)
-    standing = _run_standing(connection, row, row_rowid, tables, None, now_ts, retention_expiry=retention_expiry)
+    standing = _run_standing(
+        connection, row, row_rowid, tables, None, now_ts, pruned=False, retention_expiry=retention_expiry
+    )
     lane_commits: tuple[tuple[object, ...], ...] = ()
     if "qa_lanes" in tables:
         lane_commits = tuple(
@@ -245,6 +259,7 @@ def db_proof_state(
         ruled_at=row.get("ruled_at"),
         head=row.get("head"),
         evidence_dir=row.get("evidence_dir"),
+        bucket_deleted_at=row.get("bucket_deleted_at"),
         standing=standing,
         retention_expiry=retention_expiry,
         lane_commits=lane_commits,
@@ -287,16 +302,14 @@ def next_evidence_expiry(
                 continue
             earliest = _earlier_future(earliest, manifest.get("expires_at"), now_ts)
             listed = manifest.get("files")
-            kept = 0
             seen: set[tuple[str, ...]] = set()
             for item in listed if isinstance(listed, list) else ():
-                if kept >= LANE_FILES_MAX:
-                    break
                 parts = _safe_parts(item.get("path") if isinstance(item, dict) else None)
-                if parts is None or parts == (RESULT_NAME,) or parts in seen:
+                if parts is None or parts == (RESULT_NAME,):
+                    continue
+                if parts[0] != _EXPLORATION_DIR and (len(seen) >= LANE_FILES_MAX or parts in seen):
                     continue
                 seen.add(parts)
-                kept += 1
                 earliest = _earlier_future(earliest, item.get("expires_at"), now_ts)
     return earliest
 
@@ -320,9 +333,9 @@ def _run_standing(
     current_head: str | None,
     now: float,
     *,
+    pruned: bool,
     retention_expiry: float | None = None,
 ) -> _RunStanding:
-    pruned = row.get("bucket_deleted_at") is not None
     deadline = _retention_expiry_at(connection, row, tables) if retention_expiry is None else retention_expiry
     retention_expired = deadline is not None and now >= deadline
     state = row.get("state")
@@ -451,42 +464,56 @@ def _latest_lanes(lanes: list[dict[str, object]]) -> dict[object, dict[str, obje
 
 
 def _read_store(
-    evidence_root: Path | None,
+    run_fd: int | None,
     run_id: str,
-    row: dict[str, object],
     detail: dict[str, object],
+    timeout_minutes: int,
     lanes: list[dict[str, object]],
     standing: _RunStanding,
     now: float,
+    *,
+    root_attached: bool,
 ) -> _EvidenceStore:
-    if evidence_root is None:
-        return _EvidenceStore(root_attached=False, run_folder_available=False, lanes={})
-    latest_head_by_lane_no = {
-        lane["lane_no"]: lane
-        for lane in _latest_lanes(lanes).values()
-        if lane.get("kind") == "head"
+    lane_nos: set[int] = set()
+    head_by_lane_no: dict[int, dict[str, object]] = {}
+    for lane in lanes:
+        number = lane.get("lane_no")
+        if type(number) is not int:
+            continue
+        lane_nos.add(number)
+        if lane.get("kind") == "head":
+            head_by_lane_no[number] = lane
+
+    if run_fd is None:
+        exploration = {
+            lane_no: read
+            for lane_no, head_lane in head_by_lane_no.items()
+            if (read := _read_lane_exploration(
+                None, run_id, lane_no, head_lane, detail, timeout_minutes, {}, standing, False, set(), {},
+            )) is not None
+        }
+        return _EvidenceStore(
+            root_attached=root_attached, run_folder_available=False, lanes={}, exploration=exploration,
+        )
+
+    lane_map: dict[int, _LaneInventory] = {}
+    for lane_no in sorted(lane_nos):
+        lane_map[lane_no] = _read_lane_inventory(
+            run_fd,
+            run_id,
+            lane_no,
+            head_lane=head_by_lane_no.get(lane_no),
+            detail=detail,
+            timeout_minutes=timeout_minutes,
+            standing=standing,
+            now=now,
+        )
+    exploration = {
+        lane_no: inv.exploration for lane_no, inv in lane_map.items() if inv.exploration is not None
     }
-    exp_config = qa_exploration.config(detail.get("exploration"))
-    expected_reset = _expected_exploration_reset(detail)
-    with qa_evidence.open_run_evidence(evidence_root, run_id, row.get("evidence_dir")) as run_fd:
-        if run_fd is None:
-            return _EvidenceStore(root_attached=True, run_folder_available=False, lanes={})
-        lane_map: dict[int, _LaneInventory] = {}
-        for lane_no in sorted({lane["lane_no"] for lane in lanes if type(lane.get("lane_no")) is int}):
-            head_lane = latest_head_by_lane_no.get(lane_no)
-            lane_scenarios = _lane_exploration_scenarios(detail, head_lane) if head_lane is not None else ()
-            lane_map[lane_no] = _read_lane_inventory(
-                run_fd,
-                run_id,
-                lane_no,
-                head_lane=head_lane,
-                exp_config=exp_config,
-                lane_scenarios=lane_scenarios,
-                expected_reset=expected_reset,
-                standing=standing,
-                now=now,
-            )
-        return _EvidenceStore(root_attached=True, run_folder_available=True, lanes=lane_map)
+    return _EvidenceStore(
+        root_attached=True, run_folder_available=True, lanes=lane_map, exploration=exploration,
+    )
 
 
 def _read_lane_inventory(
@@ -495,49 +522,35 @@ def _read_lane_inventory(
     lane_no: int,
     *,
     head_lane: dict[str, object] | None,
-    exp_config: qa_exploration.Config | None,
-    lane_scenarios: tuple[LaneScenario, ...],
-    expected_reset: str | None,
+    detail: dict[str, object],
+    timeout_minutes: int,
     standing: _RunStanding,
     now: float,
 ) -> _LaneInventory:
     with qa_evidence.open_lane_dir(run_fd, lane_no) as lane_fd:
         manifest = None if lane_fd is None else qa_evidence.read_confined_json(lane_fd, qa_evidence.MANIFEST_NAME)
-        if manifest is None:
-            exploration = (
-                _read_lane_exploration(
-                    lane_fd, run_id, lane_no, head_lane, exp_config, lane_scenarios, expected_reset, {}, standing, False
-                )
-                if head_lane is not None
-                else None
-            )
-            return _LaneInventory(
-                manifest_present=False,
-                manifest_expired=False,
-                files=[],
-                exploration=exploration,
-            )
+        manifest_present = manifest is not None
+        manifest = manifest or {}
         listed = manifest.get("files")
         mismatches = _mismatches(manifest)
         manifest_expired = _is_expired(manifest.get("expires_at"), now)
         records: list[_FileRecord] = []
         by_path: dict[str, _FileRecord] = {}
-        seen: set[tuple[str, ...]] = set()
+        expired_paths: set[str] = set()
         for item in listed if isinstance(listed, list) else ():
-            if len(records) >= LANE_FILES_MAX:
-                break
             parts = _safe_parts(item.get("path") if isinstance(item, dict) else None)
-            if parts is None or parts == (RESULT_NAME,) or parts in seen:
+            if parts is None or parts == (RESULT_NAME,):
                 continue
-            seen.add(parts)
+            path_str = item["path"]
+            file_expired = standing.retention_expired or manifest_expired or _is_expired(item.get("expires_at"), now)
+            if file_expired and parts[0] == _EXPLORATION_DIR:
+                expired_paths.add(path_str)
+            if len(records) >= LANE_FILES_MAX or path_str in by_path:
+                continue
             on_disk = qa_evidence.confined_file_size(lane_fd, parts)
             size = item.get("size")
             reason = mismatches.get(parts)
-            file_expired = (
-                standing.retention_expired or manifest_expired or _is_expired(item.get("expires_at"), now)
-            )
             exists = on_disk is not None and not standing.pruned and not file_expired
-            path_str = "/".join(parts)
             entry: dict[str, object] = {
                 "path": path_str,
                 "url": _artifact_url(run_id, lane_no, parts),
@@ -563,18 +576,19 @@ def _read_lane_inventory(
                 run_id,
                 lane_no,
                 head_lane,
-                exp_config,
-                lane_scenarios,
-                expected_reset,
+                detail,
+                timeout_minutes,
                 by_path,
                 standing,
                 manifest_expired,
+                expired_paths,
+                mismatches,
             )
             if head_lane is not None
             else None
         )
         return _LaneInventory(
-            manifest_present=True,
+            manifest_present=manifest_present,
             manifest_expired=manifest_expired,
             files=records,
             exploration=exploration,
@@ -583,18 +597,6 @@ def _read_lane_inventory(
 
 def _artifact_url(run_id: str, lane_no: int, parts: tuple[str, ...]) -> str:
     return f"/qa/runs/{run_id}/lane-{lane_no}/" + "/".join(quote(part, safe="") for part in parts)
-
-
-def _expected_exploration_reset(detail: dict[str, object]) -> str | None:
-    raw_exp = detail.get("exploration")
-    candidates = (
-        raw_exp.get("reset") if isinstance(raw_exp, dict) else None,
-        detail.get("fixtures_load"),
-    )
-    for candidate in candidates:
-        if isinstance(candidate, str) and candidate.strip():
-            return candidate
-    return None
 
 
 def _lane_exploration_scenarios(
@@ -606,39 +608,24 @@ def _lane_exploration_scenarios(
     live_by_id: dict[str, dict[str, object]] = {}
     for item in live:
         if isinstance(item, dict) and isinstance(item.get("id"), str):
-            live_by_id[qa_id(item["id"])] = item
-    asked = [qa_id(sid) for sid in _lane_scenarios(head_lane.get("scenarios"))]
+            live_by_id[item["id"]] = item
     scenarios: list[LaneScenario] = []
-    seen: set[str] = set()
-    for qid in asked:
-        if qid in seen or qid not in live_by_id:
+    for sid in _lane_scenarios(head_lane.get("scenarios")):
+        item = live_by_id.get(sid)
+        if item is None or not all(isinstance(item.get(key), str) for key in ("criterion", "steps", "passes")):
             continue
-        seen.add(qid)
-        item = live_by_id[qid]
-        criterion = item.get("criterion")
-        steps = item.get("steps")
-        passes = item.get("passes")
-        if not isinstance(criterion, str) or not isinstance(steps, str) or not isinstance(passes, str):
+        saves = item.get("saves", [])
+        if not isinstance(saves, list) or not all(isinstance(name, str) for name in saves):
             continue
-        pack = item.get("pack")
-        scenarios.append(
-            LaneScenario(
-                id=qid,
-                criterion=criterion,
-                steps=(steps,),
-                pass_test=passes,
-                pack=pack if isinstance(pack, str) and pack else "none",
-                save=tuple(_save(item.get("saves"))),
-            )
-        )
+        scenarios.append(qa_cloud._scenario(item))
     return tuple(scenarios)
 
 
-def _safe_exploration_artifact(raw: object) -> str | None:
+def _safe_exploration_artifact(lane_fd: int, raw: object) -> str | None:
     parts = _safe_parts(raw)
     if parts is None or len(parts) < 2 or parts[0] != _EXPLORATION_DIR:
         return None
-    return "/".join(parts)
+    return "/".join(parts) if qa_evidence.confined_file_size(lane_fd, parts) is not None else None
 
 
 def _read_lane_exploration(
@@ -646,100 +633,144 @@ def _read_lane_exploration(
     run_id: str,
     lane_no: int,
     head_lane: dict[str, object],
-    exp_config: qa_exploration.Config | None,
-    lane_scenarios: tuple[LaneScenario, ...],
-    expected_reset: str | None,
+    detail: dict[str, object],
+    timeout_minutes: int,
     by_path: dict[str, _FileRecord],
     standing: _RunStanding,
     manifest_expired: bool,
+    expired_paths: set[str],
+    mismatches: dict[tuple[str, ...], str],
 ) -> _ExplorationRead | None:
+    exp_config = qa_exploration.config(detail.get("exploration"))
     if exp_config is None:
-        return None
-    attempt = head_lane.get("attempt", 1)
-    if type(attempt) is not int or attempt != 1:
         return None
     head_short = _short_sha(head_lane.get("commit_sha"))
 
-    def _summary(
-        status: str,
-        *,
-        stopped: str | None = None,
-        reset_confirmed: bool | None = None,
-        finding_count: int = 0,
-        reason: str | None = None,
-    ) -> _ExplorationRead:
+    def _summary(status: str, stage: qa_cloud.ExplorationStage, reason: str | None) -> _ExplorationRead:
+        reason = _scrub(reason, REASON_LIMIT)
         return _ExplorationRead(
             lane_summary={
                 "lane_no": lane_no,
+                "attempt": attempt if type(attempt) is int else None,
                 "tested_head_short": head_short,
+                "stage": stage,
+                "stage_reason": reason,
                 "status": status,
-                "stopped": stopped,
-                "reset_confirmed": reset_confirmed,
-                "finding_count": finding_count,
+                "stopped": None,
+                "reset_confirmed": None,
+                "finding_count": 0,
                 "unavailable_reason": reason,
             },
             findings=[],
         )
 
+    commit = head_lane.get("commit_sha")
+    lane_id = head_lane.get("lane_id")
+    runner = head_lane.get("runner")
+    attempt = head_lane.get("attempt")
+    kind = head_lane.get("kind")
+    if (
+        not isinstance(commit, str)
+        or not isinstance(lane_id, str)
+        or not isinstance(runner, str)
+        or type(attempt) is not int
+        or not isinstance(kind, str)
+    ):
+        return _summary("refused", "requested", "record is for another run, lane or commit")
+    scenarios = _lane_exploration_scenarios(detail, head_lane)
+    reset = qa_cloud._exploration_reset(detail.get("exploration"))
+    skip = qa_cloud.post_boot_skip(
+        exp_config,
+        scenarios,
+        lane_id=lane_id,
+        kind=kind,
+        attempt=attempt,
+        runner=runner,
+        timeout_minutes=timeout_minutes,
+        reset=reset,
+    )
+    if skip is not None:
+        return _summary("skipped", "requested", skip)
     if lane_fd is None:
-        return _summary("unavailable", reason="lane evidence directory missing")
-    try:
-        dir_info = os.lstat(_EXPLORATION_DIR, dir_fd=lane_fd)
-    except FileNotFoundError:
-        return _summary("unavailable", reason="no exploration record")
-    except OSError:
-        return _summary("refused", reason="malformed exploration record")
-    if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
-        return _summary("refused", reason="malformed exploration record")
-
+        stored = head_lane.get("reason")
+        return _summary("unavailable", "eligible", stored if isinstance(stored, str) else "lane evidence directory missing")
     try:
         exp_fd = os.open(_EXPLORATION_DIR, _DIR_FLAGS, dir_fd=lane_fd)
+    except FileNotFoundError:
+        return _summary("unavailable", "eligible", "no post-boot receipt")
     except OSError:
-        return _summary("refused", reason="malformed exploration record")
+        return _summary("refused", "eligible", "malformed exploration record")
+    record_loss: tuple[str, str] | None = None
     try:
-        try:
-            os.lstat(_EXPLORATION_FILE, dir_fd=exp_fd)
-        except FileNotFoundError:
-            return _summary("unavailable", reason="no exploration record")
-        except OSError:
-            return _summary("refused", reason="malformed exploration record")
         if standing.pruned:
-            return _summary("pruned", reason="evidence pruned from storage")
-        record_meta = by_path.get(qa_exploration.RECORD)
-        if standing.retention_expired or manifest_expired or (record_meta is not None and record_meta.expired):
-            reason = (
-                "evidence expired after retention window"
-                if standing.retention_expired
-                else "exploration record expired"
-            )
-            return _summary("expired", reason=reason)
-        if record_meta is not None and record_meta.mismatch_reason is not None:
-            return _summary("refused", reason=f"exploration record failed integrity check ({record_meta.mismatch_reason})")
-        data = qa_evidence.read_confined_json(exp_fd, _EXPLORATION_FILE, cap=qa_exploration.RECORD_CAP)
+            return _summary("pruned", "eligible", "evidence pruned from storage")
+        if standing.retention_expired:
+            return _summary("expired", "eligible", "evidence expired after retention window")
+        for path, label in ((qa_cloud._MEASUREMENT_RECORD, "receipt"), (qa_exploration.RECORD, "record")):
+            if manifest_expired or path in expired_paths:
+                loss = ("expired", f"exploration {label} expired")
+            elif mismatch := mismatches.get(tuple(path.split("/"))):
+                loss = ("refused", f"exploration {label} failed integrity check ({mismatch})")
+            else:
+                continue
+            if label == "receipt":
+                return _summary(loss[0], "eligible", loss[1])
+            record_loss = loss
+        record: dict | qa_exploration.Refused
+        if record_loss is not None:
+            record = qa_exploration.Refused(record_loss[1])
+        else:
+            try:
+                info = os.lstat(_EXPLORATION_FILE, dir_fd=exp_fd)
+            except FileNotFoundError:
+                record = qa_exploration.Refused("no exploration record")
+            except OSError:
+                record = qa_exploration.Refused("malformed exploration record")
+            else:
+                data = (
+                    qa_evidence.read_confined_json(exp_fd, _EXPLORATION_FILE, cap=qa_exploration.RECORD_CAP)
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    else None
+                )
+                record = data if data is not None else qa_exploration.Refused("malformed exploration record")
+        measurement = qa_evidence.read_confined_json(exp_fd, "measurement.json", cap=qa_exploration.RECORD_CAP)
     finally:
         os.close(exp_fd)
 
-    if data is None:
-        return _summary("refused", reason="malformed exploration record")
-    commit = head_lane.get("commit_sha")
-    if not isinstance(commit, str):
-        return _summary("refused", reason="record is for another run, lane or commit")
-    allowed = qa_exploration.offered_probes(
-        exp_config, lane_scenarios, lane=f"lane-{lane_no}", attempt=attempt
+    def read_artifact(path: str) -> bytes | None:
+        parts = tuple(path.split("/"))
+        if path in expired_paths or parts in mismatches:
+            return None
+        try:
+            with qa_evidence._open_file(lane_fd, parts) as handle:
+                raw = handle.read(qa_exploration.RECORD_CAP + 1)
+        except OSError:
+            return None
+        return raw if len(raw) <= qa_exploration.RECORD_CAP else None
+
+    status = qa_cloud.exploration_status(
+        exp_config,
+        scenarios,
+        binding=qa_cloud.ExplorationBinding(
+            commit=commit, run_id=run_id, lane_id=lane_id, lane_no=lane_no, attempt=attempt, runner=runner, kind=kind,
+        ),
+        timeout_minutes=timeout_minutes,
+        reset=reset,
+        measurement=measurement,
+        record=record,
+        resolve_artifact=lambda raw: _safe_exploration_artifact(lane_fd, raw),
+        read_artifact=read_artifact,
     )
-    parsed = qa_exploration.parse_record(
-        data,
-        run_id=run_id,
-        lane=lane_no,
-        commit=commit,
-        allowed=allowed,
-        actions=min(exp_config.actions, EXPLORATION_FINDINGS_MAX),
-        minutes=exp_config.minutes,
-        expected_reset=expected_reset,
-        resolve_artifact=_safe_exploration_artifact,
-    )
-    if isinstance(parsed, qa_exploration.Refused):
-        return _summary("refused", reason=parsed.reason)
+    assert status is not None
+    parsed = status.record
+    if parsed is None:
+        if record_loss is not None and status.reason == record_loss[1]:
+            label = record_loss[0]
+        elif status.reason in ("no post-boot receipt", "no exploration record"):
+            label = "unavailable"
+        else:
+            label = "refused"
+        return _summary(label, status.stage, status.reason)
 
     findings = [
         _format_exploration_finding(obs, lane_fd, run_id, lane_no, head_short, by_path, standing)
@@ -748,7 +779,10 @@ def _read_lane_exploration(
     return _ExplorationRead(
         lane_summary={
             "lane_no": lane_no,
+            "attempt": attempt,
             "tested_head_short": head_short,
+            "stage": status.stage,
+            "stage_reason": status.reason,
             "status": "recorded",
             "stopped": parsed.stopped,
             "reset_confirmed": parsed.reset_confirmed,
@@ -888,16 +922,16 @@ def _file_scenario(entry: dict[str, object]) -> str | None:
     return qa_id(folder) if _SLICE_SCENARIO.fullmatch(folder) else None
 
 
-def _job_detail(connection: sqlite3.Connection, job_id: object) -> dict[str, object]:
+def _job_detail(connection: sqlite3.Connection, job_id: object) -> tuple[dict[str, object], int]:
     if not isinstance(job_id, str):
-        return {}
-    found = connection.execute("SELECT detail FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return {}, 0
+    found = connection.execute("SELECT detail, timeout_seconds FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if found is None or not isinstance(found[0], str):
-        return {}
+        return {}, 0
     try:
-        return as_object(load_row(connection, job_id, found[0])) or {}
+        return as_object(load_row(connection, job_id, found[0])) or {}, _positive_int(found[1]) or 0
     except (ValueError, OSError):
-        return {}
+        return {}, 0
 
 
 def _scrub(value: object, limit: int) -> str | None:
@@ -1159,15 +1193,20 @@ def _evidence_summary(
 
     exp_lanes: list[dict[str, object]] = []
     exp_findings: list[dict[str, object]] = []
-    for lane in latest_sorted:
-        if lane.get("kind") != "head":
+    current = {id(lane) for lane in latest.values()}
+    for lane_no, read in sorted(store.exploration.items()):
+        lane = next(item for item in reversed(lanes) if item["lane_no"] == lane_no and item.get("kind") == "head")
+        if id(lane) not in current:
+            reason = _scrub(lane.get("reason"), REASON_LIMIT)
+            exp_lanes.append({
+                **read.lane_summary,
+                "status": "replaced",
+                "finding_count": 0,
+                "unavailable_reason": f"replaced after {reason}" if reason else "replaced",
+            })
             continue
-        lane_no = lane.get("lane_no")
-        lane_inv = store.lanes.get(lane_no) if type(lane_no) is int else None
-        if lane_inv is None or lane_inv.exploration is None:
-            continue
-        exp_lanes.append(lane_inv.exploration.lane_summary)
-        for finding in lane_inv.exploration.findings:
+        exp_lanes.append(read.lane_summary)
+        for finding in read.findings:
             if len(exp_findings) >= EXPLORATION_FINDINGS_MAX:
                 break
             exp_findings.append(finding)

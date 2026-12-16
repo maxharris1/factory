@@ -7,6 +7,7 @@ dispatch, disk I/O, or fixture-existence checks.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -14,7 +15,10 @@ from typing import Literal
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
-from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence
+from lib import journeys as qa_journeys
+from lib.dispatcher import Comment
+from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence, issue_criteria, numbered
+from lib.evidence.scenarios import EditedTag, LiveScenarios, from_plan, qa_scenarios
 from lib.factory_md import FactoryConfig
 from lib.feeder.gates import PlanMode, plan_mode_for
 from lib.feeder.template import (
@@ -28,7 +32,7 @@ from lib.feeder.template import (
     ui_surface_warnings,
 )
 from lib.feeder_gates import Progress, Ref, github_refs, is_main_fix, linear_status, parse_gate_lines
-from lib.journeys import NO_VERIFY, FeatureMap, Journey, map_problems, match_pr_surface, qa_tag
+from lib.journeys import NO_VERIFY, FeatureMap, Journey, QaPlan, map_problems, match_pr_surface, qa_plan, qa_tag
 from lib.split_coverage import _extract_req_tags
 
 CriterionOwner = Literal["review", "qa", "operator"]
@@ -43,6 +47,7 @@ QaGateStatus = Literal["covered", "uncovered", "unreachable", "not-applicable"]
 QaGateMode = Literal["block", "report", "off"]
 FindingSeverity = Literal["error", "warning"]
 StartState = Literal["building", "planning"]
+BriefTagKind = Literal["qa-tag-changed", "qa-tag-added", "qa-tag-removed", "qa-criterion-removed"]
 
 TITLE_LIMIT = 180
 CRITERIA_TEXT_LIMIT = TEXT_LIMIT
@@ -741,6 +746,175 @@ class TicketPreview:
             "title_length": self.title_length,
             "title_limit": self.title_limit,
         }
+
+
+@dataclass(frozen=True)
+class BriefPassTestChange:
+    scenario_id: str
+    criterion: str
+    lane: Literal["regression", "new"]
+    journeys: tuple[str, ...]
+    frozen_pass_test: str
+    proposed_pass_test: str
+    kind: Literal["pass-test-stale"] = "pass-test-stale"
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "scenario_id": self.scenario_id,
+            "criterion": self.criterion,
+            "lane": self.lane,
+            "journeys": list(self.journeys),
+            "frozen_pass_test": self.frozen_pass_test,
+            "proposed_pass_test": self.proposed_pass_test,
+        }
+
+
+@dataclass(frozen=True)
+class BriefTagChange:
+    criterion: str
+    kind: BriefTagKind
+    frozen_journeys: tuple[str, ...]
+    proposed_journeys: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "criterion": self.criterion,
+            "kind": self.kind,
+            "frozen_journeys": list(self.frozen_journeys),
+            "proposed_journeys": list(self.proposed_journeys),
+        }
+
+
+@dataclass(frozen=True)
+class BriefComparison:
+    has_qa_plan: bool
+    edited_tag_criterion: str | None = None
+    edited_tag_reason: str | None = None
+    pass_test_changes: tuple[BriefPassTestChange, ...] = ()
+    status: Literal["match", "drift", "edited-tag", "no-qa-plan", "missing", "malformed", "ambiguous"] = "match"
+    tag_changes: tuple[BriefTagChange, ...] = ()
+    problems: tuple[str, ...] = ()
+
+    @property
+    def has_drift(self) -> bool:
+        return bool(self.pass_test_changes)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "tag_changes": [change.to_dict() for change in self.tag_changes],
+            "problems": list(self.problems),
+            "has_qa_plan": self.has_qa_plan,
+            "has_drift": self.has_drift,
+            "edited_tag_criterion": self.edited_tag_criterion,
+            "edited_tag_reason": self.edited_tag_reason,
+            "pass_test_changes": [change.to_dict() for change in self.pass_test_changes],
+        }
+
+
+def _brief_tag_changes(frozen: QaPlan, proposed: QaPlan, draft_ids: set[str]) -> tuple[BriefTagChange, ...]:
+    before = {check.ac: check.journeys for check in frozen.checks}
+    after = {check.ac: check.journeys for check in proposed.checks}
+    changes = []
+    for ac in sorted(before.keys() | after.keys(), key=lambda ac: (len(ac), ac)):
+        if before.get(ac) == after.get(ac):
+            continue
+        kind: BriefTagKind
+        if ac not in draft_ids:
+            kind = "qa-criterion-removed"
+        elif ac not in after:
+            kind = "qa-tag-removed"
+        elif ac not in before:
+            kind = "qa-tag-added"
+        else:
+            kind = "qa-tag-changed"
+        changes.append(BriefTagChange(ac, kind, before.get(ac, ()), after.get(ac, ())))
+    return tuple(changes)
+
+
+def compare_brief_handoff(existing_brief: str, draft_body: str) -> BriefComparison:
+    existing_plan = QaPlan.parse(existing_brief)
+    listed = issue_criteria(draft_body)
+    criteria = listed or numbered(draft_body)
+    missing = []
+    if not existing_brief.strip():
+        missing.append("brief-empty")
+    if not criteria:
+        missing.append("draft-criteria-missing")
+    if missing:
+        return BriefComparison(existing_plan is not None, status="missing", problems=tuple(missing))
+
+    titles = [title for title, _ in qa_journeys._sections(qa_journeys._unfenced(existing_brief))]
+    problems = []
+    if titles.count("QA journeys") > 1 or titles.count("QA criteria") > 1:
+        problems.append("brief-qa-plan-duplicate")
+    if existing_plan:
+        counts = Counter(check.ac for check in existing_plan.checks)
+        problems.extend(f"brief-check-duplicate:{ac}" for ac, count in counts.items() if count > 1)
+    for criterion in criteria:
+        prefix = _AC_PREFIX.match(criterion.text)
+        if prefix and prefix[1].lower() != criterion.id:
+            problems.append(f"draft-ac-prefix-mismatch:{criterion.id}!={prefix[1].lower()}")
+    if problems:
+        return BriefComparison(existing_plan is not None, status="ambiguous", problems=tuple(problems))
+
+    if existing_plan is None:
+        if "QA journeys" not in titles and "QA criteria" not in titles:
+            return BriefComparison(False, status="no-qa-plan")
+        return BriefComparison(False, status="malformed", problems=("brief-qa-plan-malformed",))
+    journey_ids = {journey.id for journey in existing_plan.journeys}
+    if ("QA criteria" in titles and not existing_plan.checks) or any(
+        not journey_ids.issuperset(check.journeys) for check in existing_plan.checks
+    ):
+        return BriefComparison(False, status="malformed", problems=("brief-qa-plan-malformed",))
+
+    proposed_plan = qa_plan(
+        existing_plan.verify,
+        existing_plan.base_sha,
+        existing_plan.journeys,
+        ((criterion.id, criterion.text) for criterion in criteria),
+    )
+    if any(not qa_journeys.ID.fullmatch(j) for check in proposed_plan.checks for j in check.journeys):
+        return BriefComparison(True, status="malformed", problems=("draft-qa-tag-malformed",))
+    tag_changes = _brief_tag_changes(existing_plan, proposed_plan, {criterion.id for criterion in criteria})
+    rendered = qa_scenarios(
+        Comment(id="existing-brief", author="orchestrator", body=existing_brief, created_at=0.0),
+        listed,
+        (),
+    )
+    if isinstance(rendered, EditedTag):
+        return BriefComparison(
+            has_qa_plan=True,
+            status="edited-tag",
+            tag_changes=tag_changes,
+            edited_tag_criterion=rendered.criterion,
+            edited_tag_reason=rendered.reason,
+        )
+    assert isinstance(rendered, LiveScenarios)
+    if tag_changes:
+        return BriefComparison(True, status="ambiguous", problems=("draft-criteria-unlisted",))
+
+    proposed_live = from_plan(proposed_plan)
+    proposed_by_criterion = {scenario.criterion: scenario for scenario in proposed_live.scenarios}
+    checks_by_ac = {check.ac: check for check in existing_plan.checks}
+    regression_ids = frozenset(rendered.regression)
+    changes: list[BriefPassTestChange] = []
+    for active in rendered.scenarios:
+        proposed = proposed_by_criterion[active.criterion]
+        if active.passes == proposed.passes:
+            continue
+        changes.append(
+            BriefPassTestChange(
+                scenario_id=active.id,
+                criterion=active.criterion,
+                lane="regression" if active.id in regression_ids else "new",
+                journeys=checks_by_ac[active.criterion].journeys,
+                frozen_pass_test=active.passes,
+                proposed_pass_test=proposed.passes,
+            )
+        )
+    return BriefComparison(True, status="drift" if changes else "match", pass_test_changes=tuple(changes))
 
 
 @dataclass(frozen=True)

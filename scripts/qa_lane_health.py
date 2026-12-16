@@ -16,6 +16,11 @@ SQLite snapshot in read-only mode. Omit `--since` to default to 7 days before
 
 Add `--slow-warning-seconds N` to also count accepted attempts that had no
 bundle or finish N seconds after acceptance, evaluated at `--until`.
+
+Add `--launch-spacing-seconds N` to also count, per cloud provider, accepted
+attempts by whether their launch came within N seconds of another launch.
+Add `--pool-breakdown` with it to also reconcile reported over settled launches
+and accepted launches per provider and retry stratum.
 """
 
 from __future__ import annotations
@@ -86,10 +91,25 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         help="Opt-in: seconds after runner acceptance without a bundle or finish before an attempt is flagged.",
     )
+    parser.add_argument(
+        "--launch-spacing-seconds",
+        type=float,
+        help="Opt-in: launches this many seconds apart or closer on one provider count as a group.",
+    )
+    parser.add_argument(
+        "--pool-breakdown",
+        action="store_true",
+        help="Opt-in with --launch-spacing-seconds: reconcile launch and acceptance outcomes per retry stratum.",
+    )
     args = parser.parse_args(argv)
-    threshold = args.slow_warning_seconds
-    if threshold is not None and not (math.isfinite(threshold) and threshold > 0):
-        parser.error("--slow-warning-seconds must be a positive finite number")
+    if args.pool_breakdown and args.launch_spacing_seconds is None:
+        parser.error("--pool-breakdown requires --launch-spacing-seconds")
+    for flag, value in (
+        ("--slow-warning-seconds", args.slow_warning_seconds),
+        ("--launch-spacing-seconds", args.launch_spacing_seconds),
+    ):
+        if value is not None and not (math.isfinite(value) and value > 0):
+            parser.error(f"{flag} must be a positive finite number")
 
     try:
         until = parse_utc(args.until)
@@ -110,7 +130,9 @@ def main(argv: list[str] | None = None) -> int:
             since=since,
             until=until,
             recovery_cases=recovery_cases,
-            slow_warning_seconds=threshold,
+            slow_warning_seconds=args.slow_warning_seconds,
+            launch_spacing_seconds=args.launch_spacing_seconds,
+            pool_breakdown=args.pool_breakdown,
         )
     except (OSError, ValueError, EvalLaneHealthError) as exc:
         parser.error(str(exc))

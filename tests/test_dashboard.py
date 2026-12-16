@@ -2665,6 +2665,29 @@ def test_qa_run_media_chunks_images_and_videos_caps_at_12_and_filters_secrets(tm
     assert secret_id not in dumped
 
 
+def test_qa_run_bucket_deleted_with_local_files_is_present(tmp_path: Path) -> None:
+    from tests.dashboard_test_support import _run
+
+    db = tmp_path / "orch.db"
+    make_db(db)
+    run_id = "ab" * 16
+    folder = _write_qa_media_dir(
+        tmp_path / run_id, [("s-1", "verified")], ["s-1/after-screenshot.png", "s-1/pass-test-output.txt"]
+    )
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/factory", "6043", state="ship")
+        _run(connection, run_id, "6043", result="PASS", finished_at=NOW - 300,
+             evidence_dir=str(folder), bucket_deleted_at=NOW - 50)
+
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    [run] = snapshot["qa"]["runs"]
+    assert run["evidence"] == "present"
+    assert run["evidence_label"] is None
+    [media] = run["media"]
+    assert "".join(media["path_parts"]) == "s-1/after-screenshot.png"
+    assert str(folder) not in json.dumps(snapshot)
+
+
 def test_qa_run_missing_and_pruned_evidence_omit_media_preserve_labels_and_redact_paths(tmp_path: Path) -> None:
     from tests.dashboard_test_support import _run
 
@@ -2674,11 +2697,10 @@ def test_qa_run_missing_and_pruned_evidence_omit_media_preserve_labels_and_redac
     missing_id = "12" * 16
     pruned_id = "34" * 16
     short_id = "short-run-id"
-    pruned_dir = _write_qa_media_dir(
-        tmp_path / "private-pruned-evidence",
-        [("qa-1", "verified")],
-        ["qa-1/shot.png"],
-    )
+    pruned_dir = tmp_path / "private-pruned-evidence"
+    (pruned_dir / "lane-1").mkdir(parents=True)
+    (pruned_dir / "lane-1/manifest.json").write_text('{"files": [{"path": "qa-1/shot.png"}]}')
+    short_dir = _write_qa_media_dir(tmp_path / short_id, [("qa-1", "verified")], ["qa-1/shot.png"])
     with sqlite3.connect(db) as connection:
         for tid in ("3860", "3861", "3862"):
             add_ticket(connection, repo, tid, state="ship")
@@ -2687,7 +2709,7 @@ def test_qa_run_missing_and_pruned_evidence_omit_media_preserve_labels_and_redac
         _run(connection, pruned_id, "3861", repo=repo, result="PASS", finished_at=NOW - 200,
              evidence_dir=str(pruned_dir), bucket_deleted_at=NOW - 50)
         _run(connection, short_id, "3862", repo=repo, result="PASS", finished_at=NOW - 100,
-             evidence_dir=str(pruned_dir), bucket_deleted_at=None)
+             evidence_dir=str(short_dir), bucket_deleted_at=None)
 
     snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
     out = tmp_path / "out"

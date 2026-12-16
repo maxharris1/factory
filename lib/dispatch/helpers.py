@@ -637,7 +637,7 @@ def _acted_verdict(outcome: str | None) -> bool:
 
 
 def _accepted_approve(outcome: str | None) -> bool:
-    return _acted_verdict(outcome) or outcome == "approve-ci-red-fix"
+    return _acted_verdict(outcome) or outcome in ("approve-ci-red-fix", "approve-ci-base-update")
 
 
 def _round_number(value: object) -> int | None:

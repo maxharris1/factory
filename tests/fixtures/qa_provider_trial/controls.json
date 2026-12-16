@@ -1,0 +1,5 @@
+{
+  "clean": {"doctor_status": 200, "title": "Show the live run on the ticket page", "result": "PASS", "cause": "verified"},
+  "seeded-defect": {"doctor_status": 200, "title": "Publish QA evidence for each lane", "result": "FAIL", "cause": "product-defect"},
+  "unavailable-env": {"doctor_status": 503, "title": null, "result": null, "cause": "setup-failure"}
+}

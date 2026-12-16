@@ -7,6 +7,7 @@ import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
 
 from lib.brief.common import _REPO, _SKILL, _URL, BriefError, code_span, fenced
 from lib.design_contract import MODES
@@ -14,7 +15,15 @@ from lib.factory_md import QA_RUNNERS, QaEvidence, QaLane
 from lib.pstack_pin import FACTORY_DIR
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.qa_env_manifest import MANIFEST_ORIGINS, valid_scratch_path
-from lib.qa_storage import PASS_OUTPUT, LaneLinks, UploadLink, check_id, pack_key
+from lib.qa_storage import (
+    PASS_OUTPUT,
+    STARTUP_PHASES,
+    STARTUP_RECEIPT_CAP,
+    LaneLinks,
+    UploadLink,
+    check_id,
+    pack_key,
+)
 
 if TYPE_CHECKING:
     from lib.role_context import KnowledgeContext
@@ -25,6 +34,7 @@ RESULT = "result.json"
 AFTER_SCREENSHOT = "after-screenshot.png"
 RECEIPTS = (AFTER_SCREENSHOT, PASS_OUTPUT)
 WORKTREE = "/tmp/lane-worktree"
+BOOT_WAIT_SECONDS = 180
 SCENARIO_MARKER_CAP = 256
 SCENARIO_MARKER_TEMP = ".scenario.tmp"
 POST_BOOT_HEADING = "## Post-boot investigation (optional)"
@@ -81,6 +91,7 @@ class LaneFacts:
     environment_manifest: Mapping[str, object] | None = None
     knowledge: KnowledgeContext | None = None
     post_boot: PostBoot | None = None
+    attempt: int = 1
 
 
 def design_ref_ok(ref: str) -> bool:
@@ -188,6 +199,8 @@ def _check(facts: LaneFacts, runner: str) -> None:
         raise BriefError("lane must be 1 to 8")
     if facts.kind not in _KINDS:
         raise BriefError(f"{facts.kind!r} is not a lane kind")
+    if type(facts.attempt) is not int or facts.attempt < 1:
+        raise BriefError("attempt must be a whole number of at least 1")
     if facts.verify is not None and not _SKILL.fullmatch(facts.verify):
         raise BriefError("verify must be a skill name")
     if facts.evidence.video not in _VIDEO or facts.evidence.trace not in _TRACE:
@@ -343,6 +356,10 @@ def _check_links(facts: LaneFacts) -> None:
         raise BriefError("checkpoint links must name each of the lane's scenarios once, in order")
     if not all(_URL.fullmatch(link.url) for c in checkpoints for link in (c.image, c.note)):
         raise BriefError("each checkpoint upload needs an https:// link")
+    if links.startup and tuple(s.phase for s in links.startup) != STARTUP_PHASES:
+        raise BriefError(f"startup links must name {', '.join(STARTUP_PHASES)} once each, in that order")
+    if not all(_URL.fullmatch(s.link.url) for s in links.startup):
+        raise BriefError("each startup receipt upload needs an https:// link")
     try:
         expected = {pack_key(pack) for pack in pack_ids(facts.scenarios)}
     except ValueError:
@@ -362,6 +379,26 @@ def _tested(facts: LaneFacts, kind: _Kind) -> str:
 
 def _folder(facts: LaneFacts) -> str:
     return f"/tmp/swarm-{facts.pr}/worker-{facts.lane}"
+
+
+def _startup_folder(facts: LaneFacts) -> str:
+    return f"/tmp/swarm-{facts.pr}/startup-{facts.lane}"
+
+
+def _receipt(facts: LaneFacts, kind: _Kind, phase: str) -> str:
+    step, _, outcome = phase.partition("doctor-")
+    payload = json.dumps({
+        "schema": 1, "run_id": facts.run_id, "lane": facts.lane, "attempt": facts.attempt,
+        "commit": _tested(facts, kind), "phase": "doctor" if outcome else step, "outcome": outcome or "ok",
+    }, separators=(",", ":"))
+    if len(payload.encode()) + 1 > STARTUP_RECEIPT_CAP:
+        raise BriefError(f"the {phase} receipt is over {STARTUP_RECEIPT_CAP} bytes")
+    folder = _startup_folder(facts)
+    link = next(s.link for s in facts.links.startup if s.phase == phase)
+    return (
+        f"mkdir -p {folder} && printf '%s\\n' {shlex.quote(payload)} > {folder}/{phase}.json && "
+        f"{_post(link, f'{folder}/{phase}.json', bounded=True)} || true"
+    )
 
 
 def _packs_folder(facts: LaneFacts) -> str:
@@ -393,13 +430,26 @@ def _goal(facts: LaneFacts, kind: _Kind) -> str:
 
 def _commit(facts: LaneFacts, kind: _Kind) -> str:
     sha = _tested(facts, kind)
+    lines = [f"git cat-file -e {sha}^{{commit}} 2>/dev/null || git fetch origin {sha}",
+             f"git worktree add --detach {WORKTREE} {sha}"]
+    receipts = ""
+    if facts.links.startup:
+        lines = [
+            _receipt(facts, kind, "checkout-start"), *lines,
+            f'[ "$(git -C {WORKTREE} rev-parse HEAD)" = {sha} ] && {_receipt(facts, kind, "checkout")}',
+        ]
+        receipts = (
+            "\n\nEach line that ends in `|| true` posts a startup receipt. Run each one once where it stands and "
+            "never retry it. A receipt is only an observation: a failed post never stops the lane or changes "
+            "its result."
+        )
     return (
         "## Exact commit\n"
         f"Test commit `{sha}`. It is {kind.commit_label.format(pr=facts.pr)}. "
         "The commit may already be in your clone. Fetch it from `origin` only when it is missing. "
         "Check it out into a second worktree:\n\n"
-        + fenced(f"git cat-file -e {sha}^{{commit}} 2>/dev/null || git fetch origin {sha}\n"
-                 f"git worktree add --detach {WORKTREE} {sha}")
+        + fenced("\n".join(lines))
+        + receipts
         + f"\n\nConfirm that `git -C {WORKTREE} rev-parse HEAD` prints `{sha}`. "
         "A lane never adds a remote, never asks to attach a repository, and never waits for a reply. "
         f"If the commit still cannot be checked out, write `{RESULT}` with status `BLOCKED` and the git output. "
@@ -412,10 +462,126 @@ def _commit(facts: LaneFacts, kind: _Kind) -> str:
 def _boot(facts: LaneFacts) -> str:
     return (
         "## Boot\n"
-        "Run the boot command in the second worktree:\n\n"
-        + fenced(facts.lane_config.boot)
-        + "\n\nWait until it reports ready. Record the elapsed boot time in seconds as `boot_seconds`."
+        "Run this block in the second worktree. It starts the boot command in the background with its output in "
+        f"`{_startup_folder(facts)}/boot.log`. It returns once the command exits successfully or "
+        f"{code_span(facts.lane_config.base_url)} answers, so a long-lived service keeps running. "
+        "It refuses to boot while something it did not start answers there, never counts a listener the boot "
+        "command did not start as ready, and run again it reuses the healthy instance it started. "
+        "Record the `boot_seconds` it prints. A non-zero exit means the boot never reported ready:\n\n"
+        + fenced(_boot_script(facts, _KINDS[facts.kind]))
     )
+
+
+def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
+    lane = facts.lane_config
+    owner = shlex.quote(f"{facts.run_id} {facts.lane} {facts.attempt} {_tested(facts, kind)}")
+    url = shlex.quote(lane.base_url)
+    parts = urlsplit(lane.base_url)
+    loopback = parts.hostname in ("127.0.0.1", "localhost", "::1")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    host = parts.netloc.rpartition("@")[2]
+    request = shlex.join((f"GET {parts.path or '/'}{'?' + parts.query if parts.query else ''} HTTP/1.0",
+                          f"Host: {host}", "Connection: close", ""))
+    healthy = " && ".join((
+        "answers", *(('ours "$(sed -n 2p "$S/owner")"',) if loopback else ()),
+        *(f"sh -c {shlex.quote(command)}" for command in lane.doctor),
+    ))
+    stranger = f"something this lane did not start already answers at {lane.base_url}"
+    unowned = (f"cannot tell which process answers https at {lane.base_url}; give the lane an http base_url"
+               if parts.scheme == "https" else f"something this lane did not start answers at {lane.base_url}")
+
+    def receipt(phase: str) -> tuple[str, ...]:
+        return (_receipt(facts, kind, phase),) if facts.links.startup else ()
+
+    if not loopback or parts.scheme == "https":
+        answers = f"answers() {{ curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null {url} 2>/dev/null; }}"
+        probe: tuple[str, ...] = (answers, *(("ours() { return 1; }",) if loopback else ()))
+    else:
+        probe = (
+            "conns() {",
+            f"  if command -v ss >/dev/null; then ss -Htnp state established '( sport = :{port} or dport = :{port} )' "
+            '2>/dev/null | awk \'{ l = ""; r = ""; for (i = 1; i <= NF; i++) if ($i ~ /:[0-9]+$/) { l = r; r = $i } '
+            'n = split($0, a, "pid="); if (n < 2) print 0, l, r; '
+            'for (i = 2; i <= n; i++) { sub(/[^0-9].*/, "", a[i]); print a[i], l, r } }\'',
+            f"  else lsof -nP -iTCP:{port} -sTCP:ESTABLISHED -Fpn 2>/dev/null | awk '/^p/ {{ p = substr($0, 2) }} "
+            '/^n/ { split(substr($0, 2), e, "->"); print p, e[1], e[2] }\'; fi',
+            "}",
+            "served() {",
+            '  conns | awk -v c="$1" \'{ gsub(/\\[|\\]|::ffff:/, ""); k[NR] = $2 " " $3; p[NR] = $1; if ($1 == c) m = $3 " " $2 } '
+            'END { for (i = 1; i <= NR; i++) if (m != "" && k[i] == m && p[i] != c) o = o " " p[i]; print o }\'',
+            "}",
+            "answers() {",
+            '  rm -f "$S/probe" "$S/answer"; mkfifo "$S/probe" || return 1',
+            "  bash -c 'exec 3<>\"/dev/tcp/$1/$2\" && cat >&3 && exec cat <&3' dial "
+            f'{shlex.quote(parts.hostname)} {port} <"$S/probe" >"$S/answer" 2>/dev/null & c=$!',
+            '  exec 4>"$S/probe"; O=; i=0',
+            '  while [ $i -lt 20 ] && kill -0 "$c" 2>/dev/null; do',
+            '    O=$(served "$c"); i=$((i + 1)); case "$O " in " " | *" 0 "*) sleep 0.1 ;; *) break ;; esac',
+            "  done",
+            f"  ( printf '%s\\r\\n' {request} >&4 ) 2>/dev/null; exec 4>&-",
+            '  r=1; i=0; while [ $i -lt 50 ]; do',
+            '    if ! kill -0 "$c" 2>/dev/null; then wait "$c" && whole 1 && r=0; break; fi',
+            '    whole 0 && { r=0; break; }; i=$((i + 1)); sleep 0.1',
+            "  done",
+            '  kill "$c" 2>/dev/null; wait "$c" 2>/dev/null; rm -f "$S/probe" "$S/answer"; return $r',
+            "}",
+            "whole() {",
+            '  LC_ALL=C awk -v n="$(wc -c <"$S/answer")" -v e="$1" \'NR == 1 { if ($1 !~ /^HTTP\\//) exit; s = $2 } '
+            '!h { b += length($0) + 1; if ($0 == "\\r" || $0 == "") h = 1; '
+            'else if (tolower($0) ~ /^content-length:/) { v = $0; sub(/^[^:]*:[ \\t]*/, "", v); l = v + 0; f = 1 } } '
+            'END { exit !(h && (s ~ /^(1|204|304)/ || (f ? n - b >= l : e))) }\' "$S/answer"',
+            "}",
+            "started() {",
+            '  q=$2; while [ "${q:-1}" -gt 1 ]; do',
+            '    [ "$q" = "$1" ] || [ "$(ps -o pgid= -p "$q" | tr -d \' \')" = "$1" ] && return 0',
+            "    q=$(ps -o ppid= -p \"$q\" | tr -d ' ')",
+            "  done; return 1",
+            "}",
+            'ours() { n=; for q in $O; do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }',
+        )
+
+    return "\n".join((
+        "(",
+        f'S={_startup_folder(facts)}; mkdir -p "$S"',
+        *probe,
+        'stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }',
+        f'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = {owner} ]; then',
+        f'  if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
+        '  stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1',
+        "fi",
+        *((f"if answers; then echo {shlex.quote(stranger)} >&2; exit 1; fi",) if loopback else ()),
+        "T=$(date +%s)",
+        *receipt("boot"),
+        "launch() {",
+        '  if command -v setsid >/dev/null; then exec setsid "$@"; fi',
+        '  if command -v perl >/dev/null; then exec perl -e \'setpgrp(0, 0); exec @ARGV or die "$!\\n"\' "$@"; fi',
+        '  exec "$@"',
+        "}",
+        f'launch sh -c {shlex.quote(lane.boot)} </dev/null >"$S/boot.log" 2>&1 &',
+        "P=$!",
+        "while :; do",
+        *((
+            f'  if answers; then ours "$P" && break; stop "$P"; echo {shlex.quote(unowned)} >&2; exit 1; fi',
+        ) if loopback else ("  if answers; then break; fi",)),
+        '  if ! kill -0 "$P" 2>/dev/null; then',
+        '    if wait "$P"; then',
+        *((
+            f'      if answers && ! ours "$P"; then echo {shlex.quote(unowned)} >&2; exit 1; fi',
+        ) if loopback else ()),
+        "      break",
+        "    fi",
+        '    echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1',
+        "  fi",
+        f'  if [ $(($(date +%s) - T)) -ge {BOOT_WAIT_SECONDS} ]; then',
+        f'    stop "$P"; echo "no answer within {BOOT_WAIT_SECONDS} seconds:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1',
+        "  fi",
+        "  sleep 1",
+        "done",
+        f'printf \'%s\\n\' {owner} "$P" > "$S/owner"',
+        'echo "boot_seconds=$(($(date +%s) - T))"',
+        *receipt("ready"),
+        ")",
+    ))
 
 
 def _health(facts: LaneFacts) -> str:
@@ -440,7 +606,7 @@ def _health(facts: LaneFacts) -> str:
         recover = "If the health check fails, run the recover command once:\n\n" + fenced(lane.recover) + "\n\n"
     else:
         recover = (
-            "If the health check fails, factory.md names no recover command, so rerun the boot command once. "
+            "If the health check fails, factory.md names no recover command, so rerun the Boot block once. "
         )
     return (
         "## Health check\n"
@@ -452,6 +618,21 @@ def _health(facts: LaneFacts) -> str:
         "A boot that never reports ready, or a health check that still fails, is never a failed scenario "
         "(it is a setup failure, not an app failure). Drive no further scenario, and mark each scenario not "
         "yet run `inconclusive`."
+        + _health_receipts(facts)
+    )
+
+
+def _health_receipts(facts: LaneFacts) -> str:
+    if not facts.links.startup:
+        return ""
+    kind = _KINDS[facts.kind]
+    return (
+        "\n\nFor the health check before the first scenario only, run this once when it passes, including "
+        "after its one recovery:\n\n"
+        + fenced(_receipt(facts, kind, "doctor-passed"))
+        + "\n\nRun this once on its first failure:\n\n"
+        + fenced(_receipt(facts, kind, "doctor-failed"))
+        + "\n\nNever post either receipt again."
     )
 
 
@@ -764,10 +945,11 @@ def _post_boot(facts: LaneFacts, scope: PostBoot) -> str:
     )
 
 
-def _post(link: UploadLink, path: str) -> str:
+def _post(link: UploadLink, path: str, *, bounded: bool = False) -> str:
     fields = "".join(f" --form-string {shlex.quote(f'{name}={value}')}" for name, value in link.fields.items())
+    limits = " --connect-timeout 5 --max-time 10" if bounded else ""
     return (
-        f"curl --fail --silent --show-error --output /dev/null --write-out '%{{http_code}}'{fields} "
+        f"curl -fsS{limits} -o /dev/null -w '%{{http_code}}'{fields} "
         f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} | grep -qx '2[0-9][0-9]'"
     )
 

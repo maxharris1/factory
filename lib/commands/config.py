@@ -51,7 +51,13 @@ from lib.pstack_models import rules_text
 from lib.pstack_pin import Mode, doctor, install_skills, remove_claude_extras, unstable_checkout
 from lib.redact import redact
 from lib.role_router import load_routing_yml
-from lib.ticket_check import TicketPreview, preview_ticket
+from lib.ticket_check import (
+    BriefComparison,
+    TicketFinding,
+    TicketPreview,
+    compare_brief_handoff,
+    preview_ticket,
+)
 from lib.ticket_check_git import (
     GitCheckoutError,
     git_read_blob,
@@ -177,6 +183,9 @@ def _check_ticket(argv: list[str]) -> int:
 
     try:
         body = _read_draft_body(draft_arg)
+        existing_brief = (
+            _read_existing_brief(args.existing_brief) if args.existing_brief is not None else None
+        )
         settings = _load_ticket_project_settings(
             repo=repo,
             orch_arg=args.orch,
@@ -208,22 +217,59 @@ def _check_ticket(argv: list[str]) -> int:
         )
         return _ticket_check_error(reason)
 
+    comparison = compare_brief_handoff(existing_brief, body) if existing_brief is not None else None
+    if comparison is not None:
+        warnings = [
+            TicketFinding(
+                severity="warning",
+                code="brief-pass-test-drift",
+                field="Acceptance criteria",
+                message=(
+                    f"{change.criterion} ({change.scenario_id}) keeps its QA tag, so the existing "
+                    "brief keeps its frozen pass test instead of the amended draft expectation"
+                ),
+                value=change.criterion,
+            )
+            for change in comparison.pass_test_changes
+        ]
+        warnings.extend(
+            TicketFinding("warning", f"brief-{edit.kind}", "Acceptance criteria", edit.criterion, edit.criterion)
+            for edit in comparison.tag_changes
+        )
+        warnings.extend(
+            TicketFinding("warning", f"brief-comparison-{comparison.status}", "Acceptance criteria", problem)
+            for problem in comparison.problems
+        )
+        preview = replace(
+            preview,
+            criteria=tuple(replace(item, text="[omitted]") for item in preview.criteria),
+            warnings=(*preview.warnings, *warnings),
+        )
+
     handoffs = (
-        _handoff_preview(body, preview, settings, title=args.title, labels=tuple(args.labels))
+        _handoff_preview(body, preview, settings, title=args.title, labels=tuple(args.labels), comparison=comparison)
         if args.handoffs
         else None
     )
     keep = (settings.base_sha,) if settings.base_sha else ()
+    scrub_output = args.handoffs or comparison is not None
     if args.as_json:
         payload = preview.to_dict()
         if args.handoffs:
             payload["handoffs"] = handoffs
+        if comparison is not None:
+            payload["brief_comparison"] = comparison.to_dict()
+        if scrub_output:
             payload = _scrub_values(payload, keep)
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         text = _format_ticket_preview(preview)
         if args.handoffs:
-            text = _scrub(text + "\n" + _format_handoffs(handoffs), keep)
+            text += "\n" + _format_handoffs(handoffs)
+        if comparison is not None:
+            text += "\n" + _format_brief_comparison(comparison)
+        if scrub_output:
+            text = _scrub(text, keep)
         print(text)
     return 0 if preview.ok else 1
 
@@ -238,6 +284,7 @@ def _ticket_check_parser() -> _Parser:
     parser.add_argument("--factory", type=Path, default=None)
     parser.add_argument("--checkout", type=Path, default=None)
     parser.add_argument("--features-dir", type=Path, default=None)
+    parser.add_argument("--existing-brief", default=None)
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--handoffs", action="store_true")
     return parser
@@ -288,6 +335,18 @@ def _read_draft_body(draft_arg: str) -> str:
         raise
     except (OSError, UnicodeError, ValueError) as exc:
         raise _TicketCheckError(f"cannot read draft: {exc or type(exc).__name__}") from exc
+
+
+def _read_existing_brief(arg: str) -> str:
+    if not arg.strip() or arg.strip() == "-":
+        raise _TicketCheckError("existing brief requires a file path")
+    path = Path(arg)
+    try:
+        if not path.is_file():
+            raise _TicketCheckError(f"existing brief file not found: {path}")
+        return path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise _TicketCheckError(f"cannot read existing brief {path}: {exc or type(exc).__name__}") from exc
 
 
 @dataclass(frozen=True)
@@ -553,9 +612,12 @@ def _bare_url(url: str) -> str:
         parts = urlsplit(url)
     except ValueError:
         return redact(url)
-    host = parts.netloc.rpartition("@")[2]
+    host = redact(parts.netloc.rpartition("@")[2])
     query = "?[redacted]" if parts.query else ""
-    fragment = f"#{redact(parts.fragment)}" if parts.fragment else ""
+    fragment = ""
+    if parts.fragment:
+        signed = parts.query or "=" in parts.fragment or "?" in parts.fragment
+        fragment = "#[redacted]" if signed else f"#{redact(parts.fragment)}"
     return f"{parts.scheme}://{host}{redact(parts.path)}{query}{fragment}"
 
 
@@ -566,6 +628,7 @@ def _handoff_preview(
     *,
     title: str | None,
     labels: tuple[str, ...],
+    comparison: BriefComparison | None,
 ) -> dict[str, object] | None:
     """The brief and go the feeder would post, and what the dispatcher and QA read back; None if intake refuses."""
     if not preview.intake_accepted:
@@ -610,12 +673,13 @@ def _handoff_preview(
     plan = QaPlan.parse(brief)
     live = from_plan(plan) if plan is not None else None
     regression = set(live.regression) if live is not None else set()
+    changed = {change.criterion for change in comparison.pass_test_changes} if comparison else None
     lanes = [
         {
             "id": scenario.id,
             "criterion": scenario.criterion,
             "lane": "regression" if scenario.id in regression else "new",
-            "pass_test": scenario.passes,
+            "pass_test": scenario.passes if changed is None or scenario.criterion in changed else "[omitted]",
         }
         for scenario in (live.scenarios if live is not None else ())
     ]
@@ -640,7 +704,7 @@ def _handoff_preview(
         "design_refs": design_refs,
         "design_section_without_ref": not refs and _has_design_heading(body),
         "clipped": clipped,
-        "brief": brief,
+        "brief": brief if comparison is None else "[omitted]",
         "go": go,
     }
 
@@ -692,6 +756,31 @@ def _format_handoffs(handoffs: dict[str, object] | None) -> str:
         "go:",
         *(f"  {line}" if line else "" for line in str(handoffs["go"]).splitlines()),
     ]
+    return "\n".join(lines)
+
+
+def _format_brief_comparison(comparison: BriefComparison) -> str:
+    def heading(name: str, items: Sequence[object]) -> str:
+        return f"{name} ({len(items)}):" if items else f"{name} (0): none"
+
+    lines = [f"brief_comparison: {comparison.status}", heading("tag_changes", comparison.tag_changes)]
+    for edit in comparison.tag_changes:
+        lines.append(
+            f"  - {edit.criterion} {edit.kind} frozen=[{', '.join(edit.frozen_journeys)}] "
+            f"proposed=[{', '.join(edit.proposed_journeys)}]"
+        )
+    lines.append(heading("problems", comparison.problems))
+    lines.extend(f"  - {problem}" for problem in comparison.problems)
+    lines.append(heading("pass_test_changes", comparison.pass_test_changes))
+    for change in comparison.pass_test_changes:
+        scope = f"{change.lane}: {', '.join(change.journeys)}" if change.journeys else change.lane
+        lines.extend(
+            [
+                f"  - {change.scenario_id} ({change.criterion}) [{scope}] {change.kind}",
+                f"    frozen_pass_test: {change.frozen_pass_test}",
+                f"    proposed_pass_test: {change.proposed_pass_test}",
+            ]
+        )
     return "\n".join(lines)
 
 

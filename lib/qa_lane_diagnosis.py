@@ -14,7 +14,7 @@ import sqlite3
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -28,16 +28,22 @@ from lib.eval_lane_health import (
 )
 from lib.qa_attribution import Check, LaneChecks, Role, ScenarioResult, attribute_failure
 from lib.qa_lane_progress import (
+    POOL_MEMBER,
+    STOP_REPLY_CLASSES,
     Attempt,
     LaneProgress,
     Milestone,
     ObserverState,
+    StopReply,
+    StopReplyClass,
     diagnose,
     parse_observer_field,
+    parse_stop_reply_fields,
 )
 from lib.qa_recovery import Action, QaFailure, recommend
 
-_ProgressEntry = tuple[Attempt, dict[Milestone, float], bool | None, ObserverState | None]
+_ProgressEntry = tuple[Attempt, dict[Milestone, float], bool | None, ObserverState | None, StopReply | None]
+_PoolOutcome = tuple[str, str | None, bool]
 
 STAGES: tuple[str, ...] = (
     "no-runner-response",
@@ -46,6 +52,12 @@ STAGES: tuple[str, ...] = (
     "accepted-observer-unavailable",
     "accepted-observer-unknown",
     "activity-without-checkpoint",
+    "checkout-in-progress",
+    "checkout-without-boot",
+    "boot-without-ready",
+    "ready-without-doctor",
+    "doctor-failed",
+    "doctor-without-checkpoint",
     "checkpoint-without-bundle",
     "handover-complete",
     "unobserved",
@@ -57,6 +69,12 @@ STALL_STAGES: frozenset[str] = frozenset({
     "accepted-observer-unavailable",
     "accepted-observer-unknown",
     "activity-without-checkpoint",
+    "checkout-in-progress",
+    "checkout-without-boot",
+    "boot-without-ready",
+    "ready-without-doctor",
+    "doctor-failed",
+    "doctor-without-checkpoint",
     "checkpoint-without-bundle",
 })
 SILENT_STAGES: frozenset[str] = frozenset({
@@ -66,6 +84,12 @@ SILENT_STAGES: frozenset[str] = frozenset({
     "accepted-observer-unavailable",
     "accepted-observer-unknown",
     "activity-without-checkpoint",
+    "checkout-in-progress",
+    "checkout-without-boot",
+    "boot-without-ready",
+    "ready-without-doctor",
+    "doctor-failed",
+    "doctor-without-checkpoint",
     "unobserved",
 })
 MEASURED_INTERVALS: tuple[tuple[str, Milestone, Milestone], ...] = (
@@ -79,9 +103,20 @@ ALL_INTERVALS: tuple[str, ...] = (
     "accept→activity",
     "activity→checkpoint",
     "checkpoint→bundle",
+    "checkout",
     "boot",
     "doctor",
 )
+_WITHIN_ATTEMPT_INTERVALS: tuple[tuple[str, Milestone, tuple[Milestone, ...]], ...] = (
+    ("launch→accept", Milestone.LAUNCH_CALLED, (Milestone.RUNNER_ACCEPTED,)),
+    ("accept→activity", Milestone.RUNNER_ACCEPTED, (Milestone.FIRST_ACTIVITY,)),
+    ("checkout", Milestone.CHECKOUT_STARTED, (Milestone.CHECKOUT_DONE,)),
+    ("boot", Milestone.BOOT_STARTED, (Milestone.APP_READY,)),
+    ("doctor", Milestone.APP_READY, (Milestone.DOCTOR_PASSED, Milestone.DOCTOR_FAILED)),
+    ("activity→checkpoint", Milestone.FIRST_ACTIVITY, (Milestone.CHECKPOINT,)),
+    ("checkpoint→bundle", Milestone.CHECKPOINT, (Milestone.BUNDLE,)),
+)
+_OUTER_INTERVAL_NAMES: frozenset[str] = frozenset(name for name, _, _ in MEASURED_INTERVALS)
 DEFAULT_REQUIRED_CHECKS: frozenset[str] = frozenset({"ci", "qa-evidence", "review"})
 DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS: frozenset[str] = frozenset({"cursor-cloud"})
 MIN_CONCENTRATION_SAMPLES = 3
@@ -103,6 +138,32 @@ _STATES = {
 }
 _IDENTITY = ("repo", "pr", "kind", "slice", "head")
 _ACTIVE_STATES = frozenset(state for state, outcome in _STATES.items() if outcome == "active")
+SPACING_STATUSES = (
+    "first-in-group", "later-in-group", "tied", "isolated", "missing-launch-time", "incomplete-window",
+)
+SPACING_OUTCOMES = ("reported", "timed-out", "failed", "cancelled", "active", "unknown")
+_SPACING_OUTCOME = {"product": "reported", "no-result": "timed-out", "missing-handover": "timed-out"}
+TIMEOUT_SPLITS = ("before-checkpoint", "after-checkpoint", "observer-gap")
+_TIMEOUT_SPLIT = {
+    "accepted-without-activity": "before-checkpoint",
+    "accepted-without-checkpoint": "before-checkpoint",
+    "activity-without-checkpoint": "before-checkpoint",
+    "checkout-in-progress": "before-checkpoint",
+    "checkout-without-boot": "before-checkpoint",
+    "boot-without-ready": "before-checkpoint",
+    "ready-without-doctor": "before-checkpoint",
+    "doctor-failed": "before-checkpoint",
+    "doctor-without-checkpoint": "before-checkpoint",
+    "checkpoint-without-bundle": "after-checkpoint",
+    "handover-complete": "after-checkpoint",
+    "no-runner-response": "observer-gap",
+    "accepted-observer-unavailable": "observer-gap",
+    "accepted-observer-unknown": "observer-gap",
+    "unobserved": "observer-gap",
+    "conflicting-progress": "observer-gap",
+}
+SPACING_STRATA = ("head", "head-first-attempt", "base-check")
+POOL_STRATA = ("head-first-assignment", "head-environment-retry", "head-retry-unknown", "base-check")
 WARNING_STATUSES: tuple[str, ...] = (
     "flagged",
     "pending",
@@ -164,6 +225,15 @@ class DelayFinding:
 
 
 @dataclass(frozen=True)
+class AttemptStopReply:
+    attempt: int | None
+    outcome: str
+    stage: str
+    reply_class: StopReplyClass
+    observed_at: str | None
+
+
+@dataclass(frozen=True)
 class RunnerDiagnosis:
     runner: str
     lanes: int
@@ -183,6 +253,8 @@ class RunnerDiagnosis:
     within_attempt_measured_seconds: dict[str, float]
     unknown_attempt_seconds: float
     delay_finding: DelayFinding
+    stop_reply_counts: dict[str, int]
+    attempt_stop_replies: tuple[AttemptStopReply, ...]
 
 
 @dataclass(frozen=True)
@@ -230,6 +302,64 @@ class SlowAttemptWarning:
 
 
 @dataclass(frozen=True)
+class SpacingOutcomes:
+    attempts: int
+    outcomes: dict[str, int]
+    timeouts: dict[str, int]
+    timeout_stages: dict[str, int]
+
+
+@dataclass(frozen=True)
+class ProviderLaunchSpacing:
+    in_window_attempts: int
+    accepted_attempts: int
+    unobserved_launch_time_peers: int
+    status_counts: dict[str, int]
+    strata: dict[str, dict[str, SpacingOutcomes]]
+
+
+@dataclass(frozen=True)
+class LaunchSpacingReport:
+    spacing_seconds: float
+    since: str
+    until: str
+    providers: dict[str, ProviderLaunchSpacing]
+
+
+@dataclass(frozen=True)
+class Reconciled:
+    settled: int
+    reported: int
+    timed_out: int
+    timeouts: dict[str, int]
+    failed: int
+    cancelled: int
+    active: int
+    unknown: int
+    rate: float | None
+
+
+@dataclass(frozen=True)
+class OutcomeTable:
+    launches: Reconciled
+    accepted: Reconciled
+    provider_confirmed_start: Literal["unknown"] = "unknown"
+
+
+@dataclass(frozen=True)
+class ProviderPoolBreakdown:
+    totals: OutcomeTable
+    strata: dict[str, dict[str, OutcomeTable]]
+
+
+@dataclass(frozen=True)
+class PoolBreakdownReport:
+    since: str
+    until: str
+    providers: dict[str, ProviderPoolBreakdown]
+
+
+@dataclass(frozen=True)
 class LaneDiagnosisReport:
     project: str
     since: str
@@ -240,6 +370,8 @@ class LaneDiagnosisReport:
     delay_finding: DelayFinding
     recovery_replays: tuple[RecoveryReplay, ...]
     slow_warning: SlowAttemptWarning | None = None
+    launch_spacing: LaunchSpacingReport | None = None
+    pool_breakdown: PoolBreakdownReport | None = None
 
 
 @dataclass(frozen=True)
@@ -276,6 +408,10 @@ def _epoch(bound: datetime) -> float:
 
 def _iso_utc(bound: datetime) -> str:
     return bound.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _iso_utc_epoch(epoch: float) -> str:
+    return _iso_utc(datetime.fromtimestamp(epoch, timezone.utc))
 
 
 def _outcome(state: str, reason: str | None) -> str:
@@ -368,11 +504,14 @@ def _parse_progress_record(
     raw: LaneProgress | Mapping[str, object],
 ) -> _ProgressEntry | None:
     if isinstance(raw, LaneProgress):
-        return raw.attempt, dict(raw.observed), raw.activity_observable, raw.observer
+        return raw.attempt, dict(raw.observed), raw.activity_observable, raw.observer, raw.stop
     if not isinstance(raw, Mapping):
         return None
     observer, observer_error = parse_observer_field(raw)
     if observer_error is not None:
+        return None
+    stop, stop_error = parse_stop_reply_fields(raw)
+    if stop_error is not None:
         return None
     lane_id, run_id, attempt_no, runner = raw["lane_id"], raw["run_id"], raw["attempt"], raw["runner"]
     if (
@@ -407,21 +546,33 @@ def _parse_progress_record(
         return None
     if reached is not None and reached != max(observed):
         return None
-    return Attempt(lane_id=lane_id, run_id=run_id, attempt=attempt_no, runner=runner), observed, None, observer
+    attempt = Attempt(lane_id=lane_id, run_id=run_id, attempt=attempt_no, runner=runner)
+    observable = raw.get("activity_observable")
+    return attempt, observed, observable if isinstance(observable, bool) else None, observer, stop
 
 
 def _progress_variants(
     progress_records: Iterable[LaneProgress | Mapping[str, object]],
-) -> dict[tuple[str, str], list[_ProgressEntry]]:
+    *,
+    pool_breakdown: bool,
+) -> tuple[dict[tuple[str, str], list[_ProgressEntry]], dict[tuple[str, str], str | None]]:
     variants: dict[tuple[str, str], list[_ProgressEntry]] = {}
+    members: dict[tuple[str, str], str | None] = {}
     for raw in progress_records:
         parsed = _parse_progress_record(raw)
         if parsed is None:
             continue
-        seen = variants.setdefault((parsed[0].lane_id, parsed[0].runner), [])
+        attempt = parsed[0]
+        key = (attempt.lane_id, attempt.runner)
+        if pool_breakdown and attempt.runner == "claude-cloud":
+            value = raw.pool_member if isinstance(raw, LaneProgress) else raw.get("pool_member")
+            label = value if isinstance(value, str) and POOL_MEMBER.fullmatch(value) else None
+            if members.setdefault(key, label) != label:
+                members[key] = None
+        seen = variants.setdefault(key, [])
         if parsed not in seen:
             seen.append(parsed)
-    return variants
+    return variants, members
 
 
 def _agreed_progress(
@@ -434,9 +585,18 @@ def _agreed_progress(
     for key, entries in variants.items():
         visible = [
             (attempt, {m: ts for m, ts in observed.items() if at is None or ts <= at}, explicit, observer)
-            for attempt, observed, explicit, observer in entries
+            for attempt, observed, explicit, observer, _ in entries
         ]
-        indexed[key] = visible[0] if all(entry == visible[0] for entry in visible) else None
+        if not all(entry == visible[0] for entry in visible):
+            indexed[key] = None
+            continue
+        stops = {
+            stop
+            for _, _, _, _, stop in entries
+            if stop is not None and (at is None or stop.observed_at <= at)
+        }
+        agreed_stop = stops.pop() if len(stops) == 1 else None
+        indexed[key] = (*visible[0], agreed_stop)
     return indexed
 
 
@@ -450,12 +610,17 @@ def _progress_before_cutoff(
 ) -> LaneProgress | None:
     if entry is None:
         return None
-    prog_attempt, observed, explicit_observable, observer = entry
+    prog_attempt, observed, explicit_observable, observer, stop = entry
     if prog_attempt.runner != attempt.runner:
         return None
     before = {m: ts for m, ts in observed.items() if ts < until or (inclusive and ts == until)}
     if not before:
         return None
+    visible_stop = (
+        stop
+        if stop is not None and (stop.observed_at < until or (inclusive and stop.observed_at == until))
+        else None
+    )
     if explicit_observable is not None:
         observable = explicit_observable
     elif Milestone.FIRST_ACTIVITY in before:
@@ -472,6 +637,7 @@ def _progress_before_cutoff(
         observed=before,
         activity_observable=observable,
         observer=observer,
+        stop=visible_stop,
     )
 
 
@@ -548,28 +714,44 @@ def _within_attempt_overlaps(
     attempt: _ResolvedAttempt,
     progress: LaneProgress | None,
     diagnosed_intervals: Mapping[str, float | str] | None,
-) -> tuple[dict[str, float], float]:
+) -> tuple[dict[str, float], float, float]:
     if attempt.end is None or attempt.start is None:
-        return {}, 0.0
+        return {}, 0.0, 0.0
     duration = max(0.0, attempt.end - attempt.start)
     if progress is None or diagnosed_intervals is None:
-        return {}, duration
+        return {}, duration, 0.0
     overlaps: dict[str, float] = {}
-    cursor = attempt.start
-    for name, start_m, end_m in MEASURED_INTERVALS:
+    covered: list[tuple[float, float]] = []
+    outer: list[tuple[float, float]] = []
+    for name, start_m, end_ms in _WITHIN_ATTEMPT_INTERVALS:
         if not isinstance(diagnosed_intervals.get(name), float):
             continue
         t0 = progress.observed.get(start_m)
-        t1 = progress.observed.get(end_m)
-        if t0 is None or t1 is None or t1 <= t0:
+        t1 = next((progress.observed[m] for m in end_ms if m in progress.observed), None)
+        if t0 is None or t1 is None:
             continue
-        clipped_start = max(t0, cursor)
-        clipped_end = min(t1, attempt.end)
-        if clipped_end > clipped_start:
-            overlaps[name] = clipped_end - clipped_start
-            cursor = clipped_end
+        lo, hi = max(t0, attempt.start), min(t1, attempt.end)
+        if name in _OUTER_INTERVAL_NAMES and hi > lo:
+            outer.append((lo, hi))
+        fresh: list[tuple[float, float]] = []
+        for seg_start, seg_end in covered:
+            if seg_start >= hi:
+                break
+            if seg_start > lo:
+                fresh.append((lo, seg_start))
+            lo = max(lo, seg_end)
+        if hi > lo:
+            fresh.append((lo, hi))
+        if fresh:
+            overlaps[name] = sum(seg_end - seg_start for seg_start, seg_end in fresh)
+            covered = sorted(covered + fresh)
     measured_total = sum(overlaps.values())
-    return overlaps, max(0.0, duration - measured_total)
+    outer_total = 0.0
+    reach = -math.inf
+    for seg_start, seg_end in sorted(outer):
+        outer_total += max(0.0, seg_end - max(seg_start, reach))
+        reach = max(reach, seg_end)
+    return overlaps, max(0.0, duration - measured_total), max(0.0, measured_total - outer_total)
 
 
 def _reconcile(
@@ -651,6 +833,7 @@ def _assess_delay_concentration(
     intervals: Mapping[str, DurationDistribution],
     interval_cost_counts: Mapping[str, int],
     unknown_attempt_seconds: float,
+    nested_only_seconds: float,
     stage_lost_counts: Mapping[str, int],
     stage_lost_seconds: Mapping[str, float],
     lost_attempt_seconds: float,
@@ -685,7 +868,7 @@ def _assess_delay_concentration(
 
     measured_names = [name for name, _, _ in MEASURED_INTERVALS]
     measured_total = sum(intervals[name].total_seconds for name in measured_names)
-    accounted_total = measured_total + unknown_attempt_seconds
+    accounted_total = measured_total + nested_only_seconds + unknown_attempt_seconds
     best_interval = max(
         measured_names,
         key=lambda n: (intervals[n].total_seconds, interval_cost_counts.get(n, 0)),
@@ -782,6 +965,289 @@ def _assess_delay_concentration(
             "of measured+unknown time"
         ),
     )
+
+
+def _launch_evidence(
+    attempt: _ResolvedAttempt, observations: Iterable[dict], progress: Iterable[_ProgressEntry], until: float,
+) -> tuple[float | None, bool]:
+    launches: set[float] = set()
+    acceptances: set[float] = set()
+    for _, observed, _, _, _ in progress:
+        called = _finite_float(observed.get(Milestone.LAUNCH_CALLED))
+        if called is not None and called < until:
+            launches.add(called)
+        accepted = _finite_float(observed.get(Milestone.RUNNER_ACCEPTED))
+        if accepted is not None and accepted < until:
+            acceptances.add(accepted)
+
+    agents = set()
+    for row in observations:
+        if row["runner"] != attempt.runner:
+            continue
+        snapshot = row.get("timing_source") == "qa_lanes"
+        if not snapshot and (row["at"] is None or row["at"] >= until):
+            continue
+        called = _finite_float(row.get("launch_called_at"))
+        if called is not None and called < until:
+            launches.add(called)
+        started = _finite_float(row["started_at"])
+        if started is None or started >= until or (not snapshot and started > row["at"]):
+            continue
+        if row["state"] in ("pending", "launching"):
+            continue
+        if row["state"] == "gap" and (row["reason"] or "").partition(":")[0] == "launch-failed":
+            continue
+        if "agent_id" in row:
+            agent = row["agent_id"]
+            agents.add(isinstance(agent, str) and bool(agent.strip()))
+        elif isinstance(row.get("has_agent_id"), bool):
+            agents.add(row["has_agent_id"])
+
+    launch = launches.pop() if len(launches) == 1 else None
+    return launch, len(acceptances) == 1 or agents == {True}
+
+
+def _spacing_by_time(
+    launches: Counter[float], since: float, until: float, spacing: float,
+) -> dict[float, str]:
+    times = sorted(launches)
+    statuses = {}
+    for i, t in enumerate(times):
+        if launches[t] > 1:
+            status = "tied"
+        elif i and t - times[i - 1] <= spacing:
+            status = "later-in-group"
+        elif t - spacing < since:
+            status = "incomplete-window"
+        elif i + 1 < len(times) and times[i + 1] - t <= spacing:
+            status = "first-in-group"
+        elif t + spacing >= until:
+            status = "incomplete-window"
+        else:
+            status = "isolated"
+        statuses[t] = status
+    return statuses
+
+
+def _spacing_outcomes(attempts: Sequence[tuple[str, str | None]]) -> SpacingOutcomes:
+    outcomes = Counter(outcome for outcome, _ in attempts)
+    stages = Counter(stage for _, stage in attempts if stage is not None)
+    splits = Counter(_TIMEOUT_SPLIT[stage] for stage in stages.elements())
+    return SpacingOutcomes(
+        attempts=len(attempts),
+        outcomes={o: outcomes[o] for o in SPACING_OUTCOMES},
+        timeouts={s: splits[s] for s in TIMEOUT_SPLITS},
+        timeout_stages={s: stages[s] for s in (*STAGES, "conflicting-progress") if stages[s]},
+    )
+
+
+def _known_retry(observations: Iterable[dict]) -> bool:
+    return any(type(o.get("attempt")) is int and o["attempt"] > 1 for o in observations)
+
+
+def _first_attempts(
+    attempts: Sequence[_ResolvedAttempt],
+    by_lane: Mapping[str, Mapping[str, dict]],
+    progress: Mapping[tuple[str, str], list[_ProgressEntry]],
+) -> set[str]:
+    firsts, seen = set(), set()
+    for attempt in sorted(attempts, key=lambda a: (a.start is None, a.start or 0, a.id)):
+        if attempt.lane in seen:
+            continue
+        seen.add(attempt.lane)
+        if not _known_retry(by_lane[attempt.id].values()) and all(
+            entry[0].attempt == 1 for entry in progress.get((attempt.id, attempt.runner), [])
+        ):
+            firsts.add(attempt.id)
+    return firsts
+
+
+def _spacing_outcome(
+    attempt: _ResolvedAttempt,
+    agreed: Mapping[tuple[str, str], _ProgressEntry | None],
+    stop: float,
+    activity_observable_runners: frozenset[str],
+) -> tuple[str, str | None]:
+    outcome = _SPACING_OUTCOME.get(attempt.outcome, attempt.outcome)
+    if outcome != "timed-out":
+        return outcome, None
+    key = (attempt.id, attempt.runner)
+    if key in agreed and agreed[key] is None:
+        return outcome, "conflicting-progress"
+    visible = _progress_before_cutoff(
+        attempt, agreed.get(key), until=stop, activity_observable_runners=activity_observable_runners,
+    )
+    return outcome, "unobserved" if visible is None else diagnose(visible).stage
+
+
+def _retry_stratum(
+    attempt: _ResolvedAttempt, firsts: set[str], observations: Iterable[dict], progress: Sequence[_ProgressEntry],
+) -> str:
+    if attempt.kind != "head":
+        return attempt.kind
+    if attempt.id in firsts:
+        return "head-first-assignment"
+    if _known_retry(observations) or (progress and all(entry[0].attempt > 1 for entry in progress)):
+        return "head-environment-retry"
+    return "head-retry-unknown"
+
+
+def _reconciled(attempts: Sequence[tuple[str, str | None]]) -> Reconciled:
+    outcomes = Counter(outcome for outcome, _ in attempts)
+    splits = Counter(_TIMEOUT_SPLIT[stage] for _, stage in attempts if stage is not None)
+    settled = outcomes["reported"] + outcomes["timed-out"] + outcomes["failed"]
+    return Reconciled(
+        settled=settled,
+        reported=outcomes["reported"],
+        timed_out=outcomes["timed-out"],
+        timeouts={s: splits[s] for s in TIMEOUT_SPLITS},
+        failed=outcomes["failed"],
+        cancelled=outcomes["cancelled"],
+        active=outcomes["active"],
+        unknown=outcomes["unknown"],
+        rate=outcomes["reported"] / settled if settled else None,
+    )
+
+
+def _outcome_table(attempts: Sequence[_PoolOutcome]) -> OutcomeTable:
+    return OutcomeTable(
+        launches=_reconciled([(outcome, stage) for outcome, stage, _ in attempts]),
+        accepted=_reconciled([(outcome, stage) for outcome, stage, accepted in attempts if accepted]),
+    )
+
+
+def _accepting_member(
+    label: str | None, entry: _ProgressEntry | None, observations: Iterable[dict],
+) -> str | None:
+    if label is None or entry is None:
+        return None
+    attempt, observed, _, observer, _ = entry
+    if observer != "available" or Milestone.RUNNER_ACCEPTED not in observed:
+        return None
+    for row in observations:
+        if row["runner"] == attempt.runner and (
+            row.get("run_id") not in (None, attempt.run_id) or row.get("attempt") not in (None, attempt.attempt)
+        ):
+            return None
+    return label
+
+
+def _provider_pool_breakdown(rows: Sequence[tuple[str, str | None, _PoolOutcome]]) -> ProviderPoolBreakdown:
+    pools: dict[str, set[str]] = defaultdict(set)
+    for _, label, _ in rows:
+        if label is not None:
+            scope, _ = label.split(".")
+            pools[scope].add(label)
+    aliases = {
+        label: f"pool-{i}/member-{j}"
+        for i, scope in enumerate(sorted(pools), 1)
+        for j, label in enumerate(sorted(pools[scope]), 1)
+    }
+    strata: dict[str, dict[str, list[_PoolOutcome]]] = defaultdict(lambda: defaultdict(list))
+    for stratum, label, outcome in rows:
+        bucket = aliases[label] if label is not None else "unknown"
+        strata[stratum][bucket].append(outcome)
+    return ProviderPoolBreakdown(
+        totals=_outcome_table([outcome for _, _, outcome in rows]),
+        strata={
+            stratum: {
+                bucket: _outcome_table(group)
+                for bucket, group in sorted(strata.get(stratum, {"unknown": []}).items())
+            }
+            for stratum in (*POOL_STRATA, *sorted(set(strata) - set(POOL_STRATA)))
+        },
+    )
+
+
+def _assess_pool_breakdown(
+    attempts: Sequence[_ResolvedAttempt],
+    by_lane: Mapping[str, Mapping[str, dict]],
+    progress: Mapping[tuple[str, str], list[_ProgressEntry]],
+    members: Mapping[tuple[str, str], str | None],
+    since: datetime,
+    until: datetime,
+    activity_observable_runners: frozenset[str],
+) -> PoolBreakdownReport:
+    start, stop = _epoch(since), _epoch(until)
+    agreed = _agreed_progress(progress, at=math.nextafter(stop, -math.inf))
+    firsts = _first_attempts(attempts, by_lane, progress)
+    rows: dict[str, list[tuple[str, str | None, _PoolOutcome]]] = defaultdict(list)
+    for attempt in attempts:
+        if attempt.runner not in ("claude-cloud", "cursor-cloud"):
+            continue
+        if attempt.start is None or not start <= attempt.start < stop:
+            continue
+        key = (attempt.id, attempt.runner)
+        entries = progress.get(key, [])
+        observations = by_lane[attempt.id].values()
+        _, accepted = _launch_evidence(attempt, observations, entries, stop)
+        outcome, stage = _spacing_outcome(attempt, agreed, stop, activity_observable_runners)
+        stratum = _retry_stratum(attempt, firsts, observations, entries)
+        label = _accepting_member(members.get(key), agreed.get(key), observations)
+        rows[attempt.runner].append((stratum, label, (outcome, stage, accepted)))
+
+    providers = {runner: _provider_pool_breakdown(group) for runner, group in sorted(rows.items())}
+    return PoolBreakdownReport(_iso_utc(since), _iso_utc(until), providers)
+
+
+def _assess_launch_spacing(
+    attempts: Sequence[_ResolvedAttempt],
+    by_lane: Mapping[str, Mapping[str, dict]],
+    progress: Mapping[tuple[str, str], list[_ProgressEntry]],
+    since: datetime,
+    until: datetime,
+    spacing: float,
+    activity_observable_runners: frozenset[str],
+) -> LaunchSpacingReport:
+    if _finite_float(spacing) is None or spacing <= 0:
+        raise EvalLaneHealthError("launch spacing must be a positive finite number of seconds")
+    start, stop = _epoch(since), _epoch(until)
+    agreed = _agreed_progress(progress, at=math.nextafter(stop, -math.inf))
+    firsts = _first_attempts(attempts, by_lane, progress)
+    launches: dict[str, Counter[float]] = defaultdict(Counter)
+    accepted: dict[str, list[tuple[_ResolvedAttempt, float | None]]] = defaultdict(list)
+    totals: Counter[str] = Counter()
+    missing: Counter[str] = Counter()
+    for attempt in attempts:
+        runner = attempt.runner
+        if runner not in ("claude-cloud", "cursor-cloud"):
+            continue
+        launch, is_accepted = _launch_evidence(
+            attempt, by_lane[attempt.id].values(), progress.get((attempt.id, runner), []), stop,
+        )
+        if launch is not None:
+            launches[runner][launch] += 1
+        if attempt.start is None or not start <= attempt.start < stop:
+            continue
+        totals[runner] += 1
+        if launch is None:
+            missing[runner] += 1
+        if is_accepted:
+            accepted[runner].append((attempt, launch))
+
+    providers = {}
+    for runner in sorted(totals):
+        statuses = _spacing_by_time(launches[runner], start, stop, spacing)
+        counts: Counter[str] = Counter()
+        cells: dict[str, dict[str, list[tuple[str, str | None]]]] = defaultdict(lambda: defaultdict(list))
+        for attempt, launch in accepted[runner]:
+            status = statuses[launch] if launch is not None else "missing-launch-time"
+            counts[status] += 1
+            outcome, stage = _spacing_outcome(attempt, agreed, stop, activity_observable_runners)
+            cells[attempt.kind][status].append((outcome, stage))
+            if attempt.kind == "head" and attempt.id in firsts:
+                cells["head-first-attempt"][status].append((outcome, stage))
+        providers[runner] = ProviderLaunchSpacing(
+            in_window_attempts=totals[runner],
+            accepted_attempts=len(accepted[runner]),
+            unobserved_launch_time_peers=missing[runner],
+            status_counts={status: counts[status] for status in SPACING_STATUSES},
+            strata={
+                stratum: {status: _spacing_outcomes(cells[stratum][status]) for status in SPACING_STATUSES}
+                for stratum in (*SPACING_STRATA, *sorted(set(cells) - set(SPACING_STRATA)))
+            },
+        )
+    return LaunchSpacingReport(spacing, _iso_utc(since), _iso_utc(until), providers)
 
 
 def _slow_attempt_status(
@@ -1068,7 +1534,11 @@ def build_diagnosis(
     min_concentration_samples: int = MIN_CONCENTRATION_SAMPLES,
     concentration_threshold: float = CONCENTRATION_SHARE_THRESHOLD,
     slow_warning_seconds: float | None = None,
+    launch_spacing_seconds: float | None = None,
+    pool_breakdown: bool = False,
 ) -> LaneDiagnosisReport:
+    if pool_breakdown and launch_spacing_seconds is None:
+        raise EvalLaneHealthError("the pool breakdown extends launch spacing and needs launch spacing seconds")
     obs_list = list(observations)
     start_epoch, stop_epoch = _epoch(since), _epoch(until)
     census = build_census(obs_list, repo=repo, since=since, until=until)
@@ -1089,8 +1559,8 @@ def build_diagnosis(
             lanes.setdefault(attempt.lane, []).append(attempt)
 
     reconciliation = _reconcile(census, lanes)
-    progress_variants = _progress_variants(progress_records)
-    progress_index = _agreed_progress(progress_variants)
+    progress_variants, members = _progress_variants(progress_records, pool_breakdown=pool_breakdown)
+    progress_index = _agreed_progress(progress_variants, at=math.nextafter(stop_epoch, -math.inf))
     observable_runners = frozenset(activity_observable_runners)
 
     runner_lanes: dict[str, list[list[_ResolvedAttempt]]] = defaultdict(list)
@@ -1104,6 +1574,7 @@ def build_diagnosis(
     overall_stage_lost_counts: Counter[str] = Counter()
     overall_stage_lost: Counter[str] = Counter()
     overall_unknown_seconds = 0.0
+    overall_nested_only_seconds = 0.0
     overall_observed = 0
 
     for runner in sorted(runner_lanes):
@@ -1126,7 +1597,10 @@ def build_diagnosis(
         interval_unknowns: dict[str, Counter[str]] = {name: Counter() for name in ALL_INTERVALS}
         within_measured: Counter[str] = Counter()
         unknown_attempt_secs = 0.0
+        nested_only_secs = 0.0
         observed_count = 0
+        stop_reply_counts: Counter[str] = Counter()
+        attempt_stop_replies: list[AttemptStopReply] = []
 
         for attempt in attempts:
             outcomes[attempt.outcome] += 1
@@ -1150,6 +1624,9 @@ def build_diagnosis(
             if progress is None:
                 stage = "unobserved"
                 diagnosed_intervals = None
+                stop_reply_class: StopReplyClass = "unknown"
+                stop_observed_at: str | None = None
+                attempt_no: int | None = None
                 for name in ALL_INTERVALS:
                     interval_unknowns[name]["unknown:no-progress"] += 1
                     overall_interval_unknowns[name]["unknown:no-progress"] += 1
@@ -1158,6 +1635,11 @@ def build_diagnosis(
                 diag = diagnose(progress)
                 stage = diag.stage
                 diagnosed_intervals = diag.intervals
+                stop_reply_class = diag.stop_reply
+                stop_observed_at = (
+                    None if diag.stop_observed_at is None else _iso_utc_epoch(diag.stop_observed_at)
+                )
+                attempt_no = progress.attempt.attempt
                 for milestone in progress.observed:
                     milestone_cov[milestone.name] += 1
                 for name in ALL_INTERVALS:
@@ -1171,6 +1653,17 @@ def build_diagnosis(
                     else:
                         interval_unknowns[name][value] += 1
                         overall_interval_unknowns[name][value] += 1
+
+            stop_reply_counts[stop_reply_class] += 1
+            attempt_stop_replies.append(
+                AttemptStopReply(
+                    attempt=attempt_no,
+                    outcome=attempt.outcome,
+                    stage=stage,
+                    reply_class=stop_reply_class,
+                    observed_at=stop_observed_at,
+                )
+            )
 
             stage_counts[stage] += 1
             if duration is not None and attempt.outcome in _LOST_OUTCOMES:
@@ -1186,13 +1679,15 @@ def build_diagnosis(
             elif fe_unknown is not None:
                 first_evidence_unknowns[fe_unknown] += 1
 
-            overlaps, rem_unknown = _within_attempt_overlaps(attempt, progress, diagnosed_intervals)
+            overlaps, rem_unknown, nested_only = _within_attempt_overlaps(attempt, progress, diagnosed_intervals)
             for name, secs in overlaps.items():
                 within_measured[name] += secs
             unknown_attempt_secs += rem_unknown
+            nested_only_secs += nested_only
 
         overall_observed += observed_count
         overall_unknown_seconds += unknown_attempt_secs
+        overall_nested_only_seconds += nested_only_secs
         lost_secs = sum(outcome_seconds.get(o, 0.0) for o in _LOST_OUTCOMES)
         interval_dists = {
             name: _distribution(interval_vals[name], total_attempts, interval_unknowns[name])
@@ -1204,6 +1699,7 @@ def build_diagnosis(
             intervals=interval_dists,
             interval_cost_counts=interval_cost_counts,
             unknown_attempt_seconds=unknown_attempt_secs,
+            nested_only_seconds=nested_only_secs,
             stage_lost_counts=stage_lost_counts,
             stage_lost_seconds=stage_lost,
             lost_attempt_seconds=lost_secs,
@@ -1228,11 +1724,26 @@ def build_diagnosis(
             intervals=interval_dists,
             within_attempt_measured_seconds={
                 name: within_measured[name]
-                for name, _, _ in MEASURED_INTERVALS
+                for name, _, _ in _WITHIN_ATTEMPT_INTERVALS
                 if within_measured.get(name, 0.0)
             },
             unknown_attempt_seconds=unknown_attempt_secs,
             delay_finding=runner_finding,
+            stop_reply_counts={cls: stop_reply_counts[cls] for cls in STOP_REPLY_CLASSES},
+            attempt_stop_replies=tuple(
+                sorted(
+                    attempt_stop_replies,
+                    key=lambda r: (
+                        r.observed_at is None,
+                        r.observed_at or "",
+                        r.reply_class,
+                        r.attempt is None,
+                        r.attempt or 0,
+                        r.outcome,
+                        r.stage,
+                    ),
+                )
+            ),
         )
 
     overall_intervals = {
@@ -1249,6 +1760,7 @@ def build_diagnosis(
         intervals=overall_intervals,
         interval_cost_counts=overall_interval_cost_counts,
         unknown_attempt_seconds=overall_unknown_seconds,
+        nested_only_seconds=overall_nested_only_seconds,
         stage_lost_counts=overall_stage_lost_counts,
         stage_lost_seconds=overall_stage_lost,
         lost_attempt_seconds=reconciliation.lost_attempt_seconds,
@@ -1279,6 +1791,18 @@ def build_diagnosis(
         delay_finding=overall_finding,
         recovery_replays=replays,
         slow_warning=slow_warning,
+        launch_spacing=(
+            None
+            if launch_spacing_seconds is None
+            else _assess_launch_spacing(
+                resolved, by_lane, progress_variants, since, until, launch_spacing_seconds, observable_runners,
+            )
+        ),
+        pool_breakdown=(
+            _assess_pool_breakdown(resolved, by_lane, progress_variants, members, since, until, observable_runners)
+            if pool_breakdown
+            else None
+        ),
     )
 
 
@@ -1326,6 +1850,9 @@ def _query_qa_lanes(
             return False, []
         has_activity = "activity_polls" in lane_cols
         activity_expr = "l.activity_polls" if has_activity else "NULL AS activity_polls"
+        launch_expr = "l.launch_called_at" if "launch_called_at" in lane_cols else "NULL"
+        agent_expr = "length(trim(l.agent_id)) > 0" if "agent_id" in lane_cols else "NULL"
+        attempt_expr = "l.attempt" if "attempt" in lane_cols else "NULL"
         rows = conn.execute(
             f"""
             SELECT
@@ -1340,6 +1867,9 @@ def _query_qa_lanes(
                 l.finished_at,
                 l.state,
                 l.reason,
+                {launch_expr} AS launch_called_at,
+                {agent_expr} AS has_agent_id,
+                {attempt_expr} AS attempt,
                 {activity_expr}
             FROM qa_lanes AS l
             JOIN qa_runs AS r ON r.run_id = l.run_id
@@ -1396,6 +1926,10 @@ def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> l
             "head": str(row["head"]),
             "runner": str(row["runner"]),
             "started_at": started_at,
+            "timing_source": "qa_lanes",
+            "launch_called_at": _finite_float(row["launch_called_at"]),
+            "has_agent_id": bool(row["has_agent_id"]),
+            "attempt": row["attempt"],
             "state": str(row["state"]),
             "reason": row["reason"],
             "at": at,
@@ -1557,6 +2091,17 @@ def render_text(report: LaneDiagnosisReport) -> str:
         lines.append(f"    stages: {stages or 'none'}")
         milestones = ", ".join(f"{m}={c}/{runner.attempts}" for m, c in runner.milestone_coverage.items())
         lines.append(f"    milestones: {milestones}")
+        stop_replies = ", ".join(
+            f"{cls}={count}/{runner.attempts}" for cls, count in runner.stop_reply_counts.items() if count
+        )
+        lines.append(f"    stop replies: {stop_replies or 'none'}")
+        for entry in runner.attempt_stop_replies:
+            attempt_label = "?" if entry.attempt is None else str(entry.attempt)
+            observed_label = "unknown" if entry.observed_at is None else entry.observed_at
+            lines.append(
+                f"    stop reply: attempt={attempt_label} class={entry.reply_class} "
+                f"observed_at={observed_label} stage={entry.stage} outcome={entry.outcome}"
+            )
         lines.append(f"    attempt duration: {_fmt_dist(runner.attempt_duration)}")
         lines.append(f"    time to first evidence: {_fmt_dist(runner.time_to_first_evidence)}")
         lines.append(
@@ -1586,7 +2131,65 @@ def render_text(report: LaneDiagnosisReport) -> str:
         lines.append(f"    reason: {entry.reason}")
     if report.slow_warning is not None:
         lines.extend(["", *_render_slow_warning(report.slow_warning)])
+    if report.launch_spacing is not None:
+        lines.extend(["", *_render_launch_spacing(report.launch_spacing)])
+    if report.pool_breakdown is not None:
+        lines.extend(["", *_render_pool_breakdown(report.pool_breakdown)])
     return "\n".join(lines) + "\n"
+
+
+def _counts(counts: Mapping[str, int]) -> str:
+    return ", ".join(f"{k}={v}" for k, v in counts.items() if v)
+
+
+def _render_launch_spacing(spacing: LaunchSpacingReport) -> list[str]:
+    lines = [
+        f"Launch spacing (opt-in): launches within {spacing.spacing_seconds:g}s, "
+        f"window [{spacing.since}, {spacing.until})"
+    ]
+    if not spacing.providers:
+        lines.append("  (no cloud attempts in window)")
+    for runner, provider in spacing.providers.items():
+        lines.append(
+            f"  {runner}: {provider.in_window_attempts} in window, {provider.accepted_attempts} accepted, "
+            f"{provider.unobserved_launch_time_peers} without a launch time"
+        )
+        lines.append(f"    status: {_counts(provider.status_counts) or 'none'}")
+        for stratum, cells in provider.strata.items():
+            for status, cell in cells.items():
+                if not cell.attempts:
+                    continue
+                line = f"    {stratum}/{status} {cell.attempts}: {_counts(cell.outcomes)}"
+                if any(cell.timeouts.values()):
+                    line += f" | timeouts: {_counts(cell.timeouts)}"
+                lines.append(line)
+    return lines
+
+
+def _render_reconciled(label: str, row: Reconciled) -> str:
+    rate = "n/a" if row.rate is None else f"{row.rate:.1%}"
+    line = f"{label} {row.reported}/{row.settled} settled reported ({rate}); timed-out {row.timed_out}"
+    if row.timed_out:
+        line += f" ({_counts(row.timeouts)})"
+    return line + f", failed {row.failed}; cancelled {row.cancelled}, active {row.active}, unknown {row.unknown}"
+
+
+def _render_pool_breakdown(breakdown: PoolBreakdownReport) -> list[str]:
+    lines = [
+        f"Pool breakdown (opt-in): reported over settled launches and accepted launches, "
+        f"window [{breakdown.since}, {breakdown.until})"
+    ]
+    if not breakdown.providers:
+        lines.append("  (no cloud attempts in window)")
+    for runner, provider in breakdown.providers.items():
+        lines.append(f"  {runner} total: provider-confirmed starts {provider.totals.provider_confirmed_start}")
+        lines.append(_render_reconciled("    launches", provider.totals.launches))
+        lines.append(_render_reconciled("    accepted", provider.totals.accepted))
+        for stratum, buckets in provider.strata.items():
+            for member, table in buckets.items():
+                lines.append(_render_reconciled(f"    {stratum}/{member} launches", table.launches))
+                lines.append(_render_reconciled(f"    {stratum}/{member} accepted", table.accepted))
+    return lines
 
 
 def _render_slow_warning(warning: SlowAttemptWarning) -> list[str]:
@@ -1672,6 +2275,8 @@ def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
                 "within_attempt_measured_seconds": dict(r.within_attempt_measured_seconds),
                 "unknown_attempt_seconds": r.unknown_attempt_seconds,
                 "delay_finding": _finding_to_dict(r.delay_finding),
+                "stop_reply_counts": dict(r.stop_reply_counts),
+                "attempt_stop_replies": [asdict(entry) for entry in r.attempt_stop_replies],
             }
             for name, r in report.runners.items()
         },
@@ -1702,4 +2307,8 @@ def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
             "outcomes_by_status": {k: dict(v) for k, v in warning.outcomes_by_status.items()},
             "stages_by_status": {k: dict(v) for k, v in warning.stages_by_status.items()},
         }
+    if report.launch_spacing is not None:
+        payload["launch_spacing"] = asdict(report.launch_spacing)
+    if report.pool_breakdown is not None:
+        payload["pool_breakdown"] = asdict(report.pool_breakdown)
     return payload

@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -21,6 +22,12 @@ Stage = Literal[
     "accepted-observer-unavailable",
     "accepted-observer-unknown",
     "activity-without-checkpoint",
+    "checkout-in-progress",
+    "checkout-without-boot",
+    "boot-without-ready",
+    "ready-without-doctor",
+    "doctor-failed",
+    "doctor-without-checkpoint",
     "checkpoint-without-bundle",
     "handover-complete",
 ]
@@ -37,6 +44,20 @@ UnknownReason = Literal[
 
 IntervalValue = float | UnknownReason
 
+StopReplyClass = Literal["acknowledged", "already-ended", "missing-session", "refused", "unknown"]
+STOP_REPLY_CLASSES: tuple[StopReplyClass, ...] = (
+    "acknowledged",
+    "already-ended",
+    "missing-session",
+    "refused",
+    "unknown",
+)
+CONFIRMED_STOP_REPLY_CLASSES: frozenset[StopReplyClass] = frozenset({
+    "acknowledged",
+    "already-ended",
+    "missing-session",
+})
+
 LEGACY_SERIALIZED_KEYS: frozenset[str] = frozenset({
     "lane_id",
     "run_id",
@@ -46,7 +67,13 @@ LEGACY_SERIALIZED_KEYS: frozenset[str] = frozenset({
     "observed",
 })
 
-SERIALIZED_KEYS: frozenset[str] = LEGACY_SERIALIZED_KEYS | frozenset({"observer"})
+_OBSERVER_KEYS = LEGACY_SERIALIZED_KEYS | {"observer"}
+SERIALIZED_KEYS: frozenset[str] = _OBSERVER_KEYS | {"activity_observable"}
+_POOL_MEMBER_KEYS: frozenset[str] = SERIALIZED_KEYS | {"pool_member"}
+STOP_KEYS: frozenset[str] = frozenset({"stop_reply", "stop_observed_at"})
+_STOP_SERIALIZED_KEYS: frozenset[str] = SERIALIZED_KEYS | STOP_KEYS
+_POOL_MEMBER_STOP_KEYS: frozenset[str] = _POOL_MEMBER_KEYS | STOP_KEYS
+POOL_MEMBER = re.compile(r"^[0-9a-f]{10}\.[0-9a-f]{10}$")
 
 _OBSERVER_PRIORITY: Mapping[ObserverState | None, int] = MappingProxyType({
     "available": 0,
@@ -59,11 +86,28 @@ class Milestone(IntEnum):
     LAUNCH_CALLED = 1
     RUNNER_ACCEPTED = 2
     FIRST_ACTIVITY = 3
-    CHECKPOINT = 4
-    BUNDLE = 5
+    CHECKOUT_STARTED = 4
+    CHECKOUT_DONE = 5
+    BOOT_STARTED = 6
+    APP_READY = 7
+    DOCTOR_FAILED = 8
+    DOCTOR_PASSED = 9
+    CHECKPOINT = 10
+    BUNDLE = 11
 
 
 _MILESTONES_BY_NAME: Mapping[str, Milestone] = MappingProxyType({m.name: m for m in Milestone})
+
+_STARTUP_STAGE_BY_MILESTONE: Mapping[Milestone, Stage] = MappingProxyType({
+    Milestone.CHECKOUT_STARTED: "checkout-in-progress",
+    Milestone.CHECKOUT_DONE: "checkout-without-boot",
+    Milestone.BOOT_STARTED: "boot-without-ready",
+    Milestone.APP_READY: "ready-without-doctor",
+    Milestone.DOCTOR_FAILED: "doctor-failed",
+    Milestone.DOCTOR_PASSED: "doctor-without-checkpoint",
+})
+
+_STARTUP_MILESTONES: frozenset[Milestone] = frozenset(_STARTUP_STAGE_BY_MILESTONE)
 
 
 @dataclass(frozen=True)
@@ -81,22 +125,40 @@ class LaneProgress:
     observed: Mapping[Milestone, float] = field(default_factory=lambda: MappingProxyType({}))
     activity_observable: bool = True
     observer: ObserverState | None = "available"
+    pool_member: str | None = None
+    stop: StopReply | None = None
 
     def __post_init__(self) -> None:
         if self.observer not in _OBSERVER_PRIORITY:
             raise ValueError(f"invalid observer state: {self.observer!r}")
+        if self.stop is not None and not isinstance(self.stop, StopReply):
+            raise ValueError(f"invalid stop reply: {self.stop!r}")
         if not isinstance(self.observed, MappingProxyType):
             object.__setattr__(self, "observed", MappingProxyType(dict(self.observed)))
+        object.__setattr__(self, "pool_member", _sanitize_pool_member(self.pool_member))
 
 
 @dataclass(frozen=True)
 class Diagnosis:
     stage: Stage
     intervals: Mapping[str, IntervalValue]
+    stop_reply: StopReplyClass = "unknown"
+    stop_observed_at: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.intervals, MappingProxyType):
             object.__setattr__(self, "intervals", MappingProxyType(dict(self.intervals)))
+
+
+@dataclass(frozen=True)
+class StopReply:
+    reply_class: StopReplyClass
+    observed_at: float
+
+    def __post_init__(self) -> None:
+        if self.reply_class not in STOP_REPLY_CLASSES:
+            raise ValueError(f"invalid stop reply class: {self.reply_class!r}")
+        object.__setattr__(self, "observed_at", _finite_float(self.observed_at))
 
 
 def _finite_float(value: object) -> float:
@@ -106,6 +168,23 @@ def _finite_float(value: object) -> float:
     if not math.isfinite(result):
         raise ValueError("expected finite number")
     return result
+
+
+def _sanitize_pool_member(value: object) -> str | None:
+    return value if isinstance(value, str) and POOL_MEMBER.fullmatch(value) else None
+
+
+def _merge_pool_member(
+    existing: str | None,
+    incoming: str | None,
+    *,
+    accepted: bool,
+) -> str | None:
+    if incoming is None:
+        return existing
+    if existing is None:
+        return None if accepted else incoming
+    return existing if existing == incoming else None
 
 
 def _merge_observer(
@@ -119,12 +198,36 @@ def _merge_observer(
     return existing if _OBSERVER_PRIORITY[existing] >= _OBSERVER_PRIORITY[incoming] else incoming
 
 
+def parse_stop_reply_fields(raw: Mapping[str, object]) -> tuple[StopReply | None, str | None]:
+    has_reply = "stop_reply" in raw
+    has_time = "stop_observed_at" in raw
+    if not has_reply and not has_time:
+        return None, None
+    if has_reply != has_time:
+        return None, "incomplete stop reply fields"
+    raw_class = raw["stop_reply"]
+    if not isinstance(raw_class, str) or raw_class not in STOP_REPLY_CLASSES:
+        return None, "invalid stop reply class"
+    try:
+        observed_at = _finite_float(raw["stop_observed_at"])
+    except ValueError:
+        return None, "invalid stop observation timestamp"
+    return StopReply(raw_class, observed_at), None
+
+
 def parse_observer_field(raw: Mapping[str, object]) -> tuple[ObserverState | None, str | None]:
     keys = set(raw.keys())
     if keys == LEGACY_SERIALIZED_KEYS:
         return None, None
-    if keys != SERIALIZED_KEYS:
+    if keys in (SERIALIZED_KEYS, _POOL_MEMBER_KEYS, _STOP_SERIALIZED_KEYS, _POOL_MEMBER_STOP_KEYS):
+        if not isinstance(raw["activity_observable"], bool):
+            return None, "invalid activity observability"
+    elif keys != _OBSERVER_KEYS:
         return None, "payload keys do not match allowlist"
+    if keys in (_STOP_SERIALIZED_KEYS, _POOL_MEMBER_STOP_KEYS):
+        _, stop_error = parse_stop_reply_fields(raw)
+        if stop_error is not None:
+            return None, stop_error
     raw_observer = raw["observer"]
     if raw_observer is None:
         return None, None
@@ -149,13 +252,36 @@ def observe(
     ts = _finite_float(now)
     updated_observed = dict(progress.observed)
     updated_observed[milestone] = ts
-    return LaneProgress(
-        attempt=progress.attempt,
+    return replace(
+        progress,
         reached=milestone,
         observed=updated_observed,
-        activity_observable=progress.activity_observable,
-        observer=progress.observer,
     )
+
+
+def observe_stop_reply(
+    progress: LaneProgress,
+    attempt: Attempt,
+    reply: StopReply,
+    *,
+    repeat: bool = False,
+) -> LaneProgress:
+    if attempt != progress.attempt:
+        return progress
+    if not isinstance(reply, StopReply):
+        raise TypeError(f"expected StopReply, got {type(reply).__name__}")
+    existing = progress.stop
+    if existing is not None and existing.reply_class in CONFIRMED_STOP_REPLY_CLASSES:
+        return progress
+    if reply.reply_class in CONFIRMED_STOP_REPLY_CLASSES:
+        return replace(progress, stop=reply)
+    if existing is None:
+        return replace(progress, stop=reply)
+    if reply.reply_class == "unknown" and existing.reply_class == "refused":
+        return progress
+    if reply.reply_class == existing.reply_class and (repeat or reply.observed_at <= existing.observed_at):
+        return progress
+    return replace(progress, stop=reply)
 
 
 def _interval(progress: LaneProgress, start: Milestone, end: Milestone) -> IntervalValue:
@@ -182,6 +308,35 @@ def _observed_interval(
     return fallback
 
 
+def _startup_interval(
+    progress: LaneProgress,
+    start: Milestone,
+    end: Milestone,
+    has_startup: bool,
+) -> IntervalValue:
+    if not has_startup:
+        return "unknown:not-reported"
+    if progress.reached is None or progress.reached < end:
+        if progress.observer == "unavailable":
+            return "unknown:not-observable"
+        if progress.observer is None:
+            return "unknown:not-recorded"
+        return "unknown:not-reached"
+    if start not in progress.observed or end not in progress.observed:
+        return "unknown:implied"
+    return max(0.0, progress.observed[end] - progress.observed[start])
+
+
+def _doctor_interval(progress: LaneProgress, has_startup: bool) -> IntervalValue:
+    end = (
+        Milestone.DOCTOR_PASSED
+        if Milestone.DOCTOR_PASSED in progress.observed
+        or (progress.reached is not None and progress.reached >= Milestone.DOCTOR_PASSED)
+        else Milestone.DOCTOR_FAILED
+    )
+    return _startup_interval(progress, Milestone.APP_READY, end, has_startup)
+
+
 def diagnose(progress: LaneProgress) -> Diagnosis:
     reached = progress.reached
     if reached is None or reached == Milestone.LAUNCH_CALLED:
@@ -195,6 +350,8 @@ def diagnose(progress: LaneProgress) -> Diagnosis:
             stage = "accepted-without-activity" if progress.activity_observable else "accepted-without-checkpoint"
         else:
             stage = "activity-without-checkpoint"
+    elif reached in _STARTUP_STAGE_BY_MILESTONE:
+        stage = _STARTUP_STAGE_BY_MILESTONE[reached]
     elif reached == Milestone.CHECKPOINT:
         stage = "checkpoint-without-bundle"
     else:
@@ -210,22 +367,31 @@ def diagnose(progress: LaneProgress) -> Diagnosis:
         activity_to_checkpoint = _observed_interval(
             progress, Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT, fallback
         )
-    elif progress.activity_observable:
+    elif progress.activity_observable or Milestone.FIRST_ACTIVITY in progress.observed:
         accept_to_activity = _interval(progress, Milestone.RUNNER_ACCEPTED, Milestone.FIRST_ACTIVITY)
         activity_to_checkpoint = _interval(progress, Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT)
     else:
         accept_to_activity = "unknown:not-observable"
         activity_to_checkpoint = "unknown:not-observable"
 
+    has_startup = bool(_STARTUP_MILESTONES.intersection(progress.observed))
     intervals: dict[str, IntervalValue] = {
         "launch→accept": _interval(progress, Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED),
         "accept→activity": accept_to_activity,
         "activity→checkpoint": activity_to_checkpoint,
         "checkpoint→bundle": _interval(progress, Milestone.CHECKPOINT, Milestone.BUNDLE),
-        "boot": "unknown:not-reported",
-        "doctor": "unknown:not-reported",
+        "checkout": _startup_interval(progress, Milestone.CHECKOUT_STARTED, Milestone.CHECKOUT_DONE, has_startup),
+        "boot": _startup_interval(progress, Milestone.BOOT_STARTED, Milestone.APP_READY, has_startup),
+        "doctor": _doctor_interval(progress, has_startup),
     }
-    return Diagnosis(stage=stage, intervals=intervals)
+    stop_reply: StopReplyClass = "unknown" if progress.stop is None else progress.stop.reply_class
+    stop_observed_at = None if progress.stop is None else progress.stop.observed_at
+    return Diagnosis(
+        stage=stage,
+        intervals=intervals,
+        stop_reply=stop_reply,
+        stop_observed_at=stop_observed_at,
+    )
 
 
 def _fold_seeds(
@@ -243,7 +409,7 @@ def _fold_seeds(
 
 
 def _serialize(progress: LaneProgress) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "lane_id": progress.attempt.lane_id,
         "run_id": progress.attempt.run_id,
         "attempt": progress.attempt.attempt,
@@ -251,7 +417,14 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
         "reached": None if progress.reached is None else progress.reached.name,
         "observed": {m.name: progress.observed[m] for m in sorted(progress.observed)},
         "observer": progress.observer,
+        "activity_observable": progress.activity_observable,
     }
+    if progress.pool_member is not None:
+        payload["pool_member"] = progress.pool_member
+    if progress.stop is not None:
+        payload["stop_reply"] = progress.stop.reply_class
+        payload["stop_observed_at"] = progress.stop.observed_at
+    return payload
 
 
 def _parse_payload(
@@ -265,6 +438,9 @@ def _parse_payload(
     observer, observer_error = parse_observer_field(raw)
     if observer_error is not None:
         return None, observer_error
+    stop, stop_error = parse_stop_reply_fields(raw)
+    if stop_error is not None:
+        return None, stop_error
 
     raw_attempt = raw["attempt"]
     if (
@@ -307,10 +483,23 @@ def _parse_payload(
             attempt=attempt,
             reached=reached,
             observed=observed,
-            activity_observable=activity_observable,
+            activity_observable=raw.get("activity_observable", activity_observable),
             observer=observer,
+            pool_member=_sanitize_pool_member(raw.get("pool_member")),
+            stop=stop,
         ),
         None,
+    )
+
+
+def _changed(disk: LaneProgress | None, updated: LaneProgress) -> bool:
+    return (
+        disk is None
+        or updated.reached != disk.reached
+        or updated.observed != disk.observed
+        or updated.observer != disk.observer
+        or updated.pool_member != disk.pool_member
+        or updated.stop != disk.stop
     )
 
 
@@ -375,16 +564,25 @@ class ProgressRecorder:
         *,
         activity_observable: bool,
         observer: ObserverState | None,
+        pool_member: str | None = None,
     ) -> tuple[LaneProgress | None, LaneProgress]:
         disk = self._read_disk(attempt, activity_observable=activity_observable)
+        clean_pool_member = _sanitize_pool_member(pool_member)
         if disk is not None:
             merged = _merge_observer(disk.observer, observer)
-            base = disk if merged == disk.observer else replace(disk, observer=merged)
+            accepted = disk.reached is not None and disk.reached >= Milestone.RUNNER_ACCEPTED
+            merged_pool_member = _merge_pool_member(disk.pool_member, clean_pool_member, accepted=accepted)
+            base = (
+                disk
+                if merged == disk.observer and merged_pool_member == disk.pool_member
+                else replace(disk, observer=merged, pool_member=merged_pool_member)
+            )
         else:
             base = LaneProgress(
                 attempt=attempt,
                 activity_observable=activity_observable,
                 observer=observer,
+                pool_member=clean_pool_member,
             )
         return disk, base
 
@@ -397,11 +595,13 @@ class ProgressRecorder:
         launch_called_at: float | None = None,
         started_at: float | None = None,
         agent_id: str | None = None,
+        pool_member: str | None = None,
     ) -> LaneProgress:
         _, base = self._prepare_base(
             attempt,
             activity_observable=activity_observable,
             observer=observer,
+            pool_member=pool_member,
         )
         return _fold_seeds(
             base,
@@ -447,21 +647,16 @@ class ProgressRecorder:
             started_at=started_at,
             agent_id=agent_id,
         )
-        if (
-            disk is None
-            or updated.reached != disk.reached
-            or updated.observed != disk.observed
-            or updated.observer != disk.observer
-        ):
+        if _changed(disk, updated):
             self.save(updated)
         return updated
 
-    def record(
+    def record_stop_reply(
         self,
         attempt: Attempt,
-        milestone: Milestone,
-        now: float,
+        reply: StopReply,
         *,
+        repeat: bool = False,
         activity_observable: bool = True,
         observer: ObserverState | None = "available",
         launch_called_at: float | None = None,
@@ -479,12 +674,37 @@ class ProgressRecorder:
             started_at=started_at,
             agent_id=agent_id,
         )
+        updated = observe_stop_reply(seeded, attempt, reply, repeat=repeat)
+        if _changed(disk, updated):
+            self.save(updated)
+        return updated
+
+    def record(
+        self,
+        attempt: Attempt,
+        milestone: Milestone,
+        now: float,
+        *,
+        activity_observable: bool = True,
+        observer: ObserverState | None = "available",
+        launch_called_at: float | None = None,
+        started_at: float | None = None,
+        agent_id: str | None = None,
+        pool_member: str | None = None,
+    ) -> LaneProgress:
+        disk, base = self._prepare_base(
+            attempt,
+            activity_observable=activity_observable,
+            observer=observer,
+            pool_member=pool_member,
+        )
+        seeded = _fold_seeds(
+            base,
+            launch_called_at=launch_called_at,
+            started_at=started_at,
+            agent_id=agent_id,
+        )
         updated = observe(seeded, attempt, milestone, now)
-        if (
-            disk is None
-            or updated.reached != disk.reached
-            or updated.observed != disk.observed
-            or updated.observer != disk.observer
-        ):
+        if _changed(disk, updated):
             self.save(updated)
         return updated

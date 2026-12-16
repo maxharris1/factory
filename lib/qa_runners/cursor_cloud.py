@@ -695,7 +695,7 @@ class CursorCloudRunner:
             recorded = _read_json(marker)
             replayed = _launched(recorded.get("agent_id"), recorded.get("url"))
             if replayed is not None:
-                return replayed
+                return replace(replayed, adopted=True)
             payload: dict[str, object] = {
                 "prompt": {"text": lane.brief},
                 "repos": [{"url": f"https://github.com/{lane.repo}", "startingRef": lane.base_ref}],
@@ -714,7 +714,7 @@ class CursorCloudRunner:
                 marker,
                 {"lane_id": lane.lane_id, "agent_id": launched.agent_id, "url": launched.url},
             )
-            return launched
+            return replace(launched, adopted=False)
 
     def _agent(self, agent_id: str) -> dict[str, object]:
         checked = _checked_id(agent_id, _AGENT_ID_PATTERN, "agent id")

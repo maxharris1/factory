@@ -6,7 +6,8 @@ import json
 import sqlite3
 from typing import NamedTuple
 
-from lib import merge_queue_status
+from lib import job_detail, merge_queue_status
+from lib.attention import DEDUPE_DROPPED
 from lib.dispatch.constants import (
     BASE_UPDATE_GRACE_SECONDS,
     CI_BEHIND_BASE_WORKFLOW,
@@ -69,6 +70,120 @@ class QueueWait(NamedTuple):
 
 
 class MergeQueueMixin:
+    def _needs_conflict_base_update(
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        result: CIResult | None,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> bool:
+        pending = result is None or result.status == "pending"
+        return (
+            pending
+            and (result is None or not result.reported)
+            and ticket.no_ci_base is None
+            and ticket.mergeable_state == "dirty"
+            and _matching_head(head, ticket.current_head) is not None
+            and not self._queue_owns_base_updates(
+                ticket.repo, ticket.ticket_id, connection=connection
+            )
+        )
+
+    def _existing_base_update(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        head: str,
+    ) -> sqlite3.Row | None:
+        key = _base_update_key(ticket, head)
+        row = connection.execute(
+            "SELECT id, dedupe_key, source_comment_id, state FROM jobs WHERE dedupe_key = ?",
+            (key,),
+        ).fetchone()
+        if row is not None:
+            return row
+        return self._existing_conflict_repair(connection, ticket, head)
+
+    def _existing_conflict_repair(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        head: str,
+        *,
+        done_only: bool = False,
+    ) -> sqlite3.Row | None:
+        state_clause = "state = 'done'" if done_only else "state != 'cancelled'"
+        rows = connection.execute(
+            f"""
+            SELECT id, dedupe_key, action, head, source_comment_id, state, detail FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ?
+              AND action IN ('fix', 'update-from-main')
+              AND {state_clause}
+              AND head IS NOT NULL
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchall()
+        for candidate in rows:
+            if _matching_head(str(candidate["head"]), head) is None:
+                continue
+            if candidate["action"] == "update-from-main":
+                return candidate
+            try:
+                loaded = job_detail.load_row(connection, str(candidate["id"]), candidate["detail"])
+            except (job_detail.JobDetailError, OSError, ValueError):
+                loaded = candidate["detail"]
+            if _merge_only(loaded):
+                return candidate
+        return None
+
+    def _consecutive_base_updates(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+    ) -> int:
+        rows = connection.execute(
+            """
+            SELECT id, action, head, state, detail, created_at FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ?
+              AND recipient NOT IN ('grok', 'qa')
+              AND state != 'cancelled'
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchall()
+        heads: set[str] = set()
+        for row in rows:
+            action = str(row["action"])
+            if action not in ("plan", "build", "fix", "update-from-main"):
+                continue
+            is_repair = action == "update-from-main"
+            if not is_repair and action == "fix":
+                try:
+                    loaded = job_detail.load_row(connection, str(row["id"]), row["detail"])
+                except (job_detail.JobDetailError, OSError, ValueError):
+                    loaded = row["detail"]
+                is_repair = _merge_only(loaded)
+            if not is_repair:
+                break
+            if row["state"] not in ("done", "failed"):
+                continue
+            if (
+                self._other_merges_since(
+                    ticket.repo,
+                    ticket.ticket_id,
+                    float(row["created_at"]),
+                    connection=connection,
+                )
+                > 0
+            ):
+                break
+            head = row["head"]
+            if head is not None:
+                heads.add(str(head).lower())
+        return len(heads)
+
     def _queue_base_update(
         self,
         ticket: TrackedTicket,
@@ -77,13 +192,58 @@ class MergeQueueMixin:
         review_round: int,
         *,
         workflow_state: str = "fixing",
+        wait_outcome: str = "ci-pending",
     ) -> str:
         """#255: GitHub runs no pull_request CI on a conflicting PR, so the
-        ready at head would wait on CI forever. Once the grace has passed
-        with nothing reported on head, queue one merge-only job there; the
-        ready it posts gets CI and review as usual. It charges no round."""
-        if self.queue.now() - comment.created_at < BASE_UPDATE_GRACE_SECONDS:
-            return "ci-pending"
+        ready or pending APPROVE at head would wait on CI forever. Once the
+        grace has passed with nothing reported on head, queue one merge-only
+        job there; it charges no round."""
+        dedupe_key = _base_update_key(ticket, head)
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        grace_elapsed = self.queue.now() - comment.created_at >= BASE_UPDATE_GRACE_SECONDS
+        with self._connect() as connection:
+            existing = self._existing_base_update(connection, ticket, head)
+            if existing is not None:
+                if (
+                    existing["dedupe_key"] == dedupe_key
+                    and existing["source_comment_id"] == comment.id
+                ):
+                    return "ci-pending-base-update"
+                if (
+                    grace_elapsed
+                    and existing["state"] not in ("queued", "running")
+                    and not _harness_job_active(connection, key)
+                ):
+                    self.attention_outbox.pop((*key, DEDUPE_DROPPED), None)
+                    self._flag_attention_once(
+                        connection,
+                        ticket.repo,
+                        ticket.ticket_id,
+                        DEDUPE_DROPPED,
+                        f"fix for comment {comment.id} matched "
+                        f"finished job {existing['id']} ({existing['state']}); nothing was queued",
+                    )
+                    connection.commit()
+                return wait_outcome
+            if _harness_job_active(connection, key):
+                return wait_outcome
+            if not grace_elapsed:
+                return wait_outcome
+            prior_repairs = self._consecutive_base_updates(connection, ticket)
+        if prior_repairs >= UPDATE_FAILURES_TO_STOP:
+            self._mark_stuck_and_wake(
+                repo=ticket.repo,
+                ticket_id=ticket.ticket_id,
+                source_comment_id=comment.id,
+                timeout_seconds=ticket.job_timeout_minutes * 60,
+                reason="base-update-failed-2",
+                detail=self._project_wake_detail(
+                    ticket,
+                    f"merge-only base update left the PR conflicting after "
+                    f"{UPDATE_FAILURES_TO_STOP} consecutive repairs; latest head {head}",
+                ),
+            )
+            return "stuck-base-update-failed-2"
         self._enqueue_base_update(
             ticket,
             comment,
@@ -355,18 +515,24 @@ class MergeQueueMixin:
         since = float(job["created_at"])
         return self._other_merges_since(ticket.repo, ticket.ticket_id, since) > 0
 
-    def _other_merges_since(self, repo: str, ticket_id: str, since: float) -> int:
-        with self._connect() as connection:
-            return int(
-                connection.execute(
-                    """
-                    SELECT COUNT(DISTINCT ticket_id) FROM ticket_transitions
-                    WHERE repo = ? AND ticket_id != ? AND to_state = 'merged'
-                      AND at >= ?
-                    """,
-                    (repo.lower(), ticket_id, since),
-                ).fetchone()[0]
-            )
+    def _other_merges_since(
+        self,
+        repo: str,
+        ticket_id: str,
+        since: float,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> int:
+        query = """
+            SELECT COUNT(DISTINCT ticket_id) FROM ticket_transitions
+            WHERE repo = ? AND ticket_id != ? AND to_state = 'merged'
+              AND at >= ?
+        """
+        params = (repo.lower(), ticket_id, since)
+        if connection is not None:
+            return int(connection.execute(query, params).fetchone()[0])
+        with self._connect() as own_connection:
+            return int(own_connection.execute(query, params).fetchone()[0])
 
     def _conflicts_anew(self, ticket: TrackedTicket, back_to: str) -> str:
         self._write_state_label(ticket, back_to)
@@ -1680,12 +1846,23 @@ class MergeQueueMixin:
         members = self._merge_queue_members(ticket.repo)
         return not members or members[0]["ticket_id"] == ticket.ticket_id
 
-    def _queue_owns_base_updates(self, repo: str, ticket_id: str) -> bool:
-        with self._connect() as connection:
-            return connection.execute(
-                f"SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND {merge_queue_status.MEMBER}",
-                (repo.lower(), ticket_id),
-            ).fetchone() is not None
+    def _queue_owns_base_updates(
+        self,
+        repo: str,
+        ticket_id: str,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> bool:
+        query = (
+            "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? "
+            "AND workflow_state IN ('merge-queue', 'updating', 'waiting-external') "
+            "AND approved_head IS NOT NULL"
+        )
+        params = (repo.lower(), ticket_id)
+        if connection is not None:
+            return connection.execute(query, params).fetchone() is not None
+        with self._connect() as own_connection:
+            return own_connection.execute(query, params).fetchone() is not None
 
     def _closed_unfinished(self, ticket: TrackedTicket) -> bool:
         if not ticket.closed:

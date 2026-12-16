@@ -18,7 +18,7 @@ from lib.handoff_check import body_problems, expected_for
 from lib.hook_t7 import T7Hook
 from lib.orch_yml import Approvals
 from lib.poll_source import _linear_comment
-from lib.queue import PRE_READY_FAILED, STOPPED_BY_APPROVER, Job
+from lib.queue import PRE_READY_FAILED, STOPPED_BY_APPROVER, Job, JobRequest
 from tests.handoff_store import fitting_verdict
 from tests.merge_queue_support import APPROVE, PR, REPO, Board, sha
 from tests.test_approver_credential import MAX, AppFlow
@@ -1006,7 +1006,20 @@ def test_retry_replays_stopped_older_review_instead_of_newer_completed_fix(
     p.ci.clear()
     b.ready(p, p.head, "ready-2")
     b.now[0] += BASE_UPDATE_GRACE_SECONDS
-    b.poll()
+    b.queue.enqueue(
+        JobRequest(
+            repo=REPO,
+            ticket_id="42",
+            action="fix",
+            recipient="claude",
+            source_comment_id="ready-2",
+            timeout_seconds=600,
+            generation=review.request.generation,
+            head=p.head,
+            detail=json.dumps({"kind": "merge-only", "round": "1/3", "workflow_state": "fixing"}),
+        ),
+        dedupe_key=f"base-update:{REPO.lower()}\x1f42:{p.head}",
+    )
     fix = b.claim("claude")
     assert fix.request.action == "fix"
 

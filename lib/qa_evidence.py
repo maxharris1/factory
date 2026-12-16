@@ -19,13 +19,14 @@ import tarfile
 import tempfile
 import time
 import zlib
-from collections.abc import Callable, Container, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, BinaryIO, Literal, get_args
 
 from lib.dashboard_pages.qa_evidence import (
+    MANIFESTS_ONLY,
     NO_EVIDENCE,
     PENDING,
     PRUNED,
@@ -46,6 +47,8 @@ from lib.qa_storage import (
     VERDICT_CAP,
     VERDICT_NAME,
     Storage,
+    StorageError,
+    StoredObject,
     check_id,
     lane_prefix,
 )
@@ -64,7 +67,7 @@ _NOTE = (
 )
 
 
-RETENTION = 7 * 86400.0
+RETENTION = 30 * 86400.0
 CLOSED_STATES = ("merged", "done", "abandoned")
 _LANE = re.compile(r"lane-[1-9][0-9]*")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -73,6 +76,8 @@ _NOFOLLOW_ANY = getattr(os, "O_NOFOLLOW_ANY", 0)
 _NO_LINK_PATH_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW_ANY
 
 Standing = Literal["latest", "superseded", "expired"]
+LocalEvidence = Literal["files", "manifests", "missing"]
+EvidenceStatus = Literal["present", "manifests", "none", "pruned"]
 Kind = Literal["screenshot", "video", "trace", "log", "manifest", "other"]
 Outcome = Literal["deleted", "symlink-left", "lane-refused"]
 _LEFT_IN_PLACE: dict[Outcome, str] = {
@@ -111,6 +116,25 @@ class EvidenceRefused(Exception):
 @dataclass(frozen=True)
 class PendingBundle:
     result: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Arrival:
+    state: Literal["timely", "late", "missing"]
+    version: StoredObject | None
+
+
+def judge_arrivals(objects: Iterable[StoredObject], prefix: str, deadline: float) -> dict[str, Arrival]:
+    keys = {prefix + name: name for name in (RESULT_NAME, BUNDLE_NAME)}
+    arrivals = {name: Arrival("missing", None) for name in keys.values()}
+    for obj in objects:
+        name = keys.get(obj.key)
+        if name is None:
+            continue
+        if not obj.etag or arrivals[name].version is not None:
+            raise StorageError(f"list {prefix}: bad response")
+        arrivals[name] = Arrival("timely" if obj.modified.timestamp() <= deadline else "late", obj)
+    return arrivals
 
 
 @dataclass(frozen=True)
@@ -180,19 +204,91 @@ def stored(folder: Path) -> dict[str, Any]:
     return {**result, "mismatches": manifest["mismatches"]}
 
 
-def evidence_status(evidence_dir: str | None, bucket_deleted_at: float | None) -> Literal["pruned", "none", "present"]:
-    if bucket_deleted_at is not None:
-        return "pruned"
-    return "none" if evidence_dir is None else "present"
+def evidence_status(evidence_dir: str | None, state: str = "reported", local: LocalEvidence | None = None) -> EvidenceStatus:
+    """`local` is the run folder's `local_evidence`; None when it could not be read, which counts as present."""
+    if evidence_dir is None:
+        return "none"
+    if local is None or local == "files":
+        return "present"
+    if local == "manifests":
+        return "manifests"
+    return "none" if state in ("queued", "running", "cancelled") else "pruned"
 
 
-def evidence_notice(evidence_dir: str | None, bucket_deleted_at: float | None, state: str) -> str | None:
-    status = evidence_status(evidence_dir, bucket_deleted_at)
+def evidence_notice(status: EvidenceStatus, state: str) -> str | None:
     if status == "pruned":
         return PRUNED
+    if status == "manifests":
+        return MANIFESTS_ONLY
     if status == "none":
         return PENDING if state in ("queued", "running") else NO_EVIDENCE
     return None
+
+
+def local_evidence(run_fd: int | None) -> LocalEvidence:
+    if run_fd is None:
+        return "missing"
+    found: LocalEvidence = "missing"
+    try:
+        with os.scandir(run_fd) as entries:
+            lanes = [entry.name for entry in entries if _LANE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return "missing"
+    for lane in lanes:
+        try:
+            lane_fd = os.open(lane, _DIR_FLAGS, dir_fd=run_fd)
+        except OSError:
+            continue
+        try:
+            for rel in _plain_files(lane_fd, PurePosixPath()):
+                if kind(rel) != "manifest":
+                    return "files"
+                found = "manifests"
+        finally:
+            os.close(lane_fd)
+    return found
+
+
+def local_presence(evidence_root: Path, run_id: str, evidence_dir: str | None) -> LocalEvidence | None:
+    if evidence_dir is None:
+        return None
+    try:
+        root_fd = open_evidence_root(evidence_root)
+    except OSError:
+        return None
+    try:
+        parts = _resolve(run_id, evidence_dir, os.fspath(evidence_root))
+        if isinstance(parts, str):
+            return None
+        with _owned(_open_run(root_fd, parts)) as run_fd:
+            return local_evidence(run_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _plain_files(fd: int, rel: PurePosixPath) -> Iterator[PurePosixPath]:
+    try:
+        with os.scandir(fd) as scan:
+            entries = list(scan)
+    except OSError:
+        return
+    for entry in entries:
+        path = rel / entry.name
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                child = os.open(entry.name, _DIR_FLAGS, dir_fd=fd)
+            except OSError:
+                continue
+            try:
+                yield from _plain_files(child, path)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            yield path
 
 
 def record_evidence_dir(connection: sqlite3.Connection, run_id: str, folder: Path) -> None:
@@ -204,12 +300,21 @@ def record_evidence_dir(connection: sqlite3.Connection, run_id: str, folder: Pat
         connection.execute("UPDATE qa_runs SET visual = 1 WHERE run_id = ?", (run_id,))
 
 
-def verdict_checkpoint(run_id: str, lane: int, commit: str, *, storage: Storage, repo: str) -> bool:
-    """Check whether the lane posted its verdict marker for this commit."""
-    key = lane_prefix(repo, run_id, lane) + VERDICT_NAME
+def verdict_checkpoint(
+    run_id: str, lane: int, commit: str, *, storage: Storage, repo: str, deadline: float | None = None
+) -> bool:
+    """Check whether the lane posted its verdict marker for this commit.
+
+    With `deadline`, a marker whose stored version is later counts as absent."""
+    prefix = lane_prefix(repo, run_id, lane)
+    key = prefix + VERDICT_NAME
     with tempfile.TemporaryDirectory() as folder:
         marker = Path(folder) / VERDICT_NAME
         if not storage.fetch(key, marker, VERDICT_CAP):
+            return False
+        if deadline is not None and not any(
+            obj.key == key and obj.modified.timestamp() <= deadline for obj in storage.list_objects(prefix)
+        ):
             return False
         data = _read_identity(marker, run_id, lane)
         if data.get("commit") != commit:
@@ -220,6 +325,9 @@ def verdict_checkpoint(run_id: str, lane: int, commit: str, *, storage: Storage,
 def collect(
     run_id: str, lane: int, *, storage: Storage, repo: str, ticket: str, root: Path,
     on_result: Callable[[dict[str, Any]], None] | None = None,
+    versions: Mapping[str, StoredObject] | None = None,
+    confirm: Callable[[], Mapping[str, StoredObject]] | None = None,
+    check_read: Callable[[], None] | None = None,
 ) -> dict[str, Any] | PendingBundle | None:
     """Store lane `lane`'s evidence at root/<owner>/<name>/<ticket>/<run_id>/lane-<n>.
 
@@ -227,16 +335,37 @@ def collect(
     the result is available. Otherwise return the parsed result with
     "mismatches" set to the artifact and scrub findings. on_result runs
     with the parsed result after the result identity and format checks,
-    before the bundle fetch."""
+    before the bundle fetch. Without `versions`, check_read runs after
+    each fetch that found an object and may raise to stop the intake."""
     dest = lane_dir(root, repo, ticket, run_id, lane)
     prefix = lane_prefix(repo, run_id, lane)
+    fetched: dict[str, StoredObject] = {}
+    current: Mapping[str, StoredObject] = versions or {}
+
+    def fetch(path: Path, cap: int) -> bool:
+        nonlocal current
+        key = prefix + path.name
+        if versions is None:
+            found = storage.fetch(key, path, cap)
+            if found and check_read is not None:
+                check_read()
+            return found
+        if path.name not in versions or current.get(path.name) != versions[path.name]:
+            return False
+        if confirm is None or not storage.fetch(key, path, cap):
+            raise StorageError("version unconfirmed")
+        fetched[path.name] = versions[path.name]
+        current = confirm()
+        if any(current.get(name) != version for name, version in fetched.items()):
+            raise StorageError("version changed")
+        return True
 
     staging_root = root / ".staging"
     staging_root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=staging_root))
     try:
         result_file = staging / RESULT_NAME
-        if not storage.fetch(prefix + RESULT_NAME, result_file, RESULT_CAP):
+        if not fetch(result_file, RESULT_CAP):
             return None
         result = _read_result(result_file, run_id, lane)
         if on_result is not None:
@@ -244,7 +373,7 @@ def collect(
         if dest.exists():
             raise EvidenceRefused(f"evidence for lane-{lane} is already stored")
         bundle = staging / BUNDLE_NAME
-        if not storage.fetch(prefix + BUNDLE_NAME, bundle, BUNDLE_CAP):
+        if not fetch(bundle, BUNDLE_CAP):
             return PendingBundle(result)
         unpack = staging / "unpack"
         mismatches = _intake(bundle, result_file, result, unpack, run_id, lane)
@@ -562,15 +691,23 @@ def _walk_visual(fd: int, rel: PurePosixPath) -> Iterator[PurePosixPath]:
 
 
 def recycle(
-    connection: sqlite3.Connection, *, root: Path, repo: str, now: float, budget_bytes: int | None = None
+    connection: sqlite3.Connection,
+    *,
+    root: Path,
+    repo: str,
+    now: float,
+    budget_bytes: int | None = None,
+    retention: float = RETENTION,
 ) -> Recycled:
     """Delete what the keep table rejects from each finished run's folder.
 
-    Then, while the repo's run folders total more than `budget_bytes`,
-    remove whole runs of closed tickets, oldest first. A run is found by its
-    recorded folder only. A folder that is not exactly
-    root/<owner>/<name>/<ticket>/<run_id>, with no link on the way, is
-    skipped and reported. A missing folder is nothing to do."""
+    A run expires once its ticket has been closed for at least `retention`
+    seconds (`qa_storage.lifecycle_days`, default 30 days). Then, while the
+    repo's run folders total more than `budget_bytes`, remove whole runs of
+    closed tickets, oldest first. A run is found by its recorded folder only.
+    A folder that is not exactly root/<owner>/<name>/<ticket>/<run_id>, with no
+    link on the way, is skipped and reported. A missing folder is nothing to
+    do."""
     closed = ", ".join(f"'{state}'" for state in CLOSED_STATES)
     rows = connection.execute(
         f"""
@@ -596,7 +733,7 @@ def recycle(
             AND r.state NOT IN ('queued', 'running')
         ORDER BY r.started_at, r.rowid
         """,
-        {"repo": repo.lower(), "cutoff": now - RETENTION},
+        {"repo": repo.lower(), "cutoff": now - retention},
     ).fetchall()
     deleted: list[str] = []
     skipped: list[tuple[str, str]] = []
@@ -746,19 +883,17 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     try:
         with closing(open_readonly(db_path)) as connection:
             row = connection.execute(
-                "SELECT evidence_dir, bucket_deleted_at, repo, ticket_id, round, state, result"
-                " FROM qa_runs WHERE run_id = ?",
+                "SELECT evidence_dir, repo, ticket_id, round, state, result FROM qa_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
     except (DashboardError, sqlite3.Error):
         return QaUnavailable("database")
     if row is None:
         return QaMissing("run")
-    evidence_dir, bucket_deleted_at, *fields = row
+    evidence_dir, *fields = row
     context = RunContext(*fields)
-    notice = evidence_notice(evidence_dir, bucket_deleted_at, context.state)
-    if notice is not None:
-        return QaPage(status_page(run_id, notice, context))
+    if evidence_dir is None:
+        return QaPage(status_page(run_id, evidence_notice(evidence_status(None, context.state), context.state), context))
     try:
         root_fd = open_evidence_root(evidence_root)
     except OSError:
@@ -770,15 +905,19 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     run_fd = _open_run(root_fd, parts)
     if run_fd is not None:
         stack.callback(os.close, run_fd)
-    if not lane_parts:
-        return QaPage(run_page(run_fd, run_id, context))
-    if run_fd is None:
+        if lane_parts:
+            try:
+                handle = stack.enter_context(_open_file(run_fd, lane_parts))
+            except OSError:
+                pass
+            else:
+                return QaFile(handle, os.fstat(handle.fileno()).st_size)
+    notice = evidence_notice(evidence_status(evidence_dir, context.state, local_evidence(run_fd)), context.state)
+    if notice is not None:
+        return QaPage(status_page(run_id, notice, context))
+    if lane_parts:
         return QaMissing("file")
-    try:
-        handle = stack.enter_context(_open_file(run_fd, lane_parts))
-    except OSError:
-        return QaMissing("file")
-    return QaFile(handle, os.fstat(handle.fileno()).st_size)
+    return QaPage(run_page(run_fd, run_id, context))
 
 
 @contextmanager

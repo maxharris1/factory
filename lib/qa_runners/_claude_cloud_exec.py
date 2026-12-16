@@ -40,6 +40,8 @@ DEFAULT_LAUNCH_TIMEOUT = 180.0
 DEFAULT_GIT_TIMEOUT = 180.0
 DEFAULT_STOP_TIMEOUT = 30.0
 DEFAULT_STOP_MESSAGE = "stop"
+# Linux caps one execve argument at 131072 bytes, its trailing NUL included; the brief rides in one.
+LAUNCH_ARGUMENT_CAP = 131072
 
 _PTY_ROWS = 40
 _PTY_COLS = 500
@@ -63,6 +65,7 @@ _SIMPLE_SLUG = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SAFE_OPTION_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
 _SAFE_AGENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+POOL_MEMBER = re.compile(r"^[0-9a-f]{10}\.[0-9a-f]{10}$")
 _URL_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", re.DOTALL)
 _REMOTE_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"})
 _SSH_SCHEMES = frozenset({"ssh", "git+ssh", "ssh+git"})
@@ -236,6 +239,7 @@ class VersionRequest:
 class LaunchAccount:
     config_dir: str | None = None
     cli_environment: str | None = None
+    member: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1226,7 +1230,10 @@ def _parse_launch_accounts(raw: object) -> tuple[LaunchAccount, ...]:
         if cli_environment is not None and not _SAFE_OPTION_VALUE.fullmatch(cli_environment):
             raise _ExecError("invalid_request", f"unsafe cli_environment: {cli_environment!r}")
         config_dir = _validate_optional_single_line_str(entry.get("config_dir"), "config_dir")
-        accounts.append(LaunchAccount(config_dir=config_dir, cli_environment=cli_environment))
+        member = entry.get("member")
+        if member is not None and not (isinstance(member, str) and POOL_MEMBER.fullmatch(member)):
+            raise _ExecError("invalid_request", "member must be an opaque pool label")
+        accounts.append(LaunchAccount(config_dir=config_dir, cli_environment=cli_environment, member=member))
     return tuple(accounts)
 
 
@@ -1329,7 +1336,18 @@ def _read_launch_receipt(path: Path, lane_id: str) -> dict[str, str | None] | No
         return None
     if "config_dir" not in data or not isinstance(data["config_dir"], (str, type(None))):
         return None
-    return {key: data[key] for key in (*fields, "config_dir")}
+    member = data.get("member")
+    return {
+        **{key: data[key] for key in (*fields, "config_dir")},
+        "member": member if isinstance(member, str) and POOL_MEMBER.fullmatch(member) else None,
+    }
+
+
+def brief_too_large(brief: str) -> str | None:
+    size = len(brief.encode())
+    if size < LAUNCH_ARGUMENT_CAP:
+        return None
+    return f"brief is {size} bytes; one claude launch argument holds at most {LAUNCH_ARGUMENT_CAP - 1}"
 
 
 def _write_launch_receipt(path: Path, receipt: Mapping[str, str | None]) -> None:
@@ -1365,7 +1383,12 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
                 "output": output,
                 "checkout": receipt["checkout"],
                 "config_dir": receipt["config_dir"],
+                "member": receipt["member"],
+                "adopted": True,
             }
+        too_large = brief_too_large(req.brief)
+        if too_large is not None:
+            raise _ExecError("brief_too_large", too_large)
         if not req.accounts:
             raise _ExecError("no_account", "no account is eligible to launch this lane")
         reply, account = _launch_session(req, environ, home, work_root)
@@ -1382,9 +1405,10 @@ def _op_launch(req: LaunchRequest, environ: Mapping[str, str], home: Path) -> di
                     "machine": machine,
                     "checkout": str(reply["checkout"]),
                     "config_dir": account.config_dir,
+                    "member": account.member,
                 },
             )
-        return {**reply, "config_dir": account.config_dir}
+        return {**reply, "config_dir": account.config_dir, "member": account.member}
 
 
 def _launch_session(

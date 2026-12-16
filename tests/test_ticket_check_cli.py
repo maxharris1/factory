@@ -4,21 +4,29 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import sqlite3
 import stat
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 import pytest
 import yaml
 
 from lib import cli
+from lib.dispatch.schema import StateSchema
+from lib.evidence.criteria import numbered
 from lib.factory_md import load_factory_md
+from lib.feeder import parse_intake
 from lib.followups import SplitPart, split_issue
-from lib.journeys import Journey, read_feature_map
+from lib.journeys import Journey, qa_plan, read_feature_map
+from lib.queue import JobRequest, SQLiteJobQueue
 from lib.ticket_check import preview_ticket
 
 ROOT = Path(__file__).resolve().parents[1]
+OUTPUT_OPTIONS = [(), ("--json",), ("--handoffs",), ("--handoffs", "--json")]
 
 BASE_FACTORY = {
     "base_branch": "main",
@@ -189,6 +197,7 @@ def test_help_lists_check_ticket() -> None:
     assert sub.returncode == 0
     assert "--repo" in sub.stdout
     assert "--draft" in sub.stdout
+    assert "--existing-brief" in sub.stdout
     assert "--json" in sub.stdout
 
 
@@ -350,46 +359,86 @@ def test_trusted_checkout_uses_factory_ref_and_ignores_pr_branch_and_dirty_workt
     assert any(d["code"] == "features-unknown" for d in payload["defects"])
 
 
-def test_no_live_issues_or_orch_db_touched(tmp_path: Path) -> None:
+def _seed_history(path: Path) -> None:
+    queue = SQLiteJobQueue(path, clock=lambda: 1.0)
+    StateSchema(state_path=path, connect=queue.connect).initialize()
+    request = JobRequest("maxharris1/factory", "7", "qa", "qa", "1", 600, head="a" * 40)
+    job = queue.enqueue(request, dedupe_key="prior-qa")
+    queue.claim("qa")
+    queue.finish(job.id, owner="qa", handoff_comment_id="prior-report")
+    with queue.connect() as db:
+        db.execute(
+            "INSERT INTO verdict_heads (repo, ticket_id, comment_id, head, verdict) VALUES (?, ?, '2', ?, 'APPROVE')",
+            (request.repo, request.ticket_id, request.head),
+        )
+        db.execute(
+            "INSERT INTO qa_evidence_approvals (repo, ticket_id, comment_id, job_id, report_id) "
+            "VALUES (?, ?, '3', ?, 'prior-report')",
+            (request.repo, request.ticket_id, job.id),
+        )
+
+
+@pytest.mark.parametrize("compare, options", [(False, ("--json",)), *((True, args) for args in OUTPUT_OPTIONS)])
+def test_no_live_issues_or_orch_db_touched(tmp_path: Path, compare: bool, options: tuple[str, ...]) -> None:
     draft = tmp_path / "draft.md"
     draft.write_text(GOOD_DRAFT, encoding="utf-8")
-    original_bytes = draft.read_bytes()
+    brief = _write_existing_brief(tmp_path / "brief.md", GOOD_DRAFT.replace("scratch setup", "old setup"))
+    args = ["check-ticket", "--repo", "maxharris1/factory", "--draft", str(draft), "--checkout", str(ROOT), *options]
+    if compare:
+        args.extend(["--existing-brief", str(brief)])
+    originals = {path: path.read_bytes() for path in (draft, brief)}
 
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     fake_gh = fake_bin / "gh"
-    fake_gh.write_text("#!/bin/sh\necho 'gh must not run' >&2\nexit 99\n", encoding="utf-8")
+    fake_gh.write_text("#!/bin/sh\ntouch \"$GH_CALLED\"\nexit 99\n", encoding="utf-8")
     fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
 
     missing_db = tmp_path / "never-created" / "orch.db"
+    history = tmp_path / "orch.db"
+    _seed_history(history)
+    originals[history] = history.read_bytes()
     env = dict(os.environ)
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
-    env["ORCH_DB"] = str(missing_db)
+    env["GH_CALLED"] = str(tmp_path / "gh-called")
     env.pop("GH_TOKEN", None)
     env.pop("GITHUB_TOKEN", None)
     env.pop("LINEAR_API_KEY", None)
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "bin" / "orch"),
-            "check-ticket",
-            "--repo",
-            "maxharris1/factory",
-            "--draft",
-            str(draft),
-            "--json",
-        ],
-        cwd=ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert not missing_db.exists()
-    assert not missing_db.parent.exists()
-    assert draft.read_bytes() == original_bytes
+    for db in (missing_db, history):
+        env["ORCH_DB"] = str(db)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "orch"), *args],
+            cwd=tmp_path, env=env, text=True, capture_output=True, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert ("brief-pass-test-drift" in result.stdout) == compare
+        assert not Path(env["GH_CALLED"]).exists()
+        assert not missing_db.parent.exists()
+        assert not list(tmp_path.glob("orch.db-*"))
+        for path, original in originals.items():
+            assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("options", OUTPUT_OPTIONS)
+def test_existing_brief_preview_is_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], options: tuple[str, ...],
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("preview attempted network or database access")
+
+    draft = tmp_path / "draft.md"
+    draft.write_text(GOOD_DRAFT, encoding="utf-8")
+    brief = _write_existing_brief(tmp_path / "brief.md", GOOD_DRAFT.replace("scratch setup", "old setup"))
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    assert cli.main([
+        "check-ticket", "--repo", "maxharris1/factory", "--draft", str(draft),
+        "--checkout", str(ROOT), "--existing-brief", str(brief), *options,
+    ]) == 0
+    assert "brief-pass-test-drift" in capsys.readouterr().out
 
 
 def test_split_issue_compatibility_boundary(tmp_path: Path) -> None:
@@ -630,8 +679,9 @@ def test_usage_and_input_errors_return_exit_2(tmp_path: Path) -> None:
     assert "features directory not found" in missing_fdir.stderr
 
 
-def test_json_output_matches_preview_ticket_to_dict_exactly(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("options", OUTPUT_OPTIONS)
+def test_ordinary_draft_output_matches_preview_ticket(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], options: tuple[str, ...],
 ) -> None:
     factory_path = _write_factory(tmp_path / "factory.md", BASE_FACTORY)
     orch_path = _write_orch(tmp_path / "orch.yml", "owner/app", factory_ref="main")
@@ -665,10 +715,15 @@ def test_json_output_matches_preview_ticket_to_dict_exactly(
         str(factory_path),
         "--features-dir",
         str(features_dir),
-        "--json",
+        *options,
     ])
     out = capsys.readouterr().out
     assert code == 0
+    assert "brief_comparison" not in out and "brief-" not in out and "[omitted]" not in out
+    assert "Signup submits once." in out and "Verify signup renders cleanly." in out
+    if "--json" not in options:
+        assert ("handoffs: rendered" in out) == ("--handoffs" in options)
+        return
 
     factory_cfg, _ = load_factory_md(factory_path)
     feature_map = read_feature_map(
@@ -684,7 +739,10 @@ def test_json_output_matches_preview_ticket_to_dict_exactly(
         factory=factory_cfg,
         feature_map=feature_map,
     ).to_dict()
-    assert json.loads(out) == expected
+    payload = json.loads(out)
+    if "--handoffs" in options:
+        assert draft_body.strip() in payload.pop("handoffs")["brief"]
+    assert payload == expected
 
 
 def test_missing_verify_skill_in_checkout_fails_closed_for_features_draft(
@@ -848,3 +906,435 @@ def test_checkout_subdir_not_in_trusted_ref_and_bare_clone(tmp_path: Path) -> No
     ])
     assert bare_run.returncode == 0, bare_run.stderr
     assert bare_run.stdout == root_run.stdout
+
+
+def _write_existing_brief(path: Path, draft: str, *, verify: str = "verify-factory") -> Path:
+    template = parse_intake(draft, ())
+    criteria = numbered(draft)
+    plan = qa_plan(verify, "b" * 40, template.journeys, ((c.id, c.text) for c in criteria))
+    path.write_text(
+        "\n".join(
+            [
+                "<!-- orch:v1 kind=brief from=grok-bot role=orchestrator -->",
+                "**Brief for draft**",
+                "",
+                *plan.render(),
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_existing_brief_reports_same_tag_pass_test_drift_in_text_and_json(tmp_path: Path) -> None:
+    brief = _write_existing_brief(tmp_path / "brief.md", GOOD_DRAFT)
+    amended = tmp_path / "amended.md"
+    amended.write_text(
+        GOOD_DRAFT.replace(
+            "Run the read-only CLI check against the scratch setup.",
+            "Run the read-only CLI check and verify JSON drift details against the scratch setup.",
+        ),
+        encoding="utf-8",
+    )
+
+    text_run = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--draft",
+            str(amended),
+            "--existing-brief",
+            str(brief),
+        ],
+        cwd=tmp_path,
+    )
+    assert text_run.returncode == 0, text_run.stderr
+    assert "status: ok" in text_run.stdout
+    assert "[brief-pass-test-drift] (Acceptance criteria)" in text_run.stdout
+    assert "brief_comparison: drift" in text_run.stdout
+    assert "qa-1 (ac-2) [regression: cli-scratch-db]" in text_run.stdout
+    assert "frozen_pass_test: Run the read-only CLI check against the scratch setup." in text_run.stdout
+    assert (
+        "proposed_pass_test: Run the read-only CLI check and verify JSON drift details against the scratch setup."
+        in text_run.stdout
+    )
+
+    json_args = [
+        "check-ticket",
+        "--repo",
+        "maxharris1/factory",
+        "--draft",
+        str(amended),
+        "--existing-brief",
+        str(brief),
+        "--json",
+    ]
+    json_run_1 = _run_orch(json_args, cwd=tmp_path)
+    json_run_2 = _run_orch(json_args, cwd=tmp_path)
+    assert json_run_1.returncode == 0, json_run_1.stderr
+    assert json_run_1.stdout == json_run_2.stdout
+
+    payload = json.loads(json_run_1.stdout)
+    assert payload["ok"] is True
+    assert any(
+        w["code"] == "brief-pass-test-drift" and w["field"] == "Acceptance criteria" and w["value"] == "ac-2"
+        for w in payload["warnings"]
+    )
+    assert payload["brief_comparison"] == {
+        "has_qa_plan": True,
+        "has_drift": True,
+        "status": "drift",
+        "tag_changes": [],
+        "problems": [],
+        "edited_tag_criterion": None,
+        "edited_tag_reason": None,
+        "pass_test_changes": [
+            {
+                "kind": "pass-test-stale",
+                "scenario_id": "qa-1",
+                "criterion": "ac-2",
+                "lane": "regression",
+                "journeys": ["cli-scratch-db"],
+                "frozen_pass_test": "Run the read-only CLI check against the scratch setup.",
+                "proposed_pass_test": (
+                    "Run the read-only CLI check and verify JSON drift details against the scratch setup."
+                ),
+            }
+        ],
+    }
+
+
+def test_existing_brief_no_warning_on_identical_or_unrelated_prose_edit(tmp_path: Path) -> None:
+    brief = _write_existing_brief(tmp_path / "brief.md", GOOD_DRAFT)
+    identical = tmp_path / "identical.md"
+    identical.write_text(GOOD_DRAFT, encoding="utf-8")
+    prose_edit = tmp_path / "prose.md"
+    prose_edit.write_text(
+        GOOD_DRAFT.replace(
+            "Expose read-only ticket preflight in orch.",
+            "Document and expose read-only ticket preflight in orch.",
+        ).replace(
+            "A CLI invocation prints the preview and exits 0 on a valid draft.",
+            "A CLI invocation prints the preview and returns exit code 0 on a valid draft.",
+        ),
+        encoding="utf-8",
+    )
+
+    for draft_path in (identical, prose_edit):
+        text_run = _run_orch(
+            [
+                "check-ticket",
+                "--repo",
+                "maxharris1/factory",
+                "--draft",
+                str(draft_path),
+                "--existing-brief",
+                str(brief),
+            ],
+            cwd=tmp_path,
+        )
+        assert text_run.returncode == 0, text_run.stderr
+        assert "warnings (0): none" in text_run.stdout
+        assert "brief_comparison: match" in text_run.stdout
+        assert "pass_test_changes (0): none" in text_run.stdout
+
+        json_run = _run_orch(
+            [
+                "check-ticket",
+                "--repo",
+                "maxharris1/factory",
+                "--draft",
+                str(draft_path),
+                "--existing-brief",
+                str(brief),
+                "--json",
+            ],
+            cwd=tmp_path,
+        )
+        assert json_run.returncode == 0, json_run.stderr
+        payload = json.loads(json_run.stdout)
+        assert payload["warnings"] == []
+        assert payload["brief_comparison"] == {
+            "has_qa_plan": True,
+            "has_drift": False,
+            "status": "match",
+            "tag_changes": [],
+            "problems": [],
+            "edited_tag_criterion": None,
+            "edited_tag_reason": None,
+            "pass_test_changes": [],
+        }
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_existing_brief_scrubs_credentials_and_signed_urls_without_handoffs(
+    tmp_path: Path, extra: tuple[str, ...]
+) -> None:
+    token = "ghp_" + "z" * 36
+    original_draft = GOOD_DRAFT.replace(
+        "Run the read-only CLI check against the scratch setup.",
+        f"Check https://example.org/frozen.png?token=frozen-secret with {token}.",
+    )
+    amended_draft = GOOD_DRAFT.replace(
+        "Run the read-only CLI check against the scratch setup.",
+        "Check https://example.org/proposed.png?token=proposed-secret after reload.",
+    )
+    brief = _write_existing_brief(tmp_path / "brief.md", original_draft)
+    draft = tmp_path / "draft.md"
+    draft.write_text(amended_draft, encoding="utf-8")
+
+    run = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--draft",
+            str(draft),
+            "--existing-brief",
+            str(brief),
+            *extra,
+        ],
+        cwd=tmp_path,
+    )
+    assert run.returncode == 0, run.stderr
+    assert "frozen-secret" not in run.stdout
+    assert "proposed-secret" not in run.stdout
+    assert token not in run.stdout
+    assert "https://example.org/frozen.png?[redacted]" in run.stdout
+    assert "https://example.org/proposed.png?[redacted]" in run.stdout
+
+
+def test_existing_brief_missing_file_exits_2(tmp_path: Path) -> None:
+    draft = tmp_path / "good.md"
+    draft.write_text(GOOD_DRAFT, encoding="utf-8")
+
+    missing = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--draft",
+            str(draft),
+            "--existing-brief",
+            str(tmp_path / "missing-brief.md"),
+        ],
+        cwd=tmp_path,
+    )
+    assert missing.returncode == 2
+    assert missing.stdout == ""
+    assert "existing brief file not found" in missing.stderr
+
+
+def test_existing_brief_reports_drift_for_bold_heading_checkbox_replay(tmp_path: Path) -> None:
+    original_text = (
+        "Risk: low\n"
+        "Plan first: no\n"
+        "Depends on: none\n"
+        "Touches: lib/commands/config.py\n"
+        "Features: cli-scratch-db\n\n"
+        "## Goal\n"
+        "Show record totals.\n\n"
+        "## **Acceptance criteria**\n"
+        "- [ ] qa(cli-scratch-db): Show exactly two rows.\n\n"
+        "## Out of scope\n"
+        "- File writes.\n"
+    )
+    original = tmp_path / "original.md"
+    original.write_text(original_text, encoding="utf-8")
+
+    first = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--factory",
+            str(ROOT / "factory.md"),
+            "--features-dir",
+            str(ROOT / "skills" / "factory" / "verify-factory" / "features"),
+            "--draft",
+            str(original),
+            "--handoffs",
+            "--json",
+        ],
+        cwd=tmp_path,
+    )
+    assert first.returncode == 0, first.stderr
+    brief = tmp_path / "brief.md"
+    brief.write_text(json.loads(first.stdout)["handoffs"]["brief"], encoding="utf-8")
+
+    amended = tmp_path / "amended.md"
+    amended.write_text(original_text.replace("two rows", "three rows"), encoding="utf-8")
+    prose_only = tmp_path / "prose.md"
+    prose_only.write_text(
+        original_text.replace("Show record totals.", "Show summary record totals."),
+        encoding="utf-8",
+    )
+
+    for unchanged in (original, prose_only):
+        control = _run_orch(
+            [
+                "check-ticket",
+                "--repo",
+                "maxharris1/factory",
+                "--factory",
+                str(ROOT / "factory.md"),
+                "--features-dir",
+                str(ROOT / "skills" / "factory" / "verify-factory" / "features"),
+                "--draft",
+                str(unchanged),
+                "--handoffs",
+                "--existing-brief",
+                str(brief),
+                "--json",
+            ],
+            cwd=tmp_path,
+        )
+        assert control.returncode == 0, control.stderr
+        control_payload = json.loads(control.stdout)
+        assert control_payload["ok"] is True
+        assert control_payload["warnings"] == []
+        assert control_payload["brief_comparison"] == {
+            "has_qa_plan": True,
+            "has_drift": False,
+            "status": "match",
+            "tag_changes": [],
+            "problems": [],
+            "edited_tag_criterion": None,
+            "edited_tag_reason": None,
+            "pass_test_changes": [],
+        }
+
+    json_run = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--factory",
+            str(ROOT / "factory.md"),
+            "--features-dir",
+            str(ROOT / "skills" / "factory" / "verify-factory" / "features"),
+            "--draft",
+            str(amended),
+            "--handoffs",
+            "--existing-brief",
+            str(brief),
+            "--json",
+        ],
+        cwd=tmp_path,
+    )
+    assert json_run.returncode == 0, json_run.stderr
+    payload = json.loads(json_run.stdout)
+    assert payload["ok"] is True
+    assert any(
+        w["code"] == "brief-pass-test-drift" and w["field"] == "Acceptance criteria" and w["value"] == "ac-1"
+        for w in payload["warnings"]
+    )
+    assert payload["handoffs"]["lane_pass_tests"] == [
+        {
+            "id": "qa-1",
+            "criterion": "ac-1",
+            "lane": "regression",
+            "pass_test": "Show exactly three rows.",
+        }
+    ]
+    assert payload["brief_comparison"] == {
+        "has_qa_plan": True,
+        "has_drift": True,
+        "status": "drift",
+        "tag_changes": [],
+        "problems": [],
+        "edited_tag_criterion": None,
+        "edited_tag_reason": None,
+        "pass_test_changes": [
+            {
+                "kind": "pass-test-stale",
+                "scenario_id": "qa-1",
+                "criterion": "ac-1",
+                "lane": "regression",
+                "journeys": ["cli-scratch-db"],
+                "frozen_pass_test": "Show exactly two rows.",
+                "proposed_pass_test": "Show exactly three rows.",
+            }
+        ],
+    }
+
+    text_run = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--factory",
+            str(ROOT / "factory.md"),
+            "--features-dir",
+            str(ROOT / "skills" / "factory" / "verify-factory" / "features"),
+            "--draft",
+            str(amended),
+            "--existing-brief",
+            str(brief),
+        ],
+        cwd=tmp_path,
+    )
+    assert text_run.returncode == 0, text_run.stderr
+    assert "[brief-pass-test-drift] (Acceptance criteria)" in text_run.stdout
+    assert "brief_comparison: drift" in text_run.stdout
+    assert "qa-1 (ac-1) [regression: cli-scratch-db]" in text_run.stdout
+    assert "frozen_pass_test: Show exactly two rows." in text_run.stdout
+    assert "proposed_pass_test: Show exactly three rows." in text_run.stdout
+
+
+@pytest.mark.parametrize("options", OUTPUT_OPTIONS)
+def test_existing_brief_boundary_output_is_deterministic_and_private(tmp_path: Path, options: tuple[str, ...]) -> None:
+    draft = GOOD_DRAFT.replace("- A CLI invocation", "- qa: PRIVATE-UNCHANGED\n- A CLI invocation")
+    token = "ghp_" + "z" * 36
+    url = "https://user:PRIVATE-PASSWORD@example.org/file?X-Amz-Signature=PRIVATE-SIGNATURE#sig=PRIVATE"
+    original = draft.replace("Run the", f"{token} {url} https://{token}.example.org/path Run the")
+    brief = _write_existing_brief(tmp_path / "brief.md", original)
+    with brief.open("a") as stream:
+        stream.write("### Ticket\n```\nPRIVATE-TICKET\n```\n### factory.md\nPRIVATE-CONTEXT\n")
+    args = ["check-ticket", "--repo", "maxharris1/factory", "--draft", "-", "--existing-brief", str(brief), *options]
+    first, second = [_run_orch(args, cwd=tmp_path, stdin=draft) for _ in range(2)]
+    assert first.returncode == second.returncode == 0
+    assert first.stderr == second.stderr == ""
+    assert first.stdout == second.stdout
+    assert "PRIVATE" not in first.stdout and token not in first.stdout
+    assert "https://example.org/file?[redacted]" in first.stdout
+    assert "pass-test-stale" in first.stdout
+
+
+@pytest.mark.parametrize("arg", [".", "bad.bin", "", "-"])
+def test_existing_brief_io_errors_exit_2(tmp_path: Path, arg: str) -> None:
+    (tmp_path / "bad.bin").write_bytes(b"PRIVATE\xff")
+    (tmp_path / "-").write_text("PRIVATE")
+    run = _run_orch(
+        ["check-ticket", "--repo", "maxharris1/factory", "--draft", "-", "--existing-brief", arg],
+        cwd=tmp_path, stdin=GOOD_DRAFT,
+    )
+    assert run.returncode == 2 and run.stdout == ""
+    assert "existing brief" in run.stderr and "PRIVATE" not in run.stderr
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_existing_brief_reports_tag_changes_and_problems_without_prose(tmp_path: Path, extra: tuple[str, ...]) -> None:
+    brief = _write_existing_brief(tmp_path / "brief.md", GOOD_DRAFT)
+    args = ["check-ticket", "--repo", "maxharris1/factory", "--draft", "-", "--existing-brief", str(brief), *extra]
+    removed = _run_orch(args, cwd=tmp_path, stdin=GOOD_DRAFT.replace("qa(cli-scratch-db):", "review:"))
+    draft = GOOD_DRAFT.split("## Acceptance criteria")[0] + "## Acceptance criteria\n- ac-2: qa: PRIVATE\n"
+    mismatch = _run_orch(args, cwd=tmp_path, stdin=draft)
+    assert removed.returncode == mismatch.returncode == 0
+    assert "brief-qa-tag-removed" in removed.stdout and "brief-pass-test-drift" not in removed.stdout
+    assert "brief-comparison-ambiguous" in mismatch.stdout and "PRIVATE" not in mismatch.stdout
+    problem = "draft-ac-prefix-mismatch:ac-1!=ac-2"
+    if extra:
+        assert json.loads(removed.stdout)["brief_comparison"]["tag_changes"] == [
+            {
+                "criterion": "ac-2", "kind": "qa-tag-removed",
+                "frozen_journeys": ["cli-scratch-db"], "proposed_journeys": [],
+            }
+        ]
+        assert json.loads(mismatch.stdout)["brief_comparison"]["problems"] == [problem]
+    else:
+        assert "brief_comparison: edited-tag\ntag_changes (1):" in removed.stdout
+        assert "ac-2 qa-tag-removed frozen=[cli-scratch-db] proposed=[]" in removed.stdout
+        assert f"problems (1):\n  - {problem}" in mismatch.stdout

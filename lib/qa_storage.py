@@ -34,6 +34,13 @@ VERDICT_CAP = 4096
 LIVE_DIR = "live/"
 CHECKPOINT_IMAGE_CAP = 2 * 1024 * 1024
 CHECKPOINT_NOTE_CAP = 4096
+STARTUP_DIR = LIVE_DIR + "startup/"
+STARTUP_RECEIPT_CAP = 512
+STARTUP_PHASES = ("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed")
+# Lane upload links live timeout + this many seconds from signing, a finite bound
+# that covers launch latency because the grading deadline starts at acceptance.
+# Pack downloads keep timeout.
+UPLOAD_LAUNCH_ALLOWANCE = 300
 
 _ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _KEY = re.compile(r"[A-Za-z0-9._/-]+")
@@ -98,18 +105,26 @@ class CheckpointLinks:
 
 
 @dataclass(frozen=True)
+class StartupLink:
+    phase: str
+    link: UploadLink
+
+
+@dataclass(frozen=True)
 class LaneLinks:
     result: UploadLink
     bundle: UploadLink
     verdict: UploadLink
     packs: tuple[DownloadLink, ...]
     checkpoints: tuple[CheckpointLinks, ...] = ()
+    startup: tuple[StartupLink, ...] = ()
 
 
 @dataclass(frozen=True)
 class StoredObject:
     key: str
     modified: datetime
+    etag: str = ""
 
 
 class Storage(Protocol):
@@ -138,8 +153,11 @@ def sweep(storage: Storage, repo: str, cutoff: datetime, *, dry_run: bool = Fals
 
 
 def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int, *,
-                   storage: Storage, repo: str, scenario_ids: Iterable[str] = ()) -> LaneLinks:
+                   storage: Storage, repo: str, scenario_ids: Iterable[str] = (),
+                   include_startup: bool = False) -> LaneLinks:
     prefix = lane_prefix(repo, run_id, lane)
+    _check_expires(timeout)
+    upload = _check_expires(timeout + UPLOAD_LAUNCH_ALLOWANCE)
     packs = [pack_key(pack_id) for pack_id in pack_ids]
     try:
         scenarios = [check_id(sid, "scenario_id") for sid in scenario_ids]
@@ -147,15 +165,19 @@ def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int
         raise StorageError(str(exc)) from None
     live = prefix + LIVE_DIR
     return LaneLinks(
-        result=storage.sign_upload(prefix + RESULT_NAME, RESULT_CAP, timeout),
-        bundle=storage.sign_upload(prefix + BUNDLE_NAME, BUNDLE_CAP, timeout),
-        verdict=storage.sign_upload(prefix + VERDICT_NAME, VERDICT_CAP, timeout),
+        result=storage.sign_upload(prefix + RESULT_NAME, RESULT_CAP, upload),
+        bundle=storage.sign_upload(prefix + BUNDLE_NAME, BUNDLE_CAP, upload),
+        verdict=storage.sign_upload(prefix + VERDICT_NAME, VERDICT_CAP, upload),
         packs=tuple(storage.sign_download(key, timeout) for key in packs),
         checkpoints=tuple(CheckpointLinks(
             scenario_id=sid,
-            image=storage.sign_upload(f"{live}{sid}.png", CHECKPOINT_IMAGE_CAP, timeout),
-            note=storage.sign_upload(f"{live}{sid}.json", CHECKPOINT_NOTE_CAP, timeout),
+            image=storage.sign_upload(f"{live}{sid}.png", CHECKPOINT_IMAGE_CAP, upload),
+            note=storage.sign_upload(f"{live}{sid}.json", CHECKPOINT_NOTE_CAP, upload),
         ) for sid in scenarios),
+        startup=tuple(
+            StartupLink(phase, storage.sign_upload(f"{prefix}{STARTUP_DIR}{phase}.json", STARTUP_RECEIPT_CAP, upload))
+            for phase in (STARTUP_PHASES if include_startup else ())
+        ),
     )
 
 
@@ -367,7 +389,8 @@ class S3Storage:
                     modified = None
                 if modified is None or modified.tzinfo is None:
                     raise StorageError(f"list {prefix}: bad response")
-                objects.append(StoredObject(node.findtext("{*}Key") or "", modified))
+                etag = (node.findtext("{*}ETag") or "").strip()
+                objects.append(StoredObject(node.findtext("{*}Key") or "", modified, etag))
             token = root.findtext("{*}NextContinuationToken")
             if root.findtext("{*}IsTruncated") != "true" or not token:
                 return objects

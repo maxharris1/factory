@@ -31,7 +31,28 @@ leaving the stored QA result unchanged ([disposition tests](../tests/test_qa_ove
   store checks scope, currency and supersession. A stale or missing index can
   cause fallback to trusted guidance. See [store and rebuild semantics](../docs/architecture/knowledge-store.md).
 - **Evidence storage** holds the proof. A dashboard summary, private checkpoint
-  and playable stream have separate availability. Track them separately.
+  and playable stream have separate availability. Both [cloud runners](../tests/test_qa_cloud.py)
+  record private checkpoint times without enabling [dashboard playback](../docs/architecture/qa.md).
+  After bucket deletion, [run detail](../tests/test_qa_run_detail.py) and the
+  [dashboard](../tests/test_dashboard.py) still link retained local evidence.
+  A folder with only manifests and lane results counts as pruned.
+  [Offline diagnosis](../tests/test_qa_lane_progress.py) uses the saved activity
+  flag to distinguish checkpoint observation from activity collection.
+  [Run detail](../lib/qa_run_detail.py) checks post-boot exploration against the
+  saved job, lane attempt, measurement receipt and probe evidence using the
+  [worker's checks](../lib/qa_cloud.py). [After a restart](../tests/test_qa_pilot_collection.py),
+  each supported probe counts once and remains advisory. Each lane that was asked
+  to explore reports its `stage` (requested, eligible, offered, executed or
+  reset-confirmed) and the `stage_reason` it stopped there, even when its
+  evidence never arrived. A replaced attempt keeps its stage but adds no findings.
+  At or after expiry, the [QA worker](../lib/qa_cloud.py) records each lane attempt's
+  first timely result and bundle identities in `qa-deadline-version` events using
+  the store timestamp and a hash of the ETag. If pinning fails, the worker writes
+  `qa-deadline-version-pending` events in the same transaction as the unreadable
+  diagnosis. [Retries after a restart](../tests/test_qa_cloud.py) must pin the
+  earliest recorded identities before fetching. The `qa-deadline-evidence` events
+  distinguish an unreadable store from a missing object and retain the original
+  offset on replacement.
 - **Tracker history** records human decisions and receipts. A comment alone cannot
   prove dispatch registration, execution, current configuration or an unreported attempt.
 
@@ -48,4 +69,8 @@ primary per repository and ticket. Dispatch stores the original draw in
 quotas, caps, circuits, or placement. The final QA receipt preserves both the assigned
 and accepted runner (with the bounded move reason) while `qa_lanes.runner` records which
 provider served each lane after a [fallback](../tests/test_qa_cloud.py).
+`reconcile_assignments` in [the worker](../lib/qa_cloud.py) is a read-only audit that puts
+every assigned primary QA job in exactly one of terminal, active, explicit unserved or
+unreconciled, and counts retries and base-check lanes apart from new assignments
+([tested](../tests/test_qa_cloud.py)).
 Without allocation the first configured runner stays primary.
