@@ -1517,6 +1517,8 @@ class ProviderMetrics:
     first_return: ClusterInterval
     evidence_valid: ClusterInterval
     accuracy: ClusterInterval
+    accuracy_confirmed: ClusterInterval
+    accuracy_possible: ClusterInterval
     verified_yield: AssignmentYield
     outcomes: dict[str, int]
     no_result_minutes: float
@@ -1779,13 +1781,17 @@ def evaluate_exploration_retention(
         return "inconclusive", ("imprecise",)
 
     decision, reasons = decide()
+    trial, control = report.providers[exploration], report.providers[baseline]
+    completions = []
     if trial_yield.ungraded_possible or control_yield.ungraded_possible:
-        graded = report.providers[exploration].accuracy
-        low, high = (trial_yield.confirmed, trial_yield.possible) if trial_yield.ungraded_possible else (graded, graded)
-        worst = decide(low, (trial_yield.confirmed, control_yield.possible))
-        best = decide(high, (trial_yield.possible, control_yield.confirmed))
-        if not decision == worst[0] == best[0]:
-            return result("inconclusive", "missing-grades")
+        low, high = ((trial_yield.confirmed, trial_yield.possible) if trial_yield.ungraded_possible
+                     else (trial.accuracy, trial.accuracy))
+        completions += [decide(low, (trial_yield.confirmed, control_yield.possible)),
+                        decide(high, (trial_yield.possible, control_yield.confirmed))]
+    completions += [decide(trial.accuracy_confirmed, (trial.accuracy_confirmed, control.accuracy_possible)),
+                    decide(trial.accuracy_possible, (trial.accuracy_possible, control.accuracy_confirmed))]
+    if any(completion != decision for completion, _ in completions):
+        return result("inconclusive", "missing-grades")
     return result(decision, *reasons)
 
 
@@ -2075,7 +2081,7 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
     returned = [row for row in first if row.returned]
     times = sorted(row.seconds for row in returned if row.seconds is not None)
     outcomes: Counter[str] = Counter()
-    scores = []
+    scores, ungraded_scores = [], []
     correct_jobs = 0
     correct = ("true_pass", "true_fail")
     for row in returned:
@@ -2089,6 +2095,8 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
             outcomes[label] += 1
             if label != "unscored":
                 scores.append((row.cluster, label in correct))
+            else:
+                ungraded_scores.append((row.cluster, row.valid))
         if row.valid and row.cost is not None and all(label in correct for label in row.judgments.values()):
             correct_jobs += 1
     graded = verified = ungraded = 0
@@ -2108,6 +2116,8 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
         first_return=_interval([(r.cluster, r.returned) for r in first]),
         evidence_valid=_interval([(r.cluster, r.valid) for r in returned]),
         accuracy=_interval(scores),
+        accuracy_confirmed=_interval(scores + [(cluster, False) for cluster, _ in ungraded_scores]),
+        accuracy_possible=_interval(scores + ungraded_scores),
         verified_yield=AssignmentYield(
             len(first), len(returned), sum(r.valid for r in returned), graded, verified, ungraded,
             _interval(confirmed), _interval(possible),

@@ -208,8 +208,18 @@ made for the worst case (exploration `confirmed` against baseline `possible`)
 and the best case (exploration `possible` against baseline `confirmed`). In
 each case the accuracy floor uses the exploration yield bound when
 exploration has ungraded returns, and the accuracy margin uses the two yield
-bounds. The first-return checks keep their measured rates. If the graded,
-worst-case and best-case decisions differ, the result is `inconclusive`
+bounds. When only the baseline has ungraded returns, the floor keeps the
+exploration graded accuracy.
+
+Each provider also reports `accuracy_confirmed` and `accuracy_possible`, the
+scenario-level accuracy with every ungraded scenario counted wrong, or right
+when its return has valid evidence. The decision is also made with
+exploration `accuracy_confirmed` against baseline `accuracy_possible`, and
+the reverse, for both the accuracy floor and margin. This catches missing
+rulings on multi-scenario assignments that the yield bounds count only once.
+
+The first-return checks keep their measured rates. If the graded decision
+and any of these completions differ, the result is `inconclusive`
 (`missing-grades`). Otherwise the graded decision and its reasons stand.
 
 The `report` command also prints `comparison`, the read-only

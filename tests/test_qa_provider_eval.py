@@ -2538,3 +2538,51 @@ def test_missing_grades_that_can_breach_the_quality_floor_leave_the_decision_inc
     unreliable = _yield_cohort(CURSOR, CLAUDE, a_missing="ungraded", start=1)
     unreliable[120:150] = [_timeout(sample) for sample in unreliable[120:150]]
     assert decide(unreliable, **loose, min_reliability=0.95) == ("hold-exploration", ("first_return-below-floor",))
+
+
+def test_missing_scenario_grades_that_can_breach_the_accuracy_floor_leave_the_decision_inconclusive(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping, evaluate_exploration_retention
+
+    def decide(samples):
+        criteria = criteria_from_mapping(_yield_criteria() | dict(min_accuracy=0.65, noninferiority_margin=0.2))
+        report = _report_at_scale(tmp_path, samples)
+        decision = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        return report.providers[CURSOR], (decision.decision, decision.reasons)
+
+    def cohort(result=None):
+        samples = _yield_cohort(CURSOR, CLAUDE, correct=150, start=1)
+        for sample in samples[112:150]:
+            for qa_id in ("qa-2", "qa-3", "qa-4"):
+                _scenario(sample, qa_id, actual=result or "PASS")
+            if result is None:
+                sample["truth"].clear()
+            else:
+                sample["truth"][0] = replace(sample["truth"][0], result=result)
+        return samples
+
+    trial, decision = decide(cohort())
+    assert (trial.verified_yield.confirmed.successes, trial.verified_yield.possible.successes) == (112, 150)
+    assert (trial.accuracy_confirmed.successes, trial.accuracy_confirmed.total) == (112, 264)
+    assert (trial.accuracy_possible.successes, trial.accuracy_possible.total) == (264, 264)
+    assert decision == ("inconclusive", ("missing-grades",))
+    assert decide(cohort("PASS"))[1] == ("retain-exploration", ())
+    failed, decision = decide(cohort("FAIL"))
+    assert (failed.accuracy.successes, failed.accuracy.total) == (112, 264)
+    assert decision == ("hold-exploration", ("accuracy-below-floor",))
+
+
+def test_baseline_only_missing_grades_keep_the_graded_accuracy_floor(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping, evaluate_exploration_retention
+
+    samples = _yield_cohort(CLAUDE, CURSOR, a_missing="ungraded")[:150]
+    for i in range(150):
+        sample = _assessment(f"b-{i}", pr=1000 + i, runner=CURSOR)
+        samples.append(_timeout(sample) if i >= 120 else sample)
+    criteria = criteria_from_mapping(_yield_criteria() | dict(min_accuracy=0.9, noninferiority_margin=0.4))
+    report = _report_at_scale(tmp_path, samples)
+    trial = report.providers[CURSOR]
+    assert report.providers[CLAUDE].verified_yield.ungraded_possible == 38
+    assert trial.verified_yield.ungraded_possible == 0
+    assert trial.verified_yield.possible.high < 0.9 <= trial.accuracy.low
+    decision = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+    assert (decision.decision, decision.reasons) == ("retain-exploration", ())
