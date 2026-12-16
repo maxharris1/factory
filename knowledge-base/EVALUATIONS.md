@@ -237,6 +237,21 @@ its six-hour comparison to the **first review job**. Its exact-head rate measure
 whether the first verdict matched that submission. It includes requests for
 changes. Verify the anchor and verdict before comparing either rate to approval.
 
+## Which review followed a fix?
+
+[link_review_returns](../lib/eval_fix_outcomes.py) counts each eligible code
+review REVISE strictly before the UTC cutoff. On the same project and PR, it
+takes the next eligible builder ready and the next review matching that head.
+Review rounds must advance when both verdicts name one. QA evidence checks
+do not count. A matching REVISE also starts its own observation.
+
+The [join matrix](../tests/test_eval_fix_outcomes.py) keeps four exclusions
+visible alongside linked returns. Missing or mismatched handoffs are unmatched.
+A replacement ready before review or a replacement verdict in the original
+round supersedes the attempt. Tied times, colliding head prefixes and competing
+reviews can make the link ambiguous. Work still awaiting a ready or review at
+the cutoff is right-censored.
+
 ## Repeatable checks
 
 From the repository root with the project's test dependencies installed, run
