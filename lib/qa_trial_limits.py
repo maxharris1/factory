@@ -149,7 +149,7 @@ def _validate_budget(approval: BudgetApproval) -> tuple[ValidatedBudget | None, 
 
 def _stop_confirmed(stop: StopCapability) -> bool:
     confirmed = stop.confirmed_providers
-    return isinstance(confirmed, frozenset) and set(TRIAL_PROVIDERS) <= confirmed
+    return isinstance(confirmed, frozenset) and all(isinstance(p, str) for p in confirmed) and set(TRIAL_PROVIDERS) <= confirmed
 
 
 def validate_preflight(auth: PreflightAuthorization | None) -> PreflightDecision:
