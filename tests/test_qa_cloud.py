@@ -35,6 +35,7 @@ from typing import Any, get_args
 import pytest
 
 from lib import account_doctor
+from lib import queue as queue_module
 from lib import browser_stream
 from lib.browser_stream import FRAME_CAP, FrameStore
 from lib import cli
@@ -6747,6 +6748,66 @@ def test_a_locked_telemetry_table_keeps_the_pending_poll(
         missed,
     )
     assert re.fullmatch(r"qa activity streams: polls resumed at \S+Z after 1 missed since \S+Z", resumed)
+
+
+@pytest.mark.parametrize("closes_at", ["connect", "read"])
+def test_a_poll_owed_while_recovery_starts_is_made_before_the_replay_finishes(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, closes_at: str
+) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+
+    def evidence_on_second_call(agent_id: str) -> list[ActivityEntry]:
+        if activity.calls == 1:
+            activity.say("final evidence")
+        return activity(agent_id)
+
+    lab.fakes["claude-cloud"].activity = evidence_on_second_call
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.worker.tick()
+    monkeypatch.setattr(queue_module, "BUSY_TIMEOUT_SECONDS", 0.02)
+    with closing(sqlite3.connect(lab.run.queue.path, timeout=0.02, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        lab.worker.stream_activity()
+        lab.worker.stream_activity()
+        holder.rollback()
+    monkeypatch.undo()
+    assert activity.calls == 0
+
+    connect = lab.run.queue._connect
+    paused, resume = threading.Event(), threading.Event()
+
+    def pause() -> None:
+        paused.set()
+        assert resume.wait(10)
+
+    def pausing_connect() -> sqlite3.Connection:
+        if closes_at == "connect" and not paused.is_set():
+            pause()
+        connection = connect()
+        if closes_at == "read":
+            connection.set_trace_callback(
+                lambda statement: statement.lstrip().startswith("SELECT l.*") and not paused.is_set() and pause()
+            )
+        return connection
+
+    lab.run.queue._connect = pausing_connect
+    recovery = threading.Thread(target=lab.worker.stream_activity)
+    recovery.start()
+    assert paused.wait(10)
+    lab.silent.clear()
+    lab.worker.tick()
+    assert lab.lanes()[0][3] == "reported"
+    resume.set()
+    recovery.join(10)
+    lab.run.queue._connect = connect
+    lab.worker.stream_activity()
+    lab.worker.stream_activity()
+
+    assert activity.calls == 2
+    assert [r["text"] for r in stream_records(replay_root, lab)] == ["final evidence"]
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(-1,)]
 
 
 def test_a_replay_finishes_only_after_a_poll_that_started_after_the_lane_closed(

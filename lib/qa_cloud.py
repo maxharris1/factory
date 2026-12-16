@@ -2606,7 +2606,8 @@ class QaWorker:
         if not self.environ.get(telemetry.REPLAY_ROOT_ENV):
             return
         open_lanes = ", ".join(f"'{state}'" for state in OPEN)
-        unrecorded = self._take_owed()
+        taken = self._take_owed()
+        recorded = 0
         stage = "telemetry-table"
         try:
             if not self._telemetry_ready:
@@ -2614,28 +2615,32 @@ class QaWorker:
                     telemetry.ensure_table(connection)
                 self._telemetry_ready = True
             with self.queue.connect() as connection:
-                stage = "record-owed"
-                connection.executemany(
-                    """
-                    UPDATE qa_lanes SET activity_polls = COALESCE(activity_polls, 0) + ?
-                    WHERE lane_id = ? AND COALESCE(activity_polls, 0) >= 0
-                    """,
-                    [(count, lane) for lane, count in Counter(row.lane_id for row in unrecorded).items()],
-                )
-                connection.commit()
-                unrecorded = []
-                stage = "read-owed"
-                owed = connection.execute(
-                    f"""
-                    SELECT l.*, j.repo AS repo FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
-                    WHERE l.activity_polls > 0 OR (l.activity_polls = 0 AND l.state NOT IN ({open_lanes}))
-                    ORDER BY l.started_at, l.lane_id
-                    """
-                ).fetchall()
+                while True:
+                    stage = "record-owed"
+                    taken += self._take_owed()
+                    connection.executemany(
+                        """
+                        UPDATE qa_lanes SET activity_polls = COALESCE(activity_polls, 0) + ?
+                        WHERE lane_id = ? AND COALESCE(activity_polls, 0) >= 0
+                        """,
+                        [(count, lane) for lane, count in Counter(row.lane_id for row in taken[recorded:]).items()],
+                    )
+                    connection.commit()
+                    recorded = len(taken)
+                    stage = "read-owed"
+                    owed = connection.execute(
+                        f"""
+                        SELECT l.*, j.repo AS repo FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
+                        WHERE l.activity_polls > 0 OR (l.activity_polls = 0 AND l.state NOT IN ({open_lanes}))
+                        ORDER BY l.started_at, l.lane_id
+                        """
+                    ).fetchall()
+                    if self._owed_polls.empty():
+                        break
         except Exception as exc:
-            for row in unrecorded:
+            for row in taken[recorded:]:
                 self._owed_polls.put(row)
-            self._miss_poll(stage, exc, unrecorded)
+            self._miss_poll(stage, exc, taken)
             return
         if self._poll_gap is not None:
             since, missed = self._poll_gap

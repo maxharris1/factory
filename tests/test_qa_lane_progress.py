@@ -2778,3 +2778,51 @@ def test_contention_leaves_a_healthy_sibling_and_valid_result_unchanged(
     assert contended[:5] == control[:5]
     assert control[6] == 0 and contended[6] == 2
     assert contended[5] == control[5] == ["handover-complete", "handover-complete"]
+
+
+def test_read_failure_after_recording_keeps_the_known_attempt_unobserved(tmp_path: Path, replay_root: Path) -> None:
+    lab = _owing_lab(tmp_path, replay_root, proof=True)
+    start = lab.run.rows("SELECT started_at FROM qa_lanes")[0][0]
+    uri = f"file:{lab.run.queue.path}?cache=shared"
+    holder = sqlite3.connect(uri, uri=True, isolation_level=None)
+    held: list[bool] = []
+
+    class LockedAfterCommit(queue_module._ClosingConnection):
+        def commit(self) -> None:
+            super().commit()
+            if not held:
+                holder.execute("BEGIN IMMEDIATE")
+                holder.execute("UPDATE jobs SET id = id")
+                held.append(True)
+
+    def shared() -> sqlite3.Connection:
+        connection = sqlite3.connect(uri, uri=True, timeout=0.05, factory=LockedAfterCommit)
+        connection._db_path = lab.run.queue.path
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    connect = lab.run.queue._connect
+    lab.run.queue._connect = shared
+    lab.worker.stream_activity()
+    lab.run.queue._connect = connect
+    holder.rollback()
+    holder.close()
+
+    [missed] = _gap_lines(lab)
+    assert "(stage read-owed, OperationalError SQLITE_LOCKED_SHAREDCACHE); 1 attempt unobserved" in missed
+    assert _saved(lab).observer == "unavailable"
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(1,)]
+    assert lab.worker._owed_polls.qsize() == 0
+
+    for key in [key for key in lab.storage.objects if f"/{LIVE_DIR}" in key]:
+        del lab.storage.objects[key]
+    lab.worker.stream_activity()
+    lab.run.now[0] = start + 300
+    lab.tick()
+    lab.worker.stream_activity()
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    lab.worker = lab.new_worker()
+    saved = _saved(lab)
+    assert saved.observer == "unavailable"
+    assert saved.reached is Milestone.RUNNER_ACCEPTED
+    assert _offline_report(lab)[0].stage_counts == {"accepted-observer-unavailable": 1}
