@@ -14,16 +14,17 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from lib.factory_md import QA_RUNNERS, QaConfig, load_factory_md
-from lib.qa_runner_policy import assignment_unit, decide_qa_runner
+from lib.qa_cloud import ReconciledJob, reconcile_assignments
+from lib.qa_runner_policy import QaRunnerDecision, assignment_unit, decide_qa_runner
 from lib.role_router import KNOWN_HARNESSES, ROUTING_PATH, RoutingConfig, load_routing_yml
 from lib.routing_settings import live_routing
 
 
-def _runners(qa: QaConfig | None) -> list[dict]:
+def _runners(qa: QaConfig | None, allocated: bool) -> list[dict]:
     rows = []
     cloud = {name.removesuffix("-cloud"): name for name in QA_RUNNERS if name.endswith("-cloud")}
     configured = qa.runners if qa else ()
-    weights = dict(qa.allocation.weights) if qa and qa.allocation else {}
+    weights = dict(qa.allocation.weights) if qa and qa.allocation and allocated else {}
     for position, runner in enumerate(configured, 1):
         if weights:
             eligibility = "eligible" if weights[runner.name] else "fallback"
@@ -47,8 +48,16 @@ def _runners(qa: QaConfig | None) -> list[dict]:
     return rows
 
 
-def _prediction(qa: QaConfig | None, repo: str, ticket: str) -> dict:
-    decision = decide_qa_runner(qa, repo, ticket)
+def _decisions(
+    qa: QaConfig | None, repo: str, tickets: list[str],
+) -> tuple[list[QaRunnerDecision | None], str | None]:
+    try:
+        return [decide_qa_runner(qa, repo, ticket) for ticket in tickets], None
+    except ValueError as exc:
+        return [None] * len(tickets), f"qa-allocation:{type(exc).__name__}"
+
+
+def _prediction(qa: QaConfig | None, decision: QaRunnerDecision | None) -> dict:
     if decision:
         return {"primary": decision.selected, "fallbacks": [runner.name for runner in decision.fallbacks]}
     if not qa:
@@ -59,31 +68,72 @@ def _prediction(qa: QaConfig | None, repo: str, ticket: str) -> dict:
     }
 
 
+def _latest(connection: sqlite3.Connection, repo: str) -> dict[str, ReconciledJob] | None:
+    try:
+        jobs = reconcile_assignments(connection).jobs
+    except (ValueError, sqlite3.Error):
+        return None
+    return {job.ticket_id: job for job in jobs if job.repo.lower() == repo.lower()}
+
+
+def _recorded(
+    latest: dict[str, ReconciledJob] | None, ticket: str, decision: QaRunnerDecision | None,
+) -> dict | str | None:
+    if latest is None:
+        return "unreadable"
+    job = latest.get(ticket)
+    if job is None:
+        return None
+    return {
+        "assigned": job.assigned, "actual": job.actual, "reason": job.move_reason, "state": job.state,
+        "same_policy": decision is not None and decision.assignment_id == job.assignment_id,
+    }
+
+
 def explain(
     qa: QaConfig | None, routing: RoutingConfig, connection: sqlite3.Connection, repo: str, tickets: list[str],
 ) -> dict:
     _, table = live_routing(connection, routing)
     requested = {entry.harness: round(entry.share * 100) for entry in table.qa if entry.harness in KNOWN_HARNESSES}
+    decisions, error = _decisions(qa, repo, tickets)
     policy = "qa.runners order" if qa else "disabled"
-    if qa and qa.allocation:
+    if error:
+        policy = "invalid"
+    elif qa and qa.allocation:
         policy = f"qa.allocation r{qa.allocation.revision}"
+    latest = _latest(connection, repo)
     return {
         "requested": {"source": f"routing v{table.version}" if requested else "defaults", "percent": requested},
         "policy": policy,
+        "policy_error": error,
         "blocking": qa.gate if qa else "disabled",
         "note": "The saved QA shares do not select the cloud QA runner.",
-        "runners": _runners(qa),
-        "tickets": [{"prediction": _prediction(qa, repo, ticket)} for ticket in tickets],
+        "runners": _runners(qa, allocated=error is None),
+        "tickets": [
+            {"prediction": _prediction(qa, decision), "recorded": _recorded(latest, ticket, decision)}
+            for ticket, decision in zip(tickets, decisions)
+        ],
     }
+
+
+def _recorded_text(recorded: dict | str | None) -> str:
+    if not isinstance(recorded, dict):
+        return recorded or "none"
+    return (
+        f"assigned {recorded['assigned']} | actual {recorded['actual'] or 'not observed'}"
+        f" | reason {recorded['reason'] or 'none'} | state {recorded['state']}"
+        f" | same policy: {'yes' if recorded['same_policy'] else 'no'}"
+    )
 
 
 def _text(report: dict) -> str:
     requested = report["requested"]
     shares = ", ".join(f"{name} {value}%" for name, value in requested["percent"].items())
+    policy = report["policy"] + (f" ({report['policy_error']})" if report["policy_error"] else "")
     lines = [
         f"Requested QA shares ({requested['source']}): {shares or 'none'}",
         report["note"],
-        f"Policy: {report['policy']} | qa.gate: {report['blocking']}",
+        f"Policy: {policy} | qa.gate: {report['blocking']}",
     ]
     for row in report["runners"]:
         prefix = f"{row['position']}. " if row["position"] else ""
@@ -94,6 +144,7 @@ def _text(report: dict) -> str:
         prediction = ticket["prediction"]
         fallbacks = ", ".join(prediction["fallbacks"]) or "none"
         lines.append(f"Ticket {index} predicted primary: {prediction['primary'] or 'none'} | fallbacks: {fallbacks}")
+        lines.append(f"Ticket {index} recorded: {_recorded_text(ticket['recorded'])}")
     return "\n".join(lines)
 
 
@@ -142,12 +193,10 @@ def main(argv: list[str] | None = None) -> int:
             report = explain(factory.qa, routing, connection, args.repo, args.ticket)
     except SnapshotError as exc:
         parser.error(str(exc))
-    except ValueError:
-        parser.error("invalid QA allocation")
     except (OSError, sqlite3.Error):
         parser.error("cannot read SQLite snapshot")
     print(json.dumps(report) if args.format == "json" else _text(report))
-    return 0
+    return 1 if report["policy_error"] else 0
 
 
 if __name__ == "__main__":
