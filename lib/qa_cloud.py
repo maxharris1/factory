@@ -1857,14 +1857,19 @@ class QaWorker:
                 continue
             with self.queue.connect() as connection:
                 backed_off = _backed_off(connection, runner, now)
+                try_backup = (
+                    backed_off and raw.get("arm") == "primary" and "assignment" not in raw
+                    and _circuit_open(connection, repo, runner)
+                )
             if backed_off:
                 try:
                     self._storage(job)
                 except ValueError as exc:
                     self._unplanned(job, exc, now)
                     continue
-                with self.queue.connect() as connection:
-                    _restart_wait(connection, job.id, now)
+                if try_backup and self._claim_ordered_backup(job, runner, waiting):
+                    continue
+                self._restart_wait(job)
                 continue
             try:
                 plan = self._plan(job)
@@ -1893,6 +1898,44 @@ class QaWorker:
                     _reserve(connection, job, plan, plan.slices[0], runner, attempt=1, now=now)
                 connection.commit()
         return waiting
+
+    def _claim_ordered_backup(self, job: Job, primary: str, waiting: Counter[str]) -> bool:
+        """Route an unstarted primary only during this project's circuit cooldown."""
+        try:
+            plan = self._plan(job)
+        except Exception:
+            # A temporary plan lookup failure during backoff must leave the job queued.
+            return False
+        order = tuple(item.name for item in plan.qa.runners)
+        if (
+            plan.qa.shootout or plan.qa.allocation is not None or not plan.slices
+            or len(order) != 2 or order[0] != primary or LOCAL_DOCKER_RUNNER in order
+        ):
+            return False
+        backup = order[1]
+        with self.queue.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            now = self.queue.now()
+            if connection.execute("SELECT 1 FROM qa_lanes WHERE run_id = ?", (plan.detail.run_id,)).fetchone():
+                return False
+            # Planning can outlast backoff. Let the next ordinary claim probe the primary.
+            spent = self._spent_recipients(connection, now)
+            if self._ineligible_reason(connection, job, primary, plan.qa, now, spent=spent) != "circuit-open":
+                return False
+            reason = self._ineligible_reason(connection, job, backup, plan.qa, now, spent=spent)
+            if reason == "capacity":
+                waiting[backup] += 1
+            if reason or not self.place(connection, job.id, job.request.repo) or not _take(connection, job.id, now):
+                return False
+            _reserve(connection, job, plan, plan.slices[0], backup, attempt=1, now=now)
+            record_runner_moved(connection, plan.detail.run_id, backup)
+            _record_runner_moved_event(
+                connection, job, assigned=primary, from_runner=primary, to_runner=backup,
+                reason="circuit-open", stage="claim", now=now,
+            )
+            connection.commit()
+        self.log(f"qa job {job.id}: moved {primary} -> {backup} (circuit-open)")
+        return True
 
     def _claim_assigned(
         self,
