@@ -12,15 +12,21 @@ from pathlib import Path
 
 import pytest
 
+from lib.dispatcher import Comment
+from lib.evidence.criteria import issue_criteria
+from lib.evidence.scenarios import LiveScenarios, from_plan, qa_scenarios
 from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
 from lib.feeder import BODY_LIMIT, parse_intake, plan_mode_for
 from lib.feeder.template import ui_surface_warnings
 from lib.feeder_gates import Ref, parse_gate_lines
-from lib.journeys import FeatureJourney, FeatureMap, Journey
+from lib.journeys import FeatureJourney, FeatureMap, Journey, QaPlan, qa_plan
 from lib.proof import required as proof_required
 from lib.ticket_check import (
     TITLE_LIMIT,
+    BriefComparison,
+    BriefPassTestChange,
     TicketPreview,
+    compare_brief_handoff,
     preview_ticket,
 )
 
@@ -3029,3 +3035,144 @@ def test_uncovered_review_claim_appends_unavailable_state_prerequisite() -> None
     off_res = _assert_parser_parity(body, factory=_factory(qa_enabled=False, gate="block"), feature_ids=(_RUN,))
     assert off_res.criteria[0].qa_gate_reason is not None
     assert "prerequisite before dispatch" not in off_res.criteria[0].qa_gate_reason
+
+
+def _brief_for_draft(draft: str, *, verify: str = "verify-factory", base_sha: str = "a" * 40) -> str:
+    template = parse_intake(draft, ())
+    criteria = issue_criteria(draft) or ()
+    plan = qa_plan(verify, base_sha, template.journeys, ((c.id, c.text) for c in criteria))
+    return "\n".join(
+        [
+            "<!-- orch:v1 kind=brief from=grok-bot role=orchestrator -->",
+            "**Brief for #6083**",
+            "",
+            *plan.render(),
+            "",
+            "### Ticket",
+            "```",
+            draft.rstrip(),
+            "```",
+        ]
+    )
+
+
+def test_compare_brief_handoff_detects_same_tag_outcome_drift_and_matches_renderer() -> None:
+    existing_brief = _brief_for_draft(UI_SLICE_DRAFT)
+    amended = UI_SLICE_DRAFT.replace(
+        'With an empty inbox, the Inbox page displays "Inbox clear" and links to `/floor`.',
+        'With an empty inbox, the Inbox page displays "Nothing waiting" and hides `/floor`.',
+    ).replace(
+        "The new empty state remains visible after reloading the page.",
+        "The new empty state shows a refresh timestamp after reloading the page.",
+    )
+
+    comparison = compare_brief_handoff(existing_brief, amended)
+
+    assert isinstance(comparison, BriefComparison)
+    assert comparison.has_qa_plan is True
+    assert comparison.has_drift is True
+    assert comparison.edited_tag_criterion is None
+    assert comparison.edited_tag_reason is None
+
+    criteria = issue_criteria(amended)
+    assert criteria is not None
+    active = qa_scenarios(
+        Comment(id="existing-brief", author="orchestrator", body=existing_brief, created_at=0.0),
+        criteria,
+        (),
+    )
+    assert isinstance(active, LiveScenarios)
+    existing_plan = QaPlan.parse(existing_brief)
+    assert existing_plan is not None
+    proposed = from_plan(
+        qa_plan(
+            existing_plan.verify,
+            existing_plan.base_sha,
+            existing_plan.journeys,
+            ((c.id, c.text) for c in criteria),
+        )
+    )
+
+    assert comparison.pass_test_changes == (
+        BriefPassTestChange(
+            scenario_id="qa-1",
+            criterion="ac-2",
+            lane="regression",
+            journeys=("dashboard-inbox-order",),
+            frozen_pass_test=active.scenarios[0].passes,
+            proposed_pass_test=proposed.scenarios[0].passes,
+        ),
+        BriefPassTestChange(
+            scenario_id="qa-2",
+            criterion="ac-3",
+            lane="new",
+            journeys=("dashboard-inbox-order", "inbox-empty"),
+            frozen_pass_test=active.scenarios[1].passes,
+            proposed_pass_test=proposed.scenarios[1].passes,
+        ),
+    )
+    assert comparison.to_dict() == {
+        "has_qa_plan": True,
+        "has_drift": True,
+        "edited_tag_criterion": None,
+        "edited_tag_reason": None,
+        "pass_test_changes": [
+            {
+                "scenario_id": "qa-1",
+                "criterion": "ac-2",
+                "lane": "regression",
+                "journeys": ["dashboard-inbox-order"],
+                "frozen_pass_test": 'With an empty inbox, the Inbox page displays "Inbox clear" and links to `/floor`.',
+                "proposed_pass_test": 'With an empty inbox, the Inbox page displays "Nothing waiting" and hides `/floor`.',
+            },
+            {
+                "scenario_id": "qa-2",
+                "criterion": "ac-3",
+                "lane": "new",
+                "journeys": ["dashboard-inbox-order", "inbox-empty"],
+                "frozen_pass_test": "The new empty state remains visible after reloading the page.",
+                "proposed_pass_test": "The new empty state shows a refresh timestamp after reloading the page.",
+            },
+        ],
+    }
+
+
+def test_compare_brief_handoff_no_drift_on_identical_or_unrelated_prose_edit() -> None:
+    existing_brief = _brief_for_draft(UI_SLICE_DRAFT)
+
+    identical = compare_brief_handoff(existing_brief, UI_SLICE_DRAFT)
+    assert identical == BriefComparison(has_qa_plan=True)
+    assert identical.has_drift is False
+
+    prose_edited = UI_SLICE_DRAFT.replace(
+        "Show an actionable empty state on the Mission Control Inbox when no items await human action.",
+        "Clarify the Mission Control Inbox empty state copy and link.",
+    ).replace(
+        'When zero inbox items exist, the rendered HTML contains heading "Inbox clear".',
+        'When zero inbox items exist, the server HTML includes an "Inbox clear" heading.',
+    ).replace(
+        "Filtering or snoozing inbox items.",
+        "Filtering, snoozing, or archiving inbox items.",
+    )
+    unrelated = compare_brief_handoff(existing_brief, prose_edited)
+    assert unrelated == BriefComparison(has_qa_plan=True)
+    assert unrelated.has_drift is False
+
+
+def test_compare_brief_handoff_records_edited_tag_and_missing_qa_plan() -> None:
+    existing_brief = _brief_for_draft(UI_SLICE_DRAFT)
+    tag_edited = UI_SLICE_DRAFT.replace("qa(dashboard-inbox-order):", "qa(inbox-empty):")
+
+    edited = compare_brief_handoff(existing_brief, tag_edited)
+    assert edited.has_qa_plan is True
+    assert edited.has_drift is False
+    assert edited.edited_tag_criterion == "ac-2"
+    assert edited.edited_tag_reason is not None and "ac-2" in edited.edited_tag_reason
+    assert edited.pass_test_changes == ()
+
+    no_plan = compare_brief_handoff(
+        "<!-- orch:v1 kind=brief from=grok-bot role=orchestrator -->\n**Brief without QA plan**\n",
+        UI_SLICE_DRAFT,
+    )
+    assert no_plan == BriefComparison(has_qa_plan=False)
+    assert no_plan.has_drift is False
