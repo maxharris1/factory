@@ -213,7 +213,8 @@ exploration graded accuracy.
 
 Each provider also reports `accuracy_confirmed` and `accuracy_possible`, the
 scenario-level accuracy with every ungraded scenario counted wrong, or right
-when its return has valid evidence. The decision is also made with
+when the return supports that scenario's verdict, as graded accuracy credits
+each supported check. The yield bounds still need the whole return valid. The decision is also made with
 exploration `accuracy_confirmed` against baseline `accuracy_possible`, and
 the reverse, for both the accuracy floor and margin. This catches missing
 rulings on multi-scenario assignments that the yield bounds count only once.

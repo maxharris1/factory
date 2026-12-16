@@ -2004,7 +2004,7 @@ def _run_identity(item: _Assignment, candidate: MatchCandidate) -> RunIdentity |
 
 def _judgments(
     item: _Assignment, candidate: MatchCandidate, evidence: ClassifiedRun | None, truth: Sequence[ScenarioTruth],
-) -> tuple[bool, dict[str, str], int]:
+) -> tuple[bool, dict[str, str], frozenset[str], int]:
     job = item.frozen
     cases = {case.id: case.fingerprint() for case in candidate.cases or ()}
     predictions = {}
@@ -2039,7 +2039,8 @@ def _judgments(
             outcomes[fingerprint] = "true_pass" if actual == "PASS" else "true_fail"
         else:
             outcomes[fingerprint] = "miss" if actual == "PASS" else "false_alarm"
-    return valid, outcomes, len(gaps)
+    supported = frozenset(cases[sid] for sid, actual in predictions.items() if actual is not None)
+    return valid, outcomes, supported, len(gaps)
 
 
 def _measured_cost(row: dict, cutoff: float) -> float | None:
@@ -2066,6 +2067,7 @@ class _Observation:
     returned: bool
     valid: bool
     judgments: dict[str, str]
+    supported: frozenset[str]
     coverage_gaps: int
     seconds: float | None
     cost: float | None
@@ -2096,7 +2098,7 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
             if label != "unscored":
                 scores.append((row.cluster, label in correct))
             else:
-                ungraded_scores.append((row.cluster, row.valid))
+                ungraded_scores.append((row.cluster, case in row.supported))
         if row.valid and row.cost is not None and all(label in correct for label in row.judgments.values()):
             correct_jobs += 1
     graded = verified = ungraded = 0
@@ -2189,7 +2191,7 @@ def provider_report(
         proof = _inspect_candidate(candidate)
         retry = candidate.attempt != 1
         returned = job.result in ("PASS", "FAIL")
-        valid, judgments, gaps = False, {}, 0
+        valid, judgments, supported, gaps = False, {}, frozenset(), 0
         seconds = None
         lane_retried = any(a.attempt > 1 and a.state == "reported" for a in job.attempts)
         if retry:
@@ -2201,7 +2203,7 @@ def provider_report(
         elif (identity := _run_identity(item, candidate)) is None:
             excluded["insufficient-identity"] += 1
         else:
-            valid, judgments, gaps = _judgments(item, candidate, audits.get(identity), rulings[identity])
+            valid, judgments, supported, gaps = _judgments(item, candidate, audits.get(identity), rulings[identity])
             if lane_retried:
                 excluded["lane-retry"] += 1
             else:
@@ -2223,9 +2225,9 @@ def provider_report(
             outcome = eval_lane_health._outcome(lane["state"], lane["reason"])
             if outcome in ("no-result", "missing-handover"):
                 lost[outcome] += lane["finished_at"] - lane["started_at"]
-        row = _Observation((job.project, job.pr_cluster), retry, returned, valid, judgments, gaps, seconds, cost,
-                           lost, sum(a.attempt > 1 for a in job.attempts), lane_retried, job.fallback,
-                           job.assignment_source == "allocation")
+        row = _Observation((job.project, job.pr_cluster), retry, returned, valid, judgments, supported, gaps,
+                           seconds, cost, lost, sum(a.attempt > 1 for a in job.attempts), lane_retried,
+                           job.fallback, job.assignment_source == "allocation")
         groups[job.assigned].append(row)
         environment = _environment_version(item.detail)
         journeys = [case.fingerprint() for case in candidate.cases] if proof.case_bundle_hash else ["unknown"]

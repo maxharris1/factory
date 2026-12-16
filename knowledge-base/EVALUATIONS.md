@@ -142,7 +142,8 @@ exploration graded accuracy.
 
 Missing scenario rulings get the same check. Each arm's
 `accuracy_confirmed` counts every ungraded scenario as wrong, and its
-`accuracy_possible` counts it as right when its return has valid evidence.
+`accuracy_possible` counts it as right when the return supports that
+scenario's verdict, even if another scenario's evidence is missing.
 The decision is also rerun with exploration `accuracy_confirmed` against
 baseline `accuracy_possible`, and the reverse, for both the floor and the
 margin. If the graded decision and any completion disagree, the result is
