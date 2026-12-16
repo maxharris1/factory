@@ -147,6 +147,14 @@ observations, a complete environment manifest with parity, and a verified reset
 of an isolated database. The [scoring tests](../tests/test_qa_provider_trial.py)
 cover missing evidence and an arm that always passes.
 
+On a disposable checkout, run `python3 scripts/qa_benchmark.py run --format json`
+to check the [frozen digest](../tests/fixtures/qa_provider_trial/manifest.sha256)
+before either adapter runs. The [offline benchmark](../scripts/qa_benchmark.py)
+reports the revision, UTC interval, elapsed seconds and aggregate counts.
+A passing trial has six stopped arms, two agreeing pairs and two setup exclusions.
+Routing remains inconclusive. The [benchmark tests](../tests/test_qa_benchmark.py)
+check repeatability, isolation and failure before scoring.
+
 ## How much QA traffic should we plan for?
 
 Before the first eligible job, record the UTC freeze time, both runners, rate
