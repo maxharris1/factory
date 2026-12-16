@@ -13458,13 +13458,17 @@ def test_runner_fallback_after_slow_outage_signs_a_fresh_window(tmp_path: Path) 
     _assert_no_upload_link(lab)
 
 
-def _silent_expiring_lane(tmp_path: Path, runner: str) -> tuple[Lab, ExpiringStorage, float, str, dict[str, str]]:
+def _silent_expiring_lane(
+    tmp_path: Path, runner: str, delay: int = 0
+) -> tuple[Lab, ExpiringStorage, float, str, dict[str, str]]:
     lab = Lab(tmp_path, lanes=1, runners=(runner,), gate="block", timeout_minutes=30)
     lab.storage = storage = ExpiringStorage(lab)
     lab.enqueue(ids=1, runner=runner, timeout_seconds=1800)
     lab.silent.add((0, 1))
+    _delay_launch(lab, runner, delay)
     lab.worker.tick()
-    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    [(started, called)] = lab.run.rows("SELECT started_at, launch_called_at FROM qa_lanes")
+    assert started - called == delay
     [lane] = lab.fakes[runner].launched
     run_id = f"run-784-{runner}"
     prefix = lane_prefix(REPO, run_id, 1)
@@ -13472,6 +13476,60 @@ def _silent_expiring_lane(tmp_path: Path, runner: str) -> tuple[Lab, ExpiringSto
         name: url for key, url in _brief_upload_urls(lane.brief).items()
         if (name := key.removeprefix(prefix)) != key
     }
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize(
+    "arrival, next_poll, fault",
+    [
+        pytest.param(1801, 1830, None, id="late-missed-poll"),
+        pytest.param(1801, 1830, "list-503", id="late-after-unreadable-listing"),
+        pytest.param(1795, 2000, None, id="timely-collected-late"),
+        pytest.param(1795, 2000, "restart", id="timely-collected-late-restart"),
+        pytest.param(1795, 1830, "missing-etag", id="unattested-timely"),
+        pytest.param(1801, 1830, "missing-etag", id="unattested-late"),
+    ],
+)
+def test_the_widened_upload_window_never_turns_a_late_object_into_a_timely_pass(
+    tmp_path: Path, runner: str, arrival: int, next_poll: int, fault: str | None
+) -> None:
+    lab, storage, started, run_id, urls = _silent_expiring_lane(tmp_path, runner, delay=14)
+    _poll_at(lab, started + 1770)
+    result, data = _pass_pair(run_id, 1)
+    lab.run.now[0] = started + arrival
+    assert storage.post(urls[RESULT_NAME], result)
+    assert storage.post(urls[BUNDLE_NAME], data)
+    if fault == "list-503":
+        storage.fail.append(StorageError("HTTP 503"))
+    elif fault == "restart":
+        lab.worker = lab.new_worker()
+    elif fault == "missing-etag":
+        key = lane_prefix(REPO, run_id, 1) + RESULT_NAME
+        versions = storage.objects.versions
+        versions[key] = replace(versions[key], etag="")
+
+    posts = _counting_posts(lab)
+    _poll_at(lab, started + next_poll)
+    lab.tick(2)
+
+    unreadable = "result=unreadable; bundle=unreadable"
+    if fault == "missing-etag":
+        assert not lab.posted
+        assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-no-result-intake")]
+        assert _deadline_events(lab) == [unreadable] * 3
+    elif arrival == 1795:
+        assert lab.header()["result"] == "PASS"
+        assert [row[3:5] for row in lab.lanes()] == [("reported", None)]
+        assert _deadline_events(lab) == ["result=timely -5s; bundle=timely -5s"]
+    else:
+        assert lab.header()["result"] == "BLOCKED"
+        assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+        late = "result=late +1s; bundle=late +1s"
+        assert _deadline_events(lab) == ([unreadable, late] if fault == "list-503" else [late])
+    assert len(posts) == (0 if fault == "missing-etag" else 1)
+    assert len(lab.launched()) == 1
+    _assert_no_upload_link(lab)
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
