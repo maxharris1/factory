@@ -101,6 +101,12 @@ def _delta_finding_lines(detail: dict[str, object], required: tuple[str, ...]) -
         + ", ".join(code_span(finding) for finding in required)
         + "; the pre-post check rejects a delta that omits one."
     )
+    if len(owned) < len(required):
+        line += (
+            " An entry the brief does not own says `\"result\": \"pass\"` only with `receipts` verified at the head "
+            "you push, its `evidence_revision`; otherwise it says `\"unverified\"`. A clean suite run is not a failing "
+            "reproduction."
+        )
     if owned:
         one = len(owned) == 1
         line += (
@@ -242,9 +248,12 @@ def _review_fix(
             "Follow the router in Skills below.",
             *shown,
             *_moved_head(detail, facts, role_ctx=role_ctx),
-            *_class_fix_steps(facts, "finding", "Fixing only the line the reviewer quoted is not a fix."),
+            *_class_fix_steps(facts, "finding", "."),
         ],
-        _class_fix_proof("finding"),
+        "The ready names the pushed head and, for each finding, the paths fixed and the test that covers it, or the "
+        "command and output showing it no longer reproduces. A behavior fix adds the failing reproduction, its result "
+        "now and a nearby case that must still work (a cutoff moved to 11 passes 10 but fails 11). It claims no pass "
+        "you did not run.",
     )
 
 
@@ -324,19 +333,24 @@ def _qa_fix(qa: dict[str, object], facts: dict) -> tuple[str, list[str], str]:
             "Follow the router in Skills below.",
             _qa_shown(qa),
             *_class_fix_steps(
-                facts, "failed scenario", "Fixing only the step the scenario drove is not a fix."
+                facts,
+                "failed scenario",
+                ", with a test of the rule that fails on the current head. "
+                "Fixing only the step the scenario drove is not a fix.",
             ),
         ],
-        _class_fix_proof("failed scenario"),
+        "The ready names the pushed head and, for each failed scenario, the failing reproduction, the rule, the "
+        "paths fixed and the test that covers it, or the command and output showing it no longer reproduces. "
+        "It claims no pass you did not run.",
     )
 
 
-def _class_fix_steps(facts: dict, item: str, narrow: str) -> list[str]:
+def _class_fix_steps(facts: dict, item: str, correction: str) -> list[str]:
     return [
         _checkout(facts),
         f"2. For each {item}: reproduce it at the current head, name the rule it breaks and its root cause, and "
-        "find every path that breaks that rule. Make the smallest correction that fixes them all, with a test of "
-        f"the rule that fails on the current head. {narrow} Keep what earlier rounds proved: the acceptance "
+        f"find every path that breaks that rule. Make the smallest correction that fixes them all{correction} "
+        "Keep what earlier rounds proved: the acceptance "
         "criteria, closed findings and passing tests. One that does not reproduce gets no change; one only about "
         f"PR metadata (title, body) needs `{GH} pr edit` and no commit.",
         f"3. Run only the new tests and the tests for the files you touched, plus a short smoke set, {TEST_SCOPE} "
@@ -344,14 +358,6 @@ def _class_fix_steps(facts: dict, item: str, narrow: str) -> list[str]:
         "4. Push, then post the ready handoff below with the head you pushed, or at the same head if you changed "
         "only PR metadata.",
     ]
-
-
-def _class_fix_proof(item: str) -> str:
-    return (
-        f"The ready names the pushed head and, for each {item}, the failing reproduction, the rule, the paths "
-        "fixed and the test that covers it, or the command and output showing it no longer reproduces. "
-        "It claims no pass you did not run."
-    )
 
 
 def _finding(item: dict[str, object]) -> str:
