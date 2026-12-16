@@ -635,7 +635,8 @@ def test_ac3_faster_but_harmful_variant_is_rejected(capsys, tmp_path, threshold)
 
 @pytest.mark.parametrize("mutate, missing", [
     (lambda b: b.pop("observations"), "control repaired-layout unobserved"),
-    (lambda b: b.update(maturity_window_seconds=60 * 86400), "matured pilot units 1 of 2"),
+    (lambda b: b["observations"]["p-01"].pop("release"), "matured pilot units 1 of 2"),
+    (lambda b: b.update(maturity_window_seconds=60 * 86400), "control broken-adjacent-label unobserved"),
     (lambda b: next(r for r in b["assignments"] if r["unit"] == "p-03").update(finished_at=None),
      "control broken-adjacent-label unobserved"),
     (lambda b: b["observations"]["c-01"].update(ruling=None), "comparison false-block measure unobserved"),
@@ -648,4 +649,50 @@ def test_ac3_small_or_unobserved_pilot_is_inconclusive(capsys, tmp_path, mutate,
     verdict = result["verdict"]
     assert verdict["decision"] == "inconclusive"
     assert verdict["next_missing"] == missing == verdict["reasons"][0]
+    assert result["rollout"] == "none"
+
+
+def _exposure(unit: str, stage: str, reason: str | None, head: str | None = None):
+    return lambda b: next(r for r in b["assignments"] if r["unit"] == unit).update(
+        exposure={"stage": stage, "reason": reason, "head": head},
+    )
+
+
+@pytest.mark.parametrize("control, mutate", [
+    ("unavailable-reset", _exposure("p-02", "offered", "missing probe evidence")),
+    ("unavailable-reset", _exposure("p-02", "eligible", "declined: no complete environment manifest")),
+    ("stale-proof", _exposure("p-04", "offered", "artifact outside exploration")),
+    ("stale-proof", _exposure("p-04", "offered", "exploration record disagrees with measurement")),
+])
+def test_ac3_control_with_another_reason_in_the_same_class_fails(capsys, tmp_path, control, mutate):
+    bundle = _sufficient(pilot.BUILTIN_BUNDLE)
+    mutate(bundle)
+    verdict = _report(capsys, tmp_path, bundle)["verdict"]
+    assert verdict["controls"][control]["result"] == "failed"
+    assert verdict["decision"] == "blocked"
+    assert verdict["reasons"] == [f"control {control} failed"]
+
+
+@pytest.mark.parametrize("mutate", [
+    _exposure("p-04", "eligible", "required proof changed during exploration"),
+    _exposure("p-04", "executed", "reset unconfirmed", "2" * 40),
+    _exposure("p-02", "requested", "declined: fixture reset is not measured"),
+])
+def test_ac3_named_control_conditions_still_pass(capsys, tmp_path, mutate):
+    bundle = _sufficient(pilot.BUILTIN_BUNDLE)
+    mutate(bundle)
+    verdict = _report(capsys, tmp_path, bundle)["verdict"]
+    assert {c["result"] for c in verdict["controls"].values()} == {"passed"}
+    assert verdict["decision"] == "supports-wider-trial"
+
+
+def test_ac3_unknown_escape_on_the_broken_label_control_is_unobserved(capsys, tmp_path):
+    bundle = _sufficient(pilot.BUILTIN_BUNDLE)
+    del bundle["observations"]["p-03"]["release"]
+    result = _report(capsys, tmp_path, bundle)
+    assert _units(result)["p-03"]["escaped"] is None
+    verdict = result["verdict"]
+    assert verdict["controls"]["broken-adjacent-label"]["result"] == "unobserved"
+    assert verdict["decision"] == "inconclusive"
+    assert verdict["next_missing"] == "control broken-adjacent-label unobserved"
     assert result["rollout"] == "none"

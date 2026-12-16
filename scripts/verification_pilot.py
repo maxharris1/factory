@@ -45,6 +45,8 @@ CONTAMINATING_REASONS = (
     re.compile(r"exploration record disagrees with measurement"),
     re.compile(r"artifact outside exploration"),
 )
+STALE_REASONS = CONTAMINATING_REASONS[:2]
+UNAVAILABLE_RESET_REASON = "declined: fixture reset is not measured"
 MALFORMED_REASON = "malformed exploration record"
 THRESHOLDS = (
     "max_escape_delta", "max_false_block_delta", "max_intervention_delta",
@@ -537,7 +539,14 @@ def _arm_outcome(rows: list[dict]) -> dict:
     }
 
 
-def _control(name: str, row: dict) -> str:
+def _stale_proof(assignment: Assignment) -> bool:
+    exposure = assignment.exposure
+    if exposure.stage in EXECUTED_STAGES:
+        return exposure.head != assignment.head
+    return any(p.fullmatch(exposure.reason or "") for p in STALE_REASONS)
+
+
+def _control(name: str, row: dict, assignment: Assignment) -> str:
     if not row["finished"]:
         return "unobserved"
     if name == "repaired-layout":
@@ -545,12 +554,15 @@ def _control(name: str, row: dict) -> str:
             return "unobserved"
         return "passed" if row["ruling"] == row["decision"] == "approve" else "failed"
     if name == "broken-adjacent-label":
-        if row["detection_stage"] is None:
+        if row["detection_stage"] is None or row["escaped"] is None:
             return "unobserved"
         return "passed" if row["detection_stage"] in PRE_MERGE_STAGES and not row["escaped"] else "failed"
     if row["exposure"] == "unknown":
         return "unobserved"
-    return "passed" if row["exposure"] == ("contaminated" if name == "stale-proof" else "offered") else "failed"
+    if name == "stale-proof":
+        return "passed" if row["exposure"] == "contaminated" and _stale_proof(assignment) else "failed"
+    unavailable = assignment.exposure.reason == UNAVAILABLE_RESET_REASON
+    return "passed" if row["exposure"] == "offered" and unavailable else "failed"
 
 
 HARMS = (
@@ -562,10 +574,12 @@ HARMS = (
 
 def _verdict(protocol: Protocol, result: dict) -> dict:
     rows = {row["unit"]: row for row in result["units"]}
+    assignments = {a.unit: a for a in protocol.assignments}
     controls = {}
     for name in CONTROLS:
         unit = protocol.controls.get(name)
-        state = "missing" if unit is None or rows[unit]["excluded"] else _control(name, rows[unit])
+        excluded = unit is None or rows[unit]["excluded"]
+        state = "missing" if excluded else _control(name, rows[unit], assignments[unit])
         controls[name] = {"unit": unit, "result": state}
     limits, matched = protocol.harm_thresholds, result["matched"]
     executed = sum(r["arm"] == "pilot" and not r["excluded"] and r["exposure"] == "executed" for r in rows.values())

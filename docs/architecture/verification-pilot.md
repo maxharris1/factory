@@ -139,11 +139,12 @@ must be a finished pilot unit that is not excluded.
 | --- | --- |
 | `repaired-layout` | The independent ruling and the recorded decision are both `approve`. |
 | `broken-adjacent-label` | The planted defect is detected at `required-qa`, `pilot` or `review` and does not escape. A passing layout check cannot hide it. |
-| `stale-proof` | The exposure is `contaminated`, so the stale proof never counts as executed. |
-| `unavailable-reset` | The exposure is `offered`, as with `declined: fixture reset is not measured`. |
+| `stale-proof` | The exposure is `contaminated` because the proof is stale: a `stale measurement (...)` or `required proof changed during exploration` reason, or an execution bound to another head. Another contaminating reason fails. |
+| `unavailable-reset` | The exposure is `offered` with the reason `declined: fixture reset is not measured`. Another offered reason, such as `missing probe evidence`, fails. |
 
 A control is `missing` when it is undeclared or its unit is excluded,
-`unobserved` while its unit is unfinished or lacks the measure, and `failed`
+`unobserved` while its unit is unfinished or lacks the measure (for
+`broken-adjacent-label`, the detection stage or a matured escape status), and `failed`
 otherwise. `harm_delta` compares the matched arms, pilot minus comparison:
 escape and false-block rates in percentage points and intervention totals
 in decisions. Null means an arm lacks the measure.
