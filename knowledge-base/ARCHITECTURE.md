@@ -103,6 +103,13 @@ heads of one ticket as a single observation. Dispatch still uses the project con
 
 ## Manual QA trials
 
+The [readiness checks](../lib/qa_trial_readiness.py) use the supplied environment
+and optional queue database path to exclude production state from each arm.
+The local demonstration claims a fresh evidence directory before writing fixtures.
+Pair validation checks the recorded freshness flag because a successful run has
+already populated that directory. The [isolation tests](../tests/test_qa_trial_readiness.py)
+cover symlink aliases, repeated runs and failed reset stages.
+
 The [trial ledger](../lib/qa_trial_limits.py) tracks manual trials separately
 from QA routing. If an arm ID arrives after a stop, `record_started` invalidates
 any confirmation for the pending reservation. If the caller supplies a
