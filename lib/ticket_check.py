@@ -630,9 +630,12 @@ _STATE_OUTCOME = re.compile(
 )
 _UI_ACTION = re.compile(
     r"\b(?P<verb>click|tap|press|select|choose|toggle|submit|hover)(?:s|es|ed|ped|ing|ping)?\s+"
-    r"(?:on\s+|over\s+)?(?:(?:the|a|an)\s+)?(?P<target>`[^`]+`|\"[^\"]+\"|'[^']+'|[\w-]+)",
+    r"(?:on\s+|over\s+)?(?:(?:the|a|an)\s+)?(?P<target>`[^`]+`|\"[^\"]+\"|'[^']+'|"
+    r"[\w-]+(?:\s+(?!(?:and|or|then|to|in|on|at|for|with|while|during|when|until|before|after|from|"
+    r"so|the|a|an|verify|confirm|check|expect|see)\b)[\w-]+)*)",
     re.IGNORECASE,
 )
+_ACTION_TARGET_NOUN = re.compile(r"(?:\s+(?:buttons?|links?|controls?|icons?|tabs?|options?))+$", re.IGNORECASE)
 _OUTCOME_CLAUSE_BREAK = re.compile(r"[.!?](?=\s|$)|[;,]")
 _OMISSION_VERB = re.compile(r"(?:omit|drop|hide|leave|suppress|no\s+longer)", re.IGNORECASE)
 _OUTCOME_NEGATION = re.compile(r"(?:\bnot|\bnever|n't)\s+$", re.IGNORECASE)
@@ -1638,8 +1641,13 @@ def _states_in(text: str) -> Iterator[tuple[int, str]]:
 
 def _actions_in(text: str) -> frozenset[tuple[str, str]]:
     return frozenset(
-        (match.group("verb").lower(), match.group("target").strip("`\"'").lower()) for match in _UI_ACTION.finditer(text)
+        (match.group("verb").lower(), _action_target(match.group("target"))) for match in _UI_ACTION.finditer(text)
     )
+
+
+def _action_target(target: str) -> str:
+    words = " ".join(target.strip("`\"'").lower().split())
+    return _ACTION_TARGET_NOUN.sub("", words) or words
 
 
 def _nearest_state(states: Sequence[tuple[int, str]], start: int, end: int, lo: int, hi: int) -> str | None:

@@ -3627,3 +3627,32 @@ def test_a_pass_test_must_take_the_same_explicit_action(action: str, uncovered: 
     res = _assert_parser_parity(_pairing_draft(live, _RETRY_CLAIM), factory=_blocking_factory(), feature_ids=(_RUN,))
 
     assert res.to_dict()["proof_assignments"]["uncovered"] == uncovered
+
+
+_RETRY_UPLOAD_CLAIM = (
+    "ac-7: review: During session recovery click Retry upload and verify the dashboard shows a temporary failure. "
+    "(req: recovery, proof: page-test)"
+)
+
+
+@pytest.mark.parametrize(
+    ("action", "uncovered"),
+    [
+        ("click Retry upload", []),
+        ("click the Retry upload button", []),
+        ("click Retry download", ["ac-7"]),
+        ("click Retry", ["ac-7"]),
+        ("click Cancel", ["ac-7"]),
+    ],
+    ids=["same-target", "same-target-with-article-and-noun", "different-second-word", "shorter-target", "different-target"],
+)
+def test_a_pass_test_must_take_the_action_on_the_whole_target(action: str, uncovered: list[str]) -> None:
+    live = (
+        f"ac-2: qa({_RUN}): During session recovery {action} and verify the dashboard shows a temporary failure. "
+        "(req: recovery, proof: live)"
+    )
+    res = _assert_parser_parity(
+        _pairing_draft(live, _RETRY_UPLOAD_CLAIM), factory=_blocking_factory(), feature_ids=(_RUN,)
+    )
+
+    assert res.to_dict()["proof_assignments"]["uncovered"] == uncovered
