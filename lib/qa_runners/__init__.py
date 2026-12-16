@@ -34,6 +34,7 @@ class Lane:
 class Launched:
     agent_id: str
     url: str
+    served_by: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
