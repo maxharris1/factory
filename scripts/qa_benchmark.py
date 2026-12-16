@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
@@ -23,7 +24,23 @@ from lib.redact import redact
 from scripts import qa_provider_trial as trial
 
 FIXTURES = ROOT / "tests/fixtures/qa_provider_trial"
-REQUIRED_CONTROLS = ("synthetic-trial",)
+BLIND_CONTROLS = {
+    f"blind-{surface}": f"test_challenge_pairs_share_brief_and_exercise_each_surface[{surface}]"
+    for surface in ("report-window", "repository-inbox", "ticket-tree")
+} | {
+    f"blind-set-{width}": f"test_challenge_blind_controls[{width}]" for width in (390, 1365)
+}
+REPLAY_CONTROLS = {
+    "replay-pass": "test_note_replay[pass-verified-parity-interaction-overflow0]",
+    "replay-truncated": "test_note_replay[truncated-product-defect-parity-overflow1]",
+    "replay-overflow": "test_note_replay[overflow-product-defect-parity-interaction-overflow2]",
+    "replay-setup-outage": "test_setup_outage",
+}
+PYTEST_CONTROLS = {
+    "tests.test_qa_provider_trial": BLIND_CONTROLS,
+    "tests.test_qa_outcome_replay": REPLAY_CONTROLS,
+}
+REQUIRED_CONTROLS = ("synthetic-trial", *BLIND_CONTROLS, *REPLAY_CONTROLS)
 
 
 def _revision(root: Path, env: dict[str, str]) -> str:
@@ -105,6 +122,51 @@ def _offline_env(scratch: Path) -> dict[str, str]:
     return env
 
 
+def _junit_outcomes(xml: ET.ElementTree) -> dict:
+    outcomes = {}
+    for case in xml.iter("testcase"):
+        key = case.get("classname"), case.get("name")
+        if key in outcomes or case.find("failure") is not None or case.find("error") is not None:
+            outcomes[key] = "failed"
+        elif case.find("skipped") is not None:
+            outcomes[key] = "skipped"
+        else:
+            outcomes[key] = "passed"
+    return outcomes
+
+
+def _pytest_controls(root: Path, scratch: Path, env: dict[str, str], report: dict) -> None:
+    selectors = dict.fromkeys(
+        f"{module.replace('.', '/')}.py::{name.partition('[')[0]}"
+        for module, cases in PYTEST_CONTROLS.items() for name in cases.values()
+    )
+    junit = scratch / "junit.xml"
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:xdist",
+            "-p", "no:tests.shm_temp", "--basetemp", scratch / "pytest-tmp", "--junitxml", junit, *selectors,
+        ],
+        cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    xml = ET.parse(junit)
+    outcomes = _junit_outcomes(xml)
+    controls = report["controls"]
+    reasons = report["failure_reasons"]
+    for module, cases in PYTEST_CONTROLS.items():
+        for control, name in cases.items():
+            status = outcomes.get((module, name), "missing")
+            controls[control] = status
+            if status != "passed":
+                reasons.append(f"control-{status}:{control}")
+    report["counts"]["blind_control_checks"] = sum(controls[c] == "passed" for c in BLIND_CONTROLS)
+    report["counts"]["outcome_replay_checks"] = sum(controls[c] == "passed" for c in REPLAY_CONTROLS)
+    suite_failed = any(
+        int(suite.get(field, "0")) for suite in xml.iter("testsuite") for field in ("errors", "failures", "skipped")
+    )
+    if not reasons and (result.returncode or suite_failed):
+        reasons.append("pytest-error")
+
+
 def _run(args: argparse.Namespace, scratch: Path, report: dict) -> None:
     state_dirs = qa_env_manifest.production_state_dirs(os.environ, None)
     if qa_env_manifest.overlaps_production_state(scratch, state_dirs):
@@ -132,6 +194,7 @@ def _run(args: argparse.Namespace, scratch: Path, report: dict) -> None:
     ledger = trial.rehearse(manifest, root=scratch / "trial", fixtures_dir=args.fixtures, env=env)
     if _check_trial(manifest, ledger, report):
         controls["synthetic-trial"] = "passed"
+        _pytest_controls(args.repo_root, scratch, env, report)
     else:
         report["failure_reasons"].append("control-failed:synthetic-trial")
 
