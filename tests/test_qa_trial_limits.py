@@ -39,10 +39,10 @@ class FakeMeterProbe:
     def __init__(self, result: object) -> None:
         self.result = result
 
-    def observe(self) -> MeterObservation:
+    def observe(self) -> object:
         if isinstance(self.result, Exception):
             raise self.result
-        return self.result  # type: ignore[return-value]
+        return self.result
 
 
 def good_auth(**changes: object) -> PreflightAuthorization:

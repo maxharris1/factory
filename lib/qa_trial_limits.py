@@ -1,9 +1,4 @@
-"""Fail-closed launch gates for a manual QA provider trial.
-
-Contract: docs/architecture/qa-provider-trial.md. Opt-in, budget approval,
-meter, spend reservation and stop capability are separate observations; any
-gap permits zero launches. Nothing here touches the production queue.
-"""
+"""Fail-closed launch gates for a manual QA provider trial (docs/architecture/qa-provider-trial.md)."""
 
 from __future__ import annotations
 
