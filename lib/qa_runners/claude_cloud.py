@@ -1323,15 +1323,17 @@ class ClaudeCloudRunner:
             if isinstance(agent_id, str) and isinstance(url, str) and agent_id and url:
                 session_marker = self._session_marker(agent_id)
                 config_dir = saved.get("config_dir")
-                if isinstance(config_dir, str) and config_dir:
-                    with self._lock(self._session_lock(agent_id)):
-                        if not session_marker.exists():
-                            rebuilt = saved if observing else _without_pool_member(saved)
-                            _write_json_if_absent(session_marker, {**rebuilt, "state": "running"})
                 member = _pool_member(saved) if observing else None
-                session = _read_json(session_marker)
-                if session and _pool_member(session) != member:
-                    member = None
+                with self._lock(self._session_lock(agent_id)):
+                    if isinstance(config_dir, str) and config_dir and not session_marker.exists():
+                        rebuilt = saved if observing else _without_pool_member(saved)
+                        _write_json_if_absent(session_marker, {**rebuilt, "state": "running"})
+                    session = _read_json(session_marker)
+                    if observing and session and _pool_member(session) != member:
+                        # Drop the label from both markers so losing either one cannot promote the other's.
+                        _write_json_atomic(session_marker, _without_pool_member(session))
+                        _write_json_atomic(self._lane_marker(lane_id), _without_pool_member(saved))
+                        member = None
                 return Launched(agent_id=agent_id, url=url, served_by=member)
         sessions_dir = self._sessions_dir()
         if sessions_dir.is_dir():
