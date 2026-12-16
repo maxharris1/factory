@@ -436,6 +436,85 @@ def test_fixture_with_evidence_link_queues_pending_evidence_check_and_cutoff_blo
     assert later_window["observations"]["outside_window_passes"]["before_window"] == 1
 
 
+def _assert_timing_conflict(report: dict, result: str) -> None:
+    _assert_invariants(report)
+    row = report["primary_reports"][result]
+    assert row["in_window"] == 1
+    assert row["approved"] == 0
+    assert row["pending_check"] == 0
+    assert row["unknown"] == 1
+    assert report["unknowns"]["reasons"]["incomplete_timing"] == 1
+    assert report["rates"]["total"] == {"approved_over_in_window": 0.0, "approved_over_resolved": None}
+
+
+@pytest.mark.parametrize("result", ["PASS", "PARTIAL"])
+@pytest.mark.parametrize("state", ["done", "queued", "running"])
+def test_check_created_before_report_is_unknown(tmp_path: Path, result: str, state: str) -> None:
+    coverage = _load_module()
+    snap = SyntheticSnapshot(tmp_path / "early.db")
+    _, report_id = snap.qa_run(TICKET, HEAD_A, result=result, finished_at=LO + 50)
+    assert report_id is not None
+    if state == "done":
+        job = snap.evidence_job(
+            TICKET, HEAD_A, report_id, state=state, created_at=LO + 30, finished_at=LO + 35,
+            handoff_comment_id="early",
+        )
+        snap.approval(TICKET, "early", job, report_id, handled_at=LO + 40)
+    else:
+        snap.evidence_job(TICKET, HEAD_A, report_id, state=state, created_at=LO + 30)
+
+    report = coverage.build_report(snap.close(), repo=REPO, since=BASE_SINCE, until=_utc(LO + 81))
+    _assert_timing_conflict(report, result)
+
+
+def test_only_valid_duplicate_can_prove_coverage_from_report_tick(tmp_path: Path) -> None:
+    coverage = _load_module()
+    snap = SyntheticSnapshot(tmp_path / "duplicates.db")
+    _, report_id = snap.qa_run(TICKET, HEAD_A, finished_at=LO + 50)
+    assert report_id is not None
+    for comment, created, handled in [("early", 49, 60), ("same-tick", 50, 80)]:
+        job = snap.evidence_job(
+            TICKET, HEAD_A, report_id, state="done", created_at=LO + created, finished_at=LO + handled,
+            handoff_comment_id=comment,
+        )
+        snap.approval(TICKET, comment, job, report_id, handled_at=LO + handled)
+    path = snap.close()
+
+    at_cutoff = coverage.build_report(path, repo=REPO, since=BASE_SINCE, until=_utc(LO + 80))
+    _assert_timing_conflict(at_cutoff, "PASS")
+    approved = coverage.build_report(path, repo=REPO, since=BASE_SINCE, until=_utc(LO + 81))
+    _assert_invariants(approved)
+    assert approved["observations"]["duplicate_evidence_jobs"] == 1
+    assert approved["totals"]["in_window"] == approved["totals"]["approved"] == 1
+    assert approved["unknowns"]["total"] == 0
+
+
+def test_blocking_retry_approval_cannot_predate_its_report(tmp_path: Path) -> None:
+    coverage = _load_module()
+    run = _blocking_retry_fixture(tmp_path, with_evidence_link=True)
+    run.now[0] += 120
+    approve_evidence_check(run, "e1")
+    run.poll()
+    [(start, reported, created, handled)] = run.rows(
+        "SELECT r.started_at, r.finished_at, j.created_at, t.handled_at "
+        "FROM qa_evidence_approvals a JOIN qa_runs r ON r.comment_id = a.report_id "
+        "JOIN jobs j ON j.id = a.job_id JOIN handled_times t ON t.comment_id = a.comment_id"
+    )
+    assert (reported - start, created - start, handled - start) == (90, 120, 300)
+    since, until = _utc(start), _utc(start + 360)
+    pending = coverage.build_report(run.queue.path, repo=REPO, since=since, until=_utc(handled))
+    assert pending["totals"]["pending_check"] == 1
+    assert pending["totals"]["approved"] == 0
+    approved = coverage.build_report(run.queue.path, repo=REPO, since=since, until=until)
+    assert approved["totals"]["in_window"] == approved["totals"]["approved"] == 1
+
+    copy = tmp_path / "late-report.db"
+    with run.queue.connect() as source, sqlite3.connect(copy) as target:
+        source.backup(target)
+        target.execute("UPDATE qa_runs SET finished_at = ? WHERE comment_id = 'q2'", (start + 359.99,))
+    _assert_timing_conflict(coverage.build_report(copy, repo=REPO, since=since, until=until), "PASS")
+
+
 def test_evidence_check_rejections_revise_blocked_and_unmarked_verdict_replay(
     tmp_path: Path,
 ) -> None:

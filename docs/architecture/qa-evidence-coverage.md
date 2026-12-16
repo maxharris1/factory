@@ -42,13 +42,16 @@ A semantic code review approval alone (`APPROVE` without a bound
   `PARTIAL` report before the window (`< since`), in the window
   (`since <= finished_at < until`), or after the window (`>= until`).
 - **Check creation time (`jobs.created_at`):** only `qa-evidence` review jobs
-  with `created_at < until` exist at the cutoff.
+  with `created_at < until` exist at the cutoff. A check can count only if
+  `qa_runs.finished_at <= jobs.created_at`. The [dispatcher](../../lib/dispatch/qa.py)
+  records the report ID and finish time together in `QaCoordinator.record`.
+  Both `_check_on_pass` and the [blocking gate](../../lib/dispatch/verdict/t4.py)
+  need that ID to queue a check. Reporting and queuing can share a clock tick.
 - **Completion time (`jobs.finished_at` and `handled_times.handled_at`):** a
   check counts as completed (`approved` or `other_outcome`) only when both its
   job finish and its handled verdict timestamp are strictly earlier than
-  `--until`. A job created before `--until` whose finish or approval occurred
-  at or after `--until` remains `pending_check` at the earlier cutoff. A later
-  approval cannot rewrite an earlier window.
+  `--until`. A valid check remains `pending_check` if its finish or approval
+  falls at or after the cutoff. A later approval cannot rewrite an earlier window.
 - **Superseding time:** a report recorded as `state = 'stale'` was superseded
   on arrival. A report marked `state = 'cancelled'` with `reason = 'rerun-qa'`
   is superseded at the cutoff only when a replacement primary run on the same
@@ -105,6 +108,12 @@ Each active in-window report receives exactly one disposition at the cutoff:
 `approved + other_outcome + no_observed_check.terminal_absence`, keeping
 pending checks, unresolved observations and unknowns out of the resolved
 denominator.
+
+A job created before its report cannot count as approved or pending, even if
+the verdict came later. The active report stays in `in_window`. If another
+bound job proves approval, the reader counts the report once as `approved`.
+Otherwise it counts once as `unknown` with reason `incomplete_timing` and
+stays out of the resolved denominator.
 
 ## Unknowns
 
