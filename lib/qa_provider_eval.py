@@ -112,6 +112,26 @@ def _latest(rows, cutoff: float, limit: int, shootouts: set[str]) -> list[dict]:
     return selected
 
 
+def _jobless_no_scenarios(runs: Sequence[dict], cutoff: float) -> int:
+    count = 0
+    seen: set[str] = set()
+    for row in runs:
+        if row.get("job_id") is not None or row.get("scope") != "none" or row.get("reason") != "qa-no-scenarios":
+            continue
+        start = row.get("started_at")
+        if type(start) not in (int, float) or not math.isfinite(start):
+            raise ValueError("invalid run start")
+        if start > cutoff:
+            continue
+        run_id = row.get("run_id")
+        if run_id is not None:
+            if run_id in seen:
+                raise ValueError("duplicate QA run")
+            seen.add(run_id)
+        count += 1
+    return count
+
+
 def _read_db(uri: str, cutoff: float, limit: int):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -137,7 +157,14 @@ def _read_db(uri: str, cutoff: float, limit: int):
         fields = ("job_id", "cost_usd", "tokens_unknown", "cost_estimated", "finished_at", "updated_at")
         if set(fields) <= {row["name"] for row in db.execute("PRAGMA table_info(job_telemetry)")}:
             usage = rows(", ".join(fields), "job_telemetry", "job_id")
-        return [row | by_id[row["id"]] for row in selected], runs, lanes, usage
+        no_scenarios = _jobless_no_scenarios(
+            [dict(row) for row in db.execute(
+                "SELECT run_id, job_id, scope, reason, started_at FROM qa_runs "
+                "WHERE job_id IS NULL AND scope = 'none' AND reason = 'qa-no-scenarios'"
+            )],
+            cutoff,
+        )
+        return [row | by_id[row["id"]] for row in selected], runs, lanes, usage, no_scenarios
 
 
 def _snapshot(path: Path, cutoff: float, limit: int):
@@ -393,28 +420,34 @@ def _freeze(
     return snapshot, assignments
 
 
-def _load(until: datetime, limit: int, db: Path | None, fixture: Path | None) -> tuple[FrozenExport, list[_Assignment]]:
+def _load(
+    until: datetime, limit: int, db: Path | None, fixture: Path | None,
+) -> tuple[FrozenExport, list[_Assignment], int]:
     if until.utcoffset() != timedelta(0) or type(limit) is not int or limit < 1:
         raise ValueError("expected a UTC cutoff and a positive limit")
+    cutoff = until.timestamp()
     if db is not None and fixture is None:
-        jobs, runs, lanes, usage = _snapshot(db, until.timestamp(), limit)
+        jobs, runs, lanes, usage, no_scenarios = _snapshot(db, cutoff, limit)
     elif fixture is not None and db is None:
         data = json.loads(fixture.read_text(encoding="utf-8"))
-        shootouts = {r.get("job_id") for r in data.get("qa_runs", []) if r.get("arm") == "shootout"}
-        jobs = _latest(data["jobs"], until.timestamp(), limit, shootouts)
+        all_runs = data.get("qa_runs", [])
+        shootouts = {r.get("job_id") for r in all_runs if r.get("arm") == "shootout"}
+        jobs = _latest(data["jobs"], cutoff, limit, shootouts)
         ids = {job["id"] for job in jobs}
         if len(ids) != len(jobs):
             raise ValueError("duplicate QA job")
-        runs = [r for r in data.get("qa_runs", []) if r.get("job_id") in ids]
+        runs = [r for r in all_runs if r.get("job_id") in ids]
         lanes = [l for l in data.get("qa_lanes", []) if l["job_id"] in ids]
         usage = [u for u in data.get("job_telemetry", []) if u["job_id"] in ids]
+        no_scenarios = _jobless_no_scenarios(all_runs, cutoff)
     else:
         raise ValueError("expected exactly one snapshot")
-    return _freeze(jobs, runs, lanes, usage, until, limit)
+    snapshot, assignments = _freeze(jobs, runs, lanes, usage, until, limit)
+    return snapshot, assignments, no_scenarios
 
 
 def export(*, until: datetime, limit: int, db: Path | None = None, fixture: Path | None = None) -> FrozenExport:
-    snapshot, _ = _load(until, limit, db, fixture)
+    snapshot, _, _ = _load(until, limit, db, fixture)
     return snapshot
 
 
@@ -705,6 +738,7 @@ class MatchCandidate:
     truth_result: str | None = None
     ruling: str | None = None
     ruled_by: str | None = None
+    evidence_valid: bool | None = True
 
 
 @dataclass(frozen=True)
@@ -743,6 +777,22 @@ class MatchedAccuracy:
 
 
 @dataclass(frozen=True)
+class MatchedAssignment:
+    repo: str
+    ticket_id: str
+    head: str
+    base_commit: str | None
+    round: int
+    attempt: int
+    primary_runner: str
+    primary_returned: bool
+    primary_evidence_valid: bool | None
+    shootout_runner: str
+    shootout_returned: bool
+    shootout_evidence_valid: bool | None
+
+
+@dataclass(frozen=True)
 class MatchedComparison:
     coverage_runs: int
     coverage_by_runner: dict[str, int]
@@ -757,6 +807,7 @@ class MatchedComparison:
     excluded: dict[str, int]
     pairs: tuple[MatchedPair, ...]
     verifications: tuple[MatchVerification, ...]
+    assignments: tuple[MatchedAssignment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1023,6 +1074,7 @@ def candidate_from_rows(
     run: Mapping[str, object],
     *,
     truth_result: str | None = None,
+    evidence_valid: bool | None = None,
 ) -> MatchCandidate:
     raw_detail = job.get("detail")
     if isinstance(raw_detail, Mapping):
@@ -1144,6 +1196,7 @@ def candidate_from_rows(
         truth_result=truth_result,
         ruling=_clean_token(run.get("ruling"), lower=True),
         ruled_by=_clean_token(run.get("ruled_by"), lower=True),
+        evidence_valid=evidence_valid,
     )
 
 
@@ -1197,6 +1250,7 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
             excluded["insufficient-identity"] += 1
 
     pairs: list[MatchedPair] = []
+    assignments: list[MatchedAssignment] = []
     verifications: list[MatchVerification] = []
     accuracy_counts: dict[str, list[int]] = {}
     agreed_pairs = 0
@@ -1227,6 +1281,29 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
         shootout, s_proof = shootouts[0]
         verification = _verify_proofs(primary, p_proof, shootout, s_proof)
         verifications.append(verification)
+        if verification.matched or (
+            verification.reason == "incomplete-result"
+            and primary.state in ("reported", "unreported")
+            and shootout.state in ("reported", "unreported")
+        ):
+            p_returned = primary.state == "reported" and primary.result in ("PASS", "FAIL")
+            s_returned = shootout.state == "reported" and shootout.result in ("PASS", "FAIL")
+            assignments.append(
+                MatchedAssignment(
+                    repo=repo,
+                    ticket_id=ticket_id,
+                    head=head,
+                    base_commit=base_commit,
+                    round=review_round,
+                    attempt=attempt,
+                    primary_runner=p_proof.runner_key,
+                    primary_returned=p_returned,
+                    primary_evidence_valid=primary.evidence_valid if p_returned else None,
+                    shootout_runner=s_proof.runner_key,
+                    shootout_returned=s_returned,
+                    shootout_evidence_valid=shootout.evidence_valid if s_returned else None,
+                )
+            )
         if not verification.matched:
             excluded[verification.reason or "insufficient-identity"] += 2
             continue
@@ -1267,6 +1344,7 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
         )
 
     pairs.sort(key=lambda p: (p.repo, p.ticket_id, p.head, p.round, p.attempt, p.case_bundle_hash))
+    assignments.sort(key=lambda a: (a.repo, a.ticket_id, a.head, a.round, a.attempt))
     comparable_pairs = len(pairs)
     accuracy_by_runner = {
         runner: MatchedAccuracy(correct=correct, scored=scored, accuracy=(correct / scored if scored else None))
@@ -1286,6 +1364,7 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
         excluded={reason: excluded[reason] for reason in MATCHED_PAIR_EXCLUSIONS},
         pairs=tuple(pairs),
         verifications=tuple(verifications),
+        assignments=tuple(assignments),
     )
 
 
@@ -1684,49 +1763,149 @@ def _minimum(value: object) -> float:
 
 def _verdict(
     design: str, left: str, right: str, effects: list[Effect], minimum: float, blockers: set[str],
+    *, missing: set[str] = (), zero_valid: set[str] = (),
 ) -> ComparisonVerdict:
     if left == right:
         raise ValueError("compare two different providers")
-    reasons = sorted(blockers) or ([] if effects else ["no-overlap"])
+    accuracy_effects = [e for e in effects if e.metric == "accuracy"]
+    reasons = sorted(blockers) or ([] if accuracy_effects else ["no-overlap"])
     verdict, favors = "inconclusive", None
     if not reasons:
-        if all(e.low >= minimum for e in effects):
-            verdict, favors = "difference", left
-        elif all(e.high <= -minimum for e in effects):
-            verdict, favors = "difference", right
-        elif all(-minimum < e.low and e.high < minimum for e in effects):
-            verdict = "equivalent"
+        candidate = None
+        if all(e.low >= minimum for e in accuracy_effects):
+            candidate = left
+        elif all(e.high <= -minimum for e in accuracy_effects):
+            candidate = right
+        elif all(-minimum < e.low and e.high < minimum for e in accuracy_effects):
+            unmet = []
+            for metric in ("first_return", "evidence_valid"):
+                metric_effects = [e for e in effects if e.metric == metric]
+                if metric in missing or not metric_effects:
+                    unmet.append(f"{metric}-unmeasured")
+                elif not all(-minimum < e.low and e.high < minimum for e in metric_effects):
+                    if any(e.low >= minimum or e.high <= -minimum for e in metric_effects):
+                        unmet.append(f"{metric}-different")
+                    else:
+                        unmet.append(f"{metric}-imprecise")
+            if unmet:
+                reasons = unmet
+            else:
+                verdict = "equivalent"
         else:
             reasons = ["imprecise"]
+        if candidate is not None:
+            unmet = []
+            for metric in ("first_return", "evidence_valid"):
+                metric_effects = [e for e in effects if e.metric == metric]
+                if metric in missing or not metric_effects:
+                    unmet.append(f"{metric}-unmeasured")
+                else:
+                    oriented = [
+                        (e.delta, e.low) if candidate == left else (-e.delta, -e.high)
+                        for e in metric_effects
+                    ]
+                    if any(delta < 0 for delta, _ in oriented):
+                        unmet.append(f"{metric}-behind")
+                    elif metric == "evidence_valid" and candidate in zero_valid:
+                        unmet.append("evidence_valid-invalid")
+                    elif any(low < -minimum for _, low in oriented):
+                        unmet.append(f"{metric}-imprecise")
+            if unmet:
+                reasons = unmet
+            else:
+                verdict, favors = "difference", candidate
     return ComparisonVerdict(design, left, right, verdict, favors, tuple(reasons), tuple(effects))
 
 
 def compare_paired(comparison: MatchedComparison, left: str, right: str, min_useful_effect: float) -> ComparisonVerdict:
     minimum = _minimum(min_useful_effect)
+    if left == right:
+        raise ValueError("compare two different providers")
+    pair_keys = {left, right}
     scored: dict[str, list] = {left: [], right: []}
     for pair in comparison.pairs:
         results = {pair.primary_runner: pair.primary_result, pair.shootout_runner: pair.shootout_result}
-        if pair.attempt != 1 or pair.truth_result is None or results.keys() != scored.keys():
+        if pair.attempt != 1 or pair.truth_result is None or results.keys() != pair_keys:
             continue
         for runner, result in results.items():
             scored[runner].append(((pair.repo, pair.ticket_id), result == pair.truth_result))
-    effects = [_effect("accuracy", left, right, _interval(scored[left]), _interval(scored[right]), minimum)
-               ] if scored[left] else []
-    return _verdict("paired", left, right, effects, minimum, set())
+    returns: dict[str, list] = {left: [], right: []}
+    valid: dict[str, list] = {left: [], right: []}
+    missing: set[str] = set()
+    for item in comparison.assignments:
+        runners = {
+            item.primary_runner: (item.primary_returned, item.primary_evidence_valid),
+            item.shootout_runner: (item.shootout_returned, item.shootout_evidence_valid),
+        }
+        if item.attempt != 1 or runners.keys() != pair_keys:
+            continue
+        cluster = (item.repo, item.ticket_id)
+        for runner, (returned, evidence_valid) in runners.items():
+            returns[runner].append((cluster, returned))
+            if returned:
+                if type(evidence_valid) is bool:
+                    valid[runner].append((cluster, evidence_valid))
+                else:
+                    missing.add("evidence_valid")
+    effects: list[Effect] = []
+    if scored[left]:
+        effects.append(_effect("accuracy", left, right, _interval(scored[left]), _interval(scored[right]), minimum))
+    if returns[left] and returns[right]:
+        effects.append(_effect("first_return", left, right, _interval(returns[left]), _interval(returns[right]), minimum))
+    else:
+        missing.add("first_return")
+    zero_valid: set[str] = set()
+    if "evidence_valid" not in missing and valid[left] and valid[right]:
+        left_valid, right_valid = _interval(valid[left]), _interval(valid[right])
+        effects.append(_effect("evidence_valid", left, right, left_valid, right_valid, minimum))
+        if not left_valid.successes:
+            zero_valid.add(left)
+        if not right_valid.successes:
+            zero_valid.add(right)
+    else:
+        missing.add("evidence_valid")
+    return _verdict("paired", left, right, effects, minimum, set(), missing=missing, zero_valid=zero_valid)
 
 
 def compare_unpaired(report: ProviderReport, left: str, right: str) -> ComparisonVerdict:
-    effects, blockers = [], set()
+    if left == right:
+        raise ValueError("compare two different providers")
+    minimum = _minimum(report.min_useful_effect)
+    accuracy_effects: list[Effect] = []
+    return_effects: list[Effect] = []
+    valid_effects: list[Effect] = []
+    blockers: set[str] = set()
+    missing: set[str] = set()
+    zero_valid: set[str] = set()
     for stratum in report.strata:
         a, b = stratum.providers.get(left), stratum.providers.get(right)
-        if a is None or b is None or not a.accuracy.total or not b.accuracy.total:
+        if a is None or b is None:
+            continue
+        has_accuracy = bool(a.accuracy.total and b.accuracy.total)
+        has_return = bool(a.first_return.total and b.first_return.total)
+        has_valid = bool(a.evidence_valid.total and b.evidence_valid.total)
+        if not (has_accuracy or has_return or has_valid):
             continue
         if a.fallbacks or b.fallbacks:
             blockers.add("provider-swap")
         if a.unallocated or b.unallocated:
             blockers.add("unrandomized")
-        effects.append(_effect("accuracy", left, right, a.accuracy, b.accuracy, report.min_useful_effect))
-    return _verdict("unpaired", left, right, effects, report.min_useful_effect, blockers)
+        if has_accuracy:
+            accuracy_effects.append(_effect("accuracy", left, right, a.accuracy, b.accuracy, minimum))
+            if not has_return:
+                missing.add("first_return")
+            if not has_valid:
+                missing.add("evidence_valid")
+        if has_return:
+            return_effects.append(_effect("first_return", left, right, a.first_return, b.first_return, minimum))
+        if has_valid:
+            valid_effects.append(_effect("evidence_valid", left, right, a.evidence_valid, b.evidence_valid, minimum))
+            if not a.evidence_valid.successes:
+                zero_valid.add(left)
+            if not b.evidence_valid.successes:
+                zero_valid.add(right)
+    effects = [*accuracy_effects, *return_effects, *valid_effects]
+    return _verdict("unpaired", left, right, effects, minimum, blockers, missing=missing, zero_valid=zero_valid)
 
 
 def _prediction(value: Attribution | str | None) -> str | None:
@@ -1867,12 +2046,17 @@ def _ineligible(item: _Assignment, attempt: int | None) -> str | None:
     job = item.frozen
     if "attempt" in item.job and _positive_int(item.job["attempt"]) != attempt:
         return "conflicting-attempt"
+    if job.scope == "none" and item.run.get("reason") == "qa-no-scenarios":
+        return "no-scenarios"
     if job.assigned == "unknown" or job.scope not in QA_SCOPES or attempt is None:
         return "unknown-assignment"
-    if job.state in ("open", "cancelled", "unknown"):
-        return job.state
     head = [a for a in job.attempts if a.kind == "head"]
-    if not any(a.accepted or a.launch_observed for a in head):
+    launched = any(a.accepted or a.launch_observed for a in head)
+    if job.state == "cancelled":
+        return "cancelled" if launched else "cancelled-before-launch"
+    if job.state in ("open", "unknown"):
+        return job.state
+    if not launched:
         return "unknown-launch" if any(a.accepted is None for a in head) else "never-launched"
     return None
 
@@ -1882,7 +2066,7 @@ def provider_report(
     evidence: Sequence[ClassifiedRun] = (), truth: Sequence[ScenarioTruth] = (),
 ) -> ProviderReport:
     _minimum(min_useful_effect)
-    snapshot, assignments = _load(until, limit, db, fixture)
+    snapshot, assignments, no_scenarios = _load(until, limit, db, fixture)
     cutoff = until.timestamp()
     audits = {}
     for audit in evidence:
@@ -1897,6 +2081,8 @@ def provider_report(
     groups = defaultdict(list)
     strata = defaultdict(lambda: defaultdict(list))
     excluded: Counter[str] = Counter()
+    if no_scenarios:
+        excluded["no-scenarios"] += no_scenarios
     first_created_at = None
     for item in assignments:
         job = item.frozen
