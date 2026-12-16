@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from statistics import median
 
 import pytest
 
@@ -230,12 +231,16 @@ def test_ac1_invalid_bundle_is_refused(capsys, tmp_path, mutate):
     assert code == 2 and out == "" and err.startswith("invalid bundle")
 
 
-def test_ac1_command_is_read_only(tmp_path):
+@pytest.mark.parametrize("command", ["freeze", "report"])
+def test_ac1_command_is_read_only(tmp_path, command):
     bundle = _write(tmp_path, pilot.BUILTIN_BUNDLE)
     env = {k: v for k, v in os.environ.items() if k != "ORCH_DB"}
     before = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+    argv = [sys.executable, str(SCRIPT), command]
+    if command == "report":
+        argv.extend(["--digest", _freeze(pilot.BUILTIN_BUNDLE)["protocol_digest"]])
     runs = [
-        subprocess.run([sys.executable, str(SCRIPT), "freeze", "--bundle", arg], cwd=tmp_path, env=env,
+        subprocess.run([*argv, "--bundle", arg], cwd=tmp_path, env=env,
                        capture_output=True, text=True, check=True).stdout
         for arg in ("builtin", "builtin", bundle)
     ]
@@ -318,3 +323,222 @@ def test_ac1_work_finished_after_cutoff_counts_as_unfinished():
     assert result["cohort"]["unfinished"] == base["cohort"]["unfinished"]
     row["finished_at"] = bundle["cutoff"]
     assert _units(_freeze(bundle))["p-05"]["finished"] is True
+
+
+def _report(capsys, tmp_path, bundle=None):
+    source = "builtin" if bundle is None else _write(tmp_path, bundle)
+    digest = _freeze(pilot.BUILTIN_BUNDLE if bundle is None else bundle)["protocol_digest"]
+    code, out, err = _run(capsys, "report", "--bundle", source, "--digest", digest)
+    assert (code, err) == (0, "")
+    result = json.loads(out)
+    assert result["protocol_digest"] == digest
+    return result
+
+
+def test_ac2_reports_every_measure_on_the_fixed_fixture(capsys, tmp_path):
+    result = _report(capsys, tmp_path)
+    assert result["rollout"] == "none"
+    _check_pairing(result)
+    assert result["cohort"] == _freeze(pilot.BUILTIN_BUNDLE)["cohort"]
+    arm = result["matched"]["pilot"]
+    assert arm["verified_delivery"] == {
+        "verified": 2, "failed": 0, "pending": 0, "missing_proof": 1,
+        "observed": 2, "expected": 3, "verified_fraction_of_assigned": 2 / 3,
+    }
+    assert arm["first_pass_acceptance"] == {
+        "numerator": 1, "denominator": 2, "rate": 0.5, "observed": 2, "expected": 3,
+    }
+    assert arm["detection_stage"] == {
+        "counts": {"pilot": 1, "review": 1, "required-qa": 0, "post-merge": 0, "undetected": 0, "unknown": 1},
+        "observed": 2, "expected": 3,
+    }
+    assert arm["false_blocks"] == {
+        "numerator": 1, "denominator": 2, "rate": 0.5, "observed": 3, "expected": 3,
+    }
+    assert arm["no_result_seconds"] == {"observed": 3, "expected": 3, "known_total": 70, "total": 70, "p50": 10}
+    assert arm["interventions"]["total"] == 3
+    assert arm["escapes"]["rate"] == 0
+    assert arm["cost_usd"]["total"] == 12 and arm["cost_usd"]["per_verified"] == 6
+    comparison = result["matched"]["comparison"]
+    assert comparison["verified_delivery"]["verified_fraction_of_assigned"] == 1 / 3
+    assert comparison["escapes"]["rate"] == 0.5
+    assert comparison["cost_usd"]["per_verified"] == 9
+    units = _units(result)
+    assert units["c-02"]["delivery"] == "failed" and units["c-02"]["escaped"]
+    assert units["p-05"]["delivery"] == "pending"
+    assert result["eligible"]["pilot"]["verified_delivery"]["expected"] == 5
+
+
+def test_ac2_missing_measures_stay_null_with_coverage(capsys, tmp_path):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    frozen = _freeze(bundle)
+    for unit in ("p-01", "p-02", "p-03"):
+        bundle["observations"][unit].update(lane=None, ruling=None, interventions=None, first_review_verdict=None)
+    bundle["observations"]["p-01"]["cost_usd"] = None
+    assert _freeze(bundle) == frozen
+    result = _report(capsys, tmp_path, bundle)
+    row = _units(result)["p-01"]
+    for field in ("cost_usd", "interventions", "no_result_seconds", "false_block", "first_pass"):
+        assert row[field] is None
+    arm = result["matched"]["pilot"]
+    assert arm["cost_usd"] == {"observed": 2, "expected": 3, "known_total": 9, "total": None, "per_verified": None}
+    for field in ("no_result_seconds", "interventions", "false_blocks", "first_pass_acceptance"):
+        assert (arm[field]["observed"], arm[field]["expected"]) == (0, 3)
+        assert all(value is None for key, value in arm[field].items() if key not in ("observed", "expected", "denominator"))
+
+    del bundle["observations"]
+    empty = _report(capsys, tmp_path, bundle)["matched"]["pilot"]
+    assert empty["cost_usd"]["known_total"] is None
+    assert empty["escapes"]["rate"] is None
+    assert empty["verified_delivery"]["missing_proof"] == 3
+
+
+def test_ac2_totals_replicate_from_unit_rows(capsys, tmp_path):
+    result = _report(capsys, tmp_path)
+    for scope, included in (("matched", {"matched"}), ("eligible", {"matched", "unmatched"})):
+        for arm, totals in result[scope].items():
+            rows = [u for u in result["units"] if u["arm"] == arm and u["match"] in included]
+            assert len(rows) == (3 if scope == "matched" else {"comparison": 4, "pilot": 5}[arm])
+            assert all(metric["expected"] == len(rows) for metric in totals.values())
+            delivery = totals["verified_delivery"]
+            outcomes = [u["delivery"] for u in rows]
+            for state in ("verified", "failed", "pending", "missing_proof"):
+                assert delivery[state] == outcomes.count(state)
+            verified = outcomes.count("verified")
+            assert delivery["observed"] == verified + outcomes.count("failed")
+            assert delivery["verified_fraction_of_assigned"] == verified / len(rows)
+            stages = [u["detection_stage"] or "unknown" for u in rows]
+            assert totals["detection_stage"]["observed"] == len(rows) - stages.count("unknown")
+            for stage, count in totals["detection_stage"]["counts"].items():
+                assert count == stages.count(stage)
+            for name, key in (("first_pass_acceptance", "first_pass"), ("false_blocks", "false_block"),
+                              ("escapes", "escaped")):
+                values = [u[key] for u in rows if u[key] is not None]
+                observed = len(values)
+                if key == "false_block":
+                    judged = [u for u in rows if u["decision"] and u["ruling"]]
+                    observed = len(judged)
+                    assert values == [u["decision"] == "block" for u in judged if u["ruling"] == "approve"]
+                assert totals[name]["observed"] == observed
+                assert totals[name]["denominator"] == len(values)
+                assert totals[name]["numerator"] == sum(values)
+                assert totals[name]["rate"] == sum(values) / len(values)
+            for key in ("cost_usd", "interventions", "no_result_seconds"):
+                values = [u[key] for u in rows if u[key] is not None]
+                assert totals[key]["observed"] == len(values)
+                assert totals[key]["known_total"] == sum(values)
+                total = sum(values) if len(values) == len(rows) else None
+                assert totals[key]["total"] == total
+                if key == "no_result_seconds":
+                    assert totals[key]["p50"] == median(values)
+                if key == "cost_usd":
+                    assert totals[key]["per_verified"] == (total / verified if total is not None else None)
+
+
+def test_ac2_report_requires_frozen_protocol_and_bound_proof(capsys, tmp_path):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    digest = _freeze(bundle)["protocol_digest"]
+    assert _run(capsys, "report") == (2, "", "protocol-digest-mismatch\n")
+    bundle["assignments"][0]["head"] = "2" * 40
+    assert _run(capsys, "report", "--bundle", _write(tmp_path, bundle), "--digest", digest) == (
+        2, "", "protocol-digest-mismatch\n",
+    )
+    assert _units(_report(capsys, tmp_path, bundle))["p-01"]["delivery"] == "missing_proof"
+    bundle["maturity_window_seconds"] = 90 * 86400
+    row = _units(_report(capsys, tmp_path, bundle))["p-02"]
+    assert row["delivery"] == "pending" and row["escaped"] is None
+
+
+@pytest.mark.parametrize("window, delivery, pending, missing", [
+    (86401, "pending", 1, 1),
+    (86400, "missing_proof", 0, 2),
+])
+def test_ac2_observing_release_at_maturity_boundary(capsys, tmp_path, window, delivery, pending, missing):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    bundle["maturity_window_seconds"] = window
+    bundle["observations"]["p-01"]["release"] = {"status": "observing", "observed_at": "2026-11-05T10:00:00Z"}
+    result = _report(capsys, tmp_path, bundle)
+    row = _units(result)["p-01"]
+    assert row["delivery"] == delivery and row["escaped"] is None
+    counts = result["matched"]["pilot"]["verified_delivery"]
+    assert (counts["pending"], counts["missing_proof"]) == (pending, missing)
+
+
+def test_ac2_output_exports_no_raw_tickets_or_recordings(capsys, tmp_path):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    private = "private-ticket-123"
+    bundle["exclusions"][0]["reason"] = private
+    bundle["assignments"][0]["exposure"]["reason"] = "/tmp/recording.webm"
+    bundle["assignments"][0]["journey"] = "private journey title"
+    bundle["observations"]["p-01"]["integrated"]["receipt"]["object_key"] = "qa/private.mp4"
+    bundle["observations"]["p-01"]["ruling"]["source"] = "https://example.org/private"
+    result = _report(capsys, tmp_path, bundle)
+    text = json.dumps(result)
+    assert pilot.redact(text) == text
+    assert "protocol" not in result
+    for secret in (private, "recording", "private", "https:", "maxharris1/factory", "work_key", "object_key", "receipt"):
+        assert secret not in text
+    bundle["assignments"].reverse()
+    assert _report(capsys, tmp_path, bundle) == result
+
+
+def test_ac2_unverified_receipts_and_unknown_verdicts_cannot_score(capsys, tmp_path):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    first = bundle["observations"]["p-01"]
+    first["integrated"]["verification"] = "digest-mismatch"
+    first.update(first_review_verdict="unknown", detection_stage="unknown", decision=None)
+    second = bundle["observations"]["p-02"]
+    second["integrated"]["passed"] = False
+    second["ruling"]["defects"] = ["adjacent label"]
+    result = _report(capsys, tmp_path, bundle)
+    units = _units(result)
+    assert units["p-01"]["delivery"] == "missing_proof"
+    assert units["p-01"]["first_pass"] is units["p-01"]["detection_stage"] is None
+    assert units["p-02"]["delivery"] == "failed" and units["p-02"]["false_block"] is None
+    matched = result["matched"]["pilot"]
+    assert matched["cost_usd"]["total"] == 12 and matched["cost_usd"]["per_verified"] is None
+    assert matched["false_blocks"] == {
+        "observed": 2, "expected": 3, "numerator": None, "denominator": 0, "rate": None,
+    }
+
+
+def test_ac2_empty_matches_keep_eligible_work_and_null_rates(capsys, tmp_path):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    for assignment in bundle["assignments"]:
+        if assignment["arm"] == "pilot":
+            assignment["harness"] = "other"
+    result = _report(capsys, tmp_path, bundle)
+    assert result["eligible"]["pilot"]["verified_delivery"]["verified"] == 2
+    for totals in result["matched"].values():
+        assert all(metric["expected"] == metric["observed"] == 0 for metric in totals.values())
+        assert totals["verified_delivery"]["verified_fraction_of_assigned"] is None
+        assert totals["cost_usd"]["per_verified"] is totals["no_result_seconds"]["p50"] is None
+
+
+@pytest.mark.parametrize("invalid", [
+    {"detection_stage": "private-recording.webm"}, {"lane": {"unknown_seconds": -1}},
+    {"cost_usd": False}, {"ruling": {"source": "fixture", "requirement_met": "false"}},
+    {"interventions": {"duplicate": "2025-10-11T10:00:00Z"}},
+])
+def test_ac2_rejects_invalid_observations_without_echo(capsys, tmp_path, invalid):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    bundle["observations"]["p-01"].update(invalid)
+    code, out, err = _run(capsys, "report", "--bundle", _write(tmp_path, bundle),
+                          "--digest", _freeze(bundle)["protocol_digest"])
+    assert code == 2 and not out and "private" not in err
+
+
+def test_ac2_only_scores_evidence_in_the_observation_window(capsys, tmp_path):
+    bundle = copy.deepcopy(pilot.BUILTIN_BUNDLE)
+    later = "2026-12-16T00:00:00Z"
+    bundle["observations"]["p-01"]["release"]["observed_at"] = later
+    bundle["observations"]["p-02"]["interventions"]["late"] = later
+    bundle["observations"]["c-02"]["release"]["observed_at"] = "2026-10-20T10:00:00Z"
+    result = _report(capsys, tmp_path, bundle)
+    assert result["cutoff"] == bundle["cutoff"]
+    assert result["maturity_window_seconds"] == bundle["maturity_window_seconds"]
+    units = _units(result)
+    assert units["p-02"]["interventions"] == 2
+    for unit in ("p-01", "c-02"):
+        assert units[unit]["delivery"] == "missing_proof"
+        assert units[unit]["escaped"] is None

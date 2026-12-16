@@ -75,3 +75,58 @@ whose exposure is `disabled`. A comparison unit with any other exposure is
 eligible and matched pilot counts and lists every unmatched pilot unit.
 Each `units` row names its partner, or `unmatched`, `ineligible` or
 `excluded`.
+
+## Outcome report
+
+Use the project Python environment with the packages in `requirements.lock`.
+Save the digest before collecting outcomes. This example uses the fixed
+fixture for both steps.
+
+```sh
+digest=$(env -u ORCH_DB python3 scripts/verification_pilot.py freeze --bundle builtin |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["protocol_digest"])')
+env -u ORCH_DB python3 scripts/verification_pilot.py report --bundle builtin --digest "$digest"
+```
+
+For a file, keep the frozen fields and add an optional `observations` object
+keyed by assignment ID. The digest covers the protocol alone. The report
+requires that digest and rejects observations for unknown assignments.
+Keep a private copy of the exact input to replay the observations. Supply
+opaque unit IDs and one snapshot per unit as of the cutoff, including all
+attempts. Repeated reviews of the same dispute contribute one decision.
+
+| Snapshot field | Meaning |
+| --- | --- |
+| `status` | `merged` or `failed`. For a merge, `finished_at` is the ship time. Unfinished work remains pending. |
+| `integrated` | A Boolean `passed`, recorded `verification` status and versioned [receipt](../../lib/evidence/receipt.py) for the combined head. The offline reader trusts the supplied verification record and never fetches the object. See [the fixture](../../scripts/verification_pilot.py) for the single journey initiative and receipt binding. |
+| `release` | `status` (`clean`, `escaped`, `observing` or `unknown`) and UTC `observed_at`. Use the time of the confirmed incident for an escape. |
+| `first_review_verdict` | First acted-on `approve` or `revise` from [route outcomes](../../lib/eval_route_outcomes.py), or `unknown`. |
+| `detection_stage` | Earliest confirmed detection at `required-qa`, `pilot`, `review` or `post-merge`. Use `undetected` for a known miss and `unknown` for missing evidence. |
+| `decision`, `ruling` | Recorded `approve` or `block` and the independent [ruling](../../lib/eval_proof_ownership.py) with `source`, Boolean `requirement_met` and optional `defects` list. |
+| `lane.unknown_seconds` | Total [lane time without a result](../../lib/qa_lane_diagnosis.py) in seconds. |
+| `interventions`, `cost_usd` | Map of distinct human decision IDs to UTC timestamps and total measured spend including retries. An empty map records zero decisions. |
+
+### Rebuilding the totals
+
+The [replication test](../../tests/test_verification_pilot.py) reads only the
+report. Group `units` by arm. For `matched` use rows with `match == "matched"`.
+For `eligible` include `unmatched` rows too. Excluded and ineligible units
+remain visible. Project, journey and harness labels are local to this report.
+The report omits free text, proof objects, work keys and recording paths.
+
+- Each measure shows `observed` and `expected` assignments. Count
+  [verified deliveries](../../lib/verified_delivery.py) over **all assignments
+  in the group**, including pending and missing proof. Verified and failed
+  outcomes count as resolved. A clean release needs observation through the
+  frozen window. An escape in the window invalidates delivery.
+- Count true `first_pass` and `escaped` values over their respective non-null
+  values. For false blocks, coverage requires both a decision and a ruling.
+  Divide blocks on independently approved work by all such judged approvals.
+  Count detection stages separately, grouping nulls under `unknown`.
+- Sum known values for interventions, no-result seconds and cost. Report the
+  median observed duration as `p50`. Incomplete coverage leaves `total` null.
+  Divide complete spend by verified deliveries for `cost_usd.per_verified`.
+  With zero verified deliveries or missing spend this stays null.
+
+The fixture and matched historical comparisons cannot establish causal lift.
+The report always returns `rollout` set to `none`.
