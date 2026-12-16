@@ -623,3 +623,105 @@ def test_rehearse_keeps_base_lane_evidence_separate_from_head_revision(tmp_path)
     assert by_key_bb[("02", "claude-cloud")].attribution_cause == "setup-failure"
     assert by_key_bb[("02", "cursor-cloud")].decision == "FAIL"
     assert by_key_bb[("02", "cursor-cloud")].attribution_cause == "product-defect"
+
+
+def test_evaluate_cli_scores_paired_controls_and_prints_offline_runbook(tmp_path):
+    command = [sys.executable, "-B", ROOT / "scripts/qa_provider_trial.py", "evaluate",
+               "--format", "json", "--fixtures", FIXTURES]
+    output = subprocess.check_output(command, cwd=tmp_path, text=True)
+    assert not list(tmp_path.iterdir())
+    assert redact(output) == output
+    assert all(private not in output for private in (str(tmp_path), "run-01-", "agent_id", "ticket title showed"))
+    data = json.loads(output)
+    assert data["manifest_digest"] == (FIXTURES / "manifest.sha256").read_text().strip()
+    assert data["coverage_runs"] == 6
+    assert data["comparable_pairs"] == data["agreed_pairs"] == 2
+    assert data["excluded"]["incomplete-result"] == 2
+    assert data["paired"]["design"] == "paired"
+    assert data["paired"]["verdict"] == "inconclusive"
+    assert data["paired"]["favors"] is None
+    for provider in ("claude-cloud", "cursor-cloud"):
+        score = data["providers"][provider]
+        assert score["detection"] == "1/1"
+        assert score["unsupported_findings"] == "0/1"
+        assert score["false_passes"] == "0/1"
+        assert score["matched_accuracy"] == "2/2"
+        assert score["first_return"] == "2/3"
+        assert score["evidence_valid"] == "2/2"
+        assert score["reproducible_evidence"] == "2/3"
+        assert score["confusion"]["setup-failure"] == {"setup-failure": 1}
+    runbook = data["operator_runbook"]
+    assert runbook["readiness"] and runbook["stop_conditions"]
+    assert runbook["default_launches"] == 0
+    assert runbook["max_launches_per_provider"] == 1
+    assert "approval" in runbook["opt_in"]
+
+
+def test_evaluate_missing_bundle_and_failed_boot_stay_with_assigned_provider(tmp_path):
+    manifest = trial.build_manifest()
+    ledger = trial.rehearse(manifest, root=tmp_path, arm_overrides={
+        ("01", "cursor-cloud"): trial.ArmFault(missing_bundle=True),
+        ("02", "cursor-cloud"): trial.ArmFault(launch_error="boot-failed"),
+    })
+    result = trial.evaluate(manifest, replace(ledger, evidence=ledger.evidence[::-1]))
+    assert result.comparable_pairs == 0
+    failed = result.providers["cursor-cloud"]
+    assert failed.launch_failures == 1
+    assert failed.audit_gaps == 2
+    assert failed.reproducible_evidence == "0/3"
+    assert failed.detection == "0/1"
+    assert failed.first_return == "0/3"
+    assert failed.false_passes == failed.false_failures == "0/0"
+    assert failed.unsupported_findings == "0/1"
+    peer = result.providers["claude-cloud"]
+    assert peer.reproducible_evidence == "2/3"
+    assert peer.detection == "1/1"
+    assert "boot-failed" not in trial.render_evaluation(result)
+    with pytest.raises(ValueError, match="manifest"):
+        trial.evaluate(manifest, replace(ledger, manifest_digest="wrong"))
+
+
+def test_evaluate_counts_unsupported_findings_and_requires_reset_for_reproducibility(tmp_path):
+    manifest = trial.build_manifest()
+    disputed = replace(manifest.cases[1], expected_result="PASS", expected_cause="verified")
+    manifest = replace(manifest, cases=(disputed,))
+    ledger = trial.rehearse(manifest, root=tmp_path)
+    first, second = ledger.arm_records
+    result = trial.evaluate(manifest, replace(ledger, arm_records=(replace(first, db_reset_verified=False), second)))
+    score = result.providers[first.provider]
+    assert score.unsupported_findings == score.false_failures == "1/1"
+    assert score.detection == "0/0"
+    assert score.reproducible_evidence == "0/1"
+    assert result.providers[second.provider].reproducible_evidence == "1/1"
+    assert next(e.delta for e in result.paired.effects if e.metric == "evidence_valid") == -1
+    with pytest.raises(ValueError, match="truth"):
+        trial.evaluate(manifest, replace(ledger, truth=(replace(ledger.truth[0], result="FAIL"), ledger.truth[1])))
+
+
+def test_evaluate_always_pass_scores_follow_swapped_provider_labels(tmp_path):
+    manifest = trial.build_manifest()
+    ledger = trial.rehearse(manifest, root=tmp_path)
+    left, right = (arm.provider for arm in manifest.arms)
+
+    def always_pass(provider):
+        return trial.evaluate(manifest, replace(
+            ledger,
+            qa_runs=tuple(dict(run, result="PASS", state="reported") if run["runner"] == provider else run
+                          for run in ledger.qa_runs),
+            evidence=tuple(replace(e, result="PASS", scenarios={"ticket-band": "verified"})
+                           if e.runner == provider else e for e in ledger.evidence),
+            arm_records=tuple(replace(r, decision="PASS", attribution_cause="verified")
+                              if r.provider == provider else r for r in ledger.arm_records),
+        ))
+
+    original, swapped = always_pass(left), always_pass(right)
+    score = original.providers[left]
+    assert score == swapped.providers[right]
+    assert original.providers[right] == swapped.providers[left]
+    assert score.detection == "0/1"
+    assert score.false_passes == "1/2"
+    assert score.matched_accuracy == "1/2"
+    assert score.confusion["setup-failure"] == {"verified": 1}
+    assert original.paired.favors is swapped.paired.favors is None
+    for result, delta in ((original, -0.5), (swapped, 0.5)):
+        assert next(e.delta for e in result.paired.effects if e.metric == "accuracy") == delta

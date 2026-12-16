@@ -96,6 +96,21 @@ The [control tests](../tests/test_qa_provider_trial.py) check the seeded title f
 ticket #4, a different ticket's title and an unavailable doctor. The last case
 has no product verdict. Unverified capabilities remain open until measured.
 
+Run `python3 scripts/qa_provider_trial.py evaluate --format json` to rehearse
+both arms offline and print aggregate scores and the future canary runbook.
+Detection counts confirmed defects over assigned defects. Unsupported findings
+count false alarms over assigned clean controls. False passes and false failures
+use only audited, independently ruled passes and failures respectively.
+Matched accuracy requires both product verdicts. A failed doctor still counts
+toward first returns as a missing return and appears in the cause comparison.
+
+The provider evaluator checks evidence among returned verdicts. The trial also
+counts reproducible evidence across **all** assignments and uses that stricter
+check for paired evidence comparisons. It requires an audited bundle, complete
+observations, a complete environment manifest with parity, and a verified reset
+of an isolated database. The [scoring tests](../tests/test_qa_provider_trial.py)
+cover missing evidence and an arm that always passes.
+
 ## How much QA traffic should we plan for?
 
 Before the first eligible job, record the UTC freeze time, both runners, rate
