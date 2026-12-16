@@ -1502,9 +1502,9 @@ def _randomized(seed=5979, *, prs=40, cursor_wrong=1.0):
 
 
 def test_paired_positive_control_finds_accuracy_difference_and_mirrors_under_relabel():
-    verdict = _paired(_pairs(20, cursor="FAIL"))
+    verdict = _paired(_pairs(40, cursor="FAIL"))
     assert (verdict.design, verdict.verdict, verdict.favors, verdict.reasons) == ("paired", "difference", CLAUDE, ())
-    mirrored = _paired(_pairs(20, cursor="FAIL"), left=CURSOR, right=CLAUDE)
+    mirrored = _paired(_pairs(40, cursor="FAIL"), left=CURSOR, right=CLAUDE)
     assert (mirrored.verdict, mirrored.favors) == ("difference", CLAUDE)
     assert mirrored.effects[0].delta == -verdict.effects[0].delta
     equal = _paired(_pairs(20), effect=0.2)
@@ -1512,10 +1512,10 @@ def test_paired_positive_control_finds_accuracy_difference_and_mirrors_under_rel
 
 
 def test_paired_provider_swaps_between_arms_cannot_change_the_verdict():
-    fixed = _paired(_pairs(20, cursor="FAIL"))
-    swapped = _paired(_pairs(20, cursor="FAIL", swap=True))
-    assert swapped == fixed
-    same_provider = [replace(c, runner=CLAUDE) for c in _pairs(20, cursor="FAIL")]
+    fixed = _paired(_pairs(40, cursor="FAIL"))
+    swapped = _paired(_pairs(40, cursor="FAIL", swap=True))
+    assert swapped == fixed and fixed.favors == CLAUDE
+    same_provider = [replace(c, runner=CLAUDE) for c in _pairs(40, cursor="FAIL")]
     assert _paired(same_provider).reasons == ("no-overlap",)
 
 
@@ -1530,14 +1530,14 @@ def test_paired_one_sided_traffic_and_two_blocked_arms_are_inconclusive():
 
 def test_paired_later_retries_cannot_supply_a_win():
     blocked = _pairs(20, cursor="BLOCKED", truth=None)
-    retried = _pairs(20, cursor="FAIL", attempt=2)
+    retried = _pairs(40, cursor="FAIL", attempt=2)
     assert _paired(blocked, retried).reasons == ("no-overlap",)
     counted = [replace(c, attempt=1) for c in retried]
     assert _paired(counted).favors == CLAUDE
 
 
 def test_paired_rulings_by_either_participant_cannot_supply_shared_truth():
-    rows = _pairs(20, cursor="FAIL", truth=None)
+    rows = _pairs(40, cursor="FAIL", truth=None)
     for judge in (CLAUDE, CURSOR):
         ruled = [replace(c, ruling="wrong", ruled_by=judge) if c.runner == CURSOR else c for c in rows]
         assert _paired(ruled).reasons == ("no-overlap",)
@@ -1546,7 +1546,7 @@ def test_paired_rulings_by_either_participant_cannot_supply_shared_truth():
 
 
 def test_paired_participant_ruling_keeps_the_independent_truth_it_travels_with():
-    rows = _pairs(20, cursor="FAIL", truth=None)
+    rows = _pairs(40, cursor="FAIL", truth=None)
     conflicting = [
         replace(c, truth_result="FAIL", ruling="wrong", ruled_by=CURSOR) if c.runner == CLAUDE
         else replace(c, truth_result="PASS")
@@ -1570,7 +1570,7 @@ def test_paired_ambiguous_truth_and_pr_clustered_precision_are_inconclusive():
 
 
 def test_unpaired_randomized_positive_control_and_equivalence(tmp_path):
-    verdict = _unpaired(tmp_path, *_randomized())
+    verdict = _unpaired(tmp_path, *_randomized(prs=90))
     assert (verdict.design, verdict.verdict, verdict.favors, verdict.reasons) == ("unpaired", "difference", CLAUDE, ())
     assert _unpaired(tmp_path, *_randomized(cursor_wrong=0), effect=0.25).verdict == "equivalent"
 
@@ -1640,8 +1640,8 @@ def test_unpaired_uneven_scenario_difficulty_never_decides_from_pooled_rate(tmp_
 
 
 def test_unpaired_fast_but_inaccurate_provider_cannot_win(tmp_path):
-    fast = [_assessment(f"fast-{pr}", pr=pr, runner=CURSOR, created=90, actual="FAIL") for pr in range(20)]
-    slow = [_assessment(f"slow-{pr}", pr=100 + pr, created=10) for pr in range(20)]
+    fast = [_assessment(f"fast-{pr}", pr=pr, runner=CURSOR, created=90, actual="FAIL") for pr in range(40)]
+    slow = [_assessment(f"slow-{pr}", pr=100 + pr, created=10) for pr in range(40)]
     report = _score(tmp_path, *fast, *slow)
     assert report.providers[CURSOR].p90_seconds < report.providers[CLAUDE].p50_seconds
     assert _unpaired(tmp_path, *fast, *slow).favors == CLAUDE
@@ -2061,3 +2061,284 @@ def test_cli_report_loaders_reject_malformed_rows():
                     attribution | {"observation": None}, attribution | {"extra": 1}):
         with pytest.raises(ValueError):
             evidence_from_rows([evidence | {"scenarios": {"qa-1": invalid}}])
+
+
+def test_non_provider_outcomes_separate_labels_from_provider_failures(tmp_path):
+    from lib.qa_provider_eval import provider_report
+
+    passed = _assessment("passed", pr=1)
+    blocked = _assessment("blocked", pr=2, result="BLOCKED")
+    blocked["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+    unreported = _assessment("unreported", pr=3)
+    unreported["qa_runs"].clear()
+    unreported["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=82)
+
+    cancel_no_lanes = _assessment("cancel-no-lanes", pr=4)
+    cancel_no_lanes["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_no_lanes["qa_lanes"].clear()
+
+    cancel_pending_head = _assessment("cancel-pending-head", pr=5)
+    cancel_pending_head["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_pending_head["qa_lanes"][0].pop("agent_id")
+    cancel_pending_head["qa_lanes"][0].update(state="cancelled", launch_called_at=None)
+
+    cancel_base_only = _assessment("cancel-base-only", pr=6)
+    cancel_base_only["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_base_only["qa_lanes"][0].update(kind="base-check", launch_called_at=81)
+
+    cancel_future_launch = _assessment("cancel-future-launch", pr=7)
+    cancel_future_launch["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_future_launch["qa_lanes"][0].pop("agent_id")
+    cancel_future_launch["qa_lanes"][0].update(state="cancelled", launch_called_at=105)
+
+    cancel_after_launch = _assessment("cancel-after-launch", pr=8)
+    cancel_after_launch["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+    cancel_after_launch["qa_lanes"][0].pop("agent_id")
+    cancel_after_launch["qa_lanes"][0].update(state="cancelled", launch_called_at=81)
+
+    cancel_after_accept = _assessment("cancel-after-accept", pr=9)
+    cancel_after_accept["qa_runs"][0].update(state="cancelled", result=None, reason="new-head")
+
+    samples = [
+        passed, blocked, unreported,
+        cancel_no_lanes, cancel_pending_head, cancel_base_only, cancel_future_launch,
+        cancel_after_launch, cancel_after_accept,
+    ]
+    rows = {key: [row for sample in samples for row in sample[key]] for key in samples[0]}
+    truth, evidence = rows.pop("truth"), rows.pop("evidence")
+    no_scenarios_run = {
+        "run_id": "run-no-scenarios", "repo": "org/app", "ticket_id": "10", "head": "a" * 40,
+        "round": 1, "attempt": 1, "scope": "none", "runner": CLAUDE, "arm": "primary",
+        "job_id": None, "state": "reported", "result": None, "reason": "qa-no-scenarios",
+        "started_at": 50, "finished_at": 50,
+    }
+    future_no_scenarios = dict(no_scenarios_run, run_id="run-future-no-scenarios", ticket_id="11",
+                               started_at=101, finished_at=101)
+    not_required = dict(no_scenarios_run, run_id="run-not-required", ticket_id="12", reason="qa-not-required")
+    rows["qa_runs"].extend([no_scenarios_run, future_no_scenarios, not_required])
+
+    path = fixture(tmp_path, **rows)
+    report = provider_report(
+        fixture=path, until=datetime.fromisoformat(UNTIL), limit=100,
+        min_useful_effect=0.1, evidence=evidence, truth=truth,
+    )
+    score = report.providers[CLAUDE]
+    assert (score.first_return.successes, score.first_return.total) == (1, 3)
+    assert (score.accuracy.successes, score.accuracy.total) == (1, 1)
+    assert report.excluded == {
+        "blocked": 1,
+        "cancelled": 2,
+        "cancelled-before-launch": 4,
+        "no-scenarios": 1,
+        "unreported": 1,
+    }
+    assert "unknown-assignment" not in report.excluded
+
+    from lib import telemetry
+
+    db_path = tmp_path / "outcomes.db"
+    make_db(db_path)
+    with closing(sqlite3.connect(db_path)) as db:
+        telemetry.ensure_table(db)
+        for sample in samples:
+            assignment = sample["jobs"][0]
+            job_row = dict(
+                assignment, dedupe_key=assignment["id"], recipient="qa", source_comment_id="private",
+                timeout_seconds=900, generation=1, last_activity_at=98,
+            )
+            vals = [json.dumps(v) if isinstance(v, dict) else v for v in job_row.values()]
+            db.execute(f"INSERT INTO jobs ({','.join(job_row)}) VALUES ({','.join('?' for _ in job_row)})", vals)
+            for run_row in sample["qa_runs"]:
+                full_run = dict(run_row, repo=assignment["repo"], ticket_id=assignment["ticket_id"], arm="primary")
+                db.execute(
+                    f"INSERT INTO qa_runs ({','.join(full_run)}) VALUES ({','.join('?' for _ in full_run)})",
+                    list(full_run.values()),
+                )
+            for lane_row in sample["qa_lanes"]:
+                full_lane = dict(
+                    lane_row, run_id="run-" + assignment["id"], lane_no=1,
+                    scenarios='["qa-1"]', commit_sha=assignment["head"], base_commit="b" * 40,
+                )
+                db.execute(
+                    f"INSERT INTO qa_lanes ({','.join(full_lane)}) VALUES ({','.join('?' for _ in full_lane)})",
+                    list(full_lane.values()),
+                )
+            usage = dict(
+                sample["job_telemetry"][0], bot="claude-bot", harness="claude",
+                repo=assignment["repo"], started_at=80, last_event_at=98, elapsed_seconds=18.0,
+                events=1, turns=1, tool_calls="{}", files_touched=0, commands=0, test_runs=0,
+                tokens_in=0, tokens_cached=0, tokens_out=0, steps="[]",
+            )
+            db.execute(
+                f"INSERT INTO job_telemetry ({','.join(usage)}) VALUES ({','.join('?' for _ in usage)})",
+                list(usage.values()),
+            )
+        for jobless in (no_scenarios_run, future_no_scenarios, not_required):
+            db.execute(
+                f"INSERT INTO qa_runs ({','.join(jobless)}) VALUES ({','.join('?' for _ in jobless)})",
+                list(jobless.values()),
+            )
+        db.commit()
+    before = db_path.read_bytes()
+    db_report = provider_report(
+        db=db_path, until=datetime.fromisoformat(UNTIL), limit=100,
+        min_useful_effect=0.1, evidence=evidence, truth=truth,
+    )
+    assert db_report == report
+    assert db_path.read_bytes() == before
+
+    scoped_none = _assessment("scoped-none", pr=13, scope="none")
+    scoped_none["qa_runs"][0].update(scope="none", result=None, reason="qa-no-scenarios")
+    scoped_none["qa_lanes"].clear()
+    scoped_report = _score(tmp_path, passed, scoped_none)
+    assert scoped_report.excluded == {"no-scenarios": 1}
+    assert (scoped_report.providers[CLAUDE].first_return.total, scoped_report.providers[CLAUDE].accuracy.total) == (1, 1)
+
+
+def test_graded_accuracy_stays_separate_from_reliability_when_rankings_diverge(tmp_path):
+    claude_samples = [
+        _assessment(f"claude-{i}", pr=i, runner=CLAUDE, result="PASS", actual="PASS" if i == 0 else "FAIL")
+        for i in range(4)
+    ]
+    extra = _case("qa-2", passes="Second scenario passes")
+    claude_samples[0]["jobs"][0]["detail"]["scenarios"].append(extra.id)
+    claude_samples[0]["jobs"][0]["detail"]["live"].append(extra.canonical_payload())
+    claude_samples[0]["evidence"][0].scenarios[extra.id] = "verified"
+    claude_samples[0]["truth"].append(
+        replace(claude_samples[0]["truth"][0], scenario_id=extra.id, case_hash=extra.fingerprint(), result="FAIL")
+    )
+    cursor_good = [
+        _assessment("cursor-0", pr=10, runner=CURSOR, result="PASS", actual="PASS"),
+        _assessment("cursor-1", pr=11, runner=CURSOR, result="FAIL", actual="FAIL"),
+    ]
+    cursor_failed = []
+    for i in range(2):
+        failed = _assessment(f"cursor-fail-{i}", pr=12 + i, runner=CURSOR, result="BLOCKED")
+        failed["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+        cursor_failed.append(failed)
+
+    report = _score(tmp_path, *claude_samples, *cursor_good, *cursor_failed)
+    claude, cursor = report.providers[CLAUDE], report.providers[CURSOR]
+    assert claude.first_return.rate == 1.0 and cursor.first_return.rate == 0.5
+    assert claude.first_return.rate > cursor.first_return.rate
+    assert claude.accuracy.rate == 0.2 and cursor.accuracy.rate == 1.0
+    assert cursor.accuracy.rate > claude.accuracy.rate
+    assert claude.evidence_valid.rate == 1.0 and cursor.evidence_valid.rate == 1.0
+    assert (claude.first_return.total, claude.evidence_valid.total) == (4, 4)
+    assert (claude.accuracy.successes, claude.accuracy.total) == (1, 5)
+    assert (cursor.accuracy.successes, cursor.accuracy.total) == (2, 2)
+
+
+def test_unpaired_verdict_guards_reliability_evidence_validity_and_uncertainty(tmp_path):
+    from lib.qa_audit import AskedScenario, audit
+    from lib.qa_provider_eval import compare_unpaired, provider_report
+
+    def eval_unpaired(samples, *, left=CLAUDE, right=CURSOR, effect=0.1):
+        inputs = _report_inputs(tmp_path, samples)
+        inputs["limit"] = max(200, len(samples))
+        return compare_unpaired(provider_report(**inputs, min_useful_effect=effect), left, right)
+
+    base = (
+        [_assessment(f"claude-{pr}", pr=pr, runner=CLAUDE, actual="PASS") for pr in range(40)]
+        + [_assessment(f"cursor-{pr}", pr=100 + pr, runner=CURSOR, actual="FAIL") for pr in range(40)]
+    )
+    ok = eval_unpaired(base)
+    assert (ok.design, ok.verdict, ok.favors, ok.reasons) == ("unpaired", "difference", CLAUDE, ())
+    mirrored = eval_unpaired(base, left=CURSOR, right=CLAUDE)
+    assert (mirrored.verdict, mirrored.favors, mirrored.reasons) == ("difference", CLAUDE, ())
+
+    blocked_claude = []
+    for pr in range(200, 220):
+        s = _assessment(f"claude-blocked-{pr}", pr=pr, runner=CLAUDE, result="BLOCKED")
+        s["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+        blocked_claude.append(s)
+    behind_rel = eval_unpaired(base + blocked_claude)
+    assert (behind_rel.verdict, behind_rel.favors, behind_rel.reasons) == ("inconclusive", None, ("first_return-behind",))
+    assert eval_unpaired(base + blocked_claude, left=CURSOR, right=CLAUDE).reasons == ("first_return-behind",)
+
+    blocked_both = []
+    for runner, offset in ((CLAUDE, 300), (CURSOR, 400)):
+        for pr in range(offset, offset + 15):
+            s = _assessment(f"{runner}-blocked-{pr}", pr=pr, runner=runner, result="BLOCKED")
+            s["qa_lanes"][0].update(state="timed-out", reason="no-result-in-time", launch_called_at=81)
+            blocked_both.append(s)
+    imprecise_rel = eval_unpaired(base + blocked_both)
+    assert (imprecise_rel.verdict, imprecise_rel.favors, imprecise_rel.reasons) == (
+        "inconclusive", None, ("first_return-imprecise",),
+    )
+
+    gaps = audit([], [AskedScenario("qa-1", "after", "output")], start_commit="a", current_head="a")
+    dirty_claude = []
+    for pr in range(500, 520):
+        s = _assessment(f"claude-dirty-{pr}", pr=pr, runner=CLAUDE)
+        s["evidence"][0] = replace(s["evidence"][0], audit=gaps)
+        s["truth"].clear()
+        dirty_claude.append(s)
+    behind_ev = eval_unpaired(base + dirty_claude)
+    assert (behind_ev.verdict, behind_ev.favors, behind_ev.reasons) == ("inconclusive", None, ("evidence_valid-behind",))
+    assert eval_unpaired(base + dirty_claude, left=CURSOR, right=CLAUDE).reasons == ("evidence_valid-behind",)
+
+    dirty_both = []
+    for runner, offset in ((CLAUDE, 600), (CURSOR, 700)):
+        for pr in range(offset, offset + 15):
+            s = _assessment(f"{runner}-dirty-{pr}", pr=pr, runner=runner)
+            s["evidence"][0] = replace(s["evidence"][0], audit=gaps)
+            s["truth"].clear()
+            dirty_both.append(s)
+    imprecise_ev = eval_unpaired(base + dirty_both)
+    assert (imprecise_ev.verdict, imprecise_ev.favors, imprecise_ev.reasons) == (
+        "inconclusive", None, ("evidence_valid-imprecise",),
+    )
+
+    small_imprecise = eval_unpaired(base[:20] + base[40:60])
+    assert small_imprecise.verdict == "inconclusive"
+    assert small_imprecise.favors is None
+    assert set(small_imprecise.reasons) == {"first_return-imprecise", "evidence_valid-imprecise"}
+
+
+def test_paired_verdict_guards_reliability_evidence_validity_and_uncertainty():
+    base = _pairs(40, cursor="FAIL")
+    ok = _paired(base)
+    assert (ok.design, ok.verdict, ok.favors, ok.reasons) == ("paired", "difference", CLAUDE, ())
+    mirrored = _paired(base, left=CURSOR, right=CLAUDE)
+    assert (mirrored.verdict, mirrored.favors, mirrored.reasons) == ("difference", CLAUDE, ())
+
+    blocked_claude = _pairs(20, claude="BLOCKED", cursor="PASS", truth=None, start=100)
+    behind_rel = _paired(base, blocked_claude)
+    assert (behind_rel.verdict, behind_rel.favors, behind_rel.reasons) == ("inconclusive", None, ("first_return-behind",))
+    assert _paired(base, blocked_claude, left=CURSOR, right=CLAUDE).reasons == ("first_return-behind",)
+
+    blocked_both = _pairs(15, claude="BLOCKED", cursor="BLOCKED", truth=None, start=200)
+    imprecise_rel = _paired(base, blocked_both)
+    assert (imprecise_rel.verdict, imprecise_rel.favors, imprecise_rel.reasons) == (
+        "inconclusive", None, ("first_return-imprecise",),
+    )
+
+    dirty_claude = [
+        replace(c, evidence_valid=False) if c.runner == CLAUDE and int(c.ticket_id) < 15 else c
+        for c in base
+    ]
+    behind_ev = _paired(dirty_claude)
+    assert (behind_ev.verdict, behind_ev.favors, behind_ev.reasons) == ("inconclusive", None, ("evidence_valid-behind",))
+    assert _paired(dirty_claude, left=CURSOR, right=CLAUDE).reasons == ("evidence_valid-behind",)
+
+    dirty_both = [replace(c, evidence_valid=False) if int(c.ticket_id) < 10 else c for c in base]
+    imprecise_ev = _paired(dirty_both)
+    assert (imprecise_ev.verdict, imprecise_ev.favors, imprecise_ev.reasons) == (
+        "inconclusive", None, ("evidence_valid-imprecise",),
+    )
+
+    unmeasured_ev = [replace(c, evidence_valid=None) for c in base]
+    assert _paired(unmeasured_ev).reasons == ("evidence_valid-unmeasured",)
+
+    zero_ev = [replace(c, evidence_valid=False) for c in base]
+    assert _paired(zero_ev).reasons == ("evidence_valid-invalid",)
+
+    small_imprecise = _paired(_pairs(20, cursor="FAIL"))
+    assert small_imprecise.verdict == "inconclusive"
+    assert small_imprecise.favors is None
+    assert set(small_imprecise.reasons) == {"first_return-imprecise", "evidence_valid-imprecise"}
+
+    cancelled = [replace(c, state="cancelled", result=None) for c in _pairs(20, truth=None, start=300)]
+    assert _paired(base, cancelled).favors == CLAUDE
+
