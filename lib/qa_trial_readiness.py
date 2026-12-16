@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import dataclasses
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
+from lib.factory_md import QA_RUNNERS
 from lib.qa_capabilities import APP_SERVICES, ARTIFACTS, BROWSER, DATASTORE, FIXTURES
+from lib.qa_env_manifest import COMPARABLE_RECEIPT_KEYS
 from lib.qa_trial_limits import MAX_ARM_TIMEOUT_SECONDS, MAX_BUNDLE_BYTES, MAX_RESULT_BYTES, TRIAL_PROVIDERS
+from lib.redact import redact
 
 MAX_TIMEOUT_SECONDS: int = MAX_ARM_TIMEOUT_SECONDS
 DEFAULT_MAX_AGE_SECONDS: float = 3600.0
@@ -24,6 +30,7 @@ __all__ = [
     "MAX_TIMEOUT_SECONDS",
     "PairReadinessReport",
     "REQUIRED_BROWSER_SIGNALS",
+    "REFUSAL_CODES",
     "REQUIRED_CAPABILITIES",
     "ReadinessRefusal",
     "ResetCheck",
@@ -31,6 +38,7 @@ __all__ = [
     "TrialLimits",
     "VALID_TARGETS",
     "WorkspacePaths",
+    "safe_reason",
 ]
 
 
@@ -129,3 +137,65 @@ class PairReadinessReport:
     fixture_digest: str | None = None
     providers: tuple[str, ...] = ()
     refusals: tuple[ReadinessRefusal, ...] = ()
+
+
+_TEMPLATES: Mapping[str, str] = MappingProxyType(
+    {
+        "missing_field": "{provider}: {field} is missing",
+        "invalid_field": "{provider}: {field} is not valid",
+        "stale_receipt": "{provider}: {field} is older than the allowed age",
+        "field_mismatch": "{provider}: {field} does not match the other arm",
+        "unhealthy_check": "{provider}: {field} did not pass",
+        "capability_unverified": "{provider}: {field} has no verified capability",
+        "invalid_provider": "{provider}: {field} names a provider outside the trial",
+        "simulated_or_unknown_receipt": "{provider}: {field} comes from a simulated or unknown receipt",
+        "shared_workspace": "{provider}: {field} is shared with the other arm",
+        "production_destination": "{provider}: {field} points at a production destination",
+        "reused_evidence_root": "{provider}: {field} reuses an existing evidence root",
+        "unverified_reset": "{provider}: {field} has no verified reset",
+        "blinding_violation": "{provider}: {field} breaks grader blinding",
+    }
+)
+REFUSAL_CODES: frozenset[str] = frozenset(_TEMPLATES)
+
+_NESTED: Mapping[str, type] = MappingProxyType(
+    {
+        "control": ControlSpec,
+        "browser": BrowserCheck,
+        "reset": ResetCheck,
+        "limits": TrialLimits,
+        "boot": CommandCheck,
+        "doctor": CommandCheck,
+        "evidence": EvidenceCheck,
+        "paths": WorkspacePaths,
+    }
+)
+_KNOWN_FIELDS: frozenset[str] = frozenset(
+    {
+        *(field.name for field in dataclasses.fields(ArmReadinessReceipt)),
+        *(f"{name}.{field.name}" for name, cls in _NESTED.items() for field in dataclasses.fields(cls)),
+        "env_manifest.origin",
+        *(f"env_manifest.{key}" for key in COMPARABLE_RECEIPT_KEYS),
+        "receipts",
+        "now",
+        "max_age_seconds",
+        "target",
+        "expected_providers",
+    }
+)
+_KNOWN_PROVIDERS: tuple[str, ...] = (*QA_RUNNERS, "pair")
+_HOME_PATH = re.compile(r"/(?:Users|home|root)/|~/")
+
+
+def _refusal(code: str, field: str, provider: str) -> ReadinessRefusal:
+    template = _TEMPLATES.get(code) if isinstance(code, str) else None
+    if template is None:
+        raise ValueError("unknown refusal code")
+    field = field if isinstance(field, str) and field in _KNOWN_FIELDS else "unknown_field"
+    provider = provider if isinstance(provider, str) and provider in _KNOWN_PROVIDERS else "unknown_provider"
+    reason = _HOME_PATH.sub("<path>/", redact(template.format(provider=provider, field=field)))
+    return ReadinessRefusal(code=code, field=field, provider=provider, reason=reason)
+
+
+def safe_reason(code: str, field: str, provider: str) -> str:
+    return _refusal(code, field, provider).reason
