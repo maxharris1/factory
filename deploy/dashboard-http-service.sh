@@ -44,11 +44,12 @@
 # reports. It says "no-op" only when verify reports the approved build current
 # and the app did not change meanwhile.
 # refresh returns 0 for a verified update or no-op, 3 for refusal before
-# writing, 1 for failure before replacement or after successful recovery,
-# and 6 if recovery failed. To reinstall an approved previous build, set
-# DASHBOARD_RELEASE_APP to the saved .previous file and supply its sha256.
-# Recovery rotates .previous only after verification and does not require
-# the QA detail route, which older handlers may lack.
+# writing (including a held lock on DASHBOARD_LIB_DIR), 1 for failure before
+# replacement or after successful recovery, and 6 if recovery failed. To
+# reinstall an approved previous build, set DASHBOARD_RELEASE_APP to the saved
+# .previous file and supply its sha256. Recovery rotates .previous only after
+# verification and does not require the QA detail route, which older handlers
+# may lack.
 #
 # Live means factory-dashboard-http.service is active, factory-dashboard.service
 # is not, and the tailnet address answers with Server: factory-dashboard.
@@ -819,9 +820,25 @@ restore_previous() {
     return 6
 }
 
+fail_before_swap() {
+    echo "refresh failed at $1: $2" >&2
+    echo "previous handler ${PF_INSTALLED:0:12} unchanged; ${HTTP_UNIT} not restarted" >&2
+}
+
 refresh() (
-    local approved="$1" previous backup staged= copy= restored= meta= step reason
+    local approved="$1" previous backup staged= copy= restored= meta= step reason lock= lock_dir
+    if lock_dir="$(real_dir "$LIB_DIR")" && { exec {lock}<"$lock_dir"; } 2>/dev/null; then
+        if ! flock -n "$lock"; then
+            preview_refuse lock "another refresh is running on ${lock_dir}" \
+                "wait for it to finish, then rerun refresh"
+            return 3
+        fi
+    fi
     refresh_preflight "$approved" || return
+    if [[ -z "$lock" ]]; then
+        preview_refuse lock "cannot lock ${PF_LIB}" "check read access to ${PF_LIB} and rerun refresh"
+        return 3
+    fi
     if [[ -n "$PF_CURRENT" ]]; then
         echo "no-op: verified current ${approved:0:12}"
         return 0
@@ -839,11 +856,11 @@ refresh() (
     trap 'rm -f -- "$staged" "$copy" "$restored" "$meta"' EXIT
     if ! stage_file staged "$PF_SOURCE" "$approved" ||
         ! meta="$(mktemp "${TMPDIR:-/tmp}/dashboard-release.XXXXXX")"; then
-        echo "refresh failed at stage: cannot prepare approved handler" >&2
+        fail_before_swap stage "cannot prepare approved handler"
         return 1
     fi
     if ! stage_file copy "$PF_DEST" "$PF_INSTALLED"; then
-        echo "refresh failed at backup: cannot copy ${PF_DEST}" >&2
+        fail_before_swap backup "cannot copy ${PF_DEST}"
         return 1
     fi
     backup="$previous"
@@ -851,18 +868,18 @@ refresh() (
         backup="$copy"
         PF_REQUIRE_DETAIL=
     elif ! mv -fT -- "$copy" "$backup" || ! handler_matches "$backup" "$PF_INSTALLED"; then
-        echo "refresh failed at backup: cannot save ${backup}" >&2
+        fail_before_swap backup "cannot save ${backup}"
         return 1
     fi
     if ! handler_matches "$PF_DEST" "$PF_INSTALLED"; then
-        echo "refresh failed at swap: ${PF_DEST} changed during staging" >&2
+        fail_before_swap swap "${PF_DEST} changed during staging"
         return 1
     fi
     if ! mv -fT -- "$staged" "$PF_DEST"; then
         step=swap
         reason="cannot replace ${PF_DEST}"
         if handler_matches "$PF_DEST" "$PF_INSTALLED"; then
-            echo "refresh failed at $step: $reason" >&2
+            fail_before_swap "$step" "$reason"
             return 1
         fi
     elif restart_and_verify "$approved"; then
