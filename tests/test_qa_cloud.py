@@ -10944,14 +10944,13 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
 
 @contextlib.contextmanager
 def _competing_writer(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    monkeypatch.setattr("lib.queue.BUSY_TIMEOUT_SECONDS", 0.05)
-    with closing(sqlite3.connect(lab.run.queue.path)) as writer:
+    with monkeypatch.context() as patch, closing(sqlite3.connect(lab.run.queue.path)) as writer:
+        patch.setattr("lib.queue.BUSY_TIMEOUT_SECONDS", 0.05)
         writer.execute("BEGIN IMMEDIATE")
         try:
             yield
         finally:
             writer.rollback()
-    monkeypatch.undo()
 
 
 def _deadline_events(lab: Lab) -> list[str]:
@@ -10970,7 +10969,7 @@ def _deadline_events(lab: Lab) -> list[str]:
         ("only_expiry", ["result=late +30s; bundle=late +30s"]),
         ("free", ["result=missing; bundle=missing"]),
         ("late7", ["result=unknown; bundle=unknown"]),
-        ("through_deadline", []),
+        ("through_deadline", ["result=timely -30s; bundle=timely -30s"]),
     ],
 )
 def test_lock(
@@ -10988,11 +10987,13 @@ def test_lock(
     prefix = "qa/factory/run-784-claude-cloud/lane-1/"
 
     if column == "through_deadline":
+        _poll_at(lab, started + 1760)
         lab.run.now[0] = started + 1770
         _upload_pass_bundle(lab, prefix)
-        for offset in (1790, 1800):
-            with _competing_writer(lab, monkeypatch):
-                _poll_at(lab, started + offset)
+        with _competing_writer(lab, monkeypatch):
+            _poll_at(lab, started + 1800)
+        assert not lane_dir(lab.root, REPO, "784", "run-784-claude-cloud", 1).exists()
+        assert not posts
     else:
         _poll_at(lab, started + 1790)
         assert not lab.storage.objects
@@ -11007,7 +11008,9 @@ def test_lock(
         _upload_pass_bundle(lab, prefix)
     if restart:
         lab.worker = lab.new_worker()
-    _poll_at(lab, max(lab.run.now[0], started + 1820))
+    _poll_at(lab, max(lab.run.now[0], started + (1830 if column == "through_deadline" else 1820)))
+    if column == "through_deadline":
+        assert posts and lab.run.now[0] == started + 1830
     lab.run.now[0] += 30
     lab.tick(2)
 
@@ -11028,7 +11031,13 @@ def test_lock(
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-@pytest.mark.parametrize("state", ["missing", "late", "unknown", "identity-changed", "vanished"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "missing", "late", "unknown", "identity-changed", "vanished",
+        "fetch-result-503", "confirm-list-503", "confirm-bad-etag", "vanished-relist-503",
+    ],
+)
 def test_deadline_evidence_diagnostics(tmp_path: Path, state: str) -> None:
     lab = Lab(tmp_path, lanes=1, gate="block")
     lab.enqueue(ids=1)
@@ -11041,20 +11050,36 @@ def test_deadline_evidence_diagnostics(tmp_path: Path, state: str) -> None:
         _upload_pass_bundle(lab, prefix)
     elif state == "unknown":
         lab.storage.fail.append(StorageError("HTTP 503"))
-    elif state in ("identity-changed", "vanished"):
+    elif state != "missing":
         lab.run.now[0] = start + 299
         _upload_pass_bundle(lab, prefix)
         fetch = lab.storage.fetch
+        list_objects = lab.storage.list_objects
+        listings: list[str] = []
 
         def overwrite(key: str, dest: Path, max_bytes: int) -> bool:
-            if key == prefix + BUNDLE_NAME and state == "vanished":
+            if key == prefix + RESULT_NAME and state == "fetch-result-503":
+                raise StorageError("HTTP 503")
+            if key == prefix + BUNDLE_NAME and state in ("vanished", "vanished-relist-503"):
                 lab.storage.objects.pop(key)
-            elif key == prefix + BUNDLE_NAME:
+            elif key == prefix + BUNDLE_NAME and state == "identity-changed":
                 lab.storage.objects[key] += b"\0"
                 lab.storage.stamp(key, start + 299)
             return fetch(key, dest, max_bytes)
 
+        def relist(listed_prefix: str) -> list[StoredObject]:
+            listings.append(listed_prefix)
+            objects = list_objects(listed_prefix)
+            if len(listings) == 2 and state == "confirm-list-503":
+                raise StorageError("HTTP 503")
+            if len(listings) == 2 and state == "confirm-bad-etag":
+                return [replace(obj, etag="") for obj in objects]
+            if len(listings) == 3 and state == "vanished-relist-503":
+                raise StorageError("HTTP 503")
+            return objects
+
         lab.storage.fetch = overwrite
+        lab.storage.list_objects = relist
     _poll_at(lab, start + 330)
     lab.tick(3)
 
@@ -11064,6 +11089,10 @@ def test_deadline_evidence_diagnostics(tmp_path: Path, state: str) -> None:
         "unknown": "result=unknown; bundle=unknown",
         "identity-changed": "result=timely -1s; bundle=identity-changed -1s",
         "vanished": "result=timely -1s; bundle=identity-changed -1s",
+        "fetch-result-503": "result=unknown; bundle=unknown",
+        "confirm-list-503": "result=unknown; bundle=unknown",
+        "confirm-bad-etag": "result=unknown; bundle=unknown",
+        "vanished-relist-503": "result=timely -1s; bundle=unknown",
     }[state]
     [(event,)] = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-deadline-evidence'")
     [(lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes")
@@ -11071,6 +11100,45 @@ def test_deadline_evidence_diagnostics(tmp_path: Path, state: str) -> None:
     assert "qa/" not in event and SIGNATURE not in event
     assert lab.header()["result"] == "BLOCKED"
     assert len(lab.launched()) == 1
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_locked_deadline_evidence_write_keeps_the_refusal_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    lab.run.now[0] = start + 299
+    _upload_pass_bundle(lab, prefix)
+    lab.storage.objects[prefix + BUNDLE_NAME] = b"not a tarball"
+    from lib import qa_cloud
+
+    record = qa_cloud.record_job_event
+
+    def record_while_locked(connection: sqlite3.Connection, job_id: int, event: str, *args: object) -> None:
+        if event != "qa-deadline-evidence":
+            return record(connection, job_id, event, *args)
+        with closing(sqlite3.connect(lab.run.queue.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                return record(connection, job_id, event, *args)
+            finally:
+                writer.rollback()
+
+    with monkeypatch.context() as patch:
+        patch.setattr("lib.queue.BUSY_TIMEOUT_SECONDS", 0.05)
+        patch.setattr(qa_cloud, "record_job_event", record_while_locked)
+        _poll_at(lab, start + 300)
+    lab.tick(3)
+
+    assert [row[3:5] for row in lab.lanes()] == [("dropped", "evidence-refused"), ("reported", None)]
+    assert lab.header()["result"] == "PASS"
+    assert len(lab.launched()) == 2
+    assert any("qa-deadline-evidence" in line and "database is locked" in line for line in lab.logs)
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)

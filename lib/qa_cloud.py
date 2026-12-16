@@ -907,9 +907,10 @@ def _deadline(plan: RunPlan, row: LaneRow) -> float:
     return row.started_at + plan.qa.timeout_minutes * 60
 
 
-def _deadline_evidence(listed: list[dict[str, Arrival]], deadline: float) -> str:
+def _deadline_evidence(listed: list[dict[str, Arrival]], deadline: float, unconfirmed: set[str]) -> str:
     """Per component: `<name>=<state> [<offset>s]`; `identity-changed` means a later listing
-    no longer matches the first timely version."""
+    no longer matches the first timely version, and `unknown` means no listing or a timely
+    version a storage error left unconfirmed."""
     parts = []
     for name, label in ((RESULT_NAME, "result"), (BUNDLE_NAME, "bundle")):
         if not listed:
@@ -917,6 +918,9 @@ def _deadline_evidence(listed: list[dict[str, Arrival]], deadline: float) -> str
             continue
         first = listed[0][name]
         changed = first.state == "timely" and any(later[name] != first for later in listed[1:])
+        if first.state == "timely" and not changed and name in unconfirmed:
+            parts.append(f"{label}=unknown")
+            continue
         state = "identity-changed" if changed else first.state
         if first.version is not None:
             state += f" {round(first.version.modified.timestamp() - deadline):+d}s"
@@ -2839,6 +2843,7 @@ class QaWorker:
         result_at: float | None = None
         parsed_result: dict | None = None
         listed: list[dict[str, Arrival]] = []
+        unconfirmed: set[str] = set()
 
         def timely_versions() -> dict[str, StoredObject]:
             prefix = lane_prefix(plan.repo, row.run_id, row.lane_no)
@@ -2868,10 +2873,12 @@ class QaWorker:
                 versions=timely_versions() if deadline else None, confirm=timely_versions if deadline else None,
             )
         except (EvidenceRefused, StorageError) as exc:
-            if deadline and isinstance(exc, StorageError) and listed:
-                # A version that vanished before its fetch shows only in a fresh listing.
-                with suppress(StorageError):
-                    timely_versions()
+            if deadline and isinstance(exc, StorageError):
+                unconfirmed.update((BUNDLE_NAME,) if result_at is not None else (RESULT_NAME, BUNDLE_NAME))
+                if listed:
+                    # A version that vanished before its fetch shows only in a fresh listing.
+                    with suppress(StorageError):
+                        timely_versions()
             if result_at is not None:
                 self._progress(row, Milestone.CHECKPOINT, result_at)
                 if deadline and isinstance(exc, StorageError) and parsed_result is not None:
@@ -2888,9 +2895,13 @@ class QaWorker:
             raise
         finally:
             if deadline:
-                detail = f"lane {row.lane_no} ({row.lane_id}): {_deadline_evidence(listed, _deadline(plan, row))}"
-                with self.queue.connect() as connection:
-                    record_job_event(connection, row.job_id, "qa-deadline-evidence", detail, self.queue.now())
+                evidence = _deadline_evidence(listed, _deadline(plan, row), unconfirmed)
+                detail = f"lane {row.lane_no} ({row.lane_id}): {evidence}"
+                try:
+                    with self.queue.connect() as connection:
+                        record_job_event(connection, row.job_id, "qa-deadline-evidence", detail, self.queue.now())
+                except sqlite3.Error as error:
+                    self.log(f"qa lane {row.lane_no} of {row.run_id}: qa-deadline-evidence not recorded: {error}")
 
     def _drop(self, row: LaneRow, reason: str, *, stop: bool = True) -> None:
         self._finish_telemetry(row)
