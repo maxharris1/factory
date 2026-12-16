@@ -50,7 +50,7 @@ from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, Arrival, EvidenceRefused, PendingBundle, collect, judge_arrivals, lane_dir,
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
-from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ProgressRecorder, diagnose
+from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ProgressRecorder, StopReply, diagnose
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
 )
@@ -1527,9 +1527,41 @@ class QaWorker:
         with self.queue.connect() as connection:
             ensure_qa_lanes(connection)
 
+    def _note_progress_error(self, row: LaneRow, exc: Exception) -> None:
+        if row.lane_id not in self._progress_errors:
+            self._progress_errors.add(row.lane_id)
+            self.log(f"qa progress: {type(exc).__name__}")
+
+    def _read_stop_reply(self, row: LaneRow) -> StopReply | None:
+        if (
+            row.runner == LOCAL_DOCKER_RUNNER
+            or self.progress is None
+            or isinstance(self.progress, _ProgressDefault)
+            or not row.agent_id
+        ):
+            return None
+        reader = getattr(self.runners.get(row.runner), "stop_reply", None)
+        if not callable(reader):
+            return None
+        try:
+            reply = reader(row.agent_id)
+        except Exception as exc:
+            with self._progress_lock:
+                self._note_progress_error(row, exc)
+            return None
+        return reply if isinstance(reply, StopReply) else None
+
+    def _record_stop_reply(self, row: LaneRow, before: StopReply | None, after: StopReply | None) -> None:
+        if after is None:
+            return
+        repeat = after == before
+        reply = after if repeat else StopReply(after.reply_class, self.queue.now())
+        self._progress(row, stop_reply=reply, stop_reply_repeat=repeat)
+
     def _progress(
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
         *, unavailable: bool = False, pool_member: str | None = None,
+        stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1544,7 +1576,13 @@ class QaWorker:
                     collecting and not self._progress_only() and hasattr(self.runners.get(row.runner), "activity")
                 )
                 observer = "available" if collecting else "unavailable"
-                if unavailable or (milestone is None and not collecting):
+                if stop_reply is not None:
+                    result = recorder.record_stop_reply(
+                        attempt, stop_reply, repeat=stop_reply_repeat, activity_observable=observable,
+                        observer=observer, launch_called_at=row.launch_called_at,
+                        started_at=row.started_at, agent_id=row.agent_id,
+                    )
+                elif unavailable or (milestone is None and not collecting):
                     result = recorder.mark_unavailable(
                         attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
                         started_at=row.started_at, agent_id=row.agent_id,
@@ -1565,9 +1603,7 @@ class QaWorker:
                     raise TypeError(f"expected LaneProgress, got {type(result).__name__}")
                 return result
             except Exception as exc:
-                if row.lane_id not in self._progress_errors:
-                    self._progress_errors.add(row.lane_id)
-                    self.log(f"qa progress: {type(exc).__name__}")
+                self._note_progress_error(row, exc)
                 return None
 
     def _log_stall(self, row: LaneRow) -> None:
@@ -2264,11 +2300,14 @@ class QaWorker:
             return self._retry_timeout_stop(repo, row, previous)
         self._finish_telemetry(row)
         self._mark_timeout_stop_unconfirmed(row, "unread")
+        before = self._read_stop_reply(row)
         try:
             self.runners[row.runner].stop(row.agent_id)
         except Exception as exc:
+            self._record_stop_reply(row, before, self._read_stop_reply(row))
             self._record_stop_unconfirmed(row, exc, repo=repo, attempts=1)
             return False
+        self._record_stop_reply(row, before, self._read_stop_reply(row))
         return True
 
     def _retry_timeout_stop(self, repo: str, row: LaneRow, observed: str) -> bool:
@@ -2283,11 +2322,14 @@ class QaWorker:
         if attempts >= STOP_RETRY_BUDGET and now < last + BACKOFF_SECONDS:
             self._stop_retry_at[row.lane_id] = last + BACKOFF_SECONDS
             return False
+        before = self._read_stop_reply(row)
         try:
             self.runners[row.runner].stop(row.agent_id)
         except Exception as exc:
+            self._record_stop_reply(row, before, self._read_stop_reply(row))
             self._record_stop_unconfirmed(row, exc, repo=repo, attempts=attempts + 1)
             return False
+        self._record_stop_reply(row, before, self._read_stop_reply(row))
         detail = f"lane {row.lane_no} ({row.lane_id}): {observed}"
         with self.queue.connect() as connection:
             now = self.queue.now()

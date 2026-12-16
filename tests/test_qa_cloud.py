@@ -217,7 +217,12 @@ def _backend() -> str:
 class ClaudeCloudCliAdapter:
     """Drives the real ClaudeCloudRunner against a fake `claude` CLI executable on PATH."""
 
-    def __init__(self, tmp_path: Path, source: Path) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        source: Path,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         self.name = "claude-cloud"
         self.launched: list[Lane] = []
         self.launch_errors: list[BaseException] = []
@@ -236,6 +241,12 @@ class ClaudeCloudCliAdapter:
             **_GIT_ENV,
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         }
+        runner_kwargs: dict[str, Any] = {
+            "home": tmp_path / "claude-home",
+            "environ": env,
+        }
+        if clock is not None:
+            runner_kwargs["clock"] = clock
         self._runner = ClaudeCloudRunner(
             ClaudeCloudConfig(
                 config_dir=self._config_dir,
@@ -245,8 +256,7 @@ class ClaudeCloudCliAdapter:
                 repo_url_template=str(source),
                 environments={"full-stack": "ccpool_full_stack"},
             ),
-            home=tmp_path / "claude-home",
-            environ=env,
+            **runner_kwargs,
         )
 
     @property
@@ -300,6 +310,9 @@ class ClaudeCloudCliAdapter:
                 "Error: ECONNRESET connection reset by peer\n", encoding="utf-8"
             )
         self._runner.stop(agent_id)
+
+    def stop_reply(self, agent_id: str) -> qa_lane_progress.StopReply | None:
+        return self._runner.stop_reply(agent_id)
 
     def end(self, agent_id: str) -> None:
         # Claude Code 2.1.322 has no non-interactive cloud status CLI command (#780),

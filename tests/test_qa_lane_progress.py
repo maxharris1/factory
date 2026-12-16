@@ -5,6 +5,7 @@ import errno
 import json
 import math
 import stat
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -16,23 +17,38 @@ from lib.handoff import parse_comment
 from lib.qa_cloud import Detail, LaneRow, decide
 from lib.qa_lane_diagnosis import RunnerDiagnosis, build_diagnosis, load_progress, render_text, report_to_dict
 from lib.qa_lane_progress import (
+    CONFIRMED_STOP_REPLY_CLASSES,
     LEGACY_SERIALIZED_KEYS,
     SERIALIZED_KEYS,
+    STOP_KEYS,
+    STOP_REPLY_CLASSES,
     Attempt,
     Diagnosis,
     LaneProgress,
     Milestone,
     ProgressRecorder,
+    StopReply,
+    StopReplyClass,
     diagnose,
     observe,
+    observe_stop_reply,
     parse_observer_field,
+    parse_stop_reply_fields,
 )
 from lib.qa_runners import ActivityEntry, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners import _claude_cloud_exec, claude_cloud
 from scripts import qa_replay_readiness as readiness
 from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError, lane_prefix
 from tests.qa_support import REPO, SIGNATURE, STORE
-from tests.test_qa_cloud import STREAM_SECRET, Activity, Lab, lane_telemetry, replay_root
+from tests.test_qa_cloud import (
+    _GIT_ENV,
+    STREAM_SECRET,
+    Activity,
+    ClaudeCloudCliAdapter,
+    Lab,
+    lane_telemetry,
+    replay_root,
+)
 from tests.test_qa_cloud_checkpoints import note, png
 
 __all__ = ["replay_root"]
@@ -579,6 +595,11 @@ def test_observer_is_sticky(tmp_path: Path) -> None:
     assert json.loads(recorder.path_for(same_ms_attempt).read_text(encoding="utf-8"))["observer"] == "unavailable"
 
 
+def _saved_path(lab: Lab, lane: int = 1) -> Path:
+    [identity] = lab.run.rows("SELECT lane_id, run_id, attempt, runner FROM qa_lanes WHERE lane_no = ?", lane)
+    return ProgressRecorder(lab.run.queue.path.parent / "qa-progress").path_for(Attempt(*identity))
+
+
 def _saved(lab: Lab, lane: int = 1) -> LaneProgress:
     [identity] = lab.run.rows("SELECT lane_id, run_id, attempt, runner FROM qa_lanes WHERE lane_no = ?", lane)
     recorder = ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
@@ -909,6 +930,12 @@ class _FailingRecorder:
         self._fail()
 
     def record(self, *args: object, **kwargs: object) -> NoReturn:
+        self._fail()
+
+    def record_stop_reply(self, *args: object, **kwargs: object) -> NoReturn:
+        self._fail()
+
+    def mark_unavailable(self, *args: object, **kwargs: object) -> NoReturn:
         self._fail()
 
     def save(self, *args: object, **kwargs: object) -> NoReturn:
@@ -1716,13 +1743,14 @@ def test_legacy_and_current_progress_still_parse(tmp_path: Path) -> None:
     }
     assert set(base_payload.keys()) == LEGACY_SERIALIZED_KEYS
 
-    cases: list[tuple[str, dict[str, object], str | None, str | None, int]] = [
-        ("legacy", dict(base_payload), None, None, 0),
-        ("observer", {**base_payload, "observer": "unavailable"}, "unavailable", None, 1),
+    cases: list[tuple[str, dict[str, object], str | None, str | None, StopReply | None, int]] = [
+        ("legacy", dict(base_payload), None, None, None, 0),
+        ("observer", {**base_payload, "observer": "unavailable"}, "unavailable", None, None, 1),
         (
             "current",
             {**base_payload, "observer": "unavailable", "activity_observable": False},
             "unavailable",
+            None,
             None,
             1,
         ),
@@ -1731,6 +1759,7 @@ def test_legacy_and_current_progress_still_parse(tmp_path: Path) -> None:
             {**base_payload, "observer": "unavailable", "activity_observable": False, "pool_member": label},
             "unavailable",
             label,
+            None,
             1,
         ),
         (
@@ -1738,12 +1767,42 @@ def test_legacy_and_current_progress_still_parse(tmp_path: Path) -> None:
             {**base_payload, "observer": "unavailable", "activity_observable": False, "pool_member": "syn-member-a"},
             "unavailable",
             None,
+            None,
+            1,
+        ),
+        (
+            "stop-10",
+            {
+                **base_payload,
+                "observer": "unavailable",
+                "activity_observable": False,
+                "stop_reply": "already-ended",
+                "stop_observed_at": 321.5,
+            },
+            "unavailable",
+            None,
+            StopReply("already-ended", 321.5),
+            1,
+        ),
+        (
+            "pool-and-stop-11",
+            {
+                **base_payload,
+                "observer": "unavailable",
+                "activity_observable": False,
+                "pool_member": label,
+                "stop_reply": "missing-session",
+                "stop_observed_at": 456.25,
+            },
+            "unavailable",
+            label,
+            StopReply("missing-session", 456.25),
             1,
         ),
     ]
     attempt = _attempt(lane_id="lane-compat", runner="claude-cloud")
 
-    for name, payload, expected_observer, expected_pool_member, expected_unavail_count in cases:
+    for name, payload, expected_observer, expected_pool_member, expected_stop, expected_unavail_count in cases:
         case_dir = tmp_path / name
         case_dir.mkdir()
         recorder = ProgressRecorder(case_dir)
@@ -1753,11 +1812,24 @@ def test_legacy_and_current_progress_still_parse(tmp_path: Path) -> None:
         assert err is None, name
         assert observer == expected_observer, name
 
+        parsed_stop, stop_err = parse_stop_reply_fields(payload)
+        assert stop_err is None, name
+        assert parsed_stop == expected_stop, name
+
         loaded = recorder.load(attempt, activity_observable=False)
         assert loaded.reached is Milestone.RUNNER_ACCEPTED, name
         assert loaded.observed == {Milestone.RUNNER_ACCEPTED: 15.0}, name
         assert loaded.observer == expected_observer, name
         assert loaded.pool_member == expected_pool_member, name
+        assert loaded.stop == expected_stop, name
+
+        diag = diagnose(loaded)
+        if expected_stop is None:
+            assert diag.stop_reply == "unknown", name
+            assert diag.stop_observed_at is None, name
+        else:
+            assert diag.stop_reply == expected_stop.reply_class, name
+            assert diag.stop_observed_at == expected_stop.observed_at, name
 
         diag_entry = qa_lane_diagnosis._parse_progress_record(payload)
         assert diag_entry is not None, name
@@ -1767,6 +1839,91 @@ def test_legacy_and_current_progress_still_parse(tmp_path: Path) -> None:
 
         counts = readiness._count_unavailable_progress(case_dir)
         assert counts["claude-cloud"] == expected_unavail_count, name
+
+    malformed_stop_cases: list[tuple[str, dict[str, object]]] = [
+        (
+            "only-stop-reply",
+            {**base_payload, "observer": "unavailable", "activity_observable": False, "stop_reply": "acknowledged"},
+        ),
+        (
+            "only-stop-time",
+            {**base_payload, "observer": "unavailable", "activity_observable": False, "stop_observed_at": 100.0},
+        ),
+        (
+            "invalid-stop-class",
+            {
+                **base_payload,
+                "observer": "unavailable",
+                "activity_observable": False,
+                "stop_reply": "bogus",
+                "stop_observed_at": 100.0,
+            },
+        ),
+        (
+            "null-stop-class",
+            {
+                **base_payload,
+                "observer": "unavailable",
+                "activity_observable": False,
+                "stop_reply": None,
+                "stop_observed_at": 100.0,
+            },
+        ),
+        (
+            "bool-stop-time",
+            {
+                **base_payload,
+                "observer": "unavailable",
+                "activity_observable": False,
+                "stop_reply": "acknowledged",
+                "stop_observed_at": True,
+            },
+        ),
+        (
+            "null-stop-time",
+            {
+                **base_payload,
+                "observer": "unavailable",
+                "activity_observable": False,
+                "stop_reply": "acknowledged",
+                "stop_observed_at": None,
+            },
+        ),
+        (
+            "nan-stop-time",
+            {
+                **base_payload,
+                "observer": "unavailable",
+                "activity_observable": False,
+                "stop_reply": "acknowledged",
+                "stop_observed_at": float("nan"),
+            },
+        ),
+        (
+            "inf-stop-time",
+            {
+                **base_payload,
+                "observer": "unavailable",
+                "activity_observable": False,
+                "stop_reply": "acknowledged",
+                "stop_observed_at": float("inf"),
+            },
+        ),
+    ]
+    for name, payload in malformed_stop_cases:
+        parsed_stop, stop_err = parse_stop_reply_fields(payload)
+        assert parsed_stop is None, name
+        assert stop_err is not None, name
+        _, obs_err = parse_observer_field(payload)
+        assert obs_err is not None, name
+        assert qa_lane_diagnosis._parse_progress_record(payload) is None, name
+        if name not in ("nan-stop-time", "inf-stop-time"):
+            bad_dir = tmp_path / name
+            bad_dir.mkdir()
+            recorder = ProgressRecorder(bad_dir)
+            recorder.path_for(attempt).write_text(json.dumps(payload), encoding="utf-8")
+            assert recorder.load(attempt).reached is None, name
+            assert readiness._count_unavailable_progress(bad_dir)["claude-cloud"] == 0, name
 
     unknown_dir = tmp_path / "unknown-extra"
     unknown_dir.mkdir()
@@ -1788,3 +1945,465 @@ def test_legacy_and_current_progress_still_parse(tmp_path: Path) -> None:
 
 def test_pool_member_pattern_matches_runner() -> None:
     assert qa_lane_progress.POOL_MEMBER.pattern == _claude_cloud_exec.POOL_MEMBER.pattern
+
+
+def _make_git_source(base: Path) -> Path:
+    source = base / "claude-source"
+    if not source.exists():
+        subprocess.run(["git", "init", "-b", "main", str(source)], env=_GIT_ENV, check=True, capture_output=True, text=True)
+        (source / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=source, env=_GIT_ENV, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "commit", "-m", "base"], cwd=source, env=_GIT_ENV, check=True, capture_output=True, text=True)
+    return source
+
+
+def _silent_claude_cli_lab(
+    tmp_path: Path,
+    *,
+    adapter_clock: list[float] | None = None,
+) -> tuple[Lab, ClaudeCloudCliAdapter]:
+    source = _make_git_source(tmp_path)
+    clock_box = adapter_clock if adapter_clock is not None else [5000.0]
+    adapter = ClaudeCloudCliAdapter(tmp_path / "cli", source, clock=lambda: clock_box[0])
+    lab = _running(tmp_path / "lab", "claude-cloud")
+    lab.fakes["claude-cloud"] = adapter
+    return lab, adapter
+
+
+def _set_claude_stop_reply(adapter: ClaudeCloudCliAdapter, agent_id: str, reply_class: StopReplyClass) -> None:
+    err_path = adapter._state / "next_stop_err"
+    if reply_class == "acknowledged":
+        err_path.unlink(missing_ok=True)
+    elif reply_class == "already-ended":
+        err_path.write_text(f"Error: session {agent_id} has already ended\n", encoding="utf-8")
+    elif reply_class == "missing-session":
+        err_path.write_text(f"Error: session {agent_id} not found\n", encoding="utf-8")
+    elif reply_class == "refused":
+        err_path.write_text("Error: stop refused: permission denied\n", encoding="utf-8")
+    elif reply_class == "unknown":
+        err_path.write_text("Error: ECONNRESET connection reset by peer\n", encoding="utf-8")
+    else:
+        raise AssertionError(f"unexpected reply_class: {reply_class}")
+
+
+@pytest.mark.parametrize("reply_class", STOP_REPLY_CLASSES)
+def test_stop_reply_diagnosis_preserves_class_and_time(tmp_path: Path, reply_class: StopReplyClass) -> None:
+    attempt = _attempt(lane_id=f"lane-stop-{reply_class}", runner="claude-cloud")
+    initial = LaneProgress(attempt=attempt, reached=Milestone.RUNNER_ACCEPTED, observed={Milestone.RUNNER_ACCEPTED: 10.0})
+    assert diagnose(initial).stop_reply == "unknown"
+    assert diagnose(initial).stop_observed_at is None
+
+    reply = StopReply(reply_class, 315.25)
+    other_attempt = _attempt(lane_id=attempt.lane_id, attempt=2, runner="claude-cloud")
+    assert observe_stop_reply(initial, other_attempt, reply) == initial
+
+    observed = observe_stop_reply(initial, attempt, reply)
+    diag = diagnose(observed)
+    assert diag.stop_reply == reply_class
+    assert diag.stop_observed_at == 315.25
+    assert diag.stage == "accepted-without-activity"
+
+    recorder = ProgressRecorder(tmp_path)
+    saved = recorder.record_stop_reply(
+        attempt,
+        reply,
+        activity_observable=False,
+        observer="unavailable",
+        launch_called_at=5.0,
+        started_at=10.0,
+        agent_id="session_qa_1",
+    )
+    assert saved.stop == reply
+    raw = json.loads(recorder.path_for(attempt).read_text(encoding="utf-8"))
+    assert set(raw.keys()) == SERIALIZED_KEYS | STOP_KEYS
+    assert raw["stop_reply"] == reply_class
+    assert raw["stop_observed_at"] == 315.25
+
+    reloaded = recorder.load(attempt, activity_observable=False, observer="available")
+    assert reloaded == saved
+    reloaded_diag = diagnose(reloaded)
+    assert reloaded_diag.stop_reply == reply_class
+    assert reloaded_diag.stop_observed_at == 315.25
+
+
+def test_confirmed_stop_reply_is_immutable(tmp_path: Path) -> None:
+    for confirmed in sorted(CONFIRMED_STOP_REPLY_CLASSES):
+        attempt = _attempt(lane_id=f"lane-immut-{confirmed}", runner="claude-cloud")
+        recorder = ProgressRecorder(tmp_path / confirmed)
+        first = StopReply(confirmed, 100.0)
+        saved = recorder.record_stop_reply(
+            attempt,
+            first,
+            activity_observable=False,
+            observer="unavailable",
+            launch_called_at=1.0,
+            started_at=2.0,
+            agent_id="session_qa_1",
+        )
+        path = recorder.path_for(attempt)
+        bytes_before = path.read_bytes()
+        stat_before = path.stat()
+
+        other_confirmed = next(cls for cls in sorted(CONFIRMED_STOP_REPLY_CLASSES) if cls != confirmed)
+        for incoming in (
+            StopReply(confirmed, 200.0),
+            StopReply(other_confirmed, 250.0),
+            StopReply("refused", 300.0),
+            StopReply("unknown", 350.0),
+        ):
+            updated = recorder.record_stop_reply(
+                attempt,
+                incoming,
+                activity_observable=False,
+                observer="unavailable",
+                launch_called_at=1.0,
+                started_at=2.0,
+                agent_id="session_qa_1",
+            )
+            assert updated == saved
+            assert updated.stop == first
+            assert path.read_bytes() == bytes_before
+            assert path.stat().st_ino == stat_before.st_ino
+            assert path.stat().st_mtime_ns == stat_before.st_mtime_ns
+
+    refusal_attempt = _attempt(lane_id="lane-refusal-sticky", runner="claude-cloud")
+    recorder = ProgressRecorder(tmp_path / "refusal")
+    refused_1 = StopReply("refused", 110.0)
+    recorder.record_stop_reply(refusal_attempt, refused_1)
+    path = recorder.path_for(refusal_attempt)
+    ino_refused = path.stat().st_ino
+
+    after_unknown = recorder.record_stop_reply(refusal_attempt, StopReply("unknown", 150.0))
+    assert after_unknown.stop == refused_1
+    assert path.stat().st_ino == ino_refused
+
+    refused_2 = StopReply("refused", 180.0)
+    after_refused_2 = recorder.record_stop_reply(refusal_attempt, refused_2)
+    assert after_refused_2.stop == refused_2
+
+    confirmed_after = StopReply("acknowledged", 210.0)
+    after_confirmed = recorder.record_stop_reply(refusal_attempt, confirmed_after)
+    assert after_confirmed.stop == confirmed_after
+
+    unknown_attempt = _attempt(lane_id="lane-unknown-upgraded", runner="claude-cloud")
+    recorder.record_stop_reply(unknown_attempt, StopReply("unknown", 50.0))
+    upgraded = recorder.record_stop_reply(unknown_attempt, StopReply("refused", 60.0))
+    assert upgraded.stop == StopReply("refused", 60.0)
+
+
+def test_non_confirmed_stop_reply_rejects_older_and_repeat(tmp_path: Path) -> None:
+    for reply_class in ("refused", "unknown"):
+        attempt = _attempt(lane_id=f"lane-non-confirmed-{reply_class}", runner="claude-cloud")
+        recorder = ProgressRecorder(tmp_path / reply_class)
+        first = StopReply(reply_class, 180.0)
+        saved = recorder.record_stop_reply(attempt, first)
+        path = recorder.path_for(attempt)
+        bytes_before = path.read_bytes()
+        stat_before = path.stat()
+
+        for incoming, is_repeat in (
+            (StopReply(reply_class, 110.0), False),
+            (StopReply(reply_class, 180.0), False),
+            (StopReply(reply_class, 8000.0), True),
+            (StopReply(reply_class, 110.0), True),
+        ):
+            assert observe_stop_reply(saved, attempt, incoming, repeat=is_repeat) == saved
+            updated = recorder.record_stop_reply(attempt, incoming, repeat=is_repeat)
+            assert updated == saved
+            assert updated.stop == first
+            assert path.read_bytes() == bytes_before
+            assert path.stat().st_ino == stat_before.st_ino
+            assert path.stat().st_mtime_ns == stat_before.st_mtime_ns
+
+    empty_attempt = _attempt(lane_id="lane-repeat-recover-empty", runner="claude-cloud")
+    empty_recorder = ProgressRecorder(tmp_path / "recover-empty")
+    recovered = empty_recorder.record_stop_reply(empty_attempt, StopReply("refused", 7000.0), repeat=True)
+    assert recovered.stop == StopReply("refused", 7000.0)
+
+    upgrade_attempt = _attempt(lane_id="lane-repeat-upgrade", runner="claude-cloud")
+    upgrade_recorder = ProgressRecorder(tmp_path / "repeat-upgrade")
+    upgrade_recorder.record_stop_reply(upgrade_attempt, StopReply("unknown", 1330.0))
+    upgraded_refused = upgrade_recorder.record_stop_reply(upgrade_attempt, StopReply("refused", 1000.0), repeat=True)
+    assert upgraded_refused.stop == StopReply("refused", 1000.0)
+    upgraded_confirmed = upgrade_recorder.record_stop_reply(
+        upgrade_attempt, StopReply("acknowledged", 900.0), repeat=True
+    )
+    assert upgraded_confirmed.stop == StopReply("acknowledged", 900.0)
+
+
+def test_milestone_after_stop_preserves_observation(tmp_path: Path) -> None:
+    attempt = _attempt(lane_id="lane-ms-after-stop", runner="claude-cloud")
+    label = _synthetic_labels()["syn-member-a"]
+    recorder = ProgressRecorder(tmp_path)
+    recorder.record(attempt, Milestone.LAUNCH_CALLED, 5.0, pool_member=label)
+    recorder.record(attempt, Milestone.RUNNER_ACCEPTED, 10.0, pool_member=label)
+
+    stop = StopReply("already-ended", 310.0)
+    after_stop = recorder.record_stop_reply(attempt, stop)
+    assert after_stop.stop == stop
+    assert after_stop.pool_member == label
+
+    after_checkpoint = recorder.record(attempt, Milestone.CHECKPOINT, 320.0)
+    assert after_checkpoint.reached is Milestone.CHECKPOINT
+    assert after_checkpoint.stop == stop
+    assert after_checkpoint.pool_member == label
+
+    after_unavail = recorder.mark_unavailable(attempt)
+    assert after_unavail.observer == "unavailable"
+    assert after_unavail.stop == stop
+    assert after_unavail.pool_member == label
+
+    reloaded = recorder.load(attempt)
+    assert reloaded.stop == stop
+    assert reloaded.pool_member == label
+    assert reloaded.reached is Milestone.CHECKPOINT
+    raw = json.loads(recorder.path_for(attempt).read_text(encoding="utf-8"))
+    assert set(raw.keys()) == SERIALIZED_KEYS | {"pool_member"} | STOP_KEYS
+
+
+@pytest.mark.parametrize("reply_class", ["acknowledged", "already-ended", "missing-session"])
+def test_worker_silent_claude_lane_records_stop_reply_continuously(
+    tmp_path: Path, reply_class: StopReplyClass
+) -> None:
+    adapter_clock = [9000.0]
+    lab, adapter = _silent_claude_cli_lab(tmp_path, adapter_clock=adapter_clock)
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+    _set_claude_stop_reply(adapter, agent_id, reply_class)
+
+    lab.run.now[0] += 300
+    stop_tick_now = float(lab.run.now[0])
+    lab.tick()
+
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    progress = _saved(lab)
+    assert progress.reached is Milestone.RUNNER_ACCEPTED
+    diag = diagnose(progress)
+    assert diag.stop_reply == reply_class
+    assert diag.stop_observed_at == stop_tick_now
+
+
+def test_worker_silent_claude_replies_distinguish_classes_and_refused_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed_classes: set[StopReplyClass] = set()
+    for reply_class in ("acknowledged", "already-ended", "missing-session"):
+        lab, adapter = _silent_claude_cli_lab(tmp_path / reply_class, adapter_clock=[9000.0])
+        lab.tick()
+        [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+        _set_claude_stop_reply(adapter, agent_id, reply_class)
+        lab.run.now[0] += 300
+        lab.tick()
+        assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+        assert _saved(lab).reached is Milestone.RUNNER_ACCEPTED
+        observed_classes.add(diagnose(_saved(lab)).stop_reply)
+    assert observed_classes == {"acknowledged", "already-ended", "missing-session"}
+
+    refused_clock = [8000.0]
+    lab, adapter = _silent_claude_cli_lab(tmp_path / "refused-then-unknown", adapter_clock=refused_clock)
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+    _set_claude_stop_reply(adapter, agent_id, "refused")
+
+    lab.run.now[0] += 300
+    first_refusal_now = float(lab.run.now[0])
+    lab.tick()
+    assert lab.lanes()[0][3] == "running"
+    assert lab.lanes()[0][4].startswith("timeout-stop-unconfirmed:")
+    diag_after_refusal = diagnose(_saved(lab))
+    assert (diag_after_refusal.stop_reply, diag_after_refusal.stop_observed_at) == ("refused", first_refusal_now)
+    refusal_path = _saved_path(lab)
+    refusal_stat = refusal_path.stat()
+
+    refused_clock[0] = 8100.0
+    _set_claude_stop_reply(adapter, agent_id, "unknown")
+    lab.run.now[0] += 10
+    lab.tick()
+    assert lab.lanes()[0][3] == "running"
+    assert lab.lanes()[0][4].startswith("timeout-stop-unconfirmed:")
+    diag_after_unknown = diagnose(_saved(lab))
+    assert (diag_after_unknown.stop_reply, diag_after_unknown.stop_observed_at) == ("refused", first_refusal_now)
+    assert refusal_path.stat().st_ino == refusal_stat.st_ino
+    assert refusal_path.stat().st_mtime_ns == refusal_stat.st_mtime_ns
+
+    def _pre_exchange_outage(_agent_id: str) -> NoReturn:
+        raise RunnerOutage("runner offline before stop exchange")
+
+    monkeypatch.setattr(adapter, "stop", _pre_exchange_outage)
+    lab.run.now[0] += 10
+    lab.tick()
+    assert lab.lanes()[0][3] == "running"
+    diag_after_outage = diagnose(_saved(lab))
+    assert (diag_after_outage.stop_reply, diag_after_outage.stop_observed_at) == ("refused", first_refusal_now)
+    assert refusal_path.stat().st_ino == refusal_stat.st_ino
+    assert refusal_path.stat().st_mtime_ns == refusal_stat.st_mtime_ns
+
+    unknown_clock = [8000.0]
+    unknown_lab, unknown_adapter = _silent_claude_cli_lab(
+        tmp_path / "unknown-outage-then-refused", adapter_clock=unknown_clock
+    )
+    unknown_lab.tick()
+    [(unknown_agent_id,)] = unknown_lab.run.rows("SELECT agent_id FROM qa_lanes")
+    _set_claude_stop_reply(unknown_adapter, unknown_agent_id, "unknown")
+
+    unknown_lab.run.now[0] += 300
+    first_unknown_now = float(unknown_lab.run.now[0])
+    unknown_lab.tick()
+    assert unknown_lab.lanes()[0][3] == "running"
+    diag_unknown = diagnose(_saved(unknown_lab))
+    assert (diag_unknown.stop_reply, diag_unknown.stop_observed_at) == ("unknown", first_unknown_now)
+    unknown_path = _saved_path(unknown_lab)
+    unknown_stat = unknown_path.stat()
+
+    orig_stop = unknown_adapter.stop
+    monkeypatch.setattr(unknown_adapter, "stop", _pre_exchange_outage)
+    unknown_lab.run.now[0] += 10
+    unknown_lab.tick()
+    diag_unknown_outage = diagnose(_saved(unknown_lab))
+    assert (diag_unknown_outage.stop_reply, diag_unknown_outage.stop_observed_at) == ("unknown", first_unknown_now)
+    assert unknown_path.stat().st_ino == unknown_stat.st_ino
+    assert unknown_path.stat().st_mtime_ns == unknown_stat.st_mtime_ns
+
+    monkeypatch.setattr(unknown_adapter, "stop", orig_stop)
+    unknown_clock[0] = 8100.0
+    _set_claude_stop_reply(unknown_adapter, unknown_agent_id, "refused")
+    unknown_lab.run.now[0] += 10
+    retry_refusal_now = float(unknown_lab.run.now[0])
+    unknown_lab.tick()
+    diag_upgraded = diagnose(_saved(unknown_lab))
+    assert (diag_upgraded.stop_reply, diag_upgraded.stop_observed_at) == ("refused", retry_refusal_now)
+
+
+class _WorkerCrash(BaseException):
+    pass
+
+
+class _CrashOnStopReplyRecorder(ProgressRecorder):
+    def record_stop_reply(self, *args: object, **kwargs: object) -> NoReturn:
+        raise _WorkerCrash("simulated crash between stop and progress write")
+
+
+@pytest.mark.parametrize("reply_class", ["acknowledged", "already-ended", "missing-session"])
+def test_worker_reconstruction_keeps_stop_observation(
+    tmp_path: Path, reply_class: StopReplyClass
+) -> None:
+    lab_a, adapter_a = _silent_claude_cli_lab(tmp_path / "after-confirm", adapter_clock=[7000.0])
+    lab_a.tick()
+    [(agent_id_a,)] = lab_a.run.rows("SELECT agent_id FROM qa_lanes")
+    _set_claude_stop_reply(adapter_a, agent_id_a, reply_class)
+
+    lab_a.run.now[0] += 300
+    stop_tick_a = float(lab_a.run.now[0])
+    lab_a.tick()
+    assert diagnose(_saved(lab_a)).stop_reply == reply_class
+    assert diagnose(_saved(lab_a)).stop_observed_at == stop_tick_a
+
+    lab_a.worker = lab_a.new_worker()
+    lab_a.tick(2)
+    diag_a = diagnose(_saved(lab_a))
+    assert diag_a.stop_reply == reply_class
+    assert diag_a.stop_observed_at == stop_tick_a
+
+    runner_time = 7777.5
+    lab_b, adapter_b = _silent_claude_cli_lab(tmp_path / "crash-recover", adapter_clock=[runner_time])
+    lab_b.tick()
+    [(agent_id_b,)] = lab_b.run.rows("SELECT agent_id FROM qa_lanes")
+    _set_claude_stop_reply(adapter_b, agent_id_b, reply_class)
+
+    lab_b.run.now[0] += 300
+    lab_b.worker = dataclasses.replace(
+        lab_b.worker,
+        progress=_CrashOnStopReplyRecorder(lab_b.run.queue.path.parent / "qa-progress"),
+    )
+    with pytest.raises(_WorkerCrash):
+        lab_b.tick()
+
+    assert lab_b.lanes()[0][3] == "running"
+    assert lab_b.lanes()[0][4].startswith("timeout-stop-unconfirmed:")
+    assert _saved(lab_b).stop is None
+    assert adapter_b.stop_reply(agent_id_b) == StopReply(reply_class, runner_time)
+
+    lab_b.run.now[0] += 90
+    rebuilt_now = float(lab_b.run.now[0])
+    assert rebuilt_now != runner_time
+    lab_b.worker = lab_b.new_worker()
+    lab_b.tick()
+
+    assert lab_b.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    diag_b = diagnose(_saved(lab_b))
+    assert diag_b.stop_reply == reply_class
+    assert diag_b.stop_observed_at == runner_time
+
+
+def test_local_ended_marker_does_not_manufacture_stop_reply(tmp_path: Path) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path, adapter_clock=[6000.0])
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+
+    adapter.end(agent_id)
+    assert adapter.stop_reply(agent_id) is None
+
+    lab.run.now[0] += 300
+    lab.tick()
+
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    assert adapter.stop_reply(agent_id) is None
+    saved = _saved(lab)
+    assert saved.stop is None
+    diag = diagnose(saved)
+    assert diag.stop_reply == "unknown"
+    assert diag.stop_observed_at is None
+
+
+def test_stop_reply_read_failure_leaves_stop_outcome_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _run_case(name: str, *, mode: str) -> tuple[Lab, list[tuple]]:
+        lab, adapter = _silent_claude_cli_lab(tmp_path / name, adapter_clock=[6500.0])
+        if mode == "baseline":
+            lab.worker = dataclasses.replace(lab.worker, progress=None)
+        elif mode == "failing-recorder":
+            lab.worker = dataclasses.replace(lab.worker, progress=_FailingRecorder())
+        lab.tick()
+        [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+        _set_claude_stop_reply(adapter, agent_id, "already-ended")
+
+        if mode == "raising-reader":
+            def _boom(_agent_id: str) -> NoReturn:
+                raise RuntimeError(f"stop_reply secret={_RECORDER_SECRET} link={_RECORDER_PRIVATE_LINK}")
+            monkeypatch.setattr(adapter, "stop_reply", _boom)
+        elif mode == "bad-return":
+            monkeypatch.setattr(adapter, "stop_reply", lambda _agent_id: "not-a-stop-reply")
+
+        lab.run.now[0] += 300
+        lab.tick()
+        [(lane_id,)] = lab.run.rows("SELECT lane_id FROM qa_lanes")
+        events = [
+            (event, detail.replace(lane_id, "<lane_id>"))
+            for event, detail in lab.run.rows("SELECT event, detail FROM job_events ORDER BY rowid")
+        ]
+        return lab, events
+
+    baseline_lab, baseline_events = _run_case("baseline", mode="baseline")
+    raising_lab, raising_events = _run_case("raising", mode="raising-reader")
+    bad_return_lab, bad_return_events = _run_case("bad-return", mode="bad-return")
+    failing_rec_lab, failing_rec_events = _run_case("failing-recorder", mode="failing-recorder")
+
+    base_snap = _worker_snapshot(baseline_lab)
+    assert _worker_snapshot(raising_lab) == base_snap
+    assert raising_events == baseline_events
+    assert _worker_snapshot(bad_return_lab) == base_snap
+    assert bad_return_events == baseline_events
+    assert _worker_snapshot(failing_rec_lab) == base_snap
+    assert failing_rec_events == baseline_events
+
+    raising_progress_logs = [line for line in raising_lab.logs if line.startswith("qa progress:")]
+    assert raising_progress_logs == ["qa progress: RuntimeError"]
+    assert not any(_RECORDER_SECRET in line or _RECORDER_PRIVATE_LINK in line for line in raising_lab.logs)
+
+    failing_progress_logs = [line for line in failing_rec_lab.logs if line.startswith("qa progress:")]
+    assert failing_progress_logs == ["qa progress: RuntimeError"]
+    assert not any(_RECORDER_SECRET in line or _RECORDER_PRIVATE_LINK in line for line in failing_rec_lab.logs)
+
+    assert _saved(bad_return_lab).stop is None
+    assert not any(line.startswith("qa progress:") for line in bad_return_lab.logs)
