@@ -500,3 +500,126 @@ def test_rehearse_retains_preflight_outage_arms_and_continues_comparison(
     assert by_key[("02", healthy_provider)].attribution_cause == "product-defect"
     assert by_key[("03", healthy_provider)].decision == "BLOCKED"
     assert by_key[("03", healthy_provider)].attribution_cause == "setup-failure"
+
+
+def test_rehearse_requires_assigned_navigation_and_browser_listeners(tmp_path):
+    manifest = trial.build_manifest()
+
+    fixtures_empty = tmp_path / "fixtures-empty-browser"
+    fixtures_empty.mkdir()
+    shutil.copy(FIXTURES / "claude_transport.json", fixtures_empty / "claude_transport.json")
+    cursor_doc = json.loads((FIXTURES / "cursor_transport.json").read_text(encoding="utf-8"))
+    cursor_doc["browser_reports"]["clean"]["expected"] = []
+    cursor_doc["browser_reports"]["clean"]["observed"] = []
+    cursor_doc["browser_reports"]["clean"]["instrumentation"] = {}
+    (fixtures_empty / "cursor_transport.json").write_text(json.dumps(cursor_doc), encoding="utf-8")
+
+    ledger = trial.rehearse(manifest, root=tmp_path / "trial-empty", fixtures_dir=fixtures_empty)
+    by_key = {(rec.case_id, rec.provider): rec for rec in ledger.arm_records}
+    assert by_key[("01", "claude-cloud")].decision == "PASS"
+    assert by_key[("01", "claude-cloud")].attribution_cause == "verified"
+
+    cursor_01 = by_key[("01", "cursor-cloud")]
+    assert cursor_01.decision == "BLOCKED"
+    assert cursor_01.attribution_cause == "unknown"
+    classified_by_run = {entry.identity.run_id: entry for entry in ledger.evidence}
+    cursor_pred = classified_by_run[cursor_01.run_id].scenarios["ticket-band"]
+    assert isinstance(cursor_pred, Attribution) and cursor_pred.inconclusive is True
+
+    candidates = [
+        qa_provider_eval.candidate_from_rows(job, run, truth_result=case.expected_result)
+        for job, run in zip(ledger.jobs, ledger.qa_runs)
+        for case in manifest.cases
+        if run["ticket_id"].endswith(f"-case-{case.case_id}")
+    ]
+    matched = qa_provider_eval.compare_matched_pairs(candidates)
+    assert matched.comparable_pairs == 1
+    assert matched.agreed_pairs == 1
+
+    scenarios = [
+        ("no-nav-measured", "clean", lambda r: (r.__setitem__("expected", []), r.__setitem__("observed", []))),
+        ("listener-unavailable", "clean", lambda r: r["instrumentation"].__setitem__("console", "unavailable")),
+        ("console-error", "clean", lambda r: r["observed"].append({"at_ms": 50, "kind": "console", "level": "error"})),
+        ("defect-empty", "seeded-defect", lambda r: (r.__setitem__("expected", []), r.__setitem__("observed", []), r.__setitem__("instrumentation", {}))),
+    ]
+    for label, case_kind, mutate in scenarios:
+        fdir = tmp_path / f"fixtures-{label}"
+        fdir.mkdir()
+        shutil.copy(FIXTURES / "claude_transport.json", fdir / "claude_transport.json")
+        doc = json.loads((FIXTURES / "cursor_transport.json").read_text(encoding="utf-8"))
+        mutate(doc["browser_reports"][case_kind])
+        (fdir / "cursor_transport.json").write_text(json.dumps(doc), encoding="utf-8")
+
+        sub_ledger = trial.rehearse(manifest, root=tmp_path / f"trial-{label}", fixtures_dir=fdir)
+        sub_by_key = {(rec.case_id, rec.provider): rec for rec in sub_ledger.arm_records}
+        case_id = "01" if case_kind == "clean" else "02"
+        assert sub_by_key[(case_id, "cursor-cloud")].decision == "BLOCKED", label
+        assert sub_by_key[(case_id, "cursor-cloud")].attribution_cause == "unknown", label
+        assert sub_by_key[(case_id, "claude-cloud")].decision == ("PASS" if case_id == "01" else "FAIL"), label
+
+
+def test_rehearse_keeps_base_lane_evidence_separate_from_head_revision(tmp_path):
+    manifest = trial.build_manifest()
+
+    fixtures_mutated = tmp_path / "fixtures-head-duration"
+    fixtures_mutated.mkdir()
+    shutil.copy(FIXTURES / "claude_transport.json", fixtures_mutated / "claude_transport.json")
+    cursor_doc = json.loads((FIXTURES / "cursor_transport.json").read_text(encoding="utf-8"))
+    cursor_doc["browser_reports"]["seeded-defect"]["duration_ms"] = 7345
+    (fixtures_mutated / "cursor_transport.json").write_text(json.dumps(cursor_doc), encoding="utf-8")
+
+    root = tmp_path / "trial-head-duration"
+    ledger = trial.rehearse(manifest, root=root, fixtures_dir=fixtures_mutated)
+    by_key = {(rec.case_id, rec.provider): rec for rec in ledger.arm_records}
+    cursor_02 = by_key[("02", "cursor-cloud")]
+    assert cursor_02.decision == "FAIL"
+    assert cursor_02.audit_clean is True
+    assert cursor_02.attribution_cause == "product-defect"
+
+    ev_root = root / "trial-02-cursor-cloud" / "evidence" / "maxharris1" / "factory" / "4-case-02" / cursor_02.run_id
+    head_events = json.loads((ev_root / "lane-1" / "browser-events.json").read_text(encoding="utf-8"))
+    base_events = json.loads((ev_root / "lane-2" / "browser-events.json").read_text(encoding="utf-8"))
+    head_manifest = json.loads((ev_root / "lane-1" / "manifest.json").read_text(encoding="utf-8"))
+    base_manifest = json.loads((ev_root / "lane-2" / "manifest.json").read_text(encoding="utf-8"))
+
+    assert head_manifest["commit"] == manifest.assignment.revision
+    assert base_manifest["commit"] == manifest.assignment.base_commit
+    assert head_events["duration_ms"] == 7345
+    assert base_events["duration_ms"] != 7345
+
+    head_hashes = {entry["path"]: entry["sha256"] for entry in head_manifest["files"]}
+    base_hashes = {entry["path"]: entry["sha256"] for entry in base_manifest["files"]}
+    for artifact in ("browser-events.json", "after-screenshot.png", "pass-test-output.txt"):
+        assert head_hashes[artifact] != base_hashes[artifact], artifact
+
+    cursor_02_lanes = [row for row in ledger.qa_lanes if row["run_id"] == cursor_02.run_id]
+    assert [row["kind"] for row in cursor_02_lanes] == ["head", "regression"]
+    assert cursor_02_lanes[0]["agent_id"] != cursor_02_lanes[1]["agent_id"]
+
+    fixtures_no_base = tmp_path / "fixtures-no-base"
+    fixtures_no_base.mkdir()
+    shutil.copy(FIXTURES / "claude_transport.json", fixtures_no_base / "claude_transport.json")
+    cursor_no_base = json.loads((FIXTURES / "cursor_transport.json").read_text(encoding="utf-8"))
+    cursor_no_base.pop("base_browser_reports", None)
+    (fixtures_no_base / "cursor_transport.json").write_text(json.dumps(cursor_no_base), encoding="utf-8")
+
+    ledger_no_base = trial.rehearse(manifest, root=tmp_path / "trial-no-base", fixtures_dir=fixtures_no_base)
+    by_key_nb = {(rec.case_id, rec.provider): rec for rec in ledger_no_base.arm_records}
+    assert by_key_nb[("02", "cursor-cloud")].decision == "BLOCKED"
+    assert by_key_nb[("02", "cursor-cloud")].attribution_cause == "unknown"
+    assert by_key_nb[("02", "claude-cloud")].decision == "FAIL"
+    assert by_key_nb[("02", "claude-cloud")].attribution_cause == "product-defect"
+
+    fixtures_base_boot = tmp_path / "fixtures-base-boot"
+    fixtures_base_boot.mkdir()
+    shutil.copy(FIXTURES / "cursor_transport.json", fixtures_base_boot / "cursor_transport.json")
+    claude_base_boot = json.loads((FIXTURES / "claude_transport.json").read_text(encoding="utf-8"))
+    claude_base_boot["base_probes"] = {"seeded-defect": claude_base_boot["probes"]["unavailable-env"]}
+    (fixtures_base_boot / "claude_transport.json").write_text(json.dumps(claude_base_boot), encoding="utf-8")
+
+    ledger_base_boot = trial.rehearse(manifest, root=tmp_path / "trial-base-boot", fixtures_dir=fixtures_base_boot)
+    by_key_bb = {(rec.case_id, rec.provider): rec for rec in ledger_base_boot.arm_records}
+    assert by_key_bb[("02", "claude-cloud")].decision == "BLOCKED"
+    assert by_key_bb[("02", "claude-cloud")].attribution_cause == "setup-failure"
+    assert by_key_bb[("02", "cursor-cloud")].decision == "FAIL"
+    assert by_key_bb[("02", "cursor-cloud")].attribution_cause == "product-defect"

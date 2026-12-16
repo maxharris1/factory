@@ -6,12 +6,14 @@ import io
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import urllib.request
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,10 +56,10 @@ from scripts import qa_dashboard_reset as dashboard
 
 CAPABILITIES = (caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS)
 _HOME_PATH = re.compile(r"/(?:Users|home|root)/|~/")
-_TINY_PNG = (
-    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
-    b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+_DEFAULT_FIXTURES_DIR = Path(__file__).resolve().parents[1] / "tests/fixtures/qa_provider_trial"
+_REQUIRED_BROWSER_SIGNALS = ("console", "requestfailed", "response", "weberror")
+_ASSIGNED_NAVIGATION = MappingProxyType(
+    {"kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}
 )
 _TRIAL_CURSOR_KEY_ENV = "TRIAL_OFFLINE_CURSOR_KEY"
 _TRIAL_CURSOR_KEY_VALUE = "trial-offline-synthetic"
@@ -232,80 +234,11 @@ def render(manifest: TrialManifest) -> str:
     return _checked_json(payload)
 
 
-def _default_browser_reports() -> dict[str, dict[str, object]]:
-    inst = {"console": "measured", "requestfailed": "measured", "response": "measured", "weberror": "measured"}
-    expected = [{"kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}]
-    return {
-        "clean": {
-            "action": "navigate", "duration_ms": 115, "expected": expected, "instrumentation": inst,
-            "observed": [{"at_ms": 42, "kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}],
-            "truncated": False,
-        },
-        "seeded-defect": {
-            "action": "navigate", "duration_ms": 128, "expected": expected, "instrumentation": inst,
-            "observed": [{"at_ms": 48, "kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}],
-            "truncated": False,
-        },
-        "unavailable-env": {
-            "action": "navigate", "duration_ms": 25, "expected": expected, "instrumentation": inst,
-            "observed": [{"at_ms": 19, "kind": "navigation", "method": "GET", "resource_type": "document", "status": 503}],
-            "truncated": False,
-        },
-    }
-
-
-def _default_probes() -> dict[str, list[dict[str, object]]]:
-    return {
-        "clean": [
-            {"capability": caps.APP_SERVICES, "detail": "dashboard doctor returned HTTP 200", "ok": True},
-            {"capability": caps.FIXTURES, "detail": "seeded dashboard ticket #4 readable", "ok": True},
-            {"capability": caps.DATASTORE, "detail": "claimed scratch sqlite baseline verified", "ok": True},
-            {"capability": caps.BROWSER, "detail": "chromium captured ticket band with no console errors", "ok": True},
-            {"capability": caps.ARTIFACTS, "detail": "result and bundle staged for collection", "ok": True},
-        ],
-        "seeded-defect": [
-            {"capability": caps.APP_SERVICES, "detail": "dashboard doctor returned HTTP 200", "ok": True},
-            {"capability": caps.FIXTURES, "detail": "seeded dashboard ticket #4 readable", "ok": True},
-            {"capability": caps.DATASTORE, "detail": "claimed scratch sqlite baseline verified", "ok": True},
-            {"capability": caps.BROWSER, "detail": "chromium captured mismatched ticket band title", "ok": True},
-            {"capability": caps.ARTIFACTS, "detail": "result and bundle staged for collection", "ok": True},
-        ],
-        "unavailable-env": [
-            {"capability": caps.APP_SERVICES, "detail": "dashboard doctor returned HTTP 503", "ok": False},
-            {"capability": caps.FIXTURES, "detail": "seeded dashboard ticket #4 readable", "ok": True},
-            {"capability": caps.DATASTORE, "detail": "claimed scratch sqlite baseline verified", "ok": True},
-            {"capability": caps.BROWSER, "detail": "origin returned HTTP 503", "ok": False},
-            {"capability": caps.ARTIFACTS, "detail": "blocked result and bundle staged for collection", "ok": True},
-        ],
-    }
-
-
-def _default_transports() -> dict[str, dict[str, Any]]:
-    reports = _default_browser_reports()
-    probes = _default_probes()
-    return {
-        "claude-cloud": {
-            "version_stdout": "2.1.323 (Claude Code)\n",
-            "machine": "claude-cloud-rehearsal",
-            "stop_stdout": {"ok": True},
-            "browser_reports": reports,
-            "probes": probes,
-        },
-        "cursor-cloud": {
-            "env_id": "env-trial-factory-qa",
-            "environments_response": {"items": [{"id": "env-trial-factory-qa", "name": "factory-qa", "owner": "rehearsal"}]},
-            "browser_reports": reports,
-            "probes": probes,
-        },
-    }
-
-
 def _load_transports(fixtures_dir: Path | None) -> dict[str, dict[str, Any]]:
-    if fixtures_dir is None:
-        return _default_transports()
+    source_dir = _DEFAULT_FIXTURES_DIR if fixtures_dir is None else fixtures_dir
     loaded: dict[str, dict[str, Any]] = {}
     for provider, filename in (("claude-cloud", "claude_transport.json"), ("cursor-cloud", "cursor_transport.json")):
-        raw = (fixtures_dir / filename).read_text(encoding="utf-8")
+        raw = (source_dir / filename).read_text(encoding="utf-8")
         if redact(raw) != raw or _HOME_PATH.search(raw):
             raise ValueError("unsafe transport fixture")
         loaded[provider] = json.loads(raw)
@@ -347,13 +280,25 @@ def _blinded_brief(provider: str, probe_job: ProbeJob, blinded_payload: dict[str
 
 
 def _observation_records(
-    transport: Mapping[str, Any], case_kind: str, data_record: Mapping[str, object],
+    transport: Mapping[str, Any],
+    case_kind: str,
+    data_record: Mapping[str, object],
+    *,
+    probes_key: str = "probes",
+    browser_key: str = "browser_reports",
 ) -> list[dict[str, object]]:
-    records: list[dict[str, object]] = [
-        {"kind": "probe", **entry} for entry in transport["probes"][case_kind]
-    ]
+    probe_map = transport.get(probes_key)
+    probe_entries = probe_map.get(case_kind) if isinstance(probe_map, Mapping) else None
+    records: list[dict[str, object]] = (
+        [{"kind": "probe", **entry} for entry in probe_entries if isinstance(entry, Mapping)]
+        if isinstance(probe_entries, Sequence) and not isinstance(probe_entries, (str, bytes))
+        else []
+    )
     records.append({"kind": "data", **data_record})
-    records.append({"kind": "browser", **transport["browser_reports"][case_kind]})
+    browser_map = transport.get(browser_key)
+    browser_entry = browser_map.get(case_kind) if isinstance(browser_map, Mapping) else None
+    if isinstance(browser_entry, Mapping):
+        records.append({"kind": "browser", **browser_entry})
     records.append({"kind": "done"})
     return records
 
@@ -388,6 +333,17 @@ def _pack_bundle(files: Mapping[str, bytes]) -> tuple[bytes, list[dict[str, obje
     return buf.getvalue(), artifacts
 
 
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+
+def _png_for(commit: str, observed: str) -> bytes:
+    rgb = hashlib.sha256(f"{commit}:{observed}".encode("utf-8")).digest()[:3]
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00" + rgb)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
 def _stage_lane_evidence(
     storage: _MemoryStorage,
     *,
@@ -409,7 +365,7 @@ def _stage_lane_evidence(
     pass_text = f"{scenario_id} {scenario_result} {observed}\n".encode("utf-8")
     browser_bytes = (json.dumps(browser_report, sort_keys=True) + "\n").encode("utf-8")
     bundle_bytes, artifacts = _pack_bundle({
-        "after-screenshot.png": _TINY_PNG,
+        "after-screenshot.png": _png_for(commit, observed),
         "pass-test-output.txt": pass_text,
         "browser-events.json": browser_bytes,
     })
@@ -591,13 +547,13 @@ def _run_claude_adapter(
 
 def _start_cursor_server(
     *,
-    case_id: str,
+    agent_tag: str,
     transport: Mapping[str, Any],
     records: Sequence[Mapping[str, object]],
     fault: ArmFault,
 ) -> tuple[ThreadingHTTPServer, threading.Thread, dict[str, Any]]:
-    agent_id = f"bc-trial-{case_id}"
-    run_id = f"run-trial-{case_id}"
+    agent_id = f"bc-trial-{agent_tag}"
+    run_id = f"run-trial-{agent_tag}"
     conversation_text = "\n".join(
         f"{OBSERVATION_PREFIX} {json.dumps(rec, sort_keys=True)}" for rec in records
     )
@@ -606,7 +562,7 @@ def _start_cursor_server(
         "run_id": run_id,
         "run_status": "RUNNING",
         "delivered_brief": "",
-        "messages": [{"id": f"msg-{case_id}-1", "type": "assistant_message", "text": conversation_text}],
+        "messages": [{"id": f"msg-{agent_tag}-1", "type": "assistant_message", "text": conversation_text}],
     }
     env_id = str(transport["env_id"])
     envs_response = transport["environments_response"]
@@ -681,7 +637,7 @@ def _start_cursor_server(
 
 def _run_cursor_adapter(
     *,
-    case_id: str,
+    agent_tag: str,
     lane: Lane,
     lane_root: Path,
     probe_job: ProbeJob,
@@ -691,7 +647,7 @@ def _run_cursor_adapter(
     fault: ArmFault,
 ) -> _AdapterOutcome:
     server, thread, state = _start_cursor_server(
-        case_id=case_id, transport=transport, records=records, fault=fault,
+        agent_tag=agent_tag, transport=transport, records=records, fault=fault,
     )
     try:
         port = server.server_address[1]
@@ -770,32 +726,54 @@ def _cap_check(observations: Observations | None, name: str, fallback: str) -> C
     return Check(False, fallback)
 
 
+def _matches_event(observed: Mapping[str, object], expected: Mapping[str, object]) -> bool:
+    return all(
+        k in observed and type(observed[k]) is type(v) and observed[k] == v
+        for k, v in expected.items()
+    )
+
+
 def _browser_failure(observations: Observations | None) -> str | None:
     if observations is None or not observations.browser:
         return "browser report missing"
+    saw_assigned_navigation = False
     for report in observations.browser:
+        if not isinstance(report, Mapping):
+            return "browser report malformed"
         observed = report.get("observed")
         expected = report.get("expected")
         if not isinstance(observed, Sequence) or isinstance(observed, (str, bytes)):
             return "browser report malformed"
+        if not isinstance(expected, Sequence) or isinstance(expected, (str, bytes)):
+            return "browser report malformed"
         for event in observed:
             if not isinstance(event, Mapping):
-                continue
+                return "browser report malformed"
             kind = event.get("kind")
             if kind in ("requestfailed", "pageerror"):
                 return f"browser observed {kind}"
+            if kind == "console" and event.get("level") == "error":
+                return "browser observed console error"
             status = event.get("status")
-            if kind in ("navigation", "response") and isinstance(status, int) and status >= 400:
+            if kind in ("navigation", "response") and type(status) is int and status >= 400:
                 return f"browser {kind} returned HTTP {status}"
-        if isinstance(expected, Sequence) and not isinstance(expected, (str, bytes)):
-            for exp in expected:
-                if not isinstance(exp, Mapping):
-                    continue
-                if not any(
-                    isinstance(obs, Mapping) and all(obs.get(k) == v for k, v in exp.items())
-                    for obs in observed
-                ):
-                    return "browser did not observe expected event"
+        if report.get("truncated") is True:
+            return "browser report truncated"
+        instrumentation = report.get("instrumentation")
+        if not isinstance(instrumentation, Mapping):
+            return "browser instrumentation missing"
+        unavailable = [sig for sig in _REQUIRED_BROWSER_SIGNALS if instrumentation.get(sig) != caps.MEASURED]
+        if unavailable:
+            return f"browser listeners unavailable: {', '.join(unavailable)}"
+        for exp in expected:
+            if not isinstance(exp, Mapping):
+                return "browser report malformed"
+            if not any(_matches_event(obs, exp) for obs in observed):
+                return "browser did not observe expected event"
+        if report.get("action") == "navigate" and any(_matches_event(obs, _ASSIGNED_NAVIGATION) for obs in observed):
+            saw_assigned_navigation = True
+    if not saw_assigned_navigation:
+        return "browser did not observe assigned navigation"
     return None
 
 
@@ -807,8 +785,8 @@ def _collected_blocker(
     fixture_check: Check,
     artifacts_check: Check,
     browser_issue: str | None,
-    case: TrialCase,
-    head_title: str | None,
+    doctor_status: int,
+    observed_title: str | None,
 ) -> str | None:
     if not boot_check.ok:
         return boot_check.detail
@@ -820,13 +798,53 @@ def _collected_blocker(
         return env_manifest.untestable[0].reason
     if not env_manifest.complete:
         return env_manifest.diagnostics[0] if env_manifest.diagnostics else "observations incomplete"
+    if env_manifest.diagnostics:
+        return env_manifest.diagnostics[0]
     if observations is None or not observations.data:
         return "missing lane database observation"
     if browser_issue is not None:
         return browser_issue
-    if case.doctor_status != 200 or head_title is None:
-        return f"dashboard doctor returned HTTP {case.doctor_status}"
+    if doctor_status != 200 or observed_title is None:
+        return f"dashboard doctor returned HTTP {doctor_status}"
     return None
+
+
+def _run_provider_adapter(
+    *,
+    provider: str,
+    agent_tag: str,
+    lane: Lane,
+    lane_root: Path,
+    probe_job: ProbeJob,
+    qa_config: QaConfig,
+    base_commit: str,
+    transport: Mapping[str, Any],
+    records: Sequence[Mapping[str, object]],
+    fault: ArmFault,
+) -> _AdapterOutcome:
+    if provider == "claude-cloud":
+        return _run_claude_adapter(
+            lane=lane,
+            lane_root=lane_root,
+            probe_job=probe_job,
+            qa_config=qa_config,
+            base_commit=base_commit,
+            transport=transport,
+            records=records,
+            fault=fault,
+        )
+    if provider == "cursor-cloud":
+        return _run_cursor_adapter(
+            agent_tag=agent_tag,
+            lane=lane,
+            lane_root=lane_root,
+            probe_job=probe_job,
+            qa_config=qa_config,
+            transport=transport,
+            records=records,
+            fault=fault,
+        )
+    raise ValueError(f"unsupported provider {provider!r}")
 
 
 def _rehearse_arm(
@@ -894,30 +912,18 @@ def _rehearse_arm(
         commits=(work.revision,),
     )
     records = _observation_records(transport, case.kind, data_record)
-    if arm.provider == "claude-cloud":
-        outcome = _run_claude_adapter(
-            lane=lane,
-            lane_root=lane_root,
-            probe_job=probe_job,
-            qa_config=qa_config,
-            base_commit=work.base_commit,
-            transport=transport,
-            records=records,
-            fault=fault,
-        )
-    elif arm.provider == "cursor-cloud":
-        outcome = _run_cursor_adapter(
-            case_id=case.case_id,
-            lane=lane,
-            lane_root=lane_root,
-            probe_job=probe_job,
-            qa_config=qa_config,
-            transport=transport,
-            records=records,
-            fault=fault,
-        )
-    else:
-        raise ValueError(f"unsupported provider {arm.provider!r}")
+    outcome = _run_provider_adapter(
+        provider=arm.provider,
+        agent_tag=case.case_id,
+        lane=lane,
+        lane_root=lane_root,
+        probe_job=probe_job,
+        qa_config=qa_config,
+        base_commit=work.base_commit,
+        transport=transport,
+        records=records,
+        fault=fault,
+    )
 
     scratch = ScratchResources(lane=lane_name, run_id=run_id, paths=scratch_tuple)
     claims = (ClaimRequirement(scenario.id, CAPABILITIES),)
@@ -968,7 +974,7 @@ def _rehearse_arm(
     lane_rows: list[qa_cloud.LaneRow] = []
     lane_evidences: list[LaneEvidence] = []
     head_app: ScenarioResult | None = None
-    base_app: ScenarioResult | None = None
+    base_checks: LaneChecks | None = None
     boot_check = _cap_check(outcome.observations, caps.APP_SERVICES, "boot unverified")
     fixture_check = _cap_check(outcome.observations, caps.FIXTURES, "fixture unverified")
     artifacts_cap_check = _cap_check(outcome.observations, caps.ARTIFACTS, "artifacts unverified")
@@ -994,8 +1000,8 @@ def _rehearse_arm(
             fixture_check=fixture_check,
             artifacts_check=artifacts_cap_check,
             browser_issue=browser_issue,
-            case=case,
-            head_title=head_title,
+            doctor_status=case.doctor_status,
+            observed_title=head_title,
         )
         if blocker is not None:
             head_result_word, head_status, head_cause = "inconclusive", "BLOCKED", None
@@ -1055,28 +1061,153 @@ def _rehearse_arm(
             head_app = ScenarioResult(scenario.id, head_result_word, head_observed, head_cause)
 
             if head_result_word == "failed":
-                base_observed = f"ticket title matched {base_title}"
-                _stage_lane_evidence(
-                    storage, repo=repo, run_id=run_id, lane_no=2, kind="regression",
-                    commit=work.base_commit, base_commit=work.base_commit, scenario_id=scenario.id,
-                    scenario_result="verified", lane_status="PASS", observed=base_observed,
-                    browser_report=head_browser_report,
+                base_lane_name = f"{lane_name}-base"
+                base_lane_root = lane_root / base_lane_name
+                base_db_root = base_lane_root / "db"
+                base_runner_work = base_lane_root / "runner"
+                base_scratch_tuple = (str(base_db_root), str(base_runner_work))
+                base_handle = dashboard.seed(base_db_root, base_lane_name, run_id, env)
+                try:
+                    base_before = qa_fixture_db.aggregate(base_handle, env=env)
+                    verified_base_title = dashboard._title(base_handle, repo)
+                    base_after = qa_fixture_db.aggregate(base_handle, env=env)
+                    base_data_record = qa_fixture_db.evidence(base_handle, base_before, base_after)
+                finally:
+                    dashboard.reset(base_handle, env)
+
+                base_probe_job = qa_env_manifest.probe_job_for(
+                    arm.provider, qa_config, base_lane_name, run_id, browser=True,
                 )
-                collected_base = qa_evidence.collect(
-                    run_id, 2, storage=storage, repo=repo, ticket=ticket_slot, root=evidence_root,
+                base_brief = _blinded_brief(arm.provider, base_probe_job, blinded_payload)
+                base_lane = Lane(
+                    lane_id=base_lane_name,
+                    brief=base_brief,
+                    repo=repo,
+                    base_ref=work.base_commit,
+                    environment_name=arm.environment,
+                    model=arm.model,
+                    commits=(work.base_commit,),
                 )
-                if isinstance(collected_base, dict):
-                    base_folder = qa_evidence.lane_dir(evidence_root, repo, ticket_slot, run_id, 2)
-                    base_manifest = json.loads((base_folder / MANIFEST_NAME).read_bytes())
-                    lane_evidences.append(LaneEvidence(
-                        lane=2, commit=work.base_commit, method=str(collected_base["method"]),
-                        result=collected_base, manifest=base_manifest,
-                    ))
+                base_records = _observation_records(
+                    transport,
+                    case.kind,
+                    base_data_record,
+                    probes_key="base_probes",
+                    browser_key="base_browser_reports",
+                )
+                base_outcome = _run_provider_adapter(
+                    provider=arm.provider,
+                    agent_tag=f"{case.case_id}-base",
+                    lane=base_lane,
+                    lane_root=base_lane_root,
+                    probe_job=base_probe_job,
+                    qa_config=qa_config,
+                    base_commit=work.base_commit,
+                    transport=transport,
+                    records=base_records,
+                    fault=ArmFault(),
+                )
+                base_obs_for_manifest = base_outcome.observations or Observations(
+                    capabilities=tuple(caps.Capability(name, caps.UNVERIFIED, "base launch failed") for name in CAPABILITIES),
+                    data=(),
+                    browser=(),
+                    complete=False,
+                    diagnostics=(base_outcome.launch_error or "base launch failed",),
+                )
+                base_env_manifest = qa_env_manifest.build_manifest(
+                    base_probe_job,
+                    base_obs_for_manifest,
+                    claims,
+                    origin="rehearsal",
+                    scratch=ScratchResources(lane=base_lane_name, run_id=run_id, paths=base_scratch_tuple),
+                )
+                qa_env_manifest.scope_for_lane(
+                    base_env_manifest,
+                    lane=base_lane_name,
+                    run_id=run_id,
+                    runner=arm.provider,
+                    origin="rehearsal",
+                    env=env,
+                )
+                base_boot_check = _cap_check(base_outcome.observations, caps.APP_SERVICES, "base boot unverified")
+                base_fixture_check = _cap_check(base_outcome.observations, caps.FIXTURES, "base fixture unverified")
+                base_artifacts_cap_check = _cap_check(
+                    base_outcome.observations, caps.ARTIFACTS, "base artifacts unverified",
+                )
+                base_browser_issue = _browser_failure(base_outcome.observations)
+
+                if base_outcome.launch_error is not None:
                     lane_rows.append(make_lane_row(
-                        2, "regression", work.base_commit, "reported", result=collected_base,
-                        agent_id=outcome.agent_id, agent_url=outcome.agent_url, offset=1.0,
+                        2, "regression", work.base_commit, "gap", reason="launch-failed", offset=1.0,
                     ))
-                    base_app = ScenarioResult(scenario.id, "verified", base_observed, None)
+                else:
+                    base_browser_report: Mapping[str, object] = (
+                        base_outcome.observations.browser[0]
+                        if base_outcome.observations is not None and base_outcome.observations.browser
+                        else {}
+                    )
+                    base_blocker = _collected_blocker(
+                        base_outcome.observations,
+                        base_env_manifest,
+                        boot_check=base_boot_check,
+                        fixture_check=base_fixture_check,
+                        artifacts_check=base_artifacts_cap_check,
+                        browser_issue=base_browser_issue,
+                        doctor_status=200,
+                        observed_title=verified_base_title,
+                    )
+                    if base_blocker is not None:
+                        base_result_word, base_status = "inconclusive", "BLOCKED"
+                        base_observed = base_blocker
+                    else:
+                        base_result_word, base_status = "verified", "PASS"
+                        base_observed = f"ticket title matched {verified_base_title}"
+
+                    _stage_lane_evidence(
+                        storage, repo=repo, run_id=run_id, lane_no=2, kind="regression",
+                        commit=work.base_commit, base_commit=work.base_commit, scenario_id=scenario.id,
+                        scenario_result=base_result_word, lane_status=base_status, observed=base_observed,
+                        browser_report=base_browser_report,
+                    )
+                    base_artifact_check = Check(True, "base bundle collected")
+                    try:
+                        collected_base = qa_evidence.collect(
+                            run_id, 2, storage=storage, repo=repo, ticket=ticket_slot, root=evidence_root,
+                        )
+                    except EvidenceRefused as exc:
+                        base_artifact_check = Check(False, str(exc))
+                        collected_base = None
+                    if isinstance(collected_base, dict):
+                        if not base_artifacts_cap_check.ok:
+                            base_artifact_check = base_artifacts_cap_check
+                        base_folder = qa_evidence.lane_dir(evidence_root, repo, ticket_slot, run_id, 2)
+                        base_manifest = json.loads((base_folder / MANIFEST_NAME).read_bytes())
+                        lane_evidences.append(LaneEvidence(
+                            lane=2, commit=work.base_commit, method=str(collected_base["method"]),
+                            result=collected_base, manifest=base_manifest,
+                        ))
+                        lane_rows.append(make_lane_row(
+                            2, "regression", work.base_commit, "reported", result=collected_base,
+                            agent_id=base_outcome.agent_id, agent_url=base_outcome.agent_url, offset=1.0,
+                        ))
+                        base_app = ScenarioResult(scenario.id, base_result_word, base_observed, None)
+                        base_checks = LaneChecks(
+                            boot=base_boot_check,
+                            fixture=base_fixture_check,
+                            app=base_app,
+                            artifact=base_artifact_check,
+                        )
+                    else:
+                        lane_rows.append(make_lane_row(
+                            2, "regression", work.base_commit, "gap", reason="evidence-refused",
+                            agent_id=base_outcome.agent_id, agent_url=base_outcome.agent_url, offset=1.0,
+                        ))
+                        base_checks = LaneChecks(
+                            boot=base_boot_check,
+                            fixture=base_fixture_check,
+                            app=None,
+                            artifact=base_artifact_check,
+                        )
 
     audit_verdict = qa_audit.audit(
         lane_evidences, work.proof_budget.asked, start_commit=work.revision, current_head=work.revision,
@@ -1110,16 +1241,6 @@ def _rehearse_arm(
             app=head_app,
             artifact=artifact_check,
             gaps=() if audit_clean else audit_verdict,
-        )
-        base_checks = (
-            LaneChecks(
-                boot=Check(True, "base doctor HTTP 200"),
-                fixture=Check(True, "base fixture seeded"),
-                app=base_app,
-                artifact=Check(True, "base bundle collected"),
-            )
-            if base_app is not None
-            else None
         )
         attribution = qa_attribution.attribute_failure(head_checks, base_checks)
         scenario_prediction = attribution

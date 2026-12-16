@@ -1,4 +1,32 @@
 {
+  "base_browser_reports": {
+    "seeded-defect": {
+      "action": "navigate",
+      "duration_ms": 117,
+      "expected": [
+        {"kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}
+      ],
+      "instrumentation": {
+        "console": "measured",
+        "requestfailed": "measured",
+        "response": "measured",
+        "weberror": "measured"
+      },
+      "observed": [
+        {"at_ms": 43, "kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}
+      ],
+      "truncated": false
+    }
+  },
+  "base_probes": {
+    "seeded-defect": [
+      {"capability": "app services", "detail": "base dashboard doctor returned HTTP 200", "ok": true},
+      {"capability": "fixture readiness", "detail": "base dashboard ticket #4 readable", "ok": true},
+      {"capability": "isolated datastore", "detail": "claimed scratch sqlite baseline verified", "ok": true},
+      {"capability": "browser diagnostics", "detail": "chromium captured base ticket band with clean console", "ok": true},
+      {"capability": "artifacts", "detail": "base result and bundle staged for collection", "ok": true}
+    ]
+  },
   "browser_reports": {
     "clean": {
       "action": "navigate",
