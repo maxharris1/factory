@@ -2148,3 +2148,151 @@ def test_launch_spacing_cli_is_opt_in_offline_deterministic_and_redacted(tmp_pat
     for res in rejected:
         assert res.returncode == 2
         assert "--launch-spacing-seconds" in res.stderr
+
+
+OTHER_REPO = "acme/other"
+
+
+def _nine_launches():
+    claude = {"runner": "claude-cloud"}
+    accepted = {"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 2}
+    refused = {"launch_called_at": T + 400, "has_agent_id": False}
+    app = [
+        *_launched("a-reported", 100, "reported", end=150, slice=1, **claude),
+        *_launched("a-timeout", 200, "timed-out", "no-result-in-time", end=250, slice=2, **claude),
+        *[{**row, "attempt": 2} for row in _launched("a-recovery", 300, "reported", end=350, slice=2, **claude)],
+        _obs("a-refused", 401, "launching", started=401, slice=4, extra=refused, **claude),
+        _obs("a-refused", 405, "gap", reason="launch-failed: refused", started=401, finished=405, slice=4,
+             extra=refused, **claude),
+        *_launched("a-superseded", 500, "cancelled", end=510, slice=5, **claude),
+    ]
+    other = [
+        *_launched("b-reported", 100, "reported", end=150, slice=1, repo=OTHER_REPO, **claude),
+        *_launched("b-timeout", 200, "timed-out", "handover-timeout", end=250, slice=2, repo=OTHER_REPO, **claude),
+        *_launched("b-base", 300, "reported", end=350, slice=2, kind="base-check", repo=OTHER_REPO, **claude),
+        *_launched("b-active", 400, slice=4, repo=OTHER_REPO, **claude),
+    ]
+    progress = [
+        _progress_record("a-timeout", milestones={k: 200 + v for k, v in accepted.items()}, **claude),
+        _progress_record(
+            "b-timeout", milestones={"LAUNCH_CALLED": 200, "RUNNER_ACCEPTED": 202, "CHECKPOINT": 220}, **claude,
+        ),
+    ]
+    return app + other, progress
+
+
+def _pool_report(observations, progress, repo):
+    return build_diagnosis(
+        observations, progress, repo=repo, since=SINCE, until=SINCE + timedelta(seconds=1000),
+        launch_spacing_seconds=30, pool_breakdown=True,
+    )
+
+
+def _summed(tables, field):
+    keys = ("settled", "reported", "timed_out", "failed", "cancelled", "active", "unknown")
+    return {k: sum(getattr(getattr(t, field), k) for t in tables) for k in keys}
+
+
+def test_pool_breakdown_reconciles_launches_and_acceptances_across_projects():
+    observations, progress = _nine_launches()
+    reports = {repo: _pool_report(observations, progress, repo) for repo in (REPO, OTHER_REPO)}
+    providers = {repo: r.pool_breakdown.providers["claude-cloud"] for repo, r in reports.items()}
+    totals = [p.totals for p in providers.values()]
+
+    assert _summed(totals, "launches") == {
+        "settled": 7, "reported": 4, "timed_out": 2, "failed": 1, "cancelled": 1, "active": 1, "unknown": 0,
+    }
+    assert _summed(totals, "accepted") == {
+        "settled": 6, "reported": 4, "timed_out": 2, "failed": 0, "cancelled": 1, "active": 1, "unknown": 0,
+    }
+    app, other = providers[REPO].totals, providers[OTHER_REPO].totals
+    assert (app.launches.reported, app.launches.settled, app.launches.rate) == (2, 4, 0.5)
+    assert (app.accepted.reported, app.accepted.settled) == (2, 3)
+    assert app.launches.timeouts == {"before-checkpoint": 1, "after-checkpoint": 0, "observer-gap": 0}
+    assert other.launches.timeouts == {"before-checkpoint": 0, "after-checkpoint": 1, "observer-gap": 0}
+    assert (other.launches.reported, other.launches.settled, other.launches.active) == (2, 3, 1)
+
+    for repo, report in reports.items():
+        spacing = report.launch_spacing.providers["claude-cloud"]
+        provider = providers[repo]
+        launched = provider.totals.launches
+        assert launched.settled + launched.cancelled + launched.active + launched.unknown == spacing.in_window_attempts
+        accepted = provider.totals.accepted
+        assert accepted.settled + accepted.cancelled + accepted.active + accepted.unknown == spacing.accepted_attempts
+        tables = [table for buckets in provider.strata.values() for table in buckets.values()]
+        assert _summed(tables, "launches") == _summed([provider.totals], "launches")
+        assert _summed(tables, "accepted") == _summed([provider.totals], "accepted")
+        assert {t.provider_confirmed_start for t in [provider.totals, *tables]} == {"unknown"}
+        assert all(set(buckets) == {"unknown"} for buckets in provider.strata.values())
+
+    strata = providers[REPO].strata
+    assert list(strata)[:4] == ["head-first-assignment", "head-environment-retry", "head-retry-unknown", "base-check"]
+    first = strata["head-first-assignment"]["unknown"].launches
+    assert (first.reported, first.settled, first.timed_out, first.failed, first.cancelled) == (1, 3, 1, 1, 1)
+    retry = strata["head-environment-retry"]["unknown"]
+    assert (retry.launches.reported, retry.launches.settled, retry.accepted.rate) == (1, 1, 1.0)
+    for empty in ("head-retry-unknown", "base-check"):
+        assert strata[empty]["unknown"].launches.settled == 0
+        assert strata[empty]["unknown"].launches.rate is None
+        assert strata[empty]["unknown"].accepted.rate is None
+    base = providers[OTHER_REPO].strata["base-check"]["unknown"].launches
+    assert (base.reported, base.settled) == (1, 1)
+
+    text = render_text(reports[REPO])
+    assert "Pool breakdown (opt-in)" in text
+    assert "  claude-cloud total: provider-confirmed starts unknown" in text
+    assert (
+        "    launches 2/4 settled reported (50.0%); timed-out 1 (before-checkpoint=1), failed 1; "
+        "cancelled 1, active 0, unknown 0"
+    ) in text
+    assert "    head-retry-unknown/unknown launches 0/0 settled reported (n/a)" in text
+    payload = report_to_dict(reports[REPO])["pool_breakdown"]
+    retry_unknown = payload["providers"]["claude-cloud"]["strata"]["head-retry-unknown"]["unknown"]
+    assert retry_unknown["launches"]["rate"] is None
+    assert retry_unknown["provider_confirmed_start"] == "unknown"
+    assert OTHER_REPO not in text + json.dumps(payload)
+
+    shuffled = observations[::-1], progress[::-1]
+    assert _pool_report(*shuffled, REPO).pool_breakdown == reports[REPO].pool_breakdown
+
+
+def test_pool_breakdown_puts_an_unnumbered_later_attempt_in_retry_unknown():
+    observations = [
+        *_launched("first", 100, "timed-out", "no-result-in-time", end=150, slice=1, runner="claude-cloud"),
+        *_launched("later", 200, "reported", end=250, slice=1, runner="claude-cloud"),
+    ]
+    strata = _pool_report(observations, (), REPO).pool_breakdown.providers["claude-cloud"].strata
+    assert strata["head-first-assignment"]["unknown"].launches.timed_out == 1
+    assert strata["head-retry-unknown"]["unknown"].launches.reported == 1
+    assert strata["head-environment-retry"]["unknown"].launches.rate is None
+
+
+def test_pool_breakdown_is_opt_in_and_needs_launch_spacing(tmp_path: Path):
+    observations, progress = _nine_launches()
+    assert build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL).pool_breakdown is None
+    with pytest.raises(eval_lane_health.EvalLaneHealthError, match="launch spacing"):
+        build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL, pool_breakdown=True)
+
+    obs_file, progress_file = tmp_path / "observations.jsonl", tmp_path / "progress.jsonl"
+    obs_file.write_text("\n".join(json.dumps(r) for r in observations) + "\n", encoding="utf-8")
+    progress_file.write_text("\n".join(json.dumps(r) for r in progress) + "\n", encoding="utf-8")
+    base = [
+        sys.executable, str(SCRIPT), "--project", REPO, "--since", "2026-12-14T00:00:00Z",
+        "--until", "2026-12-15T00:00:00Z", "--observations", str(obs_file), "--progress", str(progress_file),
+    ]
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([*base, *args], capture_output=True, text=True, check=False)
+
+    spaced = run("--launch-spacing-seconds", "30", "--format", "json")
+    pooled = run("--launch-spacing-seconds", "30", "--pool-breakdown", "--format", "json")
+    pooled_text = run("--launch-spacing-seconds", "30", "--pool-breakdown")
+    rejected = run("--pool-breakdown")
+    assert spaced.returncode == pooled.returncode == pooled_text.returncode == 0
+    assert "pool_breakdown" not in json.loads(spaced.stdout)
+    payload = json.loads(pooled.stdout)
+    assert {k: v for k, v in payload.items() if k != "pool_breakdown"} == json.loads(spaced.stdout)
+    assert payload["pool_breakdown"]["providers"]["claude-cloud"]["totals"]["accepted"]["settled"] == 3
+    assert "Pool breakdown (opt-in)" in pooled_text.stdout
+    assert rejected.returncode == 2
+    assert "--pool-breakdown requires --launch-spacing-seconds" in rejected.stderr
