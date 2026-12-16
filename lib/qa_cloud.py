@@ -1508,7 +1508,7 @@ class QaWorker:
 
     def _progress(
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
-        *, unavailable: bool = False,
+        *, unavailable: bool = False, pool_member: str | None = None,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1538,6 +1538,7 @@ class QaWorker:
                     result = recorder.record(
                         attempt, milestone, now, activity_observable=observable, observer=observer,
                         launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
+                        pool_member=pool_member,
                     )
                 if not isinstance(result, LaneProgress):
                     raise TypeError(f"expected LaneProgress, got {type(result).__name__}")
@@ -2059,7 +2060,7 @@ class QaWorker:
             row = replace(
                 row, agent_id=launched.agent_id, agent_url=launched.url, state="running", started_at=accepted_at,
             )
-            self._progress(row, Milestone.RUNNER_ACCEPTED, accepted_at)
+            self._progress(row, Milestone.RUNNER_ACCEPTED, accepted_at, pool_member=launched.served_by)
             self._start_telemetry(plan, row)
         return "launched"
 

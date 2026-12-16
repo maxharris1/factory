@@ -7,15 +7,16 @@ import math
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import pytest
 
-from lib import telemetry
+from lib import qa_lane_diagnosis, qa_lane_progress, telemetry
 from lib.handoff import parse_comment
 from lib.qa_cloud import Detail, LaneRow, decide
 from lib.qa_lane_diagnosis import RunnerDiagnosis, build_diagnosis, load_progress, render_text, report_to_dict
 from lib.qa_lane_progress import (
+    LEGACY_SERIALIZED_KEYS,
     SERIALIZED_KEYS,
     Attempt,
     Diagnosis,
@@ -24,8 +25,11 @@ from lib.qa_lane_progress import (
     ProgressRecorder,
     diagnose,
     observe,
+    parse_observer_field,
 )
 from lib.qa_runners import ActivityEntry, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_runners import _claude_cloud_exec, claude_cloud
+from scripts import qa_replay_readiness as readiness
 from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError, lane_prefix
 from tests.qa_support import REPO, SIGNATURE, STORE
 from tests.test_qa_cloud import STREAM_SECRET, Activity, Lab, lane_telemetry, replay_root
@@ -1572,3 +1576,215 @@ def test_observer_state_leaves_qa_outcome_unchanged(tmp_path: Path, replay_root:
     assert outcomes["refused"] == outcomes["enabled"]
     assert outcomes["unavailable"] == outcomes["enabled"]
     assert outcomes["unset"] == outcomes["enabled"]
+
+
+_SYNTHETIC_POOL_KEY = b"\x5a" * 32
+
+
+def _synthetic_labels() -> dict[str, str]:
+    return claude_cloud._pool_labels(
+        _SYNTHETIC_POOL_KEY,
+        REPO,
+        "staging",
+        ["syn-member-a", "syn-member-b"],
+    )
+
+
+def test_pool_member_round_trips_only_when_set(tmp_path: Path) -> None:
+    label = _synthetic_labels()["syn-member-a"]
+    recorder = ProgressRecorder(tmp_path)
+
+    with_label = _attempt(lane_id="lane-with-label", runner="claude-cloud")
+    saved = recorder.record(with_label, Milestone.RUNNER_ACCEPTED, 12.5, pool_member=label)
+    assert saved.pool_member == label
+
+    raw_with = json.loads(recorder.path_for(with_label).read_text(encoding="utf-8"))
+    assert set(raw_with.keys()) == SERIALIZED_KEYS | {"pool_member"}
+    assert raw_with["pool_member"] == label
+    assert recorder.load(with_label).pool_member == label
+
+    without_label = _attempt(lane_id="lane-without-label", runner="claude-cloud")
+    saved_none = recorder.record(without_label, Milestone.RUNNER_ACCEPTED, 12.5, pool_member=None)
+    assert saved_none.pool_member is None
+
+    path_none = recorder.path_for(without_label)
+    raw_bytes = path_none.read_bytes()
+    raw_none = json.loads(raw_bytes.decode("utf-8"))
+    assert set(raw_none.keys()) == SERIALIZED_KEYS
+    assert "pool_member" not in raw_none
+    expected_bytes = (
+        json.dumps(
+            {
+                "lane_id": without_label.lane_id,
+                "run_id": without_label.run_id,
+                "attempt": without_label.attempt,
+                "runner": without_label.runner,
+                "reached": "RUNNER_ACCEPTED",
+                "observed": {"RUNNER_ACCEPTED": 12.5},
+                "observer": "available",
+                "activity_observable": True,
+            },
+            sort_keys=True,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    assert raw_bytes == expected_bytes
+    assert recorder.load(without_label).pool_member is None
+
+
+def test_pool_member_merge_keeps_proven_value(tmp_path: Path) -> None:
+    labels = _synthetic_labels()
+    label_a = labels["syn-member-a"]
+    label_b = labels["syn-member-b"]
+    recorder = ProgressRecorder(tmp_path)
+    attempt = _attempt(lane_id="lane-merge", runner="claude-cloud")
+
+    recorder.record(attempt, Milestone.LAUNCH_CALLED, 10.0)
+    accepted = recorder.record(attempt, Milestone.RUNNER_ACCEPTED, 15.0, pool_member=label_a)
+    assert accepted.pool_member == label_a
+
+    assert recorder.load(attempt).pool_member == label_a
+    assert recorder.record(attempt, Milestone.FIRST_ACTIVITY, 20.0).pool_member == label_a
+    assert recorder.mark_unavailable(attempt).pool_member == label_a
+    assert json.loads(recorder.path_for(attempt).read_text(encoding="utf-8"))["pool_member"] == label_a
+
+    after_observe = observe(recorder.load(attempt), attempt, Milestone.CHECKPOINT, 25.0)
+    assert after_observe.pool_member == label_a
+
+    same_label = recorder.record(attempt, Milestone.CHECKPOINT, 25.0, pool_member=label_a)
+    assert same_label.pool_member == label_a
+
+    conflicting_load = recorder.load(attempt, pool_member=label_b)
+    assert conflicting_load.pool_member is None
+
+    conflicting = recorder.record(attempt, Milestone.CHECKPOINT, 30.0, pool_member=label_b)
+    assert conflicting.pool_member is None
+    raw_after_conflict = json.loads(recorder.path_for(attempt).read_text(encoding="utf-8"))
+    assert "pool_member" not in raw_after_conflict
+    assert set(raw_after_conflict.keys()) == SERIALIZED_KEYS
+    assert recorder.load(attempt).pool_member is None
+    assert recorder.record(attempt, Milestone.BUNDLE, 40.0).pool_member is None
+    assert recorder.record(attempt, Milestone.BUNDLE, 45.0, pool_member=label_a).pool_member is None
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "syn-member-a",
+        "/syn/home/a/.claude",
+        "https://syn.invalid/a",
+        "prov-raw-77",
+        _SYNTHETIC_POOL_KEY.hex(),
+        "",
+        12345,
+        True,
+        "0123456789.abcdef012",
+        "0123456789.abcdef01234",
+        "0123456789.ABCDEF0123",
+        "0123456789.abcdef0123\n",
+    ],
+)
+def test_pool_member_rejects_non_label_values(tmp_path: Path, bad_value: Any) -> None:
+    attempt = _attempt(lane_id="lane-reject", runner="claude-cloud")
+    direct = LaneProgress(attempt=attempt, pool_member=bad_value)
+    assert direct.pool_member is None
+
+    recorder = ProgressRecorder(tmp_path)
+    saved = recorder.record(attempt, Milestone.RUNNER_ACCEPTED, 10.0, pool_member=bad_value)
+    assert saved.reached is Milestone.RUNNER_ACCEPTED
+    assert saved.observed == {Milestone.RUNNER_ACCEPTED: 10.0}
+    assert saved.pool_member is None
+
+    raw_text = recorder.path_for(attempt).read_text(encoding="utf-8")
+    raw = json.loads(raw_text)
+    assert set(raw.keys()) == SERIALIZED_KEYS
+    assert "pool_member" not in raw
+    if isinstance(bad_value, str) and bad_value:
+        assert bad_value not in raw_text
+
+
+def test_legacy_and_current_progress_still_parse(tmp_path: Path) -> None:
+    label = _synthetic_labels()["syn-member-a"]
+    base_payload = {
+        "lane_id": "lane-compat",
+        "run_id": "run-1",
+        "attempt": 1,
+        "runner": "claude-cloud",
+        "reached": "RUNNER_ACCEPTED",
+        "observed": {"RUNNER_ACCEPTED": 15.0},
+    }
+    assert set(base_payload.keys()) == LEGACY_SERIALIZED_KEYS
+
+    cases: list[tuple[str, dict[str, object], str | None, str | None, int]] = [
+        ("legacy", dict(base_payload), None, None, 0),
+        ("observer", {**base_payload, "observer": "unavailable"}, "unavailable", None, 1),
+        (
+            "current",
+            {**base_payload, "observer": "unavailable", "activity_observable": False},
+            "unavailable",
+            None,
+            1,
+        ),
+        (
+            "pool-valid",
+            {**base_payload, "observer": "unavailable", "activity_observable": False, "pool_member": label},
+            "unavailable",
+            label,
+            1,
+        ),
+        (
+            "pool-malformed",
+            {**base_payload, "observer": "unavailable", "activity_observable": False, "pool_member": "syn-member-a"},
+            "unavailable",
+            None,
+            1,
+        ),
+    ]
+    attempt = _attempt(lane_id="lane-compat", runner="claude-cloud")
+
+    for name, payload, expected_observer, expected_pool_member, expected_unavail_count in cases:
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        recorder = ProgressRecorder(case_dir)
+        recorder.path_for(attempt).write_text(json.dumps(payload), encoding="utf-8")
+
+        observer, err = parse_observer_field(payload)
+        assert err is None, name
+        assert observer == expected_observer, name
+
+        loaded = recorder.load(attempt, activity_observable=False)
+        assert loaded.reached is Milestone.RUNNER_ACCEPTED, name
+        assert loaded.observed == {Milestone.RUNNER_ACCEPTED: 15.0}, name
+        assert loaded.observer == expected_observer, name
+        assert loaded.pool_member == expected_pool_member, name
+
+        diag_entry = qa_lane_diagnosis._parse_progress_record(payload)
+        assert diag_entry is not None, name
+        assert diag_entry[0] == attempt, name
+        assert diag_entry[1] == {Milestone.RUNNER_ACCEPTED: 15.0}, name
+        assert diag_entry[3] == expected_observer, name
+
+        counts = readiness._count_unavailable_progress(case_dir)
+        assert counts["claude-cloud"] == expected_unavail_count, name
+
+    unknown_dir = tmp_path / "unknown-extra"
+    unknown_dir.mkdir()
+    unknown_payload = {
+        **base_payload,
+        "observer": "unavailable",
+        "activity_observable": False,
+        "pool_member": label,
+        "unexpected_key": "nope",
+    }
+    recorder = ProgressRecorder(unknown_dir)
+    recorder.path_for(attempt).write_text(json.dumps(unknown_payload), encoding="utf-8")
+    _, err = parse_observer_field(unknown_payload)
+    assert err is not None
+    assert recorder.load(attempt).reached is None
+    assert qa_lane_diagnosis._parse_progress_record(unknown_payload) is None
+    assert readiness._count_unavailable_progress(unknown_dir)["claude-cloud"] == 0
+
+
+def test_pool_member_pattern_matches_runner() -> None:
+    assert qa_lane_progress.POOL_MEMBER.pattern == _claude_cloud_exec.POOL_MEMBER.pattern
