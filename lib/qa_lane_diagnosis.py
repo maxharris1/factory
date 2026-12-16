@@ -904,15 +904,14 @@ def _spacing_outcomes(attempts: Sequence[tuple[str, str | None]]) -> SpacingOutc
 
 
 def _first_attempts(
-    attempts: Sequence[_ResolvedAttempt], progress: Mapping[tuple[str, str], _ProgressEntry | None],
+    attempts: Sequence[_ResolvedAttempt], progress: Mapping[tuple[str, str], list[_ProgressEntry]],
 ) -> set[str]:
     firsts, seen = set(), set()
     for attempt in sorted(attempts, key=lambda a: (a.start is None, a.start or 0, a.id)):
-        if attempt.lane[:5] in seen:
+        if attempt.lane in seen:
             continue
-        seen.add(attempt.lane[:5])
-        entry = progress.get((attempt.id, attempt.runner))
-        if entry is None or entry[0].attempt == 1:
+        seen.add(attempt.lane)
+        if all(entry[0].attempt == 1 for entry in progress.get((attempt.id, attempt.runner), [])):
             firsts.add(attempt.id)
     return firsts
 
@@ -930,7 +929,7 @@ def _assess_launch_spacing(
         raise EvalLaneHealthError("launch spacing must be a positive finite number of seconds")
     start, stop = _epoch(since), _epoch(until)
     agreed = _agreed_progress(progress, at=math.nextafter(stop, -math.inf))
-    firsts = _first_attempts(attempts, agreed)
+    firsts = _first_attempts(attempts, progress)
     launches: dict[str, Counter[float]] = defaultdict(Counter)
     accepted: dict[str, list[tuple[_ResolvedAttempt, float | None]]] = defaultdict(list)
     totals: Counter[str] = Counter()

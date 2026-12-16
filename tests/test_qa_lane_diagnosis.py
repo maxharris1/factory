@@ -1810,6 +1810,8 @@ def test_launch_spacing_counts_outcomes_and_timeout_split_by_provider():
     assert claude.attempts == 2
     assert claude.outcomes["reported"] == claude.outcomes["timed-out"] == 1
     assert claude.timeouts == {"before-checkpoint": 0, "after-checkpoint": 0, "observer-gap": 1}
+    for provider in report.providers.values():
+        assert provider.strata["head-first-attempt"] == provider.strata["head"]
     assert _spacing(observations[::-1], progress[::-1]) == report
 
 
@@ -1834,6 +1836,27 @@ def test_launch_spacing_counts_separate_base_checks_and_first_head_attempts():
     assert first.outcomes["timed-out"] == first.outcomes["reported"] == 1
     assert strata["base-check"]["isolated"] == _no_timeouts(1, reported=1)
     assert strata["regression"]["isolated"] == _no_timeouts(1, cancelled=1)
+
+
+def test_launch_spacing_counts_first_attempts_ignore_post_acceptance_progress():
+    observations = [
+        *_launched("retry", 100, "timed-out", "no-result-in-time", end=150, slice=1),
+        *_launched("mixed", 200, "timed-out", "no-result-in-time", end=250, slice=2),
+        *_launched("first", 300, "timed-out", "no-result-in-time", end=350, slice=3),
+    ]
+    accepted = {"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 1}
+
+    def progress(lane, launch, attempts):
+        milestones = {k: launch + v for k, v in accepted.items()}
+        return [
+            _progress_record(lane, attempt=attempts[0], milestones=milestones),
+            _progress_record(lane, attempt=attempts[1], milestones={**milestones, "CHECKPOINT": launch + 2}),
+        ]
+
+    records = [*progress("retry", 100, (2, 2)), *progress("mixed", 200, (1, 2)), *progress("first", 300, (1, 1))]
+    strata = _spacing(observations, records).providers["cursor-cloud"].strata
+    assert strata["head"]["isolated"].attempts == 3
+    assert strata["head-first-attempt"]["isolated"].attempts == 1
 
 
 def test_launch_spacing_counts_membership_ignores_outcomes():
