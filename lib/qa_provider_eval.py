@@ -856,11 +856,10 @@ def _inspect_candidate(candidate: MatchCandidate) -> _CandidateProof:
     )
 
 
-def _resolve_truth(candidate: MatchCandidate) -> str | None:
-    runner = _clean_token(candidate.runner, lower=True)
+def _resolve_truth(candidate: MatchCandidate, participants: set[str]) -> str | None:
     ruled_by = _clean_token(candidate.ruled_by, lower=True)
-    if ruled_by is not None and runner is not None and ruled_by == runner:
-        return None
+    if ruled_by is not None and ruled_by in participants:
+        ruled_by = None
     truth = candidate.truth_result
     if truth is not None and truth not in ("PASS", "FAIL"):
         raise ValueError("invalid truth result")
@@ -1215,8 +1214,9 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
             excluded[verification.reason or "insufficient-identity"] += 2
             continue
 
-        p_truth = _resolve_truth(primary)
-        s_truth = _resolve_truth(shootout)
+        participants = {p_proof.runner_key, s_proof.runner_key}
+        p_truth = _resolve_truth(primary, participants)
+        s_truth = _resolve_truth(shootout, participants)
         pair_truth = None if (p_truth is not None and s_truth is not None and p_truth != s_truth) else (p_truth or s_truth)
         agreed = primary.result == shootout.result
         if agreed:
@@ -1312,6 +1312,8 @@ class ProviderMetrics:
     measured_cost_usd: float | None
     measured_correct_jobs: int
     cost_per_correct_usd: float | None
+    fallbacks: int
+    unallocated: int
 
 
 @dataclass(frozen=True)
@@ -1344,6 +1346,17 @@ class ProviderReport:
     effects: tuple[Effect, ...]
 
 
+@dataclass(frozen=True)
+class ComparisonVerdict:
+    design: str
+    left: str
+    right: str
+    verdict: str
+    favors: str | None
+    reasons: tuple[str, ...]
+    effects: tuple[Effect, ...]
+
+
 def _interval(observations: list[tuple[tuple[int, int], bool]]) -> ClusterInterval:
     if not observations:
         return ClusterInterval(0, 0, None, 0, 0, None, None, None)
@@ -1364,16 +1377,72 @@ def _interval(observations: list[tuple[tuple[int, int], bool]]) -> ClusterInterv
     return ClusterInterval(wins.total(), n, rate, k, effective, se, max(0, low), min(1, high))
 
 
+def _effect(metric: str, left: str, right: str, a: ClusterInterval, b: ClusterInterval, minimum: float) -> Effect:
+    low, high = a.low - b.high, a.high - b.low
+    return Effect(metric, left, right, a.rate - b.rate, low, high, low >= minimum or high <= -minimum)
+
+
 def _effects(providers: dict[str, ProviderMetrics], minimum: float) -> tuple[Effect, ...]:
     results = []
     for left, right in combinations(sorted(providers), 2):
         for metric in ("accuracy", "first_return", "evidence_valid"):
             a, b = getattr(providers[left], metric), getattr(providers[right], metric)
-            if a.rate is None or b.rate is None:
-                continue
-            low, high = a.low - b.high, a.high - b.low
-            results.append(Effect(metric, left, right, a.rate - b.rate, low, high, low >= minimum or high <= -minimum))
+            if a.rate is not None and b.rate is not None:
+                results.append(_effect(metric, left, right, a, b, minimum))
     return tuple(results)
+
+
+def _minimum(value: object) -> float:
+    if type(value) not in (int, float) or not 0 < value <= 1:
+        raise ValueError("minimum useful effect must be a proportion in (0, 1]")
+    return value
+
+
+def _verdict(
+    design: str, left: str, right: str, effects: list[Effect], minimum: float, blockers: set[str],
+) -> ComparisonVerdict:
+    if left == right:
+        raise ValueError("compare two different providers")
+    reasons = sorted(blockers) or ([] if effects else ["no-overlap"])
+    verdict, favors = "inconclusive", None
+    if not reasons:
+        if all(e.low >= minimum for e in effects):
+            verdict, favors = "difference", left
+        elif all(e.high <= -minimum for e in effects):
+            verdict, favors = "difference", right
+        elif all(-minimum < e.low and e.high < minimum for e in effects):
+            verdict = "equivalent"
+        else:
+            reasons = ["imprecise"]
+    return ComparisonVerdict(design, left, right, verdict, favors, tuple(reasons), tuple(effects))
+
+
+def compare_paired(comparison: MatchedComparison, left: str, right: str, min_useful_effect: float) -> ComparisonVerdict:
+    minimum = _minimum(min_useful_effect)
+    scored: dict[str, list] = {left: [], right: []}
+    for pair in comparison.pairs:
+        results = {pair.primary_runner: pair.primary_result, pair.shootout_runner: pair.shootout_result}
+        if pair.attempt != 1 or pair.truth_result is None or results.keys() != scored.keys():
+            continue
+        for runner, result in results.items():
+            scored[runner].append(((pair.repo, pair.ticket_id), result == pair.truth_result))
+    effects = [_effect("accuracy", left, right, _interval(scored[left]), _interval(scored[right]), minimum)
+               ] if scored[left] else []
+    return _verdict("paired", left, right, effects, minimum, set())
+
+
+def compare_unpaired(report: ProviderReport, left: str, right: str) -> ComparisonVerdict:
+    effects, blockers = [], set()
+    for stratum in report.strata:
+        a, b = stratum.providers.get(left), stratum.providers.get(right)
+        if a is None or b is None or not a.accuracy.total or not b.accuracy.total:
+            continue
+        if a.fallbacks or b.fallbacks:
+            blockers.add("provider-swap")
+        if a.unallocated or b.unallocated:
+            blockers.add("unrandomized")
+        effects.append(_effect("accuracy", left, right, a.accuracy, b.accuracy, report.min_useful_effect))
+    return _verdict("unpaired", left, right, effects, report.min_useful_effect, blockers)
 
 
 def _prediction(value: Attribution | str | None) -> str | None:
@@ -1466,6 +1535,9 @@ class _Observation:
     cost: float | None
     lost: Counter[str]
     lane_retries: int
+    lane_retried: bool
+    fallback: bool
+    allocated: bool
 
 
 def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMetrics:
@@ -1477,6 +1549,8 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
     correct_jobs = 0
     correct = ("true_pass", "true_fail")
     for row in returned:
+        if row.lane_retried:
+            continue
         if journey is None and row.coverage_gaps:
             outcomes["coverage_gap"] += row.coverage_gaps
         for case, label in row.judgments.items():
@@ -1501,6 +1575,7 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
         p90_seconds=qa_lane_diagnosis._percentile(times, 0.9) if times else None,
         measured_jobs=len(costs), measured_cost_usd=spend, measured_correct_jobs=correct_jobs,
         cost_per_correct_usd=spend / correct_jobs if correct_jobs and spend is not None else None,
+        fallbacks=sum(r.fallback for r in first), unallocated=sum(not r.allocated for r in first),
     )
 
 
@@ -1522,8 +1597,7 @@ def provider_report(
     *, until: datetime, limit: int, min_useful_effect: float, db: Path | None = None, fixture: Path | None = None,
     evidence: Sequence[ClassifiedRun] = (), truth: Sequence[ScenarioTruth] = (),
 ) -> ProviderReport:
-    if type(min_useful_effect) not in (int, float) or not 0 < min_useful_effect <= 1:
-        raise ValueError("minimum useful effect must be a proportion in (0, 1]")
+    _minimum(min_useful_effect)
     snapshot, assignments = _load(until, limit, db, fixture)
     cutoff = until.timestamp()
     audits = {}
@@ -1550,6 +1624,7 @@ def provider_report(
         returned = job.result in ("PASS", "FAIL")
         valid, judgments, gaps = False, {}, 0
         seconds = None
+        lane_retried = any(a.attempt > 1 and a.state == "reported" for a in job.attempts)
         if retry:
             excluded["retry"] += 1
         elif not returned:
@@ -1560,9 +1635,12 @@ def provider_report(
             excluded["insufficient-identity"] += 1
         else:
             valid, judgments, gaps = _judgments(item, candidate, audits.get(identity), rulings[identity])
-            excluded.update(label for label in judgments.values() if label in ("unscored", "unproven"))
-            if gaps:
-                excluded["coverage_gap"] += gaps
+            if lane_retried:
+                excluded["lane-retry"] += 1
+            else:
+                excluded.update(label for label in judgments.values() if label in ("unscored", "unproven"))
+                if gaps:
+                    excluded["coverage_gap"] += gaps
             if valid:
                 elapsed = item.run["finished_at"] - item.job["created_at"]
                 if elapsed >= 0:
@@ -1579,7 +1657,8 @@ def provider_report(
             if outcome in ("no-result", "missing-handover"):
                 lost[outcome] += lane["finished_at"] - lane["started_at"]
         row = _Observation((job.project, job.pr_cluster), retry, returned, valid, judgments, gaps, seconds, cost,
-                           lost, sum(a.attempt > 1 for a in job.attempts))
+                           lost, sum(a.attempt > 1 for a in job.attempts), lane_retried, job.fallback,
+                           job.assignment_source == "allocation")
         groups[job.assigned].append(row)
         environment = _environment_version(item.detail)
         journeys = [case.fingerprint() for case in candidate.cases] if proof.case_bundle_hash else ["unknown"]
