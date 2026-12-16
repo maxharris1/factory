@@ -232,7 +232,9 @@ def test_missing_spend_stays_unknown():
     assert score.total_metered_cost is score.cost_per_correct_eligible is None
 
 
-@pytest.mark.parametrize("grader, blinded", [("auditor", False), ("Cursor", True), ("claude", True)])
+@pytest.mark.parametrize("grader, blinded", [
+    ("auditor", False), ("Cursor", True), ("cursor-cloud", True), ("claude", True), ("Claude-Cloud", True),
+])
 def test_unblinded_or_self_grade_is_ignored(grader, blinded):
     ticket = _judged("fallback", "cursor", True, "FAIL")
     ticket["attempts"].append({"served": "claude", "disposition": "timeout", "cost_usd": 0.5})
@@ -240,6 +242,174 @@ def test_unblinded_or_self_grade_is_ignored(grader, blinded):
     score = _score(ticket)
     assert score.correctness.total == score.detection.successes == score.verified_yield.verified_correct == 0
     assert score.cost_per_correct_eligible is score.time_to_verified_resolution.p50_seconds is None
+
+
+@pytest.mark.parametrize("arm", three_arm.ARMS)
+@pytest.mark.parametrize("variant", ["short", "short-mixed", "cloud", "cloud-mixed", "cloud-upper", "cloud-padded"])
+def test_self_grade_under_provider_and_cloud_runner_aliases_earns_no_credit(arm, variant):
+    labels = {
+        "short": arm,
+        "short-mixed": arm.capitalize(),
+        "cloud": f"{arm}-cloud",
+        "cloud-mixed": f"{arm.capitalize()}-Cloud",
+        "cloud-upper": f"{arm.upper()}-CLOUD",
+        "cloud-padded": f" {arm.capitalize()}-Cloud ",
+    }
+    self_graded = _judged("self", arm, False, "PASS", minutes=2)
+    self_graded["grade"]["graded_by"] = labels[variant]
+    solo = _score(self_graded)
+
+    assert solo.verified_yield.independently_graded == 0
+    assert solo.correctness.total == 0
+    assert solo.verified_yield.verified_correct == 0
+    assert solo.cost_per_correct_eligible is None
+    assert solo.time_to_verified_resolution == three_arm.ResolutionTime(0, None, None)
+
+    auditor_graded = _judged("audited", arm, False, "PASS", minutes=5)
+    paired = _score(self_graded, auditor_graded)
+    assert paired.verified_yield.independently_graded == 1
+    assert paired.verified_yield.verified_correct == 1
+    assert paired.total_metered_cost == pytest.approx(1.5)
+    assert paired.cost_per_correct_eligible == pytest.approx(1.5)
+    assert paired.time_to_verified_resolution == three_arm.ResolutionTime(1, 300.0, 300.0)
+
+
+@pytest.mark.parametrize("grader, blinded, expected", [
+    ("cursor", True, 0),
+    ("cursor-cloud", True, 0),
+    ("Cursor-Cloud", True, 0),
+    ("claude", True, 0),
+    ("claude-cloud", True, 0),
+    ("CLAUDE-CLOUD", True, 0),
+    ("gemini", True, 1),
+    ("gemini-cloud", True, 1),
+    ("Gemini-Cloud", True, 1),
+    ("auditor", True, 1),
+    ("gemini-cloud", False, 0),
+    ("auditor", False, 0),
+])
+def test_retry_and_fallback_attempts_block_matching_providers_while_distinct_blinded_counts(grader, blinded, expected):
+    ticket = _judged("retry-fallback", "cursor", True, "FAIL", minutes=3)
+    ticket["attempts"].extend([
+        {"served": None, "disposition": "launch-failed", "cost_usd": 0.0},
+        {"served": "claude", "disposition": "timeout", "cost_usd": 0.5},
+    ])
+    ticket["grade"].update(graded_by=grader, blinded=blinded)
+    score = _score(ticket)
+
+    assert score.verified_yield.independently_graded == expected
+    assert score.verified_yield.verified_correct == expected
+    assert score.detection.successes == expected
+    assert score.time_to_verified_resolution.timed == expected
+    if expected:
+        assert score.cost_per_correct_eligible == pytest.approx(1.25)
+    else:
+        assert score.cost_per_correct_eligible is None
+
+
+@pytest.mark.parametrize("grader, blinded, eligible", [
+    ("gemini", True, False),
+    ("gemini-cloud", True, False),
+    ("GeMiNi-ClOuD", True, False),
+    ("cursor", True, False),
+    ("cursor-cloud", True, False),
+    ("claude", True, True),
+    ("claude-cloud", True, True),
+    ("claude-cloud", False, False),
+])
+def test_earlier_fallback_attempt_also_blocks_matching_grader_alias(grader, blinded, eligible):
+    ticket = _judged("earlier-fallback", "cursor", True, "FAIL", minutes=3)
+    ticket["attempts"].insert(0, {"served": "gemini", "disposition": "timeout", "cost_usd": 0.3})
+    ticket["grade"].update(graded_by=grader, blinded=blinded)
+    raw = {"criteria": three_arm.synthetic_cohort()["criteria"], "tickets": [ticket]}
+    parsed = three_arm.cohort_from_mapping(raw).tickets[0]
+
+    assert (parsed.independent_grade is not None) is eligible
+
+
+@pytest.mark.parametrize("served_arm, grader, expected", [
+    ("cursor", "gemini", 1),
+    ("cursor", "gemini-cloud", 1),
+    ("cursor", "Gemini-Cloud", 1),
+    ("cursor", "cursor-cloud", 0),
+    ("gemini", "cursor", 1),
+    ("gemini", "cursor-cloud", 1),
+    ("gemini", "cursor/gemini-4-neon", 1),
+    ("gemini", "gemini-cloud", 0),
+])
+def test_cursor_hosted_gemini_stays_separate_from_independent_gemini_runner(served_arm, grader, expected):
+    ticket = _judged("platform-split", served_arm, False, "PASS", minutes=2)
+    ticket["grade"]["graded_by"] = grader
+    score = _score(ticket)
+
+    assert score.verified_yield.independently_graded == expected
+    assert score.verified_yield.verified_correct == expected
+    assert score.time_to_verified_resolution.timed == expected
+
+
+def test_changing_grader_identity_preserves_reconciliation_exposure_costs_and_honest_bounds():
+    base = three_arm.synthetic_cohort()
+    aliased = three_arm.synthetic_cohort()
+    for ticket in aliased["tickets"]:
+        if ticket["stream"] == "live" and ticket.get("grade") is not None:
+            ticket["grade"]["graded_by"] = f"{ticket['assigned']}-cloud"
+
+    base_rec = three_arm.reconcile(three_arm.cohort_from_mapping(base))
+    aliased_rec = three_arm.reconcile(three_arm.cohort_from_mapping(aliased))
+
+    assert aliased_rec.live.tickets == base_rec.live.tickets
+    assert aliased_rec.live.unserved == base_rec.live.unserved
+    assert aliased_rec.live.transitions == base_rec.live.transitions
+    for arm in three_arm.ARMS:
+        a_arm, b_arm = aliased_rec.live.arms[arm], base_rec.live.arms[arm]
+        assert (a_arm.requested, a_arm.assigned, a_arm.served, a_arm.served_attempts) == (
+            b_arm.requested, b_arm.assigned, b_arm.served, b_arm.served_attempts,
+        )
+        assert (a_arm.target_share, a_arm.assigned_share, a_arm.share_drift, a_arm.within_drift) == (
+            b_arm.target_share, b_arm.assigned_share, b_arm.share_drift, b_arm.within_drift,
+        )
+        assert (a_arm.fallbacks, a_arm.attempts, a_arm.repeat_attempts) == (
+            b_arm.fallbacks, b_arm.attempts, b_arm.repeat_attempts,
+        )
+        assert (a_arm.cost_usd, a_arm.repeat_attempt_cost_usd, a_arm.outcomes) == (
+            b_arm.cost_usd, b_arm.repeat_attempt_cost_usd, b_arm.outcomes,
+        )
+        assert a_arm.score.first_return == b_arm.score.first_return
+        assert a_arm.score.pass_rate == b_arm.score.pass_rate
+        assert (a_arm.score.spend, a_arm.score.total_metered_cost) == (
+            b_arm.score.spend, b_arm.score.total_metered_cost,
+        )
+        assert a_arm.score.verified_yield.independently_graded == 0
+        assert a_arm.score.verified_yield.verified_correct == 0
+        assert a_arm.score.cost_per_correct_eligible is None
+        assert a_arm.score.time_to_verified_resolution == three_arm.ResolutionTime(0, None, None)
+        assert a_arm.score.verified_yield.possible == b_arm.score.verified_yield.possible
+        assert a_arm.score.verified_yield.ungraded_possible == b_arm.score.verified_yield.possible.successes
+
+    audited_self = _judged("audited-self", "cursor", False, "PASS")
+    audited_self["attempts"][0]["evidence_ok"] = True
+    audited_self["grade"]["graded_by"] = "cursor-cloud"
+    audited_missing = dict(_judged("audited-missing", "cursor", False, "PASS"), grade=None)
+    audited_missing["attempts"][0]["evidence_ok"] = True
+    assert _score(audited_self) == _score(audited_missing)
+
+    unaudited_self = _judged("unaudited-self", "cursor", False, "PASS")
+    unaudited_self["grade"]["graded_by"] = "cursor-cloud"
+    unaudited_missing = dict(_judged("unaudited-missing", "cursor", False, "PASS"), grade=None)
+    assert _score(unaudited_self) == _score(unaudited_missing)
+
+    powered = _powered_cohort()
+    tainted = 0
+    for ticket in powered["tickets"]:
+        if ticket["stream"] == "live" and ticket["assigned"] == "cursor" and tainted < 60:
+            ticket["attempts"][0]["evidence_ok"] = True
+            ticket["grade"]["graded_by"] = "Cursor-Cloud"
+            tainted += 1
+    report = three_arm.decide(three_arm.cohort_from_mapping(powered))
+    assert report.conclusion.status == "insufficient-evidence"
+    assert report.comparisons["cursor"].verdict == "inconclusive"
+    assert "unverified" in report.comparisons["cursor"].reasons
+    assert report.live.arms["cursor"].score.verified_yield.ungraded_possible == 60
 
 
 def test_known_miss_cannot_increase_either_bound():
@@ -317,6 +487,7 @@ def test_powered_verified_cohort_reaches_decisive_verdicts():
     ("unverified-partially-graded-control", "unverified"),
     ("unverified-disposition-only", "unverified"),
     ("unverified-tainted-grade", "unverified"),
+    ("unverified-tainted-cloud-alias", "unverified"),
     ("incomplete-active", "incomplete"),
     ("incomplete-missing", "incomplete"),
     ("digest-mismatch", "criteria-mismatch"),
@@ -341,7 +512,12 @@ def test_underpowered_drifted_unverified_incomplete_are_inconclusive(case, expec
                 ticket["attempts"][0]["evidence_ok"] = True
                 ticket["grade"] = None
                 ungraded += 1
-    elif case in ("unverified-partially-graded-all", "unverified-disposition-only", "unverified-tainted-grade"):
+    elif case in (
+        "unverified-partially-graded-all",
+        "unverified-disposition-only",
+        "unverified-tainted-grade",
+        "unverified-tainted-cloud-alias",
+    ):
         kept = set()
         for ticket in raw["tickets"]:
             if ticket["stream"] != "live":
@@ -358,6 +534,9 @@ def test_underpowered_drifted_unverified_incomplete_are_inconclusive(case, expec
             elif case == "unverified-tainted-grade":
                 ticket["attempts"][0]["result"] = "PASS"
                 ticket["grade"]["graded_by"] = arm
+            elif case == "unverified-tainted-cloud-alias":
+                ticket["attempts"][0]["result"] = "PASS"
+                ticket["grade"]["graded_by"] = f"{arm.capitalize()}-Cloud"
             else:
                 ticket["attempts"][0]["result"] = "PASS"
                 ticket["grade"] = None
