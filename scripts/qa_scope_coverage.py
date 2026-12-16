@@ -130,9 +130,11 @@ def _by_head(rows: Iterable[tuple]) -> dict[Key, list[tuple]]:
 
 def _category(rows: list[tuple], missing: frozenset[str]) -> str:
     _, scope, reason, patch_id, _, _ = rows[0]
-    if {"scope", "reason"} & missing:
+    if "scope" in missing:
         return "scope-unavailable"
     if scope == "none":
+        if "reason" in missing:
+            return "scope-unavailable"
         if reason == "qa-no-scenarios":
             if "patch_id" in missing:
                 return "no-scenarios-unavailable"

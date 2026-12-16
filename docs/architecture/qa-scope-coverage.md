@@ -65,12 +65,16 @@ env -u ORCH_DB python3 scripts/qa_scope_coverage.py \
     `jobs` table, or no `repo`, `ticket_id`, `head`, `created_at` or `action`
     column, `expected_attempts` reads `unavailable`. `join` and
     `unjoined_heads` need both sides.
-  - Without `scope` or `reason`, every decision is `scope-unavailable`.
+  - Without `scope`, every decision is `scope-unavailable`. Without
+    `reason`, a decision that queued no run is `scope-unavailable`, and a
+    decision that queued a run keeps its category.
   - Without `patch_id`, a `qa-no-scenarios` decision is
     `no-scenarios-unavailable`.
-  - Without the `qa_runs` `state` or `run_id` column, or a `qa_lanes` table
-    with `run_id`, `launch_called_at` and `reason`, a decision that queued a
-    run is `launch-unavailable`.
+  - Without the `qa_runs` `state` column, a decision that queued a run is
+    `launch-unavailable`. Without the `qa_runs` `run_id` column, or a
+    `qa_lanes` table with `run_id`, `launch_called_at` and `reason`, a
+    decision whose queued runs were all cancelled or stale stays `cancelled`
+    and any other decision that queued a run is `launch-unavailable`.
   - Without a `qa_waivers` table with `repo`, `ticket_id` and `head`, `waived`
     reads `unavailable`.
 

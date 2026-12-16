@@ -422,3 +422,31 @@ def test_missing_waiver_column_reports_waived_unavailable(tmp_path: Path) -> Non
 
     assert report["join"]["waived"] == "unavailable"
     assert report["join"]["ready_without_decision"] == 1
+
+
+@pytest.mark.parametrize(("table", "column", "categories"), [
+    (None, None, "cancelled=2, launch-failed=1, launched=1"),
+    ("qa_runs", "reason", "cancelled=2, launch-failed=1, launched=1"),
+    ("qa_lanes", "launch_called_at", "cancelled=2, launch-unavailable=2"),
+])
+def test_missing_column_keeps_known_queued_outcomes(tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                    table: str | None, column: str | None, categories: str) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    for pr, kwargs in enumerate(({"state": "cancelled"}, {"state": "stale"}, {"launched": True},
+                                 {"failed_launch": True}), start=40):
+        snap.decision(pr, _head(pr), LO + pr, reason=None, **kwargs)
+        snap.ready(pr, _head(pr), LO + pr)
+    if table:
+        snap.conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    path = snap.close()
+    args = ["--project", REPO, "--db", str(path), "--since", "2026-12-08T00:00:00Z", "--until", "2026-12-15T00:00:00Z"]
+
+    coverage.main(args)
+    text = capsys.readouterr().out
+    coverage.main([*args, "--format", "json"])
+    report = json.loads(capsys.readouterr().out)
+
+    assert f"categories: {categories}\n" in text
+    assert ", ".join(f"{name}={count}" for name, count in report["categories"].items()) == categories
+    assert report["join"] == {"ready_and_decision": 4, "ready_without_decision": 0, "decision_without_ready": 0,
+                              "waived": 0}
