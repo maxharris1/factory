@@ -47,6 +47,7 @@ RULE_MODULE = {
     "_held_stop": "repeat",
     "_t4": "t4",
     "_t4_evidence": "t4",
+    "_replay_approve_repair": "t4",
     "_approve_ci_red_fix": "t4",
     "_held_ci_red": "t4",
     "_held_ci_fix_out": "t4",

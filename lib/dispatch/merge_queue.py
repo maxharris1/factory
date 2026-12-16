@@ -75,6 +75,8 @@ class MergeQueueMixin:
         ticket: TrackedTicket,
         head: str,
         result: CIResult | None,
+        *,
+        connection: sqlite3.Connection | None = None,
     ) -> bool:
         pending = result is None or result.status == "pending"
         return (
@@ -83,7 +85,9 @@ class MergeQueueMixin:
             and ticket.no_ci_base is None
             and ticket.mergeable_state == "dirty"
             and _matching_head(head, ticket.current_head) is not None
-            and not self._queue_owns_base_updates(ticket.repo, ticket.ticket_id)
+            and not self._queue_owns_base_updates(
+                ticket.repo, ticket.ticket_id, connection=connection
+            )
         )
 
     def _existing_base_update(
@@ -99,12 +103,23 @@ class MergeQueueMixin:
         ).fetchone()
         if row is not None:
             return row
+        return self._existing_conflict_repair(connection, ticket, head)
+
+    def _existing_conflict_repair(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        head: str,
+        *,
+        done_only: bool = False,
+    ) -> sqlite3.Row | None:
+        state_clause = "state = 'done'" if done_only else "state != 'cancelled'"
         rows = connection.execute(
-            """
+            f"""
             SELECT id, dedupe_key, action, head, source_comment_id, state, detail FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ?
               AND action IN ('fix', 'update-from-main')
-              AND state != 'cancelled'
+              AND {state_clause}
               AND head IS NOT NULL
             ORDER BY created_at DESC, rowid DESC
             """,
@@ -127,22 +142,22 @@ class MergeQueueMixin:
         self,
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
-        generation: int,
     ) -> int:
         rows = connection.execute(
             """
             SELECT id, action, head, state, detail, created_at FROM jobs
             WHERE lower(repo) = ? AND ticket_id = ?
-              AND generation = ?
               AND recipient NOT IN ('grok', 'qa')
               AND state != 'cancelled'
             ORDER BY created_at DESC, rowid DESC
             """,
-            (ticket.repo.lower(), ticket.ticket_id, generation),
+            (ticket.repo.lower(), ticket.ticket_id),
         ).fetchall()
         heads: set[str] = set()
         for row in rows:
             action = str(row["action"])
+            if action not in ("plan", "build", "fix", "update-from-main"):
+                continue
             is_repair = action == "update-from-main"
             if not is_repair and action == "fix":
                 try:
@@ -166,7 +181,7 @@ class MergeQueueMixin:
                 break
             head = row["head"]
             if head is not None:
-                heads.add(str(head))
+                heads.add(str(head).lower())
         return len(heads)
 
     def _queue_base_update(
@@ -186,7 +201,6 @@ class MergeQueueMixin:
         dedupe_key = _base_update_key(ticket, head)
         key = (ticket.repo.lower(), ticket.ticket_id)
         grace_elapsed = self.queue.now() - comment.created_at >= BASE_UPDATE_GRACE_SECONDS
-        generation = self._generation(ticket.repo, ticket.ticket_id)
         with self._connect() as connection:
             existing = self._existing_base_update(connection, ticket, head)
             if existing is not None:
@@ -215,7 +229,7 @@ class MergeQueueMixin:
                 return wait_outcome
             if not grace_elapsed:
                 return wait_outcome
-            prior_repairs = self._consecutive_base_updates(connection, ticket, generation)
+            prior_repairs = self._consecutive_base_updates(connection, ticket)
         if prior_repairs >= UPDATE_FAILURES_TO_STOP:
             self._mark_stuck_and_wake(
                 repo=ticket.repo,
@@ -1832,12 +1846,23 @@ class MergeQueueMixin:
         members = self._merge_queue_members(ticket.repo)
         return not members or members[0]["ticket_id"] == ticket.ticket_id
 
-    def _queue_owns_base_updates(self, repo: str, ticket_id: str) -> bool:
-        with self._connect() as connection:
-            return connection.execute(
-                f"SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND {merge_queue_status.MEMBER}",
-                (repo.lower(), ticket_id),
-            ).fetchone() is not None
+    def _queue_owns_base_updates(
+        self,
+        repo: str,
+        ticket_id: str,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> bool:
+        query = (
+            "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? "
+            "AND workflow_state IN ('merge-queue', 'updating', 'waiting-external') "
+            "AND approved_head IS NOT NULL"
+        )
+        params = (repo.lower(), ticket_id)
+        if connection is not None:
+            return connection.execute(query, params).fetchone() is not None
+        with self._connect() as own_connection:
+            return own_connection.execute(query, params).fetchone() is not None
 
     def _closed_unfinished(self, ticket: TrackedTicket) -> bool:
         if not ticket.closed:
