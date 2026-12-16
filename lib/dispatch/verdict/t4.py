@@ -112,6 +112,23 @@ class T4Mixin:
             return True, "refused-ship-head"
         result = ticket.ci.get(current_head)
         if result is None or result.status == "pending":
+            if (
+                state == "review"
+                and _matching_head(approved_head, current_head) is not None
+                and self._needs_conflict_base_update(ticket, current_head, result)
+            ):
+                outcome = self._queue_base_update(
+                    ticket,
+                    comment,
+                    current_head,
+                    review_round,
+                    workflow_state="fixing",
+                    wait_outcome="approve-ci-not-green",
+                )
+                if outcome == "ci-pending-base-update":
+                    self._set_workflow_state(ticket, "fixing")
+                    return True, "approve-ci-base-update"
+                return False, outcome
             self._silent_ci_waits[(ticket.repo.lower(), ticket.ticket_id)] = (current_head, comment)
             return False, "approve-ci-not-green"
         if result.status == "failure":

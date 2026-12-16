@@ -6,7 +6,7 @@ import json
 import sqlite3
 from typing import NamedTuple
 
-from lib import merge_queue_status
+from lib import job_detail, merge_queue_status
 from lib.dispatch.constants import (
     BASE_UPDATE_GRACE_SECONDS,
     CI_BEHIND_BASE_WORKFLOW,
@@ -69,6 +69,59 @@ class QueueWait(NamedTuple):
 
 
 class MergeQueueMixin:
+    def _needs_conflict_base_update(
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        result: CIResult | None,
+    ) -> bool:
+        pending = result is None or result.status == "pending"
+        return (
+            pending
+            and (result is None or not result.reported)
+            and ticket.no_ci_base is None
+            and ticket.mergeable_state == "dirty"
+            and _matching_head(head, ticket.current_head) is not None
+            and not self._queue_owns_base_updates(ticket.repo, ticket.ticket_id)
+        )
+
+    def _existing_base_update(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        head: str,
+    ) -> sqlite3.Row | None:
+        key = _base_update_key(ticket, head)
+        row = connection.execute(
+            "SELECT id, dedupe_key, source_comment_id, state FROM jobs WHERE dedupe_key = ?",
+            (key,),
+        ).fetchone()
+        if row is not None:
+            return row
+        rows = connection.execute(
+            """
+            SELECT id, dedupe_key, action, head, source_comment_id, state, detail FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ?
+              AND action IN ('fix', 'update-from-main')
+              AND state != 'cancelled'
+              AND head IS NOT NULL
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchall()
+        for candidate in rows:
+            if _matching_head(str(candidate["head"]), head) is None:
+                continue
+            if candidate["action"] == "update-from-main":
+                return candidate
+            try:
+                loaded = job_detail.load_row(connection, str(candidate["id"]), candidate["detail"])
+            except (job_detail.JobDetailError, OSError, ValueError):
+                loaded = candidate["detail"]
+            if _merge_only(loaded):
+                return candidate
+        return None
+
     def _queue_base_update(
         self,
         ticket: TrackedTicket,
@@ -77,13 +130,27 @@ class MergeQueueMixin:
         review_round: int,
         *,
         workflow_state: str = "fixing",
+        wait_outcome: str = "ci-pending",
     ) -> str:
         """#255: GitHub runs no pull_request CI on a conflicting PR, so the
-        ready at head would wait on CI forever. Once the grace has passed
-        with nothing reported on head, queue one merge-only job there; the
-        ready it posts gets CI and review as usual. It charges no round."""
+        ready or pending APPROVE at head would wait on CI forever. Once the
+        grace has passed with nothing reported on head, queue one merge-only
+        job there; it charges no round."""
+        dedupe_key = _base_update_key(ticket, head)
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            existing = self._existing_base_update(connection, ticket, head)
+            if existing is not None:
+                if (
+                    existing["dedupe_key"] == dedupe_key
+                    and existing["source_comment_id"] == comment.id
+                ):
+                    return "ci-pending-base-update"
+                return wait_outcome
+            if _harness_job_active(connection, key):
+                return wait_outcome
         if self.queue.now() - comment.created_at < BASE_UPDATE_GRACE_SECONDS:
-            return "ci-pending"
+            return wait_outcome
         self._enqueue_base_update(
             ticket,
             comment,

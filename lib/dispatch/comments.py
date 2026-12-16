@@ -63,7 +63,9 @@ if TYPE_CHECKING:
 
 _RECOVERS_EDITED = {
     "ready": frozenset({"queued-review", "answered-review", "queued-ci-fix"}),
-    "verdict": frozenset({"answered-fix", "approve-ci-red-fix", "held-base-update"}),
+    "verdict": frozenset(
+        {"answered-fix", "approve-ci-red-fix", "approve-ci-base-update", "held-base-update"}
+    ),
 }
 
 _RESUMED_OUTCOMES = frozenset(
@@ -87,6 +89,7 @@ _ACCEPTED_MEMORY_OUTCOMES: dict[str, frozenset[str]] = {
             "stuck-ci-red-3",
             "approve-ci-red",
             "approve-ci-red-fix",
+            "approve-ci-base-update",
             "answered-fix",
             "waiting-max-repeat",
             "waiting-max-unsat",
