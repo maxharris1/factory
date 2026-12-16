@@ -87,3 +87,13 @@ every assigned primary QA job in exactly one of terminal, active, explicit unser
 unreconciled, and counts retries and base-check lanes apart from new assignments
 ([tested](../tests/test_qa_cloud.py)).
 Without allocation the first configured runner stays primary.
+
+## Manual QA trials
+
+The [trial ledger](../lib/qa_trial_limits.py) tracks manual trials separately
+from QA routing. If an arm ID arrives after a stop, `record_started` invalidates
+any confirmation for the pending reservation. If the caller supplies a
+`stopper`, the ledger requests shutdown immediately. The arm stays unconfirmed
+until an independent observer confirms termination. The
+[ledger tests](../tests/test_qa_trial_limits.py) cover both launch APIs and
+replay after restart.

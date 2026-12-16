@@ -759,26 +759,33 @@ class TrialLedger:
             return LaunchBudgetDecision(True, (), decision.worst_case_cost, reservation_id=rid)
 
     def _record_outcome(
-        self, reservation_id: str, event: str, detail: dict, *, completing_launch: bool = False,
-    ) -> tuple[bool, StopReason | None]:
+        self, reservation_id: str, event: str, detail: dict,
+    ) -> tuple[bool, ReservationRecord | None, StopReason | None]:
         with self._locked() as fd:
             snap = self._snapshot(fd)
             record = snap.reservations.get(reservation_id)
             if snap.integrity_uncertain or record is None or record.status is not ReservationStatus.RESERVED:
-                return False, snap.stop_reason
+                return False, None, snap.stop_reason
             if reservation_id in snap.stop_confirmations:
-                if not completing_launch:
-                    return False, snap.stop_reason
+                if event != "launch_started":
+                    return False, None, snap.stop_reason
                 event = "late_arm_discovered"
             entry = {"seq": snap.next_seq, "event": event, "reservation_id": reservation_id, "provider": record.provider, **detail}
-            return self._append(fd, entry), snap.stop_reason
+            return self._append(fd, entry), record, snap.stop_reason
 
-    def record_started(self, reservation_id: str, arm_id: str) -> bool:
-        recorded, _ = self._record_outcome(reservation_id, "launch_started", {"arm_id": arm_id})
+    def record_started(self, reservation_id: str, arm_id: str, *, stopper: ArmStopper | None = None) -> bool:
+        if not _identifier(arm_id):
+            return False
+        recorded, record, stop_reason = self._record_outcome(reservation_id, "launch_started", {"arm_id": arm_id})
+        if stop_reason is not None and record is not None:
+            started = replace(record, status=ReservationStatus.STARTED, arm_id=arm_id)
+            _request_shutdown(stopper, started, stop_reason)
         return recorded
 
     def record_failed(self, reservation_id: str, error_type: str) -> bool:
-        recorded, _ = self._record_outcome(reservation_id, "launch_failed", {"error_type": error_type})
+        if not _identifier(error_type):
+            return False
+        recorded, _, _ = self._record_outcome(reservation_id, "launch_failed", {"error_type": error_type})
         return recorded
 
     def request_stop(
@@ -906,7 +913,7 @@ class TrialLedger:
         if not _identifier(arm_id):
             self.record_failed(rid, "InvalidArmId")
             return LaunchBudgetDecision(False, ("launch-arm-id-invalid",), cost, reservation_id=rid)
-        recorded, stop_reason = self._record_outcome(rid, "launch_started", {"arm_id": arm_id}, completing_launch=True)
+        recorded, _, stop_reason = self._record_outcome(rid, "launch_started", {"arm_id": arm_id})
         reasons = () if recorded else ("ledger-outcome-unrecorded",)
         if stop_reason is not None:
             reasons = ("trial-stopped-during-launch", *reasons)
