@@ -2332,6 +2332,7 @@ class QaWorker:
             result = found.result if isinstance(found, PendingBundle) else None
             observed = result is not None or verdict_checkpoint(
                 row.run_id, row.lane_no, row.commit, storage=self.storage(plan.repo), repo=plan.repo,
+                deadline=_deadline(plan, row),
             )
             if observed and result is None:
                 self._progress(row, Milestone.CHECKPOINT)
@@ -2445,6 +2446,7 @@ class QaWorker:
         try:
             if verdict_checkpoint(
                 row.run_id, row.lane_no, row.commit, storage=self.storage(plan.repo), repo=plan.repo,
+                deadline=_deadline(plan, row),
             ):
                 self._progress(row, Milestone.CHECKPOINT)
                 return "handover"
@@ -3001,11 +3003,17 @@ class QaWorker:
                         (json.dumps(result, sort_keys=True), row.lane_id),
                     )
 
+        def before_deadline() -> None:
+            # Only a read that finished before the deadline proves the object was stored by it.
+            if self.queue.now() >= _deadline(plan, row):
+                raise StorageError("intake crossed the deadline")
+
         try:
             found = collect(
                 row.run_id, row.lane_no, storage=storage, repo=plan.repo, ticket=plan.ticket,
                 root=plan.evidence_root, on_result=observed_result,
                 versions=timely_versions() if deadline else None, confirm=timely_versions if deadline else None,
+                check_read=None if deadline else before_deadline,
             )
             if deadline and found is None and row.result is not None:
                 return PendingBundle(row.result)
@@ -3031,7 +3039,10 @@ class QaWorker:
                 and self._gets_checkpoints(row.runner)
             ):
                 with suppress(EvidenceRefused, StorageError):
-                    if verdict_checkpoint(row.run_id, row.lane_no, row.commit, storage=storage, repo=plan.repo):
+                    if verdict_checkpoint(
+                        row.run_id, row.lane_no, row.commit, storage=storage, repo=plan.repo,
+                        deadline=_deadline(plan, row),
+                    ):
                         self._progress(row, Milestone.CHECKPOINT)
             raise
         finally:

@@ -1981,6 +1981,8 @@ def test_final_intake_storage_error_retries_after_restart(tmp_path: Path, ended:
     lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
         {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
     ).encode()
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    lab.storage.stamp(prefix + VERDICT_NAME, started + 60)
     lab.storage.fetch = fetch
     lab.worker = lab.new_worker()
     lab.run.now[0] += 300
@@ -11284,6 +11286,7 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
         lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
             {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
         ).encode()
+        lab.storage.stamp(prefix + VERDICT_NAME, start + 299)
     if restart:
         post = lab.worker.post
         lab.worker = lab.new_worker()
@@ -12308,6 +12311,8 @@ def test_unconfirmed_timeout_stop_storage_fault_excludes_late_pass(
         lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
             {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
         ).encode()
+        [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+        lab.storage.stamp(prefix + VERDICT_NAME, started + 60)
     _upload_pass_bundle(lab, prefix)
 
     lab.worker = lab.new_worker()
@@ -12949,3 +12954,75 @@ def test_runner_fallback_after_slow_outage_signs_a_fresh_window(tmp_path: Path) 
     assert [row[3:6] for row in lab.lanes()] == [("reported", None, "cursor-cloud")]
     assert lab.header()["result"] == "PASS"
     _assert_no_upload_link(lab)
+
+
+def _silent_expiring_lane(tmp_path: Path, runner: str) -> tuple[Lab, ExpiringStorage, float, str, dict[str, str]]:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,), gate="block", timeout_minutes=30)
+    lab.storage = storage = ExpiringStorage(lab)
+    lab.enqueue(ids=1, runner=runner, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    lab.worker.tick()
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    [lane] = lab.fakes[runner].launched
+    run_id = f"run-784-{runner}"
+    prefix = lane_prefix(REPO, run_id, 1)
+    return lab, storage, started, run_id, {
+        name: url for key, url in _brief_upload_urls(lane.brief).items()
+        if (name := key.removeprefix(prefix)) != key
+    }
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_intake_that_crosses_the_deadline_does_not_publish_a_late_bundle(tmp_path: Path, runner: str) -> None:
+    lab, storage, started, run_id, urls = _silent_expiring_lane(tmp_path, runner)
+    result, data = _pass_pair(run_id, 1)
+    lab.run.now[0] = started + 1795
+    assert storage.post(urls[RESULT_NAME], result)
+    fetch = storage.fetch
+
+    def crossing(key: str, dest: Path, max_bytes: int) -> bool:
+        found = fetch(key, dest, max_bytes)
+        if key.endswith(RESULT_NAME) and lab.run.now[0] < started + 1801:
+            lab.run.now[0] = started + 1801
+            assert storage.post(urls[BUNDLE_NAME], data)
+        return found
+
+    storage.fetch = crossing
+    _poll_at(lab, started + 1799)
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "handover-timeout")]
+    assert lab.header()["result"] == "BLOCKED"
+    assert len(lab.launched()) == 1
+    [(evidence,)] = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-deadline-evidence'")
+    assert evidence.endswith("result=timely -5s; bundle=late +1s")
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("commit", [HEAD_A, HEAD_B], ids=["same-commit", "other-commit"])
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_a_verdict_marker_stored_after_the_deadline_does_not_grade_or_retry(
+    tmp_path: Path, runner: str, commit: str
+) -> None:
+    lab, storage, started, run_id, urls = _silent_expiring_lane(tmp_path, runner)
+    lab.run.now[0] = started + 1801
+    assert storage.post(urls[VERDICT_NAME], json.dumps({"run_id": run_id, "lane": 1, "commit": commit}).encode())
+    _poll_at(lab, started + 1830)
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    assert len(lab.launched()) == 1
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_a_verdict_marker_stored_by_the_deadline_still_marks_a_handover(tmp_path: Path, runner: str) -> None:
+    lab, storage, started, run_id, urls = _silent_expiring_lane(tmp_path, runner)
+    lab.run.now[0] = started + 1795
+    assert storage.post(urls[VERDICT_NAME], json.dumps({"run_id": run_id, "lane": 1, "commit": HEAD_A}).encode())
+    _poll_at(lab, started + 1830)
+    lab.tick(2)
+
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "handover-timeout")]
+    assert len(lab.launched()) == 1
