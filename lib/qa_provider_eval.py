@@ -5,14 +5,16 @@ import json
 import math
 import shutil
 import sqlite3
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
+from statistics import NormalDist
 from types import MappingProxyType
 
 from lib import eval_lane_health, qa_lane_diagnosis
@@ -1344,6 +1346,103 @@ class ProviderReport:
     excluded: dict[str, int]
     min_useful_effect: float
     effects: tuple[Effect, ...]
+
+
+@dataclass(frozen=True)
+class AnalysisCriteria:
+    frozen_at: str
+    baseline: str
+    exploration: str
+    min_reliability: float
+    min_accuracy: float
+    noninferiority_margin: float
+    min_useful_effect: float
+    alpha: float
+    power: float
+    icc: float
+    mean_cluster_size: float
+    baseline_reliability: float
+    baseline_accuracy: float
+
+    def __post_init__(self) -> None:
+        frozen = qa_lane_diagnosis.parse_utc(_nonempty_str(self.frozen_at, "frozen_at"))
+        object.__setattr__(self, "frozen_at", frozen.isoformat().replace("+00:00", "Z"))
+        if self.baseline not in QA_RUNNERS or self.exploration not in QA_RUNNERS or self.baseline == self.exploration:
+            raise ValueError("expected two distinct QA runners")
+        for field in fields(self):
+            name = field.name
+            if name in ("frozen_at", "baseline", "exploration"):
+                continue
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+                raise ValueError(f"{name} must be a finite nonnegative number")
+            if name == "mean_cluster_size":
+                if value < 1:
+                    raise ValueError("mean_cluster_size must be at least one")
+            elif name == "icc":
+                if value > 1:
+                    raise ValueError("icc must be in [0, 1]")
+            elif not 0 < value < 1:
+                raise ValueError(f"{name} must be in (0, 1)")
+            object.__setattr__(self, name, float(value) or 0.0)
+        for rate in (self.baseline_reliability, self.baseline_accuracy):
+            if self.min_useful_effect > max(rate, 1 - rate):
+                raise ValueError("minimum useful effect is unreachable from the baseline")
+
+
+def criteria_from_mapping(raw: object) -> AnalysisCriteria:
+    if not isinstance(raw, Mapping) or raw.keys() != {field.name for field in fields(AnalysisCriteria)}:
+        raise ValueError("expected exactly the analysis criteria fields")
+    return AnalysisCriteria(**raw)
+
+
+def criteria_digest(criteria: AnalysisCriteria) -> str:
+    return _canonical_digest(asdict(criteria))
+
+
+@dataclass(frozen=True)
+class MetricBudget:
+    assignments_per_arm: int
+    prs_per_arm: int
+
+
+@dataclass(frozen=True)
+class SampleBudget:
+    criteria_digest: str
+    design_effect: float
+    first_return: MetricBudget
+    accuracy: MetricBudget
+    assignments_per_arm: int
+    prs_per_arm: int
+
+
+def prospective_sample_budget(criteria: AnalysisCriteria) -> SampleBudget:
+    normal = NormalDist()
+    z_alpha = -normal.inv_cdf(criteria.alpha / 2)
+    z_power = normal.inv_cdf(criteria.power)
+    m = criteria.mean_cluster_size
+    design_effect = 1 + (m - 1) * criteria.icc
+    delta = criteria.min_useful_effect
+
+    def per_arm(baseline: float) -> MetricBudget:
+        alternative = baseline - delta if baseline >= 0.5 else baseline + delta
+        pooled = (baseline + alternative) / 2
+        null_sd = math.sqrt(2 * pooled * (1 - pooled))
+        alternative_sd = math.sqrt(baseline * (1 - baseline) + alternative * (1 - alternative))
+        try:
+            n = (max(0, z_alpha * null_sd + z_power * alternative_sd) / delta) ** 2
+            assignments = max(1, math.ceil(n * design_effect))
+        except OverflowError as exc:
+            raise ValueError("sample budget exceeds numeric range") from exc
+        return MetricBudget(assignments, math.ceil(assignments / m))
+
+    first_return = per_arm(criteria.baseline_reliability)
+    accuracy = per_arm(criteria.baseline_accuracy)
+    return SampleBudget(
+        criteria_digest(criteria), design_effect, first_return, accuracy,
+        max(first_return.assignments_per_arm, accuracy.assignments_per_arm),
+        max(first_return.prs_per_arm, accuracy.prs_per_arm),
+    )
 
 
 @dataclass(frozen=True)

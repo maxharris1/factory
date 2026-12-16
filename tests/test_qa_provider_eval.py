@@ -3,7 +3,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1644,3 +1644,109 @@ def test_comparison_rejects_identical_providers_and_invalid_effect():
         compare_paired(compare_matched_pairs(_pairs(2)), CLAUDE, CLAUDE, 0.1)
     with pytest.raises(ValueError):
         compare_paired(compare_matched_pairs(_pairs(2)), CLAUDE, CURSOR, 0)
+
+
+def _criteria(**changes):
+    return {
+        "frozen_at": "2026-12-01T00:00:00Z", "baseline": CLAUDE, "exploration": CURSOR,
+        "min_reliability": 0.85, "min_accuracy": 0.9, "noninferiority_margin": 0.03,
+        "min_useful_effect": 0.1, "alpha": 0.05, "power": 0.8, "icc": 0.2,
+        "mean_cluster_size": 4, "baseline_reliability": 0.8, "baseline_accuracy": 0.9,
+        **changes,
+    }
+
+
+def test_criteria_digest_is_canonical_and_binds_every_field():
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping
+
+    raw = _criteria()
+    frozen = criteria_from_mapping(raw)
+    digest = criteria_digest(frozen)
+    assert digest == "dcd11c93c16e41e5674a08c38a9a56abb46d4c5690e51898bea4b8e9a54b83f8"
+    equivalent = _criteria(mean_cluster_size=4.0, frozen_at="2026-12-01T00:00:00+00:00")
+    assert criteria_digest(criteria_from_mapping(dict(reversed(equivalent.items())))) == digest
+    alternatives = {"frozen_at": UNTIL, "baseline": "local-docker", "exploration": "local-docker"}
+    for key, value in raw.items():
+        changed = alternatives[key] if key in alternatives else value + 0.01
+        assert criteria_digest(replace(frozen, **{key: changed})) != digest
+    with pytest.raises(FrozenInstanceError):
+        frozen.alpha = 0.1
+
+
+@pytest.mark.parametrize("changes", [
+    {"unknown": 1}, {"frozen_at": None}, {"frozen_at": "2026-12-01T00:00:00"},
+    {"frozen_at": "2026-12-01T01:00:00+01:00"}, {"baseline": CURSOR}, {"exploration": "unknown"},
+    {"min_accuracy": 1}, {"min_reliability": 0}, {"noninferiority_margin": -0.1},
+    {"min_useful_effect": 0}, {"alpha": "0.05"}, {"power": float("nan")},
+    {"baseline_accuracy": 1.1}, {"baseline_reliability": False}, {"icc": -0.1}, {"icc": 1.1},
+    {"icc": True}, {"mean_cluster_size": 0.9}, {"mean_cluster_size": float("inf")},
+    {"mean_cluster_size": 10**400}, {"min_useful_effect": 0.85},
+])
+def test_criteria_reject_invalid_fields(changes):
+    from lib.qa_provider_eval import criteria_from_mapping
+
+    with pytest.raises(ValueError):
+        criteria_from_mapping(_criteria(**changes))
+
+
+def test_criteria_require_complete_mapping():
+    from lib.qa_provider_eval import criteria_from_mapping
+
+    incomplete = _criteria()
+    del incomplete["alpha"]
+    for raw in (None, [], incomplete):
+        with pytest.raises(ValueError):
+            criteria_from_mapping(raw)
+
+
+def test_budget_matches_hand_computed_values_and_grows_with_icc():
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping, prospective_sample_budget
+
+    criteria = criteria_from_mapping(_criteria())
+    budget = prospective_sample_budget(criteria)
+    assert budget.criteria_digest == criteria_digest(criteria)
+    assert budget.design_effect == pytest.approx(1.6)
+    assert (budget.first_return.assignments_per_arm, budget.first_return.prs_per_arm) == (470, 118)
+    assert (budget.accuracy.assignments_per_arm, budget.accuracy.prs_per_arm) == (319, 80)
+    assert (budget.assignments_per_arm, budget.prs_per_arm) == (470, 118)
+    with pytest.raises(FrozenInstanceError):
+        budget.prs_per_arm = 1
+
+    independent = prospective_sample_budget(replace(criteria, icc=0))
+    single = prospective_sample_budget(replace(criteria, mean_cluster_size=1))
+    correlated = prospective_sample_budget(replace(criteria, icc=1))
+    assert independent.assignments_per_arm == single.assignments_per_arm == single.prs_per_arm == 294
+    assert independent.prs_per_arm == 74 < budget.prs_per_arm < correlated.prs_per_arm == 294
+    assert prospective_sample_budget(replace(criteria, mean_cluster_size=5)).assignments_per_arm > 470
+    assert prospective_sample_budget(replace(criteria, baseline_reliability=0.2)).first_return == budget.first_return
+    assert prospective_sample_budget(replace(criteria, power=0.9)).prs_per_arm > 118
+    assert prospective_sample_budget(replace(criteria, alpha=0.01)).prs_per_arm > 118
+    harder = prospective_sample_budget(replace(criteria, baseline_accuracy=0.5))
+    assert harder.assignments_per_arm == harder.accuracy.assignments_per_arm == 620
+    assert harder.prs_per_arm == 155
+
+
+@pytest.mark.parametrize("changes", [{"min_useful_effect": 1e-200}, {"mean_cluster_size": 1e308}])
+def test_budget_rejects_unrepresentable_counts(changes):
+    from lib.qa_provider_eval import criteria_from_mapping, prospective_sample_budget
+
+    with pytest.raises(ValueError):
+        prospective_sample_budget(criteria_from_mapping(_criteria(**changes)))
+
+
+def test_budget_replay_preserves_source(tmp_path):
+    from lib.qa_provider_eval import criteria_from_mapping, prospective_sample_budget
+
+    source = tmp_path / "criteria.json"
+    source.write_text(json.dumps(_criteria()))
+    before = source.read_bytes(), source.stat().st_mtime_ns
+
+    def replay():
+        raw = json.loads(source.read_bytes())
+        budget = prospective_sample_budget(criteria_from_mapping(raw))
+        assert raw == _criteria()
+        return json.dumps(asdict(budget), sort_keys=True)
+
+    assert replay() == replay()
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == before
+    assert list(tmp_path.iterdir()) == [source]
