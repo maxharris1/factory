@@ -1792,7 +1792,15 @@ class QaWorker:
                         self._unplanned(job, storage_exc, now)
                         return
                     with self.queue.connect() as connection:
+                        connection.execute("BEGIN IMMEDIATE")
                         _restart_wait(connection, job.id, now)
+                        noted = _record_unserved_event(
+                            connection, job, assigned=assignment.selected, stage="claim", now=now,
+                            reasons={assignment.selected: selected_reason},
+                        )
+                        connection.commit()
+                    if noted:
+                        self.log(f"qa job {job.id}: unserved (assigned {assignment.selected}, {selected_reason})")
                     return
             self._unplanned(job, exc, now)
             return
@@ -3875,17 +3883,208 @@ def _last_move_reason(connection: sqlite3.Connection, job_id: str, to_runner: st
         """,
         (job_id,),
     ).fetchall()
-    for row in rows:
-        if row["event"] == "qa-requeued":
+    for event, detail in rows:
+        if event == "qa-requeued":
             return None
         try:
-            payload = json.loads(row["detail"])
+            payload = json.loads(detail)
         except json.JSONDecodeError:
             continue
         if isinstance(payload, Mapping) and payload.get("to") == to_runner:
             reason = payload.get("reason")
             if isinstance(reason, str) and reason in MOVE_REASONS:
                 return reason
+    return None
+
+
+ReconciledState = Literal["terminal", "active", "unserved", "unreconciled"]
+AssignmentKind = Literal["new", "retry"]
+
+
+@dataclass(frozen=True)
+class ReconciledJob:
+    job_id: str
+    run_id: str | None
+    repo: str
+    ticket_id: str
+    head: str | None
+    assignment_id: str | None
+    assigned: str
+    actual: str | None
+    move_reason: str | None
+    state: ReconciledState
+    kind: AssignmentKind
+    attempt: int
+    unserved_reason: str | None
+    unserved_reasons: Mapping[str, str]
+    head_lanes: int
+    regression_lanes: int
+    base_check_lanes: int
+    lane_retries: int
+
+    @property
+    def lane_count(self) -> int:
+        return self.head_lanes + self.regression_lanes + self.base_check_lanes
+
+
+@dataclass(frozen=True)
+class AssignmentReconciliation:
+    jobs: tuple[ReconciledJob, ...]
+
+    def _count(self, **match: str) -> int:
+        return sum(all(getattr(job, key) == value for key, value in match.items()) for job in self.jobs)
+
+    def _lanes(self, name: str) -> int:
+        return sum(getattr(job, name) for job in self.jobs)
+
+    @property
+    def total(self) -> int:
+        return len(self.jobs)
+
+    @property
+    def terminal(self) -> int:
+        return self._count(state="terminal")
+
+    @property
+    def active(self) -> int:
+        return self._count(state="active")
+
+    @property
+    def unserved(self) -> int:
+        return self._count(state="unserved")
+
+    @property
+    def unreconciled(self) -> int:
+        return self._count(state="unreconciled")
+
+    @property
+    def new_assignments(self) -> int:
+        return self._count(kind="new")
+
+    @property
+    def retries(self) -> int:
+        return self._count(kind="retry")
+
+    @property
+    def no_lane_jobs(self) -> int:
+        return sum(job.lane_count == 0 for job in self.jobs)
+
+    @property
+    def head_lanes(self) -> int:
+        return self._lanes("head_lanes")
+
+    @property
+    def regression_lanes(self) -> int:
+        return self._lanes("regression_lanes")
+
+    @property
+    def base_check_lanes(self) -> int:
+        return self._lanes("base_check_lanes")
+
+    @property
+    def lane_retries(self) -> int:
+        return self._lanes("lane_retries")
+
+    @property
+    def reconciled(self) -> bool:
+        return self.unreconciled == 0
+
+
+def reconcile_assignments(connection: sqlite3.Connection) -> AssignmentReconciliation:
+    tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    rows = connection.execute(
+        "SELECT id, repo, ticket_id, head, attempt, state, detail FROM jobs WHERE action = 'qa' "
+        "ORDER BY created_at, rowid"
+    ).fetchall()
+    seen: set[tuple[str, str, str | None]] = set()
+    reconciled: list[ReconciledJob] = []
+    for job_id, repo, ticket_id, head, attempt, job_state, raw_detail in rows:
+        detail = json.loads(job_detail.load_row(connection, job_id, raw_detail) or "{}")
+        if detail.get("arm", "primary") != "primary":
+            continue
+        head = head or detail.get("head")
+        key = (repo.lower(), str(ticket_id), head)
+        repeated = key in seen
+        seen.add(key)
+        assignment = Assignment.of(detail.get("assignment"))
+        if assignment is None:
+            continue
+        lanes = (
+            connection.execute(
+                "SELECT kind, attempt, state, runner, agent_id FROM qa_lanes WHERE job_id = ? "
+                "ORDER BY started_at, rowid",
+                (job_id,),
+            ).fetchall()
+            if "qa_lanes" in tables
+            else []
+        )
+        run_states = (
+            {state for (state,) in connection.execute("SELECT state FROM qa_runs WHERE job_id = ?", (job_id,))}
+            if "qa_runs" in tables
+            else set()
+        )
+        unserved: Mapping | None = None
+        if "job_events" in tables:
+            latest = connection.execute(
+                """
+                SELECT event, detail FROM job_events
+                WHERE job_id = ? AND event IN ('qa-unserved', 'qa-runner-moved', 'qa-requeued')
+                ORDER BY id DESC LIMIT 1
+                """,
+                (job_id,),
+            ).fetchone()
+            if latest is not None and latest[0] == "qa-unserved":
+                unserved = _bounded_unserved(latest[1])
+        if job_state == "running" or any(lane[2] in OPEN for lane in lanes):
+            state: ReconciledState = "active"
+        elif job_state in ("done", "failed", "cancelled") or run_states & {"reported", "cancelled", "stale"}:
+            state = "terminal"
+        elif job_state == "queued" and unserved is not None:
+            state = "unserved"
+        else:
+            state = "unreconciled"
+        accepted = [lane[3] for lane in lanes if lane[4]]
+        actual = accepted[-1] if accepted else None
+        kinds = Counter(lane[0] for lane in lanes)
+        reconciled.append(ReconciledJob(
+            job_id=job_id,
+            run_id=detail.get("run_id"),
+            repo=repo,
+            ticket_id=str(ticket_id),
+            head=head,
+            assignment_id=assignment.assignment_id,
+            assigned=assignment.selected,
+            actual=actual,
+            move_reason=(
+                _last_move_reason(connection, job_id, actual)
+                if actual is not None and actual != assignment.selected and "job_events" in tables
+                else None
+            ),
+            state=state,
+            kind="retry" if attempt > 1 or repeated else "new",
+            attempt=attempt,
+            unserved_reason=unserved.get("reason") if state == "unserved" else None,
+            unserved_reasons=dict(unserved.get("reasons") or {}) if state == "unserved" else {},
+            head_lanes=kinds["head"],
+            regression_lanes=kinds["regression"],
+            base_check_lanes=kinds["base-check"],
+            lane_retries=sum(lane[1] > 1 for lane in lanes),
+        ))
+    return AssignmentReconciliation(tuple(reconciled))
+
+
+def _bounded_unserved(raw: str | None) -> Mapping | None:
+    try:
+        payload = json.loads(raw or "")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    reasons = payload.get("reasons")
+    if payload.get("reason") in UNSERVED_REASONS or (
+        isinstance(reasons, Mapping) and reasons and all(reason in MOVE_REASONS for reason in reasons.values())
+    ):
+        return payload
     return None
 
 
