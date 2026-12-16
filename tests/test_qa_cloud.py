@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType
-from typing import get_args
+from typing import Any, get_args
 
 import pytest
 
@@ -39,6 +39,7 @@ from lib.browser_stream import FRAME_CAP, FrameStore
 from lib import cli
 from lib import device_pool
 from lib import lane_limit
+from lib import qa_lane_progress
 from lib import qa_provider_eval
 from lib import telemetry
 from lib import usage_readings
@@ -57,9 +58,10 @@ from lib.qa_cloud import (
     plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, Arrival, collect, judge_arrivals, lane_dir, record_evidence_dir, run_dir
-from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, report_to_dict
+from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, render_text, report_to_dict
 from lib.qa_runner_policy import decide_qa_runner
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_runners import claude_cloud
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from tests.qa_fakes import FakeRunner
@@ -11478,3 +11480,262 @@ def test_unconfirmed_timeout_stop_bundle_storage_fault_preserves_result(
     assert "verdict checkpoint uploaded, result missing" not in lab.only_comment()
     assert fake.stopped == [lab.agent_id(1)]
     assert not lane_dir(lab.root, REPO, "784", "run-784-claude-cloud", 1).exists()
+
+
+_SYNTHETIC_POOL_KEY = b"\x5a" * 32
+
+
+def _wrap_launch_served_by(fake: Any, served_by: Any) -> None:
+    orig_launch = fake.launch
+
+    def launch(lane: Lane) -> Launched:
+        launched = orig_launch(lane)
+        return replace(launched, served_by=served_by)
+
+    fake.launch = launch
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_pool_member_reaches_progress_without_leaking(tmp_path: Path, replay_root: Path) -> None:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    labels = claude_cloud._pool_labels(
+        _SYNTHETIC_POOL_KEY,
+        REPO,
+        "staging",
+        ["syn-member-a", "syn-member-b"],
+    )
+    label = labels["syn-member-a"]
+    other_label = labels["syn-member-b"]
+    sentinels = (
+        "syn-member-a",
+        "syn-member-b",
+        "prov-raw-77",
+        "/syn/home/a/.claude",
+        "https://syn.invalid/a",
+        "SYN-TRANSCRIPT",
+        _SYNTHETIC_POOL_KEY.hex(),
+    )
+
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud",))
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    fake = lab.fakes["claude-cloud"]
+    assert isinstance(fake, FakeRunner)
+    _wrap_launch_served_by(fake, label)
+
+    lab.enqueue(ids=1, runner="claude-cloud")
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_lanes")
+    checkpoint_prefix = lane_prefix(REPO, run_id, 1) + "live/qa-1"
+    sentinel_blob = " ".join(sentinels)
+    lab.storage.objects[checkpoint_prefix + ".png"] = png()
+    lab.storage.objects[checkpoint_prefix + ".json"] = note("qa-1", sentinel_blob)
+    lab.worker.stream_activity()
+
+    lab.run.now[0] += 300
+    lab.tick()
+
+    qa_lane_rows = lab.run.rows("SELECT * FROM qa_lanes")
+    assert len(qa_lane_rows) == 1
+    [(attempt_no, agent_id, agent_url)] = lab.run.rows("SELECT attempt, agent_id, agent_url FROM qa_lanes")
+    assert attempt_no == 1
+    assert any("stalled at" in line for line in lab.logs)
+
+    progress_dir = lab.run.queue.path.parent / "qa-progress"
+    progress_files = sorted(progress_dir.glob("*.json"))
+    assert len(progress_files) == 1
+    progress_raw = json.loads(progress_files[0].read_text(encoding="utf-8"))
+    assert progress_raw["pool_member"] == label
+
+    other_progress_text = json.dumps({k: v for k, v in progress_raw.items() if k != "pool_member"}, sort_keys=True)
+    qa_lanes_text = json.dumps(qa_lane_rows)
+    posted_text = json.dumps(lab.posted, sort_keys=True)
+    header_text = json.dumps(lab.header(), sort_keys=True)
+    brief_text = "\n".join(lane.brief for lane in lab.launched())
+    telemetry_rows = lane_telemetry(lab)
+    assert len(telemetry_rows) == 1
+    telemetry_text = json.dumps(telemetry_rows)
+
+    [(started_at,)] = lab.run.rows("SELECT MIN(started_at) FROM qa_lanes")
+    lanes = lab.run.rows(
+        "SELECT lane_id, kind, slice, commit_sha, runner, started_at, finished_at, state, reason, activity_polls "
+        "FROM qa_lanes"
+    )
+    observations = [
+        {
+            "lane_id": lid, "repo": REPO, "pr": 833, "kind": kind, "slice": lane_slice, "head": head,
+            "runner": runner, "started_at": s_at, "finished_at": f_at, "at": f_at,
+            "state": state, "reason": reason, "activity_polls": polls,
+        }
+        for lid, kind, lane_slice, head, runner, s_at, f_at, state, reason, polls in lanes
+    ]
+    diagnosis = build_diagnosis(
+        observations,
+        load_progress(progress_dir),
+        repo=REPO,
+        since=datetime.fromtimestamp(started_at - 3600, timezone.utc),
+        until=datetime.fromtimestamp(lab.run.now[0] + 1, timezone.utc),
+    )
+    assert diagnosis.runners["claude-cloud"].stage_counts == {"checkpoint-without-bundle": 1}
+    diagnosis_text = render_text(diagnosis) + "\n" + json.dumps(report_to_dict(diagnosis), sort_keys=True)
+    logs_text = "\n".join(lab.logs)
+
+    forbidden_everywhere = (label, other_label, *sentinels)
+    surfaces = {
+        "other_progress_fields": other_progress_text,
+        "logs": logs_text,
+        "qa_lanes": qa_lanes_text,
+        "posted": posted_text,
+        "header": header_text,
+        "brief": brief_text,
+        "telemetry": telemetry_text,
+        "diagnosis": diagnosis_text,
+    }
+    for surface_name, text in surfaces.items():
+        for token in forbidden_everywhere:
+            assert token not in text, f"{token!r} leaked into {surface_name}"
+
+    progress_bytes = progress_files[0].read_bytes()
+    assert _SYNTHETIC_POOL_KEY not in progress_bytes
+    for token in (agent_id, agent_url, *sentinels):
+        assert token not in progress_bytes.decode("utf-8")
+        assert token not in logs_text
+        assert token not in diagnosis_text
+        assert token not in telemetry_text
+
+
+def _pool_member_snapshot(lab: Lab) -> dict[str, object]:
+    return {
+        "qa_lanes": lab.run.rows(
+            """
+            SELECT slice, kind, lane_no, scenarios, commit_sha, base_commit, runner,
+                   agent_id, agent_url, state, attempt, reason, result,
+                   started_at, finished_at, launch_called_at, pack_keys, activity_polls
+            FROM qa_lanes
+            ORDER BY slice, attempt
+            """
+        ),
+        "qa_runs": lab.run.rows("SELECT state, runner, result, cause, reason FROM qa_runs ORDER BY rowid"),
+        "jobs": lab.run.rows("SELECT state, attempt FROM jobs ORDER BY rowid"),
+        "moves": lab.run.rows("SELECT event, detail FROM job_events WHERE event = 'qa-runner-moved' ORDER BY rowid"),
+        "launched": {
+            name: [
+                (lane.repo, lane.base_ref, lane.environment_name, lane.model, lane.commits, lane.brief)
+                for lane in fake.launched
+            ]
+            for name, fake in sorted(lab.fakes.items())
+        },
+        "stopped": {name: list(fake.stopped) for name, fake in sorted(lab.fakes.items())},
+        "posted": [(pr, body) for _, (pr, body) in sorted(lab.posted.items())],
+        "result": lab.header()["result"],
+    }
+
+
+def _drive_pool_member_flows(
+    tmp_path: Path,
+    served_by: object,
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    raise_sanitizer: bool = False,
+) -> tuple[dict[str, object], list[str], dict[str, object], list[str], dict[str, object], list[str]]:
+    def _setup(lab: Lab) -> None:
+        fake = lab.fakes["claude-cloud"]
+        assert isinstance(fake, FakeRunner)
+        _wrap_launch_served_by(fake, served_by)
+
+    with monkeypatch.context() as patch:
+        if raise_sanitizer:
+            def _boom(_value: object) -> None:
+                raise RuntimeError("pool member sanitizer failed /syn/home/a/.claude")
+
+            patch.setattr(qa_lane_progress, "_sanitize_pool_member", _boom)
+
+        lab_timeout = Lab(tmp_path / "timeout", lanes=1)
+        _setup(lab_timeout)
+        lab_timeout.enqueue(ids=2)
+        lab_timeout.silent.add((0, 1))
+        lab_timeout.tick(9)
+        assert lab_timeout.posted == {}
+        lab_timeout.tick(3)
+        timeout_snap = _pool_member_snapshot(lab_timeout)
+
+        lab_pass = Lab(tmp_path / "pass", lanes=1)
+        _setup(lab_pass)
+        lab_pass.enqueue(ids=1)
+        lab_pass.tick(2)
+        pass_snap = _pool_member_snapshot(lab_pass)
+
+        lab_retry = Lab(tmp_path / "retry", lanes=1, runners=("claude-cloud", "cursor-cloud"))
+        _setup(lab_retry)
+        lab_retry.enqueue(ids=1)
+        lab_retry.broken[(0, 1)] = lambda result: result.pop("commit")
+        lab_retry.tick(3)
+        retry_snap = _pool_member_snapshot(lab_retry)
+
+    return timeout_snap, lab_timeout.logs, pass_snap, lab_pass.logs, retry_snap, lab_retry.logs
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    ("case", "served_by", "raise_sanitizer"),
+    [
+        ("valid", "VALID", False),
+        ("path", "/syn/home/a/.claude", False),
+        ("url", "https://syn.invalid/a", False),
+        ("none", None, False),
+        ("raise", "VALID", True),
+    ],
+)
+def test_pool_member_failure_is_inert(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    served_by: object,
+    raise_sanitizer: bool,
+) -> None:
+    valid_label = claude_cloud._pool_labels(
+        _SYNTHETIC_POOL_KEY,
+        REPO,
+        "staging",
+        ["syn-member-a", "syn-member-b"],
+    )["syn-member-a"]
+    actual_served_by = valid_label if served_by == "VALID" else served_by
+
+    base_timeout, base_timeout_logs, base_pass, base_pass_logs, base_retry, base_retry_logs = (
+        _drive_pool_member_flows(tmp_path / "baseline", None, monkeypatch=monkeypatch)
+    )
+    got_timeout, got_timeout_logs, got_pass, got_pass_logs, got_retry, got_retry_logs = (
+        _drive_pool_member_flows(
+            tmp_path / case,
+            actual_served_by,
+            monkeypatch=monkeypatch,
+            raise_sanitizer=raise_sanitizer,
+        )
+    )
+
+    assert base_timeout["result"] == "BLOCKED"
+    assert base_pass["result"] == "PASS"
+    assert base_retry["result"] == "PASS"
+    assert len(base_retry["qa_lanes"]) == 2
+
+    assert got_timeout == base_timeout
+    assert got_pass == base_pass
+    assert got_retry == base_retry
+
+    if raise_sanitizer:
+        assert got_pass_logs == [*base_pass_logs, "qa progress: RuntimeError"]
+        assert [line for line in got_timeout_logs if line.startswith("qa progress:")] == ["qa progress: RuntimeError"]
+        assert [line for line in got_timeout_logs if not line.startswith("qa progress:")] == [
+            line for line in base_timeout_logs if "stalled at" not in line
+        ]
+        assert [line for line in got_retry_logs if line.startswith("qa progress:")] == [
+            "qa progress: RuntimeError",
+            "qa progress: RuntimeError",
+        ]
+        assert all("/syn/home/a/.claude" not in line for line in (*got_timeout_logs, *got_pass_logs, *got_retry_logs))
+    else:
+        assert got_timeout_logs == base_timeout_logs
+        assert got_pass_logs == base_pass_logs
+        assert got_retry_logs == base_retry_logs

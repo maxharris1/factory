@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -62,6 +63,8 @@ LEGACY_SERIALIZED_KEYS: frozenset[str] = frozenset({
 
 _OBSERVER_KEYS = LEGACY_SERIALIZED_KEYS | {"observer"}
 SERIALIZED_KEYS: frozenset[str] = _OBSERVER_KEYS | {"activity_observable"}
+_POOL_MEMBER_KEYS: frozenset[str] = SERIALIZED_KEYS | {"pool_member"}
+POOL_MEMBER = re.compile(r"^[0-9a-f]{10}\.[0-9a-f]{10}$")
 
 _OBSERVER_PRIORITY: Mapping[ObserverState | None, int] = MappingProxyType({
     "available": 0,
@@ -96,12 +99,14 @@ class LaneProgress:
     observed: Mapping[Milestone, float] = field(default_factory=lambda: MappingProxyType({}))
     activity_observable: bool = True
     observer: ObserverState | None = "available"
+    pool_member: str | None = None
 
     def __post_init__(self) -> None:
         if self.observer not in _OBSERVER_PRIORITY:
             raise ValueError(f"invalid observer state: {self.observer!r}")
         if not isinstance(self.observed, MappingProxyType):
             object.__setattr__(self, "observed", MappingProxyType(dict(self.observed)))
+        object.__setattr__(self, "pool_member", _sanitize_pool_member(self.pool_member))
 
 
 @dataclass(frozen=True)
@@ -134,6 +139,23 @@ def _finite_float(value: object) -> float:
     return result
 
 
+def _sanitize_pool_member(value: object) -> str | None:
+    return value if isinstance(value, str) and POOL_MEMBER.fullmatch(value) else None
+
+
+def _merge_pool_member(
+    existing: str | None,
+    incoming: str | None,
+    *,
+    accepted: bool,
+) -> str | None:
+    if incoming is None:
+        return existing
+    if existing is None:
+        return None if accepted else incoming
+    return existing if existing == incoming else None
+
+
 def _merge_observer(
     existing: ObserverState | None,
     incoming: ObserverState | None,
@@ -149,7 +171,7 @@ def parse_observer_field(raw: Mapping[str, object]) -> tuple[ObserverState | Non
     keys = set(raw.keys())
     if keys == LEGACY_SERIALIZED_KEYS:
         return None, None
-    if keys == SERIALIZED_KEYS:
+    if keys in (SERIALIZED_KEYS, _POOL_MEMBER_KEYS):
         if not isinstance(raw["activity_observable"], bool):
             return None, "invalid activity observability"
     elif keys != _OBSERVER_KEYS:
@@ -178,12 +200,10 @@ def observe(
     ts = _finite_float(now)
     updated_observed = dict(progress.observed)
     updated_observed[milestone] = ts
-    return LaneProgress(
-        attempt=progress.attempt,
+    return replace(
+        progress,
         reached=milestone,
         observed=updated_observed,
-        activity_observable=progress.activity_observable,
-        observer=progress.observer,
     )
 
 
@@ -272,7 +292,7 @@ def _fold_seeds(
 
 
 def _serialize(progress: LaneProgress) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "lane_id": progress.attempt.lane_id,
         "run_id": progress.attempt.run_id,
         "attempt": progress.attempt.attempt,
@@ -282,6 +302,9 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
         "observer": progress.observer,
         "activity_observable": progress.activity_observable,
     }
+    if progress.pool_member is not None:
+        payload["pool_member"] = progress.pool_member
+    return payload
 
 
 def _parse_payload(
@@ -339,6 +362,7 @@ def _parse_payload(
             observed=observed,
             activity_observable=raw.get("activity_observable", activity_observable),
             observer=observer,
+            pool_member=_sanitize_pool_member(raw.get("pool_member")),
         ),
         None,
     )
@@ -405,16 +429,25 @@ class ProgressRecorder:
         *,
         activity_observable: bool,
         observer: ObserverState | None,
+        pool_member: str | None = None,
     ) -> tuple[LaneProgress | None, LaneProgress]:
         disk = self._read_disk(attempt, activity_observable=activity_observable)
+        clean_pool_member = _sanitize_pool_member(pool_member)
         if disk is not None:
             merged = _merge_observer(disk.observer, observer)
-            base = disk if merged == disk.observer else replace(disk, observer=merged)
+            accepted = disk.reached is not None and disk.reached >= Milestone.RUNNER_ACCEPTED
+            merged_pool_member = _merge_pool_member(disk.pool_member, clean_pool_member, accepted=accepted)
+            base = (
+                disk
+                if merged == disk.observer and merged_pool_member == disk.pool_member
+                else replace(disk, observer=merged, pool_member=merged_pool_member)
+            )
         else:
             base = LaneProgress(
                 attempt=attempt,
                 activity_observable=activity_observable,
                 observer=observer,
+                pool_member=clean_pool_member,
             )
         return disk, base
 
@@ -427,11 +460,13 @@ class ProgressRecorder:
         launch_called_at: float | None = None,
         started_at: float | None = None,
         agent_id: str | None = None,
+        pool_member: str | None = None,
     ) -> LaneProgress:
         _, base = self._prepare_base(
             attempt,
             activity_observable=activity_observable,
             observer=observer,
+            pool_member=pool_member,
         )
         return _fold_seeds(
             base,
@@ -482,6 +517,7 @@ class ProgressRecorder:
             or updated.reached != disk.reached
             or updated.observed != disk.observed
             or updated.observer != disk.observer
+            or updated.pool_member != disk.pool_member
         ):
             self.save(updated)
         return updated
@@ -497,11 +533,13 @@ class ProgressRecorder:
         launch_called_at: float | None = None,
         started_at: float | None = None,
         agent_id: str | None = None,
+        pool_member: str | None = None,
     ) -> LaneProgress:
         disk, base = self._prepare_base(
             attempt,
             activity_observable=activity_observable,
             observer=observer,
+            pool_member=pool_member,
         )
         seeded = _fold_seeds(
             base,
@@ -515,6 +553,7 @@ class ProgressRecorder:
             or updated.reached != disk.reached
             or updated.observed != disk.observed
             or updated.observer != disk.observer
+            or updated.pool_member != disk.pool_member
         ):
             self.save(updated)
         return updated
