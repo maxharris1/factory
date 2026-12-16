@@ -526,6 +526,47 @@ def test_default_target_refuses_fixture_pair() -> None:
     )
 
 
+UNTRUSTED_ORIGINS = ("simulated", "synthetic", "rehearsal", "fixture", "unknown", "")
+UNTRUSTED_ORIGIN_CASES = [
+    *(
+        pytest.param(lambda p, o=origin: {"origin": o}, SIMULATED, "origin", id=f"origin-{origin or 'empty'}")
+        for origin in UNTRUSTED_ORIGINS
+    ),
+    pytest.param(lambda p: {"origin": None}, "missing_field", "origin", id="origin-none"),
+    *(
+        pytest.param(
+            lambda p, o=origin: {"env_manifest": manifest(p, origin=o)},
+            SIMULATED,
+            "env_manifest.origin",
+            id=f"manifest-{origin or 'empty'}",
+        )
+        for origin in UNTRUSTED_ORIGINS
+    ),
+    pytest.param(
+        lambda p: {"env_manifest": manifest(p, origin=ABSENT)},
+        "missing_field",
+        "env_manifest.origin",
+        id="manifest-absent",
+    ),
+    pytest.param(
+        lambda p: {"env_manifest": manifest(p, origin=None)},
+        "missing_field",
+        "env_manifest.origin",
+        id="manifest-none",
+    ),
+]
+
+
+@pytest.mark.parametrize("changes, code, field", UNTRUSTED_ORIGIN_CASES)
+def test_live_target_refuses_untrusted_origins(changes, code, field) -> None:
+    report = check([live_receipt(p, **changes(p)) for p in PROVIDERS], target="live")
+
+    assert (report.capable, report.live_qualified) == (False, False)
+    assert (report.revision, report.fixture_digest) == (None, None)
+    assert report.providers == PROVIDERS
+    assert report.refusals == tuple(refusal(code, field, p) for p in PROVIDERS)
+
+
 @pytest.mark.parametrize(
     "target, changes, expected",
     [
