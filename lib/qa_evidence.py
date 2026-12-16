@@ -26,6 +26,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, BinaryIO, Literal, get_args
 
 from lib.dashboard_pages.qa_evidence import (
+    MANIFESTS_ONLY,
     NO_EVIDENCE,
     PENDING,
     PRUNED,
@@ -75,6 +76,8 @@ _NOFOLLOW_ANY = getattr(os, "O_NOFOLLOW_ANY", 0)
 _NO_LINK_PATH_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW_ANY
 
 Standing = Literal["latest", "superseded", "expired"]
+LocalEvidence = Literal["files", "manifests", "missing"]
+EvidenceStatus = Literal["present", "manifests", "none", "pruned"]
 Kind = Literal["screenshot", "video", "trace", "log", "manifest", "other"]
 Outcome = Literal["deleted", "symlink-left", "lane-refused"]
 _LEFT_IN_PLACE: dict[Outcome, str] = {
@@ -201,19 +204,91 @@ def stored(folder: Path) -> dict[str, Any]:
     return {**result, "mismatches": manifest["mismatches"]}
 
 
-def evidence_status(evidence_dir: str | None, bucket_deleted_at: float | None) -> Literal["pruned", "none", "present"]:
-    if bucket_deleted_at is not None:
-        return "pruned"
-    return "none" if evidence_dir is None else "present"
+def evidence_status(evidence_dir: str | None, state: str = "reported", local: LocalEvidence | None = None) -> EvidenceStatus:
+    """`local` is the run folder's `local_evidence`; None when it could not be read, which counts as present."""
+    if evidence_dir is None:
+        return "none"
+    if local is None or local == "files":
+        return "present"
+    if local == "manifests":
+        return "manifests"
+    return "none" if state in ("queued", "running", "cancelled") else "pruned"
 
 
-def evidence_notice(evidence_dir: str | None, bucket_deleted_at: float | None, state: str) -> str | None:
-    status = evidence_status(evidence_dir, bucket_deleted_at)
+def evidence_notice(status: EvidenceStatus, state: str) -> str | None:
     if status == "pruned":
         return PRUNED
+    if status == "manifests":
+        return MANIFESTS_ONLY
     if status == "none":
         return PENDING if state in ("queued", "running") else NO_EVIDENCE
     return None
+
+
+def local_evidence(run_fd: int | None) -> LocalEvidence:
+    if run_fd is None:
+        return "missing"
+    found: LocalEvidence = "missing"
+    try:
+        with os.scandir(run_fd) as entries:
+            lanes = [entry.name for entry in entries if _LANE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return "missing"
+    for lane in lanes:
+        try:
+            lane_fd = os.open(lane, _DIR_FLAGS, dir_fd=run_fd)
+        except OSError:
+            continue
+        try:
+            for rel in _plain_files(lane_fd, PurePosixPath()):
+                if kind(rel) != "manifest":
+                    return "files"
+                found = "manifests"
+        finally:
+            os.close(lane_fd)
+    return found
+
+
+def local_presence(evidence_root: Path, run_id: str, evidence_dir: str | None) -> LocalEvidence | None:
+    if evidence_dir is None:
+        return None
+    try:
+        root_fd = open_evidence_root(evidence_root)
+    except OSError:
+        return None
+    try:
+        parts = _resolve(run_id, evidence_dir, os.fspath(evidence_root))
+        if isinstance(parts, str):
+            return None
+        with _owned(_open_run(root_fd, parts)) as run_fd:
+            return local_evidence(run_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _plain_files(fd: int, rel: PurePosixPath) -> Iterator[PurePosixPath]:
+    try:
+        with os.scandir(fd) as scan:
+            entries = list(scan)
+    except OSError:
+        return
+    for entry in entries:
+        path = rel / entry.name
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                child = os.open(entry.name, _DIR_FLAGS, dir_fd=fd)
+            except OSError:
+                continue
+            try:
+                yield from _plain_files(child, path)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            yield path
 
 
 def record_evidence_dir(connection: sqlite3.Connection, run_id: str, folder: Path) -> None:
@@ -808,19 +883,17 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     try:
         with closing(open_readonly(db_path)) as connection:
             row = connection.execute(
-                "SELECT evidence_dir, bucket_deleted_at, repo, ticket_id, round, state, result"
-                " FROM qa_runs WHERE run_id = ?",
+                "SELECT evidence_dir, repo, ticket_id, round, state, result FROM qa_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
     except (DashboardError, sqlite3.Error):
         return QaUnavailable("database")
     if row is None:
         return QaMissing("run")
-    evidence_dir, bucket_deleted_at, *fields = row
+    evidence_dir, *fields = row
     context = RunContext(*fields)
-    notice = evidence_notice(evidence_dir, bucket_deleted_at, context.state)
-    if notice is not None:
-        return QaPage(status_page(run_id, notice, context))
+    if evidence_dir is None:
+        return QaPage(status_page(run_id, evidence_notice(evidence_status(None, context.state), context.state), context))
     try:
         root_fd = open_evidence_root(evidence_root)
     except OSError:
@@ -832,6 +905,9 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     run_fd = _open_run(root_fd, parts)
     if run_fd is not None:
         stack.callback(os.close, run_fd)
+    notice = evidence_notice(evidence_status(evidence_dir, context.state, local_evidence(run_fd)), context.state)
+    if notice is not None:
+        return QaPage(status_page(run_id, notice, context))
     if not lane_parts:
         return QaPage(run_page(run_fd, run_id, context))
     if run_fd is None:

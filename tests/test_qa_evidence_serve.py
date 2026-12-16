@@ -21,6 +21,7 @@ from lib.qa_evidence import (
     QaMissing,
     QaPage,
     QaUnavailable,
+    collect,
     confined_file_size,
     open_lane_dir,
     open_run_evidence,
@@ -28,8 +29,18 @@ from lib.qa_evidence import (
     serve_qa,
 )
 from tests.test_dispatcher import setup
-from tests.test_qa_evidence import RUN
-from tests.test_qa_evidence_page import LANES, MISSING, PNG, Page, collect_run, expected_links, linked_files
+from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, lane_prefix
+from tests.test_qa_evidence import REPO, RUN, TICKET, FakeStorage, _bundle, _file
+from tests.test_qa_evidence_page import (
+    LANES,
+    MISSING,
+    PNG,
+    Page,
+    collect_run,
+    expected_links,
+    linked_files,
+    strip_to_manifests,
+)
 from tests.test_qa_evidence_recycle import _run
 
 MARK = "outside-marker-3097"
@@ -37,6 +48,7 @@ SHOT = ("lane-1", "login", "shot.png")
 NO_EVIDENCE = "No evidence captured for this run."
 PENDING = "QA is still running; no files yet."
 PRUNED = "Evidence pruned for this run."
+MANIFESTS_ONLY = "Only manifests remain for this run."
 UNSUPPORTED = "Evidence for this run is stored in a layout this page does not open."
 TICKET_HREF = f"/ticket.html#t=acme%2Fshop%2312&qa={RUN}"
 _watching: list[list[object]] = []
@@ -363,7 +375,7 @@ STATUS_CASES = {
     "running": ("running", False, PENDING),
     "finished without evidence": ("reported", False, NO_EVIDENCE),
     "cancelled without evidence": ("cancelled", False, NO_EVIDENCE),
-    "pruned with a retained folder": ("reported", True, PRUNED),
+    "bucket deleted without a folder": ("reported", True, NO_EVIDENCE),
 }
 
 
@@ -373,8 +385,8 @@ def test_run_status_pages(
     tmp_path: Path, db: sqlite3.Connection, root: Path, parts: tuple[str, ...],
     state: str, pruned: bool, message: str,
 ) -> None:
-    run = collect_run(root)
-    _row(db, RUN, str(run) if pruned else None, 1.0 if pruned else None, state=state)
+    collect_run(root)
+    _row(db, RUN, None, 1.0 if pruned else None, state=state)
 
     with opened_paths() as paths, serve_qa(_db_path(db), root, RUN, parts) as result:
         assert isinstance(result, QaPage)
@@ -388,6 +400,69 @@ def test_run_status_pages(
     assert "manifest" not in result.html and "login" not in page.text
     assert str(tmp_path) not in result.html and str(root) not in result.html
     assert not [path for path in paths if _touches_evidence(path, root)]
+
+
+AFTER_SHOT = ("lane-1", "s-1", "after-screenshot.png")
+
+
+def _closed_ticket_run(root: Path) -> Path:
+    result = {"run_id": RUN, "lane": 1, "commit": "c0ffee", "status": "pass", "scenarios": [{"id": "s-1", "result": "pass"}]}
+    prefix = lane_prefix(REPO, RUN, 1)
+    storage = FakeStorage({
+        prefix + RESULT_NAME: json.dumps(result).encode(),
+        prefix + BUNDLE_NAME: _bundle(_file("s-1/after-screenshot.png", PNG), _file("pass-test-output.txt", b"ok\n")),
+    })
+    assert collect(RUN, 1, storage=storage, repo=REPO, ticket=TICKET, root=root) is not None
+    return root / "acme" / "shop" / TICKET / RUN
+
+
+def test_bucket_deleted_run_with_its_local_folder_is_served(db: sqlite3.Connection, root: Path) -> None:
+    run = _closed_ticket_run(root)
+    assert {"lane-1/result.json", "lane-1/manifest.json"} <= {p.relative_to(run).as_posix() for p in run.rglob("*")}
+    _row(db, RUN, str(run), pruned_at=1.0)
+    db.execute("UPDATE qa_runs SET result = 'PASS' WHERE run_id = ?", (RUN,))
+    db.commit()
+
+    with serve_qa(_db_path(db), root, RUN, ()) as page:
+        assert isinstance(page, QaPage)
+    with serve_qa(_db_path(db), root, RUN, AFTER_SHOT) as shot:
+        assert isinstance(shot, QaFile)
+        assert shot.handle.read() == PNG
+
+    assert ("img", "lane-1/s-1/after-screenshot.png") in linked_files(Page(page.html), run)
+    assert PRUNED not in page.html
+
+
+LOCAL_SHAPES: dict[str, tuple[str, Callable[[Path], object], str]] = {
+    "manifests only": ("reported", strip_to_manifests, MANIFESTS_ONLY),
+    "cancelled, folder gone": ("cancelled", shutil.rmtree, NO_EVIDENCE),
+    "cancelled, empty folder": ("cancelled", lambda run: [shutil.rmtree(lane) for lane in list(run.iterdir())], NO_EVIDENCE),
+    "reported, folder gone": ("reported", shutil.rmtree, PRUNED),
+    "reported, empty folder": ("reported", lambda run: [shutil.rmtree(lane) for lane in list(run.iterdir())], PRUNED),
+    "manifests beside a symlinked shot": (
+        "reported",
+        lambda run: (strip_to_manifests(run), (run / "lane-1" / "shot.png").symlink_to(run / "lane-1" / RESULT_NAME)),
+        MANIFESTS_ONLY,
+    ),
+}
+
+
+@pytest.mark.parametrize("parts", [(), SHOT])
+@pytest.mark.parametrize("state, shape, message", LOCAL_SHAPES.values(), ids=LOCAL_SHAPES)
+def test_bucket_deleted_run_notice_follows_the_local_folder(
+    db: sqlite3.Connection, root: Path, parts: tuple[str, ...],
+    state: str, shape: Callable[[Path], object], message: str,
+) -> None:
+    run = collect_run(root)
+    shape(run)
+    _row(db, RUN, str(run), pruned_at=1.0, state=state)
+
+    with serve_qa(_db_path(db), root, RUN, parts) as result:
+        assert isinstance(result, QaPage)
+
+    page = Page(result.html)
+    assert [line for line in (PRUNED, MANIFESTS_ONLY, NO_EVIDENCE) if line in page.text] == [message]
+    assert not {"img", "video"} & set(page.tags)
 
 
 def test_retained_run_with_a_missing_file(db: sqlite3.Connection, root: Path, present: Path) -> None:

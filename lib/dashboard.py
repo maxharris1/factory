@@ -1735,10 +1735,8 @@ def _qa_run_facts(
     run_id = str(row["run_id"])
     run_parts = _id_parts(run_id)
     evidence_dir = row["evidence_dir"] if "evidence_dir" in columns else None
-    evidence = evidence_status(
-        evidence_dir,
-        row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None,
-    )
+    bucket_deleted_at = row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None
+    evidence = "pruned" if bucket_deleted_at is not None else evidence_status(evidence_dir, state)
     if evidence == "present" and run_parts is not None and evidence_dir:
         cache_key = (run_id, str(evidence_dir))
         if cache_key not in media_cache:
@@ -1949,7 +1947,7 @@ def _visual_qa_for_holds(
         if "visual-qa-review" not in {p.strip() for p in hold_reasons.split(",") if p.strip()}:
             continue
         row = _held_qa_run(connection, key, holds[key], cols)
-        if row is None or evidence_status(row["evidence_dir"], row["bucket_deleted_at"]) != "present":
+        if row is None or row["bucket_deleted_at"] is not None or evidence_status(row["evidence_dir"]) != "present":
             continue
         run_id = str(row["run_id"])
         run_parts = _qa_run_parts(run_id)

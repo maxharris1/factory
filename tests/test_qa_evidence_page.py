@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
@@ -10,8 +11,23 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import pytest
 
-from lib.dashboard_pages.qa_evidence import RunContext, run_page, visual_media
-from lib.qa_evidence import collect
+from lib.dashboard_pages.qa_evidence import (
+    MANIFESTS_ONLY,
+    NO_EVIDENCE,
+    PENDING,
+    PRUNED,
+    RunContext,
+    run_page,
+    visual_media,
+)
+from lib.qa_evidence import (
+    MANIFEST_NAME,
+    collect,
+    evidence_notice,
+    evidence_status,
+    local_evidence,
+    local_presence,
+)
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, lane_prefix
 from tests.test_qa_evidence import REPO, RUN, TICKET, FakeStorage, _bundle, _file
 
@@ -41,6 +57,15 @@ def collect_run(root: Path) -> Path:
     for lane in LANES:
         assert collect(RUN, lane, storage=storage, repo=REPO, ticket=TICKET, root=root) is not None
     return root / "acme" / "shop" / TICKET / RUN
+
+
+def strip_to_manifests(run: Path) -> None:
+    for lane in run.iterdir():
+        for entry in lane.iterdir():
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            elif entry.name not in (RESULT_NAME, MANIFEST_NAME):
+                entry.unlink()
 
 
 class Page(HTMLParser):
@@ -334,3 +359,69 @@ def test_linked_intermediate_directory_hides_only_its_listed_file(run: Path) -> 
     urls = {item["url"] for item in visual_media(run, RUN)}
     assert f"/qa/runs/{RUN}/lane-2/{relative}" not in urls
     assert f"/qa/runs/{RUN}/lane-2/search/shot.png" in urls
+
+
+STATUSES = {
+    "no folder recorded": (None, "reported", None, "none", NO_EVIDENCE),
+    "no folder recorded while running": (None, "running", None, "none", PENDING),
+    "bucket deleted, files on disk": ("/run", "reported", "files", "present", None),
+    "bucket deleted, manifests only": ("/run", "reported", "manifests", "manifests", MANIFESTS_ONLY),
+    "cancelled, folder gone": ("/run", "cancelled", "missing", "none", NO_EVIDENCE),
+    "queued, folder gone": ("/run", "queued", "missing", "none", PENDING),
+    "reported, folder gone": ("/run", "reported", "missing", "pruned", PRUNED),
+    "folder unreadable": ("/run", "reported", None, "present", None),
+}
+
+
+@pytest.mark.parametrize("folder, state, local, status, notice", STATUSES.values(), ids=STATUSES)
+def test_evidence_status_follows_the_local_folder(
+    folder: str | None, state: str, local: str | None, status: str, notice: str | None
+) -> None:
+    assert evidence_status(folder, state, local) == status
+    assert evidence_notice(evidence_status(folder, state, local), state) == notice
+
+
+def _manifests_beside_linked_shot(run: Path) -> None:
+    strip_to_manifests(run)
+    (run / "lane-1" / "login").mkdir()
+    os.link(run / "lane-1" / RESULT_NAME, run / "lane-1" / "login" / "shot.png")
+
+
+SHAPES: dict[str, tuple[Callable[[Path], object], str]] = {
+    "files on disk": (lambda run: None, "files"),
+    "manifests only": (strip_to_manifests, "manifests"),
+    "manifests beside a symlinked shot": (
+        lambda run: (strip_to_manifests(run), (run / "lane-1" / "shot.png").symlink_to(run / "lane-1" / RESULT_NAME)),
+        "manifests",
+    ),
+    "manifests beside a hard-linked shot": (_manifests_beside_linked_shot, "manifests"),
+    "empty folder": (lambda run: [shutil.rmtree(lane) for lane in list(run.iterdir())], "missing"),
+    "folder gone": (shutil.rmtree, "missing"),
+}
+
+
+@pytest.mark.parametrize("shape, local", SHAPES.values(), ids=SHAPES)
+def test_local_evidence_reads_what_survives_on_disk(tmp_path: Path, shape: Callable[[Path], object], local: str) -> None:
+    root = tmp_path.resolve()
+    run = collect_run(root)
+    shape(run)
+
+    assert local_presence(root, RUN, str(run)) == local
+    if run.exists():
+        fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            assert local_evidence(fd) == local
+        finally:
+            os.close(fd)
+    else:
+        assert local_evidence(None) == "missing"
+
+
+def test_local_presence_is_unknown_when_it_cannot_look(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    run = collect_run(root)
+
+    assert local_presence(root, RUN, None) is None
+    assert local_presence(root / "gone", RUN, str(run)) is None
+    assert local_presence(root, RUN, str(tmp_path / "elsewhere" / RUN)) is None
+    assert evidence_status(str(run), "reported", None) == "present"
