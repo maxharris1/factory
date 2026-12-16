@@ -20,6 +20,9 @@ DEFAULT_MAX_AGE_SECONDS: float = 3600.0
 REQUIRED_CAPABILITIES: tuple[str, ...] = (APP_SERVICES, FIXTURES, DATASTORE, BROWSER, ARTIFACTS)
 REQUIRED_BROWSER_SIGNALS: tuple[str, ...] = ("console", "requestfailed", "response", "weberror")
 VALID_TARGETS: tuple[str, ...] = ("live", "fixture")
+_REQUIRED_PROBES: frozenset[str] = frozenset(
+    {*REQUIRED_CAPABILITIES, *(f"browser:{signal}" for signal in REQUIRED_BROWSER_SIGNALS)}
+)
 _MANIFEST_ORIGINS_BY_TARGET: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {"live": ("dispatched",), "fixture": ("fixture", "rehearsal")}
 )
@@ -285,7 +288,13 @@ def _check_measured(value: object, required: tuple[str, ...], field: str, provid
         status = value.get(name)
         if type(status) is not str or status != MEASURED:
             return _refusal("capability_unverified", field, provider)
+    if not _status_map(value):
+        return _refusal("invalid_field", field, provider)
     return None
+
+
+def _status_map(value: Mapping[object, object]) -> bool:
+    return all(type(key) is str and type(status) is str for key, status in value.items())
 
 
 def _check_true(value: object, field: str, provider: str) -> ReadinessRefusal | None:
@@ -334,9 +343,26 @@ def _check_same(field: str, values_by_provider: Mapping[str, object]) -> Readine
         return _refusal("field_mismatch", field, "pair")
     values = iter(values_by_provider.values())
     first = next(values, None)
-    if any(type(value) is not type(first) or value != first for value in values):
+    if not all(_same(first, value) for value in values):
         return _refusal("field_mismatch", field, "pair")
     return None
+
+
+def _same(left: object, right: object) -> bool:
+    if isinstance(left, Mapping) or isinstance(right, Mapping):
+        return (
+            isinstance(left, Mapping)
+            and isinstance(right, Mapping)
+            and left.keys() == right.keys()
+            and all(_same(value, right[key]) for key, value in left.items())
+        )
+    if type(left) is not type(right):
+        return False
+    if dataclasses.is_dataclass(left):
+        return all(_same(getattr(left, f.name), getattr(right, f.name)) for f in dataclasses.fields(left))
+    if isinstance(left, (tuple, list)):
+        return len(left) == len(right) and all(map(_same, left, right))
+    return left == right
 
 
 def _top_level_refusal(
@@ -446,8 +472,20 @@ def _check_env_manifest(manifest: Mapping[str, object], provider: str) -> list[R
     checks.append(_check_object(untestable, Mapping, "env_manifest.untestable", provider))
     if isinstance(untestable, Mapping) and untestable:
         checks.append(_refusal("capability_unverified", "env_manifest.untestable", provider))
-    checks.append(_check_object(manifest.get("missing_optional"), Mapping, "env_manifest.missing_optional", provider))
+    checks.append(_check_missing_optional(manifest.get("missing_optional"), provider))
     return [refusal for refusal in checks if refusal is not None]
+
+
+def _check_missing_optional(value: object, provider: str) -> ReadinessRefusal | None:
+    field = "env_manifest.missing_optional"
+    refusal = _check_object(value, Mapping, field, provider)
+    if refusal is not None:
+        return refusal
+    if any(name in _REQUIRED_PROBES for name in value):
+        return _refusal("capability_unverified", field, provider)
+    if not _status_map(value):
+        return _refusal("invalid_field", field, provider)
+    return None
 
 
 def _check_nested_arm(arm: ArmReadinessReceipt, provider: str) -> list[ReadinessRefusal]:

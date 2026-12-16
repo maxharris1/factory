@@ -6,6 +6,7 @@ import re
 from dataclasses import replace
 from collections.abc import Mapping
 from operator import attrgetter
+from types import MappingProxyType
 
 import pytest
 
@@ -1137,3 +1138,110 @@ def test_nested_arm_reasons_scrub_untrusted_text(token: str) -> None:
                 assert token not in value
                 assert not _HOME.search(value)
             assert redact(item.reason) == item.reason
+
+
+REQUIRED_OPTIONAL_LOSSES = (
+    *(f"browser:{signal}" for signal in readiness.REQUIRED_BROWSER_SIGNALS),
+    *readiness.REQUIRED_CAPABILITIES,
+)
+
+
+@pytest.mark.parametrize("name", REQUIRED_OPTIONAL_LOSSES)
+@pytest.mark.parametrize("target", ["fixture", "live"])
+def test_same_required_loss_on_both_arms_refuses_each_arm(name: str, target: str) -> None:
+    lost = {name: "unavailable"}
+    if target == "live":
+        pair = [
+            live_receipt(p, env_manifest=manifest(p, origin="dispatched", missing_optional=lost)) for p in PROVIDERS
+        ]
+    else:
+        pair = {p: _with_manifest(p, missing_optional=lost) for p in PROVIDERS}
+
+    report = check(pair, target=target)
+
+    assert (report.capable, report.live_qualified) == (False, False)
+    assert report.refusals == tuple(
+        refusal("capability_unverified", "env_manifest.missing_optional", p) for p in PROVIDERS
+    )
+
+
+@pytest.mark.parametrize("name", ["browser:pageerror", "pageerror", "browser:Weberror"])
+def test_same_genuinely_optional_loss_on_both_arms_passes(name: str) -> None:
+    lost = {name: "unavailable"}
+    pair = [live_receipt(p, env_manifest=manifest(p, origin="dispatched", missing_optional=lost)) for p in PROVIDERS]
+    live = check(pair)
+    assert (live.capable, live.live_qualified, live.refusals) == (True, True, ())
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("capabilities", {**manifest(CLAUDE)["capabilities"], "extra probe": True}),
+        ("capabilities", {**manifest(CLAUDE)["capabilities"], "extra probe": 1}),
+        ("capabilities", {**manifest(CLAUDE)["capabilities"], 1: "measured"}),
+        ("missing_optional", {"pageerror": True}),
+        ("missing_optional", {"pageerror": None}),
+        ("missing_optional", {2: "unavailable"}),
+    ],
+)
+def test_env_manifest_status_entries_must_be_text(key: str, value: object) -> None:
+    pair = fixture_pair()
+    pair[CURSOR] = _with_manifest(CURSOR, **{key: value})
+
+    report = check(pair, target="fixture")
+
+    assert report.refusals == (refusal("invalid_field", f"env_manifest.{key}", CURSOR),)
+
+
+@pytest.mark.parametrize("status", [True, 1, None])
+def test_extra_browser_signal_status_must_be_text(status: object) -> None:
+    signals = _measured_signals(pageerror=status)
+    pair = {p: _replace_nested(fixture_receipt(p), "browser.instrumentation", signals) for p in PROVIDERS}
+
+    report = check(pair, target="fixture")
+
+    assert report.refusals == tuple(refusal("invalid_field", "browser.instrumentation", p) for p in PROVIDERS)
+
+
+def test_extra_capability_true_versus_one_refuses() -> None:
+    caps = manifest(CLAUDE)["capabilities"]
+    pair = {
+        CLAUDE: _with_manifest(CLAUDE, capabilities={**caps, "extra probe": True}),
+        CURSOR: _with_manifest(CURSOR, capabilities={**caps, "extra probe": 1}),
+    }
+
+    report = check(pair, target="fixture")
+
+    assert report.capable is False
+    assert report.refusals == tuple(refusal("invalid_field", "env_manifest.capabilities", p) for p in PROVIDERS)
+
+
+@pytest.mark.parametrize("key", ["capabilities", "missing_optional", "untestable"])
+def test_read_only_mapping_with_same_contents_passes(key: str) -> None:
+    optional = {"pageerror": "unavailable"}
+    pair = {p: _with_manifest(p, missing_optional=optional) for p in PROVIDERS}
+    value = pair[CURSOR].env_manifest[key]
+    pair[CURSOR] = _with_manifest(CURSOR, **{"missing_optional": optional, key: MappingProxyType(dict(value))})
+
+    report = check(pair, target="fixture")
+
+    assert (report.capable, report.refusals) == (True, ())
+
+    browser = fixture_pair()
+    browser[CURSOR] = _replace_nested(browser[CURSOR], "browser.instrumentation", MappingProxyType(_measured_signals()))
+    assert check(browser, target="fixture").refusals == ()
+
+
+@pytest.mark.parametrize(
+    "left, right",
+    [
+        ({"a": True}, {"a": 1}),
+        ({"a": 1}, {"a": 1.0}),
+        ({"a": {"b": True}}, {"a": {"b": 1}}),
+        ({"a": "x"}, {"a": "x", "b": "y"}),
+    ],
+)
+def test_shared_mappings_compare_contents_with_strict_types(left, right) -> None:
+    mismatch = readiness._check_same("browser", {CLAUDE: left, CURSOR: right})
+    assert_refusal(mismatch, "field_mismatch", "browser", "pair")
+    assert readiness._check_same("browser", {CLAUDE: left, CURSOR: MappingProxyType(dict(left))}) is None
