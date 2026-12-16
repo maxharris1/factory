@@ -13,6 +13,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lib.qa_lane_diagnosis import _percentile, parse_utc
+from lib.qa_mixed_policy import canonical_provider
 from lib.qa_provider_eval import (
     AnalysisCriteria, AssignmentYield, ClusterInterval, Effect, QA_RUNNERS, _canonical_digest,
     _effect, _input_text, _interval, _load_json, _nonempty_str, _record, format_criteria_digest,
@@ -53,6 +54,10 @@ def _arm(value: object, field: str) -> str:
     if value not in ARMS:
         raise ValueError(f"{field} must be one of {', '.join(ARMS)}")
     return value
+
+
+def _provider_identity(label: str) -> str:
+    return canonical_provider(label) or label.strip().casefold()
 
 
 def _budget_carrier(
@@ -198,9 +203,10 @@ class Ticket:
 
     @property
     def independent_grade(self) -> Grade | None:
-        if self.grade and self.grade.blinded and all(
-            self.grade.graded_by.casefold() != a.served for a in self.attempts
-        ):
+        if not (self.grade and self.grade.blinded):
+            return None
+        grader = _provider_identity(self.grade.graded_by)
+        if all(a.served is None or grader != _provider_identity(a.served) for a in self.attempts):
             return self.grade
         return None
 
