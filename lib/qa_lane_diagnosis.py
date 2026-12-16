@@ -1346,6 +1346,7 @@ def _running_until_finish(
         and row.get("attempt") == progress_attempt.attempt
         and stamps == sorted(stamps)
         and (launch is None or accepted is None or launch <= accepted)
+        and (launch is None or observed.get(Milestone.LAUNCH_CALLED) in (None, launch))
         and row["state"] not in _ACTIVE_STATES
         and _outcome(row["state"], row["reason"]) != "unknown"
         and row["at"] is not None

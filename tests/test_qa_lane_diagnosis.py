@@ -1733,6 +1733,10 @@ def test_slow_warning_db_replay_ends_at_the_threshold_only_on_evidence_by_then(t
         ),
         pytest.param([_db_accepted(LAUNCH_CALLED=12)], {}, id="progress-launch-after-acceptance"),
         pytest.param([_db_accepted()], {"launch": 12.0}, id="row-launch-after-acceptance"),
+        pytest.param([_db_accepted(LAUNCH_CALLED=3)], {}, id="launch-mismatch"),
+        pytest.param(
+            [_db_accepted("claude-cloud", LAUNCH_CALLED=3)], {"runner": "claude-cloud"}, id="launch-mismatch-claude"
+        ),
         pytest.param([_db_accepted(BUNDLE=8)], {}, id="bundle-before-acceptance"),
     ],
 )
