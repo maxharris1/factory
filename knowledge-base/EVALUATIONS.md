@@ -82,6 +82,16 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
   pooled differences describe the sample. Check overlap and assignment before
   drawing conclusions about a provider.
 
+## What work do the two dashboard trial arms share?
+
+Run [qa_provider_trial.py](../scripts/qa_provider_trial.py) with `manifest --format json`
+to print the offline comparison. The digest covers the shared assignment, both
+synthetic provider records and the independent rulings. Give each arm only
+`blinded_case_payload()`. Keep the setup and grading records with the evaluator.
+The [control tests](../tests/test_qa_provider_trial.py) check the seeded title for
+ticket #4, a different ticket's title and an unavailable doctor. The last case
+has no product verdict. Unverified capabilities remain open until measured.
+
 ## How much QA traffic should we plan for?
 
 Before the first eligible job, record the UTC freeze time, both runners, rate
