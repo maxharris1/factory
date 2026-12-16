@@ -26,12 +26,29 @@ Run this block in the second worktree. It starts the boot command in the backgro
 ````
 (
 S=/tmp/swarm-42/startup-1; mkdir -p "$S"
-answers() { curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null http://127.0.0.1:8080 2>/dev/null; }
-stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }
-pick() { awk -v h=127.0.0.1 '{ a = $1; sub(/:[0-9]+$/, "", a); gsub(/\[|\]/, "", a); sub(/%.*/, "", a); sub(/^::ffff:/, "", a); if (a == "*" || a == "0.0.0.0" || a == "::") w = w " " $2; else if (index(" " h " ", " " a " ")) e = e " " $2 } END { print (e != "" ? e : w) }'; }
-listeners() {
-  if command -v ss >/dev/null; then ss -Hltnp 'sport = :8080' 2>/dev/null | awk '{ n = split($0, a, "pid="); if (n < 2) print $4, 0; for (i = 2; i <= n; i++) { sub(/[^0-9].*/, "", a[i]); print $4, a[i] } }' | pick
-  else lsof -nP -iTCP:8080 -sTCP:LISTEN -Fpn 2>/dev/null | awk '/^p/ { p = substr($0, 2) } /^n/ { print substr($0, 2), p }' | pick; fi
+conns() {
+  if command -v ss >/dev/null; then ss -Htnp state established '( sport = :8080 or dport = :8080 )' 2>/dev/null | awk '{ l = ""; r = ""; for (i = 1; i <= NF; i++) if ($i ~ /:[0-9]+$/) { l = r; r = $i } n = split($0, a, "pid="); if (n < 2) print 0, l, r; for (i = 2; i <= n; i++) { sub(/[^0-9].*/, "", a[i]); print a[i], l, r } }'
+  else lsof -nP -iTCP:8080 -sTCP:ESTABLISHED -Fpn 2>/dev/null | awk '/^p/ { p = substr($0, 2) } /^n/ { split(substr($0, 2), e, "->"); print p, e[1], e[2] }'; fi
+}
+served() {
+  conns | awk -v c="$1" '{ gsub(/\[|\]|::ffff:/, ""); k[NR] = $2 " " $3; p[NR] = $1; if ($1 == c) m = $3 " " $2 } END { for (i = 1; i <= NR; i++) if (m != "" && k[i] == m && p[i] != c) o = o " " p[i]; print o }'
+}
+answers() {
+  rm -f "$S/probe" "$S/answer"; mkfifo "$S/probe" || return 1
+  bash -c 'exec 3<>"/dev/tcp/$1/$2" && cat >&3 && exec cat <&3' dial 127.0.0.1 8080 <"$S/probe" >"$S/answer" 2>/dev/null & c=$!
+  exec 4>"$S/probe"; O=; i=0
+  while [ $i -lt 20 ] && kill -0 "$c" 2>/dev/null; do
+    O=$(served "$c"); i=$((i + 1)); case "$O " in " " | *" 0 "*) sleep 0.1 ;; *) break ;; esac
+  done
+  ( printf '%s\r\n' 'GET / HTTP/1.0' 'Host: 127.0.0.1:8080' 'Connection: close' '' >&4 ) 2>/dev/null; exec 4>&-
+  r=1; i=0; while [ $i -lt 50 ]; do
+    if ! kill -0 "$c" 2>/dev/null; then wait "$c" && whole 1 && r=0; break; fi
+    whole 0 && { r=0; break; }; i=$((i + 1)); sleep 0.1
+  done
+  kill "$c" 2>/dev/null; wait "$c" 2>/dev/null; rm -f "$S/probe" "$S/answer"; return $r
+}
+whole() {
+  LC_ALL=C awk -v n="$(wc -c <"$S/answer")" -v e="$1" 'NR == 1 { if ($1 !~ /^HTTP\//) exit; s = $2 } !h { b += length($0) + 1; if ($0 == "\r" || $0 == "") h = 1; else if (tolower($0) ~ /^content-length:/) { v = $0; sub(/^[^:]*:[ \t]*/, "", v); l = v + 0; f = 1 } } END { exit !(h && (s ~ /^(1|204|304)/ || (f ? n - b >= l : e))) }' "$S/answer"
 }
 started() {
   q=$2; while [ "${q:-1}" -gt 1 ]; do
@@ -39,7 +56,8 @@ started() {
     q=$(ps -o ppid= -p "$q" | tr -d ' ')
   done; return 1
 }
-ours() { n=; for q in $(listeners); do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }
+ours() { n=; for q in $O; do started "$1" "$q" || return 1; n=1; done; [ -n "$n" ]; }
+stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }
 if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = 'qa-run-7 1 1 3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6' ]; then
   if answers && ours "$(sed -n 2p "$S/owner")" && sh -c 'bash scripts/qa/doctor.sh' && sh -c 'curl --fail http://127.0.0.1:8080/health'; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi
   stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1
@@ -53,9 +71,13 @@ launch() {
 }
 launch sh -c 'bash scripts/qa/boot-lane.sh' </dev/null >"$S/boot.log" 2>&1 &
 P=$!
-while ! answers; do
+while :; do
+  if answers; then ours "$P" && break; stop "$P"; echo 'something this lane did not start answers at http://127.0.0.1:8080' >&2; exit 1; fi
   if ! kill -0 "$P" 2>/dev/null; then
-    if wait "$P"; then break; fi
+    if wait "$P"; then
+      if answers && ! ours "$P"; then echo 'something this lane did not start answers at http://127.0.0.1:8080' >&2; exit 1; fi
+      break
+    fi
     echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1
   fi
   if [ $(($(date +%s) - T)) -ge 180 ]; then
@@ -63,9 +85,6 @@ while ! answers; do
   fi
   sleep 1
 done
-if answers && ! ours "$P"; then
-  stop "$P"; echo 'something this lane did not start answers at http://127.0.0.1:8080' >&2; exit 1
-fi
 printf '%s\n' 'qa-run-7 1 1 3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6' "$P" > "$S/owner"
 echo "boot_seconds=$(($(date +%s) - T))"
 )
