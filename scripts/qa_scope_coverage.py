@@ -25,6 +25,7 @@ import tempfile
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
@@ -40,9 +41,18 @@ SHORT_HEAD = 10
 PR_NUMBER = re.compile(r"[1-9][0-9]*")
 FULL_HEAD = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 Key = tuple[str, str, str]
+REPORT_KEYS = (
+    "categories", "decisions", "expected_attempts", "in_window_heads", "join", "unjoined_heads", "withheld_heads",
+)
 
 
-def _read(db_path: Path, repo: str) -> tuple[list[tuple] | None, list[tuple] | None]:
+class Snapshot(NamedTuple):
+    decisions: list[tuple] | None
+    readies: list[tuple] | None
+    waivers: list[tuple] | None
+
+
+def _read(db_path: Path, repo: str) -> Snapshot:
     resolved = db_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"database snapshot not found: {db_path}")
@@ -59,16 +69,22 @@ def _read(db_path: Path, repo: str) -> tuple[list[tuple] | None, list[tuple] | N
         return _query(copy.as_uri(), repo)
 
 
-def _query(uri: str, repo: str) -> tuple[list[tuple] | None, list[tuple] | None]:
+def _query(uri: str, repo: str) -> Snapshot:
     conn = sqlite3.connect(uri, uri=True)
     try:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         conn.execute("PRAGMA query_only = ON")
         decisions = None
         if "qa_runs" in tables:
+            launched = "NULL"
+            if "qa_lanes" in tables:
+                launched = (
+                    "EXISTS (SELECT 1 FROM qa_lanes WHERE qa_lanes.run_id = qa_runs.run_id"
+                    " AND qa_lanes.launch_called_at IS NOT NULL)"
+                )
             decisions = conn.execute(
-                "SELECT repo, ticket_id, head, started_at, scope, reason FROM qa_runs"
-                " WHERE lower(repo) = lower(?)",
+                f"SELECT repo, ticket_id, head, started_at, scope, reason, patch_id, state, {launched}"
+                " FROM qa_runs WHERE lower(repo) = lower(?)",
                 (repo,),
             ).fetchall()
         readies = None
@@ -78,28 +94,47 @@ def _query(uri: str, repo: str) -> tuple[list[tuple] | None, list[tuple] | None]
                 " WHERE action = 'review' AND head IS NOT NULL AND lower(repo) = lower(?)",
                 (repo,),
             ).fetchall()
-        return decisions, readies
+        waivers = None
+        if "qa_waivers" in tables:
+            waivers = conn.execute(
+                "SELECT repo, ticket_id, head FROM qa_waivers WHERE lower(repo) = lower(?)", (repo,)
+            ).fetchall()
+        return Snapshot(decisions, readies, waivers)
     finally:
         conn.close()
 
 
-def _category(scope: str, reason: str | None) -> str:
-    if scope != "none":
-        return "run"
-    if reason in ("qa-not-required", "qa-no-scenarios"):
-        return reason
-    if reason is not None and reason.startswith("carried:"):
-        return "carried"
-    return "other"
+def _key(repo: object, ticket: object, head: object) -> Key:
+    return str(repo).lower(), str(ticket), str(head).lower()
 
 
-def _earliest_per_head(rows: Iterable[tuple]) -> dict[Key, tuple]:
-    first: dict[Key, tuple] = {}
+def _by_head(rows: Iterable[tuple]) -> dict[Key, list[tuple]]:
+    grouped: dict[Key, list[tuple]] = {}
     for repo, ticket, head, at, *rest in rows:
-        key = (str(repo).lower(), str(ticket), str(head))
-        if key not in first or float(at) < first[key][0]:
-            first[key] = (float(at), *rest)
-    return first
+        grouped.setdefault(_key(repo, ticket, head), []).append((float(at), *rest))
+    return {key: sorted(items, key=lambda item: item[0]) for key, items in grouped.items()}
+
+
+def _category(rows: list[tuple]) -> str:
+    _, scope, reason, patch_id, _, _ = rows[0]
+    if scope == "none":
+        if reason == "qa-no-scenarios":
+            return "no-scenarios-scope-changed" if patch_id else "no-scenarios-diff-unavailable"
+        if reason == "qa-not-required":
+            return reason
+        if reason is not None and reason.startswith("carried:"):
+            return "carried"
+        return "other"
+    runs = [row for row in rows if row[1] != "none"]
+    if all(state in ("cancelled", "stale") for *_, state, _ in runs):
+        return "cancelled"
+    if any(launched is None for *_, launched in runs):
+        return "launch-unavailable"
+    if any(launched for *_, launched in runs):
+        return "launched"
+    if any(state in ("queued", "running") for *_, state, _ in runs):
+        return "pending"
+    return "launch-failed"
 
 
 def _interval(at: float, since: float, until: float) -> str:
@@ -108,57 +143,88 @@ def _interval(at: float, since: float, until: float) -> str:
     return "in_window" if at < until else "after_window"
 
 
-def _counts(first: dict[Key, tuple], since: float, until: float) -> dict[str, int]:
+def _counts(grouped: dict[Key, list[tuple]], since: float, until: float) -> dict[str, int]:
     counts = {"carried_in": 0, "in_window": 0, "after_window": 0}
-    for at, *_ in first.values():
-        counts[_interval(at, since, until)] += 1
+    for rows in grouped.values():
+        counts[_interval(rows[0][0], since, until)] += 1
     return counts
 
 
-def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) -> dict:
-    decision_rows, ready_rows = _read(db_path, repo)
-    lo, hi = since.timestamp(), until.timestamp()
-    report: dict = {
-        "decisions": UNAVAILABLE,
-        "categories": UNAVAILABLE,
-        "in_window_heads": UNAVAILABLE,
-        "withheld_heads": UNAVAILABLE,
-        "expected_attempts": UNAVAILABLE,
+def _in_window(grouped: dict[Key, list[tuple]], since: float, until: float) -> set[Key]:
+    return {key for key, rows in grouped.items() if _interval(rows[0][0], since, until) == "in_window"}
+
+
+def _listable(key: Key) -> bool:
+    _, ticket, head = key
+    return bool(PR_NUMBER.fullmatch(ticket) and FULL_HEAD.fullmatch(head))
+
+
+def _join(decisions: dict, readies: dict, waiver_rows: list[tuple] | None, since: float, until: float) -> tuple:
+    ready_keys = _in_window(readies, since, until)
+    decision_keys = _in_window(decisions, since, until)
+    ready_only = ready_keys - decisions.keys()
+    waived = set() if waiver_rows is None else ready_only & {_key(*row) for row in waiver_rows}
+    buckets = {
+        "ready_and_decision": (ready_keys | decision_keys) & readies.keys() & decisions.keys(),
+        "ready_without_decision": ready_only - waived,
+        "decision_without_ready": decision_keys - readies.keys(),
     }
-    if decision_rows is not None:
-        decisions = _earliest_per_head(decision_rows)
-        in_window = sorted(
-            (key, _category(scope, reason))
-            for key, (at, scope, reason) in decisions.items()
-            if _interval(at, lo, hi) == "in_window"
+    counts: dict = {name: len(keys) for name, keys in buckets.items()}
+    counts["waived"] = UNAVAILABLE if waiver_rows is None else len(waived)
+    unjoined = [
+        {"pr": key[1], "head": key[2][:SHORT_HEAD], "bucket": bucket}
+        for key, bucket in sorted(
+            (key, bucket) for bucket in ("ready_without_decision", "decision_without_ready") for key in buckets[bucket]
         )
+        if _listable(key)
+    ]
+    return counts, unjoined
+
+
+def build_report(db_path: Path, *, repo: str, since: datetime, until: datetime) -> dict:
+    snapshot = _read(db_path, repo)
+    lo, hi = since.timestamp(), until.timestamp()
+    report: dict = dict.fromkeys(REPORT_KEYS, UNAVAILABLE)
+    decisions = readies = None
+    if snapshot.decisions is not None:
+        decisions = _by_head(snapshot.decisions)
+        in_window = sorted((key, _category(decisions[key])) for key in _in_window(decisions, lo, hi))
         categories: dict[str, int] = {}
         for _, category in in_window:
             categories[category] = categories.get(category, 0) + 1
         report["decisions"] = _counts(decisions, lo, hi)
         report["categories"] = dict(sorted(categories.items()))
         listed = [
-            {"pr": ticket, "head": head.lower()[:SHORT_HEAD], "category": category}
-            for (_, ticket, head), category in in_window
-            if PR_NUMBER.fullmatch(ticket) and FULL_HEAD.fullmatch(head.lower())
+            {"pr": key[1], "head": key[2][:SHORT_HEAD], "category": category}
+            for key, category in in_window
+            if _listable(key)
         ]
         report["in_window_heads"] = listed
         report["withheld_heads"] = len(in_window) - len(listed)
-    if ready_rows is not None:
-        report["expected_attempts"] = _counts(_earliest_per_head(ready_rows), lo, hi)
+    if snapshot.readies is not None:
+        readies = _by_head(snapshot.readies)
+        report["expected_attempts"] = _counts(readies, lo, hi)
+    if decisions is not None and readies is not None:
+        report["join"], report["unjoined_heads"] = _join(decisions, readies, snapshot.waivers, lo, hi)
     return report
+
+
+def _detail(items: object, label: str) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    return [f"  #{item['pr']} {item['head']} {item[label]}" for item in items]
 
 
 def render_text(report: dict) -> str:
     lines = ["QA scope coverage"]
-    for section in ("decisions", "expected_attempts", "categories", "withheld_heads"):
+    for section in ("decisions", "expected_attempts", "categories", "withheld_heads", "join"):
         value = report[section]
         if isinstance(value, dict):
             value = ", ".join(f"{name}={count}" for name, count in value.items()) or "none"
         lines.append(f"{section}: {value}")
-    heads = report["in_window_heads"]
-    if isinstance(heads, list):
-        lines.extend(f"  #{item['pr']} {item['head']} {item['category']}" for item in heads)
+        if section == "withheld_heads":
+            lines.extend(_detail(report["in_window_heads"], "category"))
+    lines.extend(_detail(report["unjoined_heads"], "bucket"))
     return "\n".join(lines) + "\n"
 
 

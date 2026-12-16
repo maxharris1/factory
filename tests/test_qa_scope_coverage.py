@@ -30,6 +30,10 @@ CREATE TABLE jobs (
     recipient TEXT NOT NULL, source_comment_id TEXT NOT NULL, head TEXT, created_at REAL NOT NULL
 );
 """
+LAUNCH_SCHEMA = """
+CREATE TABLE qa_lanes (lane_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, launch_called_at REAL);
+CREATE TABLE qa_waivers (repo TEXT NOT NULL, ticket_id TEXT NOT NULL, head TEXT NOT NULL);
+"""
 
 
 def _head(n: int, prefix: str = "") -> str:
@@ -37,10 +41,11 @@ def _head(n: int, prefix: str = "") -> str:
 
 
 class Snapshot:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, launches: bool = False):
         self.path = path
         self.conn = sqlite3.connect(path)
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript(SCHEMA + (LAUNCH_SCHEMA if launches else ""))
+        self.launches = launches
         self.seq = 0
         self.secrets: list[str] = []
 
@@ -51,16 +56,24 @@ class Snapshot:
         return value
 
     def decision(self, pr: int, head: str, at: float, *, repo: str = REPO, reason: str | None = "qa-not-required",
-                 arms: int = 1) -> None:
+                 arms: int = 1, patch_id: str | None = None, state: str = "reported",
+                 launched: bool = False) -> None:
         for arm in range(arms):
             scope = "none" if reason is not None else "full"
+            run_id = self._id("run")
             self.conn.execute(
-                "INSERT INTO qa_runs VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 'reported', ?, ?, ?)",
-                (self._id("run"), repo, str(pr), head, scope, f"provider-{self._id('agent')}",
+                "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, repo, str(pr), head, patch_id, scope, f"provider-{self._id('agent')}",
                  "primary" if arm == 0 else "shootout", None if scope == "none" else self._id("job"),
-                 reason, self._id("comment"), at + arm),
+                 state, reason, self._id("comment"), at + arm),
             )
+            if self.launches and scope != "none":
+                self.conn.execute("INSERT INTO qa_lanes VALUES (?, ?, ?)",
+                                  (self._id("lane"), run_id, at + 5 if launched else None))
         self.secrets.append(head)
+
+    def waiver(self, pr: int, head: str, *, repo: str = REPO) -> None:
+        self.conn.execute("INSERT INTO qa_waivers VALUES (?, ?, ?)", (repo, str(pr), head))
 
     def ready(self, pr: int, head: str, at: float, *, repo: str = REPO) -> None:
         self.conn.execute(
@@ -98,7 +111,8 @@ def test_frozen_window_counts_each_head_once(tmp_path: Path) -> None:
     report = _report(_frozen(tmp_path).close())
 
     assert report["decisions"] == {"carried_in": 1, "in_window": 84, "after_window": 4}
-    assert report["categories"] == {"qa-no-scenarios": 28, "qa-not-required": 28, "run": 28}
+    assert report["categories"] == {"launch-unavailable": 28, "no-scenarios-diff-unavailable": 28,
+                                    "qa-not-required": 28}
     heads = report["in_window_heads"]
     assert len(heads) == len({(item["pr"], item["head"]) for item in heads}) == 84
     assert "1" not in {item["pr"] for item in heads}
@@ -169,7 +183,8 @@ def test_missing_tables_report_unavailable(tmp_path: Path) -> None:
 
     report = _report(path)
 
-    assert {report[k] for k in ("decisions", "categories", "in_window_heads", "expected_attempts")} == {"unavailable"}
+    assert {report[k] for k in ("decisions", "categories", "in_window_heads", "expected_attempts", "join")} == {
+        "unavailable"}
 
 
 @pytest.mark.parametrize("fmt", ["json", "text"])
@@ -198,8 +213,10 @@ def test_output_has_no_raw_identifiers(tmp_path: Path, capsys: pytest.CaptureFix
         assert "#500 " + _head(5000)[:10] + " carried" in out
 
 
-REPORT_KEYS = {"categories", "decisions", "expected_attempts", "in_window_heads", "withheld_heads"}
-CATEGORIES = {"carried", "other", "qa-no-scenarios", "qa-not-required", "run"}
+REPORT_KEYS = {"categories", "decisions", "expected_attempts", "in_window_heads", "join", "unjoined_heads",
+               "withheld_heads"}
+CATEGORIES = {"cancelled", "carried", "launch-failed", "launch-unavailable", "launched", "no-scenarios-diff-unavailable",
+              "no-scenarios-scope-changed", "other", "pending", "qa-not-required"}
 
 
 def _real_schema_snapshot(path: Path) -> Path:
@@ -247,3 +264,80 @@ def test_output_is_only_the_allowlist(tmp_path: Path, capsys: pytest.CaptureFixt
         detail = [line for line in out.splitlines() if line.startswith("  ")]
         assert detail == ["  #42 " + _head(42)[:10] + " qa-not-required"]
         assert "withheld_heads: 3" in out
+
+
+def test_categories_are_distinct(tmp_path: Path) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    cases = {
+        "qa-not-required": {"reason": "qa-not-required"},
+        "no-scenarios-scope-changed": {"reason": "qa-no-scenarios", "patch_id": "p" * 40},
+        "no-scenarios-diff-unavailable": {"reason": "qa-no-scenarios"},
+        "carried": {"reason": "carried:" + "a" * 32},
+        "other": {"reason": "unknown-reason-text"},
+        "cancelled": {"reason": None, "arms": 2, "state": "cancelled"},
+        "launched": {"reason": None, "launched": True},
+        "launch-failed": {"reason": None},
+        "pending": {"reason": None, "state": "queued"},
+    }
+    for pr, (category, kwargs) in enumerate(cases.items(), start=10):
+        snap.decision(pr, _head(pr), LO + pr, **kwargs)
+
+    report = _report(snap.close())
+
+    assert report["categories"] == dict.fromkeys(sorted(cases), 1)
+    assert {item["category"] for item in report["in_window_heads"]} == set(cases)
+
+
+def test_missing_join_visible_when_totals_cancel(tmp_path: Path) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    snap.ready(20, _head(20), LO + 1)
+    snap.decision(20, _head(20), LO + 2)
+    snap.ready(21, _head(21), LO + 3)
+    snap.decision(22, _head(22), LO + 4)
+
+    report = _report(snap.close())
+
+    assert report["expected_attempts"]["in_window"] == report["decisions"]["in_window"] == 2
+    assert report["join"] == {"ready_and_decision": 1, "ready_without_decision": 1, "decision_without_ready": 1,
+                              "waived": 0}
+    assert report["unjoined_heads"] == [
+        {"pr": "21", "head": _head(21)[:10], "bucket": "ready_without_decision"},
+        {"pr": "22", "head": _head(22)[:10], "bucket": "decision_without_ready"},
+    ]
+
+
+def test_join_spans_window_edge_and_counts_waivers(tmp_path: Path) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    snap.ready(23, _head(23), HI - 1)
+    snap.decision(23, _head(23).upper(), HI + 1, repo=REPO.upper())
+    snap.ready(24, _head(24), LO + 5)
+    snap.waiver(24, _head(24))
+
+    report = _report(snap.close())
+
+    assert report["join"] == {"ready_and_decision": 1, "ready_without_decision": 0, "decision_without_ready": 0,
+                              "waived": 1}
+    assert report["unjoined_heads"] == []
+
+
+def test_join_without_waiver_table_reports_waived_unavailable(tmp_path: Path) -> None:
+    snap = Snapshot(tmp_path / "factory.db")
+    snap.ready(21, _head(21), LO + 3)
+
+    report = _report(snap.close())
+
+    assert report["join"]["waived"] == "unavailable"
+    assert report["join"]["ready_without_decision"] == 1
+
+
+def test_text_lists_unjoined_heads(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    snap = Snapshot(tmp_path / "factory.db", launches=True)
+    snap.ready(21, _head(21), LO + 3)
+    path = snap.close()
+
+    coverage.main(["--project", REPO, "--db", str(path), "--since", "2026-12-08T00:00:00Z",
+                   "--until", "2026-12-15T00:00:00Z"])
+    out = capsys.readouterr().out
+
+    assert "join: ready_and_decision=0, ready_without_decision=1, decision_without_ready=0, waived=0" in out
+    assert "  #21 " + _head(21)[:10] + " ready_without_decision" in out

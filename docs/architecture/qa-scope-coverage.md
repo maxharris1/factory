@@ -27,12 +27,36 @@ env -u ORCH_DB python3 scripts/qa_scope_coverage.py \
 - **Expected attempts.** Each accepted ready queues a review job on the ready's
   head. The reader collapses `jobs` rows with `action = 'review'` the same way,
   so a repeated ready on an unchanged head adds no expected attempt.
-- **Categories.** `qa-not-required` and `qa-no-scenarios` keep their names. A
-  `carried:<run>` reason becomes `carried`. A decision that queued a run is
-  `run`, and any other reason is `other`.
+- **Categories.** Each in-window decision gets one category from its earliest
+  row, following `decide_scope`:
+  - `qa-not-required`: no live scenario and no change under the QA paths.
+  - `no-scenarios-scope-changed`: no live scenario for a change under the QA
+    paths. The row has a `patch_id`, so the diff was read.
+  - `no-scenarios-diff-unavailable`: also `qa-no-scenarios`, but with no
+    `patch_id`. `_under_paths` counts a failed or missing diff as touched, so
+    this category is unread diff evidence, not a proven scope change.
+  - `carried`: a `carried:<run>` reason.
+  - `other`: any other no-run reason.
+
+  A decision that queued a run is classified across all of its rows:
+  `cancelled` when every row is cancelled or stale, `launched` when a
+  `qa_lanes` row has `launch_called_at`, `pending` while a row is still queued
+  or running, and `launch-failed` otherwise. Without a `qa_lanes` table, a
+  run that was not cancelled is `launch-unavailable`.
+- **Join.** `join` reconciles ready heads with decisions key by key, never by
+  totals, so a ready with no decision and a decision with no ready both show
+  even when the two totals are equal. It counts the in-window keys of either
+  side in one of four buckets. `ready_and_decision` means both exist, and
+  either side may fall outside the interval. `ready_without_decision` is an
+  in-window ready with no decision. `decision_without_ready` is an in-window
+  decision with no ready. `waived` is a ready with no decision because its
+  head has a `qa_waivers` row, since a waiver skips the decision. Without a
+  `qa_waivers` table, `waived` reads `unavailable` and those readies count as
+  `ready_without_decision`. `unjoined_heads` lists the two unmatched buckets
+  by PR and short head.
 - **Unavailable data.** When the snapshot has no `qa_runs` or no `jobs` table,
-  the matching fields read `unavailable`, never `0`. An equal total of readies
-  and decisions alone does not show that they match.
+  the matching fields read `unavailable`, never `0`. `join` and
+  `unjoined_heads` need both tables.
 
 ## Read-only and redaction contract
 
@@ -48,4 +72,5 @@ job, comment, lane, agent, session or provider identifier, a full head or a
 raw reason string. An in-window decision gets a line in `in_window_heads` only
 when its ticket is a plain PR number and its head is a full 40- or
 64-character hex revision. Any other in-window decision still counts, and
-`withheld_heads` gives how many were left out of the list.
+`withheld_heads` gives how many were left out of the list. The same rule
+applies to `unjoined_heads`, and `join` still counts every key.
