@@ -13,7 +13,7 @@ import pytest
 import yaml
 
 from lib import cli
-from lib.evidence.criteria import issue_criteria
+from lib.evidence.criteria import numbered
 from lib.factory_md import load_factory_md
 from lib.feeder import parse_intake
 from lib.followups import SplitPart, split_issue
@@ -855,7 +855,7 @@ def test_checkout_subdir_not_in_trusted_ref_and_bare_clone(tmp_path: Path) -> No
 
 def _write_existing_brief(path: Path, draft: str, *, verify: str = "verify-factory") -> Path:
     template = parse_intake(draft, ())
-    criteria = issue_criteria(draft) or ()
+    criteria = numbered(draft)
     plan = qa_plan(verify, "b" * 40, template.journeys, ((c.id, c.text) for c in criteria))
     path.write_text(
         "\n".join(
@@ -1063,3 +1063,153 @@ def test_existing_brief_missing_file_exits_2(tmp_path: Path) -> None:
     assert missing.returncode == 2
     assert missing.stdout == ""
     assert "existing brief file not found" in missing.stderr
+
+
+def test_existing_brief_reports_drift_for_bold_heading_checkbox_replay(tmp_path: Path) -> None:
+    original_text = (
+        "Risk: low\n"
+        "Plan first: no\n"
+        "Depends on: none\n"
+        "Touches: lib/commands/config.py\n"
+        "Features: cli-scratch-db\n\n"
+        "## Goal\n"
+        "Show record totals.\n\n"
+        "## **Acceptance criteria**\n"
+        "- [ ] qa(cli-scratch-db): Show exactly two rows.\n\n"
+        "## Out of scope\n"
+        "- File writes.\n"
+    )
+    original = tmp_path / "original.md"
+    original.write_text(original_text, encoding="utf-8")
+
+    first = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--factory",
+            str(ROOT / "factory.md"),
+            "--features-dir",
+            str(ROOT / "skills" / "factory" / "verify-factory" / "features"),
+            "--draft",
+            str(original),
+            "--handoffs",
+            "--json",
+        ],
+        cwd=tmp_path,
+    )
+    assert first.returncode == 0, first.stderr
+    brief = tmp_path / "brief.md"
+    brief.write_text(json.loads(first.stdout)["handoffs"]["brief"], encoding="utf-8")
+
+    amended = tmp_path / "amended.md"
+    amended.write_text(original_text.replace("two rows", "three rows"), encoding="utf-8")
+    prose_only = tmp_path / "prose.md"
+    prose_only.write_text(
+        original_text.replace("Show record totals.", "Show summary record totals."),
+        encoding="utf-8",
+    )
+
+    for unchanged in (original, prose_only):
+        control = _run_orch(
+            [
+                "check-ticket",
+                "--repo",
+                "maxharris1/factory",
+                "--factory",
+                str(ROOT / "factory.md"),
+                "--features-dir",
+                str(ROOT / "skills" / "factory" / "verify-factory" / "features"),
+                "--draft",
+                str(unchanged),
+                "--handoffs",
+                "--existing-brief",
+                str(brief),
+                "--json",
+            ],
+            cwd=tmp_path,
+        )
+        assert control.returncode == 0, control.stderr
+        control_payload = json.loads(control.stdout)
+        assert control_payload["ok"] is True
+        assert control_payload["warnings"] == []
+        assert control_payload["brief_comparison"] == {
+            "has_qa_plan": True,
+            "has_drift": False,
+            "edited_tag_criterion": None,
+            "edited_tag_reason": None,
+            "pass_test_changes": [],
+        }
+
+    json_run = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--factory",
+            str(ROOT / "factory.md"),
+            "--features-dir",
+            str(ROOT / "skills" / "factory" / "verify-factory" / "features"),
+            "--draft",
+            str(amended),
+            "--handoffs",
+            "--existing-brief",
+            str(brief),
+            "--json",
+        ],
+        cwd=tmp_path,
+    )
+    assert json_run.returncode == 0, json_run.stderr
+    payload = json.loads(json_run.stdout)
+    assert payload["ok"] is True
+    assert any(
+        w["code"] == "brief-pass-test-drift" and w["field"] == "Acceptance criteria" and w["value"] == "ac-1"
+        for w in payload["warnings"]
+    )
+    assert payload["handoffs"]["lane_pass_tests"] == [
+        {
+            "id": "qa-1",
+            "criterion": "ac-1",
+            "lane": "regression",
+            "pass_test": "Show exactly three rows.",
+        }
+    ]
+    assert payload["brief_comparison"] == {
+        "has_qa_plan": True,
+        "has_drift": True,
+        "edited_tag_criterion": None,
+        "edited_tag_reason": None,
+        "pass_test_changes": [
+            {
+                "scenario_id": "qa-1",
+                "criterion": "ac-1",
+                "lane": "regression",
+                "journeys": ["cli-scratch-db"],
+                "frozen_pass_test": "Show exactly two rows.",
+                "proposed_pass_test": "Show exactly three rows.",
+            }
+        ],
+    }
+
+    text_run = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--factory",
+            str(ROOT / "factory.md"),
+            "--features-dir",
+            str(ROOT / "skills" / "factory" / "verify-factory" / "features"),
+            "--draft",
+            str(amended),
+            "--existing-brief",
+            str(brief),
+        ],
+        cwd=tmp_path,
+    )
+    assert text_run.returncode == 0, text_run.stderr
+    assert "[brief-pass-test-drift] (Acceptance criteria)" in text_run.stdout
+    assert "brief_comparison: drift" in text_run.stdout
+    assert "qa-1 (ac-1) [regression: cli-scratch-db]" in text_run.stdout
+    assert "frozen_pass_test: Show exactly two rows." in text_run.stdout
+    assert "proposed_pass_test: Show exactly three rows." in text_run.stdout

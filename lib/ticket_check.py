@@ -15,7 +15,7 @@ from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
 from lib.dispatcher import Comment
-from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence, issue_criteria
+from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence, issue_criteria, numbered
 from lib.evidence.scenarios import EditedTag, LiveScenarios, from_plan, qa_scenarios
 from lib.factory_md import FactoryConfig
 from lib.feeder.gates import PlanMode, plan_mode_for
@@ -790,10 +790,9 @@ def compare_brief_handoff(existing_brief: str, draft_body: str) -> BriefComparis
     existing_plan = QaPlan.parse(existing_brief)
     if existing_plan is None:
         return BriefComparison(has_qa_plan=False)
-    criteria = issue_criteria(draft_body)
     rendered = qa_scenarios(
         Comment(id="existing-brief", author="orchestrator", body=existing_brief, created_at=0.0),
-        criteria,
+        issue_criteria(draft_body),
         (),
     )
     if isinstance(rendered, EditedTag):
@@ -802,14 +801,13 @@ def compare_brief_handoff(existing_brief: str, draft_body: str) -> BriefComparis
             edited_tag_criterion=rendered.criterion,
             edited_tag_reason=rendered.reason,
         )
-    if not isinstance(rendered, LiveScenarios):
-        return BriefComparison(has_qa_plan=True)
+    assert isinstance(rendered, LiveScenarios)
 
     proposed_plan = qa_plan(
         existing_plan.verify,
         existing_plan.base_sha,
         existing_plan.journeys,
-        ((criterion.id, criterion.text) for criterion in (criteria or ())),
+        ((criterion.id, criterion.text) for criterion in numbered(draft_body)),
     )
     proposed_live = from_plan(proposed_plan)
     proposed_by_criterion = {scenario.criterion: scenario for scenario in proposed_live.scenarios}

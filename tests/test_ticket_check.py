@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from lib.dispatcher import Comment
-from lib.evidence.criteria import issue_criteria
+from lib.evidence.criteria import issue_criteria, numbered
 from lib.evidence.scenarios import LiveScenarios, from_plan, qa_scenarios
 from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
 from lib.feeder import BODY_LIMIT, parse_intake, plan_mode_for
@@ -3039,7 +3039,7 @@ def test_uncovered_review_claim_appends_unavailable_state_prerequisite() -> None
 
 def _brief_for_draft(draft: str, *, verify: str = "verify-factory", base_sha: str = "a" * 40) -> str:
     template = parse_intake(draft, ())
-    criteria = issue_criteria(draft) or ()
+    criteria = numbered(draft)
     plan = qa_plan(verify, base_sha, template.journeys, ((c.id, c.text) for c in criteria))
     return "\n".join(
         [
@@ -3176,3 +3176,76 @@ def test_compare_brief_handoff_records_edited_tag_and_missing_qa_plan() -> None:
     )
     assert no_plan == BriefComparison(has_qa_plan=False)
     assert no_plan.has_drift is False
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        (
+            "Risk: low\n"
+            "Plan first: no\n"
+            "Depends on: none\n"
+            "Touches: lib/commands/config.py\n"
+            "Features: cli-scratch-db\n\n"
+            "## Goal\n"
+            "Show record totals.\n\n"
+            "## **Acceptance criteria**\n"
+            "- [ ] qa(cli-scratch-db): Show exactly two rows.\n\n"
+            "## Out of scope\n"
+            "- File writes.\n"
+        ),
+        (
+            "Risk: low\n"
+            "Plan first: no\n"
+            "Depends on: none\n"
+            "Touches: lib/commands/config.py\n"
+            "Features: cli-scratch-db\n\n"
+            "## Goal\n"
+            "Show record totals.\n\n"
+            "- [ ] qa(cli-scratch-db): Show exactly two rows.\n"
+        ),
+    ],
+    ids=["bold-heading-checkbox", "headingless-checkbox"],
+)
+def test_compare_brief_handoff_detects_drift_when_issue_criteria_is_none(original: str) -> None:
+    existing_brief = _brief_for_draft(original)
+    amended = original.replace("two rows", "three rows")
+
+    assert issue_criteria(original) is None
+    assert issue_criteria(amended) is None
+
+    active = qa_scenarios(
+        Comment(id="existing-brief", author="orchestrator", body=existing_brief, created_at=0.0),
+        issue_criteria(amended),
+        (),
+    )
+    assert isinstance(active, LiveScenarios)
+    existing_plan = QaPlan.parse(existing_brief)
+    assert existing_plan is not None
+    proposed = from_plan(
+        qa_plan(
+            existing_plan.verify,
+            existing_plan.base_sha,
+            existing_plan.journeys,
+            ((c.id, c.text) for c in numbered(amended)),
+        )
+    )
+
+    comparison = compare_brief_handoff(existing_brief, amended)
+    assert comparison.has_qa_plan is True
+    assert comparison.has_drift is True
+    assert comparison.edited_tag_criterion is None
+    assert comparison.pass_test_changes == (
+        BriefPassTestChange(
+            scenario_id="qa-1",
+            criterion="ac-1",
+            lane="regression",
+            journeys=("cli-scratch-db",),
+            frozen_pass_test=active.scenarios[0].passes,
+            proposed_pass_test=proposed.scenarios[0].passes,
+        ),
+    )
+
+    assert compare_brief_handoff(existing_brief, original) == BriefComparison(has_qa_plan=True)
+    prose_only = original.replace("Show record totals.", "Show summary record totals.")
+    assert compare_brief_handoff(existing_brief, prose_only) == BriefComparison(has_qa_plan=True)
