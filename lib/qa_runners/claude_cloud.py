@@ -249,6 +249,8 @@ _SESSION_NOT_FOUND_PATTERNS = (
 _STOP_REFUSED_PATTERN = re.compile(
     r"\b(?:(?:stop|request|access)(?:\s+[\w-]+)?\s+(?:was\s+|is\s+|has\s+been\s+)?"
     r"(?:rejected|refused|denied|forbidden|not\s+(?:allowed|permitted|authori[sz]ed))|"
+    r"(?:rejected|refused|denied)\s+(?:(?:the|this|your|our|a)\s+)?(?:stop|request|access)|"
+    r"(?:refused|declined)\s+to\s+stop|"
     r"not\s+(?:allowed|permitted|authori[sz]ed)\s+to\s+stop|forbidden|unauthori[sz]ed)\b",
     re.IGNORECASE,
 )
