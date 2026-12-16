@@ -35,6 +35,7 @@ from lib.dispatch.helpers import (
     _detail_field,
     _detail_round_number,
     _matching_head,
+    _merge_only,
     _retry_of,
     _round_number,
     _scope,
@@ -1171,6 +1172,15 @@ class QuestionsMixin:
             else:
                 continue
             if job.request.action == "review" and self._open_fix_for_head(job):
+                continue
+            if job.request.action == "fix" and _merge_only(job.request.detail) and (
+                self._queue_owns_base_updates(ticket.repo, ticket.ticket_id)
+                or (
+                    job.request.head is not None
+                    and ticket.current_head is not None
+                    and _matching_head(job.request.head, ticket.current_head) is None
+                )
+            ):
                 continue
             if self._resumed_by_answers(job) or self._waiting_max(job):
                 continue

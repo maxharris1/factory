@@ -3,13 +3,16 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping
 
+from lib import job_detail
 from lib.approve_rule import ApproveRefusal, approve_refusal
 from lib.dispatch.constants import APPROVE_ROUND_STATES, MERGED_BEFORE_HANDOFF
 from lib.dispatch.helpers import (
+    _base_update_key,
     _comment_link,
     _holds,
     _is_full_sha,
     _matching_head,
+    _merge_only,
     _round_number,
     _scope,
     _stack_wait,
@@ -65,6 +68,9 @@ class T4Mixin:
         if refusal is not None:
             return True, refusal.outcome
         approved_head = fields["head"]
+        replayed = self._replay_approve_repair(ticket, comment, approved_head)
+        if replayed is not None:
+            return replayed
         state, review_round = self._review_context(ticket)
         reported_round = _round_number(fields.get("round"))
         if self._over_cap(ticket, reported_round):
@@ -112,6 +118,25 @@ class T4Mixin:
             return True, "refused-ship-head"
         result = ticket.ci.get(current_head)
         if result is None or result.status == "pending":
+            if (
+                state == "review"
+                and _matching_head(approved_head, current_head) is not None
+                and self._needs_conflict_base_update(ticket, current_head, result)
+            ):
+                outcome = self._queue_base_update(
+                    ticket,
+                    comment,
+                    current_head,
+                    review_round,
+                    workflow_state="fixing",
+                    wait_outcome="approve-ci-not-green",
+                )
+                if outcome == "ci-pending-base-update":
+                    self._set_workflow_state(ticket, "fixing")
+                    return True, "approve-ci-base-update"
+                if outcome == "stuck-base-update-failed-2":
+                    return True, outcome
+                return False, outcome
             self._silent_ci_waits[(ticket.repo.lower(), ticket.ticket_id)] = (current_head, comment)
             return False, "approve-ci-not-green"
         if result.status == "failure":
@@ -140,6 +165,52 @@ class T4Mixin:
         return self._ship_approval(
             ticket, comment, approved_head, current_head, reported_round
         )
+
+    def _replay_approve_repair(
+        self,
+        ticket: TrackedTicket,
+        comment: Comment,
+        approved_head: str,
+    ) -> tuple[bool, str] | None:
+        ci_fix_key = f"t4:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}"
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, dedupe_key, head, detail FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ?
+                  AND action = 'fix'
+                  AND source_comment_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, comment.id),
+            ).fetchall()
+            outcome: str | None = None
+            for row in rows:
+                dedupe_key = str(row["dedupe_key"])
+                if dedupe_key == ci_fix_key:
+                    outcome = "approve-ci-red-fix"
+                    break
+                head = row["head"]
+                if (
+                    head is not None
+                    and dedupe_key == _base_update_key(ticket, str(head))
+                    and _matching_head(approved_head, str(head)) is not None
+                ):
+                    try:
+                        loaded = job_detail.load_row(connection, str(row["id"]), row["detail"])
+                    except (job_detail.JobDetailError, OSError, ValueError):
+                        loaded = row["detail"]
+                    if _merge_only(loaded):
+                        outcome = "approve-ci-base-update"
+                        break
+        if outcome is None:
+            return None
+        state = self._review_context(ticket)[0]
+        if state == "review":
+            self._set_workflow_state(ticket, "fixing")
+        elif state is not None:
+            self._write_state_label(ticket, state)
+        return True, outcome
 
     def _t4_evidence(
         self,

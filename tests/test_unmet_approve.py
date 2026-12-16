@@ -11,7 +11,7 @@ from lib.dispatcher import CIResult, Dispatcher
 from lib.handoff import HandoffError, parse_comment
 from lib.handoff_check import Expected, expected_for, problems
 from lib.hook_t7 import T7Hook
-from lib.queue import SQLiteJobQueue
+from lib.queue import JobRequest, SQLiteJobQueue
 from tests.test_dispatcher import (
     READY,
     VERDICT,
@@ -315,6 +315,22 @@ def test_a_refusal_retry_t6_retried_and_refused_again_is_not_requeued(tmp_path: 
     assert state(queue) == ("review", 0)
 
 
+def _seed_open_conflict_fix(queue: SQLiteJobQueue, source_comment_id: str) -> None:
+    queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action="fix",
+            recipient="claude",
+            source_comment_id=source_comment_id,
+            timeout_seconds=600,
+            head=HEAD,
+            detail=json.dumps({"kind": "merge-only", "round": "1/3", "workflow_state": "fixing"}),
+        ),
+        dedupe_key=f"base-update:owner/repo\x1f42:{HEAD}",
+    )
+
+
 def open_fix_and_running_review(tmp_path: Path):
     dispatcher, queue = setup(tmp_path)
     queue.clock = lambda: 1000
@@ -325,6 +341,7 @@ def open_fix_and_running_review(tmp_path: Path):
     review = queue.claim("codex")
     assert review is not None
     newer = comment("ready-conflict", READY.format(head=HEAD), author="claude-login", created_at=2)
+    _seed_open_conflict_fix(queue, newer.id)
     snapshot = replace(ticket(ready, newer, head=HEAD, factory_config=config), mergeable_state="dirty")
     dispatcher.process(snapshot)
     with queue.connect() as connection:
@@ -363,6 +380,7 @@ def test_a_review_cancelled_by_a_rejected_verdict_waits_for_same_head_fix(tmp_pa
     ready = comment("ready-" + HEAD, READY.format(head=HEAD), author="claude-login", created_at=1)
     dispatcher.process(ticket(ready, head=HEAD, factory_config=config, ci={HEAD: CIResult("pending")}))
     newer = comment("ready-conflict", READY.format(head=HEAD), author="claude-login", created_at=2)
+    _seed_open_conflict_fix(queue, newer.id)
     conflicted = replace(ticket(ready, newer, head=HEAD, factory_config=config), mergeable_state="dirty")
     dispatcher.process(conflicted)
     with queue.connect() as connection:

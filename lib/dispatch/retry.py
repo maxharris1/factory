@@ -27,6 +27,7 @@ from lib.dispatch.helpers import (
     _detail_field,
     _is_report_evidence_job,
     _matching_head,
+    _merge_only,
     _planner_harness,
     _queue_state,
     _resolve_plan_routing,
@@ -37,7 +38,7 @@ from lib.dispatch.helpers import (
 from lib.dispatch.plan import gap_of
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, DeviceChecks, TrackedTicket
+from lib.dispatch.types import CIResult, Comment, DeviceChecks, TrackedTicket
 from lib.handoff import HEAD_SHA, HandoffError, parse_comment
 from lib.job_state import REQUEUED_LINK_DROP, requeue_link_drop
 from lib.knowledge_store import KnowledgeStore
@@ -60,7 +61,7 @@ from lib.ticket_memory import TicketMemory
 if TYPE_CHECKING:
     from lib.dispatch.holds import HoldCoordinator
 
-RetryStep = Literal["replay", "ci-fix", "plan", "build", "update"]
+RetryStep = Literal["replay", "ci-fix", "base-update", "plan", "build", "update"]
 
 RETRY_CONTEXT_VERSION = 1
 _MAX_RETRY_ATTEMPTS = 8
@@ -72,6 +73,7 @@ _STEP_BY_REASON: Mapping[str, RetryStep] = {
     "ci-red-3": "ci-fix",
     "plan-gaps-2": "plan",
     "update-failed-2": "update",
+    "base-update-failed-2": "base-update",
     "ready-at-base-2": "build",
     STOPPED_BY_APPROVER: "replay",
 }
@@ -769,6 +771,8 @@ def _replay_refusal(
         return "rejected-retry-over-cap" if next_round > cap else None
     if action == "fix":
         is_rebase = _detail_field(target.request.detail, "kind") == "rebase"
+        if _merge_only(target.request.detail):
+            return None
         return "rejected-retry-over-cap" if not is_rebase and next_round > cap else None
     if action == "update-from-main":
         if ticket.current_head is None:
@@ -1075,6 +1079,15 @@ class RetryPort(Protocol):
         dedupe_key: str,
     ) -> tuple[Job, Comment | None]: ...
 
+    def _existing_conflict_repair(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        head: str,
+        *,
+        done_only: bool = False,
+    ) -> sqlite3.Row | None: ...
+
     def _fresh_issue(self, ticket: TrackedTicket) -> TrackedTicket: ...
 
     def _job_detail(
@@ -1088,6 +1101,7 @@ class RetryPort(Protocol):
         plan_text: str | None = None,
         resume: bool = False,
         cap: int | None = None,
+        kind: str | None = None,
         plan_round: int | None = None,
         plan_mode: str | None = None,
         unmapped: str | None = None,
@@ -1107,7 +1121,24 @@ class RetryPort(Protocol):
 
     def _memory_registry(self, ticket: TrackedTicket) -> ProjectIdentityRegistry | None: ...
 
+    def _needs_conflict_base_update(
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        result: CIResult | None,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> bool: ...
+
     def _posted_handoff(self, job: Job, ticket: TrackedTicket | None) -> Comment | object | None: ...
+
+    def _queue_owns_base_updates(
+        self,
+        repo: str,
+        ticket_id: str,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> bool: ...
 
     def _record_job_event(
         self,
@@ -1272,6 +1303,70 @@ class RetryCoordinator:
                     connection, ticket, comment, reason, job, "retried-stranded-posted",
                     at=self.queue.now(),
                 ), state
+            if job.request.action == "fix" and _merge_only(job.request.detail) and (
+                self.port._queue_owns_base_updates(
+                    ticket.repo, ticket.ticket_id, connection=connection
+                )
+                or (
+                    job.request.head is not None
+                    and ticket.current_head is not None
+                    and _matching_head(job.request.head, ticket.current_head) is None
+                )
+            ):
+                held_update = self._is_held_base_update(connection, ticket, job)
+                refusal = self._base_update_retry_refusal(
+                    connection, ticket, target=job, held_update=held_update
+                )
+                connection.execute(
+                    "UPDATE jobs SET failure_handled = 1 WHERE id = ? AND state = 'failed'",
+                    (job.id,),
+                )
+                if refusal is not None:
+                    self.port._record_job_event(
+                        connection,
+                        job,
+                        "retry-skipped",
+                        f"stranded merge-only fix at {(job.request.head or 'none')[:12]} "
+                        f"skipped at {(ticket.current_head or 'none')[:12]} ({refusal})",
+                        now,
+                    )
+                    return record_retry(
+                        connection, ticket, comment, reason, None, refusal, at=now
+                    ), state
+                generation = (int(row["generation"]) if row is not None else job.request.generation) + 1
+                replay_state = _replay_state(
+                    job, None if row is None else row["workflow_state"]
+                )
+                if row is not None:
+                    connection.execute(
+                        "UPDATE ticket_state SET generation = ? WHERE repo = ? AND ticket_id = ?",
+                        (generation, *key),
+                    )
+                request = self._retry_request(
+                    connection,
+                    ticket,
+                    comment,
+                    row if row is not None else {"stuck_reason": reason, "review_round": 0},
+                    "replay",
+                    job,
+                    generation,
+                    0,
+                    replay_state,
+                    reason=reason,
+                    prior_attempts=prior_attempts,
+                    memory=memory,
+                )
+                assert request is not None
+                retargeted, _ = self.port._enqueue_step(
+                    connection,
+                    ticket,
+                    comment,
+                    request,
+                    dedupe_key=f"retry:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}",
+                )
+                return record_retry(
+                    connection, ticket, comment, reason, retargeted, "queued-retry-fix", at=now
+                ), replay_state
             requeued = requeue_link_drop(
                 connection, job.id, now=now, reason=f"retry {comment.id}: {detail}"
             )
@@ -1447,6 +1542,113 @@ class RetryCoordinator:
             memory=memory,
         )[1]
 
+    def _is_held_base_update(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        target: Job,
+    ) -> bool:
+        instruction = _detail_field(target.request.detail, "instruction")
+        if isinstance(instruction, str) and "while it waits for an ok:" in instruction:
+            return True
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        if (
+            connection.execute(
+                """
+                SELECT 1 FROM review_events
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = 'held-base-update'
+                """,
+                (*key, target.request.source_comment_id),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        if target.request.head is None:
+            return False
+        if (
+            connection.execute(
+                """
+                SELECT 1 FROM jobs j
+                JOIN review_events r
+                  ON r.repo = lower(j.repo)
+                 AND r.ticket_id = j.ticket_id
+                 AND r.comment_id = j.source_comment_id
+                WHERE lower(j.repo) = ? AND j.ticket_id = ? AND j.action = 'fix'
+                  AND r.outcome = 'held-base-update'
+                  AND lower(j.head) = ?
+                """,
+                (*key, target.request.head.lower()),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        hold = connection.execute(
+            "SELECT head, approve_comment_id FROM ship_holds WHERE repo = ? AND ticket_id = ?",
+            key,
+        ).fetchone()
+        return (
+            hold is not None
+            and bool(hold["head"])
+            and _matching_head(str(hold["head"]), target.request.head) is not None
+            and connection.execute(
+                """
+                SELECT 1 FROM review_events
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = 'held-base-update'
+                """,
+                (*key, str(hold["approve_comment_id"])),
+            ).fetchone()
+            is not None
+        )
+
+    def _base_update_retry_refusal(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        *,
+        target: Job | None,
+        held_update: bool = False,
+    ) -> str | None:
+        head = ticket.current_head
+        if head is None:
+            return "rejected-retry-no-head"
+        eligible = (
+            ticket.mergeable_state in ("dirty", "behind")
+            and not self.port._queue_owns_base_updates(
+                ticket.repo, ticket.ticket_id, connection=connection
+            )
+            if held_update
+            else self.port._needs_conflict_base_update(
+                ticket, head, ticket.ci.get(head), connection=connection
+            )
+        )
+        if not eligible:
+            return "rejected-retry-not-conflicting"
+        if target is None:
+            if (
+                self.port._existing_conflict_repair(connection, ticket, head, done_only=False)
+                is not None
+            ):
+                return "rejected-retry-already-repaired"
+            return None
+        same_head = (
+            target.request.head is not None
+            and _matching_head(target.request.head, head) is not None
+        )
+        if same_head:
+            if (
+                target.state == "done"
+                or self.port._existing_conflict_repair(connection, ticket, head, done_only=True)
+                is not None
+            ):
+                return "rejected-retry-already-repaired"
+            return None
+        if (
+            self.port._existing_conflict_repair(connection, ticket, head, done_only=False)
+            is not None
+        ):
+            return "rejected-retry-already-repaired"
+        return None
+
     def _run_step(
         self,
         connection: sqlite3.Connection,
@@ -1463,9 +1665,26 @@ class RetryCoordinator:
         memory: TicketMemory | None = None,
     ) -> tuple[str, str | None]:
         key = (ticket.repo.lower(), ticket.ticket_id)
-        if step == "replay" and target is not None:
+        if step == "base-update":
+            refusal = self._base_update_retry_refusal(connection, ticket, target=None)
+            if refusal is not None:
+                return record_retry(
+                    connection, ticket, comment, reason, None, refusal, at=self.queue.now()
+                ), None
+        elif step == "replay" and target is not None:
             cap = self.port._effective_cap(ticket, connection)
             refusal = _replay_refusal(ticket, row, target, cap=cap)
+            if (
+                refusal is None
+                and target.request.action == "fix"
+                and _merge_only(target.request.detail)
+            ):
+                refusal = self._base_update_retry_refusal(
+                    connection,
+                    ticket,
+                    target=target,
+                    held_update=self._is_held_base_update(connection, ticket, target),
+                )
             if refusal is not None:
                 return record_retry(
                     connection, ticket, comment, reason, None, refusal, at=self.queue.now()
@@ -1479,7 +1698,7 @@ class RetryCoordinator:
             gaps = min(gaps, _LAST_PLAN_GAP_COUNT)
         elif step == "build":
             state = "building"
-        elif step == "ci-fix":
+        elif step in ("ci-fix", "base-update"):
             state = state if state in FIX_REPLAY_STATES else "fixing"
         elif step == "replay" and target is not None:
             state = _replay_state(target, state)
@@ -1771,7 +1990,7 @@ class RetryCoordinator:
             target.request.action
             if step == "replay" and target is not None
             else "fix"
-            if step == "ci-fix"
+            if step in ("ci-fix", "base-update")
             else "update-from-main"
             if step == "update"
             else step
@@ -1814,8 +2033,23 @@ class RetryCoordinator:
                 "retry_context": ctx_record,
             }
             head = target.request.head
-            if target.request.action == "fix" and state in FIX_REPLAY_STATES:
-                extra["workflow_state"] = state
+            if target.request.action == "fix":
+                if state in FIX_REPLAY_STATES:
+                    extra["workflow_state"] = state
+                if _merge_only(target.request.detail):
+                    current_head = ticket.current_head
+                    assert current_head is not None
+                    head = current_head
+                    if _detail_field(target.request.detail, "head") != current_head:
+                        extra["head"] = current_head
+                        extra["instruction"] = (
+                            f"The approved PR is {ticket.mergeable_state} against "
+                            f"{ticket.factory.base_branch} while it waits for an ok: "
+                            f"merge {ticket.factory.base_branch} in."
+                            if self._is_held_base_update(connection, ticket, target)
+                            else f"The PR conflicts with {ticket.factory.base_branch}, so GitHub "
+                            f"ran no CI on {current_head}: merge {ticket.factory.base_branch} in."
+                        )
             elif target.request.action == "review":
                 current_head = ticket.current_head
                 assert current_head is not None
@@ -1886,6 +2120,26 @@ class RetryCoordinator:
                 round_number=round_number,
                 cap=self.port._effective_cap(ticket, connection),
                 instruction=(result.log if result else None) or f"CI failed on {head}",
+                resume=True,
+                workflow_state=state,
+                ticket_memory=step_memory,
+            )
+        elif step == "base-update":
+            head = ticket.current_head
+            if head is None:
+                return None
+            action = "fix"
+            detail = self.port._job_detail(
+                ticket,
+                action=action,
+                head=head,
+                round_number=round_number,
+                cap=self.port._effective_cap(ticket, connection),
+                instruction=(
+                    f"The PR conflicts with {ticket.factory.base_branch}, so GitHub "
+                    f"ran no CI on {head}: merge {ticket.factory.base_branch} in."
+                ),
+                kind="merge-only",
                 resume=True,
                 workflow_state=state,
                 ticket_memory=step_memory,

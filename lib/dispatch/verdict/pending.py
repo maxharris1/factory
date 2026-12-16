@@ -17,7 +17,10 @@ class PendingApprovalMixin:
         approve, fields = latest
         if fields.get("verdict") != "APPROVE":
             return None
-        if self._handled_outcome(ticket, approve.id) != "approve-ci-red-fix":
+        if self._handled_outcome(ticket, approve.id) not in (
+            "approve-ci-red-fix",
+            "approve-ci-base-update",
+        ):
             return None
         if state != "fixing" and not self._shipping_approval(ticket, approve.id):
             return None
