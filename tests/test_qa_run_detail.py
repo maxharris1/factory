@@ -10,9 +10,10 @@ from urllib.parse import urlparse
 
 import pytest
 
+from lib import qa_evidence
 from lib.qa_cloud import checkpoint_key, checkpoint_keys
 from lib.qa_evidence import MANIFEST_CAP, record_evidence_dir, recycle
-from lib.qa_run_detail import read_qa_run_detail
+from lib.qa_run_detail import db_proof_state, read_qa_run_detail
 from tests.dashboard_test_support import dashboard_server
 from lib.telemetry import ensure_table as ensure_telemetry_table
 from tests.test_dashboard import NOW, add_job, make_db
@@ -2060,17 +2061,23 @@ def test_expired_object_pruned_bucket_and_retention_expiry_cannot_be_current_pro
     assert pruned["evidence"]["scenarios"][0]["after"]["url"] is None
     assert pruned["scenarios"][0]["files"][0]["exists"] is False
 
+    assert qa_evidence.RETENTION == 30 * 86400
     ret_db = tmp_path / "retention.db"
     _seed(ret_db, detail={"live": LIVE[:1]})
+    closed_expired = NOW - 31 * 86400
     with sqlite3.connect(ret_db) as connection:
         _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
         connection.execute(
             "INSERT INTO ticket_state (repo, ticket_id, workflow_state, closed_at) "
             "VALUES ('maxharris1/factory', '4388', 'merged', ?)",
-            (NOW - 8 * 86400,),
+            (closed_expired,),
         )
     ret_root, ret_folder = _evidence_root(tmp_path / "ret", ret_db)
     _evidence(ret_folder, 1, {"s-1/after-screenshot.png": b"png"})
+    with _connect(ret_db) as connection:
+        ret_state = db_proof_state(connection, RUN_ID, now=NOW)
+    assert ret_state is not None
+    assert ret_state.retention_expiry == closed_expired + 30 * 86400
     expired = _detail(ret_db, evidence_root=ret_root, now=NOW)
     assert expired is not None
     assert expired["evidence"]["standing"] == "expired"
@@ -2078,6 +2085,28 @@ def test_expired_object_pruned_bucket_and_retention_expiry_cannot_be_current_pro
     assert expired["evidence"]["scenarios"][0]["after"]["status"] == "expired"
     assert expired["evidence"]["scenarios"][0]["after"]["url"] is None
     assert expired["scenarios"][0]["files"][0]["exists"] is False
+
+    kept_db = tmp_path / "retention-kept.db"
+    _seed(kept_db, detail={"live": LIVE[:1]})
+    closed_recent = NOW - 10 * 86400
+    with sqlite3.connect(kept_db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, closed_at) "
+            "VALUES ('maxharris1/factory', '4388', 'merged', ?)",
+            (closed_recent,),
+        )
+    kept_root, kept_folder = _evidence_root(tmp_path / "ret-kept", kept_db)
+    _evidence(kept_folder, 1, {"s-1/after-screenshot.png": b"png"})
+    with _connect(kept_db) as connection:
+        kept_state = db_proof_state(connection, RUN_ID, now=NOW)
+    assert kept_state is not None
+    assert kept_state.retention_expiry == closed_recent + 30 * 86400
+    kept = _detail(kept_db, evidence_root=kept_root, now=NOW)
+    assert kept is not None
+    assert kept["evidence"]["standing"] != "expired"
+    assert kept["evidence"]["current_proof"] is True
+    assert kept["scenarios"][0]["files"][0]["exists"] is True
 
 
 def test_signed_urls_are_never_exposed_or_persisted_and_confinement_holds_for_exploration(tmp_path: Path) -> None:
