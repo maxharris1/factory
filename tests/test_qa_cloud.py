@@ -6013,7 +6013,7 @@ def test_a_slow_failing_activity_poll_does_not_move_the_lane_watch_or_heartbeat(
         seen[name] = []
         while lab.run.rows("SELECT state FROM jobs WHERE id = ?", jobs[name]) == [("running",)]:
             if lab.run.now[0] >= started + 309:
-                lab.silent.clear()
+                _upload_pass_bundle(lab, "qa/factory/run-784-claude-cloud/lane-1/", at=started + 299)
             lab.worker.tick()
             seen[name].append((lab.run.now[0] - started, lab.lanes()[0][3], lab.run.rows(heartbeat, jobs[name])))
             lab.run.now[0] += 15
@@ -6167,10 +6167,11 @@ def test_owing_a_poll_does_not_wait_on_the_database_before_the_lane_watch(tmp_pa
         lab.run.queue._connect = contended
         lab.run.now[0] = started + 299
         seen[name] = []
-        for _ in range(3):
+        for tick in range(3):
             lab.worker.tick()
             seen[name].append((lab.lanes()[0][3], lab.run.rows("SELECT state FROM jobs WHERE id = ?", job)))
-            lab.silent.clear()
+            if tick == 0:
+                _upload_pass_bundle(lab, "qa/factory/run-784-claude-cloud/lane-1/", at=started + 300)
 
     assert seen["owed"] == seen["plain"]
     assert seen["owed"][0] == ("running", [("running",)])
@@ -10635,7 +10636,7 @@ def test_render_comment_includes_audited_evidence_and_optional_evidence_url(tmp_
     assert f"Evidence: https://dashboard.example/qa/runs/{plan.detail.run_id}" in with_url
 
 
-def _upload_pass_bundle(lab: Lab, prefix: str) -> None:
+def _upload_pass_bundle(lab: Lab, prefix: str, *, at: float | None = None) -> None:
     lab.silent.clear()
     lab.unbundled.clear()
     late_data, late_artifacts = receipts_bundle(["s-1"])
@@ -10652,6 +10653,9 @@ def _upload_pass_bundle(lab: Lab, prefix: str) -> None:
     }
     lab.storage.objects[prefix + RESULT_NAME] = json.dumps(late_result).encode()
     lab.storage.objects[prefix + BUNDLE_NAME] = late_data
+    if at is not None:
+        lab.storage.stamp(prefix + RESULT_NAME, at)
+        lab.storage.stamp(prefix + BUNDLE_NAME, at)
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
