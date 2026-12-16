@@ -254,12 +254,14 @@ def collect(
     dest = lane_dir(root, repo, ticket, run_id, lane)
     prefix = lane_prefix(repo, run_id, lane)
     fetched: dict[str, StoredObject] = {}
+    current: Mapping[str, StoredObject] = versions or {}
 
     def fetch(path: Path, cap: int) -> bool:
+        nonlocal current
         key = prefix + path.name
         if versions is None:
             return storage.fetch(key, path, cap)
-        if path.name not in versions:
+        if path.name not in versions or current.get(path.name) != versions[path.name]:
             return False
         if confirm is None or not storage.fetch(key, path, cap):
             raise StorageError("version unconfirmed")
