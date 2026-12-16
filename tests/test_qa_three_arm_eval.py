@@ -142,4 +142,134 @@ def test_report_cli_reads_a_cohort_file_like_the_synthetic_one(tmp_path):
     )
 
     assert synthetic == from_file
-    assert json.loads(synthetic)["live"]["arms"]["cursor"]["fallbacks"] == 1
+    report = json.loads(synthetic)
+    cursor = report["live"]["arms"]["cursor"]
+    assert cursor["fallbacks"] == 1
+    bounds = cursor["score"]["verified_yield"]
+    assert (bounds["verified_correct"], bounds["ungraded_possible"], bounds["eligible"]) == (36, 1, 40)
+    assert report["control"]["arms"]["cursor"]["score"]["first_return"]["total"] == 1
+    assert "graded_by" not in synthetic
+
+
+def _judged(ticket, arm, defect, result, minutes=1):
+    correct = (result == "FAIL") == defect
+    return {
+        "ticket": ticket, "stream": "live", "requested": arm, "assigned": arm, "defect_present": defect,
+        "attempts": [{"served": arm, "disposition": "returned", "cost_usd": 0.75, "result": result,
+                      "created_at": "2026-12-02T00:00:00Z", "returned_at": "2026-12-02T00:00:30Z"}],
+        "grade": {"graded_by": "auditor", "blinded": True, "correct": correct, "evidence_ok": True,
+                  "detected": defect and correct, "false_findings": not defect and not correct,
+                  "resolved_at": f"2026-12-02T00:{minutes:02d}:00Z"},
+    }
+
+
+def _score(*tickets):
+    raw = {"criteria": three_arm.synthetic_cohort()["criteria"], "tickets": list(tickets)}
+    return three_arm.score_arm(three_arm.cohort_from_mapping(raw).tickets)
+
+
+def test_pass_rate_and_correctness_rank_opposite():
+    cursor, gemini = (
+        _score(_judged("bug1", arm, True, defect_result, 1), _judged("bug2", arm, True, defect_result, 3),
+               _judged("clean1", arm, False, "PASS", 5), _judged("clean2", arm, False, clean_result, 9))
+        for arm, defect_result, clean_result in (("cursor", "PASS", "PASS"), ("gemini", "FAIL", "FAIL"))
+    )
+
+    assert (cursor.pass_rate.rate, gemini.pass_rate.rate) == (1, 0.25)
+    assert (cursor.correctness.rate, gemini.correctness.rate) == (0.5, 0.75)
+    assert (cursor.detection.rate, gemini.detection.rate) == (0, 1)
+    assert (cursor.clean_false_findings.rate, gemini.clean_false_findings.rate) == (0, 0.5)
+    for score in (cursor, gemini):
+        assert score.first_return.successes == score.evidence_valid.successes == score.correctness.total == 4
+        assert score.detection.total == score.clean_false_findings.total == 2
+        assert score.verified_yield.confirmed == score.verified_yield.possible == score.correctness
+        assert score.total_metered_cost == 3
+    assert (cursor.cost_per_correct_eligible, gemini.cost_per_correct_eligible) == (1.5, 1)
+    timing = gemini.time_to_verified_resolution
+    assert (timing.timed, timing.p50_seconds, timing.p90_seconds) == (3, 180, 276)
+
+
+def test_retry_and_failed_attempt_costs_count():
+    retry = _judged("retry", "claude", True, "FAIL")
+    retry["attempts"].insert(0, {"served": "cursor", "disposition": "timeout", "cost_usd": 1})
+    failed = dict(retry, ticket="failed", grade=None,
+                  attempts=[{"served": None, "disposition": "launch-failed", "cost_usd": 0.5}])
+    score = _score(retry, failed, dict(failed, ticket="idle", attempts=[]), _judged("ok", "claude", True, "FAIL"))
+
+    assert (score.first_return.successes, score.first_return.total, score.first_return.n_clusters) == (1, 4, 4)
+    assert score.verified_yield.confirmed.rate == score.verified_yield.possible.rate == 0.25
+    assert score.detection.rate == 0.25
+    assert score.time_to_verified_resolution.timed == 1
+    assert score.spend == "metered"
+    assert score.total_metered_cost == score.cost_per_correct_eligible == 3
+
+
+def test_missing_grade_bounds_yield():
+    pending = dict(_judged("pending", "cursor", False, "PASS"), grade=None)
+    pending["attempts"][0]["evidence_ok"] = True
+    unsupported = _judged("unsupported", "cursor", False, "PASS")
+    unsupported["grade"]["evidence_ok"] = False
+    no_proof = dict(_judged("unknown", "cursor", False, "PASS"), grade=None)
+    score = _score(_judged("ok", "cursor", False, "PASS"), pending, unsupported, no_proof)
+
+    assert (score.correctness.successes, score.correctness.total) == (1, 2)
+    assert (score.evidence_valid.successes, score.evidence_valid.total) == (2, 4)
+    bounds = score.verified_yield
+    assert (bounds.independently_graded, bounds.verified_correct, bounds.ungraded_possible) == (2, 1, 1)
+    assert (bounds.confirmed.rate, bounds.possible.rate) == (0.25, 0.5)
+    assert score.cost_per_correct_eligible == 3
+    assert score.time_to_verified_resolution.timed == 1
+
+
+def test_missing_spend_stays_unknown():
+    ticket = _judged("ok", "gemini", False, "PASS")
+    ticket["attempts"].append({"served": "gemini", "disposition": "timeout", "cost_usd": None})
+    score = _score(ticket)
+    assert score.verified_yield.verified_correct == 1
+    assert score.spend == "unknown"
+    assert score.total_metered_cost is score.cost_per_correct_eligible is None
+
+
+@pytest.mark.parametrize("grader, blinded", [("auditor", False), ("Cursor", True), ("claude", True)])
+def test_unblinded_or_self_grade_is_ignored(grader, blinded):
+    ticket = _judged("fallback", "cursor", True, "FAIL")
+    ticket["attempts"].append({"served": "claude", "disposition": "timeout", "cost_usd": 0.5})
+    ticket["grade"].update(graded_by=grader, blinded=blinded)
+    score = _score(ticket)
+    assert score.correctness.total == score.detection.successes == score.verified_yield.verified_correct == 0
+    assert score.cost_per_correct_eligible is score.time_to_verified_resolution.p50_seconds is None
+
+
+def test_known_miss_cannot_increase_either_bound():
+    miss = _judged("miss", "cursor", True, "PASS")
+    miss["grade"]["correct"] = True
+    miss["attempts"][0]["evidence_ok"] = True
+    score = _score(miss, dict(miss, ticket="pending", grade=None))
+    assert score.verified_yield.confirmed.rate == score.verified_yield.possible.rate == 0
+    assert score.correctness.rate == 0
+
+
+def test_matching_verdict_still_needs_an_affirmative_grade_and_evidence():
+    rejected = _judged("wrong-reason", "cursor", True, "FAIL")
+    rejected["grade"]["correct"] = False
+    disputed = _judged("disputed", "cursor", True, "FAIL")
+    disputed["attempts"][0]["evidence_ok"] = False
+    untimed = _judged("untimed", "cursor", True, "FAIL")
+    del untimed["grade"]["resolved_at"]
+    score = _score(rejected, disputed, untimed)
+    assert score.correctness.successes == score.detection.successes == 1
+    assert score.verified_yield.possible.successes == 1
+    assert score.time_to_verified_resolution.timed == 0
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda t: t["grade"].update(blinded="false"), "boolean"),
+    (lambda t: t["grade"].update(graded_by=" "), "graded_by"),
+    (lambda t: t["grade"].update(resolved_at="2026-12-02T00:00:05Z"), "resolution"),
+    (lambda t: t["attempts"][0].update(result="MAYBE"), "result"),
+])
+def test_rejects_invalid_scoring_data(edit, message):
+    ticket = _judged("invalid", "cursor", False, "PASS")
+    edit(ticket)
+    with pytest.raises(ValueError, match=message):
+        _score(ticket)
