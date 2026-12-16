@@ -60,6 +60,7 @@ from lib.factory_md import QaConfig
 from lib.harness_env import account_environ
 from lib.machines_yml import MachinesConfig, is_placeholder
 from lib.qa_capabilities import APP_SERVICES, DATASTORE, UNAVAILABLE, Capability
+from lib.qa_lane_progress import CONFIRMED_STOP_REPLY_CLASSES, StopReply, StopReplyClass
 from lib.qa_observations import DETAIL_CAP, Observations, ProbeJob, needs_docker, read_observations
 from lib.qa_runners import (
     AgentInfo,
@@ -442,13 +443,42 @@ def _is_missing_remote_ref(text: str, ref: str) -> bool:
     )
 
 
-def _is_already_ended(text: str, *, under_launch_account: bool) -> bool:
-    plain = _message_text(text)
-    if is_usage_limit(plain) or _is_outage(plain):
-        return False
+def _classify_stop_reply(
+    returncode: int, stdout: str, stderr: str, *, under_launch_account: bool
+) -> tuple[StopReplyClass, str]:
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    structured = False
+    if returncode == 0:
+        raw_out = stdout.strip()
+        data = None
+        if raw_out.startswith("{"):
+            try:
+                data = json.loads(raw_out)
+            except ValueError:
+                data = None
+        if not (isinstance(data, dict) and data.get("ok") is False):
+            return "acknowledged", combined
+        structured = True
+        combined = str(data.get("error") or data.get("message") or combined)
+    plain = _message_text(combined)
+    if is_usage_limit(plain):
+        return "refused", combined
+    if _is_outage(plain):
+        return "unknown", combined
     if any(pattern.search(plain) for pattern in _ALREADY_ENDED_PATTERNS):
-        return True
-    return under_launch_account and any(pattern.search(plain) for pattern in _SESSION_NOT_FOUND_PATTERNS)
+        return "already-ended", combined
+    if any(pattern.search(plain) for pattern in _SESSION_NOT_FOUND_PATTERNS):
+        return ("missing-session" if under_launch_account else "unknown"), combined
+    if _is_access_denied(plain) or structured:
+        return "refused", combined
+    return "unknown", combined
+
+
+def _recorded_stop_reply(saved: Mapping[str, object]) -> StopReply | None:
+    try:
+        return StopReply(saved.get("stop_reply"), saved.get("stop_observed_at"))  # type: ignore[arg-type]
+    except ValueError:
+        return None
 
 
 def _classify_cli_failure(prefix: str, text: str, returncode: int) -> LaunchFailed | RunnerOutage | UsageLimit:
@@ -980,8 +1010,11 @@ class ClaudeCloudRunner:
         remote: Callable[[], BotSshTarget | None] = _no_remote,
         transport: ByteTransport | None = None,
         account_states: AccountStateReader | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.config = config or ClaudeCloudConfig.from_env(environ)
+        self._clock = clock
+        self._stop_replies: dict[str, StopReply] = {}
         self._account_states = account_states
         self._run = run
         self._run_pty = run_pty
@@ -1438,21 +1471,22 @@ class ClaudeCloudRunner:
         and ``claude sessions`` do not exist, and ``attach``/``logs``/``stop``/
         ``rm``/``respawn`` apply to background sessions only). ``status()``
         therefore reflects the session marker written by ``launch()`` and
-        flipped to ``"ended"`` once ``stop()`` succeeds or observes an
-        already-ended session. Silent remote exits that never upload a result
-        are reclaimed by the worker's ``qa.timeout_minutes`` deadline, which
-        invokes ``stop()`` and records ``timed-out``.
+        flipped to ``"ended"`` once ``stop()`` gets a confirmed stop reply.
+        Silent remote exits that never upload a result are reclaimed by the
+        worker's ``qa.timeout_minutes`` deadline, which invokes ``stop()`` and
+        records ``timed-out``.
         """
         saved = _read_json(self._session_marker(agent_id))
         if saved.get("state") == "ended":
             return "ended"
         return "running"
 
-    def _mark_ended(self, agent_id: str, saved: Mapping[str, object]) -> None:
-        updated = dict(saved)
-        updated["agent_id"] = agent_id
-        updated["state"] = "ended"
-        _write_json_atomic(self._session_marker(agent_id), updated)
+    def stop_reply(self, agent_id: str) -> StopReply | None:
+        recorded = _recorded_stop_reply(_read_json(self._session_marker(agent_id)))
+        remembered = self._stop_replies.get(agent_id)
+        if recorded is None or (remembered is not None and remembered.observed_at > recorded.observed_at):
+            return remembered
+        return recorded
 
     def stop(self, agent_id: str) -> None:
         marker = self._session_marker(agent_id)
@@ -1471,28 +1505,23 @@ class ClaudeCloudRunner:
                 proc = self._local_stop(agent_id, saved, saved_config if under_launch_account else None)
             else:
                 proc = self._remote_stop(helper, agent_id, saved, saved_config if under_launch_account else None)
+            reply_class, err_text = _classify_stop_reply(
+                proc.returncode, proc.stdout or "", proc.stderr or "", under_launch_account=under_launch_account
+            )
+            reply = StopReply(reply_class, self._clock())
+            fields = {"stop_reply": reply.reply_class, "stop_observed_at": reply.observed_at}
 
-            combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-            if proc.returncode == 0:
-                raw_out = (proc.stdout or "").strip()
-                if raw_out.startswith("{"):
-                    try:
-                        data = json.loads(raw_out)
-                    except ValueError:
-                        data = None
-                    if isinstance(data, dict) and data.get("ok") is False:
-                        err_text = str(data.get("error") or data.get("message") or combined)
-                        if _is_already_ended(err_text, under_launch_account=under_launch_account):
-                            self._mark_ended(agent_id, saved)
-                            return
-                        raise _classify_cli_failure("claude stop failed", err_text, proc.returncode)
-                self._mark_ended(agent_id, saved)
+            if reply.reply_class in CONFIRMED_STOP_REPLY_CLASSES:
+                _write_json_atomic(marker, {**saved, **fields, "agent_id": agent_id, "state": "ended"})
+                self._stop_replies.pop(agent_id, None)
                 return
-
-            if _is_already_ended(combined, under_launch_account=under_launch_account):
-                self._mark_ended(agent_id, saved)
-                return
-            raise _classify_cli_failure("claude stop failed", combined, proc.returncode)
+            self._stop_replies[agent_id] = reply
+            if saved:
+                try:
+                    _write_json_atomic(marker, {**saved, **fields})
+                except (OSError, LaunchFailed):
+                    pass
+            raise _classify_cli_failure("claude stop failed", err_text, proc.returncode)
 
     def _local_stop(
         self, agent_id: str, saved: Mapping[str, object], config_dir: str | None

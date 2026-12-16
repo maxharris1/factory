@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
 import hashlib
 import http.server
+import itertools
 import json
+import math
 import os
 import re
 import shlex
@@ -37,6 +40,7 @@ from lib.orch_yml import OrchConfig, load_orch_yml
 from lib.qa_cloud import (
     db_account_reader, latest_machines, read_account_states, recipient_serving, serving_accounts_for,
 )
+from lib.qa_lane_progress import CONFIRMED_STOP_REPLY_CLASSES, STOP_REPLY_CLASSES, StopReply
 from lib.qa_runners import (
     AccountPool,
     AccountState,
@@ -284,6 +288,7 @@ def _runner(
     run: RunCommand = _default_run,
     run_pty: RunPtyCommand = _default_run_pty,
     account_states: AccountStateReader | None = None,
+    clock: Callable[[], float] = time.time,
 ) -> tuple[ClaudeCloudRunner, Path]:
     if source is None and repo_url_template is None:
         source, _ = _source_repo(tmp_path)
@@ -311,7 +316,13 @@ def _runner(
         else environments,
     )
     runner = ClaudeCloudRunner(
-        cfg, home=tmp_path / "home", environ=env, run=run, run_pty=run_pty, account_states=account_states
+        cfg,
+        home=tmp_path / "home",
+        environ=env,
+        run=run,
+        run_pty=run_pty,
+        account_states=account_states,
+        clock=clock,
     )
     return runner, state_dir
 
@@ -505,13 +516,14 @@ def test_launch_omits_model_when_none_and_recovers_dirty_checkout_when_base_adva
 
 
 def test_stop_queues_json_stop_message_and_second_stop_is_noop(tmp_path: Path) -> None:
-    runner, state_dir = _runner(tmp_path)
+    runner, state_dir = _runner(tmp_path, clock=itertools.count(100.0, 100.0).__next__)
     launched = runner.launch(_lane())
 
     runner.stop(launched.agent_id)
     assert runner.status(launched.agent_id) == "ended"
     # Second stop on an ended session raises nothing and does not invoke CLI again.
     runner.stop(launched.agent_id)
+    assert runner.stop_reply(launched.agent_id) == StopReply("acknowledged", 100.0)
 
     calls = _calls(state_dir)
     assert len(calls) == 2
@@ -531,7 +543,7 @@ def test_stop_treats_remote_already_ended_session_as_not_an_error(tmp_path: Path
 
 
 def test_stop_tls_certificate_expired_remains_retryable_until_delivery_succeeds(tmp_path: Path) -> None:
-    runner, state_dir = _runner(tmp_path)
+    runner, state_dir = _runner(tmp_path, clock=itertools.count(100.0, 100.0).__next__)
     launched = runner.launch(_lane())
 
     (state_dir / "mode.json").write_text(
@@ -541,14 +553,118 @@ def test_stop_tls_certificate_expired_remains_retryable_until_delivery_succeeds(
     with pytest.raises(RunnerOutage):
         runner.stop(launched.agent_id)
     assert runner.status(launched.agent_id) == "running"
+    assert runner.stop_reply(launched.agent_id) == StopReply("unknown", 100.0)
 
     # Restore healthy CLI and retry stop: it must deliver the stop message and mark ended.
     (state_dir / "mode.json").write_text("{}", encoding="utf-8")
     runner.stop(launched.agent_id)
     assert runner.status(launched.agent_id) == "ended"
+    assert runner.stop_reply(launched.agent_id) == StopReply("acknowledged", 200.0)
 
     stop_calls = [c for c in _calls(state_dir) if "-p" in c["argv"]]
     assert len(stop_calls) == 2
+
+
+def _session_record(tmp_path: Path, agent_id: str) -> dict:
+    return json.loads((tmp_path / "work" / "sessions" / f"{agent_id}.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("mode", "reply_class", "error"),
+    [
+        ({}, "acknowledged", None),
+        ({"stop_error": {"text": "Error: session {sid} has already ended"}}, "already-ended", None),
+        ({"session_config_dir": "/other/account"}, "missing-session", None),
+        ({"stop_error": {"text": "Error: usage limit reached"}}, "refused", UsageLimit),
+        ({"stop_error": {"text": "Error: permission denied"}}, "refused", LaunchFailed),
+        ({"stop_json_error": "stop rejected"}, "refused", LaunchFailed),
+        ({"stop_error": {"text": "TLS connection failed: certificate has expired"}}, "unknown", RunnerOutage),
+        ({"stop_error": {"text": "Error: something unexpected"}}, "unknown", LaunchFailed),
+    ],
+)
+def test_stop_reply_classifies_each_reply_through_the_fake_cli(
+    tmp_path: Path, mode: dict, reply_class: str, error: type[Exception] | None
+) -> None:
+    runner, state_dir = _runner(tmp_path, clock=lambda: 1234.5)
+    launched = runner.launch(_lane())
+    (state_dir / "mode.json").write_text(json.dumps(mode).replace("{sid}", launched.agent_id), encoding="utf-8")
+
+    with pytest.raises(error) if error else contextlib.nullcontext():
+        runner.stop(launched.agent_id)
+
+    confirmed = reply_class in CONFIRMED_STOP_REPLY_CLASSES
+    record = _session_record(tmp_path, launched.agent_id)
+    assert runner.stop_reply(launched.agent_id) == StopReply(reply_class, 1234.5)
+    assert runner.status(launched.agent_id) == ("ended" if confirmed else "running")
+    assert record["state"] == ("ended" if confirmed else "running")
+    assert (record["stop_reply"], record["stop_observed_at"]) == (reply_class, 1234.5)
+    assert len([call for call in _calls(state_dir) if "-p" in call["argv"]]) == 1
+
+
+def test_stop_keeps_the_original_error_and_remembers_the_reply_when_the_marker_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, state_dir = _runner(tmp_path, clock=lambda: 77.0)
+    launched = runner.launch(_lane())
+    (state_dir / "mode.json").write_text(
+        json.dumps({"stop_error": {"text": "TLS connection failed: certificate has expired"}}), encoding="utf-8"
+    )
+
+    def fail_write(path: Path, payload: Mapping[str, object]) -> None:
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    monkeypatch.setattr(claude_cloud, "_write_json_atomic", fail_write)
+    with pytest.raises(RunnerOutage, match="certificate has expired"):
+        runner.stop(launched.agent_id)
+
+    assert runner.status(launched.agent_id) == "running"
+    assert "stop_reply" not in _session_record(tmp_path, launched.agent_id)
+    assert runner.stop_reply(launched.agent_id) == StopReply("unknown", 77.0)
+
+
+def test_stop_of_a_legacy_ended_marker_never_fabricates_a_stop_reply(tmp_path: Path) -> None:
+    runner, state_dir = _runner(tmp_path)
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_legacy.json").write_text(
+        json.dumps({"agent_id": "session_legacy", "state": "ended"}), encoding="utf-8"
+    )
+
+    runner.stop("session_legacy")
+
+    assert _calls(state_dir) == []
+    assert runner.stop_reply("session_legacy") is None
+    assert _session_record(tmp_path, "session_legacy") == {"agent_id": "session_legacy", "state": "ended"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"stop_reply": "stopped", "stop_observed_at": 1.0},
+        {"stop_reply": "acknowledged"},
+        {"stop_observed_at": 1.0},
+        {"stop_reply": "acknowledged", "stop_observed_at": float("nan")},
+        {"stop_reply": "acknowledged", "stop_observed_at": True},
+        {"stop_reply": "acknowledged", "stop_observed_at": "1.0"},
+    ],
+)
+def test_stop_reply_reads_a_malformed_marker_as_absent(tmp_path: Path, fields: dict) -> None:
+    runner, _ = _runner(tmp_path)
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_bad.json").write_text(
+        json.dumps({"agent_id": "session_bad", "state": "ended", **fields}), encoding="utf-8"
+    )
+    assert runner.stop_reply("session_bad") is None
+
+
+def test_stop_reply_classes_are_bounded() -> None:
+    assert STOP_REPLY_CLASSES == ("acknowledged", "already-ended", "missing-session", "refused", "unknown")
+    assert CONFIRMED_STOP_REPLY_CLASSES == frozenset({"acknowledged", "already-ended", "missing-session"})
+    with pytest.raises(ValueError):
+        StopReply("stopped", 1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        StopReply("acknowledged", math.inf)
 
 
 def test_silent_remote_exit_reclaims_lane_at_timeout_when_stop_sees_already_ended(
@@ -1168,6 +1284,8 @@ def test_stop_with_no_recorded_account_keeps_not_found_retryable(tmp_path: Path)
     with pytest.raises(LaunchFailed, match="not found"):
         runner.stop("session_01UnknownAccount")
     assert runner.status("session_01UnknownAccount") == "running"
+    assert runner.stop_reply("session_01UnknownAccount").reply_class == "unknown"
+    assert not (tmp_path / "work" / "sessions" / "session_01UnknownAccount.json").exists()
 
 
 def test_launch_takes_the_session_id_from_link_and_resume_line_not_the_title(tmp_path: Path) -> None:
@@ -2234,6 +2352,7 @@ def _ssh_runner(
     config_dir: Path | None = None,
     environments: EnvironmentMap | None = None,
     launch_timeout: int = 240,
+    clock: Callable[[], float] = time.time,
 ) -> ClaudeCloudRunner:
     source, _ = _source_repo(tmp_path)
     bot = target or _bot_target(tmp_path)
@@ -2245,7 +2364,9 @@ def _ssh_runner(
         environments={"qa-prod": "ccpool_qa_prod_01"} if environments is None else environments,
         launch_timeout_seconds=launch_timeout,
     )
-    return ClaudeCloudRunner(cfg, home=tmp_path / "home", environ={}, remote=lambda: bot, transport=transport)
+    return ClaudeCloudRunner(
+        cfg, home=tmp_path / "home", environ={}, remote=lambda: bot, transport=transport, clock=clock
+    )
 
 
 def _requests(transport: _FakeTransport | _CannedOpTransport, op: str) -> list[dict]:
@@ -2491,6 +2612,64 @@ def test_remote_stop_of_an_already_ended_session_marks_it_ended(tmp_path: Path) 
     assert runner.status("session_remote01") == "ended"
 
 
+def _cli_error(stderr: str) -> dict[str, object]:
+    return {"ok": False, "kind": "cli_error", "error": "claude stop failed", "returncode": 1, "stdout": "", "stderr": stderr}
+
+
+@pytest.mark.parametrize(
+    ("reply", "reply_class", "error"),
+    [
+        (CANNED_OK["stop"], "acknowledged", None),
+        (_cli_error("Error: session session_remote01 has already ended"), "already-ended", None),
+        (_cli_error("Error: session session_remote01 not found"), "missing-session", None),
+        (_cli_error("Error: usage limit reached"), "refused", UsageLimit),
+        (_cli_error("TLS connection failed: certificate has expired"), "unknown", RunnerOutage),
+    ],
+)
+def test_stop_reply_classifies_each_reply_through_the_remote_helper(
+    tmp_path: Path, reply: dict, reply_class: str, error: type[Exception] | None
+) -> None:
+    transport = _CannedOpTransport({"stop": reply})
+    runner = _ssh_runner(tmp_path, transport, clock=lambda: 42.0)
+    sessions = tmp_path / "work" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "session_remote01.json").write_text(
+        json.dumps(
+            {
+                "agent_id": "session_remote01",
+                "config_dir": "/home/claude-bot/.claude-qa",
+                "host": _bot_target(tmp_path).label,
+                "state": "running",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(error) if error else contextlib.nullcontext():
+        runner.stop("session_remote01")
+
+    assert runner.stop_reply("session_remote01") == StopReply(reply_class, 42.0)
+    assert runner.status("session_remote01") == ("ended" if reply_class in CONFIRMED_STOP_REPLY_CLASSES else "running")
+    assert len(_requests(transport, "stop")) == 1
+
+
+def test_remote_stop_reply_round_trips_through_the_exec_helper(tmp_path: Path) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    runner = _ssh_runner(tmp_path, transport, clock=lambda: 9.0)
+    launched = runner.launch(_lane())
+    (bot_state / "mode.json").write_text(
+        json.dumps({"stop_error": {"text": f"Error: session {launched.agent_id} has already ended"}}), encoding="utf-8"
+    )
+
+    runner.stop(launched.agent_id)
+    runner.stop(launched.agent_id)
+
+    assert runner.stop_reply(launched.agent_id) == StopReply("already-ended", 9.0)
+    assert runner.status(launched.agent_id) == "ended"
+    assert len(_requests(transport, "stop")) == 1
+    assert len([call for call in _calls(bot_state) if "-p" in call["argv"]]) == 1
+
+
 def test_remote_launch_replayed_after_a_lost_reply_returns_the_original_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2589,6 +2768,7 @@ def test_remote_stop_on_another_host_keeps_a_not_found_session_running(tmp_path:
     with pytest.raises(LaunchFailed, match="not found"):
         _ssh_runner(tmp_path, new_transport, target=new_host, config_dir=config_dir).stop(launched.agent_id)
     assert _ssh_runner(tmp_path, new_transport, target=new_host).status(launched.agent_id) == "running"
+    assert _ssh_runner(tmp_path, new_transport, target=new_host).stop_reply(launched.agent_id).reply_class == "unknown"
 
     _ssh_runner(tmp_path, old_transport, target=old_host, config_dir=config_dir).stop(launched.agent_id)
     assert len([call for call in _calls(old_state) if "-p" in call["argv"]]) == 1
@@ -2616,6 +2796,8 @@ def test_local_stop_of_a_session_launched_over_ssh_keeps_not_found_retryable(tmp
     with pytest.raises(LaunchFailed, match="not found"):
         runner.stop("session_remote01")
     assert runner.status("session_remote01") == "running"
+    assert runner.stop_reply("session_remote01").reply_class == "unknown"
+    assert _session_record(tmp_path, "session_remote01")["state"] == "running"
 
 
 SSH_VERSION = "2.1.400"
