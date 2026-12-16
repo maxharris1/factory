@@ -175,6 +175,7 @@ class Listener(HTTPServer):
     def __init__(self, handler):
         super().__init__(("127.0.0.1", 0), handler)
         self.requests = []
+        self.detail_statuses: list[int] = []
 
 
 def _listener(server_version: str) -> Listener:
@@ -182,7 +183,8 @@ def _listener(server_version: str) -> Listener:
         sys_version = ""
 
         def do_GET(self) -> None:
-            self.send_response(server.status)
+            detail = self.path.startswith("/api/qa/runs/") and server.detail_statuses
+            self.send_response(server.detail_statuses.pop(0) if detail else server.status)
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
@@ -2288,6 +2290,51 @@ def test_refresh_refuses_unsafe_previous_copy(stale: Preview, kind: str) -> None
     before = stale.snapshot()
     assert stale.run(verb="refresh").returncode == 3
     stale.assert_read_only(before)
+
+
+def _refresh_section() -> str:
+    text = (ROOT / "docs/architecture/qa.md").read_text(encoding="utf-8")
+    start = text.index("\n## Refreshing the live dashboard handler\n")
+    end = text.find("\n## ", start + 1)
+    return " ".join(text[start:end if end != -1 else len(text)].split())
+
+
+@pytest.mark.parametrize("after_restart", [401, 404])
+def test_refresh_probes_the_old_handler_then_the_new_one_as_the_procedure_says(
+        stale: Preview, app: Listener, after_restart: int) -> None:
+    node = stale.node
+    node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory",
+                   DASHBOARD_GITHUB_CLIENT_ID="SENTINEL-client")
+    app.detail_statuses = [404, after_restart]
+    old = _sha12(node.installed_app)
+    result = stale.run(verb="refresh")
+    assert "qa detail: route absent" in result.stdout
+    assert [path for _, path, _ in app.requests].count("/api/qa/runs/" + "0" * 32) == 2
+    if after_restart == 401:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert node.installed_app.read_bytes() == stale.approved.read_bytes()
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "refresh failed at postcheck: anonymous QA detail probe did not return 401 or 403" in result.stderr
+        assert f"restored previous handler {old}; HTTP service live" in result.stderr
+        assert node.installed_app.read_bytes() == STALE
+
+    doc = _refresh_section()
+    assert "send one anonymous" not in doc
+    for fact in ("describes the handler that is running before the refresh",
+                 "`DASHBOARD_DB_PATH` and `DASHBOARD_GITHUB_CLIENT_ID`",
+                 "probes again after the restart",
+                 "anonymous QA detail probe did not return 401 or 403",
+                 "restores the previous handler and exits 1"):
+        assert fact in doc, f"refresh procedure is missing {fact!r}"
+
+
+def test_refresh_procedure_rehearses_the_current_client_on_the_held_qa_run() -> None:
+    doc = _refresh_section()
+    for fact in ("`/session-drawer/`", "/ticket.html#t=maxharris1%2Ffactory%237", "`#qa-proof`",
+                 "`qa-2 · ac-2`", "scripts/verify_dashboard.py",
+                 "skills/factory/verify-factory/features/dashboard-qa-run.md"):
+        assert fact in doc, f"client rehearsal is missing {fact!r}"
 
 
 @pytest.mark.parametrize("failure", [None, "restart", "stale-process", "both-restarts"])
