@@ -88,6 +88,11 @@ unreconciled, and counts retries and base-check lanes apart from new assignments
 ([tested](../tests/test_qa_cloud.py)).
 Without allocation the first configured runner stays primary.
 
+[Mixed QA staging](../docs/architecture/qa-mixed-policy.md) combines a saved routing
+snapshot with an explicit project opt-in for an in-memory preview. The
+[policy tests](../tests/test_qa_mixed_policy.py) show how a missing provider blocks
+the proposal and a later save invalidates it. Dispatch still uses the project configuration.
+
 ## Manual QA trials
 
 The [trial ledger](../lib/qa_trial_limits.py) tracks manual trials separately
