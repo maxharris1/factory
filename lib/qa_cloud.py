@@ -2238,16 +2238,12 @@ class QaWorker:
                 self._reconcile_timeout(plan, row, previous, row.result)
             return
 
-        checkpoint_only = row.reason == "timeout-no-result-intake"
-        if stopped and not checkpoint_only:
+        local_only = previous is not None or row.reason == "timeout-no-result-intake"
+        if stopped and row.reason != "timeout-no-result-intake":
             self._mark_final_intake(row, "timeout-no-result-intake")
-        if previous is None and not checkpoint_only:
-            observed, partial = self._observe_deadline(plan, row)
-            if stopped and observed in ("unread", "no-result"):
-                observed = self._observe_deadline_checkpoint(plan, row, fallback=observed)
-        else:
-            observed = self._observe_deadline_checkpoint(plan, row, fallback=previous or "no-result")
-            partial = None
+        observed, partial = self._observe_deadline(plan, row, local_only=local_only)
+        if observed == "no-result" or (stopped and observed == "unread"):
+            observed = self._observe_deadline_checkpoint(plan, row, fallback=previous or observed)
 
         if not stopped:
             self._mark_timeout_stop_unconfirmed(row, observed, result=partial)
@@ -2261,9 +2257,9 @@ class QaWorker:
         if stopped:
             self._reconcile_timeout(plan, row, observed, partial)
 
-    def _observe_deadline(self, plan: RunPlan, row: LaneRow) -> tuple[str, dict | None]:
+    def _observe_deadline(self, plan: RunPlan, row: LaneRow, *, local_only: bool) -> tuple[str, dict | None]:
         try:
-            found = self._intake(plan, row, partial_on_bundle_error=True)
+            found = self._intake(plan, row, deadline=True, local_only=local_only)
         except StorageError as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
             return "unread", None
@@ -2287,7 +2283,7 @@ class QaWorker:
                 return "handover", result
             self._progress(row, Milestone.BUNDLE)
             return "bundle", None
-        return self._observe_deadline_checkpoint(plan, row, fallback="no-result"), None
+        return "no-result", None
 
     def _observe_deadline_checkpoint(self, plan: RunPlan, row: LaneRow, *, fallback: str) -> str:
         try:
@@ -2772,11 +2768,13 @@ class QaWorker:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: stop failed: {type(exc).__name__}")
 
     def _intake(
-        self, plan: RunPlan, row: LaneRow, *, partial_on_bundle_error: bool = False
+        self, plan: RunPlan, row: LaneRow, *, deadline: bool = False, local_only: bool = False
     ) -> dict | PendingBundle | None:
         folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
         if folder.exists():
             return stored(folder)
+        if local_only:
+            return PendingBundle(row.result) if row.result is not None else None
         storage = self.storage(plan.repo)
         result_at: float | None = None
         parsed_result: dict | None = None
@@ -2785,6 +2783,13 @@ class QaWorker:
             nonlocal result_at, parsed_result
             result_at = self.queue.now()
             parsed_result = result
+            if deadline and rejection(row, result, plan.qa.verify) is None:
+                # A crash during bundle collection must leave the deadline result recoverable.
+                with self.queue.connect() as connection:
+                    connection.execute(
+                        "UPDATE qa_lanes SET result = ? WHERE lane_id = ? AND state = 'running'",
+                        (json.dumps(result, sort_keys=True), row.lane_id),
+                    )
 
         try:
             return collect(
@@ -2794,7 +2799,7 @@ class QaWorker:
         except (EvidenceRefused, StorageError) as exc:
             if result_at is not None:
                 self._progress(row, Milestone.CHECKPOINT, result_at)
-                if partial_on_bundle_error and isinstance(exc, StorageError) and parsed_result is not None:
+                if deadline and isinstance(exc, StorageError) and parsed_result is not None:
                     self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
                     return PendingBundle(parsed_result)
             elif (

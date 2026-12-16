@@ -1287,6 +1287,7 @@ def test_final_intake_storage_error_retries_after_restart(tmp_path: Path, ended:
     assert [row[3] for row in lab.lanes()] == ["running"]
     assert stopped == [lab.agent_id(1)]
     assert not lab.posted
+    assert sum("StorageError: checkpoint fetch: HTTP 503" in line for line in lab.logs) == 1
 
     prefix = "qa/factory/run-784-claude-cloud/lane-1/"
     lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
@@ -10279,6 +10280,58 @@ def _upload_late_pass_bundle(lab: Lab, prefix: str) -> None:
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("partial", [False, True], ids=["bundle", "partial"])
+@pytest.mark.parametrize("interrupt", ["after-collect", "before-close"])
+def test_ordinary_timeout_recovers_deadline_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool, interrupt: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    lab.silent.clear()
+    if partial:
+        lab.unbundled.add((0, 1))
+        lab.head_outcome["s-1"] = "inconclusive"
+
+    def crash(*args, **kwargs) -> None:
+        if interrupt == "after-collect":
+            collect(*args, **kwargs)
+        raise RuntimeError("interrupted deadline intake")
+
+    with monkeypatch.context() as patch:
+        if interrupt == "after-collect":
+            patch.setattr("lib.qa_cloud.collect", crash)
+        else:
+            patch.setattr(lab.worker, "_close", crash)
+        _poll_at(lab, start + 300)
+    assert any("interrupted deadline intake" in line for line in lab.logs)
+    assert not lab.posted
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    original = json.loads(lab.storage.objects[prefix + RESULT_NAME])
+    lab.storage.objects.clear()
+    lab.storage.fetched.clear()
+    lab.run.now[0] += 30
+    if partial:
+        _upload_late_pass_bundle(lab, prefix)
+    else:
+        lab.silent.add((0, 1))
+    lab.worker = lab.new_worker()
+    posts = _counting_posts(lab)
+    lab.tick(2)
+
+    expected = ("timed-out", "handover-timeout") if partial else ("reported", None)
+    assert [row[3:5] for row in lab.lanes()] == [expected]
+    assert lab.header()["result"] == ("BLOCKED" if partial else "PASS")
+    if partial:
+        assert json.loads(lab.run.rows("SELECT result FROM qa_lanes")[0][0]) == original
+    assert not lab.storage.fetched
+    assert len(lab.launched()) == len(posts) == 1
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 @pytest.mark.parametrize("restart", [False, True], ids=["continuous", "restart"])
 @pytest.mark.parametrize(
     "fault", [RESULT_NAME, VERDICT_NAME, BUNDLE_NAME, None], ids=["result", "verdict", "bundle", "readable-empty"]
@@ -10301,9 +10354,12 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
 
     fetch = lab.storage.fetch
     failed = False
+    verdict_reads: list[float] = []
 
     def fail_once(key: str, dest: Path, max_bytes: int) -> bool:
         nonlocal failed
+        if key == prefix + VERDICT_NAME:
+            verdict_reads.append(lab.run.now[0])
         if fault and key == prefix + fault and not failed:
             failed = True
             raise StorageError("HTTP 503")
@@ -10312,6 +10368,10 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
     lab.storage.fetch = fail_once
     _poll_at(lab, start + 300)
     assert failed == (fault is not None)
+    if fault == VERDICT_NAME:
+        assert verdict_reads == [start + 300]
+        assert [row[3] for row in lab.lanes()] == ["running"]
+        assert not posts
     deadline_result = lab.storage.objects.get(prefix + RESULT_NAME)
     assert (deadline_result is not None) == (fault == BUNDLE_NAME)
     assert prefix + BUNDLE_NAME not in lab.storage.objects
@@ -10329,7 +10389,9 @@ def test_ordinary_timeout_storage_fault_excludes_late_pass(
     lab.tick(2)
 
     assert lab.header()["result"] == "BLOCKED"
-    reason = "handover-timeout" if deadline_result else "no-result-in-time"
+    if fault == VERDICT_NAME:
+        assert verdict_reads == [start + 300, start + 330]
+    reason = "handover-timeout" if deadline_result or fault == VERDICT_NAME else "no-result-in-time"
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", reason)]
     [(saved,)] = lab.run.rows("SELECT result FROM qa_lanes")
     if deadline_result:
