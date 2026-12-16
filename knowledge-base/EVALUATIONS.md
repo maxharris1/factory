@@ -127,6 +127,21 @@ data, an upper bound below a requirement calls for holding exploration.
 Otherwise unresolved comparisons remain inconclusive. Routing stays a human
 decision.
 
+Missing independent grades are the exception. Each arm's `verified_yield`
+counts original eligible assignments once. Its `confirmed` interval treats
+every ungraded return as wrong, and its `possible` interval treats it as
+right. When either arm has `ungraded_possible` assignments, the decision is
+rerun for both completions. The accuracy floor and margin then use the
+exploration `confirmed` yield against the baseline `possible` yield, and
+the reverse. If the graded decision and either completion disagree, the
+result is `inconclusive` (`missing-grades`), even when the graded upper
+bound alone calls for a hold. A first-return failure holds under every
+completion, so it still holds. The
+[replay tests](../tests/test_qa_provider_eval.py) cover the hold, the
+retain, the quality floor and the reliability hold
+(`test_missing_grades_render_inconclusive_decision_on_replay_and_preserve_controls`,
+`test_missing_grades_that_can_breach_the_quality_floor_leave_the_decision_inconclusive`).
+
 ## Which revision passed?
 
 [First-pass approval](../lib/eval_report.py) counts each reviewed PR once. If the

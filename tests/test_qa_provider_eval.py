@@ -2520,3 +2520,21 @@ def test_missing_grades_render_inconclusive_decision_on_replay_and_preserve_cont
             assert (comparison["verdict"], comparison["favors"], comparison["reasons"]) == ("difference", a, [])
             expected = ("retain-exploration", []) if name == "retain" else ("hold-exploration", ["accuracy-inferior"])
             assert (control_data["exploration"]["decision"], control_data["exploration"]["reasons"]) == expected
+
+
+def test_missing_grades_that_can_breach_the_quality_floor_leave_the_decision_inconclusive(tmp_path):
+    from lib.qa_provider_eval import criteria_digest, criteria_from_mapping, evaluate_exploration_retention
+
+    def decide(samples, **changes):
+        criteria = criteria_from_mapping(_yield_criteria() | changes)
+        report = _report_at_scale(tmp_path, samples)
+        decision = evaluate_exploration_retention(report, criteria, frozen_digest=criteria_digest(criteria))
+        return decision.decision, decision.reasons
+
+    loose = dict(min_accuracy=0.9, noninferiority_margin=0.2)
+    assert decide(_yield_cohort(CURSOR, CLAUDE, a_missing="ungraded", start=1), **loose) == (
+        "inconclusive", ("missing-grades",))
+    assert decide(_yield_cohort(CURSOR, CLAUDE, correct=150, start=1), **loose) == ("retain-exploration", ())
+    unreliable = _yield_cohort(CURSOR, CLAUDE, a_missing="ungraded", start=1)
+    unreliable[120:150] = [_timeout(sample) for sample in unreliable[120:150]]
+    assert decide(unreliable, **loose, min_reliability=0.95) == ("hold-exploration", ("first_return-below-floor",))

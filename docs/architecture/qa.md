@@ -203,14 +203,14 @@ coverage gaps keep their existing counts. The report's `effects` add a
 `verified_yield` difference of the `confirmed` rates next to the separate
 graded `accuracy` difference.
 
-When either arm has `ungraded_possible` assignments, the decision compares
-the worst case (exploration `confirmed` against baseline `possible`) with the
-best case (exploration `possible` against baseline `confirmed`).
-`retain-exploration` becomes `inconclusive` (`missing-grades`) if the
-worst-case lower bound falls below the negative noninferiority margin. A
-hold whose only reason is `accuracy-inferior` becomes `inconclusive`
-(`missing-grades`) unless the best-case upper bound also falls below that
-margin. The floors still apply to the graded rates.
+When either arm has `ungraded_possible` assignments, the decision is also
+made for the worst case (exploration `confirmed` against baseline `possible`)
+and the best case (exploration `possible` against baseline `confirmed`). In
+each case the accuracy floor uses the exploration yield bound when
+exploration has ungraded returns, and the accuracy margin uses the two yield
+bounds. The first-return checks keep their measured rates. If the graded,
+worst-case and best-case decisions differ, the result is `inconclusive`
+(`missing-grades`). Otherwise the graded decision and its reasons stand.
 
 The `report` command also prints `comparison`, the read-only
 `compare_unpaired` verdict for exploration against baseline. It needs a

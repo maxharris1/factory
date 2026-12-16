@@ -1756,29 +1756,37 @@ def evaluate_exploration_retention(
     if fewest < budget.prs_per_arm:
         return result("inconclusive", "under-budget")
 
-    bounds = []
-    for name, floor in floors.items():
-        trial = getattr(report.providers[exploration], name)
-        control = getattr(report.providers[baseline], name)
-        effect = _effect(name, exploration, baseline, trial, control, criteria.min_useful_effect)
-        bounds.append((trial.low, trial.high, floor, f"{name}-below-floor"))
-        bounds.append((effect.low, effect.high, -criteria.noninferiority_margin, f"{name}-inferior"))
-    failed = [reason for _, high, threshold, reason in bounds if high < threshold]
     trial_yield = report.providers[exploration].verified_yield
     control_yield = report.providers[baseline].verified_yield
+
+    def decide(floor_interval: ClusterInterval | None = None,
+               pair: tuple[ClusterInterval, ClusterInterval] | None = None) -> tuple[str, tuple[str, ...]]:
+        bounds = []
+        for name, floor in floors.items():
+            trial = getattr(report.providers[exploration], name)
+            control = getattr(report.providers[baseline], name)
+            if name == "accuracy" and pair is not None:
+                trial = floor_interval
+                effect = _effect(name, exploration, baseline, *pair, criteria.min_useful_effect)
+            else:
+                effect = _effect(name, exploration, baseline, trial, control, criteria.min_useful_effect)
+            bounds.append((trial.low, trial.high, floor, f"{name}-below-floor"))
+            bounds.append((effect.low, effect.high, -criteria.noninferiority_margin, f"{name}-inferior"))
+        if failed := [reason for _, high, threshold, reason in bounds if high < threshold]:
+            return "hold-exploration", tuple(failed)
+        if all(low >= threshold for low, _, threshold, _ in bounds):
+            return "retain-exploration", ()
+        return "inconclusive", ("imprecise",)
+
+    decision, reasons = decide()
     if trial_yield.ungraded_possible or control_yield.ungraded_possible:
-        margin, minimum = -criteria.noninferiority_margin, criteria.min_useful_effect
-        worst = _effect("verified_yield", exploration, baseline, trial_yield.confirmed, control_yield.possible, minimum)
-        best = _effect("verified_yield", exploration, baseline, trial_yield.possible, control_yield.confirmed, minimum)
-        if failed == ["accuracy-inferior"] and best.high >= margin:
+        graded = report.providers[exploration].accuracy
+        low, high = (trial_yield.confirmed, trial_yield.possible) if trial_yield.ungraded_possible else (graded, graded)
+        worst = decide(low, (trial_yield.confirmed, control_yield.possible))
+        best = decide(high, (trial_yield.possible, control_yield.confirmed))
+        if not decision == worst[0] == best[0]:
             return result("inconclusive", "missing-grades")
-        if not failed and worst.low < margin:
-            return result("inconclusive", "missing-grades")
-    if failed:
-        return result("hold-exploration", *failed)
-    if all(low >= threshold for low, _, threshold, _ in bounds):
-        return result("retain-exploration")
-    return result("inconclusive", "imprecise")
+    return result(decision, *reasons)
 
 
 def _minimum(value: object) -> float:
