@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -20,6 +20,9 @@ DEFAULT_MAX_AGE_SECONDS: float = 3600.0
 REQUIRED_CAPABILITIES: tuple[str, ...] = (APP_SERVICES, FIXTURES, DATASTORE, BROWSER, ARTIFACTS)
 REQUIRED_BROWSER_SIGNALS: tuple[str, ...] = ("console", "requestfailed", "response", "weberror")
 VALID_TARGETS: tuple[str, ...] = ("live", "fixture")
+_MANIFEST_ORIGINS_BY_TARGET: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {"live": ("dispatched",), "fixture": ("fixture", "rehearsal")}
+)
 
 __all__ = [
     "ArmReadinessReceipt",
@@ -39,6 +42,7 @@ __all__ = [
     "TrialLimits",
     "VALID_TARGETS",
     "WorkspacePaths",
+    "check_pair_readiness",
     "safe_reason",
 ]
 
@@ -284,3 +288,140 @@ def _check_same(field: str, values_by_provider: Mapping[str, object]) -> Readine
     if any(type(value) is not type(first) or value != first for value in values):
         return _refusal("field_mismatch", field, "pair")
     return None
+
+
+def _top_level_refusal(
+    target: object, now: object, max_age_seconds: object, expected_providers: object
+) -> ReadinessRefusal | None:
+    if not isinstance(target, str) or target not in VALID_TARGETS:
+        return _refusal("invalid_field", "target", "pair")
+    if not _finite(now) or now <= 0:
+        return _refusal("invalid_field", "now", "pair")
+    if not _finite(max_age_seconds) or max_age_seconds < 0:
+        return _refusal("invalid_field", "max_age_seconds", "pair")
+    if (
+        not isinstance(expected_providers, tuple)
+        or len(expected_providers) != len(TRIAL_PROVIDERS)
+        or not all(isinstance(provider, str) for provider in expected_providers)
+        or sorted(expected_providers) != sorted(TRIAL_PROVIDERS)
+    ):
+        return _refusal("invalid_field", "expected_providers", "pair")
+    return None
+
+
+def _bind_receipts(
+    receipts: object, expected: tuple[str, ...]
+) -> tuple[dict[str, ArmReadinessReceipt], list[ReadinessRefusal]]:
+    bound: dict[str, ArmReadinessReceipt] = {}
+    refused: list[str] = []
+    refusals: list[ReadinessRefusal] = []
+
+    def known(provider: object) -> bool:
+        return isinstance(provider, str) and provider in expected
+
+    if isinstance(receipts, Mapping):
+        for key, receipt in receipts.items():
+            if not known(key):
+                refusals.append(_refusal("invalid_provider", "receipts", key))
+                continue
+            refused.append(key)
+            if receipt is None:
+                refusals.append(_refusal("missing_field", "receipts", key))
+            elif not isinstance(receipt, ArmReadinessReceipt):
+                refusals.append(_refusal("invalid_field", "receipts", key))
+            elif receipt.provider != key:
+                refusals.append(_refusal("invalid_provider", "provider", key))
+            else:
+                bound[key] = receipt
+    elif isinstance(receipts, Sequence) and not isinstance(receipts, (str, bytes)):
+        for receipt in receipts:
+            if not isinstance(receipt, ArmReadinessReceipt):
+                refusals.append(_refusal("invalid_field", "receipts", "pair"))
+            elif not known(receipt.provider):
+                refusals.append(_refusal("invalid_provider", "provider", receipt.provider))
+            elif receipt.provider in bound:
+                refused.append(receipt.provider)
+                refusals.append(_refusal("invalid_field", "receipts", receipt.provider))
+            else:
+                bound[receipt.provider] = receipt
+    else:
+        return {}, [_refusal("invalid_field", "receipts", "pair")]
+
+    for provider in expected:
+        if provider not in bound and provider not in refused:
+            refusals.append(_refusal("missing_field", "receipts", provider))
+    return bound, refusals
+
+
+def _check_origin(arm: ArmReadinessReceipt, provider: str, target: str) -> list[ReadinessRefusal]:
+    refusals: list[ReadinessRefusal] = []
+    origin = arm.origin
+    if origin is None:
+        refusals.append(_refusal("missing_field", "origin", provider))
+    elif not isinstance(origin, str) or origin not in VALID_TARGETS or (target == "live" and origin == "fixture"):
+        refusals.append(_refusal("simulated_or_unknown_receipt", "origin", provider))
+    elif target == "fixture" and origin == "live":
+        refusals.append(_refusal("invalid_field", "origin", provider))
+
+    manifest = arm.env_manifest
+    if manifest is None:
+        refusals.append(_refusal("missing_field", "env_manifest", provider))
+    elif not isinstance(manifest, Mapping):
+        refusals.append(_refusal("invalid_field", "env_manifest", provider))
+    else:
+        manifest_origin = manifest.get("origin")
+        if manifest_origin is None:
+            refusals.append(_refusal("missing_field", "env_manifest.origin", provider))
+        elif not isinstance(manifest_origin, str) or manifest_origin not in _MANIFEST_ORIGINS_BY_TARGET[target]:
+            refusals.append(_refusal("simulated_or_unknown_receipt", "env_manifest.origin", provider))
+    return refusals
+
+
+def _validate_arm(
+    arm: ArmReadinessReceipt, provider: str, *, now: float, max_age_seconds: float, target: str
+) -> list[ReadinessRefusal]:
+    checks = [
+        _check_present_hex(arm.revision, "revision", provider, 40),
+        _check_present_hex(arm.fixture_digest, "fixture_digest", provider, 64),
+        _check_present_hex(arm.grading_rules_hash, "grading_rules_hash", provider, 64),
+        _check_fresh(arm.recorded_at, now, max_age_seconds, provider),
+        _check_limits(arm.limits, provider),
+        _check_true(arm.service_ready, "service_ready", provider),
+    ]
+    return _check_origin(arm, provider, target) + [refusal for refusal in checks if refusal is not None]
+
+
+def _shared(arms: list[ArmReadinessReceipt], field: str) -> str | None:
+    values = [getattr(arm, field) for arm in arms]
+    return values[0] if values and all(value == values[0] for value in values) else None
+
+
+def check_pair_readiness(
+    receipts: object,
+    *,
+    now: float,
+    max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+    target: str = "live",
+    expected_providers: tuple[str, ...] = TRIAL_PROVIDERS,
+) -> PairReadinessReport:
+    top_level = _top_level_refusal(target, now, max_age_seconds, expected_providers)
+    if top_level is not None:
+        valid_target = top_level.field != "target"
+        return PairReadinessReport(target=target if valid_target else "live", refusals=(top_level,))
+
+    bound, refusals = _bind_receipts(receipts, expected_providers)
+    providers = tuple(provider for provider in expected_providers if provider in bound)
+    for provider in providers:
+        refusals += _validate_arm(bound[provider], provider, now=now, max_age_seconds=max_age_seconds, target=target)
+
+    capable = not refusals
+    arms = [bound[provider] for provider in providers]
+    return PairReadinessReport(
+        capable=capable,
+        target=target,
+        live_qualified=capable and target == "live",
+        revision=_shared(arms, "revision") if capable else None,
+        fixture_digest=_shared(arms, "fixture_digest") if capable else None,
+        providers=providers,
+        refusals=tuple(refusals),
+    )
