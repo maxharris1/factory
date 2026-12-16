@@ -155,9 +155,10 @@ out), `total` is the scenarios asked and `passed` those its lane result
 marks verified. `elapsed_seconds` runs from started_at to now, or
 to finished_at once reported. `run` is the run id as two 16-character
 halves (a whole 32-hex id would be redacted), or None when the id is not
-32 hex. `evidence` is lib/qa_evidence.evidence_status of the run row:
-present, none or pruned. `evidence_label` is None for present evidence,
-else "no evidence" or "evidence pruned". The page joins `run` into the
+32 hex. `evidence` is present, none or pruned. After bucket deletion it
+stays present while the run has local files beyond manifests and results.
+`evidence_label` is None for present evidence, else "no evidence" or
+"evidence pruned". The page joins `run` into the
 `/qa/runs/<run_id>` evidence link only when `evidence` is present and
 shows the label as plain text otherwise. `comment` is the run row's QA
 report comment id (max_actions.public_comment_id): a GitHub comment id
@@ -486,7 +487,7 @@ from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
 from lib import dashboard_knowledge, max_actions
 from lib.project_identity import ProjectIdentityRegistry
-from lib.qa_evidence import evidence_status
+from lib.qa_evidence import evidence_status, local_evidence, open_evidence_root
 from lib.status import PAUSED_STATES, _hold_approvers
 from lib.wait import OWNING_BOTS
 from lib.waiter import WaiterError, default_harness_config, load_harness_command
@@ -1724,6 +1725,21 @@ def _job_pr(tables: set[str]) -> str:
     return "(SELECT json_extract(j.detail, '$.pr_number') FROM jobs j WHERE j.id = q.job_id AND json_valid(j.detail))"
 
 
+def _qa_evidence_status(evidence_dir: str | None, bucket_deleted_at: object, state: str = "reported") -> str:
+    if bucket_deleted_at is None:
+        return evidence_status(evidence_dir, state)
+    if not isinstance(evidence_dir, str):
+        return "pruned"
+    try:
+        run_fd = open_evidence_root(Path(evidence_dir))
+    except (OSError, ValueError):
+        return "pruned"
+    try:
+        return "present" if local_evidence(run_fd) == "files" else "pruned"
+    finally:
+        os.close(run_fd)
+
+
 def _qa_run_facts(
     row: sqlite3.Row,
     lanes: list[sqlite3.Row],
@@ -1736,7 +1752,7 @@ def _qa_run_facts(
     run_parts = _id_parts(run_id)
     evidence_dir = row["evidence_dir"] if "evidence_dir" in columns else None
     bucket_deleted_at = row["bucket_deleted_at"] if "bucket_deleted_at" in columns else None
-    evidence = "pruned" if bucket_deleted_at is not None else evidence_status(evidence_dir, state)
+    evidence = _qa_evidence_status(evidence_dir, bucket_deleted_at, state)
     if evidence == "present" and run_parts is not None and evidence_dir:
         cache_key = (run_id, str(evidence_dir))
         if cache_key not in media_cache:
@@ -1947,7 +1963,7 @@ def _visual_qa_for_holds(
         if "visual-qa-review" not in {p.strip() for p in hold_reasons.split(",") if p.strip()}:
             continue
         row = _held_qa_run(connection, key, holds[key], cols)
-        if row is None or row["bucket_deleted_at"] is not None or evidence_status(row["evidence_dir"]) != "present":
+        if row is None or _qa_evidence_status(row["evidence_dir"], row["bucket_deleted_at"]) != "present":
             continue
         run_id = str(row["run_id"])
         run_parts = _qa_run_parts(run_id)

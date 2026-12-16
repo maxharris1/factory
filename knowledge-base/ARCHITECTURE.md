@@ -30,6 +30,9 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
 - **Evidence storage** holds the proof. A dashboard summary, private checkpoint
   and playable stream have separate availability. Both [cloud runners](../tests/test_qa_cloud.py)
   record private checkpoint times without enabling [dashboard playback](../docs/architecture/qa.md).
+  After bucket deletion, [run detail](../tests/test_qa_run_detail.py) and the
+  [dashboard](../tests/test_dashboard.py) still link retained local evidence.
+  A folder with only manifests and lane results counts as pruned.
   [Offline diagnosis](../tests/test_qa_lane_progress.py) uses the saved activity
   flag to distinguish checkpoint observation from activity collection.
   [Run detail](../lib/qa_run_detail.py) checks post-boot exploration against the
