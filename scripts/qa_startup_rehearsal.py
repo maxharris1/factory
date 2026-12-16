@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+import time
+from dataclasses import asdict, dataclass, field
 from email import policy
 from email.parser import BytesParser
 from http.client import HTTPException
@@ -14,11 +17,14 @@ from pathlib import Path
 from threading import Lock, Thread
 from types import MappingProxyType
 from typing import Any, Literal, Mapping
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from lib.brief.qa import BOOT_WAIT_SECONDS
 from lib.factory_md import QaLane
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP, check_id
 
@@ -90,6 +96,7 @@ class StartupOutcome:
     recovery_attempts: int = 0
     posted: tuple[str, ...] = ()
     detail: str = ""
+    instance_reused: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -242,18 +249,224 @@ def _checkout(spec: StartupSpec) -> bool:
     return reused
 
 
-def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
-    posted = ()
+class _Blocked(Exception):
+    def __init__(self, stage: str, detail: str):
+        super().__init__(detail)
+        self.stage, self.detail = stage, detail
+
+
+@dataclass
+class _Run:
+    spec: StartupSpec
+    posted: list[str] = field(default_factory=list)
+    reached: list[str] = field(default_factory=list)
+    boot_seconds: float = 0.0
+    reused: bool = False
+    instance_reused: bool = False
+    recovery_attempts: int = 0
+
+    def post(self, phase: str) -> None:
+        if _post_receipt(self.spec, phase):
+            self.posted.append(phase)
+
+    def reach(self, stage: str) -> None:
+        if stage not in self.reached:
+            self.reached.append(stage)
+
+
+def _tail(text: str) -> str:
+    return " / ".join(line.strip() for line in text.splitlines()[-5:] if line.strip())
+
+
+def _remaining(spec: StartupSpec) -> float:
+    return min(BOOT_WAIT_SECONDS, max(1.0, spec.deadline_epoch - time.time()))
+
+
+def _answers(url: str) -> bool:
     try:
-        spec.startup_dir.mkdir(parents=True, exist_ok=True)
-        if _post_receipt(spec, "checkout-start"):
-            posted = ("checkout-start",)
-        reused = _checkout(spec)
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-        return StartupOutcome("BLOCKED", "setup", "checkout", posted=posted, detail=str(exc))
-    if _post_receipt(spec, "checkout"):
-        posted += ("checkout",)
-    return StartupOutcome("READY", None, "checkout", ("checkout",), reused=reused, posted=posted)
+        with urlopen(url, timeout=5):
+            return True
+    except HTTPError:
+        return True
+    except (URLError, OSError, HTTPException, ValueError):
+        return False
+
+
+def _listener_pids(port: int) -> list[int]:
+    tables = [Path("/proc/net/tcp"), Path("/proc/net/tcp6")]
+    if not tables[0].exists():
+        try:
+            out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        return [int(pid) for pid in out.split()]
+    sockets: dict[str, int] = {}
+    for table in tables:
+        try:
+            rows = table.read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if cols[3] == "0A" and int(cols[1].rpartition(":")[2], 16) == port:
+                sockets[f"socket:[{cols[9]}]"] = 0
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            for fd in (proc / "fd").iterdir():
+                link = os.readlink(fd)
+                if link in sockets:
+                    sockets[link] = int(proc.name)
+        except OSError:
+            continue
+    return list(sockets.values())
+
+
+def _started(pgid: int, pid: int) -> bool:
+    while pid > 1:
+        try:
+            if pid == pgid or os.getpgid(pid) == pgid:
+                return True
+            pid = int(subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)], text=True))
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            return False
+    return False
+
+
+def _ours(port: int, pgid: int) -> bool:
+    pids = _listener_pids(port)
+    return bool(pids) and all(_started(pgid, pid) for pid in pids)
+
+
+def _stop(pgid: int) -> None:
+    if pgid <= 1:
+        return
+    for sig in (signal.SIGTERM, 0, 0, 0, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        if sig != signal.SIGKILL:
+            time.sleep(0.2)
+
+
+def _sh(spec: StartupSpec, command: str) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["sh", "-c", command], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=_remaining(spec))
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _doctor(spec: StartupSpec) -> str | None:
+    if not spec.lane.doctor:
+        return None if _answers(spec.lane.base_url) else f"{spec.lane.base_url} did not answer"
+    for command in spec.lane.doctor:
+        proc = _sh(spec, command)
+        if proc is None:
+            return f"{command}: timed out"
+        if proc.returncode:
+            return f"{command} exited {proc.returncode}: {_tail(proc.stdout + proc.stderr)}"
+    return None
+
+
+def _boot(run: _Run) -> None:
+    spec, lane = run.spec, run.spec.lane
+    parts = urlsplit(lane.base_url)
+    loopback = parts.hostname in ("127.0.0.1", "localhost", "::1")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    owner = spec.startup_dir / "owner"
+    identity = f"{spec.run_id} {spec.lane_no} {spec.attempt} {spec.commit}"
+
+    def ours(pgid: int) -> bool:
+        return parts.scheme == "http" and _ours(port, pgid)
+
+    recorded = owner.read_text().splitlines() if owner.exists() else []
+    if len(recorded) == 2 and recorded[0] == identity and recorded[1].isdigit():
+        pgid = int(recorded[1])
+        if _answers(lane.base_url) and (not loopback or ours(pgid)) and _doctor(spec) is None:
+            run.instance_reused, run.boot_seconds = True, 0.0
+            return
+        _stop(pgid)
+        owner.unlink()
+    if loopback and _answers(lane.base_url):
+        raise _Blocked("boot", f"something this lane did not start already answers at {lane.base_url}")
+
+    unowned = (f"cannot tell which process answers https at {lane.base_url}; give the lane an http base_url"
+               if parts.scheme == "https" else f"something this lane did not start answers at {lane.base_url}")
+    started = time.monotonic()
+    limit = min(time.time() + BOOT_WAIT_SECONDS, spec.deadline_epoch)
+    run.post("boot")
+    log_path = spec.startup_dir / "boot.log"
+    try:
+        with log_path.open("wb") as log:
+            proc = subprocess.Popen(["sh", "-c", lane.boot], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as exc:
+        raise _Blocked("boot", str(exc)) from exc
+    run.reach("boot")
+
+    def log_tail() -> str:
+        return _tail(log_path.read_text(errors="replace"))
+
+    while True:
+        code = proc.poll()
+        if _answers(lane.base_url):
+            if not loopback or ours(proc.pid):
+                break
+            _stop(proc.pid)
+            raise _Blocked("ready", unowned)
+        if code == 0:
+            break
+        if code is not None:
+            raise _Blocked("ready", f"the boot command failed: {log_tail()}")
+        if time.time() >= limit:
+            _stop(proc.pid)
+            raise _Blocked("ready", f"no answer within {BOOT_WAIT_SECONDS} seconds: {log_tail()}")
+        time.sleep(0.2)
+    owner.write_text(f"{identity}\n{proc.pid}\n")
+    run.instance_reused, run.boot_seconds = False, round(time.monotonic() - started, 3)
+    run.reach("ready")
+    run.post("ready")
+
+
+def _health(run: _Run) -> None:
+    spec = run.spec
+    failure = _doctor(spec)
+    if failure is not None:
+        run.post("doctor-failed")
+        run.recovery_attempts = 1
+        if spec.lane.recover is None:
+            _boot(run)
+        else:
+            _sh(spec, spec.lane.recover)
+        failure = _doctor(spec)
+        if failure is not None:
+            raise _Blocked("doctor", failure)
+    run.reach("doctor")
+    run.post("doctor-passed")
+
+
+def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
+    run = _Run(spec)
+    try:
+        try:
+            spec.startup_dir.mkdir(parents=True, exist_ok=True)
+            run.post("checkout-start")
+            run.reused = _checkout(spec)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            raise _Blocked("checkout", str(exc)) from exc
+        run.reach("checkout")
+        run.post("checkout")
+        _boot(run)
+        _health(run)
+        status, failure_class, stage, detail = "READY", None, "doctor", ""
+    except _Blocked as exc:
+        status, failure_class, stage, detail = "BLOCKED", "setup", exc.stage, exc.detail
+    return StartupOutcome(status, failure_class, stage, tuple(run.reached), run.boot_seconds, run.reused,
+                          run.recovery_attempts, tuple(run.posted), detail, run.instance_reused)
 
 
 def main(argv=None) -> int:
