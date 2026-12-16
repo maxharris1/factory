@@ -324,6 +324,9 @@ def _bind_receipts(
             if not known(key):
                 refusals.append(_refusal("invalid_provider", "receipts", key))
                 continue
+            if key in refused:
+                refusals.append(_refusal("invalid_field", "receipts", key))
+                continue
             refused.append(key)
             if receipt is None:
                 refusals.append(_refusal("missing_field", "receipts", key))

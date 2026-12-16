@@ -4,6 +4,7 @@ import dataclasses
 import math
 import re
 from dataclasses import replace
+from collections.abc import Mapping
 from operator import attrgetter
 
 import pytest
@@ -654,6 +655,53 @@ def test_duplicate_does_not_replace_first_binding() -> None:
 
     assert report.providers == PROVIDERS
     assert report.refusals == (refusal("invalid_field", "receipts", CURSOR),)
+
+
+class _RepeatedItems(Mapping):
+    def __init__(self, items):
+        self._items = items
+
+    def __getitem__(self, key):
+        return dict(self._items)[key]
+
+    def __iter__(self):
+        return (key for key, _ in self._items)
+
+    def __len__(self):
+        return len(self._items)
+
+    def items(self):
+        return list(self._items)
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        fixture_receipt(CURSOR, recorded_at=FIXTURE_NOW - 10**6),
+        fixture_receipt(CURSOR),
+        None,
+    ],
+    ids=["stale", "fresh", "none"],
+)
+def test_mapping_duplicate_provider_refuses_and_keeps_first_binding(duplicate) -> None:
+    receipts = _RepeatedItems([*fixture_pair().items(), (CURSOR, duplicate)])
+
+    report = check(receipts, target="fixture")
+
+    assert (report.capable, report.providers) == (False, PROVIDERS)
+    assert report.refusals == (refusal("invalid_field", "receipts", CURSOR),)
+
+
+def test_mapping_duplicate_after_refused_first_still_refuses() -> None:
+    receipts = _RepeatedItems([(CLAUDE, fixture_receipt(CLAUDE)), (CURSOR, None), (CURSOR, fixture_receipt(CURSOR))])
+
+    report = check(receipts, target="fixture")
+
+    assert report.capable is False
+    assert report.refusals == (
+        refusal("missing_field", "receipts", CURSOR),
+        refusal("invalid_field", "receipts", CURSOR),
+    )
 
 
 @pytest.mark.parametrize(
