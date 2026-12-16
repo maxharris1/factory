@@ -17,6 +17,7 @@ from lib.orch_yml import load_orch_yml
 from lib.qa_cloud import Detail, ExplorationBinding, decide, exploration_status
 from lib.qa_run_detail import LANE_FILES_MAX, OBSERVED_LIMIT, next_evidence_expiry, read_qa_run_detail
 from lib.qa_runners import Runner
+from lib.qa_storage import RESULT_NAME
 from lib.queue import job_from_row
 from tests.qa_fakes import FakeRunner
 from tests.regenerate_brief_snapshots import BASE_COMMIT
@@ -356,7 +357,6 @@ def _restart_and_collect(
     live: list[dict[str, object]] | None = None,
     mutate: object = None,
     deliver: bool = True,
-    before_restart: object = None,
 ) -> tuple[dict[str, object], str, str | None]:
     runners_by_name: dict[str, Runner] = {}
 
@@ -412,8 +412,6 @@ def _restart_and_collect(
     assert updated_factory.qa.exploration is None
     assert updated_factory.qa.fixtures_load is None
     fx.factory = updated_factory
-    if callable(before_restart):
-        before_restart(fx)
 
     orch_cfg, orch_findings = load_orch_yml(tmp_path / "orch.yml")
     assert orch_findings == []
@@ -443,12 +441,6 @@ def _damage_after_collection(root: Path, path: str) -> None:
     _rewrite_json(manifest_path, lambda manifest: manifest["mismatches"].append({"path": path, "reason": "sha256"}))
 
 
-def _set_attempt(fx: _RuntimeHarness, attempt: int) -> None:
-    with fx.worker.queue.connect() as conn:
-        conn.execute("UPDATE qa_lanes SET attempt = ?", (attempt,))
-        conn.commit()
-
-
 def _unconfirm_reset(folder: Path) -> None:
     _rewrite_json(folder / "exploration/measurement.json", lambda m: m["investigation"].update(reset_verified=False))
     _rewrite_json(folder / qa_exploration.RECORD, lambda r: r["reset"].update(verified=False))
@@ -460,11 +452,6 @@ _STAGE_CASES = {
     ),
     "requested-budget": (
         "requested", "budget exceeds half the lane timeout", {"exploration": {**_DISPATCH_EXPLORE, "minutes": 31}},
-    ),
-    "requested-replacement": (
-        "requested",
-        "replacement lane does not repeat exploration",
-        {"before_restart": lambda fx: _set_attempt(fx, 2)},
     ),
     "eligible-interrupted": ("eligible", "no post-boot receipt", {"deliver": False}),
     "eligible-proof-changed": (
@@ -488,7 +475,7 @@ def test_restarted_worker_reports_each_exploration_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage, case: str,
 ) -> None:
     stage, reason, kwargs = _STAGE_CASES[case]
-    deliver = stage != "requested" or case == "requested-replacement"
+    deliver = stage != "requested"
     _, _, block = _restart_and_collect(
         tmp_path, monkeypatch, server, page, **{"deliver": deliver, **kwargs},
     )
@@ -871,3 +858,76 @@ def test_parse_record_deduplicates_probes_before_action_budget() -> None:
     assert one.stopped == "action-budget"
     assert one.dropped_out_of_charter == 1
     assert one.dropped_over_budget == 1
+
+
+
+def _exploration_lanes(detail: dict) -> list[tuple[object, ...]]:
+    return [
+        (lane["lane_no"], lane["attempt"], lane["stage"], lane["stage_reason"], lane["status"], lane["finding_count"])
+        for lane in detail["evidence"]["exploratory"]["lanes"]
+    ]
+
+
+def test_replaced_attempt_keeps_its_exploration_stage_without_counting_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
+) -> None:
+    runners_by_name: dict[str, Runner] = {}
+    fx = _RuntimeHarness(
+        tmp_path, monkeypatch, server, page, make_runner=lambda name: runners_by_name.setdefault(name, FakeRunner(name)),
+    )
+    _enqueue_run(fx)
+    fx.worker.tick()
+    [first] = fx.rows()
+    [launched] = fx.runners["claude-cloud"].launched
+    folder = tmp_path / "worker-1"
+    fx.write_result(first, folder)
+    _rewrite_json(folder / RESULT_NAME, lambda result: result.update(method="unknown"))
+    fx.seed_lane(first.lane_id)
+    _run_delivered_command(launched.brief, folder)
+    fx.upload(first, folder)
+    fx.worker.tick()
+
+    orch_cfg, _ = load_orch_yml(tmp_path / "orch.yml")
+    restarted = cli._qa_runtime(tmp_path / "orch.db", orch_cfg)
+    restarted.tick()
+    dropped, second = fx.rows()
+    assert (dropped.state, dropped.reason, second.slice, second.attempt) == ("dropped", "wrong-method", 0, 2)
+    fx.write_result(second, tmp_path / "worker-2")
+    fx.upload(second, tmp_path / "worker-2")
+    restarted.tick()
+    restarted.tick()
+    [(_, body)] = fx.posted
+    _report_run(fx, parse_comment(body).as_dict())
+
+    detail = _run_detail(tmp_path)
+    assert detail["verdict"] == "PASS"
+    assert _exploration_lanes(detail) == [
+        (1, 1, "reset-confirmed", None, "replaced", 0),
+        (2, 2, "requested", "replacement lane does not repeat exploration", "skipped", 0),
+    ]
+    assert detail["evidence"]["exploratory"]["findings"] == []
+    assert detail["evidence"]["exploratory"]["lanes"][0]["unavailable_reason"] == "replaced after wrong-method"
+
+
+def test_lane_ended_before_upload_reports_its_exploration_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, page: _RowsPage,
+) -> None:
+    runners_by_name: dict[str, Runner] = {}
+    fx = _RuntimeHarness(
+        tmp_path, monkeypatch, server, page, make_runner=lambda name: runners_by_name.setdefault(name, FakeRunner(name)),
+    )
+    _enqueue_run(fx)
+    fx.worker.tick()
+    [first] = fx.rows()
+    fx.runners["claude-cloud"].end(first.agent_id)
+    orch_cfg, _ = load_orch_yml(tmp_path / "orch.yml")
+    restarted = cli._qa_runtime(tmp_path / "orch.db", orch_cfg)
+    restarted.tick()
+    [row] = fx.rows()
+    assert (row.state, row.reason) == ("gap", "ended-without-result")
+
+    expected = [(1, 1, "eligible", "ended-without-result", "unavailable", 0)]
+    assert _exploration_lanes(_run_detail(tmp_path)) == expected
+    with closing(sqlite3.connect(tmp_path / "orch.db")) as conn:
+        detached = read_qa_run_detail(conn, _RUN_ID, evidence_root=None)
+    assert detached is not None and _exploration_lanes(detached) == expected

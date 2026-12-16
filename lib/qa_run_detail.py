@@ -143,6 +143,7 @@ class _EvidenceStore:
     root_attached: bool
     run_folder_available: bool
     lanes: dict[int, _LaneInventory]
+    exploration: dict[int, _ExplorationRead]
 
 
 Inventory = dict[int, list[dict[str, object]] | None]
@@ -458,29 +459,51 @@ def _read_store(
     standing: _RunStanding,
     now: float,
 ) -> _EvidenceStore:
+    lane_nos: set[int] = set()
+    head_by_lane_no: dict[int, dict[str, object]] = {}
+    for lane in lanes:
+        number = lane.get("lane_no")
+        if type(number) is not int:
+            continue
+        lane_nos.add(number)
+        if lane.get("kind") == "head":
+            head_by_lane_no[number] = lane
+
+    def _without_evidence(root_attached: bool) -> _EvidenceStore:
+        exploration = {
+            lane_no: read
+            for lane_no, head_lane in head_by_lane_no.items()
+            if (read := _read_lane_exploration(
+                None, run_id, lane_no, head_lane, detail, timeout_minutes, {}, standing, False, set(), {},
+            )) is not None
+        }
+        return _EvidenceStore(
+            root_attached=root_attached, run_folder_available=False, lanes={}, exploration=exploration,
+        )
+
     if evidence_root is None:
-        return _EvidenceStore(root_attached=False, run_folder_available=False, lanes={})
-    latest_head_by_lane_no = {
-        lane["lane_no"]: lane
-        for lane in _latest_lanes(lanes).values()
-        if lane.get("kind") == "head"
-    }
+        return _without_evidence(False)
     with qa_evidence.open_run_evidence(evidence_root, run_id, row.get("evidence_dir")) as run_fd:
         if run_fd is None:
-            return _EvidenceStore(root_attached=True, run_folder_available=False, lanes={})
+            return _without_evidence(True)
         lane_map: dict[int, _LaneInventory] = {}
-        for lane_no in sorted({lane["lane_no"] for lane in lanes if type(lane.get("lane_no")) is int}):
+        for lane_no in sorted(lane_nos):
             lane_map[lane_no] = _read_lane_inventory(
                 run_fd,
                 run_id,
                 lane_no,
-                head_lane=latest_head_by_lane_no.get(lane_no),
+                head_lane=head_by_lane_no.get(lane_no),
                 detail=detail,
                 timeout_minutes=timeout_minutes,
                 standing=standing,
                 now=now,
             )
-        return _EvidenceStore(root_attached=True, run_folder_available=True, lanes=lane_map)
+        exploration = {
+            lane_no: inv.exploration for lane_no, inv in lane_map.items() if inv.exploration is not None
+        }
+        return _EvidenceStore(
+            root_attached=True, run_folder_available=True, lanes=lane_map, exploration=exploration,
+        )
 
 
 def _read_lane_inventory(
@@ -618,6 +641,7 @@ def _read_lane_exploration(
         return _ExplorationRead(
             lane_summary={
                 "lane_no": lane_no,
+                "attempt": attempt if type(attempt) is int else None,
                 "tested_head_short": head_short,
                 "stage": stage,
                 "stage_reason": reason,
@@ -658,7 +682,8 @@ def _read_lane_exploration(
     if skip is not None:
         return _summary("skipped", "requested", skip)
     if lane_fd is None:
-        return _summary("unavailable", "eligible", "lane evidence directory missing")
+        stored = head_lane.get("reason")
+        return _summary("unavailable", "eligible", stored if isinstance(stored, str) else "lane evidence directory missing")
     try:
         exp_fd = os.open(_EXPLORATION_DIR, _DIR_FLAGS, dir_fd=lane_fd)
     except FileNotFoundError:
@@ -744,6 +769,7 @@ def _read_lane_exploration(
     return _ExplorationRead(
         lane_summary={
             "lane_no": lane_no,
+            "attempt": attempt,
             "tested_head_short": head_short,
             "stage": status.stage,
             "stage_reason": status.reason,
@@ -1157,15 +1183,20 @@ def _evidence_summary(
 
     exp_lanes: list[dict[str, object]] = []
     exp_findings: list[dict[str, object]] = []
-    for lane in latest_sorted:
-        if lane.get("kind") != "head":
+    current = {id(lane) for lane in latest.values()}
+    for lane_no, read in sorted(store.exploration.items()):
+        lane = next(item for item in reversed(lanes) if item["lane_no"] == lane_no and item.get("kind") == "head")
+        if id(lane) not in current:
+            reason = _scrub(lane.get("reason"), REASON_LIMIT)
+            exp_lanes.append({
+                **read.lane_summary,
+                "status": "replaced",
+                "finding_count": 0,
+                "unavailable_reason": f"replaced after {reason}" if reason else "replaced",
+            })
             continue
-        lane_no = lane.get("lane_no")
-        lane_inv = store.lanes.get(lane_no) if type(lane_no) is int else None
-        if lane_inv is None or lane_inv.exploration is None:
-            continue
-        exp_lanes.append(lane_inv.exploration.lane_summary)
-        for finding in lane_inv.exploration.findings:
+        exp_lanes.append(read.lane_summary)
+        for finding in read.findings:
             if len(exp_findings) >= EXPLORATION_FINDINGS_MAX:
                 break
             exp_findings.append(finding)
