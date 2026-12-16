@@ -35,21 +35,23 @@ from lib.qa_lane_diagnosis import (
     report_to_dict,
 )
 from lib.qa_lane_progress import (
+    CONFIRMED_STOP_REPLY_CLASSES,
     LEGACY_SERIALIZED_KEYS,
     SERIALIZED_KEYS,
+    STOP_KEYS,
     STOP_REPLY_CLASSES,
     Attempt,
     LaneProgress,
     Milestone,
     ProgressRecorder,
     StopReply,
+    StopReplyClass,
 )
 from lib.qa_recovery import QaFailure
 from tests.test_qa_lane_progress import (
     REPO as LAB_REPO,
     _CrashOnStopReplyRecorder,
     _WorkerCrash,
-    _set_claude_stop_reply,
     _silent_claude_cli_lab,
 )
 
@@ -2445,7 +2447,14 @@ def test_pool_breakdown_is_opt_in_and_needs_launch_spacing(tmp_path: Path):
     assert default_outputs() == defaults
 
 
-def _diagnose_silent_lab(lab, *, until_epoch: float | None = None):
+def _diagnose_silent_lab(
+    lab,
+    *,
+    until_epoch: float | None = None,
+    slow_warning_seconds: float | None = None,
+    launch_spacing_seconds: float | None = None,
+    strip_stop: bool = False,
+):
     db_path = lab.run.queue.path
     before = db_path.read_bytes()
     [(started,)] = lab.run.rows("SELECT MIN(started_at) FROM qa_lanes")
@@ -2453,8 +2462,8 @@ def _diagnose_silent_lab(lab, *, until_epoch: float | None = None):
     end_epoch = max(lab.run.now[0], started) + 10.0 if until_epoch is None else until_epoch
     until = datetime.fromtimestamp(end_epoch, timezone.utc)
     lanes = lab.run.rows(
-        "SELECT lane_id, kind, slice, commit_sha, runner, started_at, finished_at, state, reason, activity_polls "
-        "FROM qa_lanes"
+        "SELECT lane_id, kind, slice, commit_sha, runner, launch_called_at, started_at, finished_at, "
+        "state, reason, activity_polls, agent_id FROM qa_lanes"
     )
     observations = [
         {
@@ -2465,17 +2474,29 @@ def _diagnose_silent_lab(lab, *, until_epoch: float | None = None):
             "slice": lane_slice,
             "head": head,
             "runner": runner,
+            "launch_called_at": launch_called_at,
+            "has_agent_id": bool(agent_id),
             "started_at": started_at,
             "finished_at": finished_at,
-            "at": finished_at,
+            "at": finished_at if finished_at is not None else max(started_at, end_epoch - 1e-6),
             "state": state,
             "reason": reason,
             "activity_polls": polls,
         }
-        for lane_id, kind, lane_slice, head, runner, started_at, finished_at, state, reason, polls in lanes
+        for lane_id, kind, lane_slice, head, runner, launch_called_at, started_at, finished_at, state, reason, polls, agent_id in lanes
     ]
     progress = load_progress(db_path.parent / "qa-progress")
-    report = build_diagnosis(observations, progress, repo=LAB_REPO, since=since, until=until)
+    if strip_stop:
+        progress = [{k: v for k, v in rec.items() if k not in STOP_KEYS} for rec in progress]
+    report = build_diagnosis(
+        observations,
+        progress,
+        repo=LAB_REPO,
+        since=since,
+        until=until,
+        slow_warning_seconds=slow_warning_seconds,
+        launch_spacing_seconds=launch_spacing_seconds,
+    )
     assert db_path.read_bytes() == before
     return report
 
@@ -2485,7 +2506,7 @@ def test_stop_survival_replay_continuous_and_reconstructed(tmp_path: Path, reply
     lab, adapter = _silent_claude_cli_lab(tmp_path / "continuous", adapter_clock=[9000.0])
     lab.tick()
     [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
-    _set_claude_stop_reply(adapter, agent_id, reply_class)
+    adapter.set_stop_reply(agent_id, reply_class)
 
     lab.run.now[0] += 300
     stop_tick = float(lab.run.now[0])
@@ -2532,7 +2553,7 @@ def test_stop_survival_replay_continuous_and_reconstructed(tmp_path: Path, reply
     lab_b, adapter_b = _silent_claude_cli_lab(tmp_path / "crash-recover", adapter_clock=[runner_time])
     lab_b.tick()
     [(agent_id_b,)] = lab_b.run.rows("SELECT agent_id FROM qa_lanes")
-    _set_claude_stop_reply(adapter_b, agent_id_b, reply_class)
+    adapter_b.set_stop_reply(agent_id_b, reply_class)
 
     lab_b.run.now[0] += 300
     lab_b.worker = replace(
@@ -2839,30 +2860,130 @@ def test_stop_survival_multi_attempt_order_independent() -> None:
         assert json.dumps(report_to_dict(actual), sort_keys=True) == expected_json
 
 
-def test_stop_survival_output_redacted(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reply_class", STOP_REPLY_CLASSES)
+def test_stop_reply_leaves_pre_deadline_report_unchanged(
+    tmp_path: Path, reply_class: StopReplyClass
+) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path / reply_class, adapter_clock=[9000.0])
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+    adapter.set_stop_reply(agent_id, reply_class)
+
+    lab.run.now[0] += 300
+    stop_tick = float(lab.run.now[0])
+    lab.tick()
+
+    with_stop = _diagnose_silent_lab(lab, slow_warning_seconds=60, launch_spacing_seconds=30)
+    without_stop = _diagnose_silent_lab(
+        lab, slow_warning_seconds=60, launch_spacing_seconds=30, strip_stop=True
+    )
+
+    assert with_stop.slow_warning is not None
+    assert with_stop.slow_warning == without_stop.slow_warning
+    assert with_stop.delay_finding == without_stop.delay_finding
+    assert with_stop.recovery_replays == without_stop.recovery_replays
+    assert with_stop.launch_spacing is not None
+    assert with_stop.launch_spacing == without_stop.launch_spacing
+    assert with_stop.census == without_stop.census
+    assert with_stop.reconciliation == without_stop.reconciliation
+    assert with_stop.pool_breakdown == without_stop.pool_breakdown
+
+    runner_with = with_stop.runners["claude-cloud"]
+    runner_without = without_stop.runners["claude-cloud"]
+    assert runner_with.delay_finding == runner_without.delay_finding
+    assert (
+        replace(
+            runner_with,
+            stop_reply_counts=runner_without.stop_reply_counts,
+            attempt_stop_replies=runner_without.attempt_stop_replies,
+        )
+        == runner_without
+    )
+
+    expected_outcome = "no-result" if reply_class in CONFIRMED_STOP_REPLY_CLASSES else "active"
+    expected_counts = {cls: (1 if cls == reply_class else 0) for cls in STOP_REPLY_CLASSES}
+    expected_iso = _iso_utc_epoch(stop_tick)
+    assert runner_with.stop_reply_counts == expected_counts
+    assert len(runner_with.attempt_stop_replies) == 1
+    row_with = runner_with.attempt_stop_replies[0]
+    row_without = runner_without.attempt_stop_replies[0]
+    assert row_with.stage == row_without.stage == "accepted-observer-unavailable"
+    assert row_with.outcome == row_without.outcome == expected_outcome
+    assert row_with.reply_class == reply_class
+    assert row_with.observed_at == expected_iso
+    assert row_without.reply_class == "unknown"
+    assert row_without.observed_at is None
+
+    text_with = render_text(with_stop)
+    text_without = render_text(without_stop)
+    non_stop_with = [
+        line for line in text_with.splitlines() if not line.strip().startswith(("stop replies:", "stop reply:"))
+    ]
+    non_stop_without = [
+        line for line in text_without.splitlines() if not line.strip().startswith(("stop replies:", "stop reply:"))
+    ]
+    assert non_stop_with == non_stop_without
+
+    stop_lines = [line.strip() for line in text_with.splitlines() if line.strip().startswith("stop reply:")]
+    assert stop_lines == [
+        f"stop reply: attempt=1 class={reply_class} observed_at={expected_iso} "
+        f"stage={row_with.stage} outcome={expected_outcome}"
+    ]
+    tokens = stop_lines[0].removeprefix("stop reply: ").split()
+    assert [token.split("=", 1)[0] for token in tokens] == [
+        "attempt",
+        "class",
+        "observed_at",
+        "stage",
+        "outcome",
+    ]
+    lower_without_class = stop_lines[0].replace(f"class={reply_class}", "").lower()
+    for forbidden_claim in ("started", "ended", "cause=", "reason="):
+        assert forbidden_claim not in lower_without_class
+
+
+@pytest.mark.parametrize("reply_class", STOP_REPLY_CLASSES)
+def test_stop_survival_output_redacted(tmp_path: Path, reply_class: StopReplyClass) -> None:
     lab, adapter = _silent_claude_cli_lab(tmp_path / "lab", adapter_clock=[9000.0])
     lab.tick()
-    [(lab_lane_id, lab_agent_id, lab_head)] = lab.run.rows(
-        "SELECT lane_id, agent_id, commit_sha FROM qa_lanes"
+    [(lab_lane_id, lab_run_id, lab_agent_id, lab_head)] = lab.run.rows(
+        "SELECT lane_id, run_id, agent_id, commit_sha FROM qa_lanes"
     )
-    stderr_canary = "stderr-canary-secret-token-7741"
+    stderr_canary = "stderr-canary-raw-msg-7741"
+    cred_canary = "sk-ant-api03-canary-secret-9182"
     link_canary = "https://private.invalid/session/secret-99"
-    (adapter._state / "next_stop_err").write_text(
-        f"Error: session {lab_agent_id} not found ({stderr_canary} {link_canary})\n",
-        encoding="utf-8",
+    adapter.set_stop_reply(
+        lab_agent_id,
+        reply_class,
+        extra=f"{lab_agent_id} {stderr_canary} token={cred_canary} {link_canary}",
     )
     lab.run.now[0] += 300
     lab.tick()
 
     lab_report = _diagnose_silent_lab(lab)
-    assert lab_report.runners["claude-cloud"].stop_reply_counts["missing-session"] == 1
+    assert lab_report.runners["claude-cloud"].stop_reply_counts[reply_class] == 1
     lab_dict = report_to_dict(lab_report)
-    lab_output = render_text(lab_report) + "\n" + json.dumps(lab_dict, sort_keys=True)
-    for canary in (lab_lane_id, lab_agent_id, stderr_canary, link_canary):
-        assert canary not in lab_output
+    lab_surfaces = (
+        repr(lab_report),
+        render_text(lab_report),
+        json.dumps(lab_dict, sort_keys=True),
+    )
+    for canary in (
+        lab_lane_id,
+        lab_run_id,
+        lab_agent_id,
+        stderr_canary,
+        cred_canary,
+        "sk-ant-",
+        link_canary,
+        "private.invalid",
+    ):
+        for surface in lab_surfaces:
+            assert canary not in surface
     assert lab_head not in json.dumps(lab_dict["runners"], sort_keys=True)
 
     canary_lane = "lane-canary-secret-99"
+    canary_run = "run-canary-secret"
     canary_agent = "session-canary-secret-42"
     canary_head = "deadbeef" * 5
     canary_pr = 987654
@@ -2879,16 +3000,32 @@ def test_stop_survival_output_redacted(tmp_path: Path) -> None:
     )
     progress = [
         LaneProgress(
-            attempt=Attempt(lane_id=canary_lane, run_id="run-canary-secret", attempt=1, runner="claude-cloud"),
+            attempt=Attempt(lane_id=canary_lane, run_id=canary_run, attempt=1, runner="claude-cloud"),
             reached=Milestone.RUNNER_ACCEPTED,
             observed={Milestone.LAUNCH_CALLED: T + 10, Milestone.RUNNER_ACCEPTED: T + 11},
             activity_observable=False,
             observer="unavailable",
-            stop=StopReply("missing-session", T + 310),
+            stop=StopReply(reply_class, T + 310),
         )
     ]
     report = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
-    assert report.runners["claude-cloud"].stop_reply_counts["missing-session"] == 1
-    combined = render_text(report) + "\n" + json.dumps(report_to_dict(report), sort_keys=True)
-    for canary in (canary_lane, canary_agent, canary_head, str(canary_pr), "run-canary-secret", stderr_canary, link_canary):
-        assert canary not in combined
+    assert report.runners["claude-cloud"].stop_reply_counts[reply_class] == 1
+    surfaces = (
+        repr(report),
+        render_text(report),
+        json.dumps(report_to_dict(report), sort_keys=True),
+    )
+    for canary in (
+        canary_lane,
+        canary_run,
+        canary_agent,
+        canary_head,
+        str(canary_pr),
+        stderr_canary,
+        cred_canary,
+        "sk-ant-",
+        link_canary,
+        "private.invalid",
+    ):
+        for surface in surfaces:
+            assert canary not in surface

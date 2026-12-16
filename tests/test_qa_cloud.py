@@ -53,7 +53,7 @@ from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
 from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
-    BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, MOVE_REASONS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, UNSERVED_REASONS, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
+    BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, MOVE_REASONS, STOP_RETRY_BUDGET, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, UNSERVED_REASONS, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
     audited, decide, newest, reconcile_assignments,
     plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _safe_log_detail,
 )
@@ -144,6 +144,10 @@ if [ "$mode" = "stop" ]; then
         rm -f "$state/next_stop_err"
         exit 1
     fi
+    if [ -f "$state/next_stop_stderr" ]; then
+        cat "$state/next_stop_stderr" >&2
+        rm -f "$state/next_stop_stderr"
+    fi
     printf '%s\\n' "$sid" >> "$state/stopped.log"
     printf '{{"ok":true,"session_id":"%s","url":"https://claude.ai/code/%s?from=cli&m=0"}}\\n' "$sid" "$sid"
     exit 0
@@ -228,6 +232,7 @@ class ClaudeCloudCliAdapter:
         self.launched: list[Lane] = []
         self.launch_errors: list[BaseException] = []
         self.stop_errors: list[Exception] = []
+        self.stop_calls: list[str] = []
         self._state = tmp_path / "claude-cli-state"
         self._state.mkdir(parents=True, exist_ok=True)
         bin_dir = tmp_path / "claude-bin"
@@ -305,12 +310,41 @@ class ClaudeCloudCliAdapter:
         return self._runner.status(agent_id)
 
     def stop(self, agent_id: str) -> None:
+        self.stop_calls.append(agent_id)
         if self.stop_errors:
             self.stop_errors.pop(0)
             (self._state / "next_stop_err").write_text(
                 "Error: ECONNRESET connection reset by peer\n", encoding="utf-8"
             )
         self._runner.stop(agent_id)
+
+    def set_stop_reply(
+        self,
+        agent_id: str,
+        reply_class: qa_lane_progress.StopReplyClass,
+        *,
+        extra: str = "",
+    ) -> None:
+        err_path = self._state / "next_stop_err"
+        stderr_path = self._state / "next_stop_stderr"
+        if reply_class == "acknowledged":
+            err_path.unlink(missing_ok=True)
+            if extra:
+                stderr_path.write_text(f"{extra}\n", encoding="utf-8")
+            else:
+                stderr_path.unlink(missing_ok=True)
+            return
+        templates = {
+            "already-ended": f"Error: session {agent_id} has already ended",
+            "missing-session": f"Error: session {agent_id} not found",
+            "refused": "Error: stop refused: permission denied",
+            "unknown": "Error: ECONNRESET connection reset by peer",
+        }
+        if reply_class not in templates:
+            raise AssertionError(f"unexpected reply_class: {reply_class}")
+        stderr_path.unlink(missing_ok=True)
+        suffix = f" {extra}" if extra else ""
+        err_path.write_text(f"{templates[reply_class]}{suffix}\n", encoding="utf-8")
 
     def stop_reply(self, agent_id: str) -> qa_lane_progress.StopReply | None:
         return self._runner.stop_reply(agent_id)
@@ -339,6 +373,7 @@ class CursorCloudApiAdapter:
         self.launched: list[Lane] = []
         self.launch_errors: list[BaseException] = []
         self.stop_errors: list[Exception] = []
+        self.stop_calls: list[str] = []
         self.stopped: list[str] = []
         self._api = api
         self._by_lane: dict[str, Launched] = {}
@@ -12701,3 +12736,226 @@ def test_pool_member_failure_is_inert(
         assert got_timeout_logs == base_timeout_logs
         assert got_pass_logs == base_pass_logs
         assert got_retry_logs == base_retry_logs
+
+
+def _normalized_job_events(lab: Lab) -> list[tuple[str, str]]:
+    lane_ids = [
+        lane_id
+        for (lane_id,) in lab.run.rows("SELECT lane_id FROM qa_lanes ORDER BY slice, attempt, rowid")
+    ]
+    events: list[tuple[str, str]] = []
+    for event, detail in lab.run.rows("SELECT event, detail FROM job_events ORDER BY rowid"):
+        normalized = str(detail)
+        for index, lane_id in enumerate(lane_ids, start=1):
+            normalized = normalized.replace(lane_id, f"<lane-{index}>")
+        events.append((str(event), normalized))
+    return events
+
+
+def _stop_control_snapshot(lab: Lab, adapter: ClaudeCloudCliAdapter, agent_id: str) -> dict[str, object]:
+    return {
+        "qa_lanes": lab.run.rows(
+            """
+            SELECT slice, kind, attempt, state, reason, runner, launch_called_at, started_at, finished_at, result
+            FROM qa_lanes
+            ORDER BY slice, attempt
+            """
+        ),
+        "jobs": lab.run.rows("SELECT state, handoff_comment_id FROM jobs ORDER BY rowid"),
+        "job_events": _normalized_job_events(lab),
+        "attention": _circuit_flags(lab),
+        "stop_calls": list(adapter.stop_calls),
+        "agent_status": adapter.status(agent_id),
+        "launched": [
+            (lane.repo, lane.base_ref, lane.environment_name, lane.model, lane.commits, lane.brief)
+            for lane in adapter.launched
+        ],
+        "posted": [
+            (comment_id, pr, body, parse_comment(body).as_dict())
+            for comment_id, (pr, body) in sorted(lab.posted.items())
+        ],
+    }
+
+
+def _operational_logs(logs: Sequence[str]) -> list[str]:
+    return [line for line in logs if not line.startswith("qa progress:") and "stalled at " not in line]
+
+
+def _drive_stop_reply_control(
+    tmp_path: Path,
+    reply_class: qa_lane_progress.StopReplyClass,
+    *,
+    progress_enabled: bool,
+    restart: bool,
+) -> dict[str, object]:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud",), gate="block")
+    if not progress_enabled:
+        lab.worker = replace(lab.worker, progress=None)
+    adapter = lab.fakes["claude-cloud"]
+    assert isinstance(adapter, ClaudeCloudCliAdapter)
+    lab.enqueue(ids=1, runner="claude-cloud")
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    [(lane_id, run_id, attempt_no, runner_name, agent_id, started_at)] = lab.run.rows(
+        "SELECT lane_id, run_id, attempt, runner, agent_id, started_at FROM qa_lanes"
+    )
+    deadline = float(started_at) + 5 * 60
+    adapter.set_stop_reply(agent_id, reply_class)
+
+    _poll_at(lab, deadline - 1)
+    before_deadline = _stop_control_snapshot(lab, adapter, agent_id)
+    before_stopped = list(adapter.stopped)
+    progress_dir = lab.run.queue.path.parent / "qa-progress"
+    if progress_enabled:
+        recorder = qa_lane_progress.ProgressRecorder(progress_dir)
+        before_stop_obs = recorder.load(
+            qa_lane_progress.Attempt(lane_id, run_id, attempt_no, runner_name)
+        ).stop
+    else:
+        assert not progress_dir.exists()
+        before_stop_obs = None
+
+    _poll_at(lab, deadline)
+    at_deadline = _stop_control_snapshot(lab, adapter, agent_id)
+
+    if restart:
+        lab.worker = lab.new_worker()
+        if not progress_enabled:
+            lab.worker = replace(lab.worker, progress=None)
+
+    if reply_class not in qa_lane_progress.CONFIRMED_STOP_REPLY_CLASSES:
+        adapter.set_stop_reply(agent_id, "acknowledged")
+    _poll_at(lab, deadline + 30)
+    after_recovery = _stop_control_snapshot(lab, adapter, agent_id)
+
+    return {
+        "deadline": deadline,
+        "before_deadline": before_deadline,
+        "before_stopped": before_stopped,
+        "before_stop_obs": before_stop_obs,
+        "at_deadline": at_deadline,
+        "after_recovery": after_recovery,
+        "op_logs": _operational_logs(lab.logs),
+    }
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("reply_class", qa_lane_progress.STOP_REPLY_CLASSES)
+@pytest.mark.parametrize("restart", [False, True], ids=["continuous", "restarted"])
+def test_stop_reply_class_matches_control_deadline_and_outcome(
+    tmp_path: Path,
+    reply_class: qa_lane_progress.StopReplyClass,
+    restart: bool,
+) -> None:
+    recorded = _drive_stop_reply_control(tmp_path / "recorded", reply_class, progress_enabled=True, restart=restart)
+    control = _drive_stop_reply_control(tmp_path / "control", reply_class, progress_enabled=False, restart=restart)
+
+    deadline = recorded["deadline"]
+    assert deadline == control["deadline"]
+    assert recorded["before_deadline"] == control["before_deadline"]
+    assert recorded["before_stopped"] == []
+    assert control["before_stopped"] == []
+    assert recorded["before_stop_obs"] is None
+    before_row = recorded["before_deadline"]["qa_lanes"][0]
+    assert before_row[3:5] == ("running", None)
+    assert before_row[8] is None
+    assert recorded["before_deadline"]["stop_calls"] == []
+
+    assert recorded["at_deadline"] == control["at_deadline"]
+    at_row = recorded["at_deadline"]["qa_lanes"][0]
+    at_events = recorded["at_deadline"]["job_events"]
+    assert any(event == "qa-deadline-evidence" for event, _ in at_events)
+    if reply_class in qa_lane_progress.CONFIRMED_STOP_REPLY_CLASSES:
+        assert at_row[3:5] == ("timed-out", "no-result-in-time")
+        assert at_row[8] == deadline
+        assert recorded["at_deadline"]["agent_status"] == "ended"
+        assert recorded["at_deadline"]["jobs"] == [("done", "qa-comment-1")]
+        assert recorded["at_deadline"]["posted"][0][3]["result"] == "BLOCKED"
+    else:
+        assert at_row[3] == "running"
+        assert str(at_row[4]).startswith("timeout-stop-unconfirmed:")
+        assert at_row[8] is None
+        assert recorded["at_deadline"]["agent_status"] == "running"
+        assert sum(1 for event, _ in at_events if event == "qa-stop-unconfirmed") == 1
+        assert recorded["at_deadline"]["posted"] == []
+
+    assert recorded["after_recovery"] == control["after_recovery"]
+    after_row = recorded["after_recovery"]["qa_lanes"][0]
+    assert after_row[3:5] == ("timed-out", "no-result-in-time")
+    assert after_row[8] == (
+        deadline if reply_class in qa_lane_progress.CONFIRMED_STOP_REPLY_CLASSES else deadline + 30
+    )
+    assert recorded["after_recovery"]["agent_status"] == "ended"
+    assert recorded["after_recovery"]["attention"] == []
+    assert recorded["after_recovery"]["jobs"] == [("done", "qa-comment-1")]
+    assert recorded["after_recovery"]["posted"][0][3]["result"] == "BLOCKED"
+    if reply_class not in qa_lane_progress.CONFIRMED_STOP_REPLY_CLASSES:
+        after_events = recorded["after_recovery"]["job_events"]
+        assert sum(1 for event, _ in after_events if event == "qa-stop-unconfirmed") == 1
+        assert sum(1 for event, _ in after_events if event == "qa-stop-confirmed") == 1
+        assert len(recorded["after_recovery"]["stop_calls"]) == 2
+    assert recorded["op_logs"] == control["op_logs"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+def test_stop_reply_classes_share_decisions_and_budget_attention(tmp_path: Path) -> None:
+    confirmed_runs = {
+        cls: _drive_stop_reply_control(tmp_path / f"confirmed-{cls}", cls, progress_enabled=True, restart=False)
+        for cls in sorted(qa_lane_progress.CONFIRMED_STOP_REPLY_CLASSES)
+    }
+    ack_control = _drive_stop_reply_control(
+        tmp_path / "ack-control", "acknowledged", progress_enabled=False, restart=False
+    )
+    for cls, run in confirmed_runs.items():
+        assert run["before_deadline"] == ack_control["before_deadline"], cls
+        assert run["at_deadline"] == ack_control["at_deadline"], cls
+        assert run["after_recovery"] == ack_control["after_recovery"], cls
+
+    def _drive_budget(case_dir: Path, cls: qa_lane_progress.StopReplyClass, *, progress_enabled: bool) -> dict[str, object]:
+        lab = Lab(case_dir, lanes=1, runners=("claude-cloud",), gate="block")
+        if not progress_enabled:
+            lab.worker = replace(lab.worker, progress=None)
+        adapter = lab.fakes["claude-cloud"]
+        assert isinstance(adapter, ClaudeCloudCliAdapter)
+        lab.enqueue(ids=1, runner="claude-cloud")
+        lab.silent.add((0, 1))
+        lab.tick()
+        [(agent_id, started_at)] = lab.run.rows("SELECT agent_id, started_at FROM qa_lanes")
+        deadline = float(started_at) + 5 * 60
+
+        for step in range(STOP_RETRY_BUDGET):
+            adapter.set_stop_reply(agent_id, cls)
+            _poll_at(lab, deadline + step * 30)
+        at_budget = _stop_control_snapshot(lab, adapter, agent_id)
+        fifth_at = deadline + (STOP_RETRY_BUDGET - 1) * 30
+
+        adapter.set_stop_reply(agent_id, "acknowledged")
+        _poll_at(lab, fifth_at + BACKOFF_SECONDS - 1)
+        during_backoff = _stop_control_snapshot(lab, adapter, agent_id)
+
+        _poll_at(lab, fifth_at + BACKOFF_SECONDS)
+        after_recover = _stop_control_snapshot(lab, adapter, agent_id)
+        return {
+            "at_budget": at_budget,
+            "during_backoff": during_backoff,
+            "after_recover": after_recover,
+            "op_logs": _operational_logs(lab.logs),
+        }
+
+    unconfirmed_decisions: dict[str, dict[str, object]] = {}
+    for cls in ("refused", "unknown"):
+        recorded = _drive_budget(tmp_path / f"budget-{cls}-rec", cls, progress_enabled=True)
+        control = _drive_budget(tmp_path / f"budget-{cls}-ctl", cls, progress_enabled=False)
+        assert recorded == control
+        assert len(recorded["at_budget"]["attention"]) == 1
+        assert "5 unconfirmed stops" in recorded["at_budget"]["attention"][0][2]
+        assert len(recorded["during_backoff"]["stop_calls"]) == STOP_RETRY_BUDGET
+        assert recorded["after_recover"]["attention"] == []
+        assert recorded["after_recover"]["qa_lanes"][0][3:5] == ("timed-out", "no-result-in-time")
+        assert recorded["after_recover"]["posted"][0][3]["result"] == "BLOCKED"
+        unconfirmed_decisions[cls] = {
+            stage: {k: v for k, v in recorded[stage].items() if k != "job_events"}
+            for stage in ("at_budget", "during_backoff", "after_recover")
+        }
+    assert unconfirmed_decisions["refused"] == unconfirmed_decisions["unknown"]
