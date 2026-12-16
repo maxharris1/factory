@@ -2775,9 +2775,7 @@ def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
         "value": "ac-1",
     }
 
-    blocks = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
-    assert len(blocks) == 4
-    seeded_text = blocks[3]
+    [seeded_text] = [b for b in _markdown_blocks(SKILL_MD.read_text(encoding="utf-8")) if "Seed a pruned run" in b]
     unseeded_text = re.sub(r"## Assumed environment\n.*?\n\n", "", seeded_text, flags=re.DOTALL)
     assert unseeded_text != seeded_text
 

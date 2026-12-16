@@ -342,8 +342,12 @@ def test_comparison_example_reaches_the_queued_state_a_clean_first_draft_missed(
 
     claims = {c.label: c for c in claims_from_child("corrected", corrected)}
     assert (claims["ac-1"].outcome_id, claims["ac-1"].proof_ids) == ("queued-author", ("live-queued",))
-    assert (claims["ac-2"].outcome_id, claims["ac-2"].proof_ids) == ("queued-author", ("page-overflow",))
-    assert "64-character login" in next(line for line in corrected.splitlines() if "page-overflow" in line)
+    assert (claims["ac-2"].outcome_id, claims["ac-2"].proof_ids) == ("queued-author", ("page-queued",))
+    review_check = next(line for line in corrected.splitlines() if "proof: page-queued" in line)
+    observation = ("queued", "`li.rv-steer`", "shows `qa-approver`")
+    assert all(part in corrected_pass and part in review_check for part in observation)
+    goal = corrected.split("## Goal\n", 1)[1].split("\n\n", 1)[0]
+    assert "queued" in goal and "long login" not in goal and "ellipsis" not in corrected
 
     criteria = parse_intake(corrected, ()).criteria
     parts = (SplitPart("Queued label", criteria[:2], 80, ()), SplitPart("Spool", criteria[2:], 40, ()))

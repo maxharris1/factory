@@ -212,11 +212,11 @@ Touches: lib/dashboard_static/js/run_steer.js, tests/test_dashboard_run_steer.py
 Features: dashboard-ticket-run
 
 ## Goal
-An approver sees who sent a queued steer message, even with a long login.
+An approver sees who sent a queued steer message.
 
 ## Acceptance criteria
 - qa(dashboard-ticket-run): Sign in, open the live job and send `Check the cap.` Before delivering it, the queued `li.rv-steer` shows `qa-approver`. Save a screenshot. (req: queued-author, proof: live-queued)
-- review: `tests/test_dashboard_run_steer.py` renders a queued message from a 64-character login on one line ending in an ellipsis. (req: queued-author, proof: page-overflow)
+- review: `tests/test_dashboard_run_steer.py` renders a queued message from `qa-approver`; the queued `li.rv-steer` shows `qa-approver`. (req: queued-author, proof: page-queued)
 - review: The steer spool keeps the sender login after delivery or rejection. (req: kept-author, proof: unit-spool)
 ```
 
