@@ -1,0 +1,9 @@
+[Unit]
+Description=Factory offline QA benchmark against isolated local main
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30m
+RuntimeMaxSec=30m
+PrivateTmp=yes
+ExecStart=%h/factory/deploy/qa-benchmark.sh run
