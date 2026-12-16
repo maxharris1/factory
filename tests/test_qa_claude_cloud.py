@@ -1826,7 +1826,7 @@ def _ok_reply(version: str = "2.1.323") -> Exchanged:
 
 
 def _remote_runner(
-    tmp_path: Path, transport: _FakeTransport, *, remote: Callable[[], BotSshTarget | None] = lambda: BOT_TARGET
+    tmp_path: Path, transport: ByteTransport, *, remote: Callable[[], BotSshTarget | None] = lambda: BOT_TARGET
 ) -> tuple[ClaudeCloudRunner, Path]:
     config_dir = tmp_path / "bot-home" / ".claude-qa"
     cfg = ClaudeCloudConfig(config_dir=config_dir, work_root=tmp_path / "work", repo_cache_root=tmp_path / "repos")
@@ -2155,6 +2155,7 @@ def test_explicit_claude_path_runs_as_given_and_is_not_found_when_missing(tmp_pa
 class _LoginShellTransport:
     def __init__(self, env: Mapping[str, str]) -> None:
         self.env = dict(env)
+        self.stdout = b""
 
     def run(self, argv: Sequence[str], *, timeout: float) -> int:
         raise AssertionError("the helper channel exchanges bytes")
@@ -2163,19 +2164,36 @@ class _LoginShellTransport:
         proc = subprocess.run(
             ["/bin/sh", "-c", argv[-1]], input=input, capture_output=True, timeout=timeout, env=self.env, check=False
         )
+        self.stdout = proc.stdout
         return Exchanged(proc.returncode, proc.stdout, proc.stderr.decode("utf-8", "replace"))
 
 
-@pytest.mark.parametrize("profile_output", ["build host", "build host\\n"])
+@pytest.mark.parametrize("profile_output", ["build host", "build host\n"])
 def test_remote_ping_reads_the_reply_after_unended_login_profile_output(tmp_path: Path, profile_output: str) -> None:
     bot_home = tmp_path / "bot-home"
-    bot_home.mkdir()
-    (bot_home / ".bash_profile").write_text(f"printf '{profile_output}'\n", encoding="utf-8")
-    bin_dir = tmp_path / "bot-bin"
+    system_bin = bot_home / "system-bin"
+    system_bin.mkdir(parents=True)
+    (system_bin / "python3").symlink_to(sys.executable)
+    bin_dir = bot_home / "bin"
     _write_fake_claude(bin_dir, tmp_path / "bot-state")
-    path = f"{bin_dir}:{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin"
-    runner, _config_dir = _remote_runner(tmp_path, _LoginShellTransport({"HOME": str(bot_home), "PATH": path}))
+    bash = bin_dir / "bash"
+    bash.write_text(
+        "#!/bin/sh\n"
+        'export PATH="$HOME/system-bin"\n'
+        'export BASH_ENV="$HOME/.bash_profile"\n'
+        'exec /bin/bash --noprofile --norc "$@"\n',
+        encoding="utf-8",
+    )
+    bash.chmod(0o755)
+    (bot_home / ".bash_profile").write_text(
+        'export PATH="$HOME/bin:$PATH"\n'
+        f"printf %s {shlex.quote(profile_output)}\n",
+        encoding="utf-8",
+    )
+    transport = _LoginShellTransport({"HOME": str(bot_home), "PATH": str(bin_dir)})
+    runner, _config_dir = _remote_runner(tmp_path, transport)
     assert runner.ping() == "2.1.323"
+    assert transport.stdout.startswith(profile_output.encode() + b"\n{")
 
 
 def _bot_target(tmp_path: Path) -> BotSshTarget:
