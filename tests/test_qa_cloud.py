@@ -10278,6 +10278,96 @@ def _upload_late_pass_bundle(lab: Lab, prefix: str) -> None:
     lab.storage.objects[prefix + BUNDLE_NAME] = late_data
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("restart", [False, True], ids=["continuous", "restart"])
+@pytest.mark.parametrize(
+    "fault", [RESULT_NAME, VERDICT_NAME, BUNDLE_NAME, None], ids=["result", "verdict", "bundle", "readable-empty"]
+)
+def test_ordinary_timeout_storage_fault_excludes_late_pass(
+    tmp_path: Path, fault: str | None, restart: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    posts = _counting_posts(lab)
+
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    if fault == BUNDLE_NAME:
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+        lab.head_outcome["s-1"] = "inconclusive"
+
+    fetch = lab.storage.fetch
+    failed = False
+
+    def fail_once(key: str, dest: Path, max_bytes: int) -> bool:
+        nonlocal failed
+        if fault and key == prefix + fault and not failed:
+            failed = True
+            raise StorageError("HTTP 503")
+        return fetch(key, dest, max_bytes)
+
+    lab.storage.fetch = fail_once
+    _poll_at(lab, start + 300)
+    assert failed == (fault is not None)
+    deadline_result = lab.storage.objects.get(prefix + RESULT_NAME)
+    assert (deadline_result is not None) == (fault == BUNDLE_NAME)
+    assert prefix + BUNDLE_NAME not in lab.storage.objects
+
+    lab.run.now[0] += 30
+    _upload_late_pass_bundle(lab, prefix)
+    if fault == VERDICT_NAME:
+        lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
+            {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
+        ).encode()
+    if restart:
+        post = lab.worker.post
+        lab.worker = lab.new_worker()
+        lab.worker.post = post
+    lab.tick(2)
+
+    assert lab.header()["result"] == "BLOCKED"
+    reason = "handover-timeout" if deadline_result else "no-result-in-time"
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", reason)]
+    [(saved,)] = lab.run.rows("SELECT result FROM qa_lanes")
+    if deadline_result:
+        assert json.loads(saved) == json.loads(deadline_result)
+    else:
+        assert saved is None
+    assert not lane_dir(lab.root, REPO, "784", "run-784-claude-cloud", 1).exists()
+    assert len(lab.launched()) == 1
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+    assert len(posts) == 1
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_ordinary_timeout_restarts_with_only_the_checkpoint_left_to_read(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+
+    lab.storage.fail.extend([StorageError("result unavailable"), StorageError("verdict unavailable")])
+    _poll_at(lab, start + 300)
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+    assert not lab.posted
+
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    lab.run.now[0] += 30
+    lab.storage.fail.clear()
+    lab.storage.fetched.clear()
+    _upload_late_pass_bundle(lab, prefix)
+    lab.worker = lab.new_worker()
+    lab.worker.tick()
+
+    assert lab.storage.fetched == [prefix + VERDICT_NAME]
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    assert lab.header()["result"] == "BLOCKED"
+
+
 @pytest.mark.parametrize("case", ["bundle", "partial", "verdict", "empty"])
 def test_unconfirmed_timeout_stop_keeps_deadline_evidence(tmp_path: Path, case: str) -> None:
     lab = Lab(tmp_path, lanes=1)
