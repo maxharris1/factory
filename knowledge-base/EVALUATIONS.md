@@ -52,8 +52,16 @@ Compare observed launch calls with all timed launches on that provider, includin
 unaccepted calls. Equal times count as ties. A preceding call within the inclusive
 spacing makes a launch later in a group. With no such call and a complete lookback,
 a nearby following call makes it first. Isolation requires coverage on both sides.
-The [clock tests](../tests/test_qa_lane_diagnosis.py) distinguish incomplete windows
-from missing or conflicting launch times. Untimed peers can hide an association.
+
+An accepted attempt with no unique launch time counts once as `missing-launch-time`.
+The provider's `unobserved_launch_time_peers` count includes all in-window attempts
+with absent or conflicting times, including unaccepted calls. If any conflicting
+time observed before cutoff falls within the spacing window, an otherwise isolated
+launch on that provider counts as `uncertain-isolation`. Conflicting times alone
+cannot establish a tie or an order. In the [clock tests](../tests/test_qa_lane_diagnosis.py),
+the launch at +100 seconds counts as uncertain when a peer has times of +110 and
++111 seconds and the window is 30 seconds. If every candidate is more than 30
+seconds away, the launch remains isolated.
 
 From a frozen snapshot, add `--launch-spacing-seconds N` to
 [qa_lane_health.py](../scripts/qa_lane_health.py). Text and JSON output gain
