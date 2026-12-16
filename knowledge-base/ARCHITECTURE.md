@@ -92,7 +92,11 @@ provider served each lane after a [fallback](../tests/test_qa_cloud.py).
 every assigned primary QA job in exactly one of terminal, active, explicit unserved or
 unreconciled, and counts retries and base-check lanes apart from new assignments
 ([tested](../tests/test_qa_cloud.py)).
-Without allocation the first configured runner stays primary.
+Without allocation the first configured runner stays primary. During a project’s
+active circuit cooldown, the [worker](../lib/qa_cloud.py) can claim a queued primary
+on its configured second cloud runner if eligible. This keeps fresh jobs moving
+without moving accepted lanes or changing shootouts. Once backoff expires, normal
+claims probe the first runner again ([coverage](../tests/test_qa_cloud.py)).
 
 [Mixed QA staging](../docs/architecture/qa-mixed-policy.md) combines a saved routing
 snapshot with an explicit project opt-in for an in-memory preview. A missing provider

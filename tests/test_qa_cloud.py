@@ -3613,6 +3613,142 @@ def _ready_thread(lab: Lab) -> str:
     return lab.run.rows("SELECT run_id FROM qa_runs")[0][0]
 
 
+@pytest.mark.parametrize("gate", ["block", "report"])
+def test_ordered_circuit_claim_uses_the_configured_backup_before_launch(tmp_path: Path, gate: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate=gate)
+    lab.run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_A)
+    lab.run.poll()
+    if gate == "report":
+        lab.run.finish("codex", "v1")
+        lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+        lab.run.poll()
+    [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_runs")
+    job_id = _qa_job_id(lab, run_id)
+    _open_circuit(lab, "claude-cloud")
+    until = _backoff_until(lab)
+    lab.worker = lab.new_worker()
+    lab.tick(4)
+
+    assert len(lab.fakes["cursor-cloud"].launched) == 1
+    assert not lab.fakes["claude-cloud"].launched
+    assert lab.header()["runner"] == "cursor-cloud"
+    assert _backoff_until(lab) == until
+    [(detail,)] = lab.run.rows("SELECT detail FROM jobs WHERE id = ?", job_id)
+    assert "assignment" not in json.loads(detail)
+    assert json.loads(detail)["runner"] == "claude-cloud"
+    [(event,)] = lab.run.rows(
+        "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-runner-moved'", job_id
+    )
+    assert json.loads(event)["reason"] == "circuit-open"
+    lab.run.post("q1", lab.only_comment())
+    lab.run.poll(12)
+    assert lab.run.rows("SELECT runner, state, result FROM qa_runs") == [("cursor-cloud", "reported", "PASS")]
+    assert lab.run.rows("SELECT runner, failures FROM qa_runner_failures") == [("claude-cloud", CIRCUIT_THRESHOLD)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", [
+    "unregistered", "backoff", "paused", "full", "placement", "shootout", "shadow",
+    "other-project", "ordinary-backoff", "no-backup", "plan-error", "allocation", "reordered",
+])
+def test_ordered_circuit_waits_without_an_eligible_backup(tmp_path: Path, case: str) -> None:
+    runners = ("claude-cloud",) if case == "no-backup" else ("claude-cloud", "cursor-cloud")
+    lab = Lab(
+        tmp_path, lanes=1, runners=runners[::-1] if case == "reordered" else runners, gate="block",
+        shootout=case == "shootout", shares_usage_with=BOTH,
+        allocation=QaAllocation(1, (("claude-cloud", 100), ("cursor-cloud", 0))) if case == "allocation" else None,
+    )
+    job = lab.enqueue(ids=1, arm="challenger" if case == "shadow" else "primary")
+    if case == "ordinary-backoff":
+        _set_backoff(lab, "claude-cloud")
+    else:
+        _open_circuit(lab, "claude-cloud", "maxharris1/other" if case == "other-project" else REPO)
+    if case == "unregistered":
+        lab.worker.runners = {"claude-cloud": lab.worker.runners["claude-cloud"]}
+    elif case == "backoff":
+        _set_backoff(lab, "cursor-cloud")
+    elif case == "paused":
+        _pause(lab, "cursor", 600)
+    elif case == "full":
+        lab.worker.max_cloud_lanes = 0
+    elif case == "placement":
+        lab.worker.place = lambda *args: False
+    elif case == "plan-error":
+        def missing(repo):
+            raise OSError("temporary outage")
+        lab.worker.factory = missing
+
+    lab.tick(2)
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    assert lab.lanes() == [] and not lab.launched() and not lab.posted
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_ordered_circuit_expires_while_planning_then_probes_primary(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    job = lab.enqueue(ids=1)
+    _open_circuit(lab, "claude-cloud")
+    until = _backoff_until(lab)
+
+    def slow_factory(repo):
+        lab.run.now[0] = until
+        return lab.run.thread.base.factory
+
+    lab.worker.factory = slow_factory
+    lab.tick()
+    assert not lab.launched() and not lab.lanes()
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    lab.tick(3)
+    assert len(lab.fakes["claude-cloud"].launched) == 1
+    assert not lab.fakes["cursor-cloud"].launched
+    assert lab.header()["result"] == "PASS"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_ordered_circuit_does_not_move_accepted_work(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lab.silent.add((0, 1))
+    job = lab.enqueue(ids=1)
+    lab.tick()
+    assert len(lab.fakes["claude-cloud"].launched) == 1
+    _open_circuit(lab, "claude-cloud")
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+    assert len(lab.launched()) == 1
+    assert lab.lanes()[0][-1] == "claude-cloud"
+    assert not lab.posted
+    # Even an inconsistent queue row must not duplicate an existing lane.
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'queued' WHERE id = ?", (job,))
+    lab.tick()
+    assert len(lab.launched()) == len(lab.lanes()) == 1
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("failure", ["launch", "timeout"])
+def test_ordered_circuit_five_blocked_jobs_route_the_next_job_only(tmp_path: Path, failure: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    for n in range(CIRCUIT_THRESHOLD):
+        lab.enqueue(ids=1, ticket=str(900 + n))
+        if failure == "launch":
+            lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed("launch failed"))
+        else:
+            lab.silent.add((0, 1))
+        lab.tick()
+        lab.run.now[0] += 300
+        lab.tick(2)
+        assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "BLOCKED"
+    assert not lab.fakes["cursor-cloud"].launched
+    lab.silent.clear()
+    lab.worker = lab.new_worker()
+    lab.enqueue(ids=1, ticket="999")
+    lab.tick(3)
+    assert len(lab.fakes["cursor-cloud"].launched) == 1
+    assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "PASS"
+    assert len(lab.posted) == CIRCUIT_THRESHOLD + 1
+
+
 def test_usage_limit_moves_job_to_second_runner(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block")
     _ready_thread(lab)
