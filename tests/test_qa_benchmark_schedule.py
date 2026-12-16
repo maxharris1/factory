@@ -13,12 +13,13 @@ import struct
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta
+from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from scripts.qa_benchmark import FIXTURES, REQUIRED_CONTROLS
+from scripts.qa_benchmark import FIXTURES, REQUIRED_CONTROLS, format_revision, is_passing_report
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMER_PATH = ROOT / "deploy/factory-qa-benchmark.timer"
@@ -261,14 +262,29 @@ def test_service_unit_bounds_and_isolation(tmp_path: Path) -> None:
     assert "ORCH_CONFIG" not in child_env
 
 
+def test_first_install_runbook_matches_service() -> None:
+    guide = (ROOT / "docs/architecture/qa-benchmark-ops.md").read_text()
+    commands = [shlex.split(line) for line in guide.splitlines() if line.startswith("/usr/bin/env -i ")]
+    service = _parse_unit(SERVICE_PATH).get("Service", "ExecStart")
+    manual = shlex.split(service.replace("%h", "$HOME"))
+    assert manual in commands
+    assert [*manual[:-1], "status"] in commands
+
+
 @pytest.fixture
-def staged_units(tmp_path: Path) -> Path:
+def weekly_units(tmp_path: Path) -> Path:
     units = tmp_path / "stage/systemd/user"
     units.mkdir(parents=True)
-    (units / "control.service").write_text("[Service]\nExecStart=/old/qa-benchmark.sh run\n")
-    (units / "custom.timer").write_text("[Timer]\nOnCalendar=daily\nUnit=control.service\n")
     for weekly in (WEEKLY_SERVICE_PATH, WEEKLY_TIMER_PATH):
         shutil.copy(weekly, units)
+    return units
+
+
+@pytest.fixture
+def staged_units(weekly_units: Path) -> Path:
+    units = weekly_units
+    (units / "control.service").write_text("[Service]\nExecStart=/old/qa-benchmark.sh run\n")
+    (units / "custom.timer").write_text("[Timer]\nOnCalendar=daily\nUnit=control.service\n")
     return units
 
 
@@ -298,6 +314,163 @@ def _snapshot(stage: Path) -> dict[Path, bytes | str]:
             value = path.read_bytes() if path.is_file() else "directory"
         contents[path.relative_to(stage)] = value
     return contents
+
+
+@pytest.mark.parametrize("action", ["plan", "upgrade"])
+def test_first_install_cannot_use_migration(weekly_units: Path, action: str) -> None:
+    stage = weekly_units.parents[1]
+    before = _snapshot(stage)
+    result = _migrate(weekly_units, action)
+    assert result.returncode == 1
+    assert "expected exactly one offline benchmark service and one timer" in result.stderr
+    assert _snapshot(stage) == before
+
+
+@pytest.fixture
+def first_install_units(weekly_units: Path) -> Path:
+    wants = weekly_units / "timers.target.wants"
+    wants.mkdir()
+    (wants / WEEKLY_TIMER_PATH.name).symlink_to("../" + WEEKLY_TIMER_PATH.name)
+    return weekly_units
+
+
+def _stage_first_pair(units: Path, rollback: ExitStack) -> None:
+    wants = units / "timers.target.wants"
+    reviewed = {units / WEEKLY_TIMER_PATH.name, units / WEEKLY_SERVICE_PATH.name, wants, wants / WEEKLY_TIMER_PATH.name}
+    for path in units.rglob("*"):
+        if path not in reviewed and path not in (units / SERVICE_PATH.name, units / TIMER_PATH.name):
+            raise FileExistsError(path)
+    for source in (SERVICE_PATH, TIMER_PATH):
+        target = units / source.name
+        with target.open("xb") as dest:
+            rollback.callback(target.unlink)
+            dest.write(source.read_bytes())
+        assert target.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("conflict", ["duplicate", "other-pair", "service", "timer", "dangling-link", "enabled"])
+def test_first_install_refuses_conflict(first_install_units: Path, conflict: str) -> None:
+    units = first_install_units
+    if conflict == "duplicate":
+        (units / "extra.timer").write_text(f"[Timer]\nUnit={SERVICE_PATH.name}\n")
+    elif conflict == "other-pair":
+        shutil.copy(SERVICE_PATH, units / "other.service")
+        (units / "other.timer").write_text("[Timer]\nOnCalendar=daily\n")
+    elif conflict == "service":
+        (units / SERVICE_PATH.name).write_text("[Service]\nExecStart=/other/service\n")
+    elif conflict == "timer":
+        (units / TIMER_PATH.name).write_text(f"[Timer]\nUnit={WEEKLY_SERVICE_PATH.name}\n")
+    elif conflict == "enabled":
+        (units / "timers.target.wants" / TIMER_PATH.name).symlink_to("../" + TIMER_PATH.name)
+    else:
+        (units / SERVICE_PATH.name).symlink_to("absent")
+    before = _snapshot(units)
+    with pytest.raises(FileExistsError), ExitStack() as rollback:
+        _stage_first_pair(units, rollback)
+    assert _snapshot(units) == before
+
+
+def _manual_pass(
+    bench: Path, revision: str, previous: set[Path], started: datetime,
+    run: subprocess.CompletedProcess, status: subprocess.CompletedProcess,
+) -> bool:
+    if run.returncode or status.returncode or run.stdout.strip() == "skipped: run in progress":
+        return False
+    latest = json.loads((bench / "latest.json").read_text())
+    sample = bench / "runs" / latest["sample_file"]
+    return (
+        set((bench / "runs").glob("*.json")) - previous == {sample}
+        and json.loads(sample.read_text()) == latest
+        and latest == dict(json.loads(run.stdout), sample_file=sample.name, checkout_revision=revision)
+        and started <= datetime.fromisoformat(latest["started_at_utc"])
+        and datetime.fromisoformat(latest["finished_at_utc"]) <= datetime.now(UTC)
+        and is_passing_report(latest, revision)
+        and latest["manifest_digest"] == (FIXTURES / "manifest.sha256").read_text().strip()
+        and json.loads(status.stdout) == {
+            "healthy": True, "reason": "ok", "latest_status": "passed",
+            "last_success_at_utc": latest["finished_at_utc"],
+        }
+    )
+
+
+def _local_main(home: Path, broken_control: bool) -> str:
+    repo = home / "factory"
+    subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+    subprocess.run(["git", "pull", "-q", "--depth=1", ROOT, "HEAD"], cwd=repo, check=True)
+    if broken_control:
+        fixture = repo / FIXTURES.relative_to(ROOT) / "cursor_transport.json"
+        data = json.loads(fixture.read_text())
+        for key in ("probes", "browser_reports"):
+            data[key]["clean"] = data[key]["unavailable-env"]
+        fixture.write_text(json.dumps(data))
+        subprocess.run([
+            "git", "-c", "user.name=Factory Test", "-c", "user.email=test@example.com",
+            "commit", "-qm", "break clean synthetic control", "--", fixture,
+        ], cwd=repo, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "refs/heads/main"], cwd=repo, text=True).strip()
+    return format_revision(sha)
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("broken_control", [False, True], ids=["fresh", "failed-control"])
+def test_first_install_manual_sample(first_install_units: Path, tmp_path: Path, broken_control: bool) -> None:
+    home = tmp_path / "home"
+    revision = _local_main(home, broken_control)
+    python = home / ".local/share/factory/venv/bin/python"
+    python.parent.mkdir(parents=True)
+    _write_stub_python(python, f'exec {shlex.quote(sys.executable)} "$@"')
+    bench = home / ".local/state/factory/qa-benchmark"
+    units = first_install_units
+    enabled = units / "timers.target.wants" / TIMER_PATH.name
+    before = _snapshot(units)
+    with ExitStack() as rollback:
+        _stage_first_pair(units, rollback)
+        service = _parse_unit(units / SERVICE_PATH.name).get("Service", "ExecStart")
+        cmd = [arg.replace("%h", str(home)) for arg in shlex.split(service)]
+
+        def invoke(action: str) -> subprocess.CompletedProcess:
+            return subprocess.run([*cmd[:-1], action], cwd=home, env={}, capture_output=True, text=True)
+
+        initial = invoke("status")
+        assert initial.returncode == 1 and json.loads(initial.stdout)["reason"] == "never-run"
+        previous = set((bench / "runs").glob("*.json"))
+        started = datetime.now(UTC)
+        run = invoke("run")
+        status = invoke("status")
+        report = json.loads(run.stdout)
+        samples = set(_assert_private_tree(bench))
+        assert len(samples) == 1
+        assert not enabled.is_symlink()
+        passed = _manual_pass(bench, revision, previous, started, run, status)
+        if passed:
+            enabled.symlink_to("../" + TIMER_PATH.name)
+            rollback.callback(enabled.unlink)
+        if broken_control:
+            assert run.returncode == status.returncode == 1
+            assert report["controls"]["synthetic-trial"] == "failed"
+            assert json.loads(status.stdout)["reason"] == "latest-failed"
+            assert not enabled.is_symlink()
+        else:
+            assert passed, (report, status.stdout)
+            assert enabled.resolve(strict=True) == units / TIMER_PATH.name
+            assert report["controls"] == dict.fromkeys(REQUIRED_CONTROLS, "passed")
+            assert report["counts"]["provider_launches"] == report["counts"]["github_comments"] == 0
+        history = _snapshot(bench)
+    assert _snapshot(units) == before
+    assert _snapshot(bench) == history
+
+    if passed:
+        retry = datetime.now(UTC)
+        assert not _manual_pass(bench, revision, samples, started, run, status)
+        assert not _manual_pass(bench, revision, previous, retry, run, status)
+        with (bench / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            skipped = invoke("run")
+        assert skipped.returncode == 0 and skipped.stdout.strip() == "skipped: run in progress"
+        still_ok = invoke("status")
+        assert still_ok.returncode == 0
+        assert not _manual_pass(bench, revision, samples, retry, skipped, still_ok)
+        assert _snapshot(bench) == history
 
 
 @pytest.mark.parametrize("implicit", [False, True])
