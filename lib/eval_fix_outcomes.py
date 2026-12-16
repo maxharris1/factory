@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Literal, cast, get_args
 
 from lib import epoch, handoff_check
+from lib.evidence import CriteriaEvidence, Criterion
 from lib.evidence.findings import blocking_ids, brief_owned_ids
-from lib.evidence.receipt import read_record
-from lib.handoff import HandoffError, matching_head, parse_comment, repeat_id
+from lib.evidence.receipt import EvidenceReceipt, read_record
+from lib.handoff import HandoffError, format_header, matching_head, parse_comment, repeat_id
 from lib.handoff_check import DeltaValidation, HandoffDelta, ReceiptLookup, ReusedReceiptRef
-from lib.intent_snapshot import IntentSnapshot
+from lib.intent_snapshot import IntentSnapshot, freeze
 
 Outcome = Literal["next_approval", "explicit_repeat", "other_return"]
 
@@ -63,6 +66,9 @@ class EvidenceClassification:
 @dataclass(frozen=True)
 class LinkResult:
     linked: tuple[LinkedReturn, ...]
+    cutoff: float
+    total_returns: int
+    total_prs: int
     unmatched: int
     superseded: int
     ambiguous: int
@@ -71,10 +77,6 @@ class LinkResult:
     @property
     def eligible_returns(self) -> int:
         return len(self.linked)
-
-    @property
-    def total_returns(self) -> int:
-        return self.eligible_returns + self.unmatched + self.superseded + self.ambiguous + self.right_censored
 
 
 @dataclass(frozen=True)
@@ -182,12 +184,17 @@ def _link(events: list[_Event], index: int, times: Counter[float], full_heads: s
 def link_review_returns(records: Iterable[HandoffRecord], *, cutoff: float | str) -> LinkResult:
     linked = []
     excluded: Counter[_Exclusion] = Counter()
-    for events in _histories(records, _utc(cutoff)):
+    total_returns = total_prs = 0
+    cutoff_seconds = _utc(cutoff)
+    for events in _histories(records, cutoff_seconds):
+        revise_indices = [i for i, event in enumerate(events) if event.verdict == "REVISE"]
+        if not revise_indices:
+            continue
+        total_prs += 1
+        total_returns += len(revise_indices)
         times = Counter(event.at for event in events)
         full_heads = {event.head for event in events if len(event.head) == 40}
-        for index, event in enumerate(events):
-            if event.verdict != "REVISE":
-                continue
+        for index in revise_indices:
             outcome = _link(events, index, times, full_heads)
             if isinstance(outcome, LinkedReturn):
                 linked.append(outcome)
@@ -195,6 +202,9 @@ def link_review_returns(records: Iterable[HandoffRecord], *, cutoff: float | str
                 excluded[outcome] += 1
     return LinkResult(
         linked=tuple(linked),
+        cutoff=cutoff_seconds,
+        total_returns=total_returns,
+        total_prs=total_prs,
         unmatched=excluded["unmatched"],
         superseded=excluded["superseded"],
         ambiguous=excluded["ambiguous"],
@@ -327,6 +337,32 @@ class FixOutcomesReport:
     code_fix: Mapping[EvidenceCategory, OutcomeCounts]
     brief_only: OutcomeCounts
 
+    def as_dict(self) -> dict[str, object]:
+        links = self.links
+        exclusions = {name: getattr(links, name) for name in get_args(_Exclusion)}
+        excluded = sum(exclusions.values())
+        rounds = self.brief_only.rounds + sum(row.rounds for row in self.code_fix.values())
+        return {
+            "cutoff_utc": datetime.fromtimestamp(links.cutoff, UTC).isoformat().replace("+00:00", "Z"),
+            "reconciliation": {
+                "total_returns": links.total_returns,
+                "total_prs": links.total_prs,
+                "eligible_returns": links.eligible_returns,
+                "eligible_prs": len({(link.revise.project, link.revise.pr) for link in links.linked}),
+                "excluded_returns": excluded,
+                "exclusions": exclusions,
+                "reconciled": rounds == links.eligible_returns and rounds + excluded == links.total_returns,
+            },
+            "code_fix": {category: row.as_dict() for category, row in self.code_fix.items()},
+            "brief_only": self.brief_only.as_dict(),
+            "selection_limits": [
+                "Only returns linked to a ready and matching review before the cutoff enter outcome denominators.",
+                "Slow or abandoned fixes may be excluded. Reviewers may mark repeats inconsistently.",
+                "Rounds on the same PR are correlated. A PR can appear in several evidence categories.",
+                "Work difficulty and verifier availability can differ by group. Comparisons cannot show causal benefit.",
+            ],
+        }
+
 
 def _outcome(linked: LinkedReturn) -> Outcome | Literal["reused_id"]:
     review = parse_comment(linked.review.body)
@@ -362,3 +398,58 @@ def evaluate_fix_outcomes(
         buckets["brief_only" if evidence.work_kind == "brief_only" else evidence.category].append(linked)
     code_fix = {category: _tally(buckets[category]) for category in get_args(EvidenceCategory)}
     return FixOutcomesReport(links, code_fix, _tally(buckets["brief_only"]))
+
+
+def run_synthetic_example() -> dict[str, object]:
+    original, fixed, later = (letter * 40 for letter in "abc")
+    snapshot = freeze(CriteriaEvidence("1", None, "issue", None, "", (Criterion("ac-1", "Retry once"),), None))
+    artifact = b"test_retry_once passed"
+    receipt = EvidenceReceipt(
+        issue_key=snapshot.issue_key, intent_revision=snapshot.revision, requirement_id=snapshot.requirements[0].id,
+        tested_head=fixed, claim="Retry once", observation="Passed", environment="local", kind="test-result",
+        object_key="results/retry", sha256=hashlib.sha256(artifact).hexdigest(), expires_at=20,
+    )
+    fix = handoff_check.FixDelta("f-1", "Limit retries", "pass", fixed, (receipt.object_key,))
+    delta = handoff_check.format_handoff_delta(HandoffDelta(fixes=(fix,), receipts=(receipt,)))
+    verifier = VerifierInput(snapshot=snapshot, fetch={receipt.object_key: artifact}.get, now=10)
+
+    def ready(head: str, body: str = "") -> str:
+        return format_header({"kind": "ready", "from": "build-bot", "role": "builder", "head": head}) + "\n" + body
+
+    def review(head: str, number: int, finding: str = "", **fields: str) -> str:
+        return format_header({
+            "kind": "verdict", "from": "review-bot", "role": "reviewer", "head": head, "round": str(number),
+            "verdict": "REVISE" if finding else "APPROVE", **fields,
+        }) + "\n" + finding
+
+    blocker = "- [blocking] f-1: Retry loop"
+    revise = review(original, 1, blocker)
+    brief = review(original, 1, "- [blocking] f-1: Owner: brief. Specify retry limit")
+    approve = review(fixed, 2)
+    histories = {
+        1: [revise, ready(fixed), review(fixed, 2, blocker, repeat="f-1"), ready(later), review(later, 3)],
+        2: [
+            revise, ready(fixed[:8], delta), review(fixed, 2, "- [blocking] f-1: Missing delay"),
+            ready(later, delta), review(later, 3),
+        ],
+        3: [revise, ready(fixed, delta), approve],
+        4: [revise, ready(fixed, "## Handoff delta\n```json\n{\n```"), approve],
+        5: [brief, ready(fixed), approve],
+        6: [revise, ready(fixed), review(later, 2)],
+        7: [revise, ready(fixed), ready(later)],
+        8: [revise, ready(fixed), approve, approve],
+        9: [revise, ready(fixed)],
+    }
+    project = "synthetic/repo"
+    records = [
+        HandoffRecord(project, pr, str(at), at, body)
+        for pr, history in histories.items() for at, body in enumerate(history, 1)
+    ]
+    report = evaluate_fix_outcomes(records, cutoff=10, verifier_inputs={
+        (project, 2, "2"): verifier, (project, 2, "4"): verifier,
+    })
+    return {"synthetic": True, **report.as_dict()}
+
+
+if __name__ == "__main__":
+    print(json.dumps(run_synthetic_example(), indent=2, sort_keys=True))
