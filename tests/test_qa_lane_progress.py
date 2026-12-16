@@ -1176,6 +1176,51 @@ def test_offline_startup_recovery_attributes_once(tmp_path: Path) -> None:
     ]
 
 
+def test_delay_share_counts_startup_seconds_outside_outer_intervals(tmp_path: Path) -> None:
+    recorder = ProgressRecorder(tmp_path)
+    observations = []
+    for lane in range(3):
+        start = _OFFLINE_T + 1000.0 * lane
+        attempt = _attempt(lane_id=f"lane-{lane}", runner="cursor-cloud")
+        for milestone, offset in (
+            (Milestone.RUNNER_ACCEPTED, 0.0),
+            (Milestone.FIRST_ACTIVITY, 5.0),
+            (Milestone.CHECKOUT_STARTED, 5.0),
+            (Milestone.CHECKOUT_DONE, 99.0),
+        ):
+            recorder.record(attempt, milestone, start + offset, activity_observable=True, launch_called_at=start)
+        observations += [
+            {
+                "lane_id": f"lane-{lane}", "repo": REPO, "pr": lane + 1, "kind": "head", "slice": 0,
+                "head": "a" * 40, "runner": "cursor-cloud", "started_at": start, "at": start + at,
+                "state": state, "reason": reason, **({"finished_at": start + 100.0} if state != "running" else {}),
+            }
+            for at, state, reason in ((0.0, "running", None), (100.0, "timed-out", "no-result-in-time"))
+        ]
+    def diagnose_at(threshold: float) -> qa_lane_diagnosis.LaneDiagnosisReport:
+        return build_diagnosis(
+            observations,
+            load_progress(tmp_path),
+            repo=REPO,
+            since=_OFFLINE_SINCE,
+            until=_OFFLINE_SINCE + timedelta(days=1),
+            concentration_threshold=threshold,
+        )
+
+    report = diagnose_at(qa_lane_diagnosis.CONCENTRATION_SHARE_THRESHOLD)
+    [diagnosis] = report.runners.values()
+    assert diagnosis.within_attempt_measured_seconds == {"accept→activity": 15.0, "checkout": 282.0}
+    assert diagnosis.unknown_attempt_seconds == pytest.approx(3.0)
+    for finding in (diagnosis.delay_finding, report.delay_finding):
+        assert (finding.kind, finding.stage) == ("stall-stage", "checkout-without-boot"), finding.reason
+
+    low = diagnose_at(0.04)
+    [low_diagnosis] = low.runners.values()
+    for finding in (low_diagnosis.delay_finding, low.delay_finding):
+        assert (finding.kind, finding.stage) == ("measured-interval", "accept→activity")
+        assert finding.share == pytest.approx(15.0 / 300.0), finding.reason
+
+
 def test_offline_startup_stage_sets() -> None:
     stages = qa_lane_diagnosis.STAGES
     for stage in get_args(qa_lane_progress.Stage):

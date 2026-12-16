@@ -116,6 +116,7 @@ _WITHIN_ATTEMPT_INTERVALS: tuple[tuple[str, Milestone, tuple[Milestone, ...]], .
     ("activity→checkpoint", Milestone.FIRST_ACTIVITY, (Milestone.CHECKPOINT,)),
     ("checkpoint→bundle", Milestone.CHECKPOINT, (Milestone.BUNDLE,)),
 )
+_OUTER_INTERVAL_NAMES: frozenset[str] = frozenset(name for name, _, _ in MEASURED_INTERVALS)
 DEFAULT_REQUIRED_CHECKS: frozenset[str] = frozenset({"ci", "qa-evidence", "review"})
 DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS: frozenset[str] = frozenset({"cursor-cloud"})
 MIN_CONCENTRATION_SAMPLES = 3
@@ -713,14 +714,15 @@ def _within_attempt_overlaps(
     attempt: _ResolvedAttempt,
     progress: LaneProgress | None,
     diagnosed_intervals: Mapping[str, float | str] | None,
-) -> tuple[dict[str, float], float]:
+) -> tuple[dict[str, float], float, float]:
     if attempt.end is None or attempt.start is None:
-        return {}, 0.0
+        return {}, 0.0, 0.0
     duration = max(0.0, attempt.end - attempt.start)
     if progress is None or diagnosed_intervals is None:
-        return {}, duration
+        return {}, duration, 0.0
     overlaps: dict[str, float] = {}
     covered: list[tuple[float, float]] = []
+    outer: list[tuple[float, float]] = []
     for name, start_m, end_ms in _WITHIN_ATTEMPT_INTERVALS:
         if not isinstance(diagnosed_intervals.get(name), float):
             continue
@@ -729,6 +731,8 @@ def _within_attempt_overlaps(
         if t0 is None or t1 is None:
             continue
         lo, hi = max(t0, attempt.start), min(t1, attempt.end)
+        if name in _OUTER_INTERVAL_NAMES and hi > lo:
+            outer.append((lo, hi))
         fresh: list[tuple[float, float]] = []
         for seg_start, seg_end in covered:
             if seg_start >= hi:
@@ -742,7 +746,12 @@ def _within_attempt_overlaps(
             overlaps[name] = sum(seg_end - seg_start for seg_start, seg_end in fresh)
             covered = sorted(covered + fresh)
     measured_total = sum(overlaps.values())
-    return overlaps, max(0.0, duration - measured_total)
+    outer_total = 0.0
+    reach = -math.inf
+    for seg_start, seg_end in sorted(outer):
+        outer_total += max(0.0, seg_end - max(seg_start, reach))
+        reach = max(reach, seg_end)
+    return overlaps, max(0.0, duration - measured_total), max(0.0, measured_total - outer_total)
 
 
 def _reconcile(
@@ -824,6 +833,7 @@ def _assess_delay_concentration(
     intervals: Mapping[str, DurationDistribution],
     interval_cost_counts: Mapping[str, int],
     unknown_attempt_seconds: float,
+    nested_only_seconds: float,
     stage_lost_counts: Mapping[str, int],
     stage_lost_seconds: Mapping[str, float],
     lost_attempt_seconds: float,
@@ -858,7 +868,7 @@ def _assess_delay_concentration(
 
     measured_names = [name for name, _, _ in MEASURED_INTERVALS]
     measured_total = sum(intervals[name].total_seconds for name in measured_names)
-    accounted_total = measured_total + unknown_attempt_seconds
+    accounted_total = measured_total + nested_only_seconds + unknown_attempt_seconds
     best_interval = max(
         measured_names,
         key=lambda n: (intervals[n].total_seconds, interval_cost_counts.get(n, 0)),
@@ -1564,6 +1574,7 @@ def build_diagnosis(
     overall_stage_lost_counts: Counter[str] = Counter()
     overall_stage_lost: Counter[str] = Counter()
     overall_unknown_seconds = 0.0
+    overall_nested_only_seconds = 0.0
     overall_observed = 0
 
     for runner in sorted(runner_lanes):
@@ -1586,6 +1597,7 @@ def build_diagnosis(
         interval_unknowns: dict[str, Counter[str]] = {name: Counter() for name in ALL_INTERVALS}
         within_measured: Counter[str] = Counter()
         unknown_attempt_secs = 0.0
+        nested_only_secs = 0.0
         observed_count = 0
         stop_reply_counts: Counter[str] = Counter()
         attempt_stop_replies: list[AttemptStopReply] = []
@@ -1667,13 +1679,15 @@ def build_diagnosis(
             elif fe_unknown is not None:
                 first_evidence_unknowns[fe_unknown] += 1
 
-            overlaps, rem_unknown = _within_attempt_overlaps(attempt, progress, diagnosed_intervals)
+            overlaps, rem_unknown, nested_only = _within_attempt_overlaps(attempt, progress, diagnosed_intervals)
             for name, secs in overlaps.items():
                 within_measured[name] += secs
             unknown_attempt_secs += rem_unknown
+            nested_only_secs += nested_only
 
         overall_observed += observed_count
         overall_unknown_seconds += unknown_attempt_secs
+        overall_nested_only_seconds += nested_only_secs
         lost_secs = sum(outcome_seconds.get(o, 0.0) for o in _LOST_OUTCOMES)
         interval_dists = {
             name: _distribution(interval_vals[name], total_attempts, interval_unknowns[name])
@@ -1685,6 +1699,7 @@ def build_diagnosis(
             intervals=interval_dists,
             interval_cost_counts=interval_cost_counts,
             unknown_attempt_seconds=unknown_attempt_secs,
+            nested_only_seconds=nested_only_secs,
             stage_lost_counts=stage_lost_counts,
             stage_lost_seconds=stage_lost,
             lost_attempt_seconds=lost_secs,
@@ -1745,6 +1760,7 @@ def build_diagnosis(
         intervals=overall_intervals,
         interval_cost_counts=overall_interval_cost_counts,
         unknown_attempt_seconds=overall_unknown_seconds,
+        nested_only_seconds=overall_nested_only_seconds,
         stage_lost_counts=overall_stage_lost_counts,
         stage_lost_seconds=overall_stage_lost,
         lost_attempt_seconds=reconciliation.lost_attempt_seconds,
