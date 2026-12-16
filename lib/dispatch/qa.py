@@ -2517,7 +2517,8 @@ def _reported_run(
     rows = connection.execute(
         f"""
         SELECT qa_runs.rowid, run_id, repo, ticket_id, head, runner, arm, qa_runs.state, comment_id,
-               (SELECT handoff_comment_id FROM jobs WHERE jobs.id = qa_runs.job_id) AS handoff
+               (SELECT handoff_comment_id FROM jobs WHERE jobs.id = qa_runs.job_id) AS handoff,
+               (SELECT state FROM jobs WHERE jobs.id = qa_runs.job_id) AS job_state
         FROM qa_runs WHERE {where}
         ORDER BY qa_runs.state IN ('queued', 'running') DESC, qa_runs.rowid DESC
         """,
@@ -2525,6 +2526,8 @@ def _reported_run(
     ).fetchall()
     if run_id is None and "attempt" in fields and len(rows) > 1:
         return next((row for row in rows if row["handoff"] == comment_id), None)
+    if run_id is None and any(row["comment_id"] is not None for row in rows):
+        rows = [row for row in rows if row["state"] not in OPEN_STATES or row["job_state"] != "queued"]
     return rows[0] if rows else None
 
 

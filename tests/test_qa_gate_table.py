@@ -1061,3 +1061,30 @@ def test_duplicate_reports_and_a_rejected_resume_after_the_second_stop_wake_noth
     assert _outcome(run, "ans-2") == ("rejected-answers-author",)
     assert _env_wakes(run) == wakes
     _assert_parked_after_second_stop(run)
+
+
+@pytest.mark.parametrize("resume", [_resume_by_answers, _resume_by_go], ids=["answers", "go"])
+def test_a_replayed_report_while_the_resumed_retry_is_open_leaves_the_retry_open(
+    tmp_path: Path, resume
+) -> None:
+    run = _pulling(Harness(tmp_path, blocking()))
+    _parked_once(run)
+    resumed_by = resume(run)
+    _lane_reports(run, "q3", HEAD_A, "BLOCKED")
+    run.poll(2)
+
+    run.post("q2-dup", next(c.body for c in run.thread.comments if c.id == "q2"))
+    run.poll(3)
+
+    assert _outcome(run, "q2-dup") == ("qa-duplicate",)
+    assert _env_wakes(run) == [("v1", FIRST_STOP_KEY)]
+    assert _inbox_keys(run) == [(f"{REPO}\x1f{TICKET}\x1fqa-env-failed\x1fv1",)]
+    assert run.rows("SELECT state FROM jobs WHERE action = 'qa' ORDER BY rowid DESC LIMIT 1") == [("queued",)]
+    assert run.rows("SELECT workflow_state FROM ticket_state") != [("waiting-max",)]
+
+    _lane_reports(run, "q4", HEAD_A, "BLOCKED")
+    run.poll(6)
+    assert _outcome(run, "q4") == ("qa-reported",)
+    _assert_parked_after_second_stop(run)
+    assert [source for source, _ in _env_wakes(run)] == ["v1", resumed_by]
+
