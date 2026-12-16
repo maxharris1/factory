@@ -51,7 +51,13 @@ from lib.pstack_models import rules_text
 from lib.pstack_pin import Mode, doctor, install_skills, remove_claude_extras, unstable_checkout
 from lib.redact import redact
 from lib.role_router import load_routing_yml
-from lib.ticket_check import TicketPreview, preview_ticket
+from lib.ticket_check import (
+    BriefComparison,
+    TicketFinding,
+    TicketPreview,
+    compare_brief_handoff,
+    preview_ticket,
+)
 from lib.ticket_check_git import (
     GitCheckoutError,
     git_read_blob,
@@ -177,6 +183,9 @@ def _check_ticket(argv: list[str]) -> int:
 
     try:
         body = _read_draft_body(draft_arg)
+        existing_brief = (
+            _read_existing_brief(args.existing_brief) if args.existing_brief is not None else None
+        )
         settings = _load_ticket_project_settings(
             repo=repo,
             orch_arg=args.orch,
@@ -208,22 +217,47 @@ def _check_ticket(argv: list[str]) -> int:
         )
         return _ticket_check_error(reason)
 
+    comparison = compare_brief_handoff(existing_brief, body) if existing_brief is not None else None
+    if comparison is not None and comparison.pass_test_changes:
+        drift_warnings = tuple(
+            TicketFinding(
+                severity="warning",
+                code="brief-pass-test-drift",
+                field="Acceptance criteria",
+                message=(
+                    f"{change.criterion} ({change.scenario_id}) keeps its QA tag, so the existing "
+                    "brief keeps its frozen pass test instead of the amended draft expectation"
+                ),
+                value=change.criterion,
+            )
+            for change in comparison.pass_test_changes
+        )
+        preview = replace(preview, warnings=(*preview.warnings, *drift_warnings))
+
     handoffs = (
         _handoff_preview(body, preview, settings, title=args.title, labels=tuple(args.labels))
         if args.handoffs
         else None
     )
     keep = (settings.base_sha,) if settings.base_sha else ()
+    scrub_output = args.handoffs or comparison is not None
     if args.as_json:
         payload = preview.to_dict()
         if args.handoffs:
             payload["handoffs"] = handoffs
+        if comparison is not None:
+            payload["brief_comparison"] = comparison.to_dict()
+        if scrub_output:
             payload = _scrub_values(payload, keep)
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         text = _format_ticket_preview(preview)
         if args.handoffs:
-            text = _scrub(text + "\n" + _format_handoffs(handoffs), keep)
+            text += "\n" + _format_handoffs(handoffs)
+        if comparison is not None:
+            text += "\n" + _format_brief_comparison(comparison)
+        if scrub_output:
+            text = _scrub(text, keep)
         print(text)
     return 0 if preview.ok else 1
 
@@ -238,6 +272,7 @@ def _ticket_check_parser() -> _Parser:
     parser.add_argument("--factory", type=Path, default=None)
     parser.add_argument("--checkout", type=Path, default=None)
     parser.add_argument("--features-dir", type=Path, default=None)
+    parser.add_argument("--existing-brief", type=Path, default=None)
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--handoffs", action="store_true")
     return parser
@@ -288,6 +323,15 @@ def _read_draft_body(draft_arg: str) -> str:
         raise
     except (OSError, UnicodeError, ValueError) as exc:
         raise _TicketCheckError(f"cannot read draft: {exc or type(exc).__name__}") from exc
+
+
+def _read_existing_brief(path: Path) -> str:
+    if not path.is_file():
+        raise _TicketCheckError(f"existing brief file not found: {path}")
+    try:
+        return path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise _TicketCheckError(f"cannot read existing brief {path}: {exc or type(exc).__name__}") from exc
 
 
 @dataclass(frozen=True)
@@ -692,6 +736,37 @@ def _format_handoffs(handoffs: dict[str, object] | None) -> str:
         "go:",
         *(f"  {line}" if line else "" for line in str(handoffs["go"]).splitlines()),
     ]
+    return "\n".join(lines)
+
+
+def _format_brief_comparison(comparison: BriefComparison) -> str:
+    if not comparison.has_qa_plan:
+        return "brief_comparison: no_qa_plan"
+    if comparison.edited_tag_criterion is not None:
+        reason = f" ({comparison.edited_tag_reason})" if comparison.edited_tag_reason else ""
+        return "\n".join(
+            [
+                "brief_comparison: edited_tag",
+                f"edited_tag: {comparison.edited_tag_criterion}{reason}",
+                "pass_test_changes (0): none",
+            ]
+        )
+    if not comparison.pass_test_changes:
+        return "brief_comparison: match\npass_test_changes (0): none"
+
+    lines = [
+        "brief_comparison: drift",
+        f"pass_test_changes ({len(comparison.pass_test_changes)}):",
+    ]
+    for change in comparison.pass_test_changes:
+        scope = f"{change.lane}: {', '.join(change.journeys)}" if change.journeys else change.lane
+        lines.extend(
+            [
+                f"  - {change.scenario_id} ({change.criterion}) [{scope}]",
+                f"    frozen_pass_test: {change.frozen_pass_test}",
+                f"    proposed_pass_test: {change.proposed_pass_test}",
+            ]
+        )
     return "\n".join(lines)
 
 

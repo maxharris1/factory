@@ -2,6 +2,7 @@ import fcntl
 import hashlib
 import http.client
 import importlib.util
+import json
 import os
 import socket
 import shutil
@@ -174,6 +175,7 @@ class Listener(HTTPServer):
     def __init__(self, handler):
         super().__init__(("127.0.0.1", 0), handler)
         self.requests = []
+        self.detail_statuses: list[int] = []
 
 
 def _listener(server_version: str) -> Listener:
@@ -181,7 +183,8 @@ def _listener(server_version: str) -> Listener:
         sys_version = ""
 
         def do_GET(self) -> None:
-            self.send_response(server.status)
+            detail = self.path.startswith("/api/qa/runs/") and server.detail_statuses
+            self.send_response(server.detail_statuses.pop(0) if detail else server.status)
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
@@ -1750,6 +1753,53 @@ def test_refresh_preview_rehearses_the_stale_handler_and_changes_nothing(
     preview.assert_read_only(before)
 
 
+@pytest.fixture
+def drawer(tmp_path: Path):
+    from tests.test_qa_dashboard_lane import _load_lane
+
+    lane = _load_lane()
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http_rehearsal", APP)
+    handler = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(handler)
+    fixture = lane.SessionDrawer(handler, tmp_path / "session-drawer", time.time())
+    fixture.lane = lane
+    threading.Thread(target=fixture.server.serve_forever, daemon=True).start()
+    yield fixture
+    fixture.stop()
+    for server in (fixture.server, fixture.server.github):
+        server.shutdown()
+        server.server_close()
+
+
+def test_refresh_rehearsal_tells_a_denied_probe_from_a_broken_feature(preview: Preview, drawer) -> None:
+    from tests.test_qa_dashboard_lane import _Browser
+
+    address = _addr(drawer.server)
+    preview.node.installed_app.write_bytes(b"# 79925c3d handler without QA run detail\n")
+    detail = f"/api/qa/runs/{drawer.qa_run}"
+    browser = _Browser(f"http://{address}")
+    assert json.loads(browser.call(detail, address_bar=True)[1]) == {"error": "no-session"}
+    browser.sign_in(drawer.lane)
+    assert browser.json("/api/session")[1]["qa_detail"] is True
+
+    db = drawer.run / "orch.db"
+    db.chmod(0)
+    try:
+        result = preview.run(DASHBOARD_PROBE_ADDR=address)
+        broken = browser.call(detail, address_bar=True)
+    finally:
+        db.chmod(0o600)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "qa detail: present (denied without a session)" in result.stdout
+    assert broken == (503, b'{"error": "unavailable"}')
+
+    result = preview.run(DASHBOARD_PROBE_ADDR=address)
+    assert "qa detail: present (denied without a session)" in result.stdout
+    status, body = browser.call(detail, address_bar=True)
+    assert status == 200, body
+    assert len(json.loads(body)["lanes"]) == 2
+
+
 def _wrong_digest(p: Preview) -> str:
     return "0" * 64
 
@@ -2240,6 +2290,77 @@ def test_refresh_refuses_unsafe_previous_copy(stale: Preview, kind: str) -> None
     before = stale.snapshot()
     assert stale.run(verb="refresh").returncode == 3
     stale.assert_read_only(before)
+
+
+def _refresh_section() -> str:
+    text = (ROOT / "docs/architecture/qa.md").read_text(encoding="utf-8")
+    start = text.index("\n## Refreshing the live dashboard handler\n")
+    end = text.find("\n## ", start + 1)
+    return " ".join(text[start:end if end != -1 else len(text)].split())
+
+
+@pytest.mark.parametrize("case", ["accepted", "denied", "denied-restore-fails", "restart-fails"])
+def test_refresh_probes_the_old_handler_then_the_new_one_as_the_procedure_says(
+        stale: Preview, app: Listener, case: str) -> None:
+    node = stale.node
+    node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory",
+                   DASHBOARD_GITHUB_CLIENT_ID="SENTINEL-client")
+    app.detail_statuses = [404, 401 if case == "accepted" else 404]
+    if case == "denied-restore-fails":
+        _install_mv_fault(node, node.installed_app, nth=2)
+    if case == "restart-fails":
+        (node.units.dir / f"fail-once.restart.{HTTP_UNIT}").touch()
+    old = _sha12(node.installed_app)
+    result = stale.run(verb="refresh")
+    output = result.stdout + result.stderr
+    assert "qa detail: route absent" in result.stdout
+    probes = [path for _, path, _ in app.requests].count("/api/qa/runs/" + "0" * 32)
+    postcheck = "refresh failed at postcheck: anonymous QA detail probe did not return 401 or 403"
+    if case == "accepted":
+        assert result.returncode == 0, output
+        assert probes == 2
+        assert node.installed_app.read_bytes() == stale.approved.read_bytes()
+    elif case == "denied":
+        assert result.returncode == 1, output
+        assert probes == 2
+        assert postcheck in result.stderr
+        assert f"restored previous handler {old}; HTTP service live" in result.stderr
+        assert node.installed_app.read_bytes() == STALE
+    elif case == "denied-restore-fails":
+        assert result.returncode == 6, output
+        assert probes == 2
+        assert postcheck in result.stderr
+        assert "RECOVERY FAILED at restore-swap" in result.stderr
+        assert node.installed_app.read_bytes() == stale.approved.read_bytes()
+    else:
+        assert result.returncode == 1, output
+        assert probes == 1
+        assert "refresh failed at restart:" in result.stderr
+        assert postcheck not in result.stderr
+        assert f"restored previous handler {old}; HTTP service live" in result.stderr
+
+    doc = _refresh_section()
+    assert "send one anonymous" not in doc
+    assert "restores the previous handler and exits 1" not in doc
+    assert "1 means it did not" not in doc
+    for fact in ("describes the handler that is running before the refresh",
+                 "`DASHBOARD_DB_PATH` and `DASHBOARD_GITHUB_CLIENT_ID`",
+                 "probes again after the restart",
+                 "anonymous QA detail probe did not return 401 or 403",
+                 "tries to restore the previous handler",
+                 "exits 1 when the restore brings the previous handler back live",
+                 "exits 6 when the restore fails",
+                 "`RECOVERY FAILED at restore-<step>`",
+                 "`refresh failed at <step>`"):
+        assert fact in doc, f"refresh procedure is missing {fact!r}"
+
+
+def test_refresh_procedure_rehearses_the_current_client_on_the_held_qa_run() -> None:
+    doc = _refresh_section()
+    for fact in ("`/session-drawer/`", "/ticket.html#t=maxharris1%2Ffactory%237", "`#qa-proof`",
+                 "`qa-2 · ac-2`", "scripts/verify_dashboard.py",
+                 "skills/factory/verify-factory/features/dashboard-qa-run.md"):
+        assert fact in doc, f"client rehearsal is missing {fact!r}"
 
 
 @pytest.mark.parametrize("failure", [None, "restart", "stale-process", "both-restarts"])

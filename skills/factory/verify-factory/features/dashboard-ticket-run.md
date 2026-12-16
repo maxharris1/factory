@@ -55,7 +55,7 @@ Start with a fresh stream and an empty steer queue. Set up **Proof** before navi
 - **No recording.** Return to `/` and click `a.tile[href$="&job=<none>"]` with the `paused` chip. Expect `No transcript was recorded for this run.`, `No plan published` and a disabled `Resume`. No stream request should start.
 - **Missing stream.** Save the event log as described in **Proof**. Return to `/` and click `a.tile[href$="&job=<missing>"]`. Expect the same transcript notice after `GET /api/jobs/<missing>/stream -> 404`.
 
-- **Proof.** Record context events using the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`. Save `browser-events.json` and run `browser_errors.py --origin` as shown there without `--read-only` before the missing-stream check. Check that last navigation separately, allowing only its stream 404 and matching console echo. Record both results and the observed rows in `pass-test-output.txt` alongside the log and screenshots.
+- **Proof.** Record context events using the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`. Save `browser-events.json` and record the observed rows in `pass-test-output.txt` alongside the log and screenshots, then run `browser_errors.py --origin` as shown there without `--read-only` before the missing-stream check so its `--summary` line appends to `pass-test-output.txt`. Check that last navigation separately, allowing only its stream 404 and matching console echo, and record both results on separate lines in `pass-test-output.txt`.
 
 ## Gotchas
 

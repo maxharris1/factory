@@ -102,10 +102,11 @@ context.on('weberror', e => events.push({ kind: 'pageerror', text: String(e.erro
 The favicon route prevents a Chromium console error with no response event. After the journey, save `events` as `$EVIDENCE/browser-events.json` in the evidence directory. Check the whole log because echoes can precede responses.
 
 ```bash
-python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" --read-only --summary "$EVIDENCE/browser-events.json" >> "$EVIDENCE/pass-test-output.txt"
+out="$EVIDENCE/pass-test-output.txt"
+{ if [ -s "$out" ] && [ -n "$(tail -c1 "$out")" ]; then echo; fi; python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" --read-only --summary "$EVIDENCE/browser-events.json"; } >> "$out"
 ```
 
-When a journey asks for this check's output, use `--summary` and append stdout on its own line as shown. It records success or failure and the `allowed`, `unexpected` and `missing` counts. Without `--summary`, the command prints detailed JSON. Keep that JSON out of `pass-test-output.txt`. A nonzero exit fails the journey.
+When a journey asks for this check's output, use `--summary` and append stdout on its own line as shown (the leading newline guard ensures an unterminated previous line never merges with the summary). It records success or failure and the `allowed`, `unexpected` and `missing` counts. Without `--summary`, the command prints detailed JSON. Keep that JSON out of `pass-test-output.txt`. A nonzero exit fails the journey.
 
 Drop `--read-only` when the lane serves `/api/session`. Keep the log intact. For each intentional error, add `--expect METHOD PATH STATUS` (e.g. `--expect POST /api/act 409`). Each must appear exactly once, with at most one matching console echo.
 

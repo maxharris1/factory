@@ -123,7 +123,7 @@ def _write_stream(
                     "progress-only", "worker-collection", "ok", "unset", "progress-only", "unset", "available"
                 ),
                 "cursor-cloud": (
-                    "progress-only", "worker-collection", "ok", "unset", "not-collected", "unset", "available"
+                    "progress-only", "worker-collection", "ok", "unset", "progress-only", "unset", "available"
                 ),
             },
         ),
@@ -145,7 +145,7 @@ def _write_stream(
                     "progress-only", "worker-collection", "ok", "ok", "progress-only", "progress-only", "available"
                 ),
                 "cursor-cloud": (
-                    "progress-only", "worker-collection", "ok", "ok", "not-collected", "progress-only", "available"
+                    "progress-only", "worker-collection", "ok", "ok", "progress-only", "progress-only", "available"
                 ),
             },
         ),
@@ -363,13 +363,51 @@ def test_host_check_refused_worker_roots(tmp_path: Path, bad_kind: str) -> None:
         assert rows[provider].first_missing == "publication-root"
 
 
+@pytest.mark.parametrize("mode", ["service-default", "remote"])
+def test_model_private_worker_without_local_directory(
+    tmp_path: Path, mode: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    root = str(tmp_path / "remote" / "qa-replay")
+    args = ["--service-default"] if mode == "service-default" else [
+        "--worker-replay-root", root, "--worker-progress-root", root,
+    ]
+    assert readiness.main(["--state-dir", str(state), *args], env={}) == 1
+    output = capsys.readouterr().out
+    assert output.count("state=progress-only") == 2
+    assert output.count("collection=progress-only") == 2
+    assert output.count("first_missing=worker-collection") == 2
+    assert not (state / "qa-replay").exists() and not Path(root).exists()
+
+
+@pytest.mark.parametrize("case", ["missing", "writable-parent", "writable-qa", "symlink-qa"])
+def test_host_check_refuses_unavailable_private_root(replay_root: Path, case: str) -> None:
+    root = replay_root / "missing" if case == "missing" else replay_root
+    if case == "writable-parent":
+        replay_root.parent.chmod(0o777)
+    elif case == "writable-qa":
+        (root / "qa").chmod(0o770)
+    elif case == "symlink-qa":
+        (root / "qa").rmdir()
+        (root / "qa").symlink_to(root.parent)
+    env = {"ORCH_REPLAY_ROOT": str(root), "ORCH_QA_PROGRESS_ROOT": str(root)}
+    rows = readiness.assess(readiness.collect_host_capabilities(env=env))
+    for provider in readiness.PROVIDERS:
+        assert rows[provider].collection == "refused"
+        assert rows[provider].replay == "unset"
+    assert list(replay_root.rglob("*")) == [replay_root / "qa"]
+
+
 def test_host_check_distinguishes_progress_only_and_diagnostic_pin(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     state_dir = tmp_path / "state"
     state_dir.mkdir()
+    state_dir.chmod(0o775)
     progress_root = state_dir / "qa-replay"
-    (progress_root / "qa").mkdir(parents=True)
+    progress_root.mkdir(mode=0o750)
+    (progress_root / "qa").mkdir(mode=0o750)
 
     db = state_dir / "orch.db"
     lane_dir = _write_stream(
@@ -386,10 +424,10 @@ def test_host_check_distinguishes_progress_only_and_diagnostic_pin(tmp_path: Pat
         "DASHBOARD_SIGNIN": "1",
     }
     rows_default = readiness.assess(readiness.collect_host_capabilities(env=env_default))
-    assert rows_default["claude-cloud"].state == "progress-only"
-    assert rows_default["claude-cloud"].collection == "progress-only"
-    assert rows_default["cursor-cloud"].state == "progress-only"
-    assert rows_default["cursor-cloud"].collection == "not-collected"
+    for provider in readiness.PROVIDERS:
+        assert rows_default[provider].state == "progress-only"
+        assert rows_default[provider].collection == "progress-only"
+        assert rows_default[provider].replay == "unset"
 
     env_pinned = {
         **env_default,
@@ -400,6 +438,7 @@ def test_host_check_distinguishes_progress_only_and_diagnostic_pin(tmp_path: Pat
     rows_pinned = readiness.assess(readiness.collect_host_capabilities(env=env_pinned))
     for provider in readiness.PROVIDERS:
         assert rows_pinned[provider].state == "progress-only"
+        assert rows_pinned[provider].collection == "progress-only"
         assert rows_pinned[provider].replay == "progress-only"
 
 
@@ -650,7 +689,8 @@ def test_capabilities_file_matches_host_check(
         }
     elif scenario == "progress-only":
         prog = state_dir / "qa-replay"
-        (prog / "qa").mkdir(parents=True)
+        prog.mkdir(mode=0o750)
+        (prog / "qa").mkdir(mode=0o750)
         env["ORCH_REPLAY_ROOT"] = str(prog)
         env["ORCH_QA_PROGRESS_ROOT"] = str(prog)
         cap_payload = {
@@ -756,7 +796,8 @@ def test_host_check_is_offline_and_read_only(
             ("lane-u", QA_RECIPIENT, "cursor-cloud", "o/r", str(u_dir)),
         ],
     )
-    (state_dir / "qa-replay" / "qa").mkdir(parents=True)
+    (state_dir / "qa-replay").mkdir(mode=0o750)
+    (state_dir / "qa-replay" / "qa").mkdir(mode=0o750)
 
     def snapshot() -> dict[Path, tuple[int, bytes | None]]:
         return {
@@ -780,8 +821,7 @@ def test_host_check_is_offline_and_read_only(
         }
         assert readiness.main([], env=env) == 1
         default = capsys.readouterr().out
-        assert "collection=progress-only" in default
-        assert "collection=not-collected" in default
+        assert default.count("collection=progress-only") == 2
         assert default.count("first_missing=worker-collection") == 2
         assert snapshot() == before
 

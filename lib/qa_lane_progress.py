@@ -46,7 +46,8 @@ LEGACY_SERIALIZED_KEYS: frozenset[str] = frozenset({
     "observed",
 })
 
-SERIALIZED_KEYS: frozenset[str] = LEGACY_SERIALIZED_KEYS | frozenset({"observer"})
+_OBSERVER_KEYS = LEGACY_SERIALIZED_KEYS | {"observer"}
+SERIALIZED_KEYS: frozenset[str] = _OBSERVER_KEYS | {"activity_observable"}
 
 _OBSERVER_PRIORITY: Mapping[ObserverState | None, int] = MappingProxyType({
     "available": 0,
@@ -123,7 +124,10 @@ def parse_observer_field(raw: Mapping[str, object]) -> tuple[ObserverState | Non
     keys = set(raw.keys())
     if keys == LEGACY_SERIALIZED_KEYS:
         return None, None
-    if keys != SERIALIZED_KEYS:
+    if keys == SERIALIZED_KEYS:
+        if not isinstance(raw["activity_observable"], bool):
+            return None, "invalid activity observability"
+    elif keys != _OBSERVER_KEYS:
         return None, "payload keys do not match allowlist"
     raw_observer = raw["observer"]
     if raw_observer is None:
@@ -251,6 +255,7 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
         "reached": None if progress.reached is None else progress.reached.name,
         "observed": {m.name: progress.observed[m] for m in sorted(progress.observed)},
         "observer": progress.observer,
+        "activity_observable": progress.activity_observable,
     }
 
 
@@ -307,7 +312,7 @@ def _parse_payload(
             attempt=attempt,
             reached=reached,
             observed=observed,
-            activity_observable=activity_observable,
+            activity_observable=raw.get("activity_observable", activity_observable),
             observer=observer,
         ),
         None,
