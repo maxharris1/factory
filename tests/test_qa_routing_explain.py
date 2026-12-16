@@ -233,7 +233,10 @@ DOCKER_YAML = """  local_docker: {environment: factory-qa}
         _with_qa(CLAUDE_ONLY_FACTORY.replace("[claude-cloud]", "[claude-cloud, local-docker]"), DOCKER_YAML),
         "qa.allocation cannot be combined with local-docker",
     ),
-], ids=["runner-outside-qa-runners", "with-local-docker"])
+    (_with_qa(CLAUDE_ONLY_FACTORY, "  allocation:\n"), "qa.allocation must be a mapping"),
+    (_with_qa(CLAUDE_ONLY_FACTORY, "  allocation: null\n"), "qa.allocation must be a mapping"),
+    (_with_qa(CLAUDE_ONLY_FACTORY, "  allocation: []\n"), "qa.allocation must be a mapping"),
+], ids=["runner-outside-qa-runners", "with-local-docker", "blank", "null", "list"])
 def test_explain_2_invalid_policy_is_explicit(tmp_path: Path, text: str, rule: str) -> None:
     lab = Lab(tmp_path, runners=("claude-cloud",))
     db = snapshot_with_mix(lab.run.queue.path, tmp_path / "snapshot.db")

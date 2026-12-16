@@ -172,8 +172,9 @@ def _without_allocation(path: Path, findings: list[Finding]) -> tuple[FactoryCon
         return None, ()
     data = load_yaml(split_front_matter(path.read_text(encoding="utf-8"))[0])
     qa = data.get("qa") if isinstance(data, dict) else None
-    if not isinstance(qa, dict) or qa.pop("allocation", None) is None:
+    if not isinstance(qa, dict) or "allocation" not in qa:
         return None, ()
+    del qa["allocation"]
     config, _ = parse_factory_md(f"---\n{yaml.safe_dump(data, sort_keys=False)}---\n")
     return config, errors if config else ()
 
