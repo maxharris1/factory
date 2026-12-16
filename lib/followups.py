@@ -609,6 +609,7 @@ def split_issue(
     out_of_scope: tuple[str, ...] = (),
     touches: Collection[str] = (),
     sections: tuple[tuple[str, str], ...] = (),
+    conflicts: tuple[str, ...] = (),
 ) -> tuple[str, str]:
     """The child issue's title and body; `journeys`, `design_refs` and the keyword arguments come from the parent."""
     from lib.feeder.template import BODY_LIMIT
@@ -625,7 +626,8 @@ def split_issue(
     estimate = "" if part.estimate is None else f"Estimate: {part.estimate}\n\n"
     head = (
         f"Split from #{issue} (plan {plan_url}).\n\n"
-        f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n{touches_line}"
+        f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\n"
+        f"Conflicts with: {', '.join(conflicts) or 'none'}\n{touches_line}"
         f"{_split_features(part.criteria, journeys)}"
         f"{_split_design_refs(part, design_refs)}\n{goal_section}{scope}"
     )
