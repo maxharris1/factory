@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import io
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -16,9 +19,11 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
@@ -35,7 +40,7 @@ from lib import qa_provider_eval
 from lib import telemetry
 from lib import usage_readings
 from lib.commands import qa as qa_command
-from lib.brief.qa import SCENARIO_MARKER_TEMP
+from lib.brief.qa import SCENARIO_MARKER_TEMP, WORKTREE
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import QaAllocation, QaRunner
 from lib.handoff import parse_comment
@@ -55,6 +60,8 @@ from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from tests.qa_fakes import FakeRunner
+from tests.test_qa_brief import brief_block, free_port, recording_env, run_script
+from tests.test_qa_storage import _storage as _s3_storage
 from lib.poll_source import HTTPResult
 from lib.qa_storage import (
     BUNDLE_NAME, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, VERDICT_NAME, StorageError,
@@ -819,6 +826,100 @@ def test_startup_receipts_are_not_checkpoints_or_results(tmp_path: Path) -> None
     with lab.run.queue.connect() as connection:
         row = LaneRow.of(connection.execute("SELECT * FROM qa_lanes").fetchone())
     assert _checkpoint_pairs(row, REPO, lab.storage)[1] == {}
+
+
+_HTTP_SERVER = (
+    "import http.server, sys\n"
+    "server = http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), http.server.SimpleHTTPRequestHandler)\n"
+    "print('ready', flush=True)\n"
+    "server.serve_forever()\n"
+)
+
+
+def _startup_brief(tmp_path: Path, runner: str, boot: str, url: str) -> str:
+    lab = Lab(tmp_path / "lab", lanes=1, runners=(runner,))
+    base = lab.run.thread.base.factory
+    lane = replace(base.qa.lane, boot=boot, base_url=url, doctor=(f"curl -qfsS -o /dev/null {url}",), recover=None)
+    factory = replace(base, qa=replace(base.qa, lane=lane))
+    lab.worker.factory = lambda repo: factory
+    lab.enqueue(ids=1, runner=runner)
+    lab.tick()
+    [launched] = lab.launched()
+    return launched.brief
+
+
+def _run_lane_block(brief: str, section: str, tmp_path: Path, index: int = 0) -> subprocess.CompletedProcess[str]:
+    (tmp_path / "wt").mkdir(exist_ok=True)
+    paths = {"/tmp/swarm-833": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}
+    return run_script(brief_block(brief, section, index), tmp_path / "wt", paths, env=recording_env(tmp_path))
+
+
+def _kill(pid_file: Path) -> None:
+    if pid_file.exists():
+        with contextlib.suppress(ProcessLookupError, ValueError):
+            os.kill(int(pid_file.read_text().split()[0]), signal.SIGTERM)
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("service", ["long-lived", "finite"])
+def test_cloud_boot_reaches_doctor_and_reuses_its_healthy_instance(tmp_path: Path, runner: str, service: str) -> None:
+    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    url = f"http://127.0.0.1:{port}/"
+    server = f"{shlex.quote(sys.executable)} -c {shlex.quote(_HTTP_SERVER)} {port}"
+    boot = f"echo booted >> {counter}; " + (
+        f"echo $$ > {pid}; exec {server}" if service == "long-lived" else
+        f"{server} </dev/null >/dev/null 2>&1 & echo $! > {pid}; until curl -qs -o /dev/null {url}; do sleep 0.2; done"
+    )
+    brief = _startup_brief(tmp_path, runner, boot, url)
+    try:
+        booted = _run_lane_block(brief, "Boot", tmp_path)
+        assert booted.returncode == 0, booted.stderr
+        assert re.search(r"^boot_seconds=\d+$", booted.stdout, re.M)
+        doctor = _run_lane_block(brief, "Health check", tmp_path)
+        passed = _run_lane_block(brief, "Health check", tmp_path, 1)
+        assert doctor.returncode == passed.returncode == 0, doctor.stderr
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert response.status == 200
+
+        replayed = _run_lane_block(brief, "Boot", tmp_path)
+        assert replayed.returncode == 0 and "reused" in replayed.stdout, replayed.stderr
+        assert counter.read_text() == "booted\n"
+        assert (tmp_path / "posted").read_text().splitlines() == ["boot", "ready", "doctor-passed"]
+        assert brief.index("\n## Health check\n") < brief.index('"id": "s-1"')
+    finally:
+        _kill(pid)
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_unrelated_listener_cannot_satisfy_cloud_boot(tmp_path: Path, runner: str) -> None:
+    stranger = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    threading.Thread(target=stranger.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{stranger.server_address[1]}/"
+    counter = tmp_path / "boots"
+    try:
+        brief = _startup_brief(tmp_path, runner, f"echo booted >> {counter}; echo ready", url)
+        booted = _run_lane_block(brief, "Boot", tmp_path)
+    finally:
+        stranger.shutdown()
+        stranger.server_close()
+
+    assert booted.returncode != 0
+    assert "did not start already answers" in booted.stderr
+    assert not counter.exists() and not (tmp_path / "posted").exists()
+    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+
+
+def test_long_cloud_lane_brief_fits_one_launch_argument(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    s3 = _s3_storage(endpoint="https://store.example")
+    lab.storage.sign_upload = s3.sign_upload
+    lab.storage.sign_download = s3.sign_download
+    lab.enqueue(ids=35)
+    lab.tick()
+
+    [lane] = lab.launched()
+    assert len(lane.brief.encode()) < 131072
+    assert "startup-1" not in lane.brief
 
 
 def test_second_miss_makes_the_run_blocked(tmp_path: Path) -> None:

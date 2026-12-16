@@ -4,8 +4,11 @@ import json
 import os
 import re
 import shlex
+import shutil
+import socket
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -15,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from lib.brief import BriefError, render_qa_brief
+from lib.brief import qa as qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
 from lib.factory_md import QaLane
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink, StartupLink
@@ -850,29 +854,42 @@ _RECORDING_CURL = (
     '    printf 204; exit 0\n'
     '  fi\n'
     'done\n'
-    'exit 1\n'
+    'exec "$REAL_CURL" "$@"\n'
 )
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def recording_env(tmp_path: Path, *, fail: bool = False) -> dict[str, str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "curl").write_text(_RECORDING_CURL)
+    (bin_dir / "curl").chmod(0o755)
+    return {
+        **GIT_ENV, "PATH": f"{bin_dir}:{os.environ['PATH']}", "LOG": str(tmp_path / "posted"),
+        "FAIL": "1" * fail, "REAL_CURL": shutil.which("curl") or "curl",
+    }
 
 
 def _run_startup(tmp_path: Path, *, fail: bool) -> tuple[LaneFacts, str, subprocess.CompletedProcess[str], Path]:
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
     facts = _with_startup(commit=sha, verify=None, lane_config=replace(
         QA_FACTS.lane_config, boot="echo ready > booted.txt", doctor=("test -f booted.txt",), recover=None,
+        base_url=f"http://127.0.0.1:{free_port()}/",
     ))
     brief = render_qa_brief(facts, "claude-cloud")
     script = "\n".join((
         brief_block(brief, "Exact commit"),
         f"cd {WORKTREE}",
         brief_block(brief, "Boot"),
-        brief_block(brief, "Boot", 1),
         brief_block(brief, "Health check"),
         brief_block(brief, "Health check", 1),
     ))
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "curl").write_text(_RECORDING_CURL)
-    (bin_dir / "curl").chmod(0o755)
-    env = {**GIT_ENV, "PATH": f"{bin_dir}:{os.environ['PATH']}", "LOG": str(tmp_path / "posted"), "FAIL": "1" * fail}
+    env = recording_env(tmp_path, fail=fail)
     proc = run_script(script, clone, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}, env=env)
     return facts, sha, proc, tmp_path
 
@@ -892,7 +909,9 @@ def test_startup_receipts_follow_a_finite_boot_to_doctor(tmp_path: Path) -> None
             "schema": 1, "run_id": facts.run_id, "lane": facts.lane, "attempt": 1, "commit": sha,
             "phase": step, "outcome": outcome,
         }
-    assert sorted(p.name for p in (root / "swarm" / "startup-1").iterdir()) == sorted(f"{p}.json" for p in phases)
+    assert sorted(p.name for p in (root / "swarm" / "startup-1").iterdir()) == sorted(
+        ["boot.log", "owner", *(f"{p}.json" for p in phases)]
+    )
     assert not (root / "swarm" / "worker-1").exists()
 
 
@@ -903,8 +922,29 @@ def test_failed_receipt_posts_never_stop_the_lane(tmp_path: Path) -> None:
     assert _git("rev-parse", "HEAD", cwd=root / "wt") == sha
     assert (root / "wt" / "booted.txt").exists()
     assert len((root / "posted").read_text().splitlines()) == 5
-    lines = [line for line in render_qa_brief(facts, "claude-cloud").splitlines() if "/startup-1/" in line]
+    lines = [line for line in render_qa_brief(facts, "claude-cloud").splitlines() if "--max-time 10" in line]
     assert len(lines) == len(STARTUP_PHASES)
     for line in lines:
         words = shlex.split(line)
         assert words[words.index("--max-time") + 1] == "10" and words[-2:] == ["||", "true"]
+
+
+def test_boot_that_never_answers_is_stopped_after_the_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(qa_brief, "BOOT_WAIT_SECONDS", 2)
+    pid = tmp_path / "boot.pid"
+    facts = _with_startup(lane_config=replace(
+        QA_FACTS.lane_config, boot=f"echo $$ > {pid}; exec sleep 30", base_url=f"http://127.0.0.1:{free_port()}/",
+    ))
+    (tmp_path / "wt").mkdir()
+    proc = run_brief_block(
+        render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt", {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"},
+        env=recording_env(tmp_path), timeout=15,
+    )
+
+    assert proc.returncode == 1 and "no answer within 2 seconds" in proc.stderr
+    assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    with pytest.raises(ProcessLookupError):
+        for _ in range(20):
+            os.kill(int(pid.read_text()), 0)
+            time.sleep(0.1)
