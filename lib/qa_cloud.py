@@ -2096,7 +2096,8 @@ class QaWorker:
             )
             self._progress(row, Milestone.RUNNER_ACCEPTED, accepted_at, pool_member=launched.served_by)
             self._start_telemetry(plan, row)
-            self._startup[row.lane_id] = startup = "unknown" if recovered else _startup_observation(runner, links)
+            adopted = recovered if launched.adopted is None else launched.adopted
+            self._startup[row.lane_id] = startup = "unknown" if adopted else _startup_observation(runner, links)
             if startup == "omitted:argument-cap":
                 self.log(
                     f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: startup receipts omitted by design "

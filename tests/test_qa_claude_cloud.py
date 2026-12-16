@@ -4563,7 +4563,8 @@ def test_brief_cap_replay_refuses_before_spawn(tmp_path: Path, path: str, char: 
     with pytest.raises(claude_cloud.BriefTooLarge) as refused:
         runner.launch(lane)
     assert str(refused.value) == f"brief is {size} bytes; one claude launch argument holds at most 131071"
-    assert spawned == [] and transport.calls == []
+    assert spawned == [] and [call for call in _calls(_state) if "-p" not in call["argv"]] == []
+    assert [req["brief"] for req in _requests(transport, "launch")] == ([] if path == "local" else [brief])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="MAX_ARG_STRLEN is a Linux bound")
@@ -4577,3 +4578,48 @@ def test_brief_cap_matches_execve_bound() -> None:
     claude_cloud.check_brief("x" * 131071)
     with pytest.raises(claude_cloud.BriefTooLarge):
         claude_cloud.check_brief("x" * 131072)
+
+
+def test_helper_adopts_its_receipt_before_refusing_a_brief_that_no_longer_fits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport, bot_state = _bot_transport(tmp_path)
+    target = _bot_target(tmp_path)
+    dispatch = transport.exchange
+
+    def crash_before_the_reply_lands(argv: Sequence[str], *, timeout: float, input: bytes = b"") -> Exchanged:
+        dispatch(argv, timeout=timeout, input=input)
+        raise SystemExit("worker killed")
+
+    lane = _lane(brief=_brief_of(131071, "a"))
+    monkeypatch.setattr(transport, "exchange", crash_before_the_reply_lands)
+    with pytest.raises(SystemExit):
+        _ssh_runner(tmp_path, transport, target=target).launch(lane)
+    monkeypatch.setattr(transport, "exchange", dispatch)
+    [receipt] = (tmp_path / "bot-work").rglob("launches/*.json")
+    assert json.loads(receipt.read_text(encoding="utf-8"))["lane_id"] == lane.lane_id
+    assert not (tmp_path / "work" / "sessions").exists()
+
+    runner = _ssh_runner(tmp_path, transport, target=target)
+    adopted = runner.launch(replace(lane, brief=lane.brief + "\ntrue"))
+    runner.stop(adopted.agent_id)
+
+    assert (adopted.agent_id, adopted.adopted) == ("session_01TestClaude0001", True)
+    assert len([call for call in _calls(bot_state) if "-p" not in call["argv"]]) == 1
+    assert len(_requests(transport, "stop")) == 1 and runner.status(adopted.agent_id) == "ended"
+
+
+@pytest.mark.parametrize("path", ["local", "helper"])
+def test_launch_reports_a_fresh_send_apart_from_an_adoption(tmp_path: Path, path: str) -> None:
+    transport, _state = _bot_transport(tmp_path)
+
+    def fresh() -> ClaudeCloudRunner:
+        return _runner(tmp_path)[0] if path == "local" else _ssh_runner(tmp_path, transport)
+
+    first = fresh()
+    sent = first.launch(_lane())
+    again = first.launch(_lane())
+    replayed = fresh().launch(_lane())
+
+    assert sent == again == replayed
+    assert (sent.adopted, again.adopted, replayed.adopted) == (False, True, True)

@@ -1306,6 +1306,35 @@ def test_recovery_adopts_a_launched_session_whose_fresh_render_no_longer_fits(tm
     _assert_redacted(lab, tmp_path)
 
 
+@pytest.mark.parametrize("ids", [34, 37])
+def test_restart_after_a_crash_before_launch_reports_the_fresh_send(tmp_path: Path, ids: int) -> None:
+    lab = _signed_lab(tmp_path)
+    lab.enqueue(ids=ids)
+    lab.silent.add((0, 1))
+
+    def crash(*_args):
+        raise SystemExit("worker killed")
+
+    lab.worker._lane = crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    assert lab.launched() == []
+    assert lab.run.rows("SELECT launch_called_at IS NOT NULL FROM qa_lanes") == [(1,)]
+
+    lab.fakes["claude-cloud"] = _runner_double("claude-cloud", tmp_path / "restarted")
+    lab.worker = lab.new_worker()
+    lab.tick(14)
+
+    [lane] = lab.launched()
+    sent = "requested" if ids == 34 else "omitted:argument-cap"
+    assert bool(_receipts(lane.brief)) is (ids == 34)
+    stalls = [line for line in lab.logs if " startup=" in line]
+    assert stalls and all(line.endswith(f" startup={sent}") for line in stalls)
+    omitted = [line for line in lab.logs if "omitted by design" in line]
+    assert len(omitted) == (ids == 37)
+    _assert_redacted(lab, tmp_path)
+
+
 def test_cancel_after_a_crash_before_an_oversized_launch_frees_the_lane(tmp_path: Path) -> None:
     lab = _signed_lab(tmp_path, gate="block")
     lab.run.post("r1", ready(HEAD_A, body=scenarios(*(f"qa-{n}" for n in range(1, 39)), pack="demo")), head=HEAD_A)

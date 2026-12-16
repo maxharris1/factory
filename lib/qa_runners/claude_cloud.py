@@ -142,8 +142,8 @@ _PTY_ROWS = 40
 _PTY_COLS = 500
 _MAX_OUTPUT_BYTES = 256 * 1024
 _KILL_GRACE_SECONDS = 1.0
-# Linux caps one execve argument at 131072 bytes, its trailing NUL included; the helper source rides in one.
-LAUNCH_ARGUMENT_CAP = 131072
+# Linux caps one execve argument at 131072 bytes; the helper source rides in one.
+LAUNCH_ARGUMENT_CAP = _claude_cloud_exec.LAUNCH_ARGUMENT_CAP
 _MAX_HELPER_SCRIPT_BYTES = 120_000
 _HELPER_SOURCE = Path(_claude_cloud_exec.__file__)
 _HELPER_OPS: dict[type, str] = {VersionRequest: "version", LaunchRequest: "launch", StopRequest: "stop"}
@@ -289,11 +289,9 @@ class BriefTooLarge(LaunchFailed):
 
 def check_brief(brief: str) -> None:
     """Both launch paths pass the brief to `claude --cloud` as one argument."""
-    size = len(brief.encode())
-    if size >= LAUNCH_ARGUMENT_CAP:
-        raise BriefTooLarge(
-            f"brief is {size} bytes; one claude launch argument holds at most {LAUNCH_ARGUMENT_CAP - 1}"
-        )
+    too_large = _claude_cloud_exec.brief_too_large(brief)
+    if too_large is not None:
+        raise BriefTooLarge(too_large)
 
 
 def _sanitize_diagnostic(text: str) -> str:
@@ -818,6 +816,7 @@ class _Started:
     checkout: str
     config_dir: str
     pool_member: str | None = None
+    adopted: bool = False
 
 
 def _started(proc: subprocess.CompletedProcess[str], checkout: str, config_dir: str) -> _Started:
@@ -957,7 +956,12 @@ def _helper_no_account(_label: str, _reply: Mapping[str, object]) -> Exception:
     return _NoEligibleAccount()
 
 
+def _helper_brief_too_large(_label: str, reply: Mapping[str, object]) -> Exception:
+    return BriefTooLarge(_reply_error(reply))
+
+
 _HELPER_FAILURES: dict[str, Callable[[str, Mapping[str, object]], Exception]] = {
+    "brief_too_large": _helper_brief_too_large,
     "no_account": _helper_no_account,
     "trust_prompt": _helper_trust_prompt,
     "timeout": _helper_outage,
@@ -1388,7 +1392,7 @@ class ClaudeCloudRunner:
                         _write_json_atomic(session_marker, _without_pool_member(session))
                         _write_json_atomic(self._lane_marker(lane_id), _without_pool_member(saved))
                         member = None
-                return Launched(agent_id=agent_id, url=url, served_by=member if observing else None)
+                return Launched(agent_id=agent_id, url=url, served_by=member if observing else None, adopted=True)
         sessions_dir = self._sessions_dir()
         if sessions_dir.is_dir():
             for marker in sorted(sessions_dir.glob("*.json")):
@@ -1400,7 +1404,7 @@ class ClaudeCloudRunner:
                 if isinstance(agent_id, str) and isinstance(url, str) and agent_id and url:
                     if not observing:
                         record = _without_pool_member(record)
-                    adopted = Launched(agent_id=agent_id, url=url, served_by=_pool_member(record))
+                    adopted = Launched(agent_id=agent_id, url=url, served_by=_pool_member(record), adopted=True)
                     _write_json_atomic(self._lane_marker(lane_id), _lane_record(record))
                     return adopted
         return None
@@ -1433,26 +1437,28 @@ class ClaudeCloudRunner:
 
     def launch(self, lane: Lane) -> Launched:
         if lane.lane_id in self._by_lane:
-            return self._by_lane[lane.lane_id]
+            return replace(self._by_lane[lane.lane_id], adopted=True)
 
         with self._lock(self._lane_lock(lane.lane_id)):
             if lane.lane_id in self._by_lane:
-                return self._by_lane[lane.lane_id]
+                return replace(self._by_lane[lane.lane_id], adopted=True)
             saved = self._saved_lane(lane.lane_id)
             if saved is not None:
                 self._by_lane[lane.lane_id] = saved
                 return saved
 
-            check_brief(lane.brief)
+            helper = self._helper()
+            # The helper consults its launch receipt before it refuses an oversized brief.
+            if helper is None:
+                check_brief(lane.brief)
             remote_url = self._validate_lane(lane)
             accounts = self._resolve_environment(lane)
             labels = self._observed_labels(lane, accounts)
-            helper = self._helper()
             if helper is None:
                 started = self._local_launch(lane, remote_url, accounts, labels)
             else:
                 started = self._remote_launch(helper, lane, remote_url, accounts, labels)
-            launched = replace(started.launched, served_by=started.pool_member)
+            launched = replace(started.launched, served_by=started.pool_member, adopted=started.adopted)
             self._persist_markers(
                 lane,
                 launched,
@@ -1570,7 +1576,9 @@ class ClaudeCloudRunner:
             proc, _reply_text(reply, "checkout"), launch_config_dir if isinstance(launch_config_dir, str) else ""
         )
         member = reply.get("member")
-        return replace(started, pool_member=member if member in labels.values() else None)
+        return replace(
+            started, pool_member=member if member in labels.values() else None, adopted=reply.get("adopted") is True
+        )
 
     def status(self, agent_id: str) -> AgentStatus:
         """Return the locally recorded session state.
