@@ -240,6 +240,8 @@ def observe_stop_reply(
     progress: LaneProgress,
     attempt: Attempt,
     reply: StopReply,
+    *,
+    repeat: bool = False,
 ) -> LaneProgress:
     if attempt != progress.attempt:
         return progress
@@ -250,9 +252,11 @@ def observe_stop_reply(
         return progress
     if reply.reply_class in CONFIRMED_STOP_REPLY_CLASSES:
         return replace(progress, stop=reply)
-    if reply.reply_class == "unknown" and existing is not None and existing.reply_class == "refused":
+    if existing is None:
+        return replace(progress, stop=reply)
+    if reply.reply_class == "unknown" and existing.reply_class == "refused":
         return progress
-    if existing == reply:
+    if reply.reply_class == existing.reply_class and (repeat or reply.observed_at <= existing.observed_at):
         return progress
     return replace(progress, stop=reply)
 
@@ -596,6 +600,7 @@ class ProgressRecorder:
         attempt: Attempt,
         reply: StopReply,
         *,
+        repeat: bool = False,
         activity_observable: bool = True,
         observer: ObserverState | None = "available",
         launch_called_at: float | None = None,
@@ -613,7 +618,7 @@ class ProgressRecorder:
             started_at=started_at,
             agent_id=agent_id,
         )
-        updated = observe_stop_reply(seeded, attempt, reply)
+        updated = observe_stop_reply(seeded, attempt, reply, repeat=repeat)
         if _changed(disk, updated):
             self.save(updated)
         return updated

@@ -1554,13 +1554,14 @@ class QaWorker:
     def _record_stop_reply(self, row: LaneRow, before: StopReply | None, after: StopReply | None) -> None:
         if after is None:
             return
-        reply = after if after == before else StopReply(after.reply_class, self.queue.now())
-        self._progress(row, stop_reply=reply)
+        repeat = after == before
+        reply = after if repeat else StopReply(after.reply_class, self.queue.now())
+        self._progress(row, stop_reply=reply, stop_reply_repeat=repeat)
 
     def _progress(
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
         *, unavailable: bool = False, pool_member: str | None = None,
-        stop_reply: StopReply | None = None,
+        stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1577,8 +1578,9 @@ class QaWorker:
                 observer = "available" if collecting else "unavailable"
                 if stop_reply is not None:
                     result = recorder.record_stop_reply(
-                        attempt, stop_reply, activity_observable=observable, observer=observer,
-                        launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
+                        attempt, stop_reply, repeat=stop_reply_repeat, activity_observable=observable,
+                        observer=observer, launch_called_at=row.launch_called_at,
+                        started_at=row.started_at, agent_id=row.agent_id,
                     )
                 elif unavailable or (milestone is None and not collecting):
                     result = recorder.mark_unavailable(
