@@ -92,9 +92,11 @@ unreconciled, and counts retries and base-check lanes apart from new assignments
 Without allocation the first configured runner stays primary.
 
 [Mixed QA staging](../docs/architecture/qa-mixed-policy.md) combines a saved routing
-snapshot with an explicit project opt-in for an in-memory preview. The
-[policy tests](../tests/test_qa_mixed_policy.py) show how a missing provider blocks
-the proposal and a later save invalidates it. Dispatch still uses the project configuration.
+snapshot with an explicit project opt-in for an in-memory preview. A missing provider
+blocks the proposal and a later save invalidates it. For each policy version, the
+[preview](../lib/qa_mixed_policy.py) draws once per repository and ticket. Its
+[distribution tests](../tests/test_qa_mixed_policy.py) count lanes, retries and later
+heads of one ticket as a single observation. Dispatch still uses the project configuration.
 
 ## Manual QA trials
 

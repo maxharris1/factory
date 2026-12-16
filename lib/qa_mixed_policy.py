@@ -12,7 +12,7 @@ from typing import TypeVar
 from lib import routing_settings
 from lib.factory_md import QaConfig, QaRunner
 from lib.project_identity import InvalidRepoError, normalize_repo
-from lib.qa_runner_policy import MAX_REVISION, MAX_TOKEN_LENGTH
+from lib.qa_runner_policy import MAX_RECORD_LENGTH, MAX_REVISION, MAX_TOKEN_LENGTH, assignment_unit
 from lib.role_router import RoutingConfig, ShareTable, central_pool, family_for
 from lib.schema import EFFORTS, MODEL_TOKEN
 
@@ -101,6 +101,64 @@ class StagedAllocationCandidate:
     @property
     def allowed_environments(self) -> Mapping[str, str]:
         return self.opt_in.allowed_environments
+
+    def to_record(self) -> dict:
+        return json.loads(json.dumps(self, default=_json_value, allow_nan=False))
+
+    @classmethod
+    def from_record(cls, record: Mapping) -> StagedAllocationCandidate:
+        values = dict(record)
+        values["opt_in"] = ProjectMixOptIn(**record["opt_in"])
+        weights = sorted(record["weights"], key=lambda pair: MIXED_QA_RUNNERS.index(pair[0]))
+        profiles = sorted(record["profiles"], key=lambda p: MIXED_QA_RUNNERS.index(p["provider"]))
+        values["weights"] = tuple((name, weight) for name, weight in weights)
+        values["profiles"] = tuple(QaProfile(**p) for p in profiles)
+        candidate = cls(**values)
+        version, _ = _policy_identity(
+            candidate.saved_version, candidate.opt_in, candidate.weights, candidate.profiles,
+            candidate.gate, candidate.visual_hold,
+        )
+        if version != candidate.policy_version:
+            raise ValueError("Mixed QA record differs from its policy version")
+        return candidate
+
+
+@dataclass(frozen=True)
+class MixedQaDecision:
+    unit: str
+    policy_version: str
+    assignment_id: str
+    draw: int
+    requested: tuple[tuple[str, int], ...]
+    selected: str
+    environment: str
+    model: str
+    effort: str
+    fallbacks: tuple[str, ...]
+
+    def record(self) -> dict:
+        record = {
+            "unit": self.unit,
+            "policy_version": self.policy_version,
+            "assignment_id": self.assignment_id,
+            "draw": f"{self.draw:016x}",
+            "requested": [{"runner": name, "weight": weight} for name, weight in self.requested],
+            "selected": {
+                "runner": self.selected, "environment": self.environment, "model": self.model, "effort": self.effort,
+            },
+            "fallbacks": list(self.fallbacks),
+        }
+        if len(json.dumps(record, allow_nan=False)) > MAX_RECORD_LENGTH:
+            raise ValueError(f"Mixed QA record exceeds {MAX_RECORD_LENGTH} characters")
+        return record
+
+
+@dataclass(frozen=True)
+class PreviewDistribution:
+    total: int
+    requested: tuple[tuple[str, int], ...]
+    counts: tuple[tuple[str, int], ...]
+    observed: tuple[tuple[str, float], ...]
 
 
 @dataclass(frozen=True)
@@ -203,6 +261,15 @@ def _digest(*values: object) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _policy_identity(
+    version: int, project: ProjectMixOptIn, weights: tuple[tuple[str, int], ...],
+    profiles: tuple[QaProfile, ...], gate: str, visual_hold: bool,
+) -> tuple[str, str]:
+    revision = project.policy_revision
+    policy = _digest(version, revision, weights, profiles, project.allowed_environments, gate, visual_hold)
+    return f"{MIXED_POLICY_SCHEME}:s{version}:r{revision}:{policy[:16]}", policy
+
+
 def stage_mixed_allocation(
     *,
     repo: str,
@@ -255,8 +322,7 @@ def stage_mixed_allocation(
     weights = tuple((name, shares[name]) for name in MIXED_QA_RUNNERS)
     profiles = tuple(replace(pool[name], provider=name) for name in MIXED_QA_RUNNERS)
     project = replace(opt_in, allowed_environments=environments)
-    policy = _digest(version, revision, weights, profiles, environments, qa.gate, qa.visual_hold)
-    policy_version = f"{MIXED_POLICY_SCHEME}:s{version}:r{revision}:{policy[:16]}"
+    policy_version, policy = _policy_identity(version, project, weights, profiles, qa.gate, qa.visual_hold)
     receipts = {name: replace(r, provider=name) for name, r in ready.items()}
     fingerprint = _digest(repo, policy_version, policy, project, qa, off, receipts)
     candidate = StagedAllocationCandidate(
@@ -279,3 +345,56 @@ def verify_candidate(
         return CandidateVerification(True, ())
     changed = PolicyRefusal("inputs_changed", "candidate", None, "Stage a fresh proposal")
     return CandidateVerification(False, (changed, *current.refusals))
+
+
+def _select_from_draw(draw: int, weights: tuple[tuple[str, int], ...]) -> str:
+    scaled = draw * sum(weight for _, weight in weights)
+    cumulative = 0
+    for runner, weight in weights:
+        cumulative += weight
+        if scaled < cumulative * (1 << 64):
+            return runner
+    raise ValueError("Weights did not cover the 64-bit draw")
+
+
+def _candidate_unit(candidate: StagedAllocationCandidate, repo: str, ticket: str) -> str:
+    unit = assignment_unit(repo, ticket)
+    if unit.partition("#")[0] != candidate.repo:
+        raise ValueError("Repository differs from staged project")
+    return unit
+
+
+def _decide(candidate: StagedAllocationCandidate, unit: str) -> MixedQaDecision:
+    key = f"{candidate.policy_version}\x1f{unit}"
+    digest = hashlib.sha256(f"{MIXED_POLICY_SCHEME}\x1f{key}".encode()).digest()
+    draw = int.from_bytes(digest[:8], "big")
+    selected = _select_from_draw(draw, candidate.weights)
+    profile = next(p for p in candidate.profiles if p.provider == selected)
+    return MixedQaDecision(
+        unit=unit,
+        policy_version=candidate.policy_version,
+        assignment_id=hashlib.sha256(key.encode()).hexdigest()[:16],
+        draw=draw,
+        requested=candidate.weights,
+        selected=selected,
+        environment=candidate.allowed_environments[selected],
+        model=profile.model,
+        effort=profile.effort,
+        fallbacks=tuple(name for name in MIXED_QA_RUNNERS if name != selected),
+    )
+
+
+def decide_mixed_qa_runner(candidate: StagedAllocationCandidate, repo: str, ticket: str) -> MixedQaDecision:
+    return _decide(candidate, _candidate_unit(candidate, repo, ticket))
+
+
+def preview_distribution(
+    candidate: StagedAllocationCandidate, tickets: Iterable[tuple[str, str]],
+) -> PreviewDistribution:
+    units = {_candidate_unit(candidate, repo, ticket) for repo, ticket in tickets}
+    counts = dict.fromkeys(MIXED_QA_RUNNERS, 0)
+    for unit in units:
+        counts[_decide(candidate, unit).selected] += 1
+    total = len(units)
+    observed = tuple((name, count * 100 / total if total else 0.0) for name, count in counts.items())
+    return PreviewDistribution(total, candidate.weights, tuple(counts.items()), observed)
