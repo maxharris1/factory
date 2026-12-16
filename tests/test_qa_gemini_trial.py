@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -7,18 +8,21 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from lib import qa_fixture_db
+from lib import qa_capabilities as caps, qa_evidence, qa_fixture_db, qa_storage, qa_trial_readiness
+from lib.factory_md import QaConfig, QaLane, QaRunner
 from lib.harnesses.gemini import AUTH_OVERRIDES
 from lib.qa_runners import Lane, LaunchFailed, RunnerOutage, registered
 from lib.qa_runners.gemini_trial import (
     ENV_ALLOWLIST,
     NEON_LOW,
+    ArmOutcome,
     GeminiTrialRunner,
     Invocation,
     PollResult,
@@ -835,3 +839,240 @@ def test_neon_2_stop_skips_unsafe_stream(trial_runner, tmp_path, kind):
     assert result.outcome == "completed"
     assert result.reported_model is None
     assert result.refusals == ("model-substituted",)
+
+
+def _qa_config() -> QaConfig:
+    return QaConfig(
+        runners=(QaRunner("local-docker", "qa-local"),),
+        lane=QaLane(boot="make boot", base_url="http://127.0.0.1:3000", doctor=("curl -sf /healthz",)),
+        profile="full-stack",
+        fixtures_load="make seed",
+    )
+
+
+def _recorded_stream(*events: dict[str, object]) -> bytes:
+    return ("\n".join(json.dumps(event) for event in events) + "\n").encode("utf-8")
+
+
+def _recorded_observations() -> bytes:
+    records: list[dict[str, object]] = [
+        {"kind": "probe", "capability": capability, "ok": True, "detail": "ok"}
+        for capability in (caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS)
+    ]
+    records.append(
+        {
+            "kind": "browser",
+            "action": "navigate",
+            "expected": [{"kind": "navigation", "method": "GET", "status": 200}],
+            "observed": [{"kind": "navigation", "method": "GET", "resource_type": "document", "status": 200, "at_ms": 12}],
+            "instrumentation": {
+                "response": caps.MEASURED,
+                "requestfailed": caps.MEASURED,
+                "console": caps.MEASURED,
+                "weberror": caps.MEASURED,
+            },
+            "truncated": False,
+            "duration_ms": 25,
+            "viewport": {"width": 1280, "height": 720},
+        }
+    )
+    records.append({"kind": "done"})
+    return ("\n".join(json.dumps(record) for record in records) + "\n").encode("utf-8")
+
+
+def _launch_and_record(
+    trial_runner,
+    *,
+    include_observations: bool = True,
+    stream_events: tuple[dict[str, object], ...] = (
+        {"event": "init", "init": {"model": NEON_LOW}},
+        {"event": "result", "result": {"status": "SUCCESS"}},
+    ),
+):
+    create, transport, ws = trial_runner
+    runner = create()
+    lane = _lane()
+    agent_id = runner.launch(lane).agent_id
+    stream_bytes = _recorded_stream(*stream_events)
+    (ws.evidence / "stream.jsonl").write_bytes(stream_bytes)
+    obs_bytes = _recorded_observations() if include_observations else None
+    if obs_bytes is not None:
+        (ws.evidence / "observations.jsonl").write_bytes(obs_bytes)
+    transport.poll_state = "exited"
+    assert runner.status(agent_id) == "ended"
+    return create, runner, transport, ws, agent_id, stream_bytes, obs_bytes
+
+
+def test_neon_3_collect_outcome_from_recorded_worker(trial_runner, tmp_path: Path) -> None:
+    create, runner, transport, ws, agent_id, stream_bytes, obs_bytes = _launch_and_record(trial_runner)
+    assert obs_bytes is not None
+    out_dir = tmp_path / "collected"
+
+    outcome = runner.collect(agent_id, qa=_qa_config(), run_id="run-neon-3", lane_no=1, out_dir=out_dir)
+
+    assert isinstance(outcome, ArmOutcome)
+    assert outcome.provider == "gemini-trial"
+    assert (outcome.agent_id, outcome.lane_id, outcome.run_id) == (agent_id, _lane().lane_id, "run-neon-3")
+    assert outcome.nonce == transport.starts[-1]
+    assert outcome.origin == "rehearsal"
+    assert outcome.result_status == "SUCCESS"
+    assert outcome.attempt.outcome == "completed"
+    assert outcome.attempt.returncode == 0
+    assert outcome.attempt.reported_model == NEON_LOW
+    assert outcome.attempt.refusals == ()
+    assert outcome.attempt.state == "torn-down" and outcome.attempt.torn_down is True
+
+    assert outcome.observations.complete is True
+    assert all(cap.status == caps.MEASURED for cap in outcome.observations.capabilities)
+    assert len(outcome.observations.browser) == 1
+    assert outcome.env_manifest["origin"] == "rehearsal"
+    assert outcome.env_manifest["complete"] is True
+    assert outcome.env_manifest["parity"] is True
+
+    assert outcome.evidence_dir == out_dir
+    assert outcome.result_path == out_dir / qa_storage.RESULT_NAME
+    assert outcome.bundle_path == out_dir / qa_storage.BUNDLE_NAME
+    result_doc = json.loads(outcome.result_path.read_text(encoding="utf-8"))
+    assert result_doc["run_id"] == "run-neon-3"
+    assert result_doc["lane"] == 1
+    assert result_doc["commit"] == ws.revision
+    assert result_doc["nonce"] == outcome.nonce
+    assert result_doc["provider"] == "gemini-trial"
+    assert result_doc["origin"] == "rehearsal"
+    assert result_doc["artifacts"] == [
+        {
+            "path": "observations.jsonl",
+            "sha256": hashlib.sha256(obs_bytes).hexdigest(),
+            "size": len(obs_bytes),
+        },
+        {
+            "path": "stream.jsonl",
+            "sha256": hashlib.sha256(stream_bytes).hexdigest(),
+            "size": len(stream_bytes),
+        },
+    ]
+    manifest_doc = json.loads((out_dir / qa_evidence.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest_doc["run_id"] == "run-neon-3"
+    assert manifest_doc["commit"] == ws.revision
+    assert manifest_doc["files"] == result_doc["artifacts"]
+    with tarfile.open(outcome.bundle_path, "r:gz") as tar:
+        assert sorted(tar.getnames()) == ["observations.jsonl", "stream.jsonl"]
+
+    assert not ws.worker_root.exists()
+    assert create().collect_result(agent_id).state == "torn-down"
+
+    with pytest.raises(LaunchFailed, match="evidence-root-reused"):
+        runner.collect(agent_id, qa=_qa_config(), run_id="run-neon-3", lane_no=1, out_dir=out_dir)
+
+    second_out = tmp_path / "collected-after-teardown"
+    after_teardown = runner.collect(agent_id, qa=_qa_config(), run_id="run-neon-3", lane_no=1, out_dir=second_out)
+    assert after_teardown.observations.complete is False
+    assert after_teardown.result_status is None
+    assert json.loads(after_teardown.result_path.read_text(encoding="utf-8"))["artifacts"] == []
+
+
+def test_neon_3_collect_missing_observations_and_unsafe_out_dir(trial_runner, tmp_path: Path) -> None:
+    _, runner, _, ws, agent_id, _, _ = _launch_and_record(trial_runner, include_observations=False)
+
+    with pytest.raises(LaunchFailed, match="isolation-missing"):
+        runner.collect(agent_id, qa=_qa_config(), run_id="run-missing-obs", lane_no=1, out_dir=ws.worker_root / "out")
+    assert ws.worker_root.exists()
+
+    out_dir = tmp_path / "collected-no-obs"
+    outcome = runner.collect(agent_id, qa=_qa_config(), run_id="run-missing-obs", lane_no=1, out_dir=out_dir)
+    assert outcome.observations.complete is False
+    assert outcome.env_manifest["complete"] is False
+    assert not ws.worker_root.exists()
+
+
+@pytest.mark.parametrize("bad_entry", ["symlink", "reserved"])
+def test_neon_3_collect_refuses_unsafe_evidence_entries(trial_runner, tmp_path: Path, bad_entry: str) -> None:
+    _, runner, _, ws, agent_id, _, _ = _launch_and_record(trial_runner)
+    if bad_entry == "symlink":
+        secret = tmp_path / "outside-secret.txt"
+        secret.write_text("secret\n", encoding="utf-8")
+        (ws.evidence / "leak.txt").symlink_to(secret)
+    else:
+        (ws.evidence / qa_storage.RESULT_NAME).write_text("{}", encoding="utf-8")
+
+    out_dir = tmp_path / f"out-{bad_entry}"
+    with pytest.raises(RunnerOutage, match="isolation-missing"):
+        runner.collect(agent_id, qa=_qa_config(), run_id="run-unsafe", lane_no=1, out_dir=out_dir)
+    assert not out_dir.exists()
+
+
+def test_neon_3_synthetic_evidence_cannot_qualify_live(trial_runner, tmp_path: Path) -> None:
+    create, runner, _, _, agent_id, _, _ = _launch_and_record(trial_runner)
+    outcome = runner.collect(agent_id, qa=_qa_config(), run_id="run-rehearsal", lane_no=1, out_dir=tmp_path / "out")
+
+    refusals = qa_trial_readiness._check_origin(outcome, "gemini-trial", "live")
+    pairs = {(refusal.code, refusal.field) for refusal in refusals}
+    assert ("simulated_or_unknown_receipt", "origin") in pairs
+    assert ("simulated_or_unknown_receipt", "env_manifest.origin") in pairs
+
+    with pytest.raises(LaunchFailed, match="live-not-authorized"):
+        create(live=True).launch(replace(_lane(), lane_id="qa-live-check"))
+
+
+@pytest.mark.parametrize("case", ["answer-key-copy", "peer-inside-worker", "outside-ancestor"])
+def test_neon_3_answer_key_or_peer_inside_worker_refuses(trial_env: dict[str, object], case: str) -> None:
+    tmp_path: Path = trial_env["tmp_path"]
+    ws: TrialWorkspace = trial_env["ws"]
+    caller_env: dict[str, str] = trial_env["caller_env"]
+    record_path: Path = trial_env["record_path"]
+
+    answer_key = tmp_path / "answer-key.json"
+    answer_key.write_text('{"answer": "redacted-defect-id"}\n', encoding="utf-8")
+
+    if case == "answer-key-copy":
+        ws.evidence.mkdir(parents=True, exist_ok=True)
+        (ws.evidence / "copied-key.json").write_bytes(answer_key.read_bytes())
+        bad_ws = replace(ws, outside=(answer_key,))
+    elif case == "peer-inside-worker":
+        peer_dir = ws.worker_root / "peer-evidence"
+        peer_dir.mkdir(parents=True, exist_ok=True)
+        (peer_dir / "result.json").write_text('{"peer": true}\n', encoding="utf-8")
+        bad_ws = replace(ws, outside=(peer_dir,))
+    else:
+        bad_ws = replace(ws, outside=(ws.worker_root.parent,))
+
+    transport = FakeTransport()
+    runner = GeminiTrialRunner(
+        bad_ws,
+        transport,
+        tmp_path / f"attempts-{case}",
+        clock=lambda: transport.now,
+        timeout_seconds=10,
+        environ=caller_env,
+    )
+    with pytest.raises(LaunchFailed, match="blinding-violation"):
+        runner.launch(_lane())
+    assert transport.starts == []
+
+    arm_run = run_arm(bad_ws, _lane(), environ=caller_env)
+    assert "blinding-violation" in arm_run.refusals
+    assert (arm_run.returncode, arm_run.reported_model, arm_run.stream_path) == (None, None, None)
+    assert not record_path.exists()
+
+
+def test_neon_3_answer_key_outside_worker_allows_launch(trial_env: dict[str, object]) -> None:
+    tmp_path: Path = trial_env["tmp_path"]
+    ws: TrialWorkspace = trial_env["ws"]
+    caller_env: dict[str, str] = trial_env["caller_env"]
+
+    answer_key = tmp_path / "answer-key.json"
+    answer_key.write_text('{"answer": "redacted-defect-id"}\n', encoding="utf-8")
+    clean_ws = replace(ws, outside=(answer_key,))
+
+    transport = FakeTransport()
+    runner = GeminiTrialRunner(
+        clean_ws,
+        transport,
+        tmp_path / "attempts-control",
+        clock=lambda: transport.now,
+        timeout_seconds=10,
+        environ=caller_env,
+    )
+    launched = runner.launch(_lane())
+    assert launched.adopted is False
+    assert len(transport.starts) == 1

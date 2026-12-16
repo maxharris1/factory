@@ -17,15 +17,28 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, get_args
 
-from lib import exposure
-from lib.qa_env_manifest import overlaps_production_state, production_state_dirs
+from lib import exposure, qa_capabilities, qa_evidence, qa_storage
+from lib.factory_md import QaConfig
+from lib.qa_env_manifest import (
+    ClaimRequirement,
+    ScratchResources,
+    build_manifest,
+    overlaps_production_state,
+    production_state_dirs,
+    scope_for_lane,
+    valid_scratch_path,
+)
+from lib.qa_observations import Observations, ProbeJob, read_observations
 from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage
+from lib.qa_runners.local_docker import write_lane_evidence
 
 PROVIDER = "gemini-trial"
+_OBSERVATION_RUNNER = "local-docker"
+_RESERVED_EVIDENCE_FILES = frozenset({qa_storage.RESULT_NAME, qa_storage.BUNDLE_NAME, qa_evidence.MANIFEST_NAME})
 MAX_TIMEOUT_SECONDS = 1800
 _AGENT_ID_RE = re.compile(r"^gemini-trial-([0-9a-f]{24})$")
 NEON_LOW = "gemini-4-neon-low"
@@ -56,6 +69,7 @@ class TrialWorkspace:
     client: Path
     browser: Path
     reset_fixture: Callable[[], None]
+    outside: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.client.is_absolute():
@@ -333,6 +347,90 @@ def _checkout_immutable(checkout: Path, revision: str) -> bool:
     return status == ""
 
 
+def _path_forms(path: Path) -> tuple[Path, Path]:
+    abs_path = Path(os.path.abspath(path))
+    try:
+        return abs_path, path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return abs_path, abs_path
+
+
+def _sha256_file(path: Path, *, nofollow: bool = False) -> str:
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | (os.O_NOFOLLOW if nofollow else 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"not a regular file: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return digest.hexdigest()
+
+
+def _outside_hashes(paths: tuple[Path, ...]) -> set[str]:
+    hashes: set[str] = set()
+    for root in paths:
+        if not os.path.lexists(root):
+            continue
+        st = root.stat()
+        if stat.S_ISREG(st.st_mode):
+            hashes.add(_sha256_file(root))
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(entry_stat.st_mode):
+                        hashes.add(_sha256_file(Path(entry.path), nofollow=True))
+                    elif stat.S_ISDIR(entry_stat.st_mode):
+                        stack.append(Path(entry.path))
+    return hashes
+
+
+def _blinding_violation(ws: TrialWorkspace) -> bool:
+    if not ws.outside:
+        return False
+    worker_forms = _path_forms(ws.worker_root)
+    outside_forms = [form for path in ws.outside for form in _path_forms(path)]
+    if any(_overlap(w, o) for w in worker_forms for o in outside_forms):
+        return True
+    if not os.path.lexists(ws.worker_root):
+        return False
+    try:
+        forbidden = _outside_hashes(ws.outside)
+        root_stat = ws.worker_root.lstat()
+        if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+            return False
+        stack = [ws.worker_root]
+        while stack:
+            current = stack.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    entry_path = Path(entry.path)
+                    if stat.S_ISLNK(entry_stat.st_mode):
+                        target = entry_path.resolve(strict=False)
+                        if any(_overlap(target, o) for o in outside_forms):
+                            return True
+                    elif stat.S_ISREG(entry_stat.st_mode):
+                        if forbidden and _sha256_file(entry_path, nofollow=True) in forbidden:
+                            return True
+                    elif stat.S_ISDIR(entry_stat.st_mode):
+                        stack.append(entry_path)
+    except OSError:
+        return True
+    return False
+
+
 def preflight(ws: TrialWorkspace, lane: Lane, environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
     env = os.environ if environ is None else environ
     refusals: list[str] = []
@@ -342,11 +440,30 @@ def preflight(ws: TrialWorkspace, lane: Lane, environ: Mapping[str, str] | None 
         refusals.append("browser-absent")
     if not (_worker_isolated(ws, env) and _checkout_immutable(ws.checkout, ws.revision)):
         refusals.append("isolation-missing")
+    if _blinding_violation(ws):
+        refusals.append("blinding-violation")
     try:
         ws.reset_fixture()
     except Exception:
         refusals.append("fixture-reset-failed")
     return tuple(refusals)
+
+
+def _result_status(raw: bytes) -> str | None:
+    status: str | None = None
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("event") != "result":
+            continue
+        payload = event.get("result")
+        raw_status = payload.get("status") if isinstance(payload, dict) else None
+        status = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else None
+    return status
 
 
 def _reported_model(stream_path: Path) -> str | None:
@@ -496,6 +613,23 @@ class AttemptResult:
     torn_down: bool
 
 
+@dataclass(frozen=True)
+class ArmOutcome:
+    provider: str
+    agent_id: str
+    lane_id: str
+    run_id: str
+    nonce: str
+    origin: Literal["rehearsal"]
+    attempt: AttemptResult
+    result_status: str | None
+    observations: Observations
+    evidence_dir: Path
+    result_path: Path
+    bundle_path: Path
+    env_manifest: Mapping[str, object]
+
+
 @dataclass
 class _Attempt:
     lane_id: str
@@ -511,6 +645,7 @@ class _Attempt:
     outcome: Outcome | None = None
     returncode: int | None = None
     reported_model: str | None = None
+    revision: str | None = None
 
     @property
     def filename(self) -> str:
@@ -556,11 +691,56 @@ class _Attempt:
             and self.started_at < self.deadline_at <= self.started_at + MAX_TIMEOUT_SECONDS
             and (self.returncode is None or self.outcome == "completed" and type(self.returncode) is int)
             and (self.reported_model is None or exposure.reported_model(self.reported_model) is not None)
+            and (self.revision is None or isinstance(self.revision, str) and _REVISION_RE.fullmatch(self.revision) is not None)
         )
 
 
 def _overlap(a: Path, b: Path) -> bool:
     return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _read_evidence_files(root: Path) -> dict[str, bytes]:
+    evidence_dir = root / "evidence"
+    if not os.path.lexists(evidence_dir):
+        return {}
+    try:
+        st = evidence_dir.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RunnerOutage("isolation-missing")
+        resolved_evidence = evidence_dir.resolve(strict=True)
+        if resolved_evidence != root.resolve(strict=True) / "evidence":
+            raise RunnerOutage("isolation-missing")
+    except OSError as exc:
+        raise RunnerOutage("isolation-missing") from exc
+
+    files: dict[str, bytes] = {}
+    stack = [evidence_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    entry_path = Path(entry.path)
+                    if stat.S_ISLNK(entry_stat.st_mode):
+                        raise RunnerOutage("isolation-missing")
+                    if stat.S_ISDIR(entry_stat.st_mode):
+                        if not entry_path.resolve(strict=True).is_relative_to(resolved_evidence):
+                            raise RunnerOutage("isolation-missing")
+                        stack.append(entry_path)
+                    elif stat.S_ISREG(entry_stat.st_mode):
+                        rel = entry_path.relative_to(evidence_dir)
+                        rel_posix = rel.as_posix()
+                        if rel_posix in _RESERVED_EVIDENCE_FILES:
+                            raise RunnerOutage("isolation-missing")
+                        expected = resolved_evidence / rel
+                        with _open_isolated_file(entry_path, expected, write=False) as handle:
+                            files[rel_posix] = handle.read()
+                    else:
+                        raise RunnerOutage("isolation-missing")
+        except OSError as exc:
+            raise RunnerOutage("isolation-missing") from exc
+    return files
 
 
 def _remove_worker_tree(root: str) -> None:
@@ -603,10 +783,13 @@ class GeminiTrialRunner:
         attempts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def _safe_root(self, path: Path) -> bool:
-        return (
-            _is_clean_absolute(path) and path.resolve() == path
-            and not _overlaps_forbidden(path, _forbidden_profile_dirs(self.env), production_state_dirs(self.env, None))
-        )
+        try:
+            return (
+                _is_clean_absolute(path) and path.resolve() == path
+                and not _overlaps_forbidden(path, _forbidden_profile_dirs(self.env), production_state_dirs(self.env, None))
+            )
+        except (OSError, RuntimeError):
+            return False
 
     def _read_records(self, directory: int) -> dict[str, _Attempt]:
         records = {}
@@ -696,7 +879,7 @@ class GeminiTrialRunner:
             now = self.clock()
             rec = _Attempt(
                 lane.lane_id, f"{PROVIDER}-{nonce}", nonce, str(root), st.st_dev, st.st_ino,
-                now, now + self.timeout, "reserved",
+                now, now + self.timeout, "reserved", revision=ws.revision,
             )
             rec.save(directory)
             try:
@@ -791,22 +974,141 @@ class GeminiTrialRunner:
         rec.state = "torn-down"
         rec.save(directory)
 
+    def _result(self, directory: int, rec: _Attempt) -> AttemptResult:
+        status = self._status(directory, rec)
+        if rec.state != "torn-down":
+            self._snapshot(rec)
+            if status == "running":
+                if rec.reported_model in (None, NEON_LOW):
+                    raise RunnerOutage("attempt-running")
+                self._stop_record(directory, rec, "cancelled")
+            else:
+                rec.save(directory)
+        assert rec.outcome is not None
+        substituted = rec.reported_model != NEON_LOW and (
+            rec.outcome == "completed" or rec.reported_model is not None
+        )
+        return AttemptResult(
+            rec.agent_id, rec.lane_id, rec.nonce, rec.state, rec.outcome, rec.returncode, rec.reported_model,
+            ("model-substituted",) if substituted else (), rec.stream, rec.state == "torn-down",
+        )
+
     def collect_result(self, agent_id: str) -> AttemptResult:
         with self._resolve_record(agent_id) as (directory, rec):
-            status = self._status(directory, rec)
-            if rec.state != "torn-down":
-                self._snapshot(rec)
-                if status == "running":
-                    if rec.reported_model in (None, NEON_LOW):
-                        raise RunnerOutage("attempt-running")
-                    self._stop_record(directory, rec, "cancelled")
-                else:
-                    rec.save(directory)
-            assert rec.outcome is not None
-            substituted = rec.reported_model != NEON_LOW and (
-                rec.outcome == "completed" or rec.reported_model is not None
+            return self._result(directory, rec)
+
+    def _validate_out_dir(self, out_dir: Path, rec: _Attempt, records: Mapping[str, _Attempt]) -> Path:
+        dest = Path(out_dir)
+        out_forms = _path_forms(dest)
+        forbidden = [
+            *_path_forms(Path(rec.worker_root)),
+            *_path_forms(self.directory),
+            *(
+                form
+                for other in records.values()
+                if other.agent_id != rec.agent_id and other.state != "torn-down"
+                for form in _path_forms(Path(other.worker_root))
+            ),
+        ]
+        if not self._safe_root(dest) or any(_overlap(o, f) for o in out_forms for f in forbidden):
+            raise LaunchFailed("isolation-missing")
+        try:
+            if os.path.lexists(dest):
+                st = dest.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    raise LaunchFailed("isolation-missing")
+                if not stat.S_ISDIR(st.st_mode) or any(dest.iterdir()):
+                    raise LaunchFailed("evidence-root-reused")
+        except OSError as exc:
+            raise LaunchFailed("isolation-missing") from exc
+        return dest
+
+    def _build_env_manifest(
+        self,
+        job: ProbeJob,
+        observations: Observations,
+        out_dir: Path,
+        worker_root: Path,
+    ) -> dict[str, object]:
+        claims = (ClaimRequirement(PROVIDER, job.probes),) if job.probes else ()
+        scratch_paths = tuple(
+            str(path) for path in (worker_root, out_dir) if valid_scratch_path(str(path), job.lane)
+        )
+        if not scratch_paths:
+            scoped_path = out_dir / job.lane
+            if valid_scratch_path(str(scoped_path), job.lane):
+                scratch_paths = (str(scoped_path),)
+        if scratch_paths:
+            manifest = build_manifest(
+                job,
+                observations,
+                claims,
+                origin="rehearsal",
+                scratch=ScratchResources(job.lane, job.run_id, scratch_paths),
             )
-            return AttemptResult(
-                agent_id, rec.lane_id, rec.nonce, rec.state, rec.outcome, rec.returncode, rec.reported_model,
-                ("model-substituted",) if substituted else (), rec.stream, rec.state == "torn-down",
+            return scope_for_lane(
+                manifest,
+                lane=job.lane,
+                run_id=job.run_id,
+                runner=_OBSERVATION_RUNNER,
+                origin="rehearsal",
+                env=self.env,
+            ).receipt()
+        return build_manifest(job, observations, claims, origin="rehearsal").receipt()
+
+    def collect(
+        self,
+        agent_id: str,
+        *,
+        qa: QaConfig,
+        run_id: str,
+        lane_no: int,
+        out_dir: Path,
+    ) -> ArmOutcome:
+        with self._records() as (directory, records):
+            if not isinstance(agent_id, str) or agent_id not in records:
+                raise LaunchFailed("identity-mismatch")
+            rec = records[agent_id]
+            dest = self._validate_out_dir(out_dir, rec, records)
+            attempt = self._result(directory, rec)
+            root = Path(rec.worker_root)
+            files = _read_evidence_files(root) if self._worker_present(rec) else {}
+            probes = tuple(name for name, needed in qa_capabilities.describe(qa, browser=True).items() if needed)
+            job = ProbeJob(lane=rec.lane_id, run_id=run_id, runner=_OBSERVATION_RUNNER, probes=probes)
+            observations = read_observations(job, files.get("observations.jsonl", b""), qa, browser=True)
+            result_status = _result_status(files.get("stream.jsonl", b""))
+            env_manifest = self._build_env_manifest(job, observations, dest, root)
+            commit = rec.revision or (self.workspace.revision if isinstance(self.workspace, TrialWorkspace) else "")
+            result_path, bundle_path = write_lane_evidence(
+                dest,
+                run_id=run_id,
+                lane_no=lane_no,
+                result={
+                    "commit": commit,
+                    "provider": PROVIDER,
+                    "nonce": rec.nonce,
+                    "agent_id": rec.agent_id,
+                    "origin": "rehearsal",
+                    "outcome": attempt.outcome,
+                    "reported_model": attempt.reported_model,
+                    "refusals": list(attempt.refusals),
+                },
+                files=files,
+            )
+            self._stop_record(directory, rec, attempt.outcome)
+            final_attempt = replace(attempt, state=rec.state, torn_down=rec.state == "torn-down")
+            return ArmOutcome(
+                provider=PROVIDER,
+                agent_id=rec.agent_id,
+                lane_id=rec.lane_id,
+                run_id=run_id,
+                nonce=rec.nonce,
+                origin="rehearsal",
+                attempt=final_attempt,
+                result_status=result_status,
+                observations=observations,
+                evidence_dir=dest,
+                result_path=result_path,
+                bundle_path=bundle_path,
+                env_manifest=env_manifest,
             )
