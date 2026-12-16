@@ -295,6 +295,12 @@ alone or a brief-only review earns no code credit. Partial coverage or stale
 proof counts as `present_without_verified_pass`. An otherwise complete claim
 with missing verifier inputs stays `unknown`.
 
+Run `python3 -m lib.eval_fix_outcomes` for the [synthetic baseline](../docs/architecture/fix-outcomes.md).
+The [frozen example tests](../tests/test_eval_fix_outcomes.py) reconcile linked
+rounds and exclusions to all returns. Compare explicit repeats over linked
+rounds within each evidence category. Each PR can contribute several rounds
+and appear in more than one category. Keep brief-only work separate.
+
 ## Repeatable checks
 
 From the repository root with the project's test dependencies installed, run

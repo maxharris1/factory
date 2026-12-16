@@ -1,5 +1,7 @@
 import hashlib
 import json
+import subprocess
+import sys
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime
 from itertools import permutations
@@ -12,6 +14,7 @@ from lib.eval_fix_outcomes import (
     classify_fix_evidence,
     evaluate_fix_outcomes,
     link_review_returns,
+    run_synthetic_example,
 )
 from lib.evidence import CriteriaEvidence, Criterion
 from lib.evidence.receipt import EvidenceReceipt
@@ -362,3 +365,51 @@ def test_repeated_number_counts_rounds_apart_from_prs():
     unlinked = evaluate_fix_outcomes([*history, replace(REVISE, pr=2)], cutoff=7)
     assert unlinked.links.right_censored == 1
     assert unlinked.code_fix == report.code_fix
+
+
+def test_frozen_example_reconciles_rounds_and_prs():
+    report = run_synthetic_example()
+    assert report["synthetic"] is True
+    assert report["cutoff_utc"] == "1970-01-01T00:00:10Z"
+    totals = report["reconciliation"]
+    assert totals["reconciled"] is True
+    assert totals["total_returns"] == 11
+    assert totals["total_prs"] == 9
+    assert totals["eligible_returns"] == 7
+    assert totals["eligible_prs"] == 5
+    assert totals["exclusions"] == {"unmatched": 1, "superseded": 1, "ambiguous": 1, "right_censored": 1}
+    assert totals["excluded_returns"] == sum(totals["exclusions"].values()) == 4
+    code = report["code_fix"]
+    assert code["absent"]["rounds"] == 2
+    assert code["absent"]["prs"] == 1
+    assert code["absent"]["explicit_repeat"] == {"count": 1, "denominator": 2}
+    assert code["verified_current_revision"]["reused_id"] == {"count": 1, "denominator": 1}
+    assert report["brief_only"]["rounds"] == 1
+    buckets = [*code.values(), report["brief_only"]]
+    assert sum(row["rounds"] for row in buckets) == totals["eligible_returns"]
+    for row in buckets:
+        assert row["rounds"] > 0
+        assert sum(row[key]["count"] for key in ("next_approval", "explicit_repeat", "other_return")) == row["rounds"]
+    limits = " ".join(report["selection_limits"]).lower()
+    assert "cutoff" in limits and "causal" in limits
+
+
+def test_frozen_example_cli_emits_only_the_reproducible_report():
+    run = subprocess.run([sys.executable, "-m", "lib.eval_fix_outcomes"], capture_output=True, text=True, check=True)
+    assert run.stderr == ""
+    assert json.loads(run.stdout) == run_synthetic_example()
+
+
+def test_frozen_example_serialization_omits_handoff_and_receipt_details():
+    project, pr = "sentinel/repo", 987654321
+    history = outcome_history(pr, INLINE, review(3), blockers=CODE + " https://sentinel.invalid")
+    records = [replace(event, project=project, comment_id=f"sentinel-{event.comment_id}") for event in history]
+    report = evaluate_fix_outcomes(records, cutoff=4, verifier_inputs={(project, pr, "sentinel-2"): VERIFIER})
+    data = report.as_dict()
+    assert data["code_fix"]["verified_current_revision"]["rounds"] == 1
+    encoded = json.dumps(data)
+    for private in (
+        "sentinel", str(pr), A, B, "build-bot", "review-bot", "Retry loop", PASS.change,
+        RECEIPT.object_key, RECEIPT.sha256, RECEIPT.requirement_id, INTENT.revision, ARTIFACT.decode(),
+    ):
+        assert private not in encoded
