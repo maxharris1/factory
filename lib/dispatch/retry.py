@@ -1132,6 +1132,14 @@ class RetryPort(Protocol):
 
     def _posted_handoff(self, job: Job, ticket: TrackedTicket | None) -> Comment | object | None: ...
 
+    def _queue_owns_base_updates(
+        self,
+        repo: str,
+        ticket_id: str,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> bool: ...
+
     def _record_job_event(
         self,
         connection: sqlite3.Connection,
@@ -1470,19 +1478,86 @@ class RetryCoordinator:
             memory=memory,
         )[1]
 
+    def _is_held_base_update(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        target: Job,
+    ) -> bool:
+        instruction = _detail_field(target.request.detail, "instruction")
+        if isinstance(instruction, str) and "while it waits for an ok:" in instruction:
+            return True
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        if (
+            connection.execute(
+                """
+                SELECT 1 FROM review_events
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = 'held-base-update'
+                """,
+                (*key, target.request.source_comment_id),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        if target.request.head is None:
+            return False
+        if (
+            connection.execute(
+                """
+                SELECT 1 FROM jobs j
+                JOIN review_events r
+                  ON r.repo = lower(j.repo)
+                 AND r.ticket_id = j.ticket_id
+                 AND r.comment_id = j.source_comment_id
+                WHERE lower(j.repo) = ? AND j.ticket_id = ? AND j.action = 'fix'
+                  AND r.outcome = 'held-base-update'
+                  AND lower(j.head) = ?
+                """,
+                (*key, target.request.head.lower()),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        hold = connection.execute(
+            "SELECT head, approve_comment_id FROM ship_holds WHERE repo = ? AND ticket_id = ?",
+            key,
+        ).fetchone()
+        return (
+            hold is not None
+            and bool(hold["head"])
+            and _matching_head(str(hold["head"]), target.request.head) is not None
+            and connection.execute(
+                """
+                SELECT 1 FROM review_events
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = 'held-base-update'
+                """,
+                (*key, str(hold["approve_comment_id"])),
+            ).fetchone()
+            is not None
+        )
+
     def _base_update_retry_refusal(
         self,
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
         *,
         target: Job | None,
+        held_update: bool = False,
     ) -> str | None:
         head = ticket.current_head
         if head is None:
             return "rejected-retry-no-head"
-        if not self.port._needs_conflict_base_update(
-            ticket, head, ticket.ci.get(head), connection=connection
-        ):
+        eligible = (
+            ticket.mergeable_state in ("dirty", "behind")
+            and not self.port._queue_owns_base_updates(
+                ticket.repo, ticket.ticket_id, connection=connection
+            )
+            if held_update
+            else self.port._needs_conflict_base_update(
+                ticket, head, ticket.ci.get(head), connection=connection
+            )
+        )
+        if not eligible:
             return "rejected-retry-not-conflicting"
         if target is None:
             if (
@@ -1540,7 +1615,12 @@ class RetryCoordinator:
                 and target.request.action == "fix"
                 and _merge_only(target.request.detail)
             ):
-                refusal = self._base_update_retry_refusal(connection, ticket, target=target)
+                refusal = self._base_update_retry_refusal(
+                    connection,
+                    ticket,
+                    target=target,
+                    held_update=self._is_held_base_update(connection, ticket, target),
+                )
             if refusal is not None:
                 return record_retry(
                     connection, ticket, comment, reason, None, refusal, at=self.queue.now()
@@ -1899,7 +1979,11 @@ class RetryCoordinator:
                     if _detail_field(target.request.detail, "head") != current_head:
                         extra["head"] = current_head
                         extra["instruction"] = (
-                            f"The PR conflicts with {ticket.factory.base_branch}, so GitHub "
+                            f"The approved PR is {ticket.mergeable_state} against "
+                            f"{ticket.factory.base_branch} while it waits for an ok: "
+                            f"merge {ticket.factory.base_branch} in."
+                            if self._is_held_base_update(connection, ticket, target)
+                            else f"The PR conflicts with {ticket.factory.base_branch}, so GitHub "
                             f"ran no CI on {current_head}: merge {ticket.factory.base_branch} in."
                         )
             elif target.request.action == "review":

@@ -12,11 +12,12 @@ import pytest
 
 from lib.dispatch.types import Comment
 from lib.github_actions import _created_at
-from lib.queue import JobRequest
+from lib.queue import STOPPED_BY_APPROVER, JobRequest
 from lib.state_backup import backup, restore
 from tests.merge_queue_support import APPROVE, Board, sha
 from tests.test_dispatcher import ANSWERS, QUESTIONS, READY
 from tests.test_hold_merge_queue import APPROVER, OK, held_board
+from tests.test_retry_resume import REASON as RETRY_REASON
 
 
 def _held(board: Board):
@@ -768,3 +769,132 @@ def test_an_earlier_fix_ready_does_not_cancel_a_later_held_base_update(
     assert [(job["head"], job["state"]) for job in _merge_only_jobs(board)] == [
         (sha(3), "queued")
     ]
+
+
+def test_a_held_pr_failed_conflict_update_stays_retryable_with_reported_pending_ci(
+    tmp_path: Path,
+) -> None:
+    board = held_board(tmp_path)
+    pr, _approve = _held(board)
+    pr.conflict()
+    pr.ci[pr.head] = "pending"
+    board.poll()
+
+    for _ in range(2):
+        board.fail("claude")
+        board.now[0] += 600
+        board.poll()
+
+    assert board.state("42")["stuck_reason"] == "job-failed-2"
+    board.post(pr, "retry", RETRY_REASON, "grok-login")
+    board.now[0] += 600
+    board.poll()
+
+    assert board.outcome("retry") == "queued-retry-fix"
+    assert board.state("42")["stuck"] == 0
+    retried = board.claim("claude")
+    assert retried is not None
+    assert retried.request.action == "fix"
+    assert retried.request.head == sha(1)
+    assert json.loads(retried.request.detail or "{}")["kind"] == "merge-only"
+    assert board.queue.claim("claude") is None
+    assert len(_merge_only_jobs(board)) == 3
+
+
+def test_a_held_pr_stopped_behind_update_stays_retryable_with_green_ci(
+    tmp_path: Path,
+) -> None:
+    board = held_board(tmp_path)
+    pr, _approve = _held(board)
+    pr.mergeable = True
+    pr.mergeable_state = "behind"
+    pr.ci[pr.head] = "success"
+    board.poll()
+
+    fix = board.claim("claude")
+    assert fix is not None
+    assert board.queue.stop(fix.id, actor="max").outcome == "stopped"
+    assert board.state("42")["stuck_reason"] == STOPPED_BY_APPROVER
+
+    board.post(pr, "retry-behind", RETRY_REASON, "grok-login")
+    board.now[0] += 600
+    board.poll()
+
+    assert board.outcome("retry-behind") == "queued-retry-fix"
+    assert board.state("42")["stuck"] == 0
+    retried = board.claim("claude")
+    assert retried is not None
+    assert retried.request.action == "fix"
+    assert retried.request.head == sha(1)
+    assert json.loads(retried.request.detail or "{}")["kind"] == "merge-only"
+    assert board.queue.claim("claude") is None
+    assert len(_merge_only_jobs(board)) == 2
+
+
+def test_a_held_pr_update_retry_keeps_clean_moved_head_and_duplicate_checks(
+    tmp_path: Path,
+) -> None:
+    clean_board = held_board(tmp_path / "clean")
+    clean_pr, _ = _held(clean_board)
+    clean_pr.mergeable = True
+    clean_pr.mergeable_state = "behind"
+    clean_pr.ci[clean_pr.head] = "success"
+    clean_board.poll()
+    clean_fix = clean_board.claim("claude")
+    assert clean_board.queue.stop(clean_fix.id, actor="max").outcome == "stopped"
+    clean_pr.mergeable, clean_pr.mergeable_state = True, "clean"
+    clean_board.post(clean_pr, "retry-clean", RETRY_REASON, "grok-login")
+    clean_board.now[0] += 600
+    clean_board.poll()
+    assert clean_board.outcome("retry-clean") == "rejected-retry-not-conflicting"
+    assert clean_board.state("42")["stuck"] == 1
+    assert clean_board.queue.claim("claude") is None
+
+    moved_board = held_board(tmp_path / "moved")
+    moved_pr, _ = _held(moved_board)
+    moved_pr.conflict()
+    moved_pr.ci[moved_pr.head] = "pending"
+    moved_board.poll()
+    moved_fix = moved_board.claim("claude")
+    assert moved_board.queue.stop(moved_fix.id, actor="max").outcome == "stopped"
+    moved_pr.push(sha(2), ci="success", state="behind")
+    moved_board.post(moved_pr, "retry-moved", RETRY_REASON, "grok-login")
+    moved_board.now[0] += 600
+    moved_board.poll()
+    assert moved_board.outcome("retry-moved") == "queued-retry-fix"
+    retried = moved_board.claim("claude")
+    assert retried is not None
+    assert retried.request.head == sha(2)
+    detail = json.loads(retried.request.detail or "{}")
+    assert detail["head"] == sha(2)
+    assert "while it waits for an ok:" in detail["instruction"]
+
+    dup_board = held_board(tmp_path / "dup")
+    dup_pr, _ = _held(dup_board)
+    dup_pr.conflict()
+    dup_pr.ci[dup_pr.head] = "pending"
+    dup_board.poll()
+    dup_fix = dup_board.claim("claude")
+    assert dup_board.queue.stop(dup_fix.id, actor="max").outcome == "stopped"
+    dup_pr.push(sha(2), ci="success", state="behind")
+    dup_board.queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action="fix",
+            recipient="claude",
+            source_comment_id="prior-2",
+            timeout_seconds=600,
+            head=sha(2),
+            detail=json.dumps({"kind": "merge-only", "round": "1/3"}),
+        ),
+        dedupe_key=f"base-update:owner/repo\x1f42:{sha(2)}",
+    )
+    prior = dup_board.claim("claude")
+    assert prior is not None
+    dup_board.queue.finish(prior.id, owner="claude", handoff_comment_id=None)
+    dup_board.post(dup_pr, "retry-dup", RETRY_REASON, "grok-login")
+    dup_board.now[0] += 600
+    dup_board.poll()
+    assert dup_board.outcome("retry-dup") == "rejected-retry-already-repaired"
+    assert dup_board.state("42")["stuck"] == 1
