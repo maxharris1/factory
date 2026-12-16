@@ -324,6 +324,8 @@ def _startup_interval(
         return "unknown:not-reached"
     if start not in progress.observed or end not in progress.observed:
         return "unknown:implied"
+    if progress.observed[end] == progress.observed[start]:
+        return "unknown:implied"
     return max(0.0, progress.observed[end] - progress.observed[start])
 
 
