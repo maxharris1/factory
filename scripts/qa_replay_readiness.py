@@ -726,7 +726,11 @@ def collect_host_capabilities(
             (bool(w_prog) and w_root == w_prog)
             or (bool(default_diag_root) and _same_path_str(w_root, default_diag_root))
         )
-        target = qa_replay_target("probe", private_for_check, worker_env, progress_only=worker_progress_only)
+        modeled = worker_replay_root is not None or (service_default and inferred_service_default)
+        if modeled:
+            target = telemetry.replay_target("probe", QA_RECIPIENT, private_for_check, worker_env)
+        else:
+            target = qa_replay_target("probe", private_for_check, worker_env, progress_only=worker_progress_only)
         worker_refused = target.refused is not None
     worker_caps = WorkerCapabilities(
         replay_root="set" if w_root else "unset",
@@ -847,8 +851,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", type=Path, help="Read-only orch.db path for host check.")
     parser.add_argument("--state-dir", type=Path, help="Worker state directory (defaults to ORCH_STATE_DIR).")
     parser.add_argument("--progress-dir", type=Path, help="Optional qa-progress directory.")
-    parser.add_argument("--worker-replay-root", help="Worker ORCH_REPLAY_ROOT path.")
-    parser.add_argument("--worker-progress-root", help="Worker ORCH_QA_PROGRESS_ROOT path.")
+    parser.add_argument("--worker-replay-root", help="Worker ORCH_REPLAY_ROOT string for comparison only.")
+    parser.add_argument("--worker-progress-root", help="Worker ORCH_QA_PROGRESS_ROOT string for comparison only.")
     parser.add_argument(
         "--service-default",
         action="store_true",

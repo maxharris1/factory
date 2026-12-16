@@ -363,11 +363,34 @@ def test_host_check_refused_worker_roots(tmp_path: Path, bad_kind: str) -> None:
         assert rows[provider].first_missing == "publication-root"
 
 
-@pytest.mark.parametrize("case", ["missing", "writable-parent"])
+@pytest.mark.parametrize("mode", ["service-default", "remote"])
+def test_model_private_worker_without_local_directory(
+    tmp_path: Path, mode: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    root = str(tmp_path / "remote" / "qa-replay")
+    args = ["--service-default"] if mode == "service-default" else [
+        "--worker-replay-root", root, "--worker-progress-root", root,
+    ]
+    assert readiness.main(["--state-dir", str(state), *args], env={}) == 1
+    output = capsys.readouterr().out
+    assert output.count("state=progress-only") == 2
+    assert output.count("collection=progress-only") == 2
+    assert output.count("first_missing=worker-collection") == 2
+    assert not (state / "qa-replay").exists() and not Path(root).exists()
+
+
+@pytest.mark.parametrize("case", ["missing", "writable-parent", "writable-qa", "symlink-qa"])
 def test_host_check_refuses_unavailable_private_root(replay_root: Path, case: str) -> None:
     root = replay_root / "missing" if case == "missing" else replay_root
     if case == "writable-parent":
         replay_root.parent.chmod(0o777)
+    elif case == "writable-qa":
+        (root / "qa").chmod(0o770)
+    elif case == "symlink-qa":
+        (root / "qa").rmdir()
+        (root / "qa").symlink_to(root.parent)
     env = {"ORCH_REPLAY_ROOT": str(root), "ORCH_QA_PROGRESS_ROOT": str(root)}
     rows = readiness.assess(readiness.collect_host_capabilities(env=env))
     for provider in readiness.PROVIDERS:
@@ -380,7 +403,8 @@ def test_host_check_distinguishes_progress_only_and_diagnostic_pin(tmp_path: Pat
     home = tmp_path / "home"
     home.mkdir()
     state_dir = tmp_path / "state"
-    state_dir.mkdir(mode=0o750)
+    state_dir.mkdir()
+    state_dir.chmod(0o775)
     progress_root = state_dir / "qa-replay"
     progress_root.mkdir(mode=0o750)
     (progress_root / "qa").mkdir(mode=0o750)
@@ -629,7 +653,7 @@ def test_capabilities_file_matches_host_check(
     home = tmp_path / "home"
     home.mkdir()
     state_dir = tmp_path / "state"
-    state_dir.mkdir(mode=0o750)
+    state_dir.mkdir()
     root_a = tmp_path / "replay-a"
     root_a.mkdir()
     root_b = tmp_path / "replay-b"
@@ -758,7 +782,7 @@ def test_host_check_is_offline_and_read_only(
     home = tmp_path / "home"
     home.mkdir()
     state_dir = tmp_path / "state"
-    state_dir.mkdir(mode=0o750)
+    state_dir.mkdir()
     root = tmp_path / "replay"
     root.mkdir()
     db = state_dir / "orch.db"

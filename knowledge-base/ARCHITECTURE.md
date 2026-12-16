@@ -30,6 +30,8 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
 - **Evidence storage** holds the proof. A dashboard summary, private checkpoint
   and playable stream have separate availability. Both [cloud runners](../tests/test_qa_cloud.py)
   record private checkpoint times without enabling [dashboard playback](../docs/architecture/qa.md).
+  [Offline diagnosis](../tests/test_qa_lane_progress.py) uses the saved activity
+  flag to distinguish checkpoint observation from activity collection.
 - **Tracker history** records human decisions and receipts. A comment alone cannot
   prove dispatch registration, execution, current configuration or an unreported attempt.
 

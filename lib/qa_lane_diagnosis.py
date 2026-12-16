@@ -407,7 +407,9 @@ def _parse_progress_record(
         return None
     if reached is not None and reached != max(observed):
         return None
-    return Attempt(lane_id=lane_id, run_id=run_id, attempt=attempt_no, runner=runner), observed, None, observer
+    attempt = Attempt(lane_id=lane_id, run_id=run_id, attempt=attempt_no, runner=runner)
+    observable = raw.get("activity_observable")
+    return attempt, observed, observable if isinstance(observable, bool) else None, observer
 
 
 def _progress_variants(

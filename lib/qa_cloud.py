@@ -1442,7 +1442,10 @@ def qa_replay_target(
         return target
     root = Path(target.shared_root)
     try:
-        for path in (root.parent, root):
+        parent_mode = root.parent.lstat().st_mode
+        if not stat.S_ISDIR(parent_mode) or parent_mode & stat.S_IWOTH:
+            return target._replace(refused="unsafe progress directory")
+        for path in (root, root / QA_RECIPIENT):
             mode = path.lstat().st_mode
             if not stat.S_ISDIR(mode) or mode & 0o022:
                 return target._replace(refused="unsafe progress directory")

@@ -5072,8 +5072,8 @@ def test_timeout_observation_does_not_block_other_intake(tmp_path: Path, replay_
 @pytest.mark.parametrize("mode", ["default", "private", "override", "symlink"])
 def test_worker_service_replay_root(tmp_path: Path, replay_root: Path, mode: str) -> None:
     state = replay_root.parent / "state"
-    state.mkdir()
-    state.chmod(0o700 if mode == "private" else 0o750)
+    if mode != "default":
+        state.mkdir(mode=0o700 if mode == "private" else 0o750)
     config = tmp_path / "empty"
     config.touch(mode=0o600)
     orch = tmp_path / ".local/bin/orch"
@@ -5093,7 +5093,9 @@ def test_worker_service_replay_root(tmp_path: Path, replay_root: Path, mode: str
     if mode == "symlink":
         default.symlink_to(tmp_path)
     service = Path(__file__).resolve().parents[1] / "deploy/qa-worker-service.sh"
-    subprocess.run(["bash", service, "_supervise", state], env=env, check=True, timeout=10)
+    subprocess.run(["bash", service, "_supervise", state], env=env, check=True, timeout=10, umask=0o002)
+    if mode == "default":
+        assert stat.S_IMODE(state.stat().st_mode) == 0o775
     root, progress_root = (tmp_path / "root").read_text().splitlines()
     if mode == "symlink":
         assert not root and not (tmp_path / "qa").exists()
@@ -5175,7 +5177,7 @@ def test_private_mode_boundary(tmp_path: Path, replay_root: Path, case: str) -> 
     lab = Lab(tmp_path, lanes=1, runners=(runner,))
     root = replay_root / "missing" if case == "missing-root" else replay_root
     if case == "refused":
-        replay_root.parent.chmod(0o770)
+        replay_root.chmod(0o770)
     lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(root), "ORCH_QA_PROGRESS_ROOT": str(root)}
     adapter = lab.fakes[runner]
     activity = Activity()
@@ -5221,6 +5223,7 @@ def test_private_mode_boundary(tmp_path: Path, replay_root: Path, case: str) -> 
 def test_private_checkpoint_pair_parity(tmp_path: Path, replay_root: Path) -> None:
     from tests.test_qa_cloud_checkpoints import note, png
 
+    replay_root.parent.chmod(0o775)
     runner = _backend()
     lab = Lab(tmp_path, lanes=2, runners=(runner,))
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
