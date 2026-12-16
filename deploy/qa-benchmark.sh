@@ -77,20 +77,6 @@ paths_overlap() {
     is_same_or_under "$1" "$2" || is_same_or_under "$2" "$1"
 }
 
-acquire_lock_nb() {
-    if command -v flock >/dev/null 2>&1; then
-        env -i "PATH=${RUN_PATH}" "LANG=C.UTF-8" flock -n -E 75 9
-    elif command -v perl >/dev/null 2>&1; then
-        env -i "PATH=${RUN_PATH}" "LANG=C.UTF-8" "LC_ALL=C" perl -MFcntl=:flock -e '
-            open(my $fh, ">&=", 9) or exit 2;
-            flock($fh, LOCK_EX | LOCK_NB) or exit 75;
-        '
-    else
-        echo "qa-benchmark: flock(1) is required" >&2
-        return 2
-    fi
-}
-
 run_git() {
     env -i \
         "HOME=${SCRATCH_HOME}" \
@@ -416,26 +402,6 @@ def is_writer_active(lock_path):
         os.close(fd)
 
 
-def cmd_pending(args):
-    bench_dir = Path(args[0])
-    revision = format_revision(args[1])
-    now_dt = resolve_now(args[2])
-    runs_dir = bench_dir / "runs"
-    bench_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(str(bench_dir), 0o700)
-    runs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(str(runs_dir), 0o700)
-    payload = {
-        "schema_version": 1,
-        "source": "offline-control-suite",
-        "status": "pending",
-        "started_at_utc": format_utc(now_dt),
-        "revision": revision,
-    }
-    atomic_write_json(bench_dir / "pending.json", payload)
-    return 0
-
-
 def cmd_record(args):
     bench_dir = Path(args[0])
     stdout_path = Path(args[1])
@@ -462,6 +428,7 @@ def cmd_record(args):
 
     finished_dt = parse_utc(record.get("finished_at_utc")) or now_dt
     target = next_record_path(runs_dir, finished_dt)
+    record["sample_file"] = target.name
     atomic_write_json(target, record)
     atomic_write_json(bench_dir / "latest.json", record)
 
@@ -475,6 +442,11 @@ def cmd_record(args):
         pending_path.unlink()
     except FileNotFoundError:
         pass
+    for leftover in bench_dir.glob(".pending.json.*.tmp"):
+        try:
+            leftover.unlink()
+        except OSError:
+            pass
     return 0
 
 
@@ -507,15 +479,17 @@ def cmd_status(args):
     )
 
     newest_run = None
+    newest_run_name = None
     newest_run_epoch = -math.inf
     last_success_at_utc = None
     last_success_epoch = -math.inf
 
-    for epoch, _, _, rec in runs:
+    for epoch, name, _, rec in runs:
         if rec is None or rec.get("status") not in ("passed", "failed"):
             continue
         if newest_run is None:
             newest_run = rec
+            newest_run_name = name
             newest_run_epoch = epoch
         if rec["status"] == "passed" and epoch > last_success_epoch:
             last_success_epoch = epoch
@@ -554,7 +528,17 @@ def cmd_status(args):
 
     if newer_run_failed:
         return emit_status(False, "latest-failed", "failed", last_success_at_utc)
-    if newest_run is None or newest_run != latest_record:
+    sample_file = latest_record.get("sample_file")
+    if (
+        not isinstance(sample_file, str)
+        or not sample_file
+        or "/" in sample_file
+        or sample_file.startswith(".")
+        or not sample_file.endswith(".json")
+        or newest_run is None
+        or newest_run_name != sample_file
+        or newest_run != latest_record
+    ):
         return emit_status(False, "interrupted", "passed", last_success_at_utc)
 
     finished_dt = parse_utc(latest_record.get("finished_at_utc"))
@@ -570,8 +554,6 @@ def cmd_status(args):
 
 def main(argv):
     action = argv[0]
-    if action == "pending":
-        return cmd_pending(argv[1:])
     if action == "record":
         return cmd_record(argv[1:])
     if action == "status":
@@ -627,23 +609,11 @@ for forbidden in "${FORBIDDEN_DIRS[@]}"; do
 done
 
 LOCK_FILE="${BENCHMARK_DIR}/lock"
-WRITER_LOCK_FILE="${BENCHMARK_DIR}/writer.lock"
-if [[ "$INTERNAL_LOCKED" != "1" ]] || ! { : >&9; } 2>/dev/null; then
+if [[ "$INTERNAL_LOCKED" != "$$" ]] || ! ( : >&9 && : >&8 ) 2>/dev/null || [[ ! -f "${BENCHMARK_DIR}/pending.json" ]]; then
     mkdir -p "$STATE_DIR"
     mkdir -m 0700 -p "$BENCHMARK_DIR"
     chmod 0700 "$BENCHMARK_DIR"
     exec 9>>"$LOCK_FILE"
-
-    lock_rc=0
-    acquire_lock_nb || lock_rc=$?
-    if [[ "$lock_rc" -eq 75 ]]; then
-        printf 'skipped: run in progress\n'
-        exit 0
-    elif [[ "$lock_rc" -ne 0 ]]; then
-        exit "$lock_rc"
-    fi
-
-    exec 8>>"$WRITER_LOCK_FILE"
     exec env -i \
         "PATH=${RUN_PATH}" \
         "LANG=C.UTF-8" \
@@ -657,19 +627,95 @@ if [[ "$INTERNAL_LOCKED" != "1" ]] || ! { : >&9; } 2>/dev/null; then
         "ORCH_DB=${CALLER_ORCH_DB}" \
         "XDG_STATE_HOME=${CALLER_XDG_STATE}" \
         "XDG_CONFIG_HOME=${CALLER_XDG_CONFIG}" \
-        "_QA_BENCHMARK_LOCKED=1" \
         "$HELPER_PYTHON" -I -c '
-import fcntl, os, sys
-try:
-    fcntl.lockf(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.stdout.write("skipped: run in progress\n")
-    raise SystemExit(0)
-os.execv(sys.argv[1], sys.argv[1:])
-' "$BASH" "$SCRIPT_FILE" "$SUBCOMMAND"
-fi
+import fcntl, json, os, shutil, subprocess, sys, tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 
-run_state_helper pending "$BENCHMARK_DIR" "" "$CALLER_NOW"
+bench_dir = Path(sys.argv[1])
+raw_now = sys.argv[2]
+exec_argv = sys.argv[3:]
+
+if not raw_now:
+    now_dt = datetime.now(timezone.utc)
+else:
+    text = raw_now.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        dt = None
+    if dt is None or dt.tzinfo is None:
+        sys.stderr.write("qa-benchmark: invalid ORCH_QA_BENCHMARK_NOW\n")
+        raise SystemExit(2)
+    now_dt = dt.astimezone(timezone.utc)
+
+run_path = os.environ.get("PATH", "/usr/bin:/bin")
+flock_bin = shutil.which("flock", path=run_path)
+if flock_bin is not None:
+    res = subprocess.run(
+        [flock_bin, "-n", "-E", "75", "9"],
+        env={"PATH": run_path, "LANG": "C.UTF-8"},
+        pass_fds=(9,),
+    )
+    if res.returncode == 75:
+        sys.stdout.write("skipped: run in progress\n")
+        raise SystemExit(0)
+    if res.returncode != 0:
+        raise SystemExit(res.returncode)
+else:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.stdout.write("skipped: run in progress\n")
+        raise SystemExit(0)
+os.set_inheritable(9, True)
+
+runs_dir = bench_dir / "runs"
+bench_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+os.chmod(str(bench_dir), 0o700)
+runs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+os.chmod(str(runs_dir), 0o700)
+
+payload = {
+    "schema_version": 1,
+    "source": "offline-control-suite",
+    "status": "pending",
+    "started_at_utc": now_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+    "revision": None,
+}
+text = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+fd, tmp_name = tempfile.mkstemp(prefix=".pending.json.", suffix=".tmp", dir=str(bench_dir))
+tmp_path = Path(tmp_name)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    wfd = os.open(str(bench_dir / "writer.lock"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    if wfd != 8:
+        os.dup2(wfd, 8)
+        os.close(wfd)
+    os.set_inheritable(8, True)
+    try:
+        fcntl.lockf(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.stdout.write("skipped: run in progress\n")
+        raise SystemExit(0)
+    os.replace(str(tmp_path), str(bench_dir / "pending.json"))
+except BaseException:
+    try:
+        tmp_path.unlink()
+    except OSError:
+        pass
+    raise
+
+os.environ["_QA_BENCHMARK_LOCKED"] = str(os.getpid())
+os.execv(exec_argv[0], exec_argv)
+' "$BENCHMARK_DIR" "$CALLER_NOW" "$BASH" "$SCRIPT_FILE" "$SUBCOMMAND"
+fi
 
 if [[ -z "$CALLER_PYTHON" && -z "$CALLER_HOME" ]]; then
     echo "qa-benchmark: python interpreter not executable" >&2

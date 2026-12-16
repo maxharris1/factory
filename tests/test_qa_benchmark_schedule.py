@@ -9,6 +9,7 @@ import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -1502,3 +1503,227 @@ def test_status_reader_does_not_mask_orphaned_run_or_block_recovery(tmp_path: Pa
     )
     assert after_recovery.returncode == 0, after_recovery.stderr
     assert json.loads(after_recovery.stdout)["healthy"] is True
+
+
+def _probe_posix_lock(lock_path: Path) -> tuple[int, int]:
+    fd = os.open(str(lock_path), os.O_RDONLY)
+    try:
+        if sys.platform == "darwin" or sys.platform.startswith(("freebsd", "openbsd", "netbsd")):
+            fmt = "qqihh"
+            req = struct.pack(fmt, 0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+            res = fcntl.fcntl(fd, fcntl.F_GETLK, req)
+            _, _, l_pid, l_type, _ = struct.unpack(fmt, res)
+        else:
+            fmt = "hhqqi0q"
+            req = struct.pack(fmt, fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0)
+            res = fcntl.fcntl(fd, fcntl.F_GETLK, req)
+            l_type, _, _, _, l_pid = struct.unpack(fmt, res)
+        return l_type, l_pid
+    finally:
+        os.close(fd)
+
+
+def test_kill_after_writer_lock_before_second_entry_setup_is_interrupted(tmp_path: Path) -> None:
+    if shutil.which("flock") is None and shutil.which("perl") is None:
+        pytest.skip("requires flock(1) or perl for advisory locking")
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    slow_pass_stub = _write_stub_python(
+        tmp_path / "pass-python",
+        'sleep 0.25\nprintf \'{"schema_version":1,"status":"passed","finished_at_utc":"2026-12-16T06:37:00Z"}\\n\'',
+    )
+    env = _base_env(tmp_path, repo, slow_pass_stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+    writer_lock = bench_dir / "writer.lock"
+    status_env = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T08:00:00Z")
+
+    first = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+    initial = subprocess.run([str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True)
+    assert initial.returncode == 0, initial.stderr
+    assert json.loads(initial.stdout)["healthy"] is True
+
+    real_dirname = shutil.which("dirname")
+    assert real_dirname is not None
+    shim_dir = tmp_path / "dirname-shim"
+    shim_dir.mkdir()
+    paused_marker = tmp_path / "dirname-paused"
+    dirname_shim = shim_dir / "dirname"
+    dirname_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import fcntl, os, pathlib, struct, sys, time\n"
+        f"lock_path = pathlib.Path({str(writer_lock)!r})\n"
+        f"marker = pathlib.Path({str(paused_marker)!r})\n"
+        "locked = False\n"
+        "if lock_path.is_file():\n"
+        "    fd = os.open(str(lock_path), os.O_RDONLY)\n"
+        "    try:\n"
+        "        if sys.platform == 'darwin' or sys.platform.startswith(('freebsd', 'openbsd', 'netbsd')):\n"
+        "            fmt = 'qqihh'\n"
+        "            res = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack(fmt, 0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET))\n"
+        "            locked = struct.unpack(fmt, res)[3] != fcntl.F_UNLCK\n"
+        "        else:\n"
+        "            fmt = 'hhqqi0q'\n"
+        "            res = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack(fmt, fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0))\n"
+        "            locked = struct.unpack(fmt, res)[0] != fcntl.F_UNLCK\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
+        "if locked and not marker.exists():\n"
+        "    marker.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    time.sleep(30)\n"
+        f"os.execv({real_dirname!r}, [{real_dirname!r}, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    dirname_shim.chmod(0o755)
+    shim_env = dict(env, PATH=f"{shim_dir}:{env['PATH']}")
+
+    proc = subprocess.Popen(
+        [str(SCRIPT_PATH), "run"],
+        env=shim_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if paused_marker.exists() and paused_marker.read_text(encoding="utf-8").strip():
+                child_pid = int(paused_marker.read_text(encoding="utf-8").strip())
+                break
+            time.sleep(0.02)
+        assert child_pid is not None, "dirname shim did not pause on second shell entry"
+        assert (bench_dir / "pending.json").is_file()
+        assert stat.S_IMODE((bench_dir / "pending.json").stat().st_mode) == 0o600
+
+        during = subprocess.run([str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True)
+        assert during.returncode == 0, during.stderr
+        assert json.loads(during.stdout)["healthy"] is True
+
+        _kill_run_and_child(proc, child_pid)
+    finally:
+        _kill_run_and_child(proc, child_pid)
+
+    assert (bench_dir / "pending.json").is_file()
+    after_dirname_kill = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+    )
+    assert after_dirname_kill.returncode == 1, after_dirname_kill.stderr
+    assert json.loads(after_dirname_kill.stdout) == {
+        "healthy": False,
+        "reason": "interrupted",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T06:37:00Z",
+    }
+
+    for _ in range(3):
+        recovered = subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True)
+        assert recovered.returncode == 0, recovered.stderr
+        assert not (bench_dir / "pending.json").exists()
+
+        run_proc = subprocess.Popen(
+            [str(SCRIPT_PATH), "run"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            locked_by_wrapper = False
+            while time.monotonic() < deadline:
+                l_type, l_pid = _probe_posix_lock(writer_lock)
+                if l_type != fcntl.F_UNLCK and l_pid == run_proc.pid:
+                    locked_by_wrapper = True
+                    break
+                time.sleep(0.001)
+            assert locked_by_wrapper, "writer.lock did not name wrapper PID"
+            time.sleep(0.012)
+            os.killpg(run_proc.pid, signal.SIGSTOP)
+            os.killpg(run_proc.pid, signal.SIGKILL)
+            run_proc.wait(timeout=5)
+        finally:
+            if run_proc.poll() is None:
+                os.killpg(run_proc.pid, signal.SIGKILL)
+                run_proc.wait(timeout=5)
+
+        assert (bench_dir / "pending.json").is_file()
+        after_race_kill = subprocess.run(
+            [str(SCRIPT_PATH), "status"], env=status_env, capture_output=True, text=True
+        )
+        assert after_race_kill.returncode == 1, after_race_kill.stderr
+        assert json.loads(after_race_kill.stdout) == {
+            "healthy": False,
+            "reason": "interrupted",
+            "latest_status": "passed",
+            "last_success_at_utc": "2026-12-16T06:37:00Z",
+        }
+
+
+def test_deleting_newer_identical_payload_run_is_unhealthy(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    identical_stub = _write_stub_python(
+        tmp_path / "identical-python",
+        'printf \'{"schema_version":1,"source":"offline-control-suite","status":"passed",'
+        '"started_at_utc":"2026-12-16T06:37:00Z","finished_at_utc":"2026-12-16T06:37:02Z",'
+        '"failure_reasons":[]}\\n\'',
+    )
+    env = _base_env(tmp_path, repo, identical_stub)
+    bench_dir = Path(env["ORCH_STATE_DIR"]) / "qa-benchmark"
+    status_0800 = dict(env, ORCH_QA_BENCHMARK_NOW="2026-12-16T08:00:00Z")
+
+    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
+    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
+
+    run_files = sorted((bench_dir / "runs").glob("*.json"))
+    assert len(run_files) == 2
+    assert "-00000000-" in run_files[0].name
+    assert "-00000001-" in run_files[1].name
+
+    intact = subprocess.run([str(SCRIPT_PATH), "status"], env=status_0800, capture_output=True, text=True)
+    assert intact.returncode == 0, intact.stderr
+    assert json.loads(intact.stdout) == {
+        "healthy": True,
+        "reason": "ok",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T06:37:02Z",
+    }
+
+    run_files[1].unlink()
+    missing_newer = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_0800, capture_output=True, text=True
+    )
+    assert missing_newer.returncode == 1, missing_newer.stderr
+    assert json.loads(missing_newer.stdout) == {
+        "healthy": False,
+        "reason": "interrupted",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T06:37:02Z",
+    }
+
+    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
+    run_files = sorted((bench_dir / "runs").glob("*.json"))
+    assert len(run_files) == 2
+    run_files[0].unlink()
+    older_removed = subprocess.run(
+        [str(SCRIPT_PATH), "status"], env=status_0800, capture_output=True, text=True
+    )
+    assert older_removed.returncode == 0, older_removed.stderr
+    assert json.loads(older_removed.stdout) == {
+        "healthy": True,
+        "reason": "ok",
+        "latest_status": "passed",
+        "last_success_at_utc": "2026-12-16T06:37:02Z",
+    }
+
+    assert subprocess.run([str(SCRIPT_PATH), "run"], env=env, capture_output=True, text=True).returncode == 0
+    run_files = sorted((bench_dir / "runs").glob("*.json"))
+    assert len(run_files) == 2
+    run_files[1].write_text(run_files[0].read_text(encoding="utf-8"), encoding="utf-8")
+    swapped = subprocess.run([str(SCRIPT_PATH), "status"], env=status_0800, capture_output=True, text=True)
+    assert swapped.returncode == 1, swapped.stderr
+    assert json.loads(swapped.stdout)["reason"] == "interrupted"
