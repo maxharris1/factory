@@ -183,7 +183,15 @@ passes. Routing remains inconclusive. For recurring host runs, the opt-in
 [service](../deploy/factory-qa-benchmark.service) run
 [`deploy/qa-benchmark.sh run`](../deploy/qa-benchmark.sh) four times daily in UTC
 against an isolated detached checkout of local `main` with a non-overlapping lock
-and allowlisted environment (see the [schedule tests](../tests/test_qa_benchmark_schedule.py)).
+and allowlisted environment. Each run writes a private (`0600`) redacted record
+atomically under `${ORCH_STATE_DIR:-~/.local/state/factory}/qa-benchmark/runs/`
+(`0700`), updates `latest.json`, prunes completed history to the newest 120
+samples and clears `pending.json` only after the record lands.
+`deploy/qa-benchmark.sh status` computes health at read time without mutating
+state and exits `0` only when the latest completed run passed within seven hours
+and no orphaned `pending.json` remains, otherwise reporting `never-run`,
+`latest-failed`, `stale` or `interrupted` (see the
+[schedule tests](../tests/test_qa_benchmark_schedule.py)).
 
 ## How much QA traffic should we plan for?
 
