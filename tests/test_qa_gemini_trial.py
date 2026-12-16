@@ -15,11 +15,16 @@ import pytest
 
 from lib import qa_fixture_db
 from lib.harnesses.gemini import AUTH_OVERRIDES
-from lib.qa_runners import Lane, registered
+from lib.qa_runners import Lane, LaunchFailed, RunnerOutage, registered
 from lib.qa_runners.gemini_trial import (
     ENV_ALLOWLIST,
     NEON_LOW,
+    GeminiTrialRunner,
+    Invocation,
+    PollResult,
+    PollState,
     TrialWorkspace,
+    WorkerHandle,
     build_invocation,
     run_arm,
 )
@@ -523,3 +528,251 @@ def test_neon_1_f3_absolute_worker_paths_remain_usable_across_cwd(
     assert record["home_entries"] == []
     assert record["brief_exists"] is True
     assert record["evidence_exists"] is True
+
+
+class FakeTransport:
+    now = 100.0
+    start_error: Exception | None = None
+    wrong_nonce = False
+    gone: bool | None | Exception = True
+    poll_state: PollState = "running"
+
+    def __init__(self) -> None:
+        self.starts: list[str] = []
+        self.terminated: list[WorkerHandle] = []
+        self.confirmed: list[WorkerHandle] = []
+
+    def start(self, invocation: Invocation, nonce: str, stream_path: Path) -> WorkerHandle:
+        assert invocation.stdin_path.read_text() == BLIND_BRIEF
+        assert stream_path == Path(invocation.env["QA_EVIDENCE_DIR"]) / "stream.jsonl"
+        self.starts.append(nonce)
+        if self.start_error:
+            raise self.start_error
+        return WorkerHandle("foreign" if self.wrong_nonce else nonce, "worker-1")
+
+    def poll(self, handle: WorkerHandle) -> PollResult:
+        assert handle == WorkerHandle(self.starts[-1], "worker-1")
+        return PollResult(
+            self.poll_state, "foreign" if self.wrong_nonce else handle.nonce,
+            0 if self.poll_state == "exited" else None,
+        )
+
+    def terminate(self, handle: WorkerHandle) -> None:
+        self.terminated.append(handle)
+
+    def confirm_gone(self, handle: WorkerHandle) -> bool | None:
+        self.confirmed.append(handle)
+        if isinstance(self.gone, Exception):
+            raise self.gone
+        return self.gone
+
+
+@pytest.fixture
+def trial_runner(trial_env):
+    transport = FakeTransport()
+
+    def create(**kwargs):
+        return GeminiTrialRunner(
+            trial_env["ws"], transport, trial_env["tmp_path"] / "attempts",
+            clock=lambda: transport.now, timeout_seconds=10, environ=trial_env["caller_env"], **kwargs,
+        )
+
+    return create, transport, trial_env["ws"]
+
+
+@pytest.mark.parametrize("outcome", ["completed", "ambiguous", "cancelled", "timeout"])
+def test_neon_2_lifecycle(trial_runner, outcome):
+    create, transport, ws = trial_runner
+    runner = create()
+    lane = _lane()
+    assert runner.ping() == f"gemini-trial:{NEON_LOW}"
+    assert "gemini-trial" not in registered()
+    if outcome == "ambiguous":
+        transport.start_error = OSError("lost launch response")
+        with pytest.raises(RunnerOutage, match="attempt-uncertain"):
+            runner.launch(lane)
+        agent_id = create().attempt_id_for_lane(lane.lane_id)
+        for call, arg in [(runner.status, agent_id), (runner.collect_result, agent_id), (create().launch, lane)]:
+            with pytest.raises(RunnerOutage, match="attempt-uncertain"):
+                call(arg)
+    else:
+        launched = runner.launch(lane)
+        agent_id = launched.agent_id
+        assert launched.adopted is False
+        assert runner.describe(agent_id).version == NEON_LOW
+        assert runner.status(agent_id) == "running"
+        with pytest.raises(RunnerOutage, match="attempt-running"):
+            runner.collect_result(agent_id)
+    stream = ws.evidence / "stream.jsonl"
+    if outcome == "completed":
+        stream.write_text(json.dumps({"event": "init", "init": {"model": NEON_LOW}}))
+        transport.poll_state = "exited"
+        assert runner.status(agent_id) == "ended"
+        result = create().collect_result(agent_id)
+        assert (result.returncode, result.reported_model, result.torn_down) == (0, NEON_LOW, False)
+        transport.now += 20
+    if outcome == "timeout":
+        transport.now += 10
+        assert create().status(agent_id) == "ended"
+        assert not ws.worker_root.exists()
+    create().stop(agent_id)
+    runner.stop(agent_id)
+    assert runner.status(agent_id) == "ended"
+    assert not ws.worker_root.exists()
+    result = create().collect_result(agent_id)
+    assert result.state == "torn-down" and result.torn_down
+    assert (result.lane_id, result.agent_id, result.outcome) == (lane.lane_id, agent_id, outcome)
+    assert (result.stream_path, result.refusals) == (stream, ())
+    assert result.reported_model == (NEON_LOW if outcome == "completed" else None)
+    assert transport.starts == [result.nonce]
+    handle = WorkerHandle(result.nonce, None if outcome == "ambiguous" else "worker-1")
+    assert transport.terminated == transport.confirmed == [handle]
+
+
+def test_neon_2_replay_never_starts_twice(trial_runner):
+    create, transport, ws = trial_runner
+    runner = create()
+    lane = replace(_lane(), lane_id="../../lane")
+    launched = runner.launch(lane)
+    for other in (runner, create()):
+        adopted = other.launch(lane)
+        assert adopted == launched and adopted.adopted is True
+    runner.stop(launched.agent_id)
+    adopted = create().launch(lane)
+    assert adopted == launched and adopted.adopted is True
+    assert not ws.worker_root.exists()
+    assert len(transport.starts) == 1
+
+
+def test_neon_2_interrupted_reservation(trial_runner, monkeypatch):
+    create, transport, _ = trial_runner
+
+    def interrupt(invocation, nonce, stream_path):
+        with pytest.raises(RunnerOutage, match="attempt-busy"):
+            create().launch(_lane())
+        raise KeyboardInterrupt()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transport, "start", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            create().launch(_lane())
+    runner = create()
+    with pytest.raises(RunnerOutage, match="attempt-uncertain"):
+        runner.launch(_lane())
+    assert not transport.starts
+    agent_id = runner.attempt_id_for_lane(_lane().lane_id)
+    runner.stop(agent_id)
+    result = runner.collect_result(agent_id)
+    assert transport.confirmed == [WorkerHandle(result.nonce)]
+    assert result.outcome == "ambiguous"
+
+
+def test_neon_2_identity_bound_status(trial_runner):
+    create, transport, _ = trial_runner
+    runner = create()
+    agent_id = runner.launch(_lane()).agent_id
+    for foreign in ("foreign", agent_id + "0", "gemini-trial-" + "0" * 24):
+        for method in (runner.status, runner.stop, runner.collect_result, runner.describe):
+            with pytest.raises(LaunchFailed, match="identity-mismatch"):
+                method(foreign)
+    transport.wrong_nonce = True
+    transport.poll_state = "exited"
+    with pytest.raises(LaunchFailed, match="identity-mismatch"):
+        runner.status(agent_id)
+    transport.wrong_nonce = False
+    transport.poll_state = "unknown"
+    with pytest.raises(RunnerOutage, match="status-unknown"):
+        runner.status(agent_id)
+    assert not transport.terminated
+    runner.stop(agent_id)
+    transport.wrong_nonce = True
+    lane = replace(_lane(), lane_id="other")
+    with pytest.raises(RunnerOutage, match="identity-mismatch"):
+        runner.launch(lane)
+    runner.stop(create().attempt_id_for_lane(lane.lane_id))
+    assert transport.confirmed[-1] == WorkerHandle(transport.starts[-1])
+
+
+@pytest.mark.parametrize("gone", [None, False, OSError("lost confirmation")])
+def test_neon_2_unknown_shutdown_blocks_next_start(trial_runner, gone):
+    create, transport, ws = trial_runner
+    runner = create()
+    agent_id = runner.launch(_lane()).agent_id
+    transport.gone = gone
+    transport.now += 10
+    with pytest.raises(RunnerOutage, match="shutdown-unknown"):
+        runner.collect_result(agent_id)
+    with pytest.raises(RunnerOutage, match="shutdown-unknown"):
+        create().stop(agent_id)
+    assert ws.worker_root.exists()
+    lane = replace(_lane(), lane_id="other")
+    for other in (runner, create()):
+        for method in (other.status, other.collect_result):
+            with pytest.raises(RunnerOutage, match="shutdown-unknown"):
+                method(agent_id)
+        with pytest.raises(RunnerOutage, match="shutdown-unknown-blocks-start"):
+            other.launch(lane)
+        with pytest.raises(RunnerOutage, match="shutdown-unknown-blocks-start"):
+            other.ping()
+    assert len(transport.starts) == 1
+    transport.gone = True
+    create().stop(agent_id)
+    assert not ws.worker_root.exists()
+    assert runner.collect_result(agent_id).outcome == "timeout"
+    runner.launch(lane)
+    assert len(transport.starts) == 2
+
+
+@pytest.mark.parametrize("state,model", [("running", "other"), ("exited", "other"), ("exited", None)])
+def test_neon_2_refuses_substitution(trial_runner, state, model):
+    create, transport, ws = trial_runner
+    runner = create()
+    agent_id = runner.launch(_lane()).agent_id
+    if model:
+        (ws.evidence / "stream.jsonl").write_text(json.dumps({"event": "init", "init": {"model": model}}))
+    transport.poll_state = state
+    result = runner.collect_result(agent_id)
+    assert result.refusals == ("model-substituted",)
+    assert result.torn_down == (state == "running")
+    runner.stop(agent_id)
+    assert create().collect_result(agent_id).refusals == result.refusals
+
+
+def test_neon_2_refuses_unsafe_launch(trial_runner, trial_env):
+    create, transport, ws = trial_runner
+    with pytest.raises(LaunchFailed, match="live-not-authorized"):
+        create(live=True).launch(_lane())
+    with pytest.raises(LaunchFailed, match="invalid-lane-id"):
+        create().launch(replace(_lane(), lane_id=" "))
+    with pytest.raises(LaunchFailed, match="unsupported-model"):
+        create().launch(_lane("other"))
+    for path in (trial_env["dev_home"], Path(trial_env["caller_env"]["ORCH_DB"]).parent, ws.worker_root):
+        with pytest.raises((ValueError, LaunchFailed)):
+            GeminiTrialRunner(ws, transport, path, environ=trial_env["caller_env"]).launch(_lane())
+    assert not transport.starts
+
+
+@pytest.mark.parametrize("damage", ["schema", "nonce", "symlink"])
+def test_neon_2_corrupt_record_blocks_start(trial_runner, tmp_path, damage):
+    create, transport, _ = trial_runner
+    create().launch(_lane())
+    (record,) = (tmp_path / "attempts").glob("*.json")
+    if damage == "symlink":
+        record.symlink_to(record.rename(tmp_path / "moved"))
+    elif damage == "nonce":
+        record.write_text(json.dumps({**json.loads(record.read_text()), "nonce": "foreign"}))
+    else:
+        record.write_text("{}")
+    with pytest.raises(RunnerOutage, match="attempt-record-corrupt"):
+        create().launch(replace(_lane(), lane_id="other"))
+    assert len(transport.starts) == 1
+
+
+def test_neon_2_never_removes_replaced_workspace(trial_runner, tmp_path):
+    create, _, ws = trial_runner
+    agent_id = create().launch(_lane()).agent_id
+    ws.worker_root.rename(tmp_path / "original")
+    ws.worker_root.mkdir()
+    with pytest.raises(RunnerOutage, match="isolation-missing"):
+        create().stop(agent_id)
+    assert ws.worker_root.exists()
