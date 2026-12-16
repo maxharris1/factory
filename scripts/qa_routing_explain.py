@@ -176,7 +176,16 @@ def _without_allocation(path: Path, findings: list[Finding]) -> tuple[FactoryCon
         return None, ()
     del qa["allocation"]
     config, _ = parse_factory_md(f"---\n{yaml.safe_dump(data, sort_keys=False)}---\n")
-    return config, errors if config else ()
+    return config, _redacted(errors) if config else ()
+
+
+def _redacted(errors: tuple[str, ...], shown: int = 5) -> tuple[str, ...]:
+    redacted = list(dict.fromkeys(
+        "qa.allocation has an unknown field" if message.startswith("unknown field ") else message
+        for message in errors
+    ))
+    hidden = len(redacted) - shown
+    return (*redacted[:shown], *([f"{hidden} more qa.allocation findings"] if hidden > 0 else []))
 
 
 class SnapshotError(ValueError):
@@ -217,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
         if not factory:
             factory, policy_findings = _without_allocation(args.factory_md, findings)
         routing, _ = load_routing_yml(args.routing)
-    except (OSError, ValueError):
+    except (OSError, ValueError, yaml.YAMLError):
         parser.error("cannot read project or routing configuration")
     if not factory or not routing:
         parser.error("invalid project or routing configuration")
