@@ -6619,7 +6619,10 @@ def test_a_failing_telemetry_table_does_not_stop_qa_startup(
 
     assert lab.lanes()[0][3] == "reported"
     assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
-    assert all("database or disk is full" in line for line in lab.logs if "qa activity" in line)
+    streams = [line for line in lab.logs if "qa activity" in line]
+    assert len(streams) == replay
+    assert all("(stage telemetry-table, OperationalError)" in line for line in streams)
+    assert not any("disk is full" in line for line in lab.logs)
 
 
 def test_a_slow_failing_activity_poll_does_not_move_the_lane_watch_or_heartbeat(
@@ -6738,9 +6741,12 @@ def test_a_locked_telemetry_table_keeps_the_pending_poll(
     finished = lab.run.rows("SELECT finished_at FROM qa_lanes")[0][0]
     assert [r["text"] for r in stream_records(replay_root, lab)] == ["final evidence"]
     assert lane_telemetry(lab) == [(lane, "qa", str(replay_root / "qa" / lane), job, finished)]
-    assert [line for line in lab.logs if "qa activity" in line] == [
-        "qa activity streams: OperationalError: database is locked"
-    ]
+    missed, resumed = [line for line in lab.logs if "qa activity" in line]
+    assert re.fullmatch(
+        r"qa activity streams: poll missed at \S+Z \(stage telemetry-table, OperationalError\); 1 attempt unobserved",
+        missed,
+    )
+    assert re.fullmatch(r"qa activity streams: polls resumed at \S+Z after 1 missed since \S+Z", resumed)
 
 
 def test_a_replay_finishes_only_after_a_poll_that_started_after_the_lane_closed(

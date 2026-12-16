@@ -27,6 +27,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from typing import IO, Literal, Protocol, get_args
@@ -129,6 +130,10 @@ _CAPTURE_FRAME = re.compile(r"(\d{1,12})\.jpg")
 _CAPTURE_SCENARIO = re.compile(r"(\d{1,12})\.scenario\.json")
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
+
+
+def _utc(at: float) -> str:
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _safe_log_detail(exc: Exception, *, max_len: int = 240) -> str:
@@ -1532,7 +1537,8 @@ class QaWorker:
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
     _checkpointed: set[str] = field(default_factory=set, repr=False)
     _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
-    _owed_polls: SimpleQueue[str] = field(default_factory=SimpleQueue, repr=False)
+    _owed_polls: SimpleQueue[LaneRow] = field(default_factory=SimpleQueue, repr=False)
+    _poll_gap: tuple[float, int] | None = field(default=None, init=False, repr=False)
     _replay_notes: dict[str, str] = field(default_factory=dict)
     _telemetry_ready: bool = False
     environment_manifest: Callable[[RunPlan, LaneRow, str], EnvironmentManifest | None] | None = None
@@ -2586,40 +2592,39 @@ class QaWorker:
 
     def _owe_activity(self, row: LaneRow) -> None:
         if self._streams_activity(row.runner):
-            self._owed_polls.put(row.lane_id)
+            self._owed_polls.put(row)
 
-    def _record_owed(self, connection: sqlite3.Connection) -> None:
-        owed: Counter[str] = Counter()
+    def _take_owed(self) -> list[LaneRow]:
+        rows: list[LaneRow] = []
         while True:
             try:
-                owed[self._owed_polls.get_nowait()] += 1
+                rows.append(self._owed_polls.get_nowait())
             except Empty:
-                break
-        try:
-            connection.executemany(
-                """
-                UPDATE qa_lanes SET activity_polls = COALESCE(activity_polls, 0) + ?
-                WHERE lane_id = ? AND COALESCE(activity_polls, 0) >= 0
-                """,
-                [(count, lane) for lane, count in owed.items()],
-            )
-            connection.commit()
-        except Exception:
-            for lane in owed.elements():
-                self._owed_polls.put(lane)
-            raise
+                return rows
 
     def stream_activity(self) -> None:
         if not self.environ.get(telemetry.REPLAY_ROOT_ENV):
             return
         open_lanes = ", ".join(f"'{state}'" for state in OPEN)
+        unrecorded = self._take_owed()
+        stage = "telemetry-table"
         try:
             if not self._telemetry_ready:
                 with self.queue.connect() as connection:
                     telemetry.ensure_table(connection)
                 self._telemetry_ready = True
             with self.queue.connect() as connection:
-                self._record_owed(connection)
+                stage = "record-owed"
+                connection.executemany(
+                    """
+                    UPDATE qa_lanes SET activity_polls = COALESCE(activity_polls, 0) + ?
+                    WHERE lane_id = ? AND COALESCE(activity_polls, 0) >= 0
+                    """,
+                    [(count, lane) for lane, count in Counter(row.lane_id for row in unrecorded).items()],
+                )
+                connection.commit()
+                unrecorded = []
+                stage = "read-owed"
                 owed = connection.execute(
                     f"""
                     SELECT l.*, j.repo AS repo FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
@@ -2628,10 +2633,33 @@ class QaWorker:
                     """
                 ).fetchall()
         except Exception as exc:
-            self.log(f"qa activity streams: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            for row in unrecorded:
+                self._owed_polls.put(row)
+            self._miss_poll(stage, exc, unrecorded)
             return
+        if self._poll_gap is not None:
+            since, missed = self._poll_gap
+            self._poll_gap = None
+            self.log(
+                f"qa activity streams: polls resumed at {_utc(self.queue.now())} "
+                f"after {missed} missed since {_utc(since)}"
+            )
         for item in owed:
             self._drain(LaneRow.of(item), item["repo"], item["activity_polls"])
+
+    def _miss_poll(self, stage: str, exc: Exception, unobserved: list[LaneRow]) -> None:
+        attempts = {row.lane_id: row for row in unobserved}
+        for row in attempts.values():
+            self._progress(row, unavailable=True)
+        if self._poll_gap is not None:
+            since, missed = self._poll_gap
+            self._poll_gap = (since, missed + 1)
+            return
+        now = self.queue.now()
+        self._poll_gap = (now, 1)
+        failure = " ".join(filter(None, (type(exc).__name__, getattr(exc, "sqlite_errorname", None))))
+        scope = f"{len(attempts)} attempt{'s' * (len(attempts) != 1)}" if attempts else "attempt unknown"
+        self.log(f"qa activity streams: poll missed at {_utc(now)} (stage {stage}, {failure}); {scope} unobserved")
 
     def _drain(self, row: LaneRow, repo: str, owed: int) -> None:
         closed = row.state not in OPEN

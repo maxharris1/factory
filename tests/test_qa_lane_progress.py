@@ -4,8 +4,12 @@ import dataclasses
 import errno
 import json
 import math
+import re
+import sqlite3
 import stat
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -13,6 +17,7 @@ from typing import Any, NoReturn
 import pytest
 
 from lib import qa_lane_diagnosis, qa_lane_progress, telemetry
+from lib import queue as queue_module
 from lib.handoff import parse_comment
 from lib.qa_cloud import Detail, LaneRow, decide
 from lib.qa_lane_diagnosis import RunnerDiagnosis, build_diagnosis, load_progress, render_text, report_to_dict
@@ -2604,3 +2609,172 @@ def test_stop_reply_progress_and_logs_redacted(tmp_path: Path, reply_class: Stop
             assert secret not in line
 
     assert _operational_logs(lab.logs) == control.logs
+
+
+_MISSED = re.compile(
+    r"qa activity streams: poll missed at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ "
+    r"\(stage record-owed, OperationalError SQLITE_BUSY\); (1 attempt|attempt unknown) unobserved"
+)
+_RESUMED = re.compile(
+    r"qa activity streams: polls resumed at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ "
+    r"after (\d+) missed since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+)
+
+
+@contextmanager
+def _sqlite_locked(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(queue_module, "BUSY_TIMEOUT_SECONDS", 0.05)
+    holder = sqlite3.connect(lab.run.queue.path, timeout=0.05, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    finally:
+        holder.rollback()
+        holder.close()
+        monkeypatch.undo()
+
+
+def _owing_lab(tmp_path: Path, replay_root: Path, *, proof: bool) -> Lab:
+    lab = _observer_lab(tmp_path, "claude-cloud", replay_root, "private")
+    lab.tick()
+    lab.worker.stream_activity()
+    lab.tick()
+    if proof:
+        [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_lanes")
+        prefix = lane_prefix(REPO, run_id, 1) + "live/qa-1"
+        lab.storage.objects[prefix + ".png"] = png()
+        lab.storage.objects[prefix + ".json"] = note("qa-1", "title visible")
+    return lab
+
+
+def _gap_lines(lab: Lab) -> list[str]:
+    return [line for line in lab.logs if line.startswith("qa activity streams")]
+
+
+@pytest.mark.parametrize("proof", [False, True], ids=["empty", "proof"])
+def test_unlocked_poll_control_reports_no_gap(tmp_path: Path, replay_root: Path, proof: bool) -> None:
+    lab = _owing_lab(tmp_path, replay_root, proof=proof)
+    lab.worker.stream_activity()
+    saved = _saved(lab)
+    assert saved.observer == "available"
+    assert saved.reached is (Milestone.CHECKPOINT if proof else Milestone.RUNNER_ACCEPTED)
+    assert _gap_lines(lab) == []
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(0,)]
+
+
+def test_locked_poll_is_a_timed_gap_not_an_empty_read(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = _owing_lab(tmp_path, replay_root, proof=True)
+    with _sqlite_locked(lab, monkeypatch):
+        for _ in range(3):
+            lab.worker.stream_activity()
+            lab.tick()
+    [missed] = _gap_lines(lab)
+    assert _MISSED.fullmatch(missed) and "1 attempt" in missed
+    saved = _saved(lab)
+    assert saved.observer == "unavailable"
+    assert saved.reached is Milestone.RUNNER_ACCEPTED
+    assert diagnose(saved).stage == "accepted-observer-unavailable"
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(0,)]
+    assert lab.worker._owed_polls.qsize() == 4
+
+    lab.worker.stream_activity()
+    resumed = _gap_lines(lab)[1]
+    assert _RESUMED.fullmatch(resumed)[1] == "3"
+    assert _saved(lab).reached is Milestone.CHECKPOINT
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(0,)]
+    lab.worker.stream_activity()
+    assert len(_gap_lines(lab)) == 2
+
+    for canary in ("locked", "database", str(lab.run.queue.path.parent), str(replay_root), "session_", "title visible"):
+        assert not any(canary in line for line in _gap_lines(lab)), canary
+        assert canary not in _saved_path(lab).read_text(encoding="utf-8"), canary
+
+
+def test_lock_without_an_owed_attempt_keeps_worker_level_uncertainty(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = _owing_lab(tmp_path, replay_root, proof=False)
+    lab.worker.stream_activity()
+    lab.worker = lab.new_worker()
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    monkeypatch.setattr(telemetry, "ensure_table", lambda connection: connection.execute("UPDATE jobs SET id = id"))
+    with _sqlite_locked(lab, monkeypatch):
+        lab.worker.stream_activity()
+    [missed] = _gap_lines(lab)
+    assert "attempt unknown unobserved" in missed
+    assert "stage telemetry-table" in missed
+    assert _saved(lab).observer == "available"
+
+
+@pytest.mark.parametrize("recovery", ["later-poll", "final-probe", "removed"])
+def test_released_lock_recovers_retained_proof_only(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch, recovery: str
+) -> None:
+    lab = _owing_lab(tmp_path, replay_root, proof=True)
+    start = lab.run.rows("SELECT started_at FROM qa_lanes")[0][0]
+    with _sqlite_locked(lab, monkeypatch):
+        lab.worker.stream_activity()
+    if recovery == "removed":
+        for key in [key for key in lab.storage.objects if f"/{LIVE_DIR}" in key]:
+            del lab.storage.objects[key]
+    if recovery != "final-probe":
+        lab.worker.stream_activity()
+    lab.run.now[0] = start + 300
+    lab.tick()
+    lab.worker.stream_activity()
+
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    assert lab.header()["result"] == "BLOCKED"
+    assert len(lab.launched()) == len(lab.fakes["claude-cloud"].stopped) == 1
+    assert lab.run.rows("SELECT finished_at - started_at FROM qa_lanes") == [(300,)]
+    lab.worker = lab.new_worker()
+    saved = _saved(lab)
+    assert saved.observer == "unavailable"
+    if recovery == "removed":
+        assert saved.reached is Milestone.RUNNER_ACCEPTED
+        stage = "accepted-observer-unavailable"
+        assert diagnose(saved).intervals["activity→checkpoint"] == "unknown:not-observable"
+    else:
+        assert saved.reached is Milestone.CHECKPOINT
+        stage = "checkpoint-without-bundle"
+    assert diagnose(saved).stage == stage
+    assert any(f"stalled at {stage}" in line for line in lab.logs)
+    assert _offline_report(lab)[0].stage_counts == {stage: 1}
+    assert not any("provider" in line or "outage" in line for line in _gap_lines(lab))
+
+
+def test_contention_leaves_a_healthy_sibling_and_valid_result_unchanged(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def run(locked: bool) -> tuple[object, ...]:
+        lab = Lab(tmp_path / str(locked), lanes=2)
+        lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+        lab.enqueue(ids=2)
+        lab.silent.add((0, 1))
+        lab.tick()
+        lab.worker.stream_activity()
+        for _ in range(3):
+            lab.tick()
+            if locked:
+                with _sqlite_locked(lab, monkeypatch):
+                    lab.worker.stream_activity()
+        lab.silent.clear()
+        lab.tick(2)
+        lab.worker.stream_activity()
+        return (
+            lab.lanes(),
+            lab.header()["result"],
+            lab.run.rows("SELECT state FROM jobs ORDER BY rowid"),
+            lab.run.rows("SELECT finished_at - started_at, activity_polls FROM qa_lanes ORDER BY slice"),
+            len(lab.launched()),
+            [diagnose(_saved(lab, lane)).stage for lane in (1, 2)],
+            len(_gap_lines(lab)),
+        )
+
+    control, contended = run(False), run(True)
+    assert control[1] == "PASS"
+    assert contended[:5] == control[:5]
+    assert control[6] == 0 and contended[6] == 2
+    assert contended[5] == control[5] == ["handover-complete", "handover-complete"]
