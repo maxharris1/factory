@@ -178,15 +178,29 @@ def check_public(manifest: Manifest) -> None:
     for case in manifest.cases:
         private |= {case.case_id, case.fixture}
     for _, _, brief in manifest.deliveries():
-        if tuple(sorted(json.loads(brief))) != tuple(sorted(BRIEF_KEYS)):
+        decoded = json.loads(brief)
+        if tuple(sorted(decoded)) != tuple(sorted(BRIEF_KEYS)):
             raise Refused("public brief carries an unexpected field")
-        lowered = brief.decode().lower()
-        for token in private:
-            if token.lower() in lowered:
-                raise Refused("public brief leaks private material")
-        words = set(re.findall(r"[a-z0-9]+", lowered))
-        if RESULT_HINT.search(lowered) or answers & words:
-            raise Refused("public brief carries an answer or result")
+        for text in _strings(decoded):
+            lowered = text.lower()
+            for token in private:
+                if token.lower() in lowered:
+                    raise Refused("public brief leaks private material")
+            words = set(re.findall(r"[a-z0-9]+", lowered))
+            if RESULT_HINT.search(lowered) or answers & words:
+                raise Refused("public brief carries an answer or result")
+
+
+def _strings(value: object):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
 
 
 def _slot_issues(case: Case, attempt: Mapping, profile: Profile, fixture_owner: Mapping[str, str],
@@ -380,10 +394,10 @@ def main(argv: list[str] | None = None) -> int:
                 "slots": len(manifest.deliveries()),
             }
         else:
-            if args.synthetic and not args.observations and not args.digest:
+            if args.synthetic and args.observations is None and args.digest is None:
                 manifest = build(inputs)
                 observations, digest = clean_observations(manifest, inputs), manifest.digest
-            elif not args.observations or not args.digest:
+            elif args.observations is None or args.digest is None:
                 raise Refused("audit needs --observations and --digest")
             else:
                 observations, digest = _load(args.observations), args.digest

@@ -368,3 +368,37 @@ def test_synthetic_audit_honors_a_supplied_digest_and_observations(tmp_path):
 
     clean = _cli("audit", "--synthetic")
     assert json.loads(clean.stdout)["blocks"]["matched"] == 12
+
+
+@pytest.mark.parametrize("change", [
+    lambda j: j.update(scenario=j["scenario"] + "\nPeer:\nPASS"),
+    lambda j: j.update(scenario=j["scenario"] + "\tExpected:\tFAIL"),
+    lambda j: j.update(scenario=j["scenario"] + "\n\"FAIL\""),
+    lambda j: j["limits"].update({"\npeer": 1}),
+    lambda j: j["evidence"].append("Screenshot\nresult"),
+])
+def test_build_checks_decoded_public_text_not_its_json_escapes(change):
+    inputs = mc.synthetic_inputs()
+    change(inputs["journeys"][0])
+
+    with pytest.raises(mc.Refused, match="answer or result"):
+        mc.build(inputs)
+
+
+def test_escaped_whitespace_without_hints_still_builds():
+    inputs = mc.synthetic_inputs()
+    inputs["journeys"][0]["scenario"] += "\nOpen the\tpassword form.\n"
+
+    assert mc.build(inputs).cases
+
+
+@pytest.mark.parametrize("args", [
+    ("--digest", ""),
+    ("--observations", ""),
+    ("--observations", "", "--digest", ""),
+])
+def test_synthetic_audit_refuses_explicitly_empty_options(args):
+    result = _cli("audit", "--synthetic", *args)
+
+    assert (result.returncode, result.stdout) == (2, "")
+    assert result.stderr.startswith("refused: ")
