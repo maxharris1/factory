@@ -22,6 +22,12 @@ Stage = Literal[
     "accepted-observer-unavailable",
     "accepted-observer-unknown",
     "activity-without-checkpoint",
+    "checkout-in-progress",
+    "checkout-without-boot",
+    "boot-without-ready",
+    "ready-without-doctor",
+    "doctor-failed",
+    "doctor-without-checkpoint",
     "checkpoint-without-bundle",
     "handover-complete",
 ]
@@ -80,11 +86,28 @@ class Milestone(IntEnum):
     LAUNCH_CALLED = 1
     RUNNER_ACCEPTED = 2
     FIRST_ACTIVITY = 3
-    CHECKPOINT = 4
-    BUNDLE = 5
+    CHECKOUT_STARTED = 4
+    CHECKOUT_DONE = 5
+    BOOT_STARTED = 6
+    APP_READY = 7
+    DOCTOR_FAILED = 8
+    DOCTOR_PASSED = 9
+    CHECKPOINT = 10
+    BUNDLE = 11
 
 
 _MILESTONES_BY_NAME: Mapping[str, Milestone] = MappingProxyType({m.name: m for m in Milestone})
+
+_STARTUP_STAGE_BY_MILESTONE: Mapping[Milestone, Stage] = MappingProxyType({
+    Milestone.CHECKOUT_STARTED: "checkout-in-progress",
+    Milestone.CHECKOUT_DONE: "checkout-without-boot",
+    Milestone.BOOT_STARTED: "boot-without-ready",
+    Milestone.APP_READY: "ready-without-doctor",
+    Milestone.DOCTOR_FAILED: "doctor-failed",
+    Milestone.DOCTOR_PASSED: "doctor-without-checkpoint",
+})
+
+_STARTUP_MILESTONES: frozenset[Milestone] = frozenset(_STARTUP_STAGE_BY_MILESTONE)
 
 
 @dataclass(frozen=True)
@@ -285,6 +308,35 @@ def _observed_interval(
     return fallback
 
 
+def _startup_interval(
+    progress: LaneProgress,
+    start: Milestone,
+    end: Milestone,
+    has_startup: bool,
+) -> IntervalValue:
+    if not has_startup:
+        return "unknown:not-reported"
+    if progress.reached is None or progress.reached < end:
+        if progress.observer == "unavailable":
+            return "unknown:not-observable"
+        if progress.observer is None:
+            return "unknown:not-recorded"
+        return "unknown:not-reached"
+    if start not in progress.observed or end not in progress.observed:
+        return "unknown:implied"
+    return max(0.0, progress.observed[end] - progress.observed[start])
+
+
+def _doctor_interval(progress: LaneProgress, has_startup: bool) -> IntervalValue:
+    end = (
+        Milestone.DOCTOR_PASSED
+        if Milestone.DOCTOR_PASSED in progress.observed
+        or (progress.reached is not None and progress.reached >= Milestone.DOCTOR_PASSED)
+        else Milestone.DOCTOR_FAILED
+    )
+    return _startup_interval(progress, Milestone.APP_READY, end, has_startup)
+
+
 def diagnose(progress: LaneProgress) -> Diagnosis:
     reached = progress.reached
     if reached is None or reached == Milestone.LAUNCH_CALLED:
@@ -298,6 +350,8 @@ def diagnose(progress: LaneProgress) -> Diagnosis:
             stage = "accepted-without-activity" if progress.activity_observable else "accepted-without-checkpoint"
         else:
             stage = "activity-without-checkpoint"
+    elif reached in _STARTUP_STAGE_BY_MILESTONE:
+        stage = _STARTUP_STAGE_BY_MILESTONE[reached]
     elif reached == Milestone.CHECKPOINT:
         stage = "checkpoint-without-bundle"
     else:
@@ -313,20 +367,22 @@ def diagnose(progress: LaneProgress) -> Diagnosis:
         activity_to_checkpoint = _observed_interval(
             progress, Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT, fallback
         )
-    elif progress.activity_observable:
+    elif progress.activity_observable or Milestone.FIRST_ACTIVITY in progress.observed:
         accept_to_activity = _interval(progress, Milestone.RUNNER_ACCEPTED, Milestone.FIRST_ACTIVITY)
         activity_to_checkpoint = _interval(progress, Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT)
     else:
         accept_to_activity = "unknown:not-observable"
         activity_to_checkpoint = "unknown:not-observable"
 
+    has_startup = bool(_STARTUP_MILESTONES.intersection(progress.observed))
     intervals: dict[str, IntervalValue] = {
         "launch→accept": _interval(progress, Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED),
         "accept→activity": accept_to_activity,
         "activity→checkpoint": activity_to_checkpoint,
         "checkpoint→bundle": _interval(progress, Milestone.CHECKPOINT, Milestone.BUNDLE),
-        "boot": "unknown:not-reported",
-        "doctor": "unknown:not-reported",
+        "checkout": _startup_interval(progress, Milestone.CHECKOUT_STARTED, Milestone.CHECKOUT_DONE, has_startup),
+        "boot": _startup_interval(progress, Milestone.BOOT_STARTED, Milestone.APP_READY, has_startup),
+        "doctor": _doctor_interval(progress, has_startup),
     }
     stop_reply: StopReplyClass = "unknown" if progress.stop is None else progress.stop.reply_class
     stop_observed_at = None if progress.stop is None else progress.stop.observed_at
