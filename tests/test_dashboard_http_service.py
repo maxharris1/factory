@@ -2299,33 +2299,59 @@ def _refresh_section() -> str:
     return " ".join(text[start:end if end != -1 else len(text)].split())
 
 
-@pytest.mark.parametrize("after_restart", [401, 404])
+@pytest.mark.parametrize("case", ["accepted", "denied", "denied-restore-fails", "restart-fails"])
 def test_refresh_probes_the_old_handler_then_the_new_one_as_the_procedure_says(
-        stale: Preview, app: Listener, after_restart: int) -> None:
+        stale: Preview, app: Listener, case: str) -> None:
     node = stale.node
     node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory",
                    DASHBOARD_GITHUB_CLIENT_ID="SENTINEL-client")
-    app.detail_statuses = [404, after_restart]
+    app.detail_statuses = [404, 401 if case == "accepted" else 404]
+    if case == "denied-restore-fails":
+        _install_mv_fault(node, node.installed_app, nth=2)
+    if case == "restart-fails":
+        (node.units.dir / f"fail-once.restart.{HTTP_UNIT}").touch()
     old = _sha12(node.installed_app)
     result = stale.run(verb="refresh")
+    output = result.stdout + result.stderr
     assert "qa detail: route absent" in result.stdout
-    assert [path for _, path, _ in app.requests].count("/api/qa/runs/" + "0" * 32) == 2
-    if after_restart == 401:
-        assert result.returncode == 0, result.stdout + result.stderr
+    probes = [path for _, path, _ in app.requests].count("/api/qa/runs/" + "0" * 32)
+    postcheck = "refresh failed at postcheck: anonymous QA detail probe did not return 401 or 403"
+    if case == "accepted":
+        assert result.returncode == 0, output
+        assert probes == 2
         assert node.installed_app.read_bytes() == stale.approved.read_bytes()
-    else:
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert "refresh failed at postcheck: anonymous QA detail probe did not return 401 or 403" in result.stderr
+    elif case == "denied":
+        assert result.returncode == 1, output
+        assert probes == 2
+        assert postcheck in result.stderr
         assert f"restored previous handler {old}; HTTP service live" in result.stderr
         assert node.installed_app.read_bytes() == STALE
+    elif case == "denied-restore-fails":
+        assert result.returncode == 6, output
+        assert probes == 2
+        assert postcheck in result.stderr
+        assert "RECOVERY FAILED at restore-swap" in result.stderr
+        assert node.installed_app.read_bytes() == stale.approved.read_bytes()
+    else:
+        assert result.returncode == 1, output
+        assert probes == 1
+        assert "refresh failed at restart:" in result.stderr
+        assert postcheck not in result.stderr
+        assert f"restored previous handler {old}; HTTP service live" in result.stderr
 
     doc = _refresh_section()
     assert "send one anonymous" not in doc
+    assert "restores the previous handler and exits 1" not in doc
+    assert "1 means it did not" not in doc
     for fact in ("describes the handler that is running before the refresh",
                  "`DASHBOARD_DB_PATH` and `DASHBOARD_GITHUB_CLIENT_ID`",
                  "probes again after the restart",
                  "anonymous QA detail probe did not return 401 or 403",
-                 "restores the previous handler and exits 1"):
+                 "tries to restore the previous handler",
+                 "exits 1 when the restore brings the previous handler back live",
+                 "exits 6 when the restore fails",
+                 "`RECOVERY FAILED at restore-<step>`",
+                 "`refresh failed at <step>`"):
         assert fact in doc, f"refresh procedure is missing {fact!r}"
 
 
