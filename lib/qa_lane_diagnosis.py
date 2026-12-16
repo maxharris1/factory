@@ -14,7 +14,7 @@ import sqlite3
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -1804,7 +1804,37 @@ def render_text(report: LaneDiagnosisReport) -> str:
         lines.append(f"    reason: {entry.reason}")
     if report.slow_warning is not None:
         lines.extend(["", *_render_slow_warning(report.slow_warning)])
+    if report.launch_spacing is not None:
+        lines.extend(["", *_render_launch_spacing(report.launch_spacing)])
     return "\n".join(lines) + "\n"
+
+
+def _counts(counts: Mapping[str, int]) -> str:
+    return ", ".join(f"{k}={v}" for k, v in counts.items() if v)
+
+
+def _render_launch_spacing(spacing: LaunchSpacingReport) -> list[str]:
+    lines = [
+        f"Launch spacing (opt-in): launches within {spacing.spacing_seconds:g}s, "
+        f"window [{spacing.since}, {spacing.until})"
+    ]
+    if not spacing.providers:
+        lines.append("  (no cloud attempts in window)")
+    for runner, provider in spacing.providers.items():
+        lines.append(
+            f"  {runner}: {provider.in_window_attempts} in window, {provider.accepted_attempts} accepted, "
+            f"{provider.unobserved_launch_time_peers} without a launch time"
+        )
+        lines.append(f"    status: {_counts(provider.status_counts) or 'none'}")
+        for stratum, cells in provider.strata.items():
+            for status, cell in cells.items():
+                if not cell.attempts:
+                    continue
+                line = f"    {stratum}/{status} {cell.attempts}: {_counts(cell.outcomes)}"
+                if any(cell.timeouts.values()):
+                    line += f" | timeouts: {_counts(cell.timeouts)}"
+                lines.append(line)
+    return lines
 
 
 def _render_slow_warning(warning: SlowAttemptWarning) -> list[str]:
@@ -1920,4 +1950,6 @@ def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
             "outcomes_by_status": {k: dict(v) for k, v in warning.outcomes_by_status.items()},
             "stages_by_status": {k: dict(v) for k, v in warning.stages_by_status.items()},
         }
+    if report.launch_spacing is not None:
+        payload["launch_spacing"] = asdict(report.launch_spacing)
     return payload
