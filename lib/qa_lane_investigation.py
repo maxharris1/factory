@@ -34,6 +34,8 @@ _HASH_CHUNK = 65536
 _HEX_LOWER = frozenset("0123456789abcdef")
 _WRITE_PROBES = frozenset(probe.id for probe in qa_charter.CATALOG if probe.writes)
 _SELECTION = "selection-rapid-switch"
+POST_BOOT_PROBES: tuple[str, ...] = (_SELECTION,)
+_MEASUREMENT_RECORD = "exploration/measurement.json"
 _RESET_RESERVE_SECONDS = 10.0
 ProbeRunner = Callable[[Probe, Path, float], Observation]
 T = TypeVar("T")
@@ -516,7 +518,12 @@ def drive_selection_rapid_switch(
 
 
 def _valid_artifact(work_dir: Path, name: str) -> bool:
-    if not name.startswith("exploration/") or "\\" in name or "\x00" in name or name == qa_exploration.RECORD:
+    if (
+        not name.startswith("exploration/")
+        or "\\" in name
+        or "\x00" in name
+        or name in (qa_exploration.RECORD, _MEASUREMENT_RECORD)
+    ):
         return False
     path = work_dir
     for part in name.split("/"):
@@ -525,8 +532,11 @@ def _valid_artifact(work_dir: Path, name: str) -> bool:
         path = path / part
         if path.is_symlink():
             return False
-    info = path.stat()
-    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0
 
 
 def _reset_and_verify(
@@ -691,9 +701,22 @@ def investigate(
     except OSError:
         parsed = qa_exploration.Refused("cannot write exploration record")
     else:
-        parsed = qa_exploration.read(
-            request.work_dir, offer, run_id=binding.run_id, lane=request.lane_no, commit=binding.revision
-        )
+        loaded = qa_exploration._load_record(request.work_dir)
+        if isinstance(loaded, qa_exploration.Refused):
+            parsed = loaded
+        else:
+            root = request.work_dir.resolve()
+            parsed = qa_exploration.parse_record(
+                loaded,
+                run_id=binding.run_id,
+                lane=request.lane_no,
+                commit=binding.revision,
+                allowed=frozenset(probe.id for probe in eligible.probes),
+                actions=offer.actions,
+                minutes=offer.minutes,
+                expected_reset=offer.reset,
+                resolve_artifact=lambda item: qa_exploration._artifact(request.work_dir, root, item),
+            )
     artifacts = _verify_required(request.work_dir, eligible.required)
     return Investigated(parsed, actions, reset, cleanup_error=cleanup_error, artifacts=artifacts)
 

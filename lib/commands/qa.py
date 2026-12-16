@@ -40,7 +40,7 @@ from lib.commands.common import (
 )
 
 _SCRATCH = Path("/tmp")
-_SELECTION = "selection-rapid-switch"
+_SELECTION = qa_lane_investigation._SELECTION
 _REAL_MONOTONIC = time.monotonic
 
 
@@ -309,7 +309,8 @@ def _investigate_lane(
                 request = InvestigationRequest(
                     lane_no=args.lane_no, kind=kind, binding=binding, measurement=measurement, qa=qa, exploration=found,
                     scenarios=scenarios, work_dir=args.folder, target=target, url=qa.lane.base_url,
-                    requested=(_SELECTION,), lane_deadline=lane_deadline, command_deadline=command_deadline,
+                    requested=qa_lane_investigation.POST_BOOT_PROBES,
+                    lane_deadline=lane_deadline, command_deadline=command_deadline,
                 )
                 runners = {_SELECTION: _selection_runner(probes, request.url)}
                 return qa_lane_investigation.investigate(request, runners, clock=clock), measurement.receipt()

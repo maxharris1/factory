@@ -30,7 +30,18 @@ from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from typing import IO, Literal, Protocol, get_args
 
-from lib import attention, device_pool, job_detail, lane_limit, live_settings, qa_capabilities as caps, qa_exploration, telemetry
+from lib import (
+    attention,
+    device_pool,
+    job_detail,
+    lane_limit,
+    live_settings,
+    qa_capabilities as caps,
+    qa_charter,
+    qa_exploration,
+    qa_lane_investigation,
+    telemetry,
+)
 from lib.browser_stream import FrameStore
 from lib.brief.qa import (
     AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, PostBoot, Scenario, pack_ids, render_qa_brief,
@@ -3132,6 +3143,7 @@ class QaWorker:
                         measurement=measurement,
                         record=raw_record,
                         resolve_artifact=lambda item, f=folder, r=root: qa_exploration._artifact(f, r, item),
+                        read_artifact=lambda path, f=folder, r=root: _read_exploration_artifact(f, r, path),
                     )
                     if status is None or status.stage == "requested":
                         continue
@@ -4002,6 +4014,104 @@ def _exploration_artifact_path_ok(raw: object) -> bool:
     )
 
 
+def _post_boot_probes(
+    config: qa_exploration.Config,
+    scenarios: Sequence[Scenario],
+    *,
+    lane_id: str,
+    attempt: int,
+) -> frozenset[str]:
+    offered = qa_exploration.offered_probes(config, scenarios, lane=lane_id, attempt=attempt)
+    requested = frozenset(qa_lane_investigation.POST_BOOT_PROBES)
+    return requested if requested <= offered else frozenset()
+
+
+def _read_exploration_artifact(folder: Path, root: Path, canonical: str) -> bytes | None:
+    if not _exploration_artifact_path_ok(canonical):
+        return None
+    pure = PurePosixPath(canonical)
+    current = folder
+    for part in pure.parts:
+        current = current / part
+        if current.is_symlink():
+            return None
+    try:
+        resolved = current.resolve(strict=True)
+        if not resolved.is_relative_to(root / "exploration"):
+            return None
+        info = resolved.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        if info.st_size <= 0 or info.st_size > qa_exploration.RECORD_CAP:
+            return None
+        return resolved.read_bytes()
+    except OSError:
+        return None
+
+
+def _selection_capture_ok(payload: object, counterevidence: str | None) -> bool:
+    if not isinstance(payload, list) or len(payload) != 2:
+        return False
+    captures: list[qa_charter.Capture] = []
+    for item in payload:
+        if not isinstance(item, Mapping):
+            return False
+        previous = item.get("previous")
+        requested = item.get("requested")
+        selected = item.get("selected")
+        shown = item.get("shown")
+        if (
+            type(previous) is not str
+            or not previous.strip()
+            or type(requested) is not str
+            or not requested.strip()
+            or previous == requested
+            or type(selected) is not str
+            or type(shown) is not str
+        ):
+            return False
+        captures.append(qa_charter.Capture(previous, requested, selected, shown))
+    contrary = "\n".join(
+        f"previous={c.previous} requested={c.requested} selected={c.selected} shown={c.shown}"
+        for c in qa_charter.contradictions(tuple(captures))
+    )
+    expected = qa_exploration._clean(contrary) if contrary else None
+    return counterevidence == expected
+
+
+def _usable_probe_evidence(
+    obs: qa_exploration.Observation,
+    raw_artifacts: Sequence[object],
+    resolve_artifact: Callable[[object], str | None],
+    read_artifact: Callable[[str], bytes | None] | None,
+) -> bool:
+    if not raw_artifacts or not obs.artifacts:
+        return False
+    if any(resolve_artifact(item) is None for item in raw_artifacts):
+        return False
+    if read_artifact is None:
+        return True
+    selection_capture_verified = False
+    for path in obs.artifacts:
+        raw = read_artifact(path)
+        if not raw:
+            return False
+        if PurePosixPath(path).suffix.lower() == ".json":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return False
+            if not isinstance(payload, (Mapping, list)) or not payload:
+                return False
+            if obs.probe == qa_lane_investigation._SELECTION and _selection_capture_ok(
+                payload, obs.counterevidence
+            ):
+                selection_capture_verified = True
+    if obs.probe == qa_lane_investigation._SELECTION:
+        return selection_capture_verified
+    return True
+
+
 def post_boot_skip(
     config: qa_exploration.Config | None,
     scenarios: Sequence[Scenario],
@@ -4029,7 +4139,7 @@ def post_boot_skip(
         return "budget exceeds half the lane timeout"
     if config.minutes + qa_exploration.HANDOVER_MARGIN_MINUTES >= timeout_minutes:
         return "budget leaves no time for the required checks and Hand-over"
-    if not qa_exploration.offered_probes(config, scenarios, lane=lane_id, attempt=attempt):
+    if not _post_boot_probes(config, scenarios, lane_id=lane_id, attempt=attempt):
         return "no runnable probe"
     return None
 
@@ -4044,7 +4154,7 @@ def exploration_status(
     measurement: Mapping[str, object] | None,
     record: Mapping[str, object] | qa_exploration.Refused,
     resolve_artifact: Callable[[object], str | None],
-    max_actions: int | None = None,
+    read_artifact: Callable[[str], bytes | None] | None = None,
 ) -> ExplorationStatus | None:
     if config is None:
         return None
@@ -4085,8 +4195,17 @@ def exploration_status(
     statuses = {cap.name: cap.status for cap in manifest.capabilities}
     if statuses.get(caps.FIXTURES) != caps.MEASURED:
         return ExplorationStatus("eligible", "declined: fixture reset is not measured")
+    allowed = _post_boot_probes(config, scenarios, lane_id=binding.lane_id, attempt=binding.attempt)
     investigation = measurement.get("investigation")
-    if not isinstance(investigation, Mapping) or type(investigation.get("artifacts_intact")) is not bool:
+    if (
+        not isinstance(investigation, Mapping)
+        or type(investigation.get("artifacts_intact")) is not bool
+        or type(investigation.get("actions")) is not int
+        or not (0 <= investigation["actions"] <= min(config.actions, len(allowed)))
+        or type(investigation.get("stopped")) is not str
+        or not investigation["stopped"].strip()
+        or type(investigation.get("reset_verified")) is not bool
+    ):
         return ExplorationStatus("eligible", "no post-boot receipt")
     if investigation["artifacts_intact"] is False:
         return ExplorationStatus("eligible", "required proof changed during exploration")
@@ -4094,23 +4213,23 @@ def exploration_status(
         return ExplorationStatus("offered", record.reason)
     if not isinstance(record, Mapping):
         return ExplorationStatus("offered", "malformed exploration record")
-    allowed = qa_exploration.offered_probes(config, scenarios, lane=binding.lane_id, attempt=binding.attempt)
-    actions = config.actions if max_actions is None else min(config.actions, max_actions)
     parsed = qa_exploration.parse_record(
         record,
         run_id=binding.run_id,
         lane=binding.lane_no,
         commit=binding.commit,
         allowed=allowed,
-        actions=actions,
+        actions=config.actions,
         minutes=config.minutes,
         expected_reset=reset,
         resolve_artifact=resolve_artifact,
+        deduplicate_probes=True,
     )
     if isinstance(parsed, qa_exploration.Refused):
         return ExplorationStatus("offered", parsed.reason)
     raw_observations = record.get("observations")
     assert isinstance(raw_observations, list)
+    kept_raw_artifacts: dict[str, list[object]] = {}
     for entry in raw_observations:
         if not isinstance(entry, Mapping):
             continue
@@ -4119,23 +4238,40 @@ def exploration_status(
             not _exploration_artifact_path_ok(item) for item in raw_artifacts
         ):
             return ExplorationStatus("offered", "artifact outside exploration")
-    deduped_obs: list[qa_exploration.Observation] = []
-    seen_probes: set[str] = set()
-    duplicate_probes = 0
+        if (
+            qa_exploration._parse_observation(entry, allowed, resolve_artifact) is not None
+            and isinstance(raw_artifacts, list)
+            and entry["probe"] not in kept_raw_artifacts
+        ):
+            kept_raw_artifacts[entry["probe"]] = raw_artifacts
+    inv_actions = investigation["actions"]
+    inv_stopped = investigation["stopped"]
+    inv_reset_verified = investigation["reset_verified"]
+    raw_reset = record.get("reset")
+    max_observations = inv_actions - 1 if inv_stopped == "probe-error" else inv_actions
+    if (
+        inv_stopped not in qa_exploration._STOPPED
+        or record.get("stopped") != inv_stopped
+        or parsed.stopped != inv_stopped
+        or parsed.dropped_over_budget > 0
+        or len(parsed.observations) > max_observations
+        or not isinstance(raw_reset, Mapping)
+        or type(raw_reset.get("verified")) is not bool
+        or raw_reset["verified"] is not inv_reset_verified
+        or parsed.reset_confirmed is not inv_reset_verified
+    ):
+        return ExplorationStatus("offered", "exploration record disagrees with measurement")
     for obs in parsed.observations:
-        if obs.probe in seen_probes:
-            duplicate_probes += 1
-            continue
-        seen_probes.add(obs.probe)
-        deduped_obs.append(replace(obs, artifacts=tuple(dict.fromkeys(obs.artifacts))))
-    deduped = replace(
-        parsed,
-        observations=tuple(deduped_obs),
-        dropped_out_of_charter=parsed.dropped_out_of_charter + duplicate_probes,
-    )
-    if deduped.reset_confirmed:
-        return ExplorationStatus("reset-confirmed", None, deduped)
-    return ExplorationStatus("executed", "reset unconfirmed", deduped)
+        if not _usable_probe_evidence(
+            obs,
+            kept_raw_artifacts.get(obs.probe, ()),
+            resolve_artifact,
+            read_artifact,
+        ):
+            return ExplorationStatus("offered", "missing probe evidence")
+    if parsed.reset_confirmed:
+        return ExplorationStatus("reset-confirmed", None, parsed)
+    return ExplorationStatus("executed", "reset unconfirmed", parsed)
 
 
 def _stale_binding_fields(binding: Mapping[str, object], row: LaneRow | ExplorationBinding) -> tuple[str, ...]:
