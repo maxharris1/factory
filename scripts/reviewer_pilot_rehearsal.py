@@ -552,6 +552,10 @@ def _check_repeat_run(
     primary_result: dict, ledger_before: bytes, primary_events: Sequence[dict],
 ) -> tuple[bool, dict]:
     reservations_before = sum(row.get("event") == "reserve" for row in primary_events)
+    original_reservations = len(
+        {row["case_id"] for row in primary_events if row.get("event") == "reserve"}
+        - {row["case_id"] for row in primary_events if row.get("event") == "release"}
+    )
     repeat_calls: list[tuple[str, str]] = []
     observed = tuple(_observed(adapter, repeat_calls) for adapter in adapters)
     again = reviewer_pilot.run(**inputs, directory=fixture.private, adapters=observed, launch=True,
@@ -565,8 +569,8 @@ def _check_repeat_run(
     spent_delta = round(again["spent_usd"] - primary_result["spent_usd"], 6)
     ledger_unchanged = ledger_after == ledger_before
     passed = (
-        primary_result["completed"] > 0
-        and duplicate_skips == primary_result["completed"]
+        original_reservations > 0
+        and duplicate_skips == original_reservations
         and new_reservations == 0
         and ledger_unchanged
         and not repeat_calls
@@ -575,7 +579,8 @@ def _check_repeat_run(
     )
     return passed, {
         "outcome": "refused", "reason": "duplicate_case",
-        "duplicate_skips": duplicate_skips, "new_reservations": new_reservations,
+        "original_reservations": original_reservations, "duplicate_skips": duplicate_skips,
+        "new_reservations": new_reservations,
         "extra_adapter_calls": len(repeat_calls), "ledger_unchanged": ledger_unchanged,
         "spent_usd_delta": spent_delta,
         "synthesized_judgment": bool(new_verdicts), "synthesized_approval": "approve" in new_verdicts,
