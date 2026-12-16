@@ -9,9 +9,15 @@ from pathlib import Path
 import pytest
 
 from lib.dispatch.caps.resume import _ParsedTargets, _explicit_overrule_targets
-from lib.dispatch.qa import Failed, FixFromQa, report_revision
-from tests.qa_support import REPO, TICKET, Harness, qa_report, ready, scenarios, verdict
+from lib.dispatch.qa import Failed, FixFromQa, HonorOverrule, Proceed, ReviewFix, decide_gate, report_revision
+from lib.dispatch.types import CIResult
+from lib.dispatcher import Dispatcher
+from lib.factory_md import HoldConfig
+from lib.queue import SQLiteJobQueue
+from tests.qa_support import APPROVALS, REPO, TICKET, TRUSTED, Harness, qa_report, ready, scenarios, verdict
+from tests.test_dispatcher import FakeGrokDelivery
 from tests.test_qa_gate_table import blocking
+from tests.test_t3_convergence import _qa_round as ticket_qa_round
 
 HEAD_2 = "2" * 40
 HEAD_3 = "3" * 40
@@ -928,3 +934,770 @@ def test_explicit_overrule_targets_keeps_qa1_when_other_id_is_only_explanation(c
 )
 def test_explicit_overrule_targets_rejects_additional_or_malformed_targets_in_clauses(choice: str) -> None:
     assert _explicit_overrule_targets(choice) == _ParsedTargets(unparsed=True)
+
+
+def _overruled_repeat_ready_for_approve(tmp_path: Path) -> Harness:
+    run = _parked_qa_repeat(tmp_path)
+    run.post("go-overrule", OVERRULE_GO)
+    run.poll()
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("review", 1)]
+    run.finish("codex", "v2b")
+    return run
+
+
+def _rebuild_dispatcher(run: Harness, tmp_path: Path) -> None:
+    db_path = tmp_path / "orch.db"
+    rebuilt_queue = SQLiteJobQueue(db_path, clock=lambda: run.now[0])
+    rebuilt_dispatcher = Dispatcher(
+        db_path,
+        rebuilt_queue,
+        trusted_logins=TRUSTED,
+        review_actions=run.actions,
+        grok_delivery=FakeGrokDelivery(),
+        approvals=APPROVALS,
+    )
+    run.queue = rebuilt_queue
+    run.dispatcher = rebuilt_dispatcher
+    run.thread.dispatcher = rebuilt_dispatcher
+
+
+def _replace_report_and_sync_revision(run: Harness, comment_id: str, new_body: str) -> None:
+    updated_report = None
+    updated_comments = []
+    for comment in run.thread.comments:
+        if comment.id == comment_id:
+            updated_report = dataclasses.replace(comment, body=new_body)
+            updated_comments.append(updated_report)
+        else:
+            updated_comments.append(comment)
+    assert updated_report is not None
+    run.thread.comments = updated_comments
+    revision = report_revision(updated_report)
+    with run.queue.connect() as connection:
+        connection.execute(
+            "UPDATE qa_overrules SET report_revision = ? WHERE report_id = ?",
+            (revision, comment_id),
+        )
+        connection.execute(
+            "UPDATE review_events SET qa_report_revision = ? WHERE qa_report_id = ?",
+            (revision, comment_id),
+        )
+        connection.commit()
+
+
+def test_decide_gate_honors_overrule_only_for_approve_failed() -> None:
+    assert decide_gate("APPROVE", Failed("q2"), overruled=True) == HonorOverrule("q2")
+    assert decide_gate("APPROVE", Failed("q2")) == FixFromQa("q2")
+    assert decide_gate("APPROVE", Failed("q2"), overruled=False) == FixFromQa("q2")
+    assert decide_gate("REVISE", Failed("q2"), overruled=True) == ReviewFix("q2", "q2")
+    assert decide_gate("BLOCKED", Failed("q2"), overruled=True) == Proceed()
+
+
+def test_same_head_approve_honors_overruled_qa_finding_once(tmp_path: Path) -> None:
+    run = _parked_qa_repeat(tmp_path)
+    qa_runs_before = run.rows("SELECT * FROM qa_runs ORDER BY rowid")
+
+    run.post("go-overrule", OVERRULE_GO)
+    run.poll()
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("review", 1)]
+
+    run.finish("codex", "v2b")
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    non_done_jobs_before = run.rows(
+        "SELECT id, action, recipient, head FROM jobs WHERE action != 'done' ORDER BY rowid"
+    )
+    states_before = list(run.actions.states)
+
+    ticket = run.thread.snapshot()
+    assert run.dispatcher.qa.status(ticket, HEAD_2) == Failed("q2")
+    assert run.dispatcher.qa.gate(ticket, "APPROVE", HEAD_2, approve_id="v2b") == HonorOverrule("q2")
+
+    run.poll(3)
+
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+    assert run.actions.states[len(states_before) :] == ["handed-off"]
+    assert run.actions.handoffs == [HEAD_2]
+    assert (
+        run.rows("SELECT id, action, recipient, head FROM jobs WHERE action != 'done' ORDER BY rowid")
+        == non_done_jobs_before
+    )
+    assert run.rows("SELECT * FROM review_events WHERE comment_id = 'v2b'") == []
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'v2b'") == [("handed-off",)]
+
+    all_jobs_after = run.rows("SELECT id, action, recipient, head, state FROM jobs ORDER BY rowid")
+    states_after = list(run.actions.states)
+    handoffs_after = list(run.actions.handoffs)
+    ticket_state_after = run.rows("SELECT * FROM ticket_state")
+
+    run.poll(2)
+    assert run.rows("SELECT id, action, recipient, head, state FROM jobs ORDER BY rowid") == all_jobs_after
+    assert run.actions.states == states_after
+    assert run.actions.handoffs == handoffs_after
+    assert run.rows("SELECT * FROM ticket_state") == ticket_state_after
+
+    _rebuild_dispatcher(run, tmp_path)
+    run.poll(2)
+    assert run.rows("SELECT id, action, recipient, head, state FROM jobs ORDER BY rowid") == all_jobs_after
+    assert run.actions.states == states_after
+    assert run.actions.handoffs == handoffs_after
+    assert run.rows("SELECT * FROM ticket_state") == ticket_state_after
+    assert run.rows("SELECT * FROM qa_runs ORDER BY rowid") == qa_runs_before
+    assert run.dispatcher.qa.status(run.thread.snapshot(), HEAD_2) == Failed("q2")
+    assert run.rows("SELECT * FROM qa_waivers") == []
+
+
+def test_same_head_approve_reconstructed_after_restart_leaves_review_once(tmp_path: Path) -> None:
+    run = _parked_qa_repeat(tmp_path)
+    qa_runs_before = run.rows("SELECT * FROM qa_runs ORDER BY rowid")
+    run.post("go-overrule", OVERRULE_GO)
+    run.poll()
+    run.finish("codex", "v2b")
+
+    _rebuild_dispatcher(run, tmp_path)
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    non_done_jobs_before = run.rows(
+        "SELECT id, action, recipient, head FROM jobs WHERE action != 'done' ORDER BY rowid"
+    )
+    states_before = list(run.actions.states)
+
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == HonorOverrule("q2")
+    run.poll(3)
+
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+    assert run.actions.states[len(states_before) :] == ["handed-off"]
+    assert run.actions.handoffs == [HEAD_2]
+    assert (
+        run.rows("SELECT id, action, recipient, head FROM jobs WHERE action != 'done' ORDER BY rowid")
+        == non_done_jobs_before
+    )
+
+    with run.queue.connect() as connection:
+        connection.execute("DELETE FROM handled_comments WHERE comment_id = 'v2b'")
+        connection.commit()
+    _rebuild_dispatcher(run, tmp_path)
+    run.poll(2)
+
+    assert run.actions.handoffs == [HEAD_2]
+    assert (
+        run.rows("SELECT id, action, recipient, head FROM jobs WHERE action != 'done' ORDER BY rowid")
+        == non_done_jobs_before
+    )
+    assert run.rows("SELECT * FROM qa_runs ORDER BY rowid") == qa_runs_before
+    assert run.rows("SELECT * FROM qa_waivers") == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "params"),
+    [
+        ("UPDATE qa_overrules SET repo = ?", ("other/repo",)),
+        ("UPDATE qa_overrules SET ticket_id = ?", ("999",)),
+        ("UPDATE qa_overrules SET head = ?", (HEAD_3,)),
+        ("UPDATE qa_overrules SET qa_run_id = ?", ("other-run",)),
+        ("UPDATE qa_overrules SET report_id = ?", ("q-other",)),
+        ("UPDATE qa_overrules SET report_revision = ?", ("0" * 64,)),
+        ("UPDATE qa_overrules SET scenario_id = ?", ("qa-2",)),
+        ("UPDATE review_events SET qa_head = ? WHERE comment_id = 'v2'", (HEAD_3,)),
+        ("UPDATE review_events SET qa_run_id = ? WHERE comment_id = 'v2'", ("other-run",)),
+        ("UPDATE review_events SET qa_report_id = ? WHERE comment_id = 'v2'", ("q-other",)),
+        ("UPDATE review_events SET qa_report_revision = ? WHERE comment_id = 'v2'", ("0" * 64,)),
+        ("UPDATE review_events SET qa_failed = ? WHERE comment_id = 'v2'", ('["qa-2"]',)),
+        ("UPDATE review_events SET outcome = ? WHERE comment_id = 'go-overrule'", ("other",)),
+    ],
+    ids=[
+        "qa-overrules-repo",
+        "qa-overrules-ticket",
+        "qa-overrules-head",
+        "qa-overrules-run",
+        "qa-overrules-report",
+        "qa-overrules-revision",
+        "qa-overrules-scenario",
+        "stop-origin-head",
+        "stop-origin-run",
+        "stop-origin-report",
+        "stop-origin-revision",
+        "stop-origin-scenario",
+        "overrule-event-outcome",
+    ],
+)
+def test_disposition_mismatch_keeps_approve_gate(
+    tmp_path: Path, sql: str, params: tuple[object, ...]
+) -> None:
+    run = _overruled_repeat_ready_for_approve(tmp_path)
+    with run.queue.connect() as connection:
+        connection.execute(sql, params)
+        connection.commit()
+
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == FixFromQa("q2")
+
+    run.poll(3)
+    assert run.actions.handoffs == []
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "duplicate-primary-run",
+        "missing-report",
+        "unknown-result-word",
+        "duplicate-scenario-row",
+        "no-failed-rows",
+    ],
+)
+def test_unidentified_or_ambiguous_disposition_keeps_gate(tmp_path: Path, kind: str) -> None:
+    run = _overruled_repeat_ready_for_approve(tmp_path)
+    report = next(comment for comment in run.thread.comments if comment.id == "q2")
+    if kind == "duplicate-primary-run":
+        _duplicate_primary_run(run, "q2")
+    elif kind == "missing-report":
+        run.thread.comments = [comment for comment in run.thread.comments if comment.id != "q2"]
+    elif kind == "unknown-result-word":
+        _replace_report_and_sync_revision(run, "q2", report.body.replace("| Failed |", "| Unknown |"))
+    elif kind == "duplicate-scenario-row":
+        _replace_report_and_sync_revision(
+            run,
+            "q2",
+            report.body + "| qa-1 | ac-1 | Failed | https://example.test/run/1 |\n",
+        )
+    elif kind == "no-failed-rows":
+        _replace_report_and_sync_revision(run, "q2", report.body.replace("| Failed |", "| Verified |"))
+
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == FixFromQa("q2")
+
+    run.poll(3)
+    assert run.actions.handoffs == []
+
+
+def test_partial_disposition_keeps_gate(tmp_path: Path) -> None:
+    run = _capped_qa_stop(tmp_path, ["qa-1", "qa-2"])
+    run.post("go-qa1", "/go\nOverrule the finding: qa-1. Keep qa-2 blocking.")
+    run.now[0] += 3600
+    run.poll()
+    assert run.rows("SELECT scenario_id FROM qa_overrules") == [("qa-1",)]
+
+    run.finish("codex", "v1b")
+    run.post("v1b", verdict("1" * 40, "APPROVE", "1/1"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", "1" * 40, approve_id="v1b") == FixFromQa("q1")
+
+    run.poll(3)
+    assert run.actions.handoffs == []
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("capped",)]
+
+
+@pytest.mark.parametrize("kind", ["later-report", "edited-report", "new-head"])
+def test_new_qa_failure_inherits_no_disposition(tmp_path: Path, kind: str) -> None:
+    run = _overruled_repeat_ready_for_approve(tmp_path)
+    if kind == "later-report":
+        _seed_later_qa_report(run, head=HEAD_2, report_id="q2-later", run_id="qa-later", round_number=2)
+        run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+        assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == FixFromQa(
+            "q2-later"
+        )
+        run.poll(3)
+        assert run.actions.handoffs == []
+        return
+
+    if kind == "edited-report":
+        run.thread.comments = [
+            dataclasses.replace(
+                comment,
+                edited_at=run.now[0] + 1,
+                body=comment.body.replace("saved draft disappears", "different regression"),
+            )
+            if comment.id == "q2"
+            else comment
+            for comment in run.thread.comments
+        ]
+        run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+        assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == FixFromQa("q2")
+        run.poll(3)
+        assert run.actions.handoffs == []
+        return
+
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    run.poll(3)
+    assert run.actions.handoffs == [HEAD_2]
+
+    run.post(
+        "go-reopen",
+        "<!-- orch:v1 kind=go from=grok-bot role=orchestrator risk=high state=building -->\n"
+        "Address follow-up review comment.\n",
+    )
+    run.now[0] += 3600
+    run.poll()
+    run.finish("claude", "r3")
+    run.post("r3", ready(HEAD_3, "3/3", body=scenarios("qa-1", "qa-2")), head=HEAD_3)
+    run.poll()
+    run.finish("codex", "v3")
+    run.post("v3", verdict(HEAD_3, "APPROVE", "3/3"))
+    run.post("q3", qa_report(HEAD_3, "FAIL", body=_qa_fail_body(["qa-1"]), cause="product"))
+    run.poll()
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_3, approve_id="v3") == FixFromQa("q3")
+    run.poll(3)
+    assert run.actions.handoffs == [HEAD_2]
+
+
+def test_disposition_preserves_ci_and_holds(tmp_path: Path) -> None:
+    ci_run = _overruled_repeat_ready_for_approve(tmp_path / "ci")
+    ci_run.thread.ci[HEAD_2] = CIResult("pending")
+    ci_run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    ci_run.poll(2)
+
+    assert ci_run.actions.handoffs == []
+    assert ci_run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("review", 1)]
+    assert ci_run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'v2b'") == []
+    assert ci_run.rows("SELECT count(*) FROM jobs WHERE action = 'fix'") == [(1,)]
+
+    ci_run.thread.ci[HEAD_2] = CIResult("success")
+    ci_run.poll(2)
+    assert ci_run.actions.handoffs == [HEAD_2]
+    assert ci_run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+
+    hold_run = _overruled_repeat_ready_for_approve(tmp_path / "hold")
+    hold_run.thread.base = dataclasses.replace(
+        hold_run.thread.base,
+        factory=dataclasses.replace(
+            hold_run.thread.base.factory,
+            hold=HoldConfig(approver="maxharris1", paths=("src/**",)),
+        ),
+        labels=(),
+        changed_files=("src/app.py",),
+        label_events=(),
+        factory_md_trust_changed=False,
+        orch_yml_trust_changed=False,
+    )
+    hold_run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert hold_run.dispatcher.qa.gate(hold_run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == (
+        HonorOverrule("q2")
+    )
+    hold_run.poll(2)
+
+    assert hold_run.actions.handoffs == []
+    assert hold_run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("awaiting-ok", 1)]
+    assert hold_run.rows("SELECT head, reasons FROM ship_holds") == [(HEAD_2, "paths")]
+    assert hold_run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'v2b'") == []
+    assert hold_run.rows("SELECT count(*) FROM jobs WHERE action = 'fix'") == [(1,)]
+
+    hold_run.post("ok-1", f"<!-- orch:v1 kind=ok head={HEAD_2} -->\nOK after review.\n")
+    hold_run.poll(2)
+    assert hold_run.actions.handoffs == [HEAD_2]
+    assert hold_run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+
+
+def _overruled_repeat_with_body(tmp_path: Path, body: str) -> Harness:
+    run = _converging_qa(tmp_path)
+    for number in (1, 2):
+        head = str(number) * 40
+        if number > 1:
+            run.finish("claude", f"r{number}")
+        run.post(f"r{number}", ready(head, f"{number}/3", body=scenarios("qa-1", "qa-2")), head=head)
+        run.poll()
+        run.finish("codex", f"v{number}")
+        run.post(f"v{number}", verdict(head, "APPROVE", f"{number}/3"))
+        run.post(f"q{number}", qa_report(head, "FAIL", body=body, cause="product"))
+        run.poll(3)
+    assert run.rows("SELECT workflow_state, paused_head, paused_question_id FROM ticket_state") == [
+        ("waiting-max", HEAD_2, "v2")
+    ]
+    run.post("go-overrule", OVERRULE_GO)
+    run.poll()
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("review", 1)]
+    run.finish("codex", "v2b")
+    return run
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] qa-2 (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Failed\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] qa-2 (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "Scenario | Criterion | Result\n"
+            "--- | --- | ---\n"
+            "qa-1 | ac-1 | Failed\n"
+            "qa-2 | ac-1 | Failed\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] unidentified failure\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "|  | ac-1 | Failed |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-0 | ac-1 | Failed |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Drift |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | Failed | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Flow | Proves | Result | Evidence |\n"
+            "| --- | --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed | shot.png |\n"
+            "| qa-2 | ac-1 | Unknown | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] qa-2 (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] unidentified failure\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] `qa-2` (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] unidentified failure\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- [blocking] f-1 extra failure\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 and qa-2 failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "1. [blocking] qa-1 (ac-1): failed\n"
+            "2. [BLOCKING] extra failure\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "## [blocking] unidentified failure\n\n"
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "  also breaks qa-2\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 and _qa-2_ failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] **qa-1** and __qa-2__ failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] f-1 and _f-2_ failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "  also breaks _qa-2_\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+        (
+            "- [blocking] qa-1 (ac-1): failed\n"
+            "- `[blocking]` _qa-2_ (ac-1): failed\n"
+            "Evidence: https://example.test/run/1\n\n"
+            "| Scenario | Criterion | Result |\n"
+            "| --- | --- | --- |\n"
+            "| qa-1 | ac-1 | Failed |\n"
+            "| qa-2 | ac-1 | Verified |\n"
+        ),
+    ],
+    ids=[
+        "missing-trailing-pipe",
+        "no-outer-pipes",
+        "empty-second-id",
+        "malformed-second-id",
+        "drift-sibling",
+        "conflicting-result-cells",
+        "unknown-result-col-with-verified-evidence",
+        "unlisted-blocking-finding",
+        "extra-unidentified-blocking-finding",
+        "backticked-unlisted-blocking-finding",
+        "sole-unidentified-blocking-finding",
+        "extra-legacy-f1-alongside-named-finding",
+        "multi-scenario-blocking-finding",
+        "ordered-uppercase-unidentified-finding",
+        "heading-unidentified-finding",
+        "continuation-line-mentions-other-scenario",
+        "emphasized-second-scenario-in-blocking-finding",
+        "strong-underscore-second-scenario-in-blocking-finding",
+        "emphasized-extra-legacy-finding",
+        "continuation-line-emphasized-other-scenario",
+        "backticked-tag-unlisted-blocking-finding",
+    ],
+)
+def test_markdown_table_unmatched_or_unidentified_failure_keeps_gate(tmp_path: Path, body: str) -> None:
+    run = _overruled_repeat_with_body(tmp_path, body)
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == FixFromQa("q2")
+
+    run.poll(3)
+    assert run.actions.handoffs == []
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
+
+
+def test_backticked_sole_overruled_blocking_finding_still_honors_overrule(tmp_path: Path) -> None:
+    body = (
+        "- [blocking] `qa-1` (ac-1): failed\n"
+        "Evidence: https://example.test/run/1\n\n"
+        "| Scenario | Criterion | Result |\n"
+        "| --- | --- | --- |\n"
+        "| qa-1 | ac-1 | Failed |\n"
+        "| qa-2 | ac-1 | Verified |\n"
+    )
+    run = _overruled_repeat_with_body(tmp_path, body)
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == (
+        HonorOverrule("q2")
+    )
+
+    run.poll(3)
+    assert run.actions.handoffs == [HEAD_2]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "- [blocking] _qa-1_ (ac-1): failed",
+        "- [blocking] __qa-1__ (ac-1): failed",
+        "- [blocking] [qa-1](https://example.test/runs/qa-2) (ac-1): failed",
+        "- [blocking] _f-1_ failed",
+        "- [blocking] _qa-1_ failed on `foo_qa-2_bar`",
+    ],
+    ids=[
+        "underscore-emphasized-qa1",
+        "strong-underscore-qa1",
+        "linked-qa1-with-other-id-in-url",
+        "underscore-emphasized-legacy-f1",
+        "snake-case-identifier-mentions-qa2-substring",
+    ],
+)
+def test_formatted_sole_overruled_blocking_finding_still_honors_overrule(
+    tmp_path: Path, claim: str
+) -> None:
+    body = (
+        f"{claim}\n"
+        "Evidence: https://example.test/run/1\n\n"
+        "| Scenario | Criterion | Result |\n"
+        "| --- | --- | --- |\n"
+        "| qa-1 | ac-1 | Failed |\n"
+        "| qa-2 | ac-1 | Verified |\n"
+    )
+    run = _overruled_repeat_with_body(tmp_path, body)
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == (
+        HonorOverrule("q2")
+    )
+
+    run.poll(3)
+    assert run.actions.handoffs == [HEAD_2]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+
+
+def test_markdown_table_missing_trailing_pipe_on_verified_sibling_still_honors_overrule(
+    tmp_path: Path,
+) -> None:
+    body = (
+        "- [blocking] qa-1 (ac-1): failed\n"
+        "Evidence: https://example.test/run/1\n\n"
+        "| Scenario | Criterion | Result |\n"
+        "| --- | --- | --- |\n"
+        "| qa-1 | ac-1 | Failed |\n"
+        "| qa-2 | ac-1 | Verified\n"
+    )
+    run = _overruled_repeat_with_body(tmp_path, body)
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == (
+        HonorOverrule("q2")
+    )
+
+    run.poll(3)
+    assert run.actions.handoffs == [HEAD_2]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+
+
+def test_ticket_replay_with_passed_sibling_honors_sole_overruled_failure(tmp_path: Path) -> None:
+    run = _converging_qa(tmp_path)
+    ticket_qa_round(run, 1, ["qa-1"])
+    ticket_qa_round(run, 2, ["qa-1"])
+    assert run.rows("SELECT workflow_state, paused_head, paused_question_id FROM ticket_state") == [
+        ("waiting-max", HEAD_2, "v2")
+    ]
+
+    run.post("go-overrule", OVERRULE_GO)
+    run.poll()
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("review", 1)]
+    run.finish("codex", "v2b")
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == (
+        HonorOverrule("q2")
+    )
+    run.poll(3)
+    assert run.actions.handoffs == [HEAD_2]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+    assert run.rows("SELECT count(*) FROM jobs WHERE action = 'fix'") == [(1,)]
+
+
+def test_mixed_fail_with_needs_human_sibling_honors_overrule_and_preserves_human_checks(
+    tmp_path: Path,
+) -> None:
+    body = (
+        "| Scenario | Criterion | Result |\n"
+        "| --- | --- | --- |\n"
+        "| qa-1 | ac-1 | Failed |\n"
+        "| qa-2 | ac-1 | Needs human |\n\n"
+        "Needs a human check:\n"
+        "- qa-2 (ac-1)\n\n"
+        "Findings:\n"
+        "- [blocking] qa-1 (ac-1): failed at the head commit\n\n"
+        "Evidence: https://example.test/run/1\n"
+    )
+    run = _overruled_repeat_with_body(tmp_path / "ship", body)
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+
+    snapshot = run.thread.snapshot()
+    assert run.dispatcher.qa.gate(snapshot, "APPROVE", HEAD_2, approve_id="v2b") == HonorOverrule("q2")
+    assert run.dispatcher.qa._unpassed(snapshot, ("qa-1", "qa-2")) == ("qa-1", "qa-2")
+    held_summary = run.dispatcher.qa.held(snapshot, HEAD_2, False)
+    assert held_summary is not None and held_summary["passed"] == 0 and held_summary["total"] == 2
+
+    run.poll(3)
+    assert run.actions.handoffs == [HEAD_2]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("handed-off", 1)]
+    assert run.rows("SELECT result FROM qa_runs WHERE comment_id = 'q2'") == [("FAIL",)]
+
+    hold_run = _overruled_repeat_with_body(tmp_path / "hold", body)
+    hold_run.thread.base = dataclasses.replace(
+        hold_run.thread.base,
+        factory=dataclasses.replace(
+            hold_run.thread.base.factory,
+            hold=HoldConfig(approver="maxharris1", paths=("src/**",)),
+        ),
+        labels=(),
+        changed_files=("src/app.py",),
+        label_events=(),
+        factory_md_trust_changed=False,
+        orch_yml_trust_changed=False,
+    )
+    hold_run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert hold_run.dispatcher.qa.gate(hold_run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == (
+        HonorOverrule("q2")
+    )
+    hold_run.poll(2)
+    assert hold_run.actions.handoffs == []
+    assert hold_run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+
+    hold_run.post("ok-1", f"<!-- orch:v1 kind=ok head={HEAD_2} -->\nOK after human check.\n")
+    hold_run.poll(2)
+    assert hold_run.actions.handoffs == [HEAD_2]
+
+
+@pytest.mark.parametrize("result_word", ["Unknown", "Inconclusive", "Not run", "Unverified"])
+def test_unknown_or_incomplete_sibling_result_keeps_gate(tmp_path: Path, result_word: str) -> None:
+    body = (
+        "- [blocking] qa-1 (ac-1): failed\n"
+        "Evidence: https://example.test/run/1\n\n"
+        "| Scenario | Criterion | Result |\n"
+        "| --- | --- | --- |\n"
+        "| qa-1 | ac-1 | Failed |\n"
+        f"| qa-2 | ac-1 | {result_word} |\n"
+    )
+    run = _overruled_repeat_with_body(tmp_path, body)
+    run.post("v2b", verdict(HEAD_2, "APPROVE", "2/3"))
+    assert run.dispatcher.qa.gate(run.thread.snapshot(), "APPROVE", HEAD_2, approve_id="v2b") == FixFromQa("q2")
+
+    run.poll(3)
+    assert run.actions.handoffs == []
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]

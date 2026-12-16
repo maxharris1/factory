@@ -17,7 +17,16 @@ from lib.dispatch.helpers import (
     _scope,
     _stack_wait,
 )
-from lib.dispatch.qa import CheckEvidence, EnsureQa, FixFromQa, MaintainSkill, ParkQa, RetryQa, Wait
+from lib.dispatch.qa import (
+    CheckEvidence,
+    EnsureQa,
+    FixFromQa,
+    HonorOverrule,
+    MaintainSkill,
+    ParkQa,
+    RetryQa,
+    Wait,
+)
 from lib.dispatch.types import (
     AlreadyMergedShip,
     CIResult,
@@ -307,6 +316,8 @@ class T4Mixin:
                 self.qa.pause(ticket, comment, head)
                 self.qa.wake_skill_drift(ticket, report_id, head)
                 return False, "waiting-max-qa"
+            case HonorOverrule():
+                return None
             case FixFromQa(report_id):
                 self.qa.wake_skill_drift(ticket, report_id, head)
                 qa = self.qa.fix(ticket, report_id)
