@@ -32,7 +32,17 @@ from lib.feeder.template import (
     ui_surface_warnings,
 )
 from lib.feeder_gates import Progress, Ref, github_refs, is_main_fix, linear_status, parse_gate_lines
-from lib.journeys import NO_VERIFY, FeatureMap, Journey, QaPlan, map_problems, match_pr_surface, qa_plan, qa_tag
+from lib.journeys import (
+    _QA_TAG,
+    NO_VERIFY,
+    FeatureMap,
+    Journey,
+    QaPlan,
+    map_problems,
+    match_pr_surface,
+    qa_plan,
+    qa_tag,
+)
 from lib.split_coverage import _extract_req_tags
 
 CriterionOwner = Literal["review", "qa", "operator"]
@@ -592,6 +602,48 @@ _UNAVAILABLE_ENTITY = re.compile(
 )
 _UNAVAILABLE_STATE = re.compile(rf"\b(?P<state>{_UNAVAILABLE_WORDS})\b", re.IGNORECASE)
 _STATE_NEGATION = re.compile(r"(?:\bnot\s+|\bnon-)$", re.IGNORECASE)
+_RECOVERY_STATES = {
+    "pruned": r"prun(?:e|es|ed|ing)",
+    "expired": r"expir(?:e|es|ed|ing|y)",
+    "purged": r"purg(?:e|es|ed|ing)",
+    "recovering": r"recover(?:s|y|ed|ing)?",
+    "reconnecting": r"reconnect(?:s|ed|ing)?",
+    "offline": r"offline",
+    "temporary": r"temporar(?:y|ily)|transient|outages?",
+}
+_RECOVERY_STATE = re.compile(
+    "|".join(rf"\b(?P<{state}>{stem})\b" for state, stem in _RECOVERY_STATES.items()),
+    re.IGNORECASE,
+)
+_STATE_OUTCOME_OBJECT = (
+    r"(?:(?!the\b|a\b|an\b|any\b|its\b|their\b)[\w-]+\s+){0,2}?"
+    r"(?:links?|buttons?|controls?|actions?|tabs?|badges?|banners?|notices?|messages?|"
+    r"thumbnails?|previews?|downloads?|failures?|outages?|errors?)\b"
+)
+_STATE_OUTCOME = re.compile(
+    r"\b(?:omit(?:s|ted)?|drops?|hides?|leaves?\s+out|suppress(?:es)?|no\s+longer\s+(?:shows?|offers?)|"
+    r"shows?|displays?|renders?|surfaces?|distinguish(?:es)?|has|have|contains?|includes?)\s+"
+    rf"(?:(?:the|a|an|any|its|their)\s+)?(?P<object>{_STATE_OUTCOME_OBJECT})"
+    rf"|\b(?P<subject>{_STATE_OUTCOME_OBJECT})\s+(?:is|are)\s+"
+    r"(?:omitted|hidden|dropped|suppressed|absent|missing|not\s+(?:shown|displayed|rendered|present|visible))\b",
+    re.IGNORECASE,
+)
+_UI_ACTION = re.compile(
+    r"\b(?P<verb>click|tap|press|select|choose|toggle|submit|hover)(?:s|es|ed|ped|ing|ping)?\s+"
+    r"(?:on\s+|over\s+)?(?:(?:the|a|an)\s+)?(?P<target>`[^`]+`|\"[^\"]+\"|'[^']+'|"
+    r"[\w-]+(?:\s+(?!(?:and|or|then|to|in|on|at|for|with|while|during|when|until|before|after|from|"
+    r"so|the|a|an|verify|confirm|check|expect|see)\b)[\w-]+)*)",
+    re.IGNORECASE,
+)
+_ACTION_TARGET_NOUN = re.compile(r"(?:\s+(?:buttons?|links?|controls?|icons?|tabs?|options?))+$", re.IGNORECASE)
+_OUTCOME_CLAUSE_BREAK = re.compile(r"[.!?](?=\s|$)|[;,]")
+_OMISSION_VERB = re.compile(r"(?:omit|drop|hide|leave|suppress|no\s+longer)", re.IGNORECASE)
+_OUTCOME_NEGATION = re.compile(r"(?:\bnot|\bnever|n't)\s+$", re.IGNORECASE)
+_STATIC_SURFACE = re.compile(
+    r"\b(?:html|markup|templates?|json|apis?|endpoints?|responses?|payloads?|"
+    r"storage|sqlite|database|ledger|logs?)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -1571,6 +1623,78 @@ def _unavailable_state(text: str) -> tuple[str, str] | None:
     return None
 
 
+def _observed(outcome: re.Match[str], text: str) -> tuple[bool, str]:
+    """Whether the outcome shows (True) or omits (False) its result, and that result."""
+    words = (outcome.group("object") or outcome.group("subject")).lower().split()
+    shown = bool(outcome.group("object")) and not _OMISSION_VERB.match(outcome.group(0)) and words[0] != "no"
+    if _OUTCOME_NEGATION.search(text[:outcome.start()]):
+        shown = not shown
+    words = [word for word in words if word != "no"][-2:]
+    return shown, " ".join([*words[:-1], words[-1].removesuffix("s")])
+
+
+def _states_in(text: str) -> Iterator[tuple[int, str]]:
+    for match in _RECOVERY_STATE.finditer(text):
+        if not _STATE_NEGATION.search(text[:match.start()]):
+            yield match.start(), str(match.lastgroup)
+
+
+def _actions_in(text: str) -> frozenset[tuple[str, str]]:
+    return frozenset(
+        (match.group("verb").lower(), _action_target(match.group("target"))) for match in _UI_ACTION.finditer(text)
+    )
+
+
+def _action_target(target: str) -> str:
+    words = " ".join(target.strip("`\"'").lower().split())
+    return _ACTION_TARGET_NOUN.sub("", words) or words
+
+
+def _nearest_state(states: Sequence[tuple[int, str]], start: int, end: int, lo: int, hi: int) -> str | None:
+    before = [state for pos, state in states if lo <= pos < start]
+    return before[-1] if before else next((state for pos, state in states if end <= pos < hi), None)
+
+
+def _bound_outcomes(text: str) -> Iterator[tuple[str | None, frozenset[tuple[str, str]], bool, str]]:
+    """Each outcome with the state in its own clause, else the state it follows (else the first after it),
+    and the actions since the previous outcome."""
+    states = list(_states_in(text))
+    breaks = [match.end() for match in _OUTCOME_CLAUSE_BREAK.finditer(text)]
+    previous_end = 0
+    for match in _STATE_OUTCOME.finditer(text):
+        lo = max((pos for pos in breaks if pos <= match.start()), default=0)
+        hi = min((pos for pos in breaks if pos >= match.end()), default=len(text))
+        state = _nearest_state(states, match.start(), match.end(), lo, hi) or _nearest_state(
+            states, match.start(), match.end(), 0, len(text)
+        )
+        yield (state, _actions_in(text[previous_end:match.start()]), *_observed(match, text))
+        previous_end = match.end()
+
+
+@dataclass(frozen=True)
+class _StateOutcome:
+    state: str
+    phrase: str
+    actions: frozenset[tuple[str, str]]
+    shown: bool
+    result: str
+
+    def reached_by(self, pass_text: str) -> bool:
+        return (self.state, self.actions, self.shown, self.result) in _bound_outcomes(pass_text)
+
+
+def _state_outcome(text: str) -> _StateOutcome | None:
+    if _STATIC_SURFACE.search(text) or _BACKEND_ASSERTION.search(text):
+        return None
+    outcome = _STATE_OUTCOME.search(text)
+    if outcome is None:
+        return None
+    state, actions, shown, result = next(_bound_outcomes(text))
+    if state is None:
+        return None
+    return _StateOutcome(state, " ".join(outcome.group(0).split()), actions, shown, result)
+
+
 def _clause_negated_at(clause: str, state: str, pos: int, end: int) -> bool:
     before = clause[:pos]
     if _SEED_PREFIX_NEGATION.search(before) or _SEED_NEEDS_PREFIX.search(before):
@@ -1694,15 +1818,19 @@ def _review_coverage(
     assumed_environment: Sequence[str] = (),
 ) -> Iterator[CriterionPreview]:
     claims = []
-    live: dict[str, CriterionPreview] = {}
+    live: dict[str, list[tuple[CriterionPreview, str]]] = {}
     unreachable: dict[str, CriterionPreview] = {}
     for item in items:
         tags, text = _extract_req_tags(item.text)
         reqs = tuple(dict.fromkeys(req for ids, _ in tags for req in ids))
         claims.append((item, text, reqs))
-        if item.owner == "qa":
-            target = live if item.qa_gate_status == "covered" else unreachable
-            target.update(dict.fromkeys(reqs, item))
+        if item.owner == "qa" and item.qa_gate_status == "covered":
+            pass_text = _QA_TAG.sub("", _AC_PREFIX.sub("", text))
+            for req in reqs:
+                live.setdefault(req, []).append((item, pass_text))
+        elif item.owner == "qa":
+            unreachable.update(dict.fromkeys(reqs, item))
+    has_qa = any(item.owner == "qa" for item in items)
 
     for item, text, reqs in claims:
         if item.owner != "review":
@@ -1712,26 +1840,37 @@ def _review_coverage(
         inline = _REVIEW_TAG.match(text)
         claim_text = text[inline.end():] if inline else text
         evidence = _ui_evidence(claim_text)
-        if evidence is None and item.id not in qa_mapped_ids:
+        outcome = _state_outcome(claim_text) if has_qa else None
+        if evidence is None and outcome is None and item.id not in qa_mapped_ids:
             yield item
             continue
 
         reqs = _visible_reqs(item.text, reqs)
-        missing = [req for req in reqs if req not in live]
+        credited = {
+            req: check
+            for req in reqs
+            if (check := next(
+                (check for check, pass_text in live.get(req, ()) if outcome is None or outcome.reached_by(pass_text)),
+                None,
+            ))
+        }
+        missing = [req for req in reqs if req not in credited]
         if reqs and not missing:
             links = ", ".join(
-                f"`{req}` via `{live[req].id}` ({_format_journey_names(live[req].journeys or ())})"
-                for req in reqs
+                f"`{req}` via `{check.id}` ({_format_journey_names(check.journeys or ())})"
+                for req, check in credited.items()
             )
             yield replace(item, qa_gate_reason=f"supporting review proof for {links}")
             continue
 
         if evidence and item.assignment == "review-mapped":
             evidence = claim_text
-        subject = (
-            f'UI-observable criterion ("{" ".join(evidence.split())}")'
-            if evidence else "criterion mapped to QA in proof notes"
-        )
+        if evidence:
+            subject = f'UI-observable criterion ("{" ".join(evidence.split())}")'
+        elif outcome:
+            subject = f'UI-observable {outcome.state} state ("{outcome.phrase}")'
+        else:
+            subject = "criterion mapped to QA in proof notes"
         source = "by default"
         if inline:
             source = "by the `review:` prefix"
@@ -1746,6 +1885,13 @@ def _review_coverage(
             elif qa_gate == "report":
                 reason += " `qa.gate: report` notes this in review."
             reason += f" {_qa_tag_correction(journeys, missing, unreachable)}"
+            if outcome and (shared := [req for req in missing if req in live]):
+                reason += " " + " ".join(
+                    f"{_format_journey_names([check.id for check, _ in live[req]])} share `{req}` but no pass test "
+                    f"reaches the {outcome.state} state and observes the {outcome.result} "
+                    f"{'shown' if outcome.shown else 'omitted'}."
+                    for req in shared
+                )
             if phrase := _missing_state_seed(
                 claim_text, assumed_environment, allow_criterion_seed=False
             ):
