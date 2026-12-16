@@ -877,11 +877,13 @@ def recording_env(tmp_path: Path, *, fail: bool = False) -> dict[str, str]:
     }
 
 
-def _run_startup(tmp_path: Path, *, fail: bool) -> tuple[LaneFacts, str, subprocess.CompletedProcess[str], Path]:
+def _run_startup(
+    tmp_path: Path, *, fail: bool, scheme: str = "http",
+) -> tuple[LaneFacts, str, subprocess.CompletedProcess[str], Path]:
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
     facts = _with_startup(commit=sha, verify=None, lane_config=replace(
         QA_FACTS.lane_config, boot="echo ready > booted.txt", doctor=("test -f booted.txt",), recover=None,
-        base_url=f"http://127.0.0.1:{free_port()}/",
+        base_url=f"{scheme}://{'localhost' if scheme == 'https' else '127.0.0.1'}:{free_port()}/",
     ))
     brief = render_qa_brief(facts, "claude-cloud")
     script = "\n".join((
@@ -960,17 +962,20 @@ _FAKE_PROBE_CURL = (
     '  fi\n'
     'done\n'
     '[ -s "$LANE" ] && [ -f "$ANSWER" ] || exit 7\n'
-    'read -r addr owner < "$ANSWER"\n'
+    'read -r addr owner silent < "$ANSWER"\n'
+    'rest=$(tail -n +2 "$ANSWER"); [ -z "$rest" ] || printf "%s\\n" "$rest" > "$ANSWER"; rm -f "$CONNS.seen"\n'
     '[[ "$addr" == *:* ]] && client="[::1]:40000" server="[$addr]:$PORT" || client="127.0.0.1:40000" server="$addr:$PORT"\n'
     '[ "$owner" = mapped ] && owner=lane server="[::ffff:$addr]:$PORT"\n'
     'printf "%s %s %s\\n" $$ "$client" "$server" > "$CONNS"\n'
     '[ "$owner" = none ] || printf "%s %s %s\\n" "$owner" "$server" "$client" >> "$CONNS"\n'
     'while IFS= read -r line && [ "$line" != $\'\\r\' ]; do :; done\n'
+    '[ -z "$silent" ] || exit 0\n'
     "printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'\n"
 )
 _FAKE_SS = (
     '#!/bin/bash\n'
     'while IFS=" " read -r pid local peer; do\n'
+    '  [ "$pid" = later ] && { [ -f "$CONNS.seen" ] && pid=lane || { : > "$CONNS.seen"; pid=-; }; }\n'
     '  [ "$pid" = lane ] && pid=$(cat "$LANE")\n'
     '  [ "$pid" = - ] && users= || users="users:((\\"sleep\\",pid=$pid,fd=3))"\n'
     '  echo "0 0 $local $peer $users"\n'
@@ -979,13 +984,14 @@ _FAKE_SS = (
 _FAKE_LSOF = (
     '#!/bin/bash\n'
     'while IFS=" " read -r pid local peer; do\n'
+    '  [ "$pid" = later ] && { [ -f "$CONNS.seen" ] && pid=lane || { : > "$CONNS.seen"; pid=-; }; }\n'
     '  [ "$pid" = lane ] && pid=$(cat "$LANE")\n'
     '  [ "$pid" = - ] || printf "p%s\\nf3\\nn%s->%s\\n" "$pid" "$local" "$peer"\n'
     'done < "$CONNS"\n'
 )
 _TOOLS = (
     "bash", "sh", "awk", "sed", "ps", "sleep", "date", "mkdir", "rm", "cat", "tail", "head", "tr", "setsid",
-    "perl", "basename", "printf", "kill", "env", "grep", "mkfifo",
+    "perl", "basename", "printf", "kill", "env", "grep", "mkfifo", "wc",
 )
 _FAMILY_CASES = {
     "localhost answered over v6 by a stranger": ("::1 stranger", False),
@@ -994,6 +1000,7 @@ _FAMILY_CASES = {
     "v4 answer accepted on a dual-stack lane socket": ("127.0.0.1 mapped", True),
     "nobody owns the accepted connection": ("127.0.0.1 none", False),
     "ownership unknown": ("127.0.0.1 -", False),
+    "lane accepts after the probe is first listed": ("127.0.0.1 later", True),
 }
 
 
@@ -1005,9 +1012,9 @@ class _Probe:
     env: dict[str, str]
     stranger: subprocess.Popen[bytes]
 
-    def answer(self, address: str, owner: str) -> None:
-        owner = str(self.stranger.pid) if owner == "stranger" else owner
-        (self.root / "answer").write_text(f"{address} {owner}\n")
+    def answer(self, *probes: str) -> None:
+        lines = (probe.replace("stranger", str(self.stranger.pid)) for probe in probes)
+        (self.root / "answer").write_text("".join(f"{line}\n" for line in lines))
 
     def lane_pid(self) -> int:
         return int((self.root / "lane.pid").read_text())
@@ -1081,7 +1088,7 @@ def _gone(pid: int) -> bool:
 def test_boot_credits_only_the_process_that_accepted_the_probe(tmp_path: Path, backend: str, case: str) -> None:
     answer, ready = _FAMILY_CASES[case] if backend != "neither" else ("127.0.0.1 lane", False)
     with _probe(tmp_path, backend) as probe:
-        probe.answer(*answer.split())
+        probe.answer(answer)
         facts, block = _probe_brief(probe)
         booted = _run_probe_boot(probe, facts, block)
 
@@ -1100,17 +1107,19 @@ def test_boot_credits_only_the_process_that_accepted_the_probe(tmp_path: Path, b
 
 
 @pytest.mark.parametrize("backend", ["ss", "lsof"])
-@pytest.mark.parametrize(("replayed", "reused"), [("::1 stranger", False), ("127.0.0.1 lane", True)])
+@pytest.mark.parametrize(("replayed", "reused"), [
+    ("::1 stranger", False), ("127.0.0.1 lane", True), ("127.0.0.1 later", True),
+])
 def test_replay_credits_only_the_process_that_accepted_the_probe(
     tmp_path: Path, backend: str, replayed: str, reused: bool,
 ) -> None:
     with _probe(tmp_path, backend) as probe:
-        probe.answer("127.0.0.1", "lane")
+        probe.answer("127.0.0.1 lane")
         facts, block = _probe_brief(probe)
         booted = _run_probe_boot(probe, facts, block)
         assert booted.returncode == 0, booted.stderr
 
-        probe.answer(*replayed.split())
+        probe.answer(replayed)
         again = _run_probe_boot(probe, facts, block)
 
         assert ("reused" in again.stdout) is reused, again
@@ -1122,18 +1131,58 @@ def test_replay_credits_only_the_process_that_accepted_the_probe(
         assert (tmp_path / "swarm" / "startup-1" / "owner").exists() is reused
 
 
-def test_https_loopback_lane_fails_before_booting(tmp_path: Path) -> None:
-    facts = _with_startup(verify=None, lane_config=replace(
-        QA_FACTS.lane_config, boot=f"touch {tmp_path / 'booted'}", base_url=f"https://localhost:{free_port()}/",
-    ))
-    (tmp_path / "wt").mkdir()
-    proc = run_brief_block(
-        render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt", {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"},
-        env=recording_env(tmp_path), timeout=15,
-    )
+@pytest.mark.parametrize("backend", ["ss", "lsof"])
+def test_readiness_needs_an_owned_answer_on_the_probe_that_establishes_it(tmp_path: Path, backend: str) -> None:
+    with _probe(tmp_path, backend) as probe:
+        probe.answer("::1 stranger", "127.0.0.1 lane silent")
+        facts, block = _probe_brief(probe)
+        booted = _run_probe_boot(probe, facts, block)
 
-    assert proc.returncode == 1 and "cannot tell which process answers https" in proc.stderr
-    assert not (tmp_path / "booted").exists() and not (tmp_path / "posted").exists()
+        assert booted.returncode == 1 and "did not start answers" in booted.stderr, booted
+        assert "boot_seconds" not in booted.stdout
+        assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+        assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+        assert _gone(probe.lane_pid())
+
+
+def test_https_finite_boot_reaches_doctor(tmp_path: Path) -> None:
+    facts, sha, proc, root = _run_startup(tmp_path, fail=False, scheme="https")
+
+    assert proc.returncode == 0, proc.stderr
+    assert (root / "wt" / "booted.txt").exists()
+    assert (root / "posted").read_text().splitlines() == ["checkout-start", "checkout", "boot", "ready", "doctor-passed"]
+
+
+_HTTPS_ANSWERS = '#!/bin/bash\n[ -f "$UP" ] && [[ " $* " == *" $URL "* ]] && exit 0\nexec "$NEXT_CURL" "$@"\n'
+
+
+def test_https_loopback_answer_is_never_credited_to_the_lane(tmp_path: Path) -> None:
+    url, pid = f"https://localhost:{free_port()}/", tmp_path / "lane.pid"
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=url,
+        boot=f"echo $$ > {pid}; touch {tmp_path / 'up'}; exec sleep 30",
+    ))
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "curl").write_text(_HTTPS_ANSWERS)
+    (fake / "curl").chmod(0o755)
+    recording = recording_env(tmp_path)
+    env = {**recording, "PATH": f"{fake}:{recording['PATH']}", "NEXT_CURL": str(tmp_path / "bin" / "curl"),
+           "UP": str(tmp_path / "up"), "URL": url}
+    (tmp_path / "wt").mkdir()
+    try:
+        proc = run_brief_block(
+            render_qa_brief(facts, "claude-cloud"), "Boot", tmp_path / "wt",
+            {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=env, timeout=30,
+        )
+
+        assert proc.returncode == 1 and "cannot tell which process answers https" in proc.stderr, proc
+        assert (tmp_path / "posted").read_text().splitlines() == ["boot"]
+        assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+        assert _gone(int(pid.read_text()))
+    finally:
+        with suppress(FileNotFoundError, ValueError, ProcessLookupError):
+            os.killpg(int(pid.read_text()), 9)
 
 
 _REUSE = [getattr(socket, "SO_REUSEPORT", None), socket.SO_REUSEADDR]
@@ -1357,3 +1406,66 @@ def test_dual_stack_loopback_services_on_one_port(tmp_path: Path, runner: str, h
     finally:
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
+
+
+_QUITTING_LANE = (
+    "import socket, sys\n"
+    "s = socket.socket()\n"
+    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+    "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(8)\n"
+    "c, _ = s.accept(); c.close(); sys.exit(7)\n"
+)
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("body", [b"ok", b"x" * 20])
+def test_one_shot_v6_stranger_cannot_establish_readiness(tmp_path: Path, runner: str, body: bytes) -> None:
+    port, pid = free_port(), tmp_path / "lane.pid"
+    try:
+        listener = socket.socket(socket.AF_INET6)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("::1", port))
+    except OSError:
+        pytest.skip("this host cannot bind ::1")
+    served = threading.Event()
+
+    def one_shot() -> None:
+        while not (tmp_path / "armed").exists():
+            time.sleep(0.01)
+        listener.listen(1)
+        listener.settimeout(20)
+        (tmp_path / "listening").touch()
+        with suppress(OSError):
+            conn, _ = listener.accept()
+            listener.close()
+            with conn:
+                conn.settimeout(5)
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 20\r\n\r\n" + body)
+                served.set()
+        listener.close()
+
+    thread = threading.Thread(target=one_shot, daemon=True)
+    thread.start()
+    (tmp_path / "lane.py").write_text(_QUITTING_LANE)
+    facts = _with_startup(verify=None, lane_config=replace(
+        QA_FACTS.lane_config, recover=None, doctor=(), base_url=f"http://localhost:{port}/",
+        boot=f"echo $$ > {pid}; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port}",
+    ))
+    block = brief_block(render_qa_brief(facts, runner), "Boot").replace(
+        "launch sh -c",
+        f"touch {tmp_path / 'armed'}; while [ ! -f {tmp_path / 'listening'} ]; do sleep 0.05; done; launch sh -c", 1,
+    )
+    try:
+        booted = run_script(block, tmp_path, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"},
+                            env=recording_env(tmp_path), timeout=60)
+    finally:
+        thread.join(10)
+        with suppress(FileNotFoundError, ValueError, ProcessLookupError):
+            os.killpg(int(pid.read_text()), 9)
+
+    if not served.is_set():
+        pytest.skip("localhost did not answer from ::1 first here")
+    assert booted.returncode == 1 and "boot_seconds" not in booted.stdout, booted
+    assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    assert (tmp_path / "posted").read_text().splitlines() == ["boot"]

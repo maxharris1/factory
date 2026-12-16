@@ -467,8 +467,6 @@ def _boot(facts: LaneFacts) -> str:
         f"{code_span(facts.lane_config.base_url)} answers, so a long-lived service keeps running. "
         "It refuses to boot while something it did not start answers there, never counts a listener the boot "
         "command did not start as ready, and run again it reuses the healthy instance it started. "
-        "It credits a loopback answer only to the process that accepted that probe's connection, so it refuses a "
-        "loopback `https` base URL. "
         "Record the `boot_seconds` it prints. A non-zero exit means the boot never reported ready:\n\n"
         + fenced(_boot_script(facts, _KINDS[facts.kind]))
     )
@@ -490,14 +488,15 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         *(f"sh -c {shlex.quote(command)}" for command in lane.doctor),
     ))
     stranger = f"something this lane did not start already answers at {lane.base_url}"
-    unowned = f"cannot tell which process answers https at {lane.base_url}; give the lane an http base_url"
+    unowned = (f"cannot tell which process answers https at {lane.base_url}; give the lane an http base_url"
+               if parts.scheme == "https" else f"something this lane did not start answers at {lane.base_url}")
 
     def receipt(phase: str) -> tuple[str, ...]:
         return (_receipt(facts, kind, phase),) if facts.links.startup else ()
 
-    if not loopback:
+    if not loopback or parts.scheme == "https":
         answers = f"answers() {{ curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null {url} 2>/dev/null; }}"
-        probe: tuple[str, ...] = (answers,)
+        probe: tuple[str, ...] = (answers, *(("ours() { return 1; }",) if loopback else ()))
     else:
         probe = (
             "conns() {",
@@ -516,15 +515,19 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
             '  rm -f "$S/probe" "$S/answer"; mkfifo "$S/probe" || return 1',
             f'  curl -qsSN --connect-timeout 2 --max-time 5 {target} <"$S/probe" >"$S/answer" 2>/dev/null & c=$!',
             '  exec 4>"$S/probe"; O=; i=0',
-            '  while [ -z "$O" ] && [ $i -lt 20 ] && kill -0 "$c" 2>/dev/null; do',
-            '    O=$(served "$c"); i=$((i + 1)); [ -n "$O" ] || sleep 0.1',
+            '  while [ $i -lt 20 ] && kill -0 "$c" 2>/dev/null; do',
+            '    O=$(served "$c"); i=$((i + 1)); case "$O " in " " | *" 0 "*) sleep 0.1 ;; *) break ;; esac',
             "  done",
             f"  ( printf '%s\\r\\n' {request} >&4 ) 2>/dev/null",
-            '  i=0; while [ $i -lt 50 ] && kill -0 "$c" 2>/dev/null && ! head -n 1 "$S/answer" | grep -q \'^HTTP/\'; do',
-            "    i=$((i + 1)); sleep 0.1",
-            "  done",
-            '  exec 4>&-; kill "$c" 2>/dev/null; wait "$c" 2>/dev/null',
-            '  head -n 1 "$S/answer" | grep -q \'^HTTP/\'; r=$?; rm -f "$S/probe" "$S/answer"; return $r',
+            '  r=1; i=0; while [ $i -lt 50 ]; do whole && { r=0; break; }; i=$((i + 1)); sleep 0.1; done',
+            '  exec 4>&-; kill "$c" 2>/dev/null; wait "$c" 2>/dev/null; rm -f "$S/probe" "$S/answer"; return $r',
+            "}",
+            "whole() {",
+            '  LC_ALL=C awk -v n="$(wc -c <"$S/answer")" \'NR == 1 { if ($1 !~ /^HTTP\\//) { h = 0; exit } s = $2 } '
+            '!h { b += length($0) + 1; if ($0 == "\\r" || $0 == "") h = 1; '
+            'else if (tolower($0) ~ /^content-length:/) { v = $0; sub(/^[^:]*:[ \\t]*/, "", v); l = v + 0; f = 1 } } '
+            'END { exit (!h ? 1 : s ~ /^(1|204|304)/ ? 0 : f ? (n - b < l) : 2) }\' "$S/answer"',
+            '  case $? in 0) ;; 2) ! kill -0 "$c" 2>/dev/null || ! conns | grep -q "^$c " ;; *) return 1 ;; esac',
             "}",
             "started() {",
             '  q=$2; while [ "${q:-1}" -gt 1 ]; do',
@@ -538,7 +541,6 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
     return "\n".join((
         "(",
         f'S={_startup_folder(facts)}; mkdir -p "$S"',
-        *((f"echo {shlex.quote(unowned)} >&2; exit 1",) if loopback and parts.scheme == "https" else ()),
         *probe,
         'stop() { kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null || true; }',
         f'if [ -f "$S/owner" ] && [ "$(head -n 1 "$S/owner")" = {owner} ]; then',
@@ -555,9 +557,17 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         "}",
         f'launch sh -c {shlex.quote(lane.boot)} </dev/null >"$S/boot.log" 2>&1 &',
         "P=$!",
-        "while ! answers; do",
+        "while :; do",
+        *((
+            f'  if answers; then ours "$P" && break; stop "$P"; echo {shlex.quote(unowned)} >&2; exit 1; fi',
+        ) if loopback else ("  if answers; then break; fi",)),
         '  if ! kill -0 "$P" 2>/dev/null; then',
-        '    if wait "$P"; then break; fi',
+        '    if wait "$P"; then',
+        *((
+            f'      if answers && ! ours "$P"; then echo {shlex.quote(unowned)} >&2; exit 1; fi',
+        ) if loopback else ()),
+        "      break",
+        "    fi",
         '    echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1',
         "  fi",
         f'  if [ $(($(date +%s) - T)) -ge {BOOT_WAIT_SECONDS} ]; then',
@@ -565,11 +575,6 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         "  fi",
         "  sleep 1",
         "done",
-        *((
-            'if answers && ! ours "$P"; then',
-            f'  stop "$P"; echo {shlex.quote(f"something this lane did not start answers at {lane.base_url}")} >&2; exit 1',
-            "fi",
-        ) if loopback else ()),
         f'printf \'%s\\n\' {owner} "$P" > "$S/owner"',
         'echo "boot_seconds=$(($(date +%s) - T))"',
         *receipt("ready"),

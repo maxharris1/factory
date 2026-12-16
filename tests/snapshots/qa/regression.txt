@@ -21,7 +21,7 @@ git worktree add --detach /tmp/lane-worktree 9b8a7c6d5e4f3021fedcba9876543210abc
 Confirm that `git -C /tmp/lane-worktree rev-parse HEAD` prints `9b8a7c6d5e4f3021fedcba9876543210abcdef01`. A lane never adds a remote, never asks to attach a repository, and never waits for a reply. If the commit still cannot be checked out, write `result.json` with status `BLOCKED` and the git output. Then go straight to Hand-over. The clone you started in stays on the base branch. Your rules and commands come from it. You run the app from the second worktree.
 
 ## Boot
-Run this block in the second worktree. It starts the boot command in the background with its output in `/tmp/swarm-42/startup-2/boot.log`. It returns once the command exits successfully or `http://127.0.0.1:8080` answers, so a long-lived service keeps running. It refuses to boot while something it did not start answers there, never counts a listener the boot command did not start as ready, and run again it reuses the healthy instance it started. It credits a loopback answer only to the process that accepted that probe's connection, so it refuses a loopback `https` base URL. Record the `boot_seconds` it prints. A non-zero exit means the boot never reported ready:
+Run this block in the second worktree. It starts the boot command in the background with its output in `/tmp/swarm-42/startup-2/boot.log`. It returns once the command exits successfully or `http://127.0.0.1:8080` answers, so a long-lived service keeps running. It refuses to boot while something it did not start answers there, never counts a listener the boot command did not start as ready, and run again it reuses the healthy instance it started. Record the `boot_seconds` it prints. A non-zero exit means the boot never reported ready:
 
 ````
 (
@@ -37,15 +37,16 @@ answers() {
   rm -f "$S/probe" "$S/answer"; mkfifo "$S/probe" || return 1
   curl -qsSN --connect-timeout 2 --max-time 5 telnet://127.0.0.1:8080 <"$S/probe" >"$S/answer" 2>/dev/null & c=$!
   exec 4>"$S/probe"; O=; i=0
-  while [ -z "$O" ] && [ $i -lt 20 ] && kill -0 "$c" 2>/dev/null; do
-    O=$(served "$c"); i=$((i + 1)); [ -n "$O" ] || sleep 0.1
+  while [ $i -lt 20 ] && kill -0 "$c" 2>/dev/null; do
+    O=$(served "$c"); i=$((i + 1)); case "$O " in " " | *" 0 "*) sleep 0.1 ;; *) break ;; esac
   done
   ( printf '%s\r\n' 'GET / HTTP/1.0' 'Host: 127.0.0.1:8080' 'Connection: close' '' >&4 ) 2>/dev/null
-  i=0; while [ $i -lt 50 ] && kill -0 "$c" 2>/dev/null && ! head -n 1 "$S/answer" | grep -q '^HTTP/'; do
-    i=$((i + 1)); sleep 0.1
-  done
-  exec 4>&-; kill "$c" 2>/dev/null; wait "$c" 2>/dev/null
-  head -n 1 "$S/answer" | grep -q '^HTTP/'; r=$?; rm -f "$S/probe" "$S/answer"; return $r
+  r=1; i=0; while [ $i -lt 50 ]; do whole && { r=0; break; }; i=$((i + 1)); sleep 0.1; done
+  exec 4>&-; kill "$c" 2>/dev/null; wait "$c" 2>/dev/null; rm -f "$S/probe" "$S/answer"; return $r
+}
+whole() {
+  LC_ALL=C awk -v n="$(wc -c <"$S/answer")" 'NR == 1 { if ($1 !~ /^HTTP\//) { h = 0; exit } s = $2 } !h { b += length($0) + 1; if ($0 == "\r" || $0 == "") h = 1; else if (tolower($0) ~ /^content-length:/) { v = $0; sub(/^[^:]*:[ \t]*/, "", v); l = v + 0; f = 1 } } END { exit (!h ? 1 : s ~ /^(1|204|304)/ ? 0 : f ? (n - b < l) : 2) }' "$S/answer"
+  case $? in 0) ;; 2) ! kill -0 "$c" 2>/dev/null || ! conns | grep -q "^$c " ;; *) return 1 ;; esac
 }
 started() {
   q=$2; while [ "${q:-1}" -gt 1 ]; do
@@ -68,9 +69,13 @@ launch() {
 }
 launch sh -c 'bash scripts/qa/boot-lane.sh' </dev/null >"$S/boot.log" 2>&1 &
 P=$!
-while ! answers; do
+while :; do
+  if answers; then ours "$P" && break; stop "$P"; echo 'something this lane did not start answers at http://127.0.0.1:8080' >&2; exit 1; fi
   if ! kill -0 "$P" 2>/dev/null; then
-    if wait "$P"; then break; fi
+    if wait "$P"; then
+      if answers && ! ours "$P"; then echo 'something this lane did not start answers at http://127.0.0.1:8080' >&2; exit 1; fi
+      break
+    fi
     echo "the boot command failed:" >&2; tail -n 20 "$S/boot.log" >&2; exit 1
   fi
   if [ $(($(date +%s) - T)) -ge 180 ]; then
@@ -78,9 +83,6 @@ while ! answers; do
   fi
   sleep 1
 done
-if answers && ! ours "$P"; then
-  stop "$P"; echo 'something this lane did not start answers at http://127.0.0.1:8080' >&2; exit 1
-fi
 printf '%s\n' 'qa-run-7 2 1 9b8a7c6d5e4f3021fedcba9876543210abcdef01' "$P" > "$S/owner"
 echo "boot_seconds=$(($(date +%s) - T))"
 )
