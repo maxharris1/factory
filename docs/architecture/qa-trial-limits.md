@@ -31,9 +31,16 @@ cannot establish actual spend.
 ## Observe each arm separately
 
 Pass a started arm's `reservation_id` to `observe_arm_limits` with the observed
-elapsed time and artifact sizes. Unknown, pending and failed reservations
-raise `ValueError` without a ledger entry or shutdown request. The caller
-supplies the measurements. The ledger runs no timer or artifact collector.
+elapsed time and artifact sizes. Each field is checked on its own. An
+unknown, pending or failed reservation, or a malformed measurement, raises
+`ArmObservationError`, a `ValueError` whose `fields` name the rejected fields
+and never their values. If another field in the same call is over its cap,
+the stop is persisted and shutdown is requested for the known outstanding arms
+before the error is raised, and `dispatch` holds that result. The stop is
+recorded with no trigger unless the reference names a started arm. With no
+overrun, invalid input writes no ledger entry and requests no shutdown. The
+caller supplies the measurements. The ledger runs no timer or artifact
+collector.
 
 | Per-arm observation | Last allowed value | First whole unit over |
 | --- | ---: | ---: |
