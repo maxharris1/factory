@@ -9,10 +9,17 @@ from dataclasses import dataclass, fields, replace
 from types import MappingProxyType
 from typing import TypeVar
 
-from lib import routing_settings
+from lib import qa_capabilities, routing_settings
 from lib.factory_md import QaConfig, QaRunner
 from lib.project_identity import InvalidRepoError, normalize_repo
-from lib.qa_runner_policy import MAX_RECORD_LENGTH, MAX_REVISION, MAX_TOKEN_LENGTH, assignment_unit
+from lib.qa_runner_policy import (
+    MAX_RECORD_LENGTH,
+    MAX_REVISION,
+    MAX_TOKEN_LENGTH,
+    assignment_unit,
+    decide_qa_runner,
+)
+from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from lib.role_router import RoutingConfig, ShareTable, central_pool, family_for
 from lib.schema import EFFORTS, MODEL_TOKEN
 
@@ -176,6 +183,17 @@ class CandidateVerification:
     refusals: tuple[PolicyRefusal, ...]
 
 
+@dataclass(frozen=True)
+class EffectivePreview:
+    status: str
+    runner: str | None
+    assignment_record: dict | None
+    candidate: StagedAllocationCandidate | None
+    refusals: tuple[PolicyRefusal, ...]
+    effective_gate: str | None
+    gate_weakened: bool = False
+
+
 def _percentage(share: float) -> int:
     if type(share) not in (float, int) or not 0 <= share <= 1 or round(share * 100) / 100 != share:
         raise ValueError("QA share must represent a whole percentage from 0 to 100")
@@ -213,6 +231,10 @@ def _by_provider(
     return result
 
 
+def _time(value: object) -> bool:
+    return type(value) in (float, int) and math.isfinite(value)
+
+
 def _token(value: str) -> bool:
     return isinstance(value, str) and len(value) <= MAX_TOKEN_LENGTH and MODEL_TOKEN.fullmatch(value) is not None
 
@@ -242,7 +264,7 @@ def _provider_refusals(
         )
     if receipt is None or receipt.capable is not True:
         yield PolicyRefusal("unavailable", "readiness", name, "Provider readiness is missing or negative")
-    elif type(receipt.recorded_at) not in (float, int) or not math.isfinite(receipt.recorded_at):
+    elif not _time(receipt.recorded_at):
         yield PolicyRefusal("invalid_time", "readiness.recorded_at", name, "Invalid readiness timestamp")
     elif (receipt.environment, receipt.model, receipt.effort) != (env, profile.model, profile.effort):
         yield PolicyRefusal(
@@ -282,7 +304,7 @@ def stage_mixed_allocation(
     if opt_in is None or opt_in.enabled is not True:
         return StagingResult("not_opted_in", None, (), gate)
     errors: list[PolicyRefusal] = []
-    if qa is None or qa.shootout or not qa.runners:
+    if qa is None or qa.shootout or not qa.runners or any(r.name == "local-docker" for r in qa.runners):
         error = PolicyRefusal("unsupported_config", "qa", None, "A cloud QA project is required")
         return StagingResult("refused", None, (error,), gate)
     try:
@@ -398,3 +420,65 @@ def preview_distribution(
     total = len(units)
     observed = tuple((name, count * 100 / total if total else 0.0) for name, count in counts.items())
     return PreviewDistribution(total, candidate.weights, tuple(counts.items()), observed)
+
+
+def _readiness_refusals(
+    qa: QaConfig, readiness: tuple[ProviderReadiness, ...], now: float, max_age_seconds: float, browser: bool,
+) -> Iterable[PolicyRefusal]:
+    if not _time(now) or not _time(max_age_seconds) or max_age_seconds < 0:
+        yield PolicyRefusal("invalid_time", "now", None, "Invalid preview clock or maximum age")
+        return
+    required = [name for name, needed in qa_capabilities.describe(qa, browser=browser).items() if needed]
+    for receipt in readiness:
+        name = canonical_provider(receipt.provider)
+        if name is None or not _time(receipt.recorded_at):
+            continue
+        if receipt.recorded_at > now:
+            yield PolicyRefusal("future_readiness", "readiness.recorded_at", name, "Readiness is dated in the future")
+        elif now - receipt.recorded_at > max_age_seconds:
+            yield PolicyRefusal("stale_readiness", "readiness.recorded_at", name, "Readiness is older than allowed")
+        if receipt.source != qa_capabilities.MEASURED:
+            yield PolicyRefusal("unmeasured_readiness", "readiness.source", name, "Readiness was not measured")
+        if any(receipt.capabilities.get(c) != qa_capabilities.MEASURED for c in required):
+            yield PolicyRefusal(
+                "incomplete_capabilities", "readiness.capabilities", name, "A required QA capability is not measured"
+            )
+
+
+def _current_policy(qa: QaConfig | None, repo: str, ticket: str) -> EffectivePreview:
+    if qa is None:
+        return EffectivePreview("no_qa", None, None, None, (), None)
+    ordered = qa.runners[0].name if qa.runners else None
+    try:
+        decision = decide_qa_runner(qa, repo, ticket)
+    except ValueError:
+        error = PolicyRefusal("invalid_allocation", "qa.allocation", None, "Project allocation cannot assign a runner")
+        return EffectivePreview("ordered", ordered, None, None, (error,), qa.gate)
+    if decision is None:
+        return EffectivePreview("ordered", ordered, None, None, (), qa.gate)
+    return EffectivePreview("weighted", decision.selected, decision.record(), None, (), qa.gate)
+
+
+def preview_effective_policy(
+    *,
+    repo: str,
+    ticket: str,
+    qa: QaConfig | None,
+    saved_mix: SavedQaMix,
+    opt_in: ProjectMixOptIn | None,
+    readiness: tuple[ProviderReadiness, ...],
+    now: float,
+    max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+    browser: bool = False,
+) -> EffectivePreview:
+    current = _current_policy(qa, repo, ticket)
+    if opt_in is None or opt_in.enabled is not True:
+        return current
+    staged = stage_mixed_allocation(repo=repo, qa=qa, saved_mix=saved_mix, opt_in=opt_in, readiness=readiness)
+    refusals = staged.refusals
+    if qa is not None:
+        refusals += tuple(_readiness_refusals(qa, readiness, now, max_age_seconds, browser))
+    if staged.candidate is None or refusals:
+        return replace(current, status="refused", refusals=refusals)
+    decision = decide_mixed_qa_runner(staged.candidate, repo, ticket)
+    return EffectivePreview("mixed", decision.selected, decision.record(), staged.candidate, (), qa.gate)
