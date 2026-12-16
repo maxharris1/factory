@@ -856,10 +856,9 @@ def _inspect_candidate(candidate: MatchCandidate) -> _CandidateProof:
     )
 
 
-def _resolve_truth(candidate: MatchCandidate) -> str | None:
-    runner = _clean_token(candidate.runner, lower=True)
+def _resolve_truth(candidate: MatchCandidate, participants: set[str]) -> str | None:
     ruled_by = _clean_token(candidate.ruled_by, lower=True)
-    if ruled_by is not None and runner is not None and ruled_by == runner:
+    if ruled_by is not None and ruled_by in participants:
         return None
     truth = candidate.truth_result
     if truth is not None and truth not in ("PASS", "FAIL"):
@@ -1215,8 +1214,9 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
             excluded[verification.reason or "insufficient-identity"] += 2
             continue
 
-        p_truth = _resolve_truth(primary)
-        s_truth = _resolve_truth(shootout)
+        participants = {p_proof.runner_key, s_proof.runner_key}
+        p_truth = _resolve_truth(primary, participants)
+        s_truth = _resolve_truth(shootout, participants)
         pair_truth = None if (p_truth is not None and s_truth is not None and p_truth != s_truth) else (p_truth or s_truth)
         agreed = primary.result == shootout.result
         if agreed:
@@ -1535,6 +1535,7 @@ class _Observation:
     cost: float | None
     lost: Counter[str]
     lane_retries: int
+    lane_retried: bool
     fallback: bool
     allocated: bool
 
@@ -1548,6 +1549,8 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
     correct_jobs = 0
     correct = ("true_pass", "true_fail")
     for row in returned:
+        if row.lane_retried:
+            continue
         if journey is None and row.coverage_gaps:
             outcomes["coverage_gap"] += row.coverage_gaps
         for case, label in row.judgments.items():
@@ -1621,6 +1624,7 @@ def provider_report(
         returned = job.result in ("PASS", "FAIL")
         valid, judgments, gaps = False, {}, 0
         seconds = None
+        lane_retried = any(a.attempt > 1 and a.state == "reported" for a in job.attempts)
         if retry:
             excluded["retry"] += 1
         elif not returned:
@@ -1631,9 +1635,12 @@ def provider_report(
             excluded["insufficient-identity"] += 1
         else:
             valid, judgments, gaps = _judgments(item, candidate, audits.get(identity), rulings[identity])
-            excluded.update(label for label in judgments.values() if label in ("unscored", "unproven"))
-            if gaps:
-                excluded["coverage_gap"] += gaps
+            if lane_retried:
+                excluded["lane-retry"] += 1
+            else:
+                excluded.update(label for label in judgments.values() if label in ("unscored", "unproven"))
+                if gaps:
+                    excluded["coverage_gap"] += gaps
             if valid:
                 elapsed = item.run["finished_at"] - item.job["created_at"]
                 if elapsed >= 0:
@@ -1650,7 +1657,7 @@ def provider_report(
             if outcome in ("no-result", "missing-handover"):
                 lost[outcome] += lane["finished_at"] - lane["started_at"]
         row = _Observation((job.project, job.pr_cluster), retry, returned, valid, judgments, gaps, seconds, cost,
-                           lost, sum(a.attempt > 1 for a in job.attempts), job.fallback,
+                           lost, sum(a.attempt > 1 for a in job.attempts), lane_retried, job.fallback,
                            job.assignment_source == "allocation")
         groups[job.assigned].append(row)
         environment = _environment_version(item.detail)

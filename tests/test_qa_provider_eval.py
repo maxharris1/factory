@@ -1524,6 +1524,15 @@ def test_paired_later_retries_cannot_supply_a_win():
     assert _paired(counted).favors == CLAUDE
 
 
+def test_paired_rulings_by_either_participant_cannot_supply_shared_truth():
+    rows = _pairs(20, cursor="FAIL", truth=None)
+    for judge in (CLAUDE, CURSOR):
+        ruled = [replace(c, ruling="wrong", ruled_by=judge) if c.runner == CURSOR else c for c in rows]
+        assert _paired(ruled).reasons == ("no-overlap",)
+    independent = [replace(c, ruling="wrong", ruled_by="operator") if c.runner == CURSOR else c for c in rows]
+    assert _paired(independent).favors == CLAUDE
+
+
 def test_paired_ambiguous_truth_and_pr_clustered_precision_are_inconclusive():
     unknown = _pairs(20, cursor="FAIL", truth=None)
     assert _paired(unknown).reasons == ("no-overlap",)
@@ -1573,6 +1582,22 @@ def test_unpaired_later_retries_cannot_supply_a_win(tmp_path):
     for sample in retries:
         sample["jobs"][0]["attempt"] = sample["qa_runs"][0]["attempt"] = 1
     assert _unpaired(tmp_path, *first, *retries).favors == CLAUDE
+
+
+def test_unpaired_lane_retries_cannot_supply_a_win(tmp_path):
+    samples = _randomized()
+    for sample in samples:
+        first = sample["qa_lanes"][0]
+        if first["runner"] == CLAUDE:
+            first.update(state="dropped", reason="wrong-method")
+            sample["qa_lanes"].append(dict(first, lane_id=first["lane_id"] + "-retry", attempt=2, state="reported", reason=None,
+                                           started_at=91, finished_at=96))
+    report = _score(tmp_path, *samples)
+    claude = report.providers[CLAUDE]
+    assert claude.lane_retries == claude.first_return.total > 0
+    assert claude.accuracy.total == 0 and report.excluded["lane-retry"] == claude.lane_retries
+    verdict = _unpaired(tmp_path, *samples)
+    assert (verdict.verdict, verdict.favors, verdict.reasons) == ("inconclusive", None, ("no-overlap",))
 
 
 def test_unpaired_uneven_scenario_difficulty_never_decides_from_pooled_rate(tmp_path):
