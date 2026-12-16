@@ -14,8 +14,9 @@ from lib.dispatch.constants import (
     CI_STALE_SECONDS,
     STOPPED_POLL_SECONDS,
 )
-from lib.dispatcher import CIResult, Dispatcher, FailedCheck
+from lib.dispatch.qa import Wait
 from lib.dispatch.types import BaseCheck
+from lib.dispatcher import CIResult, Dispatcher, FailedCheck
 from lib.factory_md import HoldConfig
 from lib.feeder import Feeder
 from lib.github_actions import GitHubAdapterError, GitHubReviewActions, GhResult, RerunOutcome
@@ -26,6 +27,7 @@ from tests.test_dispatcher import (
     READY,
     RETRY,
     TRUSTED_LOGINS,
+    VERDICT,
     FakeGrokDelivery,
     FakeReviewActions,
 )
@@ -39,6 +41,8 @@ from tests.test_feeder import (
     orch_config,
 )
 from tests.test_hold_merge_queue import APPROVER
+from tests.test_proof_owner_routing import FINDING
+from tests.test_repeat import F1, F2
 
 RUN = "777"
 RUN_URL = f"https://github.com/owner/repo/actions/runs/{RUN}"
@@ -849,6 +853,130 @@ def test_a_revise_on_red_ci_waits_on_the_rerun_before_charging(tmp_path: Path) -
     assert board.outcome(revise) == "queued-review-fix"
     assert board.state("42")["gate_count"] == 1
     assert len(board.jobs("fix")) == 1
+
+
+def repeated_brief_revise(
+    tmp_path: Path, engine: str, *, body: str = FINDING, ac: str = "met"
+) -> tuple[RerunBoard, PR]:
+    board, pr = before_ci(tmp_path)
+    board.factory = replace(board.factory, rule_engine=engine, stop_on="convergence")
+    pr.ci[pr.head] = "success"
+    first = VERDICT.format(round="1/3", head=pr.head, verdict="REVISE", risk="high")
+    board.post(pr, "code", first + F1, "codex-login")
+    board.poll()
+    assert board.outcome("code") == "queued-review-fix"
+    board.finish("claude")
+    pr.push(sha(2), ci="pending")
+    board.ready(pr, pr.head)
+    board.poll()
+    board.finish("codex")
+    board.red(pr, pr.head, "61")
+    second = VERDICT.format(round="2/3", head=pr.head, verdict="REVISE", risk="high")
+    board.post(pr, "dispute", second.replace(" -->", f" ac={ac} -->") + body, "codex-login")
+    return board, pr
+
+
+def assert_dispute_pending(board: RerunBoard) -> None:
+    assert board.outcome("dispute") is None
+    state = board.state("42")
+    assert (state["workflow_state"], state["review_round"], state["gate_count"]) == ("review", 1, 0)
+    assert [job["head"] for job in board.jobs("fix")] == [sha(1)]
+    assert not board.wakes("clarify")
+    with board.queue.connect() as connection:
+        assert not connection.execute("SELECT 1 FROM review_events WHERE comment_id = 'dispute'").fetchone()
+        assert not connection.execute("SELECT 1 FROM engine_decisions WHERE site = 'repeat'").fetchone()
+
+
+@pytest.mark.parametrize("engine", ["off", "on"])
+def test_repeated_brief_revise_reruns_once_then_clarifies(tmp_path: Path, engine: str) -> None:
+    board, pr = repeated_brief_revise(tmp_path, engine)
+    board.poll()
+    assert_dispute_pending(board)
+    assert board.reruns == [(pr.repo, RUN)]
+    jobs = board.jobs()
+    board.poll()
+    board.poll()
+    board.dispatcher = Dispatcher(
+        board.queue.path,
+        board.queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=board.actions,
+        grok_delivery=board.grok,
+        ci_rerun=board.rerun,
+    )
+    board.poll()
+    assert_dispute_pending(board)
+    assert board.jobs() == jobs
+    assert board.reruns == [(pr.repo, RUN)]
+
+    pr.ci[pr.head] = "success"
+    for _ in range(3):
+        board.poll()
+    assert board.outcome("dispute") == "waiting-max-unsat"
+    state = board.state("42")
+    assert (state["paused_action"], state["review_round"]) == ("review", 1)
+    [wake] = board.wakes("clarify")
+    assert "f-1 (brief-only)" in wake["detail"]
+    assert [job["head"] for job in board.jobs("fix")] == [sha(1)]
+
+
+@pytest.mark.parametrize("engine", ["off", "on"])
+def test_repeated_brief_revise_waits_for_base_before_rerun(tmp_path: Path, engine: str) -> None:
+    board, pr = repeated_brief_revise(tmp_path, engine)
+    board.base_red("pytest-61")
+    board.poll()
+    board.now[0] += CI_RERUN_SETTLE_SECONDS + 1
+    board.poll()
+    assert_dispute_pending(board)
+    assert board.ci_wait() == ["ci-base-red"]
+    assert board.reruns == []
+
+    board.base = {}
+    board.poll()
+    assert_dispute_pending(board)
+    assert board.ci_wait() == []
+    assert board.reruns == [(pr.repo, RUN)]
+
+
+@pytest.mark.parametrize("engine", ["off", "on"])
+def test_repeated_brief_revise_still_stops_on_pr_failure(tmp_path: Path, engine: str) -> None:
+    board, pr = repeated_brief_revise(tmp_path, engine)
+    board.poll()
+    assert_dispute_pending(board)
+    board.red(pr, pr.head, "62", cause="code")
+    board.poll()
+    board.poll()
+    assert board.reruns == [(pr.repo, RUN)]
+    assert board.outcome("dispute") == "waiting-max-repeat"
+    assert board.state("42")["review_round"] == 2
+    if engine == "on":
+        assert board.state("42")["workflow_state"] == "fixing"
+        assert [job["head"] for job in board.jobs("fix")] == [sha(1), pr.head]
+    else:
+        assert board.state("42")["workflow_state"] == "waiting-max"
+        assert [job["head"] for job in board.jobs("fix")] == [sha(1)]
+
+
+@pytest.mark.parametrize(("body", "ac"), [(f"{FINDING}\n{F2}", "met"), (FINDING, "unmet")], ids=["code", "unmet"])
+def test_repeated_brief_revise_with_other_blockers_keeps_repeat_policy(tmp_path: Path, body: str, ac: str) -> None:
+    board, _pr = repeated_brief_revise(tmp_path, "off", body=body, ac=ac)
+    board.poll()
+    assert board.reruns == []
+    assert board.outcome("dispute") == "waiting-max-repeat"
+    assert board.state("42")["paused_action"] == "fix"
+
+
+def test_repeated_brief_revise_waits_for_qa_before_ci(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    board, pr = repeated_brief_revise(tmp_path, "on")
+    with monkeypatch.context() as patch:
+        patch.setattr(board.dispatcher.qa, "gate", lambda *args, **kwargs: Wait("revise-qa-running"))
+        board.poll()
+        assert_dispute_pending(board)
+        assert board.reruns == []
+
+    board.poll()
+    assert_dispute_pending(board)
+    assert board.reruns == [(pr.repo, RUN)]
 
 
 def test_a_dead_updates_red_head_waits_on_the_rerun_in_the_merge_queue(tmp_path: Path) -> None:
