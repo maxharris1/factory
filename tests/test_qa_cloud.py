@@ -11041,7 +11041,120 @@ def _timely_deadline_pair(lab: Lab) -> tuple[float, str]:
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-def test_deadline_version_write_failure_retries_before_fetch(tmp_path: Path) -> None:
+def test_deadline_pin_waits_for_wal_writer(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    start, _ = _timely_deadline_pair(lab)
+    list_objects = lab.storage.list_objects
+    with closing(sqlite3.connect(lab.run.queue.path, check_same_thread=False)) as writer:
+        release = threading.Timer(0.15, writer.commit)
+
+        def list_during_write(prefix: str) -> list[StoredObject]:
+            lab.storage.list_objects = list_objects
+            objects = list_objects(prefix)
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE jobs SET last_activity_at = last_activity_at + 1")
+            release.start()
+            return objects
+
+        lab.storage.list_objects = list_during_write
+        _poll_at(lab, start + 300)
+        release.join()
+
+    assert _deadline_events(lab) == ["result=timely -1s; bundle=timely -1s"]
+    assert lab.header()["result"] == "PASS"
+    assert lab.run.rows("SELECT count(*) FROM job_events WHERE event = 'qa-deadline-version'") == [(2,)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_deadline_pin_failure_cannot_adopt_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib import qa_cloud
+
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    start, prefix = _timely_deadline_pair(lab)
+    key = prefix + RESULT_NAME
+    passing = lab.storage.objects[key]
+    original = json.loads(passing)
+    original["status"] = "ISSUES"
+    original["scenarios"][0].update(scenario("s-1", "failed"))
+    lab.storage.objects[key] = json.dumps(original).encode()
+    lab.storage.stamp(key, start + 299)
+    record = qa_cloud.record_job_event
+
+    def fail_first_pin(connection: sqlite3.Connection, job_id: str, event: str, detail: str, now: float) -> bool:
+        if event == "qa-deadline-version":
+            monkeypatch.setattr(qa_cloud, "record_job_event", record)
+            lab.storage.objects[key] = passing
+            lab.storage.stamp(key, start + 299)
+            raise sqlite3.OperationalError("pin failed")
+        return record(connection, job_id, event, detail, now)
+
+    monkeypatch.setattr(qa_cloud, "record_job_event", fail_first_pin)
+    lab.storage.fetched.clear()
+    _poll_at(lab, start + 300)
+    assert not lab.storage.fetched
+    assert not lab.posted
+    lab.worker = lab.new_worker()
+    _poll_at(lab, start + 330)
+    assert lab.header()["result"] == "BLOCKED"
+    assert key not in lab.storage.fetched
+    assert _deadline_events(lab) == [
+        "result=unreadable; bundle=unreadable", "result=identity-changed -1s; bundle=timely -1s",
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_deadline_pin_failure_when_bundle_appears_during_confirmation(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    start, prefix = _timely_deadline_pair(lab)
+    bundle = prefix + BUNDLE_NAME
+    list_objects = lab.storage.list_objects
+
+    def result_only(key: str) -> list[StoredObject]:
+        lab.storage.list_objects = list_objects
+        return [obj for obj in list_objects(key) if obj.key != bundle]
+
+    lab.storage.list_objects = result_only
+    with lab.run.queue.connect() as connection:
+        connection.execute("""
+            CREATE TRIGGER fail_bundle BEFORE INSERT ON job_events
+            WHEN NEW.event = 'qa-deadline-version' AND NEW.detail LIKE '%bundle.tar.gz%'
+            BEGIN SELECT RAISE(ABORT, 'pin failed'); END
+        """)
+    _poll_at(lab, start + 300)
+    assert not lab.posted
+    assert _deadline_events(lab) == ["result=unreadable -1s; bundle=unreadable"]
+    with lab.run.queue.connect() as connection:
+        connection.execute("DROP TRIGGER fail_bundle")
+    lab.storage.objects[bundle] += b"\0"
+    lab.storage.stamp(bundle, start + 299)
+    _poll_at(lab, start + 330)
+    assert lab.header()["result"] == "BLOCKED"
+    assert bundle not in lab.storage.fetched
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("listing", ["missing", "late"])
+def test_deadline_pin_read_failure_is_unreadable(tmp_path: Path, listing: str) -> None:
+    from lib.job_state import record_job_event
+
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.worker.tick()
+    if listing == "late":
+        _upload_pass_bundle(lab, "qa/factory/run-784-claude-cloud/lane-1/", at=start + 301)
+    [(job_id, lane_id)] = lab.run.rows("SELECT job_id, lane_id FROM qa_lanes")
+    with lab.run.queue.connect() as connection:
+        assert record_job_event(connection, job_id, "qa-deadline-version", f"({lane_id}) malformed", start)
+    _poll_at(lab, start + 330)
+    assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-no-result-intake")]
+    assert _deadline_events(lab) == ["result=unreadable; bundle=unreadable"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("replaced", [False, True], ids=["unchanged", "replaced"])
+def test_deadline_version_write_failure_retries_before_fetch(tmp_path: Path, replaced: bool) -> None:
     lab = Lab(tmp_path, lanes=1, gate="block")
     start, prefix = _timely_deadline_pair(lab)
     key = prefix + RESULT_NAME
@@ -11057,11 +11170,19 @@ def test_deadline_version_write_failure_retries_before_fetch(tmp_path: Path) -> 
     assert not lab.storage.fetched
     assert not lab.posted
     assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-no-result-intake")]
+    pending = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-deadline-version-pending'")
+    assert len(pending) == 2
+    assert all("qa/" not in detail and SIGNATURE not in detail for (detail,) in pending)
     with lab.run.queue.connect() as connection:
         connection.execute("DROP TRIGGER fail_pin")
+    if replaced:
+        lab.storage.objects[key] += b" "
+        lab.storage.stamp(key, start + 299)
     lab.worker = lab.new_worker()
     _poll_at(lab, start + 330)
-    assert lab.header()["result"] == "PASS"
+    assert lab.header()["result"] == ("BLOCKED" if replaced else "PASS")
+    if replaced:
+        assert key not in lab.storage.fetched
     pins = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-deadline-version'")
     assert len(pins) == 2
     assert all("qa/" not in detail and SIGNATURE not in detail for (detail,) in pins)
