@@ -52,6 +52,12 @@ STAGES: tuple[str, ...] = (
     "accepted-observer-unavailable",
     "accepted-observer-unknown",
     "activity-without-checkpoint",
+    "checkout-in-progress",
+    "checkout-without-boot",
+    "boot-without-ready",
+    "ready-without-doctor",
+    "doctor-failed",
+    "doctor-without-checkpoint",
     "checkpoint-without-bundle",
     "handover-complete",
     "unobserved",
@@ -63,6 +69,12 @@ STALL_STAGES: frozenset[str] = frozenset({
     "accepted-observer-unavailable",
     "accepted-observer-unknown",
     "activity-without-checkpoint",
+    "checkout-in-progress",
+    "checkout-without-boot",
+    "boot-without-ready",
+    "ready-without-doctor",
+    "doctor-failed",
+    "doctor-without-checkpoint",
     "checkpoint-without-bundle",
 })
 SILENT_STAGES: frozenset[str] = frozenset({
@@ -72,6 +84,12 @@ SILENT_STAGES: frozenset[str] = frozenset({
     "accepted-observer-unavailable",
     "accepted-observer-unknown",
     "activity-without-checkpoint",
+    "checkout-in-progress",
+    "checkout-without-boot",
+    "boot-without-ready",
+    "ready-without-doctor",
+    "doctor-failed",
+    "doctor-without-checkpoint",
     "unobserved",
 })
 MEASURED_INTERVALS: tuple[tuple[str, Milestone, Milestone], ...] = (
@@ -85,8 +103,18 @@ ALL_INTERVALS: tuple[str, ...] = (
     "accept→activity",
     "activity→checkpoint",
     "checkpoint→bundle",
+    "checkout",
     "boot",
     "doctor",
+)
+_WITHIN_ATTEMPT_INTERVALS: tuple[tuple[str, Milestone, tuple[Milestone, ...]], ...] = (
+    ("launch→accept", Milestone.LAUNCH_CALLED, (Milestone.RUNNER_ACCEPTED,)),
+    ("accept→activity", Milestone.RUNNER_ACCEPTED, (Milestone.FIRST_ACTIVITY,)),
+    ("checkout", Milestone.CHECKOUT_STARTED, (Milestone.CHECKOUT_DONE,)),
+    ("boot", Milestone.BOOT_STARTED, (Milestone.APP_READY,)),
+    ("doctor", Milestone.APP_READY, (Milestone.DOCTOR_PASSED, Milestone.DOCTOR_FAILED)),
+    ("activity→checkpoint", Milestone.FIRST_ACTIVITY, (Milestone.CHECKPOINT,)),
+    ("checkpoint→bundle", Milestone.CHECKPOINT, (Milestone.BUNDLE,)),
 )
 DEFAULT_REQUIRED_CHECKS: frozenset[str] = frozenset({"ci", "qa-evidence", "review"})
 DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS: frozenset[str] = frozenset({"cursor-cloud"})
@@ -119,6 +147,12 @@ _TIMEOUT_SPLIT = {
     "accepted-without-activity": "before-checkpoint",
     "accepted-without-checkpoint": "before-checkpoint",
     "activity-without-checkpoint": "before-checkpoint",
+    "checkout-in-progress": "before-checkpoint",
+    "checkout-without-boot": "before-checkpoint",
+    "boot-without-ready": "before-checkpoint",
+    "ready-without-doctor": "before-checkpoint",
+    "doctor-failed": "before-checkpoint",
+    "doctor-without-checkpoint": "before-checkpoint",
     "checkpoint-without-bundle": "after-checkpoint",
     "handover-complete": "after-checkpoint",
     "no-runner-response": "observer-gap",
@@ -686,19 +720,27 @@ def _within_attempt_overlaps(
     if progress is None or diagnosed_intervals is None:
         return {}, duration
     overlaps: dict[str, float] = {}
-    cursor = attempt.start
-    for name, start_m, end_m in MEASURED_INTERVALS:
+    covered: list[tuple[float, float]] = []
+    for name, start_m, end_ms in _WITHIN_ATTEMPT_INTERVALS:
         if not isinstance(diagnosed_intervals.get(name), float):
             continue
         t0 = progress.observed.get(start_m)
-        t1 = progress.observed.get(end_m)
-        if t0 is None or t1 is None or t1 <= t0:
+        t1 = next((progress.observed[m] for m in end_ms if m in progress.observed), None)
+        if t0 is None or t1 is None:
             continue
-        clipped_start = max(t0, cursor)
-        clipped_end = min(t1, attempt.end)
-        if clipped_end > clipped_start:
-            overlaps[name] = clipped_end - clipped_start
-            cursor = clipped_end
+        lo, hi = max(t0, attempt.start), min(t1, attempt.end)
+        fresh: list[tuple[float, float]] = []
+        for seg_start, seg_end in covered:
+            if seg_start >= hi:
+                break
+            if seg_start > lo:
+                fresh.append((lo, seg_start))
+            lo = max(lo, seg_end)
+        if hi > lo:
+            fresh.append((lo, hi))
+        if fresh:
+            overlaps[name] = sum(seg_end - seg_start for seg_start, seg_end in fresh)
+            covered = sorted(covered + fresh)
     measured_total = sum(overlaps.values())
     return overlaps, max(0.0, duration - measured_total)
 
@@ -1667,7 +1709,7 @@ def build_diagnosis(
             intervals=interval_dists,
             within_attempt_measured_seconds={
                 name: within_measured[name]
-                for name, _, _ in MEASURED_INTERVALS
+                for name, _, _ in _WITHIN_ATTEMPT_INTERVALS
                 if within_measured.get(name, 0.0)
             },
             unknown_attempt_seconds=unknown_attempt_secs,
