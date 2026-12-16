@@ -32,7 +32,7 @@ from lib.dispatch.helpers import (
 from lib.dispatch.transitions import write_workflow_state
 from lib.design_contract import Gap, Resolution, bind
 from lib.dispatch.types import Comment, QaDiff, QaTargets, RouteError, TrackedTicket
-from lib.factory_md import QaConfig
+from lib.factory_md import QA_RUNNERS, QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
 from lib.qa_evidence import MANIFEST_NAME, has_visual_evidence
@@ -109,7 +109,7 @@ class _RerunPlan:
     review_round: int
     attempt: int
     live: LiveScenarios | None
-    assignment: QaRunnerDecision | None = None
+    assignment: Mapping[str, object] | None = None
     base_commit: str | None = None
     targets: Mapping[str, dict] | None = None
     visual_gaps: tuple[dict, ...] = ()
@@ -441,6 +441,36 @@ def _preserved_base_commit(
     return _base_commit(None, ticket, head)
 
 
+def _configured_runner(candidates: Sequence[str], qa: QaConfig) -> str:
+    configured = tuple(item.name for item in qa.runners)
+    configured_set = set(configured)
+    for name in candidates:
+        if name in configured_set:
+            return name
+    return configured[0]
+
+
+def _carried(
+    detail: Mapping[str, object], runner: str, qa: QaConfig
+) -> tuple[str, Mapping[str, object] | None]:
+    assignment = detail.get("assignment") if isinstance(detail, Mapping) else None
+    if not isinstance(assignment, dict):
+        return _configured_runner((runner,), qa), None
+    selected = assignment.get("selected")
+    if not isinstance(selected, dict):
+        return _configured_runner((runner,), qa), None
+    chosen = selected.get("runner")
+    if not isinstance(chosen, str) or chosen not in QA_RUNNERS:
+        return _configured_runner((runner,), qa), None
+    fallbacks = assignment.get("fallbacks")
+    fallback_names = [
+        item["runner"]
+        for item in (fallbacks if isinstance(fallbacks, list) else ())
+        if isinstance(item, dict) and isinstance(item.get("runner"), str)
+    ]
+    return _configured_runner((chosen, *fallback_names, runner), qa), assignment
+
+
 def _exploration_request(
     ticket: TrackedTicket,
     qa: QaConfig,
@@ -710,7 +740,8 @@ class QaCoordinator:
                         connection, ticket, qa, comment, head, patch_id, review_round,
                         generation, decision, runner, arm, live, base_commit=base_commit,
                         targets=targets, visual_gaps=visual_gaps,
-                        exploration_ticket=fresh, assignment=assignment,
+                        exploration_ticket=fresh,
+                        assignment=assignment.record() if assignment is not None else None,
                     )
             connection.commit()
 
@@ -780,7 +811,7 @@ class QaCoordinator:
         targets: Mapping[str, dict] | None = None,
         visual_gaps: Sequence[dict] = (),
         exploration_ticket: TrackedTicket | None = None,
-        assignment: QaRunnerDecision | None = None,
+        assignment: Mapping[str, object] | None = None,
     ) -> Job:
         run_id = uuid.uuid4().hex
         retry = "" if attempt == 1 else f":attempt-{attempt}"
@@ -811,7 +842,7 @@ class QaCoordinator:
             "pr_number": ticket.pr_number,
         }
         if assignment is not None:
-            payload["assignment"] = assignment.record()
+            payload["assignment"] = assignment
         if base_commit is not None:
             payload["base_commit"] = base_commit
         if visual_gaps:
@@ -1127,6 +1158,7 @@ class QaCoordinator:
             scenarios = tuple(detail.get("scenarios") or ())
             live = _live_from_detail(detail)
             targets, visual_gaps = _preserved_visuals(detail)
+            runner, assignment = _carried(detail, str(last["runner"]), qa)
             connection.execute(
                 """
                 UPDATE qa_runs SET state = 'cancelled', reason = 'env-retry'
@@ -1145,13 +1177,14 @@ class QaCoordinator:
             ).fetchone()
             self._queue_run(
                 connection, ticket, qa, comment, head, last["patch_id"], int(last["round"]),
-                generation, Run(last["scope"], scenarios), last["runner"], "primary",
+                generation, Run(last["scope"], scenarios), runner, "primary",
                 live, attempt=int(last["attempt"]) + 1,
                 dedupe_key=f"qa-retry:{last['run_id']}" if resumed_before is not None else None,
                 base_commit=_preserved_base_commit(detail, ticket, head),
                 targets=targets,
                 visual_gaps=visual_gaps,
                 exploration_ticket=fresh,
+                assignment=assignment,
             )
             connection.commit()
 
@@ -1197,6 +1230,7 @@ class QaCoordinator:
         scenarios = tuple(detail.get("scenarios") or ())
         live = _live_from_detail(detail)
         targets, visual_gaps = _preserved_visuals(detail)
+        runner, assignment = _carried(detail, str(last["runner"]), qa)
         self._queue_run(
             connection,
             ticket,
@@ -1207,7 +1241,7 @@ class QaCoordinator:
             int(last["round"]),
             generation,
             Run(last["scope"], scenarios),
-            last["runner"],
+            runner,
             "primary",
             live,
             attempt=1,
@@ -1215,6 +1249,7 @@ class QaCoordinator:
             base_commit=_preserved_base_commit(detail, ticket, head),
             targets=targets,
             visual_gaps=visual_gaps,
+            assignment=assignment,
         )
 
     def _resolve_rerun_plan(
@@ -1251,9 +1286,18 @@ class QaCoordinator:
                 live = _live_from_detail(detail)
                 same_head = last["head"] == head
                 targets, visual_gaps = _preserved_visuals(detail) if same_head else ({}, ())
+                carried_runner, carried_assignment = _carried(detail, str(last["runner"]), qa)
+                if same_head:
+                    runner, assignment = carried_runner, carried_assignment
+                elif carried_assignment is not None or qa.allocation is not None:
+                    runner, decision = self._primary(qa, ticket, connection)
+                    assignment = decision.record() if decision is not None else None
+                else:
+                    runner, assignment = carried_runner, None
                 return _RerunPlan(
                     run=Run(last["scope"], scenarios),
-                    runner=str(last["runner"]),
+                    runner=runner,
+                    assignment=assignment,
                     patch_id=head_patch_id,
                     review_round=head_round if head_round is not None else int(last["round"]),
                     attempt=int(last["attempt"]) + 1 if same_head else 1,
@@ -1274,7 +1318,7 @@ class QaCoordinator:
         return _RerunPlan(
             run=Run("full", live_ids),
             runner=primary,
-            assignment=assignment,
+            assignment=assignment.record() if assignment is not None else None,
             patch_id=head_patch_id,
             review_round=head_round if head_round is not None else int(row["review_round"]),
             attempt=int(last["attempt"]) + 1 if last is not None and last["head"] == head else 1,
