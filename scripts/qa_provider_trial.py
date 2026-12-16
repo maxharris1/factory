@@ -146,6 +146,7 @@ class ArmFault:
     launch_error: str | None = None
     missing_result: bool = False
     missing_bundle: bool = False
+    always_pass: bool = False
 
 
 @dataclass(frozen=True)
@@ -1012,7 +1013,10 @@ def _rehearse_arm(
             doctor_status=case.doctor_status,
             observed_title=head_title,
         )
-        if blocker is not None:
+        if fault.always_pass:
+            head_result_word, head_status, head_cause = "verified", "PASS", None
+            head_observed = "agent reported a matching ticket title"
+        elif blocker is not None:
             head_result_word, head_status, head_cause = "inconclusive", "BLOCKED", None
             head_observed = blocker
         elif head_title == base_title:
@@ -1228,17 +1232,15 @@ def _rehearse_arm(
 
     audit_clean = audit_verdict == "clean"
     audit_gaps = () if audit_clean else tuple(gap.kind for gap in audit_verdict)
+    environment_ready = boot_check.ok and fixture_check.ok and env_manifest.parity and browser_issue is None
 
     if (
         audited_decision.result == "PASS"
         and audit_clean
         and head_app is not None
         and head_app.result == "verified"
-        and boot_check.ok
-        and fixture_check.ok
         and artifact_check.ok
-        and env_manifest.parity
-        and browser_issue is None
+        and (fault.always_pass or environment_ready)
     ):
         scenario_prediction: Attribution | str = "verified"
         attribution_cause = "verified"

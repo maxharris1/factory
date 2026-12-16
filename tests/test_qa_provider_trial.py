@@ -654,7 +654,9 @@ def test_evaluate_cli_scores_paired_controls_and_prints_offline_runbook(tmp_path
     assert runbook["readiness"] and runbook["stop_conditions"]
     assert runbook["default_launches"] == 0
     assert runbook["max_launches_per_provider"] == 1
-    assert "approval" in runbook["opt_in"]
+    assert "explicit operator opt-in" in runbook["opt_in"] and "approval" in runbook["opt_in"]
+    assert "Count failed starts" in runbook["budget"]
+    assert "No retries" in runbook["budget"]
 
 
 def test_evaluate_missing_bundle_and_failed_boot_stay_with_assigned_provider(tmp_path):
@@ -668,12 +670,18 @@ def test_evaluate_missing_bundle_and_failed_boot_stay_with_assigned_provider(tmp
     failed = result.providers["cursor-cloud"]
     assert failed.launch_failures == 1
     assert failed.audit_gaps == 2
+    assert failed.confusion["verified"] == {"invalid-evidence": 1}
+    assert failed.confusion["setup-failure"] == {"setup-failure": 1}
+    assert failed.evidence_valid == "0/0"
     assert failed.reproducible_evidence == "0/3"
     assert failed.detection == "0/1"
     assert failed.first_return == "0/3"
     assert failed.false_passes == failed.false_failures == "0/0"
     assert failed.unsupported_findings == "0/1"
     peer = result.providers["claude-cloud"]
+    assert peer.launch_failures == peer.audit_gaps == 0
+    assert peer.false_passes == peer.false_failures == "0/1"
+    assert peer.evidence_valid == "2/2"
     assert peer.reproducible_evidence == "2/3"
     assert peer.detection == "1/1"
     assert "boot-failed" not in trial.render_evaluation(result)
@@ -698,30 +706,56 @@ def test_evaluate_counts_unsupported_findings_and_requires_reset_for_reproducibi
         trial.evaluate(manifest, replace(ledger, truth=(replace(ledger.truth[0], result="FAIL"), ledger.truth[1])))
 
 
+def test_evaluate_rejects_swapped_provider_labels_on_evidence_alone(tmp_path):
+    manifest = trial.build_manifest()
+    manifest = replace(manifest, cases=manifest.cases[:1])
+    ledger = trial.rehearse(manifest, root=tmp_path)
+    left, right = ledger.evidence
+    swapped = (replace(left, runner=right.runner), replace(right, runner=left.runner))
+    with pytest.raises(ValueError, match="provider mismatch"):
+        trial.evaluate(manifest, replace(ledger, evidence=swapped))
+
+
+def test_evaluate_always_pass_without_bundle_cannot_claim_a_verdict(tmp_path):
+    manifest = trial.build_manifest()
+    manifest = replace(manifest, cases=(manifest.cases[1],))
+    ledger = trial.rehearse(manifest, root=tmp_path, arm_overrides={
+        ("02", "cursor-cloud"): trial.ArmFault(always_pass=True, missing_bundle=True),
+    })
+    result = trial.evaluate(manifest, ledger)
+    assert result.comparable_pairs == 0
+    score = result.providers["cursor-cloud"]
+    assert score.audit_gaps == 1
+    assert score.first_return == score.reproducible_evidence == "0/1"
+    assert score.evidence_valid == score.false_passes == "0/0"
+    assert result.providers["claude-cloud"].detection == "1/1"
+
+
 def test_evaluate_always_pass_scores_follow_swapped_provider_labels(tmp_path):
     manifest = trial.build_manifest()
-    ledger = trial.rehearse(manifest, root=tmp_path)
     left, right = (arm.provider for arm in manifest.arms)
 
     def always_pass(provider):
-        return trial.evaluate(manifest, replace(
-            ledger,
-            qa_runs=tuple(dict(run, result="PASS", state="reported") if run["runner"] == provider else run
-                          for run in ledger.qa_runs),
-            evidence=tuple(replace(e, result="PASS", scenarios={"ticket-band": "verified"})
-                           if e.runner == provider else e for e in ledger.evidence),
-            arm_records=tuple(replace(r, decision="PASS", attribution_cause="verified")
-                              if r.provider == provider else r for r in ledger.arm_records),
-        ))
+        ledger = trial.rehearse(manifest, root=tmp_path / provider, arm_overrides={
+            (case.case_id, provider): trial.ArmFault(always_pass=True) for case in manifest.cases
+        })
+        assert [lane["kind"] for lane in ledger.qa_lanes if lane["runner"] == provider] == ["head"] * 3
+        return trial.evaluate(manifest, ledger)
 
     original, swapped = always_pass(left), always_pass(right)
     score = original.providers[left]
     assert score == swapped.providers[right]
     assert original.providers[right] == swapped.providers[left]
     assert score.detection == "0/1"
+    assert original.providers[right].detection == "1/1"
+    assert score.first_return == "3/3"
+    assert score.reproducible_evidence == "2/3"
+    assert score.unsupported_findings == "0/1"
     assert score.false_passes == "1/2"
     assert score.matched_accuracy == "1/2"
     assert score.confusion["setup-failure"] == {"verified": 1}
     assert original.paired.favors is swapped.paired.favors is None
-    for result, delta in ((original, -0.5), (swapped, 0.5)):
-        assert next(e.delta for e in result.paired.effects if e.metric == "accuracy") == delta
+    for result, direction in ((original, -1), (swapped, 1)):
+        effects = {e.metric: e.delta for e in result.paired.effects}
+        assert effects["accuracy"] == direction * 0.5
+        assert effects["evidence_valid"] == pytest.approx(direction / 3)
