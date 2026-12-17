@@ -1728,6 +1728,249 @@ def test_startup_milestones_poll_twice_keeps_one_refusal(
     assert isinstance(diagnose(_saved_startup(lab, row)).intervals["boot"], float)
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("storage_format", ["fake", "s3"])
+def test_oversized_startup_receipt_settles_once_without_poisoning_observer(
+    tmp_path: Path, replay_root: Path, private: bool, storage_format: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _backend()
+    oversized = (STREAM_SECRET + "x" * STARTUP_RECEIPT_CAP).encode()
+    assert len(oversized) > STARTUP_RECEIPT_CAP
+
+    def patch_s3_oversized(lab: Lab) -> None:
+        if storage_format != "s3":
+            return
+        fetch = lab.storage.fetch
+
+        def s3_fetch(key: str, dest: Path, cap: int) -> bool:
+            data = lab.storage.objects.get(key)
+            if data is not None and len(data) > cap:
+                lab.storage.fetched.append(key)
+                raise StorageError(f"fetch {key}: more than {cap} bytes")
+            return fetch(key, dest, cap)
+
+        monkeypatch.setattr(lab.storage, "fetch", s3_fetch)
+
+    lab, row, receipts = _startup_lab(tmp_path / "settle", replay_root, runner, private)
+    patch_s3_oversized(lab)
+    start_key = _first_live_key(runner, "startup/checkout-start.json")
+    lab.storage.objects[start_key] = oversized
+    for _ in range(2):
+        lab.worker.stream_activity()
+        lab.tick()
+    saved = _saved_startup(lab, row)
+    assert (saved.reached, saved.observer) == (Milestone.RUNNER_ACCEPTED, "available")
+    assert lab.storage.fetched.count(start_key) == 1
+    assert lab.lanes()[0][3] == "running"
+    assert STREAM_SECRET not in str(lab.logs)
+    assert not any("checkpoints unavailable" in line for line in lab.logs)
+
+    ready_key = _first_live_key(runner, "startup/ready.json")
+    lab.storage.objects[ready_key] = receipts["ready"]
+    lab.worker.stream_activity()
+    saved = _saved_startup(lab, row)
+    assert (saved.reached, saved.observer) == (Milestone.APP_READY, "available")
+    assert lab.storage.fetched.count(start_key) == 1
+
+    doctor_key = _first_live_key(runner, "startup/doctor-passed.json")
+    lab.storage.objects[doctor_key] = oversized
+    _end_lane(lab, row, runner, "timeout")
+    saved = _saved_startup(lab, row)
+    assert (diagnose(saved).stage, saved.observer) == ("ready-without-doctor", "available")
+    assert lab.header()["result"] == "BLOCKED"
+
+    lab2, row2, receipts2 = _startup_lab(tmp_path / "transient", replay_root, runner, private)
+    patch_s3_oversized(lab2)
+    checkout_key = _first_live_key(runner, "startup/checkout.json")
+    boot_key = _first_live_key(runner, "startup/boot.json")
+    lab2.storage.objects[checkout_key] = receipts2["checkout"]
+    lab2.storage.objects[boot_key] = oversized
+    base_fetch = lab2.storage.fetch
+
+    def transient_503(key: str, dest: Path, cap: int) -> bool:
+        if key == checkout_key:
+            lab2.storage.fetched.append(key)
+            raise StorageError(f"fetch {key}: HTTP 503")
+        return base_fetch(key, dest, cap)
+
+    with monkeypatch.context() as transport:
+        transport.setattr(lab2.storage, "fetch", transient_503)
+        lab2.worker.stream_activity()
+    saved2 = _saved_startup(lab2, row2)
+    assert (saved2.reached, saved2.observer) == (Milestone.RUNNER_ACCEPTED, "unavailable")
+    assert lab2.storage.fetched.count(boot_key) == 1
+
+    lab2.tick()
+    lab2.worker.stream_activity()
+    saved2 = _saved_startup(lab2, row2)
+    assert saved2.reached == Milestone.CHECKOUT_DONE
+    assert lab2.storage.fetched.count(boot_key) == 1
+    assert lab2.storage.fetched.count(checkout_key) == 2
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+def test_relaunch_attempt_isolates_wrong_attempt_startup_receipts(
+    tmp_path: Path, replay_root: Path, private: bool,
+) -> None:
+    runner = _backend()
+
+    def setup_relaunched(root: Path) -> tuple[Lab, LaneRow, LaneRow, dict[str, bytes], dict[str, bytes]]:
+        lab = Lab(root, lanes=1, runners=(runner,))
+        lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+        if private:
+            lab.worker.environ["ORCH_QA_PROGRESS_ROOT"] = str(replay_root)
+        if private or runner == "cursor-cloud":
+            lab.fakes[runner].activity = Activity()
+        lab.enqueue(ids=1, runner=runner)
+        lab.silent.update({(0, 1), (0, 2)})
+        lab.tick()
+        [row1] = lab.worker._lanes(f"run-784-{runner}")
+        receipts1 = {k: json.dumps(v).encode() for k, v in _receipts(lab.launched()[0].brief).items()}
+        for phase in ("checkout-start", "checkout", "boot", "ready", "doctor-passed"):
+            lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts1[phase]
+        lab.worker.stream_activity()
+        assert _saved_startup(lab, row1).reached == Milestone.DOCTOR_PASSED
+
+        lab.broken[(0, 1)] = lambda result: result.pop("commit")
+        lab.silent.discard((0, 1))
+        lab.tick(3)
+        lanes = lab.worker._lanes(f"run-784-{runner}")
+        assert len(lanes) == 2 and len(lab.launched()) == 2
+        row1_after, row2 = lanes
+        assert (row1_after.state, row2.state) == ("dropped", "running")
+        assert row2.lane_id != row1.lane_id and (row2.lane_no, row2.attempt) == (2, 2)
+        receipts2 = {k: json.dumps(v).encode() for k, v in _receipts(lab.launched()[1].brief).items()}
+        return lab, row1_after, row2, receipts1, receipts2
+
+    def plant_bad_attempt2_receipts(
+        lab: Lab, row2: LaneRow, receipts1: dict[str, bytes], receipts2: dict[str, bytes],
+    ) -> list[str]:
+        prefix2 = lane_prefix(REPO, row2.run_id, row2.lane_no) + STARTUP_DIR
+        bad = {
+            "checkout-start": receipts1["checkout-start"],
+            "checkout": json.dumps(json.loads(receipts2["checkout"]) | {"attempt": 1}).encode(),
+            "boot": json.dumps(json.loads(receipts2["boot"]) | {"lane": 1}).encode(),
+            "ready": json.dumps(json.loads(receipts2["ready"]) | {"commit": BASE}).encode(),
+        }
+        keys: list[str] = []
+        for phase, payload in bad.items():
+            key = f"{prefix2}{phase}.json"
+            lab.storage.objects[key] = payload
+            keys.append(key)
+        return keys
+
+    lab, row1, row2, receipts1, receipts2 = setup_relaunched(tmp_path / "recover")
+    bad_keys = plant_bad_attempt2_receipts(lab, row2, receipts1, receipts2)
+    for _ in range(2):
+        lab.worker.stream_activity()
+        lab.tick()
+    saved1, saved2 = _saved_startup(lab, row1), _saved_startup(lab, row2)
+    assert Milestone.DOCTOR_PASSED in saved1.observed and saved1.reached == Milestone.CHECKPOINT
+    assert (saved2.reached, saved2.observer) == (Milestone.RUNNER_ACCEPTED, "available")
+    assert Milestone.DOCTOR_PASSED not in saved2.observed and Milestone.CHECKPOINT not in saved2.observed
+    assert [lab.storage.fetched.count(key) for key in bad_keys] == [1] * len(bad_keys)
+    progress_dir = lab.run.queue.path.parent / "qa-progress"
+    assert (progress_dir / f"{row1.lane_id}-1.json").exists()
+    assert (progress_dir / f"{row2.lane_id}-2.json").exists()
+
+    doctor2_key = lane_prefix(REPO, row2.run_id, row2.lane_no) + STARTUP_DIR + "doctor-passed.json"
+    lab.storage.objects[doctor2_key] = receipts2["doctor-passed"]
+    lab.worker.stream_activity()
+    assert (_saved_startup(lab, row2).reached, _saved_startup(lab, row2).observer) == (
+        Milestone.DOCTOR_PASSED, "available"
+    )
+    lab.silent.discard((0, 2))
+    lab.tick(2)
+    assert [row[2:4] for row in lab.lanes()] == [(1, "dropped"), (2, "reported")]
+    assert lab.header()["result"] == "PASS"
+    manifest = json.loads((lane_dir(lab.root, REPO, "784", row2.run_id, row2.lane_no) / MANIFEST_NAME).read_text())
+    assert manifest["mismatches"] == [] and "startup" not in json.dumps(manifest)
+
+    stall_lab, _, stall_row2, stall_r1, stall_r2 = setup_relaunched(tmp_path / "stall")
+    plant_bad_attempt2_receipts(stall_lab, stall_row2, stall_r1, stall_r2)
+    stall_lab.worker.stream_activity()
+    _poll_at(stall_lab, stall_row2.started_at + 300)
+    stalled = _saved_startup(stall_lab, stall_row2)
+    expected_stage = (
+        "accepted-without-activity" if (not private and runner == "cursor-cloud") else "accepted-without-checkpoint"
+    )
+    assert (diagnose(stalled).stage, stalled.observer) == (expected_stage, "available")
+    assert stall_lab.header()["result"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("case,expected_header", [
+    ("PASS", "PASS"),
+    ("ISSUES", "FAIL"),
+    ("BLOCKED", "BLOCKED"),
+    ("ended-without-result", "BLOCKED"),
+])
+def test_startup_receipts_preserve_deterministic_verdict_parity(
+    tmp_path: Path, replay_root: Path, private: bool, case: str, expected_header: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _backend()
+
+    def run_variant(variant: str) -> tuple[str, list[tuple], qa_lane_progress.LaneProgress]:
+        lab, row, receipts = _startup_lab(tmp_path / variant, replay_root, runner, private)
+        if case == "ISSUES":
+            lab.head_outcome["qa-1"] = "failed"
+            lab.base_outcome["qa-1"] = "verified"
+            lab.broken[(0, 1)] = lambda result: result.__setitem__("status", "ISSUES")
+        elif case == "BLOCKED":
+            lab.head_outcome["qa-1"] = "blocked"
+            lab.broken[(0, 1)] = lambda result: result.__setitem__("status", "BLOCKED")
+
+        if variant == "receipts":
+            for phase in ("checkout-start", "checkout", "boot", "ready", "doctor-passed"):
+                lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts[phase]
+            lab.worker.stream_activity()
+        elif variant == "faulty":
+            oversized = b"x" * (STARTUP_RECEIPT_CAP + 1)
+            lab.storage.objects[_first_live_key(runner, "startup/checkout-start.json")] = oversized
+            lab.storage.objects[_first_live_key(runner, "startup/checkout.json")] = b"{"
+            lab.storage.objects[_first_live_key(runner, "startup/ready.json")] = receipts["ready"]
+            fetch = lab.storage.fetch
+
+            def flaky_ready(key: str, dest: Path, cap: int) -> bool:
+                if key.endswith("/ready.json"):
+                    raise StorageError(f"fetch {key}: HTTP 503")
+                return fetch(key, dest, cap)
+
+            with monkeypatch.context() as transport:
+                transport.setattr(lab.storage, "fetch", flaky_ready)
+                lab.worker.stream_activity()
+            lab.tick()
+            lab.worker.stream_activity()
+        else:
+            lab.worker.stream_activity()
+
+        if case == "ended-without-result":
+            _end_lane(lab, row, runner, "ended")
+        else:
+            lab.silent.discard((0, 1))
+            lab.tick(6 if case == "ISSUES" else 2)
+            folder = lane_dir(lab.root, REPO, "784", row.run_id, 1)
+            manifest = json.loads((folder / MANIFEST_NAME).read_text())
+            assert manifest["mismatches"] == [] and "startup" not in json.dumps(manifest)
+
+        return lab.header()["result"], lab.lanes(), _saved_startup(lab, row)
+
+    legacy_header, legacy_lanes, legacy_progress = run_variant("legacy")
+    receipts_header, receipts_lanes, receipts_progress = run_variant("receipts")
+    faulty_header, faulty_lanes, faulty_progress = run_variant("faulty")
+
+    assert legacy_header == receipts_header == faulty_header == expected_header
+    assert legacy_lanes == receipts_lanes == faulty_lanes
+    assert all(diagnose(legacy_progress).intervals[k] == "unknown:not-reported" for k in ("checkout", "boot", "doctor"))
+    if case == "ended-without-result":
+        assert receipts_progress.reached == Milestone.DOCTOR_PASSED
+        assert faulty_progress.reached == Milestone.APP_READY
+        assert legacy_progress.reached == Milestone.RUNNER_ACCEPTED
+
+
 _HTTP_SERVER = (
     "import http.server, sys\n"
     "server = http.server.HTTPServer((sys.argv[2], int(sys.argv[1])), http.server.SimpleHTTPRequestHandler)\n"
@@ -1981,6 +2224,7 @@ class _Store:
         self.url = url
         self.uploads: list[str] = []
         self.refused: list[str] = []
+        self.on_post: Callable[[str], int | None] | None = None
 
 
 def _form_fields(content_type: str, body: bytes) -> dict[str, bytes]:
@@ -2010,6 +2254,16 @@ def _upload_store(storage: LabStorage) -> Iterator[_Store]:
         def do_POST(self) -> None:
             key, _, query = self.path.removeprefix("/").partition("?")
             fields = _form_fields(self.headers["Content-Type"], self.rfile.read(int(self.headers["Content-Length"])))
+            override = store.on_post(key) if store.on_post is not None else None
+            if override is not None:
+                with lock:
+                    store.refused.append(key)
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_response(override)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                return
             ok = (
                 query == f"up={SIGNATURE}" and fields.get("key") == key.encode()
                 and fields.get("policy") == SIGNATURE.encode() and "file" in fields and len(fields["file"]) <= caps[key]
@@ -2037,13 +2291,20 @@ def _upload_store(storage: LabStorage) -> Iterator[_Store]:
 
 
 class _Attempt:
-    def __init__(self, tmp_path: Path, runner: str, boot: str, url: str, stack: contextlib.ExitStack) -> None:
+    def __init__(
+        self, tmp_path: Path, runner: str, boot: str, url: str, stack: contextlib.ExitStack,
+        *, environ: dict[str, str] | None = None,
+    ) -> None:
         self.tmp = tmp_path
         self.clone, self.sha = _clone_without_remotes(tmp_path, tag_pr=True)
         self.lab = Lab(tmp_path / "lab", lanes=1, runners=(runner,))
         assert type(self.lab.fakes[runner]) is (
             ClaudeCloudCliAdapter if runner == "claude-cloud" else CursorCloudApiAdapter
         )
+        if environ is not None:
+            self.lab.worker.environ = environ
+            if "ORCH_QA_PROGRESS_ROOT" in environ or runner == "cursor-cloud":
+                self.lab.fakes[runner].activity = Activity()
         base = self.lab.run.thread.base.factory
         lane = replace(base.qa.lane, boot=boot, base_url=url, doctor=(f"curl -qfsS -o /dev/null {url}",), recover=None)
         factory = replace(base, qa=replace(base.qa, lane=lane))
@@ -2060,8 +2321,13 @@ class _Attempt:
         self.swarm, self.wt = tmp_path / "swarm", tmp_path / "wt"
         self.env = {**_GIT_ENV, "QA_SECRET_CANARY": _CANARY}
 
-    def run(self, section: str, index: int = 0, *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def run(
+        self, section: str, index: int = 0, *, cwd: Path | None = None,
+        rewrite: Callable[[str], str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         block = brief_block(self.brief, section, index).replace(STORE, self.store.url)
+        if rewrite is not None:
+            block = rewrite(block)
         return run_script(block, cwd or self.wt, {"/tmp/swarm-833": self.swarm, WORKTREE: self.wt}, env=self.env)
 
     def startup(self) -> None:
@@ -2124,9 +2390,9 @@ class _Attempt:
 
 
 @pytest.fixture
-def attempt(tmp_path: Path, _qa_runner_backend: str) -> Iterator[Callable[[str, str], _Attempt]]:
+def attempt(tmp_path: Path, _qa_runner_backend: str) -> Iterator[Callable[..., _Attempt]]:
     with contextlib.ExitStack() as stack:
-        yield lambda boot, url: _Attempt(tmp_path, _qa_runner_backend, boot, url, stack)
+        yield lambda boot, url, **kwargs: _Attempt(tmp_path, _qa_runner_backend, boot, url, stack, **kwargs)
 
 
 def _service_boot(service: str, port: int, counter: Path, pid: Path) -> str:
@@ -2246,6 +2512,188 @@ def test_launch_contract_refuses_readiness_from_an_unrelated_listener(
     lane.lab.tick(2)
     assert [row[3:5] for row in lane.lab.lanes()] == [("gap", "ended-without-result")]
     assert lane.lab.header()["result"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+def test_startup_fault_injection_preserves_handover_budget_evidence_and_pass_verdict(
+    tmp_path: Path, replay_root: Path, attempt: Callable[[str, str], _Attempt],
+    private: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lib import qa_cloud
+
+    runner = _backend()
+    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    url = f"http://127.0.0.1:{port}/"
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    if private:
+        env["ORCH_QA_PROGRESS_ROOT"] = str(replay_root)
+    lane = attempt(_service_boot("long-lived", port, counter, pid), url, environ=env)
+    lab = lane.lab
+    assert lane.brief.count("--connect-timeout 5 --max-time 10") == len(STARTUP_PHASES)
+
+    stalled = threading.Event()
+    release_stall = threading.Event()
+
+    def inject_post_faults(key: str) -> int | None:
+        if key.endswith("/startup/checkout-start.json"):
+            return 403
+        if key.endswith("/startup/boot.json"):
+            return 500
+        if key.endswith("/startup/ready.json"):
+            stalled.set()
+            release_stall.wait(5)
+            return 504
+        return None
+
+    lane.store.on_post = inject_post_faults
+    try:
+        assert lane.run("Exact commit", cwd=lane.clone).returncode == 0
+        boot = lane.run("Boot", rewrite=lambda block: block.replace("--max-time 10", "--max-time 1"))
+        assert boot.returncode == 0, boot.stderr
+        assert stalled.is_set()
+        release_stall.set()
+        assert lane.run("Health check", 0).returncode == 0
+        assert lane.run("Health check", 1).returncode == 0
+        assert lane.startup_uploads() == ["checkout.json", "doctor-passed.json"]
+        refused = {k.removeprefix(lane.prefix + STARTUP_DIR) for k in lane.store.refused}
+        assert {"boot.json", "checkout-start.json"} <= refused
+        assert f"{lane.prefix}{STARTUP_DIR}ready.json" not in lab.storage.objects
+        lab.worker.stream_activity()
+        row = lane.lane_row()
+        assert (_saved_startup(lab, row).reached, _saved_startup(lab, row).observer) == (
+            Milestone.DOCTOR_PASSED, "available"
+        )
+        lane.first_scenario_and_verdict(url)
+        lane.hand_over()
+    finally:
+        release_stall.set()
+        _kill(pid)
+
+    lab.tick(2)
+    assert [row[3] for row in lab.lanes()] == ["reported"]
+    assert lab.header()["result"] == "PASS"
+    uploaded = lab.storage.objects[lane.prefix + BUNDLE_NAME]
+    assert uploaded == (lane.swarm / "bundle-1.tar.gz").read_bytes()
+    with tarfile.open(fileobj=io.BytesIO(uploaded), mode="r:gz") as tar:
+        assert sorted(tar.getnames()) == [
+            ".", "./result.json", "./s-1", "./s-1/after-screenshot.png", "./s-1/pass-test-output.txt",
+        ]
+        tar_hashes = {
+            member.name.removeprefix("./"): hashlib.sha256(tar.extractfile(member).read()).hexdigest()
+            for member in tar.getmembers() if member.isfile()
+        }
+    worker_dir = lane.swarm / "worker-1"
+    assert tar_hashes == {
+        path: hashlib.sha256((worker_dir / path).read_bytes()).hexdigest()
+        for path in (RESULT_NAME, "s-1/after-screenshot.png", "s-1/pass-test-output.txt")
+    }
+    folder = lane_dir(lab.root, REPO, "784", lane.run_id, 1)
+    manifest = json.loads((folder / MANIFEST_NAME).read_text())
+    assert manifest["mismatches"] == [] and manifest["commit"] == lane.sha
+    assert {item["path"]: item["sha256"] for item in manifest["files"]} == {
+        path: hashlib.sha256((folder / path).read_bytes()).hexdigest()
+        for path in (RESULT_NAME, "s-1/after-screenshot.png", "s-1/pass-test-output.txt")
+    }
+    assert "startup" not in json.dumps(manifest)
+    assert_no_signed_link(lab)
+    assert not any(_CANARY in text for text in [*lab.logs, *(body for _, body in lab.posted.values())])
+
+    wlab = Lab(tmp_path / "worker", lanes=1, runners=(runner,))
+    wlab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    if private:
+        wlab.worker.environ["ORCH_QA_PROGRESS_ROOT"] = str(replay_root)
+    if private or runner == "cursor-cloud":
+        wlab.fakes[runner].activity = Activity()
+    wlab.silent.add((0, 1))
+    wlab.enqueue(ids=1, ticket="784", runner=runner)
+    wlab.enqueue(ids=1, ticket="785", runner=runner)
+    wlab.tick()
+    [row_ok] = wlab.worker._lanes(f"run-784-{runner}")
+    [row_hang] = wlab.worker._lanes(f"run-785-{runner}")
+    receipts_ok = {k: json.dumps(v).encode() for k, v in _receipts(wlab.launched()[0].brief).items()}
+    ok_prefix = lane_prefix(REPO, row_ok.run_id, 1) + STARTUP_DIR
+    wlab.storage.objects[f"{ok_prefix}checkout.json"] = b"{"
+    wlab.storage.objects[f"{ok_prefix}boot.json"] = (STREAM_SECRET + "x" * STARTUP_RECEIPT_CAP).encode()
+    wlab.storage.objects[f"{ok_prefix}ready.json"] = receipts_ok["ready"]
+
+    base_list = wlab.storage.list_keys
+    base_fetch = wlab.storage.fetch
+
+    def failing_list(prefix: str) -> list[str]:
+        raise StorageError(f"list {prefix}: HTTP 503")
+
+    def failing_record(*args: object, **kwargs: object) -> object:
+        raise OSError("progress disk full")
+
+    with monkeypatch.context() as fault1:
+        fault1.setattr(wlab.storage, "list_keys", failing_list)
+        fault1.setattr(wlab.worker.progress, "record", failing_record)
+        fault1.setattr(wlab.worker.progress, "mark_unavailable", failing_record)
+        wlab.worker.stream_activity()
+    assert any("qa progress: OSError" in line for line in wlab.logs)
+    assert wlab.worker._lanes(row_ok.run_id)[0].state == "running"
+
+    def failing_fetch(key: str, dest: Path, cap: int) -> bool:
+        if key == f"{ok_prefix}ready.json":
+            raise StorageError(f"fetch {key}: HTTP 503")
+        return base_fetch(key, dest, cap)
+
+    wlab.tick()
+    with monkeypatch.context() as fault2:
+        fault2.setattr(wlab.storage, "fetch", failing_fetch)
+        wlab.worker.stream_activity()
+    assert wlab.worker._lanes(row_ok.run_id)[0].state == "running"
+    assert len(wlab.launched()) == 2
+
+    hang_entered = threading.Event()
+    hang_release = threading.Event()
+    hang_prefix = lane_prefix(REPO, row_hang.run_id, 1)
+
+    def hang_sibling(prefix: str) -> list[str]:
+        if prefix.startswith(hang_prefix):
+            hang_entered.set()
+            hang_release.wait(5)
+        return base_list(prefix)
+
+    orig_report = wlab.report
+    wlab.report = lambda row: None if row.run_id == row_hang.run_id else orig_report(row)
+    wlab.silent.discard((0, 1))
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0.05)
+    monkeypatch.setattr(wlab.storage, "list_keys", hang_sibling)
+    wlab.fakes[runner].end(row_hang.agent_id)
+    wlab.run.now[0] = row_ok.started_at + 290
+    try:
+        began = time.monotonic()
+        wlab.worker.tick()
+        assert time.monotonic() - began < 1.0
+        assert hang_entered.is_set()
+        wlab.run.now[0] = row_ok.started_at + 295
+        wlab.worker.tick()
+    finally:
+        hang_release.set()
+
+    assert len(wlab.launched()) == 2
+    assert [(r.attempt, r.state, r.reason) for r in wlab.worker._lanes(row_ok.run_id)] == [(1, "reported", None)]
+    assert [(r.attempt, r.state, r.reason) for r in wlab.worker._lanes(row_hang.run_id)] == [
+        (1, "gap", "ended-without-result")
+    ]
+    ok_comments = [body for _, body in wlab.posted.values() if row_ok.run_id in body]
+    assert len(ok_comments) == 1 and parse_comment(ok_comments[0]).as_dict()["result"] == "PASS"
+    ok_folder = lane_dir(wlab.root, REPO, "784", row_ok.run_id, 1)
+    ok_manifest = json.loads((ok_folder / MANIFEST_NAME).read_text())
+    assert ok_manifest["mismatches"] == [] and "startup" not in json.dumps(ok_manifest)
+    ok_bundle = wlab.storage.objects[lane_prefix(REPO, row_ok.run_id, 1) + BUNDLE_NAME]
+    with tarfile.open(fileobj=io.BytesIO(ok_bundle), mode="r:gz") as tar:
+        tar_files = [member.name.removeprefix("./") for member in tar.getmembers() if member.isfile()]
+        assert tar_files and not any("startup" in name for name in tar.getnames())
+    assert {item["path"]: item["sha256"] for item in ok_manifest["files"]} == {
+        item["path"]: hashlib.sha256((ok_folder / item["path"]).read_bytes()).hexdigest()
+        for item in ok_manifest["files"]
+    }
+    assert set(tar_files) <= {item["path"] for item in ok_manifest["files"]}
+    assert_no_signed_link(wlab)
+    assert STREAM_SECRET not in str(wlab.logs)
 
 
 def _signed_lab(tmp_path: Path, runner: str = "claude-cloud", *, lanes: int = 1, gate: str = "report") -> Lab:
@@ -3611,6 +4059,142 @@ def _ready_thread(lab: Lab) -> str:
     lab.run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_A)
     lab.run.poll()
     return lab.run.rows("SELECT run_id FROM qa_runs")[0][0]
+
+
+@pytest.mark.parametrize("gate", ["block", "report"])
+def test_ordered_circuit_claim_uses_the_configured_backup_before_launch(tmp_path: Path, gate: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate=gate)
+    lab.run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_A)
+    lab.run.poll()
+    if gate == "report":
+        lab.run.finish("codex", "v1")
+        lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+        lab.run.poll()
+    [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_runs")
+    job_id = _qa_job_id(lab, run_id)
+    _open_circuit(lab, "claude-cloud")
+    until = _backoff_until(lab)
+    lab.worker = lab.new_worker()
+    lab.tick(4)
+
+    assert len(lab.fakes["cursor-cloud"].launched) == 1
+    assert not lab.fakes["claude-cloud"].launched
+    assert lab.header()["runner"] == "cursor-cloud"
+    assert _backoff_until(lab) == until
+    [(detail,)] = lab.run.rows("SELECT detail FROM jobs WHERE id = ?", job_id)
+    assert "assignment" not in json.loads(detail)
+    assert json.loads(detail)["runner"] == "claude-cloud"
+    [(event,)] = lab.run.rows(
+        "SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-runner-moved'", job_id
+    )
+    assert json.loads(event)["reason"] == "circuit-open"
+    lab.run.post("q1", lab.only_comment())
+    lab.run.poll(12)
+    assert lab.run.rows("SELECT runner, state, result FROM qa_runs") == [("cursor-cloud", "reported", "PASS")]
+    assert lab.run.rows("SELECT runner, failures FROM qa_runner_failures") == [("claude-cloud", CIRCUIT_THRESHOLD)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", [
+    "unregistered", "backoff", "paused", "full", "placement", "shootout", "shadow",
+    "other-project", "ordinary-backoff", "no-backup", "plan-error", "allocation", "reordered",
+])
+def test_ordered_circuit_waits_without_an_eligible_backup(tmp_path: Path, case: str) -> None:
+    runners = ("claude-cloud",) if case == "no-backup" else ("claude-cloud", "cursor-cloud")
+    lab = Lab(
+        tmp_path, lanes=1, runners=runners[::-1] if case == "reordered" else runners, gate="block",
+        shootout=case == "shootout", shares_usage_with=BOTH,
+        allocation=QaAllocation(1, (("claude-cloud", 100), ("cursor-cloud", 0))) if case == "allocation" else None,
+    )
+    job = lab.enqueue(ids=1, arm="challenger" if case == "shadow" else "primary")
+    if case == "ordinary-backoff":
+        _set_backoff(lab, "claude-cloud")
+    else:
+        _open_circuit(lab, "claude-cloud", "maxharris1/other" if case == "other-project" else REPO)
+    if case == "unregistered":
+        lab.worker.runners = {"claude-cloud": lab.worker.runners["claude-cloud"]}
+    elif case == "backoff":
+        _set_backoff(lab, "cursor-cloud")
+    elif case == "paused":
+        _pause(lab, "cursor", 600)
+    elif case == "full":
+        lab.worker.max_cloud_lanes = 0
+    elif case == "placement":
+        lab.worker.place = lambda *args: False
+    elif case == "plan-error":
+        def missing(repo):
+            raise OSError("temporary outage")
+        lab.worker.factory = missing
+
+    lab.tick(2)
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    assert lab.lanes() == [] and not lab.launched() and not lab.posted
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_ordered_circuit_expires_while_planning_then_probes_primary(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    job = lab.enqueue(ids=1)
+    _open_circuit(lab, "claude-cloud")
+    until = _backoff_until(lab)
+
+    def slow_factory(repo):
+        lab.run.now[0] = until
+        return lab.run.thread.base.factory
+
+    lab.worker.factory = slow_factory
+    lab.tick()
+    assert not lab.launched() and not lab.lanes()
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    lab.tick(3)
+    assert len(lab.fakes["claude-cloud"].launched) == 1
+    assert not lab.fakes["cursor-cloud"].launched
+    assert lab.header()["result"] == "PASS"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_ordered_circuit_does_not_move_accepted_work(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lab.silent.add((0, 1))
+    job = lab.enqueue(ids=1)
+    lab.tick()
+    assert len(lab.fakes["claude-cloud"].launched) == 1
+    _open_circuit(lab, "claude-cloud")
+    lab.worker = lab.new_worker()
+    lab.tick(2)
+    assert len(lab.launched()) == 1
+    assert lab.lanes()[0][-1] == "claude-cloud"
+    assert not lab.posted
+    # Even an inconsistent queue row must not duplicate an existing lane.
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'queued' WHERE id = ?", (job,))
+    lab.tick()
+    assert len(lab.launched()) == len(lab.lanes()) == 1
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("failure", ["launch", "timeout"])
+def test_ordered_circuit_five_blocked_jobs_route_the_next_job_only(tmp_path: Path, failure: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    for n in range(CIRCUIT_THRESHOLD):
+        lab.enqueue(ids=1, ticket=str(900 + n))
+        if failure == "launch":
+            lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed("launch failed"))
+        else:
+            lab.silent.add((0, 1))
+        lab.tick()
+        lab.run.now[0] += 300
+        lab.tick(2)
+        assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "BLOCKED"
+    assert not lab.fakes["cursor-cloud"].launched
+    lab.silent.clear()
+    lab.worker = lab.new_worker()
+    lab.enqueue(ids=1, ticket="999")
+    lab.tick(3)
+    assert len(lab.fakes["cursor-cloud"].launched) == 1
+    assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "PASS"
+    assert len(lab.posted) == CIRCUIT_THRESHOLD + 1
 
 
 def test_usage_limit_moves_job_to_second_runner(tmp_path: Path) -> None:
@@ -6691,16 +7275,21 @@ def test_timeout_observation(tmp_path: Path, replay_root: Path, case: str, stage
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
-def test_refused_launch_never_reaches_acceptance(tmp_path: Path) -> None:
+def test_launch_failure_class_is_recorded_on_the_failing_attempt(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=1)
-    lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed("bad image"))
+    link = "https://private.invalid/workspace/session_private?brief=private-text"
+    lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed(f"bad image {link} token=private-token"))
     lab.tick()
 
     [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
     assert saved["reached"] == "LAUNCH_CALLED"
     assert lab.run.rows("SELECT agent_id, state, reason FROM qa_lanes") == [(None, "gap", "launch-failed:LaunchFailed")]
     assert not lab.launched()
+    assert saved.get("launch_failure") == "cli-rejected"
+    assert "cli-rejected" not in str(lab.logs)
+    for canary in ("private.invalid", "/workspace", "session_private", "private-text", "private-token"):
+        assert canary not in json.dumps([saved, lab.logs, lab.posted])
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
@@ -14701,3 +15290,132 @@ def test_stop_reply_classes_share_decisions_and_budget_attention(tmp_path: Path)
             for stage in ("at_budget", "during_backoff", "after_recover")
         }
     assert unconfirmed_decisions["refused"] == unconfirmed_decisions["unknown"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["success", "unregistered", "limit", "outage", "refused", "malformed"])
+def test_launch_attribution_leaves_routing_and_public_output_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from unittest.mock import Mock
+
+    lab = Lab(tmp_path, lanes=1, gate="block", allocation=QaAllocation(1, (("claude-cloud", 100),)))
+    runner = lab.fakes["claude-cloud"]
+    launch = Mock(wraps=runner.launch)
+    monkeypatch.setattr(runner, "launch", launch)
+    job = _qa_job_id(lab, _ready_thread(lab))
+    start = lab.run.now[0]
+    if case == "unregistered":
+        lab.worker.runners = {"cursor-cloud": lab.fakes["cursor-cloud"]}
+    elif case == "limit":
+        runner.launch_errors.append(UsageLimit("at limit"))
+    elif case == "outage":
+        runner.launch_errors.append(RunnerOutage("unavailable"))
+    elif case == "refused":
+        runner.launch_errors.append(LaunchFailed("refused"))
+    elif case == "malformed":
+        with pytest.raises(LaunchFailed) as caught:
+            claude_cloud.parse_launch_output("incomplete")
+        runner.launch_errors.append(caught.value)
+    lab.tick(3)
+
+    assert launch.call_count == (0 if case == "unregistered" else 1)
+    assert lab.run.rows("SELECT runner, until FROM qa_runner_backoff") == (
+        [("claude-cloud", start + BACKOFF_SECONDS)] if case in ("limit", "outage") else []
+    )
+    failures = {"outage": "RunnerOutage", "refused": "LaunchFailed", "malformed": "LaunchFailed"}
+    assert lab.run.rows("SELECT failures, last_error FROM qa_runner_failures") == (
+        [(1, failures[case])] if case in failures else []
+    )
+    if case in ("unregistered", "limit", "outage"):
+        assert lab.run.rows("SELECT state, attempt FROM jobs WHERE id = ?", job) == [("queued", 1)]
+        assert lab.lanes() == [] and not lab.posted
+        if case == "unregistered":
+            [(detail,)] = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-unserved'")
+            assert json.loads(detail)["reasons"] == {"claude-cloud": "unregistered"}
+        else:
+            assert lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-requeued'") == [
+                ("claude-cloud:UsageLimit" if case == "limit" else "claude-cloud:RunnerOutage",)
+            ]
+    elif case == "success":
+        assert lab.header()["result"] == "PASS"
+        assert len(lab.launched()) == 1
+        [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+        assert "launch_failure" not in saved
+    else:
+        assert lab.header()["result"] == "BLOCKED"
+        assert lab.lanes() == [(0, "head", 1, "gap", "launch-failed:LaunchFailed", "claude-cloud")]
+        assert "lane 1 (head): gap, launch-failed:LaunchFailed" in lab.only_comment()
+        assert "no-reply" not in lab.only_comment()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    ["config", "checkout", "workspace-refused", "cli-rejected", "no-reply", "unknown",
+     "reported", "cancelled", "brief", "timeout", "retry"],
+)
+def test_private_diagnosis_reconstructs_launch_attribution_from_the_worker(tmp_path: Path, case: str) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    start = lab.run.now[0]
+    run_id = _ready_thread(lab)
+    canaries = ("private-message", "/private/work", "https://secret.invalid", "session_private",
+                "sk-ant-synthetic-secret", "private-brief")
+    errors = lab.fakes["claude-cloud"].launch_errors
+    failure = None
+    if case == "brief":
+        errors.append(claude_cloud.BriefTooLarge("oversized brief"))
+    elif case in ("timeout", "cancelled"):
+        lab.silent.add((0, 1))
+    elif case == "retry":
+        lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    elif case != "reported":
+        failure = qa_lane_progress.LaunchFailureClass(case)
+        error = LaunchFailed(" ".join(canaries))
+        if case != "unknown":
+            claude_cloud._attributed(error, failure)
+        errors.append(error)
+    lab.tick()
+    lab.worker = lab.new_worker()
+    if case == "cancelled":
+        _cancel_by_new_head(lab)
+    elif case == "retry":
+        with pytest.raises(LaunchFailed) as caught:
+            claude_cloud.parse_launch_output("incomplete")
+        errors.append(caught.value)
+        failure = qa_lane_progress.LaunchFailureClass.NO_REPLY
+    lab.tick(11 if case == "timeout" else 3)
+
+    db = lab.run.queue.path
+    until = datetime.fromtimestamp(lab.run.now[0], timezone.utc)
+    progress = load_progress(db.parent / "qa-progress")
+    report = build_diagnosis(
+        load_observations_from_db(db, repo=REPO, until=until), progress, repo=REPO,
+        since=datetime.fromtimestamp(start - 1, timezone.utc), until=until,
+    )
+    assert report.reconciliation.reconciled
+    runner = report.runners["claude-cloud"]
+    counts = runner.launch_failures
+    assert counts.reconciled and counts.total == int(failure is not None)
+    if failure is not None:
+        attempt = 2 if case == "retry" else 1
+        assert [(p["run_id"], p["attempt"], p["launch_failure"]) for p in progress if "launch_failure" in p] == [
+            (run_id, attempt, failure.value)
+        ]
+        assert runner.attempt_outcomes == {"failed": attempt}
+        assert counts.by_class[failure] == counts.by_phase[qa_lane_progress.LAUNCH_FAILURE_PHASE[failure]] == 1
+        assert lab.header()["result"] == "BLOCKED"
+        assert f"lane {attempt} (head): gap, launch-failed:LaunchFailed" in lab.only_comment()
+        assert failure.value not in lab.only_comment()
+    else:
+        assert all("launch_failure" not in p for p in progress)
+        outcome = {"reported": "product", "cancelled": "cancelled", "brief": "failed", "timeout": "no-result"}[case]
+        assert runner.attempt_outcomes == {outcome: 1}
+        if case == "timeout":
+            assert lab.lanes()[0][4] == "no-result-in-time"
+            assert runner.stage_counts == {"accepted-observer-unavailable": 1}
+    outputs = json.dumps([progress, report_to_dict(report), render_text(report), lab.posted])
+    for canary in canaries:
+        assert canary not in outputs
+    assert "sk-ant-synthetic-secret" not in str(lab.logs)
+    assert "https://secret.invalid" not in str(lab.logs)

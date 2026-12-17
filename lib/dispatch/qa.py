@@ -1392,7 +1392,7 @@ class QaCoordinator:
         last = connection.execute(
             """
             SELECT qa_runs.run_id, qa_runs.patch_id, qa_runs.round, qa_runs.attempt,
-                   qa_runs.scope, qa_runs.runner, jobs.id AS job_id, jobs.detail
+                   qa_runs.scope, qa_runs.runner, qa_runs.state, qa_runs.result, jobs.id AS job_id, jobs.detail
             FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
             WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.head = ?
               AND qa_runs.arm = 'primary'
@@ -1419,6 +1419,15 @@ class QaCoordinator:
         live = _live_from_detail(detail)
         targets, visual_gaps = _preserved_visuals(detail)
         runner, assignment = _carried(detail, str(last["runner"]), qa)
+        # An explicit environment resume starts a new cycle. Automatic retries
+        # and persisted experiment assignments keep their existing selection.
+        if (
+            last["state"] == "reported" and last["result"] == "BLOCKED"
+            and qa.allocation is None and not qa.shootout and "assignment" not in detail
+            and len(qa.runners) == 2 and {item.name for item in qa.runners} == {"claude-cloud", "cursor-cloud"}
+            and last["runner"] == detail.get("runner") == qa.runners[1].name
+        ):
+            runner = qa.runners[0].name
         self._queue_run(
             connection,
             ticket,

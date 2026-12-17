@@ -48,7 +48,9 @@ def test_manifest_cli_freezes_the_whole_comparison(tmp_path):
 def test_manifest_arms_share_one_blinded_dashboard_assignment():
     manifest = trial.build_manifest()
     qa = load_factory_md(ROOT / "factory.md")[0].qa
-    assert [arm.provider for arm in manifest.arms] == [runner.name for runner in qa.runners]
+    # The frozen benchmark keeps its original arm order across routing changes.
+    assert [arm.provider for arm in manifest.arms] == ["claude-cloud", "cursor-cloud"]
+    assert sorted(arm.provider for arm in manifest.arms) == sorted(runner.name for runner in qa.runners)
     assert all(arm.model and arm.version and not arm.docker_available for arm in manifest.arms)
     work = manifest.assignment
     assert all(set(arm.parity_gaps) == {f"{cap} unverified" for cap in work.tool_capabilities}

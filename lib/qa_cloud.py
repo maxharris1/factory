@@ -64,12 +64,16 @@ from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, Arrival, EvidenceRefused, PendingBundle, collect, judge_arrivals, lane_dir,
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
-from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ProgressRecorder, StopReply, diagnose
+from lib.qa_lane_progress import (
+    BRIEF_REFUSED, Attempt, LaneProgress, LaunchFailureClass, Milestone, ProgressRecorder, StopReply, diagnose,
+)
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
-from lib.qa_runners.claude_cloud import RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, check_brief
+from lib.qa_runners.claude_cloud import (
+    RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, check_brief, launch_failure_class,
+)
 from lib.qa_storage import (
     BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES,
     STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, LaneLinks, Storage, StorageError, StoredObject, lane_prefix,
@@ -112,7 +116,6 @@ _UNSET = object()
 OPEN = ("launching", "running")
 REPLAY_FINISHED = -1
 GAPS = ("gap", "timed-out")
-BRIEF_REFUSED = "launch-failed:BriefTooLarge"
 FINAL_INTAKE = ("timeout-final-intake", "timeout-no-result-intake", "ended-final-intake")
 TIMEOUT_STOP_UNCONFIRMED_PREFIX = "timeout-stop-unconfirmed:"
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
@@ -1575,6 +1578,7 @@ class QaWorker:
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
     _checkpointed: set[str] = field(default_factory=set, repr=False)
     _late_probes: dict[str, tuple[Future[_LiveResult], float]] = field(default_factory=dict, repr=False)
+    _settled_startup: dict[str, set[str]] = field(default_factory=dict, repr=False)
     _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _owed_polls: SimpleQueue[LaneRow] = field(default_factory=SimpleQueue, repr=False)
     _poll_gap: tuple[float, int] | None = field(default=None, init=False, repr=False)
@@ -1630,6 +1634,7 @@ class QaWorker:
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
         *, unavailable: bool = False, pool_member: str | None = None,
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
+        launch_failure: LaunchFailureClass | None = None,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1665,7 +1670,7 @@ class QaWorker:
                     result = recorder.record(
                         attempt, milestone, now, activity_observable=observable, observer=observer,
                         launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
-                        pool_member=pool_member,
+                        pool_member=pool_member, launch_failure=launch_failure,
                     )
                 if not isinstance(result, LaneProgress):
                     raise TypeError(f"expected LaneProgress, got {type(result).__name__}")
@@ -1857,14 +1862,19 @@ class QaWorker:
                 continue
             with self.queue.connect() as connection:
                 backed_off = _backed_off(connection, runner, now)
+                try_backup = (
+                    backed_off and raw.get("arm") == "primary" and "assignment" not in raw
+                    and _circuit_open(connection, repo, runner)
+                )
             if backed_off:
                 try:
                     self._storage(job)
                 except ValueError as exc:
                     self._unplanned(job, exc, now)
                     continue
-                with self.queue.connect() as connection:
-                    _restart_wait(connection, job.id, now)
+                if try_backup and self._claim_ordered_backup(job, runner, waiting):
+                    continue
+                self._restart_wait(job)
                 continue
             try:
                 plan = self._plan(job)
@@ -1893,6 +1903,44 @@ class QaWorker:
                     _reserve(connection, job, plan, plan.slices[0], runner, attempt=1, now=now)
                 connection.commit()
         return waiting
+
+    def _claim_ordered_backup(self, job: Job, primary: str, waiting: Counter[str]) -> bool:
+        """Route an unstarted primary only during this project's circuit cooldown."""
+        try:
+            plan = self._plan(job)
+        except Exception:
+            # A temporary plan lookup failure during backoff must leave the job queued.
+            return False
+        order = tuple(item.name for item in plan.qa.runners)
+        if (
+            plan.qa.shootout or plan.qa.allocation is not None or not plan.slices
+            or len(order) != 2 or order[0] != primary or LOCAL_DOCKER_RUNNER in order
+        ):
+            return False
+        backup = order[1]
+        with self.queue.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            now = self.queue.now()
+            if connection.execute("SELECT 1 FROM qa_lanes WHERE run_id = ?", (plan.detail.run_id,)).fetchone():
+                return False
+            # Planning can outlast backoff. Let the next ordinary claim probe the primary.
+            spent = self._spent_recipients(connection, now)
+            if self._ineligible_reason(connection, job, primary, plan.qa, now, spent=spent) != "circuit-open":
+                return False
+            reason = self._ineligible_reason(connection, job, backup, plan.qa, now, spent=spent)
+            if reason == "capacity":
+                waiting[backup] += 1
+            if reason or not self.place(connection, job.id, job.request.repo) or not _take(connection, job.id, now):
+                return False
+            _reserve(connection, job, plan, plan.slices[0], backup, attempt=1, now=now)
+            record_runner_moved(connection, plan.detail.run_id, backup)
+            _record_runner_moved_event(
+                connection, job, assigned=primary, from_runner=primary, to_runner=backup,
+                reason="circuit-open", stage="claim", now=now,
+            )
+            connection.commit()
+        self.log(f"qa job {job.id}: moved {primary} -> {backup} (circuit-open)")
+        return True
 
     def _claim_assigned(
         self,
@@ -2184,7 +2232,9 @@ class QaWorker:
                     f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
                     f"{type(exc).__name__}: {_safe_log_detail(exc)}"
                 )
-                self._progress(row, Milestone.LAUNCH_CALLED, row.launch_called_at)
+                self._progress(
+                    row, Milestone.LAUNCH_CALLED, row.launch_called_at, launch_failure=launch_failure_class(exc),
+                )
                 self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                 return "gap"
             break
@@ -2658,7 +2708,7 @@ class QaWorker:
 
     def _live_milestones(
         self, row: LaneRow, repo: str, *, include_checkpoints: bool = True, seed_activity: bool = True,
-        seen: Callable[[Milestone], None] | None = None,
+        seen: Callable[[Milestone], None] | None = None, settled: set[str] | None = None,
     ) -> _LiveResult:
         reached = self._reached(row)
         if self._progress_only() and reached is not None and reached >= Milestone.CHECKPOINT:
@@ -2682,7 +2732,7 @@ class QaWorker:
                 if valid:
                     return [Milestone.CHECKPOINT], False
         milestones, startup_failed = _startup_milestones(
-            row, storage, startup, reached, seed_activity=seed_activity, seen=seen,
+            row, storage, startup, reached, settled, seed_activity=seed_activity, seen=seen,
         )
         return milestones, failed or startup_failed
 
@@ -2886,7 +2936,10 @@ class QaWorker:
         if row.lane_id in self._checkpointed:
             return True
         try:
-            milestones, failed = self._live_milestones(row, repo, seed_activity=row.state in OPEN)
+            milestones, failed = self._live_milestones(
+                row, repo, seed_activity=row.state in OPEN,
+                settled=self._settled_startup.setdefault(row.lane_id, set()),
+            )
         except Exception:
             milestones, failed = [], True
         if prior and (not milestones or prior[-1] >= milestones[-1]):
@@ -3038,6 +3091,7 @@ class QaWorker:
         self._replay_notes.pop(row.lane_id, None)
         self._checkpointed.discard(row.lane_id)
         self._late_probes.pop(row.lane_id, None)
+        self._settled_startup.pop(row.lane_id, None)
         with self._stream_lock:
             stream = self._streams.pop(row.lane_id, None)
         if stream is not None:
@@ -4037,6 +4091,13 @@ def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone 
     return outcomes[outcome]
 
 
+def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:
+    return isinstance(exc, StorageError) and str(exc) in (
+        f"fetch {key}: more than {cap} bytes",
+        f"fetch {key}: over {cap} bytes",
+    )
+
+
 def _startup_milestones(
     row: LaneRow, storage: Storage, keys: Mapping[str, str], reached: Milestone | None, settled: set[str] | None = None,
     *, seed_activity: bool = True, seen: Callable[[Milestone], None] | None = None,
@@ -4046,11 +4107,19 @@ def _startup_milestones(
     for phase in STARTUP_PHASES:
         key = keys.get(phase)
         final = max(_STARTUP_RECEIPT_PHASES[phase][1].values())
-        if key is None or (reached is not None and final <= reached):
+        if (
+            key is None
+            or (settled is not None and key in settled)
+            or (reached is not None and final <= reached)
+        ):
             continue
         try:
             data = _fetch(storage, key, STARTUP_RECEIPT_CAP)
-        except (StorageError, ValueError):
+        except (StorageError, ValueError) as exc:
+            if _oversized_fetch(exc, key, STARTUP_RECEIPT_CAP):
+                if settled is not None:
+                    settled.add(key)
+                continue
             data = None
         if data is None:
             failed = True

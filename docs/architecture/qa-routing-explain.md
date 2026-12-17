@@ -42,6 +42,42 @@ Add `--format json` for the same fields as JSON. The exit code is `0` when the
 policy is valid, `1` when `qa.allocation` is invalid (the report still prints the
 dispatcher's `qa.runners` fallback) and `2` for bad arguments or unreadable input.
 
+## Check a queued retry
+
+Add `--as-of 2026-12-16T10:59:59Z` using the UTC cutoff of the authorized
+snapshot. This compares the latest primary job and the saved backoff with that
+time. It cannot reconstruct an earlier queue from a later snapshot.
+
+For example, an ordered retry one second before expiry can show both lines
+below even with two configured cloud runners.
+
+```text
+Ticket 1 predicted primary: claude-cloud | fallbacks: cursor-cloud
+Ticket 1 queue: queued retry (project order) | age 3569s | claude-cloud paused for 1s until 2026-12-16T11:00:00Z | fallback at claim: no
+```
+
+With project order, a runner-wide pause alone makes the [worker](../../lib/qa_cloud.py)
+wait. During this project's own circuit cooldown, the worker can consider
+the second cloud runner for an unstarted primary. The explainer then shows
+`fallback at claim: possible`. Check a fresh snapshot at or after `until`.
+At equality this pause has expired. Other constraints can still delay the claim.
+
+With a persisted assignment, the worker can consider a saved fallback at
+claim, even if its allocation weight was zero. The remaining seconds apply
+to the selected runner. They do not predict how long the job will wait.
+Neither the prediction nor the pause establishes availability, an attempted
+move or a launch. The pause applies across projects and carries no cause.
+
+In JSON, `queue.age_seconds` measures time since this job was created. Activity
+refreshes leave that time intact. Measure provider time from accepted lanes
+separately. A later attempt or another primary job on the same ticket and head
+counts as a retry. Other tickets on the runner remain independent.
+
+An absent backoff row shows `missing`, an unreadable pause shows `unknown`
+and an elapsed one shows `expired`. Missing jobs show `not observed`.
+The explainer leaves unreadable job details unresolved and never retrieves
+them from files next to the database.
+
 ## Guarantees
 
 - It is read-only. It opens the snapshot with `mode=ro&immutable=1`, writes no

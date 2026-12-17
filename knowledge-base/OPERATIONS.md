@@ -34,12 +34,20 @@ with the project gate and predicted primary for a new ticket. Without
 [another harness has a larger saved share](../tests/test_qa_routing_explain.py).
 A prediction cannot establish which runner or model actually served a lane.
 
+For a queued retry, [pass the snapshot's UTC cutoff](../docs/architecture/qa-routing-explain.md#check-a-queued-retry)
+with `--as-of`. The [claim tests](../tests/test_qa_routing_explain.py) distinguish
+a runner-wide pause from this project's active circuit. With project order,
+only the latter allows the worker to consider a second cloud runner for an
+unstarted primary. A persisted assignment can allow its own fallback at claim.
+Recheck at expiry. A runner-wide pause alone cannot identify its cause.
+
 ## Triage a slow QA lane
 
 | Observed fact | Check next |
 | --- | --- |
 | No launch recorded | Eligibility, queue, cancellation and runner availability |
 | Accepted, no checkpoint observed | Observer state, collection errors, last positive milestone and worker changes. Acceptance alone cannot prove execution. |
+| Running lane with [waiting scenarios](../tests/test_dashboard_qa_lane_checkpoints.py) | A row waits for its own result. The previous checkpoint time cannot establish when another scenario started. |
 | Checkpoint, no bundle | Last assigned scenario, result presence and collection status. Missing data cannot prove a failed upload. |
 | Unconfirmed stop at the deadline | After five failed stops, the [worker](../lib/qa_cloud.py) flags the run and lane under `qa-runner-circuit-open` and retries every five minutes. Check provider shutdown. The [lane keeps its capacity](../tests/test_qa_cloud.py) until confirmation. Other launches can continue unless the flag also reports a launch pause. |
 | Bundle, no report | Collection, evidence validation and publication time. Separate lane closure from tracker publication. |

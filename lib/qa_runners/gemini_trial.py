@@ -8,6 +8,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -17,15 +18,28 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, get_args
 
-from lib import exposure
-from lib.qa_env_manifest import overlaps_production_state, production_state_dirs
+from lib import exposure, qa_capabilities, qa_evidence, qa_storage
+from lib.factory_md import QaConfig
+from lib.qa_env_manifest import (
+    ClaimRequirement,
+    ScratchResources,
+    build_manifest,
+    overlaps_production_state,
+    production_state_dirs,
+    scope_for_lane,
+    valid_scratch_path,
+)
+from lib.qa_observations import Observations, ProbeJob, read_observations
 from lib.qa_runners import AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage
+from lib.qa_runners.local_docker import write_lane_evidence
 
 PROVIDER = "gemini-trial"
+_OBSERVATION_RUNNER = "local-docker"
+_RESERVED_EVIDENCE_FILES = frozenset({qa_storage.RESULT_NAME, qa_storage.BUNDLE_NAME, qa_evidence.MANIFEST_NAME})
 MAX_TIMEOUT_SECONDS = 1800
 _AGENT_ID_RE = re.compile(r"^gemini-trial-([0-9a-f]{24})$")
 NEON_LOW = "gemini-4-neon-low"
@@ -56,6 +70,7 @@ class TrialWorkspace:
     client: Path
     browser: Path
     reset_fixture: Callable[[], None]
+    outside: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.client.is_absolute():
@@ -333,6 +348,330 @@ def _checkout_immutable(checkout: Path, revision: str) -> bool:
     return status == ""
 
 
+def _path_forms(path: Path) -> tuple[Path, Path]:
+    abs_path = Path(os.path.abspath(path))
+    try:
+        return abs_path, path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return abs_path, abs_path
+
+
+_MAX_EMBEDDED_KEY_BYTES = 1024 * 1024
+_MAX_SCAN_FILE_BYTES = 4 * 1024 * 1024
+_MIN_EMBEDDED_NEEDLE_BYTES = 8
+
+
+@dataclass(frozen=True)
+class _OutsideContent:
+    hashes: frozenset[str]
+    byte_needles: tuple[bytes, ...]
+    text_needles: tuple[str, ...]
+    short_text_patterns: tuple[re.Pattern[str], ...]
+    json_dicts: tuple[dict[str, object], ...]
+    json_lists: tuple[list[object], ...]
+    json_scalars: tuple[object, ...]
+
+    @property
+    def has_text_checks(self) -> bool:
+        return bool(
+            self.text_needles
+            or self.short_text_patterns
+            or self.json_dicts
+            or self.json_lists
+            or self.json_scalars
+        )
+
+
+def _short_needle_pattern(needle: str) -> re.Pattern[str]:
+    return re.compile(
+        r"(?<![A-Za-z0-9_#-])(?<![A-Za-z0-9_]\.)"
+        + re.escape(needle)
+        + r"(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])"
+    )
+
+
+def _record_text_needle(value: str, text_needles: list[str], short_needles: list[str]) -> None:
+    if not value:
+        return
+    if len(value.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+        text_needles.append(value)
+    elif any(ch.isalnum() for ch in value):
+        short_needles.append(value)
+
+
+def _read_regular_file(
+    path: Path,
+    *,
+    nofollow: bool = False,
+    max_bytes: int | None = None,
+) -> tuple[str, bytes | None]:
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | (os.O_NOFOLLOW if nofollow else 0)
+    fd = os.open(path, flags)
+    chunks: list[bytes] | None = []
+    captured = 0
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"not a regular file: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+                if chunks is not None:
+                    captured += len(chunk)
+                    if max_bytes is not None and captured > max_bytes:
+                        chunks = None
+                    else:
+                        chunks.append(chunk)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return digest.hexdigest(), (b"".join(chunks) if chunks is not None else None)
+
+
+def _record_outside_file(
+    digest: str,
+    raw: bytes | None,
+    hashes: set[str],
+    byte_needles: list[bytes],
+    text_needles: list[str],
+    short_needles: list[str],
+    json_dicts: list[dict[str, object]],
+    json_lists: list[list[object]],
+    json_scalars: list[object],
+) -> None:
+    hashes.add(digest)
+    if raw is None:
+        return
+    stripped = raw.strip()
+    if not stripped:
+        return
+    if len(stripped) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+        byte_needles.append(stripped)
+    try:
+        text = raw.decode("utf-8").replace("\r\n", "\n").strip()
+    except UnicodeDecodeError:
+        return
+    if not text:
+        return
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        _record_text_needle(text, text_needles, short_needles)
+        json_scalars.append(text)
+        return
+    if isinstance(parsed, dict):
+        if parsed:
+            json_dicts.append(parsed)
+            if len(text.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+                text_needles.append(text)
+    elif isinstance(parsed, list):
+        if parsed:
+            json_lists.append(parsed)
+            if len(text.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+                text_needles.append(text)
+    elif isinstance(parsed, str):
+        decoded = parsed.replace("\r\n", "\n").strip()
+        if decoded:
+            json_scalars.append(parsed)
+            if decoded != parsed:
+                json_scalars.append(decoded)
+            if len(text.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+                text_needles.append(text)
+            _record_text_needle(decoded, text_needles, short_needles)
+    elif isinstance(parsed, (int, float)) and not isinstance(parsed, bool) and math.isfinite(parsed):
+        json_scalars.append(parsed)
+        _record_text_needle(text, text_needles, short_needles)
+
+
+def _outside_content(paths: tuple[Path, ...]) -> _OutsideContent:
+    hashes: set[str] = set()
+    byte_needles: list[bytes] = []
+    text_needles: list[str] = []
+    short_needles: list[str] = []
+    json_dicts: list[dict[str, object]] = []
+    json_lists: list[list[object]] = []
+    json_scalars: list[object] = []
+    for root in paths:
+        if not os.path.lexists(root):
+            continue
+        st = root.stat()
+        if stat.S_ISREG(st.st_mode):
+            digest, raw = _read_regular_file(root, max_bytes=_MAX_EMBEDDED_KEY_BYTES)
+            _record_outside_file(
+                digest, raw, hashes, byte_needles, text_needles, short_needles, json_dicts, json_lists, json_scalars
+            )
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(entry_stat.st_mode):
+                        digest, raw = _read_regular_file(
+                            Path(entry.path),
+                            nofollow=True,
+                            max_bytes=_MAX_EMBEDDED_KEY_BYTES,
+                        )
+                        _record_outside_file(
+                            digest,
+                            raw,
+                            hashes,
+                            byte_needles,
+                            text_needles,
+                            short_needles,
+                            json_dicts,
+                            json_lists,
+                            json_scalars,
+                        )
+                    elif stat.S_ISDIR(entry_stat.st_mode):
+                        stack.append(Path(entry.path))
+    return _OutsideContent(
+        hashes=frozenset(hashes),
+        byte_needles=tuple(dict.fromkeys(byte_needles)),
+        text_needles=tuple(dict.fromkeys(text_needles)),
+        short_text_patterns=tuple(_short_needle_pattern(n) for n in dict.fromkeys(short_needles)),
+        json_dicts=tuple(json_dicts),
+        json_lists=tuple(json_lists),
+        json_scalars=tuple(v for _, v in dict.fromkeys((type(v), v) for v in json_scalars)),
+    )
+
+
+def _json_equal(a: object, b: object) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return len(a) == len(b) and all(k in b and _json_equal(v, b[k]) for k, v in a.items())
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
+def _iter_json_spans(text: str) -> Iterator[tuple[int, int, object]]:
+    decoder = json.JSONDecoder()
+    pos = 0
+    length = len(text)
+    while pos < length:
+        brace = text.find("{", pos)
+        bracket = text.find("[", pos)
+        if brace == -1 and bracket == -1:
+            break
+        start = bracket if brace == -1 else (brace if bracket == -1 else min(brace, bracket))
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        yield start, end, value
+        pos = end
+
+
+def _json_matches_forbidden(value: object, forbidden: _OutsideContent, *, depth: int = 0) -> bool:
+    if isinstance(value, dict):
+        if any(
+            all(k in value and _json_equal(value[k], v) for k, v in target.items())
+            for target in forbidden.json_dicts
+        ):
+            return True
+        return any(_json_matches_forbidden(item, forbidden, depth=depth) for item in value.values())
+    if isinstance(value, list):
+        if any(_json_equal(value, target) for target in forbidden.json_lists):
+            return True
+        return any(_json_matches_forbidden(item, forbidden, depth=depth) for item in value)
+    if any(_json_equal(value, target) for target in forbidden.json_scalars):
+        return True
+    if isinstance(value, str) and depth < 2:
+        return _text_matches_forbidden(value, forbidden, depth=depth + 1)
+    return False
+
+
+def _short_text_matches(text: str, patterns: tuple[re.Pattern[str], ...]) -> bool:
+    return bool(text) and any(pattern.search(text) is not None for pattern in patterns)
+
+
+def _text_matches_forbidden(text: str, forbidden: _OutsideContent, *, depth: int = 0) -> bool:
+    normalized = text.replace("\r\n", "\n")
+    if forbidden.text_needles and any(needle in normalized for needle in forbidden.text_needles):
+        return True
+    if "{" in normalized or "[" in normalized:
+        plain_pos = 0
+        for start, end, parsed in _iter_json_spans(normalized):
+            if forbidden.short_text_patterns and _short_text_matches(
+                normalized[plain_pos:start], forbidden.short_text_patterns
+            ):
+                return True
+            if _json_matches_forbidden(parsed, forbidden, depth=depth):
+                return True
+            plain_pos = end
+        return bool(forbidden.short_text_patterns) and _short_text_matches(
+            normalized[plain_pos:], forbidden.short_text_patterns
+        )
+    return bool(forbidden.short_text_patterns) and _short_text_matches(normalized, forbidden.short_text_patterns)
+
+
+def _bytes_violate_blinding(data: bytes | None, digest: str, forbidden: _OutsideContent) -> bool:
+    if digest in forbidden.hashes:
+        return True
+    if data is None:
+        return False
+    if forbidden.byte_needles and any(needle in data for needle in forbidden.byte_needles):
+        return True
+    if not forbidden.has_text_checks:
+        return False
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return _text_matches_forbidden(text, forbidden)
+
+
+def _file_violates_blinding(path: Path, forbidden: _OutsideContent) -> bool:
+    digest, data = _read_regular_file(path, nofollow=True, max_bytes=_MAX_SCAN_FILE_BYTES)
+    return _bytes_violate_blinding(data, digest, forbidden)
+
+
+def _blinding_violation(ws: TrialWorkspace, *, brief: str | None = None) -> bool:
+    if not ws.outside:
+        return False
+    worker_forms = _path_forms(ws.worker_root)
+    outside_forms = [form for path in ws.outside for form in _path_forms(path)]
+    if any(_overlap(w, o) for w in worker_forms for o in outside_forms):
+        return True
+    try:
+        forbidden = _outside_content(ws.outside)
+        if brief is not None and forbidden.hashes:
+            brief_bytes = brief.encode("utf-8")
+            if _bytes_violate_blinding(brief_bytes, hashlib.sha256(brief_bytes).hexdigest(), forbidden):
+                return True
+        if not os.path.lexists(ws.worker_root):
+            return False
+        root_stat = ws.worker_root.lstat()
+        if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+            return False
+        stack = [ws.worker_root]
+        while stack:
+            current = stack.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    entry_path = Path(entry.path)
+                    if stat.S_ISLNK(entry_stat.st_mode):
+                        target = entry_path.resolve(strict=False)
+                        if any(_overlap(target, o) for o in outside_forms):
+                            return True
+                    elif stat.S_ISREG(entry_stat.st_mode):
+                        if forbidden.hashes and _file_violates_blinding(entry_path, forbidden):
+                            return True
+                    elif stat.S_ISDIR(entry_stat.st_mode):
+                        stack.append(entry_path)
+    except OSError:
+        return True
+    return False
+
+
 def preflight(ws: TrialWorkspace, lane: Lane, environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
     env = os.environ if environ is None else environ
     refusals: list[str] = []
@@ -342,11 +681,33 @@ def preflight(ws: TrialWorkspace, lane: Lane, environ: Mapping[str, str] | None 
         refusals.append("browser-absent")
     if not (_worker_isolated(ws, env) and _checkout_immutable(ws.checkout, ws.revision)):
         refusals.append("isolation-missing")
+    blinding_failed = _blinding_violation(ws, brief=lane.brief)
+    if blinding_failed:
+        refusals.append("blinding-violation")
     try:
         ws.reset_fixture()
     except Exception:
         refusals.append("fixture-reset-failed")
+    if not blinding_failed and _blinding_violation(ws, brief=lane.brief):
+        refusals.append("blinding-violation")
     return tuple(refusals)
+
+
+def _result_status(raw: bytes) -> str | None:
+    status: str | None = None
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("event") != "result":
+            continue
+        payload = event.get("result")
+        raw_status = payload.get("status") if isinstance(payload, dict) else None
+        status = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else None
+    return status
 
 
 def _reported_model(stream_path: Path) -> str | None:
@@ -424,6 +785,8 @@ def run_arm(
     stream_path = ws.evidence / "stream.jsonl"
     try:
         inv = _prepare_worker_files(ws, lane, env)
+        if _blinding_violation(ws):
+            return ArmRun(refusals=("blinding-violation",), returncode=None, reported_model=None, stream_path=None)
         resolved_root = ws.worker_root.resolve(strict=True)
         stdin_file = _open_isolated_file(inv.stdin_path, resolved_root / "brief.md", write=False)
         try:
@@ -496,6 +859,23 @@ class AttemptResult:
     torn_down: bool
 
 
+@dataclass(frozen=True)
+class ArmOutcome:
+    provider: str
+    agent_id: str
+    lane_id: str
+    run_id: str
+    nonce: str
+    origin: Literal["rehearsal"]
+    attempt: AttemptResult
+    result_status: str | None
+    observations: Observations
+    evidence_dir: Path
+    result_path: Path
+    bundle_path: Path
+    env_manifest: Mapping[str, object]
+
+
 @dataclass
 class _Attempt:
     lane_id: str
@@ -511,6 +891,7 @@ class _Attempt:
     outcome: Outcome | None = None
     returncode: int | None = None
     reported_model: str | None = None
+    revision: str | None = None
 
     @property
     def filename(self) -> str:
@@ -556,11 +937,56 @@ class _Attempt:
             and self.started_at < self.deadline_at <= self.started_at + MAX_TIMEOUT_SECONDS
             and (self.returncode is None or self.outcome == "completed" and type(self.returncode) is int)
             and (self.reported_model is None or exposure.reported_model(self.reported_model) is not None)
+            and (self.revision is None or isinstance(self.revision, str) and _REVISION_RE.fullmatch(self.revision) is not None)
         )
 
 
 def _overlap(a: Path, b: Path) -> bool:
     return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _read_evidence_files(root: Path) -> dict[str, bytes]:
+    evidence_dir = root / "evidence"
+    if not os.path.lexists(evidence_dir):
+        return {}
+    try:
+        st = evidence_dir.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RunnerOutage("isolation-missing")
+        resolved_evidence = evidence_dir.resolve(strict=True)
+        if resolved_evidence != root.resolve(strict=True) / "evidence":
+            raise RunnerOutage("isolation-missing")
+    except OSError as exc:
+        raise RunnerOutage("isolation-missing") from exc
+
+    files: dict[str, bytes] = {}
+    stack = [evidence_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    entry_path = Path(entry.path)
+                    if stat.S_ISLNK(entry_stat.st_mode):
+                        raise RunnerOutage("isolation-missing")
+                    if stat.S_ISDIR(entry_stat.st_mode):
+                        if not entry_path.resolve(strict=True).is_relative_to(resolved_evidence):
+                            raise RunnerOutage("isolation-missing")
+                        stack.append(entry_path)
+                    elif stat.S_ISREG(entry_stat.st_mode):
+                        rel = entry_path.relative_to(evidence_dir)
+                        rel_posix = rel.as_posix()
+                        if rel_posix in _RESERVED_EVIDENCE_FILES:
+                            raise RunnerOutage("isolation-missing")
+                        expected = resolved_evidence / rel
+                        with _open_isolated_file(entry_path, expected, write=False) as handle:
+                            files[rel_posix] = handle.read()
+                    else:
+                        raise RunnerOutage("isolation-missing")
+        except OSError as exc:
+            raise RunnerOutage("isolation-missing") from exc
+    return files
 
 
 def _remove_worker_tree(root: str) -> None:
@@ -603,10 +1029,13 @@ class GeminiTrialRunner:
         attempts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def _safe_root(self, path: Path) -> bool:
-        return (
-            _is_clean_absolute(path) and path.resolve() == path
-            and not _overlaps_forbidden(path, _forbidden_profile_dirs(self.env), production_state_dirs(self.env, None))
-        )
+        try:
+            return (
+                _is_clean_absolute(path) and path.resolve() == path
+                and not _overlaps_forbidden(path, _forbidden_profile_dirs(self.env), production_state_dirs(self.env, None))
+            )
+        except (OSError, RuntimeError):
+            return False
 
     def _read_records(self, directory: int) -> dict[str, _Attempt]:
         records = {}
@@ -692,11 +1121,13 @@ class GeminiTrialRunner:
                 st = root.lstat()
             except OSError as exc:
                 raise LaunchFailed("isolation-missing") from exc
+            if _blinding_violation(ws):
+                raise LaunchFailed("blinding-violation")
             nonce = secrets.token_hex(12)
             now = self.clock()
             rec = _Attempt(
                 lane.lane_id, f"{PROVIDER}-{nonce}", nonce, str(root), st.st_dev, st.st_ino,
-                now, now + self.timeout, "reserved",
+                now, now + self.timeout, "reserved", revision=ws.revision,
             )
             rec.save(directory)
             try:
@@ -717,7 +1148,7 @@ class GeminiTrialRunner:
             rec.save(directory)
             return rec.launched(adopted=False)
 
-    def _status(self, directory: int, rec: _Attempt) -> AgentStatus:
+    def _status(self, directory: int, rec: _Attempt, *, teardown: bool = True) -> AgentStatus:
         if rec.state == "shutdown-unknown":
             raise RunnerOutage(f"shutdown-unknown: {rec.agent_id}")
         if rec.state in ("reserved", "ambiguous"):
@@ -725,7 +1156,7 @@ class GeminiTrialRunner:
         if rec.state == "torn-down" or rec.outcome == "completed":
             return "ended"
         if not rec.started_at <= self.clock() < rec.deadline_at:
-            self._stop_record(directory, rec, "timeout")
+            self._stop_record(directory, rec, "timeout", remove_root=teardown)
             return "ended"
         try:
             poll = self.transport.poll(rec.handle)
@@ -770,7 +1201,20 @@ class GeminiTrialRunner:
             else:
                 rec.reported_model = _reported_model(rec.stream) or rec.reported_model
 
-    def _stop_record(self, directory: int, rec: _Attempt, outcome: Outcome) -> None:
+    def _finish_teardown(self, directory: int, rec: _Attempt) -> None:
+        if self._worker_present(rec):
+            _remove_worker_tree(rec.worker_root)
+        rec.state = "torn-down"
+        rec.save(directory)
+
+    def _stop_record(
+        self,
+        directory: int,
+        rec: _Attempt,
+        outcome: Outcome,
+        *,
+        remove_root: bool = True,
+    ) -> None:
         if rec.state == "torn-down":
             return
         rec.outcome = rec.outcome or outcome
@@ -786,27 +1230,150 @@ class GeminiTrialRunner:
             raise RunnerOutage(f"shutdown-unknown: {rec.agent_id}")
         self._snapshot(rec)
         rec.save(directory)
-        if self._worker_present(rec):
-            _remove_worker_tree(rec.worker_root)
-        rec.state = "torn-down"
-        rec.save(directory)
+        if remove_root:
+            self._finish_teardown(directory, rec)
+
+    def _result(self, directory: int, rec: _Attempt, *, teardown: bool = True) -> AttemptResult:
+        status = self._status(directory, rec, teardown=teardown)
+        if rec.state == "started":
+            self._snapshot(rec)
+            if status == "running":
+                if rec.reported_model in (None, NEON_LOW):
+                    raise RunnerOutage("attempt-running")
+                self._stop_record(directory, rec, "cancelled", remove_root=teardown)
+            else:
+                rec.save(directory)
+        assert rec.outcome is not None
+        substituted = rec.reported_model != NEON_LOW and (
+            rec.outcome == "completed" or rec.reported_model is not None
+        )
+        return AttemptResult(
+            rec.agent_id, rec.lane_id, rec.nonce, rec.state, rec.outcome, rec.returncode, rec.reported_model,
+            ("model-substituted",) if substituted else (), rec.stream, rec.state == "torn-down",
+        )
 
     def collect_result(self, agent_id: str) -> AttemptResult:
         with self._resolve_record(agent_id) as (directory, rec):
-            status = self._status(directory, rec)
-            if rec.state != "torn-down":
-                self._snapshot(rec)
-                if status == "running":
-                    if rec.reported_model in (None, NEON_LOW):
-                        raise RunnerOutage("attempt-running")
-                    self._stop_record(directory, rec, "cancelled")
-                else:
-                    rec.save(directory)
-            assert rec.outcome is not None
-            substituted = rec.reported_model != NEON_LOW and (
-                rec.outcome == "completed" or rec.reported_model is not None
+            return self._result(directory, rec)
+
+    def _validate_out_dir(self, out_dir: Path, rec: _Attempt, records: Mapping[str, _Attempt]) -> Path:
+        dest = Path(out_dir)
+        out_forms = _path_forms(dest)
+        forbidden = [
+            *_path_forms(Path(rec.worker_root)),
+            *_path_forms(self.directory),
+            *(
+                form
+                for other in records.values()
+                if other.agent_id != rec.agent_id and other.state != "torn-down"
+                for form in _path_forms(Path(other.worker_root))
+            ),
+        ]
+        if not self._safe_root(dest) or any(_overlap(o, f) for o in out_forms for f in forbidden):
+            raise LaunchFailed("isolation-missing")
+        try:
+            if os.path.lexists(dest):
+                st = dest.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    raise LaunchFailed("isolation-missing")
+                if not stat.S_ISDIR(st.st_mode) or any(dest.iterdir()):
+                    raise LaunchFailed("evidence-root-reused")
+        except OSError as exc:
+            raise LaunchFailed("isolation-missing") from exc
+        return dest
+
+    def _build_env_manifest(
+        self,
+        job: ProbeJob,
+        observations: Observations,
+        out_dir: Path,
+        worker_root: Path,
+    ) -> dict[str, object]:
+        claims = (ClaimRequirement(PROVIDER, job.probes),) if job.probes else ()
+        scratch_paths = tuple(
+            str(path) for path in (worker_root, out_dir) if valid_scratch_path(str(path), job.lane)
+        )
+        if not scratch_paths:
+            scoped_path = out_dir / job.lane
+            if valid_scratch_path(str(scoped_path), job.lane):
+                scratch_paths = (str(scoped_path),)
+        if scratch_paths:
+            manifest = build_manifest(
+                job,
+                observations,
+                claims,
+                origin="rehearsal",
+                scratch=ScratchResources(job.lane, job.run_id, scratch_paths),
             )
-            return AttemptResult(
-                agent_id, rec.lane_id, rec.nonce, rec.state, rec.outcome, rec.returncode, rec.reported_model,
-                ("model-substituted",) if substituted else (), rec.stream, rec.state == "torn-down",
+            return scope_for_lane(
+                manifest,
+                lane=job.lane,
+                run_id=job.run_id,
+                runner=_OBSERVATION_RUNNER,
+                origin="rehearsal",
+                env=self.env,
+            ).receipt()
+        return build_manifest(job, observations, claims, origin="rehearsal").receipt()
+
+    def collect(
+        self,
+        agent_id: str,
+        *,
+        qa: QaConfig,
+        run_id: str,
+        lane_no: int,
+        out_dir: Path,
+    ) -> ArmOutcome:
+        with self._records() as (directory, records):
+            if not isinstance(agent_id, str) or agent_id not in records:
+                raise LaunchFailed("identity-mismatch")
+            rec = records[agent_id]
+            dest = self._validate_out_dir(out_dir, rec, records)
+            attempt = self._result(directory, rec, teardown=False)
+            shutdown_confirmed = rec.state == "shutdown-unknown"
+            try:
+                root = Path(rec.worker_root)
+                files = _read_evidence_files(root) if self._worker_present(rec) else {}
+                probes = tuple(name for name, needed in qa_capabilities.describe(qa, browser=True).items() if needed)
+                job = ProbeJob(lane=rec.lane_id, run_id=run_id, runner=_OBSERVATION_RUNNER, probes=probes)
+                observations = read_observations(job, files.get("observations.jsonl", b""), qa, browser=True)
+                result_status = _result_status(files.get("stream.jsonl", b""))
+                env_manifest = self._build_env_manifest(job, observations, dest, root)
+                commit = rec.revision or (self.workspace.revision if isinstance(self.workspace, TrialWorkspace) else "")
+                result_path, bundle_path = write_lane_evidence(
+                    dest,
+                    run_id=run_id,
+                    lane_no=lane_no,
+                    result={
+                        "commit": commit,
+                        "provider": PROVIDER,
+                        "nonce": rec.nonce,
+                        "agent_id": rec.agent_id,
+                        "origin": "rehearsal",
+                        "outcome": attempt.outcome,
+                        "reported_model": attempt.reported_model,
+                        "refusals": list(attempt.refusals),
+                    },
+                    files=files,
+                )
+            finally:
+                if shutdown_confirmed:
+                    self._finish_teardown(directory, rec)
+            if not shutdown_confirmed:
+                self._stop_record(directory, rec, attempt.outcome)
+            final_attempt = replace(attempt, state=rec.state, torn_down=rec.state == "torn-down")
+            return ArmOutcome(
+                provider=PROVIDER,
+                agent_id=rec.agent_id,
+                lane_id=rec.lane_id,
+                run_id=run_id,
+                nonce=rec.nonce,
+                origin="rehearsal",
+                attempt=final_attempt,
+                result_status=result_status,
+                observations=observations,
+                evidence_dir=dest,
+                result_path=result_path,
+                bundle_path=bundle_path,
+                env_manifest=env_manifest,
             )

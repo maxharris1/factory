@@ -14,13 +14,13 @@ import tarfile
 import threading
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.error import URLError
 
 from lib import qa_browser_evidence, qa_evidence, qa_fixture_db
@@ -31,6 +31,8 @@ from lib.qa_env_manifest import (
     ClaimRequirement,
     ScratchResources,
     build_manifest,
+    overlaps_production_state,
+    production_state_dirs,
     scope_for_lane,
 )
 from lib.qa_evidence import EvidenceRefused
@@ -216,6 +218,8 @@ _KNOWN_FIELDS: frozenset[str] = frozenset(
         "max_age_seconds",
         "target",
         "expected_providers",
+        "env",
+        "queue_db",
     }
 )
 _CROSS_ARM_FIELDS: tuple[str, ...] = (
@@ -323,13 +327,15 @@ def _status_map(value: Mapping[object, object]) -> bool:
     return all(type(key) is str and type(status) is str for key, status in value.items())
 
 
-def _check_true(value: object, field: str, provider: str) -> ReadinessRefusal | None:
+def _check_true(
+    value: object, field: str, provider: str, *, false_code: str = "unhealthy_check"
+) -> ReadinessRefusal | None:
     if value is True:
         return None
     if value is None:
         return _refusal("missing_field", field, provider)
     if value is False:
-        return _refusal("unhealthy_check", field, provider)
+        return _refusal(false_code, field, provider)
     return _refusal("invalid_field", field, provider)
 
 
@@ -389,6 +395,145 @@ def _same(left: object, right: object) -> bool:
     if isinstance(left, (tuple, list)):
         return len(left) == len(right) and all(map(_same, left, right))
     return left == right
+
+
+_PathPair = tuple[Path, Path]
+
+
+class _ProductionScope(NamedTuple):
+    env: Mapping[str, str]
+    state_dirs: set[Path]
+
+
+def _canonical_path(raw: object) -> _PathPair | None:
+    if type(raw) is not str or "\x00" in raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    try:
+        with suppress(FileNotFoundError):
+            path.stat()
+        return Path(os.path.abspath(raw)), path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _production_scope(
+    env: Mapping[str, str] | None, queue_db: Path | None
+) -> _ProductionScope | ReadinessRefusal:
+    if env is None:
+        env = os.environ
+    elif not isinstance(env, Mapping) or any(
+        type(item) is not str or "\x00" in item for pair in env.items() for item in pair
+    ):
+        return _refusal("invalid_field", "env", "pair")
+    if queue_db is not None:
+        db = _canonical_path(os.fspath(queue_db)) if isinstance(queue_db, Path) else None
+        if db is None or db[0] == db[0].parent:
+            return _refusal("invalid_field", "queue_db", "pair")
+    try:
+        return _ProductionScope(env, production_state_dirs(env, queue_db))
+    except (OSError, RuntimeError, ValueError):
+        return _refusal("invalid_field", "env", "pair")
+
+
+def _is_production_path(paths: _PathPair, production: _ProductionScope) -> bool:
+    try:
+        qa_fixture_db.check_not_production(paths, production.env)
+        return any(overlaps_production_state(path, production.state_dirs) for path in paths)
+    except (FixtureRefused, OSError, RuntimeError, ValueError):
+        return True
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return info.st_dev, info.st_ino
+
+
+_MAX_SYMLINK_HOPS = 40
+
+
+def _traversed_dirs(path: Path) -> set[Path] | None:
+    """Every directory the kernel passes through resolving ``path``, including inside link targets."""
+    visited = {Path(path.anchor)}
+    hops = 0
+
+    def walk(base: Path, parts: tuple[str, ...]) -> Path | None:
+        nonlocal hops
+        for part in parts:
+            if part == "..":
+                base = base.parent
+            elif part not in ("", "."):
+                step = base / part
+                if os.path.islink(step):
+                    hops += 1
+                    if hops > _MAX_SYMLINK_HOPS:
+                        return None
+                    target = Path(os.readlink(step))
+                    if target.is_absolute():
+                        visited.add(Path(target.anchor))
+                    landed = walk(Path(target.anchor) if target.is_absolute() else base, target.parts[target.is_absolute():])
+                    if landed is None:
+                        return None
+                    step = landed
+                base = step
+            visited.add(base)
+        return base
+
+    try:
+        return visited if walk(Path(path.anchor), path.parts[1:]) is not None else None
+    except (OSError, ValueError):
+        return None
+
+
+def _encloses_or_equals(outer: _PathPair, inner: _PathPair) -> bool:
+    if any(child.is_relative_to(parent) for parent in outer for child in inner):
+        return True
+    outer_ids = {identity for identity in map(_identity, outer) if identity is not None}
+    if not outer_ids:
+        return False
+    for child in inner:
+        traversed = _traversed_dirs(child)
+        if traversed is None or any(_identity(directory) in outer_ids for directory in traversed):
+            return True
+    return False
+
+
+_ROOTS: tuple[str, ...] = ("workspace_root", "datastore_root", "evidence_root")
+
+
+def _check_paths(paths: WorkspacePaths, provider: str, production: _ProductionScope) -> list[ReadinessRefusal]:
+    refusals = []
+    roots: dict[str, _PathPair] = {}
+    for name in _ROOTS:
+        raw = getattr(paths, name)
+        field = f"paths.{name}"
+        pair = _canonical_path(raw)
+        if pair is None:
+            refusals.append(_refusal("missing_field" if raw is None else "invalid_field", field, provider))
+        elif _is_production_path(pair, production):
+            refusals.append(_refusal("production_destination", field, provider))
+        else:
+            roots[name] = pair
+            if name == "evidence_root" and os.path.islink(pair[0]):
+                refusals.append(_refusal("reused_evidence_root", field, provider))
+            elif pair[0].exists() and not pair[0].is_dir():
+                refusals.append(_refusal("invalid_field", field, provider))
+
+    for outer, inner in (
+        ("datastore_root", "evidence_root"),
+        ("evidence_root", "datastore_root"),
+        ("datastore_root", "workspace_root"),
+        ("evidence_root", "workspace_root"),
+    ):
+        if outer in roots and inner in roots and _encloses_or_equals(roots[outer], roots[inner]):
+            refusals.append(_refusal("invalid_field", "paths", provider))
+            break
+    return refusals
 
 
 def _top_level_refusal(
@@ -514,7 +659,9 @@ def _check_missing_optional(value: object, provider: str) -> ReadinessRefusal | 
     return None
 
 
-def _check_nested_arm(arm: ArmReadinessReceipt, provider: str) -> list[ReadinessRefusal]:
+def _check_nested_arm(
+    arm: ArmReadinessReceipt, provider: str, production: _ProductionScope
+) -> list[ReadinessRefusal]:
     checks: list[ReadinessRefusal | None] = []
 
     def check_section(value: object, expected_type: type, field: str) -> bool:
@@ -548,7 +695,9 @@ def _check_nested_arm(arm: ArmReadinessReceipt, provider: str) -> list[Readiness
     if check_section(arm.reset, ResetCheck, "reset"):
         checks.append(_check_texts(arm.reset.commands, "reset.commands", provider))
         for flag in ("seed_ok", "query_ok", "snapshot_ok", "restore_ok", "digest_matched", "verified"):
-            checks.append(_check_true(getattr(arm.reset, flag), f"reset.{flag}", provider))
+            checks.append(
+                _check_true(getattr(arm.reset, flag), f"reset.{flag}", provider, false_code="unverified_reset")
+            )
 
     for name in ("boot", "doctor"):
         command = getattr(arm, name)
@@ -570,15 +719,24 @@ def _check_nested_arm(arm: ArmReadinessReceipt, provider: str) -> list[Readiness
         )
 
     if check_section(arm.paths, WorkspacePaths, "paths"):
-        for root in ("workspace_root", "datastore_root", "evidence_root"):
-            checks.append(_check_text(getattr(arm.paths, root), f"paths.{root}", provider))
-        checks.append(_check_true(arm.paths.evidence_root_fresh, "paths.evidence_root_fresh", provider))
+        checks.extend(_check_paths(arm.paths, provider, production))
+        checks.append(
+            _check_true(
+                arm.paths.evidence_root_fresh, "paths.evidence_root_fresh", provider, false_code="reused_evidence_root"
+            )
+        )
 
     return [refusal for refusal in checks if refusal is not None]
 
 
 def _validate_arm(
-    arm: ArmReadinessReceipt, provider: str, *, now: float, max_age_seconds: float, target: str
+    arm: ArmReadinessReceipt,
+    provider: str,
+    *,
+    now: float,
+    max_age_seconds: float,
+    target: str,
+    production: _ProductionScope,
 ) -> list[ReadinessRefusal]:
     checks = [
         _check_present_hex(arm.revision, "revision", provider, 40),
@@ -591,7 +749,7 @@ def _validate_arm(
     return (
         _check_origin(arm, provider, target)
         + [refusal for refusal in checks if refusal is not None]
-        + _check_nested_arm(arm, provider)
+        + _check_nested_arm(arm, provider, production)
     )
 
 
@@ -612,6 +770,32 @@ def _check_cross_arm(arms: list[ArmReadinessReceipt], refusals: list[ReadinessRe
     return mismatches
 
 
+def _check_pair_isolation(
+    arms: list[ArmReadinessReceipt], refusals: list[ReadinessRefusal]
+) -> list[ReadinessRefusal]:
+    refused = {(refusal.provider, refusal.field) for refusal in refusals}
+    roots: list[tuple[int, int, str, _PathPair]] = []
+    for arm_index, arm in enumerate(arms):
+        if not isinstance(arm.paths, WorkspacePaths):
+            continue
+        for root_index, name in enumerate(_ROOTS):
+            pair = _canonical_path(getattr(arm.paths, name))
+            if pair is not None and (arm.provider, f"paths.{name}") not in refused:
+                roots.append((arm_index, root_index, name, pair))
+
+    overlaps: set[tuple[int, int, str]] = set()
+    for position, (arm_a, root_a, name_a, path_a) in enumerate(roots):
+        for arm_b, root_b, name_b, path_b in roots[position + 1 :]:
+            if arm_a != arm_b and (_encloses_or_equals(path_a, path_b) or _encloses_or_equals(path_b, path_a)):
+                both_evidence = name_a == name_b == "evidence_root"
+                code = "reused_evidence_root" if both_evidence else "shared_workspace"
+                overlaps |= {(arm_a, root_a, code), (arm_b, root_b, code)}
+    return [
+        _refusal(code, f"paths.{_ROOTS[root_index]}", arms[arm_index].provider)
+        for arm_index, root_index, code in sorted(overlaps)
+    ]
+
+
 def check_pair_readiness(
     receipts: object,
     *,
@@ -619,20 +803,30 @@ def check_pair_readiness(
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     target: str = "live",
     expected_providers: tuple[str, ...] = TRIAL_PROVIDERS,
+    env: Mapping[str, str] | None = None,
+    queue_db: Path | None = None,
 ) -> PairReadinessReport:
     top_level = _top_level_refusal(target, now, max_age_seconds, expected_providers)
     if top_level is not None:
         valid_target = top_level.field != "target"
         return PairReadinessReport(target=target if valid_target else "live", refusals=(top_level,))
 
+    production = _production_scope(env, queue_db)
+    if isinstance(production, ReadinessRefusal):
+        return PairReadinessReport(target=target, refusals=(production,))
+
     bound, refusals = _bind_receipts(receipts, expected_providers)
     providers = tuple(provider for provider in expected_providers if provider in bound)
     for provider in providers:
-        refusals += _validate_arm(bound[provider], provider, now=now, max_age_seconds=max_age_seconds, target=target)
+        refusals += _validate_arm(
+            bound[provider], provider, now=now, max_age_seconds=max_age_seconds, target=target, production=production
+        )
 
     arms = [bound[provider] for provider in providers]
     if len(arms) == len(expected_providers):
         refusals += _check_cross_arm(arms, refusals)
+    if len(arms) > 1:
+        refusals += _check_pair_isolation(arms, refusals)
 
     capable = not refusals
     return PairReadinessReport(
@@ -805,7 +999,6 @@ def _demonstrate_browser(page: Any, base_url: str | None) -> tuple[BrowserCheck,
 def _demonstrate_evidence(
     evidence_root: Path,
     *,
-    evidence_root_fresh: bool,
     provider: str,
     revision: str,
     fixture_digest: str,
@@ -817,8 +1010,6 @@ def _demonstrate_evidence(
     env: Mapping[str, str] | None,
 ) -> EvidenceCheck:
     failed = EvidenceCheck(collected=False, manifest_verified=False, artifacts=())
-    if not evidence_root_fresh:
-        return failed
     files: dict[str, bytes] = {"browser.json": (json.dumps(browser_report, sort_keys=True) + "\n").encode("utf-8")}
     if datastore_evidence is not None:
         files["datastore.json"] = (json.dumps(datastore_evidence, sort_keys=True) + "\n").encode("utf-8")
@@ -877,6 +1068,7 @@ def _build_readiness_manifest(
     browser_report: Mapping[str, object],
     datastore_evidence: Mapping[str, object] | None,
     env: Mapping[str, str] | None,
+    queue_db: Path | None,
 ) -> dict[str, object]:
     job = ProbeJob(lane=lane, run_id=run_id, runner=provider, probes=REQUIRED_CAPABILITIES)
     observations = Observations(
@@ -897,21 +1089,27 @@ def _build_readiness_manifest(
             origin="rehearsal",
             scratch=scratch,
         )
-        scoped = scope_for_lane(manifest, lane=lane, run_id=run_id, runner=provider, origin="rehearsal", env=env)
+        scoped = scope_for_lane(
+            manifest, lane=lane, run_id=run_id, runner=provider, origin="rehearsal", env=env, queue_db=queue_db
+        )
         return scoped.receipt()
-    except ValueError:
-        unavailable = {name: UNAVAILABLE for name in REQUIRED_CAPABILITIES}
-        return {
-            "origin": "rehearsal",
-            "lane": lane,
-            "run_id": run_id,
-            "runner": provider,
-            "complete": False,
-            "parity": False,
-            "capabilities": unavailable,
-            "untestable": {"arm-readiness": dict(unavailable)},
-            "missing_optional": {},
-        }
+    except (OSError, RuntimeError, ValueError):
+        return _unavailable_manifest(provider, lane, run_id)
+
+
+def _unavailable_manifest(provider: str, lane: str, run_id: str) -> dict[str, object]:
+    unavailable = {name: UNAVAILABLE for name in REQUIRED_CAPABILITIES}
+    return {
+        "origin": "rehearsal",
+        "lane": lane,
+        "run_id": run_id,
+        "runner": provider,
+        "complete": False,
+        "parity": False,
+        "capabilities": unavailable,
+        "untestable": {"arm-readiness": dict(unavailable)},
+        "missing_optional": {},
+    }
 
 
 def demonstrate_arm_readiness(
@@ -926,14 +1124,11 @@ def demonstrate_arm_readiness(
     page: Any,
     now: float,
     env: Mapping[str, str] | None = None,
+    queue_db: Path | None = None,
 ) -> ArmReadinessReceipt:
     """Demonstrate local arm readiness against loopback fixtures and return a fixture-origin receipt."""
     lane = f"{provider}-readiness"
     run_id = f"readiness-{revision[:12]}"
-    lane_root = Path(os.path.abspath(workspace)) / lane
-    datastore_root = lane_root / "db"
-    evidence_root = lane_root / "evidence"
-    evidence_root_fresh = not os.path.lexists(evidence_root)
     timeout = min(max(float(limits.timeout_seconds), 0.1), 5.0)
 
     boot_ok = doctor_ok = False
@@ -947,39 +1142,69 @@ def demonstrate_arm_readiness(
         browser_check, browser_report = _demonstrate_browser(page, base_url)
 
     service_ready = boot_ok and doctor_ok
-    reset_check, datastore_evidence = _demonstrate_datastore(
-        lane_root, datastore_root, lane=lane, run_id=run_id, control_id=control.control_id, env=env
+    production = _production_scope(env, queue_db)
+    base = _canonical_path(os.fspath(workspace))
+    lane_root = Path(workspace) / lane
+    datastore_root = lane_root / "db"
+    evidence_root = lane_root / "evidence"
+    evidence = _canonical_path(str(evidence_root))
+    fresh = evidence is not None and not any(os.path.lexists(path) for path in evidence)
+    paths = WorkspacePaths(str(lane_root), str(datastore_root), str(evidence_root), fresh)
+    paths_safe = (
+        isinstance(production, _ProductionScope)
+        and base is not None
+        and lane_root.parent == base[0]
+        and not _is_production_path(base, production)
+        and not _check_paths(paths, provider, production)
+        and not datastore_root.is_symlink()
     )
-    evidence_check = _demonstrate_evidence(
-        evidence_root,
-        evidence_root_fresh=evidence_root_fresh,
-        provider=provider,
-        revision=revision,
-        fixture_digest=fixture_digest,
-        control_id=control.control_id,
-        run_id=run_id,
-        limits=limits,
-        browser_report=browser_report,
-        datastore_evidence=datastore_evidence,
-        env=env,
-    )
-    cap_ok = {
-        APP_SERVICES: service_ready,
-        FIXTURES: reset_check.seed_ok and reset_check.query_ok,
-        DATASTORE: reset_check.verified,
-        BROWSER: browser_check.healthy,
-        ARTIFACTS: evidence_check.collected and evidence_check.manifest_verified and evidence_root_fresh,
-    }
-    env_manifest = _build_readiness_manifest(
-        provider=provider,
-        lane=lane,
-        run_id=run_id,
-        scratch_paths=(str(lane_root), str(datastore_root), str(evidence_root)),
-        cap_ok=cap_ok,
-        browser_report=browser_report,
-        datastore_evidence=datastore_evidence,
-        env=env,
-    )
+    if paths_safe and fresh:
+        try:
+            evidence_root.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            paths = dataclasses.replace(paths, evidence_root_fresh=False)
+        except OSError:
+            paths_safe = False
+
+    if paths_safe and paths.evidence_root_fresh:
+        reset_check, datastore_evidence = _demonstrate_datastore(
+            lane_root, datastore_root, lane=lane, run_id=run_id, control_id=control.control_id, env=env
+        )
+        evidence_check = _demonstrate_evidence(
+            evidence_root,
+            provider=provider,
+            revision=revision,
+            fixture_digest=fixture_digest,
+            control_id=control.control_id,
+            run_id=run_id,
+            limits=limits,
+            browser_report=browser_report,
+            datastore_evidence=datastore_evidence,
+            env=env,
+        )
+        cap_ok = {
+            APP_SERVICES: service_ready,
+            FIXTURES: reset_check.seed_ok and reset_check.query_ok,
+            DATASTORE: reset_check.verified,
+            BROWSER: browser_check.healthy,
+            ARTIFACTS: evidence_check.collected and evidence_check.manifest_verified,
+        }
+        env_manifest = _build_readiness_manifest(
+            provider=provider,
+            lane=lane,
+            run_id=run_id,
+            scratch_paths=(str(lane_root), str(datastore_root), str(evidence_root)),
+            cap_ok=cap_ok,
+            browser_report=browser_report,
+            datastore_evidence=datastore_evidence,
+            env=env,
+            queue_db=queue_db,
+        )
+    else:
+        reset_check = ResetCheck(_RESET_COMMANDS, False, False, False, False, False, False)
+        evidence_check = EvidenceCheck(False, False, ())
+        env_manifest = _unavailable_manifest(provider, lane, run_id)
+
     return ArmReadinessReceipt(
         provider=provider,
         origin="fixture",
@@ -996,5 +1221,5 @@ def demonstrate_arm_readiness(
         service_ready=service_ready,
         evidence=evidence_check,
         env_manifest=env_manifest,
-        paths=WorkspacePaths(str(lane_root), str(datastore_root), str(evidence_root), evidence_root_fresh),
+        paths=paths,
     )

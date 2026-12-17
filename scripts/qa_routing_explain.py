@@ -6,6 +6,8 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +20,8 @@ import yaml
 from lib import job_detail
 from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, load_factory_md, parse_factory_md
 from lib.load import Finding, load_yaml, split_front_matter
-from lib.qa_cloud import ReconciledJob, reconcile_assignments
+from lib.qa_cloud import LOCAL_DOCKER_RUNNER, OPEN, Assignment, _bounded_unserved, _circuit_open, _last_move_reason
+from lib.qa_lane_diagnosis import parse_utc
 from lib.qa_runner_policy import QaRunnerDecision, assignment_unit, decide_qa_runner
 from lib.role_router import KNOWN_HARNESSES, ROUTING_PATH, RoutingConfig, load_routing_yml
 from lib.routing_settings import live_routing
@@ -72,42 +75,144 @@ def _prediction(qa: QaConfig | None, decision: QaRunnerDecision | None) -> dict:
     }
 
 
-def _latest(connection: sqlite3.Connection, repo: str) -> dict[str, ReconciledJob | None] | None:
-    latest: dict[str, str] = {}
+@dataclass(frozen=True)
+class SnapshotJob:
+    job_id: str
+    state: str
+    created_at: float
+    kind: str
+    runner: str
+    assignment: Assignment | None
+    primary_run_id: str | None
+
+
+def _latest(connection: sqlite3.Connection, repo: str, ticket: str) -> SnapshotJob | None:
+    rows = connection.execute(
+        "SELECT id, detail, state, created_at, attempt, head FROM jobs "
+        "WHERE action = 'qa' AND lower(repo) = ? AND ticket_id = ? ORDER BY created_at DESC, rowid DESC",
+        (repo.lower(), ticket),
+    )
+    for job_id, raw, state, created, attempt, head in rows:
+        detail = job_detail.as_object(raw)
+        if not detail:
+            raise ValueError("missing QA job detail")
+        spilled = detail.get(job_detail.MARKER, [])
+        if not isinstance(spilled, list) or {"arm", "assignment", "runner"}.intersection(spilled):
+            raise ValueError("incomplete QA job detail")
+        if detail.get("arm", "primary") != "primary":
+            continue
+        assignment = Assignment.of(detail.get("assignment"))
+        runner = assignment.selected if assignment else detail.get("runner")
+        if runner not in QA_RUNNERS or ("assignment" in detail and not assignment):
+            raise ValueError("unknown QA runner")
+        if state == "queued" and "live" not in detail:
+            raise ValueError("missing QA plan")
+        head = head or detail.get("head")
+        kind = "retry" if attempt > 1 else "new"
+        if state == "queued" and attempt == 1 and head:
+            for _, previous_raw, _, _, _, previous_head in rows:
+                previous = job_detail.as_object(previous_raw)
+                if not previous or previous.get("arm", "primary") != "primary":
+                    continue
+                if (previous_head or previous.get("head")) == head:
+                    kind = "retry"
+                    break
+        run_id = detail.get("run_id") if detail.get("arm") == "primary" else None
+        return SnapshotJob(job_id, state, created, kind, runner, assignment, run_id if isinstance(run_id, str) else None)
+    return None
+
+
+def _utc(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _backoff(connection: sqlite3.Connection, runner: str, cutoff: float) -> dict:
     try:
-        jobs = {job.job_id: job for job in reconcile_assignments(connection).jobs}
-        rows = connection.execute(
-            "SELECT id, ticket_id, detail FROM jobs WHERE action = 'qa' AND lower(repo) = ? ORDER BY created_at, rowid",
-            (repo.lower(),),
-        ).fetchall()
-        for job_id, ticket_id, raw in rows:
-            if json.loads(job_detail.load_row(connection, job_id, raw) or "{}").get("arm", "primary") == "primary":
-                latest[str(ticket_id)] = job_id
-    except (ValueError, sqlite3.Error):
-        return None
-    return {ticket: jobs.get(job_id) for ticket, job_id in latest.items()}
+        row = connection.execute("SELECT until FROM qa_runner_backoff WHERE runner = ?", (runner,)).fetchone()
+        if row is None:
+            return {"backoff": "missing"}
+        until = row[0]
+        return {
+            "backoff": "active" if until > cutoff else "expired",
+            "remaining_seconds": max(0, until - cutoff), "until": _utc(until),
+        }
+    except (sqlite3.Error, TypeError, ValueError, OverflowError, OSError):
+        return {"backoff": "unknown"}
+
+
+def _queue(
+    connection: sqlite3.Connection, job: SnapshotJob | None, qa: QaConfig | None, repo: str, cutoff: float,
+) -> dict | str:
+    if job is None:
+        return "not observed"
+    if not isinstance(job.created_at, (float, int)) or not 0 <= job.created_at <= cutoff:
+        return "unknown"
+    if job.state != "queued":
+        return "not queued"
+    pause = _backoff(connection, job.runner, cutoff)
+    fallback = bool(job.assignment and job.assignment.fallbacks and qa and not qa.shootout)
+    if not job.assignment and qa and not qa.shootout and not qa.allocation and pause["backoff"] == "active":
+        order = tuple(runner.name for runner in qa.runners)
+        fallback = bool(
+            job.primary_run_id and len(order) == 2 and order[0] == job.runner and LOCAL_DOCKER_RUNNER not in order
+            and _circuit_open(connection, repo, job.runner)
+            and not connection.execute("SELECT 1 FROM qa_lanes WHERE run_id = ?", (job.primary_run_id,)).fetchone()
+        )
+    return {
+        "kind": job.kind, "age_seconds": cutoff - job.created_at,
+        "source": "persisted assignment" if job.assignment else "project order", "runner": job.runner,
+        "fallback_at_claim": fallback,
+        **pause,
+    }
 
 
 def _recorded(
-    latest: dict[str, ReconciledJob | None] | None, ticket: str, decision: QaRunnerDecision | None,
+    connection: sqlite3.Connection, job: SnapshotJob | None, decision: QaRunnerDecision | None,
 ) -> dict | str | None:
-    if latest is None:
-        return "unreadable"
-    job = latest.get(ticket)
-    if job is None:
+    if job is None or job.assignment is None:
         return None
+    try:
+        accepted = connection.execute(
+            "SELECT runner FROM qa_lanes WHERE job_id = ? AND agent_id IS NOT NULL AND agent_id != '' "
+            "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            (job.job_id,),
+        ).fetchone()
+        actual = accepted[0] if accepted else None
+        if actual is not None and actual not in QA_RUNNERS:
+            return "unreadable"
+        reason = _last_move_reason(connection, job.job_id, actual) if actual and actual != job.runner else None
+        if job.state == "running" or connection.execute(
+            "SELECT 1 FROM qa_lanes WHERE job_id = ? AND state IN (?, ?)", (job.job_id, *OPEN),
+        ).fetchone():
+            state = "active"
+        elif job.state in ("done", "failed", "cancelled") or connection.execute(
+            "SELECT 1 FROM qa_runs WHERE job_id = ? AND state IN ('reported', 'cancelled', 'stale')", (job.job_id,),
+        ).fetchone():
+            state = "terminal"
+        else:
+            event = connection.execute(
+                "SELECT event, detail FROM job_events WHERE job_id = ? "
+                "AND event IN ('qa-unserved', 'qa-runner-moved', 'qa-requeued') ORDER BY id DESC LIMIT 1",
+                (job.job_id,),
+            ).fetchone()
+            unserved = event and event[0] == "qa-unserved" and _bounded_unserved(event[1])
+            state = "unserved" if job.state == "queued" and unserved else "unreconciled"
+    except (sqlite3.Error, TypeError, ValueError):
+        return "unreadable"
     return {
-        "assigned": job.assigned, "actual": job.actual, "reason": job.move_reason, "state": job.state,
-        "same_policy": decision is not None and decision.assignment_id == job.assignment_id,
+        "assigned": job.runner, "actual": actual, "reason": reason, "state": state,
+        "same_policy": decision is not None and decision.assignment_id == job.assignment.assignment_id,
     }
 
 
 def explain(
     qa: QaConfig | None, routing: RoutingConfig, connection: sqlite3.Connection, repo: str, tickets: list[str],
-    policy_findings: tuple[str, ...] = (),
+    policy_findings: tuple[str, ...] = (), *, as_of: float | None = None,
 ) -> dict:
     _, table = live_routing(connection, routing)
     requested = {entry.harness: round(entry.share * 100) for entry in table.qa if entry.harness in KNOWN_HARNESSES}
+    decisions: list[QaRunnerDecision | None]
+    error: str | None
     if policy_findings:
         decisions, error = [None] * len(tickets), "qa-allocation:config"
     else:
@@ -117,8 +222,20 @@ def explain(
         policy = "invalid"
     elif qa and qa.allocation:
         policy = f"qa.allocation r{qa.allocation.revision}"
-    latest = _latest(connection, repo)
-    return {
+    entries = []
+    for ticket, decision in zip(tickets, decisions):
+        entry: dict = {"prediction": _prediction(qa, decision)}
+        try:
+            job = _latest(connection, repo, ticket)
+            entry["recorded"] = _recorded(connection, job, decision)
+            if as_of is not None:
+                entry["queue"] = _queue(connection, job, qa, repo, as_of)
+        except (ValueError, TypeError, sqlite3.Error):
+            entry["recorded"] = "unreadable"
+            if as_of is not None:
+                entry["queue"] = "unreadable"
+        entries.append(entry)
+    report = {
         "requested": {"source": f"routing v{table.version}" if requested else "defaults", "percent": requested},
         "policy": policy,
         "policy_error": error,
@@ -126,11 +243,12 @@ def explain(
         "blocking": qa.gate if qa else "disabled",
         "note": "The saved QA shares do not select the cloud QA runner.",
         "runners": _runners(qa, allocated=error is None),
-        "tickets": [
-            {"prediction": _prediction(qa, decision), "recorded": _recorded(latest, ticket, decision)}
-            for ticket, decision in zip(tickets, decisions)
-        ],
+        "tickets": entries,
     }
+    if as_of is not None:
+        report["as_of"] = _utc(as_of)
+        report["queue_note"] = "runner-wide backoff | cause and fallback availability unknown"
+    return report
 
 
 def _recorded_text(recorded: dict | str | None) -> str:
@@ -140,6 +258,18 @@ def _recorded_text(recorded: dict | str | None) -> str:
         f"assigned {recorded['assigned']} | actual {recorded['actual'] or 'not observed'}"
         f" | reason {recorded['reason'] or 'none'} | state {recorded['state']}"
         f" | same policy: {'yes' if recorded['same_policy'] else 'no'}"
+    )
+
+
+def _queue_text(queue: dict | str) -> str:
+    if isinstance(queue, str):
+        return queue
+    pause = f"{queue['runner']} backoff {queue['backoff']}"
+    if queue["backoff"] == "active":
+        pause = f"{queue['runner']} paused for {queue['remaining_seconds']:g}s until {queue['until']}"
+    return (
+        f"queued {queue['kind']} ({queue['source']}) | age {queue['age_seconds']:g}s | {pause}"
+        f" | fallback at claim: {'possible' if queue['fallback_at_claim'] else 'no'}"
     )
 
 
@@ -158,11 +288,15 @@ def _text(report: dict) -> str:
         name = row["runner"] or row["harness"]
         model = f" (model {row['model']})" if row["position"] else ""
         lines.append(f"{prefix}{name}: {row['eligibility']}{model}")
+    if "as_of" in report:
+        lines.append(f"Queue as of {report['as_of']} | {report['queue_note']}")
     for index, ticket in enumerate(report["tickets"], 1):
         prediction = ticket["prediction"]
         fallbacks = ", ".join(prediction["fallbacks"]) or "none"
         lines.append(f"Ticket {index} predicted primary: {prediction['primary'] or 'none'} | fallbacks: {fallbacks}")
         lines.append(f"Ticket {index} recorded: {_recorded_text(ticket['recorded'])}")
+        if "queue" in ticket:
+            lines.append(f"Ticket {index} queue: {_queue_text(ticket['queue'])}")
     return "\n".join(lines)
 
 
@@ -205,16 +339,21 @@ def _snapshot(path: Path) -> sqlite3.Connection:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Explain new QA runner assignments offline from trusted config.")
+    parser = argparse.ArgumentParser(description="Explain QA runner assignments and queue waits offline.")
     parser.add_argument("--factory-md", type=Path, required=True)
     parser.add_argument("--routing", type=Path, default=ROOT / ROUTING_PATH)
     parser.add_argument("--db", type=Path, required=True, help="Standalone SQLite snapshot, never the worker database")
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--ticket", required=True, action="append", help="Repeat for up to 20 new tickets")
+    parser.add_argument("--ticket", required=True, action="append", help="Repeat for up to 20 tickets")
+    parser.add_argument("--as-of", help="Explain the snapshot queue at this UTC ISO-8601 cutoff")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
     if len(args.ticket) > 20:
         parser.error("at most 20 tickets")
+    try:
+        as_of = parse_utc(args.as_of).timestamp() if args.as_of is not None else None
+    except ValueError:
+        parser.error("expected a UTC ISO-8601 cutoff")
     try:
         for ticket in args.ticket:
             assignment_unit(args.repo, ticket)
@@ -233,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with closing(_snapshot(args.db)) as connection:
             connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
-            report = explain(factory.qa, routing, connection, args.repo, args.ticket, policy_findings)
+            report = explain(factory.qa, routing, connection, args.repo, args.ticket, policy_findings, as_of=as_of)
     except SnapshotError as exc:
         parser.error(str(exc))
     except (OSError, sqlite3.Error):

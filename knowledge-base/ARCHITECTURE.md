@@ -99,7 +99,16 @@ provider served each lane after a [fallback](../tests/test_qa_cloud.py).
 every assigned primary QA job in exactly one of terminal, active, explicit unserved or
 unreconciled, and counts retries and base-check lanes apart from new assignments
 ([tested](../tests/test_qa_cloud.py)).
-Without allocation the first configured runner stays primary.
+Without allocation the first configured runner stays primary. During a project’s
+active circuit cooldown, the [worker](../lib/qa_cloud.py) can claim a queued primary
+on its configured second cloud runner if eligible. This keeps fresh jobs moving
+without moving accepted lanes or changing shootouts. Once backoff expires, normal
+claims probe the first runner again ([coverage](../tests/test_qa_cloud.py)).
+Automatic environment retries carry the saved selection. When an operator
+explicitly [resumes a blocked cycle](../tests/test_dispatch_qa.py) after the
+two cloud runners swap order, the new cycle uses the current first runner
+if the previous run used its specified runner. This leaves persisted allocations,
+shootouts, held reruns and previously served lanes unchanged.
 
 [Mixed QA staging](../docs/architecture/qa-mixed-policy.md) combines a saved routing
 snapshot with an explicit project opt-in for an in-memory preview. A missing provider
@@ -109,6 +118,13 @@ blocks the proposal and a later save invalidates it. For each policy version, th
 heads of one ticket as a single observation. Dispatch still uses the project configuration.
 
 ## Manual QA trials
+
+The [readiness checks](../lib/qa_trial_readiness.py) use the supplied environment
+and optional queue database path to exclude production state from each arm.
+The local demonstration claims a fresh evidence directory before writing fixtures.
+Pair validation checks the recorded freshness flag because a successful run has
+already populated that directory. The [isolation tests](../tests/test_qa_trial_readiness.py)
+cover symlink aliases, repeated runs and failed reset stages.
 
 The [trial ledger](../lib/qa_trial_limits.py) tracks manual trials separately
 from QA routing. If an arm ID arrives after a stop, `record_started` invalidates
