@@ -1,0 +1,196 @@
+"""Bind a frozen QA lane snapshot to each attempt's private progress and observation records.
+
+Read-only: reads a qa_lanes export or SQLite snapshot plus the qa-progress tree
+and writes nothing. Reports carry no lane ids, run ids, paths or raw errors.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Literal, get_args
+
+from lib.qa_lane_diagnosis import DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS, load_observations, load_observations_from_db
+from lib.qa_lane_progress import (
+    Attempt,
+    LaneProgress,
+    ObservationRecord,
+    ProgressRecorder,
+    _parse_observation,
+    _parse_payload,
+)
+from lib.qa_stage_budget import BudgetPolicy
+from lib.qa_stage_clock import _latest_stamp
+
+InputStatus = Literal["bound", "missing-input", "incompatible-input"]
+InputReason = Literal[
+    "lane-identity-unreadable",
+    "lane-identity-conflict",
+    "lane-after-snapshot",
+    "progress-missing",
+    "progress-unreadable",
+    "progress-attempt-mismatch",
+    "observation-missing",
+    "observation-unreadable",
+    "observation-attempt-mismatch",
+    "record-after-snapshot",
+]
+
+
+@dataclass(frozen=True)
+class WatchInput:
+    attempt: Attempt | None
+    lane_role: str | None
+    status: InputStatus
+    reason: InputReason | None = None
+    progress: LaneProgress | None = None
+    record: ObservationRecord | None = None
+
+    def report(self, ordinal: int) -> dict[str, object]:
+        return {
+            "ordinal": ordinal,
+            "attempt": None if self.attempt is None else self.attempt.attempt,
+            "runner": None if self.attempt is None else self.attempt.runner,
+            "lane_role": self.lane_role,
+            "reached": None if self.progress is None or self.progress.reached is None else self.progress.reached.name,
+            "status": self.status,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class WatchInputs:
+    cutoff: float
+    snapshot_at: float
+    policy: BudgetPolicy
+    rows: tuple[WatchInput, ...]
+
+    def report(self) -> dict[str, object]:
+        statuses = [row.status for row in self.rows]
+        return {
+            "cutoff": self.cutoff,
+            "snapshot_at": self.snapshot_at,
+            "policy": self.policy.identity(),
+            "counts": {"rows": len(statuses), **{status: statuses.count(status) for status in get_args(InputStatus)}},
+            "rows": [row.report(ordinal) for ordinal, row in enumerate(self.rows, start=1)],
+        }
+
+
+def load_watch_inputs(
+    *,
+    project: str,
+    progress: Path,
+    cutoff: datetime,
+    snapshot_at: datetime,
+    policy: BudgetPolicy,
+    observations: Path | None = None,
+    db: Path | None = None,
+) -> WatchInputs:
+    if (observations is None) == (db is None):
+        raise ValueError("read exactly one of an observations export or a database snapshot")
+    if snapshot_at > cutoff:
+        raise ValueError("snapshot is later than the cutoff")
+    lanes = (
+        load_observations(observations)
+        if observations is not None
+        else load_observations_from_db(db, repo=project, until=snapshot_at)
+    )
+    snapshot = snapshot_at.timestamp()
+    recorder = ProgressRecorder(progress)
+    rows = tuple(
+        _bind(recorder, attempt, roles, started, snapshot)
+        for attempt, roles, started in _attempts(lanes, project)
+    )
+    return WatchInputs(cutoff.timestamp(), snapshot, policy, rows)
+
+
+def _attempts(
+    lanes: Iterable[Mapping[str, object]], project: str,
+) -> list[tuple[Attempt | None, set[object], float | None]]:
+    grouped: dict[object, tuple[Attempt | None, set[object], list[float]]] = {}
+    for index, lane in enumerate(lanes):
+        if str(lane.get("repo", "")).lower() != project.lower():
+            continue
+        attempt = _attempt(lane)
+        _, roles, starts = grouped.setdefault(attempt or index, (attempt, set(), []))
+        roles.add(lane.get("kind"))
+        started = lane.get("started_at")
+        if isinstance(started, (int, float)) and not isinstance(started, bool):
+            starts.append(float(started))
+    found = [(attempt, roles, min(starts, default=None)) for attempt, roles, starts in grouped.values()]
+    return sorted(found, key=lambda item: (
+        item[2] is None,
+        item[2] or 0.0,
+        ("", "", 0, "") if item[0] is None else (item[0].lane_id, item[0].run_id, item[0].attempt, item[0].runner),
+    ))
+
+
+def _attempt(lane: Mapping[str, object]) -> Attempt | None:
+    lane_id, run_id, number, runner = (lane.get(key) for key in ("lane_id", "run_id", "attempt", "runner"))
+    if not all(isinstance(value, str) and value for value in (lane_id, run_id, runner)):
+        return None
+    if type(number) is not int or number < 1:
+        return None
+    return Attempt(lane_id, run_id, number, runner)
+
+
+def _bind(
+    recorder: ProgressRecorder,
+    attempt: Attempt | None,
+    roles: set[object],
+    started: float | None,
+    snapshot: float,
+) -> WatchInput:
+    if attempt is None:
+        return WatchInput(None, None, "incompatible-input", "lane-identity-unreadable")
+    if len(roles) != 1 or not isinstance(role := next(iter(roles)), str):
+        return WatchInput(attempt, None, "incompatible-input", "lane-identity-conflict")
+    if started is not None and started > snapshot:
+        return WatchInput(attempt, role, "incompatible-input", "lane-after-snapshot")
+
+    progress = _read(recorder.path_for(attempt), attempt, "progress", _progress)
+    if isinstance(progress, str):
+        return WatchInput(attempt, role, _status(progress), progress)
+    record = _read(recorder.observation_path(attempt), attempt, "observation", _parse_observation)
+    if isinstance(record, str) and record != "observation-missing":
+        return WatchInput(attempt, role, "incompatible-input", record)
+    known = ObservationRecord(attempt, first_gap_at="unknown:not-recorded") if isinstance(record, str) else record
+    if _latest_stamp(progress, known) > snapshot:
+        return WatchInput(attempt, role, "incompatible-input", "record-after-snapshot")
+    if isinstance(record, str):
+        return WatchInput(attempt, role, "missing-input", record, progress, known)
+    return WatchInput(attempt, role, "bound", None, progress, record)
+
+
+def _progress(raw: object, attempt: Attempt) -> LaneProgress:
+    observable = attempt.runner in DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS
+    parsed, error = _parse_payload(raw, attempt, activity_observable=observable)
+    if parsed is None:
+        raise ValueError(error)
+    return parsed
+
+
+def _read(path: Path, attempt: Attempt, kind: str, parse):
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return f"{kind}-missing"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return f"{kind}-unreadable"
+    if not isinstance(raw, dict):
+        return f"{kind}-unreadable"
+    if (raw.get("lane_id"), raw.get("run_id"), raw.get("attempt"), raw.get("runner")) != (
+        attempt.lane_id, attempt.run_id, attempt.attempt, attempt.runner,
+    ) or type(raw.get("attempt")) is not int:
+        return f"{kind}-attempt-mismatch"
+    try:
+        return parse(raw, attempt)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return f"{kind}-unreadable"
+
+
+def _status(reason: str) -> InputStatus:
+    return "missing-input" if reason.endswith("-missing") else "incompatible-input"
