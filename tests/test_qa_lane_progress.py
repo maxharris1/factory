@@ -4253,3 +4253,186 @@ def test_offline_diagnosis_reads_a_progress_file_with_the_new_keys(tmp_path: Pat
         loaded = ProgressRecorder(tmp_path).load(attempt)
         assert loaded.reached is Milestone.RUNNER_ACCEPTED
         assert "https://x" not in repr(loaded)
+
+
+_HEARTBEAT_READS = get_args(qa_lane_progress.HeartbeatRead)
+
+
+def _heartbeat_file(root: Path, attempt: Attempt) -> Path:
+    return root / "heartbeat" / f"{attempt.lane_id}-{attempt.attempt}.json"
+
+
+def test_heartbeat_offer_is_unknown_when_missing_or_invalid_and_reads_never_set_it(tmp_path: Path) -> None:
+    attempt = _attempt()
+    logs: list[str] = []
+    recorder = ProgressRecorder(tmp_path, log=logs.append)
+
+    fresh = recorder.load_heartbeat(attempt)
+    assert fresh == qa_lane_progress.HeartbeatRecord(attempt)
+    assert (fresh.offer, qa_lane_progress.heartbeat_channel(fresh), dict(fresh.counts)) == ("unknown", "no-read", {})
+    assert not _heartbeat_file(tmp_path, attempt).exists() and logs == []
+
+    for offer in get_args(qa_lane_progress.HeartbeatOffer):
+        recorder.record_heartbeat_offer(attempt, offer)
+        assert ProgressRecorder(tmp_path).load_heartbeat(attempt).offer == offer
+    assert recorder.heartbeat_path(attempt) == tmp_path / "heartbeat" / "lane-1-1.json"
+    assert _heartbeat_file(tmp_path, attempt).is_file()
+
+    recorder.record_heartbeat_offer(attempt, "requested")
+    stored = _heartbeat_file(tmp_path, attempt).read_bytes()
+    with pytest.raises(ValueError):
+        recorder.record_heartbeat_offer(attempt, "delivered")
+    assert _heartbeat_file(tmp_path, attempt).read_bytes() == stored
+
+    for now, outcome in enumerate(_HEARTBEAT_READS, start=40):
+        assert recorder.record_heartbeat_read(attempt, float(now), outcome).offer == "requested"
+    assert ProgressRecorder(tmp_path).load_heartbeat(attempt).offer == "requested"
+
+    unoffered = _attempt(attempt=2)
+    for now, outcome in enumerate(_HEARTBEAT_READS, start=40):
+        assert recorder.record_heartbeat_read(unoffered, float(now), outcome).offer == "unknown"
+
+    before = recorder.load_heartbeat(attempt)
+    rerecorded = recorder.record_heartbeat_offer(attempt, "omitted:brief-size")
+    assert rerecorded == dataclasses.replace(before, offer="omitted:brief-size")
+
+    path = _heartbeat_file(tmp_path, attempt)
+    bogus = json.loads(path.read_text(encoding="utf-8"))
+    bogus["offer"] = "bogus"
+    for garbled in ("{not json", json.dumps(bogus)):
+        path.write_text(garbled, encoding="utf-8")
+        logs.clear()
+        loaded = recorder.load_heartbeat(attempt)
+        assert loaded == qa_lane_progress.HeartbeatRecord(attempt)
+        assert logs == ["qa progress: ignoring invalid heartbeat record for lane-1 attempt 1"]
+
+
+@pytest.mark.parametrize("outcome", _HEARTBEAT_READS)
+def test_fold_heartbeat_read_classifies_each_outcome(tmp_path: Path, outcome: str) -> None:
+    attempt = _attempt()
+    fresh = qa_lane_progress.HeartbeatRecord(attempt)
+    channels = {qa_lane_progress.heartbeat_channel(fresh)}
+    for each in _HEARTBEAT_READS:
+        channels.add(qa_lane_progress.heartbeat_channel(qa_lane_progress.fold_heartbeat_read(fresh, 40.0, each)))
+    assert channels == set(get_args(qa_lane_progress.HeartbeatChannel)) and len(channels) == 5
+
+    folded = qa_lane_progress.fold_heartbeat_read(fresh, 40.0, outcome)
+    assert qa_lane_progress.heartbeat_channel(folded) == outcome
+    assert dict(folded.counts) == {outcome: 1}
+    if outcome == "valid":
+        assert (folded.first_seen_at, folded.first_miss_at) == (40.0, None)
+    else:
+        assert (folded.first_seen_at, folded.first_miss_at) == (None, 40.0)
+        assert "valid" not in folded.counts
+
+    recorder = ProgressRecorder(tmp_path)
+    recorder.record(attempt, Milestone.CHECKOUT_DONE, 34.0)
+    recorder.fold_observation(attempt, 35.0, qa_lane_progress.ReadTally())
+    before = (
+        recorder.path_for(attempt).read_bytes(),
+        recorder.observation_path(attempt).read_bytes(),
+        recorder.load(attempt),
+        recorder.load_observation(attempt),
+    )
+    assert recorder.record_heartbeat_read(attempt, 40.0, outcome) == folded
+    after = (
+        recorder.path_for(attempt).read_bytes(),
+        recorder.observation_path(attempt).read_bytes(),
+        recorder.load(attempt),
+        recorder.load_observation(attempt),
+    )
+    assert after == before
+
+    with pytest.raises(ValueError):
+        qa_lane_progress.fold_heartbeat_read(fresh, 40.0, "timeout")
+
+
+def test_heartbeat_record_reloads_per_attempt_from_a_new_recorder(tmp_path: Path) -> None:
+    attempt = _attempt()
+    record = ProgressRecorder(tmp_path).record_heartbeat_read(attempt, 34.0, "absent")
+    assert (record.first_miss_at, record.first_seen_at) == (34.0, None)
+    record = ProgressRecorder(tmp_path).record_heartbeat_read(attempt, 140.0, "valid")
+    assert (record.first_miss_at, record.first_seen_at) == (34.0, 140.0)
+    record = ProgressRecorder(tmp_path).record_heartbeat_read(attempt, 170.0, "valid")
+    assert (record.first_seen_at, record.counts["valid"]) == (140.0, 2)
+    record = ProgressRecorder(tmp_path).record_heartbeat_read(attempt, 200.0, "read-failed")
+    assert qa_lane_progress.heartbeat_channel(record) == "read-failed"
+    assert (record.first_seen_at, record.first_miss_at, record.counts["valid"]) == (140.0, 34.0, 2)
+    assert ProgressRecorder(tmp_path).load_heartbeat(attempt) == record
+
+    first_bytes = _heartbeat_file(tmp_path, attempt).read_bytes()
+    for other in (_attempt(attempt=2), _attempt(lane_id="lane-2")):
+        isolated = ProgressRecorder(tmp_path).record_heartbeat_read(other, 50.0, "absent")
+        assert (isolated.offer, dict(isolated.counts), isolated.first_seen_at) == ("unknown", {"absent": 1}, None)
+        assert _heartbeat_file(tmp_path, other).is_file()
+        assert ProgressRecorder(tmp_path).load_heartbeat(other) == isolated
+    assert _heartbeat_file(tmp_path, attempt).read_bytes() == first_bytes
+    assert ProgressRecorder(tmp_path).load_heartbeat(attempt) == record
+
+
+_HEARTBEAT_CANARY = "Traceback /home/secret/token=abc"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda raw: raw.__setitem__("error", _HEARTBEAT_CANARY),
+        lambda raw: raw["counts"].__setitem__(_HEARTBEAT_CANARY, 1),
+        lambda raw: raw["last_read"].__setitem__("error", _HEARTBEAT_CANARY),
+        lambda raw: raw.__setitem__("offer", _HEARTBEAT_CANARY),
+        lambda raw: raw["last_read"].__setitem__("outcome", _HEARTBEAT_CANARY),
+        lambda raw: raw["counts"].__setitem__("valid", qa_lane_progress.COUNT_CAP + 1),
+        lambda raw: raw["counts"].__setitem__("absent", -1),
+        lambda raw: raw["counts"].__setitem__("absent", True),
+        lambda raw: raw.__setitem__("first_seen_at", float("nan")),
+        lambda raw: raw.__setitem__("first_seen_at", float("inf")),
+        lambda raw: raw.__setitem__("first_seen_at", _HEARTBEAT_CANARY),
+        lambda raw: raw.__setitem__("schema", True),
+        lambda raw: raw.__setitem__("schema", 2),
+        lambda raw: raw.__setitem__("run_id", "run-2"),
+        lambda raw: raw.__setitem__("runner", "claude-cloud"),
+        lambda raw: raw.__setitem__("attempt", 2),
+        lambda raw: raw.__setitem__("counts", [_HEARTBEAT_CANARY]),
+        lambda raw: raw.__setitem__("first_seen_at", None),
+        lambda raw: raw.__setitem__("last_read", None),
+        lambda raw: raw.pop("first_miss_at"),
+    ],
+)
+def test_heartbeat_record_rejects_unknown_keys_values_and_overflow(tmp_path: Path, mutate: Any) -> None:
+    attempt = _attempt()
+    logs: list[str] = []
+    recorder = ProgressRecorder(tmp_path, log=logs.append)
+    before = (load_progress(tmp_path), readiness._count_unavailable_progress(tmp_path))
+    recorder.record_heartbeat_offer(attempt, "requested")
+    recorder.record_heartbeat_read(attempt, 34.0, "absent")
+    saved = recorder.record_heartbeat_read(attempt, 140.0, "valid")
+    assert (load_progress(tmp_path), readiness._count_unavailable_progress(tmp_path)) == before
+
+    path = _heartbeat_file(tmp_path, attempt)
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert set(stored) == qa_lane_progress.HEARTBEAT_KEYS
+    assert set(stored["last_read"]) == qa_lane_progress.HEARTBEAT_LAST_READ_KEYS
+    assert set(stored["counts"]) <= qa_lane_progress.HEARTBEAT_COUNT_KEYS
+    enums = set(get_args(qa_lane_progress.HeartbeatOffer)) | set(_HEARTBEAT_READS)
+    leaves = dict(stored)
+    assert {leaves.pop(key) for key in ("lane_id", "run_id", "runner")} == {"lane-1", "run-1", "cursor-cloud"}
+    for leaf in _leaves(leaves):
+        assert leaf is None or (isinstance(leaf, (int, float)) and not isinstance(leaf, bool)) or leaf in enums, leaf
+    assert ProgressRecorder(tmp_path).load_heartbeat(attempt) == saved and logs == []
+
+    mutate(stored)
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    assert recorder.load_heartbeat(attempt) == qa_lane_progress.HeartbeatRecord(attempt)
+    assert logs == ["qa progress: ignoring invalid heartbeat record for lane-1 attempt 1"]
+    assert not any(_HEARTBEAT_CANARY in line for line in logs)
+
+
+def test_heartbeat_counts_saturate_and_reload(tmp_path: Path) -> None:
+    attempt = _attempt()
+    record = qa_lane_progress.HeartbeatRecord(attempt)
+    for now in range(qa_lane_progress.COUNT_CAP + 5):
+        record = qa_lane_progress.fold_heartbeat_read(record, float(now), "valid")
+    assert (record.counts["valid"], record.first_seen_at) == (qa_lane_progress.COUNT_CAP, 0.0)
+    recorder = ProgressRecorder(tmp_path)
+    recorder._write(recorder.heartbeat_path(attempt), qa_lane_progress._serialize_heartbeat(record))
+    assert ProgressRecorder(tmp_path).load_heartbeat(attempt) == record
