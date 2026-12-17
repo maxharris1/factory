@@ -13,6 +13,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, get_args
 
+from lib.qa_storage import UPLOAD_OUTCOMES, UPLOAD_TARGETS, Heartbeat
+
 _LOGGER = logging.getLogger(__name__)
 
 Stage = Literal[
@@ -97,6 +99,11 @@ STOP_KEYS: frozenset[str] = frozenset({"stop_reply", "stop_observed_at"})
 _STOP_SERIALIZED_KEYS: frozenset[str] = SERIALIZED_KEYS | STOP_KEYS
 _POOL_MEMBER_STOP_KEYS: frozenset[str] = _POOL_MEMBER_KEYS | STOP_KEYS
 POOL_MEMBER = re.compile(r"^[0-9a-f]{10}\.[0-9a-f]{10}$")
+START_KEYS: frozenset[str] = frozenset({"heartbeat_at", "uploads", "provider_state", "provider_state_at"})
+
+ProviderStateName = Literal["queued", "running", "finished", "failed", "not-started"]
+PROVIDER_STATES: tuple[ProviderStateName, ...] = get_args(ProviderStateName)
+StartClass = Literal["never-started", "start-unconfirmed", "started-then-stalled", "started"]
 
 _OBSERVER_PRIORITY: Mapping[ObserverState | None, int] = MappingProxyType({
     "available": 0,
@@ -155,6 +162,35 @@ class LateObservation:
 
 
 @dataclass(frozen=True)
+class ProviderState:
+    state: ProviderStateName
+    observed_at: float
+
+    def __post_init__(self) -> None:
+        if self.state not in PROVIDER_STATES:
+            raise ValueError("invalid provider state")
+        object.__setattr__(self, "observed_at", _finite_float(self.observed_at))
+
+
+def provider_state(state: object, observed_at: object) -> ProviderState | None:
+    try:
+        return ProviderState(state, observed_at)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class Upload:
+    at: float
+    outcome: str
+
+    def __post_init__(self) -> None:
+        if self.outcome not in UPLOAD_OUTCOMES:
+            raise ValueError("invalid upload outcome")
+        object.__setattr__(self, "at", _finite_float(self.at))
+
+
+@dataclass(frozen=True)
 class LaneProgress:
     attempt: Attempt
     reached: Milestone | None = None
@@ -164,6 +200,9 @@ class LaneProgress:
     pool_member: str | None = None
     stop: StopReply | None = None
     launch_failure: LaunchFailureClass | None = None
+    heartbeat_at: float | None = None
+    uploads: Mapping[str, Upload] = field(default_factory=lambda: MappingProxyType({}))
+    provider: ProviderState | None = None
 
     def __post_init__(self) -> None:
         if self.observer not in _OBSERVER_PRIORITY:
@@ -175,6 +214,15 @@ class LaneProgress:
         if not isinstance(self.observed, MappingProxyType):
             object.__setattr__(self, "observed", MappingProxyType(dict(self.observed)))
         object.__setattr__(self, "pool_member", _sanitize_pool_member(self.pool_member))
+        object.__setattr__(self, "heartbeat_at", _optional_float(self.heartbeat_at))
+        if not set(self.uploads) <= set(UPLOAD_TARGETS) or not all(
+            isinstance(upload, Upload) for upload in self.uploads.values()
+        ):
+            raise ValueError("invalid uploads")
+        if not isinstance(self.uploads, MappingProxyType):
+            object.__setattr__(self, "uploads", MappingProxyType(dict(self.uploads)))
+        if self.provider is not None and not isinstance(self.provider, ProviderState):
+            raise ValueError(f"invalid provider state: {self.provider!r}")
 
 
 @dataclass(frozen=True)
@@ -263,6 +311,7 @@ def parse_observer_field(raw: Mapping[str, object]) -> tuple[ObserverState | Non
         if not isinstance(failure, str) or failure not in LAUNCH_FAILURE_PHASE:
             return None, "invalid launch failure class"
         keys.remove("launch_failure")
+    keys -= START_KEYS
     if keys in (SERIALIZED_KEYS, _POOL_MEMBER_KEYS, _STOP_SERIALIZED_KEYS, _POOL_MEMBER_STOP_KEYS):
         if not isinstance(raw["activity_observable"], bool):
             return None, "invalid activity observability"
@@ -326,6 +375,31 @@ def observe_stop_reply(
     if reply.reply_class == existing.reply_class and (repeat or reply.observed_at <= existing.observed_at):
         return progress
     return replace(progress, stop=reply)
+
+
+def observe_heartbeat(progress: LaneProgress, attempt: Attempt, heartbeat: Heartbeat) -> LaneProgress:
+    if attempt != progress.attempt:
+        return progress
+    times = [float(at) for at in heartbeat.started] + [float(item.at) for item in heartbeat.attempts]
+    if progress.heartbeat_at is not None:
+        times.append(progress.heartbeat_at)
+    uploads = dict(progress.uploads)
+    for item in heartbeat.attempts:
+        current = uploads.get(item.target)
+        if current is None or item.at > current.at:
+            uploads[item.target] = Upload(item.at, item.outcome)
+    return replace(progress, heartbeat_at=max(times, default=None), uploads=uploads)
+
+
+def start_class(progress: LaneProgress) -> StartClass:
+    reached = progress.reached
+    if progress.heartbeat_at is not None or progress.uploads or (
+        reached is not None and reached >= Milestone.FIRST_ACTIVITY
+    ):
+        return "started" if reached is not None and reached >= Milestone.CHECKPOINT else "started-then-stalled"
+    if progress.provider is not None and progress.provider.state == "not-started":
+        return "never-started"
+    return "start-unconfirmed"
 
 
 def _interval(progress: LaneProgress, start: Milestone, end: Milestone) -> IntervalValue:
@@ -472,7 +546,35 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
     if progress.stop is not None:
         payload["stop_reply"] = progress.stop.reply_class
         payload["stop_observed_at"] = progress.stop.observed_at
+    if progress.heartbeat_at is not None:
+        payload["heartbeat_at"] = progress.heartbeat_at
+    if progress.uploads:
+        payload["uploads"] = {target: asdict(upload) for target, upload in sorted(progress.uploads.items())}
+    if progress.provider is not None:
+        payload["provider_state"] = progress.provider.state
+        payload["provider_state_at"] = progress.provider.observed_at
     return payload
+
+
+def _parse_heartbeat_at(raw: Mapping[str, object]) -> float | None:
+    try:
+        return _optional_float(raw.get("heartbeat_at"))
+    except ValueError:
+        return None
+
+
+def _parse_uploads(raw: object) -> dict[str, Upload]:
+    if not isinstance(raw, dict):
+        return {}
+    uploads: dict[str, Upload] = {}
+    for target, item in raw.items():
+        if target not in UPLOAD_TARGETS or not isinstance(item, dict) or set(item) != {"at", "outcome"}:
+            continue
+        try:
+            uploads[target] = Upload(item["at"], item["outcome"])
+        except ValueError:
+            continue
+    return uploads
 
 
 def _parse_payload(
@@ -536,6 +638,9 @@ def _parse_payload(
             pool_member=_sanitize_pool_member(raw.get("pool_member")),
             stop=stop,
             launch_failure=raw.get("launch_failure"),
+            heartbeat_at=_parse_heartbeat_at(raw),
+            uploads=_parse_uploads(raw.get("uploads")),
+            provider=provider_state(raw.get("provider_state"), raw.get("provider_state_at")),
         ),
         None,
     )
@@ -776,6 +881,9 @@ def _changed(disk: LaneProgress | None, updated: LaneProgress) -> bool:
         or updated.pool_member != disk.pool_member
         or updated.stop != disk.stop
         or updated.launch_failure != disk.launch_failure
+        or updated.heartbeat_at != disk.heartbeat_at
+        or updated.uploads != disk.uploads
+        or updated.provider != disk.provider
     )
 
 
@@ -1029,6 +1137,71 @@ class ProgressRecorder:
             agent_id=agent_id,
         )
         updated = observe_stop_reply(seeded, attempt, reply, repeat=repeat)
+        if _changed(disk, updated):
+            self.save(updated)
+        return updated
+
+    def record_heartbeat(
+        self,
+        attempt: Attempt,
+        heartbeat: Heartbeat,
+        *,
+        activity_observable: bool = True,
+        observer: ObserverState | None = "available",
+        launch_called_at: float | None = None,
+        started_at: float | None = None,
+        agent_id: str | None = None,
+    ) -> LaneProgress:
+        if not isinstance(heartbeat, Heartbeat):
+            raise TypeError(f"expected Heartbeat, got {type(heartbeat).__name__}")
+        return self._update(
+            attempt,
+            lambda progress: observe_heartbeat(progress, attempt, heartbeat),
+            activity_observable=activity_observable,
+            observer=observer,
+            launch_called_at=launch_called_at,
+            started_at=started_at,
+            agent_id=agent_id,
+        )
+
+    def record_provider_state(
+        self,
+        attempt: Attempt,
+        reading: ProviderState,
+        *,
+        activity_observable: bool = True,
+        observer: ObserverState | None = "available",
+        launch_called_at: float | None = None,
+        started_at: float | None = None,
+        agent_id: str | None = None,
+    ) -> LaneProgress:
+        if not isinstance(reading, ProviderState):
+            raise TypeError(f"expected ProviderState, got {type(reading).__name__}")
+        return self._update(
+            attempt,
+            lambda progress: replace(progress, provider=reading),
+            activity_observable=activity_observable,
+            observer=observer,
+            launch_called_at=launch_called_at,
+            started_at=started_at,
+            agent_id=agent_id,
+        )
+
+    def _update(
+        self,
+        attempt: Attempt,
+        change: Callable[[LaneProgress], LaneProgress],
+        *,
+        activity_observable: bool,
+        observer: ObserverState | None,
+        launch_called_at: float | None,
+        started_at: float | None,
+        agent_id: str | None,
+    ) -> LaneProgress:
+        disk, base = self._prepare_base(attempt, activity_observable=activity_observable, observer=observer)
+        updated = change(
+            _fold_seeds(base, launch_called_at=launch_called_at, started_at=started_at, agent_id=agent_id)
+        )
         if _changed(disk, updated):
             self.save(updated)
         return updated
