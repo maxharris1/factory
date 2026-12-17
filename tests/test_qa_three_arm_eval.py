@@ -1145,3 +1145,148 @@ def test_rejects_invalid_frozen_criteria(edit, message):
     edit(raw["criteria"])
     with pytest.raises(ValueError, match=message):
         three_arm.cohort_from_mapping(raw)
+
+
+def _enumerated_coverage(total, per_arm, shares):
+    from fractions import Fraction
+    exact = [Fraction(share).limit_denominator(1000) for share in shares]
+    coverage = Fraction(0)
+    for first in range(per_arm, total + 1):
+        for second in range(per_arm, total - first + 1):
+            third = total - first - second
+            if third >= per_arm:
+                ways = math.factorial(total) // (math.factorial(first) * math.factorial(second) * math.factorial(third))
+                coverage += ways * exact[0] ** first * exact[1] ** second * exact[2] ** third
+    return float(coverage)
+
+
+@pytest.mark.parametrize("shares", [(0.5, 0.3, 0.2), (0.2, 0.5, 0.3), (0.3, 0.2, 0.5), (0.6, 0.2, 0.2), (0.1, 0.1, 0.8)])
+@pytest.mark.parametrize("per_arm", [1, 2, 4])
+def test_joint_assignment_coverage_matches_exact_enumeration(shares, per_arm):
+    for total in range(0, 3 * per_arm + 15):
+        expected = _enumerated_coverage(total, per_arm, shares)
+        assert three_arm.joint_assignment_coverage(total, per_arm, shares) == pytest.approx(expected, abs=1e-12)
+
+
+def _synthetic_criteria(**overrides):
+    return three_arm.criteria_from_mapping(dict(three_arm.synthetic_cohort()["criteria"], **overrides))
+
+
+def test_nominal_40_30_30_volume_covers_all_arms_only_a_fifth_of_the_time():
+    criteria = _synthetic_criteria()
+    budget = three_arm.sample_budget(criteria)
+
+    plan = three_arm.plan_budget(criteria, coverage_target=0.95)
+    coverage = plan.assignment_coverage
+
+    assert (plan.tickets_per_arm, plan.total_tickets) == (356, 1187)
+    assert {f: getattr(plan, f) for f in three_arm.TrialBudget.__dataclass_fields__} == budget.__dict__
+    assert coverage.target_shares == {"claude": 0.3, "cursor": 0.4, "gemini": 0.3}
+    assert (coverage.tickets_per_arm, coverage.nominal_total_tickets) == (356, 1187)
+    assert coverage.nominal_joint_coverage == pytest.approx(0.1933, abs=5e-5)
+    assert coverage.total_tickets_for_coverage_target == 1292
+    assert three_arm.joint_assignment_coverage(1291, 356, (0.4, 0.3, 0.3)) < 0.95
+    assert three_arm.joint_assignment_coverage(1292, 356, (0.4, 0.3, 0.3)) >= 0.95
+    assert coverage.estimate == "conditional-forecast"
+    assert coverage.method == "exact-multinomial"
+    assert set(coverage.distinct_from) == {"statistical-power", "actual-service", "grading", "authorization"}
+    assert coverage.assumptions
+    assert coverage.unavailable is None
+
+
+def test_budget_cli_adds_coverage_without_changing_the_frozen_budget_or_digest(tmp_path):
+    script = ROOT / "scripts/qa_three_arm_eval.py"
+
+    def budget(*extra):
+        return json.loads(subprocess.check_output(
+            [sys.executable, "-B", script, "budget", "--synthetic", *extra, "--format", "json"], cwd=tmp_path, text=True,
+        ))
+
+    plain, targeted = budget(), budget("--coverage-target", "0.95")
+    coverage = targeted.pop("assignment_coverage")
+
+    assert plain.pop("assignment_coverage")["total_tickets_for_coverage_target"] is None
+    assert plain == targeted
+    assert targeted["criteria_digest"] == format_criteria_digest(three_arm.criteria_digest(_synthetic_criteria()))
+    assert (targeted["tickets_per_arm"], targeted["total_tickets"]) == (356, 1187)
+    assert (coverage["coverage_target"], coverage["total_tickets_for_coverage_target"]) == (0.95, 1292)
+    assert "criteria_digest" not in coverage
+
+    report = json.loads(subprocess.check_output(
+        [sys.executable, "-B", script, "report", "--synthetic", "--frozen-digest", targeted["criteria_digest"],
+         "--format", "json"],
+        cwd=tmp_path, text=True,
+    ))
+    assert "assignment_coverage" not in report["budget"]
+    assert "criteria-mismatch" not in report["conclusion"]["reasons"]
+
+    rejected = subprocess.run(
+        [sys.executable, "-B", script, "budget", "--synthetic", "--coverage-target", "1", "--format", "json"],
+        cwd=tmp_path, text=True, capture_output=True,
+    )
+    assert rejected.returncode == 2
+
+
+@pytest.mark.parametrize("order", [("cursor", "claude", "gemini"), ("claude", "gemini", "cursor"), ("gemini", "cursor", "claude")])
+def test_coverage_is_invariant_to_which_arm_holds_each_share(order):
+    shares = dict(zip(order, (0.5, 0.3, 0.2)))
+    plan = three_arm.plan_budget(_synthetic_criteria(target_shares=shares, ticket_budget_per_arm=None), coverage_target=0.9)
+    baseline = three_arm.plan_budget(
+        _synthetic_criteria(target_shares={"cursor": 0.5, "claude": 0.3, "gemini": 0.2}, ticket_budget_per_arm=None),
+        coverage_target=0.9,
+    )
+
+    assert plan.assignment_coverage.target_shares == shares
+    assert plan.assignment_coverage.nominal_joint_coverage == pytest.approx(
+        baseline.assignment_coverage.nominal_joint_coverage, abs=1e-12,
+    )
+    assert plan.assignment_coverage.total_tickets_for_coverage_target == (
+        baseline.assignment_coverage.total_tickets_for_coverage_target
+    )
+
+
+@pytest.mark.parametrize("shares, target", [
+    ({"cursor": 0.98, "claude": 0.01, "gemini": 0.01}, 0.95),
+    ({"cursor": 0.998, "claude": 0.001, "gemini": 0.001}, 0.95),
+    ({"cursor": 1 / 3, "claude": 1 / 3, "gemini": 1 / 3}, 0.999999),
+    ({"cursor": 1 / 3, "claude": 1 / 3, "gemini": 1 / 3}, 1e-9),
+])
+def test_coverage_stays_bounded_at_extreme_inputs(shares, target):
+    plan = three_arm.plan_budget(_synthetic_criteria(target_shares=shares, ticket_budget_per_arm=None), target)
+    coverage = plan.assignment_coverage
+
+    if coverage.nominal_total_tickets > three_arm.MAX_ENUMERATED_TICKETS:
+        assert (coverage.nominal_joint_coverage, coverage.total_tickets_for_coverage_target) == (None, None)
+        assert coverage.unavailable == "beyond-exact-enumeration-limit"
+        return
+    assert 0 <= coverage.nominal_joint_coverage <= 1
+    volume = coverage.total_tickets_for_coverage_target
+    assert 3 * plan.tickets_per_arm <= volume <= three_arm.MAX_ENUMERATED_TICKETS
+    shares_in_order = tuple(shares.values())
+    assert three_arm.joint_assignment_coverage(volume, plan.tickets_per_arm, shares_in_order) >= target
+    assert three_arm.joint_assignment_coverage(volume - 1, plan.tickets_per_arm, shares_in_order) < target
+
+
+def test_neither_a_forecast_nor_extra_tickets_can_satisfy_an_arm_below_its_minimum():
+    raw = _powered_cohort()
+    criteria = three_arm.criteria_from_mapping(raw["criteria"])
+    plan = three_arm.plan_budget(criteria, coverage_target=0.99)
+    frozen = three_arm.decide(three_arm.cohort_from_mapping(raw))
+    assert three_arm.decide(three_arm.cohort_from_mapping(copy.deepcopy(raw))) == frozen
+
+    short = plan.tickets_per_arm - 1
+    claude = _live(raw, "claude")
+    raw["tickets"] = [t for t in raw["tickets"] if t not in claude[short:]]
+    extra = plan.assignment_coverage.total_tickets_for_coverage_target
+    for index in range(extra):
+        raw["tickets"].append(_judged(f"extra-cursor-{index:04d}", "cursor", True, "FAIL"))
+
+    report = three_arm.decide(three_arm.cohort_from_mapping(raw), frozen_digest=plan.criteria_digest)
+
+    assert report.live.tickets > extra
+    assert report.criteria_digest == plan.criteria_digest
+    assert report.budget == three_arm.sample_budget(criteria)
+    assert report.conclusion.status == "insufficient-evidence"
+    for comparison in report.comparisons.values():
+        assert comparison.verdict == "inconclusive"
+        assert "under-budget" in comparison.reasons
