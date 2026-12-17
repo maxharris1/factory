@@ -125,7 +125,7 @@ Run each scenario as written and judge it only by its pass test. Do not reinterp
 
 Follow an evidence-first procedure for every scenario, keeping three things separate:
 - Expected result: the binding claim in `pass_test` (never treat a reference as an implicit pass test).
-- Observed result: what the app actually did, including counterevidence that contradicts `pass_test`.
+- Observed result: what the app did, including counterevidence against `pass_test`.
 - Evidence: the saved artifacts captured before judging that back the verdict and counterevidence.
 
 Keep failure types distinct: a setup failure (checkout, boot, or unrecovered health check) is `BLOCKED` with unrun scenarios `inconclusive`; an app failure (a healthy app fails `pass_test`) is a `failed` scenario (`ISSUES`); an unreachable reference is neither `BLOCKED` nor `failed` — note it in `observed`.
@@ -186,9 +186,9 @@ A finding is `[blocking]` only when the scenario's pass test fails at the commit
 A scenario that needs a real email, a payment, an SMS, an outside sign-in or a performance measurement needs a human check. Do not drive it. Mark its result `needs-human` and say what a person must check. The lane still reports on the rest.
 
 ## Evidence
-Save every artifact under `/tmp/swarm-42/worker-3/<flow-id>/` (`<flow-id>` is the scenario id, e.g. `/tmp/swarm-42/worker-3/s-1/`), named per the scenario's `save` list. Each scenario saves `after-screenshot.png`, a screenshot of the page after its last step, and `pass-test-output.txt`, the text of what its pass test observed (including any counterevidence). Wait for the page to settle, with the network idle and no animation running, before a screenshot. Record a video of each scenario that has more than one step. Save a browser trace of each scenario that fails.
+Save every artifact under `/tmp/swarm-42/worker-3/<flow-id>/` (the scenario id, e.g. `/tmp/swarm-42/worker-3/s-1/`), named per its `save` list. Each scenario saves `after-screenshot.png`, a screenshot of the page after its last step, and `pass-test-output.txt`, the text of what its pass test observed: one `Check <n> <safe name>: matched|failed|not observed[, count <k>|, true|false]` line per material browser assertion, then counterevidence. Keep copy, entered values, `?`, `pass` and `key` out of check lines, as intake cuts there. Screenshot a settled page: network idle, no animation. Record a video of each scenario that has more than one step. Save a browser trace of each scenario that fails.
 
-When `QA_BROWSER_CAPTURE_DIR` is set, mark each scenario's start and end there for the replay. Just before a scenario's first step, publish `$QA_BROWSER_CAPTURE_DIR/<n>.scenario.json` holding `{"id": "<scenario id>", "phase": "start"}`, and just after its pass test, one with `"end"`. `<n>` is one more than the largest number that starts a file name in that folder. Publish each marker atomically: write it, under 256 bytes, to `.scenario.tmp` in that folder, close it, then rename it to `<n>.scenario.json`. Never change or delete a marker. Markers are not evidence, so leave them out of `artifacts`. When the variable is unset, write no marker.
+When `QA_BROWSER_CAPTURE_DIR` is set, publish `$QA_BROWSER_CAPTURE_DIR/<n>.scenario.json` holding `{"id": "<scenario id>", "phase": "start"}` before a scenario's first step, and one with `"end"` after its pass test. `<n>` is one more than the largest leading number of a file name there. Publish atomically: write it, under 256 bytes, to `.scenario.tmp` in that folder, close it, then rename it to `<n>.scenario.json`. Never change or delete a marker, or list it in `artifacts`. When the variable is unset, write no marker.
 
 ## Caches and scratch
 Keep `PLAYWRIGHT_BROWSERS_PATH`, `npm_config_cache`, `DENO_DIR`, `UV_CACHE_DIR` and `TMPDIR` when the machine sets them. Never point one at a fresh `/tmp/*-browsers` or `/tmp/*-npm-cache` path. Make a scratch folder that is not evidence under `${TMPDIR:-/tmp}` with `mktemp -d`, and remove it in an EXIT trap. Never delete evidence during cleanup.

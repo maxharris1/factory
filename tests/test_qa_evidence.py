@@ -619,6 +619,10 @@ def test_pytest_summary_only_on_complete_pass_output_lines(root: Path) -> None:
     assert (lane / path).read_bytes() == fallback + b"2 passed, 1 failed\n" + tail
 
 
+SCRUBBED_COPY_WITH_CHECK = b"Choose a password visible\nCheck 1 form label: matched\n"
+KEPT_CHECK = b"Choose a <credential omitted>\nCheck 1 form label: matched\n"
+
+
 @pytest.mark.parametrize(
     "upload,expected",
     [
@@ -627,6 +631,7 @@ def test_pytest_summary_only_on_complete_pass_output_lines(root: Path) -> None:
         (b"2 passed, 1 failed\r\n", b"2 passed, 1 failed\n"),
         (b"2 passed, 1 failed", b"2 passed, 1 failed\n"),
         (b"secret=private\n2 passed, 1 failed\n", b"<credential omitted>\n2 passed, 1 failed\n"),
+        (SCRUBBED_COPY_WITH_CHECK, KEPT_CHECK),
     ],
 )
 def test_scrubbed_pass_output_is_not_a_mismatch(root: Path, upload: bytes, expected: bytes) -> None:
@@ -648,11 +653,16 @@ def test_scrubbed_pass_output_is_not_a_mismatch(root: Path, upload: bytes, expec
         assert entry["sha256"] != artifacts[0]["sha256"]
 
 
+@pytest.mark.parametrize(
+    "upload,expected",
+    [(b"2 passed, 1 failed\r\n", b"2 passed, 1 failed\n"), (SCRUBBED_COPY_WITH_CHECK, KEPT_CHECK)],
+    ids=["pytest-summary", "check-line"],
+)
 @pytest.mark.parametrize("wrong_fields", [("size",), ("sha256",), ("size", "sha256")])
-def test_tampered_pass_output_checked_before_scrubbing(root: Path, wrong_fields: tuple[str, ...]) -> None:
+def test_tampered_pass_output_checked_before_scrubbing(
+    root: Path, wrong_fields: tuple[str, ...], upload: bytes, expected: bytes
+) -> None:
     path = f"qa-1/{PASS_OUTPUT}"
-    upload = b"2 passed, 1 failed\r\n"
-    expected = b"2 passed, 1 failed\n"
     artifact = {
         "path": path,
         "size": len(expected if "size" in wrong_fields else upload),
@@ -804,3 +814,68 @@ def test_duplicate_scenario_ids_keep_exploration_required(tmp_path: Path) -> Non
     run_folder = _lane_with(tmp_path / "run", "exploration/probe.webm", ids=("s-1", "s-1"))
 
     assert qa_evidence.visual_evidence_files(run_folder) == ("lane-1/exploration/probe.webm",)
+
+
+CHECK_LINES = (
+    "Check 1 form label: matched\n"
+    "Check 2 field bound: matched, true\n"
+    "Check 3 price absent: failed, count 1\n"
+    "Check 4 overflow hidden: not observed\n"
+)
+
+
+def test_browser_check_lines_survive_intake_next_to_scrubbed_copy(root: Path) -> None:
+    path = f"qa-1/{PASS_OUTPUT}"
+    upload = (
+        "Choose a password visible\n"
+        "Is this your address?\n"
+        "password field value=hunter2\n"
+        + CHECK_LINES
+        + "Check 5 passcode hint: matched\n"
+    ).encode()
+
+    _collect(root, _storage(_result(), _bundle(_file(path, upload))))
+
+    retained = (_lane_dir(root) / path).read_text()
+    assert retained == (
+        "Choose a <credential omitted>\n"
+        "Is this your address <body omitted>\n"
+        "<credential omitted>\n"
+        + CHECK_LINES
+        + "Check 5 <credential omitted>\n"
+    )
+    for leaked in ("hunter2", "password", "?", "Choose", "visible"):
+        assert leaked not in "".join(line for line in retained.splitlines(True) if line.startswith("Check"))
+    for leaked in ("hunter2", "password", "?"):
+        assert leaked not in retained
+    for line in CHECK_LINES.splitlines():
+        assert scrub_detail(line) == line
+
+
+def test_check_lines_do_not_override_verdict_or_artifacts(root: Path) -> None:
+    path = f"qa-1/{PASS_OUTPUT}"
+    negatives = (
+        "Check 3 price absent: failed, count 1\n"
+        "saw price 1 on form\n"
+        "2 passed, 1 failed\n"
+        "browser check failed: allowed 0, unexpected 1, missing 0\n"
+    )
+    upload = ("Check 1 form label: matched\n" + negatives).encode()
+    screenshot = "qa-1/after-screenshot.png"
+    result = _result(
+        scenarios=[{"id": "qa-1", "result": "verified"}],
+        artifacts=[
+            {"path": path, "sha256": _sha(upload), "size": len(upload)},
+            {"path": screenshot, "sha256": _sha(b"png"), "size": 3},
+        ],
+    )
+
+    returned = _collect(root, _storage(result, _bundle(_file(path, upload))))
+
+    assert returned == {**result, "mismatches": [{"path": screenshot, "reason": "missing"}]}
+    lane = _lane_dir(root)
+    assert (lane / path).read_text() == "Check 1 form label: matched\n" + negatives
+    stored = json.loads((lane / RESULT_NAME).read_bytes())
+    assert (stored["status"], stored["scenarios"]) == ("pass", [{"id": "qa-1", "result": "verified"}])
+    manifest = json.loads((lane / "manifest.json").read_bytes())
+    assert manifest["mismatches"] == [{"path": screenshot, "reason": "missing"}]
