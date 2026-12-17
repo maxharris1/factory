@@ -1542,3 +1542,34 @@ def test_neon_3_origin_reaches_worker_env_only(trial_env: dict[str, object], ori
     else:
         assert inv.env["QA_ORIGIN"] == origin
         assert all(origin not in arg for arg in inv.argv)
+
+
+def test_neon_3_f1_local_process_stop_retry_after_removal_failure(process_runner) -> None:
+    create, trial_env = process_runner
+    parent = trial_env["tmp_path"] / "worker-parent"
+    parent.mkdir()
+    trial_env["ws"] = replace(trial_env["ws"], worker_root=parent / "worker")
+    _write_stand_in_client(trial_env["ws"].client, trial_env["record_path"])
+    runner, transport = create()
+    agent_id = runner.launch(_lane()).agent_id
+    _wait_for(lambda: runner.status(agent_id) == "ended")
+    rec_handle = next(iter(transport._procs))
+
+    parent.chmod(0o555)
+    try:
+        with pytest.raises(RunnerOutage, match="attempt-storage-unavailable"):
+            runner.stop(agent_id)
+    finally:
+        parent.chmod(0o755)
+    assert not _group_alive(int(rec_handle))
+
+    runner.stop(agent_id)
+
+    assert runner.collect_result(agent_id).state == "torn-down"
+    assert not trial_env["ws"].worker_root.exists()
+    assert transport.confirm_gone(WorkerHandle("other-nonce", rec_handle)) is None
+    _write_stand_in_client(trial_env["ws"].client, trial_env["record_path"])
+    next_id = runner.launch(replace(_lane(), lane_id="qa-neon-2")).agent_id
+    assert next_id != agent_id
+    _wait_for(lambda: runner.status(next_id) == "ended")
+    runner.stop(next_id)

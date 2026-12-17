@@ -871,6 +871,7 @@ class WorkerTransport(Protocol):
 class LocalProcessTransport:
     def __init__(self) -> None:
         self._procs: dict[str, tuple[str, subprocess.Popen[bytes]]] = {}
+        self._gone: set[tuple[str, str]] = set()
 
     def _own(self, handle: WorkerHandle) -> subprocess.Popen[bytes] | None:
         nonce, proc = self._procs.get(handle.handle_id or "", (None, None))
@@ -916,6 +917,8 @@ class LocalProcessTransport:
             os.killpg(proc.pid, signal.SIGKILL)
 
     def confirm_gone(self, handle: WorkerHandle) -> bool | None:
+        if (handle.handle_id, handle.nonce) in self._gone:
+            return True
         proc = self._own(handle)
         if proc is None:
             return None
@@ -929,6 +932,7 @@ class LocalProcessTransport:
                 os.killpg(proc.pid, 0)
             except ProcessLookupError:
                 del self._procs[str(proc.pid)]
+                self._gone.add((str(proc.pid), handle.nonce))
                 return True
             except OSError:
                 return None
