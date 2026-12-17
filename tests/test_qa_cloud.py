@@ -59,7 +59,8 @@ from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, MOVE_REASONS, STOP_RETRY_BUDGET, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, UNSERVED_REASONS, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
     audited, decide, newest, reconcile_assignments,
-    plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _live_keys, _safe_log_detail, _startup_receipt,
+    plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _deadline, _live_keys, _safe_log_detail,
+    _startup_receipt,
 )
 from lib.qa_evidence import (
     MANIFEST_NAME, Arrival, collect, judge_arrivals, lane_dir, record_evidence_dir, run_dir, verdict_checkpoint,
@@ -17634,3 +17635,42 @@ def test_ended_claude_cloud_lane_reads_its_heartbeat_before_closing(
     saved = _saved_startup(lab, row)
     assert qa_lane_progress.start_class(saved) == expected
     assert saved.heartbeat_at == (t + 5 if entries else None)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["timeout", "pass"])
+def test_heartbeat_and_provider_facts_preserve_deadline_routing_and_verdict(
+    tmp_path: Path, replay_root: Path, case: str,
+) -> None:
+    def run_variant(variant: str) -> tuple[tuple, str]:
+        facts = variant == "facts"
+        lab, row, _ = _heartbeat_lab(tmp_path / variant, replay_root, provider="not-started" if facts else None)
+        t = int(row.started_at)
+        if facts:
+            lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(
+                row, f"{t + 5} started", f"{t + 6} checkout-start ok", f"{t + 9} boot network",
+            )
+        _private_poll(lab, row.started_at + 60)
+        with lab.run.queue.connect() as connection:
+            job = job_from_row(connection.execute("SELECT * FROM jobs WHERE action = 'qa'").fetchone(), connection)
+        deadline = _deadline(lab.worker._plan(job), row)
+        if case == "timeout":
+            _time_out(lab, row)
+        else:
+            lab.silent.discard((0, 1))
+            lab.tick(2)
+        launched = [name for name, fake in lab.fakes.items() for _ in fake.launched]
+        observed = (deadline, launched, lab.lanes(), lab.header()["result"])
+        return observed, qa_lane_progress.start_class(_saved_startup(lab, row))
+
+    bare, bare_start = run_variant("bare")
+    facts, facts_start = run_variant("facts")
+
+    assert facts == bare
+    assert bare[0] == 1000.0 + 5 * 60 and bare[1] == ["claude-cloud"]
+    assert (bare[2][0][3:5], bare[3]) == (
+        (("timed-out", "no-result-in-time"), "BLOCKED") if case == "timeout" else (("reported", None), "PASS")
+    )
+    assert (bare_start, facts_start) == (
+        ("start-unconfirmed", "started-then-stalled") if case == "timeout" else ("started", "started")
+    )

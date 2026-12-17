@@ -174,6 +174,11 @@ start or missing size ends the pair. A missing byte count cannot hide a
 refusal, bad evidence or a timeout. Replaying a prepared pair cannot launch
 either arm again. The CLI only assesses evidence.
 
+The [hosted pair command](../docs/architecture/qa-hosted-pair.md) composes that
+rehearsal with real provider runners, bound profiles and a live meter. It
+refuses offline by default, launches at most one pair per ledger directory and
+records a confirmed shutdown or an escalation for each started arm.
+
 The [trial ledger](../lib/qa_trial_limits.py) tracks manual trials separately
 from QA routing. If an arm ID arrives after a stop, `record_started` invalidates
 any confirmation for the pending reservation. If the caller supplies a

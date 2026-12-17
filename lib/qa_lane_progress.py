@@ -402,6 +402,13 @@ def start_class(progress: LaneProgress) -> StartClass:
     return "start-unconfirmed"
 
 
+def last_evidence_at(progress: LaneProgress) -> float | None:
+    times = [upload.at for upload in progress.uploads.values()]
+    if progress.heartbeat_at is not None:
+        times.append(progress.heartbeat_at)
+    return max(times, default=None)
+
+
 def _interval(progress: LaneProgress, start: Milestone, end: Milestone) -> IntervalValue:
     if progress.reached is None or progress.reached < end:
         return "unknown:not-reached"
@@ -554,6 +561,14 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
         payload["provider_state"] = progress.provider.state
         payload["provider_state_at"] = progress.provider.observed_at
     return payload
+
+
+def parse_start_facts(raw: Mapping[str, object]) -> tuple[float | None, dict[str, Upload], ProviderState | None]:
+    return (
+        _parse_heartbeat_at(raw),
+        _parse_uploads(raw.get("uploads")),
+        provider_state(raw.get("provider_state"), raw.get("provider_state_at")),
+    )
 
 
 def _parse_heartbeat_at(raw: Mapping[str, object]) -> float | None:
