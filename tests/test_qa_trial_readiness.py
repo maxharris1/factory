@@ -1950,3 +1950,738 @@ def test_cross_arm_distinct_existing_roots_pass_identity_check(tmp_path: Path, m
     report = check(pair, target="fixture")
 
     assert report.capable is True
+
+
+def _canonical_json(payload: Mapping[str, object]) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _assert_blinding_violation(
+    fn,
+    *args: object,
+    expected_provider: str = "pair",
+    secrets: tuple[str, ...] = (),
+    **kwargs: object,
+) -> None:
+    expected = safe_reason("blinding_violation", "payload", expected_provider)
+    with pytest.raises(ValueError) as caught:
+        fn(*args, **kwargs)
+    message = str(caught.value)
+    assert message == expected
+    assert caught.value.args == (expected,)
+    assert redact(message) == message
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None or caught.value.__suppress_context__
+    assert not _HOME.search(message)
+    for secret in secrets:
+        assert secret not in message
+
+
+def test_blinded_payload_exports_and_parity(tmp_path: Path) -> None:
+    assert {"blinded_arm_payload", "assert_blinded_payload"} <= set(readiness.__all__)
+    assert safe_reason("blinding_violation", "payload", CLAUDE) == f"{CLAUDE}: payload breaks grader blinding"
+    assert safe_reason("blinding_violation", "payload", "pair") == "pair: payload breaks grader blinding"
+    assert (
+        safe_reason("blinding_violation", "payload", "other-cloud")
+        == "unknown_provider: payload breaks grader blinding"
+    )
+
+    pair = {
+        CLAUDE: fixture_receipt(
+            CLAUDE,
+            origin="fixture",
+            recorded_at=FIXTURE_NOW - 120,
+            service_ready=True,
+            evidence=EvidenceCheck(collected=True, manifest_verified=True, artifacts=("claude.json",)),
+            env_manifest=manifest(CLAUDE, origin="fixture"),
+            paths=WorkspacePaths("/var/tmp/arm-a/ws", "/var/tmp/arm-a/db", "/var/tmp/arm-a/ev", True),
+        ),
+        CURSOR: fixture_receipt(
+            CURSOR,
+            origin="live",
+            recorded_at=FIXTURE_NOW - 5,
+            service_ready=False,
+            evidence=EvidenceCheck(collected=False, manifest_verified=False, artifacts=("cursor.json",)),
+            env_manifest=manifest(CURSOR, origin="dispatched", missing_optional={"pageerror": "unavailable"}),
+            paths=WorkspacePaths("/Users/operator/arm-b/ws", "/Users/operator/arm-b/db", "/Users/operator/arm-b/ev", False),
+        ),
+    }
+    payloads = {provider: readiness.blinded_arm_payload(arm) for provider, arm in pair.items()}
+    encoded = {provider: _canonical_json(payload) for provider, payload in payloads.items()}
+
+    assert payloads[CLAUDE] == payloads[CURSOR]
+    assert encoded[CLAUDE] == encoded[CURSOR]
+    assert redact(encoded[CLAUDE]) == encoded[CLAUDE]
+
+    sample = payloads[CLAUDE]
+    assert set(sample) == {
+        "revision",
+        "fixture_digest",
+        "grading_rules_hash",
+        "control",
+        "browser",
+        "limits",
+        "boot",
+        "doctor",
+        "reset",
+    }
+    assert sample["revision"] == bytes.fromhex("b" * 40).hex(":", 4)
+    assert sample["fixture_digest"] == bytes.fromhex("c" * 64).hex(":", 8)
+    assert sample["grading_rules_hash"] == bytes.fromhex("d" * 64).hex(":", 8)
+    assert sample["control"] == {
+        "control_id": "clean-dashboard",
+        "case_bundle_hash": bytes.fromhex("a" * 64).hex(":", 8),
+    }
+    assert sample["browser"] == {
+        "profile": "chromium-1440x900",
+        "signals": list(readiness.REQUIRED_BROWSER_SIGNALS),
+    }
+    assert sample["limits"] == {
+        "timeout_seconds": readiness.MAX_TIMEOUT_SECONDS,
+        "result_bytes": MAX_RESULT_BYTES,
+        "bundle_bytes": MAX_BUNDLE_BYTES,
+    }
+    assert sample["boot"] == ["boot"]
+    assert sample["doctor"] == ["doctor"]
+    assert sample["reset"] == ["seed", "reset"]
+    for leaked in (CLAUDE, CURSOR, "arm-a", "arm-b", "operator", "recorded_at", "env_manifest", "evidence", "paths"):
+        assert leaked not in encoded[CLAUDE]
+
+    demo_receipts, _ = _demonstrate_pair(tmp_path)
+    demo_payloads = {provider: readiness.blinded_arm_payload(arm) for provider, arm in demo_receipts.items()}
+    demo_encoded = {provider: _canonical_json(payload) for provider, payload in demo_payloads.items()}
+    assert demo_payloads[CLAUDE] == demo_payloads[CURSOR]
+    assert demo_encoded[CLAUDE] == demo_encoded[CURSOR]
+    assert redact(demo_encoded[CLAUDE]) == demo_encoded[CLAUDE]
+    assert demo_payloads[CLAUDE]["revision"] == bytes.fromhex(DEMO_REVISION).hex(":", 4)
+    assert demo_payloads[CLAUDE]["fixture_digest"] == bytes.fromhex(DEMO_FIXTURE_DIGEST).hex(":", 8)
+    assert demo_payloads[CLAUDE]["grading_rules_hash"] == bytes.fromhex(DEMO_GRADING_HASH).hex(":", 8)
+    assert demo_payloads[CLAUDE]["control"]["case_bundle_hash"] == bytes.fromhex(DEMO_CONTROL.case_bundle_hash).hex(
+        ":", 8
+    )
+    assert demo_payloads[CLAUDE]["doctor"] == ["http-get:/healthz"]
+
+    wrapped = MappingProxyType(
+        {
+            **sample,
+            "control": MappingProxyType(dict(sample["control"])),
+            "browser": MappingProxyType({"profile": sample["browser"]["profile"], "signals": readiness.REQUIRED_BROWSER_SIGNALS}),
+            "limits": MappingProxyType(dict(sample["limits"])),
+            "boot": tuple(sample["boot"]),
+            "doctor": tuple(sample["doctor"]),
+            "reset": tuple(sample["reset"]),
+        }
+    )
+    normalized = readiness.assert_blinded_payload(wrapped)
+    assert normalized == sample
+    assert normalized is not sample
+    normalized["boot"].append("mutated")
+    normalized["control"]["control_id"] = "mutated"
+    assert sample["boot"] == ["boot"]
+    assert sample["control"]["control_id"] == "clean-dashboard"
+
+
+def test_simulated_arms_receive_only_blinded_payload(tmp_path: Path) -> None:
+    receipts, _ = _demonstrate_pair(tmp_path)
+    inboxes: dict[str, list[str]] = {provider: [] for provider in PROVIDERS}
+    forbidden = [
+        "expected-answer-key-42",
+        "peer-run-id-77",
+        *(
+            getattr(arm.paths, root)
+            for arm in receipts.values()
+            for root in ("workspace_root", "datastore_root", "evidence_root")
+        ),
+    ]
+
+    def dispatch(provider: str, candidate: object) -> None:
+        validated = readiness.assert_blinded_payload(candidate, forbidden_values=forbidden, provider=provider)
+        inboxes[provider].append(_canonical_json(validated))
+
+    for provider, arm in receipts.items():
+        dispatch(provider, readiness.blinded_arm_payload(arm, forbidden_values=forbidden))
+
+    assert len(inboxes[CLAUDE]) == 1
+    assert len(inboxes[CURSOR]) == 1
+    assert inboxes[CLAUDE][0] == inboxes[CURSOR][0]
+    delivered = inboxes[CLAUDE][0]
+    assert redact(delivered) == delivered
+    for private in (*PROVIDERS, "local-docker", "anthropic", str(tmp_path), *forbidden, "env_manifest", "recorded_at"):
+        assert private not in delivered
+
+    base = readiness.blinded_arm_payload(receipts[CLAUDE])
+    blocked_candidates: list[tuple[object, tuple[str, ...]]] = [
+        (receipts[CURSOR], (str(tmp_path), receipts[CURSOR].paths.workspace_root)),
+        ({**base, "answer_key": "expected-answer-key-42"}, ("expected-answer-key-42",)),
+        ({**base, "peer_run_id": "peer-run-id-77"}, ("peer-run-id-77",)),
+        ({**base, "provider": CURSOR}, ()),
+        ({**base, "control": {**base["control"], "control_id": "expected-answer-key-42"}}, ("expected-answer-key-42",)),
+        ({**base, "boot": [receipts[CURSOR].paths.workspace_root]}, (receipts[CURSOR].paths.workspace_root,)),
+        ({**base, "boot": ["seed --root /workspace/alex/qa-db"]}, ("/workspace/alex/qa-db",)),
+        ({**base, "boot": ["boot --password=demo-only"]}, ("demo-only", "--password")),
+        ({**base, "boot": ["boot --password demo-only"]}, ("demo-only", "--password")),
+        ({**base, "boot": ["boot", "--password", "demo-only"]}, ("demo-only", "--password")),
+        ({**base, "boot": ["boot", "--user", "alice:demo-only"]}, ("alice:demo-only", "demo-only")),
+        ({**base, "boot": ["curl", "-u", "alice:demo-only"]}, ("alice:demo-only", "demo-only")),
+        ({**base, "doctor": ["curl", "--user", "Alice Smith:demo-only"]}, ("Alice Smith:demo-only", "demo-only")),
+        ({**base, "doctor": ["curl", "-u", "Alice Smith:demo-only"]}, ("Alice Smith:demo-only", "demo-only")),
+    ]
+    for bad, secrets in blocked_candidates:
+        _assert_blinding_violation(dispatch, CURSOR, bad, expected_provider=CURSOR, secrets=secrets)
+    for field, bad_commands, secrets in (
+        ("boot", ("seed --root /workspace/alex/qa-db",), ("/workspace/alex/qa-db",)),
+        ("boot", ("boot --password=demo-only",), ("demo-only", "--password")),
+        ("boot", ("boot --password demo-only",), ("demo-only", "--password")),
+        ("boot", ("boot", "--password", "demo-only"), ("demo-only", "--password")),
+        ("boot", ("boot", "--user", "alice:demo-only"), ("alice:demo-only", "demo-only")),
+        ("boot", ("curl", "-u", "alice:demo-only"), ("alice:demo-only", "demo-only")),
+        ("doctor", ("curl", "--user", "Alice Smith:demo-only"), ("Alice Smith:demo-only", "demo-only")),
+        ("doctor", ("curl", "-u", "Alice Smith:demo-only"), ("Alice Smith:demo-only", "demo-only")),
+    ):
+        tainted_pair = fixture_pair(**{field: CommandCheck(commands=bad_commands, healthy=True)})
+        for provider, arm in tainted_pair.items():
+            _assert_blinding_violation(
+                lambda a=arm, p=provider: dispatch(p, readiness.blinded_arm_payload(a, forbidden_values=forbidden)),
+                expected_provider=provider,
+                secrets=secrets,
+            )
+    assert len(inboxes[CLAUDE]) == 1
+    assert len(inboxes[CURSOR]) == 1
+
+    safe_pair = fixture_pair(
+        boot=CommandCheck(commands=("seed --fixture fixtures/clean.sql --port 8080", "./scripts/boot.sh --bypass-cache --user alice"), healthy=True),
+        doctor=CommandCheck(commands=("http-get:/healthz",), healthy=True),
+    )
+    for provider, arm in safe_pair.items():
+        dispatch(provider, readiness.blinded_arm_payload(arm, forbidden_values=forbidden))
+    assert len(inboxes[CLAUDE]) == 2
+    assert len(inboxes[CURSOR]) == 2
+    assert inboxes[CLAUDE][1] == inboxes[CURSOR][1]
+
+    for expected_deliveries, split_safe_pair in enumerate(
+        (
+            fixture_pair(
+                boot=CommandCheck(commands=("boot", "--user", "alice"), healthy=True),
+                doctor=CommandCheck(commands=("curl", "-u", "alice", "http-get:/healthz"), healthy=True),
+            ),
+            fixture_pair(
+                boot=CommandCheck(commands=("boot", "--user", "Alice Smith"), healthy=True),
+                doctor=CommandCheck(commands=("curl", "-u", "Alice Smith", "http-get:/healthz"), healthy=True),
+            ),
+        ),
+        start=3,
+    ):
+        for provider, arm in split_safe_pair.items():
+            dispatch(provider, readiness.blinded_arm_payload(arm, forbidden_values=forbidden))
+        assert len(inboxes[CLAUDE]) == expected_deliveries
+        assert len(inboxes[CURSOR]) == expected_deliveries
+        assert inboxes[CLAUDE][-1] == inboxes[CURSOR][-1]
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [fixture_receipt(), None, [], "payload", 42, ("revision", "x")],
+    ids=["raw-receipt", "none", "list", "str", "int", "tuple"],
+)
+def test_blinded_payload_rejects_non_mappings_and_raw_receipts(bad_payload: object) -> None:
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload, bad_payload, expected_provider=CLAUDE, provider=CLAUDE
+    )
+    if not isinstance(bad_payload, ArmReadinessReceipt):
+        _assert_blinding_violation(readiness.blinded_arm_payload, bad_payload, expected_provider="pair")
+
+
+@pytest.mark.parametrize(
+    "extra_key",
+    [
+        "provider",
+        "origin",
+        "paths",
+        "env_manifest",
+        "evidence",
+        "recorded_at",
+        "service_ready",
+        "expected_result",
+        "answer_key",
+        "judged_by",
+        "doctor_status",
+        "peer_result",
+        "peer_run_id",
+        "run_id",
+        "lane",
+        "order_index",
+    ],
+)
+def test_blinded_payload_rejects_extra_top_level_keys(extra_key: str) -> None:
+    payload = readiness.blinded_arm_payload(fixture_receipt())
+    payload[extra_key] = "secret-evaluator-value"
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        payload,
+        expected_provider=CURSOR,
+        provider=CURSOR,
+        secrets=("secret-evaluator-value", extra_key),
+    )
+
+
+def test_blinded_payload_rejects_missing_nested_duplicate_and_non_str_keys() -> None:
+    base = readiness.blinded_arm_payload(fixture_receipt())
+    for key in list(base):
+        trimmed = {k: v for k, v in base.items() if k != key}
+        _assert_blinding_violation(
+            readiness.assert_blinded_payload, trimmed, expected_provider=CLAUDE, provider=CLAUDE
+        )
+
+    for section in ("control", "browser", "limits"):
+        for key in list(base[section]):
+            mutated = {**base, section: {k: v for k, v in base[section].items() if k != key}}
+            _assert_blinding_violation(
+                readiness.assert_blinded_payload, mutated, expected_provider=CLAUDE, provider=CLAUDE
+            )
+        with_extra = {**base, section: {**base[section], "answer_key": "secret-nested"}}
+        _assert_blinding_violation(
+            readiness.assert_blinded_payload,
+            with_extra,
+            expected_provider=CLAUDE,
+            provider=CLAUDE,
+            secrets=("secret-nested",),
+        )
+        _assert_blinding_violation(
+            readiness.assert_blinded_payload,
+            {**base, section: "bad"},
+            expected_provider=CLAUDE,
+            provider=CLAUDE,
+        )
+
+    repeated = _RepeatedItems([*base.items(), ("revision", base["revision"])])
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload, repeated, expected_provider=CLAUDE, provider=CLAUDE
+    )
+
+    class _SubStr(str):
+        pass
+
+    sub_keyed = {_SubStr("revision") if k == "revision" else k: v for k, v in base.items()}
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload, sub_keyed, expected_provider=CLAUDE, provider=CLAUDE
+    )
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda p: {**p, "revision": "b" * 40},
+        lambda p: {**p, "revision": DEMO_REVISION},
+        lambda p: {**p, "revision": bytes.fromhex("b" * 40).hex(":", 8)},
+        lambda p: {**p, "revision": bytes.fromhex("b" * 40).hex(":", 4).upper()},
+        lambda p: {**p, "revision": p["revision"] + "\n"},
+        lambda p: {**p, "fixture_digest": "c" * 64},
+        lambda p: {**p, "fixture_digest": DEMO_FIXTURE_DIGEST},
+        lambda p: {**p, "fixture_digest": bytes.fromhex("c" * 64).hex(":", 4)},
+        lambda p: {**p, "fixture_digest": "sha256:" + "c" * 64},
+        lambda p: {**p, "grading_rules_hash": "d" * 64},
+        lambda p: {**p, "control": {**p["control"], "case_bundle_hash": "a" * 64}},
+        lambda p: {**p, "control": {**p["control"], "control_id": "run-" + "a" * 32}},
+        lambda p: {**p, "browser": {**p["browser"], "profile": "prof-" + DEMO_REVISION}},
+        lambda p: {**p, "boot": ["boot", DEMO_FIXTURE_DIGEST]},
+        lambda p: {**p, "doctor": ["doctor-" + "F" * 40]},
+        lambda p: {**p, "reset": ["reset-" + "0" * 32]},
+    ],
+    ids=[
+        "rev-ungrouped-pure",
+        "rev-ungrouped-mixed",
+        "rev-wrong-chunks",
+        "rev-upper",
+        "rev-newline",
+        "fixture-ungrouped-pure",
+        "fixture-ungrouped-mixed",
+        "fixture-wrong-chunks",
+        "fixture-sha256-prefix",
+        "grading-ungrouped",
+        "bundle-ungrouped",
+        "smuggled-32hex-control",
+        "smuggled-sha1-browser",
+        "smuggled-sha256-boot",
+        "smuggled-upper-doctor",
+        "smuggled-digits-reset",
+    ],
+)
+def test_blinded_payload_rejects_ungrouped_and_malformed_digests(mutator) -> None:
+    payload = mutator(readiness.blinded_arm_payload(fixture_receipt()))
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        payload,
+        expected_provider=CLAUDE,
+        provider=CLAUDE,
+        secrets=(DEMO_REVISION, DEMO_FIXTURE_DIGEST, "a" * 32),
+    )
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda p: {**p, "limits": {**p["limits"], "timeout_seconds": 0}},
+        lambda p: {**p, "limits": {**p["limits"], "timeout_seconds": -1}},
+        lambda p: {**p, "limits": {**p["limits"], "timeout_seconds": readiness.MAX_TIMEOUT_SECONDS + 1}},
+        lambda p: {**p, "limits": {**p["limits"], "timeout_seconds": True}},
+        lambda p: {**p, "limits": {**p["limits"], "timeout_seconds": 1800.0}},
+        lambda p: {**p, "limits": {**p["limits"], "result_bytes": MAX_RESULT_BYTES + 1}},
+        lambda p: {**p, "limits": {**p["limits"], "bundle_bytes": MAX_BUNDLE_BYTES + 1}},
+        lambda p: {**p, "browser": {**p["browser"], "signals": list(readiness.REQUIRED_BROWSER_SIGNALS[:-1])}},
+        lambda p: {**p, "browser": {**p["browser"], "signals": [*readiness.REQUIRED_BROWSER_SIGNALS, "pageerror"]}},
+        lambda p: {**p, "browser": {**p["browser"], "signals": list(reversed(readiness.REQUIRED_BROWSER_SIGNALS))}},
+        lambda p: {**p, "browser": {**p["browser"], "signals": set(readiness.REQUIRED_BROWSER_SIGNALS)}},
+        lambda p: {**p, "browser": {**p["browser"], "signals": "console"}},
+        lambda p: {**p, "browser": {**p["browser"], "profile": "   "}},
+        lambda p: {**p, "control": {**p["control"], "control_id": ""}},
+        lambda p: {**p, "boot": []},
+        lambda p: {**p, "boot": "boot"},
+        lambda p: {**p, "boot": b"boot"},
+        lambda p: {**p, "doctor": [""]},
+        lambda p: {**p, "doctor": ["  "]},
+        lambda p: {**p, "reset": [123]},
+    ],
+)
+def test_blinded_payload_rejects_invalid_limits_signals_and_commands(mutator) -> None:
+    payload = mutator(readiness.blinded_arm_payload(fixture_receipt()))
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload, payload, expected_provider=CURSOR, provider=CURSOR
+    )
+
+
+def test_blinded_arm_payload_rejects_invalid_receipt_sections() -> None:
+    arm = fixture_receipt(CLAUDE)
+    bad_arms = [
+        replace(arm, revision="bad"),
+        replace(arm, fixture_digest="c" * 63),
+        replace(arm, grading_rules_hash="D" * 64),
+        replace(arm, control=None),
+        replace(arm, browser={}),
+        replace(arm, limits=None),
+        replace(arm, boot=replace(arm.boot, commands="boot")),
+        replace(arm, doctor=replace(arm.doctor, commands=["doctor"])),
+        replace(arm, reset=None),
+    ]
+    for bad in bad_arms:
+        _assert_blinding_violation(readiness.blinded_arm_payload, bad, expected_provider=CLAUDE)
+
+
+@pytest.mark.parametrize(
+    "host_path",
+    [
+        "/Users/alice/factory",
+        "/home/bob/.ssh",
+        "/root/secret",
+        "/tmp/run-1",
+        "/tmp",
+        "/var/tmp/arm-a",
+        "/private/var/folders/xx",
+        "/etc/passwd",
+        "/srv/orch/queue",
+        "/opt/homebrew/bin/tool",
+        "/mnt/c/work",
+        "/Volumes/MacintoshHD/repo",
+        "/workspace/alex/qa-db",
+        "/app/data/qa.sqlite",
+        "/",
+        "seed --root /workspace/alex/qa-db",
+        "seed --root=/workspace/alex/qa-db",
+        'seed --root "/workspace/alex/qa-db"',
+        "seed --root '/workspace/alex/qa-db'",
+        "seed -C/workspace/alex/qa-db",
+        "seed </workspace/alex/qa-db",
+        "seed --root /",
+        "file:/workspace/alex/qa-db",
+        "docker run -v ./data:/workspace/data",
+        "http-get:/healthz --root /workspace/alex/qa-db",
+        "http-get:/Users/alice/secret",
+        "http-get:/healthz/../secret",
+        "seed --root ~alex/qa-db",
+        "seed --root ../alex/qa-db",
+        r"seed --root \workspace\alex\qa-db",
+        "~/secrets",
+        r"~\secrets",
+        r"C:\Users\alice\work",
+        "D:/work/proj",
+        r"\\fileserver\share\run",
+    ],
+)
+def test_blinded_payload_rejects_host_and_private_paths(host_path: str) -> None:
+    base = readiness.blinded_arm_payload(fixture_receipt())
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        {**base, "control": {**base["control"], "control_id": f"ctrl {host_path}"}},
+        expected_provider=CLAUDE,
+        provider=CLAUDE,
+        secrets=(host_path,),
+    )
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        {**base, "boot": [host_path]},
+        expected_provider=CURSOR,
+        provider=CURSOR,
+        secrets=(host_path,),
+    )
+
+
+@pytest.mark.parametrize(
+    "safe_commands",
+    [
+        ("http-get:/healthz",),
+        ("http-get:/api/healthz",),
+        ("http-head:/ready",),
+        ("seed --fixture fixtures/clean.sql",),
+        ("./scripts/boot.sh --port 8080 --retries 3",),
+        ("boot --bypass-cache --author alice --user bob",),
+        ("boot", "--user", "alice"),
+        ("curl", "-u", "alice"),
+        ("boot", "--user", "alice", "http-get:/healthz"),
+        ("curl", "--user", "Alice Smith"),
+        ("curl", "-u", "Alice Smith"),
+        ("curl", "--user", "Alice Smith", "http-get:/healthz"),
+        ("curl", "-u", "Alice Smith", "http-get:/healthz"),
+        ("curl", "-u", "O'Brien", "http-get:/healthz"),
+        ("curl", "--user=Alice Smith"),
+        ('curl --user "Alice Smith" http-get:/healthz',),
+        ("curl -u 'Alice Smith' http-get:/healthz",),
+        ("curl --user Alice\\ Smith http-get:/healthz",),
+        ("curl", "--user-agent", "qa-probe:v1"),
+    ],
+)
+def test_blinded_payload_allows_supported_routes_and_relative_commands(safe_commands: tuple[str, ...]) -> None:
+    arm = fixture_receipt(CLAUDE, doctor=CommandCheck(commands=safe_commands, healthy=True))
+    built = readiness.blinded_arm_payload(arm)
+    assert readiness.assert_blinded_payload(built, provider=CLAUDE)["doctor"] == list(safe_commands)
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        "claude-cloud",
+        "cursor-cloud",
+        "local-docker",
+        "claude",
+        "CLAUDE",
+        "Cursor",
+        "anthropic",
+        "arm_claude_1",
+        "worker_cursor_2",
+    ],
+)
+def test_blinded_payload_rejects_provider_names_and_hints(hint: str) -> None:
+    base = readiness.blinded_arm_payload(fixture_receipt())
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        {**base, "control": {**base["control"], "control_id": f"case-{hint}"}},
+        expected_provider="pair",
+        provider="pair",
+        secrets=(hint,),
+    )
+    tainted_arm = fixture_receipt(CLAUDE, boot=CommandCheck(commands=(f"run-{hint}",), healthy=True))
+    _assert_blinding_violation(
+        readiness.blinded_arm_payload,
+        tainted_arm,
+        expected_provider=CLAUDE,
+        secrets=() if hint in CLAUDE else (hint,),
+    )
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        *_untrusted_tokens(),
+        "Authorization: Bearer topsecretvalue",
+        "api_key=supersecret123",
+        "https%3A%2F%2Fexample.com%2Fsecret",
+        "-----BEGIN PRIVATE KEY-----",
+        "cmd\x00injected",
+        "cmd\tinjected",
+        "cmd\rinjected",
+    ],
+    ids=range(14),
+)
+def test_blinded_payload_rejects_secrets_urls_emails_and_controls(token: str) -> None:
+    base = readiness.blinded_arm_payload(fixture_receipt())
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        {**base, "control": {**base["control"], "control_id": token}},
+        expected_provider=CLAUDE,
+        provider=CLAUDE,
+        secrets=(token,),
+    )
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        {**base, "boot": [token]},
+        expected_provider=token,
+        provider=token,
+        secrets=(token,),
+    )
+
+
+@pytest.mark.parametrize(
+    "commands, secret",
+    [
+        (("boot --password demo-only",), "demo-only"),
+        (("boot --password=demo-only",), "demo-only"),
+        (('boot --password "demo-only"',), "demo-only"),
+        (("boot --password 'demo-only'",), "demo-only"),
+        (("boot", "--password", "demo-only"), "demo-only"),
+        (("boot --passwd demo-only",), "demo-only"),
+        (("boot --pass demo-only",), "demo-only"),
+        (("boot --db-pass demo-only",), "demo-only"),
+        (("boot --passphrase demo-only",), "demo-only"),
+        (("boot --pwd demo-only",), "demo-only"),
+        (("boot --token demo-only",), "demo-only"),
+        (("boot --auth-token demo-only",), "demo-only"),
+        (("boot --secret demo-only",), "demo-only"),
+        (("boot --api-key demo-only",), "demo-only"),
+        (("boot --apikey demo-only",), "demo-only"),
+        (("boot --private-key demo-only",), "demo-only"),
+        (("boot --auth demo-only",), "demo-only"),
+        (("boot --cookie demo-only",), "demo-only"),
+        (("boot --credential demo-only",), "demo-only"),
+        (("boot --session demo-only",), "demo-only"),
+        (("boot --signature demo-only",), "demo-only"),
+        (("boot --jwt demo-only",), "demo-only"),
+        (("boot -password demo-only",), "demo-only"),
+        (("boot -token demo-only",), "demo-only"),
+        (("DB_PASS=demo-only boot",), "demo-only"),
+        (("curl -u alice:demo-only",), "demo-only"),
+        (("boot --user alice:demo-only",), "demo-only"),
+        (('boot --user "alice:demo-only"',), "demo-only"),
+        (("boot", "--user", "alice:demo-only"), "demo-only"),
+        (("curl", "-u", "alice:demo-only"), "demo-only"),
+        (("curl", "--user", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-u", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-U", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--proxy-user", "Alice Smith:demo-only"), "demo-only"),
+        (("boot", "--username", "Alice Smith:demo-only"), "demo-only"),
+        (("boot", "-user", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-su", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--user=Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-u=Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-uAlice Smith:demo-only"), "demo-only"),
+        (("curl", "--user=", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--user", "=", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--user", "=Alice Smith:demo-only"), "demo-only"),
+        (("curl --user", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--user", "alice: "), "alice: "),
+        (('curl --user "Alice Smith:demo-only"',), "demo-only"),
+        (("curl -u 'Alice Smith:demo-only'",), "demo-only"),
+        (('curl --user="Alice Smith:demo-only"',), "demo-only"),
+        (('curl -u"Alice Smith:demo-only"',), "demo-only"),
+        (("curl --user Alice\\ Smith:demo-only",), "demo-only"),
+        (('curl --user "Alice Smith":demo-only',), "demo-only"),
+        (('curl --user alice:"demo only"',), "demo only"),
+        (("curl", "-U", "alice:demo-only"), "demo-only"),
+        (("curl", "--proxy-user", "alice:demo-only"), "demo-only"),
+        (("boot", "--username", "alice:demo-only"), "demo-only"),
+        (("boot", "-user", "alice:demo-only"), "demo-only"),
+        (("curl", "-ualice:demo-only"), "demo-only"),
+        (("curl", "-u", ":demo-only"), "demo-only"),
+        (("boot", "--user=", "alice:demo-only"), "demo-only"),
+        (("boot", "--user", "=", "alice:demo-only"), "demo-only"),
+        (("curl", "-H", "Authorization:", "Bearer", "demo-only"), "demo-only"),
+        (("curl", "-H", "Bearer", "demo-only"), "demo-only"),
+        (("env", "DB_PASS", "=", "demo-only", "boot"), "demo-only"),
+        (("env", "JWT=demo-only", "boot"), "demo-only"),
+    ],
+)
+def test_blinded_payload_rejects_credential_bearing_options(commands: tuple[str, ...], secret: str) -> None:
+    base = readiness.blinded_arm_payload(fixture_receipt())
+    for field in ("boot", "doctor", "reset"):
+        if field == "reset":
+            arm = fixture_receipt(CLAUDE, reset=replace(fixture_receipt(CLAUDE).reset, commands=commands))
+        else:
+            arm = fixture_receipt(CLAUDE, **{field: CommandCheck(commands=commands, healthy=True)})
+        _assert_blinding_violation(
+            readiness.blinded_arm_payload,
+            arm,
+            expected_provider=CLAUDE,
+            secrets=(secret,),
+        )
+        _assert_blinding_violation(
+            readiness.assert_blinded_payload,
+            {**base, field: list(commands)},
+            expected_provider=CURSOR,
+            provider=CURSOR,
+            secrets=(secret,),
+        )
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "secret-answer-42",
+        'quoted"secret',
+        r"back\slash\secret",
+        '"control_id":"clean-dashboard"',
+    ],
+    ids=["plain", "quoted", "backslash", "canonical-json"],
+)
+def test_blinded_payload_rejects_forbidden_values_verbatim(secret: str) -> None:
+    if secret.startswith('"control_id"'):
+        payload = readiness.blinded_arm_payload(fixture_receipt())
+        _assert_blinding_violation(
+            readiness.assert_blinded_payload,
+            payload,
+            forbidden_values=(secret,),
+            expected_provider=CLAUDE,
+            provider=CLAUDE,
+            secrets=(secret,),
+        )
+    else:
+        arm = fixture_receipt(CLAUDE, boot=CommandCheck(commands=(f"run {secret}",), healthy=True))
+        _assert_blinding_violation(
+            readiness.blinded_arm_payload,
+            arm,
+            forbidden_values=(secret,),
+            expected_provider=CLAUDE,
+            secrets=(secret,),
+        )
+        base = readiness.blinded_arm_payload(fixture_receipt())
+        _assert_blinding_violation(
+            readiness.assert_blinded_payload,
+            {**base, "control": {**base["control"], "control_id": f"ctrl {secret}"}},
+            forbidden_values={secret},
+            expected_provider=CURSOR,
+            provider=CURSOR,
+            secrets=(secret,),
+        )
+        _assert_blinding_violation(
+            readiness.assert_blinded_payload,
+            {**base, "control": {**base["control"], "control_id": f"ctrl {secret}"}},
+            forbidden_values=frozenset({secret}),
+            expected_provider=CURSOR,
+            provider=CURSOR,
+            secrets=(secret,),
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_forbidden",
+    ["secret", b"secret", [""], ["   "], [123], [None], {"secret": 1}],
+    ids=["str", "bytes", "empty-entry", "blank-entry", "int-entry", "none-entry", "dict"],
+)
+def test_blinded_payload_rejects_malformed_forbidden_values(bad_forbidden: object) -> None:
+    payload = readiness.blinded_arm_payload(fixture_receipt())
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        payload,
+        forbidden_values=bad_forbidden,
+        expected_provider=CLAUDE,
+        provider=CLAUDE,
+        secrets=("secret",),
+    )
+
+
+@pytest.mark.parametrize("bad_provider", ["other-cloud", None, 123, *_untrusted_tokens()], ids=range(10))
+def test_blinded_payload_untrusted_provider_never_echoes(bad_provider: object) -> None:
+    secret_list = (bad_provider,) if isinstance(bad_provider, str) else ()
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        {},
+        expected_provider="unknown_provider",
+        provider=bad_provider,
+        secrets=secret_list,
+    )
