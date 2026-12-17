@@ -44,6 +44,7 @@ HANDOVER_CONNECT_TIMEOUT = 10
 HANDOVER_RESULT_MAX_TIME = 20
 HANDOVER_BUNDLE_MAX_TIME = 120
 HANDOVER_MAX_ATTEMPTS = 2
+HANDOVER_BUDGET_SECONDS = 240
 SCENARIO_MARKER_CAP = 256
 SCENARIO_MARKER_TEMP = ".scenario.tmp"
 POST_BOOT_HEADING = "## Post-boot investigation (optional)"
@@ -1015,29 +1016,55 @@ def _post(link: UploadLink, path: str, connect: float, max_time: float) -> str:
 
 
 def _handover(facts: LaneFacts) -> str:
+    state = f"/tmp/swarm-{facts.pr}/handover-{facts.lane}"
     bundle = _bundle(facts)
-    commands = " &&\n".join((
-        _post(facts.links.result, f"{_folder(facts)}/{RESULT}", HANDOVER_CONNECT_TIMEOUT, HANDOVER_RESULT_MAX_TIME),
-        f"tar -czf {bundle} -C {_folder(facts)} .",
-        _post(facts.links.bundle, bundle, HANDOVER_CONNECT_TIMEOUT, HANDOVER_BUNDLE_MAX_TIME),
+
+    def upload(name: str, cap: float, link: UploadLink, path: str) -> str:
+        return (
+            f"  [ -f $s.{name}.ok ] || up {name} {cap:g}{_form_fields(link)} "
+            f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} || continue"
+        )
+
+    script = "\n".join((
+        f"( mkdir -p /tmp/swarm-{facts.pr}; s={state}; b={bundle}",
+        f"[ -s $s.end ] || echo $(($(date +%s) + {HANDOVER_BUDGET_SECONDS})) > $s.end; e=$(cat $s.end)",
+        'left() { r=$((e - $(date +%s))); [ $r -gt 0 ] || { echo "hand-over: $1 out of time"; return 1; }; '
+        "[ $r -le $2 ] || r=$2; }",
+        "up() { n=$1; left $n $2 || return 1; shift 2",
+        f"  c=$(curl -sS --connect-timeout {HANDOVER_CONNECT_TIMEOUT:g} --max-time $r -o /dev/null "
+        "-w '%{http_code}' \"$@\"); x=$?",
+        "  case $x/$c in",
+        '    0/2??) : > $s.$n.ok; echo "hand-over: $n confirmed ($c)" ;;',
+        '    0/*|6/*|7/*) echo "hand-over: $n not delivered (curl $x, HTTP $c)"; return 1 ;;',
+        '    *) : > $s.$n.unknown; echo "hand-over: $n delivery unknown (curl $x)"; return 1 ;;',
+        "  esac; }",
+        f"pack() {{ left bundle {HANDOVER_BUDGET_SECONDS} || return 1; tar -czf $b -C {_folder(facts)} . & p=$!",
+        "  (trap 'kill $w; exit' TERM; sleep $r & w=$!; wait $w && kill $p) >/dev/null 2>&1 & k=$!",
+        "  wait $p && : > $s.packed; x=$?; kill $k 2>/dev/null; wait $k; return $x; }",
+        f"for a in {' '.join(str(n) for n in range(1, HANDOVER_MAX_ATTEMPTS + 1))}; do",
+        upload(RESULT, HANDOVER_RESULT_MAX_TIME, facts.links.result, f"{_folder(facts)}/{RESULT}"),
+        "  [ -f $s.packed ] || pack || continue",
+        upload("bundle", HANDOVER_BUNDLE_MAX_TIME, facts.links.bundle, bundle),
+        "  break",
+        "done",
+        f"for n in {RESULT} bundle; do",
+        "  [ -f $s.$n.ok ] && continue",
+        '  [ -f $s.$n.unknown ] && d="delivery unknown" || d="not delivered"',
+        '  echo "Hand-over incomplete: $n, $d"; exit 1',
+        "done",
+        'echo "Hand-over complete" )',
     ))
     return (
         "## Hand-over\n"
-        f"Post `{RESULT}` first, then pack the worker folder into one bundle outside it and post the bundle. "
-        "Run this chain as one command; it stops on the first failure (including any non-2xx upload) and "
-        f"exits non-zero. Run it at most {HANDOVER_MAX_ATTEMPTS} times: if it fails, rerun the whole chain once, "
-        "right away. If that fails too, stop: never make a third attempt and do no optional work.\n\n"
-        + fenced(commands)
-        + "\n\nThe hand-over is complete only when both posts confirm a 2xx. Otherwise name the first post "
-        "that did not confirm in the last attempt:\n"
-        "- **Not delivered:** `curl: (6)`, `(7)` or `(22)`, or no curl error with a non-2xx code such as a 3xx.\n"
-        "- **Delivery unknown:** any other curl error, such as `(28)` timed out, `(18)` cut short or "
-        "`(52)`/`(56)` dropped. The object may have arrived without an acknowledgement.\n\n"
-        f"Then end your reply with `Hand-over incomplete: <{RESULT}|bundle>, <not delivered|delivery unknown>` "
-        "and never call the lane passed.\n\n"
+        f"Run this block once. It posts `{RESULT}`, packs the worker folder into a bundle outside "
+        f"it and posts the bundle, in up to {HANDOVER_MAX_ATTEMPTS} attempts within {HANDOVER_BUDGET_SECONDS} "
+        "seconds.\n\n"
+        + fenced(script)
+        + "\n\nUnless the last line is `Hand-over complete`, end your reply with it and never call the "
+        "lane passed.\n\n"
         "Leave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. "
-        "Do optional work only after both posts succeed (such as a final health check or removing the "
-        "scratch folder)."
+        "Do optional work (such as a final health check or removing the scratch folder) only after "
+        "`Hand-over complete`."
     )
 
 

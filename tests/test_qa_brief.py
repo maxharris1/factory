@@ -366,23 +366,25 @@ def _command(line: str) -> list[str]:
     return words[:-1] if words[-1:] == ["&&"] else words
 
 
-def _form_post(link: object, path: str, max_time: int) -> list[str]:
-    fields = [part for name, value in link.fields.items() for part in ("--form-string", f"{name}={value}")]
+def _form_post(name: str, link: object, path: str, cap: int) -> list[str]:
+    fields = [part for key, value in link.fields.items() for part in ("--form-string", f"{key}={value}")]
     return [
-        "c=$(curl", "-fsS", "--connect-timeout", str(qa_brief.HANDOVER_CONNECT_TIMEOUT), "--max-time", str(max_time),
-        "-o", "/dev/null", "-w", "%{http_code}", *fields, "-F", f"file=@{path}", f"{link.url})",
-        "&&", "printf", "%s\\n", "$c", "|", "grep", "-qx", "2[0-9][0-9]",
+        "[", "-f", f"$s.{name}.ok", "]", "||", "up", name, str(cap),
+        *fields, "-F", f"file=@{path}", link.url, "||", "continue",
     ]
 
 
 def _result_post(facts: LaneFacts) -> list[str]:
     path = f"/tmp/swarm-{facts.pr}/worker-{facts.lane}/result.json"
-    return _form_post(facts.links.result, path, qa_brief.HANDOVER_RESULT_MAX_TIME)
+    return _form_post("result.json", facts.links.result, path, qa_brief.HANDOVER_RESULT_MAX_TIME)
 
 
 def _bundle_post(facts: LaneFacts) -> list[str]:
     path = f"/tmp/swarm-{facts.pr}/bundle-{facts.lane}.tar.gz"
-    return _form_post(facts.links.bundle, path, qa_brief.HANDOVER_BUNDLE_MAX_TIME)
+    return _form_post("bundle", facts.links.bundle, path, qa_brief.HANDOVER_BUNDLE_MAX_TIME)
+
+
+PACK = ["[", "-f", "$s.packed", "]", "||", "pack", "||", "continue"]
 
 
 def _telemetry_form_post(facts: LaneFacts, link: object, path: str) -> list[str]:
@@ -426,11 +428,12 @@ def test_verdict_checkpoint_posts_identity_before_result_formatting(case: str, t
 
 def test_hand_over_posts_the_result_then_packs_and_posts_the_bundle() -> None:
     handover = sections(render_qa_brief(QA_FACTS, "claude-cloud"))["Hand-over"]
-    assert _commands(handover) == [
-        _result_post(QA_FACTS),
-        ["tar", "-czf", "/tmp/swarm-42/bundle-1.tar.gz", "-C", "/tmp/swarm-42/worker-1", "."],
-        _bundle_post(QA_FACTS),
-    ]
+    commands = _commands(handover)
+    steps = [commands.index(step) for step in (_result_post(QA_FACTS), PACK, _bundle_post(QA_FACTS))]
+    assert steps == sorted(steps) and steps[2] - steps[0] == 2
+    pack = next(line for line in commands if line[:1] == ["pack()"])
+    tar = pack.index("tar")
+    assert pack[tar:tar + 6] == ["tar", "-czf", "$b", "-C", "/tmp/swarm-42/worker-1", "."]
 
 
 @pytest.mark.parametrize("case", sorted(QA_CASES))
@@ -444,7 +447,7 @@ def test_brief_posts_the_result_right_after_the_verdict_and_before_the_bundle(ca
     ]
     uploads = [
         line for line in lines
-        if line[:1] in (["c=$(curl"], ["sh"]) and any(arg.startswith("file=@") for arg in line)
+        if line[:1] in (["["], ["sh"]) and any(arg.startswith("file=@") for arg in line)
     ]
     swarm = f"/tmp/swarm-{facts.pr}"
     result_post = _result_post(facts)
@@ -453,8 +456,7 @@ def test_brief_posts_the_result_right_after_the_verdict_and_before_the_bundle(ca
         result_post,
         _bundle_post(facts),
     ]
-    tar = next(index for index, line in enumerate(lines) if line[:1] == ["tar"])
-    assert lines.index(result_post) < tar
+    assert lines.index(result_post) < lines.index(PACK) < lines.index(_bundle_post(facts))
 
 
 @pytest.mark.parametrize("case", sorted(QA_CASES))
@@ -518,7 +520,7 @@ def test_hand_over_stops_and_fails_at_the_first_failed_step(case: str, failing: 
     ]
     stop = next(index for index, step in enumerate(steps) if failing in step)
     assert proc.returncode != 0
-    assert log.read_text().splitlines() == steps[:stop + 1]
+    assert log.read_text().splitlines() == steps[:stop + 1] + [steps[stop]] * (qa_brief.HANDOVER_MAX_ATTEMPTS - 1)
 
 
 @contextmanager
@@ -568,7 +570,7 @@ def test_hand_over_bundles_only_after_a_2xx_result_post(case: str, status: int, 
         assert bundle.exists()
     else:
         assert proc.returncode != 0
-        assert posts == [("result.json", status)]
+        assert posts == [("result.json", status)] * qa_brief.HANDOVER_MAX_ATTEMPTS
         assert not bundle.exists()
 
 
@@ -2060,7 +2062,7 @@ CUT_SHORT = 0
 
 @contextmanager
 def _telemetry_receiver(
-    rules: dict[str, tuple[int, float]] | None = None, *, failing_hits: int | None = None,
+    rules: dict[str, tuple[int, float] | list[tuple[int, float]]] | None = None,
 ) -> Iterator[tuple[str, list[_Hit]]]:
     hits: list[_Hit] = []
     lock = threading.Lock()
@@ -2075,13 +2077,12 @@ def _telemetry_receiver(
         def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers["Content-Length"]))
             key, name, upload = _form_parts(self.headers["Content-Type"], body)
-            suffix, (status, delay) = next(
+            suffix, rule = next(
                 ((suffix, rule) for suffix, rule in (rules or {}).items() if key.endswith(suffix)), ("", (204, 0.0))
             )
             with lock:
                 seen[suffix] = seen.get(suffix, 0) + 1
-                if failing_hits is not None and seen[suffix] > failing_hits:
-                    status, delay = 204, 0.0
+                status, delay = rule[min(seen[suffix], len(rule)) - 1] if isinstance(rule, list) else rule
                 hits.append(_Hit(self.path, key, name, status, upload))
             time.sleep(delay)
             self._reply(status)
@@ -2319,32 +2320,40 @@ class TestTelemetry:
 
 
 HANDOVER_FACTS = _with_startup()
-NOT_DELIVERED = re.compile(r"\*\*Not delivered:\*\* (.*?)\n")
-DELIVERY_UNKNOWN = re.compile(r"\*\*Delivery unknown:\*\* (.*?)\n")
+SIGNED = tuple(
+    value for link in (HANDOVER_FACTS.links.result, HANDOVER_FACTS.links.bundle) for value in link.fields.values()
+)
 
 
-def _scale_handover(monkeypatch: pytest.MonkeyPatch, connect: float, result: float, bundle: float) -> None:
-    monkeypatch.setattr(qa_brief, "HANDOVER_CONNECT_TIMEOUT", connect)
+def _scale_handover(
+    monkeypatch: pytest.MonkeyPatch, *, result: int = 1, bundle: int = 1, budget: int = 10,
+) -> None:
+    monkeypatch.setattr(qa_brief, "HANDOVER_CONNECT_TIMEOUT", 1)
     monkeypatch.setattr(qa_brief, "HANDOVER_RESULT_MAX_TIME", result)
     monkeypatch.setattr(qa_brief, "HANDOVER_BUNDLE_MAX_TIME", bundle)
+    monkeypatch.setattr(qa_brief, "HANDOVER_BUDGET_SECONDS", budget)
+
+
+def _worker(tmp_path: Path) -> Path:
+    worker = tmp_path / "swarm" / "worker-1"
+    worker.mkdir(parents=True)
+    (worker / "result.json").write_text("{}\n")
+    return worker
 
 
 def _hand_over(
-    brief: str, tmp_path: Path, url: str, *, shell: str = "sh", attempts: int = 1,
+    brief: str, tmp_path: Path, url: str, *, shell: str = "sh", env: dict[str, str] = GIT_ENV, runs: int = 1,
 ) -> tuple[list[subprocess.CompletedProcess[str]], float]:
     paths = {"/tmp/swarm-42": tmp_path / "swarm", UPLOADS: url}
-    runs = []
+    done = []
     started = time.monotonic()
-    for _ in range(attempts):
-        runs.append(run_brief_block(brief, "Hand-over", tmp_path, paths, errexit=False, shell=shell, timeout=30))
-        if runs[-1].returncode == 0:
-            break
-    return runs, time.monotonic() - started
+    for _ in range(runs):
+        done.append(run_brief_block(brief, "Hand-over", tmp_path, paths, env=env, errexit=False, shell=shell, timeout=30))
+    return done, time.monotonic() - started
 
 
-def _curl_error(stderr: str) -> int | None:
-    found = re.findall(r"curl: \((\d+)\)", stderr)
-    return int(found[0]) if found else None
+def _last_line(run: subprocess.CompletedProcess[str]) -> str:
+    return run.stdout.splitlines()[-1]
 
 
 def test_handover_constants_fit_the_margin() -> None:
@@ -2352,21 +2361,21 @@ def test_handover_constants_fit_the_margin() -> None:
 
     assert (qa_brief.STARTUP_CONNECT_TIMEOUT, qa_brief.STARTUP_MAX_TIME) == (5, 10)
     assert (
-        qa_brief.HANDOVER_CONNECT_TIMEOUT, qa_brief.HANDOVER_RESULT_MAX_TIME,
-        qa_brief.HANDOVER_BUNDLE_MAX_TIME, qa_brief.HANDOVER_MAX_ATTEMPTS,
-    ) == (10, 20, 120, 2)
-    worst = qa_brief.HANDOVER_MAX_ATTEMPTS * (qa_brief.HANDOVER_RESULT_MAX_TIME + qa_brief.HANDOVER_BUNDLE_MAX_TIME)
-    assert worst < HANDOVER_MARGIN_MINUTES * 60
-    result, tar, bundle = _commands(sections(render_qa_brief(HANDOVER_FACTS, "claude-cloud"))["Hand-over"])
-    assert (result, bundle) == (_result_post(HANDOVER_FACTS), _bundle_post(HANDOVER_FACTS))
-    assert not [arg for arg in result + bundle if arg.startswith("--retry") or arg in ("-L", "--location")]
+        qa_brief.HANDOVER_CONNECT_TIMEOUT, qa_brief.HANDOVER_RESULT_MAX_TIME, qa_brief.HANDOVER_BUNDLE_MAX_TIME,
+        qa_brief.HANDOVER_MAX_ATTEMPTS, qa_brief.HANDOVER_BUDGET_SECONDS,
+    ) == (10, 20, 120, 2, 240)
+    assert qa_brief.HANDOVER_BUDGET_SECONDS < HANDOVER_MARGIN_MINUTES * 60
+    commands = _commands(sections(render_qa_brief(HANDOVER_FACTS, "claude-cloud"))["Hand-over"])
+    assert _result_post(HANDOVER_FACTS) in commands and _bundle_post(HANDOVER_FACTS) in commands
+    words = [arg for line in commands for arg in line]
+    assert not [arg for arg in words if arg.startswith("--retry") or arg in ("-L", "--location")]
 
 
 @pytest.mark.parametrize("shell", ["sh", "bash"])
 @pytest.mark.parametrize("runner", RUNNERS)
 def test_handover_delivers_a_realistic_bundle(runner: str, shell: str, tmp_path: Path) -> None:
-    worker = tmp_path / "swarm" / "worker-1"
-    (worker / "s-1").mkdir(parents=True)
+    worker = _worker(tmp_path)
+    (worker / "s-1").mkdir()
     artifact = os.urandom(8 * 1024 * 1024)
     (worker / "s-1" / "trace.zip").write_bytes(artifact)
     (worker / "result.json").write_text('{"status": "PASS"}\n')
@@ -2374,6 +2383,9 @@ def test_handover_delivers_a_realistic_bundle(runner: str, shell: str, tmp_path:
         runs, elapsed = _hand_over(render_qa_brief(HANDOVER_FACTS, runner), tmp_path, url, shell=shell)
 
     assert runs[0].returncode == 0, runs[0].stderr
+    assert runs[0].stdout.splitlines() == [
+        "hand-over: result.json confirmed (204)", "hand-over: bundle confirmed (204)", "Hand-over complete",
+    ]
     assert elapsed < qa_brief.HANDOVER_RESULT_MAX_TIME, elapsed
     assert [hit.name for hit in hits] == DELIVERY
     assert hits[0].body == b'{"status": "PASS"}\n'
@@ -2382,72 +2394,136 @@ def test_handover_delivers_a_realistic_bundle(runner: str, shell: str, tmp_path:
     assert hashlib.sha256(packed).digest() == hashlib.sha256(artifact).digest()
 
 
-FAULTS = {"500": (500, 0.0), "301": (301, 0.0), "slow": (204, 1.5), "cut-short": (CUT_SHORT, 0.0)}
+FAULTS = {
+    "500": ((500, 0.0), "not delivered"),
+    "301": ((301, 0.0), "not delivered"),
+    "slow": ((204, 2.5), "delivery unknown"),
+    "cut-short": ((CUT_SHORT, 0.0), "delivery unknown"),
+}
 
 
 @pytest.mark.parametrize("fault", sorted(FAULTS))
-@pytest.mark.parametrize("failing", DELIVERY)
+@pytest.mark.parametrize("failing", ["result.json", "bundle"])
 def test_handover_fault_stops_and_names_its_delivery(
     failing: str, fault: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _scale_handover(monkeypatch, connect=0.5, result=0.6, bundle=0.6)
-    (tmp_path / "swarm" / "worker-1").mkdir(parents=True)
-    (tmp_path / "swarm" / "worker-1" / "result.json").write_text("{}\n")
-    brief = render_qa_brief(HANDOVER_FACTS, "claude-cloud")
+    _scale_handover(monkeypatch)
+    _worker(tmp_path)
+    rule, delivery = FAULTS[fault]
     suffix = "result.json" if failing == "result.json" else "bundle.tar.gz"
-    with _telemetry_receiver({suffix: FAULTS[fault]}) as (url, hits):
-        runs, _ = _hand_over(brief, tmp_path, url)
+    with _telemetry_receiver({suffix: rule}) as (url, hits):
+        runs, _ = _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url)
 
     assert runs[0].returncode != 0
-    names = [hit.name for hit in hits]
-    assert names == DELIVERY[:DELIVERY.index(failing) + 1]
+    assert _last_line(runs[0]) == f"Hand-over incomplete: {failing}, {delivery}"
+    attempts = [DELIVERY[DELIVERY.index("result.json" if failing == "result.json" else "bundle-1.tar.gz")]] * 2
+    assert [hit.name for hit in hits] == (attempts if failing == "result.json" else ["result.json", *attempts])
     assert (tmp_path / "swarm" / "bundle-1.tar.gz").exists() == (failing != "result.json")
-
-    handover = sections(brief)["Hand-over"]
-    refused = [int(n) for n in re.findall(r"\((\d+)\)", NOT_DELIVERED.search(handover).group(1))]
-    unknown = [int(n) for n in re.findall(r"\((\d+)\)", DELIVERY_UNKNOWN.search(handover).group(1))]
-    error = _curl_error(runs[0].stderr)
-    if fault in ("500", "301"):
-        assert error is None or error in refused, runs[0].stderr
-    else:
-        assert error in unknown and error not in refused, runs[0].stderr
 
 
 def test_handover_prose_states_the_retry_and_stop_rule() -> None:
     handover = sections(render_qa_brief(HANDOVER_FACTS, "claude-cloud"))["Hand-over"]
     assert all(phrase in handover for phrase in (
-        "at most 2 times", "third", "Hand-over incomplete: <result.json|bundle>, <not delivered|delivery unknown>",
-        "never call the lane passed", "2xx",
+        "Run this block once", "up to 2 attempts within 240 seconds",
+        "Unless the last line is `Hand-over complete`", "end your reply with it", "never call the lane passed",
     ))
-    assert NOT_DELIVERED.search(handover) and DELIVERY_UNKNOWN.search(handover)
 
 
 @pytest.mark.parametrize("shell", ["sh", "bash"])
 def test_handover_retries_once_after_a_failed_result(shell: str, tmp_path: Path) -> None:
-    (tmp_path / "swarm" / "worker-1").mkdir(parents=True)
-    (tmp_path / "swarm" / "worker-1" / "result.json").write_text("{}\n")
-    brief = render_qa_brief(HANDOVER_FACTS, "claude-cloud")
-    with _telemetry_receiver({"result.json": (500, 0.0)}, failing_hits=1) as (url, hits):
-        runs, _ = _hand_over(brief, tmp_path, url, shell=shell, attempts=qa_brief.HANDOVER_MAX_ATTEMPTS)
+    _worker(tmp_path)
+    with _telemetry_receiver({"result.json": [(500, 0.0), (204, 0.0)]}) as (url, hits):
+        runs, _ = _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url, shell=shell)
 
-    assert [run.returncode == 0 for run in runs] == [False, True]
+    assert runs[0].returncode == 0, runs[0].stderr
+    assert _last_line(runs[0]) == "Hand-over complete"
     assert [(hit.name, hit.status) for hit in hits] == [
         ("result.json", 500), ("result.json", 204), ("bundle-1.tar.gz", 204),
     ]
 
 
 @pytest.mark.parametrize("shell", ["sh", "bash"])
-def test_handover_stops_after_two_slow_bundle_attempts(
+@pytest.mark.parametrize(("first", "second", "delivery"), [
+    (CUT_SHORT, 403, "delivery unknown"),
+    (403, CUT_SHORT, "delivery unknown"),
+    (403, 403, "not delivered"),
+])
+def test_handover_keeps_an_unknown_delivery_across_attempts(
+    first: int, second: int, delivery: str, shell: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scale_handover(monkeypatch)
+    _worker(tmp_path)
+    with _telemetry_receiver({"result.json": [(first, 0.0), (second, 0.0)]}) as (url, hits):
+        runs, _ = _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url, shell=shell)
+
+    assert [(hit.name, hit.status) for hit in hits] == [("result.json", first), ("result.json", second)]
+    assert runs[0].returncode != 0
+    assert _last_line(runs[0]) == f"Hand-over incomplete: result.json, {delivery}"
+
+
+@pytest.mark.parametrize(("result", "bundle", "steps"), [
+    ([(204, 0.0)], [(403, 0.0), (CUT_SHORT, 0.0)], [
+        "hand-over: result.json confirmed (204)",
+        "hand-over: bundle not delivered (curl 0, HTTP 403)",
+        "hand-over: bundle delivery unknown (curl 18)",
+        "Hand-over incomplete: bundle, delivery unknown",
+    ]),
+    ([(403, 0.0), (CUT_SHORT, 0.0)], [(204, 0.0)], [
+        "hand-over: result.json not delivered (curl 0, HTTP 403)",
+        "hand-over: result.json delivery unknown (curl 18)",
+        "Hand-over incomplete: result.json, delivery unknown",
+    ]),
+])
+def test_handover_labels_each_step_without_signed_fields(
+    result: list, bundle: list, steps: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scale_handover(monkeypatch)
+    _worker(tmp_path)
+    with _telemetry_receiver({"result.json": result, "bundle.tar.gz": bundle}) as (url, _):
+        runs, _ = _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url)
+
+    assert runs[0].stdout.splitlines() == steps
+    assert not [value for value in SIGNED if value in runs[0].stdout + runs[0].stderr]
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_handover_stops_slow_bundles_within_one_budget(
     shell: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _scale_handover(monkeypatch, connect=0.3, result=0.4, bundle=0.6)
-    (tmp_path / "swarm" / "worker-1").mkdir(parents=True)
-    (tmp_path / "swarm" / "worker-1" / "result.json").write_text("{}\n")
+    _scale_handover(monkeypatch, bundle=2, budget=3)
+    _worker(tmp_path)
     brief = render_qa_brief(HANDOVER_FACTS, "claude-cloud")
-    with _telemetry_receiver({"bundle.tar.gz": (204, 2.0)}) as (url, hits):
-        runs, elapsed = _hand_over(brief, tmp_path, url, shell=shell, attempts=qa_brief.HANDOVER_MAX_ATTEMPTS)
+    with _telemetry_receiver({"bundle.tar.gz": (204, 4.0)}) as (url, hits):
+        first, elapsed = _hand_over(brief, tmp_path, url, shell=shell)
+        while time.time() <= int((tmp_path / "swarm" / "handover-1.end").read_text()):
+            time.sleep(0.1)
+        rerun, _ = _hand_over(brief, tmp_path, url, shell=shell)
 
-    assert len(runs) == qa_brief.HANDOVER_MAX_ATTEMPTS
-    assert all(run.returncode != 0 and _curl_error(run.stderr) == 28 for run in runs)
-    assert [hit.name for hit in hits] == DELIVERY * qa_brief.HANDOVER_MAX_ATTEMPTS
-    assert elapsed < qa_brief.HANDOVER_MAX_ATTEMPTS * (0.4 + 0.6) + 1.5, elapsed
+    lines = first[0].stdout.splitlines()
+    assert lines[:2] == ["hand-over: result.json confirmed (204)", "hand-over: bundle delivery unknown (curl 28)"]
+    assert lines[-1] == "Hand-over incomplete: bundle, delivery unknown"
+    assert set(lines[1:-1]) <= {"hand-over: bundle delivery unknown (curl 28)", "hand-over: bundle out of time"}
+    assert elapsed < 3 + 1.5, elapsed
+    assert [hit.name for hit in hits][:2] == DELIVERY and len(hits) <= 3
+    assert rerun[0].stdout.splitlines() == [
+        "hand-over: bundle out of time", "hand-over: bundle out of time", "Hand-over incomplete: bundle, delivery unknown",
+    ]
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_handover_packing_counts_against_the_budget(
+    shell: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scale_handover(monkeypatch, budget=2)
+    _worker(tmp_path)
+    tar = tmp_path / "bin" / "tar"
+    tar.parent.mkdir()
+    tar.write_text("#!/bin/sh\nexec sleep 30\n")
+    tar.chmod(0o755)
+    env = {**GIT_ENV, "PATH": f"{tar.parent}:{os.environ['PATH']}"}
+    with _telemetry_receiver() as (url, hits):
+        runs, elapsed = _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url, shell=shell, env=env)
+
+    assert [hit.name for hit in hits] == ["result.json"]
+    assert runs[0].stdout.splitlines()[1:] == ["hand-over: bundle out of time", "Hand-over incomplete: bundle, not delivered"]
+    assert elapsed < 2 + 1.5, elapsed

@@ -305,21 +305,39 @@ Right after the verdict checkpoint, write `/tmp/swarm-42/worker-3/result.json` i
 `status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or the health check failed after its one recovery, or the commit could not be checked out, and `ISSUES` otherwise.
 
 ## Hand-over
-Post `result.json` first, then pack the worker folder into one bundle outside it and post the bundle. Run this chain as one command; it stops on the first failure (including any non-2xx upload) and exits non-zero. Run it at most 2 times: if it fails, rerun the whole chain once, right away. If that fails too, stop: never make a third attempt and do no optional work.
+Run this block once. It posts `result.json`, packs the worker folder into a bundle outside it and posts the bundle, in up to 2 attempts within 240 seconds.
 
 ````
-c=$(curl -fsS --connect-timeout 10 --max-time 20 -o /dev/null -w '%{http_code}' --form-string key=qa/app/qa-run-7/lane-3/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-3/result.json https://uploads.example.com/factory-qa) && printf '%s\n' "$c" | grep -qx '2[0-9][0-9]' &&
-tar -czf /tmp/swarm-42/bundle-3.tar.gz -C /tmp/swarm-42/worker-3 . &&
-c=$(curl -fsS --connect-timeout 10 --max-time 120 -o /dev/null -w '%{http_code}' --form-string key=qa/app/qa-run-7/lane-3/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-3.tar.gz https://uploads.example.com/factory-qa) && printf '%s\n' "$c" | grep -qx '2[0-9][0-9]'
+( mkdir -p /tmp/swarm-42; s=/tmp/swarm-42/handover-3; b=/tmp/swarm-42/bundle-3.tar.gz
+[ -s $s.end ] || echo $(($(date +%s) + 240)) > $s.end; e=$(cat $s.end)
+left() { r=$((e - $(date +%s))); [ $r -gt 0 ] || { echo "hand-over: $1 out of time"; return 1; }; [ $r -le $2 ] || r=$2; }
+up() { n=$1; left $n $2 || return 1; shift 2
+  c=$(curl -sS --connect-timeout 10 --max-time $r -o /dev/null -w '%{http_code}' "$@"); x=$?
+  case $x/$c in
+    0/2??) : > $s.$n.ok; echo "hand-over: $n confirmed ($c)" ;;
+    0/*|6/*|7/*) echo "hand-over: $n not delivered (curl $x, HTTP $c)"; return 1 ;;
+    *) : > $s.$n.unknown; echo "hand-over: $n delivery unknown (curl $x)"; return 1 ;;
+  esac; }
+pack() { left bundle 240 || return 1; tar -czf $b -C /tmp/swarm-42/worker-3 . & p=$!
+  (trap 'kill $w; exit' TERM; sleep $r & w=$!; wait $w && kill $p) >/dev/null 2>&1 & k=$!
+  wait $p && : > $s.packed; x=$?; kill $k 2>/dev/null; wait $k; return $x; }
+for a in 1 2; do
+  [ -f $s.result.json.ok ] || up result.json 20 --form-string key=qa/app/qa-run-7/lane-3/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-3/result.json https://uploads.example.com/factory-qa || continue
+  [ -f $s.packed ] || pack || continue
+  [ -f $s.bundle.ok ] || up bundle 120 --form-string key=qa/app/qa-run-7/lane-3/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-3.tar.gz https://uploads.example.com/factory-qa || continue
+  break
+done
+for n in result.json bundle; do
+  [ -f $s.$n.ok ] && continue
+  [ -f $s.$n.unknown ] && d="delivery unknown" || d="not delivered"
+  echo "Hand-over incomplete: $n, $d"; exit 1
+done
+echo "Hand-over complete" )
 ````
 
-The hand-over is complete only when both posts confirm a 2xx. Otherwise name the first post that did not confirm in the last attempt:
-- **Not delivered:** `curl: (6)`, `(7)` or `(22)`, or no curl error with a non-2xx code such as a 3xx.
-- **Delivery unknown:** any other curl error, such as `(28)` timed out, `(18)` cut short or `(52)`/`(56)` dropped. The object may have arrived without an acknowledgement.
+Unless the last line is `Hand-over complete`, end your reply with it and never call the lane passed.
 
-Then end your reply with `Hand-over incomplete: <result.json|bundle>, <not delivered|delivery unknown>` and never call the lane passed.
-
-Leave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. Do optional work only after both posts succeed (such as a final health check or removing the scratch folder).
+Leave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. Do optional work (such as a final health check or removing the scratch folder) only after `Hand-over complete`.
 
 ## What a lane never does
 Never edit, commit or push, in either checkout. Never fix what you find. Report it. Never post an `orch:v1` comment. You may post an ordinary comment on pull request #42 as information for people, with `gh pr comment 42 --body-file <file>` from inside the clone.
