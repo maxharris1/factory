@@ -1855,3 +1855,17 @@ def test_run_withholds_even_a_no_go_report(monkeypatch, capsys, finite_trial):
     monkeypatch.setattr(rehearsal, "_SIZE_NOTE", "pid 42 /tmp/detail")
     assert main(["run", "--cases", "finite", "--runners", "claude-cloud"]) == 2
     assert capsys.readouterr() == ("", "report withheld: hygiene path, pid\n")
+
+
+def test_recommendation_doc_covers_every_case_risk_and_measured_shape():
+    doc = (SCRIPT.parents[1] / "docs/architecture/qa-startup-rehearsal.md").read_text()
+    assert "**Recommendation: no-go for a live integration now.**" in doc
+    assert "://" not in doc
+    for name in (*CASES, *(risk.id for risk in RISKS)):
+        assert f"`{name}`" in doc, name
+
+    claude = measure_sizes(("claude-cloud",))[0]
+    assert f"| Startup actions (fenced blocks) | {claude.baseline_startup_actions} | {claude.candidate_startup_actions} |" in doc
+    assert f"The Claude launch cap is {claude.launch_cap:,} bytes." in doc
+    for mode in claude.delivery:
+        assert f"| `{mode.mode}`" in doc, mode.mode
