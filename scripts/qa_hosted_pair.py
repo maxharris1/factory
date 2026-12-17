@@ -117,7 +117,7 @@ def _load_pair(path: str | None) -> tuple[object, set[str], set[str]]:
     return pair, unknowns, reasons
 
 
-def _ledger_reasons(path: str, evidence: object, env: Mapping[str, str]) -> set[str]:
+def _ledger_reasons(path: Path, evidence: object, env: Mapping[str, str]) -> set[str]:
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError:
@@ -127,7 +127,9 @@ def _ledger_reasons(path: str, evidence: object, env: Mapping[str, str]) -> set[
     if mode is not None and not stat.S_ISDIR(mode):
         return {"ledger-invalid"}
     receipts, _, _, _ = _load_evidence(evidence if isinstance(evidence, Mapping) else None)
-    return set() if _isolated_ledger(Path(path), receipts, env) else {"ledger-not-isolated"}
+    if not _isolated_ledger(path, receipts, env):
+        return {"ledger-not-isolated"}
+    return set() if mode is not None or path.parent.is_dir() else {"ledger-invalid"}
 
 
 def _ledger_used(ledger_dir: Path) -> bool:
@@ -151,7 +153,7 @@ def _fresh_work_root(root: Path, runner: object, ledger_dir: Path, receipts: Map
                 return False
     except (OSError, RuntimeError):
         return False
-    return _isolated_ledger(root, receipts, env)
+    return _isolated_ledger(root, receipts, env) and _isolated_ledger(root.resolve(), receipts, env)
 
 
 def _launch(
@@ -215,11 +217,13 @@ def _launch(
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+    if launch.refused:
+        raise _Refusal(*launch.refused)
     digest = hashlib.sha256(_canonical(prepared.payload).encode()).hexdigest()
     record = PairRecord.of(launch, pair_arms, payload_digest=digest)
     try:
         record.write(TrialLedger(ledger_dir))
-    except ValueError:
+    except (OSError, ValueError):
         print("unsafe hosted pair record", file=sys.stderr)
         return 2
     print(record.render())
@@ -238,17 +242,18 @@ def main(
     evidence = _read_json(args.evidence)
     assessment = assess(evidence, now=clock(), env=env)
     pair, unknowns, reasons = _load_pair(args.pair)
-    if args.ledger_dir is None:
+    ledger_dir = None if args.ledger_dir is None else Path(os.path.abspath(args.ledger_dir))
+    if ledger_dir is None:
         unknowns.add("ledger-dir")
     else:
-        reasons |= _ledger_reasons(args.ledger_dir, evidence, env)
+        reasons |= _ledger_reasons(ledger_dir, evidence, env)
     ready = assessment.decision == "go" and not unknowns and not reasons
     if not args.launch:
         reasons.add("launch-not-requested")
     elif ready:
         try:
             return _launch(
-                pair, evidence, Path(args.ledger_dir), transports=transports, env=env, clock=clock, sleep=sleep,
+                pair, evidence, ledger_dir, transports=transports, env=env, clock=clock, sleep=sleep,
             )
         except _Refusal as refusal:
             reasons.update(refusal.args)

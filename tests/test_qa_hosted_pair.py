@@ -450,6 +450,27 @@ def _work_root(provider, kind):
     return edit
 
 
+def _dotdot_work_root(provider, kind):
+    def edit(case):
+        tmp = case["tmp"]
+        target = {"production": tmp / "production", "receipt": tmp / provider / "workspace_root"}[kind] / "sub"
+        target.mkdir(parents=True)
+        (tmp / "hop").symlink_to(target, target_is_directory=True)
+        case["pair"]["arms"][provider]["work_root"] = str(tmp / "hop" / ".." / f"arm_{provider}")
+    return edit
+
+
+def _mkdir(name):
+    return lambda case: (case["tmp"] / name).mkdir()
+
+
+def _dotdot_used_ledger(case):
+    _seed_ledger(case)
+    (case["tmp"] / "other" / "sub").mkdir(parents=True)
+    (case["tmp"] / "sub").symlink_to(case["tmp"] / "other" / "sub", target_is_directory=True)
+    case["ledger"] = "sub/../ledger"
+
+
 def _case(tmp_path, evidence, api):
     pair = {"repo": "example/repo", "arms": {p: _arm(tmp_path, p) for p in PROVIDERS}}
     readers = {p: _reader(p) for p in PROVIDERS}
@@ -468,7 +489,7 @@ def _argv(case):
             (tmp_path / f"{name}.json").write_bytes(data)
             argv += [flag, str(tmp_path / f"{name}.json")]
     if case["ledger"] is not None:
-        argv += ["--ledger-dir", str(tmp_path / case["ledger"])]
+        argv += ["--ledger-dir", str(tmp_path / case["ledger"]) + "/" * case["ledger"].endswith("/")]
     return argv
 
 
@@ -508,16 +529,22 @@ REFUSALS = [
     ("ledger-receipt-root", _set("ledger", value=f"{CLAUDE}/evidence_root/ledger"), "ledger-not-isolated"),
     ("ledger-file", _set("ledger", value="pair.json"), "ledger-invalid"),
     ("ledger-symlink", _set("ledger", value="link"), "ledger-invalid"),
+    ("ledger-symlink-slash", _set("ledger", value="link/"), "ledger-invalid"),
+    ("ledger-symlink-slash-to-dir", _local(_mkdir("elsewhere"), _set("ledger", value="link/")), "ledger-invalid"),
+    ("ledger-parent-missing", _set("ledger", value="missing_parent/ledger"), "ledger-invalid"),
     ("receipt-root-loop", _receipt_root_loop, "readiness-not-qualified"),
     ("receipt-root-nul", _set("evidence", "receipts", CLAUDE, "paths", "workspace_root", value="/a\0b"),
      "readiness-not-qualified"),
     ("all-valid-launch", _set("transports", value=hosted.production_transports), "transports-unavailable"),
     ("ledger-used", _seed_ledger, "ledger-used"),
+    ("ledger-used-dotdot", _dotdot_used_ledger, "ledger-used"),
     ("transports-raise", _local(_set("transports", value=_raises)), "transports-unavailable"),
     *((f"profile-unbound:{p}", _local(_set("pair", "arms", p, "model", value="unadvertised")),
        f"profile-unbound:{p}") for p in PROVIDERS),
     *((f"work-root-{kind}:{p}", _local(_work_root(p, kind)), f"work-root-not-fresh:{p}")
       for p in PROVIDERS for kind in ("non-empty", "symlink", "config", "ledger", "receipt", "production")),
+    *((f"work-root-dotdot-{kind}:{p}", _local(_dotdot_work_root(p, kind)), f"work-root-not-fresh:{p}")
+      for p in PROVIDERS for kind in ("receipt", "production")),
     ("meter-missing", _local(_drop("readers", CURSOR)), "meter-not-live"),
     ("meter-stale", _local(_set("readers", CLAUDE, value=_reader(CLAUDE, observed_at=FIXTURE_NOW - 301))),
      "meter-not-live"),
@@ -580,7 +607,9 @@ def test_entry_point_refuses_before_any_transport(tmp_path, monkeypatch, capsys,
     assert sorted(tmp_path.rglob("*")) == entries
 
 
-@pytest.mark.parametrize("variant", ["returned", "cursor-no-browser", "claude-meter-stale"])
+@pytest.mark.parametrize("variant", [
+    "returned", "cursor-no-browser", "claude-meter-stale", "record-symlink", "ledger-dotdot-slash",
+])
 def test_local_pair_launches_and_writes_record(tmp_path, capsys, request, variant):
     evidence, env = request.getfixturevalue("trial_evidence"), request.getfixturevalue("trial_env")
     signals = dict.fromkeys(REQUIRED_BROWSER_SIGNALS, MEASURED)
@@ -609,11 +638,22 @@ def test_local_pair_launches_and_writes_record(tmp_path, capsys, request, varian
             api.set_run_status(agent, "FINISHED")
             api.set_conversation(agent, [dict(id="m1", type="assistant_message", text=text)])
 
+        if variant == "ledger-dotdot-slash":
+            (tmp_path / "ledger").mkdir(mode=0o700)
+            (tmp_path / "plain").mkdir()
+            case["ledger"] = "plain/../ledger/"
+        if variant == "record-symlink":
+            (tmp_path / "ledger").mkdir(mode=0o700)
+            (tmp_path / "ledger" / "pair-record.json").symlink_to(tmp_path / "elsewhere")
         transports = _local_transports(api, cli, case["readers"], case["roots"])
         code = hosted.main(_argv(case), transports=transports, env=env, clock=lambda: FIXTURE_NOW, sleep=sleep)
         posts = [r for r in api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
     out, err = capsys.readouterr()
     path = tmp_path / "ledger" / "pair-record.json"
+    if variant == "record-symlink":
+        assert (code, out, err) == (2, "", "unsafe hosted pair record\n")
+        assert path.is_symlink() and not (tmp_path / "elsewhere").exists()
+        return
     assert err == "" and out == path.read_text() + "\n"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     data = json.loads(out)
@@ -626,9 +666,33 @@ def test_local_pair_launches_and_writes_record(tmp_path, capsys, request, varian
         return
     assert len(posts) == 1 and len(cli.launches) == 1 and attempts == 2
     assert calls == dict.fromkeys(PROVIDERS, 3)
-    outcome = "returned" if variant == "returned" else "bad_evidence"
+    outcome = "bad_evidence" if variant == "cursor-no-browser" else "returned"
     assert data["stages"] == {CLAUDE: ["reserved", "launched", "returned"], CURSOR: ["reserved", "launched", outcome]}
-    assert code == (0 if variant == "returned" else 1)
+    assert code == (1 if variant == "cursor-no-browser" else 0)
+
+
+def test_launch_refused_after_prepare_writes_no_ledger(tmp_path, capsys, request, monkeypatch):
+    evidence, env = request.getfixturevalue("trial_evidence"), request.getfixturevalue("trial_env")
+    prepared = []
+    real_prepare = hosted.prepare
+
+    def prepare(*args, **kwargs):
+        prepared.append(real_prepare(*args, **kwargs))
+        return prepared[-1]
+
+    monkeypatch.setattr(hosted, "prepare", prepare)
+    with CursorApiFake() as api:
+        case = _case(tmp_path, evidence, api)
+        transports = _local_transports(api, case["cli"], case["readers"], case["roots"])
+        clock = lambda: FIXTURE_NOW + (4000 if prepared else 0)
+        code = hosted.main(_argv(case), transports=transports, env=env, clock=clock)
+        posts = [r for r in api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
+    out, err = capsys.readouterr()
+    result = json.loads(out)
+    assert code == 1 and err == "" and len(prepared) == 1
+    assert not posts and case["cli"].launches == []
+    assert result["decision"] == "no-go" and "readiness-not-qualified" in result["reasons"]
+    assert not (tmp_path / "ledger").exists()
 
 
 def test_entry_point_parser_accepts_only_input_paths(tmp_path, capsys):
