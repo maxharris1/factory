@@ -69,6 +69,13 @@ def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value
 
 
+def _relative_path(value: object) -> bool:
+    if not _text(value):
+        return False
+    parts = value.split("/")
+    return all(part not in ("", ".", "..", ".git") for part in parts)
+
+
 @dataclass(frozen=True)
 class StartupSpec:
     clone_dir: Path
@@ -81,6 +88,7 @@ class StartupSpec:
     attempt: int
     receipt_urls: Mapping[str, str]
     deadline_epoch: float
+    lane_outputs: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.commit, str) or not re.fullmatch("[0-9a-f]{40}", self.commit):
@@ -96,6 +104,8 @@ class StartupSpec:
         ):
             raise ValueError("invalid receipt_urls")
         object.__setattr__(self, "receipt_urls", MappingProxyType(dict(self.receipt_urls)))
+        if not isinstance(self.lane_outputs, tuple) or not all(map(_relative_path, self.lane_outputs)):
+            raise ValueError("lane outputs must be normalized relative paths")
 
     @classmethod
     def load(cls, path: Path) -> StartupSpec:
@@ -108,6 +118,10 @@ class StartupSpec:
             data[key] = Path(data[key])
         lane = data["lane"]
         doctor = lane.pop("doctor", [])
+        outputs = lane.pop("outputs", [])
+        if not isinstance(outputs, list):
+            raise ValueError("invalid lane.outputs")
+        data["lane_outputs"] = tuple(outputs)
         if not isinstance(doctor, list) or not all(map(_text, doctor)):
             raise ValueError("invalid lane.doctor")
         if not _text(lane.get("boot")) or (lane.get("recover") is not None and not _text(lane["recover"])):
@@ -336,6 +350,11 @@ def _post_receipt(spec: StartupSpec, phase: str) -> bool:
         return False
 
 
+def _lane_output(spec: StartupSpec, name: str) -> bool:
+    path = name.rstrip("/")
+    return any(path == output or path.startswith(output + "/") for output in spec.lane_outputs)
+
+
 def _checkout(run: _Run) -> bool:
     spec = run.spec
 
@@ -359,9 +378,17 @@ def _checkout(run: _Run) -> bool:
         common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
         if Path(_git(tree, "rev-parse", "--show-toplevel")) != tree or _git(tree, *common) != _git(clone, *common):
             raise ValueError("worktree path belongs to another repository")
+        hidden = [line[2:] for line in _git(tree, "ls-files", "-v").splitlines() if not line.startswith("H ")]
+        changed = _git(tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no")
+        extra = _git(tree, "ls-files", "--others", "--exclude-per-directory=.gitignore")
+        ignored = _git(tree, "ls-files", "--others", "--ignored", "--directory", "--exclude-per-directory=.gitignore")
+        dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()), *extra.splitlines(),
+                 *(name for name in ignored.splitlines() if not _lane_output(spec, name))]
+        if dirty:
+            raise ValueError(f"worktree has local changes, left untouched: {', '.join(dirty[:5])}")
         reused = _git(tree, "rev-parse", "HEAD") == sha and _git(tree, "branch", "--show-current") == ""
         if not reused:
-            _git(tree, "checkout", "--detach", sha)
+            _git(tree, "checkout", "--no-overwrite-ignore", "--detach", sha)
     else:
         _git(clone, "worktree", "add", "--detach", str(tree), sha)
     if _git(tree, "rev-parse", "HEAD") != sha:
@@ -828,6 +855,8 @@ def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
         with _sigterm_guard(run), _startup_lock(spec):
             try:
                 run.current_stage = "checkout"
+                for phase in STARTUP_PHASES:
+                    (spec.startup_dir / f"{phase}.json").unlink(missing_ok=True)
                 run.post("checkout-start")
                 run.reused = _checkout(run)
                 run.reach("checkout")
@@ -1017,7 +1046,7 @@ class ComparisonCase:
     divergence: str | None = None
 
     def lane_config(self, port: int) -> QaLane:
-        gate = "until test -e go; do sleep 0.05; done; " if self.fault else ""
+        gate = "until test -e ../go; do sleep 0.05; done; " if self.fault else ""
         server = f"echo $$ >> launches; {gate}exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
         if self.long_running:
             url = f"http://127.0.0.1:{port}/version"
@@ -1075,6 +1104,7 @@ CASES: Mapping[str, ComparisonCase] = MappingProxyType({
     )
 })
 _SINGLE = ComparisonCase("single")
+_CASE_OUTPUTS = ("built", "healed", "launches", "recovered")
 
 
 @dataclass(frozen=True)
@@ -1109,7 +1139,7 @@ def _drive(
 
     def release() -> None:
         if worktree.is_dir():
-            (worktree / "go").touch()
+            (worktree.parent / "go").touch()
 
     procs: list[subprocess.Popen] = []
     with ThreadPoolExecutor(2) as pool:
@@ -1190,7 +1220,8 @@ def _make_disposable_repo(root: Path, env: Mapping[str, str]) -> tuple[Path, str
     _run_git(clone, env, "fetch", "origin", "main")
     _run_git(clone, env, "checkout", "-b", "base", "FETCH_HEAD")
     (origin / "version").write_text("target", encoding="utf-8")
-    _run_git(origin, env, "add", "version")
+    (origin / ".gitignore").write_text("".join(f"/{name}\n" for name in _CASE_OUTPUTS), encoding="utf-8")
+    _run_git(origin, env, "add", "version", ".gitignore")
     _run_git(origin, env, "commit", "-m", "target")
     target = _run_git(origin, env, "rev-parse", "HEAD")
     _run_git(origin, env, "commit", "--allow-empty", "-m", "later")
@@ -1420,7 +1451,8 @@ def run_candidate(
         "startup_dir": str(startup_dir), "run_id": facts.run_id, "lane_no": facts.lane, "attempt": facts.attempt,
         "receipt_urls": collector.urls(), "deadline_epoch": time.time() + HANDOVER_RESERVE_SECONDS + case.startup_seconds,
         "lane": {"boot": facts.lane_config.boot, "base_url": facts.lane_config.base_url,
-                 "doctor": list(facts.lane_config.doctor), "recover": facts.lane_config.recover},
+                 "doctor": list(facts.lane_config.doctor), "recover": facts.lane_config.recover,
+                 "outputs": list(_CASE_OUTPUTS)},
     }), encoding="utf-8")
 
     brief = render_candidate_brief(facts, runner, spec_path=spec_path, script=Path(__file__).resolve())

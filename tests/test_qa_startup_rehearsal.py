@@ -107,6 +107,12 @@ def git(path, *args):
     ).strip()
 
 
+LANE_OUTPUTS = (
+    "booted", "built", "checking", "child", "count", "go", "healed", "late", "launches", "leader", "once", "pid",
+    "recovered", "retried", "touched",
+)
+
+
 def make_repo(tmp_path):
     origin, clone = tmp_path / "origin", tmp_path / "clone"
     for repo in (origin, clone):
@@ -117,7 +123,8 @@ def make_repo(tmp_path):
     git(clone, "fetch", "origin", "main")
     git(clone, "checkout", "-b", "base", "FETCH_HEAD")
     (origin / "version").write_text("target")
-    git(origin, "add", "version")
+    (origin / ".gitignore").write_text("".join(f"/{name}\n" for name in (*LANE_OUTPUTS, "local_settings.py", "vendor")))
+    git(origin, "add", "version", ".gitignore")
     git(origin, "commit", "-m", "target")
     target = git(origin, "rev-parse", "HEAD")
     git(origin, "commit", "--allow-empty", "-m", "later")
@@ -133,7 +140,8 @@ def write_spec(tmp_path, revision, urls, **changes):
     spec = dict(clone_dir=str(tmp_path / "clone"), worktree_dir=str(tmp_path / "worktree"),
                 startup_dir=str(tmp_path / "startup"), run_id="run", lane_no=1, attempt=1, receipt_urls=urls,
                 deadline_epoch=2_000_000_000, commit=revision,
-                lane=dict(boot="true", base_url=f"http://127.0.0.1:{free_port()}", doctor=["true"]))
+                lane=dict(boot="true", base_url=f"http://127.0.0.1:{free_port()}", doctor=["true"],
+                          outputs=list(LANE_OUTPUTS)))
     spec["lane"] |= changes.pop("lane", {})
     path.write_text(json.dumps(spec | changes))
     return path
@@ -153,6 +161,154 @@ def test_checkout_exact_revision_ok_and_rerun_is_idempotent(tmp_path):
             assert git(spec.clone_dir, "rev-parse", "HEAD") == base
             assert json.loads((spec.startup_dir / "checkout.json").read_bytes())["commit"] == target
         assert [r.phase for r in collector.observed() if r.accepted] == list(FULL) * 2
+
+
+def unstaged(tree):
+    (tree / "version").write_text("tampered")
+
+
+def staged(tree):
+    unstaged(tree)
+    git(tree, "add", "version")
+
+
+def deleted(tree):
+    (tree / "version").unlink()
+
+
+def extra(tree):
+    (tree / "extra.py").write_text("TAMPERED = True\n")
+
+
+def staged_extra(tree):
+    extra(tree)
+    git(tree, "add", "extra.py")
+
+
+def ignored_package(tree):
+    (tree / "vendor").mkdir()
+    (tree / "vendor" / "__init__.py").write_text("VALUE = 'local'\n")
+
+
+def empty_ignored_package(tree):
+    (tree / "vendor").mkdir()
+
+
+def ignored_module(tree):
+    (tree / "local_settings.py").write_text("VALUE = 'local'\n")
+
+
+def hidden(tree):
+    git(tree, "update-index", "--assume-unchanged", "version")
+    unstaged(tree)
+
+
+def source(tree):
+    return {str(path.relative_to(tree)): path.read_bytes() for path in tree.rglob("*") if path.is_file() and path.name != ".git"}
+
+
+@pytest.mark.parametrize("tamper, start", [
+    *((tamper, "target") for tamper in (unstaged, staged, deleted, extra, staged_extra, hidden, ignored_package,
+                                        empty_ignored_package, ignored_module)),
+    (extra, "base"), (staged_extra, "base"),
+])
+def test_changed_worktree_is_blocked_untouched_and_never_booted(tmp_path, tamper, start):
+    target = make_repo(tmp_path)
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), lane=dict(boot="echo $$ >> launches")))
+        if start == "target":
+            assert run_candidate_startup(spec).status == "READY"
+        else:
+            git(spec.clone_dir, "worktree", "add", "--detach", spec.worktree_dir, "HEAD")
+        head = git(spec.worktree_dir, "rev-parse", "HEAD")
+        tamper(spec.worktree_dir)
+        index = git(spec.worktree_dir, "ls-files", "-s", "-v")
+        before, seen = source(spec.worktree_dir), len(collector.observed())
+        result = run_candidate_startup(spec)
+        assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "checkout")
+        assert result.reached == () and result.posted == ("checkout-start",) and not result.reused
+        assert [r.phase for r in collector.observed()[seen:]] == ["checkout-start"]
+        assert not (spec.startup_dir / "checkout.json").exists()
+        assert source(spec.worktree_dir) == before
+        assert git(spec.worktree_dir, "rev-parse", "HEAD") == head
+        assert git(spec.worktree_dir, "ls-files", "-s", "-v") == index
+        assert len(lines(spec.worktree_dir / "launches")) == (start == "target")
+
+
+def test_reuse_keeps_ignored_lane_outputs_and_switches_clean_revisions(tmp_path):
+    target = make_repo(tmp_path)
+    later = git(tmp_path / "origin", "rev-parse", "HEAD")
+    boot = "echo $$ >> launches; mkdir -p built; echo $$ >> built/log"
+    for revision, reused in ((target, False), (target, True), (later, False), (target, False)):
+        spec = StartupSpec.load(write_spec(tmp_path, revision, {}, lane=dict(boot=boot)))
+        result = run_candidate_startup(spec)
+        assert result.status == "READY" and result.reused is reused
+        assert git(spec.worktree_dir, "rev-parse", "HEAD") == revision
+    assert (spec.worktree_dir / "version").read_text() == "target"
+    assert len(lines(spec.worktree_dir / "launches")) == len(lines(spec.worktree_dir / "built" / "log")) == 4
+
+
+LOCAL_SETTINGS_BOOT = (
+    f"{shlex.quote(sys.executable)} -B -c \"import os, sys; from pathlib import Path; sys.path.insert(0, ''); "
+    "os.path.exists('local_settings.py') or Path('local_settings.py').write_text('VALUE=' + repr(Path('version').read_text())); "
+    "import local_settings; open('launches', 'a').write(Path('version').read_text() + ' ' + local_settings.VALUE + '\\n')\""
+)
+
+
+def edit_local_settings(tree):
+    (tree / "local_settings.py").write_text("VALUE = 'local'\n")
+
+
+@pytest.mark.parametrize("edit, switch", [(edit_local_settings, False), (None, False), (None, True)])
+def test_ignored_module_an_earlier_boot_created_blocks_reuse_and_switch(tmp_path, edit, switch):
+    target = make_repo(tmp_path)
+    origin = tmp_path / "origin"
+    (origin / "version").write_text("next")
+    git(origin, "commit", "-am", "next")
+    revision = git(origin, "rev-parse", "HEAD") if switch else target
+    lane = dict(boot=LOCAL_SETTINGS_BOOT)
+    assert run_candidate_startup(StartupSpec.load(write_spec(tmp_path, target, {}, lane=lane))).status == "READY"
+    tree = tmp_path / "worktree"
+    assert lines(tree / "launches") == ["target target"]
+    if edit:
+        edit(tree)
+    before = source(tree)
+    with FakeUploadCollector("run", 1, 1, revision) as collector:
+        spec = StartupSpec.load(write_spec(tmp_path, revision, collector.urls(), lane=lane))
+        result = run_candidate_startup(spec)
+        assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "checkout")
+        assert "local_settings.py" in result.detail and result.posted == ("checkout-start",) and not result.reused
+        assert [r.phase for r in collector.observed() if r.accepted] == ["checkout-start"]
+    assert not (spec.startup_dir / "checkout.json").exists()
+    assert source(tree) == before
+    assert git(tree, "rev-parse", "HEAD") == target
+    assert lines(tree / "launches") == ["target target"]
+
+
+@pytest.mark.parametrize("outputs", [["/built"], ["built/"], ["."], [".."], ["built/../version"], [".git"], [""], "built", [1]])
+def test_spec_rejects_lane_outputs_that_are_not_normalized_relative_paths(tmp_path, outputs):
+    with pytest.raises(ValueError):
+        StartupSpec.load(write_spec(tmp_path, MISSING, {}, lane=dict(outputs=outputs)))
+
+
+@pytest.mark.parametrize("path", ["go", "built/__init__.py"])
+def test_switch_that_would_overwrite_ignored_local_file_is_blocked(tmp_path, path):
+    target = make_repo(tmp_path)
+    origin = tmp_path / "origin"
+    lane = dict(boot="echo $$ >> launches")
+    assert run_candidate_startup(StartupSpec.load(write_spec(tmp_path, target, {}, lane=lane))).status == "READY"
+    tree = tmp_path / "worktree"
+    for root, text in ((tree, "local"), (origin, "revision")):
+        (root / path).parent.mkdir(exist_ok=True)
+        (root / path).write_text(text)
+    git(origin, "add", "-f", path)
+    git(origin, "commit", "-m", "track ignored path")
+    revision = git(origin, "rev-parse", "HEAD")
+    before = source(tree)
+    result = run_candidate_startup(StartupSpec.load(write_spec(tmp_path, revision, {}, lane=lane)))
+    assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "checkout")
+    assert source(tree) == before
+    assert git(tree, "rev-parse", "HEAD") == target
 
 
 def test_checkout_missing_revision_is_blocked_setup(tmp_path):
@@ -1068,7 +1224,7 @@ def test_concurrent_row_holds_the_first_boot_until_the_second_contends(tmp_path,
         events.append(f"{name} start")
         if name == "first":
             deadline = time.monotonic() + 5
-            while not (tree / "go").exists():
+            while not (tmp_path / "go").exists():
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
         events.append(f"{name} end")
