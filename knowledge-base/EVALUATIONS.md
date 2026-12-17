@@ -173,9 +173,12 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
 reliability even when attribution fails. Platform credit requires consistent,
 fresh receipts for the attempt, runner and environment fingerprint. A Gemini
 run on Cursor belongs to Cursor. Model credit also requires a single receipt
-that confirms the pinned model and matching effort setting. The
-[profile tests](../tests/test_qa_trial_profiles.py) show how a provider
-record can establish the environment while leaving the model unverified.
+that confirms the pinned model and matching effort setting. For
+[exact profile credit](../docs/architecture/qa-trial-profiles.md), an
+independent receipt must confirm both explicit pins. If either arm omits
+effort, the strongest comparison is `model`. The
+[profile tests](../tests/test_qa_trial_profiles.py) cover both labels and
+show why a provider record alone can establish only the environment.
 
 ## How do we score the three-arm QA trial?
 
@@ -196,6 +199,12 @@ mismatched or frozen after collection, or when live arms are under-budget,
 drifted, unverified, incomplete or confounded by fallbacks. Matched controls
 never enter live comparisons, and reports are invariant under arm relabeling
 (see the [three-arm evaluation tests](../tests/test_qa_three_arm_eval.py)).
+
+Both comparisons require a UTC start strictly after the freeze for every
+live assignment and ordered starts for its retries. A no-run or a missing
+start leaves the counts descriptive (`incomplete-timing`). The
+[evaluator](../scripts/qa_three_arm_eval.py) rejects tied starts and reversed
+chronology so a later return cannot inherit first-attempt credit.
 
 ## How do we compare matched QA challenges?
 

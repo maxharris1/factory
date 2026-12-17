@@ -511,6 +511,12 @@ def _attributed(exc: LaunchError, failure: LaunchFailureClass) -> LaunchError:
     return exc
 
 
+def _refuse_model_params(lane: Lane) -> None:
+    if lane.model_params:
+        refusal = LaunchFailed(f"{RUNNER_NAME} cannot send model_params on a cloud launch")
+        raise _attributed(refusal, LaunchFailureClass.CONFIG)
+
+
 def launch_failure_class(exc: Exception) -> LaunchFailureClass:
     failure = getattr(exc, "_launch_failure", None) if isinstance(exc, LaunchFailed) else None
     return failure if isinstance(failure, LaunchFailureClass) else LaunchFailureClass.UNKNOWN
@@ -1405,6 +1411,7 @@ class ClaudeCloudRunner:
         return checkout
 
     def build_launch_argv(self, lane: Lane, *, cli_environment: str | None = None) -> list[str]:
+        _refuse_model_params(lane)
         argv = [self.config.claude_binary]
         if cli_environment:
             argv.extend(["--environment", cli_environment])
@@ -1489,6 +1496,7 @@ class ClaudeCloudRunner:
         _write_json_atomic(self._lane_marker(lane.lane_id), _lane_record(record))
 
     def launch(self, lane: Lane) -> Launched:
+        _refuse_model_params(lane)
         if lane.lane_id in self._by_lane:
             return replace(self._by_lane[lane.lane_id], adopted=True)
 

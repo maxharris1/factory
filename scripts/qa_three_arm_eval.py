@@ -3,8 +3,9 @@ import math
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from statistics import NormalDist
 
@@ -37,6 +38,15 @@ ATTEMPT_DISPOSITIONS = (
 OUTCOMES = ("no-run", *ATTEMPT_DISPOSITIONS)
 INCOMPLETE_OUTCOMES = ("active", "missing-observation")
 SERVICE_DISPOSITIONS = ("returned", "timeout")
+MAX_ENUMERATED_TICKETS = 50_000
+MAX_EXACT_VERIFIED_TICKETS = 5_000
+CLOSE_CALL_MARGIN = 1e-7
+COVERAGE_ASSUMPTIONS = (
+    "independent-assignment-at-target-shares",
+    "every-assignment-counts-toward-its-arm",
+    "fixed-live-ticket-volume",
+)
+COVERAGE_DISTINCT_FROM = ("statistical-power", "actual-service", "grading", "authorization")
 
 
 def _fraction(value: object, field: str) -> float:
@@ -187,6 +197,20 @@ class Ticket:
     attempts: tuple[Attempt, ...]
     defect_present: bool | None = None
     grade: Grade | None = None
+
+    def __post_init__(self) -> None:
+        previous_start = previous_event = None
+        for attempt in self.attempts:
+            if attempt.created_at is not None:
+                if attempt.created_at == previous_start:
+                    raise ValueError("ambiguous attempt order: identical start times")
+                previous_start = attempt.created_at
+            for event in (attempt.created_at, attempt.returned_at):
+                if event is None:
+                    continue
+                if previous_event is not None and event < previous_event:
+                    raise ValueError("attempt order contradicts timestamps")
+                previous_event = event
 
     @property
     def outcome(self) -> str:
@@ -603,6 +627,131 @@ def sample_budget(criteria: TrialCriteria) -> TrialBudget:
     )
 
 
+@dataclass(frozen=True)
+class AssignmentCoverage:
+    target_shares: dict[str, float]
+    tickets_per_arm: int
+    nominal_total_tickets: int
+    nominal_joint_coverage: float | None
+    coverage_target: float | None
+    total_tickets_for_coverage_target: int | None
+    unavailable: str | None
+    estimate: str = "conditional-forecast"
+    method: str = "exact-multinomial"
+    assumptions: tuple[str, ...] = COVERAGE_ASSUMPTIONS
+    distinct_from: tuple[str, ...] = COVERAGE_DISTINCT_FROM
+
+
+@dataclass(frozen=True)
+class BudgetPlan(TrialBudget):
+    assignment_coverage: AssignmentCoverage
+
+
+def _binomial_pmf(n: int, x: int, p: float) -> float:
+    log_ways = math.lgamma(n + 1) - math.lgamma(x + 1) - math.lgamma(n - x + 1)
+    return math.exp(log_ways + x * math.log(p) + (n - x) * math.log1p(-p))
+
+
+def joint_assignment_coverage(total: int, per_arm: int, shares: Sequence[float]) -> float | None:
+    """P(every arm gets >= per_arm of `total` independent draws at `shares`, normalized); None beyond the enumeration limit."""
+    if total > MAX_ENUMERATED_TICKETS:
+        return None
+    if total < 3 * per_arm:
+        return 0.0
+    largest, second, third = sorted(shares, reverse=True)
+    largest /= math.fsum(shares)
+    q = second / (second + third)
+    both_reach_by_draws = [0.0] * (2 * per_arm)
+    for draws in range(2 * per_arm - 1, total - per_arm):
+        both_reach_by_draws.append(
+            both_reach_by_draws[-1]
+            + q * _binomial_pmf(draws, per_arm - 1, q)
+            + (1 - q) * _binomial_pmf(draws, draws + 1 - per_arm, q)
+        )
+    coverage = math.fsum(
+        _binomial_pmf(total, first, largest) * both_reach_by_draws[total - first]
+        for first in range(per_arm, total - 2 * per_arm + 1)
+    )
+    return min(1.0, coverage)
+
+
+def exact_joint_assignment_coverage(total: int, per_arm: int, shares: Sequence[float]) -> Fraction:
+    """The same probability in rational arithmetic, reading each share as its decimal value, normalized."""
+    if total < 3 * per_arm:
+        return Fraction(0)
+    decimals = [Fraction(repr(share)) for share in shares]
+    scale = math.lcm(*(share.denominator for share in decimals))
+    largest, second, third = sorted(int(share * scale) for share in decimals)[::-1]
+    pair = second + third
+    both_reach = [0] * (2 * per_arm) + [math.comb(2 * per_arm, per_arm) * (second * third) ** per_arm]
+    for draws in range(2 * per_arm, total - per_arm):
+        entering = math.comb(draws, per_arm - 1) * (second * third) ** per_arm
+        both_reach.append(
+            pair * both_reach[-1] + entering * (third ** (draws - 2 * per_arm + 1) + second ** (draws - 2 * per_arm + 1))
+        )
+    ways = sum(
+        math.comb(total, first) * largest**first * both_reach[total - first]
+        for first in range(per_arm, total - 2 * per_arm + 1)
+    )
+    return Fraction(ways, (largest + pair) ** total)
+
+
+def _reaches(total: int, per_arm: int, shares: Sequence[float], target: float) -> bool | None:
+    """Whether coverage at `total` reaches `target`; close calls are settled exactly, or None when too large to."""
+    coverage = joint_assignment_coverage(total, per_arm, shares)
+    if coverage is None:
+        return None
+    if abs(coverage - target) > CLOSE_CALL_MARGIN:
+        return coverage > target
+    if total > MAX_EXACT_VERIFIED_TICKETS:
+        return None
+    return exact_joint_assignment_coverage(total, per_arm, shares) >= Fraction(repr(target))
+
+
+def _tickets_for_coverage(per_arm: int, shares: Sequence[float], target: float, start: int) -> int | str:
+    """The smallest volume reaching `target`, or the reason it is withheld."""
+    low, high = 3 * per_arm - 1, max(start, 3 * per_arm)
+    while not (reached := _reaches(high, per_arm, shares, target)):
+        if reached is None:
+            return "close-call-beyond-exact-verification-limit"
+        if high >= MAX_ENUMERATED_TICKETS:
+            return "beyond-exact-enumeration-limit"
+        low, high = high, min(2 * high, MAX_ENUMERATED_TICKETS)
+    while high - low > 1:
+        middle = (low + high) // 2
+        reached = _reaches(middle, per_arm, shares, target)
+        if reached is None:
+            return "close-call-beyond-exact-verification-limit"
+        low, high = (low, middle) if reached else (middle, high)
+    return high
+
+
+def plan_budget(criteria: TrialCriteria, coverage_target: float | None = None) -> BudgetPlan:
+    budget = sample_budget(criteria)
+    if coverage_target is not None:
+        coverage_target = _open_fraction(coverage_target, "coverage_target")
+    shares = tuple(criteria.target_shares[arm] for arm in ARMS)
+    nominal = joint_assignment_coverage(budget.total_tickets, budget.tickets_per_arm, shares)
+    planned = None if coverage_target is None else _tickets_for_coverage(
+        budget.tickets_per_arm, shares, coverage_target, budget.total_tickets,
+    )
+    unavailable = "beyond-exact-enumeration-limit" if nominal is None else None
+    if isinstance(planned, str):
+        unavailable, planned = unavailable or planned, None
+    return BudgetPlan(
+        **{field.name: getattr(budget, field.name) for field in fields(TrialBudget)},
+        assignment_coverage=AssignmentCoverage(
+            target_shares=dict(criteria.target_shares),
+            tickets_per_arm=budget.tickets_per_arm,
+            nominal_total_tickets=budget.total_tickets,
+            nominal_joint_coverage=nominal,
+            coverage_target=coverage_target,
+            total_tickets_for_coverage_target=planned,
+            unavailable=unavailable,
+        ),
+    )
+
+
 def _adjusted_interval(ci: ClusterInterval, alpha: float) -> ClusterInterval:
     if ci.rate is None:
         return ci
@@ -705,8 +854,8 @@ def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
     ]
     if live_times and min(live_times) <= frozen_at:
         shared_blockers.add("criteria-after-collection")
-    elif any(ticket.attempts for ticket in live_tickets) and not live_times:
-        shared_blockers.add("incomplete")
+    if any(not ticket.attempts or any(a.created_at is None for a in ticket.attempts) for ticket in live_tickets):
+        shared_blockers.add("incomplete-timing")
     if any(arm.within_drift is not True for arm in reconciled.live.arms.values()):
         shared_blockers.add("drifted")
 
@@ -835,6 +984,10 @@ def main(argv: list[str] | None = None) -> int:
     budget_src.add_argument("--criteria", type=Path, help="Frozen trial criteria JSON")
     budget_src.add_argument("--cohort", type=Path, help="Frozen cohort JSON with criteria and tickets")
     budget_src.add_argument("--synthetic", action="store_true", help="Use the built-in synthetic 40/30/30 criteria")
+    budget_cmd.add_argument(
+        "--coverage-target", type=float,
+        help="Forecast the live volume at which every arm reaches its minimum with this probability, in (0, 1)",
+    )
     budget_cmd.add_argument("--format", choices=("json",), default="json")
 
     report = modes.add_parser("report", help="Reconcile attempts, score assigned arms and evaluate comparisons")
@@ -853,7 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
                 criteria = load_criteria(args.criteria)
             else:
                 criteria = load_cohort(args.cohort).criteria
-            print(render(sample_budget(criteria)))
+            print(render(plan_budget(criteria, args.coverage_target)))
         else:
             cohort = cohort_from_mapping(synthetic_cohort()) if args.synthetic else load_cohort(args.cohort)
             print(render(decide(cohort, frozen_digest=args.frozen_digest)))
