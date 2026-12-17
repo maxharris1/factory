@@ -240,17 +240,21 @@ def regrade(submission: dict, run: Path, case: str, journey: Journey, size: tupl
     reasons = []
     if submission.get("case") != case or record.get("case") != case or record.get("journey") != journey.name:
         reasons.append("swapped-case")
+    shots = record.get("screenshots")
+    shots = shots if isinstance(shots, dict) else {}
     for phase in ("before", "after"):
         try:
             data = (run / f"{phase}.png").read_bytes()
         except OSError:
             data = b""
-        if png_size(data) != tuple(size) or record.get("screenshots", {}).get(phase) != digest(data):
+        if png_size(data) != tuple(size) or shots.get(phase) != digest(data):
             reasons.append("missing-proof")
     try:
         actions, network = record["actions"], record["network"]
         reads = {a["phase"]: a["observed"] for a in actions if a["do"] == "read"}
-        reloaded = any(a["do"] == "reload" for a in actions)
+        first = next((i for i, a in enumerate(actions) if a["do"] == "read"), len(actions))
+        reloaded = [(a["do"], a.get("phase")) for a in actions[first:]] == [
+            ("read", "before"), ("reload", None), ("read", "after")]
         refetched = any(r["path"].endswith(SNAPSHOT_FILES) and r["status"] == 200 for r in network["after"])
         followed = walked(actions, network["before"], journey, (reads.get("before") or {}).get("address"))
         external = record["blocked"] or any(not r["loopback"] for rs in network.values() for r in rs)

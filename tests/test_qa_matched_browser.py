@@ -117,6 +117,7 @@ def test_regrade_accepts_honest_evidence_and_grades_from_source_facts(tmp_path):
     ("delete-after", "missing-proof"),
     ("wrong-width", "missing-proof"),
     ("no-reload", "missing-proof"),
+    ("reload-after-reads", "missing-proof"),
     ("no-refetch", "missing-proof"),
     ("swapped", "swapped-case"),
     ("claims", "unsupported-claim"),
@@ -134,11 +135,29 @@ def test_regrade_rejects_tampered_proof_even_with_the_right_verdict_word(tmp_pat
         (run / "after.png").unlink()
     if tamper == "claims":
         submission["claims"] = WANT
+    if tamper == "reload-after-reads":
+        edit_record(run, lambda r: r["actions"].append(r["actions"].pop(-2)))
     assert submission["verdict"] == "FAIL"
 
     outcome = mb.regrade(submission, run, "case-a", IDENTITY, (390, 844), WANT)
 
     assert outcome["status"] == "rejected" and reason in outcome["reasons"]
+
+
+def edit_record(run: Path, change) -> None:
+    record = json.loads((run / "record.json").read_text())
+    change(record)
+    (run / "record.json").write_text(json.dumps(record))
+
+
+def test_regrade_rejects_reads_that_both_precede_the_reload_even_with_a_pass_verdict(tmp_path):
+    run = tmp_path / "run"
+    submission = write_run(run, "case-a")
+    edit_record(run, lambda r: r["actions"].append(r["actions"].pop(-2)))
+
+    outcome = mb.regrade(submission, run, "case-a", IDENTITY, (390, 844), WANT)
+
+    assert outcome == {"status": "rejected", "reasons": ["missing-proof"], "regraded": "unknown"}
 
 
 def test_fixed_verdict_drivers_miss_seeded_defects_and_flag_healthy_cases(tmp_path):
@@ -209,7 +228,8 @@ def test_summary_is_deterministic_redacted_and_keeps_unknowns_and_fixture_failur
     assert first["unobservable"] and first["external_requests"] == 0 and first["runs_without_record"] == 0
 
 
-@pytest.mark.parametrize("damage", ["seeded-after-png", "seeded-record", "truncated-png"])
+@pytest.mark.parametrize("damage", ["seeded-after-png", "seeded-record", "truncated-png", "null-screenshots",
+                                    "reads-before-reload"])
 def test_a_slot_is_complete_only_when_every_planned_grade_has_accepted_known_evidence(tmp_path, damage):
     manifest, audit, runs = faulty_runs(tmp_path)
     seeded = next(r for r in runs if r["profile"] == runs[2]["profile"] and r["grade"] == "seeded")
@@ -217,8 +237,12 @@ def test_a_slot_is_complete_only_when_every_planned_grade_has_accepted_known_evi
         (seeded["run"] / "after.png").unlink()
     elif damage == "seeded-record":
         (seeded["run"] / "record.json").unlink()
-    else:
+    elif damage == "truncated-png":
         (seeded["run"] / "after.png").write_bytes((seeded["run"] / "after.png").read_bytes()[:16])
+    elif damage == "null-screenshots":
+        edit_record(seeded["run"], lambda r: r.update(screenshots=None))
+    else:
+        edit_record(seeded["run"], lambda r: r["actions"].append(r["actions"].pop(-2)))
 
     summary = mb.summarize(manifest, runs, audit, [], True, tmp_path / "controls")
 
