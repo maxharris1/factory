@@ -369,6 +369,14 @@ def _form_post(link: object, path: str) -> list[str]:
     ]
 
 
+def _telemetry_form_post(facts: LaneFacts, link: object, path: str) -> list[str]:
+    fields = [part for name, value in link.fields.items() for part in ("--form-string", f"{name}={value}")]
+    return [
+        "sh", f"/tmp/swarm-{facts.pr}/telemetry-{facts.lane}.sh",
+        *fields, "-F", f"file=@{path}", link.url, "||", "true",
+    ]
+
+
 @pytest.mark.parametrize("case", sorted(QA_CASES))
 def test_verdict_checkpoint_posts_identity_before_result_formatting(case: str, tmp_path: Path) -> None:
     facts = QA_CASES[case]
@@ -378,7 +386,7 @@ def test_verdict_checkpoint_posts_identity_before_result_formatting(case: str, t
     assert "before" in section.lower() and "result" in section.lower()
     assert "BLOCKED" in section and "skip" in section.lower()
     path = f"/tmp/swarm-{facts.pr}/verdict-{facts.lane}.json"
-    assert _commands(section)[-1] == _form_post(facts.links.verdict, path)
+    assert _commands(section)[-1] == _telemetry_form_post(facts, facts.links.verdict, path)
 
     uploaded = tmp_path / "posted.json"
     curl = tmp_path / "curl"
@@ -418,11 +426,13 @@ def test_brief_posts_the_result_right_after_the_verdict_and_before_the_bundle(ca
         for match in re.finditer(r"\n(`{4,})\n(.*?)\n\1", brief, re.S)
         for line in match.group(2).splitlines()
     ]
-    uploads = [line for line in lines if line[:1] == ["curl"] and any(arg.startswith("file=@") for arg in line)]
+    uploads = [
+        line for line in lines if line[:1] in (["curl"], ["sh"]) and any(arg.startswith("file=@") for arg in line)
+    ]
     swarm = f"/tmp/swarm-{facts.pr}"
     result_post = _form_post(facts.links.result, f"{swarm}/worker-{facts.lane}/result.json")
     assert uploads == [
-        _form_post(facts.links.verdict, f"{swarm}/verdict-{facts.lane}.json"),
+        _telemetry_form_post(facts, facts.links.verdict, f"{swarm}/verdict-{facts.lane}.json"),
         result_post,
         _form_post(facts.links.bundle, f"{swarm}/bundle-{facts.lane}.tar.gz"),
     ]
@@ -545,18 +555,26 @@ def test_hand_over_bundles_only_after_a_2xx_result_post(case: str, status: int, 
         assert not bundle.exists()
 
 
-@pytest.mark.parametrize("upload", ["verdict-", "bundle-"])
 @pytest.mark.parametrize("status", [301, 307, 403])
-def test_every_upload_fails_without_a_2xx_response(upload: str, status: int, tmp_path: Path) -> None:
+def test_bundle_upload_fails_without_a_2xx_response(status: int, tmp_path: Path) -> None:
     swarm = tmp_path / "swarm"
     (swarm / "worker-1").mkdir(parents=True)
     (swarm / "worker-1" / "result.json").write_text("{}")
-    section = "Verdict checkpoint" if upload == "verdict-" else "Hand-over"
-    with _storage({upload: status}) as (url, posts):
-        proc = run_brief_block(render_qa_brief(QA_FACTS, "claude-cloud"), section, tmp_path,
+    with _storage({"bundle-": status}) as (url, posts):
+        proc = run_brief_block(render_qa_brief(QA_FACTS, "claude-cloud"), "Hand-over", tmp_path,
                                {"/tmp/swarm-42": swarm, UPLOADS: url}, errexit=False)
     assert proc.returncode != 0
-    assert posts[-1] == (f"{upload}1.{'json' if upload == 'verdict-' else 'tar.gz'}", status)
+    assert posts[-1] == ("bundle-1.tar.gz", status)
+
+
+@pytest.mark.parametrize("status", [301, 307, 403])
+def test_verdict_upload_exits_zero_without_a_2xx_response(status: int, tmp_path: Path) -> None:
+    swarm = tmp_path / "swarm"
+    with _storage({"verdict-": status}) as (url, posts):
+        proc = run_brief_block(render_qa_brief(QA_FACTS, "claude-cloud"), "Verdict checkpoint", tmp_path,
+                               {"/tmp/swarm-42": swarm, UPLOADS: url}, errexit=True)
+    assert proc.returncode == 0, proc.stderr
+    assert posts == [("verdict-1.json", status)]
 
 
 def test_optional_work_waits_until_the_result_is_posted() -> None:
@@ -690,14 +708,15 @@ def _with_checkpoints(facts: LaneFacts = QA_FACTS) -> LaneFacts:
 def test_cloud_lane_uploads_one_screenshot_and_one_note_per_scenario() -> None:
     facts = _with_checkpoints()
     evidence = sections(render_qa_brief(facts, "claude-cloud"))["Evidence"]
-    commands = [line for line in evidence.splitlines() if line.startswith("curl ")]
+    prefix = f"sh /tmp/swarm-{facts.pr}/telemetry-{facts.lane}.sh "
+    commands = [line for line in evidence.splitlines() if line.startswith(prefix)]
     assert len(commands) == 2 * len(facts.scenarios)
     for checkpoint in facts.links.checkpoints:
         sid = checkpoint.scenario_id
         image = f"/tmp/swarm-42/worker-1/{sid}/after-screenshot.png"
         note = f"/tmp/swarm-42/checkpoint-1-{sid}.json"
-        assert f"{_join(_form_post(checkpoint.image, image))} || true" in commands
-        assert f"{_join(_form_post(checkpoint.note, note))} || true" in commands
+        assert _join(_telemetry_form_post(facts, checkpoint.image, image)) in commands
+        assert _join(_telemetry_form_post(facts, checkpoint.note, note)) in commands
     assert all(line.endswith(" || true") for line in commands)
     assert '{"scenario": "<id>", "result": "verified|failed|inconclusive|needs-human"' in evidence
     assert "at most 400 characters" in evidence
@@ -1971,3 +1990,144 @@ def test_boot_probe_sends_request_atomically_to_single_recv_lane(tmp_path: Path)
     finally:
         with suppress(FileNotFoundError, ValueError, ProcessLookupError):
             os.killpg(int(pid.read_text()), 9)
+
+
+@contextmanager
+def _delayed_storage(
+    delays: dict[str, float], *, once: bool = False
+) -> Iterator[tuple[str, list[tuple[str, int]]]]:
+    posts: list[tuple[str, int]] = []
+    remaining = dict(delays)
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            name = re.search(rb'filename="([^"]+)"', body).group(1).decode()
+            with lock:
+                key = next((prefix for prefix in remaining if name.startswith(prefix)), None)
+                delay = (remaining.pop(key) if once else remaining[key]) if key is not None else 0.0
+                posts.append((name, 204))
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except BrokenPipeError:
+                pass
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/factory-qa", posts
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_telemetry_constants_and_cloud_template_contract() -> None:
+    assert qa_brief.TELEMETRY_CONNECT_TIMEOUT == 5
+    assert qa_brief.TELEMETRY_MAX_TIME == 15
+    assert qa_brief.TELEMETRY_TOTAL_WAIT_SECONDS == 45
+
+    facts = _with_startup(_with_checkpoints())
+    claude = render_qa_brief(facts, "claude-cloud")
+    cursor = render_qa_brief(facts, "cursor-cloud")
+    assert claude.encode("utf-8") == cursor.encode("utf-8")
+
+    parts = sections(claude)
+    helper = "/tmp/swarm-42/telemetry-1.sh"
+    wait = "/tmp/swarm-42/telemetry-1.wait"
+    for name in ("Evidence", "Verdict checkpoint"):
+        assert helper in parts[name]
+        assert wait in parts[name]
+        assert "--max-time 10" not in parts[name]
+        assert " -L " not in parts[name] and "--retry" not in parts[name]
+
+    assert "BLOCKED" in parts["Verdict checkpoint"] and "skip" in parts["Verdict checkpoint"].lower()
+    assert claude.count("--max-time 10") == len(STARTUP_PHASES)
+
+    expected_keys = [
+        *(c.image.key for c in facts.links.checkpoints),
+        *(c.note.key for c in facts.links.checkpoints),
+        facts.links.verdict.key,
+        facts.links.result.key,
+        facts.links.bundle.key,
+    ]
+    for key in expected_keys:
+        matching = [line for line in claude.splitlines() if f"key={key}" in line]
+        assert len(matching) == 1, (key, matching)
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("delayed", ["after-screenshot.png", "checkpoint-1-", "verdict-1.json"])
+def test_slow_telemetry_cuts_off_and_reaches_handover(
+    runner: str, delayed: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(qa_brief, "TELEMETRY_CONNECT_TIMEOUT", 0.2)
+    monkeypatch.setattr(qa_brief, "TELEMETRY_MAX_TIME", 0.3)
+    monkeypatch.setattr(qa_brief, "TELEMETRY_TOTAL_WAIT_SECONDS", 1.0)
+
+    facts = _with_startup(_with_checkpoints())
+    brief = render_qa_brief(facts, runner)
+    swarm = tmp_path / "swarm"
+    worker = swarm / "worker-1"
+    for scenario in facts.scenarios:
+        folder = worker / scenario.id
+        folder.mkdir(parents=True)
+        (folder / "after-screenshot.png").write_bytes(b"png")
+        (swarm / f"checkpoint-1-{scenario.id}.json").write_text('{"scenario":"' + scenario.id + '"}')
+    (worker / "result.json").write_text("{}")
+
+    with _delayed_storage({delayed: 1.8}, once=True) as (url, posts):
+        started = time.monotonic()
+        for section in ("Evidence", "Verdict checkpoint", "Hand-over"):
+            proc = run_brief_block(brief, section, tmp_path, {"/tmp/swarm-42": swarm, UPLOADS: url}, timeout=10)
+            assert proc.returncode == 0, (section, proc.stderr)
+        elapsed = time.monotonic() - started
+
+    assert elapsed < 1.2, elapsed
+    assert len(posts) == 2 * len(facts.scenarios) + 3
+    assert [name for name, _ in posts[-2:]] == ["result.json", "bundle-1.tar.gz"]
+    assert (swarm / "telemetry-1.sh").exists()
+    assert (swarm / "telemetry-1.wait").exists()
+    assert not (worker / "telemetry-1.sh").exists()
+    assert not (worker / "telemetry-1.wait").exists()
+
+
+def test_telemetry_wait_budget_exhaustion_skips_later_uploads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(qa_brief, "TELEMETRY_CONNECT_TIMEOUT", 0.2)
+    monkeypatch.setattr(qa_brief, "TELEMETRY_MAX_TIME", 0.3)
+    monkeypatch.setattr(qa_brief, "TELEMETRY_TOTAL_WAIT_SECONDS", 0.5)
+
+    facts = _with_startup(_with_checkpoints())
+    brief = render_qa_brief(facts, "claude-cloud")
+    swarm = tmp_path / "swarm"
+    worker = swarm / "worker-1"
+    for scenario in facts.scenarios:
+        folder = worker / scenario.id
+        folder.mkdir(parents=True)
+        (folder / "after-screenshot.png").write_bytes(b"png")
+        (swarm / f"checkpoint-1-{scenario.id}.json").write_text('{"scenario":"' + scenario.id + '"}')
+    (worker / "result.json").write_text("{}")
+
+    with _delayed_storage({"after-screenshot.png": 1.5, "checkpoint-1-": 1.5, "verdict-1.json": 1.5}) as (url, posts):
+        started = time.monotonic()
+        for section in ("Evidence", "Verdict checkpoint", "Hand-over"):
+            proc = run_brief_block(brief, section, tmp_path, {"/tmp/swarm-42": swarm, UPLOADS: url}, timeout=10)
+            assert proc.returncode == 0, (section, proc.stderr)
+        elapsed = time.monotonic() - started
+
+    assert elapsed < 1.2, elapsed
+    telemetry_posts = [name for name, _ in posts if name not in ("result.json", "bundle-1.tar.gz")]
+    assert len(telemetry_posts) < 5
+    assert "verdict-1.json" not in telemetry_posts
+    assert [name for name, _ in posts[-2:]] == ["result.json", "bundle-1.tar.gz"]

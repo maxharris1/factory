@@ -49,7 +49,8 @@ snapshot. This compares the latest primary job and the saved backoff with that
 time. It cannot reconstruct an earlier queue from a later snapshot.
 
 For example, an ordered retry one second before expiry can show both lines
-below even with two configured cloud runners.
+below even with two configured cloud runners when the pause has no cooldown
+from this project.
 
 ```text
 Ticket 1 predicted primary: claude-cloud | fallbacks: cursor-cloud
