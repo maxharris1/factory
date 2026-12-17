@@ -52,6 +52,11 @@ _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _FULL_PHASES = ("checkout-start", "checkout", "boot", "ready", "doctor-passed")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 _STAGES = ("checkout", "boot", "ready", "doctor")
+_RECEIPT_OUTCOMES = {
+    "boot": ("boot", ("ok", "refused")),
+    "doctor-failed": ("doctor", ("failed",)),
+    "doctor-passed": ("doctor", ("passed",)),
+}
 
 
 def _with_loopback_no_proxy(env: Mapping[str, str]) -> dict[str, str]:
@@ -134,6 +139,7 @@ class StartupOutcome:
     detail: str = ""
     instance_reused: bool = False
     doctor_failed: bool = False
+    boot_refused: bool = False
 
     def __post_init__(self):
         if (self.status, self.failure_class) not in (("BLOCKED", "setup"), ("READY", None)):
@@ -150,6 +156,7 @@ class ObservedReceipt:
     size: int
     accepted: bool
     dropped: bool = False
+    outcome: str | None = None
 
 
 @dataclass(frozen=True)
@@ -157,18 +164,27 @@ class StageCheck:
     stage: Literal["checkout", "boot", "ready", "doctor"]
     actual: str
     observed: str
-    verdict: Literal["match", "unobserved", "false_success"]
+    verdict: Literal["match", "unobserved", "false_success", "contradicted"]
 
 
 def compare_stages(outcome: StartupOutcome, observed: Sequence[ObservedReceipt]) -> tuple[StageCheck, ...]:
-    return _stage_checks(outcome.reached, outcome.doctor_failed, observed)
+    return _stage_checks(outcome.reached, outcome.doctor_failed, observed, outcome.boot_refused)
 
 
-def _stage_checks(reached: Sequence[str], doctor_failed: bool, observed: Sequence[ObservedReceipt]) -> tuple[StageCheck, ...]:
-    accepted = {receipt.phase for receipt in observed if receipt.accepted}
+def _stage_checks(
+    reached: Sequence[str], doctor_failed: bool, observed: Sequence[ObservedReceipt], refused: bool = False,
+) -> tuple[StageCheck, ...]:
+    accepted = _canonical_phases(observed)
+    saw_refusal = any(r.accepted and r.phase == "boot" and r.outcome == "refused" for r in observed)
     checks = []
     for stage in _STAGES:
-        if stage == "doctor":
+        if stage == "boot":
+            actual = "ok" if stage in reached else "refused" if refused else "none"
+            seen = "ok" if stage in accepted else "refused" if saw_refusal else "none"
+            if actual == seen == "ok" and (refused or saw_refusal):
+                actual = "refused" if refused else "ok"
+                seen = "refused" if saw_refusal else "none"
+        elif stage == "doctor":
             actual = "passed" if stage in reached else "failed" if doctor_failed else "none"
             seen = "passed" if "doctor-passed" in accepted else "failed" if "doctor-failed" in accepted else "none"
         else:
@@ -176,10 +192,12 @@ def _stage_checks(reached: Sequence[str], doctor_failed: bool, observed: Sequenc
             seen = "ok" if stage in accepted else "none"
         if actual == seen:
             verdict = "match"
-        elif actual == "none" or seen == "passed":
+        elif seen == "none" or (stage == "doctor" and seen == "failed" and doctor_failed):
+            verdict = "unobserved"
+        elif actual == "none" or seen in ("ok", "passed"):
             verdict = "false_success"
         else:
-            verdict = "unobserved"
+            verdict = "contradicted"
         checks.append(StageCheck(stage, actual, seen, verdict))
     return tuple(checks)
 
@@ -286,10 +304,8 @@ class FakeUploadCollector:
             return tuple(self._observed)
 
     def _record(self, phase: str, data: bytes) -> int:
-        step, outcome = {"doctor-failed": ("doctor", "failed"), "doctor-passed": ("doctor", "passed")}.get(
-            phase, (phase, "ok")
-        )
-        expected = dict(self._identity, phase=step, outcome=outcome)
+        step, outcomes = _RECEIPT_OUTCOMES.get(phase, (phase, ("ok",)))
+        expected = dict(self._identity, phase=step, outcome=None)
         payload = None
         if 0 < len(data) <= STARTUP_RECEIPT_CAP:
             try:
@@ -301,18 +317,21 @@ class FakeUploadCollector:
             except ValueError:
                 pass
         dropped = phase in self._drop
-        accepted = not dropped and payload == expected and all(
-            type(payload[k]) is int for k in ("schema", "lane", "attempt")
+        outcome = payload.get("outcome") if payload else None
+        accepted = (
+            not dropped and outcome in outcomes and payload == expected | {"outcome": outcome}
+            and all(type(payload[k]) is int for k in ("schema", "lane", "attempt"))
         )
         with self._lock:
-            self._observed.append(ObservedReceipt(phase, payload, len(data), accepted, dropped))
+            self._observed.append(ObservedReceipt(phase, payload, len(data), accepted, dropped,
+                                                  outcome if accepted else None))
         return 503 if dropped else 204 if accepted else 400
 
 
-def _post_receipt(spec: StartupSpec, phase: str) -> bool:
-    step, _, outcome = phase.partition("doctor-")
+def _post_receipt(spec: StartupSpec, phase: str, outcome: str = "ok") -> bool:
+    step, _, doctor_outcome = phase.partition("doctor-")
     payload = dict(schema=1, run_id=spec.run_id, lane=spec.lane_no, attempt=spec.attempt,
-                   commit=spec.commit, phase="doctor" if outcome else step, outcome=outcome or "ok")
+                   commit=spec.commit, phase="doctor" if doctor_outcome else step, outcome=doctor_outcome or outcome)
     data = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
     if len(data) > STARTUP_RECEIPT_CAP:
         return False
@@ -390,6 +409,7 @@ class _Run:
     instance_reused: bool = False
     recovery_attempts: int = 0
     doctor_failed: bool = False
+    boot_refused: bool = False
     current_stage: str = "reserve"
     boot_proc: subprocess.Popen | None = None
     cmd_proc: subprocess.Popen | None = None
@@ -411,8 +431,8 @@ class _Run:
         if self.terminated:
             raise _Terminated(self.current_stage)
 
-    def post(self, phase: str) -> None:
-        if _post_receipt(self.spec, phase):
+    def post(self, phase: str, outcome: str = "ok") -> None:
+        if _post_receipt(self.spec, phase, outcome):
             self.posted.append(phase)
 
     def reach(self, stage: str) -> None:
@@ -758,6 +778,8 @@ def _boot(run: _Run) -> None:
                     _stop(pgid)
                 owner.unlink()
     if loopback and _answers(spec):
+        run.boot_refused = True
+        run.post("boot", "refused")
         raise _Blocked("boot", f"something this lane did not start already answers at {lane.base_url}")
 
     unowned = (f"cannot tell which process answers https at {lane.base_url}; give the lane an http base_url"
@@ -850,7 +872,8 @@ def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         status, failure_class, stage, detail = "BLOCKED", "setup", run.current_stage, str(exc)
     return StartupOutcome(status, failure_class, stage, tuple(run.reached), run.boot_seconds, run.reused,
-                          run.recovery_attempts, tuple(run.posted), detail, run.instance_reused, run.doctor_failed)
+                          run.recovery_attempts, tuple(run.posted), detail, run.instance_reused, run.doctor_failed,
+                          run.boot_refused)
 
 
 def _factory_lane_config() -> QaLane:
@@ -928,6 +951,15 @@ _SIZE_NOTE = (
 
 
 @dataclass(frozen=True)
+class ObservationCounts:
+    executed: int = 0
+    accepted: int = 0
+    rejected: int = 0
+    dropped: int = 0
+    missing: int = 0
+
+
+@dataclass(frozen=True)
 class ArmResult:
     ready: bool
     head: str | None
@@ -940,6 +972,7 @@ class ArmResult:
     foreign_alive: bool | None = None
     interrupted_line: str | None = None
     overlapped: bool | None = None
+    counts: ObservationCounts = ObservationCounts()
 
 
 _PARITY_ATTRS = ("ready", "head", "accepted_phases", "launches", "stranger_alive", "stages", "live_services", "foreign_alive")
@@ -1026,16 +1059,20 @@ class ComparisonCase:
         return QaLane(boot=boot, base_url=f"http://127.0.0.1:{port}/", doctor=self.doctor, recover=self.recover)
 
 
+_STRANGER = ComparisonCase(
+    "stranger", stranger=True, expected_ready=False, expected_phases=("checkout-start", "checkout"),
+    expected_launches=0, expected_stranger_alive=True, expected_setup_stage="boot",
+)
 CASES: Mapping[str, ComparisonCase] = MappingProxyType({
     case.name: case for case in (
         ComparisonCase("exact-revision", doctor=("test -f version",)),
         ComparisonCase("long-running", long_running=True, expected_live=1),
         ComparisonCase("finite", boot="echo $$ >> launches; touch built", doctor=("test -f built",)),
         ComparisonCase("reuse", long_running=True, runs=2, expected_live=1),
+        _STRANGER,
         ComparisonCase(
-            "stranger", stranger=True, expected_ready=False,
-            expected_phases=("checkout-start", "checkout"), expected_launches=0,
-            expected_stranger_alive=True, expected_setup_stage="boot",
+            "boot-exits", boot="echo $$ >> launches; exit 3", expected_ready=False,
+            expected_phases=("checkout-start", "checkout", "boot"), expected_setup_stage="ready",
         ),
         ComparisonCase(
             "doctor-recovers", doctor=("test -f healed",), recover="touch healed; echo r >> recovered",
@@ -1050,6 +1087,7 @@ CASES: Mapping[str, ComparisonCase] = MappingProxyType({
             "missing-revision", revision="missing", expected_ready=False, expected_checkout=False,
             expected_phases=("checkout-start",), expected_launches=0, expected_setup_stage="checkout",
         ),
+        replace(_STRANGER, name="stranger-dropped", drop=("boot",)),
         ComparisonCase(
             "dropped-receipts", long_running=True, drop=("ready", "doctor-passed"), expected_live=1,
             expected_phases=("checkout-start", "checkout", "boot"),
@@ -1083,6 +1121,7 @@ class _Invocation:
     reached: tuple[str, ...] = ()
     doctor_failed: bool = False
     setup_line: str | None = None
+    refused: bool = False
 
 
 def _wait_until(predicate: Callable[[], bool], timeout: float = 60.0) -> bool:
@@ -1137,12 +1176,21 @@ def _arm_result(
 ) -> ArmResult:
     every = ([interrupted] if interrupted else []) + list(results)
     reached = tuple(dict.fromkeys(stage for item in every for stage in item.reached))
+    stages = _stage_checks(reached, any(item.doctor_failed for item in every), observed,
+                           any(item.refused for item in every))
     return ArmResult(
         ready=bool(results) and all(item.ready for item in results), head=head,
         accepted_phases=_canonical_phases(observed), launches=_count_launches(worktree),
         stranger_alive=_probe(stranger_url, 5.0)[0] if stranger_url is not None else None,
         setup_line=next((item.setup_line for item in results if item.setup_line), None),
-        stages=_stage_checks(reached, any(item.doctor_failed for item in every), observed),
+        stages=stages,
+        counts=ObservationCounts(
+            executed=sum(check.actual != "none" for check in stages),
+            accepted=sum(r.accepted for r in observed),
+            rejected=sum(not r.accepted and not r.dropped for r in observed),
+            dropped=sum(r.dropped for r in observed),
+            missing=sum(check.verdict == "unobserved" for check in stages),
+        ),
         live_services=len(_live_groups(worktree)),
         foreign_alive=None if foreign is None else foreign.poll() is None,
         interrupted_line=interrupted.setup_line if interrupted else None,
@@ -1239,7 +1287,7 @@ def _stop_launched(worktree: Path) -> None:
 
 
 def _canonical_phases(observed: Sequence[ObservedReceipt]) -> tuple[str, ...]:
-    accepted = {receipt.phase for receipt in observed if receipt.accepted}
+    accepted = {r.phase for r in observed if r.accepted and (r.phase != "boot" or r.outcome == "ok")}
     return tuple(phase for phase in STARTUP_PHASES if phase in accepted)
 
 
@@ -1350,18 +1398,22 @@ def run_baseline(
     def invoke(track: Callable[[subprocess.Popen], None]) -> _Invocation:
         reached: set[str] = set()
         doctor: list[bool] = []
+        refused = False
 
         def sh(block: str, cwd: Path = worktree, errexit: bool = True) -> int:
             return _run_shell_block(block, cwd, replacements, env=run_env, errexit=errexit, track=track).returncode
 
         def boot() -> bool:
+            nonlocal refused
             before = _count_launches(worktree)
-            ok = sh(boot_block) == 0
+            proc = _run_shell_block(boot_block, worktree, replacements, env=run_env, track=track)
             if _count_launches(worktree) > before:
                 reached.add("boot")
-            if ok:
+            elif proc.returncode and "something this lane did not start already answers at" in proc.stderr:
+                refused = True
+            if proc.returncode == 0:
                 reached.add("ready")
-            return ok
+            return proc.returncode == 0
 
         def healthy() -> bool:
             ok = sh(doctor_block) == 0 if doctor_block is not None else _probe(facts.lane_config.base_url, 5.0)[0]
@@ -1375,7 +1427,8 @@ def run_baseline(
                 sh(block, errexit=False)
 
         def result(ready: bool) -> _Invocation:
-            return _Invocation(ready, tuple(stage for stage in _STAGES if stage in reached), False in doctor)
+            return _Invocation(ready, tuple(stage for stage in _STAGES if stage in reached), False in doctor,
+                               refused=refused)
 
         if not worktree.exists() or _git_head(worktree, run_env) != facts.commit:
             sh(commit_block, clone)
@@ -1452,7 +1505,7 @@ def run_candidate(
         setup_line = next((ln for ln in lines if ln.startswith("BLOCKED failure_class=setup")), None)
         reached = outcome.get("reached", ())
         return _Invocation(proc.returncode == 0, tuple(reached) if isinstance(reached, list) else (),
-                           outcome.get("doctor_failed") is True, setup_line)
+                           outcome.get("doctor_failed") is True, setup_line, refused=outcome.get("boot_refused") is True)
 
     def contended(procs: Sequence[subprocess.Popen]) -> bool:
         waiters = startup_dir / "lock-waiters"
@@ -1472,6 +1525,10 @@ def _arm_invariants(case: ComparisonCase, name: str, arm: ArmResult) -> list[str
     if tuple(check.stage for check in arm.stages) != _STAGES:
         diffs.append(f"{name}.stages: expected one check at each of {_STAGES!r}, got {arm.stages!r}")
     for check in arm.stages:
+        if case.stranger and check.stage == "boot":
+            expected = "none" if "boot" in case.drop else "refused"
+            if check.actual != "refused" or check.observed != expected:
+                diffs.append(f"{name}.boot: expected refusal with observation {expected!r}, got {check!r}")
         phase = f"doctor-{check.actual}" if check.stage == "doctor" else check.stage
         if check.verdict != "match" and not (check.verdict == "unobserved" and phase in case.drop):
             diffs.append(f"{name}.stages: {check.stage} ran {check.actual!r} but the collector saw "
