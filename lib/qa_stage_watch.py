@@ -1,4 +1,4 @@
-"""Bind a frozen QA lane snapshot to each attempt's private progress and observation records.
+"""Classify each QA lane attempt's current stage against its budget from a frozen snapshot.
 
 Read-only: reads a qa_lanes export or SQLite snapshot plus the qa-progress tree
 and writes nothing. Reports carry no lane ids, run ids, paths or raw errors.
@@ -22,8 +22,8 @@ from lib.qa_lane_progress import (
     _parse_observation,
     _parse_payload,
 )
-from lib.qa_stage_budget import BudgetPolicy
-from lib.qa_stage_clock import _latest_stamp
+from lib.qa_stage_budget import BudgetDecision, BudgetPolicy, BudgetQuery, decide, stratum_of
+from lib.qa_stage_clock import StageClock, _latest_stamp, stage_clock
 
 InputStatus = Literal["bound", "missing-input", "incompatible-input"]
 InputReason = Literal[
@@ -63,6 +63,7 @@ class WatchInput:
 
 @dataclass(frozen=True)
 class WatchInputs:
+    project: str
     cutoff: float
     snapshot_at: float
     policy: BudgetPolicy
@@ -77,6 +78,103 @@ class WatchInputs:
             "counts": {"rows": len(statuses), **{status: statuses.count(status) for status in get_args(InputStatus)}},
             "rows": [row.report(ordinal) for ordinal, row in enumerate(self.rows, start=1)],
         }
+
+
+StageStatus = Literal[
+    "overdue", "within-budget", "unobserved", "uncalibrated", "unknown", "ended", "handed-over",
+    "missing-input", "incompatible-input",
+]
+
+
+@dataclass(frozen=True)
+class StageRow:
+    input: WatchInput
+    status: StageStatus
+    reason: str | None
+    clock: StageClock | None = None
+    decision: BudgetDecision | None = None
+
+    def report(self, ordinal: int) -> dict[str, object]:
+        clock, decision = self.clock, self.decision
+        return {
+            **self.input.report(ordinal),
+            "input_status": self.input.status,
+            "input_reason": self.input.reason,
+            "boundary": None if clock is None or clock.boundary is None else clock.boundary.name,
+            "entered_at": None if clock is None else clock.entered_at,
+            "age": None if clock is None else clock.waiting,
+            "observed_age": None if clock is None else clock.observed,
+            "visibility": None if clock is None else clock.visibility,
+            "budget_stage": None if decision is None else decision.stage.label,
+            "budget_source": None if decision is None else decision.source,
+            "budget_seconds": None if decision is None else decision.seconds,
+            "status": self.status,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class StageWatch:
+    inputs: WatchInputs
+    stale_after: float
+    rows: tuple[StageRow, ...]
+
+    def report(self) -> dict[str, object]:
+        statuses = [row.status for row in self.rows]
+        inputs = self.inputs.report()
+        return {
+            "cutoff": inputs["cutoff"],
+            "snapshot_at": inputs["snapshot_at"],
+            "policy": inputs["policy"],
+            "stale_after": self.stale_after,
+            "input_counts": inputs["counts"],
+            "counts": {"rows": len(statuses), **{status: statuses.count(status) for status in get_args(StageStatus)}},
+            "rows": [row.report(ordinal) for ordinal, row in enumerate(self.rows, start=1)],
+        }
+
+
+def classify(inputs: WatchInputs, *, stale_after: float) -> StageWatch:
+    return StageWatch(inputs, stale_after, tuple(_classify(row, inputs, stale_after) for row in inputs.rows))
+
+
+def _classify(row: WatchInput, inputs: WatchInputs, stale_after: float) -> StageRow:
+    if row.progress is None:
+        return StageRow(row, row.status, row.reason)
+    clock = stage_clock(row.progress, row.record, project=inputs.project, cutoff=inputs.cutoff, stale_after=stale_after)
+    if "contradictory" in clock.uncertain:
+        return StageRow(row, "unknown", "conflicting-evidence", clock)
+    if clock.state == "ended":
+        return StageRow(row, "ended", clock.ended_by, clock)
+    if clock.state == "handed-over":
+        return StageRow(row, "handed-over", "bundled", clock)
+    if clock.visibility == "unobserved":
+        gap_open = bool(row.record.gaps) and row.record.gaps[-1].closed_at is None
+        return StageRow(row, "unobserved", "observer-gap" if gap_open else "stale-reads", clock)
+    if clock.state == "unknown" or clock.visibility == "unknown":
+        return StageRow(row, "unknown", clock.uncertain[0], clock)
+    decision = _budget(inputs, row, clock)
+    if isinstance(decision, str):
+        return StageRow(row, "uncalibrated", decision, clock)
+    if decision.abstained:
+        return StageRow(row, "uncalibrated", decision.reason, clock, decision)
+    if clock.observed >= decision.seconds:
+        return StageRow(row, "overdue", "observed-wait-over-budget", clock, decision)
+    return StageRow(row, "within-budget", "observed-wait-under-budget", clock, decision)
+
+
+def _budget(inputs: WatchInputs, row: WatchInput, clock: StageClock) -> BudgetDecision | str:
+    attempt = row.attempt
+    base = (inputs.project, attempt.runner, row.lane_role, stratum_of(attempt))
+    stages = {
+        entry.key.stage for entry in inputs.policy.entries
+        if entry.key.stage.start == clock.boundary
+        and (entry.key.project, entry.key.provider, entry.key.lane_role, entry.key.stratum) == base
+    }
+    if not stages:
+        return "no-entry"
+    if len(stages) > 1:
+        return "ambiguous-stage"
+    return decide(inputs.policy, BudgetQuery(inputs.project, attempt, row.lane_role, stages.pop(), inputs.cutoff))
 
 
 def load_watch_inputs(
@@ -104,7 +202,7 @@ def load_watch_inputs(
         _bind(recorder, attempt, roles, started, snapshot)
         for attempt, roles, started in _attempts(lanes, project)
     )
-    return WatchInputs(cutoff.timestamp(), snapshot, policy, rows)
+    return WatchInputs(project, cutoff.timestamp(), snapshot, policy, rows)
 
 
 def _attempts(
