@@ -270,8 +270,9 @@ TICKET_QA_TICKETS = (
     ("108", "waiting-external", 1, None,
      ("intake", "questions", "building", "review", "ship", "waiting-external", "updating", "waiting-external")),
 )
+DRAWER_REVIEW = "9000000004"
 IN_FLIGHT = (("building", "build", "claude", "9000000003"),
-             ("review", "review", "codex", "9000000004"),
+             ("review", "review", "codex", DRAWER_REVIEW),
              ("fixing", "fix", "claude", None))
 QA_RUN = {"run_id": "0123456789abcdef" * 2, "runner": "cursor-cloud", "comment_id": "9000000005",
           "evidence_dir": "/srv/qa-evidence-private/qa-lane"}
@@ -1212,7 +1213,8 @@ class SessionDrawer(SignInLane):
         self.qa_run = seed_held_qa(queue, run, now)
         self.parked = seed_parked_qa(queue, now)
         heartbeat(run)
-        super().__init__(auth_server(http, run, run / "comments.jsonl", settings=True,
+        asks = {DRAWER_REVIEW: ("4", "`orch:v1 kind=verdict from=codex-bot role=reviewer verdict=REVISE`")}
+        super().__init__(auth_server(http, run, run / "comments.jsonl", asks, settings=True,
                                      heads={int(HELD_TICKET): HELD_HEAD,
                                             **{int(ticket): PARKED_HEAD for ticket in PARKED_RUNS}}))
         self.stopped = threading.Event()

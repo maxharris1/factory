@@ -139,7 +139,7 @@ def test_a_ticket_with_no_jobs_says_none_recorded(tmp_path: Path) -> None:
 def test_switching_tickets_drops_the_first_ticket_s_facts(tmp_path: Path) -> None:
     opened = "#t=" + urllib.parse.quote(SHIPPED, safe="")
     switch = ["hashchange", "#t=" + urllib.parse.quote(IDLE, safe="")]
-    out = _run(tmp_path, _seeded(tmp_path), opened, [EXPAND, OPEN_BUILD, switch, EXPAND])
+    out = _run(tmp_path, _seeded(tmp_path), opened, [EXPAND, OPEN_BUILD, switch])
     markup = out["html"]["storyview"]
     assert f'data-ticket="{IDLE}"' in markup
     assert _toggle(markup) == "project context1 job"
