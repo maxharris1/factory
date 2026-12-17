@@ -17,11 +17,14 @@ import pytest
 from lib import job_detail, routing_settings
 from lib.factory_md import QaAllocation, QaConfig, load_factory_md
 from lib.handoff import parse_comment
+from lib.qa_cloud import CIRCUIT_BACKOFF_SECONDS
+from lib.qa_runners import claude_cloud
+from lib.qa_runners import LaunchFailed
 from lib.role_router import load_routing_yml
 from scripts.qa_routing_explain import _text, explain, main
 from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, ready, scenarios, verdict
 from tests.test_dispatch_qa import CLAUDE_ONLY, CURSOR_ONLY_R2, _fallback_lab, _publish, _set_allocation
-from tests.test_qa_cloud import Lab, _audit, _enqueue_assigned, _ready_thread, _set_backoff
+from tests.test_qa_cloud import Lab, _audit, _enqueue_assigned, _ready_thread, _set_backoff, _setup_streak
 
 ROOT = Path(__file__).resolve().parents[1]
 FACTORY = """---
@@ -146,11 +149,13 @@ def snapshot_with_mix(source: Path, db: Path) -> Path:
     return db
 
 
-def explain_snapshot(qa: QaConfig | None, db: Path, tickets: list[str], *, as_of: float | None = None) -> dict:
+def explain_snapshot(
+    qa: QaConfig | None, db: Path, tickets: list[str], *, as_of: float | None = None, repo: str = REPO,
+) -> dict:
     routing, findings = load_routing_yml()
     assert routing, findings
     with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
-        return explain(qa, routing, connection, REPO, tickets, as_of=as_of)
+        return explain(qa, routing, connection, repo, tickets, as_of=as_of)
 
 
 def dispatcher_primary(lab: Lab, qa: QaConfig, ticket: str) -> str:
@@ -391,7 +396,7 @@ def test_queued_retry_at_claim(
         "source": "persisted assignment" if allocation else "project order",
         "runner": "claude-cloud", "fallback_at_claim": fallback,
         "backoff": "active" if seconds_left else "expired",
-        "remaining_seconds": seconds_left, "until": _utc(until),
+        "remaining_seconds": seconds_left, "until": _utc(until), "project_pause": {"state": "missing"},
     }
     if allocation:
         assert retry["recorded"]["actual"] is None
@@ -646,3 +651,203 @@ def test_ordered_fallback_needs_current_order_project_circuit_and_no_lane(tmp_pa
             "WHERE action = 'qa' AND state = 'queued'"
         )
     assert not possible(qa)
+
+
+OTHER = "maxharris1/other"
+
+
+def _setup_lab(tmp_path: Path, runners: tuple[str, ...], error=None) -> tuple[Lab, float]:
+    lab = Lab(tmp_path / "lab", lanes=1, runners=runners)
+    lab.evidence[OTHER] = lab.evidence[REPO]
+    at = _setup_streak(lab, error=error) if error else _setup_streak(lab)
+    return lab, at + CIRCUIT_BACKOFF_SECONDS
+
+
+def _explained(lab: Lab, tmp_path: Path, jobs: dict[str, str]) -> dict[str, dict | str]:
+    db = snapshot_with_mix(lab.run.queue.path, tmp_path / f"snapshot-{len(list(tmp_path.glob('snapshot-*')))}.db")
+    qa = lab.run.thread.base.factory.qa
+    return {
+        repo: explain_snapshot(qa, db, [ticket], as_of=lab.run.now[0], repo=repo)["tickets"][0]["queue"]
+        for repo, ticket in jobs.items()
+    }
+
+
+def _held(queue: dict) -> bool:
+    return queue["backoff"] == "active" or queue["project_pause"]["state"] == "active"
+
+
+def _lane_runner(lab: Lab, job: str) -> str | None:
+    rows = lab.run.rows("SELECT runner FROM qa_lanes WHERE job_id = ?", job)
+    return rows[0][0] if rows else None
+
+
+def _agree(lab: Lab, tmp_path: Path, jobs: dict[str, tuple[str, str]], at: float) -> dict[str, dict]:
+    lab.run.now[0] = at
+    queues = _explained(lab, tmp_path, {repo: ticket for repo, (ticket, _) in jobs.items()})
+    lab.worker = lab.new_worker()
+    lab.worker.tick()
+    for repo, (_, job) in jobs.items():
+        queue = queues[repo]
+        runner = _lane_runner(lab, job)
+        if _held(queue) and not queue["fallback_at_claim"]:
+            assert runner is None, (repo, queue)
+        elif queue["fallback_at_claim"]:
+            assert runner == "cursor-cloud", (repo, queue)
+        else:
+            assert runner == queue["runner"], (repo, queue)
+    return queues
+
+
+def test_setup_pause_explain_matches_worker(tmp_path: Path) -> None:
+    lab, until = _setup_lab(tmp_path, ("claude-cloud", "cursor-cloud"))
+    a = lab.enqueue(ids=1, ticket="912")
+    b = lab.enqueue(ids=1, ticket="911", repo=OTHER)
+    queues = _agree(lab, tmp_path, {REPO: ("912", a), OTHER: ("911", b)}, lab.run.now[0])
+
+    project = queues[REPO]["project_pause"]
+    assert (queues[REPO]["backoff"], queues[REPO]["fallback_at_claim"]) == ("missing", True)
+    assert project["state"] == "active" and project["until"] == _utc(until)
+    assert project["cause"] == "environment-unmapped"
+    assert (queues[OTHER]["backoff"], queues[OTHER]["project_pause"], queues[OTHER]["fallback_at_claim"]) == (
+        "missing", {"state": "missing"}, False,
+    )
+    assert [lane.repo for lane in lab.fakes["claude-cloud"].launched[-1:]] == [OTHER]
+    assert [lane.repo for lane in lab.fakes["cursor-cloud"].launched] == [REPO]
+    moves = lab.run.rows(
+        "SELECT json_extract(detail, '$.reason'), json_extract(detail, '$.stage') FROM job_events "
+        "WHERE job_id = ? AND event = 'qa-runner-moved'", a,
+    )
+    assert moves == [("circuit-open", "claim")]
+
+    single, until = _setup_lab(tmp_path / "single", ("claude-cloud",))
+    job = single.enqueue(ids=1, ticket="912")
+    before = _agree(single, tmp_path / "single", {REPO: ("912", job)}, until - 1)[REPO]
+    assert before["project_pause"]["state"] == "active" and before["project_pause"]["remaining_seconds"] == 1
+    assert "project setup paused for 1s" in _queue_line(before)
+    at = _agree(single, tmp_path / "single", {REPO: ("912", job)}, until)[REPO]
+    assert at["project_pause"]["state"] == "expired" and at["project_pause"]["remaining_seconds"] == 0
+    assert "project setup pause expired" in _queue_line(at)
+    assert _lane_runner(single, job) == "claude-cloud"
+
+
+def _queue_line(queue: dict) -> str:
+    return _text({
+        "requested": {"source": "defaults", "percent": {}}, "policy": "qa.runners order", "policy_error": None,
+        "policy_findings": [], "blocking": "block", "note": "", "runners": [],
+        "tickets": [{"prediction": {"primary": None, "fallbacks": []}, "recorded": None, "queue": queue}],
+    }).splitlines()[-1]
+
+
+@pytest.mark.parametrize("case", ["untagged-streak", "shared-ends-first", "project-ends-first"], ids=[
+    "untagged-setup-streak", "shared-ends-before-setup-pause", "setup-pause-ends-before-shared",
+])
+def test_shared_cooldown_still_blocks_healthy_project(tmp_path: Path, case: str) -> None:
+    if case == "untagged-streak":
+        lab, shared = _setup_lab(tmp_path, ("claude-cloud",), error=lambda: LaunchFailed("timeout"))
+        project = None
+    else:
+        lab, project = _setup_lab(tmp_path, ("claude-cloud",))
+        shared = project - 600 if case == "shared-ends-first" else project + 600
+        _set_backoff(lab, "claude-cloud", int(shared - lab.run.now[0]))
+    a = lab.enqueue(ids=1, ticket="912")
+    b = lab.enqueue(ids=1, ticket="911", repo=OTHER)
+    jobs = {REPO: ("912", a), OTHER: ("911", b)}
+
+    early = _agree(lab, tmp_path, jobs, min(shared, project or shared) - 1)
+    assert early[OTHER]["backoff"] == "active" and early[OTHER]["project_pause"] == {"state": "missing"}
+    assert early[REPO]["project_pause"]["state"] == ("missing" if project is None else "active")
+    assert lab.launched()[5:] == []
+    if case == "project-ends-first":
+        late = _agree(lab, tmp_path, jobs, project)
+        assert late[REPO]["project_pause"]["state"] == "expired" and late[REPO]["backoff"] == "active"
+        assert lab.launched()[5:] == []
+
+    shared_end = _agree(lab, tmp_path, jobs, shared)
+    assert shared_end[OTHER]["backoff"] == "expired"
+    assert _lane_runner(lab, b) == "claude-cloud"
+    if case == "shared-ends-first":
+        assert shared_end[REPO]["project_pause"]["state"] == "active"
+        assert _lane_runner(lab, a) is None
+        _agree(lab, tmp_path, {REPO: ("912", a)}, project)
+    assert _lane_runner(lab, a) == "claude-cloud"
+
+
+def test_setup_pause_old_snapshot_and_missing_observation_unknown(tmp_path: Path) -> None:
+    lab, until = _setup_lab(tmp_path, ("claude-cloud", "cursor-cloud"))
+    lab.enqueue(ids=1, ticket="912")
+    qa = lab.run.thread.base.factory.qa
+    now = lab.run.now[0]
+    for name, statements in {
+        "old": ["ALTER TABLE qa_runner_failures DROP COLUMN setup_failure",
+                "ALTER TABLE qa_runner_failures DROP COLUMN paused_until"],
+        "dropped": ["DROP TABLE qa_runner_failures"],
+        "malformed": ["UPDATE qa_runner_failures SET paused_until = 'x'"],
+    }.items():
+        db = snapshot_with_mix(lab.run.queue.path, tmp_path / f"{name}.db")
+        with closing(sqlite3.connect(db)) as connection, connection:
+            for statement in statements:
+                connection.execute(statement)
+        report = explain_snapshot(qa, db, ["912", "999"], as_of=now)
+        queued, absent = report["tickets"]
+        assert queued["queue"]["project_pause"] == {"state": "unknown"}, name
+        assert queued["queue"]["backoff"] == "missing" and queued["queue"]["fallback_at_claim"] is False
+        assert queued["prediction"]["primary"] == "claude-cloud"
+        assert absent["queue"] == "not observed"
+        assert "| project setup pause unknown |" in _text(report)
+        assert explain_snapshot(qa, db, ["912"], as_of=0)["tickets"][0]["queue"] == "unknown"
+
+
+def test_setup_pause_cancelled_job_not_queued(tmp_path: Path) -> None:
+    lab, until = _setup_lab(tmp_path, ("claude-cloud",))
+    cancelled = lab.enqueue(ids=1, ticket="912")
+    lab.run.queue.cancel(cancelled, "operator")
+    fresh = lab.enqueue(ids=1, ticket="913")
+    queues = _explained(lab, tmp_path, {REPO: "912"})
+    assert queues[REPO] == "not queued"
+    queues = _explained(lab, tmp_path, {REPO: "913"})
+    assert queues[REPO]["project_pause"]["state"] == "active"
+
+    _agree(lab, tmp_path, {REPO: ("913", fresh)}, until)
+    assert _lane_runner(lab, fresh) == "claude-cloud"
+    assert _lane_runner(lab, cancelled) is None
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", cancelled) == [("cancelled",)]
+
+
+def _refused() -> LaunchFailed:
+    return claude_cloud._project_setup(
+        LaunchFailed(f"workspace trust prompt refused in {PRIVATE}"), claude_cloud.ProjectSetupFailure.WORKSPACE_REFUSED,
+    )
+
+
+def test_setup_pause_reason_redacted(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab, until = _setup_lab(tmp_path, ("claude-cloud", "cursor-cloud"), error=_refused)
+    lab.enqueue(ids=1, ticket="912")
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    db = snapshot_with_mix(lab.run.queue.path, snapshot / "snapshot.db")
+    forged = snapshot_with_mix(lab.run.queue.path, snapshot / "forged.db")
+    with closing(sqlite3.connect(forged)) as connection, connection:
+        connection.execute("UPDATE qa_runner_failures SET setup_failure = ?", (PRIVATE,))
+    (snapshot / "factory.md").write_text(FACTORY)
+    forbidden = _forbidden(db, tmp_path) | {"factory-qa", "workspace trust prompt refused", "912"}
+    before = _fingerprint(snapshot)
+
+    def run(path: Path, output: str) -> str:
+        argv = ["--factory-md", str(snapshot / "factory.md"), "--db", str(path), "--repo", REPO,
+                "--ticket", "912", "--as-of", _utc(lab.run.now[0]), "--format", output]
+        assert main(argv) == 0
+        captured = capsys.readouterr()
+        assert not captured.err
+        assert not [value for value in forbidden if value in captured.out]
+        assert not [word for word in ("bypass", "dangerously", "--trust", "skip-permissions") if word in captured.out]
+        return captured.out
+
+    text = run(db, "text")
+    assert "(workspace-refused): An operator reviews the workspace trust prompt by hand." in text
+    assert "Factory never accepts it automatically. A passing run clears the pause." in text
+    project = json.loads(run(db, "json"))["tickets"][0]["queue"]["project_pause"]
+    assert (project["state"], project["cause"], project["until"]) == ("active", "workspace-refused", _utc(until))
+    assert "reviews the workspace trust prompt by hand" in project["action"]
+    assert "(unknown): Check the QA circuit flag" in run(forged, "text")
+    assert json.loads(run(forged, "json"))["tickets"][0]["queue"]["project_pause"]["cause"] == "unknown"
+    assert _fingerprint(snapshot) == before
