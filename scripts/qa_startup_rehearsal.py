@@ -408,7 +408,7 @@ def _checkout(run: _Run) -> bool:
         changed = _git(tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no")
         untracked = _git(tree, "-c", "core.fsmonitor=false", "status", "-z", "--porcelain", "--untracked-files=all",
                          "--ignored=matching", text=False).split(b"\0")
-        outputs = frozenset(map(os.fsencode, spec.lane_outputs))
+        outputs = frozenset(map(os.fsencode, _in_budget(spec, spec.lane_outputs)))
         dirty = [*(line[2:] for line in _in_budget(spec, hidden) if not line.startswith("H ")),
                  *(line.split(maxsplit=1)[1] for line in _in_budget(spec, changed.splitlines())),
                  *(entry[3:].decode(errors="replace") for entry in _in_budget(spec, untracked)
@@ -717,20 +717,26 @@ def _started(pgid: int, pid: int) -> bool:
     return False
 
 
-def _stop(pgid: int) -> None:
+def _stop(pgid: int, proc: subprocess.Popen | None = None) -> None:
     if pgid <= 1:
         return
-    for sig in (signal.SIGTERM, 0, 0, 0, signal.SIGKILL):
+    grace = time.monotonic() + 0.8
+    sig = signal.SIGTERM
+    while True:
         try:
             os.killpg(pgid, sig)
         except (ProcessLookupError, PermissionError):
             return
-        if sig != signal.SIGKILL:
-            time.sleep(0.2)
+        if sig == signal.SIGKILL:
+            return
+        time.sleep(0.01)
+        if proc is not None:
+            proc.poll()
+        sig = 0 if time.monotonic() < grace else signal.SIGKILL
 
 
 def _stop_child(proc: subprocess.Popen) -> None:
-    _stop(proc.pid)
+    _stop(proc.pid, proc)
     with suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=2)
 

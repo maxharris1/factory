@@ -407,7 +407,7 @@ def test_ignored_scan_past_the_budget_blocks_setup_without_a_checkout_receipt(tm
         spec = boot_spec(tmp_path, collector, revision, boot="echo $$ >> launches")
         start = time.monotonic()
         result = run_candidate_startup(replace(spec, deadline_epoch=budget_deadline(1)))
-        assert time.monotonic() - start < 2
+        assert time.monotonic() - start < 1.15
         assert_blocked_without_checkout_receipt(result, collector, spec, target)
     assert not (spec.worktree_dir / "launches").exists()
 
@@ -474,7 +474,26 @@ def test_ignored_entry_classification_past_the_budget_blocks_setup_without_a_che
     assert not (spec.worktree_dir / "launches").exists()
 
 
-@pytest.mark.parametrize("outputs", [["/built"],["built/"], ["."], [".."], ["built/../version"], [".git"], [""], "built", [1]])
+class SlowEncodedOutput(str):
+    def encode(self, *args):
+        time.sleep(0.001)
+        return super().encode(*args)
+
+
+def test_declared_output_encoding_past_the_budget_blocks_setup_without_a_checkout_receipt(tmp_path):
+    target = make_repo(tmp_path)
+    assert run_candidate_startup(boot_spec(tmp_path, {}, target, boot=HARD_LINKED_OUTPUT_BOOT)).status == "READY"
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = boot_spec(tmp_path, collector, target, boot="echo $$ >> launches")
+        outputs = ("built", *map(SlowEncodedOutput, MANY_OUTPUTS))
+        start = time.monotonic()
+        result = run_candidate_startup(replace(spec, lane_outputs=outputs, deadline_epoch=budget_deadline(1)))
+        assert time.monotonic() - start < 2
+        assert_blocked_without_checkout_receipt(result, collector, spec, target)
+    assert not (spec.worktree_dir / "launches").exists()
+
+
+@pytest.mark.parametrize("outputs",[["/built"],["built/"], ["."], [".."], ["built/../version"], [".git"], [""], "built", [1]])
 def test_spec_rejects_lane_outputs_that_are_not_normalized_relative_paths(tmp_path, outputs):
     with pytest.raises(ValueError):
         StartupSpec.load(write_spec(tmp_path, MISSING, {}, lane=dict(outputs=outputs)))
