@@ -1575,6 +1575,7 @@ class QaWorker:
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
     _checkpointed: set[str] = field(default_factory=set, repr=False)
     _late_probes: dict[str, tuple[Future[_LiveResult], float]] = field(default_factory=dict, repr=False)
+    _settled_startup: dict[str, set[str]] = field(default_factory=dict, repr=False)
     _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _owed_polls: SimpleQueue[LaneRow] = field(default_factory=SimpleQueue, repr=False)
     _poll_gap: tuple[float, int] | None = field(default=None, init=False, repr=False)
@@ -2701,7 +2702,7 @@ class QaWorker:
 
     def _live_milestones(
         self, row: LaneRow, repo: str, *, include_checkpoints: bool = True, seed_activity: bool = True,
-        seen: Callable[[Milestone], None] | None = None,
+        seen: Callable[[Milestone], None] | None = None, settled: set[str] | None = None,
     ) -> _LiveResult:
         reached = self._reached(row)
         if self._progress_only() and reached is not None and reached >= Milestone.CHECKPOINT:
@@ -2725,7 +2726,7 @@ class QaWorker:
                 if valid:
                     return [Milestone.CHECKPOINT], False
         milestones, startup_failed = _startup_milestones(
-            row, storage, startup, reached, seed_activity=seed_activity, seen=seen,
+            row, storage, startup, reached, settled, seed_activity=seed_activity, seen=seen,
         )
         return milestones, failed or startup_failed
 
@@ -2929,7 +2930,10 @@ class QaWorker:
         if row.lane_id in self._checkpointed:
             return True
         try:
-            milestones, failed = self._live_milestones(row, repo, seed_activity=row.state in OPEN)
+            milestones, failed = self._live_milestones(
+                row, repo, seed_activity=row.state in OPEN,
+                settled=self._settled_startup.setdefault(row.lane_id, set()),
+            )
         except Exception:
             milestones, failed = [], True
         if prior and (not milestones or prior[-1] >= milestones[-1]):
@@ -3081,6 +3085,7 @@ class QaWorker:
         self._replay_notes.pop(row.lane_id, None)
         self._checkpointed.discard(row.lane_id)
         self._late_probes.pop(row.lane_id, None)
+        self._settled_startup.pop(row.lane_id, None)
         with self._stream_lock:
             stream = self._streams.pop(row.lane_id, None)
         if stream is not None:
@@ -4080,6 +4085,13 @@ def _startup_receipt(data: bytes | None, row: LaneRow, phase: str) -> Milestone 
     return outcomes[outcome]
 
 
+def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:
+    return isinstance(exc, StorageError) and str(exc) in (
+        f"fetch {key}: more than {cap} bytes",
+        f"fetch {key}: over {cap} bytes",
+    )
+
+
 def _startup_milestones(
     row: LaneRow, storage: Storage, keys: Mapping[str, str], reached: Milestone | None, settled: set[str] | None = None,
     *, seed_activity: bool = True, seen: Callable[[Milestone], None] | None = None,
@@ -4089,11 +4101,19 @@ def _startup_milestones(
     for phase in STARTUP_PHASES:
         key = keys.get(phase)
         final = max(_STARTUP_RECEIPT_PHASES[phase][1].values())
-        if key is None or (reached is not None and final <= reached):
+        if (
+            key is None
+            or (settled is not None and key in settled)
+            or (reached is not None and final <= reached)
+        ):
             continue
         try:
             data = _fetch(storage, key, STARTUP_RECEIPT_CAP)
-        except (StorageError, ValueError):
+        except (StorageError, ValueError) as exc:
+            if _oversized_fetch(exc, key, STARTUP_RECEIPT_CAP):
+                if settled is not None:
+                    settled.add(key)
+                continue
             data = None
         if data is None:
             failed = True
