@@ -23,6 +23,7 @@ from lib.load import Finding, load_yaml, split_front_matter
 from lib.qa_cloud import LOCAL_DOCKER_RUNNER, OPEN, Assignment, _bounded_unserved, _circuit_open, _last_move_reason
 from lib.qa_lane_diagnosis import parse_utc
 from lib.qa_runner_policy import QaRunnerDecision, assignment_unit, decide_qa_runner
+from lib.qa_runners.claude_cloud import ProjectSetupFailure
 from lib.role_router import KNOWN_HARNESSES, ROUTING_PATH, RoutingConfig, load_routing_yml
 from lib.routing_settings import live_routing
 
@@ -140,6 +141,35 @@ def _backoff(connection: sqlite3.Connection, runner: str, cutoff: float) -> dict
         return {"backoff": "unknown"}
 
 
+_SETUP_ACTIONS = {
+    ProjectSetupFailure.ENVIRONMENT_UNMAPPED: "Map this project's QA environment for the runner.",
+    ProjectSetupFailure.BASE_MISSING: "Restore this project's base branch.",
+    ProjectSetupFailure.WORKSPACE_REFUSED: (
+        "An operator reviews the workspace trust prompt by hand. Factory never accepts it automatically."
+    ),
+    "unknown": "Check the QA circuit flag on the dashboard.",
+}
+
+
+def _project_pause(connection: sqlite3.Connection, repo: str, runner: str, cutoff: float) -> dict:
+    try:
+        row = connection.execute(
+            "SELECT paused_until, setup_failure FROM qa_runner_failures WHERE repo = lower(?) AND runner = ?",
+            (repo, runner),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return {"state": "missing"}
+        until, tag = row
+        cause = tag if tag in set(ProjectSetupFailure) else "unknown"
+        return {
+            "state": "active" if until > cutoff else "expired",
+            "remaining_seconds": max(0, until - cutoff), "until": _utc(until),
+            "cause": cause, "action": f"{_SETUP_ACTIONS[cause]} A passing run clears the pause.",
+        }
+    except (sqlite3.Error, TypeError, ValueError, OverflowError, OSError):
+        return {"state": "unknown"}
+
+
 def _queue(
     connection: sqlite3.Connection, job: SnapshotJob | None, qa: QaConfig | None, repo: str, cutoff: float,
 ) -> dict | str:
@@ -150,8 +180,10 @@ def _queue(
     if job.state != "queued":
         return "not queued"
     pause = _backoff(connection, job.runner, cutoff)
+    project = _project_pause(connection, repo, job.runner, cutoff)
+    held = pause["backoff"] == "active" or project["state"] == "active"
     fallback = bool(job.assignment and job.assignment.fallbacks and qa and not qa.shootout)
-    if not job.assignment and qa and not qa.shootout and not qa.allocation and pause["backoff"] == "active":
+    if not job.assignment and qa and not qa.shootout and not qa.allocation and held:
         order = tuple(runner.name for runner in qa.runners)
         fallback = bool(
             job.primary_run_id and len(order) == 2 and order[0] == job.runner and LOCAL_DOCKER_RUNNER not in order
@@ -163,6 +195,7 @@ def _queue(
         "source": "persisted assignment" if job.assignment else "project order", "runner": job.runner,
         "fallback_at_claim": fallback,
         **pause,
+        "project_pause": project,
     }
 
 
@@ -247,7 +280,9 @@ def explain(
     }
     if as_of is not None:
         report["as_of"] = _utc(as_of)
-        report["queue_note"] = "runner-wide backoff | cause and fallback availability unknown"
+        report["queue_note"] = (
+            "runner-wide backoff (cause unknown) and this project's setup pause | fallback availability unknown"
+        )
     return report
 
 
@@ -267,6 +302,14 @@ def _queue_text(queue: dict | str) -> str:
     pause = f"{queue['runner']} backoff {queue['backoff']}"
     if queue["backoff"] == "active":
         pause = f"{queue['runner']} paused for {queue['remaining_seconds']:g}s until {queue['until']}"
+    project = queue["project_pause"]
+    if project["state"] == "active":
+        pause += (
+            f" | project setup paused for {project['remaining_seconds']:g}s until {project['until']}"
+            f" ({project['cause']}): {project['action']}"
+        )
+    elif project["state"] != "missing":
+        pause += f" | project setup pause {project['state']}"
     return (
         f"queued {queue['kind']} ({queue['source']}) | age {queue['age_seconds']:g}s | {pause}"
         f" | fallback at claim: {'possible' if queue['fallback_at_claim'] else 'no'}"

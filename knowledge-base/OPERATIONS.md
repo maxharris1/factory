@@ -41,12 +41,17 @@ only the latter allows the worker to consider a second cloud runner for an
 unstarted primary. A persisted assignment can allow its own fallback at claim.
 Recheck at expiry. A runner-wide pause alone cannot identify its cause.
 
-The explainer reads only runner-wide backoff. For a setup pause, check
-`qa_runner_failures.paused_until` for the repository and runner in the snapshot.
 After five consecutive failures, the [worker](../lib/qa_cloud.py) pauses only
-that pair for an hour if the runner tagged every failure as project setup.
-Any untagged failure in the streak keeps the pause runner-wide. A shared pause
-still applies during a [project pause](../tests/test_qa_cloud.py).
+that repository and runner for an hour if the runner tagged every failure as
+project setup. Any untagged failure in the streak keeps the pause runner-wide.
+With `--as-of`, the explainer shows this project's setup pause beside the
+shared backoff, with its expiry, its cause and a fixed next step. The worker
+waits while either pause is active, so a shared pause still blocks every
+project. A snapshot from before project pauses shows `project setup pause
+unknown`. An operator reviews a refused workspace trust prompt by hand;
+Factory never accepts it. A passing run clears the pause. The
+[explainer tests](../tests/test_qa_routing_explain.py) check each answer
+against the worker.
 
 ## Triage a slow QA lane
 
