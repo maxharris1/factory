@@ -31,7 +31,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
-from typing import IO, Literal, Protocol, get_args
+from typing import IO, Literal, NamedTuple, Protocol, get_args
 
 from lib import (
     attention,
@@ -65,7 +65,8 @@ from lib.qa_evidence import (
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import (
-    BRIEF_REFUSED, Attempt, LaneProgress, LaunchFailureClass, Milestone, ProgressRecorder, StopReply, diagnose,
+    BRIEF_REFUSED, Attempt, ClosingStatus, LaneProgress, LaunchFailureClass, Milestone, ProgressRecorder, StopReply,
+    diagnose,
 )
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
@@ -1545,6 +1546,31 @@ def qa_replay_target(
 
 _LiveResult = tuple[list[Milestone], bool]
 _Close = tuple[str, str]
+_ClosingListing = frozenset[str] | Literal["incomplete", "failed"]
+
+
+class _LiveKeys(NamedTuple):
+    sids: dict[str, str]
+    pairs: dict[str, dict[str, str]]
+    startup: dict[str, str]
+
+    def names(self) -> frozenset[str]:
+        return frozenset(key for halves in self.pairs.values() for key in halves.values()).union(self.startup.values())
+
+    def restricted(self, names: frozenset[str]) -> _LiveKeys:
+        pairs = {
+            sid: {kind: key for kind, key in halves.items() if key in names}
+            for sid, halves in self.pairs.items()
+        }
+        return _LiveKeys(self.sids, pairs, {phase: key for phase, key in self.startup.items() if key in names})
+
+
+@dataclass
+class _FinalProbe:
+    future: Future[_LiveResult] = field(default_factory=Future)
+    seen: list[Milestone] = field(default_factory=list)
+    listing: _LiveKeys | Literal["incomplete", "failed"] = "incomplete"
+    completed_at: float | None = None
 
 
 @dataclass
@@ -1577,7 +1603,8 @@ class QaWorker:
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
     _checkpointed: set[str] = field(default_factory=set, repr=False)
-    _late_probes: dict[str, tuple[Future[_LiveResult], float]] = field(default_factory=dict, repr=False)
+    _late_probes: dict[str, _FinalProbe] = field(default_factory=dict, repr=False)
+    _closing_listing: dict[str, _ClosingListing] = field(default_factory=dict, repr=False)
     _settled_startup: dict[str, set[str]] = field(default_factory=dict, repr=False)
     _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _owed_polls: SimpleQueue[LaneRow] = field(default_factory=SimpleQueue, repr=False)
@@ -2631,10 +2658,10 @@ class QaWorker:
 
     def _observe_final(self, pending: list[tuple[LaneRow, str]], observed_at: float) -> None:
         deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
-        probes: dict[str, tuple[threading.Thread, Future[_LiveResult], list[Milestone]]] = {}
+        probes: dict[str, tuple[threading.Thread, _FinalProbe]] = {}
         private = self._progress_only()
 
-        def probe(row: LaneRow, repo: str, result: Future[_LiveResult], seen: list[Milestone]) -> None:
+        def probe(row: LaneRow, repo: str, final: _FinalProbe) -> None:
             observation: _LiveResult = ([], True)
             try:
                 target = qa_replay_target(row.lane_id, self.queue.path.parent, self.environ, progress_only=private)
@@ -2649,34 +2676,50 @@ class QaWorker:
                             if stream is None:
                                 return
                             stream.replay.log.close()
+                reached = self._reached(row)
+                if private and reached is not None and reached >= Milestone.CHECKPOINT:
+                    observation = ([Milestone.CHECKPOINT], False)
+                    return
+                storage = self.storage(repo)
+                keys = _live_keys(row, repo, storage)
+                if time.monotonic() <= deadline:
+                    final.listing = keys
                 observation = self._live_milestones(
-                    row, repo, include_checkpoints=not receipts_only, seed_activity=False, seen=seen.append,
+                    row, storage, keys, reached, include_checkpoints=not receipts_only,
+                    seed_activity=False, seen=final.seen.append,
                 )
             except Exception:
                 return
             finally:
-                result.set_result(observation)
+                if final.listing == "incomplete" and time.monotonic() <= deadline:
+                    final.listing = "failed"
+                final.completed_at = self.queue.now()
+                final.future.set_result(observation)
 
         for row, repo in pending:
             try:
-                result: Future[_LiveResult] = Future()
-                seen: list[Milestone] = []
-                thread = threading.Thread(target=probe, args=(row, repo, result, seen), daemon=True)
+                final = _FinalProbe()
+                thread = threading.Thread(target=probe, args=(row, repo, final), daemon=True)
                 thread.start()
             except Exception:
                 continue
-            probes[row.lane_id] = thread, result, seen
+            probes[row.lane_id] = thread, final
         for row, _ in pending:
             milestones, failed = [], True
+            self._late_probes.pop(row.lane_id, None)
             if found := probes.get(row.lane_id):
-                thread, result, seen = found
+                thread, final = found
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
-                if thread.is_alive():
-                    milestones = seen[-1:]
-                    if private:
-                        self._late_probes[row.lane_id] = result, observed_at
+                listing = final.listing
+                self._closing_listing[row.lane_id] = listing.names() if isinstance(listing, _LiveKeys) else listing
+                if thread.is_alive() or listing == "incomplete":
+                    if isinstance(listing, _LiveKeys):
+                        milestones = final.seen[-1:]
+                    self._late_probes[row.lane_id] = final
                 else:
-                    milestones, failed = result.result()
+                    milestones, failed = final.future.result()
+            else:
+                self._closing_listing[row.lane_id] = "failed"
             if not milestones and not failed:
                 milestones = [Milestone.RUNNER_ACCEPTED]
             self._record_milestones(row, milestones, failed, observed_at)
@@ -2691,9 +2734,53 @@ class QaWorker:
         if failed:
             self._progress(row, unavailable=True)
 
-    def _record_read(self, row: LaneRow, milestones: list[Milestone], failed: bool) -> None:
+    def _record_read(
+        self, row: LaneRow, repo: str, milestones: list[Milestone], failed: bool,
+        keys: _LiveKeys | None = None, seen_at: float | None = None,
+    ) -> None:
         with self._closing_lock:
-            self._record_milestones(row, milestones, failed, self._closed_at(row))
+            closed_at = self._closed_at(row)
+            if closed_at is None and row.state in OPEN:
+                self._record_milestones(row, milestones, failed, seen_at)
+                return
+            listing = self._closing_listing.get(row.lane_id, "unrecorded")
+        if not milestones:
+            return
+        if seen_at is None:
+            seen_at = self.queue.now()
+        proven: list[Milestone] = []
+        closing: ClosingStatus
+        if milestones == [Milestone.FIRST_ACTIVITY] and closed_at is not None and seen_at < closed_at:
+            self._record_milestones(row, milestones, False, seen_at)
+            return
+        if isinstance(listing, str):
+            closing = listing
+        elif keys is None or closed_at is None:
+            closing = "unrecorded"
+        else:
+            closing = "absent"
+            names = keys.names()
+            if names <= listing:
+                proven = [m for m in milestones if m != Milestone.FIRST_ACTIVITY]
+            elif not names.isdisjoint(listing):
+                proven, _ = self._live_milestones(
+                    row, self.storage(repo), keys.restricted(listing), self._reached(row), seed_activity=False,
+                )
+        self._record_milestones(row, proven, False, closed_at)
+        for milestone in milestones:
+            if milestone not in proven:
+                self._record_late(row, milestone, seen_at, closing)
+
+    def _record_late(self, row: LaneRow, milestone: Milestone, seen_at: float, closing: ClosingStatus) -> None:
+        recorder = self.progress
+        if recorder is None or isinstance(recorder, _ProgressDefault):
+            return
+        attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+        with self._progress_lock:
+            try:
+                recorder.record_late(attempt, milestone, seen_at, closing)
+            except Exception as exc:
+                self._note_progress_error(row, exc)
 
     def _closed_at(self, row: LaneRow) -> float | None:
         if row.state not in OPEN:
@@ -2707,17 +2794,11 @@ class QaWorker:
         return None if found is None or found["state"] in OPEN else found["finished_at"]
 
     def _live_milestones(
-        self, row: LaneRow, repo: str, *, include_checkpoints: bool = True, seed_activity: bool = True,
+        self, row: LaneRow, storage: Storage, keys: _LiveKeys, reached: Milestone | None, *,
+        include_checkpoints: bool = True, seed_activity: bool = True,
         seen: Callable[[Milestone], None] | None = None, settled: set[str] | None = None,
     ) -> _LiveResult:
-        reached = self._reached(row)
-        if self._progress_only() and reached is not None and reached >= Milestone.CHECKPOINT:
-            return [Milestone.CHECKPOINT], False
-        try:
-            storage = self.storage(repo)
-            sids, pairs, startup = _live_keys(row, repo, storage)
-        except (StorageError, ValueError):
-            return [], True
+        sids, pairs, startup = keys
         failed = False
         for sid, halves in pairs.items() if include_checkpoints else ():
             for kind, key in halves.items():
@@ -2862,7 +2943,18 @@ class QaWorker:
         self, row: LaneRow, repo: str, target: telemetry.ReplayTarget,
         activity: Callable[[str], list[ActivityEntry]] | None, times: int,
     ) -> tuple[int, bool]:
-        if self._progress_only():
+        private = self._progress_only()
+        if late := self._late_probes.get(row.lane_id):
+            if late.future.done():
+                del self._late_probes[row.lane_id]
+                prior, failed = late.future.result()
+                listed = late.listing if isinstance(late.listing, _LiveKeys) else None
+                self._record_read(row, repo, prior, failed, listed, late.completed_at)
+                if private and Milestone.CHECKPOINT in prior:
+                    return times, True
+            elif private:
+                return times, False
+        if private:
             return times, self._poll_progress(row, repo)
         with self._stream_lock:
             stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
@@ -2922,30 +3014,20 @@ class QaWorker:
             return None
 
     def _poll_progress(self, row: LaneRow, repo: str) -> bool:
-        prior: list[Milestone] = []
-        observed_at = None
-        if late := self._late_probes.get(row.lane_id):
-            result, observed_at = late
-            if not result.done():
-                return False
-            del self._late_probes[row.lane_id]
-            prior, failed = result.result()
-            if Milestone.CHECKPOINT in prior:
-                self._record_milestones(row, prior, failed, observed_at)
-                return True
-        if row.lane_id in self._checkpointed:
+        reached = self._reached(row)
+        if reached is not None and reached >= Milestone.CHECKPOINT:
             return True
+        keys = None
         try:
+            storage = self.storage(repo)
+            keys = _live_keys(row, repo, storage)
             milestones, failed = self._live_milestones(
-                row, repo, seed_activity=row.state in OPEN,
+                row, storage, keys, reached, seed_activity=row.state in OPEN,
                 settled=self._settled_startup.setdefault(row.lane_id, set()),
             )
         except Exception:
             milestones, failed = [], True
-        if prior and (not milestones or prior[-1] >= milestones[-1]):
-            self._record_milestones(row, prior, failed, observed_at)
-        else:
-            self._record_read(row, milestones, failed)
+        self._record_read(row, repo, milestones, failed, keys)
         if failed:
             self._note(row, "checkpoints unavailable")
             return row.state not in OPEN
@@ -2957,10 +3039,11 @@ class QaWorker:
         where = f"qa lane {row.lane_no} of {row.run_id}"
         storage = self.storage(repo)
         try:
-            sids, pairs, startup = _live_keys(row, repo, storage)
+            keys = _live_keys(row, repo, storage)
+            sids, pairs, startup = keys
         except (StorageError, ValueError) as exc:
             if first_activity_at is not None:
-                self._progress(row, Milestone.FIRST_ACTIVITY, first_activity_at)
+                self._record_read(row, repo, [Milestone.FIRST_ACTIVITY], False, seen_at=first_activity_at)
             self._progress(row, unavailable=True)
             self._note(row, f"checkpoints: {type(exc).__name__}: {_stream_error(row, exc)}")
             return False
@@ -3022,7 +3105,7 @@ class QaWorker:
                 if checkpoint is None:
                     self.log(f"{where}: checkpoint note for {sid} skipped")
             if not confirmed and (checkpoint is not None or image is not None):
-                self._progress(row, Milestone.CHECKPOINT)
+                self._record_read(row, repo, [Milestone.CHECKPOINT], False, keys)
                 confirmed = True
             if checkpoint is not None and sid not in stream.written:
                 if not emit("scenario", id=sid, phase="end", result=checkpoint[0]):
@@ -3050,13 +3133,13 @@ class QaWorker:
             stream.settled.update(pending.values())
         if not confirmed:
             if first_activity_at is not None:
-                self._progress(row, Milestone.FIRST_ACTIVITY, first_activity_at)
+                self._record_read(row, repo, [Milestone.FIRST_ACTIVITY], False, seen_at=first_activity_at)
             pending_startup = {phase: key for phase, key in startup.items() if key not in stream.settled}
             if pending_startup:
                 milestones, startup_failed = _startup_milestones(
                     row, storage, pending_startup, self._reached(row), stream.settled, seed_activity=not closed,
                 )
-                self._record_read(row, milestones, failed or startup_failed)
+                self._record_read(row, repo, milestones, failed or startup_failed, keys)
             elif failed:
                 self._progress(row, unavailable=True)
         if browser or activity is not None:
@@ -3091,6 +3174,7 @@ class QaWorker:
         self._replay_notes.pop(row.lane_id, None)
         self._checkpointed.discard(row.lane_id)
         self._late_probes.pop(row.lane_id, None)
+        self._closing_listing.pop(row.lane_id, None)
         self._settled_startup.pop(row.lane_id, None)
         with self._stream_lock:
             stream = self._streams.pop(row.lane_id, None)
@@ -4140,9 +4224,7 @@ def _startup_milestones(
     return [Milestone.FIRST_ACTIVITY, highest], failed
 
 
-def _live_keys(
-    row: LaneRow, repo: str, storage: Storage,
-) -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, str]]:
+def _live_keys(row: LaneRow, repo: str, storage: Storage) -> _LiveKeys:
     lane = lane_prefix(repo, row.run_id, row.lane_no)
     prefix = lane + LIVE_DIR
     phases = {f"{lane}{STARTUP_DIR}{phase}.json": phase for phase in STARTUP_PHASES}
@@ -4154,7 +4236,7 @@ def _live_keys(
             startup[phases[key]] = key
         elif (found := _CHECKPOINT_KEY.fullmatch(key.removeprefix(prefix))) and found[1] in sids:
             pairs.setdefault(sids[found[1]], {})[found[2]] = key
-    return sids, pairs, startup
+    return _LiveKeys(sids, pairs, startup)
 
 
 def _checkpoint_pairs(row: LaneRow, repo: str, storage: Storage) -> tuple[dict[str, str], dict[str, dict[str, str]]]:

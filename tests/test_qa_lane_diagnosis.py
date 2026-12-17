@@ -143,6 +143,30 @@ def _progress_record(
     return record
 
 
+def test_late_checkpoint_preserves_legacy_diagnosis(tmp_path: Path) -> None:
+    recorder = ProgressRecorder(tmp_path)
+    attempt = Attempt("private-lane", "run-1", 1, "cursor-cloud")
+    main = recorder.path_for(attempt)
+    legacy = _progress_record(
+        attempt.lane_id, legacy=True, milestones={"RUNNER_ACCEPTED": 0, "APP_READY": 30, "DOCTOR_PASSED": 40},
+    )
+    original = json.dumps(legacy).encode()
+    main.write_bytes(original)
+    rows = _attempt_obs(attempt.lane_id, 0, 300, "timed-out", "no-result-in-time")
+    before = build_diagnosis(rows, load_progress(tmp_path), repo=REPO, since=SINCE, until=UNTIL)
+    assert before.runners[attempt.runner].intervals["doctor"].total_seconds == 10
+
+    recorder.record_late(attempt, Milestone.DOCTOR_PASSED, T + 350, "unrecorded")
+    recorder.record_late(attempt, Milestone.CHECKPOINT, T + 360, "absent")
+    recorder.record_late(attempt, Milestone.CHECKPOINT, T + 420, "unrecorded")
+    late = ProgressRecorder(tmp_path).load_late(attempt)
+    assert set(late) == {Milestone.CHECKPOINT}
+    assert (late[Milestone.CHECKPOINT].first_seen_at, late[Milestone.CHECKPOINT].closing) == (T + 360, "absent")
+    assert main.read_bytes() == original
+    assert load_progress(tmp_path) == [legacy]
+    assert build_diagnosis(rows, load_progress(tmp_path), repo=REPO, since=SINCE, until=UNTIL) == before
+
+
 def _seed_qa_db(db_path: Path) -> None:
     conn = sqlite3.connect(db_path)
     try:

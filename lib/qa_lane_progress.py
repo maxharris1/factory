@@ -7,11 +7,11 @@ import os
 import re
 import tempfile
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import IntEnum, StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, get_args
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +34,7 @@ Stage = Literal[
 ]
 
 ObserverState = Literal["available", "unavailable"]
+ClosingStatus = Literal["absent", "incomplete", "failed", "unrecorded"]
 
 UnknownReason = Literal[
     "unknown:not-reported",
@@ -140,6 +141,17 @@ class Attempt:
     run_id: str
     attempt: int
     runner: str
+
+
+@dataclass(frozen=True)
+class LateObservation:
+    first_seen_at: float
+    closing: ClosingStatus
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "first_seen_at", _finite_float(self.first_seen_at))
+        if self.closing not in get_args(ClosingStatus):
+            raise ValueError("invalid closing status")
 
 
 @dataclass(frozen=True)
@@ -649,9 +661,41 @@ class ProgressRecorder:
         )
 
     def save(self, progress: LaneProgress) -> Path:
-        target = self.path_for(progress.attempt)
+        return self._write(self.path_for(progress.attempt), _serialize(progress))
+
+    def _late_path(self, attempt: Attempt) -> Path:
+        return self.root / "late" / self.path_for(attempt).name
+
+    def load_late(self, attempt: Attempt) -> dict[Milestone, LateObservation]:
+        path = self._late_path(attempt)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("expected late observations")
+            return {Milestone[name]: LateObservation(**item) for name, item in raw.items()}
+        except FileNotFoundError:
+            return {}
+        except (KeyError, TypeError, ValueError, OverflowError):
+            self._emit_log("qa progress: ignoring invalid late observations")
+            return {}
+
+    def record_late(
+        self, attempt: Attempt, milestone: Milestone, seen_at: float, closing: ClosingStatus,
+    ) -> None:
+        reached = self.load(attempt).reached
+        if reached is not None and milestone <= reached:
+            return
+        late = self.load_late(attempt)
+        observation = LateObservation(seen_at, closing)
+        if milestone in late and late[milestone].first_seen_at <= observation.first_seen_at:
+            return
+        late[milestone] = observation
+        self._write(self._late_path(attempt), {m.name: asdict(item) for m, item in late.items()})
+
+    @staticmethod
+    def _write(target: Path, record: dict[str, object]) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(_serialize(progress), sort_keys=True, allow_nan=False) + "\n"
+        payload = json.dumps(record, sort_keys=True, allow_nan=False) + "\n"
         fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
         tmp_path = Path(tmp_name)
         try:
