@@ -696,6 +696,25 @@ OBSERVATION_GAP_KEYS: frozenset[str] = frozenset({"opened_at", "cause", "misses"
 OBSERVATION_COUNT_KEYS: frozenset[str] = frozenset(get_args(GapCause) + get_args(HealthyRead))
 OBSERVATION_FINAL_KEYS: frozenset[str] = frozenset({"at", "outcome"})
 
+HeartbeatOffer = Literal["requested", "omitted:brief-size", "not-offered", "unknown"]
+HeartbeatRead = Literal["absent", "read-failed", "rejected", "valid"]
+HeartbeatChannel = Literal["no-read", "absent", "read-failed", "rejected", "valid"]
+
+HEARTBEAT_KEYS: frozenset[str] = frozenset({
+    "schema",
+    "lane_id",
+    "run_id",
+    "attempt",
+    "runner",
+    "offer",
+    "counts",
+    "last_read",
+    "first_miss_at",
+    "first_seen_at",
+})
+HEARTBEAT_COUNT_KEYS: frozenset[str] = frozenset(get_args(HeartbeatRead))
+HEARTBEAT_LAST_READ_KEYS: frozenset[str] = frozenset({"at", "outcome"})
+
 
 def _bounded_count(value: object, low: int = 0) -> int:
     if type(value) is not int or not low <= value <= COUNT_CAP:
@@ -884,6 +903,111 @@ def _parse_observation(raw: object, attempt: Attempt) -> ObservationRecord:
         counts=raw["counts"],
         last_healthy_at=raw["last_healthy_at"],
         final=FinalProbe(**raw["final"]) if "final" in raw else None,
+    )
+
+
+@dataclass(frozen=True)
+class HeartbeatLastRead:
+    at: float
+    outcome: HeartbeatRead
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "at", _finite_float(self.at))
+        if self.outcome not in get_args(HeartbeatRead):
+            raise ValueError("invalid heartbeat read")
+
+
+@dataclass(frozen=True)
+class HeartbeatRecord:
+    attempt: Attempt
+    offer: HeartbeatOffer = "unknown"
+    counts: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    last_read: HeartbeatLastRead | None = None
+    first_miss_at: float | None = None
+    first_seen_at: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.offer not in get_args(HeartbeatOffer):
+            raise ValueError("invalid heartbeat offer")
+        counts = dict(self.counts)
+        if not set(counts) <= HEARTBEAT_COUNT_KEYS:
+            raise ValueError("invalid heartbeat count key")
+        for value in counts.values():
+            _bounded_count(value)
+        object.__setattr__(self, "counts", MappingProxyType(counts))
+        if self.last_read is not None and not isinstance(self.last_read, HeartbeatLastRead):
+            raise ValueError("invalid heartbeat last read")
+        object.__setattr__(self, "first_miss_at", _optional_float(self.first_miss_at))
+        object.__setattr__(self, "first_seen_at", _optional_float(self.first_seen_at))
+        if (self.last_read is None) != (sum(counts.values()) == 0):
+            raise ValueError("heartbeat last read does not match counts")
+        if (self.first_seen_at is None) != (counts.get("valid", 0) == 0):
+            raise ValueError("heartbeat first sight does not match valid count")
+
+
+def fold_heartbeat_read(record: HeartbeatRecord, now: float, outcome: HeartbeatRead) -> HeartbeatRecord:
+    last_read = HeartbeatLastRead(now, outcome)
+    counts = dict(record.counts)
+    counts[outcome] = min(COUNT_CAP, counts.get(outcome, 0) + 1)
+    first_seen_at = record.first_seen_at
+    first_miss_at = record.first_miss_at
+    if outcome == "valid":
+        first_seen_at = last_read.at if first_seen_at is None else first_seen_at
+    elif first_seen_at is None and first_miss_at is None:
+        first_miss_at = last_read.at
+    return replace(
+        record,
+        counts=counts,
+        last_read=last_read,
+        first_miss_at=first_miss_at,
+        first_seen_at=first_seen_at,
+    )
+
+
+def heartbeat_channel(record: HeartbeatRecord) -> HeartbeatChannel:
+    return "no-read" if record.last_read is None else record.last_read.outcome
+
+
+def _serialize_heartbeat(record: HeartbeatRecord) -> dict[str, object]:
+    return {
+        "schema": 1,
+        "lane_id": record.attempt.lane_id,
+        "run_id": record.attempt.run_id,
+        "attempt": record.attempt.attempt,
+        "runner": record.attempt.runner,
+        "offer": record.offer,
+        "counts": dict(record.counts),
+        "last_read": None if record.last_read is None else asdict(record.last_read),
+        "first_miss_at": record.first_miss_at,
+        "first_seen_at": record.first_seen_at,
+    }
+
+
+def _parse_heartbeat(raw: object, attempt: Attempt) -> HeartbeatRecord:
+    if not isinstance(raw, dict) or set(raw) != HEARTBEAT_KEYS:
+        raise ValueError("heartbeat keys do not match allowlist")
+    if type(raw["schema"]) is not int or raw["schema"] != 1:
+        raise ValueError("unsupported heartbeat schema")
+    if (
+        raw["lane_id"] != attempt.lane_id
+        or raw["run_id"] != attempt.run_id
+        or type(raw["attempt"]) is not int
+        or raw["attempt"] != attempt.attempt
+        or raw["runner"] != attempt.runner
+    ):
+        raise ValueError("stored attempt does not match")
+    last_read = raw["last_read"]
+    if not isinstance(raw["counts"], dict) or not (
+        last_read is None or (isinstance(last_read, dict) and set(last_read) == HEARTBEAT_LAST_READ_KEYS)
+    ):
+        raise ValueError("invalid heartbeat containers")
+    return HeartbeatRecord(
+        attempt=attempt,
+        offer=raw["offer"],
+        counts=raw["counts"],
+        last_read=None if last_read is None else HeartbeatLastRead(**last_read),
+        first_miss_at=raw["first_miss_at"],
+        first_seen_at=raw["first_seen_at"],
     )
 
 
@@ -1086,6 +1210,30 @@ class ProgressRecorder:
     def record_final(self, attempt: Attempt, at: float, outcome: FinalOutcome) -> ObservationRecord | None:
         record = self._read_observation(attempt)
         return None if record is None else self._save_observation(with_final(record, at, outcome))
+
+    def heartbeat_path(self, attempt: Attempt) -> Path:
+        return self.root / "heartbeat" / self.path_for(attempt).name
+
+    def load_heartbeat(self, attempt: Attempt) -> HeartbeatRecord:
+        try:
+            return _parse_heartbeat(json.loads(self.heartbeat_path(attempt).read_text(encoding="utf-8")), attempt)
+        except FileNotFoundError:
+            return HeartbeatRecord(attempt)
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+            self._emit_log(
+                f"qa progress: ignoring invalid heartbeat record for {attempt.lane_id} attempt {attempt.attempt}"
+            )
+            return HeartbeatRecord(attempt)
+
+    def _save_heartbeat(self, record: HeartbeatRecord) -> HeartbeatRecord:
+        self._write(self.heartbeat_path(record.attempt), _serialize_heartbeat(record))
+        return record
+
+    def record_heartbeat_offer(self, attempt: Attempt, offer: HeartbeatOffer) -> HeartbeatRecord:
+        return self._save_heartbeat(replace(self.load_heartbeat(attempt), offer=offer))
+
+    def record_heartbeat_read(self, attempt: Attempt, now: float, outcome: HeartbeatRead) -> HeartbeatRecord:
+        return self._save_heartbeat(fold_heartbeat_read(self.load_heartbeat(attempt), now, outcome))
 
     @staticmethod
     def _write(target: Path, record: dict[str, object]) -> Path:
