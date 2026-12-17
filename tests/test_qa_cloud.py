@@ -17674,3 +17674,257 @@ def test_heartbeat_and_provider_facts_preserve_deadline_routing_and_verdict(
     assert (bare_start, facts_start) == (
         ("start-unconfirmed", "started-then-stalled") if case == "timeout" else ("started", "started")
     )
+
+
+def _heartbeat_record(lab: Lab, row: LaneRow) -> qa_lane_progress.HeartbeatRecord:
+    recorder = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
+    return recorder.load_heartbeat(qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
+
+
+
+def _private_env(root: Path) -> dict[str, str]:
+    return {telemetry.REPLAY_ROOT_ENV: str(root), "ORCH_QA_PROGRESS_ROOT": str(root)}
+
+
+def _private_signed_lab(tmp_path: Path, root: Path, runner: str = "claude-cloud") -> Lab:
+    lab = _signed_lab(tmp_path, runner)
+    sign = lab.storage.sign_upload
+
+    def recorded(key: str, max_bytes: int, expires_s: int):
+        lab.storage.signed.append(("upload", key, expires_s))
+        return sign(key, max_bytes, expires_s)
+
+    lab.storage.sign_upload = recorded
+    lab.worker.environ = _private_env(root)
+    lab.fakes[runner].activity = Activity()
+    return lab
+
+
+def _launch_for_offer(tmp_path: Path, root: Path, case: str) -> tuple[Lab, LaneRow]:
+    runner = "cursor-cloud" if case == "unsupported-runner" else "claude-cloud"
+    ids = 37 if case == "both-omitted" else 1
+    pad = ""
+    if case == "heartbeat-alone-omitted":
+        probe = _private_signed_lab(tmp_path / "probe", root)
+        probe.enqueue(ids=ids)
+        probe.tick()
+        [unpadded] = probe.launched()
+        assert "qa-heartbeat 1" in unpadded.brief
+        pad = "x" * (131072 - len(unpadded.brief.encode()))
+    lab = _private_signed_lab(tmp_path / "run", root, runner)
+    lab.enqueue(ids=ids, runner=runner, pad=pad)
+    lab.silent.add((0, 1))
+    if case == "adopted":
+        _crash_after_launch(lab)
+        _restart_with_longer_boot(lab)
+        lab.worker.environ = _private_env(root)
+    lab.tick()
+    [row] = lab.worker._lanes(f"run-784-{runner}")
+    return lab, row
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case,offer,startup", [
+    ("requested", "requested", "requested"),
+    ("heartbeat-alone-omitted", "omitted:brief-size", "requested"),
+    ("both-omitted", "omitted:brief-size", "omitted:argument-cap"),
+    ("unsupported-runner", "not-offered", "requested"),
+    ("adopted", "unknown", "unknown"),
+    ("legacy", "unknown", "requested"),
+])
+def test_heartbeat_offer_follows_the_final_brief(
+    tmp_path: Path, replay_root: Path, case: str, offer: str, startup: str,
+) -> None:
+    lab, row = _launch_for_offer(tmp_path, replay_root, case)
+    [lane] = lab.launched()
+    if case in ("requested", "heartbeat-alone-omitted", "both-omitted"):
+        assert ("qa-heartbeat 1" in lane.brief) is (offer == "requested")
+    if case == "heartbeat-alone-omitted":
+        assert ("upload", _heartbeat_key(row), 5 * 60 + UPLOAD_LAUNCH_ALLOWANCE) in lab.storage.signed
+        assert _receipts(lane.brief)
+    if case == "legacy":
+        recorder = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
+        recorder.heartbeat_path(_heartbeat_record(lab, row).attempt).unlink()
+        _private_poll(lab, row.started_at + 34)
+
+    record = _heartbeat_record(lab, row)
+
+    assert (record.offer, lab.worker._startup[row.lane_id]) == (offer, startup)
+    assert dict(record.counts) == ({"absent": 1} if case == "legacy" else {})
+    saved = _saved_startup(lab, row)
+    progress = lab.run.queue.path.parent / "qa-progress"
+    shutil.rmtree(progress / "heartbeat")
+    without = _saved_startup(lab, row)
+    assert (qa_lane_progress.start_class(saved), diagnose(saved).stage) == (
+        qa_lane_progress.start_class(without), diagnose(without).stage
+    )
+
+
+def _variant_root(replay_root: Path, name: str) -> Path:
+    root = replay_root.parent / name
+    root.mkdir(mode=0o755)
+    root.chmod(0o755)
+    (root / "qa").mkdir()
+    (root / "qa").chmod(0o750)
+    return root
+
+
+def _refuse_heartbeat(lab: Lab, row: LaneRow) -> None:
+    fetch = lab.storage.fetch
+
+    def refuse(key: str, dest: Path, cap: int) -> bool:
+        if key == _heartbeat_key(row):
+            raise StorageError(STREAM_SECRET)
+        return fetch(key, dest, cap)
+
+    lab.storage.fetch = refuse
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_heartbeat_channel_distinguishes_each_read_after_a_healthy_checkout(
+    tmp_path: Path, replay_root: Path,
+) -> None:
+    def run(case: str) -> tuple[str, qa_lane_progress.HeartbeatRecord, qa_lane_progress.LaneProgress, tuple, tuple]:
+        lab, row, receipts = _heartbeat_lab(tmp_path / case, _variant_root(replay_root, case))
+        t = int(row.started_at)
+        lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = receipts["checkout"]
+        if case == "read-failed":
+            _refuse_heartbeat(lab, row)
+        elif case == "malformed":
+            lab.storage.objects[_heartbeat_key(row)] = b"qa-heartbeat 1 not a header\n"
+        elif case == "wrong-attempt":
+            lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{t + 5} started", attempt=2)
+        elif case == "valid":
+            lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{t + 5} started")
+        before = qa_lane_progress.heartbeat_channel(_heartbeat_record(lab, row))
+        _private_poll(lab, row.started_at + 34)
+        saved = _saved_startup(lab, row)
+        observation = _observation(lab, row)
+        startup = (saved.reached, diagnose(saved).stage, saved.observer, replace(observation, attempt=None))
+        _time_out(lab, row)
+        assert STREAM_SECRET not in "\n".join(lab.logs)
+        return before, _heartbeat_record(lab, row), saved, startup, (lab.lanes(), lab.header()["result"])
+
+    cases = ["absent", "read-failed", "malformed", "wrong-attempt", "valid"]
+    runs = {case: run(case) for case in cases}
+
+    assert {case: before for case, (before, *_) in runs.items()} == dict.fromkeys(cases, "no-read")
+    channels = {case: qa_lane_progress.heartbeat_channel(record) for case, (_, record, *_) in runs.items()}
+    assert channels == {
+        "absent": "absent", "read-failed": "read-failed", "malformed": "rejected", "wrong-attempt": "rejected",
+        "valid": "valid",
+    }
+    for case in ("malformed", "wrong-attempt"):
+        _, record, saved, *_ = runs[case]
+        assert (record.counts.get("valid", 0), record.first_seen_at) == (0, None)
+        assert (saved.heartbeat_at, dict(saved.uploads)) == (None, {})
+    startups = [startup for _, _, _, startup, _ in runs.values()]
+    assert startups == [startups[0]] * len(cases)
+    assert startups[0][:3] == (Milestone.CHECKOUT_DONE, "checkout-without-boot", "available")
+    outcomes = [outcome for *_, outcome in runs.values()]
+    assert outcomes == [outcomes[0]] * len(cases)
+    assert [item[3:5] for item in outcomes[0][0]] == [("timed-out", "no-result-in-time")]
+    assert outcomes[0][1] == "BLOCKED"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_late_heartbeat_keeps_first_worker_sight_and_survives_errors_and_restart(
+    tmp_path: Path, replay_root: Path,
+) -> None:
+    lab, row, receipts = _heartbeat_lab(tmp_path, replay_root)
+    t = row.started_at
+    lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = receipts["checkout"]
+
+    _private_poll(lab, t + 34)
+    missed = _heartbeat_record(lab, row)
+    assert (qa_lane_progress.heartbeat_channel(missed), missed.first_miss_at) == ("absent", t + 34)
+
+    lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(t) + 30} started")
+    _private_poll(lab, t + 140)
+    seen = _heartbeat_record(lab, row)
+    assert (seen.first_miss_at, seen.first_seen_at, _saved_startup(lab, row).heartbeat_at) == (t + 34, t + 140, t + 30)
+
+    _private_poll(lab, t + 170)
+    assert (_heartbeat_record(lab, row).first_seen_at, _heartbeat_record(lab, row).counts["valid"]) == (t + 140, 2)
+
+    _refuse_heartbeat(lab, row)
+    _private_poll(lab, t + 200)
+    failed = _heartbeat_record(lab, row)
+    retained = (failed.first_miss_at, failed.first_seen_at, failed.counts["valid"], _saved_startup(lab, row).heartbeat_at)
+    assert failed.last_read == qa_lane_progress.HeartbeatLastRead(t + 200, "read-failed")
+    assert retained == (t + 34, t + 140, 2, t + 30)
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = _private_env(replay_root)
+    _private_poll(lab, t + 230)
+    restarted = _heartbeat_record(lab, row)
+    assert (
+        restarted.first_miss_at, restarted.first_seen_at, restarted.counts["valid"],
+        _saved_startup(lab, row).heartbeat_at,
+    ) == retained
+    assert (restarted.offer, restarted.counts["read-failed"]) == ("requested", 2)
+
+    path = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress").heartbeat_path(restarted.attempt)
+    first = path.read_bytes()
+    lab.worker._read_heartbeat(replace(row, attempt=2), REPO)
+    second = _heartbeat_record(lab, replace(row, attempt=2))
+    assert (second.offer, dict(second.counts), second.first_seen_at) == ("unknown", {"absent": 1}, None)
+    assert path.read_bytes() == first
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_heartbeat_diagnostics_never_change_storage_launch_deadline_stop_routing_or_result(
+    tmp_path: Path, replay_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder = qa_lane_progress.ProgressRecorder
+
+    def run(variant: str) -> tuple[str, Lab, Path]:
+        with monkeypatch.context() as patch:
+            if variant == "absent":
+                patch.setattr(recorder, "record_heartbeat_offer", lambda *_: None)
+                patch.setattr(recorder, "record_heartbeat_read", lambda *_: None)
+            elif variant == "failing":
+                def fail(*_):
+                    raise OSError(STREAM_SECRET)
+
+                patch.setattr(recorder, "record_heartbeat_offer", fail)
+                patch.setattr(recorder, "record_heartbeat_read", fail)
+            root = _variant_root(replay_root, variant)
+            lab, row, _ = _heartbeat_lab(tmp_path / variant, root)
+            t = int(row.started_at)
+            lab.storage.objects[_heartbeat_key(row)] = body = _heartbeat_body(
+                row, f"{t + 5} started", f"{t + 9} checkout ok")
+            _private_poll(lab, row.started_at + 60)
+            with lab.run.queue.connect() as connection:
+                job = job_from_row(connection.execute("SELECT * FROM jobs WHERE action = 'qa'").fetchone(), connection)
+            deadline = _deadline(lab.worker._plan(job), row)
+            _time_out(lab, row)
+        progress = lab.run.queue.path.parent / "qa-progress"
+        observed = {
+            "storage": (lab.storage.signed, lab.storage.fetched, lab.storage.listed),
+            "launches": len(lab.launched()),
+            "deadline": deadline,
+            "stopped": lab.fakes["claude-cloud"].stopped,
+            "lanes": lab.lanes(),
+            "result": lab.header()["result"],
+            "posted": lab.posted,
+            "replay": {str(p.relative_to(root)): p.read_bytes().decode() for p in root.rglob("*") if p.is_file()},
+            "progress": {p.name: p.read_text() for p in progress.glob("*.json")},
+            "loaded": load_progress(progress),
+            "files": sorted(str(p.relative_to(progress)) for p in progress.rglob("*") if "heartbeat" not in p.parts),
+        }
+        dumped = json.dumps(observed, default=str, sort_keys=True).replace(row.lane_id, "<lane>")
+        return dumped, lab, progress / "heartbeat", body.decode().splitlines()
+
+    runs = {variant: run(variant) for variant in ("present", "absent", "failing")}
+
+    assert runs["present"][0] == runs["absent"][0] == runs["failing"][0]
+    assert '"launches": 1' in runs["present"][0] and '"result": "BLOCKED"' in runs["present"][0]
+    assert [variant for variant, (_, _, beat, _) in runs.items() if beat.exists()] == ["present"]
+    [record] = runs["present"][2].glob("*.json")
+    assert set(json.loads(record.read_text())) == qa_lane_progress.HEARTBEAT_KEYS
+    failing_logs = runs["failing"][1].logs
+    assert [line for line in failing_logs if line.startswith("qa progress:")] == ["qa progress: OSError"]
+    texts = [record.read_text(), *(line for _, lab, _, _ in runs.values() for line in lab.logs)]
+    for canary in (STREAM_SECRET, "store.example", "X-Amz-Signature", str(tmp_path), *runs["present"][3]):
+        assert not [text for text in texts if canary in text], canary

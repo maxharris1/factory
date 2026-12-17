@@ -66,8 +66,8 @@ from lib.qa_evidence import (
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import (
-    BRIEF_REFUSED, POLL_MISSED, Attempt, ClosingStatus, FinalOutcome, LaneProgress, LaunchFailureClass, Milestone,
-    ObservationRecord, ProgressRecorder, ProviderState, ReadTally, StopReply, diagnose, last_evidence_at,
+    BRIEF_REFUSED, POLL_MISSED, Attempt, ClosingStatus, FinalOutcome, HeartbeatOffer, HeartbeatRead, LaneProgress,
+    LaunchFailureClass, Milestone, ProgressRecorder, ProviderState, ReadTally, StopReply, diagnose, last_evidence_at,
     provider_state, start_class,
 )
 from lib.qa_runners import (
@@ -2367,6 +2367,8 @@ class QaWorker:
             self._start_telemetry(plan, row)
             adopted = recovered if launched.adopted is None else launched.adopted
             self._startup[row.lane_id] = startup = "unknown" if adopted else _startup_observation(runner, links)
+            offer = "unknown" if adopted else _heartbeat_offer(runner, links)
+            self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_offer(attempt, offer))
             if startup == "omitted:argument-cap":
                 self.log(
                     f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: startup receipts omitted by design "
@@ -2582,11 +2584,16 @@ class QaWorker:
         if row.runner != CLAUDE_CLOUD_RUNNER:
             return
         key = f"{lane_prefix(repo, row.run_id, row.lane_no)}{HEARTBEAT_DIR}attempt-{row.attempt}.txt"
+        heartbeat = None
         try:
             data = _fetch(self.storage(repo), key, HEARTBEAT_CAP)
         except Exception:
-            return
-        heartbeat = parse_heartbeat(data, run_id=row.run_id, lane=row.lane_no, attempt=row.attempt)
+            outcome: HeartbeatRead = "read-failed"
+        else:
+            heartbeat = parse_heartbeat(data, run_id=row.run_id, lane=row.lane_no, attempt=row.attempt)
+            outcome = "absent" if data is None else "rejected" if heartbeat is None else "valid"
+        now = self.queue.now()
+        self._save_observation(row, lambda recorder, attempt: recorder.record_heartbeat_read(attempt, now, outcome))
         if heartbeat is not None:
             self._progress(row, heartbeat=heartbeat)
 
@@ -3170,7 +3177,7 @@ class QaWorker:
         self._save_observation(row, lambda recorder, attempt: recorder.fold_observation(attempt, at, read))
 
     def _save_observation(
-        self, row: LaneRow, save: Callable[[ProgressRecorder, Attempt], ObservationRecord | None],
+        self, row: LaneRow, save: Callable[[ProgressRecorder, Attempt], object],
     ) -> None:
         recorder = self.progress
         if not self._progress_only() or row.runner == LOCAL_DOCKER_RUNNER or not isinstance(recorder, ProgressRecorder):
@@ -4963,6 +4970,12 @@ def _startup_observation(runner: str, links: LaneLinks) -> StartupObservation:
     if runner == LOCAL_DOCKER_RUNNER:
         return "not-offered"
     return "requested" if links.startup else "omitted:argument-cap"
+
+
+def _heartbeat_offer(runner: str, links: LaneLinks) -> HeartbeatOffer:
+    if links.heartbeat is not None:
+        return "requested"
+    return "omitted:brief-size" if runner == CLAUDE_CLOUD_RUNNER else "not-offered"
 
 
 def _keys(links: LaneLinks) -> str:
