@@ -83,6 +83,28 @@ appear both in `reasons` and in `preflight_reasons`.
 `go`: `measured-spend`, `hosted-stop-confirmation`, `hosted-capability`,
 `meter-reading-live` and `case-bundle-provenance`.
 
+## Launch (fakes only)
+
+The [pair tests](../../tests/test_qa_trial_preflight.py) rehearse clean case
+`01` with fake providers, a fake meter and a temporary ledger. The CLI never
+launches. Only library callers can supply a launcher.
+
+1. Call `prepare` with the evidence, time, environment and any values the
+   grader must keep private. It requires a `go` and builds blinded work from
+   each receipt. Different canonical JSON bytes raise `payload-mismatch`.
+2. Pass the prepared pair and the same inputs to `launch_pair` with the
+   current time. A change to either receipt, the target, any operator decision,
+   the forbidden values or the prepared work returns `binding-replaced`
+   before the ledger opens. The function checks readiness again. It returns
+   `ledger-not-isolated` if the ledger overlaps production state or either
+   arm's workspace, datastore or evidence directory.
+3. Each fake gets its own copy of the same blinded work. The
+   [ledger](qa-trial-limits.md) reserves the provider's full cap before each
+   attempt, first for `claude-cloud`, then for `cursor-cloud`. A refusal or
+   failed start ends the pair. The remaining arm reports `not-launched`.
+   Reuse the same private ledger directory across calls to enforce one
+   attempt per arm, with no retry, fallback or extra lane.
+
 ## Authority
 
 `launch_permission` is always `none`. A `go` grants no permission to launch,
