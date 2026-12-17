@@ -74,7 +74,8 @@ from lib.qa_runners import (
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import (
-    RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, check_brief, launch_failure_class,
+    RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, ProjectSetupFailure, check_brief,
+    launch_failure_class, project_setup_failure,
 )
 from lib.qa_storage import (
     BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES,
@@ -835,6 +836,7 @@ class LaneRow:
     launch_called_at: float | None
     pack_keys: tuple[str, ...] | None
     finished_at: float | None = None
+    setup_failure: str | None = None
 
     @classmethod
     def of(cls, row: sqlite3.Row) -> LaneRow:
@@ -859,6 +861,7 @@ class LaneRow:
             launch_called_at=row["launch_called_at"],
             pack_keys=None if row["pack_keys"] is None else tuple(json.loads(row["pack_keys"])),
             finished_at=row["finished_at"],
+            setup_failure=row["setup_failure"] if "setup_failure" in row.keys() else None,
         )
 
 
@@ -1940,7 +1943,7 @@ class QaWorker:
                 self._restart_wait(job)
                 continue
             with self.queue.connect() as connection:
-                backed_off = _backed_off(connection, runner, now)
+                backed_off = _backed_off(connection, repo, runner, now)
                 try_backup = (
                     backed_off and raw.get("arm") == "primary" and "assignment" not in raw
                     and _circuit_open(connection, repo, runner)
@@ -2280,6 +2283,7 @@ class QaWorker:
                     return "gap"
                 now = self.queue.now()
                 with self.queue.connect() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
                     _back_off(connection, runner, now + BACKOFF_SECONDS)
                     if isinstance(exc, RunnerOutage):
                         _runner_failed(connection, job.request.repo, runner, type(exc).__name__, now)
@@ -2314,7 +2318,7 @@ class QaWorker:
                 self._progress(
                     row, Milestone.LAUNCH_CALLED, row.launch_called_at, launch_failure=launch_failure_class(exc),
                 )
-                self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
+                self._close(row, "gap", f"launch-failed:{type(exc).__name__}", setup_failure=project_setup_failure(exc))
                 return "gap"
             break
         with self.queue.connect() as connection:
@@ -3588,9 +3592,13 @@ class QaWorker:
             self._ledger(plan, rows)
         self.queue.finish(job.id, owner=QA_RECIPIENT, handoff_comment_id=str(comment_id))
         with self.queue.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             if outcome.result == "BLOCKED":
                 if not _refused_before_launch(rows):
-                    _runner_failed(connection, job.request.repo, runner, _launch_error(rows), self.queue.now())
+                    _runner_failed(
+                        connection, job.request.repo, runner, _launch_error(rows), self.queue.now(),
+                        setup_failure=_setup_failure(rows),
+                    )
             else:
                 _runner_recovered(connection, job.request.repo, runner, self.queue.now())
         self._plans.pop(detail.run_id, None)
@@ -3825,7 +3833,7 @@ class QaWorker:
                     if (
                         candidate not in self.runners
                         or self.shares_usage_with.get(candidate) in all_spent
-                        or _backed_off(connection, candidate, now)
+                        or _backed_off(connection, job.request.repo, candidate, now)
                         or self._yields(connection, job.id, candidate, plan.qa, now) is not None
                         or _open_count(connection, candidate) >= self.max_cloud_lanes
                     ):
@@ -3908,7 +3916,7 @@ class QaWorker:
     ) -> MoveReason | None:
         if runner not in self.runners:
             return "unregistered"
-        if _backed_off(connection, runner, now):
+        if _backed_off(connection, job.request.repo, runner, now):
             return "circuit-open" if _circuit_open(connection, job.request.repo, runner) else "backoff"
         recipient = self.shares_usage_with.get(runner)
         if recipient is not None and recipient in spent:
@@ -4163,13 +4171,14 @@ class QaWorker:
 
     def _close(
         self, row: LaneRow, state: str, reason: str | None, *, result: dict | None = None, now: float | None = None,
+        setup_failure: ProjectSetupFailure | None = None,
     ) -> None:
         exit_code = 0 if state == "reported" else None
         self._finish_telemetry(row, exit_code=exit_code)
         with self.queue.connect() as connection:
             _set_state(
                 connection, row.lane_id, state, reason, self.queue.now() if now is None else now, result=result,
-                streams=self._streams_activity(row.runner),
+                streams=self._streams_activity(row.runner), setup_failure=setup_failure,
             )
             if row.runner == LOCAL_DOCKER_RUNNER:
                 try:
@@ -4900,9 +4909,14 @@ def _open_count(connection: sqlite3.Connection, runner: str) -> int:
     ).fetchone()[0]
 
 
-def _backed_off(connection: sqlite3.Connection, runner: str, now: float) -> bool:
+def _backed_off(connection: sqlite3.Connection, repo: str, runner: str, now: float) -> bool:
     return connection.execute(
-        "SELECT 1 FROM qa_runner_backoff WHERE runner = ? AND until > ?", (runner, now)
+        """
+        SELECT 1 FROM qa_runner_backoff WHERE runner = ? AND until > ?
+        UNION ALL
+        SELECT 1 FROM qa_runner_failures WHERE repo = ? AND runner = ? AND paused_until > ?
+        """,
+        (runner, now, repo.lower(), runner, now),
     ).fetchone() is not None
 
 
@@ -5222,19 +5236,40 @@ def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
     return gaps == {BRIEF_REFUSED}
 
 
-def _runner_failed(connection: sqlite3.Connection, repo: str, runner: str, error: str, now: float) -> None:
+def _setup_failure(rows: Sequence[LaneRow]) -> str | None:
+    tag = None
+    for row in newest(rows).values():
+        if row.state in GAPS:
+            if row.reason != "launch-failed:LaunchFailed" or row.setup_failure is None:
+                return None
+            tag = row.setup_failure
+    return tag
+
+
+def _runner_failed(
+    connection: sqlite3.Connection, repo: str, runner: str, error: str, now: float, *, setup_failure: str | None = None
+) -> None:
     repo = repo.lower()
-    (failures,) = connection.execute(
+    failures, tag = connection.execute(
         """
-        INSERT INTO qa_runner_failures (repo, runner, failures, last_error) VALUES (?, ?, 1, ?)
-        ON CONFLICT(repo, runner) DO UPDATE SET failures = failures + 1, last_error = excluded.last_error
-        RETURNING failures
+        INSERT INTO qa_runner_failures (repo, runner, failures, last_error, setup_failure) VALUES (?, ?, 1, ?, ?)
+        ON CONFLICT(repo, runner) DO UPDATE SET
+            failures = failures + 1, last_error = excluded.last_error,
+            setup_failure = CASE WHEN setup_failure IS NOT NULL THEN excluded.setup_failure END,
+            paused_until = NULL
+        RETURNING failures, setup_failure
         """,
-        (repo, runner, error),
+        (repo, runner, error, setup_failure),
     ).fetchone()
     if failures < CIRCUIT_THRESHOLD:
         return
-    _back_off(connection, runner, now + CIRCUIT_BACKOFF_SECONDS)
+    until = now + CIRCUIT_BACKOFF_SECONDS
+    if tag is None:
+        _back_off(connection, runner, until)
+    else:
+        connection.execute(
+            "UPDATE qa_runner_failures SET paused_until = ? WHERE repo = ? AND runner = ?", (until, repo, runner)
+        )
     _sync_runner_attention(connection, repo, runner, now)
 
 
@@ -5261,15 +5296,25 @@ def _sync_runner_attention(connection: sqlite3.Connection, repo: str, runner: st
     key = (repo, runner, attention.QA_RUNNER_CIRCUIT_OPEN)
     details = []
     circuit = connection.execute(
-        "SELECT failures, last_error FROM qa_runner_failures WHERE repo = ? AND runner = ? AND failures >= ?",
+        """
+        SELECT failures, last_error, setup_failure FROM qa_runner_failures
+        WHERE repo = ? AND runner = ? AND failures >= ?
+        """,
         (repo, runner, CIRCUIT_THRESHOLD),
     ).fetchone()
+    tag = None
     if circuit:
-        failures, error = circuit
-        details.append(
-            f"{runner} failed {failures} consecutive QA runs on {repo}; last error {error}; "
-            f"launches paused for {CIRCUIT_BACKOFF_SECONDS}s"
-        )
+        failures, error, tag = circuit
+        if tag is not None:
+            details.append(
+                "QA launches for this project are paused on this runner after repeated project setup failures "
+                f"({ProjectSetupFailure(tag)}). Fix the project's QA setup. A passing run clears the pause."
+            )
+        else:
+            details.append(
+                f"{runner} failed {failures} consecutive QA runs on {repo}; last error {error}; "
+                f"launches paused for {CIRCUIT_BACKOFF_SECONDS}s"
+            )
     for job_id, lane_id, run_id, lane_no in connection.execute(
         """
         SELECT l.job_id, l.lane_id, l.run_id, l.lane_no FROM qa_lanes l JOIN jobs j ON j.id = l.job_id
@@ -5280,6 +5325,9 @@ def _sync_runner_attention(connection: sqlite3.Connection, repo: str, runner: st
     ):
         attempts, _, confirmed = _stop_history(connection, job_id, lane_id)
         if attempts >= STOP_RETRY_BUDGET and not confirmed:
+            if tag is not None:
+                details.append("Check runner shutdown. An unconfirmed stop still holds capacity.")
+                break
             details.append(
                 f"{run_id} lane {lane_no} holds capacity after {attempts} unconfirmed stops. "
                 f"Check {runner} shutdown. Retrying every {BACKOFF_SECONDS}s."
@@ -5371,13 +5419,15 @@ def _set_state(
     *,
     result: dict | None = None,
     streams: bool = False,
+    setup_failure: ProjectSetupFailure | None = None,
 ) -> None:
     connection.execute(
         """
-        UPDATE qa_lanes SET state = ?, reason = ?, result = ?, finished_at = ?,
+        UPDATE qa_lanes SET state = ?, reason = ?, result = ?, finished_at = ?, setup_failure = ?,
             activity_polls = CASE WHEN ? AND state = 'running' THEN COALESCE(activity_polls, 0)
                 ELSE activity_polls END
         WHERE lane_id = ? AND state IN ('launching', 'running')
         """,
-        (state, reason, None if result is None else json.dumps(result, sort_keys=True), now, streams, lane_id),
+        (state, reason, None if result is None else json.dumps(result, sort_keys=True),
+         now, setup_failure, streams, lane_id),
     )

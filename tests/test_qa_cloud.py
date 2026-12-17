@@ -6591,6 +6591,180 @@ def test_blocked_runs_count_toward_the_runner_circuit(tmp_path: Path) -> None:
     assert "5 consecutive" in detail and "LaunchFailed" in detail
 
 
+def _setup_error() -> LaunchFailed:
+    return claude_cloud._project_setup(
+        LaunchFailed("unmapped environment private-pool-42"), claude_cloud.ProjectSetupFailure.ENVIRONMENT_UNMAPPED
+    )
+
+
+def _setup_streak(lab: Lab, count: int = CIRCUIT_THRESHOLD) -> float:
+    at = lab.run.now[0]
+    for n in range(count):
+        lab.enqueue(ids=1, ticket=str(900 + n))
+        before = len(lab.posted)
+        at = _probe(lab, _setup_error())
+        assert len(lab.posted) == before + 1
+        assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "BLOCKED"
+    return at
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_tagged_setup_streak_pauses_only_the_project(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    other = "maxharris1/other"
+    lab.evidence[other] = lab.evidence[REPO]
+    until = _setup_streak(lab) + CIRCUIT_BACKOFF_SECONDS
+    lab.enqueue(ids=1, ticket="911", repo=other)
+    job = lab.enqueue(ids=1, ticket="912")
+    lab.tick()
+    assert [lane.repo for lane in lab.fakes["claude-cloud"].launched] == [other]
+    assert lab.run.rows("SELECT * FROM qa_runner_backoff") == []
+    assert lab.run.rows("SELECT repo, runner, failures, paused_until FROM qa_runner_failures") == [
+        (REPO, "claude-cloud", CIRCUIT_THRESHOLD, until)
+    ]
+    assert len(_circuit_flags(lab)) == 1
+
+    lab.worker = lab.new_worker()
+    _poll_at(lab, until - 1)
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    assert len(lab.launched()) == 1
+    _poll_at(lab, until)
+    assert [lane.repo for lane in lab.launched()] == [other, REPO]
+    assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "PASS"
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+    assert _circuit_flags(lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_setup_pause_routes_only_the_affected_project_to_its_backup(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    other = "maxharris1/other"
+    lab.evidence[other] = lab.evidence[REPO]
+    _setup_streak(lab)
+    lab.worker = lab.new_worker()
+    lab.enqueue(ids=1, ticket="911", repo=other)
+    lab.enqueue(ids=1, ticket="912")
+    lab.tick()
+    assert [lane.repo for lane in lab.fakes["claude-cloud"].launched] == [other]
+    assert [lane.repo for lane in lab.fakes["cursor-cloud"].launched] == [REPO]
+    assert len(_circuit_flags(lab)) == 1
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_setup_streak_with_a_sibling_timeout_pauses_the_runner(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=2)
+    _setup_streak(lab, CIRCUIT_THRESHOLD - 1)
+    job = lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    lab.tick()
+    _probe(lab, _setup_error())
+    at = lab.run.now[0] + 300
+    _poll_at(lab, at)
+    assert lab.run.rows("SELECT state, setup_failure FROM qa_lanes WHERE job_id = ? ORDER BY slice", job) == [
+        ("timed-out", None), ("gap", "environment-unmapped")
+    ]
+    assert _backoff_until(lab) == at + CIRCUIT_BACKOFF_SECONDS
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_setup_pause_keeps_a_pending_stop_visible_without_identifiers(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    lab.run.now[0] += 300
+    lab.fakes["claude-cloud"].stop_errors.extend(ConnectionError("reset") for _ in range(STOP_RETRY_BUDGET))
+    lab.tick(STOP_RETRY_BUDGET)
+    assert "run-784-claude-cloud" in _circuit_flags(lab)[0][2]
+
+    _setup_streak(lab)
+    [(_, _, detail, _)] = _circuit_flags(lab)
+    assert "environment-unmapped" in detail and "unconfirmed stop" in detail
+    assert REPO not in detail and "claude-cloud" not in detail and "784" not in detail
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["tagged", "untagged-last", "outage-first"])
+def test_setup_streak_scope(tmp_path: Path, case: str) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    if case == "outage-first":
+        lab.enqueue(ids=1)
+        _outages(lab, 1)
+        _probe(lab, _setup_error())
+        at = _setup_streak(lab, CIRCUIT_THRESHOLD - 2)
+    else:
+        _setup_streak(lab, CIRCUIT_THRESHOLD - 1)
+        lab.enqueue(ids=1)
+        error = LaunchFailed("missing base private-branch")
+        if case == "tagged":
+            error = claude_cloud._project_setup(error, claude_cloud.ProjectSetupFailure.BASE_MISSING)
+        at = _probe(lab, error)
+
+    until = at + CIRCUIT_BACKOFF_SECONDS
+    [(failures, tag, pause)] = lab.run.rows("SELECT failures, setup_failure, paused_until FROM qa_runner_failures")
+    assert failures == CIRCUIT_THRESHOLD
+    [(_, _, detail, _)] = _circuit_flags(lab)
+    if case == "tagged":
+        assert (tag, pause) == ("base-missing", until)
+        assert "base-missing" in detail
+        assert lab.run.rows("SELECT * FROM qa_runner_backoff") == []
+    else:
+        assert (tag, pause) == (None, None)
+        assert _backoff_until(lab) == until
+        assert "5 consecutive" in detail and "LaunchFailed" in detail
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["legacy-streak", "null-streak", "legacy-lane", "null-lane", "overlap"])
+def test_setup_pause_worker_overlap_and_redaction(tmp_path: Path, case: str) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    _setup_streak(lab, CIRCUIT_THRESHOLD - 1)
+    lab.enqueue(ids=1)
+
+    def unavailable(*args: object) -> str:
+        raise ConnectionError("retry report after restart")
+
+    lab.worker.post = unavailable
+    _probe(lab, _setup_error())
+    assert lab.run.rows("SELECT failures FROM qa_runner_failures") == [(CIRCUIT_THRESHOLD - 1,)]
+    with lab.run.queue.connect() as connection:
+        if case == "legacy-streak":
+            connection.execute("ALTER TABLE qa_runner_failures DROP COLUMN setup_failure")
+            connection.execute("ALTER TABLE qa_runner_failures DROP COLUMN paused_until")
+        elif case == "null-streak":
+            connection.execute("UPDATE qa_runner_failures SET setup_failure = NULL")
+        elif case == "legacy-lane":
+            connection.execute("ALTER TABLE qa_lanes DROP COLUMN setup_failure")
+        elif case == "null-lane":
+            connection.execute("UPDATE qa_lanes SET setup_failure = NULL")
+
+    lab.worker = lab.new_worker()
+    at = lab.run.now[0]
+    lab.tick()
+    if case != "overlap":
+        assert _backoff_until(lab) == at + CIRCUIT_BACKOFF_SECONDS
+        assert lab.run.rows("SELECT setup_failure, paused_until FROM qa_runner_failures") == [(None, None)]
+        return
+
+    [(repo, runner, detail, _)] = _circuit_flags(lab)
+    assert (repo, runner) == (REPO, "claude-cloud")
+    assert detail == (
+        "QA launches for this project are paused on this runner after repeated project setup failures "
+        "(environment-unmapped). Fix the project's QA setup. A passing run clears the pause."
+    )
+    _set_backoff(lab, runner)
+    until = _backoff_until(lab)
+    assert until < lab.run.rows("SELECT paused_until FROM qa_runner_failures")[0][0]
+    other = "maxharris1/other"
+    lab.evidence[other] = lab.evidence[REPO]
+    job = lab.enqueue(ids=1, ticket="911", repo=other)
+    _poll_at(lab, until - 1)
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+    assert not lab.launched()
+    _poll_at(lab, until)
+    assert [lane.repo for lane in lab.launched()] == [other]
+
+
 def test_a_failing_run_resets_the_runner_failure_count(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=2)
