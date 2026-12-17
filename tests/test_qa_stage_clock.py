@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import random
 from dataclasses import replace
 
@@ -9,6 +10,7 @@ import pytest
 from lib.qa_lane_progress import (
     MAX_GAPS,
     Attempt,
+    Gap,
     LaneProgress,
     LaunchFailureClass,
     Milestone,
@@ -409,4 +411,172 @@ def test_ac4_untimed_boundary_or_mismatched_record_abstains():
     crossed = stage_clock(timed, mismatched, project="p", cutoff=cutoff, stale_after=60)
 
     assert (unknown.state, unknown.uncertain) == ("unknown", ("visibility-unknown",))
+    assert (crossed.state, crossed.uncertain) == ("unknown", ("contradictory",))
+
+
+def _gap(opened, closed=None):
+    return Gap(T0 + opened, "list-failed", 1, None if closed is None else T0 + closed,
+               None if closed is None else "listed-empty")
+
+
+def _checkout_snapshot(gaps, *, healthy=110, first=..., dropped=0, cutoff=110, observed=None):
+    observed = {M.RUNNER_ACCEPTED: 0, M.CHECKOUT_STARTED: 10} if observed is None else observed
+    progress = LaneProgress(KEY.attempt, reached=max(observed), observed={m: T0 + t for m, t in observed.items()})
+    first = (gaps[0].opened_at - T0 if gaps else None) if first is ... else first
+    record = ObservationRecord(
+        KEY.attempt,
+        first_gap_at=None if first is None else T0 + first,
+        gaps=tuple(gaps),
+        gaps_dropped=dropped,
+        last_healthy_at=None if healthy is None else T0 + healthy,
+    )
+    return stage_clock(progress, record, project="project-a", cutoff=T0 + cutoff, stale_after=STALE_AFTER)
+
+
+def _split(clock):
+    return clock.state, clock.waiting, clock.visibility, clock.observed, clock.blind, clock.uncertain
+
+
+def test_ac1_overlapping_closed_gaps_abstain_instead_of_negative_observed_time():
+    clock = _checkout_snapshot([_gap(15, 95), _gap(25, 100)])
+
+    assert _split(clock) == ("waiting", 100, "unknown", None, None, ("contradictory",))
+
+
+def test_ac1_disjoint_closed_gaps_keep_the_exact_split():
+    clock = _checkout_snapshot([_gap(15, 40), _gap(55, 100)])
+
+    assert _split(clock) == ("waiting", 100, "recovered", 30, 70, ())
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        {"gaps": [_gap(15, 95), _gap(25, 100)]},
+        {"gaps": [_gap(55, 100), _gap(15, 40)]},
+        {"gaps": [_gap(60, 30)]},
+        {"gaps": [_gap(15, 40), _gap(39, 50)]},
+        {"gaps": [_gap(15, 40)], "first": 20},
+        {"gaps": [_gap(15, 40)], "first": 10},
+        {"gaps": [_gap(15, 40)], "first": 20, "dropped": 1},
+        {"gaps": [], "first": 15},
+        {"gaps": [], "dropped": 1},
+        {"gaps": [_gap(15, 40)], "first": None, "healthy": 110},
+        {"gaps": [_gap(15, 40)], "healthy": 30},
+        {"gaps": [_gap(15, 40)], "healthy": None},
+        {"gaps": [_gap(15, 40), _gap(60)], "healthy": 80},
+    ],
+    ids=["overlap", "out-of-order", "inverted", "overlap-by-one", "first-gap-after-opening",
+         "first-gap-before-opening-without-drop", "first-gap-after-opening-with-drop", "first-gap-without-gaps",
+         "dropped-without-gaps", "gaps-without-first", "healthy-before-close", "closed-without-healthy",
+         "healthy-inside-open-gap"],
+)
+def test_ac2_inconsistent_observation_history_abstains_from_the_split(snapshot):
+    clock = _checkout_snapshot(**snapshot)
+
+    assert _split(clock) == ("waiting", 100, "unknown", None, None, ("contradictory",))
+    assert _checkout_snapshot(**snapshot) == clock
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        {"gaps": [_gap(15, 40)], "first": 120},
+        {"gaps": [_gap(120)], "healthy": 100},
+        {"gaps": [_gap(120, 130)], "healthy": 130},
+    ],
+    ids=["future-first-gap", "future-open-gap", "future-closed-gap"],
+)
+def test_ac2_history_stamped_after_cutoff_abstains(snapshot):
+    clock = _checkout_snapshot(**snapshot)
+
+    assert (clock.state, clock.waiting, clock.observed, clock.uncertain) == ("unknown", None, None, ("visibility-unknown",))
+
+
+@pytest.mark.parametrize(
+    "observed",
+    [
+        {M.RUNNER_ACCEPTED: 20, M.CHECKOUT_STARTED: 10},
+        {M.RUNNER_ACCEPTED: 0, M.CHECKOUT_STARTED: 50, M.BUNDLE: 40},
+        {M.RUNNER_ACCEPTED: 0, M.CHECKOUT_STARTED: 50, M.BOOT_REFUSED: 40},
+    ],
+    ids=["waiting", "handed-over", "ended"],
+)
+def test_ac2_milestones_out_of_order_abstain(observed):
+    clock = _checkout_snapshot([_gap(15, 40)], observed=observed)
+
+    assert (clock.state, clock.entered_at, clock.waiting, clock.ended_by, clock.uncertain) == (
+        "unknown", None, None, None, ("contradictory",),
+    )
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "split"),
+    [
+        ({"gaps": [_gap(15, 40), _gap(40, 100)]}, ("recovered", 15, 85)),
+        ({"gaps": [_gap(40, 40)]}, ("recovered", 100, 0)),
+        ({"gaps": [_gap(15, 40)], "healthy": 40, "cutoff": 40}, ("recovered", 5, 25)),
+        ({"gaps": [_gap(15, 40), _gap(80)], "healthy": 80}, ("unobserved", 45, 55)),
+        ({"gaps": [_gap(15, 40)], "first": 5, "dropped": 1, "observed": {M.RUNNER_ACCEPTED: 0, M.CHECKOUT_STARTED: 15}},
+         ("recovered", 70, 25)),
+        ({"gaps": [], "observed": {M.RUNNER_ACCEPTED: 10, M.CHECKOUT_STARTED: 10}}, ("visible", 100, 0)),
+    ],
+    ids=["adjacent-gaps", "zero-length-gap", "close-at-cutoff", "healthy-at-opening", "stage-enters-at-oldest-kept-gap",
+         "equal-milestone-times"],
+)
+def test_ac2_equal_and_adjacent_boundaries_stay_valid(snapshot, split):
+    clock = _checkout_snapshot(**snapshot)
+
+    assert (clock.visibility, clock.observed, clock.blind) == split
+    assert clock.uncertain == ()
+    assert clock.observed + clock.blind == clock.waiting
+
+
+READS = [HEALTHY, RECEIPT, LIST_FAILED, ReadTally(listed=True, fetch_failed=1), "poll-missed"]
+MATRIX_MILESTONES = [M.RUNNER_ACCEPTED, M.CHECKOUT_STARTED, M.CHECKOUT_DONE, M.BOOT_STARTED, M.APP_READY]
+
+
+def _random_lane(seed):
+    rng = random.Random(seed)
+    events = [at(rng.randrange(0, 50) * 5, rng.choice(READS)) for _ in range(rng.randrange(0, 40))]
+    events += [at(rng.randrange(0, 50) * 5, m) for m in rng.sample(MATRIX_MILESTONES, rng.randrange(1, 4))]
+    if rng.random() < 0.2:
+        events += _many_outages(rng.randrange(0, 60))
+    if rng.random() < 0.1:
+        events.append(at(rng.randrange(0, 250), M.BUNDLE))
+    return events
+
+
+def test_ac3_known_durations_are_finite_nonnegative_and_sum_to_the_wait():
+    seen = set()
+    for seed in range(400):
+        events = _random_lane(seed)
+        for cutoff in range(0, 400, 15):
+            clock = clock_at(events, cutoff)
+            seen.add((clock.state, clock.visibility, clock.uncertain))
+            assert "contradictory" not in clock.uncertain, (seed, cutoff)
+            if clock.observed is None or clock.blind is None:
+                continue
+            assert math.isfinite(clock.observed) and math.isfinite(clock.blind), (seed, cutoff)
+            assert clock.observed >= 0 and clock.blind >= 0, (seed, cutoff)
+            assert clock.observed + clock.blind == clock.waiting, (seed, cutoff)
+
+    visibilities = {visibility for _, visibility, _ in seen}
+    reasons = {reason for *_, uncertain in seen for reason in uncertain}
+    assert {"visible", "unobserved", "recovered", "unknown"} <= visibilities
+    assert {"stale", "missing", "history-dropped"} <= reasons
+    assert {"handed-over", "waiting"} <= {state for state, *_ in seen}
+
+
+def test_ac3_contradictory_history_keeps_terminal_precedence_and_attempt_boundary():
+    overlapping = [_gap(15, 95), _gap(25, 100)]
+    bundle = _checkout_snapshot(overlapping, observed={M.RUNNER_ACCEPTED: 0, M.CHECKOUT_STARTED: 10, M.BUNDLE: 100})
+    refused = _checkout_snapshot(overlapping, observed={M.RUNNER_ACCEPTED: 0, M.BOOT_REFUSED: 100})
+    progress = observe(LaneProgress(KEY.attempt), KEY.attempt, M.CHECKOUT_STARTED, T0 + 10)
+    other = ObservationRecord(Attempt("lane-1", "run-1", 2, "claude-cloud"), first_gap_at=T0 + 15,
+                              gaps=tuple(overlapping), last_healthy_at=T0 + 110)
+    crossed = stage_clock(progress, other, project="project-a", cutoff=T0 + 110, stale_after=STALE_AFTER)
+
+    assert (bundle.state, bundle.uncertain) == ("handed-over", ())
+    assert (refused.state, refused.ended_by, refused.uncertain) == ("ended", "boot-refused", ())
     assert (crossed.state, crossed.uncertain) == ("unknown", ("contradictory",))
