@@ -7,7 +7,10 @@ trusted `startup --spec` command can replace them. It runs offline. Every live
 brief, runner and gate stays unchanged.
 
 **Recommendation: no-go for a live integration now.** The offline comparison
-reads `go`: both arms match on every case in both trials. That parity only
+reads `go`: every case and template row passed its checks in both trials.
+Twenty-six rows have full parity. The six `reserve-exhausted`,
+`interrupted-restart` and `concurrent` rows pass with the arms differing,
+because only the candidate meets those cases' expectation. That result only
 supports filing a separate integration ticket. That ticket must first close the
 delivery and version risks below. The rehearsal measures no provider and does
 not show that a shorter brief makes launches more reliable.
@@ -29,14 +32,21 @@ stdout and only the leak categories on stderr.
 ## What each arm runs
 
 Both arms start from the same trusted material in this repository:
+`QA_FACTS` from the brief snapshot fixture, with two scenarios on one `demo`
+pack, and `links_for_lane` signed by a synthetic `S3Storage` with a fixed
+clock.
 
-- `QA_FACTS` from the brief snapshot fixture, with two scenarios on one `demo`
-  pack.
-- The `qa.lane` boot, base URL and doctor commands from `factory.md`.
-- `links_for_lane` signed by a synthetic `S3Storage` on a reserved `.invalid`
-  host, with a fixed clock.
+The byte and action counts come from a sizing fixture. It renders both briefs
+with the `qa.lane` boot, base URL and doctor commands from `factory.md`, and
+signs its links for a reserved `.invalid` host. Nothing in it runs.
 
-Each case builds a disposable Git repository and a loopback upload collector.
+The timed cases never read the `factory.md` lane. Each case builds a
+disposable Git repository and a loopback upload collector. It takes its own
+boot, base URL and doctor commands from the case table in the script and signs
+the links for that collector. A boot is a local `http.server` or a short shell command, and a
+doctor is a local `curl` or a shell test. The startup timings therefore measure
+these local fixtures, not the project's boot and health checks.
+
 The baseline arm runs the fenced blocks that `render_qa_brief` produces. The
 candidate arm renders the same brief with those sections replaced by one
 `startup --spec` invocation. It reads a spec file the harness writes before
@@ -85,7 +95,9 @@ orphaned service, or lets two boots race.
 
 Measured at base `3564c0029` on a macOS host. The run took about 2 minutes
 and 17 seconds and exited 0 with `recommendation: go`. All 32 case and template
-rows matched in both trials. The two cloud templates gave identical
+rows passed their checks in both trials. In each report row, `passed` records
+that the row met its checks and `parity` records that the arms also agreed.
+`parity` is false on the six rows listed under `divergences`. The two cloud templates gave identical
 agent-facing numbers.
 
 | Agent-facing, per template | Baseline | Candidate |

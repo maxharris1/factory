@@ -1478,6 +1478,13 @@ def test_report_counts_invariant_breach_as_no_go_and_divergence_as_finding():
         {key: d[key] for key in ("case", "runner", "attr", "reason")} for d in report.divergences
     ]
 
+    plain = ArmResult(True, MISSING, FULL, 1, None, stages=match_stages())
+    agreed = CaseParity("finite", "claude-cloud", plain, plain, ())
+    both = build_comparison_report((report.parities[0], agreed), ())
+    assert [(c["case"], c["passed"], c["parity"]) for c in rehearsal.redacted_report((both, both))["cases"]] == [
+        ("interrupted-restart", True, False), ("finite", True, True),
+    ]
+
     breaches = {
         "duplicate service": replace(orphan, live_services=2),
         "foreign cleaned up": replace(orphan, foreign_alive=False),
@@ -1775,7 +1782,7 @@ def test_run_cli_json_report_is_redacted_and_deterministic(tmp_path):
     for report in reports:
         assert report["recommendation"] == "go"
         assert report["cases"] == [
-            {"case": case, "runner": runner, "parity": True, "trials": [{"match": True, "differing": []}] * 2}
+            {"case": case, "runner": runner, "passed": True, "parity": True, "trials": [{"match": True, "differing": []}] * 2}
             for case in ("finite", "untrusted-revision") for runner in CLOUD_RUNNERS
         ]
         assert [row["runner"] for row in report["agent_facing"]] == list(CLOUD_RUNNERS)
@@ -1832,7 +1839,7 @@ def test_run_exits_1_on_parity_failure_in_any_trial(monkeypatch, capsys, finite_
     report = json.loads(out)
     assert report["recommendation"] == "no-go"
     case, = report["cases"]
-    assert not case["parity"]
+    assert not case["passed"] and not case["parity"]
     assert case["trials"][1 - failed] == {"match": True, "differing": []}
     failure = case["trials"][failed]
     assert not failure["match"]

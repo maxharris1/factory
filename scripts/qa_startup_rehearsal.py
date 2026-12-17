@@ -1912,15 +1912,18 @@ def _differing(row: CaseParity) -> list[str]:
 
 def redacted_report(trials: Sequence[ComparisonReport]) -> dict[str, Any]:
     first = trials[0]
-    cases = []
-    for rows in zip(*(trial.parities for trial in trials), strict=True):
-        cases.append({
-            "case": rows[0].case, "runner": rows[0].runner, "parity": all(row.match for row in rows),
-            "trials": [{"match": row.match, "differing": _differing(row)} for row in rows],
-        })
     divergences = dict.fromkeys(
         (d["case"], d["runner"], d["attr"]) for trial in trials for d in trial.divergences
     )
+    diverged = {(case, runner) for case, runner, _ in divergences}
+    cases = []
+    for rows in zip(*(trial.parities for trial in trials), strict=True):
+        passed = all(row.match for row in rows)
+        cases.append({
+            "case": rows[0].case, "runner": rows[0].runner, "passed": passed,
+            "parity": passed and (rows[0].case, rows[0].runner) not in diverged,
+            "trials": [{"match": row.match, "differing": _differing(row)} for row in rows],
+        })
     return {
         "recommendation": "go" if all(trial.recommendation == "go" for trial in trials) else "no-go",
         "cases": cases,
@@ -1950,7 +1953,7 @@ def render_report(report: dict[str, Any], fmt: str) -> str:
 
     lines = [f"recommendation: {report['recommendation']}"]
     for case in report["cases"]:
-        lines.append(f"case: {case['case']} runner={case['runner']} parity={case['parity']}")
+        lines.append(f"case: {case['case']} runner={case['runner']} passed={case['passed']} parity={case['parity']}")
         for i, trial in enumerate(case["trials"], 1):
             differing = ", ".join(trial["differing"]) or "none"
             lines.append(f"trial: {i} match={trial['match']} differing={differing}")
