@@ -3782,8 +3782,17 @@ def test_sequenced_visible_claim_with_qa_off_reports_off() -> None:
             "The API response now shows an error and the panel shows a retry button.",
         ),
         ("The run list's last page shows two runs.", "The run list's last page now shows two runs."),
+        (
+            "When the API times out, the checkout wizard's last page shows an error.",
+            "When the API times out, the checkout wizard's last page then shows an error.",
+        ),
+        (
+            "When the API times out, the last page shows an error.",
+            "When the API times out, the last page then shows an error.",
+        ),
     ],
-    ids=["log-then-panel", "response-and-panel", "screen-last-page"],
+    ids=["log-then-panel", "response-and-panel", "screen-last-page", "api-then-wizard-last-page",
+         "api-then-last-page"],
 )
 def test_a_service_condition_keeps_its_visible_outcome_flagged(plain: str, sequenced: str) -> None:
     def draft(text: str) -> str:
