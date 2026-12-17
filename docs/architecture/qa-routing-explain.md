@@ -48,21 +48,19 @@ Add `--as-of 2026-12-16T10:59:59Z` using the UTC cutoff of the authorized
 snapshot. This compares the latest primary job and the saved backoff with that
 time. It cannot reconstruct an earlier queue from a later snapshot.
 
-A runner-wide pause without a matching project circuit can look like this one
-second before expiry, even with two configured cloud runners.
+For example, an ordered retry one second before expiry can show both lines
+below even with two configured cloud runners.
 
 ```text
 Ticket 1 predicted primary: claude-cloud | fallbacks: cursor-cloud
 Ticket 1 queue: queued retry (project order) | age 3569s | claude-cloud paused for 1s until 2026-12-16T11:00:00Z | fallback at claim: no
 ```
 
-For an ordered primary the [worker](../../lib/qa_cloud.py) can consider
-the second runner during an active pause when this project has also reached
-its failure threshold. The saved runner must still be first in the current
-two-cloud order, with no allocation or shootout and no lane for this run.
-The same snapshot then shows `fallback at claim: possible`. Check the actual
-launch separately. The backup still needs capacity, quota and placement.
-At equality with `until` the pause has expired.
+With project order, a runner-wide pause alone makes the [worker](../../lib/qa_cloud.py)
+wait. During this project's own circuit cooldown, the worker can consider
+the second cloud runner for an unstarted primary. The explainer then shows
+`fallback at claim: possible`. Check a fresh snapshot at or after `until`.
+At equality this pause has expired. Other constraints can still delay the claim.
 
 With a persisted assignment, the worker can consider a saved fallback at
 claim, even if its allocation weight was zero. The remaining seconds apply

@@ -35,11 +35,11 @@ with the project gate and predicted primary for a new ticket. Without
 A prediction cannot establish which runner or model actually served a lane.
 
 For a queued retry, [pass the snapshot's UTC cutoff](../docs/architecture/qa-routing-explain.md#check-a-queued-retry)
-with `--as-of`. The [claim tests](../tests/test_qa_routing_explain.py) cover
-both persisted assignments and ordered fallback. An unstarted ordered primary
-can move to the second cloud runner during a pause when this project has
-reached the circuit threshold and the saved primary is still first. A
-runner-wide pause alone is insufficient. Recheck the actual launch and expiry.
+with `--as-of`. The [claim tests](../tests/test_qa_routing_explain.py) distinguish
+a runner-wide pause from this project's active circuit. With project order,
+only the latter allows the worker to consider a second cloud runner for an
+unstarted primary. A persisted assignment can allow its own fallback at claim.
+Recheck at expiry. A runner-wide pause alone cannot identify its cause.
 
 ## Triage a slow QA lane
 
