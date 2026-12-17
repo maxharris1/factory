@@ -820,8 +820,11 @@ def test_ac4_legacy_and_truncated_files_abstain_without_echoing_their_content(tm
 def test_ac4_bounded_history_stays_exact_while_evicted_silences_fit_the_limit(tmp_path):
     recorder = ProgressRecorder(tmp_path)
     recorder.record(KEY.attempt, M.CHECKOUT_DONE, T0)
-    for n in range(10_000):
-        record = recorder.fold_observation(KEY.attempt, T0 + 20 * n + (n % 3), HEALTHY)
+    record = ObservationRecord(KEY.attempt)
+    for n in range(9_999):
+        record = fold_read(record, T0 + 20 * n + (n % 3), HEALTHY)
+    recorder._save_observation(record)
+    record = recorder.fold_observation(KEY.attempt, T0 + 200_000, HEALTHY)
     last = record.last_healthy_at - T0
     progress, long_record, long_last = _evicting(61, silences=10)
 
