@@ -49,7 +49,8 @@ snapshot. This compares the latest primary job and the saved backoff with that
 time. It cannot reconstruct an earlier queue from a later snapshot.
 
 For example, an ordered retry one second before expiry can show both lines
-below even with two configured cloud runners.
+below even with two configured cloud runners when the pause has no cooldown
+from this project.
 
 ```text
 Ticket 1 predicted primary: claude-cloud | fallbacks: cursor-cloud
@@ -57,9 +58,11 @@ Ticket 1 queue: queued retry (project order) | age 3569s | claude-cloud paused f
 ```
 
 With project order, the [worker](../../lib/qa_cloud.py) checks the runner
-saved on the job and waits through its backoff. Check a fresh snapshot at or
-after `until`. At equality this pause has expired. Other constraints can
-still delay the claim.
+saved on the job and waits through its backoff. During this project's own
+circuit cooldown it can instead claim the second of exactly two configured
+cloud runners, so the explainer shows `fallback at claim: possible` while that
+pause is active. Check a fresh snapshot at or after `until`. At equality this
+pause has expired. Other constraints can still delay the claim.
 
 With a persisted assignment, the worker can consider a saved fallback at
 claim, even if its allocation weight was zero. The remaining seconds apply

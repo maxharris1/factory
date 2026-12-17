@@ -364,10 +364,7 @@ def test_queued_retry_at_claim(tmp_path: Path, allocation: QaAllocation | None, 
     run.poll(3)
     [(created,)] = run.rows("SELECT created_at FROM jobs WHERE action = 'qa' AND state = 'queued' AND attempt = 2")
     cutoff = run.now[0] = until - seconds_left
-    if allocation is None and seconds_left:
-        lab.worker.tick()
-        assert run.rows("SELECT last_activity_at FROM jobs WHERE state = 'queued'") == [(cutoff,)]
-        assert len(lab.launched()) == 5
+    fallback = bool(allocation or seconds_left)
 
     db = snapshot_with_mix(run.queue.path, tmp_path / "snapshot.db")
     factory = tmp_path / "factory.md"
@@ -380,7 +377,7 @@ def test_queued_retry_at_claim(tmp_path: Path, allocation: QaAllocation | None, 
     assert retry["queue"] == {
         "kind": "retry", "age_seconds": cutoff - created,
         "source": "persisted assignment" if allocation else "project order",
-        "runner": "claude-cloud", "fallback_at_claim": bool(allocation),
+        "runner": "claude-cloud", "fallback_at_claim": fallback,
         "backoff": "active" if seconds_left else "expired",
         "remaining_seconds": seconds_left, "until": _utc(until),
     }
@@ -390,18 +387,14 @@ def test_queued_retry_at_claim(tmp_path: Path, allocation: QaAllocation | None, 
         assert retry["recorded"] is None
     text = cli(factory, db, "--as-of", _utc(cutoff)).stdout
     assert f"queued retry ({retry['queue']['source']})" in text
-    assert f"fallback at claim: {'possible' if allocation else 'no'}" in text
+    assert f"fallback at claim: {'possible' if fallback else 'no'}" in text
     if seconds_left:
         assert f"claude-cloud paused for 1s until {_utc(until)}" in text
     else:
         assert "backoff expired" in text
 
     lab.worker.tick()
-    if allocation is None and seconds_left:
-        assert len(lab.launched()) == 5
-        run.now[0] = until
-        lab.worker.tick()
-    runner = "cursor-cloud" if allocation and seconds_left else "claude-cloud"
+    runner = "cursor-cloud" if seconds_left else "claude-cloud"
     assert run.rows("SELECT runner, started_at FROM qa_lanes WHERE state = 'running'") == [(runner, run.now[0])]
     assert len(lab.launched()) == 6
     moves = run.rows("SELECT json_extract(detail, '$.stage') FROM job_events WHERE event = 'qa-runner-moved'")
