@@ -7,12 +7,14 @@ and writes nothing. Reports carry no lane ids, run ids, paths or raw errors.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, get_args
 
+from lib.dispatch.schema import QA_LANE_STATES
 from lib.qa_lane_diagnosis import DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS, load_observations, load_observations_from_db
 from lib.qa_lane_progress import (
     Attempt,
@@ -26,10 +28,15 @@ from lib.qa_stage_budget import BudgetDecision, BudgetPolicy, BudgetQuery, decid
 from lib.qa_stage_clock import StageClock, _latest_stamp, stage_clock
 
 InputStatus = Literal["bound", "missing-input", "incompatible-input"]
+ACTIVE_LANE_STATES = ("launching", "running")
 InputReason = Literal[
     "lane-identity-unreadable",
     "lane-identity-conflict",
     "lane-after-snapshot",
+    "launch-after-snapshot",
+    "finish-after-snapshot",
+    "lane-state-unknown",
+    "lane-lifecycle-inconsistent",
     "progress-missing",
     "progress-unreadable",
     "progress-attempt-mismatch",
@@ -48,6 +55,7 @@ class WatchInput:
     reason: InputReason | None = None
     progress: LaneProgress | None = None
     record: ObservationRecord | None = None
+    lane_end: str | None = None
 
     def report(self, ordinal: int) -> dict[str, object]:
         return {
@@ -147,6 +155,9 @@ def _classify(row: WatchInput, inputs: WatchInputs, stale_after: float) -> Stage
         return StageRow(row, "ended", clock.ended_by, clock)
     if clock.state == "handed-over":
         return StageRow(row, "handed-over", "bundled", clock)
+    if row.lane_end is not None:
+        ended = StageClock(clock.key, clock.cutoff, "ended", clock.boundary, clock.entered_at, uncertain=clock.uncertain)
+        return StageRow(row, "ended", f"lane-{row.lane_end}", ended)
     if clock.visibility == "unobserved":
         gap_open = bool(row.record.gaps) and row.record.gaps[-1].closed_at is None
         return StageRow(row, "unobserved", "observer-gap" if gap_open else "stale-reads", clock)
@@ -199,31 +210,73 @@ def load_watch_inputs(
     snapshot = snapshot_at.timestamp()
     recorder = ProgressRecorder(progress)
     rows = tuple(
-        _bind(recorder, attempt, roles, started, snapshot)
-        for attempt, roles, started in _attempts(lanes, project)
+        _bind(recorder, attempt, roles, lifecycle, snapshot)
+        for attempt, roles, lifecycle in _attempts(lanes, project)
     )
     return WatchInputs(project, cutoff.timestamp(), snapshot, policy, rows)
 
 
+@dataclass(frozen=True)
+class LaneRow:
+    state: object
+    started: float | None
+    finished: float | None
+    launched: float | None
+
+
 def _attempts(
     lanes: Iterable[Mapping[str, object]], project: str,
-) -> list[tuple[Attempt | None, set[object], float | None]]:
-    grouped: dict[object, tuple[Attempt | None, set[object], list[float]]] = {}
+) -> list[tuple[Attempt | None, set[object], list[LaneRow]]]:
+    grouped: dict[object, tuple[Attempt | None, set[object], list[LaneRow]]] = {}
     for index, lane in enumerate(lanes):
         if str(lane.get("repo", "")).lower() != project.lower():
             continue
         attempt = _attempt(lane)
-        _, roles, starts = grouped.setdefault(attempt or index, (attempt, set(), []))
+        _, roles, lifecycle = grouped.setdefault(attempt or index, (attempt, set(), []))
         roles.add(lane.get("kind"))
-        started = lane.get("started_at")
-        if isinstance(started, (int, float)) and not isinstance(started, bool):
-            starts.append(float(started))
-    found = [(attempt, roles, min(starts, default=None)) for attempt, roles, starts in grouped.values()]
-    return sorted(found, key=lambda item: (
-        item[2] is None,
-        item[2] or 0.0,
+        lifecycle.append(LaneRow(
+            lane.get("state"), _stamp(lane.get("started_at")), _stamp(lane.get("finished_at")),
+            _stamp(lane.get("launch_called_at")),
+        ))
+    found = [
+        (attempt, roles, lifecycle, min((r.started for r in lifecycle if r.started is not None), default=None))
+        for attempt, roles, lifecycle in grouped.values()
+    ]
+    found.sort(key=lambda item: (
+        item[3] is None,
+        item[3] or 0.0,
         ("", "", 0, "") if item[0] is None else (item[0].lane_id, item[0].run_id, item[0].attempt, item[0].runner),
     ))
+    return [item[:3] for item in found]
+
+
+def _stamp(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _lifecycle_fault(lifecycle: list[LaneRow], snapshot: float) -> InputReason | None:
+    if any(r.started is not None and r.started > snapshot for r in lifecycle):
+        return "lane-after-snapshot"
+    if any(r.launched is not None and r.launched > snapshot for r in lifecycle):
+        return "launch-after-snapshot"
+    if any(r.finished is not None and r.finished > snapshot for r in lifecycle):
+        return "finish-after-snapshot"
+    if any(r.state not in QA_LANE_STATES for r in lifecycle):
+        return "lane-state-unknown"
+    if any((r.finished is None) != (r.state in ACTIVE_LANE_STATES) for r in lifecycle):
+        return "lane-lifecycle-inconsistent"
+    ends = {(r.state, r.finished) for r in lifecycle if r.finished is not None}
+    if len(ends) > 1 or any(
+        t is not None and t > finished for _, finished in ends for r in lifecycle for t in (r.started, r.launched)
+    ):
+        return "lane-lifecycle-inconsistent"
+    return None
+
+
+def _terminal_state(lifecycle: list[LaneRow]) -> str | None:
+    return next((r.state for r in lifecycle if r.finished is not None), None)
 
 
 def _attempt(lane: Mapping[str, object]) -> Attempt | None:
@@ -239,15 +292,16 @@ def _bind(
     recorder: ProgressRecorder,
     attempt: Attempt | None,
     roles: set[object],
-    started: float | None,
+    lifecycle: list[LaneRow],
     snapshot: float,
 ) -> WatchInput:
     if attempt is None:
         return WatchInput(None, None, "incompatible-input", "lane-identity-unreadable")
     if len(roles) != 1 or not isinstance(role := next(iter(roles)), str):
         return WatchInput(attempt, None, "incompatible-input", "lane-identity-conflict")
-    if started is not None and started > snapshot:
-        return WatchInput(attempt, role, "incompatible-input", "lane-after-snapshot")
+    if fault := _lifecycle_fault(lifecycle, snapshot):
+        return WatchInput(attempt, role, "incompatible-input", fault)
+    lane_end = _terminal_state(lifecycle)
 
     progress = _read(recorder.path_for(attempt), attempt, "progress", _progress)
     if isinstance(progress, str):
@@ -259,8 +313,8 @@ def _bind(
     if _latest_stamp(progress, known) > snapshot:
         return WatchInput(attempt, role, "incompatible-input", "record-after-snapshot")
     if isinstance(record, str):
-        return WatchInput(attempt, role, "missing-input", record, progress, known)
-    return WatchInput(attempt, role, "bound", None, progress, record)
+        return WatchInput(attempt, role, "missing-input", record, progress, known, lane_end)
+    return WatchInput(attempt, role, "bound", None, progress, record, lane_end)
 
 
 def _progress(raw: object, attempt: Attempt) -> LaneProgress:
