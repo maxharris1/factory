@@ -36,7 +36,7 @@ from lib.dispatch.helpers import (
     _stored_plan_mode,
 )
 from lib.dispatch.plan import gap_of
-from lib.dispatch.qa import QaCoordinator
+from lib.dispatch.qa import RECOVERY_MARKER, HoldView, QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import CIResult, Comment, DeviceChecks, TrackedTicket
 from lib.handoff import HEAD_SHA, HandoffError, parse_comment
@@ -1217,6 +1217,12 @@ class RetryCoordinator:
             return True, "rejected-retry-no-reason"
         ticket = self.port._fresh_issue(ticket)
         memory = self._recall_memory(ticket)
+        recovery = RECOVERY_MARKER in parse_comment(comment.body).body
+        view = (
+            self.port.holds.recovery_view(ticket, ticket.current_head, comment.author)
+            if recovery and ticket.current_head is not None
+            else None
+        )
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             outcome, state = self._retry_in_transaction(
@@ -1225,6 +1231,7 @@ class RetryCoordinator:
                 comment,
                 prior_attempts=prior_attempts,
                 memory=memory,
+                recovery=(fields, view) if recovery else None,
             )
             connection.commit()
         if state is not None:
@@ -1239,6 +1246,7 @@ class RetryCoordinator:
         *,
         prior_attempts: Sequence[RetryAttempt] | None = None,
         memory: TicketMemory | None = None,
+        recovery: tuple[Mapping[str, str], HoldView | None] | None = None,
     ) -> tuple[str, str | None]:
         key = (ticket.repo.lower(), ticket.ticket_id)
         row = connection.execute(
@@ -1288,6 +1296,17 @@ class RetryCoordinator:
             return record_retry(
                 connection, ticket, comment, reason, None, "rejected-retry-job-active", at=now
             ), None
+        if recovery is not None:
+            if row is None or row["stuck"] or row["workflow_state"] != "awaiting-ok":
+                outcome, job, state = "rejected-recovery-not-held", None, None
+            elif _harness_job_active(connection, key):
+                outcome, job, state = "rejected-retry-job-active", None, None
+            else:
+                fields, view = recovery
+                outcome, job, state = self.port.qa.recover_primary_in_transaction(
+                    connection, ticket, comment, fields, row, view
+                )
+            return record_retry(connection, ticket, comment, None, job, outcome, at=now), state
         lost = None if stopped_by_approver else self._lose_stranded_job(connection, key, now)
         if lost is not None:
             job, detail = lost

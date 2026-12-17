@@ -606,10 +606,12 @@ def test_a_held_approve_after_a_first_round_revise_stays_a_revise(tmp_path: Path
     with sqlite3.connect(queue.path) as connection:
         _verdict(connection, "8", "R1", "R")
         connection.execute(
-            "INSERT INTO ship_holds VALUES ('owner/repo', '8', 'h', 'codex-bot', '[]', 'A2', 0)"
+            "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at)"
+            " VALUES ('owner/repo', '8', 'h', 'codex-bot', '[]', 'A2', 0)"
         )
         connection.execute(
-            "INSERT INTO ship_holds VALUES ('owner/repo', '9', 'h', 'codex-bot', '[]', 'A1', 0)"
+            "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at)"
+            " VALUES ('owner/repo', '9', 'h', 'codex-bot', '[]', 'A1', 0)"
         )
         connection.execute("UPDATE handled_comments SET repo = 'Owner/Repo'")
     assert _rates(queue.path) == (0.5, 0.5)

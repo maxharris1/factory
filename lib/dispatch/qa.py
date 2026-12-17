@@ -37,6 +37,7 @@ from lib.factory_md import QA_RUNNERS, QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
 from lib.markdown_items import MARKDOWN
+from lib.qa_lane_progress import Attempt, LaunchFailureClass, Milestone, ProgressRecorder
 from lib.qa_evidence import MANIFEST_NAME, has_visual_evidence
 from lib.qa_runner_policy import QaRunnerDecision, decide_qa_runner
 from lib.qa_storage import PASS_OUTPUT, pack_key
@@ -48,11 +49,18 @@ if TYPE_CHECKING:
     from markdown_it.token import Token
 
     from lib.evidence.scenarios import LiveScenarios
+    from lib.hold import HoldDecision
     from lib.qa_attribution import Cause, LaneChecks, Role
     from lib.role_context import KnowledgeContext
 
 OPEN_STATES = ("queued", "running")
+RECOVERY_MARKER = "**Re-run QA on current primary**"
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+_CLOUD_PAIR = frozenset({"claude-cloud", "cursor-cloud"})
 _QA_RUN = re.compile(r"^\s*<!--\s*qa-run\s+([A-Za-z0-9._:-]+)\s*-->\s*$", re.MULTILINE)
+_QA_RUN_MENTION = re.compile(r"<!--\s*qa-run\b")
+_QA_RUN_LINE = re.compile(r"[ \t]*<!--[ \t]*qa-run[ \t]+([A-Za-z0-9._:-]+)[ \t]*-->[ \t]*")
+_REFUSED_LAUNCH = "launch-failed:LaunchFailed"
 _TAGGED = re.compile(r"^\s*(?:[-*+]\s+)?(\[(blocking|drift)\].*?)\s*$")
 _EVIDENCE = re.compile(r"^\s*(?:[-*+]\s+)?Evidence:\s*(\S+)", re.MULTILINE)
 _TARGET = re.compile(r"\btarget ([A-Za-z0-9][\w-]*)/([A-Za-z0-9][\w-]*)")
@@ -79,6 +87,31 @@ NOT_QA_REASON = "not tagged qa: (verified outside live QA)"
 _NOT_LIVE_MAX_ENTRIES = 20
 _NOT_LIVE_MAX_CRITERION = 32
 _NOT_LIVE_MAX_REASON = 200
+
+
+def _recovery_run_ids(body: str) -> list[str]:
+    """The run IDs of a recovery command whose marker and qa-run lines each
+    stand alone as a top-level block, outside code; empty unless there is
+    exactly one of each."""
+    lines = body.splitlines()
+    markers = 0
+    run_ids: list[str] = []
+    for token in MARKDOWN.parse(body):
+        if token.level != 0 or token.map is None or token.map[1] - token.map[0] != 1:
+            continue
+        line = lines[token.map[0]]
+        if token.type == "paragraph_open" and line.strip() == RECOVERY_MARKER:
+            markers += 1
+        elif token.type == "html_block" and (match := _QA_RUN_LINE.fullmatch(line)):
+            run_ids.append(match.group(1))
+    return run_ids if markers == 1 else []
+
+
+@dataclass(frozen=True)
+class HoldView:
+    approver: str
+    author_allowed: bool
+    decision: HoldDecision
 
 
 @dataclass(frozen=True)
@@ -1601,6 +1634,161 @@ class QaCoordinator:
             visual_gaps=plan.visual_gaps,
         )
         return "queued-rerun-qa", job, "awaiting-ok"
+
+    def recover_primary_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment: Comment,
+        fields: Mapping[str, str],
+        row: sqlite3.Row,
+        view: HoldView | None,
+    ) -> tuple[str, Job | None, str | None]:
+        qa = ticket.factory.qa
+        body = parse_comment(comment.body).body
+        run_ids = _recovery_run_ids(body)
+        bound = fields.get("head") or ""
+        if (
+            body.count(RECOVERY_MARKER) != 1
+            or "**Re-run QA**" in body
+            or len(run_ids) != 1
+            or len(_QA_RUN_MENTION.findall(body)) != 1
+            or not _FULL_SHA.fullmatch(bound)
+            or qa is None
+        ):
+            return "rejected-recovery-malformed", None, None
+        if view is None:
+            return "rejected-recovery-not-held", None, None
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        hold = connection.execute(
+            "SELECT head, approver, reasons, changed_at FROM ship_holds WHERE repo = ? AND ticket_id = ?", key
+        ).fetchone()
+        if (
+            (fields.get("from"), fields.get("role")) != ("approver", "approver")
+            or hold is None
+            or not view.author_allowed
+        ):
+            return "rejected-recovery-author", None, None
+        if bound != ticket.current_head or bound != hold["head"]:
+            return "rejected-recovery-stale-head", None, None
+        decision = view.decision
+        if (
+            not decision.blocks
+            or decision.unread is not None
+            or ",".join(decision.reasons) != hold["reasons"]
+            or view.approver != hold["approver"]
+            or (hold["changed_at"] is not None and hold["changed_at"] >= comment.created_at)
+        ):
+            return "rejected-recovery-hold-changed", None, None
+        head_rows = connection.execute(
+            """
+            SELECT qa_runs.run_id, qa_runs.patch_id, qa_runs.round, qa_runs.attempt, qa_runs.scope,
+                   qa_runs.runner, qa_runs.arm, qa_runs.state, qa_runs.result, qa_runs.cause,
+                   jobs.id AS job_id, jobs.detail
+            FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
+            WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.head = ?
+            ORDER BY qa_runs.rowid DESC
+            """,
+            (*key, bound),
+        ).fetchall()
+        primary = [item for item in head_rows if item["arm"] == "primary"]
+        if any(item["state"] in OPEN_STATES for item in primary):
+            return "rejected-retry-job-active", None, None
+        if not primary or primary[0]["run_id"] != run_ids[0]:
+            return "rejected-recovery-stale-attempt", None, None
+        failed = primary[0]
+        if (refusal := self._recovery_evidence(connection, failed)) is not None:
+            return refusal, None, None
+        detail = json.loads(job_detail.load_row(connection, failed["job_id"], failed["detail"]))
+        lane_bases = connection.execute(
+            "SELECT DISTINCT base_commit FROM qa_lanes WHERE run_id = ?", (failed["run_id"],)
+        ).fetchall()
+        runner = qa.runners[0].name
+        environments = {item.name: item.environment for item in qa.runners}
+        if (
+            qa.allocation is not None
+            or qa.shootout
+            or len(primary) != len(head_rows)
+            or "assignment" in detail
+            or detail.get("runner") != failed["runner"]
+            or {item.name for item in qa.runners} != _CLOUD_PAIR
+            or len(qa.runners) != 2
+            or runner == failed["runner"]
+            or environments[runner] != environments[failed["runner"]]
+            or len(lane_bases) != 1
+        ):
+            return "rejected-recovery-ineligible", None, None
+        connection.execute(
+            "UPDATE qa_runs SET state = 'cancelled', reason = 'rerun-qa:primary-recovery' WHERE run_id = ?",
+            (failed["run_id"],),
+        )
+        targets, visual_gaps = _preserved_visuals(detail)
+        job = self._queue_run(
+            connection,
+            ticket,
+            qa,
+            comment,
+            bound,
+            failed["patch_id"],
+            int(failed["round"]),
+            int(row["generation"]),
+            Run(failed["scope"], tuple(detail.get("scenarios") or ())),
+            runner,
+            "primary",
+            _live_from_detail(detail),
+            attempt=int(failed["attempt"]) + 1,
+            dedupe_key=f"qa-recover:{_scope(ticket.repo, ticket.ticket_id)}:{failed['run_id']}",
+            base_commit=_preserved_base_commit(
+                {**detail, "base_commit": detail.get("base_commit") or lane_bases[0]["base_commit"]}, ticket, bound
+            ),
+            targets=targets,
+            visual_gaps=visual_gaps,
+        )
+        return "queued-primary-recovery", job, "awaiting-ok"
+
+    def _recovery_evidence(self, connection: sqlite3.Connection, failed: sqlite3.Row) -> str | None:
+        if (
+            failed["state"] != "reported"
+            or failed["result"] != "BLOCKED"
+            or failed["cause"] is not None
+            or failed["scope"] == "none"
+        ):
+            return "rejected-recovery-not-refused"
+        if connection.execute(
+            "SELECT 1 FROM job_events WHERE job_id = ? AND event IN ('qa-requeued', 'qa-runner-moved')",
+            (failed["job_id"],),
+        ).fetchone():
+            return "rejected-recovery-not-refused"
+        lanes = connection.execute(
+            """
+            SELECT lane_id, attempt, runner, state, reason, agent_id, agent_url
+            FROM qa_lanes WHERE run_id = ?
+            """,
+            (failed["run_id"],),
+        ).fetchall()
+        if not lanes:
+            return "rejected-recovery-no-proof"
+        recorder = ProgressRecorder(self.queue.path.parent / "qa-progress", log=lambda _: None)
+        for lane in lanes:
+            if (
+                lane["runner"] != failed["runner"]
+                or lane["state"] != "gap"
+                or lane["reason"] != _REFUSED_LAUNCH
+                or lane["agent_id"]
+                or lane["agent_url"]
+            ):
+                return "rejected-recovery-not-refused"
+            progress = recorder.load(
+                Attempt(lane["lane_id"], failed["run_id"], int(lane["attempt"]), failed["runner"])
+            )
+            if progress.reached is None and progress.launch_failure is None:
+                return "rejected-recovery-no-proof"
+            if (
+                progress.reached != Milestone.LAUNCH_CALLED
+                or progress.launch_failure != LaunchFailureClass.WORKSPACE_REFUSED
+            ):
+                return "rejected-recovery-not-refused"
+        return None
 
     def park(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
         self.pause(ticket, comment, head)

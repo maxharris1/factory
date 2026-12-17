@@ -26,7 +26,7 @@ from lib.dispatch.helpers import (
     ship_mode,
 )
 from lib.dispatch.ok_note import HeldStop, LatestVerdict, no_hold_body, ok_marker, other_head_body
-from lib.dispatch.qa import QaCoordinator
+from lib.dispatch.qa import HoldView, QaCoordinator
 from lib.dispatch.review import DecisionMeta, ReviewCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
@@ -266,7 +266,11 @@ class HoldCoordinator:
                         reasons = excluded.reasons,
                         approve_comment_id = excluded.approve_comment_id,
                         held_at = CASE WHEN ship_holds.head = excluded.head
-                            THEN ship_holds.held_at ELSE excluded.held_at END
+                            THEN ship_holds.held_at ELSE excluded.held_at END,
+                        changed_at = CASE WHEN ship_holds.head != excluded.head THEN NULL
+                            WHEN ship_holds.approver != excluded.approver
+                                OR ship_holds.reasons != excluded.reasons
+                            THEN excluded.held_at ELSE ship_holds.changed_at END
                     """,
                     (
                         *scope,
@@ -644,6 +648,16 @@ class HoldCoordinator:
             return None
         self._hold_carries[key] = carries
         return carries
+
+    def recovery_view(self, ticket: TrackedTicket, head: str, author: str) -> HoldView | None:
+        if not ticket.factory.hold_applies:
+            return None
+        hold, _approvers = self._effective_hold_and_approvers(ticket)
+        return HoldView(
+            approver=hold.approver,
+            author_allowed=author.casefold() == hold.approver.casefold() and self.may_approve(author),
+            decision=self.decision(ticket, head),
+        )
 
     def held(self, ticket: TrackedTicket, head: str) -> HoldDecision | None:
         if not ticket.factory.hold_applies:

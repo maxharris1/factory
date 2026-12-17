@@ -1386,7 +1386,11 @@ class MergeQueueMixin:
                     approve_comment_id = excluded.approve_comment_id,
                     held_at = CASE WHEN ship_holds.head = excluded.head
                         AND ship_holds.reasons = excluded.reasons
-                        THEN ship_holds.held_at ELSE excluded.held_at END
+                        THEN ship_holds.held_at ELSE excluded.held_at END,
+                    changed_at = CASE WHEN ship_holds.head != excluded.head THEN NULL
+                        WHEN ship_holds.approver != excluded.approver
+                            OR ship_holds.reasons != excluded.reasons
+                        THEN excluded.held_at ELSE ship_holds.changed_at END
                 """,
                 (*scope, head, hold.approver, reasons, approve.id, now),
             )
