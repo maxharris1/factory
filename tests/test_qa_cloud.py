@@ -6591,6 +6591,188 @@ def test_blocked_runs_count_toward_the_runner_circuit(tmp_path: Path) -> None:
     assert "5 consecutive" in detail and "LaunchFailed" in detail
 
 
+class _SetupLab(Lab):
+    healthy = "maxharris1/healthy"
+
+    def __init__(self, tmp_path: Path, case: str):
+        super().__init__(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+        self.evidence[self.healthy] = self.evidence[REPO]
+        self.case = case
+        self.claude = self.fakes["claude-cloud"]
+        assert isinstance(self.claude, ClaudeCloudCliAdapter)
+        base = self.run.thread.base.factory
+        self.projects = {self.healthy: base, REPO: base}
+        if case == "environment-unmapped":
+            primary, backup = base.qa.runners
+            qa = replace(base.qa, runners=(replace(primary, environment="qa-unmapped"), backup))
+            self.projects[REPO] = replace(base, qa=qa)
+        elif case == "base-missing":
+            self.projects[REPO] = replace(base, base_branch="no-such-base")
+        self.worker.factory = self.projects.__getitem__
+
+    def restart(self) -> None:
+        self.worker = self.new_worker()
+        self.worker.factory = self.projects.__getitem__
+
+    def cli_calls(self) -> int:
+        log = self.claude._state / "launch_calls.log"
+        return len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+
+    def fail_setup(self, number: int) -> float:
+        from tests.test_qa_claude_cloud import MEASURED_780_TRANSCRIPT, PACKED_TRUST_PROMPT
+
+        job = self.enqueue(ids=1, ticket=str(900 + number))
+        calls = self.cli_calls()
+        prompt = self.case in ("workspace-refused", "possible-session")
+        if prompt:
+            reply = PACKED_TRUST_PROMPT + (MEASURED_780_TRANSCRIPT if self.case == "possible-session" else "")
+            (self.claude._state / "next_launch_out").write_text(reply, encoding="utf-8")
+        before = len(self.posted)
+        self.worker.tick()
+        assert self.run.rows("SELECT runner, reason FROM qa_lanes WHERE job_id = ?", job) == [
+            ("claude-cloud", "launch-failed:LaunchFailed")
+        ]
+        assert len(self.posted) == before + 1
+        assert parse_comment(list(self.posted.values())[-1][1]).as_dict()["result"] == "BLOCKED"
+        assert self.cli_calls() == calls + int(prompt)
+        return self.run.now[0]
+
+    def launch_healthy(self, ticket: str) -> None:
+        job = self.enqueue(ids=1, ticket=ticket, repo=self.healthy)
+        calls = self.cli_calls()
+        self.worker.tick()
+        assert self.cli_calls() == calls + 1
+        assert self.run.rows("SELECT runner, agent_id IS NOT NULL FROM qa_lanes WHERE job_id = ?", job) == [
+            ("claude-cloud", 1)
+        ]
+        assert _assignment_events(self, job, "qa-runner-moved") == []
+
+    def assert_paused(self, failures: int, until: float) -> None:
+        assert self.run.rows("SELECT * FROM qa_runner_backoff WHERE runner = 'claude-cloud'") == []
+        assert self.run.rows(
+            "SELECT repo, runner, failures, setup_failure, paused_until FROM qa_runner_failures"
+        ) == [(REPO, "claude-cloud", failures, self.case, until)]
+        assert self.run.rows("SELECT COUNT(*) FROM qa_lanes WHERE setup_failure = ?", self.case) == [(failures,)]
+        [(repo, runner, detail, _)] = _circuit_flags(self)
+        assert (repo, runner) == (REPO, "claude-cloud")
+        assert self.case in detail
+
+    def fail_first_four(self) -> None:
+        for n in range(1, 5):
+            self.fail_setup(n)
+        assert _circuit_flags(self) == []
+
+    def open_circuit(self) -> float:
+        self.fail_first_four()
+        until = self.fail_setup(5) + 3600
+        self.restart()
+        return until
+
+    def assert_waiting(self, job: str, at: float) -> None:
+        _poll_at(self, at)
+        assert self.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("queued",)]
+        assert self.run.rows("SELECT runner FROM qa_lanes WHERE job_id = ?", job) == []
+        assert _assignment_events(self, job, "qa-runner-moved") == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", [pytest.param("claude-cloud", id=pytest.HIDDEN_PARAM)], indirect=True)
+@pytest.mark.parametrize("case", ["environment-unmapped", "base-missing", "workspace-refused"])
+def test_setup_failure_keeps_healthy_project_launching(tmp_path: Path, case: str) -> None:
+    lab = _SetupLab(tmp_path, case)
+    lab.fail_first_four()
+    lab.launch_healthy("911")
+    lab.tick()
+
+    until = lab.fail_setup(5) + 3600
+    lab.launch_healthy("912")
+    lab.assert_paused(5, until)
+    lab.restart()
+    lab.tick()
+    lab.run.now[0] = until - 1
+    lab.launch_healthy("913")
+    lab.assert_paused(5, until)
+    _poll_at(lab, until)
+    lab.launch_healthy("914")
+    assert [lane.repo for lane in lab.claude.launched] == [lab.healthy] * 4
+    assert lab.fakes["cursor-cloud"].launched == []
+    assert lab.cli_calls() == (5 if case == "workspace-refused" else 0) + 4
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+def test_setup_failure_recovers_after_correction(tmp_path: Path) -> None:
+    lab = _SetupLab(tmp_path, "environment-unmapped")
+    until = lab.open_circuit()
+    _set_backoff(lab, "cursor-cloud", 3600)
+    lab.projects[REPO] = lab.projects[lab.healthy]
+    job = lab.enqueue(ids=1, ticket="906")
+    lab.assert_waiting(job, until - 1)
+    lab.assert_paused(5, until)
+    assert lab.cli_calls() == 0
+
+    _poll_at(lab, until)
+    assert [lane.repo for lane in lab.claude.launched] == [REPO]
+    lab.tick()
+    assert lab.cli_calls() == 1
+    assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "PASS"
+    assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+    assert _circuit_flags(lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+def test_setup_failure_reopens_bounded_after_expiry(tmp_path: Path) -> None:
+    lab = _SetupLab(tmp_path, "base-missing")
+    until = lab.open_circuit()
+    _set_backoff(lab, "cursor-cloud", 7200)
+    job = lab.enqueue(ids=1, ticket="906")
+    lab.assert_waiting(job, until - 1)
+    lab.assert_paused(5, until)
+    _poll_at(lab, until)
+    assert lab.run.rows("SELECT runner, setup_failure FROM qa_lanes WHERE job_id = ?", job) == [
+        ("claude-cloud", "base-missing")
+    ]
+    lab.assert_paused(6, until + 3600)
+    lab.restart()
+    retry = lab.enqueue(ids=1, ticket="907")
+    lab.assert_waiting(retry, until + 3599)
+    assert lab.cli_calls() == 0
+    lab.launch_healthy("911")
+    _poll_at(lab, until + 3600)
+    lab.assert_paused(7, until + 7200)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True, ids=["setup_failure-claude-cloud"])
+def test_setup_paused_primary_keeps_ordered_backup(tmp_path: Path) -> None:
+    lab = _SetupLab(tmp_path, "environment-unmapped")
+    until = lab.open_circuit()
+    _set_backoff(lab, "cursor-cloud", 60)
+    eligible = lab.run.now[0] + 60
+    job = lab.enqueue(ids=1, ticket="906")
+    lab.assert_waiting(job, eligible - 1)
+    lab.run.now[0] = eligible
+    lab.launch_healthy("911")
+    lab.tick()
+    assert [lane.repo for lane in lab.claude.launched] == [lab.healthy]
+    assert [lane.repo for lane in lab.fakes["cursor-cloud"].launched] == [REPO]
+    [move] = _assignment_events(lab, job, "qa-runner-moved")
+    assert (move["reason"], move["stage"]) == ("circuit-open", "claim")
+    lab.assert_paused(5, until)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+def test_setup_failure_with_possible_session_keeps_shared_backoff(tmp_path: Path) -> None:
+    lab = _SetupLab(tmp_path, "possible-session")
+    until = lab.open_circuit()
+    assert _backoff_until(lab) == until
+    assert lab.run.rows("SELECT failures, setup_failure, paused_until FROM qa_runner_failures") == [(5, None, None)]
+    assert lab.run.rows("SELECT setup_failure FROM qa_lanes") == [(None,)] * 5
+    job = lab.enqueue(ids=1, ticket="911", repo=lab.healthy)
+    lab.assert_waiting(job, until - 1)
+    assert lab.cli_calls() == 5
+    _poll_at(lab, until)
+    assert [lane.repo for lane in lab.claude.launched] == [lab.healthy]
+    assert lab.cli_calls() == 6
+
+
 def _setup_error() -> LaunchFailed:
     return claude_cloud._project_setup(
         LaunchFailed("unmapped environment private-pool-42"), claude_cloud.ProjectSetupFailure.ENVIRONMENT_UNMAPPED
