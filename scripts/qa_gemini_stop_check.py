@@ -116,7 +116,8 @@ def _client(directory: Path, model: str) -> Path:
 
 
 def _stat(pid: int) -> tuple[str, int]:
-    fields = (PROC / str(pid) / "stat").read_text().rpartition(")")[2].split()
+    # The command name before the last ")" is arbitrary bytes, so decode only the fields after it.
+    fields = (PROC / str(pid) / "stat").read_bytes().rpartition(b")")[2].decode("ascii").split()
     return fields[0], int(fields[2])
 
 
@@ -164,6 +165,18 @@ def _kill_owned(pgid: int, home: Path, members: dict[int, str] | None):
             pass
         finally:
             os.close(fd)
+
+
+def _pin(pid: int, pgid: int) -> int | None:
+    fd = os.pidfd_open(pid)
+    try:
+        # Checked after opening, so a reused pid leaves the pidfd on an exited process.
+        if os.getpgid(pid) == pgid:
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
 
 
 def _case(
@@ -214,17 +227,27 @@ def _case(
             replay = runner().launch(lane)
             if replay.adopted is not True or replay.agent_id != agent or len(active) != 1:
                 return "started-twice"
-        descendant = int(marker.read_text())
-        if owner.status(agent) != "running" or os.getpgid(descendant) != int(active[0].handle_id):
+    pgid = int(active[0].handle_id)
+    pinned = None
+    if not lifecycle:
+        pinned = _pin(int(marker.read_text()), pgid)
+        if pinned is None:
+            return "error"
+        cleanup.callback(os.close, pinned)
+        if owner.status(agent) != "running":
             return "error"
 
-    pgid = int(active[0].handle_id)
     try:
         owner.stop(agent)
     except RunnerOutage:
         members = _members(pgid)
         descendants[directory.name] = _classify(members)
         _kill_owned(pgid, workspace.home, members)
+        if pinned is not None:
+            try:
+                signal.pidfd_send_signal(pinned, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         raise
     descendants[directory.name] = "none"
     result = owner.collect_result(agent)

@@ -86,16 +86,18 @@ def in_process(root):
     os.environ.clear()
     os.environ.update(PATH="/usr/bin:/bin", HOME=str(root / "home"), TMPDIR=str(root))
     decoys = []
-    if mode == "live":
+    if mode.startswith("live"):
         LocalProcessTransport.terminate = leader_only
         owned_home = {"HOME": str(root / "group-stop" / "worker" / "home")}
         decoys = [
             subprocess.Popen(["/bin/sleep", "60"], stdout=subprocess.DEVNULL, start_new_session=True),
             subprocess.Popen(["/bin/sleep", "60"], stdout=subprocess.DEVNULL, env=owned_home, start_new_session=True),
         ]
-    elif mode == "unobservable":
+    if mode == "unobservable":
         check.PROC = root / "proc"
         check.PROC.mkdir()
+    elif mode == "live-unobservable":
+        check.PROC = root / "missing-proc"
     stdout = io.StringIO()
     try:
         with redirect_stdout(stdout):
@@ -271,6 +273,7 @@ def _descendants(stopped: str) -> dict[str, str]:
     ("prompt", None, PASSED, _descendants("none")),
     ("delayed", None, UNCONFIRMED, _descendants("exited-unreaped")),
     ("prompt", "live", UNCONFIRMED, _descendants("live")),
+    ("prompt", "live-unobservable", UNCONFIRMED, _descendants("unobservable")),
     ("delayed", "unobservable", UNCONFIRMED, _descendants("unobservable")),
     ("prompt", "unobservable", PASSED, _descendants("none")),
 ])
@@ -298,9 +301,10 @@ def test_keeps_original_deadline(tmp_path):
 
 
 @linux
-def test_cleans_only_owned_fixtures(tmp_path):
-    data, report = _supervised(tmp_path, "prompt", "live")
-    assert data["descendants"] == _descendants("live")
+@pytest.mark.parametrize("driver,observed", [("live", "live"), ("live-unobservable", "unobservable")])
+def test_cleans_only_owned_fixtures(tmp_path, driver, observed):
+    data, report = _supervised(tmp_path, "prompt", driver)
+    assert data["descendants"] == _descendants(observed)
     assert report["decoys"] == [True, True]
     assert [entry["code"] for entry in report["reaped"]] == [-signal.SIGKILL, -signal.SIGKILL]
 
@@ -320,6 +324,7 @@ def _naming(base: str) -> list[int]:
 @linux
 def test_repeated_checks_leave_no_worker(tmp_path):
     runs = [("prompt", None)] * 3 + [("delayed", None), ("prompt", "live"), ("delayed", "unobservable")]
+    runs += [("prompt", "live-unobservable")] * 2
     for index, (reaping, driver) in enumerate(runs):
         run = tmp_path / str(index)
         run.mkdir()
@@ -390,7 +395,7 @@ def test_rejects_unexpected_child_data(tmp_path, section, key):
         stop_check._validate(observed)
 
 
-def _proc(root: Path, entries: dict[str, str | None], own: str | None = "match") -> Path:
+def _proc(root: Path, entries: dict[str, str | bytes | None], own: str | None = "match") -> Path:
     root.mkdir()
     if own is not None:
         (root / "self").symlink_to(str(os.getpid()) if own == "match" else "1")
@@ -399,9 +404,15 @@ def _proc(root: Path, entries: dict[str, str | None], own: str | None = "match")
         (root / pid).mkdir()
         if stat == "unreadable":
             (root / pid / "stat").mkdir()
+        elif isinstance(stat, bytes):
+            (root / pid / "stat").write_bytes(stat)
         elif stat is not None:
             (root / pid / "stat").write_text(stat)
     return root
+
+
+# The kernel cuts comm at 15 bytes, which can split a multibyte character.
+TRUNCATED = b"12 (" + ("a" * 14 + "\u00e9").encode()[:15] + b") S 1 78 78 0"
 
 
 @pytest.mark.parametrize("entries,own,expected", [
@@ -412,6 +423,9 @@ def _proc(root: Path, entries: dict[str, str | None], own: str | None = "match")
     ({"11": "11 (sleep) S 1 78 78 0", "12": "12 (sleep) X 1 77 77 0"}, "match", "exited-unreaped"),
     ({"11": None, "12": "12 (sleep) Z 1 77 77 0"}, "match", "exited-unreaped"),
     ({"11": "11 (a) Z 1 9) S 1 77 77 0"}, "match", "live"),
+    ({"11": "11 (sleep) Z 1 77 77 0", "12": TRUNCATED}, "match", "exited-unreaped"),
+    ({"11": "11 (sleep) S 1 77 77 0", "12": TRUNCATED}, "match", "live"),
+    ({"11": b"11 (sleep) \xff 1 77 77 0"}, "match", "unobservable"),
     ({"11": "unreadable"}, "match", "unobservable"),
     ({"11": "11 (sleep) S 1 77 77 0"}, None, "unobservable"),
     ({"11": "11 (sleep) S 1 77 77 0"}, "foreign", "unobservable"),
