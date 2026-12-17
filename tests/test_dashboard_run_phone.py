@@ -274,6 +274,22 @@ def test_a_ticket_sheet_at_390_wraps_long_project_context_without_scrolling_side
     assert wide["sheet"][0] == wide["sheet"][1] and wide["right"] <= wide["view"], wide
 
 
+def test_journey_fits_the_ticket_sheet_at_390(tmp_path: Path) -> None:
+    with _run_view_page(tmp_path, 390, 844, ended=False) as chrome:
+        _tap(chrome, ".tb-open")
+        chrome.wait_for("!" + CLOSED, "the sheet")
+        _tap(chrome, "dialog.rr-sheet [data-band=journey]")
+        seen = chrome.run(r"""(() => {
+          const sheet = document.querySelector('dialog.rr-sheet');
+          const box = sheet.getBoundingClientRect();
+          const chart = sheet.querySelector('canvas.jd-journey').getBoundingClientRect();
+          return {sheet: [box.left, box.right], canvas: [chart.left, chart.right],
+                  overflow: sheet.scrollWidth - sheet.clientWidth};
+        })()""")
+    assert seen["overflow"] == 0, seen
+    assert seen["sheet"][0] <= seen["canvas"][0] < seen["canvas"][1] <= seen["sheet"][1], seen
+
+
 def test_a_live_run_at_390_opens_its_rail_from_more_in_the_header(tmp_path: Path) -> None:
     with _run_view_page(tmp_path, 390, 844, ended=False) as chrome:
         at = chrome.run(MEASURE)
@@ -289,6 +305,38 @@ def test_a_live_run_at_390_opens_its_rail_from_more_in_the_header(tmp_path: Path
     assert after["page"] == {"width": 390, "height": 844, "top": 0}, after
     assert after["badge"]["bottom"] <= 844 and after["stop"]["bottom"] <= 844, after
     assert after["composer"]["bottom"] <= after["tabs"]["top"], after
+
+
+@pytest.mark.parametrize(("width", "height"), [(1365, 900), (1280, 720)])
+def test_journey_shows_the_chart_and_keeps_the_thread_reachable(tmp_path: Path, width: int, height: int) -> None:
+    snapshot = _job_snapshot(tmp_path)
+    flow = _running(snapshot)["flow"]
+    flow["visits"][0]["duration_seconds"] = 60
+    flow["all_durations_known"] = True
+    with _run_view_page(tmp_path, width, height, ended=False, snapshot=snapshot) as chrome:
+        chrome.run("document.getElementById('run-thread').scrollTop = 80")
+        _tap(chrome, "[data-band=journey]")
+        seen = chrome.run(r"""(() => {
+          const panel = document.querySelector('[data-sec=journey]');
+          const thread = document.getElementById('run-thread');
+          const bounds = n => {
+            const r = n.getBoundingClientRect();
+            return [r.top, r.bottom];
+          };
+          const parts = ['.tb-say-journey', 'canvas', '[data-scale=even]', '[data-scale=scale]', '[data-replay]'];
+          const chart = parts.map(s => bounds(panel.querySelector(s)));
+          const box = bounds(panel), viewport = bounds(document.getElementById('hud'));
+          thread.scrollIntoView({block: 'center'});
+          const r = thread.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + 10, r.top + r.height / 2);
+          return {box, chart, viewport, thread: bounds(thread), reachable: thread.contains(hit), scroll: thread.scrollTop};
+        })()""")
+    assert seen["scroll"] == 80, seen
+    assert seen["thread"][1] > seen["thread"][0] and seen["reachable"], seen
+    top, bottom = seen["box"]
+    assert all(top <= start < end <= bottom for start, end in seen["chart"]), seen
+    if height == 900:
+        assert seen["viewport"][0] <= top < bottom <= seen["viewport"][1], seen
 
 
 def test_at_1280_the_run_view_keeps_its_desktop_layout(tmp_path: Path) -> None:

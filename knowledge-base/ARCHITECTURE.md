@@ -25,6 +25,20 @@ child's issue number and its parent issue and PR in `split_lineage`.
 repository, nearest parent first. Editing the child's `Split from` text cannot
 change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
 
+The [feeder](../lib/feeder/runner.py) reads `split_lineage` once per poll.
+A `Conflicts with` edge that names a split parent's issue or PR then holds against
+every recorded descendant, in either admission order
+([gates](../lib/feeder_gates.py)). Lineage widens conflict identity only. Path caps,
+`Depends on` waits and sibling admission are unchanged. A ticket that names its own
+ancestor matches nothing through it, so a split never chains its siblings. GitHub
+sees a child's intake label before its lineage row is written, so a candidate whose
+`orch-split` marker names a split still filing waits until the row exists. The marker
+only defers admission and never grants lineage. Limits:
+children filed before #6453 have no lineage row and need a direct `Conflicts with`
+edge. Lineage stays within one repository and covers GitHub tickets only, not
+Linear. Work already fed is never re-gated. The new rule applies only to new
+admissions ([lineage tests](../tests/test_feeder_gates.py)).
+
 Review and QA can overlap. A successful journey and a valid review defect can coexist.
 A changed head or a resumed run needs its own evidence reconciliation. Use
 [the cross-harness replay](../docs/architecture/handoff-replay.md) to trace what survives.

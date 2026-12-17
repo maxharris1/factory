@@ -417,12 +417,17 @@ def _telemetry_setup(facts: LaneFacts) -> str:
     ))
 
 
-def _receipt(facts: LaneFacts, kind: _Kind, phase: str) -> str:
-    step, _, outcome = phase.partition("doctor-")
-    payload = json.dumps({
+def _receipt_payload(facts: LaneFacts, kind: _Kind, phase: str, outcome: str) -> str:
+    step = "doctor" if phase.startswith("doctor-") else phase
+    return json.dumps({
         "schema": 1, "run_id": facts.run_id, "lane": facts.lane, "attempt": facts.attempt,
-        "commit": _tested(facts, kind), "phase": "doctor" if outcome else step, "outcome": outcome or "ok",
+        "commit": _tested(facts, kind), "phase": step, "outcome": outcome,
     }, separators=(",", ":"))
+
+
+def _receipt(facts: LaneFacts, kind: _Kind, phase: str) -> str:
+    _, _, outcome = phase.partition("doctor-")
+    payload = _receipt_payload(facts, kind, phase, outcome or "ok")
     if len(payload.encode()) + 1 > STARTUP_RECEIPT_CAP:
         raise BriefError(f"the {phase} receipt is over {STARTUP_RECEIPT_CAP} bytes")
     folder = _startup_folder(facts)
@@ -430,6 +435,25 @@ def _receipt(facts: LaneFacts, kind: _Kind, phase: str) -> str:
     return (
         f"mkdir -p {folder} && printf '%s\\n' {shlex.quote(payload)} > {folder}/{phase}.json && "
         f"{_post(link, f'{folder}/{phase}.json', bounded=True)} || true"
+    )
+
+
+def _boot_receipt_fn(facts: LaneFacts, kind: _Kind) -> str:
+    longest = _receipt_payload(facts, kind, "boot", "refused")
+    if len(longest.encode()) + 1 > STARTUP_RECEIPT_CAP:
+        raise BriefError(f"the boot receipt is over {STARTUP_RECEIPT_CAP} bytes")
+    if "%" in longest or "\\" in longest:
+        raise BriefError("the boot receipt cannot contain format characters")
+    template = _receipt_payload(facts, kind, "boot", "%s")
+    folder = _startup_folder(facts)
+    link = next(s.link for s in facts.links.startup if s.phase == "boot")
+    fmt = shlex.quote(template + "\\n")
+    target = f"{folder}/boot.json"
+    return (
+        "boot_receipt() {\n"
+        f'mkdir -p {folder} && printf {fmt} "$1" > {target} && '
+        f"{_post(link, target, bounded=True)} || true\n"
+        "}"
     )
 
 
@@ -525,6 +549,10 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
     def receipt(phase: str) -> tuple[str, ...]:
         return (_receipt(facts, kind, phase),) if facts.links.startup else ()
 
+    boot_fn = (_boot_receipt_fn(facts, kind),) if facts.links.startup and loopback else ()
+    stranger_refusal = " boot_receipt refused;" if boot_fn else ""
+    boot_started = ("boot_receipt ok",) if boot_fn else receipt("boot")
+
     if not loopback or parts.scheme == "https":
         answers = f"answers() {{ curl -qsS --connect-timeout 2 --max-time 5 -o /dev/null {url} 2>/dev/null; }}"
         probe: tuple[str, ...] = (answers, *(("ours() { return 1; }",) if loopback else ()))
@@ -581,6 +609,7 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
     return "\n".join((
         "(",
         f'S={_startup_folder(facts)}; mkdir -p "$S"',
+        *boot_fn,
         *probe,
         'stop() { for s in TERM 0 0 0 KILL; do kill -$s -$1 2>&- || return 0; '
         '[ $s = KILL ] || sleep 0.2; done; }',
@@ -588,9 +617,9 @@ def _boot_script(facts: LaneFacts, kind: _Kind) -> str:
         f'  if {healthy}; then echo "boot_seconds=0 (reused the instance this lane started)"; exit 0; fi',
         '  stop "$(sed -n 2p "$S/owner")"; rm -f "$S/owner"; sleep 1',
         "fi",
-        *((f"if answers; then echo {shlex.quote(stranger)} >&2; exit 1; fi",) if loopback else ()),
+        *((f"if answers; then echo {shlex.quote(stranger)} >&2;{stranger_refusal} exit 1; fi",) if loopback else ()),
         "T=$(date +%s)",
-        *receipt("boot"),
+        *boot_started,
         'launch() { command -v setsid >/dev/null && exec setsid "$@"; '
         'exec perl -e \'setpgrp; exec @ARGV\' "$@"; }',
         f'launch sh -c {shlex.quote(lane.boot)} </dev/null >"$S/boot.log" 2>&1 &',

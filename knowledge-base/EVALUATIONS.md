@@ -197,6 +197,12 @@ drifted, unverified, incomplete or confounded by fallbacks. Matched controls
 never enter live comparisons, and reports are invariant under arm relabeling
 (see the [three-arm evaluation tests](../tests/test_qa_three_arm_eval.py)).
 
+Both comparisons require a UTC start strictly after the freeze for every
+live assignment and ordered starts for its retries. A no-run or a missing
+start leaves the counts descriptive (`incomplete-timing`). The
+[evaluator](../scripts/qa_three_arm_eval.py) rejects tied starts and reversed
+chronology so a later return cannot inherit first-attempt credit.
+
 ## How do we compare matched QA challenges?
 
 The [private grader](../docs/architecture/qa-matched-grade.md) locks independent

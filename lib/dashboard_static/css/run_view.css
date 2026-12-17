@@ -13,7 +13,11 @@ body:has(.rv) #hud{flex:1;min-height:0;display:flex;flex-direction:column;paddin
 #storyview:has(.rv),.st-page:has(.rv),.tk-view:has(.rv){flex:1;min-height:0;display:flex;flex-direction:column}
 .rv{grid-template-rows:minmax(0,1fr);flex:1;min-height:0}
 .st-page:has(.rv) .rv-thread{max-height:none}
-.st-page:has(.rv) .tb-band>.jd-panel{box-sizing:border-box;max-height:min(300px,35dvh);overflow-y:auto}
+.st-page:has(.rv) .tb-band>.jd-panel:not([data-sec=journey]){box-sizing:border-box;max-height:min(300px,35dvh);overflow-y:auto}
+}
+@media (min-width:700px){
+body:has(.rv) #hud:has(.tb-band>[data-sec=journey]:not([hidden])){overflow-y:auto}
+.tb-band:has(>[data-sec=journey]:not([hidden]))+.tk-view:has(.rv){min-height:420px}
 }
 @media (max-width:699.98px){.rv{grid-template-columns:minmax(0,1fr)}}
 .rv-rows{display:flex;flex-direction:column;gap:6px;margin:0;padding:0;list-style:none;font:13px/1.5 var(--mono)}
