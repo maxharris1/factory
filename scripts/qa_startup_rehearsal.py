@@ -5,14 +5,17 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import signal
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
-from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass, field
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesParser
 from http.client import HTTPException
@@ -23,17 +26,41 @@ from threading import Lock, Thread, current_thread, main_thread
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, Sequence
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
+ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(ROOT))
 
-from lib.brief.qa import BOOT_WAIT_SECONDS
-from lib.factory_md import QaLane
+from lib.brief import render_qa_brief
+from lib.brief.common import fenced
+from lib.brief.qa import BOOT_WAIT_SECONDS, WORKTREE, LaneFacts, pack_ids
+from lib.factory_md import QaLane, load_factory_md
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
-from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP, check_id
+from lib.qa_storage import (
+    STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, S3Storage, check_id, links_for_lane,
+)
 
 HANDOVER_RESERVE_SECONDS = HANDOVER_MARGIN_MINUTES * 60
+REHEARSAL_BUCKET = "qa-rehearsal"
+CLOUD_RUNNERS = ("claude-cloud", "cursor-cloud")
+_ANCHOR_NOW = datetime(2026, 12, 16, 0, 0, 0, tzinfo=timezone.utc)
+_UNSET = object()
+_STARTUP_KEY_RE = re.compile(rf"(?:^|/){re.escape(STARTUP_DIR)}([^/]+)\.json$")
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_FULL_PHASES = ("checkout-start", "checkout", "boot", "ready", "doctor-passed")
+_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _with_loopback_no_proxy(env: Mapping[str, str]) -> dict[str, str]:
+    existing = [
+        item.strip()
+        for key in ("no_proxy", "NO_PROXY")
+        for item in env.get(key, "").split(",")
+        if item.strip()
+    ]
+    merged = ",".join(dict.fromkeys((*existing, *_LOOPBACK_HOSTS)))
+    return {**env, "no_proxy": merged, "NO_PROXY": merged}
 
 
 def _text(value: object) -> bool:
@@ -151,27 +178,54 @@ def compare_stages(outcome: StartupOutcome, observed: Sequence[ObservedReceipt])
     return tuple(checks)
 
 
-def _file_part(handler: BaseHTTPRequestHandler) -> bytes:
-    length = int(handler.headers.get("Content-Length", "0"))
+def _multipart_form(handler: BaseHTTPRequestHandler) -> tuple[dict[str, str], bytes] | None:
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+    except ValueError:
+        return None
     if not 0 < length <= STARTUP_RECEIPT_CAP + 16384:
-        return b""
+        return None
     header = f'Content-Type: {handler.headers.get("Content-Type")}\r\n\r\n'.encode()
     message = BytesParser(policy=policy.default).parsebytes(header + handler.rfile.read(length))
     if message.get_content_type() != "multipart/form-data" or message.defects:
-        return b""
-    files = [
-        p for p in message.iter_parts()
-        if p.get_content_disposition() == "form-data" and p.get_param("name", header="content-disposition") == "file"
-    ]
-    if len(files) != 1 or files[0].is_multipart() or "Content-Transfer-Encoding" in files[0]:
-        return b""
-    return files[0].get_payload(decode=True)
+        return None
+    fields: dict[str, str] = {}
+    files: list[bytes | None] = []
+    for part in message.iter_parts():
+        if part.get_content_disposition() != "form-data":
+            continue
+        name = part.get_param("name", header="content-disposition")
+        if not isinstance(name, str):
+            continue
+        bad = part.is_multipart() or "Content-Transfer-Encoding" in part
+        payload = None if bad else part.get_payload(decode=True)
+        if name == "file":
+            files.append(payload if isinstance(payload, bytes) else None)
+        else:
+            if name in fields or not isinstance(payload, bytes):
+                return None
+            try:
+                fields[name] = payload.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+    data = files[0] if len(files) == 1 and files[0] is not None else b""
+    return fields, data
+
+
+def _phase_from_key(key: str) -> str | None:
+    if not key or ".." in key.split("/"):
+        return None
+    match = _STARTUP_KEY_RE.search(key)
+    if match is None or match.group(1) not in STARTUP_PHASES:
+        return None
+    return match.group(1)
 
 
 class FakeUploadCollector:
-    def __init__(self, run_id, lane_no, attempt, commit, *, drop=()):
+    def __init__(self, run_id, lane_no, attempt, commit, *, drop=(), bucket: str = REHEARSAL_BUCKET):
         self._identity = dict(schema=1, run_id=run_id, lane=lane_no, attempt=attempt, commit=commit)
         self._drop = frozenset(drop)
+        self.bucket = bucket
         self._lock = Lock()
         self._observed: list[ObservedReceipt] = []
 
@@ -180,15 +234,23 @@ class FakeUploadCollector:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                phase = self.path.removeprefix("/receipt/")
-                if phase not in STARTUP_PHASES:
-                    status = 404
+                if self.path.startswith("/receipt/"):
+                    phase = self.path.removeprefix("/receipt/")
+                    if phase not in STARTUP_PHASES:
+                        status = 404
+                    else:
+                        parsed = _multipart_form(self)
+                        status = collector._record(phase, parsed[1] if parsed is not None else b"")
+                elif self.path == f"/{collector.bucket}":
+                    parsed = _multipart_form(self)
+                    if parsed is None:
+                        status = 400
+                    else:
+                        fields, data = parsed
+                        phase = _phase_from_key(fields.get("key", ""))
+                        status = 404 if phase is None else collector._record(phase, data)
                 else:
-                    try:
-                        data = _file_part(self)
-                    except ValueError:
-                        data = b""
-                    status = collector._record(phase, data)
+                    status = 404
                 self.send_response(status)
                 self.end_headers()
 
@@ -205,9 +267,13 @@ class FakeUploadCollector:
         self._server.server_close()
         self._thread.join()
 
+    @property
+    def root(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_port}"
+
     def urls(self) -> dict[str, str]:
-        root = f"http://127.0.0.1:{self._server.server_port}/receipt/"
-        return {phase: root + phase for phase in STARTUP_PHASES}
+        prefix = f"{self.root}/receipt/"
+        return {phase: prefix + phase for phase in STARTUP_PHASES}
 
     def observed(self) -> tuple[ObservedReceipt, ...]:
         with self._lock:
@@ -257,7 +323,8 @@ def _post_receipt(spec: StartupSpec, phase: str) -> bool:
         timeout = _budget(spec)
         if timeout <= 0:
             return False
-        with urlopen(request, timeout=timeout) as response:
+        opener = build_opener(ProxyHandler({})) if urlsplit(url).hostname in _LOOPBACK_HOSTS else build_opener()
+        with opener.open(request, timeout=timeout) as response:
             return 200 <= response.status < 300
     except (OSError, HTTPException, ValueError):
         return False
@@ -614,7 +681,7 @@ def _stop_boot(run: _Run) -> None:
 def _command(run: _Run, args: list[str], *, cwd: Path) -> subprocess.CompletedProcess:
     with run.defer_sigterm():
         proc = run.cmd_proc = subprocess.Popen(
-            args, cwd=cwd, stdin=subprocess.DEVNULL,
+            args, cwd=cwd, env=_with_loopback_no_proxy(os.environ), stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", start_new_session=True,
         )
     try:
@@ -655,7 +722,7 @@ def _boot(run: _Run) -> None:
     spec, lane = run.spec, run.spec.lane
     _require_budget(spec)
     parts = urlsplit(lane.base_url)
-    loopback = parts.hostname in ("127.0.0.1", "localhost", "::1")
+    loopback = parts.hostname in _LOOPBACK_HOSTS
     owner = spec.startup_dir / "owner"
 
     def answer(pgid: int, budget: float) -> tuple[bool, bool]:
@@ -690,8 +757,8 @@ def _boot(run: _Run) -> None:
     with log_path.open("wb") as log, run.defer_sigterm():
         _require_budget(spec)
         proc = run.boot_proc = subprocess.Popen(
-            ["sh", "-c", lane.boot], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            ["sh", "-c", lane.boot], cwd=spec.worktree_dir, env=_with_loopback_no_proxy(os.environ),
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
         run.reach("boot")
     run.current_stage = "ready"
@@ -775,11 +842,559 @@ def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
                           run.recovery_attempts, tuple(run.posted), detail, run.instance_reused, run.doctor_failed)
 
 
+def _factory_lane_config() -> QaLane:
+    config, findings = load_factory_md(ROOT / "factory.md")
+    if config is None or config.qa is None or config.qa.lane is None:
+        raise ValueError(f"factory.md missing qa.lane: {findings}")
+    return config.qa.lane
+
+
+def anchor_facts(
+    collector_root: str = "https://uploads.rehearsal.invalid", *, lane_config: QaLane | None = None,
+    commit: str | None = None, verify: Any = _UNSET, run_id: str | None = None,
+    lane: int | None = None, attempt: int | None = None,
+) -> LaneFacts:
+    from tests.regenerate_brief_snapshots import QA_FACTS
+
+    endpoint = "https://" + collector_root.removeprefix("http://") if collector_root.startswith("http://") else collector_root
+    scenarios = tuple(replace(s, pack="demo") for s in QA_FACTS.scenarios)
+    rid = QA_FACTS.run_id if run_id is None else run_id
+    lno = QA_FACTS.lane if lane is None else lane
+    att = QA_FACTS.attempt if attempt is None else attempt
+    storage = S3Storage(bucket=REHEARSAL_BUCKET, region="us-east-1", endpoint=endpoint,
+                        access_key_id="AKIDREHEARSAL", secret_key="rehearsal", now=lambda: _ANCHOR_NOW)
+    links = links_for_lane(rid, lno, pack_ids(scenarios), 1800, storage=storage, repo=QA_FACTS.repo,
+                           scenario_ids=(s.id for s in scenarios), include_startup=True)
+    return replace(
+        QA_FACTS, run_id=rid, lane=lno, attempt=att, commit=QA_FACTS.commit if commit is None else commit,
+        scenarios=scenarios, lane_config=_factory_lane_config() if lane_config is None else lane_config,
+        verify=QA_FACTS.verify if verify is _UNSET else verify, links=links,
+    )
+
+
+def render_candidate_brief(
+    facts: LaneFacts, runner: str, *, spec_path: Path | str, script: Path | str = "scripts/qa_startup_rehearsal.py",
+) -> str:
+    baseline = render_qa_brief(facts, runner)
+    start = baseline.index("\n## Exact commit\n")
+    end = baseline.index("\n\n## Driving\n", start)
+    invocation = f"python3 {shlex.quote(str(script))} startup --spec {shlex.quote(str(spec_path))}"
+    paragraphs = [
+        "## Startup\n"
+        "Run this single command from your clone before the first scenario. It checks out the exact "
+        "commit into the second worktree, boots or reuses the owned lane instance, runs the project "
+        "doctor with at most one recovery, and posts startup receipts:",
+        fenced(invocation),
+        "If the command exits non-zero or prints `BLOCKED failure_class=setup`, stop and report "
+        "`BLOCKED` with its output. A startup or health-check failure is a setup failure, not an app "
+        "failure: drive no scenario, mark each scenario `inconclusive`, and go straight to Hand-over.",
+        "Run the same startup command again to recheck health after any scenario fails. "
+        "Never drive an instance that has not passed its health check.",
+    ]
+    if facts.verify is not None:
+        paragraphs.append(
+            f"Before the first scenario, after the startup command above succeeds, run the verify skill "
+            f"`{facts.verify}` doctor: find the skill as Driving says, read its doctor steps, and run "
+            "them separately from the startup command. The health check passes only when both pass "
+            "(if the skill is missing or names no doctor, the startup command above suffices); if the "
+            "verify-skill doctor fails, stop and report `BLOCKED` with its output, drive no scenario, "
+            "and mark each scenario `inconclusive`."
+        )
+    return baseline[:start] + "\n" + "\n\n".join(paragraphs) + baseline[end:]
+
+
+_MISSING_COMMIT = "a" * 40
+_INTEGRATION_CONCERNS = (
+    "Live integration needs a pre-staged startup spec file in the cloud sandbox before agent launch.",
+    "Live integration needs S3-field multipart form POSTs in the candidate entry point rather than /receipt/<phase> path posts.",
+    "Any separate verify-skill doctor must remain mandatory before scenario work.",
+    "On healthy reuse, the candidate idempotently re-posts checkout-start, checkout, and doctor-passed to the same S3 keys without re-posting boot or ready.",
+)
+_SIZE_NOTE = (
+    "Startup byte and line figures describe rendered prompt size only; "
+    "they establish no causal claim and support no provider-reliability inference."
+)
+
+
+@dataclass(frozen=True)
+class ArmResult:
+    ready: bool
+    head: str | None
+    accepted_phases: tuple[str, ...]
+    launches: int
+    stranger_alive: bool | None
+    setup_line: str | None = None
+
+
+@dataclass(frozen=True)
+class CaseParity:
+    case: str
+    runner: str
+    baseline: ArmResult
+    candidate: ArmResult
+    diffs: tuple[str, ...]
+
+    @property
+    def match(self) -> bool:
+        return not self.diffs
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "match": self.match}
+
+
+@dataclass(frozen=True)
+class TemplateSizes:
+    runner: str
+    baseline_startup_bytes: int
+    baseline_startup_lines: int
+    baseline_boot_bytes: int
+    baseline_boot_lines: int
+    baseline_brief_bytes: int
+    candidate_startup_bytes: int
+    candidate_startup_lines: int
+    candidate_brief_bytes: int
+
+
+@dataclass(frozen=True)
+class ComparisonReport:
+    recommendation: Literal["go", "no-go"]
+    parities: tuple[CaseParity, ...]
+    diffs: tuple[dict[str, Any], ...]
+    sizes: tuple[TemplateSizes, ...]
+    integration_concerns: tuple[str, ...]
+    size_note: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "recommendation": self.recommendation, "diffs": list(self.diffs),
+            "sizes": [asdict(item) for item in self.sizes],
+            "parities": [item.to_dict() for item in self.parities],
+            "integration_concerns": list(self.integration_concerns), "size_note": self.size_note,
+        }
+
+
+@dataclass(frozen=True)
+class ComparisonCase:
+    name: str
+    revision: Literal["target", "missing"] = "target"
+    runs: int = 1
+    stranger: bool = False
+    long_running: bool = False
+    boot: str = "echo $$ >> launches"
+    doctor: tuple[str, ...] = ("true",)
+    recover: str | None = None
+    expected_ready: bool = True
+    expected_phases: tuple[str, ...] = _FULL_PHASES
+    expected_launches: int = 1
+    expected_stranger_alive: bool | None = None
+    expected_setup_stage: str | None = None
+
+    def lane_config(self, port: int) -> QaLane:
+        server = f"echo $$ >> launches; exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
+        if self.long_running:
+            url = f"http://127.0.0.1:{port}/version"
+            return QaLane(boot=server, base_url=url, doctor=(f"curl -fsS -o /dev/null {shlex.quote(url)}",), recover=self.recover)
+        boot = server if self.stranger else self.boot
+        return QaLane(boot=boot, base_url=f"http://127.0.0.1:{port}/", doctor=self.doctor, recover=self.recover)
+
+
+CASES: Mapping[str, ComparisonCase] = MappingProxyType({
+    case.name: case for case in (
+        ComparisonCase("exact-revision", doctor=("test -f version",)),
+        ComparisonCase("long-running", long_running=True),
+        ComparisonCase("finite", boot="echo $$ >> launches; touch built", doctor=("test -f built",)),
+        ComparisonCase("reuse", long_running=True, runs=2),
+        ComparisonCase(
+            "stranger", stranger=True, expected_ready=False,
+            expected_phases=("checkout-start", "checkout"), expected_launches=0,
+            expected_stranger_alive=True, expected_setup_stage="boot",
+        ),
+        ComparisonCase(
+            "doctor-recovers", doctor=("test -f healed",), recover="touch healed; echo r >> recovered",
+            expected_phases=("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed"),
+        ),
+        ComparisonCase(
+            "doctor-blocked", doctor=("echo sick; false",), recover=None, expected_ready=False,
+            expected_phases=("checkout-start", "checkout", "boot", "ready", "doctor-failed"),
+            expected_launches=2, expected_setup_stage="doctor",
+        ),
+        ComparisonCase(
+            "missing-revision", revision="missing", expected_ready=False,
+            expected_phases=("checkout-start",), expected_launches=0, expected_setup_stage="checkout",
+        ),
+    )
+})
+
+
+def _sections(brief: str) -> dict[str, str]:
+    return {part.split("\n", 1)[0]: part for part in brief.split("\n## ")[1:]}
+
+
+def _fenced_blocks(section: str) -> list[str]:
+    return [m.group(2) for m in re.finditer(r"\n(`{4,})\n(.*?)\n\1", section, re.S)]
+
+
+def _find_block(blocks: Sequence[str], predicate) -> str | None:
+    matches = [block for block in blocks if predicate(block)]
+    if len(matches) > 1:
+        raise ValueError(f"expected at most one matching fenced block, found {len(matches)}")
+    return matches[0] if matches else None
+
+
+def _git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    return _with_loopback_no_proxy({
+        **(os.environ if base_env is None else base_env),
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "QA", "GIT_AUTHOR_EMAIL": "qa@example.invalid",
+        "GIT_COMMITTER_NAME": "QA", "GIT_COMMITTER_EMAIL": "qa@example.invalid",
+    })
+
+
+def _run_git(cwd: Path, env: Mapping[str, str], *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    proc.check_returncode()
+    return proc.stdout.strip()
+
+
+def _make_disposable_repo(root: Path, env: Mapping[str, str]) -> tuple[Path, str]:
+    origin, clone = root / "origin", root / "clone"
+    for repo in (origin, clone):
+        repo.mkdir(parents=True)
+        _run_git(repo, env, "init", "-b", "main")
+    _run_git(origin, env, "commit", "--allow-empty", "-m", "base")
+    _run_git(clone, env, "remote", "add", "origin", origin.as_uri())
+    _run_git(clone, env, "fetch", "origin", "main")
+    _run_git(clone, env, "checkout", "-b", "base", "FETCH_HEAD")
+    (origin / "version").write_text("target", encoding="utf-8")
+    _run_git(origin, env, "add", "version")
+    _run_git(origin, env, "commit", "-m", "target")
+    target = _run_git(origin, env, "rev-parse", "HEAD")
+    _run_git(origin, env, "commit", "--allow-empty", "-m", "later")
+    return clone, target
+
+
+def _git_head(worktree: Path, env: Mapping[str, str]) -> str | None:
+    if not worktree.exists():
+        return None
+    proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree, env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=10)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _count_launches(worktree: Path) -> int:
+    log = worktree / "launches"
+    return len([line for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]) if log.exists() else 0
+
+
+def _canonical_phases(observed: Sequence[ObservedReceipt]) -> tuple[str, ...]:
+    accepted = {receipt.phase for receipt in observed if receipt.accepted}
+    return tuple(phase for phase in STARTUP_PHASES if phase in accepted)
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@contextmanager
+def _stranger_server(port: int):
+    class QuietOkHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), QuietOkHandler)
+    thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def _cleanup_owned_group(startup_dir: Path, expected_identity: str) -> None:
+    owner = startup_dir / "owner"
+    recorded = owner.read_text(encoding="utf-8").splitlines() if owner.exists() else []
+    if len(recorded) == 2 and recorded[0] == expected_identity and recorded[1].isdigit():
+        _stop(int(recorded[1]))
+        owner.unlink(missing_ok=True)
+
+
+def _curl_form_file(path: str) -> str:
+    escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+    return shlex.quote(f'file=@"{escaped}"')
+
+
+def _rewrite_shell_block(block: str, replacements: Mapping[str, str]) -> str:
+    if not replacements:
+        return block
+    alternation = "|".join(re.escape(old) for old in sorted(replacements, key=len, reverse=True))
+    pattern = re.compile(rf"file=@({alternation})([^\s'\"]*)|({alternation})")
+
+    def replace_match(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return _curl_form_file(replacements[match.group(1)] + match.group(2))
+        return shlex.quote(replacements[match.group(3)])
+
+    return pattern.sub(replace_match, block)
+
+
+def _run_shell_block(
+    block: str, cwd: Path, replacements: Mapping[str, str], *, env: Mapping[str, str],
+    errexit: bool = True, timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", *(["-e"] if errexit else []), "-c", _rewrite_shell_block(block, replacements)], cwd=cwd, env=env,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def run_baseline(
+    facts: LaneFacts, runner: str, clone: Path, root: Path, env: Mapping[str, str] | None = None, *,
+    collector: FakeUploadCollector | None = None, collector_root: str | None = None,
+    runs: int = 1, stranger_url: str | None = None,
+) -> ArmResult:
+    clone, root = clone.resolve(), root.resolve()
+    run_env = _git_env(env)
+    parts = _sections(render_qa_brief(facts, runner))
+    commit_block = _find_block(_fenced_blocks(parts["Exact commit"]), lambda b: "git worktree add" in b)
+    boot_block = _find_block(_fenced_blocks(parts["Boot"]), lambda b: facts.lane_config.boot in b)
+    health_blocks = _fenced_blocks(parts["Health check"])
+    doctor_block = _find_block(health_blocks, lambda b: b == "\n".join(facts.lane_config.doctor)) if facts.lane_config.doctor else None
+    recover_block = _find_block(health_blocks, lambda b: b == facts.lane_config.recover) if facts.lane_config.recover is not None else None
+    doctor_passed = _find_block(health_blocks, lambda b: "/doctor-passed.json" in b)
+    doctor_failed = _find_block(health_blocks, lambda b: "/doctor-failed.json" in b)
+    if commit_block is None or boot_block is None:
+        raise ValueError("baseline brief missing Exact commit or Boot block")
+
+    worktree, swarm = root / "worktree", root / "swarm"
+    startup_dir = swarm / f"startup-{facts.lane}"
+    replacements = {WORKTREE: str(worktree), f"/tmp/swarm-{facts.pr}": str(swarm)}
+    effective_root = collector.root if collector is not None else collector_root
+    if facts.links.startup and effective_root is not None:
+        bucket = collector.bucket if collector is not None else REHEARSAL_BUCKET
+        replacements[facts.links.startup[0].link.url] = f"{effective_root.rstrip('/')}/{bucket}"
+
+    def check_doctor() -> bool:
+        if doctor_block is not None:
+            return _run_shell_block(doctor_block, worktree, replacements, env=run_env).returncode == 0
+        return _probe(facts.lane_config.base_url, 5.0)[0]
+
+    def post_once(block: str | None, filename: str) -> None:
+        if block is not None and not (startup_dir / filename).exists():
+            _run_shell_block(block, worktree, replacements, env=run_env, errexit=False)
+
+    start_idx, ready = len(collector.observed()) if collector is not None else 0, False
+    for _ in range(runs):
+        ready = False
+        if (not worktree.exists() or _git_head(worktree, run_env) != facts.commit) and (
+            _run_shell_block(commit_block, clone, replacements, env=run_env).returncode != 0
+        ):
+            break
+        if _run_shell_block(boot_block, worktree, replacements, env=run_env).returncode != 0:
+            break
+        if check_doctor():
+            post_once(doctor_passed, "doctor-passed.json")
+            ready = True
+            continue
+        post_once(doctor_failed, "doctor-failed.json")
+        if recover_block is not None:
+            _run_shell_block(recover_block, worktree, replacements, env=run_env, errexit=False)
+        elif _run_shell_block(boot_block, worktree, replacements, env=run_env).returncode != 0:
+            break
+        if check_doctor():
+            post_once(doctor_passed, "doctor-passed.json")
+            ready = True
+        else:
+            break
+
+    accepted = _canonical_phases(collector.observed()[start_idx:]) if collector is not None else ()
+    stranger_alive = _probe(stranger_url, 5.0)[0] if stranger_url is not None else None
+    return ArmResult(ready, _git_head(worktree, run_env), accepted, _count_launches(worktree), stranger_alive)
+
+
+def run_candidate(
+    facts: LaneFacts, runner: str, clone: Path, root: Path, env: Mapping[str, str] | None = None, *,
+    collector: FakeUploadCollector, runs: int = 1, stranger_url: str | None = None,
+) -> ArmResult:
+    clone, root = clone.resolve(), root.resolve()
+    run_env = _git_env(env)
+    root.mkdir(parents=True, exist_ok=True)
+    worktree, startup_dir, spec_path = root / "worktree", root / "startup", root / "startup-spec.json"
+    spec_path.write_text(json.dumps({
+        "clone_dir": str(clone), "commit": facts.commit, "worktree_dir": str(worktree),
+        "startup_dir": str(startup_dir), "run_id": facts.run_id, "lane_no": facts.lane, "attempt": facts.attempt,
+        "receipt_urls": collector.urls(), "deadline_epoch": time.time() + HANDOVER_RESERVE_SECONDS + BOOT_WAIT_SECONDS,
+        "lane": {"boot": facts.lane_config.boot, "base_url": facts.lane_config.base_url,
+                 "doctor": list(facts.lane_config.doctor), "recover": facts.lane_config.recover},
+    }), encoding="utf-8")
+
+    brief = render_candidate_brief(facts, runner, spec_path=spec_path, script=Path(__file__).resolve())
+    blocks = _fenced_blocks(_sections(brief)["Startup"])
+    if len(blocks) != 1 or "\n" in blocks[0]:
+        raise ValueError("candidate brief must contain exactly one single-line startup invocation")
+    argv = shlex.split(blocks[0])
+    if argv and argv[0] == "python3":
+        argv[0] = sys.executable
+
+    start_idx, ready, setup_line = len(collector.observed()), False, None
+    for _ in range(runs):
+        proc = subprocess.run(argv, cwd=clone, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        ready = proc.returncode == 0
+        if not ready:
+            setup_line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("BLOCKED failure_class=setup")), None)
+            break
+        setup_line = None
+
+    accepted = _canonical_phases(collector.observed()[start_idx:])
+    stranger_alive = _probe(stranger_url, 5.0)[0] if stranger_url is not None else None
+    return ArmResult(ready, _git_head(worktree, run_env), accepted, _count_launches(worktree), stranger_alive, setup_line)
+
+
+def _expected_diffs(
+    case: ComparisonCase, baseline: ArmResult, candidate: ArmResult, *, expected_head: str | None | object = _UNSET,
+) -> list[str]:
+    diffs: list[str] = []
+    for name, arm in (("baseline", baseline), ("candidate", candidate)):
+        if arm.ready != case.expected_ready:
+            diffs.append(f"{name}.ready: expected {case.expected_ready!r}, got {arm.ready!r}")
+        if expected_head is not _UNSET:
+            if arm.head != expected_head:
+                diffs.append(f"{name}.head: expected {expected_head!r}, got {arm.head!r}")
+        elif case.revision == "missing":
+            if arm.head is not None:
+                diffs.append(f"{name}.head: expected None, got {arm.head!r}")
+        elif not (isinstance(arm.head, str) and _SHA_RE.fullmatch(arm.head)):
+            diffs.append(f"{name}.head: expected 40-char commit SHA, got {arm.head!r}")
+        if arm.accepted_phases != case.expected_phases:
+            diffs.append(f"{name}.accepted_phases: expected {case.expected_phases!r}, got {arm.accepted_phases!r}")
+        if arm.launches != case.expected_launches:
+            diffs.append(f"{name}.launches: expected {case.expected_launches!r}, got {arm.launches!r}")
+        if arm.stranger_alive != case.expected_stranger_alive:
+            diffs.append(f"{name}.stranger_alive: expected {case.expected_stranger_alive!r}, got {arm.stranger_alive!r}")
+    if case.expected_setup_stage is not None:
+        prefix = f"BLOCKED failure_class=setup stage={case.expected_setup_stage}:"
+        if not (candidate.setup_line and candidate.setup_line.startswith(prefix)):
+            diffs.append(f"setup_line: expected prefix {prefix!r}, got {candidate.setup_line!r}")
+    elif candidate.setup_line is not None:
+        diffs.append(f"setup_line: candidate ready with unexpected setup line ({candidate.setup_line!r})")
+    return diffs
+
+
+def _parity_diffs(
+    baseline: ArmResult, candidate: ArmResult, *,
+    case: ComparisonCase | None = None, expected_head: str | None | object = _UNSET,
+) -> tuple[str, ...]:
+    diffs = [
+        f"{attr}: baseline={getattr(baseline, attr)!r} != candidate={getattr(candidate, attr)!r}"
+        for attr in ("ready", "head", "accepted_phases", "launches", "stranger_alive")
+        if getattr(baseline, attr) != getattr(candidate, attr)
+    ]
+    if case is not None:
+        diffs.extend(_expected_diffs(case, baseline, candidate, expected_head=expected_head))
+    elif not candidate.ready and not (candidate.setup_line and candidate.setup_line.startswith("BLOCKED failure_class=setup ")):
+        diffs.append(f"setup_line: candidate blocked without explicit setup line ({candidate.setup_line!r})")
+    elif candidate.ready and candidate.setup_line is not None:
+        diffs.append(f"setup_line: candidate ready with unexpected setup line ({candidate.setup_line!r})")
+    return tuple(diffs)
+
+
+def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) -> CaseParity:
+    if case_name not in CASES:
+        raise ValueError(f"unknown comparison case: {case_name}")
+    if runner not in CLOUD_RUNNERS:
+        raise ValueError(f"unknown cloud QA runner: {runner}")
+    case, env = CASES[case_name], _git_env()
+
+    with ExitStack() as stack:
+        raw_root = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"qa-compare-{case_name}-")) if work_root is None else work_root
+        root = Path(raw_root).resolve()
+        clone, target = _make_disposable_repo(root, env)
+        commit, port = _MISSING_COMMIT if case.revision == "missing" else target, _free_port()
+        lane = case.lane_config(port)
+        stranger_url = f"http://127.0.0.1:{port}/" if case.stranger else None
+        if case.stranger:
+            stack.enter_context(_stranger_server(port))
+
+        from tests.regenerate_brief_snapshots import QA_FACTS
+
+        collector = stack.enter_context(FakeUploadCollector(QA_FACTS.run_id, QA_FACTS.lane, QA_FACTS.attempt, commit))
+        facts = anchor_facts(collector.root, lane_config=lane, commit=commit)
+        identity = f"{facts.run_id} {facts.lane} {facts.attempt} {commit}"
+
+        base_root, cand_root = root / "baseline", root / "candidate"
+        try:
+            baseline = run_baseline(facts, runner, clone, base_root, env, collector=collector, runs=case.runs, stranger_url=stranger_url)
+        finally:
+            _cleanup_owned_group(base_root / "swarm" / f"startup-{facts.lane}", identity)
+        try:
+            candidate = run_candidate(facts, runner, clone, cand_root, env, collector=collector, runs=case.runs, stranger_url=stranger_url)
+        finally:
+            _cleanup_owned_group(cand_root / "startup", identity)
+
+    expected_head = None if case.revision == "missing" else target
+    return CaseParity(case_name, runner, baseline, candidate, _parity_diffs(baseline, candidate, case=case, expected_head=expected_head))
+
+
+def measure_sizes(runners: Sequence[str] = CLOUD_RUNNERS) -> tuple[TemplateSizes, ...]:
+    facts, spec_path = anchor_facts("https://uploads.rehearsal.invalid"), Path("/tmp/qa-startup/spec.json")
+    sizes = []
+    for runner in runners:
+        baseline = render_qa_brief(facts, runner)
+        candidate = render_candidate_brief(facts, runner, spec_path=spec_path)
+        base_startup = baseline[baseline.index("## Exact commit\n"):baseline.index("\n\n## Driving\n")]
+        boot_block = _fenced_blocks(_sections(baseline)["Boot"])[0]
+        cand_startup = candidate[candidate.index("## Startup\n"):candidate.index("\n\n## Driving\n")]
+        sizes.append(TemplateSizes(
+            runner, len(base_startup.encode()), len(base_startup.splitlines()),
+            len(boot_block.encode()), len(boot_block.splitlines()), len(baseline.encode()),
+            len(cand_startup.encode()), len(cand_startup.splitlines()), len(candidate.encode()),
+        ))
+    return tuple(sizes)
+
+
+def build_comparison_report(parities: Sequence[CaseParity], sizes: Sequence[TemplateSizes]) -> ComparisonReport:
+    checked: list[CaseParity] = []
+    for p in parities:
+        if p.diffs:
+            checked.append(p)
+            continue
+        case = CASES.get(p.case)
+        extra = (f"case: unknown comparison case {p.case!r}",) if case is None else _parity_diffs(p.baseline, p.candidate, case=case)
+        checked.append(replace(p, diffs=extra) if extra else p)
+    diffs = tuple({"case": p.case, "runner": p.runner, "diffs": list(p.diffs)} for p in checked if not p.match)
+    recommendation: Literal["go", "no-go"] = "go" if checked and not diffs else "no-go"
+    return ComparisonReport(recommendation, tuple(checked), diffs, tuple(sizes), _INTEGRATION_CONCERNS, _SIZE_NOTE)
+
+
+def compare(runners: Sequence[str] = CLOUD_RUNNERS, cases: Sequence[str] | None = None) -> ComparisonReport:
+    selected = tuple(CASES) if cases is None else tuple(cases)
+    parities = tuple(compare_case(case_name, runner) for case_name in selected for runner in runners)
+    return build_comparison_report(parities, measure_sizes(runners))
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["startup"])
-    parser.add_argument("--spec", required=True, type=Path)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("startup").add_argument("--spec", required=True, type=Path)
+    compare_parser = subparsers.add_parser("compare")
+    compare_parser.add_argument("--runners", nargs="+", default=list(CLOUD_RUNNERS), choices=list(CLOUD_RUNNERS))
+    compare_parser.add_argument("--cases", nargs="+", default=list(CASES), choices=list(CASES))
+
     args = parser.parse_args(argv)
+    if args.command == "compare":
+        report = compare(runners=args.runners, cases=args.cases)
+        print(json.dumps(report.to_dict(), indent=2))
+        return 0 if report.recommendation == "go" else 1
+
     try:
         spec = StartupSpec.load(args.spec)
     except (ValueError, OSError) as exc:
