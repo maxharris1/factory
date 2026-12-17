@@ -399,6 +399,52 @@ def test_launch_omits_model_when_unset(tmp_path: Path) -> None:
         assert "env" not in req.json_body
 
 
+def test_launch_sends_model_params_unchanged(tmp_path: Path) -> None:
+    params = (("thinking", "enabled"), ("b", "2"), ("a", "1"))
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        runner.launch(_lane(model_params=params))
+        [req] = _launch_posts(fake)
+        assert req.json_body == {
+            "prompt": {"text": BRIEF},
+            "repos": [{"url": "https://github.com/maxharris1/factory", "startingRef": "main"}],
+            "autoCreatePR": False,
+            "model": {
+                "id": "composer-2",
+                "params": [
+                    {"id": "thinking", "value": "enabled"},
+                    {"id": "b", "value": "2"},
+                    {"id": "a", "value": "1"},
+                ],
+            },
+        }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"model": None, "model_params": (("effort", "high"),)},
+        {"model": "", "model_params": (("effort", "high"),)},
+        {"model_params": (("eff ort", "high"),)},
+        {"model_params": (("effort\n", "high"),)},
+        {"model_params": (("effort", 'hi"gh'),)},
+        {"model_params": (("effort", "high\r\nX-Evil: 1"),)},
+        {"model_params": (("", "high"),)},
+        {"model_params": (("-effort", "high"),)},
+        {"model_params": (("effort", "a" * 65),)},
+        {"model_params": (("effort",),)},
+        {"model_params": (("effort", "high", "extra"),)},
+        {"model_params": (("effort", 3),)},
+    ],
+)
+def test_launch_refuses_unsafe_or_orphan_model_params(tmp_path: Path, overrides: dict[str, Any]) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        with pytest.raises(LaunchFailed):
+            runner.launch(_lane(**overrides))
+        assert _launch_posts(fake) == []
+
+
 def test_launch_replays_a_lane_id(tmp_path: Path) -> None:
     with CursorApiFake() as fake:
         runner = _make_runner(fake.base_url, work_root=tmp_path)
