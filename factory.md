@@ -33,7 +33,7 @@ qa:
   enabled: true
   gate: block
   visual_hold: false
-  runners: [claude-cloud, cursor-cloud]
+  runners: [cursor-cloud, claude-cloud]
   claude_cloud:
     environment: factory-qa
   cursor_cloud:
