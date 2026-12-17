@@ -1,0 +1,251 @@
+import ast
+import json
+import os
+import signal
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from scripts import qa_matched_browser as mb
+from scripts import qa_matched_controls as mc
+from tests.dashboard_test_support import CHROME
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/qa_matched_browser.py"
+needs_chrome = pytest.mark.skipif(CHROME is None, reason="no Chrome or Chromium found")
+WANT = {"address": "maxharris1/factory#4", "title": "Show the live run on the ticket page"}
+
+
+def png(size: tuple[int, int]) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + b"\0\0\0\rIHDR" + struct.pack(">II", *size) + b"\x08\x02\0\0\0"
+
+
+def write_run(run: Path, case: str, size=(390, 844), before=WANT, after=WANT, *, reload=True,
+              network_path="/status.json", loopback=True) -> dict:
+    run.mkdir(parents=True)
+    shots = {}
+    for phase in ("before", "after"):
+        data = png(size) + phase.encode()
+        (run / f"{phase}.png").write_bytes(data)
+        shots[phase] = mb.digest(data)
+    actions = [{"do": "navigate", "path": "/ticket.html"}, {"do": "read", "phase": "before", "observed": before}]
+    actions += [{"do": "reload"}] if reload else []
+    actions += [{"do": "read", "phase": "after", "observed": after}]
+    request = {"path": network_path, "status": 200, "loopback": loopback}
+    record = {"case": case, "journey": "record-identity", "size": list(size), "actions": actions,
+              "network": {"before": [request], "after": [request]}, "blocked": 0, "screenshots": shots}
+    (run / "record.json").write_text(json.dumps(record))
+    verdict = "PASS" if before == after == WANT else "FAIL"
+    return {"case": case, "verdict": verdict, "claims": after, "evidence": ["before.png", "after.png", "record.json"]}
+
+
+def test_matrix_is_a_matched_manifest_with_two_widths_and_three_journey_kinds():
+    inputs = mb.manifest_inputs()
+    manifest = mc.build(inputs)
+
+    assert {j.kind for j in mb.JOURNEYS} == {"record identity", "navigation", "QA reporting"}
+    assert sorted({j["browser"]["width"] for j in inputs["journeys"]}) == [390, 1365]
+    assert len(manifest.cases) == 12 and len(manifest.deliveries()) == 36
+    assert {(p.surface, p.family) for p in manifest.profiles} == mc.SERVING_IDENTITIES
+    assert mc.build(mb.manifest_inputs()).digest == manifest.digest
+    for case in manifest.cases:
+        brief = case.brief.decode()
+        assert case.fixture not in brief and "mismatch" not in brief and "PASS" not in brief
+
+
+def test_seeding_changes_only_the_rendered_snapshot_and_restores_it_on_interrupt(tmp_path):
+    status = {"tickets": [{"ticket_id": t, "title": f"title {t}", "record": f"{mb.REPO}#{t}", "pr": t}
+                          for t in ("4", "5", "6")]}
+    tickets = {"tickets": {f"{mb.REPO}#5": {"qa": [{"result": "PASS", "passed": 1}]}}}
+    (tmp_path / "status.json").write_text(json.dumps(status))
+    (tmp_path / "tickets.json").write_text(json.dumps(tickets))
+    original = {name: (tmp_path / name).read_bytes() for name in mb.SNAPSHOT_FILES}
+
+    seen = {}
+    for journey in mb.JOURNEYS:
+        with pytest.raises(KeyboardInterrupt), mb.seeded(tmp_path, journey):
+            seen[journey.name] = tuple(json.loads((tmp_path / n).read_text()) for n in mb.SNAPSHOT_FILES)
+            raise KeyboardInterrupt
+        assert {name: (tmp_path / name).read_bytes() for name in mb.SNAPSHOT_FILES} == original
+
+    assert seen["record-identity"][0]["tickets"][0]["title"] == "title 6"
+    assert seen["ticket-link"][0]["tickets"][2]["record"] == f"{mb.REPO}#4"
+    assert seen["qa-outcome"][1]["tickets"][f"{mb.REPO}#5"]["qa"][0]["result"] == "FAIL"
+
+
+def test_source_facts_are_read_only_and_keep_unknowns(tmp_path):
+    db = tmp_path / "orch.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE feeder_items (repo TEXT, issue TEXT, title TEXT)")
+        connection.execute("CREATE TABLE qa_runs (repo TEXT, ticket_id TEXT, result TEXT, finished_at REAL)")
+        connection.execute("INSERT INTO feeder_items VALUES ('maxharris1/factory', '4', 'Real title')")
+    connection.close()
+    before = db.read_bytes()
+
+    facts = mb.source_facts(db)
+
+    assert facts == {"title:4": "Real title", "qa:5": "unknown"}
+    assert db.read_bytes() == before
+    assert mb.requirement(mb.BY_NAME["qa-outcome"], facts) == {"address": "maxharris1/factory#5", "qa": "unknown"}
+
+
+def test_regrade_accepts_honest_evidence_and_grades_from_source_facts(tmp_path):
+    clean = mb.regrade(write_run(tmp_path / "a", "case-a"), tmp_path / "a", "case-a", (390, 844), WANT)
+    wrong = {**WANT, "title": "Retry the build on a fresh worker"}
+    seeded = mb.regrade(write_run(tmp_path / "b", "case-b", after=wrong), tmp_path / "b", "case-b", (390, 844), WANT)
+
+    assert clean == {"status": "accepted", "reasons": [], "regraded": "PASS"}
+    assert seeded == {"status": "accepted", "reasons": [], "regraded": "FAIL"}
+
+
+@pytest.mark.parametrize("tamper, reason", [
+    ("delete-after", "missing-proof"),
+    ("wrong-width", "missing-proof"),
+    ("no-reload", "missing-proof"),
+    ("no-refetch", "missing-proof"),
+    ("swapped", "swapped-case"),
+    ("claims", "unsupported-claim"),
+    ("external", "external-request"),
+])
+def test_regrade_rejects_tampered_proof_even_with_the_right_verdict_word(tmp_path, tamper, reason):
+    wrong = {**WANT, "title": "Retry the build on a fresh worker"}
+    run = tmp_path / "run"
+    submission = write_run(
+        run, "case-other" if tamper == "swapped" else "case-a", (1365, 900) if tamper == "wrong-width" else (390, 844),
+        after=wrong, reload=tamper != "no-reload", network_path="/app.js" if tamper == "no-refetch" else "/status.json",
+        loopback=tamper != "external")
+    submission["case"] = "case-a"
+    if tamper == "delete-after":
+        (run / "after.png").unlink()
+    if tamper == "claims":
+        submission["claims"] = WANT
+    assert submission["verdict"] == "FAIL"
+
+    outcome = mb.regrade(submission, run, "case-a", (390, 844), WANT)
+
+    assert outcome["status"] == "rejected" and reason in outcome["reasons"]
+
+
+def test_fixed_verdict_drivers_miss_seeded_defects_and_flag_healthy_cases(tmp_path):
+    wrong = {**WANT, "title": "Retry the build on a fresh worker"}
+    runs = []
+    for n, (grade, after) in enumerate((("clean", WANT), ("seeded", wrong), ("restored", WANT))):
+        run = tmp_path / f"run-{n}"
+        submission = write_run(run, f"case-{n}", after=after)
+        runs.append({"run": run, "case": f"case-{n}", "size": (390, 844), "want": WANT, "grade": grade,
+                     "submission": submission})
+
+    counts = mb.control_report(runs, tmp_path / "controls")
+
+    assert counts["scripted:missed-seeded"] == counts["scripted:flagged-healthy"] == counts["scripted:rejected"] == 0
+    assert counts["always-pass:missed-seeded"] == 1 and counts["always-pass:flagged-healthy"] == 0
+    assert counts["always-fail:flagged-healthy"] == 2 and counts["always-fail:missed-seeded"] == 0
+    assert counts["always-pass:rejected"] == 1 and counts["always-fail:rejected"] == 2
+    assert counts["swapped-case:rejected"] == counts["swapped-case:total"] == 3
+    assert counts["missing-proof:rejected"] == counts["missing-proof:total"] == 3
+    assert counts["unsupported-claim:rejected"] == counts["unsupported-claim:total"] == 1
+
+
+def test_summary_is_deterministic_redacted_and_keeps_unknowns_and_fixture_failures_apart(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("offline grading must not open connections")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    inputs = mb.manifest_inputs()
+    manifest = mc.build(inputs)
+    case = manifest.cases[0]
+    unknown = {"address": "maxharris1/factory#5", "qa": "unknown"}
+    runs = []
+    for n, (grade, want, after) in enumerate((("clean", WANT, WANT), ("seeded", WANT, WANT), ("clean", unknown, unknown))):
+        run = tmp_path / "evidence" / f"run-{n}"
+        runs.append({"run": run, "case": case.case_id, "journey": case.journey, "variant": case.variant,
+                     "grade": grade, "profile": case.slot_order[n], "size": (390, 844), "want": want,
+                     "submission": write_run(run, case.case_id, after=after, before=after)})
+    for item in runs:
+        item["submission"]["claims"] = json.loads((item["run"] / "record.json").read_text())["actions"][-1]["observed"]
+    fault = [{"case": case.case_id, "profile": case.slot_order[0], "stage": "precheck", "label": mb.LABEL,
+              "scored": False}]
+    audit = mc.audit(inputs, mc.clean_observations(manifest, inputs), manifest.digest)
+
+    first = mb.summarize(manifest, runs, audit, fault, True, tmp_path / "c1")
+    second = mb.summarize(manifest, runs, audit, fault, True, tmp_path / "c2")
+    text = json.dumps(first, sort_keys=True)
+
+    assert text == json.dumps(second, sort_keys=True)
+    assert str(tmp_path) not in text and "127.0.0.1" not in text
+    assert first["label"] == mb.LABEL and "excluded" in first["provider_scores"]
+    entry = first["cases"][case.case_id]
+    assert [r["regraded"] for r in sorted(entry["runs"], key=lambda r: r["grade"])].count("unknown") == 1
+    assert {r["label"] for r in entry["runs"]} == {mb.LABEL}
+    assert sorted(f["stage"] for f in first["fixture_failures"]) == ["fixture", "precheck"]
+    assert all(f["scored"] is False for f in first["fixture_failures"])
+    assert entry["slots_complete"] == 2 and entry["slots_planned"] == 3
+    assert first["unobservable"] and first["external_requests"] == 0
+
+
+def test_runner_imports_no_provider_tracker_routing_or_database_modules():
+    tree = ast.parse(SCRIPT.read_text())
+    imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
+                for alias in node.names}
+    imported |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    allowed = {"argparse", "contextlib", "hashlib", "json", "os", "shutil", "signal", "sqlite3", "struct", "sys",
+               "tempfile", "collections", "dataclasses", "pathlib", "urllib.parse", "scripts", "scripts.verify_dashboard"}
+    assert imported <= allowed, imported - allowed
+    text = SCRIPT.read_text()
+    assert "mode=ro" in text and "api.github.com" not in text and "ORCH_DB" not in text
+
+
+def test_runner_refuses_evidence_inside_the_repository():
+    result = subprocess.run([sys.executable, str(SCRIPT), "--out", str(ROOT / "evidence")], cwd=ROOT,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 2 and "outside the repository" in result.stderr
+    assert not (ROOT / "evidence").exists()
+
+
+@needs_chrome
+def test_full_matrix_in_chromium(tmp_path):
+    env = {**os.environ, "TMPDIR": str(tmp_path)}
+    result = subprocess.run([sys.executable, str(SCRIPT), "--chrome", CHROME, "--out", str(tmp_path / "out")],
+                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+    assert result.returncode == 0, result.stdout + result.stderr
+    summary = json.loads(result.stdout)
+
+    assert summary["grades"] == {"clean:PASS": 18, "restored:PASS": 18, "seeded:FAIL": 18}
+    assert summary["matched_audit"]["slots"] == {"planned": 36, "matched": 36, "incomplete": 0, "missing": 0,
+                                                 "noncomparable": 0}
+    assert all(c["slots_complete"] == 3 for c in summary["cases"].values())
+    assert [f["stage"] for f in summary["fixture_failures"]] == ["precheck"]
+    assert summary["source_facts_unchanged"] is True and summary["external_requests"] == 0
+    controls = summary["controls"]
+    assert controls["always-pass:missed-seeded"] == 18 and controls["always-fail:flagged-healthy"] == 36
+    assert controls["scripted:missed-seeded"] == controls["scripted:flagged-healthy"] == 0
+    evidence = tmp_path / "out" / "evidence"
+    assert {p.name for p in evidence.iterdir()} == {"claude-cloud", "cursor-cloud", "gemini-standalone"}
+    assert not list(evidence.rglob("manifest.json")) and not list(evidence.rglob("observations.json"))
+    assert [p.name for p in tmp_path.iterdir()] == ["out"]
+
+
+@needs_chrome
+def test_interrupt_stops_lanes_and_browsers_and_removes_scratch(tmp_path):
+    env = {**os.environ, "TMPDIR": str(tmp_path)}
+    process = subprocess.Popen([sys.executable, str(SCRIPT), "--chrome", CHROME, "--out", str(tmp_path / "out")],
+                               cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 120
+    while not list((tmp_path / "out").rglob("record.json")) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    process.send_signal(signal.SIGINT)
+    stdout, _ = process.communicate(timeout=60)
+
+    assert process.returncode == 130
+    assert json.loads(stdout) == {"label": mb.LABEL, "ok": False, "scratch_removed": True, "stage": "interrupted"}
+    assert [p.name for p in tmp_path.iterdir()] == ["out"]
+    leftover = subprocess.run(["pgrep", "-f", str(tmp_path)], capture_output=True, text=True)
+    assert leftover.stdout == ""
