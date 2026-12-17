@@ -107,6 +107,12 @@ def git(path, *args):
     ).strip()
 
 
+LANE_OUTPUTS = "".join(f"/{name}\n" for name in (
+    "booted", "built", "checking", "child", "count", "go", "healed", "late", "launches", "leader", "once", "pid",
+    "recovered", "retried", "touched",
+))
+
+
 def make_repo(tmp_path):
     origin, clone = tmp_path / "origin", tmp_path / "clone"
     for repo in (origin, clone):
@@ -117,7 +123,8 @@ def make_repo(tmp_path):
     git(clone, "fetch", "origin", "main")
     git(clone, "checkout", "-b", "base", "FETCH_HEAD")
     (origin / "version").write_text("target")
-    git(origin, "add", "version")
+    (origin / ".gitignore").write_text(LANE_OUTPUTS)
+    git(origin, "add", "version", ".gitignore")
     git(origin, "commit", "-m", "target")
     target = git(origin, "rev-parse", "HEAD")
     git(origin, "commit", "--allow-empty", "-m", "later")
@@ -153,6 +160,76 @@ def test_checkout_exact_revision_ok_and_rerun_is_idempotent(tmp_path):
             assert git(spec.clone_dir, "rev-parse", "HEAD") == base
             assert json.loads((spec.startup_dir / "checkout.json").read_bytes())["commit"] == target
         assert [r.phase for r in collector.observed() if r.accepted] == list(FULL) * 2
+
+
+def unstaged(tree):
+    (tree / "version").write_text("tampered")
+
+
+def staged(tree):
+    unstaged(tree)
+    git(tree, "add", "version")
+
+
+def deleted(tree):
+    (tree / "version").unlink()
+
+
+def extra(tree):
+    (tree / "extra.py").write_text("TAMPERED = True\n")
+
+
+def staged_extra(tree):
+    extra(tree)
+    git(tree, "add", "extra.py")
+
+
+def hidden(tree):
+    git(tree, "update-index", "--assume-unchanged", "version")
+    unstaged(tree)
+
+
+def source(tree):
+    return {path.name: path.read_bytes() for path in tree.iterdir() if path.is_file() and path.name != ".git"}
+
+
+@pytest.mark.parametrize("tamper, start", [
+    *((tamper, "target") for tamper in (unstaged, staged, deleted, extra, staged_extra, hidden)),
+    (extra, "base"), (staged_extra, "base"),
+])
+def test_changed_worktree_is_blocked_untouched_and_never_booted(tmp_path, tamper, start):
+    target = make_repo(tmp_path)
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), lane=dict(boot="echo $$ >> launches")))
+        if start == "target":
+            assert run_candidate_startup(spec).status == "READY"
+        else:
+            git(spec.clone_dir, "worktree", "add", "--detach", spec.worktree_dir, "HEAD")
+        head = git(spec.worktree_dir, "rev-parse", "HEAD")
+        tamper(spec.worktree_dir)
+        index = git(spec.worktree_dir, "ls-files", "-s", "-v")
+        before, seen = source(spec.worktree_dir), len(collector.observed())
+        result = run_candidate_startup(spec)
+        assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "checkout")
+        assert result.reached == () and result.posted == ("checkout-start",) and not result.reused
+        assert [r.phase for r in collector.observed()[seen:]] == ["checkout-start"]
+        assert not (spec.startup_dir / "checkout.json").exists()
+        assert source(spec.worktree_dir) == before
+        assert git(spec.worktree_dir, "rev-parse", "HEAD") == head
+        assert git(spec.worktree_dir, "ls-files", "-s", "-v") == index
+        assert len(lines(spec.worktree_dir / "launches")) == (start == "target")
+
+
+def test_reuse_keeps_ignored_lane_outputs_and_switches_clean_revisions(tmp_path):
+    target = make_repo(tmp_path)
+    later = git(tmp_path / "origin", "rev-parse", "HEAD")
+    for revision, reused in ((target, False), (target, True), (later, False), (target, False)):
+        spec = StartupSpec.load(write_spec(tmp_path, revision, {}, lane=dict(boot="echo $$ >> launches")))
+        result = run_candidate_startup(spec)
+        assert result.status == "READY" and result.reused is reused
+        assert git(spec.worktree_dir, "rev-parse", "HEAD") == revision
+    assert (spec.worktree_dir / "version").read_text() == "target"
+    assert len(lines(spec.worktree_dir / "launches")) == 4
 
 
 def test_checkout_missing_revision_is_blocked_setup(tmp_path):

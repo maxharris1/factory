@@ -359,6 +359,12 @@ def _checkout(run: _Run) -> bool:
         common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
         if Path(_git(tree, "rev-parse", "--show-toplevel")) != tree or _git(tree, *common) != _git(clone, *common):
             raise ValueError("worktree path belongs to another repository")
+        hidden = [line[2:] for line in _git(tree, "ls-files", "-v").splitlines() if not line.startswith("H ")]
+        changed = _git(tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no")
+        extra = _git(tree, "ls-files", "--others", "--exclude-per-directory=.gitignore")
+        dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()), *extra.splitlines()]
+        if dirty:
+            raise ValueError(f"worktree has local changes, left untouched: {', '.join(dirty[:5])}")
         reused = _git(tree, "rev-parse", "HEAD") == sha and _git(tree, "branch", "--show-current") == ""
         if not reused:
             _git(tree, "checkout", "--detach", sha)
@@ -828,6 +834,8 @@ def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
         with _sigterm_guard(run), _startup_lock(spec):
             try:
                 run.current_stage = "checkout"
+                for phase in STARTUP_PHASES:
+                    (spec.startup_dir / f"{phase}.json").unlink(missing_ok=True)
                 run.post("checkout-start")
                 run.reused = _checkout(run)
                 run.reach("checkout")
@@ -1190,7 +1198,8 @@ def _make_disposable_repo(root: Path, env: Mapping[str, str]) -> tuple[Path, str
     _run_git(clone, env, "fetch", "origin", "main")
     _run_git(clone, env, "checkout", "-b", "base", "FETCH_HEAD")
     (origin / "version").write_text("target", encoding="utf-8")
-    _run_git(origin, env, "add", "version")
+    (origin / ".gitignore").write_text("/built\n/go\n/healed\n/launches\n/recovered\n", encoding="utf-8")
+    _run_git(origin, env, "add", "version", ".gitignore")
     _run_git(origin, env, "commit", "-m", "target")
     target = _run_git(origin, env, "rev-parse", "HEAD")
     _run_git(origin, env, "commit", "--allow-empty", "-m", "later")
