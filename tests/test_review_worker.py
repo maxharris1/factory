@@ -551,6 +551,9 @@ def test_blocked_launch_is_refused_or_errors(monkeypatch, tmp_path: Path, failur
     assert outcome.status == "skipped"
 
 
+TEARDOWN_BUDGET_SECONDS = 5.0
+
+
 def _assert_refuses_every_flag(report, reason: str) -> None:
     assert report.reason == reason
     assert report.enforced == ()
@@ -620,16 +623,15 @@ def test_timed_out_probe_reports_no_enforced_bounds(monkeypatch, tmp_path: Path,
             seen["raised"] = exc
             raise
 
-    # The probe's 50 ms budget also caps teardown, so cleanup gets its own budget once the double is up.
-    def observed_terminate(proc, tree, deadline: float) -> bool:
+    def terminate_with_own_teardown_budget(proc, tree, probe_capped_deadline: float) -> bool:
         try:
             seen["alive_at_teardown"] = _alive(_wait_for_pid(marker))
         finally:
-            seen["gone"] = terminate(proc, tree, time.monotonic() + 5.0)
+            seen["gone"] = terminate(proc, tree, time.monotonic() + TEARDOWN_BUDGET_SECONDS)
         return seen["gone"] and cleanup_confirmed
 
     monkeypatch.setattr(review_worker, "_run_worker", observed_run)
-    monkeypatch.setattr(review_worker, "_terminate", observed_terminate)
+    monkeypatch.setattr(review_worker, "_terminate", terminate_with_own_teardown_budget)
     try:
         report = probe_worker_bounds("codex", (str(script),), env={}, cwd=str(tmp_path), timeout_seconds=0.05)
         raised = seen["raised"]
