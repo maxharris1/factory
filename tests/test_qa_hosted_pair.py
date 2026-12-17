@@ -20,16 +20,25 @@ import pytest
 
 from lib.qa_browser_evidence import sanitize_report
 from lib.qa_capabilities import MEASURED, UNAVAILABLE
-from lib.qa_hosted_pair import HostedPairArms, LiveMeter, PairArm, PairRecord, claude_collector, cursor_collector
+from lib.qa_hosted_pair import (
+    HostedPairArms, LiveMeter, PairArm, PairRecord, claude_collector, cursor_collector, neon_profile,
+    qualify_neon_attempt, teardown_refusals,
+)
 from lib.qa_runners import AccountTarget, LaunchError
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner, claude_probe_job
 from lib.qa_runners.cursor_cloud import OBSERVATION_PREFIX, CursorCloudRunner, cursor_probe_job
-from lib.qa_trial_limits import MeterObservation, StopReason, TrialLedger, TrialTarget, safe_summary, validate_preflight
+from lib.qa_runners.gemini_trial import (
+    NEON_LOW, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
+)
+from lib.qa_trial_limits import (
+    CLEAN_PAIR, NEON_PAIR, MeterObservation, StopReason, TrialLedger, TrialTarget, safe_summary, validate_preflight,
+)
 from lib.qa_trial_profiles import ProfileRequest, bind_profile, claude_capabilities, cursor_capabilities
-from lib.qa_trial_profiles import environment_fingerprint
+from lib.qa_trial_profiles import ALIAS, PIN, environment_fingerprint, lane_for
 from lib.qa_trial_readiness import REQUIRED_BROWSER_SIGNALS, _PRIVATE_PATH, _UNGROUPED_HEX, blinded_arm_payload
 from lib.redact import redact
 from lib.usage_readings import CURSOR_UNOFFICIAL, LIVE, SOURCES, Reading
+from scripts import qa_gemini_stop_check as stop_check
 from scripts import qa_hosted_pair as hosted
 from scripts.qa_trial_preflight import INPUT_UNKNOWNS, ArmDisposition, ArmObservation, PairLaunch, _canonical
 from scripts.qa_trial_preflight import _load_evidence
@@ -1344,3 +1353,199 @@ def test_hosted_pair_doc_lists_codes():
         assert f"`{code}`" in doc, code
     assert "\npython3 scripts/qa_hosted_pair.py --evidence FILE --pair FILE --ledger-dir DIR --launch\n" in doc
     assert "env -u ORCH_DB" not in doc
+
+
+GEMINI = "gemini-trial"
+GEMINI_ENV = "gemini-workspace"
+NEON_READY = replace(READY, pair=NEON_PAIR.pair_id)
+NEON_READERS = {CLAUDE: READERS[CLAUDE], GEMINI: lambda: (FRESH, SOURCES["gemini"])}
+
+
+def _gemini_arm(tmp_path, *, runner=None, bound=None, collector=None):
+    if runner is None:
+        workspace = TrialWorkspace(
+            tmp_path / "gemini", tmp_path / "checkout", TARGET.revision, tmp_path / "client", tmp_path / "browser",
+            reset_fixture=lambda: None, origin="http://127.0.0.1:8787/",
+        )
+        runner = GeminiTrialRunner(workspace, LocalProcessTransport(), tmp_path / "attempts")
+    return PairArm(runner, None, None, bound or neon_profile(GEMINI_ENV), GEMINI_ENV, tmp_path / "gemini", "lane",
+                   collector)
+
+
+def _neon(local, gemini, readiness=NEON_READY, **kwargs):
+    return HostedPairArms({CLAUDE: local.arms[CLAUDE], GEMINI: gemini}, target=TARGET, readiness=readiness,
+                          repo="acme/app", pair=NEON_PAIR, **kwargs)
+
+
+def test_neon_pair_slot_rejects_cursor_runner_with_gemini_model(local, tmp_path):
+    assert neon_profile(GEMINI_ENV).model == NEON_LOW
+    _neon(local, _gemini_arm(tmp_path))
+    claude, cursor = local.arms[CLAUDE], local.arms[CURSOR]
+    for runner in (cursor.runner, claude.runner):
+        with pytest.raises(ValueError, match="^wrong provider$"):
+            _neon(local, _gemini_arm(tmp_path, runner=runner))
+    gemini = _gemini_arm(tmp_path)
+    for arms, pair in (({CLAUDE: claude}, NEON_PAIR), ({CLAUDE: claude, CURSOR: cursor}, NEON_PAIR),
+                       ({CLAUDE: claude, GEMINI: gemini}, CLEAN_PAIR),
+                       ({CLAUDE: claude, CURSOR: cursor, GEMINI: gemini}, NEON_PAIR)):
+        with pytest.raises(ValueError, match="^expected one arm per trial provider$"):
+            HostedPairArms(arms, target=TARGET, readiness=NEON_READY, repo="acme/app", pair=pair)
+    assert not local.api.requests and not local.cli.launches
+
+
+@pytest.mark.parametrize("provider", [CLAUDE, GEMINI])
+@pytest.mark.parametrize("fault", [
+    "missing", "raises", None, LIVE, CURSOR_UNOFFICIAL, "wrong-source",
+    {"observed_at": 699}, {"observed_at": 1301}, {"used": 1}, {"resets_at": 1000},
+])
+def test_neon_meter_requires_live_claude_and_gemini_readings(provider, fault):
+    def read():
+        if fault == "raises":
+            raise OSError
+        if fault is None or isinstance(fault, str) and fault != "wrong-source":
+            return None if fault is None else (FRESH, fault)
+        if fault == "wrong-source":
+            return FRESH, SOURCES["gemini"] if provider == CLAUDE else SOURCES["claude"]
+        return replace(FRESH, **fault), NEON_READERS[provider]()[1]
+
+    assert LiveMeter(NEON_READERS, pair=NEON_PAIR, clock=lambda: 1000).observe() == MeterObservation(True, True)
+    readers = NEON_READERS.copy()
+    if fault == "missing":
+        del readers[provider]
+    else:
+        readers[provider] = read
+    assert LiveMeter(readers, pair=NEON_PAIR, clock=lambda: 1000).observe() == MeterObservation(False, False)
+    cursor_for_gemini = {CLAUDE: READERS[CLAUDE], CURSOR: READERS[CURSOR]}
+    assert LiveMeter(cursor_for_gemini, pair=NEON_PAIR, clock=lambda: 1000).observe() == MeterObservation(False, False)
+    assert LiveMeter(NEON_READERS, clock=lambda: 1000).observe() == MeterObservation(False, False)
+    assert LiveMeter(READERS, clock=lambda: 1000).observe() == MeterObservation(True, True)
+
+
+ATTEMPT = AttemptResult("gemini-trial-a", "lane", "a", "torn-down", "completed", 0, NEON_LOW, (), Path("/s"), True)
+
+
+@pytest.mark.parametrize("change,platform,model", [
+    ({}, True, True),
+    ({"reported_model": "gemini-4-pro", "refusals": ("model-substituted",)}, True, False),
+    ({"reported_model": None, "refusals": ("model-substituted",)}, True, False),
+    ({"refusals": ("model-substituted",)}, True, False),
+    ({"agent_id": "gemini-trial-b"}, False, False),
+    ({"outcome": "timeout"}, False, False),
+    ({"outcome": "cancelled", "reported_model": None}, False, False),
+    ({"torn_down": False, "state": "shutdown-unknown"}, False, False),
+])
+def test_gemini_arm_qualifies_only_pinned_neon_low(local, tmp_path, monkeypatch, change, platform, model):
+    pinned = neon_profile(GEMINI_ENV)
+    unpinned = (replace(pinned, model="gemini-4-neon-high"), replace(pinned, model_kind=ALIAS),
+                replace(pinned, effort="low", effort_kind=PIN), replace(pinned, params=(("effort", "low"),)))
+    for bound in (*unpinned, neon_profile("another-workspace")):
+        with pytest.raises(ValueError, match="^gemini-not-pinned$"):
+            _neon(local, _gemini_arm(tmp_path, bound=bound))
+    assert not any(qualify_neon_attempt(bound, ATTEMPT.agent_id, ATTEMPT).model_attributed for bound in unpinned)
+
+    attempt = replace(ATTEMPT, **change)
+    verdict = qualify_neon_attempt(pinned, ATTEMPT.agent_id, attempt)
+    assert (verdict.provider, verdict.platform_attributed, verdict.model_attributed, verdict.profile_attributed) == (
+        GEMINI, platform, model, model,
+    )
+
+    report = dict(kind="browser", expected=[], observed=[], instrumentation=dict.fromkeys(REQUIRED_BROWSER_SIGNALS, MEASURED))
+    observations = SimpleNamespace(complete=True, browser=(report,), data=())
+    arm = _gemini_arm(tmp_path, collector=lambda runner, agent: SimpleNamespace(observations=observations, attempt=attempt))
+    pair = _neon(local, arm)
+    monkeypatch.setattr(arm.runner, "status", lambda agent: "ended")
+    pair._started[GEMINI] = SimpleNamespace(agent_id=ATTEMPT.agent_id, launched_at=0, terminal=None)
+    assert pair.observe(GEMINI, ATTEMPT.agent_id).state == ("returned" if model else "bad_evidence")
+    assert pair.verdicts[GEMINI] == verdict
+
+
+class _FakeTransport:
+    pass
+
+
+def _ready_result(runner, lane):
+    return {
+        "check": "gemini-stop", "schema_version": stop_check.SCHEMA_VERSION, "status": "ready", "reason": None,
+        "cases": dict.fromkeys(stop_check.CASES, "pass"), "descendants": dict.fromkeys(stop_check.CASES, "none"),
+        "profile": stop_check._profile(build_invocation(replace(runner.workspace, origin=None), lane)),
+        "runtime": stop_check._runtime(), "isolation": dict(stop_check.ISOLATION),
+        "unobservable": list(stop_check.UNOBSERVABLE),
+    }
+
+
+def _with(**fields):
+    return lambda proof: {**proof, "result": {**proof["result"], **fields}}
+
+
+def _nested(section, **fields):
+    return lambda proof: _with(**{section: {**proof["result"][section], **fields}})(proof)
+
+
+NOW = 10_000.0
+TEARDOWN_CASES = [
+    ("none", lambda proof: None, "missing"),
+    ("empty", lambda proof: {}, "missing"),
+    ("extra-key", lambda proof: {**proof, "extra": 1}, "missing"),
+    ("bool-time", lambda proof: {**proof, "recorded_at": True}, "missing"),
+    ("nan-time", lambda proof: {**proof, "recorded_at": float("nan")}, "missing"),
+    ("wrong-check", _with(check="cursor-stop"), "missing"),
+    ("shutdown-unknown", _with(status="refused", reason="shutdown-unknown", cases={
+        **dict.fromkeys(stop_check.CASES, "pass"), "group-stop": "shutdown-unknown"}), "refused"),
+    ("case-not-pass", _nested("cases", replay="not-run"), "refused"),
+    ("isolation-unproven", _with(status="refused", reason="isolation-unproven",
+                                 isolation={**stop_check.ISOLATION, "network": "unproven"}), "refused"),
+    ("old", lambda proof: {**proof, "recorded_at": NOW - 3601}, "stale"),
+    ("future", lambda proof: {**proof, "recorded_at": NOW + 3600}, "stale"),
+    ("old-schema", _with(schema_version=1), "stale"),
+    ("runtime-digest", _nested("runtime", digest="sha256:" + "0" * 64), "mismatch"),
+    ("runtime-kernel", _nested("runtime", kernel="0.0.0"), "mismatch"),
+    ("profile-digest", _nested("profile", digest="sha256:" + "0" * 64), "mismatch"),
+    ("kill-grace", _nested("profile", kill_grace_seconds=99), "mismatch"),
+    ("origin-profile", "origin", "mismatch"),
+    ("fake-transport", "transport", "mismatch"),
+    ("lane-factory", "factory", "mismatch"),
+]
+
+
+@pytest.mark.parametrize("edit,code", [case[1:] for case in TEARDOWN_CASES], ids=[case[0] for case in TEARDOWN_CASES])
+def test_teardown_proof_missing_stale_or_mismatched_refuses(local, tmp_path, monkeypatch, edit, code):
+    starts = []
+    monkeypatch.setattr(LocalProcessTransport, "start", lambda self, *args: starts.append(args))
+    arm = _gemini_arm(tmp_path)
+    runner = arm.runner
+    lane = lane_for(arm.bound, lane_id="lane", brief="brief", repo="acme/app", base_ref=TARGET.revision,
+                    environment_name=GEMINI_ENV)
+    proof = {"recorded_at": NOW - 60, "result": _ready_result(runner, lane)}
+    assert teardown_refusals(proof, now=NOW, runner=runner, lane=lane) == ()
+    if edit == "origin":
+        proof["result"]["profile"] = stop_check._profile(build_invocation(runner.workspace, lane))
+    elif edit == "transport":
+        runner.transport = _FakeTransport()
+    elif edit == "factory":
+        workspace = runner.workspace
+        runner.workspace = lambda lane: workspace
+    else:
+        proof = edit(proof)
+    assert teardown_refusals(proof, now=NOW, runner=runner, lane=lane) == (f"teardown-proof-{code}",)
+
+    pair = _neon(local, arm, teardown=proof, clock=lambda: NOW)
+    with pytest.raises(ValueError, match=f"^teardown-proof-{code}$" if edit != "factory" else "binding-mismatch:"):
+        pair.launch(GEMINI, COST, local.payload)
+    assert not starts and not list((tmp_path / "attempts").iterdir())
+
+
+def test_ready_teardown_proof_reaches_gemini_runner(local, tmp_path, monkeypatch):
+    calls = []
+    arm = _gemini_arm(tmp_path)
+    monkeypatch.setattr(arm.runner, "launch", lambda lane: calls.append(lane) or SimpleNamespace(
+        agent_id="gemini-trial-a", adopted=False))
+    lane = lane_for(arm.bound, lane_id="lane", brief="brief", repo="acme/app", base_ref=TARGET.revision,
+                    environment_name=GEMINI_ENV)
+    proof = {"recorded_at": NOW - 60, "result": _ready_result(arm.runner, lane)}
+    pair = _neon(local, arm, teardown=proof, clock=lambda: NOW)
+    assert pair.launch(GEMINI, COST, local.payload) == "gemini-trial-a"
+    [sent] = calls
+    assert sent.model == NEON_LOW and sent.environment_name == GEMINI_ENV
+    clean_readiness = _neon(local, _gemini_arm(tmp_path / "other"), READY, teardown=proof, clock=lambda: NOW)
+    with pytest.raises(ValueError, match="^binding-mismatch:target$"):
+        clean_readiness.launch(GEMINI, COST, local.payload)

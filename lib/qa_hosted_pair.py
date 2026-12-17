@@ -5,7 +5,7 @@ import os
 import stat
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -14,26 +14,37 @@ from typing import Literal
 from lib.factory_md import QaConfig
 from lib.qa_capabilities import MEASURED
 from lib.qa_observations import Observations, ProbeJob, read_observations
-from lib.qa_runners import LaunchError, Runner, claude_cloud
+from lib.qa_runners import Lane, LaunchError, Runner, claude_cloud
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import OBSERVATION_PREFIX, CursorCloudRunner, collect_cursor_observations
-from lib.qa_trial_limits import TRIAL_PROVIDERS, MeterObservation, StopReason, TrialLedger, TrialTarget
+from lib.qa_runners.gemini_trial import (
+    NEON_LOW, ArmOutcome, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
+)
+from lib.qa_trial_limits import (
+    CLEAN_PAIR, TRIAL_PROVIDERS, MeterObservation, StopReason, TrialLedger, TrialPair, TrialTarget,
+)
 from lib.qa_trial_profiles import (
-    BoundProfile, Capabilities, ProfileRequest, ProfileVerdict, bind_profile, claude_receipt,
+    OMITTED, PIN, BoundProfile, Capabilities, ProfileRequest, ProfileVerdict, bind_profile, claude_receipt,
     cursor_receipt, environment_fingerprint, lane_for, qualify_attempt,
 )
 from lib.qa_trial_readiness import (
-    REQUIRED_BROWSER_SIGNALS, PairReadinessReport, _group_hex, _PRIVATE_PATH, _UNGROUPED_HEX, assert_blinded_payload,
+    DEFAULT_MAX_AGE_SECONDS, REQUIRED_BROWSER_SIGNALS, PairReadinessReport, _group_hex, _PRIVATE_PATH,
+    _UNGROUPED_HEX, assert_blinded_payload,
 )
 from lib.redact import redact
 from lib.usage_readings import CLOCK_SKEW_SECONDS, LIVE, SOURCES, Reading, _number, used_fraction
+from scripts.qa_gemini_stop_check import CASES, ISOLATION, SCHEMA_VERSION, _profile, _runtime
 from scripts.qa_trial_preflight import ArmObservation, HostedArms, PairLaunch, _canonical
 
 Collector = Callable[[Runner, str], Observations | None]
+GeminiCollector = Callable[[GeminiTrialRunner, str], ArmOutcome]
 ReadChunk = Callable[[], bytes | None]
 MeterReader = Callable[[], tuple[Reading, str] | None]
 MAX_READING_AGE_SECONDS = 300
-_TRUSTED_SOURCES = {"claude-cloud": SOURCES["claude"], "cursor-cloud": LIVE}
+GEMINI = "gemini-trial"
+_TRUSTED_SOURCES = {"claude-cloud": SOURCES["claude"], "cursor-cloud": LIVE, GEMINI: SOURCES["gemini"]}
+_RUNNERS = {"claude-cloud": ClaudeCloudRunner, "cursor-cloud": CursorCloudRunner, GEMINI: GeminiTrialRunner}
+_NEON = BoundProfile(GEMINI, NEON_LOW, PIN, None, OMITTED, "")
 
 
 def _usable_reading(provider: str, sample: tuple[Reading, str] | None, now: float) -> bool:
@@ -57,13 +68,17 @@ def _usable_reading(provider: str, sample: tuple[Reading, str] | None, now: floa
 
 
 class LiveMeter:
-    def __init__(self, readers: Mapping[str, MeterReader], *, clock: Callable[[], float] = time.time):
+    def __init__(
+        self, readers: Mapping[str, MeterReader], *, pair: TrialPair = CLEAN_PAIR,
+        clock: Callable[[], float] = time.time,
+    ):
         self._readers = dict(readers)
+        self._providers = pair.providers
         self._clock = clock
 
     def observe(self) -> MeterObservation:
         try:
-            samples = {p: self._readers[p]() for p in TRIAL_PROVIDERS}
+            samples = {p: self._readers[p]() for p in self._providers}
             now = _number(self._clock())
         except Exception:
             return MeterObservation(False, False)
@@ -71,20 +86,71 @@ class LiveMeter:
         return MeterObservation(available, available)
 
 
+def neon_profile(environment_name: str) -> BoundProfile:
+    return replace(_NEON, environment_fingerprint=environment_fingerprint(GEMINI, environment_name))
+
+
+def qualify_neon_attempt(bound: BoundProfile, agent_id: str, attempt: AttemptResult) -> ProfileVerdict:
+    returned = attempt.outcome == "completed"
+    platform = attempt.agent_id == agent_id and attempt.torn_down and returned
+    model = (
+        platform and replace(bound, environment_fingerprint="") == _NEON
+        and attempt.reported_model == NEON_LOW and not attempt.refusals
+    )
+    return ProfileVerdict(GEMINI, returned, platform, model, (), profile_attributed=model)
+
+
+def teardown_refusals(proof: object, *, now: float, runner: GeminiTrialRunner, lane: Lane) -> tuple[str, ...]:
+    if not isinstance(proof, Mapping) or set(proof) != {"recorded_at", "result"}:
+        return ("teardown-proof-missing",)
+    recorded_at, result = _number(proof["recorded_at"]), proof["result"]
+    if recorded_at is None or not isinstance(result, Mapping) or result.get("check") != "gemini-stop":
+        return ("teardown-proof-missing",)
+    if (
+        result.get("status") != "ready" or result.get("reason") is not None
+        or result.get("cases") != dict.fromkeys(CASES, "pass") or result.get("isolation") != ISOLATION
+    ):
+        return ("teardown-proof-refused",)
+    if result.get("schema_version") != SCHEMA_VERSION or not (
+        -CLOCK_SKEW_SECONDS <= now - recorded_at <= DEFAULT_MAX_AGE_SECONDS
+    ):
+        return ("teardown-proof-stale",)
+    workspace = runner.workspace
+    if not isinstance(workspace, TrialWorkspace) or type(runner.transport) is not LocalProcessTransport:
+        return ("teardown-proof-mismatch",)
+    try:
+        profile = _profile(build_invocation(replace(workspace, origin=None), lane))
+    except ValueError:
+        return ("teardown-proof-mismatch",)
+    if result.get("runtime") != _runtime() or result.get("profile") != profile:
+        return ("teardown-proof-mismatch",)
+    return ()
+
+
 @dataclass(frozen=True)
 class PairArm:
-    runner: ClaudeCloudRunner | CursorCloudRunner
-    request: ProfileRequest
-    capabilities: Capabilities
+    runner: ClaudeCloudRunner | CursorCloudRunner | GeminiTrialRunner
+    request: ProfileRequest | None
+    capabilities: Capabilities | None
     bound: BoundProfile
     environment_name: str
     work_root: Path
     lane_id: str
-    collector: Collector
+    collector: Collector | GeminiCollector
 
 
 def cursor_collector(job: ProbeJob, qa: QaConfig) -> Collector:
     return lambda runner, agent: collect_cursor_observations(runner, agent, job, qa, browser=True)
+
+
+def gemini_collector(qa: QaConfig, *, run_id: str, lane_no: int, out_dir: Path) -> GeminiCollector:
+    return lambda runner, agent: runner.collect(agent, qa=qa, run_id=run_id, lane_no=lane_no, out_dir=out_dir)
+
+
+def _configured_root(runner: ClaudeCloudRunner | CursorCloudRunner | GeminiTrialRunner) -> Path | None:
+    if isinstance(runner, GeminiTrialRunner):
+        return runner.workspace.worker_root if isinstance(runner.workspace, TrialWorkspace) else None
+    return runner.config.work_root
 
 
 def claude_collector(job: ProbeJob, qa: QaConfig, read_chunk_for: Callable[[str], ReadChunk]) -> Collector:
@@ -134,18 +200,21 @@ class _Attempt:
 class HostedPairArms(HostedArms):
     def __init__(
         self, arms: Mapping[str, PairArm], *, target: TrialTarget, readiness: PairReadinessReport,
-        repo: str, clock: Callable[[], float] = time.time,
+        repo: str, pair: TrialPair = CLEAN_PAIR, teardown: object = None, clock: Callable[[], float] = time.time,
     ):
-        if set(arms) != set(TRIAL_PROVIDERS):
+        if set(arms) != set(pair.providers):
             raise ValueError("expected one arm per trial provider")
-        runners = {"claude-cloud": ClaudeCloudRunner, "cursor-cloud": CursorCloudRunner}
         for provider, arm in arms.items():
-            if type(arm.runner) is not runners[provider] or arm.bound.provider != provider:
+            if type(arm.runner) is not _RUNNERS[provider] or arm.bound.provider != provider:
                 raise ValueError("wrong provider")
+            if provider == GEMINI and arm.bound != neon_profile(arm.environment_name):
+                raise ValueError("gemini-not-pinned")
         left, right = (arm.work_root.resolve() for arm in arms.values())
         if left.is_relative_to(right) or right.is_relative_to(left):
             raise ValueError("overlapping work roots")
         self._arms = dict(arms)
+        self._pair = pair
+        self._teardown = teardown
         self._bindings = {p: arm_binding(arm, target) for p, arm in arms.items()}
         self._target = target
         self._readiness = readiness
@@ -163,7 +232,11 @@ class HostedPairArms(HostedArms):
             self._remaining.remove(provider)
         except KeyError:
             raise ValueError("arm-already-attempted") from None
-        if bind_profile(arm.request, arm.capabilities, self._readiness).profile != arm.bound:
+        if provider == GEMINI:
+            expected = neon_profile(arm.environment_name)
+        else:
+            expected = bind_profile(arm.request, arm.capabilities, self._readiness).profile
+        if expected != arm.bound:
             raise ValueError("binding-mismatch:profile")
         if environment_fingerprint(provider, arm.environment_name) != arm.bound.environment_fingerprint:
             raise ValueError("binding-mismatch:environment")
@@ -175,7 +248,8 @@ class HostedPairArms(HostedArms):
             raise ValueError("binding-mismatch:payload") from None
         revision = self._target.revision
         if (
-            not self._readiness.live_qualified or self._readiness.revision != revision
+            not self._readiness.live_qualified or self._readiness.pair != self._pair.pair_id
+            or self._readiness.revision != revision
             or work["revision"] != bytes.fromhex(revision).hex(":", 4)
             or work["fixture_digest"] != bytes.fromhex(self._readiness.fixture_digest or "").hex(":", 8)
         ):
@@ -191,10 +265,14 @@ class HostedPairArms(HostedArms):
         lane = lane_for(arm.bound, lane_id=arm.lane_id, brief=brief, repo=self._repo,
                         base_ref=revision, environment_name=arm.environment_name)
         root = arm.work_root
-        if root != arm.runner.config.work_root or root.is_symlink() or (
+        if root != _configured_root(arm.runner) or root.is_symlink() or (
             root.exists() and (not root.is_dir() or any(root.iterdir()))
         ):
             raise ValueError("binding-mismatch:work-root")
+        if provider == GEMINI and (refused := teardown_refusals(
+            self._teardown, now=self._clock(), runner=arm.runner, lane=lane,
+        )):
+            raise ValueError(refused[0])
         launched = arm.runner.launch(lane)
         if launched.adopted:
             raise LaunchError("existing session cannot serve a fresh trial")
@@ -209,26 +287,34 @@ class HostedPairArms(HostedArms):
             return attempt.terminal
         arm = self._arms[provider]
         runner = arm.runner
-        if isinstance(runner, CursorCloudRunner) and runner.status(arm_id) == "running":
+        if isinstance(runner, CursorCloudRunner | GeminiTrialRunner) and runner.status(arm_id) == "running":
             return ArmObservation("running", 0, 0)
-        obs = arm.collector(runner, arm_id)
-        if obs is None:
+        collected = arm.collector(runner, arm_id)
+        if collected is None:
             return ArmObservation("running", 0, 0)
-        if isinstance(runner, CursorCloudRunner):
-            try:
-                receipt = cursor_receipt(runner._agent(arm_id), arm_id, self._clock())
-            except LaunchError:
-                receipt = None
+        if isinstance(runner, GeminiTrialRunner):
+            obs = collected.observations
+            verdict = qualify_neon_attempt(arm.bound, arm_id, collected.attempt)
         else:
-            receipt = claude_receipt(runner.describe(arm_id), arm_id, self._clock())
-        verdict = qualify_attempt(arm.bound, arm_id, attempt.launched_at, obs.complete, [receipt], now=self._clock())
+            obs = collected
+            if isinstance(runner, CursorCloudRunner):
+                try:
+                    receipt = cursor_receipt(runner._agent(arm_id), arm_id, self._clock())
+                except LaunchError:
+                    receipt = None
+            else:
+                receipt = claude_receipt(runner.describe(arm_id), arm_id, self._clock())
+            verdict = qualify_attempt(
+                arm.bound, arm_id, attempt.launched_at, obs.complete, [receipt], now=self._clock(),
+            )
         self.verdicts[provider] = verdict
         self.browser_ok[provider] = bool(obs.browser) and all(
             isinstance(instrumentation := report.get("instrumentation"), Mapping)
             and all(instrumentation.get(signal) == MEASURED for signal in REQUIRED_BROWSER_SIGNALS)
             for report in obs.browser
         )
-        valid = obs.complete and verdict.platform_attributed and self.browser_ok[provider]
+        attributed = verdict.model_attributed if provider == GEMINI else verdict.platform_attributed
+        valid = obs.complete and attributed and self.browser_ok[provider]
         result = len(_canonical({"kind": "done"}).encode()) if obs.complete else 0
         bundle = len(_canonical(obs.data + obs.browser).encode())
         attempt.terminal = ArmObservation("returned" if valid else "bad_evidence", result, bundle)
@@ -247,7 +333,7 @@ class HostedPairArms(HostedArms):
     def confirm_terminal(self) -> dict[str, bool | None]:
         return {
             p: self.confirm_stopped("", p, self._started[p].agent_id) if p in self._started else None
-            for p in TRIAL_PROVIDERS
+            for p in self._pair.providers
         }
 
 
