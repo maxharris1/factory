@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import re
@@ -8,12 +10,15 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
+from email.parser import BytesParser
+from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -565,16 +570,6 @@ def test_bundle_upload_fails_without_a_2xx_response(status: int, tmp_path: Path)
                                {"/tmp/swarm-42": swarm, UPLOADS: url}, errexit=False)
     assert proc.returncode != 0
     assert posts[-1] == ("bundle-1.tar.gz", status)
-
-
-@pytest.mark.parametrize("status", [301, 307, 403])
-def test_verdict_upload_exits_zero_without_a_2xx_response(status: int, tmp_path: Path) -> None:
-    swarm = tmp_path / "swarm"
-    with _storage({"verdict-": status}) as (url, posts):
-        proc = run_brief_block(render_qa_brief(QA_FACTS, "claude-cloud"), "Verdict checkpoint", tmp_path,
-                               {"/tmp/swarm-42": swarm, UPLOADS: url}, errexit=True)
-    assert proc.returncode == 0, proc.stderr
-    assert posts == [("verdict-1.json", status)]
 
 
 def test_optional_work_waits_until_the_result_is_posted() -> None:
@@ -1992,45 +1987,6 @@ def test_boot_probe_sends_request_atomically_to_single_recv_lane(tmp_path: Path)
             os.killpg(int(pid.read_text()), 9)
 
 
-@contextmanager
-def _delayed_storage(
-    delays: dict[str, float], *, once: bool = False
-) -> Iterator[tuple[str, list[tuple[str, int]]]]:
-    posts: list[tuple[str, int]] = []
-    remaining = dict(delays)
-    lock = threading.Lock()
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            body = self.rfile.read(int(self.headers["Content-Length"]))
-            name = re.search(rb'filename="([^"]+)"', body).group(1).decode()
-            with lock:
-                key = next((prefix for prefix in remaining if name.startswith(prefix)), None)
-                delay = (remaining.pop(key) if once else remaining[key]) if key is not None else 0.0
-                posts.append((name, 204))
-            if delay > 0:
-                time.sleep(delay)
-            try:
-                self.send_response(204)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-            except BrokenPipeError:
-                pass
-
-        def log_message(self, *_args: object) -> None:
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/factory-qa", posts
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
 def test_telemetry_constants_and_cloud_template_contract() -> None:
     assert qa_brief.TELEMETRY_CONNECT_TIMEOUT == 5
     assert qa_brief.TELEMETRY_MAX_TIME == 15
@@ -2065,69 +2021,268 @@ def test_telemetry_constants_and_cloud_template_contract() -> None:
         assert len(matching) == 1, (key, matching)
 
 
-@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
-@pytest.mark.parametrize("delayed", ["after-screenshot.png", "checkpoint-1-", "verdict-1.json"])
-def test_slow_telemetry_cuts_off_and_reaches_handover(
-    runner: str, delayed: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(qa_brief, "TELEMETRY_CONNECT_TIMEOUT", 0.2)
-    monkeypatch.setattr(qa_brief, "TELEMETRY_MAX_TIME", 0.3)
-    monkeypatch.setattr(qa_brief, "TELEMETRY_TOTAL_WAIT_SECONDS", 1.0)
+TELEMETRY = "https://telemetry.example.com/factory-qa"
+RUNNERS = ("claude-cloud", "cursor-cloud")
+LANE_SECTIONS = ("Evidence", "Verdict checkpoint", "Hand-over")
+DELIVERY = ["result.json", "bundle-1.tar.gz"]
 
+
+@dataclass(frozen=True)
+class _Hit:
+    path: str
+    key: str
+    name: str
+    status: int
+    body: bytes
+
+
+def _form_parts(content_type: str, body: bytes) -> tuple[str, str, bytes]:
+    message = BytesParser(policy=HTTP).parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode() + body)
+    fields = {part.get_param("name", header="content-disposition"): part for part in message.iter_parts()}
+    upload = fields["file"]
+    return fields["key"].get_payload(decode=True).decode(), upload.get_filename(), upload.get_payload(decode=True)
+
+
+@contextmanager
+def _telemetry_receiver(rules: dict[str, tuple[int, float]] | None = None) -> Iterator[tuple[str, list[_Hit]]]:
+    hits: list[_Hit] = []
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            with lock:
+                hits.append(_Hit(self.path, "", "", 404, b""))
+            self._reply(404)
+
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            key, name, upload = _form_parts(self.headers["Content-Type"], body)
+            status, delay = next((rule for suffix, rule in (rules or {}).items() if key.endswith(suffix)), (204, 0.0))
+            with lock:
+                hits.append(_Hit(self.path, key, name, status, upload))
+            time.sleep(delay)
+            self._reply(status)
+
+        def _reply(self, status: int) -> None:
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.send_response(status)
+                if 300 <= status < 400:
+                    self.send_header("Location", "/redirected")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server.block_on_close = False
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/factory-qa", hits
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@contextmanager
+def _silent_tls() -> Iterator[str]:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        yield f"https://127.0.0.1:{listener.getsockname()[1]}/factory-qa"
+
+
+def _telemetry_facts() -> LaneFacts:
     facts = _with_startup(_with_checkpoints())
-    brief = render_qa_brief(facts, runner)
-    swarm = tmp_path / "swarm"
+    checkpoints = tuple(
+        replace(c, image=replace(c.image, url=TELEMETRY), note=replace(c.note, url=TELEMETRY))
+        for c in facts.links.checkpoints
+    )
+    verdict = replace(facts.links.verdict, url=TELEMETRY)
+    return replace(facts, links=replace(facts.links, checkpoints=checkpoints, verdict=verdict))
+
+
+TELEMETRY_FACTS = _telemetry_facts()
+TELEMETRY_KEYS = (
+    *(key for c in TELEMETRY_FACTS.links.checkpoints for key in (c.image.key, c.note.key)),
+    TELEMETRY_FACTS.links.verdict.key,
+)
+
+
+def _scale(monkeypatch: pytest.MonkeyPatch, connect: float, max_time: float, total: float) -> None:
+    monkeypatch.setattr(qa_brief, "TELEMETRY_CONNECT_TIMEOUT", connect)
+    monkeypatch.setattr(qa_brief, "TELEMETRY_MAX_TIME", max_time)
+    monkeypatch.setattr(qa_brief, "TELEMETRY_TOTAL_WAIT_SECONDS", total)
+
+
+def _write_agent_files(swarm: Path, *, skip_notes: tuple[str, ...] = ()) -> None:
     worker = swarm / "worker-1"
-    for scenario in facts.scenarios:
-        folder = worker / scenario.id
-        folder.mkdir(parents=True)
-        (folder / "after-screenshot.png").write_bytes(b"png")
-        (swarm / f"checkpoint-1-{scenario.id}.json").write_text('{"scenario":"' + scenario.id + '"}')
-    (worker / "result.json").write_text("{}")
-
-    with _delayed_storage({delayed: 1.8}, once=True) as (url, posts):
-        started = time.monotonic()
-        for section in ("Evidence", "Verdict checkpoint", "Hand-over"):
-            proc = run_brief_block(brief, section, tmp_path, {"/tmp/swarm-42": swarm, UPLOADS: url}, timeout=10)
-            assert proc.returncode == 0, (section, proc.stderr)
-        elapsed = time.monotonic() - started
-
-    assert elapsed < 1.2, elapsed
-    assert len(posts) == 2 * len(facts.scenarios) + 3
-    assert [name for name, _ in posts[-2:]] == ["result.json", "bundle-1.tar.gz"]
-    assert (swarm / "telemetry-1.sh").exists()
-    assert (swarm / "telemetry-1.wait").exists()
-    assert not (worker / "telemetry-1.sh").exists()
-    assert not (worker / "telemetry-1.wait").exists()
+    for scenario in TELEMETRY_FACTS.scenarios:
+        (worker / scenario.id).mkdir(parents=True)
+        (worker / scenario.id / "after-screenshot.png").write_bytes(b"\x89PNG " + scenario.id.encode())
+        if scenario.id not in skip_notes:
+            note = {"scenario": scenario.id, "result": "verified", "note": f"saw {scenario.id}"}
+            (swarm / f"checkpoint-1-{scenario.id}.json").write_text(json.dumps(note))
+    (worker / "result.json").write_text('{"verdict": "pass"}\n')
 
 
-def test_telemetry_wait_budget_exhaustion_skips_later_uploads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(qa_brief, "TELEMETRY_CONNECT_TIMEOUT", 0.2)
-    monkeypatch.setattr(qa_brief, "TELEMETRY_MAX_TIME", 0.3)
-    monkeypatch.setattr(qa_brief, "TELEMETRY_TOTAL_WAIT_SECONDS", 0.5)
-
-    facts = _with_startup(_with_checkpoints())
-    brief = render_qa_brief(facts, "claude-cloud")
+def _run_lane(
+    brief: str, tmp_path: Path, urls: dict[str, str], sections: tuple[str, ...] = LANE_SECTIONS
+) -> float:
     swarm = tmp_path / "swarm"
-    worker = swarm / "worker-1"
-    for scenario in facts.scenarios:
-        folder = worker / scenario.id
-        folder.mkdir(parents=True)
-        (folder / "after-screenshot.png").write_bytes(b"png")
-        (swarm / f"checkpoint-1-{scenario.id}.json").write_text('{"scenario":"' + scenario.id + '"}')
-    (worker / "result.json").write_text("{}")
+    paths = {"/tmp/swarm-42": swarm, **urls}
+    started = time.monotonic()
+    for section in sections:
+        proc = run_brief_block(brief, section, tmp_path, paths, timeout=10)
+        assert proc.returncode == 0, (section, proc.stderr)
+    return time.monotonic() - started
 
-    with _delayed_storage({"after-screenshot.png": 1.5, "checkpoint-1-": 1.5, "verdict-1.json": 1.5}) as (url, posts):
-        started = time.monotonic()
-        for section in ("Evidence", "Verdict checkpoint", "Hand-over"):
-            proc = run_brief_block(brief, section, tmp_path, {"/tmp/swarm-42": swarm, UPLOADS: url}, timeout=10)
-            assert proc.returncode == 0, (section, proc.stderr)
-        elapsed = time.monotonic() - started
 
-    assert elapsed < 1.2, elapsed
-    telemetry_posts = [name for name, _ in posts if name not in ("result.json", "bundle-1.tar.gz")]
-    assert len(telemetry_posts) < 5
-    assert "verdict-1.json" not in telemetry_posts
-    assert [name for name, _ in posts[-2:]] == ["result.json", "bundle-1.tar.gz"]
+def _waits(swarm: Path) -> list[float]:
+    return [float(line) for line in (swarm / "telemetry-1.wait").read_text().split()]
+
+
+def _telemetry_hits(hits: list[_Hit]) -> list[str]:
+    return [hit.key for hit in hits if hit.key in TELEMETRY_KEYS]
+
+
+def _worker_digest(worker: Path) -> dict[str, str]:
+    return {str(p.relative_to(worker)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(worker.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+class TestTelemetry:
+    def test_telemetry_returns_early_on_2xx(
+        self, runner: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scale(monkeypatch, connect=2, max_time=5, total=10)
+        _write_agent_files(tmp_path / "swarm")
+        with _telemetry_receiver() as (url, hits):
+            elapsed = _run_lane(render_qa_brief(TELEMETRY_FACTS, runner), tmp_path, {UPLOADS: url, TELEMETRY: url})
+
+        assert elapsed < 1, elapsed
+        assert sorted(_telemetry_hits(hits)) == sorted(TELEMETRY_KEYS)
+        assert [hit.name for hit in hits[-2:]] == DELIVERY
+        waits = _waits(tmp_path / "swarm")
+        assert len(waits) == len(TELEMETRY_KEYS)
+        assert sum(waits) < 1, waits
+
+    def test_telemetry_connect_timeout_continues(
+        self, runner: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scale(monkeypatch, connect=0.2, max_time=1.0, total=2.0)
+        _write_agent_files(tmp_path / "swarm")
+        with _silent_tls() as silent, _telemetry_receiver() as (url, hits):
+            _run_lane(render_qa_brief(TELEMETRY_FACTS, runner), tmp_path, {UPLOADS: url, TELEMETRY: silent})
+
+        waits = _waits(tmp_path / "swarm")
+        assert len(waits) == len(TELEMETRY_KEYS)
+        assert all(0.1 < wait <= 0.35 for wait in waits), waits
+        assert [hit.name for hit in hits] == DELIVERY
+        assert all(hit.status == 204 for hit in hits)
+
+    @pytest.mark.parametrize(
+        "stalled", ["live/s-1.png", "live/s-1.json", "verdict.json"], ids=["image", "note", "verdict"]
+    )
+    def test_stalled_body_ack_still_delivers_result_and_bundle(
+        self, runner: str, stalled: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scale(monkeypatch, connect=0.2, max_time=0.3, total=1.0)
+        _write_agent_files(tmp_path / "swarm")
+        with _telemetry_receiver({stalled: (204, 1.8)}) as (url, hits):
+            elapsed = _run_lane(render_qa_brief(TELEMETRY_FACTS, runner), tmp_path, {UPLOADS: url, TELEMETRY: url})
+
+        assert elapsed < 1.2, elapsed
+        assert [hit.name for hit in hits[-2:]] == DELIVERY
+        assert sorted(_telemetry_hits(hits)) == sorted(TELEMETRY_KEYS)
+        assert any(key.endswith(stalled) for key in _telemetry_hits(hits))
+
+    @pytest.mark.parametrize("status", [301, 307, 403, 500])
+    def test_telemetry_error_response_is_one_attempt(
+        self, runner: str, status: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scale(monkeypatch, connect=2, max_time=5, total=10)
+        _write_agent_files(tmp_path / "swarm")
+        rules = {key: (status, 0.0) for key in TELEMETRY_KEYS}
+        with _telemetry_receiver(rules) as (url, hits):
+            _run_lane(render_qa_brief(TELEMETRY_FACTS, runner), tmp_path, {UPLOADS: url, TELEMETRY: url})
+
+        assert sorted(_telemetry_hits(hits)) == sorted(TELEMETRY_KEYS)
+        assert all(hit.path == "/factory-qa" for hit in hits)
+        assert [(hit.name, hit.status) for hit in hits[-2:]] == [(name, 204) for name in DELIVERY]
+
+    def test_slow_optional_posts_hit_accumulated_wait_cap(
+        self, runner: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scale(monkeypatch, connect=0.2, max_time=0.3, total=0.5)
+        _write_agent_files(tmp_path / "swarm")
+        rules = {key: (204, 1.5) for key in TELEMETRY_KEYS}
+        with _telemetry_receiver(rules) as (url, hits):
+            elapsed = _run_lane(render_qa_brief(TELEMETRY_FACTS, runner), tmp_path, {UPLOADS: url, TELEMETRY: url})
+
+        assert elapsed < 1.2, elapsed
+        assert sum(_waits(tmp_path / "swarm")) <= 0.6
+        sent = _telemetry_hits(hits)
+        assert 0 < len(sent) < len(TELEMETRY_KEYS)
+        assert len(set(sent)) == len(sent)
+        assert TELEMETRY_FACTS.links.verdict.key not in sent
+        assert [hit.name for hit in hits[-2:]] == DELIVERY
+
+    def test_early_blocked_skips_verdict_and_still_hands_over(self, runner: str, tmp_path: Path) -> None:
+        brief = render_qa_brief(TELEMETRY_FACTS, runner)
+        verdict = sections(brief)["Verdict checkpoint"]
+        assert "skip if you stopped early with `BLOCKED`" in verdict
+        assert "telemetry-1.sh" not in brief_block(brief, "Hand-over")
+        swarm = tmp_path / "swarm"
+        blocked = b'{"verdict": "BLOCKED", "reason": "boot failed"}\n'
+        (swarm / "worker-1").mkdir(parents=True)
+        (swarm / "worker-1" / "result.json").write_bytes(blocked)
+
+        with _telemetry_receiver() as (url, hits):
+            _run_lane(brief, tmp_path, {UPLOADS: url, TELEMETRY: url}, sections=("Hand-over",))
+
+        assert [hit.name for hit in hits] == DELIVERY
+        assert hits[0].body == blocked
+        assert not (swarm / "verdict-1.json").exists()
+        assert not (swarm / "telemetry-1.sh").exists()
+        assert not (swarm / "telemetry-1.wait").exists()
+
+    def test_telemetry_invents_no_observations(
+        self, runner: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scale(monkeypatch, connect=2, max_time=5, total=10)
+        swarm = tmp_path / "swarm"
+        worker = swarm / "worker-1"
+        _write_agent_files(swarm, skip_notes=("s-2",))
+        before = _worker_digest(worker)
+        brief = render_qa_brief(TELEMETRY_FACTS, runner)
+
+        with _telemetry_receiver({"live/s-1.json": (500, 0.0)}) as (url, hits):
+            _run_lane(brief, tmp_path, {UPLOADS: url, TELEMETRY: url}, sections=("Evidence", "Verdict checkpoint"))
+            telemetry = list(hits)
+            _run_lane(brief, tmp_path, {UPLOADS: url, TELEMETRY: url}, sections=("Hand-over",))
+
+        on_disk = {TELEMETRY_FACTS.links.verdict.key: swarm / "verdict-1.json"}
+        for c in TELEMETRY_FACTS.links.checkpoints:
+            on_disk[c.image.key] = worker / c.scenario_id / "after-screenshot.png"
+            on_disk[c.note.key] = swarm / f"checkpoint-1-{c.scenario_id}.json"
+        for hit in telemetry:
+            assert hit.body == on_disk[hit.key].read_bytes(), hit
+        missing = next(c.note.key for c in TELEMETRY_FACTS.links.checkpoints if c.scenario_id == "s-2")
+        assert missing not in _telemetry_hits(telemetry)
+        assert len(telemetry) == len(TELEMETRY_KEYS) - 1
+        assert not (swarm / "checkpoint-1-s-2.json").exists()
+
+        marker = next(hit for hit in telemetry if hit.name == "verdict-1.json")
+        assert json.loads(marker.body) == {
+            "run_id": TELEMETRY_FACTS.run_id, "lane": TELEMETRY_FACTS.lane, "commit": TELEMETRY_FACTS.commit,
+        }
+
+        assert _worker_digest(worker) == before
+        assert hits[-2].body == (worker / "result.json").read_bytes() == b'{"verdict": "pass"}\n'
+        with tarfile.open(fileobj=io.BytesIO(hits[-1].body)) as bundle:
+            names = bundle.getnames()
+        assert not [name for name in names if "telemetry-" in name or "checkpoint-" in name], names
+        assert "./result.json" in names
