@@ -73,6 +73,14 @@ origin columns stay untrusted and require a fresh round rather than guessed orig
   that milestone and preserves earlier observations. [Restart and polling tests](../tests/test_qa_cloud.py)
   cover unknown durations between steps first seen together. Startup receipts
   cannot satisfy a scenario or pass a lane.
+  After closure, the worker can credit a delayed read at the close time only
+  if the final probe listed the object within its existing time limit. The
+  [progress recorder](../lib/qa_lane_progress.py) keeps other observations in
+  `qa-progress/late/`, outside the [diagnosis](../tests/test_qa_lane_diagnosis.py).
+  First visibility gives an upper bound on the event time. Its lower bound
+  remains unknown even if the object was absent from the closing listing.
+  The [cloud tests](../tests/test_qa_cloud.py) distinguish an absent object,
+  an incomplete or failed listing and a restart that lost the listing.
   After bucket deletion, [run detail](../tests/test_qa_run_detail.py) and the
   [dashboard](../tests/test_dashboard.py) still link retained local evidence.
   A folder with only manifests and lane results counts as pruned.

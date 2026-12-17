@@ -1248,7 +1248,9 @@ def test_final_observation_abandons_a_hanging_listing(
     assert lab.lanes()[0][3:5] == _CLOSES[end]
 
 
-def _end_with_hanging_listing(lab: Lab, row: LaneRow, end: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def _end_with_hanging_listing(
+    lab: Lab, row: LaneRow, end: str, monkeypatch: pytest.MonkeyPatch, *, release_delay: float = 0,
+) -> None:
     from lib import qa_cloud
 
     entered = threading.Event()
@@ -1267,6 +1269,7 @@ def _end_with_hanging_listing(lab: Lab, row: LaneRow, end: str, monkeypatch: pyt
         _end_lane(lab, row, row.runner, end)
         assert time.monotonic() - began < 1
         assert entered.is_set()
+        lab.run.now[0] += release_delay
     finally:
         release.set()
 
@@ -1330,6 +1333,263 @@ def _restart(lab: Lab) -> None:
     env = lab.worker.environ
     lab.worker = lab.new_worker()
     lab.worker.environ = env
+
+
+def _put_progress(lab: Lab, runner: str, receipts: dict[str, bytes], artifact: str) -> Milestone:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    if artifact == "receipt":
+        lab.storage.objects[_first_live_key(runner, "startup/doctor-passed.json")] = receipts["doctor-passed"]
+        return Milestone.DOCTOR_PASSED
+    lab.storage.objects[_first_live_key(runner, "s-1.png")] = png()
+    if artifact == "complete":
+        lab.storage.objects[_first_live_key(runner, "s-1.json")] = note("s-1", "visible")
+    return Milestone.CHECKPOINT
+
+
+def _assert_checkout_timeout(lab: Lab, row: LaneRow) -> None:
+    diagnosis = diagnose(_saved_startup(lab, row))
+    assert diagnosis.stage == "checkout-without-boot"
+    db = lab.run.queue.path
+    until = datetime.fromtimestamp(row.started_at + 421, timezone.utc)
+    report = build_diagnosis(
+        load_observations_from_db(db, repo=REPO, until=until), load_progress(db.parent / "qa-progress"),
+        repo=REPO, since=datetime.fromtimestamp(row.started_at - 1, timezone.utc), until=until,
+    )
+    summary = report.runners[row.runner]
+    assert summary.stage_counts == {diagnosis.stage: 1}
+    assert summary.stage_lost_seconds == {diagnosis.stage: 300}
+    first = summary.time_to_first_evidence
+    assert (first.total_attempts, first.sample_size, first.unknown_counts) == (1, 0, {"unknown:not-reached": 1})
+    for name, value in diagnosis.intervals.items():
+        sample = summary.intervals[name]
+        assert sample.total_attempts == 1
+        if isinstance(value, float):
+            assert (sample.sample_size, sample.total_seconds) == (1, value)
+        else:
+            assert (sample.sample_size, sample.unknown_counts) == (0, {value: 1})
+    output = json.dumps([report_to_dict(report), lab.logs])
+    for private in (STREAM_SECRET, row.lane_id, row.agent_id, _first_live_key(row.runner, "")):
+        assert private not in output
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("restart", [False, True], ids=["continuous", "restart"])
+@pytest.mark.parametrize("artifact", ["partial", "complete", "receipt"])
+def test_progress_first_visible_after_close_stays_out_of_window(
+    tmp_path: Path, replay_root: Path, private: bool, restart: bool, artifact: str,
+) -> None:
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+            " VALUES (?, ?, '784', ?, 1, 'full', ?, 'primary', ?, 'running', ?)",
+            (row.run_id, REPO, HEAD_A, runner, row.job_id, row.started_at),
+        )
+    checkout = _first_live_key(runner, "startup/checkout.json")
+    lab.storage.objects[checkout] = receipts["checkout"]
+    lab.worker.stream_activity()
+    del lab.storage.objects[checkout]
+    _end_lane(lab, row, runner, "timeout")
+    before = _saved_startup(lab, row)
+    assert before.observed[Milestone.CHECKOUT_DONE] == row.started_at + 30
+    assert lab.lanes()[0][3:5] == _CLOSES["timeout"]
+    recorder = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
+    main = recorder.path_for(before.attempt)
+    original = main.read_bytes()
+    lab.run.now[0] = row.started_at + 315
+    milestone = _put_progress(lab, runner, receipts, artifact)
+    if restart:
+        _restart(lab)
+    lab.run.now[0] = row.started_at + 360
+    lab.worker.stream_activity()
+    saved = _saved_startup(lab, row)
+    assert saved.observed == before.observed
+    assert saved.reached == before.reached
+    _assert_checkout_timeout(lab, row)
+    assert recorder.load_late(before.attempt) == {
+        milestone: qa_lane_progress.LateObservation(row.started_at + 360, "unrecorded" if restart else "absent"),
+    }
+    late = main.parent / "late" / main.name
+    first = late.read_bytes()
+    for value in (STREAM_SECRET, row.lane_id, row.agent_id, _first_live_key(runner, "")):
+        assert value.encode() not in first
+    if private:
+        _assert_private_startup(lab, runner, replay_root)
+    elif artifact != "receipt":
+        kinds = {record["kind"] for record in stream_records(replay_root, lab)}
+        assert "browser" in kinds and ("scenario" in kinds) == (artifact == "complete")
+    lab.run.now[0] = row.started_at + 420
+    lab.worker.stream_activity()
+    assert main.read_bytes() == original and late.read_bytes() == first
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("closing", ["incomplete", "failed"])
+def test_delayed_listing_after_close_is_late(
+    tmp_path: Path, replay_root: Path, private: bool, closing: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    lab.worker.stream_activity()
+    _put_progress(lab, runner, receipts, "receipt")
+
+    def broken(prefix: str) -> list[str]:
+        raise StorageError(STREAM_SECRET)
+
+    with monkeypatch.context() as transport:
+        if closing == "incomplete":
+            _end_with_hanging_listing(lab, row, "timeout", transport, release_delay=15)
+        else:
+            transport.setattr(lab.storage, "list_keys", broken)
+            _end_lane(lab, row, runner, "timeout")
+    for probe in lab.worker._late_probes.values():
+        probe.future.result(2)
+    before = _saved_startup(lab, row)
+    assert diagnose(before).stage == "accepted-observer-unavailable"
+    lab.run.now[0] = row.started_at + 360
+    lab.worker.stream_activity()
+    assert _saved_startup(lab, row) == before
+    recorder = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
+    seen = 315 if closing == "incomplete" else 360
+    assert recorder.load_late(before.attempt) == {
+        Milestone.DOCTOR_PASSED: qa_lane_progress.LateObservation(row.started_at + seen, closing),
+    }
+    assert STREAM_SECRET not in str(lab.logs)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+def test_mixed_listing_credits_only_proven_progress(
+    tmp_path: Path, replay_root: Path, private: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    lab.worker.stream_activity()
+    ready = _first_live_key(runner, "startup/ready.json")
+    lab.storage.objects[ready] = receipts["ready"]
+    fetch = lab.storage.fetch
+
+    def unavailable(key: str, dest: Path, cap: int) -> bool:
+        return False if key == ready else fetch(key, dest, cap)
+
+    with monkeypatch.context() as transport:
+        transport.setattr(lab.storage, "fetch", unavailable)
+        _end_lane(lab, row, runner, "timeout")
+    assert _saved_startup(lab, row).reached == Milestone.RUNNER_ACCEPTED
+    lab.run.now[0] = row.started_at + 315
+    _put_progress(lab, runner, receipts, "complete")
+    lab.run.now[0] = row.started_at + 360
+    listings = len(lab.storage.listed)
+    lab.worker.stream_activity()
+    assert len(lab.storage.listed) == listings + 1
+    saved = _saved_startup(lab, row)
+    assert saved.reached == Milestone.APP_READY
+    assert saved.observed[Milestone.APP_READY] == row.started_at + 300
+    recorder = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
+    assert recorder.load_late(saved.attempt) == {
+        Milestone.CHECKPOINT: qa_lane_progress.LateObservation(row.started_at + 360, "absent"),
+    }
+
+
+def _timeout_during_fetch(lab: Lab, row: LaneRow, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib import qa_cloud
+
+    held = []
+    release = threading.Event()
+    fetch = lab.storage.fetch
+    joins = []
+    join = threading.Thread.join
+
+    def hold(key: str, dest: Path, cap: int) -> bool:
+        if key.endswith("/ready.json"):
+            held.append(threading.current_thread())
+            release.wait(5)
+        return fetch(key, dest, cap)
+
+    def timed_join(thread: threading.Thread, timeout: float | None = None) -> None:
+        joins.append((thread, timeout))
+        join(thread, timeout)
+
+    with monkeypatch.context() as transport:
+        transport.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0.05)
+        transport.setattr(threading.Thread, "join", timed_join)
+        transport.setattr(lab.storage, "fetch", hold)
+        try:
+            began = time.monotonic()
+            _end_lane(lab, row, row.runner, "timeout")
+            assert time.monotonic() - began < 1
+            [timeout] = [duration for thread, duration in joins if thread in held]
+            assert 0 < timeout <= 0.05
+            assert lab.fakes[row.runner].stopped == [lab.agent_id(1)]
+            lab.run.now[0] = row.started_at + 315
+        finally:
+            release.set()
+    for probe in lab.worker._late_probes.values():
+        probe.future.result(2)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+def test_delayed_fetch_after_close_is_proven_in_window(
+    tmp_path: Path, replay_root: Path, private: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _backend()
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, runner, private)
+    lab.storage.objects[_first_live_key(runner, "startup/boot.json")] = receipts["boot"]
+    lab.worker.stream_activity()
+    lab.storage.objects[_first_live_key(runner, "startup/ready.json")] = receipts["ready"]
+    _timeout_during_fetch(lab, row, monkeypatch)
+    assert _saved_startup(lab, row).reached == Milestone.BOOT_STARTED
+    lab.run.now[0] = row.started_at + 360
+    lab.worker.stream_activity()
+    saved = _saved_startup(lab, row)
+    assert saved.observed[Milestone.APP_READY] == row.started_at + 300
+    assert diagnose(saved).intervals["boot"] == 270
+    assert not qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress").load_late(saved.attempt)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("private", [True, False], ids=["private", "full"])
+@pytest.mark.parametrize("artifact", ["partial", "complete", "receipt"])
+def test_late_evidence_leaves_close_path_untouched(
+    tmp_path: Path, replay_root: Path, private: bool, artifact: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _backend()
+    results = []
+    for case in ("baseline", artifact):
+        root = replay_root / case
+        (root / "qa").mkdir(parents=True)
+        root.chmod(0o755)
+        (root / "qa").chmod(0o750)
+        lab, row, receipts = _startup_lab(tmp_path / case, root, runner, private)
+        lab.worker.stream_activity()
+        lab.storage.objects[_first_live_key(runner, "startup/ready.json")] = receipts["ready"]
+        _timeout_during_fetch(lab, row, monkeypatch)
+        if case != "baseline":
+            milestone = _put_progress(lab, runner, receipts, case)
+        lab.run.now[0] = row.started_at + 360
+        lab.worker.stream_activity()
+        lab.tick()
+        [closed] = lab.worker._lanes(row.run_id)
+        assert closed.finished_at == row.started_at + 300 and closed.result is None
+        assert lab.lanes() == [(0, "head", 1, *_CLOSES["timeout"], runner)]
+        assert lab.fakes[runner].stopped == [lab.agent_id(1)]
+        assert len(lab.launched()) == 1 and lab.header()["result"] == "BLOCKED"
+        launches = [replace(lane, lane_id="", brief="") for lane in lab.launched()]
+        results.append((lab.lanes(), launches, lab.fakes[runner].stopped, lab.header()["result"]))
+        saved = _saved_startup(lab, row)
+        assert saved.reached == Milestone.APP_READY
+        assert saved.observed[Milestone.APP_READY] == closed.finished_at
+        if case != "baseline":
+            recorder = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
+            assert recorder.load_late(saved.attempt) == {
+                milestone: qa_lane_progress.LateObservation(row.started_at + 360, "absent"),
+            }
+    assert results[0] == results[1]
 
 
 def _end_at(lab: Lab, row: LaneRow, runner: str, end: str, at: float) -> None:
@@ -1406,7 +1666,7 @@ def test_late_private_probe_keeps_its_observation_time(
         lab.run.now[0] = closed_at + 1
     finally:
         release.set()
-    assert Milestone.APP_READY in late[0].result(2)[0]
+    assert Milestone.APP_READY in late.future.result(2)[0]
 
     def broken(key: str, dest: Path, cap: int) -> bool:
         raise StorageError("503")
@@ -1456,7 +1716,7 @@ def test_startup_read_after_close_excludes_post_close_delay(
         release.set()
     monkeypatch.setattr(lab.storage, "fetch", fetch)
     for probe in lab.worker._late_probes.values():
-        probe[0].result(2)
+        probe.future.result(2)
     lab.run.now[0] = closed_at + 60
     lab.worker.stream_activity()
 
@@ -1623,6 +1883,7 @@ def test_replayed_checkpoint_after_close_leaves_activity_interval_unknown(
     lab.worker.stream_activity()
     saved = _saved_startup(lab, row)
     assert saved.reached == Milestone.CHECKPOINT
+    assert saved.observed[Milestone.CHECKPOINT] == lab.run.now[0] - 60
     assert diagnose(saved).intervals["activity→checkpoint"] == "unknown:implied"
     assert [r["id"] for r in stream_records(replay_root, lab) if r.get("kind") == "scenario"] == ["s-1"]
 
@@ -7940,8 +8201,14 @@ def test_late_private_timeout_checkpoint_is_saved_after_restart(
         lab.storage.objects[key] = note("s-1", "private session")
     lab.worker.stream_activity()
     [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
-    assert saved["reached"] == "CHECKPOINT"
-    assert set(saved["observed"]) == {"LAUNCH_CALLED", "RUNNER_ACCEPTED", "CHECKPOINT"}
+    expected = "APP_READY" if probe == "startup" else "CHECKPOINT"
+    assert saved["reached"] == expected
+    assert set(saved["observed"]) == {"LAUNCH_CALLED", "RUNNER_ACCEPTED", expected}
+    assert saved["observed"][expected] == start + 300
+    if probe == "startup":
+        recorder = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
+        attempt = qa_lane_progress.Attempt(saved["lane_id"], saved["run_id"], 1, runner)
+        assert recorder.load_late(attempt)[Milestone.CHECKPOINT].closing == "absent"
     assert lab.storage.fetched.count(key) == 1
     assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(-1,)]
     assert lane_telemetry(lab) == []
