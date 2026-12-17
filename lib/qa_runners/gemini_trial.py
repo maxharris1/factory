@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import ipaddress
 import json
 import math
 import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import time
@@ -21,6 +23,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, get_args
+from urllib.parse import urlsplit
 
 from lib import exposure, qa_capabilities, qa_evidence, qa_storage
 from lib.factory_md import QaConfig
@@ -55,11 +58,26 @@ ENV_ALLOWLIST = frozenset({
     "QA_BRIEF",
     "QA_EVIDENCE_DIR",
     "QA_BROWSER",
+    "QA_ORIGIN",
 })
 
 _REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 _PROBE_TIMEOUT_SECONDS = 10
 _GIT_ENV = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+_KILL_GRACE_SECONDS = 5
+
+
+def _loopback_origin(origin: str) -> bool:
+    try:
+        parts = urlsplit(origin)
+        host = ipaddress.ip_address(parts.hostname or "")
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "http" and host.is_loopback and port is not None and port > 0
+        and "@" not in parts.netloc and parts.path in ("", "/") and not parts.query and not parts.fragment
+    )
 
 
 @dataclass(frozen=True)
@@ -71,10 +89,13 @@ class TrialWorkspace:
     browser: Path
     reset_fixture: Callable[[], None]
     outside: tuple[Path, ...] = ()
+    origin: str | None = None
 
     def __post_init__(self) -> None:
         if not self.client.is_absolute():
             raise ValueError(f"client must be an explicit absolute path: {self.client}")
+        if self.origin is not None and not _loopback_origin(self.origin):
+            raise ValueError(f"origin must be http://<loopback IP>:<port>/: {self.origin!r}")
 
     @property
     def home(self) -> Path:
@@ -136,6 +157,8 @@ def build_invocation(ws: TrialWorkspace, lane: Lane) -> Invocation:
         "QA_EVIDENCE_DIR": str(ws.evidence),
         "QA_BROWSER": str(ws.browser),
     }
+    if ws.origin is not None:
+        env["QA_ORIGIN"] = ws.origin
     return Invocation(argv=argv, env=env, cwd=ws.checkout, stdin_path=stdin_path)
 
 
@@ -843,6 +866,79 @@ class WorkerTransport(Protocol):
     def poll(self, handle: WorkerHandle) -> PollResult: ...
     def terminate(self, handle: WorkerHandle) -> None: ...
     def confirm_gone(self, handle: WorkerHandle) -> bool | None: ...
+
+
+class LocalProcessTransport:
+    def __init__(self) -> None:
+        self._procs: dict[str, tuple[str, subprocess.Popen[bytes]]] = {}
+        self._gone: set[tuple[str, str]] = set()
+
+    def _own(self, handle: WorkerHandle) -> subprocess.Popen[bytes] | None:
+        nonce, proc = self._procs.get(handle.handle_id or "", (None, None))
+        return proc if nonce == handle.nonce else None
+
+    def start(self, invocation: Invocation, nonce: str, stream_path: Path) -> WorkerHandle:
+        root = invocation.stdin_path.parent.resolve(strict=True)
+        expected_stream = root / stream_path.relative_to(invocation.stdin_path.parent)
+        with (
+            _open_isolated_file(invocation.stdin_path, root / invocation.stdin_path.name, write=False) as stdin,
+            _open_isolated_file(stream_path, expected_stream, write=True) as stdout,
+        ):
+            proc = subprocess.Popen(
+                invocation.argv,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=subprocess.DEVNULL,
+                cwd=invocation.cwd,
+                env=invocation.env,
+                start_new_session=True,
+            )
+        self._procs[str(proc.pid)] = (nonce, proc)
+        return WorkerHandle(nonce, str(proc.pid))
+
+    def poll(self, handle: WorkerHandle) -> PollResult:
+        proc = self._own(handle)
+        if proc is None:
+            return PollResult("unknown", handle.nonce)
+        returncode = proc.poll()
+        if returncode is None:
+            return PollResult("running", handle.nonce)
+        return PollResult("exited", handle.nonce, returncode)
+
+    def terminate(self, handle: WorkerHandle) -> None:
+        proc = self._own(handle)
+        if proc is None:
+            return
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(_KILL_GRACE_SECONDS)
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+    def confirm_gone(self, handle: WorkerHandle) -> bool | None:
+        if (handle.handle_id, handle.nonce) in self._gone:
+            return True
+        proc = self._own(handle)
+        if proc is None:
+            return None
+        try:
+            proc.wait(_KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            return None
+        deadline = time.monotonic() + _KILL_GRACE_SECONDS
+        while True:
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                del self._procs[str(proc.pid)]
+                self._gone.add((str(proc.pid), handle.nonce))
+                return True
+            except OSError:
+                return None
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
 
 @dataclass(frozen=True)
