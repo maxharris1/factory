@@ -362,12 +362,14 @@ def _checkout(run: _Run) -> bool:
         hidden = [line[2:] for line in _git(tree, "ls-files", "-v").splitlines() if not line.startswith("H ")]
         changed = _git(tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no")
         extra = _git(tree, "ls-files", "--others", "--exclude-per-directory=.gitignore")
-        dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()), *extra.splitlines()]
+        ignored = _git(tree, "ls-files", "--others", "--ignored", "--directory", "--exclude-per-directory=.gitignore")
+        dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()), *extra.splitlines(),
+                 *(path for path in ignored.splitlines() if path.endswith("/"))]
         if dirty:
             raise ValueError(f"worktree has local changes, left untouched: {', '.join(dirty[:5])}")
         reused = _git(tree, "rev-parse", "HEAD") == sha and _git(tree, "branch", "--show-current") == ""
         if not reused:
-            _git(tree, "checkout", "--detach", sha)
+            _git(tree, "checkout", "--no-overwrite-ignore", "--detach", sha)
     else:
         _git(clone, "worktree", "add", "--detach", str(tree), sha)
     if _git(tree, "rev-parse", "HEAD") != sha:

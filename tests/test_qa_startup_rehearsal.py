@@ -184,17 +184,22 @@ def staged_extra(tree):
     git(tree, "add", "extra.py")
 
 
+def ignored_package(tree):
+    (tree / "built").mkdir()
+    (tree / "built" / "__init__.py").write_text("VALUE = 'local'\n")
+
+
 def hidden(tree):
     git(tree, "update-index", "--assume-unchanged", "version")
     unstaged(tree)
 
 
 def source(tree):
-    return {path.name: path.read_bytes() for path in tree.iterdir() if path.is_file() and path.name != ".git"}
+    return {str(path.relative_to(tree)): path.read_bytes() for path in tree.rglob("*") if path.is_file() and path.name != ".git"}
 
 
 @pytest.mark.parametrize("tamper, start", [
-    *((tamper, "target") for tamper in (unstaged, staged, deleted, extra, staged_extra, hidden)),
+    *((tamper, "target") for tamper in (unstaged, staged, deleted, extra, staged_extra, hidden, ignored_package)),
     (extra, "base"), (staged_extra, "base"),
 ])
 def test_changed_worktree_is_blocked_untouched_and_never_booted(tmp_path, tamper, start):
@@ -230,6 +235,26 @@ def test_reuse_keeps_ignored_lane_outputs_and_switches_clean_revisions(tmp_path)
         assert git(spec.worktree_dir, "rev-parse", "HEAD") == revision
     assert (spec.worktree_dir / "version").read_text() == "target"
     assert len(lines(spec.worktree_dir / "launches")) == 4
+
+
+@pytest.mark.parametrize("path", ["go", "built/__init__.py"])
+def test_switch_that_would_overwrite_ignored_local_file_is_blocked(tmp_path, path):
+    target = make_repo(tmp_path)
+    origin = tmp_path / "origin"
+    lane = dict(boot="echo $$ >> launches")
+    assert run_candidate_startup(StartupSpec.load(write_spec(tmp_path, target, {}, lane=lane))).status == "READY"
+    tree = tmp_path / "worktree"
+    for root, text in ((tree, "local"), (origin, "revision")):
+        (root / path).parent.mkdir(exist_ok=True)
+        (root / path).write_text(text)
+    git(origin, "add", "-f", path)
+    git(origin, "commit", "-m", "track ignored path")
+    revision = git(origin, "rev-parse", "HEAD")
+    before = source(tree)
+    result = run_candidate_startup(StartupSpec.load(write_spec(tmp_path, revision, {}, lane=lane)))
+    assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "checkout")
+    assert source(tree) == before
+    assert git(tree, "rev-parse", "HEAD") == target
 
 
 def test_checkout_missing_revision_is_blocked_setup(tmp_path):
