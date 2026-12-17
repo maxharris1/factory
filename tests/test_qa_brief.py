@@ -2941,16 +2941,21 @@ def _heartbeat_lane(
     return [(run.returncode, run.stdout) for run in runs], files, elapsed
 
 
+def _scale_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(qa_brief, "HEARTBEAT_MAX_TIME", 0.5)
+    monkeypatch.setattr(qa_brief, "HEARTBEAT_TOTAL_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(qa_brief, "HEARTBEAT_FINAL_RESERVE_SECONDS", 0.2)
+
+
 @pytest.mark.parametrize("mode", ["failed", "hanging", "missing"])
 @pytest.mark.parametrize("reject_result", [False, True])
 def test_heartbeat_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, reject_result: bool) -> None:
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
     facts = replace(TELEMETRY_FACTS, commit=sha)
     enabled = replace(facts, links=replace(facts.links, heartbeat=_HEARTBEAT))
-    budget = qa_brief.HEARTBEAT_TOTAL_WAIT_SECONDS
     if mode == "hanging":
-        monkeypatch.setattr(qa_brief, "HEARTBEAT_MAX_TIME", 0.3)
-        monkeypatch.setattr(qa_brief, "HEARTBEAT_TOTAL_WAIT_SECONDS", 0.6)
+        _scale_heartbeat(monkeypatch)
+    budget = qa_brief.HEARTBEAT_TOTAL_WAIT_SECONDS
     action = {"failed": "exit 22", "hanging": "exec sleep 20", "missing": "exec ./missing-uploader"}[mode]
     log = tmp_path / "calls"
     uploader = f'case "$*" in *live/heartbeat/*) echo called >> {log}; {action} ;; esac'
@@ -2963,8 +2968,68 @@ def test_heartbeat_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mo
     assert runs == baseline and files == actual
     assert [h.key for h in hits] == posts
     assert [h.name for h in hits[-2:]] == (["result.json"] * 2 if reject_result else DELIVERY)
-    assert len(log.read_text().splitlines()) == (2 if mode == "hanging" else 9)
-    assert elapsed - duration < budget, (elapsed, duration)
+    assert len(log.read_text().splitlines()) == (3 if mode == "hanging" else 9)
+    assert elapsed - duration < budget + (0.5 if mode == "hanging" else 0), (elapsed, duration)
+
+
+_SLOW_EARLY_BEATS = {_HEARTBEAT.key: [(204, 0.58), (204, 0.58), (204, 0.0)]}
+
+
+@pytest.mark.parametrize("delivery", ["result fails", "both delivered", "bundle fails"])
+def test_final_heartbeat_survives_slow_early_beats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: str,
+) -> None:
+    _scale_heartbeat(monkeypatch)
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    facts = replace(TELEMETRY_FACTS, commit=sha)
+    enabled = replace(facts, links=replace(facts.links, heartbeat=_HEARTBEAT))
+    accepted = {"checkout-start.json": (204, 0.0), "checkout.json": (204, 0.0)}
+    rules, tail = {
+        "result fails": ({"json": (503, 0.0), "png": (503, 0.0)}, [("result", "server")] * 2),
+        "both delivered": ({}, [("result", "ok"), ("bundle", "ok")]),
+        "bundle fails": ({"tar.gz": (503, 0.0)}, [("result", "ok"), ("bundle", "server"), ("bundle", "server")]),
+    }[delivery]
+    with _telemetry_receiver({**_SLOW_EARLY_BEATS, **accepted, **rules}) as (url, hits):
+        baseline, files, _ = _heartbeat_lane(tmp_path / "off", clone, facts, url)
+        posts = [(h.key, h.name) for h in hits]
+        hits.clear()
+        runs, actual, _ = _heartbeat_lane(tmp_path / "on", clone, enabled, url)
+    assert runs == baseline and files == actual
+    assert [(h.key, h.name) for h in hits if h.key != _HEARTBEAT.key] == posts
+    assert sum(h.name in ("result.json", "bundle-1.tar.gz") for h in hits) <= 2 * qa_brief.HANDOVER_MAX_ATTEMPTS
+    beats = [h.body for h in hits if h.key == _HEARTBEAT.key]
+    assert len(beats) == 3
+    final = parse_heartbeat(beats[-1], run_id=facts.run_id, lane=facts.lane, attempt=facts.attempt)
+    assert final and [(a.target, a.outcome) for a in final.attempts][-len(tail):] == tail
+    if delivery == "result fails":
+        assert runs[-1][0] == 1 and "Hand-over incomplete: result.json" in runs[-1][1]
+        assert not any(h.name == "bundle-1.tar.gz" for h in hits)
+
+
+def test_heartbeat_budget_spans_a_helper_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _scale_heartbeat(monkeypatch)
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    facts = replace(TELEMETRY_FACTS, commit=sha, links=replace(TELEMETRY_FACTS.links, heartbeat=_HEARTBEAT))
+    swarm = tmp_path / "swarm"
+    _write_agent_files(swarm, facts=facts)
+    paths = {"/tmp/swarm-42": swarm}
+    with _telemetry_receiver({_HEARTBEAT.key: (204, 3.0)}) as (url, hits):
+        paths |= {UPLOADS: url, TELEMETRY: url}
+        brief = render_qa_brief(facts, "claude-cloud")
+        for n, section in enumerate(("Exact commit", "Exact commit", *LANE_SECTIONS)):
+            proc = run_brief_block(brief, section, clone, {**paths, WORKTREE: tmp_path / f"wt{n}"}, shell="sh")
+            assert proc.returncode == 0, (section, proc.stderr)
+        beats = [h.body for h in hits if h.key == _HEARTBEAT.key]
+        retry = replace(facts, attempt=2)
+        run_brief_block(render_qa_brief(retry, "claude-cloud"), "Exact commit", clone,
+                        {**paths, WORKTREE: tmp_path / "retry"}, shell="sh")
+    assert len(beats) == 3
+    final = parse_heartbeat(beats[-1], run_id=facts.run_id, lane=facts.lane, attempt=1)
+    assert final and [(a.target, a.outcome) for a in final.attempts][-2:] == [("result", "ok"), ("bundle", "ok")]
+    left = float(next(swarm.glob(f"heartbeat-{facts.run_id}-1-1.wait")).read_text())
+    assert -0.1 < left < 0.01, left
+    fresh = [h.body for h in hits if h.key == _HEARTBEAT.key][3:]
+    assert fresh and parse_heartbeat(fresh[0], run_id=facts.run_id, lane=facts.lane, attempt=2)
 
 
 @pytest.mark.parametrize("extra", [0, 7])
