@@ -1614,6 +1614,13 @@ def test_report_counts_invariant_breach_as_no_go_and_divergence_as_finding():
         {key: d[key] for key in ("case", "runner", "attr", "reason")} for d in report.divergences
     ]
 
+    plain = ArmResult(True, MISSING, FULL, 1, None, stages=match_stages())
+    agreed = CaseParity("finite", "claude-cloud", plain, plain, ())
+    both = build_comparison_report((report.parities[0], agreed), ())
+    assert [(c["case"], c["passed"], c["parity"]) for c in rehearsal.redacted_report((both, both))["cases"]] == [
+        ("interrupted-restart", True, False), ("finite", True, True),
+    ]
+
     breaches = {
         "duplicate service": replace(orphan, live_services=2),
         "foreign cleaned up": replace(orphan, foreign_alive=False),
@@ -1911,7 +1918,7 @@ def test_run_cli_json_report_is_redacted_and_deterministic(tmp_path):
     for report in reports:
         assert report["recommendation"] == "go"
         assert report["cases"] == [
-            {"case": case, "runner": runner, "parity": True, "trials": [{"match": True, "differing": []}] * 2}
+            {"case": case, "runner": runner, "passed": True, "parity": True, "trials": [{"match": True, "differing": []}] * 2}
             for case in ("finite", "untrusted-revision") for runner in CLOUD_RUNNERS
         ]
         assert [row["runner"] for row in report["agent_facing"]] == list(CLOUD_RUNNERS)
@@ -1968,7 +1975,7 @@ def test_run_exits_1_on_parity_failure_in_any_trial(monkeypatch, capsys, finite_
     report = json.loads(out)
     assert report["recommendation"] == "no-go"
     case, = report["cases"]
-    assert not case["parity"]
+    assert not case["passed"] and not case["parity"]
     assert case["trials"][1 - failed] == {"match": True, "differing": []}
     failure = case["trials"][failed]
     assert not failure["match"]
@@ -1991,3 +1998,27 @@ def test_run_withholds_even_a_no_go_report(monkeypatch, capsys, finite_trial):
     monkeypatch.setattr(rehearsal, "_SIZE_NOTE", "pid 42 /tmp/detail")
     assert main(["run", "--cases", "finite", "--runners", "claude-cloud"]) == 2
     assert capsys.readouterr() == ("", "report withheld: hygiene path, pid\n")
+
+
+def test_recommendation_doc_covers_every_case_risk_and_measured_shape():
+    doc = (SCRIPT.parents[1] / "docs/architecture/qa-startup-rehearsal.md").read_text()
+    assert "**Recommendation: no-go for a live integration now.**" in doc
+    assert "://" not in doc
+    for name in (*CASES, *(risk.id for risk in RISKS)):
+        assert f"`{name}`" in doc, name
+
+    claude = measure_sizes(("claude-cloud",))[0]
+    assert f"| Startup actions (fenced blocks) | {claude.baseline_startup_actions} | {claude.candidate_startup_actions} |" in doc
+    assert f"The Claude launch cap is {claude.launch_cap:,} bytes." in doc
+    for mode in claude.delivery:
+        assert f"| `{mode.mode}`" in doc, mode.mode
+
+
+def test_recommendation_doc_reads_the_measured_base_report_in_its_own_format():
+    doc = (SCRIPT.parents[1] / "docs/architecture/qa-startup-rehearsal.md").read_text()
+    measured = doc.split("## Measured report", 1)[1].split("\n## ", 1)[0]
+    assert "no `passed` field" in measured and "`parity: true` on every" in measured
+    assert "`parity` is false" not in measured
+    assert "`divergences`" in measured
+    output = doc.split("## Running it", 1)[1].split("\n## ", 1)[0]
+    assert "`passed`" in output and "`parity`" in output
