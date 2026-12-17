@@ -11,9 +11,9 @@ from typing import Literal
 
 from lib.brief.qa import LaneKind
 from lib.qa_lane_diagnosis import _ResolvedAttempt, _slow_attempt_status
-from lib.qa_lane_progress import CONFIRMED_STOP_REPLY_CLASSES, Attempt, LaneProgress, Milestone, ObservationRecord
+from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ObservationRecord
 from lib.qa_stage_budget import BudgetPolicy
-from lib.qa_stage_clock import Observation, StageKey, _fold, _order
+from lib.qa_stage_clock import Observation, StageKey, _ended_by, _fold, _order
 from lib.qa_stage_watch import WatchInput, WatchInputs, _classify
 
 Rule = Literal["stage", "fixed"]
@@ -140,12 +140,14 @@ def _warnings_at(
     if row.status == "overdue":
         eligible = tick - (row.clock.observed - row.decision.seconds)
         found.append(FirstWarning("stage", attempt, role, row.decision.stage.label, eligible, tick))
+    if progress.reached == Milestone.BUNDLE or _ended_by(progress) is not None:
+        return found
     status, stage = _slow_attempt_status(
         _ResolvedAttempt(
             id=attempt.lane_id, lane=(), runner=attempt.runner, kind=role, start=None, outcome="active",
             end=None, started=None, activity_observable=progress.activity_observable,
         ),
-        _ends(progress),
+        (),
         (attempt, dict(progress.observed), progress.activity_observable, progress.observer, progress.stop),
         conflicting=False,
         cutoff=tick,
@@ -157,13 +159,3 @@ def _warnings_at(
         found.append(FirstWarning("fixed", attempt, role, stage, eligible, tick))
     return found
 
-
-def _ends(progress: LaneProgress) -> list[dict]:
-    ends = []
-    if progress.provider is not None and progress.provider.state in ("finished", "failed"):
-        at = progress.provider.observed_at
-        ends.append({"at": at, "finished_at": at, "state": "reported"})
-    if progress.stop is not None and progress.stop.reply_class in CONFIRMED_STOP_REPLY_CLASSES:
-        at = progress.stop.observed_at
-        ends.append({"at": at, "finished_at": at, "state": "cancelled"})
-    return ends

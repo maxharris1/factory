@@ -150,3 +150,25 @@ def test_report_names_no_lane_or_run():
         "ordinal": 1, "runner": "claude-cloud", "attempt": 1, "lane_role": "head", "rule": "stage",
         "stage": "CHECKOUT_DONE>BOOT_STARTED", "eligible_at": None, "warned_at": None, "poll_delay": 0.0,
     }
+
+
+@pytest.mark.parametrize("end", [
+    M.BUNDLE, ProviderState("finished", 0), ProviderState("failed", 0), StopReply("acknowledged", 0),
+])
+def test_an_end_between_the_fixed_deadline_and_the_next_poll_raises_no_late_warning(end):
+    facts = [*stuck_at_checkout(until=450), fact(LANE, 450, end)]
+
+    assert warnings(replay(SPEC, facts, ROLES, ticks(0, 300, 600))) == [("stage", LANE, 180, 300)]
+    assert warnings(replay(SPEC, facts, ROLES, ticks(0, 300, 420, 600))) == [
+        ("stage", LANE, 180, 300),
+        ("fixed", LANE, 420, 420),
+    ]
+
+
+@pytest.mark.parametrize("terminal", [M.BOOT_REFUSED, M.DOCTOR_FAILED])
+def test_a_terminal_milestone_ends_the_attempt_for_both_rules(terminal):
+    ended = [*stuck_at_checkout(), fact(LANE, 90, terminal)]
+    still_booting = [*stuck_at_checkout(), fact(LANE, 90, M.BOOT_STARTED)]
+
+    assert replay(SPEC, ended, ROLES, ticks(*range(0, 901, 60))).warnings == ()
+    assert warnings(replay(SPEC, still_booting, ROLES, ticks(*range(0, 901, 60))))[-1] == ("fixed", LANE, 420, 420)
