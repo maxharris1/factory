@@ -46,6 +46,7 @@ pause alone cannot identify which project caused it.
 | --- | --- |
 | No launch recorded | Eligibility, queue, cancellation and runner availability |
 | Accepted, no checkpoint observed | Observer state, collection errors, last positive milestone and worker changes. Acceptance alone cannot prove execution. |
+| Running lane with [waiting scenarios](../tests/test_dashboard_qa_lane_checkpoints.py) | A row waits for its own result. The previous checkpoint time cannot establish when another scenario started. |
 | Checkpoint, no bundle | Last assigned scenario, result presence and collection status. Missing data cannot prove a failed upload. |
 | Unconfirmed stop at the deadline | After five failed stops, the [worker](../lib/qa_cloud.py) flags the run and lane under `qa-runner-circuit-open` and retries every five minutes. Check provider shutdown. The [lane keeps its capacity](../tests/test_qa_cloud.py) until confirmation. Other launches can continue unless the flag also reports a launch pause. |
 | Bundle, no report | Collection, evidence validation and publication time. Separate lane closure from tracker publication. |
