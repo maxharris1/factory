@@ -616,3 +616,33 @@ def test_explain_3_read_only_bounded_redacted(
     assert usage.returncode == 0, usage.stderr
     assert usage.stdout == sample
     assert _fingerprint(snapshot) == before
+
+
+def test_ordered_fallback_needs_current_order_project_circuit_and_no_lane(tmp_path: Path) -> None:
+    lab = _five_reports(tmp_path, None)
+    run = lab.run
+    comment, (_, body) = list(lab.posted.items())[-1]
+    run.post(comment, body)
+    run.poll(3)
+    qa = run.thread.base.factory.qa
+    db = snapshot_with_mix(run.queue.path, tmp_path / "snapshot.db")
+
+    def possible(config: QaConfig) -> bool:
+        [entry] = explain_snapshot(config, db, [TICKET], as_of=run.now[0])["tickets"]
+        return entry["queue"]["fallback_at_claim"]
+
+    assert possible(qa)
+    assert not possible(replace(qa, runners=qa.runners[::-1]))
+    assert not possible(replace(qa, runners=qa.runners[:1]))
+    assert not possible(replace(qa, shootout=True))
+    assert not possible(replace(qa, allocation=CLAUDE_ONLY))
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("UPDATE qa_runner_failures SET failures = 4")
+    assert not possible(qa)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("UPDATE qa_runner_failures SET failures = 5")
+        connection.execute(
+            "UPDATE jobs SET detail = json_set(detail, '$.run_id', (SELECT run_id FROM qa_lanes LIMIT 1)) "
+            "WHERE action = 'qa' AND state = 'queued'"
+        )
+    assert not possible(qa)
