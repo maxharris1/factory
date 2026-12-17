@@ -30,7 +30,9 @@ from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
 from lib.factory_md import QaLane
 from lib.qa_cloud import s_id
 from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP
-from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink, StartupLink, links_for_lane
+from lib.qa_storage import (
+    STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink, StartupLink, UploadLink, links_for_lane,
+)
 from tests.procs import alive
 from tests.regenerate_brief_snapshots import (
     BASE_COMMIT,
@@ -379,9 +381,14 @@ def _result_post(facts: LaneFacts) -> list[str]:
     return _form_post("result.json", facts.links.result, path, qa_brief.HANDOVER_RESULT_MAX_TIME)
 
 
+def _bundle_file(facts: LaneFacts, swarm: Path | str | None = None) -> str:
+    identity = f"{facts.run_id} {facts.lane} {facts.attempt} {qa_brief._tested(facts, qa_brief._KINDS[facts.kind])}"
+    state = f"handover-{facts.lane}-{hashlib.sha256(identity.encode()).hexdigest()[:12]}"
+    return f"{swarm or f'/tmp/swarm-{facts.pr}'}/{state}/bundle-{facts.lane}.tar.gz"
+
+
 def _bundle_post(facts: LaneFacts) -> list[str]:
-    path = f"/tmp/swarm-{facts.pr}/bundle-{facts.lane}.tar.gz"
-    return _form_post("bundle", facts.links.bundle, path, qa_brief.HANDOVER_BUNDLE_MAX_TIME)
+    return _form_post("bundle", facts.links.bundle, _bundle_file(facts), qa_brief.HANDOVER_BUNDLE_MAX_TIME)
 
 
 PACK = ["[", "-f", "$s.packed", "]", "||", "pack", "||", "continue"]
@@ -483,7 +490,7 @@ def test_hand_over_runs_the_result_post_before_the_bundle(case: str, tmp_path: P
     assert log.read_text().splitlines() == [
         f"curl {swarm}/worker-{facts.lane}/result.json",
         "tar",
-        f"curl {swarm}/bundle-{facts.lane}.tar.gz",
+        f"curl {_bundle_file(facts, swarm)}",
     ]
 
 
@@ -516,7 +523,7 @@ def test_hand_over_stops_and_fails_at_the_first_failed_step(case: str, failing: 
     steps = [
         f"curl {swarm}/worker-{facts.lane}/result.json",
         "tar",
-        f"curl {swarm}/bundle-{facts.lane}.tar.gz",
+        f"curl {_bundle_file(facts, swarm)}",
     ]
     stop = next(index for index, step in enumerate(steps) if failing in step)
     assert proc.returncode != 0
@@ -560,7 +567,7 @@ def test_hand_over_bundles_only_after_a_2xx_result_post(case: str, status: int, 
     worker = swarm / f"worker-{facts.lane}"
     worker.mkdir(parents=True)
     (worker / "result.json").write_text("{}")
-    bundle = swarm / f"bundle-{facts.lane}.tar.gz"
+    bundle = Path(_bundle_file(facts, swarm))
     with _storage({"result.json": status}) as (url, posts):
         proc = run_brief_block(render_qa_brief(facts, "claude-cloud"), "Hand-over", tmp_path,
                                {f"/tmp/swarm-{facts.pr}": swarm, UPLOADS: url}, errexit=False)
@@ -2519,7 +2526,7 @@ def test_handover_fault_stops_and_names_its_delivery(
     assert _last_line(runs[0]) == f"Hand-over incomplete: {failing}, {delivery}"
     attempts = [DELIVERY[DELIVERY.index("result.json" if failing == "result.json" else "bundle-1.tar.gz")]] * 2
     assert [hit.name for hit in hits] == (attempts if failing == "result.json" else ["result.json", *attempts])
-    assert (tmp_path / "swarm" / "bundle-1.tar.gz").exists() == (failing != "result.json")
+    assert bool(list((tmp_path / "swarm").glob("handover-1-*/bundle-1.tar.gz"))) == (failing != "result.json")
 
 
 def test_handover_prose_states_the_retry_and_stop_rule() -> None:
@@ -2681,6 +2688,32 @@ def test_handover_repacks_for_a_new_run_after_a_refused_bundle(shell: str, tmp_p
     assert hits[3].body == b'{"run": 8}\n'
     with tarfile.open(fileobj=io.BytesIO(hits[4].body)) as bundle:
         assert bundle.extractfile("./result.json").read() == b'{"run": 8}\n'
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_handover_retry_of_an_older_run_keeps_its_own_bundle(shell: str, tmp_path: Path) -> None:
+    worker = _worker(tmp_path)
+    (worker / "result.json").write_text('{"status": "ISSUES"}\n')
+    later = _next_run(HANDOVER_FACTS, "qa-run-8")
+    rules = {HANDOVER_FACTS.links.bundle.key: [(403, 2.5), (204, 0.0)]}
+    with _telemetry_receiver(rules) as (url, hits):
+        older = []
+        block = threading.Thread(target=lambda: older.append(
+            _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url, shell=shell)[0][0]
+        ))
+        block.start()
+        while len(hits) < 2:
+            time.sleep(0.05)
+        (worker / "result.json").write_text('{"status": "PASS"}\n')
+        newer, _ = _hand_over(render_qa_brief(later, "claude-cloud"), tmp_path, url, shell=shell)
+        (worker / "result.json").write_text('{"status": "ISSUES"}\n')
+        block.join()
+
+    assert _last_line(newer[0]) == _last_line(older[0]) == "Hand-over complete"
+    bundles = {hit.key: hit.body for hit in hits if hit.status == 204 and hit.key.endswith("bundle.tar.gz")}
+    for facts, status in ((HANDOVER_FACTS, b"ISSUES"), (later, b"PASS")):
+        with tarfile.open(fileobj=io.BytesIO(bundles[facts.links.bundle.key])) as bundle:
+            assert bundle.extractfile("./result.json").read() == b'{"status": "%s"}\n' % status
 
 
 @pytest.mark.parametrize("shell", ["sh", "bash"])

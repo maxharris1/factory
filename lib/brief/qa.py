@@ -469,10 +469,6 @@ def _packs_folder(facts: LaneFacts) -> str:
     return f"/tmp/swarm-{facts.pr}/packs"
 
 
-def _bundle(facts: LaneFacts) -> str:
-    return f"/tmp/swarm-{facts.pr}/bundle-{facts.lane}.tar.gz"
-
-
 def _opening(facts: LaneFacts) -> str:
     return (
         f"# QA lane {facts.lane} brief\n\n"
@@ -1048,7 +1044,7 @@ def _post(link: UploadLink, path: str, connect: float, max_time: float) -> str:
 def _handover(facts: LaneFacts) -> str:
     identity = f"{facts.run_id} {facts.lane} {facts.attempt} {_tested(facts, _KINDS[facts.kind])}"
     state = f"/tmp/swarm-{facts.pr}/handover-{facts.lane}-{hashlib.sha256(identity.encode()).hexdigest()[:12]}"
-    bundle = _bundle(facts)
+    bundle = f"{state}/bundle-{facts.lane}.tar.gz"
 
     def upload(name: str, cap: float, link: UploadLink, path: str) -> str:
         return (
@@ -1057,7 +1053,7 @@ def _handover(facts: LaneFacts) -> str:
         )
 
     script = "\n".join((
-        f"( mkdir -p /tmp/swarm-{facts.pr}; s={state}; b={bundle}",
+        f"( s={state}; mkdir -p $s; b=$s/bundle-{facts.lane}.tar.gz",
         f"[ -s $s.end ] || echo $(($(date +%s) + {HANDOVER_BUDGET_SECONDS})) > $s.end; e=$(cat $s.end)",
         'left() { r=$((e - $(date +%s))); [ $r -gt 0 ] || { echo "hand-over: $1 out of time"; return 1; }; '
         "[ $r -le $2 ] || r=$2; }",

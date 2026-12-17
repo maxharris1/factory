@@ -40,7 +40,7 @@ from tests.qa_support import HEAD_A, FakeStorage, Harness, ready
 from tests.qa_support import REPO as QA_REPO
 from tests.regenerate_brief_snapshots import BASE_COMMIT, HEAD, QA_CASES, QA_FACTS, QA_SNAPSHOTS
 from tests.test_factory_md import VALID, write_factory
-from tests.test_qa_brief import MANIFEST, _commands, sections
+from tests.test_qa_brief import MANIFEST, sections
 from tests.test_qa_claude_cloud import _CannedOpTransport, _requests
 from tests.test_qa_exploration_dispatch import _brief_and_issue
 from tests.test_qa_lane_measure import (
@@ -338,10 +338,9 @@ def test_lane_investigate_keeps_handover_with_and_without_offer(worker: Path, pi
     record = _run(worker, _lane_command(worker, pilot))
     assert record["offer"] == expected
     handover = sections(render_qa_brief(replace(PILOT, post_boot=pilot), pilot.runner))["Hand-over"]
-    _, tar, _ = _commands(handover)
+    assert f"tar -czf $b -C /tmp/swarm-{PILOT.pr}/worker-{PILOT.lane} . &" in handover
     bundle = worker.parent / "bundle.tar.gz"
-    tar[2], tar[4] = str(bundle), str(worker)
-    subprocess.run(tar, check=True)
+    subprocess.run(["tar", "-czf", str(bundle), "-C", str(worker), "."], check=True)
     with tarfile.open(bundle) as archive:
         assert archive.extractfile("./result.json").read() == RESULT
         assert archive.extractfile("./s-1/output.txt").read() == PROOF

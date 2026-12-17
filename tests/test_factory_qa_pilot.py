@@ -326,7 +326,10 @@ def _proposed_run(
     blocks = [part for part in body.split("\n\n") if part.startswith(_ADVISORY)]
     return {
         "queued": queued,
-        "delivered": delivered.replace(run_id, "<run>").replace(row.lane_id, "<lane>"),
+        "delivered": re.sub(
+            r"(/handover-\d+-)[0-9a-f]{12}\b", r"\1<identity>",
+            delivered.replace(run_id, "<run>").replace(row.lane_id, "<lane>"),
+        ),
         "required": {
             "response": {key: value for key, value in response.items() if key != "head"},
             "durable": (state, result),

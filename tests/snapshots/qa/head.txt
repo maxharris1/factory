@@ -310,7 +310,7 @@ Right after the verdict checkpoint, write `/tmp/swarm-42/worker-1/result.json` i
 Post `result.json` first, then pack the worker folder into a bundle outside it and post the bundle: run this block once. It tries up to 2 times in 240 seconds.
 
 ````
-( mkdir -p /tmp/swarm-42; s=/tmp/swarm-42/handover-1-df44f8a7c80e; b=/tmp/swarm-42/bundle-1.tar.gz
+( s=/tmp/swarm-42/handover-1-df44f8a7c80e; mkdir -p $s; b=$s/bundle-1.tar.gz
 [ -s $s.end ] || echo $(($(date +%s) + 240)) > $s.end; e=$(cat $s.end)
 left() { r=$((e - $(date +%s))); [ $r -gt 0 ] || { echo "hand-over: $1 out of time"; return 1; }; [ $r -le $2 ] || r=$2; }
 up() { n=$1; left $n $2 || return 1; shift 2
@@ -326,7 +326,7 @@ pack() { left bundle 240 || return 1; rm -f $s.t; tar -czf $b -C /tmp/swarm-42/w
 for a in 1 2; do
   [ -f $s.result.json.ok ] || up result.json 20 --form-string key=qa/app/qa-run-7/lane-1/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-1/result.json https://uploads.example.com/factory-qa || continue
   [ -f $s.packed ] || pack || continue
-  [ -f $s.bundle.ok ] || up bundle 120 --form-string key=qa/app/qa-run-7/lane-1/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-1.tar.gz https://uploads.example.com/factory-qa || continue
+  [ -f $s.bundle.ok ] || up bundle 120 --form-string key=qa/app/qa-run-7/lane-1/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/handover-1-df44f8a7c80e/bundle-1.tar.gz https://uploads.example.com/factory-qa || continue
   break
 done
 for n in result.json bundle; do
