@@ -4,6 +4,7 @@ cannot break that teardown."""
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -82,11 +83,11 @@ def test_the_control_dir_is_removed_after_each_test(tmp_path: Path) -> None:
     assert not Path(second).exists()
 
 
-def _run_guarded(tmp_path: Path, body: str, *args: str) -> subprocess.CompletedProcess:
+def _run_guarded(tmp_path: Path, body: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     case = tmp_path / "case"
     case.mkdir()
     (case / "test_leak.py").write_text(body, encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": str(ROOT)}
+    env = {**os.environ, "PYTHONPATH": str(ROOT), **(env or {})}
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tests.child_reaper",
          "-p", "tests.conftest", "--rootdir", str(case), "--basetemp", str(tmp_path / "bt"),
@@ -303,3 +304,157 @@ def test_the_guard_passes_a_broader_fixture_that_stops_its_loop(tmp_path: Path) 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "2 passed" in result.stdout
     assert not alive(int(record.read_text(encoding="utf-8")))
+
+
+CHILD_LISTS = """
+import json
+import os
+
+from tests import child_reaper
+
+_proc_text, _direct_children = child_reaper._proc_text, child_reaper._direct_children
+scans = []
+
+
+def _without_child_lists(path):
+    if path.endswith("/children"):
+        raise FileNotFoundError(path)
+    return _proc_text(path)
+
+
+def _counted_scan():
+    scans.append(True)
+    return _direct_children()
+
+
+if os.environ["CHILD_LISTS"] == "missing":
+    child_reaper._proc_text = _without_child_lists
+child_reaper._direct_children = _counted_scan
+
+
+def pytest_unconfigure(config):
+    with open(os.environ["CHILD_LISTS_RECORD"], "w") as record:
+        json.dump({"child_lists": child_reaper._child_lists, "scans": len(scans)}, record)
+"""
+
+
+def _child_lists_env(tmp_path: Path, mode: str) -> tuple[dict[str, str], Path]:
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "child_lists.py").write_text(CHILD_LISTS, encoding="utf-8")
+    record = tmp_path / "child-lists.json"
+    env = {"PYTHONPATH": f"{ROOT}{os.pathsep}{plugins}", "CHILD_LISTS": mode, "CHILD_LISTS_RECORD": str(record)}
+    return env, record
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="per-thread child lists are a Linux /proc interface")
+@pytest.mark.parametrize("mode", ["missing", "present"])
+def test_gemini_local_stop_and_replay_confirm_shutdown_with_or_without_child_lists(tmp_path: Path, mode: str) -> None:
+    env, record = _child_lists_env(tmp_path, mode)
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "child_lists",
+         "tests/test_qa_gemini_trial.py::test_neon_3_local_process_stop_kills_group",
+         "tests/test_qa_gemini_trial.py::test_neon_3_local_process_replay_reports_unknown"],
+        cwd=ROOT, capture_output=True, text=True, timeout=180, env={**os.environ, **env},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert seen["child_lists"] is (mode == "present")
+    if mode == "present":
+        assert seen["scans"] == 0
+
+
+WITHOUT_CHILD_LISTS = '''
+import os
+import signal
+import subprocess
+import threading
+import time
+
+import child_lists
+from tests import child_reaper
+from tests.procs import alive
+
+
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _until(predicate, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+def _orphan(command):
+    return int(subprocess.run(["sh", "-c", command + " >/dev/null 2>&1 & echo $!"],
+                              capture_output=True, text=True, check=True).stdout)
+
+
+def test_the_fallback_is_active():
+    assert child_reaper._child_lists is False
+
+
+def test_an_idle_interval_scans_nothing():
+    before = len(child_lists.scans)
+    time.sleep(1)
+    assert len(child_lists.scans) == before
+
+
+def test_an_exited_adopted_child_is_collected():
+    pid = _orphan("sleep 0.2")
+    _until(lambda: _gone(pid))
+
+
+def test_a_callers_child_keeps_its_status_and_live_descendants_survive():
+    live = _orphan("sleep 60")
+    child = subprocess.Popen(["sh", "-c", "exit 7"])
+    short = _orphan("sleep 0.3")
+    before = len(child_lists.scans)
+    time.sleep(2)
+    scans = len(child_lists.scans) - before
+    try:
+        assert child.wait() == 7
+        assert _gone(short)
+        assert alive(live)
+        assert 1 <= scans <= 5
+    finally:
+        os.kill(live, signal.SIGKILL)
+    _until(lambda: _gone(live))
+
+
+def test_concurrent_spawns_keep_their_status_while_orphans_come_and_go():
+    codes = {}
+
+    def spawn(code):
+        for _ in range(5):
+            codes[code] = subprocess.run(["sh", "-c", f"(sleep 0.05 &); exit {code}"]).returncode
+
+    threads = [threading.Thread(target=spawn, args=(code,)) for code in range(1, 17)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert codes == {code: code for code in range(1, 17)}
+    _until(lambda: child_reaper._waiting_child() is None)
+'''
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="per-thread child lists are a Linux /proc interface")
+def test_without_child_lists_only_exited_orphans_are_collected(tmp_path: Path) -> None:
+    env, _ = _child_lists_env(tmp_path, "missing")
+    unrelated = subprocess.Popen(["sleep", "60"])
+    try:
+        result = _run_guarded(tmp_path, WITHOUT_CHILD_LISTS, "-p", "child_lists", env=env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "5 passed" in result.stdout
+        assert unrelated.poll() is None
+    finally:
+        unrelated.kill()
+    assert unrelated.wait() == -signal.SIGKILL
