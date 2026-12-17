@@ -2546,6 +2546,8 @@ class QaWorker:
             )
             if observed and result is None:
                 self._progress(row, Milestone.CHECKPOINT)
+            if not observed:
+                self._read_heartbeat(row, plan.repo)
             if not observed and self._observes_final_checkpoint(row.runner) and self._streams_activity(row.runner):
                 pending.append((row, ("gap", "ended-without-result")))
                 return

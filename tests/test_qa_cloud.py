@@ -17562,8 +17562,9 @@ def test_heartbeat_identifiers_stay_out_of_progress_and_logs(tmp_path: Path, rep
     _private_poll(lab, row.started_at + 60)
     saved = _time_out(lab, row)
 
-    progress_dir = Path(lab.worker.environ["ORCH_QA_PROGRESS_ROOT"])
-    dumped = "\n".join([*(path.read_text() for path in progress_dir.rglob("*.json")), *lab.logs])
+    saved_files = sorted((lab.run.queue.path.parent / "qa-progress").rglob("*.json"))
+    assert saved_files
+    dumped = "\n".join([*(path.read_text() for path in saved_files), *lab.logs])
     for canary in ("bucket.example", "X-Amz-Signature", "qa-canary-token", "/home/qa", "session_qa_canary"):
         assert canary not in dumped
     if entry.endswith("result denied"):
@@ -17602,3 +17603,34 @@ def test_rendered_startup_upload_attempts_reach_lane_progress(
     progress = "\n".join(path.read_text() for path in (lane.lab.run.queue.path.parent / "qa-progress").rglob("*.json"))
     for leaked in (lane.store.url, STORE, SIGNATURE, str(tmp_path), _CANARY, "policy"):
         assert leaked not in progress
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("streams", [False, True], ids=["no-replay-root", "private-progress"])
+@pytest.mark.parametrize("entries,expected", [
+    (("{t} started", "{t} checkout-start denied"), "started-then-stalled"),
+    ((), "start-unconfirmed"),
+])
+def test_ended_claude_cloud_lane_reads_its_heartbeat_before_closing(
+    tmp_path: Path, replay_root: Path, streams: bool, entries: tuple[str, ...], expected: str,
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud",))
+    lab.worker.environ = (
+        {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)} if streams else {}
+    )
+    lab.enqueue(ids=1, runner="claude-cloud")
+    lab.silent.add((0, 1))
+    lab.tick()
+    [row] = lab.worker._lanes("run-784-claude-cloud")
+    t = int(row.started_at)
+    if entries:
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, *(entry.format(t=t + 5) for entry in entries))
+    lab.fakes["claude-cloud"].end(row.agent_id)
+    lab.tick()
+    if streams:
+        lab.worker.stream_activity()
+
+    assert [item[3:5] for item in lab.lanes()] == [("gap", "ended-without-result")]
+    saved = _saved_startup(lab, row)
+    assert qa_lane_progress.start_class(saved) == expected
+    assert saved.heartbeat_at == (t + 5 if entries else None)
