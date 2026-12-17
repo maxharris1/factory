@@ -72,6 +72,8 @@ __all__ = [
     "TrialLimits",
     "VALID_TARGETS",
     "WorkspacePaths",
+    "assert_blinded_payload",
+    "blinded_arm_payload",
     "check_pair_readiness",
     "demonstrate_arm_readiness",
     "safe_reason",
@@ -220,6 +222,7 @@ _KNOWN_FIELDS: frozenset[str] = frozenset(
         "expected_providers",
         "env",
         "queue_db",
+        "payload",
     }
 )
 _CROSS_ARM_FIELDS: tuple[str, ...] = (
@@ -236,6 +239,44 @@ _CROSS_ARM_FIELDS: tuple[str, ...] = (
 )
 _KNOWN_PROVIDERS: tuple[str, ...] = (*QA_RUNNERS, "pair")
 _HOME_PATH = re.compile(r"/(?:Users|home|root)/|~/")
+_GROUPED_SHA1 = re.compile(r"[0-9a-f]{8}(?::[0-9a-f]{8}){4}")
+_GROUPED_SHA256 = re.compile(r"[0-9a-f]{16}(?::[0-9a-f]{16}){3}")
+_UNGROUPED_HEX = re.compile(r"[0-9A-Fa-f]{32,}")
+_UNSAFE_NEWLINE = re.compile(r"[\r\n\u2028\u2029]")
+_PRIVATE_PATH = re.compile(
+    r"(?i:/(?:users|home|root|tmp|var|private|etc|srv|opt|mnt|volumes)(?:/|$|[\s\"'`,;)\]}]))"
+    r"|~[/\\]"
+    r"|(?<![A-Za-z0-9_-])[A-Za-z]:[/\\]"
+    r"|\\\\[A-Za-z0-9._-]+\\"
+)
+_PROVIDER_HINT = re.compile(
+    "|".join(
+        re.escape(term)
+        for term in sorted({*QA_RUNNERS, "claude", "cursor", "anthropic"}, key=len, reverse=True)
+    ),
+    re.IGNORECASE,
+)
+_BLINDED_KEYS: frozenset[str] = frozenset(
+    {
+        "revision",
+        "fixture_digest",
+        "grading_rules_hash",
+        "control",
+        "browser",
+        "limits",
+        "boot",
+        "doctor",
+        "reset",
+    }
+)
+_BLINDED_CONTROL_KEYS: frozenset[str] = frozenset({"control_id", "case_bundle_hash"})
+_BLINDED_BROWSER_KEYS: frozenset[str] = frozenset({"profile", "signals"})
+_BLINDED_LIMITS_KEYS: frozenset[str] = frozenset({"timeout_seconds", "result_bytes", "bundle_bytes"})
+_BLINDED_LIMIT_CAPS: tuple[tuple[str, int], ...] = (
+    ("timeout_seconds", MAX_TIMEOUT_SECONDS),
+    ("result_bytes", MAX_RESULT_BYTES),
+    ("bundle_bytes", MAX_BUNDLE_BYTES),
+)
 
 
 def _refusal(code: str, field: str, provider: str) -> ReadinessRefusal:
@@ -1223,3 +1264,182 @@ def demonstrate_arm_readiness(
         env_manifest=env_manifest,
         paths=paths,
     )
+
+
+def _blinding_error(provider: object) -> ValueError:
+    safe_provider = provider if type(provider) is str else ""
+    return ValueError(safe_reason("blinding_violation", "payload", safe_provider))
+
+
+def _group_hex(value: object, length: int, chunk_bytes: int, *, provider: object = "pair") -> str:
+    if type(value) is not str or not _hex(value, length):
+        raise _blinding_error(provider) from None
+    return bytes.fromhex(value).hex(":", chunk_bytes)
+
+
+def _exact_mapping(value: object, keys: frozenset[str], provider: object) -> dict[str, object]:
+    if not isinstance(value, Mapping):
+        raise _blinding_error(provider) from None
+    items = list(value.items())
+    if len(items) != len(keys):
+        raise _blinding_error(provider) from None
+    out: dict[str, object] = {}
+    for key, item in items:
+        if type(key) is not str or key not in keys or key in out:
+            raise _blinding_error(provider) from None
+        out[key] = item
+    return out
+
+
+def _validated_text(value: object, provider: object) -> str:
+    if type(value) is not str or not value.strip():
+        raise _blinding_error(provider) from None
+    return value
+
+
+def _validated_grouped_hex(value: object, pattern: re.Pattern[str], provider: object) -> str:
+    if type(value) is not str or pattern.fullmatch(value) is None:
+        raise _blinding_error(provider) from None
+    return value
+
+
+def _validated_commands(value: object, provider: object) -> list[str]:
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise _blinding_error(provider) from None
+    commands = list(value)
+    if not commands or not all(type(item) is str and bool(item.strip()) for item in commands):
+        raise _blinding_error(provider) from None
+    return commands
+
+
+def _validated_forbidden(forbidden_values: object, provider: object) -> tuple[str, ...]:
+    if isinstance(forbidden_values, (str, bytes, bytearray)) or not isinstance(
+        forbidden_values, (Sequence, set, frozenset)
+    ):
+        raise _blinding_error(provider) from None
+    items: list[str] = []
+    for item in forbidden_values:
+        if type(item) is not str or not item.strip():
+            raise _blinding_error(provider) from None
+        items.append(item)
+    return tuple(items)
+
+
+def _has_unsafe_text(text: str, forbidden: tuple[str, ...]) -> bool:
+    return (
+        redact(text) != text
+        or _UNSAFE_NEWLINE.search(text) is not None
+        or _PRIVATE_PATH.search(text) is not None
+        or _PROVIDER_HINT.search(text) is not None
+        or _UNGROUPED_HEX.search(text) is not None
+        or any(item in text for item in forbidden)
+    )
+
+
+def assert_blinded_payload(
+    payload: object, *, forbidden_values: Sequence[str] = (), provider: str = "pair"
+) -> dict[str, object]:
+    """Validate and normalize a blinded arm payload, raising a safe ValueError on any violation."""
+    forbidden = _validated_forbidden(forbidden_values, provider)
+    raw = _exact_mapping(payload, _BLINDED_KEYS, provider)
+    raw_control = _exact_mapping(raw["control"], _BLINDED_CONTROL_KEYS, provider)
+    raw_browser = _exact_mapping(raw["browser"], _BLINDED_BROWSER_KEYS, provider)
+    raw_limits = _exact_mapping(raw["limits"], _BLINDED_LIMITS_KEYS, provider)
+
+    revision = _validated_grouped_hex(raw["revision"], _GROUPED_SHA1, provider)
+    fixture_digest = _validated_grouped_hex(raw["fixture_digest"], _GROUPED_SHA256, provider)
+    grading_rules_hash = _validated_grouped_hex(raw["grading_rules_hash"], _GROUPED_SHA256, provider)
+    control_id = _validated_text(raw_control["control_id"], provider)
+    case_bundle_hash = _validated_grouped_hex(raw_control["case_bundle_hash"], _GROUPED_SHA256, provider)
+    profile = _validated_text(raw_browser["profile"], provider)
+
+    raw_signals = raw_browser["signals"]
+    if (
+        isinstance(raw_signals, (str, bytes, bytearray))
+        or not isinstance(raw_signals, Sequence)
+        or not all(type(item) is str for item in raw_signals)
+        or tuple(raw_signals) != REQUIRED_BROWSER_SIGNALS
+    ):
+        raise _blinding_error(provider) from None
+
+    limits: dict[str, int] = {}
+    for name, cap in _BLINDED_LIMIT_CAPS:
+        limit = raw_limits[name]
+        if type(limit) is not int or not 0 < limit <= cap:
+            raise _blinding_error(provider) from None
+        limits[name] = limit
+
+    boot = _validated_commands(raw["boot"], provider)
+    doctor = _validated_commands(raw["doctor"], provider)
+    reset = _validated_commands(raw["reset"], provider)
+
+    normalized: dict[str, object] = {
+        "revision": revision,
+        "fixture_digest": fixture_digest,
+        "grading_rules_hash": grading_rules_hash,
+        "control": {"control_id": control_id, "case_bundle_hash": case_bundle_hash},
+        "browser": {"profile": profile, "signals": list(REQUIRED_BROWSER_SIGNALS)},
+        "limits": limits,
+        "boot": boot,
+        "doctor": doctor,
+        "reset": reset,
+    }
+    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    leaf_texts = (
+        revision,
+        fixture_digest,
+        grading_rules_hash,
+        control_id,
+        case_bundle_hash,
+        profile,
+        *REQUIRED_BROWSER_SIGNALS,
+        *boot,
+        *doctor,
+        *reset,
+    )
+    if _has_unsafe_text(canonical, forbidden) or any(_has_unsafe_text(text, forbidden) for text in leaf_texts):
+        raise _blinding_error(provider) from None
+    return normalized
+
+
+def blinded_arm_payload(
+    receipt: ArmReadinessReceipt, *, forbidden_values: Sequence[str] = ()
+) -> dict[str, object]:
+    """Build and validate a provider-free, path-free blinded task payload from an arm receipt."""
+    if not isinstance(receipt, ArmReadinessReceipt):
+        raise _blinding_error("pair") from None
+    provider = receipt.provider
+    if (
+        not isinstance(receipt.control, ControlSpec)
+        or not isinstance(receipt.browser, BrowserCheck)
+        or not isinstance(receipt.limits, TrialLimits)
+        or not isinstance(receipt.boot, CommandCheck)
+        or not isinstance(receipt.doctor, CommandCheck)
+        or not isinstance(receipt.reset, ResetCheck)
+        or not isinstance(receipt.boot.commands, tuple)
+        or not isinstance(receipt.doctor.commands, tuple)
+        or not isinstance(receipt.reset.commands, tuple)
+    ):
+        raise _blinding_error(provider) from None
+    payload: dict[str, object] = {
+        "revision": _group_hex(receipt.revision, 40, 4, provider=provider),
+        "fixture_digest": _group_hex(receipt.fixture_digest, 64, 8, provider=provider),
+        "grading_rules_hash": _group_hex(receipt.grading_rules_hash, 64, 8, provider=provider),
+        "control": {
+            "control_id": receipt.control.control_id,
+            "case_bundle_hash": _group_hex(receipt.control.case_bundle_hash, 64, 8, provider=provider),
+        },
+        "browser": {
+            "profile": receipt.browser.profile,
+            "signals": list(REQUIRED_BROWSER_SIGNALS),
+        },
+        "limits": {
+            "timeout_seconds": receipt.limits.timeout_seconds,
+            "result_bytes": receipt.limits.result_bytes,
+            "bundle_bytes": receipt.limits.bundle_bytes,
+        },
+        "boot": list(receipt.boot.commands),
+        "doctor": list(receipt.doctor.commands),
+        "reset": list(receipt.reset.commands),
+    }
+    return assert_blinded_payload(payload, forbidden_values=forbidden_values, provider=provider)
