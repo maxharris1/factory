@@ -34,6 +34,11 @@ row met its checks in every trial. `parity` is true only when the row also has
 no entry under `divergences`. A row whose arms differ for a recorded reason
 reads `passed: true, parity: false`.
 
+`recommendation` and the exit code judge functional outcomes only. Capability
+coverage sits apart under `capabilities` (`capability:` lines in text). A
+`go` with heartbeat coverage `not-equivalent` means the smaller brief does the
+startup work but drops diagnostics the worker delivers today.
+
 ## What each arm runs
 
 Both arms start from the same trusted material in this repository:
@@ -57,6 +62,62 @@ candidate arm renders the same brief with those sections replaced by one
 `startup --spec` invocation. It reads a spec file the harness writes before
 the run. Each row checks the actual stage outcomes, the receipts the collector
 accepted, launches, live services and the checked-out head.
+
+## Heartbeat variants
+
+The worker binds the lane attempt to `links_for_lane` only for Claude, which
+adds a heartbeat upload link. When the Claude brief is too large it drops that
+link and renders again. The rehearsal renders the same three shapes:
+
+| Variant | Runner | Heartbeat |
+| --- | --- | --- |
+| `claude-heartbeat` | `claude-cloud` | `offered`: the attempt is bound as the worker binds it. |
+| `claude-omitted` | `claude-cloud` | `omitted-for-size`: the worker's size fallback. |
+| `cursor` | `cursor-cloud` | `not-offered`: the worker binds no attempt. |
+
+Each variant gets its own `agent_facing` and `delivery` row, measured from its
+own rendering. `claude-omitted` renders the same brief as the timed cases and
+as reports from before this split, so the historical no-heartbeat numbers stay
+reproducible.
+
+## Heartbeat capability coverage
+
+The timed cases do not bind the attempt, so they never exercise the heartbeat.
+A separate wire check does. For each arm it builds a disposable checkout and a
+local receiver. It follows the `claude-heartbeat` brief through startup, then
+runs the brief's Hand-over block to post a result and a bundle. The receiver
+accepts a heartbeat only at the lane's attempt key with a matching
+attempt-bound header.
+
+Each arm reports which of these capabilities it covered, apart from
+`result_delivered`:
+
+| Capability | Covered when |
+| --- | --- |
+| `helper` | The brief defines the heartbeat helper that later blocks call. |
+| `delivered` | The receiver accepted an attempt-bound heartbeat. |
+| `started` | A heartbeat recorded the helper's start. |
+| `startup-attempts` | A heartbeat recorded startup receipt posts. |
+| `upload-attempts` | A heartbeat recorded the result or bundle post. |
+
+The candidate removes the Exact commit block, which defines the helper, but
+keeps the later calls to it. Those calls fail silently, so the candidate arm
+covers none of the capabilities while its result upload still succeeds.
+
+`status` reads `equivalent` only when the baseline covered every capability,
+the candidate covered the same, and every control passed. A capability the
+baseline missed makes the status `untested`. So does a failed control, or a run
+without `claude-cloud`. The controls compare a baseline against another
+baseline:
+
+| Control | Second arm | Expected |
+| --- | --- | --- |
+| `matched` | Unchanged | `equivalent` |
+| `helper-loss` | Helper definition removed, calls kept | `not-equivalent` |
+| `delivery-loss` | Receiver refuses heartbeats | `not-equivalent` |
+
+Today the status is `not-equivalent`. A live proposal must carry the helper
+and the startup heartbeat facts, or must say that it drops them.
 
 ## Cases
 
@@ -97,6 +158,12 @@ the arm that misbehaves: it boots into the handover reserve, refuses its own
 orphaned service, or lets two boots race.
 
 ## Measured report
+
+This section is a record from before the heartbeat variants. Its rows match
+today's `claude-omitted` and `cursor` variants. Re-run the command for current
+figures. At base `5b12c510b`, binding the attempt took the Claude baseline brief
+from 34,863 to 39,990 bytes and the candidate from 21,402 to 22,688. That left 91,081
+bytes of `brief-only` headroom.
 
 Measured at base `3564c0029` on a macOS host. The run took about 2 minutes
 and 17 seconds and exited 0 with `recommendation: go`. All 32 case and template
@@ -152,7 +219,9 @@ versioned files. The tested revision supplies only the commit to check out.
 The `untrusted-revision` control fails the run if any setup from it executes.
 Before printing, `run` passes both the rendered report and every string value
 through `validate_report_hygiene`. The report carries no URLs, absolute paths,
-shell text, signatures, process IDs, email addresses or commit SHAs.
+shell text, signatures, process IDs, email addresses, commit SHAs or receipt
+and heartbeat payloads. Capability rows carry only capability names, statuses
+and booleans.
 Differences appear only as attribute names.
 
 ## Delivery and version risks before a live proposal

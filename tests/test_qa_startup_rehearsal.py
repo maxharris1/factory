@@ -24,17 +24,20 @@ from urllib.request import urlopen
 import pytest
 
 from lib.brief import render_qa_brief
+from lib.brief.qa import _heartbeat_helper
 from lib.factory_md import QaLane, load_factory_md
 from lib.qa_cloud import _startup_receipt
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_lane_progress import Milestone
+from lib.qa_runners.claude_cloud import check_brief
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP
 from scripts import qa_startup_rehearsal as rehearsal
 from scripts.qa_startup_rehearsal import (
     BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, RISKS, ArmResult, CaseParity, FakeUploadCollector,
     ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _drive, _git_env, _Invocation, _parity_diffs,
-    _stranger_server, anchor_facts, build_comparison_report, compare_case, compare_stages, main,
-    measure_sizes, render_candidate_brief, run_baseline, run_candidate_startup, summarize_seconds,
+    HEARTBEAT_CAPABILITIES, VARIANTS, HeartbeatArm, _stranger_server, anchor_facts, build_comparison_report,
+    compare_case, compare_stages, heartbeat_comparison, heartbeat_wire, main, measure_heartbeat, measure_sizes,
+    render_candidate_brief, run_baseline, run_candidate_startup, summarize_seconds,
 )
 from tests.procs import alive as running
 from tests.regenerate_brief_snapshots import QA_FACTS
@@ -1311,13 +1314,34 @@ def test_collector_routes_s3_form_posts_by_key():
         assert _upload_s3_form(s3_url, checkout_link.fields, valid + b" ") == 400
         assert _upload_s3_form(s3_url, checkout_link.fields, json.dumps(receipt | {"extra": 1}).encode()) == 400
         assert _upload_s3_form(s3_url, {"key": "qa/cleffy/qa-run-7/lane-1/live/startup/unknown.json"}, valid) == 404
-        assert _upload_s3_form(s3_url, {"key": "qa/cleffy/qa-run-7/lane-1/result.json"}, valid) == 404
+        assert _upload_s3_form(s3_url, {"key": "qa/cleffy/qa-run-7/lane-1/result.json"}, valid) == 204
         doctor_payload = json.dumps(dict(receipt, phase="doctor", outcome="passed")).encode()
         assert _upload_s3_form(s3_url, links["doctor-passed"].fields, doctor_payload) == 204
         assert upload(collector.urls()["boot"], json.dumps(dict(receipt, phase="boot", outcome="ok")).encode()) == 204
         assert [r.phase for r in collector.observed() if r.accepted] == ["checkout", "doctor-passed", "boot"]
         rejected = [r for r in collector.observed() if not r.accepted]
         assert len(rejected) == 2 and all(r.phase == "checkout" for r in rejected)
+        assert collector.uploads() == (("result", True),) and collector.heartbeats() == ()
+
+
+def test_collector_accepts_only_heartbeats_bound_to_its_attempt():
+    beat = b"qa-heartbeat 1 qa-run-7 1 1\n1700000000 started\n1700000001 result ok\n"
+    with FakeUploadCollector("qa-run-7", 1, 1, MISSING) as collector:
+        link = anchor_facts(collector.root, commit=MISSING, runner="claude-cloud").links.heartbeat
+        assert link.key.endswith("/live/heartbeat/attempt-1.txt")
+        s3_url = link.url.replace("https://", "http://", 1)
+        assert _upload_s3_form(s3_url, link.fields, beat.replace(b" 1 1\n", b" 1 2\n", 1)) == 400
+        assert _upload_s3_form(s3_url, dict(link.fields, key=link.key.replace("attempt-1", "attempt-2")), beat) == 400
+        assert _upload_s3_form(s3_url, link.fields, b"not a heartbeat") == 400
+        assert _upload_s3_form(s3_url, link.fields, beat) == 204
+        assert collector.uploads() == (("heartbeat", False),) * 3 + (("heartbeat", True),)
+        accepted, = collector.heartbeats()
+        assert accepted.started == (1700000000,) and [a.target for a in accepted.attempts] == ["result"]
+        assert collector.observed() == ()
+    with FakeUploadCollector("qa-run-7", 1, 1, MISSING, drop=("heartbeat",)) as collector:
+        link = anchor_facts(collector.root, commit=MISSING, runner="claude-cloud").links.heartbeat
+        assert _upload_s3_form(link.url.replace("https://", "http://", 1), link.fields, beat) == 503
+        assert collector.uploads() == (("heartbeat", False),) and collector.heartbeats() == ()
 
 
 def test_baseline_executor_follows_rendered_recovery_prose(tmp_path):
@@ -1681,6 +1705,8 @@ LEAK_SAMPLES = [
     ("pid", "pgid=31337"),
     ("pid", "PID: 123"),
     ("private", "qa@example.invalid"),
+    ("payload", "qa-heartbeat 1 qa-run-7 1 1"),
+    ("payload", '{"run_id": "qa-run-7"}'),
 ]
 
 
@@ -1705,14 +1731,13 @@ def test_report_hygiene_accepts_trusted_report_text():
 
 
 def test_template_sizes_count_agent_actions_and_delivery_modes():
-    claude, cursor = measure_sizes()
-    assert (claude.runner, cursor.runner) == ("claude-cloud", "cursor-cloud")
-    assert claude.launch_cap == 131072 - 1 and cursor.launch_cap is None
-    assert replace(claude, runner=cursor.runner, launch_cap=None, delivery=tuple(
-        replace(mode, cap_headroom=None) for mode in claude.delivery
-    )) == cursor
+    claude, omitted, cursor = measure_sizes()
+    assert (claude.runner, omitted.runner, cursor.runner) == ("claude-cloud", "claude-cloud", "cursor-cloud")
+    assert claude.launch_cap == omitted.launch_cap == 131072 - 1 and cursor.launch_cap is None
+    assert replace(omitted, runner=cursor.runner, variant=cursor.variant, heartbeat=cursor.heartbeat, launch_cap=None,
+                   delivery=tuple(replace(mode, cap_headroom=None) for mode in omitted.delivery)) == cursor
 
-    facts = anchor_facts()
+    facts = anchor_facts(runner="claude-cloud")
     baseline = render_qa_brief(facts, claude.runner)
     candidate = render_candidate_brief(facts, claude.runner, spec_path="/tmp/qa-startup/spec.json")
     for arm, brief, start in (("baseline", baseline, "## Exact commit"), ("candidate", candidate, "## Startup")):
@@ -1735,6 +1760,76 @@ def test_template_sizes_count_agent_actions_and_delivery_modes():
     assert image.staged_bytes == repo.staged_bytes + SCRIPT.stat().st_size + claude.lib_closure_bytes
     assert inline.staged_bytes == 0 and inline.prompt_bytes == image.total_bytes
     assert inline.cap_headroom < 0 < image.cap_headroom
+
+
+def test_variants_bind_the_attempt_like_the_worker_and_report_actual_rendering():
+    assert [(s.variant, s.runner, s.heartbeat) for s in measure_sizes()] == [
+        (v.name, v.runner, v.heartbeat) for v in VARIANTS
+    ] == [("claude-heartbeat", "claude-cloud", "offered"), ("claude-omitted", "claude-cloud", "omitted-for-size"),
+          ("cursor", "cursor-cloud", "not-offered")]
+    worker_attempt = {"claude-cloud": QA_FACTS.attempt, "cursor-cloud": None}
+    for size in measure_sizes():
+        facts = anchor_facts(runner=size.runner, heartbeat=size.heartbeat != "omitted-for-size")
+        heartbeat = facts.links.heartbeat
+        if size.heartbeat == "offered":
+            assert heartbeat.key.endswith(f"/live/heartbeat/attempt-{worker_attempt[size.runner]}.txt")
+        else:
+            assert heartbeat is None
+        baseline = render_qa_brief(facts, size.runner)
+        candidate = render_candidate_brief(facts, size.runner, spec_path="/tmp/qa-startup/spec.json")
+        assert size.baseline_brief_bytes == len(baseline.encode())
+        assert size.candidate_brief_bytes == len(candidate.encode())
+        modes = {mode.mode: mode for mode in size.delivery}
+        assert modes["brief-only"].prompt_bytes == len(baseline.encode())
+        assert modes["in-base-repo"].prompt_bytes == len(candidate.encode())
+        for mode in size.delivery:
+            assert mode.cap_headroom == (None if size.launch_cap is None else size.launch_cap - mode.prompt_bytes)
+        if size.runner == "claude-cloud":
+            check_brief(baseline)
+            assert modes["brief-only"].cap_headroom >= 0
+        helper = _heartbeat_helper(facts)
+        assert (helper in baseline) is (helper in candidate) is (size.heartbeat == "offered")
+
+    claude, omitted, cursor = measure_sizes()
+    assert claude.baseline_brief_bytes > omitted.baseline_brief_bytes == cursor.baseline_brief_bytes
+    assert claude.candidate_brief_bytes > omitted.candidate_brief_bytes == cursor.candidate_brief_bytes
+    historical = anchor_facts()
+    assert historical.links.heartbeat is None
+    assert render_qa_brief(historical, "claude-cloud") == render_qa_brief(
+        anchor_facts(runner="claude-cloud", heartbeat=False), "claude-cloud")
+
+
+def test_heartbeat_wire_delivers_attempt_bound_facts_and_shows_each_loss(tmp_path):
+    baseline = heartbeat_wire("baseline", work_root=tmp_path / "baseline")
+    assert baseline == HeartbeatArm(HEARTBEAT_CAPABILITIES, True)
+    candidate = heartbeat_wire("candidate", work_root=tmp_path / "candidate")
+    assert candidate == HeartbeatArm((), True)
+    assert heartbeat_wire("baseline", loss="helper", work_root=tmp_path / "helper") == HeartbeatArm((), True)
+    assert heartbeat_wire("baseline", loss="heartbeat", work_root=tmp_path / "delivery") == HeartbeatArm(("helper",), True)
+    assert heartbeat_comparison(baseline, baseline) == "equivalent"
+    assert heartbeat_comparison(baseline, candidate) == "not-equivalent"
+
+
+def test_capability_coverage_needs_every_tested_capability_and_trusted_controls(monkeypatch):
+    full = HeartbeatArm(HEARTBEAT_CAPABILITIES, True)
+    for name in HEARTBEAT_CAPABILITIES:
+        partial = HeartbeatArm(tuple(c for c in HEARTBEAT_CAPABILITIES if c != name), True)
+        assert heartbeat_comparison(full, partial) == "not-equivalent", name
+        assert heartbeat_comparison(partial, full) == "untested", name
+
+    arms = {None: full, "helper": HeartbeatArm((), True), "heartbeat": HeartbeatArm(("helper",), True)}
+    monkeypatch.setattr(rehearsal, "heartbeat_wire", lambda arm, loss=None: full if arm == "candidate" else arms[loss])
+    coverage = measure_heartbeat()
+    assert coverage["status"] == "equivalent"
+    assert [(c["control"], c["observed"], c["passed"]) for c in coverage["controls"]] == [
+        ("matched", "equivalent", True), ("helper-loss", "not-equivalent", True), ("delivery-loss", "not-equivalent", True),
+    ]
+    arms["helper"] = full
+    assert measure_heartbeat()["status"] == "untested"
+    assert measure_heartbeat(("cursor-cloud",)) == {
+        "status": "untested", "arms": [], "controls": [],
+        "variants": [{"variant": "cursor", "runner": "cursor-cloud", "heartbeat": "not-offered"}],
+    }
 
 
 def test_arm_timing_is_recorded_per_invocation():
@@ -1909,6 +2004,10 @@ def run_report(fmt, tmpdir):
     assert proc.returncode == 0, proc.stderr
     assert rehearsal.validate_report_hygiene(proc.stdout) == ()
     assert str(tmpdir) not in proc.stdout and not re.search(r"[0-9a-f]{40}", proc.stdout)
+    link = anchor_facts(runner="claude-cloud").links.heartbeat
+    for raw in ("qa-heartbeat", QA_FACTS.run_id, "x-amz", "akid", "credential", "signature", "policy", link.key,
+                *link.fields.values()):
+        assert raw.lower() not in proc.stdout.lower(), raw
     assert not list(tmpdir.iterdir())
     return proc.stdout
 
@@ -1921,11 +2020,23 @@ def test_run_cli_json_report_is_redacted_and_deterministic(tmp_path):
             {"case": case, "runner": runner, "passed": True, "parity": True, "trials": [{"match": True, "differing": []}] * 2}
             for case in ("finite", "untrusted-revision") for runner in CLOUD_RUNNERS
         ]
-        assert [row["runner"] for row in report["agent_facing"]] == list(CLOUD_RUNNERS)
+        assert [row["runner"] for row in report["agent_facing"]] == [v.runner for v in VARIANTS]
         for row in report["agent_facing"]:
             assert row["candidate_startup_actions"] == 1 < row["baseline_startup_actions"]
             assert row["candidate_startup_bytes"] < row["baseline_startup_bytes"]
-        assert [row["runner"] for row in report["delivery"]] == list(CLOUD_RUNNERS)
+        assert [row["variant"] for row in report["delivery"]] == [v.name for v in VARIANTS]
+        heartbeat = report["capabilities"]["heartbeat"]
+        assert heartbeat["status"] == "not-equivalent"
+        assert [(c["control"], c["passed"]) for c in heartbeat["controls"]] == [
+            ("matched", True), ("helper-loss", True), ("delivery-loss", True),
+        ]
+        assert heartbeat["arms"] == [
+            {"variant": "claude-heartbeat", "arm": "baseline", "covered": list(HEARTBEAT_CAPABILITIES), "missing": [],
+             "result_delivered": True},
+            {"variant": "claude-heartbeat", "arm": "candidate", "covered": [], "missing": list(HEARTBEAT_CAPABILITIES),
+             "result_delivered": True},
+        ]
+        assert [row["heartbeat"] for row in heartbeat["variants"]] == ["offered", "omitted-for-size", "not-offered"]
         for row in report["delivery"]:
             assert len(row["modes"]) == 4
             for mode in row["modes"]:
@@ -1942,6 +2053,10 @@ def test_run_cli_text_format_passes_hygiene(tmp_path):
     outputs = [run_report("text", spaced).splitlines() for _ in range(2)]
     lines = outputs[0]
     assert "recommendation: go" in lines
+    assert "capability: heartbeat status=not-equivalent" in lines
+    assert sum(line.startswith("capability_control: ") and "passed=True" in line for line in lines) == 3
+    assert any(line.startswith("capability_arm: ") and "arm=candidate covered=none" in line
+               and "result_delivered=True" in line for line in lines)
     assert sum(line.startswith("case: ") for line in lines) == 4
     assert sum(line.startswith("trial: ") for line in lines) == 8
     assert sum(line.startswith("timing: ") and "n=8" in line for line in lines) == 2
@@ -1958,6 +2073,8 @@ def finite_trial(monkeypatch):
     row = CaseParity("finite", "claude-cloud", arm, arm, ())
     monkeypatch.setattr(rehearsal, "measure_sizes", lambda runners: ())
     monkeypatch.setattr(rehearsal, "compare_case", lambda case, runner: row)
+    monkeypatch.setattr(rehearsal, "measure_heartbeat", lambda runners: {
+        "status": "untested", "arms": [], "controls": [], "variants": []})
     return row
 
 
@@ -1992,6 +2109,22 @@ def test_run_exits_2_and_prints_nothing_when_report_would_leak(monkeypatch, caps
     assert captured.err == f"report withheld: hygiene {category}\n"
 
 
+@pytest.mark.parametrize("fmt", ["json", "text"])
+@pytest.mark.parametrize("leak,category", [
+    ("qa-heartbeat 1 qa-run-7 1 1", "payload"), ("x-amz-signature=0f0f", "secret"), ("AKIDREHEARSAL", "secret"),
+])
+def test_run_withholds_capability_rows_that_carry_payloads_or_signing_data(
+    monkeypatch, capsys, finite_trial, fmt, leak, category,
+):
+    monkeypatch.setattr(rehearsal, "measure_heartbeat", lambda runners: {
+        "status": "not-equivalent", "variants": [], "controls": [],
+        "arms": [{"variant": "claude-heartbeat", "arm": "baseline", "covered": [leak], "missing": [],
+                  "result_delivered": True}],
+    })
+    assert main(["run", "--format", fmt, "--cases", "finite", "--runners", "claude-cloud"]) == 2
+    assert capsys.readouterr() == ("", f"report withheld: hygiene {category}\n")
+
+
 def test_run_withholds_even_a_no_go_report(monkeypatch, capsys, finite_trial):
     failure = replace(finite_trial, diffs=("untrusted: setup ran",))
     monkeypatch.setattr(rehearsal, "compare_case", lambda case, runner: failure)
@@ -2004,7 +2137,8 @@ def test_recommendation_doc_covers_every_case_risk_and_measured_shape():
     doc = (SCRIPT.parents[1] / "docs/architecture/qa-startup-rehearsal.md").read_text()
     assert "**Recommendation: no-go for a live integration now.**" in doc
     assert "://" not in doc
-    for name in (*CASES, *(risk.id for risk in RISKS)):
+    controls = [name for name, _, _ in rehearsal._HEARTBEAT_CONTROLS]
+    for name in (*CASES, *(risk.id for risk in RISKS), *(v.name for v in VARIANTS), *HEARTBEAT_CAPABILITIES, *controls):
         assert f"`{name}`" in doc, name
 
     claude = measure_sizes(("claude-cloud",))[0]
