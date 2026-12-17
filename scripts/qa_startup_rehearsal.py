@@ -263,11 +263,14 @@ def _post_receipt(spec: StartupSpec, phase: str) -> bool:
         return False
 
 
-def _checkout(spec: StartupSpec) -> bool:
+def _checkout(run: _Run) -> bool:
+    spec = run.spec
+
     def _git(path: Path, *args: str) -> str:
         _require_budget(spec)
-        return subprocess.check_output(["git", "-C", path, *args], stderr=subprocess.PIPE, text=True,
-                                       timeout=_remaining(spec)).strip()
+        result = _command(run, ["git", *args], cwd=path)
+        result.check_returncode()
+        return result.stdout.strip()
 
     clone, tree, sha = spec.clone_dir.resolve(), spec.worktree_dir.resolve(), spec.commit
     if Path(_git(clone, "rev-parse", "--show-toplevel")) != clone or clone == tree:
@@ -608,24 +611,30 @@ def _stop_boot(run: _Run) -> None:
         owner.unlink()
 
 
-def _sh(run: _Run, command: str) -> subprocess.CompletedProcess | None:
-    spec = run.spec
-    if _remaining(spec) <= 0:
-        return None
+def _command(run: _Run, args: list[str], *, cwd: Path) -> subprocess.CompletedProcess:
     with run.defer_sigterm():
         proc = run.cmd_proc = subprocess.Popen(
-            ["sh", "-c", command], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
+            args, cwd=cwd, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", start_new_session=True,
         )
     try:
-        out, err = proc.communicate(timeout=_remaining(spec))
+        out, err = proc.communicate(timeout=_remaining(run.spec))
     except subprocess.TimeoutExpired:
         with run.defer_sigterm():
             _stop_child(proc)
             run.cmd_proc = None
-        return None
+        raise
     run.cmd_proc = None
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _sh(run: _Run, command: str) -> subprocess.CompletedProcess | None:
+    if _remaining(run.spec) <= 0:
+        return None
+    try:
+        return _command(run, ["sh", "-c", command], cwd=run.spec.worktree_dir)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 def _doctor(run: _Run) -> str | None:
@@ -662,6 +671,7 @@ def _boot(run: _Run) -> None:
         if owned and _doctor(run) is None:
             run.instance_reused, run.boot_seconds = True, 0.0
             return
+        _require_budget(spec)
         with run.defer_sigterm():
             if run.boot_proc is not None and run.boot_proc.pid == pgid:
                 _stop_boot(run)
@@ -741,7 +751,7 @@ def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
             try:
                 run.current_stage = "checkout"
                 run.post("checkout-start")
-                run.reused = _checkout(spec)
+                run.reused = _checkout(run)
                 run.reach("checkout")
                 run.post("checkout")
                 _boot(run)

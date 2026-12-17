@@ -24,6 +24,7 @@ from scripts.qa_startup_rehearsal import (
     BOOT_WAIT_SECONDS, FakeUploadCollector, ObservedReceipt, StageCheck, StartupOutcome,
     StartupSpec, compare_stages, main, run_candidate_startup,
 )
+from tests.procs import alive as running
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/qa_startup_rehearsal.py"
 MISSING = "a" * 40
@@ -537,6 +538,36 @@ for n in range(10 ** 6):
 """
 
 
+@pytest.mark.parametrize("slow", ["probe", "doctor"])
+def test_reuse_cutoff_preserves_owned_server(tmp_path, slow):
+    target, port = make_repo(tmp_path), free_port()
+    if slow == "probe":
+        (tmp_path / "lane.py").write_text(_SLOW_DOCTOR)
+        boot = f"echo $$ >> count; exec {shlex.quote(sys.executable)} {tmp_path / 'lane.py'} {port}"
+    else:
+        boot = server_boot(port, before_exec="trap '' TERM; ")
+    spec = boot_spec(tmp_path, {}, target, boot=boot, base_url=f"http://127.0.0.1:{port}")
+    owner = spec.startup_dir / "owner"
+    try:
+        assert run_candidate_startup(spec).status == "READY"
+        recorded = lines(owner)
+        pid = int(recorded[1])
+        lane = replace(spec.lane, doctor=("touch checking; sleep 30",)) if slow == "doctor" else spec.lane
+        blocked = run_candidate_startup(replace(spec, lane=lane, deadline_epoch=budget_deadline(1.5)))
+        assert (blocked.status, blocked.failure_class, blocked.stage) == ("BLOCKED", "setup", "reserve")
+        assert blocked.reached == ("checkout",)
+        if slow == "doctor":
+            assert (spec.worktree_dir / "checking").exists()
+        preserved = lines(owner)
+        retry = run_candidate_startup(spec)
+        assert (preserved, running(pid)) == (recorded, True)
+        assert retry.status == "READY" and retry.instance_reused
+        assert lines(spec.worktree_dir / "count") == [str(pid)]
+    finally:
+        if not owner.exists():
+            stop_test_groups(spec.worktree_dir)
+
+
 def test_recovery_is_not_started_once_the_deadline_has_passed(tmp_path):
     target, port = make_repo(tmp_path), free_port()
     (tmp_path / "lane.py").write_text(_SLOW_DOCTOR)
@@ -688,9 +719,28 @@ def wait_for_pid(path, *procs):
     pytest.fail(f"no pid in {path}")
 
 
-def running(pid):
-    status = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-    return status.returncode == 0 and not status.stdout.lstrip().startswith("Z")
+@pytest.mark.parametrize("interrupt", ["sigterm", "timeout"])
+def test_interrupted_fetch_stops_git_descendants(tmp_path, interrupt):
+    target = make_repo(tmp_path)
+    helper, child = tmp_path / "upload-pack", tmp_path / "child"
+    helper.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > {shlex.quote(str(child))}\nwait\n")
+    helper.chmod(0o755)
+    git(tmp_path / "clone", "config", "remote.origin.uploadpack", str(helper))
+    path = write_spec(tmp_path, target, {}, deadline_epoch=budget_deadline(2 if interrupt == "timeout" else 60))
+    with start_cli(path) as cli:
+        pid = wait_for_pid(child, cli)
+        try:
+            if interrupt == "sigterm":
+                cli.terminate()
+            stdout, stderr = cli.communicate(timeout=8)
+            assert cli.returncode == 1, (stdout, stderr)
+            result = json.loads(stdout.splitlines()[0])
+            assert (result["status"], result["failure_class"], result["stage"]) == ("BLOCKED", "setup", "checkout")
+            assert ("received SIGTERM" if interrupt == "sigterm" else "timed out") in result["detail"]
+            assert not running(pid)
+        finally:
+            if running(pid):
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest.mark.parametrize("stage", ["ready", "doctor"])
