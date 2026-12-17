@@ -13,6 +13,7 @@ from lib.qa_lane_progress import (
     LaunchFailureClass,
     Milestone,
     ObservationRecord,
+    ProgressRecorder,
     ProviderState,
     ReadTally,
     StopReply,
@@ -232,6 +233,57 @@ def test_ac3_inactive_activity_channel_is_unsupported():
     clock = stage_clock(progress, record, project="project-a", cutoff=T0 + 60, stale_after=STALE_AFTER)
 
     assert (clock.visibility, clock.observed, clock.uncertain) == ("unknown", None, ("unsupported-channel",))
+
+
+def test_ac3_real_recorder_outage_and_recovery_uses_the_timed_record(tmp_path):
+    recorder = ProgressRecorder(tmp_path)
+    attempt = KEY.attempt
+    recorder.record(attempt, M.CHECKOUT_STARTED, T0 + 40, started_at=T0, agent_id="a1")
+    recorder.fold_observation(attempt, T0 + 40, RECEIPT)
+    recorder.fold_observation(attempt, T0 + 65, LIST_FAILED)
+    recorder.mark_unavailable(attempt, started_at=T0, agent_id="a1")
+
+    def snapshot(cutoff):
+        clock = stage_clock(
+            recorder.load(attempt), recorder.load_observation(attempt),
+            project="project-a", cutoff=T0 + cutoff, stale_after=STALE_AFTER,
+        )
+        return clock.visibility, clock.observed, clock.blind, clock.uncertain
+
+    during = snapshot(80)
+    recorder.fold_observation(attempt, T0 + 95, HEALTHY)
+
+    assert during == ("unobserved", 25, 15, ())
+    assert snapshot(100) == ("recovered", 30, 30, ())
+
+
+def test_ac3_no_healthy_read_ever_abstains_from_the_split():
+    events = [at(0, M.RUNNER_ACCEPTED), at(100, LIST_FAILED)]
+
+    assert [(c.visibility, c.observed, c.blind, c.uncertain) for c in (clock_at(events, t) for t in (99, 100, 200))] == [
+        ("unknown", None, None, ("missing",)),
+        ("unobserved", None, None, ("missing",)),
+        ("unobserved", None, None, ("missing",)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("failed_at", "cutoff", "observed", "blind"),
+    [
+        (550, 549, 10, 499),
+        (550, 550, 10, 500),
+        (550, 560, 10, 510),
+        (171, 180, 10, 130),
+        (170, 180, 130, 10),
+    ],
+    ids=["stale-before-failure", "failure-after-stale", "outage-after-stale", "silence-past-limit", "silence-at-limit"],
+)
+def test_ac3_stale_silence_before_a_failed_read_stays_blind(failed_at, cutoff, observed, blind):
+    events = [at(0, M.RUNNER_ACCEPTED), at(40, M.CHECKOUT_STARTED), at(50, HEALTHY), at(failed_at, LIST_FAILED)]
+
+    clock = clock_at(events, cutoff)
+
+    assert (clock.visibility, clock.observed, clock.blind) == ("unobserved", observed, blind)
 
 
 def _many_outages(first):

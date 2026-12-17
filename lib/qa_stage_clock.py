@@ -162,7 +162,8 @@ def _visibility(
     stale_after: float,
     uncertain: list[Uncertainty],
 ) -> tuple[Visibility, float | None]:
-    if progress.observer == "unavailable" or (
+    timed = record.first_gap_at != "unknown:not-recorded" and bool(record.gaps)
+    if (progress.observer == "unavailable" and not timed) or (
         progress.reached == Milestone.RUNNER_ACCEPTED and not progress.activity_observable
     ):
         uncertain.append("unsupported-channel")
@@ -177,26 +178,26 @@ def _visibility(
     stale = last_healthy is not None and cutoff - last_healthy > stale_after
     if stale:
         uncertain.append("stale")
-    open_gap = bool(record.gaps) and record.gaps[-1].closed_at is None
+    open_gap = record.gaps[-1] if record.gaps and record.gaps[-1].closed_at is None else None
     dropped = record.gaps_dropped > 0 and (not record.gaps or entered_at < record.gaps[0].opened_at)
     if dropped:
         uncertain.append("history-dropped")
         return ("unobserved" if open_gap else "unknown"), None
-    if last_healthy is None and not record.gaps:
-        return "unknown", None
+    if last_healthy is None:
+        return ("unobserved" if open_gap else "unknown"), None
 
     blind = 0.0
     recovered = False
     for gap in record.gaps:
-        end = cutoff if gap.closed_at is None else gap.closed_at
-        if end > entered_at or gap.opened_at >= entered_at:
-            blind += max(0.0, end - max(gap.opened_at, entered_at))
-            recovered |= gap.closed_at is not None
-    if stale and not open_gap:
-        blind += cutoff - max(last_healthy, entered_at)
-        return "unobserved", blind
-    if open_gap:
-        return "unobserved", blind
+        if gap.closed_at is not None and (gap.closed_at > entered_at or gap.opened_at >= entered_at):
+            blind += max(0.0, gap.closed_at - max(gap.opened_at, entered_at))
+            recovered = True
+    if open_gap is not None:
+        # Silence longer than `stale_after` before the failed read was already blind.
+        blind_since = last_healthy if open_gap.opened_at - last_healthy > stale_after else open_gap.opened_at
+        return "unobserved", blind + max(0.0, cutoff - max(blind_since, entered_at))
+    if stale:
+        return "unobserved", blind + cutoff - max(last_healthy, entered_at)
     return ("recovered" if recovered else "visible"), blind
 
 
