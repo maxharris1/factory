@@ -1,7 +1,9 @@
 import hashlib
 import json
+import socket
 import stat
 import subprocess
+import urllib.request
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -14,19 +16,21 @@ from lib.qa_capabilities import MEASURED, UNAVAILABLE
 from lib.qa_hosted_pair import HostedPairArms, LiveMeter, PairArm, PairRecord, claude_collector, cursor_collector
 from lib.qa_runners import AccountTarget, LaunchError
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner, claude_probe_job
-from lib.qa_runners.cursor_cloud import OBSERVATION_PREFIX, cursor_probe_job
+from lib.qa_runners.cursor_cloud import OBSERVATION_PREFIX, CursorCloudRunner, cursor_probe_job
 from lib.qa_trial_limits import MeterObservation, StopReason, TrialLedger, TrialTarget, safe_summary, validate_preflight
 from lib.qa_trial_profiles import ProfileRequest, bind_profile, claude_capabilities, cursor_capabilities
 from lib.qa_trial_profiles import environment_fingerprint
 from lib.qa_trial_readiness import REQUIRED_BROWSER_SIGNALS, _PRIVATE_PATH, _UNGROUPED_HEX, blinded_arm_payload
 from lib.redact import redact
 from lib.usage_readings import CURSOR_UNOFFICIAL, LIVE, SOURCES, Reading
-from scripts.qa_trial_preflight import ArmDisposition, ArmObservation, PairLaunch, _canonical
+from scripts import qa_hosted_pair as hosted
+from scripts.qa_trial_preflight import INPUT_UNKNOWNS, ArmDisposition, ArmObservation, PairLaunch, _canonical
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 from tests.test_qa_observations import _qa
 from tests.test_qa_trial_limits import FakeLauncher, good_auth
+from tests.test_qa_trial_preflight import env as trial_env, evidence as trial_evidence  # noqa: F401
 from tests.test_qa_trial_profiles import CLAUDE_MODELS_REPLY, CURSOR_MODELS_REPLY, PINS, _cursor_runner
-from tests.test_qa_trial_readiness import CLAUDE, CURSOR, PROVIDERS, check, live_receipt
+from tests.test_qa_trial_readiness import CLAUDE, CURSOR, FIXTURE_NOW, PROVIDERS, check, live_receipt
 
 MACHINE = "ccpool_trial"
 COST = Decimal("1")
@@ -336,3 +340,144 @@ def test_pair_record_failed_start_preserves_charge_without_attribution(local, tm
     assert data["served_profile"] == dict.fromkeys(PROVIDERS)
     assert data["browser_evidence"] == dict.fromkeys(PROVIDERS, "not_observed")
     assert data["spend"]["reserved_worst_case"] == {CLAUDE: "1", CURSOR: "0", "total": "1"}
+
+
+
+def _arm(tmp_path, provider):
+    reply = CLAUDE_MODELS_REPLY if provider == CLAUDE else CURSOR_MODELS_REPLY
+    return {
+        "model": PINS[provider], "effort": None, "environment": "factory-qa",
+        "work_root": str(tmp_path / "arms" / provider), "lane_id": f"lane-{provider}", "capabilities": reply,
+    }
+
+
+def _drop(*path):
+    def edit(case):
+        *parents, leaf = path
+        target = case
+        for key in parents:
+            target = target[key]
+        del target[leaf]
+    return edit
+
+
+def _set(*path, value):
+    def edit(case):
+        *parents, leaf = path
+        target = case
+        for key in parents:
+            target = target[key]
+        target[leaf] = value
+    return edit
+
+
+REFUSALS = [
+    ("no-args", None, "pair"),
+    ("no-launch", _set("launch", value=False), "launch-not-requested"),
+    ("evidence-absent", _set("evidence", value=None), "evidence"),
+    ("evidence-unreadable", _set("evidence", value=b"{"), "evidence-invalid:evidence"),
+    ("evidence-nan", _set("evidence", "meter", "available", value=float("nan")), "evidence-invalid:evidence"),
+    *((f"receipt:{p}", _drop("evidence", "receipts", p), f"receipt:{p}") for p in PROVIDERS),
+    *((f"{name}-absent", _drop("evidence", name), name.replace("_", "-"))
+      for name in ("target", "opt_in", "approval", "meter", "stop_capability")),
+    ("opt-in-disabled", _set("evidence", "opt_in", "enabled", value=False), "opt-in-disabled"),
+    ("approval-refused", _set("evidence", "approval", "approved", value=False), "approval-not-granted"),
+    *((f"cap-{cap!r}", _set("evidence", "approval", "provider_caps", CLAUDE, value=cap),
+       f"provider-cap-invalid:{CLAUDE}") for cap in (0, -1, "1")),
+    ("total-cap-missing", _drop("evidence", "approval", "total_cap"), "evidence-invalid:approval"),
+    ("total-cap-zero", _set("evidence", "approval", "total_cap", value=0), "total-cap-invalid"),
+    ("meter-unavailable", _set("evidence", "meter", "available", value=False), "meter-unavailable"),
+    ("stop-unconfirmed", _set("evidence", "stop_capability", "confirmed_providers", value=[CLAUDE]),
+     "stop-capability-unconfirmed"),
+    ("pair-absent", _set("pair", value=None), "pair"),
+    ("pair-unreadable", _set("pair", value=b"[]"), "pair-invalid:pair"),
+    ("pair-nan", _set("pair", "repo", value=float("nan")), "pair-invalid:pair"),
+    ("pair-extra-key", _set("pair", "note", value="x"), "pair-invalid:pair"),
+    ("repo-empty", _set("pair", "repo", value=""), "pair-invalid:repo"),
+    ("arms-unknown-provider", _set("pair", "arms", "other-cloud", value={}), "pair-invalid:arms"),
+    *((f"arm:{p}", _drop("pair", "arms", p), f"arm:{p}") for p in PROVIDERS),
+    *((f"arm-extra:{p}", _set("pair", "arms", p, "yes", value=True), f"pair-invalid:{p}") for p in PROVIDERS),
+    *((f"arm-relative-root:{p}", _set("pair", "arms", p, "work_root", value="arms"), f"pair-invalid:{p}")
+      for p in PROVIDERS),
+    *((f"capabilities:{p}", _drop("pair", "arms", p, "capabilities"), f"capabilities:{p}") for p in PROVIDERS),
+    *((f"capabilities-refused:{p}", _set("pair", "arms", p, "capabilities", value={"items": 1, "data": 1}),
+       f"capabilities-refused:{p}") for p in PROVIDERS),
+    ("ledger-absent", _set("ledger", value=None), "ledger-dir"),
+    ("ledger-production", _set("ledger", value="production/ledger"), "ledger-not-isolated"),
+    ("ledger-receipt-root", _set("ledger", value=f"{CLAUDE}/evidence_root/ledger"), "ledger-not-isolated"),
+    ("ledger-file", _set("ledger", value="pair.json"), "ledger-invalid"),
+    ("ledger-symlink", _set("ledger", value="link"), "ledger-invalid"),
+    ("all-valid-launch", lambda case: None, "transports-unavailable"),
+]
+
+
+@pytest.mark.parametrize("edit,expected", [case[1:] for case in REFUSALS], ids=[case[0] for case in REFUSALS])
+def test_entry_point_refuses_before_any_transport(tmp_path, monkeypatch, capsys, request, edit, expected):
+    evidence, env = request.getfixturevalue("trial_evidence"), request.getfixturevalue("trial_env")
+    def forbidden(*args, **kwargs):
+        pytest.fail("constructed a runner, meter, ledger or transport")
+
+    for owner, name in (
+        (ClaudeCloudRunner, "__init__"), (CursorCloudRunner, "__init__"), (LiveMeter, "__init__"),
+        (HostedPairArms, "__init__"), (TrialLedger, "__init__"), (socket.socket, "connect"),
+        (subprocess, "Popen"), (urllib.request, "urlopen"),
+    ):
+        monkeypatch.setattr(owner, name, forbidden)
+    pair = {"repo": "example/repo", "arms": {p: _arm(tmp_path, p) for p in PROVIDERS}}
+    case = {"evidence": evidence, "pair": pair, "ledger": "ledger", "launch": True}
+    (tmp_path / "link").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    if edit is None:
+        argv = []
+    else:
+        edit(case)
+        argv = ["--launch"] if case["launch"] else []
+        for flag, name in (("--evidence", "evidence"), ("--pair", "pair")):
+            if case[name] is not None:
+                data = case[name] if isinstance(case[name], bytes) else json.dumps(case[name]).encode()
+                (tmp_path / f"{name}.json").write_bytes(data)
+                argv += [flag, str(tmp_path / f"{name}.json")]
+        if case["ledger"] is not None:
+            argv += ["--ledger-dir", str(tmp_path / case["ledger"])]
+    inputs = {path: path.read_bytes() for path in tmp_path.glob("*.json")}
+    entries = sorted(tmp_path.rglob("*"))
+
+    assert hosted.main(argv, transports=forbidden, env=env, clock=lambda: FIXTURE_NOW) == 1
+    out, err = capsys.readouterr()
+    assert err == "" and out.endswith("\n") and out.count("\n") == 1 and out == redact(out)
+    result = json.loads(out)
+    assert result["decision"] == "no-go" and result["launch_permission"] == "none"
+    assert expected in result["reasons"] + result["input_unknowns"]
+    assert result["input_unknowns"] == [
+        name for name in (*INPUT_UNKNOWNS, *hosted.HOSTED_UNKNOWNS) if name in result["input_unknowns"]
+    ]
+    if edit is None:
+        assert tuple(result["input_unknowns"]) == INPUT_UNKNOWNS + hosted.HOSTED_UNKNOWNS
+    if expected in ("launch-not-requested", "transports-unavailable"):
+        assert result["reasons"] == [expected] and result["input_unknowns"] == []
+    else:
+        assert "transports-unavailable" not in result["reasons"]
+    assert {path: path.read_bytes() for path in tmp_path.glob("*.json")} == inputs
+    assert sorted(tmp_path.rglob("*")) == entries
+
+
+def test_entry_point_parser_accepts_only_input_paths(tmp_path, capsys):
+    actions = hosted._parser()._actions
+    assert {option for action in actions for option in action.option_strings} == {
+        "-h", "--help", "--evidence", "--pair", "--ledger-dir", "--launch",
+    }
+    assert next(action for action in actions if "--launch" in action.option_strings).nargs == 0
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("constructed a transport")
+
+    secret = "sk-private-argument"
+    for argv in (
+        ["--approve"], ["--yes"], ["--meter", secret], ["--cap", "1"], [secret], ["--launch=1"],
+        ["--ev", str(tmp_path / secret)], ["--evidence"],
+    ):
+        with pytest.raises(SystemExit) as exit_info:
+            hosted.main(argv, transports=forbidden, env={}, clock=lambda: FIXTURE_NOW)
+        out, err = capsys.readouterr()
+        assert exit_info.value.code == 2 and out == ""
+        assert err == "usage: qa_hosted_pair.py [--evidence FILE] [--pair FILE] [--ledger-dir DIR] [--launch]\n"
+    assert list(tmp_path.iterdir()) == []
