@@ -551,14 +551,95 @@ def test_blocked_launch_is_refused_or_errors(monkeypatch, tmp_path: Path, failur
     assert outcome.status == "skipped"
 
 
+def _assert_refuses_every_flag(report, reason: str) -> None:
+    assert report.reason == reason
+    assert report.enforced == ()
+    assert report.unmet == tuple(REQUIRED_FLAGS["codex"])
+
+
+def _worker_timed_out(*_args, **_kwargs) -> bytes:
+    raise TimeoutError("review worker timed out")
+
+
+def _cleanup_unconfirmed_after_timeout(*args, **kwargs) -> bytes:
+    try:
+        return _worker_timed_out(*args, **kwargs)
+    except TimeoutError as exc:
+        raise ValueError("review worker processes were not confirmed gone") from exc
+
+
+def _full_help(*_args, **_kwargs) -> bytes:
+    return " ".join(REQUIRED_FLAGS["codex"].values()).encode()
+
+
+@pytest.mark.parametrize(("run_worker", "reason"), [
+    (_worker_timed_out, "launch_blocked: TimeoutError"),
+    (_cleanup_unconfirmed_after_timeout, "launch_blocked: ValueError"),
+])
+def test_probe_maps_timeout_and_unconfirmed_cleanup_to_no_bounds(monkeypatch, tmp_path: Path, run_worker, reason: str):
+    monkeypatch.setattr(review_worker, "_run_worker", run_worker)
+    report = probe_worker_bounds("codex", ("codex",), env={}, cwd=str(tmp_path), timeout_seconds=0.05)
+    _assert_refuses_every_flag(report, reason)
+
+
+def test_refusal_check_catches_a_claimed_bound(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(review_worker, "_run_worker", _full_help)
+    report = probe_worker_bounds("codex", ("codex",), env={}, cwd=str(tmp_path), timeout_seconds=0.05)
+    assert report.enforced == tuple(REQUIRED_FLAGS["codex"]) and report.reason is None
+    with pytest.raises(AssertionError):
+        _assert_refuses_every_flag(report, "launch_blocked: TimeoutError")
+
+
 @launches
-def test_timed_out_probe_reports_no_enforced_bounds(tmp_path: Path):
-    report = probe_worker_bounds(
-        "codex", (sys.executable, "-c", "import time; time.sleep(5)"),
-        env={}, cwd=str(tmp_path), timeout_seconds=0.05,
+@pytest.mark.parametrize(("cleanup_confirmed", "reason"), [
+    (True, "launch_blocked: TimeoutError"),
+    (False, "launch_blocked: ValueError"),
+])
+def test_timed_out_probe_reports_no_enforced_bounds(monkeypatch, tmp_path: Path, cleanup_confirmed: bool, reason: str):
+    marker = tmp_path / "worker.pid"
+    script = tmp_path / "codex"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, time\n"
+        f"print({' '.join(REQUIRED_FLAGS['codex'].values())!r}, flush=True)\n"
+        f"with open({str(marker)!r} + '.tmp', 'w') as fh:\n"
+        "    fh.write(str(os.getpid()))\n"
+        f"os.replace({str(marker)!r} + '.tmp', {str(marker)!r})\n"
+        "while True:\n"
+        "    time.sleep(1)\n",
+        encoding="utf-8",
     )
-    assert report.reason == "launch_blocked: TimeoutError"
-    assert report.enforced == () and report.unmet == tuple(REQUIRED_FLAGS["codex"])
+    script.chmod(0o755)
+    run_worker, terminate = review_worker._run_worker, review_worker._terminate
+    seen: dict = {}
+
+    def observed_run(*args, **kwargs) -> bytes:
+        try:
+            return run_worker(*args, **kwargs)
+        except BaseException as exc:
+            seen["raised"] = exc
+            raise
+
+    # The probe's 50 ms budget also caps teardown, so cleanup gets its own budget once the double is up.
+    def observed_terminate(proc, tree, deadline: float) -> bool:
+        try:
+            seen["alive_at_teardown"] = _alive(_wait_for_pid(marker))
+        finally:
+            seen["gone"] = terminate(proc, tree, time.monotonic() + 5.0)
+        return seen["gone"] and cleanup_confirmed
+
+    monkeypatch.setattr(review_worker, "_run_worker", observed_run)
+    monkeypatch.setattr(review_worker, "_terminate", observed_terminate)
+    try:
+        report = probe_worker_bounds("codex", (str(script),), env={}, cwd=str(tmp_path), timeout_seconds=0.05)
+        raised = seen["raised"]
+        timeout = raised if cleanup_confirmed else raised.__context__
+        assert isinstance(timeout, TimeoutError) and str(timeout) == "review worker timed out"
+        assert seen["alive_at_teardown"] and seen["gone"]
+        assert not _alive(int(marker.read_text(encoding="utf-8")))
+        _assert_refuses_every_flag(report, reason)
+    finally:
+        _kill_leftovers(marker)
 
 
 @launches
