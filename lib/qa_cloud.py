@@ -3597,7 +3597,7 @@ class QaWorker:
                 if not _refused_before_launch(rows):
                     _runner_failed(
                         connection, job.request.repo, runner, _launch_error(rows), self.queue.now(),
-                        setup_failure=_setup_failure(rows),
+                        setup_failure=_setup_failure(rows, runner),
                     )
             else:
                 _runner_recovered(connection, job.request.repo, runner, self.queue.now())
@@ -5236,14 +5236,14 @@ def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
     return gaps == {BRIEF_REFUSED}
 
 
-def _setup_failure(rows: Sequence[LaneRow]) -> str | None:
-    tag = None
-    for row in newest(rows).values():
-        if row.state in GAPS:
-            if row.reason != "launch-failed:LaunchFailed" or row.setup_failure is None:
-                return None
-            tag = row.setup_failure
-    return tag
+def _setup_failure(rows: Sequence[LaneRow], runner: str) -> str | None:
+    if not rows or not all(
+        row.state in GAPS and row.reason == "launch-failed:LaunchFailed" and row.agent_id is None
+        and row.runner == runner and row.setup_failure is not None
+        for row in rows
+    ):
+        return None
+    return rows[-1].setup_failure
 
 
 def _runner_failed(
