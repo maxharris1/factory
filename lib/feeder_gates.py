@@ -639,7 +639,6 @@ class Holds:
     lineage: Mapping[Ref, frozenset[Ref]] = field(default_factory=dict)
 
     def conflict_aliases(self, ref: Ref) -> frozenset[Ref]:
-        """The issues and PRs of ref's trusted split ancestors (issue #6454)."""
         return self.lineage.get(ref, frozenset())
 
     def take(
