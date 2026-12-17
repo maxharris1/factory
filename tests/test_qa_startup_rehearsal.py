@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import statistics
@@ -27,6 +28,7 @@ from lib.qa_cloud import _startup_receipt
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_lane_progress import Milestone
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP
+import scripts.qa_startup_rehearsal as rehearsal
 from scripts.qa_startup_rehearsal import (
     BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, RISKS, ArmResult, CaseParity, FakeUploadCollector,
     ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _drive, _git_env, _Invocation, _parity_diffs,
@@ -356,7 +358,79 @@ def test_ignored_path_matches_declared_output_only_byte_for_byte(tmp_path, name,
     assert len(lines(tree / "launches")) == 1
 
 
-@pytest.mark.parametrize("outputs", [["/built"], ["built/"], ["."], [".."], ["built/../version"], [".git"], [""], "built", [1]])
+HARD_LINKED_OUTPUT_BOOT = (
+    f"{shlex.quote(sys.executable)} -c \"import os, shutil; shutil.rmtree('built', ignore_errors=True); "
+    "os.mkdir('built'); f = open('built/0', 'wb'); f.truncate(33554432); f.close(); "
+    "[os.link('built/0', f'built/{i}') for i in range(1, 513)]\""
+)
+
+
+def test_hard_linked_ignored_outputs_keep_reuse_and_switch_within_one_second_budget(tmp_path):
+    target = make_repo(tmp_path)
+    later = git(tmp_path / "origin", "rev-parse", "HEAD")
+    for revision, reused in ((target, False), (target, True), (later, False)):
+        with FakeUploadCollector("run", 1, 1, revision) as collector:
+            spec = boot_spec(tmp_path, collector, revision, boot=HARD_LINKED_OUTPUT_BOOT, doctor=["true"])
+            start = time.monotonic()
+            result = run_candidate_startup(replace(spec, deadline_epoch=budget_deadline(1)))
+            assert time.monotonic() - start < 1
+            assert result.status == "READY" and result.reused is reused
+            assert [r.phase for r in collector.observed() if r.accepted] == list(FULL)
+        assert os.stat(spec.worktree_dir / "built" / "512").st_nlink == 513
+
+
+def slow_ignored_scan(tmp_path, monkeypatch, seconds):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "git").write_text(
+        f"#!/bin/sh\ncase \"$*\" in *--ignored=matching*) sleep {seconds};; esac\nexec {shlex.quote(shutil.which('git'))} \"$@\"\n"
+    )
+    (bin_dir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def assert_blocked_without_checkout_receipt(result, collector, spec, head):
+    assert (result.status, result.failure_class) == ("BLOCKED", "setup")
+    assert result.posted == ("checkout-start",) and not result.reused and "boot" not in result.reached
+    assert [r.phase for r in collector.observed() if r.accepted] == ["checkout-start"]
+    assert not (spec.startup_dir / "checkout.json").exists()
+    assert git(spec.worktree_dir, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_ignored_scan_past_the_budget_blocks_setup_without_a_checkout_receipt(tmp_path, monkeypatch, switch):
+    target = make_repo(tmp_path)
+    revision = git(tmp_path / "origin", "rev-parse", "HEAD") if switch else target
+    assert run_candidate_startup(boot_spec(tmp_path, {}, target, boot=HARD_LINKED_OUTPUT_BOOT)).status == "READY"
+    slow_ignored_scan(tmp_path, monkeypatch, 30)
+    with FakeUploadCollector("run", 1, 1, revision) as collector:
+        spec = boot_spec(tmp_path, collector, revision, boot="echo $$ >> launches")
+        start = time.monotonic()
+        result = run_candidate_startup(replace(spec, deadline_epoch=budget_deadline(1)))
+        assert time.monotonic() - start < 2
+        assert_blocked_without_checkout_receipt(result, collector, spec, target)
+    assert not (spec.worktree_dir / "launches").exists()
+
+
+def test_checkout_that_ends_at_the_cutoff_leaves_no_checkout_receipt(tmp_path, monkeypatch):
+    target = make_repo(tmp_path)
+    assert run_candidate_startup(boot_spec(tmp_path, {}, target)).status == "READY"
+    checkout = rehearsal._checkout
+
+    def checkout_until_cutoff(run):
+        reused = checkout(run)
+        time.sleep(max(0.0, rehearsal._cutoff(run.spec) - time.time()) + 0.05)
+        return reused
+
+    monkeypatch.setattr(rehearsal, "_checkout", checkout_until_cutoff)
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = boot_spec(tmp_path, collector, target, boot="echo $$ >> launches")
+        result = run_candidate_startup(replace(spec, deadline_epoch=budget_deadline(0.5)))
+        assert_blocked_without_checkout_receipt(result, collector, spec, target)
+    assert not (spec.worktree_dir / "launches").exists()
+
+
+@pytest.mark.parametrize("outputs", [["/built"],["built/"], ["."], [".."], ["built/../version"], [".git"], [""], "built", [1]])
 def test_spec_rejects_lane_outputs_that_are_not_normalized_relative_paths(tmp_path, outputs):
     with pytest.raises(ValueError):
         StartupSpec.load(write_spec(tmp_path, MISSING, {}, lane=dict(outputs=outputs)))

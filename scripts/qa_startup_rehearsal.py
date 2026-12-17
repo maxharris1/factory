@@ -350,6 +350,9 @@ def _post_receipt(spec: StartupSpec, phase: str, outcome: str = "ok") -> bool:
     data = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
     if len(data) > STARTUP_RECEIPT_CAP:
         return False
+    timeout = _budget(spec)
+    if timeout <= 0:
+        return False
     try:
         (spec.startup_dir / f"{phase}.json").write_bytes(data)
         url = spec.receipt_urls.get(phase, "")
@@ -360,9 +363,6 @@ def _post_receipt(spec: StartupSpec, phase: str, outcome: str = "ok") -> bool:
                   'Content-Type: application/json\r\n\r\n')
         body = header.encode() + data + f"\r\n--{boundary}--\r\n".encode()
         request = Request(url, body, {"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        timeout = _budget(spec)
-        if timeout <= 0:
-            return False
         opener = build_opener(ProxyHandler({})) if urlsplit(url).hostname in _LOOPBACK_HOSTS else build_opener()
         with opener.open(request, timeout=timeout) as response:
             return 200 <= response.status < 300
@@ -883,7 +883,9 @@ def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
                 for phase in STARTUP_PHASES:
                     (spec.startup_dir / f"{phase}.json").unlink(missing_ok=True)
                 run.post("checkout-start")
-                run.reused = _checkout(run)
+                reused = _checkout(run)
+                _require_budget(spec)
+                run.reused = reused
                 run.reach("checkout")
                 run.post("checkout")
                 _boot(run)
