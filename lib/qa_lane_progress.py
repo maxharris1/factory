@@ -541,6 +541,227 @@ def _parse_payload(
     )
 
 
+GapCause = Literal["list-failed", "fetch-failed", "poll-missed"]
+HealthyRead = Literal["listed-empty", "receipt", "rejected"]
+FinalOutcome = Literal[
+    "no-new-receipt",
+    "new-receipt",
+    "rejected",
+    "list-failed",
+    "fetch-failed",
+    "unfinished",
+    "not-read",
+]
+FirstGapAt = float | Literal["unknown:not-recorded"] | None
+
+MAX_GAPS = 8
+COUNT_CAP = 9999
+POLL_MISSED: Literal["poll-missed"] = "poll-missed"
+_NOT_RECORDED: Literal["unknown:not-recorded"] = "unknown:not-recorded"
+
+OBSERVATION_KEYS: frozenset[str] = frozenset({
+    "schema",
+    "lane_id",
+    "run_id",
+    "attempt",
+    "runner",
+    "first_gap_at",
+    "gaps",
+    "gaps_dropped",
+    "counts",
+    "last_healthy_at",
+})
+OBSERVATION_GAP_KEYS: frozenset[str] = frozenset({"opened_at", "cause", "misses", "closed_at", "closed_by"})
+OBSERVATION_COUNT_KEYS: frozenset[str] = frozenset(get_args(GapCause) + get_args(HealthyRead))
+OBSERVATION_FINAL_KEYS: frozenset[str] = frozenset({"at", "outcome"})
+
+
+def _bounded_count(value: object, low: int = 0) -> int:
+    if type(value) is not int or not low <= value <= COUNT_CAP:
+        raise ValueError("count out of range")
+    return value
+
+
+def _optional_float(value: object) -> float | None:
+    return None if value is None else _finite_float(value)
+
+
+@dataclass
+class ReadTally:
+    listed: bool = False
+    fetch_failed: int = 0
+    rejected: int = 0
+    receipts: int = 0
+
+
+@dataclass(frozen=True)
+class Gap:
+    opened_at: float
+    cause: GapCause
+    misses: int
+    closed_at: float | None
+    closed_by: HealthyRead | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "opened_at", _finite_float(self.opened_at))
+        object.__setattr__(self, "closed_at", _optional_float(self.closed_at))
+        _bounded_count(self.misses, low=1)
+        if self.cause not in get_args(GapCause):
+            raise ValueError("invalid gap cause")
+        if self.closed_by is not None and self.closed_by not in get_args(HealthyRead):
+            raise ValueError("invalid gap closer")
+        if (self.closed_at is None) != (self.closed_by is None):
+            raise ValueError("gap closure is incomplete")
+
+
+@dataclass(frozen=True)
+class FinalProbe:
+    at: float
+    outcome: FinalOutcome
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "at", _finite_float(self.at))
+        if self.outcome not in get_args(FinalOutcome):
+            raise ValueError("invalid final outcome")
+
+
+@dataclass(frozen=True)
+class ObservationRecord:
+    attempt: Attempt
+    first_gap_at: FirstGapAt = None
+    gaps: tuple[Gap, ...] = ()
+    gaps_dropped: int = 0
+    counts: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    last_healthy_at: float | None = None
+    final: FinalProbe | None = None
+
+    def __post_init__(self) -> None:
+        if self.first_gap_at != _NOT_RECORDED:
+            object.__setattr__(self, "first_gap_at", _optional_float(self.first_gap_at))
+        object.__setattr__(self, "last_healthy_at", _optional_float(self.last_healthy_at))
+        gaps = tuple(self.gaps)
+        if len(gaps) > MAX_GAPS or not all(isinstance(gap, Gap) for gap in gaps):
+            raise ValueError("invalid gaps")
+        if any(gap.closed_at is None for gap in gaps[:-1]):
+            raise ValueError("only the last gap may be open")
+        object.__setattr__(self, "gaps", gaps)
+        _bounded_count(self.gaps_dropped)
+        counts = dict(self.counts)
+        if not set(counts) <= OBSERVATION_COUNT_KEYS:
+            raise ValueError("invalid count key")
+        for value in counts.values():
+            _bounded_count(value)
+        object.__setattr__(self, "counts", MappingProxyType(counts))
+        if self.final is not None and not isinstance(self.final, FinalProbe):
+            raise ValueError("invalid final probe")
+
+
+def _classify(read: ReadTally | Literal["poll-missed"]) -> GapCause | HealthyRead:
+    if not isinstance(read, ReadTally):
+        return "poll-missed"
+    if not read.listed:
+        return "list-failed"
+    if read.fetch_failed > 0:
+        return "fetch-failed"
+    if read.rejected > 0:
+        return "rejected"
+    if read.receipts > 0:
+        return "receipt"
+    return "listed-empty"
+
+
+def _event_counts(read: ReadTally | Literal["poll-missed"], kind: GapCause | HealthyRead) -> dict[str, int]:
+    if not isinstance(read, ReadTally) or not read.listed:
+        return {kind: 1}
+    events = {"fetch-failed": read.fetch_failed, "rejected": read.rejected, "receipt": read.receipts}
+    if kind == "listed-empty":
+        events["listed-empty"] = 1
+    return {key: value for key, value in events.items() if value > 0}
+
+
+def fold_read(
+    record: ObservationRecord,
+    now: float,
+    read: ReadTally | Literal["poll-missed"],
+) -> ObservationRecord:
+    now = _finite_float(now)
+    kind = _classify(read)
+    counts = dict(record.counts)
+    for key, value in _event_counts(read, kind).items():
+        counts[key] = min(COUNT_CAP, counts.get(key, 0) + value)
+    gaps = list(record.gaps)
+    open_gap = gaps[-1] if gaps and gaps[-1].closed_at is None else None
+
+    if kind == "listed-empty" or kind == "receipt" or kind == "rejected":
+        if open_gap is not None:
+            gaps[-1] = replace(open_gap, closed_at=max(now, open_gap.opened_at), closed_by=kind)
+        return replace(record, gaps=tuple(gaps), counts=counts, last_healthy_at=now)
+
+    gaps_dropped = record.gaps_dropped
+    if open_gap is not None:
+        gaps[-1] = replace(open_gap, misses=min(COUNT_CAP, open_gap.misses + 1))
+    else:
+        gaps.append(Gap(now, kind, 1, None, None))
+        if len(gaps) > MAX_GAPS:
+            del gaps[0]
+            gaps_dropped = min(COUNT_CAP, gaps_dropped + 1)
+    return replace(
+        record,
+        first_gap_at=now if record.first_gap_at is None else record.first_gap_at,
+        gaps=tuple(gaps),
+        gaps_dropped=gaps_dropped,
+        counts=counts,
+    )
+
+
+def with_final(record: ObservationRecord, at: float, outcome: FinalOutcome) -> ObservationRecord:
+    return replace(record, final=FinalProbe(at, outcome))
+
+
+def _serialize_observation(record: ObservationRecord) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "schema": 1,
+        "lane_id": record.attempt.lane_id,
+        "run_id": record.attempt.run_id,
+        "attempt": record.attempt.attempt,
+        "runner": record.attempt.runner,
+        "first_gap_at": record.first_gap_at,
+        "gaps": [asdict(gap) for gap in record.gaps],
+        "gaps_dropped": record.gaps_dropped,
+        "counts": dict(record.counts),
+        "last_healthy_at": record.last_healthy_at,
+    }
+    if record.final is not None:
+        payload["final"] = asdict(record.final)
+    return payload
+
+
+def _parse_observation(raw: object, attempt: Attempt) -> ObservationRecord:
+    if not isinstance(raw, dict) or set(raw) - {"final"} != OBSERVATION_KEYS:
+        raise ValueError("observation keys do not match allowlist")
+    if type(raw["schema"]) is not int or raw["schema"] != 1:
+        raise ValueError("unsupported observation schema")
+    if (
+        raw["lane_id"] != attempt.lane_id
+        or raw["run_id"] != attempt.run_id
+        or type(raw["attempt"]) is not int
+        or raw["attempt"] != attempt.attempt
+        or raw["runner"] != attempt.runner
+    ):
+        raise ValueError("stored attempt does not match")
+    if not isinstance(raw["gaps"], list) or not isinstance(raw["counts"], dict):
+        raise ValueError("invalid observation containers")
+    return ObservationRecord(
+        attempt=attempt,
+        first_gap_at=raw["first_gap_at"],
+        gaps=tuple(Gap(**item) for item in raw["gaps"]),
+        gaps_dropped=raw["gaps_dropped"],
+        counts=raw["counts"],
+        last_healthy_at=raw["last_healthy_at"],
+        final=FinalProbe(**raw["final"]) if "final" in raw else None,
+    )
+
+
 def _changed(disk: LaneProgress | None, updated: LaneProgress) -> bool:
     return (
         disk is None
@@ -691,6 +912,35 @@ class ProgressRecorder:
             return
         late[milestone] = observation
         self._write(self._late_path(attempt), {m.name: asdict(item) for m, item in late.items()})
+
+    def observation_path(self, attempt: Attempt) -> Path:
+        return self.root / "observation" / self.path_for(attempt).name
+
+    def load_observation(self, attempt: Attempt) -> ObservationRecord:
+        path = self.observation_path(attempt)
+        try:
+            return _parse_observation(json.loads(path.read_text(encoding="utf-8")), attempt)
+        except FileNotFoundError:
+            progress = self._read_disk(attempt, activity_observable=True)
+            unknown = progress is not None and progress.observer != "available"
+            return ObservationRecord(attempt, first_gap_at=_NOT_RECORDED if unknown else None)
+        except (OSError, UnicodeDecodeError, KeyError, TypeError, ValueError, OverflowError):
+            self._emit_log(
+                f"qa progress: ignoring invalid observation for {attempt.lane_id} attempt {attempt.attempt}"
+            )
+            return ObservationRecord(attempt, first_gap_at=_NOT_RECORDED)
+
+    def _save_observation(self, record: ObservationRecord) -> ObservationRecord:
+        self._write(self.observation_path(record.attempt), _serialize_observation(record))
+        return record
+
+    def fold_observation(
+        self, attempt: Attempt, now: float, read: ReadTally | Literal["poll-missed"],
+    ) -> ObservationRecord:
+        return self._save_observation(fold_read(self.load_observation(attempt), now, read))
+
+    def record_final(self, attempt: Attempt, at: float, outcome: FinalOutcome) -> ObservationRecord:
+        return self._save_observation(with_final(self.load_observation(attempt), at, outcome))
 
     @staticmethod
     def _write(target: Path, record: dict[str, object]) -> Path:

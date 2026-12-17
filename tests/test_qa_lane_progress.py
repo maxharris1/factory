@@ -3785,3 +3785,273 @@ def test_launch_failure_round_trips_and_legacy_keys_parse_unchanged(tmp_path: Pa
         path.write_text(json.dumps({k: original[k] for k in keys}))
         legacy = reader.load(first)
         assert legacy.reached is Milestone.LAUNCH_CALLED and legacy.launch_failure is None
+
+
+_FAILURES = {
+    "list-failed": qa_lane_progress.ReadTally(),
+    "fetch-failed": qa_lane_progress.ReadTally(listed=True, fetch_failed=1),
+    "poll-missed": qa_lane_progress.POLL_MISSED,
+}
+_HEALTHY = {
+    "listed-empty": qa_lane_progress.ReadTally(listed=True),
+    "receipt": qa_lane_progress.ReadTally(listed=True, receipts=1),
+    "rejected": qa_lane_progress.ReadTally(listed=True, rejected=1),
+}
+
+
+def _fresh_observation(attempt: Attempt | None = None) -> qa_lane_progress.ObservationRecord:
+    return qa_lane_progress.ObservationRecord(attempt=attempt or _attempt())
+
+
+@pytest.mark.parametrize("closer", sorted(_HEALTHY))
+@pytest.mark.parametrize("cause", sorted(_FAILURES))
+def test_fold_read_causes(cause: str, closer: str) -> None:
+    fold = qa_lane_progress.fold_read
+    record = fold(_fresh_observation(), 34.0, _HEALTHY["listed-empty"])
+    assert record.gaps == () and record.first_gap_at is None and record.last_healthy_at == 34.0
+
+    record = fold(record, 65.0, _FAILURES[cause])
+    assert record.first_gap_at == 65.0
+    assert record.gaps == (qa_lane_progress.Gap(65.0, cause, 1, None, None),)
+
+    record = fold(record, 95.0, _HEALTHY[closer])
+    assert record.gaps == (qa_lane_progress.Gap(65.0, cause, 1, 95.0, closer),)
+    assert record.last_healthy_at == 95.0
+
+    record = fold(record, 96.0, _FAILURES[cause])
+    assert record.first_gap_at == 65.0
+    assert [gap.opened_at for gap in record.gaps] == [65.0, 96.0]
+
+    outage = _fresh_observation()
+    for tick in range(5):
+        outage = fold(outage, 65.0 + tick, _FAILURES[cause])
+    assert outage.gaps == (qa_lane_progress.Gap(65.0, cause, 5, None, None),)
+    assert outage.last_healthy_at is None
+    assert outage.counts[cause] == 5
+
+
+def test_fold_read_same_poll_failure() -> None:
+    fold = qa_lane_progress.fold_read
+    mixed = fold(_fresh_observation(), 65.0, qa_lane_progress.ReadTally(listed=True, fetch_failed=1, receipts=1))
+    assert mixed.gaps == (qa_lane_progress.Gap(65.0, "fetch-failed", 1, None, None),)
+    assert mixed.counts["receipt"] == 1 and mixed.counts["fetch-failed"] == 1
+    assert mixed.last_healthy_at is None
+
+    control = fold(_fresh_observation(), 65.0, qa_lane_progress.ReadTally(listed=True, receipts=2))
+    assert control.gaps == ()
+    assert control.counts["receipt"] == 2
+    assert control.last_healthy_at == 65.0
+
+
+def test_fold_read_is_bounded() -> None:
+    fold = qa_lane_progress.fold_read
+    cap = qa_lane_progress.COUNT_CAP
+    record = _fresh_observation()
+    now = 10.0
+    for _ in range(cap + qa_lane_progress.MAX_GAPS + 2):
+        record = fold(record, now, qa_lane_progress.ReadTally(listed=True, fetch_failed=3))
+        record = fold(record, now + 0.5, qa_lane_progress.ReadTally(listed=True, receipts=2))
+        now += 1.0
+    assert len(record.gaps) == qa_lane_progress.MAX_GAPS
+    assert record.gaps_dropped == cap
+    for _ in range(10_000):
+        record = fold(record, now, qa_lane_progress.POLL_MISSED)
+        now += 1.0
+    assert len(record.gaps) <= qa_lane_progress.MAX_GAPS
+    assert record.gaps[-1].misses == cap and record.gaps[-1].closed_at is None
+    assert all(gap.closed_at is not None for gap in record.gaps[:-1])
+    assert record.first_gap_at == 10.0
+    assert record.gaps_dropped <= cap
+    assert record.counts["fetch-failed"] == cap
+    assert all(0 <= value <= cap for value in record.counts.values())
+
+
+def _observation_file(root: Path, attempt: Attempt) -> Path:
+    return root / "observation" / f"{attempt.lane_id}-{attempt.attempt}.json"
+
+
+def test_observation_reload(tmp_path: Path) -> None:
+    attempt = _attempt()
+    first = ProgressRecorder(tmp_path).fold_observation(attempt, 65.0, qa_lane_progress.ReadTally())
+    assert _observation_file(tmp_path, attempt).is_file()
+    assert first.first_gap_at == 65.0
+
+    second = ProgressRecorder(tmp_path)
+    record = second.fold_observation(attempt, 70.0, qa_lane_progress.POLL_MISSED)
+    assert record.gaps == (qa_lane_progress.Gap(65.0, "list-failed", 2, None, None),)
+    record = ProgressRecorder(tmp_path).fold_observation(attempt, 95.0, _HEALTHY["receipt"])
+    assert record.gaps[0].closed_at == 95.0
+    record = ProgressRecorder(tmp_path).fold_observation(attempt, 120.0, _FAILURES["fetch-failed"])
+    assert record.gaps[1] == qa_lane_progress.Gap(120.0, "fetch-failed", 1, None, None)
+    assert record.first_gap_at == 65.0
+    assert ProgressRecorder(tmp_path).load_observation(attempt) == record
+
+
+@pytest.mark.parametrize("field_name", ["run_id", "runner"])
+def test_observation_attempt_scope(tmp_path: Path, field_name: str) -> None:
+    logs: list[str] = []
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path, log=logs.append)
+    recorder.fold_observation(attempt, 65.0, qa_lane_progress.ReadTally())
+    path = _observation_file(tmp_path, attempt)
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored[field_name] = "other"
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+    reloaded = recorder.load_observation(attempt)
+    assert reloaded.gaps == ()
+    assert reloaded.first_gap_at == "unknown:not-recorded"
+    assert logs == ["qa progress: ignoring invalid observation for lane-1 attempt 1"]
+
+    sibling = _attempt(lane_id="lane-2")
+    retry = _attempt(attempt=2)
+    for other in (sibling, retry):
+        record = recorder.fold_observation(other, 80.0, _HEALTHY["listed-empty"])
+        assert record.gaps == () and record.first_gap_at is None
+        assert _observation_file(tmp_path, other).is_file()
+
+
+@pytest.mark.parametrize("progress", ["unavailable", "legacy"])
+def test_observation_legacy_unknown(tmp_path: Path, progress: str) -> None:
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path)
+    if progress == "unavailable":
+        recorder.mark_unavailable(attempt)
+    else:
+        legacy = {"lane_id": "lane-1", "run_id": "run-1", "attempt": 1, "runner": "cursor-cloud",
+                  "reached": None, "observed": {}}
+        recorder.path_for(attempt).write_text(json.dumps(legacy), encoding="utf-8")
+
+    record = recorder.fold_observation(attempt, 65.0, qa_lane_progress.ReadTally())
+    assert record.first_gap_at == "unknown:not-recorded"
+    assert record.gaps[0].opened_at == 65.0
+    recorder.fold_observation(attempt, 95.0, _HEALTHY["receipt"])
+    record = recorder.fold_observation(attempt, 120.0, qa_lane_progress.POLL_MISSED)
+    assert record.first_gap_at == "unknown:not-recorded"
+    assert len(record.gaps) == 2
+
+    available = _attempt(lane_id="lane-available")
+    recorder.record(available, Milestone.RUNNER_ACCEPTED, 10.0)
+    assert recorder.fold_observation(available, 65.0, qa_lane_progress.ReadTally()).first_gap_at == 65.0
+
+
+def _leaves(value: object) -> Iterator[object]:
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _leaves(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
+def test_observation_payload_allowlist(tmp_path: Path) -> None:
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path)
+    for now, read in [
+        (60.0, _HEALTHY["listed-empty"]),
+        (61.0, _HEALTHY["rejected"]),
+        (62.0, _HEALTHY["receipt"]),
+        (65.0, _FAILURES["list-failed"]),
+        (66.0, _FAILURES["fetch-failed"]),
+        (95.0, _HEALTHY["receipt"]),
+        (96.0, _FAILURES["poll-missed"]),
+    ]:
+        recorder.fold_observation(attempt, now, read)
+    recorder.record_final(attempt, 130.0, "fetch-failed")
+
+    path = _observation_file(tmp_path, attempt)
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert set(stored) == qa_lane_progress.OBSERVATION_KEYS | {"final"}
+    assert all(set(gap) == qa_lane_progress.OBSERVATION_GAP_KEYS for gap in stored["gaps"])
+    assert set(stored["counts"]) == qa_lane_progress.OBSERVATION_COUNT_KEYS
+    assert set(stored["final"]) == qa_lane_progress.OBSERVATION_FINAL_KEYS
+    assert [gap["closed_at"] for gap in stored["gaps"]] == [95.0, None]
+
+    enums = (
+        set(get_args(qa_lane_progress.GapCause))
+        | set(get_args(qa_lane_progress.HealthyRead))
+        | set(get_args(qa_lane_progress.FinalOutcome))
+        | {"unknown:not-recorded"}
+    )
+    identity = {stored.pop(key) for key in ("lane_id", "run_id", "runner")}
+    assert identity == {attempt.lane_id, attempt.run_id, attempt.runner}
+    for leaf in _leaves(stored):
+        assert leaf is None or (isinstance(leaf, (int, float)) and not isinstance(leaf, bool)) or leaf in enums, leaf
+
+    pristine = path.read_text(encoding="utf-8")
+    for mutate in (
+        lambda raw: raw.__setitem__("detail", "boom"),
+        lambda raw: raw["gaps"][0].__setitem__("error", "Traceback"),
+        lambda raw: raw["gaps"][0].__setitem__("cause", "timeout"),
+        lambda raw: raw["counts"].__setitem__("exception", 1),
+        lambda raw: raw["final"].__setitem__("outcome", "crashed"),
+        lambda raw: raw.__setitem__("first_gap_at", "later"),
+        lambda raw: raw.__setitem__("final", None),
+        lambda raw: raw.__setitem__("schema", True),
+    ):
+        raw = json.loads(pristine)
+        mutate(raw)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        loaded = recorder.load_observation(attempt)
+        assert loaded.gaps == () and loaded.final is None
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_observation_invisible_to_progress_readers(tmp_path: Path, unavailable: bool) -> None:
+    attempt = _attempt(runner="claude-cloud")
+    recorder = ProgressRecorder(tmp_path)
+    if unavailable:
+        recorder.mark_unavailable(attempt)
+    else:
+        recorder.record(attempt, Milestone.CHECKOUT_DONE, 34.0)
+    progress_path = recorder.path_for(attempt)
+    before = (
+        progress_path.read_bytes(),
+        load_progress(tmp_path),
+        readiness._count_unavailable_progress(tmp_path),
+        recorder.load(attempt),
+    )
+
+    recorder.fold_observation(attempt, 65.0, qa_lane_progress.ReadTally())
+    recorder.fold_observation(attempt, 70.0, _FAILURES["fetch-failed"])
+    recorder.fold_observation(attempt, 95.0, _HEALTHY["receipt"])
+    recorder.record_final(attempt, 130.0, "no-new-receipt")
+    assert _observation_file(tmp_path, attempt).is_file()
+
+    after = (
+        progress_path.read_bytes(),
+        load_progress(tmp_path),
+        readiness._count_unavailable_progress(tmp_path),
+        recorder.load(attempt),
+    )
+    assert after == before
+    assert before[2]["claude-cloud"] == int(unavailable)
+
+
+@pytest.mark.parametrize("outcome", get_args(qa_lane_progress.FinalOutcome))
+def test_observation_final_is_separate(tmp_path: Path, outcome: str) -> None:
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path)
+    assert _fresh_observation().final is None
+    for now, read in [
+        (65.0, _FAILURES["list-failed"]),
+        (95.0, _HEALTHY["receipt"]),
+        (100.0, _FAILURES["poll-missed"]),
+    ]:
+        before = recorder.fold_observation(attempt, now, read)
+    assert "final" not in json.loads(_observation_file(tmp_path, attempt).read_text(encoding="utf-8"))
+    assert recorder.load_observation(attempt).final is None
+
+    after = recorder.record_final(attempt, 130.0, outcome)
+    assert after.final == qa_lane_progress.FinalProbe(130.0, outcome)
+    assert (after.gaps, after.counts, after.first_gap_at, after.last_healthy_at) == (
+        before.gaps, before.counts, before.first_gap_at, before.last_healthy_at,
+    )
+    assert ProgressRecorder(tmp_path).load_observation(attempt) == after
+    assert qa_lane_progress.with_final(after, 140.0, "not-read").final == qa_lane_progress.FinalProbe(140.0, "not-read")
+
+    with pytest.raises(ValueError):
+        recorder.record_final(attempt, 140.0, "crashed")
+    assert recorder.load_observation(attempt) == after
