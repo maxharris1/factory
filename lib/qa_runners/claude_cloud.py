@@ -55,6 +55,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import unquote
@@ -455,10 +456,10 @@ def _is_git_transport_failure(text: str) -> bool:
 
 
 def _is_missing_remote_ref(text: str, ref: str) -> bool:
-    plain = _message_text(text)
+    raw = _strip_ansi(text)
+    plain = _message_text(raw.replace(ref, "<ref>"))
     if _is_access_denied(plain) or _is_outage(plain) or _is_git_transport_failure(plain):
         return False
-    raw = _strip_ansi(text)
     return (
         re.search(
             rf"(?:^|\n)\s*(?:fatal|error):\s+(?:couldn't find remote ref|no such remote ref)\s+{re.escape(ref)}(?:\s|$)",
@@ -522,16 +523,44 @@ def launch_failure_class(exc: Exception) -> LaunchFailureClass:
     return failure if isinstance(failure, LaunchFailureClass) else LaunchFailureClass.UNKNOWN
 
 
+class ProjectSetupFailure(StrEnum):
+    ENVIRONMENT_UNMAPPED = "environment-unmapped"
+    BASE_MISSING = "base-missing"
+    WORKSPACE_REFUSED = "workspace-refused"
+
+
+def _project_setup(exc: LaunchFailed, failure: ProjectSetupFailure) -> LaunchFailed:
+    vars(exc).setdefault("_project_setup_failure", failure)
+    return exc
+
+
+def project_setup_failure(exc: Exception) -> ProjectSetupFailure | None:
+    """Return the ProjectSetupFailure the runner tagged on ``exc``.
+
+    None for any untagged failure, including one rebuilt from message text.
+    """
+    failure = getattr(exc, "_project_setup_failure", None) if isinstance(exc, LaunchFailed) else None
+    return failure if isinstance(failure, ProjectSetupFailure) else None
+
+
 def _workspace_refusal(location: str, output: str, *, first_account: bool, has_session: bool = False) -> LaunchError:
     session, url, _ = _claude_cloud_exec.launch_fields(output)
-    ambiguous = not first_account or has_session or session or url or '"session_id"' in output or '"url"' in output
-    return _attributed(
-        LaunchFailed(
-            f"claude workspace trust is not accepted for {location}; "
-            "pre-trust this folder once with the QA worker's Claude config directory"
-        ),
-        LaunchFailureClass.UNKNOWN if ambiguous else LaunchFailureClass.WORKSPACE_REFUSED,
+    created = (
+        _claude_cloud_exec._CLOUD_SESSION_CREATED.search(_strip_ansi(output))
+        or _claude_cloud_exec._ends_in_session_banner(output)
     )
+    ambiguous = (
+        not first_account or has_session or session or url or created
+        or '"session_id"' in output or '"url"' in output
+    )
+    refusal = LaunchFailed(
+        f"claude workspace trust is not accepted for {location}; "
+        "pre-trust this folder once with the QA worker's Claude config directory"
+    )
+    if ambiguous:
+        return _attributed(refusal, LaunchFailureClass.UNKNOWN)
+    refused = _attributed(refusal, LaunchFailureClass.WORKSPACE_REFUSED)
+    return _project_setup(refused, ProjectSetupFailure.WORKSPACE_REFUSED)
 
 
 def _classify_cli_failure(prefix: str, text: str, returncode: int) -> LaunchFailed | RunnerOutage | UsageLimit:
@@ -812,6 +841,8 @@ def _default_run_pty(
             elif proc.poll() is not None:
                 break
 
+        if trust_detected:
+            _claude_cloud_exec._drain_queued_output(master_fd, buf, deadline)
         if trust_detected or timed_out:
             _terminate_process_group(proc)
         else:
@@ -1257,10 +1288,11 @@ class ClaudeCloudRunner:
             return tuple(AccountTarget(entry.account, self._resolve_target(name, entry.target)) for entry in mapped)
         if _CCPOOL_ID.fullmatch(name):
             return _Account(name, self._config_dir())
-        raise LaunchFailed(
+        unmapped = LaunchFailed(
             f"Claude Code --environment expects a self-hosted environment id (ccpool_...), got {name!r}; "
             f"map {name!r} in {ENVIRONMENTS_ENV} to a ccpool_... id or a dedicated /remote-env config directory"
         )
+        raise _project_setup(unmapped, ProjectSetupFailure.ENVIRONMENT_UNMAPPED)
 
     def _validate_lane(self, lane: Lane) -> str:
         if not _SAFE_REPO.fullmatch(lane.repo) or ".." in lane.repo:
@@ -1357,9 +1389,16 @@ class ClaudeCloudRunner:
                     self._git_ok("fetch", "origin", f"+{lane.base_ref}:{temp_ref}", cwd=repo_cache)
                     is_branch = False
             else:
-                self._git_ok(
-                    "fetch", "origin", f"+refs/heads/{lane.base_ref}:{temp_ref}", cwd=repo_cache
-                )
+                branch_ref = f"refs/heads/{lane.base_ref}"
+                branch_proc = self._git("fetch", "origin", f"+{branch_ref}:{temp_ref}", cwd=repo_cache)
+                if branch_proc.returncode != 0:
+                    combined = "\n".join(part for part in (branch_proc.stderr, branch_proc.stdout) if part)
+                    if not _is_missing_remote_ref(combined, branch_ref):
+                        self._raise_git_failure("fetch", branch_proc)
+                    missing = LaunchFailed(f"git fetch failed: {_sanitize_error_text(combined)}")
+                    raise _project_setup(
+                        _attributed(missing, LaunchFailureClass.CHECKOUT), ProjectSetupFailure.BASE_MISSING
+                    )
                 is_branch = True
             try:
                 for ref, sha in zip(commit_refs, lane.commits):

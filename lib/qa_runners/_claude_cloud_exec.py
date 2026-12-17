@@ -47,6 +47,7 @@ _PTY_ROWS = 40
 _PTY_COLS = 500
 _MAX_OUTPUT_BYTES = 256 * 1024
 _KILL_GRACE_SECONDS = 1.0
+_DRAIN_IDLE_SECONDS = 0.05
 _POST_KILL_WAIT_SECONDS = 0.5
 
 _FORBIDDEN_HOST_SUBPATHS = (
@@ -328,6 +329,13 @@ _TRUST_PROMPT_MARKERS = (
     (_phrase_pattern("yes, i trust this folder"), _phrase_pattern("no, exit")),
 )
 _CLOUD_SESSION_CREATED = re.compile(r"created\s*cloud\s*session\s*:", re.IGNORECASE)
+_CLOUD_SESSION_PHRASE = "createdcloudsession:"
+
+
+def _ends_in_session_banner(text: str) -> bool:
+    """True when a cut-off read ends partway through ``Created cloud session:``."""
+    tail = re.sub(r"\s+", "", _strip_ansi(text))[-len(_CLOUD_SESSION_PHRASE):].lower()
+    return any(_CLOUD_SESSION_PHRASE.startswith(tail[start:]) for start in range(len(tail)))
 
 
 def _looks_like_trust_prompt(text: str) -> bool:
@@ -661,6 +669,21 @@ def _terminate_process_group(
         pass
 
 
+def _drain_queued_output(master_fd: int, buf: bytearray, deadline: float) -> None:
+    """Read output already queued behind a trust prompt, such as a session banner."""
+    while len(buf) < _MAX_OUTPUT_BYTES and time.monotonic() < deadline:
+        ready, _, _ = select.select([master_fd], [], [], _DRAIN_IDLE_SECONDS)
+        if not ready:
+            return
+        try:
+            chunk = os.read(master_fd, 4096)
+        except OSError:
+            return
+        if not chunk:
+            return
+        buf.extend(chunk[: _MAX_OUTPUT_BYTES - len(buf)])
+
+
 def _run_pty(
     argv: Sequence[str],
     *,
@@ -726,6 +749,8 @@ def _run_pty(
             elif exited:
                 break
 
+        if trust_detected:
+            _drain_queued_output(master_fd, buf, deadline)
         if trust_detected or timed_out:
             _terminate_process_group(proc)
         else:

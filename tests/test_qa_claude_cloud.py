@@ -1170,6 +1170,25 @@ def test_packed_trust_prompt_in_pty_fails_fast_before_launch_timeout(tmp_path: P
     assert time.monotonic() - started < 10
 
 
+@pytest.mark.parametrize("reader", ["local", "remote-helper"])
+@pytest.mark.parametrize("trailer", ["", MEASURED_780_TRANSCRIPT], ids=["prompt-only", "session-banner"])
+def test_trust_prompt_read_keeps_output_already_queued_behind_it(tmp_path: Path, reader: str, trailer: str) -> None:
+    queued = " " * 3876 + PACKED_TRUST_PROMPT + trailer
+    (tmp_path / "out").write_text(queued, encoding="utf-8")
+    argv = ["cat", str(tmp_path / "out")]
+
+    if reader == "local":
+        with pytest.raises(claude_cloud._TrustPromptError) as local:
+            _default_run_pty(argv, cwd=tmp_path, timeout=10)
+        output = str(local.value)
+    else:
+        with pytest.raises(_claude_cloud_exec._TrustPromptDetected) as remote:
+            _claude_cloud_exec._run_pty(argv, cwd=tmp_path, env=dict(os.environ), timeout=10)
+        output = remote.value.output
+
+    assert "".join(output.split()).endswith("".join(queued.split()))
+
+
 @pytest.mark.parametrize(
     "workspace",
     [
