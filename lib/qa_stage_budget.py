@@ -1,5 +1,3 @@
-"""Read-only per-stage time budgets for QA lanes, chosen from a frozen, versioned policy."""
-
 from __future__ import annotations
 
 import hashlib

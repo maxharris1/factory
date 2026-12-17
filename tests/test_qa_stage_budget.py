@@ -78,9 +78,6 @@ def censored(work, status, *, runner="claude-cloud", start=100.0, visible=500.0)
 HISTORY = {"percentile": 0.8, "min_support": 4, "min_coverage": 0.8}
 
 
-# ac-1: frozen, versioned policy; exact match or explicit abstention
-
-
 def test_fixed_entry_returns_seconds_source_and_reason_for_exact_key():
     decision = decide(policy(entry(fixed_seconds=120)), query())
     assert (decision.seconds, decision.source, decision.reason, decision.experimental) == (120.0, "fixed", "fixed", False)
@@ -186,9 +183,6 @@ def test_policy_is_frozen_and_identity_tracks_content():
     assert pol.digest != policy(entry(fixed_seconds=121)).digest
 
 
-# ac-2: history-based entries
-
-
 def history_records():
     return [
         done("lane-a", 30),
@@ -245,9 +239,6 @@ def test_held_out_outcomes_cannot_change_the_budget():
             else done("lane-late-2", late_wait, start=CUTOFF + 5),
         ]
         assert report_json(decide(pol, query(), history_records() + held_out).report()) == baseline
-
-
-# ac-3: censoring and coverage
 
 
 def tail(*statuses):
@@ -311,9 +302,6 @@ def test_records_reject_completion_without_order_or_open_with_end():
         dataclasses.replace(censored("lane-a", "open"), ended_at=200.0)
     with pytest.raises(ValueError):
         done("lane-a", float("nan"))
-
-
-# ac-4: use against a stage age and the hard lane deadline
 
 
 def use_policy():
