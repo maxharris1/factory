@@ -1038,9 +1038,11 @@ def _handover(facts: LaneFacts) -> str:
         '    0/*|6/*|7/*) echo "hand-over: $n not delivered (curl $x, HTTP $c)"; return 1 ;;',
         '    *) : > $s.$n.unknown; echo "hand-over: $n delivery unknown (curl $x)"; return 1 ;;',
         "  esac; }",
-        f"pack() {{ left bundle {HANDOVER_BUDGET_SECONDS} || return 1; tar -czf $b -C {_folder(facts)} . & p=$!",
-        "  (trap 'kill $w; exit' TERM; sleep $r & w=$!; wait $w && kill $p) >/dev/null 2>&1 & k=$!",
-        "  wait $p && : > $s.packed; x=$?; kill $k 2>/dev/null; wait $k; return $x; }",
+        f"pack() {{ left bundle {HANDOVER_BUDGET_SECONDS} || return 1; rm -f $s.t; "
+        f"tar -czf $b -C {_folder(facts)} . & p=$!",
+        "  (i=0; while [ $i -lt $((r * 10)) ] && [ ! -f $s.t ]; do sleep 0.1; i=$((i + 1)); done; "
+        "[ -f $s.t ] || kill $p 2>/dev/null) & k=$!",
+        "  wait $p && : > $s.packed; x=$?; : > $s.t; wait $k; return $x; }",
         f"for a in {' '.join(str(n) for n in range(1, HANDOVER_MAX_ATTEMPTS + 1))}; do",
         upload(RESULT, HANDOVER_RESULT_MAX_TIME, facts.links.result, f"{_folder(facts)}/{RESULT}"),
         "  [ -f $s.packed ] || pack || continue",
@@ -1056,15 +1058,15 @@ def _handover(facts: LaneFacts) -> str:
     ))
     return (
         "## Hand-over\n"
-        f"Run this block once. It posts `{RESULT}`, packs the worker folder into a bundle outside "
-        f"it and posts the bundle, in up to {HANDOVER_MAX_ATTEMPTS} attempts within {HANDOVER_BUDGET_SECONDS} "
+        f"Post `{RESULT}` first, then pack the worker folder into a bundle outside it and post the bundle: "
+        f"run this block once. It tries up to {HANDOVER_MAX_ATTEMPTS} times in {HANDOVER_BUDGET_SECONDS} "
         "seconds.\n\n"
         + fenced(script)
-        + "\n\nUnless the last line is `Hand-over complete`, end your reply with it and never call the "
+        + "\n\nUnless its last line is `Hand-over complete`, end your reply with it and never call the "
         "lane passed.\n\n"
         "Leave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. "
-        "Do optional work (such as a final health check or removing the scratch folder) only after "
-        "`Hand-over complete`."
+        "Do optional work only after both posts succeed (such as a final health check or removing the "
+        "scratch folder)."
     )
 
 

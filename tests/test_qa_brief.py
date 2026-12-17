@@ -2424,8 +2424,8 @@ def test_handover_fault_stops_and_names_its_delivery(
 def test_handover_prose_states_the_retry_and_stop_rule() -> None:
     handover = sections(render_qa_brief(HANDOVER_FACTS, "claude-cloud"))["Hand-over"]
     assert all(phrase in handover for phrase in (
-        "Run this block once", "up to 2 attempts within 240 seconds",
-        "Unless the last line is `Hand-over complete`", "end your reply with it", "never call the lane passed",
+        "run this block once", "It tries up to 2 times in 240 seconds",
+        "Unless its last line is `Hand-over complete`", "end your reply with it", "never call the lane passed",
     ))
 
 
