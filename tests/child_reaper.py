@@ -43,7 +43,7 @@ ORPHAN_POLL_SECONDS = 0.05
 BLOCKED_SCAN_POLLS = 20
 
 _open, _read, _close, _listdir = os.open, os.read, os.close, os.listdir
-_waitid, _waitpid = os.waitid, os.waitpid
+_waitid, _waitpid = getattr(os, "waitid", None), os.waitpid
 
 _spawned: set[int] = set()
 _spawning = threading.Lock()
@@ -302,7 +302,7 @@ def _reap_orphans_forever() -> None:
 
 def _become_subreaper() -> None:
     global _subreaper_active, _child_lists
-    if not sys.platform.startswith("linux") or not (PROC / "self/task").is_dir():
+    if not sys.platform.startswith("linux") or _waitid is None or not (PROC / "self/task").is_dir():
         return
     import _posixsubprocess
 

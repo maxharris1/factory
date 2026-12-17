@@ -458,3 +458,13 @@ def test_without_child_lists_only_exited_orphans_are_collected(tmp_path: Path) -
     finally:
         unrelated.kill()
     assert unrelated.wait() == -signal.SIGKILL
+
+
+def test_the_plugin_loads_and_configures_without_waitid() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", "import os\nvars(os).pop(\"waitid\", None)\nfrom tests import child_reaper\n"
+         "child_reaper.pytest_configure(None)\nprint(child_reaper.tracking_spawns())"],
+        cwd=ROOT, capture_output=True, text=True, timeout=30, env={**os.environ, "PYTHONPATH": str(ROOT)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
