@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -29,6 +30,7 @@ from lib.redact import redact
 from lib.usage_readings import CURSOR_UNOFFICIAL, LIVE, SOURCES, Reading
 from scripts import qa_hosted_pair as hosted
 from scripts.qa_trial_preflight import INPUT_UNKNOWNS, ArmDisposition, ArmObservation, PairLaunch, _canonical
+from scripts.qa_trial_preflight import _load_evidence
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 from tests.test_qa_observations import _qa
 from tests.test_qa_trial_limits import FakeLauncher, good_auth
@@ -635,6 +637,10 @@ def test_missing_input_cannot_launch(tmp_path, monkeypatch, capsys, request, edi
     assert sorted(tmp_path.rglob("*")) == entries
 
 
+class _Crash(BaseException):
+    pass
+
+
 def _launch_local(tmp_path, request, *, read=lambda case, provider, call: _reader(provider)(), browser=True,
                   setup=None, runs=1):
     evidence, env = request.getfixturevalue("trial_evidence"), request.getfixturevalue("trial_env")
@@ -675,11 +681,17 @@ def _launch_local(tmp_path, request, *, read=lambda case, provider, call: _reade
             case["built"] = local(pair, env)
             return case["built"]
 
-        case["runs"] = []
+        case["runs"], case["launch_counts"] = [], []
         for _ in range(runs):
-            code = hosted.main(_argv(case), transports=transports, env=env, clock=lambda: FIXTURE_NOW, sleep=sleep)
+            try:
+                code = hosted.main(_argv(case), transports=transports, env=env, clock=lambda: FIXTURE_NOW, sleep=sleep)
+            except _Crash:
+                code = "crash"
             case["runs"].append((code, *capsys.readouterr()))
-        case["posts"] = [r for r in api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
+            posts = [r for r in api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
+            case["launch_counts"].append((len(posts), len(cli.launches)))
+        case["posts"] = posts
+        case["requests"] = list(api.requests)
     return case
 
 
@@ -801,6 +813,185 @@ def test_static_meter_record_is_not_live(tmp_path, request, reader):
         return
     assert json.loads(out)["reasons"] == ["meter-not-live"]
     assert not (tmp_path / "ledger").exists()
+
+
+def _replay(case, provider):
+    _, auth, _, _ = _load_evidence(case["evidence"])
+    cost = validate_preflight(auth).budget.provider_caps[provider]
+    launcher = FakeLauncher()
+    decision = TrialLedger(case["tmp"] / "ledger").launch(auth, launcher, provider=provider, worst_case_cost=cost)
+    return decision, len(launcher.calls)
+
+
+def _assert_rerun_refused(case):
+    code, out, err = case["runs"][1]
+    result = json.loads(out)
+    assert (code, err, result["reasons"], result["launch_permission"]) == (1, "", ["ledger-used"], "none")
+    assert case["launch_counts"][1] == case["launch_counts"][0]
+
+
+def _assert_no_further_start(case, refusal=("trial-stopped",)):
+    _assert_rerun_refused(case)
+    for provider in PROVIDERS:
+        decision, calls = _replay(case, provider)
+        assert (decision.allowed, decision.reasons, calls) == (False, refusal, 0)
+    assert TrialLedger(case["tmp"] / "ledger").snapshot().start_refusal == refusal
+
+
+def _at_claude_read(call, action):
+    def read(case, provider, seen):
+        if provider == CLAUDE and seen == call:
+            action(case)
+        return _reader(provider)()
+    return read
+
+
+def _sigint(case):
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+def _crash(*args, **kwargs):
+    raise _Crash
+
+
+def _crash_claude_launch(case):
+    build = case["cli"].runner
+
+    def runner(root):
+        built = build(root)
+        built._run_pty = _crash
+        return built
+
+    case["cli"].runner = runner
+
+
+def test_local_transports_receive_identical_blind_work(tmp_path, request, monkeypatch):
+    prepared = []
+    real_prepare = hosted.prepare
+
+    def prepare(*args, **kwargs):
+        prepared.append(real_prepare(*args, **kwargs))
+        return prepared[-1]
+
+    monkeypatch.setattr(hosted, "prepare", prepare)
+    case = _launch_local(tmp_path, request, runs=2)
+    [payload] = [p.payload for p in prepared]
+    cli, [post] = case["cli"], case["posts"]
+    [argv] = cli.launches
+    brief = post.json_body["prompt"]["text"]
+    assert brief == argv[argv.index("--cloud") + 1]
+    assert brief.split("\n", 1)[1] == _canonical(payload)
+    assert post.json_body["repos"][0]["startingRef"] == case["evidence"]["target"]["revision"]
+    gets = {r.path for r in case["requests"] if r.method == "GET"}
+    assert any(re.fullmatch(r"/v1/agents/[^/]+/runs/[^/]+", path) for path in gets)
+    assert any(re.fullmatch(r"/v0/agents/[^/]+/conversation", path) for path in gets)
+    assert cli.chunks == [None] and any("-p" in call for call in cli.calls)
+    assert case["built"].runners[CLAUDE].status("session_trial") == "ended"
+    data = _record(tmp_path)
+    assert data["stages"] == dict.fromkeys(PROVIDERS, ["reserved", "launched", "returned"])
+    assert case["runs"][0][0] == 0
+    _assert_rerun_refused(case)
+
+
+INTERRUPTIONS = {
+    "sigint-first-arm": dict(read=_at_claude_read(2, _sigint)),
+    "sigint-between-arms": dict(read=_at_claude_read(3, _sigint)),
+    "crash-after-launch": dict(read=_at_claude_read(3, _crash)),
+    "crash-before-launch": dict(setup=_crash_claude_launch),
+}
+
+
+@pytest.mark.parametrize("interruption", INTERRUPTIONS)
+def test_one_launch_per_arm_across_interruption(tmp_path, request, interruption):
+    case = _launch_local(tmp_path, request, runs=2, **INTERRUPTIONS[interruption])
+    posts, launches = case["launch_counts"][-1]
+    assert posts <= 1 and launches <= 1
+    if interruption.startswith("sigint"):
+        interrupted = CLAUDE if interruption == "sigint-first-arm" else CURSOR
+        data = _record(tmp_path)
+        assert data["stages"][interrupted] == ["reserved", "launched", "stopped"]
+        assert data["shutdown"]["stop_confirmed"][interrupted] is True
+        _assert_no_further_start(case)
+        return
+    assert case["runs"][0][0] == "crash"
+    _assert_rerun_refused(case)
+    decision, calls = _replay(case, CLAUDE)
+    assert (decision.allowed, calls) == (False, 0)
+    assert decision.reasons == ("provider-cap-exceeded", "provider-limit-reached")
+    first, first_calls = _replay(case, CURSOR)
+    second, second_calls = _replay(case, CURSOR)
+    assert (first.allowed, first_calls, second.allowed, second_calls) == (True, 1, False, 0)
+    assert "provider-limit-reached" in second.reasons
+
+
+FAILED_STARTS = {
+    CLAUDE: dict(setup=lambda case: setattr(case["cli"], "code", 1)),
+    CURSOR: dict(read=_at_claude_read(3, lambda case: case["api"].fail_next("POST", "/v1/agents", 500))),
+}
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_failed_start_is_charged_without_retry_or_fallback(tmp_path, request, provider):
+    case = _launch_local(tmp_path, request, runs=2, **FAILED_STARTS[provider])
+    assert case["launch_counts"][-1] == ((0, 1) if provider == CLAUDE else (1, 1))
+    data = _record(tmp_path)
+    assert data["stages"][provider] == ["reserved", "failed_start"]
+    assert data["reasons"][provider] == ["launch-failed"]
+    spent = {CLAUDE: "1", CURSOR: "0", "total": "1"} if provider == CLAUDE else {CLAUDE: "1", CURSOR: "1", "total": "2"}
+    assert data["spend"]["reserved_worst_case"] == spent
+    assert safe_summary(TrialLedger(tmp_path / "ledger").snapshot())["attempts"]["failed_starts"] == 1
+    assert case["runs"][0][0] == 1
+    _assert_no_further_start(case)
+
+
+def _done_only(case):
+    case["cli"].chunks[:] = [_canonical(DONE).encode(), None]
+
+
+@pytest.mark.parametrize("fault", ["receipt", "browser"])
+def test_bad_first_receipt_blocks_second_start_and_reconstruction(tmp_path, request, fault):
+    setup = _done_only if fault == "browser" else lambda case: setattr(case["cli"], "machine", "other")
+    case = _launch_local(tmp_path, request, runs=2, setup=setup)
+    data = _record(tmp_path)
+    assert data["stages"] == {CLAUDE: ["reserved", "launched", "bad_evidence"], CURSOR: ["not_launched"]}
+    assert not case["posts"] and data["shutdown"]["stop_confirmed"][CLAUDE] is True
+    assert case["runs"][0][0] == 1
+    _assert_no_further_start(case)
+
+
+def _cursor_at_reservation(**fault):
+    faulty = _cursor_reading(**fault)
+    return lambda case, provider, call: faulty(case, provider, call) if call == 3 else _reader(provider)()
+
+
+UNKNOWN_SPEND = {
+    "missing": lambda case, provider, call: None if provider == CURSOR and call == 3 else _reader(provider)(),
+    "stale": _cursor_at_reservation(observed_at=FIXTURE_NOW - 301),
+    "raises": _cursor_at_reservation(raises=True),
+    "exhausted": _cursor_at_reservation(used=1),
+}
+
+
+@pytest.mark.parametrize("reading", UNKNOWN_SPEND)
+def test_unknown_remaining_spend_blocks_second_start_and_reconstruction(tmp_path, request, reading):
+    case = _launch_local(tmp_path, request, runs=2, read=UNKNOWN_SPEND[reading])
+    data = _record(tmp_path)
+    assert data["stages"] == {CLAUDE: ["reserved", "launched", "returned"], CURSOR: ["not_launched"]}
+    assert data["reasons"][CURSOR] == ["preflight-not-allowed"]
+    assert data["shutdown"]["stop_confirmed"][CLAUDE] is True
+    assert not case["posts"] and case["runs"][0][0] == 1
+    _assert_no_further_start(case)
+
+
+def test_unconfirmed_stop_blocks_further_starts_and_reconstruction(tmp_path, request):
+    case = _launch_local(tmp_path, request, runs=2, setup=lambda case: setattr(case["cli"], "stop_error", True))
+    data = _record(tmp_path)
+    assert data["shutdown"]["stop_confirmed"][CLAUDE] is False
+    assert data["shutdown"]["escalation_required"] is True and data["shutdown"]["unconfirmed_stop_count"] == 1
+    assert data["stages"] == {CLAUDE: ["reserved", "launched", "collection_fault"], CURSOR: ["not_launched"]}
+    assert not case["posts"] and case["runs"][0][0] == 1
+    assert TrialLedger(tmp_path / "ledger").snapshot().unconfirmed_stops
+    _assert_no_further_start(case)
 
 
 def test_launch_refused_after_prepare_writes_no_ledger(tmp_path, capsys, request, monkeypatch):
