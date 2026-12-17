@@ -425,6 +425,8 @@ def test_launch_sends_model_params_unchanged(tmp_path: Path) -> None:
     [
         {"model": None, "model_params": (("effort", "high"),)},
         {"model": "", "model_params": (("effort", "high"),)},
+        {"model": "   ", "model_params": (("fast", "true"),)},
+        {"model": "\t\n", "model_params": (("fast", "true"),)},
         {"model_params": (("eff ort", "high"),)},
         {"model_params": (("effort\n", "high"),)},
         {"model_params": (("effort", 'hi"gh'),)},

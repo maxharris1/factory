@@ -500,7 +500,7 @@ def _validate_lane(lane: Lane) -> None:
     ref = lane.base_ref
     if not isinstance(ref, str) or not _BASE_REF_PATTERN.fullmatch(ref) or ".." in ref or ref.startswith("-"):
         raise LaunchFailed("lane base_ref is not a safe branch name")
-    if lane.model_params and not lane.model:
+    if lane.model_params and not (isinstance(lane.model, str) and lane.model.strip()):
         raise LaunchFailed("lane model_params need a model")
     for entry in lane.model_params:
         pair = entry if isinstance(entry, tuple) and len(entry) == 2 else ("",)
