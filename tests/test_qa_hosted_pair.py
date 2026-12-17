@@ -1,8 +1,12 @@
 import hashlib
 import json
+import os
+import re
 import socket
 import stat
 import subprocess
+import sys
+import time
 import urllib.request
 from dataclasses import replace
 from decimal import Decimal
@@ -28,7 +32,9 @@ from scripts.qa_trial_preflight import INPUT_UNKNOWNS, ArmDisposition, ArmObserv
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 from tests.test_qa_observations import _qa
 from tests.test_qa_trial_limits import FakeLauncher, good_auth
+from tests.test_qa_trial_preflight import AUDIT_WRAPPER, _snapshot
 from tests.test_qa_trial_preflight import env as trial_env, evidence as trial_evidence  # noqa: F401
+from tests.test_qa_trial_preflight import sandbox as trial_sandbox  # noqa: F401
 from tests.test_qa_trial_profiles import CLAUDE_MODELS_REPLY, CURSOR_MODELS_REPLY, PINS, _cursor_runner
 from tests.test_qa_trial_readiness import CLAUDE, CURSOR, FIXTURE_NOW, PROVIDERS, check, live_receipt
 
@@ -385,6 +391,13 @@ def _set(*path, value):
     return edit
 
 
+def _edits(*changes):
+    def edit(case):
+        for change in changes:
+            change(case)
+    return edit
+
+
 def _receipt_root_loop(case):
     loop = case["tmp"] / "loop"
     loop.symlink_to(loop)
@@ -504,13 +517,32 @@ REFUSALS = [
       for name in ("target", "opt_in", "approval", "meter", "stop_capability")),
     ("opt-in-disabled", _set("evidence", "opt_in", "enabled", value=False), "opt-in-disabled"),
     ("approval-refused", _set("evidence", "approval", "approved", value=False), "approval-not-granted"),
-    *((f"cap-{cap!r}", _set("evidence", "approval", "provider_caps", CLAUDE, value=cap),
-       f"provider-cap-invalid:{CLAUDE}") for cap in (0, -1, "1")),
+    *((f"cap-{cap!r}:{p}", _set("evidence", "approval", "provider_caps", p, value=cap), f"provider-cap-invalid:{p}")
+      for p in PROVIDERS for cap in (0, -1, "1", True)),
+    ("cap-nan", _set("evidence", "approval", "provider_caps", CLAUDE, value=float("nan")), "evidence-invalid:evidence"),
+    *((f"cap-missing:{p}", _drop("evidence", "approval", "provider_caps", p), "provider-caps-mismatch")
+      for p in PROVIDERS),
     ("total-cap-missing", _drop("evidence", "approval", "total_cap"), "evidence-invalid:approval"),
-    ("total-cap-zero", _set("evidence", "approval", "total_cap", value=0), "total-cap-invalid"),
+    *((f"total-cap-{cap!r}", _set("evidence", "approval", "total_cap", value=cap), "total-cap-invalid")
+      for cap in (0, -1, "2", True)),
+    ("total-cap-exceeded", _set("evidence", "approval", "total_cap", value=1), "total-cap-exceeded"),
     ("meter-unavailable", _set("evidence", "meter", "available", value=False), "meter-unavailable"),
-    ("stop-unconfirmed", _set("evidence", "stop_capability", "confirmed_providers", value=[CLAUDE]),
-     "stop-capability-unconfirmed"),
+    ("meter-untrustworthy", _set("evidence", "meter", "trustworthy", value=False), "meter-untrustworthy"),
+    *((f"stop-unconfirmed-{len(confirmed)}", _set("evidence", "stop_capability", "confirmed_providers",
+                                                  value=confirmed), "stop-capability-unconfirmed")
+      for confirmed in ([CLAUDE], [])),
+    ("opt-in-revision", _set("evidence", "opt_in", "revision", value="e" * 40), "opt-in-target-mismatch"),
+    ("approval-digest", _set("evidence", "approval", "manifest_digest", value="e" * 64), "approval-target-mismatch"),
+    ("digest-not-frozen", _edits(*(_set("evidence", key, "manifest_digest", value="e" * 64)
+                                   for key in ("target", "opt_in", "approval"))), "manifest-digest-not-frozen"),
+    ("receipt-revision", _edits(*(_set("evidence", "receipts", p, "revision", value="e" * 40) for p in PROVIDERS)),
+     "receipt-revision-mismatch"),
+    ("control-not-clean", _edits(*(_set("evidence", "receipts", p, "control", "control_id", value="seeded-defect")
+                                   for p in PROVIDERS)), "control-not-frozen-clean"),
+    *((f"origin-fixture:{p}", _set("evidence", "receipts", p, "origin", value="fixture"), "readiness-not-qualified")
+      for p in PROVIDERS),
+    *((f"manifest-rehearsal:{p}", _set("evidence", "receipts", p, "env_manifest", "origin", value="rehearsal"),
+       "readiness-not-qualified") for p in PROVIDERS),
     ("pair-absent", _set("pair", value=None), "pair"),
     ("pair-unreadable", _set("pair", value=b"[]"), "pair-invalid:pair"),
     ("pair-nan", _set("pair", "repo", value=float("nan")), "pair-invalid:pair"),
@@ -545,10 +577,6 @@ REFUSALS = [
       for p in PROVIDERS for kind in ("non-empty", "symlink", "config", "ledger", "receipt", "production")),
     *((f"work-root-dotdot-{kind}:{p}", _local(_dotdot_work_root(p, kind)), f"work-root-not-fresh:{p}")
       for p in PROVIDERS for kind in ("receipt", "production")),
-    ("meter-missing", _local(_drop("readers", CURSOR)), "meter-not-live"),
-    ("meter-stale", _local(_set("readers", CLAUDE, value=_reader(CLAUDE, observed_at=FIXTURE_NOW - 301))),
-     "meter-not-live"),
-    ("meter-exhausted", _local(_set("readers", CURSOR, value=_reader(CURSOR, used=1))), "meter-not-live"),
     (f"ping:{CLAUDE}", _local(lambda case: setattr(case["cli"], "missing", True)), f"stop-capability-unreachable:{CLAUDE}"),
     (f"ping:{CURSOR}", _local(lambda case: case["api"].fail_next("GET", "/v1/environments", 401)),
      f"stop-capability-unreachable:{CURSOR}"),
@@ -560,7 +588,7 @@ GATED = (
 
 
 @pytest.mark.parametrize("edit,expected", [case[1:] for case in REFUSALS], ids=[case[0] for case in REFUSALS])
-def test_entry_point_refuses_before_any_transport(tmp_path, monkeypatch, capsys, request, edit, expected):
+def test_missing_input_cannot_launch(tmp_path, monkeypatch, capsys, request, edit, expected):
     evidence, env = request.getfixturevalue("trial_evidence"), request.getfixturevalue("trial_env")
     def forbidden(*args, **kwargs):
         pytest.fail("constructed a runner, meter, ledger or transport")
@@ -607,24 +635,23 @@ def test_entry_point_refuses_before_any_transport(tmp_path, monkeypatch, capsys,
     assert sorted(tmp_path.rglob("*")) == entries
 
 
-@pytest.mark.parametrize("variant", [
-    "returned", "cursor-no-browser", "claude-meter-stale", "record-symlink", "ledger-dotdot-slash",
-])
-def test_local_pair_launches_and_writes_record(tmp_path, capsys, request, variant):
+def _launch_local(tmp_path, request, *, read=lambda case, provider, call: _reader(provider)(), browser=True,
+                  setup=None, runs=1):
     evidence, env = request.getfixturevalue("trial_evidence"), request.getfixturevalue("trial_env")
+    capsys = request.getfixturevalue("capsys")
     signals = dict.fromkeys(REQUIRED_BROWSER_SIGNALS, MEASURED)
     report = _canonical(dict(kind="browser", expected=[], observed=[], instrumentation=signals))
-    calls = dict.fromkeys(PROVIDERS, 0)
-
-    def counted(provider):
-        def read():
-            calls[provider] += 1
-            stale = variant == "claude-meter-stale" and provider == CLAUDE and calls[provider] > 1
-            return _reader(provider, observed_at=FIXTURE_NOW - 301 if stale else FIXTURE_NOW)()
-        return read
 
     with CursorApiFake() as api:
         case = _case(tmp_path, evidence, api)
+        case["calls"] = calls = dict.fromkeys(PROVIDERS, 0)
+
+        def counted(provider):
+            def reading():
+                calls[provider] += 1
+                return read(case, provider, calls[provider])
+            return reading
+
         case["readers"] = {p: counted(p) for p in PROVIDERS}
         case["pair"]["arms"][CLAUDE]["environment"] = MACHINE
         case["pair"]["arms"][CURSOR]["environment"] = RECORDED_ENV_ID
@@ -632,12 +659,39 @@ def test_local_pair_launches_and_writes_record(tmp_path, capsys, request, varian
         cli.chunks.extend([f"{report}\n{_canonical(DONE)}".encode(), None])
 
         def sleep(seconds):
+            if not api._agents:
+                return
             agent = [*api._agents][-1]
-            lines = [_canonical(DONE)] if variant == "cursor-no-browser" else [report, _canonical(DONE)]
+            lines = [report, _canonical(DONE)] if browser else [_canonical(DONE)]
             text = "\n".join(f"{OBSERVATION_PREFIX} {line}" for line in lines)
             api.set_run_status(agent, "FINISHED")
             api.set_conversation(agent, [dict(id="m1", type="assistant_message", text=text)])
 
+        if setup is not None:
+            setup(case)
+        local = _local_transports(api, cli, case["readers"], case["roots"])
+
+        def transports(pair, env):
+            case["built"] = local(pair, env)
+            return case["built"]
+
+        case["runs"] = []
+        for _ in range(runs):
+            code = hosted.main(_argv(case), transports=transports, env=env, clock=lambda: FIXTURE_NOW, sleep=sleep)
+            case["runs"].append((code, *capsys.readouterr()))
+        case["posts"] = [r for r in api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
+    return case
+
+
+def _record(tmp_path):
+    path = tmp_path / "ledger" / "pair-record.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("variant", ["returned", "cursor-no-browser", "record-symlink", "ledger-dotdot-slash"])
+def test_local_pair_launches_and_writes_record(tmp_path, request, variant):
+    def setup(case):
         if variant == "ledger-dotdot-slash":
             (tmp_path / "ledger").mkdir(mode=0o700)
             (tmp_path / "plain").mkdir()
@@ -645,30 +699,108 @@ def test_local_pair_launches_and_writes_record(tmp_path, capsys, request, varian
         if variant == "record-symlink":
             (tmp_path / "ledger").mkdir(mode=0o700)
             (tmp_path / "ledger" / "pair-record.json").symlink_to(tmp_path / "elsewhere")
-        transports = _local_transports(api, cli, case["readers"], case["roots"])
-        code = hosted.main(_argv(case), transports=transports, env=env, clock=lambda: FIXTURE_NOW, sleep=sleep)
-        posts = [r for r in api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
-    out, err = capsys.readouterr()
+
+    case = _launch_local(tmp_path, request, browser=variant != "cursor-no-browser", setup=setup)
+    [(code, out, err)] = case["runs"]
     path = tmp_path / "ledger" / "pair-record.json"
     if variant == "record-symlink":
         assert (code, out, err) == (2, "", "unsafe hosted pair record\n")
         assert path.is_symlink() and not (tmp_path / "elsewhere").exists()
         return
+    data = _record(tmp_path)
     assert err == "" and out == path.read_text() + "\n"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    data = json.loads(out)
     assert data["launch_authority"] == data["routing_authority"] == "none"
-    attempts = TrialLedger(tmp_path / "ledger").snapshot().total_attempts
-    if variant == "claude-meter-stale":
-        assert code == 1 and not posts and cli.launches == [] and attempts == 0
-        assert data["stages"] == dict.fromkeys(PROVIDERS, ["not_launched"])
-        assert data["reasons"][CLAUDE] == ["preflight-not-allowed"]
-        return
-    assert len(posts) == 1 and len(cli.launches) == 1 and attempts == 2
-    assert calls == dict.fromkeys(PROVIDERS, 3)
+    assert len(case["posts"]) == 1 and len(case["cli"].launches) == 1
+    assert TrialLedger(tmp_path / "ledger").snapshot().total_attempts == 2
+    assert case["calls"] == dict.fromkeys(PROVIDERS, 3)
     outcome = "bad_evidence" if variant == "cursor-no-browser" else "returned"
     assert data["stages"] == {CLAUDE: ["reserved", "launched", "returned"], CURSOR: ["reserved", "launched", outcome]}
     assert code == (1 if variant == "cursor-no-browser" else 0)
+
+
+def _replace_binding(case, provider, change):
+    root = Path(case["pair"]["arms"][provider]["work_root"])
+    if change == "file":
+        root.mkdir(parents=True)
+        (root / "old").touch()
+    elif change == "symlink":
+        root.parent.mkdir(parents=True, exist_ok=True)
+        root.symlink_to(case["tmp"] / "elsewhere", target_is_directory=True)
+    else:
+        runner = case["built"].runners[provider]
+        runner.config = replace(runner.config, work_root=case["tmp"] / "other")
+
+
+@pytest.mark.parametrize("change", ["file", "symlink", "config"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_binding_replaced_before_runner_launch_is_charged_and_stops(tmp_path, request, provider, change):
+    reservation_probe = {CLAUDE: 2, CURSOR: 3}[provider]
+
+    def read(case, reader, call):
+        if reader == CLAUDE and call == reservation_probe:
+            _replace_binding(case, provider, change)
+        return _reader(reader)()
+
+    case = _launch_local(tmp_path, request, read=read, runs=2)
+    (code, out, err), (rerun, again, rerun_err) = case["runs"]
+    assert (code, err, rerun, rerun_err) == (1, "", 1, "")
+    assert not case["posts"]
+    assert len(case["cli"].launches) == (provider == CURSOR)
+    data = _record(tmp_path)
+    assert data["launch_authority"] == data["routing_authority"] == "none"
+    if provider == CLAUDE:
+        assert data["stages"] == {CLAUDE: ["reserved", "failed_start"], CURSOR: ["not_launched"]}
+        assert data["spend"]["reserved_worst_case"] == {CLAUDE: "1", CURSOR: "0", "total": "1"}
+    else:
+        assert data["stages"] == {CLAUDE: ["reserved", "launched", "returned"], CURSOR: ["reserved", "failed_start"]}
+        assert data["spend"]["reserved_worst_case"] == {CLAUDE: "1", CURSOR: "1", "total": "2"}
+    assert TrialLedger(tmp_path / "ledger").snapshot().stopped
+    result = json.loads(again)
+    assert result["reasons"] == ["ledger-used"] and result["launch_permission"] == "none"
+
+
+def _cursor_reading(*, source=LIVE, raises=False, **fields):
+    def read(case, provider, call):
+        if provider != CURSOR:
+            return _reader(provider)()
+        if raises:
+            raise OSError("meter offline")
+        return _reader(CURSOR, **fields)()[0], source
+    return read
+
+
+STATIC_METER_READS = {
+    "missing": dict(setup=lambda case: case["readers"].pop(CURSOR)),
+    "stale": dict(read=_cursor_reading(observed_at=FIXTURE_NOW - 301)),
+    "untrusted": dict(read=_cursor_reading(source=CURSOR_UNOFFICIAL)),
+    "exhausted": dict(read=_cursor_reading(used=1)),
+    "raises": dict(read=_cursor_reading(raises=True)),
+    "fresh": {},
+    "stale-after-entry": dict(
+        read=lambda case, p, call: _reader(p, observed_at=FIXTURE_NOW - 301 * (p == CLAUDE and call > 1))(),
+    ),
+}
+
+
+@pytest.mark.parametrize("reader", STATIC_METER_READS)
+def test_static_meter_record_is_not_live(tmp_path, request, reader):
+    case = _launch_local(tmp_path, request, **STATIC_METER_READS[reader])
+    assert case["evidence"]["meter"] == {"available": True, "trustworthy": True}
+    [(code, out, err)] = case["runs"]
+    assert err == ""
+    if reader == "fresh":
+        assert code == 0 and len(case["posts"]) == 1 and len(case["cli"].launches) == 1
+        assert _record(tmp_path)["stages"] == dict.fromkeys(PROVIDERS, ["reserved", "launched", "returned"])
+        return
+    assert code == 1 and not case["posts"] and case["cli"].launches == []
+    if reader == "stale-after-entry":
+        assert TrialLedger(tmp_path / "ledger").snapshot().total_attempts == 0
+        data = _record(tmp_path)
+        assert data["stages"] == dict.fromkeys(PROVIDERS, ["not_launched"])
+        assert data["reasons"][CLAUDE] == ["preflight-not-allowed"]
+        return
+    assert json.loads(out)["reasons"] == ["meter-not-live"]
+    assert not (tmp_path / "ledger").exists()
 
 
 def test_launch_refused_after_prepare_writes_no_ledger(tmp_path, capsys, request, monkeypatch):
@@ -695,11 +827,12 @@ def test_launch_refused_after_prepare_writes_no_ledger(tmp_path, capsys, request
     assert not (tmp_path / "ledger").exists()
 
 
-def test_entry_point_parser_accepts_only_input_paths(tmp_path, capsys):
+def test_cli_offers_no_approval_flags(tmp_path, capsys, monkeypatch):
     actions = hosted._parser()._actions
-    assert {option for action in actions for option in action.option_strings} == {
-        "-h", "--help", "--evidence", "--pair", "--ledger-dir", "--launch",
-    }
+    options = {option for action in actions for option in action.option_strings}
+    assert options == {"-h", "--help", "--evidence", "--pair", "--ledger-dir", "--launch"}
+    authority = re.compile("approv|confirm|meter|receipt|quota|cap|yes|force|skip|synthetic|auto|token")
+    assert not [name for name in options | {action.dest for action in actions} if authority.search(name)]
     assert next(action for action in actions if "--launch" in action.option_strings).nargs == 0
 
     def forbidden(*args, **kwargs):
@@ -715,4 +848,51 @@ def test_entry_point_parser_accepts_only_input_paths(tmp_path, capsys):
         out, err = capsys.readouterr()
         assert exit_info.value.code == 2 and out == ""
         assert err == "usage: qa_hosted_pair.py [--evidence FILE] [--pair FILE] [--ledger-dir DIR] [--launch]\n"
+    for name in ("APPROVE", "APPROVED", "CAPS", "QUOTA", "STOP_CONFIRMED"):
+        monkeypatch.setenv(f"FACTORY_QA_{name}", "1")
+        monkeypatch.setenv(f"QA_TRIAL_{name}", "1")
+    monkeypatch.setenv("QA_TRIAL_METER", "live")
+    monkeypatch.setenv("QA_TRIAL_RECEIPTS", str(tmp_path))
+    assert hosted.main(["--launch"], transports=forbidden, clock=lambda: FIXTURE_NOW) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert tuple(result["input_unknowns"]) == INPUT_UNKNOWNS + hosted.HOSTED_UNKNOWNS
+    assert result["decision"] == "no-go" and result["launch_permission"] == "none"
     assert list(tmp_path.iterdir()) == []
+
+
+def _run_script(root, *args):
+    state = root / "state"
+    env = {
+        "PATH": os.environ.get("PATH", ""), "HOME": str(root / "home"), "ORCH_STATE_DIR": str(state),
+        "ORCH_DB": str(state / "orch.db"), "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    return subprocess.run(
+        [sys.executable, "-B", "-c", AUDIT_WRAPPER, hosted.__file__, *args],
+        cwd=root / "home", env=env, capture_output=True, text=True, timeout=60,
+    )
+
+
+def test_default_invocation_cannot_launch(request):
+    sandbox, evidence = request.getfixturevalue("trial_sandbox"), request.getfixturevalue("trial_evidence")
+    for arm in evidence["receipts"].values():
+        arm["recorded_at"] = time.time() - 60
+    paths = {name: sandbox / "home" / f"{name}.json" for name in ("evidence", "pair")}
+    paths["evidence"].write_text(json.dumps(evidence))
+    paths["pair"].write_text(json.dumps({"repo": "example/repo", "arms": {p: _arm(sandbox, p) for p in PROVIDERS}}))
+    inputs = [f"--{name}={path}" for name, path in paths.items()] + [f"--ledger-dir={sandbox / 'ledger'}"]
+    before = _snapshot(sandbox)
+    for args, reasons, unknowns in (
+        ((), None, INPUT_UNKNOWNS + hosted.HOSTED_UNKNOWNS),
+        (inputs, ["launch-not-requested"], ()),
+        ([*inputs, "--launch"], ["transports-unavailable"], ()),
+    ):
+        proc = _run_script(sandbox, *args)
+        assert (proc.returncode, proc.stderr) == (1, "")
+        out = proc.stdout.strip()
+        assert out == redact(out) and "\n" not in out
+        result = json.loads(out)
+        assert result["decision"] == "no-go" and result["launch_permission"] == "none"
+        assert tuple(result["input_unknowns"]) == unknowns
+        if reasons is not None:
+            assert result["reasons"] == reasons
+    assert _snapshot(sandbox) == before
