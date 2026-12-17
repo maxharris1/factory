@@ -84,7 +84,8 @@ mismatch fails that arm's start and stops the pair:
 - `binding-mismatch:environment`: the environment fingerprint changed.
 - `binding-mismatch:arm`: the arm's runner or work root changed.
 - `binding-mismatch:payload`: the work is not blinded, or differs from the first arm's.
-- `binding-mismatch:target`: the readiness, revision or fixture digest changed.
+- `binding-mismatch:target`: the readiness, its pair or providers, the revision or the fixture digest changed,
+  or the Gemini workspace names another revision.
 - `binding-mismatch:work-root`: the work root is no longer fresh.
 - `binding-mismatch:arm-id`: an observation named another arm.
 - `arm-already-attempted`: the arm was already launched once.
