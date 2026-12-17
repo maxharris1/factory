@@ -14,13 +14,15 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 UNOBSERVABLE = ("gemini-cli", "hosted-model", "non-python-network", "supervisor-identity")
 ISOLATION = {
     "scratch": "fresh", "client": "local-stand-in", "worker_env": "allowlisted", "network": "none-observed",
 }
 CASES = ("lifecycle", "group-stop", "replay")
 OUTCOMES = ("pass", "shutdown-unknown", "started-twice", "error", "not-run")
+DESCENDANTS = ("none", "exited-unreaped", "live", "unobservable")
+PROC = Path("/proc")
 
 
 def _digest(fields: dict) -> str:
@@ -113,8 +115,62 @@ def _client(directory: Path, model: str) -> Path:
     return client
 
 
-def _case(directory: Path, checkout: Path, revision: str, browser: Path, cleanup: ExitStack, invocations: dict) -> str:
-    from lib.qa_runners import Lane
+def _stat(pid: int) -> tuple[str, int]:
+    fields = (PROC / str(pid) / "stat").read_text().rpartition(")")[2].split()
+    return fields[0], int(fields[2])
+
+
+def _members(pgid: int) -> dict[int, str] | None:
+    try:
+        if os.readlink(PROC / "self") != str(os.getpid()):
+            return None
+        members = {}
+        for entry in PROC.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                state, group = _stat(int(entry.name))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if group == pgid:
+                members[int(entry.name)] = state
+        return members
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _classify(members: dict[int, str] | None) -> str:
+    if members is None:
+        return "unobservable"
+    if any(state not in ("Z", "X") for state in members.values()):
+        return "live"
+    return "exited-unreaped" if members else "none"
+
+
+def _kill_owned(pgid: int, home: Path, members: dict[int, str] | None):
+    for pid, state in (members or {}).items():
+        if state in ("Z", "X"):
+            continue
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            continue
+        try:
+            # The pidfd pins the process, so the group and HOME rechecks cannot race a reused pid.
+            environ = (PROC / str(pid) / "environ").read_bytes().split(b"\0")
+            if _stat(pid)[1] == pgid and f"HOME={home}".encode() in environ:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except (OSError, ValueError, IndexError):
+            pass
+        finally:
+            os.close(fd)
+
+
+def _case(
+    directory: Path, checkout: Path, revision: str, browser: Path, cleanup: ExitStack, invocations: dict,
+    descendants: dict,
+) -> str:
+    from lib.qa_runners import Lane, RunnerOutage
     from lib.qa_runners.gemini_trial import NEON_LOW, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace
 
     active = []
@@ -162,7 +218,15 @@ def _case(directory: Path, checkout: Path, revision: str, browser: Path, cleanup
         if owner.status(agent) != "running" or os.getpgid(descendant) != int(active[0].handle_id):
             return "error"
 
-    owner.stop(agent)
+    pgid = int(active[0].handle_id)
+    try:
+        owner.stop(agent)
+    except RunnerOutage:
+        members = _members(pgid)
+        descendants[directory.name] = _classify(members)
+        _kill_owned(pgid, workspace.home, members)
+        raise
+    descendants[directory.name] = "none"
     result = owner.collect_result(agent)
     owner.ping()
     if (directory / "launches").read_text() != "x":
@@ -210,28 +274,33 @@ def _child():
     browser.chmod(0o700)
     cases = {}
     invocations = {}
+    descendants = dict.fromkeys(CASES, "unobservable")
     for name in CASES:
         try:
             with ExitStack() as cleanup:
-                cases[name] = _case(root / name, checkout, revision, browser, cleanup, invocations)
+                cases[name] = _case(root / name, checkout, revision, browser, cleanup, invocations, descendants)
         except RunnerOutage as error:
             cases[name] = "shutdown-unknown" if str(error).startswith("shutdown-unknown") else "error"
         except Exception:
             cases[name] = "error"
+        if cases[name] not in ("pass", "shutdown-unknown"):
+            descendants[name] = "unobservable"
     profiles = [_profile(invocation) for invocation in invocations.values()]
     if not profiles or any(profile != profiles[0] for profile in profiles):
         raise ValueError
     print(json.dumps({
-        "cases": cases, "profile": profiles[0], "runtime": _runtime(), "isolation": _isolation(root, invocations),
+        "cases": cases, "descendants": descendants, "profile": profiles[0], "runtime": _runtime(),
+        "isolation": _isolation(root, invocations),
     }))
 
 
 def _validate(observed: dict):
-    if not isinstance(observed, dict) or set(observed) != {"cases", "profile", "runtime", "isolation"}:
+    if not isinstance(observed, dict) or set(observed) != {"cases", "descendants", "profile", "runtime", "isolation"}:
         raise ValueError
-    cases = observed["cases"]
-    if not isinstance(cases, dict) or set(cases) != set(CASES) or any(v not in OUTCOMES for v in cases.values()):
-        raise ValueError
+    for section, values in (("cases", OUTCOMES), ("descendants", DESCENDANTS)):
+        found = observed[section]
+        if not isinstance(found, dict) or set(found) != set(CASES) or any(v not in values for v in found.values()):
+            raise ValueError
     match observed["profile"]:
         case {
             "provider": "gemini-trial", "model": "gemini-4-neon-low", "transport": "LocalProcessTransport",
@@ -283,7 +352,8 @@ def main() -> int:
             observed = _check(Path(scratch).resolve())
     except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
         observed = {
-            "cases": dict.fromkeys(CASES, "not-run"), "profile": None, "runtime": None,
+            "cases": dict.fromkeys(CASES, "not-run"), "descendants": dict.fromkeys(CASES, "unobservable"),
+            "profile": None, "runtime": None,
             "isolation": dict.fromkeys(ISOLATION, "unproven"),
         }
     cases = observed["cases"]
