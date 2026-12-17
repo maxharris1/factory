@@ -446,14 +446,70 @@ def _is_production_path(paths: _PathPair, production: _ProductionScope) -> bool:
         return True
 
 
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return info.st_dev, info.st_ino
+
+
+_MAX_SYMLINK_HOPS = 40
+
+
+def _traversed_dirs(path: Path) -> set[Path] | None:
+    """Every directory the kernel passes through resolving ``path``, including inside link targets."""
+    visited = {Path(path.anchor)}
+    hops = 0
+
+    def walk(base: Path, parts: tuple[str, ...]) -> Path | None:
+        nonlocal hops
+        for part in parts:
+            if part == "..":
+                base = base.parent
+            elif part not in ("", "."):
+                step = base / part
+                if os.path.islink(step):
+                    hops += 1
+                    if hops > _MAX_SYMLINK_HOPS:
+                        return None
+                    target = Path(os.readlink(step))
+                    if target.is_absolute():
+                        visited.add(Path(target.anchor))
+                    landed = walk(Path(target.anchor) if target.is_absolute() else base, target.parts[target.is_absolute():])
+                    if landed is None:
+                        return None
+                    step = landed
+                base = step
+            visited.add(base)
+        return base
+
+    try:
+        return visited if walk(Path(path.anchor), path.parts[1:]) is not None else None
+    except (OSError, ValueError):
+        return None
+
+
 def _encloses_or_equals(outer: _PathPair, inner: _PathPair) -> bool:
-    return any(child.is_relative_to(parent) for parent in outer for child in inner)
+    if any(child.is_relative_to(parent) for parent in outer for child in inner):
+        return True
+    outer_ids = {identity for identity in map(_identity, outer) if identity is not None}
+    if not outer_ids:
+        return False
+    for child in inner:
+        traversed = _traversed_dirs(child)
+        if traversed is None or any(_identity(directory) in outer_ids for directory in traversed):
+            return True
+    return False
+
+
+_ROOTS: tuple[str, ...] = ("workspace_root", "datastore_root", "evidence_root")
 
 
 def _check_paths(paths: WorkspacePaths, provider: str, production: _ProductionScope) -> list[ReadinessRefusal]:
     refusals = []
     roots: dict[str, _PathPair] = {}
-    for name in ("workspace_root", "datastore_root", "evidence_root"):
+    for name in _ROOTS:
         raw = getattr(paths, name)
         field = f"paths.{name}"
         pair = _canonical_path(raw)
@@ -714,6 +770,32 @@ def _check_cross_arm(arms: list[ArmReadinessReceipt], refusals: list[ReadinessRe
     return mismatches
 
 
+def _check_pair_isolation(
+    arms: list[ArmReadinessReceipt], refusals: list[ReadinessRefusal]
+) -> list[ReadinessRefusal]:
+    refused = {(refusal.provider, refusal.field) for refusal in refusals}
+    roots: list[tuple[int, int, str, _PathPair]] = []
+    for arm_index, arm in enumerate(arms):
+        if not isinstance(arm.paths, WorkspacePaths):
+            continue
+        for root_index, name in enumerate(_ROOTS):
+            pair = _canonical_path(getattr(arm.paths, name))
+            if pair is not None and (arm.provider, f"paths.{name}") not in refused:
+                roots.append((arm_index, root_index, name, pair))
+
+    overlaps: set[tuple[int, int, str]] = set()
+    for position, (arm_a, root_a, name_a, path_a) in enumerate(roots):
+        for arm_b, root_b, name_b, path_b in roots[position + 1 :]:
+            if arm_a != arm_b and (_encloses_or_equals(path_a, path_b) or _encloses_or_equals(path_b, path_a)):
+                both_evidence = name_a == name_b == "evidence_root"
+                code = "reused_evidence_root" if both_evidence else "shared_workspace"
+                overlaps |= {(arm_a, root_a, code), (arm_b, root_b, code)}
+    return [
+        _refusal(code, f"paths.{_ROOTS[root_index]}", arms[arm_index].provider)
+        for arm_index, root_index, code in sorted(overlaps)
+    ]
+
+
 def check_pair_readiness(
     receipts: object,
     *,
@@ -743,6 +825,8 @@ def check_pair_readiness(
     arms = [bound[provider] for provider in providers]
     if len(arms) == len(expected_providers):
         refusals += _check_cross_arm(arms, refusals)
+    if len(arms) > 1:
+        refusals += _check_pair_isolation(arms, refusals)
 
     capable = not refusals
     return PairReadinessReport(

@@ -1437,11 +1437,12 @@ def _launch_session(
         )
         last = len(req.accounts) - 1
         for index, account in enumerate(req.accounts):
-            proc = _launch_claude(req, account, checkout, environ, home)
+            proc = _launch_claude(req, account, checkout, environ, home, first_account=index == 0)
             if index == last or not _hit_usage_limit(proc.returncode, proc.stdout or ""):
                 break
 
     output = proc.stdout or ""
+    history = {"first_account": index == 0} if _looks_like_trust_prompt(output) else {}
     if proc.returncode != 0:
         detail = _sanitize_error_text(output) or f"exit {proc.returncode}"
         raise _ExecError(
@@ -1450,12 +1451,14 @@ def _launch_session(
             returncode=proc.returncode,
             output=output,
             checkout=str(checkout),
+            **history,
         )
-    return {"ok": True, "returncode": 0, "output": output, "checkout": str(checkout)}, account
+    return {"ok": True, "returncode": 0, "output": output, "checkout": str(checkout), **history}, account
 
 
 def _launch_claude(
-    req: LaunchRequest, account: LaunchAccount, checkout: Path, environ: Mapping[str, str], home: Path
+    req: LaunchRequest, account: LaunchAccount, checkout: Path, environ: Mapping[str, str], home: Path,
+    *, first_account: bool,
 ) -> subprocess.CompletedProcess[str]:
     argv = [req.claude_binary]
     if account.cli_environment:
@@ -1472,6 +1475,7 @@ def _launch_claude(
             f"claude workspace trust is not accepted for {checkout}",
             output=exc.output,
             checkout=str(checkout),
+            first_account=first_account,
         ) from None
     except FileNotFoundError:
         raise _ExecError("not_found", "claude binary is not installed", checkout=str(checkout)) from None
