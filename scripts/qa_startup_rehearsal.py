@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
@@ -26,7 +27,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock, Thread, current_thread, main_thread
 from types import MappingProxyType
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -1012,8 +1013,8 @@ RISKS = (
          "The CI workflow pins Python 3.12. The startup command invokes python3 without a version check.",
          "Pin Python and its dependencies in the image and test imports with that interpreter."),
     Risk("image-tools", "version", "Image changes can break checkout, ownership checks or health checks.",
-         "Startup uses git, fcntl and Linux /proc. The factory.md lane doctor uses curl.",
-         "Check git worktree support, locking, /proc visibility and curl in the image before launch."),
+         "Startup uses git, fcntl and Linux procfs. The factory.md lane doctor uses curl.",
+         "Check git worktree support, locking, procfs visibility and curl in the image before launch."),
 )
 _HYGIENE = {
     "url": re.compile(r"\b[a-zA-Z][\w+.-]*://|\b(?:\d{1,3}\.){3}\d{1,3}\b"),
@@ -1115,6 +1116,14 @@ def summarize_seconds(samples: Sequence[float]) -> dict[str, float | None]:
     }
 
 
+def _timing(parities: Sequence[CaseParity]) -> dict[str, Any]:
+    timing = {}
+    for arm in ("baseline", "candidate"):
+        samples = [s for row in parities for s in getattr(row, arm).startup_seconds]
+        timing[arm] = summarize_seconds(samples) if samples else None
+    return timing
+
+
 @dataclass(frozen=True)
 class ComparisonReport:
     recommendation: Literal["go", "no-go"]
@@ -1127,15 +1136,11 @@ class ComparisonReport:
     risks: tuple[Risk, ...] = RISKS
 
     def to_dict(self) -> dict[str, Any]:
-        timing = {}
-        for arm in ("baseline", "candidate"):
-            samples = [s for row in self.parities for s in getattr(row, arm).startup_seconds]
-            timing[arm] = summarize_seconds(samples) if samples else None
         return {
             "recommendation": self.recommendation, "diffs": list(self.diffs), "divergences": list(self.divergences),
             "sizes": [asdict(item) for item in self.sizes],
             "parities": [item.to_dict() for item in self.parities],
-            "timing": timing, "risks": [asdict(risk) for risk in self.risks],
+            "timing": _timing(self.parities), "risks": [asdict(risk) for risk in self.risks],
             "integration_concerns": list(self.integration_concerns), "size_note": self.size_note,
         }
 
@@ -1880,15 +1885,124 @@ def compare(runners: Sequence[str] = CLOUD_RUNNERS, cases: Sequence[str] | None 
     return build_comparison_report(parities, measure_sizes(runners))
 
 
+def run_trials(runners: Sequence[str], cases: Sequence[str], trials: int) -> tuple[ComparisonReport, ...]:
+    sizes = measure_sizes(runners)
+    return tuple(
+        build_comparison_report([compare_case(case, runner) for case in cases for runner in runners], sizes)
+        for _ in range(trials)
+    )
+
+
+_DIFF_NAMES = {
+    prefix + attr
+    for prefix in ("", "baseline.", "candidate.")
+    for attr in (*_PARITY_ATTRS, "boot", "overlapped", "setup_line", "interrupted_line", "untrusted", "case")
+}
+_AGENT_FIELDS = (
+    "runner", "baseline_startup_bytes", "baseline_startup_lines", "baseline_startup_actions",
+    "baseline_boot_bytes", "baseline_boot_lines", "baseline_brief_bytes",
+    "candidate_startup_bytes", "candidate_startup_lines", "candidate_startup_actions", "candidate_brief_bytes",
+)
+
+
+def _differing(row: CaseParity) -> list[str]:
+    names = (diff.partition(":")[0] for diff in row.diffs)
+    return sorted({name if name in _DIFF_NAMES else "other" for name in names})
+
+
+def redacted_report(trials: Sequence[ComparisonReport]) -> dict[str, Any]:
+    first = trials[0]
+    cases = []
+    for rows in zip(*(trial.parities for trial in trials), strict=True):
+        cases.append({
+            "case": rows[0].case, "runner": rows[0].runner, "parity": all(row.match for row in rows),
+            "trials": [{"match": row.match, "differing": _differing(row)} for row in rows],
+        })
+    divergences = dict.fromkeys(
+        (d["case"], d["runner"], d["attr"]) for trial in trials for d in trial.divergences
+    )
+    return {
+        "recommendation": "go" if all(trial.recommendation == "go" for trial in trials) else "no-go",
+        "cases": cases,
+        "divergences": [
+            {"case": case, "runner": runner, "attr": attr, "reason": CASES[case].divergence}
+            for case, runner, attr in divergences
+        ],
+        "agent_facing": [{key: getattr(size, key) for key in _AGENT_FIELDS} for size in first.sizes],
+        "delivery": [
+            {"runner": size.runner, "launch_cap": size.launch_cap, "lib_closure_bytes": size.lib_closure_bytes,
+             "modes": [asdict(mode) for mode in size.delivery]}
+            for size in first.sizes
+        ],
+        "timing": _timing([row for trial in trials for row in trial.parities]),
+        "risks": [asdict(risk) for risk in first.risks],
+        "integration_concerns": list(first.integration_concerns),
+        "size_note": first.size_note,
+    }
+
+
+def render_report(report: dict[str, Any], fmt: str) -> str:
+    if fmt == "json":
+        return json.dumps(report, indent=2, sort_keys=True)
+
+    def fields(row: dict[str, Any]) -> str:
+        return " ".join(f"{key}={value}" for key, value in row.items())
+
+    lines = [f"recommendation: {report['recommendation']}"]
+    for case in report["cases"]:
+        lines.append(f"case: {case['case']} runner={case['runner']} parity={case['parity']}")
+        for i, trial in enumerate(case["trials"], 1):
+            differing = ", ".join(trial["differing"]) or "none"
+            lines.append(f"trial: {i} match={trial['match']} differing={differing}")
+    lines.extend(f"divergence: {fields(row)}" for row in report["divergences"])
+    lines.extend(f"agent_facing: {fields(row)}" for row in report["agent_facing"])
+    for row in report["delivery"]:
+        lines.append(f"delivery: {row['runner']} launch_cap={row['launch_cap']} "
+                     f"lib_closure_bytes={row['lib_closure_bytes']}")
+        lines.extend(f"mode: {fields(mode)}" for mode in row["modes"])
+    for arm, summary in report["timing"].items():
+        lines.append(f"timing: {arm} seconds {fields(summary) if summary else 'unavailable'}")
+    lines.extend(f"risk: {fields(risk)}" for risk in report["risks"])
+    lines.extend(f"integration_concern: {note}" for note in report["integration_concerns"])
+    lines.append(f"size_note: {report['size_note']}")
+    return "\n".join(lines)
+
+
+def _report_strings(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        items = value.values() if isinstance(value, dict) else value
+        for item in items:
+            yield from _report_strings(item)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("startup").add_argument("--spec", required=True, type=Path)
     compare_parser = subparsers.add_parser("compare")
-    compare_parser.add_argument("--runners", nargs="+", default=list(CLOUD_RUNNERS), choices=list(CLOUD_RUNNERS))
-    compare_parser.add_argument("--cases", nargs="+", default=list(CASES), choices=list(CASES))
+    run_parser = subparsers.add_parser("run", help="repeat offline comparisons and print a redacted report")
+    for command in (compare_parser, run_parser):
+        command.add_argument("--runners", nargs="+", default=list(CLOUD_RUNNERS), choices=list(CLOUD_RUNNERS))
+        command.add_argument("--cases", nargs="+", default=list(CASES), choices=list(CASES))
+    run_parser.add_argument("--format", choices=("json", "text"), default="json")
+    run_parser.add_argument("--trials", type=int, default=1)
 
     args = parser.parse_args(argv)
+    if args.command == "run":
+        if args.trials < 1:
+            run_parser.error("--trials must be positive")
+        redacted = redacted_report(run_trials(args.runners, args.cases, args.trials))
+        text = render_report(redacted, args.format) + "\n"
+        raw = "\n".join(_report_strings(redacted))
+        categories = sorted(set(validate_report_hygiene(text)) | set(validate_report_hygiene(raw)))
+        if categories:
+            print(f"report withheld: hygiene {', '.join(categories)}", file=sys.stderr)
+            return 2
+        sys.stdout.write(text)
+        return 0 if redacted["recommendation"] == "go" else 1
+
     if args.command == "compare":
         report = compare(runners=args.runners, cases=args.cases)
         print(json.dumps(report.to_dict(), indent=2))
