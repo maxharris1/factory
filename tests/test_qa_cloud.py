@@ -2379,6 +2379,13 @@ class _Attempt:
         done = self.run("Hand-over")
         assert done.returncode == 0, done.stderr
 
+    def packed_bundle(self) -> bytes:
+        state = re.search(r"\( s=/tmp/swarm-833/(handover-1-[0-9a-f]{12});", brief_block(self.brief, "Hand-over"))
+        assert state is not None
+        [bundle] = self.swarm.glob("handover-1-*/bundle-1.tar.gz")
+        assert bundle == self.swarm / state[1] / "bundle-1.tar.gz"
+        return bundle.read_bytes()
+
     def startup_uploads(self) -> list[str]:
         return [key.removeprefix(self.prefix + STARTUP_DIR) for key in self.store.uploads if STARTUP_DIR in key]
 
@@ -2459,7 +2466,7 @@ def test_launch_contract_carries_one_signed_attempt_from_checkout_to_bundle(
         ["boot.log", "owner", *(f"{phase}.json" for phase in _STARTUP_RECEIPTS)]
     )
     uploaded = lab.storage.objects[lane.prefix + BUNDLE_NAME]
-    assert uploaded == (lane.swarm / "bundle-1.tar.gz").read_bytes()
+    assert uploaded == lane.packed_bundle()
     with tarfile.open(fileobj=io.BytesIO(uploaded), mode="r:gz") as tar:
         assert sorted(tar.getnames()) == [
             ".", "./result.json", "./s-1", "./s-1/after-screenshot.png", "./s-1/pass-test-output.txt",
@@ -2766,7 +2773,7 @@ def test_startup_fault_injection_preserves_handover_budget_evidence_and_pass_ver
     assert [row[3] for row in lab.lanes()] == ["reported"]
     assert lab.header()["result"] == "PASS"
     uploaded = lab.storage.objects[lane.prefix + BUNDLE_NAME]
-    assert uploaded == (lane.swarm / "bundle-1.tar.gz").read_bytes()
+    assert uploaded == lane.packed_bundle()
     with tarfile.open(fileobj=io.BytesIO(uploaded), mode="r:gz") as tar:
         assert sorted(tar.getnames()) == [
             ".", "./result.json", "./s-1", "./s-1/after-screenshot.png", "./s-1/pass-test-output.txt",

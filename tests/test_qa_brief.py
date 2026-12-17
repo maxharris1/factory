@@ -2702,8 +2702,10 @@ def test_handover_retry_of_an_older_run_keeps_its_own_bundle(shell: str, tmp_pat
             _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url, shell=shell)[0][0]
         ))
         block.start()
-        while len(hits) < 2:
+        deadline = time.monotonic() + 30
+        while len(hits) < 2 and block.is_alive() and time.monotonic() < deadline:
             time.sleep(0.05)
+        assert len(hits) >= 2, older
         (worker / "result.json").write_text('{"status": "PASS"}\n')
         newer, _ = _hand_over(render_qa_brief(later, "claude-cloud"), tmp_path, url, shell=shell)
         (worker / "result.json").write_text('{"status": "ISSUES"}\n')
