@@ -1227,7 +1227,8 @@ def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING, band: str 
     if band:
         chrome.run("(o => (o.checkVisibility() && o.click(), true))(document.querySelector('#storyview .tb-open'))")
         home = "(document.querySelector('dialog.rr-sheet[open] .rr-sheet-body') || document.querySelector('#storyview .tb-band'))"
-        chrome.run(f"{home}.querySelector('.tb-toggle[data-band={band}]').click()")
+        toggle = f"{home}.querySelector('.tb-toggle[data-band={band}]')"
+        chrome.run(f"(t => {{ if (t.getAttribute('aria-expanded') !== 'true') t.click(); }})({toggle})")
         chrome.wait_for(f"(s => !s.hidden && s.checkVisibility())({home}.querySelector(':scope > [data-sec={band}]'))",
                         f"the {band} section")
 

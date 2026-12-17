@@ -97,6 +97,18 @@ Order attempts from first to last. The optional ticket grade judges the first
 attempt only. It counts when the grader was blinded and `graded_by` differs
 from **every** serving profile, including fallbacks and retries.
 
+Record each attempt's UTC `created_at` in strictly increasing order. A retry
+can start at or after the preceding `returned_at`. The evaluator rejects tied
+starts and timestamps that run backwards, even across untimed attempts.
+It never sorts attempts or moves a grade. If a timeout precedes a graded
+return, the ticket still contributes one assignment, zero first returns and
+the cost of both attempts. For a newest-first export, recover the order from
+the source and omit any grade you cannot link to the first attempt.
+
+When times are missing, leave them absent or `null`. Descriptive counts use
+the supplied order. Never infer a start from a later return, resolution or
+another ticket. Ticket rows themselves can appear in any order.
+
 For self-grade checks, `Ticket.independent_grade` recognizes exact,
 case-insensitive, trimmed matches between each arm's short name and its
 canonical cloud runner alias from [`canonical_provider`](../../lib/qa_mixed_policy.py):
@@ -206,11 +218,15 @@ and prospective budget from the `budget` subcommand. The frozen criteria fix:
   (setting the report conclusion to `insufficient-evidence`) whenever any of these hold:
   - `criteria-mismatch`: `--frozen-digest` does not match the cohort's criteria digest.
   - `criteria-after-collection`: `frozen_at` is at or after the earliest live timestamp.
+  - `incomplete-timing` blocks both comparisons if any live assignment has
+    no attempts or any live attempt lacks `created_at`. Every first assignment
+    must start strictly after the freeze, and each retry needs a start to
+    establish order. Return and resolution times are optional. Matched
+    controls supply no timing evidence for live traffic.
   - `under-budget`: either arm has fewer `intended_service` tickets than
     `tickets_per_arm`.
   - `drifted`: any live arm exceeds `max_share_drift`.
-  - `incomplete`: either compared arm has `active` or `missing-observation` tickets
-    (or live attempts lack timestamps).
+  - `incomplete`: either compared arm has `active` or `missing-observation` tickets.
   - `unverified`: confirmed and possible yield bounds disagree on the verdict
     (counting pending unaudited intended-arm returns, including returns without a
     verdict, as possible wins in `decide()`), or returns were never independently

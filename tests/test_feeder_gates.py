@@ -50,6 +50,8 @@ from tests.test_feeder import (
     rows,
 )
 from tests.test_feeder_template import body, go_and_brief, wakes
+from tests.test_plan_size import estimated
+from tests.test_split_child_risk import RiskSplitFlow
 
 HOME = "owner/app"
 OPEN = RefStatus(Progress.OPEN)
@@ -1407,3 +1409,360 @@ def test_a_stacked_linear_child_feeds_while_its_parent_is_agent_reviewed(tmp_pat
     (pull,) = [pull for pull in github.pulls.values() if pull["head"] == stacked.branch]
     assert pull["base"] == parent_head
     assert states(tmp_path)["AUT-8"] == ("waiting-blocked", "waiting on AUT-6")
+
+
+# --- trusted split lineage (issue #6454) ----------------------------------------
+
+SPLIT = "owner/repo"
+OTHER = "other/repo"
+PARENT, PARENT_PR = 4874, 42
+LINEAGE_ORCH = GITHUB_ORCH.replace("owner/app", SPLIT) + (
+    f"  - repo: {OTHER}\n    factory_ref: main\n    intake:\n      label: factory:ready\n"
+)
+LINEAGE_MD = FACTORY_MD.replace("max_holders_per_path: 1", "max_holders_per_path: 2")
+SPLIT_RISK = "Risk: high\nPlan first: yes\nDepends on: none\n\n## Acceptance criteria\n"
+SPLIT_TOUCHES = "Touches: lib/dispatch/qa.py, lib/dispatch/gate.py, lib/dispatch/plan.py\n"
+SPLIT_PARENT = (
+    SPLIT_TOUCHES + SPLIT_RISK
+    + "- Gate honors the check.\n- Gate logs the check.\n- Worker honors the check.\n"
+)
+SPLIT_PLAN = (
+    "## Plan\n- ac-1: Gate honors it.\n- ac-2: Gate logs it.\n- ac-3: Worker honors it.\n\n"
+    "## Proposed split\n\n"
+    "### Gate\n- ac-1: review: lib/dispatch/qa.py honors it.\n"
+    "- ac-2: review: lib/dispatch/gate.py logs it.\n\nEstimate: 140\n\n"
+    "### Worker\n- ac-3: review: lib/dispatch/plan.py honors it.\n\nEstimate: 160\n"
+)
+NESTED_PLAN = (
+    "## Plan\n- ac-1: Gate honors it.\n- ac-2: Gate logs it.\n\n"
+    "## Proposed split\n\n"
+    "### Check\n- ac-1: review: lib/dispatch/qa.py honors it.\n\nEstimate: 140\n\n"
+    "### Log\n- ac-2: review: lib/dispatch/gate.py logs it.\n\nEstimate: 160\n"
+)
+SIBLING_PARENT = (
+    "Touches: lib/dispatch/qa.py\n" + SPLIT_RISK
+    + "- Gate honors the check.\n- Gate logs the check.\n- Gate counts the check.\n"
+)
+SIBLING_PLAN = (
+    "## Plan\n- ac-1: Gate honors it.\n- ac-2: Gate logs it.\n- ac-3: Gate counts it.\n\n"
+    "## Proposed split\n\n"
+    + "".join(
+        f"### Part {n}\n- ac-{n}: review: lib/dispatch/qa.py {verb} it.\nDepends on: none\n\nEstimate: 100\n\n"
+        for n, verb in ((1, "honors"), (2, "logs"), (3, "counts"))
+    )
+)
+
+
+def auto_split(path: Path, parent_body: str, plan: str = SPLIT_PLAN, *, parent: int = PARENT,
+               filed: tuple[int, ...] = (), fail_at: int = 0):
+    path.mkdir()
+    flow = RiskSplitFlow(path, risk="high", issue_body=parent_body, fail_at=fail_at)
+    flow.parent_number = parent
+    flow.actions.issues.update({number: ("earlier", "", ()) for number in filed})
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    return flow
+
+
+def lineage_of(flow) -> list[tuple[str, int, int, int]]:
+    with flow.queue.connect() as connection:
+        return [tuple(row) for row in connection.execute("SELECT * FROM split_lineage ORDER BY child_issue")]
+
+
+def children(flow, *numbers: int):
+    return {
+        number: issue(number, repo=SPLIT, title=title, body=text, labels=labels, template=False,
+                      created_at=float(number))
+        for number, (title, text, labels) in flow.actions.issues.items()
+        if not numbers or number in numbers
+    }
+
+
+def peer(number: int, conflicts: str = "", *, repo: str = SPLIT, created_at: float = 1.0):
+    line = f"Conflicts with {conflicts}\n" if conflicts else ""
+    return issue(number, repo=repo, body=f"{line}Touches: docs/peer-{number}.md", created_at=created_at)
+
+
+def lineage_feeder(tmp_path: Path, *flows):
+    path = tmp_path / f"feeder-{len(list(tmp_path.glob('feeder-*')))}"
+    path.mkdir()
+    feeder, _, github, _ = make_feeder(path, orch=LINEAGE_ORCH, factory_text=LINEAGE_MD, box=6)
+    with sqlite3.connect(path / "orch.db") as connection:
+        for flow in flows:
+            with flow.queue.connect() as source:
+                (schema,) = source.execute(
+                    "SELECT sql FROM sqlite_master WHERE name = 'split_lineage'"
+                ).fetchone()
+            connection.execute(schema.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"))
+            connection.executemany(
+                "INSERT OR IGNORE INTO split_lineage VALUES (?, ?, ?, ?)", lineage_of(flow)
+            )
+    github.statuses.update({ref(PARENT, SPLIT): OPEN, ref(PARENT_PR, SPLIT): CLOSED_PULL})
+    return feeder, github, path
+
+
+def feed(feeder, github, *tickets) -> list[str]:
+    github.issues = {}
+    for item in tickets:
+        github.issues.setdefault(item.repo, []).append(item)
+    return [f"{item.repo}#{item.ticket_id}" for item in feeder.feed_once().fed]
+
+
+def state_of(path: Path, item) -> tuple[str, str | None]:
+    with sqlite3.connect(path / "orch.db") as connection:
+        return connection.execute(
+            f"SELECT state, waiting_reason FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ?",
+            (item.repo.lower(), item.key),
+        ).fetchone()
+
+
+def fed_pull(path: Path, item) -> Ref:
+    with sqlite3.connect(path / "orch.db") as connection:
+        (number,) = connection.execute(
+            f"SELECT pr_number FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ?",
+            (item.repo.lower(), item.key),
+        ).fetchone()
+    return ref(int(number), item.repo)
+
+
+def assert_excluded(tmp_path: Path, flows, first, second, statuses=()) -> None:
+    """first is fed alone; second, added on the next poll, waits on it."""
+    feeder, github, path = lineage_feeder(tmp_path, *flows)
+    github.statuses.update(dict(statuses))
+    assert feed(feeder, github, first) == [f"{first.repo}#{fed_pull(path, first).key}"]
+    assert feed(feeder, github, first, second) == []
+    label = f"#{first.key}" if first.repo == second.repo else f"{first.repo}#{first.key}"
+    assert state_of(path, second) == ("waiting-blocked", f"waiting on {label} (conflicts with it)")
+
+
+def assert_together(tmp_path: Path, flows, *tickets, statuses=()) -> None:
+    feeder, github, path = lineage_feeder(tmp_path, *flows)
+    github.statuses.update(dict(statuses))
+    fed = feed(feeder, github, *tickets)
+    assert len(fed) == len(tickets), [state_of(path, item) for item in tickets]
+
+
+def test_holds_lineage_widens_conflict_identity_but_never_self_identity() -> None:
+    ancestors = frozenset({ref(PARENT), ref(PARENT_PR)})
+    holds = Holds(lineage={ref(300): ancestors, ref(301): ancestors})
+    holds.take(ref(300), (ref(501),), GateLines(touches=frozenset({"lib/x.py"})))
+    assert holds.conflict_aliases(ref(300)) == ancestors
+    assert holds.conflict_aliases(ref(900)) == frozenset()
+    sibling = holds.collision(ref(301), GateLines(touches=frozenset({"lib/x.py"})))
+    assert sibling is not None and sibling.reason == "waiting on file lib/x.py held by #300"
+    names_parent = GateLines(conflicts_with=frozenset({ref(PARENT)}))
+    assert holds.collision(ref(301), names_parent) is None
+    for named in (ref(PARENT), ref(PARENT_PR)):
+        wait = holds.collision(ref(900), GateLines(conflicts_with=frozenset({named})))
+        assert wait is not None and wait.reason == "waiting on #300 (conflicts with it)"
+    holds.drop(ref(300))
+    holds.take(ref(900), (), names_parent)
+    wait = holds.collision(ref(301), GateLines())
+    assert wait is not None and wait.reason == "waiting on #900 (conflicts with it)"
+    assert Holds().collision(ref(301), GateLines()) is None
+    holds.drop(ref(900))
+    holds.take(ref(PARENT_PR), (), GateLines())
+    direct = holds.collision(ref(301), GateLines(conflicts_with=frozenset({ref(PARENT_PR)})))
+    assert direct is not None and direct.reason == f"waiting on #{PARENT_PR} (conflicts with it)"
+
+
+@pytest.mark.parametrize("order", ["child-first", "peer-first"])
+def test_lineage_parent_exclusion_holds_children_in_either_order(tmp_path: Path, order: str) -> None:
+    parent_body = f"Conflicts with #900, {OTHER}#77\n" + SPLIT_PARENT
+    flow = auto_split(tmp_path / "split", parent_body)
+    filed = children(flow)
+    assert list(filed) == [300, 301]
+    assert lineage_of(flow) == [(SPLIT, 300, PARENT, PARENT_PR), (SPLIT, 301, PARENT, PARENT_PR)]
+
+    previews = {number: preview_ticket(item.body, repo=SPLIT, labels=item.labels) for number, item in filed.items()}
+    assert {number: p.risk for number, p in previews.items()} == {300: "high", 301: "high"}
+    assert set(previews[300].paths) == {"lib/dispatch/qa.py", "lib/dispatch/gate.py"}
+    assert previews[301].paths == ("lib/dispatch/plan.py",)
+    criteria = [found for item in filed.values() for found in re.findall(r"^- (ac-\d+):", item.body, re.M)]
+    assert sorted(criteria) == ["ac-1", "ac-2", "ac-3"]
+    assert (previews[300].dependencies, previews[301].dependencies) == ((), (ref(300, SPLIT),))
+    for p in previews.values():
+        assert set(p.conflicts) == {ref(900, SPLIT), ref(77, OTHER)}
+
+    business = peer(900, created_at=1.0)
+    child = filed[300]
+    first, second = (child, business) if order == "child-first" else (business, child)
+    assert_excluded(tmp_path, [flow], first, second)
+
+    feeder, github, path = lineage_feeder(tmp_path, flow)
+    github.statuses[ref(300, SPLIT)] = DONE
+    for item in filed.values():
+        github.issues = {SPLIT: [item]}
+        feeder.feed_once()
+        with sqlite3.connect(path / "orch.db") as connection:
+            touches, conflicts = connection.execute(
+                f"SELECT touches, conflicts FROM {FEEDER_TABLE} WHERE issue = ?", (item.key,)
+            ).fetchone()
+        preview = previews[int(item.key)]
+        assert set(json.loads(touches)) == set(preview.paths)
+        assert {Ref(*found) for found in json.loads(conflicts)} == set(preview.conflicts)
+
+
+@pytest.mark.parametrize("named", [f"#{PARENT}", f"PR #{PARENT_PR}"], ids=["parent-issue", "parent-pr"])
+@pytest.mark.parametrize("order", ["child-first", "peer-first"])
+def test_lineage_peer_naming_parent_excludes_each_child(tmp_path: Path, named: str, order: str) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT)
+    filed = children(flow)
+    assert all(not parse_gate_lines(item.body, SPLIT).conflicts_with for item in filed.values())
+    business = peer(900, named)
+    for child in filed.values():
+        first, second = (child, business) if order == "child-first" else (business, child)
+        assert_excluded(tmp_path, [flow], first, second, {ref(300, SPLIT): DONE})
+
+
+@pytest.mark.parametrize("parent_body", [SPLIT_PARENT, SPLIT_PARENT.removeprefix(SPLIT_TOUCHES)],
+                         ids=["touches", "no-touches"])
+def test_lineage_peer_filed_after_the_split_waits_on_the_fed_child(tmp_path: Path, parent_body: str) -> None:
+    flow = auto_split(tmp_path / "split", parent_body)
+    child = children(flow)[300]
+    assert bool(parse_gate_lines(child.body, SPLIT)) == (parent_body == SPLIT_PARENT)
+    feeder, github, path = lineage_feeder(tmp_path, flow)
+    assert feed(feeder, github, child) == [f"{SPLIT}#{fed_pull(path, child).key}"]
+    late = peer(950, f"{SPLIT}#{PARENT}", created_at=5_000.0)
+    assert feed(feeder, github, late) == []
+    assert state_of(path, late) == ("waiting-blocked", "waiting on #300 (conflicts with it)")
+
+
+def test_lineage_nested_split_inherits_grandparent(tmp_path: Path) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT)
+    nested = auto_split(tmp_path / "nested", children(flow)[300].body, NESTED_PLAN, parent=300, filed=(300, 301))
+    grandchildren = children(nested, 302, 303)
+    assert lineage_of(nested) == [(SPLIT, 302, 300, PARENT_PR), (SPLIT, 303, 300, PARENT_PR)]
+    business = peer(900, f"#{PARENT}")
+    assert_excluded(tmp_path, [flow, nested], grandchildren[302], business)
+    assert_excluded(tmp_path, [flow, nested], business, grandchildren[302])
+    assert_excluded(tmp_path, [flow, nested], business, grandchildren[303], {ref(302, SPLIT): DONE})
+
+
+def test_lineage_same_number_in_other_repo_is_not_an_ancestor(tmp_path: Path) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT)
+    child = children(flow)[300]
+    elsewhere = peer(901, f"#{PARENT}", repo=OTHER)
+    namesake = issue(300, repo=OTHER, body="Touches: docs/namesake.md", created_at=2.0)
+    assert_together(tmp_path, [flow], child, elsewhere, namesake, statuses={ref(PARENT, OTHER): OPEN})
+    assert_together(tmp_path, [flow], namesake, peer(900, f"#{PARENT}"))
+    assert_excluded(tmp_path, [flow], child, peer(902, f"{SPLIT}#{PARENT}", repo=OTHER))
+
+
+def test_lineage_resumed_split_files_no_duplicates(tmp_path: Path) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT, fail_at=2)
+    assert list(flow.actions.issues) == [300]
+    assert lineage_of(flow) == [(SPLIT, 300, PARENT, PARENT_PR)]
+    flow.poll()
+    flow.poll()
+    assert flow.actions.creates == 2
+    assert list(flow.actions.issues) == [300, 301]
+    assert lineage_of(flow) == [(SPLIT, 300, PARENT, PARENT_PR), (SPLIT, 301, PARENT, PARENT_PR)]
+    business = peer(900, f"#{PARENT}")
+    for child in children(flow).values():
+        assert_excluded(tmp_path, [flow], business, child, {ref(300, SPLIT): DONE})
+
+
+def test_lineage_partial_split_child_waits_until_its_lineage_is_recorded(tmp_path: Path) -> None:
+    flow = RiskSplitFlow(tmp_path, risk="high", issue_body=SPLIT_PARENT)
+    (tmp_path / "orch.db").symlink_to(flow.queue.path)
+    feeder, _, github, _ = make_feeder(tmp_path, orch=LINEAGE_ORCH, factory_text=LINEAGE_MD, box=6)
+    flow.actions.crash_after_create = True
+    with pytest.raises(SystemExit):
+        flow.plan("500", "ac=met", estimated(300, SPLIT_PLAN))
+    assert list(flow.actions.issues) == [300]
+    github.statuses.update({ref(PARENT, SPLIT): OPEN, ref(PARENT_PR, SPLIT): OPEN_PULL})
+    child, business, unrelated = children(flow)[300], peer(900, f"#{PARENT}"), peer(901)
+    forged = replace(unrelated, key="902", body=child.body.replace(SPLIT_TOUCHES, "Touches: docs/forged.md\n"))
+
+    fed = feed(feeder, github, child, business, unrelated, forged)
+
+    assert state_of(tmp_path, child) == ("waiting-blocked", "waiting on its split lineage record")
+    assert state_of(tmp_path, forged) == ("waiting-blocked", "waiting on its split lineage record")
+    assert len(fed) == 2 and state_of(tmp_path, business)[0] == state_of(tmp_path, unrelated)[0] == "fed"
+    flow.actions.crash_after_create = False
+    flow.poll()
+    assert flow.actions.creates == 2
+    assert lineage_of(flow) == [(SPLIT, 300, PARENT, PARENT_PR), (SPLIT, 301, PARENT, PARENT_PR)]
+    feed(feeder, github, child, business, unrelated, forged)
+    assert state_of(tmp_path, child)[0] == "waiting-blocked"
+    assert state_of(tmp_path, child)[1].startswith(f"waiting on #")
+    assert state_of(tmp_path, forged)[0] == "fed"
+
+
+def test_lineage_prose_alone_establishes_nothing(tmp_path: Path) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT)
+    child = children(flow)[300]
+    claimed = issue(
+        310, repo=SPLIT, created_at=2.0,
+        body=f"Split from #{PARENT} (plan https://github.com/{SPLIT}/pull/{PARENT_PR}#issuecomment-500).\n"
+        "Touches: docs/claimed.md",
+    )
+    assert_together(tmp_path, [flow], claimed, peer(900, f"#{PARENT}"))
+    edited = replace(child, body=child.body.replace(f"Split from #{PARENT}", "Split from #777"))
+    assert edited.body != child.body
+    assert_together(tmp_path, [flow], edited, peer(900, "#777"))
+    assert_excluded(tmp_path, [flow], edited, peer(901, f"#{PARENT}"))
+
+
+def test_lineage_control_and_siblings_keep_capacity(tmp_path: Path) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT)
+    assert_together(tmp_path, [flow], children(flow)[300], peer(900))
+
+    siblings = auto_split(tmp_path / "siblings", "Conflicts with #900\n" + SIBLING_PARENT, SIBLING_PLAN)
+    parts = children(siblings)
+    assert list(parts) == [300, 301, 302]
+    assert all("Depends on: none" in item.body for item in parts.values())
+    feeder, github, path = lineage_feeder(tmp_path, siblings)
+    assert feed(feeder, github, *parts.values()) == [
+        f"{SPLIT}#{fed_pull(path, parts[300]).key}", f"{SPLIT}#{fed_pull(path, parts[301]).key}"
+    ]
+    assert state_of(path, parts[302]) == (
+        "waiting-blocked", "waiting on file lib/dispatch/qa.py held by #300, #301"
+    )
+
+
+def test_lineage_conflict_adds_no_dependency(tmp_path: Path) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT)
+    child = children(flow)[300]
+    business = peer(900, f"#{PARENT}")
+    feeder, github, path = lineage_feeder(tmp_path, flow)
+    feed(feeder, github, child)
+    feed(feeder, github, child, business)
+    assert state_of(path, business) == ("waiting-blocked", "waiting on #300 (conflicts with it)")
+    assert flags(path) == set()
+
+
+@pytest.mark.parametrize("ended", [MERGED, CLOSED_PULL], ids=["merged", "closed"])
+def test_lineage_exclusion_releases_when_holder_ends(tmp_path: Path, ended) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT)
+    child = children(flow)[300]
+    business = peer(900, f"#{PARENT}")
+    feeder, github, path = lineage_feeder(tmp_path, flow)
+    feed(feeder, github, child)
+    assert feed(feeder, github, business) == []
+    github.statuses[fed_pull(path, child)] = ended
+    assert feed(feeder, github, business) == [f"{SPLIT}#{fed_pull(path, business).key}"]
+
+
+def test_lineage_keeps_blocked_dependencies(tmp_path: Path) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT)
+    filed = children(flow)
+    feeder, github, path = lineage_feeder(tmp_path, flow)
+    github.statuses[ref(300, SPLIT)] = OPEN
+    assert feed(feeder, github, *filed.values()) == [f"{SPLIT}#{fed_pull(path, filed[300]).key}"]
+    assert state_of(path, filed[301]) == ("waiting-blocked", "waiting on #300")
+
+
+def test_lineage_rollout_leaves_pre_existing_work(tmp_path: Path) -> None:
+    flow = auto_split(tmp_path / "split", SPLIT_PARENT)
+    child, business = children(flow)[300], peer(900, f"#{PARENT}")
+    feeder, github, path = lineage_feeder(tmp_path)
+    assert len(feed(feeder, github, child, business)) == 2
+    pulls = (fed_pull(path, child), fed_pull(path, business))
+    with sqlite3.connect(path / "orch.db") as connection, flow.queue.connect() as source:
+        (schema,) = source.execute("SELECT sql FROM sqlite_master WHERE name = 'split_lineage'").fetchone()
+        connection.execute(schema)
+        connection.executemany("INSERT INTO split_lineage VALUES (?, ?, ?, ?)", lineage_of(flow))
+    feed(feeder, github, child, business)
+    assert (state_of(path, child)[0], state_of(path, business)[0]) == ("fed", "fed")
+    assert (fed_pull(path, child), fed_pull(path, business)) == pulls

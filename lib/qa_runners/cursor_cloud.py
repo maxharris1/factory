@@ -71,6 +71,7 @@ _AUTH_TOKEN_PATTERN = re.compile(r"\b(?:Bearer|Basic)\s+\S+", re.IGNORECASE)
 _AUTH_WORD_PATTERN = re.compile(r"authorization", re.IGNORECASE)
 _REPO_PATTERN = re.compile(r"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
 _BASE_REF_PATTERN = re.compile(r"\A[A-Za-z0-9._/-]{1,128}\Z")
+_MODEL_PARAM_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _AGENT_ID_PATTERN = re.compile(r"\Abc-[A-Za-z0-9-]+\Z")
 _RUN_ID_PATTERN = re.compile(r"\Arun-[A-Za-z0-9-]+\Z")
 _ALIVE_RUN_STATUSES = frozenset({"CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"})
@@ -499,6 +500,12 @@ def _validate_lane(lane: Lane) -> None:
     ref = lane.base_ref
     if not isinstance(ref, str) or not _BASE_REF_PATTERN.fullmatch(ref) or ".." in ref or ref.startswith("-"):
         raise LaunchFailed("lane base_ref is not a safe branch name")
+    if lane.model_params and not (isinstance(lane.model, str) and lane.model.strip()):
+        raise LaunchFailed("lane model_params need a model")
+    for entry in lane.model_params:
+        pair = entry if isinstance(entry, tuple) and len(entry) == 2 else ("",)
+        if not all(isinstance(part, str) and _MODEL_PARAM_PATTERN.fullmatch(part) for part in pair):
+            raise LaunchFailed("lane model_params must be safe (id, value) pairs")
 
 
 def _checked_id(value: object, pattern: re.Pattern[str], label: str) -> str:
@@ -701,7 +708,12 @@ class CursorCloudRunner:
                 "repos": [{"url": f"https://github.com/{lane.repo}", "startingRef": lane.base_ref}],
                 "autoCreatePR": False,
             }
-            if lane.model:
+            if lane.model_params:
+                payload["model"] = {
+                    "id": lane.model,
+                    "params": [{"id": param_id, "value": value} for param_id, value in lane.model_params],
+                }
+            elif lane.model:
                 payload["model"] = {"id": lane.model}
             reply = self._request(
                 "POST",

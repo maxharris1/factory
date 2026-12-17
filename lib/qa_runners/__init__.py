@@ -28,6 +28,7 @@ class Lane:
     environment_name: str
     model: str | None
     commits: tuple[str, ...] = ()
+    model_params: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

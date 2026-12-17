@@ -489,6 +489,39 @@ def test_environment_resolution_honors_claude_cli_ccpool_contract(tmp_path: Path
     assert calls[2]["claude_config_dir"] == str(dedicated_env_dir)
 
 
+def test_launch_refuses_model_params_before_any_cli_call(tmp_path: Path) -> None:
+    calls: list[object] = []
+
+    def record_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return _default_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    def record_run_pty(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        return _default_run_pty(*args, **kwargs)  # type: ignore[arg-type]
+
+    runner, _state_dir = _runner(tmp_path, run=record_run, run_pty=record_run_pty)
+    lane = replace(_lane(), model_params=(("effort", "high"),))
+    with pytest.raises(LaunchFailed) as caught:
+        runner.launch(lane)
+    assert claude_cloud.launch_failure_class(caught.value) == "config"
+    with pytest.raises(LaunchFailed):
+        runner.build_launch_argv(lane)
+    assert calls == []
+
+    runner.launch(_lane())
+    calls.clear()
+    with pytest.raises(LaunchFailed):
+        runner.launch(lane)
+    assert calls == []
+
+    transport = _FakeTransport(reply=_ok_reply())
+    remote_runner, _config_dir = _remote_runner(tmp_path / "remote", transport)
+    with pytest.raises(LaunchFailed):
+        remote_runner.launch(lane)
+    assert transport.calls == []
+
+
 def test_launch_omits_model_when_none_and_recovers_dirty_checkout_when_base_advances(tmp_path: Path) -> None:
     source, _ = _source_repo(tmp_path, branch="main")
     runner, state_dir = _runner(tmp_path, source=source)
