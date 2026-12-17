@@ -8,6 +8,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -365,8 +366,37 @@ class _OutsideContent:
     hashes: frozenset[str]
     byte_needles: tuple[bytes, ...]
     text_needles: tuple[str, ...]
+    short_text_patterns: tuple[re.Pattern[str], ...]
     json_dicts: tuple[dict[str, object], ...]
     json_lists: tuple[list[object], ...]
+    json_scalars: tuple[object, ...]
+
+    @property
+    def has_text_checks(self) -> bool:
+        return bool(
+            self.text_needles
+            or self.short_text_patterns
+            or self.json_dicts
+            or self.json_lists
+            or self.json_scalars
+        )
+
+
+def _short_needle_pattern(needle: str) -> re.Pattern[str]:
+    return re.compile(
+        r"(?<![A-Za-z0-9_#-])(?<![A-Za-z0-9_]\.)"
+        + re.escape(needle)
+        + r"(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_])"
+    )
+
+
+def _record_text_needle(value: str, text_needles: list[str], short_needles: list[str]) -> None:
+    if not value:
+        return
+    if len(value.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+        text_needles.append(value)
+    elif any(ch.isalnum() for ch in value):
+        short_needles.append(value)
 
 
 def _read_regular_file(
@@ -405,45 +435,72 @@ def _record_outside_file(
     hashes: set[str],
     byte_needles: list[bytes],
     text_needles: list[str],
+    short_needles: list[str],
     json_dicts: list[dict[str, object]],
     json_lists: list[list[object]],
+    json_scalars: list[object],
 ) -> None:
     hashes.add(digest)
     if raw is None:
         return
     stripped = raw.strip()
+    if not stripped:
+        return
     if len(stripped) >= _MIN_EMBEDDED_NEEDLE_BYTES:
         byte_needles.append(stripped)
     try:
         text = raw.decode("utf-8").replace("\r\n", "\n").strip()
     except UnicodeDecodeError:
         return
-    if len(text.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
-        text_needles.append(text)
-    if text.startswith(("{", "[")):
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            return
-        if isinstance(parsed, dict) and parsed:
+    if not text:
+        return
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        _record_text_needle(text, text_needles, short_needles)
+        json_scalars.append(text)
+        return
+    if isinstance(parsed, dict):
+        if parsed:
             json_dicts.append(parsed)
-        elif isinstance(parsed, list) and parsed:
+            if len(text.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+                text_needles.append(text)
+    elif isinstance(parsed, list):
+        if parsed:
             json_lists.append(parsed)
+            if len(text.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+                text_needles.append(text)
+    elif isinstance(parsed, str):
+        decoded = parsed.replace("\r\n", "\n").strip()
+        if decoded:
+            json_scalars.append(parsed)
+            if decoded != parsed:
+                json_scalars.append(decoded)
+            if len(text.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+                text_needles.append(text)
+            _record_text_needle(decoded, text_needles, short_needles)
+    elif isinstance(parsed, (int, float)) and not isinstance(parsed, bool) and math.isfinite(parsed):
+        json_scalars.append(parsed)
+        _record_text_needle(text, text_needles, short_needles)
 
 
 def _outside_content(paths: tuple[Path, ...]) -> _OutsideContent:
     hashes: set[str] = set()
     byte_needles: list[bytes] = []
     text_needles: list[str] = []
+    short_needles: list[str] = []
     json_dicts: list[dict[str, object]] = []
     json_lists: list[list[object]] = []
+    json_scalars: list[object] = []
     for root in paths:
         if not os.path.lexists(root):
             continue
         st = root.stat()
         if stat.S_ISREG(st.st_mode):
             digest, raw = _read_regular_file(root, max_bytes=_MAX_EMBEDDED_KEY_BYTES)
-            _record_outside_file(digest, raw, hashes, byte_needles, text_needles, json_dicts, json_lists)
+            _record_outside_file(
+                digest, raw, hashes, byte_needles, text_needles, short_needles, json_dicts, json_lists, json_scalars
+            )
             continue
         if not stat.S_ISDIR(st.st_mode):
             continue
@@ -459,15 +516,27 @@ def _outside_content(paths: tuple[Path, ...]) -> _OutsideContent:
                             nofollow=True,
                             max_bytes=_MAX_EMBEDDED_KEY_BYTES,
                         )
-                        _record_outside_file(digest, raw, hashes, byte_needles, text_needles, json_dicts, json_lists)
+                        _record_outside_file(
+                            digest,
+                            raw,
+                            hashes,
+                            byte_needles,
+                            text_needles,
+                            short_needles,
+                            json_dicts,
+                            json_lists,
+                            json_scalars,
+                        )
                     elif stat.S_ISDIR(entry_stat.st_mode):
                         stack.append(Path(entry.path))
     return _OutsideContent(
         hashes=frozenset(hashes),
         byte_needles=tuple(dict.fromkeys(byte_needles)),
         text_needles=tuple(dict.fromkeys(text_needles)),
+        short_text_patterns=tuple(_short_needle_pattern(n) for n in dict.fromkeys(short_needles)),
         json_dicts=tuple(json_dicts),
         json_lists=tuple(json_lists),
+        json_scalars=tuple(v for _, v in dict.fromkeys((type(v), v) for v in json_scalars)),
     )
 
 
@@ -481,7 +550,7 @@ def _json_equal(a: object, b: object) -> bool:
     return a == b
 
 
-def _iter_json_values(text: str) -> Iterator[object]:
+def _iter_json_spans(text: str) -> Iterator[tuple[int, int, object]]:
     decoder = json.JSONDecoder()
     pos = 0
     length = len(text)
@@ -496,7 +565,7 @@ def _iter_json_values(text: str) -> Iterator[object]:
         except ValueError:
             pos = start + 1
             continue
-        yield value
+        yield start, end, value
         pos = end
 
 
@@ -512,27 +581,45 @@ def _json_matches_forbidden(value: object, forbidden: _OutsideContent, *, depth:
         if any(_json_equal(value, target) for target in forbidden.json_lists):
             return True
         return any(_json_matches_forbidden(item, forbidden, depth=depth) for item in value)
+    if any(_json_equal(value, target) for target in forbidden.json_scalars):
+        return True
     if isinstance(value, str) and depth < 2:
         return _text_matches_forbidden(value, forbidden, depth=depth + 1)
     return False
 
 
+def _short_text_matches(text: str, patterns: tuple[re.Pattern[str], ...]) -> bool:
+    return bool(text) and any(pattern.search(text) is not None for pattern in patterns)
+
+
 def _text_matches_forbidden(text: str, forbidden: _OutsideContent, *, depth: int = 0) -> bool:
-    if forbidden.text_needles:
-        normalized = text.replace("\r\n", "\n")
-        if any(needle in normalized for needle in forbidden.text_needles):
-            return True
-    if (forbidden.json_dicts or forbidden.json_lists or forbidden.text_needles) and ("{" in text or "[" in text):
-        return any(_json_matches_forbidden(parsed, forbidden, depth=depth) for parsed in _iter_json_values(text))
-    return False
+    normalized = text.replace("\r\n", "\n")
+    if forbidden.text_needles and any(needle in normalized for needle in forbidden.text_needles):
+        return True
+    if "{" in normalized or "[" in normalized:
+        plain_pos = 0
+        for start, end, parsed in _iter_json_spans(normalized):
+            if forbidden.short_text_patterns and _short_text_matches(
+                normalized[plain_pos:start], forbidden.short_text_patterns
+            ):
+                return True
+            if _json_matches_forbidden(parsed, forbidden, depth=depth):
+                return True
+            plain_pos = end
+        return bool(forbidden.short_text_patterns) and _short_text_matches(
+            normalized[plain_pos:], forbidden.short_text_patterns
+        )
+    return bool(forbidden.short_text_patterns) and _short_text_matches(normalized, forbidden.short_text_patterns)
 
 
-def _bytes_violate_blinding(data: bytes, digest: str, forbidden: _OutsideContent) -> bool:
+def _bytes_violate_blinding(data: bytes | None, digest: str, forbidden: _OutsideContent) -> bool:
     if digest in forbidden.hashes:
         return True
+    if data is None:
+        return False
     if forbidden.byte_needles and any(needle in data for needle in forbidden.byte_needles):
         return True
-    if not (forbidden.text_needles or forbidden.json_dicts or forbidden.json_lists):
+    if not forbidden.has_text_checks:
         return False
     try:
         text = data.decode("utf-8")
@@ -543,10 +630,6 @@ def _bytes_violate_blinding(data: bytes, digest: str, forbidden: _OutsideContent
 
 def _file_violates_blinding(path: Path, forbidden: _OutsideContent) -> bool:
     digest, data = _read_regular_file(path, nofollow=True, max_bytes=_MAX_SCAN_FILE_BYTES)
-    if digest in forbidden.hashes:
-        return True
-    if data is None:
-        return False
     return _bytes_violate_blinding(data, digest, forbidden)
 
 

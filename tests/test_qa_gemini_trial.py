@@ -1093,8 +1093,12 @@ class _RecordingTransport(FakeTransport):
         "brief-embeds-key-text",
         "brief-embeds-key-via-trial-formatter",
         "brief-merges-pretty-key-via-trial-formatter",
+        "brief-merges-short-json-answer",
+        "brief-embeds-short-plain-answer",
+        "brief-merges-short-int-answer",
         "reset-copies-peer",
         "reset-embeds-peer",
+        "reset-embeds-short-peer-answer",
     ],
 )
 def test_neon_3_f1_refuses_prepared_root_blinding_leaks(
@@ -1108,21 +1112,26 @@ def test_neon_3_f1_refuses_prepared_root_blinding_leaks(
     record_path: Path = trial_env["record_path"]
 
     worker_root = tmp_path / f"worker-{launch_path}-{case}"
-    if case in ("reset-copies-peer", "reset-embeds-peer"):
+    manifest = qa_provider_trial.build_manifest()
+    if case in ("reset-copies-peer", "reset-embeds-peer", "reset-embeds-short-peer-answer"):
         peer_dir = tmp_path / "peer-evidence"
         peer_dir.mkdir()
         peer_report = peer_dir / "report.json"
-        peer_report.write_text('{"peer": "verdict"}\n', encoding="utf-8")
+        if case == "reset-embeds-short-peer-answer":
+            peer_report.write_text(json.dumps(manifest.cases[1].expected_result), encoding="utf-8")
+        else:
+            peer_report.write_text('{"peer": "verdict"}\n', encoding="utf-8")
         orig_reset = ws.reset_fixture
 
         def _leaky_reset() -> None:
             orig_reset()
             (worker_root / "evidence").mkdir(parents=True, exist_ok=True)
-            payload = (
-                peer_report.read_bytes()
-                if case == "reset-copies-peer"
-                else b"Peer summary: " + peer_report.read_bytes()
-            )
+            if case == "reset-copies-peer":
+                payload = peer_report.read_bytes()
+            elif case == "reset-embeds-peer":
+                payload = b"Peer summary: " + peer_report.read_bytes()
+            else:
+                payload = json.dumps({"verdict": json.loads(peer_report.read_text(encoding="utf-8"))}).encode("utf-8")
             (worker_root / "evidence" / "copy").write_bytes(payload)
 
         bad_ws = replace(ws, worker_root=worker_root, outside=(peer_dir,), reset_fixture=_leaky_reset)
@@ -1134,6 +1143,12 @@ def test_neon_3_f1_refuses_prepared_root_blinding_leaks(
                 '{\n  "expected_result": "fail",\n  "expected_cause": "ticket 4 title mismatch"\n}\n',
                 encoding="utf-8",
             )
+        elif case == "brief-merges-short-json-answer":
+            key.write_text(json.dumps(manifest.cases[1].expected_result), encoding="utf-8")
+        elif case == "brief-embeds-short-plain-answer":
+            key.write_text(f"{manifest.cases[1].expected_result}\n", encoding="utf-8")
+        elif case == "brief-merges-short-int-answer":
+            key.write_text(json.dumps(manifest.cases[2].doctor_status), encoding="utf-8")
         else:
             key.write_text(
                 '{"expected_cause":"ticket 4 title mismatch","expected_result":"fail"}',
@@ -1142,15 +1157,19 @@ def test_neon_3_f1_refuses_prepared_root_blinding_leaks(
         bad_ws = replace(ws, worker_root=worker_root, outside=(key,))
         if case == "brief-contains-key":
             brief = key.read_text(encoding="utf-8")
-        elif case == "brief-embeds-key-text":
+        elif case in ("brief-embeds-key-text", "brief-embeds-short-plain-answer"):
             brief = "Assignment: " + key.read_text(encoding="utf-8")
         else:
             probe_job = ProbeJob(lane=_lane().lane_id, run_id="run-1", runner="local-docker", probes=())
             key_doc = json.loads(key.read_text(encoding="utf-8"))
             if case == "brief-embeds-key-via-trial-formatter":
                 payload = key_doc
+            elif case == "brief-merges-short-json-answer":
+                payload = {**manifest.blinded_case_payload(), "expected_result": key_doc}
+            elif case == "brief-merges-short-int-answer":
+                payload = {**manifest.blinded_case_payload(), "doctor_status": key_doc}
             else:
-                payload = {**qa_provider_trial.build_manifest().blinded_case_payload(), **key_doc}
+                payload = {**manifest.blinded_case_payload(), **key_doc}
             brief = qa_provider_trial._blinded_brief("gemini-trial", probe_job, payload)
         lane = replace(_lane(), brief=brief)
 
@@ -1185,8 +1204,17 @@ def test_neon_3_f1_blind_brief_and_clean_reset_still_succeeds(
     ws: TrialWorkspace = trial_env["ws"]
     caller_env: dict[str, str] = trial_env["caller_env"]
 
+    manifest = qa_provider_trial.build_manifest()
     key = tmp_path / "answer-key.json"
     key.write_text('{"expected_cause":"ticket 4 title mismatch","expected_result":"fail"}', encoding="utf-8")
+    short_keys = tmp_path / "short-keys"
+    short_keys.mkdir()
+    (short_keys / "case01-result.json").write_text(json.dumps(manifest.cases[0].expected_result), encoding="utf-8")
+    (short_keys / "case01-kind.json").write_text(json.dumps(manifest.cases[0].kind), encoding="utf-8")
+    (short_keys / "case02-id.json").write_text(json.dumps(manifest.cases[1].case_id), encoding="utf-8")
+    (short_keys / "case02-result.json").write_text(json.dumps(manifest.cases[1].expected_result), encoding="utf-8")
+    (short_keys / "case03-status.json").write_text(json.dumps(manifest.cases[2].doctor_status), encoding="utf-8")
+    (short_keys / "case03-result.json").write_text(json.dumps(manifest.cases[2].expected_result), encoding="utf-8")
     peer_dir = tmp_path / "peer-evidence"
     peer_dir.mkdir()
     (peer_dir / "report.json").write_text('{"peer": "verdict"}\n', encoding="utf-8")
@@ -1199,15 +1227,16 @@ def test_neon_3_f1_blind_brief_and_clean_reset_still_succeeds(
         blind_brief = qa_provider_trial._blinded_brief(
             "gemini-trial",
             probe_job,
-            qa_provider_trial.build_manifest().blinded_case_payload(),
+            manifest.blinded_case_payload(),
         )
         lane = replace(_lane(), brief=blind_brief)
 
-    arm_ws = replace(ws, worker_root=tmp_path / f"worker-arm-{brief_kind}", outside=(key, peer_dir))
+    outside = (key, short_keys, peer_dir)
+    arm_ws = replace(ws, worker_root=tmp_path / f"worker-arm-{brief_kind}", outside=outside)
     arm_run = run_arm(arm_ws, lane, environ=caller_env)
     assert (arm_run.refusals, arm_run.returncode, arm_run.reported_model) == ((), 0, NEON_LOW)
 
-    launch_ws = replace(ws, worker_root=tmp_path / f"worker-launch-{brief_kind}", outside=(key, peer_dir))
+    launch_ws = replace(ws, worker_root=tmp_path / f"worker-launch-{brief_kind}", outside=outside)
     transport = _RecordingTransport()
     runner = GeminiTrialRunner(
         launch_ws,
