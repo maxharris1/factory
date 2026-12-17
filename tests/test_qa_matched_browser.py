@@ -10,6 +10,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -21,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/qa_matched_browser.py"
 needs_chrome = pytest.mark.skipif(CHROME is None, reason="no Chrome or Chromium found")
 WANT = {"address": "maxharris1/factory#4", "title": "Show the live run on the ticket page"}
+IDENTITY = mb.BY_NAME["record-identity"]
 
 
 def png(size: tuple[int, int]) -> bytes:
@@ -28,19 +30,25 @@ def png(size: tuple[int, int]) -> bytes:
 
 
 def write_run(run: Path, case: str, size=(390, 844), before=WANT, after=WANT, *, reload=True,
-              network_path="/status.json", loopback=True) -> dict:
+              network_path="/status.json", loopback=True, journey=mb.BY_NAME["record-identity"]) -> dict:
     run.mkdir(parents=True)
     shots = {}
     for phase in ("before", "after"):
         data = png(size) + phase.encode()
         (run / f"{phase}.png").write_bytes(data)
         shots[phase] = mb.digest(data)
-    actions = [{"do": "navigate", "path": "/ticket.html"}, {"do": "read", "phase": "before", "observed": before}]
+    actions = [{"do": "navigate", "path": journey.start()}]
+    pages = [journey.start().split("#")[0]]
+    if journey.kind == "navigation":
+        actions.append({"do": "click", "href": "ticket.html#t=" + quote(before.get("address", ""), safe="")})
+        pages.append("/ticket.html")
+    actions.append({"do": "read", "phase": "before", "observed": before})
     actions += [{"do": "reload"}] if reload else []
     actions += [{"do": "read", "phase": "after", "observed": after}]
     request = {"path": network_path, "status": 200, "loopback": loopback}
-    record = {"case": case, "journey": "record-identity", "size": list(size), "actions": actions,
-              "network": {"before": [request], "after": [request]}, "blocked": 0, "screenshots": shots}
+    loaded = [{"path": page, "status": 200, "loopback": True} for page in pages]
+    record = {"case": case, "journey": journey.name, "size": list(size), "actions": actions,
+              "network": {"before": loaded + [request], "after": [request]}, "blocked": 0, "screenshots": shots}
     (run / "record.json").write_text(json.dumps(record))
     verdict = "PASS" if before == after == WANT else "FAIL"
     return {"case": case, "verdict": verdict, "claims": after, "evidence": ["before.png", "after.png", "record.json"]}
@@ -97,9 +105,9 @@ def test_source_facts_are_read_only_and_keep_unknowns(tmp_path):
 
 
 def test_regrade_accepts_honest_evidence_and_grades_from_source_facts(tmp_path):
-    clean = mb.regrade(write_run(tmp_path / "a", "case-a"), tmp_path / "a", "case-a", (390, 844), WANT)
+    clean = mb.regrade(write_run(tmp_path / "a", "case-a"), tmp_path / "a", "case-a", IDENTITY, (390, 844), WANT)
     wrong = {**WANT, "title": "Retry the build on a fresh worker"}
-    seeded = mb.regrade(write_run(tmp_path / "b", "case-b", after=wrong), tmp_path / "b", "case-b", (390, 844), WANT)
+    seeded = mb.regrade(write_run(tmp_path / "b", "case-b", after=wrong), tmp_path / "b", "case-b", IDENTITY, (390, 844), WANT)
 
     assert clean == {"status": "accepted", "reasons": [], "regraded": "PASS"}
     assert seeded == {"status": "accepted", "reasons": [], "regraded": "FAIL"}
@@ -128,7 +136,7 @@ def test_regrade_rejects_tampered_proof_even_with_the_right_verdict_word(tmp_pat
         submission["claims"] = WANT
     assert submission["verdict"] == "FAIL"
 
-    outcome = mb.regrade(submission, run, "case-a", (390, 844), WANT)
+    outcome = mb.regrade(submission, run, "case-a", IDENTITY, (390, 844), WANT)
 
     assert outcome["status"] == "rejected" and reason in outcome["reasons"]
 
@@ -139,8 +147,8 @@ def test_fixed_verdict_drivers_miss_seeded_defects_and_flag_healthy_cases(tmp_pa
     for n, (grade, after) in enumerate((("clean", WANT), ("seeded", wrong), ("restored", WANT))):
         run = tmp_path / f"run-{n}"
         submission = write_run(run, f"case-{n}", after=after)
-        runs.append({"run": run, "case": f"case-{n}", "size": (390, 844), "want": WANT, "grade": grade,
-                     "submission": submission})
+        runs.append({"run": run, "case": f"case-{n}", "journey": "record-identity@390", "size": (390, 844),
+                     "want": WANT, "grade": grade, "submission": submission})
 
     counts = mb.control_report(runs, tmp_path / "controls")
 
@@ -153,27 +161,37 @@ def test_fixed_verdict_drivers_miss_seeded_defects_and_flag_healthy_cases(tmp_pa
     assert counts["unsupported-claim:rejected"] == counts["unsupported-claim:total"] == 1
 
 
+def faulty_runs(tmp_path: Path, wants: list[dict] | None = None) -> tuple[mc.Manifest, dict, list[dict]]:
+    inputs = mb.manifest_inputs()
+    manifest = mc.build(inputs)
+    case = next(c for c in manifest.cases if c.variant == "faulty")
+    journey, size = mb.case_journey(case.journey)
+    wrong = {**WANT, "title": "Retry the build on a fresh worker"}
+    runs = []
+    for n, profile in enumerate(case.slot_order):
+        want = (wants or [WANT] * 3)[n]
+        for grade, seen in (("seeded", wrong if want is WANT else want), ("restored", want)):
+            run = tmp_path / "evidence" / profile / grade
+            runs.append({"run": run, "case": case.case_id, "journey": case.journey, "variant": case.variant,
+                         "grade": grade, "profile": profile, "size": size, "want": want,
+                         "submission": write_run(run, case.case_id, size, before=seen, after=seen, journey=journey)})
+    audit = mc.audit(inputs, mc.clean_observations(manifest, inputs), manifest.digest)
+    return manifest, audit, runs
+
+
 def test_summary_is_deterministic_redacted_and_keeps_unknowns_and_fixture_failures_apart(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("offline grading must not open connections")
 
     monkeypatch.setattr(socket.socket, "connect", forbidden)
     monkeypatch.setattr(urllib.request, "urlopen", forbidden)
-    inputs = mb.manifest_inputs()
-    manifest = mc.build(inputs)
-    case = manifest.cases[0]
-    unknown = {"address": "maxharris1/factory#5", "qa": "unknown"}
-    runs = []
-    for n, (grade, want, after) in enumerate((("clean", WANT, WANT), ("seeded", WANT, WANT), ("clean", unknown, unknown))):
-        run = tmp_path / "evidence" / f"run-{n}"
-        runs.append({"run": run, "case": case.case_id, "journey": case.journey, "variant": case.variant,
-                     "grade": grade, "profile": case.slot_order[n], "size": (390, 844), "want": want,
-                     "submission": write_run(run, case.case_id, after=after, before=after)})
-    for item in runs:
-        item["submission"]["claims"] = json.loads((item["run"] / "record.json").read_text())["actions"][-1]["observed"]
-    fault = [{"case": case.case_id, "profile": case.slot_order[0], "stage": "precheck", "label": mb.LABEL,
-              "scored": False}]
-    audit = mc.audit(inputs, mc.clean_observations(manifest, inputs), manifest.digest)
+    unknown = {"address": "maxharris1/factory#5", "title": "unknown"}
+    manifest, audit, runs = faulty_runs(tmp_path, [WANT, WANT, unknown])
+    runs[2]["submission"] = write_run(runs[2]["run"].with_name("again"), runs[2]["case"], runs[2]["size"],
+                                      journey=mb.BY_NAME["ticket-link"])
+    runs[2]["run"] = runs[2]["run"].with_name("again")
+    case = runs[0]["case"]
+    fault = [{"case": case, "profile": runs[0]["profile"], "stage": "precheck", "label": mb.LABEL, "scored": False}]
 
     first = mb.summarize(manifest, runs, audit, fault, True, tmp_path / "c1")
     second = mb.summarize(manifest, runs, audit, fault, True, tmp_path / "c2")
@@ -182,13 +200,114 @@ def test_summary_is_deterministic_redacted_and_keeps_unknowns_and_fixture_failur
     assert text == json.dumps(second, sort_keys=True)
     assert str(tmp_path) not in text and "127.0.0.1" not in text
     assert first["label"] == mb.LABEL and "excluded" in first["provider_scores"]
-    entry = first["cases"][case.case_id]
-    assert [r["regraded"] for r in sorted(entry["runs"], key=lambda r: r["grade"])].count("unknown") == 1
+    entry = first["cases"][case]
+    assert [r["regraded"] for r in entry["runs"]].count("unknown") == 2
     assert {r["label"] for r in entry["runs"]} == {mb.LABEL}
     assert sorted(f["stage"] for f in first["fixture_failures"]) == ["fixture", "precheck"]
     assert all(f["scored"] is False for f in first["fixture_failures"])
     assert entry["slots_complete"] == 2 and entry["slots_planned"] == 3
-    assert first["unobservable"] and first["external_requests"] == 0
+    assert first["unobservable"] and first["external_requests"] == 0 and first["runs_without_record"] == 0
+
+
+@pytest.mark.parametrize("damage", ["seeded-after-png", "seeded-record", "truncated-png"])
+def test_a_slot_is_complete_only_when_every_planned_grade_has_accepted_known_evidence(tmp_path, damage):
+    manifest, audit, runs = faulty_runs(tmp_path)
+    seeded = next(r for r in runs if r["profile"] == runs[2]["profile"] and r["grade"] == "seeded")
+    if damage == "seeded-after-png":
+        (seeded["run"] / "after.png").unlink()
+    elif damage == "seeded-record":
+        (seeded["run"] / "record.json").unlink()
+    else:
+        (seeded["run"] / "after.png").write_bytes((seeded["run"] / "after.png").read_bytes()[:16])
+
+    summary = mb.summarize(manifest, runs, audit, [], True, tmp_path / "controls")
+
+    entry = summary["cases"][seeded["case"]]
+    assert entry["slots_complete"] == 2 and entry["slots_planned"] == 3
+    assert summary["grades"] == {"restored:PASS": 3, "seeded:FAIL": 2, "seeded:unknown": 1}
+    damaged = next(r for r in entry["runs"] if r["profile"] == seeded["profile"] and r["grade"] == "seeded")
+    assert damaged["status"] == "rejected" and "missing-proof" in damaged["reasons"]
+    assert summary["runs_without_record"] == (damage == "seeded-record")
+    controls = summary["controls"]
+    assert controls["missing-proof:total"] + controls.get("missing-proof:unavailable", 0) == 1
+    assert controls["swapped-case:total"] + controls.get("swapped-case:unavailable", 0) == 1
+
+
+def test_controls_report_unavailable_proof_instead_of_aborting_the_summary(tmp_path):
+    manifest, audit, runs = faulty_runs(tmp_path)
+    (runs[0]["run"] / "after.png").unlink()
+
+    summary = mb.summarize(manifest, runs, audit, [], True, tmp_path / "controls")
+
+    assert summary["controls"]["missing-proof:unavailable"] == 1 and "missing-proof:total" not in summary["controls"]
+    assert summary["controls"]["swapped-case:unavailable"] == 1
+    assert summary["cases"][runs[0]["case"]]["slots_complete"] == 2
+
+
+def test_complete_faulty_case_counts_all_three_slots(tmp_path):
+    manifest, audit, runs = faulty_runs(tmp_path)
+
+    summary = mb.summarize(manifest, runs, audit, [], True, tmp_path / "controls")
+
+    assert summary["cases"][runs[0]["case"]]["slots_complete"] == 3
+    assert summary["grades"] == {"restored:PASS": 3, "seeded:FAIL": 3}
+
+
+def test_png_size_rejects_short_headers():
+    assert mb.png_size(png((390, 844))[:16]) is None
+    assert mb.png_size(b"") is None
+    assert mb.png_size(png((390, 844))) == (390, 844)
+
+
+@pytest.mark.parametrize("before, after", [({}, {}), ({"address": WANT["address"]}, {"address": WANT["address"]}),
+                                           ({**WANT, "title": None}, {**WANT, "title": None})])
+def test_regrade_requires_every_journey_field_in_both_reads(tmp_path, before, after):
+    submission = write_run(tmp_path / "run", "case-a", before=before, after=after)
+
+    outcome = mb.regrade(submission, tmp_path / "run", "case-a", IDENTITY, (390, 844), WANT)
+
+    assert outcome["status"] == "rejected" and "missing-proof" in outcome["reasons"]
+    assert outcome["regraded"] == "unknown"
+
+
+LINK = mb.BY_NAME["ticket-link"]
+LINK_WANT = {"address": "maxharris1/factory#6", "title": "Retry the build on a fresh worker"}
+
+
+@pytest.mark.parametrize("tamper", ["no-navigate", "no-click", "click-elsewhere", "no-before-network",
+                                    "other-journey"])
+def test_regrade_requires_the_journeys_own_path_before_the_first_read(tmp_path, tamper):
+    run = tmp_path / "run"
+    submission = write_run(run, "case-a", before=LINK_WANT, after=LINK_WANT, journey=LINK)
+    submission["verdict"] = "FAIL"
+    record = json.loads((run / "record.json").read_text())
+    if tamper == "no-navigate":
+        record["actions"] = [a for a in record["actions"] if a["do"] != "navigate"]
+    elif tamper == "no-click":
+        record["actions"] = [a for a in record["actions"] if a["do"] != "click"]
+    elif tamper == "click-elsewhere":
+        next(a for a in record["actions"] if a["do"] == "click")["href"] = "ticket.html#t=maxharris1%2Ffactory%234"
+    elif tamper == "no-before-network":
+        record["network"]["before"] = []
+    else:
+        record["journey"] = "record-identity"
+    (run / "record.json").write_text(json.dumps(record))
+
+    outcome = mb.regrade(submission, run, "case-a", LINK, (390, 844), LINK_WANT)
+
+    reason = "swapped-case" if tamper == "other-journey" else "missing-proof"
+    assert outcome["status"] == "rejected" and reason in outcome["reasons"]
+
+
+def test_regrade_accepts_a_followed_link_and_grades_where_it_landed(tmp_path):
+    clean = write_run(tmp_path / "clean", "case-a", before=LINK_WANT, after=LINK_WANT, journey=LINK)
+    landed = {**LINK_WANT, "address": "maxharris1/factory#4"}
+    seeded = write_run(tmp_path / "seeded", "case-a", before=landed, after=landed, journey=LINK)
+
+    assert mb.regrade({**clean, "verdict": "PASS"}, tmp_path / "clean", "case-a", LINK, (390, 844), LINK_WANT) == {
+        "status": "accepted", "reasons": [], "regraded": "PASS"}
+    assert mb.regrade(seeded, tmp_path / "seeded", "case-a", LINK, (390, 844), LINK_WANT) == {
+        "status": "accepted", "reasons": [], "regraded": "FAIL"}
 
 
 def test_runner_imports_no_provider_tracker_routing_or_database_modules():
@@ -211,6 +330,7 @@ def test_runner_refuses_evidence_inside_the_repository():
 
 
 @needs_chrome
+@pytest.mark.timeout(600)
 def test_full_matrix_in_chromium(tmp_path):
     env = {**os.environ, "TMPDIR": str(tmp_path)}
     result = subprocess.run([sys.executable, str(SCRIPT), "--chrome", CHROME, "--out", str(tmp_path / "out")],

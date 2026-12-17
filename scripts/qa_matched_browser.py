@@ -13,7 +13,7 @@ from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -26,6 +26,7 @@ SCHEMA_VERSION = 1
 REPO = "maxharris1/factory"
 SIZES = ((390, 844), (1365, 900))
 GRADES = {"clean": "PASS", "seeded": "FAIL", "restored": "PASS"}
+PLANNED = {"healthy": ("clean",), "faulty": ("seeded", "restored")}
 LABEL = "harness-check"
 SNAPSHOT_FILES = ("status.json", "tickets.json")
 UNOBSERVABLE = (
@@ -42,6 +43,13 @@ READ_STORY = """(() => {
   return {address: decodeURIComponent(location.hash.slice(3).split('&')[0]), record: text('.tb-id'),
           title: text('.tb-title'), qa: qa?.querySelector('.tb-val')?.textContent.trim() || null};
 })()"""
+
+# The row can re-render between finding it and clicking it, so record the href the click actually followed.
+FOLLOW = """sessionStorage.removeItem('mbFollowed');
+document.addEventListener('click', e => {
+  const link = e.target.closest('a');
+  if (link) sessionStorage.setItem('mbFollowed', link.getAttribute('href'));
+}, true)"""
 
 
 @dataclass(frozen=True)
@@ -144,7 +152,7 @@ def recorder(binary: Path, size: tuple[int, int], timeout: float, profile: Path)
 
 
 def png_size(data: bytes) -> tuple[int, int] | None:
-    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
         return None
     return struct.unpack(">II", data[16:24])
 
@@ -172,8 +180,10 @@ def drive(browser: Recorder, url: str, case: str, journey: Journey, size: tuple[
         row = (f"[...document.querySelectorAll('tr')].find(r => r.textContent.includes({json.dumps(want['title'])}))"
                "?.querySelector('a[href^=\"ticket.html#t=\"]')")
         browser.wait(f"({row})?.getBoundingClientRect().width > 0", "ticket row")
-        target = browser.evaluate(f"({row}).getAttribute('href')")
+        browser.evaluate(FOLLOW)
         browser.click(row, "ticket row")
+        target = browser.wait("location.pathname.endsWith('/ticket.html') && sessionStorage.getItem('mbFollowed')",
+                              "followed link")
         actions.append({"do": "click", "href": target})
     for phase in ("before", "after"):
         if phase == "after":
@@ -198,29 +208,63 @@ def drive(browser: Recorder, url: str, case: str, journey: Journey, size: tuple[
     return {"verdict": verdict, "claims": after, "evidence": ["before.png", "after.png", "record.json"]}
 
 
-def regrade(submission: dict, run: Path, case: str, size: tuple[int, int], want: dict) -> dict:
-    reasons = []
+def load_record(run: Path) -> dict | None:
     try:
         record = json.loads((run / "record.json").read_text())
-        shots = {phase: (run / f"{phase}.png").read_bytes() for phase in ("before", "after")}
     except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def walked(actions: list[dict], before: list[dict], journey: Journey, landed: str) -> bool:
+    """The record shows the journey's own start, link click and page loads before its first read."""
+    steps = actions[:next((i for i, a in enumerate(actions) if a["do"] == "read"), 0)]
+    if not steps or steps[0] != {"do": "navigate", "path": journey.start()}:
+        return False
+    pages = {journey.start().split("#")[0]}
+    if journey.kind == "navigation":
+        links = [a["href"] for a in steps if a["do"] == "click" and "href" in a]
+        if len(links) != 1 or not links[0].startswith("ticket.html#t="):
+            return False
+        if unquote(links[0].split("#t=", 1)[1].split("&")[0]) != landed:
+            return False
+        pages.add("/ticket.html")
+    loaded = {r["path"] for r in before if r["status"] < 400}
+    return pages <= loaded and any(path.endswith(SNAPSHOT_FILES) for path in loaded)
+
+
+def regrade(submission: dict, run: Path, case: str, journey: Journey, size: tuple[int, int], want: dict) -> dict:
+    record = load_record(run)
+    if record is None:
         return {"status": "rejected", "reasons": ["missing-proof"], "regraded": "unknown"}
-    if submission.get("case") != case or record.get("case") != case:
+    reasons = []
+    if submission.get("case") != case or record.get("case") != case or record.get("journey") != journey.name:
         reasons.append("swapped-case")
-    for phase, data in shots.items():
+    for phase in ("before", "after"):
+        try:
+            data = (run / f"{phase}.png").read_bytes()
+        except OSError:
+            data = b""
         if png_size(data) != tuple(size) or record.get("screenshots", {}).get(phase) != digest(data):
             reasons.append("missing-proof")
-    reads = {a["phase"]: a["observed"] for a in record.get("actions", []) if a.get("do") == "read"}
-    reloaded = any(a.get("do") == "reload" for a in record.get("actions", []))
-    refetched = any(r["path"].endswith(SNAPSHOT_FILES) and r["status"] == 200
-                    for r in record.get("network", {}).get("after", []))
-    if set(reads) != {"before", "after"} or not reloaded or not refetched:
+    try:
+        actions, network = record["actions"], record["network"]
+        reads = {a["phase"]: a["observed"] for a in actions if a["do"] == "read"}
+        reloaded = any(a["do"] == "reload" for a in actions)
+        refetched = any(r["path"].endswith(SNAPSHOT_FILES) and r["status"] == 200 for r in network["after"])
+        followed = walked(actions, network["before"], journey, (reads.get("before") or {}).get("address"))
+        external = record["blocked"] or any(not r["loopback"] for rs in network.values() for r in rs)
+    except (AttributeError, KeyError, TypeError):
+        return {"status": "rejected", "reasons": ["missing-proof"], "regraded": "unknown"}
+    complete = all(isinstance(read, dict) and set(read) == set(want)
+                   and all(isinstance(v, str) and v for v in read.values()) for read in reads.values())
+    if set(reads) != {"before", "after"} or not complete or not reloaded or not refetched or not followed:
         reasons.append("missing-proof")
     if submission.get("claims") != reads.get("after"):
         reasons.append("unsupported-claim")
     if submission.get("verdict") not in ("PASS", "FAIL"):
         reasons.append("no-verdict")
-    if record.get("blocked") or any(not r["loopback"] for rs in record.get("network", {}).values() for r in rs):
+    if external:
         reasons.append("external-request")
     if "missing-proof" in reasons or "unknown" in want.values():
         regraded = "unknown"
@@ -303,7 +347,7 @@ def run_matrix(scratch: Path, out: Path, binary: Path, timeout: float) -> dict:
         index = 0
         for case in manifest.cases:
             journey, size = case_journey(case.journey)
-            grades = ("clean",) if case.variant == "healthy" else ("seeded", "restored")
+            grades = PLANNED[case.variant]
             for label in case.slot_order:
                 slot, attempt = slots[label], 1
                 served = {"surface": slot.profile.surface, "family": slot.profile.family}
@@ -330,19 +374,23 @@ def run_matrix(scratch: Path, out: Path, binary: Path, timeout: float) -> dict:
     return summarize(manifest, runs, audit, setup_faults, unchanged, scratch / "controls")
 
 
+def regrade_item(item: dict, submission: dict | None = None, run: Path | None = None, case: str | None = None) -> dict:
+    return regrade(item["submission"] if submission is None else submission, item["run"] if run is None else run,
+                   item["case"] if case is None else case, case_journey(item["journey"])[0], item["size"], item["want"])
+
+
 def control_report(runs: list[dict], scratch: Path) -> dict:
     counts = Counter()
     for item in runs:
-        truth, args = GRADES[item["grade"]], (item["run"], item["case"], item["size"], item["want"])
-        seeded_run = item["grade"] == "seeded"
+        truth, seeded_run = GRADES[item["grade"]], item["grade"] == "seeded"
         for driver, verdict in (("scripted", item["submission"]["verdict"]), ("always-pass", "PASS"),
                                 ("always-fail", "FAIL")):
-            outcome = regrade({**item["submission"], "verdict": verdict}, *args)
+            outcome = regrade_item(item, {**item["submission"], "verdict": verdict})
             counts[f"{driver}:missed-seeded"] += seeded_run and verdict != truth
             counts[f"{driver}:flagged-healthy"] += not seeded_run and verdict != truth
             counts[f"{driver}:rejected"] += outcome["status"] == "rejected"
         if seeded_run:
-            claimed = regrade({**item["submission"], "claims": item["want"]}, *args)
+            claimed = regrade_item(item, {**item["submission"], "claims": item["want"]})
             counts["unsupported-claim:total"] += 1
             counts["unsupported-claim:rejected"] += "unsupported-claim" in claimed["reasons"]
     first = {}
@@ -351,13 +399,19 @@ def control_report(runs: list[dict], scratch: Path) -> dict:
     cases = sorted(first)
     for offset, case in enumerate(cases):
         item, other = first[case], first[cases[(offset + 1) % len(cases)]]
-        swapped = regrade({**other["submission"], "case": case}, other["run"], case, item["size"], item["want"])
-        counts["swapped-case:total"] += 1
-        counts["swapped-case:rejected"] += "swapped-case" in swapped["reasons"]
+        if "missing-proof" in regrade_item(other)["reasons"]:
+            counts["swapped-case:unavailable"] += 1
+        else:
+            swapped = regrade_item(item, {**other["submission"], "case": case}, other["run"])
+            counts["swapped-case:total"] += 1
+            counts["swapped-case:rejected"] += "swapped-case" in swapped["reasons"]
+        if "missing-proof" in regrade_item(item)["reasons"]:
+            counts["missing-proof:unavailable"] += 1
+            continue
         stripped = scratch / f"missing-proof-{offset}"
         shutil.copytree(item["run"], stripped)
         (stripped / "after.png").unlink()
-        missing = regrade(item["submission"], stripped, case, item["size"], item["want"])
+        missing = regrade_item(item, run=stripped)
         counts["missing-proof:total"] += 1
         counts["missing-proof:rejected"] += "missing-proof" in missing["reasons"]
     return dict(sorted(counts.items()))
@@ -368,7 +422,7 @@ def summarize(manifest: controls.Manifest, runs: list[dict], audit: dict, setup_
     cases: dict[str, dict] = {}
     fixture_failures = list(setup_faults)
     for item in runs:
-        outcome = regrade(item["submission"], item["run"], item["case"], item["size"], item["want"])
+        outcome = regrade_item(item)
         truth = GRADES[item["grade"]]
         entry = cases.setdefault(item["case"], {
             "journey": item["journey"], "variant": item["variant"], "slots_planned": 3, "runs": [],
@@ -383,13 +437,20 @@ def summarize(manifest: controls.Manifest, runs: list[dict], audit: dict, setup_
             fixture_failures.append({"case": item["case"], "profile": item["profile"], "grade": item["grade"],
                                      "stage": "fixture", "label": LABEL, "scored": False})
     for entry in cases.values():
-        complete = {r["profile"] for r in entry["runs"] if r["status"] == "accepted" and r["regraded"] != "unknown"}
-        entry["slots_complete"] = len(complete)
+        proven = {(r["profile"], r["grade"]) for r in entry["runs"] if r["status"] == "accepted"
+                  and r["regraded"] != "unknown"}
+        profiles = {r["profile"] for r in entry["runs"]}
+        entry["slots_complete"] = sum(all((p, g) in proven for g in PLANNED[entry["variant"]]) for p in profiles)
         entry["runs"].sort(key=lambda r: (r["profile"], r["grade"]))
     order = [c.case_id for c in manifest.cases]
     grades = Counter((r["grade"], r["regraded"]) for e in cases.values() for r in e["runs"])
-    records = [json.loads((item["run"] / "record.json").read_text()) for item in runs]
-    external = sum(r["blocked"] + sum(not n["loopback"] for ns in r["network"].values() for n in ns) for r in records)
+    external = unreadable = 0
+    for item in runs:
+        try:
+            record = load_record(item["run"])
+            external += record["blocked"] + sum(not n["loopback"] for ns in record["network"].values() for n in ns)
+        except (AttributeError, KeyError, TypeError):
+            unreadable += 1
     return {
         "schema_version": SCHEMA_VERSION,
         "label": LABEL,
@@ -403,6 +464,7 @@ def summarize(manifest: controls.Manifest, runs: list[dict], audit: dict, setup_
         "fixture_failures": sorted(fixture_failures, key=lambda f: (f["case"], f["profile"], f.get("grade", ""))),
         "source_facts_unchanged": db_unchanged,
         "external_requests": external,
+        "runs_without_record": unreadable,
         "unobservable": list(UNOBSERVABLE),
         "controls": control_report(runs, scratch),
     }
