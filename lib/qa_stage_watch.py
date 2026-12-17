@@ -35,6 +35,7 @@ InputReason = Literal[
     "lane-after-snapshot",
     "launch-after-snapshot",
     "finish-after-snapshot",
+    "lane-observed-after-snapshot",
     "lane-state-unknown",
     "lane-lifecycle-inconsistent",
     "progress-missing",
@@ -222,6 +223,7 @@ class LaneRow:
     started: float | None
     finished: float | None
     launched: float | None
+    observed: float | None
 
 
 def _attempts(
@@ -236,7 +238,7 @@ def _attempts(
         roles.add(lane.get("kind"))
         lifecycle.append(LaneRow(
             lane.get("state"), _stamp(lane.get("started_at")), _stamp(lane.get("finished_at")),
-            _stamp(lane.get("launch_called_at")),
+            _stamp(lane.get("launch_called_at")), _stamp(lane.get("at")),
         ))
     found = [
         (attempt, roles, lifecycle, min((r.started for r in lifecycle if r.started is not None), default=None))
@@ -263,6 +265,8 @@ def _lifecycle_fault(lifecycle: list[LaneRow], snapshot: float) -> InputReason |
         return "launch-after-snapshot"
     if any(r.finished is not None and r.finished > snapshot for r in lifecycle):
         return "finish-after-snapshot"
+    if any(r.observed is not None and r.observed > snapshot for r in lifecycle):
+        return "lane-observed-after-snapshot"
     if any(r.state not in QA_LANE_STATES for r in lifecycle):
         return "lane-state-unknown"
     if any((r.finished is None) != (r.state in ACTIVE_LANE_STATES) for r in lifecycle):

@@ -145,6 +145,31 @@ def test_future_observation_cannot_warn_even_when_terminal(tmp_path):
         ]
 
 
+FUTURE_AT = [
+    ("single", [{**row(), "at": T0 + 601}]),
+    ("duplicate", [{**row(), "at": T0 + 100}, {**row(), "at": T0 + 601}]),
+    ("terminal", [{**row(state="cancelled", finished=500), "at": T0 + 601}]),
+]
+
+
+@pytest.mark.parametrize("lanes", [case[1] for case in FUTURE_AT], ids=[case[0] for case in FUTURE_AT])
+def test_future_lane_observation_cannot_warn(tmp_path, lanes):
+    write_attempt(tmp_path / "progress", checkout(), CHECKOUT, reads=READS)
+
+    assert verdicts(watch(tmp_path, lanes, "export")) == [
+        (1, "claude-cloud", None, None, "incompatible-input", "lane-observed-after-snapshot"),
+    ]
+
+
+def test_lane_observation_at_snapshot_still_counts(tmp_path):
+    write_attempt(tmp_path / "progress", checkout(), CHECKOUT, reads=READS)
+
+    assert stage(watch(tmp_path, [{**row(), "at": T0 + 600}], "export")) == [OVERDUE]
+    assert stage(watch(tmp_path, [{**row(state="cancelled", finished=500), "at": T0 + 600}], "export")) == [
+        ("CHECKOUT_DONE", None, "ended", "lane-cancelled"),
+    ]
+
+
 def test_equal_time_completion_wins(tmp_path):
     write_attempt(tmp_path / "progress", checkout(), CHECKOUT, reads=READS)
 
