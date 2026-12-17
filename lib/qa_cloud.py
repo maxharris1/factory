@@ -67,7 +67,7 @@ from lib.qa_evidence import (
 )
 from lib.qa_lane_progress import (
     BRIEF_REFUSED, POLL_MISSED, Attempt, ClosingStatus, FinalOutcome, LaneProgress, LaunchFailureClass, Milestone,
-    ObservationRecord, ProgressRecorder, ReadTally, StopReply, diagnose,
+    ObservationRecord, ProgressRecorder, ProviderState, ReadTally, StopReply, diagnose, provider_state,
 )
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
@@ -1716,7 +1716,7 @@ class QaWorker:
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
         *, unavailable: bool = False, pool_member: str | None = None,
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
-        launch_failure: LaunchFailureClass | None = None,
+        launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1736,6 +1736,11 @@ class QaWorker:
                         attempt, stop_reply, repeat=stop_reply_repeat, activity_observable=observable,
                         observer=observer, launch_called_at=row.launch_called_at,
                         started_at=row.started_at, agent_id=row.agent_id,
+                    )
+                elif provider is not None:
+                    result = recorder.record_provider_state(
+                        attempt, provider, activity_observable=observable, observer=observer,
+                        launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
                     )
                 elif unavailable or (milestone is None and not collecting):
                     result = recorder.mark_unavailable(
@@ -2548,6 +2553,7 @@ class QaWorker:
             return self._retry_timeout_stop(repo, row, previous)
         self._finish_telemetry(row)
         self._mark_timeout_stop_unconfirmed(row, "unread")
+        self._note_provider_state(row)
         before = self._read_stop_reply(row)
         try:
             self.runners[row.runner].stop(row.agent_id)
@@ -2557,6 +2563,33 @@ class QaWorker:
             return False
         self._record_stop_reply(row, before, self._read_stop_reply(row))
         return True
+
+    def _note_provider_state(self, row: LaneRow) -> None:
+        if row.runner == LOCAL_DOCKER_RUNNER:
+            return
+        reading = self._read_provider_state(row)
+        if reading is not None:
+            self._progress(row, provider=reading)
+        seen = "unknown" if reading is None else f"{reading.state} at {_utc(reading.observed_at)}"
+        self.log(
+            f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: last provider state before timeout: {seen}"
+        )
+
+    def _read_provider_state(self, row: LaneRow) -> ProviderState | None:
+        reader = getattr(self.runners.get(row.runner), "provider_state", None)
+        if not callable(reader) or not row.agent_id:
+            return None
+        try:
+            raw = reader(row.agent_id)
+        except Exception as exc:
+            self.log(f"qa lane {row.lane_no} of {row.run_id}: provider state unread: {type(exc).__name__}")
+            return None
+        if not isinstance(raw, tuple) or len(raw) != 2:
+            return None
+        reading = provider_state(*raw)
+        if reading is None or reading.observed_at > self.queue.now():
+            return None
+        return reading
 
     def _retry_timeout_stop(self, repo: str, row: LaneRow, observed: str) -> bool:
         now = self.queue.now()
