@@ -1,0 +1,163 @@
+# Hosted Cursor versus Claude pair
+
+The [hosted pair command](../../scripts/qa_hosted_pair.py) runs the first
+authorized clean control on real Cursor and Claude cloud arms. It wraps the
+[offline preflight](qa-trial-preflight.md) and adds the bound
+[trial profiles](qa-trial-profiles.md), a live usage meter and the durable
+[trial limits](qa-trial-limits.md). By default it refuses offline. It
+launches only after every check below passes, and it launches at most one
+pair for each ledger directory.
+
+## Run it
+
+```sh
+python3 scripts/qa_hosted_pair.py --evidence FILE --pair FILE --ledger-dir DIR --launch
+```
+
+Run it in the queue's environment, with `ORCH_DB` and `ORCH_STATE_DIR` left
+as the queue sets them, so the isolation checks can see production state.
+
+The command has no approval, meter, cap or confirmation flag. Operator
+decisions come only from the evidence file that the
+[preflight](qa-trial-preflight.md#evidence-file) defines. Without `--launch`
+the command reports `no-go` with `launch-not-requested`. An unknown option
+exits `2` with a fixed usage line that does not echo the arguments.
+
+The shipped command has no provider transports, so `--launch` with valid
+inputs still refuses with `transports-unavailable`. Tests drive the same
+entry point over local fakes only.
+
+## Pair file
+
+The pair file is one JSON object with exactly two keys:
+
+- `repo` names the repository both arms check out.
+- `arms` holds one object for `claude-cloud` and one for `cursor-cloud`.
+
+Each arm has exactly these keys:
+
+| Key | Content |
+| --- | --- |
+| `model` | The pinned model, or `null` for the provider default |
+| `effort` | The requested effort, or `null` |
+| `environment` | The provider environment or machine name |
+| `work_root` | An absolute, empty directory that only this arm uses |
+| `lane_id` | The lane ID the arm reports under |
+| `capabilities` | The provider's frozen models reply |
+
+## Refusals
+
+Every refusal prints one redacted assessment with `decision` `no-go` and
+`launch_permission` `none`, then exits `1`. A refusal never prints a path or
+an input value.
+
+`input_unknowns` adds these to the preflight unknowns: `pair`,
+`arm:<provider>` (`arm:claude-cloud`, `arm:cursor-cloud`),
+`capabilities:<provider>` (`capabilities:claude-cloud`,
+`capabilities:cursor-cloud`) and `ledger-dir`.
+
+| Reason | Meaning |
+| --- | --- |
+| `launch-not-requested` | `--launch` was not given. |
+| `pair-invalid:pair` | The pair file is unreadable, not an object or has other keys. |
+| `pair-invalid:repo` | `repo` is not a non-empty string. |
+| `pair-invalid:arms` | `arms` is not an object, names another provider, or the two arms share a runner or work root. |
+| `pair-invalid:<provider>` | The arm has missing or extra keys, or a relative `work_root`. |
+| `capabilities-refused:<provider>` | The frozen capabilities reply does not parse. |
+| `ledger-invalid` | The ledger path is not a directory, or its parent is missing. |
+| `ledger-not-isolated` | The ledger overlaps production state or a receipt root. |
+| `transports-unavailable` | No provider transports could be built. |
+| `ledger-used` | The ledger directory already holds a ledger. |
+| `profile-unbound:<provider>` | The requested profile does not bind to the advertised capabilities. |
+| `work-root-not-fresh:<provider>` | The work root is not empty, is a symlink, differs from the runner's, or overlaps the ledger, production state or a receipt root. |
+| `meter-not-live` | Either provider's usage reading is missing, stale, untrusted or exhausted. |
+| `stop-capability-unreachable:<provider>` | The runner cannot reach the provider to stop an arm. |
+
+The preflight reasons, such as `readiness-not-qualified`, also appear.
+
+## At the launch boundary
+
+Each arm checks its binding again just before it calls the provider. A
+mismatch fails that arm's start and stops the pair:
+
+- `binding-mismatch:profile`: the profile no longer binds the same way.
+- `binding-mismatch:environment`: the environment fingerprint changed.
+- `binding-mismatch:arm`: the arm's runner or work root changed.
+- `binding-mismatch:payload`: the work is not blinded, or differs from the first arm's.
+- `binding-mismatch:target`: the readiness, revision or fixture digest changed.
+- `binding-mismatch:work-root`: the work root is no longer fresh.
+- `binding-mismatch:arm-id`: an observation named another arm.
+- `arm-already-attempted`: the arm was already launched once.
+
+The ledger also reads the live meter before each reservation. It refuses with
+`preflight-not-allowed` when the meter is no longer live,
+`provider-limit-reached` when the arm's attempt is used and `trial-stopped`
+after any stop.
+
+## Record
+
+After a launch the command writes `pair-record.json` with mode `0600` inside
+the ledger directory, then prints the same JSON. The record is redacted. It
+holds no agent ID, path, environment name or payload.
+
+| Field | Content |
+| --- | --- |
+| `assignment` | The arm order, each `lane_id` and the grouped payload digest |
+| `served_profile` | The model and attribution each arm proved, or `null` if it never returned |
+| `stages` | Each arm's stages, such as `reserved`, `launched` and its outcome |
+| `browser_evidence` | `verified`, `unverified` or `not_observed` per arm, from the arm's own instrumentation check |
+| `spend` | The reserved worst case per provider and in total; `measured` stays `unknown` |
+| `shutdown` | See below |
+| `reasons` | Each arm's reason codes |
+| `routing_authority` | Always `none` |
+| `launch_authority` | Always `none` |
+
+`shutdown` has four fields:
+
+- `stop_confirmed`: per arm, `true` or `false` when the ledger stopped it,
+  `null` when no stop was needed.
+- `terminal_confirmed`: per started arm, whether a final status read after
+  the pair said the arm `ended`. An arm that never started is `null`.
+- `escalation_required`: `true` when the ledger needs escalation or any
+  `terminal_confirmed` value is `false`.
+- `unconfirmed_stop_count`: stops the ledger could not confirm.
+
+## Exit codes
+
+- `0`: both arms returned and no escalation is required.
+- `1`: any refusal, any other outcome or `escalation_required`.
+- `2`: an unknown option, `unsafe hosted pair record` when the record could
+  not be written safely, or `unsafe hosted pair assessment` when a refusal
+  would leak a private value.
+
+## Escalation and interruption
+
+When `escalation_required` is `true`, confirm every started arm by hand in
+the provider's console. End any arm that is still running, then note the
+result beside the record.
+
+`SIGINT` or `SIGTERM` during the pair counts as an operator stop. The ledger
+stops each started arm and asks the provider to confirm. If the process dies
+before the record is written, treat the pair as escalated: check both
+consoles by hand.
+
+## One pair per ledger
+
+A ledger directory serves one pair. Running the command again on the same
+directory refuses with `ledger-used`, whether the pair succeeded or not. A
+new ledger directory is a new trial and needs a new approval in the evidence
+file.
+
+A successful pair grants no routing or launch authority. It is one
+observation for the [provider trial](qa-provider-trial.md), not a routing
+change.
+
+## What it never writes
+
+The command writes only the ledger directory, the two arm work roots and
+the runners' own config and cache directories. It never opens the queue
+database at `ORCH_DB` and never runs `gh`. Apart from the provider runners'
+own calls it starts no subprocess. It changes no GitHub state, scheduler,
+gate or routing setting. The
+[hosted pair tests](../../tests/test_qa_hosted_pair.py) prove this with an
+audit hook over a local pair.

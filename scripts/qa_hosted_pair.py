@@ -220,14 +220,15 @@ def _launch(
     if launch.refused:
         raise _Refusal(*launch.refused)
     digest = hashlib.sha256(_canonical(prepared.payload).encode()).hexdigest()
-    record = PairRecord.of(launch, pair_arms, payload_digest=digest)
+    record = PairRecord.of(launch, pair_arms, payload_digest=digest, terminal=pair_arms.confirm_terminal())
     try:
         record.write(TrialLedger(ledger_dir))
     except (OSError, ValueError):
         print("unsafe hosted pair record", file=sys.stderr)
         return 2
     print(record.render())
-    return 0 if all(arm.outcome == "returned" for arm in launch.dispositions.values()) else 1
+    returned = all(arm.outcome == "returned" for arm in launch.dispositions.values())
+    return 0 if returned and not record.shutdown["escalation_required"] else 1
 
 
 def main(
