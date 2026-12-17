@@ -7,7 +7,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -22,15 +22,19 @@ from lib import qa_trial_readiness as readiness
 from lib.qa_env_manifest import overlaps_production_state, production_state_dirs
 from lib.qa_trial_limits import (
     TRIAL_PROVIDERS,
+    ArmObservationError,
     BudgetApproval,
+    LaunchBudgetDecision,
     MeterObservation,
     MeterProbe,
     OperatorOptIn,
     PreflightAuthorization,
     StopCapability,
+    StopReason,
     TrialLedger,
     TrialTarget,
     check_launch_budget,
+    safe_summary,
     validate_preflight,
 )
 from lib.redact import redact
@@ -168,13 +172,44 @@ def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-class PayloadLauncher(Protocol):
+POLL_SECONDS = 30
+ARM_STATES = frozenset({"running", "returned", "refused", "bad_evidence"})
+ArmOutcome = Literal[
+    "returned", "refused", "bad_evidence", "timeout", "collection_fault", "failed_start", "stopped", "not_launched",
+]
+
+
+@dataclass(frozen=True)
+class ArmObservation:
+    state: str
+    result_bytes: object = 0
+    bundle_bytes: object = 0
+
+
+class HostedArms(Protocol):
     def launch(self, provider: str, worst_case_cost: Decimal, payload: dict[str, object]) -> str: ...
+
+    def observe(self, provider: str, arm_id: str) -> ArmObservation: ...
+
+    def request_stop(self, reservation_id: str, provider: str, arm_id: str | None, reason: StopReason) -> None: ...
+
+    def confirm_stopped(self, reservation_id: str, provider: str, arm_id: str | None) -> bool: ...
+
+
+class OperatorControl(Protocol):
+    def stop_requested(self) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ArmDisposition:
+    outcome: ArmOutcome
+    reasons: tuple[str, ...] = ()
+    stop_confirmed: bool | None = None
 
 
 @dataclass
 class _BoundLauncher:
-    launcher: PayloadLauncher
+    launcher: HostedArms
     payload_json: str
     attempted: bool = False
 
@@ -192,8 +227,15 @@ class PreparedCanary:
 @dataclass(frozen=True)
 class PairLaunch:
     attempted: tuple[str, ...] = ()
-    reasons: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    dispositions: dict[str, ArmDisposition] = field(default_factory=dict)
     refused: tuple[str, ...] = ()
+    ledger: dict | None = None
+    launch_authority: Literal["none"] = field(default="none", init=False)
+
+
+def _refused_pair(reasons: tuple[str, ...]) -> PairLaunch:
+    dispositions = {provider: ArmDisposition("not_launched", reasons) for provider in TRIAL_PROVIDERS}
+    return PairLaunch(dispositions=dispositions, refused=reasons)
 
 
 def _binding(evidence: Mapping[str, object], forbidden_values: Sequence[str], payload: dict[str, object]) -> str:
@@ -230,48 +272,131 @@ def _isolated_ledger(
     return not overlaps_production_state(Path(os.path.abspath(ledger_dir)), excluded)
 
 
+def _stop_reasons(ledger: TrialLedger, reservation_id: str) -> tuple[str, ...]:
+    stops = ledger.snapshot().stop_requests
+    own = [stop for stop in stops if stop.trigger_reservation_id == reservation_id] or stops
+    return tuple(dict.fromkeys(stop.reason.value for stop in own))
+
+
+def _watch(
+    ledger: TrialLedger,
+    arms: HostedArms,
+    operator: OperatorControl,
+    provider: str,
+    decision: LaunchBudgetDecision,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> tuple[ArmOutcome, tuple[str, ...]]:
+    rid, arm_id = decision.reservation_id, decision.arm_id
+    started = clock()
+
+    def cancel(outcome: ArmOutcome, reasons: tuple[str, ...] = ()) -> tuple[ArmOutcome, tuple[str, ...]]:
+        ledger.request_stop(StopReason.OPERATOR_CANCELLED, stopper=arms, trigger_reservation_id=rid)
+        return outcome, reasons or (StopReason.OPERATOR_CANCELLED.value,)
+
+    while True:
+        try:
+            stop = operator.stop_requested() is not False
+        except Exception:
+            stop = True
+        if stop:
+            return cancel("stopped")
+        try:
+            seen = arms.observe(provider, arm_id)
+            state, result_bytes, bundle_bytes = seen.state, seen.result_bytes, seen.bundle_bytes
+        except Exception:
+            return cancel("collection_fault", ("observation-failed",))
+        if state not in ARM_STATES:
+            return cancel("collection_fault", ("observation-failed",))
+        try:
+            dispatch = ledger.observe_arm_limits(
+                reservation_id=rid, elapsed_seconds=clock() - started,
+                result_bytes=result_bytes, bundle_bytes=bundle_bytes, stopper=arms,
+            )
+        except ArmObservationError as exc:
+            reasons = tuple(f"observation-invalid:{name}" for name in exc.fields)
+            if exc.dispatch is None:
+                return cancel("collection_fault", reasons)
+            return "collection_fault", reasons
+        if dispatch.stopped:
+            reasons = _stop_reasons(ledger, rid)
+            return ("timeout" if StopReason.TIMEOUT_EXCEEDED.value in reasons else "stopped"), reasons
+        if state == "returned":
+            return "returned", ()
+        if state != "running":
+            return cancel(state)
+        sleep(POLL_SECONDS)
+
+
 def launch_pair(
     prepared: PreparedCanary,
     evidence: Mapping[str, object],
     *,
     now: float,
     env: Mapping[str, str],
-    launcher: PayloadLauncher,
+    launcher: HostedArms,
+    operator: OperatorControl,
     ledger_dir: Path,
     forbidden_values: Sequence[str] = (),
     meter_probe: MeterProbe | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> PairLaunch:
     try:
         snapshot, payload = json.loads(_canonical((evidence, prepared.payload)))
         binding = _binding(snapshot, forbidden_values, payload)
     except (TypeError, ValueError, RecursionError):
-        return PairLaunch(refused=("binding-replaced",))
+        return _refused_pair(("binding-replaced",))
     if binding != prepared.binding:
-        return PairLaunch(refused=("binding-replaced",))
+        return _refused_pair(("binding-replaced",))
     assessment = assess(snapshot, now=now, env=env)
     if assessment.decision != "go":
-        return PairLaunch(refused=assessment.reasons)
+        return _refused_pair(assessment.reasons)
 
     receipts, auth, _, _ = _load_evidence(snapshot)
     if not _isolated_ledger(ledger_dir, receipts, env):
-        return PairLaunch(refused=("ledger-not-isolated",))
+        return _refused_pair(("ledger-not-isolated",))
     budget = validate_preflight(auth).budget
     assert budget is not None
     ledger = TrialLedger(ledger_dir)
     payload_json = _canonical(payload)
     attempted = []
-    reasons: dict[str, tuple[str, ...]] = {p: ("not-launched",) for p in TRIAL_PROVIDERS}
+    started: dict[str, str] = {}
+    outcomes: dict[str, tuple[ArmOutcome, tuple[str, ...]]] = dict.fromkeys(
+        TRIAL_PROVIDERS, ("not_launched", ("pair-stopped",)),
+    )
     for provider in TRIAL_PROVIDERS:
         bound = _BoundLauncher(launcher, payload_json)
         decision = ledger.launch(
-            auth, bound, provider=provider, worst_case_cost=budget.provider_caps[provider], meter_probe=meter_probe,
+            auth, bound, provider=provider, worst_case_cost=budget.provider_caps[provider],
+            meter_probe=meter_probe, stopper=launcher,
         )
         if bound.attempted:
             attempted.append(provider)
-        reasons[provider] = decision.reasons
-        if not decision.allowed:
+        if decision.arm_id is not None:
+            started[provider] = decision.reservation_id
+        if decision.allowed:
+            outcomes[provider] = _watch(ledger, launcher, operator, provider, decision, clock, sleep)
+        else:
+            outcome = "stopped" if decision.arm_id is not None else "failed_start" if bound.attempted else "not_launched"
+            outcomes[provider] = (outcome, decision.reasons)
+        if outcomes[provider][0] != "returned":
             break
-    return PairLaunch(tuple(attempted), reasons)
+
+    if any(outcome != "returned" for outcome, _ in outcomes.values()):
+        if not ledger.snapshot().stopped:
+            ledger.request_stop(StopReason.OPERATOR_CANCELLED, stopper=launcher)
+        ledger.confirm_stop(launcher)
+    final = ledger.snapshot()
+    confirmed = set(final.stop_confirmations) - final.stale_confirmations
+    dispositions = {
+        provider: ArmDisposition(
+            outcome, reasons,
+            None if provider not in started or not final.stopped else started[provider] in confirmed,
+        )
+        for provider, (outcome, reasons) in outcomes.items()
+    }
+    return PairLaunch(tuple(attempted), dispositions, ledger=safe_summary(final))
 
 
 def render_assessment(assessment: CanaryAssessment) -> str:
