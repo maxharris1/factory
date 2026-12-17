@@ -13,7 +13,7 @@ from lib.factory_md import parse_factory_context
 from lib.feeder import parse_intake
 from lib.feeder.template import _brief, parse_brief_design_refs
 from lib.feeder_gates import parse_gate_lines
-from lib.followups import SplitPart, split_issue
+from lib.followups import SplitPart, slice_sections, split_issue
 from lib.journeys import FeatureJourney, FeatureMap, Journey, QaPlan, qa_plan
 from lib.load import split_front_matter
 from lib.pstack_pin import ROOT, SKILL_DIRS, install_skills, load_pin, verify_pin
@@ -387,3 +387,101 @@ def test_comparison_example_keeps_the_persistence_check_review_owned_and_the_wor
     ]
     for worksheet in ("state, action and observation", "lane_pass_tests", "Compare mixed claims"):
         assert worksheet not in corrected and worksheet not in brief
+
+
+_PREREQUISITES = (
+    "review: `tests/test_notice.py` renders a notice body from its template. (req: notice, proof: unit-notice)",
+    "review: `tests/test_batch.py` groups notices per recipient. (req: batch, proof: unit-batch)",
+)
+_ORDINARY = "Retention policy changes."
+
+
+def _shared_limit_example() -> tuple[str, str]:
+    [block] = re.findall(r"```text\n(.*?)```", SKILL_MD.read_text(encoding="utf-8"), flags=re.DOTALL)
+    [integrating] = re.findall(r"^- (review: .+)$", block, flags=re.MULTILINE)
+    [limit] = re.findall(r"^## Out of scope\n- (.+)$", block, flags=re.MULTILINE)
+    return integrating, limit
+
+
+def _parent(criteria: tuple[str, ...], excluded: tuple[str, ...]) -> str:
+    return (
+        "Risk: low\nPlan first: yes\nDepends on: none\n"
+        "Touches: lib/notice.py, tests/test_notice.py, lib/batch.py, tests/test_batch.py, lib/digest.py, tests/test_digest.py\n\n"
+        "## Goal\nA reader gets one daily digest of their notices.\n\n"
+        "## Acceptance criteria\n" + "".join(f"- {c}\n" for c in criteria) + "\n"
+        "## Out of scope\n" + "".join(f"- {item}\n" for item in excluded)
+    )
+
+
+def _split(parent_body: str, issue_number: str, groups: tuple[tuple[int, ...], ...]) -> list[str]:
+    from lib.dispatch.plan import _child_contract_defect, _ParentContract
+
+    parent = parse_intake(parent_body, ())
+    gates = parse_gate_lines(parent_body, "owner/repo")
+    contract = _ParentContract(parent.goal, parent.out_of_scope, frozenset(gates.touches), slice_sections(parent_body), frozenset())
+    bodies = []
+    for number, group in enumerate(groups, start=1):
+        criteria = tuple(parent.criteria[i] for i in group)
+        part = SplitPart(f"Part {number}", criteria, 40, tuple(range(1, number)))
+        _, body = split_issue(
+            issue_number, "https://example.test/plan", "9", number, part, "low", tuple(range(1, number)),
+            goal=parent.goal, out_of_scope=parent.out_of_scope, touches=gates.touches,
+            sections=slice_sections(parent_body),
+        )
+        assert _child_contract_defect(contract, number, part, parse_intake(body, ()), body, "owner/repo") is None
+        bodies.append(body)
+    return bodies
+
+
+def _leaf_briefs(parent_body: str) -> tuple[list[str], list[str]]:
+    notice, rest = _split(parent_body, "100", ((0,), (1, 2)))
+    leaves = [notice, *_split(rest, "102", ((0,), (1,)))]
+    context, findings = parse_factory_context((ROOT / "factory.md").read_text(encoding="utf-8"))
+    assert context, findings
+    briefs = [
+        _brief(
+            issue(7, body=leaf, template=False), context, number=501, branch="factory/issue-7",
+            base="main", risk="low", state="building", visible=False, template=parse_intake(leaf, ()), qa=None,
+        )
+        for leaf in leaves
+    ]
+    return leaves, briefs
+
+
+def _brief_exclusions(brief: str) -> list[str]:
+    section = brief.split("\n### Out of scope\n", 1)[1].split("\n\n", 1)[0]
+    return [line.removeprefix("- ") for line in section.splitlines()]
+
+
+def _check_ids_owners_and_proofs(parent_body: str, leaves: list[str]) -> None:
+    from lib.dispatch.plan import _requirement_gap
+
+    parent_claims = claims_from_child("parent", parent_body)
+    leaf_claims = [claims_from_child(f"leaf-{n}", leaf) for n, leaf in enumerate(leaves)]
+    assert _requirement_gap(parent_claims, [c for claims in leaf_claims for c in claims]) is None
+    assert [[(c.outcome_id, c.proof_ids) for c in claims] for claims in leaf_claims] == [
+        [("notice", ("unit-notice",))], [("batch", ("unit-batch",))], [("digest", ("unit-fake",))],
+    ]
+    for leaf in leaves:
+        preview = preview_ticket(leaf, repo="maxharris1/factory")
+        assert preview.ok and [c.owner for c in preview.criteria] == ["review"]
+
+
+def test_shared_limit_under_out_of_scope_reaches_every_split_leaf_brief() -> None:
+    integrating, limit = _shared_limit_example()
+    assert "fake" in integrating and "offline" in limit and "External delivery" in limit
+    parent_body = _parent((*_PREREQUISITES, integrating), (_ORDINARY, limit))
+    leaves, briefs = _leaf_briefs(parent_body)
+    _check_ids_owners_and_proofs(parent_body, leaves)
+    for brief in briefs:
+        assert _brief_exclusions(brief) == [_ORDINARY, limit]
+
+
+def test_limit_only_in_the_integrating_criterion_skips_a_prerequisite_despite_coverage() -> None:
+    integrating, limit = _shared_limit_example()
+    tagged = integrating.replace(" (req:", f" {limit} (req:")
+    parent_body = _parent((*_PREREQUISITES, tagged), (_ORDINARY,))
+    leaves, briefs = _leaf_briefs(parent_body)
+    _check_ids_owners_and_proofs(parent_body, leaves)
+    assert [limit in brief for brief in briefs] == [False, False, True]
+    assert all(_brief_exclusions(brief) == [_ORDINARY] for brief in briefs)
