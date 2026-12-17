@@ -159,6 +159,7 @@ if [ "$mode" = "stop" ]; then
     printf '{{"ok":true,"session_id":"%s","url":"https://claude.ai/code/%s?from=cli&m=0"}}\\n' "$sid" "$sid"
     exit 0
 fi
+printf 'launch\\n' >> "$state/launch_calls.log"
 if [ ! -t 1 ]; then
     echo "Error: --cloud requires an interactive terminal." >&2
     exit 1
@@ -176,6 +177,11 @@ for arg in "$@"; do
     fi
     prev="$arg"
 done
+if [ -f "$state/next_launch_out" ]; then
+    cat "$state/next_launch_out"
+    rm -f "$state/next_launch_out"
+    exit 1
+fi
 if [ -f "$state/next_launch_err" ]; then
     cat "$state/next_launch_err" >&2
     rm -f "$state/next_launch_err"
@@ -15997,3 +16003,158 @@ def test_private_diagnosis_reconstructs_launch_attribution_from_the_worker(tmp_p
         assert canary not in outputs
     assert "sk-ant-synthetic-secret" not in str(lab.logs)
     assert "https://secret.invalid" not in str(lab.logs)
+
+
+def _setup_adapter(tmp_path: Path, source: Path, **config: object) -> ClaudeCloudCliAdapter:
+    adapter = ClaudeCloudCliAdapter(tmp_path, source)
+    adapter._runner.config = replace(adapter._runner.config, **config)
+    return adapter
+
+
+def _setup_lane(environment: str = "full-stack", base_ref: str = "main") -> Lane:
+    from tests.test_qa_claude_cloud import _lane
+
+    return _lane(environment=environment, base_ref=base_ref)
+
+
+def _launch_error(launch: Callable[[], object]) -> LaunchFailed | RunnerOutage:
+    with pytest.raises((LaunchFailed, RunnerOutage)) as caught:
+        launch()
+    return caught.value
+
+
+def _confirmed_setup_failure(case: str, tmp_path: Path, source: Path) -> tuple[LaunchFailed, Path]:
+    from tests.test_qa_claude_cloud import PACKED_TRUST_PROMPT
+
+    adapter = _setup_adapter(tmp_path, source)
+    lane = {
+        "environment-unmapped": _setup_lane(environment="qa-unmapped"),
+        "base-missing": _setup_lane(base_ref="no-such-base"),
+        "workspace-refused": _setup_lane(),
+    }[case]
+    if case == "workspace-refused":
+        (adapter._state / "next_launch_out").write_text(PACKED_TRUST_PROMPT, encoding="utf-8")
+    exc = _launch_error(lambda: adapter.launch(lane))
+    assert isinstance(exc, LaunchFailed)
+    return exc, adapter._state / "launch_calls.log"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("case,failure_class,provider_calls", [
+    ("environment-unmapped", "config", 0),
+    ("base-missing", "checkout", 0),
+    ("workspace-refused", "workspace-refused", 1),
+])
+def test_project_setup_tag_confirmed(
+    tmp_path: Path, _claude_cli_assets: Path, case: str, failure_class: str, provider_calls: int
+) -> None:
+    exc, launch_log = _confirmed_setup_failure(case, tmp_path, _claude_cli_assets)
+
+    assert claude_cloud.project_setup_failure(exc) == claude_cloud.ProjectSetupFailure(case)
+    assert claude_cloud.launch_failure_class(exc) == failure_class
+    calls = launch_log.read_text(encoding="utf-8").splitlines() if launch_log.exists() else []
+    assert len(calls) == provider_calls
+
+
+def _canned_base_fetch(stderr: str) -> Callable[..., subprocess.CompletedProcess[str]]:
+    def run(argv: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "fetch" in argv and any(str(arg).startswith("+refs/heads/") for arg in argv):
+            return subprocess.CompletedProcess(list(argv), 128, "", stderr)
+        return claude_cloud._default_run(argv, **kwargs)
+
+    return run
+
+
+def _ambiguous_launch(case: str, tmp_path: Path, source: Path) -> LaunchFailed | RunnerOutage:
+    from unittest import mock
+
+    from tests.qa_fakes import FakeRunner
+    from tests.test_qa_claude_cloud import (
+        MEASURED_780_TRANSCRIPT, PACKED_TRUST_PROMPT, _FakeTransport, _pool, _reply, _runner, _ssh_runner,
+    )
+
+    def pty_runner(*outputs: subprocess.CompletedProcess[str], **kwargs: Any) -> ClaudeCloudRunner:
+        runner, _ = _runner(tmp_path, source=source, run_pty=mock.Mock(side_effect=list(outputs)), **kwargs)
+        return runner
+
+    def git_runner(stderr: str) -> ClaudeCloudRunner:
+        runner, _ = _runner(tmp_path, source=source, run=_canned_base_fetch(stderr))
+        return runner
+
+    if case == "second-account-refusal":
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b").mkdir()
+        runner = pty_runner(
+            subprocess.CompletedProcess([], 1, "usage limit reached", ""),
+            subprocess.CompletedProcess([], 0, PACKED_TRUST_PROMPT, ""),
+            environments=_pool(acct_a=tmp_path / "a", acct_b=tmp_path / "b"),
+        )
+        return _launch_error(lambda: runner.launch(_setup_lane(environment="qa-pool")))
+    if case == "possible-session-refusal":
+        runner = pty_runner(subprocess.CompletedProcess([], 0, PACKED_TRUST_PROMPT + MEASURED_780_TRANSCRIPT, ""))
+        return _launch_error(lambda: runner.launch(_setup_lane(environment="qa-prod")))
+    if case == "possible-session-reply":
+        reply = _reply("trust_prompt", output=PACKED_TRUST_PROMPT, session_id="session_private")
+        remote = _ssh_runner(tmp_path, _FakeTransport(reply=reply))
+        return _launch_error(lambda: remote.launch(_setup_lane(environment="qa-prod")))
+    if case == "no-reply":
+        runner = pty_runner(subprocess.CompletedProcess([], 0, "", ""))
+        return _launch_error(lambda: runner.launch(_setup_lane(environment="qa-prod")))
+    if case in ("access-denied", "transport", "outage"):
+        stderr = {
+            "access-denied": "fatal: couldn't find remote ref refs/heads/main\n"
+            "remote: Permission to acme/widgets.git denied.\nfatal: The requested URL returned error: 403",
+            "transport": "fatal: couldn't find remote ref refs/heads/main\n"
+            "fatal: unable to access 'https://github.com/acme/widgets/': Could not resolve host: github.com",
+            "outage": "fatal: couldn't find remote ref refs/heads/main\nerror: 503 Service Unavailable",
+        }[case]
+        runner = git_runner(stderr)
+        return _launch_error(lambda: runner.launch(_setup_lane(environment="qa-prod")))
+    if case.startswith("message-text-of-"):
+        tagged, _ = _confirmed_setup_failure(case.removeprefix("message-text-of-"), tmp_path, source)
+        assert claude_cloud.project_setup_failure(tagged) is not None
+        return LaunchFailed(str(tagged))
+    if case == "message-text-fake-runner":
+        fake = FakeRunner("claude-cloud")
+        fake.launch_errors.append(LaunchFailed("fatal: couldn't find remote ref refs/heads/x"))
+        return _launch_error(lambda: fake.launch(_setup_lane()))
+
+    adapter, lane = {
+        "cli-rejected": (_setup_adapter(tmp_path, source), _setup_lane()),
+        "git-missing": (_setup_adapter(tmp_path, source, git_binary=str(tmp_path / "no-git")), _setup_lane()),
+        "mapping-target-malformed": (
+            _setup_adapter(tmp_path, source, environments={"qa-bad": "relative/dir"}), _setup_lane(environment="qa-bad")
+        ),
+        "mapping-table-empty": (_setup_adapter(tmp_path, source, environments={}), _setup_lane()),
+    }[case]
+    if case == "cli-rejected":
+        adapter.launch_errors.append(LaunchFailed("rejected"))
+    return _launch_error(lambda: adapter.launch(lane))
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("case,error,failure_class", [
+    ("second-account-refusal", LaunchFailed, "unknown"),
+    ("possible-session-refusal", LaunchFailed, "unknown"),
+    ("possible-session-reply", LaunchFailed, "unknown"),
+    ("cli-rejected", LaunchFailed, "cli-rejected"),
+    ("no-reply", LaunchFailed, "no-reply"),
+    ("git-missing", LaunchFailed, "checkout"),
+    ("access-denied", LaunchFailed, "checkout"),
+    ("transport", RunnerOutage, "unknown"),
+    ("outage", RunnerOutage, "unknown"),
+    ("mapping-target-malformed", LaunchFailed, "config"),
+    ("mapping-table-empty", LaunchFailed, "config"),
+    ("message-text-of-environment-unmapped", LaunchFailed, "unknown"),
+    ("message-text-of-base-missing", LaunchFailed, "unknown"),
+    ("message-text-of-workspace-refused", LaunchFailed, "unknown"),
+    ("message-text-fake-runner", LaunchFailed, "unknown"),
+])
+def test_project_setup_tag_absent_when_ambiguous(
+    tmp_path: Path, _claude_cli_assets: Path, case: str, error: type[Exception], failure_class: str
+) -> None:
+    exc = _ambiguous_launch(case, tmp_path, _claude_cli_assets)
+
+    assert type(exc) is error
+    assert claude_cloud.launch_failure_class(exc) == failure_class
+    assert claude_cloud.project_setup_failure(exc) is None
