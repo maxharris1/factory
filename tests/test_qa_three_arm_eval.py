@@ -1322,6 +1322,23 @@ def test_coverage_stays_bounded_at_extreme_inputs(shares, target):
         assert three_arm.joint_assignment_coverage(volume - 1, plan.tickets_per_arm, shares_in_order) < target
 
 
+def test_coverage_normalizes_shares_that_sum_just_short_of_one():
+    from fractions import Fraction
+    shares = {"claude": 0.998383329, "cursor": 0.000808335, "gemini": 0.000808335}
+    criteria = _synthetic_criteria(target_shares=shares, ticket_budget_per_arm=None, mean_cluster_size=400)
+    in_order = tuple(shares.values())
+
+    plan = three_arm.plan_budget(criteria, 0.95)
+
+    assert plan.tickets_per_arm == 1
+    assert plan.assignment_coverage.target_shares == shares
+    assert plan.assignment_coverage.total_tickets_for_coverage_target == 4547
+    assert three_arm.exact_joint_assignment_coverage(4546, 1, in_order) < Fraction(95, 100)
+    assert three_arm.exact_joint_assignment_coverage(4547, 1, in_order) >= Fraction(95, 100)
+    assert three_arm.joint_assignment_coverage(4546, 1, in_order) < 0.95
+    assert three_arm.joint_assignment_coverage(4547, 1, in_order) >= 0.95
+
+
 def test_neither_a_forecast_nor_extra_tickets_can_satisfy_an_arm_below_its_minimum():
     raw = _powered_cohort()
     criteria = three_arm.criteria_from_mapping(raw["criteria"])

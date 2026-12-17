@@ -653,12 +653,13 @@ def _binomial_pmf(n: int, x: int, p: float) -> float:
 
 
 def joint_assignment_coverage(total: int, per_arm: int, shares: Sequence[float]) -> float | None:
-    """P(every arm gets >= per_arm of `total` independent draws at `shares`); None beyond the enumeration limit."""
+    """P(every arm gets >= per_arm of `total` independent draws at `shares`, normalized); None beyond the enumeration limit."""
     if total > MAX_ENUMERATED_TICKETS:
         return None
     if total < 3 * per_arm:
         return 0.0
     largest, second, third = sorted(shares, reverse=True)
+    largest /= math.fsum(shares)
     q = second / (second + third)
     both_reach_by_draws = [0.0] * (2 * per_arm)
     for draws in range(2 * per_arm - 1, total - per_arm):
