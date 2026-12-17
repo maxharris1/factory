@@ -66,8 +66,11 @@ fresh render no longer fits. Cursor lanes keep their receipts. See the
 `launch-failed:` gap once under its runner, excluding oversized briefs.
 The [attempt record](../lib/qa_lane_progress.py) distinguishes configuration,
 checkout and workspace trust refusals before submission from CLI rejections
-and unreadable replies after a possible submission. Missing or conflicting
-evidence counts as `unknown`. An accepted lane that later times out stays in
+and unreadable replies after a possible submission. A trust prompt confirms
+non-submission only on the first account tried. After a usage limit, or when a
+pooled reply omits the account history, the [runner](../lib/qa_runners/claude_cloud.py)
+counts the prompt as `unknown`. Missing or conflicting evidence also counts
+as `unknown`. An accepted lane that later times out stays in
 the timeout counts. These classes describe the current call only. A missing
 reply cannot establish that a retry is safe. The [helper replay test](../tests/test_qa_claude_cloud.py)
 shows how a lost reply can hide a recorded session.
