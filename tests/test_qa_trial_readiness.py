@@ -33,7 +33,7 @@ from lib.qa_trial_readiness import (
     WorkspacePaths,
     safe_reason,
 )
-from lib.qa_trial_limits import MAX_BUNDLE_BYTES, MAX_RESULT_BYTES
+from lib.qa_trial_limits import CLEAN_PAIR, MAX_BUNDLE_BYTES, MAX_RESULT_BYTES, NEON_PAIR, TrialPair
 from lib.redact import redact
 
 ALL_DATACLASSES = (
@@ -185,6 +185,7 @@ def test_dataclass_defaults_grant_no_authority() -> None:
         fixture_digest=None,
         providers=(),
         refusals=(),
+        pair="claude-cursor-clean-v1",
     )
     assert TrialLimits() == TrialLimits(timeout_seconds=1800, result_bytes=1048576, bundle_bytes=524288000)
 
@@ -3050,3 +3051,132 @@ def test_readiness_doc_lists_every_refusal_code() -> None:
     names = {"render_readiness", "check_pair_readiness", "blinded_arm_payload", "assert_blinded_payload"}
     for name in readiness.REFUSAL_CODES | names | AUTHORITY_FIELDS:
         assert f"`{name}`" in doc
+
+
+GEMINI = "gemini-trial"
+NEON = NEON_PAIR.providers
+
+
+def neon_receipts(**changes) -> dict[str, ArmReadinessReceipt]:
+    return {provider: live_receipt(provider, **changes.get(provider, {})) for provider in NEON}
+
+
+@pytest.mark.parametrize(
+    ("receipts", "kwargs", "expected"),
+    [
+        ({CLAUDE: live_receipt(CLAUDE)}, {}, [("missing_field", "receipts", GEMINI)]),
+        ({GEMINI: live_receipt(GEMINI)}, {}, [("missing_field", "receipts", CLAUDE)]),
+        (neon_receipts(**{GEMINI: {"service_ready": False}}), {}, [("unhealthy_check", "service_ready", GEMINI)]),
+        (
+            {CLAUDE: live_receipt(CLAUDE), CURSOR: live_receipt(CURSOR)},
+            {},
+            [("invalid_provider", "receipts", CURSOR), ("missing_field", "receipts", GEMINI)],
+        ),
+        (neon_receipts(**{GEMINI: {"fixture_digest": "e" * 64}}), {}, [("field_mismatch", "fixture_digest", "pair")]),
+        (
+            neon_receipts(),
+            {"pair": CLEAN_PAIR},
+            [("invalid_provider", "receipts", GEMINI), ("missing_field", "receipts", CURSOR)],
+        ),
+        (neon_receipts(), {"pair": TrialPair("claude-gemini-neon-clean-v2", NEON)}, [("invalid_field", "pair", "pair")]),
+        (neon_receipts(), {"pair": TrialPair(CLEAN_PAIR.pair_id, NEON)}, [("invalid_field", "pair", "pair")]),
+        (neon_receipts(), {"pair": NEON_PAIR.pair_id}, [("invalid_field", "pair", "pair")]),
+        (neon_receipts(), {"expected_providers": PROVIDERS}, [("invalid_field", "expected_providers", "pair")]),
+    ],
+    ids=[
+        "missing-gemini",
+        "missing-claude",
+        "unhealthy-gemini",
+        "cursor-in-gemini-slot",
+        "fixture-digest-mismatch",
+        "clean-pair-default",
+        "unregistered-pair",
+        "forged-pair",
+        "pair-id-string",
+        "clean-providers-under-neon",
+    ],
+)
+def test_neon_pair_readiness_requires_both_neon_receipts(receipts, kwargs, expected) -> None:
+    kwargs.setdefault("pair", NEON_PAIR)
+    report = check(receipts, **kwargs)
+
+    assert (report.capable, report.live_qualified, report.revision, report.fixture_digest) == (False, False, None, None)
+    assert report.refusals == tuple(refusal(*item) for item in expected)
+    readiness.render_readiness(report)
+
+
+def test_neon_pair_qualifies_with_both_live_receipts() -> None:
+    report = check(list(neon_receipts().values()), pair=NEON_PAIR)
+
+    assert (report.capable, report.live_qualified, report.refusals) == (True, True, ())
+    assert (report.providers, report.pair) == (NEON, "claude-gemini-neon-clean-v1")
+    rendered = _assert_safe_render(readiness.render_readiness(report))
+    assert rendered["pair"] == "claude-gemini-neon-clean-v1"
+    assert rendered["providers"] == list(NEON)
+    assert (rendered["pair_enabled"], rendered["launch_allowed"], rendered["default_launches"]) == (False, False, 0)
+    assert check(neon_receipts(), pair=NEON_PAIR, expected_providers=(GEMINI, CLAUDE)).providers == (GEMINI, CLAUDE)
+
+
+def _neon_capable_report() -> PairReadinessReport:
+    report = check(neon_receipts(), pair=NEON_PAIR)
+    assert report.capable is True
+    return report
+
+
+_UNREGISTERED_PAIR_REPORTS = {
+    "cursor-and-gemini": lambda: replace(_refused_report(), providers=(CURSOR, GEMINI)),
+    "clean-tag-neon-providers": lambda: replace(_neon_capable_report(), pair=CLEAN_PAIR.pair_id),
+    "clean-tag-gemini-refused": lambda: replace(_refused_report(), providers=(GEMINI,)),
+    "neon-tag-clean-providers": lambda: replace(_capable_report("live"), pair=NEON_PAIR.pair_id),
+    "neon-capable-missing-arm": lambda: replace(_neon_capable_report(), providers=(CLAUDE,)),
+    "unknown-pair": lambda: replace(_refused_report(), pair=_TOKEN),
+    "v2-pair": lambda: replace(_neon_capable_report(), pair="claude-gemini-neon-clean-v2"),
+    "non-str-pair": lambda: replace(_capable_report("live"), pair=NEON_PAIR),
+    "str-subclass-pair": lambda: replace(_capable_report("live"), pair=_echoing_str(_TOKEN, CLEAN_PAIR.pair_id)),
+}
+
+
+@pytest.mark.parametrize("build", _UNREGISTERED_PAIR_REPORTS.values(), ids=_UNREGISTERED_PAIR_REPORTS.keys())
+def test_readiness_report_providers_match_one_registered_pair(build) -> None:
+    _assert_unsafe_without_echo(build())
+
+
+def test_refused_neon_report_renders_its_pair() -> None:
+    report = replace(_refused_report(), providers=(GEMINI,), pair=NEON_PAIR.pair_id)
+    assert _assert_safe_render(readiness.render_readiness(report))["pair"] == NEON_PAIR.pair_id
+
+
+_CLEAN_LIVE_RENDER = (
+    '{"capable":true,"default_launches":0,"fixture_digest":"cccccccccccccccc:cccccccccccccccc:cccccccccccccccc:'
+    'cccccccccccccccc","gate_effect":"none","launch_allowed":false,"live_qualified":true,"pair_enabled":false,'
+    '"providers":["claude-cloud","cursor-cloud"],"refusals":[],"revision":"bbbbbbbb:bbbbbbbb:bbbbbbbb:bbbbbbbb:'
+    'bbbbbbbb","target":"live"}'
+)
+_CLEAN_FIXTURE_RENDER = (
+    '{"capable":true,"default_launches":0,"fixture_digest":"cccccccccccccccc:cccccccccccccccc:cccccccccccccccc:'
+    'cccccccccccccccc","gate_effect":"none","launch_allowed":false,"live_qualified":false,"pair_enabled":false,'
+    '"providers":["claude-cloud","cursor-cloud"],"refusals":[],"revision":"bbbbbbbb:bbbbbbbb:bbbbbbbb:bbbbbbbb:'
+    'bbbbbbbb","target":"fixture"}'
+)
+_CLEAN_REFUSED_RENDER = (
+    '{"capable":false,"default_launches":0,"fixture_digest":null,"gate_effect":"none","launch_allowed":false,'
+    '"live_qualified":false,"pair_enabled":false,"providers":["claude-cloud"],"refusals":[{"code":"missing_field",'
+    '"field":"receipts","provider":"cursor-cloud","reason":"cursor-cloud: receipts is missing"}],"revision":null,'
+    '"target":"live"}'
+)
+
+
+@pytest.mark.parametrize(
+    ("receipts", "target", "expected"),
+    [
+        (lambda: [live_receipt(p) for p in PROVIDERS], "live", _CLEAN_LIVE_RENDER),
+        (fixture_pair, "fixture", _CLEAN_FIXTURE_RENDER),
+        (lambda: {CLAUDE: live_receipt(CLAUDE)}, "live", _CLEAN_REFUSED_RENDER),
+    ],
+    ids=["capable-live", "capable-fixture", "refused"],
+)
+def test_original_readiness_render_unchanged(receipts, target, expected) -> None:
+    report = check(receipts(), target=target)
+
+    assert report == check(receipts(), target=target, pair=CLEAN_PAIR)
+    assert readiness.render_readiness(report) == expected

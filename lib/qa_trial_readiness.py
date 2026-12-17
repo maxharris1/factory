@@ -39,7 +39,15 @@ from lib.qa_evidence import EvidenceRefused
 from lib.qa_fixture_db import FixtureRefused
 from lib.qa_observations import Observations, ProbeJob
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, StorageError, lane_prefix
-from lib.qa_trial_limits import MAX_ARM_TIMEOUT_SECONDS, MAX_BUNDLE_BYTES, MAX_RESULT_BYTES, TRIAL_PROVIDERS
+from lib.qa_trial_limits import (
+    CLEAN_PAIR,
+    MAX_ARM_TIMEOUT_SECONDS,
+    MAX_BUNDLE_BYTES,
+    MAX_RESULT_BYTES,
+    TRIAL_PAIRS,
+    TRIAL_PROVIDERS,
+    TrialPair,
+)
 from lib.redact import redact
 
 MAX_TIMEOUT_SECONDS: int = MAX_ARM_TIMEOUT_SECONDS
@@ -176,6 +184,7 @@ class PairReadinessReport:
     fixture_digest: str | None = None
     providers: tuple[str, ...] = ()
     refusals: tuple[ReadinessRefusal, ...] = ()
+    pair: str = CLEAN_PAIR.pair_id
 
 
 _TEMPLATES: Mapping[str, str] = MappingProxyType(
@@ -221,6 +230,7 @@ _KNOWN_FIELDS: frozenset[str] = frozenset(
         "max_age_seconds",
         "target",
         "expected_providers",
+        "pair",
         "env",
         "queue_db",
         "payload",
@@ -238,7 +248,9 @@ _CROSS_ARM_FIELDS: tuple[str, ...] = (
     "doctor",
     *(f"env_manifest.{key}" for key in COMPARABLE_RECEIPT_KEYS),
 )
-_KNOWN_PROVIDERS: tuple[str, ...] = (*QA_RUNNERS, "pair")
+_KNOWN_PROVIDERS: tuple[str, ...] = tuple(
+    dict.fromkeys((*QA_RUNNERS, *(p for pair in TRIAL_PAIRS.values() for p in pair.providers), "pair"))
+)
 _HOME_PATH = re.compile(r"/(?:Users|home|root)/|~/")
 _GROUPED_SHA1 = re.compile(r"[0-9a-f]{8}(?::[0-9a-f]{8}){4}")
 _GROUPED_SHA256 = re.compile(r"[0-9a-f]{16}(?::[0-9a-f]{16}){3}")
@@ -607,7 +619,11 @@ def _check_paths(paths: WorkspacePaths, provider: str, production: _ProductionSc
 
 
 def _top_level_refusal(
-    target: object, now: object, max_age_seconds: object, expected_providers: object
+    target: object,
+    now: object,
+    max_age_seconds: object,
+    pair: TrialPair | None,
+    expected_providers: object,
 ) -> ReadinessRefusal | None:
     if not isinstance(target, str) or target not in VALID_TARGETS:
         return _refusal("invalid_field", "target", "pair")
@@ -615,11 +631,13 @@ def _top_level_refusal(
         return _refusal("invalid_field", "now", "pair")
     if not _finite(max_age_seconds) or max_age_seconds < 0:
         return _refusal("invalid_field", "max_age_seconds", "pair")
+    if pair is None:
+        return _refusal("invalid_field", "pair", "pair")
     if (
         not isinstance(expected_providers, tuple)
-        or len(expected_providers) != len(TRIAL_PROVIDERS)
+        or len(expected_providers) != len(pair.providers)
         or not all(isinstance(provider, str) for provider in expected_providers)
-        or sorted(expected_providers) != sorted(TRIAL_PROVIDERS)
+        or sorted(expected_providers) != sorted(pair.providers)
     ):
         return _refusal("invalid_field", "expected_providers", "pair")
     return None
@@ -872,18 +890,23 @@ def check_pair_readiness(
     now: float,
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     target: str = "live",
-    expected_providers: tuple[str, ...] = TRIAL_PROVIDERS,
+    pair: TrialPair = CLEAN_PAIR,
+    expected_providers: tuple[str, ...] | None = None,
     env: Mapping[str, str] | None = None,
     queue_db: Path | None = None,
 ) -> PairReadinessReport:
-    top_level = _top_level_refusal(target, now, max_age_seconds, expected_providers)
+    registered = pair if type(pair) is TrialPair and pair in TRIAL_PAIRS.values() else None
+    pair_id = registered.pair_id if registered else CLEAN_PAIR.pair_id
+    if expected_providers is None and registered:
+        expected_providers = registered.providers
+    top_level = _top_level_refusal(target, now, max_age_seconds, registered, expected_providers)
     if top_level is not None:
         valid_target = top_level.field != "target"
-        return PairReadinessReport(target=target if valid_target else "live", refusals=(top_level,))
+        return PairReadinessReport(target=target if valid_target else "live", refusals=(top_level,), pair=pair_id)
 
     production = _production_scope(env, queue_db)
     if isinstance(production, ReadinessRefusal):
-        return PairReadinessReport(target=target, refusals=(production,))
+        return PairReadinessReport(target=target, refusals=(production,), pair=pair_id)
 
     bound, refusals = _bind_receipts(receipts, expected_providers)
     providers = tuple(provider for provider in expected_providers if provider in bound)
@@ -907,6 +930,7 @@ def check_pair_readiness(
         fixture_digest=arms[0].fixture_digest if capable else None,
         providers=providers,
         refusals=tuple(refusals),
+        pair=pair_id,
     )
 
 
@@ -924,8 +948,10 @@ def _consistent_report(report: PairReadinessReport) -> bool:
         and type(report.target) is str
         and report.target in VALID_TARGETS
         and report.live_qualified == (capable and report.target == "live")
+        and type(report.pair) is str
+        and report.pair in TRIAL_PAIRS
         and type(providers) is tuple
-        and all(type(provider) is str and provider in TRIAL_PROVIDERS for provider in providers)
+        and all(type(provider) is str and provider in TRIAL_PAIRS[report.pair].providers for provider in providers)
         and len(set(providers)) == len(providers)
         and type(refusals) is tuple
         and all(type(item) is ReadinessRefusal for item in refusals)
@@ -933,7 +959,7 @@ def _consistent_report(report: PairReadinessReport) -> bool:
     ):
         return False
     if capable:
-        return sorted(providers) == sorted(TRIAL_PROVIDERS)
+        return sorted(providers) == sorted(TRIAL_PAIRS[report.pair].providers)
     return report.revision is None and report.fixture_digest is None
 
 
@@ -958,7 +984,10 @@ def render_readiness(report: object) -> str:
                 for item in report.refusals
             ),
         )
-        out = json.dumps(dataclasses.asdict(rendered), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        fields = dataclasses.asdict(rendered)
+        if report.pair == CLEAN_PAIR.pair_id:
+            del fields["pair"]
+        out = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (ValueError, TypeError):
         raise ValueError("unsafe readiness report") from None
     if redact(out) != out or _PRIVATE_PATH.search(out) or _UNGROUPED_HEX.search(out):
