@@ -104,3 +104,94 @@ all six controls and the local browser check pass, the result remains
 actual cloud session on the pinned revision, measured cost with coverage,
 and evidence that enough time remained for handover after investigation
 and reset. Local timings and simulated launches cannot establish those facts.
+
+## First ten eligible attempts
+
+`factory.md` turns the pilot on for `dashboard-qa-run` only. Its `qa:` block
+gains one held hunk: `qa.exploration` (journeys `[dashboard-qa-run]`, 2
+minutes, 3 actions) and `qa.fixtures.load`:
+
+```bash
+python3 scripts/qa_dashboard_reset.py reset --root /tmp/factory-qa-lane/run --lane lane-1 --run-id dashboard-qa-run
+```
+
+The runtime records that command as the reset label. The isolated restore
+itself is the `qa_fixture_db` snapshot and restore. Gate, hold, runner order,
+allocation, routing budget, timeout and lanes stay as they were.
+[The config tests](../../tests/test_factory_qa_pilot.py) pin this.
+
+### Before activation
+
+Max approves the exact revision through the `factory.md` hold. Before the
+merge, the PR shows these outputs at that revision: the strict config load,
+`bin/orch check-config`, `tests/test_factory_qa_pilot.py` and the
+`-m 'not browser'` rehearsal above. Do not merge the hunk without them.
+
+Two effects reach beyond QA lanes. Ticket checks stop raising the two
+"no loader" `missing-fixture-info` advisories for this repository. `orch qa
+smoke` runs the command as its seed step, and the command exits 2 because
+nothing has claimed the lane root.
+
+### What counts
+
+An eligible attempt is a QA job whose payload carries `exploration`, on the
+primary arm's head lane, attempt 1. Count the first ten eligible attempts
+after the merge. They are a feasibility sample only: they show whether the
+pilot is offered, skipped or run and whether handover survives. They make no
+benefit claim, and a rehearsal result never stands in for a live one.
+
+A replacement lane, a base check and a regression lane never count. A head
+branched before activation reads its own `factory.md` and records
+`declined: exploration not enabled`. Record it as a skip.
+
+### What to record per attempt
+
+The Ticket page does not show the exploration stage. Read each attempt from
+the run detail JSON at `GET /api/qa/runs/<run_id>` (`read_qa_run_detail`):
+`stage` and `stage_reason` from `evidence.exploratory.lanes[]`, and the
+runner from the top-level `lanes[]` entry with the same `lane_no`. Add the
+advisory line in the posted `kind=qa` comment. Classify its exposure with
+`scripts/verification_pilot.py`.
+
+| Field | Record |
+| --- | --- |
+| Runner | `claude-cloud` or `cursor-cloud`, as the lane ran it. Record both runner identities only when each occurs naturally. Never force a fallback. A runner not observed stays pending. |
+| Skipped reason | The exact `stage_reason`. On today's lane expect `declined: fixture reset is not measured`. Others include `declined: exploration not enabled`, `declined: too little lane time for the budget and Hand-over`, `replacement lane does not repeat exploration` and `no post-boot receipt`. |
+| Lost handover | Whether the lane reached Hand-over after an offer. Record each lost handover, with the lane's timeout. |
+| Counterexample | A finding counts as a verified counterexample only after a replay on the same head reproduces it. A replay on a moved head reports `stale measurement (revision)` and does not count. |
+
+Until the lane creates a measured fixture database, expect every attempt to
+end `declined: fixture reset is not measured`. No live probe runs, so probe
+observations stay pending. Fixing that needs a change to
+`deploy/qa-dashboard-lane.py`, which is a follow-up.
+
+### Stop immediately
+
+Stop immediately and open the rollback for Max on any of these:
+
+- A cross-lane effect: `stale measurement (lane, owner)`, an artifact outside
+  `exploration/`, or another lane's required result changing.
+- Required-proof drift: `required proof changed during exploration`, or a
+  required verdict that differs from a run without the pilot.
+- Loss of handover reserve: stage `executed` with stage_reason
+  `reset unconfirmed` (`reset_confirmed: false`, and `reset unconfirmed` in
+  the `kind=qa` advisory line), or a lane timing out after an offer. A
+  reserve that is already gone before probes start shows as
+  `declined: too little lane time for the budget and Hand-over`: the pilot
+  kept the reserve by not starting, so record it as a skip. The runtime's
+  internal reset-skip details are not persisted, so do not wait for them.
+
+Attempts after a stop do not count toward the sample.
+
+### Rollback
+
+The rollback is one step: revert the commit that added the hunk, through the
+same hold. That removes both `qa.exploration` and `qa.fixtures.load` and
+restores the pre-pilot config, including the ticket-check and smoke effects.
+New offers stop once the revert reaches `main`. The disabled path then gives
+the same jobs, briefs and required results as before the pilot.
+
+### Status
+
+Report the sample as `n of 10` eligible attempts with each field above. Keep
+missing live observations pending. Never fill one in from the rehearsal.
