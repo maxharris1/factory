@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import os
 import re
 import socket
 import urllib.request
@@ -1869,3 +1870,79 @@ def test_two_arm_cross_isolation(tmp_path: Path, mutated: str) -> None:
     assert qa_fixture_db.snapshot_aggregate(handles[mutated]) == baseline
     assert qa_fixture_db.aggregate(handles[peer]) == peer_aggregate
     assert workspace_files(peer) == peer_files
+
+
+def test_cross_arm_workspace_nested_through_intermediate_symlink(tmp_path: Path) -> None:
+    a = _demonstrate(CLAUDE, tmp_path)
+    a_root = Path(a.paths.workspace_root)
+    (tmp_path / "external").mkdir()
+    (tmp_path / "alias").symlink_to(a_root)
+    (a_root / "out").symlink_to(tmp_path / "external")
+    b = _demonstrate(CURSOR, tmp_path / "alias/out")
+    assert Path(b.paths.workspace_root).samefile(a_root / "out" / Path(b.paths.workspace_root).name)
+
+    report = check({CLAUDE: a, CURSOR: b}, target="fixture")
+
+    assert report.capable is False
+    assert refusal("shared_workspace", "paths.workspace_root", CLAUDE) in report.refusals
+    assert refusal("shared_workspace", "paths.workspace_root", CURSOR) in report.refusals
+
+
+def test_cross_arm_workspace_beside_peer_through_symlink_passes(tmp_path: Path) -> None:
+    a = _demonstrate(CLAUDE, tmp_path / "a")
+    (tmp_path / "external").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "external")
+    b = _demonstrate(CURSOR, tmp_path / "alias")
+
+    report = check({CLAUDE: a, CURSOR: b}, target="fixture")
+
+    assert report.capable is True
+    assert report.refusals == ()
+
+
+def _case_insensitive_stat(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    real_stat = readiness.os.stat
+    folded = str(root).casefold()
+
+    def stat(path, *args, **kwargs):
+        text = os.fspath(path)
+        if text.casefold() == folded or text.casefold().startswith(folded + os.sep):
+            text = str(root) + text[len(folded) :]
+        return real_stat(text, *args, **kwargs)
+
+    monkeypatch.setattr(readiness.os, "stat", stat)
+
+
+@pytest.mark.parametrize(
+    "field, code",
+    [("workspace_root", "shared_workspace"), ("evidence_root", "reused_evidence_root")],
+)
+@pytest.mark.parametrize("suffix", ["", "/inner"])
+def test_cross_arm_case_alias_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, code: str, suffix: str
+) -> None:
+    root = tmp_path / "CaseRoot"
+    root.mkdir()
+    _case_insensitive_stat(monkeypatch, root)
+    pair = fixture_pair()
+    pair[CLAUDE] = _replace_nested(pair[CLAUDE], f"paths.{field}", str(root))
+    pair[CURSOR] = _replace_nested(pair[CURSOR], f"paths.{field}", str(tmp_path / "caseroot") + suffix)
+
+    report = check(pair, target="fixture")
+
+    assert report.capable is False
+    assert report.refusals == _shared(field, code)
+
+
+def test_cross_arm_distinct_existing_roots_pass_identity_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "CaseRoot"
+    root.mkdir()
+    (tmp_path / "other").mkdir()
+    _case_insensitive_stat(monkeypatch, root)
+    pair = fixture_pair()
+    pair[CLAUDE] = _replace_nested(pair[CLAUDE], "paths.workspace_root", str(root))
+    pair[CURSOR] = _replace_nested(pair[CURSOR], "paths.workspace_root", str(tmp_path / "other"))
+
+    report = check(pair, target="fixture")
+
+    assert report.capable is True

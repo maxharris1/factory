@@ -446,8 +446,21 @@ def _is_production_path(paths: _PathPair, production: _ProductionScope) -> bool:
         return True
 
 
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return info.st_dev, info.st_ino
+
+
 def _encloses_or_equals(outer: _PathPair, inner: _PathPair) -> bool:
-    return any(child.is_relative_to(parent) for parent in outer for child in inner)
+    if any(child.is_relative_to(parent) for parent in outer for child in inner):
+        return True
+    outer_ids = {identity for identity in map(_identity, outer) if identity is not None}
+    return bool(outer_ids) and any(
+        _identity(ancestor) in outer_ids for child in inner for ancestor in (child, *child.parents)
+    )
 
 
 _ROOTS: tuple[str, ...] = ("workspace_root", "datastore_root", "evidence_root")
