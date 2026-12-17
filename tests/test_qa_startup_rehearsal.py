@@ -430,6 +430,50 @@ def test_checkout_that_ends_at_the_cutoff_leaves_no_checkout_receipt(tmp_path, m
     assert not (spec.worktree_dir / "launches").exists()
 
 
+MANY_OUTPUTS = tuple(f"{i:04}.out" for i in range(8192))
+
+
+def many_ignored_outputs(tmp_path):
+    target = make_repo(tmp_path)
+    assert run_candidate_startup(boot_spec(tmp_path, {}, target, boot=HARD_LINKED_OUTPUT_BOOT)).status == "READY"
+    exclude = Path(git(tmp_path / "clone", "rev-parse", "--path-format=absolute", "--git-common-dir")) / "info" / "exclude"
+    with exclude.open("a") as f:
+        f.write("/*.out\n")
+    tree = tmp_path / "worktree"
+    for name in MANY_OUTPUTS:
+        os.link(tree / "built" / "0", tree / name)
+    return target
+
+
+def test_thousands_of_declared_ignored_outputs_reuse_within_one_second_budget(tmp_path):
+    target = many_ignored_outputs(tmp_path)
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = boot_spec(tmp_path, collector, target, outputs=["built", *MANY_OUTPUTS], doctor=["true"])
+        start = time.monotonic()
+        result = run_candidate_startup(replace(spec, deadline_epoch=budget_deadline(1)))
+        assert time.monotonic() - start < 1
+        assert result.status == "READY" and result.reused
+        assert [r.phase for r in collector.observed() if r.accepted] == list(FULL)
+
+
+def test_ignored_entry_classification_past_the_budget_blocks_setup_without_a_checkout_receipt(tmp_path, monkeypatch):
+    target = many_ignored_outputs(tmp_path)
+    classify = rehearsal._lane_output
+
+    def slow_classify(*args):
+        time.sleep(0.001)
+        return classify(*args)
+
+    monkeypatch.setattr(rehearsal, "_lane_output", slow_classify)
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = boot_spec(tmp_path, collector, target, outputs=["built", *MANY_OUTPUTS], boot="echo $$ >> launches")
+        start = time.monotonic()
+        result = run_candidate_startup(replace(spec, deadline_epoch=budget_deadline(1)))
+        assert time.monotonic() - start < 2
+        assert_blocked_without_checkout_receipt(result, collector, spec, target)
+    assert not (spec.worktree_dir / "launches").exists()
+
+
 @pytest.mark.parametrize("outputs", [["/built"],["built/"], ["."], [".."], ["built/../version"], [".git"], [""], "built", [1]])
 def test_spec_rejects_lane_outputs_that_are_not_normalized_relative_paths(tmp_path, outputs):
     with pytest.raises(ValueError):
