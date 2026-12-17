@@ -66,8 +66,8 @@ from lib.qa_evidence import (
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
 from lib.qa_lane_progress import (
-    BRIEF_REFUSED, Attempt, ClosingStatus, LaneProgress, LaunchFailureClass, Milestone, ProgressRecorder, StopReply,
-    diagnose,
+    BRIEF_REFUSED, POLL_MISSED, Attempt, ClosingStatus, LaneProgress, LaunchFailureClass, Milestone, ProgressRecorder,
+    ReadTally, StopReply, diagnose,
 )
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
@@ -2844,6 +2844,7 @@ class QaWorker:
         self, row: LaneRow, storage: Storage, keys: _LiveKeys, reached: Milestone | None, *,
         include_checkpoints: bool = True, seed_activity: bool = True,
         seen: Callable[[Milestone], None] | None = None, settled: set[str] | None = None,
+        tally: ReadTally | None = None,
     ) -> _LiveResult:
         sids, pairs, startup = keys
         failed = False
@@ -2854,13 +2855,19 @@ class QaWorker:
                 except (StorageError, ValueError):
                     data = None
                 if data is None:
+                    if tally is not None:
+                        tally.fetch_failed += 1
                     failed = True
                     continue
                 valid = _checkpoint_note(data, sids, sid) is not None if kind == "json" else _png_ok(data)
                 if valid:
+                    if tally is not None:
+                        tally.receipts += 1
                     return [Milestone.CHECKPOINT], False
+                if tally is not None:
+                    tally.rejected += 1
         milestones, startup_failed = _startup_milestones(
-            row, storage, startup, reached, settled, seed_activity=seed_activity, seen=seen,
+            row, storage, startup, reached, settled, seed_activity=seed_activity, seen=seen, tally=tally,
         )
         return milestones, failed or startup_failed
 
@@ -2927,14 +2934,15 @@ class QaWorker:
             self._drain(LaneRow.of(item), item["repo"], item["activity_polls"])
 
     def _miss_poll(self, stage: str, exc: Exception, unobserved: list[LaneRow]) -> None:
+        now = self.queue.now()
         attempts = {row.lane_id: row for row in unobserved}
         for row in attempts.values():
+            self._note_read(row, POLL_MISSED, now)
             self._progress(row, unavailable=True)
         if self._poll_gap is not None:
             since, missed = self._poll_gap
             self._poll_gap = (since, missed + 1)
             return
-        now = self.queue.now()
         self._poll_gap = (now, 1)
         failure = " ".join(filter(None, (type(exc).__name__, getattr(exc, "sqlite_errorname", None))))
         scope = f"{len(attempts)} attempt{'s' * (len(attempts) != 1)}" if attempts else "attempt unknown"
@@ -3060,21 +3068,38 @@ class QaWorker:
         except Exception:
             return None
 
+    def _note_read(self, row: LaneRow, read: ReadTally | Literal["poll-missed"], at: float) -> None:
+        recorder = self.progress
+        if not self._progress_only() or row.runner == LOCAL_DOCKER_RUNNER or not isinstance(recorder, ProgressRecorder):
+            return
+        with self._progress_lock:
+            try:
+                attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+                recorder.fold_observation(attempt, at, read)
+            except Exception as exc:
+                self._note_progress_error(row, exc)
+
     def _poll_progress(self, row: LaneRow, repo: str) -> bool:
         reached = self._reached(row)
         if reached is not None and reached >= Milestone.CHECKPOINT:
             return True
         keys = None
+        tally = ReadTally()
         try:
             storage = self.storage(repo)
             keys = _live_keys(row, repo, storage)
+            tally.listed = True
             milestones, failed = self._live_milestones(
                 row, storage, keys, reached, seed_activity=row.state in OPEN,
-                settled=self._settled_startup.setdefault(row.lane_id, set()),
+                settled=self._settled_startup.setdefault(row.lane_id, set()), tally=tally,
             )
         except Exception:
+            if tally.listed:
+                tally.fetch_failed += 1
             milestones, failed = [], True
-        self._record_read(row, repo, milestones, failed, keys)
+        seen_at = self.queue.now()
+        self._note_read(row, tally, seen_at)
+        self._record_read(row, repo, milestones, failed, keys, seen_at)
         if failed:
             self._note(row, "checkpoints unavailable")
             return row.state not in OPEN
@@ -4231,7 +4256,7 @@ def _oversized_fetch(exc: Exception, key: str, cap: int) -> bool:
 
 def _startup_milestones(
     row: LaneRow, storage: Storage, keys: Mapping[str, str], reached: Milestone | None, settled: set[str] | None = None,
-    *, seed_activity: bool = True, seen: Callable[[Milestone], None] | None = None,
+    *, seed_activity: bool = True, seen: Callable[[Milestone], None] | None = None, tally: ReadTally | None = None,
 ) -> _LiveResult:
     highest = None
     failed = False
@@ -4248,11 +4273,15 @@ def _startup_milestones(
             data = _fetch(storage, key, STARTUP_RECEIPT_CAP)
         except (StorageError, ValueError) as exc:
             if _oversized_fetch(exc, key, STARTUP_RECEIPT_CAP):
+                if tally is not None:
+                    tally.rejected += 1
                 if settled is not None:
                     settled.add(key)
                 continue
             data = None
         if data is None:
+            if tally is not None:
+                tally.fetch_failed += 1
             failed = True
             continue
         milestone = _startup_receipt(data, row, phase)
@@ -4260,10 +4289,14 @@ def _startup_milestones(
         if settled is not None and not awaiting_boot:
             settled.add(key)
         if milestone:
+            if tally is not None:
+                tally.receipts += 1
             highest = milestone
             failed = False
             if seen is not None:
                 seen(milestone)
+        elif tally is not None:
+            tally.rejected += 1
     if highest is None:
         return [], failed
     if not seed_activity or (reached is not None and reached >= Milestone.FIRST_ACTIVITY):
