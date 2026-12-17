@@ -8,7 +8,7 @@ import pytest
 from lib.qa_lane_progress import Attempt, Milestone, ProviderState, ReadTally, StopReply
 from lib.qa_stage_budget import parse_policy
 from lib.qa_stage_clock import Observation, StageKey
-from lib.qa_stage_replay import ReplaySpec, replay
+from lib.qa_stage_replay import HeldOutcome, ReplaySpec, reconcile, replay
 
 M = Milestone
 PROJECT = "Owner/Project"
@@ -172,3 +172,127 @@ def test_a_terminal_milestone_ends_the_attempt_for_both_rules(terminal):
 
     assert replay(SPEC, ended, ROLES, ticks(*range(0, 901, 60))).warnings == ()
     assert warnings(replay(SPEC, still_booting, ROLES, ticks(*range(0, 901, 60))))[-1] == ("fixed", LANE, 420, 420)
+
+
+FULL = parse_policy({
+    "name": "experimental",
+    "version": 1,
+    "entries": [{
+        "project": PROJECT, "provider": "claude-cloud", "stage": stage, "lane_role": "head", "stratum": "first",
+        "shadow_seconds": seconds,
+    } for stage, seconds in ((["RUNNER_ACCEPTED", "CHECKOUT_DONE"], 300), (["CHECKOUT_DONE", "BOOT_STARTED"], 120))],
+})
+FULL_SPEC = dataclasses.replace(SPEC, policy=FULL)
+EVERY_MINUTE = ticks(*range(0, 901, 60))
+
+
+def held(kind, launched=0, ended=None):
+    return HeldOutcome(kind, None if launched is None else T0 + launched, None if ended is None else T0 + ended)
+
+
+def standings(report):
+    return {rule: {k: v for k, v in counts.items() if k in ("warned", "quiet", "unknown", "censored")}
+            for rule, counts in report["rules"].items()}
+
+
+def test_a_fixed_deadline_between_polls_is_no_warning_once_the_bundle_is_visible():
+    facts = [*stuck_at_checkout(until=480), fact(LANE, 500, M.BUNDLE)]
+    result = replay(FULL_SPEC, facts, {LANE: "head"}, ticks(0, 300, 600))
+    total = reconcile([result], {StageKey(PROJECT, LANE): held("pass", ended=900)}).report()["total"]
+
+    assert standings(total) == {
+        "stage": {"warned": 1, "quiet": 0, "unknown": 0, "censored": 0},
+        "fixed": {"warned": 0, "quiet": 1, "unknown": 0, "censored": 0},
+    }
+    assert total["rules"]["fixed"]["active_polls"] == 3
+    assert total["paired"]["useful"]["cells"]["warned/quiet"] == 1
+
+
+def test_paired_reconciliation_groups_attempts_and_separates_outcomes():
+    stall, healthy, slow_pass, blind = LANE, OTHER, Attempt("lane-slow", "run-secret", 1, "claude-cloud"), \
+        Attempt("lane-blind", "run-secret", 1, "claude-cloud")
+    retry = Attempt("lane-stall", "run-secret", 2, "claude-cloud")
+    regression = Attempt("lane-regression", "run-secret", 1, "claude-cloud")
+    never, refused = Attempt("lane-never", "run-secret", 1, "claude-cloud"), \
+        Attempt("lane-refused", "run-secret", 1, "claude-cloud")
+    facts = [
+        *stuck_at_checkout(stall),
+        *stuck_at_checkout(healthy, until=90), fact(healthy, 90, M.BUNDLE),
+        *stuck_at_checkout(slow_pass, until=390), fact(slow_pass, 400, M.BUNDLE),
+        fact(blind, 0, M.RUNNER_ACCEPTED), fact(blind, 60, M.CHECKOUT_DONE), fact(blind, 60, ReadTally(listed=True)),
+        *stuck_at_checkout(retry), *stuck_at_checkout(regression),
+    ]
+    roles = {a: "head" for a in (stall, healthy, slow_pass, blind, retry, never, refused)} | {regression: "regression"}
+    ledger = {StageKey(PROJECT, a): o for a, o in {
+        stall: held("timeout", ended=840),
+        healthy: held("pass", ended=600),
+        slow_pass: held("product-fail", ended=400),
+        blind: held("timeout", ended=840),
+        retry: held("cancelled", ended=500),
+        regression: held("active"),
+        never: held("never-launched", launched=None),
+        refused: held("launch-refused", launched=None, ended=0),
+    }.items()}
+    report = reconcile([replay(FULL_SPEC, facts, roles, EVERY_MINUTE)], ledger).report()
+    first, retried, regression_row = report["groups"]
+
+    assert [(g["project"], g["provider"], g["lane_role"], g["stratum"]) for g in report["groups"]] == [
+        (1, "claude-cloud", "head", "first"),
+        (1, "claude-cloud", "head", "retry"),
+        (1, "claude-cloud", "regression", "first"),
+    ]
+    assert first["attempts"] == 6 and first["eligible"] == 4
+    assert {k: v for k, v in first["outcomes"].items() if v} == {
+        "pass": 1, "product-fail": 1, "timeout": 2, "launch-refused": 1, "never-launched": 1,
+    }
+    assert standings(first) == {
+        "stage": {"warned": 2, "quiet": 1, "unknown": 1, "censored": 0},
+        "fixed": {"warned": 2, "quiet": 2, "unknown": 0, "censored": 0},
+    }
+    stage, fixed = first["rules"]["stage"], first["rules"]["fixed"]
+    assert (stage["coverage"], fixed["coverage"]) == (0.75, 1.0)
+    assert (stage["warned_on_useful"], fixed["warned_on_useful"]) == (1, 0)
+    assert (stage["timeout_recall"], fixed["timeout_recall"]) == (0.5, 1.0)
+    assert stage["lead_to_timeout"] == {"median": 660.0, "min": 660.0, "max": 660.0}
+    assert fixed["lead_to_timeout"] == {"median": 420.0, "min": 420.0, "max": 420.0}
+    assert stage["missing_polls"] > 0 and fixed["missing_polls"] == 0
+    assert first["paired"] == {
+        "useful": {"cells": {**dict.fromkeys(first["paired"]["useful"]["cells"], 0), "warned/quiet": 1,
+                             "quiet/quiet": 1}, "warned_difference": 1},
+        "timeout": {"cells": {**dict.fromkeys(first["paired"]["timeout"]["cells"], 0), "warned/warned": 1,
+                              "unknown/warned": 1}, "warned_difference": -1},
+    }
+    for group in (retried, regression_row):
+        assert group["eligible"] == 1
+        assert {rule: counts["censored"] for rule, counts in group["rules"].items()} == {"stage": 1, "fixed": 1}
+    assert retried["outcomes"]["cancelled"] == 1 and regression_row["outcomes"]["active"] == 1
+    total = report["total"]
+    assert total["attempts"] == sum(g["attempts"] for g in report["groups"]) == 8
+    for counts in total["rules"].values():
+        assert sum(counts[k] for k in ("warned", "quiet", "unknown", "censored")) == total["eligible"] == 6
+    assert "secret" not in json.dumps(report) and PROJECT not in json.dumps(report)
+
+
+def test_a_warning_after_the_held_out_end_is_not_an_active_opportunity():
+    result = replay(FULL_SPEC, stuck_at_checkout(), {LANE: "head"}, EVERY_MINUTE)
+    rules = reconcile([result], {StageKey(PROJECT, LANE): held("product-fail", ended=420)}).report()["total"]["rules"]
+
+    assert (rules["stage"]["warned"], rules["fixed"]["quiet"]) == (1, 1)
+    assert rules["fixed"]["active_polls"] == 7
+
+
+def test_reconcile_needs_exactly_one_outcome_per_replayed_attempt():
+    result = replay(FULL_SPEC, stuck_at_checkout(), {LANE: "head"}, EVERY_MINUTE)
+
+    with pytest.raises(ValueError):
+        reconcile([result], {})
+    with pytest.raises(ValueError):
+        reconcile([result], {StageKey(PROJECT, LANE): held("pass", ended=60), StageKey(PROJECT, OTHER): held("active")})
+
+
+@pytest.mark.parametrize("bad", [
+    ("pass", 0, None), ("never-launched", 0, None), ("active", 0, 60), ("timeout", 60, 0), ("lost", 0, 60),
+])
+def test_held_outcomes_reject_impossible_times(bad):
+    with pytest.raises(ValueError):
+        held(*bad)
