@@ -1620,7 +1620,9 @@ class _FinalProbe:
     completed_at: float | None = None
     tally: ReadTally | None = None
     reached: Milestone | None = None
+    prior_unknown: bool = False
     refused: bool = False
+    in_time: bool = False
 
 
 @dataclass
@@ -2712,6 +2714,10 @@ class QaWorker:
         private = self._progress_only()
 
         def probe(row: LaneRow, repo: str, final: _FinalProbe) -> None:
+            def seen_in_time(milestone: Milestone) -> None:
+                if time.monotonic() <= deadline:
+                    final.seen.append(milestone)
+
             observation: _LiveResult = ([], True)
             try:
                 target = qa_replay_target(row.lane_id, self.queue.path.parent, self.environ, progress_only=private)
@@ -2727,7 +2733,10 @@ class QaWorker:
                             if stream is None:
                                 return
                             stream.replay.log.close()
-                reached = self._reached(row)
+                try:
+                    reached = self._reached(row, strict=True)
+                except Exception:
+                    reached, final.prior_unknown = None, True
                 if private and reached is not None and reached >= Milestone.CHECKPOINT:
                     observation = ([Milestone.CHECKPOINT], False)
                     return
@@ -2739,7 +2748,7 @@ class QaWorker:
                     final.listing = keys
                 observation = self._live_milestones(
                     row, storage, keys, reached, include_checkpoints=not receipts_only,
-                    seed_activity=False, seen=final.seen.append, tally=final.tally,
+                    seed_activity=False, seen=seen_in_time, tally=final.tally,
                 )
             except Exception:
                 if final.tally is not None and final.tally.listed:
@@ -2749,6 +2758,7 @@ class QaWorker:
                 if final.listing == "incomplete" and time.monotonic() <= deadline:
                     final.listing = "failed"
                 final.completed_at = self.queue.now()
+                final.in_time = time.monotonic() <= deadline
                 final.future.set_result(observation)
 
         for row, repo in pending:
@@ -2768,14 +2778,14 @@ class QaWorker:
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
                 listing = final.listing
                 self._closing_listing[row.lane_id] = listing.names() if isinstance(listing, _LiveKeys) else listing
-                if thread.is_alive() or listing == "incomplete":
+                if thread.is_alive() or not final.in_time or listing == "incomplete":
                     if isinstance(listing, _LiveKeys):
                         milestones = final.seen[-1:]
                     self._late_probes[row.lane_id] = final
                     outcome = "unfinished"
                 else:
                     milestones, failed = final.future.result()
-                    outcome = None if final.refused else _final_outcome(final.tally, final.reached, milestones)
+                    outcome = None if final.refused else _final_outcome(final, milestones)
             else:
                 self._closing_listing[row.lane_id] = "failed"
             if not milestones and not failed:
@@ -3072,14 +3082,17 @@ class QaWorker:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
         return times, True
 
-    def _reached(self, row: LaneRow) -> Milestone | None:
+    def _reached(self, row: LaneRow, *, strict: bool = False) -> Milestone | None:
         if row.lane_id in self._checkpointed:
             return Milestone.CHECKPOINT
         recorder = self.progress
         if recorder is None or isinstance(recorder, _ProgressDefault):
             return None
+        attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+        if strict:
+            return recorder.load_reached(attempt)
         try:
-            return recorder.load(Attempt(row.lane_id, row.run_id, row.attempt, row.runner)).reached
+            return recorder.load(attempt).reached
         except Exception:
             return None
 
@@ -3087,7 +3100,7 @@ class QaWorker:
         self._save_observation(row, lambda recorder, attempt: recorder.fold_observation(attempt, at, read))
 
     def _save_observation(
-        self, row: LaneRow, save: Callable[[ProgressRecorder, Attempt], ObservationRecord],
+        self, row: LaneRow, save: Callable[[ProgressRecorder, Attempt], ObservationRecord | None],
     ) -> None:
         recorder = self.progress
         if not self._progress_only() or row.runner == LOCAL_DOCKER_RUNNER or not isinstance(recorder, ProgressRecorder):
@@ -4322,7 +4335,8 @@ def _startup_milestones(
     return [Milestone.FIRST_ACTIVITY, highest], failed
 
 
-def _final_outcome(tally: ReadTally | None, reached: Milestone | None, milestones: list[Milestone]) -> FinalOutcome:
+def _final_outcome(final: _FinalProbe, milestones: list[Milestone]) -> FinalOutcome:
+    tally, reached = final.tally, final.reached
     if tally is None:
         return "not-read"
     if not tally.listed:
@@ -4332,7 +4346,7 @@ def _final_outcome(tally: ReadTally | None, reached: Milestone | None, milestone
     if tally.rejected:
         return "rejected"
     if any(reached is None or milestone > reached for milestone in milestones):
-        return "new-receipt"
+        return "receipt-prior-unknown" if final.prior_unknown else "new-receipt"
     return "no-new-receipt"
 
 
