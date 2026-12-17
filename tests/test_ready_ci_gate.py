@@ -7,9 +7,13 @@ from pathlib import Path
 
 import pytest
 
+from lib import cli
+from lib.brief import render_brief
 from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot
 from lib.dashboard_pages import floor, tickets
+from lib.device_monitor import DeviceMonitor
+from lib.device_pool import DevicePool
 from lib.dispatch.constants import (
     BASE_UPDATE_GRACE_SECONDS,
     CI_INFRA_BLOCKED_REASON,
@@ -17,23 +21,31 @@ from lib.dispatch.constants import (
     CI_SILENT_REASON,
     CI_SILENT_SECONDS,
     MAIN_FIX_PROOF_UNAVAILABLE,
+    RETRY_REJECTION_NOTES,
     SHIP_ERROR_LIMIT,
 )
+from lib.dispatch.transitions import is_allowed_transition, load_model_transitions
 from lib.dispatch.types import BaseCheck, RunJob, ci_on_base
 from lib.dispatcher import CIResult, Dispatcher, TicketRef
-from lib.factory_md import parse_factory_md
+from lib.factory_md import HoldConfig, parse_factory_md
 from lib.github_actions import CheckFacts, GhResult, GitHubAdapterError, GitHubReviewActions
 from lib.grok_delivery import PullDriverDelivery
+from lib.job_state import LINK_DROP, LINK_DROP_BACKOFF_SECONDS, record_job_event
 from lib.orch_yml import Project
 from lib.orchestrator_pull import claim_next, finish_wake
 from lib.poll.github import _required_checks_for
 from lib.poll.graphql import PullSnapshot
 from lib.poll_source import FedPulls, HTTPResult, LivePollSource
-from tests.merge_queue_support import APPROVE, PR, READY, sha
+from lib.queue import STOPPED_BY_APPROVER
+from lib.state_backup import RESTORED
+from tests.merge_queue_support import APPROVE, PR, READY, BoardActions, sha
+from tests.qa_support import evidence_verdict, qa_config, qa_report, scenarios
 from tests.test_ci_rerun import RerunBoard, built, feed_main_fix
 from tests.test_ci_workflow_dispatch import _DispatchPollGh, check_run, wf_run
-from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery
+from tests.test_remote_start import FakeTransport, config_of, machines_file
+from tests.test_dispatcher import RETRY, TRUSTED_LOGINS, FakeGrokDelivery
 from tests.test_github_actions import HEAD
+from tests.test_hold_merge_queue import APPROVER, OK, relabel
 from tests.test_live_poll import FACTORY, config as live_config, linear_issue
 from tests.test_ready_after_approve import approved_on_red_ci
 from tests.test_review_before_ci import (
@@ -2998,3 +3010,824 @@ def test_main_repair_reports_persistent_read_failures_once_without_dispatch_advi
     b_board.poll()
     assert b_board.outcome(b_ready) == "queued-review"
     assert b_board.attention(reason) == []
+
+
+def _rebuild_dispatcher(board) -> BoardActions:
+    actions = BoardActions(board)
+    actions.patch_ids.update(board.actions.patch_ids)
+    actions.patch_errors.update(board.actions.patch_errors)
+    actions.merges.extend(board.actions.merges)
+    board.actions = actions
+    board.dispatcher = Dispatcher(
+        board.queue.path,
+        board.queue,
+        trusted_logins=board.dispatcher.trusted_logins,
+        approvals=board.dispatcher.approvals,
+        review_actions=actions,
+        grok_delivery=board.grok,
+        update_classifier=board.dispatcher.update_classifier,
+        log=board.log.append,
+    )
+    return actions
+
+
+def _merge_only_fix_jobs(board) -> list:
+    return [
+        row
+        for row in board.jobs("fix", "42")
+        if json.loads(row["detail"]).get("kind") == "merge-only"
+    ]
+
+
+def _assert_modeled_transitions_and_invariants(board) -> list[tuple[str | None, str, str]]:
+    model_edges = load_model_transitions()
+    with board.queue.connect() as connection:
+        rows = [
+            (row["from_state"], str(row["to_state"]), str(row["source"]))
+            for row in connection.execute(
+                "SELECT from_state, to_state, source FROM ticket_transitions ORDER BY id"
+            ).fetchall()
+        ]
+    for from_state, to_state, source in rows:
+        if from_state is not None:
+            assert (from_state, to_state) in model_edges or is_allowed_transition(
+                from_state, to_state, source=source
+            ), (from_state, to_state, source)
+    assert cli.main(["db", "check-invariants", "--db", str(board.queue.path)]) == 0
+    return rows
+
+
+def _approve_conflict_repaired(
+    tmp_path: Path,
+    *,
+    with_qa: bool = False,
+    with_hold: bool = False,
+) -> tuple:
+    board = board_with(tmp_path, on=True)
+    if with_qa:
+        board.factory = replace(board.factory, qa=qa_config(gate="block"))
+    if with_hold:
+        board.factory = replace(board.factory, hold=HoldConfig(approver=APPROVER))
+    reported = on_base(board, "main")
+    pr = built_with_ci_pending(board, sha(1))
+    if with_hold:
+        pr.labels = ("factory:hold",)
+        pr.label_events = (relabel(board, "e1"),)
+    ready_body = scenarios("qa-1") if with_qa else ""
+    board.ready(pr, sha(1), "ready-1", body=ready_body)
+    board.poll()
+    review = board.claim("codex")
+    pr.conflict()
+    approve = board.approve(pr, "1/3", "approve-1")
+    board.queue.finish(review.id, owner="codex", handoff_comment_id=approve)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    board.poll()
+    assert board.outcome(approve) == "approve-ci-base-update"
+    assert board.state("42")["workflow_state"] == "fixing"
+    assert len(_merge_only_fix_jobs(board)) == 1
+    return board, pr, reported, approve
+
+
+@pytest.mark.parametrize(
+    ("mergeable", "mergeable_state"),
+    [(True, "clean"), (None, None), (None, "unknown")],
+    ids=["clean", "unknown-none", "unknown-str"],
+)
+def test_conflict_controls_clean_and_unknown_mergeability_preserve_silent_ci_recovery(
+    tmp_path: Path, mergeable: bool | None, mergeable_state: str | None
+) -> None:
+    board = board_with(tmp_path, on=True)
+    on_base(board, "dev")
+    pr = built_with_ci_pending(board, sha(1))
+    board.ready(pr, sha(1))
+    board.poll()
+    board.finish("codex")
+    pr.mergeable = mergeable
+    pr.mergeable_state = mergeable_state
+    approve = board.approve(pr)
+    board.poll()
+
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS + 10
+    board.poll()
+    assert _merge_only_fix_jobs(board) == []
+    assert board.outcome(approve) is None
+    assert board.state("42")["workflow_state"] == "review"
+
+    board.now[0] += CI_SILENT_SECONDS - BASE_UPDATE_GRACE_SECONDS - 30
+    board.poll()
+    assert ci_silent(board) == []
+    assert board.actions.pull_events == []
+
+    board.now[0] += 30
+    board.poll()
+    assert len(ci_silent(board)) == 1
+    assert board.actions.pull_events == ["close", "reopen"]
+    assert _merge_only_fix_jobs(board) == []
+
+
+def test_conflict_controls_reported_ci_moved_head_queue_owned_and_stale_snapshot(
+    tmp_path: Path,
+) -> None:
+    board = board_with(tmp_path / "reported", on=True)
+    reported = on_base(board, "main")
+    pr = built_with_ci_pending(board, sha(1))
+    board.ready(pr, sha(1))
+    board.poll()
+    board.finish("codex")
+    pr.conflict()
+    reported.add(sha(1))
+    approve = board.approve(pr)
+    board.now[0] += CI_SILENT_SECONDS + 20
+    board.poll()
+    assert _merge_only_fix_jobs(board) == []
+    assert board.outcome(approve) is None
+    assert board.state("42")["workflow_state"] == "review"
+    assert board.actions.pull_events == []
+    assert ci_silent(board) == []
+
+    board2 = board_with(tmp_path / "moved", on=True)
+    on_base(board2, "main")
+    pr2 = built_with_ci_pending(board2, sha(1))
+    board2.ready(pr2, sha(1))
+    board2.poll()
+    board2.finish("codex")
+    approve2 = board2.approve(pr2)
+    pr2.push(sha(2), ci="pending", state="dirty")
+    board2.now[0] += BASE_UPDATE_GRACE_SECONDS + 20
+    board2.poll()
+    assert _merge_only_fix_jobs(board2) == []
+    assert board2.outcome(approve2) is None
+    assert board2.state("42")["workflow_state"] == "review"
+    assert board2.actions.merges == []
+
+    board3 = board_with(tmp_path / "queue-owned", on=False)
+    on_base(board3, "main")
+    pr3 = built_with_ci_pending(board3, sha(1))
+    pr3.ci[sha(1)] = "success"
+    pr3.mergeable, pr3.mergeable_state = None, None
+    board3.ready(pr3, sha(1))
+    board3.poll()
+    board3.finish("codex")
+    board3.approve(pr3)
+    board3.poll()
+    assert board3.state("42")["workflow_state"] == "merge-queue"
+    pr3.push(sha(2), ci="pending", state="dirty")
+    board3.ready(pr3, sha(2))
+    board3.now[0] += BASE_UPDATE_GRACE_SECONDS + 20
+    board3.poll()
+    assert _merge_only_fix_jobs(board3) == []
+    assert [row["action"] for row in board3.jobs("update-from-main", "42")] == ["update-from-main"]
+
+    board4 = board_with(tmp_path / "stale-snapshot", on=False)
+    on_base(board4, "dev")
+    pr4 = built_with_ci_pending(board4, sha(1))
+    board4.ready(pr4, sha(1))
+    board4.poll()
+    base_snapshot = board4.snapshot
+
+    def stale_clean_fresh_dirty(pr_obj, *, fresh: bool = False):
+        ticket = base_snapshot(pr_obj, fresh=fresh)
+        if fresh:
+            return replace(ticket, mergeable=False, mergeable_state="dirty")
+        return replace(ticket, mergeable=True, mergeable_state="clean")
+
+    board4.snapshot = stale_clean_fresh_dirty
+    board4.now[0] += CI_SILENT_SECONDS + 20
+    board4.poll()
+    assert board4.actions.pull_events == []
+
+
+def test_post_repair_unchanged_patch_enforces_ci_qa_hold_and_merge_rules_after_restart(
+    tmp_path: Path,
+) -> None:
+    board, pr, reported, _approve = _approve_conflict_repaired(
+        tmp_path, with_qa=True, with_hold=True
+    )
+    board.actions.patch_ids.update({sha(1): "a" * 40, sha(2): "a" * 40})
+    board.finish("claude")
+    pr.push(sha(2), ci="pending", state="clean")
+    reported.add(sha(2))
+    ready2 = board.ready(pr, sha(2), "ready-2", body=scenarios("qa-1"))
+
+    _rebuild_dispatcher(board)
+    board.poll()
+    assert board.outcome(ready2) is None
+    assert [(w["comment_id"], w["reason"]) for w in ci_waits(board)] == [
+        (ready2, "approved-ci-pending")
+    ]
+    assert len(board.jobs("review", "42")) == 1
+    assert board.actions.merges == []
+
+    pr.ci[sha(2)] = "success"
+    _rebuild_dispatcher(board)
+    board.poll()
+    assert board.outcome(ready2) is None
+    assert [row["head"] for row in board.jobs("qa", "42") if row["head"] == sha(2)] == [sha(2)]
+    assert board.actions.merges == []
+    assert board.state("42")["workflow_state"] == "fixing"
+
+    while True:
+        qa_job = board.claim("qa")
+        if qa_job.request.head == sha(2):
+            break
+        board.queue.finish(qa_job.id, owner="qa", handoff_comment_id="qa-old-1")
+    board.post(pr, "qa-pass-2", qa_report(sha(2), "PASS"), "grok-login")
+    board.queue.finish(qa_job.id, owner="qa", handoff_comment_id="qa-pass-2")
+    _rebuild_dispatcher(board)
+    board.poll()
+    board.poll()
+    assert board.outcome("qa-pass-2") == "qa-reported"
+    evidence_job = board.claim("codex")
+    evidence_detail = json.loads(evidence_job.request.detail or "{}")
+    assert evidence_detail["source"] == "qa-evidence"
+    assert evidence_job.request.head == sha(2)
+    board.post(
+        pr,
+        "evidence-ok-2",
+        evidence_verdict(sha(2), evidence_detail["round"]),
+        "codex-login",
+    )
+    board.queue.finish(evidence_job.id, owner="codex", handoff_comment_id="evidence-ok-2")
+    _rebuild_dispatcher(board)
+    board.poll()
+    board.poll()
+    assert board.outcome("evidence-ok-2") == "evidence-check-approved"
+    assert board.state("42")["workflow_state"] == "awaiting-ok"
+    assert board.outcome(ready2) is None
+    assert board.actions.merges == []
+
+    board.post(pr, "ok-2", OK.format(head=sha(2)), APPROVER)
+    _rebuild_dispatcher(board)
+    board.poll()
+    assert board.outcome(ready2) == "approval-covers:merge-queue"
+    assert board.state("42")["workflow_state"] == "merged"
+    assert board.actions.merges == [(True, sha(2))]
+    code_reviews = [
+        row
+        for row in board.jobs("review", "42")
+        if json.loads(row["detail"]).get("source") != "qa-evidence"
+    ]
+    assert len(code_reviews) == 1
+
+    transitions = _assert_modeled_transitions_and_invariants(board)
+    edges = {(src, dst) for src, dst, _ in transitions if src is not None}
+    assert ("review", "fixing") in edges
+    assert ("fixing", "awaiting-ok") in edges
+    assert ("merge-queue", "merged") in edges
+
+
+@pytest.mark.parametrize("patch_case", ["changed", "unreadable"])
+def test_post_repair_changed_or_unreadable_patch_cannot_ship_on_stale_approval(
+    tmp_path: Path, patch_case: str
+) -> None:
+    board, pr, _reported, _approve = _approve_conflict_repaired(tmp_path)
+    board.actions.patch_ids[sha(1)] = "a" * 40
+    if patch_case == "changed":
+        board.actions.patch_ids[sha(2)] = "b" * 40
+    else:
+        board.actions.patch_errors.add(sha(2))
+    board.finish("claude")
+    pr.push(sha(2), ci="success", state="clean")
+    ready2 = board.ready(pr, sha(2), "ready-2")
+
+    _rebuild_dispatcher(board)
+    board.poll()
+    assert board.outcome(ready2) == "queued-review"
+    assert board.state("42")["workflow_state"] == "review"
+    assert len(board.jobs("review", "42")) == 2
+    assert board.jobs("review", "42")[-1]["head"] == sha(2)
+    assert board.actions.merges == []
+
+    board.finish("codex")
+    approve2 = board.approve(pr, "1/3", "approve-2")
+    _rebuild_dispatcher(board)
+    board.poll()
+    assert board.outcome(approve2) == "merge-queue"
+    assert board.state("42")["workflow_state"] == "merged"
+    assert board.actions.merges == [(True, sha(2))]
+
+    transitions = _assert_modeled_transitions_and_invariants(board)
+    edges = {(src, dst) for src, dst, _ in transitions if src is not None}
+    assert ("review", "fixing") in edges
+    assert ("fixing", "review") in edges
+    assert ("merge-queue", "merged") in edges
+
+
+def test_post_repair_unresolved_conflict_follows_bounded_recovery_after_restart(
+    tmp_path: Path,
+) -> None:
+    board, _pr, _reported, _approve = _approve_conflict_repaired(tmp_path / "failed")
+    board.fail("claude")
+    board.poll()
+    attempts = [(row["attempt"], row["state"]) for row in _merge_only_fix_jobs(board)]
+    assert attempts == [(1, "failed"), (2, "queued")]
+
+    _rebuild_dispatcher(board)
+    board.fail("claude")
+    board.poll()
+    assert board.state("42")["stuck"] == 1
+    assert board.state("42")["stuck_reason"] == "job-failed-2"
+    assert len(_merge_only_fix_jobs(board)) == 2
+
+    board.now[0] += CI_SILENT_SECONDS + 20
+    rebuilt_actions = _rebuild_dispatcher(board)
+    board.poll()
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert rebuilt_actions.pull_events == []
+    assert ci_silent(board) == []
+    _assert_modeled_transitions_and_invariants(board)
+
+    board2, pr2, _reported2, _approve2 = _approve_conflict_repaired(tmp_path / "still-dirty")
+    board2.finish("claude")
+    ready2 = board2.ready(pr2, sha(1), "ready-still-dirty")
+    board2.now[0] += BASE_UPDATE_GRACE_SECONDS + 20
+    _rebuild_dispatcher(board2)
+    board2.poll()
+    board2.now[0] += CI_SILENT_SECONDS + 20
+    rebuilt_actions2 = _rebuild_dispatcher(board2)
+    board2.poll()
+
+    assert len(_merge_only_fix_jobs(board2)) == 1
+    assert board2.outcome(ready2) is None
+    assert board2.actions.merges == []
+    assert rebuilt_actions2.pull_events == []
+    assert ci_silent(board2) == []
+    assert [reason for reason, _ in needs_attention(board2)] == ["dedupe-dropped"]
+    _assert_modeled_transitions_and_invariants(board2)
+
+
+@pytest.mark.parametrize("start", ["after_approve", "at_ready"])
+def test_consecutive_unsuccessful_conflict_repairs_across_heads_stop_bounded(
+    tmp_path: Path, start: str
+) -> None:
+    if start == "after_approve":
+        board, pr, _reported, _approve = _approve_conflict_repaired(tmp_path)
+    else:
+        board = board_with(tmp_path, on=True)
+        on_base(board, "main")
+        pr = built_with_ci_pending(board, sha(1))
+        pr.conflict()
+        board.ready(pr, sha(1), "ready-1")
+        board.now[0] += BASE_UPDATE_GRACE_SECONDS
+        board.poll()
+        assert len(_merge_only_fix_jobs(board)) == 1
+
+    fix1 = board.claim("claude")
+    pr.push(sha(2), ci="pending", state="dirty")
+    ready2 = board.ready(pr, sha(2), "ready-2")
+    board.queue.finish(fix1.id, owner="claude", handoff_comment_id=ready2)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert board.state("42")["stuck"] == 0
+
+    fix2 = board.claim("claude")
+    assert fix2.request.head == sha(2)
+    pr.push(sha(3), ci="pending", state="dirty")
+    ready3 = board.ready(pr, sha(3), "ready-3")
+    board.queue.finish(fix2.id, owner="claude", handoff_comment_id=ready3)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    rebuilt_actions = _rebuild_dispatcher(board)
+    board.poll()
+
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert board.state("42")["stuck"] == 1
+    assert board.state("42")["stuck_reason"] == "base-update-failed-2"
+    assert board.outcome(ready3) == "stuck-base-update-failed-2"
+    assert board.queue.claim("claude") is None
+    assert rebuilt_actions.pull_events == []
+    assert ci_silent(board) == []
+    _assert_modeled_transitions_and_invariants(board)
+
+    board.now[0] += CI_SILENT_SECONDS + 20
+    rebuilt_actions = _rebuild_dispatcher(board)
+    board.poll()
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert board.state("42")["stuck"] == 1
+    assert rebuilt_actions.pull_events == []
+    assert ci_silent(board) == []
+
+
+def test_base_movement_resets_consecutive_conflict_repair_limit(tmp_path: Path) -> None:
+    board, pr, _reported, _approve = _approve_conflict_repaired(tmp_path)
+
+    fix1 = board.claim("claude")
+    pr.push(sha(2), ci="pending", state="dirty")
+    ready2 = board.ready(pr, sha(2), "ready-2")
+    board.queue.finish(fix1.id, owner="claude", handoff_comment_id=ready2)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+    assert len(_merge_only_fix_jobs(board)) == 2
+
+    fix2 = board.claim("claude")
+    with board.queue.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source)
+            VALUES ('owner/repo', '99', 'merge-queue', 'merged', ?, 'merge-queue')
+            """,
+            (board.now[0] + 1,),
+        )
+        connection.commit()
+    pr.push(sha(3), ci="pending", state="dirty")
+    ready3 = board.ready(pr, sha(3), "ready-3")
+    board.queue.finish(fix2.id, owner="claude", handoff_comment_id=ready3)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert len(_merge_only_fix_jobs(board)) == 3
+    assert board.state("42")["stuck"] == 0
+
+
+@pytest.mark.parametrize("patch_case", ["changed", "unreadable"])
+def test_consecutive_conflict_repairs_stay_bounded_across_intervening_reviews(
+    tmp_path: Path, patch_case: str
+) -> None:
+    board, pr, _reported, _approve = _approve_conflict_repaired(tmp_path)
+    board.actions.patch_ids[sha(1)] = "a" * 40
+
+    def push_unreported_unknown(head: str, patch_char: str) -> None:
+        if patch_case == "changed":
+            board.actions.patch_ids[head] = patch_char * 40
+        else:
+            board.actions.patch_errors.add(head)
+        pr.push(head, ci="pending", state="unknown")
+        pr.mergeable = None
+
+    fix1 = board.claim("claude")
+    push_unreported_unknown(sha(2), "b")
+    ready2 = board.ready(pr, sha(2), "ready-2")
+    board.queue.finish(fix1.id, owner="claude", handoff_comment_id=ready2)
+    _rebuild_dispatcher(board)
+    board.poll()
+    review2 = board.claim("codex")
+    assert review2.request.head == sha(2)
+    pr.conflict()
+    approve2 = board.approve(pr, "1/3", "approve-2")
+    board.queue.finish(review2.id, owner="codex", handoff_comment_id=approve2)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+    assert board.outcome(approve2) == "approve-ci-base-update"
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert board.state("42")["stuck"] == 0
+
+    fix2 = board.claim("claude")
+    assert fix2.request.head == sha(2)
+    push_unreported_unknown(sha(3), "c")
+    ready3 = board.ready(pr, sha(3), "ready-3")
+    board.queue.finish(fix2.id, owner="claude", handoff_comment_id=ready3)
+    _rebuild_dispatcher(board)
+    board.poll()
+    review3 = board.claim("codex")
+    assert review3.request.head == sha(3)
+    pr.conflict()
+    approve3 = board.approve(pr, "1/3", "approve-3")
+    board.queue.finish(review3.id, owner="codex", handoff_comment_id=approve3)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    rebuilt_actions = _rebuild_dispatcher(board)
+    board.poll()
+
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert board.state("42")["stuck"] == 1
+    assert board.state("42")["stuck_reason"] == "base-update-failed-2"
+    assert board.outcome(approve3) == "stuck-base-update-failed-2"
+    assert board.queue.claim("claude") is None
+    assert rebuilt_actions.pull_events == []
+    assert ci_silent(board) == []
+    _assert_modeled_transitions_and_invariants(board)
+
+
+def _stop_after_two_conflict_repairs(tmp_path: Path, start: str) -> tuple:
+    if start == "after_approve":
+        board, pr, reported, _approve = _approve_conflict_repaired(tmp_path)
+    else:
+        board = board_with(tmp_path, on=True)
+        reported = on_base(board, "main")
+        pr = built_with_ci_pending(board, sha(1))
+        pr.conflict()
+        board.ready(pr, sha(1), "ready-1")
+        board.now[0] += BASE_UPDATE_GRACE_SECONDS
+        board.poll()
+    fix1 = board.claim("claude")
+    pr.push(sha(2), ci="pending", state="dirty")
+    ready2 = board.ready(pr, sha(2), "ready-2")
+    board.queue.finish(fix1.id, owner="claude", handoff_comment_id=ready2)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+    fix2 = board.claim("claude")
+    pr.push(sha(3), ci="pending", state="dirty")
+    ready3 = board.ready(pr, sha(3), "ready-3")
+    board.queue.finish(fix2.id, owner="claude", handoff_comment_id=ready3)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+    assert board.state("42")["stuck_reason"] == "base-update-failed-2"
+    return board, pr, reported
+
+
+@pytest.mark.parametrize("start", ["after_approve", "at_ready"])
+def test_retry_after_base_update_failed_2_targets_current_head_and_bounds_next_conflict(
+    tmp_path: Path, start: str
+) -> None:
+    board, pr, _reported = _stop_after_two_conflict_repairs(tmp_path, start)
+
+    board.post(pr, "retry-conflict", RETRY.format(reason="Max: retry."), "grok-login")
+    board.now[0] += 600
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert board.outcome("retry-conflict") == "queued-retry-fix"
+    assert board.state("42")["stuck"] == 0
+    retried = board.claim("claude")
+    assert retried.request.action == "fix"
+    assert retried.request.head == sha(3)
+    detail = json.loads(retried.request.detail or "{}")
+    assert detail["kind"] == "merge-only"
+    assert detail["head"] == sha(3)
+    rendered = render_brief(retried, bot="claude-bot", context=None)
+    assert f"1. Check out the PR branch at {sha(3)} and run `git fetch origin main`." in rendered
+    assert f"Check out the PR branch at {sha(2)}" not in rendered
+
+    pr.push(sha(4), ci="pending", state="dirty")
+    ready4 = board.ready(pr, sha(4), "ready-4")
+    board.queue.finish(retried.id, owner="claude", handoff_comment_id=ready4)
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert len(_merge_only_fix_jobs(board)) == 3
+    assert board.state("42")["stuck"] == 1
+    assert board.state("42")["stuck_reason"] == "base-update-failed-2"
+    assert board.outcome(ready4) == "stuck-base-update-failed-2"
+    assert board.queue.claim("claude") is None
+    _assert_modeled_transitions_and_invariants(board)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_outcome"),
+    [
+        ("clean", "rejected-retry-not-conflicting"),
+        ("unknown", "rejected-retry-not-conflicting"),
+        ("reported-pending", "rejected-retry-not-conflicting"),
+        ("already-repaired", "rejected-retry-already-repaired"),
+        ("queue-owned", "rejected-retry-not-conflicting"),
+        ("no-head", "rejected-retry-no-head"),
+    ],
+)
+def test_retry_after_base_update_failed_2_rechecks_eligibility(
+    tmp_path: Path, case: str, expected_outcome: str
+) -> None:
+    board, pr, reported = _stop_after_two_conflict_repairs(tmp_path, "after_approve")
+
+    if case == "clean":
+        pr.mergeable, pr.mergeable_state = True, "clean"
+    elif case == "unknown":
+        pr.mergeable, pr.mergeable_state = None, "unknown"
+    elif case == "reported-pending":
+        reported.add(sha(3))
+    elif case == "already-repaired":
+        pr.head = sha(2)
+        pr.ci[sha(2)] = "pending"
+        pr.conflict()
+    elif case == "queue-owned":
+        with board.queue.connect() as connection:
+            connection.execute(
+                "UPDATE ticket_state SET workflow_state = 'merge-queue', approved_head = ? "
+                "WHERE repo = 'owner/repo' AND ticket_id = '42'",
+                (sha(3),),
+            )
+            connection.commit()
+    elif case == "no-head":
+        base_snapshot = board.snapshot
+        board.snapshot = lambda pull, *, fresh=False: replace(
+            base_snapshot(pull, fresh=fresh), current_head=None
+        )
+
+    board.post(pr, "retry-ineligible", RETRY.format(reason="Max: retry."), "grok-login")
+    board.now[0] += 600
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert board.outcome("retry-ineligible") == expected_outcome
+    assert board.state("42")["stuck"] == 1
+    assert board.state("42")["stuck_reason"] == "base-update-failed-2"
+    assert len(_merge_only_fix_jobs(board)) == 2
+    assert board.queue.claim("claude") is None
+    assert expected_outcome in RETRY_REJECTION_NOTES
+
+
+def test_retry_stopped_merge_only_fix_rechecks_eligibility_and_targets_moved_head(
+    tmp_path: Path,
+) -> None:
+    board, pr, _reported, _approve = _approve_conflict_repaired(tmp_path / "moved")
+    fix1 = board.claim("claude")
+    assert fix1.request.head == sha(1)
+    assert board.queue.stop(fix1.id, actor="max").outcome == "stopped"
+    assert board.state("42")["stuck_reason"] == STOPPED_BY_APPROVER
+
+    pr.push(sha(2), ci="pending", state="dirty")
+    board.post(pr, "retry-moved", RETRY.format(reason="Max: retry."), "grok-login")
+    board.now[0] += 600
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert board.outcome("retry-moved") == "queued-retry-fix"
+    replayed = board.claim("claude")
+    assert replayed.request.head == sha(2)
+    detail = json.loads(replayed.request.detail or "{}")
+    assert detail["kind"] == "merge-only"
+    assert detail["head"] == sha(2)
+    rendered = render_brief(replayed, bot="claude-bot", context=None)
+    assert f"1. Check out the PR branch at {sha(2)} and run `git fetch origin main`." in rendered
+
+    board2, pr2, _reported2, _approve2 = _approve_conflict_repaired(tmp_path / "clean")
+    fix2 = board2.claim("claude")
+    assert board2.queue.stop(fix2.id, actor="max").outcome == "stopped"
+    pr2.mergeable, pr2.mergeable_state = True, "clean"
+    board2.post(pr2, "retry-clean", RETRY.format(reason="Max: retry."), "grok-login")
+    board2.now[0] += 600
+    _rebuild_dispatcher(board2)
+    board2.poll()
+
+    assert board2.outcome("retry-clean") == "rejected-retry-not-conflicting"
+    assert board2.state("42")["stuck"] == 1
+    assert board2.queue.claim("claude") is None
+    assert len(_merge_only_fix_jobs(board2)) == 1
+
+
+def _start_conflict_repair(tmp_path: Path, start: str) -> tuple:
+    if start == "after_approve":
+        board, pr, reported, _approve = _approve_conflict_repaired(tmp_path)
+        return board, pr, reported
+    board = board_with(tmp_path, on=True)
+    reported = on_base(board, "main")
+    pr = built_with_ci_pending(board, sha(1))
+    pr.conflict()
+    board.ready(pr, sha(1), "ready-1")
+    board.now[0] += BASE_UPDATE_GRACE_SECONDS
+    board.poll()
+    assert len(_merge_only_fix_jobs(board)) == 1
+    return board, pr, reported
+
+
+@pytest.mark.parametrize("start", ["after_approve", "at_ready"])
+@pytest.mark.parametrize("failure_mode", ["lost_handoff", "link_drop"])
+def test_failed_merge_only_reconciles_moved_clean_head_without_replaying_old_head(
+    tmp_path: Path, start: str, failure_mode: str
+) -> None:
+    board, pr, _reported = _start_conflict_repair(tmp_path, start)
+    fix = board.claim("claude")
+    assert fix.request.head == sha(1)
+
+    pr.push(sha(2), ci="success", state="clean")
+    board.queue.finish(fix.id, owner="claude", handoff_comment_id=None)
+    if failure_mode == "link_drop":
+        (tmp_path / "ld").mkdir()
+        DevicePool(board.queue, config_of(machines_file(tmp_path / "ld", box_enabled=False)))
+        with board.queue.connect() as connection:
+            record_job_event(connection, fix.id, LINK_DROP, "ssh link dropped", board.now[0])
+            connection.commit()
+        board.now[0] += max(LINK_DROP_BACKOFF_SECONDS)
+
+    _rebuild_dispatcher(board)
+    board.poll()
+    board.poll()
+
+    assert board.queue.claim("claude") is None
+    assert len(_merge_only_fix_jobs(board)) == 1
+    assert board.state("42")["workflow_state"] == "review"
+    review = board.claim("codex")
+    assert review.request.head == sha(2)
+    _assert_modeled_transitions_and_invariants(board)
+
+
+def test_failed_merge_only_reconciles_moved_pending_unknown_and_dirty_heads(
+    tmp_path: Path,
+) -> None:
+    board_pending, pr_pending, _ = _start_conflict_repair(tmp_path / "pending", "after_approve")
+    fix_pending = board_pending.claim("claude")
+    pr_pending.push(sha(2), ci="pending", state="clean")
+    board_pending.queue.finish(fix_pending.id, owner="claude", handoff_comment_id=None)
+    _rebuild_dispatcher(board_pending)
+    board_pending.poll()
+    board_pending.poll()
+    assert board_pending.queue.claim("claude") is None
+    assert len(_merge_only_fix_jobs(board_pending)) == 1
+    pr_pending.ci[sha(2)] = "success"
+    board_pending.poll()
+    assert board_pending.claim("codex").request.head == sha(2)
+
+    board_unknown, pr_unknown, _ = _start_conflict_repair(tmp_path / "unknown", "after_approve")
+    fix_unknown = board_unknown.claim("claude")
+    pr_unknown.push(sha(2), ci="pending", state="unknown")
+    pr_unknown.mergeable = None
+    board_unknown.queue.finish(fix_unknown.id, owner="claude", handoff_comment_id=None)
+    _rebuild_dispatcher(board_unknown)
+    board_unknown.poll()
+    board_unknown.poll()
+    assert board_unknown.queue.claim("claude") is None
+    assert len(_merge_only_fix_jobs(board_unknown)) == 1
+    pr_unknown.mergeable, pr_unknown.mergeable_state = True, "clean"
+    board_unknown.poll()
+    assert board_unknown.queue.claim("claude") is None
+    assert len(_merge_only_fix_jobs(board_unknown)) == 1
+
+    board_dirty, pr_dirty, _ = _start_conflict_repair(tmp_path / "dirty", "after_approve")
+    fix1 = board_dirty.claim("claude")
+    pr_dirty.push(sha(2), ci="pending", state="dirty")
+    board_dirty.queue.finish(fix1.id, owner="claude", handoff_comment_id=None)
+    _rebuild_dispatcher(board_dirty)
+    board_dirty.poll()
+    board_dirty.poll()
+
+    retried = board_dirty.claim("claude")
+    assert retried.request.head == sha(2)
+    detail = json.loads(retried.request.detail or "{}")
+    assert detail["kind"] == "merge-only"
+    assert detail["head"] == sha(2)
+    rendered = render_brief(retried, bot="claude-bot", context=None)
+    assert f"1. Check out the PR branch at {sha(2)} and run `git fetch origin main`." in rendered
+    assert f"Check out the PR branch at {sha(1)}" not in rendered
+
+    pr_dirty.push(sha(3), ci="pending", state="dirty")
+    board_dirty.queue.finish(retried.id, owner="claude", handoff_comment_id=None)
+    _rebuild_dispatcher(board_dirty)
+    board_dirty.poll()
+    board_dirty.poll()
+
+    assert board_dirty.queue.claim("claude") is None
+    assert board_dirty.state("42")["stuck"] == 1
+    assert board_dirty.state("42")["stuck_reason"] == "base-update-failed-2"
+    assert len(_merge_only_fix_jobs(board_dirty)) == 2
+
+
+def test_failed_merge_only_keeps_bounded_retry_on_still_conflicting_original_head(
+    tmp_path: Path,
+) -> None:
+    board, _pr, _reported, _approve = _approve_conflict_repaired(tmp_path)
+    fix1 = board.claim("claude")
+    assert fix1.request.head == sha(1)
+    assert fix1.request.attempt == 1
+    board.queue.finish(fix1.id, owner="claude", handoff_comment_id=None)
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    fix2 = board.claim("claude")
+    assert fix2.request.head == sha(1)
+    assert fix2.request.attempt == 2
+    rendered = render_brief(fix2, bot="claude-bot", context=None)
+    assert f"1. Check out the PR branch at {sha(1)} and run `git fetch origin main`." in rendered
+    board.queue.finish(fix2.id, owner="claude", handoff_comment_id=None)
+    _rebuild_dispatcher(board)
+    board.poll()
+
+    assert board.queue.claim("claude") is None
+    assert board.state("42")["stuck"] == 1
+    assert board.state("42")["stuck_reason"] == "job-failed-2"
+    assert len(_merge_only_fix_jobs(board)) == 2
+
+
+def test_stranded_and_cancelled_merge_only_do_not_replay_moved_clean_head(
+    tmp_path: Path,
+) -> None:
+    board, pr, _reported, _approve = _approve_conflict_repaired(tmp_path / "stranded")
+    (tmp_path / "m1").mkdir()
+    pool = DevicePool(board.queue, config_of(machines_file(tmp_path / "m1", box_enabled=False)))
+    claimed = pool.claim("claude")
+    assert claimed is not None
+    fix = claimed[0]
+    pool.attach_runner(fix.id, owner="claude", pid=11, start="r", alive=lambda *_: False)
+    pool.attach_worker(fix.id, owner="claude", remote=True, tag="e" * 32)
+    (tmp_path / "m2").mkdir()
+    now_config = config_of(machines_file(tmp_path / "m2", box_enabled=False))
+    board.dispatcher.devices = board.dispatcher.retry.devices = DeviceMonitor(
+        pool, now_config, FakeTransport(check=255), alive=lambda *_: True
+    )
+    board.poll()
+    pr.push(sha(2), ci="success", state="clean")
+    board.post(pr, "retry-stranded-moved", RETRY.format(reason="Max: retry."), "grok-login")
+    board.poll()
+    board.poll()
+
+    assert board.outcome("retry-stranded-moved") == "rejected-retry-not-conflicting"
+    assert board.queue.claim("claude") is None
+    assert len(_merge_only_fix_jobs(board)) == 1
+    assert board.claim("codex").request.head == sha(2)
+
+    board2, pr2, _reported2, _approve2 = _approve_conflict_repaired(tmp_path / "cancelled")
+    [job_row] = _merge_only_fix_jobs(board2)
+    assert board2.queue.cancel(job_row["id"], RESTORED)
+    pr2.push(sha(2), ci="success", state="clean")
+    _rebuild_dispatcher(board2)
+    board2.poll()
+    board2.poll()
+
+    assert board2.queue.claim("claude") is None
+    assert len(_merge_only_fix_jobs(board2)) == 1
+    assert board2.claim("codex").request.head == sha(2)

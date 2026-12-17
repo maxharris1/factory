@@ -1,6 +1,6 @@
 """Judge a verify-factory browser event log: pass only when every error is the read-only lane's session 404 or an expected response.
 
-Usage: python3 -B browser_errors.py --origin http://127.0.0.1:8787 [--read-only] [--expect METHOD PATH STATUS ...] browser-events.json
+Usage: python3 -B browser_errors.py --origin http://127.0.0.1:8787 [--read-only] [--expect METHOD PATH STATUS ...] [--summary] browser-events.json
 
 Each --expect names one error response the journey causes on purpose, such as `--expect POST /api/act 409`.
 That response must appear exactly once in the log, and one matching console echo is allowed with it.
@@ -10,7 +10,7 @@ The log is a JSON list of events collected before the first navigation:
   {"kind": "console", "type", "text", "url"}        every console error, url from the message location
   {"kind": "pageerror", "text"}                     every uncaught page error
 
-Prints {"pass", "allowed", "unexpected", "missing"} and exits 0 on pass, 1 on fail.
+Prints {"pass", "allowed", "unexpected", "missing"} by default and exits 0 on pass, 1 on fail.
 """
 
 from __future__ import annotations
@@ -82,12 +82,20 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--origin", required=True)
     parser.add_argument("--read-only", action="store_true")
+    parser.add_argument("--summary", action="store_true", help="Print only the verdict and event counts for evidence")
     parser.add_argument("--expect", nargs=3, action="append", default=[], metavar=("METHOD", "PATH", "STATUS"))
     parser.add_argument("events", type=Path)
     args = parser.parse_args(argv)
     report = classify(json.loads(args.events.read_text(encoding="utf-8")), args.origin, args.read_only,
                       [(method, path, int(status)) for method, path, status in args.expect])
-    print(json.dumps(report, indent=2))
+    if args.summary:
+        verdict = "succeeded" if report["pass"] else "failed"
+        print(
+            f"browser check {verdict}: allowed {len(report['allowed'])}, "
+            f"unexpected {len(report['unexpected'])}, missing {len(report['missing'])}"
+        )
+    else:
+        print(json.dumps(report, indent=2))
     return 0 if report["pass"] else 1
 
 

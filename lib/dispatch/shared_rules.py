@@ -6,14 +6,17 @@ packages (`caps/`, `verdict/`) have zero cross-mixin runtime imports.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import asdict, dataclass
 from typing import Literal
 
+from lib import job_detail
 from lib.dispatch.helpers import (
     _detail_field,
     _detail_round_number,
     _matching_head,
+    _scope,
 )
 from lib.dispatch.retry import _newest_harness_job
 from lib.dispatch.types import TrackedTicket
@@ -209,6 +212,27 @@ def _held_row(connection: sqlite3.Connection, ticket: TrackedTicket) -> sqlite3.
 def _held_kind(row: sqlite3.Row) -> Stop:
     held: dict[str, Stop] = {"waiting-max-repeat": "repeat", "waiting-max-unsat": "unsat"}
     return held.get(str(row["outcome"])) or ("stalled" if row["stop"] == "stalled" else "capped")
+
+
+def _stopped_rule(wake: str) -> str:
+    return str(json.loads(wake)["detail"]).split(", ", 1)[0].removeprefix("repeat-block: ")
+
+
+def _repeat_finding(connection: sqlite3.Connection, ticket: TrackedTicket, verdict_id: str) -> frozenset[str]:
+    wake = connection.execute(
+        "SELECT id, detail FROM jobs WHERE dedupe_key = ?",
+        (f"t3-repeat:{_scope(ticket.repo, ticket.ticket_id)}:{verdict_id}",),
+    ).fetchone()
+    if wake is not None:
+        return frozenset({_stopped_rule(str(job_detail.load_row(connection, wake["id"], wake["detail"])))})
+    ruled = connection.execute(
+        """
+        SELECT finding_ids FROM engine_decisions
+        WHERE lower(repo) = ? AND ticket_id = ? AND site = 'repeat' AND subject = ?
+        """,
+        (ticket.repo.lower(), ticket.ticket_id, verdict_id),
+    ).fetchone()
+    return frozenset() if ruled is None else frozenset(json.loads(ruled["finding_ids"]))
 
 
 def _approved_round(shipped: tuple[str, int | None] | None, review_round: int) -> int:

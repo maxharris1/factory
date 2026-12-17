@@ -669,6 +669,7 @@ def test_qa_run_details_cache_revalidates_expiry_retention_pruning_and_supersess
         cache_exp.close()
 
     # 2. Closed-ticket retention window expiring while cached invalidates cached proof.
+    assert qa_evidence.RETENTION == 30 * 86400
     db_ret = tmp_path / "ret.db"
     trd._seed(db_ret, detail={"live": trd.LIVE[:1]})
     with contextlib.closing(sqlite3.connect(db_ret)) as connection:
@@ -728,19 +729,23 @@ def test_qa_run_details_cache_revalidates_expiry_retention_pruning_and_supersess
 
     # 4. Setting bucket_deleted_at invalidates cached proof.
     db_prune = tmp_path / "prune.db"
-    trd._seed(db_prune, detail={"live": trd.LIVE[:1]})
-    with contextlib.closing(sqlite3.connect(db_prune)) as connection:
-        trd._add_lane(connection, lane_id=trd._lane_id(1), result=trd._reported(trd._item("s-1", "verified")))
-        connection.commit()
-    root_prune, folder_prune = trd._evidence_root(tmp_path / "ev-prune", db_prune)
-    trd._evidence(folder_prune, 1, {"s-1/after-screenshot.png": b"png"})
+    root_prune, lane = trd._local_pass(tmp_path / "ev-prune", db_prune)
+    output = lane / "s-1/pass-test-output.txt"
+    output.unlink()
     cache_prune = dashboard_direct.QaRunDetails(db_prune, root_prune)
     try:
         before_prune = cache_prune.read(trd.RUN_ID)
         assert before_prune is not None and before_prune["evidence"]["standing"] == "current"
+        assert before_prune["scenarios"][0]["files"][1]["exists"] is False
+        output.write_bytes(b"ok")
         with contextlib.closing(sqlite3.connect(db_prune)) as connection:
             connection.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (clock[0], trd.RUN_ID))
             connection.commit()
+        after_delete = cache_prune.read(trd.RUN_ID)
+        assert after_delete is not None
+        trd._assert_local_pass(after_delete)
+
+        trd._leave_only_manifest(lane)
         after_prune = cache_prune.read(trd.RUN_ID)
         assert after_prune is not None
         assert after_prune["evidence"]["standing"] == "expired"

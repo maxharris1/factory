@@ -369,7 +369,18 @@ class StateSchema:
                 )
                 """
             )
-            _add_missing_columns(connection, "review_events", {"stop": "TEXT", "finding_ids": "TEXT"})
+            _add_missing_columns(
+                connection,
+                "review_events",
+                {
+                    "stop": "TEXT",
+                    "finding_ids": "TEXT",
+                    "qa_report_id": "TEXT",
+                    "qa_head": "TEXT",
+                    "qa_run_id": "TEXT",
+                    "qa_report_revision": "TEXT",
+                },
+            )
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS qa_evidence_approvals (
@@ -836,6 +847,24 @@ class StateSchema:
                     waived_at REAL NOT NULL,
                     reason TEXT,
                     PRIMARY KEY (repo, ticket_id, head)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS qa_overrules (
+                    repo TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    head TEXT NOT NULL,
+                    qa_run_id TEXT NOT NULL,
+                    report_id TEXT NOT NULL,
+                    report_revision TEXT NOT NULL,
+                    scenario_id TEXT NOT NULL,
+                    verdict_id TEXT NOT NULL,
+                    comment_id TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    overruled_at REAL NOT NULL,
+                    PRIMARY KEY (repo, ticket_id, head, qa_run_id, report_id, report_revision, scenario_id)
                 )
                 """
             )

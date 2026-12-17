@@ -580,7 +580,7 @@ factory:
   factory-builder/SKILL.md: d48ae837c74af69ff343c1da17d2aeb482662d993c1198d7adf6ac93cab125f1
   factory-qa/SKILL.md: e5b632ada2106ce7a1a52cfd6b8f99afe2e769538f694ca1d579b0b5dbfe6664
   factory-reviewer/SKILL.md: 3a72d3ce61dcf13ee01c75a24609541205f161ef3984af6808d35a187b6340d4
-  feed-ticket/SKILL.md: cfa1a41b5d44ff4973bb54a7112d8207d55be6f2fae0b762aa6348b3247513d0
+  feed-ticket/SKILL.md: b65f93bf879ab34f199d7693316983364f2f5b9a710aa373c8c406e93c0963a5
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: ef5b8bdd7f11fd914d4b0d401cc3752223d0315902a99abc25aad0fd6d1cf917
@@ -588,20 +588,20 @@ factory:
   headless-plan/SKILL.md: 4c282bfd2c3fa235f9aec400b9e32e6171c0a90386e13f42fb38a4f9a8e36d5c
   headless-review/SKILL.md: d2dc95bedf1831153dc1262a224413f40bee51bc965604fe190e3eeedf43dd8d
   init-project/SKILL.md: f9e53b0239f54935e211feba7e140c143a57a02ccece5dffb5335dcb479e0bc7
-  orchestrator/SKILL.md: 68f79a2bf1ee82a4cae1b09e4aa482da87041a068c4fb255da0c0580d416a43f
-  verify-factory/SKILL.md: 48cef5a6cb77735b3014ddd24f7fb0c08ee63c68ea4c101fb7472e8f9fb32e1a
-  verify-factory/browser_errors.py: 0d9daee3ebd281780056359f8d5323f09aef608121f5e1e804b4ac416c61f4dc
+  orchestrator/SKILL.md: 4e62125d73ef63d797a99dde257569177bb0a817e2a5780660e8d983e6cd7aef
+  verify-factory/SKILL.md: c6ad96e31a6dd9e9d0b05e21eede7a66c1fa9f74bdf0097658bb028ec66c74c7
+  verify-factory/browser_errors.py: b1cdcf98fefc74c5e09e0907106b3f591954fed2d0d85df61f88e15a1c911fab
   verify-factory/features/README.md: 04077256744871575a774e19ab4356e287b0e5366ef8376bc5ff5619bd0e6c4b
   verify-factory/features/cli-scratch-db.md: 348cf60d8df590d9739c5d90a20553c7fc1b88936c0bb290219057dae94396b9
-  verify-factory/features/dashboard-backlog-gates.md: f6b0fdc2db6dd98ef216ff8247ac0fe97ab208016e51ff7db73d339632dc16ba
-  verify-factory/features/dashboard-inbox-acts.md: f9e51911fc033743bd7a3705c7aaa847d242f67219b002d233d094084f7792c6
+  verify-factory/features/dashboard-backlog-gates.md: 0fe81b29fb7e74154a912a4d3ec2bfb87ea45e861235206a207eb037c82f98df
+  verify-factory/features/dashboard-inbox-acts.md: 1d4881f556580a680f14993050187b758ef7dfe03fbe57f2a8e76643d1beda54
   verify-factory/features/dashboard-inbox-order.md: 33845509f95db543d0492936e44c1240f379ef297505a352f4531f3d280f35b4
   verify-factory/features/dashboard-inbox-repos.md: 9386ea1da82f605ba04ba889663b851d91b272feb6071fac6b4928d0dc47441e
-  verify-factory/features/dashboard-mission-control.md: 229899b08de2106a8a87376ae7ec1008fa99a5e8ea41692b2e3e27cc8a7e258d
-  verify-factory/features/dashboard-qa-lane.md: 478890509947fa38562373cd46149660ce61c6ff52bd8023e8367f97e46c8f5d
-  verify-factory/features/dashboard-qa-run.md: 171d9a16feae954e39967a18858fa9242b0d87d0f89d245fceb78ea1f19928d2
-  verify-factory/features/dashboard-ticket-run.md: bc65f7af54bd1036706f98d2886aa3c491e89568007500414a184b674c061386
-  verify-factory/features/dashboard-tickets-tree.md: 8bd7627b5baa459f78cc54db78c3c6a296ae7abf6cfce7a2d0f8f222123126a9
+  verify-factory/features/dashboard-mission-control.md: d74e6a5b8dc584ea6792c86b6840c3db1143a6ffe91adcbc7593ff1e66fdfdb3
+  verify-factory/features/dashboard-qa-lane.md: 541be730290d1ee94feb957bb4fd109370abceeccb8c83a8ad3aaadc9bdb77d8
+  verify-factory/features/dashboard-qa-run.md: 66fa2a6e042d3d953c5e841b0382a549b439d3f83f1510dfed5c93ce55d06c99
+  verify-factory/features/dashboard-ticket-run.md: f461b49308eec26c4f42f96cc41569a5a2b25ecfbf39acad57bf3a5cb507d55b
+  verify-factory/features/dashboard-tickets-tree.md: ec2f510ec6e01e341914e3fde4094de0d69883ede088d2617e13875b263167c9
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
   deslop/SKILL.md: 2f7b7def74af7ed11f5b44b4d32f0f91fca8c5d1f92bf2171e8d12fd33a0f810

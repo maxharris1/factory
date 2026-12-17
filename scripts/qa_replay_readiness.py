@@ -47,6 +47,7 @@ if _ROOT not in sys.path:
 
 from lib import telemetry  # noqa: E402
 from lib.dashboard import DashboardError, open_readonly  # noqa: E402
+from lib.qa_cloud import qa_replay_target
 from lib.qa_lane_progress import parse_observer_field  # noqa: E402
 from lib.queue import QA_RECIPIENT  # noqa: E402
 
@@ -70,7 +71,7 @@ ROOT_STATES: tuple[str, ...] = ("unset", "set")
 EVIDENCE_STATES: tuple[str, ...] = ("unset", "set", "refused")
 DETAIL_VALUES: tuple[str, ...] = ("ok", "unset", "unauthorized")
 EVIDENCE_VALUES: tuple[str, ...] = ("ok", "unset", "refused")
-COLLECTION_VALUES: tuple[str, ...] = ("ok", "unset", "refused", "progress-only", "not-collected")
+COLLECTION_VALUES: tuple[str, ...] = ("ok", "unset", "refused", "progress-only")
 REPLAY_VALUES: tuple[str, ...] = (
     "ok",
     "unset",
@@ -80,7 +81,7 @@ REPLAY_VALUES: tuple[str, ...] = (
     "not-yet-observed",
     "unauthorized",
 )
-MEASUREMENT_VALUES: tuple[str, ...] = ("available", "missing-measurement")
+MEASUREMENT_VALUES: tuple[str, ...] = ("available", "missing-measurement", "partial-measurement")
 
 RootState = Literal["unset", "set"]
 EvidenceState = Literal["unset", "set", "refused"]
@@ -187,25 +188,32 @@ def _assess_evidence(dashboard: DashboardCapabilities) -> str:
     return "unset"
 
 
-def _assess_collection(worker: WorkerCapabilities, provider: str) -> str:
+def _assess_collection(worker: WorkerCapabilities) -> str:
     if worker.refused:
         return "refused"
     if worker.progress_only:
-        return "progress-only" if provider == "claude-cloud" else "not-collected"
+        return "progress-only"
     if worker.replay_root == "unset":
         return "unset"
     return "ok"
 
 
+def _assess_measurement(obs: ProviderObservation) -> str:
+    if not obs.observer_unavailable_records:
+        return "available"
+    if obs.readable_scenario_lanes:
+        return "partial-measurement"
+    return "missing-measurement"
+
+
 def assess(caps: Capabilities) -> dict[str, ProviderRow]:
     detail = _assess_detail(caps.dashboard)
     evidence = _assess_evidence(caps.dashboard)
+    collection = _assess_collection(caps.worker)
     rows: dict[str, ProviderRow] = {}
 
     for provider in PROVIDERS:
         obs = caps.observations.get(provider, ProviderObservation())
-        collection = _assess_collection(caps.worker, provider)
-        measurement = "available"
 
         if caps.worker.refused:
             state = "refused"
@@ -256,8 +264,6 @@ def assess(caps: Capabilities) -> dict[str, ProviderRow]:
             state = "not-yet-observed"
             first_missing = "observed-lane"
             replay = "not-yet-observed"
-            if obs.observer_unavailable_records > 0:
-                measurement = "missing-measurement"
         elif not caps.dashboard.signin:
             state = "unset"
             first_missing = "authorized-read"
@@ -275,7 +281,7 @@ def assess(caps: Capabilities) -> dict[str, ProviderRow]:
             evidence=evidence,
             collection=collection,
             replay=replay,
-            measurement=measurement,
+            measurement=_assess_measurement(obs),
             lanes_seen=obs.lanes_seen,
             readable_scenario_lanes=obs.readable_scenario_lanes,
             observer_unavailable_records=obs.observer_unavailable_records,
@@ -319,11 +325,9 @@ def render_text(caps: Capabilities, rows: Mapping[str, ProviderRow]) -> str:
     lines = [f"roots: {_roots_match_label(caps.roots_match)}"]
     for provider in PROVIDERS:
         row = rows[provider]
-        state_text = (
-            f"{row.state} (missing measurement)"
-            if row.state == "not-yet-observed" and row.measurement == "missing-measurement"
-            else row.state
-        )
+        state_text = row.state
+        if row.measurement != "available":
+            state_text += f" ({row.measurement.replace('-', ' ')})"
         missing = row.first_missing if row.first_missing is not None else "none"
         line = (
             f"{row.provider}: state={state_text} detail={row.detail} evidence={row.evidence} "
@@ -721,12 +725,16 @@ def collect_host_capabilities(
     if w_root:
         private_for_check = resolved_state if resolved_state is not None else Path("/nonexistent-orch-state")
         worker_env = {**environ, telemetry.REPLAY_ROOT_ENV: w_root}
-        target = telemetry.replay_target("probe", QA_RECIPIENT, private_for_check, worker_env)
-        worker_refused = target.refused is not None
         worker_progress_only = (
             (bool(w_prog) and w_root == w_prog)
             or (bool(default_diag_root) and _same_path_str(w_root, default_diag_root))
         )
+        modeled = worker_replay_root is not None or (service_default and inferred_service_default)
+        if modeled:
+            target = telemetry.replay_target("probe", QA_RECIPIENT, private_for_check, worker_env)
+        else:
+            target = qa_replay_target("probe", private_for_check, worker_env, progress_only=worker_progress_only)
+        worker_refused = target.refused is not None
     worker_caps = WorkerCapabilities(
         replay_root="set" if w_root else "unset",
         refused=worker_refused,

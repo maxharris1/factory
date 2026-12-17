@@ -9,11 +9,11 @@ import pytest
 
 from lib.dispatch.qa import Wait
 from lib.dispatch.shared_rules import STOP_OPTIONS
-from lib.dispatcher import RetryableStateError
+from lib.dispatcher import CIResult, FailedCheck, RetryableStateError
 from lib.queue import Job
 from tests.qa_support import qa_config
 from tests.test_approver_credential import MAX, AppFlow, grok_wakes
-from tests.test_dispatcher import comment, handled_outcome, job_count
+from tests.test_dispatcher import VERDICT, comment, handled_outcome, job_count
 from tests.test_repeat import decisions
 from tests.test_rounds_and_caps import APPROVE, HEADS, round_of
 from tests.test_slash_go import jobs
@@ -262,6 +262,29 @@ def test_an_unmet_proof_gap_holds_until_resolved(tmp_path: Path) -> None:
     assert flow.ready(HEADS[3]) == "queued-review"
     finish(flow, "codex", "review-3")
     assert flow.post("review-3", APPROVE.format(round="3/3", head=flow.head), "codex-login") == "merged"
+
+
+@pytest.mark.parametrize(("head", "round_text"), [(HEADS[0], "1/3"), (HEADS[1], "2/3")], ids=["head", "round"])
+def test_stale_brief_revise_cannot_start_a_rerun(tmp_path: Path, head: str, round_text: str) -> None:
+    flow = first_review(tmp_path)
+    flow.factory = replace(flow.factory, start_before_ci=True, rule_engine="on")
+    reruns = []
+    flow.dispatcher.ci_rerun = lambda repo, runs: reruns.extend(runs) or "requested"
+    header = VERDICT.format(round=round_text, head=head, verdict="REVISE", risk="high")
+    body = header.replace(" -->", " ac=met -->") + VERDICT_BODY
+    flow.comments.append(comment("dispute", body, author="codex-login", created_at=flow.now[0] + 1))
+    red = CIResult("failure", failed=(FailedCheck("pytest", "777", "61"),))
+    ticket = replace(flow.snapshot(), ci={flow.head: red})
+    flow.dispatcher.process(ticket)
+    flow.dispatcher.process(ticket)
+
+    assert handled_outcome(flow.queue, "dispute") == "stale-revise"
+    assert reruns == []
+    assert flow.state()["review_round"] == 0
+    assert job_count(flow.queue, "fix") == 0
+    assert not grok_wakes(flow, "clarify")
+    with flow.queue.connect() as connection:
+        assert not connection.execute("SELECT 1 FROM engine_decisions").fetchone()
 
 
 def test_a_repeated_poll_emits_one_request(tmp_path: Path) -> None:

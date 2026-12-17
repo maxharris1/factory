@@ -7,6 +7,7 @@ dispatch, disk I/O, or fixture-existence checks.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -14,7 +15,10 @@ from typing import Literal
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
-from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence
+from lib import journeys as qa_journeys
+from lib.dispatcher import Comment
+from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence, issue_criteria, numbered
+from lib.evidence.scenarios import EditedTag, LiveScenarios, from_plan, qa_scenarios
 from lib.factory_md import FactoryConfig
 from lib.feeder.gates import PlanMode, plan_mode_for
 from lib.feeder.template import (
@@ -28,7 +32,17 @@ from lib.feeder.template import (
     ui_surface_warnings,
 )
 from lib.feeder_gates import Progress, Ref, github_refs, is_main_fix, linear_status, parse_gate_lines
-from lib.journeys import NO_VERIFY, FeatureMap, Journey, map_problems, match_pr_surface, qa_tag
+from lib.journeys import (
+    _QA_TAG,
+    NO_VERIFY,
+    FeatureMap,
+    Journey,
+    QaPlan,
+    map_problems,
+    match_pr_surface,
+    qa_plan,
+    qa_tag,
+)
 from lib.split_coverage import _extract_req_tags
 
 CriterionOwner = Literal["review", "qa", "operator"]
@@ -43,6 +57,7 @@ QaGateStatus = Literal["covered", "uncovered", "unreachable", "not-applicable"]
 QaGateMode = Literal["block", "report", "off"]
 FindingSeverity = Literal["error", "warning"]
 StartState = Literal["building", "planning"]
+BriefTagKind = Literal["qa-tag-changed", "qa-tag-added", "qa-tag-removed", "qa-criterion-removed"]
 
 TITLE_LIMIT = 180
 CRITERIA_TEXT_LIMIT = TEXT_LIMIT
@@ -587,6 +602,48 @@ _UNAVAILABLE_ENTITY = re.compile(
 )
 _UNAVAILABLE_STATE = re.compile(rf"\b(?P<state>{_UNAVAILABLE_WORDS})\b", re.IGNORECASE)
 _STATE_NEGATION = re.compile(r"(?:\bnot\s+|\bnon-)$", re.IGNORECASE)
+_RECOVERY_STATES = {
+    "pruned": r"prun(?:e|es|ed|ing)",
+    "expired": r"expir(?:e|es|ed|ing|y)",
+    "purged": r"purg(?:e|es|ed|ing)",
+    "recovering": r"recover(?:s|y|ed|ing)?",
+    "reconnecting": r"reconnect(?:s|ed|ing)?",
+    "offline": r"offline",
+    "temporary": r"temporar(?:y|ily)|transient|outages?",
+}
+_RECOVERY_STATE = re.compile(
+    "|".join(rf"\b(?P<{state}>{stem})\b" for state, stem in _RECOVERY_STATES.items()),
+    re.IGNORECASE,
+)
+_STATE_OUTCOME_OBJECT = (
+    r"(?:(?!the\b|a\b|an\b|any\b|its\b|their\b)[\w-]+\s+){0,2}?"
+    r"(?:links?|buttons?|controls?|actions?|tabs?|badges?|banners?|notices?|messages?|"
+    r"thumbnails?|previews?|downloads?|failures?|outages?|errors?)\b"
+)
+_STATE_OUTCOME = re.compile(
+    r"\b(?:omit(?:s|ted)?|drops?|hides?|leaves?\s+out|suppress(?:es)?|no\s+longer\s+(?:shows?|offers?)|"
+    r"shows?|displays?|renders?|surfaces?|distinguish(?:es)?|has|have|contains?|includes?)\s+"
+    rf"(?:(?:the|a|an|any|its|their)\s+)?(?P<object>{_STATE_OUTCOME_OBJECT})"
+    rf"|\b(?P<subject>{_STATE_OUTCOME_OBJECT})\s+(?:is|are)\s+"
+    r"(?:omitted|hidden|dropped|suppressed|absent|missing|not\s+(?:shown|displayed|rendered|present|visible))\b",
+    re.IGNORECASE,
+)
+_UI_ACTION = re.compile(
+    r"\b(?P<verb>click|tap|press|select|choose|toggle|submit|hover)(?:s|es|ed|ped|ing|ping)?\s+"
+    r"(?:on\s+|over\s+)?(?:(?:the|a|an)\s+)?(?P<target>`[^`]+`|\"[^\"]+\"|'[^']+'|"
+    r"[\w-]+(?:\s+(?!(?:and|or|then|to|in|on|at|for|with|while|during|when|until|before|after|from|"
+    r"so|the|a|an|verify|confirm|check|expect|see)\b)[\w-]+)*)",
+    re.IGNORECASE,
+)
+_ACTION_TARGET_NOUN = re.compile(r"(?:\s+(?:buttons?|links?|controls?|icons?|tabs?|options?))+$", re.IGNORECASE)
+_OUTCOME_CLAUSE_BREAK = re.compile(r"[.!?](?=\s|$)|[;,]")
+_OMISSION_VERB = re.compile(r"(?:omit|drop|hide|leave|suppress|no\s+longer)", re.IGNORECASE)
+_OUTCOME_NEGATION = re.compile(r"(?:\bnot|\bnever|n't)\s+$", re.IGNORECASE)
+_STATIC_SURFACE = re.compile(
+    r"\b(?:html|markup|templates?|json|apis?|endpoints?|responses?|payloads?|"
+    r"storage|sqlite|database|ledger|logs?)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -741,6 +798,175 @@ class TicketPreview:
             "title_length": self.title_length,
             "title_limit": self.title_limit,
         }
+
+
+@dataclass(frozen=True)
+class BriefPassTestChange:
+    scenario_id: str
+    criterion: str
+    lane: Literal["regression", "new"]
+    journeys: tuple[str, ...]
+    frozen_pass_test: str
+    proposed_pass_test: str
+    kind: Literal["pass-test-stale"] = "pass-test-stale"
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "scenario_id": self.scenario_id,
+            "criterion": self.criterion,
+            "lane": self.lane,
+            "journeys": list(self.journeys),
+            "frozen_pass_test": self.frozen_pass_test,
+            "proposed_pass_test": self.proposed_pass_test,
+        }
+
+
+@dataclass(frozen=True)
+class BriefTagChange:
+    criterion: str
+    kind: BriefTagKind
+    frozen_journeys: tuple[str, ...]
+    proposed_journeys: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "criterion": self.criterion,
+            "kind": self.kind,
+            "frozen_journeys": list(self.frozen_journeys),
+            "proposed_journeys": list(self.proposed_journeys),
+        }
+
+
+@dataclass(frozen=True)
+class BriefComparison:
+    has_qa_plan: bool
+    edited_tag_criterion: str | None = None
+    edited_tag_reason: str | None = None
+    pass_test_changes: tuple[BriefPassTestChange, ...] = ()
+    status: Literal["match", "drift", "edited-tag", "no-qa-plan", "missing", "malformed", "ambiguous"] = "match"
+    tag_changes: tuple[BriefTagChange, ...] = ()
+    problems: tuple[str, ...] = ()
+
+    @property
+    def has_drift(self) -> bool:
+        return bool(self.pass_test_changes)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "tag_changes": [change.to_dict() for change in self.tag_changes],
+            "problems": list(self.problems),
+            "has_qa_plan": self.has_qa_plan,
+            "has_drift": self.has_drift,
+            "edited_tag_criterion": self.edited_tag_criterion,
+            "edited_tag_reason": self.edited_tag_reason,
+            "pass_test_changes": [change.to_dict() for change in self.pass_test_changes],
+        }
+
+
+def _brief_tag_changes(frozen: QaPlan, proposed: QaPlan, draft_ids: set[str]) -> tuple[BriefTagChange, ...]:
+    before = {check.ac: check.journeys for check in frozen.checks}
+    after = {check.ac: check.journeys for check in proposed.checks}
+    changes = []
+    for ac in sorted(before.keys() | after.keys(), key=lambda ac: (len(ac), ac)):
+        if before.get(ac) == after.get(ac):
+            continue
+        kind: BriefTagKind
+        if ac not in draft_ids:
+            kind = "qa-criterion-removed"
+        elif ac not in after:
+            kind = "qa-tag-removed"
+        elif ac not in before:
+            kind = "qa-tag-added"
+        else:
+            kind = "qa-tag-changed"
+        changes.append(BriefTagChange(ac, kind, before.get(ac, ()), after.get(ac, ())))
+    return tuple(changes)
+
+
+def compare_brief_handoff(existing_brief: str, draft_body: str) -> BriefComparison:
+    existing_plan = QaPlan.parse(existing_brief)
+    listed = issue_criteria(draft_body)
+    criteria = listed or numbered(draft_body)
+    missing = []
+    if not existing_brief.strip():
+        missing.append("brief-empty")
+    if not criteria:
+        missing.append("draft-criteria-missing")
+    if missing:
+        return BriefComparison(existing_plan is not None, status="missing", problems=tuple(missing))
+
+    titles = [title for title, _ in qa_journeys._sections(qa_journeys._unfenced(existing_brief))]
+    problems = []
+    if titles.count("QA journeys") > 1 or titles.count("QA criteria") > 1:
+        problems.append("brief-qa-plan-duplicate")
+    if existing_plan:
+        counts = Counter(check.ac for check in existing_plan.checks)
+        problems.extend(f"brief-check-duplicate:{ac}" for ac, count in counts.items() if count > 1)
+    for criterion in criteria:
+        prefix = _AC_PREFIX.match(criterion.text)
+        if prefix and prefix[1].lower() != criterion.id:
+            problems.append(f"draft-ac-prefix-mismatch:{criterion.id}!={prefix[1].lower()}")
+    if problems:
+        return BriefComparison(existing_plan is not None, status="ambiguous", problems=tuple(problems))
+
+    if existing_plan is None:
+        if "QA journeys" not in titles and "QA criteria" not in titles:
+            return BriefComparison(False, status="no-qa-plan")
+        return BriefComparison(False, status="malformed", problems=("brief-qa-plan-malformed",))
+    journey_ids = {journey.id for journey in existing_plan.journeys}
+    if ("QA criteria" in titles and not existing_plan.checks) or any(
+        not journey_ids.issuperset(check.journeys) for check in existing_plan.checks
+    ):
+        return BriefComparison(False, status="malformed", problems=("brief-qa-plan-malformed",))
+
+    proposed_plan = qa_plan(
+        existing_plan.verify,
+        existing_plan.base_sha,
+        existing_plan.journeys,
+        ((criterion.id, criterion.text) for criterion in criteria),
+    )
+    if any(not qa_journeys.ID.fullmatch(j) for check in proposed_plan.checks for j in check.journeys):
+        return BriefComparison(True, status="malformed", problems=("draft-qa-tag-malformed",))
+    tag_changes = _brief_tag_changes(existing_plan, proposed_plan, {criterion.id for criterion in criteria})
+    rendered = qa_scenarios(
+        Comment(id="existing-brief", author="orchestrator", body=existing_brief, created_at=0.0),
+        listed,
+        (),
+    )
+    if isinstance(rendered, EditedTag):
+        return BriefComparison(
+            has_qa_plan=True,
+            status="edited-tag",
+            tag_changes=tag_changes,
+            edited_tag_criterion=rendered.criterion,
+            edited_tag_reason=rendered.reason,
+        )
+    assert isinstance(rendered, LiveScenarios)
+    if tag_changes:
+        return BriefComparison(True, status="ambiguous", problems=("draft-criteria-unlisted",))
+
+    proposed_live = from_plan(proposed_plan)
+    proposed_by_criterion = {scenario.criterion: scenario for scenario in proposed_live.scenarios}
+    checks_by_ac = {check.ac: check for check in existing_plan.checks}
+    regression_ids = frozenset(rendered.regression)
+    changes: list[BriefPassTestChange] = []
+    for active in rendered.scenarios:
+        proposed = proposed_by_criterion[active.criterion]
+        if active.passes == proposed.passes:
+            continue
+        changes.append(
+            BriefPassTestChange(
+                scenario_id=active.id,
+                criterion=active.criterion,
+                lane="regression" if active.id in regression_ids else "new",
+                journeys=checks_by_ac[active.criterion].journeys,
+                frozen_pass_test=active.passes,
+                proposed_pass_test=proposed.passes,
+            )
+        )
+    return BriefComparison(True, status="drift" if changes else "match", pass_test_changes=tuple(changes))
 
 
 @dataclass(frozen=True)
@@ -1397,6 +1623,78 @@ def _unavailable_state(text: str) -> tuple[str, str] | None:
     return None
 
 
+def _observed(outcome: re.Match[str], text: str) -> tuple[bool, str]:
+    """Whether the outcome shows (True) or omits (False) its result, and that result."""
+    words = (outcome.group("object") or outcome.group("subject")).lower().split()
+    shown = bool(outcome.group("object")) and not _OMISSION_VERB.match(outcome.group(0)) and words[0] != "no"
+    if _OUTCOME_NEGATION.search(text[:outcome.start()]):
+        shown = not shown
+    words = [word for word in words if word != "no"][-2:]
+    return shown, " ".join([*words[:-1], words[-1].removesuffix("s")])
+
+
+def _states_in(text: str) -> Iterator[tuple[int, str]]:
+    for match in _RECOVERY_STATE.finditer(text):
+        if not _STATE_NEGATION.search(text[:match.start()]):
+            yield match.start(), str(match.lastgroup)
+
+
+def _actions_in(text: str) -> frozenset[tuple[str, str]]:
+    return frozenset(
+        (match.group("verb").lower(), _action_target(match.group("target"))) for match in _UI_ACTION.finditer(text)
+    )
+
+
+def _action_target(target: str) -> str:
+    words = " ".join(target.strip("`\"'").lower().split())
+    return _ACTION_TARGET_NOUN.sub("", words) or words
+
+
+def _nearest_state(states: Sequence[tuple[int, str]], start: int, end: int, lo: int, hi: int) -> str | None:
+    before = [state for pos, state in states if lo <= pos < start]
+    return before[-1] if before else next((state for pos, state in states if end <= pos < hi), None)
+
+
+def _bound_outcomes(text: str) -> Iterator[tuple[str | None, frozenset[tuple[str, str]], bool, str]]:
+    """Each outcome with the state in its own clause, else the state it follows (else the first after it),
+    and the actions since the previous outcome."""
+    states = list(_states_in(text))
+    breaks = [match.end() for match in _OUTCOME_CLAUSE_BREAK.finditer(text)]
+    previous_end = 0
+    for match in _STATE_OUTCOME.finditer(text):
+        lo = max((pos for pos in breaks if pos <= match.start()), default=0)
+        hi = min((pos for pos in breaks if pos >= match.end()), default=len(text))
+        state = _nearest_state(states, match.start(), match.end(), lo, hi) or _nearest_state(
+            states, match.start(), match.end(), 0, len(text)
+        )
+        yield (state, _actions_in(text[previous_end:match.start()]), *_observed(match, text))
+        previous_end = match.end()
+
+
+@dataclass(frozen=True)
+class _StateOutcome:
+    state: str
+    phrase: str
+    actions: frozenset[tuple[str, str]]
+    shown: bool
+    result: str
+
+    def reached_by(self, pass_text: str) -> bool:
+        return (self.state, self.actions, self.shown, self.result) in _bound_outcomes(pass_text)
+
+
+def _state_outcome(text: str) -> _StateOutcome | None:
+    if _STATIC_SURFACE.search(text) or _BACKEND_ASSERTION.search(text):
+        return None
+    outcome = _STATE_OUTCOME.search(text)
+    if outcome is None:
+        return None
+    state, actions, shown, result = next(_bound_outcomes(text))
+    if state is None:
+        return None
+    return _StateOutcome(state, " ".join(outcome.group(0).split()), actions, shown, result)
+
+
 def _clause_negated_at(clause: str, state: str, pos: int, end: int) -> bool:
     before = clause[:pos]
     if _SEED_PREFIX_NEGATION.search(before) or _SEED_NEEDS_PREFIX.search(before):
@@ -1520,15 +1818,19 @@ def _review_coverage(
     assumed_environment: Sequence[str] = (),
 ) -> Iterator[CriterionPreview]:
     claims = []
-    live: dict[str, CriterionPreview] = {}
+    live: dict[str, list[tuple[CriterionPreview, str]]] = {}
     unreachable: dict[str, CriterionPreview] = {}
     for item in items:
         tags, text = _extract_req_tags(item.text)
         reqs = tuple(dict.fromkeys(req for ids, _ in tags for req in ids))
         claims.append((item, text, reqs))
-        if item.owner == "qa":
-            target = live if item.qa_gate_status == "covered" else unreachable
-            target.update(dict.fromkeys(reqs, item))
+        if item.owner == "qa" and item.qa_gate_status == "covered":
+            pass_text = _QA_TAG.sub("", _AC_PREFIX.sub("", text))
+            for req in reqs:
+                live.setdefault(req, []).append((item, pass_text))
+        elif item.owner == "qa":
+            unreachable.update(dict.fromkeys(reqs, item))
+    has_qa = any(item.owner == "qa" for item in items)
 
     for item, text, reqs in claims:
         if item.owner != "review":
@@ -1538,26 +1840,37 @@ def _review_coverage(
         inline = _REVIEW_TAG.match(text)
         claim_text = text[inline.end():] if inline else text
         evidence = _ui_evidence(claim_text)
-        if evidence is None and item.id not in qa_mapped_ids:
+        outcome = _state_outcome(claim_text) if has_qa else None
+        if evidence is None and outcome is None and item.id not in qa_mapped_ids:
             yield item
             continue
 
         reqs = _visible_reqs(item.text, reqs)
-        missing = [req for req in reqs if req not in live]
+        credited = {
+            req: check
+            for req in reqs
+            if (check := next(
+                (check for check, pass_text in live.get(req, ()) if outcome is None or outcome.reached_by(pass_text)),
+                None,
+            ))
+        }
+        missing = [req for req in reqs if req not in credited]
         if reqs and not missing:
             links = ", ".join(
-                f"`{req}` via `{live[req].id}` ({_format_journey_names(live[req].journeys or ())})"
-                for req in reqs
+                f"`{req}` via `{check.id}` ({_format_journey_names(check.journeys or ())})"
+                for req, check in credited.items()
             )
             yield replace(item, qa_gate_reason=f"supporting review proof for {links}")
             continue
 
         if evidence and item.assignment == "review-mapped":
             evidence = claim_text
-        subject = (
-            f'UI-observable criterion ("{" ".join(evidence.split())}")'
-            if evidence else "criterion mapped to QA in proof notes"
-        )
+        if evidence:
+            subject = f'UI-observable criterion ("{" ".join(evidence.split())}")'
+        elif outcome:
+            subject = f'UI-observable {outcome.state} state ("{outcome.phrase}")'
+        else:
+            subject = "criterion mapped to QA in proof notes"
         source = "by default"
         if inline:
             source = "by the `review:` prefix"
@@ -1572,6 +1885,13 @@ def _review_coverage(
             elif qa_gate == "report":
                 reason += " `qa.gate: report` notes this in review."
             reason += f" {_qa_tag_correction(journeys, missing, unreachable)}"
+            if outcome and (shared := [req for req in missing if req in live]):
+                reason += " " + " ".join(
+                    f"{_format_journey_names([check.id for check, _ in live[req]])} share `{req}` but no pass test "
+                    f"reaches the {outcome.state} state and observes the {outcome.result} "
+                    f"{'shown' if outcome.shown else 'omitted'}."
+                    for req in shared
+                )
             if phrase := _missing_state_seed(
                 claim_text, assumed_environment, allow_criterion_seed=False
             ):

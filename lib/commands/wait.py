@@ -305,6 +305,11 @@ def _orchestrator_stop_action(argv: list[str]) -> int:
     parser.add_argument("--trusted-sender", action="append", default=[])
     parser.add_argument("--approver-sender", action="append", default=[])
     parser.add_argument("--max-sender", action="append", default=[])
+    parser.add_argument("--held-intent", default=None)
+    parser.add_argument("--request-origin", default=None)
+    parser.add_argument("--held-head", default=None)
+    parser.add_argument("--target-head", default=None)
+    parser.add_argument("--request-text", default=None)
     args = parser.parse_args(argv)
     try:
         decision = decide_stop_action(
@@ -319,6 +324,11 @@ def _orchestrator_stop_action(argv: list[str]) -> int:
             trusted_senders=args.trusted_sender,
             approver_senders=args.approver_sender,
             max_senders=args.max_sender,
+            held_intent=args.held_intent,
+            request_origin=args.request_origin,
+            held_head=args.held_head,
+            target_head=args.target_head,
+            request_text=args.request_text,
         )
     except (OrchestrateError, ValueError) as exc:
         print(f"orch orchestrator stop-action: {exc}", file=sys.stderr)

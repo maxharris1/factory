@@ -7,6 +7,7 @@ facts.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -35,6 +36,7 @@ from lib.dispatch.types import Comment, QaDiff, QaTargets, RouteError, TrackedTi
 from lib.factory_md import QA_RUNNERS, QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
+from lib.markdown_items import MARKDOWN
 from lib.qa_evidence import MANIFEST_NAME, has_visual_evidence
 from lib.qa_runner_policy import QaRunnerDecision, decide_qa_runner
 from lib.qa_storage import PASS_OUTPUT, pack_key
@@ -43,6 +45,8 @@ from lib.redact import redact
 from lib.update_check import HeadDiff
 
 if TYPE_CHECKING:
+    from markdown_it.token import Token
+
     from lib.evidence.scenarios import LiveScenarios
     from lib.qa_attribution import Cause, LaneChecks, Role
     from lib.role_context import KnowledgeContext
@@ -52,8 +56,23 @@ _QA_RUN = re.compile(r"^\s*<!--\s*qa-run\s+([A-Za-z0-9._:-]+)\s*-->\s*$", re.MUL
 _TAGGED = re.compile(r"^\s*(?:[-*+]\s+)?(\[(blocking|drift)\].*?)\s*$")
 _EVIDENCE = re.compile(r"^\s*(?:[-*+]\s+)?Evidence:\s*(\S+)", re.MULTILINE)
 _TARGET = re.compile(r"\btarget ([A-Za-z0-9][\w-]*)/([A-Za-z0-9][\w-]*)")
-_SCENARIO_ROW = re.compile(r"^\s*\|\s*(qa-[1-9][0-9]*)\s*\|(.*)\|\s*$")
-_RESULT_WORDS = ("Verified", "Failed", "Drift")
+_QA_SCENARIO_ID = re.compile(r"^qa-[1-9][0-9]*$")
+_NON_FAILURE_RESULT_WORDS = frozenset({"Verified", "Passed", "Needs human"})
+_RESULT_WORDS = ("Verified", "Passed", "Needs human", "Failed", "Drift")
+_PIPE_CELL_SPLIT = re.compile(r"(?<!\\)\|")
+_HEADERLESS_QA_ROW = re.compile(r"^\s*qa-[0-9]+\s*\|", re.IGNORECASE)
+_TAGGED_CLAIM = re.compile(
+    r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?[*_]*\[(blocking|drift|unresolved)\][*_]*(.*)$",
+    re.IGNORECASE,
+)
+_HTML_BREAK = re.compile(r"^<br\s*/?>$", re.IGNORECASE)
+_CLAIM_QA_REF = re.compile(r"(?<![A-Za-z0-9_-])(qa-[0-9]+)(?![A-Za-z0-9_-])", re.IGNORECASE)
+_LEADING_CLAIM_QA = re.compile(r"^\s*(?:[(\[]+\s*)*(qa-[0-9]+)(?![A-Za-z0-9_-])", re.IGNORECASE)
+_LEADING_LEGACY_FINDING = re.compile(r"^\s*(?:[(\[]+\s*)*f-1(?![A-Za-z0-9_-])", re.IGNORECASE)
+_EXTRA_LEGACY_REF = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:f-[0-9]+|s-[0-9]+|scenario\s+[0-9]+)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
 _HTTPS_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _QA_RESULTS = ("PASS", "PARTIAL", "FAIL", "BLOCKED")
 NOT_QA_REASON = "not tagged qa: (verified outside live QA)"
@@ -176,6 +195,11 @@ class Wait:
 
 
 @dataclass(frozen=True)
+class HonorOverrule:
+    report_id: str
+
+
+@dataclass(frozen=True)
 class FixFromQa:
     report_id: str
 
@@ -217,7 +241,17 @@ class CheckEvidence:
 
 
 GateAction = (
-    Proceed | Wait | FixFromQa | ReviewFix | EnsureQa | RetryQa | ParkQa | MaintainSkill | CancelQa | CheckEvidence
+    Proceed
+    | HonorOverrule
+    | Wait
+    | FixFromQa
+    | ReviewFix
+    | EnsureQa
+    | RetryQa
+    | ParkQa
+    | MaintainSkill
+    | CancelQa
+    | CheckEvidence
 )
 
 ENV_RETRIES = 1
@@ -270,8 +304,88 @@ class QaEvidence:
     evidence_url: str | None
 
 
+def report_revision(comment: Comment) -> str:
+    payload = json.dumps(
+        {
+            "id": comment.id,
+            "edited_at": None if comment.edited_at is None else float(comment.edited_at),
+            "body": comment.body,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def failed_column(qa: QaFix | None) -> str | None:
     return json.dumps(sorted(qa.failed)) if qa is not None and qa.failed else None
+
+
+def report_id_column(qa: QaFix | None) -> str | None:
+    if qa is None or qa.diagnosis is None or not qa.diagnosis.source.comment_id:
+        return None
+    return qa.diagnosis.source.comment_id
+
+
+def report_revision_for(ticket: TrackedTicket, report_id: str | None) -> str | None:
+    if not report_id:
+        return None
+    report = next((comment for comment in ticket.comments if comment.id == report_id), None)
+    return None if report is None else report_revision(report)
+
+
+def unique_primary_qa_run(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    head: str | None,
+    report_id: str | None,
+) -> str | None:
+    if not head or not report_id:
+        return None
+    rows = connection.execute(
+        """
+        SELECT run_id, head, state, result
+        FROM qa_runs
+        WHERE repo = ? AND ticket_id = ? AND arm = 'primary' AND comment_id = ?
+        ORDER BY rowid
+        """,
+        (*key, report_id),
+    ).fetchall()
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if row["state"] != "reported" or row["result"] != "FAIL":
+        return None
+    run_id = str(row["run_id"])
+    if row["head"] == head:
+        return run_id
+    carried_rows = connection.execute(
+        """
+        SELECT run_id, reason
+        FROM qa_runs
+        WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary'
+          AND state = 'reported' AND result = 'FAIL' AND scope = 'none'
+          AND reason LIKE 'carried:%'
+        ORDER BY rowid DESC
+        """,
+        (*key, head),
+    ).fetchall()
+    for carried_row in carried_rows:
+        carried = str(carried_row["reason"]).removeprefix("carried:")
+        seen = {str(carried_row["run_id"])}
+        while carried and carried not in seen:
+            seen.add(carried)
+            if carried == run_id:
+                return run_id
+            source = connection.execute(
+                "SELECT reason FROM qa_runs WHERE run_id = ?",
+                (carried,),
+            ).fetchone()
+            if source is None:
+                break
+            reason = source["reason"] or ""
+            carried = reason.removeprefix("carried:") if reason.startswith("carried:") else ""
+    return None
 
 
 def _carried_report(connection: sqlite3.Connection, job: sqlite3.Row) -> str | None:
@@ -300,14 +414,82 @@ def _approving_carried(
     return approving is not None and _carried_report(connection, approving) == report_id
 
 
+def _overrule_honored(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    head: str,
+    report_id: str,
+) -> bool:
+    key = (ticket.repo.lower(), ticket.ticket_id)
+    run_id = unique_primary_qa_run(connection, key, head, report_id)
+    if run_id is None:
+        return False
+    report = next((comment for comment in ticket.comments if comment.id == report_id), None)
+    if report is None:
+        return False
+    tokens = MARKDOWN.parse(report.body)
+    rows = _validated_scenario_rows(tokens)
+    if rows is None:
+        return False
+    failed = {qa_id for qa_id, word in rows if word == "Failed"}
+    if not failed or not _finding_claims_match(tokens, failed):
+        return False
+    revision = report_revision(report)
+    matched = connection.execute(
+        """
+        SELECT o.scenario_id, stop.qa_failed
+        FROM qa_overrules AS o
+        JOIN review_events AS stop
+          ON stop.repo = o.repo
+         AND stop.ticket_id = o.ticket_id
+         AND stop.comment_id = o.verdict_id
+         AND stop.outcome IN ('waiting-max-repeat', 'capped-review')
+         AND stop.qa_report_id = o.report_id
+         AND stop.qa_head = o.head
+         AND stop.qa_run_id = o.qa_run_id
+         AND stop.qa_report_revision = o.report_revision
+        JOIN review_events AS overrule
+          ON overrule.repo = o.repo
+         AND overrule.ticket_id = o.ticket_id
+         AND overrule.comment_id = o.comment_id
+         AND overrule.outcome = 'overruled-finding'
+        WHERE o.repo = ?
+          AND o.ticket_id = ?
+          AND o.head = ?
+          AND o.qa_run_id = ?
+          AND o.report_id = ?
+          AND o.report_revision = ?
+        """,
+        (*key, head, run_id, report_id, revision),
+    ).fetchall()
+    overruled: set[str] = set()
+    for row in matched:
+        if not row["qa_failed"]:
+            continue
+        try:
+            stop_failed = json.loads(row["qa_failed"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(stop_failed, list) and row["scenario_id"] in stop_failed:
+            overruled.add(str(row["scenario_id"]))
+    return failed <= overruled
+
+
 def decide_gate(
-    verdict: str, status: QaStatus, *, waited_out: bool = False, checked: bool = False
+    verdict: str,
+    status: QaStatus,
+    *,
+    waited_out: bool = False,
+    checked: bool = False,
+    overruled: bool = False,
 ) -> GateAction:
     match verdict, status:
         case "APPROVE", Covered(report_id) if report_id and not checked:
             return CheckEvidence(report_id)
         case "APPROVE", Covered():
             return Proceed()
+        case "APPROVE", Failed(report_id) if overruled:
+            return HonorOverrule(report_id)
         case "APPROVE", Failed(report_id):
             return FixFromQa(report_id)
         case "APPROVE", Drifted(report_id):
@@ -1093,7 +1275,13 @@ class QaCoordinator:
                 )
             )
         )
-        return decide_gate(verdict, status, waited_out=waited_out, checked=checked)
+        overruled = False
+        if verdict == "APPROVE" and isinstance(status, Failed):
+            with self.connect() as connection:
+                overruled = _overrule_honored(connection, ticket, head, status.report_id)
+        return decide_gate(
+            verdict, status, waited_out=waited_out, checked=checked, overruled=overruled
+        )
 
     def _evidence_checked(
         self, ticket: TrackedTicket, approve_id: str, head: str, report_id: str
@@ -1204,7 +1392,7 @@ class QaCoordinator:
         last = connection.execute(
             """
             SELECT qa_runs.run_id, qa_runs.patch_id, qa_runs.round, qa_runs.attempt,
-                   qa_runs.scope, qa_runs.runner, jobs.id AS job_id, jobs.detail
+                   qa_runs.scope, qa_runs.runner, qa_runs.state, qa_runs.result, jobs.id AS job_id, jobs.detail
             FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
             WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.head = ?
               AND qa_runs.arm = 'primary'
@@ -1231,6 +1419,15 @@ class QaCoordinator:
         live = _live_from_detail(detail)
         targets, visual_gaps = _preserved_visuals(detail)
         runner, assignment = _carried(detail, str(last["runner"]), qa)
+        # An explicit environment resume starts a new cycle. Automatic retries
+        # and persisted experiment assignments keep their existing selection.
+        if (
+            last["state"] == "reported" and last["result"] == "BLOCKED"
+            and qa.allocation is None and not qa.shootout and "assignment" not in detail
+            and len(qa.runners) == 2 and {item.name for item in qa.runners} == {"claude-cloud", "cursor-cloud"}
+            and last["runner"] == detail.get("runner") == qa.runners[1].name
+        ):
+            runner = qa.runners[0].name
         self._queue_run(
             connection,
             ticket,
@@ -1411,15 +1608,25 @@ class QaCoordinator:
             f"waiting-max-qa: QA at {head} failed on its environment {ENV_RETRIES + 1} times; "
             f"the APPROVE {_comment_link(comment)} waits for Max"
         )
+        with self.connect() as connection:
+            resumed_by = _resumed_by(connection, ticket.repo, ticket.ticket_id, head)
+        source_comment_id, once_key = comment.id, head
+        if resumed_by is not None:
+            source_comment_id, once_key = resumed_by, f"{head}:{resumed_by}"
+            link = next(
+                (_comment_link(item) for item in ticket.comments if item.id == resumed_by),
+                f"comment:{resumed_by}",
+            )
+            message += f" after the resume {link}"
         detail = json.loads(self.port._project_wake_detail(ticket, message))
         detail["diagnosis"] = asdict(self.diagnose(ticket, head=head))
         self.port.wake_grok_once(
             ticket,
             reason="qa-env-failed",
-            source_comment_id=comment.id,
+            source_comment_id=source_comment_id,
             detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
             head=head,
-            once_key=head,
+            once_key=once_key,
         )
 
     def pause(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
@@ -2082,13 +2289,214 @@ def _prior(connection: sqlite3.Connection, where: str, args: tuple) -> Prior | N
     return None if row is None else Prior(row["run_id"], row["head"], row["result"])
 
 
+@dataclass(frozen=True)
+class _ParsedTableRow:
+    cells: tuple[str, ...]
+    result_col: int | None = None
+
+
+def _split_pipe_row(line: str) -> tuple[str, ...]:
+    stripped = line.strip()
+    inner = stripped[1:] if stripped.startswith("|") else stripped
+    if inner.endswith("|") and not inner.endswith(r"\|"):
+        inner = inner[:-1]
+    return tuple(part.replace(r"\|", "|").strip() for part in _PIPE_CELL_SPLIT.split(inner))
+
+
+def _table_rows(tokens: Sequence[Token]) -> list[_ParsedTableRow]:
+    rows: list[_ParsedTableRow] = []
+    quoted = 0
+    in_thead = False
+    in_tbody = False
+    in_cell = False
+    result_col: int | None = None
+    cells: list[str] = []
+    cell_parts: list[str] = []
+    for index, token in enumerate(tokens):
+        if token.type == "blockquote_open":
+            quoted += 1
+            continue
+        if token.type == "blockquote_close":
+            quoted -= 1
+            continue
+        if quoted:
+            continue
+        if token.type == "table_open":
+            in_thead = False
+            in_tbody = False
+            result_col = None
+        elif token.type == "table_close":
+            in_thead = False
+            in_tbody = False
+            result_col = None
+        elif token.type == "thead_open":
+            in_thead = True
+        elif token.type == "thead_close":
+            in_thead = False
+        elif token.type == "tbody_open":
+            in_tbody = True
+        elif token.type == "tbody_close":
+            in_tbody = False
+        elif token.type == "tr_open" and (in_thead or in_tbody):
+            cells = []
+        elif token.type in ("th_open", "td_open") and (in_thead or in_tbody):
+            in_cell = True
+            cell_parts = []
+        elif token.type == "inline" and in_cell:
+            cell_parts.append(token.content)
+        elif token.type in ("th_close", "td_close") and in_cell:
+            cells.append(" ".join(cell_parts).strip())
+            in_cell = False
+        elif token.type == "tr_close" and in_thead:
+            if any(_QA_SCENARIO_ID.fullmatch(cell) or cell in _RESULT_WORDS for cell in cells):
+                rows.append(_ParsedTableRow(tuple(cells), None))
+            else:
+                result_cols = [idx for idx, cell in enumerate(cells) if cell.casefold() == "result"]
+                result_col = result_cols[0] if len(result_cols) == 1 else None
+        elif token.type == "tr_close" and in_tbody:
+            rows.append(_ParsedTableRow(tuple(cells), result_col))
+        elif token.type == "inline" and index > 0 and tokens[index - 1].type == "paragraph_open":
+            for line in token.content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("|") or _HEADERLESS_QA_ROW.match(stripped):
+                    rows.append(_ParsedTableRow(_split_pipe_row(stripped), None))
+    return rows
+
+
+def _row_result_word(row: _ParsedTableRow) -> tuple[str | None, bool]:
+    if len(row.cells) < 2:
+        return None, False
+    if row.result_col is not None:
+        if row.result_col >= len(row.cells):
+            return None, False
+        cell = row.cells[row.result_col]
+        word = cell if cell in _RESULT_WORDS else None
+        other_words = [
+            other
+            for idx, other in enumerate(row.cells)
+            if idx != 0 and idx != row.result_col and other in _RESULT_WORDS
+        ]
+        if other_words and (word is None or any(other != word for other in other_words)):
+            return word, True
+        return word, False
+    matches = [cell for cell in row.cells[1:] if cell in _RESULT_WORDS]
+    if not matches:
+        return None, False
+    if len(set(matches)) > 1:
+        return None, True
+    return matches[0], False
+
+
+def _validated_scenario_rows(tokens: Sequence[Token]) -> list[tuple[str, str]] | None:
+    raw_rows = _table_rows(tokens)
+    if not raw_rows:
+        return None
+    validated: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for row in raw_rows:
+        if len(row.cells) < 2:
+            return None
+        qa_id = row.cells[0]
+        if not _QA_SCENARIO_ID.fullmatch(qa_id) or qa_id in seen:
+            return None
+        word, ambiguous = _row_result_word(row)
+        if ambiguous or word is None:
+            return None
+        if word != "Failed" and word not in _NON_FAILURE_RESULT_WORDS:
+            return None
+        seen.add(qa_id)
+        validated.append((qa_id, word))
+    return validated
+
+
+def _inline_visible_text(token: Token) -> str:
+    if token.children is None:
+        return token.content
+    parts: list[str] = []
+    for child in token.children:
+        if child.type in ("text", "code_inline"):
+            parts.append(child.content)
+        elif child.type in ("softbreak", "hardbreak"):
+            parts.append("\n")
+        elif child.type == "image":
+            parts.append(_inline_visible_text(child))
+        elif child.type == "html_inline" and _HTML_BREAK.fullmatch(child.content.strip()):
+            parts.append("\n")
+    return "".join(parts)
+
+
+def _extract_tagged_claims(tokens: Sequence[Token]) -> list[tuple[str, str]]:
+    claims: list[tuple[str, str]] = []
+    quoted = 0
+    for index, token in enumerate(tokens):
+        if token.type == "blockquote_open":
+            quoted += 1
+        elif token.type == "blockquote_close":
+            quoted -= 1
+        elif (
+            not quoted
+            and token.type == "inline"
+            and index > 0
+            and tokens[index - 1].type in ("paragraph_open", "heading_open")
+        ):
+            current: tuple[str, list[str]] | None = None
+            for line in _inline_visible_text(token).splitlines():
+                stripped = line.strip()
+                match = _TAGGED_CLAIM.match(line)
+                if match is not None:
+                    if current is not None:
+                        claims.append((current[0], " ".join(current[1])))
+                    current = (match.group(1).lower(), [match.group(2)])
+                    continue
+                if current is not None:
+                    if (
+                        not stripped
+                        or stripped.startswith("|")
+                        or _HEADERLESS_QA_ROW.match(stripped)
+                        or _EVIDENCE.match(line)
+                    ):
+                        claims.append((current[0], " ".join(current[1])))
+                        current = None
+                    else:
+                        current[1].append(stripped)
+            if current is not None:
+                claims.append((current[0], " ".join(current[1])))
+    return claims
+
+
+def _finding_claims_match(tokens: Sequence[Token], failed: set[str]) -> bool:
+    claims = _extract_tagged_claims(tokens)
+    if any(tag in ("drift", "unresolved") for tag, _ in claims):
+        return False
+    blocking = [rest for tag, rest in claims if tag == "blocking"]
+    for rest in blocking:
+        qa_refs = {ref.lower() for ref in _CLAIM_QA_REF.findall(rest)}
+        named = _LEADING_CLAIM_QA.match(rest)
+        if named is not None:
+            qa_id = named.group(1).lower()
+            if not _QA_SCENARIO_ID.fullmatch(qa_id) or qa_id not in failed or qa_refs != {qa_id}:
+                return False
+            continue
+        legacy = _LEADING_LEGACY_FINDING.match(rest)
+        if (
+            legacy is not None
+            and len(blocking) == 1
+            and len(failed) == 1
+            and not qa_refs
+            and _EXTRA_LEGACY_REF.search(rest[legacy.end() :]) is None
+        ):
+            continue
+        return False
+    return True
+
+
 def _scenario_rows(body: str) -> list[tuple[str, str | None]]:
-    rows = []
-    for line in body.splitlines():
-        match = _SCENARIO_ROW.match(line)
-        if match:
-            cells = [cell.strip() for cell in match.group(2).split("|")]
-            rows.append((match.group(1), next((cell for cell in cells if cell in _RESULT_WORDS), None)))
+    rows: list[tuple[str, str | None]] = []
+    for row in _table_rows(MARKDOWN.parse(body)):
+        if len(row.cells) < 2 or not _QA_SCENARIO_ID.fullmatch(row.cells[0]):
+            continue
+        word, _ambiguous = _row_result_word(row)
+        rows.append((row.cells[0], word))
     return rows
 
 
@@ -2126,6 +2534,8 @@ def _reported_run(
     ).fetchall()
     if run_id is None and "attempt" in fields and len(rows) > 1:
         return next((row for row in rows if row["handoff"] == comment_id), None)
+    if run_id is None and any(row["comment_id"] is not None for row in rows):
+        rows = [row for row in rows if row["handoff"] == comment_id or row["comment_id"] is not None]
     return rows[0] if rows else None
 
 
@@ -2159,6 +2569,24 @@ def _superseded(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def _resumed_by(connection: sqlite3.Connection, repo: str, ticket_id: str, head: str) -> str | None:
+    found = connection.execute(
+        """
+        SELECT jobs.source_comment_id FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
+        WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.head = ?
+          AND qa_runs.arm = 'primary'
+          AND qa_runs.rowid > (
+              SELECT MAX(rowid) FROM qa_runs
+              WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary'
+                AND reason = 'resumed-qa'
+          )
+        ORDER BY qa_runs.rowid LIMIT 1
+        """,
+        (repo.lower(), ticket_id, head) * 2,
+    ).fetchone()
+    return None if found is None else found["source_comment_id"]
 
 
 def _env_failure(row: sqlite3.Row) -> bool:

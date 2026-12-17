@@ -7,9 +7,10 @@ import re
 import sqlite3
 import sys
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from lib.dispatch.bookkeeping import LockLedger, locked_write
 from lib.dispatch.helpers import (
     _comment_link,
     _planner_harness,
@@ -29,7 +30,7 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
-from lib.feeder_gates import FILE_PATH, matches_at_or_under, parse_gate_lines, path_matches, path_tokens
+from lib.feeder_gates import FILE_PATH, Ref, github_ref, matches_at_or_under, parse_gate_lines, path_matches, path_tokens
 from lib.followups import (
     SPLIT_DEPENDS_WORST,
     SplitPart,
@@ -63,6 +64,33 @@ _SPLIT_COHORT_LABEL = "factory:v2"
 
 def _split_issue_number(ticket: TrackedTicket) -> str:
     return (ticket.source_issue or ticket.ticket_id).removeprefix("#")
+
+
+@dataclass(frozen=True)
+class SplitAncestor:
+    parent_issue: int
+    parent_pr: int
+
+
+def read_split_ancestors(connection: sqlite3.Connection, repo: str, issue: int) -> tuple[SplitAncestor, ...]:
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'split_lineage'"
+    ).fetchone():
+        return ()
+    repo = repo.lower()
+    ancestors = []
+    seen = {issue}
+    while True:
+        row = connection.execute(
+            "SELECT parent_issue, parent_pr FROM split_lineage WHERE repo = ? AND child_issue = ?",
+            (repo, issue),
+        ).fetchone()
+        if row is None or row[0] in seen:
+            return tuple(ancestors)
+        ancestor = SplitAncestor(*row)
+        ancestors.append(ancestor)
+        issue = ancestor.parent_issue
+        seen.add(issue)
 
 
 def _split_parent_number(ticket: TrackedTicket) -> int | None:
@@ -143,9 +171,27 @@ def _split_child_risk(parent_risk: str, part: SplitPart, hold_paths: Collection[
     return "high"
 
 
-def _child_risk(ticket: TrackedTicket, part: SplitPart) -> str:
+def _parent_risk(ticket: TrackedTicket, parent_labels: Collection[str] = ()) -> str:
+    if ticket.risk == "high":
+        return "high"
+    from lib.feeder import parse_intake
+
+    if parse_intake(_parent_body(ticket) or "", parent_labels).risk == "high":
+        return "high"
+    return ticket.risk
+
+
+def _child_risk(
+    ticket: TrackedTicket,
+    part: SplitPart,
+    parent_labels: Collection[str] = (),
+) -> str:
     hold = ticket.factory.hold
-    return _split_child_risk(ticket.risk, part, hold.paths if hold is not None else ())
+    return _split_child_risk(
+        _parent_risk(ticket, parent_labels),
+        part,
+        hold.paths if hold is not None else (),
+    )
 
 
 def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
@@ -183,7 +229,13 @@ def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
     return approved_design_refs(ref for ref in raw if design_ref_ok(ref))
 
 
-_ParentContract = tuple[tuple[str, ...], tuple[str, ...], frozenset[str], tuple[tuple[str, str], ...]]
+@dataclass(frozen=True)
+class _ParentContract:
+    goal: tuple[str, ...]
+    out_of_scope: tuple[str, ...]
+    touches: frozenset[str]
+    sections: tuple[tuple[str, str], ...]
+    conflicts: frozenset[Ref]
 
 
 def _parent_body(ticket: TrackedTicket) -> str | None:
@@ -192,14 +244,31 @@ def _parent_body(ticket: TrackedTicket) -> str | None:
     return ticket.issue_body
 
 
+def _refresh_split_ticket(ticket: TrackedTicket) -> TrackedTicket:
+    if ticket.read_issue_body is None:
+        return ticket
+    body = ticket.read_issue_body()
+    if body is None:
+        raise RetryableStateError(
+            f"could not read source issue body for {ticket.repo}#{ticket.ticket_id}"
+        )
+    return replace(ticket, issue_body=body, read_issue_body=None)
+
+
 def _parent_contract(ticket: TrackedTicket) -> _ParentContract:
     from lib.feeder import parse_intake
 
-    body = _parent_body(ticket)
-    if body is None:
-        return (), (), frozenset(), ()
+    body = _parent_body(ticket) or ""
     parent = parse_intake(body, ())
-    return parent.goal, parent.out_of_scope, parse_gate_lines(body, ticket.repo).touches, slice_sections(body)
+    gates = parse_gate_lines(body, ticket.repo)
+    own_refs = {github_ref(ticket.repo, _split_issue_number(ticket)), github_ref(ticket.repo, ticket.ticket_id)}
+    return _ParentContract(
+        goal=parent.goal,
+        out_of_scope=parent.out_of_scope,
+        touches=gates.touches,
+        sections=slice_sections(body),
+        conflicts=gates.conflicts_with - own_refs,
+    )
 
 
 def _render_split_child(
@@ -213,22 +282,23 @@ def _render_split_child(
     depends_on: tuple[int, ...],
     journeys: tuple[Journey, ...],
     design_refs: tuple[str, ...],
+    parent_labels: Collection[str] = (),
 ) -> tuple[str, str]:
-    goal, out_of_scope, touches, sections = contract
     return split_issue(
         _split_issue_number(ticket),
         plan_url,
         comment_id,
         number,
         part,
-        _child_risk(ticket, part),
+        _child_risk(ticket, part, parent_labels),
         depends_on,
         journeys,
         design_refs,
-        goal=goal,
-        out_of_scope=out_of_scope,
-        touches=touches,
-        sections=sections,
+        goal=contract.goal,
+        out_of_scope=contract.out_of_scope,
+        touches=contract.touches,
+        sections=contract.sections,
+        conflicts=tuple(ref.label(ticket.repo) for ref in sorted(contract.conflicts, key=Ref.sort_key)),
     )
 
 
@@ -915,22 +985,23 @@ def _requirement_gap(parent: Iterable[Claim], children: Iterable[Claim]) -> tupl
 
 
 def _child_contract_defect(
-    contract: _ParentContract, number: int, part: SplitPart, child: IntakeTemplate, body: str
+    contract: _ParentContract, number: int, part: SplitPart, child: IntakeTemplate, body: str, repo: str
 ) -> str | None:
-    goal, out_of_scope, touches, _ = contract
-    if touches:
+    gates = parse_gate_lines(body, repo)
+    if gates.conflicts_with != contract.conflicts:
+        return "contract-mismatch: conflicts"
+    if contract.touches:
         for path in part.touches or ():
-            if not path_matches(touches, path):
+            if not path_matches(contract.touches, path):
                 return f"unverified-write-path: {path}"
-        actual = parse_gate_lines(body, "").touches
-        if not actual:
+        if not gates.touches:
             return f"missing-write-paths: part {number}"
-        if actual != set(_split_write_set(part, touches)):
+        if gates.touches != set(_split_write_set(part, contract.touches)):
             return "contract-mismatch: write paths"
-    expected_goal = (part.goal,) if part.goal else _ungated(goal)
+    expected_goal = (part.goal,) if part.goal else _ungated(contract.goal)
     if child.goal != expected_goal:
         return "contract-mismatch: goal"
-    if child.out_of_scope != _ungated(out_of_scope):
+    if child.out_of_scope != _ungated(contract.out_of_scope):
         return "contract-mismatch: out of scope"
     return None
 
@@ -947,6 +1018,7 @@ def _intake_split(
     *,
     comment_id: str = "",
     plan_url: str = "",
+    parent_labels: Collection[str] = (),
 ) -> _SplitCheck:
     from lib.feeder import parse_intake
     from lib.feeder.template import BODY_LIMIT
@@ -981,6 +1053,7 @@ def _intake_split(
             depends_on=(SPLIT_DEPENDS_WORST,) * len(depends[number - 1]),
             journeys=journeys[number - 1],
             design_refs=design_refs,
+            parent_labels=parent_labels,
         )
         child = parse_intake(body, (ticket.intake_label,))
         if len(body) >= BODY_LIMIT:
@@ -992,7 +1065,7 @@ def _intake_split(
         elif child.criteria != part.criteria:
             defect = f"criteria-mismatch: expected {len(part.criteria)} criteria, intake read {len(child.criteria)}"
         else:
-            defect = _child_contract_defect(contract, number, part, child, body)
+            defect = _child_contract_defect(contract, number, part, child, body, ticket.repo)
         if defect is None:
             children.append((child, body))
             continue
@@ -1003,7 +1076,7 @@ def _intake_split(
         )
         return _SplitCheck()
     parent_qa = QaPlan.parse(ticket.brief_comment.body) if ticket.brief_comment is not None else None
-    if missing_qa := missing_qa_parts(parts, _parent_qa_paths(ticket, parent_journeys, parent_qa), contract[2]):
+    if missing_qa := missing_qa_parts(parts, _parent_qa_paths(ticket, parent_journeys, parent_qa), contract.touches):
         reasons = "; ".join(f"part {number} touches qa paths and has no qa criterion" for number in missing_qa)
         print(
             f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: qa-missing: {reasons}",
@@ -1047,6 +1120,8 @@ class _PendingSplit:
 
 @runtime_checkable
 class PlanPort(Protocol):
+    lock_ledger: LockLedger
+
     @property
     def wake_routes(self) -> Mapping[str, Project]: ...
 
@@ -1447,10 +1522,17 @@ class PlanCoordinator:
         *,
         comment_id: str = "",
         plan_url: str = "",
+        parent_labels: Collection[str] = (),
     ) -> _SplitCheck:
         if ticket.factory.tickets != "github" or not ticket.intake_label:
             return _SplitCheck()
-        return _intake_split(ticket, plan_text, comment_id=comment_id, plan_url=plan_url)
+        return _intake_split(
+            ticket,
+            plan_text,
+            comment_id=comment_id,
+            plan_url=plan_url,
+            parent_labels=parent_labels,
+        )
 
     def _pending_split(self, ticket: TrackedTicket) -> _PendingSplit | None:
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -1573,17 +1655,22 @@ class PlanCoordinator:
             return ()
         return project.intake.priority_labels
 
-    def _split_labels(
+    def _parent_issue_labels(
         self, ticket: TrackedTicket, actions: ReviewActions
     ) -> tuple[str, ...]:
-        assert ticket.intake_label is not None
         parent = _split_parent_number(ticket)
         read = getattr(actions, "issue_labels", None)
         if parent is None or read is None:
-            return (ticket.intake_label,)
+            return ()
+        return tuple(read(ticket, parent))
+
+    def _split_labels(
+        self, ticket: TrackedTicket, parent_labels: Collection[str]
+    ) -> tuple[str, ...]:
+        assert ticket.intake_label is not None
         return _split_child_labels(
             ticket.intake_label,
-            read(ticket, parent),
+            parent_labels,
             self._project_priority_labels(ticket.repo),
         )
 
@@ -1602,16 +1689,22 @@ class PlanCoordinator:
                 ),
                 f"comment:{comment_id}",
             )
+            if ticket.factory.tickets != "github" or not ticket.intake_label:
+                self._park_rejected_split(ticket, pending, plan_url)
+                return
+            ticket = _refresh_split_ticket(ticket)
+            parent_labels = self._parent_issue_labels(ticket, actions)
             parts = self._auto_split_parts(
                 ticket,
                 pending.plan_text,
                 comment_id=comment_id,
                 plan_url=plan_url,
+                parent_labels=parent_labels,
             ).parts
             if not parts:
                 self._park_rejected_split(ticket, pending, plan_url)
                 return
-            labels = self._split_labels(ticket, actions)
+            labels = self._split_labels(ticket, parent_labels)
             numbers: list[int] = []
             journeys = split_journeys(parts, _parent_journeys(ticket))
             design_refs = _parent_design_refs(ticket)
@@ -1627,17 +1720,18 @@ class PlanCoordinator:
                     depends_on=tuple(numbers[ref - 1] for ref in depends),
                     journeys=journeys[number - 1],
                     design_refs=design_refs,
+                    parent_labels=parent_labels,
                 )
-                numbers.append(
-                    actions.file_issue(
-                        ticket,
-                        title,
-                        body,
-                        labels,
-                        split_marker(comment_id, number),
-                        pending.since,
-                    )
+                child_issue = actions.file_issue(
+                    ticket,
+                    title,
+                    body,
+                    labels,
+                    split_marker(comment_id, number),
+                    pending.since,
                 )
+                self._record_split_lineage(ticket, child_issue)
+                numbers.append(child_issue)
             actions.comment_once(
                 ticket,
                 split_comment(comment_id, tuple(numbers)),
@@ -1651,6 +1745,29 @@ class PlanCoordinator:
                 self.log(f"auto-split: {ticket.repo}#{ticket.ticket_id} merged before its PR closed; left open")
             return
         self._abandon_split(ticket, comment_id)
+
+    def _record_split_lineage(self, ticket: TrackedTicket, child_issue: int) -> None:
+        def record(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS split_lineage (
+                    repo TEXT NOT NULL,
+                    child_issue INTEGER NOT NULL,
+                    parent_issue INTEGER NOT NULL,
+                    parent_pr INTEGER NOT NULL,
+                    PRIMARY KEY (repo, child_issue)
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO split_lineage (repo, child_issue, parent_issue, parent_pr)
+                VALUES (?, ?, ?, ?) ON CONFLICT (repo, child_issue) DO NOTHING
+                """,
+                (ticket.repo.lower(), child_issue, int(_split_issue_number(ticket)), int(ticket.ticket_id)),
+            )
+
+        locked_write(self.connect, record, site="_record_split_lineage", ledger=self.port.lock_ledger)
 
     def _mark_split_closing(self, ticket: TrackedTicket, comment_id: str) -> None:
         with self.connect() as connection:

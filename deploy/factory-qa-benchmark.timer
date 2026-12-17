@@ -1,0 +1,11 @@
+[Unit]
+Description=Run offline factory QA benchmark four times daily (UTC)
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:37:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=factory-qa-benchmark.service
+
+[Install]
+WantedBy=timers.target

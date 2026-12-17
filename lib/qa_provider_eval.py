@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import shutil
 import sqlite3
 import sys
@@ -16,14 +17,15 @@ from itertools import combinations
 from pathlib import Path
 from statistics import NormalDist
 from types import MappingProxyType
+from typing import Literal, get_args
 
 from lib import eval_lane_health, qa_lane_diagnosis
 from lib.eval_qa_attribution import ClassifiedRun
 from lib.eval_report import QA_PAIR_EXCLUSIONS, QA_RESULTS, QA_SCOPES
 from lib.factory_md import QA_RUNNERS
 from lib.job_detail import MARKER as SPILLED_MARKER, as_object
-from lib.qa_attribution import Attribution
-from lib.qa_audit import RunIdentity
+from lib.qa_attribution import Attribution, Cause, Role
+from lib.qa_audit import Gap, GapKind, RunIdentity
 from lib.redact import redact
 
 MATCHED_PAIR_EXCLUSIONS = (
@@ -110,6 +112,26 @@ def _latest(rows, cutoff: float, limit: int, shootouts: set[str]) -> list[dict]:
     return selected
 
 
+def _jobless_no_scenarios(runs: Sequence[dict], cutoff: float) -> int:
+    count = 0
+    seen: set[str] = set()
+    for row in runs:
+        if row.get("job_id") is not None or row.get("scope") != "none" or row.get("reason") != "qa-no-scenarios":
+            continue
+        start = row.get("started_at")
+        if type(start) not in (int, float) or not math.isfinite(start):
+            raise ValueError("invalid run start")
+        if start > cutoff:
+            continue
+        run_id = row.get("run_id")
+        if run_id is not None:
+            if run_id in seen:
+                raise ValueError("duplicate QA run")
+            seen.add(run_id)
+        count += 1
+    return count
+
+
 def _read_db(uri: str, cutoff: float, limit: int):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -135,7 +157,14 @@ def _read_db(uri: str, cutoff: float, limit: int):
         fields = ("job_id", "cost_usd", "tokens_unknown", "cost_estimated", "finished_at", "updated_at")
         if set(fields) <= {row["name"] for row in db.execute("PRAGMA table_info(job_telemetry)")}:
             usage = rows(", ".join(fields), "job_telemetry", "job_id")
-        return [row | by_id[row["id"]] for row in selected], runs, lanes, usage
+        no_scenarios = _jobless_no_scenarios(
+            [dict(row) for row in db.execute(
+                "SELECT run_id, job_id, scope, reason, started_at FROM qa_runs "
+                "WHERE job_id IS NULL AND scope = 'none' AND reason = 'qa-no-scenarios'"
+            )],
+            cutoff,
+        )
+        return [row | by_id[row["id"]] for row in selected], runs, lanes, usage, no_scenarios
 
 
 def _snapshot(path: Path, cutoff: float, limit: int):
@@ -391,33 +420,52 @@ def _freeze(
     return snapshot, assignments
 
 
-def _load(until: datetime, limit: int, db: Path | None, fixture: Path | None) -> tuple[FrozenExport, list[_Assignment]]:
+def _load(
+    until: datetime, limit: int, db: Path | None, fixture: Path | None,
+) -> tuple[FrozenExport, list[_Assignment], int]:
     if until.utcoffset() != timedelta(0) or type(limit) is not int or limit < 1:
         raise ValueError("expected a UTC cutoff and a positive limit")
+    cutoff = until.timestamp()
     if db is not None and fixture is None:
-        jobs, runs, lanes, usage = _snapshot(db, until.timestamp(), limit)
+        jobs, runs, lanes, usage, no_scenarios = _snapshot(db, cutoff, limit)
     elif fixture is not None and db is None:
         data = json.loads(fixture.read_text(encoding="utf-8"))
-        shootouts = {r.get("job_id") for r in data.get("qa_runs", []) if r.get("arm") == "shootout"}
-        jobs = _latest(data["jobs"], until.timestamp(), limit, shootouts)
+        all_runs = data.get("qa_runs", [])
+        shootouts = {r.get("job_id") for r in all_runs if r.get("arm") == "shootout"}
+        jobs = _latest(data["jobs"], cutoff, limit, shootouts)
         ids = {job["id"] for job in jobs}
         if len(ids) != len(jobs):
             raise ValueError("duplicate QA job")
-        runs = [r for r in data.get("qa_runs", []) if r.get("job_id") in ids]
+        runs = [r for r in all_runs if r.get("job_id") in ids]
         lanes = [l for l in data.get("qa_lanes", []) if l["job_id"] in ids]
         usage = [u for u in data.get("job_telemetry", []) if u["job_id"] in ids]
+        no_scenarios = _jobless_no_scenarios(all_runs, cutoff)
     else:
         raise ValueError("expected exactly one snapshot")
-    return _freeze(jobs, runs, lanes, usage, until, limit)
+    snapshot, assignments = _freeze(jobs, runs, lanes, usage, until, limit)
+    return snapshot, assignments, no_scenarios
 
 
 def export(*, until: datetime, limit: int, db: Path | None = None, fixture: Path | None = None) -> FrozenExport:
-    snapshot, _ = _load(until, limit, db, fixture)
+    snapshot, _, _ = _load(until, limit, db, fixture)
     return snapshot
 
 
-def render(report: FrozenExport | ProviderReport) -> str:
-    output = json.dumps(asdict(report), sort_keys=True, allow_nan=False)
+def format_criteria_digest(digest: str) -> str:
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("invalid criteria digest")
+    return bytes.fromhex(digest).hex(":", 8)
+
+
+def _render_fields(items: list[tuple[str, object]]) -> dict:
+    record = dict(items)
+    if "criteria_digest" in record:
+        record["criteria_digest"] = format_criteria_digest(record["criteria_digest"])
+    return record
+
+
+def render(report: FrozenExport | ProviderReport | SampleBudget | EvaluationReport) -> str:
+    output = json.dumps(asdict(report, dict_factory=_render_fields), sort_keys=True, allow_nan=False)
     if redact(output) != output:
         raise ValueError("unsafe export")
     return output
@@ -690,6 +738,7 @@ class MatchCandidate:
     truth_result: str | None = None
     ruling: str | None = None
     ruled_by: str | None = None
+    evidence_valid: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -728,6 +777,22 @@ class MatchedAccuracy:
 
 
 @dataclass(frozen=True)
+class MatchedAssignment:
+    repo: str
+    ticket_id: str
+    head: str
+    base_commit: str | None
+    round: int
+    attempt: int
+    primary_runner: str
+    primary_returned: bool
+    primary_evidence_valid: bool | None
+    shootout_runner: str
+    shootout_returned: bool
+    shootout_evidence_valid: bool | None
+
+
+@dataclass(frozen=True)
 class MatchedComparison:
     coverage_runs: int
     coverage_by_runner: dict[str, int]
@@ -742,6 +807,7 @@ class MatchedComparison:
     excluded: dict[str, int]
     pairs: tuple[MatchedPair, ...]
     verifications: tuple[MatchVerification, ...]
+    assignments: tuple[MatchedAssignment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1008,6 +1074,7 @@ def candidate_from_rows(
     run: Mapping[str, object],
     *,
     truth_result: str | None = None,
+    evidence_valid: bool | None = None,
 ) -> MatchCandidate:
     raw_detail = job.get("detail")
     if isinstance(raw_detail, Mapping):
@@ -1129,6 +1196,7 @@ def candidate_from_rows(
         truth_result=truth_result,
         ruling=_clean_token(run.get("ruling"), lower=True),
         ruled_by=_clean_token(run.get("ruled_by"), lower=True),
+        evidence_valid=evidence_valid,
     )
 
 
@@ -1182,6 +1250,7 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
             excluded["insufficient-identity"] += 1
 
     pairs: list[MatchedPair] = []
+    assignments: list[MatchedAssignment] = []
     verifications: list[MatchVerification] = []
     accuracy_counts: dict[str, list[int]] = {}
     agreed_pairs = 0
@@ -1212,6 +1281,29 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
         shootout, s_proof = shootouts[0]
         verification = _verify_proofs(primary, p_proof, shootout, s_proof)
         verifications.append(verification)
+        if verification.matched or (
+            verification.reason == "incomplete-result"
+            and primary.state in ("reported", "unreported")
+            and shootout.state in ("reported", "unreported")
+        ):
+            p_returned = primary.state == "reported" and primary.result in ("PASS", "FAIL")
+            s_returned = shootout.state == "reported" and shootout.result in ("PASS", "FAIL")
+            assignments.append(
+                MatchedAssignment(
+                    repo=repo,
+                    ticket_id=ticket_id,
+                    head=head,
+                    base_commit=base_commit,
+                    round=review_round,
+                    attempt=attempt,
+                    primary_runner=p_proof.runner_key,
+                    primary_returned=p_returned,
+                    primary_evidence_valid=primary.evidence_valid if p_returned else None,
+                    shootout_runner=s_proof.runner_key,
+                    shootout_returned=s_returned,
+                    shootout_evidence_valid=shootout.evidence_valid if s_returned else None,
+                )
+            )
         if not verification.matched:
             excluded[verification.reason or "insufficient-identity"] += 2
             continue
@@ -1252,6 +1344,7 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
         )
 
     pairs.sort(key=lambda p: (p.repo, p.ticket_id, p.head, p.round, p.attempt, p.case_bundle_hash))
+    assignments.sort(key=lambda a: (a.repo, a.ticket_id, a.head, a.round, a.attempt))
     comparable_pairs = len(pairs)
     accuracy_by_runner = {
         runner: MatchedAccuracy(correct=correct, scored=scored, accuracy=(correct / scored if scored else None))
@@ -1271,6 +1364,7 @@ def compare_matched_pairs(runs: Sequence[MatchCandidate]) -> MatchedComparison:
         excluded={reason: excluded[reason] for reason in MATCHED_PAIR_EXCLUSIONS},
         pairs=tuple(pairs),
         verifications=tuple(verifications),
+        assignments=tuple(assignments),
     )
 
 
@@ -1283,6 +1377,115 @@ class ScenarioTruth:
     judged_by: str
     judged_at: float
     in_assigned_scope: bool | None
+
+
+def _load_json(path: Path) -> object:
+    def unique_fields(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return record
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+
+
+def _record(raw: object, model: type, *, optional: tuple[str, ...] = ()) -> Mapping:
+    if not isinstance(raw, Mapping) or set(raw).union(optional) != {field.name for field in fields(model)}:
+        raise ValueError(f"invalid {model.__name__} fields")
+    return raw
+
+
+def _input_text(value: object, field: str) -> str:
+    text = _nonempty_str(value, field)
+    if field in ("head", "base_commit", "current_head", "case_hash", "run_id") and re.fullmatch("[0-9a-fA-F]+", text):
+        return text
+    if redact(text) != text:
+        raise ValueError(f"unsafe {field}")
+    return text
+
+
+def _identity_from_mapping(raw: object) -> RunIdentity:
+    identity = _record(raw, RunIdentity)
+    return RunIdentity(
+        repo=_input_text(identity["repo"], "repo").lower(),
+        run_id=_input_text(identity["run_id"], "run_id"),
+        head=_input_text(identity["head"], "head").lower(),
+        base_commit=_input_text(identity["base_commit"], "base_commit").lower(),
+        current_head=_input_text(identity["current_head"], "current_head").lower(),
+    )
+
+
+def _scenario_prediction(raw: object) -> Attribution | Literal["verified"] | None:
+    if raw is None:
+        return None
+    if raw == "verified":
+        return "verified"
+    row = _record(raw, Attribution)
+    if row["cause"] not in get_args(Cause) or row["role"] not in get_args(Role):
+        raise ValueError("invalid attribution")
+    return Attribution(row["cause"], row["role"], _input_text(row["observation"], "observation"))
+
+
+def _gap_from_mapping(raw: object) -> Gap:
+    row = _record(raw, Gap)
+    lane = row["lane"]
+    if row["kind"] not in get_args(GapKind) or (lane is not None and type(lane) is not int):
+        raise ValueError("invalid audit gap")
+    scenario = None if row["scenario"] is None else _input_text(row["scenario"], "scenario")
+    return Gap(row["kind"], scenario, lane, _input_text(row["detail"], "detail"))
+
+
+def evidence_from_rows(raw: object) -> tuple[ClassifiedRun, ...]:
+    if not isinstance(raw, list):
+        raise ValueError("expected an array of classified runs")
+    runs = []
+    for item in raw:
+        row = _record(item, ClassifiedRun)
+        if row["result"] not in (*QA_RESULTS, None) or not isinstance(row["scenarios"], Mapping):
+            raise ValueError("invalid classified run")
+        scenarios = {}
+        for key, value in row["scenarios"].items():
+            sid = _input_text(key, "scenario_id")
+            if sid in scenarios:
+                raise ValueError("duplicate scenario")
+            scenarios[sid] = _scenario_prediction(value)
+        audit = row["audit"]
+        if isinstance(audit, list):
+            audit = tuple(_gap_from_mapping(gap) for gap in audit)
+        elif audit != "clean":
+            raise ValueError("invalid audit")
+        runs.append(ClassifiedRun(_identity_from_mapping(row["identity"]), _input_text(row["runner"], "runner"),
+                                  row["result"], scenarios, audit))
+    return tuple(runs)
+
+
+def load_evidence(path: Path) -> tuple[ClassifiedRun, ...]:
+    return evidence_from_rows(_load_json(path))
+
+
+def truth_from_rows(raw: object) -> tuple[ScenarioTruth, ...]:
+    if not isinstance(raw, list):
+        raise ValueError("expected an array of scenario rulings")
+    rulings = []
+    for item in raw:
+        row = _record(item, ScenarioTruth, optional=("case_hash",))
+        case_hash = row.get("case_hash")
+        judged_at = row["judged_at"]
+        scope = row["in_assigned_scope"]
+        if type(judged_at) not in (int, float) or not math.isfinite(judged_at):
+            raise ValueError("invalid ruling time")
+        if row["result"] not in ("PASS", "FAIL", None) or (scope is not None and type(scope) is not bool):
+            raise ValueError("invalid scenario ruling")
+        rulings.append(ScenarioTruth(
+            _identity_from_mapping(row["identity"]), _input_text(row["scenario_id"], "scenario_id"),
+            None if case_hash is None else _input_text(case_hash, "case_hash"),
+            row["result"], _input_text(row["judged_by"], "judged_by"), judged_at, scope,
+        ))
+    return tuple(rulings)
+
+
+def load_truth(path: Path) -> tuple[ScenarioTruth, ...]:
+    return truth_from_rows(_load_json(path))
 
 
 @dataclass(frozen=True)
@@ -1298,10 +1501,25 @@ class ClusterInterval:
 
 
 @dataclass(frozen=True)
+class AssignmentYield:
+    eligible: int
+    first_returns: int
+    usable_evidence: int
+    independently_graded: int
+    verified_correct: int
+    ungraded_possible: int
+    confirmed: ClusterInterval
+    possible: ClusterInterval
+
+
+@dataclass(frozen=True)
 class ProviderMetrics:
     first_return: ClusterInterval
     evidence_valid: ClusterInterval
     accuracy: ClusterInterval
+    accuracy_confirmed: ClusterInterval
+    accuracy_possible: ClusterInterval
+    verified_yield: AssignmentYield
     outcomes: dict[str, int]
     no_result_minutes: float
     missing_handover_minutes: float
@@ -1346,6 +1564,7 @@ class ProviderReport:
     excluded: dict[str, int]
     min_useful_effect: float
     effects: tuple[Effect, ...]
+    first_created_at: float | None
 
 
 @dataclass(frozen=True)
@@ -1391,9 +1610,11 @@ class AnalysisCriteria:
 
 
 def criteria_from_mapping(raw: object) -> AnalysisCriteria:
-    if not isinstance(raw, Mapping) or raw.keys() != {field.name for field in fields(AnalysisCriteria)}:
-        raise ValueError("expected exactly the analysis criteria fields")
-    return AnalysisCriteria(**raw)
+    return AnalysisCriteria(**_record(raw, AnalysisCriteria))
+
+
+def load_criteria(path: Path) -> AnalysisCriteria:
+    return criteria_from_mapping(_load_json(path))
 
 
 def criteria_digest(criteria: AnalysisCriteria) -> str:
@@ -1484,11 +1705,94 @@ def _effect(metric: str, left: str, right: str, a: ClusterInterval, b: ClusterIn
 def _effects(providers: dict[str, ProviderMetrics], minimum: float) -> tuple[Effect, ...]:
     results = []
     for left, right in combinations(sorted(providers), 2):
-        for metric in ("accuracy", "first_return", "evidence_valid"):
+        for metric in ("accuracy", "first_return", "evidence_valid", "verified_yield"):
             a, b = getattr(providers[left], metric), getattr(providers[right], metric)
+            if metric == "verified_yield":
+                a, b = a.confirmed, b.confirmed
             if a.rate is not None and b.rate is not None:
                 results.append(_effect(metric, left, right, a, b, minimum))
     return tuple(results)
+
+
+@dataclass(frozen=True)
+class ExplorationDecision:
+    decision: str
+    reasons: tuple[str, ...]
+    criteria_digest: str
+    budget: SampleBudget
+    observed: dict[str, dict[str, int]]
+
+
+@dataclass(frozen=True)
+class EvaluationReport:
+    criteria: AnalysisCriteria
+    criteria_digest: str
+    budget: SampleBudget
+    report: ProviderReport
+    exploration: ExplorationDecision
+    comparison: ComparisonVerdict
+
+
+def evaluate_exploration_retention(
+    report: ProviderReport, criteria: AnalysisCriteria, *, frozen_digest: str,
+) -> ExplorationDecision:
+    budget = prospective_sample_budget(criteria)
+    baseline, exploration = criteria.baseline, criteria.exploration
+    floors = {"first_return": criteria.min_reliability, "accuracy": criteria.min_accuracy}
+    observed = {}
+    for runner in (baseline, exploration):
+        provider = report.providers.get(runner)
+        observed[runner] = {name: getattr(provider, name).n_clusters if provider else 0 for name in floors}
+
+    def result(decision: str, *reasons: str) -> ExplorationDecision:
+        return ExplorationDecision(decision, reasons, budget.criteria_digest, budget, observed)
+
+    if frozen_digest != budget.criteria_digest or report.min_useful_effect != criteria.min_useful_effect:
+        return result("inconclusive", "criteria-mismatch")
+    frozen_at = qa_lane_diagnosis.parse_utc(criteria.frozen_at).timestamp()
+    if report.first_created_at is not None and frozen_at >= report.first_created_at:
+        return result("inconclusive", "criteria-after-collection")
+    fewest = min(count for arm in observed.values() for count in arm.values())
+    if not fewest or report.first_created_at is None:
+        return result("inconclusive", "no-traffic")
+    if fewest < budget.prs_per_arm:
+        return result("inconclusive", "under-budget")
+
+    trial_yield = report.providers[exploration].verified_yield
+    control_yield = report.providers[baseline].verified_yield
+
+    def decide(floor_interval: ClusterInterval | None = None,
+               pair: tuple[ClusterInterval, ClusterInterval] | None = None) -> tuple[str, tuple[str, ...]]:
+        bounds = []
+        for name, floor in floors.items():
+            trial = getattr(report.providers[exploration], name)
+            control = getattr(report.providers[baseline], name)
+            if name == "accuracy" and pair is not None:
+                trial = floor_interval
+                effect = _effect(name, exploration, baseline, *pair, criteria.min_useful_effect)
+            else:
+                effect = _effect(name, exploration, baseline, trial, control, criteria.min_useful_effect)
+            bounds.append((trial.low, trial.high, floor, f"{name}-below-floor"))
+            bounds.append((effect.low, effect.high, -criteria.noninferiority_margin, f"{name}-inferior"))
+        if failed := [reason for _, high, threshold, reason in bounds if high < threshold]:
+            return "hold-exploration", tuple(failed)
+        if all(low >= threshold for low, _, threshold, _ in bounds):
+            return "retain-exploration", ()
+        return "inconclusive", ("imprecise",)
+
+    decision, reasons = decide()
+    trial, control = report.providers[exploration], report.providers[baseline]
+    completions = []
+    if trial_yield.ungraded_possible or control_yield.ungraded_possible:
+        low, high = ((trial_yield.confirmed, trial_yield.possible) if trial_yield.ungraded_possible
+                     else (trial.accuracy, trial.accuracy))
+        completions += [decide(low, (trial_yield.confirmed, control_yield.possible)),
+                        decide(high, (trial_yield.possible, control_yield.confirmed))]
+    completions += [decide(trial.accuracy_confirmed, (trial.accuracy_confirmed, control.accuracy_possible)),
+                    decide(trial.accuracy_possible, (trial.accuracy_possible, control.accuracy_confirmed))]
+    if any(completion != decision for completion, _ in completions):
+        return result("inconclusive", "missing-grades")
+    return result(decision, *reasons)
 
 
 def _minimum(value: object) -> float:
@@ -1499,49 +1803,182 @@ def _minimum(value: object) -> float:
 
 def _verdict(
     design: str, left: str, right: str, effects: list[Effect], minimum: float, blockers: set[str],
+    *, missing: set[str] = (), zero_valid: set[str] = (),
+    yields: Sequence[tuple[AssignmentYield, AssignmentYield]] = (),
 ) -> ComparisonVerdict:
     if left == right:
         raise ValueError("compare two different providers")
-    reasons = sorted(blockers) or ([] if effects else ["no-overlap"])
+    accuracy_effects = [e for e in effects if e.metric == "accuracy"]
+    reasons = sorted(blockers) or ([] if accuracy_effects else ["no-overlap"])
     verdict, favors = "inconclusive", None
     if not reasons:
-        if all(e.low >= minimum for e in effects):
-            verdict, favors = "difference", left
-        elif all(e.high <= -minimum for e in effects):
-            verdict, favors = "difference", right
-        elif all(-minimum < e.low and e.high < minimum for e in effects):
-            verdict = "equivalent"
+        candidate = None
+        if all(e.low >= minimum for e in accuracy_effects):
+            candidate = left
+        elif all(e.high <= -minimum for e in accuracy_effects):
+            candidate = right
+        elif all(-minimum < e.low and e.high < minimum for e in accuracy_effects):
+            unmet = []
+            for metric in ("first_return", "evidence_valid"):
+                metric_effects = [e for e in effects if e.metric == metric]
+                if metric in missing or not metric_effects:
+                    unmet.append(f"{metric}-unmeasured")
+                elif not all(-minimum < e.low and e.high < minimum for e in metric_effects):
+                    if any(e.low >= minimum or e.high <= -minimum for e in metric_effects):
+                        unmet.append(f"{metric}-different")
+                    else:
+                        unmet.append(f"{metric}-imprecise")
+            if not unmet and yields:
+                if any(a.ungraded_possible or b.ungraded_possible for a, b in yields):
+                    if not all(-minimum < a.confirmed.low - b.possible.high
+                               and a.possible.high - b.confirmed.low < minimum for a, b in yields):
+                        unmet.append("missing-grades")
+                else:
+                    yield_effects = [_effect("verified_yield", left, right, a.confirmed, b.confirmed, minimum)
+                                     for a, b in yields]
+                    if any(e.clears_minimum for e in yield_effects):
+                        unmet.append("verified_yield-different")
+                    elif not all(-minimum < e.low and e.high < minimum for e in yield_effects):
+                        unmet.append("verified_yield-imprecise")
+            if unmet:
+                reasons = unmet
+            else:
+                verdict = "equivalent"
         else:
             reasons = ["imprecise"]
+        if candidate is not None:
+            unmet = []
+            for metric in ("first_return", "evidence_valid"):
+                metric_effects = [e for e in effects if e.metric == metric]
+                if metric in missing or not metric_effects:
+                    unmet.append(f"{metric}-unmeasured")
+                else:
+                    oriented = [
+                        (e.delta, e.low) if candidate == left else (-e.delta, -e.high)
+                        for e in metric_effects
+                    ]
+                    if any(delta < 0 for delta, _ in oriented):
+                        unmet.append(f"{metric}-behind")
+                    elif metric == "evidence_valid" and candidate in zero_valid:
+                        unmet.append("evidence_valid-invalid")
+                    elif any(low < -minimum for _, low in oriented):
+                        unmet.append(f"{metric}-imprecise")
+            if reason := _yield_shortfall(yields if candidate == left else [(b, a) for a, b in yields], minimum):
+                unmet.append(reason)
+            if unmet:
+                reasons = unmet
+            else:
+                verdict, favors = "difference", candidate
     return ComparisonVerdict(design, left, right, verdict, favors, tuple(reasons), tuple(effects))
+
+
+def _yield_shortfall(yields: Sequence[tuple[AssignmentYield, AssignmentYield]], minimum: float) -> str | None:
+    worst = [_effect("verified_yield", "", "", a.confirmed, b.possible, minimum) for a, b in yields]
+    best = [_effect("verified_yield", "", "", a.possible, b.confirmed, minimum) for a, b in yields]
+    if any(e.delta < 0 for e in best):
+        return "verified_yield-behind"
+    if any(e.delta < 0 for e in worst):
+        return "missing-grades"
+    if any(e.low < -minimum for e in worst):
+        return "missing-grades" if all(e.low >= -minimum for e in best) else "verified_yield-imprecise"
+    return None
 
 
 def compare_paired(comparison: MatchedComparison, left: str, right: str, min_useful_effect: float) -> ComparisonVerdict:
     minimum = _minimum(min_useful_effect)
+    if left == right:
+        raise ValueError("compare two different providers")
+    pair_keys = {left, right}
     scored: dict[str, list] = {left: [], right: []}
     for pair in comparison.pairs:
         results = {pair.primary_runner: pair.primary_result, pair.shootout_runner: pair.shootout_result}
-        if pair.attempt != 1 or pair.truth_result is None or results.keys() != scored.keys():
+        if pair.attempt != 1 or pair.truth_result is None or results.keys() != pair_keys:
             continue
         for runner, result in results.items():
             scored[runner].append(((pair.repo, pair.ticket_id), result == pair.truth_result))
-    effects = [_effect("accuracy", left, right, _interval(scored[left]), _interval(scored[right]), minimum)
-               ] if scored[left] else []
-    return _verdict("paired", left, right, effects, minimum, set())
+    returns: dict[str, list] = {left: [], right: []}
+    valid: dict[str, list] = {left: [], right: []}
+    missing: set[str] = set()
+    for item in comparison.assignments:
+        runners = {
+            item.primary_runner: (item.primary_returned, item.primary_evidence_valid),
+            item.shootout_runner: (item.shootout_returned, item.shootout_evidence_valid),
+        }
+        if item.attempt != 1 or runners.keys() != pair_keys:
+            continue
+        cluster = (item.repo, item.ticket_id)
+        for runner, (returned, evidence_valid) in runners.items():
+            returns[runner].append((cluster, returned))
+            if returned:
+                if type(evidence_valid) is bool:
+                    valid[runner].append((cluster, evidence_valid))
+                else:
+                    missing.add("evidence_valid")
+    effects: list[Effect] = []
+    if scored[left]:
+        effects.append(_effect("accuracy", left, right, _interval(scored[left]), _interval(scored[right]), minimum))
+    if returns[left] and returns[right]:
+        effects.append(_effect("first_return", left, right, _interval(returns[left]), _interval(returns[right]), minimum))
+    else:
+        missing.add("first_return")
+    zero_valid: set[str] = set()
+    if "evidence_valid" not in missing and valid[left] and valid[right]:
+        left_valid, right_valid = _interval(valid[left]), _interval(valid[right])
+        effects.append(_effect("evidence_valid", left, right, left_valid, right_valid, minimum))
+        if not left_valid.successes:
+            zero_valid.add(left)
+        if not right_valid.successes:
+            zero_valid.add(right)
+    else:
+        missing.add("evidence_valid")
+    return _verdict("paired", left, right, effects, minimum, set(), missing=missing, zero_valid=zero_valid)
 
 
 def compare_unpaired(report: ProviderReport, left: str, right: str) -> ComparisonVerdict:
-    effects, blockers = [], set()
+    if left == right:
+        raise ValueError("compare two different providers")
+    minimum = _minimum(report.min_useful_effect)
+    accuracy_effects: list[Effect] = []
+    return_effects: list[Effect] = []
+    valid_effects: list[Effect] = []
+    yield_effects: list[Effect] = []
+    yields: list[tuple[AssignmentYield, AssignmentYield]] = []
+    blockers: set[str] = set()
+    missing: set[str] = set()
+    zero_valid: set[str] = set()
     for stratum in report.strata:
         a, b = stratum.providers.get(left), stratum.providers.get(right)
-        if a is None or b is None or not a.accuracy.total or not b.accuracy.total:
+        if a is None or b is None:
+            continue
+        has_accuracy = bool(a.accuracy.total and b.accuracy.total)
+        has_return = bool(a.first_return.total and b.first_return.total)
+        has_valid = bool(a.evidence_valid.total and b.evidence_valid.total)
+        if not (has_accuracy or has_return or has_valid):
             continue
         if a.fallbacks or b.fallbacks:
             blockers.add("provider-swap")
         if a.unallocated or b.unallocated:
             blockers.add("unrandomized")
-        effects.append(_effect("accuracy", left, right, a.accuracy, b.accuracy, report.min_useful_effect))
-    return _verdict("unpaired", left, right, effects, report.min_useful_effect, blockers)
+        if has_accuracy:
+            accuracy_effects.append(_effect("accuracy", left, right, a.accuracy, b.accuracy, minimum))
+            if not has_return:
+                missing.add("first_return")
+            if not has_valid:
+                missing.add("evidence_valid")
+        if has_return:
+            return_effects.append(_effect("first_return", left, right, a.first_return, b.first_return, minimum))
+            yield_effects.append(_effect("verified_yield", left, right, a.verified_yield.confirmed,
+                                         b.verified_yield.confirmed, minimum))
+            yields.append((a.verified_yield, b.verified_yield))
+        if has_valid:
+            valid_effects.append(_effect("evidence_valid", left, right, a.evidence_valid, b.evidence_valid, minimum))
+            if not a.evidence_valid.successes:
+                zero_valid.add(left)
+            if not b.evidence_valid.successes:
+                zero_valid.add(right)
+    effects = [*accuracy_effects, *return_effects, *valid_effects, *yield_effects]
+    return _verdict("unpaired", left, right, effects, minimum, blockers, missing=missing, zero_valid=zero_valid,
+                    yields=yields)
 
 
 def _prediction(value: Attribution | str | None) -> str | None:
@@ -1567,7 +2004,7 @@ def _run_identity(item: _Assignment, candidate: MatchCandidate) -> RunIdentity |
 
 def _judgments(
     item: _Assignment, candidate: MatchCandidate, evidence: ClassifiedRun | None, truth: Sequence[ScenarioTruth],
-) -> tuple[bool, dict[str, str], int]:
+) -> tuple[bool, dict[str, str], frozenset[str], int]:
     job = item.frozen
     cases = {case.id: case.fingerprint() for case in candidate.cases or ()}
     predictions = {}
@@ -1602,7 +2039,8 @@ def _judgments(
             outcomes[fingerprint] = "true_pass" if actual == "PASS" else "true_fail"
         else:
             outcomes[fingerprint] = "miss" if actual == "PASS" else "false_alarm"
-    return valid, outcomes, len(gaps)
+    supported = frozenset(cases[sid] for sid, actual in predictions.items() if actual is not None)
+    return valid, outcomes, supported, len(gaps)
 
 
 def _measured_cost(row: dict, cutoff: float) -> float | None:
@@ -1629,6 +2067,7 @@ class _Observation:
     returned: bool
     valid: bool
     judgments: dict[str, str]
+    supported: frozenset[str]
     coverage_gaps: int
     seconds: float | None
     cost: float | None
@@ -1644,7 +2083,7 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
     returned = [row for row in first if row.returned]
     times = sorted(row.seconds for row in returned if row.seconds is not None)
     outcomes: Counter[str] = Counter()
-    scores = []
+    scores, ungraded_scores = [], []
     correct_jobs = 0
     correct = ("true_pass", "true_fail")
     for row in returned:
@@ -1658,14 +2097,34 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
             outcomes[label] += 1
             if label != "unscored":
                 scores.append((row.cluster, label in correct))
+            else:
+                ungraded_scores.append((row.cluster, case in row.supported))
         if row.valid and row.cost is not None and all(label in correct for label in row.judgments.values()):
             correct_jobs += 1
+    graded = verified = ungraded = 0
+    confirmed, possible = [], []
+    for row in first:
+        labels = set(row.judgments.values()) if row.returned and not row.lane_retried else set()
+        graded += bool(labels) and "unscored" not in labels
+        is_verified = row.valid and bool(labels) and labels <= set(correct)
+        is_possible = row.valid and "unscored" in labels and labels <= {*correct, "unscored"}
+        verified += is_verified
+        ungraded += is_possible
+        confirmed.append((row.cluster, is_verified))
+        possible.append((row.cluster, is_verified or is_possible))
     costs = [row.cost for row in rows if row.cost is not None]
     spend = math.fsum(costs) if costs else None
     return ProviderMetrics(
         first_return=_interval([(r.cluster, r.returned) for r in first]),
         evidence_valid=_interval([(r.cluster, r.valid) for r in returned]),
-        accuracy=_interval(scores), outcomes=dict(sorted(outcomes.items())),
+        accuracy=_interval(scores),
+        accuracy_confirmed=_interval(scores + [(cluster, False) for cluster, _ in ungraded_scores]),
+        accuracy_possible=_interval(scores + ungraded_scores),
+        verified_yield=AssignmentYield(
+            len(first), len(returned), sum(r.valid for r in returned), graded, verified, ungraded,
+            _interval(confirmed), _interval(possible),
+        ),
+        outcomes=dict(sorted(outcomes.items())),
         no_result_minutes=sum(r.lost["no-result"] for r in rows) / 60,
         missing_handover_minutes=sum(r.lost["missing-handover"] for r in rows) / 60,
         assignment_retries=len(rows) - len(first), lane_retries=sum(r.lane_retries for r in rows),
@@ -1682,12 +2141,17 @@ def _ineligible(item: _Assignment, attempt: int | None) -> str | None:
     job = item.frozen
     if "attempt" in item.job and _positive_int(item.job["attempt"]) != attempt:
         return "conflicting-attempt"
+    if job.scope == "none" and item.run.get("reason") == "qa-no-scenarios":
+        return "no-scenarios"
     if job.assigned == "unknown" or job.scope not in QA_SCOPES or attempt is None:
         return "unknown-assignment"
-    if job.state in ("open", "cancelled", "unknown"):
-        return job.state
     head = [a for a in job.attempts if a.kind == "head"]
-    if not any(a.accepted or a.launch_observed for a in head):
+    launched = any(a.accepted or a.launch_observed for a in head)
+    if job.state == "cancelled":
+        return "cancelled" if launched else "cancelled-before-launch"
+    if job.state in ("open", "unknown"):
+        return job.state
+    if not launched:
         return "unknown-launch" if any(a.accepted is None for a in head) else "never-launched"
     return None
 
@@ -1697,7 +2161,7 @@ def provider_report(
     evidence: Sequence[ClassifiedRun] = (), truth: Sequence[ScenarioTruth] = (),
 ) -> ProviderReport:
     _minimum(min_useful_effect)
-    snapshot, assignments = _load(until, limit, db, fixture)
+    snapshot, assignments, no_scenarios = _load(until, limit, db, fixture)
     cutoff = until.timestamp()
     audits = {}
     for audit in evidence:
@@ -1712,16 +2176,22 @@ def provider_report(
     groups = defaultdict(list)
     strata = defaultdict(lambda: defaultdict(list))
     excluded: Counter[str] = Counter()
+    if no_scenarios:
+        excluded["no-scenarios"] += no_scenarios
+    first_created_at = None
     for item in assignments:
         job = item.frozen
         candidate = candidate_from_rows(item.job, item.run)
         if reason := _ineligible(item, candidate.attempt):
             excluded[reason] += 1
             continue
+        created_at = float(item.job["created_at"])
+        if first_created_at is None or created_at < first_created_at:
+            first_created_at = created_at
         proof = _inspect_candidate(candidate)
         retry = candidate.attempt != 1
         returned = job.result in ("PASS", "FAIL")
-        valid, judgments, gaps = False, {}, 0
+        valid, judgments, supported, gaps = False, {}, frozenset(), 0
         seconds = None
         lane_retried = any(a.attempt > 1 and a.state == "reported" for a in job.attempts)
         if retry:
@@ -1733,7 +2203,7 @@ def provider_report(
         elif (identity := _run_identity(item, candidate)) is None:
             excluded["insufficient-identity"] += 1
         else:
-            valid, judgments, gaps = _judgments(item, candidate, audits.get(identity), rulings[identity])
+            valid, judgments, supported, gaps = _judgments(item, candidate, audits.get(identity), rulings[identity])
             if lane_retried:
                 excluded["lane-retry"] += 1
             else:
@@ -1741,7 +2211,7 @@ def provider_report(
                 if gaps:
                     excluded["coverage_gap"] += gaps
             if valid:
-                elapsed = item.run["finished_at"] - item.job["created_at"]
+                elapsed = item.run["finished_at"] - created_at
                 if elapsed >= 0:
                     seconds = elapsed
                 else:
@@ -1755,9 +2225,9 @@ def provider_report(
             outcome = eval_lane_health._outcome(lane["state"], lane["reason"])
             if outcome in ("no-result", "missing-handover"):
                 lost[outcome] += lane["finished_at"] - lane["started_at"]
-        row = _Observation((job.project, job.pr_cluster), retry, returned, valid, judgments, gaps, seconds, cost,
-                           lost, sum(a.attempt > 1 for a in job.attempts), lane_retried, job.fallback,
-                           job.assignment_source == "allocation")
+        row = _Observation((job.project, job.pr_cluster), retry, returned, valid, judgments, supported, gaps,
+                           seconds, cost, lost, sum(a.attempt > 1 for a in job.attempts), lane_retried,
+                           job.fallback, job.assignment_source == "allocation")
         groups[job.assigned].append(row)
         environment = _environment_version(item.detail)
         journeys = [case.fingerprint() for case in candidate.cases] if proof.case_bundle_hash else ["unknown"]
@@ -1777,5 +2247,5 @@ def provider_report(
     return ProviderReport(
         until=snapshot.until, limit=snapshot.limit, providers=providers, strata=tuple(breakdown),
         excluded=dict(sorted(excluded.items())), min_useful_effect=min_useful_effect,
-        effects=_effects(providers, min_useful_effect),
+        effects=_effects(providers, min_useful_effect), first_created_at=first_created_at,
     )

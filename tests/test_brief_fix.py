@@ -7,6 +7,20 @@ from lib.dispatcher import FailedCheck
 from lib.evidence.ci import ci_evidence
 from tests.regenerate_brief_snapshots import HEAD
 from tests.test_brief import contradictions_in
+from tests.test_compact_handoffs import (
+    NO_FALSE_ASKS,
+    _blocked,
+    _brief_text,
+    _check_handoff,
+    _code_fix,
+    _delta_line,
+    _finding_item,
+    _fix_handoff,
+    _mixed_fix_job,
+    _mixed_items,
+    _named,
+    _render_fix,
+)
 from tests.test_brief_variants import CI_FIX, FINDING, REVIEW_FIX, VERDICT_URL, _evidence, _render, _task
 
 RUN_URL = "https://github.com/owner/repo/actions/runs/9"
@@ -133,13 +147,32 @@ def test_a_review_fix_asks_for_reproduction_root_cause_smallest_correction_and_p
         "f-2: the poller writes the row directly.",
         "2. For each finding: reproduce it at the current head",
         "its root cause",
-        "Make the smallest correction that fixes them all",
-        "a test of the rule that fails on the current head",
+        "Make the smallest correction that fixes them all.",
         "Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests.",
-        "## Proof\nThe ready names the pushed head and, for each finding, the failing reproduction",
+        "## Proof\nThe ready names the pushed head and, for each finding, the paths fixed and the test that covers it",
     ]
     positions = [task.index(step) for step in steps]
     assert positions == sorted(positions)
+    assert "Fixing only the line the reviewer quoted is not a fix." not in task
+
+
+EVIDENCE_ASK = (
+    "A behavior fix adds the failing reproduction, its result now and a nearby case that must still work "
+    "(a cutoff moved to 11 passes 10 but fails 11)."
+)
+RECEIPT_ASK = (
+    "An entry the brief does not own says `\"result\": \"pass\"` only with `receipts` verified at the head you push, "
+    "its `evidence_revision`; otherwise it says `\"unverified\"`. A clean suite run is not a failing reproduction."
+)
+
+
+def test_a_review_fix_asks_for_the_original_failure_its_result_and_a_nearby_control():
+    proof = _review_fix().split("## Proof\n", 1)[1]
+
+    asks = ["the failing reproduction", "its result now", "a nearby case that must still work", "passes 10 but fails 11"]
+    positions = [proof.index(ask) for ask in asks]
+    assert positions == sorted(positions)
+    assert EVIDENCE_ASK in proof
 
 
 def test_a_fix_never_invites_a_pass_it_did_not_see():
@@ -200,3 +233,73 @@ def test_a_fix_does_not_repeat_the_build_playbook():
     for task in (_review_fix(), _ci_fix(FailedCheck("pytest", cause="code"), logs={})):
         assert "Read the ticket's brief" not in task
         assert "Build ticket" not in task
+
+
+def _qa_fix_task() -> str:
+    action, attempt, head, extra = REVIEW_FIX
+    qa = {"link": "comment:901", "evidence_link": "https://example.test/run/1", "failed": ["qa-1"]}
+    return _task(_render(action, attempt, head, {**extra, "instruction": "comment:901", "qa_findings": qa, "evidence": _evidence()}))
+
+
+def test_ready_guidance_asks_for_current_head_receipts_before_a_pass():
+    job = _mixed_fix_job(_mixed_items("f-1", "f-2"))
+    line = _delta_line(_render_fix(job))
+
+    assert RECEIPT_ASK in line
+    assert line.index(RECEIPT_ASK) < line.index("The brief owns `f-2`")
+    assert _named(line) == ["f-1", "f-2", "f-2"]
+    assert not any(phrase in line for phrase in NO_FALSE_ASKS)
+
+
+def test_a_pass_without_a_current_head_receipt_is_still_rejected(tmp_path):
+    job = _mixed_fix_job(_mixed_items("f-1", "f-2"))
+    brief = _render_fix(job)
+
+    unproven = _check_handoff(tmp_path, brief, job.id, _fix_handoff((_code_fix("f-1", "pass"), _blocked("f-2"))))
+    assert unproven.returncode != 0
+    assert "passing fix for f-1 must reference at least one verified receipt" in unproven.stdout + unproven.stderr
+    honest = _check_handoff(tmp_path, brief, job.id, _fix_handoff((_code_fix("f-1"), _blocked("f-2"))))
+    assert honest.returncode == 0, honest.stdout + honest.stderr
+
+
+def test_mixed_owner_no_repro_and_metadata_paths_invent_nothing():
+    mixed = _render_fix(_mixed_fix_job(_mixed_items("f-1", "f-2")))
+    owned_only = _render_fix(_mixed_fix_job([_finding_item("f-2", _brief_text("f-2"))]))
+
+    owned = _delta_line(mixed).split("The brief owns", 1)[1]
+    assert "make no PR change for it" in owned and '`"result": "blocked"`' in owned
+    assert "receipts" not in owned and '"pass"' not in owned
+    assert RECEIPT_ASK not in owned_only
+    for brief in (mixed, owned_only, _review_fix()):
+        assert "One that does not reproduce gets no change;" in brief
+        assert f"one only about PR metadata (title, body) needs `{GH} pr edit` and no commit." in brief
+        assert "or at the same head if you changed only PR metadata." in brief
+
+
+def test_ci_and_qa_only_fix_prompts_are_unchanged():
+    qa = _qa_fix_task()
+    ci = _ci_fix(FailedCheck("pytest", cause="code"), logs={})
+
+    assert (
+        "Make the smallest correction that fixes them all, with a test of the rule that fails on the current head. "
+        "Fixing only the step the scenario drove is not a fix. Keep what earlier rounds proved"
+    ) in qa
+    assert (
+        "## Proof\nThe ready names the pushed head and, for each failed scenario, the failing reproduction, the rule, "
+        "the paths fixed and the test that covers it, or the command and output showing it no longer reproduces. "
+        "It claims no pass you did not run."
+    ) in qa
+    for task in (qa, ci):
+        assert EVIDENCE_ASK not in task
+        assert "A clean suite run" not in task
+
+
+def test_the_evidence_ask_renders_once_in_compact_and_full_fixtures():
+    full = _review_fix()
+    compact = _render_fix(_mixed_fix_job(_mixed_items("f-1", "f-2"))).split("## Job data", 1)[0]
+
+    for brief, ids in ((full, ("f-2",)), (compact, ("f-1", "f-2"))):
+        assert brief.count(EVIDENCE_ASK) == 1
+        assert brief.count("A clean suite run is not a failing reproduction.") == 1
+        for finding in ids:
+            assert f"`{finding}`" in _delta_line(brief)

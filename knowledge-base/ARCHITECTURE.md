@@ -12,9 +12,31 @@
 | Independent checks | Review verdict and QA scenario outcomes for the correct revision and scope | [Review](../lib/brief/review.py), [QA packet](../lib/brief/qa.py), [gate decision](../lib/dispatch/qa.py) |
 | Integration | Effective head, required checks, holds and queue position after base movement | [Transitions](../lib/dispatch/transitions.py), [merge queue](../lib/dispatch/merge_queue.py), [project rules](../factory.md) |
 
+When one outcome spans several parts, the [planner](../lib/brief/plan.py) assigns
+the full pass test to the integrating part, which depends on every prerequisite.
+Each prerequisite keeps the source criterion ID and requirement tag and names a
+check that can run on its own revision. The [split tests](../tests/test_dispatch_split.py)
+trace those obligations and the integration proof into the filed tickets.
+
+The [dispatcher](../lib/dispatch/plan.py) excludes the parent issue and PR in the
+same repository from the conflicts each child inherits. It records each filed
+child's issue number and its parent issue and PR in `split_lineage`.
+`read_split_ancestors` follows these records within one
+repository, nearest parent first. Editing the child's `Split from` text cannot
+change its ancestry ([replay tests](../tests/test_dispatch_split.py)).
+
 Review and QA can overlap. A successful journey and a valid review defect can coexist.
 A changed head or a resumed run needs its own evidence reconciliation. Use
 [the cross-harness replay](../docs/architecture/handoff-replay.md) to trace what survives.
+An accepted overrule of a failed QA stop records a `qa_overrules` disposition linking the
+decision to the originating head, primary QA run, QA report revision, and scenario ID while
+leaving the stored QA result unchanged. At the same-head `APPROVE` gate,
+[the QA coordinator](../lib/dispatch/qa.py) recomputes the report's failed scenarios and honors
+the disposition via `HonorOverrule` only when every failure matches the stop origin
+([disposition tests](../tests/test_qa_overrule_disposition.py)). Already-parked repeat stops
+remain in `waiting-max` until an authorized operator step; pre-migration stops with `NULL`
+origin columns stay untrusted and require a fresh round rather than guessed origin
+([parked-stop recovery](OPERATIONS.md#recover-a-parked-qa-repeat-stop)).
 
 ## Where knowledge lives
 
@@ -28,7 +50,35 @@ A changed head or a resumed run needs its own evidence reconciliation. Use
   store checks scope, currency and supersession. A stale or missing index can
   cause fallback to trusted guidance. See [store and rebuild semantics](../docs/architecture/knowledge-store.md).
 - **Evidence storage** holds the proof. A dashboard summary, private checkpoint
-  and playable stream have separate availability. Track them separately.
+  and playable stream have separate availability. Both [cloud runners](../tests/test_qa_cloud.py)
+  record private checkpoint times without enabling [dashboard playback](../docs/architecture/qa.md).
+  In private and full collection, the [worker](../lib/qa_cloud.py) validates
+  startup receipts against the lane attempt and tested commit. Until a scenario
+  checkpoint appears, it records the first confirmed activity and the latest
+  startup step seen in each poll. A poll that confirms a checkpoint records only
+  that milestone and preserves earlier observations. [Restart and polling tests](../tests/test_qa_cloud.py)
+  cover unknown durations between steps first seen together. Startup receipts
+  cannot satisfy a scenario or pass a lane.
+  After bucket deletion, [run detail](../tests/test_qa_run_detail.py) and the
+  [dashboard](../tests/test_dashboard.py) still link retained local evidence.
+  A folder with only manifests and lane results counts as pruned.
+  [Offline diagnosis](../tests/test_qa_lane_progress.py) uses the saved activity
+  flag to distinguish checkpoint observation from activity collection.
+  [Run detail](../lib/qa_run_detail.py) checks post-boot exploration against the
+  saved job, lane attempt, measurement receipt and probe evidence using the
+  [worker's checks](../lib/qa_cloud.py). [After a restart](../tests/test_qa_pilot_collection.py),
+  each supported probe counts once and remains advisory. Each lane that was asked
+  to explore reports its `stage` (requested, eligible, offered, executed or
+  reset-confirmed) and the `stage_reason` it stopped there, even when its
+  evidence never arrived. A replaced attempt keeps its stage but adds no findings.
+  At or after expiry, the [QA worker](../lib/qa_cloud.py) records each lane attempt's
+  first timely result and bundle identities in `qa-deadline-version` events using
+  the store timestamp and a hash of the ETag. If pinning fails, the worker writes
+  `qa-deadline-version-pending` events in the same transaction as the unreadable
+  diagnosis. [Retries after a restart](../tests/test_qa_cloud.py) must pin the
+  earliest recorded identities before fetching. The `qa-deadline-evidence` events
+  distinguish an unreadable store from a missing object and retain the original
+  offset on replacement.
 - **Tracker history** records human decisions and receipts. A comment alone cannot
   prove dispatch registration, execution, current configuration or an unreported attempt.
 
@@ -49,4 +99,37 @@ provider served each lane after a [fallback](../tests/test_qa_cloud.py).
 every assigned primary QA job in exactly one of terminal, active, explicit unserved or
 unreconciled, and counts retries and base-check lanes apart from new assignments
 ([tested](../tests/test_qa_cloud.py)).
-Without allocation the first configured runner stays primary.
+Without allocation the first configured runner stays primary. During a project’s
+active circuit cooldown, the [worker](../lib/qa_cloud.py) can claim a queued primary
+on its configured second cloud runner if eligible. This keeps fresh jobs moving
+without moving accepted lanes or changing shootouts. Once backoff expires, normal
+claims probe the first runner again ([coverage](../tests/test_qa_cloud.py)).
+Automatic environment retries carry the saved selection. When an operator
+explicitly [resumes a blocked cycle](../tests/test_dispatch_qa.py) after the
+two cloud runners swap order, the new cycle uses the current first runner
+if the previous run used its specified runner. This leaves persisted allocations,
+shootouts, held reruns and previously served lanes unchanged.
+
+[Mixed QA staging](../docs/architecture/qa-mixed-policy.md) combines a saved routing
+snapshot with an explicit project opt-in for an in-memory preview. A missing provider
+blocks the proposal and a later save invalidates it. For each policy version, the
+[preview](../lib/qa_mixed_policy.py) draws once per repository and ticket. Its
+[distribution tests](../tests/test_qa_mixed_policy.py) count lanes, retries and later
+heads of one ticket as a single observation. Dispatch still uses the project configuration.
+
+## Manual QA trials
+
+The [readiness checks](../lib/qa_trial_readiness.py) use the supplied environment
+and optional queue database path to exclude production state from each arm.
+The local demonstration claims a fresh evidence directory before writing fixtures.
+Pair validation checks the recorded freshness flag because a successful run has
+already populated that directory. The [isolation tests](../tests/test_qa_trial_readiness.py)
+cover symlink aliases, repeated runs and failed reset stages.
+
+The [trial ledger](../lib/qa_trial_limits.py) tracks manual trials separately
+from QA routing. If an arm ID arrives after a stop, `record_started` invalidates
+any confirmation for the pending reservation. If the caller supplies a
+`stopper`, the ledger requests shutdown immediately. The arm stays unconfirmed
+until an independent observer confirms termination. The
+[ledger tests](../tests/test_qa_trial_limits.py) cover both launch APIs and
+replay after restart.

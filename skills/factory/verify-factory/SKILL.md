@@ -89,7 +89,7 @@ Browser verification at `http://127.0.0.1:${QA_LANE_PORT:-8787}`:
 - Wait for `document.readyState === 'complete' && document.getElementById('link-text')?.textContent === 'LIVE'` plus `document.fonts.ready`. Never wait for Playwright `networkidle`, because `common_tail.js` polls `/status.json` every 1500 ms. Note that `#link-text` switches to `STALE` after 180 s without a snapshot refresh.
 - Judge browser errors with the browser-error check below. Mark any journey requiring real GitHub OAuth or `/api/act`, `/api/comment`, `/api/settings`, or `/api/ask` as `needs-human`, unless its step routes those requests in the browser, as the group-pass step of `features/dashboard-inbox-repos.md` does. The `/session-drawer/` and `/inbox-acts/` lanes' sign-in and `/api/act` go to their loopback fake GitHub, so the Ticket Run, QA Run, QA Lane and inbox-acts journeys run unattended.
 
-Browser-error check. `deploy/qa-dashboard-lane.py` starts `deploy/factory-dashboard-http.py` with `actions=None`, so each page load's `ghStart()` gets `GET /api/session -> 404`, and Chromium echoes it as a console error at that URL. On such a read-only lane, the check allows only that exact response and one matching echo per response. It fails on every other HTTP `>=400` response, console error (Chromium reports CSP violations as console errors), and pageerror. Collect the events on the browser context before the first navigation, so every page and popup the journey opens is covered, and keep collecting through every reload. Never subscribe on one `page`, because its events miss every other tab:
+Browser-error check. On a read-only lane, `deploy/qa-dashboard-lane.py` starts `deploy/factory-dashboard-http.py` with `actions=None`, so `ghStart()` on each page load gets `GET /api/session -> 404`. Allow only that response and one matching Chromium console echo per response. Other HTTP `>=400` responses, console errors (including CSP violations) and page errors fail the check. Subscribe on the browser context before the first navigation to cover every tab, popup and reload.
 
 ```js
 const events = [];
@@ -99,13 +99,16 @@ context.on('console', m => { if (m.type() === 'error') events.push({ kind: 'cons
 context.on('weberror', e => events.push({ kind: 'pageerror', text: String(e.error()) }));
 ```
 
-The lane serves no favicon, and new-headless Chromium logs a console error for its automatic `/favicon.ico` request with no response event, so the route answers that request instead. After the journey, write `events` to `$EVIDENCE/browser-events.json`, where `EVIDENCE` is the evidence directory, and judge the whole log at once, because a response and its echo arrive in either order:
+The favicon route prevents a Chromium console error with no response event. After the journey, save `events` as `$EVIDENCE/browser-events.json` in the evidence directory. Check the whole log because echoes can precede responses.
 
 ```bash
-python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" --read-only "$EVIDENCE/browser-events.json"
+out="$EVIDENCE/pass-test-output.txt"
+{ if [ -s "$out" ] && [ -n "$(tail -c1 "$out")" ]; then echo; fi; python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" --read-only --summary "$EVIDENCE/browser-events.json"; } >> "$out"
 ```
 
-It prints the `allowed` and `unexpected` events and exits `0` only when `unexpected` is empty. Copy its output into `pass-test-output.txt`. Drop `--read-only` when the lane serves `/api/session`. When a journey causes an error response on purpose, pass `--expect METHOD PATH STATUS` once for each such response, such as `--expect POST /api/act 409`, instead of editing the log. Each expected response must appear exactly once, with at most one matching console echo, and the check reports any that never arrived in `missing`.
+When a journey asks for this check's output, use `--summary` and append stdout on its own line as shown (the leading newline guard ensures an unterminated previous line never merges with the summary). It records success or failure and the `allowed`, `unexpected` and `missing` counts. Without `--summary`, the command prints detailed JSON. Keep that JSON out of `pass-test-output.txt`. A nonzero exit fails the journey.
+
+Drop `--read-only` when the lane serves `/api/session`. Keep the log intact. For each intentional error, add `--expect METHOD PATH STATUS` (e.g. `--expect POST /api/act 409`). Each must appear exactly once, with at most one matching console echo.
 
 Scratch-DB `orch` CLI verification:
 

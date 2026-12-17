@@ -12,22 +12,94 @@
 3. Record evidence on the relevant revision, what it covers and what remains
    unknown. Reuse a previous measurement only when its inputs still match.
 
+## Compare a draft with a QA brief
+
+Run `orch check-ticket --repo owner/name --draft draft.md --existing-brief brief.md`
+locally. In [the comparison](../lib/ticket_check.py), `drift` means a journey keeps
+its frozen pass test despite a wording edit. `edited-tag` identifies changes to
+QA assignments. Resolve missing, malformed or ambiguous inputs before relying on
+the comparison. It leaves the live QA plan unchanged.
+
+The [CLI](../tests/test_ticket_check_cli.py) shows scrubbed wording for changed
+pass tests. It omits criterion prose from the general preview and the rendered
+brief from combined `--handoffs` output. Run `--handoffs` on the draft alone
+to inspect the full proposed brief locally.
+
+## Explain a QA runner choice
+
+Use the [routing explainer](../scripts/qa_routing_explain.py) with a trusted
+`factory.md` and a standalone SQLite snapshot. It compares requested QA shares
+with the project gate and predicted primary for a new ticket. Without
+`qa.allocation`, the first runner in `qa.runners` takes priority even when
+[another harness has a larger saved share](../tests/test_qa_routing_explain.py).
+A prediction cannot establish which runner or model actually served a lane.
+
+For a queued retry, [pass the snapshot's UTC cutoff](../docs/architecture/qa-routing-explain.md#check-a-queued-retry)
+with `--as-of`. The [claim tests](../tests/test_qa_routing_explain.py) distinguish
+a runner-wide pause from this project's active circuit. With project order,
+only the latter allows the worker to consider a second cloud runner for an
+unstarted primary. A persisted assignment can allow its own fallback at claim.
+Recheck at expiry. A runner-wide pause alone cannot identify its cause.
+
 ## Triage a slow QA lane
 
 | Observed fact | Check next |
 | --- | --- |
 | No launch recorded | Eligibility, queue, cancellation and runner availability |
 | Accepted, no checkpoint observed | Observer state, collection errors, last positive milestone and worker changes. Acceptance alone cannot prove execution. |
+| Running lane with [waiting scenarios](../tests/test_dashboard_qa_lane_checkpoints.py) | A row waits for its own result. The previous checkpoint time cannot establish when another scenario started. |
 | Checkpoint, no bundle | Last assigned scenario, result presence and collection status. Missing data cannot prove a failed upload. |
+| Unconfirmed stop at the deadline | After five failed stops, the [worker](../lib/qa_cloud.py) flags the run and lane under `qa-runner-circuit-open` and retries every five minutes. Check provider shutdown. The [lane keeps its capacity](../tests/test_qa_cloud.py) until confirmation. Other launches can continue unless the flag also reports a launch pause. |
 | Bundle, no report | Collection, evidence validation and publication time. Separate lane closure from tracker publication. |
+| Browser check result | Read the journey's retained `pass-test-output.txt` for the verdict and allowed, unexpected and missing counts. The [verification recipe](../skills/factory/verify-factory/SKILL.md) uses `--summary` so the [collector preserves these fields](../tests/test_qa_evidence.py) without event details. |
 | BLOCKED after a base timeout | Open the [completed head scenarios and proof](../tests/test_dashboard_qa_run.py) to inspect the failure. The timeout leaves the comparison unresolved. The [run and ticket actions](../tests/test_dashboard_qa_run_actions.py) omit Merge OK while viewing the blocked run. |
 | QA PASS with review changes | Compare assigned scenario and head with the finding. Separate a code defect, a missing trusted scenario and a wrong QA judgment. |
 | Missing dashboard playback | With [run detail access](../tests/test_dashboard_qa_lane.py), the lane still shows its state, runner and plan. A [playback problem](../tests/test_dashboard_qa_lane_checkpoints.py) means the stream could not be read. Check the installed build, progress mode, replay publication and evidence availability separately. Preserve access controls. |
+
+The [replay readiness report](../scripts/qa_replay_readiness.py) checks measurement
+separately from publication. An unavailable observer record means `missing-measurement`
+unless the provider also has a readable scenario. Then the report shows
+`partial-measurement` and [keeps the replay evidence](../tests/test_qa_replay_readiness.py).
+Provider totals cannot identify which lane lost coverage. Check the counts before
+interpreting silence. With no records at all, measurement still reads `available`.
 
 Use [QA architecture](../docs/architecture/qa.md), [the worker](../lib/qa_cloud.py)
 and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
 health check establishes liveness only. A diagnostic threshold grants no authority
 to cancel or retry work.
+
+## Choose an offline QA benchmark schedule
+
+The authorized host operator inventories all launch paths and active writers
+using the [benchmark runbook](../docs/architecture/qa-benchmark-ops.md).
+With zero schedules, rehearse first installation. With one existing pair,
+rehearse migration on a detached copy. Stop on conflicts or uncertainty.
+The [schedule tests](../tests/test_qa_benchmark_schedule.py) exercise both
+paths without a live manager. First installation requires a fresh manual
+pass before separately authorized enablement. Verify the first timer-driven
+sample independently and preserve weekly evaluation and benchmark history.
+
+## Recover a parked QA repeat stop
+
+When a ticket is parked in `waiting-max` at a QA repeat stop, ordinary polling
+keeps it parked rather than auto-releasing the gate.
+
+- **Post-migration stop (including a second repeat stop after an earlier overrule):**
+  Confirm that the active PR head matches `paused_head` and the originating QA
+  report is unchanged, then post a new head-specific overrule `go` naming that
+  head and the failed scenario. [Resume handling](../lib/dispatch/caps/resume.py)
+  queues one same-head independent review; its `APPROVE` honors the disposition
+  once via `HonorOverrule` in [the QA coordinator](../lib/dispatch/qa.py) while
+  keeping CI, holds, and the stored `FAIL` QA row unchanged.
+- **Pre-migration stop (missing stop-origin columns after schema upgrade):**
+  Rows recorded before origin binding have `NULL` report, head, run, and revision
+  columns and stay untrusted; neither polling nor a fresh scenario selection
+  creates a disposition or releases a gate. Never edit `review_events` or
+  `qa_overrules` by hand or guess an origin. Post `/go` with `Another round` so
+  the builder pushes a fresh head, QA records a uniquely bound primary report,
+  and either the run passes or a newly bound stop receives a fresh head-specific
+  overrule and independent review with all holds intact
+  ([recovery tests](../tests/test_qa_overrule_disposition.py)).
 
 ## Refresh a live dashboard handler
 

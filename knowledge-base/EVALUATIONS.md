@@ -18,6 +18,22 @@ evidence separately.
 | Did QA judge correctly? | Wrong judgments / independently adjudicated assignments | False passes and false failures separately, unassigned scope, missing fixtures, base result and observation gaps |
 | Did knowledge help? | Correct facts found / expected facts on frozen queries, then repeated work per comparable ticket | Stale and foreign hits, empty cases, omitted facts, latency and actual exposure |
 
+## How do we compare the verification pilot with earlier work?
+
+Freeze the [pilot cohort](../docs/architecture/verification-pilot.md) before
+collecting outcomes. Pass its digest to `verification_pilot.py report`. Compare
+the two `matched` arms and check `eligible` for the effect of including unpaired
+assignments. Pending work and missing proof stay in the delivery denominator.
+Missing spend prevents a cost per verified result. The [replication test](../tests/test_verification_pilot.py)
+rebuilds the measures from the anonymized unit rows.
+
+## Did an independent reviewer check the QA evidence?
+
+[Evidence coverage](../docs/architecture/qa-evidence-coverage.md) counts each
+active primary PASS or PARTIAL report once. A check can count from the moment
+the dispatcher records the report. The [replay tests](../tests/test_qa_evidence_coverage.py)
+show how earlier jobs affect unknowns and when a duplicate can prove approval.
+
 ## Which provider served a QA job?
 
 The [frozen export](../lib/qa_provider_eval.py) counts every physical attempt.
@@ -31,6 +47,101 @@ cannot establish which provider served it.
 A rerun preserves the earlier report. The replacement's creation time determines
 when it superseded that report. A null `superseded` means the snapshot cannot
 establish the timing. See the [cutoff and worker tests](../tests/test_qa_provider_eval.py).
+
+A `launch-failed:BriefTooLarge` gap is a local refusal before launch, not
+provider instability. Claude receives the brief as one 131071-byte argument,
+so the worker never invokes the provider, records no launch call and charges
+no outage. To fit that bound, Claude lanes drop their optional startup receipts
+and log `startup receipts omitted by design (argument-cap)`. Their stall lines
+end with `startup=omitted:argument-cap`, so a missing startup milestone there
+is expected. A restarted worker cannot know what an earlier process sent, so a
+recovered launch logs `startup=unknown`. The runner adopts a saved session
+before it checks the size, so a recovered lane keeps its session even when a
+fresh render no longer fits. Cursor lanes keep their receipts. See the
+[brief-cap tests](../tests/test_qa_cloud.py).
+
+## Could a failed Claude launch already be running?
+
+[Private lane diagnosis](../lib/qa_lane_diagnosis.py) counts each resolved
+`launch-failed:` gap once under its runner, excluding oversized briefs.
+The [attempt record](../lib/qa_lane_progress.py) distinguishes configuration,
+checkout and workspace trust refusals before submission from CLI rejections
+and unreadable replies after a possible submission. A trust prompt confirms
+non-submission only on the first account tried. After a usage limit, or when a
+pooled reply omits the account history, the [runner](../lib/qa_runners/claude_cloud.py)
+counts the prompt as `unknown`. Missing or conflicting evidence also counts
+as `unknown`. An accepted lane that later times out stays in
+the timeout counts. These classes describe the current call only. A missing
+reply cannot establish that a retry is safe. The [helper replay test](../tests/test_qa_claude_cloud.py)
+shows how a lost reply can hide a recorded session.
+
+## How close together were QA launches?
+
+Pass a positive `launch_spacing_seconds` to [build_diagnosis](../lib/qa_lane_diagnosis.py).
+Each cloud provider counts accepted attempts starting in `[since, until)` once.
+Compare observed launch calls with all timed launches on that provider, including
+unaccepted calls. Equal times count as ties. A preceding call within the inclusive
+spacing makes a launch later in a group. With no such call and a complete lookback,
+a nearby following call makes it first. Isolation requires coverage on both sides.
+
+An accepted attempt with no unique launch time counts once as `missing-launch-time`.
+The provider's `unobserved_launch_time_peers` count includes all in-window attempts
+with absent or conflicting times, including unaccepted calls. If any conflicting
+time observed before cutoff falls within the spacing window, an otherwise isolated
+launch on that provider counts as `uncertain-isolation`. Conflicting times alone
+cannot establish a tie or an order. In the [clock tests](../tests/test_qa_lane_diagnosis.py),
+the launch at +100 seconds counts as uncertain when a peer has times of +110 and
++111 seconds and the window is 30 seconds. If every candidate is more than 30
+seconds away, the launch remains isolated.
+
+From a frozen snapshot, add `--launch-spacing-seconds N` to
+[qa_lane_health.py](../scripts/qa_lane_health.py). Text and JSON output gain
+counts only, with no lane, PR, head, agent or reason text. The run writes nothing,
+and the rest of the report stays the same.
+
+Launch spacing accepts only `head`, `base-check` and `regression`. If an in-window
+attempt or a cloud peer with launch evidence before the cutoff has another kind,
+the CLI exits with status 2 without printing the kind or a partial report.
+The [snapshot tests](../tests/test_qa_lane_diagnosis.py) cover both formats
+with and without `--pool-breakdown`.
+
+- **Denominator.** Count cloud attempts accepted with a start in `[since, until)`,
+  separately for each provider. Each attempt has one status. Within a stratum and
+  status, the outcome counts add up to `attempts`. In-window attempts that were
+  never accepted, and peers with no launch time, are reported, not dropped.
+- **First attempts.** `head-first-attempt` keeps the earliest head attempt of
+  each logical lane on each provider. A stored or recorded attempt above one
+  excludes it, and no later attempt of that lane takes its place. Snapshots
+  without `qa_lanes.attempt` rely on progress records.
+- **Cause.** The counts are observational, and launch spacing was never
+  randomized. Bursts share confounders: one push starting several lanes,
+  provider incidents, load by time of day and larger PRs. Untimed peers can hide
+  an association, and each cell is small. Treat a difference as a hypothesis.
+  Test it prospectively over a fixed window before changing concurrency.
+
+### Which pool members accepted those attempts?
+
+Add `--pool-breakdown` alongside `--launch-spacing-seconds N` and supply the
+frozen `--progress` records. For each provider in the selected project, compare
+reports over settled launches with reports over settled accepted attempts.
+Only reports, timeouts and failures count as settled. A launch refusal counts
+only in the launch table. Cancellations, active attempts and unknown outcomes
+stay separate. An empty denominator gives `n/a` in text and `null` in JSON.
+Provider-confirmed starts remain unknown.
+
+The [breakdown](../lib/qa_lane_diagnosis.py) keeps a failed first assignment
+even when an environment retry succeeds. Later head attempts without a known
+retry number and base checks each have their own group. Within these groups,
+`pool-1/member-2` identifies an observed member within one pool configuration.
+Claude Cloud progress records must agree on a valid member label and show
+acceptance before the cutoff with an available observer. Missing, legacy or
+conflicting evidence goes to `unknown`.
+
+The [replay tests](../tests/test_qa_lane_diagnosis.py) check that adding a
+project or reversing input leaves the selected project's results unchanged.
+Aliases apply to one report. Member numbering restarts in each configuration.
+Never link identities across configurations, projects or windows. These
+observations cannot establish a cause or rank providers.
 
 ## How reliable and accurate was the assigned provider?
 
@@ -56,6 +167,90 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
   pooled differences describe the sample. Check overlap and assignment before
   drawing conclusions about a provider.
 
+## Which trial runs can we attribute to a model?
+
+[Trial profiles](../lib/qa_trial_profiles.py) count returned attempts toward
+reliability even when attribution fails. Platform credit requires consistent,
+fresh receipts for the attempt, runner and environment fingerprint. A Gemini
+run on Cursor belongs to Cursor. Model credit also requires a single receipt
+that confirms the pinned model and matching effort setting. The
+[profile tests](../tests/test_qa_trial_profiles.py) show how a provider
+record can establish the environment while leaving the model unverified.
+
+## How do we score the three-arm QA trial?
+
+The [offline report](../docs/architecture/qa-three-arm-eval.md#scoring-each-assigned-arm)
+keeps every assignment in its original arm and scores live traffic and
+controls separately. Freeze the two comparisons against Claude (`cursor` and
+`gemini`), outcomes, Bonferroni `family_alpha / 2`, minimum useful effect and
+independent ticket budget with `scripts/qa_three_arm_eval.py budget` before
+collection; the budget reuses `prospective_sample_budget` at `family_alpha / 2`
+and scales total live volume by `1 / min(target_shares)`. Only a blinded grader
+independent of every serving profile can confirm a correct first verdict served
+by the intended arm: fallbacks keep assignment-based return and spend visible
+without earning verified credit for their intended model. An ungraded verdict
+with audited proof and no known error raises only the possible yield. All
+attempts contribute to cost per confirmed result, and one missing charge leaves
+cost unknown. `decide()` reports `insufficient-evidence` when criteria are
+mismatched or frozen after collection, or when live arms are under-budget,
+drifted, unverified, incomplete or confounded by fallbacks. Matched controls
+never enter live comparisons, and reports are invariant under arm relabeling
+(see the [three-arm evaluation tests](../tests/test_qa_three_arm_eval.py)).
+
+## What work do the two dashboard trial arms share?
+
+Run [qa_provider_trial.py](../scripts/qa_provider_trial.py) with `manifest --format json`
+to print the offline comparison. The digest covers the shared assignment, both
+synthetic provider records and the independent rulings. Give each arm only
+`blinded_case_payload()`. Keep the setup and grading records with the evaluator.
+The [control tests](../tests/test_qa_provider_trial.py) check the seeded title for
+ticket #4, a different ticket's title and an unavailable doctor. The last case
+has no product verdict. Unverified capabilities remain open until measured.
+
+Run `python3 scripts/qa_provider_trial.py evaluate --format json` to rehearse
+both arms offline and print aggregate scores and the future canary runbook.
+Detection counts confirmed defects over assigned defects. Unsupported findings
+count false alarms over assigned clean controls. False passes and false failures
+use only audited, independently ruled passes and failures respectively.
+Matched accuracy requires both product verdicts. A failed doctor still counts
+toward first returns as a missing return and appears in the cause comparison.
+
+The provider evaluator checks evidence among returned verdicts. The trial also
+counts reproducible evidence across **all** assignments and uses that stricter
+check for paired evidence comparisons. It requires an audited bundle, complete
+observations, a complete environment manifest with parity, and a verified reset
+of an isolated database. The [scoring tests](../tests/test_qa_provider_trial.py)
+cover missing evidence and an arm that always passes.
+
+On a disposable checkout, run `python3 scripts/qa_benchmark.py run --format json`
+to check the [frozen digest](../tests/fixtures/qa_provider_trial/manifest.sha256)
+before either adapter runs. The [offline benchmark](../scripts/qa_benchmark.py)
+reports the revision, UTC interval, elapsed seconds and aggregate counts.
+A passing trial has six stopped arms, two agreeing pairs and two setup exclusions.
+The [benchmark](../docs/architecture/qa-benchmark.md) also requires five blind
+checks and four independent replay checks. The [benchmark tests](../tests/test_qa_benchmark.py)
+verify that a missing, skipped or broken case fails the run even when the trial
+passes. Routing remains inconclusive. For recurring host runs, the opt-in
+[benchmark timer](../deploy/factory-qa-benchmark.timer) and
+[service](../deploy/factory-qa-benchmark.service) run
+[`deploy/qa-benchmark.sh run`](../deploy/qa-benchmark.sh) four times daily in UTC
+against an isolated detached checkout of local `main` with a non-overlapping lock
+and allowlisted environment. Each run writes a private (`0600`) redacted record
+atomically under `${ORCH_STATE_DIR:-~/.local/state/factory}/qa-benchmark/runs/`
+(`0700`), updates `latest.json`, prunes completed history to the newest 120
+samples and clears `pending.json` only after the record lands.
+The wrapper records a failure and exits nonzero if the child claims a pass
+with incomplete or contradictory [evidence](../scripts/qa_benchmark.py).
+
+`deploy/qa-benchmark.sh status` computes health without mutating state.
+To find the last success, it rechecks the controls, counts and digest validity
+and compares the reported revision with the wrapper's saved `checkout_revision`.
+Older records without that field cannot establish success (see the
+[schedule tests](../tests/test_qa_benchmark_schedule.py)).
+It exits `0` only when the latest completed run passed within seven hours
+and no orphaned `pending.json` remains, otherwise reporting `never-run`,
+`latest-failed`, `stale` or `interrupted`.
+
 ## How much QA traffic should we plan for?
 
 Before the first eligible job, record the UTC freeze time, both runners, rate
@@ -63,6 +258,10 @@ floors, noninferiority margin, minimum useful difference and planning assumption
 with [`criteria_from_mapping`](../lib/qa_provider_eval.py). Save the criteria,
 their digest and the result of `prospective_sample_budget` together. The digest
 identifies the inputs. Keep the dated record to establish when they were fixed.
+The [evaluation CLI](../scripts/qa_provider_eval.py) exposes `budget` before
+collection and `report` for replay. Pass the saved digest to `--frozen-digest`
+to detect criteria changes. The [replay tests](../tests/test_qa_provider_eval.py)
+compare SQLite and fixture output and check that the source files stay unchanged.
 
 Plan equal arms for two rates, first-assignment return and evidence-backed
 accuracy. For each baseline, use the minimum useful difference in the direction
@@ -73,13 +272,44 @@ within a PR. Round assignments up, divide by mean assignments per PR and round
 up again. The [larger target](../tests/test_qa_provider_eval.py) sets the budget
 for each provider. Check that each metric has enough scored PRs in both arms.
 
-Recommend retaining exploration only when the digest and timing check out,
-both arms meet the budget and both lower rate bounds for exploration meet
-their floors. For each rate, the lower bound on exploration minus baseline
+Run [`evaluate_exploration_retention`](../lib/qa_provider_eval.py) with the
+[saved digest](../docs/architecture/qa.md#frozen-qa-provider-evaluation).
+It recommends retaining exploration only when the digest, minimum useful
+effect and timing check out, both arms meet the budget and both exploration
+lower bounds meet their floors. For each rate, the lower bound on exploration minus baseline
 must also be at least the negative noninferiority margin. With valid, sufficient
 data, an upper bound below a requirement calls for holding exploration.
 Otherwise unresolved comparisons remain inconclusive. Routing stays a human
 decision.
+
+Missing independent grades are the exception. Each arm's `verified_yield`
+counts original eligible assignments once. Its `confirmed` interval treats
+every `ungraded_possible` assignment as wrong, and its `possible` interval
+treats it as right. Only a first return with valid evidence and no known
+error counts as `ungraded_possible`. A timeout or an ungraded return without
+valid proof adds nothing to either bound. When either arm has
+`ungraded_possible` assignments, the decision is rerun for both completions.
+The accuracy margin uses the exploration `confirmed` yield against the
+baseline `possible` yield, and the reverse. The accuracy floor uses the
+exploration yield bounds only when exploration has `ungraded_possible`
+assignments. When only the baseline is missing grades, the floor keeps the
+exploration graded accuracy.
+
+Missing scenario rulings get the same check. Each arm's
+`accuracy_confirmed` counts every ungraded scenario as wrong, and its
+`accuracy_possible` counts it as right when the return supports that
+scenario's verdict, even if another scenario's evidence is missing.
+The decision is also rerun with exploration `accuracy_confirmed` against
+baseline `accuracy_possible`, and the reverse, for both the floor and the
+margin. If the graded decision and any completion disagree, the result is
+`inconclusive` (`missing-grades`), even when the graded upper bound alone
+calls for a hold. A first-return failure holds under every completion, so it
+still holds. The [replay tests](../tests/test_qa_provider_eval.py) cover the
+hold, the retain, the quality floor, missing scenario rulings and the
+reliability hold
+(`test_missing_grades_render_inconclusive_decision_on_replay_and_preserve_controls`,
+`test_missing_grades_that_can_breach_the_quality_floor_leave_the_decision_inconclusive`,
+`test_missing_scenario_grades_that_can_breach_the_accuracy_floor_leave_the_decision_inconclusive`).
 
 ## Which revision passed?
 
@@ -100,6 +330,42 @@ The [outcome scorecard](../scripts/factory_outcome_scorecard.py) instead anchors
 its six-hour comparison to the **first review job**. Its exact-head rate measures
 whether the first verdict matched that submission. It includes requests for
 changes. Verify the anchor and verdict before comparing either rate to approval.
+
+## Which review followed a fix?
+
+[link_review_returns](../lib/eval_fix_outcomes.py) counts each eligible code
+review REVISE strictly before the UTC cutoff. On the same project and PR, it
+takes the next eligible builder ready and the next review matching that head.
+Review rounds must advance when both verdicts name one. QA evidence checks
+do not count. A matching REVISE also starts its own observation.
+
+The [join matrix](../tests/test_eval_fix_outcomes.py) keeps four exclusions
+visible alongside linked returns. Missing or mismatched handoffs are unmatched.
+A replacement ready before review or a replacement verdict in the original
+round supersedes the attempt. Tied times, colliding head prefixes and competing
+reviews can make the link ambiguous. Work still awaiting a ready or review at
+the cutoff is right-censored.
+
+For each linked return, [classify_fix_evidence](../lib/eval_fix_outcomes.py)
+looks up frozen verifier inputs by normalized project, PR and ready comment ID.
+It records a posted pass, a reference to a declared receipt and a verified
+result separately. One finding can have a verified result while the round
+still lacks proof for another.
+
+The [proof matrix](../tests/test_eval_fix_outcomes.py) distinguishes an absent
+delta from an unusable one, such as a malformed section or one with no fixes.
+For a usable delta, `verified_current_revision` requires a passing fix for
+every blocking code finding (`f-<n>`) and verified receipts on the linked
+review head. Criterion lines (`ac-<n>`) require no fix entry. A criterion
+alone or a brief-only review earns no code credit. Partial coverage or stale
+proof counts as `present_without_verified_pass`. An otherwise complete claim
+with missing verifier inputs stays `unknown`.
+
+Run `python3 -m lib.eval_fix_outcomes` for the [synthetic baseline](../docs/architecture/fix-outcomes.md).
+The [frozen example tests](../tests/test_eval_fix_outcomes.py) reconcile linked
+rounds and exclusions to all returns. Compare explicit repeats over linked
+rounds within each evidence category. Each PR can contribute several rounds
+and appear in more than one category. Keep brief-only work separate.
 
 ## Repeatable checks
 

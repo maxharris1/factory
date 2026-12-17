@@ -873,6 +873,43 @@ def test_a_duplicate_report_after_a_waiver_keeps_the_head_covered(tmp_path: Path
     assert run.rows("SELECT head FROM qa_waivers") == [(HEAD_A,)]
 
 
+@pytest.mark.parametrize("policy", ["reversed", "unchanged", "allocated", "shootout", "local"])
+def test_explicit_env_resume_uses_current_order_only_for_an_unallocated_cloud_pair(
+    tmp_path: Path, policy: str,
+) -> None:
+    run = _approved(tmp_path)
+    factory = run.thread.base.factory
+    qa = factory.qa
+    order = qa.runners if policy == "unchanged" else qa.runners[::-1]
+    if policy == "local":
+        order = (QaRunner("local-docker", "full-stack"), qa.runners[0])
+    updated = replace(
+        qa, runners=order, shootout=policy == "shootout",
+        allocation=CURSOR_ONLY_R2 if policy == "allocated" else None,
+    )
+    run.thread.base = replace(run.thread.base, factory=replace(factory, qa=updated))
+    for attempt, comment_id in ((1, "q1"), (2, "q2")):
+        assert _report(run, comment_id, "BLOCKED", attempt=attempt) == "qa-reported"
+        run.finish("qa", comment_id)
+        run.poll(2)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
+    first, retry = run.qa_jobs()
+    assert first["runner"] == retry["runner"] == "claude-cloud"
+    run.post("a1", "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nRetry QA.")
+    run.poll(4)
+    first, retry, resumed = run.qa_jobs()
+    expected = "cursor-cloud" if policy == "reversed" else "claude-cloud"
+    assert resumed["runner"] == expected
+    assert "assignment" not in resumed
+    assert resumed["run_id"] not in {first["run_id"], retry["run_id"]}
+    for key in ("head", "scope", "scenarios", "live", "arm"):
+        assert resumed[key] == first[key]
+    assert run.rows("SELECT attempt, runner, state FROM qa_runs ORDER BY rowid") == [
+        (1, "claude-cloud", "cancelled"), (2, "claude-cloud", "cancelled"), (1, expected, "queued"),
+    ]
+    assert run.actions.handoffs == []
+
+
 def _resumed(tmp_path: Path) -> Harness:
     run = _approved(tmp_path)
     for attempt, comment_id in ((1, "q1"), (2, "q2")):

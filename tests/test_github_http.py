@@ -121,12 +121,15 @@ class FakeGh:
     returncode: int = 0
     calls: int = 0
     delay: float = 0.0
+    gate: threading.Event | None = None
     timeouts: list[float] = field(default_factory=list)
 
     def __call__(self, argv: list[str], *, timeout: float, **_: object) -> subprocess.CompletedProcess[str]:
         assert argv[-4:] == ["auth", "token", "--hostname", "github.com"]
         self.timeouts.append(timeout)
         time.sleep(self.delay)
+        if self.gate is not None:
+            self.gate.wait(5)
         token = self.tokens[min(self.calls, len(self.tokens) - 1)]
         self.calls += 1
         return subprocess.CompletedProcess(argv, self.returncode, f"{token}\n", "")
@@ -227,31 +230,36 @@ def test_a_close_delimited_body_dripping_past_the_deadline_raises_timeout_expire
 
 
 def test_a_slow_login_lookup_spends_the_callers_deadline(server: Server) -> None:
-    gh = FakeGh(delay=0.2)
+    gate = threading.Event()
+    gh = FakeGh(gate=gate)
     http_client = client(server.port, gh)
 
-    started = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
-        http_client.run(["api", "repos/o/r"], None, 0.05)
+        http_client.run(["api", "repos/o/r"], None, 0.25)
 
-    assert time.monotonic() - started < 0.15
-    assert gh.timeouts and gh.timeouts[0] <= 0.05
+    assert gh.calls == 0
+    assert gh.timeouts and gh.timeouts[0] <= 0.25
+    gate.set()
     time.sleep(0.3)
     assert server.requests == []
 
 
 def test_a_slow_name_lookup_spends_the_callers_deadline(server: Server) -> None:
+    gate = threading.Event()
+    connected = threading.Event()
+
     def slow(timeout: float) -> http.client.HTTPConnection:
-        time.sleep(0.2)
+        gate.wait(5)
+        connected.set()
         return local(server.port)(timeout)
 
     http_client = client(server.port, connect=slow)
 
-    started = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         http_client.run(["api", "repos/o/r"], None, 0.05)
 
-    assert time.monotonic() - started < 0.15
+    assert not connected.is_set()
+    gate.set()
     time.sleep(0.3)
     assert server.requests == []
 

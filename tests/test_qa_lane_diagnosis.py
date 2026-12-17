@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,18 +20,46 @@ from lib.qa_attribution import Check, LaneChecks, ScenarioResult
 from lib.qa_lane_diagnosis import (
     ALL_INTERVALS,
     DEFAULT_REQUIRED_CHECKS,
+    SPACING_OUTCOMES,
+    AttemptStopReply,
     RecoveryCase,
+    SpacingOutcomes,
+    _iso_utc_epoch,
+    _parse_progress_record,
     build_diagnosis,
     canonical_recovery_cases,
+    load_observations_from_db,
+    load_progress,
     render_text,
     replay_recovery,
+    report_to_dict,
 )
-from lib.qa_lane_progress import Attempt, Milestone, ProgressRecorder
+from lib.qa_lane_progress import (
+    CONFIRMED_STOP_REPLY_CLASSES,
+    LEGACY_SERIALIZED_KEYS,
+    SERIALIZED_KEYS,
+    STOP_KEYS,
+    STOP_REPLY_CLASSES,
+    Attempt,
+    LaneProgress,
+    Milestone,
+    ProgressRecorder,
+    StopReply,
+    StopReplyClass,
+)
 from lib.qa_recovery import QaFailure
+from scripts import qa_lane_health
+from tests.test_qa_lane_progress import (
+    REPO as LAB_REPO,
+    _CrashOnStopReplyRecorder,
+    _WorkerCrash,
+    _silent_claude_cli_lab,
+)
 
 REPO = "acme/app"
 HEAD = "a" * 40
 OTHER_HEAD = "b" * 40
+UNSUPPORTED_KIND = "sentinel-unsupported-kind-7f3a"
 SINCE = datetime(2026, 12, 14, tzinfo=timezone.utc)
 UNTIL = SINCE + timedelta(days=1)
 T = SINCE.timestamp()
@@ -1597,3 +1625,1806 @@ def test_slow_warning_cli_snapshot_honors_a_finish_at_the_cutoff(tmp_path: Path)
     at_finish = warning_at("2026-12-14T00:01:50Z")
     assert at_finish["outcomes_by_status"] == {"cleared": {"product": 1}}
     assert warning_at("2026-12-14T00:01:51Z") == at_finish
+
+
+def _slow_lane_db(
+    path: Path,
+    *,
+    runner: str = "cursor-cloud",
+    state: str = "running",
+    reason: str | None = None,
+    finished: float | None = None,
+    started: float = 10.0,
+    agent_id: str | None = "agent-1",
+    launch: float = 2.0,
+) -> Path:
+    _seed_qa_db(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            """
+            UPDATE qa_lanes SET runner = ?, state = ?, reason = ?, result = NULL, started_at = ?,
+                finished_at = ?, launch_called_at = ?, agent_id = ?, activity_polls = ?
+            """,
+            (
+                runner, state, reason, T + started,
+                None if finished is None else T + finished, T + launch, agent_id,
+                0 if runner == "cursor-cloud" else None,
+            ),
+        )
+    return path
+
+
+def _slow_db_warning(db: Path, progress: list[dict], *, cutoff: float) -> dict:
+    until = SINCE + timedelta(seconds=cutoff)
+    warning = build_diagnosis(
+        load_observations_from_db(db, repo=REPO, until=until),
+        progress,
+        repo=REPO,
+        since=SINCE,
+        until=until,
+        slow_warning_seconds=420,
+    ).slow_warning
+    assert warning is not None
+    return {k: getattr(warning, k) for k in ("status_counts", "outcomes_by_status", "stages_by_status")}
+
+
+def _db_accepted(runner: str = "cursor-cloud", **extra: float) -> dict:
+    return _progress_record(
+        "db-lane-1", runner=runner, milestones={"LAUNCH_CALLED": 2, "RUNNER_ACCEPTED": 10, **extra}
+    )
+
+
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+def test_slow_warning_replays_a_later_db_snapshot_as_the_operator_saw_it(tmp_path: Path, runner: str):
+    progress = [_db_accepted(runner)]
+    active = _slow_lane_db(tmp_path / "active.db", runner=runner)
+    seen = {cutoff: _slow_db_warning(active, progress, cutoff=cutoff) for cutoff in (429, 430)}
+    assert seen[429]["outcomes_by_status"] == {"pending": {"active": 1}}
+    assert seen[430]["outcomes_by_status"] == {"flagged": {"active": 1}}
+    stage = seen[430]["stages_by_status"]["flagged"]
+
+    endings = {
+        "product": ("reported", None, 630),
+        "no-result": ("timed-out", "no-result-in-time", 1810),
+        "cancelled": ("cancelled", None, 630),
+    }
+    for outcome, (state, reason, finished) in endings.items():
+        later = _slow_lane_db(
+            tmp_path / f"{outcome}.db", runner=runner, state=state, reason=reason, finished=finished
+        )
+        for cutoff, expected in seen.items():
+            assert _slow_db_warning(later, progress, cutoff=cutoff) == expected, (outcome, cutoff)
+        eventual = _slow_db_warning(later, progress, cutoff=finished + 1)
+        assert eventual["outcomes_by_status"] == {"flagged": {outcome: 1}}
+        assert eventual["stages_by_status"] == {"flagged": stage}
+
+
+def test_slow_warning_db_replay_ends_at_the_threshold_only_on_evidence_by_then(tmp_path: Path):
+    def at_threshold(name: str, progress: dict, **row) -> dict:
+        return _slow_db_warning(_slow_lane_db(tmp_path / f"{name}.db", **row), [progress], cutoff=430)
+
+    reported = {"state": "reported", "finished": 470}
+    assert at_threshold("bundle-430", _db_accepted(BUNDLE=430), **reported)["status_counts"]["cleared"] == 1
+    finish = at_threshold("finish-430", _db_accepted(), state="reported", finished=430)
+    assert finish["outcomes_by_status"] == {"cleared": {"product": 1}}
+    cancel = at_threshold("cancel-430", _db_accepted(), state="cancelled", finished=430)
+    assert cancel["outcomes_by_status"] == {"censored": {"cancelled": 1}}
+    late = at_threshold("bundle-431", _db_accepted(BUNDLE=431), **reported)
+    assert late["outcomes_by_status"] == {"flagged": {"active": 1}}
+
+
+@pytest.mark.parametrize(
+    ("progress", "row"),
+    [
+        pytest.param([_db_accepted()], {"agent_id": None}, id="no-agent-id"),
+        pytest.param([_db_accepted()], {"finished": None}, id="undated-finish"),
+        pytest.param([_db_accepted()], {"state": "timed-out", "reason": "unrecognised"}, id="unknown-result"),
+        pytest.param([_db_accepted()], {"started": 12.0}, id="acceptance-mismatch"),
+        pytest.param([_db_accepted(runner="claude-cloud")], {}, id="other-runner"),
+        pytest.param([_db_accepted(), _db_accepted(FIRST_ACTIVITY=30)], {}, id="conflicting-progress"),
+        pytest.param([], {}, id="no-progress"),
+        pytest.param([_db_accepted()], {"finished": 300.0}, id="finished-before-cutoff"),
+        pytest.param(
+            [_progress_record("db-lane-1", run_id="run-2", milestones={"LAUNCH_CALLED": 2, "RUNNER_ACCEPTED": 10})],
+            {}, id="other-run",
+        ),
+        pytest.param(
+            [_progress_record("db-lane-1", attempt=2, milestones={"LAUNCH_CALLED": 2, "RUNNER_ACCEPTED": 10})],
+            {}, id="other-attempt",
+        ),
+        pytest.param([_db_accepted(LAUNCH_CALLED=12)], {}, id="progress-launch-after-acceptance"),
+        pytest.param([_db_accepted()], {"launch": 12.0}, id="row-launch-after-acceptance"),
+        pytest.param([_db_accepted(LAUNCH_CALLED=3)], {}, id="launch-mismatch"),
+        pytest.param(
+            [_db_accepted("claude-cloud", LAUNCH_CALLED=3)], {"runner": "claude-cloud"}, id="launch-mismatch-claude"
+        ),
+        pytest.param([_db_accepted(BUNDLE=8)], {}, id="bundle-before-acceptance"),
+    ],
+)
+def test_slow_warning_db_replay_assumes_no_running_interval_without_corroboration(
+    tmp_path: Path, progress: list[dict], row: dict
+):
+    kwargs = {"state": "reported", "finished": 630.0, **row}
+    db = _slow_lane_db(tmp_path / "later.db", **kwargs)
+    warning = _slow_db_warning(db, progress, cutoff=430)
+    assert warning["status_counts"]["flagged"] == 0
+    assert "active" not in {o for by in warning["outcomes_by_status"].values() for o in by}
+
+
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+@pytest.mark.parametrize(
+    ("identity", "milestones", "status"),
+    [
+        pytest.param({"run_id": "run-2"}, {"BUNDLE": 420}, "ambiguous", id="other-run"),
+        pytest.param({"attempt": 2}, {"BUNDLE": 420}, "ambiguous", id="other-attempt"),
+        pytest.param({}, {"BUNDLE": 8}, "ambiguous", id="bundle-before-acceptance"),
+        pytest.param({}, {}, "flagged", id="no-bundle"),
+        pytest.param({}, {"BUNDLE": 420}, "cleared", id="bundle-420"),
+        pytest.param({}, {"BUNDLE": 430}, "cleared", id="bundle-430"),
+        pytest.param({}, {"BUNDLE": 431}, "flagged", id="bundle-431"),
+        pytest.param({}, {"CHECKPOINT": 431, "BUNDLE": 420}, "cleared", id="future-checkpoint"),
+    ],
+)
+def test_slow_warning_cli_matches_frozen_active_and_reported_snapshots(
+    tmp_path: Path, capsys, runner: str, identity: dict, milestones: dict, status: str
+):
+    active = _slow_lane_db(tmp_path / "active.db", runner=runner)
+    later = _slow_lane_db(tmp_path / "later.db", runner=runner, state="reported", finished=650)
+    progress_file = tmp_path / "progress.jsonl"
+    progress = {**_db_accepted(runner, **milestones), **identity}
+    progress_file.write_text(json.dumps(progress) + "\n", encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def run(db: Path, *extra: str) -> dict:
+        args = [
+            "--project", REPO, "--db", str(db), "--progress", str(progress_file),
+            "--until", "2026-12-14T00:07:10Z", "--format", "json", "--launch-spacing-seconds", "30", *extra,
+        ]
+        assert qa_lane_health.main(args) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def warning(db: Path) -> dict:
+        plain = run(db)
+        warned = run(db, "--slow-warning-seconds", "420")
+        result = warned.pop("slow_warning")
+        assert "slow_warning" not in plain
+        assert warned == plain
+        return result
+
+    live = warning(active)
+    replay = warning(later)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    outcome = "unknown" if status == "ambiguous" else "active"
+    assert replay["outcomes_by_status"] == {status: {outcome: 1}}
+    assert live == replay
+    assert {key: n for key, n in live["status_counts"].items() if n} == {status: 1}
+    if status == "flagged":
+        assert "handover-complete" not in live["stages_by_status"][status]
+
+
+def test_slow_warning_cli_reads_a_later_frozen_db_without_changing_it(tmp_path: Path):
+    db = _slow_lane_db(tmp_path / "later.db", state="reported", finished=630)
+    progress_file = tmp_path / "progress.jsonl"
+    progress_file.write_text(json.dumps(_db_accepted()) + "\n", encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def run(*extra: str) -> dict:
+        res = subprocess.run(
+            [
+                sys.executable, str(SCRIPT), "--project", REPO, "--db", str(db), "--progress", str(progress_file),
+                "--until", "2026-12-14T00:07:10Z", "--format", "json", *extra,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        return json.loads(res.stdout)
+
+    plain = run()
+    warned = run("--slow-warning-seconds", "420")
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert "slow_warning" not in plain
+    assert {k: v for k, v in warned.items() if k != "slow_warning"} == plain
+    assert warned["slow_warning"]["outcomes_by_status"] == {"flagged": {"active": 1}}
+
+
+def _spacing(observations, progress=(), *, seconds=30, until=1000):
+    return build_diagnosis(
+        observations, progress, repo=REPO, since=SINCE, until=SINCE + timedelta(seconds=until),
+        launch_spacing_seconds=seconds,
+    ).launch_spacing
+
+
+def _membership(report):
+    return {
+        runner: (
+            provider.in_window_attempts,
+            provider.accepted_attempts,
+            provider.unobserved_launch_time_peers,
+            provider.status_counts,
+            {(k, status): b.attempts for k, buckets in provider.strata.items() for status, b in buckets.items()},
+        )
+        for runner, provider in report.providers.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("launches", "expected"),
+    [
+        ([100, 129], {"first-in-group": 1, "later-in-group": 1}),
+        ([100, 130], {"first-in-group": 1, "later-in-group": 1}),
+        ([100, 131], {"isolated": 2}),
+        ([100, 100], {"tied": 2}),
+        ([100, 125, 150], {"first-in-group": 1, "later-in-group": 2}),
+        ([100, 120, 120], {"first-in-group": 1, "tied": 2}),
+        pytest.param([100, 500], {"isolated": 2}, id="long-running-peer"),
+        ([30, 969], {"isolated": 2}),
+        ([29, 970], {"incomplete-window": 2}),
+        ([10, 40], {"incomplete-window": 1, "later-in-group": 1}),
+        ([950, 980], {"first-in-group": 1, "later-in-group": 1}),
+    ],
+)
+def test_launch_spacing_clock_counts_each_accepted_attempt_once(launches, expected):
+    observations, progress = [], []
+    for i, launch in enumerate(launches):
+        lane = str(i)
+        accepted = launch + (40 if i == 0 else 1)
+        observations.append(_obs(lane, accepted, "running", started=accepted))
+        progress.append(_progress_record(lane, milestones={"LAUNCH_CALLED": launch, "RUNNER_ACCEPTED": accepted}))
+
+    report = _spacing(observations, progress)
+    assert report.spacing_seconds == 30
+    provider = report.providers["cursor-cloud"]
+    assert provider.accepted_attempts == sum(provider.status_counts.values()) == len(launches)
+    assert {k: v for k, v in provider.status_counts.items() if v} == expected
+    assert _spacing(observations[::-1] * 2, progress[::-1] * 2) == report
+
+
+def test_launch_spacing_clock_uses_only_observed_same_provider_launches():
+    observations = [
+        _obs("before", -5, "running", started=-5, extra={"launch_called_at": T - 10}),
+        _obs("early", 12, "running", started=12, extra={"launch_called_at": T + 10, "has_agent_id": True}),
+        _obs("slow", 180, "running", started=180, extra={"launch_called_at": T + 100, "agent_id": "private"}),
+        _obs("peer", 130, "launching", started=130, kind="base-check", extra={"launch_called_at": T + 130}),
+        _obs("other", 140, "running", started=140, runner="claude-cloud",
+             extra={"launch_called_at": T + 100, "has_agent_id": True}),
+        _obs("local", 140, "running", started=140, runner="local-docker", extra={"has_agent_id": True}),
+    ]
+    report = _spacing(observations)
+    assert set(report.providers) == {"cursor-cloud", "claude-cloud"}
+    cursor = report.providers["cursor-cloud"]
+    assert cursor.in_window_attempts == 3
+    assert cursor.accepted_attempts == 2
+    assert cursor.status_counts["later-in-group"] == cursor.status_counts["first-in-group"] == 1
+    assert report.providers["claude-cloud"].status_counts["isolated"] == 1
+    assert _spacing(observations, seconds=29).providers["cursor-cloud"].status_counts["isolated"] == 1
+    assert "private" not in repr(report)
+
+
+def test_launch_spacing_clock_separates_missing_conflicting_and_censored_times():
+    observations = [_obs(lane, 180, "running", started=180) for lane in ("missing", "conflict", "known", "edge")]
+    progress = [
+        _progress_record("missing", milestones={"RUNNER_ACCEPTED": 180}),
+        _progress_record("conflict", milestones={"LAUNCH_CALLED": 50, "RUNNER_ACCEPTED": 180}),
+        _progress_record("conflict", milestones={"LAUNCH_CALLED": 51, "RUNNER_ACCEPTED": 180}),
+        _progress_record("known", milestones={"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 180}),
+        _progress_record("edge", milestones={"LAUNCH_CALLED": 170, "RUNNER_ACCEPTED": 180}),
+    ]
+    provider = _spacing(observations, progress, until=200).providers["cursor-cloud"]
+    assert provider.unobserved_launch_time_peers == 2
+    assert provider.status_counts == {
+        "first-in-group": 0, "later-in-group": 0, "tied": 0, "isolated": 1,
+        "missing-launch-time": 2, "incomplete-window": 1, "uncertain-isolation": 0,
+    }
+    assert _spacing(observations, progress, until=200.5).providers["cursor-cloud"].status_counts["isolated"] == 2
+
+
+def test_launch_spacing_conflicting_peer_prevents_confirmed_isolation():
+    observations = [
+        *_launched("known", 100, "reported", end=150),
+        _obs("peer", 120, "running", started=120),
+    ]
+    progress = [
+        _progress_record("peer", milestones={"LAUNCH_CALLED": launch, "RUNNER_ACCEPTED": 120})
+        for launch in (110, 111)
+    ]
+    report = _spacing(observations, progress)
+    provider = report.providers["cursor-cloud"]
+    assert provider.status_counts["isolated"] == 0
+    assert provider.accepted_attempts == sum(provider.status_counts.values()) == 2
+    assert provider.unobserved_launch_time_peers == 1
+    assert provider.status_counts["uncertain-isolation"] == provider.status_counts["missing-launch-time"] == 1
+    head = provider.strata["head"]
+    assert head["uncertain-isolation"] == _no_timeouts(1, reported=1)
+    assert head["missing-launch-time"] == _no_timeouts(1, active=1)
+    assert _spacing(observations[::-1] * 2, progress[::-1] * 2) == report
+
+
+@pytest.mark.parametrize(
+    ("known", "candidates", "runner", "expected"),
+    [
+        ([100], [130, 131], "cursor-cloud", {"uncertain-isolation": 1}),
+        ([100], [69, 70], "cursor-cloud", {"uncertain-isolation": 1}),
+        ([100], [69, 131], "cursor-cloud", {"isolated": 1}),
+        ([50, 100, 150, 200], [45, 151], "cursor-cloud", {"uncertain-isolation": 2, "isolated": 2}),
+        ([100], [100, 110], "cursor-cloud", {"uncertain-isolation": 1}),
+        ([100], [110, 111], "claude-cloud", {"isolated": 1}),
+        ([100, 100], [100, 110], "cursor-cloud", {"tied": 2}),
+        ([100, 130], [110, 111], "cursor-cloud", {"first-in-group": 1, "later-in-group": 1}),
+    ],
+)
+def test_launch_spacing_conflicting_unaccepted_peer(known, candidates, runner, expected):
+    observations = [_launched(str(i), launch)[0] for i, launch in enumerate(known)]
+    observations.extend(
+        _obs("peer", 180, "launching", started=180, runner=runner, extra={"launch_called_at": T + launch})
+        for launch in candidates
+    )
+    provider = _spacing(observations).providers["cursor-cloud"]
+    assert provider.accepted_attempts == len(known)
+    assert {k: v for k, v in provider.status_counts.items() if v} == expected
+
+
+def test_launch_spacing_conflict_first_seen_after_cutoff():
+    observations = [
+        *_launched("known", 100),
+        _obs("peer", 180, "launching", started=180, extra={"launch_called_at": T + 131}),
+        _obs("peer", 201, "launching", started=180, extra={"launch_called_at": T + 110}),
+    ]
+    before = _spacing(observations, until=200).providers["cursor-cloud"]
+    after = _spacing(observations, until=202).providers["cursor-cloud"]
+    assert before.status_counts["isolated"] == after.status_counts["uncertain-isolation"] == 1
+    assert before.unobserved_launch_time_peers == 0
+    assert after.unobserved_launch_time_peers == 1
+
+
+def test_launch_spacing_clock_short_window_preserves_observed_ties():
+    rows = [
+        _obs(str(i), 15, "running", started=15, extra={"launch_called_at": T + launch, "has_agent_id": True})
+        for i, launch in enumerate([1, 10, 10])
+    ]
+    counts = _spacing(rows, until=20).providers["cursor-cloud"].status_counts
+    assert counts["incomplete-window"] == 1
+    assert counts["tied"] == 2
+    assert counts["isolated"] == 0
+
+
+def test_launch_spacing_clock_ignores_outcomes_and_evidence_at_or_after_cutoff():
+    observations = [_obs("a", 120, "running", started=120), _obs("b", 125, "launching", started=125)]
+    progress = [
+        _progress_record("a", milestones={"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 120}),
+        _progress_record("b", milestones={"LAUNCH_CALLED": 125, "RUNNER_ACCEPTED": 200}),
+    ]
+    report = _spacing(observations, progress, until=200)
+    assert report.providers["cursor-cloud"].accepted_attempts == 1
+    assert report.providers["cursor-cloud"].status_counts["first-in-group"] == 1
+    progress.extend([
+        _progress_record("a", milestones={"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 120, "BUNDLE": 190}),
+        _progress_record("a", milestones={"LAUNCH_CALLED": 200, "RUNNER_ACCEPTED": 201}),
+    ])
+    observations.extend([
+        _obs("a", 190, "reported", finished=190, started=120),
+        _obs("a", 200, "reported", started=120, extra={"launch_called_at": T + 90}),
+        _obs("b", 200, "running", started=150, extra={"has_agent_id": True}),
+    ])
+    after = _spacing(observations, progress, until=200)
+    assert _membership(after) == _membership(report)
+    assert after.providers["cursor-cloud"].strata["head"]["first-in-group"].outcomes["reported"] == 1
+
+
+def test_launch_spacing_clock_reads_redacted_timing_from_frozen_db(tmp_path):
+    db = tmp_path / "lanes.db"
+    _seed_qa_db(db)
+    before = db.read_bytes()
+    observations = load_observations_from_db(db, repo=REPO, until=UNTIL)
+    assert "agent-1" not in repr(observations)
+    report = _spacing(observations)
+    assert report.providers["cursor-cloud"].status_counts["incomplete-window"] == 1
+    assert _membership(_spacing(observations, until=100)) == _membership(report)
+    conflicting = _progress_record("db-lane-1", milestones={"LAUNCH_CALLED": 1})
+    counts = _spacing(observations, [conflicting]).providers["cursor-cloud"].status_counts
+    assert counts["missing-launch-time"] == 1
+    assert db.read_bytes() == before
+
+
+def test_launch_spacing_clock_requires_opt_in_and_positive_finite_seconds():
+    assert build_diagnosis([], repo=REPO, since=SINCE, until=UNTIL).launch_spacing is None
+    for invalid in (0, -1, True, float("nan"), float("inf")):
+        with pytest.raises(eval_lane_health.EvalLaneHealthError, match="spacing"):
+            _spacing([], seconds=invalid)
+
+
+def _launched(lane, launch, state="running", reason=None, *, end=None, slice=None, **kwargs):
+    extra = {"launch_called_at": T + launch, "has_agent_id": True}
+    start = launch + 1
+    slice = launch if slice is None else slice
+    if end is None:
+        return [_obs(lane, start, state, reason=reason, started=start, slice=slice, extra=extra, **kwargs)]
+    return _attempt_obs(lane, start, end, state, reason, slice=slice, extra=extra, **kwargs)
+
+
+@pytest.mark.parametrize("source", ["--observations", "--db"])
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("pool_args", [(), ("--pool-breakdown",)])
+def test_launch_spacing_cli_refuses_unsupported_kind(tmp_path, source, fmt, pool_args):
+    if source == "--db":
+        path = tmp_path / "snapshot.db"
+        _seed_qa_db(path)
+        with sqlite3.connect(path) as conn:
+            conn.execute("UPDATE qa_lanes SET kind = ?", (UNSUPPORTED_KIND,))
+    else:
+        path = tmp_path / "observations.jsonl"
+        row = _launched("accepted", 100, kind=UNSUPPORTED_KIND)[0]
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    res = subprocess.run(
+        [
+            sys.executable, str(SCRIPT), "--project", REPO, "--until", "2026-12-15T00:00:00Z",
+            source, str(path), "--format", fmt, "--launch-spacing-seconds", "30", *pool_args,
+        ],
+        capture_output=True, text=True,
+    )
+    assert UNSUPPORTED_KIND not in res.stdout + res.stderr
+    assert res.returncode == 2
+    assert res.stdout == ""
+    assert "unsupported lane kind in launch spacing input" in res.stderr
+
+
+@pytest.mark.parametrize("invalid", [
+    *_launched("accepted", 100, kind=UNSUPPORTED_KIND),
+    _obs("unaccepted", 100, "launching", kind=UNSUPPORTED_KIND),
+    _obs("local", 100, "running", runner="local", kind=UNSUPPORTED_KIND),
+    *_launched("earlier-peer", -10, kind=UNSUPPORTED_KIND),
+    *(_obs("malformed", 100, "running", kind=kind)
+      for kind in (None, "", "HEAD", "head ", "head-first-attempt", [UNSUPPORTED_KIND])),
+])
+def test_launch_spacing_refuses_unsupported_kind(invalid):
+    with pytest.raises(eval_lane_health.EvalLaneHealthError, match="unsupported lane kind") as exc:
+        _spacing([*_launched("valid", 10), invalid])
+    assert UNSUPPORTED_KIND not in str(exc.value) + repr(exc.value)
+
+
+def test_launch_spacing_preserves_valid_kinds_duplicates_cutoff_and_default_reports():
+    kinds = ("head", "base-check", "regression")
+    rows = [_launched(kind, i * 100, kind=kind)[0] for i, kind in enumerate(kinds, 1)]
+    report = _pool_report(rows, [], REPO)
+    ignored = [
+        *_launched("future", 1000, kind=UNSUPPORTED_KIND),
+        *_launched("other", 100, kind=UNSUPPORTED_KIND, repo=OTHER_REPO),
+        _obs("old", -100, "running", started=-100, kind=UNSUPPORTED_KIND),
+    ]
+    assert _pool_report(rows + rows + ignored, [], REPO) == report
+    spacing = report.launch_spacing.providers["cursor-cloud"]
+    assert spacing.in_window_attempts == spacing.accepted_attempts == 3
+    for kind in (*kinds, "head-first-attempt"):
+        assert spacing.strata[kind]["isolated"].attempts == 1
+    pool = report.pool_breakdown.providers["cursor-cloud"]
+    for stratum in ("head-first-assignment", "base-check", "regression"):
+        assert pool.strata[stratum]["unknown"].accepted.active == 1
+
+    plain = build_diagnosis(rows, repo=REPO, since=SINCE, until=SINCE + timedelta(seconds=1000))
+    assert replace(report, launch_spacing=None, pool_breakdown=None) == plain
+    assert _spacing(_launched("legacy", 100, kind=UNSUPPORTED_KIND), seconds=None) is None
+
+
+def _no_timeouts(attempts, **outcomes):
+    return SpacingOutcomes(
+        attempts=attempts,
+        outcomes={o: outcomes.get(o, 0) for o in SPACING_OUTCOMES},
+        timeouts={"before-checkpoint": 0, "after-checkpoint": 0, "observer-gap": 0},
+        timeout_stages={},
+    )
+
+
+def test_launch_spacing_counts_outcomes_and_timeout_split_by_provider():
+    accepted = {"LAUNCH_CALLED": 200, "RUNNER_ACCEPTED": 202}
+    observations = [
+        *_launched("reported", 100, "reported", end=150),
+        *_launched("before", 200, "timed-out", "no-result-in-time", end=250),
+        *_launched("after", 300, "timed-out", "handover-timeout", end=350),
+        *_launched("blind", 400, "timed-out", "no-result-in-time", end=450),
+        *_launched("silent", 500, "timed-out", "no-result-in-time", end=550),
+        *_launched("conflict", 600, "timed-out", "no-result-in-time", end=650),
+        *_launched("active", 700),
+        *_launched("cancelled", 750, "cancelled", end=760),
+        *_launched("unknown", 800, "timed-out", "mystery", end=850),
+        *_launched("failed", 900, "dropped", end=910),
+        *_launched("claude", 100, "timed-out", "no-result-in-time", end=150, runner="claude-cloud"),
+        *_launched("claude-ok", 300, "reported", end=350, runner="claude-cloud"),
+    ]
+    progress = [
+        _progress_record("before", milestones=accepted),
+        _progress_record("after", milestones={"LAUNCH_CALLED": 300, "RUNNER_ACCEPTED": 302, "CHECKPOINT": 320}),
+        _progress_record("blind", milestones={"LAUNCH_CALLED": 400, "RUNNER_ACCEPTED": 402}, observer="unavailable"),
+        _progress_record("conflict", milestones={"LAUNCH_CALLED": 600, "RUNNER_ACCEPTED": 602}),
+        _progress_record("conflict", milestones={"LAUNCH_CALLED": 600, "RUNNER_ACCEPTED": 602, "CHECKPOINT": 620}),
+    ]
+
+    report = _spacing(observations, progress)
+    cursor = report.providers["cursor-cloud"]
+    assert cursor.accepted_attempts == cursor.status_counts["isolated"] == 10
+    assert cursor.strata["head"]["isolated"] == SpacingOutcomes(
+        attempts=10,
+        outcomes={"reported": 1, "timed-out": 5, "failed": 1, "cancelled": 1, "active": 1, "unknown": 1},
+        timeouts={"before-checkpoint": 1, "after-checkpoint": 1, "observer-gap": 3},
+        timeout_stages={
+            "accepted-without-activity": 1,
+            "checkpoint-without-bundle": 1,
+            "accepted-observer-unavailable": 1,
+            "unobserved": 1,
+            "conflicting-progress": 1,
+        },
+    )
+    claude = report.providers["claude-cloud"].strata["head"]["isolated"]
+    assert claude.attempts == 2
+    assert claude.outcomes["reported"] == claude.outcomes["timed-out"] == 1
+    assert claude.timeouts == {"before-checkpoint": 0, "after-checkpoint": 0, "observer-gap": 1}
+    for provider in report.providers.values():
+        assert provider.strata["head-first-attempt"] == provider.strata["head"]
+    assert _spacing(observations[::-1], progress[::-1]) == report
+
+
+def test_launch_spacing_counts_separate_base_checks_and_first_head_attempts():
+    observations = [
+        *_launched("old", -100, "timed-out", "no-result-in-time", end=-50, slice=1),
+        *_launched("retry", 100, "reported", end=150, slice=1),
+        *_launched("first", 200, "timed-out", "no-result-in-time", end=250, slice=2),
+        *_launched("second", 300, "reported", end=350, slice=2),
+        *_launched("numbered", 400, "reported", end=450, slice=3),
+        *_launched("only", 500, "reported", end=550, slice=4),
+        *_launched("base", 600, "reported", end=650, slice=2, kind="base-check"),
+        *_launched("regression", 700, "cancelled", end=750, slice=2, kind="regression"),
+    ]
+    progress = [_progress_record("numbered", attempt=2, milestones={"LAUNCH_CALLED": 400, "RUNNER_ACCEPTED": 401})]
+
+    strata = _spacing(observations, progress).providers["cursor-cloud"].strata
+    assert list(strata) == ["head", "head-first-attempt", "base-check", "regression"]
+    assert strata["head"]["isolated"].attempts == 5
+    first = strata["head-first-attempt"]["isolated"]
+    assert first.attempts == 2
+    assert first.outcomes["timed-out"] == first.outcomes["reported"] == 1
+    assert strata["base-check"]["isolated"] == _no_timeouts(1, reported=1)
+    assert strata["regression"]["isolated"] == _no_timeouts(1, cancelled=1)
+
+
+def test_launch_spacing_counts_first_attempts_ignore_post_acceptance_progress():
+    observations = [
+        *_launched("retry", 100, "timed-out", "no-result-in-time", end=150, slice=1),
+        *_launched("mixed", 200, "timed-out", "no-result-in-time", end=250, slice=2),
+        *_launched("first", 300, "timed-out", "no-result-in-time", end=350, slice=3),
+    ]
+    accepted = {"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 1}
+
+    def progress(lane, launch, attempts):
+        milestones = {k: launch + v for k, v in accepted.items()}
+        return [
+            _progress_record(lane, attempt=attempts[0], milestones=milestones),
+            _progress_record(lane, attempt=attempts[1], milestones={**milestones, "CHECKPOINT": launch + 2}),
+        ]
+
+    records = [*progress("retry", 100, (2, 2)), *progress("mixed", 200, (1, 2)), *progress("first", 300, (1, 1))]
+    strata = _spacing(observations, records).providers["cursor-cloud"].strata
+    assert strata["head"]["isolated"].attempts == 3
+    assert strata["head-first-attempt"]["isolated"].attempts == 1
+
+
+def _first_attempt_count(provider):
+    return sum(cell.attempts for cell in provider.strata["head-first-attempt"].values())
+
+
+def _without_first_attempts(report):
+    payload = report_to_dict(report)
+    for provider in payload["launch_spacing"]["providers"].values():
+        provider["strata"].pop("head-first-attempt")
+    return payload
+
+
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+def test_launch_spacing_first_attempts_exclude_a_stored_retry_without_progress(tmp_path, runner):
+    reports = {}
+    for stored in (1, 2):
+        db = tmp_path / f"attempt-{stored}.db"
+        _seed_qa_db(db)
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE qa_lanes SET attempt = ?, runner = ?", (stored, runner))
+        conn.commit()
+        conn.close()
+        before = db.read_bytes()
+        reports[stored] = build_diagnosis(
+            load_observations_from_db(db, repo=REPO, until=UNTIL), repo=REPO, since=SINCE,
+            until=SINCE + timedelta(seconds=1000), launch_spacing_seconds=30,
+        )
+        assert db.read_bytes() == before
+
+    providers = {stored: report.launch_spacing.providers[runner] for stored, report in reports.items()}
+    assert [provider.accepted_attempts for provider in providers.values()] == [1, 1]
+    assert [_first_attempt_count(provider) for provider in providers.values()] == [1, 0]
+    assert providers[2].strata["head"]["incomplete-window"] == _no_timeouts(1, reported=1)
+    assert _without_first_attempts(reports[1]) == _without_first_attempts(reports[2])
+
+
+def test_launch_spacing_first_attempts_exclude_known_retries_whatever_the_progress(tmp_path):
+    accepted = {"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 1}
+
+    def retry(lane, launch, attempt, **kwargs):
+        return [{**row, "attempt": attempt} for row in _launched(lane, launch, "reported", end=launch + 50, **kwargs)]
+
+    observations = [
+        *retry("bare", 100, 2, slice=1),
+        *retry("claimed-first", 200, 2, slice=2),
+        *retry("original", 300, 1, slice=3),
+        *retry("rerun", 400, 2, slice=3),
+        *retry("claude-rerun", 300, 2, slice=3, runner="claude-cloud"),
+        *retry("base-rerun", 500, 2, slice=3, kind="base-check"),
+        *retry("stored-first", 600, 1, slice=4),
+    ]
+    progress = [
+        _progress_record("claimed-first", milestones={k: 200 + v for k, v in accepted.items()}),
+        _progress_record("stored-first", attempt=2, milestones={k: 600 + v for k, v in accepted.items()}),
+    ]
+
+    report = _spacing(observations, progress)
+    cursor, claude = report.providers["cursor-cloud"], report.providers["claude-cloud"]
+    assert cursor.strata["head"]["isolated"].attempts == 5
+    assert _first_attempt_count(cursor) == 1
+    assert cursor.strata["base-check"]["isolated"] == _no_timeouts(1, reported=1)
+    assert claude.strata["head"]["isolated"].attempts == 1
+    assert _first_attempt_count(claude) == 0
+    assert _spacing(observations[::-1], progress[::-1]) == report
+
+    legacy = tmp_path / "legacy.db"
+    _seed_qa_db(legacy)
+    conn = sqlite3.connect(legacy)
+    conn.execute("ALTER TABLE qa_lanes DROP COLUMN attempt")
+    conn.execute("UPDATE qa_runs SET ticket_id = '987654', head = ?", ("feedface" * 5,))
+    conn.commit()
+    conn.close()
+    before = legacy.read_bytes()
+    legacy_report = build_diagnosis(
+        load_observations_from_db(legacy, repo=REPO, until=UNTIL), repo=REPO, since=SINCE,
+        until=SINCE + timedelta(seconds=1000), launch_spacing_seconds=30,
+    )
+    assert legacy.read_bytes() == before
+    assert _first_attempt_count(legacy_report.launch_spacing.providers["cursor-cloud"]) == 1
+    rendered = render_text(legacy_report) + json.dumps(report_to_dict(legacy_report))
+    for private in ("db-lane-1", "run-1", "job-1", "agent-1", "987654", "feedface"):
+        assert private not in rendered
+
+
+@pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
+def test_launch_spacing_first_attempts_skip_a_lane_whose_earliest_attempt_is_a_stored_retry(tmp_path, runner):
+    db = tmp_path / "rerun.db"
+    _seed_qa_db(db)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE qa_lanes SET attempt = 2, runner = ?, state = 'timed-out', reason = 'no-result-in-time',"
+        " result = NULL, started_at = ?, finished_at = ?, launch_called_at = ?",
+        (runner, T + 101.0, T + 150.0, T + 100.0),
+    )
+    conn.execute("UPDATE qa_runs SET runner = ?", (runner,))
+    conn.execute("INSERT INTO qa_runs SELECT 'run-2', repo, ticket_id, head, runner, state, ? FROM qa_runs", (T + 200.0,))
+    conn.execute(
+        "INSERT INTO qa_lanes SELECT 'db-lane-2', 'run-2', job_id, slice, kind, lane_no, scenarios, commit_sha,"
+        " base_commit, runner, agent_id, agent_url, 'reported', 1, NULL, 'PASS', ?, ?, ?, activity_polls"
+        " FROM qa_lanes",
+        (T + 201.0, T + 250.0, T + 200.0),
+    )
+    conn.commit()
+    conn.close()
+    before = db.read_bytes()
+    observations = load_observations_from_db(db, repo=REPO, until=UNTIL)
+    accepted = {"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 101}
+    progress = [_progress_record("db-lane-1", runner=runner, attempt=2, milestones=accepted)]
+
+    for order in (1, -1):
+        report = build_diagnosis(
+            observations[::order], progress, repo=REPO, since=SINCE,
+            until=SINCE + timedelta(seconds=1000), launch_spacing_seconds=15,
+        )
+        provider = report.launch_spacing.providers[runner]
+        assert report.runners[runner].lanes == 1
+        assert report.runners[runner].retries == 1
+        assert sum(cell.attempts for cell in provider.strata["head"].values()) == 2
+        assert _first_attempt_count(provider) == 0
+    assert db.read_bytes() == before
+
+
+def test_launch_spacing_counts_membership_ignores_outcomes():
+    launches = [100, 110, 120, 300, 300, 500, 990]
+    endings = [
+        ("running", None, None),
+        ("reported", None, 60),
+        ("cancelled", None, 60),
+        ("timed-out", "no-result-in-time", 60),
+        ("timed-out", "handover-timeout", 60),
+        ("dropped", None, 5),
+    ]
+
+    def run(seed):
+        rng = random.Random(seed)
+        observations, progress = [], []
+        for i, launch in enumerate(launches):
+            state, reason, after = rng.choice(endings)
+            end = None if after is None else min(launch + after, 999)
+            observations += _launched(str(i), launch, state, reason, end=end, slice=i % 3)
+            milestones = {"LAUNCH_CALLED": launch, "RUNNER_ACCEPTED": launch + 1}
+            if rng.random() < 0.5:
+                milestones["CHECKPOINT"] = launch + 2
+            progress.append(_progress_record(str(i), milestones=milestones))
+        report = _spacing(observations, progress)
+        provider = report.providers["cursor-cloud"]
+        for buckets in provider.strata.values():
+            for bucket in buckets.values():
+                assert sum(bucket.outcomes.values()) == bucket.attempts
+                assert sum(bucket.timeouts.values()) == bucket.outcomes["timed-out"]
+                assert sum(bucket.timeout_stages.values()) == bucket.outcomes["timed-out"]
+        return provider.status_counts, _membership(report)["cursor-cloud"][4], provider
+
+    baseline = run(0)
+    assert baseline[0] == {
+        "first-in-group": 1, "later-in-group": 2, "tied": 2, "isolated": 1,
+        "missing-launch-time": 0, "incomplete-window": 1, "uncertain-isolation": 0,
+    }
+    assert baseline[1][("head-first-attempt", "first-in-group")] == 1
+    assert baseline[1][("head-first-attempt", "later-in-group")] == 2
+    assert baseline[1][("head-first-attempt", "tied")] == 0
+    assert baseline[1][("head", "tied")] == 2
+    variants = [run(seed) for seed in range(1, 20)]
+    assert all(variant[:2] == baseline[:2] for variant in variants)
+    assert len({repr(variant[2]) for variant in variants}) > 1
+
+
+def _stall_then_success(first, second):
+    observations = [
+        *_launched("first", 100, *first, end=160),
+        *_launched("second", 120, *second, end=170),
+        *_launched("long", 400, "reported", end=900),
+        *_launched("overlapped", 700, "reported", end=750),
+    ]
+    progress = [
+        _progress_record(lane, milestones={"LAUNCH_CALLED": launch, "RUNNER_ACCEPTED": launch + 1})
+        for lane, launch in (("first", 100), ("second", 120), ("long", 400), ("overlapped", 700))
+    ]
+    return observations, progress
+
+
+def _spacing_payload(observations, progress):
+    report = build_diagnosis(
+        observations, progress, repo=REPO, since=SINCE, until=SINCE + timedelta(seconds=1000),
+        launch_spacing_seconds=30,
+    )
+    return report_to_dict(report)["launch_spacing"]
+
+
+def test_launch_spacing_replay_first_stall_second_success_and_unrelated_long_pair():
+    stall, success = ("timed-out", "no-result-in-time"), ("reported", None)
+    observations, progress = _stall_then_success(stall, success)
+    report = _spacing(observations, progress)
+    head = report.providers["cursor-cloud"].strata["head"]
+    assert head["first-in-group"] == SpacingOutcomes(
+        attempts=1,
+        outcomes={**_no_timeouts(0).outcomes, "timed-out": 1},
+        timeouts={"before-checkpoint": 1, "after-checkpoint": 0, "observer-gap": 0},
+        timeout_stages={"accepted-without-activity": 1},
+    )
+    assert head["later-in-group"] == _no_timeouts(1, reported=1)
+    assert head["isolated"] == _no_timeouts(2, reported=2)
+
+    expected = _spacing_payload(observations, progress)
+    assert expected["providers"]["cursor-cloud"]["strata"]["head"]["isolated"]["attempts"] == 2
+    shuffled_obs, shuffled_progress = observations * 2, progress * 2
+    random.Random(11).shuffle(shuffled_obs)
+    random.Random(11).shuffle(shuffled_progress)
+    for rows, records in ((observations[::-1], progress[::-1]), (shuffled_obs, shuffled_progress)):
+        assert [_spacing_payload(rows, records) for _ in range(2)] == [expected, expected]
+
+    swapped = _spacing(*_stall_then_success(success, stall))
+    assert _membership(swapped) == _membership(report)
+    swapped_head = swapped.providers["cursor-cloud"].strata["head"]
+    assert swapped_head["first-in-group"] == _no_timeouts(1, reported=1)
+    assert swapped_head["later-in-group"].outcomes["timed-out"] == 1
+
+
+def test_launch_spacing_conflict_reports_agree_and_are_opt_in():
+    observations = [*_launched("known", 100), *_launched("peer", 111)]
+    progress = [_progress_record("peer", milestones={"LAUNCH_CALLED": 110})]
+    plain = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+    spaced = build_diagnosis(
+        observations, progress, repo=REPO, since=SINCE, until=UNTIL, launch_spacing_seconds=30,
+    )
+    text = render_text(spaced)
+    assert "Launch spacing" not in render_text(plain)
+    assert text.startswith(render_text(plain))
+    assert "cursor-cloud: 2 in window, 2 accepted, 1 without a unique launch time" in text
+    assert "status: missing-launch-time=1, uncertain-isolation=1" in text
+    assert "head/uncertain-isolation 1: active=1" in text
+    payload = report_to_dict(spaced)
+    provider = payload.pop("launch_spacing")["providers"]["cursor-cloud"]
+    assert payload == report_to_dict(plain)
+    assert provider["in_window_attempts"] == provider["accepted_attempts"] == 2
+    assert sum(provider["status_counts"].values()) == 2
+    assert provider["unobserved_launch_time_peers"] == provider["status_counts"]["missing-launch-time"] == 1
+    assert provider["status_counts"]["uncertain-isolation"] == 1
+    assert provider["strata"]["head"]["uncertain-isolation"]["outcomes"]["active"] == 1
+
+
+def test_launch_spacing_cli_is_opt_in_offline_deterministic_and_redacted(tmp_path: Path):
+    secret_pr, secret_head = 987654, "feedface" * 5
+    observations, progress = _stall_then_success(("timed-out", "no-result-in-time"), ("dropped", "secret-reason-text"))
+    for row in observations:
+        row.update(lane_id=f"lane-secret-{row['lane_id']}", pr=secret_pr, head=secret_head, agent_id="agent-secret")
+        row.pop("has_agent_id")
+    for record in progress:
+        record["lane_id"] = f"lane-secret-{record['lane_id']}"
+    obs_file = tmp_path / "observations.jsonl"
+    progress_file = tmp_path / "progress.jsonl"
+    db_file = tmp_path / "snapshot.db"
+    obs_file.write_text("\n".join(json.dumps(r) for r in observations) + "\n", encoding="utf-8")
+    progress_file.write_text("\n".join(json.dumps(r) for r in progress) + "\n", encoding="utf-8")
+    _seed_qa_db(db_file)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    window = [sys.executable, str(SCRIPT), "--project", REPO, "--until", "2026-12-15T00:00:00Z"]
+    base = [*window, "--since", "2026-12-14T00:00:00Z", "--observations", str(obs_file), "--progress", str(progress_file)]
+    paths = [tmp_path, *tmp_path.iterdir()]
+    for p in reversed(paths):
+        os.chmod(p, 0o555 if p.is_dir() else 0o444)
+    try:
+        def run(*args: str) -> str:
+            res = subprocess.run(list(args), capture_output=True, text=True, check=False)
+            assert res.returncode == 0, res.stderr
+            return res.stdout
+
+        plain_text, plain_json = run(*base), run(*base, "--format", "json")
+        spaced = [run(*base, "--launch-spacing-seconds", "30") for _ in range(2)]
+        spaced_json = [run(*base, "--launch-spacing-seconds", "30", "--format", "json") for _ in range(2)]
+        db_json = run(*window, "--db", str(db_file), "--launch-spacing-seconds", "30", "--format", "json")
+        pooled_db = run(*window, "--db", str(db_file), "--launch-spacing-seconds", "30", "--pool-breakdown")
+        rejected = [
+            subprocess.run([*base, "--launch-spacing-seconds", bad], capture_output=True, text=True, check=False)
+            for bad in ("0", "-5", "nan", "inf")
+        ]
+    finally:
+        for p in paths:
+            os.chmod(p, 0o755 if p.is_dir() else 0o644)
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert "Launch spacing" not in plain_text
+    assert "launch_spacing" not in json.loads(plain_json)
+
+    assert spaced[0] == spaced[1]
+    assert spaced_json[0] == spaced_json[1]
+    assert spaced[0].startswith(plain_text.rstrip("\n"))
+    section = spaced[0][len(plain_text.rstrip("\n")):]
+    assert "Launch spacing (opt-in): launches within 30s, window [2026-12-14T00:00:00Z, 2026-12-15T00:00:00Z)" in section
+    assert "  cursor-cloud: 4 in window, 4 accepted, 0 without a unique launch time" in section
+    assert "    head/first-in-group 1: timed-out=1 | timeouts: before-checkpoint=1" in section
+    assert "    head/later-in-group 1: failed=1" in section
+    assert "    head/isolated 2: reported=2" in section
+    for secret in ("lane-secret", "agent-secret", str(secret_pr), secret_head, "secret-reason-text", "agent-1"):
+        assert secret not in spaced[0] + spaced_json[0] + db_json + pooled_db
+
+    payload = json.loads(spaced_json[0])
+    assert {k: v for k, v in payload.items() if k != "launch_spacing"} == json.loads(plain_json)
+    spacing = payload["launch_spacing"]
+    assert spacing == _spacing_payload(observations, progress) | {
+        "since": "2026-12-14T00:00:00Z", "until": "2026-12-15T00:00:00Z",
+    }
+    cursor = spacing["providers"]["cursor-cloud"]
+    assert set(cursor) == {
+        "in_window_attempts", "accepted_attempts", "unobserved_launch_time_peers", "status_counts", "strata",
+    }
+    assert cursor["strata"]["head"]["later-in-group"]["outcomes"]["failed"] == 1
+    assert json.loads(db_json)["launch_spacing"]["providers"]["cursor-cloud"]["status_counts"]["isolated"] == 1
+
+    for res in rejected:
+        assert res.returncode == 2
+        assert "--launch-spacing-seconds" in res.stderr
+
+
+OTHER_REPO = "acme/other"
+
+
+def _nine_launches():
+    claude = {"runner": "claude-cloud"}
+    accepted = {"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 2}
+    refused = {"launch_called_at": T + 400, "has_agent_id": False}
+    app = [
+        *_launched("a-reported", 100, "reported", end=150, slice=1, **claude),
+        *_launched("a-timeout", 200, "timed-out", "no-result-in-time", end=250, slice=2, **claude),
+        *[{**row, "attempt": 2} for row in _launched("a-recovery", 300, "reported", end=350, slice=2, **claude)],
+        _obs("a-refused", 401, "launching", started=401, slice=4, extra=refused, **claude),
+        _obs("a-refused", 405, "gap", reason="launch-failed: refused", started=401, finished=405, slice=4,
+             extra=refused, **claude),
+        *_launched("a-superseded", 500, "cancelled", end=510, slice=5, **claude),
+    ]
+    other = [
+        *_launched("b-reported", 100, "reported", end=150, slice=1, repo=OTHER_REPO, **claude),
+        *_launched("b-timeout", 200, "timed-out", "handover-timeout", end=250, slice=2, repo=OTHER_REPO, **claude),
+        *_launched("b-base", 300, "reported", end=350, slice=2, kind="base-check", repo=OTHER_REPO, **claude),
+        *_launched("b-active", 100, slice=4, repo=OTHER_REPO, **claude),
+    ]
+    progress = [
+        _progress_record("a-timeout", milestones={k: 200 + v for k, v in accepted.items()}, **claude),
+        _progress_record(
+            "b-timeout", milestones={"LAUNCH_CALLED": 200, "RUNNER_ACCEPTED": 202, "CHECKPOINT": 220},
+            observer="unavailable", **claude,
+        ),
+    ]
+    return app + other, progress
+
+
+def _pool_report(observations, progress, repo):
+    return build_diagnosis(
+        observations, progress, repo=repo, since=SINCE, until=SINCE + timedelta(seconds=1000),
+        launch_spacing_seconds=30, pool_breakdown=True,
+    )
+
+
+def _member_replay():
+    observations, progress = _nine_launches()
+    observations.extend(_launched("a-cursor", 100, "reported", end=150))
+    for row in observations:
+        row["head"] = "feedface" * 5
+    claude = {"runner": "claude-cloud"}
+    progress.extend([
+        _progress_record("a-reported", milestones={"RUNNER_ACCEPTED": 102}, **claude),
+        _progress_record("a-recovery", milestones={"RUNNER_ACCEPTED": 302}, attempt=2, **claude),
+        _progress_record("a-cursor", milestones={"RUNNER_ACCEPTED": 102}),
+        _progress_record("b-reported", milestones={"RUNNER_ACCEPTED": 102}, **claude),
+        _progress_record("b-base", milestones={"RUNNER_ACCEPTED": 302}, **claude),
+    ])
+    labels = {
+        "a-reported": "b012345678.1111111111", "a-recovery": "b012345678.1111111111",
+        "a-timeout": "b012345678.2222222222", "a-cursor": "0000000000.3333333333",
+        "b-reported": "a012345678.2222222222", "b-base": "c012345678.2222222222",
+        "b-timeout": "0000000000.4444444444",
+    }
+    for record in progress:
+        record.update(activity_observable=True, pool_member=labels[record["lane_id"]])
+    return observations, progress
+
+
+def _summed(tables, field):
+    keys = ("settled", "reported", "timed_out", "failed", "cancelled", "active", "unknown")
+    return {k: sum(getattr(getattr(t, field), k) for t in tables) for k in keys}
+
+
+def _assert_pool_totals(provider, spacing):
+    tables = [table for buckets in provider.strata.values() for table in buckets.values()]
+    assert {t.provider_confirmed_start for t in [provider.totals, *tables]} == {"unknown"}
+    for field, count in (("launches", spacing.in_window_attempts), ("accepted", spacing.accepted_attempts)):
+        total = getattr(provider.totals, field)
+        assert total.settled + total.cancelled + total.active + total.unknown == count
+        assert _summed(tables, field) == _summed([provider.totals], field)
+        for split, expected in total.timeouts.items():
+            assert sum(getattr(t, field).timeouts[split] for t in tables) == expected
+    cells = [cell for kind in ("head", "base-check") for cell in spacing.strata[kind].values()]
+    accepted = provider.totals.accepted
+    for outcome in SPACING_OUTCOMES:
+        assert sum(c.outcomes[outcome] for c in cells) == getattr(accepted, outcome.replace("-", "_"))
+    for split, count in accepted.timeouts.items():
+        assert sum(c.timeouts[split] for c in cells) == count
+
+
+def test_pool_breakdown_reconciles_launches_and_acceptances_across_projects():
+    observations, progress = _nine_launches()
+    reports = {repo: _pool_report(observations, progress, repo) for repo in (REPO, OTHER_REPO)}
+    providers = {repo: r.pool_breakdown.providers["claude-cloud"] for repo, r in reports.items()}
+    totals = [p.totals for p in providers.values()]
+
+    assert _summed(totals, "launches") == {
+        "settled": 7, "reported": 4, "timed_out": 2, "failed": 1, "cancelled": 1, "active": 1, "unknown": 0,
+    }
+    assert _summed(totals, "accepted") == {
+        "settled": 6, "reported": 4, "timed_out": 2, "failed": 0, "cancelled": 1, "active": 1, "unknown": 0,
+    }
+    app, other = providers[REPO].totals, providers[OTHER_REPO].totals
+    assert (app.launches.reported, app.launches.settled, app.launches.rate) == (2, 4, 0.5)
+    assert (app.accepted.reported, app.accepted.settled) == (2, 3)
+    assert app.launches.timeouts == {"before-checkpoint": 1, "after-checkpoint": 0, "observer-gap": 0}
+    assert other.launches.timeouts == {"before-checkpoint": 0, "after-checkpoint": 1, "observer-gap": 0}
+    assert (other.launches.reported, other.launches.settled, other.launches.active) == (2, 3, 1)
+
+    for repo, report in reports.items():
+        provider = providers[repo]
+        _assert_pool_totals(provider, report.launch_spacing.providers["claude-cloud"])
+        assert all(set(buckets) == {"unknown"} for buckets in provider.strata.values())
+
+    strata = providers[REPO].strata
+    assert list(strata)[:4] == ["head-first-assignment", "head-environment-retry", "head-retry-unknown", "base-check"]
+    first = strata["head-first-assignment"]["unknown"].launches
+    assert (first.reported, first.settled, first.timed_out, first.failed, first.cancelled) == (1, 3, 1, 1, 1)
+    retry = strata["head-environment-retry"]["unknown"]
+    assert (retry.launches.reported, retry.launches.settled, retry.accepted.rate) == (1, 1, 1.0)
+    for empty in ("head-retry-unknown", "base-check"):
+        assert strata[empty]["unknown"].launches.settled == 0
+        assert strata[empty]["unknown"].launches.rate is None
+        assert strata[empty]["unknown"].accepted.rate is None
+    base = providers[OTHER_REPO].strata["base-check"]["unknown"].launches
+    assert (base.reported, base.settled) == (1, 1)
+
+    text = render_text(reports[REPO])
+    assert "Pool breakdown (opt-in)" in text
+    assert "  claude-cloud total: provider-confirmed starts unknown" in text
+    assert (
+        "    launches 2/4 settled reported (50.0%); timed-out 1 (before-checkpoint=1), failed 1; "
+        "cancelled 1, active 0, unknown 0"
+    ) in text
+    assert "    head-retry-unknown/unknown launches 0/0 settled reported (n/a)" in text
+    payload = report_to_dict(reports[REPO])["pool_breakdown"]
+    retry_unknown = payload["providers"]["claude-cloud"]["strata"]["head-retry-unknown"]["unknown"]
+    assert retry_unknown["launches"]["rate"] is None
+    assert retry_unknown["provider_confirmed_start"] == "unknown"
+    assert OTHER_REPO not in text + json.dumps(payload)
+
+    shuffled = observations[::-1], progress[::-1]
+    assert _pool_report(*shuffled, REPO).pool_breakdown == reports[REPO].pool_breakdown
+
+
+def test_pool_breakdown_puts_an_unnumbered_later_attempt_in_retry_unknown():
+    observations = [
+        *_launched("first", 100, "timed-out", "no-result-in-time", end=150, slice=1, runner="claude-cloud"),
+        *_launched("later", 200, "reported", end=250, slice=1, runner="claude-cloud"),
+    ]
+    strata = _pool_report(observations, (), REPO).pool_breakdown.providers["claude-cloud"].strata
+    assert strata["head-first-assignment"]["unknown"].launches.timed_out == 1
+    assert strata["head-retry-unknown"]["unknown"].launches.reported == 1
+    assert strata["head-environment-retry"]["unknown"].launches.rate is None
+
+
+def test_pool_breakdown_second_project_cannot_change_or_reveal_the_first():
+    observations, progress = _member_replay()
+    app = [row for row in observations if row["repo"] == REPO]
+    alone = _pool_report(app, [p for p in progress if p["lane_id"].startswith("a-")], REPO)
+    report = _pool_report(observations, iter(progress), REPO)
+    assert report_to_dict(report) == report_to_dict(alone)
+    assert render_text(report) == render_text(alone)
+    providers = report.pool_breakdown.providers
+    strata = providers["claude-cloud"].strata
+    first = strata["head-first-assignment"]
+    assert first["pool-1/member-1"].accepted.reported == 1
+    assert first["pool-1/member-2"].accepted.timeouts["before-checkpoint"] == 1
+    assert first["unknown"].launches.failed == 1
+    assert first["unknown"].accepted.failed == 0
+    assert strata["head-environment-retry"]["pool-1/member-1"].accepted.reported == 1
+    assert providers["cursor-cloud"].strata["head-first-assignment"]["unknown"].accepted.reported == 1
+    output = render_text(report) + json.dumps(report_to_dict(report))
+    assert "head-first-assignment/pool-1/member-2 accepted" in output
+    private_values = {OTHER_REPO, app[0]["head"], "run-1", "pool-2", "launch-failed", "winner", "ranking"}
+    private_values.update(row["lane_id"] for row in observations)
+    private_values.update(part for p in progress for part in p["pool_member"].split("."))
+    for private in private_values:
+        assert private not in output
+    assert "refused" not in render_text(report) + json.dumps(report_to_dict(report)["pool_breakdown"])
+
+
+def test_pool_breakdown_replay_groups_reconcile_with_ungrouped_spacing():
+    observations, progress = _member_replay()
+    for repo in (REPO, OTHER_REPO):
+        report = _pool_report(observations, progress, repo)
+        reverse = _pool_report(observations[::-1], progress[::-1], repo)
+        assert report_to_dict(report) == report_to_dict(reverse)
+        assert render_text(report) == render_text(reverse)
+        spacing = report.launch_spacing.providers
+        assert report.pool_breakdown.providers.keys() == spacing.keys()
+        for runner, provider in report.pool_breakdown.providers.items():
+            _assert_pool_totals(provider, spacing[runner])
+        claude = spacing["claude-cloud"]
+        if repo == REPO:
+            assert claude.strata["head"]["isolated"].timeouts["before-checkpoint"] == 1
+        else:
+            assert claude.status_counts["tied"] == 2
+            strata = report.pool_breakdown.providers["claude-cloud"].strata
+            first = strata["head-first-assignment"]
+            assert first["pool-1/member-1"].accepted.reported == 1
+            assert first["unknown"].accepted.timeouts["after-checkpoint"] == 1
+            assert strata["base-check"]["pool-2/member-1"].accepted.reported == 1
+
+
+def test_pool_breakdown_requires_agreed_linkage_without_changing_timeout_evidence():
+    observations, progress = _member_replay()
+    timeout = next(p for p in progress if p["lane_id"] == "a-timeout")
+    typed = LaneProgress(
+        Attempt("a-timeout", "run-1", 1, "claude-cloud"), Milestone.RUNNER_ACCEPTED,
+        {Milestone.LAUNCH_CALLED: T + 200, Milestone.RUNNER_ACCEPTED: T + 202}, pool_member=timeout["pool_member"],
+    )
+
+    def first(records):
+        report = _pool_report(observations, records, REPO)
+        return report.pool_breakdown.providers["claude-cloud"].strata["head-first-assignment"]
+
+    assert first([typed, timeout])["pool-1/member-1"].accepted.timed_out == 1
+    invalid = dict(timeout, pool_member="private-value")
+    assert first([invalid])["unknown"].accepted.timed_out == 1
+    for variant in (replace(typed, pool_member=None), invalid, dict(timeout, pool_member="b012345678.1111111111")):
+        for records in ([typed, variant], [variant, typed]):
+            assert first(records)["unknown"].accepted.timeouts["before-checkpoint"] == 1
+    future = replace(typed, observed={Milestone.RUNNER_ACCEPTED: T + 1000})
+    assert first([future])["unknown"].accepted.timed_out == 1
+    assert first([typed, dict(timeout, run_id="another-run")])["unknown"].accepted.timed_out == 1
+    for row in observations:
+        if row["lane_id"] == "a-timeout":
+            row["run_id"] = "another-run"
+    assert first([typed])["unknown"].accepted.timed_out == 1
+
+
+def test_pool_breakdown_is_opt_in_and_needs_launch_spacing(tmp_path: Path):
+    observations, progress = _member_replay()
+    assert build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL).pool_breakdown is None
+    with pytest.raises(eval_lane_health.EvalLaneHealthError, match="launch spacing"):
+        build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL, pool_breakdown=True)
+
+    obs_file, progress_file = tmp_path / "observations.jsonl", tmp_path / "progress.jsonl"
+    obs_file.write_text("\n".join(json.dumps(r) for r in observations) + "\n", encoding="utf-8")
+    progress_file.write_text("\n".join(json.dumps(r) for r in progress) + "\n", encoding="utf-8")
+    base = [
+        sys.executable, str(SCRIPT), "--project", REPO, "--since", "2026-12-14T00:00:00Z",
+        "--until", "2026-12-15T00:00:00Z", "--observations", str(obs_file), "--progress", str(progress_file),
+    ]
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([*base, *args], capture_output=True, text=True, check=False)
+
+    spaced = run("--launch-spacing-seconds", "30", "--format", "json")
+    pooled = run("--launch-spacing-seconds", "30", "--pool-breakdown", "--format", "json")
+    pooled_text = run("--launch-spacing-seconds", "30", "--pool-breakdown")
+    rejected = run("--pool-breakdown")
+    assert spaced.returncode == pooled.returncode == pooled_text.returncode == 0
+    assert "pool_breakdown" not in json.loads(spaced.stdout)
+    payload = json.loads(pooled.stdout)
+    assert {k: v for k, v in payload.items() if k != "pool_breakdown"} == json.loads(spaced.stdout)
+    claude = payload["pool_breakdown"]["providers"]["claude-cloud"]
+    assert claude["totals"]["accepted"]["settled"] == 3
+    assert "pool-1/member-2" in claude["strata"]["head-first-assignment"]
+    assert "Pool breakdown (opt-in)" in pooled_text.stdout
+    assert "pool-1/member-2" in pooled_text.stdout
+    assert rejected.returncode == 2
+    assert "--pool-breakdown requires --launch-spacing-seconds" in rejected.stderr
+
+    def default_outputs():
+        return [
+            subprocess.check_output([*base, *args, "--format", fmt])
+            for args in ((), ("--launch-spacing-seconds", "30"))
+            for fmt in ("text", "json")
+        ]
+
+    defaults = default_outputs()
+    for record in progress:
+        del record["pool_member"]
+    progress_file.write_text(json.dumps(progress), encoding="utf-8")
+    assert default_outputs() == defaults
+
+
+def _diagnose_silent_lab(
+    lab,
+    *,
+    until_epoch: float | None = None,
+    slow_warning_seconds: float | None = None,
+    launch_spacing_seconds: float | None = None,
+    strip_stop: bool = False,
+):
+    db_path = lab.run.queue.path
+    before = db_path.read_bytes()
+    [(started,)] = lab.run.rows("SELECT MIN(started_at) FROM qa_lanes")
+    since = datetime.fromtimestamp(started - 3600, timezone.utc)
+    end_epoch = max(lab.run.now[0], started) + 10.0 if until_epoch is None else until_epoch
+    until = datetime.fromtimestamp(end_epoch, timezone.utc)
+    lanes = lab.run.rows(
+        "SELECT lane_id, kind, slice, commit_sha, runner, launch_called_at, started_at, finished_at, "
+        "state, reason, activity_polls, agent_id FROM qa_lanes"
+    )
+    observations = [
+        {
+            "lane_id": lane_id,
+            "repo": LAB_REPO,
+            "pr": 1,
+            "kind": kind,
+            "slice": lane_slice,
+            "head": head,
+            "runner": runner,
+            "launch_called_at": launch_called_at,
+            "has_agent_id": bool(agent_id),
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "at": finished_at if finished_at is not None else max(started_at, end_epoch - 1e-6),
+            "state": state,
+            "reason": reason,
+            "activity_polls": polls,
+        }
+        for lane_id, kind, lane_slice, head, runner, launch_called_at, started_at, finished_at, state, reason, polls, agent_id in lanes
+    ]
+    progress = load_progress(db_path.parent / "qa-progress")
+    if strip_stop:
+        progress = [{k: v for k, v in rec.items() if k not in STOP_KEYS} for rec in progress]
+    report = build_diagnosis(
+        observations,
+        progress,
+        repo=LAB_REPO,
+        since=since,
+        until=until,
+        slow_warning_seconds=slow_warning_seconds,
+        launch_spacing_seconds=launch_spacing_seconds,
+    )
+    assert db_path.read_bytes() == before
+    return report
+
+
+@pytest.mark.parametrize("reply_class", ["acknowledged", "already-ended", "missing-session"])
+def test_stop_survival_replay_continuous_and_reconstructed(tmp_path: Path, reply_class: str) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path / "continuous", adapter_clock=[9000.0])
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+    adapter.set_stop_reply(agent_id, reply_class)
+
+    lab.run.now[0] += 300
+    stop_tick = float(lab.run.now[0])
+    lab.tick()
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+
+    report = _diagnose_silent_lab(lab)
+    claude = report.runners["claude-cloud"]
+    expected_counts = {cls: (1 if cls == reply_class else 0) for cls in STOP_REPLY_CLASSES}
+    expected_iso = _iso_utc_epoch(stop_tick)
+    assert claude.stop_reply_counts == expected_counts
+    assert len(claude.attempt_stop_replies) == 1
+    row = claude.attempt_stop_replies[0]
+    assert row == AttemptStopReply(
+        attempt=1,
+        outcome="no-result",
+        stage=row.stage,
+        reply_class=reply_class,
+        observed_at=expected_iso,
+    )
+
+    text = render_text(report)
+    assert f"    stop replies: {reply_class}=1/1" in text
+    assert (
+        f"    stop reply: attempt=1 class={reply_class} observed_at={expected_iso} "
+        f"stage={row.stage} outcome=no-result"
+    ) in text
+    for other_class in ("acknowledged", "already-ended", "missing-session"):
+        if other_class != reply_class:
+            assert f"class={other_class}" not in text
+
+    payload = report_to_dict(report)["runners"]["claude-cloud"]
+    assert payload["stop_reply_counts"] == expected_counts
+    assert payload["attempt_stop_replies"] == [asdict(row)]
+
+    lab.worker = lab.new_worker()
+    lab.run.now[0] += 45
+    lab.tick(2)
+    after_repeat = _diagnose_silent_lab(lab)
+    assert after_repeat.runners["claude-cloud"].stop_reply_counts == expected_counts
+    assert after_repeat.runners["claude-cloud"].attempt_stop_replies == (row,)
+
+    runner_time = 7777.5
+    lab_b, adapter_b = _silent_claude_cli_lab(tmp_path / "crash-recover", adapter_clock=[runner_time])
+    lab_b.tick()
+    [(agent_id_b,)] = lab_b.run.rows("SELECT agent_id FROM qa_lanes")
+    adapter_b.set_stop_reply(agent_id_b, reply_class)
+
+    lab_b.run.now[0] += 300
+    lab_b.worker = replace(
+        lab_b.worker,
+        progress=_CrashOnStopReplyRecorder(lab_b.run.queue.path.parent / "qa-progress"),
+    )
+    with pytest.raises(_WorkerCrash):
+        lab_b.tick()
+
+    lab_b.run.now[0] += 90
+    rebuilt_now = float(lab_b.run.now[0])
+    assert rebuilt_now != runner_time
+    lab_b.worker = lab_b.new_worker()
+    lab_b.tick()
+    assert lab_b.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+
+    recovered = _diagnose_silent_lab(lab_b, until_epoch=max(lab_b.run.now[0], runner_time) + 10.0)
+    recovered_claude = recovered.runners["claude-cloud"]
+    provider_iso = _iso_utc_epoch(runner_time)
+    assert recovered_claude.stop_reply_counts == expected_counts
+    assert len(recovered_claude.attempt_stop_replies) == 1
+    assert recovered_claude.attempt_stop_replies[0].reply_class == reply_class
+    assert recovered_claude.attempt_stop_replies[0].observed_at == provider_iso
+    assert recovered_claude.attempt_stop_replies[0].observed_at != _iso_utc_epoch(rebuilt_now)
+    assert f"class={reply_class} observed_at={provider_iso}" in render_text(recovered)
+    assert report_to_dict(recovered)["runners"]["claude-cloud"]["attempt_stop_replies"][0]["observed_at"] == provider_iso
+
+
+def test_stop_survival_local_marker_alone_is_unknown(tmp_path: Path) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path, adapter_clock=[6000.0])
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+
+    adapter.end(agent_id)
+    lab.run.now[0] += 300
+    lab.tick()
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+
+    report = _diagnose_silent_lab(lab)
+    claude = report.runners["claude-cloud"]
+    expected_counts = {cls: (1 if cls == "unknown" else 0) for cls in STOP_REPLY_CLASSES}
+    assert claude.stop_reply_counts == expected_counts
+    assert len(claude.attempt_stop_replies) == 1
+    row = claude.attempt_stop_replies[0]
+    assert row.attempt == 1
+    assert row.outcome == "no-result"
+    assert row.reply_class == "unknown"
+    assert row.observed_at is None
+    text = render_text(report)
+    assert "    stop replies: unknown=1/1" in text
+    assert f"    stop reply: attempt=1 class=unknown observed_at=unknown stage={row.stage} outcome=no-result" in text
+    assert report_to_dict(report)["runners"]["claude-cloud"]["attempt_stop_replies"][0]["observed_at"] is None
+
+
+def test_stop_survival_older_records_unknown() -> None:
+    claude = {"runner": "claude-cloud"}
+    observations = [
+        *_attempt_obs("legacy-6", 10, 310, "timed-out", "no-result-in-time", slice=0, **claude),
+        *_attempt_obs("observer-7", 20, 320, "timed-out", "no-result-in-time", slice=1, **claude),
+        *_attempt_obs("current-8", 30, 330, "timed-out", "no-result-in-time", slice=2, **claude),
+        *_attempt_obs("unobserved", 40, 340, "timed-out", "no-result-in-time", slice=3, **claude),
+        *_attempt_obs("malformed-stop", 50, 350, "timed-out", "no-result-in-time", slice=4, **claude),
+    ]
+    rec_6 = _progress_record("legacy-6", milestones={"RUNNER_ACCEPTED": 10}, legacy=True, **claude)
+    rec_7 = _progress_record("observer-7", milestones={"RUNNER_ACCEPTED": 20}, observer="unavailable", **claude)
+    rec_8 = {
+        **_progress_record("current-8", milestones={"RUNNER_ACCEPTED": 30}, observer="unavailable", **claude),
+        "activity_observable": False,
+    }
+    assert set(rec_6.keys()) == LEGACY_SERIALIZED_KEYS
+    assert len(rec_7.keys()) == 7
+    assert set(rec_8.keys()) == SERIALIZED_KEYS
+
+    malformed_base = {
+        **_progress_record("malformed-stop", milestones={"RUNNER_ACCEPTED": 50}, observer="unavailable", **claude),
+        "activity_observable": False,
+    }
+    malformed_records = [
+        {**malformed_base, "stop_reply": "acknowledged"},
+        {**malformed_base, "stop_observed_at": T + 350},
+        {**malformed_base, "stop_reply": "bogus", "stop_observed_at": T + 350},
+        {**malformed_base, "stop_reply": "acknowledged", "stop_observed_at": True},
+        {**malformed_base, "stop_reply": "acknowledged", "stop_observed_at": float("nan")},
+    ]
+    for bad in malformed_records:
+        assert _parse_progress_record(bad) is None
+
+    report = build_diagnosis(
+        observations,
+        [rec_6, rec_7, rec_8, *malformed_records],
+        repo=REPO,
+        since=SINCE,
+        until=UNTIL,
+    )
+    runner = report.runners["claude-cloud"]
+    assert runner.stop_reply_counts == {cls: (5 if cls == "unknown" else 0) for cls in STOP_REPLY_CLASSES}
+    assert len(runner.attempt_stop_replies) == 5
+    assert all(entry.reply_class == "unknown" and entry.observed_at is None for entry in runner.attempt_stop_replies)
+    unobserved_rows = [entry for entry in runner.attempt_stop_replies if entry.stage == "unobserved"]
+    assert len(unobserved_rows) == 2
+    assert all(entry.attempt is None for entry in unobserved_rows)
+    text = render_text(report)
+    assert "    stop replies: unknown=5/5" in text
+    assert "    stop reply: attempt=? class=unknown observed_at=unknown stage=unobserved outcome=no-result" in text
+
+
+def test_stop_survival_cutoff_masks_without_false_conflict() -> None:
+    observations = _launched(
+        "cutoff-lane", 10, "timed-out", "no-result-in-time", end=310, slice=1, runner="claude-cloud"
+    )
+    pre_stop = {
+        **_progress_record(
+            "cutoff-lane",
+            runner="claude-cloud",
+            milestones={"LAUNCH_CALLED": 10, "RUNNER_ACCEPTED": 11},
+            observer="unavailable",
+        ),
+        "activity_observable": False,
+    }
+    post_stop = {
+        **pre_stop,
+        "stop_reply": "already-ended",
+        "stop_observed_at": T + 310,
+    }
+
+    for records in ([pre_stop, post_stop], [post_stop, pre_stop]):
+        before = build_diagnosis(
+            observations,
+            records,
+            repo=REPO,
+            since=SINCE,
+            until=SINCE + timedelta(seconds=200),
+            slow_warning_seconds=60,
+            launch_spacing_seconds=30,
+        )
+        claude_before = before.runners["claude-cloud"]
+        assert claude_before.stop_reply_counts["unknown"] == 1
+        assert claude_before.stop_reply_counts["already-ended"] == 0
+        assert claude_before.attempt_stop_replies[0].reply_class == "unknown"
+        assert claude_before.attempt_stop_replies[0].observed_at is None
+        assert before.slow_warning is not None
+        assert before.slow_warning.status_counts["ambiguous"] == 0
+        assert before.launch_spacing is not None
+        for stratum in before.launch_spacing.providers["claude-cloud"].strata.values():
+            for cell in stratum.values():
+                assert "conflicting-progress" not in cell.timeout_stages
+
+        exact = build_diagnosis(
+            observations,
+            records,
+            repo=REPO,
+            since=SINCE,
+            until=SINCE + timedelta(seconds=310),
+        )
+        assert exact.runners["claude-cloud"].attempt_stop_replies[0].reply_class == "unknown"
+        assert exact.runners["claude-cloud"].attempt_stop_replies[0].observed_at is None
+
+        after = build_diagnosis(
+            observations,
+            records,
+            repo=REPO,
+            since=SINCE,
+            until=SINCE + timedelta(seconds=400),
+            slow_warning_seconds=60,
+            launch_spacing_seconds=30,
+        )
+        claude_after = after.runners["claude-cloud"]
+        assert claude_after.stop_reply_counts["already-ended"] == 1
+        assert claude_after.stop_reply_counts["unknown"] == 0
+        assert claude_after.attempt_stop_replies[0].reply_class == "already-ended"
+        assert claude_after.attempt_stop_replies[0].observed_at == _iso_utc_epoch(T + 310)
+        assert after.slow_warning is not None
+        assert after.slow_warning.status_counts["ambiguous"] == 0
+        assert after.launch_spacing is not None
+        for stratum in after.launch_spacing.providers["claude-cloud"].strata.values():
+            for cell in stratum.values():
+                assert "conflicting-progress" not in cell.timeout_stages
+
+    refused_early = {**pre_stop, "stop_reply": "refused", "stop_observed_at": T + 150}
+    mid = build_diagnosis(
+        observations,
+        [refused_early, post_stop],
+        repo=REPO,
+        since=SINCE,
+        until=SINCE + timedelta(seconds=200),
+    )
+    assert mid.runners["claude-cloud"].attempt_stop_replies[0].reply_class == "refused"
+    assert mid.runners["claude-cloud"].attempt_stop_replies[0].observed_at == _iso_utc_epoch(T + 150)
+
+
+def test_stop_survival_multi_attempt_order_independent() -> None:
+    observations = [
+        *_launched("lane-a1", 10, "timed-out", "no-result-in-time", end=310, slice=1, runner="claude-cloud"),
+        *[
+            {**row, "attempt": 2}
+            for row in _launched("lane-a2", 320, "timed-out", "no-result-in-time", end=620, slice=1, runner="claude-cloud")
+        ],
+        *_launched("lane-disagree", 100, "timed-out", "no-result-in-time", end=400, slice=2, runner="claude-cloud"),
+    ]
+    base_disagree = {
+        **_progress_record(
+            "lane-disagree",
+            runner="claude-cloud",
+            attempt=1,
+            milestones={"LAUNCH_CALLED": 100, "RUNNER_ACCEPTED": 101},
+            observer="unavailable",
+        ),
+        "activity_observable": False,
+    }
+    progress = [
+        {
+            **_progress_record(
+                "lane-a1",
+                runner="claude-cloud",
+                attempt=1,
+                milestones={"LAUNCH_CALLED": 10, "RUNNER_ACCEPTED": 11},
+                observer="unavailable",
+            ),
+            "activity_observable": False,
+            "stop_reply": "acknowledged",
+            "stop_observed_at": T + 310,
+        },
+        {
+            **_progress_record(
+                "lane-a2",
+                runner="claude-cloud",
+                attempt=2,
+                milestones={"LAUNCH_CALLED": 320, "RUNNER_ACCEPTED": 321},
+                observer="unavailable",
+            ),
+            "activity_observable": False,
+            "stop_reply": "missing-session",
+            "stop_observed_at": T + 620,
+        },
+        {**base_disagree, "stop_reply": "acknowledged", "stop_observed_at": T + 400},
+        {**base_disagree, "stop_reply": "already-ended", "stop_observed_at": T + 400},
+    ]
+
+    expected = build_diagnosis(
+        observations,
+        progress,
+        repo=REPO,
+        since=SINCE,
+        until=UNTIL,
+        slow_warning_seconds=60,
+        launch_spacing_seconds=30,
+    )
+    claude = expected.runners["claude-cloud"]
+    assert claude.stop_reply_counts == {
+        "acknowledged": 1,
+        "already-ended": 0,
+        "missing-session": 1,
+        "refused": 0,
+        "unknown": 1,
+    }
+    assert claude.attempt_stop_replies == (
+        AttemptStopReply(
+            attempt=1,
+            outcome="no-result",
+            stage="accepted-observer-unavailable",
+            reply_class="acknowledged",
+            observed_at=_iso_utc_epoch(T + 310),
+        ),
+        AttemptStopReply(
+            attempt=2,
+            outcome="no-result",
+            stage="accepted-observer-unavailable",
+            reply_class="missing-session",
+            observed_at=_iso_utc_epoch(T + 620),
+        ),
+        AttemptStopReply(
+            attempt=1,
+            outcome="no-result",
+            stage="accepted-observer-unavailable",
+            reply_class="unknown",
+            observed_at=None,
+        ),
+    )
+    assert expected.slow_warning is not None
+    assert expected.slow_warning.status_counts["ambiguous"] == 0
+    assert expected.launch_spacing is not None
+    for stratum in expected.launch_spacing.providers["claude-cloud"].strata.values():
+        for cell in stratum.values():
+            assert "conflicting-progress" not in cell.timeout_stages
+
+    expected_text = render_text(expected)
+    expected_json = json.dumps(report_to_dict(expected), sort_keys=True)
+    for seed in range(8):
+        obs_copy = list(observations)
+        prog_copy = list(progress)
+        random.Random(seed).shuffle(obs_copy)
+        random.Random(seed + 100).shuffle(prog_copy)
+        actual = build_diagnosis(
+            obs_copy,
+            prog_copy,
+            repo=REPO,
+            since=SINCE,
+            until=UNTIL,
+            slow_warning_seconds=60,
+            launch_spacing_seconds=30,
+        )
+        assert actual == expected
+        assert render_text(actual) == expected_text
+        assert json.dumps(report_to_dict(actual), sort_keys=True) == expected_json
+
+
+@pytest.mark.parametrize("reply_class", STOP_REPLY_CLASSES)
+def test_stop_reply_leaves_pre_deadline_report_unchanged(
+    tmp_path: Path, reply_class: StopReplyClass
+) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path / reply_class, adapter_clock=[9000.0])
+    lab.tick()
+    [(agent_id,)] = lab.run.rows("SELECT agent_id FROM qa_lanes")
+    adapter.set_stop_reply(agent_id, reply_class)
+
+    lab.run.now[0] += 300
+    stop_tick = float(lab.run.now[0])
+    lab.tick()
+
+    with_stop = _diagnose_silent_lab(lab, slow_warning_seconds=60, launch_spacing_seconds=30)
+    without_stop = _diagnose_silent_lab(
+        lab, slow_warning_seconds=60, launch_spacing_seconds=30, strip_stop=True
+    )
+
+    assert with_stop.slow_warning is not None
+    assert with_stop.slow_warning == without_stop.slow_warning
+    assert with_stop.delay_finding == without_stop.delay_finding
+    assert with_stop.recovery_replays == without_stop.recovery_replays
+    assert with_stop.launch_spacing is not None
+    assert with_stop.launch_spacing == without_stop.launch_spacing
+    assert with_stop.census == without_stop.census
+    assert with_stop.reconciliation == without_stop.reconciliation
+    assert with_stop.pool_breakdown == without_stop.pool_breakdown
+
+    runner_with = with_stop.runners["claude-cloud"]
+    runner_without = without_stop.runners["claude-cloud"]
+    assert runner_with.delay_finding == runner_without.delay_finding
+    assert (
+        replace(
+            runner_with,
+            stop_reply_counts=runner_without.stop_reply_counts,
+            attempt_stop_replies=runner_without.attempt_stop_replies,
+        )
+        == runner_without
+    )
+
+    expected_outcome = "no-result" if reply_class in CONFIRMED_STOP_REPLY_CLASSES else "active"
+    expected_counts = {cls: (1 if cls == reply_class else 0) for cls in STOP_REPLY_CLASSES}
+    expected_iso = _iso_utc_epoch(stop_tick)
+    assert runner_with.stop_reply_counts == expected_counts
+    assert len(runner_with.attempt_stop_replies) == 1
+    row_with = runner_with.attempt_stop_replies[0]
+    row_without = runner_without.attempt_stop_replies[0]
+    assert row_with.stage == row_without.stage == "accepted-observer-unavailable"
+    assert row_with.outcome == row_without.outcome == expected_outcome
+    assert row_with.reply_class == reply_class
+    assert row_with.observed_at == expected_iso
+    assert row_without.reply_class == "unknown"
+    assert row_without.observed_at is None
+
+    text_with = render_text(with_stop)
+    text_without = render_text(without_stop)
+    non_stop_with = [
+        line for line in text_with.splitlines() if not line.strip().startswith(("stop replies:", "stop reply:"))
+    ]
+    non_stop_without = [
+        line for line in text_without.splitlines() if not line.strip().startswith(("stop replies:", "stop reply:"))
+    ]
+    assert non_stop_with == non_stop_without
+
+    stop_lines = [line.strip() for line in text_with.splitlines() if line.strip().startswith("stop reply:")]
+    assert stop_lines == [
+        f"stop reply: attempt=1 class={reply_class} observed_at={expected_iso} "
+        f"stage={row_with.stage} outcome={expected_outcome}"
+    ]
+    tokens = stop_lines[0].removeprefix("stop reply: ").split()
+    assert [token.split("=", 1)[0] for token in tokens] == [
+        "attempt",
+        "class",
+        "observed_at",
+        "stage",
+        "outcome",
+    ]
+    lower_without_class = stop_lines[0].replace(f"class={reply_class}", "").lower()
+    for forbidden_claim in ("started", "ended", "cause=", "reason="):
+        assert forbidden_claim not in lower_without_class
+
+
+@pytest.mark.parametrize("reply_class", STOP_REPLY_CLASSES)
+def test_stop_survival_output_redacted(tmp_path: Path, reply_class: StopReplyClass) -> None:
+    lab, adapter = _silent_claude_cli_lab(tmp_path / "lab", adapter_clock=[9000.0])
+    lab.tick()
+    [(lab_lane_id, lab_run_id, lab_agent_id, lab_head)] = lab.run.rows(
+        "SELECT lane_id, run_id, agent_id, commit_sha FROM qa_lanes"
+    )
+    stderr_canary = "stderr-canary-raw-msg-7741"
+    cred_canary = "sk-ant-api03-canary-secret-9182"
+    link_canary = "https://private.invalid/session/secret-99"
+    adapter.set_stop_reply(
+        lab_agent_id,
+        reply_class,
+        extra=f"{lab_agent_id} {stderr_canary} token={cred_canary} {link_canary}",
+    )
+    lab.run.now[0] += 300
+    lab.tick()
+
+    lab_report = _diagnose_silent_lab(lab)
+    assert lab_report.runners["claude-cloud"].stop_reply_counts[reply_class] == 1
+    lab_dict = report_to_dict(lab_report)
+    lab_surfaces = (
+        repr(lab_report),
+        render_text(lab_report),
+        json.dumps(lab_dict, sort_keys=True),
+    )
+    for canary in (
+        lab_lane_id,
+        lab_run_id,
+        lab_agent_id,
+        stderr_canary,
+        cred_canary,
+        "sk-ant-",
+        link_canary,
+        "private.invalid",
+    ):
+        for surface in lab_surfaces:
+            assert canary not in surface
+    assert lab_head not in json.dumps(lab_dict["runners"], sort_keys=True)
+
+    canary_lane = "lane-canary-secret-99"
+    canary_run = "run-canary-secret"
+    canary_agent = "session-canary-secret-42"
+    canary_head = "deadbeef" * 5
+    canary_pr = 987654
+    observations = _attempt_obs(
+        canary_lane,
+        10,
+        310,
+        "timed-out",
+        "no-result-in-time",
+        runner="claude-cloud",
+        head=canary_head,
+        pr=canary_pr,
+        extra={"agent_id": canary_agent},
+    )
+    progress = [
+        LaneProgress(
+            attempt=Attempt(lane_id=canary_lane, run_id=canary_run, attempt=1, runner="claude-cloud"),
+            reached=Milestone.RUNNER_ACCEPTED,
+            observed={Milestone.LAUNCH_CALLED: T + 10, Milestone.RUNNER_ACCEPTED: T + 11},
+            activity_observable=False,
+            observer="unavailable",
+            stop=StopReply(reply_class, T + 310),
+        )
+    ]
+    report = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+    assert report.runners["claude-cloud"].stop_reply_counts[reply_class] == 1
+    surfaces = (
+        repr(report),
+        render_text(report),
+        json.dumps(report_to_dict(report), sort_keys=True),
+    )
+    for canary in (
+        canary_lane,
+        canary_run,
+        canary_agent,
+        canary_head,
+        str(canary_pr),
+        stderr_canary,
+        cred_canary,
+        "sk-ant-",
+        link_canary,
+        "private.invalid",
+    ):
+        for surface in surfaces:
+            assert canary not in surface
+
+
+def test_launch_failure_breakdown_by_phase_and_class():
+    runner = "claude-cloud"
+    reason = "launch-failed:LaunchFailed"
+    observations = []
+    progress = []
+    for index, case in enumerate((
+        "config", "retry", "legacy", "missing", "conflict", "accepted", "wrong-run", "wrong-attempt",
+        "invalid", "foreign", "brief", "outage", "limit", "agent",
+    )):
+        start = 10 * index
+        attempt = 2 if case == "retry" else 1
+        observations.append(_obs(
+            case, start + 5, "gap", started=start, runner=runner, slice=0 if case == "retry" else index,
+            reason={"brief": "launch-failed:BriefTooLarge", "outage": "launch-failed:RunnerOutage",
+                    "limit": "launch-failed:UsageLimit"}.get(case, reason),
+            repo="acme/other" if case == "foreign" else REPO,
+            extra={"run_id": "run-1", "attempt": attempt, "has_agent_id": case == "agent"},
+        ))
+        if case == "missing":
+            continue
+        milestones = {"LAUNCH_CALLED": start}
+        if case == "accepted":
+            milestones["RUNNER_ACCEPTED"] = start + 1
+        record = _progress_record(
+            case, runner=runner, milestones=milestones, legacy=case == "legacy",
+            run_id="wrong" if case == "wrong-run" else "run-1", attempt=2 if case == "wrong-attempt" else attempt,
+        )
+        if case != "legacy":
+            record["activity_observable"] = False
+            if case not in ("limit", "outage"):
+                record["launch_failure"] = {
+                    "retry": "no-reply", "foreign": "checkout", "invalid": "arbitrary-private-text",
+                }.get(case, "config")
+        progress.append(record)
+        if case == "conflict":
+            progress.append(dict(record, launch_failure="no-reply"))
+
+    report = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+    assert report.reconciliation.reconciled and report.reconciliation.retries == 1
+    assert report.runners[runner].attempts == 13
+    counts = report_to_dict(report)["runners"][runner]["launch_failures"]
+    assert counts == {
+        "total": 12, "reconciled": True,
+        "by_phase": {"pre-invocation": 1, "possibly-submitted": 1, "unknown": 10},
+        "by_class": {"config": 1, "checkout": 0, "workspace-refused": 0,
+                     "cli-rejected": 0, "no-reply": 1, "unknown": 10},
+    }
+    assert "possibly-submitted=1" in render_text(report)
+    assert "arbitrary-private-text" not in render_text(report) + json.dumps(report_to_dict(report))
+    assert report == build_diagnosis(reversed(observations), reversed(progress), repo=REPO, since=SINCE, until=UNTIL)

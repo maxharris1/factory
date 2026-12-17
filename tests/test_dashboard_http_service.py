@@ -1,6 +1,8 @@
+import fcntl
 import hashlib
 import http.client
 import importlib.util
+import json
 import os
 import socket
 import shutil
@@ -82,10 +84,19 @@ case "$verb" in
     stop) echo inactive >"$dir/active.$unit" ;;
     start) start ;;
     restart)
+        if [[ -f "$dir/sleep-restart.$unit" ]]; then
+            sleep "$(cat "$dir/sleep-restart.$unit")"
+        fi
         start
+        if [[ -f "$dir/inactive-after-restart-once.$unit" ]]; then
+            rm -f "$dir/inactive-after-restart-once.$unit"
+            echo inactive >"$dir/active.$unit"
+        elif [[ -f "$dir/inactive-after-restart.$unit" ]]; then
+            echo inactive >"$dir/active.$unit"
+        fi
         if [[ -f "$dir/freeze-start-once.$unit" ]]; then
             rm "$dir/freeze-start-once.$unit"
-        elif [[ -f "$dir/show.$unit" ]]; then
+        elif [[ ! -f "$dir/freeze-start.$unit" && -f "$dir/show.$unit" ]]; then
             sed "s/^ExecMainStartTimestamp=.*/ExecMainStartTimestamp=@$(date +%s.%N)/" \
                 "$dir/show.$unit" >"$dir/new" && mv "$dir/new" "$dir/show.$unit"
         fi
@@ -164,6 +175,7 @@ class Listener(HTTPServer):
     def __init__(self, handler):
         super().__init__(("127.0.0.1", 0), handler)
         self.requests = []
+        self.detail_statuses: list[int] = []
 
 
 def _listener(server_version: str) -> Listener:
@@ -171,7 +183,8 @@ def _listener(server_version: str) -> Listener:
         sys_version = ""
 
         def do_GET(self) -> None:
-            self.send_response(server.status)
+            detail = self.path.startswith("/api/qa/runs/") and server.detail_statuses
+            self.send_response(server.detail_statuses.pop(0) if detail else server.status)
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
@@ -1675,15 +1688,23 @@ class Preview:
     def set_process(self, *argv: bytes) -> None:
         (self.node.proc / "42/cmdline").write_bytes(b"".join(arg + b"\0" for arg in argv))
 
-    def run(self, digest: str | None = None, *, verb: str = "refresh-preview",
-            **env: str) -> subprocess.CompletedProcess:
-        return _run(self.node.units, verb, digest or self.digest, **{
+    def env(self, **extra: str) -> dict[str, str]:
+        base = {k: v for k, v in os.environ.items() if not k.startswith("DASHBOARD_")}
+        base.update({
+            "DASHBOARD_SYSTEMCTL": str(self.node.units.path),
             "PATH": f"{self.node.bin}:{os.environ['PATH']}",
             "DASHBOARD_ENV_FILE": str(self.node.env_file),
             "DASHBOARD_UNIT_DIR": str(self.node.unit_dir),
             "DASHBOARD_LIB_DIR": str(self.node.lib_dir),
             "DASHBOARD_PROC_DIR": str(self.node.proc),
-            "DASHBOARD_RELEASE_APP": str(self.approved), **env})
+            "DASHBOARD_RELEASE_APP": str(self.approved), **extra})
+        return base
+
+    def run(self, digest: str | None = None, *, verb: str = "refresh-preview",
+            **env: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", str(SERVICE), verb, digest or self.digest],
+            env=self.env(**env), capture_output=True, text=True, timeout=60)
 
     def snapshot(self) -> dict:
         log = self.node.units.dir / "calls.log"
@@ -1730,6 +1751,53 @@ def test_refresh_preview_rehearses_the_stale_handler_and_changes_nothing(
     assert result.returncode == 0, result.stdout + result.stderr
     assert "qa detail: present (denied without a session)" in result.stdout
     preview.assert_read_only(before)
+
+
+@pytest.fixture
+def drawer(tmp_path: Path):
+    from tests.test_qa_dashboard_lane import _load_lane
+
+    lane = _load_lane()
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http_rehearsal", APP)
+    handler = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(handler)
+    fixture = lane.SessionDrawer(handler, tmp_path / "session-drawer", time.time())
+    fixture.lane = lane
+    threading.Thread(target=fixture.server.serve_forever, daemon=True).start()
+    yield fixture
+    fixture.stop()
+    for server in (fixture.server, fixture.server.github):
+        server.shutdown()
+        server.server_close()
+
+
+def test_refresh_rehearsal_tells_a_denied_probe_from_a_broken_feature(preview: Preview, drawer) -> None:
+    from tests.test_qa_dashboard_lane import _Browser
+
+    address = _addr(drawer.server)
+    preview.node.installed_app.write_bytes(b"# 79925c3d handler without QA run detail\n")
+    detail = f"/api/qa/runs/{drawer.qa_run}"
+    browser = _Browser(f"http://{address}")
+    assert json.loads(browser.call(detail, address_bar=True)[1]) == {"error": "no-session"}
+    browser.sign_in(drawer.lane)
+    assert browser.json("/api/session")[1]["qa_detail"] is True
+
+    db = drawer.run / "orch.db"
+    db.chmod(0)
+    try:
+        result = preview.run(DASHBOARD_PROBE_ADDR=address)
+        broken = browser.call(detail, address_bar=True)
+    finally:
+        db.chmod(0o600)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "qa detail: present (denied without a session)" in result.stdout
+    assert broken == (503, b'{"error": "unavailable"}')
+
+    result = preview.run(DASHBOARD_PROBE_ADDR=address)
+    assert "qa detail: present (denied without a session)" in result.stdout
+    status, body = browser.call(detail, address_bar=True)
+    assert status == 200, body
+    assert len(json.loads(body)["lanes"]) == 2
 
 
 def _wrong_digest(p: Preview) -> str:
@@ -2041,6 +2109,95 @@ def _surroundings(p: Preview) -> dict:
     return {path: data for path, data in snapshot.items() if not path.is_relative_to(node.units.dir)}
 
 
+def _assert_no_static_fallback(node: Node, result: subprocess.CompletedProcess) -> None:
+    output = result.stdout + result.stderr
+    assert "SENTINEL" not in output
+    assert all(call == f"restart {HTTP_UNIT}" for call in _changes(node.units)), _changes(node.units)
+    assert node.units.state(STATIC_UNIT)[0] == "inactive"
+    for temp in node.lib_dir.glob(".factory-dashboard-http.py.*"):
+        assert str(temp) in output, f"unexpected leftover temp file: {temp}"
+
+
+def _install_mv_fault(node: Node, target: Path, nth: int = 1) -> None:
+    real = shutil.which("mv")
+    assert real is not None
+    marker = node.bin / "mv.fault"
+    marker.write_text(f"{target}\n{nth}\n", encoding="utf-8")
+    counter = node.units.dir / "fault.mv.count"
+    shim = node.bin / "mv"
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        f'{{ IFS= read -r target; IFS= read -r nth; }} <"{marker}"\n'
+        'if [[ "${@: -1}" == "$target" ]]; then\n'
+        f'    count=0; [[ -f "{counter}" ]] && IFS= read -r count <"{counter}"\n'
+        '    ((count += 1))\n'
+        f'    printf "%s\\n" "$count" >"{counter}"\n'
+        '    if (( count == nth )); then\n'
+        '        echo "injected mv failure" >&2\n'
+        '        exit 1\n'
+        '    fi\n'
+        'fi\n'
+        f'exec "{real}" "$@"\n',
+        encoding="utf-8")
+    shim.chmod(0o755)
+
+
+def _install_cat_fault(node: Node, target: Path, mode: str, nth: int = 1) -> None:
+    real = shutil.which("cat")
+    assert real is not None
+    marker = node.bin / "cat.fault"
+    marker.write_text(f"{mode}\n{target}\n{nth}\n", encoding="utf-8")
+    counter = node.units.dir / "fault.cat.count"
+    shim = node.bin / "cat"
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        f'{{ IFS= read -r mode; IFS= read -r target; IFS= read -r nth; }} <"{marker}"\n'
+        'if [[ "${@: -1}" == "$target" ]]; then\n'
+        f'    count=0; [[ -f "{counter}" ]] && IFS= read -r count <"{counter}"\n'
+        '    ((count += 1))\n'
+        f'    printf "%s\\n" "$count" >"{counter}"\n'
+        '    if (( count == nth )); then\n'
+        '        if [[ "$mode" == corrupt ]]; then\n'
+        '            printf "# corrupted staged handler\\n"\n'
+        '            exit 0\n'
+        '        fi\n'
+        '        echo "injected cat failure" >&2\n'
+        '        exit 1\n'
+        '    fi\n'
+        'fi\n'
+        f'exec "{real}" "$@"\n',
+        encoding="utf-8")
+    shim.chmod(0o755)
+
+
+def _install_chmod_rewrite(node: Node, pattern: str, rewrite_path: Path, content: bytes,
+                           nth: int = 1) -> None:
+    real = shutil.which("chmod")
+    assert real is not None
+    marker = node.bin / "chmod.fault"
+    marker.write_text(f"{pattern}\n{nth}\n{rewrite_path}\n", encoding="utf-8")
+    payload = node.bin / "chmod.payload"
+    payload.write_bytes(content)
+    counter = node.units.dir / "fault.chmod.count"
+    shim = node.bin / "chmod"
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        f'"{real}" "$@"\n'
+        'rc=$?\n'
+        f'{{ IFS= read -r pattern; IFS= read -r nth; IFS= read -r rewrite_path; }} <"{marker}"\n'
+        'if [[ "${@: -1}" == $pattern ]]; then\n'
+        f'    count=0; [[ -f "{counter}" ]] && IFS= read -r count <"{counter}"\n'
+        '    ((count += 1))\n'
+        f'    printf "%s\\n" "$count" >"{counter}"\n'
+        '    if (( count == nth )); then\n'
+        f'        cp -- "{payload}" "$rewrite_path"\n'
+        '    fi\n'
+        'fi\n'
+        'exit "$rc"\n',
+        encoding="utf-8")
+    shim.chmod(0o755)
+
+
 def _assert_live_and_isolated(node: Node, restarts: int) -> None:
     assert _changes(node.units) == [f"restart {HTTP_UNIT}"] * restarts
     assert node.units.state(HTTP_UNIT) == ("active", "enabled")
@@ -2135,6 +2292,77 @@ def test_refresh_refuses_unsafe_previous_copy(stale: Preview, kind: str) -> None
     stale.assert_read_only(before)
 
 
+def _refresh_section() -> str:
+    text = (ROOT / "docs/architecture/qa.md").read_text(encoding="utf-8")
+    start = text.index("\n## Refreshing the live dashboard handler\n")
+    end = text.find("\n## ", start + 1)
+    return " ".join(text[start:end if end != -1 else len(text)].split())
+
+
+@pytest.mark.parametrize("case", ["accepted", "denied", "denied-restore-fails", "restart-fails"])
+def test_refresh_probes_the_old_handler_then_the_new_one_as_the_procedure_says(
+        stale: Preview, app: Listener, case: str) -> None:
+    node = stale.node
+    node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory",
+                   DASHBOARD_GITHUB_CLIENT_ID="SENTINEL-client")
+    app.detail_statuses = [404, 401 if case == "accepted" else 404]
+    if case == "denied-restore-fails":
+        _install_mv_fault(node, node.installed_app, nth=2)
+    if case == "restart-fails":
+        (node.units.dir / f"fail-once.restart.{HTTP_UNIT}").touch()
+    old = _sha12(node.installed_app)
+    result = stale.run(verb="refresh")
+    output = result.stdout + result.stderr
+    assert "qa detail: route absent" in result.stdout
+    probes = [path for _, path, _ in app.requests].count("/api/qa/runs/" + "0" * 32)
+    postcheck = "refresh failed at postcheck: anonymous QA detail probe did not return 401 or 403"
+    if case == "accepted":
+        assert result.returncode == 0, output
+        assert probes == 2
+        assert node.installed_app.read_bytes() == stale.approved.read_bytes()
+    elif case == "denied":
+        assert result.returncode == 1, output
+        assert probes == 2
+        assert postcheck in result.stderr
+        assert f"restored previous handler {old}; HTTP service live" in result.stderr
+        assert node.installed_app.read_bytes() == STALE
+    elif case == "denied-restore-fails":
+        assert result.returncode == 6, output
+        assert probes == 2
+        assert postcheck in result.stderr
+        assert "RECOVERY FAILED at restore-swap" in result.stderr
+        assert node.installed_app.read_bytes() == stale.approved.read_bytes()
+    else:
+        assert result.returncode == 1, output
+        assert probes == 1
+        assert "refresh failed at restart:" in result.stderr
+        assert postcheck not in result.stderr
+        assert f"restored previous handler {old}; HTTP service live" in result.stderr
+
+    doc = _refresh_section()
+    assert "send one anonymous" not in doc
+    assert "restores the previous handler and exits 1" not in doc
+    assert "1 means it did not" not in doc
+    for fact in ("describes the handler that is running before the refresh",
+                 "`DASHBOARD_DB_PATH` and `DASHBOARD_GITHUB_CLIENT_ID`",
+                 "probes again after the restart",
+                 "anonymous QA detail probe did not return 401 or 403",
+                 "tries to restore the previous handler",
+                 "exits 1 when the restore brings the previous handler back live",
+                 "exits 6 when the restore fails",
+                 "`RECOVERY FAILED at restore-<step>`",
+                 "`refresh failed at <step>`"):
+        assert fact in doc, f"refresh procedure is missing {fact!r}"
+
+
+def test_refresh_procedure_rehearses_the_current_client_on_the_held_qa_run() -> None:
+    doc = _refresh_section()
+    for fact in ("`/session-drawer/`", "/ticket.html#t=maxharris1%2Ffactory%237", "`#qa-proof`",
+                 "`qa-2 · ac-2`", "scripts/verify_dashboard.py",
+                 "skills/factory/verify-factory/features/dashboard-qa-run.md"):
+        assert fact in doc, f"client rehearsal is missing {fact!r}"
+
+
 @pytest.mark.parametrize("failure", [None, "restart", "stale-process", "both-restarts"])
 def test_refresh_recovers_manually_from_previous_copy(
         stale: Preview, app: Listener, failure: str | None) -> None:
@@ -2156,6 +2384,7 @@ def test_refresh_recovers_manually_from_previous_copy(
     if failure:
         assert node.installed_app.read_bytes() == stale.approved.read_bytes()
         assert previous.read_bytes() == STALE
+        _assert_no_static_fallback(node, result)
         if failure == "both-restarts":
             assert result.returncode == 6, result.stdout + result.stderr
             backup, = node.lib_dir.glob(".factory-dashboard-http.py.copy.*")
@@ -2174,14 +2403,18 @@ def test_refresh_recovers_manually_from_previous_copy(
     node.verify(0, "verified current", DASHBOARD_RELEASE_APP=str(original))
 
 
-@pytest.mark.parametrize("failure", ["restart", "stale-process", "missing-route"])
+@pytest.mark.parametrize("failure", ["restart", "stale-process", "missing-route", "inactive-after-restart"])
 def test_refresh_restores_previous_handler_on_restart_and_postcheck_failure(
         stale: Preview, app: Listener, failure: str) -> None:
     node = stale.node
+    extra_env: dict[str, str] = {}
     if failure == "restart":
         (node.units.dir / f"fail-once.restart.{HTTP_UNIT}").touch()
     elif failure == "stale-process":
         (node.units.dir / f"freeze-start-once.{HTTP_UNIT}").touch()
+    elif failure == "inactive-after-restart":
+        (node.units.dir / f"inactive-after-restart-once.{HTTP_UNIT}").touch()
+        extra_env["DASHBOARD_START_WAIT"] = "1"
     else:
         app.status = 404
         node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory",
@@ -2190,12 +2423,14 @@ def test_refresh_restores_previous_handler_on_restart_and_postcheck_failure(
     before = _surroundings(stale)
     old = _sha12(node.installed_app)
     permissions = _permissions(node.installed_app)
-    result = stale.run(verb="refresh")
+    result = stale.run(verb="refresh", **extra_env)
     assert result.returncode == 1, result.stdout + result.stderr
     step = "restart" if failure == "restart" else "postcheck"
     assert f"refresh failed at {step}:" in result.stderr
+    if failure == "inactive-after-restart":
+        assert f"refresh failed at postcheck: {HTTP_UNIT} is inactive" in result.stderr
     assert f"restored previous handler {old}; HTTP service live" in result.stderr
-    assert "SENTINEL" not in result.stdout + result.stderr
+    _assert_no_static_fallback(node, result)
     assert node.installed_app.read_bytes() == STALE
     assert _permissions(node.installed_app) == permissions
     assert _surroundings(stale) == before
@@ -2206,3 +2441,205 @@ def test_refresh_restores_previous_handler_on_restart_and_postcheck_failure(
     meta.write_text(f"sha256={hashlib.sha256(STALE).hexdigest()}\n")
     node.verify(0, "verified current", DASHBOARD_RELEASE_APP=str(previous),
                 DASHBOARD_RELEASE_PIN_FILE=str(meta))
+
+
+@pytest.mark.parametrize("fault", [
+    "stage",
+    "meta",
+    "backup-copy",
+    "changed-before-backup",
+    "changed-during-staging",
+    "backup-rename",
+    "swap",
+])
+def test_refresh_fault_before_replacement_preserves_handler(
+        stale: Preview, app: Listener, fault: str) -> None:
+    node = stale.node
+    node.write_env(app.server_port, DASHBOARD_GITHUB_CLIENT_ID="SENTINEL-client")
+    previous = node.installed_app.with_suffix(".py.previous")
+    prior_previous = b"# prior previous build\n"
+    previous.write_bytes(prior_previous)
+    old = _sha12(node.installed_app)
+    old_inode = node.installed_app.stat().st_ino
+    permissions = _permissions(node.installed_app)
+    extra_env: dict[str, str] = {}
+    ro_tmp: Path | None = None
+    external_edit = b"# external edit during staging\n"
+
+    if fault == "stage":
+        _install_cat_fault(node, stale.approved, "corrupt")
+    elif fault == "meta":
+        ro_tmp = stale.root / "ro-tmp"
+        ro_tmp.mkdir()
+        ro_tmp.chmod(0o555)
+        extra_env["TMPDIR"] = str(stale.root / "missing-tmp" if os.access(ro_tmp, os.W_OK) else ro_tmp)
+    elif fault == "backup-copy":
+        _install_cat_fault(node, node.installed_app, "fail")
+    elif fault == "changed-before-backup":
+        _install_chmod_rewrite(node, "*.staged.*", node.installed_app, external_edit)
+    elif fault == "changed-during-staging":
+        _install_chmod_rewrite(node, "*.copy.*", node.installed_app, external_edit)
+    elif fault == "backup-rename":
+        _install_mv_fault(node, previous)
+    elif fault == "swap":
+        _install_mv_fault(node, node.installed_app)
+
+    before = _surroundings(stale)
+    try:
+        result = stale.run(verb="refresh", **extra_env)
+    finally:
+        if ro_tmp is not None:
+            ro_tmp.chmod(0o755)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    expected_prefix = {
+        "stage": "refresh failed at stage:",
+        "meta": "refresh failed at stage:",
+        "backup-copy": "refresh failed at backup:",
+        "changed-before-backup": f"refresh failed at backup: cannot copy {node.installed_app}",
+        "backup-rename": "refresh failed at backup:",
+        "changed-during-staging": f"refresh failed at swap: {node.installed_app} changed during staging",
+        "swap": f"refresh failed at swap: cannot replace {node.installed_app}",
+    }[fault]
+    assert expected_prefix in result.stderr, result.stderr
+    changed = fault in ("changed-before-backup", "changed-during-staging")
+    assert (f"previous handler {old} unchanged" in result.stderr) == (node.installed_app.read_bytes() == STALE)
+    if changed:
+        assert "unchanged" not in result.stderr, result.stderr
+        assert f"refresh skipped replacement; {HTTP_UNIT} not restarted" in result.stderr, result.stderr
+        assert node.installed_app.read_bytes() == external_edit
+    else:
+        assert f"previous handler {old} unchanged; {HTTP_UNIT} not restarted" in result.stderr, result.stderr
+        assert node.installed_app.read_bytes() == STALE
+        assert node.installed_app.stat().st_ino == old_inode
+        assert _permissions(node.installed_app) == permissions
+    if fault in ("stage", "meta", "backup-copy", "changed-before-backup", "backup-rename"):
+        assert previous.read_bytes() == prior_previous
+    else:
+        assert previous.read_bytes() == STALE
+    if ro_tmp is not None:
+        ro_tmp.chmod(0o555)
+    try:
+        assert _surroundings(stale) == before
+    finally:
+        if ro_tmp is not None:
+            ro_tmp.chmod(0o755)
+    _assert_no_static_fallback(node, result)
+    _assert_live_and_isolated(node, 0)
+
+
+@pytest.mark.parametrize("fault", [
+    "restore-swap",
+    "restore-restart",
+    "restore-postcheck",
+    "restore-postcheck-inactive",
+])
+def test_refresh_reports_failed_recovery_accurately(
+        stale: Preview, app: Listener, fault: str) -> None:
+    node = stale.node
+    node.write_env(app.server_port, DASHBOARD_GITHUB_CLIENT_ID="SENTINEL-client")
+    previous = node.installed_app.with_suffix(".py.previous")
+
+    if fault == "restore-swap":
+        (node.units.dir / f"fail-once.restart.{HTTP_UNIT}").touch()
+        _install_mv_fault(node, node.installed_app, nth=2)
+        expected_disk = stale.approved.read_bytes()
+        expected_step = "restore-swap"
+        expected_restarts = 1
+    elif fault == "restore-restart":
+        node.units.fail("restart", HTTP_UNIT)
+        expected_disk = STALE
+        expected_step = "restore-restart"
+        expected_restarts = 2
+    elif fault == "restore-postcheck":
+        (node.units.dir / f"freeze-start.{HTTP_UNIT}").touch()
+        expected_disk = STALE
+        expected_step = "restore-postcheck"
+        expected_restarts = 2
+    else:
+        (node.units.dir / f"inactive-after-restart.{HTTP_UNIT}").touch()
+        expected_disk = STALE
+        expected_step = "restore-postcheck"
+        expected_restarts = 2
+
+    result = stale.run(verb="refresh", DASHBOARD_START_WAIT="1")
+    assert result.returncode == 6, result.stdout + result.stderr
+    assert node.installed_app.read_bytes() == expected_disk
+    actual_disk = _sha12(node.installed_app)
+    actual_state = node.units.state(HTTP_UNIT)[0]
+    if fault == "restore-postcheck-inactive":
+        assert actual_state == "inactive"
+    assert f"RECOVERY FAILED at {expected_step}:" in result.stderr, result.stderr
+    assert f"on disk {actual_disk}, {HTTP_UNIT} {actual_state};" in result.stderr, result.stderr
+    assert f"next: inspect {previous} and systemctl status {HTTP_UNIT}" in result.stderr, result.stderr
+    assert previous.read_bytes() == STALE
+    assert _changes(node.units) == [f"restart {HTTP_UNIT}"] * expected_restarts
+    _assert_no_static_fallback(node, result)
+    assert list(node.lib_dir.glob(".factory-dashboard-http.py.*")) == []
+
+
+def test_refresh_refuses_while_another_refresh_holds_the_lock(stale: Preview) -> None:
+    node = stale.node
+    fd = os.open(node.lib_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = stale.snapshot()
+        result = stale.run(verb="refresh")
+        assert result.returncode == 3, result.stdout + result.stderr
+        lines = result.stdout.splitlines()
+        assert lines[-2] == f"refused: lock: another refresh is running on {node.lib_dir.resolve()}", result.stdout
+        assert lines[-1] == "next: wait for it to finish, then rerun refresh"
+        stale.assert_read_only(before)
+        _assert_no_static_fallback(node, result)
+
+        preview_result = stale.run(verb="refresh-preview")
+        assert preview_result.returncode == 0, preview_result.stdout + preview_result.stderr
+        assert preview_result.stdout.splitlines()[-1].startswith("would refresh: ")
+        stale.assert_read_only(before)
+    finally:
+        os.close(fd)
+
+    lib_mode = stat.S_IMODE(node.lib_dir.stat().st_mode)
+    node.lib_dir.chmod(0o300)
+    try:
+        if not os.access(node.lib_dir, os.R_OK):
+            unreadable = stale.run(verb="refresh")
+            assert unreadable.returncode == 3, unreadable.stdout + unreadable.stderr
+            lines = unreadable.stdout.splitlines()
+            assert lines[-2] == f"refused: lock: cannot lock {node.lib_dir.resolve()}", unreadable.stdout
+            assert lines[-1].startswith("next: ")
+            _assert_no_static_fallback(node, unreadable)
+    finally:
+        node.lib_dir.chmod(lib_mode)
+    stale.assert_read_only(before)
+
+    after = stale.run(verb="refresh")
+    assert after.returncode == 0, after.stdout + after.stderr
+    assert after.stdout.splitlines()[-1].startswith("refreshed: ")
+    assert node.installed_app.read_bytes() == stale.approved.read_bytes()
+    _assert_live_and_isolated(node, 1)
+
+
+def test_concurrent_refreshes_run_once(stale: Preview) -> None:
+    node = stale.node
+    (node.units.dir / f"sleep-restart.{HTTP_UNIT}").write_text("2\n", encoding="utf-8")
+    cmd = ["bash", str(SERVICE), "refresh", stale.digest]
+    env = stale.env()
+    first = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    second = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    results = []
+    for proc in (first, second):
+        stdout, stderr = proc.communicate(timeout=60)
+        results.append(subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr))
+
+    results.sort(key=lambda r: r.returncode)
+    assert [r.returncode for r in results] == [0, 3], [(r.returncode, r.stdout, r.stderr) for r in results]
+    winner, loser = results
+    assert "refreshed: " in winner.stdout, winner.stdout + winner.stderr
+    assert "refused: lock: " in loser.stdout, loser.stdout + loser.stderr
+    assert "next: wait for it to finish, then rerun refresh" in loser.stdout
+    assert node.installed_app.read_bytes() == stale.approved.read_bytes()
+    assert node.installed_app.with_suffix(".py.previous").read_bytes() == STALE
+    _assert_live_and_isolated(node, 1)
+    _assert_no_static_fallback(node, winner)
+    _assert_no_static_fallback(node, loser)

@@ -137,6 +137,12 @@ RETRY_REJECTION_NOTES = {
     "rejected-retry-not-approved": (
         "the ticket no longer has an active merge-queue approval to update"
     ),
+    "rejected-retry-not-conflicting": (
+        "the current PR head no longer needs a conflict base update"
+    ),
+    "rejected-retry-already-repaired": (
+        "the current PR head already has a conflict base update; push a new head before retrying"
+    ),
     REJECTED_QA_NO_SCENARIOS: (
         "the ticket has no live QA scenarios to run; add QA scenarios before re-running QA"
     ),

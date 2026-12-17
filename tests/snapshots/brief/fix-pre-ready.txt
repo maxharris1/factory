@@ -9,7 +9,7 @@ Fix the `[blocking]` findings of the REVISE verdict at https://github.com/owner/
 Follow the router in Skills below.
 Read the findings in the verdict at https://github.com/owner/repo/pull/42#issuecomment-7.
 1. Check out the PR branch (`gitBranchName` in Job data) and confirm `git rev-parse HEAD` is 3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6. If the branch moved past it, reproduce each failure at the new tip first.
-2. For each finding: reproduce it at the current head, name the rule it breaks and its root cause, and find every path that breaks that rule. Make the smallest correction that fixes them all, with a test of the rule that fails on the current head. Fixing only the line the reviewer quoted is not a fix. Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests. One that does not reproduce gets no change; one only about PR metadata (title, body) needs `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit` and no commit.
+2. For each finding: reproduce it at the current head, name the rule it breaks and its root cause, and find every path that breaks that rule. Make the smallest correction that fixes them all. Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests. One that does not reproduce gets no change; one only about PR metadata (title, body) needs `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit` and no commit.
 3. Run only the new tests and the tests for the files you touched, plus a short smoke set, in the foreground; never the whole suite, in the background or in chunks. Then run the router's "Before ready" steps.
 4. Push, then post the ready handoff below with the head you pushed, or at the same head if you changed only PR metadata.
 Title the PR with the source issue, then a Conventional Commits title: `#<issue>: type(scope): subject` (the issue's number, not the PR's), or `<KEY>: type(scope): subject` for a Linear ticket. Fix any other title with `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit --title`.
@@ -18,7 +18,7 @@ If the ticket lists a dependency that has not merged, post `questions` before an
 Before `ready` counts, the factory runs `pytest -q tests/fast` (timeout 300s) in a fresh checkout of the head you name, without anything uncommitted or untracked and without your installed dependencies or generated files. `ready` is not accepted until it passes at the pushed head. Run it yourself before you post.
 
 ## Proof
-The ready names the pushed head and, for each finding, the failing reproduction, the rule, the paths fixed and the test that covers it, or the command and output showing it no longer reproduces. It claims no pass you did not run.
+The ready names the pushed head and, for each finding, the paths fixed and the test that covers it, or the command and output showing it no longer reproduces. A behavior fix adds the failing reproduction, its result now and a nearby case that must still work (a cutoff moved to 11 passes 10 but fails 11). It claims no pass you did not run.
 
 ## Job
 - action: fix
@@ -115,7 +115,7 @@ Fix the `[blocking]` findings of the REVISE verdict at https://github.com/owner/
 Follow the router in Skills below.
 Read the findings in the verdict at https://github.com/owner/repo/pull/42#issuecomment-7.
 1. Check out the PR branch (`gitBranchName` in Job data) and confirm `git rev-parse HEAD` is 3f9c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6. If the branch moved past it, reproduce each failure at the new tip first.
-2. For each finding: reproduce it at the current head, name the rule it breaks and its root cause, and find every path that breaks that rule. Make the smallest correction that fixes them all, with a test of the rule that fails on the current head. Fixing only the line the reviewer quoted is not a fix. Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests. One that does not reproduce gets no change; one only about PR metadata (title, body) needs `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit` and no commit.
+2. For each finding: reproduce it at the current head, name the rule it breaks and its root cause, and find every path that breaks that rule. Make the smallest correction that fixes them all. Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests. One that does not reproduce gets no change; one only about PR metadata (title, body) needs `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit` and no commit.
 3. Run only the new tests and the tests for the files you touched, plus a short smoke set, in the foreground; never the whole suite, in the background or in chunks. Then run the router's "Before ready" steps.
 4. Push, then post the ready handoff below with the head you pushed, or at the same head if you changed only PR metadata.
 Title the PR with the source issue, then a Conventional Commits title: `#<issue>: type(scope): subject` (the issue's number, not the PR's), or `<KEY>: type(scope): subject` for a Linear ticket. Fix any other title with `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit --title`.
@@ -123,7 +123,7 @@ CI runs the full suite and is the gate: a red CI comes back to you as a fix job.
 If the ticket lists a dependency that has not merged, post `questions` before any work.
 
 ## Proof
-The ready names the pushed head and, for each finding, the failing reproduction, the rule, the paths fixed and the test that covers it, or the command and output showing it no longer reproduces. It claims no pass you did not run.
+The ready names the pushed head and, for each finding, the paths fixed and the test that covers it, or the command and output showing it no longer reproduces. A behavior fix adds the failing reproduction, its result now and a nearby case that must still work (a cutoff moved to 11 passes 10 but fails 11). It claims no pass you did not run.
 
 ## Job
 - action: fix

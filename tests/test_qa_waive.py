@@ -429,7 +429,7 @@ def test_answers_resume_a_merge_queue_qa_park_to_the_merge_queue(parked_merge_qu
     assert [job["head"] for job in board.jobs("qa") if job["state"] == "queued"] == [sha(2)]
     assert board.actions.merges == []
     board.post(pr, "qa-4", qa_report(sha(2), "PASS"), "grok-login")
-    board.finish("qa")
+    board.queue.finish(board.claim("qa").id, owner="qa", handoff_comment_id="qa-4")
     board.poll()
     board.poll()
     assert board.outcome("qa-4") == "qa-reported"

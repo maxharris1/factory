@@ -4,6 +4,7 @@ import importlib
 import json
 import pkgutil
 import re
+import sqlite3
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -20,11 +21,13 @@ from lib.dispatch.types import Comment, RetryableStateError, TrackedTicket
 from lib.evidence.criteria import numbered
 from lib.factory_md import FactoryConfig, FactoryContext
 from lib.feeder.template import IntakeIssue, _brief as render_feeder_brief, parse_brief_design_refs, parse_intake
-from lib.feeder_gates import parse_gate_lines
+from lib.feeder_gates import github_ref, parse_gate_lines
 from lib.followups import has_marker, missing_qa_parts, split_issue, split_link_marker, split_marker, split_parts
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.orch_yml import Intake, Project
+from lib.proof import Required, required
+from lib.split_coverage import Claim, claims_from_child
 from tests.qa_support import HEAD_A, Harness, qa_config, ready
 from tests.test_approver_credential import MAX
 from tests.test_brief import FACTORY_ROOT
@@ -320,11 +323,13 @@ REPLAY_TEXT = "In the sign-in lane, click `replay` on lane 1: the page shows a f
 
 
 class QaSplitFlow(SplitFlow):
-    def __init__(self, tmp_path: Path, qa_plan: QaPlan, *, features: str) -> None:
+    def __init__(
+        self, tmp_path: Path, qa_plan: QaPlan, *, features: str, criteria: str = "- Placeholder."
+    ) -> None:
         self.qa_plan = qa_plan
         self.parent_body = (
             f"Risk: high\nPlan first: yes\nDepends on: none\nFeatures: {features}\n\n"
-            "## Acceptance criteria\n- Placeholder.\n"
+            f"## Acceptance criteria\n{criteria}\n"
         )
         super().__init__(tmp_path)
 
@@ -338,6 +343,33 @@ class QaSplitFlow(SplitFlow):
 
 def _qa_plan(journeys: tuple[Journey, ...], checks: tuple[QaCheck, ...]) -> QaPlan:
     return QaPlan("verify-app", QA_BASE, journeys, checks)
+
+
+def test_ordinary_split_keeps_qa_owned_pass_test_verbatim(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check = "Export a note and open the zip to see its text (req: export, proof: zip-contents)."
+    export = f"ac-1: qa(export-notes): {check}"
+    pin = "ac-2: Pins a note (req: pin, proof: pin-test)."
+    plan = _qa_plan((Journey("export-notes"),), (QaCheck("ac-1", ("export-notes",), check),))
+    flow = QaSplitFlow(tmp_path, plan, features="export-notes", criteria=f"- {export}\n- {pin}")
+    split = (
+        "## Proposed split\n\n"
+        f"### Export\n- {export}\nDepends on: none\nEstimate: 150\n\n"
+        f"### Pin\n- {pin}\nDepends on: none\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split)) == "auto-split"
+    assert "qa-unowned" not in capsys.readouterr().err
+    (_, exported, _), (_, pinned, _) = flow.actions.issues.values()
+    for body, criterion in ((exported, export), (pinned, pin)):
+        assert f"- {criterion}" in body.splitlines()
+        assert parse_intake(body, ()).depends_on == "none"
+    assert parse_intake(exported, ()).journeys == plan.journeys
+    assert required(exported) == (Required("ac-1", "qa", ("export-notes",)),)
+    assert required(pinned) == (Required("ac-2", "review"),)
+    assert claims_from_child("export", exported) == (Claim("export", "export", ("zip-contents",), "ac-1"),)
+    assert claims_from_child("pin", pinned) == (Claim("pin", "pin", ("pin-test",), "ac-2"),)
 
 
 def test_qa_unowned_split_repeating_check_without_tag_files_nothing(
@@ -1584,10 +1616,42 @@ def _two_part_plan(first: str, second: str) -> str:
     )
 
 
+@pytest.mark.parametrize("touches", ["", "Touches: lib/dispatch/\n"], ids=["no-paths", "scoped-paths"])
+def test_high_risk_split_children_carry_parent_conflicts(tmp_path: Path, touches: str) -> None:
+    from tests.test_split_child_risk import HIGH_BODY, IMPL_SPLIT_PLAN, RiskSplitFlow
+
+    parent = "Conflicts with: #41, other/repo#7\n" + touches + HIGH_BODY
+    flow = RiskSplitFlow(tmp_path, issue_body=parent)
+    assert flow.plan("500", "ac=met", estimated(300, IMPL_SPLIT_PLAN)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    for number, part, path in zip((300, 301), split_parts(IMPL_SPLIT_PLAN), ("qa.py", "plan.py"), strict=True):
+        _, body, labels = flow.actions.issues[number]
+        gates = parse_gate_lines(body, "owner/repo")
+        assert gates.conflicts_with == {github_ref("owner/repo", 41), github_ref("other/repo", 7)}
+        assert gates.touches == ({f"lib/dispatch/{path}"} if touches else set())
+        assert gates.blocked_by == (set() if number == 300 else {github_ref("owner/repo", 300)})
+        child = parse_intake(body, labels)
+        assert child.risk == "high"
+        assert child.criteria == part.criteria
+
+
+def test_split_drops_parent_own_issue_and_pr_from_conflicts(tmp_path: Path) -> None:
+    parent = "Conflicts with: #1117, Owner/Repo#42, other/repo#42, #500, https://github.com/Other/Repo/issues/1117\n"
+    flow = DesignSplitFlow(tmp_path, issue_body=parent)
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    for _, body, _ in flow.actions.issues.values():
+        assert parse_gate_lines(body, "owner/repo").conflicts_with == {
+            github_ref("owner/repo", 500),
+            github_ref("other/repo", 42),
+            github_ref("other/repo", 1117),
+        }
+
+
 def test_validation_and_filing_render_the_same_child_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    flow = DesignSplitFlow(tmp_path, issue_body=PARENT_4874)
+    flow = DesignSplitFlow(tmp_path, issue_body="Conflicts with: #41\n" + PARENT_4874)
     flow.actions = RecordingActions()
     flow.dispatcher.review_actions = flow.actions
     render = dispatch_plan._render_split_child
@@ -1603,28 +1667,42 @@ def test_validation_and_filing_render_the_same_child_contract(
     plan = SPLIT_4874_WITH_PATHS + "Goal: Restore the fixture.\n"
     assert flow.plan("500", "ac=met", estimated(440, plan)) == "auto-split"
     first, second = (body for _, body, _ in flow.actions.issues.values())
+    assert all("Conflicts with: #41\n" in body for body in (first, second))
     assert parse_intake(second, ()).goal == ("Restore the fixture.",)
     assert "Depends on: #300\n" in second
     assert rendered == {first, second.replace("Depends on: #300\n", "Depends on: #9999999\n")}
 
 
-@pytest.mark.parametrize("field", ["Ship both halves.", "Other changes.", "lib/a.py"])
+@pytest.mark.parametrize(
+    ("field", "replacement", "defect"),
+    [
+        ("Ship both halves.", "Ship one half.", "goal"),
+        ("Other changes.", "All changes.", "out of scope"),
+        ("lib/a.py", "lib/b.py", "write paths"),
+        ("#41", "#99", "conflicts"),
+    ],
+)
 def test_changed_child_contract_parks_before_filing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], field: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    field: str,
+    replacement: str,
+    defect: str,
 ) -> None:
-    parent = "Touches: lib/\n\n## Goal\nShip both halves.\n\n## Out of scope\n- Other changes.\n"
+    parent = "Conflicts with: #41\nTouches: lib/\n\n## Goal\nShip both halves.\n\n## Out of scope\n- Other changes.\n"
     flow = DesignSplitFlow(tmp_path, issue_body=parent)
     plan = _two_part_plan("- ac-1: Write A.\nTouches: lib/a.py", "- ac-2: Write B.\nTouches: lib/b.py")
     render = dispatch_plan._render_split_child
 
     def changed(*args, **kwargs):
         title, body = render(*args, **kwargs)
-        return title, body.replace(field, "lib/b.py")
+        return title, body.replace(field, replacement)
 
     monkeypatch.setattr(dispatch_plan, "_render_split_child", changed)
     assert flow.plan("500", "ac=met", estimated(300, plan)) == "waiting-max-size"
     assert flow.actions.issues == {}
-    assert "contract-mismatch" in capsys.readouterr().err
+    assert f"contract-mismatch: {defect}" in capsys.readouterr().err
 
 
 def test_legacy_parent_without_touches_goal_or_exclusions_renders_unchanged_child(tmp_path: Path) -> None:
@@ -1758,6 +1836,44 @@ def _no_tracker_writes(flow: DesignSplitFlow) -> None:
     assert size_wakes(flow) == []
 
 
+def test_chain_split_gives_prerequisites_their_own_proof_and_the_checker_the_full_pair(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schema = "ac-1: lib/pair/schema.py rejects incomplete records in test_schema_rejects_unpaired (req: pair)."
+    refusal = "ac-1: lib/pair/refusal.py builds a refusal from a record in test_refusal_shape (req: pair)."
+    pair = "ac-1: lib/pair/check.py passes the end-to-end pair check (req: pair, proof: pair-e2e)."
+    parent = f"Risk: high\nPlan first: yes\nDepends on: none\n\n## Acceptance criteria\n- {pair}\n"
+    split = (
+        "## Proposed split\n\n"
+        f"### Schema\n- {schema}\nDepends on: none\nEstimate: 100\n\n"
+        f"### Refusal builder\n- {refusal}\nDepends on: part 1\nEstimate: 100\n\n"
+        f"### Pair checker\n- {pair}\nDepends on: part 1, 2\nEstimate: 100\n"
+    )
+    dropped = _mapped_flow(tmp_path / "dropped", parent)
+    missing = split.replace(", proof: pair-e2e", "")
+    assert dropped.plan("500", "ac=met", estimated(300, missing)) == "queued-plan-gap"
+    assert "requirement-lost: pair (proof dropped: pair-e2e)" in capsys.readouterr().err
+    _no_tracker_writes(dropped)
+
+    flow = _mapped_flow(tmp_path / "complete", parent)
+    assert flow.plan("500", "ac=met", estimated(300, split)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301, 302]
+    for number, criterion, depends, proofs in (
+        (300, schema, "none", ()),
+        (301, refusal, "#300", ()),
+        (302, pair, "#300, #301", ("pair-e2e",)),
+    ):
+        title, body, _ = flow.actions.issues[number]
+        child = parse_intake(body, ())
+        assert child.criteria == (criterion,)
+        assert child.depends_on == depends
+        assert child.risk == "high"
+        assert required(body) == (Required("ac-1", "review"),)
+        assert claims_from_child(title, body) == (Claim(title, "pair", proofs, "ac-1"),)
+        assert ("pair-e2e" in body) == (number == 302)
+        assert ("end-to-end pair check" in body) == (number == 302)
+
+
 def test_mapped_split_missing_requirement_is_corrected_then_files_once(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1874,12 +1990,69 @@ def test_legacy_unmapped_split_keeps_existing_outcomes(tmp_path: Path, plan: str
     assert list(flow.actions.issues) == [300, 301]
 
 
+def _lineage_rows(flow: DesignSplitFlow) -> list[tuple[str, int, int, int]]:
+    with flow.queue.connect() as connection:
+        rows = connection.execute(
+            "SELECT repo, child_issue, parent_issue, parent_pr FROM split_lineage ORDER BY repo, child_issue"
+        )
+        return [tuple(row) for row in rows]
+
+
+def test_auto_split_records_trusted_lineage(tmp_path: Path) -> None:
+    flow = _mapped_flow(tmp_path)
+    assert flow.plan("500", "ac=met", estimated(300, MAPPED_SPLIT)) == "auto-split"
+    assert _lineage_rows(flow) == [("owner/repo", 300, 1117, 42), ("owner/repo", 301, 1117, 42)]
+    with flow.queue.connect() as connection:
+        assert dispatch_plan.read_split_ancestors(connection, "owner/repo", 301) == (
+            dispatch_plan.SplitAncestor(1117, 42),
+        )
+
+
+def test_nested_split_ancestors_stay_in_the_same_repo(tmp_path: Path) -> None:
+    flow = _mapped_flow(tmp_path)
+    assert flow.plan("500", "ac=met", estimated(300, MAPPED_SPLIT)) == "auto-split"
+    with flow.queue.connect() as connection:
+        connection.executemany(
+            "INSERT INTO split_lineage (repo, child_issue, parent_issue, parent_pr) VALUES (?, ?, ?, ?)",
+            [("owner/repo", 401, 301, 350), ("other/repo", 301, 99, 100)],
+        )
+        assert dispatch_plan.read_split_ancestors(connection, "Owner/Repo", 401) == (
+            dispatch_plan.SplitAncestor(301, 350),
+            dispatch_plan.SplitAncestor(1117, 42),
+        )
+        assert dispatch_plan.read_split_ancestors(connection, "other/repo", 301) == (
+            dispatch_plan.SplitAncestor(99, 100),
+        )
+        assert dispatch_plan.read_split_ancestors(connection, "other/repo", 401) == ()
+
+
+def test_read_split_ancestors_without_table_is_empty() -> None:
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute("PRAGMA query_only = ON")
+        assert dispatch_plan.read_split_ancestors(connection, "owner/repo", 301) == ()
+
+
+def test_split_replay_ignores_edited_split_from_prose(tmp_path: Path) -> None:
+    flow = _mapped_flow(tmp_path)
+    flow.actions.crash_after_create = True
+    with pytest.raises(SystemExit, match="crash after the issue was created"):
+        flow.plan("500", "ac=met", estimated(300, MAPPED_SPLIT))
+    title, body, labels = flow.actions.issues[300]
+    assert "Split from #1117" in body
+    flow.actions.issues[300] = title, body.replace("Split from #1117", "Split from #9"), labels
+    flow.actions.crash_after_create = False
+    flow.poll()
+    assert flow.actions.creates == 2
+    assert _lineage_rows(flow) == [("owner/repo", 300, 1117, 42), ("owner/repo", 301, 1117, 42)]
+
+
 def test_mapped_split_partial_filing_does_not_duplicate_children(tmp_path: Path) -> None:
     flow = _mapped_flow(tmp_path, fail_at=2)
 
     assert flow.plan("500", "ac=met", estimated(300, MAPPED_SPLIT)) == "auto-split"
     assert list(flow.actions.issues) == [300]
     assert flow.state()["workflow_state"] == "plan-check"
+    assert _lineage_rows(flow) == [("owner/repo", 300, 1117, 42)]
 
     flow.poll()
     assert list(flow.actions.issues) == [300, 301]
@@ -1887,6 +2060,7 @@ def test_mapped_split_partial_filing_does_not_duplicate_children(tmp_path: Path)
     flow.poll()
     assert flow.actions.creates == 2
     assert len(flow.links()) == 1
+    assert _lineage_rows(flow) == [("owner/repo", 300, 1117, 42), ("owner/repo", 301, 1117, 42)]
 
 
 PRIORITY_TIERS = ("priority:p0", "priority:p1", "priority:p2", "priority:p3")

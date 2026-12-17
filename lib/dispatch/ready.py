@@ -376,19 +376,16 @@ class ReadyMixin:
         result = gate_red or ticket.ci.get(head) or ticket.ci.get(reported_head)
         pending = result is None or result.status == "pending"
         covering = self._red_ci_approval_covering(ticket, head)
-        if (
-            pending
-            and (result is None or not result.reported)
-            and ticket.mergeable_state == "dirty"
-            and not self._queue_owns_base_updates(ticket.repo, ticket.ticket_id)
-        ):
-            return False, self._queue_base_update(
+        if self._needs_conflict_base_update(ticket, head, result):
+            outcome = self._queue_base_update(
                 ticket,
                 comment,
                 head,
                 review_round,
                 workflow_state=state if state in FIX_REPLAY_STATES else "fixing",
+                wait_outcome="approved-ci-pending" if covering is not None else "ci-pending",
             )
+            return outcome == "stuck-base-update-failed-2", outcome
         proof_rows: tuple[CheckRow, ...] | None = None
         if gate_red is None and covering is None:
             proved = self._main_fix_proof(ticket, head, result)
@@ -666,6 +663,7 @@ class ReadyMixin:
             )
             and ticket.pr_base is not None
             and ticket.no_ci_base is None
+            and ticket.mergeable_state != "dirty"
             and self._review_context(ticket)[0] not in INACTIVE_CI_STATES
             and handoff is not None
         )
@@ -923,6 +921,7 @@ class ReadyMixin:
             or fresh.merged
             or fresh.pr_base is None
             or fresh.no_ci_base is not None
+            or fresh.mergeable_state == "dirty"
             or action_pull_number(fresh) is None
             or action_pull_number(fresh) != action_pull_number(ticket)
             or _matching_head(head, fresh.current_head) is None

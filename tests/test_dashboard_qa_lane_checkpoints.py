@@ -54,7 +54,7 @@ def test_feed_picks_the_view(tmp_path: Path) -> None:
     assert cloud["range"] is None and cloud.get("ticks") is None and cloud.get("stage") is None
     assert "LIVE" not in cloud["view"] and "Scrubbing" not in cloud["view"]
     assert cloud["heading"] == "2 of 4 scenarios checked1 failed"
-    assert [row[-1] for row in cloud["rows"]] == ["verified", "failed", "checking", "waiting"]
+    assert [row[-1] for row in cloud["rows"]] == ["verified", "failed", "waiting", "waiting"]
 
 
 @needs_node
@@ -133,17 +133,38 @@ def test_checkpoints_fill_in_live_and_the_newest_is_selected(tmp_path: Path) -> 
     assert [(row[0], row[2], row[-1]) for row in two["rows"]] == [
         ("qa-1", "Pressed Next on page 1.screenshot · 4m 00s ago", "verified"),
         ("qa-2", "Next stayed enabled on page 3.screenshot · 40s ago", "failed"),
-        ("qa-3", "started 40s ago", "checking"),
+        ("qa-3", "", "waiting"),
         ("qa-4", "", "waiting"),
     ]
+    assert "RUNNING" in two["view"]
     assert two["selected"] == "qa-2"
     assert "qa-2 · after it ran40s ago" in two["view"]
     assert two["asks"][-1] == FRAMES + "000005.jpg"
     assert "shouldOn the last page, Next is disabled" in two["view"]
     assert "video, trace, test outputwhen the lane reports" in two["view"]
     assert three["heading"] == "3 of 4 scenarios checked1 failed"
-    assert [row[-1] for row in three["rows"]] == ["verified", "failed", "verified", "checking"]
+    assert [row[-1] for row in three["rows"]] == ["verified", "failed", "verified", "waiting"]
+    assert three["rows"][3][2] == ""
     assert three["selected"] == "qa-3" and three["asks"][-1] == FRAMES + "000008.jpg"
+
+
+@needs_node
+def test_out_of_order_and_duplicate_checkpoints_leave_other_targets_waiting(tmp_path: Path) -> None:
+    lane = {**CLOUD, "scenarios": ["qa-1", "qa-3", "qa-4"]}
+    actions = [LOOK] + _ran(1, "s-4", "verified", "Last target.", 60) + [LOOK]
+    actions += _ran(4, "s-1", "failed", "First target.", 30) + [LOOK]
+    actions += _ran(7, "s-4", "verified", "Last target.", 60) + [LOOK]
+    empty, last, both, duplicate = _lane(tmp_path, actions, detail={**RUNNING, "lanes": [lane]})
+    assert [row[2:] for row in empty["rows"]] == [["", "waiting"]] * 3
+    assert last["heading"] == "1 of 3 scenarios checked"
+    assert [row[2:] for row in last["rows"][:2]] == [["", "waiting"]] * 2
+    assert last["selected"] == "qa-4"
+    for view in (both, duplicate):
+        assert view["heading"] == "2 of 3 scenarios checked1 failed"
+        assert [(row[0], row[-1]) for row in view["rows"]] == [
+            ("qa-1", "failed"), ("qa-3", "waiting"), ("qa-4", "verified"),
+        ]
+        assert view["rows"][1][2] == "" and view["selected"] == "qa-1"
 
 
 @needs_node
@@ -163,7 +184,7 @@ def test_checkpoint_without_image(tmp_path: Path) -> None:
     bare, late = _lane(tmp_path, actions, detail=LIVE)
     assert "No screenshot for this checkpoint" in bare["view"]
     assert "The page never loaded." in bare["view"] and "qa-1 · after it ran" in bare["view"]
-    assert [row[-1] for row in bare["rows"]] == ["inconclusive", "checking", "waiting", "waiting"]
+    assert [row[-1] for row in bare["rows"]] == ["inconclusive", "waiting", "waiting", "waiting"]
     assert not [url for url in bare["asks"] if "/browser/frames/" in url]
     assert "No screenshot for this checkpoint" not in late["view"] and FRAMES + "000010.jpg" in late["asks"]
 
@@ -257,5 +278,5 @@ def test_checkpoints_streamed_before_records_named_their_scenario_keep_their_scr
     assert [(row[0], row[2].startswith(f"{row[0]} note"), "screenshot · " in row[2]) for row in three["rows"][:3]] == [
         (sid, True, True) for sid in ("qa-1", "qa-2", "qa-3")
     ]
-    assert [row[-1] for row in three["rows"]] == ["verified", "failed", "verified", "checking"]
+    assert [row[-1] for row in three["rows"]] == ["verified", "failed", "verified", "waiting"]
     assert "In its own words" not in three["view"]
