@@ -37,23 +37,27 @@ if __name__ == "__main__":
 
 from lib.brief import render_qa_brief
 from lib.brief.common import fenced
-from lib.brief.qa import BOOT_WAIT_SECONDS, WORKTREE, LaneFacts, pack_ids
+from lib.brief.qa import BOOT_WAIT_SECONDS, WORKTREE, LaneFacts, _heartbeat_setup, pack_ids
 from lib.factory_md import QaLane, load_factory_md
 from lib.load import load_yaml, split_front_matter
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_storage import (
-    STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, S3Storage, check_id, links_for_lane,
+    BUNDLE_NAME, HEARTBEAT_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, Heartbeat, S3Storage,
+    check_id, links_for_lane, parse_heartbeat,
 )
 
 HANDOVER_RESERVE_SECONDS = HANDOVER_MARGIN_MINUTES * 60
 REHEARSAL_BUCKET = "qa-rehearsal"
-CLOUD_RUNNERS = ("claude-cloud", "cursor-cloud")
+CLAUDE_CLOUD = "claude-cloud"
+CLOUD_RUNNERS = (CLAUDE_CLOUD, "cursor-cloud")
 _ANCHOR_NOW = datetime(2026, 12, 16, 0, 0, 0, tzinfo=timezone.utc)
 _UNSET = object()
 _STARTUP_KEY_RE = re.compile(rf"(?:^|/){re.escape(STARTUP_DIR)}([^/]+)\.json$")
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _FULL_PHASES = ("checkout-start", "checkout", "boot", "ready", "doctor-passed")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+_LANE_UPLOAD_KEY_RE = re.compile(
+    rf"/(?:{re.escape(HEARTBEAT_DIR)}attempt-([1-9][0-9]*)\.txt|({re.escape(RESULT_NAME)}|{re.escape(BUNDLE_NAME)}))$")
 _STAGES = ("checkout", "boot", "ready", "doctor")
 _RECEIPT_OUTCOMES = {
     "boot": ("boot", ("ok", "refused")),
@@ -269,6 +273,8 @@ class FakeUploadCollector:
         self.bucket = bucket
         self._lock = Lock()
         self._observed: list[ObservedReceipt] = []
+        self._uploads: list[tuple[str, bool]] = []
+        self._heartbeats: list[Heartbeat] = []
 
     def __enter__(self):
         collector = self
@@ -288,8 +294,9 @@ class FakeUploadCollector:
                         status = 400
                     else:
                         fields, data = parsed
-                        phase = _phase_from_key(fields.get("key", ""))
-                        status = 404 if phase is None else collector._record(phase, data)
+                        key = fields.get("key", "")
+                        phase = _phase_from_key(key)
+                        status = collector._record_upload(key, data) if phase is None else collector._record(phase, data)
                 else:
                     status = 404
                 self.send_response(status)
@@ -319,6 +326,34 @@ class FakeUploadCollector:
     def observed(self) -> tuple[ObservedReceipt, ...]:
         with self._lock:
             return tuple(self._observed)
+
+    def uploads(self) -> tuple[tuple[str, bool], ...]:
+        with self._lock:
+            return tuple(self._uploads)
+
+    def heartbeats(self) -> tuple[Heartbeat, ...]:
+        with self._lock:
+            return tuple(self._heartbeats)
+
+    def _record_upload(self, key: str, data: bytes) -> int:
+        match = _LANE_UPLOAD_KEY_RE.search(key)
+        if match is None:
+            return 404
+        target = "heartbeat" if match.group(1) else match.group(2).partition(".")[0]
+        if target in self._drop:
+            accepted, status = False, 503
+        elif target == "heartbeat":
+            identity = self._identity
+            beat = None if int(match.group(1)) != identity["attempt"] else parse_heartbeat(
+                data, run_id=identity["run_id"], lane=identity["lane"], attempt=identity["attempt"])
+            accepted, status = beat is not None, 204 if beat is not None else 400
+        else:
+            accepted, status = bool(data), 204 if data else 400
+        with self._lock:
+            self._uploads.append((target, accepted))
+            if target == "heartbeat" and accepted:
+                self._heartbeats.append(beat)
+        return status
 
     def _record(self, phase: str, data: bytes) -> int:
         step, outcomes = _RECEIPT_OUTCOMES.get(phase, (phase, ("ok",)))
@@ -936,7 +971,7 @@ def _factory_lane_config() -> QaLane:
 def anchor_facts(
     collector_root: str = "https://uploads.rehearsal.invalid", *, lane_config: QaLane | None = None,
     commit: str | None = None, verify: Any = _UNSET, run_id: str | None = None,
-    lane: int | None = None, attempt: int | None = None,
+    lane: int | None = None, attempt: int | None = None, runner: str | None = None, heartbeat: bool = True,
 ) -> LaneFacts:
     from tests.regenerate_brief_snapshots import QA_FACTS
 
@@ -948,7 +983,10 @@ def anchor_facts(
     storage = S3Storage(bucket=REHEARSAL_BUCKET, region="us-east-1", endpoint=endpoint,
                         access_key_id="AKIDREHEARSAL", secret_key="rehearsal", now=lambda: _ANCHOR_NOW)
     links = links_for_lane(rid, lno, pack_ids(scenarios), 1800, storage=storage, repo=QA_FACTS.repo,
-                           scenario_ids=(s.id for s in scenarios), include_startup=True)
+                           scenario_ids=(s.id for s in scenarios), include_startup=True,
+                           attempt=att if runner == CLAUDE_CLOUD else None)
+    if not heartbeat:
+        links = replace(links, heartbeat=None)
     return replace(
         QA_FACTS, run_id=rid, lane=lno, attempt=att, commit=QA_FACTS.commit if commit is None else commit,
         scenarios=scenarios, lane_config=_factory_lane_config() if lane_config is None else lane_config,
@@ -1044,6 +1082,7 @@ _HYGIENE = {
     ),
     "pid": re.compile(r"""\bpg?id["']?\s*(?:[:=]\s*)?\d+""", re.IGNORECASE),
     "private": re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.\w+"),
+    "payload": re.compile(r"qa-heartbeat|[\"']run_id[\"']"),
 }
 
 
@@ -1106,8 +1145,24 @@ class DeliveryMode:
 
 
 @dataclass(frozen=True)
+class Variant:
+    name: str
+    runner: str
+    heartbeat: Literal["offered", "omitted-for-size", "not-offered"]
+
+
+VARIANTS = (
+    Variant("claude-heartbeat", CLAUDE_CLOUD, "offered"),
+    Variant("claude-omitted", CLAUDE_CLOUD, "omitted-for-size"),
+    Variant("cursor", "cursor-cloud", "not-offered"),
+)
+
+
+@dataclass(frozen=True)
 class TemplateSizes:
     runner: str
+    variant: str
+    heartbeat: str
     baseline_startup_bytes: int
     baseline_startup_lines: int
     baseline_startup_actions: int
@@ -1506,6 +1561,15 @@ def _rewrite_shell_block(block: str, replacements: Mapping[str, str]) -> str:
     return pattern.sub(replace_match, block)
 
 
+def _lane_replacements(
+    facts: LaneFacts, worktree: Path, swarm: Path, upload_root: str | None, bucket: str,
+) -> dict[str, str]:
+    replacements = {WORKTREE: str(worktree), f"/tmp/swarm-{facts.pr}": str(swarm)}
+    if facts.links.startup and upload_root is not None:
+        replacements[facts.links.startup[0].link.url] = f"{upload_root.rstrip('/')}/{bucket}"
+    return replacements
+
+
 def _run_shell_block(
     block: str, cwd: Path, replacements: Mapping[str, str], *, env: Mapping[str, str],
     errexit: bool = True, timeout: float = 30.0, track: Callable[[subprocess.Popen], None] = lambda proc: None,
@@ -1527,10 +1591,11 @@ def run_baseline(
     facts: LaneFacts, runner: str, clone: Path, root: Path, env: Mapping[str, str] | None = None, *,
     collector: FakeUploadCollector | None = None, collector_root: str | None = None,
     case: ComparisonCase = _SINGLE, stranger_url: str | None = None, foreign: subprocess.Popen | None = None,
+    render: Callable[[LaneFacts, str], str] = render_qa_brief,
 ) -> ArmResult:
     clone, root = clone.resolve(), root.resolve()
     run_env = _git_env(env)
-    parts = _sections(render_qa_brief(facts, runner))
+    parts = _sections(render(facts, runner))
     commit_block = _find_block(_fenced_blocks(parts["Exact commit"]), lambda b: "git worktree add" in b)
     boot_block = _find_block(_fenced_blocks(parts["Boot"]), lambda b: facts.lane_config.boot in b)
     health_blocks = _fenced_blocks(parts["Health check"])
@@ -1543,11 +1608,9 @@ def run_baseline(
 
     worktree, swarm = root / "worktree", root / "swarm"
     startup_dir = swarm / f"startup-{facts.lane}"
-    replacements = {WORKTREE: str(worktree), f"/tmp/swarm-{facts.pr}": str(swarm)}
     effective_root = collector.root if collector is not None else collector_root
-    if facts.links.startup and effective_root is not None:
-        bucket = collector.bucket if collector is not None else REHEARSAL_BUCKET
-        replacements[facts.links.startup[0].link.url] = f"{effective_root.rstrip('/')}/{bucket}"
+    replacements = _lane_replacements(facts, worktree, swarm, effective_root,
+                                      collector.bucket if collector is not None else REHEARSAL_BUCKET)
 
     start_idx = len(collector.observed()) if collector is not None else 0
 
@@ -1818,6 +1881,110 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
         return CaseParity(case_name, runner, baseline, candidate, diffs)
 
 
+HEARTBEAT_CAPABILITIES = ("helper", "delivered", "started", "startup-attempts", "upload-attempts")
+_HEARTBEAT_CONTROLS = (
+    ("matched", None, "equivalent"),
+    ("helper-loss", "helper", "not-equivalent"),
+    ("delivery-loss", "heartbeat", "not-equivalent"),
+)
+
+
+@dataclass(frozen=True)
+class HeartbeatArm:
+    covered: tuple[str, ...]
+    result_delivered: bool
+
+    @property
+    def missing(self) -> tuple[str, ...]:
+        return tuple(name for name in HEARTBEAT_CAPABILITIES if name not in self.covered)
+
+    def to_report(self) -> dict[str, Any]:
+        return {"covered": list(self.covered), "missing": list(self.missing), "result_delivered": self.result_delivered}
+
+
+def _without_heartbeat_helper(facts: LaneFacts, brief: str) -> str:
+    return brief.replace(_heartbeat_setup(facts, facts.links.heartbeat) + "\n", "", 1)
+
+
+def _heartbeat_arm(brief: str, facts: LaneFacts, collector: FakeUploadCollector) -> HeartbeatArm:
+    beats = collector.heartbeats()
+    targets = {attempt.target for beat in beats for attempt in beat.attempts}
+    facts_seen = {
+        "helper": _heartbeat_setup(facts, facts.links.heartbeat) in brief,
+        "delivered": bool(beats),
+        "started": any(beat.started for beat in beats),
+        "startup-attempts": bool(targets & set(STARTUP_PHASES)),
+        "upload-attempts": bool(targets & {"result", "bundle"}),
+    }
+    return HeartbeatArm(tuple(name for name in HEARTBEAT_CAPABILITIES if facts_seen[name]),
+                        ("result", True) in collector.uploads())
+
+
+def heartbeat_wire(
+    arm: Literal["baseline", "candidate"], *, loss: Literal["helper", "heartbeat"] | None = None,
+    work_root: Path | None = None,
+) -> HeartbeatArm:
+    from tests.regenerate_brief_snapshots import QA_FACTS
+
+    case, env = CASES["finite"], _git_env()
+    with ExitStack() as stack:
+        raw_root = stack.enter_context(tempfile.TemporaryDirectory(prefix="qa-heartbeat-")) if work_root is None else work_root
+        root = Path(raw_root).resolve()
+        clone, target = _make_disposable_repo(root, env)
+        collector = stack.enter_context(FakeUploadCollector(
+            QA_FACTS.run_id, QA_FACTS.lane, QA_FACTS.attempt, target, drop=(loss,) if loss == "heartbeat" else ()))
+        facts = anchor_facts(collector.root, lane_config=case.lane_config(_free_port()), commit=target,
+                             runner=CLAUDE_CLOUD)
+        arm_root = root / arm
+        stack.callback(_stop_launched, arm_root / "worktree")
+        if arm == "baseline":
+            render = render_qa_brief
+            if loss == "helper":
+                def render(f: LaneFacts, r: str) -> str:
+                    return _without_heartbeat_helper(f, render_qa_brief(f, r))
+            run_baseline(facts, CLAUDE_CLOUD, clone, arm_root, env, collector=collector, case=case, render=render)
+            brief = render(facts, CLAUDE_CLOUD)
+        else:
+            run_candidate(facts, CLAUDE_CLOUD, clone, arm_root, env, collector=collector, case=case)
+            brief = render_candidate_brief(facts, CLAUDE_CLOUD, spec_path=arm_root / "startup-spec.json")
+        swarm = arm_root / "swarm"
+        worker = swarm / f"worker-{facts.lane}"
+        worker.mkdir(parents=True, exist_ok=True)
+        (worker / RESULT_NAME).write_text("{}\n", encoding="utf-8")
+        handover = _find_block(_fenced_blocks(_sections(brief)["Hand-over"]), lambda b: "Hand-over complete" in b)
+        if handover is None:
+            raise ValueError("brief has no Hand-over block")
+        # The hand-over expands its state path unquoted, so it runs from the arm root with relative paths.
+        relative = _lane_replacements(facts, Path("worktree"), Path("swarm"), collector.root, collector.bucket)
+        _run_shell_block(handover, arm_root, relative, env=env, errexit=False, timeout=60)
+        return _heartbeat_arm(brief, facts, collector)
+
+
+def heartbeat_comparison(baseline: HeartbeatArm, candidate: HeartbeatArm) -> str:
+    if baseline.missing:
+        return "untested"
+    return "not-equivalent" if candidate.missing else "equivalent"
+
+
+def measure_heartbeat(runners: Sequence[str] = CLOUD_RUNNERS) -> dict[str, Any]:
+    variants = [{"variant": v.name, "runner": v.runner, "heartbeat": v.heartbeat} for v in VARIANTS if v.runner in runners]
+    if CLAUDE_CLOUD not in runners:
+        return {"status": "untested", "arms": [], "controls": [], "variants": variants}
+    baseline, candidate = heartbeat_wire("baseline"), heartbeat_wire("candidate")
+    controls = []
+    for name, loss, expected in _HEARTBEAT_CONTROLS:
+        observed = heartbeat_comparison(baseline, heartbeat_wire("baseline", loss=loss))
+        controls.append({"control": name, "expected": expected, "observed": observed, "passed": observed == expected})
+    trusted = all(control["passed"] for control in controls)
+    return {
+        "status": heartbeat_comparison(baseline, candidate) if trusted else "untested",
+        "arms": [{"variant": VARIANTS[0].name, "arm": name, **arm.to_report()}
+                 for name, arm in (("baseline", baseline), ("candidate", candidate))],
+        "controls": controls,
+        "variants": variants,
+    }
+
+
 def _lib_closure_bytes() -> int:
     probe = """
 import sys
@@ -1833,14 +2000,16 @@ print(sum(path.stat().st_size for path in files if path.is_relative_to(ROOT / "l
 def measure_sizes(runners: Sequence[str] = CLOUD_RUNNERS) -> tuple[TemplateSizes, ...]:
     from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP
 
-    facts, spec_path = anchor_facts(), Path("/tmp/qa-startup/spec.json")
+    spec_path = Path("/tmp/qa-startup/spec.json")
     urls = {phase: f"https://uploads.rehearsal.invalid/receipt/{phase}" for phase in STARTUP_PHASES}
-    spec_bytes = len(_spec_payload(facts, Path("/repo"), Path(WORKTREE), spec_path.parent, urls,
+    spec_bytes = len(_spec_payload(anchor_facts(), Path("/repo"), Path(WORKTREE), spec_path.parent, urls,
                                    _ANCHOR_NOW.timestamp() + 1800))
     lib_bytes = _lib_closure_bytes()
     bundle_bytes = spec_bytes + Path(__file__).stat().st_size + lib_bytes
     sizes = []
-    for runner in runners:
+    for variant in (v for v in VARIANTS if v.runner in runners):
+        runner = variant.runner
+        facts = anchor_facts(runner=runner, heartbeat=variant.heartbeat != "omitted-for-size")
         baseline = render_qa_brief(facts, runner)
         candidate = render_candidate_brief(facts, runner, spec_path=spec_path)
         base_startup = baseline[baseline.index("## Exact commit\n"):baseline.index("\n\n## Driving\n")]
@@ -1858,7 +2027,7 @@ def measure_sizes(runners: Sequence[str] = CLOUD_RUNNERS) -> tuple[TemplateSizes
             )
         )
         sizes.append(TemplateSizes(
-            runner=runner,
+            runner=runner, variant=variant.name, heartbeat=variant.heartbeat,
             baseline_startup_bytes=len(base_startup.encode()), baseline_startup_lines=len(base_startup.splitlines()),
             baseline_startup_actions=len(_fenced_blocks(base_startup)),
             baseline_boot_bytes=len(boot_block.encode()), baseline_boot_lines=len(boot_block.splitlines()),
@@ -1915,7 +2084,7 @@ _DIFF_NAMES = {
     for attr in (*_PARITY_ATTRS, "boot", "overlapped", "setup_line", "interrupted_line", "untrusted", "case")
 }
 _AGENT_FIELDS = (
-    "runner", "baseline_startup_bytes", "baseline_startup_lines", "baseline_startup_actions",
+    "runner", "variant", "heartbeat", "baseline_startup_bytes", "baseline_startup_lines", "baseline_startup_actions",
     "baseline_boot_bytes", "baseline_boot_lines", "baseline_brief_bytes",
     "candidate_startup_bytes", "candidate_startup_lines", "candidate_startup_actions", "candidate_brief_bytes",
 )
@@ -1926,7 +2095,9 @@ def _differing(row: CaseParity) -> list[str]:
     return sorted({name if name in _DIFF_NAMES else "other" for name in names})
 
 
-def redacted_report(trials: Sequence[ComparisonReport]) -> dict[str, Any]:
+def redacted_report(
+    trials: Sequence[ComparisonReport], heartbeat: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     first = trials[0]
     divergences = dict.fromkeys(
         (d["case"], d["runner"], d["attr"]) for trial in trials for d in trial.divergences
@@ -1949,7 +2120,8 @@ def redacted_report(trials: Sequence[ComparisonReport]) -> dict[str, Any]:
         ],
         "agent_facing": [{key: getattr(size, key) for key in _AGENT_FIELDS} for size in first.sizes],
         "delivery": [
-            {"runner": size.runner, "launch_cap": size.launch_cap, "lib_closure_bytes": size.lib_closure_bytes,
+            {"runner": size.runner, "variant": size.variant, "heartbeat": size.heartbeat,
+             "launch_cap": size.launch_cap, "lib_closure_bytes": size.lib_closure_bytes,
              "modes": [asdict(mode) for mode in size.delivery]}
             for size in first.sizes
         ],
@@ -1957,6 +2129,8 @@ def redacted_report(trials: Sequence[ComparisonReport]) -> dict[str, Any]:
         "risks": [asdict(risk) for risk in first.risks],
         "integration_concerns": list(first.integration_concerns),
         "size_note": first.size_note,
+        "capabilities": {"heartbeat": dict(heartbeat) if heartbeat is not None else
+                         {"status": "untested", "arms": [], "controls": [], "variants": []}},
     }
 
 
@@ -1968,6 +2142,14 @@ def render_report(report: dict[str, Any], fmt: str) -> str:
         return " ".join(f"{key}={value}" for key, value in row.items())
 
     lines = [f"recommendation: {report['recommendation']}"]
+    for name, capability in report.get("capabilities", {}).items():
+        lines.append(f"capability: {name} status={capability['status']}")
+        lines.extend(f"capability_variant: {fields(row)}" for row in capability["variants"])
+        for row in capability["arms"]:
+            lines.append(f"capability_arm: variant={row['variant']} arm={row['arm']} "
+                         f"covered={','.join(row['covered']) or 'none'} missing={','.join(row['missing']) or 'none'} "
+                         f"result_delivered={row['result_delivered']}")
+        lines.extend(f"capability_control: {fields(row)}" for row in capability["controls"])
     for case in report["cases"]:
         lines.append(f"case: {case['case']} runner={case['runner']} passed={case['passed']} parity={case['parity']}")
         for i, trial in enumerate(case["trials"], 1):
@@ -1976,7 +2158,8 @@ def render_report(report: dict[str, Any], fmt: str) -> str:
     lines.extend(f"divergence: {fields(row)}" for row in report["divergences"])
     lines.extend(f"agent_facing: {fields(row)}" for row in report["agent_facing"])
     for row in report["delivery"]:
-        lines.append(f"delivery: {row['runner']} launch_cap={row['launch_cap']} "
+        lines.append(f"delivery: {row['runner']} variant={row['variant']} heartbeat={row['heartbeat']} "
+                     f"launch_cap={row['launch_cap']} "
                      f"lib_closure_bytes={row['lib_closure_bytes']}")
         lines.extend(f"mode: {fields(mode)}" for mode in row["modes"])
     for arm, summary in report["timing"].items():
@@ -2012,7 +2195,7 @@ def main(argv=None) -> int:
     if args.command == "run":
         if args.trials < 1:
             run_parser.error("--trials must be positive")
-        redacted = redacted_report(run_trials(args.runners, args.cases, args.trials))
+        redacted = redacted_report(run_trials(args.runners, args.cases, args.trials), measure_heartbeat(args.runners))
         text = render_report(redacted, args.format) + "\n"
         raw = "\n".join(_report_strings(redacted))
         categories = sorted(set(validate_report_hygiene(text)) | set(validate_report_hygiene(raw)))
