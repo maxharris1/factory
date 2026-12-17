@@ -58,6 +58,15 @@ MANIFEST_CAP = 2 * 1024 * 1024
 NETWORK_NAME = "network.json"
 EXPLORATION_DIR = "exploration"
 _HOME_PATH = re.compile(r"(?:/home/|/Users/)\S+|/root(?![^\s/])\S*")
+_PYTEST_SUMMARY_MAX_LINE = 128
+_PYTEST_COUNT_MAX = 100_000
+_PYTEST_DURATION_MAX_SECS = 86_400
+_PYTEST_OUTCOMES = {"passed", "failed", "skipped", "error", "xfailed", "xpassed"}
+_PYTEST_LABELS = {
+    **{label: label for label in _PYTEST_OUTCOMES | {"warning", "deselected"}},
+    "errors": "error",
+    "warnings": "warning",
+}
 MAX_MEMBERS = 10_000
 _RESERVED = {RESULT_NAME, MANIFEST_NAME}
 _CHUNK = 1024 * 1024
@@ -523,18 +532,63 @@ def _scrub(unpack: Path) -> list[dict[str, str]]:
     mismatches = []
     for file in sorted(p for p in unpack.rglob("*") if p.is_file()):
         if file.name.endswith(".log") or file.name == PASS_OUTPUT:
-            _scrub_log(file)
+            _scrub_log(file, preserve_pytest_summary=file.name == PASS_OUTPUT)
         elif file.name == NETWORK_NAME and not _scrub_network(file):
             file.unlink()
             mismatches.append({"path": file.relative_to(unpack).as_posix(), "reason": "invalid network.json"})
     return mismatches
 
 
-def _scrub_log(file: Path) -> None:
+def _synthesize_pytest_summary(line: str) -> str | None:
+    end = len(line)
+    if line.endswith("\n"):
+        end -= 2 if line.endswith("\r\n") else 1
+    if not 0 < end <= _PYTEST_SUMMARY_MAX_LINE:
+        return None
+
+    totals, separator, duration = line[:end].partition(" in ")
+    outcomes: dict[str, str] = {}
+    for item in totals.split(", "):
+        match = re.fullmatch(r"(0|[1-9][0-9]{0,5}) ([a-z]{4,10})", item)
+        if not match:
+            return None
+        count = int(match[1])
+        category = _PYTEST_LABELS.get(match[2])
+        if count > _PYTEST_COUNT_MAX or category is None or category in outcomes:
+            return None
+        label = category + "s" if category in {"error", "warning"} and count != 1 else category
+        if label != match[2]:
+            return None
+        outcomes[category] = f"{count} {label}"
+    if _PYTEST_OUTCOMES.isdisjoint(outcomes):
+        return None
+
+    summary = ", ".join(outcomes.values())
+    if not separator:
+        return summary
+    match = re.fullmatch(r"(0|[1-9][0-9]{0,4})(?:\.([0-9]{1,2}))?s", duration)
+    if not match:
+        return None
+    seconds = int(match[1])
+    fraction = match[2] or ""
+    digits = int(fraction or "0")
+    if seconds > _PYTEST_DURATION_MAX_SECS or (seconds == _PYTEST_DURATION_MAX_SECS and digits):
+        return None
+    decimal = f".{digits:0{len(fraction)}d}" if fraction else ""
+    return f"{summary} in {seconds}{decimal}s"
+
+
+def _scrub_log(file: Path, *, preserve_pytest_summary: bool) -> None:
     fd, scrubbed = tempfile.mkstemp(dir=file.parent)
-    with open(file, encoding="utf-8", errors="replace") as source, open(fd, "w", encoding="utf-8") as out:
+    with (
+        open(file, encoding="utf-8", errors="replace", newline="") as source,
+        open(fd, "w", encoding="utf-8", newline="\n") as out,
+    ):
+        at_line_start = True
         for line in source:
-            out.write(_HOME_PATH.sub("<home>", scrub_detail(line)) + "\n")
+            summary = _synthesize_pytest_summary(line) if preserve_pytest_summary and at_line_start else None
+            at_line_start = line.endswith("\n")
+            out.write((summary or _HOME_PATH.sub("<home>", scrub_detail(line))) + "\n")
     os.replace(scrubbed, file)
 
 

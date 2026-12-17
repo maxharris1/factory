@@ -599,7 +599,7 @@ factory:
   verify-factory/features/dashboard-inbox-repos.md: 9386ea1da82f605ba04ba889663b851d91b272feb6071fac6b4928d0dc47441e
   verify-factory/features/dashboard-mission-control.md: d74e6a5b8dc584ea6792c86b6840c3db1143a6ffe91adcbc7593ff1e66fdfdb3
   verify-factory/features/dashboard-qa-lane.md: 541be730290d1ee94feb957bb4fd109370abceeccb8c83a8ad3aaadc9bdb77d8
-  verify-factory/features/dashboard-qa-run.md: 66fa2a6e042d3d953c5e841b0382a549b439d3f83f1510dfed5c93ce55d06c99
+  verify-factory/features/dashboard-qa-run.md: 720e45ec0480aa4146f0c031e4c3b3a2010a69f2cafd56499d0fb61fd4773820
   verify-factory/features/dashboard-ticket-run.md: f461b49308eec26c4f42f96cc41569a5a2b25ecfbf39acad57bf3a5cb507d55b
   verify-factory/features/dashboard-tickets-tree.md: ec2f510ec6e01e341914e3fde4094de0d69883ede088d2617e13875b263167c9
 kit:

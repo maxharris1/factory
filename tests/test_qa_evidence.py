@@ -543,18 +543,131 @@ def test_pass_output_with_bad_utf8_or_no_bytes_is_stored(root: Path, raw: bytes,
     assert (_lane_dir(root) / "qa-1" / PASS_OUTPUT).read_text() == expected
 
 
-def test_scrubbed_pass_output_is_not_a_mismatch(root: Path) -> None:
-    path = f"qa-1/{PASS_OUTPUT}"
-    artifacts = [{"path": path, "sha256": _sha(HOME_TOKEN_TEXT), "size": len(HOME_TOKEN_TEXT)}]
+MAX_PYTEST_SUMMARY = (
+    "100000 passed, 100000 failed, 100000 skipped, 100000 errors, 100000 xfailed, "
+    "100000 xpassed, 100000 warnings, 2 deselected in 0s"
+)
 
-    returned = _collect(root, _storage(_result(artifacts=artifacts), _bundle(_file(path, HOME_TOKEN_TEXT))))
+
+@pytest.mark.parametrize(
+    "summary,status",
+    [
+        ("2 passed, 1 failed", "pass"),
+        ("2 passed in 3.47s", "fail"),
+        ("1 failed, 2 passed, 3 skipped, 1 error, 2 warnings in 0.05s", "pass"),
+        ("0 passed, 2 errors, 1 xfailed, 3 xpassed, 1 warning, 4 deselected in 1.5s", "pass"),
+        ("100000 passed in 86400.00s", "pass"),
+        (MAX_PYTEST_SUMMARY, "pass"),
+    ],
+)
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b""], ids=["lf", "crlf", "eof"])
+def test_pytest_summary_preserves_counts_without_changing_status(
+    root: Path, summary: str, status: str, ending: bytes
+) -> None:
+    path = f"qa-1/{PASS_OUTPUT}"
+    upload = summary.encode() + ending
+    result = _result(status=status)
+    returned = _collect(root, _storage(result, _bundle(_file(path, upload))))
+
+    assert returned == {**result, "mismatches": []}
+    assert (_lane_dir(root) / path).read_bytes() == summary.encode() + b"\n"
+
+
+def test_pytest_summary_rejects_incomplete_or_ambiguous_lines(root: Path) -> None:
+    invalid = [
+        "1 passed, 2 passed", "2 passed, 1 error, 2 errors", "2 passed, 1 warning, 2 warnings",
+        "2 passed, 2 error", "2 passed, 1 errors", "2 passed, 0 warning", "2 passed, 1 warnings",
+        "02 passed", "-2 passed", "2.0 passed", "２ passed", "2\tpassed", " 2 passed", "2 passed ",
+        "2 passed,1 failed", "2 passed, ", "2 passed, 1 custom", "2 passed, 1 failed (extra)",
+        "2 passed in 3.475s", "2 passed in 01.2s", "2 passed in 1s in 2s", "2 passed in 3.47s (0:00:03)",
+        "2 warnings in 0.10s", "2 deselected", "100001 passed, 1 failed", "4111111111111111 passed",
+        "2 passed in 86401.00s", "2 passed in 86400.01s",
+        MAX_PYTEST_SUMMARY.replace("2 deselected", "20 deselected"),
+        "tests/test_a.py: 2 passed, 1 failed", "==== 2 passed, 1 failed ====", "2 passed, 1 failed exit=1",
+        "2 passed, 1 failed /home/alice/file", "2 passed " + CAPABILITY, "2 passed\x00",
+        "2 passed token=ghp_ABCDEFGHIJK", "2 passed, 1 failedAPI_KEY=private", "password=private 2 passed",
+    ]
+    raw = ("\n".join(invalid) + "\n").encode() + b"2 passed, 1 failed\xff\n"
+    path = f"qa-1/{PASS_OUTPUT}"
+    _collect(root, _storage(_result(), _bundle(_file(path, raw))))
+
+    expected = [scrub_detail(line) for line in raw.decode(errors="replace").splitlines()]
+    assert (_lane_dir(root) / path).read_text().splitlines() == expected
+
+
+def test_pytest_summary_only_on_complete_pass_output_lines(root: Path) -> None:
+    path = f"qa-1/{PASS_OUTPUT}"
+    raw = (
+        b"token=private\r2 passed, 1 failed\n"
+        b"2 passed, 1 failed\rsecret=private\n"
+        b"/Users/alice/out.txt 2 passed\r\n"
+        b"2 passed, 1 failed\r\n"
+        b"API_KEY=private\n"
+        + SIGNED_LOG_LINE.encode() + b"\n" + HOME_TOKEN_TEXT
+    )
+    bundle = _bundle(_file(path, raw), _file("logs/app.log", raw))
+    _collect(root, _storage(_result(), bundle))
+
+    fallback = (
+        b"<credential omitted>\n2 <credential omitted>\n"
+        b"2 <credential omitted>\n<credential omitted>\n"
+        b"<home> 2 <credential omitted>\n"
+    )
+    tail = b"<credential omitted>\nGET <url> failed\nsaw <home> and <secret> ok\n"
+    lane = _lane_dir(root)
+    assert (lane / "logs/app.log").read_bytes() == fallback + b"2 <credential omitted>\n" + tail
+    assert (lane / path).read_bytes() == fallback + b"2 passed, 1 failed\n" + tail
+
+
+@pytest.mark.parametrize(
+    "upload,expected",
+    [
+        (HOME_TOKEN_TEXT, b"saw <home> and <secret> ok\n"),
+        (b"2 passed, 1 failed\n", b"2 passed, 1 failed\n"),
+        (b"2 passed, 1 failed\r\n", b"2 passed, 1 failed\n"),
+        (b"2 passed, 1 failed", b"2 passed, 1 failed\n"),
+        (b"secret=private\n2 passed, 1 failed\n", b"<credential omitted>\n2 passed, 1 failed\n"),
+    ],
+)
+def test_scrubbed_pass_output_is_not_a_mismatch(root: Path, upload: bytes, expected: bytes) -> None:
+    path = f"qa-1/{PASS_OUTPUT}"
+    artifacts = [{"path": path, "sha256": _sha(upload), "size": len(upload)}]
+
+    returned = _collect(root, _storage(_result(artifacts=artifacts), _bundle(_file(path, upload))))
 
     assert returned is not None and returned["mismatches"] == []
-    manifest = json.loads((_lane_dir(root) / "manifest.json").read_text())
+    lane = _lane_dir(root)
+    assert json.loads((lane / RESULT_NAME).read_bytes())["artifacts"] == artifacts
+    manifest = json.loads((lane / "manifest.json").read_bytes())
     assert manifest["mismatches"] == []
+    stored = (lane / path).read_bytes()
+    assert stored == expected
     entry = next(f for f in manifest["files"] if f["path"] == path)
-    stored = (_lane_dir(root) / path).read_bytes()
-    assert entry["sha256"] == _sha(stored) != _sha(HOME_TOKEN_TEXT)
+    assert (entry["sha256"], entry["size"]) == (_sha(stored), len(stored))
+    if upload != expected:
+        assert entry["sha256"] != artifacts[0]["sha256"]
+
+
+@pytest.mark.parametrize("wrong_fields", [("size",), ("sha256",), ("size", "sha256")])
+def test_tampered_pass_output_checked_before_scrubbing(root: Path, wrong_fields: tuple[str, ...]) -> None:
+    path = f"qa-1/{PASS_OUTPUT}"
+    upload = b"2 passed, 1 failed\r\n"
+    expected = b"2 passed, 1 failed\n"
+    artifact = {
+        "path": path,
+        "size": len(expected if "size" in wrong_fields else upload),
+        "sha256": _sha(expected if "sha256" in wrong_fields else upload),
+    }
+    returned = _collect(root, _storage(_result(artifacts=[artifact]), _bundle(_file(path, upload))))
+
+    mismatches = [{"path": path, "reason": field} for field in wrong_fields]
+    assert isinstance(returned, dict) and returned["mismatches"] == mismatches
+    lane = _lane_dir(root)
+    manifest = json.loads((lane / "manifest.json").read_bytes())
+    assert manifest["mismatches"] == mismatches
+    stored = (lane / path).read_bytes()
+    assert stored == expected
+    assert {"path": path, "sha256": _sha(stored), "size": len(stored)} in manifest["files"]
 
 
 def test_other_scenario_files_are_stored_byte_identical(root: Path) -> None:

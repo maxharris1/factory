@@ -578,3 +578,37 @@ def test_needs_you_checkpoint_has_an_orange_outline(tmp_path: Path) -> None:
         _ready(chrome, "!!document.querySelector('.qa-left .qc-shot img')")
         seen = _checkpoint_head(chrome)
     assert seen["selected"][0] == "qa-1" and seen["shot"] == AMBER + " 0px 0px 0px 1px", seen
+
+
+RUN_LINE = r"""
+(() => {
+  const view = document.getElementById('tk-view'), line = view.querySelector('.tk-run'), css = getComputedStyle(line);
+  const next = [...view.querySelectorAll('*')].find(n => n.checkVisibility() && !line.contains(n) &&
+      (line.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING));
+  const kids = [...line.children].map(n => n.getBoundingClientRect());
+  return {parent: line.parentNode === view, display: css.display, gap: css.columnGap, font: css.fontSize,
+          family: css.fontFamily, below: Math.round(next.getBoundingClientRect().top - line.getBoundingClientRect().bottom),
+          viewGap: getComputedStyle(view).rowGap, kidGaps: kids.slice(1).filter((r, i) => r.top === kids[i].top)
+            .map(r => Math.round(r.left - kids[kids.indexOf(r) - 1].right))};
+})()
+"""
+
+
+@pytest.mark.parametrize("width,height", [(1280, 900), (390, 844)])
+def test_embedded_lane_keeps_the_run_line_layout(tmp_path: Path, width: int, height: int) -> None:
+    seen = {}
+    for name, lanes, ready in (("summary", [], "!!document.querySelector('#tk-view .tk-run')"),
+                               ("embedded", [CLOUD], "!!document.querySelector('#tk-view .tk-run') && "
+                                                     "!!document.querySelector('#tk-view .ql-lanes')")):
+        with _lane_page(tmp_path / name, width, height, {**RUNNING, "lanes": lanes}, _checkpoint_records(),
+                        hash=RUN) as chrome:
+            _ready(chrome, ready)
+            seen[name] = chrome.run(RUN_LINE)
+    summary, embedded = seen["summary"], seen["embedded"]
+    assert summary["parent"] and summary["display"] == "flex" and summary["gap"] == "8px", summary
+    assert summary["font"] == "12px" and summary["below"] > 0, summary
+    assert embedded["parent"], embedded
+    for key in ("display", "gap", "font", "family", "viewGap"):
+        assert embedded[key] == summary[key], (key, summary, embedded)
+    assert embedded["below"] == int(embedded["viewGap"].removesuffix("px")) > 0, embedded
+    assert embedded["kidGaps"] and all(g >= 8 for g in embedded["kidGaps"]), embedded

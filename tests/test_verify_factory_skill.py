@@ -1341,6 +1341,14 @@ def test_default_lane_boot_serves_the_session_drawer_sign_in_lane_on_its_own_ori
         assert default.status("/api/session") == 404
 
         assert browser.sign_in() == "signed-in"
+        verdict = next(job["verdict"] for job in visit_jobs.values() if job["action"] == "review")
+        session = browser.json("GET", "/api/session")[1]
+        connection, response = browser.request("GET", f"/api/ask?repo=maxharris1%2Ffactory&id={verdict}",
+                                               csrf=session["csrf"])
+        comment = json.loads(response.read())
+        connection.close()
+        assert response.status == 200
+        assert comment["parsed"]["verdict"] == "REVISE"
         assert browser.json("GET", f"/api/jobs/{jobs['missing']}/stream")[0] == 404
         assert browser.json("GET", f"/api/jobs/{jobs['none']}/stream")[0] == 404
         connection, response = browser.request("GET", f"/api/jobs/{jobs['live']}/stream")
