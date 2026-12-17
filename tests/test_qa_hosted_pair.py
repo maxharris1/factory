@@ -31,7 +31,8 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
 )
 from lib.qa_trial_limits import (
-    CLEAN_PAIR, NEON_PAIR, MeterObservation, StopReason, TrialLedger, TrialTarget, safe_summary, validate_preflight,
+    CLEAN_PAIR, NEON_PAIR, MeterObservation, StopReason, TrialLedger, TrialPair, TrialTarget, safe_summary,
+    validate_preflight,
 )
 from lib.qa_trial_profiles import ProfileRequest, bind_profile, claude_capabilities, cursor_capabilities
 from lib.qa_trial_profiles import ALIAS, PIN, environment_fingerprint, lane_for
@@ -1357,7 +1358,7 @@ def test_hosted_pair_doc_lists_codes():
 
 GEMINI = "gemini-trial"
 GEMINI_ENV = "gemini-workspace"
-NEON_READY = replace(READY, pair=NEON_PAIR.pair_id)
+NEON_READY = replace(READY, pair=NEON_PAIR.pair_id, providers=NEON_PAIR.providers)
 NEON_READERS = {CLAUDE: READERS[CLAUDE], GEMINI: lambda: (FRESH, SOURCES["gemini"])}
 
 
@@ -1433,6 +1434,10 @@ ATTEMPT = AttemptResult("gemini-trial-a", "lane", "a", "torn-down", "completed",
     ({"outcome": "timeout"}, False, False),
     ({"outcome": "cancelled", "reported_model": None}, False, False),
     ({"torn_down": False, "state": "shutdown-unknown"}, False, False),
+    ({"returncode": 1}, False, False),
+    ({"returncode": -9}, False, False),
+    ({"returncode": None}, False, False),
+    ({"returncode": False}, False, False),
 ])
 def test_gemini_arm_qualifies_only_pinned_neon_low(local, tmp_path, monkeypatch, change, platform, model):
     pinned = neon_profile(GEMINI_ENV)
@@ -1442,6 +1447,9 @@ def test_gemini_arm_qualifies_only_pinned_neon_low(local, tmp_path, monkeypatch,
         with pytest.raises(ValueError, match="^gemini-not-pinned$"):
             _neon(local, _gemini_arm(tmp_path, bound=bound))
     assert not any(qualify_neon_attempt(bound, ATTEMPT.agent_id, ATTEMPT).model_attributed for bound in unpinned)
+    for bound in (replace(pinned, provider=CURSOR), replace(pinned, environment_fingerprint=""),
+                  replace(pinned, environment_fingerprint="Z" * 16), replace(pinned, environment_fingerprint="a" * 17)):
+        assert not qualify_neon_attempt(bound, ATTEMPT.agent_id, ATTEMPT).platform_attributed
 
     attempt = replace(ATTEMPT, **change)
     verdict = qualify_neon_attempt(pinned, ATTEMPT.agent_id, attempt)
@@ -1549,3 +1557,50 @@ def test_ready_teardown_proof_reaches_gemini_runner(local, tmp_path, monkeypatch
     clean_readiness = _neon(local, _gemini_arm(tmp_path / "other"), READY, teardown=proof, clock=lambda: NOW)
     with pytest.raises(ValueError, match="^binding-mismatch:target$"):
         clean_readiness.launch(GEMINI, COST, local.payload)
+
+
+def test_gemini_arm_must_run_the_frozen_target_revision(local, tmp_path, monkeypatch):
+    starts = []
+    monkeypatch.setattr(LocalProcessTransport, "start", lambda self, *args: starts.append(args))
+    arm = _gemini_arm(tmp_path / "rev")
+    arm.runner.workspace = replace(arm.runner.workspace, revision="0" * 40)
+    with pytest.raises(ValueError, match="^binding-mismatch:target$"):
+        _neon(local, arm).launch(GEMINI, COST, local.payload)
+
+    arm = _gemini_arm(tmp_path / "mutated")
+    pair = _neon(local, arm)
+    workspace = arm.runner.workspace
+    for change in ({"client": tmp_path / "evil"}, {"checkout": tmp_path / "other"}, {"revision": "0" * 40},
+                   {"browser": tmp_path / "evil"}, {"origin": "http://127.0.0.1:9999/"}):
+        arm.runner.workspace = replace(workspace, **change)
+        pair._remaining.add(GEMINI)
+        with pytest.raises(ValueError, match="^binding-mismatch:arm$"):
+            pair.launch(GEMINI, COST, local.payload)
+    assert not starts
+    assert not [*(tmp_path / "rev" / "attempts").iterdir(), *(tmp_path / "mutated" / "attempts").iterdir()]
+
+
+def test_unregistered_pair_or_readiness_providers_refuse(local, tmp_path, monkeypatch):
+    now = lambda: 1000  # noqa: E731
+    for pair, readers in ((TrialPair("empty", ()), {}),
+                          (TrialPair("unk", ("unk",)), {"unk": lambda: (FRESH, LIVE)}),
+                          (TrialPair(NEON_PAIR.pair_id, (CLAUDE, CURSOR)), READERS),
+                          (SimpleNamespace(pair_id=CLEAN_PAIR.pair_id, providers=CLEAN_PAIR.providers), READERS)):
+        assert LiveMeter(readers, pair=pair, clock=now).observe() == MeterObservation(False, False)
+        with pytest.raises(ValueError, match="^pair-unknown$"):
+            HostedPairArms(local.arms, target=TARGET, readiness=READY, repo="acme/app", pair=pair)
+    assert LiveMeter(NEON_READERS, pair=NEON_PAIR, clock=now).observe() == MeterObservation(True, True)
+
+    calls = []
+    arm = _gemini_arm(tmp_path)
+    monkeypatch.setattr(arm.runner, "launch", lambda lane: calls.append(lane) or SimpleNamespace(
+        agent_id="gemini-trial-a", adopted=False))
+    lane = lane_for(arm.bound, lane_id="lane", brief="brief", repo="acme/app", base_ref=TARGET.revision,
+                    environment_name=GEMINI_ENV)
+    proof = {"recorded_at": NOW - 60, "result": _ready_result(arm.runner, lane)}
+    for providers in (READY.providers, (CLAUDE,), (GEMINI, CLAUDE)):
+        wrong = _neon(local, arm, replace(NEON_READY, providers=providers), teardown=proof, clock=lambda: NOW)
+        with pytest.raises(ValueError, match="^binding-mismatch:target$"):
+            wrong.launch(GEMINI, COST, local.payload)
+    assert not calls
+    assert _neon(local, arm, teardown=proof, clock=lambda: NOW).launch(GEMINI, COST, local.payload) == "gemini-trial-a"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import time
 from collections.abc import Callable, Mapping
@@ -21,7 +22,7 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, ArmOutcome, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
 )
 from lib.qa_trial_limits import (
-    CLEAN_PAIR, TRIAL_PROVIDERS, MeterObservation, StopReason, TrialLedger, TrialPair, TrialTarget,
+    CLEAN_PAIR, TRIAL_PAIRS, TRIAL_PROVIDERS, MeterObservation, StopReason, TrialLedger, TrialPair, TrialTarget,
 )
 from lib.qa_trial_profiles import (
     OMITTED, PIN, BoundProfile, Capabilities, ProfileRequest, ProfileVerdict, bind_profile, claude_receipt,
@@ -45,6 +46,10 @@ GEMINI = "gemini-trial"
 _TRUSTED_SOURCES = {"claude-cloud": SOURCES["claude"], "cursor-cloud": LIVE, GEMINI: SOURCES["gemini"]}
 _RUNNERS = {"claude-cloud": ClaudeCloudRunner, "cursor-cloud": CursorCloudRunner, GEMINI: GeminiTrialRunner}
 _NEON = BoundProfile(GEMINI, NEON_LOW, PIN, None, OMITTED, "")
+
+
+def _registered(pair: object) -> bool:
+    return type(pair) is TrialPair and pair in TRIAL_PAIRS.values()
 
 
 def _usable_reading(provider: str, sample: tuple[Reading, str] | None, now: float) -> bool:
@@ -73,10 +78,12 @@ class LiveMeter:
         clock: Callable[[], float] = time.time,
     ):
         self._readers = dict(readers)
-        self._providers = pair.providers
+        self._providers = pair.providers if _registered(pair) else None
         self._clock = clock
 
     def observe(self) -> MeterObservation:
+        if self._providers is None:
+            return MeterObservation(False, False)
         try:
             samples = {p: self._readers[p]() for p in self._providers}
             now = _number(self._clock())
@@ -91,8 +98,12 @@ def neon_profile(environment_name: str) -> BoundProfile:
 
 
 def qualify_neon_attempt(bound: BoundProfile, agent_id: str, attempt: AttemptResult) -> ProfileVerdict:
-    returned = attempt.outcome == "completed"
-    platform = attempt.agent_id == agent_id and attempt.torn_down and returned
+    returned = attempt.outcome == "completed" and type(attempt.returncode) is int and attempt.returncode == 0
+    platform = (
+        attempt.agent_id == agent_id and attempt.torn_down and returned and bound.provider == GEMINI
+        and isinstance(bound.environment_fingerprint, str)
+        and re.fullmatch(r"[0-9a-f]{16}", bound.environment_fingerprint) is not None
+    )
     model = (
         platform and replace(bound, environment_fingerprint="") == _NEON
         and attempt.reported_model == NEON_LOW and not attempt.refusals
@@ -183,6 +194,11 @@ def arm_binding(arm: PairArm, target: TrialTarget) -> str:
         mapped = arm.runner.config.environments.get(arm.environment_name.strip())
         if mapped is not None and not isinstance(mapped, str):
             raise ValueError("binding-mismatch:account-pool")
+    elif isinstance(arm.runner, GeminiTrialRunner) and isinstance(ws := arm.runner.workspace, TrialWorkspace):
+        mapped = (
+            str(ws.worker_root), ws.revision, ws.origin,
+            *((os.path.abspath(p), os.path.realpath(p)) for p in (ws.checkout, ws.client, ws.browser, *ws.outside)),
+        )
     data = (
         asdict(arm.bound), arm.environment_name, mapped, os.path.abspath(arm.work_root),
         os.path.realpath(arm.work_root), target.revision, target.manifest_digest,
@@ -202,6 +218,8 @@ class HostedPairArms(HostedArms):
         self, arms: Mapping[str, PairArm], *, target: TrialTarget, readiness: PairReadinessReport,
         repo: str, pair: TrialPair = CLEAN_PAIR, teardown: object = None, clock: Callable[[], float] = time.time,
     ):
+        if not _registered(pair):
+            raise ValueError("pair-unknown")
         if set(arms) != set(pair.providers):
             raise ValueError("expected one arm per trial provider")
         for provider, arm in arms.items():
@@ -249,11 +267,17 @@ class HostedPairArms(HostedArms):
         revision = self._target.revision
         if (
             not self._readiness.live_qualified or self._readiness.pair != self._pair.pair_id
+            or self._readiness.providers != self._pair.providers
             or self._readiness.revision != revision
             or work["revision"] != bytes.fromhex(revision).hex(":", 4)
             or work["fixture_digest"] != bytes.fromhex(self._readiness.fixture_digest or "").hex(":", 8)
         ):
             raise ValueError("binding-mismatch:target")
+        if provider == GEMINI:
+            if not isinstance(workspace := arm.runner.workspace, TrialWorkspace):
+                raise ValueError("binding-mismatch:work-root")
+            if workspace.revision != revision:
+                raise ValueError("binding-mismatch:target")
         canonical = _canonical(work)
         if self._payload is not None and self._payload != canonical:
             raise ValueError("binding-mismatch:payload")
