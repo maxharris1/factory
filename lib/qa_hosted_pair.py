@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -22,20 +23,24 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, ArmOutcome, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
 )
 from lib.qa_trial_limits import (
-    CLEAN_PAIR, TRIAL_PAIRS, TRIAL_PROVIDERS, MeterObservation, StopReason, TrialLedger, TrialPair, TrialTarget,
+    CLEAN_PAIR, NEON_PAIR, TRIAL_PAIRS, TRIAL_PROVIDERS, MeterObservation, PairBudgetApproval, PairOptIn,
+    PairStopCapability, PreflightAuthorization, StopReason, TrialLedger, TrialPair, TrialTarget, check_launch_budget,
+    validate_preflight,
 )
 from lib.qa_trial_profiles import (
     OMITTED, PIN, BoundProfile, Capabilities, ProfileRequest, ProfileVerdict, bind_profile, claude_receipt,
     cursor_receipt, environment_fingerprint, lane_for, qualify_attempt,
 )
 from lib.qa_trial_readiness import (
-    DEFAULT_MAX_AGE_SECONDS, REQUIRED_BROWSER_SIGNALS, PairReadinessReport, _group_hex, _PRIVATE_PATH,
-    _UNGROUPED_HEX, assert_blinded_payload,
+    DEFAULT_MAX_AGE_SECONDS, REQUIRED_BROWSER_SIGNALS, ArmReadinessReceipt, PairReadinessReport, _group_hex,
+    _PRIVATE_PATH, _UNGROUPED_HEX, assert_blinded_payload, check_pair_readiness, render_readiness,
 )
 from lib.redact import redact
 from lib.usage_readings import CLOCK_SKEW_SECONDS, LIVE, SOURCES, Reading, _number, used_fraction
 from scripts.qa_gemini_stop_check import CASES, ISOLATION, SCHEMA_VERSION, _profile, _runtime
-from scripts.qa_trial_preflight import ArmObservation, HostedArms, PairLaunch, _canonical
+from scripts.qa_trial_preflight import (
+    ArmObservation, CanaryAssessment, HostedArms, PairLaunch, _canonical, _frozen_digest_matches, _record_fields,
+)
 
 Collector = Callable[[Runner, str], Observations | None]
 GeminiCollector = Callable[[GeminiTrialRunner, str], ArmOutcome]
@@ -111,7 +116,7 @@ def qualify_neon_attempt(bound: BoundProfile, agent_id: str, attempt: AttemptRes
     return ProfileVerdict(GEMINI, returned, platform, model, (), profile_attributed=model)
 
 
-def teardown_refusals(proof: object, *, now: float, runner: GeminiTrialRunner, lane: Lane) -> tuple[str, ...]:
+def _proof_refusals(proof: object, *, now: float) -> tuple[str, ...]:
     if not isinstance(proof, Mapping) or set(proof) != {"recorded_at", "result"}:
         return ("teardown-proof-missing",)
     recorded_at, result = _number(proof["recorded_at"]), proof["result"]
@@ -126,6 +131,13 @@ def teardown_refusals(proof: object, *, now: float, runner: GeminiTrialRunner, l
         -CLOCK_SKEW_SECONDS <= now - recorded_at <= DEFAULT_MAX_AGE_SECONDS
     ):
         return ("teardown-proof-stale",)
+    return ()
+
+
+def teardown_refusals(proof: object, *, now: float, runner: GeminiTrialRunner, lane: Lane) -> tuple[str, ...]:
+    if refused := _proof_refusals(proof, now=now):
+        return refused
+    result = proof["result"]
     workspace = runner.workspace
     if not isinstance(workspace, TrialWorkspace) or type(runner.transport) is not LocalProcessTransport:
         return ("teardown-proof-mismatch",)
@@ -136,6 +148,90 @@ def teardown_refusals(proof: object, *, now: float, runner: GeminiTrialRunner, l
     if result.get("runtime") != _runtime() or result.get("profile") != profile:
         return ("teardown-proof-mismatch",)
     return ()
+
+
+_NEON_RECORDS = {
+    "target": TrialTarget, "opt_in": PairOptIn, "approval": PairBudgetApproval, "meter": MeterObservation,
+    "stop_capability": PairStopCapability,
+}
+NEON_INPUT_UNKNOWNS = (
+    "evidence", *(f"receipt:{p}" for p in NEON_PAIR.providers), *(n.replace("_", "-") for n in _NEON_RECORDS),
+    "teardown",
+)
+
+
+def _load_neon_evidence(
+    evidence: object,
+) -> tuple[dict[str, ArmReadinessReceipt], PreflightAuthorization, object, set[str], tuple[str, ...]]:
+    errors = set()
+    if not isinstance(evidence, Mapping):
+        if evidence is not None:
+            errors.add("evidence-invalid:evidence")
+        evidence = {}
+    if set(evidence) - {"receipts", "teardown", *_NEON_RECORDS}:
+        errors.add("evidence-invalid:evidence")
+
+    raw = evidence.get("receipts", {})
+    if not isinstance(raw, Mapping):
+        errors.add("evidence-invalid:receipts")
+        raw = {}
+    elif set(raw) - set(NEON_PAIR.providers):
+        errors.add("evidence-invalid:receipts")
+
+    def load(source: Mapping[str, object], name: str, cls: type):
+        if name not in source:
+            return None
+        try:
+            return cls(**_record_fields(cls, source[name]))
+        except ValueError:
+            errors.add(f"evidence-invalid:{name}")
+            return None
+
+    receipts = {p: arm for p in NEON_PAIR.providers if (arm := load(raw, p, ArmReadinessReceipt)) is not None}
+    auth = PreflightAuthorization(**{name: load(evidence, name, cls) for name, cls in _NEON_RECORDS.items()})
+    missing = set() if evidence else {"evidence"}
+    missing.update(f"receipt:{p}" for p in NEON_PAIR.providers if p not in receipts)
+    missing.update(name.replace("_", "-") for name in _NEON_RECORDS if getattr(auth, name) is None)
+    if "teardown" not in evidence:
+        missing.add("teardown")
+    unknowns = tuple(name for name in NEON_INPUT_UNKNOWNS if name in missing)
+    return receipts, auth, evidence.get("teardown"), errors, unknowns
+
+
+def assess_neon_pair(evidence: object, *, now: float, env: Mapping[str, str]) -> CanaryAssessment:
+    receipts, auth, teardown, reasons, unknowns = _load_neon_evidence(evidence)
+    if env is None:
+        reasons.add("evidence-invalid:env")
+        env = {}
+    report = check_pair_readiness(receipts, now=now, target="live", env=env, pair=NEON_PAIR)
+    rendered = json.loads(render_readiness(report))
+    if not (rendered["capable"] and rendered["live_qualified"]):
+        reasons.add("readiness-not-qualified")
+    preflight = validate_preflight(auth, pair=NEON_PAIR)
+    reasons.update(preflight.reasons)
+    if preflight.budget is not None:
+        first, second = NEON_PAIR.providers
+        caps = preflight.budget.provider_caps
+        second_reservation = check_launch_budget(
+            preflight, provider=second, worst_case_cost=caps[second], total_reserved=caps[first],
+        )
+        reasons.update(second_reservation.reasons)
+    if auth.target is not None:
+        if not _frozen_digest_matches(auth.target.manifest_digest):
+            reasons.add("manifest-digest-not-frozen")
+        if any(arm.revision != auth.target.revision for arm in receipts.values()):
+            reasons.add("receipt-revision-mismatch")
+    if any(arm.control.control_id != "clean-dashboard" for arm in receipts.values()):
+        reasons.add("control-not-frozen-clean")
+    if "teardown" not in unknowns:
+        reasons.update(_proof_refusals(teardown, now=now))
+    return CanaryAssessment(
+        decision="go" if preflight.allowed and not reasons and not unknowns else "no-go",
+        reasons=tuple(sorted(reasons)),
+        input_unknowns=unknowns,
+        preflight_reasons=preflight.reasons,
+        readiness=rendered,
+    )
 
 
 @dataclass(frozen=True)
