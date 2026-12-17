@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from lib.qa_attribution import Check, LaneChecks, ScenarioResult, attribute_failure
+from lib.qa_attribution import Check, LaneChecks, ScenarioResult, attribute_failure, failure_match
 from lib.qa_audit import AskedScenario, Gap, LaneEvidence, audit
 
 FAILURE = ScenarioResult("s-1", "failed", "Cart stayed empty after adding a book", "product")
@@ -30,6 +30,24 @@ def test_same_failure_on_base_is_pre_existing() -> None:
     assert (result.cause, result.role, result.inconclusive) == ("pre-existing", "product-owner", False)
     assert FAILURE.observed in result.observation
     assert "base" in result.observation
+
+
+@pytest.mark.parametrize(
+    ("head", "base", "match", "cause"),
+    [
+        (FAILURE, replace(FAILURE, observed=f" {FAILURE.observed} "), "same", "pre-existing"),
+        (FAILURE, replace(FAILURE, observed="Cart never opened"), "different", "unknown"),
+        (replace(FAILURE, observed=" "), FAILURE, "incomplete", "unknown"),
+        (FAILURE, replace(FAILURE, observed=" "), "incomplete", "unknown"),
+        (FAILURE, replace(FAILURE, cause=None), "incomplete", "unknown"),
+        (replace(FAILURE, cause="drift"), FAILURE, "incomplete", "unknown"),
+        (FAILURE, replace(FAILURE, id="s-2"), "incomplete", "unknown"),
+        (replace(FAILURE, id=""), replace(FAILURE, id=""), "incomplete", "unknown"),
+    ],
+)
+def test_decide_rule_matches_attribute_failure(head, base, match, cause) -> None:
+    assert failure_match(head, base) == match
+    assert attribute_failure(replace(HEAD, app=head), replace(BASE, app=base)).cause == cause
 
 
 @pytest.mark.parametrize(

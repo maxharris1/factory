@@ -58,6 +58,7 @@ from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, rende
 from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, SQLiteJobQueue, claim_order, job_from_row
+from lib.qa_attribution import ScenarioResult, failure_match, observation_digest, scenario_result
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit, canonical_path
 from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane, valid_scratch_path
 from lib.qa_evidence import (
@@ -1137,15 +1138,38 @@ def newest(rows: Sequence[LaneRow]) -> dict[int, LaneRow]:
     return latest
 
 
-def _results(rows: Sequence[LaneRow]) -> tuple[dict[str, str], dict[str, str]]:
-    head: dict[str, str] = {}
-    base: dict[str, str] = {}
+@dataclass(frozen=True)
+class _LaneResult:
+    lane: int
+    app: ScenarioResult
+    contradictory: bool = False
+
+    @property
+    def outcome(self) -> str:
+        return "drift" if self.app.cause == "drift" else self.app.result
+
+
+def _results(rows: Sequence[LaneRow]) -> tuple[dict[str, _LaneResult], dict[str, _LaneResult]]:
+    head: dict[str, _LaneResult] = {}
+    base: dict[str, _LaneResult] = {}
     for row in rows:
         if row.state != "reported" or row.result is None:
             continue
         target = base if row.kind in _ON_BASE else head
         for item in row.result["scenarios"]:
-            target[qa_id(item["id"])] = "drift" if item.get("cause") == "drift" else item["result"]
+            key = qa_id(item["id"])
+            result = _LaneResult(row.lane_no, scenario_result(item))
+            previous = target.get(key)
+            if previous is None:
+                target[key] = result
+            elif previous.app != result.app:
+                if row.kind in _ON_BASE and result.outcome in _UNRESOLVED_BASE:
+                    target[key] = result
+                elif row.kind in _ON_BASE and previous.outcome in _UNRESOLVED_BASE:
+                    continue
+                elif "failed" in (previous.outcome, result.outcome):
+                    failure = previous if previous.outcome == "failed" else result
+                    target[key] = replace(failure, contradictory=True)
     return head, base
 
 
@@ -1155,7 +1179,7 @@ def owed_base_check(rows: Sequence[LaneRow], new: Sequence[str]) -> tuple[str, .
         return ()
     head, base = _results(list(latest))
     return tuple(
-        item for item, outcome in head.items() if outcome == "failed" and item not in base and item not in new
+        item for item, result in head.items() if result.outcome == "failed" and item not in base and item not in new
     )
 
 
@@ -1187,6 +1211,28 @@ def _unresolved_base_reason(outcome: str | None, *, unverified: bool) -> str:
     return "no base result"
 
 
+def _base_failure_finding(label: str, head: _LaneResult, base: _LaneResult) -> str:
+    match = failure_match(head.app, base.app)
+    if head.contradictory:
+        reason = "contradictory head results"
+    elif base.contradictory:
+        reason = "contradictory base results"
+    elif match == "same":
+        return f"- [follow-up] {label}: failed at the head commit and also on the base commit"
+    elif match == "different":
+        reason = (
+            f"different observations: head lane {head.lane} obs-{observation_digest(head.app.observed)}, "
+            f"base lane {base.lane} obs-{observation_digest(base.app.observed)}. Reproduce each"
+        )
+    elif not head.app.observed:
+        reason = "head observation missing"
+    elif not base.app.observed:
+        reason = "base observation missing"
+    else:
+        reason = "incomparable product failures"
+    return f"- [base-unresolved] {label}: failed at the head commit; base comparison unresolved ({reason})"
+
+
 def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
     latest = list(newest(rows).values())
     gaps: list[str] = [] if detail.ids else ["no scenarios"]
@@ -1206,7 +1252,8 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
             gaps.append(gap)
         elif row.state == "reported" and row.result is not None and row.result["status"] == "BLOCKED":
             gaps.append(f"lane {row.lane_no} ({row.kind}): reported BLOCKED")
-    head, base = _results(latest)
+    current, base = _results(latest)
+    head = {key: result.outcome for key, result in current.items()}
     gaps.extend(f"{item}: inconclusive at the head commit" for item in detail.ids if head.get(item) == "inconclusive")
     gaps.extend(f"{item}: not run at the head commit" for item in detail.ids if item not in head and item not in unverified)
     table = tuple(
@@ -1218,20 +1265,20 @@ def decide(rows: Sequence[LaneRow], detail: Detail) -> Decision:
     for item, criterion, word in table:
         if word != "Failed":
             continue
+        previous = base.get(item)
+        outcome = previous.outcome if previous else None
         if item in detail.new:
             findings.append(
                 f"- [blocking] {item} ({criterion}): failed at the head commit on a journey new in this pull request"
             )
-        elif base.get(item) == "verified":
+        elif previous and outcome == "failed":
+            findings.append(_base_failure_finding(f"{item} ({criterion})", current[item], previous))
+        elif outcome == "verified":
             findings.append(
                 f"- [blocking] {item} ({criterion}): failed at the head commit and not on the base commit"
             )
-        elif base.get(item) == "failed":
-            findings.append(
-                f"- [follow-up] {item} ({criterion}): failed at the head commit and also on the base commit"
-            )
         else:
-            reason = _unresolved_base_reason(base.get(item), unverified=item in base_unverified)
+            reason = _unresolved_base_reason(outcome, unverified=item in base_unverified)
             findings.append(
                 f"- [unresolved] {item} ({criterion}): failed at the head commit; base comparison unresolved ({reason})"
             )
