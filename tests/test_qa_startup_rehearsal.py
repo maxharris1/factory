@@ -25,8 +25,8 @@ from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP
 from scripts.qa_startup_rehearsal import (
     BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, ArmResult, CaseParity, FakeUploadCollector,
-    ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, anchor_facts,
-    build_comparison_report, compare_case, compare_stages, main,
+    ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _git_env, _parity_diffs,
+    anchor_facts, build_comparison_report, compare_case, compare_stages, main,
     render_candidate_brief, run_baseline, run_candidate_startup,
 )
 from tests.procs import alive as running
@@ -1017,3 +1017,106 @@ def test_compare_cli_reports_recommendation_and_sizes(capsys):
     no_go = build_comparison_report((divergent,), ())
     assert no_go.recommendation == "no-go"
     assert no_go.diffs == ({"case": "reuse", "runner": "claude-cloud", "diffs": ["launches: baseline=1 != candidate=2"]},)
+
+
+def test_compare_keeps_loopback_local_under_proxy_env(tmp_path, monkeypatch):
+    for var in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(var, "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("NO_PROXY", "")
+
+    for case, runner in (("long-running", "claude-cloud"), ("reuse", "cursor-cloud")):
+        parity = compare_case(case, runner)
+        assert parity.match and parity.diffs == (), parity
+        assert parity.baseline.ready and parity.candidate.ready
+        assert parity.baseline.launches == 1 and parity.candidate.launches == 1
+        assert parity.baseline.accepted_phases == FULL and parity.candidate.accepted_phases == FULL
+
+    target = make_repo(tmp_path)
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = boot_spec(tmp_path, collector, target)
+        result = run_candidate_startup(spec)
+        assert result.status == "READY" and result.posted == FULL
+        assert [r.phase for r in collector.observed() if r.accepted] == list(FULL)
+
+    merged = _git_env({"http_proxy": "http://127.0.0.1:1", "no_proxy": "internal.example", "NO_PROXY": ""})
+    assert merged["http_proxy"] == "http://127.0.0.1:1"
+    assert merged["no_proxy"] == "internal.example,127.0.0.1,localhost,::1"
+    assert merged["NO_PROXY"] == merged["no_proxy"]
+
+
+def test_comparison_report_rejects_equal_failures_and_missing_receipts():
+    failed_long = ArmResult(False, MISSING, (), 2, None, "BLOCKED failure_class=setup stage=doctor: err")
+    failed_base = ArmResult(False, MISSING, (), 2, None)
+    equal_failure = CaseParity("long-running", "claude-cloud", failed_base, failed_long, ())
+    report = build_comparison_report((equal_failure,), ())
+    assert report.recommendation == "no-go"
+    assert not report.parities[0].match and report.diffs
+    assert any("ready" in d for d in report.diffs[0]["diffs"])
+    assert any("accepted_phases" in d for d in report.diffs[0]["diffs"])
+    assert any("launches" in d for d in report.diffs[0]["diffs"])
+
+    no_receipts = ArmResult(True, MISSING, (), 1, None)
+    missing_receipts = CaseParity("exact-revision", "cursor-cloud", no_receipts, no_receipts, ())
+    report_missing = build_comparison_report((missing_receipts,), ())
+    assert report_missing.recommendation == "no-go"
+    assert any("accepted_phases" in d for d in report_missing.diffs[0]["diffs"])
+
+    wrong_head_arm = ArmResult(True, "b" * 40, FULL, 1, None)
+    head_diffs = _parity_diffs(wrong_head_arm, wrong_head_arm, case=CASES["exact-revision"], expected_head=MISSING)
+    assert any("baseline.head" in d for d in head_diffs) and any("candidate.head" in d for d in head_diffs)
+
+    wrong_stage = CaseParity(
+        "doctor-blocked", "claude-cloud",
+        ArmResult(False, MISSING, ("checkout-start", "checkout", "boot", "ready", "doctor-failed"), 2, None),
+        ArmResult(False, MISSING, ("checkout-start", "checkout", "boot", "ready", "doctor-failed"), 2, None,
+                  "BLOCKED failure_class=setup stage=boot: wrong"),
+        (),
+    )
+    assert build_comparison_report((wrong_stage,), ()).recommendation == "no-go"
+    assert build_comparison_report((), ()).recommendation == "no-go"
+
+    healthy_reuse = CaseParity(
+        "reuse", "claude-cloud",
+        ArmResult(True, MISSING, FULL, 1, None),
+        ArmResult(True, MISSING, FULL, 1, None),
+        (),
+    )
+    go = build_comparison_report((healthy_reuse,), ())
+    assert go.recommendation == "go" and go.diffs == () and go.parities[0].match
+
+
+def test_compare_case_handles_paths_with_spaces_and_shell_metacharacters(tmp_path):
+    spaced = tmp_path / "with space"
+    tricky = tmp_path / "with space 'q' $var,semi;ok"
+
+    for case, runner, root in (("finite", "cursor-cloud", spaced), ("reuse", "claude-cloud", tricky)):
+        parity = compare_case(case, runner, work_root=root)
+        assert parity.match and parity.diffs == (), parity
+        assert parity.baseline.ready and parity.candidate.ready
+        assert parity.baseline.head and len(parity.baseline.head) == 40
+        assert parity.baseline.launches == 1 and parity.candidate.launches == 1
+        assert parity.baseline.accepted_phases == FULL and parity.candidate.accepted_phases == FULL
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([spaced.name, tricky.name])
+
+
+def test_compare_cli_handles_tmpdir_with_space(tmp_path):
+    spaced_tmp = tmp_path / "tmp with space"
+    spaced_tmp.mkdir()
+    env = {**os.environ, "TMPDIR": str(spaced_tmp)}
+    env.pop("ORCH_DB", None)
+
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "compare", "--cases", "finite"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["recommendation"] == "go" and report["diffs"] == []
+    assert len(report["parities"]) == 2
+    for item in report["parities"]:
+        assert item["match"] and item["baseline"]["ready"] and item["candidate"]["ready"]
+        assert item["baseline"]["launches"] == 1 and item["baseline"]["accepted_phases"] == list(FULL)
+    assert list(tmp_path.iterdir()) == [spaced_tmp]
+    assert list(spaced_tmp.iterdir()) == []

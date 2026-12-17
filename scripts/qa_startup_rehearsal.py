@@ -26,7 +26,7 @@ from threading import Lock, Thread, current_thread, main_thread
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, Sequence
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
@@ -47,6 +47,20 @@ CLOUD_RUNNERS = ("claude-cloud", "cursor-cloud")
 _ANCHOR_NOW = datetime(2026, 12, 16, 0, 0, 0, tzinfo=timezone.utc)
 _UNSET = object()
 _STARTUP_KEY_RE = re.compile(rf"(?:^|/){re.escape(STARTUP_DIR)}([^/]+)\.json$")
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_FULL_PHASES = ("checkout-start", "checkout", "boot", "ready", "doctor-passed")
+_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _with_loopback_no_proxy(env: Mapping[str, str]) -> dict[str, str]:
+    existing = [
+        item.strip()
+        for key in ("no_proxy", "NO_PROXY")
+        for item in env.get(key, "").split(",")
+        if item.strip()
+    ]
+    merged = ",".join(dict.fromkeys((*existing, *_LOOPBACK_HOSTS)))
+    return {**env, "no_proxy": merged, "NO_PROXY": merged}
 
 
 def _text(value: object) -> bool:
@@ -309,7 +323,8 @@ def _post_receipt(spec: StartupSpec, phase: str) -> bool:
         timeout = _budget(spec)
         if timeout <= 0:
             return False
-        with urlopen(request, timeout=timeout) as response:
+        opener = build_opener(ProxyHandler({})) if urlsplit(url).hostname in _LOOPBACK_HOSTS else build_opener()
+        with opener.open(request, timeout=timeout) as response:
             return 200 <= response.status < 300
     except (OSError, HTTPException, ValueError):
         return False
@@ -666,7 +681,7 @@ def _stop_boot(run: _Run) -> None:
 def _command(run: _Run, args: list[str], *, cwd: Path) -> subprocess.CompletedProcess:
     with run.defer_sigterm():
         proc = run.cmd_proc = subprocess.Popen(
-            args, cwd=cwd, stdin=subprocess.DEVNULL,
+            args, cwd=cwd, env=_with_loopback_no_proxy(os.environ), stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", start_new_session=True,
         )
     try:
@@ -707,7 +722,7 @@ def _boot(run: _Run) -> None:
     spec, lane = run.spec, run.spec.lane
     _require_budget(spec)
     parts = urlsplit(lane.base_url)
-    loopback = parts.hostname in ("127.0.0.1", "localhost", "::1")
+    loopback = parts.hostname in _LOOPBACK_HOSTS
     owner = spec.startup_dir / "owner"
 
     def answer(pgid: int, budget: float) -> tuple[bool, bool]:
@@ -742,8 +757,8 @@ def _boot(run: _Run) -> None:
     with log_path.open("wb") as log, run.defer_sigterm():
         _require_budget(spec)
         proc = run.boot_proc = subprocess.Popen(
-            ["sh", "-c", lane.boot], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            ["sh", "-c", lane.boot], cwd=spec.worktree_dir, env=_with_loopback_no_proxy(os.environ),
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
         run.reach("boot")
     run.current_stage = "ready"
@@ -968,6 +983,11 @@ class ComparisonCase:
     boot: str = "echo $$ >> launches"
     doctor: tuple[str, ...] = ("true",)
     recover: str | None = None
+    expected_ready: bool = True
+    expected_phases: tuple[str, ...] = _FULL_PHASES
+    expected_launches: int = 1
+    expected_stranger_alive: bool | None = None
+    expected_setup_stage: str | None = None
 
     def lane_config(self, port: int) -> QaLane:
         server = f"echo $$ >> launches; exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
@@ -984,10 +1004,24 @@ CASES: Mapping[str, ComparisonCase] = MappingProxyType({
         ComparisonCase("long-running", long_running=True),
         ComparisonCase("finite", boot="echo $$ >> launches; touch built", doctor=("test -f built",)),
         ComparisonCase("reuse", long_running=True, runs=2),
-        ComparisonCase("stranger", stranger=True),
-        ComparisonCase("doctor-recovers", doctor=("test -f healed",), recover="touch healed; echo r >> recovered"),
-        ComparisonCase("doctor-blocked", doctor=("echo sick; false",), recover=None),
-        ComparisonCase("missing-revision", revision="missing"),
+        ComparisonCase(
+            "stranger", stranger=True, expected_ready=False,
+            expected_phases=("checkout-start", "checkout"), expected_launches=0,
+            expected_stranger_alive=True, expected_setup_stage="boot",
+        ),
+        ComparisonCase(
+            "doctor-recovers", doctor=("test -f healed",), recover="touch healed; echo r >> recovered",
+            expected_phases=("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed"),
+        ),
+        ComparisonCase(
+            "doctor-blocked", doctor=("echo sick; false",), recover=None, expected_ready=False,
+            expected_phases=("checkout-start", "checkout", "boot", "ready", "doctor-failed"),
+            expected_launches=2, expected_setup_stage="doctor",
+        ),
+        ComparisonCase(
+            "missing-revision", revision="missing", expected_ready=False,
+            expected_phases=("checkout-start",), expected_launches=0, expected_setup_stage="checkout",
+        ),
     )
 })
 
@@ -1008,12 +1042,12 @@ def _find_block(blocks: Sequence[str], predicate) -> str | None:
 
 
 def _git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    return {
+    return _with_loopback_no_proxy({
         **(os.environ if base_env is None else base_env),
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
         "GIT_AUTHOR_NAME": "QA", "GIT_AUTHOR_EMAIL": "qa@example.invalid",
         "GIT_COMMITTER_NAME": "QA", "GIT_COMMITTER_EMAIL": "qa@example.invalid",
-    }
+    })
 
 
 def _run_git(cwd: Path, env: Mapping[str, str], *args: str) -> str:
@@ -1094,14 +1128,31 @@ def _cleanup_owned_group(startup_dir: Path, expected_identity: str) -> None:
         owner.unlink(missing_ok=True)
 
 
+def _curl_form_file(path: str) -> str:
+    escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+    return shlex.quote(f'file=@"{escaped}"')
+
+
+def _rewrite_shell_block(block: str, replacements: Mapping[str, str]) -> str:
+    if not replacements:
+        return block
+    alternation = "|".join(re.escape(old) for old in sorted(replacements, key=len, reverse=True))
+    pattern = re.compile(rf"file=@({alternation})([^\s'\"]*)|({alternation})")
+
+    def replace_match(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return _curl_form_file(replacements[match.group(1)] + match.group(2))
+        return shlex.quote(replacements[match.group(3)])
+
+    return pattern.sub(replace_match, block)
+
+
 def _run_shell_block(
     block: str, cwd: Path, replacements: Mapping[str, str], *, env: Mapping[str, str],
     errexit: bool = True, timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
-    for old, new in replacements.items():
-        block = block.replace(old, new)
     return subprocess.run(
-        ["bash", *(["-e"] if errexit else []), "-c", block], cwd=cwd, env=env,
+        ["bash", *(["-e"] if errexit else []), "-c", _rewrite_shell_block(block, replacements)], cwd=cwd, env=env,
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
     )
 
@@ -1111,6 +1162,7 @@ def run_baseline(
     collector: FakeUploadCollector | None = None, collector_root: str | None = None,
     runs: int = 1, stranger_url: str | None = None,
 ) -> ArmResult:
+    clone, root = clone.resolve(), root.resolve()
     run_env = _git_env(env)
     parts = _sections(render_qa_brief(facts, runner))
     commit_block = _find_block(_fenced_blocks(parts["Exact commit"]), lambda b: "git worktree add" in b)
@@ -1173,6 +1225,7 @@ def run_candidate(
     facts: LaneFacts, runner: str, clone: Path, root: Path, env: Mapping[str, str] | None = None, *,
     collector: FakeUploadCollector, runs: int = 1, stranger_url: str | None = None,
 ) -> ArmResult:
+    clone, root = clone.resolve(), root.resolve()
     run_env = _git_env(env)
     root.mkdir(parents=True, exist_ok=True)
     worktree, startup_dir, spec_path = root / "worktree", root / "startup", root / "startup-spec.json"
@@ -1206,13 +1259,48 @@ def run_candidate(
     return ArmResult(ready, _git_head(worktree, run_env), accepted, _count_launches(worktree), stranger_alive, setup_line)
 
 
-def _parity_diffs(baseline: ArmResult, candidate: ArmResult) -> tuple[str, ...]:
+def _expected_diffs(
+    case: ComparisonCase, baseline: ArmResult, candidate: ArmResult, *, expected_head: str | None | object = _UNSET,
+) -> list[str]:
+    diffs: list[str] = []
+    for name, arm in (("baseline", baseline), ("candidate", candidate)):
+        if arm.ready != case.expected_ready:
+            diffs.append(f"{name}.ready: expected {case.expected_ready!r}, got {arm.ready!r}")
+        if expected_head is not _UNSET:
+            if arm.head != expected_head:
+                diffs.append(f"{name}.head: expected {expected_head!r}, got {arm.head!r}")
+        elif case.revision == "missing":
+            if arm.head is not None:
+                diffs.append(f"{name}.head: expected None, got {arm.head!r}")
+        elif not (isinstance(arm.head, str) and _SHA_RE.fullmatch(arm.head)):
+            diffs.append(f"{name}.head: expected 40-char commit SHA, got {arm.head!r}")
+        if arm.accepted_phases != case.expected_phases:
+            diffs.append(f"{name}.accepted_phases: expected {case.expected_phases!r}, got {arm.accepted_phases!r}")
+        if arm.launches != case.expected_launches:
+            diffs.append(f"{name}.launches: expected {case.expected_launches!r}, got {arm.launches!r}")
+        if arm.stranger_alive != case.expected_stranger_alive:
+            diffs.append(f"{name}.stranger_alive: expected {case.expected_stranger_alive!r}, got {arm.stranger_alive!r}")
+    if case.expected_setup_stage is not None:
+        prefix = f"BLOCKED failure_class=setup stage={case.expected_setup_stage}:"
+        if not (candidate.setup_line and candidate.setup_line.startswith(prefix)):
+            diffs.append(f"setup_line: expected prefix {prefix!r}, got {candidate.setup_line!r}")
+    elif candidate.setup_line is not None:
+        diffs.append(f"setup_line: candidate ready with unexpected setup line ({candidate.setup_line!r})")
+    return diffs
+
+
+def _parity_diffs(
+    baseline: ArmResult, candidate: ArmResult, *,
+    case: ComparisonCase | None = None, expected_head: str | None | object = _UNSET,
+) -> tuple[str, ...]:
     diffs = [
         f"{attr}: baseline={getattr(baseline, attr)!r} != candidate={getattr(candidate, attr)!r}"
         for attr in ("ready", "head", "accepted_phases", "launches", "stranger_alive")
         if getattr(baseline, attr) != getattr(candidate, attr)
     ]
-    if not candidate.ready and not (candidate.setup_line and candidate.setup_line.startswith("BLOCKED failure_class=setup ")):
+    if case is not None:
+        diffs.extend(_expected_diffs(case, baseline, candidate, expected_head=expected_head))
+    elif not candidate.ready and not (candidate.setup_line and candidate.setup_line.startswith("BLOCKED failure_class=setup ")):
         diffs.append(f"setup_line: candidate blocked without explicit setup line ({candidate.setup_line!r})")
     elif candidate.ready and candidate.setup_line is not None:
         diffs.append(f"setup_line: candidate ready with unexpected setup line ({candidate.setup_line!r})")
@@ -1227,7 +1315,8 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
     case, env = CASES[case_name], _git_env()
 
     with ExitStack() as stack:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=f"qa-compare-{case_name}-"))) if work_root is None else work_root
+        raw_root = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"qa-compare-{case_name}-")) if work_root is None else work_root
+        root = Path(raw_root).resolve()
         clone, target = _make_disposable_repo(root, env)
         commit, port = _MISSING_COMMIT if case.revision == "missing" else target, _free_port()
         lane = case.lane_config(port)
@@ -1251,7 +1340,8 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
         finally:
             _cleanup_owned_group(cand_root / "startup", identity)
 
-    return CaseParity(case_name, runner, baseline, candidate, _parity_diffs(baseline, candidate))
+    expected_head = None if case.revision == "missing" else target
+    return CaseParity(case_name, runner, baseline, candidate, _parity_diffs(baseline, candidate, case=case, expected_head=expected_head))
 
 
 def measure_sizes(runners: Sequence[str] = CLOUD_RUNNERS) -> tuple[TemplateSizes, ...]:
@@ -1272,8 +1362,17 @@ def measure_sizes(runners: Sequence[str] = CLOUD_RUNNERS) -> tuple[TemplateSizes
 
 
 def build_comparison_report(parities: Sequence[CaseParity], sizes: Sequence[TemplateSizes]) -> ComparisonReport:
-    diffs = tuple({"case": p.case, "runner": p.runner, "diffs": list(p.diffs)} for p in parities if not p.match)
-    return ComparisonReport("go" if not diffs else "no-go", tuple(parities), diffs, tuple(sizes), _INTEGRATION_CONCERNS, _SIZE_NOTE)
+    checked: list[CaseParity] = []
+    for p in parities:
+        if p.diffs:
+            checked.append(p)
+            continue
+        case = CASES.get(p.case)
+        extra = (f"case: unknown comparison case {p.case!r}",) if case is None else _parity_diffs(p.baseline, p.candidate, case=case)
+        checked.append(replace(p, diffs=extra) if extra else p)
+    diffs = tuple({"case": p.case, "runner": p.runner, "diffs": list(p.diffs)} for p in checked if not p.match)
+    recommendation: Literal["go", "no-go"] = "go" if checked and not diffs else "no-go"
+    return ComparisonReport(recommendation, tuple(checked), diffs, tuple(sizes), _INTEGRATION_CONCERNS, _SIZE_NOTE)
 
 
 def compare(runners: Sequence[str] = CLOUD_RUNNERS, cases: Sequence[str] | None = None) -> ComparisonReport:
