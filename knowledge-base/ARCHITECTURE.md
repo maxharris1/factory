@@ -148,6 +148,13 @@ Pair validation checks the recorded freshness flag because a successful run has
 already populated that directory. The [isolation tests](../tests/test_qa_trial_readiness.py)
 cover symlink aliases, repeated runs and failed reset stages.
 
+The [offline canary assessment](../scripts/qa_trial_preflight.py) checks live
+receipts for the clean dashboard against the proposed revision, frozen manifest
+and supplied operator decisions. A `go` grants no launch authority. The JSON
+calls this field `launch_permission` because the redactor treats names containing
+`auth` as credentials. The [assessment tests](../tests/test_qa_trial_preflight.py)
+check that missing inputs and facts still unknown after a `go` stay separate.
+
 The [trial ledger](../lib/qa_trial_limits.py) tracks manual trials separately
 from QA routing. If an arm ID arrives after a stop, `record_started` invalidates
 any confirmation for the pending reservation. If the caller supplies a
