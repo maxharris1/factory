@@ -794,6 +794,19 @@ def test_rendered_lane_separates_expected_observed_and_evidence(case: str, runne
 
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_rendered_lane_asks_for_plain_check_lines(case: str, runner: str) -> None:
+    evidence = " ".join(sections(render_qa_brief(QA_CASES[case], runner))["Evidence"].split())
+    for phrase in (
+        "first one `Check <n> <safe name>: matched|failed|not observed[, count <k>|, true|false]` line per "
+        "material browser assertion, then counterevidence",
+        "Keep copy, entered values, `?`, `pass` and `key` out of check lines, as intake cuts there",
+    ):
+        assert phrase in evidence
+    assert "(including any counterevidence)" not in evidence
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 @pytest.mark.parametrize("with_refs", [False, True])
 def test_rendered_lane_keeps_unreachable_reference_app_failure_and_setup_failure_distinct(
     with_refs: bool, runner: str
