@@ -6826,11 +6826,36 @@ def _sent_lane_then_setup_failure(lab: Lab, case: str) -> float:
     return at
 
 
+def _replayed_launch_then_setup_failure(lab: Lab) -> float:
+    _setup_streak(lab, CIRCUIT_THRESHOLD - 1)
+    job = lab.enqueue(ids=1)
+    fake = lab.fakes["claude-cloud"]
+    launch = fake.launch
+
+    def crash_during_send(lane: Lane) -> Launched:
+        raise SystemExit("worker killed")
+
+    fake.launch = crash_during_send
+    with pytest.raises(SystemExit):
+        lab.tick()
+    fake.launch = launch
+    lab.worker = lab.new_worker()
+    at = _probe(lab, _setup_error())
+    assert lab.run.rows("SELECT state, agent_id, setup_failure FROM qa_lanes WHERE job_id = ?", job) == [
+        ("gap", None, None)
+    ]
+    return at
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-@pytest.mark.parametrize("case", [*AMBIGUOUS_RUNNER_ERRORS, "sent-sibling", "relaunched-after-send"])
+@pytest.mark.parametrize(
+    "case", [*AMBIGUOUS_RUNNER_ERRORS, "sent-sibling", "relaunched-after-send", "replayed-after-crash"]
+)
 def test_setup_failure_ambiguous_stays_runner_wide(tmp_path: Path, _claude_cli_assets: Path, case: str) -> None:
     lab = _two_projects(tmp_path, lanes=2 if case == "sent-sibling" else 1)
-    if case in AMBIGUOUS_RUNNER_ERRORS:
+    if case == "replayed-after-crash":
+        at = _replayed_launch_then_setup_failure(lab)
+    elif case in AMBIGUOUS_RUNNER_ERRORS:
         (tmp_path / "runner").mkdir()
         error = _ambiguous_launch(case, tmp_path / "runner", _claude_cli_assets)
         assert claude_cloud.project_setup_failure(error) is None

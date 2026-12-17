@@ -2217,7 +2217,8 @@ class QaWorker:
             other.agent_id for other in self._lanes(row.run_id)
         )
         runner = row.runner
-        recovered = row.launch_called_at is not None and runner != LOCAL_DOCKER_RUNNER
+        replayed = row.launch_called_at is not None
+        recovered = replayed and runner != LOCAL_DOCKER_RUNNER
         with self.queue.connect() as connection:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now()) is not None:
                 return "deferred"
@@ -2318,7 +2319,10 @@ class QaWorker:
                 self._progress(
                     row, Milestone.LAUNCH_CALLED, row.launch_called_at, launch_failure=launch_failure_class(exc),
                 )
-                self._close(row, "gap", f"launch-failed:{type(exc).__name__}", setup_failure=project_setup_failure(exc))
+                self._close(
+                    row, "gap", f"launch-failed:{type(exc).__name__}",
+                    setup_failure=None if replayed else project_setup_failure(exc),
+                )
                 return "gap"
             break
         with self.queue.connect() as connection:
