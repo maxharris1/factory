@@ -188,6 +188,20 @@ class Ticket:
     defect_present: bool | None = None
     grade: Grade | None = None
 
+    def __post_init__(self) -> None:
+        previous_start = previous_event = None
+        for attempt in self.attempts:
+            if attempt.created_at is not None:
+                if attempt.created_at == previous_start:
+                    raise ValueError("ambiguous attempt order: identical start times")
+                previous_start = attempt.created_at
+            for event in (attempt.created_at, attempt.returned_at):
+                if event is None:
+                    continue
+                if previous_event is not None and event < previous_event:
+                    raise ValueError("attempt order contradicts timestamps")
+                previous_event = event
+
     @property
     def outcome(self) -> str:
         return self.attempts[-1].disposition if self.attempts else "no-run"
@@ -705,8 +719,8 @@ def decide(cohort: Cohort, *, frozen_digest: str | None = None) -> Report:
     ]
     if live_times and min(live_times) <= frozen_at:
         shared_blockers.add("criteria-after-collection")
-    elif any(ticket.attempts for ticket in live_tickets) and not live_times:
-        shared_blockers.add("incomplete")
+    if any(not ticket.attempts or any(a.created_at is None for a in ticket.attempts) for ticket in live_tickets):
+        shared_blockers.add("incomplete-timing")
     if any(arm.within_drift is not True for arm in reconciled.live.arms.values()):
         shared_blockers.add("drifted")
 

@@ -637,6 +637,105 @@ def _equal_performance_cohort(case="intact"):
     return raw
 
 
+def _decide_frozen(raw):
+    cohort = three_arm.cohort_from_mapping(raw)
+    return three_arm.decide(cohort, frozen_digest=three_arm.criteria_digest(cohort.criteria))
+
+
+def test_retry_chronology_cannot_promote_a_graded_later_return():
+    raw = _equal_performance_cohort()
+    for ticket in _live(raw, "claude"):
+        ticket["attempts"].insert(0, {
+            "served": "claude", "disposition": "timeout", "cost_usd": 1,
+            "created_at": "2026-12-01T23:20:00+00:00",
+        })
+
+    report = _decide_frozen(raw)
+    claude = report.live.arms["claude"]
+    assert (claude.assigned, claude.attempts, claude.repeat_attempts) == (90, 180, 90)
+    assert (claude.cost_usd, claude.repeat_attempt_cost_usd) == (157.5, 67.5)
+    assert (claude.score.first_return.successes, claude.score.first_return.total) == (0, 90)
+    assert claude.score.verified_yield.independently_graded == claude.score.verified_yield.verified_correct == 0
+    for treatment, comparison in report.comparisons.items():
+        assert comparison.exposure["claude"].intended_service == 90
+        assert (comparison.verdict, comparison.favors) == ("difference", treatment)
+
+    raw["tickets"].reverse()
+    assert _decide_frozen(raw) == report
+    for ticket in _live(raw, "claude"):
+        ticket["attempts"].reverse()
+    with pytest.raises(ValueError, match="attempt order"):
+        _decide_frozen(raw)
+
+
+@pytest.mark.parametrize("returned, start", [
+    (None, "2026-12-02T00:00:00+00:00"),
+    (None, "2026-12-01T23:59:59Z"),
+    ("2026-12-02T00:00:30Z", "2026-12-02T00:00:10Z"),
+])
+def test_retry_chronology_checks_known_times_across_untimed_attempts(returned, start):
+    ticket = _judged("retry", "claude", True, "FAIL")
+    ticket["attempts"][0]["returned_at"] = returned
+    ticket["attempts"].extend([
+        {"served": None, "disposition": "launch-failed", "cost_usd": 0},
+        {"served": "claude", "disposition": "timeout", "cost_usd": 1, "created_at": start},
+    ])
+    with pytest.raises(ValueError, match="attempt order"):
+        _score(ticket)
+
+
+@pytest.mark.parametrize("index, returns, verified", [(0, 119, 113), (1, 120, 114)])
+def test_untimed_retry_chronology_keeps_listed_order_descriptive(index, returns, verified):
+    raw = _equal_performance_cohort()
+    ticket = _live(raw, "cursor")[0]
+    ticket["attempts"].insert(index, {"served": "cursor", "disposition": "timeout", "cost_usd": 1})
+
+    report = _decide_frozen(raw)
+    cursor = report.live.arms["cursor"]
+    assert (cursor.score.first_return.successes, cursor.score.verified_yield.verified_correct) == (returns, verified)
+    assert cursor.cost_usd == 91
+    assert report.conclusion == three_arm.Conclusion("insufficient-evidence", ("incomplete-timing",))
+
+
+@pytest.mark.parametrize("case", ["one-missing-start", "all-starts-missing", "one-timed-ticket", "resolution-only"])
+def test_freeze_needs_live_assignment_times(case):
+    raw = _equal_performance_cohort()
+    live = [ticket for ticket in raw["tickets"] if ticket["stream"] == "live"]
+    if case == "one-missing-start":
+        live = live[:1]
+    elif case == "one-timed-ticket":
+        live = live[1:]
+    for ticket in live:
+        del ticket["attempts"][0]["created_at"]
+        if case in ("one-timed-ticket", "resolution-only"):
+            del ticket["attempts"][0]["returned_at"]
+        if case == "one-timed-ticket":
+            del ticket["grade"]["resolved_at"]
+
+    report = _decide_frozen(raw)
+    assert report.conclusion.status == "insufficient-evidence"
+    for comparison in report.comparisons.values():
+        assert (comparison.verdict, comparison.reasons) == ("inconclusive", ("incomplete-timing",))
+    assert (report.live.tickets, report.control.tickets) == (300, 3)
+    for arm in report.live.arms.values():
+        assert arm.score.first_return.successes == arm.assigned
+    assert report.live.arms["claude"].score.verified_yield.verified_correct == 84
+
+
+def test_freeze_requires_only_live_starts_strictly_after_freeze():
+    raw = _equal_performance_cohort()
+    raw["criteria"]["frozen_at"] = "2026-12-01T23:59:59.999999+00:00"
+    for ticket in raw["tickets"]:
+        del ticket["grade"]["resolved_at"]
+        del ticket["attempts"][0]["returned_at"]
+        if ticket["stream"] == "control":
+            del ticket["attempts"][0]["created_at"]
+
+    assert _decide_frozen(raw).conclusion.status == "no-difference"
+    raw["criteria"]["frozen_at"] = "2026-12-02T00:00:00+00:00"
+    assert _decide_frozen(raw).conclusion.reasons == ("criteria-after-collection",)
+
+
 def _resolve_unknowns(raw, arm, win):
     raw = copy.deepcopy(raw)
     for index, ticket in enumerate(raw["tickets"]):
@@ -660,7 +759,7 @@ def _verdicts(raw):
 
 @pytest.mark.parametrize("case, verdict, reasons, exposure", [
     ("intact", ("no-difference", None), (), (90, 90, 90, 0, 0)),
-    ("no-run", ("inconclusive", None), ("under-budget", "unexposed"), (90, 0, 0, 0, 0)),
+    ("no-run", ("inconclusive", None), ("incomplete-timing", "under-budget", "unexposed"), (90, 0, 0, 0, 0)),
     ("one-audited", ("inconclusive", None), ("unverified",), (90, 90, 1, 89, 0)),
     ("one-audited-no-verdict", ("inconclusive", None), ("unverified",), (90, 90, 1, 89, 0)),
     ("one-audited-unblinded", ("inconclusive", None), ("unverified",), (90, 90, 1, 89, 0)),
@@ -670,8 +769,7 @@ def _verdicts(raw):
 def test_claude_reproductions_need_observed_exposure_and_evidence(case, verdict, reasons, exposure):
     raw = _equal_performance_cohort(case)
 
-    report = three_arm.decide(three_arm.cohort_from_mapping(raw), frozen_digest=three_arm.criteria_digest(
-        three_arm.cohort_from_mapping(raw).criteria))
+    report = _decide_frozen(raw)
 
     claude = report.live.arms["claude"]
     assert (claude.assigned, claude.assigned_share, claude.within_drift) == (90, 0.3, True)
@@ -701,7 +799,8 @@ def test_claude_reproductions_need_observed_exposure_and_evidence(case, verdict,
 def test_only_accepted_intended_service_counts_as_exposure(unserved, returned):
     raw = _equal_performance_cohort()
     for ticket in _live(raw, "claude")[returned:]:
-        ticket["attempts"], ticket["grade"] = [dict(attempt) for attempt in unserved], None
+        start = ticket["attempts"][0]["created_at"]
+        ticket["attempts"], ticket["grade"] = [dict(attempt, created_at=start) for attempt in unserved], None
     timeout = bool(unserved) and unserved[0]["disposition"] == "timeout"
 
     report = three_arm.decide(three_arm.cohort_from_mapping(raw))
@@ -726,15 +825,23 @@ def test_only_accepted_intended_service_counts_as_exposure(unserved, returned):
             assert {"under-budget", "unexposed"} <= set(comparison.reasons)
 
 
+def _failed_launch(ticket):
+    ticket["attempts"] = [{
+        "served": None, "disposition": "launch-failed", "cost_usd": 0,
+        "created_at": ticket["attempts"][0]["created_at"],
+    }]
+    ticket["grade"] = None
+
+
 @pytest.mark.parametrize("arm", ["claude", "cursor", "gemini"])
 def test_one_arm_exposure_deficit_above_budget_cannot_flip_a_verdict(arm):
     raw = _equal_performance_cohort()
     for ticket in _live(raw, arm)[:16]:
-        ticket["attempts"], ticket["grade"] = [], None
+        _failed_launch(ticket)
 
     report = three_arm.decide(three_arm.cohort_from_mapping(raw))
 
-    assert report.live.arms[arm].outcomes["no-run"] == 16
+    assert report.live.arms[arm].outcomes["launch-failed"] == 16
     for treatment, comparison in report.comparisons.items():
         if arm in comparison.exposure:
             assert comparison.exposure[arm].intended_service == report.live.arms[arm].assigned - 16
@@ -748,7 +855,7 @@ def test_one_arm_exposure_deficit_above_budget_cannot_flip_a_verdict(arm):
 def test_audited_invalid_verdictless_return_is_not_unknown(rejected_by):
     raw = _powered_cohort()
     tickets = {ticket["ticket"]: ticket for ticket in raw["tickets"]}
-    tickets["claude-088"]["attempts"], tickets["claude-088"]["grade"] = [], None
+    _failed_launch(tickets["claude-088"])
     del tickets["claude-089"]["attempts"][0]["result"]
     if rejected_by == "grade":
         tickets["claude-089"]["grade"]["evidence_ok"] = False
