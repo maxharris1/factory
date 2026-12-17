@@ -1876,3 +1876,13 @@ def test_recommendation_doc_covers_every_case_risk_and_measured_shape():
     assert f"The Claude launch cap is {claude.launch_cap:,} bytes." in doc
     for mode in claude.delivery:
         assert f"| `{mode.mode}`" in doc, mode.mode
+
+
+def test_recommendation_doc_reads_the_measured_base_report_in_its_own_format():
+    doc = (SCRIPT.parents[1] / "docs/architecture/qa-startup-rehearsal.md").read_text()
+    measured = doc.split("## Measured report", 1)[1].split("\n## ", 1)[0]
+    assert "no `passed` field" in measured and "`parity: true` on every" in measured
+    assert "`parity` is false" not in measured
+    assert "`divergences`" in measured
+    output = doc.split("## Running it", 1)[1].split("\n## ", 1)[0]
+    assert "`passed`" in output and "`parity`" in output

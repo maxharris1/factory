@@ -8,7 +8,7 @@ brief, runner and gate stays unchanged.
 
 **Recommendation: no-go for a live integration now.** The offline comparison
 reads `go`: every case and template row passed its checks in both trials.
-Twenty-six rows have full parity. The six `reserve-exhausted`,
+Twenty-six rows show no divergence. The six `reserve-exhausted`,
 `interrupted-restart` and `concurrent` rows pass with the arms differing,
 because only the candidate meets those cases' expectation. That result only
 supports filing a separate integration ticket. That ticket must first close the
@@ -28,6 +28,11 @@ env -u ORCH_DB python3 scripts/qa_startup_rehearsal.py run --trials 2 --format j
 templates. Exit 0 means `go` in every trial. Exit 1 means `no-go`. Exit 2
 means the hygiene check flagged the report. The command then prints nothing on
 stdout and only the leak categories on stderr.
+
+Each row under `cases` carries `passed` and `parity`. `passed` is true when the
+row met its checks in every trial. `parity` is true only when the row also has
+no entry under `divergences`. A row whose arms differ for a recorded reason
+reads `passed: true, parity: false`.
 
 ## What each arm runs
 
@@ -95,9 +100,11 @@ orphaned service, or lets two boots race.
 
 Measured at base `3564c0029` on a macOS host. The run took about 2 minutes
 and 17 seconds and exited 0 with `recommendation: go`. All 32 case and template
-rows passed their checks in both trials. In each report row, `passed` records
-that the row met its checks and `parity` records that the arms also agreed.
-`parity` is false on the six rows listed under `divergences`. The two cloud templates gave identical
+rows met their checks in both trials. That revision's report predates the row
+format above. Its rows have no `passed` field and read `parity: true` on every
+row, including the six whose arms differed. A reader of that report must use its
+`divergences` list to find those six rows. Each entry names the case, the
+template and one differing attribute. The two cloud templates gave identical
 agent-facing numbers.
 
 | Agent-facing, per template | Baseline | Candidate |
