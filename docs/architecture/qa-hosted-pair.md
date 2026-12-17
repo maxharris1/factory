@@ -166,8 +166,12 @@ The Neon evidence is one object with exactly these keys:
 
 - `receipts`: one live receipt for `claude-cloud` and one for `gemini-trial`.
 - `target`: the frozen revision and manifest digest.
-- `opt_in`, `approval` and `stop_capability`: pair records whose `pair` is
-  `claude-gemini-neon-clean-v1`, at the target's revision and digest.
+- `opt_in` and `approval`: pair records whose `pair` is
+  `claude-gemini-neon-clean-v1`, with the target's `revision` and
+  `manifest_digest`.
+- `stop_capability`: a pair record with only `pair`
+  (`claude-gemini-neon-clean-v1`) and `confirmed_providers`. It carries no
+  target, and an extra key refuses as `evidence-invalid:stop_capability`.
 - `meter`: the static meter observation.
 - `teardown`: the Gemini [stop check](qa-gemini-stop-check.md) proof, with
   `recorded_at` and `result`.

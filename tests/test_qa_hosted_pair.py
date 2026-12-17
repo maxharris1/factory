@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields as dataclass_fields, replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,8 +31,8 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
 )
 from lib.qa_trial_limits import (
-    CLEAN_PAIR, NEON_PAIR, MeterObservation, StopReason, TrialLedger, TrialPair, TrialTarget, safe_summary,
-    validate_preflight,
+    CLEAN_PAIR, NEON_PAIR, MeterObservation, PairBudgetApproval, PairOptIn, PairStopCapability, StopReason,
+    TrialLedger, TrialPair, TrialTarget, safe_summary, validate_preflight,
 )
 from lib.qa_trial_profiles import ProfileRequest, bind_profile, claude_capabilities, cursor_capabilities
 from lib.qa_trial_profiles import ALIAS, PIN, environment_fingerprint, lane_for
@@ -1358,6 +1358,14 @@ def test_hosted_pair_doc_lists_codes():
     }
     for code in codes:
         assert f"`{code}`" in doc, code
+    neon = doc.split("## Gemini versus Claude assessment", 1)[1].split("\n## ", 1)[0]
+    bullets = " ".join(neon.split("\n  ")).splitlines()
+    binding = {"pair", "revision", "manifest_digest", "confirmed_providers"}
+    for name, record in (("opt_in", PairOptIn), ("approval", PairBudgetApproval),
+                         ("stop_capability", PairStopCapability)):
+        line, = (text for text in bullets if text.startswith("- ") and f"`{name}`" in text.split(":", 1)[0])
+        documented = set(re.findall(r"`(\w+)`", line)) & binding
+        assert documented == binding & {field.name for field in dataclass_fields(record)}, name
     assert "\npython3 scripts/qa_hosted_pair.py --evidence FILE --pair FILE --ledger-dir DIR --launch\n" in doc
     assert "env -u ORCH_DB" not in doc
 
@@ -1651,6 +1659,8 @@ NEON_REFUSALS = [
       for name in ("opt_in", "approval", "stop_capability")),
     *((f"clean-pair-{name}", _set(name, "pair", value=CLEAN_PAIR.pair_id), "reason", f"{code}-pair-mismatch")
       for name, code in (("opt_in", "opt-in"), ("approval", "approval"), ("stop_capability", "stop-capability"))),
+    ("stop-capability-target", lambda evidence: evidence["stop_capability"].update(evidence["target"]), "reason",
+     "evidence-invalid:stop_capability"),
     ("opt-in-revision", _set("opt_in", "revision", value="0" * 40), "reason", "opt-in-target-mismatch"),
     ("approval-revision", _set("approval", "revision", value="0" * 40), "reason", "approval-target-mismatch"),
     ("receipt-revision", _set("target", "revision", value="0" * 40), "reason", "receipt-revision-mismatch"),
