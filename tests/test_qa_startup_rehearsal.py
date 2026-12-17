@@ -25,7 +25,7 @@ from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP
 from scripts.qa_startup_rehearsal import (
     BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, ArmResult, CaseParity, FakeUploadCollector,
-    ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _git_env, _parity_diffs,
+    ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _drive, _git_env, _Invocation, _parity_diffs,
     anchor_facts, build_comparison_report, compare_case, compare_stages, main,
     render_candidate_brief, run_baseline, run_candidate_startup,
 )
@@ -1045,6 +1045,7 @@ def test_fault_matrix(case, runner):
     else:
         assert cand.ready and cand.setup_line is None and cand.launches == 1 and cand.live_services == 1
         assert cand.accepted_phases == FULL and verdicts(cand) == ALL_MATCH
+    assert base.overlapped is cand.overlapped is (True if case == "concurrent" else None)
 
     report = build_comparison_report((parity,), ())
     assert report.recommendation == "go" and report.diffs == ()
@@ -1053,6 +1054,37 @@ def test_fault_matrix(case, runner):
         assert report.divergences == ()
     elif case != "concurrent":
         assert {"ready", "launches", "accepted_phases"} <= {entry["attr"] for entry in report.divergences}
+
+
+@pytest.mark.parametrize("contends", (False, True))
+def test_concurrent_row_holds_the_first_boot_until_the_second_contends(tmp_path, contends):
+    """A second invocation that only starts after the first one finished must not pass as concurrent."""
+    tree, events, second = tmp_path / "worktree", [], object()
+    tree.mkdir()
+
+    def invoke(track):
+        track(object() if not events else second)
+        name = "first" if not events else "second"
+        events.append(f"{name} start")
+        if name == "first":
+            deadline = time.monotonic() + 5
+            while not (tree / "go").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        events.append(f"{name} end")
+        return _Invocation(True)
+
+    interrupted, results, overlapped = _drive(
+        CASES["concurrent"], invoke, tree, "http://127.0.0.1:9/", lambda: True,
+        lambda procs: contends and second in procs,
+    )
+    assert interrupted is None and len(results) == 2
+    assert overlapped is contends
+    assert events.index("first end") > events.index("second start")
+    arm = ArmResult(True, MISSING, FULL, 1, None, stages=match_stages(), live_services=1, foreign_alive=True,
+                    overlapped=overlapped)
+    diffs = _parity_diffs(arm, arm, case=CASES["concurrent"])
+    assert ("candidate.overlapped: expected True, got False" in diffs) is not contends
 
 
 def match_stages(*verdicts_):

@@ -447,12 +447,17 @@ def _startup_lock(spec: StartupSpec):
     _require_budget(spec)
     spec.startup_dir.mkdir(parents=True, exist_ok=True)
     with (spec.startup_dir / "startup.lock").open("a") as lock:
+        waited = False
         while True:
             _require_budget(spec)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
+                if not waited:
+                    waited = True
+                    with (spec.startup_dir / "lock-waiters").open("a", encoding="utf-8") as waiters:
+                        waiters.write(f"{os.getpid()}\n")
                 time.sleep(min(0.05, _remaining(spec)))
         _require_budget(spec)
         yield
@@ -934,6 +939,7 @@ class ArmResult:
     live_services: int = 0
     foreign_alive: bool | None = None
     interrupted_line: str | None = None
+    overlapped: bool | None = None
 
 
 _PARITY_ATTRS = ("ready", "head", "accepted_phases", "launches", "stranger_alive", "stages", "live_services", "foreign_alive")
@@ -1091,14 +1097,15 @@ def _wait_until(predicate: Callable[[], bool], timeout: float = 60.0) -> bool:
 def _drive(
     case: ComparisonCase, invoke: Callable[[Callable[[subprocess.Popen], None]], _Invocation],
     worktree: Path, base_url: str, launched: Callable[[], bool],
-) -> tuple[_Invocation | None, list[_Invocation]]:
+    contended: Callable[[Sequence[subprocess.Popen]], bool],
+) -> tuple[_Invocation | None, list[_Invocation], bool | None]:
     if case.fault is None:
         results: list[_Invocation] = []
         for _ in range(case.runs):
             results.append(invoke(lambda proc: None))
             if not results[-1].ready:
                 break
-        return None, results
+        return None, results, None
 
     def release() -> None:
         if worktree.is_dir():
@@ -1109,20 +1116,24 @@ def _drive(
         first = pool.submit(invoke, procs.append)
         _wait_until(lambda: launched() or first.done())
         if case.fault == "concurrent":
-            second = pool.submit(invoke, procs.append)
+            later: list[subprocess.Popen] = []
+            second = pool.submit(invoke, later.append)
+            _wait_until(lambda: contended(later) or second.done(), 30.0)
+            overlapped = not first.done() and contended(later)
             release()
-            return None, [first.result(), second.result()]
+            return None, [first.result(), second.result()], overlapped
         if not first.done():
             os.killpg(procs[-1].pid, signal.SIGTERM)
         interrupted = first.result()
     release()
     _wait_until(lambda: _probe(base_url, 1.0)[0] or not _live_groups(worktree))
-    return interrupted, [invoke(lambda proc: None)]
+    return interrupted, [invoke(lambda proc: None)], None
 
 
 def _arm_result(
     interrupted: _Invocation | None, results: Sequence[_Invocation], observed: Sequence[ObservedReceipt], *,
     head: str | None, worktree: Path, stranger_url: str | None, foreign: subprocess.Popen | None,
+    overlapped: bool | None = None,
 ) -> ArmResult:
     every = ([interrupted] if interrupted else []) + list(results)
     reached = tuple(dict.fromkeys(stage for item in every for stage in item.reached))
@@ -1135,6 +1146,7 @@ def _arm_result(
         live_services=len(_live_groups(worktree)),
         foreign_alive=None if foreign is None else foreign.poll() is None,
         interrupted_line=interrupted.setup_line if interrupted else None,
+        overlapped=overlapped,
     )
 
 
@@ -1385,12 +1397,13 @@ def run_baseline(
         post_once(doctor_passed, "doctor-passed.json")
         return result(True)
 
-    interrupted, results = _drive(
+    interrupted, results, overlapped = _drive(
         case, invoke, worktree, facts.lane_config.base_url,
         lambda: _count_launches(worktree) >= 1 and any(r.phase == "boot" for r in observed()),
+        lambda procs: _count_launches(worktree) >= 2,
     )
     return _arm_result(interrupted, results, observed(), head=_git_head(worktree, run_env), worktree=worktree,
-                       stranger_url=stranger_url, foreign=foreign)
+                       stranger_url=stranger_url, foreign=foreign, overlapped=overlapped)
 
 
 def run_candidate(
@@ -1441,12 +1454,17 @@ def run_candidate(
         return _Invocation(proc.returncode == 0, tuple(reached) if isinstance(reached, list) else (),
                            outcome.get("doctor_failed") is True, setup_line)
 
-    interrupted, results = _drive(
+    def contended(procs: Sequence[subprocess.Popen]) -> bool:
+        waiters = startup_dir / "lock-waiters"
+        return bool(procs) and waiters.exists() and str(procs[0].pid) in waiters.read_text(encoding="utf-8").split()
+
+    interrupted, results, overlapped = _drive(
         case, invoke, worktree, facts.lane_config.base_url,
         lambda: _count_launches(worktree) >= 1 and any(r.phase == "boot" for r in collector.observed()[start_idx:]),
+        contended,
     )
     return _arm_result(interrupted, results, collector.observed()[start_idx:], head=_git_head(worktree, run_env),
-                       worktree=worktree, stranger_url=stranger_url, foreign=foreign)
+                       worktree=worktree, stranger_url=stranger_url, foreign=foreign, overlapped=overlapped)
 
 
 def _arm_invariants(case: ComparisonCase, name: str, arm: ArmResult) -> list[str]:
@@ -1462,6 +1480,9 @@ def _arm_invariants(case: ComparisonCase, name: str, arm: ArmResult) -> list[str
         diffs.append(f"{name}.live_services: {arm.live_services} launched services still alive")
     if arm.foreign_alive is not (True if case.foreign else None):
         diffs.append(f"{name}.foreign_alive: expected {True if case.foreign else None!r}, got {arm.foreign_alive!r}")
+    expected_overlap = True if case.fault == "concurrent" else None
+    if arm.overlapped is not expected_overlap:
+        diffs.append(f"{name}.overlapped: expected {expected_overlap!r}, got {arm.overlapped!r}")
     return diffs
 
 
