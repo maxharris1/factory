@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import ssl
 import subprocess
 import sys
 import time
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from email import policy
 from email.parser import BytesParser
@@ -17,9 +19,9 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread, main_thread
 from types import MappingProxyType
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Sequence
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -28,7 +30,10 @@ if __name__ == "__main__":
 
 from lib.brief.qa import BOOT_WAIT_SECONDS
 from lib.factory_md import QaLane
+from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP, check_id
+
+HANDOVER_RESERVE_SECONDS = HANDOVER_MARGIN_MINUTES * 60
 
 
 def _text(value: object) -> bool:
@@ -99,6 +104,11 @@ class StartupOutcome:
     posted: tuple[str, ...] = ()
     detail: str = ""
     instance_reused: bool = False
+    doctor_failed: bool = False
+
+    def __post_init__(self):
+        if (self.status, self.failure_class) not in (("BLOCKED", "setup"), ("READY", None)):
+            raise ValueError("only blocked startups have a failure class, which must be setup")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -111,6 +121,34 @@ class ObservedReceipt:
     size: int
     accepted: bool
     dropped: bool = False
+
+
+@dataclass(frozen=True)
+class StageCheck:
+    stage: Literal["checkout", "boot", "ready", "doctor"]
+    actual: str
+    observed: str
+    verdict: Literal["match", "unobserved", "false_success"]
+
+
+def compare_stages(outcome: StartupOutcome, observed: Sequence[ObservedReceipt]) -> tuple[StageCheck, ...]:
+    accepted = {receipt.phase for receipt in observed if receipt.accepted}
+    checks = []
+    for stage in ("checkout", "boot", "ready", "doctor"):
+        if stage == "doctor":
+            actual = "passed" if stage in outcome.reached else "failed" if outcome.doctor_failed else "none"
+            seen = "passed" if "doctor-passed" in accepted else "failed" if "doctor-failed" in accepted else "none"
+        else:
+            actual = "ok" if stage in outcome.reached else "none"
+            seen = "ok" if stage in accepted else "none"
+        if actual == seen:
+            verdict = "match"
+        elif actual == "none" or seen == "passed":
+            verdict = "false_success"
+        else:
+            verdict = "unobserved"
+        checks.append(StageCheck(stage, actual, seen, verdict))
+    return tuple(checks)
 
 
 def _file_part(handler: BaseHTTPRequestHandler) -> bytes:
@@ -216,17 +254,21 @@ def _post_receipt(spec: StartupSpec, phase: str) -> bool:
                   'Content-Type: application/json\r\n\r\n')
         body = header.encode() + data + f"\r\n--{boundary}--\r\n".encode()
         request = Request(url, body, {"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        with urlopen(request, timeout=5) as response:
+        timeout = _budget(spec)
+        if timeout <= 0:
+            return False
+        with urlopen(request, timeout=timeout) as response:
             return 200 <= response.status < 300
     except (OSError, HTTPException, ValueError):
         return False
 
 
-def _git(path: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", path, *args], stderr=subprocess.PIPE, text=True).strip()
-
-
 def _checkout(spec: StartupSpec) -> bool:
+    def _git(path: Path, *args: str) -> str:
+        _require_budget(spec)
+        return subprocess.check_output(["git", "-C", path, *args], stderr=subprocess.PIPE, text=True,
+                                       timeout=_remaining(spec)).strip()
+
     clone, tree, sha = spec.clone_dir.resolve(), spec.worktree_dir.resolve(), spec.commit
     if Path(_git(clone, "rev-parse", "--show-toplevel")) != clone or clone == tree:
         raise ValueError("expected separate clone and worktree roots")
@@ -257,6 +299,11 @@ class _Blocked(Exception):
         self.stage, self.detail = stage, detail
 
 
+class _Terminated(_Blocked):
+    def __init__(self, stage: str):
+        super().__init__(stage, "received SIGTERM")
+
+
 @dataclass
 class _Run:
     spec: StartupSpec
@@ -266,6 +313,27 @@ class _Run:
     reused: bool = False
     instance_reused: bool = False
     recovery_attempts: int = 0
+    doctor_failed: bool = False
+    current_stage: str = "reserve"
+    boot_proc: subprocess.Popen | None = None
+    cmd_proc: subprocess.Popen | None = None
+    deferring: bool = False
+    terminated: bool = False
+
+    @property
+    def identity(self) -> str:
+        spec = self.spec
+        return f"{spec.run_id} {spec.lane_no} {spec.attempt} {spec.commit}"
+
+    @contextmanager
+    def defer_sigterm(self):
+        self.deferring = True
+        try:
+            yield
+        finally:
+            self.deferring = False
+        if self.terminated:
+            raise _Terminated(self.current_stage)
 
     def post(self, phase: str) -> None:
         if _post_receipt(self.spec, phase):
@@ -280,13 +348,57 @@ def _tail(text: str) -> str:
     return " / ".join(line.strip() for line in text.splitlines()[-5:] if line.strip())
 
 
+def _cutoff(spec: StartupSpec) -> float:
+    return spec.deadline_epoch - HANDOVER_RESERVE_SECONDS
+
+
 def _remaining(spec: StartupSpec) -> float:
-    return min(BOOT_WAIT_SECONDS, max(0.0, spec.deadline_epoch - time.time()))
+    return min(BOOT_WAIT_SECONDS, max(0.0, _cutoff(spec) - time.time()))
+
+
+def _require_budget(spec: StartupSpec) -> None:
+    if _remaining(spec) <= 0:
+        raise _Blocked("reserve", "no startup time left before handover")
 
 
 def _in_time(spec: StartupSpec, step: str, failure: str) -> None:
-    if spec.deadline_epoch <= time.time():
-        raise _Blocked("doctor", f"the deadline passed before {step}: {failure}")
+    if _remaining(spec) <= 0:
+        raise _Blocked("doctor", f"the handover cutoff passed before {step}: {failure}")
+
+
+@contextmanager
+def _startup_lock(spec: StartupSpec):
+    _require_budget(spec)
+    spec.startup_dir.mkdir(parents=True, exist_ok=True)
+    with (spec.startup_dir / "startup.lock").open("a") as lock:
+        while True:
+            _require_budget(spec)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(min(0.05, _remaining(spec)))
+        _require_budget(spec)
+        yield
+
+
+@contextmanager
+def _sigterm_guard(run: _Run):
+    if current_thread() is not main_thread():
+        yield
+        return
+
+    def terminate(signum, frame):
+        if not run.terminated:
+            run.terminated = True
+            if not run.deferring:
+                raise _Terminated(run.current_stage)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def _proc_addr(text: str) -> tuple[str, int]:
@@ -302,12 +414,12 @@ def _norm(addr: tuple) -> tuple[str, int]:
     return str(getattr(ip, "ipv4_mapped", None) or ip), addr[1]
 
 
-def _serving_pids(local: tuple[str, int], remote: tuple[str, int]) -> set[int]:
+def _serving_pids(local: tuple[str, int], remote: tuple[str, int], budget: float) -> set[int]:
     """Pids holding the server end of the connection from `local` to `remote`."""
     if not Path("/proc/net/tcp").exists():
         try:
             out = subprocess.run(["lsof", "-nP", f"-iTCP:{remote[1]}", "-sTCP:ESTABLISHED", "-Fpn"],
-                                 capture_output=True, text=True, timeout=5).stdout
+                                 capture_output=True, text=True, timeout=budget).stdout
         except (OSError, subprocess.TimeoutExpired):
             return set()
         pids, pid = set(), 0
@@ -419,9 +531,13 @@ def _probe(url: str, budget: float, attribute: bool = False) -> tuple[bool, set[
         if attribute:
             local, remote = _norm(sock.getsockname()), _norm(sock.getpeername())
             while not pids and time.monotonic() < deadline:
-                pids = _serving_pids(local, remote)
+                pids = _serving_pids(local, remote, deadline - time.monotonic())
                 if not pids:
-                    time.sleep(0.1)
+                    time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False, set()
+        sock.settimeout(left)
         if https:
             sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)
         target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
@@ -463,12 +579,6 @@ def _started(pgid: int, pid: int) -> bool:
     return False
 
 
-def _owned_answer(spec: StartupSpec, pgid: int) -> tuple[bool, bool]:
-    """Whether the lane answers whole, and whether a process `pgid` started served that answer."""
-    answered, pids = _probe(spec.lane.base_url, _budget(spec), attribute=True)
-    return answered, answered and bool(pids) and all(_started(pgid, pid) for pid in pids)
-
-
 def _stop(pgid: int) -> None:
     if pgid <= 1:
         return
@@ -481,26 +591,49 @@ def _stop(pgid: int) -> None:
             time.sleep(0.2)
 
 
-def _sh(spec: StartupSpec, command: str) -> subprocess.CompletedProcess | None:
+def _stop_child(proc: subprocess.Popen) -> None:
+    _stop(proc.pid)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=2)
+
+
+def _stop_boot(run: _Run) -> None:
+    proc = run.boot_proc
+    if proc is None:
+        return
+    _stop_child(proc)
+    run.boot_proc = None
+    owner = run.spec.startup_dir / "owner"
+    if owner.exists() and owner.read_text().splitlines() == [run.identity, str(proc.pid)]:
+        owner.unlink()
+
+
+def _sh(run: _Run, command: str) -> subprocess.CompletedProcess | None:
+    spec = run.spec
     if _remaining(spec) <= 0:
         return None
-    proc = subprocess.Popen(["sh", "-c", command], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
-                            start_new_session=True)
+    with run.defer_sigterm():
+        proc = run.cmd_proc = subprocess.Popen(
+            ["sh", "-c", command], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", start_new_session=True,
+        )
     try:
         out, err = proc.communicate(timeout=_remaining(spec))
     except subprocess.TimeoutExpired:
-        _stop(proc.pid)
-        proc.wait()
+        with run.defer_sigterm():
+            _stop_child(proc)
+            run.cmd_proc = None
         return None
+    run.cmd_proc = None
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
-def _doctor(spec: StartupSpec) -> str | None:
+def _doctor(run: _Run) -> str | None:
+    spec = run.spec
     if not spec.lane.doctor:
         return None if _answers(spec) else f"{spec.lane.base_url} did not answer"
     for command in spec.lane.doctor:
-        proc = _sh(spec, command)
+        proc = _sh(run, command)
         if proc is None:
             return f"{command}: timed out"
         if proc.returncode:
@@ -509,65 +642,69 @@ def _doctor(spec: StartupSpec) -> str | None:
 
 
 def _boot(run: _Run) -> None:
+    run.current_stage = "boot"
     spec, lane = run.spec, run.spec.lane
+    _require_budget(spec)
     parts = urlsplit(lane.base_url)
     loopback = parts.hostname in ("127.0.0.1", "localhost", "::1")
     owner = spec.startup_dir / "owner"
-    identity = f"{spec.run_id} {spec.lane_no} {spec.attempt} {spec.commit}"
 
-    def answer(pgid: int) -> tuple[bool, bool]:
+    def answer(pgid: int, budget: float) -> tuple[bool, bool]:
+        answered, pids = _probe(lane.base_url, budget, attribute=loopback and parts.scheme == "http")
         if not loopback:
-            answered = _answers(spec)
             return answered, answered
-        if parts.scheme != "http":
-            return _answers(spec), False
-        return _owned_answer(spec, pgid)
+        return answered, answered and bool(pids) and all(_started(pgid, pid) for pid in pids)
 
     recorded = owner.read_text().splitlines() if owner.exists() else []
-    if len(recorded) == 2 and recorded[0] == identity and recorded[1].isdigit():
+    if len(recorded) == 2 and recorded[0] == run.identity and recorded[1].isdigit():
         pgid = int(recorded[1])
-        if answer(pgid)[1] and _doctor(spec) is None:
+        owned = answer(pgid, _budget(spec))[1]
+        if owned and _doctor(run) is None:
             run.instance_reused, run.boot_seconds = True, 0.0
             return
-        _stop(pgid)
-        owner.unlink()
+        with run.defer_sigterm():
+            if run.boot_proc is not None and run.boot_proc.pid == pgid:
+                _stop_boot(run)
+            else:
+                if owned and loopback:
+                    _stop(pgid)
+                owner.unlink()
     if loopback and _answers(spec):
         raise _Blocked("boot", f"something this lane did not start already answers at {lane.base_url}")
 
     unowned = (f"cannot tell which process answers https at {lane.base_url}; give the lane an http base_url"
                if parts.scheme == "https" else f"something this lane did not start answers at {lane.base_url}")
     started = time.monotonic()
-    limit = min(time.time() + BOOT_WAIT_SECONDS, spec.deadline_epoch)
-    run.post("boot")
+    limit = min(time.time() + BOOT_WAIT_SECONDS, _cutoff(spec))
     log_path = spec.startup_dir / "boot.log"
-    try:
-        with log_path.open("wb") as log:
-            proc = subprocess.Popen(["sh", "-c", lane.boot], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
-                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    except OSError as exc:
-        raise _Blocked("boot", str(exc)) from exc
-    run.reach("boot")
+    with log_path.open("wb") as log, run.defer_sigterm():
+        _require_budget(spec)
+        proc = run.boot_proc = subprocess.Popen(
+            ["sh", "-c", lane.boot], cwd=spec.worktree_dir, stdin=subprocess.DEVNULL,
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        run.reach("boot")
+    run.current_stage = "ready"
+    run.post("boot")
 
     def log_tail() -> str:
         return _tail(log_path.read_text(errors="replace"))
 
     while True:
         code = proc.poll()
-        answered, owned = answer(proc.pid)
+        answered, owned = answer(proc.pid, min(5.0, limit - time.time()))
+        if time.time() >= limit:
+            raise _Blocked("ready", f"boot wait expired: {log_tail()}")
         if answered:
             if owned:
                 break
-            _stop(proc.pid)
             raise _Blocked("ready", unowned)
         if code == 0:
             break
         if code is not None:
             raise _Blocked("ready", f"the boot command failed: {log_tail()}")
-        if time.time() >= limit:
-            _stop(proc.pid)
-            raise _Blocked("ready", f"no answer within {BOOT_WAIT_SECONDS} seconds: {log_tail()}")
-        time.sleep(0.2)
-    owner.write_text(f"{identity}\n{proc.pid}\n")
+        time.sleep(min(0.2, max(0.0, limit - time.time())))
+    owner.write_text(f"{run.identity}\n{proc.pid}\n")
     run.instance_reused, run.boot_seconds = False, round(time.monotonic() - started, 3)
     run.reach("ready")
     run.post("ready")
@@ -575,19 +712,24 @@ def _boot(run: _Run) -> None:
 
 def _health(run: _Run) -> None:
     spec = run.spec
-    failure = _doctor(spec)
+    run.current_stage = "doctor"
+    _require_budget(spec)
+    failure = _doctor(run)
     if failure is not None:
+        run.doctor_failed = True
         run.post("doctor-failed")
         _in_time(spec, "recovery", failure)
         run.recovery_attempts = 1
         if spec.lane.recover is None:
             _boot(run)
         else:
-            _sh(spec, spec.lane.recover)
+            _sh(run, spec.lane.recover)
+        run.current_stage = "doctor"
         _in_time(spec, "the recheck", failure)
-        failure = _doctor(spec)
+        failure = _doctor(run)
         if failure is not None:
             raise _Blocked("doctor", failure)
+    _require_budget(spec)
     run.reach("doctor")
     run.post("doctor-passed")
 
@@ -595,21 +737,32 @@ def _health(run: _Run) -> None:
 def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
     run = _Run(spec)
     try:
-        try:
-            spec.startup_dir.mkdir(parents=True, exist_ok=True)
-            run.post("checkout-start")
-            run.reused = _checkout(spec)
-        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-            raise _Blocked("checkout", str(exc)) from exc
-        run.reach("checkout")
-        run.post("checkout")
-        _boot(run)
-        _health(run)
+        with _sigterm_guard(run), _startup_lock(spec):
+            try:
+                run.current_stage = "checkout"
+                run.post("checkout-start")
+                run.reused = _checkout(spec)
+                run.reach("checkout")
+                run.post("checkout")
+                _boot(run)
+                _health(run)
+            except _Terminated:
+                if run.cmd_proc is not None:
+                    _stop_child(run.cmd_proc)
+                _stop_boot(run)
+                raise
+            except (_Blocked, OSError, ValueError, subprocess.SubprocessError):
+                if run.current_stage == "ready":
+                    with run.defer_sigterm():
+                        _stop_boot(run)
+                raise
         status, failure_class, stage, detail = "READY", None, "doctor", ""
     except _Blocked as exc:
         status, failure_class, stage, detail = "BLOCKED", "setup", exc.stage, exc.detail
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        status, failure_class, stage, detail = "BLOCKED", "setup", run.current_stage, str(exc)
     return StartupOutcome(status, failure_class, stage, tuple(run.reached), run.boot_seconds, run.reused,
-                          run.recovery_attempts, tuple(run.posted), detail, run.instance_reused)
+                          run.recovery_attempts, tuple(run.posted), detail, run.instance_reused, run.doctor_failed)
 
 
 def main(argv=None) -> int:
