@@ -78,9 +78,9 @@ from lib.qa_runners.claude_cloud import (
     launch_failure_class, project_setup_failure,
 )
 from lib.qa_storage import (
-    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES,
-    STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, LaneLinks, Storage, StorageError, StoredObject, lane_prefix,
-    links_for_lane, pack_key, run_prefix,
+    BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, HEARTBEAT_CAP, HEARTBEAT_DIR, LIVE_DIR, RESULT_NAME,
+    STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, Heartbeat, LaneLinks, Storage,
+    StorageError, StoredObject, lane_prefix, links_for_lane, pack_key, parse_heartbeat, run_prefix,
 )
 from lib.role_context import KnowledgeContext, read_knowledge
 
@@ -1717,6 +1717,7 @@ class QaWorker:
         *, unavailable: bool = False, pool_member: str | None = None,
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
         launch_failure: LaunchFailureClass | None = None, provider: ProviderState | None = None,
+        heartbeat: Heartbeat | None = None,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1736,6 +1737,11 @@ class QaWorker:
                         attempt, stop_reply, repeat=stop_reply_repeat, activity_observable=observable,
                         observer=observer, launch_called_at=row.launch_called_at,
                         started_at=row.started_at, agent_id=row.agent_id,
+                    )
+                elif heartbeat is not None:
+                    result = recorder.record_heartbeat(
+                        attempt, heartbeat, activity_observable=observable, observer=observer,
+                        launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
                     )
                 elif provider is not None:
                     result = recorder.record_provider_state(
@@ -2462,6 +2468,7 @@ class QaWorker:
             storage=self.storage(plan.repo), repo=plan.repo,
             scenario_ids=() if runner == LOCAL_DOCKER_RUNNER else [s.id for s in scenarios],
             include_startup=runner != LOCAL_DOCKER_RUNNER,
+            attempt=row.attempt if runner == CLAUDE_CLOUD_RUNNER else None,
         )
         facts = LaneFacts(
             repo=plan.repo,
@@ -2484,12 +2491,14 @@ class QaWorker:
         config = next(item for item in plan.qa.runners if item.name == runner)
         brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
         if runner == CLAUDE_CLOUD_RUNNER:
-            try:
-                check_brief(brief)
-            except BriefTooLarge:
-                links = replace(links, startup=())
-                facts = replace(facts, links=links)
-                brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
+            for fallback in ({"heartbeat": None}, {"heartbeat": None, "startup": ()}):
+                try:
+                    check_brief(brief)
+                    break
+                except BriefTooLarge:
+                    links = replace(links, **fallback)
+                    facts = replace(facts, links=links)
+                    brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
         return Lane(
             lane_id=row.lane_id,
             brief=brief,
@@ -2537,6 +2546,8 @@ class QaWorker:
             )
             if observed and result is None:
                 self._progress(row, Milestone.CHECKPOINT)
+            if not observed:
+                self._read_heartbeat(row, plan.repo)
             if not observed and self._observes_final_checkpoint(row.runner) and self._streams_activity(row.runner):
                 pending.append((row, ("gap", "ended-without-result")))
                 return
@@ -2563,6 +2574,18 @@ class QaWorker:
             return False
         self._record_stop_reply(row, before, self._read_stop_reply(row))
         return True
+
+    def _read_heartbeat(self, row: LaneRow, repo: str) -> None:
+        if row.runner != CLAUDE_CLOUD_RUNNER:
+            return
+        key = f"{lane_prefix(repo, row.run_id, row.lane_no)}{HEARTBEAT_DIR}attempt-{row.attempt}.txt"
+        try:
+            data = _fetch(self.storage(repo), key, HEARTBEAT_CAP)
+        except Exception:
+            return
+        heartbeat = parse_heartbeat(data, run_id=row.run_id, lane=row.lane_no, attempt=row.attempt)
+        if heartbeat is not None:
+            self._progress(row, heartbeat=heartbeat)
 
     def _note_provider_state(self, row: LaneRow) -> None:
         if row.runner == LOCAL_DOCKER_RUNNER:
@@ -2633,6 +2656,8 @@ class QaWorker:
         observed, partial = self._observe_deadline(plan, row)
         if observed == "no-result":
             observed = self._observe_deadline_checkpoint(plan, row)
+        if observed in ("no-result", "empty"):
+            self._read_heartbeat(row, plan.repo)
 
         if not stopped:
             self._mark_timeout_stop_unconfirmed(row, observed, result=partial)
@@ -3031,6 +3056,7 @@ class QaWorker:
                 polled, whole = times, True
             else:
                 polled, whole = self._poll(row, repo, target, activity, times)
+                self._read_heartbeat(row, repo)
             finish = closed and polled > 0 and whole
             if finish:
                 self._end_stream(row)
