@@ -1877,20 +1877,31 @@ def test_final_observation_keeps_validated_boundary_at_deadline(
     _restart(lab)
     for phase in ("checkout-start", "checkout"):
         lab.storage.objects[_first_live_key(runner, f"startup/{phase}.json")] = receipts[phase]
+    held = threading.Event()
     release = threading.Event()
     fetch = lab.storage.fetch
 
     def hold(key: str, dest: Path, cap: int) -> bool:
         if key.endswith("/checkout.json"):
+            held.set()
             release.wait(5)
         return fetch(key, dest, cap)
 
-    monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 0.05)
+    class DeadlineAtHold(threading.Thread):
+        def join(self, timeout: float | None = None) -> None:
+            if self.name.endswith("(probe)"):
+                held.wait(5)
+                timeout = 0
+            super().join(timeout)
+
+    monkeypatch.setattr(qa_cloud.threading, "Thread", DeadlineAtHold)
+    monkeypatch.setattr(qa_cloud, "TELEMETRY_FINISH_TIMEOUT", 30)
     monkeypatch.setattr(lab.storage, "fetch", hold)
     try:
         _end_at(lab, row, runner, end, 45)
     finally:
         release.set()
+    assert held.is_set()
     saved = _saved_startup(lab, row)
     assert (diagnose(saved).stage, saved.observer) == ("checkout-in-progress", "unavailable")
     assert any("stalled at checkout-in-progress;" in line for line in lab.logs)
