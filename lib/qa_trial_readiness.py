@@ -943,14 +943,18 @@ def _exact_str(value: object) -> str | None:
 
 def render_readiness(report: object) -> str:
     if type(report) is not PairReadinessReport or not _consistent_report(report):
-        raise ValueError("unsafe readiness report")
+        raise ValueError("unsafe readiness report") from None
     try:
         rendered = dataclasses.replace(
             report,
             revision=_group_hex(report.revision, 40, 4) if report.capable else None,
             fixture_digest=_group_hex(report.fixture_digest, 64, 8) if report.capable else None,
             refusals=tuple(
-                _refusal(_exact_str(item.code), _exact_str(item.field), _exact_str(item.provider))
+                _refusal(
+                    _exact_str(getattr(item, "code", None)),
+                    _exact_str(getattr(item, "field", None)),
+                    _exact_str(getattr(item, "provider", None)),
+                )
                 for item in report.refusals
             ),
         )
@@ -958,7 +962,7 @@ def render_readiness(report: object) -> str:
     except (ValueError, TypeError):
         raise ValueError("unsafe readiness report") from None
     if redact(out) != out or _PRIVATE_PATH.search(out) or _UNGROUPED_HEX.search(out):
-        raise ValueError("unsafe readiness report")
+        raise ValueError("unsafe readiness report") from None
     return out
 
 

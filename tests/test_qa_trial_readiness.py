@@ -2872,3 +2872,36 @@ def test_render_readiness_refuses_forged_authority(name: str, value: object, for
         object.__setattr__(report, name, value)
 
     _assert_unsafe_without_echo(report)
+
+
+_UNSAFE_REPORTS = {
+    **_MALFORMED_REPORTS,
+    "forged-default-launches": lambda: replace(_capable_report("live"), default_launches=_TOKEN),
+    "forged-pair-enabled": lambda: replace(_capable_report("live"), pair_enabled=True),
+}
+
+
+@pytest.mark.parametrize("build", _UNSAFE_REPORTS.values(), ids=_UNSAFE_REPORTS.keys())
+def test_render_readiness_refusal_hides_active_exception(build) -> None:
+    report = build()
+    try:
+        int(_TOKEN)
+    except ValueError:
+        _assert_unsafe_without_echo(report)
+
+
+@pytest.mark.parametrize("name", ["code", "field", "provider", "reason"])
+def test_render_readiness_handles_missing_refusal_attribute(name: str) -> None:
+    report = _refused_report()
+    object.__delattr__(report.refusals[0], name)
+
+    if name == "code":
+        _assert_unsafe_without_echo(report)
+        return
+    out = readiness.render_readiness(report)
+    expected = readiness._refusal(
+        "missing_field",
+        "unknown_field" if name == "field" else "revision",
+        "unknown_provider" if name == "provider" else CLAUDE,
+    )
+    assert _assert_safe_render(out)["refusals"] == [dataclasses.asdict(expected)]
