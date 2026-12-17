@@ -350,19 +350,19 @@ def _post_receipt(spec: StartupSpec, phase: str) -> bool:
         return False
 
 
-def _lane_output(spec: StartupSpec, name: str) -> bool:
-    path = name.rstrip("/")
-    return any(path == output or path.startswith(output + "/") for output in spec.lane_outputs)
+def _lane_output(spec: StartupSpec, name: bytes) -> bool:
+    path = name.rstrip(b"/")
+    return any(path == output or path.startswith(output + b"/") for output in map(os.fsencode, spec.lane_outputs))
 
 
 def _checkout(run: _Run) -> bool:
     spec = run.spec
 
-    def _git(path: Path, *args: str, strip: bool = True) -> str:
+    def _git(path: Path, *args: str, text: bool = True):
         _require_budget(spec)
-        result = _command(run, ["git", *args], cwd=path)
+        result = _command(run, ["git", *args], cwd=path, text=text)
         result.check_returncode()
-        return result.stdout.strip() if strip else result.stdout
+        return result.stdout.strip() if text else result.stdout
 
     clone, tree, sha = spec.clone_dir.resolve(), spec.worktree_dir.resolve(), spec.commit
     if Path(_git(clone, "rev-parse", "--show-toplevel")) != clone or clone == tree:
@@ -381,10 +381,10 @@ def _checkout(run: _Run) -> bool:
         hidden = [line[2:] for line in _git(tree, "ls-files", "-v").splitlines() if not line.startswith("H ")]
         changed = _git(tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no")
         untracked = _git(tree, "-c", "core.fsmonitor=false", "status", "-z", "--porcelain", "--untracked-files=all",
-                         "--ignored=matching", strip=False).split("\0")
+                         "--ignored=matching", text=False).split(b"\0")
         dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()),
-                 *(entry[3:] for entry in untracked if entry[:3] == "?? " or
-                   entry[:3] == "!! " and not _lane_output(spec, entry[3:]))]
+                 *(entry[3:].decode(errors="replace") for entry in untracked
+                   if entry[:3] == b"?? " or entry[:3] == b"!! " and not _lane_output(spec, entry[3:]))]
         if dirty:
             raise ValueError(f"worktree has local changes, left untouched: {', '.join(dirty[:5])}")
         reused = _git(tree, "rev-parse", "HEAD") == sha and _git(tree, "branch", "--show-current") == ""
@@ -717,11 +717,12 @@ def _stop_boot(run: _Run) -> None:
         owner.unlink()
 
 
-def _command(run: _Run, args: list[str], *, cwd: Path) -> subprocess.CompletedProcess:
+def _command(run: _Run, args: list[str], *, cwd: Path, text: bool = True) -> subprocess.CompletedProcess:
+    encoding = dict(encoding="utf-8", errors="replace") if text else {}
     with run.defer_sigterm():
         proc = run.cmd_proc = subprocess.Popen(
             args, cwd=cwd, env=_with_loopback_no_proxy(os.environ), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", start_new_session=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **encoding,
         )
     try:
         out, err = proc.communicate(timeout=_remaining(run.spec))

@@ -297,6 +297,38 @@ def test_ignored_module_an_earlier_boot_created_blocks_reuse_and_switch(tmp_path
     assert lines(tree / "launches") == ["target target"]
 
 
+@pytest.mark.parametrize("name, switch, status", [
+    ("built\rlogs", False, "BLOCKED"), ("built\rlogs", True, "BLOCKED"), ("built\nlogs", False, "READY"),
+])
+def test_ignored_path_matches_declared_output_only_byte_for_byte(tmp_path, name, switch, status):
+    target = make_repo(tmp_path)
+    origin = tmp_path / "origin"
+    (origin / "version").write_text("next")
+    git(origin, "commit", "-am", "next")
+    revision = git(origin, "rev-parse", "HEAD") if switch else target
+    with open(tmp_path / "clone" / ".git" / "info" / "exclude", "a") as f:
+        f.write("/built*/\n")
+    lane = dict(boot="echo $$ >> launches", outputs=[*LANE_OUTPUTS, "built\nlogs"])
+    assert run_candidate_startup(StartupSpec.load(write_spec(tmp_path, target, {}, lane=lane))).status == "READY"
+    tree = tmp_path / "worktree"
+    (tree / name).mkdir()
+    (tree / name / "local_settings.py").write_text("VALUE = 'local'\n")
+    before = source(tree)
+    with FakeUploadCollector("run", 1, 1, revision) as collector:
+        spec = StartupSpec.load(write_spec(tmp_path, revision, collector.urls(), lane=lane))
+        result = run_candidate_startup(spec)
+        assert result.status == status
+        if status == "READY":
+            assert result.reused and [r.phase for r in collector.observed() if r.accepted] == list(FULL)
+            return
+        assert (result.failure_class, result.stage, result.posted) == ("setup", "checkout", ("checkout-start",))
+        assert [r.phase for r in collector.observed() if r.accepted] == ["checkout-start"]
+    assert not (spec.startup_dir / "checkout.json").exists()
+    assert source(tree) == before
+    assert git(tree, "rev-parse", "HEAD") == target
+    assert len(lines(tree / "launches")) == 1
+
+
 @pytest.mark.parametrize("outputs", [["/built"], ["built/"], ["."], [".."], ["built/../version"], [".git"], [""], "built", [1]])
 def test_spec_rejects_lane_outputs_that_are_not_normalized_relative_paths(tmp_path, outputs):
     with pytest.raises(ValueError):
