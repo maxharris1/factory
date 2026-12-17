@@ -60,6 +60,19 @@ before it checks the size, so a recovered lane keeps its session even when a
 fresh render no longer fits. Cursor lanes keep their receipts. See the
 [brief-cap tests](../tests/test_qa_cloud.py).
 
+## Did the offline rehearsal observe a boot refusal?
+
+The [startup rehearsal](../scripts/qa_startup_rehearsal.py) compares execution
+with accepted receipts for each arm. A refusal leaves the launch count at zero.
+A dropped refusal reads `refused` / `none`, while an interruption before the
+boot decision reads `none` / `none`. On restart, an earlier start can appear in
+`accepted_phases` alongside a later refusal in the boot check.
+
+`executed` counts distinct stages with an actual outcome, including refusal.
+`missing` counts stages with an unobserved outcome. The `accepted`, `rejected`
+and `dropped` counts cover individual uploads, including checkout-start and
+repeated posts. See the [loopback comparisons](../tests/test_qa_startup_rehearsal.py).
+
 ## Could a failed Claude launch already be running?
 
 [Private lane diagnosis](../lib/qa_lane_diagnosis.py) counts each resolved

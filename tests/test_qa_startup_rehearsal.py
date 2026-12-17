@@ -9,11 +9,12 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from http.client import HTTPConnection
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -21,15 +22,18 @@ import pytest
 
 from lib.brief import render_qa_brief
 from lib.factory_md import QaLane
+from lib.qa_cloud import _startup_receipt
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
+from lib.qa_lane_progress import Milestone
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP
 from scripts.qa_startup_rehearsal import (
     BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, ArmResult, CaseParity, FakeUploadCollector,
     ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _drive, _git_env, _Invocation, _parity_diffs,
-    anchor_facts, build_comparison_report, compare_case, compare_stages, main,
+    _stranger_server, anchor_facts, build_comparison_report, compare_case, compare_stages, main,
     render_candidate_brief, run_baseline, run_candidate_startup,
 )
 from tests.procs import alive as running
+from tests.regenerate_brief_snapshots import QA_FACTS
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/qa_startup_rehearsal.py"
 MISSING = "a" * 40
@@ -99,6 +103,28 @@ def test_collector_accepts_exact_receipt_and_rejects_extra_key_wrong_type_and_ov
             doctor = dict(receipt, phase="doctor", outcome=outcome)
             assert upload(urls[f"doctor-{outcome}"], json.dumps(doctor).encode()) == 204
         assert upload(urls["checkout"] + "-unknown", valid) == 404
+
+
+def test_invalid_refusal_bytes_establish_nothing():
+    row = SimpleNamespace(run_id="run", lane_no=1, attempt=1, commit=MISSING)
+    receipt = dict(schema=1, run_id="run", lane=1, attempt=1, commit=MISSING, phase="boot", outcome="refused")
+    valid = json.dumps(receipt).encode()
+    invalid = [
+        valid[:-1], b"\xff", valid.ljust(STARTUP_RECEIPT_CAP + 1), b'{"outcome":"ok",' + valid[1:],
+        *(json.dumps(receipt | change).encode() for change in (
+            dict(outcome="stopped"), dict(outcome=["refused"]), dict(attempt=2), dict(attempt="1"),
+            dict(lane=True), dict(run_id="stale"), dict(commit="b" * 40), dict(phase="ready"), dict(extra=1),
+        )),
+    ]
+    with FakeUploadCollector("run", 1, 1, MISSING) as collector:
+        for data in invalid:
+            assert _startup_receipt(data, row, "boot") is None
+            assert upload(collector.urls()["boot"], data) == 400
+        observed = collector.observed()
+    assert len(observed) == len(invalid)
+    assert all(not r.accepted and r.outcome is None for r in observed)
+    refused = StartupOutcome("BLOCKED", "setup", "boot", reached=("checkout",), boot_refused=True)
+    assert compare_stages(refused, observed)[1] == StageCheck("boot", "refused", "none", "unobserved")
 
 
 def git(path, *args):
@@ -272,10 +298,11 @@ def test_unrelated_listener_is_refused_and_left_running(tmp_path):
                              base_url=f"http://127.0.0.1:{port}")
             result = run_candidate_startup(spec)
             assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "boot")
-            assert "did not start" in result.detail and "boot" not in result.posted
+            assert "did not start" in result.detail and result.boot_refused
+            assert result.reached == ("checkout",) and result.posted == FULL[:3]
             assert not (spec.worktree_dir / "booted").exists()
             assert not (spec.startup_dir / "owner").exists()
-            assert "boot" not in [r.phase for r in collector.observed()]
+            assert collector.observed()[-1].outcome == "refused"
             assert answers(port)
     finally:
         stranger.shutdown()
@@ -611,6 +638,34 @@ def test_stage_comparison_matches_actual_at_checkout_boot_ready_doctor(tmp_path)
     assert checks == tuple(StageCheck(stage, "none", "none", "match")
                            for stage in ("checkout", "boot", "ready", "doctor"))
     assert all(check.verdict == "false_success" for check in compare_stages(blocked, observed))
+
+
+@pytest.mark.parametrize("actual,seen,verdict", [
+    ("none", "ok", "false_success"), ("none", "refused", "false_success"),
+    ("refused", "ok", "false_success"), ("refused", "none", "unobserved"),
+    ("ok", "refused", "contradicted"), ("ok", "none", "unobserved"),
+])
+def test_stage_checks_never_match_when_observation_differs(actual, seen, verdict):
+    reached = ("checkout", "boot") if actual == "ok" else ("checkout",)
+    result = StartupOutcome("BLOCKED", "setup", "boot", reached=reached, boot_refused=actual == "refused")
+    observed = [] if seen == "none" else [ObservedReceipt("boot", None, 0, True, outcome=seen)]
+    assert compare_stages(result, observed)[1] == StageCheck("boot", actual, seen, verdict)
+
+
+def test_interruption_after_checkout_is_not_a_refusal():
+    result = StartupOutcome("BLOCKED", "setup", "boot", reached=("checkout",), detail="received SIGTERM")
+    observed = [ObservedReceipt(phase, None, 0, True, outcome="ok") for phase in FULL[:2]]
+    assert compare_stages(result, observed)[1] == StageCheck("boot", "none", "none", "match")
+
+
+def test_started_boot_cannot_mask_a_missing_or_spurious_refusal():
+    started = StartupOutcome("BLOCKED", "setup", "ready", reached=("checkout", "boot"))
+    restarted = replace(started, stage="boot", boot_refused=True)
+    ok = ObservedReceipt("boot", None, 0, True, outcome="ok")
+    refusal = replace(ok, outcome="refused")
+    assert compare_stages(restarted, [ok])[1] == StageCheck("boot", "refused", "none", "unobserved")
+    assert compare_stages(started, [ok, refusal])[1] == StageCheck("boot", "ok", "refused", "contradicted")
+    assert compare_stages(restarted, [ok, refusal])[1] == StageCheck("boot", "refused", "refused", "match")
 
 
 @pytest.mark.parametrize("doctor,status,phase", [
@@ -960,9 +1015,9 @@ def test_baseline_executor_follows_rendered_recovery_prose(tmp_path):
 
 PARITY_CASES = (
     "exact-revision", "long-running", "finite", "reuse",
-    "stranger", "doctor-recovers", "doctor-blocked", "missing-revision",
+    "stranger", "boot-exits", "doctor-recovers", "doctor-blocked", "missing-revision",
 )
-FAULT_CASES = ("dropped-receipts", "repeated", "reserve-exhausted", "interrupted-restart", "concurrent")
+FAULT_CASES = ("stranger-dropped", "dropped-receipts", "repeated", "reserve-exhausted", "interrupted-restart", "concurrent")
 ALL_MATCH = ["match"] * 4
 
 
@@ -972,6 +1027,23 @@ def verdicts(arm):
 
 def test_cases_are_parity_rows_then_fault_rows():
     assert tuple(CASES) == PARITY_CASES + FAULT_CASES
+
+
+@pytest.mark.parametrize("runner", CLOUD_RUNNERS)
+@pytest.mark.parametrize("case,outcome,milestone", [
+    ("stranger", "refused", Milestone.BOOT_REFUSED), ("boot-exits", "ok", Milestone.BOOT_STARTED),
+])
+def test_boot_bytes_classify_alike_in_worker_and_collector(tmp_path, runner, case, outcome, milestone):
+    parity = compare_case(case, runner, work_root=tmp_path)
+    row = SimpleNamespace(run_id=QA_FACTS.run_id, lane_no=QA_FACTS.lane, attempt=QA_FACTS.attempt,
+                          commit=parity.baseline.head)
+    data = (tmp_path / "baseline" / "swarm" / f"startup-{row.lane_no}" / "boot.json").read_bytes()
+    assert _startup_receipt(data, row, "boot") == milestone
+    with FakeUploadCollector(row.run_id, row.lane_no, row.attempt, row.commit) as collector:
+        assert upload(collector.urls()["boot"], data) == 204
+        receipt, = collector.observed()
+        assert receipt.accepted and receipt.outcome == outcome
+    assert (tmp_path / "candidate" / "startup" / "boot.json").read_bytes() == data
 
 
 @pytest.mark.parametrize("case", PARITY_CASES)
@@ -995,7 +1067,16 @@ def test_parity(case, runner):
     elif case == "stranger":
         assert not base.ready and base.launches == 0 and base.stranger_alive is True
         assert base.accepted_phases == ("checkout-start", "checkout")
+        assert base.stages[1:] == (
+            StageCheck("boot", "refused", "refused", "match"),
+            StageCheck("ready", "none", "none", "match"),
+            StageCheck("doctor", "none", "none", "match"),
+        )
         assert cand.setup_line and cand.setup_line.startswith("BLOCKED failure_class=setup stage=boot:")
+    elif case == "boot-exits":
+        assert not base.ready and base.launches == 1 and base.accepted_phases == FULL[:3]
+        assert base.stages[1] == StageCheck("boot", "ok", "ok", "match")
+        assert cand.setup_line and cand.setup_line.startswith("BLOCKED failure_class=setup stage=ready:")
     elif case == "doctor-recovers":
         assert base.ready and base.launches == 1 and cand.setup_line is None
         assert base.accepted_phases == ("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed")
@@ -1021,13 +1102,20 @@ def test_fault_matrix(case, runner):
         assert arm.live_services <= 1
         assert arm.foreign_alive is (True if case in ("repeated", "interrupted-restart", "concurrent") else None)
         assert arm.setup_line is None or arm.setup_line.startswith("BLOCKED failure_class=setup stage=")
-    if case == "dropped-receipts":
+    if case == "stranger-dropped":
+        for arm in (base, cand):
+            assert not arm.ready and arm.launches == 0 and arm.stranger_alive
+            assert arm.accepted_phases == FULL[:2]
+            assert arm.stages[1] == StageCheck("boot", "refused", "none", "unobserved")
+            assert arm.counts.missing == arm.counts.dropped == 1
+    elif case == "dropped-receipts":
         assert base == cand
         assert cand.ready and cand.launches == 1 and cand.live_services == 1
         assert cand.accepted_phases == ("checkout-start", "checkout", "boot")
         assert verdicts(cand) == ["match", "match", "unobserved", "unobserved"]
     elif case == "repeated":
-        assert base == cand
+        assert base == replace(cand, counts=base.counts)
+        assert base.counts.accepted == 5 and cand.counts.accepted == 11
         assert cand.ready and cand.launches == 1 and cand.live_services == 1
         assert cand.accepted_phases == FULL and verdicts(cand) == ALL_MATCH
     elif case == "reserve-exhausted":
@@ -1042,6 +1130,7 @@ def test_fault_matrix(case, runner):
         assert cand.accepted_phases == FULL and verdicts(cand) == ALL_MATCH
         assert not base.ready and base.launches == 1 and base.live_services == 1
         assert base.accepted_phases == ("checkout-start", "checkout", "boot") and verdicts(base) == ALL_MATCH
+        assert base.stages[1] == StageCheck("boot", "refused", "refused", "match")
     else:
         assert cand.ready and cand.setup_line is None and cand.launches == 1 and cand.live_services == 1
         assert cand.accepted_phases == FULL and verdicts(cand) == ALL_MATCH
@@ -1050,10 +1139,44 @@ def test_fault_matrix(case, runner):
     report = build_comparison_report((parity,), ())
     assert report.recommendation == "go" and report.diffs == ()
     assert all(entry["reason"] == CASES[case].divergence for entry in report.divergences)
-    if case in ("dropped-receipts", "repeated"):
+    if case in ("stranger-dropped", "dropped-receipts", "repeated"):
         assert report.divergences == ()
     elif case != "concurrent":
         assert {"ready", "launches", "accepted_phases"} <= {entry["attr"] for entry in report.divergences}
+
+
+@pytest.mark.parametrize("case,executed,accepted,dropped", [
+    ("stranger", 2, 3, 0), ("stranger-dropped", 2, 2, 1), ("dropped-receipts", 4, 3, 2),
+])
+def test_counts_are_separate_and_payload_free(case, executed, accepted, dropped):
+    parity = compare_case(case, "claude-cloud")
+    report = build_comparison_report((parity,), ())
+    for arm in (parity.baseline, parity.candidate):
+        assert asdict(arm.counts) == dict(executed=executed, accepted=accepted, rejected=0,
+                                          dropped=dropped, missing=dropped)
+    encoded = json.dumps(report.to_dict())
+    assert all(key not in encoded for key in (QA_FACTS.run_id, '"outcome"', '"schema"', '"payload"'))
+
+
+def test_wrong_attempt_counts_rejections_without_losing_actual_refusal(tmp_path):
+    target, port = make_repo(tmp_path), free_port()
+    lane = CASES["stranger"].lane_config(port)
+    with _stranger_server(port), FakeUploadCollector("run", 1, 2, target) as collector:
+        facts = anchor_facts(collector.root, lane_config=lane, commit=target, run_id="run", lane=1, attempt=1)
+        arm = run_baseline(facts, "cursor-cloud", tmp_path / "clone", tmp_path / "baseline", collector=collector)
+    assert arm.launches == 0 and arm.accepted_phases == ()
+    assert arm.stages[1] == StageCheck("boot", "refused", "none", "unobserved")
+    assert asdict(arm.counts) == dict(executed=2, accepted=0, rejected=3, dropped=0, missing=2)
+
+
+def test_stranger_report_rejects_silence_even_when_both_arms_agree():
+    stages = (StageCheck("checkout", "ok", "ok", "match"),
+              *(StageCheck(stage, "none", "none", "match") for stage in ("boot", "ready", "doctor")))
+    base = ArmResult(False, MISSING, FULL[:2], 0, True, stages=stages)
+    cand = replace(base, setup_line="BLOCKED failure_class=setup stage=boot: interrupted")
+    for case in ("stranger", "stranger-dropped"):
+        parity = CaseParity(case, "cursor-cloud", base, cand, ())
+        assert build_comparison_report((parity,), ()).recommendation == "no-go"
 
 
 @pytest.mark.parametrize("contends", (False, True))
