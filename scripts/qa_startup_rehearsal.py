@@ -352,6 +352,9 @@ def _post_receipt(spec: StartupSpec, phase: str, outcome: str = "ok") -> bool:
     data = (json.dumps(payload, separators=(",", ":")) + "\n").encode()
     if len(data) > STARTUP_RECEIPT_CAP:
         return False
+    timeout = _budget(spec)
+    if timeout <= 0:
+        return False
     try:
         (spec.startup_dir / f"{phase}.json").write_bytes(data)
         url = spec.receipt_urls.get(phase, "")
@@ -362,9 +365,6 @@ def _post_receipt(spec: StartupSpec, phase: str, outcome: str = "ok") -> bool:
                   'Content-Type: application/json\r\n\r\n')
         body = header.encode() + data + f"\r\n--{boundary}--\r\n".encode()
         request = Request(url, body, {"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        timeout = _budget(spec)
-        if timeout <= 0:
-            return False
         opener = build_opener(ProxyHandler({})) if urlsplit(url).hostname in _LOOPBACK_HOSTS else build_opener()
         with opener.open(request, timeout=timeout) as response:
             return 200 <= response.status < 300
@@ -372,9 +372,15 @@ def _post_receipt(spec: StartupSpec, phase: str, outcome: str = "ok") -> bool:
         return False
 
 
-def _lane_output(spec: StartupSpec, name: bytes) -> bool:
-    path = name.rstrip(b"/")
-    return any(path == output or path.startswith(output + b"/") for output in map(os.fsencode, spec.lane_outputs))
+def _lane_output(outputs: frozenset[bytes], name: bytes) -> bool:
+    parts = name.rstrip(b"/").split(b"/")
+    return any(b"/".join(parts[:i]) in outputs for i in range(1, len(parts) + 1))
+
+
+def _in_budget(spec: StartupSpec, items):
+    for item in items:
+        _require_budget(spec)
+        yield item
 
 
 def _checkout(run: _Run) -> bool:
@@ -400,13 +406,15 @@ def _checkout(run: _Run) -> bool:
         common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
         if Path(_git(tree, "rev-parse", "--show-toplevel")) != tree or _git(tree, *common) != _git(clone, *common):
             raise ValueError("worktree path belongs to another repository")
-        hidden = [line[2:] for line in _git(tree, "ls-files", "-v").splitlines() if not line.startswith("H ")]
+        hidden = _git(tree, "ls-files", "-v").splitlines()
         changed = _git(tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no")
         untracked = _git(tree, "-c", "core.fsmonitor=false", "status", "-z", "--porcelain", "--untracked-files=all",
                          "--ignored=matching", text=False).split(b"\0")
-        dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()),
-                 *(entry[3:].decode(errors="replace") for entry in untracked
-                   if entry[:3] == b"?? " or entry[:3] == b"!! " and not _lane_output(spec, entry[3:]))]
+        outputs = frozenset(map(os.fsencode, _in_budget(spec, spec.lane_outputs)))
+        dirty = [*(line[2:] for line in _in_budget(spec, hidden) if not line.startswith("H ")),
+                 *(line.split(maxsplit=1)[1] for line in _in_budget(spec, changed.splitlines())),
+                 *(entry[3:].decode(errors="replace") for entry in _in_budget(spec, untracked)
+                   if entry[:3] == b"?? " or entry[:3] == b"!! " and not _lane_output(outputs, entry[3:]))]
         if dirty:
             raise ValueError(f"worktree has local changes, left untouched: {', '.join(dirty[:5])}")
         reused = _git(tree, "rev-parse", "HEAD") == sha and _git(tree, "branch", "--show-current") == ""
@@ -711,20 +719,26 @@ def _started(pgid: int, pid: int) -> bool:
     return False
 
 
-def _stop(pgid: int) -> None:
+def _stop(pgid: int, proc: subprocess.Popen | None = None) -> None:
     if pgid <= 1:
         return
-    for sig in (signal.SIGTERM, 0, 0, 0, signal.SIGKILL):
+    grace = time.monotonic() + 0.8
+    sig = signal.SIGTERM
+    while True:
         try:
             os.killpg(pgid, sig)
         except (ProcessLookupError, PermissionError):
             return
-        if sig != signal.SIGKILL:
-            time.sleep(0.2)
+        if sig == signal.SIGKILL:
+            return
+        time.sleep(0.01)
+        if proc is not None:
+            proc.poll()
+        sig = 0 if time.monotonic() < grace else signal.SIGKILL
 
 
 def _stop_child(proc: subprocess.Popen) -> None:
-    _stop(proc.pid)
+    _stop(proc.pid, proc)
     with suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=2)
 
@@ -885,7 +899,9 @@ def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
                 for phase in STARTUP_PHASES:
                     (spec.startup_dir / f"{phase}.json").unlink(missing_ok=True)
                 run.post("checkout-start")
-                run.reused = _checkout(run)
+                reused = _checkout(run)
+                _require_budget(spec)
+                run.reused = reused
                 run.reach("checkout")
                 run.post("checkout")
                 _boot(run)
