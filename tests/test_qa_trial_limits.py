@@ -16,19 +16,25 @@ import pytest
 
 from lib import qa_trial_limits as limits
 from lib.qa_trial_limits import (
+    CLEAN_PAIR,
     LEDGER_FILE,
     LOCK_FILE,
+    NEON_PAIR,
     TRIAL_PROVIDERS,
     BudgetApproval,
     LedgerPathError,
     LedgerSnapshot,
     MeterObservation,
     OperatorOptIn,
+    PairBudgetApproval,
+    PairOptIn,
+    PairStopCapability,
     PreflightAuthorization,
     ReservationRecord,
     ReservationStatus,
     StopCapability,
     TrialLedger,
+    TrialPair,
     TrialTarget,
     check_launch_budget,
     guarded_launch,
@@ -1890,3 +1896,191 @@ def test_replay_preserves_late_arm_discovered_after_trigger_stop_invalidates_pen
     invalid_snap = TrialLedger(invalid_dir).snapshot()
     assert invalid_snap.integrity_uncertain and invalid_snap.integrity_reasons == ("record-transition-invalid",)
     assert invalid_snap.reservations[invalid_rid].arm_id is None
+
+
+NEON = NEON_PAIR.pair_id
+NEON_CAPS = {"claude-cloud": 5, "gemini-trial": 5}
+
+
+def neon_auth(**changes: object) -> PreflightAuthorization:
+    auth = PreflightAuthorization(
+        target=TrialTarget(REV, DIGEST),
+        opt_in=PairOptIn(True, NEON, REV, DIGEST),
+        approval=PairBudgetApproval(True, NEON, REV, DIGEST, NEON_CAPS, Decimal("8")),
+        meter=MeterObservation(available=True, trustworthy=True),
+        stop_capability=PairStopCapability(NEON, frozenset(NEON_PAIR.providers)),
+    )
+    return dataclasses.replace(auth, **changes)
+
+
+def neon_approval(**changes: object) -> PairBudgetApproval:
+    return dataclasses.replace(neon_auth().approval, **changes)
+
+
+def test_original_approval_binds_only_original_pair(tmp_path: Path) -> None:
+    assert validate_preflight(good_auth(), pair=CLEAN_PAIR).allowed
+    for pair_id in (CLEAN_PAIR.pair_id, NEON):
+        pair_records = {
+            "opt-in-pair-mismatch": good_auth(opt_in=PairOptIn(True, pair_id, REV, DIGEST)),
+            "approval-pair-mismatch": good_auth(approval=PairBudgetApproval(True, pair_id, REV, DIGEST, {"claude-cloud": 5, "cursor-cloud": 5}, 8)),
+            "stop-capability-pair-mismatch": good_auth(stop_capability=PairStopCapability(pair_id, frozenset(TRIAL_PROVIDERS))),
+        }
+        for reason, auth in pair_records.items():
+            assert validate_preflight(auth).reasons == (reason,)
+
+    refused = validate_preflight(good_auth(), pair=NEON_PAIR)
+    assert refused.reasons == ("opt-in-pair-mismatch", "approval-pair-mismatch", "stop-capability-pair-mismatch")
+    launcher = LedgerLauncher()
+    result = TrialLedger(tmp_path, pair=NEON_PAIR).launch(good_auth(), launcher, provider="claude-cloud", worst_case_cost=1)
+    assert result.reasons == ("preflight-not-allowed",)
+    assert launcher.calls == [] and ledger_bytes(tmp_path) == b""
+
+
+NEON_REJECTED = {
+    "opt-in-missing": (neon_auth(opt_in=None), "opt-in-missing"),
+    "opt-in-disabled": (neon_auth(opt_in=PairOptIn(False, NEON, REV, DIGEST)), "opt-in-disabled"),
+    "opt-in-other-revision": (neon_auth(opt_in=PairOptIn(True, NEON, "c" * 40, DIGEST)), "opt-in-target-mismatch"),
+    "opt-in-other-digest": (neon_auth(opt_in=PairOptIn(True, NEON, REV, "sha256:" + "d" * 64)), "opt-in-target-mismatch"),
+    "opt-in-clean-id": (neon_auth(opt_in=PairOptIn(True, CLEAN_PAIR.pair_id, REV, DIGEST)), "opt-in-pair-mismatch"),
+    "opt-in-other-version": (neon_auth(opt_in=PairOptIn(True, "claude-gemini-neon-clean-v2", REV, DIGEST)), "opt-in-pair-mismatch"),
+    "approval-unapproved": (neon_auth(approval=neon_approval(approved=False)), "approval-not-granted"),
+    "approval-clean-id": (neon_auth(approval=neon_approval(pair=CLEAN_PAIR.pair_id)), "approval-pair-mismatch"),
+    "approval-clean-caps": (neon_auth(approval=neon_approval(provider_caps={"claude-cloud": 5, "cursor-cloud": 5})), "provider-caps-mismatch"),
+    "approval-adds-cursor": (neon_auth(approval=neon_approval(provider_caps={**NEON_CAPS, "cursor-cloud": 5})), "provider-caps-mismatch"),
+    "approval-no-gemini-cap": (neon_auth(approval=neon_approval(provider_caps={"claude-cloud": 5})), "provider-cap-invalid:gemini-trial"),
+    "stop-missing": (neon_auth(stop_capability=None), "stop-capability-missing"),
+    "stop-clean-id": (neon_auth(stop_capability=PairStopCapability(CLEAN_PAIR.pair_id, frozenset(NEON_PAIR.providers))), "stop-capability-pair-mismatch"),
+    "stop-claude-only": (neon_auth(stop_capability=PairStopCapability(NEON, frozenset({"claude-cloud"}))), "stop-capability-unconfirmed"),
+}
+
+
+@pytest.mark.parametrize(("auth", "reason"), NEON_REJECTED.values(), ids=NEON_REJECTED.keys())
+def test_neon_pair_requires_own_opt_in_approval_caps_and_stop(auth: PreflightAuthorization, reason: str) -> None:
+    from lib.qa_runners import gemini_trial
+
+    assert NEON_PAIR.providers == ("claude-cloud", gemini_trial.PROVIDER)
+    assert validate_preflight(neon_auth(), pair=NEON_PAIR).allowed
+    decision = validate_preflight(auth, pair=NEON_PAIR)
+    assert not decision.allowed and reason in decision.reasons
+    launcher = FakeLauncher()
+    for provider in NEON_PAIR.providers:
+        assert not guarded_launch(auth, launcher, provider=provider, worst_case_cost=1, pair=NEON_PAIR).allowed
+    unregistered = TrialPair("claude-gemini-neon-clean-v2", NEON_PAIR.providers)
+    assert validate_preflight(neon_auth(), pair=unregistered).reasons == ("pair-unknown",)
+    assert not guarded_launch(neon_auth(), launcher, provider="gemini-trial", worst_case_cost=1, pair=unregistered).allowed
+    assert launcher.calls == []
+
+
+def test_neon_caps_enforced_independently(tmp_path: Path) -> None:
+    auth = neon_auth(approval=neon_approval(provider_caps={"claude-cloud": 3, "gemini-trial": 2}, total_cap=4))
+    neon = TrialLedger(tmp_path / "neon", pair=NEON_PAIR)
+    clean = TrialLedger(tmp_path / "clean")
+    launcher = LedgerLauncher()
+
+    assert neon.launch(auth, launcher, provider="gemini-trial", worst_case_cost=3).reasons == ("provider-cap-exceeded",)
+    assert neon.launch(auth, launcher, provider="gemini-trial", worst_case_cost=2).allowed
+    assert neon.launch(auth, launcher, provider="claude-cloud", worst_case_cost=3).reasons == ("total-cap-exceeded",)
+    for provider in TRIAL_PROVIDERS:
+        assert clean.launch(good_auth(), launcher, provider=provider, worst_case_cost=4).allowed
+    assert launcher.calls == [("gemini-trial", Decimal(2)), ("claude-cloud", Decimal(4)), ("cursor-cloud", Decimal(4))]
+    assert neon.snapshot().provider_reserved == {"claude-cloud": Decimal(0), "gemini-trial": Decimal(2)}
+    assert clean.snapshot().total_reserved == Decimal(8)
+
+
+def test_pair_ledger_refuses_third_launch_and_foreign_provider(tmp_path: Path) -> None:
+    ledger = TrialLedger(tmp_path, pair=NEON_PAIR)
+    launcher = LedgerLauncher()
+    assert ledger.launch(neon_auth(), launcher, provider="cursor-cloud", worst_case_cost=1).reasons == ("provider-unknown",)
+    assert launcher.calls == [] and ledger_bytes(tmp_path) == b""
+
+    for provider in NEON_PAIR.providers:
+        assert ledger.launch(neon_auth(), launcher, provider=provider, worst_case_cost=1).allowed
+    before = ledger_bytes(tmp_path)
+    for provider in NEON_PAIR.providers:
+        refused = ledger.launch(neon_auth(), launcher, provider=provider, worst_case_cost=1)
+        assert refused.reasons == ("provider-limit-reached", "total-limit-reached")
+    assert [p for p, _ in launcher.calls] == list(NEON_PAIR.providers)
+    assert ledger_bytes(tmp_path) == before
+    assert limits.safe_summary(ledger.snapshot())["attempts"] == {"total": "2/2", "claude-cloud": "1/1", "gemini-trial": "1/1", "failed_starts": 0}
+
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / LEDGER_FILE).write_bytes(_line(pair=NEON, seq=1, event="reserve", reservation_id="r1", provider="cursor-cloud", worst_case_cost="1", revision=REV, manifest_digest=DIGEST))
+    snap = TrialLedger(foreign, pair=NEON_PAIR).snapshot()
+    assert snap.integrity_reasons == ("record-fields-invalid",) and snap.reservations == {}
+
+
+def _neon_written(path: Path) -> None:
+    assert TrialLedger(path, pair=NEON_PAIR).launch(neon_auth(), LedgerLauncher(), provider="gemini-trial", worst_case_cost=1).allowed
+
+
+def _clean_written(path: Path) -> None:
+    assert TrialLedger(path).launch(good_auth(), LedgerLauncher(), provider="claude-cloud", worst_case_cost=1).allowed
+
+
+def _neon_with_line(entry: dict) -> object:
+    def write(path: Path) -> None:
+        _neon_written(path)
+        with open(path / LEDGER_FILE, "ab") as f:
+            f.write(_line(**entry))
+    return write
+
+
+REPLAYS = {
+    "neon-opened-as-clean": (_neon_written, CLEAN_PAIR, good_auth()),
+    "clean-opened-as-neon": (_clean_written, NEON_PAIR, neon_auth()),
+    "neon-v2-tag": (_neon_with_line({"pair": "claude-gemini-neon-clean-v2", "seq": 3, "event": "stop_requested", "reason": "operator_cancelled"}), NEON_PAIR, neon_auth()),
+    "neon-untagged-stop": (_neon_with_line({"seq": 3, "event": "stop_requested", "reason": "operator_cancelled"}), NEON_PAIR, neon_auth()),
+}
+
+
+@pytest.mark.parametrize(("write", "pair", "auth"), REPLAYS.values(), ids=REPLAYS.keys())
+def test_ledger_replay_refuses_other_pair_authority(tmp_path: Path, write, pair: TrialPair, auth: PreflightAuthorization) -> None:
+    write(tmp_path)
+    before = ledger_bytes(tmp_path)
+    ledger = TrialLedger(tmp_path, pair=pair)
+    snap = ledger.snapshot()
+    assert snap.integrity_uncertain and snap.integrity_reasons == ("record-pair-mismatch",)
+    launcher = LedgerLauncher()
+    for provider in pair.providers:
+        assert ledger.launch(auth, launcher, provider=provider, worst_case_cost=1).reasons == ("ledger-integrity-uncertain",)
+    assert launcher.calls == [] and ledger_bytes(tmp_path) == before
+
+
+GOLDEN_CLEAN_LEDGER = b"".join(
+    line.encode() + b"\n"
+    for line in (
+        '{"schema":1,"seq":1,"event":"reserve","reservation_id":"00000000000000000000000000000001","provider":"claude-cloud","worst_case_cost":"3","revision":"' + REV + '","manifest_digest":"' + DIGEST + '"}',
+        '{"schema":1,"seq":2,"event":"launch_started","reservation_id":"00000000000000000000000000000001","provider":"claude-cloud","arm_id":"arm-1"}',
+        '{"schema":1,"seq":3,"event":"reserve","reservation_id":"00000000000000000000000000000002","provider":"cursor-cloud","worst_case_cost":"2","revision":"' + REV + '","manifest_digest":"' + DIGEST + '"}',
+        '{"schema":1,"seq":4,"event":"launch_failed","reservation_id":"00000000000000000000000000000002","provider":"cursor-cloud","error_type":"RuntimeError"}',
+        '{"schema":1,"seq":5,"event":"stop_requested","reason":"operator_cancelled"}',
+        '{"schema":1,"seq":6,"event":"stop_confirmed","reservation_id":"00000000000000000000000000000001","provider":"claude-cloud","arm_id":"arm-1"}',
+    )
+)
+
+
+def test_original_ledger_entries_unchanged(tmp_path: Path) -> None:
+    ids = iter([uuid.UUID(int=1), uuid.UUID(int=2)])
+    with patch.object(limits.uuid, "uuid4", lambda: next(ids)):
+        ledger = TrialLedger(tmp_path)
+        launcher = LedgerLauncher()
+        started = ledger.launch(good_auth(), launcher, provider="claude-cloud", worst_case_cost=3)
+        launcher.result = RuntimeError("boom")
+        ledger.launch(good_auth(), launcher, provider="cursor-cloud", worst_case_cost=2)
+        ledger.request_stop(limits.StopReason.OPERATOR_CANCELLED)
+        assert ledger.confirm_stop(FakeTerminalObserver({started.reservation_id: True})).confirmed == (started.reservation_id,)
+
+    assert ledger_bytes(tmp_path) == GOLDEN_CLEAN_LEDGER
+    assert limits.safe_summary(ledger.snapshot()) == {
+        "revision": REV,
+        "manifest_digest": DIGEST,
+        "attempts": {"total": "2/2", "claude-cloud": "1/1", "cursor-cloud": "1/1", "failed_starts": 1},
+        "spend": {"reserved_worst_case": {"total": "5", "claude-cloud": "3", "cursor-cloud": "2"}, "measured": "unknown"},
+        "limits": {"timeout_seconds": 1800, "result_bytes": 1048576, "bundle_bytes": 524288000},
+        "stopped": True,
+        "stop_reasons": ["operator_cancelled"],
+        "unconfirmed_stop_count": 0,
+        "integrity_uncertain": False,
+        "escalation_required": False,
+    }
