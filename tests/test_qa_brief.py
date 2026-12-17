@@ -31,7 +31,8 @@ from lib.factory_md import QaLane
 from lib.qa_cloud import s_id
 from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP
 from lib.qa_storage import (
-    STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink, StartupLink, UploadLink, links_for_lane,
+    HEARTBEAT_CAP, HEARTBEAT_ENTRIES, STARTUP_PHASES, STARTUP_RECEIPT_CAP, CheckpointLinks, DownloadLink,
+    StartupLink, UploadLink, links_for_lane, parse_heartbeat,
 )
 from tests.procs import alive
 from tests.regenerate_brief_snapshots import (
@@ -921,12 +922,14 @@ def recording_env(tmp_path: Path, *, fail: bool = False) -> dict[str, str]:
 
 def _run_startup(
     tmp_path: Path, *, fail: bool, scheme: str = "http", uploads: str | None = None,
+    heartbeat: UploadLink | None = None,
 ) -> tuple[LaneFacts, str, subprocess.CompletedProcess[str], Path]:
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
     facts = _with_startup(commit=sha, verify=None, lane_config=replace(
         QA_FACTS.lane_config, boot="echo ready > booted.txt", doctor=("test -f booted.txt",), recover=None,
         base_url=f"{scheme}://{'localhost' if scheme == 'https' else '127.0.0.1'}:{free_port()}/",
     ))
+    facts = replace(facts, links=replace(facts.links, heartbeat=heartbeat))
     brief = render_qa_brief(facts, "claude-cloud")
     script = "\n".join((
         brief_block(brief, "Exact commit"),
@@ -2261,9 +2264,9 @@ def _scale(monkeypatch: pytest.MonkeyPatch, connect: float, max_time: float, tot
     monkeypatch.setattr(qa_brief, "TELEMETRY_TOTAL_WAIT_SECONDS", total)
 
 
-def _write_agent_files(swarm: Path, *, skip_notes: tuple[str, ...] = ()) -> None:
+def _write_agent_files(swarm: Path, *, skip_notes: tuple[str, ...] = (), facts: LaneFacts = TELEMETRY_FACTS) -> None:
     worker = swarm / "worker-1"
-    for scenario in TELEMETRY_FACTS.scenarios:
+    for scenario in facts.scenarios:
         (worker / scenario.id).mkdir(parents=True)
         (worker / scenario.id / "after-screenshot.png").write_bytes(b"\x89PNG " + scenario.id.encode())
         if scenario.id not in skip_notes:
@@ -2865,3 +2868,125 @@ def test_startup_receipts_honour_their_timing_controls(tmp_path: Path, monkeypat
     assert (root / "wt" / "booted.txt").exists()
     assert [hit.name for hit in hits] == [f"{p}.json" for p in phases]
     assert 0.4 * len(phases) < stalled - prompt < 0.9 * len(phases), (prompt, stalled)
+
+
+_HEARTBEAT = upload_link("live/heartbeat/attempt-1.txt")
+
+
+@pytest.mark.parametrize("lost", ["boot", "after checkout", "none", "heartbeat"])
+def test_heartbeat_startup(tmp_path: Path, lost: str) -> None:
+    phases = ["checkout-start", "checkout", "boot", "ready", "doctor-passed"]
+    failures = {
+        "boot": {"boot.json": (503, "server")},
+        "after checkout": {"boot.json": (403, "denied"), "ready.json": (413, "too-large"),
+                           "doctor-passed.json": (400, "rejected")},
+        "none": {},
+        "heartbeat": {_HEARTBEAT.key: (403, "denied")},
+    }[lost]
+    before = int(time.time())
+    with _telemetry_receiver({key: (status, 0) for key, (status, _) in failures.items()}) as (url, hits):
+        facts, sha, proc, root = _run_startup(tmp_path, fail=False, uploads=url, heartbeat=_HEARTBEAT)
+    assert proc.returncode == 0, proc.stderr
+    assert _git("rev-parse", "HEAD", cwd=root / "wt") == sha
+    assert (root / "wt/booted.txt").read_text() == "ready\n"
+    receipts = [hit for hit in hits if hit.key != _HEARTBEAT.key]
+    assert [hit.name for hit in receipts] == [f"{phase}.json" for phase in phases]
+    assert json.loads(receipts[-1].body)["outcome"] == "passed"
+    assert hits[0].key == _HEARTBEAT.key
+    records = [hit.body for hit in hits if hit.key == _HEARTBEAT.key and hit.status == 204]
+    if lost == "heartbeat":
+        assert records == []
+        return
+    assert len(records) == len(phases) + 1
+    expected = [(phase, failures.get(f"{phase}.json", (204, "ok"))[1]) for phase in phases]
+    for index, data in enumerate(records):
+        beat = parse_heartbeat(data, run_id=facts.run_id, lane=facts.lane, attempt=facts.attempt)
+        assert beat and len(beat.started) == 1
+        assert [(a.target, a.outcome) for a in beat.attempts] == expected[:index]
+        assert all(before <= at <= time.time() for at in (*beat.started, *(a.at for a in beat.attempts)))
+
+
+def _heartbeat_lane(
+    root: Path, clone: Path, facts: LaneFacts, url: str, uploader: str = "",
+) -> tuple[list[tuple[int, str]], list[bytes], float]:
+    _write_agent_files(root / "swarm", facts=facts)
+    brief = render_qa_brief(facts, "claude-cloud")
+    paths = {"/tmp/swarm-42": root / "swarm", WORKTREE: root / "wt", UPLOADS: url, TELEMETRY: url}
+    env = GIT_ENV
+    if uploader:
+        curl = root / "curl"
+        curl.write_text(f'#!/bin/sh\n{uploader}\nexec {shutil.which("curl")} "$@"\n')
+        curl.chmod(0o755)
+        env = {**env, "PATH": f"{root}:{os.environ['PATH']}"}
+    start = time.monotonic()
+    runs = [
+        run_brief_block(brief, section, clone, paths, env=env, shell="sh")
+        for section in ("Exact commit", *LANE_SECTIONS)
+    ]
+    elapsed = time.monotonic() - start
+    files = [(root / "swarm" / p).read_bytes() for p in ("verdict-1.json", "worker-1/result.json")]
+    return [(run.returncode, run.stdout) for run in runs], files, elapsed
+
+
+@pytest.mark.parametrize("mode", ["failed", "hanging", "missing"])
+@pytest.mark.parametrize("reject_result", [False, True])
+def test_heartbeat_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, reject_result: bool) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    facts = replace(TELEMETRY_FACTS, commit=sha)
+    enabled = replace(facts, links=replace(facts.links, heartbeat=_HEARTBEAT))
+    budget = qa_brief.HEARTBEAT_TOTAL_WAIT_SECONDS
+    if mode == "hanging":
+        monkeypatch.setattr(qa_brief, "HEARTBEAT_MAX_TIME", 0.3)
+        monkeypatch.setattr(qa_brief, "HEARTBEAT_TOTAL_WAIT_SECONDS", 0.6)
+    action = {"failed": "exit 22", "hanging": "exec sleep 20", "missing": "exec ./missing-uploader"}[mode]
+    log = tmp_path / "calls"
+    uploader = f'case "$*" in *live/heartbeat/*) echo called >> {log}; {action} ;; esac'
+    with _telemetry_receiver({"result.json": (403, 0)} if reject_result else {}) as (url, hits):
+        baseline, files, duration = _heartbeat_lane(tmp_path / "off", clone, facts, url)
+        posts = [h.key for h in hits]
+        hits.clear()
+        runs, actual, elapsed = _heartbeat_lane(tmp_path / "on", clone, enabled, url, uploader)
+    assert [code for code, _ in baseline] == [0, 0, 0, int(reject_result)]
+    assert runs == baseline and files == actual
+    assert [h.key for h in hits] == posts
+    assert [h.name for h in hits[-2:]] == (["result.json"] * 2 if reject_result else DELIVERY)
+    assert len(log.read_text().splitlines()) == (2 if mode == "hanging" else 9)
+    assert elapsed - duration < budget, (elapsed, duration)
+
+
+@pytest.mark.parametrize("extra", [0, 7])
+def test_heartbeat_wire_bytes(tmp_path: Path, extra: int) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    scenarios = QA_FACTS.scenarios + tuple(replace(QA_FACTS.scenarios[0], id=f"s-{i+3}") for i in range(extra))
+    lane = _with_checkpoints(replace(TELEMETRY_FACTS, scenarios=scenarios, commit=sha))
+    links = lane.links
+    expired = replace(links.verdict, fields={**links.verdict.fields, "x-amz-date": "20000101T000000Z"})
+    facts = replace(lane, links=replace(links, heartbeat=_HEARTBEAT, verdict=expired))
+    rules = {"s-2.json": (CUT_SHORT, 0), "verdict.json": (403, 0), "result.json": [(503, 0), (204, 0)]}
+    uploader = 'case "$*" in *s-1.png*) echo curl-output-canary; echo diagnostic-canary >&2; exit 7 ;; esac'
+    with _telemetry_receiver(rules) as (url, hits):
+        runs, _, _ = _heartbeat_lane(tmp_path / "lane", clone, facts, url, uploader)
+    assert all(code == 0 for code, _ in runs)
+    bodies = [hit.body for hit in hits if hit.key == _HEARTBEAT.key]
+    sensitive = [url, str(tmp_path), "/tmp/", "curl-output-canary", "diagnostic-canary"]
+    for link in (_HEARTBEAT, *(s.link for s in links.startup), expired, links.result, links.bundle,
+                 *(link for c in links.checkpoints for link in (c.image, c.note))):
+        sensitive.extend((link.url, *link.fields.values()))
+    assert bodies
+    for body in bodies:
+        assert len(body) <= HEARTBEAT_CAP
+        assert not any(value.encode() in body for value in sensitive)
+        beat = parse_heartbeat(body, run_id=facts.run_id, lane=facts.lane, attempt=facts.attempt)
+        assert beat and len(beat.attempts) <= HEARTBEAT_ENTRIES
+    expected = [
+        ("checkout-start", "ok"), ("checkout", "ok"), ("checkpoint", "network"), ("checkpoint", "ok"),
+        ("checkpoint", "ok"), ("checkpoint", "network"), *([("checkpoint", "ok")] * (extra * 2)),
+        ("verdict", "expired"), ("result", "server"), ("result", "ok"), ("bundle", "ok"),
+    ]
+    assert [(a.target, a.outcome) for a in beat.attempts] == expected[-HEARTBEAT_ENTRIES:]
+
+
+def test_http_heartbeat_link_is_refused() -> None:
+    links = replace(QA_FACTS.links, heartbeat=replace(_HEARTBEAT, url="http://example.org"))
+    with pytest.raises(BriefError, match="heartbeat"):
+        render_qa_brief(replace(QA_FACTS, links=links), "claude-cloud")

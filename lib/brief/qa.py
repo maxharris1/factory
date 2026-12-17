@@ -7,6 +7,7 @@ import re
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
@@ -17,9 +18,13 @@ from lib.pstack_pin import FACTORY_DIR
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.qa_env_manifest import MANIFEST_ORIGINS, valid_scratch_path
 from lib.qa_storage import (
+    HEARTBEAT_CAP,
+    HEARTBEAT_ENTRIES,
     PASS_OUTPUT,
     STARTUP_PHASES,
     STARTUP_RECEIPT_CAP,
+    UPLOAD_OUTCOMES,
+    UPLOAD_TARGETS,
     LaneLinks,
     UploadLink,
     check_id,
@@ -41,6 +46,8 @@ TELEMETRY_MAX_TIME = 15
 TELEMETRY_TOTAL_WAIT_SECONDS = 45
 STARTUP_CONNECT_TIMEOUT = 5
 STARTUP_MAX_TIME = 10
+HEARTBEAT_MAX_TIME = 5
+HEARTBEAT_TOTAL_WAIT_SECONDS = 10
 HANDOVER_CONNECT_TIMEOUT = 10
 HANDOVER_RESULT_MAX_TIME = 20
 HANDOVER_BUNDLE_MAX_TIME = 120
@@ -371,6 +378,8 @@ def _check_links(facts: LaneFacts) -> None:
         raise BriefError(f"startup links must name {', '.join(STARTUP_PHASES)} once each, in that order")
     if not all(_URL.fullmatch(s.link.url) for s in links.startup):
         raise BriefError("each startup receipt upload needs an https:// link")
+    if links.heartbeat and not _URL.fullmatch(links.heartbeat.url):
+        raise BriefError("the heartbeat upload needs an https:// link")
     try:
         expected = {pack_key(pack) for pack in pack_ids(facts.scenarios)}
     except ValueError:
@@ -396,6 +405,74 @@ def _startup_folder(facts: LaneFacts) -> str:
     return f"/tmp/swarm-{facts.pr}/startup-{facts.lane}"
 
 
+def _heartbeat_helper(facts: LaneFacts) -> str:
+    return f"/tmp/swarm-{facts.pr}/heartbeat-{facts.run_id}-{facts.lane}-{facts.attempt}.py"
+
+
+def _heartbeat_call(facts: LaneFacts, args: str) -> str:
+    return f"python3 -I -S {_heartbeat_helper(facts)} {args} >/dev/null 2>&1 || true"
+
+
+def _attempt_args(target: str, link: UploadLink, path: str) -> str:
+    try:
+        signed = datetime.strptime(link.fields.get("x-amz-date", ""), "%Y%m%dT%H%M%SZ")
+        expires = int(signed.replace(tzinfo=timezone.utc).timestamp()) + link.expires_s
+    except ValueError:
+        expires = 0
+    return f"{target} {link.max_bytes} {expires} {shlex.quote(path)}"
+
+
+def _heartbeat_setup(facts: LaneFacts, link: UploadLink) -> str:
+    helper = _heartbeat_helper(facts)
+    return f"""( umask 077
+mkdir -p /tmp/swarm-{facts.pr} && cat > {helper} <<'HEARTBEAT' &&
+import re, subprocess, sys, time
+from pathlib import Path
+
+def outcome(code, status, path, cap, expires, at):
+    if status not in ("0", "22"):
+        return "network"
+    if not re.fullmatch("[0-9]{{3}}", code):
+        return "other"
+    if code.startswith("2") and status == "0":
+        return "ok"
+    if code == "413" or (path.is_file() and path.stat().st_size > cap):
+        return "too-large"
+    if code in ("401", "403"):
+        return "expired" if 0 < expires <= at else "denied"
+    return {{"4": "rejected", "5": "server"}}.get(code[0], "other")
+
+state = Path(__file__).with_suffix(".txt")
+wait = state.with_suffix(".wait")
+header = "qa-heartbeat 1 {facts.run_id} {facts.lane} {facts.attempt}"
+lines = state.read_text().splitlines()[1:] if state.exists() else []
+if sys.argv[1] == "started":
+    lines.append(str(int(time.time())) + " started")
+else:
+    for i in range(1, len(sys.argv), 7):
+        target, cap, expires, path, at, status, code = sys.argv[i:i+7]
+        result = outcome(code, status, Path(path), int(cap), int(expires), int(at))
+        lines.append(" ".join((at, target, result)))
+lines = lines[-{HEARTBEAT_ENTRIES}:]
+pattern = r"[0-9]{{1,12}} (started|({'|'.join(UPLOAD_TARGETS)}) ({'|'.join(UPLOAD_OUTCOMES)}))"
+data = ("\\n".join([header] + lines) + "\\n").encode("ascii")
+if len(data) > {HEARTBEAT_CAP} or not all(re.fullmatch(pattern, line) for line in lines):
+    sys.exit(0)
+state.write_bytes(data)
+left = float(wait.read_text()) if wait.exists() else {HEARTBEAT_TOTAL_WAIT_SECONDS}
+limit = min(left, {HEARTBEAT_MAX_TIME})
+if limit < 0.01:
+    sys.exit(0)
+wait.write_text(str(left - limit))
+start = time.monotonic()
+subprocess.run(["curl", "-qfsS", "--connect-timeout", "2", "--max-time", str(limit),
+                "-o", "/dev/null", *{_form_args(link)!r}, "-F", "file=@-", {link.url!r}], input=data, timeout=limit)
+wait.write_text(str(left - (time.monotonic() - start)))
+HEARTBEAT
+{_heartbeat_call(facts, "started")}
+) || true"""
+
+
 def _telemetry_helper(facts: LaneFacts) -> str:
     return f"/tmp/swarm-{facts.pr}/telemetry-{facts.lane}.sh"
 
@@ -408,6 +485,17 @@ def _telemetry_setup(facts: LaneFacts) -> str:
     folder = f"/tmp/swarm-{facts.pr}"
     helper = _telemetry_helper(facts)
     wait = _telemetry_wait(facts)
+    upload = (
+        't=$(LC_ALL=C curl -sS --connect-timeout "$c" --max-time "$m" -o /dev/null -w \'%{time_total}\' "$@" 2>/dev/null || true)',
+    )
+    if facts.links.heartbeat:
+        upload = (
+            'target=$1; cap=$2; expires=$3; path=$4; shift 4; at=$(date +%s); x=0',
+            't=$(LC_ALL=C curl -sS --connect-timeout "$c" --max-time "$m" -o /dev/null '
+            '-w \'%{time_total} %{http_code}\' "$@" 2>/dev/null) || x=$?',
+            _heartbeat_call(facts, '"$target" "$cap" "$expires" "$path" "$at" "$x" "${t#* }"'),
+            't=${t%% *}',
+        )
     return "\n".join((
         f"mkdir -p {folder}",
         f"cat <<'EOF' > {helper}",
@@ -417,7 +505,7 @@ def _telemetry_setup(facts: LaneFacts) -> str:
         f'-v c={TELEMETRY_CONNECT_TIMEOUT:g} '
         '\'BEGIN{r=b-u; if(r<0.01) exit 1; if(r<m) m=r; if(m<c) c=m; printf "%.3f %.3f", c, m}\') || exit 0',
         'c=${cm% *}; m=${cm#* }',
-        't=$(LC_ALL=C curl -sS --connect-timeout "$c" --max-time "$m" -o /dev/null -w \'%{time_total}\' "$@" 2>/dev/null || true)',
+        *upload,
         'case "$t" in \'\'|*[!0-9.]*) t=0 ;; esac',
         'printf \'%s\\n\' "$t" >> "$w" 2>/dev/null || true',
         "exit 0",
@@ -439,10 +527,9 @@ def _receipt(facts: LaneFacts, kind: _Kind, phase: str) -> str:
     if len(payload.encode()) + 1 > STARTUP_RECEIPT_CAP:
         raise BriefError(f"the {phase} receipt is over {STARTUP_RECEIPT_CAP} bytes")
     folder = _startup_folder(facts)
-    link = next(s.link for s in facts.links.startup if s.phase == phase)
     return (
         f"mkdir -p {folder} && printf '%s\\n' {shlex.quote(payload)} > {folder}/{phase}.json && "
-        f"{_post(link, f'{folder}/{phase}.json', STARTUP_CONNECT_TIMEOUT, STARTUP_MAX_TIME)} || true"
+        f"{_startup_post(facts, phase)} || true"
     )
 
 
@@ -454,13 +541,12 @@ def _boot_receipt_fn(facts: LaneFacts, kind: _Kind) -> str:
         raise BriefError("the boot receipt cannot contain format characters")
     template = _receipt_payload(facts, kind, "boot", "%s")
     folder = _startup_folder(facts)
-    link = next(s.link for s in facts.links.startup if s.phase == "boot")
     fmt = shlex.quote(template + "\\n")
     target = f"{folder}/boot.json"
     return (
         "boot_receipt() {\n"
         f'mkdir -p {folder} && printf {fmt} "$1" > {target} && '
-        f"{_post(link, target, STARTUP_CONNECT_TIMEOUT, STARTUP_MAX_TIME)} || true\n"
+        f"{_startup_post(facts, 'boot')} || true\n"
         "}"
     )
 
@@ -502,6 +588,12 @@ def _commit(facts: LaneFacts, kind: _Kind) -> str:
             "\n\nEach line that ends in `|| true` posts a startup receipt. Run each one once where it stands and "
             "never retry it. A receipt is only an observation: a failed post never stops the lane or changes "
             "its result."
+        )
+    if facts.links.heartbeat:
+        lines.insert(0, _heartbeat_setup(facts, facts.links.heartbeat))
+        receipts = (
+            "\n\nRun the block as written, including the heartbeat helper before checkout. "
+            "Never retry a startup receipt or heartbeat. Failed observations never stop the lane or change its result."
         )
     return (
         "## Exact commit\n"
@@ -896,7 +988,7 @@ def _checkpoints(facts: LaneFacts) -> str:
         return ""
     note = f"/tmp/swarm-{facts.pr}/checkpoint-{facts.lane}-<scenario id>.json"
     posts = [
-        _telemetry_post(facts, link, path)
+        _telemetry_post(facts, "checkpoint", link, path)
         for c in facts.links.checkpoints
         for link, path in (
             (c.image, f"{_folder(facts)}/{c.scenario_id}/{AFTER_SCREENSHOT}"),
@@ -932,7 +1024,7 @@ def _verdict_checkpoint(facts: LaneFacts, kind: _Kind) -> str:
     commands = "\n".join((
         _telemetry_setup(facts),
         f"printf '%s\\n' {shlex.quote(marker)} > {path}",
-        _telemetry_post(facts, facts.links.verdict, path),
+        _telemetry_post(facts, "verdict", facts.links.verdict, path),
     ))
     return (
         "## Verdict checkpoint\n"
@@ -1020,25 +1112,36 @@ def _post_boot(facts: LaneFacts, scope: PostBoot) -> str:
     )
 
 
+def _form_args(link: UploadLink) -> list[str]:
+    return [part for name, value in link.fields.items() for part in ("--form-string", f"{name}={value}")]
+
+
 def _form_fields(link: UploadLink) -> str:
-    return "".join(f" --form-string {shlex.quote(f'{name}={value}')}" for name, value in link.fields.items())
+    return " " + shlex.join(_form_args(link)) if link.fields else ""
 
 
-def _telemetry_post(facts: LaneFacts, link: UploadLink, path: str) -> str:
+def _telemetry_post(facts: LaneFacts, target: str, link: UploadLink, path: str) -> str:
     fields = _form_fields(link)
+    if facts.links.heartbeat:
+        fields = " " + _attempt_args(target, link, path) + fields
     return (
         f"sh {_telemetry_helper(facts)}{fields} "
         f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} || true"
     )
 
 
-def _post(link: UploadLink, path: str, connect: float, max_time: float) -> str:
+def _startup_post(facts: LaneFacts, phase: str) -> str:
+    link = next(s.link for s in facts.links.startup if s.phase == phase)
+    path = f"{_startup_folder(facts)}/{phase}.json"
     fields = _form_fields(link)
-    return (
-        f"c=$(curl -fsS --connect-timeout {connect} --max-time {max_time} -o /dev/null -w '%{{http_code}}'{fields} "
-        f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)}) && "
-        "printf '%s\\n' \"$c\" | grep -qx '2[0-9][0-9]'"
+    post = (
+        f"c=$(curl -fsS --connect-timeout {STARTUP_CONNECT_TIMEOUT} --max-time {STARTUP_MAX_TIME} "
+        f"-o /dev/null -w '%{{http_code}}'{fields} -F {shlex.quote('file=@' + path)} {shlex.quote(link.url)})"
     )
+    if facts.links.heartbeat:
+        report = _heartbeat_call(facts, _attempt_args(phase, link, path) + ' "$at" "$x" "$c"')
+        return f'( at=$(date +%s) || at=; x=0; {post} || x=$?; {report} )'
+    return post + " && printf '%s\\n' \"$c\" | grep -qx '2[0-9][0-9]'"
 
 
 def _handover(facts: LaneFacts) -> str:
@@ -1047,10 +1150,17 @@ def _handover(facts: LaneFacts) -> str:
     bundle = f"{state}/bundle-{facts.lane}.tar.gz"
 
     def upload(name: str, cap: float, link: UploadLink, path: str) -> str:
-        return (
-            f"  [ -f $s.{name}.ok ] || up {name} {cap:g}{_form_fields(link)} "
-            f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} || continue"
-        )
+        post = f"up {name} {cap:g}{_form_fields(link)} -F {shlex.quote('file=@' + path)} {shlex.quote(link.url)}"
+        if not facts.links.heartbeat:
+            return f"  [ -f $s.{name}.ok ] || {post} || continue"
+        args = _attempt_args(name.removesuffix(".json"), link, path)
+        return "\n".join((
+            f"  if [ ! -f $s.{name}.ok ]; then",
+            f"    x=; at=$(date +%s) || at=; ok=1; {post} || ok=0",
+            f'    [ -z "$x" ] || set -- "$@" {args} "$at" "$x" "$c"',
+            '    [ "$ok" = 1 ] || continue',
+            "  fi",
+        ))
 
     script = "\n".join((
         f"( s={state}; mkdir -p $s; b=$s/bundle-{facts.lane}.tar.gz",
@@ -1070,12 +1180,14 @@ def _handover(facts: LaneFacts) -> str:
         "  (i=0; while [ $i -lt $((r * 10)) ] && [ ! -f $s.t ]; do sleep 0.1; i=$((i + 1)); done; "
         "[ -f $s.t ] || kill $p 2>/dev/null) & k=$!",
         "  wait $p && : > $s.packed; x=$?; : > $s.t; wait $k; return $x; }",
+        *(("set --",) if facts.links.heartbeat else ()),
         f"for a in {' '.join(str(n) for n in range(1, HANDOVER_MAX_ATTEMPTS + 1))}; do",
         upload(RESULT, HANDOVER_RESULT_MAX_TIME, facts.links.result, f"{_folder(facts)}/{RESULT}"),
         "  [ -f $s.packed ] || pack || continue",
         upload("bundle", HANDOVER_BUNDLE_MAX_TIME, facts.links.bundle, bundle),
         "  break",
         "done",
+        *(('[ "$#" = 0 ] || ' + _heartbeat_call(facts, '"$@"'),) if facts.links.heartbeat else ()),
         f"for n in {RESULT} bundle; do",
         "  [ -f $s.$n.ok ] && continue",
         '  [ -f $s.$n.unknown ] && d="delivery unknown" || d="not delivered"',

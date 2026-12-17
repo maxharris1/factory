@@ -73,6 +73,12 @@ origin columns stay untrusted and require a fresh round rather than guessed orig
   that milestone and preserves earlier observations. [Restart and polling tests](../tests/test_qa_cloud.py)
   cover unknown durations between steps first seen together. Startup receipts
   cannot satisfy a scenario or pass a lane.
+  With a signed heartbeat link, the [lane brief](../lib/brief/qa.py) posts a
+  start time before checkout and records upload attempts independently of the
+  receipts. The [record](../lib/qa_storage.py) keeps the last 16 entries for
+  that attempt. A missing heartbeat leaves the start unconfirmed unless other
+  evidence establishes it. [Rendered command tests](../tests/test_qa_brief.py)
+  cover lost receipts and heartbeat failures.
   In private mode, [poll diagnostics](../docs/architecture/qa.md#reading-observation-gaps-privately)
   track missed reads separately from milestones. A fresh read can close an
   attempt's gap even when the observer remains unavailable. [Recovery tests](../tests/test_qa_cloud.py)
