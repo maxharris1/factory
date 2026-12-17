@@ -93,6 +93,28 @@ def read_split_ancestors(connection: sqlite3.Connection, repo: str, issue: int) 
         seen.add(issue)
 
 
+def pending_split_plans(connection: sqlite3.Connection, repo: str) -> frozenset[str]:
+    """Plan comment ids of repo's auto-splits that have not finished filing."""
+    tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not {"ticket_state", "plan_events"} <= tables:
+        return frozenset()
+    return frozenset(
+        str(comment_id)
+        for (comment_id,) in connection.execute(
+            """
+            SELECT state.plan_check_comment_id
+            FROM ticket_state AS state
+            JOIN plan_events AS event
+              ON event.repo = state.repo AND event.ticket_id = state.ticket_id
+             AND event.comment_id = state.plan_check_comment_id
+            WHERE state.repo = ? AND state.workflow_state = 'plan-check'
+              AND state.paused_plan_text IS NOT NULL AND event.outcome = 'auto-split'
+            """,
+            (repo.lower(),),
+        )
+    )
+
+
 def _split_parent_number(ticket: TrackedTicket) -> int | None:
     if not ticket.source_issue:
         return None

@@ -590,6 +590,16 @@ def split_marker(comment_id: str, part: int) -> str:
     return f"<!-- orch-split plan={comment_id} part={part} -->"
 
 
+_SPLIT_MARKER = re.compile(r"<!-- orch-split plan=(\S+) part=\d+ -->")
+
+
+def split_marker_plans(body: str | None) -> frozenset[str]:
+    """The plan comment ids of the split markers on body's own lines."""
+    return frozenset(
+        match[1] for line in (body or "").splitlines() if (match := _SPLIT_MARKER.fullmatch(line.strip()))
+    )
+
+
 def split_link_marker(comment_id: str) -> str:
     return f"<!-- orch-split-link plan={comment_id} -->"
 

@@ -18,6 +18,7 @@ from lib.device_pool import account_loads, free_slots, harness_placeable, placem
 from lib.device_sync import Blocked
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, must_write
 from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS
+from lib.dispatch.plan import pending_split_plans, read_split_ancestors
 from lib.dispatch.types import BaseCheck, FailedCheck, ParentFacts, ParentMerged, RetargetProof, StackParent
 from lib.dispatcher import Comment, TicketRef, TrackedTicket, safe_ship_error
 from lib.evidence.ci import CIEvidence, MainRed, ci_evidence, main_green, main_red, run_logs_by_job
@@ -96,7 +97,7 @@ from lib.feeder_gates import (
     linear_status,
     stacked_lines,
 )
-from lib.followups import has_marker, split_parent
+from lib.followups import has_marker, split_marker_plans, split_parent
 from lib.github_actions import TIMEOUT_SECONDS
 from lib.journeys import NO_VERIFY, map_ids, map_problems, qa_plan
 from lib.main_fix import (
@@ -1960,14 +1961,19 @@ class Feeder:
         if late := set(unless_waiting) - set(refused) - blocker_waits(gated, statuses).keys():
             unstarted, gated, conflicts, flaggable, outside = scope({*refused, *late})
             external = {ref for ref in conflicts if ref not in known}
-        holds = Holds(policies={
-            c.ref.repo: PathPolicy(
-                shared=c.context.config.shared_paths,
-                exclusive=c.context.config.exclusive_paths,
-                max_holders=c.context.config.max_holders_per_path,
-            )
-            for c in candidates
-        })
+        lineage = self._split_lineage({*rows, *(c.ref for c in candidates)})
+        holds = Holds(
+            policies={
+                c.ref.repo: PathPolicy(
+                    shared=c.context.config.shared_paths,
+                    exclusive=c.context.config.exclusive_paths,
+                    max_holders=c.context.config.max_holders_per_path,
+                )
+                for c in candidates
+            },
+            lineage=lineage,
+            unrecorded=self._unrecorded_split_children(candidates, lineage),
+        )
         released: list[Ref] = []
         labelled: list[Ref] = []
         reopening = self._own_closing({rows[ref].ticket for ref in watched if rows[ref].ticket})
@@ -1987,7 +1993,7 @@ class Feeder:
             for ref, row in rows.items()
             if not row.released and ref not in ended
             and (not row.in_flight or ref in recovery.accepted or ref in recovery.unreadable)
-            and (row.lines or ref in conflicts or row.pull in conflicts)
+            and (row.lines or ref in conflicts or row.pull in conflicts or holds.conflict_aliases(ref) & conflicts)
         }
         capped = self._capped({row.ticket for row in holders.values() if row.ticket})
         flips: list[tuple[Ref, bool]] = []
@@ -2023,6 +2029,38 @@ class Feeder:
                 f"gates {len(found)} candidates, best tier {'none' if best is None else best}"
             )
         return blocker_waits(gated, statuses), critical, holds, recovery, ok, unblocks, tiers
+
+    def _split_lineage(self, refs: Collection[Ref]) -> dict[Ref, frozenset[Ref]]:
+        """Each GitHub ticket's trusted split ancestors, as their issue and PR refs."""
+        lineage: dict[Ref, frozenset[Ref]] = {}
+        with self.queue.connect() as connection:
+            for ref in refs:
+                if ref.tracker != "github":
+                    continue
+                if ancestors := read_split_ancestors(connection, ref.repo, int(ref.key)):
+                    lineage[ref] = frozenset(
+                        github_ref(ref.repo, number)
+                        for ancestor in ancestors
+                        for number in (ancestor.parent_issue, ancestor.parent_pr)
+                    )
+        return lineage
+
+    def _unrecorded_split_children(
+        self, candidates: Collection[_Candidate], lineage: Mapping[Ref, frozenset[Ref]]
+    ) -> frozenset[Ref]:
+        """Candidates marked as a child of a split still filing whose lineage
+        is not yet recorded. A marker only defers; it never grants lineage."""
+        marked = {
+            c.ref: plans
+            for c in candidates
+            if c.ref.tracker == "github" and c.ref not in lineage
+            and (plans := split_marker_plans(c.issue.body))
+        }
+        if not marked:
+            return frozenset()
+        with self.queue.connect() as connection:
+            pending = {repo: pending_split_plans(connection, repo) for repo in {ref.repo for ref in marked}}
+        return frozenset(ref for ref, plans in marked.items() if plans & pending[ref.repo])
 
     def _feeder_rows(self) -> dict[Ref, _Holder]:
         """Tickets fed or feeding, and whether each one's PR status is still read."""
