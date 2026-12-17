@@ -231,6 +231,7 @@ _UI_VIEWPORT_DIMS = re.compile(r"\b\d{3,4}\s*(?:x|×|by)\s*\d{3,4}\b", re.IGNORE
 _UI_PX = re.compile(r"\b\d+(?:\.\d+)?\s*(?:css\s+)?px\b", re.IGNORECASE)
 _UI_AMBIGUOUS_METRIC = re.compile(r"\baspect\s+ratio\b", re.IGNORECASE)
 _UI_VISIBLE = re.compile(r"\bvisible\b", re.IGNORECASE)
+_SEQUENCE_WORD = r"(?:(?:then|now|still|also|again|immediately|finally)\s+)?"
 _UI_VIEWPORT_LAYOUT = re.compile(
     r"(?:\bat\s+(?:a\s+)?\d{3,4}\s*(?:css\s+)?px\s+(?:wide|viewport|width|screen)\b"
     r"|\b(?:viewport|breakpoint|touch\s+targets?|horizontal\s+scroll|sideways\s+scroll|"
@@ -271,7 +272,7 @@ _UI_VISUAL_STATE = re.compile(
     r"leaves?\s+(?:the\s+)?\w+(?:\s+\w+){0,3}\s+visible|"
     r"visible\s+(?:on\s+(?:the\s+)?(?:page|screen)|in\s+the\s+(?:ui|browser|viewport|page))|"
     r"(?:shows?|displays?|appears?)\s+(?:a\s+|an\s+|the\s+)?visible|"
-    r"(?:ui|page|screen)\s+(?:shows?|displays?|renders?|updates?|stays?|remains?)|"
+    rf"(?:ui|page|screen)\s+{_SEQUENCE_WORD}(?:shows?|displays?|renders?|updates?|stays?|remains?)|"
     r"does\s+not\s+scroll|no\s+(?:horizontal|sideways)\s+(?:scroll|overflow)|"
     r"spans?\s+the\s+(?:full\s+)?width|"
     r"measures?\s+at\s+least\s+\d+(?:\.\d+)?\s*(?:css\s+)?px)\b)",
@@ -279,8 +280,8 @@ _UI_VISUAL_STATE = re.compile(
 )
 _UI_VIEW_RESULT = re.compile(
     r"\bat\s+\d{3,4}\s+wide\b"
-    r"|\b(?:panels?|views?)\s+(?:shows?|displays?|renders?|hides?)\b"
-    r"|\bnotices?\s+(?:appears?|disappears?|is\s+(?:visible|hidden|shown))\b"
+    rf"|\b(?:panels?|views?)\s+{_SEQUENCE_WORD}(?:shows?|displays?|renders?|hides?)\b"
+    rf"|\bnotices?\s+{_SEQUENCE_WORD}(?:appears?|disappears?|is\s+(?:visible|hidden|shown))\b"
     r"|\b(?:shows?|displays?|renders?)\s+(?:[\w-]+\s+){0,3}notices?\b",
     re.IGNORECASE,
 )
@@ -320,10 +321,19 @@ _COORDINATED_OBJECT = re.compile(
 _RELATIVE_CLAUSE = re.compile(r"\b(?:that|which|who|whose)\b[^.;!?]*", re.IGNORECASE)
 _DATA_ASSERTION = re.compile(
     r"\b(?:logs?|records?|payloads?|responses?|json|output|stdout|stderr|events?|traces?)(?:\s+entr(?:y|ies))?\s+"
-    rf"{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:(?:and|but|while|then)\b|"
-    rf"(?:the|a|an|each|every|its|their)\s+(?:[\w-]+\s+){{0,3}}?{_UI_DISPLAY_VERB.pattern})|$)",
+    rf"{_SEQUENCE_WORD}{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:and|but|while|then)\b|"
+    r"(?:,\s+|\s+(?:and|but|while|then)\s+)(?:the|a|an|each|every|its|their)\s+(?:[\w-]+\s+){0,3}?"
+    rf"{_SEQUENCE_WORD}{_UI_DISPLAY_VERB.pattern}|$)",
     re.IGNORECASE,
 )
+_SENTENCE = re.compile(r"[^.;!?]+")
+_API_CONTEXT = re.compile(r"\b(?:apis?|endpoints?|json|responses?|payloads?)\b", re.IGNORECASE)
+_API_PAGE = re.compile(
+    r"(?:\b(?P<owner>[\w-]+)'s\s+|\b(?P<pronoun>its|their)\s+)?\b(?P<ordinal>first|last|next|previous|prior|final|\d+(?:st|nd|rd|th)?)\s+page\b",
+    re.IGNORECASE,
+)
+_API_FRAME = re.compile(r"^\s*(?:in|within|from|for|across|of)\b", re.IGNORECASE)
+_PAGINATION = re.compile(r"\b(?:paginat\w*|paged|pages)\b", re.IGNORECASE)
 _UI_LABEL_NOUN = (
     r"(?:error\s+(?:messages?|texts?|copy|notices?|alerts?|banners?|toasts?|cards?|summaries?|labels?|badges?|dialogs?|modals?|states?)|"
     r"messages?|warnings?|notices?|alerts?|texts?|labels?|badges?|cards?|forms?|"
@@ -1511,8 +1521,32 @@ def _is_ui_clause_with_shared_metric(clause: str) -> bool:
     )
 
 
+def _api_owns_page(clause: str, page: re.Match[str], lead: str) -> bool:
+    if owner := page.group("owner"):
+        return bool(_API_CONTEXT.fullmatch(owner))
+    paged_lead = bool(_API_CONTEXT.search(lead) and _PAGINATION.search(lead))
+    if paged_lead and (page.group("pronoun") or _API_FRAME.match(lead)):
+        return True
+    return bool(_API_CONTEXT.search(clause, 0, page.start()))
+
+
+def _mask_api_pages(sentence: re.Match[str]) -> str:
+    clauses = sentence.group(0).split(",")
+    for idx, clause in enumerate(clauses):
+        lead = clauses[idx - 1] if idx else ""
+        clauses[idx] = _API_PAGE.sub(
+            lambda page: (
+                clause[page.start():page.start("ordinal")] + f"{page.group('ordinal')} batch"
+                if _api_owns_page(clause, page, lead)
+                else page.group(0)
+            ),
+            clause,
+        )
+    return ",".join(clauses)
+
+
 def _ui_evidence(text: str) -> str | None:
-    plain = _INLINE_CODE.sub(" ", text)
+    plain = _SENTENCE.sub(_mask_api_pages, _INLINE_CODE.sub(" ", text))
     for pattern in (_UI_VIEWPORT_LAYOUT, _UI_INTERACTION, _UI_VISUAL_STATE, _UI_COLOUR):
         if match := pattern.search(plain):
             return match.group(0)
