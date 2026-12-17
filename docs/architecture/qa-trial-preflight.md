@@ -101,12 +101,73 @@ launches. Only library callers can supply a launcher.
    before the ledger opens. The function checks readiness again. It returns
    `ledger-not-isolated` if the ledger overlaps production state or either
    arm's workspace, datastore or evidence directory.
-3. Each fake gets its own copy of the same blinded work. The
-   [ledger](qa-trial-limits.md) reserves the provider's full cap before each
-   attempt, first for `claude-cloud`, then for `cursor-cloud`. A refusal or
-   failed start ends the pair. The remaining arm reports `not-launched`.
-   Reuse the same private ledger directory across calls to enforce one
-   attempt per arm, with no retry, fallback or extra lane.
+3. Each fake gets its own copy of the same blinded work. The arms run in
+   sequence. The [ledger](qa-trial-limits.md) reserves the provider's full
+   cap before each attempt, first for `claude-cloud`. It reserves for
+   `cursor-cloud` only after the first arm returns. Reuse the same private
+   ledger directory across calls to enforce one attempt per arm, with no
+   retry, fallback or extra lane.
+
+A refusal before the ledger opens, such as `binding-replaced` or
+`total-cap-exceeded`, reports both arms `not_launched` with the refusal
+reasons. The result's `ledger` is then empty and no ledger directory is
+created.
+
+## Faults and stops
+
+The caller supplies one fake provider that launches, observes, stops and
+confirms each arm, an operator control, a clock and a sleep. The function
+polls each started arm every 30 seconds until the arm reaches a terminal
+state. Each poll reads the operator control, observes the arm and passes the
+result and bundle sizes to the ledger's limit check. The elapsed time comes
+from the injected clock, never from the provider. An arm that reports
+`running` forever still reaches the 1800-second timeout.
+
+The result lists one disposition per arm in `dispositions`:
+
+| Outcome | Cause | Ledger stop reason |
+| --- | --- | --- |
+| `returned` | The arm finished within its limits. | none |
+| `refused` | The provider refused the work. | `operator_cancelled` |
+| `bad_evidence` | The provider returned evidence that cannot be graded. | `operator_cancelled` |
+| `timeout` | The arm ran longer than the timeout. | `timeout_exceeded` |
+| `stopped` | The operator stopped the arm, its result or bundle passed a cap, or the ledger stopped during launch. | `operator_cancelled` or the limit's reason |
+| `collection_fault` | The observation raised, named an unknown state (`observation-failed`) or held a malformed size (`observation-invalid:<field>`). | `operator_cancelled` |
+| `failed_start` | The launch raised or returned no arm ID. | `operator_cancelled` |
+| `not_launched` | The arm was never attempted. `pair-stopped` means an earlier arm ended the pair. | none |
+
+The ledger has no reason code for a refusal, bad evidence or a collection
+fault. For those, it records `operator_cancelled`, which means that the
+preflight controller cancelled. The outcome carries the true cause. An
+operator control that raises or answers anything other than `False` counts
+as a stop. The function reads the control again before it accepts a
+`returned` arm and before it launches the second arm. A stop read with a
+return makes that arm `stopped`. A stop read between arms leaves the second
+arm `not_launched` with `operator_cancelled`.
+
+Unless both arms return, the pair ends with a durable ledger stop. The
+ledger sends the stop to every started arm, including an arm that already
+returned, because the ledger records no completion. A refusal of the second
+reservation also stops the pair. The function then asks the provider once to
+confirm that each started arm has stopped. `stop_confirmed` is `true` when
+the ledger durably recorded that confirmation in this pass, `false` when it
+did not and empty when the arm never started or no stop was needed. A
+`timeout` or limit stop keeps its reason even when the ledger could not
+write the stop.
+
+A clean pair requests no stop. Both arms have used their single attempt, so
+no authority remains.
+
+`ledger` holds the ledger's redacted summary. Its
+`stop_confirmation_reasons` lists the confirmation pass's error codes, such
+as `ledger-write-failed`. Its `escalation_required` is `true` when any stop
+stays unconfirmed, a stop or confirmation could not be written or the
+ledger's integrity is uncertain. An operator must then confirm the hosted
+arms by hand.
+
+After any stop the ledger refuses every later reservation with
+`trial-stopped`. `launch_authority` is always `none`, so the result never
+grants a further launch.
 
 ## Authority
 
