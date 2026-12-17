@@ -40,7 +40,7 @@ from lib.orch_yml import OrchConfig, load_orch_yml
 from lib.qa_cloud import (
     db_account_reader, latest_machines, read_account_states, recipient_serving, serving_accounts_for,
 )
-from lib.qa_lane_progress import CONFIRMED_STOP_REPLY_CLASSES, STOP_REPLY_CLASSES, StopReply
+from lib.qa_lane_progress import CONFIRMED_STOP_REPLY_CLASSES, LAUNCH_FAILURE_PHASE, STOP_REPLY_CLASSES, StopReply
 from lib.qa_runners import (
     AccountPool,
     AccountState,
@@ -1107,8 +1107,9 @@ def test_unaccepted_workspace_trust_prompt_fails_fast_as_launch_failed(tmp_path:
     runner, state_dir = _runner(tmp_path, launch_timeout=15)
     (state_dir / "mode.json").write_text(json.dumps({"trust_prompt": True}), encoding="utf-8")
 
-    with pytest.raises(LaunchFailed, match="workspace trust is not accepted"):
+    with pytest.raises(LaunchFailed, match="workspace trust is not accepted") as caught:
         runner.launch(_lane())
+    assert claude_cloud.launch_failure_class(caught.value) == "workspace-refused"
 
 
 def test_packed_trust_prompt_text_is_detected() -> None:
@@ -1225,8 +1226,9 @@ def test_missing_config_dir_and_missing_binary_raise_expected_errors(tmp_path: P
         home=tmp_path / "home",
         environ=GIT_ENV,
     )
-    with pytest.raises(LaunchFailed, match=CONFIG_DIR_ENV):
+    with pytest.raises(LaunchFailed, match=CONFIG_DIR_ENV) as caught:
         no_cfg.launch(_lane())
+    assert claude_cloud.launch_failure_class(caught.value) == "config"
     with pytest.raises(LaunchFailed, match=CONFIG_DIR_ENV):
         no_cfg.ping()
 
@@ -2811,8 +2813,14 @@ def test_remote_stop_reply_round_trips_through_the_exec_helper(tmp_path: Path) -
     assert len([call for call in _calls(bot_state) if "-p" in call["argv"]]) == 1
 
 
+@pytest.mark.parametrize(
+    "lost_reply,error,expected",
+    [(Exchanged(255, b"", "Connection closed"), RunnerOutage, "unknown"),
+     (Exchanged(255, b"\n", "profile: Permission denied\nConnection closed by remote host"), LaunchFailed, "unknown"),
+     (Exchanged(0, b"truncated", ""), LaunchFailed, "no-reply")],
+)
 def test_remote_launch_replayed_after_a_lost_reply_returns_the_original_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost_reply: Exchanged, error: type[Exception], expected: str,
 ) -> None:
     transport, bot_state = _bot_transport(tmp_path)
     target = _bot_target(tmp_path)
@@ -2823,20 +2831,24 @@ def test_remote_launch_replayed_after_a_lost_reply_returns_the_original_session(
         reply = dispatch_reply(argv, timeout=timeout, input=input)
         if json.loads(input)["op"] == "launch" and not lost:
             lost.append(reply)
-            return Exchanged(255, b"", "Connection closed")
+            return lost_reply
         return reply
 
     monkeypatch.setattr(transport, "exchange", _lose_the_first_launch_reply)
     lane = _lane()
 
-    with pytest.raises(RunnerOutage):
+    with pytest.raises(error) as caught:
         _ssh_runner(tmp_path, transport, target=target).launch(lane)
+    failure = claude_cloud.launch_failure_class(caught.value)
     assert b"session_01TestClaude0001" in lost[0].stdout
 
     replayed = _ssh_runner(tmp_path, transport, target=target).launch(lane)
 
+    assert replayed.adopted
     assert replayed.agent_id == "session_01TestClaude0001"
     assert len([call for call in _calls(bot_state) if "-p" not in call["argv"]]) == 1
+    assert failure == expected
+    assert LAUNCH_FAILURE_PHASE[failure] != "pre-invocation"
     sessions = sorted(path.name for path in (tmp_path / "work" / "sessions").glob("*.json"))
     assert sessions == ["session_01TestClaude0001.json"]
     for path in (tmp_path / "bot-work").rglob("*"):
@@ -3816,8 +3828,9 @@ def test_remote_exec_detects_trust_prompt_when_markers_and_ansi_split_across_rea
     (bot_state / "mode.json").write_text(json.dumps({"trust_prompt": "split"}), encoding="utf-8")
 
     started = time.monotonic()
-    with pytest.raises(LaunchFailed, match="workspace trust is not accepted"):
+    with pytest.raises(LaunchFailed, match="workspace trust is not accepted") as caught:
         _ssh_runner(tmp_path, transport).launch(_lane("lane-split-remote"))
+    assert claude_cloud.launch_failure_class(caught.value) == "workspace-refused"
     assert time.monotonic() - started < 10
 
 
@@ -4246,6 +4259,50 @@ def test_pool_member_label_names_only_the_accepting_member(tmp_path: Path, kind:
 
 
 @pytest.mark.parametrize("kind", ["local", "remote"])
+@pytest.mark.parametrize("limited", [False, True], ids=["first", "after-limit"])
+def test_pooled_trust_prompt_attribution(tmp_path: Path, kind: str, limited: bool) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    runner, state = _observing_runner(tmp_path, kind, _pool(acct_a=a, acct_b=b))
+    (state / "mode.json").write_text(json.dumps({
+        "limited_config_dirs": [str(a)] if limited else [],
+        "launch_error": {"text": PACKED_TRUST_PROMPT},
+    }))
+    with pytest.raises(LaunchFailed, match="workspace trust") as caught:
+        runner.launch(_lane(environment="qa-pool"))
+    assert _launch_accounts(state) == ([str(a), str(b)] if limited else [str(a)])
+    failure = claude_cloud.launch_failure_class(caught.value)
+    assert failure == ("unknown" if limited else "workspace-refused")
+    assert LAUNCH_FAILURE_PHASE[failure] == ("unknown" if limited else "pre-invocation")
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
+def test_completed_trust_transcript_after_usage_limit_is_unknown(tmp_path: Path, kind: str) -> None:
+    pool = _pool(acct_a=tmp_path / "a", acct_b=tmp_path / "b")
+    runner, _ = _observing_runner(tmp_path, kind, pool)
+    outputs = [
+        subprocess.CompletedProcess([], 1, "usage limit reached", ""),
+        subprocess.CompletedProcess([], 0, PACKED_TRUST_PROMPT, ""),
+    ]
+    target = runner if kind == "local" else _claude_cloud_exec
+    with mock.patch.object(target, "_run_pty", side_effect=outputs) as run_pty:
+        with pytest.raises(LaunchFailed, match="workspace trust") as caught:
+            runner.launch(_lane(environment="qa-pool"))
+    assert run_pty.call_count == 2
+    assert claude_cloud.launch_failure_class(caught.value) == "unknown"
+
+
+@pytest.mark.parametrize("reply", [
+    _reply("trust_prompt"), _reply("cli_error", output=PACKED_TRUST_PROMPT), _reply("trust_prompt", first_account="yes"),
+])
+def test_legacy_pooled_prompt_without_account_history_is_unknown(tmp_path: Path, reply: Exchanged) -> None:
+    pool = _pool(acct_a=tmp_path / "a", acct_b=tmp_path / "b")
+    runner = _ssh_runner(tmp_path, _FakeTransport(reply=reply), environments=pool)
+    with pytest.raises(LaunchFailed, match="workspace trust") as caught:
+        runner.launch(_lane(environment="qa-pool"))
+    assert claude_cloud.launch_failure_class(caught.value) == "unknown"
+
+
+@pytest.mark.parametrize("kind", ["local", "remote"])
 def test_pool_fallback_counts_one_launch_per_lane(tmp_path: Path, kind: str) -> None:
     log: list[tuple[list[str], Mapping[str, str] | None]] = []
     with _sealed_accounts(tmp_path, "a", "b") as (account_a, account_b):
@@ -4660,7 +4717,7 @@ def test_helper_adopts_its_receipt_before_refusing_a_brief_that_no_longer_fits(
 
 @pytest.mark.parametrize("path", ["local", "helper"])
 def test_launch_reports_a_fresh_send_apart_from_an_adoption(tmp_path: Path, path: str) -> None:
-    transport, _state = _bot_transport(tmp_path)
+    transport, bot_state = _bot_transport(tmp_path)
 
     def fresh() -> ClaudeCloudRunner:
         return _runner(tmp_path)[0] if path == "local" else _ssh_runner(tmp_path, transport)
@@ -4672,3 +4729,78 @@ def test_launch_reports_a_fresh_send_apart_from_an_adoption(tmp_path: Path, path
 
     assert sent == again == replayed
     assert (sent.adopted, again.adopted, replayed.adopted) == (False, True, True)
+    assert len(_calls(tmp_path / "cli-state" if path == "local" else bot_state)) == 1
+
+
+@pytest.mark.parametrize(
+    "environment,base,code,output,expected,phase",
+    [
+        ("unset", "main", 0, "", "config", "pre-invocation"),
+        ("qa-prod", "missing", 0, "", "checkout", "pre-invocation"),
+        ("qa-prod", "main", 1, PACKED_TRUST_PROMPT, "workspace-refused", "pre-invocation"),
+        ("qa-prod", "main", 0, PACKED_TRUST_PROMPT + MEASURED_780_TRANSCRIPT, "unknown", "unknown"),
+        ("qa-prod", "main", 1, "rejected", "cli-rejected", "possibly-submitted"),
+        ("qa-prod", "main", 0, '{"ok":false}', "cli-rejected", "possibly-submitted"),
+        ("qa-prod", "main", 0, "", "no-reply", "possibly-submitted"),
+        ("qa-prod", "main", 0, '{"session_id":"bad","url":"invalid"}', "no-reply", "possibly-submitted"),
+    ],
+)
+def test_local_launch_failure_class_per_branch(
+    tmp_path: Path, environment: str, base: str, code: int, output: str, expected: str, phase: str,
+) -> None:
+    run_pty = mock.Mock(return_value=subprocess.CompletedProcess([], code, output, ""))
+    runner, _ = _runner(tmp_path, run_pty=run_pty)
+    with pytest.raises(LaunchFailed) as caught:
+        runner.launch(_lane(environment=environment, base_ref=base))
+    assert run_pty.call_count == (0 if expected in ("config", "checkout") else 1)
+    failure = claude_cloud.launch_failure_class(caught.value)
+    assert failure == expected
+    assert LAUNCH_FAILURE_PHASE[failure] == phase
+
+
+@pytest.mark.parametrize(
+    "reply,expected",
+    [
+        (Exchanged(255, b"", "Permission denied (publickey)."), "config"),
+        (Exchanged(255, b'{"ok":true}', "Permission denied"), "unknown"),
+        (_reply("git_error", stderr="no such branch"), "checkout"),
+        (_reply("trust_prompt", output=PACKED_TRUST_PROMPT), "workspace-refused"),
+        (_reply("trust_prompt", output=PACKED_TRUST_PROMPT + "View: https://example.invalid/"), "unknown"),
+        (_reply("trust_prompt", session_id="session_private"), "unknown"),
+        (_reply("cli_error", output="rejected"), "cli-rejected"),
+        (Exchanged(0, b'{"ok":true}', ""), "no-reply"),
+        (Exchanged(0, b"garbled", ""), "no-reply"),
+        (Exchanged(127, b"", "failed"), "no-reply"),
+        (Exchanged(0, b'{"ok":false,"error":"git_error"}', ""), "unknown"),
+        (_reply("new_kind", error="workspace trust"), "unknown"),
+    ],
+)
+def test_remote_launch_failure_class_per_helper_reply(tmp_path: Path, reply: Exchanged, expected: str) -> None:
+    transport = _FakeTransport(reply=reply)
+    runner, _ = _remote_runner(tmp_path, transport)
+    with pytest.raises(LaunchFailed) as caught:
+        runner.launch(_lane(environment="ccpool_qa_prod_01"))
+    assert len(_requests(transport, "launch")) == 1
+    assert claude_cloud.launch_failure_class(caught.value) == expected
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize(
+    "text,code,error",
+    [("malformed", 0, LaunchFailed), ("rejected", 1, LaunchFailed), ("usage limit reached", 1, UsageLimit),
+     ("503 Service Unavailable", 1, RunnerOutage)],
+)
+def test_launch_failure_class_never_claims_pre_invocation_after_the_provider_ran(
+    tmp_path: Path, remote: bool, text: str, code: int, error: type[Exception],
+) -> None:
+    if remote:
+        transport, state = _bot_transport(tmp_path)
+        runner = _ssh_runner(tmp_path, transport)
+    else:
+        runner, state = _runner(tmp_path)
+    (state / "mode.json").write_text(json.dumps({"launch_error": {"text": text, "code": code}}))
+    with pytest.raises(error) as caught:
+        runner.launch(_lane())
+    assert len(_calls(state)) == 1
+    failure = claude_cloud.launch_failure_class(caught.value)
+    assert LAUNCH_FAILURE_PHASE[failure] != "pre-invocation"

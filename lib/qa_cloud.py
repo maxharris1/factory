@@ -64,12 +64,16 @@ from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, Arrival, EvidenceRefused, PendingBundle, collect, judge_arrivals, lane_dir,
     record_evidence_dir, recycle, run_dir, stored, verdict_checkpoint,
 )
-from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ProgressRecorder, StopReply, diagnose
+from lib.qa_lane_progress import (
+    BRIEF_REFUSED, Attempt, LaneProgress, LaunchFailureClass, Milestone, ProgressRecorder, StopReply, diagnose,
+)
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
-from lib.qa_runners.claude_cloud import RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, check_brief
+from lib.qa_runners.claude_cloud import (
+    RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, check_brief, launch_failure_class,
+)
 from lib.qa_storage import (
     BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES,
     STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, LaneLinks, Storage, StorageError, StoredObject, lane_prefix,
@@ -112,7 +116,6 @@ _UNSET = object()
 OPEN = ("launching", "running")
 REPLAY_FINISHED = -1
 GAPS = ("gap", "timed-out")
-BRIEF_REFUSED = "launch-failed:BriefTooLarge"
 FINAL_INTAKE = ("timeout-final-intake", "timeout-no-result-intake", "ended-final-intake")
 TIMEOUT_STOP_UNCONFIRMED_PREFIX = "timeout-stop-unconfirmed:"
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
@@ -1631,6 +1634,7 @@ class QaWorker:
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
         *, unavailable: bool = False, pool_member: str | None = None,
         stop_reply: StopReply | None = None, stop_reply_repeat: bool = False,
+        launch_failure: LaunchFailureClass | None = None,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1666,7 +1670,7 @@ class QaWorker:
                     result = recorder.record(
                         attempt, milestone, now, activity_observable=observable, observer=observer,
                         launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
-                        pool_member=pool_member,
+                        pool_member=pool_member, launch_failure=launch_failure,
                     )
                 if not isinstance(result, LaneProgress):
                     raise TypeError(f"expected LaneProgress, got {type(result).__name__}")
@@ -2228,7 +2232,9 @@ class QaWorker:
                     f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
                     f"{type(exc).__name__}: {_safe_log_detail(exc)}"
                 )
-                self._progress(row, Milestone.LAUNCH_CALLED, row.launch_called_at)
+                self._progress(
+                    row, Milestone.LAUNCH_CALLED, row.launch_called_at, launch_failure=launch_failure_class(exc),
+                )
                 self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                 return "gap"
             break

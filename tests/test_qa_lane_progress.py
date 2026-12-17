@@ -3756,3 +3756,32 @@ def test_read_failure_after_recording_keeps_the_known_attempt_unobserved(tmp_pat
     assert saved.observer == "unavailable"
     assert saved.reached is Milestone.RUNNER_ACCEPTED
     assert _offline_report(lab)[0].stage_counts == {"accepted-observer-unavailable": 1}
+
+
+def test_launch_failure_round_trips_and_legacy_keys_parse_unchanged(tmp_path: Path) -> None:
+    recorder = ProgressRecorder(tmp_path)
+    first = _attempt(runner="claude-cloud")
+    second = dataclasses.replace(first, attempt=2)
+    path = recorder.path_for(first)
+    recorder.record(first, Milestone.LAUNCH_CALLED, 10)
+    original = json.loads(path.read_text())
+    assert set(original) == SERIALIZED_KEYS
+    cls = qa_lane_progress.LaunchFailureClass
+    recorder.record(first, Milestone.LAUNCH_CALLED, 11, launch_failure=cls.CONFIG)
+    recorder.record(second, Milestone.LAUNCH_CALLED, 12, launch_failure=cls.NO_REPLY)
+
+    reader = ProgressRecorder(tmp_path)
+    assert json.loads(path.read_text()) == {**original, "launch_failure": "config"}
+    assert reader.load(first).launch_failure is cls.CONFIG
+    assert reader.load(second).launch_failure is cls.NO_REPLY
+    reader.record(first, Milestone.LAUNCH_CALLED, 13, launch_failure=cls.CHECKOUT)
+    assert reader.load(first).launch_failure is cls.UNKNOWN
+    for invalid in (None, [], "session_private", "pre-invocation"):
+        payload = dict(original, launch_failure=invalid)
+        assert parse_observer_field(payload)[1] == "invalid launch failure class"
+        path.write_text(json.dumps(payload))
+        assert reader.load(first).reached is None
+    for keys in (SERIALIZED_KEYS, LEGACY_SERIALIZED_KEYS):
+        path.write_text(json.dumps({k: original[k] for k in keys}))
+        legacy = reader.load(first)
+        assert legacy.reached is Milestone.LAUNCH_CALLED and legacy.launch_failure is None
