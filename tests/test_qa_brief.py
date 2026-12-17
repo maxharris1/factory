@@ -216,19 +216,22 @@ def brief_block(brief: str, section: str, index: int = 0) -> str:
 
 def run_brief_block(
     brief: str, section: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
-    errexit: bool = True, shell: str = "bash",
+    errexit: bool = True, shell: str = "bash", pipefail: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    return run_script(brief_block(brief, section), cwd, paths, env=env, timeout=timeout, errexit=errexit, shell=shell)
+    return run_script(
+        brief_block(brief, section), cwd, paths,
+        env=env, timeout=timeout, errexit=errexit, shell=shell, pipefail=pipefail,
+    )
 
 
 def run_script(
     block: str, cwd: Path, paths: dict[str, Path], *, env: dict[str, str] = GIT_ENV, timeout: float = 20,
-    errexit: bool = True, shell: str = "bash",
+    errexit: bool = True, shell: str = "bash", pipefail: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     for old, new in paths.items():
         block = block.replace(old, str(new))
     return subprocess.run(
-        [shell, *(["-e"] if errexit else []), "-c", block],
+        [shell, *(["-e"] if errexit else []), *(["-o", "pipefail"] if pipefail else []), "-c", block],
         cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
     )
 
@@ -917,7 +920,7 @@ def recording_env(tmp_path: Path, *, fail: bool = False) -> dict[str, str]:
 
 
 def _run_startup(
-    tmp_path: Path, *, fail: bool, scheme: str = "http",
+    tmp_path: Path, *, fail: bool, scheme: str = "http", uploads: str | None = None,
 ) -> tuple[LaneFacts, str, subprocess.CompletedProcess[str], Path]:
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
     facts = _with_startup(commit=sha, verify=None, lane_config=replace(
@@ -932,8 +935,11 @@ def _run_startup(
         brief_block(brief, "Health check"),
         brief_block(brief, "Health check", 1),
     ))
-    env = recording_env(tmp_path, fail=fail)
-    proc = run_script(script, clone, {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}, env=env)
+    paths = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}
+    if uploads:
+        proc = run_script(script, clone, {**paths, UPLOADS: uploads})
+    else:
+        proc = run_script(script, clone, paths, env=recording_env(tmp_path, fail=fail))
     return facts, sha, proc, tmp_path
 
 
@@ -2451,12 +2457,15 @@ def _worker(tmp_path: Path) -> Path:
 
 def _hand_over(
     brief: str, tmp_path: Path, url: str, *, shell: str = "sh", env: dict[str, str] = GIT_ENV, runs: int = 1,
+    errexit: bool = False, pipefail: bool = False,
 ) -> tuple[list[subprocess.CompletedProcess[str]], float]:
     paths = {"/tmp/swarm-42": tmp_path / "swarm", UPLOADS: url}
     done = []
     started = time.monotonic()
     for _ in range(runs):
-        done.append(run_brief_block(brief, "Hand-over", tmp_path, paths, env=env, errexit=False, shell=shell, timeout=30))
+        done.append(run_brief_block(
+            brief, "Hand-over", tmp_path, paths, env=env, errexit=errexit, shell=shell, pipefail=pipefail, timeout=30,
+        ))
     return done, time.monotonic() - started
 
 
@@ -2726,3 +2735,133 @@ def test_handover_rerun_of_the_same_identity_keeps_its_state(shell: str, tmp_pat
 
     assert [_last_line(run) for run in runs] == ["Hand-over complete"] * 2
     assert [hit.name for hit in hits] == DELIVERY
+
+
+def _bundle_digest(body: bytes) -> dict[str, str]:
+    with tarfile.open(fileobj=io.BytesIO(body)) as bundle:
+        return {
+            member.name.removeprefix("./"): hashlib.sha256(bundle.extractfile(member).read()).hexdigest()
+            for member in bundle.getmembers() if member.isfile()
+        }
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_healthy_lane_keeps_order_caps_and_gates(runner: str, shell: str, tmp_path: Path) -> None:
+    brief = render_qa_brief(TELEMETRY_FACTS, runner)
+    parts = sections(brief)
+    assert not re.search(r"--retry|--location|\s-L\s", brief)
+    startup = [line for line in brief.splitlines() if "/live/startup/" in line and "curl" in line]
+    assert len(startup) == len(STARTUP_PHASES)
+    assert all(
+        f"--connect-timeout {qa_brief.STARTUP_CONNECT_TIMEOUT} --max-time {qa_brief.STARTUP_MAX_TIME} " in line
+        and line.endswith("|| true") for line in startup
+    )
+    cap = (f"-v b={qa_brief.TELEMETRY_TOTAL_WAIT_SECONDS} -v m={qa_brief.TELEMETRY_MAX_TIME} "
+           f"-v c={qa_brief.TELEMETRY_CONNECT_TIMEOUT}")
+    for name in ("Evidence", "Verdict checkpoint"):
+        posts = [line for line in brief_block(brief, name).splitlines() if "file=@" in line]
+        assert cap in parts[name] and posts
+        assert all(line.startswith("sh /tmp/swarm-42/telemetry-1.sh ") and line.endswith("|| true") for line in posts)
+    handover = brief_block(brief, "Hand-over")
+    for limit in (
+        f"--connect-timeout {qa_brief.HANDOVER_CONNECT_TIMEOUT} --max-time $r ",
+        f"up result.json {qa_brief.HANDOVER_RESULT_MAX_TIME} ", f"up bundle {qa_brief.HANDOVER_BUNDLE_MAX_TIME} ",
+        f"for a in {' '.join(map(str, range(1, qa_brief.HANDOVER_MAX_ATTEMPTS + 1)))}; do",
+        f"+ {qa_brief.HANDOVER_BUDGET_SECONDS}))",
+    ):
+        assert limit in handover, limit
+
+    swarm = tmp_path / "swarm"
+    worker = swarm / "worker-1"
+    _write_agent_files(swarm)
+    before = _worker_digest(worker)
+    with _telemetry_receiver() as (url, hits):
+        paths = {"/tmp/swarm-42": swarm, UPLOADS: url, TELEMETRY: url}
+        runs = [
+            run_brief_block(brief, name, tmp_path, paths, shell=shell, errexit=False)
+            for name in LANE_SECTIONS
+        ]
+
+    assert [run.returncode for run in runs] == [0, 0, 0], [run.stderr for run in runs]
+    assert runs[-1].stdout.splitlines() == [
+        "hand-over: result.json confirmed (204)", "hand-over: bundle confirmed (204)", "Hand-over complete",
+    ]
+    links = TELEMETRY_FACTS.links
+    assert [hit.key for hit in hits] == [
+        *(key for c in links.checkpoints for key in (c.image.key, c.note.key)),
+        links.verdict.key, links.result.key, links.bundle.key,
+    ]
+    on_disk = {links.verdict.key: swarm / "verdict-1.json", links.result.key: worker / "result.json"}
+    for c in links.checkpoints:
+        on_disk[c.image.key] = worker / c.scenario_id / "after-screenshot.png"
+        on_disk[c.note.key] = swarm / f"checkpoint-1-{c.scenario_id}.json"
+    assert all(hit.body == on_disk[hit.key].read_bytes() for hit in hits[:-1])
+    assert _worker_digest(worker) == before == _bundle_digest(hits[-1].body)
+    assert len(_waits(swarm)) == len(TELEMETRY_KEYS)
+
+
+SHELL_MODES = {
+    "sh": ("sh", False, False),
+    "sh -e": ("sh", True, False),
+    "bash": ("bash", False, False),
+    "bash -e": ("bash", True, False),
+    "bash -o pipefail": ("bash", False, True),
+    "bash -e -o pipefail": ("bash", True, True),
+}
+OUTCOMES = {
+    "healthy": ({}, 0, ["result.json", "bundle-1.tar.gz"], "Hand-over complete"),
+    "cut-short result": (
+        {"result.json": (CUT_SHORT, 0.0)}, 1, ["result.json"] * 2,
+        "Hand-over incomplete: result.json, delivery unknown",
+    ),
+    "500 bundle": (
+        {"bundle.tar.gz": (500, 0.0)}, 1, ["result.json", *["bundle-1.tar.gz"] * 2],
+        "Hand-over incomplete: bundle, not delivered",
+    ),
+}
+
+
+@pytest.mark.parametrize("outcome", sorted(OUTCOMES))
+@pytest.mark.parametrize("mode", sorted(SHELL_MODES))
+def test_handover_shell_error_handling(
+    mode: str, outcome: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shell, errexit, pipefail = SHELL_MODES[mode]
+    rules, code, names, last = OUTCOMES[outcome]
+    _scale_handover(monkeypatch)
+    _worker(tmp_path)
+    with _telemetry_receiver(rules) as (url, hits):
+        runs, _ = _hand_over(
+            render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url,
+            shell=shell, errexit=errexit, pipefail=pipefail,
+        )
+
+    assert (runs[0].returncode, _last_line(runs[0])) == (code, last), runs[0].stderr
+    assert [hit.name for hit in hits] == names
+    assert len(runs[0].stdout.splitlines()) == len(names) + 1
+
+
+def test_startup_receipts_honour_their_timing_controls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert (qa_brief.STARTUP_CONNECT_TIMEOUT, qa_brief.STARTUP_MAX_TIME) == (5, 10)
+    phases = ["checkout-start", "checkout", "boot", "ready", "doctor-passed"]
+    (tmp_path / "prompt").mkdir()
+    (tmp_path / "stalled").mkdir()
+    with _telemetry_receiver() as (url, hits):
+        started = time.monotonic()
+        _, _, proc, _ = _run_startup(tmp_path / "prompt", fail=False, uploads=url)
+        prompt = time.monotonic() - started
+    assert proc.returncode == 0, proc.stderr
+    assert [hit.name for hit in hits] == [f"{p}.json" for p in phases]
+
+    monkeypatch.setattr(qa_brief, "STARTUP_CONNECT_TIMEOUT", 0.2)
+    monkeypatch.setattr(qa_brief, "STARTUP_MAX_TIME", 0.5)
+    with _telemetry_receiver({"json": (204, 3.0)}) as (url, hits):
+        started = time.monotonic()
+        _, _, proc, root = _run_startup(tmp_path / "stalled", fail=False, uploads=url)
+        stalled = time.monotonic() - started
+
+    assert proc.returncode == 0, proc.stderr
+    assert (root / "wt" / "booted.txt").exists()
+    assert [hit.name for hit in hits] == [f"{p}.json" for p in phases]
+    assert 0.4 * len(phases) < stalled - prompt < 0.9 * len(phases), (prompt, stalled)
