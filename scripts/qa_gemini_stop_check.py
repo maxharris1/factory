@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -97,13 +98,17 @@ def _stand_in():
         counter.write("x")
     print(json.dumps({"event": "init", "init": {"model": model}}), flush=True)
     if directory.name != "lifecycle":
-        child = subprocess.Popen(["/bin/sleep", "60"])
+        # Non-blocking opens never wait, so a released case fails or reads EOF at once.
+        gone = os.open(directory / "gone", os.O_WRONLY | os.O_NONBLOCK)
+        hold = os.open(directory / "hold", os.O_RDONLY | os.O_NONBLOCK)
+        os.set_blocking(hold, True)
+        child = subprocess.Popen(["/bin/cat"], stdin=hold, stderr=gone)
         if child.poll() is not None:
             raise SystemExit(1)
         marker = directory / "starting"
         marker.write_text(str(child.pid))
         marker.rename(directory / "running")
-        time.sleep(60)
+        os.read(hold, 1)
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}))
 
 
@@ -167,16 +172,28 @@ def _kill_owned(pgid: int, home: Path, members: dict[int, str] | None):
             os.close(fd)
 
 
-def _pin(pid: int, pgid: int) -> int | None:
-    fd = os.pidfd_open(pid)
+def _drain(fd: int):
+    deadline = time.monotonic() + 10
     try:
-        # Checked after opening, so a reused pid leaves the pidfd on an exited process.
-        if os.getpgid(pid) == pgid:
-            return fd
-    except OSError:
-        pass
-    os.close(fd)
-    return None
+        while time.monotonic() < deadline:
+            try:
+                if not os.read(fd, 1):
+                    return
+            except BlockingIOError:
+                select.select([fd], [], [], max(0, deadline - time.monotonic()))
+    finally:
+        os.close(fd)
+
+
+def _hold(directory: Path, cleanup: ExitStack):
+    # Fixtures read "hold" until EOF and keep "gone" open, so the case releases them when it or its process ends
+    # and then confirms their exit by EOF on "gone".
+    for name in ("hold", "gone"):
+        os.mkfifo(directory / name)
+    cleanup.callback(_drain, os.open(directory / "gone", os.O_RDONLY | os.O_NONBLOCK))
+    reader = os.open(directory / "hold", os.O_RDONLY | os.O_NONBLOCK)
+    cleanup.callback(os.close, os.open(directory / "hold", os.O_WRONLY))
+    os.close(reader)
 
 
 def _case(
@@ -204,6 +221,7 @@ def _case(
                 active.remove(handle)
 
     directory.mkdir()
+    _hold(directory, cleanup)
     workspace = TrialWorkspace(
         directory / "worker", checkout, revision, _client(directory, NEON_LOW), browser, reset_fixture=lambda: None,
     )
@@ -228,14 +246,8 @@ def _case(
             if replay.adopted is not True or replay.agent_id != agent or len(active) != 1:
                 return "started-twice"
     pgid = int(active[0].handle_id)
-    pinned = None
-    if not lifecycle:
-        pinned = _pin(int(marker.read_text()), pgid)
-        if pinned is None:
-            return "error"
-        cleanup.callback(os.close, pinned)
-        if owner.status(agent) != "running":
-            return "error"
+    if not lifecycle and (owner.status(agent) != "running" or os.getpgid(int(marker.read_text())) != pgid):
+        return "error"
 
     try:
         owner.stop(agent)
@@ -243,11 +255,6 @@ def _case(
         members = _members(pgid)
         descendants[directory.name] = _classify(members)
         _kill_owned(pgid, workspace.home, members)
-        if pinned is not None:
-            try:
-                signal.pidfd_send_signal(pinned, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
         raise
     descendants[directory.name] = "none"
     result = owner.collect_result(agent)

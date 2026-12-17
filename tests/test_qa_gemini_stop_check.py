@@ -66,6 +66,9 @@ from lib.qa_runners.gemini_trial import LocalProcessTransport
 from scripts import qa_gemini_stop_check as check
 
 mode, report = sys.argv[2], Path(sys.argv[3])
+if mode.endswith("+no-pidfd"):
+    mode = mode.removesuffix("+no-pidfd")
+    vars(os).pop("pidfd_open", None)
 calls = []
 confirm_gone = LocalProcessTransport.confirm_gone
 
@@ -103,12 +106,13 @@ def in_process(root):
         with redirect_stdout(stdout):
             check._child()
         alive = [decoy.poll() is None for decoy in decoys]
+        sleepers = [int(marker.read_text()) for marker in sorted(root.glob("*/running"))]
     finally:
         for decoy in decoys:
             decoy.kill()
             decoy.wait()
         os.chdir("/")
-    report.write_text(json.dumps({"confirm_gone": [calls.count(pid) for pid in dict.fromkeys(calls)], "decoys": alive}))
+    report.write_text(json.dumps({"confirm_gone": [calls.count(pid) for pid in dict.fromkeys(calls)], "decoys": alive, "sleepers": sleepers}))
     observed = json.loads(stdout.getvalue())
     check._validate(observed)
     return observed
@@ -301,12 +305,40 @@ def test_keeps_original_deadline(tmp_path):
 
 
 @linux
-@pytest.mark.parametrize("driver,observed", [("live", "live"), ("live-unobservable", "unobservable")])
-def test_cleans_only_owned_fixtures(tmp_path, driver, observed):
+@pytest.mark.parametrize("driver,observed,code", [
+    ("live", "live", -signal.SIGKILL), ("live-unobservable", "unobservable", 0),
+])
+def test_cleans_only_owned_fixtures(tmp_path, driver, observed, code):
     data, report = _supervised(tmp_path, "prompt", driver)
     assert data["descendants"] == _descendants(observed)
     assert report["decoys"] == [True, True]
-    assert [entry["code"] for entry in report["reaped"]] == [-signal.SIGKILL, -signal.SIGKILL]
+    assert [entry["code"] for entry in report["reaped"]] == [code, code]
+
+
+def _gone(pid: int) -> bool:
+    state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return state.strip()[:1] in ("", "Z")
+
+
+@pytest.mark.parametrize("driver,cases,descendants", [
+    ("plain+no-pidfd", PASSED, _descendants("none")),
+    ("live-unobservable+no-pidfd", UNCONFIRMED, _descendants("unobservable")),
+])
+def test_without_pidfd_stops_once_and_leaves_no_sleeper(tmp_path, driver, cases, descendants):
+    for index in range(2):
+        driven = tmp_path / f"driver-{index}.json"
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", DRIVER, str(SCRIPT.parents[1]), driver, str(driven)],
+            env={"TMPDIR": str(tmp_path)}, capture_output=True, text=True, timeout=60,
+        )
+        data = json.loads(result.stdout)
+        assert data["cases"] == cases and data["descendants"] == descendants
+        report = json.loads(driven.read_text())
+        assert report["confirm_gone"] == [1, 1, 1] and len(report["sleepers"]) == 2
+        deadline = time.monotonic() + 5
+        while not all(_gone(pid) for pid in report["sleepers"]):
+            assert time.monotonic() < deadline, report["sleepers"]
+            time.sleep(0.05)
 
 
 def _naming(base: str) -> list[int]:
