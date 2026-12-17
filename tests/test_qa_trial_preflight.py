@@ -1,5 +1,9 @@
 import ast
 import json
+import os
+import subprocess
+import sys
+import time
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -7,7 +11,7 @@ import pytest
 
 from lib.redact import redact
 from scripts import qa_trial_preflight as preflight
-from tests.test_qa_trial_readiness import CLAUDE, CURSOR, FIXTURE_NOW, PROVIDERS, live_receipt
+from tests.test_qa_trial_readiness import AUTHORITY_FIELDS, CLAUDE, CURSOR, FIXTURE_NOW, PROVIDERS, live_receipt
 
 
 @pytest.fixture
@@ -190,3 +194,169 @@ def test_assess_never_constructs_operator_decisions():
             assert node in ast.walk(loader)
         if isinstance(node, ast.keyword) and node.arg in {"enabled", "approved"}:
             assert not (isinstance(node.value, ast.Constant) and node.value.value is True)
+
+
+SCRIPT = Path(preflight.__file__).resolve()
+ROOT = SCRIPT.parents[1]
+AUDIT_WRAPPER = """
+import os, runpy, sys
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+FORBIDDEN = ("socket.", "subprocess.", "os.system", "os.exec", "os.posix_spawn", "os.fork", "sqlite3.",
+             "urllib.", "http.", "os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.truncate",
+             "os.chmod", "os.symlink", "os.link", "shutil.")
+
+def hook(event, args):
+    writing = event == "open" and (
+        isinstance(args[1], str) and set(args[1]) & set("wax+") or isinstance(args[2], int) and args[2] & WRITE_FLAGS
+    )
+    if writing or event.startswith(FORBIDDEN):
+        os.write(2, f"forbidden {event}\\n".encode())
+        os._exit(97)
+
+sys.addaudithook(hook)
+script = sys.argv.pop(1)
+sys.argv[0] = script
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+def _snapshot(root: Path) -> dict[str, tuple[int, int, bytes]]:
+    return {
+        str(p.relative_to(root)): (p.stat().st_mtime_ns, p.stat().st_size, p.read_bytes() if p.is_file() else b"")
+        for p in sorted(root.rglob("*"))
+    }
+
+
+def _run(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    state = tmp_path / "state"
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path / "home"),
+        "ORCH_STATE_DIR": str(state),
+        "ORCH_DB": str(state / "orch.db"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    return subprocess.run(
+        [sys.executable, "-B", "-c", AUDIT_WRAPPER, str(SCRIPT), *args],
+        cwd=tmp_path / "home", env=env, capture_output=True, text=True, timeout=60,
+    )
+
+
+@pytest.fixture
+def sandbox(tmp_path):
+    (tmp_path / "home").mkdir()
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state/orch.db").write_bytes(b"SQLite format 3\x00private-queue")
+    return tmp_path
+
+
+def test_default_command_is_offline_and_read_only(sandbox, evidence):
+    for arm in evidence["receipts"].values():
+        arm["recorded_at"] = time.time() - 60
+    evidence_file = sandbox / "home/evidence.json"
+    evidence_file.write_text(json.dumps(evidence))
+    before = _snapshot(sandbox)
+    for args, code, decision, unknowns in (
+        ((), 1, "no-go", list(preflight.INPUT_UNKNOWNS)),
+        (("--evidence", str(evidence_file)), 0, "go", []),
+    ):
+        proc = _run(sandbox, *args)
+        assert (proc.returncode, proc.stderr) == (code, "")
+        out = proc.stdout.strip()
+        assert out == redact(out) and "\n" not in out
+        result = json.loads(out)
+        assert result["decision"] == decision and result["input_unknowns"] == unknowns
+        assert result["launch_permission"] == "none"
+        assert result["residual_unknowns"] == list(preflight.RESIDUAL_UNKNOWNS)
+        assert result["readiness"]["pair_enabled"] is result["readiness"]["launch_allowed"] is False
+    assert _snapshot(sandbox) == before
+
+
+def test_audit_wrapper_stops_a_write(sandbox):
+    probe = sandbox / "home/probe.py"
+    probe.write_text("open('written', 'w')\n")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", AUDIT_WRAPPER, str(probe)], cwd=sandbox, capture_output=True, text=True,
+    )
+    assert proc.returncode == 97 and "forbidden open" in proc.stderr
+    assert not (sandbox / "written").exists()
+
+
+@pytest.mark.parametrize(("name", "content"), [
+    ("private-missing.json", None),
+    ("private-bad.json", "{private-value"),
+    ("private-list.json", '["private-value"]'),
+    ("private-binary.json", b"\xffprivate-value"),
+])
+def test_default_command_reports_bad_evidence_without_echo(sandbox, name, content):
+    path = sandbox / "home" / name
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    elif content is not None:
+        path.write_text(content)
+    proc = _run(sandbox, "--evidence", str(path))
+    assert proc.returncode == 1
+    result = json.loads(proc.stdout)
+    assert result["decision"] == "no-go" and "evidence-invalid:evidence" in result["reasons"]
+    for private in ("private", str(sandbox)):
+        assert private not in proc.stdout + proc.stderr
+
+
+def test_bad_arguments_are_not_echoed(sandbox):
+    proc = _run(sandbox, "--approve", "private-value")
+    assert proc.returncode == 2 and proc.stdout == ""
+    assert "private-value" not in proc.stderr and "--approve" not in proc.stderr
+
+
+def test_unsafe_render_exits_without_output(monkeypatch, capsys):
+    unsafe = replace(preflight.assess(None, now=FIXTURE_NOW, env={}), reasons=("ghp_" + "x" * 32,))
+    monkeypatch.setattr(preflight, "assess", lambda *args, **kwargs: unsafe)
+    assert preflight.main([]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and err == "unsafe canary assessment\n"
+
+
+def test_cli_offers_no_decision_flags(monkeypatch):
+    parsers = []
+
+    def capture(self, argv):
+        parsers.append(self)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(preflight._Parser, "parse_args", capture)
+    with pytest.raises(SystemExit):
+        preflight.main([])
+    options = {s for action in parsers[0]._actions for s in action.option_strings}
+    assert options == {"-h", "--help", "--evidence"}
+
+
+def test_preflight_import_boundary():
+    tree = ast.parse(SCRIPT.read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module)
+            imported.update(f"{node.module}.{alias.name}" for alias in node.names)
+    forbidden = (
+        "lib.dispatcher", "lib.dispatch", "lib.qa_cloud", "lib.qa_runners", "lib.qa_provider_eval",
+        "lib.qa_trial_profiles", "lib.qa_mixed_policy", "lib.waiter", "lib.job_run", "lib.rule_engine",
+        "lib.role_router", "lib.routing_settings", "lib.github", "lib.linear", "scripts.qa_provider_trial",
+        "subprocess", "socket", "urllib", "http", "sqlite3",
+    )
+    assert not {name for name in imported if name.startswith(forbidden)}
+    assert not {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)} & AUTHORITY_FIELDS
+
+
+def test_preflight_doc_lists_codes():
+    doc = (ROOT / "docs/architecture/qa-trial-preflight.md").read_text()
+    codes = {
+        *preflight.INPUT_UNKNOWNS, *preflight.RESIDUAL_UNKNOWNS, "launch_permission", "go", "no-go",
+        "readiness-not-qualified", "manifest-digest-not-frozen", "control-not-frozen-clean",
+        "receipt-revision-mismatch", "evidence-invalid:<field>",
+        "receipts", "target", "opt_in", "approval", "meter", "stop_capability",
+    }
+    for code in codes:
+        assert f"`{code}`" in doc, code
+    assert "env -u ORCH_DB python3 scripts/qa_trial_preflight.py --evidence FILE\n" in doc
