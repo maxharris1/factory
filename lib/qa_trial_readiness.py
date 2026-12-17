@@ -262,8 +262,8 @@ _CREDENTIAL_OPTION = re.compile(
     r"[A-Za-z0-9_\-]*(?:token|secret|passw(?:or)?d|passphrase|api[_\-]?key|authorization|bearer|credential|cookie|signature)[A-Za-z0-9_\-]*"
     r"|(?:[A-Za-z0-9_\-]*[_\-])?(?:pass|pwd|key|auth|session|jwt)(?:[_\-][A-Za-z0-9_\-]*)?"
     r")(?:$|[=:\s\"'`,;)\]}%])"
-    r"|(?:[A-Za-z0-9_\-]*[_\-])?pass(?:[_\-][A-Za-z0-9_\-]*)?\s*[:=]\s*\S+"
-    r"|(?:-u|-U|--(?:proxy-)?user(?:name)?)(?:\s+|=)[\"']?[^\s:\"'`]+:[^\s\"'`]+"
+    r"|(?:[A-Za-z0-9_\-]*[_\-])?(?:pass|jwt)(?:[_\-][A-Za-z0-9_\-]*)?\s*[:=]\s*\S+"
+    r"|(?:-[uU](?:\s*=\s*|\s+)?|-{1,2}(?:proxy-)?user(?:name)?(?:\s*=\s*|\s+))[\"']?[^\s:\"'`]*:[^\s\"'`]+"
     r")"
 )
 _PROVIDER_HINT = re.compile(
@@ -1412,6 +1412,7 @@ def assert_blinded_payload(
         "reset": reset,
     }
     canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    command_texts = tuple(" ".join(commands) for commands in (boot, doctor, reset) if len(commands) > 1)
     leaf_texts = (
         revision,
         fixture_digest,
@@ -1423,6 +1424,7 @@ def assert_blinded_payload(
         *boot,
         *doctor,
         *reset,
+        *command_texts,
     )
     if _has_unsafe_text(canonical, forbidden) or any(_has_unsafe_text(text, forbidden) for text in leaf_texts):
         raise _blinding_error(provider) from None

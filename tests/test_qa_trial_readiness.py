@@ -2121,6 +2121,8 @@ def test_simulated_arms_receive_only_blinded_payload(tmp_path: Path) -> None:
         ({**base, "boot": ["boot --password=demo-only"]}, ("demo-only", "--password")),
         ({**base, "boot": ["boot --password demo-only"]}, ("demo-only", "--password")),
         ({**base, "boot": ["boot", "--password", "demo-only"]}, ("demo-only", "--password")),
+        ({**base, "boot": ["boot", "--user", "alice:demo-only"]}, ("alice:demo-only", "demo-only")),
+        ({**base, "boot": ["curl", "-u", "alice:demo-only"]}, ("alice:demo-only", "demo-only")),
     ]
     for bad, secrets in blocked_candidates:
         _assert_blinding_violation(dispatch, CURSOR, bad, expected_provider=CURSOR, secrets=secrets)
@@ -2129,6 +2131,8 @@ def test_simulated_arms_receive_only_blinded_payload(tmp_path: Path) -> None:
         (("boot --password=demo-only",), ("demo-only", "--password")),
         (("boot --password demo-only",), ("demo-only", "--password")),
         (("boot", "--password", "demo-only"), ("demo-only", "--password")),
+        (("boot", "--user", "alice:demo-only"), ("alice:demo-only", "demo-only")),
+        (("curl", "-u", "alice:demo-only"), ("alice:demo-only", "demo-only")),
     ):
         tainted_pair = fixture_pair(boot=CommandCheck(commands=bad_commands, healthy=True))
         for provider, arm in tainted_pair.items():
@@ -2149,6 +2153,16 @@ def test_simulated_arms_receive_only_blinded_payload(tmp_path: Path) -> None:
     assert len(inboxes[CLAUDE]) == 2
     assert len(inboxes[CURSOR]) == 2
     assert inboxes[CLAUDE][1] == inboxes[CURSOR][1]
+
+    split_safe_pair = fixture_pair(
+        boot=CommandCheck(commands=("boot", "--user", "alice"), healthy=True),
+        doctor=CommandCheck(commands=("curl", "-u", "alice", "http-get:/healthz"), healthy=True),
+    )
+    for provider, arm in split_safe_pair.items():
+        dispatch(provider, readiness.blinded_arm_payload(arm, forbidden_values=forbidden))
+    assert len(inboxes[CLAUDE]) == 3
+    assert len(inboxes[CURSOR]) == 3
+    assert inboxes[CLAUDE][2] == inboxes[CURSOR][2]
 
 
 @pytest.mark.parametrize(
@@ -2398,20 +2412,23 @@ def test_blinded_payload_rejects_host_and_private_paths(host_path: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "safe_cmd",
+    "safe_commands",
     [
-        "http-get:/healthz",
-        "http-get:/api/healthz",
-        "http-head:/ready",
-        "seed --fixture fixtures/clean.sql",
-        "./scripts/boot.sh --port 8080 --retries 3",
-        "boot --bypass-cache --author alice --user bob",
+        ("http-get:/healthz",),
+        ("http-get:/api/healthz",),
+        ("http-head:/ready",),
+        ("seed --fixture fixtures/clean.sql",),
+        ("./scripts/boot.sh --port 8080 --retries 3",),
+        ("boot --bypass-cache --author alice --user bob",),
+        ("boot", "--user", "alice"),
+        ("curl", "-u", "alice"),
+        ("boot", "--user", "alice", "http-get:/healthz"),
     ],
 )
-def test_blinded_payload_allows_supported_routes_and_relative_commands(safe_cmd: str) -> None:
-    arm = fixture_receipt(CLAUDE, doctor=CommandCheck(commands=(safe_cmd,), healthy=True))
+def test_blinded_payload_allows_supported_routes_and_relative_commands(safe_commands: tuple[str, ...]) -> None:
+    arm = fixture_receipt(CLAUDE, doctor=CommandCheck(commands=safe_commands, healthy=True))
     built = readiness.blinded_arm_payload(arm)
-    assert readiness.assert_blinded_payload(built, provider=CLAUDE)["doctor"] == [safe_cmd]
+    assert readiness.assert_blinded_payload(built, provider=CLAUDE)["doctor"] == list(safe_commands)
 
 
 @pytest.mark.parametrize(
@@ -2509,24 +2526,42 @@ def test_blinded_payload_rejects_secrets_urls_emails_and_controls(token: str) ->
         (("curl -u alice:demo-only",), "demo-only"),
         (("boot --user alice:demo-only",), "demo-only"),
         (('boot --user "alice:demo-only"',), "demo-only"),
+        (("boot", "--user", "alice:demo-only"), "demo-only"),
+        (("curl", "-u", "alice:demo-only"), "demo-only"),
+        (("curl", "-U", "alice:demo-only"), "demo-only"),
+        (("curl", "--proxy-user", "alice:demo-only"), "demo-only"),
+        (("boot", "--username", "alice:demo-only"), "demo-only"),
+        (("boot", "-user", "alice:demo-only"), "demo-only"),
+        (("curl", "-ualice:demo-only"), "demo-only"),
+        (("curl", "-u", ":demo-only"), "demo-only"),
+        (("boot", "--user=", "alice:demo-only"), "demo-only"),
+        (("boot", "--user", "=", "alice:demo-only"), "demo-only"),
+        (("curl", "-H", "Authorization:", "Bearer", "demo-only"), "demo-only"),
+        (("curl", "-H", "Bearer", "demo-only"), "demo-only"),
+        (("env", "DB_PASS", "=", "demo-only", "boot"), "demo-only"),
+        (("env", "JWT=demo-only", "boot"), "demo-only"),
     ],
 )
 def test_blinded_payload_rejects_credential_bearing_options(commands: tuple[str, ...], secret: str) -> None:
-    arm = fixture_receipt(CLAUDE, boot=CommandCheck(commands=commands, healthy=True))
-    _assert_blinding_violation(
-        readiness.blinded_arm_payload,
-        arm,
-        expected_provider=CLAUDE,
-        secrets=(secret,),
-    )
     base = readiness.blinded_arm_payload(fixture_receipt())
-    _assert_blinding_violation(
-        readiness.assert_blinded_payload,
-        {**base, "boot": list(commands)},
-        expected_provider=CURSOR,
-        provider=CURSOR,
-        secrets=(secret,),
-    )
+    for field in ("boot", "doctor", "reset"):
+        if field == "reset":
+            arm = fixture_receipt(CLAUDE, reset=replace(fixture_receipt(CLAUDE).reset, commands=commands))
+        else:
+            arm = fixture_receipt(CLAUDE, **{field: CommandCheck(commands=commands, healthy=True)})
+        _assert_blinding_violation(
+            readiness.blinded_arm_payload,
+            arm,
+            expected_provider=CLAUDE,
+            secrets=(secret,),
+        )
+        _assert_blinding_violation(
+            readiness.assert_blinded_payload,
+            {**base, field: list(commands)},
+            expected_provider=CURSOR,
+            provider=CURSOR,
+            secrets=(secret,),
+        )
 
 
 @pytest.mark.parametrize(
