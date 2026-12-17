@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import re
+import sys
+import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Literal, get_origin, get_type_hints
+
+ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(ROOT))
 
 from lib import qa_trial_readiness as readiness
 from lib.qa_trial_limits import (
@@ -20,7 +29,7 @@ from lib.qa_trial_limits import (
 )
 from lib.redact import redact
 
-_MANIFEST = Path(__file__).resolve().parents[1] / "tests/fixtures/qa_provider_trial/manifest.sha256"
+_MANIFEST = ROOT / "tests/fixtures/qa_provider_trial/manifest.sha256"
 _AUTH_FIELDS = tuple(f.name for f in fields(PreflightAuthorization))
 INPUT_UNKNOWNS = (
     "evidence",
@@ -149,3 +158,37 @@ def render_assessment(assessment: CanaryAssessment) -> str:
     if redact(out) != out or readiness._PRIVATE_PATH.search(out) or readiness._UNGROUPED_HEX.search(out):
         raise ValueError("unsafe canary assessment")
     return out
+
+
+def _reject_constant(name: str):
+    raise ValueError("nonstandard JSON constant")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str):
+        self.exit(2, "usage: qa_trial_preflight.py [--evidence FILE]\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _Parser(description="Assess a proposed hosted QA canary offline. Grants no launch authority.")
+    parser.add_argument("--evidence", metavar="FILE", help="JSON file of receipts and operator decisions")
+    args = parser.parse_args(argv)
+    evidence = None
+    if args.evidence is not None:
+        try:
+            evidence = json.loads(Path(args.evidence).read_bytes(), parse_constant=_reject_constant)
+        except (OSError, ValueError, RecursionError):
+            evidence = False
+        if evidence is None:
+            evidence = False
+    result = assess(evidence, now=time.time(), env=os.environ)
+    try:
+        print(render_assessment(result))
+    except ValueError:
+        print("unsafe canary assessment", file=sys.stderr)
+        return 2
+    return 0 if result.decision == "go" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
