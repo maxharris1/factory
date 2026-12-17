@@ -73,6 +73,10 @@ origin columns stay untrusted and require a fresh round rather than guessed orig
   that milestone and preserves earlier observations. [Restart and polling tests](../tests/test_qa_cloud.py)
   cover unknown durations between steps first seen together. Startup receipts
   cannot satisfy a scenario or pass a lane.
+  In private mode, [poll diagnostics](../docs/architecture/qa.md#reading-observation-gaps-privately)
+  track missed reads separately from milestones. A fresh read can close an
+  attempt's gap even when the observer remains unavailable. [Recovery tests](../tests/test_qa_cloud.py)
+  cover worker restarts and sibling lanes.
   After closure, the worker can credit a delayed read at the close time only
   if the final probe listed the object within its existing time limit. The
   [progress recorder](../lib/qa_lane_progress.py) keeps other observations in

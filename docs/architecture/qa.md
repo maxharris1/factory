@@ -105,6 +105,30 @@ jobs, including retained streams. Unset the QA service's `ORCH_REPLAY_ROOT`
 to resume private progress on its next start. Rerun the check after the
 affected services restart.
 
+#### Reading observation gaps privately
+
+On the worker, inspect the exact lane and attempt under the queue's state
+directory. Never copy or publish this private file.
+
+```sh
+jq '{first_gap_at, last_healthy_at, gaps, gaps_dropped, counts}' \
+  "$STATE/qa-progress/observation/$lane_id-$attempt.json"
+```
+
+The last gap is open while its `closed_at` is null. Its `cause` identifies
+the first missed read. A listing failed (`list-failed`), a listed object
+could not be read (`fetch-failed`), or the worker missed an owed database
+poll (`poll-missed`). A valid receipt later in that poll can advance the
+milestone without closing the gap.
+
+`closed_by` records the next successful poll. It found no new object to
+read (`listed-empty`), rejected an invalid or oversized receipt (`rejected`),
+or accepted evidence (`receipt`). Check `last_healthy_at` for the latest
+such read. Recovery preserves `first_gap_at` and leaves the observer flag
+unchanged. The [recorder](../../lib/qa_lane_progress.py) retains eight gaps.
+`unknown:not-recorded` means earlier coverage loss has no reliable start
+time. A missing file gives no evidence of healthy polling.
+
 ## Frozen QA provider evaluation
 
 Before collecting jobs, use [`criteria_from_mapping`](../../lib/qa_provider_eval.py)
