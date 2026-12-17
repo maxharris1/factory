@@ -198,7 +198,6 @@ class HoldCoordinator:
         self.port = port
         self._hold_carries: dict[tuple[str, str, str, str, tuple[str, ...]], bool] = {}
         self._moved_heads: dict[tuple[str, str, str, str], MovedHead | None] = {}
-        self._rewritten: dict[tuple[str, str], tuple[str, float]] = {}
 
     def _effective_hold_and_approvers(
         self, ticket: TrackedTicket
@@ -250,8 +249,6 @@ class HoldCoordinator:
             ).fetchone()
         state, _round = self.port._review_context(ticket)
         stored = None if row is None else (row["head"], row["approver"], row["reasons"])
-        if stored is not None and stored[0] == head and stored != (head, hold.approver, reasons):
-            self._rewritten[scope] = (head, self.queue.now())
         if state != "awaiting-ok" or stored != (head, hold.approver, reasons):
             if state != "awaiting-ok":
                 self.port._write_state_label(ticket, "awaiting-ok")
@@ -269,7 +266,11 @@ class HoldCoordinator:
                         reasons = excluded.reasons,
                         approve_comment_id = excluded.approve_comment_id,
                         held_at = CASE WHEN ship_holds.head = excluded.head
-                            THEN ship_holds.held_at ELSE excluded.held_at END
+                            THEN ship_holds.held_at ELSE excluded.held_at END,
+                        changed_at = CASE WHEN ship_holds.head != excluded.head THEN NULL
+                            WHEN ship_holds.approver != excluded.approver
+                                OR ship_holds.reasons != excluded.reasons
+                            THEN excluded.held_at ELSE ship_holds.changed_at END
                     """,
                     (
                         *scope,
@@ -652,12 +653,10 @@ class HoldCoordinator:
         if not ticket.factory.hold_applies:
             return None
         hold, _approvers = self._effective_hold_and_approvers(ticket)
-        rewritten = self._rewritten.get((ticket.repo.lower(), ticket.ticket_id))
         return HoldView(
             approver=hold.approver,
             author_allowed=author.casefold() == hold.approver.casefold() and self.may_approve(author),
             decision=self.decision(ticket, head),
-            rewritten_at=rewritten[1] if rewritten is not None and rewritten[0] == head else None,
         )
 
     def held(self, ticket: TrackedTicket, head: str) -> HoldDecision | None:

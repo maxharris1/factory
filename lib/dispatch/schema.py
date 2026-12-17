@@ -246,10 +246,12 @@ class StateSchema:
                     reasons TEXT NOT NULL,
                     approve_comment_id TEXT NOT NULL,
                     held_at REAL NOT NULL,
+                    changed_at REAL,
                     PRIMARY KEY (repo, ticket_id)
                 )
                 """
             )
+            _add_missing_columns(connection, "ship_holds", {"changed_at": "REAL"})
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS approval_carries (

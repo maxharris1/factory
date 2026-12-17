@@ -59,6 +59,7 @@ _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _CLOUD_PAIR = frozenset({"claude-cloud", "cursor-cloud"})
 _QA_RUN = re.compile(r"^\s*<!--\s*qa-run\s+([A-Za-z0-9._:-]+)\s*-->\s*$", re.MULTILINE)
 _QA_RUN_MENTION = re.compile(r"<!--\s*qa-run\b")
+_QA_RUN_LINE = re.compile(r"[ \t]*<!--[ \t]*qa-run[ \t]+([A-Za-z0-9._:-]+)[ \t]*-->[ \t]*")
 _REFUSED_LAUNCH = "launch-failed:LaunchFailed"
 _TAGGED = re.compile(r"^\s*(?:[-*+]\s+)?(\[(blocking|drift)\].*?)\s*$")
 _EVIDENCE = re.compile(r"^\s*(?:[-*+]\s+)?Evidence:\s*(\S+)", re.MULTILINE)
@@ -88,12 +89,29 @@ _NOT_LIVE_MAX_CRITERION = 32
 _NOT_LIVE_MAX_REASON = 200
 
 
+def _recovery_run_ids(body: str) -> list[str]:
+    """The run IDs of a recovery command whose marker and qa-run lines each
+    stand alone as a top-level block, outside code; empty unless there is
+    exactly one of each."""
+    lines = body.splitlines()
+    markers = 0
+    run_ids: list[str] = []
+    for token in MARKDOWN.parse(body):
+        if token.level != 0 or token.map is None or token.map[1] - token.map[0] != 1:
+            continue
+        line = lines[token.map[0]]
+        if token.type == "paragraph_open" and line.strip() == RECOVERY_MARKER:
+            markers += 1
+        elif token.type == "html_block" and (match := _QA_RUN_LINE.fullmatch(line)):
+            run_ids.append(match.group(1))
+    return run_ids if markers == 1 else []
+
+
 @dataclass(frozen=True)
 class HoldView:
     approver: str
     author_allowed: bool
     decision: HoldDecision
-    rewritten_at: float | None
 
 
 @dataclass(frozen=True)
@@ -1628,11 +1646,10 @@ class QaCoordinator:
     ) -> tuple[str, Job | None, str | None]:
         qa = ticket.factory.qa
         body = parse_comment(comment.body).body
-        run_ids = _QA_RUN.findall(body)
+        run_ids = _recovery_run_ids(body)
         bound = fields.get("head") or ""
         if (
             body.count(RECOVERY_MARKER) != 1
-            or RECOVERY_MARKER not in (line.strip() for line in body.splitlines())
             or "**Re-run QA**" in body
             or len(run_ids) != 1
             or len(_QA_RUN_MENTION.findall(body)) != 1
@@ -1644,7 +1661,7 @@ class QaCoordinator:
             return "rejected-recovery-not-held", None, None
         key = (ticket.repo.lower(), ticket.ticket_id)
         hold = connection.execute(
-            "SELECT head, approver, reasons FROM ship_holds WHERE repo = ? AND ticket_id = ?", key
+            "SELECT head, approver, reasons, changed_at FROM ship_holds WHERE repo = ? AND ticket_id = ?", key
         ).fetchone()
         if (
             (fields.get("from"), fields.get("role")) != ("approver", "approver")
@@ -1660,7 +1677,7 @@ class QaCoordinator:
             or decision.unread is not None
             or ",".join(decision.reasons) != hold["reasons"]
             or view.approver != hold["approver"]
-            or (view.rewritten_at is not None and view.rewritten_at >= comment.created_at)
+            or (hold["changed_at"] is not None and hold["changed_at"] >= comment.created_at)
         ):
             return "rejected-recovery-hold-changed", None, None
         head_rows = connection.execute(

@@ -11,6 +11,7 @@ import pytest
 from lib import qa_cloud
 from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.qa import NOT_QA_REASON, EnvFailed, Running, _carried, _live_from_detail, _not_live_payload
+from lib.dispatch.holds import HoldCoordinator
 from lib.dispatcher import CIResult, Comment, Dispatcher
 from lib.evidence.scenarios import LiveScenarios, NotLive
 from lib.factory_md import HoldConfig, QaAllocation, QaRunner
@@ -1413,6 +1414,9 @@ def test_primary_recovery_requires_the_refusal_reason(tmp_path: Path) -> None:
         "**Re-run QA on current primary**", "Do not **Re-run QA on current primary** today."
     ),
     lambda body: body + "<!-- qa-run -->\n",
+    lambda body: body.replace("qa-run ", "qa-run\n"),
+    lambda body: body.replace("-->\n\n", "-->\n\nDo not run this example.\n\n```\n", 1) + "```\n",
+    lambda body: body.replace("-->\n\n", "-->\n\nDo not run this example.\n\n", 1).replace("\n**", "\n    **").replace("\n<!-- qa", "\n    <!-- qa"),
 ])
 def test_primary_recovery_requires_an_unambiguous_command(tmp_path: Path, edit) -> None:
     lab, failed_run = _refused_hold(tmp_path)
@@ -1439,6 +1443,35 @@ def test_primary_recovery_keeps_the_failed_lane_base(tmp_path: Path) -> None:
     assert _outcome(run, "rc-1") == "queued-primary-recovery"
     assert run.qa_jobs()[-1]["base_commit"] == "d" * 40
     assert run.rows("SELECT DISTINCT base_commit FROM qa_lanes") == [("d" * 40,)]
+
+
+def test_primary_recovery_rejects_a_hold_changed_before_a_restart(tmp_path: Path, monkeypatch) -> None:
+    lab, failed_run = _refused_hold(tmp_path)
+    run = lab.run
+
+    run.post("rc-1", _recover(HEAD_A, failed_run))
+    run.now[0] += 5
+    run.thread.base = replace(run.thread.base, labels=("factory:hold",))
+
+    def crash(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HoldCoordinator, "recovery_view", crash)
+        with pytest.raises(KeyboardInterrupt):
+            run.poll()
+    assert run.rows("SELECT reasons FROM ship_holds") == [("label,paths",)]
+    assert run.rows("SELECT 1 FROM handled_comments WHERE comment_id = 'rc-1'") == []
+    _rebuild(run)
+    run.poll()
+
+    assert _outcome(run, "rc-1") == "rejected-recovery-hold-changed"
+    assert len(run.qa_jobs()) == 1
+
+    run.post("rc-2", _recover(HEAD_A, failed_run))
+    run.poll()
+    assert _outcome(run, "rc-2") == "queued-primary-recovery"
+    assert len(run.qa_jobs()) == 2
 
 
 def test_primary_recovery_requires_a_shared_environment(tmp_path: Path) -> None:
