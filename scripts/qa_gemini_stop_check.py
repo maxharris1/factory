@@ -18,7 +18,9 @@ OUTCOMES = ("pass", "shutdown-unknown", "started-twice", "error", "not-run")
 
 def _checkout(root: Path) -> tuple[Path, str]:
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=root, text=True, timeout=10).strip()
+        # Detached Git maintenance would leave an extra child for the supervisor to reap.
+        command = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args]
+        return subprocess.check_output(command, cwd=root, text=True, timeout=10).strip()
 
     git("init", "--quiet", "seed")
     git(

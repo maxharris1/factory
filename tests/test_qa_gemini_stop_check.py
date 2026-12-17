@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
+
+from scripts.qa_gemini_stop_check import _checkout
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "qa_gemini_stop_check.py"
 linux = pytest.mark.skipif(sys.platform != "linux", reason="requires PR_SET_CHILD_SUBREAPER")
@@ -57,6 +60,18 @@ def test_refuses_without_scratch(tmp_path):
         "check": "gemini-stop", "status": "refused", "reason": "shutdown-unknown",
         "cases": {"lifecycle": "not-run", "group-stop": "not-run", "replay": "not-run"},
     }
+
+
+def test_checkout_starts_no_git_maintenance(tmp_path, monkeypatch):
+    trace = tmp_path / "git-trace"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    with tempfile.TemporaryDirectory(dir=tmp_path) as scratch:
+        _checkout(Path(scratch))
+    events = (json.loads(line) for line in trace.read_text().splitlines())
+    commands = [event["name"] for event in events if event["event"] == "cmd_name"]
+    assert "commit" in commands
+    assert "maintenance" not in commands and "gc" not in commands
 
 
 def _supervised(tmp_path: Path, reaping: str) -> subprocess.CompletedProcess:
