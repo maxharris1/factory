@@ -37,6 +37,11 @@ CHECKPOINT_NOTE_CAP = 4096
 STARTUP_DIR = LIVE_DIR + "startup/"
 STARTUP_RECEIPT_CAP = 512
 STARTUP_PHASES = ("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed")
+HEARTBEAT_DIR = LIVE_DIR + "heartbeat/"
+HEARTBEAT_CAP = 1024
+HEARTBEAT_ENTRIES = 16
+UPLOAD_TARGETS = STARTUP_PHASES + ("checkpoint", "verdict", "result", "bundle")
+UPLOAD_OUTCOMES = ("ok", "expired", "denied", "too-large", "rejected", "server", "network", "other")
 # Lane upload links live timeout + this many seconds from signing, a finite bound
 # that covers launch latency because the grading deadline starts at acceptance.
 # Pack downloads keep timeout.
@@ -52,6 +57,7 @@ _CHUNK = 1024 * 1024
 _LIST_CAP = 16 * 1024 * 1024
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _HEADER_SIGNED = "host;x-amz-content-sha256;x-amz-date"
+_EPOCH = re.compile(r"[0-9]{1,12}")
 
 
 class StorageError(Exception):
@@ -118,6 +124,20 @@ class LaneLinks:
     packs: tuple[DownloadLink, ...]
     checkpoints: tuple[CheckpointLinks, ...] = ()
     startup: tuple[StartupLink, ...] = ()
+    heartbeat: UploadLink | None = None
+
+
+@dataclass(frozen=True)
+class UploadAttempt:
+    at: int
+    target: str
+    outcome: str
+
+
+@dataclass(frozen=True)
+class Heartbeat:
+    started: tuple[int, ...]
+    attempts: tuple[UploadAttempt, ...]
 
 
 @dataclass(frozen=True)
@@ -154,9 +174,11 @@ def sweep(storage: Storage, repo: str, cutoff: datetime, *, dry_run: bool = Fals
 
 def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int, *,
                    storage: Storage, repo: str, scenario_ids: Iterable[str] = (),
-                   include_startup: bool = False) -> LaneLinks:
+                   include_startup: bool = False, attempt: int | None = None) -> LaneLinks:
     prefix = lane_prefix(repo, run_id, lane)
     _check_expires(timeout)
+    if attempt is not None and (type(attempt) is not int or attempt < 1):
+        raise ValueError("attempt must be a positive integer")
     upload = _check_expires(timeout + UPLOAD_LAUNCH_ALLOWANCE)
     packs = [pack_key(pack_id) for pack_id in pack_ids]
     try:
@@ -178,7 +200,33 @@ def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int
             StartupLink(phase, storage.sign_upload(f"{prefix}{STARTUP_DIR}{phase}.json", STARTUP_RECEIPT_CAP, upload))
             for phase in (STARTUP_PHASES if include_startup else ())
         ),
+        heartbeat=None if attempt is None else storage.sign_upload(
+            f"{prefix}{HEARTBEAT_DIR}attempt-{attempt}.txt", HEARTBEAT_CAP, upload),
     )
+
+
+def parse_heartbeat(data: bytes | None, *, run_id: str, lane: int, attempt: int) -> Heartbeat | None:
+    if data is None or len(data) > HEARTBEAT_CAP:
+        return None
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    lines = text.removesuffix("\n").split("\n")
+    if lines[0] != f"qa-heartbeat 1 {run_id} {lane} {attempt}" or len(lines) - 1 > HEARTBEAT_ENTRIES:
+        return None
+    started: list[int] = []
+    attempts: list[UploadAttempt] = []
+    for line in lines[1:]:
+        match line.split(" "):
+            case [at, "started"] if _EPOCH.fullmatch(at):
+                started.append(int(at))
+            case [at, target, outcome] if (_EPOCH.fullmatch(at) and target in UPLOAD_TARGETS
+                                           and outcome in UPLOAD_OUTCOMES):
+                attempts.append(UploadAttempt(int(at), target, outcome))
+            case _:
+                return None
+    return Heartbeat(tuple(started), tuple(attempts))
 
 
 def _check_key(key: object) -> str:

@@ -19,9 +19,12 @@ from lib.qa_storage import (
     BUNDLE_CAP,
     CHECKPOINT_IMAGE_CAP,
     CHECKPOINT_NOTE_CAP,
+    HEARTBEAT_CAP,
+    HEARTBEAT_ENTRIES,
     RESULT_CAP,
     STARTUP_RECEIPT_CAP,
     UPLOAD_LAUNCH_ALLOWANCE,
+    UPLOAD_OUTCOMES,
     VERDICT_CAP,
     _FETCH_EXPIRES,
     _MAX_EXPIRES,
@@ -30,7 +33,10 @@ from lib.qa_storage import (
     StorageError,
     _header_signature,
     _presign_query,
+    Heartbeat,
+    UploadAttempt,
     links_for_lane,
+    parse_heartbeat,
     run_prefix,
     sweep,
 )
@@ -638,3 +644,162 @@ def test_a_listing_with_a_bad_last_modified_is_refused(stamp):
     with pytest.raises(StorageError, match="list qa/widgets/: bad response"):
         sweep(_storage(bucket), "acme/widgets", NOW)
     assert bucket.keys == {"qa/widgets/run-1/lane-1/result.json"}
+
+
+HEARTBEAT_HEADER = "qa-heartbeat 1 run-42 3 2\n"
+
+
+def _heartbeat(*entries: str, header: str = HEARTBEAT_HEADER) -> bytes:
+    return (header + "".join(f"{entry}\n" for entry in entries)).encode()
+
+
+def _parse(data: bytes | None) -> Heartbeat | None:
+    return parse_heartbeat(data, run_id="run-42", lane=3, attempt=2)
+
+
+def test_ac3_attempt_signs_exactly_one_capped_heartbeat_naming_the_attempt():
+    storage = FakeStorage()
+
+    links = links_for_lane("run-42", 3, ["pack-a"], 1800, storage=storage, repo="acme/widgets",
+                           include_startup=True, attempt=2)
+
+    heartbeats = [key for _, key, _ in storage.signed if "heartbeat" in key]
+    assert heartbeats == ["qa/widgets/run-42/lane-3/live/heartbeat/attempt-2.txt"]
+    assert links.heartbeat is not None
+    assert (links.heartbeat.key, links.heartbeat.max_bytes) == (heartbeats[0], HEARTBEAT_CAP)
+    assert links.heartbeat.expires_s == 1800 + UPLOAD_LAUNCH_ALLOWANCE
+
+
+def test_ac3_no_heartbeat_is_signed_without_attempt():
+    storage = FakeStorage()
+
+    links = links_for_lane("run-42", 3, ["pack-a"], 1800, storage=storage, repo="acme/widgets",
+                           include_startup=True)
+
+    assert links.heartbeat is None
+    assert not [key for _, key, _ in storage.signed if "heartbeat" in key]
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "2", 2.0])
+def test_ac3_bad_attempt_raises_before_anything_is_signed(bad):
+    storage = FakeStorage()
+
+    with pytest.raises(ValueError):
+        links_for_lane("run-42", 3, ["pack-a"], 1800, storage=storage, repo="acme/widgets", attempt=bad)
+
+    assert storage.signed == []
+
+
+def test_ac1_failed_and_successful_uploads_become_classed_attempts():
+    record = _heartbeat(
+        "1765831441 started",
+        "1765831442 checkout ok",
+        "1765831450 boot denied",
+        "1765831460 checkpoint network",
+        "1765831470 bundle too-large",
+        "1765831471 result server",
+        "1765831472 verdict expired",
+        "1765831473 doctor-passed rejected",
+        "1765831474 ready other",
+    )
+
+    heartbeat = _parse(record)
+
+    assert heartbeat == Heartbeat(started=(1765831441,), attempts=(
+        UploadAttempt(1765831442, "checkout", "ok"),
+        UploadAttempt(1765831450, "boot", "denied"),
+        UploadAttempt(1765831460, "checkpoint", "network"),
+        UploadAttempt(1765831470, "bundle", "too-large"),
+        UploadAttempt(1765831471, "result", "server"),
+        UploadAttempt(1765831472, "verdict", "expired"),
+        UploadAttempt(1765831473, "doctor-passed", "rejected"),
+        UploadAttempt(1765831474, "ready", "other"),
+    ))
+    assert UPLOAD_OUTCOMES == ("ok", "expired", "denied", "too-large", "rejected", "server", "network", "other")
+
+
+def test_ac1_header_only_record_is_a_heartbeat_with_no_attempts():
+    assert _parse(_heartbeat()) == Heartbeat(started=(), attempts=())
+    assert _parse(HEARTBEAT_HEADER.rstrip("\n").encode()) == Heartbeat(started=(), attempts=())
+
+
+@pytest.mark.parametrize("record", [
+    None,
+    b"",
+    b"\n",
+    b"\xff\xfe",
+    _heartbeat(header="qa-heartbeat 2 run-42 3 2\n"),
+    _heartbeat(header="heartbeat run-42 3 2\n"),
+    _heartbeat("1765831450 boot"),
+    _heartbeat("1765831450 boot denied extra"),
+    _heartbeat("1765831450 boot timeout"),
+    _heartbeat("1765831450 scenario-1 ok"),
+    _heartbeat("-1765831450 boot ok"),
+    _heartbeat("17658314.5 boot ok"),
+    _heartbeat("later boot ok"),
+    _heartbeat("1765831450  boot ok"),
+    _heartbeat("1765831450 boot ok "),
+    _heartbeat("1765831450 BOOT ok"),
+    _heartbeat("", "1765831450 boot ok"),
+    _heartbeat("1765831450 boot ok") + b"\n",
+    _heartbeat("1765831450 boot ok").replace(b"\n", b"\r\n"),
+    _heartbeat("1765831441 started", "1765831450 boot denied", "garbage"),
+])
+def test_ac1_missing_or_unparseable_record_yields_nothing(record):
+    assert _parse(record) is None
+
+
+def test_ac3_records_over_the_byte_or_entry_cap_are_rejected_whole():
+    full = _heartbeat(*[f"{1765831400 + n} checkpoint network" for n in range(HEARTBEAT_ENTRIES)])
+    assert len(_parse(full).attempts) == HEARTBEAT_ENTRIES
+    assert len(full) <= HEARTBEAT_CAP
+
+    over_entries = _heartbeat(*[f"{1765831400 + n} checkpoint network" for n in range(HEARTBEAT_ENTRIES + 1)])
+    assert len(over_entries) <= HEARTBEAT_CAP
+    assert _parse(over_entries) is None
+
+    oversize = HEARTBEAT_HEADER.encode() + b"1765831450 checkpoint ok\n" * 2 + b"0" * HEARTBEAT_CAP
+    assert _parse(oversize) is None
+    assert _parse(_heartbeat("1765831450 boot ok") + b" " * HEARTBEAT_CAP) is None
+
+
+@pytest.mark.parametrize("header", [
+    "qa-heartbeat 1 run-43 3 2\n",
+    "qa-heartbeat 1 run-42 4 2\n",
+    "qa-heartbeat 1 run-42 3 1\n",
+    "qa-heartbeat 1 run-42 03 2\n",
+    "qa-heartbeat 1 run-42 3 2 extra\n",
+])
+def test_ac3_records_naming_another_run_lane_or_attempt_are_rejected(header):
+    assert _parse(_heartbeat("1765831450 boot denied", header=header)) is None
+
+
+@pytest.mark.parametrize("line", [
+    "1765831450 https://store.example/qa/run-42?X-Amz-Signature=abc denied",
+    "1765831450 boot https://store.example/upload",
+    "1765831450 /tmp/swarm-6643/boot.json denied",
+    "1765831450 boot ./result.json",
+    "1765831450 AKIAIOSFODNN7EXAMPLE denied",
+    "1765831450 boot wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "1765831450 boot denied x-amz-signature=aeeed9bb",
+    "1765831450 Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    "1765831450 boot curl: (7) Failed to connect",
+    "1765831450 upload failed because the bucket said no",
+    "AccessDenied: Request has expired",
+])
+def test_ac7_lines_carrying_urls_paths_credentials_or_free_text_are_rejected(line):
+    assert _parse(_heartbeat("1765831441 started", line)) is None
+
+
+def test_ac7_heartbeat_link_repr_omits_url_and_form_fields():
+    storage = _storage()
+
+    link = links_for_lane("run-42", 3, [], 300, storage=storage, repo="acme/widgets", attempt=2).heartbeat
+
+    text = repr(link)
+    assert link.url and link.fields
+    assert link.url not in text
+    assert "https://" not in text
+    for value in link.fields.values():
+        if value != link.key:
+            assert value not in text
