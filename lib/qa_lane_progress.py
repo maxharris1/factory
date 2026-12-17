@@ -546,6 +546,7 @@ HealthyRead = Literal["listed-empty", "receipt", "rejected"]
 FinalOutcome = Literal[
     "no-new-receipt",
     "new-receipt",
+    "receipt-prior-unknown",
     "rejected",
     "list-failed",
     "fetch-failed",
@@ -584,6 +585,10 @@ def _bounded_count(value: object, low: int = 0) -> int:
 
 def _optional_float(value: object) -> float | None:
     return None if value is None else _finite_float(value)
+
+
+class ProgressUnreadable(Exception):
+    pass
 
 
 @dataclass
@@ -800,13 +805,17 @@ class ProgressRecorder:
             raise ValueError(f"invalid attempt number: {attempt.attempt!r}")
         return self.root / f"{lane_id}-{attempt.attempt}.json"
 
-    def _read_disk(self, attempt: Attempt, *, activity_observable: bool) -> LaneProgress | None:
+    def _read_disk(
+        self, attempt: Attempt, *, activity_observable: bool, strict: bool = False,
+    ) -> LaneProgress | None:
         path = self.path_for(attempt)
         try:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
         except (OSError, UnicodeDecodeError) as exc:
+            if strict:
+                raise ProgressUnreadable from None
             self._emit_log(
                 f"qa progress: ignoring unreadable file for {attempt.lane_id} attempt {attempt.attempt}: "
                 f"{type(exc).__name__}"
@@ -816,6 +825,8 @@ class ProgressRecorder:
         try:
             raw = json.loads(text)
         except json.JSONDecodeError:
+            if strict:
+                raise ProgressUnreadable from None
             self._emit_log(
                 f"qa progress: ignoring corrupt JSON for {attempt.lane_id} attempt {attempt.attempt}"
             )
@@ -823,6 +834,8 @@ class ProgressRecorder:
 
         parsed, error = _parse_payload(raw, attempt, activity_observable=activity_observable)
         if parsed is None:
+            if strict:
+                raise ProgressUnreadable
             self._emit_log(
                 f"qa progress: ignoring invalid file for {attempt.lane_id} attempt {attempt.attempt}: {error}"
             )
@@ -881,6 +894,10 @@ class ProgressRecorder:
             agent_id=agent_id,
         )
 
+    def load_reached(self, attempt: Attempt) -> Milestone | None:
+        disk = self._read_disk(attempt, activity_observable=True, strict=True)
+        return None if disk is None else disk.reached
+
     def save(self, progress: LaneProgress) -> Path:
         return self._write(self.path_for(progress.attempt), _serialize(progress))
 
@@ -917,6 +934,10 @@ class ProgressRecorder:
         return self.root / "observation" / self.path_for(attempt).name
 
     def load_observation(self, attempt: Attempt) -> ObservationRecord:
+        record = self._read_observation(attempt)
+        return ObservationRecord(attempt, first_gap_at=_NOT_RECORDED) if record is None else record
+
+    def _read_observation(self, attempt: Attempt) -> ObservationRecord | None:
         path = self.observation_path(attempt)
         try:
             return _parse_observation(json.loads(path.read_text(encoding="utf-8")), attempt)
@@ -928,7 +949,7 @@ class ProgressRecorder:
             self._emit_log(
                 f"qa progress: ignoring invalid observation for {attempt.lane_id} attempt {attempt.attempt}"
             )
-            return ObservationRecord(attempt, first_gap_at=_NOT_RECORDED)
+            return None
 
     def _save_observation(self, record: ObservationRecord) -> ObservationRecord:
         self._write(self.observation_path(record.attempt), _serialize_observation(record))
@@ -939,8 +960,9 @@ class ProgressRecorder:
     ) -> ObservationRecord:
         return self._save_observation(fold_read(self.load_observation(attempt), now, read))
 
-    def record_final(self, attempt: Attempt, at: float, outcome: FinalOutcome) -> ObservationRecord:
-        return self._save_observation(with_final(self.load_observation(attempt), at, outcome))
+    def record_final(self, attempt: Attempt, at: float, outcome: FinalOutcome) -> ObservationRecord | None:
+        record = self._read_observation(attempt)
+        return None if record is None else self._save_observation(with_final(record, at, outcome))
 
     @staticmethod
     def _write(target: Path, record: dict[str, object]) -> Path:
