@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections import Counter
 
 import pytest
 
@@ -409,3 +410,174 @@ def test_missing_observation_time_is_not_a_detection():
     assert stage["detected"]["prs"] == 0 and fixed["detected"]["prs"] == 20
     assert result["decision"] == "hold"
     assert result["reasons"] == ["worse-timeout-coverage", "no-useful-lead"]
+
+
+DELIVERY = parse_policy({
+    "name": "experimental",
+    "version": 1,
+    "entries": [{
+        "project": PROJECT, "provider": "claude-cloud", "stage": stage, "lane_role": "head", "stratum": "first",
+        "shadow_seconds": 420,
+    } for stage in (["RUNNER_ACCEPTED", "CHECKOUT_DONE"], ["CHECKOUT_DONE", "DOCTOR_PASSED"],
+                    ["DOCTOR_PASSED", "CHECKPOINT"], ["CHECKPOINT", "BUNDLE"])],
+})
+CADENCE = ReplaySpec(
+    project=PROJECT, policy=DELIVERY, window_start=T0, window_stop=T0 + 1800, poll_seconds=300, stale_after=60,
+)
+HEALTHY_DOCTOR = ((0, M.RUNNER_ACCEPTED), (45, M.CHECKOUT_DONE), (120, M.DOCTOR_PASSED))
+FAILED_READ = ReadTally(listed=True, fetch_failed=1)
+
+
+def lane(attempt, milestones, reads_until, start=0, failed=range(0)):
+    reads = (fact(attempt, t, FAILED_READ if t in failed else ReadTally(listed=True))
+             for t in range(start, reads_until + 1, 30))
+    return [*(fact(attempt, start + t, value) for t, value in milestones), *reads]
+
+
+def every_phase(facts, roles):
+    return [replay(CADENCE, facts, roles, ticks(*range(phase, 1801, 300))) for phase in range(300)]
+
+
+def first_warnings(results):
+    return Counter((w.rule, w.stage) for result in results for w in result.warnings)
+
+
+def scored(results, ledger):
+    standing = Counter()
+    for result in results:
+        for score in reconcile([result], ledger).scores:
+            for rule, counts in score.rules.items():
+                standing[score.attempt, rule, counts.standing] += 1
+    return standing
+
+
+def test_cadence_hand_count_on_time_bundle_warns_on_exactly_one_hundred_phases():
+    results = every_phase(lane(LANE, [(0, M.RUNNER_ACCEPTED), (520, M.BUNDLE)], 1800), {LANE: "head"})
+    fixed = [w for result in results for w in result.warnings if w.rule == "fixed"]
+
+    assert len(fixed) == 100
+    assert {w.eligible_at - T0 for w in fixed} == {420}
+    assert sorted(w.warned_at - T0 for w in fixed) == list(range(420, 520))
+
+
+@pytest.mark.parametrize("end", [M.BUNDLE, ProviderState("failed", 0), StopReply("acknowledged", 0)])
+def test_an_end_seen_at_the_poll_wins_the_tie(end):
+    facts = [*lane(LANE, [(0, M.RUNNER_ACCEPTED)], 1800), fact(LANE, 520, end)]
+    on_the_end = replay(CADENCE, facts, {LANE: "head"}, ticks(220, 520, 820))
+    just_before = replay(CADENCE, facts, {LANE: "head"}, ticks(219, 519, 819))
+
+    assert warnings(on_the_end) == []
+    assert [(rule, at) for rule, _, _, at in warnings(just_before)] == [("stage", 519), ("fixed", 519)]
+
+
+def test_a_late_bundle_with_an_earlier_producer_time_keeps_observed_warnings():
+    facts = [*lane(LANE, [(0, M.RUNNER_ACCEPTED)], 1800), fact(LANE, 600, M.BUNDLE, produced=500)]
+    results = every_phase(facts, {LANE: "head"})
+
+    assert first_warnings(results)["fixed", "accepted-without-activity"] == 180
+    assert scored(results, {StageKey(PROJECT, LANE): held("pass", ended=900)})[LANE, "fixed", "warned"] == 180
+
+
+@pytest.mark.parametrize(("bundled", "reads_until", "delivery_warnings"), [
+    (True, 1800, Counter()),
+    (False, 1800, Counter({("stage", "CHECKPOINT>BUNDLE"): 60})),
+    (False, 780, Counter()),
+])
+def test_a_late_checkpoint_stall_is_distinguished_only_by_delivery_warnings(bundled, reads_until, delivery_warnings):
+    milestones = [*HEALTHY_DOCTOR, (780, M.CHECKPOINT), *([(810, M.BUNDLE)] if bundled else [])]
+    results = every_phase(lane(LANE, milestones, reads_until), {LANE: "head"})
+    before_checkpoint = Counter({
+        ("fixed", "doctor-without-checkpoint"): 300, ("stage", "DOCTOR_PASSED>CHECKPOINT"): 240,
+    })
+
+    assert first_warnings(results) == before_checkpoint + delivery_warnings
+    assert all(w.warned_at < T0 + 780 for r in results for w in r.warnings if w.stage != "CHECKPOINT>BUNDLE")
+
+
+@pytest.mark.parametrize(("reads_until", "stage"), [
+    (1800, {"warned": 300}),
+    (780, {"warned": 240, "unknown": 60}),
+])
+def test_earlier_warnings_stay_in_timeout_recall_and_blind_phases_stay_unknown(reads_until, stage):
+    results = every_phase(lane(LANE, [*HEALTHY_DOCTOR, (780, M.CHECKPOINT)], reads_until), {LANE: "head"})
+    standing = scored(results, {StageKey(PROJECT, LANE): held("timeout", ended=1800)})
+
+    assert standing == Counter({(LANE, "fixed", "warned"): 300, **{(LANE, "stage", k): n for k, n in stage.items()}})
+
+
+def test_long_healthy_run_warns_only_the_fixed_rule():
+    milestones = [*HEALTHY_DOCTOR, (500, M.CHECKPOINT), (800, M.BUNDLE)]
+    results = every_phase(lane(LANE, milestones, 1800), {LANE: "head"})
+
+    assert first_warnings(results) == Counter({("fixed", "doctor-without-checkpoint"): 300})
+    assert scored(results, {StageKey(PROJECT, LANE): held("pass", ended=1000)}) == Counter({
+        (LANE, "stage", "quiet"): 300, (LANE, "fixed", "warned"): 300,
+    })
+
+
+def test_an_early_stall_warns_both_rules_on_every_phase_with_uniform_poll_delay():
+    results = every_phase(lane(LANE, HEALTHY_DOCTOR[:2], 1800), {LANE: "head"})
+    by_rule = {rule: [w for r in results for w in r.warnings if w.rule == rule] for rule in ("stage", "fixed")}
+
+    assert {rule: {w.eligible_at - T0 for w in found} for rule, found in by_rule.items()} == {
+        "stage": {465}, "fixed": {420},
+    }
+    for found in by_rule.values():
+        assert sorted(w.warned_at - w.eligible_at for w in found) == list(range(300))
+
+
+def test_a_blind_interval_leaves_the_healthy_run_unknown_rather_than_quiet():
+    milestones = [*HEALTHY_DOCTOR, (500, M.CHECKPOINT), (800, M.BUNDLE)]
+    results = every_phase(lane(LANE, milestones, 1800, failed=range(300, 601)), {LANE: "head"})
+
+    assert first_warnings(results) == Counter({("fixed", "doctor-without-checkpoint"): 300})
+    assert scored(results, {StageKey(PROJECT, LANE): held("pass", ended=1000)}) == Counter({
+        (LANE, "stage", "unknown"): 300, (LANE, "fixed", "warned"): 300,
+    })
+
+
+def test_a_retry_that_passes_scores_apart_and_its_unsupported_stage_stays_unknown():
+    retry = dataclasses.replace(LANE, attempt=2)
+    facts = [*lane(LANE, HEALTHY_DOCTOR[:2], 600), *lane(retry, [*HEALTHY_DOCTOR, (300, M.BUNDLE)], 1800, start=600)]
+    results = every_phase(facts, {LANE: "head", retry: "head"})
+    ledger = {StageKey(PROJECT, LANE): held("cancelled", ended=600), StageKey(PROJECT, retry): held(
+        "pass", launched=600, ended=1000)}
+    report = reconcile(results[:1], ledger).report()
+
+    assert scored(results, ledger) == Counter({
+        (LANE, "stage", "censored"): 300, (LANE, "fixed", "censored"): 300,
+        (retry, "stage", "unknown"): 300, (retry, "fixed", "quiet"): 300,
+    })
+    assert [g["stratum"] for g in report["groups"]] == ["first", "retry"]
+
+
+def test_a_report_delayed_after_the_bundle_counts_as_quiet_returned_work():
+    results = every_phase(lane(LANE, [*HEALTHY_DOCTOR, (300, M.CHECKPOINT), (400, M.BUNDLE)], 1800), {LANE: "head"})
+    ledger = {StageKey(PROJECT, LANE): held("product-fail", ended=1500)}
+    totals = [reconcile([r], ledger).report()["total"] for r in results]
+
+    assert first_warnings(results) == Counter()
+    assert scored(results, ledger) == Counter({
+        (LANE, "stage", "quiet"): 300, (LANE, "fixed", "quiet"): 300,
+    })
+    assert {t["rules"]["fixed"]["active_polls"] for t in totals} == {5}
+    assert {(t["outcomes"]["product-fail"], t["paired"]["useful"]["cells"]["quiet/quiet"]) for t in totals} == {(1, 1)}
+
+
+def test_repeated_heads_on_one_pr_score_each_head_on_its_own_outcome():
+    first_head, second_head = LANE, Attempt("lane-next", "run-next", 1, "claude-cloud")
+    facts = [
+        *lane(first_head, HEALTHY_DOCTOR[:2], 600),
+        *lane(second_head, [*HEALTHY_DOCTOR, (300, M.CHECKPOINT), (400, M.BUNDLE)], 1800, start=600),
+    ]
+    results = every_phase(facts, {first_head: "head", second_head: "head"})
+    ledger = {StageKey(PROJECT, first_head): held("cancelled", ended=600),
+              StageKey(PROJECT, second_head): held("pass", launched=600, ended=1200)}
+
+    assert first_warnings(results) == Counter({
+        ("fixed", "checkout-without-boot"): 300, ("stage", "CHECKOUT_DONE>DOCTOR_PASSED"): 196,
+    })
+    assert scored(results, ledger) == Counter({
+        (first_head, "stage", "censored"): 300, (first_head, "fixed", "censored"): 300,
+        (second_head, "stage", "quiet"): 300, (second_head, "fixed", "quiet"): 300,
+    })

@@ -55,6 +55,7 @@ from lib.qa_storage import (
     StorageError,
     UploadAttempt,
     lane_prefix,
+    parse_heartbeat,
 )
 from tests.qa_support import REPO, SIGNATURE, STORE
 from tests.test_qa_cloud import (
@@ -4427,6 +4428,71 @@ def test_heartbeat_keeps_the_latest_attempt_per_target_and_never_regresses(tmp_p
 
     assert loaded.heartbeat_at == 120.0
     assert loaded.uploads == {"boot": qa_lane_progress.Upload(120.0, "network")}
+
+
+def _wire(*lines: str) -> Heartbeat:
+    data = "\n".join(["qa-heartbeat 1 run-1 1 1", *lines]).encode("ascii") + b"\n"
+    heartbeat = parse_heartbeat(data, run_id="run-1", lane=1, attempt=1)
+    assert heartbeat is not None
+    return heartbeat
+
+
+@pytest.mark.parametrize("target", ["result", "bundle"])
+@pytest.mark.parametrize("first,last", [("server", "ok"), ("server", "denied"), ("ok", "server"), ("denied", "server")])
+def test_same_second_retry_keeps_the_last_upload_outcome_after_reload(
+    tmp_path: Path, target: str, first: str, last: str,
+) -> None:
+    attempt = _claude_attempt()
+    ProgressRecorder(tmp_path).record_heartbeat(
+        attempt, _wire("100 started", f"120 {target} {first}", f"120 {target} {last}"))
+
+    assert ProgressRecorder(tmp_path).load(attempt).uploads == {target: qa_lane_progress.Upload(120.0, last)}
+
+
+def test_greatest_time_per_target_wins_and_replays_never_reverse_it(tmp_path: Path) -> None:
+    attempt, sibling = _claude_attempt(1), _claude_attempt(2)
+    recorder = ProgressRecorder(tmp_path)
+    _accepted(recorder, sibling)
+    sibling_before = recorder.path_for(sibling).read_bytes()
+    lines = ("130 result server", "125 bundle ok", "120 result ok", "130 bundle denied", "125 bundle server",
+             "130 result ok")
+    expected = {"result": qa_lane_progress.Upload(130.0, "ok"), "bundle": qa_lane_progress.Upload(130.0, "denied")}
+
+    recorder.record_heartbeat(attempt, _wire(*lines))
+    stored = recorder.path_for(attempt).read_bytes()
+    assert ProgressRecorder(tmp_path).load(attempt).uploads == expected
+
+    recorder.record_heartbeat(attempt, _wire(*lines))
+    recorder.record_heartbeat(attempt, _wire(*lines[:1]))
+    recorder.record_heartbeat(attempt, _wire("130 bundle ok"))
+    recorder.record_heartbeat(attempt, _wire("130 result server", "130 bundle server"))
+
+    assert recorder.path_for(attempt).read_bytes() == stored
+    assert ProgressRecorder(tmp_path).load(attempt).uploads == expected
+    assert recorder.path_for(sibling).read_bytes() == sibling_before
+    assert dict(ProgressRecorder(tmp_path).load(sibling).uploads) == {}
+
+
+def test_upload_order_changes_only_the_stored_outcome(tmp_path: Path) -> None:
+    records: list[dict[str, Any]] = []
+    loaded: list[LaneProgress] = []
+    for n, (first, last) in enumerate([("server", "ok"), ("ok", "server")], start=1):
+        attempt = _claude_attempt(n)
+        recorder = ProgressRecorder(tmp_path)
+        _accepted(recorder, attempt)
+        recorder.record_heartbeat(attempt, _heartbeat(110, attempts=((120, "result", first), (120, "result", last))))
+        records.append(json.loads(recorder.path_for(attempt).read_text()))
+        loaded.append(ProgressRecorder(tmp_path).load(attempt))
+
+    for record in records:
+        record.pop("attempt")
+    assert records[0]["uploads"] == {"result": {"at": 120.0, "outcome": "ok"}}
+    assert records[1]["uploads"] == {"result": {"at": 120.0, "outcome": "server"}}
+    assert {**records[0], "uploads": None} == {**records[1], "uploads": None}
+    assert set(records[0]) == set(records[1]) <= SERIALIZED_KEYS | qa_lane_progress.START_KEYS
+    assert loaded[0].heartbeat_at == loaded[1].heartbeat_at == 120.0
+    assert diagnose(loaded[0]) == diagnose(loaded[1])
+    assert qa_lane_progress.start_class(loaded[0]) == qa_lane_progress.start_class(loaded[1]) == "started-then-stalled"
 
 
 def test_heartbeat_facts_reload_from_a_new_recorder_and_stay_in_their_attempt(tmp_path: Path) -> None:

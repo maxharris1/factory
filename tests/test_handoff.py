@@ -420,6 +420,11 @@ def test_a_bad_qa_header_is_refused(attrs: str, message: str) -> None:
         parse_header_line(f"<!-- orch:v1 {attrs} -->")
 
 
+def test_qa_header_rejects_gemini_trial_runner() -> None:
+    with pytest.raises(HandoffError, match=re.escape("bad runner 'gemini-trial'")):
+        parse_header_line(f"<!-- orch:v1 {QA_REQUIRED.replace('runner=cursor-cloud', 'runner=gemini-trial')} -->")
+
+
 @pytest.mark.parametrize(
     "base",
     [
