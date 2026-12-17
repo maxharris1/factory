@@ -45,9 +45,10 @@ bytes for a case. Both twins share one brief, so the brief cannot carry the
 answer or the variant. Only the fixture behind the lane differs. `build`
 refuses a brief that contains a profile label, surface or family, a variant
 name, a case id, a fixture identity, the seed or the private digest. It also
-refuses any expected answer as a whole word (such as `FAIL`) and any word
-starting with `expect`, `answer`, `result`, `verdict`, `peer` or `variant`,
-in every nested field. As a result, a scenario that names a provider, says
+refuses any complete expected answer as a whole-word sequence (such as `FAIL`,
+`TITLE_MISMATCH` or `17`) and any word starting with `expect`, `answer`,
+`result`, `verdict`, `peer` or `variant`, in every nested key, string and
+number. As a result, a scenario that names a provider, says
 "healthy" or "faulty", or quotes an answer or a peer result is refused.
 
 ## Audit
@@ -108,8 +109,8 @@ cohort and tampering on synthetic data.
 - The audit trusts the harness that records the delivered fixture, brief
   digest, geometry, limits and serving identity. It cannot detect a harness
   that records the planned values in place of the real ones.
-- Leak checks match private tokens as substrings and answer words as whole
-  words. They do not catch a paraphrased hint such as "the broken build", and
+- Leak checks match private tokens as substrings and complete answers as
+  whole-word sequences, so `17` matches the limit `17` but not `170`. They do not catch a paraphrased hint such as "the broken build", and
   they refuse a scenario that uses an answer word innocently, such as "pass".
 - Dispatch order within a block is planned but not audited.
 - The tool does not grade results or choose a winner. Matched blocks are the

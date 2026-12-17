@@ -172,7 +172,7 @@ def build(inputs: Mapping) -> Manifest:
 
 def check_public(manifest: Manifest) -> None:
     private = {manifest.seed, manifest.digest, *VARIANTS}
-    answers = {case.expected.lower() for case in manifest.cases}
+    answers = {_words(case.expected) for case in manifest.cases} - {""}
     for profile in manifest.profiles:
         private |= {profile.label, profile.surface, profile.family}
     for case in manifest.cases:
@@ -186,8 +186,8 @@ def check_public(manifest: Manifest) -> None:
             for token in private:
                 if token.lower() in lowered:
                     raise Refused("public brief leaks private material")
-            words = set(re.findall(r"[a-z0-9]+", lowered))
-            if RESULT_HINT.search(lowered) or answers & words:
+            words = f" {_words(text)} "
+            if RESULT_HINT.search(lowered) or any(f" {answer} " in words for answer in answers):
                 raise Refused("public brief carries an answer or result")
 
 
@@ -201,6 +201,12 @@ def _strings(value: object):
     elif isinstance(value, list):
         for item in value:
             yield from _strings(item)
+    else:
+        yield json.dumps(value)
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
 def _slot_issues(case: Case, attempt: Mapping, profile: Profile, fixture_owner: Mapping[str, str],

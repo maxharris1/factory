@@ -314,6 +314,33 @@ def test_build_refuses_answers_and_peer_results_in_nested_public_fields(change):
         mc.build(inputs)
 
 
+@pytest.mark.parametrize("answer, change", [
+    ("17", lambda j: j["limits"].update(correct_count=17)),
+    ("2.5", lambda j: j["limits"].update(threshold=2.5)),
+    ("TITLE_MISMATCH", lambda j: j.update(scenario=j["scenario"] + "\nTITLE_MISMATCH")),
+    ("title mismatch", lambda j: j["evidence"].append("Note the Title Mismatch")),
+])
+def test_build_refuses_numeric_and_complete_multiword_answers(answer, change):
+    inputs = mc.synthetic_inputs()
+    journey = inputs["journeys"][0]
+    journey["expected"]["faulty"] = answer
+    change(journey)
+
+    with pytest.raises(mc.Refused, match="answer or result"):
+        mc.build(inputs)
+
+
+def test_answer_values_inside_other_numbers_and_words_are_not_refused():
+    inputs = mc.synthetic_inputs()
+    journey = inputs["journeys"][0]
+    journey["expected"]["faulty"] = "TITLE_MISMATCH"
+    journey["limits"]["correct_count"] = 170
+    journey["scenario"] += " Check the subtitle_mismatches panel."
+    inputs["journeys"][1]["expected"]["faulty"] = "17"
+
+    assert mc.build(inputs).cases
+
+
 def test_answer_words_inside_ordinary_words_are_not_refused():
     inputs = mc.synthetic_inputs()
     inputs["journeys"][0]["scenario"] = "Open the password form and confirm the failover banner renders."
