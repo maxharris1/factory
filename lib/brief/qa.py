@@ -903,9 +903,8 @@ def _verdict_checkpoint(facts: LaneFacts, kind: _Kind) -> str:
     ))
     return (
         "## Verdict checkpoint\n"
-        "As soon as all scenario verdicts are final, post this checkpoint once before formatting the result, "
-        "hashing artifacts or packing the bundle (skip if you stopped early with `BLOCKED`). Slow or failed "
-        "telemetry is cut off and never blocks hand-over:\n\n"
+        "As soon as verdicts are final, post once before formatting the result, hashing or packing "
+        "(skip if you stopped early with `BLOCKED`). Continue on failure:\n\n"
         + fenced(commands)
     )
 

@@ -192,7 +192,7 @@ When `QA_BROWSER_CAPTURE_DIR` is set, mark each scenario's start and end there f
 Keep `PLAYWRIGHT_BROWSERS_PATH`, `npm_config_cache`, `DENO_DIR`, `UV_CACHE_DIR` and `TMPDIR` when the machine sets them. Never point one at a fresh `/tmp/*-browsers` or `/tmp/*-npm-cache` path. Make a scratch folder that is not evidence under `${TMPDIR:-/tmp}` with `mktemp -d`, and remove it in an EXIT trap. Never delete evidence during cleanup.
 
 ## Verdict checkpoint
-As soon as all scenario verdicts are final, post this checkpoint once before formatting the result, hashing artifacts or packing the bundle (skip if you stopped early with `BLOCKED`). Slow or failed telemetry is cut off and never blocks hand-over:
+As soon as verdicts are final, post once before formatting the result, hashing or packing (skip if you stopped early with `BLOCKED`). Continue on failure:
 
 ````
 mkdir -p /tmp/swarm-42
