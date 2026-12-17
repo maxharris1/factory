@@ -15,6 +15,9 @@ On Linux each pytest process is also a child subreaper, so a loop that
 detaches with a scrubbed environment stays its descendant. A daemon thread
 reaps such an orphan once it exits, so `kill -0` sees it gone, but never a
 child this process spawned itself, whose status its Popen still waits for.
+Kernels without /proc/<pid>/task/<tid>/children get direct children from
+parent ids in /proc/<pid>/stat, scanned only while an exited child awaits
+collection.
 """
 
 from __future__ import annotations
@@ -37,13 +40,17 @@ from tests.procs import TAG, alive
 PROC = Path("/proc")
 PR_SET_CHILD_SUBREAPER = 36
 ORPHAN_POLL_SECONDS = 0.05
+BLOCKED_SCAN_POLLS = 20
 
 _open, _read, _close, _listdir = os.open, os.read, os.close, os.listdir
+_waitid, _waitpid = getattr(os, "waitid", None), os.waitpid
 
 _spawned: set[int] = set()
 _spawning = threading.Lock()
 _spawn_count: int = 0
 _subreaper_active: bool = False
+_child_lists: bool = True
+_blocked_polls: int = 0
 _pre_spawn_tables: list[dict[int, tuple[int, int]] | None] = []
 
 issued: set[str] = set()
@@ -206,7 +213,40 @@ def _proc_text(path: str) -> str:
     return b"".join(chunks).decode()
 
 
+def _child_lists_present() -> bool:
+    try:
+        _proc_text(f"{PROC}/{os.getpid()}/task/{os.getpid()}/children")
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _direct_children() -> set[int]:
+    me = str(os.getpid())
+    found: set[int] = set()
+    for entry in _listdir(PROC):
+        if not entry.isdigit():
+            continue
+        try:
+            if _proc_text(f"{PROC}/{entry}/stat").rpartition(")")[2].split()[1] == me:
+                found.add(int(entry))
+        except OSError:
+            continue
+    return found
+
+
+def _waiting_child() -> int | None:
+    """Pid of an exited child, left unreaped; 0 if none has exited; None if there are no children."""
+    try:
+        status = _waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return None
+    return status.si_pid if status else 0
+
+
 def _children() -> set[int]:
+    if not _child_lists:
+        return _direct_children()
     tasks = f"{PROC}/{os.getpid()}/task"
     found: set[int] = set()
     for tid in _listdir(tasks):
@@ -224,16 +264,33 @@ def _zombie(pid: int) -> bool:
         return False
 
 
+def _collect(pid: int) -> None:
+    try:
+        _waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+
+
 def reap_orphans() -> None:
+    global _blocked_polls
     with _spawning:
+        if not _child_lists:
+            waiting = _waiting_child()
+            if waiting not in _spawned:
+                _blocked_polls = 0
+                if waiting is None:
+                    _spawned.clear()
+                elif waiting:
+                    _collect(waiting)
+                return
+            _blocked_polls += 1
+            if (_blocked_polls - 1) % BLOCKED_SCAN_POLLS:
+                return
         children = _children()
         _spawned.intersection_update(children)
         for pid in children - _spawned:
             if _zombie(pid):
-                try:
-                    os.waitpid(pid, os.WNOHANG)
-                except ChildProcessError:
-                    pass
+                _collect(pid)
 
 
 def _reap_orphans_forever() -> None:
@@ -244,8 +301,8 @@ def _reap_orphans_forever() -> None:
 
 
 def _become_subreaper() -> None:
-    global _subreaper_active
-    if not sys.platform.startswith("linux") or not (PROC / "self/task").is_dir():
+    global _subreaper_active, _child_lists
+    if not sys.platform.startswith("linux") or _waitid is None or not (PROC / "self/task").is_dir():
         return
     import _posixsubprocess
 
@@ -256,6 +313,7 @@ def _become_subreaper() -> None:
     if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER)")
     _subreaper_active = True
+    _child_lists = _child_lists_present()
     threading.Thread(target=_reap_orphans_forever, name="orphan-reaper", daemon=True).start()
 
 
@@ -269,7 +327,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem):
     tag = uuid.uuid4().hex
     item.stash[_tag] = tag
     issued.add(tag)
-    if _subreaper_active and not _children():
+    if _subreaper_active and _waiting_child() is None:
         item.stash[_before] = set()
     else:
         item.stash[_before] = descendants(os.getpid())
