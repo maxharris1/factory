@@ -123,7 +123,8 @@ def test_rollback_restores_pre_pilot_config() -> None:
     assert replace(proposed, qa=replace(proposed.qa, exploration=None, fixtures_load=None)) == rolled_back
     for config in (proposed, rolled_back):
         assert config.qa.gate == "block"
-        assert [runner.name for runner in config.qa.runners] == ["claude-cloud", "cursor-cloud"]
+        assert [runner.name for runner in config.qa.runners] == ["cursor-cloud", "claude-cloud"]
+        assert config.qa.allocation is None and not config.qa.shootout
         assert (config.qa.timeout_minutes, config.qa.lanes) == (30, 1)
         assert config.hold.approver == "maxharris1" and "factory.md" in config.hold.paths
     assert (proposed.routing, proposed.qa.allocation) == (rolled_back.routing, rolled_back.qa.allocation)
@@ -182,6 +183,7 @@ def test_budget_fits_inside_the_lane_deadline() -> None:
 def test_dispatch_offers_read_only_exploration_for_dashboard_qa_run(tmp_path: Path) -> None:
     [job] = _queued(tmp_path, _proposed(), ("dashboard-qa-run",))
     assert (job["arm"], job["scenarios"]) == ("primary", ["qa-1"])
+    assert job["runner"] == "cursor-cloud"
     assert job["exploration"] == {
         "minutes": 2, "actions": 3, "action": "read", "consequences": [], "fixtures": [],
         "scenarios": ["qa-1"], "reset": RESET,
@@ -248,13 +250,14 @@ def _claude_cloud_for(qa, root: Path, helper: _CannedOpTransport, api: CursorApi
 
 def _lane_factory(text: str, server: str, runner: str) -> str:
     boot = re.search(r"^    boot: .*$", text, re.M).group(0)
+    runners = re.search(r"^  runners: .*$", text, re.M).group(0)
     [other] = [name for name in _RUNNERS if name != runner]
     other_block = re.search(rf"^  {other.replace('-', '_')}:\n(?:    .*\n)+", text, re.M).group(0)
     return (
         text.replace(boot, "    boot: python app.py", 1)
         .replace(other_block, "", 1)
         .replace("base_url: http://127.0.0.1:8787/", f"base_url: {server}", 1)
-        .replace("runners: [claude-cloud, cursor-cloud]", f"runners: [{runner}]", 1)
+        .replace(runners, f"  runners: [{runner}]", 1)
     )
 
 
