@@ -307,13 +307,19 @@ Right after the verdict checkpoint, write `/tmp/swarm-42/worker-1/result.json` i
 `status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or the health check failed after its one recovery, or the commit could not be checked out, and `ISSUES` otherwise.
 
 ## Hand-over
-Post `result.json` first, then pack the worker folder into one bundle outside it and post the bundle. Run this chain as one command; it stops on the first failure (including any non-2xx upload) and exits non-zero. If it fails, rerun it:
+Post `result.json` first, then pack the worker folder into one bundle outside it and post the bundle. Run this chain as one command; it stops on the first failure (including any non-2xx upload) and exits non-zero. Run it at most 2 times: if it fails, rerun the whole chain once, right away. If that fails too, stop: never make a third attempt and do no optional work.
 
 ````
-curl -fsS -o /dev/null -w '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-1/result.json https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]' &&
+c=$(curl -fsS --connect-timeout 10 --max-time 20 -o /dev/null -w '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/result.json --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/worker-1/result.json https://uploads.example.com/factory-qa) && printf '%s\n' "$c" | grep -qx '2[0-9][0-9]' &&
 tar -czf /tmp/swarm-42/bundle-1.tar.gz -C /tmp/swarm-42/worker-1 . &&
-curl -fsS -o /dev/null -w '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-1.tar.gz https://uploads.example.com/factory-qa | grep -qx '2[0-9][0-9]'
+c=$(curl -fsS --connect-timeout 10 --max-time 120 -o /dev/null -w '%{http_code}' --form-string key=qa/app/qa-run-7/lane-1/bundle.tar.gz --form-string policy=eyJmYWtlIjp0cnVlfQ== --form-string x-amz-signature=4f2a -F file=@/tmp/swarm-42/bundle-1.tar.gz https://uploads.example.com/factory-qa) && printf '%s\n' "$c" | grep -qx '2[0-9][0-9]'
 ````
+
+The hand-over is complete only when both posts confirm a 2xx. Otherwise name the first post that did not confirm in the last attempt:
+- **Not delivered:** `curl: (6)`, `(7)` or `(22)`, or no curl error with a non-2xx code such as a 3xx.
+- **Delivery unknown:** any other curl error, such as `(28)` timed out, `(18)` cut short or `(52)`/`(56)` dropped. The object may have arrived without an acknowledgement.
+
+Then end your reply with `Hand-over incomplete: <result.json|bundle>, <not delivered|delivery unknown>` and never call the lane passed.
 
 Leave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. Do optional work only after both posts succeed (such as a final health check or removing the scratch folder).
 

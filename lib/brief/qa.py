@@ -38,6 +38,12 @@ BOOT_WAIT_SECONDS = 180
 TELEMETRY_CONNECT_TIMEOUT = 5
 TELEMETRY_MAX_TIME = 15
 TELEMETRY_TOTAL_WAIT_SECONDS = 45
+STARTUP_CONNECT_TIMEOUT = 5
+STARTUP_MAX_TIME = 10
+HANDOVER_CONNECT_TIMEOUT = 10
+HANDOVER_RESULT_MAX_TIME = 20
+HANDOVER_BUNDLE_MAX_TIME = 120
+HANDOVER_MAX_ATTEMPTS = 2
 SCENARIO_MARKER_CAP = 256
 SCENARIO_MARKER_TEMP = ".scenario.tmp"
 POST_BOOT_HEADING = "## Post-boot investigation (optional)"
@@ -429,7 +435,7 @@ def _receipt(facts: LaneFacts, kind: _Kind, phase: str) -> str:
     link = next(s.link for s in facts.links.startup if s.phase == phase)
     return (
         f"mkdir -p {folder} && printf '%s\\n' {shlex.quote(payload)} > {folder}/{phase}.json && "
-        f"{_post(link, f'{folder}/{phase}.json', bounded=True)} || true"
+        f"{_post(link, f'{folder}/{phase}.json', STARTUP_CONNECT_TIMEOUT, STARTUP_MAX_TIME)} || true"
     )
 
 
@@ -999,29 +1005,37 @@ def _telemetry_post(facts: LaneFacts, link: UploadLink, path: str) -> str:
     )
 
 
-def _post(link: UploadLink, path: str, *, bounded: bool = False) -> str:
+def _post(link: UploadLink, path: str, connect: float, max_time: float) -> str:
     fields = _form_fields(link)
-    limits = " --connect-timeout 5 --max-time 10" if bounded else ""
     return (
-        f"curl -fsS{limits} -o /dev/null -w '%{{http_code}}'{fields} "
-        f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} | grep -qx '2[0-9][0-9]'"
+        f"c=$(curl -fsS --connect-timeout {connect} --max-time {max_time} -o /dev/null -w '%{{http_code}}'{fields} "
+        f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)}) && "
+        "printf '%s\\n' \"$c\" | grep -qx '2[0-9][0-9]'"
     )
 
 
 def _handover(facts: LaneFacts) -> str:
     bundle = _bundle(facts)
     commands = " &&\n".join((
-        _post(facts.links.result, f"{_folder(facts)}/{RESULT}"),
+        _post(facts.links.result, f"{_folder(facts)}/{RESULT}", HANDOVER_CONNECT_TIMEOUT, HANDOVER_RESULT_MAX_TIME),
         f"tar -czf {bundle} -C {_folder(facts)} .",
-        _post(facts.links.bundle, bundle),
+        _post(facts.links.bundle, bundle, HANDOVER_CONNECT_TIMEOUT, HANDOVER_BUNDLE_MAX_TIME),
     ))
     return (
         "## Hand-over\n"
         f"Post `{RESULT}` first, then pack the worker folder into one bundle outside it and post the bundle. "
         "Run this chain as one command; it stops on the first failure (including any non-2xx upload) and "
-        "exits non-zero. If it fails, rerun it:\n\n"
+        f"exits non-zero. Run it at most {HANDOVER_MAX_ATTEMPTS} times: if it fails, rerun the whole chain once, "
+        "right away. If that fails too, stop: never make a third attempt and do no optional work.\n\n"
         + fenced(commands)
-        + "\n\nLeave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. "
+        + "\n\nThe hand-over is complete only when both posts confirm a 2xx. Otherwise name the first post "
+        "that did not confirm in the last attempt:\n"
+        "- **Not delivered:** `curl: (6)`, `(7)` or `(22)`, or no curl error with a non-2xx code such as a 3xx.\n"
+        "- **Delivery unknown:** any other curl error, such as `(28)` timed out, `(18)` cut short or "
+        "`(52)`/`(56)` dropped. The object may have arrived without an acknowledgement.\n\n"
+        f"Then end your reply with `Hand-over incomplete: <{RESULT}|bundle>, <not delivered|delivery unknown>` "
+        "and never call the lane passed.\n\n"
+        "Leave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. "
         "Do optional work only after both posts succeed (such as a final health check or removing the "
         "scratch folder)."
     )
