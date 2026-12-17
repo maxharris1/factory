@@ -22,7 +22,7 @@ from lib import qa_capabilities as caps, qa_evidence, qa_fixture_db, qa_storage,
 from lib.factory_md import QaConfig, QaLane, QaRunner
 from lib.harnesses.gemini import AUTH_OVERRIDES
 from lib.qa_observations import ProbeJob
-from lib.qa_runners import Lane, LaunchFailed, RunnerOutage, registered
+from lib.qa_runners import Lane, LaunchFailed, RunnerOutage, gemini_trial, registered
 from lib.qa_runners.gemini_trial import (
     ENV_ALLOWLIST,
     NEON_LOW,
@@ -36,8 +36,11 @@ from lib.qa_runners.gemini_trial import (
     WorkerHandle,
     build_invocation,
     run_arm,
+    stop_profile,
+    stop_runtime,
+    teardown_refusal,
 )
-from scripts import qa_dashboard_reset, qa_provider_trial
+from scripts import qa_dashboard_reset, qa_gemini_stop_check as stop_check, qa_provider_trial
 
 PYTHON = sys.executable
 GIT = shutil.which("git") or "/usr/bin/git"
@@ -845,6 +848,54 @@ def test_neon_2_stop_skips_unsafe_stream(trial_runner, tmp_path, kind):
     assert result.outcome == "completed"
     assert result.reported_model is None
     assert result.refusals == ("model-substituted",)
+
+
+def _stop_proof(invocation: Invocation, **changes: object) -> dict[str, object]:
+    return {
+        "check": "gemini-stop", "schema_version": stop_check.SCHEMA_VERSION, "status": "ready", "reason": None,
+        "cases": dict.fromkeys(stop_check.CASES, "pass"), "descendants": dict.fromkeys(stop_check.CASES, "none"),
+        "profile": stop_profile(invocation), "runtime": stop_runtime(), "isolation": dict(stop_check.ISOLATION),
+        "unobservable": list(stop_check.UNOBSERVABLE), **changes,
+    }
+
+
+@pytest.mark.parametrize(("change", "code"), [
+    (lambda inv, other: None, "teardown-proof-missing"),
+    (lambda inv, other: ["gemini-stop"], "teardown-proof-missing"),
+    (lambda inv, other: _stop_proof(inv, check="other"), "teardown-proof-stale"),
+    (lambda inv, other: _stop_proof(inv, schema_version=1), "teardown-proof-stale"),
+    (lambda inv, other: _stop_proof(inv, runtime={**stop_runtime(), "digest": "sha256:0"}), "teardown-proof-stale"),
+    (lambda inv, other: _stop_proof(inv, status="refused"), "teardown-proof-refused"),
+    (lambda inv, other: _stop_proof(inv, reason="shutdown-unknown"), "teardown-proof-refused"),
+    (lambda inv, other: _stop_proof(
+        inv, cases={**dict.fromkeys(stop_check.CASES, "pass"), "replay": "shutdown-unknown"}), "teardown-proof-refused"),
+    (lambda inv, other: _stop_proof(inv, isolation={**stop_check.ISOLATION, "network": "unproven"}),
+     "teardown-proof-refused"),
+    (lambda inv, other: _stop_proof(inv, profile=stop_profile(other)), "teardown-proof-mismatch"),
+    (lambda inv, other: _stop_proof(inv), None),
+])
+def test_teardown_refusal_codes(trial_runner, change, code):
+    create, _, ws = trial_runner
+    invocation = create().invocation(_lane())
+    other = build_invocation(replace(ws, origin=None), _lane())
+    assert teardown_refusal(change(invocation, other), invocation) == code
+
+
+def test_stop_proof_digests_match_the_stop_check(trial_runner, tmp_path):
+    create, _, ws = trial_runner
+    runner = create()
+    invocation = runner.invocation(_lane())
+    assert invocation == build_invocation(ws, _lane())
+    assert not ws.worker_root.exists()
+    assert not any((tmp_path / "attempts").iterdir())
+    for inv in (invocation, build_invocation(replace(ws, origin=None), _lane())):
+        assert stop_profile(inv) == stop_check._profile(inv)
+    assert stop_profile(invocation) != stop_profile(build_invocation(replace(ws, origin=None), _lane()))
+    assert stop_runtime() == stop_check._runtime()
+    assert (gemini_trial._STOP_SCHEMA, gemini_trial._STOP_CASES, gemini_trial._STOP_ISOLATION) == (
+        stop_check.SCHEMA_VERSION, stop_check.CASES, stop_check.ISOLATION)
+    with pytest.raises(ValueError, match="unsupported model"):
+        runner.invocation(_lane(model="other"))
 
 
 def _qa_config() -> QaConfig:

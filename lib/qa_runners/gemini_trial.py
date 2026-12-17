@@ -17,6 +17,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -65,6 +66,11 @@ _REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 _PROBE_TIMEOUT_SECONDS = 10
 _GIT_ENV = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
 _KILL_GRACE_SECONDS = 5
+_STOP_SCHEMA = 2
+_STOP_CASES = ("lifecycle", "group-stop", "replay")
+_STOP_ISOLATION = {
+    "scratch": "fresh", "client": "local-stand-in", "worker_env": "allowlisted", "network": "none-observed",
+}
 
 
 def _loopback_origin(origin: str) -> bool:
@@ -160,6 +166,47 @@ def build_invocation(ws: TrialWorkspace, lane: Lane) -> Invocation:
     if ws.origin is not None:
         env["QA_ORIGIN"] = ws.origin
     return Invocation(argv=argv, env=env, cwd=ws.checkout, stdin_path=stdin_path)
+
+
+def _stop_digest(fields: dict) -> str:
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def stop_profile(invocation: Invocation) -> dict:
+    fields = {
+        "provider": PROVIDER, "model": NEON_LOW, "transport": LocalProcessTransport.__name__,
+        "kill_grace_seconds": _KILL_GRACE_SECONDS,
+    }
+    argv = ["<client>", *(arg.replace(str(invocation.stdin_path), "<brief>") for arg in invocation.argv[1:])]
+    return {**fields, "digest": _stop_digest({**fields, "argv": argv, "env": sorted(invocation.env)})}
+
+
+def stop_runtime() -> dict:
+    system = os.uname()
+    fields = {
+        "implementation": sys.implementation.name, "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "os": sys.platform, "machine": system.machine, "kernel": system.release,
+    }
+    return {**fields, "digest": _stop_digest(fields)}
+
+
+def teardown_refusal(proof: object, invocation: Invocation) -> str | None:
+    if not isinstance(proof, Mapping):
+        return "teardown-proof-missing"
+    if (
+        proof.get("check") != "gemini-stop" or proof.get("schema_version") != _STOP_SCHEMA
+        or proof.get("runtime") != stop_runtime()
+    ):
+        return "teardown-proof-stale"
+    if (
+        proof.get("status") != "ready" or proof.get("reason") is not None
+        or proof.get("cases") != dict.fromkeys(_STOP_CASES, "pass") or proof.get("isolation") != _STOP_ISOLATION
+    ):
+        return "teardown-proof-refused"
+    if proof.get("profile") != stop_profile(invocation):
+        return "teardown-proof-mismatch"
+    return None
 
 
 def _mode_has_write_bits(mode: int) -> bool:
@@ -1190,6 +1237,10 @@ class GeminiTrialRunner:
         with self._records() as (_, records):
             self._check_available(records)
             return f"{PROVIDER}:{NEON_LOW}"
+
+    def invocation(self, lane: Lane) -> Invocation:
+        ws = self.workspace(lane) if callable(self.workspace) else self.workspace
+        return build_invocation(ws, lane)
 
     def launch(self, lane: Lane) -> Launched:
         with self._records() as (directory, records):
