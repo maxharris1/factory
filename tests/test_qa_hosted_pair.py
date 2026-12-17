@@ -371,6 +371,12 @@ def _set(*path, value):
     return edit
 
 
+def _receipt_root_loop(case):
+    loop = case["tmp"] / "loop"
+    loop.symlink_to(loop)
+    case["evidence"]["receipts"][CLAUDE]["paths"]["workspace_root"] = str(loop)
+
+
 REFUSALS = [
     ("no-args", None, "pair"),
     ("no-launch", _set("launch", value=False), "launch-not-requested"),
@@ -407,6 +413,9 @@ REFUSALS = [
     ("ledger-receipt-root", _set("ledger", value=f"{CLAUDE}/evidence_root/ledger"), "ledger-not-isolated"),
     ("ledger-file", _set("ledger", value="pair.json"), "ledger-invalid"),
     ("ledger-symlink", _set("ledger", value="link"), "ledger-invalid"),
+    ("receipt-root-loop", _receipt_root_loop, "readiness-not-qualified"),
+    ("receipt-root-nul", _set("evidence", "receipts", CLAUDE, "paths", "workspace_root", value="/a\0b"),
+     "readiness-not-qualified"),
     ("all-valid-launch", lambda case: None, "transports-unavailable"),
 ]
 
@@ -424,7 +433,7 @@ def test_entry_point_refuses_before_any_transport(tmp_path, monkeypatch, capsys,
     ):
         monkeypatch.setattr(owner, name, forbidden)
     pair = {"repo": "example/repo", "arms": {p: _arm(tmp_path, p) for p in PROVIDERS}}
-    case = {"evidence": evidence, "pair": pair, "ledger": "ledger", "launch": True}
+    case = {"evidence": evidence, "pair": pair, "ledger": "ledger", "launch": True, "tmp": tmp_path}
     (tmp_path / "link").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
     if edit is None:
         argv = []

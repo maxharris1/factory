@@ -281,12 +281,15 @@ def prepare(
 def _isolated_ledger(
     ledger_dir: Path, receipts: Mapping[str, readiness.ArmReadinessReceipt], env: Mapping[str, str],
 ) -> bool:
-    excluded = production_state_dirs(env, None)
-    for receipt in receipts.values():
-        paths = receipt.paths
-        for root in (paths.workspace_root, paths.datastore_root, paths.evidence_root):
-            excluded.update((Path(root), Path(root).resolve()))
-    return not overlaps_production_state(Path(os.path.abspath(ledger_dir)), excluded)
+    try:
+        excluded = production_state_dirs(env, None)
+        for receipt in receipts.values():
+            paths = receipt.paths
+            for root in (paths.workspace_root, paths.datastore_root, paths.evidence_root):
+                excluded.update((Path(root), Path(root).resolve()))
+        return not overlaps_production_state(Path(os.path.abspath(ledger_dir)), excluded)
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _stop_reasons(ledger: TrialLedger, reservation_id: str) -> tuple[str, ...]:
