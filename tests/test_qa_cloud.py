@@ -17293,3 +17293,77 @@ def test_project_setup_tag_absent_when_ambiguous(
     assert type(exc) is error
     assert claude_cloud.launch_failure_class(exc) == failure_class
     assert claude_cloud.project_setup_failure(exc) is None
+
+
+def _drive_timeout_provider_state(lab: Lab, runner: str, *, ended_marker: bool = False) -> tuple[object, list[str]]:
+    lab.enqueue(ids=1, runner=runner)
+    lab.silent.add((0, 1))
+    lab.tick()
+    [(lane_id, run_id, attempt_no, agent_id, started_at)] = lab.run.rows(
+        "SELECT lane_id, run_id, attempt, agent_id, started_at FROM qa_lanes"
+    )
+    deadline = float(started_at) + 5 * 60
+    _poll_at(lab, deadline - 1)
+    if ended_marker:
+        lab.fakes[runner].end(agent_id)
+    _poll_at(lab, deadline)
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    progress_dir = lab.run.queue.path.parent / "qa-progress"
+    loaded = qa_lane_progress.ProgressRecorder(progress_dir).load(
+        qa_lane_progress.Attempt(lane_id, run_id, attempt_no, runner)
+    )
+    saved = [item for item in load_progress(progress_dir) if item["lane_id"] == lane_id]
+    lines = [line for line in lab.logs if "last provider state before timeout" in line]
+    return (loaded.provider, saved), lines
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_timeout_stores_and_logs_last_provider_state_from_runner(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud",), gate="block")
+    seen_at = lab.run.now[0] + 120
+    lab.fakes["claude-cloud"].provider_state = lambda agent_id: ("running", seen_at)
+
+    (provider, saved), lines = _drive_timeout_provider_state(lab, "claude-cloud")
+
+    assert provider == qa_lane_progress.ProviderState("running", seen_at)
+    assert [(item["provider_state"], item["provider_state_at"]) for item in saved] == [("running", seen_at)]
+    assert lines == [f"qa lane 1 of run-784-claude-cloud attempt 1: last provider state before timeout: running at "
+                     f"{datetime.fromtimestamp(seen_at, timezone.utc):%Y-%m-%dT%H:%M:%SZ}"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("ended_marker", [False, True], ids=["running-marker", "ended-marker"])
+def test_timeout_never_reports_claude_cloud_session_marker_as_provider_state(
+    tmp_path: Path, ended_marker: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud",), gate="block")
+    adapter = lab.fakes["claude-cloud"]
+    assert isinstance(adapter, ClaudeCloudCliAdapter)
+
+    (provider, saved), lines = _drive_timeout_provider_state(lab, "claude-cloud", ended_marker=ended_marker)
+
+    assert provider is None
+    assert all("provider_state" not in item and "provider_state_at" not in item for item in saved)
+    assert lines == ["qa lane 1 of run-784-claude-cloud attempt 1: last provider state before timeout: unknown"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("state", [
+    "https://claude.ai/code/session_qa_1?from=cli",
+    "/home/qa/.claude/sessions/session_qa_1.json",
+    "session_qa_1",
+    "running session_qa_1",
+])
+def test_timeout_provider_state_carrying_identifiers_is_unknown(tmp_path: Path, state: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud",), gate="block")
+    seen_at = lab.run.now[0] + 120
+    lab.fakes["claude-cloud"].provider_state = lambda agent_id: (state, seen_at)
+
+    (provider, saved), lines = _drive_timeout_provider_state(lab, "claude-cloud")
+
+    assert provider is None
+    assert all("provider_state" not in item for item in saved)
+    assert lines == ["qa lane 1 of run-784-claude-cloud attempt 1: last provider state before timeout: unknown"]
+    dumped = json.dumps([saved, lab.logs])
+    assert "session_qa_1" not in dumped
+    assert "claude.ai/code" not in dumped
