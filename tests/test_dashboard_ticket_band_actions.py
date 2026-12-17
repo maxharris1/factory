@@ -199,6 +199,28 @@ def test_visual_qa_band_reads_qa_run_head_and_disables_on_head_changed(tmp_path:
 
 
 @needs_node
+@pytest.mark.parametrize("explicit", [False, True], ids=["watch", "selected"])
+def test_only_an_explicit_qa_selection_changes_the_held_band_head(tmp_path: Path, explicit: bool) -> None:
+    snap = _held_snapshot(tmp_path)
+    lane = _lane()
+    active, held = lane.DRAWER_QA_CHECKPOINT_RUN, lane.HELD_QA_RUN
+    address = "#t=maxharris1%2Ffactory%237" + (f"&qa={active}" if explicit else "")
+    out = _run_band(tmp_path, snap, address, [
+        ["settle", None], ["click", {"cls": "tb-wait"}], ["settle", None],
+        ["click", {"attr": {"data-band-act": "rerun-qa"}}], ["settle", None],
+    ], api={
+        "/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "x", "qa_detail": True}},
+        f"/api/qa/runs/{active}": {"status": 200, "body": {"run_id": active, "state": "running",
+                                                           "head_parts": [MOVED_SHA[:20], MOVED_SHA[20:]]}},
+        f"/api/qa/runs/{held}": {"status": 200, "body": {"run_id": held, "state": "reported",
+                                                         "head_parts": [HEAD_SHA[:20], HEAD_SHA[20:]]}},
+    })
+    assert f"/api/qa/runs/{active}" in out["asks"]
+    heads = [s["post"]["head"] for s in out["steps"] if s.get("path") == "/api/act"]
+    assert heads == [MOVED_SHA if explicit else HEAD_SHA]
+
+
+@needs_node
 def test_non_qa_awaiting_ok_requires_review_after_head_changed(tmp_path: Path) -> None:
     snap = _held_snapshot(tmp_path)
     for row in snap["tickets"]:
