@@ -1750,8 +1750,8 @@ def test_this_repo_runs_live_app_qa_in_block_mode() -> None:
     assert qa.verify == "verify-factory"
     assert (qa.gate, qa.visual_hold) == ("block", False)
     assert [(runner.name, runner.environment) for runner in qa.runners] == [
-        ("claude-cloud", "factory-qa"),
         ("cursor-cloud", "factory-qa"),
+        ("claude-cloud", "factory-qa"),
     ]
     assert qa.paths
     assert path_matches(qa.paths, "lib/dashboard_pages/floor.py")

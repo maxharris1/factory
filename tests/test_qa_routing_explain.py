@@ -349,9 +349,16 @@ def test_queue_standalone_runner_wide_pause(
     assert _fingerprint(snapshot) == before
 
 
-@pytest.mark.parametrize("allocation", [None, CLAUDE_ONLY], ids=["ordered", "allocated"])
-@pytest.mark.parametrize("seconds_left", [1, 0], ids=["before-expiry", "at-expiry"])
-def test_queued_retry_at_claim(tmp_path: Path, allocation: QaAllocation | None, seconds_left: int) -> None:
+@pytest.mark.parametrize("allocation,seconds_left,other_project,fallback", [
+    pytest.param(None, 1, False, True, id="before-expiry-ordered"),
+    pytest.param(None, 1, True, False, id="before-expiry-runner-wide"),
+    pytest.param(None, 0, False, False, id="at-expiry-ordered"),
+    pytest.param(CLAUDE_ONLY, 1, False, True, id="before-expiry-allocated"),
+    pytest.param(CLAUDE_ONLY, 0, False, True, id="at-expiry-allocated"),
+])
+def test_queued_retry_at_claim(
+    tmp_path: Path, allocation: QaAllocation | None, seconds_left: int, other_project: bool, fallback: bool,
+) -> None:
     lab = _five_reports(tmp_path, allocation)
     run = lab.run
     until = run.now[0] + 3600
@@ -364,7 +371,12 @@ def test_queued_retry_at_claim(tmp_path: Path, allocation: QaAllocation | None, 
     run.poll(3)
     [(created,)] = run.rows("SELECT created_at FROM jobs WHERE action = 'qa' AND state = 'queued' AND attempt = 2")
     cutoff = run.now[0] = until - seconds_left
-    fallback = bool(allocation or seconds_left)
+    if other_project:
+        with run.queue.connect() as connection:
+            connection.execute("UPDATE qa_runner_failures SET repo = 'other/project' WHERE runner = 'claude-cloud'")
+        lab.worker.tick()
+        assert run.rows("SELECT last_activity_at FROM jobs WHERE state = 'queued'") == [(cutoff,)]
+        assert len(lab.launched()) == 5
 
     db = snapshot_with_mix(run.queue.path, tmp_path / "snapshot.db")
     factory = tmp_path / "factory.md"
@@ -394,7 +406,11 @@ def test_queued_retry_at_claim(tmp_path: Path, allocation: QaAllocation | None, 
         assert "backoff expired" in text
 
     lab.worker.tick()
-    runner = "cursor-cloud" if seconds_left else "claude-cloud"
+    if other_project:
+        assert len(lab.launched()) == 5
+        run.now[0] = until
+        lab.worker.tick()
+    runner = "cursor-cloud" if fallback and seconds_left else "claude-cloud"
     assert run.rows("SELECT runner, started_at FROM qa_lanes WHERE state = 'running'") == [(runner, run.now[0])]
     assert len(lab.launched()) == 6
     moves = run.rows("SELECT json_extract(detail, '$.stage') FROM job_events WHERE event = 'qa-runner-moved'")
@@ -600,3 +616,33 @@ def test_explain_3_read_only_bounded_redacted(
     assert usage.returncode == 0, usage.stderr
     assert usage.stdout == sample
     assert _fingerprint(snapshot) == before
+
+
+def test_ordered_fallback_needs_current_order_project_circuit_and_no_lane(tmp_path: Path) -> None:
+    lab = _five_reports(tmp_path, None)
+    run = lab.run
+    comment, (_, body) = list(lab.posted.items())[-1]
+    run.post(comment, body)
+    run.poll(3)
+    qa = run.thread.base.factory.qa
+    db = snapshot_with_mix(run.queue.path, tmp_path / "snapshot.db")
+
+    def possible(config: QaConfig) -> bool:
+        [entry] = explain_snapshot(config, db, [TICKET], as_of=run.now[0])["tickets"]
+        return entry["queue"]["fallback_at_claim"]
+
+    assert possible(qa)
+    assert not possible(replace(qa, runners=qa.runners[::-1]))
+    assert not possible(replace(qa, runners=qa.runners[:1]))
+    assert not possible(replace(qa, shootout=True))
+    assert not possible(replace(qa, allocation=CLAUDE_ONLY))
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("UPDATE qa_runner_failures SET failures = 4")
+    assert not possible(qa)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("UPDATE qa_runner_failures SET failures = 5")
+        connection.execute(
+            "UPDATE jobs SET detail = json_set(detail, '$.run_id', (SELECT run_id FROM qa_lanes LIMIT 1)) "
+            "WHERE action = 'qa' AND state = 'queued'"
+        )
+    assert not possible(qa)

@@ -8,7 +8,7 @@ import re
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -44,6 +44,27 @@ UnknownReason = Literal[
 ]
 
 IntervalValue = float | UnknownReason
+
+BRIEF_REFUSED = "launch-failed:BriefTooLarge"
+
+
+class LaunchFailureClass(StrEnum):
+    CONFIG = "config"
+    CHECKOUT = "checkout"
+    WORKSPACE_REFUSED = "workspace-refused"
+    CLI_REJECTED = "cli-rejected"
+    NO_REPLY = "no-reply"
+    UNKNOWN = "unknown"
+
+
+LAUNCH_FAILURE_PHASE = MappingProxyType({
+    LaunchFailureClass.CONFIG: "pre-invocation",
+    LaunchFailureClass.CHECKOUT: "pre-invocation",
+    LaunchFailureClass.WORKSPACE_REFUSED: "pre-invocation",
+    LaunchFailureClass.CLI_REJECTED: "possibly-submitted",
+    LaunchFailureClass.NO_REPLY: "possibly-submitted",
+    LaunchFailureClass.UNKNOWN: "unknown",
+})
 
 StopReplyClass = Literal["acknowledged", "already-ended", "missing-session", "refused", "unknown"]
 STOP_REPLY_CLASSES: tuple[StopReplyClass, ...] = (
@@ -130,12 +151,15 @@ class LaneProgress:
     observer: ObserverState | None = "available"
     pool_member: str | None = None
     stop: StopReply | None = None
+    launch_failure: LaunchFailureClass | None = None
 
     def __post_init__(self) -> None:
         if self.observer not in _OBSERVER_PRIORITY:
             raise ValueError(f"invalid observer state: {self.observer!r}")
         if self.stop is not None and not isinstance(self.stop, StopReply):
             raise ValueError(f"invalid stop reply: {self.stop!r}")
+        if self.launch_failure is not None:
+            object.__setattr__(self, "launch_failure", LaunchFailureClass(self.launch_failure))
         if not isinstance(self.observed, MappingProxyType):
             object.__setattr__(self, "observed", MappingProxyType(dict(self.observed)))
         object.__setattr__(self, "pool_member", _sanitize_pool_member(self.pool_member))
@@ -222,6 +246,11 @@ def parse_observer_field(raw: Mapping[str, object]) -> tuple[ObserverState | Non
     keys = set(raw.keys())
     if keys == LEGACY_SERIALIZED_KEYS:
         return None, None
+    if "launch_failure" in keys:
+        failure = raw["launch_failure"]
+        if not isinstance(failure, str) or failure not in LAUNCH_FAILURE_PHASE:
+            return None, "invalid launch failure class"
+        keys.remove("launch_failure")
     if keys in (SERIALIZED_KEYS, _POOL_MEMBER_KEYS, _STOP_SERIALIZED_KEYS, _POOL_MEMBER_STOP_KEYS):
         if not isinstance(raw["activity_observable"], bool):
             return None, "invalid activity observability"
@@ -424,6 +453,8 @@ def _serialize(progress: LaneProgress) -> dict[str, object]:
         "observer": progress.observer,
         "activity_observable": progress.activity_observable,
     }
+    if progress.launch_failure is not None:
+        payload["launch_failure"] = progress.launch_failure.value
     if progress.pool_member is not None:
         payload["pool_member"] = progress.pool_member
     if progress.stop is not None:
@@ -492,6 +523,7 @@ def _parse_payload(
             observer=observer,
             pool_member=_sanitize_pool_member(raw.get("pool_member")),
             stop=stop,
+            launch_failure=raw.get("launch_failure"),
         ),
         None,
     )
@@ -505,6 +537,7 @@ def _changed(disk: LaneProgress | None, updated: LaneProgress) -> bool:
         or updated.observer != disk.observer
         or updated.pool_member != disk.pool_member
         or updated.stop != disk.stop
+        or updated.launch_failure != disk.launch_failure
     )
 
 
@@ -696,6 +729,7 @@ class ProgressRecorder:
         started_at: float | None = None,
         agent_id: str | None = None,
         pool_member: str | None = None,
+        launch_failure: LaunchFailureClass | None = None,
     ) -> LaneProgress:
         disk, base = self._prepare_base(
             attempt,
@@ -710,6 +744,10 @@ class ProgressRecorder:
             agent_id=agent_id,
         )
         updated = observe(seeded, attempt, milestone, now)
+        if launch_failure is not None:
+            if updated.launch_failure not in (None, launch_failure):
+                launch_failure = LaunchFailureClass.UNKNOWN
+            updated = replace(updated, launch_failure=launch_failure)
         if _changed(disk, updated):
             self.save(updated)
         return updated
