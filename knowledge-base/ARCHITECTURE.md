@@ -150,8 +150,9 @@ cover symlink aliases, repeated runs and failed reset stages.
 
 The [offline canary assessment](../scripts/qa_trial_preflight.py) checks live
 receipts for the clean dashboard against the proposed revision, frozen manifest
-and supplied operator decisions. A `go` grants no launch authority. The JSON
-calls this field `launch_permission` because the redactor treats names containing
+and supplied operator decisions. It checks that the approved total covers both
+full provider caps before either arm starts. A `go` grants no launch authority.
+The JSON calls this field `launch_permission` because the redactor treats names containing
 `auth` as credentials. The [assessment tests](../tests/test_qa_trial_preflight.py)
 check that missing inputs and facts still unknown after a `go` stay separate.
 

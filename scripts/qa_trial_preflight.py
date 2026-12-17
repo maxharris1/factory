@@ -30,6 +30,7 @@ from lib.qa_trial_limits import (
     StopCapability,
     TrialLedger,
     TrialTarget,
+    check_launch_budget,
     validate_preflight,
 )
 from lib.redact import redact
@@ -140,6 +141,13 @@ def assess(evidence: Mapping[str, object] | None, *, now: float, env: Mapping[st
         reasons.add("readiness-not-qualified")
     preflight = validate_preflight(auth)
     reasons.update(preflight.reasons)
+    if preflight.budget is not None:
+        first, second = TRIAL_PROVIDERS
+        caps = preflight.budget.provider_caps
+        second_reservation = check_launch_budget(
+            preflight, provider=second, worst_case_cost=caps[second], total_reserved=caps[first],
+        )
+        reasons.update(second_reservation.reasons)
     if auth.target is not None:
         if not _frozen_digest_matches(auth.target.manifest_digest):
             reasons.add("manifest-digest-not-frozen")

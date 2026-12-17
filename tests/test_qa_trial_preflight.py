@@ -184,8 +184,36 @@ def launch_args(tmp_path, env):
     return dict(now=FIXTURE_NOW, env=env, launcher=launcher, meter_probe=meter, ledger_dir=tmp_path / "ledger")
 
 
-def test_eligible_pair_gets_identical_blinded_work_once_per_arm(evidence, env, launch_args, tmp_path):
+@pytest.mark.parametrize(("cursor_cap", "total_cap", "reason"), [
+    (1, 1.5, "total-cap-exceeded"),
+    (1, 1, "total-cap-exceeded"),
+    (1e-30, 1, "total-cap-exceeded"),
+    (1e-100, 2, "amount-invalid"),
+])
+def test_pair_budget_refused_before_either_launch(evidence, env, launch_args, cursor_cap, total_cap, reason):
+    payload = preflight.prepare(evidence, now=FIXTURE_NOW, env=env).payload
+    evidence["approval"]["provider_caps"][CURSOR] = cursor_cap
+    evidence["approval"]["total_cap"] = total_cap
+
+    # Model a matching binding issued before the pair budget check existed.
+    prepared = preflight.PreparedCanary(payload, preflight._binding(evidence, (), payload))
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.attempted == ()
+    assert result.refused == (reason,)
+    launch_args["launcher"].launch.assert_not_called()
+    launch_args["meter_probe"].observe.assert_not_called()
+    assert not launch_args["ledger_dir"].exists()
+
+    assessment = preflight.assess(evidence, now=FIXTURE_NOW, env=env)
+    assert assessment.decision == "no-go" and assessment.reasons == (reason,)
+    with pytest.raises(ValueError, match=reason):
+        preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+
+
+@pytest.mark.parametrize("total_cap", [1.5, 2])
+def test_eligible_pair_gets_identical_blinded_work_once_per_arm(evidence, env, launch_args, tmp_path, total_cap):
     evidence["approval"]["provider_caps"][CURSOR] = 0.5
+    evidence["approval"]["total_cap"] = total_cap
     prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
     result = preflight.launch_pair(prepared, evidence, **launch_args)
 
@@ -567,7 +595,7 @@ def test_preflight_doc_lists_codes():
         *preflight.INPUT_UNKNOWNS, *preflight.RESIDUAL_UNKNOWNS, "launch_permission", "go", "no-go",
         "prepare", "launch_pair", "payload-mismatch", "binding-replaced", "ledger-not-isolated", "not-launched",
         "readiness-not-qualified", "manifest-digest-not-frozen", "control-not-frozen-clean",
-        "receipt-revision-mismatch", "evidence-invalid:<field>",
+        "receipt-revision-mismatch", "total-cap-exceeded", "amount-invalid", "evidence-invalid:<field>",
         "receipts", "target", "opt_in", "approval", "meter", "stop_capability",
     }
     for code in codes:

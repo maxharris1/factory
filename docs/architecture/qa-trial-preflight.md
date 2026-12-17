@@ -54,6 +54,7 @@ The assessment is `go` only when all of these hold:
 - each receipt uses the `clean-dashboard` control and the target revision;
 - the target's manifest digest matches the frozen manifest;
 - the [limits preflight](qa-trial-limits.md#before-launch) passes;
+- the ledger can reserve both full provider caps within the approved total;
 - no input is unknown.
 
 Anything else is `no-go`. The command exits `0` for `go` and `1` for `no-go`.
@@ -68,6 +69,8 @@ hex value, it prints `unsafe canary assessment` to stderr and exits `2`.
 | `manifest-digest-not-frozen` | The target digest differs from the frozen manifest, or the manifest is missing. |
 | `control-not-frozen-clean` | A receipt uses a control other than `clean-dashboard`. |
 | `receipt-revision-mismatch` | A receipt's revision differs from the target. |
+| `total-cap-exceeded` | The two provider caps add up to more than the approved total. |
+| `amount-invalid` | The ledger cannot calculate the combined reservation exactly. |
 | `evidence-invalid:<field>` | The named field, `evidence` or `env` is malformed. Its value is not shown. |
 
 The limits preflight reasons, such as `opt-in-missing` or `meter-untrustworthy`,
