@@ -16033,9 +16033,11 @@ def _confirmed_setup_failure(case: str, tmp_path: Path, source: Path) -> tuple[L
         "base-missing": _setup_lane(base_ref="no-such-base"),
         "base-missing-status-like-ref": _setup_lane(base_ref="fix/http503"),
         "workspace-refused": _setup_lane(),
+        "workspace-refused-padded": _setup_lane(),
     }[case]
-    if case == "workspace-refused":
-        (adapter._state / "next_launch_out").write_text(PACKED_TRUST_PROMPT, encoding="utf-8")
+    if case.startswith("workspace-refused"):
+        pad = " " * 3850 if case.endswith("-padded") else ""
+        (adapter._state / "next_launch_out").write_text(pad + PACKED_TRUST_PROMPT, encoding="utf-8")
     exc = _launch_error(lambda: adapter.launch(lane))
     assert isinstance(exc, LaunchFailed)
     return exc, adapter._state / "launch_calls.log"
@@ -16048,13 +16050,14 @@ def _confirmed_setup_failure(case: str, tmp_path: Path, source: Path) -> tuple[L
     ("base-missing", "checkout", 0),
     ("base-missing-status-like-ref", "checkout", 0),
     ("workspace-refused", "workspace-refused", 1),
+    ("workspace-refused-padded", "workspace-refused", 1),
 ])
 def test_project_setup_tag_confirmed(
     tmp_path: Path, _claude_cli_assets: Path, case: str, failure_class: str, provider_calls: int
 ) -> None:
     exc, launch_log = _confirmed_setup_failure(case, tmp_path, _claude_cli_assets)
 
-    tag = case.removesuffix("-empty-table").removesuffix("-status-like-ref")
+    tag = case.removesuffix("-empty-table").removesuffix("-status-like-ref").removesuffix("-padded")
     assert claude_cloud.project_setup_failure(exc) == claude_cloud.ProjectSetupFailure(tag)
     assert claude_cloud.launch_failure_class(exc) == failure_class
     calls = launch_log.read_text(encoding="utf-8").splitlines() if launch_log.exists() else []
@@ -16107,9 +16110,10 @@ def _ambiguous_launch(case: str, tmp_path: Path, source: Path) -> LaunchFailed |
     if case == "possible-session-refusal":
         runner = pty_runner(subprocess.CompletedProcess([], 0, PACKED_TRUST_PROMPT + MEASURED_780_TRANSCRIPT, ""))
         return _launch_error(lambda: runner.launch(_setup_lane(environment="qa-prod")))
-    if case == "possible-session-banner":
+    if case.startswith("possible-session-banner"):
         adapter = _setup_adapter(tmp_path, source)
-        banner = PACKED_TRUST_PROMPT + MEASURED_780_TRANSCRIPT.split("View:")[0]
+        pad = " " * {"possible-session-banner": 0, "possible-session-banner-cut": 3850, "possible-session-banner-cut-mid-word": 3860}[case]
+        banner = pad + PACKED_TRUST_PROMPT + MEASURED_780_TRANSCRIPT.split("View:")[0]
         (adapter._state / "next_launch_out").write_text(banner, encoding="utf-8")
         return _launch_error(lambda: adapter.launch(_setup_lane()))
     if case == "possible-session-reply":
@@ -16164,6 +16168,8 @@ def _ambiguous_launch(case: str, tmp_path: Path, source: Path) -> LaunchFailed |
     ("second-account-refusal", LaunchFailed, "unknown"),
     ("possible-session-refusal", LaunchFailed, "unknown"),
     ("possible-session-banner", LaunchFailed, "unknown"),
+    ("possible-session-banner-cut", LaunchFailed, "unknown"),
+    ("possible-session-banner-cut-mid-word", LaunchFailed, "unknown"),
     ("possible-session-reply", LaunchFailed, "unknown"),
     ("cli-rejected", LaunchFailed, "cli-rejected"),
     ("no-reply", LaunchFailed, "no-reply"),

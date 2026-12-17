@@ -545,7 +545,10 @@ def project_setup_failure(exc: Exception) -> ProjectSetupFailure | None:
 
 def _workspace_refusal(location: str, output: str, *, first_account: bool, has_session: bool = False) -> LaunchError:
     session, url, _ = _claude_cloud_exec.launch_fields(output)
-    created = _claude_cloud_exec._CLOUD_SESSION_CREATED.search(_strip_ansi(output))
+    created = (
+        _claude_cloud_exec._CLOUD_SESSION_CREATED.search(_strip_ansi(output))
+        or _claude_cloud_exec._ends_in_session_banner(output)
+    )
     ambiguous = (
         not first_account or has_session or session or url or created
         or '"session_id"' in output or '"url"' in output
