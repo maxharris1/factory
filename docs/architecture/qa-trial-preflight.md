@@ -11,8 +11,11 @@ prints one redacted JSON assessment. It never contacts a provider, opens
 ## Run it
 
 ```sh
-env -u ORCH_DB python3 scripts/qa_trial_preflight.py --evidence FILE
+python3 scripts/qa_trial_preflight.py --evidence FILE
 ```
+
+Run it in the queue's environment and keep `ORCH_DB` set when the queue uses
+a custom path, so that path is still checked.
 
 Without `--evidence` the command reports `no-go` and lists every input as
 unknown. `--evidence` is its only option. It has no flag that opts in,
@@ -39,9 +42,9 @@ an input unknown.
 | `stop_capability` | `confirmed_providers` | Operator |
 
 Each decision comes from the operator. The command only reads them. An
-unreadable file, invalid JSON or a value that is not an object counts as
-`evidence-invalid:evidence`. The assessment never prints the path or the
-content.
+unreadable file, invalid JSON, including `NaN` or `Infinity`, or a value that
+is not an object, including `null`, counts as `evidence-invalid:evidence`.
+The assessment never prints the path or the content.
 
 ## Decision
 

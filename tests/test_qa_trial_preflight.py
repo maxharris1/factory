@@ -227,13 +227,13 @@ def _snapshot(root: Path) -> dict[str, tuple[int, int, bytes]]:
     }
 
 
-def _run(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _run(tmp_path: Path, *args: str, orch_db: Path | None = None) -> subprocess.CompletedProcess[str]:
     state = tmp_path / "state"
     env = {
         "PATH": os.environ.get("PATH", ""),
         "HOME": str(tmp_path / "home"),
         "ORCH_STATE_DIR": str(state),
-        "ORCH_DB": str(state / "orch.db"),
+        "ORCH_DB": str(orch_db or state / "orch.db"),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     return subprocess.run(
@@ -272,6 +272,33 @@ def test_default_command_is_offline_and_read_only(sandbox, evidence):
     assert _snapshot(sandbox) == before
 
 
+def test_default_command_refuses_arms_beside_configured_queue(sandbox, evidence):
+    custom = sandbox / "custom"
+    for provider, arm in evidence["receipts"].items():
+        arm["recorded_at"] = time.time() - 60
+        for name in ("workspace_root", "datastore_root", "evidence_root"):
+            arm["paths"][name] = str(custom / provider / name)
+    evidence_file = sandbox / "home/evidence.json"
+    evidence_file.write_text(json.dumps(evidence))
+    for orch_db, code, refused in ((custom / "orch.db", 1, True), (None, 0, False)):
+        proc = _run(sandbox, "--evidence", str(evidence_file), orch_db=orch_db)
+        assert proc.returncode == code, proc.stdout
+        refusals = {item["code"] for item in json.loads(proc.stdout)["readiness"]["refusals"]}
+        assert ("production_destination" in refusals) is refused
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_default_command_rejects_nonstandard_numbers(sandbox, evidence, number):
+    for arm in evidence["receipts"].values():
+        arm["recorded_at"] = time.time() - 60
+    evidence["receipts"][CLAUDE]["env_manifest"]["duration"] = number
+    evidence_file = sandbox / "home/evidence.json"
+    evidence_file.write_text(json.dumps(evidence))
+    proc = _run(sandbox, "--evidence", str(evidence_file))
+    assert proc.returncode == 1
+    assert "evidence-invalid:evidence" in json.loads(proc.stdout)["reasons"]
+
+
 def test_audit_wrapper_stops_a_write(sandbox):
     probe = sandbox / "home/probe.py"
     probe.write_text("open('written', 'w')\n")
@@ -287,6 +314,7 @@ def test_audit_wrapper_stops_a_write(sandbox):
     ("private-bad.json", "{private-value"),
     ("private-list.json", '["private-value"]'),
     ("private-binary.json", b"\xffprivate-value"),
+    ("private-null.json", "null"),
 ])
 def test_default_command_reports_bad_evidence_without_echo(sandbox, name, content):
     path = sandbox / "home" / name
@@ -359,4 +387,5 @@ def test_preflight_doc_lists_codes():
     }
     for code in codes:
         assert f"`{code}`" in doc, code
-    assert "env -u ORCH_DB python3 scripts/qa_trial_preflight.py --evidence FILE\n" in doc
+    assert "\npython3 scripts/qa_trial_preflight.py --evidence FILE\n" in doc
+    assert "env -u ORCH_DB" not in doc

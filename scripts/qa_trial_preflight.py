@@ -160,6 +160,10 @@ def render_assessment(assessment: CanaryAssessment) -> str:
     return out
 
 
+def _reject_constant(name: str):
+    raise ValueError("nonstandard JSON constant")
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str):
         self.exit(2, "usage: qa_trial_preflight.py [--evidence FILE]\n")
@@ -172,8 +176,10 @@ def main(argv: list[str] | None = None) -> int:
     evidence = None
     if args.evidence is not None:
         try:
-            evidence = json.loads(Path(args.evidence).read_bytes())
+            evidence = json.loads(Path(args.evidence).read_bytes(), parse_constant=_reject_constant)
         except (OSError, ValueError, RecursionError):
+            evidence = False
+        if evidence is None:
             evidence = False
     result = assess(evidence, now=time.time(), env=os.environ)
     try:
