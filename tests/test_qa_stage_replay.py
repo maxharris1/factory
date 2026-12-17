@@ -320,8 +320,7 @@ SHAPES = {
 }
 
 
-def judge(*cohorts, spec=FULL_SPEC, source="held-out"):
-    """Each cohort is (shape, PR count, attempts per PR); returns the attempt report and the promotion."""
+def judge(*cohorts: tuple[str, int, int], spec=FULL_SPEC, source="held-out"):
     facts, roles, ledger, prs = [], {}, {}, {}
     for c, (shape, count, per_pr) in enumerate(cohorts):
         build, kind, ended = SHAPES[shape]
