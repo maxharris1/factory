@@ -386,11 +386,14 @@ def test_hard_linked_ignored_outputs_keep_reuse_and_switch_within_one_second_bud
 def slow_ignored_scan(tmp_path, monkeypatch, seconds):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    scan = tmp_path / "scan"
     (bin_dir / "git").write_text(
-        f"#!/bin/sh\ncase \"$*\" in *--ignored=matching*) sleep {seconds};; esac\nexec {shlex.quote(shutil.which('git'))} \"$@\"\n"
+        f"#!/bin/sh\ncase \"$*\" in *--ignored=matching*) echo $$ > {shlex.quote(str(scan))}; exec sleep {seconds};; esac\n"
+        f"exec {shlex.quote(shutil.which('git'))} \"$@\"\n"
     )
     (bin_dir / "git").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return scan
 
 
 def assert_blocked_without_checkout_receipt(result, collector, spec, head):
@@ -406,13 +409,14 @@ def test_ignored_scan_past_the_budget_blocks_setup_without_a_checkout_receipt(tm
     target = make_repo(tmp_path)
     revision = git(tmp_path / "origin", "rev-parse", "HEAD") if switch else target
     assert run_candidate_startup(boot_spec(tmp_path, {}, target, boot=HARD_LINKED_OUTPUT_BOOT)).status == "READY"
-    slow_ignored_scan(tmp_path, monkeypatch, 30)
+    scan = slow_ignored_scan(tmp_path, monkeypatch, 30)
     with FakeUploadCollector("run", 1, 1, revision) as collector:
         spec = boot_spec(tmp_path, collector, revision, boot="echo $$ >> launches")
         start = time.monotonic()
         result = run_candidate_startup(replace(spec, deadline_epoch=budget_deadline(1)))
         assert time.monotonic() - start < 1.15
         assert_blocked_without_checkout_receipt(result, collector, spec, target)
+    assert not running(int(scan.read_text()))
     assert not (spec.worktree_dir / "launches").exists()
 
 
