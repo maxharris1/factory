@@ -171,10 +171,11 @@ def _visibility(
     ):
         uncertain.append("unsupported-channel")
         return "unknown", None
-    if progress.observer is None or record.first_gap_at == "unknown:not-recorded":
+    if progress.observer is None or "unknown:not-recorded" in (record.first_gap_at, record.first_read_at, record.quiet):
         uncertain.append("missing")
         return "unknown", None
-    if not _chronological(record):
+    holes = _holes(record) if _gaps_chronological(record) else None
+    if holes is None:
         uncertain.append("contradictory")
         return "unknown", None
 
@@ -186,28 +187,37 @@ def _visibility(
         uncertain.append("stale")
     open_gap = record.gaps[-1] if record.gaps and record.gaps[-1].closed_at is None else None
     dropped = record.gaps_dropped > 0 and (not record.gaps or entered_at < record.gaps[0].opened_at)
-    if dropped:
+    evicted = record.quiet_floor > stale_after and any(end > entered_at for _, end in holes)
+    if dropped or evicted:
         uncertain.append("history-dropped")
         return ("unobserved" if open_gap else "unknown"), None
     if last_healthy is None:
         return ("unobserved" if open_gap else "unknown"), None
 
-    blind = 0.0
-    recovered = False
-    for gap in record.gaps:
-        if gap.closed_at is not None and (gap.closed_at > entered_at or gap.opened_at >= entered_at):
-            blind += max(0.0, gap.closed_at - max(gap.opened_at, entered_at))
-            recovered = True
-    if open_gap is not None:
-        # Silence longer than `stale_after` before the failed read was already blind.
-        blind_since = last_healthy if open_gap.opened_at - last_healthy > stale_after else open_gap.opened_at
-        return "unobserved", blind + max(0.0, cutoff - max(blind_since, entered_at))
-    if stale:
-        return "unobserved", blind + cutoff - max(last_healthy, entered_at)
+    spans = [(gap.opened_at, cutoff if gap.closed_at is None else gap.closed_at) for gap in record.gaps]
+    spans += [(quiet.started_at, quiet.ended_at) for quiet in record.quiet if quiet.length > stale_after]
+    if record.first_read_at - entered_at > stale_after:
+        spans.append((entered_at, record.first_read_at))
+    recovered = any(end > entered_at or start >= entered_at for start, end in spans)
+    if stale and open_gap is None:
+        spans.append((last_healthy, cutoff))
+    blind = _measure(spans, entered_at, cutoff)
+    if open_gap is not None or stale:
+        return "unobserved", blind
     return ("recovered" if recovered else "visible"), blind
 
 
-def _chronological(record: ObservationRecord) -> bool:
+def _measure(spans: list[tuple[float, float]], low: float, high: float) -> float:
+    total, covered = 0.0, low
+    for start, end in sorted(spans):
+        start, end = max(start, covered), min(end, high)
+        if end > start:
+            total += end - start
+            covered = end
+    return total
+
+
+def _gaps_chronological(record: ObservationRecord) -> bool:
     gaps = record.gaps
     if not gaps:
         return record.first_gap_at is None and record.gaps_dropped == 0
@@ -222,6 +232,30 @@ def _chronological(record: ObservationRecord) -> bool:
     if closed and (healthy is None or healthy < closed[-1].closed_at):
         return False
     return gaps[-1].closed_at is not None or healthy is None or healthy <= gaps[-1].opened_at
+
+
+def _holes(record: ObservationRecord) -> list[tuple[float, float]] | None:
+    gaps = record.gaps
+    open_at = gaps[-1].opened_at if gaps and gaps[-1].closed_at is None else None
+    last = max((at for at in (record.last_healthy_at, open_at) if at is not None), default=None)
+    first = record.first_read_at
+    if first is None or last is None:
+        return [] if first is None and last is None and not record.quiet and not gaps else None
+    pieces = sorted([
+        *((quiet.started_at, quiet.ended_at) for quiet in record.quiet),
+        *((gap.opened_at, gap.opened_at if gap.closed_at is None else gap.closed_at) for gap in gaps),
+    ])
+    holes = []
+    covered = first
+    for start, end in [*pieces, (last, last)]:
+        if start < covered or end > last:
+            return None
+        if start > covered:
+            holes.append((covered, start))
+        covered = end
+    if holes and record.quiet_floor == 0 and record.gaps_dropped == 0:
+        return None
+    return holes
 
 
 def _ended_by(progress: LaneProgress) -> EndedBy | None:
@@ -264,8 +298,9 @@ def _latest_stamp(progress: LaneProgress, record: ObservationRecord) -> float:
         stamps.append(progress.stop.observed_at)
     if record.final is not None:
         stamps.append(record.final.at)
-    if isinstance(record.first_gap_at, float):
-        stamps.append(record.first_gap_at)
+    stamps += [at for at in (record.first_gap_at, record.first_read_at) if isinstance(at, float)]
+    if record.quiet != "unknown:not-recorded":
+        stamps += [quiet.ended_at for quiet in record.quiet]
     for gap in record.gaps:
         stamps += [at for at in (gap.opened_at, gap.closed_at) if at is not None]
     return max(stamps, default=-math.inf)
