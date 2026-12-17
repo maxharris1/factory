@@ -154,6 +154,9 @@ def _classify(members: dict[int, str] | None) -> str:
 
 
 def _kill_owned(pgid: int, home: Path, members: dict[int, str] | None):
+    # Without pidfds a pid could be reused before the signal, so leave cleanup to the FIFO release.
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        return
     for pid, state in (members or {}).items():
         if state in ("Z", "X"):
             continue

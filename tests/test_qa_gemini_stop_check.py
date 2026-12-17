@@ -277,6 +277,7 @@ def _descendants(stopped: str) -> dict[str, str]:
     ("prompt", None, PASSED, _descendants("none")),
     ("delayed", None, UNCONFIRMED, _descendants("exited-unreaped")),
     ("prompt", "live", UNCONFIRMED, _descendants("live")),
+    ("prompt", "live+no-pidfd", UNCONFIRMED, _descendants("live")),
     ("prompt", "live-unobservable", UNCONFIRMED, _descendants("unobservable")),
     ("delayed", "unobservable", UNCONFIRMED, _descendants("unobservable")),
     ("prompt", "unobservable", PASSED, _descendants("none")),
