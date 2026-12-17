@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import inspect
 import json
 import math
 import re
@@ -44,7 +45,17 @@ from lib.qa_recovery import QaFailure
 from lib.qa_runners import ActivityEntry, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners import _claude_cloud_exec, claude_cloud
 from scripts import qa_replay_readiness as readiness
-from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, STARTUP_PHASES, VERDICT_NAME, StorageError, lane_prefix
+from lib.qa_storage import (
+    BUNDLE_NAME,
+    LIVE_DIR,
+    RESULT_NAME,
+    STARTUP_PHASES,
+    VERDICT_NAME,
+    Heartbeat,
+    StorageError,
+    UploadAttempt,
+    lane_prefix,
+)
 from tests.qa_support import REPO, SIGNATURE, STORE
 from tests.test_qa_cloud import (
     _GIT_ENV,
@@ -4055,3 +4066,190 @@ def test_observation_final_is_separate(tmp_path: Path, outcome: str) -> None:
     with pytest.raises(ValueError):
         recorder.record_final(attempt, 140.0, "crashed")
     assert recorder.load_observation(attempt) == after
+
+
+def _claude_attempt(attempt: int = 1) -> Attempt:
+    return _attempt(runner="claude-cloud", attempt=attempt)
+
+
+def _accepted(recorder: ProgressRecorder, attempt: Attempt) -> None:
+    recorder.record(attempt, Milestone.RUNNER_ACCEPTED, 100.0, launch_called_at=90.0)
+
+
+@pytest.mark.parametrize("state", qa_lane_progress.PROVIDER_STATES)
+def test_provider_state_from_allowlist_persists_with_its_time(tmp_path: Path, state: str) -> None:
+    attempt = _claude_attempt()
+    ProgressRecorder(tmp_path).record_provider_state(attempt, qa_lane_progress.ProviderState(state, 150.0))
+
+    raw = json.loads(ProgressRecorder(tmp_path).path_for(attempt).read_text())
+    assert (raw["provider_state"], raw["provider_state_at"]) == (state, 150.0)
+    assert ProgressRecorder(tmp_path).load(attempt).provider == qa_lane_progress.ProviderState(state, 150.0)
+
+
+@pytest.mark.parametrize("value", ["ended", "unknown", "https://example.test/session/abc", 7, None])
+def test_provider_state_outside_allowlist_loads_as_unknown(tmp_path: Path, value: object) -> None:
+    attempt = _claude_attempt()
+    recorder = ProgressRecorder(tmp_path)
+    _accepted(recorder, attempt)
+    path = recorder.path_for(attempt)
+    raw = json.loads(path.read_text())
+    path.write_text(json.dumps({**raw, "provider_state": value, "provider_state_at": 150.0}))
+
+    loaded = ProgressRecorder(tmp_path).load(attempt)
+
+    assert loaded.provider is None
+    assert loaded.reached is Milestone.RUNNER_ACCEPTED
+    assert qa_lane_progress.provider_state(value, 150.0) is None
+    with pytest.raises(ValueError):
+        qa_lane_progress.ProviderState(value, 150.0)
+
+
+@pytest.mark.parametrize("marker", get_args(claude_cloud.AgentStatus))
+def test_no_recorder_method_takes_the_local_session_marker_as_provider_state(
+    tmp_path: Path, marker: str,
+) -> None:
+    attempt = _claude_attempt()
+    recorder = ProgressRecorder(tmp_path)
+    _accepted(recorder, attempt)
+    before = recorder.path_for(attempt).read_bytes()
+
+    with pytest.raises(TypeError):
+        recorder.record_provider_state(attempt, marker)
+    for name in dir(ProgressRecorder):
+        if name.startswith("_") or not callable(getattr(recorder, name)):
+            continue
+        assert "provider" not in name or name == "record_provider_state"
+        assert "status" not in inspect.signature(getattr(recorder, name)).parameters
+
+    assert recorder.path_for(attempt).read_bytes() == before
+    assert recorder.load(attempt).provider is None
+
+
+def _heartbeat(*started: int, attempts: tuple[tuple[int, str, str], ...] = ()) -> Heartbeat:
+    return Heartbeat(started, tuple(UploadAttempt(at, target, outcome) for at, target, outcome in attempts))
+
+
+def test_start_class_matrix(tmp_path: Path) -> None:
+    recorder = ProgressRecorder(tmp_path)
+    cases: dict[str, Attempt] = {name: _claude_attempt(n) for n, name in enumerate(
+        ["heartbeat-then-nothing", "failed-first-upload", "no-evidence", "provider-not-started",
+         "not-started-but-heartbeat", "provider-running-no-evidence", "checkpoint"], start=1)}
+    for attempt in cases.values():
+        _accepted(recorder, attempt)
+
+    recorder.record_heartbeat(cases["heartbeat-then-nothing"], _heartbeat(110))
+    recorder.record_heartbeat(cases["failed-first-upload"], _heartbeat(attempts=((112, "checkout-start", "denied"),)))
+    recorder.record_provider_state(cases["provider-not-started"], qa_lane_progress.ProviderState("not-started", 120.0))
+    recorder.record_provider_state(
+        cases["not-started-but-heartbeat"], qa_lane_progress.ProviderState("not-started", 120.0))
+    recorder.record_heartbeat(cases["not-started-but-heartbeat"], _heartbeat(110))
+    recorder.record_provider_state(
+        cases["provider-running-no-evidence"], qa_lane_progress.ProviderState("running", 120.0))
+    before_heartbeat = recorder.record(cases["checkpoint"], Milestone.CHECKPOINT, 130.0)
+    after_heartbeat = recorder.record_heartbeat(
+        cases["checkpoint"], _heartbeat(110, attempts=((129, "checkpoint", "ok"),)))
+
+    classes = {name: qa_lane_progress.start_class(recorder.load(attempt)) for name, attempt in cases.items()}
+
+    assert classes == {
+        "heartbeat-then-nothing": "started-then-stalled",
+        "failed-first-upload": "started-then-stalled",
+        "no-evidence": "start-unconfirmed",
+        "provider-not-started": "never-started",
+        "not-started-but-heartbeat": "started-then-stalled",
+        "provider-running-no-evidence": "start-unconfirmed",
+        "checkpoint": "started",
+    }
+    assert diagnose(after_heartbeat) == diagnose(before_heartbeat)
+    assert diagnose(after_heartbeat).stage == "checkpoint-without-bundle"
+    assert diagnose(recorder.load(cases["heartbeat-then-nothing"])) == diagnose(
+        recorder.load(cases["no-evidence"]))
+    assert qa_lane_progress.start_class(LaneProgress(attempt=_claude_attempt())) == "start-unconfirmed"
+
+
+def test_heartbeat_facts_are_bounded(tmp_path: Path) -> None:
+    attempt = _claude_attempt()
+    recorder = ProgressRecorder(tmp_path)
+    _accepted(recorder, attempt)
+    targets = qa_lane_progress.UPLOAD_TARGETS
+    for round_ in range(20):
+        base = 200 + round_ * 100
+        entries = tuple((base + i, targets[i % len(targets)], "server") for i in range(15))
+        recorder.record_heartbeat(attempt, _heartbeat(base, attempts=entries))
+
+    loaded = ProgressRecorder(tmp_path).load(attempt)
+    raw = json.loads(recorder.path_for(attempt).read_text())
+
+    assert set(loaded.uploads) == set(targets)
+    assert len(raw["uploads"]) == len(targets)
+    assert loaded.heartbeat_at == 200 + 19 * 100 + 14
+    assert loaded.uploads["checkout-start"] == qa_lane_progress.Upload(2110.0, "server")
+    assert len(recorder.path_for(attempt).read_bytes()) < 2048
+
+
+def test_heartbeat_keeps_the_latest_attempt_per_target_and_never_regresses(tmp_path: Path) -> None:
+    attempt = _claude_attempt()
+    recorder = ProgressRecorder(tmp_path)
+    recorder.record_heartbeat(attempt, _heartbeat(110, attempts=((120, "boot", "network"),)))
+    recorder.record_heartbeat(attempt, _heartbeat(105, attempts=((115, "boot", "ok"),)))
+
+    loaded = recorder.load(attempt)
+
+    assert loaded.heartbeat_at == 120.0
+    assert loaded.uploads == {"boot": qa_lane_progress.Upload(120.0, "network")}
+
+
+def test_heartbeat_facts_reload_from_a_new_recorder_and_stay_in_their_attempt(tmp_path: Path) -> None:
+    first, second = _claude_attempt(1), _claude_attempt(2)
+    recorder_a = ProgressRecorder(tmp_path)
+    _accepted(recorder_a, first)
+    _accepted(recorder_a, second)
+    second_before = recorder_a.path_for(second).read_bytes()
+    recorder_a.record_heartbeat(first, _heartbeat(110, attempts=((112, "boot", "expired"),)))
+    recorder_a.record_provider_state(first, qa_lane_progress.ProviderState("running", 115.0))
+
+    recorder_b = ProgressRecorder(tmp_path)
+    reloaded = recorder_b.load(first)
+
+    assert reloaded.heartbeat_at == 112.0
+    assert reloaded.uploads == {"boot": qa_lane_progress.Upload(112.0, "expired")}
+    assert reloaded.provider == qa_lane_progress.ProviderState("running", 115.0)
+    assert recorder_b.path_for(second).read_bytes() == second_before
+    untouched = recorder_b.load(second)
+    assert (untouched.heartbeat_at, dict(untouched.uploads), untouched.provider) == (None, {}, None)
+    assert qa_lane_progress.start_class(untouched) == "start-unconfirmed"
+    assert qa_lane_progress.start_class(reloaded) == "started-then-stalled"
+
+    same = recorder_b.record_heartbeat(first, _heartbeat(110, attempts=((112, "boot", "expired"),)))
+    assert same == reloaded
+    assert recorder_b.record_heartbeat(first, _heartbeat(), started_at=100.0, agent_id="a") == reloaded
+
+
+def test_progress_files_without_the_new_keys_still_load(tmp_path: Path) -> None:
+    attempt = _claude_attempt()
+    recorder = ProgressRecorder(tmp_path)
+    saved = recorder.record(attempt, Milestone.RUNNER_ACCEPTED, 100.0, launch_called_at=90.0)
+    raw = json.loads(recorder.path_for(attempt).read_text())
+    assert not {"heartbeat_at", "uploads", "provider_state", "provider_state_at"} & set(raw)
+
+    loaded = ProgressRecorder(tmp_path).load(attempt)
+
+    assert loaded == saved
+    assert (loaded.heartbeat_at, dict(loaded.uploads), loaded.provider) == (None, {}, None)
+    assert qa_lane_progress.start_class(loaded) == "start-unconfirmed"
+
+
+def test_offline_diagnosis_reads_a_progress_file_with_the_new_keys(tmp_path: Path) -> None:
+    attempt = _claude_attempt()
+    recorder = ProgressRecorder(tmp_path)
+    _accepted(recorder, attempt)
+    recorder.record_heartbeat(attempt, _heartbeat(110, attempts=((112, "boot", "denied"),)))
+    recorder.record_provider_state(attempt, qa_lane_progress.ProviderState("queued", 105.0))
+    raw = json.loads(recorder.path_for(attempt).read_text())
+
+    assert parse_observer_field(raw) == ("available", None)
+    for key, bad in (("uploads", {"boot": {"at": 1.0, "outcome": "https://x"}}), ("heartbeat_at", "soon")):
+        recorder.path_for(attempt).write_text(json.dumps({**raw, key: bad}))
+        loaded = ProgressRecorder(tmp_path).load(attempt)
+        assert loaded.reached is Milestone.RUNNER_ACCEPTED
+        assert "https://x" not in repr(loaded)
