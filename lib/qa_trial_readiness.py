@@ -263,9 +263,20 @@ _CREDENTIAL_OPTION = re.compile(
     r"|(?:[A-Za-z0-9_\-]*[_\-])?(?:pass|pwd|key|auth|session|jwt)(?:[_\-][A-Za-z0-9_\-]*)?"
     r")(?:$|[=:\s\"'`,;)\]}%])"
     r"|(?:[A-Za-z0-9_\-]*[_\-])?(?:pass|jwt)(?:[_\-][A-Za-z0-9_\-]*)?\s*[:=]\s*\S+"
-    r"|(?:-[uU](?:\s*=\s*|\s+)?|-{1,2}(?:proxy-)?user(?:name)?(?:\s*=\s*|\s+))[\"']?[^\s:\"'`]*:[^\s\"'`]+"
     r")"
 )
+_USER_LONG_FLAG = r"-{1,2}(?:proxy-)?user(?:name)?"
+_USER_SHORT_FLAG = r"-[A-Za-z]*[uU]"
+_USER_FLAG_ONLY = re.compile(rf"(?i)^(?:{_USER_LONG_FLAG}|{_USER_SHORT_FLAG})$")
+_USER_FLAG_PREFIX = re.compile(rf"(?i)^(?:{_USER_LONG_FLAG}|{_USER_SHORT_FLAG})\s*=(.*)$")
+_USER_FLAG_TRAILING = re.compile(
+    rf"(?i)(?<![^\s\"'`,;=(\[{{<>|&])(?:{_USER_LONG_FLAG}|{_USER_SHORT_FLAG})(\s*=)?$"
+)
+_INLINE_USER_FLAG = re.compile(
+    rf"(?i)(?<![^\s\"'`,;=(\[{{<>|&])"
+    rf"(?:{_USER_LONG_FLAG}(?:\s*=\s*|\s+)|-[A-Za-z]+[uU](?:\s*=\s*|\s+)|-[uU](?:\s*=\s*|\s+)?)"
+)
+_SHELL_WORD_STOP = frozenset(" \t\r\n\v\f;|&<>()")
 _PROVIDER_HINT = re.compile(
     "|".join(
         re.escape(term)
@@ -1351,6 +1362,94 @@ def _has_host_path(text: str) -> bool:
     )
 
 
+def _has_user_password(value: str) -> bool:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"', "`"):
+        value = value[1:-1]
+    _, sep, password = value.partition(":")
+    return bool(sep and password)
+
+
+def _scan_shell_word(text: str, start: int) -> str:
+    chars: list[str] = []
+    pos = start
+    length = len(text)
+    while pos < length:
+        ch = text[pos]
+        if ch in _SHELL_WORD_STOP:
+            break
+        if ch in ("'", "`"):
+            quote = ch
+            pos += 1
+            while pos < length and text[pos] != quote:
+                chars.append(text[pos])
+                pos += 1
+            if pos < length:
+                pos += 1
+        elif ch == '"':
+            pos += 1
+            while pos < length and text[pos] != '"':
+                if text[pos] == "\\" and pos + 1 < length:
+                    pos += 1
+                chars.append(text[pos])
+                pos += 1
+            if pos < length:
+                pos += 1
+        elif ch == "\\" and pos + 1 < length:
+            pos += 1
+            chars.append(text[pos])
+            pos += 1
+        else:
+            chars.append(ch)
+            pos += 1
+    return "".join(chars)
+
+
+def _has_inline_user_credential(text: str) -> bool:
+    for match in _INLINE_USER_FLAG.finditer(text):
+        word = _scan_shell_word(text, match.end())
+        _, sep, password = word.partition(":")
+        if sep and password:
+            return True
+    return False
+
+
+def _has_command_user_credential(commands: Sequence[str]) -> bool:
+    for index, arg in enumerate(commands):
+        lstripped = arg.lstrip()
+        prefix_match = _USER_FLAG_PREFIX.match(lstripped)
+        if prefix_match is not None:
+            inline_value = prefix_match.group(1)
+            if inline_value.strip():
+                if inline_value.lstrip()[:1] not in ("'", '"', "`") and _has_user_password(inline_value):
+                    return True
+            elif index + 1 < len(commands) and _has_user_password(commands[index + 1]):
+                return True
+            continue
+
+        if (
+            len(lstripped) > 2
+            and lstripped[:2] in ("-u", "-U")
+            and _USER_FLAG_ONLY.match(lstripped.rstrip()) is None
+            and lstripped[2] not in ("'", '"', "`")
+            and _has_user_password(lstripped[2:])
+        ):
+            return True
+
+        trailing_match = _USER_FLAG_TRAILING.search(arg.rstrip())
+        if trailing_match is not None and index + 1 < len(commands):
+            has_eq = trailing_match.group(1) is not None
+            next_arg = commands[index + 1]
+            if not has_eq and next_arg.strip() == "=":
+                if index + 2 < len(commands) and _has_user_password(commands[index + 2]):
+                    return True
+            elif not has_eq and next_arg.lstrip().startswith("="):
+                if _has_user_password(next_arg.lstrip()[1:]):
+                    return True
+            elif _has_user_password(next_arg):
+                return True
+    return False
+
+
 def _has_unsafe_text(text: str, forbidden: tuple[str, ...]) -> bool:
     return (
         redact(text) != text
@@ -1412,7 +1511,8 @@ def assert_blinded_payload(
         "reset": reset,
     }
     canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    command_texts = tuple(" ".join(commands) for commands in (boot, doctor, reset) if len(commands) > 1)
+    command_sequences = (boot, doctor, reset)
+    command_texts = tuple(" ".join(commands) for commands in command_sequences if len(commands) > 1)
     leaf_texts = (
         revision,
         fixture_digest,
@@ -1424,9 +1524,13 @@ def assert_blinded_payload(
         *boot,
         *doctor,
         *reset,
-        *command_texts,
     )
-    if _has_unsafe_text(canonical, forbidden) or any(_has_unsafe_text(text, forbidden) for text in leaf_texts):
+    if (
+        _has_unsafe_text(canonical, forbidden)
+        or any(_has_unsafe_text(text, forbidden) or _has_inline_user_credential(text) for text in leaf_texts)
+        or any(_has_unsafe_text(text, forbidden) for text in command_texts)
+        or any(_has_command_user_credential(commands) for commands in command_sequences)
+    ):
         raise _blinding_error(provider) from None
     return normalized
 

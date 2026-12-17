@@ -2123,18 +2123,22 @@ def test_simulated_arms_receive_only_blinded_payload(tmp_path: Path) -> None:
         ({**base, "boot": ["boot", "--password", "demo-only"]}, ("demo-only", "--password")),
         ({**base, "boot": ["boot", "--user", "alice:demo-only"]}, ("alice:demo-only", "demo-only")),
         ({**base, "boot": ["curl", "-u", "alice:demo-only"]}, ("alice:demo-only", "demo-only")),
+        ({**base, "doctor": ["curl", "--user", "Alice Smith:demo-only"]}, ("Alice Smith:demo-only", "demo-only")),
+        ({**base, "doctor": ["curl", "-u", "Alice Smith:demo-only"]}, ("Alice Smith:demo-only", "demo-only")),
     ]
     for bad, secrets in blocked_candidates:
         _assert_blinding_violation(dispatch, CURSOR, bad, expected_provider=CURSOR, secrets=secrets)
-    for bad_commands, secrets in (
-        (("seed --root /workspace/alex/qa-db",), ("/workspace/alex/qa-db",)),
-        (("boot --password=demo-only",), ("demo-only", "--password")),
-        (("boot --password demo-only",), ("demo-only", "--password")),
-        (("boot", "--password", "demo-only"), ("demo-only", "--password")),
-        (("boot", "--user", "alice:demo-only"), ("alice:demo-only", "demo-only")),
-        (("curl", "-u", "alice:demo-only"), ("alice:demo-only", "demo-only")),
+    for field, bad_commands, secrets in (
+        ("boot", ("seed --root /workspace/alex/qa-db",), ("/workspace/alex/qa-db",)),
+        ("boot", ("boot --password=demo-only",), ("demo-only", "--password")),
+        ("boot", ("boot --password demo-only",), ("demo-only", "--password")),
+        ("boot", ("boot", "--password", "demo-only"), ("demo-only", "--password")),
+        ("boot", ("boot", "--user", "alice:demo-only"), ("alice:demo-only", "demo-only")),
+        ("boot", ("curl", "-u", "alice:demo-only"), ("alice:demo-only", "demo-only")),
+        ("doctor", ("curl", "--user", "Alice Smith:demo-only"), ("Alice Smith:demo-only", "demo-only")),
+        ("doctor", ("curl", "-u", "Alice Smith:demo-only"), ("Alice Smith:demo-only", "demo-only")),
     ):
-        tainted_pair = fixture_pair(boot=CommandCheck(commands=bad_commands, healthy=True))
+        tainted_pair = fixture_pair(**{field: CommandCheck(commands=bad_commands, healthy=True)})
         for provider, arm in tainted_pair.items():
             _assert_blinding_violation(
                 lambda a=arm, p=provider: dispatch(p, readiness.blinded_arm_payload(a, forbidden_values=forbidden)),
@@ -2154,15 +2158,24 @@ def test_simulated_arms_receive_only_blinded_payload(tmp_path: Path) -> None:
     assert len(inboxes[CURSOR]) == 2
     assert inboxes[CLAUDE][1] == inboxes[CURSOR][1]
 
-    split_safe_pair = fixture_pair(
-        boot=CommandCheck(commands=("boot", "--user", "alice"), healthy=True),
-        doctor=CommandCheck(commands=("curl", "-u", "alice", "http-get:/healthz"), healthy=True),
-    )
-    for provider, arm in split_safe_pair.items():
-        dispatch(provider, readiness.blinded_arm_payload(arm, forbidden_values=forbidden))
-    assert len(inboxes[CLAUDE]) == 3
-    assert len(inboxes[CURSOR]) == 3
-    assert inboxes[CLAUDE][2] == inboxes[CURSOR][2]
+    for expected_deliveries, split_safe_pair in enumerate(
+        (
+            fixture_pair(
+                boot=CommandCheck(commands=("boot", "--user", "alice"), healthy=True),
+                doctor=CommandCheck(commands=("curl", "-u", "alice", "http-get:/healthz"), healthy=True),
+            ),
+            fixture_pair(
+                boot=CommandCheck(commands=("boot", "--user", "Alice Smith"), healthy=True),
+                doctor=CommandCheck(commands=("curl", "-u", "Alice Smith", "http-get:/healthz"), healthy=True),
+            ),
+        ),
+        start=3,
+    ):
+        for provider, arm in split_safe_pair.items():
+            dispatch(provider, readiness.blinded_arm_payload(arm, forbidden_values=forbidden))
+        assert len(inboxes[CLAUDE]) == expected_deliveries
+        assert len(inboxes[CURSOR]) == expected_deliveries
+        assert inboxes[CLAUDE][-1] == inboxes[CURSOR][-1]
 
 
 @pytest.mark.parametrize(
@@ -2423,6 +2436,16 @@ def test_blinded_payload_rejects_host_and_private_paths(host_path: str) -> None:
         ("boot", "--user", "alice"),
         ("curl", "-u", "alice"),
         ("boot", "--user", "alice", "http-get:/healthz"),
+        ("curl", "--user", "Alice Smith"),
+        ("curl", "-u", "Alice Smith"),
+        ("curl", "--user", "Alice Smith", "http-get:/healthz"),
+        ("curl", "-u", "Alice Smith", "http-get:/healthz"),
+        ("curl", "-u", "O'Brien", "http-get:/healthz"),
+        ("curl", "--user=Alice Smith"),
+        ('curl --user "Alice Smith" http-get:/healthz',),
+        ("curl -u 'Alice Smith' http-get:/healthz",),
+        ("curl --user Alice\\ Smith http-get:/healthz",),
+        ("curl", "--user-agent", "qa-probe:v1"),
     ],
 )
 def test_blinded_payload_allows_supported_routes_and_relative_commands(safe_commands: tuple[str, ...]) -> None:
@@ -2528,6 +2551,28 @@ def test_blinded_payload_rejects_secrets_urls_emails_and_controls(token: str) ->
         (('boot --user "alice:demo-only"',), "demo-only"),
         (("boot", "--user", "alice:demo-only"), "demo-only"),
         (("curl", "-u", "alice:demo-only"), "demo-only"),
+        (("curl", "--user", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-u", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-U", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--proxy-user", "Alice Smith:demo-only"), "demo-only"),
+        (("boot", "--username", "Alice Smith:demo-only"), "demo-only"),
+        (("boot", "-user", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-su", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--user=Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-u=Alice Smith:demo-only"), "demo-only"),
+        (("curl", "-uAlice Smith:demo-only"), "demo-only"),
+        (("curl", "--user=", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--user", "=", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--user", "=Alice Smith:demo-only"), "demo-only"),
+        (("curl --user", "Alice Smith:demo-only"), "demo-only"),
+        (("curl", "--user", "alice: "), "alice: "),
+        (('curl --user "Alice Smith:demo-only"',), "demo-only"),
+        (("curl -u 'Alice Smith:demo-only'",), "demo-only"),
+        (('curl --user="Alice Smith:demo-only"',), "demo-only"),
+        (('curl -u"Alice Smith:demo-only"',), "demo-only"),
+        (("curl --user Alice\\ Smith:demo-only",), "demo-only"),
+        (('curl --user "Alice Smith":demo-only',), "demo-only"),
+        (('curl --user alice:"demo only"',), "demo only"),
         (("curl", "-U", "alice:demo-only"), "demo-only"),
         (("curl", "--proxy-user", "alice:demo-only"), "demo-only"),
         (("boot", "--username", "alice:demo-only"), "demo-only"),
