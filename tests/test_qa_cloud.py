@@ -49,7 +49,7 @@ from lib.commands import qa as qa_command
 from lib.brief.qa import SCENARIO_MARKER_TEMP, WORKTREE
 from lib.dispatch import qa as qa_dispatch
 from lib.dispatch.schema import ensure_qa_lanes
-from lib.factory_md import QaAllocation, QaRunner
+from lib.factory_md import QA_RUNNERS, QaAllocation, QaRunner
 from lib.handoff import parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
 from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
@@ -58,7 +58,7 @@ from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, MOVE_REASONS, STOP_RETRY_BUDGET, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, UNSERVED_REASONS, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
-    audited, decide, newest, reconcile_assignments,
+    TrialApproval, _POST_BOOT_RUNNERS, audited, decide, newest, reconcile_assignments,
     plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _deadline, _live_keys, _safe_log_detail,
     _startup_receipt,
 )
@@ -72,8 +72,14 @@ from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched
 from lib.qa_runners import claude_cloud
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
+from lib.qa_runners import registered
+from lib.qa_runners.gemini_trial import (
+    NEON_LOW, PROVIDER as GEMINI_TRIAL, GeminiTrialRunner, Invocation, TrialWorkspace, WorkerHandle, build_invocation,
+    stop_profile, stop_runtime,
+)
 from lib.remote import Exchanged
 from tests.qa_fakes import FakeRunner
+from tests.test_qa_gemini_trial import FakeTransport, _stop_proof, trial_env  # noqa: F401
 from tests.test_qa_brief import _clone_without_remotes, _git, brief_block, free_port, recording_env, run_script
 from tests.test_qa_storage import _storage as _s3_storage
 from lib.poll_source import HTTPResult
@@ -6267,6 +6273,7 @@ def _enqueue_assigned(
     ids: int = 1,
     head: str = HEAD_A,
     attempt: int = 1,
+    model: str | None = None,
 ) -> str:
     run_id = f"run-{ticket}-{head[:4]}-{attempt}-{len(lab.run.qa_jobs())}"
     detail = {
@@ -6276,7 +6283,7 @@ def _enqueue_assigned(
         "assignment": {
             "assignment_id": f"assign-{ticket}",
             "policy_version": "v1",
-            "selected": {"runner": selected},
+            "selected": {"runner": selected, **({"model": model} if model else {})},
             "fallbacks": [{"runner": runner} for runner in fallbacks],
         },
     }
@@ -6298,6 +6305,164 @@ def _read_only(db: Path) -> sqlite3.Connection:
 def _audit(lab: Lab):
     with closing(_read_only(lab.run.queue.path)) as connection:
         return reconcile_assignments(connection)
+
+
+class _StartRecorder(FakeTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.invocations: list[Invocation] = []
+        self.briefs: list[str] = []
+
+    def start(self, invocation: Invocation, nonce: str, stream_path: Path) -> WorkerHandle:
+        self.invocations.append(invocation)
+        self.briefs.append(invocation.stdin_path.read_text(encoding="utf-8"))
+        self.starts.append(nonce)
+        return WorkerHandle(nonce, "worker-1")
+
+
+def _gemini_lab(
+    tmp_path: Path, trial_env: dict[str, object], *, ws: TrialWorkspace | None = None, lanes: int = 1,
+    approve: bool = True, wire: bool = True, profile_ws: TrialWorkspace | None = None,
+    proof: Callable[[Invocation], object] = _stop_proof,
+) -> tuple[Lab, _StartRecorder]:
+    lab = Lab(tmp_path / "lab", gate="block", lanes=lanes, runners=("claude-cloud",))
+    lab.silent.add((0, 1))
+    transport = _StartRecorder()
+    runner = GeminiTrialRunner(
+        ws or trial_env["ws"], transport, tmp_path / "attempts", clock=lambda: transport.now,
+        environ=trial_env["caller_env"],
+    )
+    neon = Lane(lane_id="profile", brief="", repo=REPO, base_ref="main", environment_name="", model=NEON_LOW)
+    if wire:
+        lab.worker.runners = {**lab.fakes, GEMINI_TRIAL: runner}
+    if approve:
+        lab.worker.trial = TrialApproval(
+            profile=stop_profile(build_invocation(profile_ws or trial_env["ws"], neon))["digest"],
+            proof=proof(build_invocation(trial_env["ws"], neon)),
+        )
+    return lab, transport
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_gemini_trial_starts_one_isolated_neon_low_lane(tmp_path: Path, trial_env: dict[str, object]) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    job_id = _enqueue_assigned(lab, "6711", GEMINI_TRIAL, model=NEON_LOW)
+    lab.tick()
+    waiting = _enqueue_assigned(lab, "6712", GEMINI_TRIAL, model=NEON_LOW)
+    lab.tick(3)
+
+    assert len(transport.starts) == 1
+    assert lab.run.rows("SELECT job_id, runner, state FROM qa_lanes") == [(job_id, GEMINI_TRIAL, "running")]
+    [invocation] = transport.invocations
+    assert invocation.argv[invocation.argv.index("--model") + 1] == NEON_LOW
+    worker_root = trial_env["ws"].worker_root
+    assert Path(invocation.env["HOME"]).is_relative_to(worker_root)
+    assert Path(invocation.env["QA_EVIDENCE_DIR"]).is_relative_to(worker_root)
+    [record] = [json.loads(path.read_text()) for path in (tmp_path / "attempts").iterdir()]
+    assert (record["worker_root"], record["state"]) == (str(worker_root), "started")
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", waiting) == [("queued",)]
+    assert _assignment_events(lab, waiting, "qa-unserved")[-1]["reasons"] == {GEMINI_TRIAL: "capacity"}
+    assert lab.posted == {}
+
+
+def _other_profile(invocation: Invocation) -> dict[str, object]:
+    without_origin = replace(invocation, env={k: v for k, v in invocation.env.items() if k != "QA_ORIGIN"})
+    return _stop_proof(invocation, profile=stop_profile(without_origin))
+
+
+_REFUSALS: dict[str, tuple[dict[str, object], str | None, str]] = {
+    "old-worker": ({"approve": False, "wire": False}, NEON_LOW, "unconfigured"),
+    "missing-capability": ({"wire": False}, NEON_LOW, "unregistered"),
+    "runner-without-approval": ({"approve": False}, NEON_LOW, "unconfigured"),
+    "mismatched-model": ({}, "gemini-4-neon-high", "trial-refused"),
+    "missing-model": ({}, None, "trial-refused"),
+    "unapproved-profile": ({"profile_ws": "no-origin"}, NEON_LOW, "trial-refused"),
+    "proof-missing": ({"proof": lambda inv: None}, NEON_LOW, "trial-refused"),
+    "proof-stale-schema": ({"proof": lambda inv: _stop_proof(inv, schema_version=1)}, NEON_LOW, "trial-refused"),
+    "proof-stale-runtime": (
+        {"proof": lambda inv: _stop_proof(inv, runtime={**stop_runtime(), "digest": "sha256:0"})},
+        NEON_LOW, "trial-refused",
+    ),
+    "proof-refused": ({"proof": lambda inv: _stop_proof(inv, status="refused")}, NEON_LOW, "trial-refused"),
+    "proof-mismatched": ({"proof": _other_profile}, NEON_LOW, "trial-refused"),
+    "preflight-refused": ({"ws": "no-browser"}, NEON_LOW, "trial-refused"),
+    "two-slices": ({"lanes": 2}, NEON_LOW, "trial-refused"),
+}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("fallback", [True, False], ids=["fallback", "no-fallback"])
+@pytest.mark.parametrize("case", [*_REFUSALS, "legacy-unassigned"])
+def test_gemini_trial_refusals_move_or_requeue_without_pass(
+    tmp_path: Path, trial_env: dict[str, object], case: str, fallback: bool,
+) -> None:
+    ws: TrialWorkspace = trial_env["ws"]
+    options, model, reason = _REFUSALS.get(case, ({}, NEON_LOW, ""))
+    options = {
+        **options,
+        **({"profile_ws": replace(ws, origin=None)} if options.get("profile_ws") else {}),
+        **({"ws": replace(ws, browser=tmp_path / "no-browser")} if options.get("ws") else {}),
+    }
+    lab, transport = _gemini_lab(tmp_path, trial_env, **options)
+    ids = 2 if case == "two-slices" else 1
+    if case == "legacy-unassigned":
+        job_id = lab.enqueue(ids=1, ticket="6711", runner=GEMINI_TRIAL)
+    else:
+        fallbacks = ("claude-cloud",) if fallback else ()
+        job_id = _enqueue_assigned(lab, "6711", GEMINI_TRIAL, *fallbacks, ids=ids, model=model)
+    lab.tick(6)
+
+    assert transport.starts == []
+    assert list((tmp_path / "attempts").iterdir()) == []
+    assert lab.posted == {}
+    reasons = [gap for (gap,) in lab.run.rows("SELECT reason FROM qa_lanes WHERE state IN ('gap', 'timed-out')")]
+    assert [gap for gap in reasons if gap and gap.startswith("launch-failed:")] == []
+    if case == "legacy-unassigned":
+        assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+        assert lab.run.rows("SELECT lane_id FROM qa_lanes") == []
+        return
+    if fallback:
+        assert lab.run.rows("SELECT DISTINCT runner FROM qa_lanes") == [("claude-cloud",)]
+        assert len(lab.fakes["claude-cloud"].launched) == ids
+        moved = _assignment_events(lab, job_id, "qa-runner-moved")
+        assert [(event["from"], event["to"], event["reason"]) for event in moved] == [
+            (GEMINI_TRIAL, "claude-cloud", reason)
+        ]
+        return
+    events = _assignment_events(lab, job_id, "qa-unserved")
+    lab.tick(6)
+    assert _assignment_events(lab, job_id, "qa-unserved") == events
+    assert events[-1]["reasons"] == {GEMINI_TRIAL: reason}
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+    assert lab.run.rows("SELECT lane_id FROM qa_lanes") == []
+    [audit] = [item for item in _audit(lab).jobs if item.job_id == job_id]
+    assert (audit.state, audit.unserved_reasons) == ("unserved", {GEMINI_TRIAL: reason})
+    assert transport.starts == []
+    assert lab.posted == {}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_gemini_trial_capability_is_not_advertised(tmp_path: Path, trial_env: dict[str, object]) -> None:
+    assert GEMINI_TRIAL not in registered()
+    assert GEMINI_TRIAL not in QA_RUNNERS
+    assert GEMINI_TRIAL not in _POST_BOOT_RUNNERS
+
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    manifests: list[str] = []
+    lab.worker.environment_manifest = lambda plan, row, runner: manifests.append(runner)
+    _enqueue_assigned(lab, "6711", GEMINI_TRIAL, model=NEON_LOW)
+    lab.tick(2)
+    [brief] = transport.briefs
+    assert manifests == []
+    assert "## Environment manifest" not in brief
+    assert "lane-investigate" not in brief
+    assert "exploration" not in brief.lower()
+
+    idle, idle_transport = _gemini_lab(tmp_path / "idle", trial_env, approve=False)
+    _enqueue_assigned(idle, "6713", GEMINI_TRIAL, "claude-cloud", model=NEON_LOW)
+    idle.tick(3)
+    assert idle_transport.starts == []
+    assert len(idle.fakes["claude-cloud"].launched) == 1
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)

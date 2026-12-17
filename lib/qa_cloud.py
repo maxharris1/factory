@@ -71,13 +71,15 @@ from lib.qa_lane_progress import (
     provider_state, start_class,
 )
 from lib.qa_runners import (
-    AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
+    AccountState, AccountStateReader, ActivityEntry, Lane, Launched, LaunchFailed, Runner, RunnerOutage, UsageLimit,
+    pools,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import (
     RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, ProjectSetupFailure, check_brief,
     launch_failure_class, project_setup_failure,
 )
+from lib.qa_runners.gemini_trial import NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, stop_profile, teardown_refusal
 from lib.qa_storage import (
     BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, HEARTBEAT_CAP, HEARTBEAT_DIR, LIVE_DIR, RESULT_NAME,
     STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, Heartbeat, LaneLinks, Storage,
@@ -98,6 +100,7 @@ MoveReason = Literal[
     "capacity",
     "launch-outage",
     "launch-usage-limit",
+    "trial-refused",
 ]
 UnservedReason = Literal[
     "unconfigured",
@@ -109,12 +112,13 @@ UnservedReason = Literal[
     "capacity",
     "launch-outage",
     "launch-usage-limit",
+    "trial-refused",
     "low-disk",
     "placement",
 ]
 MOVE_REASONS: frozenset[str] = frozenset(get_args(MoveReason))
 UNSERVED_REASONS: frozenset[str] = frozenset(get_args(UnservedReason))
-PERMANENT_UNSERVED_REASONS: frozenset[str] = frozenset({"unconfigured", "unregistered"})
+PERMANENT_UNSERVED_REASONS: frozenset[str] = frozenset({"unconfigured", "unregistered", "trial-refused"})
 _UNSET = object()
 
 OPEN = ("launching", "running")
@@ -151,6 +155,12 @@ _CAPTURE_FRAME = re.compile(r"(\d{1,12})\.jpg")
 _CAPTURE_SCENARIO = re.compile(r"(\d{1,12})\.scenario\.json")
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
+
+
+class _TrialRefused(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 def _utc(at: float) -> str:
@@ -872,6 +882,7 @@ class Assignment:
     fallbacks: tuple[str, ...] = ()
     assignment_id: str | None = None
     policy_version: str | None = None
+    model: str | None = None
 
     @property
     def order(self) -> tuple[str, ...]:
@@ -892,12 +903,22 @@ class Assignment:
                 fallbacks.append(runner)
         assignment_id = raw.get("assignment_id")
         policy_version = raw.get("policy_version")
+        model = selected_entry.get("model")
         return cls(
             selected=selected,
             fallbacks=tuple(fallbacks),
             assignment_id=assignment_id if isinstance(assignment_id, str) and assignment_id else None,
             policy_version=policy_version if isinstance(policy_version, str) and policy_version else None,
+            model=model if isinstance(model, str) and model else None,
         )
+
+
+@dataclass(frozen=True)
+class TrialApproval:
+    profile: str
+    proof: object
+    runner: str = GEMINI_TRIAL_RUNNER
+    model: str = NEON_LOW
 
 
 @dataclass(frozen=True)
@@ -1675,6 +1696,8 @@ class QaWorker:
     _progress_errors: set[str] = field(default_factory=set, init=False, repr=False)
     _startup: dict[str, StartupObservation] = field(default_factory=dict, init=False, repr=False)
     _usage_limited_until: dict[str, float] = field(default_factory=dict, init=False, repr=False)
+    trial: TrialApproval | None = None
+    _trial_refused: dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.progress is _AUTO_PROGRESS:
@@ -1948,7 +1971,7 @@ class QaWorker:
                 self._claim_assigned(job, assignment, low, waiting, now)
                 continue
             runner = raw["runner"]
-            if runner not in self.runners:
+            if runner not in self.runners or runner == GEMINI_TRIAL_RUNNER:
                 continue
             repo = job.request.repo.lower()
             if repo not in low:
@@ -2247,7 +2270,7 @@ class QaWorker:
             if first and plan.detail.assignment is not None:
                 unusable: MoveReason | None = (
                     "unconfigured"
-                    if all(item.name != runner for item in plan.qa.runners)
+                    if not self._configured(plan.qa, runner)
                     else "unregistered" if runner not in self.runners else None
                 )
                 persistent_spent: frozenset[str] = frozenset()
@@ -2277,7 +2300,28 @@ class QaWorker:
                     continue
             try:
                 lane, links = self._lane(plan, row, runner)
-                launched = self.runners[runner].launch(lane)
+                launched = self._trial_launch(plan, row, lane) if self._is_trial(runner) else (
+                    self.runners[runner].launch(lane)
+                )
+            except _TrialRefused as exc:
+                code = exc.code
+                self._trial_refused[job.id] = code
+                self.log(f"qa lane {row.lane_no} of {row.run_id}: {runner} trial-refused ({code})")
+                if not first:
+                    self._close(row, "gap", f"trial-refused:{code}")
+                    return "gap"
+                launch_reasons[runner] = "trial-refused"
+                spent = frozenset(self.shares_usage_with[name] for name in limited)
+                moved, skipped = self._move_to_next(job, plan, row, runner, "trial-refused", spent)
+                if moved is None:
+                    self._requeue(
+                        job, plan, runner, LaunchFailed(code), limited,
+                        launch_reasons=launch_reasons, skipped_reasons=skipped, spent=spent,
+                    )
+                    return "requeued"
+                row = moved
+                runner = row.runner
+                continue
             except BriefTooLarge as exc:
                 self.log(
                     f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: "
@@ -2376,10 +2420,38 @@ class QaWorker:
                 )
         return "launched"
 
+    def _is_trial(self, runner: str) -> bool:
+        return self.trial is not None and runner == self.trial.runner
+
+    def _configured(self, qa: QaConfig, runner: str) -> bool:
+        return any(item.name == runner for item in qa.runners) or self._is_trial(runner)
+
+    def _trial_launch(self, plan: RunPlan, row: LaneRow, lane: Lane) -> Launched:
+        trial = self.trial
+        assert trial is not None
+        runner = self.runners[trial.runner]
+        assignment = plan.detail.assignment
+        if assignment is None or assignment.model != trial.model:
+            raise _TrialRefused("model-mismatch")
+        if len(plan.slices) != 1 or row.slice != 0 or row.attempt != 1 or row.kind == "base-check":
+            raise _TrialRefused("lane-shape")
+        invocation = runner.invocation(lane)
+        if stop_profile(invocation)["digest"] != trial.profile:
+            raise _TrialRefused("profile-unapproved")
+        if (refusal := teardown_refusal(trial.proof, invocation)) is not None:
+            raise _TrialRefused(refusal)
+        try:
+            return runner.launch(lane)
+        except LaunchFailed as exc:
+            raise _TrialRefused(str(exc)) from exc
+
     def _lane_inputs(
         self, plan: RunPlan, row: LaneRow, runner: str, exploration: qa_exploration.Config | None
     ) -> tuple[tuple[Scenario, ...], EnvironmentManifest | None, qa_exploration.Offer | qa_exploration.Unavailable]:
-        manifest = self.environment_manifest(plan, row, runner) if self.environment_manifest is not None else None
+        manifest = (
+            self.environment_manifest(plan, row, runner)
+            if self.environment_manifest is not None and not self._is_trial(runner) else None
+        )
         if manifest is not None:
             manifest = scope_for_lane(
                 manifest, lane=row.lane_id, run_id=row.run_id, runner=runner, origin="dispatched",
@@ -2446,13 +2518,15 @@ class QaWorker:
     def _brief_with_post_boot(
         self, facts: LaneFacts, runner: str, plan: RunPlan, row: LaneRow, exploration: qa_exploration.Config | None,
     ) -> str:
+        # render_qa_brief accepts only QA_RUNNERS and gives every runner the same bytes.
+        brief_runner = CLAUDE_CLOUD_RUNNER if self._is_trial(runner) else runner
         try:
             scope = self._post_boot(plan, row, runner, exploration, facts.scenarios)
             if scope is not None:
-                return render_qa_brief(replace(facts, post_boot=scope), runner)
+                return render_qa_brief(replace(facts, post_boot=scope), brief_runner)
         except Exception as exc:
             self.log(f"qa post-boot {row.run_id} lane {row.lane_no}: dropped: {type(exc).__name__}")
-        return render_qa_brief(facts, runner)
+        return render_qa_brief(facts, brief_runner)
 
     def _lane_brief(
         self, facts: LaneFacts, runner: str, plan: RunPlan, row: LaneRow, exploration: qa_exploration.Config | None,
@@ -2493,7 +2567,11 @@ class QaWorker:
             knowledge=plan.detail.knowledge,
             attempt=row.attempt,
         )
-        config = next(item for item in plan.qa.runners if item.name == runner)
+        if self.trial is not None and runner == self.trial.runner:
+            environment, model = runner, self.trial.model
+        else:
+            config = next(item for item in plan.qa.runners if item.name == runner)
+            environment, model = config.environment, config.model
         brief = self._lane_brief(facts, runner, plan, row, exploration, offer)
         if runner == CLAUDE_CLOUD_RUNNER:
             for fallback in ({"heartbeat": None}, {"heartbeat": None, "startup": ()}):
@@ -2509,8 +2587,8 @@ class QaWorker:
             brief=brief,
             repo=facts.repo,
             base_ref=plan.factory.base_branch,
-            environment_name=config.environment,
-            model=config.model,
+            environment_name=environment,
+            model=model,
             commits=tuple(dict.fromkeys(sha for sha in (facts.commit, facts.base_commit) if sha)),
         ), links
 
@@ -4006,8 +4084,10 @@ class QaWorker:
         *,
         spent: frozenset[str] = frozenset(),
     ) -> MoveReason | None:
-        if all(item.name != runner for item in qa.runners):
+        if not self._configured(qa, runner):
             return "unconfigured"
+        if self._is_trial(runner) and job.id in self._trial_refused:
+            return "trial-refused"
         pre = self._pre_plan_ineligible_reason(connection, job, runner, now, spent=spent)
         if pre is not None:
             return pre
@@ -4018,7 +4098,7 @@ class QaWorker:
             serving = self.recipient_serving(connection, recipient)
             if claim_order(connection, recipient, now=now, serving=serving):
                 return "shared-account-limit"
-        if _open_count(connection, runner) >= self.max_cloud_lanes:
+        if _open_count(connection, runner) >= (1 if self._is_trial(runner) else self.max_cloud_lanes):
             return "capacity"
         return None
 
