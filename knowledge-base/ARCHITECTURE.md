@@ -161,10 +161,12 @@ The JSON calls this field `launch_permission` because the redactor treats names 
 check that missing inputs and facts still unknown after a `go` stay separate.
 
 The [fake launch rehearsal](../docs/architecture/qa-trial-preflight.md#launch-fakes-only)
-binds both receipts, the operator decisions and the blinded work before opening
-the ledger. The [pair tests](../tests/test_qa_trial_preflight.py) check that
-each arm gets an independent copy and a failed start ends the pair. The CLI
-only assesses evidence.
+binds both receipts, the operator decisions, the blinded work and the private
+ledger path before opening the ledger. Each arm gets an independent copy of the
+work. The [pair tests](../tests/test_qa_trial_preflight.py) check that a failed
+start or missing size ends the pair. A missing byte count cannot hide a
+refusal, bad evidence or a timeout. Replaying a prepared pair cannot launch
+either arm again. The CLI only assesses evidence.
 
 The [trial ledger](../lib/qa_trial_limits.py) tracks manual trials separately
 from QA routing. If an arm ID arrives after a stop, `record_started` invalidates

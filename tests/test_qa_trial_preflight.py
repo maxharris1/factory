@@ -8,7 +8,7 @@ import time
 from dataclasses import asdict, replace
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -176,8 +176,10 @@ def test_assessment_is_redacted(evidence, env):
             preflight.render_assessment(replace(result, reasons=(private,)))
 
 
-RETURNED = preflight.ArmObservation("returned")
-RUNNING = preflight.ArmObservation("running")
+RETURNED = preflight.ArmObservation("returned", 0, 0)
+RUNNING = preflight.ArmObservation("running", 0, 0)
+NO_FAULTS = dict.fromkeys(("failed_start", "refused", "bad_evidence", "timeout", "collection_fault", "missing_data"), 0)
+UNKNOWN_TIMING = dict.fromkeys(PROVIDERS, "unknown")
 
 
 class FakeArms:
@@ -219,6 +221,10 @@ def launch_args(tmp_path, env):
     )
 
 
+def _prepare(evidence, env, launch_args, **kwargs):
+    return preflight.prepare(evidence, now=FIXTURE_NOW, env=env, ledger_dir=launch_args["ledger_dir"], **kwargs)
+
+
 @pytest.mark.parametrize(("cursor_cap", "total_cap", "reason"), [
     (1, 1.5, "total-cap-exceeded"),
     (1, 1, "total-cap-exceeded"),
@@ -226,15 +232,17 @@ def launch_args(tmp_path, env):
     (1e-100, 2, "amount-invalid"),
 ])
 def test_pair_budget_refused_before_either_launch(evidence, env, launch_args, cursor_cap, total_cap, reason):
-    payload = preflight.prepare(evidence, now=FIXTURE_NOW, env=env).payload
+    payload = _prepare(evidence, env, launch_args).payload
     evidence["approval"]["provider_caps"][CURSOR] = cursor_cap
     evidence["approval"]["total_cap"] = total_cap
 
     # Model a matching binding issued before the pair budget check existed.
-    prepared = preflight.PreparedCanary(payload, preflight._binding(evidence, (), payload))
+    binding = preflight._binding(evidence, (), payload, launch_args["ledger_dir"])
+    prepared = preflight.PreparedCanary(payload, binding)
     result = preflight.launch_pair(prepared, evidence, **launch_args)
     assert result.attempted == ()
     assert result.refused == (reason,)
+    assert result.timing == UNKNOWN_TIMING and result.faults == NO_FAULTS
     assert result.dispositions == {p: preflight.ArmDisposition("not_launched", (reason,)) for p in PROVIDERS}
     assert result.ledger is None and result.launch_authority == "none"
     launch_args["launcher"].launch.assert_not_called()
@@ -244,19 +252,20 @@ def test_pair_budget_refused_before_either_launch(evidence, env, launch_args, cu
     assessment = preflight.assess(evidence, now=FIXTURE_NOW, env=env)
     assert assessment.decision == "no-go" and assessment.reasons == (reason,)
     with pytest.raises(ValueError, match=reason):
-        preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+        _prepare(evidence, env, launch_args)
 
 
 @pytest.mark.parametrize("total_cap", [1.5, 2])
 def test_eligible_pair_gets_identical_blinded_work_once_per_arm(evidence, env, launch_args, tmp_path, total_cap):
     evidence["approval"]["provider_caps"][CURSOR] = 0.5
     evidence["approval"]["total_cap"] = total_cap
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     result = preflight.launch_pair(prepared, evidence, **launch_args)
 
     assert result.attempted == (CLAUDE, CURSOR)
     assert result.dispositions == {p: preflight.ArmDisposition("returned") for p in PROVIDERS}
     assert result.refused == ()
+    assert result.faults == NO_FAULTS
     assert result.ledger["stopped"] is False and result.ledger["attempts"]["total"] == "2/2"
     launch_args["launcher"].request_stop.assert_not_called()
     assert "private-arm" not in repr(result)
@@ -277,18 +286,18 @@ def test_launch_order_matches_frozen_clean_case(evidence, env, launch_args):
 
     manifest = build_manifest()
     assert (manifest.cases[0].case_id, manifest.cases[0].kind) == ("01", "clean")
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     result = preflight.launch_pair(prepared, evidence, **launch_args)
     assert result.attempted == tuple(arm.provider for arm in _counterbalanced_order(manifest.arms, 0))
 
 
 @pytest.mark.parametrize("root", ["workspace_root", "datastore_root", "evidence_root"])
 def test_shared_roots_block_launch(evidence, env, launch_args, root):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     arms = evidence["receipts"]
     arms[CURSOR]["paths"][root] = arms[CLAUDE]["paths"][root]
     with pytest.raises(ValueError, match="readiness-not-qualified"):
-        preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+        _prepare(evidence, env, launch_args)
     assert preflight.launch_pair(prepared, evidence, **launch_args).refused == ("binding-replaced",)
     launch_args["launcher"].launch.assert_not_called()
     assert not launch_args["ledger_dir"].exists()
@@ -296,7 +305,7 @@ def test_shared_roots_block_launch(evidence, env, launch_args, root):
 
 @pytest.mark.parametrize("change", ["stale", "aliased"])
 def test_launch_rechecks_readiness_before_reserving(evidence, env, launch_args, change):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     if change == "stale":
         launch_args["now"] += readiness.DEFAULT_MAX_AGE_SECONDS
     else:
@@ -311,23 +320,23 @@ def test_launch_rechecks_readiness_before_reserving(evidence, env, launch_args, 
 
 @pytest.mark.parametrize("location", ["production", "workspace_root", "datastore_root", "evidence_root"])
 def test_private_ledger_stays_outside_production_and_arms(evidence, env, launch_args, location):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
     paths = evidence["receipts"][CLAUDE]["paths"]
     root = Path(env["ORCH_STATE_DIR"] if location == "production" else paths[location])
     root.mkdir(parents=True)
     launch_args["ledger_dir"] = root / "ledger"
+    prepared = _prepare(evidence, env, launch_args)
     assert preflight.launch_pair(prepared, evidence, **launch_args).refused == ("ledger-not-isolated",)
     launch_args["launcher"].launch.assert_not_called()
     assert not launch_args["ledger_dir"].exists()
 
 
-def test_prepare_refuses_forbidden_content(evidence, env):
+def test_prepare_refuses_forbidden_content(evidence, env, launch_args):
     with pytest.raises(ValueError, match="payload breaks grader blinding"):
-        preflight.prepare(evidence, now=FIXTURE_NOW, env=env, forbidden_values=("clean-dashboard",))
+        _prepare(evidence, env, launch_args, forbidden_values=("clean-dashboard",))
 
 
 def test_failed_start_is_not_retried_or_replaced(evidence, env, launch_args):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     launch_args["launcher"].launch.side_effect = RuntimeError("private")
     result = preflight.launch_pair(prepared, evidence, **launch_args)
     launch_args["launcher"].launch.assert_called_once_with(CLAUDE, Decimal(1), prepared.payload)
@@ -340,8 +349,23 @@ def test_failed_start_is_not_retried_or_replaced(evidence, env, launch_args):
     assert snapshot.total_attempts == 1 and snapshot.stopped
 
 
+def test_replayed_synthetic_success_cannot_launch_or_count(evidence, env, launch_args):
+    prepared = _prepare(evidence, env, launch_args)
+    launch_args["launcher"].launch.side_effect = RuntimeError()
+    failed = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert failed.faults == NO_FAULTS | {"failed_start": 1}
+    launch_args["launcher"] = FakeArms()
+    replay = preflight.launch_pair(prepared, evidence, **launch_args)
+    launch_args["launcher"].launch.assert_not_called()
+    assert replay.dispositions[CLAUDE].reasons == ("trial-stopped",)
+    assert {d.outcome for d in replay.dispositions.values()} == {"not_launched"}
+    assert replay.faults == NO_FAULTS and replay.timing == UNKNOWN_TIMING
+    assert replay.ledger["attempts"] == failed.ledger["attempts"]
+    assert replay.ledger["attempts"]["failed_starts"] == 1
+
+
 def test_meter_refusal_before_second_arm_consumes_no_attempt(evidence, env, launch_args):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     launch_args["meter_probe"].observe.side_effect = [MeterObservation(True, True), MeterObservation(True, False)]
     result = preflight.launch_pair(prepared, evidence, **launch_args)
     assert result.attempted == (CLAUDE,)
@@ -355,26 +379,77 @@ def test_meter_refusal_before_second_arm_consumes_no_attempt(evidence, env, laun
 
 
 def test_relaunch_on_same_ledger_adds_no_attempt(evidence, env, launch_args):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
-    preflight.launch_pair(prepared, evidence, **launch_args)
+    prepared = _prepare(evidence, env, launch_args)
+    clean = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert clean.dispositions == {p: preflight.ArmDisposition("returned") for p in PROVIDERS}
+    arms = launch_args["launcher"]
+    arms.observe = Mock(return_value=RETURNED)
     result = preflight.launch_pair(prepared, evidence, **launch_args)
     assert result.attempted == ()
     assert "provider-limit-reached" in result.dispositions[CLAUDE].reasons
-    assert launch_args["launcher"].launch.call_count == 2
+    assert arms.launch.call_count == 2
+    arms.observe.assert_not_called()
     assert TrialLedger(launch_args["ledger_dir"]).snapshot().total_attempts == 2
+    assert {p: d.outcome for p, d in result.dispositions.items()} == dict.fromkeys(PROVIDERS, "not_launched")
+    assert result.faults == NO_FAULTS and result.timing == UNKNOWN_TIMING
+
+
+def test_replay_against_fresh_ledger_is_binding_replaced(evidence, env, launch_args):
+    prepared = _prepare(evidence, env, launch_args)
+    assert preflight.launch_pair(prepared, evidence, **launch_args).attempted == PROVIDERS
+    launch_args["ledger_dir"] = launch_args["ledger_dir"].with_name("fresh")
+    launch_args["launcher"] = FakeArms()
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.refused == ("binding-replaced",)
+    assert result.attempted == ()
+    assert result.dispositions == {p: preflight.ArmDisposition("not_launched", result.refused) for p in PROVIDERS}
+    assert result.faults == NO_FAULTS and result.timing == UNKNOWN_TIMING
+    launch_args["launcher"].launch.assert_not_called()
+    assert not launch_args["ledger_dir"].exists()
+
+
+def test_single_clean_pair_cannot_change_routing_verdict(evidence, env, launch_args):
+    from tests.test_qa_provider_eval import _paired, _pairs
+
+    def keys(value):
+        if isinstance(value, dict):
+            yield from value
+            value = value.values()
+        elif not isinstance(value, (tuple, list)):
+            return
+        for item in value:
+            yield from keys(item)
+
+    prepared = _prepare(evidence, env, launch_args)
+    clean = preflight.launch_pair(prepared, evidence, **launch_args)
+    replay = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert clean.attempted == PROVIDERS and not replay.attempted
+    for result in (clean, replay):
+        assert result.launch_authority == "none"
+        assert {"routing_verdict", "verdict", "favors", "gate_effect"}.isdisjoint(keys(asdict(result)))
+    decision = _paired(_pairs(1, evidence_valid=True))
+    assert decision.verdict == "inconclusive" and decision.favors is None
 
 
 @pytest.mark.parametrize("field", [
     *PROVIDERS, "target", "opt_in", "approval", "meter", "stop_capability", "forbidden_values", "payload",
+    "ledger_dir", "redirected-parent",
 ])
 def test_binding_replaced_after_preflight_blocks_launch(evidence, env, launch_args, monkeypatch, field):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    if field == "redirected-parent":
+        parent = launch_args["ledger_dir"].with_name("parent")
+        launch_args["ledger_dir"] = parent / "ledger"
+    prepared = _prepare(evidence, env, launch_args)
     if field in PROVIDERS:
         evidence["receipts"][field]["recorded_at"] -= 1
     elif field == "forbidden_values":
         launch_args[field] = ("private",)
     elif field == "payload":
         prepared.payload["doctor"].append("extra")
+    elif field == "redirected-parent":
+        parent.symlink_to(parent.parent, target_is_directory=True)
+    elif field == "ledger_dir":
+        launch_args[field] = launch_args[field].with_name("other")
     else:
         evidence[field].update({
             "target": {"revision": "e" * 40},
@@ -391,7 +466,7 @@ def test_binding_replaced_after_preflight_blocks_launch(evidence, env, launch_ar
 
 
 def test_first_launcher_cannot_change_second_assignment(evidence, env, launch_args):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     expected = json.dumps(prepared.payload, sort_keys=True)
 
     def launch(provider, cost, payload):
@@ -426,6 +501,75 @@ def _scripted(observations):
 
 def _forever_running(provider):
     return lambda launch_args: launch_args["launcher"].script.update({provider: itertools.repeat(RUNNING)})
+
+
+@pytest.mark.parametrize(("fault", "inject"), [
+    ("failed_start", lambda args: setattr(args["launcher"].launch, "side_effect", RuntimeError())),
+    ("refused", _scripted({CLAUDE: [preflight.ArmObservation("refused", 0, 0)]})),
+    ("bad_evidence", _scripted({CURSOR: [preflight.ArmObservation("bad_evidence", 0, 0)]})),
+    ("timeout", _forever_running(CLAUDE)),
+    ("collection_fault", _scripted({CLAUDE: [RuntimeError()]})),
+    ("missing_data", _scripted({CLAUDE: [preflight.ArmObservation("returned")]})),
+])
+def test_fault_classes_are_counted_separately(evidence, env, launch_args, fault, inject):
+    prepared = _prepare(evidence, env, launch_args)
+    inject(launch_args)
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.faults == NO_FAULTS | {fault: 1}
+    if fault in {"failed_start", "collection_fault"}:
+        assert result.timing == UNKNOWN_TIMING
+    elif fault == "timeout":
+        assert result.timing == {CLAUDE: 1830.0, CURSOR: "unknown"}
+
+
+@pytest.mark.parametrize(("observation", "field"), [
+    (preflight.ArmObservation("returned", bundle_bytes=0), "result_bytes"),
+    (preflight.ArmObservation("running", result_bytes=0), "bundle_bytes"),
+])
+def test_missing_size_is_unknown_never_zero(evidence, env, launch_args, observation, field):
+    prepared = _prepare(evidence, env, launch_args)
+    _scripted({CLAUDE: [observation]})(launch_args)
+    with patch.object(
+        TrialLedger, "observe_arm_limits", autospec=True, side_effect=TrialLedger.observe_arm_limits,
+    ) as limits:
+        result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.dispositions[CLAUDE] == preflight.ArmDisposition(
+        "missing_data", (f"observation-missing:{field}",), True,
+    )
+    assert result.ledger["stop_reasons"] == ["operator_cancelled"]
+    assert result.attempted == (CLAUDE,)
+    limits.assert_not_called()
+
+
+@pytest.mark.parametrize(("elapsed", "observation", "outcome", "stop"), [
+    (1800, preflight.ArmObservation("running"), "missing_data", "operator_cancelled"),
+    (1830, preflight.ArmObservation("running"), "timeout", "timeout_exceeded"),
+    (1830, preflight.ArmObservation("returned", result_bytes=0), "timeout", "timeout_exceeded"),
+    (1830, preflight.ArmObservation("refused"), "timeout", "timeout_exceeded"),
+])
+def test_missing_sizes_at_timeout_boundary(evidence, env, launch_args, elapsed, observation, outcome, stop):
+    prepared = _prepare(evidence, env, launch_args)
+    polls = elapsed // preflight.POLL_SECONDS
+    _scripted({CLAUDE: [RUNNING] * polls + [observation]})(launch_args)
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.ledger["stop_reasons"] == [stop]
+    assert result.faults == NO_FAULTS | {outcome: 1}
+    assert result.timing == {CLAUDE: elapsed, CURSOR: "unknown"}
+    assert result.dispositions[CLAUDE].stop_confirmed is True
+    if outcome == "timeout":
+        assert result.dispositions[CLAUDE].reasons == (stop,)
+
+
+@pytest.mark.parametrize(("steps", "timing"), [
+    ({CLAUDE: [RUNNING], CURSOR: [RUNNING, RUNNING]}, {CLAUDE: 30.0, CURSOR: 60.0}),
+    ({CLAUDE: [preflight.ArmObservation("refused", 0, 0)]}, {CLAUDE: 0.0, CURSOR: "unknown"}),
+    ({CLAUDE: [RUNNING, RUNNING, RuntimeError()]}, {CLAUDE: 30.0, CURSOR: "unknown"}),
+])
+def test_timing_is_kept_per_arm_and_unknown_when_unobserved(evidence, env, launch_args, steps, timing):
+    prepared = _prepare(evidence, env, launch_args)
+    _scripted(steps)(launch_args)
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.timing == timing
 
 
 def _disposition(outcome, reason=None):
@@ -466,7 +610,7 @@ def _disposition(outcome, reason=None):
         id="operator-stop-during-second-arm",
     ),
     pytest.param(
-        _scripted({CURSOR: [preflight.ArmObservation("returned", result_bytes=MAX_RESULT_BYTES + 1)]}),
+        _scripted({CURSOR: [preflight.ArmObservation("returned", result_bytes=MAX_RESULT_BYTES + 1, bundle_bytes=0)]}),
         ("returned", None), ("stopped", "result_limit_exceeded"), ["result_limit_exceeded"],
         id="second-arm-result-over-cap",
     ),
@@ -476,12 +620,12 @@ def _disposition(outcome, reason=None):
         id="first-arm-monitor-raises",
     ),
     pytest.param(
-        _scripted({CURSOR: [preflight.ArmObservation("unknown")]}),
+        _scripted({CURSOR: [preflight.ArmObservation("unknown", 0, 0)]}),
         ("returned", None), ("collection_fault", "observation-failed"), ["operator_cancelled"],
         id="second-arm-unknown-state",
     ),
     pytest.param(
-        _scripted({CLAUDE: [preflight.ArmObservation("running", result_bytes=-1)]}),
+        _scripted({CLAUDE: [preflight.ArmObservation("running", result_bytes=-1, bundle_bytes=0)]}),
         ("collection_fault", "observation-invalid:result_bytes"), ("not_launched", "pair-stopped"),
         ["operator_cancelled"],
         id="first-arm-invalid-observation",
@@ -490,7 +634,7 @@ def _disposition(outcome, reason=None):
 def test_fault_dispositions_are_truthful_and_stops_confirmed(
     evidence, env, launch_args, inject, claude, cursor, stop_reasons,
 ):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     inject(launch_args)
     arms = launch_args["launcher"]
     result = preflight.launch_pair(prepared, evidence, **launch_args)
@@ -501,6 +645,7 @@ def test_fault_dispositions_are_truthful_and_stops_confirmed(
     assert {c.args[1] for c in arms.confirm_stopped.call_args_list} == started
     assert result.ledger["stopped"] is True
     assert result.ledger["stop_reasons"] == stop_reasons
+    assert result.faults == {name: (claude[0], cursor[0]).count(name) for name in NO_FAULTS}
     assert result.ledger["unconfirmed_stop_count"] == 0 and result.ledger["escalation_required"] is False
     assert result.launch_authority == "none"
     assert "private" not in repr(result)
@@ -510,10 +655,11 @@ def test_fault_dispositions_are_truthful_and_stops_confirmed(
     again = preflight.launch_pair(prepared, evidence, **launch_args)
     assert arms.launch.call_count == launches
     assert {d.outcome for d in again.dispositions.values()} == {"not_launched"}
+    assert again.faults == NO_FAULTS and again.timing == UNKNOWN_TIMING
 
 
 def test_monitor_that_never_finishes_is_stopped_by_the_injected_clock(evidence, env, launch_args):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     _forever_running(CLAUDE)(launch_args)
     preflight.launch_pair(prepared, evidence, **launch_args)
     assert launch_args["clock"].now == pytest.approx(
@@ -523,7 +669,7 @@ def test_monitor_that_never_finishes_is_stopped_by_the_injected_clock(evidence, 
 
 @pytest.mark.parametrize("confirm", [False, RuntimeError("private-observer")])
 def test_unconfirmed_stop_escalates(evidence, env, launch_args, confirm):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     _stop_during_second_arm(launch_args)
     arms = launch_args["launcher"]
 
@@ -550,7 +696,7 @@ def test_unconfirmed_stop_escalates(evidence, env, launch_args, confirm):
 
 @pytest.mark.parametrize("operator", [RuntimeError("private-operator"), None])
 def test_unreadable_operator_decision_stops_the_arm(evidence, env, launch_args, operator):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     launch_args["operator"].stop_requested.side_effect = operator
     launch_args["operator"].stop_requested.return_value = None
     result = preflight.launch_pair(prepared, evidence, **launch_args)
@@ -595,7 +741,7 @@ def _stop_with_final_return(provider):
 def test_operator_stop_is_read_before_a_return_or_next_launch(
     evidence, env, launch_args, inject, claude, cursor, launches,
 ):
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     inject(launch_args)
     arms = launch_args["launcher"]
     result = preflight.launch_pair(prepared, evidence, **launch_args)
@@ -630,7 +776,7 @@ def test_timeout_stays_truthful_when_its_stop_write_fails(evidence, env, launch_
         os.write(fd, data)
 
     _failing_ledger(monkeypatch, write=write)
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     _forever_running(CLAUDE)(launch_args)
     result = preflight.launch_pair(prepared, evidence, **launch_args)
     assert result.dispositions == {
@@ -653,7 +799,7 @@ def test_unsynced_stop_confirmation_is_not_reported_confirmed(evidence, env, lau
             raise OSError("sync failed")
 
     _failing_ledger(monkeypatch, sync=sync)
-    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    prepared = _prepare(evidence, env, launch_args)
     _stop_during_second_arm(launch_args)
     result = preflight.launch_pair(prepared, evidence, **launch_args)
     assert result.dispositions == {
@@ -665,7 +811,7 @@ def test_unsynced_stop_confirmation_is_not_reported_confirmed(evidence, env, lau
     assert result.ledger["escalation_required"] is True
 
 
-def test_mismatched_payloads_never_launch(evidence, env, monkeypatch):
+def test_mismatched_payloads_never_launch(evidence, env, launch_args, monkeypatch):
     build = readiness.blinded_arm_payload
 
     def different(arm, **kwargs):
@@ -676,7 +822,7 @@ def test_mismatched_payloads_never_launch(evidence, env, monkeypatch):
 
     monkeypatch.setattr(readiness, "blinded_arm_payload", different)
     with pytest.raises(ValueError, match="payload-mismatch"):
-        preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+        _prepare(evidence, env, launch_args)
 
 
 def test_assess_makes_no_external_call(evidence, env, monkeypatch):
@@ -903,6 +1049,7 @@ def test_preflight_doc_lists_codes():
         "returned", "refused", "bad_evidence", "timeout", "collection_fault", "failed_start", "stopped",
         "not_launched", "operator_cancelled", "escalation_required", "stop_confirmed", "observation-failed",
         "observation-invalid:<field>", "launch_authority", "stop_confirmation_reasons",
+        "missing_data", "observation-missing:<field>", "faults", "timing", "unknown",
         "readiness-not-qualified", "manifest-digest-not-frozen", "control-not-frozen-clean",
         "receipt-revision-mismatch", "total-cap-exceeded", "amount-invalid", "evidence-invalid:<field>",
         "receipts", "target", "opt_in", "approval", "meter", "stop_capability",
