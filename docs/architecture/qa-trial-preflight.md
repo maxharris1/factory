@@ -140,21 +140,28 @@ The ledger has no reason code for a refusal, bad evidence or a collection
 fault. For those, it records `operator_cancelled`, which means that the
 preflight controller cancelled. The outcome carries the true cause. An
 operator control that raises or answers anything other than `False` counts
-as a stop.
+as a stop. The function reads the control again before it accepts a
+`returned` arm and before it launches the second arm. A stop read with a
+return makes that arm `stopped`. A stop read between arms leaves the second
+arm `not_launched` with `operator_cancelled`.
 
 Unless both arms return, the pair ends with a durable ledger stop. The
 ledger sends the stop to every started arm, including an arm that already
 returned, because the ledger records no completion. A refusal of the second
 reservation also stops the pair. The function then asks the provider once to
 confirm that each started arm has stopped. `stop_confirmed` is `true` when
-the ledger recorded that confirmation, `false` when it did not and empty
-when the arm never started or no stop was needed.
+the ledger durably recorded that confirmation in this pass, `false` when it
+did not and empty when the arm never started or no stop was needed. A
+`timeout` or limit stop keeps its reason even when the ledger could not
+write the stop.
 
 A clean pair requests no stop. Both arms have used their single attempt, so
 no authority remains.
 
-`ledger` holds the ledger's redacted summary. Its `escalation_required` is
-`true` when any stop stays unconfirmed, a stop could not be written or the
+`ledger` holds the ledger's redacted summary. Its
+`stop_confirmation_reasons` lists the confirmation pass's error codes, such
+as `ledger-write-failed`. Its `escalation_required` is `true` when any stop
+stays unconfirmed, a stop or confirmation could not be written or the
 ledger's integrity is uncertain. An operator must then confirm the hosted
 arms by hand.
 

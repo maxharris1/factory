@@ -273,9 +273,17 @@ def _isolated_ledger(
 
 
 def _stop_reasons(ledger: TrialLedger, reservation_id: str) -> tuple[str, ...]:
-    stops = ledger.snapshot().stop_requests
-    own = [stop for stop in stops if stop.trigger_reservation_id == reservation_id] or stops
-    return tuple(dict.fromkeys(stop.reason.value for stop in own))
+    snap = ledger.snapshot()
+    stops = snap.stop_requests
+    own = [stop.reason for stop in stops if stop.trigger_reservation_id == reservation_id] or [s.reason for s in stops]
+    return tuple(dict.fromkeys(reason.value for reason in (*own, *snap.failed_stop_reasons)))
+
+
+def _stop_requested(operator: OperatorControl) -> bool:
+    try:
+        return operator.stop_requested() is not False
+    except Exception:
+        return True
 
 
 def _watch(
@@ -295,11 +303,7 @@ def _watch(
         return outcome, reasons or (StopReason.OPERATOR_CANCELLED.value,)
 
     while True:
-        try:
-            stop = operator.stop_requested() is not False
-        except Exception:
-            stop = True
-        if stop:
+        if _stop_requested(operator):
             return cancel("stopped")
         try:
             seen = arms.observe(provider, arm_id)
@@ -322,7 +326,7 @@ def _watch(
             reasons = _stop_reasons(ledger, rid)
             return ("timeout" if StopReason.TIMEOUT_EXCEEDED.value in reasons else "stopped"), reasons
         if state == "returned":
-            return "returned", ()
+            return cancel("stopped") if _stop_requested(operator) else ("returned", ())
         if state != "running":
             return cancel(state)
         sleep(POLL_SECONDS)
@@ -360,12 +364,15 @@ def launch_pair(
     assert budget is not None
     ledger = TrialLedger(ledger_dir)
     payload_json = _canonical(payload)
-    attempted = []
+    attempted: list[str] = []
     started: dict[str, str] = {}
     outcomes: dict[str, tuple[ArmOutcome, tuple[str, ...]]] = dict.fromkeys(
         TRIAL_PROVIDERS, ("not_launched", ("pair-stopped",)),
     )
     for provider in TRIAL_PROVIDERS:
+        if attempted and _stop_requested(operator):
+            outcomes[provider] = ("not_launched", (StopReason.OPERATOR_CANCELLED.value,))
+            break
         bound = _BoundLauncher(launcher, payload_json)
         decision = ledger.launch(
             auth, bound, provider=provider, worst_case_cost=budget.provider_caps[provider],
@@ -383,12 +390,14 @@ def launch_pair(
         if outcomes[provider][0] != "returned":
             break
 
+    confirmation = None
     if any(outcome != "returned" for outcome, _ in outcomes.values()):
         if not ledger.snapshot().stopped:
             ledger.request_stop(StopReason.OPERATOR_CANCELLED, stopper=launcher)
-        ledger.confirm_stop(launcher)
+        confirmation = ledger.confirm_stop(launcher)
     final = ledger.snapshot()
-    confirmed = set(final.stop_confirmations) - final.stale_confirmations
+    summary = safe_summary(final)
+    confirmed = set(confirmation.confirmed if confirmation else ()) - final.stale_confirmations
     dispositions = {
         provider: ArmDisposition(
             outcome, reasons,
@@ -396,7 +405,12 @@ def launch_pair(
         )
         for provider, (outcome, reasons) in outcomes.items()
     }
-    return PairLaunch(tuple(attempted), dispositions, ledger=safe_summary(final))
+    unresolved = sum(d.stop_confirmed is False for d in dispositions.values())
+    summary["stop_confirmation_reasons"] = list(confirmation.reasons) if confirmation else []
+    summary["unconfirmed_stop_count"] = max(summary["unconfirmed_stop_count"], unresolved)
+    if unresolved or summary["stop_confirmation_reasons"]:
+        summary["escalation_required"] = True
+    return PairLaunch(tuple(attempted), dispositions, ledger=summary)
 
 
 def render_assessment(assessment: CanaryAssessment) -> str:

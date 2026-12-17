@@ -559,6 +559,112 @@ def test_unreadable_operator_decision_stops_the_arm(evidence, env, launch_args, 
     assert launch_args["launcher"].launch.call_count == 1
 
 
+def _stop_with_final_return(provider):
+    def inject(launch_args):
+        arms, operator = launch_args["launcher"], launch_args["operator"]
+
+        def observe(_provider, arm_id):
+            if _provider == provider:
+                operator.stop_requested.return_value = True
+            return RETURNED
+
+        arms.observe = observe
+    return inject
+
+
+@pytest.mark.parametrize(("inject", "claude", "cursor", "launches"), [
+    pytest.param(
+        _stop_with_final_return(CURSOR),
+        preflight.ArmDisposition("returned", (), stop_confirmed=True),
+        preflight.ArmDisposition("stopped", ("operator_cancelled",), stop_confirmed=True),
+        2, id="stop-read-with-second-arm-return",
+    ),
+    pytest.param(
+        _stop_with_final_return(CLAUDE),
+        preflight.ArmDisposition("stopped", ("operator_cancelled",), stop_confirmed=True),
+        preflight.ArmDisposition("not_launched", ("pair-stopped",)),
+        1, id="stop-read-with-first-arm-return",
+    ),
+    pytest.param(
+        lambda launch_args: setattr(launch_args["operator"].stop_requested, "side_effect", [False, False, True]),
+        preflight.ArmDisposition("returned", (), stop_confirmed=True),
+        preflight.ArmDisposition("not_launched", ("operator_cancelled",)),
+        1, id="stop-between-arms",
+    ),
+])
+def test_operator_stop_is_read_before_a_return_or_next_launch(
+    evidence, env, launch_args, inject, claude, cursor, launches,
+):
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    inject(launch_args)
+    arms = launch_args["launcher"]
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.dispositions == {CLAUDE: claude, CURSOR: cursor}
+    assert arms.launch.call_count == launches
+    started = {p for p, d in result.dispositions.items() if d.stop_confirmed is not None}
+    assert {c.args[1] for c in arms.request_stop.call_args_list} == started
+    assert {c.args[1] for c in arms.confirm_stopped.call_args_list} == started
+    assert result.ledger["stop_reasons"] == ["operator_cancelled"]
+    assert result.ledger["escalation_required"] is False
+    assert _remaining_authority(evidence, launch_args["ledger_dir"]) == {p: ("trial-stopped",) for p in PROVIDERS}
+
+
+def _failing_ledger(monkeypatch, *, write=None, sync=None):
+    real = TrialLedger
+
+    def ledger(path):
+        kwargs = {}
+        if write:
+            kwargs["write"] = write
+        if sync:
+            kwargs["sync"] = sync
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(preflight, "TrialLedger", ledger)
+
+
+def test_timeout_stays_truthful_when_its_stop_write_fails(evidence, env, launch_args, monkeypatch):
+    def write(fd, data):
+        if b'"event":"stop_requested"' in data:
+            raise OSError("disk full")
+        os.write(fd, data)
+
+    _failing_ledger(monkeypatch, write=write)
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    _forever_running(CLAUDE)(launch_args)
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.dispositions == {
+        CLAUDE: preflight.ArmDisposition("timeout", ("timeout_exceeded",), stop_confirmed=False),
+        CURSOR: preflight.ArmDisposition("not_launched", ("pair-stopped",)),
+    }
+    assert result.ledger["stop_reasons"] == ["timeout_exceeded"]
+    assert result.ledger["escalation_required"] is True
+    assert launch_args["launcher"].launch.call_count == 1
+
+
+def test_unsynced_stop_confirmation_is_not_reported_confirmed(evidence, env, launch_args, monkeypatch):
+    def sync(fd):
+        try:
+            data = os.pread(fd, 1 << 20, 0)
+        except OSError:
+            return
+        lines = data.splitlines()
+        if lines and b'"event":"stop_confirmed"' in lines[-1] and CURSOR.encode() in lines[-1]:
+            raise OSError("sync failed")
+
+    _failing_ledger(monkeypatch, sync=sync)
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    _stop_during_second_arm(launch_args)
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.dispositions == {
+        CLAUDE: preflight.ArmDisposition("returned", (), stop_confirmed=True),
+        CURSOR: preflight.ArmDisposition("stopped", ("operator_cancelled",), stop_confirmed=False),
+    }
+    assert result.ledger["stop_confirmation_reasons"] == ["ledger-write-failed"]
+    assert result.ledger["unconfirmed_stop_count"] == 1
+    assert result.ledger["escalation_required"] is True
+
+
 def test_mismatched_payloads_never_launch(evidence, env, monkeypatch):
     build = readiness.blinded_arm_payload
 
@@ -796,7 +902,7 @@ def test_preflight_doc_lists_codes():
         "prepare", "launch_pair", "payload-mismatch", "binding-replaced", "ledger-not-isolated", "pair-stopped",
         "returned", "refused", "bad_evidence", "timeout", "collection_fault", "failed_start", "stopped",
         "not_launched", "operator_cancelled", "escalation_required", "stop_confirmed", "observation-failed",
-        "observation-invalid:<field>", "launch_authority",
+        "observation-invalid:<field>", "launch_authority", "stop_confirmation_reasons",
         "readiness-not-qualified", "manifest-digest-not-frozen", "control-not-frozen-clean",
         "receipt-revision-mismatch", "total-cap-exceeded", "amount-invalid", "evidence-invalid:<field>",
         "receipts", "target", "opt_in", "approval", "meter", "stop_capability",
