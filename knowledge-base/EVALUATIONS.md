@@ -197,6 +197,17 @@ drifted, unverified, incomplete or confounded by fallbacks. Matched controls
 never enter live comparisons, and reports are invariant under arm relabeling
 (see the [three-arm evaluation tests](../tests/test_qa_three_arm_eval.py)).
 
+## How do we compare matched QA challenges?
+
+The [private grader](../docs/architecture/qa-matched-grade.md) locks independent
+judgments before joining the answer key. Count verified first answers over
+every planned slot. A supported defect claim must identify the seeded finding.
+Compare each challenger with Claude on complete blocks and read the assignment
+bounds alongside that difference. Count related variants and viewports as one
+journey family for inference. The [dropout test](../tests/test_qa_matched_grade.py)
+shows how the only complete pair can favor the arm with lower verified yield.
+These calibration results stay separate from live scores and routing.
+
 ## What work do the two dashboard trial arms share?
 
 Run [qa_provider_trial.py](../scripts/qa_provider_trial.py) with `manifest --format json`
