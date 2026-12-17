@@ -313,14 +313,28 @@ def test_an_all_verified_run_says_so_and_counts_criteria_not_run_live(tmp_path: 
 
 
 @needs_node
-def test_a_run_that_has_not_reported_shows_waiting_rows_and_is_read_again(tmp_path: Path) -> None:
-    running = {**GRADED, "state": "running", "verdict": None,
-               "scenarios": [{**s, "result": None} for s in GRADED["scenarios"]],
-               "lanes": [{**GRADED["lanes"][0], "state": "running"}, GRADED["lanes"][1]]}
+def test_a_run_with_no_lanes_yet_shows_waiting_rows_and_is_read_again(tmp_path: Path) -> None:
+    running = {**GRADED, "state": "running", "verdict": None, "lanes": [],
+               "scenarios": [{**s, "result": None} for s in GRADED["scenarios"]]}
     (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
                                    f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": running}})
-    assert "No verdicts yet. 1 of 2 lanes are still running." in strip["view"]
+    assert "No verdicts yet. 0 of 0 lanes are still running." in strip["view"]
     assert [row[2] for row in strip["rows"]] == ["waiting"] * 4
+    assert strip["rereads"] == 1
+
+
+@needs_node
+def test_a_running_run_embeds_its_head_lane_in_place_of_the_waiting_rows(tmp_path: Path) -> None:
+    running = {**GRADED, "state": "running", "verdict": None,
+               "scenarios": [{**s, "result": None} for s in GRADED["scenarios"]],
+               "lanes": [GRADED["lanes"][1], {**GRADED["lanes"][0], "state": "running"}]}
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
+                                   f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": running}})
+    assert "No verdicts yet." not in strip["view"] and "No scenario result observed yet." in strip["view"]
+    assert "lane 1 · this change · running" in strip["view"] and "lane 2 · before it · reported" in strip["view"]
+    assert [row[0] for row in strip["rows"]] == ["qa-1", "qa-2", "qa-3", "qa-4"]
+    assert [row[-1] for row in strip["rows"]] == ["waiting"] * 4
+    assert "Back to qa" not in strip["view"] and " verdicts" not in strip["view"]
     assert strip["rereads"] == 1
 
 
@@ -332,8 +346,8 @@ def test_a_waiting_run_is_read_again_until_it_reports(tmp_path: Path) -> None:
     strips = _qa_cell(tmp_path, {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": reads}, polls=4)
     waiting, still, reported, *after = strips
     for strip in (waiting, still):
-        assert "No verdicts yet." in strip["view"] and strip["rereads"] == 1
-    assert "2 of 4 verified" in reported["view"] and "No verdicts yet." not in reported["view"]
+        assert [row[-1] for row in strip["rows"]] == ["waiting"] * 4 and strip["rereads"] == 1
+    assert "2 of 4 verified" in reported["view"] and "scenarios checked" not in reported["view"]
     assert reported["rereads"] == 0
     assert all(_detail_reads(s) == [f"/api/qa/runs/{RUN_ID}"] * 3 for s in [reported, *after])
 
