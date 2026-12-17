@@ -12,16 +12,17 @@ through the frozen trial contract in
 ## Run the rehearsal
 
 ```
-env -u ORCH_DB python3 -m pytest -q -m browser tests/test_qa_gemini_trial.py -k browser_rehearsal
+env -u ORCH_DB python3 -m pytest -q -m browser tests/test_qa_matched_browser.py -k browser_rehearsal
 ```
 
 The test is marked `browser`, so ordinary CI skips it and the `browser`
-workflow does not list it. Run it locally and paste the output. It needs
-Chromium or Chrome where `scripts/verify_dashboard.py` `find_chrome` looks:
-`CHROME_BIN`, `google-chrome`/`chromium`/`chromium-browser`/`chrome` on
-`PATH`, `$PLAYWRIGHT_BROWSERS_PATH/chromium-*/chrome-linux64/chrome`
-(default `~/.cache/ms-playwright`), or the macOS Chrome app. If none is
-found, the test skips. It takes under 20 seconds.
+workflow runs it. It needs Chromium or Chrome where
+`scripts/verify_dashboard.py` `find_chrome` looks: `CHROME_BIN`,
+`google-chrome`/`chromium`/`chromium-browser`/`chrome` on `PATH`,
+`$PLAYWRIGHT_BROWSERS_PATH/chromium-*/chrome-linux64/chrome` (default
+`~/.cache/ms-playwright` under your own `HOME`), or the macOS Chrome app. The
+lookup runs when the module is imported, before the test swaps `HOME`. If
+none is found, the test skips. It takes under 20 seconds.
 
 ## What the rehearsal runs
 
@@ -33,13 +34,16 @@ For each frozen case in `build_manifest()` the harness does this:
    get a snapshot of that database from `factory-dashboard-http.make_server`.
    Case 03 gets a stub that answers 503.
 3. It launches `GeminiTrialRunner` with `LocalProcessTransport`. The brief is
-   the frozen blinded brief (`_blinded_brief`), and the app URL reaches the
-   worker only as `QA_ORIGIN`.
+   the frozen blinded brief (`_blinded_brief`) without the scenario's
+   `passes` line, because that line names the title the grader compares
+   against. The app URL reaches the worker only as `QA_ORIGIN`.
 4. It polls `status` until the attempt ends, then calls `collect`.
 
 The client is a stand-in for the Neon Low client, not `agy`. It reads the
-brief from stdin, runs the brief's fixture reset in its own `$HOME`, opens the
-scenario's page in headless Chromium over CDP, and records:
+brief from stdin and resets a scratch sqlite fixture in its own `$HOME`. That
+fixture holds no dashboard rows: the app under test is the harness's
+snapshot. The client then opens the scenario's page in headless Chromium over
+CDP, and records:
 
 - the navigation, response, request-failure, console and page-error events
 - `.tb-id` and `.tb-title`
@@ -51,8 +55,21 @@ It writes `observations.jsonl`, `ticket-band.json` and
 
 The harness then grades each outcome in the test process with the frozen
 pieces: `_cap_check`, `_browser_failure`, `_collected_blocker` and the
-head-lane decision. It uses the title the worker observed, stages the result
-with `_stage_lane_evidence`, and classifies it with `qa_evidence.collect`.
+head-lane decision. It compares the title the worker observed with the base
+title, which it reads from its own seeded database and never sends to the
+worker. It stages the result with `_stage_lane_evidence` and classifies it
+with `qa_evidence.collect`.
+
+The rehearsal writes two outputs per case, and only the first is evidence:
+
+- `collected-<case>/` is the worker bundle that `collect` writes. Its
+  `result.json` carries the attribution, and its `after-screenshot.png` is the
+  Chromium capture. Check the screenshot and attribution here.
+- `graded-<case>/` is what `_stage_lane_evidence` and `qa_evidence.collect`
+  write. It is synthetic: its `result.json` has no nonce, agent id, provider
+  or origin, and its screenshot is a 1×1 PNG that
+  `scripts/qa_provider_trial.py` generates. Use it only for the lane status
+  and scenario result.
 
 | Case | App | Observed | Lane status | Scenario result | Frozen expectation |
 | --- | --- | --- | --- | --- | --- |
@@ -66,16 +83,20 @@ with `_stage_lane_evidence`, and classifies it with `qa_evidence.collect`.
   and all four listeners are `measured`. On the served app it also reports
   the script and fetch loads. `ticket-band.json` names the Chromium version,
   and the bundle holds a real PNG.
-- **Attributable evidence:** each `result.json` carries its own `run_id`,
-  `nonce`, `agent_id`, `provider`, `origin: rehearsal` and the checkout
-  revision. The worker root is gone after `collect`.
-- **Blinding:** the answer key (`expected_result` and `expected_cause` per
-  case) is a file outside every worker root. Each earlier case's collected
-  and graded evidence is outside too. All of them are passed as
-  `TrialWorkspace.outside`, so the `blinding-violation` preflight runs on
-  every launch. After each run, the test reads every file the worker left and
-  the delivered brief. None holds the answer key or a peer's run id, nonce or
-  agent id.
+- **Attributable evidence:** each worker bundle's `result.json`
+  (`collected-<case>/`) carries its own `run_id`, `nonce`, `agent_id`,
+  `provider`, `origin: rehearsal` and the checkout revision. The worker root
+  is gone after `collect`.
+- **Blinding:** the answer key (the base title, and `expected_result` and
+  `expected_cause` per case) is a file outside every worker root. The base
+  title is also its own outside file. Each earlier case's collected and graded
+  evidence is outside too. All of them are passed as `TrialWorkspace.outside`,
+  so the `blinding-violation` preflight runs on every launch. A launch with
+  the unredacted frozen brief is refused with `blinding-violation`. After each
+  run, the test reads every file the worker left and the delivered brief. None
+  holds the answer key or a peer's run id, nonce or agent id. The base title
+  appears only in case 01's `ticket-band.json` and `stream.jsonl`, where
+  Chromium read it from the page.
 - **Synthetic cannot qualify live:** every outcome fails
   `qa_trial_readiness._check_origin(..., "live")` with
   `simulated_or_unknown_receipt` on `origin` and `env_manifest.origin`, and a
@@ -93,7 +114,15 @@ Preflight refusals (`run_arm` returns them, `launch` raises them as
 | `isolation-missing` | The worker root, home, evidence or brief path is unsafe, overlaps a profile or production state, or the checkout is writable or not at the revision |
 | `blinding-violation` | An `outside` path overlaps the worker root, or the brief or a worker file holds outside content |
 | `fixture-reset-failed` | `reset_fixture` raised |
-| `model-substituted` | The stream's `init` events report a model other than Neon Low |
+
+`model-substituted` is not a preflight refusal, so `launch` succeeds. It is
+reported after the worker runs, when the stream's `init` events name a model
+other than Neon Low, or when an exited worker sent no `init`. `run_arm`
+returns it in `ArmRun.refusals`. `GeminiTrialRunner` reports it in
+`collect(...).attempt.refusals` and in `collect_result(...).refusals`. The
+outcome can still be `completed`, so check `refusals`, not the outcome. A
+worker that is still running when it reports another model is stopped and
+its outcome is `cancelled`.
 
 The runner raises these too: `live-not-authorized`, `invalid-lane-id`,
 `identity-mismatch`, `evidence-root-reused`, and the `RunnerOutage` codes
@@ -136,8 +165,6 @@ record, and removing it is an operator decision.
   close it.
 - Budget and opt-in wiring through `qa_trial_limits` and
   `qa_trial_profiles`.
-- A CI job for the browser test. Adding it to `.github/workflows/browser.yml`
-  is a `hold.paths` change.
 
 ## Out of scope
 

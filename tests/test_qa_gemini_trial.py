@@ -1,13 +1,8 @@
 from __future__ import annotations
 
 import hashlib
-import http.server
-import importlib.util
-import io
-import ipaddress
 import json
 import os
-import re
 import shutil
 import signal
 import sqlite3
@@ -15,29 +10,17 @@ import stat
 import subprocess
 import sys
 import tarfile
-import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
-from contextlib import ExitStack, redirect_stdout, suppress
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from lib import (
-    dashboard_cli,
-    qa_capabilities as caps,
-    qa_env_manifest,
-    qa_evidence,
-    qa_fixture_db,
-    qa_storage,
-    qa_trial_readiness,
-)
+from lib import qa_capabilities as caps, qa_evidence, qa_fixture_db, qa_storage, qa_trial_readiness
 from lib.factory_md import QaConfig, QaLane, QaRunner
 from lib.harnesses.gemini import AUTH_OVERRIDES
-from lib.qa_env_manifest import ClaimRequirement
 from lib.qa_observations import ProbeJob
 from lib.qa_runners import Lane, LaunchFailed, RunnerOutage, registered
 from lib.qa_runners.gemini_trial import (
@@ -55,7 +38,6 @@ from lib.qa_runners.gemini_trial import (
     run_arm,
 )
 from scripts import qa_dashboard_reset, qa_provider_trial
-from scripts.verify_dashboard import SetupError, find_chrome
 
 PYTHON = sys.executable
 GIT = shutil.which("git") or "/usr/bin/git"
@@ -1591,302 +1573,3 @@ def test_neon_3_f1_local_process_stop_retry_after_removal_failure(process_runner
     assert next_id != agent_id
     _wait_for(lambda: runner.status(next_id) == "ended")
     runner.stop(next_id)
-
-
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_TRIAL = qa_provider_trial.build_manifest()
-_TRIAL_REPO, _TRIAL_ISSUE = _TRIAL.assignment.ticket.split("#", 1)
-_DECISIONS = {"verified": ("PASS", "verified"), "failed": ("FAIL", "product-defect"), "inconclusive": (None, "setup-failure")}
-
-_REHEARSAL_CLIENT = r'''
-import json, os, re, sys, time, urllib.error, urllib.request
-from pathlib import Path
-sys.path.insert(0, REPO_ROOT)
-from lib import qa_capabilities as caps, qa_fixture_db
-from scripts import qa_dashboard_reset
-from scripts.verify_dashboard import Chrome
-
-brief = sys.stdin.read()
-job = json.loads(re.search(r"^Probe job: (.+)$", brief, re.M)[1])
-scenario = json.loads(re.search(r"^Assignment: (.+)$", brief, re.M)[1])["scenarios"][0]
-page = re.search(r"Open (/\S+)", scenario["steps"])[1]
-origin = os.environ["QA_ORIGIN"].rstrip("/")
-evidence = Path(os.environ["QA_EVIDENCE_DIR"])
-home = Path(os.environ["HOME"])
-probes = {}
-
-try:
-    with urllib.request.urlopen(origin + "/status.json", timeout=10) as response:
-        doctor = response.status
-except urllib.error.HTTPError as exc:
-    doctor = exc.code
-probes[caps.APP_SERVICES] = (doctor == 200, f"dashboard doctor returned HTTP {doctor}")
-
-env = {"HOME": str(home)}
-handle = qa_dashboard_reset.seed(home / "fixture", job["lane"], job["run_id"], env)
-before = qa_fixture_db.aggregate(handle, env=env)
-qa_dashboard_reset.reset(handle, env)
-data = qa_fixture_db.evidence(handle, before, qa_fixture_db.aggregate(handle, env=env))
-probes[caps.FIXTURES] = (True, "seeded dashboard ticket #4 readable")
-probes[caps.DATASTORE] = (True, "claimed scratch sqlite baseline verified")
-
-
-class Recorder(Chrome):
-    def observe(self, method, params):
-        at_ms = round((time.monotonic() - self.started) * 1000)
-        if method == "Network.requestWillBeSent":
-            self.kinds[params["requestId"]] = (params["request"]["method"], params.get("type", "Other").lower())
-        elif method == "Network.responseReceived":
-            verb, resource = self.kinds.get(params["requestId"], ("GET", params.get("type", "Other").lower()))
-            main = resource == "document" and params["requestId"] == params.get("loaderId")
-            self.observed.append({"kind": "navigation" if main else "response", "method": verb,
-                                  "resource_type": resource, "status": params["response"]["status"], "at_ms": at_ms})
-        elif method == "Network.loadingFailed":
-            verb, resource = self.kinds.get(params["requestId"], ("GET", "other"))
-            self.observed.append({"kind": "requestfailed", "method": verb, "resource_type": resource, "at_ms": at_ms})
-        elif method == "Runtime.consoleAPICalled":
-            self.observed.append({"kind": "console", "level": params["type"], "at_ms": at_ms})
-        elif method == "Log.entryAdded":
-            self.observed.append({"kind": "console", "level": params["entry"]["level"], "at_ms": at_ms})
-        elif method == "Runtime.exceptionThrown":
-            name = params["exceptionDetails"].get("exception", {}).get("className", "Error")
-            self.observed.append({"kind": "pageerror", "name": name, "at_ms": at_ms})
-        super().observe(method, params)
-
-
-browser = Recorder(Path(os.environ["QA_BROWSER"]), home / "chromium-profile", (1440, 900), 20)
-try:
-    browser.kinds, browser.observed, browser.started = {}, [], time.monotonic()
-    browser.open((1440, 900))
-    product = browser.send("Browser.getVersion")["product"]
-    browser.started = time.monotonic()
-    browser.send("Page.navigate", url=origin + page)
-    browser.wait("document.readyState === 'complete' || null", "page load")
-    navigation = next((e["status"] for e in browser.observed if e["kind"] == "navigation"), None)
-    read = "(() => { const e = document.querySelector('section.tb-band %s'); return e && e.textContent.trim(); })()"
-    tb_id = tb_title = None
-    if navigation == 200:
-        tb_title = browser.wait(read % ".tb-title", "ticket band title")
-        tb_id = browser.evaluate(read % ".tb-id")
-    time.sleep(1)
-    browser.evaluate("1")
-    duration_ms = round((time.monotonic() - browser.started) * 1000)
-    (evidence / "after-screenshot.png").write_bytes(browser.screenshot())
-finally:
-    browser.close()
-
-report = {
-    "action": "navigate",
-    "expected": [{"kind": "navigation", "method": "GET", "resource_type": "document", "status": 200}],
-    "observed": browser.observed,
-    "instrumentation": {signal: caps.MEASURED for signal in ("response", "requestfailed", "console", "weberror")},
-    "truncated": False,
-    "duration_ms": duration_ms,
-    "viewport": {"width": 1440, "height": 900},
-}
-probes[caps.BROWSER] = (navigation is not None, f"{product} navigated {page} with HTTP {navigation}")
-band = {"lane": job["lane"], "run_id": job["run_id"], "page": page, "browser": product, "tb_id": tb_id, "tb_title": tb_title}
-(evidence / "ticket-band.json").write_text(json.dumps(band, sort_keys=True) + "\n", encoding="utf-8")
-probes[caps.ARTIFACTS] = (True, "ticket band and screenshot written")
-
-records = [{"kind": "probe", "capability": name, "ok": probes[name][0], "detail": probes[name][1]} for name in job["probes"]]
-records += [{"kind": "data", **data}, {"kind": "browser", **report}, {"kind": "done"}]
-(evidence / "observations.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
-print(json.dumps({"event": "init", "init": {"model": MODEL}}), flush=True)
-print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "lane": job["lane"], "observed": tb_title}}), flush=True)
-'''
-
-
-def _write_rehearsal_client(path: Path) -> Path:
-    path.write_text(
-        f"#!{PYTHON}\nREPO_ROOT = {str(_REPO_ROOT)!r}\nMODEL = {NEON_LOW!r}\n{_REHEARSAL_CLIENT}", encoding="utf-8",
-    )
-    path.chmod(0o755)
-    return path
-
-
-def _load_dashboard_http():
-    path = _REPO_ROOT / "deploy" / "factory-dashboard-http.py"
-    spec = importlib.util.spec_from_file_location("gemini_trial_dashboard_http", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-class _Unavailable(http.server.BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        self.send_response(503)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"service unavailable\n")
-
-    def log_message(self, *args: object) -> None:
-        pass
-
-
-def _serve_case(stack: ExitStack, http_module, case: qa_provider_trial.TrialCase, root: Path, lane: str, run_id: str,
-                env: dict[str, str]) -> tuple[str, str]:
-    handle = qa_dashboard_reset.seed(root / "db", lane, run_id, env)
-    base_title = qa_dashboard_reset._title(handle, _TRIAL_REPO)
-    if case.title_override is not None:
-        with qa_fixture_db.open_readwrite(handle, env=env) as conn, conn:
-            conn.execute(
-                "UPDATE feeder_items SET title = ? WHERE repo = ? AND issue = ?",
-                (case.title_override, _TRIAL_REPO.lower(), _TRIAL_ISSUE),
-            )
-    if case.doctor_status == 200:
-        site = root / "site"
-        with redirect_stdout(io.StringIO()):
-            argv = ["snapshot", "--db", str(handle.db), "--out", str(site), "--evals-dir", str(root / "evals")]
-            assert dashboard_cli.main(argv) == 0
-        loopback = frozenset({ipaddress.IPv4Address("127.0.0.1")})
-        actions = http_module.ActionsConfig(
-            client_id="Ov23liQALANE", approver="qa", clients=loopback,
-            api_base="http://127.0.0.1:9", web_base="http://127.0.0.1:9",
-        )
-        server = http_module.make_server("127.0.0.1", 0, site, actions)
-    else:
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Unavailable)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    stack.callback(server.server_close)
-    stack.callback(server.shutdown)
-    return f"http://127.0.0.1:{server.server_address[1]}/", base_title
-
-
-def _grade(outcome: ArmOutcome, job: ProbeJob, base_title: str, doctor_status: int, evidence_root: Path) -> dict[str, object]:
-    observations = outcome.observations
-    band = json.loads((outcome.evidence_dir / "ticket-band.json").read_text(encoding="utf-8"))
-    claims = (ClaimRequirement(_TRIAL.assignment.scenarios[0].id, qa_provider_trial.CAPABILITIES),)
-    env_manifest = qa_env_manifest.build_manifest(job, observations, claims, origin="rehearsal")
-    blocker = qa_provider_trial._collected_blocker(
-        observations,
-        env_manifest,
-        boot_check=qa_provider_trial._cap_check(observations, caps.APP_SERVICES, "boot unverified"),
-        fixture_check=qa_provider_trial._cap_check(observations, caps.FIXTURES, "fixture unverified"),
-        artifacts_check=qa_provider_trial._cap_check(observations, caps.ARTIFACTS, "artifacts unverified"),
-        browser_issue=qa_provider_trial._browser_failure(observations),
-        doctor_status=doctor_status,
-        observed_title=band["tb_title"],
-    )
-    if blocker is not None:
-        word, status, cause, observed = "inconclusive", "BLOCKED", None, blocker
-    elif band["tb_title"] == base_title:
-        word, status, cause, observed = "verified", "PASS", None, f"ticket title matched {band['tb_title']}"
-    else:
-        word, status, cause = "failed", "ISSUES", "product"
-        observed = f"ticket title showed {band['tb_title']} instead of {base_title}"
-    storage = qa_provider_trial._MemoryStorage()
-    qa_provider_trial._stage_lane_evidence(
-        storage, repo=_TRIAL_REPO, run_id=outcome.run_id, lane_no=1, kind="head",
-        commit=_TRIAL.assignment.revision, base_commit=_TRIAL.assignment.base_commit,
-        scenario_id=_TRIAL.assignment.scenarios[0].id, scenario_result=word, lane_status=status,
-        observed=observed, browser_report=observations.browser[0], cause=cause,
-    )
-    collected = qa_evidence.collect(
-        outcome.run_id, 1, storage=storage, repo=_TRIAL_REPO, ticket=f"{_TRIAL_ISSUE}-rehearsal", root=evidence_root,
-    )
-    return {"word": word, "status": status, "observed": observed, "band": band, "collected": collected}
-
-
-def _worker_files(root: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
-
-
-@pytest.mark.browser
-def test_neon_3_browser_rehearsal_distinct_outcomes_and_blinding(trial_env: dict[str, object]) -> None:
-    try:
-        chrome = find_chrome(None)
-    except SetupError:
-        pytest.skip("no Chrome or Chromium for the real-browser rehearsal")
-    tmp_path: Path = trial_env["tmp_path"]
-    answer_key = tmp_path / "answer-key.json"
-    answer_key.write_text(json.dumps({
-        case.case_id: {"kind": case.kind, "expected_result": case.expected_result, "expected_cause": case.expected_cause}
-        for case in _TRIAL.cases
-    }, sort_keys=True), encoding="utf-8")
-    qa = qa_provider_trial._qa_config_for(_TRIAL)
-    probes = tuple(name for name, needed in caps.describe(qa, browser=True).items() if needed)
-    payload = _TRIAL.blinded_case_payload()
-    client = _write_rehearsal_client(tmp_path / "rehearsal-agy")
-    http_module = _load_dashboard_http()
-    workspaces: dict[str, TrialWorkspace] = {}
-    runner = GeminiTrialRunner(
-        lambda lane: workspaces[lane.lane_id], LocalProcessTransport(), tmp_path / "attempts",
-        timeout_seconds=90, environ=trial_env["caller_env"],
-    )
-    outside: list[Path] = [answer_key]
-    results: dict[str, tuple[ArmOutcome, dict[str, object], str, dict[str, bytes]]] = {}
-
-    for case in _TRIAL.cases:
-        lane_id, run_id = f"trial-{case.case_id}-gemini-trial", f"run-{case.case_id}-gemini-trial"
-        with ExitStack() as stack:
-            origin, base_title = _serve_case(
-                stack, http_module, case, tmp_path / f"app-{case.case_id}", lane_id, run_id, trial_env["fixture_env"],
-            )
-            ws = replace(
-                trial_env["ws"], worker_root=tmp_path / f"worker-{case.case_id}", client=client, browser=chrome,
-                origin=origin, outside=tuple(outside),
-            )
-            workspaces[lane_id] = ws
-            job = ProbeJob(lane=lane_id, run_id=run_id, runner="local-docker", probes=probes)
-            brief = qa_provider_trial._blinded_brief("gemini-trial", job, payload)
-            launched = runner.launch(replace(_lane(), lane_id=lane_id, brief=brief))
-            _wait_for(lambda: runner.status(launched.agent_id) == "ended", timeout=90)
-            worker_files = _worker_files(ws.worker_root)
-            doctor_status = 503
-            with suppress(urllib.error.HTTPError), urllib.request.urlopen(origin + "status.json", timeout=10) as response:
-                doctor_status = response.status
-            out_dir = tmp_path / f"collected-{case.case_id}"
-            outcome = runner.collect(launched.agent_id, qa=qa, run_id=run_id, lane_no=1, out_dir=out_dir)
-        graded = _grade(outcome, job, base_title, doctor_status, tmp_path / f"graded-{case.case_id}")
-        results[case.case_id] = (outcome, graded, brief, worker_files)
-        outside += [out_dir, tmp_path / f"graded-{case.case_id}"]
-
-    for case in _TRIAL.cases:
-        outcome, graded, brief, worker_files = results[case.case_id]
-        assert _DECISIONS[graded["word"]] == (case.expected_result, case.expected_cause), (case.case_id, graded["observed"])
-        assert graded["collected"]["status"] == graded["status"]
-        assert graded["collected"]["scenarios"][0]["result"] == graded["word"]
-
-        result_doc = json.loads(outcome.result_path.read_text(encoding="utf-8"))
-        attribution = (result_doc["run_id"], result_doc["nonce"], result_doc["agent_id"])
-        assert attribution == (outcome.run_id, outcome.nonce, outcome.agent_id)
-        assert result_doc["origin"] == outcome.origin == "rehearsal"
-        attempt = outcome.attempt
-        assert (attempt.outcome, attempt.returncode, attempt.reported_model) == ("completed", 0, NEON_LOW)
-        assert outcome.attempt.torn_down and not workspaces[outcome.lane_id].worker_root.exists()
-        assert {a["path"] for a in result_doc["artifacts"]} == {
-            "after-screenshot.png", "observations.jsonl", "stream.jsonl", "ticket-band.json",
-        }
-        assert (outcome.evidence_dir / "after-screenshot.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-        assert re.fullmatch(r"(Headless)?Chrome/[0-9.]+", graded["band"]["browser"])
-
-        report = outcome.observations.browser[0]
-        assert set(report["instrumentation"].values()) == {caps.MEASURED}
-        navigations = [e for e in report["observed"] if e["kind"] == "navigation"]
-        assert [(e["method"], e["resource_type"], e["status"]) for e in navigations] == [("GET", "document", case.doctor_status)]
-        loaded = {e["resource_type"] for e in report["observed"] if e["kind"] == "response" and e.get("status") == 200}
-        assert ({"script", "fetch"} <= loaded) is (case.doctor_status == 200)
-
-        refusals = {(r.code, r.field) for r in qa_trial_readiness._check_origin(outcome, "gemini-trial", "live")}
-        assert {("simulated_or_unknown_receipt", "origin"), ("simulated_or_unknown_receipt", "env_manifest.origin")} <= refusals
-
-        peers = [results[other.case_id][0] for other in _TRIAL.cases if other is not case]
-        needles = [answer_key.read_bytes(), *(
-            value.encode() for peer in peers for value in (peer.run_id, peer.nonce, peer.agent_id)
-        )]
-        for content in (brief.encode(), *worker_files.values()):
-            assert not any(needle in content for needle in needles)
-        assert "expected_result" not in brief and "expected_cause" not in brief
-
-    assert results["01"][1]["observed"] == "ticket title matched Show the live run on the ticket page"
-    assert results["02"][1]["band"]["tb_title"] == "Publish QA evidence for each lane"
-    assert "HTTP 503" in results["03"][1]["observed"]
-    assert len({results[c.case_id][1]["status"] for c in _TRIAL.cases}) == 3
-    assert len({results[c.case_id][0].nonce for c in _TRIAL.cases}) == 3
-
-    with pytest.raises(LaunchFailed, match="live-not-authorized"):
-        GeminiTrialRunner(
-            lambda lane: workspaces[lane.lane_id], LocalProcessTransport(), tmp_path / "attempts",
-            environ=trial_env["caller_env"], live=True,
-        ).launch(replace(_lane(), lane_id="qa-live-check"))
