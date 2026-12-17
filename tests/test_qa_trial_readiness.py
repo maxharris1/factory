@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import math
@@ -10,6 +11,7 @@ import urllib.request
 from collections import defaultdict
 from dataclasses import replace
 from collections.abc import Mapping
+from importlib.util import resolve_name
 from operator import attrgetter
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -2905,3 +2907,146 @@ def test_render_readiness_handles_missing_refusal_attribute(name: str) -> None:
         "unknown_provider" if name == "provider" else CLAUDE,
     )
     assert _assert_safe_render(out)["refusals"] == [dataclasses.asdict(expected)]
+
+
+ROOT = Path(__file__).resolve().parents[1]
+READINESS_MODULE = ROOT / "lib/qa_trial_readiness.py"
+AUTHORITY_FIELDS = {"pair_enabled", "launch_allowed", "gate_effect", "default_launches"}
+
+
+def _imports(tree: ast.Module, path: Path) -> set[str]:
+    package = ".".join(path.parent.relative_to(ROOT).parts)
+    imports = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            imports.add(module)
+            imports.update(f"{module}.{alias.name}" for alias in node.names)
+    return imports
+
+
+def test_readiness_module_import_boundary() -> None:
+    forbidden = {
+        "lib.dispatcher", "lib.dispatch", "lib.qa_cloud", "lib.qa_runners", "lib.qa_provider_eval",
+        "lib.qa_trial_profiles", "lib.qa_mixed_policy", "lib.waiter", "lib.job_run", "lib.rule_engine",
+    }
+    for name in forbidden:
+        path = ROOT.joinpath(*name.split("."))
+        assert path.with_suffix(".py").is_file() or (path / "__init__.py").is_file(), name
+
+    imported = _imports(ast.parse(READINESS_MODULE.read_text()), READINESS_MODULE)
+    for name in forbidden | {"subprocess"}:
+        assert not {item for item in imported if item == name or item.startswith(name + ".")}
+
+
+def test_no_production_code_grants_readiness_authority() -> None:
+    violations = []
+    checked_fields = set()
+    for path in [*(ROOT / "lib").rglob("*.py"), *(ROOT / "scripts").rglob("*.py")]:
+        source = path.read_text()
+        if "qa_trial_readiness" not in source and "PairReadinessReport" not in source:
+            continue
+        tree = ast.parse(source, filename=str(path))
+        uses_readiness = path == READINESS_MODULE or "lib.qa_trial_readiness" in _imports(tree, path)
+        validator = set()
+        if path == READINESS_MODULE:
+            for function in tree.body:
+                if isinstance(function, ast.FunctionDef) and function.name == "_consistent_report":
+                    for statement in function.body:
+                        validator.update(ast.walk(statement))
+
+        aliases = {node.asname: node.name for node in ast.walk(tree) if isinstance(node, ast.alias) and node.asname}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and uses_readiness and node.attr in AUTHORITY_FIELDS:
+                if node in validator and isinstance(node.ctx, ast.Load):
+                    checked_fields.add(node.attr)
+                else:
+                    violations.append((path.relative_to(ROOT), node.lineno, node.attr))
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                name = aliases.get(node.func.id, node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+            else:
+                continue
+            if name == "PairReadinessReport" or (uses_readiness and name == "replace"):
+                for keyword in node.keywords:
+                    if keyword.arg in AUTHORITY_FIELDS:
+                        violations.append((path.relative_to(ROOT), node.lineno, keyword.arg))
+            if uses_readiness and name in {"setattr", "__setattr__"} and len(node.args) >= 2:
+                field = node.args[1]
+                if isinstance(field, ast.Constant) and field.value in AUTHORITY_FIELDS:
+                    violations.append((path.relative_to(ROOT), node.lineno, field.value))
+
+    assert checked_fields == AUTHORITY_FIELDS
+    assert not violations
+
+
+def test_demonstrated_pair_renders_ready_without_authority(tmp_path: Path) -> None:
+    receipts, _ = _demonstrate_pair(tmp_path)
+    roots = [
+        getattr(arm.paths, field)
+        for arm in receipts.values()
+        for field in ("workspace_root", "datastore_root", "evidence_root")
+    ]
+    forbidden = [*PROVIDERS, *roots]
+    inboxes: dict[str, list[str]] = {provider: [] for provider in PROVIDERS}
+    for provider, arm in receipts.items():
+        payload = readiness.blinded_arm_payload(arm, forbidden_values=forbidden)
+        validated = readiness.assert_blinded_payload(payload, forbidden_values=forbidden, provider=provider)
+        inboxes[provider].append(_canonical_json(validated))
+
+    (delivered,) = inboxes[CLAUDE]
+    assert redact(delivered) == delivered
+    assert inboxes[CURSOR] == [delivered]
+    for private in (*forbidden, str(tmp_path), "env_manifest", "recorded_at"):
+        assert private not in delivered
+
+    fixture = readiness.render_readiness(check(receipts, target="fixture"))
+    live = readiness.render_readiness(check(receipts))
+    for out in (fixture, live):
+        for private in (str(tmp_path), *roots, DEMO_REVISION, DEMO_FIXTURE_DIGEST):
+            assert private not in out
+
+    shared = {
+        "providers": list(PROVIDERS),
+        "live_qualified": False,
+        "pair_enabled": False,
+        "launch_allowed": False,
+        "gate_effect": "none",
+        "default_launches": 0,
+    }
+    assignment = json.loads(delivered)
+    rendered = _assert_safe_render(fixture)
+    assert rendered["revision"] == assignment["revision"]
+    assert rendered["fixture_digest"] == assignment["fixture_digest"]
+    assert rendered == {
+        **shared,
+        "target": "fixture",
+        "capable": True,
+        "revision": bytes.fromhex(DEMO_REVISION).hex(":", 4),
+        "fixture_digest": bytes.fromhex(DEMO_FIXTURE_DIGEST).hex(":", 8),
+        "refusals": [],
+    }
+    assert _assert_safe_render(live) == {
+        **shared,
+        "target": "live",
+        "capable": False,
+        "revision": None,
+        "fixture_digest": None,
+        "refusals": [
+            dataclasses.asdict(refusal(SIMULATED, field, provider))
+            for provider in PROVIDERS
+            for field in ("origin", "env_manifest.origin")
+        ],
+    }
+
+
+def test_readiness_doc_lists_every_refusal_code() -> None:
+    doc = (ROOT / "docs/architecture/qa-trial-readiness.md").read_text()
+    names = {"render_readiness", "check_pair_readiness", "blinded_arm_payload", "assert_blinded_payload"}
+    for name in readiness.REFUSAL_CODES | names | AUTHORITY_FIELDS:
+        assert f"`{name}`" in doc
