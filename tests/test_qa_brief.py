@@ -937,6 +937,46 @@ def test_startup_receipts_follow_a_finite_boot_to_doctor(tmp_path: Path) -> None
     assert not (root / "swarm" / "worker-1").exists()
 
 
+@contextmanager
+def _v4_stranger() -> Iterator[int]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Stranger)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_occupied_port_posts_one_refused_boot_receipt(tmp_path: Path) -> None:
+    clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
+    counter = tmp_path / "boots"
+    with _v4_stranger() as port:
+        url = f"http://127.0.0.1:{port}/"
+        facts = _with_startup(commit=sha, verify=None, lane_config=replace(
+            QA_FACTS.lane_config, boot=f"echo booted >> {counter}; echo ready", doctor=(), recover=None, base_url=url,
+        ))
+        brief = render_qa_brief(facts, "claude-cloud")
+        paths = {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm", WORKTREE: tmp_path / "wt"}
+        env = recording_env(tmp_path)
+        exact = run_brief_block(brief, "Exact commit", clone, paths, env=env)
+        assert exact.returncode == 0, exact.stderr
+        boot = run_brief_block(brief, "Boot", tmp_path / "wt", paths, env=env)
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert response.status == 200
+
+    assert boot.returncode == 1
+    assert boot.stderr == f"something this lane did not start already answers at {url}\n"
+    assert not counter.exists() and not (tmp_path / "swarm" / "startup-1" / "owner").exists()
+    assert (tmp_path / "posted").read_text().splitlines() == ["checkout-start", "checkout", "boot"]
+    posted = (tmp_path / "posted.boot.json").read_bytes()
+    assert len(posted) <= STARTUP_RECEIPT_CAP
+    assert json.loads(posted) == {
+        "schema": 1, "run_id": facts.run_id, "lane": facts.lane, "attempt": 1, "commit": sha,
+        "phase": "boot", "outcome": "refused",
+    }
+
+
 def test_failed_receipt_posts_never_stop_the_lane(tmp_path: Path) -> None:
     facts, sha, proc, root = _run_startup(tmp_path, fail=True)
 
@@ -949,6 +989,67 @@ def test_failed_receipt_posts_never_stop_the_lane(tmp_path: Path) -> None:
     for line in lines:
         words = shlex.split(line)
         assert words[words.index("--max-time") + 1] == "10" and words[-2:] == ["||", "true"]
+
+    refused_root = tmp_path / "refused"
+    (refused_root / "wt").mkdir(parents=True)
+    with _v4_stranger() as port:
+        url = f"http://127.0.0.1:{port}/"
+        refused_facts = _with_startup(verify=None, lane_config=replace(
+            QA_FACTS.lane_config, boot=f"echo booted >> {refused_root / 'boots'}", doctor=(), recover=None,
+            base_url=url,
+        ))
+        refused_brief = render_qa_brief(refused_facts, "claude-cloud")
+        refused_proc = run_brief_block(
+            refused_brief, "Boot", refused_root / "wt", {f"/tmp/swarm-{refused_facts.pr}": refused_root / "swarm"},
+            env=recording_env(refused_root, fail=True),
+        )
+    assert refused_proc.returncode == 1
+    assert refused_proc.stderr == f"something this lane did not start already answers at {url}\n"
+    assert not (refused_root / "boots").exists() and not (refused_root / "swarm" / "startup-1" / "owner").exists()
+    refused_lines = [line for line in refused_brief.splitlines() if "--max-time 10" in line]
+    assert len(refused_lines) == len(STARTUP_PHASES)
+    for line in refused_lines:
+        words = shlex.split(line)
+        assert words[words.index("--max-time") + 1] == "10" and words[-2:] == ["||", "true"]
+
+
+def test_refusal_receipt_is_redacted(tmp_path: Path) -> None:
+    with _v4_stranger() as port:
+        url = f"http://127.0.0.1:{port}/secret-path"
+        facts = _with_startup(verify=None, lane_config=replace(
+            QA_FACTS.lane_config, boot="echo secret-boot-output", doctor=(), recover=None, base_url=url,
+        ))
+        briefs = {runner: render_qa_brief(facts, runner) for runner in ("claude-cloud", "cursor-cloud")}
+        assert briefs["claude-cloud"] == briefs["cursor-cloud"]
+        boot_block = brief_block(briefs["claude-cloud"], "Boot")
+        (tmp_path / "wt").mkdir()
+        proc = run_script(
+            boot_block, tmp_path / "wt", {f"/tmp/swarm-{facts.pr}": tmp_path / "swarm"}, env=recording_env(tmp_path),
+        )
+
+    assert proc.returncode == 1
+    raw = (tmp_path / "posted.boot.json").read_bytes()
+    assert len(raw) <= STARTUP_RECEIPT_CAP
+    payload = json.loads(raw)
+    assert set(payload) == {"schema", "run_id", "lane", "attempt", "commit", "phase", "outcome"}
+    assert payload["phase"] == "boot" and payload["outcome"] == "refused"
+    text = raw.decode()
+    for leaked in (str(port), url, "127.0.0.1", "secret-path", "secret-boot-output", "boot.log", "owner", "$S"):
+        assert leaked not in text
+
+    fn_match = re.search(r"boot_receipt\(\) \{\n(.*?)\n\}", boot_block, re.S)
+    assert fn_match is not None
+    assert "; boot_receipt refused; exit 1;" in boot_block
+    for leaked in (str(port), url, "127.0.0.1", "secret-path", "secret-boot-output", "boot.log", "$S", "$P", "$$"):
+        assert leaked not in fn_match.group(1)
+
+    for runner in ("claude-cloud", "cursor-cloud"):
+        unsigned = render_qa_brief(QA_FACTS, runner)
+        assert "boot_receipt" not in brief_block(unsigned, "Boot")
+        assert "boot.json" not in unsigned
+
+    with pytest.raises(BriefError):
+        render_qa_brief(_with_startup(attempt=10**450), "claude-cloud")
 
 
 def test_boot_that_never_answers_is_stopped_after_the_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
