@@ -67,7 +67,8 @@ from lib.qa_evidence import (
 )
 from lib.qa_lane_progress import (
     BRIEF_REFUSED, POLL_MISSED, Attempt, ClosingStatus, FinalOutcome, LaneProgress, LaunchFailureClass, Milestone,
-    ObservationRecord, ProgressRecorder, ProviderState, ReadTally, StopReply, diagnose, provider_state,
+    ObservationRecord, ProgressRecorder, ProviderState, ReadTally, StopReply, diagnose, last_evidence_at,
+    provider_state, start_class,
 )
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
@@ -1781,6 +1782,8 @@ class QaWorker:
             f"{name}={value:.1f}s" if isinstance(value, float) else f"{name}={value}"
             for name, value in diagnosis.intervals.items()
         )
+        evidence = last_evidence_at(progress)
+        intervals += f" start={start_class(progress)} last_evidence={'unknown' if evidence is None else _utc(evidence)}"
         if row.lane_id in self._startup:
             intervals += f" startup={self._startup[row.lane_id]}"
         self.log(

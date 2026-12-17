@@ -21,6 +21,7 @@ from lib.qa_lane_diagnosis import (
     ALL_INTERVALS,
     DEFAULT_REQUIRED_CHECKS,
     SPACING_OUTCOMES,
+    AttemptStart,
     AttemptStopReply,
     RecoveryCase,
     SpacingOutcomes,
@@ -48,7 +49,20 @@ from lib.qa_lane_progress import (
     StopReplyClass,
 )
 from lib.qa_recovery import QaFailure
+from lib.qa_run_detail import read_qa_run_detail
 from scripts import qa_lane_health
+from tests.test_qa_cloud import (
+    HEAD_A,
+    REPO as CLOUD_REPO,
+    Lab,
+    LaneRow,
+    _heartbeat_body,
+    _heartbeat_key,
+    _heartbeat_lab,
+    _private_poll,
+    _time_out,
+    replay_root,
+)
 from tests.test_qa_lane_progress import (
     REPO as LAB_REPO,
     _CrashOnStopReplyRecorder,
@@ -3452,3 +3466,122 @@ def test_launch_failure_breakdown_by_phase_and_class():
     assert "possibly-submitted=1" in render_text(report)
     assert "arbitrary-private-text" not in render_text(report) + json.dumps(report_to_dict(report))
     assert report == build_diagnosis(reversed(observations), reversed(progress), repo=REPO, since=SINCE, until=UNTIL)
+
+
+def _stalled_claude_cloud_lane(
+    tmp_path: Path, replay_root: Path, beats: tuple[tuple[int, str], ...] = (), provider: str | None = None,
+    *, later: tuple[tuple[int, str], ...] = (),
+) -> tuple[Lab, LaneRow]:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root, provider=provider)
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+            " VALUES (?, ?, '784', ?, 1, 'full', ?, 'primary', ?, 'running', ?)",
+            (row.run_id, CLOUD_REPO, HEAD_A, row.runner, row.job_id, row.started_at),
+        )
+    t = int(row.started_at)
+    if beats:
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, *(f"{t + at} {entry}" for at, entry in beats))
+    if later:
+        _private_poll(lab, row.started_at + 60)
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, *(f"{t + at} {entry}" for at, entry in later))
+    _time_out(lab, row)
+    return lab, row
+
+
+def _lab_report(lab: Lab, row: LaneRow, until: float | None = None):
+    db = lab.run.queue.path
+    cutoff = datetime.fromtimestamp(lab.run.now[0] if until is None else until, timezone.utc)
+    return build_diagnosis(
+        load_observations_from_db(db, repo=CLOUD_REPO, until=cutoff), load_progress(db.parent / "qa-progress"),
+        repo=CLOUD_REPO, since=datetime.fromtimestamp(row.started_at - 60, timezone.utc), until=cutoff,
+    )
+
+
+_STALLED_STARTS = {
+    "start-unconfirmed": ((), None),
+    "started-then-stalled": (((5, "started"), (6, "checkout-start denied")), None),
+    "never-started": ((), "not-started"),
+}
+
+
+@pytest.mark.parametrize("expected", list(_STALLED_STARTS))
+def test_stall_line_and_offline_attempt_show_start_class(tmp_path: Path, replay_root: Path, expected: str) -> None:
+    beats, provider = _STALLED_STARTS[expected]
+    lab, row = _stalled_claude_cloud_lane(tmp_path, replay_root, beats, provider)
+    last = _iso_utc_epoch(int(row.started_at) + 6) if beats else None
+    shown = last or "unknown"
+
+    stalls = [line for line in lab.logs if "stalled at" in line]
+    assert stalls and all(
+        line.startswith(f"qa lane 1 of {row.run_id} attempt 1: stalled at accepted-without-checkpoint; ")
+        and f" start={expected} last_evidence={shown}" in line
+        for line in stalls
+    )
+
+    report = _lab_report(lab, row)
+    claude = report.runners["claude-cloud"]
+    assert claude.attempt_starts == (AttemptStart(1, "accepted-without-checkpoint", expected, last),)
+    assert (
+        f"    start: attempt=1 class={expected} last_evidence_at={shown} stage=accepted-without-checkpoint"
+    ) in render_text(report).splitlines()
+    assert report_to_dict(report)["runners"]["claude-cloud"]["attempt_starts"] == [
+        {"attempt": 1, "stage": "accepted-without-checkpoint", "start_class": expected, "last_evidence_at": last}
+    ]
+
+
+@pytest.mark.parametrize("cut,expected,last", [
+    (5, "start-unconfirmed", None),
+    (7, "started-then-stalled", 6),
+])
+def test_offline_start_ignores_facts_after_the_cutoff(
+    tmp_path: Path, replay_root: Path, cut: int, expected: str, last: int | None,
+) -> None:
+    beats = ((5, "started"), (6, "checkout-start denied"))
+    lab, row = _stalled_claude_cloud_lane(tmp_path, replay_root, beats, "not-started")
+    t = int(row.started_at)
+
+    [start] = _lab_report(lab, row, until=t + cut).runners["claude-cloud"].attempt_starts
+
+    assert (start.start_class, start.last_evidence_at) == (
+        expected, None if last is None else _iso_utc_epoch(t + last)
+    )
+
+
+def test_start_facts_stay_out_of_records_logs_diagnosis_and_dashboard(tmp_path: Path, replay_root: Path) -> None:
+    session, token = "session_qa_canary_77", "sk-ant-canary-token-77"
+    link, path, text = "https://private.invalid/canary-77", "/home/qa/canary-77/session.json", "free-session-text-77"
+    later = (
+        (70, "started"), (71, f"boot ok {token}"), (72, f"{link} ok"), (73, f"{session} started"),
+        (74, f"checkout {path}"), (75, text), (76, "checkout-start denied"),
+    )
+    beats = ((5, "started"), (6, "checkout-start denied"))
+    lab, row = _stalled_claude_cloud_lane(tmp_path, replay_root, beats, f"not-started {session}", later=later)
+
+    assert any(" start=started-then-stalled last_evidence=" in line for line in lab.logs)
+    report = _lab_report(lab, row)
+    db = lab.run.queue.path
+    dashboard_run = "0123456789abcdef" * 2
+    with sqlite3.connect(db) as connection:
+        for table in ("qa_runs", "qa_lanes"):
+            connection.execute(f"UPDATE {table} SET run_id = ? WHERE run_id = ?", (dashboard_run, row.run_id))
+        connection.row_factory = sqlite3.Row
+        detail = read_qa_run_detail(connection, dashboard_run, evidence_root=lab.root)
+    assert detail is not None and len(detail["lanes"]) == 1
+    records = [
+        item.read_text(errors="replace")
+        for root in (db.parent / "qa-progress", replay_root)
+        for item in sorted(root.rglob("*"))
+        if item.is_file()
+    ]
+    assert records
+    surfaces = {
+        "records": "\n".join(records),
+        "logs": "\n".join(lab.logs),
+        "text": render_text(report),
+        "json": json.dumps(report_to_dict(report)),
+        "dashboard": json.dumps(detail, default=str),
+    }
+    for name, surface in surfaces.items():
+        for canary in (session, token, link, "private.invalid", path, "canary-77", text):
+            assert canary not in surface, f"{canary!r} leaked into {name}"
