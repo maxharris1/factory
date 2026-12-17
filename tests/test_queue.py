@@ -295,6 +295,30 @@ def test_queue_refuses_invalid_jobs(tmp_path: Path, invalid: JobRequest) -> None
         queue.enqueue(invalid, dedupe_key="invalid")
 
 
+@pytest.mark.parametrize(
+    "action,attempt,recovery,accepted",
+    [
+        ("qa", 3, True, True),
+        ("qa", 3, False, False),
+        ("build", 3, True, False),
+        ("qa", 4, True, False),
+        ("qa", 0, True, False),
+    ],
+)
+def test_queue_allows_attempt_3_only_for_a_qa_recovery(
+    tmp_path: Path, action: str, attempt: int, recovery: bool, accepted: bool
+) -> None:
+    queue = make_queue(tmp_path / "queue.sqlite3", [10.0])
+    job_request = request(action=action, recipient="qa" if action == "qa" else "claude", attempt=attempt)
+    with queue.connect() as connection:
+        if accepted:
+            job = queue.enqueue_in_transaction(connection, job_request, dedupe_key="recover", recovery=recovery)
+            assert job.request.attempt == attempt
+        else:
+            with pytest.raises(QueueError):
+                queue.enqueue_in_transaction(connection, job_request, dedupe_key="recover", recovery=recovery)
+
+
 def test_concurrent_claim_dispatches_one_job_once(tmp_path: Path) -> None:
     path = tmp_path / "queue.sqlite3"
     now = [10.0]

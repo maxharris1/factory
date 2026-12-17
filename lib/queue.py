@@ -347,8 +347,9 @@ class SQLiteJobQueue:
         request: JobRequest,
         *,
         dedupe_key: str,
+        recovery: bool = False,
     ) -> Job:
-        _validate_request(request)
+        _validate_request(request, recovery=recovery)
         if not dedupe_key:
             raise QueueError("dedupe_key must not be empty")
         job_id = uuid.uuid4().hex
@@ -1682,7 +1683,11 @@ def _has_table(connection: sqlite3.Connection, name: str) -> bool:
     )
 
 
-def _validate_request(request: JobRequest) -> None:
+JOB_ATTEMPTS = (1, 2)
+QA_RECOVERY_ATTEMPT = 3
+
+
+def _validate_request(request: JobRequest, *, recovery: bool = False) -> None:
     if not request.repo or not request.ticket_id or not request.source_comment_id:
         raise QueueError("repo, ticket_id and source_comment_id must not be empty")
     if request.action not in ACTIONS:
@@ -1693,8 +1698,9 @@ def _validate_request(request: JobRequest) -> None:
         raise QueueError("timeout_seconds must be positive")
     if request.generation < 1:
         raise QueueError("generation must be positive")
-    if request.attempt not in (1, 2):
-        raise QueueError("attempt must be 1 or 2")
+    allowed = (*JOB_ATTEMPTS, QA_RECOVERY_ATTEMPT) if recovery and request.action == "qa" else JOB_ATTEMPTS
+    if request.attempt not in allowed:
+        raise QueueError(f"attempt must be one of {allowed}")
 
 
 # QA dispatch stores qa.timeout_minutes * 60, which factory.md bounds to 5..120 minutes.

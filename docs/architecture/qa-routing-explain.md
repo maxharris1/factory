@@ -119,10 +119,13 @@ A refusal queues no QA work. Check the recorded outcome before acting.
 | `rejected-recovery-no-proof` | Lane records or matching progress are missing. |
 | `rejected-recovery-not-refused` | Evidence conflicts, submission is possible, the job moved or requeued, or the result shows another failure such as a timeout or product finding. |
 | `rejected-recovery-ineligible` | Allocation, a saved assignment, a shootout, incompatible runners or environments, an unchanged primary or inconsistent lane bases prevent a switch. |
+| `rejected-recovery-spent` | This head already had its one recovery, or the failed run is at attempt 3. |
 | `rejected-retry-job-active` | Work is queued, running or still releasing its slot. |
 | `rejected-retry-stopped` | The request predates an approver stop. |
 
 Ordinary **Re-run QA** on this head keeps Claude even after the order changes.
+It stops at attempt 2 with `rejected-retry-attempt-limit`. After two Claude
+refusals, the recovery names the attempt-2 run and Cursor runs as attempt 3.
 An `answers` comment can resume a paused environment failure at `waiting-max`.
 It cannot resume this hold. A fresh head uses normal runner selection.
 
