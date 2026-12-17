@@ -1,4 +1,6 @@
+import hashlib
 import json
+import stat
 import subprocess
 from dataclasses import replace
 from decimal import Decimal
@@ -9,17 +11,20 @@ import pytest
 
 from lib.qa_browser_evidence import sanitize_report
 from lib.qa_capabilities import MEASURED, UNAVAILABLE
-from lib.qa_hosted_pair import HostedPairArms, PairArm, claude_collector, cursor_collector
+from lib.qa_hosted_pair import HostedPairArms, LiveMeter, PairArm, PairRecord, claude_collector, cursor_collector
 from lib.qa_runners import AccountTarget, LaunchError
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner, claude_probe_job
 from lib.qa_runners.cursor_cloud import OBSERVATION_PREFIX, cursor_probe_job
-from lib.qa_trial_limits import StopReason, TrialTarget
+from lib.qa_trial_limits import MeterObservation, StopReason, TrialLedger, TrialTarget, safe_summary, validate_preflight
 from lib.qa_trial_profiles import ProfileRequest, bind_profile, claude_capabilities, cursor_capabilities
 from lib.qa_trial_profiles import environment_fingerprint
-from lib.qa_trial_readiness import REQUIRED_BROWSER_SIGNALS, blinded_arm_payload
-from scripts.qa_trial_preflight import ArmObservation, _canonical
+from lib.qa_trial_readiness import REQUIRED_BROWSER_SIGNALS, _PRIVATE_PATH, _UNGROUPED_HEX, blinded_arm_payload
+from lib.redact import redact
+from lib.usage_readings import CURSOR_UNOFFICIAL, LIVE, SOURCES, Reading
+from scripts.qa_trial_preflight import ArmDisposition, ArmObservation, PairLaunch, _canonical
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 from tests.test_qa_observations import _qa
+from tests.test_qa_trial_limits import FakeLauncher, good_auth
 from tests.test_qa_trial_profiles import CLAUDE_MODELS_REPLY, CURSOR_MODELS_REPLY, PINS, _cursor_runner
 from tests.test_qa_trial_readiness import CLAUDE, CURSOR, PROVIDERS, check, live_receipt
 
@@ -29,6 +34,54 @@ READY = check([live_receipt(p) for p in PROVIDERS], env={})
 TARGET = TrialTarget(READY.revision, "e" * 64)
 DONE = {"kind": "done"}
 CHANGES = ("profile", "file", "lanes", "symlink", "config", "revision", "fixture_digest", "environment", "manifest")
+FRESH = Reading("five_hour", 0.5, None, 1000)
+READERS = {CLAUDE: lambda: (FRESH, SOURCES["claude"]), CURSOR: lambda: (FRESH, LIVE)}
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("fault", [
+    "missing", "raises", "wrong-source", CURSOR_UNOFFICIAL, None,
+    *({"used": value} for value in (None, "0.5", True, float("nan"), float("inf"), -1, 1, 2)),
+    *({"observed_at": value} for value in (699, 1301, True, "1000", float("nan"), float("inf"))),
+    {"source_at": 699}, {"resets_at": 1000}, {"resets_at": float("nan")}, {"absent": 1},
+])
+def test_live_meter_unknown_reading_is_unavailable(tmp_path, provider, fault):
+    def read():
+        if fault == "raises":
+            raise OSError
+        if fault is None:
+            return None
+        if fault == "wrong-source":
+            return FRESH, LIVE if provider == CLAUDE else SOURCES["claude"]
+        if fault == CURSOR_UNOFFICIAL:
+            return FRESH, CURSOR_UNOFFICIAL
+        return replace(FRESH, **fault), READERS[provider]()[1]
+
+    readers = READERS.copy()
+    if fault == "missing":
+        del readers[provider]
+    else:
+        readers[provider] = read
+    meter = LiveMeter(readers, clock=lambda: 1000)
+    observation = meter.observe()
+    assert observation == MeterObservation(False, False)
+    assert validate_preflight(good_auth(meter=observation)).reasons == ("meter-unavailable",)
+    ledger, launcher = TrialLedger(tmp_path), FakeLauncher()
+    decision = ledger.launch(good_auth(), launcher, provider=CLAUDE, worst_case_cost=COST, meter_probe=meter)
+    assert not decision.allowed and decision.reasons == ("preflight-not-allowed",)
+    assert not launcher.calls and ledger.snapshot().total_attempts == 0
+
+
+def test_live_meter_rechecks_both_providers_at_each_reservation(tmp_path):
+    assert LiveMeter(READERS, clock=lambda: 1000).observe() == MeterObservation(True, True)
+    readings = iter([(FRESH, SOURCES["claude"]), (FRESH, LIVE)])
+    meter = LiveMeter({**READERS, CLAUDE: lambda: next(readings)}, clock=lambda: 1300)
+    ledger, launcher = TrialLedger(tmp_path), FakeLauncher()
+    first, second = [
+        ledger.launch(good_auth(), launcher, provider=p, worst_case_cost=COST, meter_probe=meter) for p in PROVIDERS
+    ]
+    assert first.allowed and not second.allowed and second.reasons == ("preflight-not-allowed",)
+    assert launcher.calls == [(CLAUDE, COST)] and ledger.snapshot().total_attempts == 1
 
 
 @pytest.fixture
@@ -197,3 +250,89 @@ def test_claude_cannot_return_before_confirmed_stop(local):
     with pytest.raises(LaunchError, match="stop"):
         local.pair.observe(CLAUDE, agent)
     assert not local.pair.confirm_stopped("r", CLAUDE, agent)
+
+
+def test_pair_record_render_is_redacted_and_authority_free(local, tmp_path):
+    ledger = TrialLedger(tmp_path / "ledger")
+    launcher = SimpleNamespace(launch=lambda p, cost: local.pair.launch(p, cost, local.payload))
+    ids = {p: ledger.launch(good_auth(), launcher, provider=p, worst_case_cost=COST).arm_id for p in PROVIDERS}
+    signals = dict.fromkeys(REQUIRED_BROWSER_SIGNALS, MEASURED)
+    report = dict(kind="browser", expected=[], observed=[], instrumentation=signals)
+    local.cli.chunks.extend([f"{_canonical(report)}\n{_canonical(DONE)}".encode(), None])
+    local.api.set_run_status(ids[CURSOR], "FINISHED")
+    text = f"{OBSERVATION_PREFIX} {_canonical(DONE)}"
+    local.api.set_conversation(ids[CURSOR], [dict(id="m1", type="assistant_message", text=text)])
+    assert local.pair.observe(CLAUDE, ids[CLAUDE]).state == "returned"
+    assert local.pair.observe(CURSOR, ids[CURSOR]).state == "bad_evidence"
+    ledger.request_stop(StopReason.OPERATOR_CANCELLED, stopper=local.pair)
+    dispositions = {
+        CLAUDE: ArmDisposition("returned", stop_confirmed=False),
+        CURSOR: ArmDisposition("bad_evidence", ("operator-cancelled",), stop_confirmed=False),
+    }
+    launch = PairLaunch(PROVIDERS, dispositions, ledger=safe_summary(ledger.snapshot()))
+    digest = hashlib.sha256(_canonical(local.payload).encode()).hexdigest()
+    record = PairRecord.of(launch, local.pair, payload_digest=digest)
+    out = record.render()
+    data = json.loads(out)
+    assert data["routing_authority"] == data["launch_authority"] == "none"
+    assert redact(out) == out.replace('_authority":"none"', '_authority":[redacted]')
+    assert not _PRIVATE_PATH.search(out) and not _UNGROUPED_HEX.search(out)
+    assert all(agent not in out for agent in ids.values())
+    assert data["assignment"] == {
+        "order": list(PROVIDERS), "lane_ids": dict.fromkeys(PROVIDERS, "lane"),
+        "payload_digest": bytes.fromhex(digest).hex(":", 8),
+    }
+    for provider in PROVIDERS:
+        assert data["served_profile"][provider] == {
+            "model": PINS[provider], "model_kind": "pin", "effort_kind": "omitted",
+            "platform_attributed": True, "model_attributed": False, "profile_attributed": False,
+        }
+        assert data["stages"][provider] == ["reserved", "launched", dispositions[provider].outcome]
+    assert data["browser_evidence"] == {CLAUDE: "verified", CURSOR: "unverified"}
+    assert data["spend"] == {"reserved_worst_case": {CLAUDE: "1", CURSOR: "1", "total": "2"}, "measured": "unknown"}
+    assert data["shutdown"] == {
+        "stop_confirmed": dict.fromkeys(PROVIDERS, False), "escalation_required": True, "unconfirmed_stop_count": 2,
+    }
+    assert data["reasons"][CURSOR] == ["operator-cancelled"]
+    with pytest.raises(ValueError, match="init=False"):
+        replace(record, routing_authority="allowed")
+
+    path = ledger.dir / "pair-record.json"
+    with pytest.raises(ValueError):
+        PairRecord.of(launch, local.pair, payload_digest="ab")
+    for unsafe in ("/private/trial", "a" * 40, "https://example.org", "x" * 1024):
+        dispositions[CURSOR] = ArmDisposition("bad_evidence", (unsafe,))
+        bad = PairRecord.of(launch, local.pair, payload_digest=digest)
+        with pytest.raises(ValueError, match="unsafe pair record"):
+            bad.render()
+        with pytest.raises(ValueError, match="unsafe pair record"):
+            bad.write(ledger)
+        assert not path.exists()
+    path.symlink_to(ledger.ledger_path)
+    with pytest.raises(OSError):
+        record.write(ledger)
+    path.unlink()
+    path.hardlink_to(ledger.ledger_path)
+    with pytest.raises(OSError):
+        record.write(ledger)
+    assert ledger.snapshot().total_attempts == 2
+    path.unlink()
+    assert record.write(ledger) == path and path.read_text() == out
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_pair_record_failed_start_preserves_charge_without_attribution(local, tmp_path):
+    ledger = TrialLedger(tmp_path / "ledger")
+    local.cli.code = 1
+    launcher = SimpleNamespace(launch=lambda p, cost: local.pair.launch(p, cost, local.payload))
+    decision = ledger.launch(good_auth(), launcher, provider=CLAUDE, worst_case_cost=COST)
+    dispositions = {
+        CLAUDE: ArmDisposition("failed_start", decision.reasons),
+        CURSOR: ArmDisposition("not_launched", ("pair-stopped",)),
+    }
+    launch = PairLaunch((CLAUDE,), dispositions, ledger=safe_summary(ledger.snapshot()))
+    data = json.loads(PairRecord.of(launch, local.pair, payload_digest="a" * 64).render())
+    assert data["stages"] == {CLAUDE: ["reserved", "failed_start"], CURSOR: ["not_launched"]}
+    assert data["served_profile"] == dict.fromkeys(PROVIDERS)
+    assert data["browser_evidence"] == dict.fromkeys(PROVIDERS, "not_observed")
+    assert data["spend"]["reserved_worst_case"] == {CLAUDE: "1", CURSOR: "0", "total": "1"}

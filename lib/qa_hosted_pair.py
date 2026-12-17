@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from lib.factory_md import QaConfig
 from lib.qa_capabilities import MEASURED
@@ -15,16 +17,58 @@ from lib.qa_observations import Observations, ProbeJob, read_observations
 from lib.qa_runners import LaunchError, Runner, claude_cloud
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import OBSERVATION_PREFIX, CursorCloudRunner, collect_cursor_observations
-from lib.qa_trial_limits import TRIAL_PROVIDERS, StopReason, TrialTarget
+from lib.qa_trial_limits import TRIAL_PROVIDERS, MeterObservation, StopReason, TrialLedger, TrialTarget
 from lib.qa_trial_profiles import (
     BoundProfile, Capabilities, ProfileRequest, ProfileVerdict, bind_profile, claude_receipt,
     cursor_receipt, environment_fingerprint, lane_for, qualify_attempt,
 )
-from lib.qa_trial_readiness import REQUIRED_BROWSER_SIGNALS, PairReadinessReport, assert_blinded_payload
-from scripts.qa_trial_preflight import ArmObservation, HostedArms, _canonical
+from lib.qa_trial_readiness import (
+    REQUIRED_BROWSER_SIGNALS, PairReadinessReport, _group_hex, _PRIVATE_PATH, _UNGROUPED_HEX, assert_blinded_payload,
+)
+from lib.redact import redact
+from lib.usage_readings import CLOCK_SKEW_SECONDS, LIVE, SOURCES, Reading, _number, used_fraction
+from scripts.qa_trial_preflight import ArmObservation, HostedArms, PairLaunch, _canonical
 
 Collector = Callable[[Runner, str], Observations | None]
 ReadChunk = Callable[[], bytes | None]
+MeterReader = Callable[[], tuple[Reading, str] | None]
+MAX_READING_AGE_SECONDS = 300
+_TRUSTED_SOURCES = {"claude-cloud": SOURCES["claude"], "cursor-cloud": LIVE}
+
+
+def _usable_reading(provider: str, sample: tuple[Reading, str] | None, now: float) -> bool:
+    if not isinstance(sample, tuple) or len(sample) != 2:
+        return False
+    reading, source = sample
+    if source != _TRUSTED_SOURCES[provider] or not isinstance(reading, Reading) or reading.absent:
+        return False
+    used = used_fraction(reading.used)
+    if used is None or used >= 1:
+        return False
+    timestamps = [reading.observed_at]
+    if reading.source_at is not None:
+        timestamps.append(reading.source_at)
+    for timestamp in timestamps:
+        observed = _number(timestamp)
+        if observed is None or not -CLOCK_SKEW_SECONDS <= now - observed <= MAX_READING_AGE_SECONDS:
+            return False
+    reset = _number(reading.resets_at)
+    return reading.resets_at is None or (reset is not None and reset > now)
+
+
+class LiveMeter:
+    def __init__(self, readers: Mapping[str, MeterReader], *, clock: Callable[[], float] = time.time):
+        self._readers = dict(readers)
+        self._clock = clock
+
+    def observe(self) -> MeterObservation:
+        try:
+            samples = {p: self._readers[p]() for p in TRIAL_PROVIDERS}
+            now = _number(self._clock())
+        except Exception:
+            return MeterObservation(False, False)
+        available = now is not None and all(_usable_reading(p, sample, now) for p, sample in samples.items())
+        return MeterObservation(available, available)
 
 
 @dataclass(frozen=True)
@@ -199,3 +243,81 @@ class HostedPairArms(HostedArms):
             return arm_id is not None and self._arms[provider].runner.status(arm_id) == "ended"
         except Exception:
             return False
+
+
+@dataclass(frozen=True)
+class PairRecord:
+    assignment: dict[str, object]
+    served_profile: dict[str, dict[str, object] | None]
+    stages: dict[str, list[str]]
+    browser_evidence: dict[str, str]
+    spend: dict | None
+    shutdown: dict[str, object]
+    reasons: dict[str, tuple[str, ...]]
+    routing_authority: Literal["none"] = field(default="none", init=False)
+    launch_authority: Literal["none"] = field(default="none", init=False)
+
+    @classmethod
+    def of(cls, launch: PairLaunch, arms: HostedPairArms, *, payload_digest: str) -> PairRecord:
+        assignment = {
+            "order": TRIAL_PROVIDERS,
+            "lane_ids": {p: arms._arms[p].lane_id for p in TRIAL_PROVIDERS},
+            "payload_digest": _group_hex(payload_digest, 64, 8),
+        }
+        profiles = {}
+        stages = {}
+        browser = {}
+        for provider in TRIAL_PROVIDERS:
+            bound = arms._arms[provider].bound
+            outcome = launch.dispositions[provider].outcome
+            started = provider in launch.attempted and provider in arms._started
+            verdict = arms.verdicts.get(provider) if started else None
+            profiles[provider] = None if verdict is None else {
+                "model": bound.model, "model_kind": bound.model_kind, "effort_kind": bound.effort_kind,
+                "platform_attributed": verdict.platform_attributed, "model_attributed": verdict.model_attributed,
+                "profile_attributed": verdict.profile_attributed,
+            }
+            steps = ["reserved"] if provider in launch.attempted else []
+            if started and outcome != "failed_start":
+                steps.append("launched")
+            stages[provider] = [*steps, outcome]
+            ok = arms.browser_ok.get(provider) if started else None
+            browser[provider] = "not_observed" if ok is None else "verified" if ok else "unverified"
+        summary = launch.ledger or {}
+        shutdown = {
+            "stop_confirmed": {p: launch.dispositions[p].stop_confirmed for p in TRIAL_PROVIDERS},
+            "escalation_required": summary.get("escalation_required"),
+            "unconfirmed_stop_count": summary.get("unconfirmed_stop_count"),
+        }
+        reasons = {p: launch.dispositions[p].reasons for p in TRIAL_PROVIDERS}
+        return cls(assignment, profiles, stages, browser, summary.get("spend"), shutdown, reasons)
+
+    def render(self) -> str:
+        if any(len(codes) > 32 or any(len(code) > 128 for code in codes) for codes in self.reasons.values()):
+            raise ValueError("unsafe pair record")
+        data = asdict(self)
+        del data["routing_authority"], data["launch_authority"]
+        out = _canonical(data)
+        if redact(out) != out or _PRIVATE_PATH.search(out) or _UNGROUPED_HEX.search(out):
+            raise ValueError("unsafe pair record")
+        return _canonical(dict(data, routing_authority="none", launch_authority="none"))
+
+    def write(self, ledger: TrialLedger) -> Path:
+        out = self.render()
+        path = ledger.dir / "pair-record.json"
+        directory = os.open(ledger.dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(path.name, flags, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OSError("unsafe pair record file")
+                os.fchmod(fd, 0o600)
+                os.ftruncate(fd, 0)
+                stream.write(out)
+                stream.flush()
+                os.fsync(fd)
+        finally:
+            os.close(directory)
+        return path
