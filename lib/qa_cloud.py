@@ -3097,9 +3097,8 @@ class QaWorker:
             if tally.listed:
                 tally.fetch_failed += 1
             milestones, failed = [], True
-        seen_at = self.queue.now()
-        self._note_read(row, tally, seen_at)
-        self._record_read(row, repo, milestones, failed, keys, seen_at)
+        self._note_read(row, tally, self.queue.now())
+        self._record_read(row, repo, milestones, failed, keys)
         if failed:
             self._note(row, "checkpoints unavailable")
             return row.state not in OPEN

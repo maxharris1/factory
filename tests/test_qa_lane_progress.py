@@ -2338,8 +2338,8 @@ def _assert_unavailable(lab: Lab, replay_root: Path) -> None:
     assert offline.intervals["activity→checkpoint"].unknown_counts == {"unknown:not-observable": 1}
     assert offline.delay_finding.stage is None
 
-    progress_files = list((lab.run.queue.path.parent / "qa-progress").glob("*"))
-    published = [stall, text, payload, *(path.read_text(encoding="utf-8") for path in progress_files)]
+    progress_files = (lab.run.queue.path.parent / "qa-progress").rglob("*")
+    published = [stall, text, payload, *(path.read_text(encoding="utf-8") for path in progress_files if path.is_file())]
     for canary in (_REFUSED_ROOT, str(replay_root), "replay root", "replay log", "WORKER_CONTENT_CANARY_2291",
                    "title visible", "private session", "Error", "Traceback"):
         assert not any(canary in item for item in published), canary
