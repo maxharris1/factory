@@ -92,21 +92,20 @@ The [pair tests](../../tests/test_qa_trial_preflight.py) rehearse clean case
 `01` with fake providers, a fake meter and a temporary ledger. The CLI never
 launches. Only library callers can supply a launcher.
 
-1. Call `prepare` with the evidence, time, environment and any values the
-   grader must keep private. It requires a `go` and builds blinded work from
-   each receipt. Different canonical JSON bytes raise `payload-mismatch`.
+1. Choose a private `ledger_dir` for the trial. Pass it to `prepare` with the
+   evidence, time, environment and any values the grader must keep private.
+   Preparation requires a `go` and builds blinded work from each receipt.
+   Different canonical JSON bytes raise `payload-mismatch`.
 2. Pass the prepared pair and the same inputs to `launch_pair` with the
    current time. A change to either receipt, the target, any operator decision,
-   the forbidden values or the prepared work returns `binding-replaced`
+   the forbidden values, the prepared work or the ledger path returns `binding-replaced`
    before the ledger opens. The function checks readiness again. It returns
    `ledger-not-isolated` if the ledger overlaps production state or either
    arm's workspace, datastore or evidence directory.
 3. Each fake gets its own copy of the same blinded work. The arms run in
    sequence. The [ledger](qa-trial-limits.md) reserves the provider's full
    cap before each attempt, first for `claude-cloud`. It reserves for
-   `cursor-cloud` only after the first arm returns. Reuse the same private
-   ledger directory across calls to enforce one attempt per arm, with no
-   retry, fallback or extra lane.
+   `cursor-cloud` only after the first arm returns.
 
 A refusal before the ledger opens, such as `binding-replaced` or
 `total-cap-exceeded`, reports both arms `not_launched` with the refusal
@@ -118,12 +117,14 @@ created.
 The caller supplies one fake provider that launches, observes, stops and
 confirms each arm, an operator control, a clock and a sleep. The function
 polls each started arm every 30 seconds until the arm reaches a terminal
-state. Each poll reads the operator control, observes the arm and passes the
-result and bundle sizes to the ledger's limit check. The elapsed time comes
+state. Each poll reads the operator control and observes the arm. Supply
+both byte counts on every observation, including `running`. An explicit
+zero is a measurement. If either size is absent, the controller stops the
+pair before the ledger's limit check. The elapsed time comes
 from the injected clock, never from the provider. An arm that reports
 `running` forever still reaches the 1800-second timeout.
 
-The result lists one disposition per arm in `dispositions`:
+The result lists one disposition per arm in `dispositions`.
 
 | Outcome | Cause | Ledger stop reason |
 | --- | --- | --- |
@@ -133,11 +134,12 @@ The result lists one disposition per arm in `dispositions`:
 | `timeout` | The arm ran longer than the timeout. | `timeout_exceeded` |
 | `stopped` | The operator stopped the arm, its result or bundle passed a cap, or the ledger stopped during launch. | `operator_cancelled` or the limit's reason |
 | `collection_fault` | The observation raised, named an unknown state (`observation-failed`) or held a malformed size (`observation-invalid:<field>`). | `operator_cancelled` |
+| `missing_data` | The observation omitted a result or bundle size or supplied `None`. Each missing size gets an `observation-missing:<field>` reason. | `operator_cancelled` |
 | `failed_start` | The launch raised or returned no arm ID. | `operator_cancelled` |
 | `not_launched` | The arm was never attempted. `pair-stopped` means an earlier arm ended the pair. | none |
 
-The ledger has no reason code for a refusal, bad evidence or a collection
-fault. For those, it records `operator_cancelled`, which means that the
+For a refusal, bad evidence, a collection fault or missing data, the
+ledger records `operator_cancelled`, which means that the
 preflight controller cancelled. The outcome carries the true cause. An
 operator control that raises or answers anything other than `False` counts
 as a stop. The function reads the control again before it accepts a
@@ -155,9 +157,6 @@ did not and empty when the arm never started or no stop was needed. A
 `timeout` or limit stop keeps its reason even when the ledger could not
 write the stop.
 
-A clean pair requests no stop. Both arms have used their single attempt, so
-no authority remains.
-
 `ledger` holds the ledger's redacted summary. Its
 `stop_confirmation_reasons` lists the confirmation pass's error codes, such
 as `ledger-write-failed`. Its `escalation_required` is `true` when any stop
@@ -165,9 +164,25 @@ stays unconfirmed, a stop or confirmation could not be written or the
 ledger's integrity is uncertain. An operator must then confirm the hosted
 arms by hand.
 
-After any stop the ledger refuses every later reservation with
-`trial-stopped`. `launch_authority` is always `none`, so the result never
-grants a further launch.
+## Report and replay
+
+`faults` counts arm outcomes for this call only. Each arm contributes at
+most once, to `failed_start`, `refused`, `bad_evidence`, `timeout`,
+`collection_fault` or `missing_data`. All six counts appear even when zero.
+An operator stop or a refusal before launch adds no provider fault.
+
+`timing` gives elapsed seconds from the start of monitoring to each arm's
+last observation on the injected clock. An immediate observation can take
+zero seconds. An arm with no observation has `unknown` timing.
+
+Keep the ledger intact across calls. A clean pair consumes both attempts
+without requesting a stop. Replaying it hits `provider-limit-reached`.
+After a stop the ledger refuses reservations with `trial-stopped`.
+Changing the absolute path or redirecting it to another directory gives
+`binding-replaced` before the ledger opens. In each case both arms are
+`not_launched`, all fault counts are zero and both timings are `unknown`.
+The result always has `launch_authority` set to `none`. Neither a synthetic
+return nor a single clean pair can establish a routing preference.
 
 ## Authority
 

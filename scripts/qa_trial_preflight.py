@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal, Protocol, get_origin, get_type_hints
+from typing import Literal, Protocol, get_args, get_origin, get_type_hints
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
@@ -174,16 +174,16 @@ def _canonical(value: object) -> str:
 
 POLL_SECONDS = 30
 ARM_STATES = frozenset({"running", "returned", "refused", "bad_evidence"})
-ArmOutcome = Literal[
-    "returned", "refused", "bad_evidence", "timeout", "collection_fault", "failed_start", "stopped", "not_launched",
-]
+ArmFault = Literal["failed_start", "refused", "bad_evidence", "timeout", "collection_fault", "missing_data"]
+ArmOutcome = Literal[ArmFault, "returned", "stopped", "not_launched"]
+ArmTiming = dict[str, float | Literal["unknown"]]
 
 
 @dataclass(frozen=True)
 class ArmObservation:
     state: str
-    result_bytes: object = 0
-    bundle_bytes: object = 0
+    result_bytes: object = None
+    bundle_bytes: object = None
 
 
 class HostedArms(Protocol):
@@ -224,13 +224,24 @@ class PreparedCanary:
     binding: str
 
 
+def _unknown_timing() -> ArmTiming:
+    return dict.fromkeys(TRIAL_PROVIDERS, "unknown")
+
+
 @dataclass(frozen=True)
 class PairLaunch:
     attempted: tuple[str, ...] = ()
     dispositions: dict[str, ArmDisposition] = field(default_factory=dict)
     refused: tuple[str, ...] = ()
     ledger: dict | None = None
+    timing: ArmTiming = field(default_factory=_unknown_timing)
+    faults: dict[str, int] = field(default_factory=lambda: dict.fromkeys(get_args(ArmFault), 0), init=False)
     launch_authority: Literal["none"] = field(default="none", init=False)
+
+    def __post_init__(self) -> None:
+        for arm in self.dispositions.values():
+            if arm.outcome in self.faults:
+                self.faults[arm.outcome] += 1
 
 
 def _refused_pair(reasons: tuple[str, ...]) -> PairLaunch:
@@ -238,12 +249,17 @@ def _refused_pair(reasons: tuple[str, ...]) -> PairLaunch:
     return PairLaunch(dispositions=dispositions, refused=reasons)
 
 
-def _binding(evidence: Mapping[str, object], forbidden_values: Sequence[str], payload: dict[str, object]) -> str:
-    return hashlib.sha256(_canonical((evidence, forbidden_values, payload)).encode()).hexdigest()
+def _binding(
+    evidence: Mapping[str, object], forbidden_values: Sequence[str], payload: dict[str, object], ledger_dir: Path,
+) -> str:
+    path = os.path.abspath(ledger_dir)
+    bound = _canonical((evidence, forbidden_values, payload, path, os.path.realpath(path)))
+    return hashlib.sha256(bound.encode()).hexdigest()
 
 
 def prepare(
-    evidence: Mapping[str, object], *, now: float, env: Mapping[str, str], forbidden_values: Sequence[str] = (),
+    evidence: Mapping[str, object], *, now: float, env: Mapping[str, str], ledger_dir: Path,
+    forbidden_values: Sequence[str] = (),
 ) -> PreparedCanary:
     try:
         snapshot, forbidden_values = json.loads(_canonical((evidence, forbidden_values)))
@@ -258,7 +274,7 @@ def prepare(
     )
     if _canonical(left) != _canonical(right):
         raise ValueError("payload-mismatch")
-    return PreparedCanary(left, _binding(snapshot, forbidden_values, left))
+    return PreparedCanary(left, _binding(snapshot, forbidden_values, left, ledger_dir))
 
 
 def _isolated_ledger(
@@ -294,6 +310,7 @@ def _watch(
     decision: LaunchBudgetDecision,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
+    timing: ArmTiming,
 ) -> tuple[ArmOutcome, tuple[str, ...]]:
     rid, arm_id = decision.reservation_id, decision.arm_id
     started = clock()
@@ -310,11 +327,16 @@ def _watch(
             state, result_bytes, bundle_bytes = seen.state, seen.result_bytes, seen.bundle_bytes
         except Exception:
             return cancel("collection_fault", ("observation-failed",))
-        if state not in ARM_STATES:
+        timing[provider] = clock() - started
+        if not isinstance(state, str) or state not in ARM_STATES:
             return cancel("collection_fault", ("observation-failed",))
+        sizes = (("result_bytes", result_bytes), ("bundle_bytes", bundle_bytes))
+        missing = tuple(f"observation-missing:{name}" for name, value in sizes if value is None)
+        if missing:
+            return cancel("missing_data", missing)
         try:
             dispatch = ledger.observe_arm_limits(
-                reservation_id=rid, elapsed_seconds=clock() - started,
+                reservation_id=rid, elapsed_seconds=timing[provider],
                 result_bytes=result_bytes, bundle_bytes=bundle_bytes, stopper=arms,
             )
         except ArmObservationError as exc:
@@ -348,7 +370,7 @@ def launch_pair(
 ) -> PairLaunch:
     try:
         snapshot, payload = json.loads(_canonical((evidence, prepared.payload)))
-        binding = _binding(snapshot, forbidden_values, payload)
+        binding = _binding(snapshot, forbidden_values, payload, ledger_dir)
     except (TypeError, ValueError, RecursionError):
         return _refused_pair(("binding-replaced",))
     if binding != prepared.binding:
@@ -366,6 +388,7 @@ def launch_pair(
     payload_json = _canonical(payload)
     attempted: list[str] = []
     started: dict[str, str] = {}
+    timing = _unknown_timing()
     outcomes: dict[str, tuple[ArmOutcome, tuple[str, ...]]] = dict.fromkeys(
         TRIAL_PROVIDERS, ("not_launched", ("pair-stopped",)),
     )
@@ -383,7 +406,7 @@ def launch_pair(
         if decision.arm_id is not None:
             started[provider] = decision.reservation_id
         if decision.allowed:
-            outcomes[provider] = _watch(ledger, launcher, operator, provider, decision, clock, sleep)
+            outcomes[provider] = _watch(ledger, launcher, operator, provider, decision, clock, sleep, timing)
         else:
             outcome = "stopped" if decision.arm_id is not None else "failed_start" if bound.attempted else "not_launched"
             outcomes[provider] = (outcome, decision.reasons)
@@ -410,7 +433,7 @@ def launch_pair(
     summary["unconfirmed_stop_count"] = max(summary["unconfirmed_stop_count"], unresolved)
     if unresolved or summary["stop_confirmation_reasons"]:
         summary["escalation_required"] = True
-    return PairLaunch(tuple(attempted), dispositions, ledger=summary)
+    return PairLaunch(tuple(attempted), dispositions, ledger=summary, timing=timing)
 
 
 def render_assessment(assessment: CanaryAssessment) -> str:
