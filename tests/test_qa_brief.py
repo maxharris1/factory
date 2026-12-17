@@ -798,7 +798,7 @@ def test_rendered_lane_separates_expected_observed_and_evidence(case: str, runne
 def test_rendered_lane_asks_for_plain_check_lines(case: str, runner: str) -> None:
     evidence = " ".join(sections(render_qa_brief(QA_CASES[case], runner))["Evidence"].split())
     for phrase in (
-        "first one `Check <n> <safe name>: matched|failed|not observed[, count <k>|, true|false]` line per "
+        "one `Check <n> <safe name>: matched|failed|not observed[, count <k>|, true|false]` line per "
         "material browser assertion, then counterevidence",
         "Keep copy, entered values, `?`, `pass` and `key` out of check lines, as intake cuts there",
     ):

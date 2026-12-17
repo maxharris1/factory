@@ -849,7 +849,7 @@ def _scenarios(facts: LaneFacts) -> str:
         "when a pass test and its criterion seem to disagree, report the pass test's result and say so.\n\n"
         "Follow an evidence-first procedure for every scenario, keeping three things separate:\n"
         "- Expected result: the binding claim in `pass_test` (never treat a reference as an implicit pass test).\n"
-        "- Observed result: what the app actually did, including counterevidence that contradicts `pass_test`.\n"
+        "- Observed result: what the app did, including counterevidence against `pass_test`.\n"
         "- Evidence: the saved artifacts captured before judging that back the verdict and counterevidence.\n\n"
         "Keep failure types distinct: a setup failure (checkout, boot, or unrecovered health check) is `BLOCKED` "
         "with unrun scenarios `inconclusive`; an app failure (a healthy app fails `pass_test`) is a `failed` "
@@ -966,21 +966,20 @@ def _evidence(facts: LaneFacts) -> str:
     first = facts.scenarios[0].id
     return (
         "## Evidence\n"
-        f"Save every artifact under `{_folder(facts)}/<flow-id>/` (`<flow-id>` is the scenario id, e.g. "
-        f"`{_folder(facts)}/{first}/`), named per the scenario's `save` list. "
+        f"Save every artifact under `{_folder(facts)}/<flow-id>/` (the scenario id, e.g. "
+        f"`{_folder(facts)}/{first}/`), named per its `save` list. "
         f"Each scenario saves `{AFTER_SCREENSHOT}`, a screenshot of the page after its last step, and "
-        f"`{PASS_OUTPUT}`, the text of what its pass test observed: first one `Check <n> <safe name>: "
+        f"`{PASS_OUTPUT}`, the text of what its pass test observed: one `Check <n> <safe name>: "
         "matched|failed|not observed[, count <k>|, true|false]` line per material browser assertion, then "
         "counterevidence. Keep copy, entered values, `?`, `pass` and `key` out of check lines, as intake cuts "
         "there. Screenshot a settled page: network idle, no animation. "
         f"{_VIDEO[facts.evidence.video]} {_TRACE[facts.evidence.trace]}\n\n"
-        "When `QA_BROWSER_CAPTURE_DIR` is set, mark each scenario's start and end there for the replay. "
-        "Just before a scenario's first step, publish `$QA_BROWSER_CAPTURE_DIR/<n>.scenario.json` holding "
-        '`{"id": "<scenario id>", "phase": "start"}`, and just after its pass test, one with `"end"`. '
-        "`<n>` is one more than the largest number that starts a file name in that folder. Publish each marker "
+        "When `QA_BROWSER_CAPTURE_DIR` is set, publish `$QA_BROWSER_CAPTURE_DIR/<n>.scenario.json` holding "
+        '`{"id": "<scenario id>", "phase": "start"}` before a scenario\'s first step, and one with `"end"` '
+        "after its pass test. `<n>` is one more than the largest leading number of a file name there. Publish "
         f"atomically: write it, under {SCENARIO_MARKER_CAP} bytes, to `{SCENARIO_MARKER_TEMP}` in that folder, "
-        "close it, then rename it to `<n>.scenario.json`. Never change or delete a marker. Markers are not "
-        "evidence, so leave them out of `artifacts`. When the variable is unset, write no marker."
+        "close it, then rename it to `<n>.scenario.json`. Never change or delete a marker, or list it "
+        "in `artifacts`. When the variable is unset, write no marker."
         + _checkpoints(facts)
     )
 
