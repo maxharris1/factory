@@ -48,6 +48,7 @@ STARTUP_CONNECT_TIMEOUT = 5
 STARTUP_MAX_TIME = 10
 HEARTBEAT_MAX_TIME = 5
 HEARTBEAT_TOTAL_WAIT_SECONDS = 10
+HEARTBEAT_FINAL_RESERVE_SECONDS = 2
 HANDOVER_CONNECT_TIMEOUT = 10
 HANDOVER_RESULT_MAX_TIME = 20
 HANDOVER_BUNDLE_MAX_TIME = 120
@@ -446,11 +447,13 @@ state = Path(__file__).with_suffix(".txt")
 wait = state.with_suffix(".wait")
 header = "qa-heartbeat 1 {facts.run_id} {facts.lane} {facts.attempt}"
 lines = state.read_text().splitlines()[1:] if state.exists() else []
-if sys.argv[1] == "started":
+final = sys.argv[1] == "final"
+args = sys.argv[1 + final:]
+if args == ["started"]:
     lines.append(str(int(time.time())) + " started")
 else:
-    for i in range(1, len(sys.argv), 7):
-        target, cap, expires, path, at, status, code = sys.argv[i:i+7]
+    for i in range(0, len(args), 7):
+        target, cap, expires, path, at, status, code = args[i:i+7]
         result = outcome(code, status, Path(path), int(cap), int(expires), int(at))
         lines.append(" ".join((at, target, result)))
 lines = lines[-{HEARTBEAT_ENTRIES}:]
@@ -460,7 +463,7 @@ if len(data) > {HEARTBEAT_CAP} or not all(re.fullmatch(pattern, line) for line i
     sys.exit(0)
 state.write_bytes(data)
 left = float(wait.read_text()) if wait.exists() else {HEARTBEAT_TOTAL_WAIT_SECONDS}
-limit = min(left, {HEARTBEAT_MAX_TIME})
+limit = min(left if final else left - {HEARTBEAT_FINAL_RESERVE_SECONDS}, {HEARTBEAT_MAX_TIME})
 if limit < 0.01:
     sys.exit(0)
 wait.write_text(str(left - limit))
@@ -1188,7 +1191,7 @@ def _handover(facts: LaneFacts) -> str:
         upload("bundle", HANDOVER_BUNDLE_MAX_TIME, facts.links.bundle, bundle),
         "  break",
         "done",
-        *(('[ "$#" = 0 ] || ' + _heartbeat_call(facts, '"$@"'),) if facts.links.heartbeat else ()),
+        *(('[ "$#" = 0 ] || ' + _heartbeat_call(facts, 'final "$@"'),) if facts.links.heartbeat else ()),
         f"for n in {RESULT} bundle; do",
         "  [ -f $s.$n.ok ] && continue",
         '  [ -f $s.$n.unknown ] && d="delivery unknown" || d="not delivered"',
