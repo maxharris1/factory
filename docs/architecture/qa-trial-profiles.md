@@ -10,25 +10,52 @@ contact no account.
 
 ## Bind before launch
 
-`bind_profile(request, capabilities, readiness)` runs before any launch. It
-needs a capable `PairReadinessReport` from the trial readiness check that
-names the provider. It reads capabilities only from a real reply shape:
+Freeze each provider's model list at readiness. Read Cursor's `items[]` with
+`cursor_capabilities` and Anthropic's `data[]` with `claude_capabilities`.
+Use `expressible_profiles(capabilities)` privately to list exact
+`(model, effort)` pairs. For a saved request, `classify_profile` returns
+`exact`, `unsupported` or `unknown` and any refusal. Only
+`bind_profile(request, capabilities, readiness)` builds a profile. It still
+requires a capable `PairReadinessReport` naming the provider. The separate
+spend checks still apply. A refusal leaves no profile for `lane_for`.
 
-- Cursor: `GET /v1/models` returns `{"items": [{"id": ...}]}`. The runner
-  sends only `model.id`, so no variant parameter counts as an effort.
-- Claude: the Models API returns `{"data": [{"id": ...}]}`. The CLI aliases
-  `default`, `sonnet`, `opus`, `haiku` and `opusplan` are accepted without
-  being listed.
+| Request | Classification | Binding |
+| --- | --- | --- |
+| Listed model ID, effort omitted | `exact` | Model pin only, `effort_kind=omitted` |
+| Listed Cursor ID and complete advertised variant | `exact` | Both pins |
+| Alias or provider default, effort omitted | `unknown` | Platform only, `alias` or `provider_default` |
+| Alias or provider default with effort | `unknown` | Refuse |
+| Claude effort or Cursor effort without a variants list | `unknown` | Refuse |
+| Unlisted model, malformed key or combination absent from a variants list | `unsupported` | Refuse |
 
-| Requested model | `model_kind` |
-| --- | --- |
-| An advertised exact id | `pin` |
-| An alias such as `auto` or `sonnet` | `alias` |
-| None | `provider_default` |
+Cursor aliases include advertised `auto` and alternate IDs in `aliases`.
+Claude accepts `default`, `sonnet`, `opus`, `haiku` and `opusplan` as aliases.
 
-An omitted effort is `omitted`. Neither runner can send an effort today, so
-`lane_for` refuses a pinned effort. A refused binding has no profile, and
-`lane_for` builds no lane from it.
+### Cursor variants
+
+The [Cloud Agents API](https://cursor.com/docs/cloud-agent/api/endpoints#list-models)
+lists parameter options in `items[].parameters` and concrete combinations in
+`items[].variants[].params`. Save one complete nonempty combination as
+`id=value[,id=value]`, sorted by ID with each ID used once. The trial calls
+this key `effort`. It never infers reasoning effort from a name, combines
+options across variants or fills in defaults. An empty parameter list gives
+no effort pin.
+
+For example, an explicit `fast=true` on `composer-2` sends
+`{"id":"composer-2","params":[{"id":"fast","value":"true"}]}` as
+`model` in [POST /v1/agents](https://cursor.com/docs/cloud-agent/api/endpoints#create-an-agent),
+even when that variant is the default. Omitting effort sends just the ID.
+The [loopback test](../../tests/test_qa_trial_profiles.py) verifies serialization.
+Only the trial's own frozen `GET /v1/models` reply can establish availability.
+
+### Claude cloud launches
+
+The [CLI reference](https://code.claude.com/docs/en/cli-reference) scopes
+`--effort` to the current session. The [cloud launch guide](https://code.claude.com/docs/en/claude-code-on-the-web#start-a-cloud-session-from-your-terminal)
+does not establish that the flag or a local environment setting reaches a
+new `--cloud` session. Enabling effort requires vendor documentation for
+that launch, a documented execution receipt reporting the applied effort
+and a fake CLI test proving that the launch arguments carry it.
 
 ## Qualify each attempt
 
@@ -44,6 +71,9 @@ provider's own reply.
   others.
 - `model_attributed` also needs a `pin` and one receipt that attests the
   same model and effort.
+- `profile_attributed` requires both explicit pins on one matching
+  `independent` receipt. A request echo earns no credit, even if the
+  provider returns the requested parameters.
 - A returned attempt always counts toward reliability, attributed or not.
 
 The platform is the runner, never the model's vendor. A Gemini model run in
@@ -54,15 +84,16 @@ Cursor is a `cursor-cloud` result.
 `profile_report(outcomes)` takes the refused bindings and attempt verdicts of
 one trial. It returns a `ProfileReport` with these fields:
 
-- `comparison` is `model`, `platform` or `none`.
+- `comparison` is `profile`, `model`, `platform` or `none`.
 - `coverage` has one row for each provider. Each row counts
-  `refused_before_launch`, `attempts`, `returned`, `platform_attributed` and
-  `model_attributed`.
+  `refused_before_launch`, `attempts`, `returned`, `platform_attributed`,
+  `model_attributed` and `profile_attributed`.
 - `refusals` lists each distinct refusal once.
 
 | `comparison` | When |
 | --- | --- |
-| `model` | Both providers have attempts, and every attempt is model-attributed. |
+| `profile` | Every attempt on both providers confirms both pins. Claude cannot currently bind an effort, so this label is only exercised with synthetic verdicts. |
+| `model` | Every attempt on both providers confirms the model and at least one omitted effort. |
 | `platform` | Both providers have attempts, and every attempt is platform-attributed, but at least one is not model-attributed. |
 | `none` | A provider has no attempt, or there is any refusal or unreadable outcome. |
 
@@ -78,7 +109,8 @@ path or a reply payload.
 | `invalid_field` | bind, qualify, report | A field, the capabilities or an outcome is malformed. |
 | `readiness_not_capable` | bind | Trial readiness did not pass for this provider. |
 | `unsupported_model` | bind | The model is neither advertised nor an alias. |
-| `unsupported_effort` | bind | The effort is not advertised for a pinned model. |
+| `unsupported_effort` | bind | The variant key is invalid or absent from the model's list. |
+| `unknown_effort` | bind | The model, catalog or transport cannot confirm the requested variant. |
 | `receipt_missing` | qualify | The attempt has no receipt. |
 | `receipt_swapped` | qualify | A receipt names another attempt or provider. |
 | `receipt_stale` | qualify | A receipt is from before launch, after now or older than the age limit. |

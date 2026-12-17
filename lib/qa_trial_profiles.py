@@ -9,6 +9,7 @@ from dataclasses import dataclass, fields
 from types import MappingProxyType
 
 from lib.qa_runners import AgentInfo, Lane
+from lib.qa_runners.cursor_cloud import _MODEL_PARAM_PATTERN
 from lib.qa_trial_limits import TRIAL_PROVIDERS
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS, PairReadinessReport, ReadinessRefusal
 from lib.redact import redact
@@ -28,9 +29,11 @@ __all__ = [
     "bind_profile",
     "claude_capabilities",
     "claude_receipt",
+    "classify_profile",
     "cursor_capabilities",
     "cursor_receipt",
     "environment_fingerprint",
+    "expressible_profiles",
     "lane_for",
     "profile_report",
     "qualify_attempt",
@@ -40,6 +43,7 @@ PIN = "pin"
 ALIAS = "alias"
 PROVIDER_DEFAULT = "provider_default"
 OMITTED = "omitted"
+PROFILE_COMPARISON = "profile"
 MODEL_COMPARISON = "model"
 PLATFORM_COMPARISON = "platform"
 NO_COMPARISON = "none"
@@ -58,6 +62,7 @@ _BINDING_TEMPLATES: Mapping[str, str] = MappingProxyType(
         "invalid_provider": "{provider}: {field} names a provider outside the trial",
         "readiness_not_capable": "{provider}: {field} has not passed trial readiness",
         "unsupported_model": "{provider}: {field} is not advertised",
+        "unknown_effort": "{provider}: {field} cannot be confirmed for the requested model",
         "unsupported_effort": "{provider}: {field} is not advertised for the requested model",
     }
 )
@@ -92,6 +97,7 @@ class ProfileRequest:
 class AdvertisedModel:
     id: str
     efforts: tuple[str, ...] = ()
+    variants_listed: bool = False
 
 
 @dataclass(frozen=True)
@@ -109,6 +115,7 @@ class BoundProfile:
     effort: str | None
     effort_kind: str
     environment_fingerprint: str
+    params: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,6 +142,7 @@ class ProfileVerdict:
     platform_attributed: bool
     model_attributed: bool
     refusals: tuple[ReadinessRefusal, ...]
+    profile_attributed: bool = False
 
     @property
     def platform(self) -> str:
@@ -153,6 +161,7 @@ class ProviderCoverage:
     returned: int
     platform_attributed: int
     model_attributed: int
+    profile_attributed: int
 
 
 _COVERAGE_COUNTS = tuple(field.name for field in fields(ProviderCoverage) if field.name != "provider")
@@ -190,18 +199,44 @@ def _entry_ids(entries: object) -> tuple[str, ...] | None:
     return _model_ids([entry.get("id") if isinstance(entry, Mapping) else None for entry in entries])
 
 
-def cursor_capabilities(reply: object) -> Capabilities | None:
-    """Read a Cursor `GET /v1/models` reply, `{"items": [{"id": "<id>", "variants": [...]}, ...]}`.
-
-    The runner sends only the model id, so no variant params are advertised as an effort.
-    """
-    ids = _entry_ids(reply.get("items")) if isinstance(reply, Mapping) else None
-    if ids is None:
+def _variant_key(params: tuple[tuple[str, str], ...]) -> str | None:
+    if not all(isinstance(part, str) and _MODEL_PARAM_PATTERN.fullmatch(part) for pair in params for part in pair):
         return None
+    if not params or len(dict(params)) != len(params):
+        return None
+    return ",".join(f"{key}={value}" for key, value in sorted(params))
+
+
+def _cursor_efforts(variants: list) -> tuple[str, ...]:
+    efforts = []
+    for variant in variants:
+        params = variant.get("params") if isinstance(variant, Mapping) else None
+        if not isinstance(params, list) or not all(isinstance(p, Mapping) for p in params):
+            continue
+        key = _variant_key(tuple((p.get("id"), p.get("value")) for p in params))
+        if key is not None:
+            efforts.append(key)
+    return tuple(dict.fromkeys(efforts))
+
+
+def cursor_capabilities(reply: object) -> Capabilities | None:
+    items = reply.get("items") if isinstance(reply, Mapping) else None
+    ids = _entry_ids(items)
+    if ids is None or len(ids) != len(items):
+        return None
+    aliases = set(CURSOR_ALIASES.intersection(ids))
+    models = []
+    for item in items:
+        if "aliases" in item:
+            aliases.update(_model_ids(item["aliases"]) or ())
+        variants = item.get("variants")
+        listed = isinstance(variants, list)
+        efforts = _cursor_efforts(variants) if listed else ()
+        models.append(AdvertisedModel(item["id"], efforts, listed))
     return Capabilities(
         provider="cursor-cloud",
-        models=tuple(AdvertisedModel(model_id) for model_id in ids if model_id not in CURSOR_ALIASES),
-        aliases=CURSOR_ALIASES.intersection(ids),
+        models=tuple(model for model in models if model.id not in aliases),
+        aliases=frozenset(aliases),
     )
 
 
@@ -232,6 +267,34 @@ def _request_refusals(request: ProfileRequest) -> list[ReadinessRefusal]:
     return refusals
 
 
+def expressible_profiles(capabilities: Capabilities | None) -> tuple[tuple[str, str | None], ...]:
+    if capabilities is None:
+        return ()
+    pairs: list[tuple[str, str | None]] = []
+    for model in capabilities.models:
+        pairs.append((model.id, None))
+        if capabilities.provider == "cursor-cloud" and model.variants_listed:
+            pairs.extend((model.id, effort) for effort in model.efforts)
+    return tuple(pairs)
+
+
+def classify_profile(request: ProfileRequest, capabilities: object) -> tuple[str, ReadinessRefusal | None]:
+    provider, model, effort = request.provider, request.model, request.effort
+    if not isinstance(capabilities, Capabilities) or capabilities.provider != provider:
+        return "unknown", _refusal("invalid_field", "capabilities", provider)
+    if model is None or model in capabilities.aliases:
+        return "unknown", None if effort is None else _refusal("unknown_effort", "effort", provider)
+    advertised = next((entry for entry in capabilities.models if entry.id == model), None)
+    if advertised is None:
+        return "unsupported", _refusal("unsupported_model", "model", provider)
+    if effort is not None:
+        if provider != "cursor-cloud" or not advertised.variants_listed:
+            return "unknown", _refusal("unknown_effort", "effort", provider)
+        if effort not in advertised.efforts:
+            return "unsupported", _refusal("unsupported_effort", "effort", provider)
+    return "exact", None
+
+
 def bind_profile(request: object, capabilities: object, readiness: object) -> ProfileBinding:
     if not isinstance(request, ProfileRequest):
         return ProfileBinding(None, (_refusal("invalid_field", "provider", None),))
@@ -241,23 +304,15 @@ def bind_profile(request: object, capabilities: object, readiness: object) -> Pr
         isinstance(readiness, PairReadinessReport) and readiness.capable and provider in readiness.providers
     ):
         refusals.append(_refusal("readiness_not_capable", "readiness", provider))
-    if not isinstance(capabilities, Capabilities) or capabilities.provider != provider:
-        refusals.append(_refusal("invalid_field", "capabilities", provider))
     if refusals:
         return ProfileBinding(None, tuple(refusals))
 
-    advertised = {model.id: model for model in capabilities.models}
+    status, refusal = classify_profile(request, capabilities)
+    if refusal is not None:
+        return ProfileBinding(None, (refusal,))
     model, effort = request.model, request.effort
-    if model is None:
-        model_kind = PROVIDER_DEFAULT
-    elif model in capabilities.aliases:
-        model_kind = ALIAS
-    elif model in advertised:
-        model_kind = PIN
-    else:
-        return ProfileBinding(None, (_refusal("unsupported_model", "model", provider),))
-    if effort is not None and (model_kind != PIN or effort not in advertised[model].efforts):
-        return ProfileBinding(None, (_refusal("unsupported_effort", "effort", provider),))
+    model_kind = PIN if status == "exact" else (PROVIDER_DEFAULT if model is None else ALIAS)
+    params = tuple(tuple(pair.split("=")) for pair in effort.split(",")) if effort else ()
     return ProfileBinding(
         BoundProfile(
             provider=provider,
@@ -266,7 +321,20 @@ def bind_profile(request: object, capabilities: object, readiness: object) -> Pr
             effort=effort,
             effort_kind=OMITTED if effort is None else PIN,
             environment_fingerprint=request.environment_fingerprint,
+            params=params,
         )
+    )
+
+
+def _valid_effort_binding(bound: BoundProfile) -> bool:
+    if bound.effort is None:
+        return bound.effort_kind == OMITTED and not bound.params
+    return (
+        bound.provider == "cursor-cloud"
+        and bound.model_kind == PIN
+        and bool(bound.model)
+        and bound.effort_kind == PIN
+        and _variant_key(bound.params) == bound.effort
     )
 
 
@@ -275,8 +343,8 @@ def lane_for(
 ) -> Lane:
     if not isinstance(bound, BoundProfile):
         raise TypeError("lane_for needs a BoundProfile")
-    if bound.effort is not None:
-        raise ValueError("no trial runner can carry a pinned effort")
+    if not _valid_effort_binding(bound):
+        raise ValueError("effort does not match the transport binding")
     if environment_fingerprint(bound.provider, environment_name) != bound.environment_fingerprint:
         raise ValueError("environment does not match the bound profile")
     return Lane(
@@ -286,6 +354,7 @@ def lane_for(
         base_ref=base_ref,
         environment_name=environment_name,
         model=bound.model,
+        model_params=bound.params,
     )
 
 
@@ -339,6 +408,8 @@ def qualify_attempt(
 
     if provider not in TRIAL_PROVIDERS:
         return refused("invalid_field", "provider")
+    if not _valid_effort_binding(bound):
+        return refused("invalid_field", "effort")
     if not isinstance(attempt_id, str) or not attempt_id.strip():
         return refused("invalid_field", "attempt_id")
     if not _finite(launched_at):
@@ -381,7 +452,8 @@ def qualify_attempt(
             if not isinstance(setting, str) or not setting.strip():
                 return refused("invalid_field", field)
             observed.add(setting)
-        if receipt.model == bound.model and receipt.effort == bound.effort:
+        trusted = bound.effort_kind == OMITTED or receipt.source == "independent"
+        if trusted and receipt.model == bound.model and receipt.effort == bound.effort:
             settings_match = True
 
     refusals = []
@@ -397,7 +469,9 @@ def qualify_attempt(
         return ProfileVerdict(provider, returned, False, False, tuple(refusals))
 
     model_attributed = bound.model_kind == PIN and settings_match
-    return ProfileVerdict(provider, returned, True, model_attributed, ())
+    return ProfileVerdict(
+        provider, returned, True, model_attributed, (), profile_attributed=model_attributed and bound.effort_kind == PIN
+    )
 
 
 def _rerendered(refusal: object) -> ReadinessRefusal:
@@ -408,8 +482,6 @@ def _rerendered(refusal: object) -> ReadinessRefusal:
 
 
 def profile_report(outcomes: object) -> ProfileReport:
-    """`comparison` is `model` only when every attempt of both providers attributes its pinned model,
-    `platform` when every attempt attributes at least its environment, and `none` otherwise."""
     counts = {provider: dict.fromkeys(_COVERAGE_COUNTS, 0) for provider in TRIAL_PROVIDERS}
     refusals: list[ReadinessRefusal] = []
     if not isinstance(outcomes, Sequence) or isinstance(outcomes, (str, bytes)):
@@ -426,13 +498,17 @@ def profile_report(outcomes: object) -> ProfileReport:
             row["attempts"] += 1
             row["returned"] += outcome.returned is True
             row["platform_attributed"] += outcome.platform_attributed is True
-            row["model_attributed"] += outcome.platform_attributed is True and outcome.model_attributed is True
+            if outcome.platform_attributed is True and outcome.model_attributed is True:
+                row["model_attributed"] += 1
+                row["profile_attributed"] += outcome.profile_attributed is True
         else:
             refusals.append(_refusal("invalid_field", "verdicts", None))
 
     coverage = tuple(ProviderCoverage(provider, **row) for provider, row in counts.items())
     comparable = not refusals and all(c.attempts for c in coverage)
-    if comparable and all(c.model_attributed == c.attempts for c in coverage):
+    if comparable and all(c.profile_attributed == c.attempts for c in coverage):
+        comparison = PROFILE_COMPARISON
+    elif comparable and all(c.model_attributed == c.attempts for c in coverage):
         comparison = MODEL_COMPARISON
     elif comparable and all(c.platform_attributed == c.attempts for c in coverage):
         comparison = PLATFORM_COMPARISON
