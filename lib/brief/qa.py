@@ -447,10 +447,12 @@ def _boot_receipt_fn(facts: LaneFacts, kind: _Kind) -> str:
     template = _receipt_payload(facts, kind, "boot", "%s")
     folder = _startup_folder(facts)
     link = next(s.link for s in facts.links.startup if s.phase == "boot")
+    fmt = shlex.quote(template + "\\n")
+    target = f"{folder}/boot.json"
     return (
         "boot_receipt() {\n"
-        f'mkdir -p {folder} && printf {shlex.quote(template + "\\n")} "$1" > {folder}/boot.json && '
-        f"{_post(link, f'{folder}/boot.json', bounded=True)} || true\n"
+        f'mkdir -p {folder} && printf {fmt} "$1" > {target} && '
+        f"{_post(link, target, bounded=True)} || true\n"
         "}"
     )
 
