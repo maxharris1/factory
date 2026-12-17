@@ -6827,16 +6827,21 @@ def test_timeout_observation(tmp_path: Path, replay_root: Path, case: str, stage
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
-def test_refused_launch_never_reaches_acceptance(tmp_path: Path) -> None:
+def test_launch_failure_class_is_recorded_on_the_failing_attempt(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=1)
-    lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed("bad image"))
+    link = "https://private.invalid/workspace/session_private?brief=private-text"
+    lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed(f"bad image {link} token=private-token"))
     lab.tick()
 
     [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
     assert saved["reached"] == "LAUNCH_CALLED"
     assert lab.run.rows("SELECT agent_id, state, reason FROM qa_lanes") == [(None, "gap", "launch-failed:LaunchFailed")]
     assert not lab.launched()
+    assert saved.get("launch_failure") == "cli-rejected"
+    assert "cli-rejected" not in str(lab.logs)
+    for canary in ("private.invalid", "/workspace", "session_private", "private-text", "private-token"):
+        assert canary not in json.dumps([saved, lab.logs, lab.posted])
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
@@ -14837,3 +14842,132 @@ def test_stop_reply_classes_share_decisions_and_budget_attention(tmp_path: Path)
             for stage in ("at_budget", "during_backoff", "after_recover")
         }
     assert unconfirmed_decisions["refused"] == unconfirmed_decisions["unknown"]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["success", "unregistered", "limit", "outage", "refused", "malformed"])
+def test_launch_attribution_leaves_routing_and_public_output_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from unittest.mock import Mock
+
+    lab = Lab(tmp_path, lanes=1, gate="block", allocation=QaAllocation(1, (("claude-cloud", 100),)))
+    runner = lab.fakes["claude-cloud"]
+    launch = Mock(wraps=runner.launch)
+    monkeypatch.setattr(runner, "launch", launch)
+    job = _qa_job_id(lab, _ready_thread(lab))
+    start = lab.run.now[0]
+    if case == "unregistered":
+        lab.worker.runners = {"cursor-cloud": lab.fakes["cursor-cloud"]}
+    elif case == "limit":
+        runner.launch_errors.append(UsageLimit("at limit"))
+    elif case == "outage":
+        runner.launch_errors.append(RunnerOutage("unavailable"))
+    elif case == "refused":
+        runner.launch_errors.append(LaunchFailed("refused"))
+    elif case == "malformed":
+        with pytest.raises(LaunchFailed) as caught:
+            claude_cloud.parse_launch_output("incomplete")
+        runner.launch_errors.append(caught.value)
+    lab.tick(3)
+
+    assert launch.call_count == (0 if case == "unregistered" else 1)
+    assert lab.run.rows("SELECT runner, until FROM qa_runner_backoff") == (
+        [("claude-cloud", start + BACKOFF_SECONDS)] if case in ("limit", "outage") else []
+    )
+    failures = {"outage": "RunnerOutage", "refused": "LaunchFailed", "malformed": "LaunchFailed"}
+    assert lab.run.rows("SELECT failures, last_error FROM qa_runner_failures") == (
+        [(1, failures[case])] if case in failures else []
+    )
+    if case in ("unregistered", "limit", "outage"):
+        assert lab.run.rows("SELECT state, attempt FROM jobs WHERE id = ?", job) == [("queued", 1)]
+        assert lab.lanes() == [] and not lab.posted
+        if case == "unregistered":
+            [(detail,)] = lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-unserved'")
+            assert json.loads(detail)["reasons"] == {"claude-cloud": "unregistered"}
+        else:
+            assert lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-requeued'") == [
+                ("claude-cloud:UsageLimit" if case == "limit" else "claude-cloud:RunnerOutage",)
+            ]
+    elif case == "success":
+        assert lab.header()["result"] == "PASS"
+        assert len(lab.launched()) == 1
+        [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+        assert "launch_failure" not in saved
+    else:
+        assert lab.header()["result"] == "BLOCKED"
+        assert lab.lanes() == [(0, "head", 1, "gap", "launch-failed:LaunchFailed", "claude-cloud")]
+        assert "lane 1 (head): gap, launch-failed:LaunchFailed" in lab.only_comment()
+        assert "no-reply" not in lab.only_comment()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    ["config", "checkout", "workspace-refused", "cli-rejected", "no-reply", "unknown",
+     "reported", "cancelled", "brief", "timeout", "retry"],
+)
+def test_private_diagnosis_reconstructs_launch_attribution_from_the_worker(tmp_path: Path, case: str) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    start = lab.run.now[0]
+    run_id = _ready_thread(lab)
+    canaries = ("private-message", "/private/work", "https://secret.invalid", "session_private",
+                "sk-ant-synthetic-secret", "private-brief")
+    errors = lab.fakes["claude-cloud"].launch_errors
+    failure = None
+    if case == "brief":
+        errors.append(claude_cloud.BriefTooLarge("oversized brief"))
+    elif case in ("timeout", "cancelled"):
+        lab.silent.add((0, 1))
+    elif case == "retry":
+        lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    elif case != "reported":
+        failure = qa_lane_progress.LaunchFailureClass(case)
+        error = LaunchFailed(" ".join(canaries))
+        if case != "unknown":
+            claude_cloud._attributed(error, failure)
+        errors.append(error)
+    lab.tick()
+    lab.worker = lab.new_worker()
+    if case == "cancelled":
+        _cancel_by_new_head(lab)
+    elif case == "retry":
+        with pytest.raises(LaunchFailed) as caught:
+            claude_cloud.parse_launch_output("incomplete")
+        errors.append(caught.value)
+        failure = qa_lane_progress.LaunchFailureClass.NO_REPLY
+    lab.tick(11 if case == "timeout" else 3)
+
+    db = lab.run.queue.path
+    until = datetime.fromtimestamp(lab.run.now[0], timezone.utc)
+    progress = load_progress(db.parent / "qa-progress")
+    report = build_diagnosis(
+        load_observations_from_db(db, repo=REPO, until=until), progress, repo=REPO,
+        since=datetime.fromtimestamp(start - 1, timezone.utc), until=until,
+    )
+    assert report.reconciliation.reconciled
+    runner = report.runners["claude-cloud"]
+    counts = runner.launch_failures
+    assert counts.reconciled and counts.total == int(failure is not None)
+    if failure is not None:
+        attempt = 2 if case == "retry" else 1
+        assert [(p["run_id"], p["attempt"], p["launch_failure"]) for p in progress if "launch_failure" in p] == [
+            (run_id, attempt, failure.value)
+        ]
+        assert runner.attempt_outcomes == {"failed": attempt}
+        assert counts.by_class[failure] == counts.by_phase[qa_lane_progress.LAUNCH_FAILURE_PHASE[failure]] == 1
+        assert lab.header()["result"] == "BLOCKED"
+        assert f"lane {attempt} (head): gap, launch-failed:LaunchFailed" in lab.only_comment()
+        assert failure.value not in lab.only_comment()
+    else:
+        assert all("launch_failure" not in p for p in progress)
+        outcome = {"reported": "product", "cancelled": "cancelled", "brief": "failed", "timeout": "no-result"}[case]
+        assert runner.attempt_outcomes == {outcome: 1}
+        if case == "timeout":
+            assert lab.lanes()[0][4] == "no-result-in-time"
+            assert runner.stage_counts == {"accepted-observer-unavailable": 1}
+    outputs = json.dumps([progress, report_to_dict(report), render_text(report), lab.posted])
+    for canary in canaries:
+        assert canary not in outputs
+    assert "sk-ant-synthetic-secret" not in str(lab.logs)
+    assert "https://secret.invalid" not in str(lab.logs)

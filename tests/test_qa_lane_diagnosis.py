@@ -3376,3 +3376,55 @@ def test_stop_survival_output_redacted(tmp_path: Path, reply_class: StopReplyCla
     ):
         for surface in surfaces:
             assert canary not in surface
+
+
+def test_launch_failure_breakdown_by_phase_and_class():
+    runner = "claude-cloud"
+    reason = "launch-failed:LaunchFailed"
+    observations = []
+    progress = []
+    for index, case in enumerate((
+        "config", "retry", "legacy", "missing", "conflict", "accepted", "wrong-run", "wrong-attempt",
+        "invalid", "foreign", "brief", "outage", "limit", "agent",
+    )):
+        start = 10 * index
+        attempt = 2 if case == "retry" else 1
+        observations.append(_obs(
+            case, start + 5, "gap", started=start, runner=runner, slice=0 if case == "retry" else index,
+            reason={"brief": "launch-failed:BriefTooLarge", "outage": "launch-failed:RunnerOutage",
+                    "limit": "launch-failed:UsageLimit"}.get(case, reason),
+            repo="acme/other" if case == "foreign" else REPO,
+            extra={"run_id": "run-1", "attempt": attempt, "has_agent_id": case == "agent"},
+        ))
+        if case == "missing":
+            continue
+        milestones = {"LAUNCH_CALLED": start}
+        if case == "accepted":
+            milestones["RUNNER_ACCEPTED"] = start + 1
+        record = _progress_record(
+            case, runner=runner, milestones=milestones, legacy=case == "legacy",
+            run_id="wrong" if case == "wrong-run" else "run-1", attempt=2 if case == "wrong-attempt" else attempt,
+        )
+        if case != "legacy":
+            record["activity_observable"] = False
+            if case not in ("limit", "outage"):
+                record["launch_failure"] = {
+                    "retry": "no-reply", "foreign": "checkout", "invalid": "arbitrary-private-text",
+                }.get(case, "config")
+        progress.append(record)
+        if case == "conflict":
+            progress.append(dict(record, launch_failure="no-reply"))
+
+    report = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+    assert report.reconciliation.reconciled and report.reconciliation.retries == 1
+    assert report.runners[runner].attempts == 13
+    counts = report_to_dict(report)["runners"][runner]["launch_failures"]
+    assert counts == {
+        "total": 12, "reconciled": True,
+        "by_phase": {"pre-invocation": 1, "possibly-submitted": 1, "unknown": 10},
+        "by_class": {"config": 1, "checkout": 0, "workspace-refused": 0,
+                     "cli-rejected": 0, "no-reply": 1, "unknown": 10},
+    }
+    assert "possibly-submitted=1" in render_text(report)
+    assert "arbitrary-private-text" not in render_text(report) + json.dumps(report_to_dict(report))
+    assert report == build_diagnosis(reversed(observations), reversed(progress), repo=REPO, since=SINCE, until=UNTIL)
