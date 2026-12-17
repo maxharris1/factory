@@ -329,10 +329,11 @@ _DATA_ASSERTION = re.compile(
 _SENTENCE = re.compile(r"[^.;!?]+")
 _API_CONTEXT = re.compile(r"\b(?:apis?|endpoints?|json|responses?|payloads?)\b", re.IGNORECASE)
 _API_PAGE = re.compile(
-    r"(?:\b(?P<owner>[\w-]+)'s\s+)?\b(?P<ordinal>first|last|next|previous|prior|final|\d+(?:st|nd|rd|th)?)\s+page\b",
+    r"(?:\b(?P<owner>[\w-]+)'s\s+|\b(?P<pronoun>its|their)\s+)?\b(?P<ordinal>first|last|next|previous|prior|final|\d+(?:st|nd|rd|th)?)\s+page\b",
     re.IGNORECASE,
 )
 _API_FRAME = re.compile(r"^\s*(?:in|within|from|for|across|of)\b", re.IGNORECASE)
+_PAGINATION = re.compile(r"\b(?:paginat\w*|paged|pages)\b", re.IGNORECASE)
 _UI_LABEL_NOUN = (
     r"(?:error\s+(?:messages?|texts?|copy|notices?|alerts?|banners?|toasts?|cards?|summaries?|labels?|badges?|dialogs?|modals?|states?)|"
     r"messages?|warnings?|notices?|alerts?|texts?|labels?|badges?|cards?|forms?|"
@@ -1520,21 +1521,23 @@ def _is_ui_clause_with_shared_metric(clause: str) -> bool:
     )
 
 
-def _api_owns_page(clause: str, page: re.Match[str], framed: bool) -> bool:
+def _api_owns_page(clause: str, page: re.Match[str], lead: str) -> bool:
     if owner := page.group("owner"):
         return bool(_API_CONTEXT.fullmatch(owner))
-    return framed or bool(_API_CONTEXT.search(clause, 0, page.start()))
+    paged_lead = bool(_API_CONTEXT.search(lead) and _PAGINATION.search(lead))
+    if paged_lead and (page.group("pronoun") or _API_FRAME.match(lead)):
+        return True
+    return bool(_API_CONTEXT.search(clause, 0, page.start()))
 
 
 def _mask_api_pages(sentence: re.Match[str]) -> str:
     clauses = sentence.group(0).split(",")
     for idx, clause in enumerate(clauses):
         lead = clauses[idx - 1] if idx else ""
-        framed = bool(_API_FRAME.match(lead) and _API_CONTEXT.search(lead))
         clauses[idx] = _API_PAGE.sub(
             lambda page: (
                 clause[page.start():page.start("ordinal")] + f"{page.group('ordinal')} batch"
-                if _api_owns_page(clause, page, framed)
+                if _api_owns_page(clause, page, lead)
                 else page.group(0)
             ),
             clause,

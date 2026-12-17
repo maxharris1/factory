@@ -3729,9 +3729,12 @@ def test_a_sequencing_word_keeps_the_missing_live_proof_advisory(claim: str, wor
         "review: The paginated API response still shows its last page. (req: last-page, proof: api-test)",
         "review: In the paginated API response, the last page shows two records. (req: last-page, proof: api-test)",
         "review: In the paginated API response, the last page now shows two records. (req: last-page, proof: api-test)",
+        "review: When the API response is paginated, its last page shows two records. (req: last-page, proof: api-test)",
+        "review: When the API response is paginated, its last page now shows two records. (req: last-page, proof: api-test)",
     ],
     ids=["database", "log-count", "log-banner-text", "api-last-page", "api-shows-last-page",
-         "api-last-page-records", "api-last-page-now-records"],
+         "api-last-page-records", "api-last-page-now-records", "paginated-its-last-page",
+         "paginated-its-last-page-now"],
 )
 def test_sequenced_backend_controls_stay_free_of_the_live_proof_advisory(control: str) -> None:
     res = _assert_parser_parity(_pairing_draft(_HAPPY, control), factory=_blocking_factory(), feature_ids=(_RUN,))
@@ -3790,9 +3793,13 @@ def test_sequenced_visible_claim_with_qa_off_reports_off() -> None:
             "When the API times out, the last page shows an error.",
             "When the API times out, the last page then shows an error.",
         ),
+        (
+            "In the event of an API timeout, the last page shows an error in the checkout wizard.",
+            "In the event of an API timeout, the last page then shows an error in the checkout wizard.",
+        ),
     ],
     ids=["log-then-panel", "response-and-panel", "screen-last-page", "api-then-wizard-last-page",
-         "api-then-last-page"],
+         "api-then-last-page", "in-event-of-api-timeout-last-page"],
 )
 def test_a_service_condition_keeps_its_visible_outcome_flagged(plain: str, sequenced: str) -> None:
     def draft(text: str) -> str:
