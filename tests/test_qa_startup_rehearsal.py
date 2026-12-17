@@ -6,6 +6,7 @@ import re
 import shlex
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -29,10 +30,10 @@ from lib.qa_lane_progress import Milestone
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP
 from scripts import qa_startup_rehearsal as rehearsal
 from scripts.qa_startup_rehearsal import (
-    BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, ArmResult, CaseParity, FakeUploadCollector,
+    BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, RISKS, ArmResult, CaseParity, FakeUploadCollector,
     ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _drive, _git_env, _Invocation, _parity_diffs,
     _stranger_server, anchor_facts, build_comparison_report, compare_case, compare_stages, main,
-    render_candidate_brief, run_baseline, run_candidate_startup,
+    measure_sizes, render_candidate_brief, run_baseline, run_candidate_startup, summarize_seconds,
 )
 from tests.procs import alive as running
 from tests.regenerate_brief_snapshots import QA_FACTS
@@ -1338,6 +1339,9 @@ def test_fault_matrix(case, runner):
 
     base, cand = parity.baseline, parity.candidate
     for arm in (base, cand):
+        if CASES[case].fault:
+            assert len(arm.startup_seconds) == 2
+            assert all(seconds > 0 for seconds in arm.startup_seconds)
         assert len(arm.stages) == 4 and "false_success" not in verdicts(arm)
         assert arm.live_services <= 1
         assert arm.foreign_alive is (True if case in ("repeated", "interrupted-restart", "concurrent") else None)
@@ -1549,6 +1553,75 @@ def test_report_hygiene_accepts_trusted_report_text():
         head, digest, f"head={head} sha256={digest}",
     ):
         assert rehearsal.validate_report_hygiene(text) == ()
+
+
+def test_template_sizes_count_agent_actions_and_delivery_modes():
+    claude, cursor = measure_sizes()
+    assert (claude.runner, cursor.runner) == ("claude-cloud", "cursor-cloud")
+    assert claude.launch_cap == 131072 - 1 and cursor.launch_cap is None
+    assert replace(claude, runner=cursor.runner, launch_cap=None, delivery=tuple(
+        replace(mode, cap_headroom=None) for mode in claude.delivery
+    )) == cursor
+
+    facts = anchor_facts()
+    baseline = render_qa_brief(facts, claude.runner)
+    candidate = render_candidate_brief(facts, claude.runner, spec_path="/tmp/qa-startup/spec.json")
+    for arm, brief, start in (("baseline", baseline, "## Exact commit"), ("candidate", candidate, "## Startup")):
+        startup = brief[brief.index(start):brief.index("\n\n## Driving\n")]
+        assert getattr(claude, f"{arm}_startup_bytes") == len(startup.encode())
+        assert getattr(claude, f"{arm}_startup_lines") == len(startup.splitlines())
+        assert getattr(claude, f"{arm}_startup_actions") == len(_fenced_blocks(startup))
+    assert claude.baseline_startup_actions > claude.candidate_startup_actions == 1
+
+    modes = {entry.mode: entry for entry in claude.delivery}
+    assert len(claude.delivery) == len(modes) == 4
+    for entry in claude.delivery:
+        assert entry.total_bytes == entry.prompt_bytes + entry.staged_bytes
+        assert entry.cap_headroom == claude.launch_cap - entry.prompt_bytes
+    brief, repo, image, inline = (modes[key] for key in ("brief-only", "in-base-repo", "image-pinned", "inline"))
+    assert brief.prompt_bytes == len(baseline.encode()) and brief.staged_bytes == 0
+    assert repo.prompt_bytes == image.prompt_bytes == len(candidate.encode())
+    assert repo.staged_bytes > 0
+    assert claude.lib_closure_bytes > claude.launch_cap
+    assert image.staged_bytes == repo.staged_bytes + SCRIPT.stat().st_size + claude.lib_closure_bytes
+    assert inline.staged_bytes == 0 and inline.prompt_bytes == image.total_bytes
+    assert inline.cap_headroom < 0 < image.cap_headroom
+
+
+def test_arm_timing_is_recorded_per_invocation():
+    row = compare_case("reuse", "claude-cloud")
+    assert row.diffs == ()
+    for arm in (row.baseline, row.candidate):
+        assert len(arm.startup_seconds) == 2
+        assert all(seconds > 0 for seconds in arm.startup_seconds)
+
+    slower = replace(row.baseline, startup_seconds=(10.0, 20.0))
+    assert _parity_diffs(row.baseline, slower) == ()
+    report = build_comparison_report((row, replace(row, candidate=slower)), ())
+    assert report.recommendation == "go" and report.diffs == report.divergences == ()
+    assert report.to_dict()["timing"] == {
+        "baseline": summarize_seconds(row.baseline.startup_seconds * 2),
+        "candidate": summarize_seconds(row.candidate.startup_seconds + slower.startup_seconds),
+    }
+
+
+def test_timing_summary_reports_spread_and_handles_single_trial():
+    samples = [1, 2, 4]
+    assert summarize_seconds(samples) == {
+        "n": 3, "median": 2, "min": 1, "max": 4, "stdev": statistics.stdev(samples),
+    }
+    assert summarize_seconds([2.5]) == {"n": 1, "median": 2.5, "min": 2.5, "max": 2.5, "stdev": None}
+    with pytest.raises(ValueError):
+        summarize_seconds([])
+
+
+def test_risk_register_covers_delivery_and_version_risks():
+    assert len({r.id for r in RISKS}) == len(RISKS)
+    assert {r.kind for r in RISKS} == {"delivery", "version"}
+    assert {"pre-staged-spec", "s3-form-fields", "lib-import-closure"} <= {r.id for r in RISKS if r.kind == "delivery"}
+    assert {"spec-schema-version", "python-version", "image-tools"} <= {r.id for r in RISKS if r.kind == "version"}
+    assert all(r.risk.strip() and r.evidence.strip() and r.mitigation.strip() for r in RISKS)
+    assert build_comparison_report((), ()).to_dict()["risks"] == [asdict(r) for r in RISKS]
 
 
 def test_compare_cli_reports_recommendation_and_sizes(capsys):

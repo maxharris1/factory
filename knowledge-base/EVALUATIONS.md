@@ -85,6 +85,21 @@ For report text, [validate_report_hygiene](../scripts/qa_startup_rehearsal.py)
 returns the sorted categories of suspected leaks. An empty tuple means no
 pattern matched. The check leaves the text unchanged.
 
+## What does one startup command save?
+
+The [offline comparison](../scripts/qa_startup_rehearsal.py) counts each fenced
+startup block as one action, including conditional steps. Delivery bytes include
+the full prompt and any staged files. The repository mode assumes the clone
+already contains the script and its imports. Image and inline modes count the
+script and the local `lib` files loaded by a fresh import. Only prompt bytes
+consume Claude's argument limit. Cursor headroom is unknown.
+
+Each arm pools elapsed seconds per invocation across the selected cases and
+templates, including interruptions and retries. One sample has no sample
+standard deviation. The [rehearsal tests](../tests/test_qa_startup_rehearsal.py)
+check that timing leaves parity unchanged. A passing comparison alone cannot
+establish delivery feasibility or provider reliability.
+
 ## Could a failed Claude launch already be running?
 
 [Private lane diagnosis](../lib/qa_lane_diagnosis.py) counts each resolved

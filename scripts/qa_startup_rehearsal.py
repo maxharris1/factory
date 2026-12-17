@@ -9,6 +9,7 @@ import shlex
 import signal
 import socket
 import ssl
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -977,8 +978,42 @@ _INTEGRATION_CONCERNS = (
     "On healthy reuse, the candidate idempotently re-posts checkout-start, checkout, and doctor-passed to the same S3 keys without re-posting boot or ready.",
 )
 _SIZE_NOTE = (
-    "Startup byte and line figures describe rendered prompt size only; "
-    "they establish no causal claim and support no provider-reliability inference."
+    "Startup bytes and lines measure rendered prompts. These offline results establish no causal link "
+    "between prompt size and provider reliability. "
+    "Actions count fenced command blocks, including conditional steps. Delivery counts raw bytes of the "
+    "prompt and staged files, excluding the existing clone, transport encoding and signed S3 form fields "
+    "absent from the candidate spec. Only prompt bytes consume launch argument space."
+)
+
+
+@dataclass(frozen=True)
+class Risk:
+    id: str
+    kind: Literal["delivery", "version"]
+    risk: str
+    evidence: str
+    mitigation: str
+
+
+RISKS = (
+    Risk("pre-staged-spec", "delivery", "A missing spec blocks startup. A stale spec can target the wrong lane.",
+         "run_candidate writes a local file before invoking startup --spec. The brief carries only its path.",
+         "Stage a trusted spec for the exact lane, attempt and commit before launch and verify its identity."),
+    Risk("s3-form-fields", "delivery", "The candidate cannot deliver receipts to the signed S3 upload form.",
+         "_post_receipt sends only the file to a phase URL. UploadLink requires form fields before the file.",
+         "Carry the signed fields per phase and exercise multipart posts against a validating collector."),
+    Risk("lib-import-closure", "delivery", "The script depends on local modules that can overflow the launch argument.",
+         "The imported lib files alone (lib_closure_bytes) exceed the Claude launch_cap. Inline headroom is negative.",
+         "Pin the script and matching lib sources together and test startup in a clean image."),
+    Risk("spec-schema-version", "version", "A mismatched reader can misinterpret a staged spec.",
+         "Receipts declare schema 1. StartupSpec.load has no spec version to check.",
+         "Version the spec and reject unsupported versions before checkout."),
+    Risk("python-version", "version", "The cloud interpreter may be incompatible with the entry point.",
+         "The CI workflow pins Python 3.12. The startup command invokes python3 without a version check.",
+         "Pin Python and its dependencies in the image and test imports with that interpreter."),
+    Risk("image-tools", "version", "Image changes can break checkout, ownership checks or health checks.",
+         "Startup uses git, fcntl and Linux /proc. The factory.md lane doctor uses curl.",
+         "Check git worktree support, locking, /proc visibility and curl in the image before launch."),
 )
 _HYGIENE = {
     "url": re.compile(r"\b[a-zA-Z][\w+.-]*://|\b(?:\d{1,3}\.){3}\d{1,3}\b"),
@@ -1022,6 +1057,7 @@ class ArmResult:
     interrupted_line: str | None = None
     overlapped: bool | None = None
     counts: ObservationCounts = ObservationCounts()
+    startup_seconds: tuple[float, ...] = field(default=(), compare=False)
 
 
 _PARITY_ATTRS = ("ready", "head", "accepted_phases", "launches", "stranger_alive", "stages", "live_services", "foreign_alive")
@@ -1044,16 +1080,39 @@ class CaseParity:
 
 
 @dataclass(frozen=True)
+class DeliveryMode:
+    mode: str
+    prompt_bytes: int
+    staged_bytes: int
+    total_bytes: int
+    cap_headroom: int | None
+
+
+@dataclass(frozen=True)
 class TemplateSizes:
     runner: str
     baseline_startup_bytes: int
     baseline_startup_lines: int
+    baseline_startup_actions: int
     baseline_boot_bytes: int
     baseline_boot_lines: int
     baseline_brief_bytes: int
     candidate_startup_bytes: int
     candidate_startup_lines: int
+    candidate_startup_actions: int
     candidate_brief_bytes: int
+    lib_closure_bytes: int
+    launch_cap: int | None
+    delivery: tuple[DeliveryMode, ...]
+
+
+def summarize_seconds(samples: Sequence[float]) -> dict[str, float | None]:
+    if not samples:
+        raise ValueError("expected at least one startup sample")
+    return {
+        "n": len(samples), "median": statistics.median(samples), "min": min(samples), "max": max(samples),
+        "stdev": statistics.stdev(samples) if len(samples) > 1 else None,
+    }
 
 
 @dataclass(frozen=True)
@@ -1065,12 +1124,18 @@ class ComparisonReport:
     integration_concerns: tuple[str, ...]
     size_note: str
     divergences: tuple[dict[str, Any], ...] = ()
+    risks: tuple[Risk, ...] = RISKS
 
     def to_dict(self) -> dict[str, Any]:
+        timing = {}
+        for arm in ("baseline", "candidate"):
+            samples = [s for row in self.parities for s in getattr(row, arm).startup_seconds]
+            timing[arm] = summarize_seconds(samples) if samples else None
         return {
             "recommendation": self.recommendation, "diffs": list(self.diffs), "divergences": list(self.divergences),
             "sizes": [asdict(item) for item in self.sizes],
             "parities": [item.to_dict() for item in self.parities],
+            "timing": timing, "risks": [asdict(risk) for risk in self.risks],
             "integration_concerns": list(self.integration_concerns), "size_note": self.size_note,
         }
 
@@ -1174,6 +1239,7 @@ class _Invocation:
     doctor_failed: bool = False
     setup_line: str | None = None
     refused: bool = False
+    elapsed: float = 0.0
 
 
 def _wait_until(predicate: Callable[[], bool], timeout: float = 60.0) -> bool:
@@ -1190,10 +1256,15 @@ def _drive(
     worktree: Path, base_url: str, launched: Callable[[], bool],
     contended: Callable[[Sequence[subprocess.Popen]], bool],
 ) -> tuple[_Invocation | None, list[_Invocation], bool | None]:
+    def timed(track: Callable[[subprocess.Popen], None]) -> _Invocation:
+        start = time.monotonic()
+        result = invoke(track)
+        return replace(result, elapsed=time.monotonic() - start)
+
     if case.fault is None:
         results: list[_Invocation] = []
         for _ in range(case.runs):
-            results.append(invoke(lambda proc: None))
+            results.append(timed(lambda proc: None))
             if not results[-1].ready:
                 break
         return None, results, None
@@ -1204,11 +1275,11 @@ def _drive(
 
     procs: list[subprocess.Popen] = []
     with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(invoke, procs.append)
+        first = pool.submit(timed, procs.append)
         _wait_until(lambda: launched() or first.done())
         if case.fault == "concurrent":
             later: list[subprocess.Popen] = []
-            second = pool.submit(invoke, later.append)
+            second = pool.submit(timed, later.append)
             _wait_until(lambda: contended(later) or second.done(), 30.0)
             overlapped = not first.done() and contended(later)
             release()
@@ -1218,7 +1289,7 @@ def _drive(
         interrupted = first.result()
     release()
     _wait_until(lambda: _probe(base_url, 1.0)[0] or not _live_groups(worktree))
-    return interrupted, [invoke(lambda proc: None)], None
+    return interrupted, [timed(lambda proc: None)], None
 
 
 def _arm_result(
@@ -1247,6 +1318,7 @@ def _arm_result(
         foreign_alive=None if foreign is None else foreign.poll() is None,
         interrupted_line=interrupted.setup_line if interrupted else None,
         overlapped=overlapped,
+        startup_seconds=tuple(item.elapsed for item in every),
     )
 
 
@@ -1525,6 +1597,19 @@ def run_baseline(
                        stranger_url=stranger_url, foreign=foreign, overlapped=overlapped)
 
 
+def _spec_payload(
+    facts: LaneFacts, clone: Path, worktree: Path, startup_dir: Path, receipt_urls: Mapping[str, str], deadline: float,
+) -> bytes:
+    return json.dumps({
+        "clone_dir": str(clone), "commit": facts.commit, "worktree_dir": str(worktree),
+        "startup_dir": str(startup_dir), "run_id": facts.run_id, "lane_no": facts.lane, "attempt": facts.attempt,
+        "receipt_urls": dict(receipt_urls), "deadline_epoch": deadline,
+        "lane": {"boot": facts.lane_config.boot, "base_url": facts.lane_config.base_url,
+                 "doctor": list(facts.lane_config.doctor), "recover": facts.lane_config.recover,
+                 "outputs": list(_CASE_OUTPUTS)},
+    }).encode()
+
+
 def run_candidate(
     facts: LaneFacts, runner: str, clone: Path, root: Path, env: Mapping[str, str] | None = None, *,
     collector: FakeUploadCollector, case: ComparisonCase = _SINGLE, stranger_url: str | None = None,
@@ -1534,14 +1619,8 @@ def run_candidate(
     run_env = _git_env(env)
     root.mkdir(parents=True, exist_ok=True)
     worktree, startup_dir, spec_path = root / "worktree", root / "startup", root / "startup-spec.json"
-    spec_path.write_text(json.dumps({
-        "clone_dir": str(clone), "commit": facts.commit, "worktree_dir": str(worktree),
-        "startup_dir": str(startup_dir), "run_id": facts.run_id, "lane_no": facts.lane, "attempt": facts.attempt,
-        "receipt_urls": collector.urls(), "deadline_epoch": time.time() + HANDOVER_RESERVE_SECONDS + case.startup_seconds,
-        "lane": {"boot": facts.lane_config.boot, "base_url": facts.lane_config.base_url,
-                 "doctor": list(facts.lane_config.doctor), "recover": facts.lane_config.recover,
-                 "outputs": list(_CASE_OUTPUTS)},
-    }), encoding="utf-8")
+    deadline = time.time() + HANDOVER_RESERVE_SECONDS + case.startup_seconds
+    spec_path.write_bytes(_spec_payload(facts, clone, worktree, startup_dir, collector.urls(), deadline))
 
     brief = render_candidate_brief(facts, runner, spec_path=spec_path, script=Path(__file__).resolve())
     blocks = _fenced_blocks(_sections(brief)["Startup"])
@@ -1718,8 +1797,27 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
         return CaseParity(case_name, runner, baseline, candidate, diffs)
 
 
+def _lib_closure_bytes() -> int:
+    probe = """
+import sys
+from pathlib import Path
+sys.path.insert(0, ".")
+from scripts.qa_startup_rehearsal import ROOT
+files = {Path(m.__file__).resolve() for m in sys.modules.values() if getattr(m, "__file__", None)}
+print(sum(path.stat().st_size for path in files if path.is_relative_to(ROOT / "lib")))
+"""
+    return int(subprocess.check_output([sys.executable, "-I", "-c", probe], cwd=ROOT))
+
+
 def measure_sizes(runners: Sequence[str] = CLOUD_RUNNERS) -> tuple[TemplateSizes, ...]:
-    facts, spec_path = anchor_facts("https://uploads.rehearsal.invalid"), Path("/tmp/qa-startup/spec.json")
+    from lib.qa_runners._claude_cloud_exec import LAUNCH_ARGUMENT_CAP
+
+    facts, spec_path = anchor_facts(), Path("/tmp/qa-startup/spec.json")
+    urls = {phase: f"https://uploads.rehearsal.invalid/receipt/{phase}" for phase in STARTUP_PHASES}
+    spec_bytes = len(_spec_payload(facts, Path("/repo"), Path(WORKTREE), spec_path.parent, urls,
+                                   _ANCHOR_NOW.timestamp() + 1800))
+    lib_bytes = _lib_closure_bytes()
+    bundle_bytes = spec_bytes + Path(__file__).stat().st_size + lib_bytes
     sizes = []
     for runner in runners:
         baseline = render_qa_brief(facts, runner)
@@ -1727,10 +1825,26 @@ def measure_sizes(runners: Sequence[str] = CLOUD_RUNNERS) -> tuple[TemplateSizes
         base_startup = baseline[baseline.index("## Exact commit\n"):baseline.index("\n\n## Driving\n")]
         boot_block = _fenced_blocks(_sections(baseline)["Boot"])[0]
         cand_startup = candidate[candidate.index("## Startup\n"):candidate.index("\n\n## Driving\n")]
+        base_bytes, cand_bytes = len(baseline.encode()), len(candidate.encode())
+        cap = LAUNCH_ARGUMENT_CAP - 1 if runner == "claude-cloud" else None
+        delivery = tuple(
+            DeliveryMode(mode, prompt, staged, prompt + staged, None if cap is None else cap - prompt)
+            for mode, prompt, staged in (
+                ("brief-only", base_bytes, 0),
+                ("in-base-repo", cand_bytes, spec_bytes),
+                ("image-pinned", cand_bytes, bundle_bytes),
+                ("inline", cand_bytes + bundle_bytes, 0),
+            )
+        )
         sizes.append(TemplateSizes(
-            runner, len(base_startup.encode()), len(base_startup.splitlines()),
-            len(boot_block.encode()), len(boot_block.splitlines()), len(baseline.encode()),
-            len(cand_startup.encode()), len(cand_startup.splitlines()), len(candidate.encode()),
+            runner=runner,
+            baseline_startup_bytes=len(base_startup.encode()), baseline_startup_lines=len(base_startup.splitlines()),
+            baseline_startup_actions=len(_fenced_blocks(base_startup)),
+            baseline_boot_bytes=len(boot_block.encode()), baseline_boot_lines=len(boot_block.splitlines()),
+            baseline_brief_bytes=base_bytes,
+            candidate_startup_bytes=len(cand_startup.encode()), candidate_startup_lines=len(cand_startup.splitlines()),
+            candidate_startup_actions=len(_fenced_blocks(cand_startup)), candidate_brief_bytes=cand_bytes,
+            lib_closure_bytes=lib_bytes, launch_cap=cap, delivery=delivery,
         ))
     return tuple(sizes)
 

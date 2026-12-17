@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from decimal import Decimal
 from pathlib import Path
-from typing import Literal, get_origin, get_type_hints
+from typing import Literal, Protocol, get_origin, get_type_hints
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
@@ -17,14 +19,18 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from lib import qa_trial_readiness as readiness
+from lib.qa_env_manifest import overlaps_production_state, production_state_dirs
 from lib.qa_trial_limits import (
     TRIAL_PROVIDERS,
     BudgetApproval,
     MeterObservation,
+    MeterProbe,
     OperatorOptIn,
     PreflightAuthorization,
     StopCapability,
+    TrialLedger,
     TrialTarget,
+    check_launch_budget,
     validate_preflight,
 )
 from lib.redact import redact
@@ -135,6 +141,13 @@ def assess(evidence: Mapping[str, object] | None, *, now: float, env: Mapping[st
         reasons.add("readiness-not-qualified")
     preflight = validate_preflight(auth)
     reasons.update(preflight.reasons)
+    if preflight.budget is not None:
+        first, second = TRIAL_PROVIDERS
+        caps = preflight.budget.provider_caps
+        second_reservation = check_launch_budget(
+            preflight, provider=second, worst_case_cost=caps[second], total_reserved=caps[first],
+        )
+        reasons.update(second_reservation.reasons)
     if auth.target is not None:
         if not _frozen_digest_matches(auth.target.manifest_digest):
             reasons.add("manifest-digest-not-frozen")
@@ -151,10 +164,120 @@ def assess(evidence: Mapping[str, object] | None, *, now: float, env: Mapping[st
     )
 
 
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+class PayloadLauncher(Protocol):
+    def launch(self, provider: str, worst_case_cost: Decimal, payload: dict[str, object]) -> str: ...
+
+
+@dataclass
+class _BoundLauncher:
+    launcher: PayloadLauncher
+    payload_json: str
+    attempted: bool = False
+
+    def launch(self, provider: str, worst_case_cost: Decimal) -> str:
+        self.attempted = True
+        return self.launcher.launch(provider, worst_case_cost, json.loads(self.payload_json))
+
+
+@dataclass(frozen=True)
+class PreparedCanary:
+    payload: dict[str, object]
+    binding: str
+
+
+@dataclass(frozen=True)
+class PairLaunch:
+    attempted: tuple[str, ...] = ()
+    reasons: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    refused: tuple[str, ...] = ()
+
+
+def _binding(evidence: Mapping[str, object], forbidden_values: Sequence[str], payload: dict[str, object]) -> str:
+    return hashlib.sha256(_canonical((evidence, forbidden_values, payload)).encode()).hexdigest()
+
+
+def prepare(
+    evidence: Mapping[str, object], *, now: float, env: Mapping[str, str], forbidden_values: Sequence[str] = (),
+) -> PreparedCanary:
+    try:
+        snapshot, forbidden_values = json.loads(_canonical((evidence, forbidden_values)))
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("evidence-invalid:evidence") from None
+    assessment = assess(snapshot, now=now, env=env)
+    if assessment.decision != "go":
+        raise ValueError(",".join(assessment.reasons))
+    receipts, _, _, _ = _load_evidence(snapshot)
+    left, right = (
+        readiness.blinded_arm_payload(receipts[p], forbidden_values=forbidden_values) for p in TRIAL_PROVIDERS
+    )
+    if _canonical(left) != _canonical(right):
+        raise ValueError("payload-mismatch")
+    return PreparedCanary(left, _binding(snapshot, forbidden_values, left))
+
+
+def _isolated_ledger(
+    ledger_dir: Path, receipts: Mapping[str, readiness.ArmReadinessReceipt], env: Mapping[str, str],
+) -> bool:
+    excluded = production_state_dirs(env, None)
+    for receipt in receipts.values():
+        paths = receipt.paths
+        for root in (paths.workspace_root, paths.datastore_root, paths.evidence_root):
+            excluded.update((Path(root), Path(root).resolve()))
+    return not overlaps_production_state(Path(os.path.abspath(ledger_dir)), excluded)
+
+
+def launch_pair(
+    prepared: PreparedCanary,
+    evidence: Mapping[str, object],
+    *,
+    now: float,
+    env: Mapping[str, str],
+    launcher: PayloadLauncher,
+    ledger_dir: Path,
+    forbidden_values: Sequence[str] = (),
+    meter_probe: MeterProbe | None = None,
+) -> PairLaunch:
+    try:
+        snapshot, payload = json.loads(_canonical((evidence, prepared.payload)))
+        binding = _binding(snapshot, forbidden_values, payload)
+    except (TypeError, ValueError, RecursionError):
+        return PairLaunch(refused=("binding-replaced",))
+    if binding != prepared.binding:
+        return PairLaunch(refused=("binding-replaced",))
+    assessment = assess(snapshot, now=now, env=env)
+    if assessment.decision != "go":
+        return PairLaunch(refused=assessment.reasons)
+
+    receipts, auth, _, _ = _load_evidence(snapshot)
+    if not _isolated_ledger(ledger_dir, receipts, env):
+        return PairLaunch(refused=("ledger-not-isolated",))
+    budget = validate_preflight(auth).budget
+    assert budget is not None
+    ledger = TrialLedger(ledger_dir)
+    payload_json = _canonical(payload)
+    attempted = []
+    reasons: dict[str, tuple[str, ...]] = {p: ("not-launched",) for p in TRIAL_PROVIDERS}
+    for provider in TRIAL_PROVIDERS:
+        bound = _BoundLauncher(launcher, payload_json)
+        decision = ledger.launch(
+            auth, bound, provider=provider, worst_case_cost=budget.provider_caps[provider], meter_probe=meter_probe,
+        )
+        if bound.attempted:
+            attempted.append(provider)
+        reasons[provider] = decision.reasons
+        if not decision.allowed:
+            break
+    return PairLaunch(tuple(attempted), reasons)
+
+
 def render_assessment(assessment: CanaryAssessment) -> str:
     payload = asdict(assessment)
     payload["launch_permission"] = payload.pop("launch_authority")
-    out = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    out = _canonical(payload)
     if redact(out) != out or readiness._PRIVATE_PATH.search(out) or readiness._UNGROUPED_HEX.search(out):
         raise ValueError("unsafe canary assessment")
     return out
