@@ -4,12 +4,15 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tarfile
+import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,6 +29,7 @@ from lib.qa_runners.gemini_trial import (
     ArmOutcome,
     GeminiTrialRunner,
     Invocation,
+    LocalProcessTransport,
     PollResult,
     PollState,
     TrialWorkspace,
@@ -180,6 +184,7 @@ def trial_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         client=client,
         browser=browser,
         reset_fixture=lambda: qa_dashboard_reset.reset(handle, fixture_env),
+        origin="http://127.0.0.1:8787/",
     )
     caller_env = {
         "HOME": str(dev_home),
@@ -1367,3 +1372,173 @@ def test_neon_3_f2_collect_timeout_with_unsafe_evidence_still_finishes_teardown(
     assert secret.is_file()
     assert runner.collect_result(agent_id).state == "torn-down"
     assert runner.ping() == f"gemini-trial:{NEON_LOW}"
+
+
+@pytest.fixture
+def process_runner(trial_env):
+    transports: list[LocalProcessTransport] = []
+
+    def create(transport: LocalProcessTransport | None = None) -> tuple[GeminiTrialRunner, LocalProcessTransport]:
+        transport = transport or LocalProcessTransport()
+        transports.append(transport)
+        runner = GeminiTrialRunner(
+            trial_env["ws"], transport, trial_env["tmp_path"] / "attempts",
+            clock=time.monotonic, timeout_seconds=60, environ=trial_env["caller_env"],
+        )
+        return runner, transport
+
+    try:
+        yield create, trial_env
+    finally:
+        for transport in transports:
+            for _, proc in transport._procs.values():
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+
+def _wait_for(predicate: Callable[[], bool], timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _sleeping_client(trial_env: dict[str, object], pids: Path, launches: Path) -> None:
+    _write_stand_in_client(
+        trial_env["ws"].client,
+        trial_env["record_path"],
+        extra_code=(
+            "import subprocess, time\n"
+            f"with open({str(launches)!r}, 'a') as f: f.write('x')\n"
+            "child = subprocess.Popen(['/bin/sleep', '60'])\n"
+            f"Path({str(pids)!r} + '.tmp').write_text(f'{{os.getpid()}} {{child.pid}}')\n"
+            f"os.replace({str(pids)!r} + '.tmp', {str(pids)!r})\n"
+            "time.sleep(60)\n"
+        ),
+    )
+
+
+def test_neon_3_local_process_transport_lifecycle(process_runner) -> None:
+    create, trial_env = process_runner
+    ws: TrialWorkspace = trial_env["ws"]
+    obs = _recorded_observations()
+    _write_stand_in_client(
+        ws.client,
+        trial_env["record_path"],
+        extra_code=(
+            "record['session_leader'] = os.getsid(0) == os.getpid()\n"
+            f"(Path(os.environ['QA_EVIDENCE_DIR']) / 'observations.jsonl').write_bytes({obs!r})\n"
+        ),
+    )
+    runner, _ = create()
+    launched = runner.launch(_lane())
+    assert launched.adopted is False
+    _wait_for(lambda: runner.status(launched.agent_id) == "ended")
+
+    outcome = runner.collect(
+        launched.agent_id, qa=_qa_config(), run_id="run-neon-3", lane_no=1, out_dir=trial_env["tmp_path"] / "out",
+    )
+
+    record = json.loads(trial_env["record_path"].read_text(encoding="utf-8"))
+    assert tuple(record["argv"]) == build_invocation(ws, _lane()).argv
+    assert Path(record["cwd"]).resolve() == ws.checkout.resolve()
+    assert record["stdin"] == BLIND_BRIEF
+    assert record["session_leader"] is True
+    assert record["env"]["QA_ORIGIN"] == ws.origin
+    assert all(ws.origin not in arg for arg in record["argv"]) and ws.origin not in record["stdin"]
+
+    result_doc = json.loads(outcome.result_path.read_text(encoding="utf-8"))
+    assert outcome.nonce == launched.agent_id.removeprefix("gemini-trial-") == result_doc["nonce"]
+    assert (outcome.attempt.outcome, outcome.attempt.returncode) == ("completed", 0)
+    assert outcome.attempt.reported_model == NEON_LOW
+    assert outcome.result_status == "SUCCESS"
+    assert outcome.observations.complete is True
+    assert outcome.attempt.state == "torn-down" and outcome.attempt.torn_down is True
+    assert not ws.worker_root.exists()
+
+
+def test_neon_3_local_process_stop_kills_group(process_runner) -> None:
+    create, trial_env = process_runner
+    pids = trial_env["tmp_path"] / "pids"
+    _sleeping_client(trial_env, pids, trial_env["tmp_path"] / "launches")
+    runner, _ = create()
+    agent_id = runner.launch(_lane()).agent_id
+    _wait_for(pids.exists)
+    leader, grandchild = map(int, pids.read_text().split())
+    assert runner.status(agent_id) == "running"
+
+    runner.stop(agent_id)
+
+    assert not _group_alive(leader)
+    with pytest.raises(ProcessLookupError):
+        os.kill(grandchild, 0)
+    result = runner.collect_result(agent_id)
+    assert (result.state, result.outcome) == ("torn-down", "cancelled")
+    assert runner.ping() == f"gemini-trial:{NEON_LOW}"
+
+
+def test_neon_3_local_process_replay_reports_unknown(process_runner) -> None:
+    create, trial_env = process_runner
+    pids = trial_env["tmp_path"] / "pids"
+    launches = trial_env["tmp_path"] / "launches"
+    _sleeping_client(trial_env, pids, launches)
+    runner_a, _ = create()
+    launched = runner_a.launch(_lane())
+    _wait_for(pids.exists)
+    leader = int(pids.read_text().split()[0])
+    nonce = launched.agent_id.removeprefix("gemini-trial-")
+    handle = WorkerHandle(nonce, str(leader))
+
+    runner_b, transport_b = create()
+    assert runner_b.launch(_lane()).adopted is True
+    assert launches.read_text() == "x"
+    assert transport_b.poll(handle) == PollResult("unknown", nonce)
+    with pytest.raises(RunnerOutage, match="status-unknown"):
+        runner_b.status(launched.agent_id)
+    transport_b.terminate(handle)
+    assert _group_alive(leader)
+    assert runner_a.status(launched.agent_id) == "running"
+    assert transport_b.confirm_gone(handle) is None
+
+    runner_a.stop(launched.agent_id)
+    assert not _group_alive(leader)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://localhost:8787/",
+        "http://example.com:8787/",
+        "http://10.0.0.1:80/",
+        "https://127.0.0.1:8787/",
+        "http://127.0.0.1/",
+        "http://127.0.0.1:0/",
+        "http://u@127.0.0.1:1/",
+        "http://127.0.0.1:8787/x",
+        "http://127.0.0.1:8787/?q",
+        "http://127.0.0.1:8787/#f",
+    ],
+)
+def test_neon_3_origin_must_be_loopback(trial_env: dict[str, object], origin: str) -> None:
+    with pytest.raises(ValueError, match="origin"):
+        replace(trial_env["ws"], origin=origin)
+
+
+@pytest.mark.parametrize("origin", ["http://127.0.0.1:8787/", "http://[::1]:9", None])
+def test_neon_3_origin_reaches_worker_env_only(trial_env: dict[str, object], origin: str | None) -> None:
+    ws = replace(trial_env["ws"], origin=origin)
+    inv = build_invocation(ws, _lane())
+    if origin is None:
+        assert set(inv.env) == ENV_ALLOWLIST - {"QA_ORIGIN"}
+    else:
+        assert inv.env["QA_ORIGIN"] == origin
+        assert all(origin not in arg for arg in inv.argv)
