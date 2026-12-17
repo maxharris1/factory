@@ -245,9 +245,26 @@ _UNGROUPED_HEX = re.compile(r"[0-9A-Fa-f]{32,}")
 _UNSAFE_NEWLINE = re.compile(r"[\r\n\u2028\u2029]")
 _PRIVATE_PATH = re.compile(
     r"(?i:/(?:users|home|root|tmp|var|private|etc|srv|opt|mnt|volumes)(?:/|$|[\s\"'`,;)\]}]))"
-    r"|~[/\\]"
+    r"|(?:^|[\s\"'`,;=(\[{<>|&])/"
+    r"|(?:^|[\s\"'`,;=(\[{<>|&])-[A-Za-z]+/"
+    r"|~[A-Za-z0-9._-]*[/\\]"
     r"|(?<![A-Za-z0-9_-])[A-Za-z]:[/\\]"
     r"|\\\\[A-Za-z0-9._-]+\\"
+    r"|(?:^|[\s\"'`,;=(\[{<>|&:])\\[A-Za-z0-9._~-]"
+    r"|(?:^|[\s\"'`,;=(\[{<>|&:/\\])\.\.[/\\]"
+)
+_COLON_ABS_PATH = re.compile(r":/")
+_SAFE_HTTP_ROUTE = re.compile(r"(?:^|[\s\"'`,;=(\[{])http-(?:get|head)$", re.IGNORECASE)
+_CREDENTIAL_OPTION = re.compile(
+    r"(?i)(?:^|[\s\"'`,;=(\[{<>|&])"
+    r"(?:"
+    r"-{1,2}(?:"
+    r"[A-Za-z0-9_\-]*(?:token|secret|passw(?:or)?d|passphrase|api[_\-]?key|authorization|bearer|credential|cookie|signature)[A-Za-z0-9_\-]*"
+    r"|(?:[A-Za-z0-9_\-]*[_\-])?(?:pass|pwd|key|auth|session|jwt)(?:[_\-][A-Za-z0-9_\-]*)?"
+    r")(?:$|[=:\s\"'`,;)\]}%])"
+    r"|(?:[A-Za-z0-9_\-]*[_\-])?pass(?:[_\-][A-Za-z0-9_\-]*)?\s*[:=]\s*\S+"
+    r"|(?:-u|-U|--(?:proxy-)?user(?:name)?)(?:\s+|=)[\"']?[^\s:\"'`]+:[^\s\"'`]+"
+    r")"
 )
 _PROVIDER_HINT = re.compile(
     "|".join(
@@ -1325,11 +1342,21 @@ def _validated_forbidden(forbidden_values: object, provider: object) -> tuple[st
     return tuple(items)
 
 
+def _has_host_path(text: str) -> bool:
+    if _PRIVATE_PATH.search(text) is not None:
+        return True
+    return any(
+        _SAFE_HTTP_ROUTE.search(text[: match.start()]) is None
+        for match in _COLON_ABS_PATH.finditer(text)
+    )
+
+
 def _has_unsafe_text(text: str, forbidden: tuple[str, ...]) -> bool:
     return (
         redact(text) != text
         or _UNSAFE_NEWLINE.search(text) is not None
-        or _PRIVATE_PATH.search(text) is not None
+        or _has_host_path(text)
+        or _CREDENTIAL_OPTION.search(text) is not None
         or _PROVIDER_HINT.search(text) is not None
         or _UNGROUPED_HEX.search(text) is not None
         or any(item in text for item in forbidden)

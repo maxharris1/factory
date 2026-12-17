@@ -2117,10 +2117,38 @@ def test_simulated_arms_receive_only_blinded_payload(tmp_path: Path) -> None:
         ({**base, "provider": CURSOR}, ()),
         ({**base, "control": {**base["control"], "control_id": "expected-answer-key-42"}}, ("expected-answer-key-42",)),
         ({**base, "boot": [receipts[CURSOR].paths.workspace_root]}, (receipts[CURSOR].paths.workspace_root,)),
+        ({**base, "boot": ["seed --root /workspace/alex/qa-db"]}, ("/workspace/alex/qa-db",)),
+        ({**base, "boot": ["boot --password=demo-only"]}, ("demo-only", "--password")),
+        ({**base, "boot": ["boot --password demo-only"]}, ("demo-only", "--password")),
+        ({**base, "boot": ["boot", "--password", "demo-only"]}, ("demo-only", "--password")),
     ]
     for bad, secrets in blocked_candidates:
         _assert_blinding_violation(dispatch, CURSOR, bad, expected_provider=CURSOR, secrets=secrets)
+    for bad_commands, secrets in (
+        (("seed --root /workspace/alex/qa-db",), ("/workspace/alex/qa-db",)),
+        (("boot --password=demo-only",), ("demo-only", "--password")),
+        (("boot --password demo-only",), ("demo-only", "--password")),
+        (("boot", "--password", "demo-only"), ("demo-only", "--password")),
+    ):
+        tainted_pair = fixture_pair(boot=CommandCheck(commands=bad_commands, healthy=True))
+        for provider, arm in tainted_pair.items():
+            _assert_blinding_violation(
+                lambda a=arm, p=provider: dispatch(p, readiness.blinded_arm_payload(a, forbidden_values=forbidden)),
+                expected_provider=provider,
+                secrets=secrets,
+            )
+    assert len(inboxes[CLAUDE]) == 1
     assert len(inboxes[CURSOR]) == 1
+
+    safe_pair = fixture_pair(
+        boot=CommandCheck(commands=("seed --fixture fixtures/clean.sql --port 8080", "./scripts/boot.sh --bypass-cache --user alice"), healthy=True),
+        doctor=CommandCheck(commands=("http-get:/healthz",), healthy=True),
+    )
+    for provider, arm in safe_pair.items():
+        dispatch(provider, readiness.blinded_arm_payload(arm, forbidden_values=forbidden))
+    assert len(inboxes[CLAUDE]) == 2
+    assert len(inboxes[CURSOR]) == 2
+    assert inboxes[CLAUDE][1] == inboxes[CURSOR][1]
 
 
 @pytest.mark.parametrize(
@@ -2326,6 +2354,24 @@ def test_blinded_arm_payload_rejects_invalid_receipt_sections() -> None:
         "/opt/homebrew/bin/tool",
         "/mnt/c/work",
         "/Volumes/MacintoshHD/repo",
+        "/workspace/alex/qa-db",
+        "/app/data/qa.sqlite",
+        "/",
+        "seed --root /workspace/alex/qa-db",
+        "seed --root=/workspace/alex/qa-db",
+        'seed --root "/workspace/alex/qa-db"',
+        "seed --root '/workspace/alex/qa-db'",
+        "seed -C/workspace/alex/qa-db",
+        "seed </workspace/alex/qa-db",
+        "seed --root /",
+        "file:/workspace/alex/qa-db",
+        "docker run -v ./data:/workspace/data",
+        "http-get:/healthz --root /workspace/alex/qa-db",
+        "http-get:/Users/alice/secret",
+        "http-get:/healthz/../secret",
+        "seed --root ~alex/qa-db",
+        "seed --root ../alex/qa-db",
+        r"seed --root \workspace\alex\qa-db",
         "~/secrets",
         r"~\secrets",
         r"C:\Users\alice\work",
@@ -2349,6 +2395,23 @@ def test_blinded_payload_rejects_host_and_private_paths(host_path: str) -> None:
         provider=CURSOR,
         secrets=(host_path,),
     )
+
+
+@pytest.mark.parametrize(
+    "safe_cmd",
+    [
+        "http-get:/healthz",
+        "http-get:/api/healthz",
+        "http-head:/ready",
+        "seed --fixture fixtures/clean.sql",
+        "./scripts/boot.sh --port 8080 --retries 3",
+        "boot --bypass-cache --author alice --user bob",
+    ],
+)
+def test_blinded_payload_allows_supported_routes_and_relative_commands(safe_cmd: str) -> None:
+    arm = fixture_receipt(CLAUDE, doctor=CommandCheck(commands=(safe_cmd,), healthy=True))
+    built = readiness.blinded_arm_payload(arm)
+    assert readiness.assert_blinded_payload(built, provider=CLAUDE)["doctor"] == [safe_cmd]
 
 
 @pytest.mark.parametrize(
@@ -2412,6 +2475,57 @@ def test_blinded_payload_rejects_secrets_urls_emails_and_controls(token: str) ->
         expected_provider=token,
         provider=token,
         secrets=(token,),
+    )
+
+
+@pytest.mark.parametrize(
+    "commands, secret",
+    [
+        (("boot --password demo-only",), "demo-only"),
+        (("boot --password=demo-only",), "demo-only"),
+        (('boot --password "demo-only"',), "demo-only"),
+        (("boot --password 'demo-only'",), "demo-only"),
+        (("boot", "--password", "demo-only"), "demo-only"),
+        (("boot --passwd demo-only",), "demo-only"),
+        (("boot --pass demo-only",), "demo-only"),
+        (("boot --db-pass demo-only",), "demo-only"),
+        (("boot --passphrase demo-only",), "demo-only"),
+        (("boot --pwd demo-only",), "demo-only"),
+        (("boot --token demo-only",), "demo-only"),
+        (("boot --auth-token demo-only",), "demo-only"),
+        (("boot --secret demo-only",), "demo-only"),
+        (("boot --api-key demo-only",), "demo-only"),
+        (("boot --apikey demo-only",), "demo-only"),
+        (("boot --private-key demo-only",), "demo-only"),
+        (("boot --auth demo-only",), "demo-only"),
+        (("boot --cookie demo-only",), "demo-only"),
+        (("boot --credential demo-only",), "demo-only"),
+        (("boot --session demo-only",), "demo-only"),
+        (("boot --signature demo-only",), "demo-only"),
+        (("boot --jwt demo-only",), "demo-only"),
+        (("boot -password demo-only",), "demo-only"),
+        (("boot -token demo-only",), "demo-only"),
+        (("DB_PASS=demo-only boot",), "demo-only"),
+        (("curl -u alice:demo-only",), "demo-only"),
+        (("boot --user alice:demo-only",), "demo-only"),
+        (('boot --user "alice:demo-only"',), "demo-only"),
+    ],
+)
+def test_blinded_payload_rejects_credential_bearing_options(commands: tuple[str, ...], secret: str) -> None:
+    arm = fixture_receipt(CLAUDE, boot=CommandCheck(commands=commands, healthy=True))
+    _assert_blinding_violation(
+        readiness.blinded_arm_payload,
+        arm,
+        expected_provider=CLAUDE,
+        secrets=(secret,),
+    )
+    base = readiness.blinded_arm_payload(fixture_receipt())
+    _assert_blinding_violation(
+        readiness.assert_blinded_payload,
+        {**base, "boot": list(commands)},
+        expected_provider=CURSOR,
+        provider=CURSOR,
+        secrets=(secret,),
     )
 
 
