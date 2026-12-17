@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 from statistics import NormalDist
 
@@ -38,6 +39,8 @@ OUTCOMES = ("no-run", *ATTEMPT_DISPOSITIONS)
 INCOMPLETE_OUTCOMES = ("active", "missing-observation")
 SERVICE_DISPOSITIONS = ("returned", "timeout")
 MAX_ENUMERATED_TICKETS = 50_000
+MAX_EXACT_VERIFIED_TICKETS = 5_000
+CLOSE_CALL_MARGIN = 1e-7
 COVERAGE_ASSUMPTIONS = (
     "independent-assignment-at-target-shares",
     "every-assignment-counts-toward-its-arm",
@@ -671,18 +674,54 @@ def joint_assignment_coverage(total: int, per_arm: int, shares: Sequence[float])
     return min(1.0, coverage)
 
 
-def _tickets_for_coverage(per_arm: int, shares: Sequence[float], target: float, start: int) -> int | None:
+def exact_joint_assignment_coverage(total: int, per_arm: int, shares: Sequence[float]) -> Fraction:
+    """The same probability in rational arithmetic, reading each share as its decimal value, normalized."""
+    if total < 3 * per_arm:
+        return Fraction(0)
+    decimals = [Fraction(repr(share)) for share in shares]
+    scale = math.lcm(*(share.denominator for share in decimals))
+    largest, second, third = sorted(int(share * scale) for share in decimals)[::-1]
+    pair = second + third
+    both_reach = [0] * (2 * per_arm) + [math.comb(2 * per_arm, per_arm) * (second * third) ** per_arm]
+    for draws in range(2 * per_arm, total - per_arm):
+        entering = math.comb(draws, per_arm - 1) * (second * third) ** per_arm
+        both_reach.append(
+            pair * both_reach[-1] + entering * (third ** (draws - 2 * per_arm + 1) + second ** (draws - 2 * per_arm + 1))
+        )
+    ways = sum(
+        math.comb(total, first) * largest**first * both_reach[total - first]
+        for first in range(per_arm, total - 2 * per_arm + 1)
+    )
+    return Fraction(ways, (largest + pair) ** total)
+
+
+def _reaches(total: int, per_arm: int, shares: Sequence[float], target: float) -> bool | None:
+    """Whether coverage at `total` reaches `target`; close calls are settled exactly, or None when too large to."""
+    coverage = joint_assignment_coverage(total, per_arm, shares)
+    if coverage is None:
+        return None
+    if abs(coverage - target) > CLOSE_CALL_MARGIN:
+        return coverage > target
+    if total > MAX_EXACT_VERIFIED_TICKETS:
+        return None
+    return exact_joint_assignment_coverage(total, per_arm, shares) >= Fraction(repr(target))
+
+
+def _tickets_for_coverage(per_arm: int, shares: Sequence[float], target: float, start: int) -> int | str:
+    """The smallest volume reaching `target`, or the reason it is withheld."""
     low, high = 3 * per_arm - 1, max(start, 3 * per_arm)
-    while (coverage := joint_assignment_coverage(high, per_arm, shares)) is None or coverage < target:
-        if coverage is None or high >= MAX_ENUMERATED_TICKETS:
-            return None
+    while not (reached := _reaches(high, per_arm, shares, target)):
+        if reached is None:
+            return "close-call-beyond-exact-verification-limit"
+        if high >= MAX_ENUMERATED_TICKETS:
+            return "beyond-exact-enumeration-limit"
         low, high = high, min(2 * high, MAX_ENUMERATED_TICKETS)
     while high - low > 1:
         middle = (low + high) // 2
-        if joint_assignment_coverage(middle, per_arm, shares) >= target:
-            high = middle
-        else:
-            low = middle
+        reached = _reaches(middle, per_arm, shares, target)
+        if reached is None:
+            return "close-call-beyond-exact-verification-limit"
+        low, high = (low, middle) if reached else (middle, high)
     return high
 
 
@@ -695,7 +734,9 @@ def plan_budget(criteria: TrialCriteria, coverage_target: float | None = None) -
     planned = None if coverage_target is None else _tickets_for_coverage(
         budget.tickets_per_arm, shares, coverage_target, budget.total_tickets,
     )
-    unavailable = nominal is None or (coverage_target is not None and planned is None)
+    unavailable = "beyond-exact-enumeration-limit" if nominal is None else None
+    if isinstance(planned, str):
+        unavailable, planned = unavailable or planned, None
     return BudgetPlan(
         **{field.name: getattr(budget, field.name) for field in fields(TrialBudget)},
         assignment_coverage=AssignmentCoverage(
@@ -705,7 +746,7 @@ def plan_budget(criteria: TrialCriteria, coverage_target: float | None = None) -
             nominal_joint_coverage=nominal,
             coverage_target=coverage_target,
             total_tickets_for_coverage_target=planned,
-            unavailable="beyond-exact-enumeration-limit" if unavailable else None,
+            unavailable=unavailable,
         ),
     )
 

@@ -245,9 +245,11 @@ and prospective budget from the `budget` subcommand. The frozen criteria fix:
 
 ## Joint assignment coverage is a forecast
 
-`tickets_per_arm` and `total_tickets` stay the frozen budget. At the nominal
-`total_tickets`, only the limiting arm *expects* its minimum, so every arm
-reaching it is a coin flip at best. The `budget` subcommand therefore adds
+`tickets_per_arm` and `total_tickets` stay the frozen budget. The nominal
+`total_tickets` is sized so the limiting arm *expects* its minimum, which does
+not guarantee that every arm reaches it. The chance can be low (about 19% for
+40/30/30 below) or moderate (about 65% for 45/45/10 with one ticket per arm and
+ten tickets), and it is never certain. The `budget` subcommand therefore adds
 `assignment_coverage`. It holds the chance that all three live arms reach
 `tickets_per_arm` assignments, and you can ask for the volume that reaches a
 stated chance with `--coverage-target`.
@@ -261,9 +263,15 @@ stated chance with `--coverage-target`.
   over the multinomial distribution, with no sampling or normal approximation.
   `total_tickets_for_coverage_target` is the smallest volume whose coverage
   reaches the target, using a binary search, because coverage never falls as
-  volume grows. Above `MAX_ENUMERATED_TICKETS` (50,000) live tickets, the
-  estimate is `null` and `unavailable` is `beyond-exact-enumeration-limit`.
-  It is never replaced by an approximation or an unsupported minimum.
+  volume grows. The search computes coverage in floating point and settles
+  any comparison within `CLOSE_CALL_MARGIN` (1e-7) of the target in exact
+  rational arithmetic, reading each share and the target as their decimal
+  values. If a close call falls above `MAX_EXACT_VERIFIED_TICKETS` (5,000)
+  live tickets, the minimum is `null` and `unavailable` is
+  `close-call-beyond-exact-verification-limit`. Above `MAX_ENUMERATED_TICKETS`
+  (50,000) live tickets, the estimate is `null` and `unavailable` is
+  `beyond-exact-enumeration-limit`. Neither is replaced by an approximation or
+  an unsupported minimum.
 - **Not power, service, grading or authorization.** `distinct_from` names
   them. Coverage is only the chance that the *assignments* arrive. Power is a
   separate question that assumes the sample was reached. Service and grading

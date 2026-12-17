@@ -1168,6 +1168,53 @@ def test_joint_assignment_coverage_matches_exact_enumeration(shares, per_arm):
         assert three_arm.joint_assignment_coverage(total, per_arm, shares) == pytest.approx(expected, abs=1e-12)
 
 
+def _rational_enumeration(total, per_arm, shares):
+    from fractions import Fraction
+    exact = [Fraction(repr(share)) for share in shares]
+    exact = [share / sum(exact) for share in exact]
+    return sum(
+        Fraction(math.factorial(total), math.factorial(a) * math.factorial(b) * math.factorial(total - a - b))
+        * exact[0] ** a * exact[1] ** b * exact[2] ** (total - a - b)
+        for a in range(per_arm, total + 1) for b in range(per_arm, total - a + 1) if total - a - b >= per_arm
+    )
+
+
+@pytest.mark.parametrize("shares", [(0.25, 0.25, 0.5), (0.4, 0.3, 0.3), (0.1, 0.7, 0.2), (1 / 3, 1 / 3, 1 / 3)])
+@pytest.mark.parametrize("per_arm", [1, 2, 3])
+def test_exact_joint_assignment_coverage_equals_rational_enumeration(shares, per_arm):
+    for total in range(0, 3 * per_arm + 10):
+        assert three_arm.exact_joint_assignment_coverage(total, per_arm, shares) == _rational_enumeration(
+            total, per_arm, shares,
+        )
+
+
+def test_coverage_search_settles_close_calls_exactly():
+    from fractions import Fraction
+    assert three_arm.joint_assignment_coverage(4, 1, (0.25, 0.25, 0.5)) < 0.375
+    assert three_arm.exact_joint_assignment_coverage(4, 1, (0.25, 0.25, 0.5)) == Fraction(96, 256)
+    assert three_arm._tickets_for_coverage(1, (0.25, 0.25, 0.5), 0.375, 4) == 4
+    assert three_arm._tickets_for_coverage(1, (0.25, 0.25, 0.5), 0.3750001, 4) == 5
+
+    target = 0.99999999999
+    coverage = three_arm.plan_budget(_synthetic_criteria(), target).assignment_coverage
+    assert coverage.total_tickets_for_coverage_target == 1589
+    assert three_arm.exact_joint_assignment_coverage(1588, 356, (0.4, 0.3, 0.3)) < Fraction(repr(target))
+    assert three_arm.exact_joint_assignment_coverage(1589, 356, (0.4, 0.3, 0.3)) >= Fraction(repr(target))
+
+
+def test_coverage_withholds_a_minimum_it_cannot_verify_exactly():
+    shares = {"cursor": 0.98, "claude": 0.01, "gemini": 0.01}
+    criteria = _synthetic_criteria(target_shares=shares, ticket_budget_per_arm=None)
+    near = three_arm.joint_assignment_coverage(39362, 356, (0.98, 0.01, 0.01))
+
+    coverage = three_arm.plan_budget(criteria, near).assignment_coverage
+
+    assert 39362 > three_arm.MAX_EXACT_VERIFIED_TICKETS
+    assert coverage.total_tickets_for_coverage_target is None
+    assert coverage.unavailable == "close-call-beyond-exact-verification-limit"
+    assert three_arm.plan_budget(criteria, 0.95).assignment_coverage.total_tickets_for_coverage_target == 39362
+
+
 def _synthetic_criteria(**overrides):
     return three_arm.criteria_from_mapping(dict(three_arm.synthetic_cohort()["criteria"], **overrides))
 
@@ -1252,6 +1299,7 @@ def test_coverage_is_invariant_to_which_arm_holds_each_share(order):
     ({"cursor": 1 / 3, "claude": 1 / 3, "gemini": 1 / 3}, 1e-9),
 ])
 def test_coverage_stays_bounded_at_extreme_inputs(shares, target):
+    from fractions import Fraction
     plan = three_arm.plan_budget(_synthetic_criteria(target_shares=shares, ticket_budget_per_arm=None), target)
     coverage = plan.assignment_coverage
 
@@ -1263,8 +1311,15 @@ def test_coverage_stays_bounded_at_extreme_inputs(shares, target):
     volume = coverage.total_tickets_for_coverage_target
     assert 3 * plan.tickets_per_arm <= volume <= three_arm.MAX_ENUMERATED_TICKETS
     shares_in_order = tuple(shares.values())
-    assert three_arm.joint_assignment_coverage(volume, plan.tickets_per_arm, shares_in_order) >= target
-    assert three_arm.joint_assignment_coverage(volume - 1, plan.tickets_per_arm, shares_in_order) < target
+    if volume <= three_arm.MAX_EXACT_VERIFIED_TICKETS:
+        exact_target = Fraction(repr(target))
+        assert three_arm.exact_joint_assignment_coverage(volume, plan.tickets_per_arm, shares_in_order) >= exact_target
+        if volume > 3 * plan.tickets_per_arm:
+            below = three_arm.exact_joint_assignment_coverage(volume - 1, plan.tickets_per_arm, shares_in_order)
+            assert below < exact_target
+    else:
+        assert three_arm.joint_assignment_coverage(volume, plan.tickets_per_arm, shares_in_order) >= target
+        assert three_arm.joint_assignment_coverage(volume - 1, plan.tickets_per_arm, shares_in_order) < target
 
 
 def test_neither_a_forecast_nor_extra_tickets_can_satisfy_an_arm_below_its_minimum():
