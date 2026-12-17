@@ -16034,9 +16034,10 @@ def _confirmed_setup_failure(case: str, tmp_path: Path, source: Path) -> tuple[L
         "base-missing-status-like-ref": _setup_lane(base_ref="fix/http503"),
         "workspace-refused": _setup_lane(),
         "workspace-refused-padded": _setup_lane(),
+        "workspace-refused-read-boundary": _setup_lane(),
     }[case]
     if case.startswith("workspace-refused"):
-        pad = " " * 3850 if case.endswith("-padded") else ""
+        pad = " " * {"workspace-refused-padded": 3850, "workspace-refused-read-boundary": 3876}.get(case, 0)
         (adapter._state / "next_launch_out").write_text(pad + PACKED_TRUST_PROMPT, encoding="utf-8")
     exc = _launch_error(lambda: adapter.launch(lane))
     assert isinstance(exc, LaunchFailed)
@@ -16051,13 +16052,14 @@ def _confirmed_setup_failure(case: str, tmp_path: Path, source: Path) -> tuple[L
     ("base-missing-status-like-ref", "checkout", 0),
     ("workspace-refused", "workspace-refused", 1),
     ("workspace-refused-padded", "workspace-refused", 1),
+    ("workspace-refused-read-boundary", "workspace-refused", 1),
 ])
 def test_project_setup_tag_confirmed(
     tmp_path: Path, _claude_cli_assets: Path, case: str, failure_class: str, provider_calls: int
 ) -> None:
     exc, launch_log = _confirmed_setup_failure(case, tmp_path, _claude_cli_assets)
 
-    tag = case.removesuffix("-empty-table").removesuffix("-status-like-ref").removesuffix("-padded")
+    tag = case.removesuffix("-empty-table").removesuffix("-status-like-ref").removesuffix("-padded").removesuffix("-read-boundary")
     assert claude_cloud.project_setup_failure(exc) == claude_cloud.ProjectSetupFailure(tag)
     assert claude_cloud.launch_failure_class(exc) == failure_class
     calls = launch_log.read_text(encoding="utf-8").splitlines() if launch_log.exists() else []
@@ -16116,6 +16118,11 @@ def _ambiguous_launch(case: str, tmp_path: Path, source: Path) -> LaunchFailed |
         banner = pad + PACKED_TRUST_PROMPT + MEASURED_780_TRANSCRIPT.split("View:")[0]
         (adapter._state / "next_launch_out").write_text(banner, encoding="utf-8")
         return _launch_error(lambda: adapter.launch(_setup_lane()))
+    if case == "possible-session-queued-after-prompt":
+        adapter = _setup_adapter(tmp_path, source)
+        queued = " " * 3876 + PACKED_TRUST_PROMPT + MEASURED_780_TRANSCRIPT
+        (adapter._state / "next_launch_out").write_text(queued, encoding="utf-8")
+        return _launch_error(lambda: adapter.launch(_setup_lane()))
     if case == "possible-session-reply":
         reply = _reply("trust_prompt", output=PACKED_TRUST_PROMPT, session_id="session_private")
         remote = _ssh_runner(tmp_path, _FakeTransport(reply=reply))
@@ -16170,6 +16177,7 @@ def _ambiguous_launch(case: str, tmp_path: Path, source: Path) -> LaunchFailed |
     ("possible-session-banner", LaunchFailed, "unknown"),
     ("possible-session-banner-cut", LaunchFailed, "unknown"),
     ("possible-session-banner-cut-mid-word", LaunchFailed, "unknown"),
+    ("possible-session-queued-after-prompt", LaunchFailed, "unknown"),
     ("possible-session-reply", LaunchFailed, "unknown"),
     ("cli-rejected", LaunchFailed, "cli-rejected"),
     ("no-reply", LaunchFailed, "no-reply"),

@@ -841,6 +841,8 @@ def _default_run_pty(
             elif proc.poll() is not None:
                 break
 
+        if trust_detected:
+            _claude_cloud_exec._drain_queued_output(master_fd, buf, deadline)
         if trust_detected or timed_out:
             _terminate_process_group(proc)
         else:
