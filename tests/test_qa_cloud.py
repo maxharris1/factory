@@ -1591,6 +1591,158 @@ def test_final_observation_without_prior_poll(
         _assert_private_startup(lab, runner, replay_root)
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("end", ["timeout", "ended"])
+@pytest.mark.parametrize("close", ["empty", "list-failed", "valid-boot"])
+def test_closing_probe_after_gaps(tmp_path: Path, replay_root: Path, end: str, close: str) -> None:
+    lab, row, receipts = _after_checkout(tmp_path, replay_root)
+    start = row.started_at
+    _miss_database_poll(lab, start + 65)
+    _private_poll(lab, start + 95)
+    with pytest.MonkeyPatch.context() as fault:
+        _fail_listing(lab, row, fault)
+        _private_poll(lab, start + 125)
+    _private_poll(lab, start + 155)
+    before, observed = _observation(lab, row), _saved_startup(lab, row).observed
+    assert before.gaps == (
+        qa_lane_progress.Gap(start + 65, "poll-missed", 1, start + 95, "listed-empty"),
+        qa_lane_progress.Gap(start + 125, "list-failed", 1, start + 155, "listed-empty"),
+    )
+    assert before.final is None
+    if close == "valid-boot":
+        lab.storage.objects[_first_live_key(row.runner, "startup/boot.json")] = receipts["boot"]
+    with pytest.MonkeyPatch.context() as fault:
+        if close == "list-failed":
+            _fail_listing(lab, row, fault)
+        _end_lane(lab, row, row.runner, end)
+    closed_at = lab.run.now[0] - (30 if end == "ended" else 0)
+
+    record = _observation(lab, row)
+    outcome = {"empty": "no-new-receipt", "list-failed": "list-failed", "valid-boot": "new-receipt"}[close]
+    assert record.final == qa_lane_progress.FinalProbe(closed_at, outcome)
+    assert replace(record, final=None) == before
+    assert lab.lanes()[0][3:5] == _CLOSES[end]
+    assert lab.header()["result"] == "BLOCKED"
+    [lane] = lab.worker._lanes(row.run_id)
+    if end == "timeout":
+        assert lane.finished_at == start + 300
+    saved = _saved_startup(lab, row)
+    if close == "valid-boot":
+        assert saved.reached == Milestone.BOOT_STARTED
+    else:
+        assert diagnose(saved).stage == "checkout-without-boot"
+        assert saved.observed == observed
+    assert STREAM_SECRET not in str(lab.logs)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("boot", ["missing", "wrong-attempt", "corrupt", "valid", "read-error"])
+def test_closing_probe_missing_vs_invalid_boot_receipt(
+    tmp_path: Path, replay_root: Path, boot: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row, receipts = _after_checkout(tmp_path, replay_root)
+    before = _saved_startup(lab, row)
+    key = _first_live_key(row.runner, "startup/boot.json")
+    if boot != "missing":
+        lab.storage.objects[key] = {
+            "wrong-attempt": json.dumps(json.loads(receipts["boot"]) | {"attempt": row.attempt + 1}).encode(),
+            "corrupt": b"{not json" + STREAM_SECRET.encode(),
+        }.get(boot, receipts["boot"])
+    if boot == "read-error":
+        fetch = lab.storage.fetch
+
+        def unavailable(name: str, dest: Path, cap: int) -> bool:
+            if name == key:
+                raise StorageError(STREAM_SECRET)
+            return fetch(name, dest, cap)
+
+        monkeypatch.setattr(lab.storage, "fetch", unavailable)
+    _end_lane(lab, row, row.runner, "timeout")
+
+    record = _observation(lab, row)
+    outcome = {"missing": "no-new-receipt", "valid": "new-receipt", "read-error": "fetch-failed"}.get(boot, "rejected")
+    assert record.final == qa_lane_progress.FinalProbe(row.started_at + 300, outcome)
+    assert record.gaps == ()
+    saved = _saved_startup(lab, row)
+    if boot == "valid":
+        assert saved.reached == Milestone.BOOT_STARTED
+    elif boot == "read-error":
+        assert saved.observer == "unavailable"
+    else:
+        assert (diagnose(saved).stage, saved.observer) == ("checkout-without-boot", "available")
+        assert saved.observed == before.observed
+    [path] = (tmp_path / "qa-progress" / "observation").glob("*.json")
+    assert path.name == f"{row.lane_id}-{row.attempt}.json"
+    raw = path.read_text()
+    assert row.agent_id and not any(value in raw for value in (STREAM_SECRET, row.agent_id, "boot"))
+    assert STREAM_SECRET not in str(lab.logs)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("case", ["reported", "checkpointed", "hang", "full"])
+def test_closing_probe_unknown_or_unattempted(
+    tmp_path: Path, replay_root: Path, case: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    lab, row, _ = _startup_lab(tmp_path, replay_root, _backend(), private=case != "full")
+    start = row.started_at
+    if case == "full":
+        _end_lane(lab, row, row.runner, "timeout")
+        assert lab.lanes()[0][3:5] == _CLOSES["timeout"]
+        assert not (tmp_path / "qa-progress" / "observation").exists()
+        return
+    if case == "reported":
+        lab.worker.stream_activity()
+        lab.silent.clear()
+        _private_poll(lab, start + 65)
+        assert lab.lanes()[0][3] == "reported"
+        assert _observation(lab, row).final is None
+        return
+    if case == "checkpointed":
+        lab.storage.objects[_first_live_key(row.runner, "s-1.json")] = note("s-1", STREAM_SECRET)
+        lab.storage.objects[_first_live_key(row.runner, "s-1.png")] = png()
+        _private_poll(lab, start + 65)
+        assert _saved_startup(lab, row).reached == Milestone.CHECKPOINT
+        before = _observation(lab, row)
+        _end_lane(lab, row, row.runner, "timeout")
+        record = _observation(lab, row)
+        assert record.final == qa_lane_progress.FinalProbe(start + 300, "not-read")
+        assert replace(record, final=None) == before
+        return
+    lab.worker.stream_activity()
+    _end_with_hanging_listing(lab, row, "timeout", monkeypatch)
+    assert _observation(lab, row).final == qa_lane_progress.FinalProbe(start + 300, "unfinished")
+    lab.worker._late_probes[row.lane_id].future.result(timeout=5)
+    _private_poll(lab, start + 330)
+    assert _observation(lab, row).final == qa_lane_progress.FinalProbe(start + 300, "unfinished")
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("end", ["timeout", "ended"])
+def test_closing_probe_record_failure_keeps_verdict(tmp_path: Path, replay_root: Path, end: str) -> None:
+    def broken(*args: object) -> None:
+        raise OSError(STREAM_SECRET)
+
+    results = []
+    for fail in (False, True):
+        root = tmp_path / str(fail)
+        root.mkdir()
+        lab, row, receipts = _after_checkout(root, replay_root)
+        lab.storage.objects[_first_live_key(row.runner, "startup/boot.json")] = receipts["boot"]
+        with pytest.MonkeyPatch.context() as fault:
+            if fail:
+                fault.setattr(qa_lane_progress.ProgressRecorder, "record_final", broken)
+            _end_lane(lab, row, row.runner, end)
+        [lane] = lab.worker._lanes(row.run_id)
+        assert lab.header()["result"] == "BLOCKED"
+        assert (_observation(lab, row).final is None) == fail
+        assert ("qa progress: OSError" in lab.logs) == fail
+        assert STREAM_SECRET not in str(lab.logs)
+        results.append((lane.state, lane.reason, lane.result, lane.finished_at, _saved_startup(lab, row).observed))
+    assert results[0] == results[1]
+
+
 def _restart(lab: Lab) -> None:
     env = lab.worker.environ
     lab.worker = lab.new_worker()
@@ -8511,7 +8663,10 @@ def test_private_checkpoint_first_seen_at_timeout_is_read_once(tmp_path: Path, r
     assert any("stalled at checkpoint-without-bundle;" in line for line in lab.logs)
     lab.worker.stream_activity()
     assert lab.storage.fetched.count(key) == 1
-    assert not (tmp_path / "qa-progress" / "observation").exists()
+    [row] = lab.worker._lanes(f"run-784-{runner}")
+    record = _observation(lab, row)
+    assert (record.counts, record.gaps, record.last_healthy_at) == ({}, (), None)
+    assert record.final == qa_lane_progress.FinalProbe(start + 300, "new-receipt")
     assert lane_telemetry(lab) == []
 
 
