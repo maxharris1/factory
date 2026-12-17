@@ -5,10 +5,14 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, replace
+from decimal import Decimal
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 
+from lib import qa_trial_readiness as readiness
+from lib.qa_trial_limits import MeterObservation, MeterProbe, TrialLedger
 from lib.redact import redact
 from scripts import qa_trial_preflight as preflight
 from tests.test_qa_trial_readiness import AUTHORITY_FIELDS, CLAUDE, CURSOR, FIXTURE_NOW, PROVIDERS, live_receipt
@@ -169,6 +173,204 @@ def test_assessment_is_redacted(evidence, env):
         assert private not in out
         with pytest.raises(ValueError, match="unsafe"):
             preflight.render_assessment(replace(result, reasons=(private,)))
+
+
+@pytest.fixture
+def launch_args(tmp_path, env):
+    launcher = Mock(spec=preflight.PayloadLauncher)
+    launcher.launch.side_effect = ["private-arm-1", "private-arm-2"]
+    meter = Mock(spec=MeterProbe)
+    meter.observe.return_value = MeterObservation(available=True, trustworthy=True)
+    return dict(now=FIXTURE_NOW, env=env, launcher=launcher, meter_probe=meter, ledger_dir=tmp_path / "ledger")
+
+
+@pytest.mark.parametrize(("cursor_cap", "total_cap", "reason"), [
+    (1, 1.5, "total-cap-exceeded"),
+    (1, 1, "total-cap-exceeded"),
+    (1e-30, 1, "total-cap-exceeded"),
+    (1e-100, 2, "amount-invalid"),
+])
+def test_pair_budget_refused_before_either_launch(evidence, env, launch_args, cursor_cap, total_cap, reason):
+    payload = preflight.prepare(evidence, now=FIXTURE_NOW, env=env).payload
+    evidence["approval"]["provider_caps"][CURSOR] = cursor_cap
+    evidence["approval"]["total_cap"] = total_cap
+
+    # Model a matching binding issued before the pair budget check existed.
+    prepared = preflight.PreparedCanary(payload, preflight._binding(evidence, (), payload))
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.attempted == ()
+    assert result.refused == (reason,)
+    launch_args["launcher"].launch.assert_not_called()
+    launch_args["meter_probe"].observe.assert_not_called()
+    assert not launch_args["ledger_dir"].exists()
+
+    assessment = preflight.assess(evidence, now=FIXTURE_NOW, env=env)
+    assert assessment.decision == "no-go" and assessment.reasons == (reason,)
+    with pytest.raises(ValueError, match=reason):
+        preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+
+
+@pytest.mark.parametrize("total_cap", [1.5, 2])
+def test_eligible_pair_gets_identical_blinded_work_once_per_arm(evidence, env, launch_args, tmp_path, total_cap):
+    evidence["approval"]["provider_caps"][CURSOR] = 0.5
+    evidence["approval"]["total_cap"] = total_cap
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+
+    assert result.attempted == (CLAUDE, CURSOR)
+    assert result.reasons == {CLAUDE: (), CURSOR: ()}
+    assert result.refused == ()
+    assert "private-arm" not in repr(result)
+    calls = launch_args["launcher"].launch.call_args_list
+    assert calls == [call(CLAUDE, Decimal(1), prepared.payload), call(CURSOR, Decimal("0.5"), prepared.payload)]
+    assert launch_args["meter_probe"].observe.call_count == 2
+    for invocation in calls:
+        payload = invocation.args[2]
+        assert readiness.assert_blinded_payload(payload, forbidden_values=(*PROVIDERS, str(tmp_path))) == payload
+        assert payload["control"]["control_id"] == "clean-dashboard"
+    snapshot = TrialLedger(launch_args["ledger_dir"]).snapshot()
+    assert snapshot.provider_attempts == {CLAUDE: 1, CURSOR: 1}
+    assert snapshot.total_attempts == 2
+
+
+def test_launch_order_matches_frozen_clean_case(evidence, env, launch_args):
+    from scripts.qa_provider_trial import _counterbalanced_order, build_manifest
+
+    manifest = build_manifest()
+    assert (manifest.cases[0].case_id, manifest.cases[0].kind) == ("01", "clean")
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.attempted == tuple(arm.provider for arm in _counterbalanced_order(manifest.arms, 0))
+
+
+@pytest.mark.parametrize("root", ["workspace_root", "datastore_root", "evidence_root"])
+def test_shared_roots_block_launch(evidence, env, launch_args, root):
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    arms = evidence["receipts"]
+    arms[CURSOR]["paths"][root] = arms[CLAUDE]["paths"][root]
+    with pytest.raises(ValueError, match="readiness-not-qualified"):
+        preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    assert preflight.launch_pair(prepared, evidence, **launch_args).refused == ("binding-replaced",)
+    launch_args["launcher"].launch.assert_not_called()
+    assert not launch_args["ledger_dir"].exists()
+
+
+@pytest.mark.parametrize("change", ["stale", "aliased"])
+def test_launch_rechecks_readiness_before_reserving(evidence, env, launch_args, change):
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    if change == "stale":
+        launch_args["now"] += readiness.DEFAULT_MAX_AGE_SECONDS
+    else:
+        left, right = (Path(evidence["receipts"][p]["paths"]["workspace_root"]) for p in PROVIDERS)
+        left.mkdir(parents=True)
+        right.parent.mkdir()
+        right.symlink_to(left, target_is_directory=True)
+    assert preflight.launch_pair(prepared, evidence, **launch_args).refused == ("readiness-not-qualified",)
+    launch_args["launcher"].launch.assert_not_called()
+    assert not launch_args["ledger_dir"].exists()
+
+
+@pytest.mark.parametrize("location", ["production", "workspace_root", "datastore_root", "evidence_root"])
+def test_private_ledger_stays_outside_production_and_arms(evidence, env, launch_args, location):
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    paths = evidence["receipts"][CLAUDE]["paths"]
+    root = Path(env["ORCH_STATE_DIR"] if location == "production" else paths[location])
+    root.mkdir(parents=True)
+    launch_args["ledger_dir"] = root / "ledger"
+    assert preflight.launch_pair(prepared, evidence, **launch_args).refused == ("ledger-not-isolated",)
+    launch_args["launcher"].launch.assert_not_called()
+    assert not launch_args["ledger_dir"].exists()
+
+
+def test_prepare_refuses_forbidden_content(evidence, env):
+    with pytest.raises(ValueError, match="payload breaks grader blinding"):
+        preflight.prepare(evidence, now=FIXTURE_NOW, env=env, forbidden_values=("clean-dashboard",))
+
+
+def test_failed_start_is_not_retried_or_replaced(evidence, env, launch_args):
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    launch_args["launcher"].launch.side_effect = RuntimeError("private")
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    launch_args["launcher"].launch.assert_called_once_with(CLAUDE, Decimal(1), prepared.payload)
+    assert result.attempted == (CLAUDE,)
+    assert result.reasons == {CLAUDE: ("launch-failed",), CURSOR: ("not-launched",)}
+    assert TrialLedger(launch_args["ledger_dir"]).snapshot().total_attempts == 1
+
+
+def test_meter_refusal_before_second_arm_consumes_no_attempt(evidence, env, launch_args):
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    launch_args["meter_probe"].observe.side_effect = [MeterObservation(True, True), MeterObservation(True, False)]
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.attempted == (CLAUDE,)
+    assert result.reasons == {CLAUDE: (), CURSOR: ("preflight-not-allowed",)}
+    launch_args["launcher"].launch.assert_called_once()
+    assert TrialLedger(launch_args["ledger_dir"]).snapshot().total_attempts == 1
+
+
+def test_relaunch_on_same_ledger_adds_no_attempt(evidence, env, launch_args):
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    preflight.launch_pair(prepared, evidence, **launch_args)
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.attempted == ()
+    assert "provider-limit-reached" in result.reasons[CLAUDE]
+    assert launch_args["launcher"].launch.call_count == 2
+    assert TrialLedger(launch_args["ledger_dir"]).snapshot().total_attempts == 2
+
+
+@pytest.mark.parametrize("field", [
+    *PROVIDERS, "target", "opt_in", "approval", "meter", "stop_capability", "forbidden_values", "payload",
+])
+def test_binding_replaced_after_preflight_blocks_launch(evidence, env, launch_args, monkeypatch, field):
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    if field in PROVIDERS:
+        evidence["receipts"][field]["recorded_at"] -= 1
+    elif field == "forbidden_values":
+        launch_args[field] = ("private",)
+    elif field == "payload":
+        prepared.payload["doctor"].append("extra")
+    else:
+        evidence[field].update({
+            "target": {"revision": "e" * 40},
+            "opt_in": {"enabled": False},
+            "approval": {"total_cap": 3},
+            "meter": {"trustworthy": False},
+            "stop_capability": {"confirmed_providers": [CURSOR, CLAUDE]},
+        }[field])
+    monkeypatch.setattr(TrialLedger, "__init__", Mock(side_effect=AssertionError("opened ledger")))
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.refused == ("binding-replaced",)
+    assert result.attempted == ()
+    launch_args["launcher"].launch.assert_not_called()
+
+
+def test_first_launcher_cannot_change_second_assignment(evidence, env, launch_args):
+    prepared = preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
+    expected = json.dumps(prepared.payload, sort_keys=True)
+
+    def launch(provider, cost, payload):
+        if provider == CLAUDE:
+            evidence.clear()
+            payload["boot"].clear()
+            prepared.payload["reset"].clear()
+        return "private-" + provider
+
+    launch_args["launcher"].launch.side_effect = launch
+    assert preflight.launch_pair(prepared, evidence, **launch_args).attempted == PROVIDERS
+    assert json.dumps(launch_args["launcher"].launch.call_args.args[2], sort_keys=True) == expected
+
+
+def test_mismatched_payloads_never_launch(evidence, env, monkeypatch):
+    build = readiness.blinded_arm_payload
+
+    def different(arm, **kwargs):
+        payload = build(arm, **kwargs)
+        if arm.provider == CURSOR:
+            payload["limits"]["timeout_seconds"] -= 1
+        return payload
+
+    monkeypatch.setattr(readiness, "blinded_arm_payload", different)
+    with pytest.raises(ValueError, match="payload-mismatch"):
+        preflight.prepare(evidence, now=FIXTURE_NOW, env=env)
 
 
 def test_assess_makes_no_external_call(evidence, env, monkeypatch):
@@ -358,6 +560,16 @@ def test_cli_offers_no_decision_flags(monkeypatch):
     assert options == {"-h", "--help", "--evidence"}
 
 
+def test_cli_never_launches():
+    functions = {node.name: node for node in ast.parse(SCRIPT.read_text()).body if isinstance(node, ast.FunctionDef)}
+    pending = {"main"}
+    while pending:
+        function = functions.pop(pending.pop())
+        names = {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+        assert names.isdisjoint({"launch_pair", "TrialLedger"})
+        pending.update(names & functions.keys())
+
+
 def test_preflight_import_boundary():
     tree = ast.parse(SCRIPT.read_text())
     imported = set()
@@ -381,8 +593,9 @@ def test_preflight_doc_lists_codes():
     doc = (ROOT / "docs/architecture/qa-trial-preflight.md").read_text()
     codes = {
         *preflight.INPUT_UNKNOWNS, *preflight.RESIDUAL_UNKNOWNS, "launch_permission", "go", "no-go",
+        "prepare", "launch_pair", "payload-mismatch", "binding-replaced", "ledger-not-isolated", "not-launched",
         "readiness-not-qualified", "manifest-digest-not-frozen", "control-not-frozen-clean",
-        "receipt-revision-mismatch", "evidence-invalid:<field>",
+        "receipt-revision-mismatch", "total-cap-exceeded", "amount-invalid", "evidence-invalid:<field>",
         "receipts", "target", "opt_in", "approval", "meter", "stop_capability",
     }
     for code in codes:
