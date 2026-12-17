@@ -358,11 +358,11 @@ def _lane_output(spec: StartupSpec, name: str) -> bool:
 def _checkout(run: _Run) -> bool:
     spec = run.spec
 
-    def _git(path: Path, *args: str) -> str:
+    def _git(path: Path, *args: str, strip: bool = True) -> str:
         _require_budget(spec)
         result = _command(run, ["git", *args], cwd=path)
         result.check_returncode()
-        return result.stdout.strip()
+        return result.stdout.strip() if strip else result.stdout
 
     clone, tree, sha = spec.clone_dir.resolve(), spec.worktree_dir.resolve(), spec.commit
     if Path(_git(clone, "rev-parse", "--show-toplevel")) != clone or clone == tree:
@@ -380,10 +380,11 @@ def _checkout(run: _Run) -> bool:
             raise ValueError("worktree path belongs to another repository")
         hidden = [line[2:] for line in _git(tree, "ls-files", "-v").splitlines() if not line.startswith("H ")]
         changed = _git(tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no")
-        extra = _git(tree, "ls-files", "--others", "--exclude-per-directory=.gitignore")
-        ignored = _git(tree, "ls-files", "--others", "--ignored", "--directory", "--exclude-per-directory=.gitignore")
-        dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()), *extra.splitlines(),
-                 *(name for name in ignored.splitlines() if not _lane_output(spec, name))]
+        untracked = _git(tree, "-c", "core.fsmonitor=false", "status", "-z", "--porcelain", "--untracked-files=all",
+                         "--ignored=matching", strip=False).split("\0")
+        dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()),
+                 *(entry[3:] for entry in untracked if entry[:3] == "?? " or
+                   entry[:3] == "!! " and not _lane_output(spec, entry[3:]))]
         if dirty:
             raise ValueError(f"worktree has local changes, left untouched: {', '.join(dirty[:5])}")
         reused = _git(tree, "rev-parse", "HEAD") == sha and _git(tree, "branch", "--show-current") == ""

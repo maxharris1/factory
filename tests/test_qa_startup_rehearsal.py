@@ -109,7 +109,7 @@ def git(path, *args):
 
 LANE_OUTPUTS = (
     "booted", "built", "checking", "child", "count", "go", "healed", "late", "launches", "leader", "once", "pid",
-    "recovered", "retried", "touched",
+    "recovered", "retried", "touched", "build/output",
 )
 
 
@@ -123,7 +123,7 @@ def make_repo(tmp_path):
     git(clone, "fetch", "origin", "main")
     git(clone, "checkout", "-b", "base", "FETCH_HEAD")
     (origin / "version").write_text("target")
-    (origin / ".gitignore").write_text("".join(f"/{name}\n" for name in (*LANE_OUTPUTS, "local_settings.py", "vendor")))
+    (origin / ".gitignore").write_text("".join(f"/{name}\n" for name in (*LANE_OUTPUTS, "local_settings.py", "vendor", " built")))
     git(origin, "add", "version", ".gitignore")
     git(origin, "commit", "-m", "target")
     target = git(origin, "rev-parse", "HEAD")
@@ -198,6 +198,17 @@ def ignored_module(tree):
     (tree / "local_settings.py").write_text("VALUE = 'local'\n")
 
 
+def space_prefixed_package(tree):
+    (tree / " built").mkdir()
+    (tree / " built" / "local_settings.py").write_text("VALUE = 'local'\n")
+
+
+def excluded_empty_package(tree):
+    with open(Path(git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "info" / "exclude", "a") as f:
+        f.write("/local_pkg/\n")
+    (tree / "local_pkg").mkdir()
+
+
 def hidden(tree):
     git(tree, "update-index", "--assume-unchanged", "version")
     unstaged(tree)
@@ -209,7 +220,8 @@ def source(tree):
 
 @pytest.mark.parametrize("tamper, start", [
     *((tamper, "target") for tamper in (unstaged, staged, deleted, extra, staged_extra, hidden, ignored_package,
-                                        empty_ignored_package, ignored_module)),
+                                        empty_ignored_package, ignored_module, space_prefixed_package,
+                                        excluded_empty_package)),
     (extra, "base"), (staged_extra, "base"),
 ])
 def test_changed_worktree_is_blocked_untouched_and_never_booted(tmp_path, tamper, start):
@@ -238,7 +250,7 @@ def test_changed_worktree_is_blocked_untouched_and_never_booted(tmp_path, tamper
 def test_reuse_keeps_ignored_lane_outputs_and_switches_clean_revisions(tmp_path):
     target = make_repo(tmp_path)
     later = git(tmp_path / "origin", "rev-parse", "HEAD")
-    boot = "echo $$ >> launches; mkdir -p built; echo $$ >> built/log"
+    boot = "echo $$ >> launches; mkdir -p built build/output; echo $$ >> built/log; touch build/output/log"
     for revision, reused in ((target, False), (target, True), (later, False), (target, False)):
         spec = StartupSpec.load(write_spec(tmp_path, revision, {}, lane=dict(boot=boot)))
         result = run_candidate_startup(spec)
