@@ -321,9 +321,15 @@ _COORDINATED_OBJECT = re.compile(
 _RELATIVE_CLAUSE = re.compile(r"\b(?:that|which|who|whose)\b[^.;!?]*", re.IGNORECASE)
 _DATA_ASSERTION = re.compile(
     r"\b(?:logs?|records?|payloads?|responses?|json|output|stdout|stderr|events?|traces?)(?:\s+entr(?:y|ies))?\s+"
-    rf"{_SEQUENCE_WORD}{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:(?:and|but|while|then)\b|"
-    rf"(?:the|a|an|each|every|its|their)\s+(?:[\w-]+\s+){{0,3}}?{_UI_DISPLAY_VERB.pattern})|$)",
+    rf"{_SEQUENCE_WORD}{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:and|but|while|then)\b|"
+    r"(?:,\s+|\s+(?:and|but|while|then)\s+)(?:the|a|an|each|every|its|their)\s+(?:[\w-]+\s+){0,3}?"
+    rf"{_SEQUENCE_WORD}{_UI_DISPLAY_VERB.pattern}|$)",
     re.IGNORECASE,
+)
+_SENTENCE = re.compile(r"[^.;!?]+")
+_API_CONTEXT = re.compile(r"\b(?:apis?|endpoints?|json|responses?|payloads?)\b", re.IGNORECASE)
+_API_PAGE = re.compile(
+    r"\b(first|last|next|previous|prior|final|\d+(?:st|nd|rd|th)?)\s+page\b", re.IGNORECASE
 )
 _UI_LABEL_NOUN = (
     r"(?:error\s+(?:messages?|texts?|copy|notices?|alerts?|banners?|toasts?|cards?|summaries?|labels?|badges?|dialogs?|modals?|states?)|"
@@ -1512,8 +1518,13 @@ def _is_ui_clause_with_shared_metric(clause: str) -> bool:
     )
 
 
+def _mask_api_pages(sentence: re.Match[str]) -> str:
+    text = sentence.group(0)
+    return _API_PAGE.sub(r"\1 batch", text) if _API_CONTEXT.search(text) else text
+
+
 def _ui_evidence(text: str) -> str | None:
-    plain = _INLINE_CODE.sub(" ", text)
+    plain = _SENTENCE.sub(_mask_api_pages, _INLINE_CODE.sub(" ", text))
     for pattern in (_UI_VIEWPORT_LAYOUT, _UI_INTERACTION, _UI_VISUAL_STATE, _UI_COLOUR):
         if match := pattern.search(plain):
             return match.group(0)

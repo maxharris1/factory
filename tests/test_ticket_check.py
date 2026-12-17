@@ -3727,8 +3727,11 @@ def test_a_sequencing_word_keeps_the_missing_live_proof_advisory(claim: str, wor
         "review: The worker log still shows the banner text for 3 pruned runs. (req: prune-log, proof: unit)",
         "review: The paginated API response then describes its last page. (req: last-page, proof: api-test)",
         "review: The paginated API response still shows its last page. (req: last-page, proof: api-test)",
+        "review: In the paginated API response, the last page shows two records. (req: last-page, proof: api-test)",
+        "review: In the paginated API response, the last page now shows two records. (req: last-page, proof: api-test)",
     ],
-    ids=["database", "log-count", "log-banner-text", "api-last-page", "api-shows-last-page"],
+    ids=["database", "log-count", "log-banner-text", "api-last-page", "api-shows-last-page",
+         "api-last-page-records", "api-last-page-now-records"],
 )
 def test_sequenced_backend_controls_stay_free_of_the_live_proof_advisory(control: str) -> None:
     res = _assert_parser_parity(_pairing_draft(_HAPPY, control), factory=_blocking_factory(), feature_ids=(_RUN,))
@@ -3765,3 +3768,34 @@ def test_sequenced_visible_claim_with_qa_off_reports_off() -> None:
     [review] = res.review_criteria
     assert review.qa_gate_status == "uncovered"
     assert review.qa_gate_reason and "QA disabled" in review.qa_gate_reason
+
+
+@pytest.mark.parametrize(
+    ("plain", "sequenced"),
+    [
+        (
+            "When the log still shows a failure, the run history panel displays a Retry button.",
+            "When the log still shows a failure, the run history panel then displays a Retry button.",
+        ),
+        (
+            "The API response shows an error and the panel shows a retry button.",
+            "The API response now shows an error and the panel shows a retry button.",
+        ),
+        ("The run list's last page shows two runs.", "The run list's last page now shows two runs."),
+    ],
+    ids=["log-then-panel", "response-and-panel", "screen-last-page"],
+)
+def test_a_service_condition_keeps_its_visible_outcome_flagged(plain: str, sequenced: str) -> None:
+    def draft(text: str) -> str:
+        return (
+            "Risk: low\nPlan first: no\nType: bug-fix\nDepends on: none\n"
+            "Touches: lib/dashboard_static/css/qa_lane.css\n\n## Goal\nFix result.\n\n"
+            f"## Acceptance criteria\n- {text}\n\n## Out of scope\n- Other.\n"
+        )
+
+    before = _assert_parser_parity(draft(plain), factory=_blocking_factory())
+    after = _assert_parser_parity(draft(sequenced), factory=_blocking_factory())
+
+    assert _proof_view(after) == _proof_view(before)
+    assert ("ac-1", "review", "review-default", "uncovered") in _proof_view(after)[1]
+    assert ("qa-gate-uncovered", "Acceptance criteria", "ac-1") in _proof_view(after)[2]
