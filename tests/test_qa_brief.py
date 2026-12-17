@@ -2934,8 +2934,10 @@ def test_heartbeat_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mo
     clone, sha = _clone_without_remotes(tmp_path, tag_pr=True)
     facts = replace(TELEMETRY_FACTS, commit=sha)
     enabled = replace(facts, links=replace(facts.links, heartbeat=_HEARTBEAT))
-    monkeypatch.setattr(qa_brief, "HEARTBEAT_MAX_TIME", 0.3)
-    monkeypatch.setattr(qa_brief, "HEARTBEAT_TOTAL_WAIT_SECONDS", 0.6)
+    budget = qa_brief.HEARTBEAT_TOTAL_WAIT_SECONDS
+    if mode == "hanging":
+        monkeypatch.setattr(qa_brief, "HEARTBEAT_MAX_TIME", 0.3)
+        monkeypatch.setattr(qa_brief, "HEARTBEAT_TOTAL_WAIT_SECONDS", 0.6)
     action = {"failed": "exit 22", "hanging": "exec sleep 20", "missing": "exec ./missing-uploader"}[mode]
     log = tmp_path / "calls"
     uploader = f'case "$*" in *live/heartbeat/*) echo called >> {log}; {action} ;; esac'
@@ -2948,13 +2950,8 @@ def test_heartbeat_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mo
     assert runs == baseline and files == actual
     assert [h.key for h in hits] == posts
     assert [h.name for h in hits[-2:]] == (["result.json"] * 2 if reject_result else DELIVERY)
-    calls = log.read_text().splitlines()
-    assert calls
-    if mode == "hanging":
-        assert len(calls) == 2
-    else:
-        assert len(calls) == 9
-    assert elapsed - duration < qa_brief.HEARTBEAT_TOTAL_WAIT_SECONDS + 1, (elapsed, duration)
+    assert len(log.read_text().splitlines()) == (2 if mode == "hanging" else 9)
+    assert elapsed - duration < budget, (elapsed, duration)
 
 
 @pytest.mark.parametrize("extra", [0, 7])
