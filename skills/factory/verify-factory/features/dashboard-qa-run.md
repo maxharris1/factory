@@ -10,7 +10,7 @@ Open a QA verdict on the Ticket page, compare the scenarios with their proof and
 - `qa-run-sign-off` ties an answer to the tested head and collects notes for a change request.
 - `qa-run-ruling` asks whether QA judged the run correctly.
 - `qa-run-phone` opens proof directly under the selected row.
-- `qa-run-waiting` replaces waiting rows with verdicts when a running lane reports.
+- `qa-run-waiting` embeds the running lane in the run view, switches lanes in place and settles to the verdicts when the run reports.
 - `qa-run-waive` offers `Waive QA` on a QA-parked ticket's cancelled `job-failed` or `job-cancelled` run and on its BLOCKED run, posts the run's full head and stays disabled once the head has moved.
 
 ## How to get to it (user POV)
@@ -66,8 +66,8 @@ Use the default boot and pass `Doctor` in `../SKILL.md`. See [Ticket Run](./dash
 
 ### Watch a running report
 
-- **Waiting.** Open `/ticket.html#t=maxharris1%2Ffactory%234&qa=<running>`. Check `No verdicts yet. 1 of 1 lanes are still running.` Both `qa-1` and `qa-2` read `waiting`.
-- **Report.** In a second tab open `/session-drawer/` and click `Report QA run`. Expect `reported <running>` in `#drawer-result`. Within two 5 s refreshes on the original tab, expect `PASS`, `1 of 2 verified`, `qa-1` verified and `qa-2` marked `needs you`.
+- **Waiting.** Open `/ticket.html#t=maxharris1%2Ffactory%234&qa=<running>`. Expect the tab `lane 2 · this change · running` with `aria-current="page"`, then `RUNNING` and `Plan` listing `qa-1` and `qa-2` in the same `#tk-view`, with no `Back to qa 1` link. The address keeps no `&lane=`.
+- **Report.** In a second tab open `/session-drawer/` and click `Report QA run`. Expect `reported <running>` in `#drawer-result`. Within two 5 s refreshes on the original tab, expect `PASS`, `1 of 2 verified`, `qa-1` verified and `qa-2` marked `needs you` in the same panel at the same address, with `#qa-proof` beside the rows.
 
 ### Waive QA on parked runs
 

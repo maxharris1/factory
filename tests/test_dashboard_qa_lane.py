@@ -58,7 +58,7 @@ LANE_HARNESS = _patched(HARNESS, [
 
 
 def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dict | list[dict] = REPLAY,
-          other: dict | None = None) -> list[dict]:
+          other: dict | None = None, start: str = RUN + "&lane=1", prevented: list | None = None) -> list[dict]:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     records = json.loads(tickets_json(snapshot))
     records["tickets"][RUNNING]["qa"] = [QA_RUN]
@@ -69,7 +69,9 @@ def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dic
         records["tickets"][RUNNING]["qa"].append({**QA_RUN, "run": [run_id[:16], run_id[16:]]})
         api["/api/qa/runs/" + run_id] = {"status": 200, "body": other}
     out = run_harness(tmp_path, LANE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
-                      actions, RUN + "&lane=1", json.dumps(records), api)
+                      actions, start, json.dumps(records), api)
+    if prevented is not None:
+        prevented += [step["prevented"] for step in out["steps"] if "click" in step]
     strips = [step["strip"] for step in out["steps"] if "strip" in step]
     assert all(not s["errors"] for s in strips), strips
     return strips
@@ -237,7 +239,8 @@ def test_five_polls_keep_one_event_source_and_leaving_the_lane_closes_it(tmp_pat
     assert len(polls) == 5 and all(s["sources"] == [[STREAM, 1]] for s in polls)
     assert polls[-1]["asks"].count(DETAIL) == 6
     assert polls[-1]["view"].count("Checking Next.") == 1
-    assert left["sources"] == [[STREAM, 2]] and "No verdicts yet." in left["view"]
+    assert left["sources"] == [[STREAM, 2], [STREAM, 0]], "the run view mounts the live lane again"
+    assert "Plan" in left["view"] and "Back to qa" not in left["view"]
 
 
 @needs_node
@@ -323,3 +326,156 @@ def test_full_transcript_opens_the_lane_stream_in_the_run_view(tmp_path: Path) -
     assert run["view"].startswith("qa") and "round 2 of 3" not in run["view"], run["view"]
     assert "How this run ended" not in run["view"], run["view"]
     assert back["sources"][-1] == [STREAM, 0] and back["sources"][1] == [STREAM, 2], back["sources"]
+
+
+SCENARIO_IDS = [s["id"] for s in GRADED["scenarios"]]
+HEAD_LIVE = {**LANE, "state": "running", "feed": "checkpoints", "slice": 0, "attempt": 1, "scenarios": SCENARIO_IDS}
+BASE_LIVE = {**GRADED["lanes"][1], "state": "running", "has_stream": True, "feed": "checkpoints",
+             "lane": ["c" * 16, "d" * 16], "slice": 1, "attempt": 1, "scenarios": ["qa-2"]}
+BASE_STREAM = "/api/jobs/" + "c" * 16 + "d" * 16 + "/stream"
+LIVE_RUN = {**REPLAY, "state": "running", "verdict": None, "lanes": [BASE_LIVE, HEAD_LIVE],
+            "scenarios": [{**s, "result": None, "base_result": None} for s in GRADED["scenarios"]]}
+PASSED = {**REPLAY, "verdict": "PASS", "scenarios": [{**s, "result": "verified"} for s in GRADED["scenarios"]]}
+UNSELECTED = {"attr": {"data-tone": "ok", "aria-selected": "false"}}
+
+
+def _end(seq: int, scenario: str, result: str = "verified") -> list:
+    return ["message", {"kind": "scenario", "seq": seq, "id": scenario, "phase": "end", "result": result}]
+
+
+def _checked(*ids: str) -> list:
+    return [_end(n, scenario) for n, scenario in enumerate(ids, 1)]
+
+
+@needs_node
+def test_active_run_embeds_checkpoint_lane_and_keeps_selection_across_polls(tmp_path: Path) -> None:
+    actions = [LOOK, *_checked("qa-1", "qa-3"), LOOK, ["click", UNSELECTED], LOOK, ["poll", {}], LOOK,
+               _end(3, "qa-4"), ["poll", {}], LOOK]
+    opened, two, picked, polled, three = _lane(tmp_path, actions, detail=LIVE_RUN, start=RUN)
+    assert all(s["hash"] == RUN for s in (opened, two, picked, polled, three))
+    assert opened["sources"] == [[STREAM, 0]], "the live head lane is the default, not the base check"
+    assert "lane 1 · this change · running" in opened["view"] and "Back to qa" not in opened["view"]
+    assert [row[-1] for row in opened["rows"]] == ["waiting"] * 4
+    assert two["heading"] == "2 of 4 scenarios checked" and two["selected"] == "qa-3"
+    assert picked["selected"] == "qa-1"
+    assert polled["selected"] == "qa-1" and polled["asks"].count(DETAIL) == 2 and polled["rereads"] == 1
+    assert three["heading"] == "3 of 4 scenarios checked" and three["selected"] == "qa-1"
+    assert [row[-1] for row in three["rows"]] == ["verified", "waiting", "verified", "verified"]
+    assert three["sources"] == [[STREAM, 1]], "one stream across polls"
+
+
+@needs_node
+def test_lane_tabs_switch_lanes_in_view_without_changing_the_hash(tmp_path: Path) -> None:
+    prevented: list = []
+    actions = [*_checked("qa-1", "qa-2"), LOOK, ["click", {"href": RUN + "&lane=2"}], LOOK, ["poll", {}], LOOK,
+               ["click", {"href": RUN + "&lane=1"}], LOOK]
+    head, base, polled, back = _lane(tmp_path, actions, detail=LIVE_RUN, start=RUN, prevented=prevented)
+    assert prevented == [True, True]
+    assert all(s["hash"] == RUN for s in (head, base, polled, back))
+    assert head["heading"] == "2 of 4 scenarios checked"
+    assert base["sources"] == [[STREAM, 2], [BASE_STREAM, 0]]
+    assert [row[0] for row in base["rows"]] == ["qa-2"] and base["rows"][0][-1] == "waiting"
+    assert base["heading"] == "No scenario result observed yet."
+    assert polled["sources"] == [[STREAM, 2], [BASE_STREAM, 0]] and "lane 2 · before it" in polled["view"]
+    assert back["sources"] == [[STREAM, 2], [BASE_STREAM, 2], [STREAM, 0]]
+    assert [row[-1] for row in back["rows"]] == ["waiting"] * 4
+
+
+@needs_node
+@pytest.mark.parametrize("reported", ["head", "base-check"])
+def test_base_check_and_head_results_never_mix(tmp_path: Path, reported: str) -> None:
+    head = {**HEAD_LIVE, "state": "reported" if reported == "head" else "running"}
+    base = {**BASE_LIVE, "state": "reported" if reported == "base-check" else "running"}
+    scenarios = [{**s, "result": "failed" if reported == "head" else None,
+                  "base_result": "verified" if reported == "base-check" else None} for s in LIVE_RUN["scenarios"]]
+    detail = {**LIVE_RUN, "lanes": [head, base], "scenarios": scenarios}
+    actions = [["click", {"href": RUN + "&lane=1"}], LOOK, ["click", {"href": RUN + "&lane=2"}], LOOK]
+    on_head, on_base = _lane(tmp_path, actions, detail=detail, start=RUN)
+    head_words = [row[-1] for row in on_head["rows"]]
+    base_words = [row[-1] for row in on_base["rows"]]
+    if reported == "head":
+        assert head_words == ["failed"] * 4 and base_words == ["waiting"]
+    else:
+        assert head_words == ["waiting"] * 4 and base_words == ["verified"]
+
+
+RETRY = {**HEAD_LIVE, "lane_no": 3, "attempt": 2, "lane": ["e" * 16, "f" * 16]}
+RETRY_STREAM = "/api/jobs/" + "e" * 16 + "f" * 16 + "/stream"
+RETRIED = {**LIVE_RUN, "lanes": [{**HEAD_LIVE, "state": "dropped"}, BASE_LIVE, RETRY]}
+
+
+@needs_node
+def test_a_retried_slice_shows_only_its_latest_attempt(tmp_path: Path) -> None:
+    (run,) = _lane(tmp_path, [LOOK], detail=RETRIED, start=RUN)
+    assert run["sources"] == [[RETRY_STREAM, 0]]
+    assert RUN + "&lane=3" in run["pages"] and RUN + "&lane=2" in run["pages"]
+    assert RUN + "&lane=1" not in run["pages"] and "dropped" not in run["view"]
+    (lane,) = _lane(tmp_path / "lane", [LOOK], detail=RETRIED, start=RUN + "&lane=2")
+    assert "qa 1 verdicts" in lane["view"] and lane["back"] == RUN and "lane 2 of 2" in lane["view"]
+    assert RUN + "&lane=3" in lane["pages"] and RUN + "&lane=1" not in lane["pages"]
+
+
+@needs_node
+@pytest.mark.parametrize("status", [502, 0], ids=["bad-gateway", "offline"])
+def test_a_failed_run_poll_keeps_the_embedded_lane_its_selection_and_stream(tmp_path: Path, status: int) -> None:
+    actions = [*_checked("qa-1", "qa-2"), ["click", UNSELECTED], LOOK, ["poll", {}], LOOK, ["poll", {}], LOOK]
+    picked, failed, recovered = _lane(tmp_path, actions, detail=[LIVE_RUN, {"status": status}, LIVE_RUN], start=RUN)
+    assert picked["selected"] == "qa-1"
+    for strip in (failed, recovered):
+        assert strip["selected"] == "qa-1" and strip["sources"] == [[STREAM, 1]]
+        assert "Could not load" not in strip["view"] and strip["heading"] == "2 of 4 scenarios checked"
+        assert strip["rereads"] == 1
+    assert recovered["asks"].count(DETAIL) == 3
+
+
+@needs_node
+def test_a_missing_run_detail_closes_the_embedded_lane(tmp_path: Path) -> None:
+    opened, gone = _lane(tmp_path, [LOOK, ["poll", {}], LOOK], detail=[LIVE_RUN, {"status": 404}], start=RUN)
+    assert opened["sources"] == [[STREAM, 0]]
+    assert gone["sources"] == [[STREAM, 2]] and "This run's detail was not found." in gone["view"]
+    assert gone["rereads"] == 0 and "scenarios checked" not in gone["view"]
+
+
+@needs_node
+def test_signing_out_of_the_run_view_closes_the_embedded_lane_and_stops_reads(tmp_path: Path) -> None:
+    actions = [_end(1, "qa-1"), ["click", {"button": "Sign out"}], ["settle", None], ["poll", {}], LOOK]
+    (out,) = _lane(tmp_path, actions, detail=LIVE_RUN, start=RUN)
+    assert out["sources"] == [[STREAM, 2]] and out["rereads"] == 0 and out["asks"].count(DETAIL) == 1
+    assert "Sign in to read this run's detail." in out["view"] and "scenarios checked" not in out["view"]
+
+
+@needs_node
+def test_without_replay_the_embedded_lane_opens_no_stream(tmp_path: Path) -> None:
+    (run,) = _lane(tmp_path, [["poll", {}], LOOK], NO_REPLAY, LIVE_RUN, start=RUN)
+    assert run["sources"] == [] and not any(url.startswith("/api/jobs/") for url in run["asks"])
+    assert "Playback is not available" in run["view"] and "Back to qa" not in run["view"]
+    assert [row[-1] for row in run["rows"]] == ["waiting"] * 4
+
+
+@needs_node
+def test_without_qa_detail_the_run_view_stays_a_summary(tmp_path: Path) -> None:
+    session = {"status": 200, "body": {**QA_SESSION["body"], "qa_detail": False}}
+    (run,) = _lane(tmp_path, [["poll", {}], LOOK], session, LIVE_RUN, start=RUN)
+    assert run["sources"] == [] and DETAIL not in run["asks"] and "Summary only." in run["view"]
+
+
+@needs_node
+def test_active_run_settles_in_place_to_the_report_and_closes_the_stream(tmp_path: Path) -> None:
+    actions = [*_checked("qa-1", "qa-2", "qa-3"), LOOK, ["poll", {}], LOOK, ["poll", {}], LOOK]
+    live, polled, settled = _lane(tmp_path, actions, detail=[LIVE_RUN, LIVE_RUN, PASSED], start=RUN)
+    assert live["heading"] == "3 of 4 scenarios checked" and polled["sources"] == [[STREAM, 1]]
+    assert settled["hash"] == RUN and settled["sources"] == [[STREAM, 2]] and settled["rereads"] == 0
+    assert "PASS" in settled["view"] and "All 4 scenarios verified." in settled["view"]
+    assert [row[-1] for row in settled["rows"]] == ["verified"] * 4 + ["not run live"]
+    assert settled["proof"] is not None and settled["selected"] == "qa-1"
+    assert RUN + "&lane=1" in settled["pages"], "the replay link stays on the report"
+
+
+@needs_node
+def test_a_run_cancelled_before_it_reported_settles_to_the_terminal_fallback(tmp_path: Path) -> None:
+    cancelled = {**LIVE_RUN, "state": "cancelled", "reason": "job-cancelled",
+                 "lanes": [{**lane, "state": "cancelled"} for lane in LIVE_RUN["lanes"]]}
+    live, ended = _lane(tmp_path, [LOOK, ["poll", {}], LOOK], detail=[LIVE_RUN, cancelled], start=RUN)
+    assert live["sources"] == [[STREAM, 0]]
+    assert ended["sources"] == [[STREAM, 2]] and ended["rereads"] == 0
+    assert "The QA job was cancelled before it reported." in ended["view"] and ended["rows"] == []
