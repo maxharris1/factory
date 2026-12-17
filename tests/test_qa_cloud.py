@@ -894,11 +894,16 @@ def test_links_for_lane_signs_startup_receipts_only_on_request() -> None:
         assert storage.signed == []
 
 
-_RECEIPT = re.compile(r"printf '%s\\n' '(\{[^']*\})' > /tmp/swarm-833/startup-[0-9]+/([a-z-]+)\.json")
+_RECEIPT = re.compile(
+    r"printf (?:'%s\\n' '(\{[^']*\})'|'(\{[^']*\})\\n' \"\$1\") > /tmp/swarm-833/startup-[0-9]+/([a-z-]+)\.json"
+)
 
 
 def _receipts(brief: str) -> dict[str, dict]:
-    return {phase: json.loads(payload) for payload, phase in _RECEIPT.findall(brief)}
+    return {
+        phase: json.loads(fixed or fmt.replace('"%s"', '"ok"'))
+        for fixed, fmt, phase in _RECEIPT.findall(brief)
+    }
 
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
@@ -2076,9 +2081,15 @@ def test_unrelated_listener_cannot_satisfy_cloud_boot(tmp_path: Path, runner: st
         )
         booted = _run_lane_block(brief, "Boot", tmp_path)
 
+    has_receipts = lane == "signed" or runner == "cursor-cloud"
     assert booted.returncode != 0
     assert "did not start already answers" in booted.stderr
-    assert not counter.exists() and _posted(tmp_path) == []
+    assert not counter.exists() and _posted(tmp_path) == (["boot"] if has_receipts else [])
+    if has_receipts:
+        posted = (tmp_path / "posted.boot.json").read_bytes()
+        assert len(posted) <= STARTUP_RECEIPT_CAP
+        payload = json.loads(posted)
+        assert payload["phase"] == "boot" and payload["outcome"] == "refused"
     assert not (tmp_path / "swarm" / "startup-1" / "owner").exists()
 
 
@@ -2496,22 +2507,203 @@ def test_launch_contract_stays_blocked_without_the_final_handoff(
 
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
 def test_launch_contract_refuses_readiness_from_an_unrelated_listener(
-    tmp_path: Path, attempt: Callable[[str, str], _Attempt], _qa_runner_backend: str,
+    tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], _qa_runner_backend: str,
 ) -> None:
     port, counter = free_port(), tmp_path / "boots"
-    lane = attempt(f"echo booted >> {counter}; echo ready", f"http://127.0.0.1:{port}/")
+    url = f"http://127.0.0.1:{port}/"
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lane = attempt(f"echo booted >> {counter}; echo ready", url, environ=env)
+    lab = lane.lab
     exact = lane.run("Exact commit", cwd=lane.clone)
     assert exact.returncode == 0, exact.stderr
     with _stranger(port, _HealthyStranger):
         booted = lane.run("Boot")
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert response.status == 200 and response.read() == b"stranger"
 
     assert booted.returncode != 0 and "did not start already answers" in booted.stderr
     assert not counter.exists() and not (lane.swarm / "startup-1" / "owner").exists()
-    assert lane.startup_uploads() == ["checkout-start.json", "checkout.json"]
-    lane.lab.fakes[_qa_runner_backend].end(lane.lab.agent_id(1))
-    lane.lab.tick(2)
-    assert [row[3:5] for row in lane.lab.lanes()] == [("gap", "ended-without-result")]
-    assert lane.lab.header()["result"] == "BLOCKED"
+    assert lane.startup_uploads() == ["checkout-start.json", "checkout.json", "boot.json"]
+    raw_boot = lab.storage.objects[f"{lane.prefix}{STARTUP_DIR}boot.json"]
+    assert len(raw_boot) <= STARTUP_RECEIPT_CAP
+    assert json.loads(raw_boot) == {
+        "schema": 1, "run_id": lane.run_id, "lane": 1, "attempt": 1, "commit": lane.sha,
+        "phase": "boot", "outcome": "refused",
+    }
+
+    row = lane.lane_row()
+    lab.worker.stream_activity()
+    saved = _saved_startup(lab, row)
+    assert diagnose(saved).stage == "boot-refused"
+    assert Milestone.BOOT_REFUSED in saved.observed
+    assert Milestone.BOOT_STARTED not in saved.observed and Milestone.APP_READY not in saved.observed
+    lab.fakes[_qa_runner_backend].end(lab.agent_id(1))
+    lab.tick(2)
+
+    assert [r[3:5] for r in lab.lanes()] == [("gap", "ended-without-result")]
+    assert lab.run.rows("SELECT result FROM qa_lanes") == [(None,)]
+    assert lab.header()["result"] == "BLOCKED"
+    assert _checkpoint_pairs(lane.lane_row(), REPO, lab.storage)[1] == {}
+    assert not lane_dir(lab.root, REPO, "784", lane.run_id, 1).exists()
+    _assert_private_startup(lab, _qa_runner_backend, replay_root)
+
+    logs = "\n".join(lab.logs)
+    assert "stalled at boot-refused;" in logs
+    progress_path = qa_lane_progress.ProgressRecorder(lab.run.queue.path.parent / "qa-progress").path_for(
+        qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+    )
+    progress_text = progress_path.read_text()
+    for text in (logs, progress_text):
+        for leaked in ('"refused"', '"outcome"', lane.sha, str(port), url, _CANARY, SIGNATURE):
+            assert leaked not in text
+    assert_no_signed_link(lab)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+def test_boot_refusal_positive_controls(
+    tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], _qa_runner_backend: str,
+) -> None:
+    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    url = f"http://127.0.0.1:{port}/"
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lane = attempt(_service_boot("long-lived", port, counter, pid), url, environ=env)
+    lab = lane.lab
+    try:
+        lane.startup()
+        raw_boot = lab.storage.objects[f"{lane.prefix}{STARTUP_DIR}boot.json"]
+        assert json.loads(raw_boot)["outcome"] == "ok"
+        lab.worker.stream_activity()
+        saved = _saved_startup(lab, lane.lane_row())
+        assert saved.reached == Milestone.DOCTOR_PASSED and Milestone.BOOT_REFUSED not in saved.observed
+        assert diagnose(saved).stage == "doctor-without-checkpoint"
+
+        uploads_before = list(lane.store.uploads)
+        replayed = lane.run("Boot")
+        assert replayed.returncode == 0 and "reused" in replayed.stdout, replayed.stderr
+        assert lane.store.uploads == uploads_before
+        assert counter.read_text() == "booted\n"
+        assert json.loads(lab.storage.objects[f"{lane.prefix}{STARTUP_DIR}boot.json"])["outcome"] == "ok"
+        _assert_private_startup(lab, _qa_runner_backend, replay_root)
+    finally:
+        _kill(pid)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("case", [
+    "stopped",
+    "refusal dropped",
+    "boot, later dropped",
+    "refused",
+    "wrong attempt",
+    "wrong revision",
+    "wrong lane",
+    "malformed outcome",
+    "malformed extra key",
+    "conflicting",
+])
+def test_boot_refusal_is_distinguishable_from_silence_after_checkout(
+    tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], _qa_runner_backend: str, case: str,
+) -> None:
+    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    url = f"http://127.0.0.1:{port}/"
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    boot_cmd = (
+        _service_boot("long-lived", port, counter, pid)
+        if case in ("boot, later dropped", "conflicting")
+        else f"echo booted >> {counter}; echo ready"
+    )
+    lane = attempt(boot_cmd, url, environ=env)
+    lab = lane.lab
+    try:
+        if case == "refusal dropped":
+            lane.store.on_post = lambda key: 403 if key.endswith("/startup/boot.json") else None
+        elif case == "boot, later dropped":
+            lane.store.on_post = (
+                lambda key: 403
+                if STARTUP_DIR in key and not key.endswith(("/startup/checkout-start.json", "/startup/checkout.json"))
+                else None
+            )
+        elif case == "conflicting":
+            lane.store.on_post = lambda key: 403 if key.endswith("/startup/ready.json") else None
+
+        exact = lane.run("Exact commit", cwd=lane.clone)
+        assert exact.returncode == 0, exact.stderr
+
+        if case == "stopped":
+            expected_stage = "checkout-without-boot"
+        elif case == "boot, later dropped":
+            booted = lane.run("Boot")
+            assert booted.returncode == 0, booted.stderr
+            assert counter.read_text() == "booted\n"
+            with urllib.request.urlopen(url, timeout=5) as response:
+                assert response.status == 200
+            assert lane.startup_uploads() == ["checkout-start.json", "checkout.json"]
+            expected_stage = "checkout-without-boot"
+        elif case == "conflicting":
+            booted = lane.run("Boot")
+            assert booted.returncode == 0, booted.stderr
+            lab.worker.stream_activity()
+            before_conflict = _saved_startup(lab, lane.lane_row())
+            assert Milestone.BOOT_STARTED in before_conflict.observed
+            _kill(pid)
+            for _ in range(50):
+                with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    time.sleep(0.1)
+                    continue
+                break
+            (lane.swarm / "startup-1" / "owner").unlink()
+            with _stranger(port, _HealthyStranger):
+                refused = lane.run("Boot")
+            assert refused.returncode == 1 and "did not start already answers" in refused.stderr
+            assert json.loads(lab.storage.objects[f"{lane.prefix}{STARTUP_DIR}boot.json"])["outcome"] == "refused"
+            expected_stage = "boot-without-ready"
+        else:
+            rewrites: dict[str, Callable[[str], str]] = {
+                "wrong attempt": lambda block: block.replace('"attempt":1', '"attempt":2'),
+                "wrong revision": lambda block: block.replace(lane.sha, BASE),
+                "wrong lane": lambda block: block.replace('"lane":1', '"lane":2'),
+                "malformed outcome": lambda block: block.replace("boot_receipt refused", "boot_receipt Refused"),
+                "malformed extra key": lambda block: block.replace('"outcome":"%s"}', '"outcome":"%s","extra":1}'),
+            }
+            with _stranger(port, _HealthyStranger):
+                booted = lane.run("Boot", rewrite=rewrites.get(case))
+                with urllib.request.urlopen(url, timeout=5) as response:
+                    assert response.status == 200
+            assert booted.returncode == 1 and "did not start already answers" in booted.stderr
+            assert not counter.exists() and not (lane.swarm / "startup-1" / "owner").exists()
+            expected_uploads = (
+                ["checkout-start.json", "checkout.json"]
+                if case == "refusal dropped"
+                else ["checkout-start.json", "checkout.json", "boot.json"]
+            )
+            assert lane.startup_uploads() == expected_uploads
+            expected_stage = "boot-refused" if case == "refused" else "checkout-without-boot"
+
+        row = lane.lane_row()
+        lab.worker.stream_activity()
+        progress_dir = lab.run.queue.path.parent / "qa-progress"
+        attempt_key = qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+        reconstructed = qa_lane_progress.ProgressRecorder(progress_dir).load(attempt_key)
+        diagnosis = diagnose(reconstructed)
+        assert diagnosis.stage == expected_stage
+        if case == "conflicting":
+            assert Milestone.BOOT_STARTED in reconstructed.observed and Milestone.BOOT_REFUSED not in reconstructed.observed
+        else:
+            assert diagnosis.intervals["boot"] == "unknown:not-reached"
+            assert Milestone.BOOT_STARTED not in reconstructed.observed
+            assert (Milestone.BOOT_REFUSED in reconstructed.observed) is (case == "refused")
+
+        progress_path = qa_lane_progress.ProgressRecorder(progress_dir).path_for(attempt_key)
+        snapshot = progress_path.read_bytes()
+        observed_before = set(json.loads(snapshot)["observed"])
+        for _ in range(2):
+            lab.worker.stream_activity()
+            lab.tick()
+            assert progress_path.read_bytes() == snapshot
+            assert set(json.loads(progress_path.read_bytes())["observed"]) == observed_before
+        _assert_private_startup(lab, _qa_runner_backend, replay_root)
+    finally:
+        _kill(pid)
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
