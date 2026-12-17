@@ -76,6 +76,7 @@ __all__ = [
     "blinded_arm_payload",
     "check_pair_readiness",
     "demonstrate_arm_readiness",
+    "render_readiness",
     "safe_reason",
 ]
 
@@ -907,6 +908,58 @@ def check_pair_readiness(
         providers=providers,
         refusals=tuple(refusals),
     )
+
+
+def _consistent_report(report: PairReadinessReport) -> bool:
+    capable, providers, refusals = report.capable, report.providers, report.refusals
+    if not (
+        report.pair_enabled is False
+        and report.launch_allowed is False
+        and type(report.gate_effect) is str
+        and report.gate_effect == "none"
+        and type(report.default_launches) is int
+        and report.default_launches == 0
+        and type(capable) is bool
+        and type(report.live_qualified) is bool
+        and type(report.target) is str
+        and report.target in VALID_TARGETS
+        and report.live_qualified == (capable and report.target == "live")
+        and type(providers) is tuple
+        and all(type(provider) is str and provider in TRIAL_PROVIDERS for provider in providers)
+        and len(set(providers)) == len(providers)
+        and type(refusals) is tuple
+        and all(type(item) is ReadinessRefusal for item in refusals)
+        and capable == (not refusals)
+    ):
+        return False
+    if capable:
+        return sorted(providers) == sorted(TRIAL_PROVIDERS)
+    return report.revision is None and report.fixture_digest is None
+
+
+def _exact_str(value: object) -> str | None:
+    return value if type(value) is str else None
+
+
+def render_readiness(report: object) -> str:
+    if type(report) is not PairReadinessReport or not _consistent_report(report):
+        raise ValueError("unsafe readiness report")
+    try:
+        rendered = dataclasses.replace(
+            report,
+            revision=_group_hex(report.revision, 40, 4) if report.capable else None,
+            fixture_digest=_group_hex(report.fixture_digest, 64, 8) if report.capable else None,
+            refusals=tuple(
+                _refusal(_exact_str(item.code), _exact_str(item.field), _exact_str(item.provider))
+                for item in report.refusals
+            ),
+        )
+        out = json.dumps(dataclasses.asdict(rendered), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (ValueError, TypeError):
+        raise ValueError("unsafe readiness report") from None
+    if redact(out) != out or _PRIVATE_PATH.search(out) or _UNGROUPED_HEX.search(out):
+        raise ValueError("unsafe readiness report")
+    return out
 
 
 _BOOT_COMMANDS: tuple[str, ...] = ("local-readiness-server",)

@@ -2685,3 +2685,190 @@ def test_blinded_payload_untrusted_provider_never_echoes(bad_provider: object) -
         provider=bad_provider,
         secrets=secret_list,
     )
+
+
+MIXED_REVISION = "a1b2c3d4" * 5
+MIXED_FIXTURE_DIGEST = "0123456789abcdef" * 4
+GROUPED_REVISION = "a1b2c3d4:" * 4 + "a1b2c3d4"
+GROUPED_FIXTURE_DIGEST = ":".join(["0123456789abcdef"] * 4)
+
+
+def _capable_report(target: str) -> PairReadinessReport:
+    digests = {"revision": MIXED_REVISION, "fixture_digest": MIXED_FIXTURE_DIGEST}
+    if target == "live":
+        arms = [live_receipt(p, **digests) for p in PROVIDERS]
+    else:
+        arms = [fixture_receipt(p, env_manifest=manifest(p, origin="rehearsal"), **digests) for p in PROVIDERS]
+    report = check(arms, target=target)
+    assert report.capable is True
+    return report
+
+
+def _refused_report() -> PairReadinessReport:
+    return PairReadinessReport(providers=PROVIDERS, refusals=(refusal("missing_field", "revision", CLAUDE),))
+
+
+def _assert_safe_render(out: str) -> dict[str, object]:
+    assert out == json.dumps(json.loads(out), sort_keys=True, separators=(",", ":"))
+    assert redact(out) == out
+    assert not readiness._PRIVATE_PATH.search(out)
+    assert not readiness._UNGROUPED_HEX.search(out)
+    assert not _HOME.search(out)
+    return json.loads(out)
+
+
+def _assert_unsafe_without_echo(report: object) -> None:
+    with pytest.raises(ValueError) as caught:
+        readiness.render_readiness(report)
+    error = caught.value
+    assert error.args == ("unsafe readiness report",)
+    assert repr(error) == "ValueError('unsafe readiness report')"
+    assert error.__cause__ is None
+    assert error.__context__ is None or error.__suppress_context__
+
+
+@pytest.mark.parametrize("target", ["fixture", "live"])
+def test_render_readiness_capable_reports_group_digests(target: str) -> None:
+    out = readiness.render_readiness(_capable_report(target))
+
+    assert "render_readiness" in readiness.__all__
+    assert _assert_safe_render(out) == {
+        "capable": True,
+        "target": target,
+        "live_qualified": target == "live",
+        "pair_enabled": False,
+        "launch_allowed": False,
+        "gate_effect": "none",
+        "default_launches": 0,
+        "revision": GROUPED_REVISION,
+        "fixture_digest": GROUPED_FIXTURE_DIGEST,
+        "providers": list(PROVIDERS),
+        "refusals": [],
+    }
+    assert '"pair_enabled":false,' in out and '"launch_allowed":false,' in out
+    assert '"default_launches":0,' in out
+    assert MIXED_REVISION not in out and MIXED_FIXTURE_DIGEST not in out
+
+
+def test_render_readiness_renders_every_closed_refusal_template() -> None:
+    refusals = tuple(
+        readiness._refusal(code, field, provider)
+        for code in sorted(readiness.REFUSAL_CODES)
+        for field in [*sorted(readiness._KNOWN_FIELDS), "unknown_field"]
+        for provider in [*readiness._KNOWN_PROVIDERS, "unknown_provider"]
+    )
+
+    out = readiness.render_readiness(PairReadinessReport(target="fixture", providers=PROVIDERS, refusals=refusals))
+
+    rendered = _assert_safe_render(out)
+    assert rendered["refusals"] == [dataclasses.asdict(item) for item in refusals]
+    assert (rendered["capable"], rendered["revision"], rendered["fixture_digest"]) == (False, None, None)
+
+
+def _echoing_str(token: str, value: str) -> str:
+    echo = type("EchoStr", (str,), {"__format__": lambda self, spec: token, "__str__": lambda self: token})
+    return echo(value)
+
+
+@pytest.mark.parametrize("slot", ["field", "provider", "reason", "str-subclass-field", "str-subclass-provider"])
+@pytest.mark.parametrize("token", _untrusted_tokens(), ids=range(7))
+def test_render_readiness_rebuilds_tampered_refusals(token: str, slot: str) -> None:
+    original = refusal("stale_receipt", "revision", CLAUDE)
+    tampered = {
+        "field": {"field": token},
+        "provider": {"provider": token},
+        "reason": {"reason": token},
+        "str-subclass-field": {"field": _echoing_str(token, "revision")},
+        "str-subclass-provider": {"provider": _echoing_str(token, CLAUDE)},
+    }[slot]
+    expected = readiness._refusal(
+        "stale_receipt",
+        "unknown_field" if "field" in slot else "revision",
+        "unknown_provider" if "provider" in slot else CLAUDE,
+    )
+    report = PairReadinessReport(providers=PROVIDERS, refusals=(replace(original, **tampered),))
+
+    out = readiness.render_readiness(report)
+
+    assert token not in out
+    assert _assert_safe_render(out)["refusals"] == [dataclasses.asdict(expected)]
+
+
+class _ReportSubclass(PairReadinessReport):
+    pass
+
+
+_TOKEN = _untrusted_tokens()[0]
+_MALFORMED_REPORTS = {
+    "unknown-code": lambda: replace(_refused_report(), refusals=(ReadinessRefusal(_TOKEN, "revision", CLAUDE, "x"),)),
+    "non-str-code": lambda: replace(_refused_report(), refusals=(ReadinessRefusal(7, "revision", CLAUDE, "x"),)),
+    "none-code": lambda: replace(_refused_report(), refusals=(ReadinessRefusal(None, "revision", CLAUDE, "x"),)),
+    "str-subclass-code": lambda: replace(
+        _refused_report(), refusals=(ReadinessRefusal(_echoing_str(_TOKEN, "missing_field"), "revision", CLAUDE, "x"),)
+    ),
+    "non-refusal-item": lambda: replace(
+        _refused_report(),
+        refusals=(SimpleNamespace(code="missing_field", field="revision", provider=CLAUDE, reason=_TOKEN),),
+    ),
+    "refusals-list": lambda: replace(_refused_report(), refusals=list(_refused_report().refusals)),
+    "capable-with-refusals": lambda: replace(_capable_report("live"), refusals=_refused_report().refusals),
+    "refused-without-refusals": lambda: PairReadinessReport(),
+    "live-qualified-mismatch": lambda: replace(_capable_report("live"), live_qualified=False),
+    "fixture-live-qualified": lambda: replace(_capable_report("fixture"), live_qualified=True),
+    "non-bool-capable": lambda: replace(_capable_report("live"), capable=1),
+    "non-bool-live-qualified": lambda: replace(_capable_report("live"), live_qualified=1),
+    "unknown-target": lambda: replace(_capable_report("fixture"), target="staging"),
+    "str-subclass-target": lambda: replace(_capable_report("live"), target=_echoing_str(_TOKEN, "live")),
+    "untrial-provider": lambda: replace(_refused_report(), providers=("local-docker",)),
+    "token-provider": lambda: replace(_refused_report(), providers=(_TOKEN,)),
+    "duplicate-provider": lambda: replace(_refused_report(), providers=(CLAUDE, CLAUDE)),
+    "providers-list": lambda: replace(_capable_report("live"), providers=list(PROVIDERS)),
+    "capable-missing-provider": lambda: replace(_capable_report("live"), providers=(CLAUDE,)),
+    "uppercase-revision": lambda: replace(_capable_report("live"), revision=MIXED_REVISION.upper()),
+    "short-fixture-digest": lambda: replace(_capable_report("live"), fixture_digest=MIXED_FIXTURE_DIGEST[:-1]),
+    "path-revision": lambda: replace(_capable_report("live"), revision="/home/x"),
+    "token-fixture-digest": lambda: replace(_capable_report("live"), fixture_digest=_TOKEN),
+    "pre-grouped-revision": lambda: replace(_capable_report("live"), revision=GROUPED_REVISION),
+    "digest-on-refused": lambda: replace(_refused_report(), revision=MIXED_REVISION),
+    "capable-missing-digest": lambda: replace(_capable_report("live"), fixture_digest=None),
+    "dict": lambda: dataclasses.asdict(_capable_report("live")),
+    "namespace": lambda: SimpleNamespace(**vars(_capable_report("live"))),
+    "subclass": lambda: _ReportSubclass(**vars(_capable_report("live"))),
+}
+
+
+@pytest.mark.parametrize("build", _MALFORMED_REPORTS.values(), ids=_MALFORMED_REPORTS.keys())
+def test_render_readiness_refuses_malformed_input_without_echo(build) -> None:
+    _assert_unsafe_without_echo(build())
+
+
+@pytest.mark.parametrize("forge", ["replace", "setattr"])
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("pair_enabled", True),
+        ("pair_enabled", 1),
+        ("pair_enabled", None),
+        ("launch_allowed", True),
+        ("launch_allowed", 1),
+        ("gate_effect", "block"),
+        ("gate_effect", "merge"),
+        ("gate_effect", "None"),
+        ("gate_effect", ""),
+        ("gate_effect", _echoing_str(_TOKEN, "none")),
+        ("default_launches", 1),
+        ("default_launches", -1),
+        ("default_launches", True),
+        ("default_launches", False),
+        ("default_launches", 0.0),
+        ("default_launches", "0"),
+    ],
+)
+def test_render_readiness_refuses_forged_authority(name: str, value: object, forge: str) -> None:
+    report = _capable_report("live")
+    if forge == "replace":
+        report = replace(report, **{name: value})
+    else:
+        object.__setattr__(report, name, value)
+
+    _assert_unsafe_without_echo(report)
