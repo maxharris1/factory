@@ -318,6 +318,8 @@ SHAPES = {
     "slow-boot-pass": (lambda a: slow_boot(a, 500), "pass", 600),
     "slow-checkout-pass": (lambda a: [*stuck_at_checkout(a, until=390), fact(a, 400, M.BUNDLE)], "pass", 600),
     "progress-then-stall": (lambda a: [*stuck_at_checkout(a), fact(a, 300, M.BOOT_STARTED)], "timeout", 840),
+    "progress-after-last-poll": (lambda a: [*stuck_at_checkout(a), fact(a, 800, M.BOOT_STARTED)], "timeout", 840),
+    "progress-at-timeout": (lambda a: [*stuck_at_checkout(a), fact(a, 840, M.BOOT_STARTED)], "timeout", 840),
 }
 
 
@@ -381,6 +383,15 @@ def test_warning_followed_by_progress_is_not_useful_lead():
     assert (fixed["detected"]["prs"], fixed["preceded_progress"]) == (20, 0)
     assert result["decision"] == "hold"
     assert result["reasons"] == ["worse-timeout-coverage", "no-useful-lead"]
+
+
+@pytest.mark.parametrize(("shape", "preceded"), [("progress-after-last-poll", 20), ("progress-at-timeout", 0)])
+def test_progress_between_the_last_active_poll_and_the_timeout_is_not_useful_lead(shape, preceded):
+    _, result = judge((shape, 20, 1), ("slow-boot-pass", 20, 1))
+
+    for rule in ("stage", "fixed"):
+        found = result["rules"][rule]
+        assert (found["detected"]["prs"], found["preceded_progress"]) == (20 - preceded, preceded)
 
 
 def test_identical_early_warnings_with_opposite_outcomes_withhold_the_stage_claim():

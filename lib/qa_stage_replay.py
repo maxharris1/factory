@@ -80,7 +80,7 @@ class Replay:
     roles: Mapping[Attempt, LaneKind]
     verdicts: Mapping[tuple[Attempt, Rule], tuple[Verdict, ...]]
     stages: Mapping[tuple[Attempt, Rule], tuple[str | None, ...]]
-    reached: Mapping[Attempt, tuple[int | None, ...]]
+    progress: Mapping[Attempt, tuple[float, ...]]
 
     def report(self) -> dict[str, object]:
         ordinals = {attempt: n for n, attempt in enumerate(self.roles, start=1)}
@@ -120,12 +120,9 @@ def replay(
     first: dict[tuple[Attempt, Rule], FirstWarning] = {}
     verdicts: dict[tuple[Attempt, Rule], list[Verdict]] = {(a, rule): [] for a in roles for rule in RULES}
     stages: dict[tuple[Attempt, Rule], list[str | None]] = {(a, rule): [] for a in roles for rule in RULES}
-    reached: dict[Attempt, list[int | None]] = {a: [] for a in roles}
     for tick in polls:
         for attempt, role in roles.items():
-            found, milestones = _judge_at(spec, facts, attempt, role, tick)
-            reached[attempt].append(milestones)
-            for rule, (verdict, warning) in found.items():
+            for rule, (verdict, warning) in _judge_at(spec, facts, attempt, role, tick).items():
                 verdicts[attempt, rule].append(verdict)
                 stages[attempt, rule].append(None if warning is None else warning.stage)
                 if warning is not None:
@@ -135,13 +132,13 @@ def replay(
         spec, polls, tuple(ordered), dict(roles),
         {k: tuple(v) for k, v in verdicts.items()},
         {k: tuple(v) for k, v in stages.items()},
-        {k: tuple(v) for k, v in reached.items()},
+        {a: _progress_times(facts, StageKey(spec.project, a)) for a in roles},
     )
 
 
 def _judge_at(
     spec: ReplaySpec, facts: Sequence[Observation], attempt: Attempt, role: LaneKind, tick: float,
-) -> tuple[dict[Rule, tuple[Verdict, FirstWarning | None]], int | None]:
+) -> dict[Rule, tuple[Verdict, FirstWarning | None]]:
     blind: dict[Rule, tuple[Verdict, FirstWarning | None]] = {rule: ("unknown", None) for rule in RULES}
     key = StageKey(spec.project, attempt)
     progress, record = LaneProgress(attempt), ObservationRecord(attempt)
@@ -149,10 +146,10 @@ def _judge_at(
         if item.key != key or item.seen_at > tick:
             continue
         if item.produced_at is not None and item.produced_at > item.seen_at:
-            return blind, None
+            return blind
         progress, record = _fold(progress, record, item)
     if not progress.observed:
-        return blind, None
+        return blind
     row = _classify(
         WatchInput(attempt, role, "bound", progress=progress, record=record),
         WatchInputs(spec.project, tick, tick, spec.policy, ()),
@@ -163,7 +160,7 @@ def _judge_at(
         eligible = tick - (row.clock.observed - row.decision.seconds)
         found["stage"] = ("warned", FirstWarning("stage", attempt, role, row.decision.stage.label, eligible, tick))
     if progress.reached == Milestone.BUNDLE or _ended_by(progress) is not None:
-        return found | {"fixed": ("quiet", None)}, len(progress.observed)
+        return found | {"fixed": ("quiet", None)}
     status, stage = _slow_attempt_status(
         _ResolvedAttempt(
             id=attempt.lane_id, lane=(), runner=attempt.runner, kind=role, start=None, outcome="active",
@@ -180,7 +177,22 @@ def _judge_at(
     if status == "flagged":
         eligible = progress.observed[Milestone.RUNNER_ACCEPTED] + spec.fixed_seconds
         found["fixed"] = ("warned", FirstWarning("fixed", attempt, role, stage, eligible, tick))
-    return found, len(progress.observed)
+    return found
+
+
+def _progress_times(facts: Sequence[Observation], key: StageKey) -> tuple[float, ...]:
+    """When each milestone was first seen, up to the first fact whose source time is after its arrival."""
+    progress, record, times = LaneProgress(key.attempt), ObservationRecord(key.attempt), []
+    for item in facts:
+        if item.key != key:
+            continue
+        if item.produced_at is not None and item.produced_at > item.seen_at:
+            break
+        seen = len(progress.observed)
+        progress, record = _fold(progress, record, item)
+        if len(progress.observed) > seen:
+            times.append(item.seen_at)
+    return tuple(times)
 
 
 def _verdict(rule: Rule, status: str) -> tuple[Verdict, None]:
@@ -283,14 +295,16 @@ def reconcile(replays: Iterable[Replay], outcomes: Mapping[StageKey, HeldOutcome
 
 
 def _score(result: Replay, attempt: Attempt, rule: Rule, outcome: HeldOutcome) -> RuleScore:
-    calls = zip(result.ticks, result.verdicts[attempt, rule], result.stages[attempt, rule], result.reached[attempt])
+    calls = zip(result.ticks, result.verdicts[attempt, rule], result.stages[attempt, rule])
     active = [call for call in calls if outcome.active_at(call[0])]
-    warning = next((n for n, call in enumerate(active) if call[1] == "warned"), None)
-    blind = sum(v == "unknown" for _, v, _, _ in active)
+    warning = next((call for call in active if call[1] == "warned"), None)
+    blind = sum(v == "unknown" for _, v, _ in active)
     warned_at, stage, progressed = None, None, False
     if warning is not None:
-        warned_at, _, stage, seen = active[warning]
-        progressed = any(later is not None and later > seen for *_, later in active[warning + 1:])
+        warned_at, _, stage = warning
+        progressed = any(
+            warned_at < t and (outcome.ended_at is None or t < outcome.ended_at) for t in result.progress[attempt]
+        )
     if outcome.kind in _CENSORED:
         standing: Standing = "censored"
     elif warned_at is not None:
