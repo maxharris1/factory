@@ -79,6 +79,58 @@ and an elapsed one shows `expired`. Missing jobs show `not observed`.
 The explainer leaves unreadable job details unresolved and never retrieves
 them from files next to the database.
 
+## Recover after a workspace refusal
+
+When a PR is held at `awaiting-ok`, the hold approver can request one run on
+the project's current primary. Copy the full 40-character lowercase head SHA
+and the latest primary's run ID from the QA report source. Replace both
+placeholders and post this as a new PR comment, without the code fence.
+
+```text
+<!-- orch:v1 kind=retry from=approver role=approver head=<head> -->
+
+**Re-run QA on current primary**
+<!-- qa-run <run-id> -->
+Claude refused the workspace before submission.
+```
+
+Keep the command and run ID on separate, unindented lines. The
+[dispatcher](../../lib/dispatch/qa.py) requires a reported `BLOCKED` run.
+Every lane must show a launch failure and matching progress for that lane,
+run, attempt and runner. Progress must end at `LAUNCH_CALLED` with
+`workspace-refused`. A report or a generic `LaunchFailed` alone cannot establish this.
+
+The trusted `qa.runners` must contain just Claude Cloud and Cursor Cloud in
+the same environment, with the other runner now first. The outcome
+`queued-primary-recovery` queues at most one replacement for the failed run.
+It keeps the hold, head, base and scenarios. Normal claim, capacity and
+[cooldown checks](#check-a-queued-retry) still apply.
+
+A refusal queues no QA work. Check the recorded outcome before acting.
+
+| Outcome | What prevented recovery |
+| --- | --- |
+| `rejected-retry-author` or `rejected-recovery-author` | The author lacks permission, the hold approver could not be confirmed, or the header uses the wrong identity. |
+| `rejected-recovery-malformed` | QA is disabled, the SHA is incomplete or invalid, or the command or run ID is missing, repeated, in code or mixed with **Re-run QA**. |
+| `rejected-recovery-not-held` | The ticket is stuck, outside `awaiting-ok` or no longer subject to the hold. |
+| `rejected-recovery-hold-changed` | The hold changed, no longer blocks or cannot be verified. |
+| `rejected-recovery-stale-head` | The SHA differs from the current or held revision. |
+| `rejected-recovery-stale-attempt` | The run ID does not identify the latest primary at this head. |
+| `rejected-recovery-no-proof` | Lane records or matching progress are missing. |
+| `rejected-recovery-not-refused` | Evidence conflicts, submission is possible, the job moved or requeued, or the result shows another failure such as a timeout or product finding. |
+| `rejected-recovery-ineligible` | Allocation, a saved assignment, a shootout, incompatible runners or environments, an unchanged primary or inconsistent lane bases prevent a switch. |
+| `rejected-retry-job-active` | Work is queued, running or still releasing its slot. |
+| `rejected-retry-stopped` | The request predates an approver stop. |
+
+Ordinary **Re-run QA** on this head keeps Claude even after the order changes.
+An `answers` comment can resume a paused environment failure at `waiting-max`.
+It cannot resume this hold. A fresh head uses normal runner selection.
+
+In this example Claude retains attempt 1 and its `BLOCKED` result. Cursor's
+run is attempt 2 even though its first lane starts at lane attempt 1.
+The [provider report](../../lib/qa_provider_eval.py) counts Cursor's run as a
+retry and excludes it from first-attempt comparisons.
+
 ## Guarantees
 
 - It is read-only. It opens the snapshot with `mode=ro&immutable=1`, writes no
