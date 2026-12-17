@@ -124,8 +124,10 @@ A refusal queues no QA work. Check the recorded outcome before acting.
 | `rejected-retry-stopped` | The request predates an approver stop. |
 
 Ordinary **Re-run QA** on this head keeps Claude even after the order changes.
-It stops at attempt 2 with `rejected-retry-attempt-limit`. After two Claude
-refusals, the recovery names the attempt-2 run and Cursor runs as attempt 3.
+It stops at attempt 2 with `rejected-retry-attempt-limit`; push a new head to
+run QA again. After two Claude refusals, a recovery the head has not used names
+the attempt-2 run and Cursor runs as attempt 3. Once the head spent its
+recovery, both requests refuse.
 An `answers` comment can resume a paused environment failure at `waiting-max`.
 It cannot resume this hold. A fresh head uses normal runner selection.
 

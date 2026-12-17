@@ -28,7 +28,7 @@ from tests.qa_support import APPROVALS, HEAD_A, HEAD_B, HEAD_C, TRUSTED, Harness
 from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab, _ready_thread, _set_backoff, doctor_failed, drifted, with_verify
 from tests.test_qa_heads import ISSUE, QA_BRIEF
 from tests.test_dispatcher import FakeGrokDelivery
-from tests.test_qa_hold_wake import _rerun_qa, approve, held, wakes
+from tests.test_qa_hold_wake import _rejected_wakes, _rerun_qa, approve, held, wakes
 from tests.test_qa_ruling import OLD_QA_RUNS
 from tests.test_qa_scope_table import FakeDiff
 
@@ -1791,6 +1791,25 @@ def test_attempts_beyond_the_budget_are_recorded_refusals(tmp_path: Path, capsys
     _assert_refused(lab, _rerun_qa(), "rejected-retry-attempt-limit", comment_id="rr-3")
     _assert_refused(lab, _recover(HEAD_A, _run_id(run, 3)), "rejected-recovery-spent", comment_id="rc-2")
     assert "QueueError" not in "".join(capsys.readouterr())
+
+
+@pytest.mark.parametrize("refusals", [1, 2])
+def test_attempt_limit_notice_offers_no_spent_recovery(tmp_path: Path, refusals: int) -> None:
+    lab, failed = _refused_hold(tmp_path, refusals=refusals)
+    run = lab.run
+    run.post("rc-1", _recover(HEAD_A, failed))
+    run.poll()
+    _publish(lab)
+    run.post("rr-3", _rerun_qa())
+    run.poll(2)
+
+    assert _outcome(run, "rr-3") == "rejected-retry-attempt-limit"
+    [wake] = _rejected_wakes(run, "rr-3")
+    notice = wake["note"]
+    assert "ordinary QA reruns at this head are used up" in notice
+    assert "recover once on the current primary" not in notice
+    assert "only if this head has not had one" in notice
+    assert "before attempt 3" in notice
 
 
 def test_recovery_doc_names_every_refusal(tmp_path: Path) -> None:
