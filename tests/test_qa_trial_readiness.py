@@ -1872,14 +1872,18 @@ def test_two_arm_cross_isolation(tmp_path: Path, mutated: str) -> None:
     assert workspace_files(peer) == peer_files
 
 
-def test_cross_arm_workspace_nested_through_intermediate_symlink(tmp_path: Path) -> None:
+@pytest.mark.parametrize("subdir", ["", "subdir", "subdir/deeper"])
+@pytest.mark.parametrize("relative", [False, True])
+def test_cross_arm_workspace_nested_through_intermediate_symlink(tmp_path: Path, subdir: str, relative: bool) -> None:
     a = _demonstrate(CLAUDE, tmp_path)
     a_root = Path(a.paths.workspace_root)
+    linked = a_root / subdir
+    linked.mkdir(parents=True, exist_ok=True)
     (tmp_path / "external").mkdir()
-    (tmp_path / "alias").symlink_to(a_root)
-    (a_root / "out").symlink_to(tmp_path / "external")
+    (tmp_path / "alias").symlink_to(os.path.relpath(linked, tmp_path) if relative else linked)
+    (linked / "out").symlink_to(tmp_path / "external")
     b = _demonstrate(CURSOR, tmp_path / "alias/out")
-    assert Path(b.paths.workspace_root).samefile(a_root / "out" / Path(b.paths.workspace_root).name)
+    assert Path(b.paths.workspace_root).samefile(linked / "out" / Path(b.paths.workspace_root).name)
 
     report = check({CLAUDE: a, CURSOR: b}, target="fixture")
 

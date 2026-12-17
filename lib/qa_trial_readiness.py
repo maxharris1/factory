@@ -454,13 +454,53 @@ def _identity(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
+_MAX_SYMLINK_HOPS = 40
+
+
+def _traversed_dirs(path: Path) -> set[Path] | None:
+    """Every directory the kernel passes through resolving ``path``, including inside link targets."""
+    visited = {Path(path.anchor)}
+    hops = 0
+
+    def walk(base: Path, parts: tuple[str, ...]) -> Path | None:
+        nonlocal hops
+        for part in parts:
+            if part == "..":
+                base = base.parent
+            elif part not in ("", "."):
+                step = base / part
+                if os.path.islink(step):
+                    hops += 1
+                    if hops > _MAX_SYMLINK_HOPS:
+                        return None
+                    target = Path(os.readlink(step))
+                    if target.is_absolute():
+                        visited.add(Path(target.anchor))
+                    landed = walk(Path(target.anchor) if target.is_absolute() else base, target.parts[target.is_absolute():])
+                    if landed is None:
+                        return None
+                    step = landed
+                base = step
+            visited.add(base)
+        return base
+
+    try:
+        return visited if walk(Path(path.anchor), path.parts[1:]) is not None else None
+    except (OSError, ValueError):
+        return None
+
+
 def _encloses_or_equals(outer: _PathPair, inner: _PathPair) -> bool:
     if any(child.is_relative_to(parent) for parent in outer for child in inner):
         return True
     outer_ids = {identity for identity in map(_identity, outer) if identity is not None}
-    return bool(outer_ids) and any(
-        _identity(ancestor) in outer_ids for child in inner for ancestor in (child, *child.parents)
-    )
+    if not outer_ids:
+        return False
+    for child in inner:
+        traversed = _traversed_dirs(child)
+        if traversed is None or any(_identity(directory) in outer_ids for directory in traversed):
+            return True
+    return False
 
 
 _ROOTS: tuple[str, ...] = ("workspace_root", "datastore_root", "evidence_root")
