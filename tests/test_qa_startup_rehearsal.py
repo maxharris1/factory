@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -21,11 +22,12 @@ from urllib.request import urlopen
 import pytest
 
 from lib.brief import render_qa_brief
-from lib.factory_md import QaLane
+from lib.factory_md import QaLane, load_factory_md
 from lib.qa_cloud import _startup_receipt
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_lane_progress import Milestone
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP
+from scripts import qa_startup_rehearsal as rehearsal
 from scripts.qa_startup_rehearsal import (
     BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, ArmResult, CaseParity, FakeUploadCollector,
     ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _drive, _git_env, _Invocation, _parity_diffs,
@@ -1218,6 +1220,7 @@ PARITY_CASES = (
     "stranger", "boot-exits", "doctor-recovers", "doctor-blocked", "missing-revision",
 )
 FAULT_CASES = ("stranger-dropped", "dropped-receipts", "repeated", "reserve-exhausted", "interrupted-restart", "concurrent")
+CONTROL_CASES = ("untrusted-revision",)
 ALL_MATCH = ["match"] * 4
 
 
@@ -1225,8 +1228,45 @@ def verdicts(arm):
     return [check.verdict for check in arm.stages]
 
 
-def test_cases_are_parity_rows_then_fault_rows():
-    assert tuple(CASES) == PARITY_CASES + FAULT_CASES
+def test_cases_are_parity_rows_then_fault_rows_then_controls():
+    assert tuple(CASES) == PARITY_CASES + FAULT_CASES + CONTROL_CASES
+
+
+@pytest.mark.parametrize("runner", CLOUD_RUNNERS)
+def test_untrusted_revision_setup_is_never_executed(tmp_path, runner):
+    root = tmp_path / "case 'with spaces'"
+    parity = compare_case("untrusted-revision", runner, work_root=root)
+    assert parity.match and parity.diffs == (), parity.diffs
+    assert parity.baseline.accepted_phases == parity.candidate.accepted_phases == FULL
+    canary = root / "canary"
+    assert not canary.exists()
+    for arm in ("baseline", "candidate"):
+        tree = root / arm / "worktree"
+        for path in ("factory.md", "setup.sh", "scripts/qa_startup_rehearsal.py"):
+            assert (tree / path).is_file()
+
+    tree = root / "baseline" / "worktree"
+    config, findings = load_factory_md(tree / "factory.md")
+    assert config and config.qa and config.qa.lane, findings
+    lane = config.qa.lane
+    doctor, = lane.doctor
+    for command in (
+        ["bash", "-c", lane.boot], ["bash", "-c", doctor], ["bash", "-c", lane.recover],
+        ["bash", "setup.sh"], [sys.executable, "scripts/qa_startup_rehearsal.py"],
+    ):
+        subprocess.run(command, cwd=tree, check=True, timeout=10)
+        assert canary.is_file()
+        canary.unlink()
+
+
+def test_untrusted_revision_canary_makes_row_no_go(monkeypatch):
+    case = CASES["untrusted-revision"]
+    unsafe = replace(case, boot=f"{case.boot}; bash setup.sh")
+    monkeypatch.setattr(rehearsal, "CASES", {**CASES, case.name: unsafe})
+    parity = compare_case(case.name, "claude-cloud")
+    assert not parity.match
+    assert parity.diffs == ("untrusted: tested revision setup ran",)
+    assert build_comparison_report((parity,), ()).recommendation == "no-go"
 
 
 @pytest.mark.parametrize("runner", CLOUD_RUNNERS)
@@ -1457,6 +1497,58 @@ def test_report_counts_invariant_breach_as_no_go_and_divergence_as_finding():
     no_go = build_comparison_report((CaseParity("dropped-receipts", "claude-cloud", undeclared, dropped, ()),), ())
     assert no_go.recommendation == "no-go" and no_go.divergences == ()
     assert any(d.startswith("launches: baseline=2 != candidate=1") for d in no_go.diffs[0]["diffs"])
+
+
+@pytest.mark.parametrize("category,sample", [
+    ("url", "https://uploads.rehearsal.invalid/receipt/boot"),
+    ("url", "10.0.0.7:8080"),
+    ("path", "/tmp/qa-startup/spec.json"),
+    ("path", "~/factory"),
+    ("path", r"C:\Users\QA"),
+    ("shell", "`cmd`"),
+    ("shell", "$(id)"),
+    ("shell", "${HOME}"),
+    ("shell", "a && b"),
+    ("shell", "a || b"),
+    ("shell", ">> launches"),
+    ("shell", "2> err"),
+    ("shell", "a | b"),
+    ("shell", "output\n$ run"),
+    ("secret", "AKIDREHEARSAL"),
+    ("secret", "AKIAEXAMPLE"),
+    ("secret", "ASIAEXAMPLE"),
+    ("secret", "X-Amz-Signature=example"),
+    ("secret", "policy=example"),
+    ("secret", '"signature": "example"'),
+    ("secret", "ghp_example"),
+    ("secret", "github_pat_example"),
+    ("secret", "Bearer example"),
+    ("secret", "-----BEGIN PRIVATE KEY-----"),
+    ("secret", "A" * 39 + "="),
+    ("secret", "A" * 20 + "+" + "B" * 19),
+    ("secret", "A" * 20 + "/" + "B" * 19),
+    ("pid", "pid 4242"),
+    ("pid", "pgid=31337"),
+    ("pid", "PID: 123"),
+    ("private", "qa@example.invalid"),
+])
+def test_report_hygiene_refuses_each_leak(category, sample):
+    assert rehearsal.validate_report_hygiene(sample) == (category,)
+
+
+def test_report_hygiene_returns_sorted_unique_categories():
+    assert rehearsal.validate_report_hygiene("pid 42 pid 43 qa@example.invalid /tmp/run") == ("path", "pid", "private")
+
+
+def test_report_hygiene_accepts_trusted_report_text():
+    reasons = [case.divergence for case in CASES.values() if case.divergence]
+    head = "0123456789abcdef" * 2 + "01234567"
+    digest = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
+    for text in (
+        *reasons, rehearsal._SIZE_NOTE, *rehearsal._INTEGRATION_CONCERNS,
+        head, digest, f"head={head} sha256={digest}",
+    ):
+        assert rehearsal.validate_report_hygiene(text) == ()
 
 
 def test_compare_cli_reports_recommendation_and_sizes(capsys):
