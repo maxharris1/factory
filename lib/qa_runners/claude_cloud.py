@@ -535,7 +535,10 @@ def _project_setup(exc: LaunchFailed, failure: ProjectSetupFailure) -> LaunchFai
 
 
 def project_setup_failure(exc: Exception) -> ProjectSetupFailure | None:
-    """Return the project's own setup failure the runner confirmed where it raised ``exc``, else None."""
+    """Return the ProjectSetupFailure the runner tagged on ``exc``.
+
+    None for any untagged failure, including one rebuilt from message text.
+    """
     failure = getattr(exc, "_project_setup_failure", None) if isinstance(exc, LaunchFailed) else None
     return failure if isinstance(failure, ProjectSetupFailure) else None
 
@@ -549,7 +552,8 @@ def _workspace_refusal(location: str, output: str, *, first_account: bool, has_s
     )
     if ambiguous:
         return _attributed(refusal, LaunchFailureClass.UNKNOWN)
-    return _project_setup(_attributed(refusal, LaunchFailureClass.WORKSPACE_REFUSED), ProjectSetupFailure.WORKSPACE_REFUSED)
+    refused = _attributed(refusal, LaunchFailureClass.WORKSPACE_REFUSED)
+    return _project_setup(refused, ProjectSetupFailure.WORKSPACE_REFUSED)
 
 
 def _classify_cli_failure(prefix: str, text: str, returncode: int) -> LaunchFailed | RunnerOutage | UsageLimit:
