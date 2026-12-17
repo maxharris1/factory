@@ -3656,3 +3656,112 @@ def test_a_pass_test_must_take_the_action_on_the_whole_target(action: str, uncov
     )
 
     assert res.to_dict()["proof_assignments"]["uncovered"] == uncovered
+
+
+def _split_child_labels(*criteria: str) -> str:
+    from lib.followups import SplitPart, split_issue
+
+    part = SplitPart("Dashboard", criteria, 80, ())
+    return split_issue("5956", "https://example.test/plan", "77", 2, part, "low", (), (Journey(_RUN),))[1]
+
+
+def _proof_view(res: TicketPreview) -> tuple[object, ...]:
+    return (
+        res.intake_accepted,
+        [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in res.criteria],
+        [(w.code, w.field, w.value) for w in res.warnings],
+        res.to_dict()["proof_assignments"],
+    )
+
+
+_SEQUENCED_CLAIMS = [
+    ("The page shows the latest result.", "then"),
+    ("The page shows the latest result.", "now"),
+    ("The page shows the latest result.", "still"),
+    ("The run view shows a pruned notice.", "then"),
+    ("A notice appears above the run list.", "now"),
+    ("Click Retry and the panel shows the latest result.", "then"),
+    ("`GET /api/runs` returns HTTP 503 and the page shows a retry notice.", "then"),
+]
+
+
+def _sequenced(claim: str, word: str) -> str:
+    return re.sub(r"\b(page|view|panel|notice) (shows|appears)\b", rf"\1 {word} \2", claim, count=1)
+
+
+@pytest.mark.parametrize(("claim", "word"), _SEQUENCED_CLAIMS)
+@pytest.mark.parametrize("shape", ["direct", "split"])
+def test_a_sequencing_word_keeps_the_missing_live_proof_advisory(claim: str, word: str, shape: str) -> None:
+    sequenced = _sequenced(claim, word)
+    assert sequenced != claim
+
+    def draft(text: str) -> str:
+        if shape == "split":
+            return _split_child_labels(f"ac-3: {text}", "ac-6: `GET /api/runs` returns HTTP 200.")
+        return (
+            "Risk: low\nPlan first: no\nType: bug-fix\nDepends on: none\n"
+            "Touches: lib/dashboard_static/css/qa_lane.css\n\n## Goal\nFix result.\n\n"
+            f"## Acceptance criteria\n- {text}\n\n## Out of scope\n- Other.\n"
+        )
+
+    plain = _assert_parser_parity(draft(claim), factory=_blocking_factory())
+    reworded = _assert_parser_parity(draft(sequenced), factory=_blocking_factory())
+
+    flagged = "ac-3" if shape == "split" else "ac-1"
+    assert _proof_view(reworded) == _proof_view(plain)
+    assert (flagged, "review", "review-default", "uncovered") in _proof_view(reworded)[1]
+    assert ("qa-gate-uncovered", "Acceptance criteria", flagged) in _proof_view(reworded)[2]
+    if shape == "split":
+        assert [(c.id, c.qa_gate_status) for c in reworded.criteria] == [("ac-3", "uncovered"), ("ac-6", "not-applicable")]
+    [message] = [w.message for w in reworded.warnings if w.code == "qa-gate-uncovered"]
+    assert "lacks live proof" in message and "by default" in message
+    as_json = reworded.to_dict()
+    assert [w["value"] for w in as_json["warnings"] if w["code"] == "qa-gate-uncovered"] == [flagged]
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        "review: The database now holds the new archive row. (req: prune-storage, proof: unit)",
+        "review: The worker log then shows a count of 3 pruned runs. (req: prune-log, proof: unit)",
+        "review: The worker log still shows the banner text for 3 pruned runs. (req: prune-log, proof: unit)",
+        "review: The paginated API response then describes its last page. (req: last-page, proof: api-test)",
+        "review: The paginated API response still shows its last page. (req: last-page, proof: api-test)",
+    ],
+    ids=["database", "log-count", "log-banner-text", "api-last-page", "api-shows-last-page"],
+)
+def test_sequenced_backend_controls_stay_free_of_the_live_proof_advisory(control: str) -> None:
+    res = _assert_parser_parity(_pairing_draft(_HAPPY, control), factory=_blocking_factory(), feature_ids=(_RUN,))
+
+    assert [(c.id, c.owner, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "qa", "covered"),
+        ("ac-2", "review", "not-applicable"),
+    ]
+    assert [w for w in res.warnings if w.code == "qa-gate-uncovered"] == []
+
+
+@pytest.mark.parametrize(
+    ("live", "uncovered"),
+    [(_LIVE_REASON, []), (_LIVE_REASON.replace("req: reason", "req: other"), ["ac-2"])],
+    ids=["matching", "unrelated"],
+)
+@pytest.mark.parametrize("gate", ["block", "report"])
+def test_a_matching_live_check_clears_a_sequenced_visible_claim(live: str, uncovered: list[str], gate: str) -> None:
+    claim = "review: The run page then shows `Run unavailable`. (req: reason, proof: page-test)"
+    res = _assert_parser_parity(_pairing_draft(live, claim), factory=_blocking_factory(gate), feature_ids=(_RUN,))
+
+    assert res.intake_accepted is True
+    assert res.to_dict()["proof_assignments"]["uncovered"] == uncovered
+    assert [w.value for w in res.warnings if w.code == "qa-gate-uncovered"] == uncovered
+    [review] = res.review_criteria
+    assert (review.id, review.assignment) == ("ac-2", "review-mapped")
+
+
+def test_sequenced_visible_claim_with_qa_off_reports_off() -> None:
+    claim = "review: The run page then shows `Run unavailable`. (req: reason, proof: page-test)"
+    res = preview_ticket(_pairing_draft(claim), repo=REPO, factory=_factory(qa_enabled=False), feature_ids=(_RUN,))
+
+    assert res.qa_gate == "off"
+    [review] = res.review_criteria
+    assert review.qa_gate_status == "uncovered"
+    assert review.qa_gate_reason and "QA disabled" in review.qa_gate_reason
