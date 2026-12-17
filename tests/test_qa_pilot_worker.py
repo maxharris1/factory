@@ -7,7 +7,6 @@ import os
 import re
 import shlex
 import sqlite3
-import subprocess
 import tarfile
 import time
 from collections.abc import Callable
@@ -38,9 +37,9 @@ from tests.cursor_api_fake import CursorApiFake
 from tests.qa_fakes import FakeRunner
 from tests.qa_support import HEAD_A, FakeStorage, Harness, ready
 from tests.qa_support import REPO as QA_REPO
-from tests.regenerate_brief_snapshots import BASE_COMMIT, HEAD, QA_CASES, QA_FACTS, QA_SNAPSHOTS
+from tests.regenerate_brief_snapshots import BASE_COMMIT, HEAD, QA_CASES, QA_FACTS, QA_SNAPSHOTS, UPLOADS
 from tests.test_factory_md import VALID, write_factory
-from tests.test_qa_brief import MANIFEST, _commands, sections
+from tests.test_qa_brief import MANIFEST, _telemetry_receiver, run_brief_block, sections
 from tests.test_qa_claude_cloud import _CannedOpTransport, _requests
 from tests.test_qa_exploration_dispatch import _brief_and_issue
 from tests.test_qa_lane_measure import (
@@ -337,12 +336,15 @@ def test_lane_investigate_keeps_handover_with_and_without_offer(worker: Path, pi
         pilot = SCOPE
     record = _run(worker, _lane_command(worker, pilot))
     assert record["offer"] == expected
-    handover = sections(render_qa_brief(replace(PILOT, post_boot=pilot), pilot.runner))["Hand-over"]
-    _, tar, _ = _commands(handover)
-    bundle = worker.parent / "bundle.tar.gz"
-    tar[2], tar[4] = str(bundle), str(worker)
-    subprocess.run(tar, check=True)
-    with tarfile.open(bundle) as archive:
+    brief = render_qa_brief(replace(PILOT, post_boot=pilot), pilot.runner)
+    with _telemetry_receiver() as (url, hits):
+        done = run_brief_block(
+            brief, "Hand-over", worker.parent, {f"/tmp/swarm-{PILOT.pr}": worker.parent, UPLOADS: url},
+            errexit=False, shell="sh", timeout=30,
+        )
+    assert done.stdout.splitlines()[-1] == "Hand-over complete", done.stdout
+    [bundle] = [hit.body for hit in hits if hit.key == PILOT.links.bundle.key]
+    with tarfile.open(fileobj=io.BytesIO(bundle)) as archive:
         assert archive.extractfile("./result.json").read() == RESULT
         assert archive.extractfile("./s-1/output.txt").read() == PROOF
         assert json.load(archive.extractfile("./exploration/measurement.json")) == record

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -38,6 +39,13 @@ BOOT_WAIT_SECONDS = 180
 TELEMETRY_CONNECT_TIMEOUT = 5
 TELEMETRY_MAX_TIME = 15
 TELEMETRY_TOTAL_WAIT_SECONDS = 45
+STARTUP_CONNECT_TIMEOUT = 5
+STARTUP_MAX_TIME = 10
+HANDOVER_CONNECT_TIMEOUT = 10
+HANDOVER_RESULT_MAX_TIME = 20
+HANDOVER_BUNDLE_MAX_TIME = 120
+HANDOVER_MAX_ATTEMPTS = 2
+HANDOVER_BUDGET_SECONDS = 240
 SCENARIO_MARKER_CAP = 256
 SCENARIO_MARKER_TEMP = ".scenario.tmp"
 POST_BOOT_HEADING = "## Post-boot investigation (optional)"
@@ -434,7 +442,7 @@ def _receipt(facts: LaneFacts, kind: _Kind, phase: str) -> str:
     link = next(s.link for s in facts.links.startup if s.phase == phase)
     return (
         f"mkdir -p {folder} && printf '%s\\n' {shlex.quote(payload)} > {folder}/{phase}.json && "
-        f"{_post(link, f'{folder}/{phase}.json', bounded=True)} || true"
+        f"{_post(link, f'{folder}/{phase}.json', STARTUP_CONNECT_TIMEOUT, STARTUP_MAX_TIME)} || true"
     )
 
 
@@ -452,17 +460,13 @@ def _boot_receipt_fn(facts: LaneFacts, kind: _Kind) -> str:
     return (
         "boot_receipt() {\n"
         f'mkdir -p {folder} && printf {fmt} "$1" > {target} && '
-        f"{_post(link, target, bounded=True)} || true\n"
+        f"{_post(link, target, STARTUP_CONNECT_TIMEOUT, STARTUP_MAX_TIME)} || true\n"
         "}"
     )
 
 
 def _packs_folder(facts: LaneFacts) -> str:
     return f"/tmp/swarm-{facts.pr}/packs"
-
-
-def _bundle(facts: LaneFacts) -> str:
-    return f"/tmp/swarm-{facts.pr}/bundle-{facts.lane}.tar.gz"
 
 
 def _opening(facts: LaneFacts) -> str:
@@ -1028,29 +1032,66 @@ def _telemetry_post(facts: LaneFacts, link: UploadLink, path: str) -> str:
     )
 
 
-def _post(link: UploadLink, path: str, *, bounded: bool = False) -> str:
+def _post(link: UploadLink, path: str, connect: float, max_time: float) -> str:
     fields = _form_fields(link)
-    limits = " --connect-timeout 5 --max-time 10" if bounded else ""
     return (
-        f"curl -fsS{limits} -o /dev/null -w '%{{http_code}}'{fields} "
-        f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} | grep -qx '2[0-9][0-9]'"
+        f"c=$(curl -fsS --connect-timeout {connect} --max-time {max_time} -o /dev/null -w '%{{http_code}}'{fields} "
+        f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)}) && "
+        "printf '%s\\n' \"$c\" | grep -qx '2[0-9][0-9]'"
     )
 
 
 def _handover(facts: LaneFacts) -> str:
-    bundle = _bundle(facts)
-    commands = " &&\n".join((
-        _post(facts.links.result, f"{_folder(facts)}/{RESULT}"),
-        f"tar -czf {bundle} -C {_folder(facts)} .",
-        _post(facts.links.bundle, bundle),
+    identity = f"{facts.run_id} {facts.lane} {facts.attempt} {_tested(facts, _KINDS[facts.kind])}"
+    state = f"/tmp/swarm-{facts.pr}/handover-{facts.lane}-{hashlib.sha256(identity.encode()).hexdigest()[:12]}"
+    bundle = f"{state}/bundle-{facts.lane}.tar.gz"
+
+    def upload(name: str, cap: float, link: UploadLink, path: str) -> str:
+        return (
+            f"  [ -f $s.{name}.ok ] || up {name} {cap:g}{_form_fields(link)} "
+            f"-F {shlex.quote('file=@' + path)} {shlex.quote(link.url)} || continue"
+        )
+
+    script = "\n".join((
+        f"( s={state}; mkdir -p $s; b=$s/bundle-{facts.lane}.tar.gz",
+        f"[ -s $s.end ] || echo $(($(date +%s) + {HANDOVER_BUDGET_SECONDS})) > $s.end; e=$(cat $s.end)",
+        'left() { r=$((e - $(date +%s))); [ $r -gt 0 ] || { echo "hand-over: $1 out of time"; return 1; }; '
+        "[ $r -le $2 ] || r=$2; }",
+        "up() { n=$1; left $n $2 || return 1; shift 2",
+        f"  c=$(curl -sS --connect-timeout {HANDOVER_CONNECT_TIMEOUT:g} --max-time $r -o /dev/null "
+        "-w '%{http_code}' \"$@\"); x=$?",
+        "  case $x/$c in",
+        '    0/2??) : > $s.$n.ok; echo "hand-over: $n confirmed ($c)" ;;',
+        '    0/*|6/*|7/*) echo "hand-over: $n not delivered (curl $x, HTTP $c)"; return 1 ;;',
+        '    *) : > $s.$n.unknown; echo "hand-over: $n delivery unknown (curl $x)"; return 1 ;;',
+        "  esac; }",
+        f"pack() {{ left bundle {HANDOVER_BUDGET_SECONDS} || return 1; rm -f $s.t; "
+        f"tar -czf $b -C {_folder(facts)} . & p=$!",
+        "  (i=0; while [ $i -lt $((r * 10)) ] && [ ! -f $s.t ]; do sleep 0.1; i=$((i + 1)); done; "
+        "[ -f $s.t ] || kill $p 2>/dev/null) & k=$!",
+        "  wait $p && : > $s.packed; x=$?; : > $s.t; wait $k; return $x; }",
+        f"for a in {' '.join(str(n) for n in range(1, HANDOVER_MAX_ATTEMPTS + 1))}; do",
+        upload(RESULT, HANDOVER_RESULT_MAX_TIME, facts.links.result, f"{_folder(facts)}/{RESULT}"),
+        "  [ -f $s.packed ] || pack || continue",
+        upload("bundle", HANDOVER_BUNDLE_MAX_TIME, facts.links.bundle, bundle),
+        "  break",
+        "done",
+        f"for n in {RESULT} bundle; do",
+        "  [ -f $s.$n.ok ] && continue",
+        '  [ -f $s.$n.unknown ] && d="delivery unknown" || d="not delivered"',
+        '  echo "Hand-over incomplete: $n, $d"; exit 1',
+        "done",
+        'echo "Hand-over complete" )',
     ))
     return (
         "## Hand-over\n"
-        f"Post `{RESULT}` first, then pack the worker folder into one bundle outside it and post the bundle. "
-        "Run this chain as one command; it stops on the first failure (including any non-2xx upload) and "
-        "exits non-zero. If it fails, rerun it:\n\n"
-        + fenced(commands)
-        + "\n\nLeave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. "
+        f"Post `{RESULT}` first, then pack the worker folder into a bundle outside it and post the bundle: "
+        f"run this block once. It tries up to {HANDOVER_MAX_ATTEMPTS} times in {HANDOVER_BUDGET_SECONDS} "
+        "seconds.\n\n"
+        + fenced(script)
+        + "\n\nUnless its last line is `Hand-over complete`, end your reply with it and never call the "
+        "lane passed.\n\n"
+        "Leave any unproduced file (such as for a `needs-human` scenario) out of `artifacts`. "
         "Do optional work only after both posts succeed (such as a final health check or removing the "
         "scratch folder)."
     )
