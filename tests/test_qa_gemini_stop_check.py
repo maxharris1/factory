@@ -207,7 +207,9 @@ with socket.socket() as client:
     assert marker.read_bytes() == b""
 
 
-def _supervised(tmp_path: Path, reaping: str, driver: str | None = None, **settings) -> tuple[dict, dict]:
+def _supervised(
+    tmp_path: Path, reaping: str, driver: str | None = None, parent: str | None = None, **settings,
+) -> tuple[dict, dict]:
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     home = tmp_path / "home"
@@ -222,11 +224,13 @@ def _supervised(tmp_path: Path, reaping: str, driver: str | None = None, **setti
         command = [sys.executable, str(SCRIPT), "--run", "--json"]
     else:
         command = [sys.executable, "-I", "-B", "-c", DRIVER, str(SCRIPT.parents[1]), driver, str(driven)]
+    command = [sys.executable, "-I", "-c", SUPERVISOR, reaping, str(reaped), *command]
+    if parent is not None:
+        command = [sys.executable, "-I", "-c", SUPERVISOR, parent, str(tmp_path / "parent.json"), *command]
     with subprocess.Popen(["/bin/sleep", "90"], start_new_session=True) as unrelated:
         try:
             result = subprocess.run(
-                [sys.executable, "-I", "-c", SUPERVISOR, reaping, reaped, *command],
-                env=env, capture_output=True, text=True, timeout=60,
+                command, env=env, capture_output=True, text=True, timeout=60,
             )
             assert unrelated.poll() is None
         finally:
@@ -316,30 +320,32 @@ def test_cleans_only_owned_fixtures(tmp_path, driver, observed, code):
     assert [entry["code"] for entry in report["reaped"]] == [code, code]
 
 
-def _gone(pid: int) -> bool:
-    state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
-    return state.strip()[:1] in ("", "Z")
-
-
+@linux
 @pytest.mark.parametrize("driver,cases,descendants", [
     ("plain+no-pidfd", PASSED, _descendants("none")),
     ("live-unobservable+no-pidfd", UNCONFIRMED, _descendants("unobservable")),
 ])
 def test_without_pidfd_stops_once_and_leaves_no_sleeper(tmp_path, driver, cases, descendants):
     for index in range(2):
-        driven = tmp_path / f"driver-{index}.json"
-        result = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", DRIVER, str(SCRIPT.parents[1]), driver, str(driven)],
-            env={"TMPDIR": str(tmp_path)}, capture_output=True, text=True, timeout=60,
-        )
-        data = json.loads(result.stdout)
+        run = tmp_path / str(index)
+        run.mkdir()
+        data, report = _supervised(run, "prompt", driver)
         assert data["cases"] == cases and data["descendants"] == descendants
-        report = json.loads(driven.read_text())
         assert report["confirm_gone"] == [1, 1, 1] and len(report["sleepers"]) == 2
-        deadline = time.monotonic() + 5
-        while not all(_gone(pid) for pid in report["sleepers"]):
-            assert time.monotonic() < deadline, report["sleepers"]
-            time.sleep(0.05)
+        assert len(report["reaped"]) == 2
+
+
+@linux
+@pytest.mark.parametrize("parent", ["prompt", "delayed"])
+@pytest.mark.parametrize("reaping,cases,descendants", [
+    ("prompt", PASSED, _descendants("none")),
+    ("delayed", UNCONFIRMED, _descendants("exited-unreaped")),
+])
+def test_result_ignores_parent_supervisor(tmp_path, parent, reaping, cases, descendants):
+    data, report = _supervised(tmp_path, reaping, parent=parent)
+    assert data["cases"] == cases and data["descendants"] == descendants
+    assert len(report["reaped"]) == 2
+    assert json.loads((tmp_path / "parent.json").read_text()) == []
 
 
 def _naming(base: str) -> list[int]:
