@@ -244,6 +244,12 @@ class HostedPairArms(HostedArms):
         except Exception:
             return False
 
+    def confirm_terminal(self) -> dict[str, bool | None]:
+        return {
+            p: self.confirm_stopped("", p, self._started[p].agent_id) if p in self._started else None
+            for p in TRIAL_PROVIDERS
+        }
+
 
 @dataclass(frozen=True)
 class PairRecord:
@@ -258,7 +264,9 @@ class PairRecord:
     launch_authority: Literal["none"] = field(default="none", init=False)
 
     @classmethod
-    def of(cls, launch: PairLaunch, arms: HostedPairArms, *, payload_digest: str) -> PairRecord:
+    def of(
+        cls, launch: PairLaunch, arms: HostedPairArms, *, payload_digest: str, terminal: Mapping[str, bool | None],
+    ) -> PairRecord:
         assignment = {
             "order": TRIAL_PROVIDERS,
             "lane_ids": {p: arms._arms[p].lane_id for p in TRIAL_PROVIDERS},
@@ -286,7 +294,9 @@ class PairRecord:
         summary = launch.ledger or {}
         shutdown = {
             "stop_confirmed": {p: launch.dispositions[p].stop_confirmed for p in TRIAL_PROVIDERS},
-            "escalation_required": summary.get("escalation_required"),
+            "terminal_confirmed": dict(terminal),
+            "escalation_required": bool(summary.get("escalation_required"))
+            or any(confirmed is False for confirmed in terminal.values()),
             "unconfirmed_stop_count": summary.get("unconfirmed_stop_count"),
         }
         reasons = {p: launch.dispositions[p].reasons for p in TRIAL_PROVIDERS}

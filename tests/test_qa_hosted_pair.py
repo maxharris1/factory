@@ -1,8 +1,10 @@
+import ast
 import hashlib
 import json
 import os
 import re
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -36,13 +38,14 @@ from tests.test_qa_trial_preflight import AUDIT_WRAPPER, _snapshot
 from tests.test_qa_trial_preflight import env as trial_env, evidence as trial_evidence  # noqa: F401
 from tests.test_qa_trial_preflight import sandbox as trial_sandbox  # noqa: F401
 from tests.test_qa_trial_profiles import CLAUDE_MODELS_REPLY, CURSOR_MODELS_REPLY, PINS, _cursor_runner
-from tests.test_qa_trial_readiness import CLAUDE, CURSOR, FIXTURE_NOW, PROVIDERS, check, live_receipt
+from tests.test_qa_trial_readiness import AUTHORITY_FIELDS, CLAUDE, CURSOR, FIXTURE_NOW, PROVIDERS, check, live_receipt
 
 MACHINE = "ccpool_trial"
 COST = Decimal("1")
 READY = check([live_receipt(p) for p in PROVIDERS], env={})
 TARGET = TrialTarget(READY.revision, "e" * 64)
 DONE = {"kind": "done"}
+TERMINAL = dict.fromkeys(PROVIDERS, True)
 CHANGES = ("profile", "file", "lanes", "symlink", "config", "revision", "fixture_digest", "environment", "manifest")
 FRESH = Reading("five_hour", 0.5, None, 1000)
 READERS = {CLAUDE: lambda: (FRESH, SOURCES["claude"]), CURSOR: lambda: (FRESH, LIVE)}
@@ -295,7 +298,7 @@ def test_pair_record_render_is_redacted_and_authority_free(local, tmp_path):
     }
     launch = PairLaunch(PROVIDERS, dispositions, ledger=safe_summary(ledger.snapshot()))
     digest = hashlib.sha256(_canonical(local.payload).encode()).hexdigest()
-    record = PairRecord.of(launch, local.pair, payload_digest=digest)
+    record = PairRecord.of(launch, local.pair, payload_digest=digest, terminal=TERMINAL)
     out = record.render()
     data = json.loads(out)
     assert data["routing_authority"] == data["launch_authority"] == "none"
@@ -315,7 +318,8 @@ def test_pair_record_render_is_redacted_and_authority_free(local, tmp_path):
     assert data["browser_evidence"] == {CLAUDE: "verified", CURSOR: "unverified"}
     assert data["spend"] == {"reserved_worst_case": {CLAUDE: "1", CURSOR: "1", "total": "2"}, "measured": "unknown"}
     assert data["shutdown"] == {
-        "stop_confirmed": dict.fromkeys(PROVIDERS, False), "escalation_required": True, "unconfirmed_stop_count": 2,
+        "stop_confirmed": dict.fromkeys(PROVIDERS, False), "terminal_confirmed": TERMINAL,
+        "escalation_required": True, "unconfirmed_stop_count": 2,
     }
     assert data["reasons"][CURSOR] == ["operator-cancelled"]
     with pytest.raises(ValueError, match="init=False"):
@@ -323,10 +327,10 @@ def test_pair_record_render_is_redacted_and_authority_free(local, tmp_path):
 
     path = ledger.dir / "pair-record.json"
     with pytest.raises(ValueError):
-        PairRecord.of(launch, local.pair, payload_digest="ab")
+        PairRecord.of(launch, local.pair, payload_digest="ab", terminal=TERMINAL)
     for unsafe in ("/private/trial", "a" * 40, "https://example.org", "x" * 1024):
         dispositions[CURSOR] = ArmDisposition("bad_evidence", (unsafe,))
-        bad = PairRecord.of(launch, local.pair, payload_digest=digest)
+        bad = PairRecord.of(launch, local.pair, payload_digest=digest, terminal=TERMINAL)
         with pytest.raises(ValueError, match="unsafe pair record"):
             bad.render()
         with pytest.raises(ValueError, match="unsafe pair record"):
@@ -355,7 +359,7 @@ def test_pair_record_failed_start_preserves_charge_without_attribution(local, tm
         CURSOR: ArmDisposition("not_launched", ("pair-stopped",)),
     }
     launch = PairLaunch((CLAUDE,), dispositions, ledger=safe_summary(ledger.snapshot()))
-    data = json.loads(PairRecord.of(launch, local.pair, payload_digest="a" * 64).render())
+    data = json.loads(PairRecord.of(launch, local.pair, payload_digest="a" * 64, terminal=TERMINAL).render())
     assert data["stages"] == {CLAUDE: ["reserved", "failed_start"], CURSOR: ["not_launched"]}
     assert data["served_profile"] == dict.fromkeys(PROVIDERS)
     assert data["browser_evidence"] == dict.fromkeys(PROVIDERS, "not_observed")
@@ -680,6 +684,7 @@ def _launch_local(tmp_path, request, *, read=lambda case, provider, call: _reade
             code = hosted.main(_argv(case), transports=transports, env=env, clock=lambda: FIXTURE_NOW, sleep=sleep)
             case["runs"].append((code, *capsys.readouterr()))
         case["posts"] = [r for r in api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
+        case["agents"] = [*api._agents]
     return case
 
 
@@ -896,3 +901,255 @@ def test_default_invocation_cannot_launch(request):
         if reasons is not None:
             assert result["reasons"] == reasons
     assert _snapshot(sandbox) == before
+
+
+def _spied_launch(tmp_path, request, monkeypatch, *, setup=None, runs=1, browser=True):
+    spy = SimpleNamespace(prepared=[], records=[])
+    real_prepare, real_of = hosted.prepare, PairRecord.of
+    monkeypatch.setattr(hosted, "prepare", lambda *a, **k: spy.prepared.append(real_prepare(*a, **k)) or spy.prepared[-1])
+    monkeypatch.setattr(PairRecord, "of", lambda *a, **k: spy.records.append(real_of(*a, **k)) or spy.records[-1])
+    case = _launch_local(tmp_path, request, setup=setup, runs=runs, browser=browser)
+    case["spy"] = spy
+    return case
+
+
+def _terminal_unread(monkeypatch):
+    real_status, real_observe = CursorCloudRunner.status, HostedPairArms.observe
+    terminal = set()
+
+    def observe(self, provider, arm_id):
+        seen = real_observe(self, provider, arm_id)
+        if provider == CURSOR and seen.state != "running":
+            terminal.add(arm_id)
+        return seen
+
+    monkeypatch.setattr(HostedPairArms, "observe", observe)
+    monkeypatch.setattr(
+        CursorCloudRunner, "status", lambda self, arm_id: "running" if arm_id in terminal else real_status(self, arm_id),
+    )
+
+
+RETURNED_PAIR = dict.fromkeys(PROVIDERS, ["reserved", "launched", "returned"])
+RECORD_VARIANTS = {
+    "returned": dict(
+        code=0, stages=RETURNED_PAIR, browser=dict.fromkeys(PROVIDERS, "verified"), served=PROVIDERS,
+        shutdown={"stop_confirmed": dict.fromkeys(PROVIDERS), "terminal_confirmed": TERMINAL,
+                  "escalation_required": False, "unconfirmed_stop_count": 0},
+    ),
+    "bad-evidence": dict(
+        code=1, stages={CLAUDE: RETURNED_PAIR[CLAUDE], CURSOR: ["reserved", "launched", "bad_evidence"]},
+        browser={CLAUDE: "verified", CURSOR: "unverified"}, served=PROVIDERS,
+        shutdown={"stop_confirmed": TERMINAL, "terminal_confirmed": TERMINAL,
+                  "escalation_required": False, "unconfirmed_stop_count": 0},
+    ),
+    "unconfirmed-stop": dict(
+        code=1, stages={CLAUDE: ["reserved", "launched", "collection_fault"], CURSOR: ["not_launched"]},
+        browser=dict.fromkeys(PROVIDERS, "not_observed"), served=(),
+        shutdown={"stop_confirmed": {CLAUDE: False, CURSOR: None}, "terminal_confirmed": {CLAUDE: False, CURSOR: None},
+                  "escalation_required": True, "unconfirmed_stop_count": 1},
+    ),
+    "terminal-unread": dict(
+        code=1, stages=RETURNED_PAIR, browser=dict.fromkeys(PROVIDERS, "verified"), served=PROVIDERS,
+        shutdown={"stop_confirmed": dict.fromkeys(PROVIDERS), "terminal_confirmed": {CLAUDE: True, CURSOR: False},
+                  "escalation_required": True, "unconfirmed_stop_count": 0},
+    ),
+}
+
+
+@pytest.mark.parametrize("variant", RECORD_VARIANTS)
+def test_pair_record_is_private_and_redacted(tmp_path, request, monkeypatch, variant):
+    expected = RECORD_VARIANTS[variant]
+    if variant == "terminal-unread":
+        _terminal_unread(monkeypatch)
+    setup = (lambda case: setattr(case["cli"], "stop_error", True)) if variant == "unconfirmed-stop" else None
+    case = _spied_launch(tmp_path, request, monkeypatch, setup=setup, browser=variant != "bad-evidence")
+    [(code, out, err)] = case["runs"]
+    ledger = tmp_path / "ledger"
+    assert (code, err) == (expected["code"], "")
+    assert stat.S_IMODE(ledger.stat().st_mode) == 0o700
+    assert out == (ledger / "pair-record.json").read_text() + "\n"
+    data = _record(tmp_path)
+
+    assert redact(out) == out.replace('_authority":"none"', '_authority":[redacted]')
+    assert not _PRIVATE_PATH.search(out) and not _UNGROUPED_HEX.search(out)
+    [prepared] = case["spy"].prepared
+    for private in (str(tmp_path), "session_trial", MACHINE, RECORDED_ENV_ID, _canonical(prepared.payload),
+                    *case["agents"]):
+        assert private not in out
+
+    digest = hashlib.sha256(_canonical(prepared.payload).encode()).hexdigest()
+    assert data["assignment"] == {
+        "order": list(PROVIDERS), "lane_ids": {p: f"lane-{p}" for p in PROVIDERS},
+        "payload_digest": bytes.fromhex(digest).hex(":", 8),
+    }
+    for provider in PROVIDERS:
+        served = data["served_profile"][provider]
+        if provider in expected["served"]:
+            assert served["model"] == PINS[provider] and served["platform_attributed"] is True
+        else:
+            assert served is None
+    assert data["stages"] == expected["stages"]
+    assert data["browser_evidence"] == expected["browser"]
+    launched = {p: str(int(steps[0] == "reserved")) for p, steps in expected["stages"].items()}
+    total = str(sum(map(int, launched.values())))
+    assert data["spend"] == {"reserved_worst_case": {**launched, "total": total}, "measured": "unknown"}
+    assert data["shutdown"] == expected["shutdown"]
+
+
+def _authority_values(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in AUTHORITY_FIELDS:
+                yield key, item
+            yield from _authority_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _authority_values(item)
+
+
+def _seed_production(request):
+    env = request.getfixturevalue("trial_env")
+    production = Path(env["ORCH_STATE_DIR"])
+    production.mkdir()
+    (production / "orch.db").write_bytes(b"SQLite format 3\x00private-queue")
+    (production / "queue.jsonl").write_text('{"job":"private"}\n')
+    env["ORCH_DB"] = str(production / "orch.db")
+    return [production, Path(env["HOME"])]
+
+
+def test_successful_pair_grants_no_routing_authority(tmp_path, request, monkeypatch):
+    state = _seed_production(request)
+    before = [_snapshot(root) for root in state]
+    case = _spied_launch(tmp_path, request, monkeypatch, runs=2)
+    (code, out, err), (rerun, again, rerun_err) = case["runs"]
+    assert (code, err, rerun, rerun_err) == (0, "", 1, "")
+    data = json.loads(out)
+    assert data["routing_authority"] == data["launch_authority"] == "none"
+    assert not [item for item in _authority_values(data) if item[1]]
+    [record] = case["spy"].records
+    for name in ("routing_authority", "launch_authority"):
+        with pytest.raises(ValueError, match="init=False"):
+            replace(record, **{name: "allowed"})
+    assert [_snapshot(root) for root in state] == before
+    result = json.loads(again)
+    assert result["decision"] == "no-go" and result["reasons"] == ["ledger-used"]
+    assert result["launch_permission"] == "none"
+    assert len(case["posts"]) == 1 and len(case["cli"].launches) == 1
+    assert TrialLedger(tmp_path / "ledger").snapshot().total_attempts == 2
+
+
+AUDIT = SimpleNamespace(active=False, allowed=(), events=[])
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+_PATH_WRITES = {"os.mkdir": 0, "os.rename": (0, 1), "os.remove": 0, "os.rmdir": 0, "os.chmod": 0, "os.symlink": 1,
+                "os.link": (0, 1), "os.truncate": 0, "os.utime": 0, "shutil.rmtree": 0}
+_FORBIDDEN_EVENTS = ("sqlite3.", "subprocess.", "os.system", "os.exec", "os.posix_spawn", "os.fork", "os.spawn",
+                     "webbrowser.")
+
+
+def _audit(event, args):
+    if not AUDIT.active:
+        return
+    if event.startswith(_FORBIDDEN_EVENTS):
+        AUDIT.events.append(event)
+    elif event == "socket.connect":
+        address = args[1]
+        if not (isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1")):
+            AUDIT.events.append(event)
+    elif event == "open":
+        path, mode, flags = args
+        writing = (isinstance(mode, str) and set(mode) & set("wax+")) or (isinstance(flags, int) and flags & _WRITE_FLAGS)
+        if writing and not isinstance(path, int):
+            _audit_path(event, path)
+    elif event in _PATH_WRITES:
+        index = _PATH_WRITES[event]
+        for i in index if isinstance(index, tuple) else (index,):
+            if not isinstance(args[i], int):
+                _audit_path(event, args[i])
+
+
+def _audit_path(event, path):
+    path = os.fsdecode(path)
+    if path == "pair-record.json":  # the open audit event omits dir_fd, which PairRecord.write uses
+        return
+    absolute = Path(os.path.abspath(path))
+    if not any(absolute == root or absolute.is_relative_to(root) for root in AUDIT.allowed):
+        AUDIT.events.append(f"{event} {absolute}")
+
+
+sys.addaudithook(_audit)
+
+
+@pytest.mark.parametrize("variant", ["returned", "escalated"])
+def test_hosted_pair_never_writes_production_state(tmp_path, request, monkeypatch, variant):
+    state = _seed_production(request)
+    before = [_snapshot(root) for root in state]
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    arms = tmp_path / "arms"
+    allowed = (tmp_path / "ledger", arms, *(arms / p for p in PROVIDERS), tmp_path / "config", tmp_path / "cache")
+    real_main = hosted.main
+
+    def audited(*args, **kwargs):
+        AUDIT.allowed, AUDIT.events, AUDIT.active = allowed, [], True
+        try:
+            return real_main(*args, **kwargs)
+        finally:
+            AUDIT.active = False
+
+    monkeypatch.setattr(hosted, "main", audited)
+    setup = (lambda case: setattr(case["cli"], "stop_error", True)) if variant == "escalated" else None
+    case = _launch_local(tmp_path, request, setup=setup)
+    [(code, out, err)] = case["runs"]
+    assert (code, err) == ((0 if variant == "returned" else 1), "")
+    assert json.loads(out)["shutdown"]["escalation_required"] == (variant == "escalated")
+    assert AUDIT.events == []
+    assert [_snapshot(root) for root in state] == before
+
+    AUDIT.active = True
+    try:
+        (state[0] / "orch.db").open("ab").close()
+        sqlite3.connect(":memory:").close()
+    finally:
+        AUDIT.active = False
+    assert AUDIT.events[:2] == [f"open {state[0] / 'orch.db'}", "sqlite3.connect"]
+
+
+def test_hosted_pair_import_boundary():
+    forbidden = (
+        "lib.dispatcher", "lib.dispatch", "lib.qa_cloud", "lib.github", "lib.linear", "lib.rule_engine",
+        "lib.role_router", "lib.routing_settings", "lib.qa_mixed_policy", "lib.qa_provider_eval", "lib.waiter",
+        "lib.job_run", "lib.schema", "lib.hold", "scripts.qa_provider_trial", "sqlite3", "subprocess", "socket",
+        "urllib", "http",
+    )
+    for module in (hosted, sys.modules[PairRecord.__module__]):
+        tree = ast.parse(Path(module.__file__).read_text())
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add(node.module)
+                imported.update(f"{node.module}.{alias.name}" for alias in node.names)
+        assert not {name for name in imported if name.startswith(forbidden)}, module.__name__
+        assert not {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)} & AUTHORITY_FIELDS
+
+
+def test_hosted_pair_doc_lists_codes():
+    doc = (Path(hosted.ROOT) / "docs/architecture/qa-hosted-pair.md").read_text()
+    codes = {
+        *hosted.HOSTED_UNKNOWNS, "arm:<provider>", "capabilities:<provider>",
+        "launch-not-requested", "transports-unavailable", "ledger-used", "ledger-invalid", "ledger-not-isolated",
+        "pair-invalid:pair", "pair-invalid:repo", "pair-invalid:arms", "pair-invalid:<provider>",
+        "capabilities-refused:<provider>", "profile-unbound:<provider>", "work-root-not-fresh:<provider>",
+        "meter-not-live", "stop-capability-unreachable:<provider>", "preflight-not-allowed", "provider-limit-reached",
+        "trial-stopped", "arm-already-attempted", "binding-mismatch:profile", "binding-mismatch:environment",
+        "binding-mismatch:arm", "binding-mismatch:payload", "binding-mismatch:target", "binding-mismatch:work-root",
+        "binding-mismatch:arm-id", "repo", "arms", "model", "effort", "environment", "work_root", "lane_id",
+        "capabilities", "assignment", "served_profile", "stages", "browser_evidence", "spend", "shutdown", "reasons",
+        "verified", "unverified", "not_observed", "measured", "stop_confirmed", "terminal_confirmed",
+        "escalation_required", "unconfirmed_stop_count", "routing_authority", "launch_authority",
+        "unsafe hosted pair record", "unsafe hosted pair assessment", "pair-record.json",
+    }
+    for code in codes:
+        assert f"`{code}`" in doc, code
+    assert "\npython3 scripts/qa_hosted_pair.py --evidence FILE --pair FILE --ledger-dir DIR --launch\n" in doc
+    assert "env -u ORCH_DB" not in doc
