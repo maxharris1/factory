@@ -29,7 +29,7 @@ stand-in. It runs three cases:
 | --- | --- |
 | `lifecycle` | A worker that exits on its own is collected as `completed` |
 | `group-stop` | `stop` ends the leader and its grandchild, and `confirm_gone` sees the group disappear within `kill_grace_seconds` |
-| `replay` | A second runner adopts the running attempt without a second launch, then stops it the same way |
+| `replay` | A second runner adopts the running attempt without a second launch. The original runner then stops the group the same way as `group-stop` |
 
 `confirm_gone` requires the process group to be gone. A dead leader alone
 does not prove that. The grandchild in the stop cases is orphaned when the
@@ -88,8 +88,17 @@ check again and discard the old result when any of these changes:
   this. The operator must record which supervisor ran the check.
 - `runtime.digest`: the Python version, OS, machine or kernel.
 - `profile.digest`: the transport, `kill_grace_seconds`, the client's
-  argument shape or the worker environment allowlist.
+  argument shape or the environment keys the check's worker received.
 - `schema_version`.
+
+The operator must also track one change the digests do not detect:
+
+- The worker environment allowlist (`ENV_ALLOWLIST` in
+  `lib/qa_runners/gemini_trial.py`). `profile.digest` hashes only the keys
+  the check's offline worker received, and that worker omits optional keys
+  such as `QA_ORIGIN`. Adding or removing an allowlisted key can leave the
+  digest unchanged. Run the check again after any allowlist change, even
+  when `profile.digest` matches.
 
 Treat a `ready` from any other parent as no result. A `refused` result
 stands until a fresh run under the same supervisor passes.
