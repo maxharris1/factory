@@ -89,6 +89,7 @@ def test_parse_environment_map_keeps_scalar_targets_as_strings() -> None:
     assert parse_environment_map('{"factory-qa": "ccpool_x"}') == {"factory-qa": "ccpool_x"}
     assert parse_environment_map("factory-qa=ccpool_x, other=/cfg") == {"factory-qa": "ccpool_x", "other": "/cfg"}
     assert parse_environment_map("") == {}
+    assert parse_environment_map("factory-qa=ccpool_x,qa-bad=") == {"factory-qa": "ccpool_x", "qa-bad": ""}
 
 
 def test_parse_environment_map_reads_account_lists_as_targets() -> None:

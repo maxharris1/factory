@@ -456,10 +456,10 @@ def _is_git_transport_failure(text: str) -> bool:
 
 
 def _is_missing_remote_ref(text: str, ref: str) -> bool:
-    plain = _message_text(text)
+    raw = _strip_ansi(text)
+    plain = _message_text(raw.replace(ref, "<ref>"))
     if _is_access_denied(plain) or _is_outage(plain) or _is_git_transport_failure(plain):
         return False
-    raw = _strip_ansi(text)
     return (
         re.search(
             rf"(?:^|\n)\s*(?:fatal|error):\s+(?:couldn't find remote ref|no such remote ref)\s+{re.escape(ref)}(?:\s|$)",
@@ -545,7 +545,11 @@ def project_setup_failure(exc: Exception) -> ProjectSetupFailure | None:
 
 def _workspace_refusal(location: str, output: str, *, first_account: bool, has_session: bool = False) -> LaunchError:
     session, url, _ = _claude_cloud_exec.launch_fields(output)
-    ambiguous = not first_account or has_session or session or url or '"session_id"' in output or '"url"' in output
+    created = _claude_cloud_exec._CLOUD_SESSION_CREATED.search(_strip_ansi(output))
+    ambiguous = (
+        not first_account or has_session or session or url or created
+        or '"session_id"' in output or '"url"' in output
+    )
     refusal = LaunchFailed(
         f"claude workspace trust is not accepted for {location}; "
         "pre-trust this folder once with the QA worker's Claude config directory"
@@ -1283,10 +1287,7 @@ class ClaudeCloudRunner:
             f"Claude Code --environment expects a self-hosted environment id (ccpool_...), got {name!r}; "
             f"map {name!r} in {ENVIRONMENTS_ENV} to a ccpool_... id or a dedicated /remote-env config directory"
         )
-        # An empty table is the worker's own misconfiguration, so it fails every project alike.
-        if self.config.environments:
-            raise _project_setup(unmapped, ProjectSetupFailure.ENVIRONMENT_UNMAPPED)
-        raise unmapped
+        raise _project_setup(unmapped, ProjectSetupFailure.ENVIRONMENT_UNMAPPED)
 
     def _validate_lane(self, lane: Lane) -> str:
         if not _SAFE_REPO.fullmatch(lane.repo) or ".." in lane.repo:
@@ -1387,12 +1388,12 @@ class ClaudeCloudRunner:
                 branch_proc = self._git("fetch", "origin", f"+{branch_ref}:{temp_ref}", cwd=repo_cache)
                 if branch_proc.returncode != 0:
                     combined = "\n".join(part for part in (branch_proc.stderr, branch_proc.stdout) if part)
-                    failure = _git_failure(
-                        "git fetch failed", branch_proc.stdout or "", branch_proc.stderr or "", branch_proc.returncode
+                    if not _is_missing_remote_ref(combined, branch_ref):
+                        self._raise_git_failure("fetch", branch_proc)
+                    missing = LaunchFailed(f"git fetch failed: {_sanitize_error_text(combined)}")
+                    raise _project_setup(
+                        _attributed(missing, LaunchFailureClass.CHECKOUT), ProjectSetupFailure.BASE_MISSING
                     )
-                    if isinstance(failure, LaunchFailed) and _is_missing_remote_ref(combined, branch_ref):
-                        raise _project_setup(failure, ProjectSetupFailure.BASE_MISSING)
-                    raise failure
                 is_branch = True
             try:
                 for ref, sha in zip(commit_refs, lane.commits):

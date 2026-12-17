@@ -94,7 +94,7 @@ def parse_environment_map(raw: str) -> EnvironmentMap:
     parsed: dict[str, str | tuple[AccountTarget[str], ...]] = {}
     for entry in text.split(","):
         key, _, value = entry.partition("=")
-        if key.strip() and value.strip():
+        if key.strip():
             parsed[key.strip()] = value.strip()
     return MappingProxyType(parsed)
 
