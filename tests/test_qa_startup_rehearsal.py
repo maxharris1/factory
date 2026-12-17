@@ -25,7 +25,7 @@ from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP
 from scripts.qa_startup_rehearsal import (
     BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, ArmResult, CaseParity, FakeUploadCollector,
-    ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _git_env, _parity_diffs,
+    ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, _drive, _git_env, _Invocation, _parity_diffs,
     anchor_facts, build_comparison_report, compare_case, compare_stages, main,
     render_candidate_brief, run_baseline, run_candidate_startup,
 )
@@ -958,23 +958,37 @@ def test_baseline_executor_follows_rendered_recovery_prose(tmp_path):
         assert res.accepted_phases == ("checkout-start", "checkout", "boot", "ready", "doctor-failed")
 
 
-EXPECTED_CASES = (
+PARITY_CASES = (
     "exact-revision", "long-running", "finite", "reuse",
     "stranger", "doctor-recovers", "doctor-blocked", "missing-revision",
 )
+FAULT_CASES = ("dropped-receipts", "repeated", "reserve-exhausted", "interrupted-restart", "concurrent")
+ALL_MATCH = ["match"] * 4
 
 
-@pytest.mark.parametrize("case", EXPECTED_CASES)
+def verdicts(arm):
+    return [check.verdict for check in arm.stages]
+
+
+def test_cases_are_parity_rows_then_fault_rows():
+    assert tuple(CASES) == PARITY_CASES + FAULT_CASES
+
+
+@pytest.mark.parametrize("case", PARITY_CASES)
 @pytest.mark.parametrize("runner", CLOUD_RUNNERS)
 def test_parity(case, runner):
-    assert tuple(CASES) == EXPECTED_CASES
     parity = compare_case(case, runner)
     assert parity.case == case and parity.runner == runner and parity.match and parity.diffs == ()
 
     base, cand = parity.baseline, parity.candidate
-    assert (base.ready, base.head, base.accepted_phases, base.launches, base.stranger_alive) == (
-        cand.ready, cand.head, cand.accepted_phases, cand.launches, cand.stranger_alive,
+    assert (base.ready, base.head, base.accepted_phases, base.launches, base.stranger_alive, base.stages,
+            base.live_services) == (
+        cand.ready, cand.head, cand.accepted_phases, cand.launches, cand.stranger_alive, cand.stages,
+        cand.live_services,
     )
+    assert [check.stage for check in base.stages] == ["checkout", "boot", "ready", "doctor"]
+    assert verdicts(base) == verdicts(cand) == ALL_MATCH
+    assert base.live_services == (1 if case in ("long-running", "reuse") else 0)
     if case in ("exact-revision", "long-running", "finite", "reuse"):
         assert base.ready and base.head and len(base.head) == 40 and base.launches == 1
         assert base.accepted_phases == FULL and cand.setup_line is None
@@ -993,6 +1007,133 @@ def test_parity(case, runner):
         assert not base.ready and base.head is None and base.launches == 0
         assert base.accepted_phases == ("checkout-start",)
         assert cand.setup_line and cand.setup_line.startswith("BLOCKED failure_class=setup stage=checkout:")
+
+
+@pytest.mark.parametrize("case", FAULT_CASES)
+@pytest.mark.parametrize("runner", CLOUD_RUNNERS)
+def test_fault_matrix(case, runner):
+    parity = compare_case(case, runner)
+    assert parity.match and parity.diffs == (), parity.diffs
+
+    base, cand = parity.baseline, parity.candidate
+    for arm in (base, cand):
+        assert len(arm.stages) == 4 and "false_success" not in verdicts(arm)
+        assert arm.live_services <= 1
+        assert arm.foreign_alive is (True if case in ("repeated", "interrupted-restart", "concurrent") else None)
+        assert arm.setup_line is None or arm.setup_line.startswith("BLOCKED failure_class=setup stage=")
+    if case == "dropped-receipts":
+        assert base == cand
+        assert cand.ready and cand.launches == 1 and cand.live_services == 1
+        assert cand.accepted_phases == ("checkout-start", "checkout", "boot")
+        assert verdicts(cand) == ["match", "match", "unobserved", "unobserved"]
+    elif case == "repeated":
+        assert base == cand
+        assert cand.ready and cand.launches == 1 and cand.live_services == 1
+        assert cand.accepted_phases == FULL and verdicts(cand) == ALL_MATCH
+    elif case == "reserve-exhausted":
+        assert not cand.ready and cand.head is None and cand.launches == 0 and cand.accepted_phases == ()
+        assert cand.setup_line.startswith("BLOCKED failure_class=setup stage=reserve:")
+        assert [(c.actual, c.observed, c.verdict) for c in cand.stages] == [("none", "none", "match")] * 4
+        assert base.ready and base.launches == 1 and base.accepted_phases == FULL
+    elif case == "interrupted-restart":
+        assert cand.interrupted_line.startswith("BLOCKED failure_class=setup stage=ready: received SIGTERM")
+        assert cand.ready and cand.setup_line is None
+        assert cand.launches == 2 and cand.live_services == 1
+        assert cand.accepted_phases == FULL and verdicts(cand) == ALL_MATCH
+        assert not base.ready and base.launches == 1 and base.live_services == 1
+        assert base.accepted_phases == ("checkout-start", "checkout", "boot") and verdicts(base) == ALL_MATCH
+    else:
+        assert cand.ready and cand.setup_line is None and cand.launches == 1 and cand.live_services == 1
+        assert cand.accepted_phases == FULL and verdicts(cand) == ALL_MATCH
+    assert base.overlapped is cand.overlapped is (True if case == "concurrent" else None)
+
+    report = build_comparison_report((parity,), ())
+    assert report.recommendation == "go" and report.diffs == ()
+    assert all(entry["reason"] == CASES[case].divergence for entry in report.divergences)
+    if case in ("dropped-receipts", "repeated"):
+        assert report.divergences == ()
+    elif case != "concurrent":
+        assert {"ready", "launches", "accepted_phases"} <= {entry["attr"] for entry in report.divergences}
+
+
+@pytest.mark.parametrize("contends", (False, True))
+def test_concurrent_row_holds_the_first_boot_until_the_second_contends(tmp_path, contends):
+    """A second invocation that only starts after the first one finished must not pass as concurrent."""
+    tree, events, second = tmp_path / "worktree", [], object()
+    tree.mkdir()
+
+    def invoke(track):
+        track(object() if not events else second)
+        name = "first" if not events else "second"
+        events.append(f"{name} start")
+        if name == "first":
+            deadline = time.monotonic() + 5
+            while not (tree / "go").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        events.append(f"{name} end")
+        return _Invocation(True)
+
+    interrupted, results, overlapped = _drive(
+        CASES["concurrent"], invoke, tree, "http://127.0.0.1:9/", lambda: True,
+        lambda procs: contends and second in procs,
+    )
+    assert interrupted is None and len(results) == 2
+    assert overlapped is contends
+    assert events.index("first end") > events.index("second start")
+    arm = ArmResult(True, MISSING, FULL, 1, None, stages=match_stages(), live_services=1, foreign_alive=True,
+                    overlapped=overlapped)
+    diffs = _parity_diffs(arm, arm, case=CASES["concurrent"])
+    assert ("candidate.overlapped: expected True, got False" in diffs) is not contends
+
+
+def match_stages(*verdicts_):
+    actual = {"checkout": "ok", "boot": "ok", "ready": "ok", "doctor": "passed"}
+    return tuple(
+        StageCheck(stage, actual[stage], actual[stage] if verdict == "match" else "none", verdict)
+        for stage, verdict in zip(("checkout", "boot", "ready", "doctor"), verdicts_ or ALL_MATCH)
+    )
+
+
+def test_report_counts_invariant_breach_as_no_go_and_divergence_as_finding():
+    ready = ArmResult(True, MISSING, FULL, 2, None, stages=match_stages(), live_services=1, foreign_alive=True,
+                      interrupted_line="BLOCKED failure_class=setup stage=ready: received SIGTERM")
+    orphan = ArmResult(False, MISSING, FULL[:3], 1, None, stages=match_stages(), live_services=1, foreign_alive=True)
+    report = build_comparison_report((CaseParity("interrupted-restart", "claude-cloud", orphan, ready, ()),), ())
+    assert report.recommendation == "go" and report.diffs == ()
+    assert {(d["attr"], json.dumps(d["baseline"]), json.dumps(d["candidate"])) for d in report.divergences} == {
+        ("ready", "false", "true"), ("launches", "1", "2"),
+        ("accepted_phases", json.dumps(list(FULL[:3])), json.dumps(list(FULL))),
+    }
+    assert {d["reason"] for d in report.divergences} == {CASES["interrupted-restart"].divergence}
+    assert report.to_dict()["divergences"] == list(report.divergences)
+
+    breaches = {
+        "duplicate service": replace(orphan, live_services=2),
+        "foreign cleaned up": replace(orphan, foreign_alive=False),
+        "false success": replace(orphan, stages=match_stages("match", "match", "false_success", "match")),
+        "unobserved without a dropped receipt": replace(orphan, stages=match_stages("match", "match", "unobserved", "match")),
+        "missing stages": replace(orphan, stages=()),
+    }
+    for label, baseline in breaches.items():
+        parity = CaseParity("interrupted-restart", "claude-cloud", baseline, ready, ())
+        assert build_comparison_report((parity,), ()).recommendation == "no-go", label
+
+    product = replace(ready, interrupted_line="BLOCKED failure_class=product stage=ready: received SIGTERM")
+    assert build_comparison_report((CaseParity("interrupted-restart", "claude-cloud", orphan, product, ()),), ()
+                                   ).recommendation == "no-go"
+    unexpected = replace(ready, ready=False, setup_line="BLOCKED failure_class=setup stage=ready: x")
+    assert build_comparison_report((CaseParity("interrupted-restart", "claude-cloud", orphan, unexpected, ()),), ()
+                                   ).recommendation == "no-go"
+
+    dropped = ArmResult(True, MISSING, FULL[:3], 1, None, stages=match_stages("match", "match", "unobserved", "unobserved"),
+                        live_services=1)
+    assert build_comparison_report((CaseParity("dropped-receipts", "claude-cloud", dropped, dropped, ()),), ()
+                                   ).recommendation == "go"
+    undeclared = replace(dropped, launches=2)
+    no_go = build_comparison_report((CaseParity("dropped-receipts", "claude-cloud", undeclared, dropped, ()),), ())
+    assert no_go.recommendation == "no-go" and no_go.divergences == ()
+    assert any(d.startswith("launches: baseline=2 != candidate=1") for d in no_go.diffs[0]["diffs"])
 
 
 def test_compare_cli_reports_recommendation_and_sizes(capsys):
@@ -1076,12 +1217,11 @@ def test_comparison_report_rejects_equal_failures_and_missing_receipts():
     assert build_comparison_report((wrong_stage,), ()).recommendation == "no-go"
     assert build_comparison_report((), ()).recommendation == "no-go"
 
-    healthy_reuse = CaseParity(
-        "reuse", "claude-cloud",
-        ArmResult(True, MISSING, FULL, 1, None),
-        ArmResult(True, MISSING, FULL, 1, None),
-        (),
-    )
+    healthy = ArmResult(True, MISSING, FULL, 1, None, stages=match_stages(), live_services=1)
+    healthy_reuse = CaseParity("reuse", "claude-cloud", healthy, healthy, ())
+    unchecked = replace(healthy, stages=())
+    assert build_comparison_report((CaseParity("reuse", "claude-cloud", unchecked, unchecked, ()),), ()
+                                   ).recommendation == "no-go"
     go = build_comparison_report((healthy_reuse,), ())
     assert go.recommendation == "go" and go.diffs == () and go.parities[0].match
 

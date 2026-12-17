@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -24,7 +25,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock, Thread, current_thread, main_thread
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -50,6 +51,7 @@ _STARTUP_KEY_RE = re.compile(rf"(?:^|/){re.escape(STARTUP_DIR)}([^/]+)\.json$")
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _FULL_PHASES = ("checkout-start", "checkout", "boot", "ready", "doctor-passed")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+_STAGES = ("checkout", "boot", "ready", "doctor")
 
 
 def _with_loopback_no_proxy(env: Mapping[str, str]) -> dict[str, str]:
@@ -159,14 +161,18 @@ class StageCheck:
 
 
 def compare_stages(outcome: StartupOutcome, observed: Sequence[ObservedReceipt]) -> tuple[StageCheck, ...]:
+    return _stage_checks(outcome.reached, outcome.doctor_failed, observed)
+
+
+def _stage_checks(reached: Sequence[str], doctor_failed: bool, observed: Sequence[ObservedReceipt]) -> tuple[StageCheck, ...]:
     accepted = {receipt.phase for receipt in observed if receipt.accepted}
     checks = []
-    for stage in ("checkout", "boot", "ready", "doctor"):
+    for stage in _STAGES:
         if stage == "doctor":
-            actual = "passed" if stage in outcome.reached else "failed" if outcome.doctor_failed else "none"
+            actual = "passed" if stage in reached else "failed" if doctor_failed else "none"
             seen = "passed" if "doctor-passed" in accepted else "failed" if "doctor-failed" in accepted else "none"
         else:
-            actual = "ok" if stage in outcome.reached else "none"
+            actual = "ok" if stage in reached else "none"
             seen = "ok" if stage in accepted else "none"
         if actual == seen:
             verdict = "match"
@@ -441,12 +447,17 @@ def _startup_lock(spec: StartupSpec):
     _require_budget(spec)
     spec.startup_dir.mkdir(parents=True, exist_ok=True)
     with (spec.startup_dir / "startup.lock").open("a") as lock:
+        waited = False
         while True:
             _require_budget(spec)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
+                if not waited:
+                    waited = True
+                    with (spec.startup_dir / "lock-waiters").open("a", encoding="utf-8") as waiters:
+                        waiters.write(f"{os.getpid()}\n")
                 time.sleep(min(0.05, _remaining(spec)))
         _require_budget(spec)
         yield
@@ -924,6 +935,14 @@ class ArmResult:
     launches: int
     stranger_alive: bool | None
     setup_line: str | None = None
+    stages: tuple[StageCheck, ...] = ()
+    live_services: int = 0
+    foreign_alive: bool | None = None
+    interrupted_line: str | None = None
+    overlapped: bool | None = None
+
+
+_PARITY_ATTRS = ("ready", "head", "accepted_phases", "launches", "stranger_alive", "stages", "live_services", "foreign_alive")
 
 
 @dataclass(frozen=True)
@@ -963,10 +982,11 @@ class ComparisonReport:
     sizes: tuple[TemplateSizes, ...]
     integration_concerns: tuple[str, ...]
     size_note: str
+    divergences: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "recommendation": self.recommendation, "diffs": list(self.diffs),
+            "recommendation": self.recommendation, "diffs": list(self.diffs), "divergences": list(self.divergences),
             "sizes": [asdict(item) for item in self.sizes],
             "parities": [item.to_dict() for item in self.parities],
             "integration_concerns": list(self.integration_concerns), "size_note": self.size_note,
@@ -988,9 +1008,17 @@ class ComparisonCase:
     expected_launches: int = 1
     expected_stranger_alive: bool | None = None
     expected_setup_stage: str | None = None
+    expected_checkout: bool = True
+    fault: Literal["sigterm", "concurrent"] | None = None
+    drop: tuple[str, ...] = ()
+    startup_seconds: float = BOOT_WAIT_SECONDS
+    foreign: bool = False
+    expected_live: int = 0
+    divergence: str | None = None
 
     def lane_config(self, port: int) -> QaLane:
-        server = f"echo $$ >> launches; exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
+        gate = "until test -e go; do sleep 0.05; done; " if self.fault else ""
+        server = f"echo $$ >> launches; {gate}exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
         if self.long_running:
             url = f"http://127.0.0.1:{port}/version"
             return QaLane(boot=server, base_url=url, doctor=(f"curl -fsS -o /dev/null {shlex.quote(url)}",), recover=self.recover)
@@ -1001,9 +1029,9 @@ class ComparisonCase:
 CASES: Mapping[str, ComparisonCase] = MappingProxyType({
     case.name: case for case in (
         ComparisonCase("exact-revision", doctor=("test -f version",)),
-        ComparisonCase("long-running", long_running=True),
+        ComparisonCase("long-running", long_running=True, expected_live=1),
         ComparisonCase("finite", boot="echo $$ >> launches; touch built", doctor=("test -f built",)),
-        ComparisonCase("reuse", long_running=True, runs=2),
+        ComparisonCase("reuse", long_running=True, runs=2, expected_live=1),
         ComparisonCase(
             "stranger", stranger=True, expected_ready=False,
             expected_phases=("checkout-start", "checkout"), expected_launches=0,
@@ -1019,11 +1047,107 @@ CASES: Mapping[str, ComparisonCase] = MappingProxyType({
             expected_launches=2, expected_setup_stage="doctor",
         ),
         ComparisonCase(
-            "missing-revision", revision="missing", expected_ready=False,
+            "missing-revision", revision="missing", expected_ready=False, expected_checkout=False,
             expected_phases=("checkout-start",), expected_launches=0, expected_setup_stage="checkout",
+        ),
+        ComparisonCase(
+            "dropped-receipts", long_running=True, drop=("ready", "doctor-passed"), expected_live=1,
+            expected_phases=("checkout-start", "checkout", "boot"),
+        ),
+        ComparisonCase("repeated", long_running=True, runs=3, foreign=True, expected_live=1),
+        ComparisonCase(
+            "reserve-exhausted", startup_seconds=-1, expected_ready=False, expected_checkout=False,
+            expected_phases=(), expected_launches=0, expected_setup_stage="reserve",
+            divergence="the baseline blocks carry only the boot watchdog and no handover reserve, "
+                       "so the baseline boots into the time kept for handover",
+        ),
+        ComparisonCase(
+            "interrupted-restart", long_running=True, fault="sigterm", foreign=True, expected_launches=2,
+            expected_live=1,
+            divergence="SIGTERM to the baseline Boot block leaves its setsid service running with no owner "
+                       "record, so the restarted Boot block refuses that orphan and never reports ready",
+        ),
+        ComparisonCase(
+            "concurrent", long_running=True, fault="concurrent", foreign=True, expected_live=1,
+            divergence="overlapping baseline Boot blocks can both launch and share probe scratch files, "
+                       "so the race decides which invocation reports ready",
         ),
     )
 })
+_SINGLE = ComparisonCase("single")
+
+
+@dataclass(frozen=True)
+class _Invocation:
+    ready: bool
+    reached: tuple[str, ...] = ()
+    doctor_failed: bool = False
+    setup_line: str | None = None
+
+
+def _wait_until(predicate: Callable[[], bool], timeout: float = 60.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def _drive(
+    case: ComparisonCase, invoke: Callable[[Callable[[subprocess.Popen], None]], _Invocation],
+    worktree: Path, base_url: str, launched: Callable[[], bool],
+    contended: Callable[[Sequence[subprocess.Popen]], bool],
+) -> tuple[_Invocation | None, list[_Invocation], bool | None]:
+    if case.fault is None:
+        results: list[_Invocation] = []
+        for _ in range(case.runs):
+            results.append(invoke(lambda proc: None))
+            if not results[-1].ready:
+                break
+        return None, results, None
+
+    def release() -> None:
+        if worktree.is_dir():
+            (worktree / "go").touch()
+
+    procs: list[subprocess.Popen] = []
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(invoke, procs.append)
+        _wait_until(lambda: launched() or first.done())
+        if case.fault == "concurrent":
+            later: list[subprocess.Popen] = []
+            second = pool.submit(invoke, later.append)
+            _wait_until(lambda: contended(later) or second.done(), 30.0)
+            overlapped = not first.done() and contended(later)
+            release()
+            return None, [first.result(), second.result()], overlapped
+        if not first.done():
+            os.killpg(procs[-1].pid, signal.SIGTERM)
+        interrupted = first.result()
+    release()
+    _wait_until(lambda: _probe(base_url, 1.0)[0] or not _live_groups(worktree))
+    return interrupted, [invoke(lambda proc: None)], None
+
+
+def _arm_result(
+    interrupted: _Invocation | None, results: Sequence[_Invocation], observed: Sequence[ObservedReceipt], *,
+    head: str | None, worktree: Path, stranger_url: str | None, foreign: subprocess.Popen | None,
+    overlapped: bool | None = None,
+) -> ArmResult:
+    every = ([interrupted] if interrupted else []) + list(results)
+    reached = tuple(dict.fromkeys(stage for item in every for stage in item.reached))
+    return ArmResult(
+        ready=bool(results) and all(item.ready for item in results), head=head,
+        accepted_phases=_canonical_phases(observed), launches=_count_launches(worktree),
+        stranger_alive=_probe(stranger_url, 5.0)[0] if stranger_url is not None else None,
+        setup_line=next((item.setup_line for item in results if item.setup_line), None),
+        stages=_stage_checks(reached, any(item.doctor_failed for item in every), observed),
+        live_services=len(_live_groups(worktree)),
+        foreign_alive=None if foreign is None else foreign.poll() is None,
+        interrupted_line=interrupted.setup_line if interrupted else None,
+        overlapped=overlapped,
+    )
 
 
 def _sections(brief: str) -> dict[str, str]:
@@ -1081,9 +1205,37 @@ def _git_head(worktree: Path, env: Mapping[str, str]) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
-def _count_launches(worktree: Path) -> int:
+def _launched_groups(worktree: Path) -> list[int]:
     log = worktree / "launches"
-    return len([line for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]) if log.exists() else 0
+    return [int(line) for line in log.read_text(encoding="utf-8").split() if line.isdigit()] if log.exists() else []
+
+
+def _count_launches(worktree: Path) -> int:
+    return len(_launched_groups(worktree))
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        if os.getpgid(pgid) != pgid:
+            return False
+    except OSError:
+        return False
+    try:
+        stat = Path(f"/proc/{pgid}/stat").read_text()
+    except OSError:
+        return not Path("/proc/self").exists()
+    return stat.rpartition(")")[2].split()[0] != "Z"
+
+
+def _live_groups(worktree: Path) -> list[int]:
+    return [pgid for pgid in _launched_groups(worktree) if _group_alive(pgid)]
+
+
+def _stop_launched(worktree: Path) -> None:
+    for pgid in _launched_groups(worktree):
+        with suppress(OSError):
+            if os.getpgid(pgid) == pgid:
+                _stop(pgid)
 
 
 def _canonical_phases(observed: Sequence[ObservedReceipt]) -> tuple[str, ...]:
@@ -1149,18 +1301,25 @@ def _rewrite_shell_block(block: str, replacements: Mapping[str, str]) -> str:
 
 def _run_shell_block(
     block: str, cwd: Path, replacements: Mapping[str, str], *, env: Mapping[str, str],
-    errexit: bool = True, timeout: float = 30.0,
+    errexit: bool = True, timeout: float = 30.0, track: Callable[[subprocess.Popen], None] = lambda proc: None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    proc = subprocess.Popen(
         ["bash", *(["-e"] if errexit else []), "-c", _rewrite_shell_block(block, replacements)], cwd=cwd, env=env,
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
     )
+    track(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _stop_child(proc)
+        out, err = proc.communicate()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
 def run_baseline(
     facts: LaneFacts, runner: str, clone: Path, root: Path, env: Mapping[str, str] | None = None, *,
     collector: FakeUploadCollector | None = None, collector_root: str | None = None,
-    runs: int = 1, stranger_url: str | None = None,
+    case: ComparisonCase = _SINGLE, stranger_url: str | None = None, foreign: subprocess.Popen | None = None,
 ) -> ArmResult:
     clone, root = clone.resolve(), root.resolve()
     run_env = _git_env(env)
@@ -1183,47 +1342,74 @@ def run_baseline(
         bucket = collector.bucket if collector is not None else REHEARSAL_BUCKET
         replacements[facts.links.startup[0].link.url] = f"{effective_root.rstrip('/')}/{bucket}"
 
-    def check_doctor() -> bool:
-        if doctor_block is not None:
-            return _run_shell_block(doctor_block, worktree, replacements, env=run_env).returncode == 0
-        return _probe(facts.lane_config.base_url, 5.0)[0]
+    start_idx = len(collector.observed()) if collector is not None else 0
 
-    def post_once(block: str | None, filename: str) -> None:
-        if block is not None and not (startup_dir / filename).exists():
-            _run_shell_block(block, worktree, replacements, env=run_env, errexit=False)
+    def observed() -> tuple[ObservedReceipt, ...]:
+        return collector.observed()[start_idx:] if collector is not None else ()
 
-    start_idx, ready = len(collector.observed()) if collector is not None else 0, False
-    for _ in range(runs):
-        ready = False
-        if (not worktree.exists() or _git_head(worktree, run_env) != facts.commit) and (
-            _run_shell_block(commit_block, clone, replacements, env=run_env).returncode != 0
-        ):
-            break
-        if _run_shell_block(boot_block, worktree, replacements, env=run_env).returncode != 0:
-            break
-        if check_doctor():
+    def invoke(track: Callable[[subprocess.Popen], None]) -> _Invocation:
+        reached: set[str] = set()
+        doctor: list[bool] = []
+
+        def sh(block: str, cwd: Path = worktree, errexit: bool = True) -> int:
+            return _run_shell_block(block, cwd, replacements, env=run_env, errexit=errexit, track=track).returncode
+
+        def boot() -> bool:
+            before = _count_launches(worktree)
+            ok = sh(boot_block) == 0
+            if _count_launches(worktree) > before:
+                reached.add("boot")
+            if ok:
+                reached.add("ready")
+            return ok
+
+        def healthy() -> bool:
+            ok = sh(doctor_block) == 0 if doctor_block is not None else _probe(facts.lane_config.base_url, 5.0)[0]
+            doctor.append(ok)
+            if ok:
+                reached.add("doctor")
+            return ok
+
+        def post_once(block: str | None, filename: str) -> None:
+            if block is not None and not (startup_dir / filename).exists():
+                sh(block, errexit=False)
+
+        def result(ready: bool) -> _Invocation:
+            return _Invocation(ready, tuple(stage for stage in _STAGES if stage in reached), False in doctor)
+
+        if not worktree.exists() or _git_head(worktree, run_env) != facts.commit:
+            sh(commit_block, clone)
+        if _git_head(worktree, run_env) != facts.commit:
+            return result(False)
+        reached.add("checkout")
+        if not boot():
+            return result(False)
+        if healthy():
             post_once(doctor_passed, "doctor-passed.json")
-            ready = True
-            continue
+            return result(True)
         post_once(doctor_failed, "doctor-failed.json")
         if recover_block is not None:
-            _run_shell_block(recover_block, worktree, replacements, env=run_env, errexit=False)
-        elif _run_shell_block(boot_block, worktree, replacements, env=run_env).returncode != 0:
-            break
-        if check_doctor():
-            post_once(doctor_passed, "doctor-passed.json")
-            ready = True
-        else:
-            break
+            sh(recover_block, errexit=False)
+        elif not boot():
+            return result(False)
+        if not healthy():
+            return result(False)
+        post_once(doctor_passed, "doctor-passed.json")
+        return result(True)
 
-    accepted = _canonical_phases(collector.observed()[start_idx:]) if collector is not None else ()
-    stranger_alive = _probe(stranger_url, 5.0)[0] if stranger_url is not None else None
-    return ArmResult(ready, _git_head(worktree, run_env), accepted, _count_launches(worktree), stranger_alive)
+    interrupted, results, overlapped = _drive(
+        case, invoke, worktree, facts.lane_config.base_url,
+        lambda: _count_launches(worktree) >= 1 and any(r.phase == "boot" for r in observed()),
+        lambda procs: _count_launches(worktree) >= 2,
+    )
+    return _arm_result(interrupted, results, observed(), head=_git_head(worktree, run_env), worktree=worktree,
+                       stranger_url=stranger_url, foreign=foreign, overlapped=overlapped)
 
 
 def run_candidate(
     facts: LaneFacts, runner: str, clone: Path, root: Path, env: Mapping[str, str] | None = None, *,
-    collector: FakeUploadCollector, runs: int = 1, stranger_url: str | None = None,
+    collector: FakeUploadCollector, case: ComparisonCase = _SINGLE, stranger_url: str | None = None,
+    foreign: subprocess.Popen | None = None,
 ) -> ArmResult:
     clone, root = clone.resolve(), root.resolve()
     run_env = _git_env(env)
@@ -1232,7 +1418,7 @@ def run_candidate(
     spec_path.write_text(json.dumps({
         "clone_dir": str(clone), "commit": facts.commit, "worktree_dir": str(worktree),
         "startup_dir": str(startup_dir), "run_id": facts.run_id, "lane_no": facts.lane, "attempt": facts.attempt,
-        "receipt_urls": collector.urls(), "deadline_epoch": time.time() + HANDOVER_RESERVE_SECONDS + BOOT_WAIT_SECONDS,
+        "receipt_urls": collector.urls(), "deadline_epoch": time.time() + HANDOVER_RESERVE_SECONDS + case.startup_seconds,
         "lane": {"boot": facts.lane_config.boot, "base_url": facts.lane_config.base_url,
                  "doctor": list(facts.lane_config.doctor), "recover": facts.lane_config.recover},
     }), encoding="utf-8")
@@ -1245,18 +1431,59 @@ def run_candidate(
     if argv and argv[0] == "python3":
         argv[0] = sys.executable
 
-    start_idx, ready, setup_line = len(collector.observed()), False, None
-    for _ in range(runs):
-        proc = subprocess.run(argv, cwd=clone, env=run_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        ready = proc.returncode == 0
-        if not ready:
-            setup_line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("BLOCKED failure_class=setup")), None)
-            break
-        setup_line = None
+    start_idx = len(collector.observed())
 
-    accepted = _canonical_phases(collector.observed()[start_idx:])
-    stranger_alive = _probe(stranger_url, 5.0)[0] if stranger_url is not None else None
-    return ArmResult(ready, _git_head(worktree, run_env), accepted, _count_launches(worktree), stranger_alive, setup_line)
+    def invoke(track: Callable[[subprocess.Popen], None]) -> _Invocation:
+        proc = subprocess.Popen(argv, cwd=clone, env=run_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        track(proc)
+        try:
+            out, _ = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            _stop_child(proc)
+            out, _ = proc.communicate()
+        lines = out.splitlines()
+        try:
+            outcome = json.loads(lines[0]) if lines else {}
+        except ValueError:
+            outcome = {}
+        if not isinstance(outcome, dict):
+            outcome = {}
+        setup_line = next((ln for ln in lines if ln.startswith("BLOCKED failure_class=setup")), None)
+        reached = outcome.get("reached", ())
+        return _Invocation(proc.returncode == 0, tuple(reached) if isinstance(reached, list) else (),
+                           outcome.get("doctor_failed") is True, setup_line)
+
+    def contended(procs: Sequence[subprocess.Popen]) -> bool:
+        waiters = startup_dir / "lock-waiters"
+        return bool(procs) and waiters.exists() and str(procs[0].pid) in waiters.read_text(encoding="utf-8").split()
+
+    interrupted, results, overlapped = _drive(
+        case, invoke, worktree, facts.lane_config.base_url,
+        lambda: _count_launches(worktree) >= 1 and any(r.phase == "boot" for r in collector.observed()[start_idx:]),
+        contended,
+    )
+    return _arm_result(interrupted, results, collector.observed()[start_idx:], head=_git_head(worktree, run_env),
+                       worktree=worktree, stranger_url=stranger_url, foreign=foreign, overlapped=overlapped)
+
+
+def _arm_invariants(case: ComparisonCase, name: str, arm: ArmResult) -> list[str]:
+    diffs: list[str] = []
+    if tuple(check.stage for check in arm.stages) != _STAGES:
+        diffs.append(f"{name}.stages: expected one check at each of {_STAGES!r}, got {arm.stages!r}")
+    for check in arm.stages:
+        phase = f"doctor-{check.actual}" if check.stage == "doctor" else check.stage
+        if check.verdict != "match" and not (check.verdict == "unobserved" and phase in case.drop):
+            diffs.append(f"{name}.stages: {check.stage} ran {check.actual!r} but the collector saw "
+                         f"{check.observed!r} ({check.verdict})")
+    if arm.live_services > 1:
+        diffs.append(f"{name}.live_services: {arm.live_services} launched services still alive")
+    if arm.foreign_alive is not (True if case.foreign else None):
+        diffs.append(f"{name}.foreign_alive: expected {True if case.foreign else None!r}, got {arm.foreign_alive!r}")
+    expected_overlap = True if case.fault == "concurrent" else None
+    if arm.overlapped is not expected_overlap:
+        diffs.append(f"{name}.overlapped: expected {expected_overlap!r}, got {arm.overlapped!r}")
+    return diffs
 
 
 def _expected_diffs(
@@ -1264,12 +1491,15 @@ def _expected_diffs(
 ) -> list[str]:
     diffs: list[str] = []
     for name, arm in (("baseline", baseline), ("candidate", candidate)):
+        diffs.extend(_arm_invariants(case, name, arm))
+        if name == "baseline" and case.divergence is not None:
+            continue
         if arm.ready != case.expected_ready:
             diffs.append(f"{name}.ready: expected {case.expected_ready!r}, got {arm.ready!r}")
         if expected_head is not _UNSET:
             if arm.head != expected_head:
                 diffs.append(f"{name}.head: expected {expected_head!r}, got {arm.head!r}")
-        elif case.revision == "missing":
+        elif not case.expected_checkout:
             if arm.head is not None:
                 diffs.append(f"{name}.head: expected None, got {arm.head!r}")
         elif not (isinstance(arm.head, str) and _SHA_RE.fullmatch(arm.head)):
@@ -1278,6 +1508,8 @@ def _expected_diffs(
             diffs.append(f"{name}.accepted_phases: expected {case.expected_phases!r}, got {arm.accepted_phases!r}")
         if arm.launches != case.expected_launches:
             diffs.append(f"{name}.launches: expected {case.expected_launches!r}, got {arm.launches!r}")
+        if arm.live_services != case.expected_live:
+            diffs.append(f"{name}.live_services: expected {case.expected_live!r}, got {arm.live_services!r}")
         if arm.stranger_alive != case.expected_stranger_alive:
             diffs.append(f"{name}.stranger_alive: expected {case.expected_stranger_alive!r}, got {arm.stranger_alive!r}")
     if case.expected_setup_stage is not None:
@@ -1286,6 +1518,12 @@ def _expected_diffs(
             diffs.append(f"setup_line: expected prefix {prefix!r}, got {candidate.setup_line!r}")
     elif candidate.setup_line is not None:
         diffs.append(f"setup_line: candidate ready with unexpected setup line ({candidate.setup_line!r})")
+    if case.fault == "sigterm":
+        prefix = "BLOCKED failure_class=setup stage=ready: received SIGTERM"
+        if not (candidate.interrupted_line and candidate.interrupted_line.startswith(prefix)):
+            diffs.append(f"interrupted_line: expected prefix {prefix!r}, got {candidate.interrupted_line!r}")
+    elif candidate.interrupted_line is not None:
+        diffs.append(f"interrupted_line: no interruption was injected, got {candidate.interrupted_line!r}")
     return diffs
 
 
@@ -1293,9 +1531,9 @@ def _parity_diffs(
     baseline: ArmResult, candidate: ArmResult, *,
     case: ComparisonCase | None = None, expected_head: str | None | object = _UNSET,
 ) -> tuple[str, ...]:
-    diffs = [
+    diffs = [] if case is not None and case.divergence is not None else [
         f"{attr}: baseline={getattr(baseline, attr)!r} != candidate={getattr(candidate, attr)!r}"
-        for attr in ("ready", "head", "accepted_phases", "launches", "stranger_alive")
+        for attr in _PARITY_ATTRS
         if getattr(baseline, attr) != getattr(candidate, attr)
     ]
     if case is not None:
@@ -1323,24 +1561,33 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
         stranger_url = f"http://127.0.0.1:{port}/" if case.stranger else None
         if case.stranger:
             stack.enter_context(_stranger_server(port))
+        foreign = None
+        if case.foreign:
+            foreign = stack.enter_context(subprocess.Popen(["sleep", "300"], start_new_session=True))
+            stack.callback(foreign.kill)
 
         from tests.regenerate_brief_snapshots import QA_FACTS
 
-        collector = stack.enter_context(FakeUploadCollector(QA_FACTS.run_id, QA_FACTS.lane, QA_FACTS.attempt, commit))
+        collector = stack.enter_context(
+            FakeUploadCollector(QA_FACTS.run_id, QA_FACTS.lane, QA_FACTS.attempt, commit, drop=case.drop))
         facts = anchor_facts(collector.root, lane_config=lane, commit=commit)
         identity = f"{facts.run_id} {facts.lane} {facts.attempt} {commit}"
 
         base_root, cand_root = root / "baseline", root / "candidate"
         try:
-            baseline = run_baseline(facts, runner, clone, base_root, env, collector=collector, runs=case.runs, stranger_url=stranger_url)
+            baseline = run_baseline(facts, runner, clone, base_root, env, collector=collector, case=case,
+                                    stranger_url=stranger_url, foreign=foreign)
         finally:
+            _stop_launched(base_root / "worktree")
             _cleanup_owned_group(base_root / "swarm" / f"startup-{facts.lane}", identity)
         try:
-            candidate = run_candidate(facts, runner, clone, cand_root, env, collector=collector, runs=case.runs, stranger_url=stranger_url)
+            candidate = run_candidate(facts, runner, clone, cand_root, env, collector=collector, case=case,
+                                      stranger_url=stranger_url, foreign=foreign)
         finally:
+            _stop_launched(cand_root / "worktree")
             _cleanup_owned_group(cand_root / "startup", identity)
 
-    expected_head = None if case.revision == "missing" else target
+    expected_head = target if case.expected_checkout else None
     return CaseParity(case_name, runner, baseline, candidate, _parity_diffs(baseline, candidate, case=case, expected_head=expected_head))
 
 
@@ -1371,8 +1618,19 @@ def build_comparison_report(parities: Sequence[CaseParity], sizes: Sequence[Temp
         extra = (f"case: unknown comparison case {p.case!r}",) if case is None else _parity_diffs(p.baseline, p.candidate, case=case)
         checked.append(replace(p, diffs=extra) if extra else p)
     diffs = tuple({"case": p.case, "runner": p.runner, "diffs": list(p.diffs)} for p in checked if not p.match)
+    divergences = tuple(
+        {"case": p.case, "runner": p.runner, "attr": attr, "baseline": _plain(getattr(p.baseline, attr)),
+         "candidate": _plain(getattr(p.candidate, attr)), "reason": case.divergence}
+        for p in checked if (case := CASES.get(p.case)) is not None and case.divergence is not None
+        for attr in _PARITY_ATTRS if getattr(p.baseline, attr) != getattr(p.candidate, attr)
+    )
     recommendation: Literal["go", "no-go"] = "go" if checked and not diffs else "no-go"
-    return ComparisonReport(recommendation, tuple(checked), diffs, tuple(sizes), _INTEGRATION_CONCERNS, _SIZE_NOTE)
+    return ComparisonReport(recommendation, tuple(checked), diffs, tuple(sizes), _INTEGRATION_CONCERNS, _SIZE_NOTE,
+                            divergences)
+
+
+def _plain(value: object) -> Any:
+    return json.loads(json.dumps(value, default=asdict))
 
 
 def compare(runners: Sequence[str] = CLOUD_RUNNERS, cases: Sequence[str] | None = None) -> ComparisonReport:
