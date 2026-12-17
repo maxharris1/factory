@@ -17,7 +17,14 @@ from markdown_it.token import Token
 
 from lib import journeys as qa_journeys
 from lib.dispatcher import Comment
-from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence, issue_criteria, numbered
+from lib.evidence.criteria import (
+    TEXT_LIMIT,
+    Criterion,
+    criteria_evidence,
+    issue_criteria,
+    numbered,
+    quoted_ticket,
+)
 from lib.evidence.scenarios import EditedTag, LiveScenarios, from_plan, qa_scenarios
 from lib.factory_md import FactoryConfig
 from lib.feeder.gates import PlanMode, plan_mode_for
@@ -31,7 +38,16 @@ from lib.feeder.template import (
     parse_intake,
     ui_surface_warnings,
 )
-from lib.feeder_gates import Progress, Ref, github_refs, is_main_fix, linear_status, parse_gate_lines
+from lib.feeder_gates import (
+    Progress,
+    Ref,
+    github_refs,
+    is_main_fix,
+    linear_status,
+    parse_gate_lines,
+    unfenced_lines,
+)
+from lib.followups import split_parent
 from lib.journeys import (
     _QA_TAG,
     NO_VERIFY,
@@ -64,6 +80,7 @@ CRITERIA_TEXT_LIMIT = TEXT_LIMIT
 
 _MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
 _AC_PREFIX = re.compile(r"^(ac-\d+)\s*:\s*", re.IGNORECASE)
+_SPLIT_MARKER_LINE = re.compile(r"<!-- orch-split plan=(\S+) part=(\d+) -->")
 
 _DEFECT_FIELD: dict[str, str] = {
     "no-criteria": "Acceptance criteria",
@@ -857,13 +874,14 @@ class BriefComparison:
     status: Literal["match", "drift", "edited-tag", "no-qa-plan", "missing", "malformed", "ambiguous"] = "match"
     tag_changes: tuple[BriefTagChange, ...] = ()
     problems: tuple[str, ...] = ()
+    parent_labels: tuple[tuple[str, str], ...] = ()
 
     @property
     def has_drift(self) -> bool:
         return bool(self.pass_test_changes)
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "status": self.status,
             "tag_changes": [change.to_dict() for change in self.tag_changes],
             "problems": list(self.problems),
@@ -873,6 +891,9 @@ class BriefComparison:
             "edited_tag_reason": self.edited_tag_reason,
             "pass_test_changes": [change.to_dict() for change in self.pass_test_changes],
         }
+        if self.parent_labels:
+            payload["parent_labels"] = dict(self.parent_labels)
+        return payload
 
 
 def _brief_tag_changes(frozen: QaPlan, proposed: QaPlan, draft_ids: set[str]) -> tuple[BriefTagChange, ...]:
@@ -914,10 +935,17 @@ def compare_brief_handoff(existing_brief: str, draft_body: str) -> BriefComparis
     if existing_plan:
         counts = Counter(check.ac for check in existing_plan.checks)
         problems.extend(f"brief-check-duplicate:{ac}" for ac, count in counts.items() if count > 1)
-    for criterion in criteria:
-        prefix = _AC_PREFIX.match(criterion.text)
-        if prefix and prefix[1].lower() != criterion.id:
-            problems.append(f"draft-ac-prefix-mismatch:{criterion.id}!={prefix[1].lower()}")
+    labels = _ac_labels(criteria)
+    mismatches = [
+        f"draft-ac-prefix-mismatch:{criterion.id}!={label}"
+        for criterion, label in zip(criteria, labels)
+        if label is not None and label != criterion.id
+    ]
+    parent_labels: tuple[tuple[str, str], ...] = ()
+    if mismatches:
+        split_problem, parent_labels = _split_parent_labels(existing_brief, existing_plan, draft_body, criteria, labels)
+        if not parent_labels:
+            problems.extend((*([split_problem] if split_problem else []), *mismatches))
     if problems:
         return BriefComparison(existing_plan is not None, status="ambiguous", problems=tuple(problems))
 
@@ -952,6 +980,7 @@ def compare_brief_handoff(existing_brief: str, draft_body: str) -> BriefComparis
             tag_changes=tag_changes,
             edited_tag_criterion=rendered.criterion,
             edited_tag_reason=rendered.reason,
+            parent_labels=parent_labels,
         )
     assert isinstance(rendered, LiveScenarios)
     if tag_changes:
@@ -976,7 +1005,60 @@ def compare_brief_handoff(existing_brief: str, draft_body: str) -> BriefComparis
                 proposed_pass_test=proposed.passes,
             )
         )
-    return BriefComparison(True, status="drift" if changes else "match", pass_test_changes=tuple(changes))
+    return BriefComparison(
+        True,
+        status="drift" if changes else "match",
+        pass_test_changes=tuple(changes),
+        parent_labels=parent_labels,
+    )
+
+
+def _split_identity(body: str) -> tuple[int | None, tuple[tuple[str, str], ...]]:
+    markers = tuple(
+        (match[1], match[2]) for line in unfenced_lines(body) if (match := _SPLIT_MARKER_LINE.fullmatch(line.strip()))
+    )
+    return split_parent(body), markers
+
+
+def _ac_labels(criteria: Sequence[Criterion]) -> list[str | None]:
+    return [prefix[1].lower() if (prefix := _AC_PREFIX.match(c.text)) else None for c in criteria]
+
+
+def _split_parent_labels(
+    existing_brief: str,
+    existing_plan: QaPlan | None,
+    draft_body: str,
+    criteria: Sequence[Criterion],
+    labels: list[str | None],
+) -> tuple[str | None, tuple[tuple[str, str], ...]]:
+    """A split child keeps its parent's `ac-N:` labels while the brief numbers it by position."""
+    identity = _split_identity(draft_body)
+    if identity == (None, ()):
+        return None, ()
+    if identity[0] is None or len(identity[1]) != 1:
+        return "split-identity-missing", ()
+    ticket = quoted_ticket(existing_brief)
+    if ticket == existing_brief:
+        return "split-mapping-unverifiable", ()
+    if _split_identity(ticket) != identity:
+        return "split-identity-conflict", ()
+    if None in labels:
+        return "split-labels-missing", ()
+    if len(set(labels)) != len(labels):
+        return "split-labels-duplicate", ()
+    numbers = [int(str(label)[3:]) for label in labels]
+    if numbers != sorted(numbers):
+        return "split-labels-reordered", ()
+    frozen = numbered(ticket)
+    if _ac_labels(frozen) != labels:
+        return "split-labels-changed", ()
+    if existing_plan is not None:
+        emitted = qa_plan(
+            existing_plan.verify, existing_plan.base_sha, existing_plan.journeys, ((c.id, c.text) for c in frozen)
+        )
+        if QaPlan.parse("\n".join(emitted.render())) != existing_plan:
+            return "split-mapping-unverifiable", ()
+    return None, tuple((criterion.id, str(label)) for criterion, label in zip(criteria, labels))
 
 
 @dataclass(frozen=True)

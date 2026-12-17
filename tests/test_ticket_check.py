@@ -3665,6 +3665,119 @@ def _split_child_labels(*criteria: str) -> str:
     return split_issue("5956", "https://example.test/plan", "77", 2, part, "low", (), (Journey(_RUN),))[1]
 
 
+_SPLIT_REVIEW = "ac-3: review: The run page shows `Run unavailable`. (req: reason, proof: page-test)"
+_SPLIT_QA = f"ac-6: qa({_RUN}): Open a pruned run at 1280x800 and read its message. (req: reason, proof: live)"
+
+
+def _feeder_brief(draft: str) -> str:
+    from lib.factory_md import FactoryContext
+    from lib.feeder import IntakeIssue
+    from lib.feeder import _brief as feeder_brief
+
+    template = parse_intake(draft, ())
+    qa = qa_plan("verify-factory", "a" * 40, template.journeys, ((c.id, c.text) for c in numbered(draft)))
+    issue = IntakeIssue(
+        repo="o/r", tracker="github", key="6756", title="Split child", body=draft, labels=(),
+        created_at=1, applied_by="max", url="https://github.com/o/r/issues/6756",
+    )
+    return feeder_brief(
+        issue, FactoryContext(config=_factory(), body=""), number=6757, branch="factory/issue-6756",
+        base="main", risk="low", state="building", visible=False, template=template, qa=qa,
+    )
+
+
+_SPLIT_CHILD = _split_child_labels(_SPLIT_REVIEW, _SPLIT_QA)
+_SPLIT_BRIEF = _feeder_brief(_SPLIT_CHILD)
+_SPLIT_MARK = "<!-- orch-split plan=77 part=2 -->"
+_SPLIT_FROM = "Split from #5956"
+
+
+def test_split_child_comparison_maps_parent_labels_to_child_positions() -> None:
+    assert f"- ac-2 [{_RUN}]: Open a pruned run at 1280x800" in _SPLIT_BRIEF
+    labels = {"ac-1": "ac-3", "ac-2": "ac-6"}
+
+    unchanged = compare_brief_handoff(_SPLIT_BRIEF, _SPLIT_CHILD)
+    assert (unchanged.status, unchanged.problems) == ("match", ())
+    assert unchanged.to_dict()["parent_labels"] == labels
+
+    viewport = compare_brief_handoff(_SPLIT_BRIEF, _SPLIT_CHILD.replace("1280x800", "390x844"))
+    assert viewport.status == "drift" and viewport.to_dict()["parent_labels"] == labels
+    [change] = viewport.pass_test_changes
+    assert change.criterion == "ac-2" and change.scenario_id == "qa-1"
+    assert "1280x800" in change.frozen_pass_test and "390x844" in change.proposed_pass_test
+    active = qa_scenarios(
+        Comment("1", "factory-app[bot]", _SPLIT_BRIEF, 1.0),
+        issue_criteria(_SPLIT_CHILD.replace("1280x800", "390x844")),
+        (),
+    )
+    assert isinstance(active, LiveScenarios)
+    assert active.scenarios[0].passes == change.frozen_pass_test
+
+    untagged = compare_brief_handoff(_SPLIT_BRIEF, _SPLIT_CHILD.replace(f"qa({_RUN}): Open", "review: Open"))
+    assert (untagged.status, untagged.edited_tag_criterion) == ("edited-tag", "ac-2")
+    assert [(c.criterion, c.kind) for c in untagged.tag_changes] == [("ac-2", "qa-tag-removed")]
+    assert untagged.to_dict()["parent_labels"] == labels
+
+
+_MISMATCHES = ("draft-ac-prefix-mismatch:ac-1!=ac-3", "draft-ac-prefix-mismatch:ac-2!=ac-6")
+
+
+@pytest.mark.parametrize(
+    ("brief", "draft", "problems"),
+    [
+        (
+            _SPLIT_BRIEF.replace(f"{_SPLIT_FROM} ", "Moved ").replace(_SPLIT_MARK, ""),
+            _SPLIT_CHILD.replace(f"{_SPLIT_FROM} ", "Moved ").replace(_SPLIT_MARK, ""),
+            _MISMATCHES,
+        ),
+        (_SPLIT_BRIEF, _SPLIT_CHILD.replace(_SPLIT_MARK, ""), ("split-identity-missing", *_MISMATCHES)),
+        (_SPLIT_BRIEF, _SPLIT_CHILD.replace(f"{_SPLIT_FROM} ", "Moved "), ("split-identity-missing", *_MISMATCHES)),
+        (
+            _SPLIT_BRIEF,
+            _SPLIT_CHILD.replace(_SPLIT_MARK, f"{_SPLIT_MARK}\n{_SPLIT_MARK.replace('part=2', 'part=3')}"),
+            ("split-identity-missing", *_MISMATCHES),
+        ),
+        (
+            _SPLIT_BRIEF, _SPLIT_CHILD.replace("part=2", "part=3"), ("split-identity-conflict", *_MISMATCHES),
+        ),
+        (_SPLIT_BRIEF, _SPLIT_CHILD.replace("#5956", "#5957"), ("split-identity-conflict", *_MISMATCHES)),
+        (_SPLIT_BRIEF.replace(_SPLIT_MARK, ""), _SPLIT_CHILD, ("split-identity-conflict", *_MISMATCHES)),
+        (
+            _SPLIT_BRIEF,
+            _SPLIT_CHILD.replace("- ac-3: review:", "- ac-6: review:"),
+            ("split-labels-duplicate", "draft-ac-prefix-mismatch:ac-1!=ac-6", _MISMATCHES[1]),
+        ),
+        (
+            _SPLIT_BRIEF,
+            _split_child_labels(_SPLIT_QA, _SPLIT_REVIEW),
+            ("split-labels-reordered", "draft-ac-prefix-mismatch:ac-1!=ac-6", "draft-ac-prefix-mismatch:ac-2!=ac-3"),
+        ),
+        (
+            _SPLIT_BRIEF,
+            _SPLIT_CHILD.replace("- ac-6:", "- ac-7:"),
+            ("split-labels-changed", _MISMATCHES[0], "draft-ac-prefix-mismatch:ac-2!=ac-7"),
+        ),
+        (_SPLIT_BRIEF, _SPLIT_CHILD.replace("- ac-3: review:", "- review:"), ("split-labels-missing", _MISMATCHES[1])),
+        (_SPLIT_BRIEF.split("### Ticket")[0], _SPLIT_CHILD, ("split-mapping-unverifiable", *_MISMATCHES)),
+        (
+            _SPLIT_BRIEF.replace(f"[{_RUN}]: Open a pruned", f"[{_RUN}]: Open a deleted"),
+            _SPLIT_CHILD,
+            ("split-mapping-unverifiable", *_MISMATCHES),
+        ),
+    ],
+    ids=[
+        "direct-draft", "marker-missing", "parent-missing", "two-markers", "other-part", "other-parent",
+        "brief-not-split", "duplicate", "reordered", "changed", "unlabelled", "no-embedded-ticket", "forged-check",
+    ],
+)
+def test_split_child_comparison_keeps_unproven_label_mappings_ambiguous(
+    brief: str, draft: str, problems: tuple[str, ...]
+) -> None:
+    result = compare_brief_handoff(brief, draft)
+    assert (result.status, result.problems, result.parent_labels) == ("ambiguous", problems, ())
+    assert "parent_labels" not in result.to_dict()
+
+
 def _proof_view(res: TicketPreview) -> tuple[object, ...]:
     return (
         res.intake_accepted,
