@@ -153,6 +153,40 @@ A successful pair grants no routing or launch authority. It is one
 observation for the [provider trial](qa-provider-trial.md), not a routing
 change.
 
+## Gemini versus Claude assessment
+
+`assess_neon_pair` in the [hosted pair library](../../lib/qa_hosted_pair.py)
+checks Gemini versus Claude evidence offline for the separate pair
+`claude-gemini-neon-clean-v1`. It is library code only. It has no command,
+launches nothing, and returns the preflight's assessment with
+`launch_authority` `none`. The original preflight `assess` still accepts only
+Claude versus Cursor evidence and refuses Neon evidence.
+
+The Neon evidence is one object with exactly these keys:
+
+- `receipts`: one live receipt for `claude-cloud` and one for `gemini-trial`.
+- `target`: the frozen revision and manifest digest.
+- `opt_in` and `approval`: pair records whose `pair` is
+  `claude-gemini-neon-clean-v1`, with the target's `revision` and
+  `manifest_digest`.
+- `stop_capability`: a pair record with only `pair`
+  (`claude-gemini-neon-clean-v1`) and `confirmed_providers`. It carries no
+  target, and an extra key refuses as `evidence-invalid:stop_capability`.
+- `meter`: the static meter observation.
+- `teardown`: the Gemini [stop check](qa-gemini-stop-check.md) proof, with
+  `recorded_at` and `result`.
+
+Each missing key is an input unknown: `receipt:gemini-trial`, `teardown` and
+the preflight's other unknowns. A record without a `pair` key, such as the
+original opt-in, refuses as `evidence-invalid:<name>`. A pair record that
+names `claude-cursor-clean-v1` refuses as `opt-in-pair-mismatch`,
+`approval-pair-mismatch` or `stop-capability-pair-mismatch`.
+
+Offline, the teardown proof must parse, pass every case and stay fresh. It
+refuses as `teardown-proof-missing`, `teardown-proof-refused` or
+`teardown-proof-stale`. The runtime and profile match needs the real Gemini
+runner and lane, so it runs only at launch, as `teardown-proof-mismatch`.
+
 ## What it never writes
 
 The command writes only the ledger directory, the two arm work roots and

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from dataclasses import replace
+from dataclasses import asdict, fields as dataclass_fields, replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,8 +21,8 @@ import pytest
 from lib.qa_browser_evidence import sanitize_report
 from lib.qa_capabilities import MEASURED, UNAVAILABLE
 from lib.qa_hosted_pair import (
-    HostedPairArms, LiveMeter, PairArm, PairRecord, claude_collector, cursor_collector, neon_profile,
-    qualify_neon_attempt, teardown_refusals,
+    NEON_INPUT_UNKNOWNS, HostedPairArms, LiveMeter, PairArm, PairRecord, assess_neon_pair, claude_collector,
+    cursor_collector, neon_profile, qualify_neon_attempt, teardown_refusals,
 )
 from lib.qa_runners import AccountTarget, LaunchError
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner, claude_probe_job
@@ -31,8 +31,8 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
 )
 from lib.qa_trial_limits import (
-    CLEAN_PAIR, NEON_PAIR, MeterObservation, StopReason, TrialLedger, TrialPair, TrialTarget, safe_summary,
-    validate_preflight,
+    CLEAN_PAIR, NEON_PAIR, MeterObservation, PairBudgetApproval, PairOptIn, PairStopCapability, StopReason,
+    TrialLedger, TrialPair, TrialTarget, safe_summary, validate_preflight,
 )
 from lib.qa_trial_profiles import ProfileRequest, bind_profile, claude_capabilities, cursor_capabilities
 from lib.qa_trial_profiles import ALIAS, PIN, environment_fingerprint, lane_for
@@ -41,6 +41,7 @@ from lib.redact import redact
 from lib.usage_readings import CURSOR_UNOFFICIAL, LIVE, SOURCES, Reading
 from scripts import qa_gemini_stop_check as stop_check
 from scripts import qa_hosted_pair as hosted
+from scripts import qa_trial_preflight as preflight
 from scripts.qa_trial_preflight import INPUT_UNKNOWNS, ArmDisposition, ArmObservation, PairLaunch, _canonical
 from scripts.qa_trial_preflight import _load_evidence
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
@@ -1349,9 +1350,22 @@ def test_hosted_pair_doc_lists_codes():
         "verified", "unverified", "not_observed", "measured", "stop_confirmed", "terminal_confirmed",
         "escalation_required", "unconfirmed_stop_count", "routing_authority", "launch_authority",
         "unsafe hosted pair record", "unsafe hosted pair assessment", "pair-record.json",
+        "assess_neon_pair", "launch_authority", "claude-gemini-neon-clean-v1", "claude-cursor-clean-v1",
+        "receipts", "target", "opt_in", "approval", "stop_capability", "meter", "teardown", "recorded_at", "result",
+        "receipt:gemini-trial", "evidence-invalid:<name>", "opt-in-pair-mismatch", "approval-pair-mismatch",
+        "stop-capability-pair-mismatch", "teardown-proof-missing", "teardown-proof-refused", "teardown-proof-stale",
+        "teardown-proof-mismatch",
     }
     for code in codes:
         assert f"`{code}`" in doc, code
+    neon = doc.split("## Gemini versus Claude assessment", 1)[1].split("\n## ", 1)[0]
+    bullets = " ".join(neon.split("\n  ")).splitlines()
+    binding = {"pair", "revision", "manifest_digest", "confirmed_providers"}
+    for name, record in (("opt_in", PairOptIn), ("approval", PairBudgetApproval),
+                         ("stop_capability", PairStopCapability)):
+        line, = (text for text in bullets if text.startswith("- ") and f"`{name}`" in text.split(":", 1)[0])
+        documented = set(re.findall(r"`(\w+)`", line)) & binding
+        assert documented == binding & {field.name for field in dataclass_fields(record)}, name
     assert "\npython3 scripts/qa_hosted_pair.py --evidence FILE --pair FILE --ledger-dir DIR --launch\n" in doc
     assert "env -u ORCH_DB" not in doc
 
@@ -1604,3 +1618,104 @@ def test_unregistered_pair_or_readiness_providers_refuse(local, tmp_path, monkey
             wrong.launch(GEMINI, COST, local.payload)
     assert not calls
     assert _neon(local, arm, teardown=proof, clock=lambda: NOW).launch(GEMINI, COST, local.payload) == "gemini-trial-a"
+
+
+@pytest.fixture
+def neon_evidence(tmp_path, trial_evidence):
+    receipts = {}
+    for provider in NEON_PAIR.providers:
+        arm = asdict(live_receipt(provider))
+        for name in ("workspace_root", "datastore_root", "evidence_root"):
+            arm["paths"][name] = str(tmp_path / provider / name)
+        receipts[provider] = arm
+    target = trial_evidence["target"]
+    pair = {**target, "pair": NEON_PAIR.pair_id}
+    proof = {"recorded_at": FIXTURE_NOW - 60, "result": {
+        "check": "gemini-stop", "schema_version": stop_check.SCHEMA_VERSION, "status": "ready", "reason": None,
+        "cases": dict.fromkeys(stop_check.CASES, "pass"), "isolation": dict(stop_check.ISOLATION),
+    }}
+    return json.loads(json.dumps({
+        "receipts": receipts,
+        "target": target,
+        "opt_in": {**pair, "enabled": True},
+        "approval": {**pair, "approved": True, "provider_caps": {CLAUDE: 1, GEMINI: 1}, "total_cap": 2},
+        "meter": {"available": True, "trustworthy": True},
+        "stop_capability": {"pair": NEON_PAIR.pair_id, "confirmed_providers": list(NEON_PAIR.providers)},
+        "teardown": proof,
+    }))
+
+
+def _unpair(name):
+    def edit(evidence):
+        del evidence[name]["pair"]
+    return edit
+
+
+NEON_REFUSALS = [
+    *((f"drop-{name}", _drop(name), "unknown", name.replace("_", "-"))
+      for name in ("target", "opt_in", "approval", "meter", "stop_capability", "teardown")),
+    *((f"drop-{p}", _drop("receipts", p), "unknown", f"receipt:{p}") for p in NEON_PAIR.providers),
+    *((f"original-{name}", _unpair(name), "reason", f"evidence-invalid:{name}")
+      for name in ("opt_in", "approval", "stop_capability")),
+    *((f"clean-pair-{name}", _set(name, "pair", value=CLEAN_PAIR.pair_id), "reason", f"{code}-pair-mismatch")
+      for name, code in (("opt_in", "opt-in"), ("approval", "approval"), ("stop_capability", "stop-capability"))),
+    ("stop-capability-target", lambda evidence: evidence["stop_capability"].update(evidence["target"]), "reason",
+     "evidence-invalid:stop_capability"),
+    ("opt-in-revision", _set("opt_in", "revision", value="0" * 40), "reason", "opt-in-target-mismatch"),
+    ("approval-revision", _set("approval", "revision", value="0" * 40), "reason", "approval-target-mismatch"),
+    ("receipt-revision", _set("target", "revision", value="0" * 40), "reason", "receipt-revision-mismatch"),
+    ("digest", _edits(*(_set(name, "manifest_digest", value="e" * 64) for name in ("target", "opt_in", "approval"))),
+     "reason", "manifest-digest-not-frozen"),
+    ("cursor-caps", _set("approval", "provider_caps", value={CLAUDE: 1, CURSOR: 1}), "reason",
+     "provider-caps-mismatch"),
+    ("total-cap", _set("approval", "total_cap", value=1), "reason", "total-cap-exceeded"),
+    ("stop-unconfirmed", _set("stop_capability", "confirmed_providers", value=[CLAUDE]), "reason",
+     "stop-capability-unconfirmed"),
+    ("opt-in-disabled", _set("opt_in", "enabled", value=False), "reason", "opt-in-disabled"),
+    ("cursor-receipt", _set("receipts", CURSOR, value={}), "reason", "evidence-invalid:receipts"),
+    ("extra-key", _set("extra", value=1), "reason", "evidence-invalid:evidence"),
+    ("gemini-unqualified", _set("receipts", GEMINI, "service_ready", value=False), "reason",
+     "readiness-not-qualified"),
+    ("teardown-malformed", _set("teardown", value={}), "reason", "teardown-proof-missing"),
+    ("teardown-refused", _set("teardown", "result", "status", value="refused"), "reason", "teardown-proof-refused"),
+    ("teardown-stale", _set("teardown", "recorded_at", value=FIXTURE_NOW - 3601), "reason", "teardown-proof-stale"),
+]
+
+
+@pytest.mark.parametrize("edit,kind,code", [c[1:] for c in NEON_REFUSALS], ids=[c[0] for c in NEON_REFUSALS])
+def test_neon_assessment_refuses_unknown_or_foreign_authority(neon_evidence, trial_env, edit, kind, code):
+    clean = assess_neon_pair(neon_evidence, now=FIXTURE_NOW, env=trial_env)
+    assert (clean.decision, clean.reasons, clean.input_unknowns) == ("go", (), ())
+    assert clean.readiness["pair"] == NEON_PAIR.pair_id
+    edit(neon_evidence)
+    result = assess_neon_pair(neon_evidence, now=FIXTURE_NOW, env=trial_env)
+    assert (result.decision, result.launch_authority) == ("no-go", "none")
+    assert code in (result.input_unknowns if kind == "unknown" else result.reasons)
+    if kind == "unknown":
+        assert result.input_unknowns == (code,)
+
+
+@pytest.mark.parametrize("empty", [None, {}])
+def test_neon_assessment_without_evidence_lists_every_input(trial_env, empty):
+    result = assess_neon_pair(empty, now=FIXTURE_NOW, env=trial_env)
+    assert (result.decision, result.launch_authority) == ("no-go", "none")
+    assert result.input_unknowns == NEON_INPUT_UNKNOWNS == (
+        "evidence", "receipt:claude-cloud", "receipt:gemini-trial", "target", "opt-in", "approval", "meter",
+        "stop-capability", "teardown",
+    )
+
+
+def test_original_assessment_unchanged_by_neon_records(neon_evidence, trial_evidence, trial_env):
+    clean = preflight.assess(trial_evidence, now=FIXTURE_NOW, env=trial_env)
+    assert (clean.decision, clean.reasons, clean.input_unknowns) == ("go", (), ())
+    assert INPUT_UNKNOWNS == (
+        "evidence", "receipt:claude-cloud", "receipt:cursor-cloud", "target", "opt-in", "approval", "meter",
+        "stop-capability",
+    )
+    foreign = {f"evidence-invalid:{name}" for name in ("opt_in", "approval", "stop_capability")}
+    neon_under_original = preflight.assess(neon_evidence, now=FIXTURE_NOW, env=trial_env)
+    assert neon_under_original.decision == "no-go"
+    assert foreign <= set(neon_under_original.reasons)
+    clean_under_neon = assess_neon_pair(trial_evidence, now=FIXTURE_NOW, env=trial_env)
+    assert clean_under_neon.decision == "no-go"
+    assert foreign <= set(clean_under_neon.reasons)
