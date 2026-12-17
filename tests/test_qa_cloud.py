@@ -47,11 +47,13 @@ from lib import telemetry
 from lib import usage_readings
 from lib.commands import qa as qa_command
 from lib.brief.qa import SCENARIO_MARKER_TEMP, WORKTREE
+from lib.dispatch import qa as qa_dispatch
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import QaAllocation, QaRunner
 from lib.handoff import parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
 from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
+from lib.markdown_items import MARKDOWN
 from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
@@ -566,6 +568,8 @@ class Lab:
         }
         self.head_outcome: dict[str, str] = {}
         self.base_outcome: dict[str, str] = {}
+        self.head_observed: dict[str, str] = {}
+        self.base_observed: dict[str, str] = {}
         self.broken: dict[tuple[int, int], Callable[[dict], None]] = {}
         self.silent: set[tuple[int, int]] = set()
         self.unbundled: set[tuple[int, int]] = set()
@@ -613,6 +617,7 @@ class Lab:
         if (row.slice, row.attempt) in self.silent:
             return None
         outcomes = self.base_outcome if row.kind != "head" else self.head_outcome
+        observations = self.base_observed if row.kind != "head" else self.head_observed
         result = {
             "run_id": row.run_id,
             "lane": row.lane_no,
@@ -620,8 +625,10 @@ class Lab:
             "commit": row.commit,
             "base_commit": row.base_commit,
             "method": "fallback-playwright",
-            "status": "PASS",
-            "scenarios": [scenario(s_id(item), outcomes.get(item, "verified")) for item in row.scenarios],
+            "status": "ISSUES" if any(outcomes.get(item) == "failed" for item in row.scenarios) else "PASS",
+            "scenarios": [
+                scenario(s_id(item), outcomes.get(item, "verified"), observations.get(item)) for item in row.scenarios
+            ],
         }
         if (row.slice, row.attempt) in self.broken:
             self.broken[(row.slice, row.attempt)](result)
@@ -682,8 +689,13 @@ class Lab:
         return parse_comment(self.only_comment()).as_dict()
 
 
-def scenario(sid: str, outcome: str) -> dict:
-    return {"id": sid, "criterion": "ac-1", "result": outcome, **({"cause": "product"} if outcome == "failed" else {})}
+def scenario(sid: str, outcome: str, observed: str | None = None) -> dict:
+    entry = {"id": sid, "criterion": "ac-1", "result": outcome}
+    if outcome == "failed":
+        entry["cause"] = "product"
+    if observed is not None:
+        entry["observed"] = observed
+    return entry
 
 
 def assert_no_signed_link(lab: Lab) -> None:
@@ -4074,22 +4086,75 @@ def test_failed_scenario_starts_exactly_one_base_check_lane(tmp_path: Path) -> N
     assert len(lab.launched()) == 3
 
 
-def test_failure_also_on_base_is_follow_up(tmp_path: Path) -> None:
+BELOW_VIEWPORT = "panel starts below the viewport, visible on scroll"
+ZERO_HEIGHT = "panel has zero height after scrolling"
+
+
+@pytest.mark.parametrize("base", [ZERO_HEIGHT, BELOW_VIEWPORT], ids=["different", "same"])
+def test_base_failure_needs_the_same_observation_to_be_a_follow_up(tmp_path: Path, base: str) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=2)
-    lab.head_outcome["qa-2"] = "failed"
-    lab.base_outcome["qa-2"] = "failed"
+    lab.head_outcome["qa-2"] = lab.base_outcome["qa-2"] = "failed"
+    lab.head_observed["qa-2"] = BELOW_VIEWPORT
+    lab.base_observed["qa-2"] = base
     lab.tick(5)
 
+    decision, rendered = _decided_comment(lab)
+    assert lab.only_comment() == rendered
     assert lab.header()["result"] == "FAIL"
-    assert "- [follow-up] qa-2 (ac-2): failed at the head commit and also on the base commit" in lab.only_comment()
-    assert "[blocking]" not in lab.only_comment()
+    assert "[blocking]" not in rendered
+    if base == BELOW_VIEWPORT:
+        assert decision.findings == (
+            "- [follow-up] qa-2 (ac-2): failed at the head commit and also on the base commit",
+        )
+    else:
+        assert "[follow-up]" not in rendered
+        assert decision.findings == (
+            "- [base-unresolved] qa-2 (ac-2): failed at the head commit; base comparison unresolved "
+            "(different observations: head lane 1 obs-dc3d00228c8f, base lane 2 obs-45514baac308. Reproduce each)",
+        )
+
+
+@pytest.mark.parametrize("base", [ZERO_HEIGHT, BELOW_VIEWPORT, None], ids=["different", "same", "legacy"])
+def test_unresolved_base_failure_keeps_the_normal_fail_gate(tmp_path: Path, base: str | None) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block")
+    lab.head_outcome["qa-2"] = lab.base_outcome["qa-2"] = "failed"
+    if base is not None:
+        lab.head_observed["qa-2"] = BELOW_VIEWPORT
+        lab.base_observed["qa-2"] = base
+    run = lab.run
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    lab.tick(6)
+    body = lab.only_comment()
+    assert "result=FAIL cause=product" in body
+    assert "| qa-2 | ac-1 | Failed |" in body
+    assert ("[follow-up]" in body) == (base == BELOW_VIEWPORT)
+    assert ("[base-unresolved]" in body) == (base != BELOW_VIEWPORT)
+    assert qa_dispatch._finding_claims_match(MARKDOWN.parse(body), {"qa-2"})
+    assert qa_dispatch._tagged(body, "blocking") == ()
+    run.post("qa-comment-1", body)
+    run.poll(4)
+
+    assert run.actions.handoffs == []
+    assert run.rows("SELECT head, source_comment_id FROM jobs WHERE action = 'fix'") == [(HEAD_A, "v1")]
+    assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("fixing", 1)]
+    assert run.rows("SELECT result, cause FROM qa_runs") == [("FAIL", "product")]
+    assert run.rows("SELECT COUNT(*) FROM jobs WHERE action = 'qa-failed'") == [(0,)]
+    assert len(run.qa_jobs()) == 1
+    assert len(lab.launched()) == 2
+    assert [row[1:3] for row in lab.lanes()] == [("head", 1), ("base-check", 1)]
 
 
 def test_failure_passing_on_base_is_blocking(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.enqueue(ids=2)
     lab.head_outcome["qa-2"] = "failed"
+    lab.head_observed["qa-2"] = BELOW_VIEWPORT
+    lab.base_observed["qa-2"] = "panel visible on load"
     lab.tick(5)
 
     comment = lab.only_comment()
@@ -4300,11 +4365,59 @@ def test_decide_missing_and_unverified_base_inputs_stay_blocked_and_unresolved(
     assert all("[blocking]" not in item and "[follow-up]" not in item for item in decision.findings)
 
 
+def test_decide_base_failures_use_the_attribution_rule() -> None:
+    def lane(number: int, entry: dict) -> LaneRow:
+        return _lane_row(
+            slice_no=number - 1, kind="head" if number == 1 else "base-check", lane_no=number,
+            scenarios=("qa-2",), result={"status": "ISSUES", "scenarios": [entry]},
+        )
+
+    failed = scenario("s-2", "failed")
+    private = "runner-123 /private/path https://example.invalid/session"
+    head = lane(1, {**failed, "observed": private})
+    matching = lane(2, {**failed, "observed": " ", "findings": [{"observed": f" {private} "}]})
+    different = lane(3, {**failed, "observed": ZERO_HEIGHT})
+    detail = _detail(("qa-2",))
+    assert decide((head, matching), detail).findings == (
+        "- [follow-up] qa-2 (ac-2): failed at the head commit and also on the base commit",
+    )
+    for rows, reason in (
+        ((lane(1, failed), matching), "head observation missing"),
+        ((head, lane(2, failed)), "base observation missing"),
+        ((head, lane(2, {**failed, "observed": 123})), "base observation missing"),
+        ((head, lane(2, {**failed, "observed": private, "cause": None})), "incomparable product failures"),
+        ((head, replace(different, kind="head", commit=HEAD_A), matching), "contradictory head results"),
+        ((head, matching, different), "contradictory base results"),
+        ((head, different, replace(matching, slice=3)), "contradictory base results"),
+        ((head, matching, lane(3, scenario("s-2", "verified"))), "contradictory base results"),
+    ):
+        decision = decide(rows, detail)
+        assert (decision.result, decision.cause, decision.gaps) == ("FAIL", "product", ())
+        assert decision.findings == (
+            f"- [base-unresolved] qa-2 (ac-2): failed at the head commit; base comparison unresolved ({reason})",
+        )
+
+    drift = lane(3, {**failed, "cause": "drift"})
+    for rows in ((head, matching, drift), (head, drift, replace(matching, slice=3))):
+        decision = decide(rows, detail)
+        assert decision.result == "BLOCKED"
+        assert decision.gaps == ("qa-2: base comparison unresolved (drift at the base commit)",)
+
+    retry = replace(different, slice=matching.slice, attempt=2)
+    decision = decide((head, retry, matching), detail)
+    assert decision.findings == (
+        "- [base-unresolved] qa-2 (ac-2): failed at the head commit; base comparison unresolved "
+        f"(different observations: head lane 1 obs-{hashlib.sha256(private.encode()).hexdigest()[:12]}, "
+        "base lane 3 obs-45514baac308. Reproduce each)",
+    )
+
+
 def test_mixed_report_uses_each_scenarios_own_base_comparison(tmp_path: Path) -> None:
     resolved = Lab(tmp_path / "resolved", lanes=1)
     resolved.enqueue(ids=4, new=("qa-3",))
     resolved.head_outcome.update({"qa-1": "failed", "qa-2": "failed", "qa-3": "failed"})
     resolved.base_outcome.update({"qa-1": "verified", "qa-2": "failed"})
+    resolved.head_observed["qa-2"] = resolved.base_observed["qa-2"] = BELOW_VIEWPORT
     resolved.tick(6)
 
     resolved_decision, resolved_expected = _decided_comment(resolved)
@@ -4321,8 +4434,11 @@ def test_mixed_report_uses_each_scenarios_own_base_comparison(tmp_path: Path) ->
 
     mixed = Lab(tmp_path / "mixed", lanes=1)
     mixed.enqueue(ids=5, new=("qa-3",))
-    mixed.head_outcome.update({"qa-1": "failed", "qa-2": "failed", "qa-3": "failed", "qa-4": "failed"})
-    mixed.base_outcome.update({"qa-1": "verified", "qa-2": "failed", "qa-4": "inconclusive"})
+    mixed.head_outcome.update(dict.fromkeys(("qa-1", "qa-2", "qa-3", "qa-4", "qa-5"), "failed"))
+    mixed.base_outcome.update({"qa-1": "verified", "qa-2": "failed", "qa-4": "inconclusive", "qa-5": "failed"})
+    mixed.head_observed["qa-2"] = mixed.base_observed["qa-2"] = BELOW_VIEWPORT
+    mixed.head_observed["qa-5"] = BELOW_VIEWPORT
+    mixed.base_observed["qa-5"] = ZERO_HEIGHT
     mixed.tick(6)
 
     mixed_decision, mixed_expected = _decided_comment(mixed)
@@ -4335,6 +4451,8 @@ def test_mixed_report_uses_each_scenarios_own_base_comparison(tmp_path: Path) ->
         "- [follow-up] qa-2 (ac-2): failed at the head commit and also on the base commit",
         "- [blocking] qa-3 (ac-3): failed at the head commit on a journey new in this pull request",
         "- [unresolved] qa-4 (ac-4): failed at the head commit; base comparison unresolved (inconclusive at the base commit)",
+        "- [base-unresolved] qa-5 (ac-5): failed at the head commit; base comparison unresolved "
+        "(different observations: head lane 1 obs-dc3d00228c8f, base lane 2 obs-45514baac308. Reproduce each)",
     )
     assert mixed_decision.gaps == ("qa-4: base comparison unresolved (inconclusive at the base commit)",)
     for finding in mixed_decision.findings:
@@ -4477,6 +4595,7 @@ def test_regression_result_spares_the_base_check(tmp_path: Path) -> None:
     lab.enqueue(ids=2, regression=("qa-1",))
     lab.head_outcome["qa-1"] = "failed"
     lab.base_outcome["qa-1"] = "failed"
+    lab.head_observed["qa-1"] = lab.base_observed["qa-1"] = BELOW_VIEWPORT
     lab.tick(5)
 
     assert [row[1] for row in lab.lanes()] == ["head", "regression"]

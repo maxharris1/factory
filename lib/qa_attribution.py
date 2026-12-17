@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -26,6 +26,33 @@ class ScenarioResult:
     result: Literal["verified", "failed", "inconclusive", "needs-human"]
     observed: str
     cause: Literal["product", "drift"] | None = None
+
+    @property
+    def product_failure(self) -> bool:
+        return self.result == "failed" and self.cause == "product"
+
+
+def scenario_result(entry: Mapping) -> ScenarioResult:
+    observed = entry.get("observed")
+    if not isinstance(observed, str) or not observed.strip():
+        findings = entry.get("findings")
+        if isinstance(findings, list) and findings and isinstance(findings[0], dict):
+            observed = findings[0].get("observed")
+    text = observed.strip() if isinstance(observed, str) else ""
+    return ScenarioResult(entry["id"], entry["result"], text, entry.get("cause"))
+
+
+def failure_match(head: ScenarioResult, base: ScenarioResult) -> Literal["same", "different", "incomplete"]:
+    if not head.product_failure or not base.product_failure or not head.id.strip() or head.id != base.id:
+        return "incomplete"
+    current, previous = head.observed.strip(), base.observed.strip()
+    if not current or not previous:
+        return "incomplete"
+    return "same" if current == previous else "different"
+
+
+def observation_digest(text: str) -> str:
+    return hashlib.sha256(text.strip().encode()).hexdigest()[:12]
 
 
 @dataclass(frozen=True)
@@ -97,7 +124,7 @@ def _assess(revision: str, lane: LaneChecks) -> Attribution | ScenarioResult:
         return _unknown(f"{revision} missing observations: {', '.join(missing)}")
     if app is None or not app.observed.strip() or not app.id.strip():
         return _unknown(f"{revision} missing app observation or scenario id")
-    if (app.result == "failed" and app.cause == "product") or (app.result == "verified" and app.cause is None):
+    if app.product_failure or (app.result == "verified" and app.cause is None):
         return app
     return _unknown(f"{revision} {app.id} {app.result} (cause {app.cause}): {app.observed}")
 
@@ -119,10 +146,9 @@ def attribute_failure(head: LaneChecks, base: LaneChecks | None = None, *, new_j
     comparison = f"{detail} | base {previous.id} {previous.result}: {previous.observed}"
     if current.id != previous.id:
         return _unknown(comparison)
-    same_observation = current.observed.strip() == previous.observed.strip()
-    if previous.result == "verified" and not same_observation:
+    if previous.result == "verified" and current.observed.strip() != previous.observed.strip():
         return Attribution("product-defect", "builder", comparison)
-    if previous.result == "failed" and same_observation:
+    if failure_match(current, previous) == "same":
         return Attribution("pre-existing", "product-owner", comparison)
     return _unknown(comparison)
 
