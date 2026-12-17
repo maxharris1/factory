@@ -29,6 +29,28 @@ MAX_BUNDLE_BYTES = BUNDLE_CAP
 
 
 @dataclass(frozen=True)
+class TrialPair:
+    pair_id: str
+    providers: tuple[str, str]
+
+
+CLEAN_PAIR = TrialPair("claude-cursor-clean-v1", TRIAL_PROVIDERS)
+NEON_PAIR = TrialPair("claude-gemini-neon-clean-v1", ("claude-cloud", "gemini-trial"))
+TRIAL_PAIRS: Mapping[str, TrialPair] = MappingProxyType({p.pair_id: p for p in (CLEAN_PAIR, NEON_PAIR)})
+
+
+def _snapshot_caps(record: BudgetApproval | PairBudgetApproval) -> None:
+    if isinstance(record.provider_caps, Mapping):
+        object.__setattr__(record, "provider_caps", MappingProxyType(dict(record.provider_caps)))
+
+
+def _snapshot_stop(record: StopCapability | PairStopCapability) -> None:
+    confirmed = record.confirmed_providers
+    if isinstance(confirmed, (set, frozenset, list, tuple)) and all(isinstance(p, str) for p in confirmed):
+        object.__setattr__(record, "confirmed_providers", frozenset(confirmed))
+
+
+@dataclass(frozen=True)
 class TrialTarget:
     revision: str
     manifest_digest: str
@@ -50,8 +72,7 @@ class BudgetApproval:
     total_cap: object
 
     def __post_init__(self) -> None:
-        if isinstance(self.provider_caps, Mapping):
-            object.__setattr__(self, "provider_caps", MappingProxyType(dict(self.provider_caps)))
+        _snapshot_caps(self)
 
 
 @dataclass(frozen=True)
@@ -65,9 +86,37 @@ class StopCapability:
     confirmed_providers: frozenset[str]
 
     def __post_init__(self) -> None:
-        confirmed = self.confirmed_providers
-        if isinstance(confirmed, (set, frozenset, list, tuple)) and all(isinstance(p, str) for p in confirmed):
-            object.__setattr__(self, "confirmed_providers", frozenset(confirmed))
+        _snapshot_stop(self)
+
+
+@dataclass(frozen=True)
+class PairOptIn:
+    enabled: bool
+    pair: str
+    revision: str
+    manifest_digest: str
+
+
+@dataclass(frozen=True)
+class PairBudgetApproval:
+    approved: bool
+    pair: str
+    revision: str
+    manifest_digest: str
+    provider_caps: Mapping[str, object]
+    total_cap: object
+
+    def __post_init__(self) -> None:
+        _snapshot_caps(self)
+
+
+@dataclass(frozen=True)
+class PairStopCapability:
+    pair: str
+    confirmed_providers: frozenset[str]
+
+    def __post_init__(self) -> None:
+        _snapshot_stop(self)
 
 
 @dataclass(frozen=True)
@@ -132,19 +181,25 @@ def _identifier(value: object) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
-def _matches_target(record: OperatorOptIn | BudgetApproval, target: TrialTarget) -> bool:
+def _matches_target(record: OperatorOptIn | BudgetApproval | PairOptIn | PairBudgetApproval, target: TrialTarget) -> bool:
     return record.revision == target.revision and record.manifest_digest == target.manifest_digest
 
 
-def _validate_budget(approval: BudgetApproval) -> tuple[ValidatedBudget | None, list[str]]:
+def _pair_mismatch(record: object, pair_type: type, pair: TrialPair) -> bool:
+    if pair == CLEAN_PAIR:
+        return isinstance(record, pair_type)
+    return type(record) is not pair_type or record.pair != pair.pair_id
+
+
+def _validate_budget(approval: BudgetApproval | PairBudgetApproval, providers: tuple[str, ...]) -> tuple[ValidatedBudget | None, list[str]]:
     caps = approval.provider_caps
     if not isinstance(caps, Mapping):
         return None, ["provider-caps-invalid"]
     reasons = []
-    if set(caps) != set(TRIAL_PROVIDERS):
+    if set(caps) != set(providers):
         reasons.append("provider-caps-mismatch")
     parsed = {}
-    for provider in TRIAL_PROVIDERS:
+    for provider in providers:
         try:
             parsed[provider] = parse_positive_amount(caps.get(provider), label=f"{provider} cap")
         except ValueError:
@@ -158,12 +213,14 @@ def _validate_budget(approval: BudgetApproval) -> tuple[ValidatedBudget | None, 
     return ValidatedBudget(MappingProxyType(parsed), total), []
 
 
-def _stop_confirmed(stop: StopCapability) -> bool:
+def _stop_confirmed(stop: StopCapability | PairStopCapability, providers: tuple[str, ...]) -> bool:
     confirmed = stop.confirmed_providers
-    return isinstance(confirmed, frozenset) and all(isinstance(p, str) for p in confirmed) and set(TRIAL_PROVIDERS) <= confirmed
+    return isinstance(confirmed, frozenset) and all(isinstance(p, str) for p in confirmed) and set(providers) <= confirmed
 
 
-def validate_preflight(auth: PreflightAuthorization | None) -> PreflightDecision:
+def validate_preflight(auth: PreflightAuthorization | None, *, pair: TrialPair = CLEAN_PAIR) -> PreflightDecision:
+    if pair not in TRIAL_PAIRS.values():
+        return PreflightDecision(False, ("pair-unknown",))
     if auth is None:
         return PreflightDecision(False, ("authorization-missing",))
     target = auth.target
@@ -174,6 +231,8 @@ def validate_preflight(auth: PreflightAuthorization | None) -> PreflightDecision
     opt_in = auth.opt_in
     if opt_in is None:
         reasons.append("opt-in-missing")
+    elif _pair_mismatch(opt_in, PairOptIn, pair):
+        reasons.append("opt-in-pair-mismatch")
     elif opt_in.enabled is not True:
         reasons.append("opt-in-disabled")
     elif not _matches_target(opt_in, target):
@@ -183,12 +242,14 @@ def validate_preflight(auth: PreflightAuthorization | None) -> PreflightDecision
     approval = auth.approval
     if approval is None:
         reasons.append("approval-missing")
+    elif _pair_mismatch(approval, PairBudgetApproval, pair):
+        reasons.append("approval-pair-mismatch")
     elif approval.approved is not True:
         reasons.append("approval-not-granted")
     elif not _matches_target(approval, target):
         reasons.append("approval-target-mismatch")
     else:
-        budget, budget_reasons = _validate_budget(approval)
+        budget, budget_reasons = _validate_budget(approval, pair.providers)
         reasons.extend(budget_reasons)
 
     meter = auth.meter
@@ -202,7 +263,9 @@ def validate_preflight(auth: PreflightAuthorization | None) -> PreflightDecision
     stop = auth.stop_capability
     if stop is None:
         reasons.append("stop-capability-missing")
-    elif not _stop_confirmed(stop):
+    elif _pair_mismatch(stop, PairStopCapability, pair):
+        reasons.append("stop-capability-pair-mismatch")
+    elif not _stop_confirmed(stop, pair.providers):
         reasons.append("stop-capability-unconfirmed")
 
     if reasons:
@@ -228,7 +291,7 @@ def check_launch_budget(
     budget = decision.budget
     if not decision.allowed or budget is None:
         return LaunchBudgetDecision(False, ("preflight-not-allowed",))
-    if provider not in TRIAL_PROVIDERS:
+    if provider not in budget.provider_caps:
         return LaunchBudgetDecision(False, ("provider-unknown",))
     try:
         cost = parse_positive_amount(worst_case_cost, label="worst-case cost")
@@ -275,9 +338,10 @@ def guarded_launch(
     provider_reserved: object = Decimal(0),
     total_reserved: object = Decimal(0),
     meter_probe: MeterProbe | None = None,
+    pair: TrialPair = CLEAN_PAIR,
 ) -> LaunchBudgetDecision:
     decision = check_launch_budget(
-        validate_preflight(_with_fresh_meter(auth, meter_probe)),
+        validate_preflight(_with_fresh_meter(auth, meter_probe), pair=pair),
         provider=provider,
         worst_case_cost=worst_case_cost,
         provider_reserved=provider_reserved,
@@ -381,6 +445,7 @@ class LedgerSnapshot:
     stop_confirmations: Mapping[str, StopConfirmation] = field(default_factory=dict)
     failed_stop_reasons: tuple[StopReason, ...] = ()
     stale_confirmations: frozenset[str] = frozenset()
+    pair: TrialPair = CLEAN_PAIR
 
     @property
     def failed_stop_reason(self) -> StopReason | None:
@@ -419,9 +484,9 @@ def safe_summary(snapshot: LedgerSnapshot) -> dict:
     digest_pattern = r"(?:sha256:)?[0-9a-f]{64}|[0-9a-f]{16}(?::[0-9a-f]{16}){3}"
     attempts = {
         provider: f"{snapshot.provider_attempts.get(provider, 0)}/{MAX_ATTEMPTS_PER_PROVIDER}"
-        for provider in TRIAL_PROVIDERS
+        for provider in snapshot.pair.providers
     }
-    reserved = {provider: str(snapshot.provider_reserved.get(provider, 0)) for provider in TRIAL_PROVIDERS}
+    reserved = {provider: str(snapshot.provider_reserved.get(provider, 0)) for provider in snapshot.pair.providers}
     reasons = [stop.reason.value for stop in snapshot.stop_requests]
     seen = set(reasons)
     reasons.extend(reason.value for reason in snapshot.failed_stop_reasons if reason.value not in seen)
@@ -483,12 +548,17 @@ def _same_or_inside(path: str, parent: str) -> bool:
     return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
 
 
+def _pair_tag(pair: TrialPair) -> dict:
+    return {} if pair == CLEAN_PAIR else {"pair": pair.pair_id}
+
+
 class _Replay:
-    def __init__(self) -> None:
+    def __init__(self, pair: TrialPair) -> None:
+        self.pair = pair
         self.target: TrialTarget | None = None
         self.records: dict[str, ReservationRecord] = {}
-        self.provider_attempts = dict.fromkeys(TRIAL_PROVIDERS, 0)
-        self.provider_reserved = dict.fromkeys(TRIAL_PROVIDERS, Decimal(0))
+        self.provider_attempts = dict.fromkeys(pair.providers, 0)
+        self.provider_reserved = dict.fromkeys(pair.providers, Decimal(0))
         self.total_reserved = Decimal(0)
         self.next_seq = 1
         self.stops: list[StopRecord] = []
@@ -502,6 +572,8 @@ class _Replay:
             raise _LedgerCorrupt("record-unparseable") from exc
         if not isinstance(entry, dict) or entry.get("schema") != LEDGER_SCHEMA:
             raise _LedgerCorrupt("record-schema-invalid")
+        if ({"pair": entry["pair"]} if "pair" in entry else {}) != _pair_tag(self.pair):
+            raise _LedgerCorrupt("record-pair-mismatch")
         seq = entry.get("seq")
         if type(seq) is not int or seq != self.next_seq:
             raise _LedgerCorrupt("record-seq-invalid")
@@ -518,7 +590,7 @@ class _Replay:
             if trigger is not None and trigger in self.confirmations and self.confirmations[trigger].arm_id is None:
                 del self.confirmations[trigger]
                 self.invalidated_pending_confirmations.add(trigger)
-        elif not _identifier(rid) or provider not in TRIAL_PROVIDERS:
+        elif not _identifier(rid) or provider not in self.pair.providers:
             raise _LedgerCorrupt("record-fields-invalid")
         elif event == "reserve":
             if self.stops:
@@ -599,11 +671,12 @@ class _Replay:
             integrity_reasons=reasons,
             stop_requests=tuple(self.stops),
             stop_confirmations=MappingProxyType(dict(self.confirmations)),
+            pair=self.pair,
         )
 
 
-def _replay(data: bytes) -> LedgerSnapshot:
-    state = _Replay()
+def _replay(data: bytes, pair: TrialPair) -> LedgerSnapshot:
+    state = _Replay(pair)
     lines = data.split(b"\n")
     tail = lines.pop()
     for raw in lines:
@@ -621,12 +694,14 @@ class TrialLedger:
         self,
         ledger_dir: str | os.PathLike[str],
         *,
+        pair: TrialPair = CLEAN_PAIR,
         write: Callable[[int, bytes], None] = _write_all,
         sync: Callable[[int], None] = os.fsync,
     ) -> None:
         self.dir = Path(os.path.abspath(ledger_dir))
         self.ledger_path = self.dir / LEDGER_FILE
         self.lock_path = self.dir / LOCK_FILE
+        self.pair = pair
         self._write = write
         self._sync = sync
         self._failed_stops: list[StopReason] = []
@@ -711,7 +786,7 @@ class TrialLedger:
         return b"".join(chunks)
 
     def _append(self, fd: int, entry: dict) -> bool:
-        line = json.dumps({"schema": LEDGER_SCHEMA, **entry}, separators=(",", ":"), allow_nan=False) + "\n"
+        line = json.dumps({"schema": LEDGER_SCHEMA, **_pair_tag(self.pair), **entry}, separators=(",", ":"), allow_nan=False) + "\n"
         try:
             self._write(fd, line.encode("utf-8"))
             self._sync(fd)
@@ -747,7 +822,7 @@ class TrialLedger:
         return self._sync_names() and created
 
     def _snapshot(self, fd: int) -> LedgerSnapshot:
-        snap = _replay(self._read(fd))
+        snap = _replay(self._read(fd), self.pair)
         marker_unreadable = False
         try:
             names = set(os.listdir(self.dir))
@@ -797,7 +872,7 @@ class TrialLedger:
             if snap.start_refusal:
                 return LaunchBudgetDecision(False, snap.start_refusal)
             decision = check_launch_budget(
-                validate_preflight(_with_fresh_meter(auth, meter_probe)),
+                validate_preflight(_with_fresh_meter(auth, meter_probe), pair=self.pair),
                 provider=provider,
                 worst_case_cost=worst_case_cost,
                 provider_reserved=snap.provider_reserved.get(provider, Decimal(0)),
@@ -930,8 +1005,9 @@ class TrialLedger:
             if trigger_conf is not None and trigger_conf.arm_id is not None:
                 trigger_conf = None
             unpersisted: tuple[StopReason, ...] = ()
+            foreign = snap.next_seq == 1 and snap.integrity_reasons == ("record-pair-mismatch",)
             if errors:
-                unpersisted = reasons
+                unpersisted = () if foreign else reasons
             else:
                 if trigger is not None and (not _identifier(trigger) or trigger not in snap.reservations):
                     raise ValueError("unknown trigger reservation")
