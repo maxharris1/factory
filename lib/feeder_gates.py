@@ -25,6 +25,12 @@ sides of a collision, so a held directory never gets more holders than the
 limit either. A path matching `feeder.exclusive_paths` keeps one holder,
 and a `Conflicts with` edge always does.
 
+A `Conflicts with` edge that names a split parent's issue or PR also names
+every descendant that trusted split lineage records (issue #6454). Lineage
+widens conflict identity only: path caps and the self check still see a
+ticket's own issue and PR, and a ticket naming its own ancestor matches
+nothing through it, so siblings never chain.
+
 Stop the line (issue #1025): while a check on the base branch that matches
 the project's factory.md `feeder.required_checks` is red on its latest
 completed run, or that read fails, no ticket whose feed has not begun starts,
@@ -630,6 +636,11 @@ class Holds:
 
     held: list[tuple[Ref, frozenset[Ref], GateLines, str]] = field(default_factory=list)
     policies: Mapping[str, PathPolicy] = field(default_factory=dict)
+    lineage: Mapping[Ref, frozenset[Ref]] = field(default_factory=dict)
+
+    def conflict_aliases(self, ref: Ref) -> frozenset[Ref]:
+        """The issues and PRs of ref's trusted split ancestors (issue #6454)."""
+        return self.lineage.get(ref, frozenset())
 
     def take(
         self, holder: Ref, aliases: Iterable[Ref], lines: GateLines, note: str = "conflicts with it"
@@ -670,7 +681,14 @@ class Holds:
                             return Wait(
                                 f"waiting on file {longer} held by {labels(group, ref.repo)}"
                             )
-            if lines.conflicts_with & names or own & held.conflicts_with:
+            ancestors = self.conflict_aliases(ref)
+            theirs = self.conflict_aliases(holder)
+            if (
+                lines.conflicts_with & names
+                or own & held.conflicts_with
+                or (lines.conflicts_with - ancestors) & theirs
+                or ancestors & (held.conflicts_with - theirs)
+            ):
                 return Wait(f"waiting on {holder.label(ref.repo)} ({note})")
         return None
 

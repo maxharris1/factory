@@ -18,6 +18,7 @@ from lib.device_pool import account_loads, free_slots, harness_placeable, placem
 from lib.device_sync import Blocked
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, must_write
 from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS
+from lib.dispatch.plan import read_split_ancestors
 from lib.dispatch.types import BaseCheck, FailedCheck, ParentFacts, ParentMerged, RetargetProof, StackParent
 from lib.dispatcher import Comment, TicketRef, TrackedTicket, safe_ship_error
 from lib.evidence.ci import CIEvidence, MainRed, ci_evidence, main_green, main_red, run_logs_by_job
@@ -1960,14 +1961,17 @@ class Feeder:
         if late := set(unless_waiting) - set(refused) - blocker_waits(gated, statuses).keys():
             unstarted, gated, conflicts, flaggable, outside = scope({*refused, *late})
             external = {ref for ref in conflicts if ref not in known}
-        holds = Holds(policies={
-            c.ref.repo: PathPolicy(
-                shared=c.context.config.shared_paths,
-                exclusive=c.context.config.exclusive_paths,
-                max_holders=c.context.config.max_holders_per_path,
-            )
-            for c in candidates
-        })
+        holds = Holds(
+            policies={
+                c.ref.repo: PathPolicy(
+                    shared=c.context.config.shared_paths,
+                    exclusive=c.context.config.exclusive_paths,
+                    max_holders=c.context.config.max_holders_per_path,
+                )
+                for c in candidates
+            },
+            lineage=self._split_lineage({*rows, *(c.ref for c in candidates)}),
+        )
         released: list[Ref] = []
         labelled: list[Ref] = []
         reopening = self._own_closing({rows[ref].ticket for ref in watched if rows[ref].ticket})
@@ -1987,7 +1991,7 @@ class Feeder:
             for ref, row in rows.items()
             if not row.released and ref not in ended
             and (not row.in_flight or ref in recovery.accepted or ref in recovery.unreadable)
-            and (row.lines or ref in conflicts or row.pull in conflicts)
+            and (row.lines or ref in conflicts or row.pull in conflicts or holds.conflict_aliases(ref) & conflicts)
         }
         capped = self._capped({row.ticket for row in holders.values() if row.ticket})
         flips: list[tuple[Ref, bool]] = []
@@ -2023,6 +2027,21 @@ class Feeder:
                 f"gates {len(found)} candidates, best tier {'none' if best is None else best}"
             )
         return blocker_waits(gated, statuses), critical, holds, recovery, ok, unblocks, tiers
+
+    def _split_lineage(self, refs: Collection[Ref]) -> dict[Ref, frozenset[Ref]]:
+        """Each GitHub ticket's trusted split ancestors, as their issue and PR refs."""
+        lineage: dict[Ref, frozenset[Ref]] = {}
+        with self.queue.connect() as connection:
+            for ref in refs:
+                if ref.tracker != "github":
+                    continue
+                if ancestors := read_split_ancestors(connection, ref.repo, int(ref.key)):
+                    lineage[ref] = frozenset(
+                        github_ref(ref.repo, number)
+                        for ancestor in ancestors
+                        for number in (ancestor.parent_issue, ancestor.parent_pr)
+                    )
+        return lineage
 
     def _feeder_rows(self) -> dict[Ref, _Holder]:
         """Tickets fed or feeding, and whether each one's PR status is still read."""
