@@ -56,10 +56,11 @@ Ticket 1 predicted primary: claude-cloud | fallbacks: cursor-cloud
 Ticket 1 queue: queued retry (project order) | age 3569s | claude-cloud paused for 1s until 2026-12-16T11:00:00Z | fallback at claim: no
 ```
 
-With project order, the [worker](../../lib/qa_cloud.py) checks the runner
-saved on the job and waits through its backoff. Check a fresh snapshot at or
-after `until`. At equality this pause has expired. Other constraints can
-still delay the claim.
+With project order, a runner-wide pause alone makes the [worker](../../lib/qa_cloud.py)
+wait. During this project's own circuit cooldown, the worker can consider
+the second cloud runner for an unstarted primary. The explainer then shows
+`fallback at claim: possible`. Check a fresh snapshot at or after `until`.
+At equality this pause has expired. Other constraints can still delay the claim.
 
 With a persisted assignment, the worker can consider a saved fallback at
 claim, even if its allocation weight was zero. The remaining seconds apply

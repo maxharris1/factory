@@ -180,24 +180,49 @@ and prospective budget from the `budget` subcommand. The frozen criteria fix:
   the same ticket and never add independent tickets.
 - **Intent-to-treat (ITT) denominators and fallbacks:** Every live rate keeps
   the assigned arm as its denominator through timeouts and fallbacks. Fallbacks
-  preserve assignment-based `first_return` and metered cost, never earn verified
-  credit for their intended model, and do not count toward an arm's intended-model
-  ticket budget (`assigned - fallbacks`).
+  preserve assignment-based `first_return` and metered cost and never earn verified
+  credit for their intended model.
+- **Policy yield versus provider quality:** `live.arms.<arm>` reports what assigning
+  traffic to an arm produced: every assignment, outcome, fallback, repeat, first
+  return and metered cost, including missed assignments. Those `score` rates and
+  `verified_yield` describe policy yield. A verdict about the provider itself needs
+  the provider to have run, so each comparison also carries
+  `comparisons.<treatment>.exposure.<arm>`:
+
+  | Field | Counts |
+  | --- | --- |
+  | `assigned` | Live tickets assigned to the arm |
+  | `intended_service` | Tickets whose first attempt the assigned arm accepted, ending `returned` or `timeout` |
+  | `usable_evidence` | Intended first returns with a verdict and audited valid proof (attempt audit or independent grade) |
+  | `unknown_evidence` | Intended first returns with no verdict or no audit of their proof |
+  | `invalid_evidence` | Intended first returns whose proof an audit or independent grade rejected |
+
+  A bare assignment, no-run, launch failure, cancellation, setup fault or fallback
+  on the first attempt is not intended service. An accepted timeout is service and
+  stays a reliability failure in both yield bounds, as does audited-invalid proof
+  and a verdict that contradicts known truth.
 - **Inconclusive gates:** `decide()` evaluates each comparison with Bonferroni-adjusted
   cluster-robust intervals at `family_alpha / 2` and marks a comparison `inconclusive`
   (setting the report conclusion to `insufficient-evidence`) whenever any of these hold:
   - `criteria-mismatch`: `--frozen-digest` does not match the cohort's criteria digest.
   - `criteria-after-collection`: `frozen_at` is at or after the earliest live timestamp.
-  - `under-budget`: either arm has fewer assigned or non-fallback independent live
-    tickets than `tickets_per_arm`.
+  - `under-budget`: either arm has fewer `intended_service` tickets than
+    `tickets_per_arm`.
   - `drifted`: any live arm exceeds `max_share_drift`.
   - `incomplete`: either compared arm has `active` or `missing-observation` tickets
     (or live attempts lack timestamps).
   - `unverified`: confirmed and possible yield bounds disagree on the verdict
-    (counting pending unaudited intended-arm returns as possible wins in
-    `decide()`), returns were never independently audited/graded, or uncredited
-    fallbacks can flip the verdict (`provider-swap`).
+    (counting pending unaudited intended-arm returns, including returns without a
+    verdict, as possible wins in `decide()`), or returns were never independently
+    audited or graded.
+  - `unexposed`: counting every assignment without intended service as a possible
+    win can flip the verdict. `provider-swap` joins it when either arm has fallbacks.
   - `imprecise`: the Bonferroni difference interval still straddles `±min_useful_effect`.
+
+  A comparison is decisive only when the confirmed bounds and every completion of
+  the unknowns (unaudited returns and unserved assignments as wins, against the
+  confirmed losses) give the same verdict, so resolving the uncertainty either way
+  cannot flip it.
 - **Relabeling invariance:** Arms, transitions, limiting arms and comparisons are
   keyed and ordered canonically by arm label, so permuting arm labels only permutes
   the report.

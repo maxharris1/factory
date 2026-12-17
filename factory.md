@@ -33,7 +33,7 @@ qa:
   enabled: true
   gate: block
   visual_hold: false
-  runners: [claude-cloud, cursor-cloud]
+  runners: [cursor-cloud, claude-cloud]
   claude_cloud:
     environment: factory-qa
   cursor_cloud:
@@ -48,6 +48,13 @@ qa:
     - lib/dashboard_static/**
   lanes: 1
   timeout_minutes: 30
+  fixtures:
+    load: python3 scripts/qa_dashboard_reset.py reset --root /tmp/factory-qa-lane/run --lane lane-1 --run-id dashboard-qa-run
+  exploration:
+    enabled: true
+    journeys: [dashboard-qa-run]
+    minutes: 2
+    actions: 3
   lane:
     boot: python3 -m pip install -q --require-hashes --target /tmp/factory-qa-lane/pkgs -r requirements.lock && PYTHONPATH=/tmp/factory-qa-lane/pkgs python3 deploy/qa-dashboard-lane.py
     base_url: http://127.0.0.1:8787/

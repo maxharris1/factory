@@ -118,6 +118,11 @@ active circuit cooldown, the [worker](../lib/qa_cloud.py) can claim a queued pri
 on its configured second cloud runner if eligible. This keeps fresh jobs moving
 without moving accepted lanes or changing shootouts. Once backoff expires, normal
 claims probe the first runner again ([coverage](../tests/test_qa_cloud.py)).
+Automatic environment retries carry the saved selection. When an operator
+explicitly [resumes a blocked cycle](../tests/test_dispatch_qa.py) after the
+two cloud runners swap order, the new cycle uses the current first runner
+if the previous run used its specified runner. This leaves persisted allocations,
+shootouts, held reruns and previously served lanes unchanged.
 
 [Mixed QA staging](../docs/architecture/qa-mixed-policy.md) combines a saved routing
 snapshot with an explicit project opt-in for an in-memory preview. A missing provider
