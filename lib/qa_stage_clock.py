@@ -125,6 +125,9 @@ def stage_clock(
     reached = progress.reached
     if (reached is not None and reached not in progress.observed) or _latest_stamp(progress, record) > cutoff:
         return StageClock(key, cutoff, "unknown", uncertain=("visibility-unknown",))
+    times = [progress.observed[milestone] for milestone in sorted(progress.observed)]
+    if times != sorted(times):
+        return StageClock(key, cutoff, "unknown", uncertain=("contradictory",))
 
     uncertain: list[Uncertainty] = []
     if _contradictory(progress):
@@ -171,6 +174,9 @@ def _visibility(
     if progress.observer is None or record.first_gap_at == "unknown:not-recorded":
         uncertain.append("missing")
         return "unknown", None
+    if not _chronological(record):
+        uncertain.append("contradictory")
+        return "unknown", None
 
     last_healthy = record.last_healthy_at
     if last_healthy is None:
@@ -199,6 +205,23 @@ def _visibility(
     if stale:
         return "unobserved", blind + cutoff - max(last_healthy, entered_at)
     return ("recovered" if recovered else "visible"), blind
+
+
+def _chronological(record: ObservationRecord) -> bool:
+    gaps = record.gaps
+    if not gaps:
+        return record.first_gap_at is None and record.gaps_dropped == 0
+    first = record.first_gap_at
+    if first is None or (first > gaps[0].opened_at if record.gaps_dropped else first != gaps[0].opened_at):
+        return False
+    bounds = [at for gap in gaps for at in (gap.opened_at, gap.closed_at) if at is not None]
+    if bounds != sorted(bounds):
+        return False
+    healthy = record.last_healthy_at
+    closed = [gap for gap in gaps if gap.closed_at is not None]
+    if closed and (healthy is None or healthy < closed[-1].closed_at):
+        return False
+    return gaps[-1].closed_at is not None or healthy is None or healthy <= gaps[-1].opened_at
 
 
 def _ended_by(progress: LaneProgress) -> EndedBy | None:
@@ -241,8 +264,10 @@ def _latest_stamp(progress: LaneProgress, record: ObservationRecord) -> float:
         stamps.append(progress.stop.observed_at)
     if record.final is not None:
         stamps.append(record.final.at)
+    if isinstance(record.first_gap_at, float):
+        stamps.append(record.first_gap_at)
     for gap in record.gaps:
-        stamps.append(gap.opened_at if gap.closed_at is None else gap.closed_at)
+        stamps += [at for at in (gap.opened_at, gap.closed_at) if at is not None]
     return max(stamps, default=-math.inf)
 
 
