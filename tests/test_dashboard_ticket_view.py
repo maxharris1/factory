@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import render_pages, render_static_assets, tickets_json
-from tests.dashboard_test_support import needs_node, run_harness
+from lib.dashboard import collect_snapshot, render_pages, render_static_assets, tickets_json
+from lib.qa_run_detail import read_qa_run_detail
+from tests.dashboard_test_support import POLL_HARNESS, needs_node, run_harness
+from tests.test_dashboard import NOW
 from tests.test_dashboard_floor import EVENT_SOURCE
 from tests.test_dashboard_story import (
     LIVE_ROW,
@@ -229,3 +231,131 @@ def test_a_qa_run_and_lane_select_by_address(tmp_path: Path, tail: str, lane: bo
     assert ("PASS" in strip["view"] and "2 of 2 verified" in strip["view"]) is (not lane)
     assert ("Read-only view." in strip["view"]) is lane
     assert strip["errors"] == []
+
+
+ACTIVE = {**QA_RUN, "repo": "MaxHarris1/Cleffy", "ticket_id": "40", "state": "running",
+          "result": None, "passed": None, "total": None}
+OTHER = {**ACTIVE, "run": ["a" * 16, "b" * 16], "runner": "cursor-cloud"}
+
+
+def _qa_snapshot(tmp_path: Path, runs: list[dict], *, idle: bool = False) -> dict:
+    snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
+    if idle:
+        snapshot["running"] = [r for r in snapshot["running"] if r["ticket_id"] != "40"]
+    snapshot["qa"]["runs"] = runs
+    return snapshot
+
+
+@needs_node
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_ticket_opens_newest_active_primary_on_current_head_before_history_refreshes(tmp_path: Path, state: str) -> None:
+    runs = [OTHER, {**ACTIVE, "state": state}, {**OTHER, "arm": "shootout", "run": ["c" * 16] * 2},
+            {**OTHER, "ticket_id": "41", "run": ["d" * 16] * 2},
+            {**OTHER, "repo": "another/cleffy", "run": ["e" * 16] * 2}]
+    snapshot = _qa_snapshot(tmp_path, runs, idle=True)
+    (opened, polled), _ = _pick(tmp_path, snapshot, HASH, [LOOK, ["poll", {}], LOOK], [OTHER])
+    for strip in (opened, polled):
+        assert strip["hash"] == HASH and not strip["errors"]
+        assert "claude-cloud" in strip["view"] and "Summary only." in strip["view"]
+        assert "cursor-cloud" not in strip["view"]
+
+
+@needs_node
+def test_only_explicit_links_open_old_head_history_and_never_cross_tickets(tmp_path: Path) -> None:
+    runs = [{**ACTIVE, "ticket_id": "41"}, {**OTHER, "arm": "shootout", "run": ["c" * 16] * 2},
+            {**ACTIVE, "state": "reported", "run": ["d" * 16] * 2}]
+    snapshot = _qa_snapshot(tmp_path, runs, idle=True)
+    foreign = HASH + "&qa=" + "".join(ACTIVE["run"])
+    history = HASH + "&qa=" + "".join(OTHER["run"])
+    actions = [LOOK, ["hashchange", foreign], LOOK, ["hashchange", history], LOOK]
+    (default, unknown, old), _ = _pick(tmp_path, snapshot, HASH, actions, [OTHER])
+    assert "cursor-cloud" in old["view"]
+    for strip in (default, unknown):
+        assert "This run" in strip["view"] and "Summary only." not in strip["view"]
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ["running", "queued", "queued during QA"])
+def test_active_qa_does_not_replace_a_non_qa_job(tmp_path: Path, kind: str) -> None:
+    snapshot = _qa_snapshot(tmp_path, [ACTIVE])
+    row = next(r for r in snapshot["running"] if r["ticket_id"] == "40")
+    if kind != "running":
+        snapshot["queued"].append({**row, "age_seconds": 1})
+        if kind == "queued":
+            snapshot["running"].remove(row)
+        else:
+            row["action"] = "qa"
+    (default,), _ = _pick(tmp_path, snapshot, HASH, [LOOK])
+    assert "Port the tile grid to classes" in default["view"] and not default["errors"]
+
+
+@needs_node
+def test_explicit_jobs_history_and_lane_take_priority_over_active_qa(tmp_path: Path) -> None:
+    snapshot = _qa_snapshot(tmp_path, [ACTIVE])
+    row = next(r for r in snapshot["running"] if r["ticket_id"] == "40")
+    row["action"] = "qa"
+    build_id = next(j["job_parts"] for v in row["flow"]["visits"] for j in v.get("jobs") or [])
+    failed = {**OTHER, "state": "reported", "result": "FAIL", "passed": 1, "total": 2}
+    history = HASH + "&qa=" + "".join(failed["run"])
+    lane = HASH + "&qa=" + "".join(ACTIVE["run"]) + "&lane=2"
+    actions = [LOOK, ["hashchange", HASH + "&job=" + "".join(build_id)], LOOK, ["hashchange", history], LOOK,
+               ["hashchange", lane], LOOK, ["hashchange", lane + "&job=" + "c" * 32], LOOK, ["hashchange", HASH], LOOK]
+    strips, _ = _pick(tmp_path, snapshot, HASH, actions, [failed])
+    opened, build, by_run, by_lane, transcript, back = strips
+    assert all(not s["errors"] for s in strips)
+    assert "claude-cloud" in opened["view"] and opened["view"] == back["view"]
+    assert build["current"] == [build["cells"][0]] and "This run" in build["view"]
+    assert "FAIL" in by_run["view"]
+    assert "Read-only view." in by_lane["view"]
+    assert "This run" in transcript["view"] and "following live" in transcript["view"]
+
+
+@needs_node
+def test_factory_7_card_opens_checkpoints_and_its_failed_cell_keeps_proof_after_poll(tmp_path: Path) -> None:
+    from tests.test_dashboard_qa_lane import LANE_HARNESS, QA_SESSION
+    from tests.test_qa_dashboard_lane import _load_lane
+
+    lane = _load_lane()
+    queue = lane.seed(tmp_path, NOW)
+    lane.seed_held_qa(queue, tmp_path, NOW)
+    snapshot = collect_snapshot(tmp_path / "orch.db", tmp_path / "poll.log", now=NOW)
+    script = render_static_assets(snapshot)["app.js"]
+    board = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "tickets",
+                        ["mc-tk-count", "mc-tk-states", "mc-tk-search", "mc-tk-body"], [])
+    address = "#t=maxharris1%2Ffactory%237"
+    cards = board["html"]["mc-tk-body"].split("<table", 1)[0]
+    assert f'href="ticket.html{address}" data-ticket="maxharris1/factory#7"' in cards
+    api = {"/api/session": QA_SESSION}
+    with queue.connect() as connection:
+        for run_id in (lane.DRAWER_QA_CHECKPOINT_RUN, lane.HELD_QA_RUN):
+            detail = read_qa_run_detail(connection, run_id, evidence_root=lane.evidence_root(tmp_path), now=NOW)
+            api["/api/qa/runs/" + run_id] = {"status": 200, "body": detail}
+    stream = tmp_path / "replay" / lane.DRAWER_QA_CHECKPOINT_LANE / "stream.jsonl"
+    messages = [["message", json.loads(line)] for line in stream.read_text().splitlines()]
+    records = tickets_json(snapshot)
+    visits = json.loads(records)["tickets"]["maxharris1/factory#7"]["visits"]
+    job = next(j for v in visits for j in v.get("jobs", []) if j["action"] == "qa")
+    prior = address + "&job=" + "".join(job["job_parts"])
+    actions = [["settle", None], *messages, LOOK, ["hashchange", prior], ["settle", None], LOOK, ["poll", {}], LOOK]
+    out = run_harness(tmp_path, LANE_HARNESS, script, snapshot, "story", STORY_IDS, actions, address, records, api)
+    live, failed, polled = [step["strip"] for step in out["steps"] if "strip" in step]
+    assert live["hash"] == address and live["hrefs"][live["cells"].index("qa 1 · failed")] == prior
+    assert live["heading"] == "2 of 4 scenarios checked1 failed"
+    assert [row[-1] for row in live["rows"]] == ["verified", "failed", "waiting", "waiting"]
+    frame = f"/api/jobs/{lane.DRAWER_QA_CHECKPOINT_LANE}/browser/frames/000002.jpg"
+    assert live["selected"] == "qa-2" and frame in live["asks"]
+    for report in (failed, polled):
+        assert report["hash"] == prior and "FAIL" in report["view"] and "2 of 4 verified" in report["view"]
+        assert report["selected"] == "qa-2" and "qa-2 · ac-2" in report["proof"]
+        assert "scenarios checked" not in report["view"]
+
+
+@needs_node
+def test_a_watched_primary_settles_to_its_report_only_while_on_the_current_head(tmp_path: Path) -> None:
+    snapshot = _qa_snapshot(tmp_path, [ACTIVE], idle=True)
+    report = {**ACTIVE, **QA_RUN}
+    actions = [LOOK, ["poll", {"qa": {"runs": [report]}}], LOOK, ["poll", {"qa": {"runs": []}}], LOOK]
+    (live, settled, moved), _ = _pick(tmp_path, snapshot, HASH, actions, [])
+    assert "Evidence files are still pending" in live["view"]
+    assert "PASS" in settled["view"] and "2 of 2 verified" in settled["view"]
+    assert "This run" in moved["view"] and "PASS" not in moved["view"]

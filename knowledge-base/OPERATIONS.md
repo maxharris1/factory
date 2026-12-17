@@ -43,6 +43,10 @@ Recheck at expiry. A runner-wide pause alone cannot identify its cause.
 
 ## Triage a slow QA lane
 
+Open the ticket card to see the [newest running or queued primary QA run](../tests/test_dashboard_ticket_view.py)
+on the current head. A running or queued non-QA job takes precedence.
+Use the run strip to inspect an earlier report. Polling keeps that selection.
+
 | Observed fact | Check next |
 | --- | --- |
 | No launch recorded | Eligibility, queue, cancellation and runner availability |
