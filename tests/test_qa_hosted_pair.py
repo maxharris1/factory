@@ -88,13 +88,13 @@ def test_live_meter_rechecks_both_providers_at_each_reservation(tmp_path):
     assert launcher.calls == [(CLAUDE, COST)] and ledger.snapshot().total_attempts == 1
 
 
-@pytest.fixture
-def local(tmp_path):
-    qa = _qa()
-    cli = SimpleNamespace(calls=[], launches=[], machine=MACHINE, code=0, stop_error=False, chunks=[])
+def _fake_cli(tmp_path):
+    cli = SimpleNamespace(calls=[], launches=[], machine=MACHINE, code=0, stop_error=False, chunks=[], missing=False)
 
     def run(argv, **kwargs):
         cli.calls.append(argv)
+        if cli.missing:
+            raise FileNotFoundError(argv[0])
         if argv[1] == "init":
             Path(argv[-1]).mkdir()
         if "-p" in argv and cli.stop_error:
@@ -106,20 +106,34 @@ def local(tmp_path):
         output = dict(session_id="session_trial", url="https://claude.ai/code/session_trial", machine=cli.machine)
         return subprocess.CompletedProcess(argv, cli.code, json.dumps(output), "")
 
+    def runner(work_root):
+        config = ClaudeCloudConfig(tmp_path / "config", work_root, tmp_path / "cache")
+        return ClaudeCloudRunner(config, run=run, run_pty=launch, home=tmp_path, environ={})
+
+    cli.runner = runner
+    return cli
+
+
+def _claude_collector(qa, cli, lane):
+    return claude_collector(claude_probe_job(qa, lane, "run", browser=True), qa, lambda agent: lambda: cli.chunks.pop(0))
+
+
+@pytest.fixture
+def local(tmp_path):
+    qa = _qa()
+    cli = _fake_cli(tmp_path)
+
     def arm(runner, caps, env, collector):
         provider = caps.provider
         request = ProfileRequest(provider, PINS[provider], None, environment_fingerprint(provider, env))
         bound = bind_profile(request, caps, READY).profile
         return PairArm(runner, request, caps, bound, env, runner.config.work_root, "lane", collector)
 
-    config = ClaudeCloudConfig(tmp_path / "config", tmp_path / CLAUDE, tmp_path / "cache")
-    claude = ClaudeCloudRunner(config, run=run, run_pty=launch, home=tmp_path, environ={})
-    job = claude_probe_job(qa, "lane", "run", browser=True)
-    collector = claude_collector(job, qa, lambda agent: lambda: cli.chunks.pop(0))
+    claude = cli.runner(tmp_path / CLAUDE)
     with CursorApiFake() as api:
         cursor = _cursor_runner(api, tmp_path / CURSOR)
         arms = {
-            CLAUDE: arm(claude, claude_capabilities(CLAUDE_MODELS_REPLY), MACHINE, collector),
+            CLAUDE: arm(claude, claude_capabilities(CLAUDE_MODELS_REPLY), MACHINE, _claude_collector(qa, cli, "lane")),
             CURSOR: arm(cursor, cursor_capabilities(CURSOR_MODELS_REPLY), RECORDED_ENV_ID,
                         cursor_collector(cursor_probe_job(qa, "lane", "run", browser=True), qa)),
         }
@@ -377,6 +391,87 @@ def _receipt_root_loop(case):
     case["evidence"]["receipts"][CLAUDE]["paths"]["workspace_root"] = str(loop)
 
 
+def _reader(provider, **fields):
+    reading = replace(FRESH, **{"observed_at": FIXTURE_NOW, **fields})
+    return lambda: (reading, READERS[provider]()[1])
+
+
+def _local_transports(api, cli, readers, roots):
+    qa = _qa()
+
+    def build(pair, env):
+        arms = pair["arms"]
+        root = {p: roots.get(p, Path(arms[p]["work_root"])) for p in PROVIDERS}
+        cursor_job = cursor_probe_job(qa, arms[CURSOR]["lane_id"], "run", browser=True)
+        return hosted.Transports(
+            runners={CLAUDE: cli.runner(root[CLAUDE]), CURSOR: _cursor_runner(api, root[CURSOR])},
+            collectors={
+                CLAUDE: _claude_collector(qa, cli, arms[CLAUDE]["lane_id"]), CURSOR: cursor_collector(cursor_job, qa),
+            },
+            meter_readers=readers,
+        )
+
+    return build
+
+
+def _local(*edits):
+    def edit(case):
+        case["local"] = True
+        case["transports"] = _local_transports(case["api"], case["cli"], case["readers"], case["roots"])
+        for change in edits:
+            change(case)
+    return edit
+
+
+def _raises(pair, env):
+    raise RuntimeError("no transport")
+
+
+def _seed_ledger(case):
+    (case["tmp"] / "ledger").mkdir()
+    (case["tmp"] / "ledger" / "trial-ledger.jsonl").write_text("{}\n")
+
+
+def _work_root(provider, kind):
+    def edit(case):
+        tmp = case["tmp"]
+        root = tmp / "arms" / provider
+        if kind == "non-empty":
+            root.mkdir(parents=True)
+            (root / "old").touch()
+        elif kind == "symlink":
+            root.parent.mkdir()
+            root.symlink_to(tmp / "elsewhere", target_is_directory=True)
+        elif kind == "config":
+            case["roots"][provider] = tmp / "other" / provider
+        else:
+            parent = {"ledger": tmp / "ledger", "receipt": tmp / provider / "workspace_root"}.get(kind, tmp / kind)
+            case["pair"]["arms"][provider]["work_root"] = str(parent / "arm")
+    return edit
+
+
+def _case(tmp_path, evidence, api):
+    pair = {"repo": "example/repo", "arms": {p: _arm(tmp_path, p) for p in PROVIDERS}}
+    readers = {p: _reader(p) for p in PROVIDERS}
+    return {
+        "evidence": evidence, "pair": pair, "ledger": "ledger", "launch": True, "tmp": tmp_path, "local": False,
+        "transports": None, "api": api, "cli": _fake_cli(tmp_path), "readers": readers, "roots": {},
+    }
+
+
+def _argv(case):
+    tmp_path = case["tmp"]
+    argv = ["--launch"] if case["launch"] else []
+    for flag, name in (("--evidence", "evidence"), ("--pair", "pair")):
+        if case[name] is not None:
+            data = case[name] if isinstance(case[name], bytes) else json.dumps(case[name]).encode()
+            (tmp_path / f"{name}.json").write_bytes(data)
+            argv += [flag, str(tmp_path / f"{name}.json")]
+    if case["ledger"] is not None:
+        argv += ["--ledger-dir", str(tmp_path / case["ledger"])]
+    return argv
+
+
 REFUSALS = [
     ("no-args", None, "pair"),
     ("no-launch", _set("launch", value=False), "launch-not-requested"),
@@ -416,8 +511,25 @@ REFUSALS = [
     ("receipt-root-loop", _receipt_root_loop, "readiness-not-qualified"),
     ("receipt-root-nul", _set("evidence", "receipts", CLAUDE, "paths", "workspace_root", value="/a\0b"),
      "readiness-not-qualified"),
-    ("all-valid-launch", lambda case: None, "transports-unavailable"),
+    ("all-valid-launch", _set("transports", value=hosted.production_transports), "transports-unavailable"),
+    ("ledger-used", _seed_ledger, "ledger-used"),
+    ("transports-raise", _local(_set("transports", value=_raises)), "transports-unavailable"),
+    *((f"profile-unbound:{p}", _local(_set("pair", "arms", p, "model", value="unadvertised")),
+       f"profile-unbound:{p}") for p in PROVIDERS),
+    *((f"work-root-{kind}:{p}", _local(_work_root(p, kind)), f"work-root-not-fresh:{p}")
+      for p in PROVIDERS for kind in ("non-empty", "symlink", "config", "ledger", "receipt", "production")),
+    ("meter-missing", _local(_drop("readers", CURSOR)), "meter-not-live"),
+    ("meter-stale", _local(_set("readers", CLAUDE, value=_reader(CLAUDE, observed_at=FIXTURE_NOW - 301))),
+     "meter-not-live"),
+    ("meter-exhausted", _local(_set("readers", CURSOR, value=_reader(CURSOR, used=1))), "meter-not-live"),
+    (f"ping:{CLAUDE}", _local(lambda case: setattr(case["cli"], "missing", True)), f"stop-capability-unreachable:{CLAUDE}"),
+    (f"ping:{CURSOR}", _local(lambda case: case["api"].fail_next("GET", "/v1/environments", 401)),
+     f"stop-capability-unreachable:{CURSOR}"),
 ]
+GATED = (
+    "launch-not-requested", "transports-unavailable", "ledger-used", "profile-unbound", "work-root-not-fresh",
+    "meter-not-live", "stop-capability-unreachable",
+)
 
 
 @pytest.mark.parametrize("edit,expected", [case[1:] for case in REFUSALS], ids=[case[0] for case in REFUSALS])
@@ -426,31 +538,30 @@ def test_entry_point_refuses_before_any_transport(tmp_path, monkeypatch, capsys,
     def forbidden(*args, **kwargs):
         pytest.fail("constructed a runner, meter, ledger or transport")
 
-    for owner, name in (
-        (ClaudeCloudRunner, "__init__"), (CursorCloudRunner, "__init__"), (LiveMeter, "__init__"),
-        (HostedPairArms, "__init__"), (TrialLedger, "__init__"), (socket.socket, "connect"),
-        (subprocess, "Popen"), (urllib.request, "urlopen"),
-    ):
-        monkeypatch.setattr(owner, name, forbidden)
-    pair = {"repo": "example/repo", "arms": {p: _arm(tmp_path, p) for p in PROVIDERS}}
-    case = {"evidence": evidence, "pair": pair, "ledger": "ledger", "launch": True, "tmp": tmp_path}
-    (tmp_path / "link").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
-    if edit is None:
-        argv = []
-    else:
-        edit(case)
-        argv = ["--launch"] if case["launch"] else []
-        for flag, name in (("--evidence", "evidence"), ("--pair", "pair")):
-            if case[name] is not None:
-                data = case[name] if isinstance(case[name], bytes) else json.dumps(case[name]).encode()
-                (tmp_path / f"{name}.json").write_bytes(data)
-                argv += [flag, str(tmp_path / f"{name}.json")]
-        if case["ledger"] is not None:
-            argv += ["--ledger-dir", str(tmp_path / case["ledger"])]
-    inputs = {path: path.read_bytes() for path in tmp_path.glob("*.json")}
-    entries = sorted(tmp_path.rglob("*"))
-
-    assert hosted.main(argv, transports=forbidden, env=env, clock=lambda: FIXTURE_NOW) == 1
+    with CursorApiFake() as api:
+        case = _case(tmp_path, evidence, api)
+        case["transports"] = forbidden
+        (tmp_path / "link").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+        if edit is None:
+            argv = []
+        else:
+            edit(case)
+            argv = _argv(case)
+        inputs = {path: path.read_bytes() for path in tmp_path.glob("*.json")}
+        entries = sorted(tmp_path.rglob("*"))
+        guarded = [(TrialLedger, "__init__"), (HostedPairArms, "launch")]
+        if not case["local"]:
+            guarded += [
+                (ClaudeCloudRunner, "__init__"), (CursorCloudRunner, "__init__"), (LiveMeter, "__init__"),
+                (HostedPairArms, "__init__"), (socket.socket, "connect"), (subprocess, "Popen"),
+                (urllib.request, "urlopen"),
+            ]
+        with monkeypatch.context() as patch:
+            for owner, name in guarded:
+                patch.setattr(owner, name, forbidden)
+            assert hosted.main(argv, transports=case["transports"], env=env, clock=lambda: FIXTURE_NOW) == 1
+        assert ("POST", "/v1/agents") not in [(r.method, r.path) for r in api.requests]
+        assert case["cli"].launches == []
     out, err = capsys.readouterr()
     assert err == "" and out.endswith("\n") and out.count("\n") == 1 and out == redact(out)
     result = json.loads(out)
@@ -461,12 +572,63 @@ def test_entry_point_refuses_before_any_transport(tmp_path, monkeypatch, capsys,
     ]
     if edit is None:
         assert tuple(result["input_unknowns"]) == INPUT_UNKNOWNS + hosted.HOSTED_UNKNOWNS
-    if expected in ("launch-not-requested", "transports-unavailable"):
+    if expected.split(":")[0] in GATED:
         assert result["reasons"] == [expected] and result["input_unknowns"] == []
     else:
         assert "transports-unavailable" not in result["reasons"]
     assert {path: path.read_bytes() for path in tmp_path.glob("*.json")} == inputs
     assert sorted(tmp_path.rglob("*")) == entries
+
+
+@pytest.mark.parametrize("variant", ["returned", "cursor-no-browser", "claude-meter-stale"])
+def test_local_pair_launches_and_writes_record(tmp_path, capsys, request, variant):
+    evidence, env = request.getfixturevalue("trial_evidence"), request.getfixturevalue("trial_env")
+    signals = dict.fromkeys(REQUIRED_BROWSER_SIGNALS, MEASURED)
+    report = _canonical(dict(kind="browser", expected=[], observed=[], instrumentation=signals))
+    calls = dict.fromkeys(PROVIDERS, 0)
+
+    def counted(provider):
+        def read():
+            calls[provider] += 1
+            stale = variant == "claude-meter-stale" and provider == CLAUDE and calls[provider] > 1
+            return _reader(provider, observed_at=FIXTURE_NOW - 301 if stale else FIXTURE_NOW)()
+        return read
+
+    with CursorApiFake() as api:
+        case = _case(tmp_path, evidence, api)
+        case["readers"] = {p: counted(p) for p in PROVIDERS}
+        case["pair"]["arms"][CLAUDE]["environment"] = MACHINE
+        case["pair"]["arms"][CURSOR]["environment"] = RECORDED_ENV_ID
+        cli = case["cli"]
+        cli.chunks.extend([f"{report}\n{_canonical(DONE)}".encode(), None])
+
+        def sleep(seconds):
+            agent = [*api._agents][-1]
+            lines = [_canonical(DONE)] if variant == "cursor-no-browser" else [report, _canonical(DONE)]
+            text = "\n".join(f"{OBSERVATION_PREFIX} {line}" for line in lines)
+            api.set_run_status(agent, "FINISHED")
+            api.set_conversation(agent, [dict(id="m1", type="assistant_message", text=text)])
+
+        transports = _local_transports(api, cli, case["readers"], case["roots"])
+        code = hosted.main(_argv(case), transports=transports, env=env, clock=lambda: FIXTURE_NOW, sleep=sleep)
+        posts = [r for r in api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
+    out, err = capsys.readouterr()
+    path = tmp_path / "ledger" / "pair-record.json"
+    assert err == "" and out == path.read_text() + "\n"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    data = json.loads(out)
+    assert data["launch_authority"] == data["routing_authority"] == "none"
+    attempts = TrialLedger(tmp_path / "ledger").snapshot().total_attempts
+    if variant == "claude-meter-stale":
+        assert code == 1 and not posts and cli.launches == [] and attempts == 0
+        assert data["stages"] == dict.fromkeys(PROVIDERS, ["not_launched"])
+        assert data["reasons"][CLAUDE] == ["preflight-not-allowed"]
+        return
+    assert len(posts) == 1 and len(cli.launches) == 1 and attempts == 2
+    assert calls == dict.fromkeys(PROVIDERS, 3)
+    outcome = "returned" if variant == "returned" else "bad_evidence"
+    assert data["stages"] == {CLAUDE: ["reserved", "launched", "returned"], CURSOR: ["reserved", "launched", outcome]}
+    assert code == (0 if variant == "returned" else 1)
 
 
 def test_entry_point_parser_accepts_only_input_paths(tmp_path, capsys):
