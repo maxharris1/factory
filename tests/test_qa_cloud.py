@@ -6370,6 +6370,18 @@ def _other_profile(invocation: Invocation) -> dict[str, object]:
     return _stop_proof(invocation, profile=stop_profile(without_origin))
 
 
+def _unbound_workspace(lane: Lane) -> TrialWorkspace:
+    raise LaunchFailed("fixture-unbound")
+
+
+def _trial_workspace(ws: TrialWorkspace, tmp_path: Path, kind: str) -> object:
+    if kind == "no-browser":
+        return replace(ws, browser=tmp_path / "no-browser")
+    if kind == "unbound":
+        return _unbound_workspace
+    return lambda lane: replace(ws, worker_root=Path("relative-root"))
+
+
 _REFUSALS: dict[str, tuple[dict[str, object], str | None, str]] = {
     "old-worker": ({"approve": False, "wire": False}, NEON_LOW, "unconfigured"),
     "missing-capability": ({"wire": False}, NEON_LOW, "unregistered"),
@@ -6386,6 +6398,8 @@ _REFUSALS: dict[str, tuple[dict[str, object], str | None, str]] = {
     "proof-refused": ({"proof": lambda inv: _stop_proof(inv, status="refused")}, NEON_LOW, "trial-refused"),
     "proof-mismatched": ({"proof": _other_profile}, NEON_LOW, "trial-refused"),
     "preflight-refused": ({"ws": "no-browser"}, NEON_LOW, "trial-refused"),
+    "workspace-unbound": ({"ws": "unbound"}, NEON_LOW, "trial-refused"),
+    "workspace-unclean": ({"ws": "unclean"}, NEON_LOW, "trial-refused"),
     "two-slices": ({"lanes": 2}, NEON_LOW, "trial-refused"),
 }
 
@@ -6401,7 +6415,7 @@ def test_gemini_trial_refusals_move_or_requeue_without_pass(
     options = {
         **options,
         **({"profile_ws": replace(ws, origin=None)} if options.get("profile_ws") else {}),
-        **({"ws": replace(ws, browser=tmp_path / "no-browser")} if options.get("ws") else {}),
+        **({"ws": _trial_workspace(ws, tmp_path, options["ws"])} if options.get("ws") else {}),
     }
     lab, transport = _gemini_lab(tmp_path, trial_env, **options)
     ids = 2 if case == "two-slices" else 1
@@ -6439,6 +6453,102 @@ def test_gemini_trial_refusals_move_or_requeue_without_pass(
     assert (audit.state, audit.unserved_reasons) == ("unserved", {GEMINI_TRIAL: reason})
     assert transport.starts == []
     assert lab.posted == {}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_trial_approval_admits_only_the_gemini_neon_low_runner() -> None:
+    assert TrialApproval(profile="sha256:p", proof={}).model == NEON_LOW
+    with pytest.raises(ValueError, match="model"):
+        TrialApproval(profile="sha256:p", proof={}, model="gemini-4-neon-high")
+    with pytest.raises(ValueError, match="runner"):
+        TrialApproval(profile="sha256:p", proof={}, runner="claude-cloud")
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("trial_model", [NEON_LOW, "gemini-4-neon-high", None])
+def test_gemini_trial_never_starts_as_a_fallback(
+    tmp_path: Path, trial_env: dict[str, object], trial_model: str | None,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    job_id = _enqueue_assigned(lab, "6711", "claude-cloud", GEMINI_TRIAL, model=NEON_LOW)
+    with lab.run.queue.connect() as connection:
+        [(raw,)] = connection.execute("SELECT detail FROM jobs WHERE id = ?", (job_id,)).fetchall()
+        detail = json.loads(raw)
+        detail["assignment"]["fallbacks"] = [
+            {"runner": GEMINI_TRIAL, **({"model": trial_model} if trial_model else {})}
+        ]
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), job_id))
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage("upstream 503"))
+    lab.tick(3)
+
+    assert transport.starts == []
+    assert list((tmp_path / "attempts").iterdir()) == []
+    assert lab.run.rows("SELECT lane_id FROM qa_lanes") == []
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+    assert lab.posted == {}
+
+
+def _crash_before_trial_launch(lab: Lab) -> None:
+    def crash(*_args):
+        raise SystemExit("worker killed")
+
+    lab.worker._lane = crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    del lab.worker._lane
+    assert lab.run.rows("SELECT runner, agent_id, launch_called_at IS NOT NULL FROM qa_lanes") == [
+        (GEMINI_TRIAL, None, 1)
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "trial-none"])
+def test_cancelling_an_unlaunched_trial_lane_never_starts_gemini(
+    tmp_path: Path, trial_env: dict[str, object], approved: bool,
+) -> None:
+    ws: TrialWorkspace = trial_env["ws"]
+    lab, transport = _gemini_lab(
+        tmp_path, trial_env, lanes=2, profile_ws=replace(ws, origin=None), proof=lambda inv: None,
+    )
+    job_id = _enqueue_assigned(lab, "6711", GEMINI_TRIAL, ids=2, model="gemini-4-neon-high")
+    _crash_before_trial_launch(lab)
+    if not approved:
+        lab.worker.trial = None
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (job_id,))
+    lab.tick(2)
+
+    assert transport.starts == []
+    assert list((tmp_path / "attempts").iterdir()) == []
+    assert lab.run.rows("SELECT state FROM qa_lanes") == [("cancelled",)]
+    assert [line for line in lab.logs if "stop failed" in line] == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_cancelling_a_trial_lane_stops_an_attempt_the_worker_never_recorded(
+    tmp_path: Path, trial_env: dict[str, object],
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    job_id = _enqueue_assigned(lab, "6711", GEMINI_TRIAL, model=NEON_LOW)
+    trial_launch = lab.worker._trial_launch
+
+    def crash(*args):
+        trial_launch(*args)
+        raise SystemExit("worker killed")
+
+    lab.worker._trial_launch = crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    del lab.worker._trial_launch
+    assert len(transport.starts) == 1
+    assert lab.run.rows("SELECT agent_id FROM qa_lanes") == [(None,)]
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (job_id,))
+    lab.tick(2)
+
+    assert len(transport.starts) == 1
+    assert transport.terminated == [WorkerHandle(transport.starts[0], "worker-1")]
+    assert lab.run.rows("SELECT state FROM qa_lanes") == [("cancelled",)]
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)

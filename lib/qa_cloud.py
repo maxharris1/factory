@@ -31,7 +31,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
-from typing import IO, Literal, NamedTuple, Protocol, get_args
+from typing import IO, Literal, NamedTuple, Protocol, cast, get_args
 
 from lib import (
     attention,
@@ -79,7 +79,9 @@ from lib.qa_runners.claude_cloud import (
     RUNNER_NAME as CLAUDE_CLOUD_RUNNER, BriefTooLarge, ClaudeCloudRunner, ProjectSetupFailure, check_brief,
     launch_failure_class, project_setup_failure,
 )
-from lib.qa_runners.gemini_trial import NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, stop_profile, teardown_refusal
+from lib.qa_runners.gemini_trial import (
+    NEON_LOW, PROVIDER as GEMINI_TRIAL_RUNNER, GeminiTrialRunner, stop_profile, teardown_refusal,
+)
 from lib.qa_storage import (
     BUNDLE_NAME, CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, HEARTBEAT_CAP, HEARTBEAT_DIR, LIVE_DIR, RESULT_NAME,
     STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE, Heartbeat, LaneLinks, Storage,
@@ -161,6 +163,10 @@ class _TrialRefused(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def _trial_failure(exc: Exception) -> str:
+    return str(exc) if isinstance(exc, LaunchFailed) else type(exc).__name__
 
 
 def _utc(at: float) -> str:
@@ -919,6 +925,12 @@ class TrialApproval:
     proof: object
     runner: str = GEMINI_TRIAL_RUNNER
     model: str = NEON_LOW
+
+    def __post_init__(self) -> None:
+        if self.runner != GEMINI_TRIAL_RUNNER:
+            raise ValueError(f"trial runner must be {GEMINI_TRIAL_RUNNER!r}, not {self.runner!r}")
+        if self.model != NEON_LOW:
+            raise ValueError(f"trial model must be {NEON_LOW!r}, not {self.model!r}")
 
 
 @dataclass(frozen=True)
@@ -2431,19 +2443,24 @@ class QaWorker:
         assert trial is not None
         runner = self.runners[trial.runner]
         assignment = plan.detail.assignment
-        if assignment is None or assignment.model != trial.model:
+        if assignment is None or assignment.selected != trial.runner:
+            raise _TrialRefused("not-selected")
+        if assignment.model != trial.model:
             raise _TrialRefused("model-mismatch")
         if len(plan.slices) != 1 or row.slice != 0 or row.attempt != 1 or row.kind == "base-check":
             raise _TrialRefused("lane-shape")
-        invocation = runner.invocation(lane)
+        try:
+            invocation = runner.invocation(lane)
+        except (LaunchFailed, ValueError) as exc:
+            raise _TrialRefused(_trial_failure(exc)) from exc
         if stop_profile(invocation)["digest"] != trial.profile:
             raise _TrialRefused("profile-unapproved")
         if (refusal := teardown_refusal(trial.proof, invocation)) is not None:
             raise _TrialRefused(refusal)
         try:
             return runner.launch(lane)
-        except LaunchFailed as exc:
-            raise _TrialRefused(str(exc)) from exc
+        except (LaunchFailed, ValueError) as exc:
+            raise _TrialRefused(_trial_failure(exc)) from exc
 
     def _lane_inputs(
         self, plan: RunPlan, row: LaneRow, runner: str, exploration: qa_exploration.Config | None
@@ -3868,6 +3885,10 @@ class QaWorker:
         runner = self.runners[row.runner]
         try:
             agent_id = row.agent_id
+            if agent_id is None and row.runner == GEMINI_TRIAL_RUNNER:
+                agent_id = cast(GeminiTrialRunner, runner).attempt_id_for_lane(row.lane_id)
+                if agent_id is None:
+                    return True
             if agent_id is None:
                 lane, links = self._lane(self._plan(job), row, row.runner)
                 try:
