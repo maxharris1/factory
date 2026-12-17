@@ -541,6 +541,25 @@ def test_missing_size_is_unknown_never_zero(evidence, env, launch_args, observat
     limits.assert_not_called()
 
 
+@pytest.mark.parametrize(("elapsed", "observation", "outcome", "stop"), [
+    (1800, preflight.ArmObservation("running"), "missing_data", "operator_cancelled"),
+    (1830, preflight.ArmObservation("running"), "timeout", "timeout_exceeded"),
+    (1830, preflight.ArmObservation("returned", result_bytes=0), "timeout", "timeout_exceeded"),
+    (1830, preflight.ArmObservation("refused"), "timeout", "timeout_exceeded"),
+])
+def test_missing_sizes_at_timeout_boundary(evidence, env, launch_args, elapsed, observation, outcome, stop):
+    prepared = _prepare(evidence, env, launch_args)
+    polls = elapsed // preflight.POLL_SECONDS
+    _scripted({CLAUDE: [RUNNING] * polls + [observation]})(launch_args)
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.ledger["stop_reasons"] == [stop]
+    assert result.faults == NO_FAULTS | {outcome: 1}
+    assert result.timing == {CLAUDE: elapsed, CURSOR: "unknown"}
+    assert result.dispositions[CLAUDE].stop_confirmed is True
+    if outcome == "timeout":
+        assert result.dispositions[CLAUDE].reasons == (stop,)
+
+
 @pytest.mark.parametrize(("steps", "timing"), [
     ({CLAUDE: [RUNNING], CURSOR: [RUNNING, RUNNING]}, {CLAUDE: 30.0, CURSOR: 60.0}),
     ({CLAUDE: [preflight.ArmObservation("refused", 0, 0)]}, {CLAUDE: 0.0, CURSOR: "unknown"}),
@@ -561,17 +580,17 @@ def _disposition(outcome, reason=None):
 
 @pytest.mark.parametrize(("inject", "claude", "cursor", "stop_reasons"), [
     pytest.param(
-        _scripted({CLAUDE: [preflight.ArmObservation("refused", 0, 0)]}),
+        _scripted({CLAUDE: [preflight.ArmObservation("refused")]}),
         ("refused", "operator_cancelled"), ("not_launched", "pair-stopped"), ["operator_cancelled"],
         id="first-arm-refusal",
     ),
     pytest.param(
-        _scripted({CLAUDE: [RUNNING, preflight.ArmObservation("bad_evidence", 0, 0)]}),
+        _scripted({CLAUDE: [RUNNING, preflight.ArmObservation("bad_evidence")]}),
         ("bad_evidence", "operator_cancelled"), ("not_launched", "pair-stopped"), ["operator_cancelled"],
         id="first-arm-bad-evidence",
     ),
     pytest.param(
-        _scripted({CURSOR: [preflight.ArmObservation("bad_evidence", 0, 0)]}),
+        _scripted({CURSOR: [preflight.ArmObservation("bad_evidence")]}),
         ("returned", None), ("bad_evidence", "operator_cancelled"), ["operator_cancelled"],
         id="second-arm-bad-evidence",
     ),

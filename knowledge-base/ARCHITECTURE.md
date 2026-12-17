@@ -164,8 +164,9 @@ The [fake launch rehearsal](../docs/architecture/qa-trial-preflight.md#launch-fa
 binds both receipts, the operator decisions, the blinded work and the private
 ledger path before opening the ledger. Each arm gets an independent copy of the
 work. The [pair tests](../tests/test_qa_trial_preflight.py) check that a failed
-start or missing size ends the pair and that replaying a prepared pair cannot
-launch either arm again. The CLI only assesses evidence.
+start or missing size ends the pair. A missing byte count cannot hide a
+refusal, bad evidence or a timeout. Replaying a prepared pair cannot launch
+either arm again. The CLI only assesses evidence.
 
 The [trial ledger](../lib/qa_trial_limits.py) tracks manual trials separately
 from QA routing. If an arm ID arrives after a stop, `record_started` invalidates

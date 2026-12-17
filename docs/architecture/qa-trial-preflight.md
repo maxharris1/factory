@@ -117,24 +117,26 @@ created.
 The caller supplies one fake provider that launches, observes, stops and
 confirms each arm, an operator control, a clock and a sleep. The function
 polls each started arm every 30 seconds until the arm reaches a terminal
-state. Each poll reads the operator control and observes the arm. Supply
-both byte counts on every observation, including `running`. An explicit
-zero is a measurement. If either size is absent, the controller stops the
-pair before the ledger's limit check. The elapsed time comes
-from the injected clock, never from the provider. An arm that reports
-`running` forever still reaches the 1800-second timeout.
+state. Each poll reads the operator control and observes the arm. The
+injected clock measures elapsed time. Supply both byte counts for
+`running` and `returned`. An explicit zero is a measurement.
+
+If either size is absent, the controller stops the pair without checking
+byte limits. After 1800 seconds, `timeout` takes precedence. At or before
+1800 seconds, the controller keeps a refusal or bad evidence and reports
+`missing_data` for a running or returned arm.
 
 The result lists one disposition per arm in `dispositions`.
 
 | Outcome | Cause | Ledger stop reason |
 | --- | --- | --- |
 | `returned` | The arm finished within its limits. | none |
-| `refused` | The provider refused the work. | `operator_cancelled` |
-| `bad_evidence` | The provider returned evidence that cannot be graded. | `operator_cancelled` |
+| `refused` | The provider refused the work within the timeout, even if sizes are absent. | `operator_cancelled` |
+| `bad_evidence` | The provider returned ungradable evidence within the timeout, even if sizes are absent. | `operator_cancelled` |
 | `timeout` | The arm ran longer than the timeout. | `timeout_exceeded` |
 | `stopped` | The operator stopped the arm, its result or bundle passed a cap, or the ledger stopped during launch. | `operator_cancelled` or the limit's reason |
 | `collection_fault` | The observation raised, named an unknown state (`observation-failed`) or held a malformed size (`observation-invalid:<field>`). | `operator_cancelled` |
-| `missing_data` | The observation omitted a result or bundle size or supplied `None`. Each missing size gets an `observation-missing:<field>` reason. | `operator_cancelled` |
+| `missing_data` | A `running` or `returned` observation within the timeout omitted a size or supplied `None`. Each missing size gets an `observation-missing:<field>` reason. | `operator_cancelled` |
 | `failed_start` | The launch raised or returned no arm ID. | `operator_cancelled` |
 | `not_launched` | The arm was never attempted. `pair-stopped` means an earlier arm ended the pair. | none |
 

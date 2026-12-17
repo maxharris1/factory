@@ -21,6 +21,7 @@ if __name__ == "__main__":
 from lib import qa_trial_readiness as readiness
 from lib.qa_env_manifest import overlaps_production_state, production_state_dirs
 from lib.qa_trial_limits import (
+    MAX_ARM_TIMEOUT_SECONDS,
     TRIAL_PROVIDERS,
     ArmObservationError,
     BudgetApproval,
@@ -316,8 +317,9 @@ def _watch(
     started = clock()
 
     def cancel(outcome: ArmOutcome, reasons: tuple[str, ...] = ()) -> tuple[ArmOutcome, tuple[str, ...]]:
-        ledger.request_stop(StopReason.OPERATOR_CANCELLED, stopper=arms, trigger_reservation_id=rid)
-        return outcome, reasons or (StopReason.OPERATOR_CANCELLED.value,)
+        reason = StopReason.TIMEOUT_EXCEEDED if outcome == "timeout" else StopReason.OPERATOR_CANCELLED
+        ledger.request_stop(reason, stopper=arms, trigger_reservation_id=rid)
+        return outcome, reasons or (reason.value,)
 
     while True:
         if _stop_requested(operator):
@@ -327,16 +329,21 @@ def _watch(
             state, result_bytes, bundle_bytes = seen.state, seen.result_bytes, seen.bundle_bytes
         except Exception:
             return cancel("collection_fault", ("observation-failed",))
-        timing[provider] = clock() - started
+        elapsed = clock() - started
+        timing[provider] = elapsed
         if not isinstance(state, str) or state not in ARM_STATES:
             return cancel("collection_fault", ("observation-failed",))
         sizes = (("result_bytes", result_bytes), ("bundle_bytes", bundle_bytes))
         missing = tuple(f"observation-missing:{name}" for name, value in sizes if value is None)
         if missing:
+            if elapsed > MAX_ARM_TIMEOUT_SECONDS:
+                return cancel("timeout")
+            if state in ("refused", "bad_evidence"):
+                return cancel(state)
             return cancel("missing_data", missing)
         try:
             dispatch = ledger.observe_arm_limits(
-                reservation_id=rid, elapsed_seconds=timing[provider],
+                reservation_id=rid, elapsed_seconds=elapsed,
                 result_bytes=result_bytes, bundle_bytes=bundle_bytes, stopper=arms,
             )
         except ArmObservationError as exc:
