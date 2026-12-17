@@ -2217,7 +2217,8 @@ class QaWorker:
             other.agent_id for other in self._lanes(row.run_id)
         )
         runner = row.runner
-        recovered = row.launch_called_at is not None and runner != LOCAL_DOCKER_RUNNER
+        replayed = row.launch_called_at is not None
+        recovered = replayed and runner != LOCAL_DOCKER_RUNNER
         with self.queue.connect() as connection:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now()) is not None:
                 return "deferred"
@@ -2318,7 +2319,10 @@ class QaWorker:
                 self._progress(
                     row, Milestone.LAUNCH_CALLED, row.launch_called_at, launch_failure=launch_failure_class(exc),
                 )
-                self._close(row, "gap", f"launch-failed:{type(exc).__name__}", setup_failure=project_setup_failure(exc))
+                self._close(
+                    row, "gap", f"launch-failed:{type(exc).__name__}",
+                    setup_failure=None if replayed else project_setup_failure(exc),
+                )
                 return "gap"
             break
         with self.queue.connect() as connection:
@@ -3597,7 +3601,7 @@ class QaWorker:
                 if not _refused_before_launch(rows):
                     _runner_failed(
                         connection, job.request.repo, runner, _launch_error(rows), self.queue.now(),
-                        setup_failure=_setup_failure(rows),
+                        setup_failure=_setup_failure(rows, runner),
                     )
             else:
                 _runner_recovered(connection, job.request.repo, runner, self.queue.now())
@@ -5236,14 +5240,14 @@ def _refused_before_launch(rows: Sequence[LaneRow]) -> bool:
     return gaps == {BRIEF_REFUSED}
 
 
-def _setup_failure(rows: Sequence[LaneRow]) -> str | None:
-    tag = None
-    for row in newest(rows).values():
-        if row.state in GAPS:
-            if row.reason != "launch-failed:LaunchFailed" or row.setup_failure is None:
-                return None
-            tag = row.setup_failure
-    return tag
+def _setup_failure(rows: Sequence[LaneRow], runner: str) -> str | None:
+    if not rows or not all(
+        row.state in GAPS and row.reason == "launch-failed:LaunchFailed" and row.agent_id is None
+        and row.runner == runner and row.setup_failure is not None
+        for row in rows
+    ):
+        return None
+    return rows[-1].setup_failure
 
 
 def _runner_failed(
