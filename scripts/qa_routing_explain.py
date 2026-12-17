@@ -20,7 +20,7 @@ import yaml
 from lib import job_detail
 from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, load_factory_md, parse_factory_md
 from lib.load import Finding, load_yaml, split_front_matter
-from lib.qa_cloud import OPEN, Assignment, _bounded_unserved, _last_move_reason
+from lib.qa_cloud import LOCAL_DOCKER_RUNNER, OPEN, Assignment, _bounded_unserved, _circuit_open, _last_move_reason
 from lib.qa_lane_diagnosis import parse_utc
 from lib.qa_runner_policy import QaRunnerDecision, assignment_unit, decide_qa_runner
 from lib.role_router import KNOWN_HARNESSES, ROUTING_PATH, RoutingConfig, load_routing_yml
@@ -83,6 +83,7 @@ class SnapshotJob:
     kind: str
     runner: str
     assignment: Assignment | None
+    ordered_run: str | None
 
 
 def _latest(connection: sqlite3.Connection, repo: str, ticket: str) -> SnapshotJob | None:
@@ -116,7 +117,9 @@ def _latest(connection: sqlite3.Connection, repo: str, ticket: str) -> SnapshotJ
                 if (previous_head or previous.get("head")) == head:
                     kind = "retry"
                     break
-        return SnapshotJob(job_id, state, created, kind, runner, assignment)
+        run_id = detail.get("run_id") if detail.get("arm") == "primary" and not assignment else None
+        ordered_run = run_id if isinstance(run_id, str) and run_id else None
+        return SnapshotJob(job_id, state, created, kind, runner, assignment, ordered_run)
     return None
 
 
@@ -138,18 +141,40 @@ def _backoff(connection: sqlite3.Connection, runner: str, cutoff: float) -> dict
         return {"backoff": "unknown"}
 
 
-def _queue(connection: sqlite3.Connection, job: SnapshotJob | None, qa: QaConfig | None, cutoff: float) -> dict | str:
+def _claim_fallback(
+    connection: sqlite3.Connection, repo: str, job: SnapshotJob, qa: QaConfig | None, active: bool,
+) -> bool:
+    """Eligibility to consider a backup. Placement and actual launch remain unknown."""
+    if not qa or qa.shootout:
+        return False
+    if job.assignment:
+        return bool(job.assignment.fallbacks)
+    order = tuple(runner.name for runner in qa.runners)
+    if (
+        not active or not job.ordered_run or qa.allocation is not None
+        or len(order) != 2 or order[0] != job.runner or LOCAL_DOCKER_RUNNER in order
+    ):
+        return False
+    return _circuit_open(connection, repo, job.runner) and connection.execute(
+        "SELECT 1 FROM qa_lanes WHERE run_id = ? LIMIT 1", (job.ordered_run,),
+    ).fetchone() is None
+
+
+def _queue(
+    connection: sqlite3.Connection, repo: str, job: SnapshotJob | None, qa: QaConfig | None, cutoff: float,
+) -> dict | str:
     if job is None:
         return "not observed"
     if not isinstance(job.created_at, (float, int)) or not 0 <= job.created_at <= cutoff:
         return "unknown"
     if job.state != "queued":
         return "not queued"
+    pause = _backoff(connection, job.runner, cutoff)
     return {
         "kind": job.kind, "age_seconds": cutoff - job.created_at,
         "source": "persisted assignment" if job.assignment else "project order", "runner": job.runner,
-        "fallback_at_claim": bool(job.assignment and job.assignment.fallbacks and qa and not qa.shootout),
-        **_backoff(connection, job.runner, cutoff),
+        "fallback_at_claim": _claim_fallback(connection, repo, job, qa, pause["backoff"] == "active"),
+        **pause,
     }
 
 
@@ -216,7 +241,7 @@ def explain(
             job = _latest(connection, repo, ticket)
             entry["recorded"] = _recorded(connection, job, decision)
             if as_of is not None:
-                entry["queue"] = _queue(connection, job, qa, as_of)
+                entry["queue"] = _queue(connection, repo, job, qa, as_of)
         except (ValueError, TypeError, sqlite3.Error):
             entry["recorded"] = "unreadable"
             if as_of is not None:
