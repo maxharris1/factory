@@ -143,6 +143,11 @@ RETRY_REJECTION_NOTES = {
     "rejected-retry-already-repaired": (
         "the current PR head already has a conflict base update; push a new head before retrying"
     ),
+    "rejected-retry-attempt-limit": (
+        "ordinary QA reruns at this head are used up after two attempts; push a new head."
+        " A primary recovery applies only if this head has not had one and the latest run"
+        " is a held workspace refusal before attempt 3"
+    ),
     REJECTED_QA_NO_SCENARIOS: (
         "the ticket has no live QA scenarios to run; add QA scenarios before re-running QA"
     ),

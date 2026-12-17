@@ -41,7 +41,15 @@ from lib.qa_lane_progress import Attempt, LaunchFailureClass, Milestone, Progres
 from lib.qa_evidence import MANIFEST_NAME, has_visual_evidence
 from lib.qa_runner_policy import QaRunnerDecision, decide_qa_runner
 from lib.qa_storage import PASS_OUTPUT, pack_key
-from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, cancel_queued
+from lib.queue import (
+    JOB_ATTEMPTS,
+    QA_RECIPIENT,
+    QA_RECOVERY_ATTEMPT,
+    Job,
+    JobRequest,
+    SQLiteJobQueue,
+    cancel_queued,
+)
 from lib.redact import redact
 from lib.update_check import HeadDiff
 
@@ -1027,6 +1035,7 @@ class QaCoordinator:
         visual_gaps: Sequence[dict] = (),
         exploration_ticket: TrackedTicket | None = None,
         assignment: Mapping[str, object] | None = None,
+        recovery: bool = False,
     ) -> Job:
         run_id = uuid.uuid4().hex
         retry = "" if attempt == 1 else f":attempt-{attempt}"
@@ -1097,6 +1106,7 @@ class QaCoordinator:
                 if dedupe_key is not None
                 else f"qa:{_scope(ticket.repo, ticket.ticket_id)}:{run.scope}:{head}:{runner}:{arm}{retry}"
             ),
+            recovery=recovery,
         )
         connection.execute(
             """
@@ -1600,6 +1610,8 @@ class QaCoordinator:
         )
         if plan is None:
             return REJECTED_QA_NO_SCENARIOS, None, None
+        if plan.attempt not in JOB_ATTEMPTS:
+            return "rejected-retry-attempt-limit", None, None
         connection.execute(
             """
             UPDATE qa_runs
@@ -1697,6 +1709,15 @@ class QaCoordinator:
         if not primary or primary[0]["run_id"] != run_ids[0]:
             return "rejected-recovery-stale-attempt", None, None
         failed = primary[0]
+        if int(failed["attempt"]) >= QA_RECOVERY_ATTEMPT or connection.execute(
+            """
+            SELECT 1 FROM ticket_retries JOIN jobs ON jobs.id = ticket_retries.job_id
+            WHERE ticket_retries.repo = ? AND ticket_retries.ticket_id = ?
+              AND ticket_retries.outcome = 'queued-primary-recovery' AND jobs.head = ?
+            """,
+            (*key, bound),
+        ).fetchone():
+            return "rejected-recovery-spent", None, None
         if (refusal := self._recovery_evidence(connection, failed)) is not None:
             return refusal, None, None
         detail = json.loads(job_detail.load_row(connection, failed["job_id"], failed["detail"]))
@@ -1737,6 +1758,7 @@ class QaCoordinator:
             "primary",
             _live_from_detail(detail),
             attempt=int(failed["attempt"]) + 1,
+            recovery=True,
             dedupe_key=f"qa-recover:{_scope(ticket.repo, ticket.ticket_id)}:{failed['run_id']}",
             base_commit=_preserved_base_commit(
                 {**detail, "base_commit": detail.get("base_commit") or lane_bases[0]["base_commit"]}, ticket, bound

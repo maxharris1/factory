@@ -28,7 +28,7 @@ from tests.qa_support import APPROVALS, HEAD_A, HEAD_B, HEAD_C, TRUSTED, Harness
 from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab, _ready_thread, _set_backoff, doctor_failed, drifted, with_verify
 from tests.test_qa_heads import ISSUE, QA_BRIEF
 from tests.test_dispatcher import FakeGrokDelivery
-from tests.test_qa_hold_wake import _rerun_qa, approve, held, wakes
+from tests.test_qa_hold_wake import _rejected_wakes, _rerun_qa, approve, held, wakes
 from tests.test_qa_ruling import OLD_QA_RUNS
 from tests.test_qa_scope_table import FakeDiff
 
@@ -1178,6 +1178,7 @@ def test_diagnosis_rejects_corrupt_artifacts_on_a_failed_scenario(tmp_path: Path
 
 def _refused_hold(
     tmp_path: Path, *, outage: bool = False, allocation: QaAllocation | None = None, shootout: bool = False,
+    refusals: int = 1,
 ) -> tuple[Lab, str]:
     lab = Lab(
         tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="report",
@@ -1220,6 +1221,17 @@ def _refused_hold(
     run.thread.base = replace(
         run.thread.base, factory=replace(factory, qa=replace(factory.qa, runners=factory.qa.runners[::-1]))
     )
+    if refusals == 2:
+        run.post("rr-refused", _rerun_qa())
+        run.poll()
+        assert _outcome(run, "rr-refused") == "queued-rerun-qa"
+        lab.fakes["claude-cloud"].launch_errors.append(_workspace_refusal("/w", "", first_account=True))
+        _publish(lab)
+        _rebuild(run)
+        [(run_id,)] = run.rows(
+            "SELECT run_id FROM qa_runs WHERE runner = 'claude-cloud' AND result = 'BLOCKED' AND attempt = 2"
+        )
+        assert _progress(lab, run_id).launch_failure == LaunchFailureClass.WORKSPACE_REFUSED
     return lab, run_id
 
 
@@ -1260,26 +1272,30 @@ def _rebuild(run: Harness) -> None:
     run.thread.dispatcher = run.dispatcher
 
 
-def test_primary_recovery_after_workspace_refusal_queues_one_cursor_run(tmp_path: Path) -> None:
-    lab, failed_run = _refused_hold(tmp_path)
+@pytest.mark.parametrize("refusals", [1, 2])
+def test_primary_recovery_after_workspace_refusal_queues_one_cursor_run(tmp_path: Path, refusals: int) -> None:
+    lab, failed_run = _refused_hold(tmp_path, refusals=refusals)
     run = lab.run
-    [failed] = run.qa_jobs()
+    failed = run.qa_jobs()[-1]
     hold = run.rows("SELECT * FROM ship_holds")
 
     run.post("rc-1", _recover(HEAD_A, failed_run))
     run.poll()
 
     assert _outcome(run, "rc-1") == "queued-primary-recovery"
-    _, recovered = run.qa_jobs()
+    recovered = run.qa_jobs()[-1]
+    assert len(run.qa_jobs()) == refusals + 1
     assert (recovered["state"], recovered["runner"], recovered["arm"]) == ("queued", "cursor-cloud", "primary")
     assert "assignment" not in recovered
     for key in ("head", "scope", "scenarios", "live", "visual_gaps"):
         assert recovered.get(key) == failed.get(key), key
     assert [(recovered["base_commit"],)] == run.rows("SELECT base_commit FROM qa_lanes WHERE run_id = ?", failed_run)
     assert run.rows("SELECT attempt, runner, state, result, reason FROM qa_runs ORDER BY rowid") == [
-        (1, "claude-cloud", "cancelled", "BLOCKED", "rerun-qa:primary-recovery"),
-        (2, "cursor-cloud", "queued", None, None),
+        *[(1, "claude-cloud", "cancelled", "BLOCKED", "rerun-qa")][:refusals - 1],
+        (refusals, "claude-cloud", "cancelled", "BLOCKED", "rerun-qa:primary-recovery"),
+        (refusals + 1, "cursor-cloud", "queued", None, None),
     ]
+    assert run.rows("SELECT attempt FROM jobs WHERE action = 'qa' AND state = 'queued'") == [(refusals + 1,)]
     assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
     assert run.rows("SELECT * FROM ship_holds") == hold
     assert run.actions.handoffs == []
@@ -1294,8 +1310,8 @@ def test_primary_recovery_after_workspace_refusal_queues_one_cursor_run(tmp_path
     run.post("rc-2", _recover(HEAD_A, failed_run))
     run.poll()
     assert _outcome(run, "rc-2") == "rejected-retry-job-active"
-    assert len(run.qa_jobs()) == 2
-    assert len(run.rows("SELECT 1 FROM qa_runs")) == 2
+    assert len(run.qa_jobs()) == refusals + 1
+    assert len(run.rows("SELECT 1 FROM qa_runs")) == refusals + 1
 
     lab.tick(3)
     assert len(lab.fakes["cursor-cloud"].launched) == 1
@@ -1307,6 +1323,7 @@ def test_primary_recovery_after_workspace_refusal_queues_one_cursor_run(tmp_path
 
 def _assert_refused(
     lab: Lab, body: str, outcome: str, *, author: str = "maxharris1", at: float | None = None,
+    comment_id: str = "rc-1",
 ) -> None:
     run = lab.run
 
@@ -1322,10 +1339,10 @@ def _assert_refused(
 
     before = work()
 
-    run.thread.post("rc-1", body, author=author, at=run.now[0] if at is None else at)
+    run.thread.post(comment_id, body, author=author, at=run.now[0] if at is None else at)
     run.poll()
 
-    assert _outcome(run, "rc-1") == outcome
+    assert _outcome(run, comment_id) == outcome
     assert work() == before
     assert not run.actions.handoffs
 
@@ -1409,14 +1426,16 @@ def _with_factory(run: Harness, **changes) -> None:
     run.thread.base = replace(run.thread.base, factory=replace(run.thread.base.factory, **changes))
 
 
+@pytest.mark.parametrize("refusals", [1, 2])
 @pytest.mark.parametrize("case,outcome", [
     ("approver-changed", "rejected-recovery-author"),
     ("label-added", "rejected-recovery-hold-changed"),
     ("hold-gone", "rejected-recovery-not-held"),
     ("label-seen", "queued-primary-recovery"),
 ])
-def test_primary_recovery_checks_the_current_hold(tmp_path: Path, case: str, outcome: str) -> None:
-    lab, failed_run = _refused_hold(tmp_path)
+def test_primary_recovery_checks_the_current_hold(tmp_path: Path, case: str, outcome: str, refusals: int) -> None:
+    lab, failed_run = _refused_hold(tmp_path, refusals=refusals)
+    jobs = len(lab.run.qa_jobs())
     run = lab.run
     factory = run.thread.base.factory
     if case == "approver-changed":
@@ -1437,7 +1456,7 @@ def test_primary_recovery_checks_the_current_hold(tmp_path: Path, case: str, out
 
     assert _outcome(run, "rc-1") == outcome
     if outcome != "queued-primary-recovery":
-        assert len(run.qa_jobs()) == 1
+        assert len(run.qa_jobs()) == jobs
         assert run.rows("SELECT * FROM qa_runs") == runs
     else:
         assert run.qa_jobs()[-1]["runner"] == "cursor-cloud"
@@ -1565,8 +1584,11 @@ def test_primary_recovery_never_switches_ineligible_work(tmp_path: Path, policy)
     ("other", "from=approver role=approver", "rejected-recovery-author"),
     ("maxharris1", "from=grok-bot role=orchestrator", "rejected-recovery-author"),
 ])
-def test_primary_recovery_requires_the_approver(tmp_path: Path, author: str, identity: str, outcome: str) -> None:
-    lab, failed = _refused_hold(tmp_path)
+@pytest.mark.parametrize("refusals", [1, 2])
+def test_primary_recovery_requires_the_approver(
+    tmp_path: Path, author: str, identity: str, outcome: str, refusals: int,
+) -> None:
+    lab, failed = _refused_hold(tmp_path, refusals=refusals)
     lab.run.dispatcher.trusted_logins["github"]["other"] = frozenset({"grok-bot"})
     body = _recover(HEAD_A, failed).replace("from=approver role=approver", identity)
     _assert_refused(lab, body, outcome, author=author)
@@ -1592,8 +1614,11 @@ def test_primary_recovery_after_ordinary_rerun(tmp_path: Path, case: str, outcom
     ("stopped", "rejected-recovery-not-held"),
     ("predates-stop", "rejected-retry-stopped"),
 ])
-def test_primary_recovery_respects_harness_work_and_stops(tmp_path: Path, case: str, outcome: str) -> None:
-    lab, failed = _refused_hold(tmp_path)
+@pytest.mark.parametrize("refusals", [1, 2])
+def test_primary_recovery_respects_harness_work_and_stops(
+    tmp_path: Path, case: str, outcome: str, refusals: int,
+) -> None:
+    lab, failed = _refused_hold(tmp_path, refusals=refusals)
     run = lab.run
     ticket = run.thread.base
     job = run.queue.enqueue(
@@ -1610,9 +1635,10 @@ def test_primary_recovery_respects_harness_work_and_stops(tmp_path: Path, case: 
     _assert_refused(lab, _recover(HEAD_A, failed), outcome, at=posted_at)
 
 
+@pytest.mark.parametrize("refusals", [1, 2])
 @pytest.mark.parametrize("gate", ["cooldown", "capacity"])
-def test_primary_recovery_waits_for_cursor(tmp_path: Path, gate: str) -> None:
-    lab, failed = _refused_hold(tmp_path)
+def test_primary_recovery_waits_for_cursor(tmp_path: Path, gate: str, refusals: int) -> None:
+    lab, failed = _refused_hold(tmp_path, refusals=refusals)
     run = lab.run
     run.post("rc-1", _recover(HEAD_A, failed))
     run.poll()
@@ -1624,7 +1650,7 @@ def test_primary_recovery_waits_for_cursor(tmp_path: Path, gate: str) -> None:
     lab.tick(3)
     assert not lab.launched()
     assert run.rows("SELECT runner FROM qa_runs WHERE state = 'queued'") == [("cursor-cloud",)]
-    assert run.rows("SELECT attempt FROM jobs WHERE action = 'qa' AND state = 'queued'") == [(2,)]
+    assert run.rows("SELECT attempt FROM jobs WHERE action = 'qa' AND state = 'queued'") == [(refusals + 1,)]
     if gate == "cooldown":
         run.now[0] += BACKOFF_SECONDS
     else:
@@ -1679,6 +1705,111 @@ def test_primary_recovery_keeps_attribution(tmp_path: Path) -> None:
     claude, cursor = report.providers["claude-cloud"], report.providers["cursor-cloud"]
     assert (claude.first_return.successes, claude.first_return.total, claude.assignment_retries) == (0, 1, 0)
     assert (cursor.first_return.total, cursor.assignment_retries) == (0, 1)
+
+
+def _run_id(run: Harness, attempt: int) -> str:
+    [(run_id,)] = run.rows("SELECT run_id FROM qa_runs WHERE attempt = ?", attempt)
+    return run_id
+
+
+def test_primary_recovery_after_two_workspace_refusals_reports_attempt_3(tmp_path: Path) -> None:
+    lab, failed = _refused_hold(tmp_path, refusals=2)
+    run = lab.run
+    first = _run_id(run, 1)
+    _assert_refused(lab, _recover(HEAD_A, first), "rejected-recovery-stale-attempt", comment_id="rc-old")
+
+    run.post("rc-1", _recover(HEAD_A, failed))
+    run.poll()
+    assert _outcome(run, "rc-1") == "queued-primary-recovery"
+    _publish(lab)
+
+    report = list(lab.posted.values())[-1][1]
+    assert "runner=cursor-cloud" in report and "attempt=3" in report
+    assert run.rows(
+        "SELECT r.attempt, r.runner, r.state, r.result, r.reason, l.runner, l.attempt, l.state, l.reason "
+        "FROM qa_runs r JOIN qa_lanes l USING (run_id) ORDER BY r.attempt"
+    ) == [
+        (1, "claude-cloud", "cancelled", "BLOCKED", "rerun-qa", "claude-cloud", 1, "gap", "launch-failed:LaunchFailed"),
+        (2, "claude-cloud", "cancelled", "BLOCKED", "rerun-qa:primary-recovery",
+         "claude-cloud", 1, "gap", "launch-failed:LaunchFailed"),
+        (3, "cursor-cloud", "reported", "PASS", None, "cursor-cloud", 1, "reported", None),
+    ]
+    for run_id in (first, failed):
+        assert _progress(lab, run_id).launch_failure == LaunchFailureClass.WORKSPACE_REFUSED
+
+    report = provider_report(
+        db=run.queue.path, until=datetime.fromtimestamp(run.now[0], UTC), limit=10, min_useful_effect=0.1,
+    )
+    assert report.excluded["retry"] == 2
+    claude, cursor = report.providers["claude-cloud"], report.providers["cursor-cloud"]
+    assert (claude.first_return.successes, claude.first_return.total) == (0, 1)
+    assert cursor.first_return.total == 0
+
+
+@pytest.mark.parametrize("cursor_result", ["PASS", "refused"])
+def test_recovery_after_two_refusals_runs_once(tmp_path: Path, cursor_result: str) -> None:
+    lab, failed = _refused_hold(tmp_path, refusals=2)
+    run = lab.run
+    run.post("rc-1", _recover(HEAD_A, failed))
+    run.poll()
+    assert run.rows("SELECT reasons FROM ship_holds") == [("paths",)]
+    if cursor_result == "refused":
+        lab.fakes["cursor-cloud"].launch_errors.append(_workspace_refusal("/w", "", first_account=True))
+    _publish(lab)
+    run.poll(3)
+    recovered = _run_id(run, 3)
+    assert run.rows("SELECT result FROM qa_runs WHERE run_id = ?", recovered) == [
+        ("PASS" if cursor_result == "PASS" else "BLOCKED",)
+    ]
+    jobs = len(run.rows("SELECT 1 FROM jobs WHERE action != 'rejected'"))
+
+    _assert_refused(lab, _recover(HEAD_A, recovered), "rejected-recovery-spent", comment_id="rc-3")
+    _assert_refused(lab, _recover(HEAD_A, failed), "rejected-recovery-stale-attempt", comment_id="rc-2")
+    lab.tick(3)
+    assert len(lab.fakes["cursor-cloud"].launched) == (cursor_result == "PASS")
+    assert not lab.fakes["claude-cloud"].launched
+    assert len(run.rows("SELECT 1 FROM jobs WHERE action != 'rejected'")) == jobs
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+    assert run.rows("SELECT reasons FROM ship_holds") == [
+        ("paths,visual-qa-review" if cursor_result == "PASS" else "paths",)
+    ]
+    assert run.actions.handoffs == []
+
+
+def test_attempts_beyond_the_budget_are_recorded_refusals(tmp_path: Path, capsys) -> None:
+    lab, failed = _refused_hold(tmp_path, refusals=2)
+    run = lab.run
+    _assert_refused(lab, _rerun_qa(), "rejected-retry-attempt-limit", comment_id="rr-2")
+    assert run.rows("SELECT outcome, job_id FROM ticket_retries WHERE comment_id = 'rr-2'") == [
+        ("rejected-retry-attempt-limit", None)
+    ]
+
+    run.post("rc-1", _recover(HEAD_A, failed))
+    run.poll()
+    assert _outcome(run, "rc-1") == "queued-primary-recovery"
+    _publish(lab)
+    _assert_refused(lab, _rerun_qa(), "rejected-retry-attempt-limit", comment_id="rr-3")
+    _assert_refused(lab, _recover(HEAD_A, _run_id(run, 3)), "rejected-recovery-spent", comment_id="rc-2")
+    assert "QueueError" not in "".join(capsys.readouterr())
+
+
+@pytest.mark.parametrize("refusals", [1, 2])
+def test_attempt_limit_notice_offers_no_spent_recovery(tmp_path: Path, refusals: int) -> None:
+    lab, failed = _refused_hold(tmp_path, refusals=refusals)
+    run = lab.run
+    run.post("rc-1", _recover(HEAD_A, failed))
+    run.poll()
+    _publish(lab)
+    run.post("rr-3", _rerun_qa())
+    run.poll(2)
+
+    assert _outcome(run, "rr-3") == "rejected-retry-attempt-limit"
+    [wake] = _rejected_wakes(run, "rr-3")
+    notice = wake["note"]
+    assert "ordinary QA reruns at this head are used up" in notice
+    assert "recover once on the current primary" not in notice
+    assert "only if this head has not had one" in notice
+    assert "before attempt 3" in notice
 
 
 def test_recovery_doc_names_every_refusal(tmp_path: Path) -> None:
