@@ -43,6 +43,8 @@ from lib.qa_storage import (
 )
 
 HANDOVER_RESERVE_SECONDS = HANDOVER_MARGIN_MINUTES * 60
+LANE_OUTPUTS = "lane-outputs.json"
+LANE_OUTPUTS_SECONDS = 5.0
 REHEARSAL_BUCKET = "qa-rehearsal"
 CLOUD_RUNNERS = ("claude-cloud", "cursor-cloud")
 _ANCHOR_NOW = datetime(2026, 12, 16, 0, 0, 0, tzinfo=timezone.utc)
@@ -336,6 +338,32 @@ def _post_receipt(spec: StartupSpec, phase: str) -> bool:
         return False
 
 
+def _ignored(tree: Path, timeout: float) -> set[str]:
+    result = subprocess.run(
+        ["git", "ls-files", "-z", "--others", "--ignored", "--exclude-per-directory=.gitignore"], cwd=tree,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="surrogateescape", timeout=timeout,
+        check=True,
+    )
+    return set(filter(None, result.stdout.split("\0")))
+
+
+def _lane_outputs(spec: StartupSpec) -> set[str]:
+    try:
+        return set(json.loads((spec.startup_dir / LANE_OUTPUTS).read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _record_lane_outputs(spec: StartupSpec) -> None:
+    record = spec.startup_dir / LANE_OUTPUTS
+    record.unlink(missing_ok=True)
+    try:
+        outputs = sorted(_ignored(spec.worktree_dir.resolve(), LANE_OUTPUTS_SECONDS))
+        record.write_text(json.dumps(outputs), encoding="utf-8")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        record.unlink(missing_ok=True)
+
+
 def _checkout(run: _Run) -> bool:
     spec = run.spec
 
@@ -362,9 +390,9 @@ def _checkout(run: _Run) -> bool:
         hidden = [line[2:] for line in _git(tree, "ls-files", "-v").splitlines() if not line.startswith("H ")]
         changed = _git(tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no")
         extra = _git(tree, "ls-files", "--others", "--exclude-per-directory=.gitignore")
-        ignored = _git(tree, "ls-files", "--others", "--ignored", "--directory", "--exclude-per-directory=.gitignore")
+        outputs = _lane_outputs(spec)
         dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()), *extra.splitlines(),
-                 *(path for path in ignored.splitlines() if path.endswith("/"))]
+                 *sorted(_ignored(tree, _remaining(spec)) - outputs)]
         if dirty:
             raise ValueError(f"worktree has local changes, left untouched: {', '.join(dirty[:5])}")
         reused = _git(tree, "rev-parse", "HEAD") == sha and _git(tree, "branch", "--show-current") == ""
@@ -840,10 +868,13 @@ def run_candidate_startup(spec: StartupSpec) -> StartupOutcome:
                     (spec.startup_dir / f"{phase}.json").unlink(missing_ok=True)
                 run.post("checkout-start")
                 run.reused = _checkout(run)
-                run.reach("checkout")
-                run.post("checkout")
-                _boot(run)
-                _health(run)
+                try:
+                    run.reach("checkout")
+                    run.post("checkout")
+                    _boot(run)
+                    _health(run)
+                finally:
+                    _record_lane_outputs(spec)
             except _Terminated:
                 if run.cmd_proc is not None:
                     _stop_child(run.cmd_proc)
@@ -1027,7 +1058,7 @@ class ComparisonCase:
     divergence: str | None = None
 
     def lane_config(self, port: int) -> QaLane:
-        gate = "until test -e go; do sleep 0.05; done; " if self.fault else ""
+        gate = "until test -e ../go; do sleep 0.05; done; " if self.fault else ""
         server = f"echo $$ >> launches; {gate}exec {shlex.quote(sys.executable)} -m http.server {port} --bind 127.0.0.1"
         if self.long_running:
             url = f"http://127.0.0.1:{port}/version"
@@ -1119,7 +1150,7 @@ def _drive(
 
     def release() -> None:
         if worktree.is_dir():
-            (worktree / "go").touch()
+            (worktree.parent / "go").touch()
 
     procs: list[subprocess.Popen] = []
     with ThreadPoolExecutor(2) as pool:

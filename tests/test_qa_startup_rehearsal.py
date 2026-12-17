@@ -123,7 +123,7 @@ def make_repo(tmp_path):
     git(clone, "fetch", "origin", "main")
     git(clone, "checkout", "-b", "base", "FETCH_HEAD")
     (origin / "version").write_text("target")
-    (origin / ".gitignore").write_text(LANE_OUTPUTS)
+    (origin / ".gitignore").write_text(LANE_OUTPUTS + "/local_settings.py\n")
     git(origin, "add", "version", ".gitignore")
     git(origin, "commit", "-m", "target")
     target = git(origin, "rev-parse", "HEAD")
@@ -189,6 +189,10 @@ def ignored_package(tree):
     (tree / "built" / "__init__.py").write_text("VALUE = 'local'\n")
 
 
+def ignored_module(tree):
+    (tree / "local_settings.py").write_text("VALUE = 'local'\n")
+
+
 def hidden(tree):
     git(tree, "update-index", "--assume-unchanged", "version")
     unstaged(tree)
@@ -199,7 +203,8 @@ def source(tree):
 
 
 @pytest.mark.parametrize("tamper, start", [
-    *((tamper, "target") for tamper in (unstaged, staged, deleted, extra, staged_extra, hidden, ignored_package)),
+    *((tamper, "target") for tamper in (unstaged, staged, deleted, extra, staged_extra, hidden, ignored_package,
+                                        ignored_module)),
     (extra, "base"), (staged_extra, "base"),
 ])
 def test_changed_worktree_is_blocked_untouched_and_never_booted(tmp_path, tamper, start):
@@ -228,13 +233,14 @@ def test_changed_worktree_is_blocked_untouched_and_never_booted(tmp_path, tamper
 def test_reuse_keeps_ignored_lane_outputs_and_switches_clean_revisions(tmp_path):
     target = make_repo(tmp_path)
     later = git(tmp_path / "origin", "rev-parse", "HEAD")
+    boot = "echo $$ >> launches; mkdir -p built; echo $$ >> built/log"
     for revision, reused in ((target, False), (target, True), (later, False), (target, False)):
-        spec = StartupSpec.load(write_spec(tmp_path, revision, {}, lane=dict(boot="echo $$ >> launches")))
+        spec = StartupSpec.load(write_spec(tmp_path, revision, {}, lane=dict(boot=boot)))
         result = run_candidate_startup(spec)
         assert result.status == "READY" and result.reused is reused
         assert git(spec.worktree_dir, "rev-parse", "HEAD") == revision
     assert (spec.worktree_dir / "version").read_text() == "target"
-    assert len(lines(spec.worktree_dir / "launches")) == 4
+    assert len(lines(spec.worktree_dir / "launches")) == len(lines(spec.worktree_dir / "built" / "log")) == 4
 
 
 @pytest.mark.parametrize("path", ["go", "built/__init__.py"])
@@ -1170,7 +1176,7 @@ def test_concurrent_row_holds_the_first_boot_until_the_second_contends(tmp_path,
         events.append(f"{name} start")
         if name == "first":
             deadline = time.monotonic() + 5
-            while not (tree / "go").exists():
+            while not (tmp_path / "go").exists():
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
         events.append(f"{name} end")
