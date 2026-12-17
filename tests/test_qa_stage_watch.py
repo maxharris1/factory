@@ -370,3 +370,134 @@ def test_two_budgets_from_one_boundary_stay_uncalibrated(tmp_path):
     result = watch(tmp_path, [lane("lane-a")], policy=policy)
 
     assert verdicts(result) == [(1, "claude-cloud", "CHECKOUT_DONE", 380.0, "uncalibrated", "ambiguous-stage")]
+
+
+def cli_fixture(tmp_path):
+    root = tmp_path / "progress"
+    claude = lambda lane_id: Attempt(lane_id, "run-1", 1, "claude-cloud")
+    write_attempt(root, claude("lane-a"), [(0, M.RUNNER_ACCEPTED), (220, M.CHECKOUT_DONE)], reads=READS)
+    write_attempt(root, claude("lane-b"), [(0, M.RUNNER_ACCEPTED), (556, M.DOCTOR_PASSED)], reads=READS)
+    write_attempt(root, claude("lane-c"), [(0, M.RUNNER_ACCEPTED), (220, M.CHECKOUT_DONE)],
+                  reads=range(0, 401, 20), failed=range(420, 601, 20))
+    write_attempt(root, claude("lane-d"), [(0, M.LAUNCH_CALLED)], launch_failure=LaunchFailureClass.WORKSPACE_REFUSED)
+    names = ["lane-a", "lane-b", "lane-c", "lane-d", "lane-e"]
+    write_export(tmp_path / "lanes.jsonl", [lane(name, started=index) for index, name in enumerate(names)])
+    (tmp_path / "policy.json").write_text(json.dumps({"name": "experimental", "version": 1, "entries": [
+        shadow(["CHECKOUT_DONE", "BOOT_STARTED"], 120),
+        shadow(["DOCTOR_PASSED", "CHECKPOINT"], 300),
+    ]}), encoding="utf-8")
+    return [
+        "--project", PROJECT, "--observations", str(tmp_path / "lanes.jsonl"), "--progress", str(root),
+        "--policy", str(tmp_path / "policy.json"), "--until", "2026-12-10T12:00:00Z", "--stale-after-seconds", "60",
+    ]
+
+
+def run_cli(capsys, args):
+    from scripts import qa_stage_watch
+
+    assert qa_stage_watch.main(args) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    return captured.out
+
+
+def test_cli_text_and_json_deterministic(tmp_path, capsys):
+    args = cli_fixture(tmp_path)
+
+    text = run_cli(capsys, args)
+    raw = run_cli(capsys, [*args, "--format", "json"])
+
+    assert run_cli(capsys, args) == text
+    assert run_cli(capsys, [*args, "--format", "json"]) == raw
+    digest = json.loads(raw)["policy"]["digest"]
+    assert text == (
+        "QA stage watch (read-only)\n"
+        "cutoff: 2026-12-10T12:00:00Z  snapshot: 2026-12-10T12:00:00Z\n"
+        f"policy: experimental v1 ({digest})  stale after: 60s\n"
+        "\n"
+        "#  attempt  runner        step           entered               age   observed  visibility  budget       status         reason\n"
+        "1  1        claude-cloud  CHECKOUT_DONE  2026-12-10T11:53:40Z  380s  380s      visible     shadow 120s  overdue        observed-wait-over-budget\n"
+        "2  1        claude-cloud  DOCTOR_PASSED  2026-12-10T11:59:16Z  44s   44s       visible     shadow 300s  within-budget  observed-wait-under-budget\n"
+        "3  1        claude-cloud  CHECKOUT_DONE  2026-12-10T11:53:40Z  380s  200s      unobserved  -            unobserved     observer-gap\n"
+        "4  1        claude-cloud  LAUNCH_CALLED  2026-12-10T11:50:00Z  -     -         -           -            ended          launch-refused\n"
+        "5  1        claude-cloud  -              -                     -     -         -           -            missing-input  progress-missing\n"
+        "\n"
+        "rows: 5 = overdue 1 + within-budget 1 + unobserved 1 + uncalibrated 0 + unknown 0 + ended 1"
+        " + handed-over 0 + missing-input 1 + incompatible-input 0\n"
+        "inputs: 5 = bound 3 + missing-input 2 + incompatible-input 0\n"
+    )
+    report = json.loads(raw)
+    assert [
+        (row["ordinal"], row["runner"], row["boundary"], row["entered_at"], row["age"], row["visibility"],
+         row["budget_source"], row["status"], row["reason"])
+        for row in report["rows"]
+    ] == [
+        (1, "claude-cloud", "CHECKOUT_DONE", T0 + 220, 380.0, "visible", "shadow", "overdue",
+         "observed-wait-over-budget"),
+        (2, "claude-cloud", "DOCTOR_PASSED", T0 + 556, 44.0, "visible", "shadow", "within-budget",
+         "observed-wait-under-budget"),
+        (3, "claude-cloud", "CHECKOUT_DONE", T0 + 220, 380.0, "unobserved", None, "unobserved", "observer-gap"),
+        (4, "claude-cloud", "LAUNCH_CALLED", T0, None, None, None, "ended", "launch-refused"),
+        (5, "claude-cloud", None, None, None, None, None, "missing-input", "progress-missing"),
+    ]
+    counts = report["counts"]
+    assert counts["rows"] == sum(n for status, n in counts.items() if status != "rows") == 5
+    assert report["input_counts"] == {"rows": 5, "bound": 3, "missing-input": 2, "incompatible-input": 0}
+
+
+def snapshot_tree(root):
+    return {path: path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+def test_cli_no_side_effects_or_sensitive_output(tmp_path, capsys):
+    args = cli_fixture(tmp_path)
+    db_args = [*args]
+    db_args[db_args.index("--observations"):db_args.index("--observations") + 2] = [
+        "--db", str(write_db(tmp_path / "snapshot.db", [json.loads(line) for line in
+                                                       (tmp_path / "lanes.jsonl").read_text().splitlines()])),
+    ]
+    before = snapshot_tree(tmp_path)
+
+    outputs = [run_cli(capsys, [*a, *fmt]) for a in (args, db_args) for fmt in ([], ["--format", "json"])]
+
+    assert snapshot_tree(tmp_path) == before
+    assert outputs[0] == outputs[2] and outputs[1] == outputs[3]
+    for out in outputs:
+        assert not [leak for leak in ("lane-", "run-1", "abc", str(tmp_path), "Traceback") if leak in out]
+
+
+@pytest.mark.parametrize("change", ["policy", "lanes", "db", "snapshot"])
+def test_cli_errors_name_no_path_or_raw_error(tmp_path, capsys, change):
+    from scripts import qa_stage_watch
+
+    args = cli_fixture(tmp_path)
+    if change == "policy":
+        (tmp_path / "policy.json").write_text("{not json", encoding="utf-8")
+    elif change == "lanes":
+        (tmp_path / "lanes.jsonl").write_text("[1]", encoding="utf-8")
+    elif change == "db":
+        index = args.index("--observations")
+        args[index:index + 2] = ["--db", str(tmp_path / "absent.db")]
+    else:
+        args += ["--snapshot-at", "2026-12-10T12:00:01Z"]
+
+    with pytest.raises(SystemExit) as exit_info:
+        qa_stage_watch.main(args)
+
+    err = capsys.readouterr().err
+    assert exit_info.value.code == 2
+    assert str(tmp_path) not in err and "absent" not in err and "not json" not in err
+
+
+def test_lane_health_output_and_flags_unchanged(capsys):
+    from scripts import qa_lane_health
+
+    with pytest.raises(SystemExit):
+        qa_lane_health.main(["--help"])
+
+    flags = {word.strip(",") for word in capsys.readouterr().out.split() if word.startswith("--")}
+    assert {
+        "--project", "--since", "--until", "--observations", "--db", "--progress", "--recovery-cases", "--format",
+        "--slow-warning-seconds", "--launch-spacing-seconds", "--pool-breakdown",
+    } <= flags
+    assert not any(flag.startswith(("--policy", "--stale", "--snapshot")) for flag in flags)

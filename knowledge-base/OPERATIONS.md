@@ -80,6 +80,29 @@ unless the provider also has a readable scenario. Then the report shows
 Provider totals cannot identify which lane lost coverage. Check the counts before
 interpreting silence. With no records at all, measurement still reads `available`.
 
+To tell a long wait at one step from an observation outage, run the
+read-only [stage watch](../scripts/qa_stage_watch.py) on a frozen snapshot
+with an explicit experimental budget policy:
+
+```sh
+python3 scripts/qa_stage_watch.py --project maxharris1/factory \
+  --observations qa_lanes.jsonl --progress qa-progress/ \
+  --policy budgets.json --until 2026-12-10T12:00:00Z --stale-after-seconds 60
+```
+
+`budgets.json` names each budget, for example
+`{"name": "experimental", "version": 1, "entries": [{"project": "maxharris1/factory",
+"provider": "claude-cloud", "stage": ["CHECKOUT_DONE", "BOOT_STARTED"], "lane_role": "head",
+"stratum": "first", "shadow_seconds": 120}]}`. Each attempt gets one row: its
+ordinal, attempt, runner, last verified step, entry time, age, visibility,
+budget source, status and reason. `overdue` counts observed seconds only, so
+`unobserved` means the observer went blind, not that the lane stalled. Footers
+reconcile the row and input counts. Use `--db` for a SQLite snapshot and
+`--format json` for JSON. The [offline fixture](../tests/test_qa_stage_watch.py)
+`cli_fixture` builds overdue, unobserved, ended and missing rows from
+synthetic data. The command writes,
+retries, stops and alerts nothing.
+
 Use [QA architecture](../docs/architecture/qa.md), [the worker](../lib/qa_cloud.py)
 and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
 health check establishes liveness only. A diagnostic threshold grants no authority
