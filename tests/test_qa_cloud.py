@@ -77,7 +77,7 @@ from tests.test_qa_brief import _clone_without_remotes, _git, brief_block, free_
 from tests.test_qa_storage import _storage as _s3_storage
 from lib.poll_source import HTTPResult
 from lib.qa_storage import (
-    BUNDLE_NAME, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE,
+    BUNDLE_NAME, HEARTBEAT_ENTRIES, LIVE_DIR, RESULT_NAME, STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, UPLOAD_LAUNCH_ALLOWANCE,
     VERDICT_NAME, StorageError, StoredObject, UploadLink, lane_prefix, links_for_lane,
 )
 from lib.queue import QA_FALLBACK_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue, job_from_row
@@ -878,8 +878,10 @@ def test_lane_brief_carries_signed_links(tmp_path: Path) -> None:
         uploads = set(re.findall(rf"{re.escape(STORE)}/qa/[^?]+\?up=", lane.brief))
         checkpoints = {f"{LIVE_DIR}{sid}{ext}" for sid in brief_ids(lane.brief) for ext in (".png", ".json")}
         startup = {f"{STARTUP_DIR}{phase}.json" for phase in STARTUP_PHASES}
+        heartbeat = f"{LIVE_DIR}heartbeat/attempt-1.txt"
         assert uploads == {
-            f"{prefix}{name}?up=" for name in (RESULT_NAME, BUNDLE_NAME, VERDICT_NAME, *checkpoints, *startup)
+            f"{prefix}{name}?up="
+            for name in (RESULT_NAME, BUNDLE_NAME, VERDICT_NAME, heartbeat, *checkpoints, *startup)
         }
         downloads = re.findall(rf"{re.escape(STORE)}/packs/([^?]+)\?down={SIGNATURE}", lane.brief)
         assert sorted(downloads) == sorted(packs[n])
@@ -3255,7 +3257,11 @@ def test_launch_contract_carries_one_signed_attempt_from_checkout_to_bundle(
         _kill(pid)
 
     after = [key.removeprefix(lane.prefix) for key in lane.store.uploads if STARTUP_DIR not in key]
-    assert after == ["live/s-1.png", "live/s-1.json", VERDICT_NAME, RESULT_NAME, BUNDLE_NAME]
+    heartbeat = "live/heartbeat/attempt-1.txt"
+    assert (heartbeat in after) is (_backend() == "claude-cloud")
+    assert [key for key in after if key != heartbeat] == [
+        "live/s-1.png", "live/s-1.json", VERDICT_NAME, RESULT_NAME, BUNDLE_NAME
+    ]
     assert lane.store.refused == []
     assert verdict_checkpoint(lane.run_id, 1, lane.sha, storage=lab.storage, repo=REPO) is True
     lab.tick(2)
@@ -3362,7 +3368,7 @@ def test_launch_contract_refuses_readiness_from_an_unrelated_listener(
     )
     progress_text = progress_path.read_text()
     for text in (logs, progress_text):
-        for leaked in ('"refused"', '"outcome"', lane.sha, str(port), url, _CANARY, SIGNATURE):
+        for leaked in ('"refused"', '"phase"', lane.sha, str(port), url, _CANARY, SIGNATURE):
             assert leaked not in text
     assert_no_signed_link(lab)
 
@@ -3488,6 +3494,8 @@ def test_boot_refusal_is_distinguishable_from_silence_after_checkout(
             expected_stage = "boot-refused" if case == "refused" else "checkout-without-boot"
 
         row = lane.lane_row()
+        lab.worker.stream_activity()
+        lab.tick()
         lab.worker.stream_activity()
         progress_dir = lab.run.queue.path.parent / "qa-progress"
         attempt_key = qa_lane_progress.Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
@@ -15383,7 +15391,7 @@ def test_ordinary_timeout_restarts_with_unread_deadline_evidence(tmp_path: Path)
     lab.worker.tick()
 
     assert _deadline_events(lab) == ["result=unreadable; bundle=unreadable", "result=late +30s; bundle=late +30s"]
-    assert lab.storage.fetched == [prefix + VERDICT_NAME]
+    assert lab.storage.fetched == [prefix + VERDICT_NAME, prefix + "live/heartbeat/attempt-1.txt"]
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
     assert lab.header()["result"] == "BLOCKED"
 
@@ -17367,3 +17375,230 @@ def test_timeout_provider_state_carrying_identifiers_is_unknown(tmp_path: Path, 
     dumped = json.dumps([saved, lab.logs])
     assert "session_qa_1" not in dumped
     assert "claude.ai/code" not in dumped
+
+
+def _heartbeat_key(row: LaneRow) -> str:
+    return lane_prefix(REPO, row.run_id, row.lane_no) + LIVE_DIR + f"heartbeat/attempt-{row.attempt}.txt"
+
+
+def _heartbeat_body(row: LaneRow, *entries: str, attempt: int | None = None) -> bytes:
+    header = f"qa-heartbeat 1 {row.run_id} {row.lane_no} {row.attempt if attempt is None else attempt}\n"
+    return (header + "".join(f"{entry}\n" for entry in entries)).encode()
+
+
+def _heartbeat_lab(
+    tmp_path: Path, replay_root: Path, *, provider: str | None = None,
+) -> tuple[Lab, LaneRow, dict[str, bytes]]:
+    lab, row, receipts = _startup_lab(tmp_path, replay_root, "claude-cloud", private=True)
+    if provider is not None:
+        lab.fakes["claude-cloud"].provider_state = lambda agent_id: (provider, row.started_at + 60)
+    return lab, row, receipts
+
+
+def _time_out(lab: Lab, row: LaneRow) -> qa_lane_progress.LaneProgress:
+    _private_poll(lab, row.started_at + 5 * 60)
+    assert [item[3:5] for item in lab.lanes()][-1] == ("timed-out", "no-result-in-time")
+    return _saved_startup(lab, row)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_claude_cloud_lane_signs_a_heartbeat_link_for_its_attempt(tmp_path: Path, replay_root: Path) -> None:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root)
+
+    [lane] = lab.launched()
+
+    assert ("upload", _heartbeat_key(row), 5 * 60 + UPLOAD_LAUNCH_ALLOWANCE) in lab.storage.signed
+    assert _heartbeat_key(row).endswith("/live/heartbeat/attempt-1.txt")
+    assert f"qa-heartbeat 1 {row.run_id} {row.lane_no} 1" in lane.brief
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_heartbeat_upload_attempts_reach_lane_progress(tmp_path: Path, replay_root: Path) -> None:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root)
+    t = int(row.started_at)
+    lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(
+        row, f"{t + 5} started", f"{t + 6} checkout-start ok", f"{t + 9} checkout ok", f"{t + 12} boot network",
+        f"{t + 40} checkpoint server", f"{t + 50} bundle too-large", f"{t + 51} result ok",
+    )
+
+    _private_poll(lab, row.started_at + 60)
+    saved = _saved_startup(lab, row)
+
+    assert saved.heartbeat_at == t + 51
+    assert {target: (upload.at, upload.outcome) for target, upload in saved.uploads.items()} == {
+        "checkout-start": (t + 6, "ok"), "checkout": (t + 9, "ok"), "boot": (t + 12, "network"),
+        "checkpoint": (t + 40, "server"), "bundle": (t + 50, "too-large"), "result": (t + 51, "ok"),
+    }
+    assert "ready" not in saved.uploads and "doctor-passed" not in saved.uploads
+    assert saved.reached == Milestone.RUNNER_ACCEPTED
+    assert qa_lane_progress.start_class(saved) == "started-then-stalled"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("channel", ["missing", "fetch-fails", "oversized", "other-attempt"])
+def test_lost_heartbeat_channel_stays_unknown_without_inferring_non_start(
+    tmp_path: Path, replay_root: Path, channel: str,
+) -> None:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root)
+    t = int(row.started_at)
+    if channel == "fetch-fails":
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{t + 5} started")
+        fetch = lab.storage.fetch
+
+        def refuse(key: str, dest: Path, cap: int) -> bool:
+            if key == _heartbeat_key(row):
+                raise StorageError(STREAM_SECRET)
+            return fetch(key, dest, cap)
+
+        lab.storage.fetch = refuse
+    elif channel == "oversized":
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(
+            row, *(f"{t + n} boot network" for n in range(HEARTBEAT_ENTRIES + 1))
+        )
+    elif channel == "other-attempt":
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{t + 5} started", attempt=2)
+
+    saved = _time_out(lab, row)
+
+    assert (saved.heartbeat_at, dict(saved.uploads), saved.provider) == (None, {}, None)
+    assert qa_lane_progress.start_class(saved) == "start-unconfirmed"
+    assert STREAM_SECRET not in "\n".join(lab.logs)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case,provider,expected", [
+    ("heartbeat-then-lost", "not-started", "started-then-stalled"),
+    ("failed-first-upload", "not-started", "started-then-stalled"),
+    ("no-evidence", None, "start-unconfirmed"),
+    ("no-evidence-provider-running", "running", "start-unconfirmed"),
+    ("provider-confirms-non-start", "not-started", "never-started"),
+])
+def test_claude_cloud_start_class_from_heartbeat_and_provider(
+    tmp_path: Path, replay_root: Path, case: str, provider: str | None, expected: str,
+) -> None:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root, provider=provider)
+    t = int(row.started_at)
+    key = _heartbeat_key(row)
+    if case == "heartbeat-then-lost":
+        lab.storage.objects[key] = _heartbeat_body(row, f"{t + 5} started")
+        _private_poll(lab, row.started_at + 60)
+        del lab.storage.objects[key]
+    elif case == "failed-first-upload":
+        lab.storage.objects[key] = _heartbeat_body(row, f"{t + 5} started", f"{t + 6} checkout-start denied")
+
+    saved = _time_out(lab, row)
+
+    assert qa_lane_progress.start_class(saved) == expected
+    assert diagnose(saved).stage == "accepted-without-checkpoint"
+    if case in ("heartbeat-then-lost", "failed-first-upload"):
+        assert saved.provider == qa_lane_progress.ProviderState("not-started", row.started_at + 60)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("beat", [False, True], ids=["no-heartbeat", "heartbeat"])
+def test_heartbeat_does_not_change_a_lane_that_reached_a_checkpoint(
+    tmp_path: Path, replay_root: Path, beat: bool,
+) -> None:
+    from tests.test_qa_cloud_checkpoints import note
+
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root)
+    t = int(row.started_at)
+    lab.storage.objects[_first_live_key(row.runner, "s-1.json")] = note("s-1", "visible")
+    if beat:
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(
+            row, f"{t + 5} started", f"{t + 30} checkpoint ok", f"{t + 31} boot rejected")
+
+    _private_poll(lab, row.started_at + 60)
+    saved = _saved_startup(lab, row)
+
+    assert (saved.reached, diagnose(saved).stage) == (Milestone.CHECKPOINT, "checkpoint-without-bundle")
+    assert diagnose(saved).intervals == {
+        "launch→accept": 0.0, "accept→activity": "unknown:not-observable",
+        "activity→checkpoint": "unknown:not-observable", "checkpoint→bundle": "unknown:not-reached",
+        "checkout": "unknown:not-reported", "boot": "unknown:not-reported", "doctor": "unknown:not-reported",
+    }
+    assert qa_lane_progress.start_class(saved) == "started"
+    assert len(saved.uploads) == (2 if beat else 0)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_heartbeat_facts_survive_a_worker_restart(tmp_path: Path, replay_root: Path) -> None:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root)
+    t = int(row.started_at)
+    lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{t + 5} started", f"{t + 12} boot expired")
+    _private_poll(lab, row.started_at + 60)
+    del lab.storage.objects[_heartbeat_key(row)]
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    saved = _time_out(lab, row)
+
+    assert saved.heartbeat_at == t + 12
+    assert saved.uploads == {"boot": qa_lane_progress.Upload(t + 12, "expired")}
+    assert qa_lane_progress.start_class(saved) == "started-then-stalled"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("entry", [
+    "{t} boot https://bucket.example/qa/live/startup/boot.json?X-Amz-Signature=qa-canary-token",
+    "{t} /home/qa/.claude/sessions/session_qa_canary.json ok",
+    "{t} session_qa_canary started",
+    "{t} boot ok qa-canary-token",
+    "{t} result denied",
+])
+def test_heartbeat_identifiers_stay_out_of_progress_and_logs(tmp_path: Path, replay_root: Path, entry: str) -> None:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root)
+    t = int(row.started_at)
+    lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{t + 5} started", entry.format(t=t + 6))
+    fetch = lab.storage.fetch
+    leaked = "https://bucket.example/qa/live/heartbeat?X-Amz-Signature=qa-canary-token /home/qa session_qa_canary"
+
+    def leaky(key: str, dest: Path, cap: int) -> bool:
+        if key == _heartbeat_key(row) and lab.run.now[0] >= row.started_at + 5 * 60:
+            raise StorageError(leaked)
+        return fetch(key, dest, cap)
+
+    lab.storage.fetch = leaky
+    _private_poll(lab, row.started_at + 60)
+    saved = _time_out(lab, row)
+
+    progress_dir = Path(lab.worker.environ["ORCH_QA_PROGRESS_ROOT"])
+    dumped = "\n".join([*(path.read_text() for path in progress_dir.rglob("*.json")), *lab.logs])
+    for canary in ("bucket.example", "X-Amz-Signature", "qa-canary-token", "/home/qa", "session_qa_canary"):
+        assert canary not in dumped
+    if entry.endswith("result denied"):
+        assert saved.uploads == {"result": qa_lane_progress.Upload(t + 6, "denied")}
+    else:
+        assert (saved.heartbeat_at, dict(saved.uploads)) == (None, {})
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("case", ["lost-boot", "lost-after-checkout", "success"])
+def test_rendered_startup_upload_attempts_reach_lane_progress(
+    tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], case: str,
+) -> None:
+    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    url = f"http://127.0.0.1:{port}/"
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lane = attempt(_service_boot("finite", port, counter, pid), url, environ=env)
+    lost = {"lost-boot": {"boot"}, "lost-after-checkout": {"boot", "ready", "doctor-passed"}, "success": set()}[case]
+    lane.store.on_post = lambda key: 403 if any(key.endswith(f"/startup/{phase}.json") for phase in lost) else None
+    try:
+        lane.startup()
+        assert counter.read_text() == "booted\n"
+        lane.lab.tick()
+        lane.lab.worker.stream_activity()
+    finally:
+        _kill(pid)
+
+    saved = _saved_startup(lane.lab, lane.lane_row())
+
+    assert {target: upload.outcome for target, upload in saved.uploads.items()} == {
+        phase: "denied" if phase in lost else "ok"
+        for phase in ("checkout-start", "checkout", "boot", "ready", "doctor-passed")
+    }
+    assert saved.heartbeat_at is not None
+    assert qa_lane_progress.start_class(saved) == "started-then-stalled"
+    progress = "\n".join(path.read_text() for path in (lane.lab.run.queue.path.parent / "qa-progress").rglob("*.json"))
+    for leaked in (lane.store.url, STORE, SIGNATURE, str(tmp_path), _CANARY, "policy"):
+        assert leaked not in progress
