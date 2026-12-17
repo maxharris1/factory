@@ -763,7 +763,11 @@ def _format_brief_comparison(comparison: BriefComparison) -> str:
     def heading(name: str, items: Sequence[object]) -> str:
         return f"{name} ({len(items)}):" if items else f"{name} (0): none"
 
-    lines = [f"brief_comparison: {comparison.status}", heading("tag_changes", comparison.tag_changes)]
+    lines = [f"brief_comparison: {comparison.status}"]
+    if comparison.parent_labels:
+        lines.append(heading("parent_labels", comparison.parent_labels))
+        lines.extend(f"  - {child} is parent {parent}" for child, parent in comparison.parent_labels)
+    lines.append(heading("tag_changes", comparison.tag_changes))
     for edit in comparison.tag_changes:
         lines.append(
             f"  - {edit.criterion} {edit.kind} frozen=[{', '.join(edit.frozen_journeys)}] "

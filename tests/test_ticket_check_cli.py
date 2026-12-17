@@ -1338,3 +1338,59 @@ def test_existing_brief_reports_tag_changes_and_problems_without_prose(tmp_path:
         assert "brief_comparison: edited-tag\ntag_changes (1):" in removed.stdout
         assert "ac-2 qa-tag-removed frozen=[cli-scratch-db] proposed=[]" in removed.stdout
         assert f"problems (1):\n  - {problem}" in mismatch.stdout
+
+
+def test_existing_brief_compares_a_split_child_by_parent_labels_in_text_and_json(tmp_path: Path) -> None:
+    from lib.dispatcher import Comment
+    from lib.evidence.criteria import issue_criteria
+    from lib.evidence.scenarios import LiveScenarios, qa_scenarios
+
+    frozen = "Run the read-only CLI check and expect exactly two rows."
+    part = SplitPart(
+        "Preflight", ("ac-3: review: The CLI prints the preview and exits 0.", f"ac-6: qa(cli-scratch-db): {frozen}"),
+        80, (),
+    )
+    child = split_issue("6756", "https://example.test/plan", "77", 2, part, "low", (), (Journey("cli-scratch-db"),))[1]
+    args = ["check-ticket", "--repo", "maxharris1/factory", "--draft", "-"]
+    feeder = _run_orch([*args, "--handoffs", "--json"], stdin=child)
+    assert feeder.returncode == 0, feeder.stderr
+    brief_body = json.loads(feeder.stdout)["handoffs"]["brief"]
+    assert "- ac-2 [cli-scratch-db]: " + frozen in brief_body
+    brief = tmp_path / "brief.md"
+    brief.write_text(brief_body, encoding="utf-8")
+    args.extend(["--existing-brief", str(brief)])
+
+    def compare(draft: str) -> tuple[dict[str, object], str]:
+        as_json, as_text = _run_orch([*args, "--json"], stdin=draft), _run_orch(args, stdin=draft)
+        assert as_json.returncode == as_text.returncode == 0, as_json.stderr + as_text.stderr
+        return json.loads(as_json.stdout)["brief_comparison"], as_text.stdout
+
+    labels = "parent_labels (2):\n  - ac-1 is parent ac-3\n  - ac-2 is parent ac-6\n"
+    unchanged, text = compare(child)
+    assert (unchanged["status"], unchanged["parent_labels"]) == ("match", {"ac-1": "ac-3", "ac-2": "ac-6"})
+    assert "brief_comparison: match\n" + labels in text
+
+    amended = child.replace("exactly two rows", "exactly three rows")
+    drift, text = compare(amended)
+    active = qa_scenarios(Comment("1", "factory-app[bot]", brief_body, 1.0), issue_criteria(amended), ())
+    assert isinstance(active, LiveScenarios) and active.scenarios[0].passes == frozen
+    assert drift["status"] == "drift" and drift["problems"] == []
+    assert drift["pass_test_changes"] == [
+        {
+            "kind": "pass-test-stale", "scenario_id": "qa-1", "criterion": "ac-2", "lane": "regression",
+            "journeys": ["cli-scratch-db"], "frozen_pass_test": active.scenarios[0].passes,
+            "proposed_pass_test": "Run the read-only CLI check and expect exactly three rows.",
+        }
+    ]
+    assert "brief_comparison: drift\n" + labels in text
+    assert "qa-1 (ac-2) [regression: cli-scratch-db] pass-test-stale" in text
+    assert f"frozen_pass_test: {active.scenarios[0].passes}" in text
+    assert "proposed_pass_test: Run the read-only CLI check and expect exactly three rows." in text
+
+    edited, text = compare(child.replace("qa(cli-scratch-db):", "review:"))
+    assert (edited["status"], edited["edited_tag_criterion"]) == ("edited-tag", "ac-2")
+    assert edited["tag_changes"] == [
+        {"criterion": "ac-2", "kind": "qa-tag-removed", "frozen_journeys": ["cli-scratch-db"], "proposed_journeys": []}
+    ]
+    assert "brief_comparison: edited-tag\n" + labels in text
+    assert "ac-2 qa-tag-removed frozen=[cli-scratch-db] proposed=[]" in text
