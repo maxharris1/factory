@@ -1382,6 +1382,7 @@ def _qa_lanes_table(name: str) -> str:
             launch_called_at REAL,
             pack_keys TEXT,
             activity_polls INTEGER,
+            setup_failure TEXT,
             UNIQUE (run_id, slice, attempt)
         )
         """
@@ -1405,7 +1406,9 @@ def ensure_qa_lanes(connection: sqlite3.Connection) -> None:
             connection.execute("DROP TABLE qa_lanes")
             connection.execute("ALTER TABLE qa_lanes_next RENAME TO qa_lanes")
         connection.commit()
-    _add_missing_columns(connection, "qa_lanes", {"pack_keys": "TEXT", "activity_polls": "INTEGER"})
+    _add_missing_columns(connection, "qa_lanes", {
+        "pack_keys": "TEXT", "activity_polls": "INTEGER", "setup_failure": "TEXT",
+    })
     connection.execute(
         """
         CREATE INDEX IF NOT EXISTS qa_lanes_open ON qa_lanes (runner)
@@ -1422,10 +1425,13 @@ def ensure_qa_lanes(connection: sqlite3.Connection) -> None:
             runner TEXT NOT NULL,
             failures INTEGER NOT NULL,
             last_error TEXT NOT NULL,
+            setup_failure TEXT,
+            paused_until REAL,
             PRIMARY KEY (repo, runner)
         )
         """
     )
+    _add_missing_columns(connection, "qa_runner_failures", {"setup_failure": "TEXT", "paused_until": "REAL"})
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS qa_linear (
