@@ -243,6 +243,30 @@ def test_reuse_keeps_ignored_lane_outputs_and_switches_clean_revisions(tmp_path)
     assert len(lines(spec.worktree_dir / "launches")) == len(lines(spec.worktree_dir / "built" / "log")) == 4
 
 
+LOCAL_SETTINGS_BOOT = (
+    f"{shlex.quote(sys.executable)} -B -c \"import os, sys; sys.path.insert(0, ''); "
+    "os.path.exists('local_settings.py') or open('local_settings.py', 'w').write(\\\"VALUE = 'default'\\n\\\"); "
+    "import local_settings; open('launches', 'a').write(open('version').read() + ' ' + local_settings.VALUE + '\\n')\""
+)
+
+
+def test_edited_ignored_module_the_boot_created_is_blocked_on_reuse(tmp_path):
+    target = make_repo(tmp_path)
+    with FakeUploadCollector("run", 1, 1, target) as collector:
+        spec = StartupSpec.load(write_spec(tmp_path, target, collector.urls(), lane=dict(boot=LOCAL_SETTINGS_BOOT)))
+        assert run_candidate_startup(spec).status == "READY"
+        assert run_candidate_startup(spec).reused is True
+        assert lines(spec.worktree_dir / "launches") == ["target default"] * 2
+        ignored_module(spec.worktree_dir)
+        before, seen = source(spec.worktree_dir), len(collector.observed())
+        result = run_candidate_startup(spec)
+        assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "checkout")
+        assert "local_settings.py" in result.detail and result.posted == ("checkout-start",)
+        assert [r.phase for r in collector.observed()[seen:] if r.accepted] == ["checkout-start"]
+        assert source(spec.worktree_dir) == before
+        assert lines(spec.worktree_dir / "launches") == ["target default"] * 2
+
+
 @pytest.mark.parametrize("path", ["go", "built/__init__.py"])
 def test_switch_that_would_overwrite_ignored_local_file_is_blocked(tmp_path, path):
     target = make_repo(tmp_path)

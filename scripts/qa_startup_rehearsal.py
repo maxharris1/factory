@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -338,28 +339,34 @@ def _post_receipt(spec: StartupSpec, phase: str) -> bool:
         return False
 
 
-def _ignored(tree: Path, timeout: float) -> set[str]:
+def _ignored(tree: Path, timeout: float) -> dict[str, str]:
     result = subprocess.run(
         ["git", "ls-files", "-z", "--others", "--ignored", "--exclude-per-directory=.gitignore"], cwd=tree,
         stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="surrogateescape", timeout=timeout,
         check=True,
     )
-    return set(filter(None, result.stdout.split("\0")))
+    digests = {}
+    for name in filter(None, result.stdout.split("\0")):
+        path = tree / name
+        data = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes()
+        digests[name] = f"{'link' if path.is_symlink() else 'file'}:{hashlib.sha256(data).hexdigest()}"
+    return digests
 
 
-def _lane_outputs(spec: StartupSpec) -> set[str]:
+def _lane_outputs(spec: StartupSpec) -> dict[str, str]:
     try:
-        return set(json.loads((spec.startup_dir / LANE_OUTPUTS).read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        return set()
+        outputs = json.loads((spec.startup_dir / LANE_OUTPUTS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return outputs if isinstance(outputs, dict) else {}
 
 
 def _record_lane_outputs(spec: StartupSpec) -> None:
     record = spec.startup_dir / LANE_OUTPUTS
     record.unlink(missing_ok=True)
     try:
-        outputs = sorted(_ignored(spec.worktree_dir.resolve(), LANE_OUTPUTS_SECONDS))
-        record.write_text(json.dumps(outputs), encoding="utf-8")
+        outputs = _ignored(spec.worktree_dir.resolve(), LANE_OUTPUTS_SECONDS)
+        record.write_text(json.dumps(outputs, sort_keys=True), encoding="utf-8")
     except (OSError, ValueError, subprocess.SubprocessError):
         record.unlink(missing_ok=True)
 
@@ -391,8 +398,9 @@ def _checkout(run: _Run) -> bool:
         changed = _git(tree, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=no")
         extra = _git(tree, "ls-files", "--others", "--exclude-per-directory=.gitignore")
         outputs = _lane_outputs(spec)
+        ignored = _ignored(tree, _remaining(spec))
         dirty = [*hidden, *(line.split(maxsplit=1)[1] for line in changed.splitlines()), *extra.splitlines(),
-                 *sorted(_ignored(tree, _remaining(spec)) - outputs)]
+                 *sorted(name for name, digest in ignored.items() if outputs.get(name) != digest)]
         if dirty:
             raise ValueError(f"worktree has local changes, left untouched: {', '.join(dirty[:5])}")
         reused = _git(tree, "rev-parse", "HEAD") == sha and _git(tree, "branch", "--show-current") == ""
