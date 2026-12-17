@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -18,11 +19,15 @@ from urllib.request import urlopen
 
 import pytest
 
+from lib.brief import render_qa_brief
+from lib.factory_md import QaLane
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_storage import STARTUP_PHASES, STARTUP_RECEIPT_CAP
 from scripts.qa_startup_rehearsal import (
-    BOOT_WAIT_SECONDS, FakeUploadCollector, ObservedReceipt, StageCheck, StartupOutcome,
-    StartupSpec, compare_stages, main, run_candidate_startup,
+    BOOT_WAIT_SECONDS, CASES, CLOUD_RUNNERS, ArmResult, CaseParity, FakeUploadCollector,
+    ObservedReceipt, StageCheck, StartupOutcome, StartupSpec, anchor_facts,
+    build_comparison_report, compare_case, compare_stages, main,
+    render_candidate_brief, run_baseline, run_candidate_startup,
 )
 from tests.procs import alive as running
 
@@ -840,3 +845,175 @@ def test_lock_wait_uses_only_startup_budget(tmp_path):
         result = run_candidate_startup(replace(spec, deadline_epoch=budget_deadline(0.2)))
     assert (result.status, result.failure_class, result.stage) == ("BLOCKED", "setup", "reserve")
     assert not spec.worktree_dir.exists()
+
+
+def _brief_sections(brief: str) -> dict[str, str]:
+    return {part.split("\n", 1)[0]: part for part in brief.split("\n## ")[1:]}
+
+
+def _fenced_blocks(section: str) -> list[str]:
+    return [m.group(2) for m in re.finditer(r"\n(`{4,})\n(.*?)\n\1", section, re.S)]
+
+
+def _upload_s3_form(url: str, fields: dict[str, str], data: bytes) -> int:
+    target = urlsplit(url)
+    parts = [f'--test\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items()]
+    parts.append(b'--test\r\nContent-Disposition: form-data; name="file"; filename="receipt.json"\r\n'
+                 b"Content-Type: application/json\r\n\r\n" + data + b"\r\n--test--\r\n")
+    conn = HTTPConnection(target.hostname, target.port, timeout=5)
+    try:
+        conn.request("POST", target.path, b"".join(parts), {"Content-Type": "multipart/form-data; boundary=test"})
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("runner", CLOUD_RUNNERS)
+def test_candidate_brief_has_one_startup_invocation_and_explicit_setup_failure(runner):
+    facts = anchor_facts("https://uploads.rehearsal.invalid")
+    assert len(facts.scenarios) == 2 and {s.pack for s in facts.scenarios} == {"demo"}
+    assert "qa-dashboard-lane.py" in facts.lane_config.boot and len(facts.links.startup) == len(STARTUP_PHASES)
+
+    spec_path = Path("/tmp/qa-rehearsal/startup-spec.json")
+    parts = _brief_sections(render_candidate_brief(facts, runner, spec_path=spec_path, script="scripts/qa_startup_rehearsal.py"))
+    assert "Startup" in parts and not ({"Exact commit", "Boot", "Health check"} & set(parts))
+
+    startup = parts["Startup"]
+    assert _fenced_blocks(startup) == [f"python3 scripts/qa_startup_rehearsal.py startup --spec {spec_path}"]
+    assert all(tok not in startup for tok in ("conns()", "launch()", "curl -fsS"))
+    assert all(tok in startup for tok in ("BLOCKED failure_class=setup", "report `BLOCKED`", "inconclusive",
+                                          "recheck health after any scenario fails"))
+
+
+def test_candidate_keeps_verify_skill_doctor_before_scenarios():
+    spec_path = Path("/tmp/qa-rehearsal/startup-spec.json")
+    with_verify = render_candidate_brief(anchor_facts("https://uploads.rehearsal.invalid", verify="verify-live"),
+                                         "claude-cloud", spec_path=spec_path)
+    without_verify = render_candidate_brief(anchor_facts("https://uploads.rehearsal.invalid", verify=None),
+                                            "claude-cloud", spec_path=spec_path)
+    startup_with = _brief_sections(with_verify)["Startup"]
+    assert "verify skill `verify-live`" in startup_with and "separately from the startup command" in startup_with
+    assert with_verify.index("verify skill `verify-live`") < with_verify.index("## Scenarios are fixed")
+    startup_without = _brief_sections(without_verify)["Startup"]
+    assert "verify skill" not in startup_without and "its own doctor" not in startup_without
+
+
+def test_candidate_brief_is_identical_across_cloud_templates():
+    facts, spec_path = anchor_facts("https://uploads.rehearsal.invalid"), Path("/tmp/qa-rehearsal/startup-spec.json")
+    assert render_candidate_brief(facts, "claude-cloud", spec_path=spec_path) == render_candidate_brief(
+        facts, "cursor-cloud", spec_path=spec_path
+    )
+    assert render_qa_brief(facts, "claude-cloud") == render_qa_brief(facts, "cursor-cloud")
+
+
+def test_collector_routes_s3_form_posts_by_key():
+    receipt = dict(schema=1, run_id="qa-run-7", lane=1, attempt=1, commit=MISSING, phase="checkout", outcome="ok")
+    valid = json.dumps(receipt).encode().ljust(STARTUP_RECEIPT_CAP)
+    with FakeUploadCollector("qa-run-7", 1, 1, MISSING) as collector:
+        links = {item.phase: item.link for item in anchor_facts(collector.root, commit=MISSING).links.startup}
+        checkout_link = links["checkout"]
+        s3_url = checkout_link.url.replace("https://", "http://", 1)
+        assert _upload_s3_form(s3_url, checkout_link.fields, valid) == 204
+        assert _upload_s3_form(s3_url, checkout_link.fields, valid + b" ") == 400
+        assert _upload_s3_form(s3_url, checkout_link.fields, json.dumps(receipt | {"extra": 1}).encode()) == 400
+        assert _upload_s3_form(s3_url, {"key": "qa/cleffy/qa-run-7/lane-1/live/startup/unknown.json"}, valid) == 404
+        assert _upload_s3_form(s3_url, {"key": "qa/cleffy/qa-run-7/lane-1/result.json"}, valid) == 404
+        doctor_payload = json.dumps(dict(receipt, phase="doctor", outcome="passed")).encode()
+        assert _upload_s3_form(s3_url, links["doctor-passed"].fields, doctor_payload) == 204
+        assert upload(collector.urls()["boot"], json.dumps(dict(receipt, phase="boot", outcome="ok")).encode()) == 204
+        assert [r.phase for r in collector.observed() if r.accepted] == ["checkout", "doctor-passed", "boot"]
+        rejected = [r for r in collector.observed() if not r.accepted]
+        assert len(rejected) == 2 and all(r.phase == "checkout" for r in rejected)
+
+
+def test_baseline_executor_follows_rendered_recovery_prose(tmp_path):
+    target = make_repo(tmp_path)
+    recover_lane = QaLane("echo $$ >> launches", f"http://127.0.0.1:{free_port()}/", ("test -f healed",), "touch healed")
+    reboot_lane = QaLane("echo $$ >> launches", f"http://127.0.0.1:{free_port()}/", ("false",), None)
+    with_recover = anchor_facts("https://uploads.rehearsal.invalid", commit=target, lane_config=recover_lane)
+    without_recover = anchor_facts("https://uploads.rehearsal.invalid", commit=target, lane_config=reboot_lane)
+    health_recover = _brief_sections(render_qa_brief(with_recover, "claude-cloud"))["Health check"]
+    health_reboot = _brief_sections(render_qa_brief(without_recover, "claude-cloud"))["Health check"]
+
+    assert all(p in health_recover for p in (
+        "If the health check fails, run the recover command once:",
+        "Then recheck. If it still fails, stop and report `BLOCKED`",
+        "For the health check before the first scenario only, run this once when it passes, including after its one recovery:",
+        "Run this once on its first failure:",
+        "Never post either receipt again.",
+    ))
+    assert "factory.md names no recover command, so rerun the Boot block once." in health_reboot
+    assert "Then recheck. If it still fails, stop and report `BLOCKED`" in health_reboot
+
+    with FakeUploadCollector(with_recover.run_id, with_recover.lane, with_recover.attempt, target) as collector:
+        facts = anchor_facts(collector.root, commit=target, lane_config=recover_lane)
+        res = run_baseline(facts, "claude-cloud", tmp_path / "clone", tmp_path / "arm-recover", collector=collector)
+        assert res.ready and res.launches == 1 and res.head == target
+        assert res.accepted_phases == ("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed")
+
+    with FakeUploadCollector(without_recover.run_id, without_recover.lane, without_recover.attempt, target) as collector:
+        facts = anchor_facts(collector.root, commit=target, lane_config=reboot_lane)
+        res = run_baseline(facts, "claude-cloud", tmp_path / "clone", tmp_path / "arm-reboot", collector=collector)
+        assert not res.ready and res.launches == 2 and res.head == target
+        assert res.accepted_phases == ("checkout-start", "checkout", "boot", "ready", "doctor-failed")
+
+
+EXPECTED_CASES = (
+    "exact-revision", "long-running", "finite", "reuse",
+    "stranger", "doctor-recovers", "doctor-blocked", "missing-revision",
+)
+
+
+@pytest.mark.parametrize("case", EXPECTED_CASES)
+@pytest.mark.parametrize("runner", CLOUD_RUNNERS)
+def test_parity(case, runner):
+    assert tuple(CASES) == EXPECTED_CASES
+    parity = compare_case(case, runner)
+    assert parity.case == case and parity.runner == runner and parity.match and parity.diffs == ()
+
+    base, cand = parity.baseline, parity.candidate
+    assert (base.ready, base.head, base.accepted_phases, base.launches, base.stranger_alive) == (
+        cand.ready, cand.head, cand.accepted_phases, cand.launches, cand.stranger_alive,
+    )
+    if case in ("exact-revision", "long-running", "finite", "reuse"):
+        assert base.ready and base.head and len(base.head) == 40 and base.launches == 1
+        assert base.accepted_phases == FULL and cand.setup_line is None
+    elif case == "stranger":
+        assert not base.ready and base.launches == 0 and base.stranger_alive is True
+        assert base.accepted_phases == ("checkout-start", "checkout")
+        assert cand.setup_line and cand.setup_line.startswith("BLOCKED failure_class=setup stage=boot:")
+    elif case == "doctor-recovers":
+        assert base.ready and base.launches == 1 and cand.setup_line is None
+        assert base.accepted_phases == ("checkout-start", "checkout", "boot", "ready", "doctor-failed", "doctor-passed")
+    elif case == "doctor-blocked":
+        assert not base.ready and base.launches == 2
+        assert base.accepted_phases == ("checkout-start", "checkout", "boot", "ready", "doctor-failed")
+        assert cand.setup_line and cand.setup_line.startswith("BLOCKED failure_class=setup stage=doctor:")
+    elif case == "missing-revision":
+        assert not base.ready and base.head is None and base.launches == 0
+        assert base.accepted_phases == ("checkout-start",)
+        assert cand.setup_line and cand.setup_line.startswith("BLOCKED failure_class=setup stage=checkout:")
+
+
+def test_compare_cli_reports_recommendation_and_sizes(capsys):
+    assert main(["compare", "--cases", "exact-revision", "missing-revision"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["recommendation"] == "go" and report["diffs"] == []
+    assert len(report["parities"]) == 4 and all(item["match"] for item in report["parities"])
+
+    sizes = {entry["runner"]: entry for entry in report["sizes"]}
+    assert set(sizes) == set(CLOUD_RUNNERS)
+    claude, cursor = sizes["claude-cloud"], sizes["cursor-cloud"]
+    for key in ("baseline_startup_bytes", "candidate_startup_bytes", "baseline_startup_lines", "candidate_startup_lines"):
+        assert claude[key] == cursor[key]
+    assert claude["candidate_startup_bytes"] < claude["baseline_startup_bytes"]
+    assert claude["candidate_startup_lines"] < claude["baseline_startup_lines"]
+    assert any("pre-staged" in note.lower() for note in report["integration_concerns"])
+    assert any("s3" in note.lower() for note in report["integration_concerns"])
+    assert "no causal" in report["size_note"].lower() and "provider" in report["size_note"].lower()
+
+    divergent = CaseParity("reuse", "claude-cloud", ArmResult(True, MISSING, FULL, 1, None),
+                           ArmResult(True, MISSING, FULL, 2, None), ("launches: baseline=1 != candidate=2",))
+    no_go = build_comparison_report((divergent,), ())
+    assert no_go.recommendation == "no-go"
+    assert no_go.diffs == ({"case": "reuse", "runner": "claude-cloud", "diffs": ["launches: baseline=1 != candidate=2"]},)
