@@ -36,7 +36,7 @@ from lib.dispatch.helpers import (
     _stored_plan_mode,
 )
 from lib.dispatch.plan import gap_of
-from lib.dispatch.qa import RECOVERY_MARKER, QaCoordinator
+from lib.dispatch.qa import RECOVERY_MARKER, HoldView, QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import CIResult, Comment, DeviceChecks, TrackedTicket
 from lib.handoff import HEAD_SHA, HandoffError, parse_comment
@@ -60,7 +60,6 @@ from lib.ticket_memory import TicketMemory
 
 if TYPE_CHECKING:
     from lib.dispatch.holds import HoldCoordinator
-    from lib.hold import HoldDecision
 
 RetryStep = Literal["replay", "ci-fix", "base-update", "plan", "build", "update"]
 
@@ -1219,8 +1218,8 @@ class RetryCoordinator:
         ticket = self.port._fresh_issue(ticket)
         memory = self._recall_memory(ticket)
         recovery = RECOVERY_MARKER in parse_comment(comment.body).body
-        decision = (
-            self.port.holds.decision(ticket, ticket.current_head)
+        view = (
+            self.port.holds.recovery_view(ticket, ticket.current_head, comment.author)
             if recovery and ticket.current_head is not None
             else None
         )
@@ -1232,7 +1231,7 @@ class RetryCoordinator:
                 comment,
                 prior_attempts=prior_attempts,
                 memory=memory,
-                recovery=(fields, decision) if recovery else None,
+                recovery=(fields, view) if recovery else None,
             )
             connection.commit()
         if state is not None:
@@ -1247,7 +1246,7 @@ class RetryCoordinator:
         *,
         prior_attempts: Sequence[RetryAttempt] | None = None,
         memory: TicketMemory | None = None,
-        recovery: tuple[Mapping[str, str], HoldDecision | None] | None = None,
+        recovery: tuple[Mapping[str, str], HoldView | None] | None = None,
     ) -> tuple[str, str | None]:
         key = (ticket.repo.lower(), ticket.ticket_id)
         row = connection.execute(
@@ -1303,9 +1302,9 @@ class RetryCoordinator:
             elif _harness_job_active(connection, key):
                 outcome, job, state = "rejected-retry-job-active", None, None
             else:
-                fields, decision = recovery
+                fields, view = recovery
                 outcome, job, state = self.port.qa.recover_primary_in_transaction(
-                    connection, ticket, comment, fields, row, decision
+                    connection, ticket, comment, fields, row, view
                 )
             return record_retry(connection, ticket, comment, None, job, outcome, at=now), state
         lost = None if stopped_by_approver else self._lose_stranded_job(connection, key, now)

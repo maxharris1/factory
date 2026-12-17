@@ -11,17 +11,18 @@ import pytest
 from lib import qa_cloud
 from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.qa import NOT_QA_REASON, EnvFailed, Running, _carried, _live_from_detail, _not_live_payload
-from lib.dispatcher import Comment, Dispatcher
+from lib.dispatcher import CIResult, Comment, Dispatcher
 from lib.evidence.scenarios import LiveScenarios, NotLive
 from lib.factory_md import HoldConfig, QaAllocation, QaRunner
 from lib.handoff import parse_comment
 from lib.qa_lane_progress import Attempt, LaunchFailureClass, ProgressRecorder
-from lib.qa_runners import UsageLimit
+from lib.qa_cloud import BACKOFF_SECONDS
+from lib.qa_runners import RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import _workspace_refusal
 from lib.queue import SQLiteJobQueue, job_from_row
 from lib.update_check import HeadDiff
 from tests.qa_support import APPROVALS, HEAD_A, HEAD_B, HEAD_C, TRUSTED, Harness, approve_evidence_check, qa_config, qa_report, ready, scenarios, verdict
-from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab, _ready_thread, doctor_failed, drifted, with_verify
+from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab, _ready_thread, _set_backoff, doctor_failed, drifted, with_verify
 from tests.test_qa_heads import ISSUE, QA_BRIEF
 from tests.test_dispatcher import FakeGrokDelivery
 from tests.test_qa_hold_wake import _rerun_qa, approve, held, wakes
@@ -1172,7 +1173,7 @@ def test_diagnosis_rejects_corrupt_artifacts_on_a_failed_scenario(tmp_path: Path
     assert "after-screenshot.png" in diagnosis["observed_result"]
 
 
-def _refused_hold(tmp_path: Path) -> tuple[Lab, str]:
+def _refused_hold(tmp_path: Path, *, outage: bool = False) -> tuple[Lab, str]:
     lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="report")
     run = lab.run
     base = run.thread.base
@@ -1194,6 +1195,11 @@ def _refused_hold(tmp_path: Path) -> tuple[Lab, str]:
     run.finish("codex", "v1")
     run.post("v1", verdict(HEAD_A, "APPROVE"))
     run.poll()
+    if outage:
+        _set_backoff(lab, "cursor-cloud")
+        lab.fakes["claude-cloud"].launch_errors.insert(0, RunnerOutage("claude --cloud launch timed out"))
+        lab.tick()
+        run.now[0] += BACKOFF_SECONDS + 1
     lab.tick(3)
     [(comment_id, (_, body))] = lab.posted.items()
     run.post(comment_id, body)
@@ -1258,8 +1264,9 @@ def test_primary_recovery_after_workspace_refusal_queues_one_cursor_run(tmp_path
     _, recovered = run.qa_jobs()
     assert (recovered["state"], recovered["runner"], recovered["arm"]) == ("queued", "cursor-cloud", "primary")
     assert "assignment" not in recovered
-    for key in ("head", "scope", "scenarios", "live", "base_commit", "visual_gaps"):
+    for key in ("head", "scope", "scenarios", "live", "visual_gaps"):
         assert recovered.get(key) == failed.get(key), key
+    assert [(recovered["base_commit"],)] == run.rows("SELECT base_commit FROM qa_lanes WHERE run_id = ?", failed_run)
     assert run.rows("SELECT attempt, runner, state, result, reason FROM qa_runs ORDER BY rowid") == [
         (1, "claude-cloud", "cancelled", "BLOCKED", "rerun-qa:primary-recovery"),
         (2, "cursor-cloud", "queued", None, None),
@@ -1329,3 +1336,121 @@ def test_primary_recovery_refuses_stale_head_and_possible_submission(
     run.poll()
     assert _outcome(run, "rr-1") == "queued-rerun-qa"
     assert run.qa_jobs()[-1]["runner"] == "claude-cloud"
+
+
+def _with_factory(run: Harness, **changes) -> None:
+    run.thread.base = replace(run.thread.base, factory=replace(run.thread.base.factory, **changes))
+
+
+@pytest.mark.parametrize("case,outcome", [
+    ("approver-changed", "rejected-recovery-author"),
+    ("label-added", "rejected-recovery-hold-changed"),
+    ("hold-gone", "rejected-recovery-not-held"),
+    ("label-seen", "queued-primary-recovery"),
+])
+def test_primary_recovery_checks_the_current_hold(tmp_path: Path, case: str, outcome: str) -> None:
+    lab, failed_run = _refused_hold(tmp_path)
+    run = lab.run
+    factory = run.thread.base.factory
+    if case == "approver-changed":
+        run.thread.ci[HEAD_A] = CIResult("pending")
+        _with_factory(run, hold=replace(factory.hold, approver="other-approver"))
+    elif case == "hold-gone":
+        run.thread.ci[HEAD_A] = CIResult("pending")
+        _with_factory(run, hold=None, qa=replace(factory.qa, visual_hold=False))
+    elif case == "label-seen":
+        run.thread.base = replace(run.thread.base, labels=("factory:hold",))
+        run.poll()
+    runs = run.rows("SELECT * FROM qa_runs")
+
+    run.post("rc-1", _recover(HEAD_A, failed_run))
+    if case == "label-added":
+        run.thread.base = replace(run.thread.base, labels=("factory:hold",))
+    run.poll()
+
+    assert _outcome(run, "rc-1") == outcome
+    if outcome != "queued-primary-recovery":
+        assert len(run.qa_jobs()) == 1
+        assert run.rows("SELECT * FROM qa_runs") == runs
+    else:
+        assert run.qa_jobs()[-1]["runner"] == "cursor-cloud"
+
+
+def test_primary_recovery_refuses_a_requeued_launch(tmp_path: Path) -> None:
+    lab, failed_run = _refused_hold(tmp_path, outage=True)
+    run = lab.run
+    [(job_id,)] = run.rows("SELECT job_id FROM qa_runs WHERE run_id = ?", failed_run)
+    assert run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job_id) == [
+        ("claude-cloud:RunnerOutage",)
+    ]
+    assert _progress(lab, failed_run).launch_failure == LaunchFailureClass.WORKSPACE_REFUSED
+
+    run.post("rc-1", _recover(HEAD_A, failed_run))
+    run.poll()
+
+    assert _outcome(run, "rc-1") == "rejected-recovery-not-refused"
+    assert len(run.qa_jobs()) == 1
+
+
+def test_primary_recovery_requires_the_refusal_reason(tmp_path: Path) -> None:
+    lab, failed_run = _refused_hold(tmp_path)
+    run = lab.run
+    with run.queue.connect() as connection:
+        connection.execute(
+            "UPDATE qa_lanes SET reason = 'launch-failed:RunnerOutage' WHERE run_id = ?", (failed_run,)
+        )
+        connection.commit()
+
+    run.post("rc-1", _recover(HEAD_A, failed_run))
+    run.poll()
+
+    assert _outcome(run, "rc-1") == "rejected-recovery-not-refused"
+    assert len(run.qa_jobs()) == 1
+
+
+@pytest.mark.parametrize("edit", [
+    lambda body: body.replace(
+        "**Re-run QA on current primary**", "Do not **Re-run QA on current primary** today."
+    ),
+    lambda body: body + "<!-- qa-run -->\n",
+])
+def test_primary_recovery_requires_an_unambiguous_command(tmp_path: Path, edit) -> None:
+    lab, failed_run = _refused_hold(tmp_path)
+    run = lab.run
+
+    run.post("rc-1", edit(_recover(HEAD_A, failed_run)))
+    run.poll()
+
+    assert _outcome(run, "rc-1") == "rejected-recovery-malformed"
+    assert len(run.qa_jobs()) == 1
+
+
+def test_primary_recovery_keeps_the_failed_lane_base(tmp_path: Path) -> None:
+    lab, failed_run = _refused_hold(tmp_path)
+    run = lab.run
+    assert "base_commit" not in run.qa_jobs()[0]
+    assert run.rows("SELECT base_commit FROM qa_lanes") == [("d" * 40,)]
+    run.thread.base = replace(run.thread.base, pr_base_sha="e" * 40)
+
+    run.post("rc-1", _recover(HEAD_A, failed_run))
+    run.poll()
+    lab.tick(3)
+
+    assert _outcome(run, "rc-1") == "queued-primary-recovery"
+    assert run.qa_jobs()[-1]["base_commit"] == "d" * 40
+    assert run.rows("SELECT DISTINCT base_commit FROM qa_lanes") == [("d" * 40,)]
+
+
+def test_primary_recovery_requires_a_shared_environment(tmp_path: Path) -> None:
+    lab, failed_run = _refused_hold(tmp_path)
+    run = lab.run
+    qa = run.thread.base.factory.qa
+    _with_factory(run, qa=replace(qa, runners=(replace(qa.runners[0], environment="other"), qa.runners[1])))
+
+    run.post("rc-1", _recover(HEAD_A, failed_run))
+    run.poll()
+    lab.tick(3)
+
+    assert _outcome(run, "rc-1") == "rejected-recovery-ineligible"
+    assert len(run.qa_jobs()) == 1
+    assert lab.fakes["cursor-cloud"].launched == []

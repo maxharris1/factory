@@ -58,6 +58,8 @@ RECOVERY_MARKER = "**Re-run QA on current primary**"
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _CLOUD_PAIR = frozenset({"claude-cloud", "cursor-cloud"})
 _QA_RUN = re.compile(r"^\s*<!--\s*qa-run\s+([A-Za-z0-9._:-]+)\s*-->\s*$", re.MULTILINE)
+_QA_RUN_MENTION = re.compile(r"<!--\s*qa-run\b")
+_REFUSED_LAUNCH = "launch-failed:LaunchFailed"
 _TAGGED = re.compile(r"^\s*(?:[-*+]\s+)?(\[(blocking|drift)\].*?)\s*$")
 _EVIDENCE = re.compile(r"^\s*(?:[-*+]\s+)?Evidence:\s*(\S+)", re.MULTILINE)
 _TARGET = re.compile(r"\btarget ([A-Za-z0-9][\w-]*)/([A-Za-z0-9][\w-]*)")
@@ -84,6 +86,14 @@ NOT_QA_REASON = "not tagged qa: (verified outside live QA)"
 _NOT_LIVE_MAX_ENTRIES = 20
 _NOT_LIVE_MAX_CRITERION = 32
 _NOT_LIVE_MAX_REASON = 200
+
+
+@dataclass(frozen=True)
+class HoldView:
+    approver: str
+    author_allowed: bool
+    decision: HoldDecision
+    rewritten_at: float | None
 
 
 @dataclass(frozen=True)
@@ -1614,7 +1624,7 @@ class QaCoordinator:
         comment: Comment,
         fields: Mapping[str, str],
         row: sqlite3.Row,
-        decision: HoldDecision | None,
+        view: HoldView | None,
     ) -> tuple[str, Job | None, str | None]:
         qa = ticket.factory.qa
         body = parse_comment(comment.body).body
@@ -1622,12 +1632,16 @@ class QaCoordinator:
         bound = fields.get("head") or ""
         if (
             body.count(RECOVERY_MARKER) != 1
+            or RECOVERY_MARKER not in (line.strip() for line in body.splitlines())
             or "**Re-run QA**" in body
             or len(run_ids) != 1
+            or len(_QA_RUN_MENTION.findall(body)) != 1
             or not _FULL_SHA.fullmatch(bound)
             or qa is None
         ):
             return "rejected-recovery-malformed", None, None
+        if view is None:
+            return "rejected-recovery-not-held", None, None
         key = (ticket.repo.lower(), ticket.ticket_id)
         hold = connection.execute(
             "SELECT head, approver, reasons FROM ship_holds WHERE repo = ? AND ticket_id = ?", key
@@ -1635,16 +1649,18 @@ class QaCoordinator:
         if (
             (fields.get("from"), fields.get("role")) != ("approver", "approver")
             or hold is None
-            or comment.author.casefold() != str(hold["approver"]).casefold()
+            or not view.author_allowed
         ):
             return "rejected-recovery-author", None, None
         if bound != ticket.current_head or bound != hold["head"]:
             return "rejected-recovery-stale-head", None, None
+        decision = view.decision
         if (
-            decision is None
-            or not decision.blocks
+            not decision.blocks
             or decision.unread is not None
             or ",".join(decision.reasons) != hold["reasons"]
+            or view.approver != hold["approver"]
+            or (view.rewritten_at is not None and view.rewritten_at >= comment.created_at)
         ):
             return "rejected-recovery-hold-changed", None, None
         head_rows = connection.execute(
@@ -1667,7 +1683,11 @@ class QaCoordinator:
         if (refusal := self._recovery_evidence(connection, failed)) is not None:
             return refusal, None, None
         detail = json.loads(job_detail.load_row(connection, failed["job_id"], failed["detail"]))
+        lane_bases = connection.execute(
+            "SELECT DISTINCT base_commit FROM qa_lanes WHERE run_id = ?", (failed["run_id"],)
+        ).fetchall()
         runner = qa.runners[0].name
+        environments = {item.name: item.environment for item in qa.runners}
         if (
             qa.allocation is not None
             or qa.shootout
@@ -1677,6 +1697,8 @@ class QaCoordinator:
             or {item.name for item in qa.runners} != _CLOUD_PAIR
             or len(qa.runners) != 2
             or runner == failed["runner"]
+            or environments[runner] != environments[failed["runner"]]
+            or len(lane_bases) != 1
         ):
             return "rejected-recovery-ineligible", None, None
         connection.execute(
@@ -1699,7 +1721,9 @@ class QaCoordinator:
             _live_from_detail(detail),
             attempt=int(failed["attempt"]) + 1,
             dedupe_key=f"qa-recover:{_scope(ticket.repo, ticket.ticket_id)}:{failed['run_id']}",
-            base_commit=_preserved_base_commit(detail, ticket, bound),
+            base_commit=_preserved_base_commit(
+                {**detail, "base_commit": detail.get("base_commit") or lane_bases[0]["base_commit"]}, ticket, bound
+            ),
             targets=targets,
             visual_gaps=visual_gaps,
         )
@@ -1713,8 +1737,16 @@ class QaCoordinator:
             or failed["scope"] == "none"
         ):
             return "rejected-recovery-not-refused"
+        if connection.execute(
+            "SELECT 1 FROM job_events WHERE job_id = ? AND event IN ('qa-requeued', 'qa-runner-moved')",
+            (failed["job_id"],),
+        ).fetchone():
+            return "rejected-recovery-not-refused"
         lanes = connection.execute(
-            "SELECT lane_id, attempt, runner, state, reason, agent_id, agent_url FROM qa_lanes WHERE run_id = ?",
+            """
+            SELECT lane_id, attempt, runner, state, reason, agent_id, agent_url
+            FROM qa_lanes WHERE run_id = ?
+            """,
             (failed["run_id"],),
         ).fetchall()
         if not lanes:
@@ -1724,7 +1756,7 @@ class QaCoordinator:
             if (
                 lane["runner"] != failed["runner"]
                 or lane["state"] != "gap"
-                or not str(lane["reason"] or "").startswith("launch-failed:")
+                or lane["reason"] != _REFUSED_LAUNCH
                 or lane["agent_id"]
                 or lane["agent_url"]
             ):
