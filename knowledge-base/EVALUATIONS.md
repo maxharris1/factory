@@ -73,6 +73,18 @@ boot decision reads `none` / `none`. On restart, an earlier start can appear in
 and `dropped` counts cover individual uploads, including checkout-start and
 repeated posts. See the [loopback comparisons](../tests/test_qa_startup_rehearsal.py).
 
+## Did startup run setup from the tested revision?
+
+The offline `untrusted-revision` control puts a decoy lane and setup scripts
+in the target commit. Each writes a canary outside both worktrees. If either
+arm creates it, the comparison returns `no-go` even when all receipts match.
+The [control tests](../tests/test_qa_startup_rehearsal.py) run the decoys
+directly after checking both cloud templates.
+
+For report text, [validate_report_hygiene](../scripts/qa_startup_rehearsal.py)
+returns the sorted categories of suspected leaks. An empty tuple means no
+pattern matched. The check leaves the text unchanged.
+
 ## What does one startup command save?
 
 The [offline comparison](../scripts/qa_startup_rehearsal.py) counts each fenced
