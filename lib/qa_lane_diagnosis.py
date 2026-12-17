@@ -37,16 +37,23 @@ from lib.qa_lane_progress import (
     LaunchFailureClass,
     Milestone,
     ObserverState,
+    ProviderState,
+    StartClass,
     StopReply,
     StopReplyClass,
+    Upload,
     diagnose,
+    last_evidence_at,
     parse_observer_field,
+    parse_start_facts,
     parse_stop_reply_fields,
+    start_class,
 )
 from lib.qa_recovery import Action, QaFailure, recommend
 
 _ProgressEntry = tuple[Attempt, dict[Milestone, float], bool | None, ObserverState | None, StopReply | None]
 _PoolOutcome = tuple[str, str | None, bool]
+_StartFacts = tuple[float | None, dict[str, Upload], ProviderState | None]
 
 STAGES: tuple[str, ...] = (
     "no-runner-response",
@@ -244,6 +251,14 @@ class AttemptStopReply:
 
 
 @dataclass(frozen=True)
+class AttemptStart:
+    attempt: int | None
+    stage: str
+    start_class: StartClass
+    last_evidence_at: str | None
+
+
+@dataclass(frozen=True)
 class LaunchFailureBreakdown:
     total: int
     by_phase: dict[str, int]
@@ -274,6 +289,7 @@ class RunnerDiagnosis:
     stop_reply_counts: dict[str, int]
     attempt_stop_replies: tuple[AttemptStopReply, ...]
     launch_failures: LaunchFailureBreakdown
+    attempt_starts: tuple[AttemptStart, ...]
 
 
 @dataclass(frozen=True)
@@ -581,10 +597,12 @@ def _progress_variants(
     dict[tuple[str, str], list[_ProgressEntry]],
     dict[tuple[str, str], str | None],
     dict[tuple[str, str], LaunchFailureClass],
+    dict[tuple[str, str], _StartFacts | None],
 ]:
     variants: dict[tuple[str, str], list[_ProgressEntry]] = {}
     members: dict[tuple[str, str], str | None] = {}
     failures: dict[tuple[str, str], LaunchFailureClass] = {}
+    starts: dict[tuple[str, str], _StartFacts | None] = {}
     for raw in progress_records:
         parsed = _parse_progress_record(raw)
         if parsed is None:
@@ -595,6 +613,12 @@ def _progress_variants(
         failure = LaunchFailureClass(tag) if tag is not None else LaunchFailureClass.UNKNOWN
         if failures.setdefault(key, failure) != failure:
             failures[key] = LaunchFailureClass.UNKNOWN
+        facts = (
+            (raw.heartbeat_at, dict(raw.uploads), raw.provider) if isinstance(raw, LaneProgress)
+            else parse_start_facts(raw)
+        )
+        if starts.setdefault(key, facts) != facts:
+            starts[key] = None
         if pool_breakdown and attempt.runner == "claude-cloud":
             value = raw.pool_member if isinstance(raw, LaneProgress) else raw.get("pool_member")
             label = value if isinstance(value, str) and POOL_MEMBER.fullmatch(value) else None
@@ -603,7 +627,7 @@ def _progress_variants(
         seen = variants.setdefault(key, [])
         if parsed not in seen:
             seen.append(parsed)
-    return variants, members, failures
+    return variants, members, failures, starts
 
 
 def _agreed_progress(
@@ -669,6 +693,25 @@ def _progress_before_cutoff(
         activity_observable=observable,
         observer=observer,
         stop=visible_stop,
+    )
+
+
+def _attempt_start(
+    stage: str, progress: LaneProgress | None, facts: _StartFacts | None, until: float,
+) -> AttemptStart:
+    if progress is None:
+        return AttemptStart(None, stage, "start-unconfirmed", None)
+    if facts is not None:
+        heartbeat_at, uploads, provider = facts
+        progress = replace(
+            progress,
+            heartbeat_at=heartbeat_at if heartbeat_at is not None and heartbeat_at < until else None,
+            uploads={target: upload for target, upload in uploads.items() if upload.at < until},
+            provider=provider if provider is not None and provider.observed_at < until else None,
+        )
+    evidence = last_evidence_at(progress)
+    return AttemptStart(
+        progress.attempt.attempt, stage, start_class(progress), None if evidence is None else _iso_utc_epoch(evidence),
     )
 
 
@@ -1682,7 +1725,9 @@ def build_diagnosis(
             lanes.setdefault(attempt.lane, []).append(attempt)
 
     reconciliation = _reconcile(census, lanes)
-    progress_variants, members, failures = _progress_variants(progress_records, pool_breakdown=pool_breakdown)
+    progress_variants, members, failures, starts = _progress_variants(
+        progress_records, pool_breakdown=pool_breakdown,
+    )
     progress_index = _agreed_progress(progress_variants, at=math.nextafter(stop_epoch, -math.inf))
     observable_runners = frozenset(activity_observable_runners)
 
@@ -1725,6 +1770,7 @@ def build_diagnosis(
         stop_reply_counts: Counter[str] = Counter()
         failure_counts: Counter[LaunchFailureClass] = Counter()
         attempt_stop_replies: list[AttemptStopReply] = []
+        attempt_starts: list[AttemptStart] = []
 
         for attempt in attempts:
             outcomes[attempt.outcome] += 1
@@ -1792,6 +1838,9 @@ def build_diagnosis(
                 )
             )
 
+            attempt_starts.append(
+                _attempt_start(stage, progress, starts.get((attempt.id, attempt.runner)), stop_epoch)
+            )
             stage_counts[stage] += 1
             if duration is not None and attempt.outcome in _LOST_OUTCOMES:
                 stage_lost[stage] += duration
@@ -1872,6 +1921,7 @@ def build_diagnosis(
                     ),
                 )
             ),
+            attempt_starts=tuple(attempt_starts),
         )
 
     overall_intervals = {
@@ -2236,6 +2286,11 @@ def render_text(report: LaneDiagnosisReport) -> str:
                 f"    stop reply: attempt={attempt_label} class={entry.reply_class} "
                 f"observed_at={observed_label} stage={entry.stage} outcome={entry.outcome}"
             )
+        for start in runner.attempt_starts:
+            lines.append(
+                f"    start: attempt={'?' if start.attempt is None else start.attempt} class={start.start_class} "
+                f"last_evidence_at={start.last_evidence_at or 'unknown'} stage={start.stage}"
+            )
         lines.append(f"    attempt duration: {_fmt_dist(runner.attempt_duration)}")
         lines.append(f"    time to first evidence: {_fmt_dist(runner.time_to_first_evidence)}")
         lines.append(
@@ -2412,6 +2467,7 @@ def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
                 "launch_failures": asdict(r.launch_failures),
                 "stop_reply_counts": dict(r.stop_reply_counts),
                 "attempt_stop_replies": [asdict(entry) for entry in r.attempt_stop_replies],
+                "attempt_starts": [asdict(entry) for entry in r.attempt_starts],
             }
             for name, r in report.runners.items()
         },
