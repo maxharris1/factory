@@ -1474,6 +1474,9 @@ def test_report_counts_invariant_breach_as_no_go_and_divergence_as_finding():
     }
     assert {d["reason"] for d in report.divergences} == {CASES["interrupted-restart"].divergence}
     assert report.to_dict()["divergences"] == list(report.divergences)
+    assert rehearsal.redacted_report((report, report))["divergences"] == [
+        {key: d[key] for key in ("case", "runner", "attr", "reason")} for d in report.divergences
+    ]
 
     breaches = {
         "duplicate service": replace(orphan, live_services=2),
@@ -1503,7 +1506,7 @@ def test_report_counts_invariant_breach_as_no_go_and_divergence_as_finding():
     assert any(d.startswith("launches: baseline=2 != candidate=1") for d in no_go.diffs[0]["diffs"])
 
 
-@pytest.mark.parametrize("category,sample", [
+LEAK_SAMPLES = [
     ("url", "https://uploads.rehearsal.invalid/receipt/boot"),
     ("url", "10.0.0.7:8080"),
     ("path", "/tmp/qa-startup/spec.json"),
@@ -1535,7 +1538,10 @@ def test_report_counts_invariant_breach_as_no_go_and_divergence_as_finding():
     ("pid", "pgid=31337"),
     ("pid", "PID: 123"),
     ("private", "qa@example.invalid"),
-])
+]
+
+
+@pytest.mark.parametrize("category,sample", LEAK_SAMPLES)
 def test_report_hygiene_refuses_each_leak(category, sample):
     assert rehearsal.validate_report_hygiene(sample) == (category,)
 
@@ -1549,7 +1555,7 @@ def test_report_hygiene_accepts_trusted_report_text():
     head = "0123456789abcdef" * 2 + "01234567"
     digest = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
     for text in (
-        *reasons, rehearsal._SIZE_NOTE, *rehearsal._INTEGRATION_CONCERNS,
+        *reasons, rehearsal._SIZE_NOTE, *rehearsal._INTEGRATION_CONCERNS, json.dumps(RISKS, default=asdict),
         head, digest, f"head={head} sha256={digest}",
     ):
         assert rehearsal.validate_report_hygiene(text) == ()
@@ -1748,3 +1754,104 @@ def test_compare_cli_handles_tmpdir_with_space(tmp_path):
         assert item["baseline"]["launches"] == 1 and item["baseline"]["accepted_phases"] == list(FULL)
     assert list(tmp_path.iterdir()) == [spaced_tmp]
     assert list(spaced_tmp.iterdir()) == []
+
+
+def run_report(fmt, tmpdir):
+    env = {**os.environ, "TMPDIR": str(tmpdir)}
+    env.pop("ORCH_DB", None)
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "run", "--format", fmt, "--trials", "2", "--cases", "finite", "untrusted-revision"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert rehearsal.validate_report_hygiene(proc.stdout) == ()
+    assert str(tmpdir) not in proc.stdout and not re.search(r"[0-9a-f]{40}", proc.stdout)
+    assert not list(tmpdir.iterdir())
+    return proc.stdout
+
+
+def test_run_cli_json_report_is_redacted_and_deterministic(tmp_path):
+    reports = [json.loads(run_report("json", tmp_path)) for _ in range(2)]
+    for report in reports:
+        assert report["recommendation"] == "go"
+        assert report["cases"] == [
+            {"case": case, "runner": runner, "parity": True, "trials": [{"match": True, "differing": []}] * 2}
+            for case in ("finite", "untrusted-revision") for runner in CLOUD_RUNNERS
+        ]
+        assert [row["runner"] for row in report["agent_facing"]] == list(CLOUD_RUNNERS)
+        for row in report["agent_facing"]:
+            assert row["candidate_startup_actions"] == 1 < row["baseline_startup_actions"]
+            assert row["candidate_startup_bytes"] < row["baseline_startup_bytes"]
+        assert [row["runner"] for row in report["delivery"]] == list(CLOUD_RUNNERS)
+        for row in report["delivery"]:
+            assert len(row["modes"]) == 4
+            for mode in row["modes"]:
+                assert mode["total_bytes"] == mode["prompt_bytes"] + mode["staged_bytes"]
+        timing = report.pop("timing")
+        assert timing["baseline"]["n"] == timing["candidate"]["n"] == 8
+        assert report["risks"] == [asdict(risk) for risk in RISKS]
+    assert reports[0] == reports[1]
+
+
+def test_run_cli_text_format_passes_hygiene(tmp_path):
+    spaced = tmp_path / "tmp with space"
+    spaced.mkdir()
+    outputs = [run_report("text", spaced).splitlines() for _ in range(2)]
+    lines = outputs[0]
+    assert "recommendation: go" in lines
+    assert sum(line.startswith("case: ") for line in lines) == 4
+    assert sum(line.startswith("trial: ") for line in lines) == 8
+    assert sum(line.startswith("timing: ") and "n=8" in line for line in lines) == 2
+    assert sum(line.startswith("risk: ") for line in lines) == len(RISKS)
+    assert any("candidate_startup_actions=1" in line for line in lines)
+    assert any("total_bytes=" in line for line in lines)
+    first, second = [[line for line in output if not line.startswith("timing: ")] for output in outputs]
+    assert first == second
+
+
+@pytest.fixture
+def finite_trial(monkeypatch):
+    arm = ArmResult(True, MISSING, FULL, 1, None, stages=match_stages(), startup_seconds=(0.5,))
+    row = CaseParity("finite", "claude-cloud", arm, arm, ())
+    monkeypatch.setattr(rehearsal, "measure_sizes", lambda runners: ())
+    monkeypatch.setattr(rehearsal, "compare_case", lambda case, runner: row)
+    return row
+
+
+@pytest.mark.parametrize("failed", [0, 1])
+def test_run_exits_1_on_parity_failure_in_any_trial(monkeypatch, capsys, finite_trial, failed):
+    candidate = replace(finite_trial.candidate, launches=2, setup_line="unexpected /tmp/detail pid 4242")
+    diffs = _parity_diffs(finite_trial.baseline, candidate, case=CASES["finite"])
+    rows = [finite_trial, finite_trial]
+    rows[failed] = replace(finite_trial, candidate=candidate, diffs=(*diffs, "unrecognized detail: hidden"))
+    monkeypatch.setattr(rehearsal, "compare_case", lambda case, runner: rows.pop(0))
+    assert main(["run", "--trials", "2", "--cases", "finite", "--runners", "claude-cloud"]) == 1
+    out = capsys.readouterr().out
+    assert rehearsal.validate_report_hygiene(out) == ()
+    assert all(s not in out for s in ("baseline=1", "candidate=2", "unexpected", "unrecognized", "hidden", MISSING))
+    report = json.loads(out)
+    assert report["recommendation"] == "no-go"
+    case, = report["cases"]
+    assert not case["parity"]
+    assert case["trials"][1 - failed] == {"match": True, "differing": []}
+    failure = case["trials"][failed]
+    assert not failure["match"]
+    assert set(failure["differing"]) == {"launches", "candidate.launches", "setup_line", "other"}
+
+
+@pytest.mark.parametrize("fmt", ["json", "text"])
+@pytest.mark.parametrize("category,sample", LEAK_SAMPLES)
+def test_run_exits_2_and_prints_nothing_when_report_would_leak(monkeypatch, capsys, finite_trial, fmt, category, sample):
+    monkeypatch.setattr(rehearsal, "_SIZE_NOTE", sample)
+    assert main(["run", "--format", fmt, "--cases", "finite", "--runners", "claude-cloud"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"report withheld: hygiene {category}\n"
+
+
+def test_run_withholds_even_a_no_go_report(monkeypatch, capsys, finite_trial):
+    failure = replace(finite_trial, diffs=("untrusted: setup ran",))
+    monkeypatch.setattr(rehearsal, "compare_case", lambda case, runner: failure)
+    monkeypatch.setattr(rehearsal, "_SIZE_NOTE", "pid 42 /tmp/detail")
+    assert main(["run", "--cases", "finite", "--runners", "claude-cloud"]) == 2
+    assert capsys.readouterr() == ("", "report withheld: hygiene path, pid\n")

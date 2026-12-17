@@ -100,6 +100,15 @@ standard deviation. The [rehearsal tests](../tests/test_qa_startup_rehearsal.py)
 check that timing leaves parity unchanged. A passing comparison alone cannot
 establish delivery feasibility or provider reliability.
 
+Run `scripts/qa_startup_rehearsal.py run --trials 2 --cases finite untrusted-revision`
+for a redacted JSON report across both templates. Add `--format text` for the
+same results in plain text. The report pools timing across trials and measures
+delivery sizes once. Every trial must pass for `go` (exit 0). A mismatch yields
+`no-go` (exit 1) and lists only the differing attributes. If the hygiene check
+flags a value or the rendered report, the command withholds stdout and reports
+only the categories on stderr (exit 2). See the
+[CLI tests](../tests/test_qa_startup_rehearsal.py).
+
 ## Could a failed Claude launch already be running?
 
 [Private lane diagnosis](../lib/qa_lane_diagnosis.py) counts each resolved
