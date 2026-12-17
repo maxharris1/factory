@@ -1598,8 +1598,6 @@ _TRIAL = qa_provider_trial.build_manifest()
 _TRIAL_REPO, _TRIAL_ISSUE = _TRIAL.assignment.ticket.split("#", 1)
 _DECISIONS = {"verified": ("PASS", "verified"), "failed": ("FAIL", "product-defect"), "inconclusive": (None, "setup-failure")}
 
-# Stand-in for the Neon Low client: it follows the blinded brief with real headless Chromium and
-# reports only what it observed. It never sees the harness's grading inputs.
 _REHEARSAL_CLIENT = r'''
 import json, os, re, sys, time, urllib.error, urllib.request
 from pathlib import Path
