@@ -3976,6 +3976,8 @@ def test_observation_payload_allowlist(tmp_path: Path) -> None:
     stored = json.loads(path.read_text(encoding="utf-8"))
     assert set(stored) == qa_lane_progress.OBSERVATION_KEYS | {"final"}
     assert all(set(gap) == qa_lane_progress.OBSERVATION_GAP_KEYS for gap in stored["gaps"])
+    assert stored["quiet"]
+    assert all(set(item) == qa_lane_progress.OBSERVATION_QUIET_KEYS for item in stored["quiet"])
     assert set(stored["counts"]) == qa_lane_progress.OBSERVATION_COUNT_KEYS
     assert set(stored["final"]) == qa_lane_progress.OBSERVATION_FINAL_KEYS
     assert [gap["closed_at"] for gap in stored["gaps"]] == [95.0, None]
@@ -4008,6 +4010,234 @@ def test_observation_payload_allowlist(tmp_path: Path) -> None:
         loaded = recorder.load_observation(attempt)
         assert loaded.gaps == () and loaded.final is None
 
+
+def _fold_healthy(record: qa_lane_progress.ObservationRecord, times: list[float]) -> qa_lane_progress.ObservationRecord:
+    for now in times:
+        record = qa_lane_progress.fold_read(record, now, _HEALTHY["listed-empty"])
+    return record
+
+
+def test_twin_cadences_fold_to_different_records() -> None:
+    Quiet = qa_lane_progress.Quiet
+    t = 1000.0
+    steady = _fold_healthy(_fresh_observation(), [t + s for s in (30, 60, 90, 120, 150, 180, 210)])
+    burst = _fold_healthy(_fresh_observation(), [t + s for s in (30, 35, 40, 45, 50, 60, 210)])
+
+    assert steady != burst
+    assert steady.quiet == tuple(Quiet(t + a, t + a + 30) for a in (30, 60, 90, 120, 150, 180))
+    assert burst.quiet == (
+        Quiet(t + 30, t + 35), Quiet(t + 35, t + 40), Quiet(t + 40, t + 45),
+        Quiet(t + 45, t + 50), Quiet(t + 50, t + 60), Quiet(t + 60, t + 210),
+    )
+    assert steady.first_read_at == burst.first_read_at == t + 30
+    assert steady.quiet_floor == burst.quiet_floor == 0.0
+
+    fold = qa_lane_progress.fold_read
+    mixed = fold(_fresh_observation(), t + 30, _HEALTHY["receipt"])
+    mixed = fold(mixed, t + 60, _FAILURES["poll-missed"])
+    assert mixed.quiet == (Quiet(t + 30, t + 60),)
+    assert mixed.gaps[-1].opened_at == t + 60
+    mixed = fold(mixed, t + 90, _HEALTHY["rejected"])
+    assert mixed.quiet == (Quiet(t + 30, t + 60),)
+    mixed = fold(mixed, t + 120, _HEALTHY["listed-empty"])
+    assert mixed.quiet == (Quiet(t + 30, t + 60), Quiet(t + 90, t + 120))
+
+    first_failed = fold(_fresh_observation(), t + 10, _FAILURES["list-failed"])
+    assert first_failed.first_read_at == t + 10 and first_failed.quiet == ()
+
+    in_order = _fold_healthy(_fresh_observation(), [t + s for s in range(0, 421, 20)])
+    late = _fold_healthy(in_order, [t + 100, t + 250, t + 400])
+    assert late.quiet == in_order.quiet and in_order.quiet[-1] == Quiet(t + 400, t + 420)
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_quiet_intervals_survive_a_recorder_restart_per_attempt(tmp_path: Path, runner: str) -> None:
+    attempt = _attempt(runner=runner)
+    sibling = _attempt(runner=runner, lane_id="lane-2")
+    retry = _attempt(runner=runner, attempt=2)
+    reads = [
+        (30.0, _HEALTHY["listed-empty"]),
+        (60.0, _HEALTHY["receipt"]),
+        (180.0, _FAILURES["poll-missed"]),
+        (210.0, _HEALTHY["listed-empty"]),
+        (215.0, _HEALTHY["rejected"]),
+        (400.0, _HEALTHY["listed-empty"]),
+    ]
+    expected = _fresh_observation(attempt)
+    for now, read in reads:
+        expected = qa_lane_progress.fold_read(expected, now, read)
+    assert expected.quiet == (
+        qa_lane_progress.Quiet(30.0, 60.0), qa_lane_progress.Quiet(60.0, 180.0),
+        qa_lane_progress.Quiet(210.0, 215.0), qa_lane_progress.Quiet(215.0, 400.0),
+    )
+
+    def history() -> tuple[object, object, object]:
+        record = ProgressRecorder(tmp_path).load_observation(attempt)
+        return record.quiet, record.first_read_at, record.quiet_floor
+
+    neighbours = [
+        lambda r, now: r.fold_observation(sibling, now + 1, _HEALTHY["listed-empty"]),
+        lambda r, now: r.fold_observation(retry, now + 2, _FAILURES["list-failed"]),
+        lambda r, now: r.fold_observation(retry, now + 3, _HEALTHY["receipt"]),
+        lambda r, now: r.record_heartbeat_read(attempt, now + 4, "valid"),
+        lambda r, now: r.record_heartbeat_offer(attempt, "requested"),
+        lambda r, now: r.record(attempt, Milestone.CHECKOUT_DONE, now + 5),
+    ]
+    for now, read in reads:
+        ProgressRecorder(tmp_path).fold_observation(attempt, now, read)
+        for neighbour in neighbours:
+            before = history()
+            neighbour(ProgressRecorder(tmp_path), now)
+            assert history() == before
+
+    loaded = ProgressRecorder(tmp_path).load_observation(attempt)
+    assert (loaded.quiet, loaded.first_read_at, loaded.quiet_floor) == (
+        expected.quiet, expected.first_read_at, expected.quiet_floor,
+    )
+    assert loaded.gaps == expected.gaps
+    assert ProgressRecorder(tmp_path).load_observation(sibling).quiet != expected.quiet
+    assert ProgressRecorder(tmp_path).load_observation(retry).quiet != expected.quiet
+
+
+def _observation_bytes(record: qa_lane_progress.ObservationRecord) -> int:
+    return len(json.dumps(qa_lane_progress._serialize_observation(record)))
+
+
+def test_quiet_history_is_bounded_and_floors_evictions() -> None:
+    cap = qa_lane_progress.MAX_QUIET
+    cadences = [1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 4.0, 7.0]
+    times = [100_000.0, 105_000.0]
+    for index in range(10_000 - len(times)):
+        times.append(times[-1] + cadences[(index * 5) % len(cadences)])
+
+    record = _fresh_observation()
+    sizes = {}
+    for count, now in enumerate(times, start=1):
+        record = qa_lane_progress.fold_read(record, now, _HEALTHY["listed-empty"])
+        assert len(record.quiet) <= cap
+        if count in (100, 10_000):
+            sizes[count] = _observation_bytes(record)
+
+    intervals = [(end - start, index, start, end) for index, (start, end) in enumerate(zip(times, times[1:]))]
+    ranked = sorted(intervals)
+    kept, evicted = ranked[-cap:], ranked[:-cap]
+    assert record.quiet == tuple(
+        qa_lane_progress.Quiet(start, end) for _, _, start, end in sorted(kept, key=lambda item: item[1])
+    )
+    assert record.quiet_floor == max(length for length, *_ in evicted) == 13.0
+    assert qa_lane_progress.Quiet(100_000.0, 105_000.0) in record.quiet
+    assert all(item.ended_at - item.started_at >= record.quiet_floor for item in record.quiet)
+    assert sizes[10_000] <= sizes[100] + 8
+
+    with_failures = _fresh_observation()
+    for index, now in enumerate(times[:500]):
+        read = _FAILURES["fetch-failed"] if index % 7 == 3 else _HEALTHY["receipt"]
+        with_failures = qa_lane_progress.fold_read(with_failures, now, read)
+    assert len(with_failures.quiet) == cap and len(with_failures.gaps) == qa_lane_progress.MAX_GAPS
+
+
+def _legacy_payload(tmp_path: Path, attempt: Attempt) -> dict[str, Any]:
+    recorder = ProgressRecorder(tmp_path)
+    for now, read in [(30.0, _HEALTHY["listed-empty"]), (60.0, _FAILURES["list-failed"]), (90.0, _HEALTHY["receipt"])]:
+        recorder.fold_observation(attempt, now, read)
+    stored = json.loads(_observation_file(tmp_path, attempt).read_text(encoding="utf-8"))
+    assert stored["schema"] == 2
+    for key in ("first_read_at", "quiet", "quiet_floor"):
+        del stored[key]
+    stored["schema"] = 1
+    return stored
+
+
+def test_schema_1_observation_still_reads_with_cadence_not_recorded(tmp_path: Path) -> None:
+    logs: list[str] = []
+    attempt = _attempt()
+    path = _observation_file(tmp_path, attempt)
+    legacy = _legacy_payload(tmp_path, attempt)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    recorder = ProgressRecorder(tmp_path, log=logs.append)
+    loaded = recorder.load_observation(attempt)
+    assert loaded.gaps == (qa_lane_progress.Gap(60.0, "list-failed", 1, 90.0, "receipt"),)
+    assert dict(loaded.counts) == {"listed-empty": 1, "list-failed": 1, "receipt": 1}
+    assert (loaded.first_gap_at, loaded.last_healthy_at) == (60.0, 90.0)
+    assert loaded.quiet == loaded.first_read_at == "unknown:not-recorded"
+    assert loaded.quiet_floor == 0.0
+
+    folded = recorder.fold_observation(attempt, 120.0, _HEALTHY["listed-empty"])
+    assert folded.quiet == folded.first_read_at == "unknown:not-recorded"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["schema"] == 2 and stored["quiet"] == stored["first_read_at"] == "unknown:not-recorded"
+    assert ProgressRecorder(tmp_path).load_observation(attempt) == folded
+    assert logs == []
+
+    path.write_text(json.dumps(dict(legacy, quiet=[], first_read_at=30.0, quiet_floor=0.0)), encoding="utf-8")
+    rejected = recorder.load_observation(attempt)
+    assert rejected.gaps == () and rejected.quiet == "unknown:not-recorded"
+    assert logs == ["qa progress: ignoring invalid observation for lane-1 attempt 1"]
+
+    unavailable = _attempt(lane_id="lane-unavailable")
+    recorder.mark_unavailable(unavailable)
+    record = recorder.fold_observation(unavailable, 30.0, _HEALTHY["listed-empty"])
+    record = recorder.fold_observation(unavailable, 60.0, _HEALTHY["listed-empty"])
+    assert record.quiet == record.first_read_at == "unknown:not-recorded"
+
+
+_CANARY = 987654.125
+
+
+def _quiet_entries(*pairs: tuple[float, float]) -> list[dict[str, float]]:
+    return [{"started_at": start, "ended_at": end} for start, end in pairs]
+
+
+_INVALID_QUIET: dict[str, Any] = {
+    "out-of-order": lambda raw: raw.__setitem__(
+        "quiet", _quiet_entries((_CANARY + 10, _CANARY + 20), (_CANARY, _CANARY + 5))
+    ),
+    "overlapping": lambda raw: raw.__setitem__(
+        "quiet", _quiet_entries((_CANARY, _CANARY + 10), (_CANARY + 5, _CANARY + 15))
+    ),
+    "negative-length": lambda raw: raw.__setitem__("quiet", _quiet_entries((_CANARY + 10, _CANARY))),
+    "zero-length": lambda raw: raw.__setitem__("quiet", _quiet_entries((_CANARY, _CANARY))),
+    "over-cap": lambda raw: raw.__setitem__(
+        "quiet", _quiet_entries(*((_CANARY + i, _CANARY + i + 1) for i in range(qa_lane_progress.MAX_QUIET + 1)))
+    ),
+    "extra-key": lambda raw: raw["quiet"][0].__setitem__("note", f"canary-{_CANARY}"),
+    "missing-key": lambda raw: raw.__setitem__("quiet", [{"started_at": _CANARY}]),
+    "not-a-list": lambda raw: raw.__setitem__("quiet", f"canary-{_CANARY}"),
+    "negative-floor": lambda raw: raw.__setitem__("quiet_floor", -_CANARY),
+    "floor-without-full-list": lambda raw: raw.__setitem__("quiet_floor", _CANARY),
+    "first-read-text": lambda raw: raw.__setitem__("first_read_at", f"canary-{_CANARY}"),
+}
+
+
+@pytest.mark.parametrize("case", [*sorted(_INVALID_QUIET), "truncated"])
+def test_invalid_quiet_history_is_rejected_without_echoing_it(tmp_path: Path, case: str) -> None:
+    logs: list[str] = []
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path, log=logs.append)
+    for now in (30.0, 60.0, 90.0):
+        recorder.fold_observation(attempt, now, _HEALTHY["listed-empty"])
+    path = _observation_file(tmp_path, attempt)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert len(raw["quiet"]) == 2
+    if case == "truncated":
+        raw["quiet"][0]["started_at"] = _CANARY
+        raw["quiet"][0]["ended_at"] = _CANARY + 30
+        text = json.dumps(raw)
+        text = text[: text.index(str(_CANARY)) + len(str(_CANARY))]
+    else:
+        _INVALID_QUIET[case](raw)
+        text = json.dumps(raw)
+    assert str(_CANARY) in text
+    path.write_text(text, encoding="utf-8")
+
+    loaded = recorder.load_observation(attempt)
+    assert loaded == qa_lane_progress.ObservationRecord(
+        attempt, first_gap_at="unknown:not-recorded", first_read_at="unknown:not-recorded",
+        quiet="unknown:not-recorded",
+    )
+    assert logs == ["qa progress: ignoring invalid observation for lane-1 attempt 1"]
+    assert not any(str(_CANARY) in line or "canary" in line for line in logs)
 
 @pytest.mark.parametrize("unavailable", [False, True])
 def test_observation_invisible_to_progress_readers(tmp_path: Path, unavailable: bool) -> None:

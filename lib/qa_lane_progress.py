@@ -6,7 +6,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from enum import IntEnum, StrEnum
 from pathlib import Path
@@ -676,11 +676,12 @@ FinalOutcome = Literal[
 FirstGapAt = float | Literal["unknown:not-recorded"] | None
 
 MAX_GAPS = 8
+MAX_QUIET = 8
 COUNT_CAP = 9999
 POLL_MISSED: Literal["poll-missed"] = "poll-missed"
 _NOT_RECORDED: Literal["unknown:not-recorded"] = "unknown:not-recorded"
 
-OBSERVATION_KEYS: frozenset[str] = frozenset({
+_OBSERVATION_KEYS_V1: frozenset[str] = frozenset({
     "schema",
     "lane_id",
     "run_id",
@@ -692,6 +693,8 @@ OBSERVATION_KEYS: frozenset[str] = frozenset({
     "counts",
     "last_healthy_at",
 })
+OBSERVATION_KEYS: frozenset[str] = _OBSERVATION_KEYS_V1 | {"first_read_at", "quiet", "quiet_floor"}
+OBSERVATION_QUIET_KEYS: frozenset[str] = frozenset({"started_at", "ended_at"})
 OBSERVATION_GAP_KEYS: frozenset[str] = frozenset({"opened_at", "cause", "misses", "closed_at", "closed_by"})
 OBSERVATION_COUNT_KEYS: frozenset[str] = frozenset(get_args(GapCause) + get_args(HealthyRead))
 OBSERVATION_FINAL_KEYS: frozenset[str] = frozenset({"at", "outcome"})
@@ -759,6 +762,25 @@ class Gap:
 
 
 @dataclass(frozen=True)
+class Quiet:
+    started_at: float
+    ended_at: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "started_at", _finite_float(self.started_at))
+        object.__setattr__(self, "ended_at", _finite_float(self.ended_at))
+        if self.ended_at <= self.started_at:
+            raise ValueError("quiet interval must have positive length")
+
+    @property
+    def length(self) -> float:
+        return self.ended_at - self.started_at
+
+
+QuietHistory = tuple[Quiet, ...] | Literal["unknown:not-recorded"]
+
+
+@dataclass(frozen=True)
 class FinalProbe:
     at: float
     outcome: FinalOutcome
@@ -778,10 +800,25 @@ class ObservationRecord:
     counts: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
     last_healthy_at: float | None = None
     final: FinalProbe | None = None
+    first_read_at: FirstGapAt = None
+    quiet: QuietHistory = ()
+    quiet_floor: float = 0.0
 
     def __post_init__(self) -> None:
         if self.first_gap_at != _NOT_RECORDED:
             object.__setattr__(self, "first_gap_at", _optional_float(self.first_gap_at))
+        if self.first_read_at != _NOT_RECORDED:
+            object.__setattr__(self, "first_read_at", _optional_float(self.first_read_at))
+        if self.quiet != _NOT_RECORDED:
+            object.__setattr__(self, "quiet", _valid_quiet(self.quiet))
+        floor = _finite_float(self.quiet_floor)
+        if floor < 0 or (floor > 0 and (
+            self.quiet == _NOT_RECORDED
+            or len(self.quiet) != MAX_QUIET
+            or any(item.length < floor for item in self.quiet)
+        )):
+            raise ValueError("invalid quiet floor")
+        object.__setattr__(self, "quiet_floor", floor)
         object.__setattr__(self, "last_healthy_at", _optional_float(self.last_healthy_at))
         gaps = tuple(self.gaps)
         if len(gaps) > MAX_GAPS or not all(isinstance(gap, Gap) for gap in gaps):
@@ -798,6 +835,30 @@ class ObservationRecord:
         object.__setattr__(self, "counts", MappingProxyType(counts))
         if self.final is not None and not isinstance(self.final, FinalProbe):
             raise ValueError("invalid final probe")
+
+
+def _valid_quiet(value: Iterable[Quiet]) -> tuple[Quiet, ...]:
+    quiet = tuple(value)
+    if len(quiet) > MAX_QUIET or not all(isinstance(item, Quiet) for item in quiet):
+        raise ValueError("invalid quiet intervals")
+    if any(later.started_at < earlier.ended_at for earlier, later in zip(quiet, quiet[1:])):
+        raise ValueError("quiet intervals must be sorted and disjoint")
+    return quiet
+
+
+def _with_quiet(record: ObservationRecord, now: float) -> tuple[QuietHistory, float]:
+    quiet, floor = record.quiet, record.quiet_floor
+    gap_open = bool(record.gaps) and record.gaps[-1].closed_at is None
+    if quiet == _NOT_RECORDED or gap_open or record.last_healthy_at is None:
+        return quiet, floor
+    start = max(record.last_healthy_at, quiet[-1].ended_at) if quiet else record.last_healthy_at
+    if now <= start:
+        return quiet, floor
+    kept = [*quiet, Quiet(start, now)]
+    if len(kept) > MAX_QUIET:
+        shortest = min(range(len(kept)), key=lambda index: kept[index].length)
+        floor = max(floor, kept.pop(shortest).length)
+    return tuple(kept), floor
 
 
 def _classify(read: ReadTally | Literal["poll-missed"]) -> GapCause | HealthyRead:
@@ -833,6 +894,13 @@ def fold_read(
     counts = dict(record.counts)
     for key, value in _event_counts(read, kind).items():
         counts[key] = min(COUNT_CAP, counts.get(key, 0) + value)
+    quiet, quiet_floor = _with_quiet(record, now)
+    record = replace(
+        record,
+        first_read_at=now if record.first_read_at is None else record.first_read_at,
+        quiet=quiet,
+        quiet_floor=quiet_floor,
+    )
     gaps = list(record.gaps)
     open_gap = gaps[-1] if gaps and gaps[-1].closed_at is None else None
 
@@ -864,7 +932,7 @@ def with_final(record: ObservationRecord, at: float, outcome: FinalOutcome) -> O
 
 def _serialize_observation(record: ObservationRecord) -> dict[str, object]:
     payload: dict[str, object] = {
-        "schema": 1,
+        "schema": 2,
         "lane_id": record.attempt.lane_id,
         "run_id": record.attempt.run_id,
         "attempt": record.attempt.attempt,
@@ -874,6 +942,9 @@ def _serialize_observation(record: ObservationRecord) -> dict[str, object]:
         "gaps_dropped": record.gaps_dropped,
         "counts": dict(record.counts),
         "last_healthy_at": record.last_healthy_at,
+        "first_read_at": record.first_read_at,
+        "quiet": record.quiet if record.quiet == _NOT_RECORDED else [asdict(item) for item in record.quiet],
+        "quiet_floor": record.quiet_floor,
     }
     if record.final is not None:
         payload["final"] = asdict(record.final)
@@ -881,10 +952,12 @@ def _serialize_observation(record: ObservationRecord) -> dict[str, object]:
 
 
 def _parse_observation(raw: object, attempt: Attempt) -> ObservationRecord:
-    if not isinstance(raw, dict) or set(raw) - {"final"} != OBSERVATION_KEYS:
+    if not isinstance(raw, dict):
+        raise ValueError("observation is not an object")
+    keys = set(raw) - {"final"}
+    schema = raw.get("schema")
+    if type(schema) is not int or (schema, keys) not in ((1, _OBSERVATION_KEYS_V1), (2, OBSERVATION_KEYS)):
         raise ValueError("observation keys do not match allowlist")
-    if type(raw["schema"]) is not int or raw["schema"] != 1:
-        raise ValueError("unsupported observation schema")
     if (
         raw["lane_id"] != attempt.lane_id
         or raw["run_id"] != attempt.run_id
@@ -903,7 +976,20 @@ def _parse_observation(raw: object, attempt: Attempt) -> ObservationRecord:
         counts=raw["counts"],
         last_healthy_at=raw["last_healthy_at"],
         final=FinalProbe(**raw["final"]) if "final" in raw else None,
+        first_read_at=_NOT_RECORDED if schema == 1 else raw["first_read_at"],
+        quiet=_NOT_RECORDED if schema == 1 else _parse_quiet(raw["quiet"]),
+        quiet_floor=0.0 if schema == 1 else raw["quiet_floor"],
     )
+
+
+def _parse_quiet(raw: object) -> QuietHistory:
+    if raw == _NOT_RECORDED:
+        return _NOT_RECORDED
+    if not isinstance(raw, list) or not all(
+        isinstance(item, dict) and set(item) == OBSERVATION_QUIET_KEYS for item in raw
+    ):
+        raise ValueError("invalid quiet intervals")
+    return tuple(Quiet(**item) for item in raw)
 
 
 @dataclass(frozen=True)
@@ -1024,6 +1110,10 @@ def _changed(disk: LaneProgress | None, updated: LaneProgress) -> bool:
         or updated.uploads != disk.uploads
         or updated.provider != disk.provider
     )
+
+
+def _not_recorded_observation(attempt: Attempt) -> ObservationRecord:
+    return ObservationRecord(attempt, first_gap_at=_NOT_RECORDED, first_read_at=_NOT_RECORDED, quiet=_NOT_RECORDED)
 
 
 class ProgressRecorder:
@@ -1182,7 +1272,7 @@ class ProgressRecorder:
 
     def load_observation(self, attempt: Attempt) -> ObservationRecord:
         record = self._read_observation(attempt)
-        return ObservationRecord(attempt, first_gap_at=_NOT_RECORDED) if record is None else record
+        return _not_recorded_observation(attempt) if record is None else record
 
     def _read_observation(self, attempt: Attempt) -> ObservationRecord | None:
         path = self.observation_path(attempt)
@@ -1191,7 +1281,7 @@ class ProgressRecorder:
         except FileNotFoundError:
             progress = self._read_disk(attempt, activity_observable=True)
             unknown = progress is not None and progress.observer != "available"
-            return ObservationRecord(attempt, first_gap_at=_NOT_RECORDED if unknown else None)
+            return _not_recorded_observation(attempt) if unknown else ObservationRecord(attempt)
         except (OSError, UnicodeDecodeError, KeyError, TypeError, ValueError, OverflowError):
             self._emit_log(
                 f"qa progress: ignoring invalid observation for {attempt.lane_id} attempt {attempt.attempt}"

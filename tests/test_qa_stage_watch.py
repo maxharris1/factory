@@ -183,7 +183,7 @@ def test_missing_and_incompatible_records_stay_visible(tmp_path):
     (root / "lane-a-1.json").write_text("{not json", encoding="utf-8")
     write_attempt(root, Attempt("lane-b", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)], reads=[30])
     stored = root / "observation" / "lane-b-1.json"
-    stored.write_text(json.dumps({**json.loads(stored.read_text(encoding="utf-8")), "schema": 2}), encoding="utf-8")
+    stored.write_text(json.dumps({**json.loads(stored.read_text(encoding="utf-8")), "schema": 3}), encoding="utf-8")
     secret = "/private/path/token"
     inputs = load(tmp_path, [
         lane("lane-a"),
