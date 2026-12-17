@@ -137,7 +137,8 @@ def test_a_held_approval_is_accepted_from_its_hold_time(tmp_path):
                 (comment_id, head, posted),
             )
         connection.execute(
-            "INSERT INTO ship_holds VALUES ('owner/repo', '1', ?, 'max', 'paths', 'held', 20)",
+            "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at)"
+            " VALUES ('owner/repo', '1', ?, 'max', 'paths', 'held', 20)",
             (head,),
         )
     assert values(queue.path)["verdicts-on-accepted-head"] == 1
