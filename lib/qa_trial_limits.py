@@ -1005,8 +1005,9 @@ class TrialLedger:
             if trigger_conf is not None and trigger_conf.arm_id is not None:
                 trigger_conf = None
             unpersisted: tuple[StopReason, ...] = ()
+            foreign = snap.next_seq == 1 and snap.integrity_reasons == ("record-pair-mismatch",)
             if errors:
-                unpersisted = reasons
+                unpersisted = () if foreign else reasons
             else:
                 if trigger is not None and (not _identifier(trigger) or trigger not in snap.reservations):
                     raise ValueError("unknown trigger reservation")

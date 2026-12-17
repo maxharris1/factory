@@ -2047,6 +2047,35 @@ def test_ledger_replay_refuses_other_pair_authority(tmp_path: Path, write, pair:
     assert launcher.calls == [] and ledger_bytes(tmp_path) == before
 
 
+FOREIGN_STOPS = {
+    "clean-stops-neon": (_neon_written, NEON_PAIR, CLEAN_PAIR, neon_auth(), "claude-cloud"),
+    "neon-stops-clean": (_clean_written, CLEAN_PAIR, NEON_PAIR, good_auth(), "cursor-cloud"),
+}
+
+
+@pytest.mark.parametrize(("write", "owner", "other", "auth", "second"), FOREIGN_STOPS.values(), ids=FOREIGN_STOPS.keys())
+def test_stop_from_other_pair_leaves_foreign_ledger_untouched(
+    tmp_path: Path, write, owner: TrialPair, other: TrialPair, auth: PreflightAuthorization, second: str,
+) -> None:
+    write(tmp_path)
+    before = (ledger_bytes(tmp_path), sorted(os.listdir(tmp_path)))
+    result = TrialLedger(tmp_path, pair=other).request_stop(limits.StopReason.OPERATOR_CANCELLED, stopper=FakeStopper())
+    assert result.persisted is False and result.reasons == ("record-pair-mismatch",)
+    assert (ledger_bytes(tmp_path), sorted(os.listdir(tmp_path))) == before
+    owned = TrialLedger(tmp_path, pair=owner)
+    snap = owned.snapshot()
+    assert not snap.stopped and not snap.integrity_uncertain and snap.failed_stop_reasons == ()
+    assert owned.launch(auth, LedgerLauncher(), provider=second, worst_case_cost=1).allowed
+
+
+def test_stop_on_own_ledger_with_later_pair_mismatch_still_marks_failed(tmp_path: Path) -> None:
+    _neon_with_line({"pair": "claude-gemini-neon-clean-v2", "seq": 3, "event": "stop_requested", "reason": "operator_cancelled"})(tmp_path)
+    result = TrialLedger(tmp_path, pair=NEON_PAIR).request_stop(limits.StopReason.OPERATOR_CANCELLED)
+    assert result.persisted is False and result.reasons == ("record-pair-mismatch",)
+    assert (tmp_path / "stop-failed-operator_cancelled").exists()
+    assert TrialLedger(tmp_path, pair=NEON_PAIR).snapshot().failed_stop_reasons == (limits.StopReason.OPERATOR_CANCELLED,)
+
+
 GOLDEN_CLEAN_LEDGER = b"".join(
     line.encode() + b"\n"
     for line in (
