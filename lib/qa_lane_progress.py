@@ -383,11 +383,16 @@ def observe_heartbeat(progress: LaneProgress, attempt: Attempt, heartbeat: Heart
     times = [float(at) for at in heartbeat.started] + [float(item.at) for item in heartbeat.attempts]
     if progress.heartbeat_at is not None:
         times.append(progress.heartbeat_at)
-    uploads = dict(progress.uploads)
+    latest: dict[str, Upload] = {}
     for item in heartbeat.attempts:
-        current = uploads.get(item.target)
-        if current is None or item.at > current.at:
-            uploads[item.target] = Upload(item.at, item.outcome)
+        current = latest.get(item.target)
+        if current is None or item.at >= current.at:
+            latest[item.target] = Upload(item.at, item.outcome)
+    uploads = dict(progress.uploads)
+    for target, upload in latest.items():
+        current = uploads.get(target)
+        if current is None or upload.at > current.at:
+            uploads[target] = upload
     return replace(progress, heartbeat_at=max(times, default=None), uploads=uploads)
 
 
