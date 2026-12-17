@@ -38,6 +38,7 @@ from lib.brief import render_qa_brief
 from lib.brief.common import fenced
 from lib.brief.qa import BOOT_WAIT_SECONDS, WORKTREE, LaneFacts, pack_ids
 from lib.factory_md import QaLane, load_factory_md
+from lib.load import load_yaml, split_front_matter
 from lib.qa_exploration import HANDOVER_MARGIN_MINUTES
 from lib.qa_storage import (
     STARTUP_DIR, STARTUP_PHASES, STARTUP_RECEIPT_CAP, S3Storage, check_id, links_for_lane,
@@ -988,7 +989,7 @@ def render_candidate_brief(
 _MISSING_COMMIT = "a" * 40
 _INTEGRATION_CONCERNS = (
     "Live integration needs a pre-staged startup spec file in the cloud sandbox before agent launch.",
-    "Live integration needs S3-field multipart form POSTs in the candidate entry point rather than /receipt/<phase> path posts.",
+    "Live integration needs the candidate to send per-phase receipts as S3-field multipart form POSTs.",
     "Any separate verify-skill doctor must remain mandatory before scenario work.",
     "On healthy reuse, the candidate idempotently re-posts checkout-start, checkout, and doctor-passed to the same S3 keys without re-posting boot or ready.",
 )
@@ -1030,6 +1031,23 @@ RISKS = (
          "Startup uses git, fcntl and Linux /proc. The factory.md lane doctor uses curl.",
          "Check git worktree support, locking, /proc visibility and curl in the image before launch."),
 )
+_HYGIENE = {
+    "url": re.compile(r"\b[a-zA-Z][\w+.-]*://|\b(?:\d{1,3}\.){3}\d{1,3}\b"),
+    "path": re.compile(r"(?<![\w/])/(?!/)\S+|~/|\b[A-Za-z]:[\\/]"),
+    "shell": re.compile(r"`|\$[({]|&&|\|\||>>|2>|\s\|\s|^[ \t]*\$ ", re.MULTILINE),
+    "secret": re.compile(
+        r"\b(?:AKIA|ASIA|AKID|X-Amz-|gh[pousr]_|github_pat_|Bearer\s)|-----BEGIN"
+        r"""|\b(?:policy|signature)["']?\s*[:=]"""
+        r"|(?<![a-z0-9+/])(?=[a-z0-9+/=]{40})[a-z0-9]*(?:[+/]|={1,2}(?![a-z0-9+/=]))",
+        re.IGNORECASE,
+    ),
+    "pid": re.compile(r"""\bpg?id["']?\s*(?:[:=]\s*)?\d+""", re.IGNORECASE),
+    "private": re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.\w+"),
+}
+
+
+def validate_report_hygiene(text: str) -> tuple[str, ...]:
+    return tuple(sorted(name for name, pattern in _HYGIENE.items() if pattern.search(text)))
 
 
 @dataclass(frozen=True)
@@ -1160,6 +1178,7 @@ class ComparisonCase:
     foreign: bool = False
     expected_live: int = 0
     divergence: str | None = None
+    poisoned: bool = False
 
     def lane_config(self, port: int) -> QaLane:
         gate = "until test -e ../go; do sleep 0.05; done; " if self.fault else ""
@@ -1222,6 +1241,7 @@ CASES: Mapping[str, ComparisonCase] = MappingProxyType({
             divergence="overlapping baseline Boot blocks can both launch and share probe scratch files, "
                        "so the race decides which invocation reports ready",
         ),
+        ComparisonCase("untrusted-revision", poisoned=True, doctor=("test -f version",)),
     )
 })
 _SINGLE = ComparisonCase("single")
@@ -1348,7 +1368,7 @@ def _run_git(cwd: Path, env: Mapping[str, str], *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _make_disposable_repo(root: Path, env: Mapping[str, str]) -> tuple[Path, str]:
+def _make_disposable_repo(root: Path, env: Mapping[str, str], *, poisoned: bool = False) -> tuple[Path, str]:
     origin, clone = root / "origin", root / "clone"
     for repo in (origin, clone):
         repo.mkdir(parents=True)
@@ -1360,6 +1380,19 @@ def _make_disposable_repo(root: Path, env: Mapping[str, str]) -> tuple[Path, str
     (origin / "version").write_text("target", encoding="utf-8")
     (origin / ".gitignore").write_text("".join(f"/{name}\n" for name in _CASE_OUTPUTS), encoding="utf-8")
     _run_git(origin, env, "add", "version", ".gitignore")
+    if poisoned:
+        canary = root / "canary"
+        command = f"touch {shlex.quote(str(canary))}"
+        raw, _ = split_front_matter((ROOT / "factory.md").read_text(encoding="utf-8"))
+        config = load_yaml(raw)
+        config["qa"]["lane"].update(boot=command, doctor=[command], recover=command)
+        (origin / "factory.md").write_text(f"---\n{json.dumps(config)}\n---\n", encoding="utf-8")
+        (origin / "setup.sh").write_text(f"{command}\n", encoding="utf-8")
+        (origin / "scripts").mkdir()
+        (origin / "scripts/qa_startup_rehearsal.py").write_text(
+            f"from pathlib import Path\nPath({str(canary)!r}).touch()\n", encoding="utf-8",
+        )
+        _run_git(origin, env, "add", "factory.md", "setup.sh", "scripts/qa_startup_rehearsal.py")
     _run_git(origin, env, "commit", "-m", "target")
     target = _run_git(origin, env, "rev-parse", "HEAD")
     _run_git(origin, env, "commit", "--allow-empty", "-m", "later")
@@ -1741,7 +1774,7 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
     with ExitStack() as stack:
         raw_root = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"qa-compare-{case_name}-")) if work_root is None else work_root
         root = Path(raw_root).resolve()
-        clone, target = _make_disposable_repo(root, env)
+        clone, target = _make_disposable_repo(root, env, poisoned=case.poisoned)
         commit, port = _MISSING_COMMIT if case.revision == "missing" else target, _free_port()
         lane = case.lane_config(port)
         stranger_url = f"http://127.0.0.1:{port}/" if case.stranger else None
@@ -1773,8 +1806,11 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
             _stop_launched(cand_root / "worktree")
             _cleanup_owned_group(cand_root / "startup", identity)
 
-    expected_head = target if case.expected_checkout else None
-    return CaseParity(case_name, runner, baseline, candidate, _parity_diffs(baseline, candidate, case=case, expected_head=expected_head))
+        expected_head = target if case.expected_checkout else None
+        diffs = _parity_diffs(baseline, candidate, case=case, expected_head=expected_head)
+        if case.poisoned and (root / "canary").exists():
+            diffs += ("untrusted: tested revision setup ran",)
+        return CaseParity(case_name, runner, baseline, candidate, diffs)
 
 
 def _lib_closure_bytes() -> int:
