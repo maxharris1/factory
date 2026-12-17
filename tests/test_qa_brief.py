@@ -2596,7 +2596,7 @@ def test_handover_stops_slow_bundles_within_one_budget(
     brief = render_qa_brief(HANDOVER_FACTS, "claude-cloud")
     with _telemetry_receiver({"bundle.tar.gz": (204, 4.0)}) as (url, hits):
         first, elapsed = _hand_over(brief, tmp_path, url, shell=shell)
-        while time.time() <= int((tmp_path / "swarm" / "handover-1.end").read_text()):
+        while time.time() <= int(next((tmp_path / "swarm").glob("handover-1-*.end")).read_text()):
             time.sleep(0.1)
         rerun, _ = _hand_over(brief, tmp_path, url, shell=shell)
 
@@ -2628,3 +2628,66 @@ def test_handover_packing_counts_against_the_budget(
     assert [hit.name for hit in hits] == ["result.json"]
     assert runs[0].stdout.splitlines()[1:] == ["hand-over: bundle out of time", "Hand-over incomplete: bundle, not delivered"]
     assert elapsed < 2 + 1.5, elapsed
+
+
+def _next_run(facts: LaneFacts, run_id: str) -> LaneFacts:
+    def fresh(link: UploadLink) -> UploadLink:
+        key = link.key.replace(facts.run_id, run_id)
+        return replace(link, key=key, fields={**link.fields, "key": key})
+
+    links = replace(facts.links, result=fresh(facts.links.result), bundle=fresh(facts.links.bundle))
+    return replace(facts, run_id=run_id, links=links)
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+@pytest.mark.parametrize("change", [
+    {"attempt": 2}, {"commit": "c" * 40}, {"run_id": "qa-run-8"},
+])
+def test_handover_resends_both_objects_for_a_new_identity(
+    change: dict[str, object], shell: str, tmp_path: Path
+) -> None:
+    worker = _worker(tmp_path)
+    (worker / "result.json").write_text('{"status": "ISSUES"}\n')
+    later = _next_run(HANDOVER_FACTS, change["run_id"]) if "run_id" in change else replace(HANDOVER_FACTS, **change)
+    with _telemetry_receiver() as (url, hits):
+        first, _ = _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url, shell=shell)
+        (worker / "result.json").write_text('{"status": "PASS"}\n')
+        second, _ = _hand_over(render_qa_brief(later, "claude-cloud"), tmp_path, url, shell=shell)
+
+    assert _last_line(first[0]) == _last_line(second[0]) == "Hand-over complete"
+    assert [(hit.key, hit.status) for hit in hits] == [
+        (HANDOVER_FACTS.links.result.key, 204), (HANDOVER_FACTS.links.bundle.key, 204),
+        (later.links.result.key, 204), (later.links.bundle.key, 204),
+    ]
+    assert hits[2].body == b'{"status": "PASS"}\n'
+    with tarfile.open(fileobj=io.BytesIO(hits[3].body)) as bundle:
+        assert bundle.extractfile("./result.json").read() == b'{"status": "PASS"}\n'
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_handover_repacks_for_a_new_run_after_a_refused_bundle(shell: str, tmp_path: Path) -> None:
+    worker = _worker(tmp_path)
+    (worker / "result.json").write_text('{"run": 7}\n')
+    later = _next_run(HANDOVER_FACTS, "qa-run-8")
+    rules = {HANDOVER_FACTS.links.bundle.key: (403, 0.0)}
+    with _telemetry_receiver(rules) as (url, hits):
+        first, _ = _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url, shell=shell)
+        (worker / "result.json").write_text('{"run": 8}\n')
+        second, _ = _hand_over(render_qa_brief(later, "claude-cloud"), tmp_path, url, shell=shell)
+
+    assert _last_line(first[0]) == "Hand-over incomplete: bundle, not delivered"
+    assert _last_line(second[0]) == "Hand-over complete"
+    assert [hit.key for hit in hits][3:] == [later.links.result.key, later.links.bundle.key]
+    assert hits[3].body == b'{"run": 8}\n'
+    with tarfile.open(fileobj=io.BytesIO(hits[4].body)) as bundle:
+        assert bundle.extractfile("./result.json").read() == b'{"run": 8}\n'
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_handover_rerun_of_the_same_identity_keeps_its_state(shell: str, tmp_path: Path) -> None:
+    _worker(tmp_path)
+    with _telemetry_receiver() as (url, hits):
+        runs, _ = _hand_over(render_qa_brief(HANDOVER_FACTS, "claude-cloud"), tmp_path, url, shell=shell, runs=2)
+
+    assert [_last_line(run) for run in runs] == ["Hand-over complete"] * 2
+    assert [hit.name for hit in hits] == DELIVERY

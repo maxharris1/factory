@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -459,7 +460,7 @@ def _boot_receipt_fn(facts: LaneFacts, kind: _Kind) -> str:
     return (
         "boot_receipt() {\n"
         f'mkdir -p {folder} && printf {fmt} "$1" > {target} && '
-        f"{_post(link, target, bounded=True)} || true\n"
+        f"{_post(link, target, STARTUP_CONNECT_TIMEOUT, STARTUP_MAX_TIME)} || true\n"
         "}"
     )
 
@@ -1045,7 +1046,8 @@ def _post(link: UploadLink, path: str, connect: float, max_time: float) -> str:
 
 
 def _handover(facts: LaneFacts) -> str:
-    state = f"/tmp/swarm-{facts.pr}/handover-{facts.lane}"
+    identity = f"{facts.run_id} {facts.lane} {facts.attempt} {_tested(facts, _KINDS[facts.kind])}"
+    state = f"/tmp/swarm-{facts.pr}/handover-{facts.lane}-{hashlib.sha256(identity.encode()).hexdigest()[:12]}"
     bundle = _bundle(facts)
 
     def upload(name: str, cap: float, link: UploadLink, path: str) -> str:

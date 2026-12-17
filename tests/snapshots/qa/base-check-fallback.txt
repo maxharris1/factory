@@ -308,7 +308,7 @@ Right after the verdict checkpoint, write `/tmp/swarm-42/worker-3/result.json` i
 Post `result.json` first, then pack the worker folder into a bundle outside it and post the bundle: run this block once. It tries up to 2 times in 240 seconds.
 
 ````
-( mkdir -p /tmp/swarm-42; s=/tmp/swarm-42/handover-3; b=/tmp/swarm-42/bundle-3.tar.gz
+( mkdir -p /tmp/swarm-42; s=/tmp/swarm-42/handover-3-a662f3114b31; b=/tmp/swarm-42/bundle-3.tar.gz
 [ -s $s.end ] || echo $(($(date +%s) + 240)) > $s.end; e=$(cat $s.end)
 left() { r=$((e - $(date +%s))); [ $r -gt 0 ] || { echo "hand-over: $1 out of time"; return 1; }; [ $r -le $2 ] || r=$2; }
 up() { n=$1; left $n $2 || return 1; shift 2
