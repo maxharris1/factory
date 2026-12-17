@@ -219,3 +219,78 @@ def test_report_stays_redacted(tmp_path):
     text = json.dumps(result.report())
     assert not [leak for leak in (secret, "token-value", "lane-a", "lane-b", "run-1", str(tmp_path)) if leak in text]
     assert [entry["reason"] for entry in result.report()["rows"]] == ["lane-state-unknown", "progress-missing"]
+
+
+MALFORMED = [
+    ("iso-text", "2026-12-10T12:00:00Z"),
+    ("future-iso", "2099-01-01T00:00:00Z"),
+    ("numeric-text", "1700000000"),
+    ("true", True),
+    ("false", False),
+    ("nan", float("nan")),
+    ("infinity", float("inf")),
+    ("negative-infinity", float("-inf")),
+]
+FIELDS = ("started_at", "launch_called_at", "finished_at", "at")
+
+
+@pytest.mark.parametrize("field", FIELDS)
+@pytest.mark.parametrize("value", [case[1] for case in MALFORMED], ids=[case[0] for case in MALFORMED])
+@pytest.mark.parametrize("duplicate", [False, True], ids=["single", "duplicate"])
+def test_malformed_lifecycle_time_cannot_warn(tmp_path, field, value, duplicate):
+    write_attempt(tmp_path / "progress", checkout(), CHECKOUT, reads=READS)
+    write_attempt(tmp_path / "progress", checkout("lane-b"), CHECKOUT, reads=READS)
+    lanes = [*([row()] if duplicate else []), {**row(), field: value}, row("lane-b", started=1)]
+
+    result = watch(tmp_path, lanes, "export")
+
+    assert sorted(verdicts(result), key=repr) == [
+        (1, "claude-cloud", "CHECKOUT_DONE", 380.0, "overdue", "observed-wait-over-budget"),
+        (1, "claude-cloud", None, None, "incompatible-input", "lane-lifecycle-inconsistent"),
+    ]
+    report = result.report()
+    assert report["input_counts"]["rows"] == 2
+    assert report["input_counts"]["incompatible-input"] == 1
+    assert report["counts"]["overdue"] == 1
+    assert str(value) not in json.dumps(report)
+
+
+SQLITE_MALFORMED = [
+    ("started_at", "2026-12-10T12:00:00Z"),
+    ("launch_called_at", "2099-01-01T00:00:00Z"),
+    ("finished_at", "2026-12-10T12:00:00Z"),
+    ("finished_at", float("inf")),
+    ("launch_called_at", float("-inf")),
+]
+
+
+@pytest.mark.parametrize(("field", "value"), SQLITE_MALFORMED, ids=[f"{f}={v}" for f, v in SQLITE_MALFORMED])
+def test_malformed_lifecycle_time_in_snapshot_cannot_warn(tmp_path, field, value):
+    write_attempt(tmp_path / "progress", checkout(), CHECKOUT, reads=READS)
+    write_attempt(tmp_path / "progress", checkout("lane-b"), CHECKOUT, reads=READS)
+
+    result = both(tmp_path, [{**row(), field: value}, row("lane-b", started=1)])
+
+    assert sorted(verdicts(result), key=repr) == [
+        (1, "claude-cloud", "CHECKOUT_DONE", 380.0, "overdue", "observed-wait-over-budget"),
+        (1, "claude-cloud", None, None, "incompatible-input", "lane-lifecycle-inconsistent"),
+    ]
+
+
+ABSENT = [
+    ("running", {}, [OVERDUE]),
+    ("null finish and launch", {"finished_at": None, "launch_called_at": None}, [OVERDUE]),
+    ("null observation", {"at": None}, [OVERDUE]),
+    ("terminal null launch", {"state": "cancelled", "finished_at": T0 + 500, "launch_called_at": None},
+     [("CHECKOUT_DONE", None, "ended", "lane-cancelled")]),
+]
+
+
+@pytest.mark.parametrize(("extra", "expected"), [case[1:] for case in ABSENT], ids=[case[0] for case in ABSENT])
+def test_absent_or_null_optional_time_is_not_malformed(tmp_path, extra, expected):
+    write_attempt(tmp_path / "progress", checkout(), CHECKOUT, reads=READS)
+    lanes = [{**row(), **extra}]
+
+    assert stage(watch(tmp_path, lanes, "export")) == expected
+    if "at" not in extra:
+        assert stage(both(tmp_path, lanes)) == expected

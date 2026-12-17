@@ -224,6 +224,7 @@ class LaneRow:
     finished: float | None
     launched: float | None
     observed: float | None
+    unreadable: bool
 
 
 def _attempts(
@@ -236,10 +237,7 @@ def _attempts(
         attempt = _attempt(lane)
         _, roles, lifecycle = grouped.setdefault(attempt or index, (attempt, set(), []))
         roles.add(lane.get("kind"))
-        lifecycle.append(LaneRow(
-            lane.get("state"), _stamp(lane.get("started_at")), _stamp(lane.get("finished_at")),
-            _stamp(lane.get("launch_called_at")), _stamp(lane.get("at")),
-        ))
+        lifecycle.append(_lane_row(lane))
     found = [
         (attempt, roles, lifecycle, min((r.started for r in lifecycle if r.started is not None), default=None))
         for attempt, roles, lifecycle in grouped.values()
@@ -250,6 +248,15 @@ def _attempts(
         ("", "", 0, "") if item[0] is None else (item[0].lane_id, item[0].run_id, item[0].attempt, item[0].runner),
     ))
     return [item[:3] for item in found]
+
+
+def _lane_row(lane: Mapping[str, object]) -> LaneRow:
+    raw = [lane.get(key) for key in ("started_at", "finished_at", "launch_called_at", "at")]
+    stamps = [_stamp(value) for value in raw]
+    unreadable = lane.get("lifecycle_unreadable") is True or any(
+        value is not None and stamp is None for value, stamp in zip(raw, stamps)
+    )
+    return LaneRow(lane.get("state"), *stamps, unreadable)
 
 
 def _stamp(value: object) -> float | None:
@@ -269,6 +276,8 @@ def _lifecycle_fault(lifecycle: list[LaneRow], snapshot: float) -> InputReason |
         return "lane-observed-after-snapshot"
     if any(r.state not in QA_LANE_STATES for r in lifecycle):
         return "lane-state-unknown"
+    if any(r.unreadable for r in lifecycle):
+        return "lane-lifecycle-inconsistent"
     if any((r.finished is None) != (r.state in ACTIVE_LANE_STATES) for r in lifecycle):
         return "lane-lifecycle-inconsistent"
     ends = {(r.state, r.finished) for r in lifecycle if r.finished is not None}

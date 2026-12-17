@@ -2116,6 +2116,11 @@ def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> l
         }
         if finished_at is not None:
             entry["finished_at"] = finished_at
+        if any(
+            row[key] is not None and _finite_float(row[key]) is None
+            for key in ("started_at", "finished_at", "launch_called_at")
+        ):
+            entry["lifecycle_unreadable"] = True
         if has_activity:
             entry["activity_polls"] = row["activity_polls"]
         observations.append(entry)
