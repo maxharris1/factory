@@ -29,7 +29,9 @@ A `Conflicts with` edge that names a split parent's issue or PR also names
 every descendant that trusted split lineage records (issue #6454). Lineage
 widens conflict identity only: path caps and the self check still see a
 ticket's own issue and PR, and a ticket naming its own ancestor matches
-nothing through it, so siblings never chain.
+nothing through it, so siblings never chain. A child of a split that is still
+filing (its body carries that split's marker) waits until its lineage row is
+recorded, since GitHub sees the intake label before the row is written.
 
 Stop the line (issue #1025): while a check on the base branch that matches
 the project's factory.md `feeder.required_checks` is red on its latest
@@ -637,6 +639,7 @@ class Holds:
     held: list[tuple[Ref, frozenset[Ref], GateLines, str]] = field(default_factory=list)
     policies: Mapping[str, PathPolicy] = field(default_factory=dict)
     lineage: Mapping[Ref, frozenset[Ref]] = field(default_factory=dict)
+    unrecorded: frozenset[Ref] = frozenset()
 
     def conflict_aliases(self, ref: Ref) -> frozenset[Ref]:
         return self.lineage.get(ref, frozenset())
@@ -657,6 +660,8 @@ class Holds:
 
     def collision(self, ref: Ref, lines: GateLines, aliases: Iterable[Ref] = ()) -> Wait | None:
         """Why ref waits on a holder; aliases are other refs it goes by (its PR)."""
+        if ref in self.unrecorded:
+            return Wait("waiting on its split lineage record")
         own = frozenset({ref, *aliases})
         policy = self.policies.get(ref.repo, PathPolicy())
         for holder, names, held, note in self.held:

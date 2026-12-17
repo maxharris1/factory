@@ -1662,6 +1662,33 @@ def test_lineage_resumed_split_files_no_duplicates(tmp_path: Path) -> None:
         assert_excluded(tmp_path, [flow], business, child, {ref(300, SPLIT): DONE})
 
 
+def test_lineage_partial_split_child_waits_until_its_lineage_is_recorded(tmp_path: Path) -> None:
+    flow = RiskSplitFlow(tmp_path, risk="high", issue_body=SPLIT_PARENT)
+    (tmp_path / "orch.db").symlink_to(flow.queue.path)
+    feeder, _, github, _ = make_feeder(tmp_path, orch=LINEAGE_ORCH, factory_text=LINEAGE_MD, box=6)
+    flow.actions.crash_after_create = True
+    with pytest.raises(SystemExit):
+        flow.plan("500", "ac=met", estimated(300, SPLIT_PLAN))
+    assert list(flow.actions.issues) == [300]
+    github.statuses.update({ref(PARENT, SPLIT): OPEN, ref(PARENT_PR, SPLIT): OPEN_PULL})
+    child, business, unrelated = children(flow)[300], peer(900, f"#{PARENT}"), peer(901)
+    forged = replace(unrelated, key="902", body=child.body.replace(SPLIT_TOUCHES, "Touches: docs/forged.md\n"))
+
+    fed = feed(feeder, github, child, business, unrelated, forged)
+
+    assert state_of(tmp_path, child) == ("waiting-blocked", "waiting on its split lineage record")
+    assert state_of(tmp_path, forged) == ("waiting-blocked", "waiting on its split lineage record")
+    assert len(fed) == 2 and state_of(tmp_path, business)[0] == state_of(tmp_path, unrelated)[0] == "fed"
+    flow.actions.crash_after_create = False
+    flow.poll()
+    assert flow.actions.creates == 2
+    assert lineage_of(flow) == [(SPLIT, 300, PARENT, PARENT_PR), (SPLIT, 301, PARENT, PARENT_PR)]
+    feed(feeder, github, child, business, unrelated, forged)
+    assert state_of(tmp_path, child)[0] == "waiting-blocked"
+    assert state_of(tmp_path, child)[1].startswith(f"waiting on #")
+    assert state_of(tmp_path, forged)[0] == "fed"
+
+
 def test_lineage_prose_alone_establishes_nothing(tmp_path: Path) -> None:
     flow = auto_split(tmp_path / "split", SPLIT_PARENT)
     child = children(flow)[300]

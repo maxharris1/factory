@@ -30,7 +30,10 @@ A `Conflicts with` edge that names a split parent's issue or PR then holds again
 every recorded descendant, in either admission order
 ([gates](../lib/feeder_gates.py)). Lineage widens conflict identity only. Path caps,
 `Depends on` waits and sibling admission are unchanged. A ticket that names its own
-ancestor matches nothing through it, so a split never chains its siblings. Limits:
+ancestor matches nothing through it, so a split never chains its siblings. GitHub
+sees a child's intake label before its lineage row is written, so a candidate whose
+`orch-split` marker names a split still filing waits until the row exists. The marker
+only defers admission and never grants lineage. Limits:
 children filed before #6453 have no lineage row and need a direct `Conflicts with`
 edge. Lineage stays within one repository and covers GitHub tickets only, not
 Linear. Work already fed is never re-gated. The new rule applies only to new
