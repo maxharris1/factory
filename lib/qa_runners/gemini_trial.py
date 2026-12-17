@@ -355,10 +355,31 @@ def _path_forms(path: Path) -> tuple[Path, Path]:
         return abs_path, abs_path
 
 
-def _sha256_file(path: Path, *, nofollow: bool = False) -> str:
+_MAX_EMBEDDED_KEY_BYTES = 1024 * 1024
+_MAX_SCAN_FILE_BYTES = 4 * 1024 * 1024
+_MIN_EMBEDDED_NEEDLE_BYTES = 8
+
+
+@dataclass(frozen=True)
+class _OutsideContent:
+    hashes: frozenset[str]
+    byte_needles: tuple[bytes, ...]
+    text_needles: tuple[str, ...]
+    json_dicts: tuple[dict[str, object], ...]
+    json_lists: tuple[list[object], ...]
+
+
+def _read_regular_file(
+    path: Path,
+    *,
+    nofollow: bool = False,
+    max_bytes: int | None = None,
+) -> tuple[str, bytes | None]:
     digest = hashlib.sha256()
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | (os.O_NOFOLLOW if nofollow else 0)
     fd = os.open(path, flags)
+    chunks: list[bytes] | None = []
+    captured = 0
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"not a regular file: {path}")
@@ -366,20 +387,63 @@ def _sha256_file(path: Path, *, nofollow: bool = False) -> str:
             fd = -1
             for chunk in iter(lambda: handle.read(65536), b""):
                 digest.update(chunk)
+                if chunks is not None:
+                    captured += len(chunk)
+                    if max_bytes is not None and captured > max_bytes:
+                        chunks = None
+                    else:
+                        chunks.append(chunk)
     finally:
         if fd >= 0:
             os.close(fd)
-    return digest.hexdigest()
+    return digest.hexdigest(), (b"".join(chunks) if chunks is not None else None)
 
 
-def _outside_hashes(paths: tuple[Path, ...]) -> set[str]:
+def _record_outside_file(
+    digest: str,
+    raw: bytes | None,
+    hashes: set[str],
+    byte_needles: list[bytes],
+    text_needles: list[str],
+    json_dicts: list[dict[str, object]],
+    json_lists: list[list[object]],
+) -> None:
+    hashes.add(digest)
+    if raw is None:
+        return
+    stripped = raw.strip()
+    if len(stripped) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+        byte_needles.append(stripped)
+    try:
+        text = raw.decode("utf-8").replace("\r\n", "\n").strip()
+    except UnicodeDecodeError:
+        return
+    if len(text.encode("utf-8")) >= _MIN_EMBEDDED_NEEDLE_BYTES:
+        text_needles.append(text)
+    if text.startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(parsed, dict) and parsed:
+            json_dicts.append(parsed)
+        elif isinstance(parsed, list) and parsed:
+            json_lists.append(parsed)
+
+
+def _outside_content(paths: tuple[Path, ...]) -> _OutsideContent:
     hashes: set[str] = set()
+    byte_needles: list[bytes] = []
+    text_needles: list[str] = []
+    json_dicts: list[dict[str, object]] = []
+    json_lists: list[list[object]] = []
     for root in paths:
         if not os.path.lexists(root):
             continue
         st = root.stat()
         if stat.S_ISREG(st.st_mode):
-            hashes.add(_sha256_file(root))
+            digest, raw = _read_regular_file(root, max_bytes=_MAX_EMBEDDED_KEY_BYTES)
+            _record_outside_file(digest, raw, hashes, byte_needles, text_needles, json_dicts, json_lists)
             continue
         if not stat.S_ISDIR(st.st_mode):
             continue
@@ -390,10 +454,100 @@ def _outside_hashes(paths: tuple[Path, ...]) -> set[str]:
                 for entry in entries:
                     entry_stat = entry.stat(follow_symlinks=False)
                     if stat.S_ISREG(entry_stat.st_mode):
-                        hashes.add(_sha256_file(Path(entry.path), nofollow=True))
+                        digest, raw = _read_regular_file(
+                            Path(entry.path),
+                            nofollow=True,
+                            max_bytes=_MAX_EMBEDDED_KEY_BYTES,
+                        )
+                        _record_outside_file(digest, raw, hashes, byte_needles, text_needles, json_dicts, json_lists)
                     elif stat.S_ISDIR(entry_stat.st_mode):
                         stack.append(Path(entry.path))
-    return hashes
+    return _OutsideContent(
+        hashes=frozenset(hashes),
+        byte_needles=tuple(dict.fromkeys(byte_needles)),
+        text_needles=tuple(dict.fromkeys(text_needles)),
+        json_dicts=tuple(json_dicts),
+        json_lists=tuple(json_lists),
+    )
+
+
+def _json_equal(a: object, b: object) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return len(a) == len(b) and all(k in b and _json_equal(v, b[k]) for k, v in a.items())
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
+def _iter_json_values(text: str) -> Iterator[object]:
+    decoder = json.JSONDecoder()
+    pos = 0
+    length = len(text)
+    while pos < length:
+        brace = text.find("{", pos)
+        bracket = text.find("[", pos)
+        if brace == -1 and bracket == -1:
+            break
+        start = bracket if brace == -1 else (brace if bracket == -1 else min(brace, bracket))
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        yield value
+        pos = end
+
+
+def _json_matches_forbidden(value: object, forbidden: _OutsideContent, *, depth: int = 0) -> bool:
+    if isinstance(value, dict):
+        if any(
+            all(k in value and _json_equal(value[k], v) for k, v in target.items())
+            for target in forbidden.json_dicts
+        ):
+            return True
+        return any(_json_matches_forbidden(item, forbidden, depth=depth) for item in value.values())
+    if isinstance(value, list):
+        if any(_json_equal(value, target) for target in forbidden.json_lists):
+            return True
+        return any(_json_matches_forbidden(item, forbidden, depth=depth) for item in value)
+    if isinstance(value, str) and depth < 2:
+        return _text_matches_forbidden(value, forbidden, depth=depth + 1)
+    return False
+
+
+def _text_matches_forbidden(text: str, forbidden: _OutsideContent, *, depth: int = 0) -> bool:
+    if forbidden.text_needles:
+        normalized = text.replace("\r\n", "\n")
+        if any(needle in normalized for needle in forbidden.text_needles):
+            return True
+    if (forbidden.json_dicts or forbidden.json_lists or forbidden.text_needles) and ("{" in text or "[" in text):
+        return any(_json_matches_forbidden(parsed, forbidden, depth=depth) for parsed in _iter_json_values(text))
+    return False
+
+
+def _bytes_violate_blinding(data: bytes, digest: str, forbidden: _OutsideContent) -> bool:
+    if digest in forbidden.hashes:
+        return True
+    if forbidden.byte_needles and any(needle in data for needle in forbidden.byte_needles):
+        return True
+    if not (forbidden.text_needles or forbidden.json_dicts or forbidden.json_lists):
+        return False
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return _text_matches_forbidden(text, forbidden)
+
+
+def _file_violates_blinding(path: Path, forbidden: _OutsideContent) -> bool:
+    digest, data = _read_regular_file(path, nofollow=True, max_bytes=_MAX_SCAN_FILE_BYTES)
+    if digest in forbidden.hashes:
+        return True
+    if data is None:
+        return False
+    return _bytes_violate_blinding(data, digest, forbidden)
 
 
 def _blinding_violation(ws: TrialWorkspace, *, brief: str | None = None) -> bool:
@@ -404,9 +558,11 @@ def _blinding_violation(ws: TrialWorkspace, *, brief: str | None = None) -> bool
     if any(_overlap(w, o) for w in worker_forms for o in outside_forms):
         return True
     try:
-        forbidden = _outside_hashes(ws.outside)
-        if brief is not None and forbidden and hashlib.sha256(brief.encode("utf-8")).hexdigest() in forbidden:
-            return True
+        forbidden = _outside_content(ws.outside)
+        if brief is not None and forbidden.hashes:
+            brief_bytes = brief.encode("utf-8")
+            if _bytes_violate_blinding(brief_bytes, hashlib.sha256(brief_bytes).hexdigest(), forbidden):
+                return True
         if not os.path.lexists(ws.worker_root):
             return False
         root_stat = ws.worker_root.lstat()
@@ -424,7 +580,7 @@ def _blinding_violation(ws: TrialWorkspace, *, brief: str | None = None) -> bool
                         if any(_overlap(target, o) for o in outside_forms):
                             return True
                     elif stat.S_ISREG(entry_stat.st_mode):
-                        if forbidden and _sha256_file(entry_path, nofollow=True) in forbidden:
+                        if forbidden.hashes and _file_violates_blinding(entry_path, forbidden):
                             return True
                     elif stat.S_ISDIR(entry_stat.st_mode):
                         stack.append(entry_path)

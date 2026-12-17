@@ -18,6 +18,7 @@ import pytest
 from lib import qa_capabilities as caps, qa_evidence, qa_fixture_db, qa_storage, qa_trial_readiness
 from lib.factory_md import QaConfig, QaLane, QaRunner
 from lib.harnesses.gemini import AUTH_OVERRIDES
+from lib.qa_observations import ProbeJob
 from lib.qa_runners import Lane, LaunchFailed, RunnerOutage, registered
 from lib.qa_runners.gemini_trial import (
     ENV_ALLOWLIST,
@@ -32,7 +33,7 @@ from lib.qa_runners.gemini_trial import (
     build_invocation,
     run_arm,
 )
-from scripts import qa_dashboard_reset
+from scripts import qa_dashboard_reset, qa_provider_trial
 
 PYTHON = sys.executable
 GIT = shutil.which("git") or "/usr/bin/git"
@@ -1084,19 +1085,30 @@ class _RecordingTransport(FakeTransport):
         return WorkerHandle(nonce, "worker-1")
 
 
-@pytest.mark.parametrize("case", ["brief-contains-key", "reset-copies-peer"])
-def test_neon_3_f1_refuses_prepared_root_blinding_leaks(trial_env: dict[str, object], case: str) -> None:
+@pytest.mark.parametrize("launch_path", ["run-arm", "runner-launch"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "brief-contains-key",
+        "brief-embeds-key-text",
+        "brief-embeds-key-via-trial-formatter",
+        "brief-merges-pretty-key-via-trial-formatter",
+        "reset-copies-peer",
+        "reset-embeds-peer",
+    ],
+)
+def test_neon_3_f1_refuses_prepared_root_blinding_leaks(
+    trial_env: dict[str, object],
+    case: str,
+    launch_path: str,
+) -> None:
     tmp_path: Path = trial_env["tmp_path"]
     ws: TrialWorkspace = trial_env["ws"]
     caller_env: dict[str, str] = trial_env["caller_env"]
     record_path: Path = trial_env["record_path"]
 
-    if case == "brief-contains-key":
-        key = tmp_path / "answer-key.json"
-        key.write_text('{"answer": "redacted-defect-id"}\n', encoding="utf-8")
-        bad_ws = replace(ws, outside=(key,))
-        lane = replace(_lane(), brief=key.read_text(encoding="utf-8"))
-    else:
+    worker_root = tmp_path / f"worker-{launch_path}-{case}"
+    if case in ("reset-copies-peer", "reset-embeds-peer"):
         peer_dir = tmp_path / "peer-evidence"
         peer_dir.mkdir()
         peer_report = peer_dir / "report.json"
@@ -1105,34 +1117,53 @@ def test_neon_3_f1_refuses_prepared_root_blinding_leaks(trial_env: dict[str, obj
 
         def _leaky_reset() -> None:
             orig_reset()
-            ws.evidence.mkdir(parents=True, exist_ok=True)
-            (ws.evidence / "copy").write_bytes(peer_report.read_bytes())
+            (worker_root / "evidence").mkdir(parents=True, exist_ok=True)
+            payload = (
+                peer_report.read_bytes()
+                if case == "reset-copies-peer"
+                else b"Peer summary: " + peer_report.read_bytes()
+            )
+            (worker_root / "evidence" / "copy").write_bytes(payload)
 
-        bad_ws = replace(ws, outside=(peer_dir,), reset_fixture=_leaky_reset)
+        bad_ws = replace(ws, worker_root=worker_root, outside=(peer_dir,), reset_fixture=_leaky_reset)
         lane = _lane()
-
-    arm_run = run_arm(bad_ws, lane, environ=caller_env)
-    assert "blinding-violation" in arm_run.refusals
-    assert (arm_run.returncode, arm_run.reported_model, arm_run.stream_path) == (None, None, None)
-    assert not record_path.exists()
-
-    fresh_root = tmp_path / f"worker-launch-{case}"
-    if case == "brief-contains-key":
-        launch_ws = replace(bad_ws, worker_root=fresh_root)
     else:
-        peer_report = tmp_path / "peer-evidence" / "report.json"
-        orig_reset = ws.reset_fixture
+        key = tmp_path / "answer-key.json"
+        if case == "brief-merges-pretty-key-via-trial-formatter":
+            key.write_text(
+                '{\n  "expected_result": "fail",\n  "expected_cause": "ticket 4 title mismatch"\n}\n',
+                encoding="utf-8",
+            )
+        else:
+            key.write_text(
+                '{"expected_cause":"ticket 4 title mismatch","expected_result":"fail"}',
+                encoding="utf-8",
+            )
+        bad_ws = replace(ws, worker_root=worker_root, outside=(key,))
+        if case == "brief-contains-key":
+            brief = key.read_text(encoding="utf-8")
+        elif case == "brief-embeds-key-text":
+            brief = "Assignment: " + key.read_text(encoding="utf-8")
+        else:
+            probe_job = ProbeJob(lane=_lane().lane_id, run_id="run-1", runner="local-docker", probes=())
+            key_doc = json.loads(key.read_text(encoding="utf-8"))
+            if case == "brief-embeds-key-via-trial-formatter":
+                payload = key_doc
+            else:
+                payload = {**qa_provider_trial.build_manifest().blinded_case_payload(), **key_doc}
+            brief = qa_provider_trial._blinded_brief("gemini-trial", probe_job, payload)
+        lane = replace(_lane(), brief=brief)
 
-        def _leaky_launch_reset() -> None:
-            orig_reset()
-            (fresh_root / "evidence").mkdir(parents=True, exist_ok=True)
-            (fresh_root / "evidence" / "copy").write_bytes(peer_report.read_bytes())
-
-        launch_ws = replace(bad_ws, worker_root=fresh_root, reset_fixture=_leaky_launch_reset)
+    if launch_path == "run-arm":
+        arm_run = run_arm(bad_ws, lane, environ=caller_env)
+        assert "blinding-violation" in arm_run.refusals
+        assert (arm_run.returncode, arm_run.reported_model, arm_run.stream_path) == (None, None, None)
+        assert not record_path.exists()
+        return
 
     transport = _RecordingTransport()
     runner = GeminiTrialRunner(
-        launch_ws,
+        bad_ws,
         transport,
         tmp_path / f"attempts-f1-{case}",
         clock=lambda: transport.now,
@@ -1145,20 +1176,50 @@ def test_neon_3_f1_refuses_prepared_root_blinding_leaks(trial_env: dict[str, obj
     assert runner.attempt_id_for_lane(lane.lane_id) is None
 
 
-def test_neon_3_f1_blind_brief_and_clean_reset_still_succeeds(trial_env: dict[str, object]) -> None:
+@pytest.mark.parametrize("brief_kind", ["plain", "trial-formatter"])
+def test_neon_3_f1_blind_brief_and_clean_reset_still_succeeds(
+    trial_env: dict[str, object],
+    brief_kind: str,
+) -> None:
     tmp_path: Path = trial_env["tmp_path"]
     ws: TrialWorkspace = trial_env["ws"]
     caller_env: dict[str, str] = trial_env["caller_env"]
 
     key = tmp_path / "answer-key.json"
-    key.write_text('{"answer": "redacted-defect-id"}\n', encoding="utf-8")
+    key.write_text('{"expected_cause":"ticket 4 title mismatch","expected_result":"fail"}', encoding="utf-8")
     peer_dir = tmp_path / "peer-evidence"
     peer_dir.mkdir()
     (peer_dir / "report.json").write_text('{"peer": "verdict"}\n', encoding="utf-8")
-    clean_ws = replace(ws, outside=(key, peer_dir))
+    (peer_dir / "empty.json").write_text("{}\n", encoding="utf-8")
 
-    arm_run = run_arm(clean_ws, _lane(), environ=caller_env)
+    if brief_kind == "plain":
+        lane = _lane()
+    else:
+        probe_job = ProbeJob(lane=_lane().lane_id, run_id="run-1", runner="local-docker", probes=())
+        blind_brief = qa_provider_trial._blinded_brief(
+            "gemini-trial",
+            probe_job,
+            qa_provider_trial.build_manifest().blinded_case_payload(),
+        )
+        lane = replace(_lane(), brief=blind_brief)
+
+    arm_ws = replace(ws, worker_root=tmp_path / f"worker-arm-{brief_kind}", outside=(key, peer_dir))
+    arm_run = run_arm(arm_ws, lane, environ=caller_env)
     assert (arm_run.refusals, arm_run.returncode, arm_run.reported_model) == ((), 0, NEON_LOW)
+
+    launch_ws = replace(ws, worker_root=tmp_path / f"worker-launch-{brief_kind}", outside=(key, peer_dir))
+    transport = _RecordingTransport()
+    runner = GeminiTrialRunner(
+        launch_ws,
+        transport,
+        tmp_path / f"attempts-control-{brief_kind}",
+        clock=lambda: transport.now,
+        timeout_seconds=10,
+        environ=caller_env,
+    )
+    launched = runner.launch(lane)
+    assert launched.adopted is False
+    assert len(transport.starts) == 1
 
 
 def test_neon_3_f2_collect_preserves_evidence_on_timeout(trial_runner, tmp_path: Path) -> None:
