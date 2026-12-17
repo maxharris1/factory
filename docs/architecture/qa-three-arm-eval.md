@@ -243,11 +243,65 @@ and prospective budget from the `budget` subcommand. The frozen criteria fix:
   keyed and ordered canonically by arm label, so permuting arm labels only permutes
   the report.
 
+## Joint assignment coverage is a forecast
+
+`tickets_per_arm` and `total_tickets` stay the frozen budget. The nominal
+`total_tickets` is sized so the limiting arm *expects* its minimum, which does
+not guarantee that every arm reaches it. The chance can be low (about 19% for
+40/30/30 below) or moderate (about 65% for 45/45/10 with one ticket per arm and
+ten tickets), and it is never certain. The `budget` subcommand therefore adds
+`assignment_coverage`. It holds the chance that all three live arms reach
+`tickets_per_arm` assignments, and you can ask for the volume that reaches a
+stated chance with `--coverage-target`.
+
+- **Conditional on stated assumptions.** `assumptions` lists them: each live
+  ticket is assigned once and independently at the frozen `target_shares`,
+  every assignment counts toward its arm, and the live volume is fixed in
+  advance. `target_shares` lists all three input shares. Routing that is not
+  independent, drift, unserved or ungraded tickets all change the real chance.
+- **Exact under those assumptions.** `method` is `exact-multinomial`: a sum
+  over the multinomial distribution, with no sampling or normal approximation.
+  `total_tickets_for_coverage_target` is the smallest volume whose coverage
+  reaches the target, using a binary search, because coverage never falls as
+  volume grows. The search computes coverage in floating point and settles
+  any comparison within `CLOSE_CALL_MARGIN` (1e-7) of the target in exact
+  rational arithmetic, reading each share and the target as their decimal
+  values. If a close call falls above `MAX_EXACT_VERIFIED_TICKETS` (5,000)
+  live tickets, the minimum is `null` and `unavailable` is
+  `close-call-beyond-exact-verification-limit`. Above `MAX_ENUMERATED_TICKETS`
+  (50,000) live tickets, the estimate is `null` and `unavailable` is
+  `beyond-exact-enumeration-limit`. Neither is replaced by an approximation or
+  an unsupported minimum.
+- **Not power, service, grading or authorization.** `distinct_from` names
+  them. Coverage is only the chance that the *assignments* arrive. Power is a
+  separate question that assumes the sample was reached. Service and grading
+  determine whether an assignment becomes usable evidence. A forecast does not
+  authorize spending or more traffic.
+
+With 40/30/30, `tickets_per_arm = 356` and the nominal 1,187 tickets, the
+coverage is about 19.33%. The first volume with at least 95% coverage is
+1,292. Coverage is computed per share, so it is the same whichever arm holds
+which share.
+
+Realized assignments take precedence over the forecast. Once tickets are
+assigned, the `report` subcommand counts what actually happened. Each live
+ticket counts once in its assigned arm, however many retries it had. Matched
+`control` tickets never count toward live shares or minimums. The
+`under-budget`, `drifted`, `incomplete`, `unverified` and `unexposed` gates
+keep a comparison `inconclusive` when the actual evidence falls short.
+Neither the forecast nor extra tickets change those gates. The coverage target
+is not part of the criteria, so it leaves the criteria digest and the frozen
+budget unchanged. `report` never reads it. Extra tickets in other arms
+cannot make up for an arm below `tickets_per_arm`. Extending a frozen trial
+after looking at outcomes is a new set of criteria with a new digest, not a
+change that a forecast can authorize.
+
 ## Commands
 
 ```sh
 python3 scripts/qa_three_arm_eval.py budget --synthetic --format json
 python3 scripts/qa_three_arm_eval.py budget --criteria criteria.json --format json
+python3 scripts/qa_three_arm_eval.py budget --synthetic --coverage-target 0.95 --format json
 python3 scripts/qa_three_arm_eval.py report --synthetic --format json
 python3 scripts/qa_three_arm_eval.py report --cohort cohort.json --frozen-digest <digest> --format json
 ```

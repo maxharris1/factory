@@ -173,9 +173,12 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
 reliability even when attribution fails. Platform credit requires consistent,
 fresh receipts for the attempt, runner and environment fingerprint. A Gemini
 run on Cursor belongs to Cursor. Model credit also requires a single receipt
-that confirms the pinned model and matching effort setting. The
-[profile tests](../tests/test_qa_trial_profiles.py) show how a provider
-record can establish the environment while leaving the model unverified.
+that confirms the pinned model and matching effort setting. For
+[exact profile credit](../docs/architecture/qa-trial-profiles.md), an
+independent receipt must confirm both explicit pins. If either arm omits
+effort, the strongest comparison is `model`. The
+[profile tests](../tests/test_qa_trial_profiles.py) cover both labels and
+show why a provider record alone can establish only the environment.
 
 ## How do we score the three-arm QA trial?
 

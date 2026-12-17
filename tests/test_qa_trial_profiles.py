@@ -7,7 +7,7 @@ import urllib.request
 
 import pytest
 
-from lib.qa_runners import AgentInfo, Lane
+from lib.qa_runners import AgentInfo, Lane, LaunchFailed
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.qa_trial_limits import TRIAL_PROVIDERS
@@ -26,9 +26,11 @@ from lib.qa_trial_profiles import (
     bind_profile,
     claude_capabilities,
     claude_receipt,
+    classify_profile,
     cursor_capabilities,
     cursor_receipt,
     environment_fingerprint,
+    expressible_profiles,
     lane_for,
     profile_report,
     qualify_attempt,
@@ -37,19 +39,23 @@ from lib.qa_trial_readiness import PairReadinessReport, ReadinessRefusal
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 
 
-
-def _cursor_model(model_id: str, *params: dict[str, str]) -> dict[str, object]:
-    variants = [{"params": [], "displayName": model_id, "isDefault": True}]
-    variants += [{"params": [param], "displayName": f"{model_id} {param['value']}"} for param in params]
-    return {"id": model_id, "displayName": model_id, "variants": variants}
-
-
+FAST = {"id": "fast", "value": "true"}
+COMPOSER = {
+    "id": "composer-2",
+    "displayName": "Composer 2",
+    "aliases": ["composer-latest", "composer"],
+    "parameters": [{"id": "fast", "values": [{"value": "false"}, {"value": "true"}]}],
+    "variants": [
+        {"params": [FAST], "displayName": "Composer 2", "isDefault": True},
+        {"params": [{"id": "fast", "value": "false"}], "displayName": "Composer 2"},
+    ],
+}
 CURSOR_MODELS_REPLY = {
     "items": [
-        _cursor_model("claude-4-sonnet-thinking"),
-        _cursor_model("o3", {"id": "reasoning", "value": "high"}),
-        _cursor_model("gemini-2.5-pro"),
-        _cursor_model("auto"),
+        COMPOSER,
+        {"id": "claude-4-sonnet-thinking", "variants": [{"params": [], "isDefault": True}]},
+        {"id": "gemini-2.5-pro"},
+        {"id": "auto"},
     ]
 }
 CLAUDE_MODELS_REPLY = {
@@ -140,6 +146,9 @@ def test_default_alias_and_omitted_effort_are_distinguishable_from_pin(provider:
         profile = bind_profile(_request(provider, model), capabilities, READY).profile
         assert profile is not None
         assert profile.model == model
+        status = "exact" if label == "pin" else "unknown"
+        assert classify_profile(_request(provider, model), capabilities) == (status, None)
+        assert _lane(profile).model_params == ()
         kinds[label] = (profile.model_kind, profile.effort_kind)
 
     assert kinds == {
@@ -177,57 +186,128 @@ def test_cursor_v1_items_reply_binds_exact_id_as_pin() -> None:
     )
 
 
-def test_cursor_variant_params_the_runner_cannot_send_are_refused() -> None:
-    binding = bind_profile(_request("cursor-cloud", "o3", "high"), _capabilities("cursor-cloud"), READY)
+def test_advertised_variant_reaches_launch_unchanged(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        request = _request("cursor-cloud", "composer-2", "fast=true")
+        binding = bind_profile(request, _cursor_advertised(fake), READY)
+        assert binding.refusals == ()
+        assert binding.profile is not None
+        assert binding.profile.effort_kind == "pin"
+        _cursor_runner(fake, tmp_path).launch(_lane(binding.profile))
+        (launch,) = _agent_launches(fake)
+        assert launch.json_body["model"] == {"id": "composer-2", "params": [{"id": "fast", "value": "true"}]}
 
-    assert binding.profile is None
-    assert [(r.code, r.field) for r in binding.refusals] == [("unsupported_effort", "effort")]
+
+def test_expressible_profiles_lists_only_advertised_pairs() -> None:
+    assert expressible_profiles(_capabilities("cursor-cloud")) == (
+        ("composer-2", None),
+        ("composer-2", "fast=true"),
+        ("composer-2", "fast=false"),
+        ("claude-4-sonnet-thinking", None),
+        ("gemini-2.5-pro", None),
+    )
+    assert expressible_profiles(_capabilities("claude-cloud")) == (
+        ("claude-opus-4-1-20250805", None),
+        ("claude-sonnet-4-20250514", None),
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "effort", "status", "code"),
+    [
+        ("cursor-cloud", "composer-2", None, "exact", None),
+        ("cursor-cloud", "composer-2", "fast=true", "exact", None),
+        ("cursor-cloud", "composer-2", "fast=true,fast=false", "unsupported", "unsupported_effort"),
+        ("cursor-cloud", "composer-2", "fast", "unsupported", "unsupported_effort"),
+        ("cursor-cloud", "composer-2", "high", "unsupported", "unsupported_effort"),
+        ("cursor-cloud", PINS["cursor-cloud"], "fast=true", "unsupported", "unsupported_effort"),
+        ("cursor-cloud", "gemini-2.5-pro", "fast=true", "unknown", "unknown_effort"),
+        ("cursor-cloud", "composer-latest", "fast=true", "unknown", "unknown_effort"),
+        ("cursor-cloud", "auto", "fast=true", "unknown", "unknown_effort"),
+        ("cursor-cloud", None, "fast=true", "unknown", "unknown_effort"),
+        ("cursor-cloud", "missing", None, "unsupported", "unsupported_model"),
+        ("claude-cloud", PINS["claude-cloud"], None, "exact", None),
+        ("claude-cloud", PINS["claude-cloud"], "high", "unknown", "unknown_effort"),
+        ("claude-cloud", "sonnet", "high", "unknown", "unknown_effort"),
+        ("claude-cloud", None, "high", "unknown", "unknown_effort"),
+        ("claude-cloud", "missing", None, "unsupported", "unsupported_model"),
+    ],
+)
+def test_classify_profile_exact_unsupported_unknown(
+    provider: str, model: str | None, effort: str | None, status: str, code: str | None, tmp_path: Path
+) -> None:
+    request = _request(provider, model, effort)
+    capabilities = _capabilities(provider)
+    classification, refusal = classify_profile(request, capabilities)
+    assert classification == status
+    binding = bind_profile(request, capabilities, READY)
+    if code is None:
+        assert refusal is None and binding.profile is not None
+        assert (binding.profile.model, binding.profile.effort) == (model, effort)
+        return
+    assert binding.profile is None and binding.refusals == (refusal,)
+    field = "model" if code == "unsupported_model" else "effort"
+    assert (refusal.code, refusal.provider, refusal.field) == (code, provider, field)
+    if provider == "claude-cloud":
+        runner = ClaudeCloudRunner(ClaudeCloudConfig(config_dir=None, work_root=tmp_path), environ={})
+        with pytest.raises(TypeError):
+            runner.build_launch_argv(_lane(binding.profile))
+        return
+    with CursorApiFake() as fake:
+        with pytest.raises(TypeError):
+            _cursor_runner(fake, tmp_path).launch(_lane(binding.profile))
+        assert fake.requests == []
 
 
 def test_cursor_alias_binds_only_when_advertised() -> None:
-    capabilities = cursor_capabilities({"items": [_cursor_model("o3")]})
-
+    capabilities = cursor_capabilities({"items": [COMPOSER]})
+    assert bind_profile(_request("cursor-cloud", "composer-latest"), capabilities, READY).profile.model_kind == "alias"
     binding = bind_profile(_request("cursor-cloud", "auto"), capabilities, READY)
-
     assert binding.profile is None
     assert [r.code for r in binding.refusals] == ["unsupported_model"]
 
 
-def test_advertised_effort_binds_as_pin_but_no_runner_can_launch_it() -> None:
-    capabilities = Capabilities("claude-cloud", (AdvertisedModel("claude-sonnet-4-20250514", ("high",)),), frozenset())
-
-    profile = bind_profile(_request("claude-cloud", "claude-sonnet-4-20250514", "high"), capabilities, READY).profile
-
-    assert profile is not None
-    assert (profile.model_kind, profile.effort, profile.effort_kind) == ("pin", "high", "pin")
+def test_only_complete_safe_combinations_are_advertised() -> None:
+    other = {"id": "a", "value": "1"}
+    variants = [
+        {"params": params} for params in (
+            [FAST, other], [FAST, FAST], [FAST, {"id": "fast", "value": "false"}],
+            [FAST, {}], [FAST, None], [{"id": "fast", "value": True}], [{"id": "fast", "value": "/unsafe"}],
+            [{"id": "a", "value": "1,fast=true"}], None, "fast=true",
+        )
+    ]
+    capabilities = cursor_capabilities({"items": [{"id": "synthetic", "variants": variants}]})
+    assert expressible_profiles(capabilities) == (("synthetic", None), ("synthetic", "a=1,fast=true"))
+    profile = bind_profile(_request("cursor-cloud", "synthetic", "a=1,fast=true"), capabilities, READY).profile
+    assert _lane(profile).model_params == (("a", "1"), ("fast", "true"))
+    for effort in ("a=1", "fast=true", "fast=true,a=1", "a=1,fast=false"):
+        assert bind_profile(_request("cursor-cloud", "synthetic", effort), capabilities, READY).profile is None
     with pytest.raises(ValueError):
-        _lane(profile)
+        _lane(dataclasses.replace(profile, params=()))
 
 
-@pytest.mark.parametrize("provider", TRIAL_PROVIDERS)
-@pytest.mark.parametrize(
-    ("model", "effort", "code", "field"),
-    [
-        ("gpt-9-unreleased", None, "unsupported_model", "model"),
-        ("pin", "high", "unsupported_effort", "effort"),
-        ("alias", "high", "unsupported_effort", "effort"),
-        (None, "low", "unsupported_effort", "effort"),
-    ],
-)
-def test_unsupported_variant_refuses_before_launch(
-    provider: str, model: str | None, effort: str | None, code: str, field: str, tmp_path: Path
-) -> None:
-    model = {"pin": PINS[provider], "alias": ALIASES[provider]}.get(model, model)
-    with CursorApiFake() as fake:
-        capabilities = _cursor_advertised(fake) if provider == "cursor-cloud" else _capabilities(provider)
+def test_parameter_options_alone_cannot_authorize_a_variant() -> None:
+    limited = {**COMPOSER, "variants": COMPOSER["variants"][:1]}
+    capabilities = cursor_capabilities({"items": [limited]})
+    binding = bind_profile(_request("cursor-cloud", "composer-2", "fast=false"), capabilities, READY)
+    assert binding.profile is None
+    assert [r.code for r in binding.refusals] == ["unsupported_effort"]
 
-        binding = bind_profile(_request(provider, model, effort), capabilities, READY)
 
-        assert binding.profile is None
-        assert [(r.code, r.field, r.provider) for r in binding.refusals] == [(code, field, provider)]
-        with pytest.raises(TypeError):
-            _cursor_runner(fake, tmp_path).launch(_lane(binding.profile))
-        assert _agent_launches(fake) == []
+def test_claude_effort_is_unknown_and_never_reaches_argv(tmp_path: Path) -> None:
+    model = PINS["claude-cloud"]
+    capabilities = Capabilities("claude-cloud", (AdvertisedModel(model, ("high",), True),), frozenset())
+    assert expressible_profiles(capabilities) == ((model, None),)
+    binding = bind_profile(_request("claude-cloud", model, "high"), capabilities, READY)
+    assert binding.profile is None
+    assert [r.code for r in binding.refusals] == ["unknown_effort"]
+    bound = _bound("claude-cloud", model)
+    params = (("fast", "true"),)
+    with pytest.raises(ValueError):
+        _lane(dataclasses.replace(bound, effort="fast=true", effort_kind="pin", params=params))
+    runner = ClaudeCloudRunner(ClaudeCloudConfig(config_dir=None, work_root=tmp_path), environ={})
+    with pytest.raises(LaunchFailed, match="model_params"):
+        runner.build_launch_argv(dataclasses.replace(_lane(bound), model_params=params))
 
 
 @pytest.mark.parametrize(
@@ -256,6 +336,7 @@ def test_binding_requires_capable_readiness(readiness: object) -> None:
         {"items": [{"id": "o3"}, {"id": 7}]},
         {"items": [{"id": "o3"}, "gemini-2.5-pro"]},
         {"items": [{"id": "../etc"}]},
+        {"items": [COMPOSER, {"id": "composer-2"}]},
         {"models": ["o3"]},
         {"data": [{"id": "o3"}]},
     ],
@@ -266,6 +347,10 @@ def test_malformed_cursor_reply_advertises_nothing(reply: object) -> None:
     binding = bind_profile(_request("cursor-cloud", None), capabilities, READY)
 
     assert capabilities is None
+    assert expressible_profiles(capabilities) == ()
+    assert classify_profile(_request("cursor-cloud", "composer-2", "fast=true"), capabilities) == (
+        "unknown", binding.refusals[0]
+    )
     assert [(r.code, r.field) for r in binding.refusals] == [("invalid_field", "capabilities")]
 
 
@@ -293,7 +378,10 @@ def test_binding_refusal_reasons_are_bounded() -> None:
         bind_profile(
             _request("claude-cloud", PINS["claude-cloud"], "max-eff-/root/x"), _capabilities("claude-cloud"), READY
         ),
-        bind_profile(_request("cursor-cloud", "o3", "/home/alice/effort"), cursor_capabilities(hostile_payload), None),
+        bind_profile(_request("cursor-cloud", "composer-2", "fast=/home/alice"), _capabilities("cursor-cloud"), READY),
+        bind_profile(
+            _request("cursor-cloud", "composer-2", "/home/alice/effort"), cursor_capabilities(hostile_payload), None
+        ),
         bind_profile(ProfileRequest(hostile_provider, "../../etc/passwd", 3, "/home/alice"), hostile_payload, READY),
         bind_profile(hostile_payload, None, None),
     ]
@@ -309,8 +397,8 @@ def test_binding_refusal_reasons_are_bounded() -> None:
         assert refusal.reason.startswith(f"{refusal.provider}: {refusal.field} ")
 
 
-def _bound(provider: str = "cursor-cloud", model: str | None = "o3") -> BoundProfile:
-    profile = bind_profile(_request(provider, model), _capabilities(provider), READY).profile
+def _bound(provider: str = "cursor-cloud", model: str | None = "composer-2", effort: str | None = None) -> BoundProfile:
+    profile = bind_profile(_request(provider, model, effort), _capabilities(provider), READY).profile
     assert profile is not None
     return profile
 
@@ -401,13 +489,56 @@ def test_receipts_must_agree_on_observed_settings(field: str, value: str) -> Non
 
 
 def test_one_receipt_must_attest_both_pins() -> None:
-    bound = dataclasses.replace(_bound(), effort_kind="pin", effort="high")
+    bound = _bound(effort="fast=true")
     assert _qualify(bound, _receipt(bound)).model_attributed
     split = _qualify(bound, _receipt(bound, effort=None), _receipt(bound, model=None))
     assert split.platform_attributed and not split.model_attributed
     mismatch = _qualify(bound, _receipt(bound, effort="low"))
     assert not mismatch.model_attributed
     assert [r.field for r in mismatch.refusals] == ["effort"]
+
+
+def test_variant_profile_needs_an_independent_matching_receipt() -> None:
+    bound = _bound(effort="fast=true")
+    agent = {
+        "id": "attempt-1",
+        "env": {"id": ENVIRONMENTS["cursor-cloud"]},
+        "model": {"id": bound.model, "params": [FAST]},
+    }
+    provider = cursor_receipt(agent, "attempt-1", 115)
+    assert provider is not None and provider.model is provider.effort is None
+    default = _bound(model=None)
+    uncredited = [
+        _qualify(bound, provider),
+        _qualify(bound, _receipt(bound, source="provider")),
+        _qualify(dataclasses.replace(bound, params=()), _receipt(bound)),
+        _qualify(bound, _receipt(bound, source="requested")),
+        _qualify(default, _receipt(default, model=bound.model)),
+        _qualify(bound),
+        _qualify(bound, _receipt(bound, model="different")),
+        _qualify(bound, _receipt(bound, effort="fast=false")),
+        _qualify(bound, _receipt(bound, recorded_at=99)),
+        _qualify(bound, _receipt(bound, model=None), _receipt(bound, effort=None)),
+    ]
+    assert all(v.counts_in_reliability and not v.profile_attributed for v in uncredited)
+    credited = _qualify(bound, provider, _receipt(bound))
+    assert credited.profile_attributed and credited.model_attributed
+    report = profile_report([*uncredited, credited])
+    row = next(c for c in report.coverage if c.provider == bound.provider)
+    assert row.returned == row.attempts == len(uncredited) + 1
+    assert row.profile_attributed == 1
+
+
+def test_model_only_comparison_is_labeled_apart_from_profile() -> None:
+    cursor = _bound(effort="fast=true")
+    claude = _bound("claude-cloud", PINS["claude-cloud"])
+    variant = _qualify(cursor, _receipt(cursor))
+    model = _qualify(claude, _receipt(claude))
+    assert not model.profile_attributed
+    assert profile_report([variant, model]).comparison == "model"
+    synthetic = dataclasses.replace(model, profile_attributed=True)
+    assert profile_report([variant, synthetic]).comparison == "profile"
+    assert profile_report([variant, synthetic, model]).comparison == "model"
 
 
 def test_cursor_agent_receipt_binds_observed_environment_and_agent(tmp_path: Path) -> None:
@@ -530,7 +661,7 @@ def test_offline_pinned_pair_reports_a_model_comparison(tmp_path: Path) -> None:
 
     assert report.comparison == "model"
     assert report.refusals == ()
-    assert _counts(report) == {"claude-cloud": (0, 1, 1, 1, 1), "cursor-cloud": (0, 1, 1, 1, 1)}
+    assert _counts(report) == {"claude-cloud": (0, 1, 1, 1, 1, 0), "cursor-cloud": (0, 1, 1, 1, 1, 0)}
 
 
 def test_platform_comparison_without_model_comparison(tmp_path: Path) -> None:
@@ -551,7 +682,7 @@ def test_platform_comparison_without_model_comparison(tmp_path: Path) -> None:
 
     assert report.comparison == "platform"
     assert report.refusals == ()
-    assert _counts(report) == {"claude-cloud": (0, 1, 1, 1, 0), "cursor-cloud": (0, 1, 1, 1, 0)}
+    assert _counts(report) == {"claude-cloud": (0, 1, 1, 1, 0, 0), "cursor-cloud": (0, 1, 1, 1, 0, 0)}
 
 
 def _binding_refusals(fake: CursorApiFake) -> dict[str, ProfileBinding]:
@@ -561,7 +692,8 @@ def _binding_refusals(fake: CursorApiFake) -> dict[str, ProfileBinding]:
         "invalid_provider": bind_profile(outside_trial, capabilities, READY),
         "readiness_not_capable": bind_profile(_request("cursor-cloud", None), capabilities, PairReadinessReport()),
         "unsupported_model": bind_profile(_request("cursor-cloud", "gpt-9-unreleased"), capabilities, READY),
-        "unsupported_effort": bind_profile(_request("cursor-cloud", "o3", "high"), capabilities, READY),
+        "unsupported_effort": bind_profile(_request("cursor-cloud", "composer-2", "high"), capabilities, READY),
+        "unknown_effort": bind_profile(_request("cursor-cloud", "auto", "fast=true"), capabilities, READY),
         "invalid_field": bind_profile(_request("cursor-cloud", None), None, READY),
     }
 
@@ -603,7 +735,7 @@ def test_each_refusal_is_reported_and_blocks_any_comparison(tmp_path: Path) -> N
         if isinstance(outcome, ProfileBinding):
             assert cursor_counts[:2] == ((0, 0) if code == "invalid_provider" else (1, 0)), code
         else:
-            assert cursor_counts == (0, 1, 1, 0, 0), code
+            assert cursor_counts == (0, 1, 1, 0, 0, 0), code
 
 
 def test_launched_attempt_with_matching_evidence_still_compares(tmp_path: Path) -> None:
@@ -632,7 +764,7 @@ def test_missing_or_malformed_outcomes_report_no_comparison(outcomes: object) ->
     verdicts = outcomes if not isinstance(outcomes, list) else [*outcomes, _qualify(claude, _receipt(claude))]
     report = profile_report(verdicts)
     assert report.comparison == "none"
-    assert _counts(report)["cursor-cloud"] == (0, 0, 0, 0, 0)
+    assert _counts(report)["cursor-cloud"] == (0, 0, 0, 0, 0, 0)
 
 
 def test_an_unreadable_outcome_blocks_an_otherwise_attributed_pair() -> None:
@@ -661,14 +793,17 @@ def test_one_unattributed_attempt_blocks_the_comparison() -> None:
     claude_ok = _qualify(claude, _receipt(claude))
     report = _report(_qualify(cursor, _receipt(cursor)), _qualify(cursor, returned=False), claude_ok)
     assert report.comparison == "none"
-    assert _counts(report)["cursor-cloud"] == (0, 2, 1, 1, 1)
+    assert _counts(report)["cursor-cloud"] == (0, 2, 1, 1, 1, 0)
 
 
 def test_report_never_leaks_payloads_or_locators() -> None:
     raw = "/home/alice/sk-ant-api03-SECRET acct_12345@example.com https://api.cursor.com/v1/agents/bc-77"
     cursor = _bound("cursor-cloud", PINS["cursor-cloud"])
+    variant = _bound(effort="fast=true")
     forged_refusal = ReadinessRefusal(code=raw, field=raw, provider=raw, reason=raw)
     outcomes = [
+        _qualify(variant, _receipt(variant)),
+        bind_profile(_request("cursor-cloud", "auto", raw), _capabilities("cursor-cloud"), READY),
         bind_profile(_request("cursor-cloud", raw), _capabilities("cursor-cloud"), READY),
         bind_profile(ProfileRequest(raw, raw, raw, raw), {"items": [{"id": raw}]}, READY),
         _qualify(cursor, _receipt(cursor, model=raw, effort=raw, environment_fingerprint=raw)),
@@ -682,7 +817,10 @@ def test_report_never_leaks_payloads_or_locators() -> None:
     report = profile_report(outcomes)
 
     rendered = json.dumps(dataclasses.asdict(report)) + repr(report)
-    for leaked in ("/home", "alice", "sk-ant", "SECRET", "acct_", "example.com", "https", "bc-77", "payload"):
+    for leaked in (
+        "/home", "alice", "sk-ant", "SECRET", "acct_", "example.com", "https", "bc-77",
+        "payload", "composer-2", "fast", variant.environment_fingerprint,
+    ):
         assert leaked not in rendered
     assert report.comparison == "none"
     assert all(isinstance(c, ProviderCoverage) for c in report.coverage)
