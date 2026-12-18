@@ -24,12 +24,14 @@ from lib.qa_lane_diagnosis import (
     SPACING_OUTCOMES,
     AttemptStart,
     AttemptStopReply,
+    ObservedStart,
     RecoveryCase,
     SpacingOutcomes,
     _iso_utc_epoch,
     _parse_progress_record,
     build_diagnosis,
     canonical_recovery_cases,
+    load_heartbeats,
     load_observations_from_db,
     load_progress,
     render_text,
@@ -3641,3 +3643,311 @@ def test_gemini_trial_rows_replay_from_db_without_moving_legacy_figures(tmp_path
     assert "gemini-trial:" in rendered
     for private in (attempt, "0123456789abcdef01234567", "local-trial://"):
         assert private not in rendered
+
+
+_LATE = ((34, None), (140, ((30, "started"),)))
+_ON_TIME = ((34, ((5, "started"),)), (140, None))
+_UNAVAILABLE = ObservedStart(1, "unknown", "unavailable", None, "unavailable", None, None)
+
+
+def _delivered_lane(
+    tmp_path: Path, replay_root: Path, deliveries: tuple[tuple[int, tuple[tuple[int, str], ...] | None], ...],
+) -> tuple[Lab, LaneRow]:
+    lab, row, _ = _heartbeat_lab(tmp_path, replay_root)
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+            " VALUES (?, ?, '784', ?, 1, 'full', ?, 'primary', ?, 'running', ?)",
+            (row.run_id, CLOUD_REPO, HEAD_A, row.runner, row.job_id, row.started_at),
+        )
+    t = int(row.started_at)
+    for read_at, entries in deliveries:
+        if entries is None:
+            lab.storage.objects.pop(_heartbeat_key(row), None)
+        else:
+            lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, *(f"{t + at} {e}" for at, e in entries))
+        _private_poll(lab, row.started_at + read_at)
+    _time_out(lab, row)
+    return lab, row
+
+
+def _health(capsys, lab: Lab, row: LaneRow, cut: int, *extra: str, progress: Path | None = None) -> str:
+    db = lab.run.queue.path
+    assert qa_lane_health.main([
+        "--project", CLOUD_REPO,
+        "--since", _iso_utc_epoch(row.started_at - 60),
+        "--until", _iso_utc_epoch(int(row.started_at) + cut),
+        "--db", str(db),
+        "--progress", str(progress or db.parent / "qa-progress"),
+        *extra,
+    ]) == 0
+    return capsys.readouterr().out
+
+
+def _observed_line(t: int, channel: str, seen: int | None, execution: str, cls: str | None, last: int | None) -> str:
+    return (
+        f"    observed: attempt=1 offer=requested channel={channel} "
+        f"first_seen_at={'none' if seen is None else _iso_utc_epoch(t + seen)} execution={execution} "
+        f"class={cls or 'unknown'} last_evidence_at={'unknown' if last is None else _iso_utc_epoch(t + last)}"
+    )
+
+
+def _observed_dict(t: int, channel: str, seen: int | None, execution: str, cls: str | None, last: int | None) -> dict:
+    return {
+        "attempt": 1, "offer": "requested", "channel": channel,
+        "first_seen_at": None if seen is None else _iso_utc_epoch(t + seen), "execution": execution,
+        "start_class": cls, "last_evidence_at": None if last is None else _iso_utc_epoch(t + last),
+    }
+
+
+def _assert_observed(capsys, lab: Lab, row: LaneRow, cut: int, expected: tuple) -> str:
+    t = int(row.started_at)
+    text = _health(capsys, lab, row, cut, "--observed-view")
+    payload = json.loads(_health(capsys, lab, row, cut, "--observed-view", "--format", "json"))
+    assert [line for line in text.splitlines() if line.startswith("    observed: ")] == [_observed_line(t, *expected)]
+    assert payload["runners"]["claude-cloud"]["observed_starts"] == [_observed_dict(t, *expected)]
+    return text
+
+
+@pytest.mark.parametrize("cut", [60, 140])
+def test_observed_view_hides_a_start_the_worker_learned_late(
+    tmp_path: Path, replay_root: Path, capsys, cut: int,
+) -> None:
+    lab, row = _delivered_lane(tmp_path, replay_root, _LATE)
+    t = int(row.started_at)
+
+    text = _assert_observed(capsys, lab, row, cut, ("absent", None, "not-observed", None, None))
+
+    assert f"class=started-then-stalled last_evidence_at={_iso_utc_epoch(t + 30)}" in text
+
+
+@pytest.mark.parametrize("deliveries,cut,expected", [
+    (_ON_TIME, 60, ("valid", 34, "observed", "started-then-stalled", 5)),
+    (_LATE, 400, ("valid", 140, "observed", "started-then-stalled", 30)),
+])
+def test_observed_view_shows_a_start_once_the_worker_read_it(
+    tmp_path: Path, replay_root: Path, capsys, deliveries, cut: int, expected: tuple,
+) -> None:
+    lab, row = _delivered_lane(tmp_path, replay_root, deliveries)
+
+    _assert_observed(capsys, lab, row, cut, expected)
+
+
+_STARTED = ((5, "started"),)
+
+
+@pytest.mark.parametrize("deliveries,cut,expected", [
+    pytest.param(((34, _STARTED), (100, _STARTED), (140, _STARTED)), 120,
+                 ("valid", 34, "uncertain", None, None), id="reread-three-times"),
+    pytest.param(((140, ((30, "started"),)), (230, ((210, "started"),))), 160,
+                 ("valid", 140, "uncertain", None, None), id="replaced-by-newer-fact"),
+    pytest.param(((34, ()), (140, ((30, "started"),))), 60,
+                 ("valid", 34, "uncertain", None, None), id="header-only-then-content"),
+    pytest.param(((34, ()),), 400,
+                 ("valid", 34, "observed", "start-unconfirmed", None), id="header-only-read-is-no-start"),
+    pytest.param(((34, None), (100, ((20, "checkout-start ok"),))), 60,
+                 ("absent", None, "not-observed", None, None), id="delayed-upload"),
+])
+def test_observed_view_reports_uncertainty_after_replacement(
+    tmp_path: Path, replay_root: Path, capsys, deliveries, cut: int, expected: tuple,
+) -> None:
+    lab, row = _delivered_lane(tmp_path, replay_root, deliveries)
+    t = int(row.started_at)
+
+    text = _assert_observed(capsys, lab, row, cut, expected)
+
+    observed = "\n".join(line for line in text.splitlines() if line.startswith("    observed: "))
+    assert "never-started" not in observed
+    assert _iso_utc_epoch(t + 210) not in observed and _iso_utc_epoch(t + 20) not in observed
+
+
+def _claude_lane(lane_id: str = "hb", **kwargs) -> tuple[list[dict], dict]:
+    return (
+        _attempt_obs(lane_id, 0, 600, "timed-out", "no-result-in-time", runner="claude-cloud", **kwargs),
+        _progress_record(lane_id, runner="claude-cloud", milestones={"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 0}),
+    )
+
+
+def _heartbeats(
+    root: Path, *, lane_id: str = "hb", run_id: str = "run-1", attempt: int = 1, offer: str = "requested",
+    reads: tuple[tuple[int, str], ...] = (),
+) -> list[dict]:
+    recorder = ProgressRecorder(root)
+    target = Attempt(lane_id, run_id, attempt, "claude-cloud")
+    recorder.record_heartbeat_offer(target, offer)
+    for at, outcome in reads:
+        recorder.record_heartbeat_read(target, T + at, outcome)
+    return load_heartbeats(root)
+
+
+def _observed_starts(observations, progress, heartbeats, *, cut: float | None = None, runner: str = "claude-cloud"):
+    until = UNTIL if cut is None else SINCE + timedelta(seconds=cut)
+    report = build_diagnosis(
+        observations, progress, repo=REPO, since=SINCE, until=until, heartbeat_records=heartbeats,
+    )
+    return report.runners[runner].observed_starts
+
+
+@pytest.mark.parametrize("offer,shown", [
+    ("requested", "requested"), ("omitted:brief-size", "omitted"), ("not-offered", "not-offered"),
+    ("unknown", "unknown"),
+])
+@pytest.mark.parametrize("reads,channel", [
+    ((), "no-read"),
+    (((10, "absent"),), "absent"),
+    (((10, "read-failed"),), "read-failed"),
+    (((10, "rejected"),), "rejected"),
+    (((10, "valid"),), "valid"),
+])
+def test_observed_view_channel_matrix(tmp_path: Path, offer: str, shown: str, reads, channel: str) -> None:
+    observations, progress = _claude_lane()
+
+    [seen] = _observed_starts(observations, [progress], _heartbeats(tmp_path, offer=offer, reads=reads))
+
+    valid = channel == "valid"
+    assert seen == ObservedStart(
+        1, shown, channel, _iso_utc_epoch(T + 10) if valid else None,
+        "observed" if valid else "not-observed", "start-unconfirmed" if valid else None, None,
+    )
+
+
+@pytest.mark.parametrize("reads,cut,expected", [
+    (((10, "absent"), (50, "valid"), (200, "valid")), 5, ("no-read", None, "not-observed")),
+    (((10, "absent"), (50, "valid"), (200, "valid")), 30, ("absent", None, "not-observed")),
+    (((10, "absent"), (50, "valid"), (200, "valid")), 50, ("absent", None, "not-observed")),
+    (((10, "absent"), (50, "valid"), (200, "valid")), 100, ("valid", 50, "uncertain")),
+    (((10, "absent"), (50, "valid"), (200, "valid")), 300, ("valid", 50, "observed")),
+    (((10, "absent"), (20, "absent"), (50, "rejected")), 30, ("unavailable", None, "not-observed")),
+    (((10, "absent"), (50, "rejected")), 100, ("rejected", None, "not-observed")),
+    (((10, "valid"), (50, "absent")), 30, ("valid", 10, "observed")),
+    (((10, "valid"), (50, "absent")), 100, ("absent", 10, "observed")),
+])
+def test_observed_view_never_projects_later_reads_into_an_earlier_window(
+    tmp_path: Path, reads, cut: int, expected: tuple,
+) -> None:
+    observations, progress = _claude_lane()
+    channel, seen, execution = expected
+
+    [observed] = _observed_starts(observations, [progress], _heartbeats(tmp_path, reads=reads), cut=cut)
+
+    assert (observed.channel, observed.first_seen_at, observed.execution) == (
+        channel, None if seen is None else _iso_utc_epoch(T + seen), execution,
+    )
+    assert observed.start_class == ("start-unconfirmed" if execution == "observed" else None)
+
+
+def _malformed(records: list[dict]) -> list[dict]:
+    return [dict(records[0], schema=2)]
+
+
+def _conflicting(records: list[dict]) -> list[dict]:
+    return [records[0], dict(records[0], offer="not-offered")]
+
+
+@pytest.mark.parametrize("variant", [
+    pytest.param(lambda root: [], id="missing"),
+    pytest.param(lambda root: _malformed(_heartbeats(root, reads=((10, "valid"),))), id="malformed"),
+    pytest.param(lambda root: [dict(_heartbeats(root, reads=((10, "valid"),))[0], counts={"valid": -1})],
+                 id="bad-counts"),
+    pytest.param(lambda root: _conflicting(_heartbeats(root, reads=((10, "valid"),))), id="conflicting"),
+    pytest.param(lambda root: _heartbeats(root, run_id="run-2", reads=((10, "valid"),)), id="foreign-run"),
+    pytest.param(lambda root: _heartbeats(root, attempt=2, reads=((10, "valid"),)), id="foreign-attempt"),
+    pytest.param(lambda root: _heartbeats(root, lane_id="other", reads=((10, "valid"),)), id="foreign-lane"),
+])
+def test_observed_view_marks_unjoinable_records_unavailable(tmp_path: Path, variant) -> None:
+    observations, progress = _claude_lane()
+
+    assert _observed_starts(observations, [progress], variant(tmp_path)) == (_UNAVAILABLE,)
+
+
+def test_observed_view_keeps_a_cursor_control_and_legacy_input_unavailable(tmp_path: Path, capsys) -> None:
+    claude_obs, claude_progress = _claude_lane()
+    cursor_obs = _attempt_obs("cc", 5, 300, "reported", runner="cursor-cloud")
+    cursor_progress = _progress_record("cc", milestones={"LAUNCH_CALLED": 5, "RUNNER_ACCEPTED": 5})
+    heartbeats = _heartbeats(tmp_path / "qa-progress", reads=((10, "valid"),))
+
+    alone = _observed_starts(claude_obs, [claude_progress], heartbeats)
+    both = build_diagnosis(
+        [*claude_obs, *cursor_obs], [claude_progress, cursor_progress],
+        repo=REPO, since=SINCE, until=UNTIL, heartbeat_records=heartbeats,
+    )
+
+    assert both.runners["claude-cloud"].observed_starts == alone
+    assert alone[0].execution == "observed"
+    assert both.runners["cursor-cloud"].observed_starts == (_UNAVAILABLE,)
+
+    obs_file = tmp_path / "observations.jsonl"
+    obs_file.write_text("\n".join(json.dumps(r) for r in [*claude_obs, *cursor_obs]) + "\n", encoding="utf-8")
+    legacy_file = tmp_path / "progress.jsonl"
+    legacy_file.write_text("\n".join(json.dumps(r) for r in (claude_progress, cursor_progress)) + "\n")
+    legacy_dir = tmp_path / "legacy-progress"
+    legacy_dir.mkdir()
+    for record in (claude_progress, cursor_progress):
+        (legacy_dir / f"{record['lane_id']}-1.json").write_text(json.dumps(record))
+    base = ["--project", REPO, "--until", "2026-12-15T00:00:00Z", "--observations", str(obs_file), "--format", "json"]
+    for progress in (legacy_file, legacy_dir):
+        assert qa_lane_health.main([*base, "--progress", str(progress), "--observed-view"]) == 0
+        runners = json.loads(capsys.readouterr().out)["runners"]
+        assert {name: r["observed_starts"] for name, r in runners.items()} == {
+            name: [asdict(_UNAVAILABLE)] for name in ("claude-cloud", "cursor-cloud")
+        }
+    with pytest.raises(SystemExit) as refused:
+        qa_lane_health.main([*base, "--observed-view"])
+    assert refused.value.code == 2
+    assert "--observed-view requires --progress" in capsys.readouterr().err
+
+
+def _without_observed(text: str) -> str:
+    return "".join(line for line in text.splitlines(keepends=True) if not line.startswith("    observed: "))
+
+
+def test_observed_view_golden_and_default_unchanged(tmp_path: Path, replay_root: Path, capsys) -> None:
+    lab, row = _delivered_lane(tmp_path, replay_root, _LATE)
+    progress = lab.run.queue.path.parent / "qa-progress"
+    legacy = tmp_path / "legacy-progress"
+    shutil.copytree(progress, legacy)
+    shutil.rmtree(legacy / "heartbeat")
+
+    for fmt in ("text", "json"):
+        default = _health(capsys, lab, row, 60, "--format", fmt)
+        assert default == _health(capsys, lab, row, 60, "--format", fmt, progress=legacy)
+        observed = _health(capsys, lab, row, 60, "--format", fmt, "--observed-view")
+        if fmt == "text":
+            assert "observed:" not in default and _without_observed(observed) == default
+        else:
+            payload = json.loads(observed)
+            assert [r.pop("observed_starts") for r in payload["runners"].values()]
+            assert payload == json.loads(default)
+            assert "observed_starts" not in default
+
+    run_canary, lane_canary = "run-canary-6722", "lane-canary-6722"
+    observations, record = _claude_lane(lane_canary)
+    record["run_id"] = run_canary
+    cursor_obs = _attempt_obs("cc", 5, 300, "reported", runner="cursor-cloud")
+    progress_records = [record, _progress_record("cc", milestones={"LAUNCH_CALLED": 5, "RUNNER_ACCEPTED": 5})]
+    heartbeats = _heartbeats(
+        tmp_path / "canary", lane_id=lane_canary, run_id=run_canary, offer="omitted:brief-size",
+        reads=((10, "absent"), (50, "valid"), (200, "valid")),
+    )
+    heartbeats.append(dict(heartbeats[0], run_id="run-foreign-6722"))
+    kwargs = dict(repo=REPO, since=SINCE, until=SINCE + timedelta(seconds=100))
+    report = build_diagnosis(
+        [*observations, *cursor_obs], progress_records, heartbeat_records=heartbeats, **kwargs,
+    )
+    assert report == build_diagnosis(
+        list(reversed([*observations, *cursor_obs])), list(reversed(progress_records)),
+        heartbeat_records=list(reversed(heartbeats)), **kwargs,
+    )
+    plain = build_diagnosis([*observations, *cursor_obs], progress_records, **kwargs)
+    assert {name: replace(r, observed_starts=None) for name, r in report.runners.items()} == plain.runners
+    assert (report.reconciliation, report.recovery_replays) == (plain.reconciliation, plain.recovery_replays)
+    text = render_text(report)
+    assert [line for line in text.splitlines() if line.startswith("    observed: ")] == [
+        "    observed: attempt=1 offer=omitted channel=valid first_seen_at=2026-12-14T00:00:50Z "
+        "execution=uncertain class=unknown last_evidence_at=unknown",
+        "    observed: attempt=1 offer=unknown channel=unavailable first_seen_at=none "
+        "execution=unavailable class=unknown last_evidence_at=unknown",
+    ]
+    rendered = text + json.dumps(report_to_dict(report))
+    for canary in (run_canary, lane_canary, "run-foreign-6722", "brief-size", str(tmp_path)):
+        assert canary not in rendered

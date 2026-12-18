@@ -21,6 +21,9 @@ Add `--launch-spacing-seconds N` to also count, per cloud provider, accepted
 attempts by whether their launch came within N seconds of another launch.
 Add `--pool-breakdown` with it to also reconcile reported over settled launches
 and accepted launches per provider and retry stratum.
+
+Add `--observed-view` with `--progress` to also show, per attempt, what the
+worker had read of its Claude heartbeat by `--until`, beside the event-time start.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ if _ROOT not in sys.path:
 from lib.eval_lane_health import EvalLaneHealthError  # noqa: E402
 from lib.qa_lane_diagnosis import (  # noqa: E402
     build_diagnosis,
+    load_heartbeats,
     load_observations,
     load_observations_from_db,
     load_progress,
@@ -101,7 +105,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Opt-in with --launch-spacing-seconds: reconcile launch and acceptance outcomes per retry stratum.",
     )
+    parser.add_argument(
+        "--observed-view",
+        action="store_true",
+        help="Opt-in with --progress: add what the worker had read of each Claude heartbeat by --until.",
+    )
     args = parser.parse_args(argv)
+    if args.observed_view and args.progress is None:
+        parser.error("--observed-view requires --progress")
     if args.pool_breakdown and args.launch_spacing_seconds is None:
         parser.error("--pool-breakdown requires --launch-spacing-seconds")
     for flag, value in (
@@ -133,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             slow_warning_seconds=args.slow_warning_seconds,
             launch_spacing_seconds=args.launch_spacing_seconds,
             pool_breakdown=args.pool_breakdown,
+            heartbeat_records=load_heartbeats(args.progress) if args.observed_view else None,
         )
     except (OSError, ValueError, EvalLaneHealthError) as exc:
         parser.error(str(exc))
