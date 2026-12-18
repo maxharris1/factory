@@ -19,6 +19,7 @@ from lib.qa_lane_diagnosis import DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS, load_obse
 from lib.qa_lane_progress import (
     Attempt,
     LaneProgress,
+    Milestone,
     ObservationRecord,
     ProgressRecorder,
     _parse_observation,
@@ -114,12 +115,35 @@ class StageRow:
             "age": None if clock is None else clock.waiting,
             "observed_age": None if clock is None else clock.observed,
             "visibility": None if clock is None else clock.visibility,
+            "checked": _checked(self.input.record, clock),
             "budget_stage": None if decision is None else decision.stage.label,
             "budget_source": None if decision is None else decision.source,
             "budget_seconds": None if decision is None else decision.seconds,
             "status": self.status,
             "reason": self.reason,
         }
+
+
+Checked = Literal["not-recorded", "result-unreadable", "bundle-unreadable", "not-polled", "result", "no-read"]
+OPEN_GAP_CHECKED: Mapping[str, Checked] = {
+    "list-failed": "result-unreadable",
+    "fetch-failed": "bundle-unreadable",
+    "poll-missed": "not-polled",
+}
+
+
+def _checked(record: ObservationRecord | None, clock: StageClock | None) -> Checked | None:
+    """`result` also covers an empty read and a result awaiting its bundle."""
+    if clock is None or clock.state != "waiting" or clock.boundary != Milestone.CHECKPOINT:
+        return None
+    if record is None or "unknown:not-recorded" in (record.first_gap_at, record.first_read_at, record.quiet):
+        return "not-recorded"
+    if record.gaps and record.gaps[-1].closed_at is None:
+        return OPEN_GAP_CHECKED.get(record.last_failure, "not-recorded")
+    healthy = record.last_healthy_at
+    if healthy is not None and healthy > clock.entered_at and "stale" not in clock.uncertain:
+        return "result"
+    return "no-read"
 
 
 @dataclass(frozen=True)

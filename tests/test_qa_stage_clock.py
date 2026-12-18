@@ -805,7 +805,7 @@ def test_ac4_legacy_and_truncated_files_abstain_without_echoing_their_content(tm
     path = recorder.observation_path(KEY.attempt)
     raw = json.loads(path.read_text(encoding="utf-8"))
     if damage == "legacy":
-        raw = {k: v for k, v in raw.items() if k not in ("first_read_at", "quiet", "quiet_floor")} | {"schema": 1}
+        raw = {k: v for k, v in raw.items() if k not in ("first_read_at", "quiet", "quiet_floor", "last_failure")} | {"schema": 1}
         path.write_text(json.dumps(raw), encoding="utf-8")
     else:
         path.write_text(json.dumps(raw)[:80] + "CANARY-6741", encoding="utf-8")

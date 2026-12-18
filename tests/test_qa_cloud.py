@@ -2012,6 +2012,96 @@ def test_private_intake_read_classes(tmp_path: Path, replay_root: Path, outcome:
     assert record.counts == before.counts | {expected: before.counts.get(expected, 0) + 1}
 
 
+def _checkpoint_watch(lab: Lab, row: LaneRow, at: float) -> dict[str, Any]:
+    from lib.qa_stage_budget import parse_policy
+    from lib.qa_stage_watch import classify, load_watch_inputs
+
+    policy = parse_policy({"name": "experimental", "version": 1, "entries": [{
+        "project": REPO, "provider": row.runner, "stage": ["CHECKPOINT", "BUNDLE"], "lane_role": row.kind,
+        "stratum": "first", "shadow_seconds": 120,
+    }]})
+    snapshot = lab.run.queue.path.parent / "snapshot.db"
+    with closing(sqlite3.connect(lab.run.queue.path)) as live, closing(sqlite3.connect(snapshot)) as frozen:
+        live.backup(frozen)
+        frozen.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+            " VALUES (?, ?, '784', ?, 1, 'full', ?, 'primary', ?, 'running', ?)",
+            (row.run_id, REPO, HEAD_A, row.runner, row.job_id, row.started_at),
+        )
+        frozen.commit()
+    until = datetime.fromtimestamp(at, tz=timezone.utc)
+    inputs = load_watch_inputs(
+        project=REPO, db=snapshot, progress=lab.run.queue.path.parent / "qa-progress",
+        cutoff=until, snapshot_at=until, policy=policy,
+    )
+    [report] = classify(inputs, stale_after=60).report()["rows"]
+    return report
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("case", ["empty", "pending", "bundle-error", "failures", "no-intake"])
+def test_private_stage_watch_after_checkpoint(tmp_path: Path, replay_root: Path, case: str) -> None:
+    def run(fold: bool) -> tuple:
+        root = tmp_path / str(fold)
+        root.mkdir()
+        lab, row = _at_checkpoint(root, replay_root)
+        start = row.started_at
+        before = _observation(lab, row)
+        if row.runner == "claude-cloud":
+            lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(start) + 5} started")
+        if case in ("pending", "bundle-error"):
+            lab.silent.clear()
+            lab.unbundled.add((0, 1))
+        with pytest.MonkeyPatch.context() as fault:
+            if not fold:
+                _fold_off(fault)
+            if case == "bundle-error":
+                fetch = lab.storage.fetch
+
+                def unreadable(key: str, dest: Path, cap: int) -> bool:
+                    if key.endswith(BUNDLE_NAME):
+                        raise StorageError("storage down")
+                    return fetch(key, dest, cap)
+
+                lab.unbundled.clear()
+                fault.setattr(lab.storage, "fetch", unreadable)
+            calls = _intake_calls(lab, fault)
+            for offset in range(90, 211, 30):
+                if case == "failures":
+                    lab.storage.fail.append(StorageError("storage down"))
+                _private_poll(lab, start + offset)
+        assert lab.lanes()[0][3] == "running"
+        with pytest.MonkeyPatch.context() as fault:
+            watched = _intake_calls(lab, fault)
+            report = _checkpoint_watch(lab, row, start + 210)
+        assert watched == []
+        return calls, report, before, _observation(lab, row), row
+
+    calls, report, before, record, row = run(case != "no-intake")
+    start = row.started_at
+    if case != "no-intake":
+        assert calls == run(False)[0]
+    assert (report["boundary"], report["entered_at"], report["age"]) == ("CHECKPOINT", start + 60, 150)
+    assert (report["budget_stage"], report["budget_seconds"]) == (
+        ("CHECKPOINT>BUNDLE", 120) if case in ("empty", "pending") else (None, None)
+    )
+    expected = {
+        "empty": ("visible", "overdue", "observed-wait-over-budget", "result"),
+        "pending": ("visible", "overdue", "observed-wait-over-budget", "result"),
+        "bundle-error": ("unobserved", "unobserved", "observer-gap", "bundle-unreadable"),
+        "failures": ("unobserved", "unobserved", "observer-gap", "result-unreadable"),
+        "no-intake": ("unobserved", "unobserved", "stale-reads", "no-read"),
+    }[case]
+    assert (report["visibility"], report["status"], report["reason"], report["checked"]) == expected
+    if case in ("empty", "pending"):
+        kind = "listed-empty" if case == "empty" else "receipt"
+        assert report["observed_age"] == 150
+        assert record.counts == before.counts | {kind: before.counts.get(kind, 0) + 5}
+    elif case == "no-intake":
+        assert record == before
+    assert not [leak for leak in (row.lane_id, "run-784", "storage down") if leak in json.dumps(report)]
+
+
 def _unreadable_result(lab: Lab, row: LaneRow, fault: pytest.MonkeyPatch) -> None:
     fetch = lab.storage.fetch
     key = lane_prefix(REPO, row.run_id, row.lane_no) + RESULT_NAME

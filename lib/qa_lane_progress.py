@@ -679,6 +679,7 @@ FinalOutcome = Literal[
     "not-read",
 ]
 FirstGapAt = float | Literal["unknown:not-recorded"] | None
+LastFailure = GapCause | Literal["unknown:not-recorded"] | None
 
 MAX_GAPS = 8
 MAX_QUIET = 8
@@ -698,7 +699,8 @@ _OBSERVATION_KEYS_V1: frozenset[str] = frozenset({
     "counts",
     "last_healthy_at",
 })
-OBSERVATION_KEYS: frozenset[str] = _OBSERVATION_KEYS_V1 | {"first_read_at", "quiet", "quiet_floor"}
+_OBSERVATION_KEYS_V2: frozenset[str] = _OBSERVATION_KEYS_V1 | {"first_read_at", "quiet", "quiet_floor"}
+OBSERVATION_KEYS: frozenset[str] = _OBSERVATION_KEYS_V2 | {"last_failure"}
 OBSERVATION_QUIET_KEYS: frozenset[str] = frozenset({"started_at", "ended_at"})
 OBSERVATION_GAP_KEYS: frozenset[str] = frozenset({"opened_at", "cause", "misses", "closed_at", "closed_by"})
 OBSERVATION_COUNT_KEYS: frozenset[str] = frozenset(get_args(GapCause) + get_args(HealthyRead))
@@ -808,8 +810,11 @@ class ObservationRecord:
     first_read_at: FirstGapAt = None
     quiet: QuietHistory = ()
     quiet_floor: float = 0.0
+    last_failure: LastFailure = None
 
     def __post_init__(self) -> None:
+        if self.last_failure not in (None, _NOT_RECORDED, *get_args(GapCause)):
+            raise ValueError("invalid last failure")
         if self.first_gap_at != _NOT_RECORDED:
             object.__setattr__(self, "first_gap_at", _optional_float(self.first_gap_at))
         if self.first_read_at != _NOT_RECORDED:
@@ -912,7 +917,7 @@ def fold_read(
     if kind == "listed-empty" or kind == "receipt" or kind == "rejected":
         if open_gap is not None:
             gaps[-1] = replace(open_gap, closed_at=max(now, open_gap.opened_at), closed_by=kind)
-        return replace(record, gaps=tuple(gaps), counts=counts, last_healthy_at=now)
+        return replace(record, gaps=tuple(gaps), counts=counts, last_healthy_at=now, last_failure=None)
 
     gaps_dropped = record.gaps_dropped
     if open_gap is not None:
@@ -928,6 +933,7 @@ def fold_read(
         gaps=tuple(gaps),
         gaps_dropped=gaps_dropped,
         counts=counts,
+        last_failure=kind,
     )
 
 
@@ -937,7 +943,7 @@ def with_final(record: ObservationRecord, at: float, outcome: FinalOutcome) -> O
 
 def _serialize_observation(record: ObservationRecord) -> dict[str, object]:
     payload: dict[str, object] = {
-        "schema": 2,
+        "schema": 3,
         "lane_id": record.attempt.lane_id,
         "run_id": record.attempt.run_id,
         "attempt": record.attempt.attempt,
@@ -950,6 +956,7 @@ def _serialize_observation(record: ObservationRecord) -> dict[str, object]:
         "first_read_at": record.first_read_at,
         "quiet": record.quiet if record.quiet == _NOT_RECORDED else [asdict(item) for item in record.quiet],
         "quiet_floor": record.quiet_floor,
+        "last_failure": record.last_failure,
     }
     if record.final is not None:
         payload["final"] = asdict(record.final)
@@ -961,7 +968,9 @@ def _parse_observation(raw: object, attempt: Attempt) -> ObservationRecord:
         raise ValueError("observation is not an object")
     keys = set(raw) - {"final"}
     schema = raw.get("schema")
-    if type(schema) is not int or (schema, keys) not in ((1, _OBSERVATION_KEYS_V1), (2, OBSERVATION_KEYS)):
+    if type(schema) is not int or (schema, keys) not in (
+        (1, _OBSERVATION_KEYS_V1), (2, _OBSERVATION_KEYS_V2), (3, OBSERVATION_KEYS),
+    ):
         raise ValueError("observation keys do not match allowlist")
     if (
         raw["lane_id"] != attempt.lane_id
@@ -984,6 +993,7 @@ def _parse_observation(raw: object, attempt: Attempt) -> ObservationRecord:
         first_read_at=_NOT_RECORDED if schema == 1 else raw["first_read_at"],
         quiet=_NOT_RECORDED if schema == 1 else _parse_quiet(raw["quiet"]),
         quiet_floor=0.0 if schema == 1 else raw["quiet_floor"],
+        last_failure=raw["last_failure"] if schema == 3 else _NOT_RECORDED,
     )
 
 
