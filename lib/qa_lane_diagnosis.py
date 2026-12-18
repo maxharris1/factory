@@ -33,6 +33,7 @@ from lib.qa_lane_progress import (
     POOL_MEMBER,
     STOP_REPLY_CLASSES,
     Attempt,
+    HeartbeatRecord,
     LaneProgress,
     LaunchFailureClass,
     Milestone,
@@ -42,6 +43,7 @@ from lib.qa_lane_progress import (
     StopReply,
     StopReplyClass,
     Upload,
+    _parse_heartbeat,
     diagnose,
     last_evidence_at,
     parse_observer_field,
@@ -258,6 +260,22 @@ class AttemptStart:
     last_evidence_at: str | None
 
 
+ObservedOffer = Literal["requested", "omitted", "not-offered", "unknown"]
+ObservedChannel = Literal["no-read", "absent", "read-failed", "rejected", "valid", "unavailable"]
+ObservedExecution = Literal["observed", "not-observed", "uncertain", "unavailable"]
+
+
+@dataclass(frozen=True)
+class ObservedStart:
+    attempt: int | None
+    offer: ObservedOffer
+    channel: ObservedChannel
+    first_seen_at: str | None
+    execution: ObservedExecution
+    start_class: StartClass | None
+    last_evidence_at: str | None
+
+
 @dataclass(frozen=True)
 class LaunchFailureBreakdown:
     total: int
@@ -290,6 +308,7 @@ class RunnerDiagnosis:
     attempt_stop_replies: tuple[AttemptStopReply, ...]
     launch_failures: LaunchFailureBreakdown
     attempt_starts: tuple[AttemptStart, ...]
+    observed_starts: tuple[ObservedStart, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -713,6 +732,51 @@ def _attempt_start(
     return AttemptStart(
         progress.attempt.attempt, stage, start_class(progress), None if evidence is None else _iso_utc_epoch(evidence),
     )
+
+
+def _heartbeat_index(raw_records: Iterable[Mapping[str, object]]) -> dict[Attempt, HeartbeatRecord | None]:
+    index: dict[Attempt, HeartbeatRecord | None] = {}
+    for raw in raw_records:
+        try:
+            attempt = Attempt(raw["lane_id"], raw["run_id"], raw["attempt"], raw["runner"])
+            record = _parse_heartbeat(raw, attempt)
+            if index.setdefault(attempt, record) != record:
+                index[attempt] = None
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return index
+
+
+def _channel_at(record: HeartbeatRecord, until: float, seen: bool) -> ObservedChannel:
+    if record.last_read is not None and record.last_read.at < until:
+        return record.last_read.outcome
+    if seen:
+        return "valid"
+    if record.first_miss_at is None or record.first_miss_at >= until:
+        return "no-read"
+    misses = {outcome for outcome, count in record.counts.items() if outcome != "valid" and count}
+    return misses.pop() if len(misses) == 1 else "unavailable"
+
+
+def _observed_start(
+    attempt: Attempt | None, heartbeats: Mapping[Attempt, HeartbeatRecord | None], start: AttemptStart, until: float,
+) -> ObservedStart:
+    if attempt is None:
+        return ObservedStart(start.attempt, "unknown", "unavailable", None, "unavailable", None, None)
+    record = heartbeats.get(attempt)
+    if record is None:
+        return ObservedStart(attempt.attempt, "unknown", "unavailable", None, "unavailable", None, None)
+    offer: ObservedOffer = "omitted" if record.offer.startswith("omitted") else record.offer
+    seen = record.first_seen_at is not None and record.first_seen_at < until
+    channel = _channel_at(record, until, seen)
+    if not seen:
+        return ObservedStart(attempt.attempt, offer, channel, None, "not-observed", None, None)
+    first_seen = _iso_utc_epoch(record.first_seen_at)
+    if record.last_read.at < until or record.counts.get("valid") == 1:
+        return ObservedStart(
+            attempt.attempt, offer, channel, first_seen, "observed", start.start_class, start.last_evidence_at,
+        )
+    return ObservedStart(attempt.attempt, offer, channel, first_seen, "uncertain", None, None)
 
 
 def _launch_failure(
@@ -1699,6 +1763,7 @@ def build_diagnosis(
     slow_warning_seconds: float | None = None,
     launch_spacing_seconds: float | None = None,
     pool_breakdown: bool = False,
+    heartbeat_records: Iterable[Mapping[str, object]] | None = None,
 ) -> LaneDiagnosisReport:
     if pool_breakdown and launch_spacing_seconds is None:
         raise EvalLaneHealthError("the pool breakdown extends launch spacing and needs launch spacing seconds")
@@ -1730,6 +1795,7 @@ def build_diagnosis(
     )
     progress_index = _agreed_progress(progress_variants, at=math.nextafter(stop_epoch, -math.inf))
     observable_runners = frozenset(activity_observable_runners)
+    heartbeats = None if heartbeat_records is None else _heartbeat_index(heartbeat_records)
 
     runner_lanes: dict[str, list[list[_ResolvedAttempt]]] = defaultdict(list)
     for (_, _, _, _, _, runner), tries in lanes.items():
@@ -1771,6 +1837,7 @@ def build_diagnosis(
         failure_counts: Counter[LaunchFailureClass] = Counter()
         attempt_stop_replies: list[AttemptStopReply] = []
         attempt_starts: list[AttemptStart] = []
+        observed_starts: list[ObservedStart] = []
 
         for attempt in attempts:
             outcomes[attempt.outcome] += 1
@@ -1785,9 +1852,10 @@ def build_diagnosis(
             else:
                 attempt_duration_unknowns[f"unknown:{attempt.outcome}"] += 1
 
+            entry = progress_index.get((attempt.id, attempt.runner))
             progress = _progress_before_cutoff(
                 attempt,
-                progress_index.get((attempt.id, attempt.runner)),
+                entry,
                 until=stop_epoch,
                 activity_observable_runners=observable_runners,
             )
@@ -1841,6 +1909,10 @@ def build_diagnosis(
             attempt_starts.append(
                 _attempt_start(stage, progress, starts.get((attempt.id, attempt.runner)), stop_epoch)
             )
+            if heartbeats is not None:
+                observed_starts.append(
+                    _observed_start(None if entry is None else entry[0], heartbeats, attempt_starts[-1], stop_epoch)
+                )
             stage_counts[stage] += 1
             if duration is not None and attempt.outcome in _LOST_OUTCOMES:
                 stage_lost[stage] += duration
@@ -1922,6 +1994,7 @@ def build_diagnosis(
                 )
             ),
             attempt_starts=tuple(attempt_starts),
+            observed_starts=None if heartbeats is None else tuple(observed_starts),
         )
 
     overall_intervals = {
@@ -2143,6 +2216,11 @@ def load_progress(path: Path) -> list[dict]:
     return _read_json_records(path)
 
 
+def load_heartbeats(progress: Path) -> list[dict]:
+    directory = progress / "heartbeat"
+    return load_progress(directory) if directory.is_dir() else []
+
+
 def _parse_check(raw: object) -> Check | None:
     if not isinstance(raw, Mapping) or not isinstance(raw.get("ok"), bool):
         return None
@@ -2295,6 +2373,12 @@ def render_text(report: LaneDiagnosisReport) -> str:
             lines.append(
                 f"    start: attempt={'?' if start.attempt is None else start.attempt} class={start.start_class} "
                 f"last_evidence_at={start.last_evidence_at or 'unknown'} stage={start.stage}"
+            )
+        for seen in runner.observed_starts or ():
+            lines.append(
+                f"    observed: attempt={'?' if seen.attempt is None else seen.attempt} offer={seen.offer} "
+                f"channel={seen.channel} first_seen_at={seen.first_seen_at or 'none'} execution={seen.execution} "
+                f"class={seen.start_class or 'unknown'} last_evidence_at={seen.last_evidence_at or 'unknown'}"
             )
         lines.append(f"    attempt duration: {_fmt_dist(runner.attempt_duration)}")
         lines.append(f"    time to first evidence: {_fmt_dist(runner.time_to_first_evidence)}")
@@ -2493,6 +2577,9 @@ def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
             for entry in report.recovery_replays
         ],
     }
+    for name, r in report.runners.items():
+        if r.observed_starts is not None:
+            payload["runners"][name]["observed_starts"] = [asdict(entry) for entry in r.observed_starts]
     if report.slow_warning is not None:
         warning = report.slow_warning
         payload["slow_warning"] = {

@@ -124,6 +124,37 @@ the timeout counts. These classes describe the current call only. A missing
 reply cannot establish that a retry is safe. The [helper replay test](../tests/test_qa_claude_cloud.py)
 shows how a lost reply can hide a recorded session.
 
+## When did the worker see a Claude heartbeat?
+
+A Claude lane's heartbeat lines carry producer times, and the attempt's start in
+[the lane diagnosis](../lib/qa_lane_diagnosis.py) filters those times by the
+cutoff. That event-time view stays useful in retrospect, but a line written at
++30 seconds and first read at +140 still counts as a start at a +60 cutoff.
+Add `--observed-view` with `--progress` to
+[qa_lane_health.py](../scripts/qa_lane_health.py) to also show, per attempt,
+what the worker had read before the exclusive cutoff. It reads the separate
+heartbeat record, which keeps the offer, the first valid read, the first miss
+and bounded read counts, but no history of each read.
+
+- **Channel.** `valid` once the first valid read precedes the cutoff. Before
+  that, the first miss gives `absent`, `read-failed` or `rejected` only when the
+  counts show one non-valid outcome. Otherwise the channel is `unavailable`. A
+  cutoff after the last read takes that read's outcome.
+- **Execution.** `observed` shows the event-time start only when one valid read,
+  or every read, came before the cutoff. A valid read alone proves the channel,
+  not a start, so a header-only read stays `start-unconfirmed`. Before any valid
+  read the view is `not-observed` and shows no start, upload or non-start.
+- **Uncertainty.** Rereads or a replacement after the first valid read could
+  have changed the stored facts, so the view reports `uncertain`. It never
+  backdates a later fact or infers a non-start.
+- **Join.** Only a record matching the attempt's lane, run, attempt and runner
+  counts. A missing, malformed, conflicting or foreign record, a Cursor lane and
+  legacy input are `unavailable`, never a clean negative.
+
+Output carries only enum values and times. Without the flag the report is
+unchanged. The [observed-view tests](../tests/test_qa_lane_diagnosis.py) cover
+late arrival, replacement, the channel matrix and default compatibility.
+
 ## How close together were QA launches?
 
 Pass a positive `launch_spacing_seconds` to [build_diagnosis](../lib/qa_lane_diagnosis.py).
