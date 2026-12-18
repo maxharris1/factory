@@ -147,7 +147,7 @@ def _read_db(uri: str, cutoff: float, limit: int):
 
         jobs = rows("id, state, finished_at, detail, attempt", "jobs", "id")
         by_id = {job["id"]: job for job in jobs}
-        runs = rows("job_id, run_id, repo, ticket_id, head, round, attempt, scope, runner, "
+        runs = rows("job_id, run_id, repo, ticket_id, head, round, attempt, scope, runner, arm, "
                     "state, result, reason, started_at, finished_at",
                     "qa_runs", "job_id")
         lanes = rows("job_id, lane_id, kind, slice, runner, attempt, state, reason, "
@@ -1528,6 +1528,9 @@ class ProviderMetrics:
     timed_verdicts: int
     p50_seconds: float | None
     p90_seconds: float | None
+    accepted_lane_verdicts: int
+    accepted_lane_p50_seconds: float | None
+    accepted_lane_p90_seconds: float | None
     measured_jobs: int
     measured_cost_usd: float | None
     measured_correct_jobs: int
@@ -1565,6 +1568,7 @@ class ProviderReport:
     min_useful_effect: float
     effects: tuple[Effect, ...]
     first_created_at: float | None
+    accepted_lane_excluded: dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -2070,6 +2074,7 @@ class _Observation:
     supported: frozenset[str]
     coverage_gaps: int
     seconds: float | None
+    lane_seconds: float | None
     cost: float | None
     lost: Counter[str]
     lane_retries: int
@@ -2082,6 +2087,7 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
     first = [row for row in rows if not row.retry]
     returned = [row for row in first if row.returned]
     times = sorted(row.seconds for row in returned if row.seconds is not None)
+    lane_times = sorted(row.lane_seconds for row in returned if row.lane_seconds is not None)
     outcomes: Counter[str] = Counter()
     scores, ungraded_scores = [], []
     correct_jobs = 0
@@ -2131,6 +2137,9 @@ def _metrics(rows: list[_Observation], journey: str | None = None) -> ProviderMe
         timed_verdicts=len(times),
         p50_seconds=qa_lane_diagnosis._percentile(times, 0.5) if times else None,
         p90_seconds=qa_lane_diagnosis._percentile(times, 0.9) if times else None,
+        accepted_lane_verdicts=len(lane_times),
+        accepted_lane_p50_seconds=qa_lane_diagnosis._percentile(lane_times, 0.5) if lane_times else None,
+        accepted_lane_p90_seconds=qa_lane_diagnosis._percentile(lane_times, 0.9) if lane_times else None,
         measured_jobs=len(costs), measured_cost_usd=spend, measured_correct_jobs=correct_jobs,
         cost_per_correct_usd=spend / correct_jobs if correct_jobs and spend is not None else None,
         fallbacks=sum(r.fallback for r in first), unallocated=sum(not r.allocated for r in first),
@@ -2156,6 +2165,22 @@ def _ineligible(item: _Assignment, attempt: int | None) -> str | None:
     return None
 
 
+def _lane_duration(item: _Assignment, arm: str | None) -> tuple[float | None, str | None]:
+    if arm == "shootout":
+        return None, "shootout"
+    head = [(lane, attempt) for lane, attempt in zip(item.lanes, item.frozen.attempts) if attempt.kind == "head"]
+    if any(attempt.attempt > 1 for _, attempt in head):
+        return None, "lane-retry"
+    if len(head) != 1:
+        return None, "multiple-head-lanes"
+    ((lane, attempt),) = head
+    if attempt.runner != item.frozen.assigned:
+        return None, "fallback"
+    if lane["finished_at"] is None:
+        return None, "lane-open"
+    return float(lane["finished_at"] - lane["started_at"]), None
+
+
 def provider_report(
     *, until: datetime, limit: int, min_useful_effect: float, db: Path | None = None, fixture: Path | None = None,
     evidence: Sequence[ClassifiedRun] = (), truth: Sequence[ScenarioTruth] = (),
@@ -2176,6 +2201,7 @@ def provider_report(
     groups = defaultdict(list)
     strata = defaultdict(lambda: defaultdict(list))
     excluded: Counter[str] = Counter()
+    lane_excluded: Counter[str] = Counter()
     if no_scenarios:
         excluded["no-scenarios"] += no_scenarios
     first_created_at = None
@@ -2192,7 +2218,7 @@ def provider_report(
         retry = candidate.attempt != 1
         returned = job.result in ("PASS", "FAIL")
         valid, judgments, supported, gaps = False, {}, frozenset(), 0
-        seconds = None
+        seconds = lane_seconds = None
         lane_retried = any(a.attempt > 1 and a.state == "reported" for a in job.attempts)
         if retry:
             excluded["retry"] += 1
@@ -2214,6 +2240,9 @@ def provider_report(
                 elapsed = item.run["finished_at"] - created_at
                 if elapsed >= 0:
                     seconds = elapsed
+                    lane_seconds, reason = _lane_duration(item, proof.arm)
+                    if reason:
+                        lane_excluded[reason] += 1
                 else:
                     excluded["invalid-duration"] += 1
 
@@ -2226,7 +2255,7 @@ def provider_report(
             if outcome in ("no-result", "missing-handover"):
                 lost[outcome] += lane["finished_at"] - lane["started_at"]
         row = _Observation((job.project, job.pr_cluster), retry, returned, valid, judgments, supported, gaps,
-                           seconds, cost, lost, sum(a.attempt > 1 for a in job.attempts), lane_retried,
+                           seconds, lane_seconds, cost, lost, sum(a.attempt > 1 for a in job.attempts), lane_retried,
                            job.fallback, job.assignment_source == "allocation")
         groups[job.assigned].append(row)
         environment = _environment_version(item.detail)
@@ -2248,4 +2277,5 @@ def provider_report(
         until=snapshot.until, limit=snapshot.limit, providers=providers, strata=tuple(breakdown),
         excluded=dict(sorted(excluded.items())), min_useful_effect=min_useful_effect,
         effects=_effects(providers, min_useful_effect), first_created_at=first_created_at,
+        accepted_lane_excluded=dict(sorted(lane_excluded.items())),
     )

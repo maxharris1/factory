@@ -1408,14 +1408,15 @@ def test_metrics_keep_assigned_cohort_and_reject_fallback_self_grading(tmp_path)
 def _insert_assessment(db, sample):
     assignment = sample["jobs"][0]
     rows = {
-        "jobs": dict(assignment, dedupe_key="qa", recipient="qa", source_comment_id="private",
+        "jobs": dict(assignment, dedupe_key="qa-" + assignment["id"], recipient="qa", source_comment_id="private",
                      timeout_seconds=900, generation=1, last_activity_at=98),
-        "qa_runs": dict(sample["qa_runs"][0], repo=assignment["repo"], ticket_id=assignment["ticket_id"],
-                        arm="primary"),
-        "qa_lanes": dict(sample["qa_lanes"][0], run_id=sample["qa_runs"][0]["run_id"], lane_no=1,
-                         scenarios='["qa-1"]', commit_sha=assignment["head"], base_commit="b" * 40),
+        "qa_runs": dict({"arm": "primary"}, **sample["qa_runs"][0], repo=assignment["repo"],
+                        ticket_id=assignment["ticket_id"]),
     }
-    for table, row in rows.items():
+    lanes = [dict(physical, run_id=sample["qa_runs"][0]["run_id"], lane_no=number, scenarios='["qa-1"]',
+                  commit_sha=assignment["head"], base_commit="b" * 40)
+             for number, physical in enumerate(sample["qa_lanes"], 1)]
+    for table, row in [*rows.items(), *(("qa_lanes", physical) for physical in lanes)]:
         values = [json.dumps(v) if isinstance(v, dict) else v for v in row.values()]
         db.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})", values)
     db.commit()
@@ -1437,6 +1438,143 @@ def test_metrics_sqlite_and_fixture_use_same_frozen_measurements(tmp_path):
                              evidence=sample["evidence"], truth=sample["truth"])
     assert report == expected and report.providers[CLAUDE].cost_per_correct_usd == 2.5
     assert path.read_bytes() == before
+
+
+LATE = "1970-01-01T00:16:40Z"
+
+
+def _clocked(name, *, settled, runner=CLAUDE, result="PASS", pr=101):
+    sample = _assessment(name, runner=runner, result=result, actual=result, created=5, pr=pr)
+    sample["jobs"][0]["finished_at"] = 743
+    sample["qa_runs"][0].update(started_at=5, finished_at=settled)
+    sample["qa_lanes"][0].update(launch_called_at=12, started_at=20, finished_at=740)
+    return sample
+
+
+def _clock_report(tmp_path, *samples, until=LATE):
+    from lib.qa_provider_eval import provider_report
+
+    inputs = _report_inputs(tmp_path, samples) | {"until": datetime.fromisoformat(until)}
+    return provider_report(**inputs, min_useful_effect=0.1)
+
+
+def _clocks(report):
+    assert sum(m.timed_verdicts for m in report.providers.values()) == sum(
+        m.accepted_lane_verdicts for m in report.providers.values()
+    ) + sum(report.accepted_lane_excluded.values())
+    return {provider: (m.timed_verdicts, m.p50_seconds, m.p90_seconds, m.accepted_lane_verdicts,
+                       m.accepted_lane_p50_seconds, m.accepted_lane_p90_seconds)
+            for provider, m in report.providers.items()}
+
+
+def test_lane_clock_holds_while_swapping_only_settlement_swaps_turnaround(tmp_path):
+    from lib.qa_provider_eval import compare_unpaired
+
+    def report(claude, cursor):
+        return _clock_report(tmp_path, _clocked("a", settled=claude),
+                             _clocked("b", runner=CURSOR, settled=cursor, pr=102))
+
+    before, after = report(789, 950), report(950, 789)
+    assert _clocks(before) == {CLAUDE: (1, 784, 784, 1, 720, 720), CURSOR: (1, 945, 945, 1, 720, 720)}
+    assert _clocks(after) == {CLAUDE: (1, 945, 945, 1, 720, 720), CURSOR: (1, 784, 784, 1, 720, 720)}
+    assert before.accepted_lane_excluded == after.accepted_lane_excluded == {}
+    clock_fields = ("p50_seconds", "p90_seconds")
+    for provider in (CLAUDE, CURSOR):
+        assert replace(before.providers[provider], **dict.fromkeys(clock_fields)) == replace(
+            after.providers[provider], **dict.fromkeys(clock_fields))
+    assert compare_unpaired(before, CLAUDE, CURSOR) == compare_unpaired(after, CLAUDE, CURSOR)
+
+
+def _base_lane(sample):
+    sample["qa_lanes"].append(lane(sample["jobs"][0]["id"], "base", kind="base-check", slice=2, launch_called_at=741,
+                                   started_at=742, finished_at=760, agent_id="private"))
+
+
+def _lane_retry(sample):
+    sample["qa_lanes"][0].update(state="gap", reason="handover-ended", finished_at=30)
+    sample["qa_lanes"].append(lane("c", "retry", attempt=2, launch_called_at=31, started_at=32, finished_at=740,
+                                   agent_id="private"))
+
+
+def _second_head(sample):
+    sample["qa_lanes"].append(lane("c", "slice-2", slice=2, launch_called_at=12, started_at=20, finished_at=700,
+                                   agent_id="private"))
+
+
+def _fallback(sample):
+    sample["jobs"][0]["detail"]["assignment"]["selected"]["runner"] = CURSOR
+
+
+def _unaccepted(sample):
+    sample["qa_lanes"][0].pop("agent_id")
+
+
+def _late_acceptance(sample):
+    sample["qa_lanes"][0]["launch_called_at"] = 30
+
+
+TURNAROUND_ONLY = (1, 784, 784, 0, None, None)
+NEITHER = (0, None, None, 0, None, None)
+
+
+@pytest.mark.parametrize("change,until,clocks,lane_excluded,excluded", [
+    (None, LATE, {CLAUDE: (1, 784, 784, 1, 720, 720)}, {}, {}),
+    ("fail-with-base", LATE, {CLAUDE: (1, 784, 784, 1, 720, 720)}, {}, {}),
+    ("assignment-retry", LATE, {CLAUDE: NEITHER}, {}, {"retry": 1}),
+    (_lane_retry, LATE, {CLAUDE: TURNAROUND_ONLY}, {"lane-retry": 1}, {"lane-retry": 1}),
+    (_second_head, LATE, {CLAUDE: TURNAROUND_ONLY}, {"multiple-head-lanes": 1}, {}),
+    (_fallback, LATE, {CURSOR: TURNAROUND_ONLY}, {"fallback": 1}, {}),
+    ("shootout", LATE, {CLAUDE: TURNAROUND_ONLY}, {"shootout": 1}, {}),
+    (_unaccepted, LATE, {CLAUDE: NEITHER}, {}, {"unproven": 1}),
+    (_late_acceptance, LATE, {CLAUDE: NEITHER}, {}, {"unproven": 1}),
+    ("lane-after-cutoff", "1970-01-01T00:15:00Z", {CLAUDE: TURNAROUND_ONLY}, {"lane-open": 1}, {}),
+    (None, "1970-01-01T00:13:00Z", {}, {}, {"open": 1}),
+])
+def test_lane_clock_denominator_edges(tmp_path, change, until, clocks, lane_excluded, excluded):
+    sample = _clocked("c", settled=789, result="FAIL" if change == "fail-with-base" else "PASS")
+    if change == "fail-with-base":
+        _base_lane(sample)
+    elif change == "assignment-retry":
+        sample["jobs"][0]["attempt"] = sample["qa_runs"][0]["attempt"] = 2
+    elif change == "shootout":
+        sample["qa_runs"][0]["arm"] = "shootout"
+    elif change == "lane-after-cutoff":
+        sample["qa_lanes"][0]["finished_at"] = 950
+    elif change is not None:
+        change(sample)
+    report = _clock_report(tmp_path, sample, until=until)
+    assert _clocks(report) == clocks
+    assert report.accepted_lane_excluded == lane_excluded
+    assert report.excluded == excluded
+
+
+def test_lane_clock_sqlite_and_fixture_render_the_same_redacted_report(tmp_path):
+    from lib.qa_provider_eval import provider_report, render
+    from tests.dashboard_test_support import add_telemetry
+
+    samples = [_clocked("pass", settled=789), _clocked("fail", settled=950, runner=CURSOR, result="FAIL", pr=102),
+               _clocked("both", settled=800, pr=103)]
+    _base_lane(samples[1])
+    _second_head(samples[2])
+    samples[2]["qa_lanes"][1]["job_id"] = "both"
+    expected = render(_clock_report(tmp_path, *samples))
+    path = tmp_path / "frozen.db"
+    make_db(path)
+    with closing(sqlite3.connect(path)) as db:
+        for sample in samples:
+            _insert_assessment(db, sample)
+    for sample in samples:
+        add_telemetry(path, **sample["job_telemetry"][0])
+    report = provider_report(db=path, until=datetime.fromisoformat(LATE), limit=100, min_useful_effect=0.1,
+                             evidence=[e for s in samples for e in s["evidence"]],
+                             truth=[t for s in samples for t in s["truth"]])
+    assert render(report) == expected == redact(expected)
+    rendered = json.loads(expected)
+    assert rendered["accepted_lane_excluded"] == {"multiple-head-lanes": 1}
+    assert {provider: (m["timed_verdicts"], m["accepted_lane_verdicts"],
+                       m["accepted_lane_p50_seconds"]) for provider, m in rendered["providers"].items()} == {
+        CLAUDE: (2, 1, 720), CURSOR: (1, 1, 720)}
+    assert "private" not in expected
 
 
 def test_metrics_render_deterministic_aggregate_without_source_content(tmp_path):
