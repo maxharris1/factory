@@ -1433,8 +1433,8 @@ def fallback_candidate(
     """Return the first placeable candidate outside the opposing side's family,
     and for a review outside each earlier writer's family too.
 
-    With `skipped`, each pool entry evaluated before the return is recorded
-    with why it was passed over; the returned entry is recorded as `chosen`."""
+    `skipped` maps each passed-over pool entry to its reason; the returned
+    entry is recorded as `chosen`."""
     def skip(harness: str, reason: str) -> None:
         if skipped is not None:
             skipped.setdefault(harness, reason)
