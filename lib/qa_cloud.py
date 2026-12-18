@@ -3187,7 +3187,7 @@ class QaWorker:
         now = self.queue.now()
         attempts = {row.lane_id: row for row in unobserved}
         for row in attempts.values():
-            self._note_read(row, POLL_MISSED, now)
+            self._note_read(row, POLL_MISSED)
             self._progress(row, unavailable=True)
         if self._poll_gap is not None:
             since, missed = self._poll_gap
@@ -3322,14 +3322,17 @@ class QaWorker:
         except Exception:
             return None
 
-    def _note_read(self, row: LaneRow, read: ReadTally | Literal["poll-missed"], at: float) -> None:
-        self._save_observation(row, lambda recorder, attempt: recorder.fold_observation(attempt, at, read))
+    def _note_read(self, row: LaneRow, read: ReadTally | Literal["poll-missed"]) -> None:
+        # Sampled under the lock so concurrent writers fold in clock order.
+        self._save_observation(
+            row, lambda recorder, attempt: recorder.fold_observation(attempt, self.queue.now(), read),
+        )
 
     def _note_intake(self, row: LaneRow, read: ReadTally, *, verified: bool) -> None:
         # Before checkpoint the progress poll owns each tick's read; after it, the poll stops and intake owns it.
         reached = self._reached(row)
         if verified or (reached is not None and reached >= Milestone.CHECKPOINT):
-            self._note_read(row, read, self.queue.now())
+            self._note_read(row, read)
 
     def _save_observation(
         self, row: LaneRow, save: Callable[[ProgressRecorder, Attempt], object],
@@ -3361,7 +3364,7 @@ class QaWorker:
             if tally.listed:
                 tally.fetch_failed += 1
             milestones, failed = [], True
-        self._note_read(row, tally, self.queue.now())
+        self._note_read(row, tally)
         self._record_read(row, repo, milestones, failed, keys)
         if failed:
             self._note(row, "checkpoints unavailable")

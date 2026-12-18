@@ -2153,6 +2153,55 @@ def test_private_intake_decisions_unchanged_when_diagnostic_fails(
         assert run(arm, True) == run(arm, False)
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("writer", ["missed-poll", "progress-poll"])
+def test_concurrent_observation_writers_stay_chronological(
+    tmp_path: Path, replay_root: Path, writer: str,
+) -> None:
+    if writer == "missed-poll":
+        lab, row = _at_checkpoint(tmp_path, replay_root, lanes=2)
+        intake = qa_lane_progress.ReadTally(listed=True)
+    else:
+        lab, row, _ = _after_checkout(tmp_path, replay_root)
+        intake = qa_lane_progress.ReadTally(listed=True, receipts=1)
+    save = QaWorker._save_observation
+    raced: list[float] = []
+
+    def locked(connection: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    def interleaved(worker: QaWorker, lane: LaneRow, write: Callable[..., object]) -> None:
+        if not raced and lane.lane_id == row.lane_id:
+            lab.run.now[0] += 0.02
+            raced.append(lab.run.now[0])
+            worker._note_intake(row, intake, verified=writer == "progress-poll")
+        save(worker, lane, write)
+
+    start = row.started_at
+    if writer == "missed-poll":
+        _restart(lab)
+    _poll_at(lab, start + (90 if writer == "missed-poll" else 64))
+    with pytest.MonkeyPatch.context() as race:
+        if writer == "missed-poll":
+            race.setattr(telemetry, "ensure_table", locked)
+        race.setattr(QaWorker, "_save_observation", interleaved)
+        lab.worker.stream_activity()
+    assert raced
+    record = _observation(lab, row)
+    if writer == "missed-poll":
+        assert record.gaps == (qa_lane_progress.Gap(raced[0], "poll-missed", 1, None, None),)
+        for offset in (120, 150, 180):
+            _private_poll(lab, start + offset)
+        record = _observation(lab, row)
+        assert record.gaps == (qa_lane_progress.Gap(raced[0], "poll-missed", 1, start + 120, "listed-empty"),)
+        assert record.last_healthy_at == start + 180
+        at = start + 180
+    else:
+        assert record.gaps == () and record.last_healthy_at == raced[0]
+        at = raced[0]
+    assert "contradictory" not in _clock(lab, row, at).uncertain
+
+
 def _put_progress(lab: Lab, runner: str, receipts: dict[str, bytes], artifact: str) -> Milestone:
     from tests.test_qa_cloud_checkpoints import note, png
 
