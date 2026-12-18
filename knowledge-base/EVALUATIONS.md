@@ -380,6 +380,58 @@ reliability hold
 `test_missing_grades_that_can_breach_the_quality_floor_leave_the_decision_inconclusive`,
 `test_missing_scenario_grades_that_can_breach_the_accuracy_floor_leave_the_decision_inconclusive`).
 
+## Does the stage watch beat the fixed 420-second rule?
+
+The [offline replay](../scripts/qa_stage_replay.py) scores the stage watch
+and the fixed rule in `_slow_attempt_status` on the same snapshot times. Then
+it reconciles both against outcomes held apart from the snapshots. It is
+read-only and opens no database, network or provider.
+
+```sh
+python3 scripts/qa_stage_replay.py --project maxharris1/factory \
+  --policy stage-budgets.json --snapshots snapshots/ --outcomes held-outcomes.json \
+  --window-start 2026-12-01T00:00:00Z --window-stop 2026-12-15T00:00:00Z \
+  --poll-seconds 300 --stale-after-seconds 60 --source held-out --frozen-digest <digest>
+```
+
+Freeze the spec before collecting any outcomes. Run once without
+`--frozen-digest` and record `replay.spec.digest`. That digest covers the
+policy, the window, the cadence, the staleness limit and `--fixed-seconds`.
+A later run with a different spec exits 2.
+
+Each snapshot file is `{"at": <epoch>, "attempts": [{"attempt": {"lane_id",
+"run_id", "attempt", "runner"}, "role", "facts": [{"seen_at", "produced_at"?,
+"fact"}]}]}`. A fact is a milestone name, `{"read": {...}}`, `{"stop", "at"}`,
+`{"provider", "at"}`, `{"launch_failure"}`, `poll-missed`, `heartbeat` or
+`observer-unavailable`. Snapshot times become the poll ticks, so the
+argument order does not matter. A fact must first appear in the first
+snapshot taken at or after its `seen_at`. Facts repeated in later snapshots
+are read once. A fact that is newer than its snapshot, or that an earlier
+snapshot should have held, would leak future data, so the command rejects it.
+The outcome ledger is a list of `{"attempt", "pr", "kind", "launched_at",
+"ended_at"}`. A product FAIL is returned work, like a PASS. A bundle is a
+separate milestone that can arrive long after a healthy doctor check.
+
+The report names no lane, run, PR or project. `inputs` holds digests of the
+decoded snapshots and ledger. Read `promotion` as follows:
+
+- `prs` counts independent PRs. Repeated attempts on one PR count once.
+- `detected` and `false_warning` give PR counts with 95% Wilson intervals.
+- `useful_lead` leaves out warnings followed by verified progress. Those are
+  counted in `preceded_progress`.
+- A poll without observation time scores `unknown`, never a detection.
+- `ambiguous-early-warnings` withholds the stage claim when identical early
+  warnings had opposite outcomes and the rest of the evidence fails the bar.
+  The attempt-level figures stay in `reconciliation`.
+
+`promote` requires held-out work with at least 20 timeout PRs and 20 useful
+PRs. The stage watch must detect at least as many timeout PRs as the fixed
+rule. Its median useful lead must be no shorter than the fixed rule's. It must
+warn on fewer useful PRs, with the upper Wilson bound below the fixed rule's
+false-warning rate. Fixtures (the default `--source`), smaller samples
+and an always-abstain policy return `insufficient` or `hold`. See the
+[replay and command tests](../tests/test_qa_stage_replay.py).
+
 ## Which revision passed?
 
 [First-pass approval](../lib/eval_report.py) counts each reviewed PR once. If the

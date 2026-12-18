@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -12,7 +13,9 @@ from typing import Literal, get_args
 
 from lib.brief.qa import LaneKind
 from lib.qa_lane_diagnosis import _ResolvedAttempt, _slow_attempt_status
-from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ObservationRecord
+from lib.qa_lane_progress import (
+    Attempt, LaneProgress, LaunchFailureClass, Milestone, ObservationRecord, ProviderState, ReadTally, StopReply,
+)
 from lib.qa_stage_budget import BudgetPolicy, Stratum, stratum_of
 from lib.qa_stage_clock import Observation, StageKey, _ended_by, _fold, _order
 from lib.qa_stage_watch import WatchInput, WatchInputs, _classify
@@ -44,10 +47,10 @@ class ReplaySpec:
     def digest(self) -> str:
         canonical = json.dumps({
             "policy": self.policy.identity(),
-            "window": [self.window_start, self.window_stop],
-            "poll_seconds": self.poll_seconds,
-            "stale_after": self.stale_after,
-            "fixed_seconds": self.fixed_seconds,
+            "window": [float(self.window_start), float(self.window_stop)],
+            "poll_seconds": float(self.poll_seconds),
+            "stale_after": float(self.stale_after),
+            "fixed_seconds": float(self.fixed_seconds),
         }, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
@@ -473,3 +476,141 @@ def _wilson(part: int, whole: int) -> tuple[float, float] | None:
     centre = (rate + spread / 2) / (1 + spread)
     half = _Z * math.sqrt(rate * (1 - rate) / whole + spread / (4 * whole)) / (1 + spread)
     return round(max(0.0, centre - half), 4), round(min(1.0, centre + half), 4)
+
+
+@dataclass(frozen=True)
+class Snapshots:
+    observations: tuple[Observation, ...]
+    roles: Mapping[Attempt, LaneKind]
+    ticks: tuple[float, ...]
+    digest: str
+
+
+@dataclass(frozen=True)
+class Ledger:
+    outcomes: Mapping[StageKey, HeldOutcome]
+    prs: Mapping[StageKey, str]
+    digest: str
+
+
+_LITERAL_FACTS = ("poll-missed", "heartbeat", "observer-unavailable")
+
+
+def load_snapshots(documents: Iterable[object], project: str) -> Snapshots:
+    """Decode consecutive redacted snapshots, rejecting any fact a snapshot could not yet have seen.
+
+    A fact first appears in the snapshot taken next after its `seen_at`, so a fact newer than its snapshot, or
+    one an earlier snapshot already covered but lacked, would let the replay act on data it did not have.
+    """
+    try:
+        taken = sorted(((_number(doc["at"]), doc["attempts"]) for doc in documents), key=lambda d: d[0])
+        if not taken or any(b[0] <= a[0] for a, b in zip(taken, taken[1:])):
+            raise ValueError("snapshot times must be distinct")
+        roles: dict[Attempt, LaneKind] = {}
+        seen: dict[str, Observation] = {}
+        previous = -math.inf
+        for at, entries in taken:
+            for entry in entries:
+                attempt, role = _attempt(entry["attempt"]), entry["role"]
+                if role not in get_args(LaneKind) or roles.setdefault(attempt, role) != role:
+                    raise ValueError("an attempt needs one known lane role")
+                for raw in entry["facts"]:
+                    item = _observation(project, attempt, raw)
+                    identity = json.dumps([entry["attempt"], raw], sort_keys=True)
+                    if identity in seen:
+                        continue
+                    if not previous < item.seen_at <= at:
+                        raise ValueError("a fact must first appear in the snapshot taken next after it was seen")
+                    seen[identity] = item
+            previous = at
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("malformed snapshot") from exc
+    canonical = {"ticks": [at for at, _ in taken], "facts": sorted(seen), "roles": sorted(
+        json.dumps([dataclasses.asdict(a), r], sort_keys=True) for a, r in roles.items())}
+    return Snapshots(tuple(seen.values()), roles, tuple(at for at, _ in taken), _digest(canonical))
+
+
+def load_outcomes(document: object, project: str) -> Ledger:
+    """Decode the separately held outcome ledger: one row per attempt with its kind, times and PR."""
+    outcomes: dict[StageKey, HeldOutcome] = {}
+    prs: dict[StageKey, str] = {}
+    try:
+        for row in document:
+            key = StageKey(project, _attempt(row["attempt"]))
+            if key in outcomes or not isinstance(row["pr"], str) or not row["pr"]:
+                raise ValueError("each attempt needs one outcome and a PR")
+            launched, ended = row.get("launched_at"), row.get("ended_at")
+            outcomes[key] = HeldOutcome(
+                row["kind"], None if launched is None else _number(launched), None if ended is None else _number(ended),
+            )
+            prs[key] = row["pr"]
+        canonical = sorted(json.dumps(row, sort_keys=True) for row in document)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("malformed outcome ledger") from exc
+    return Ledger(outcomes, prs, _digest(canonical))
+
+
+def frozen_report(
+    spec: ReplaySpec, snapshots: Snapshots, ledger: Ledger, source: Source, min_prs: int = MIN_PRS,
+) -> dict[str, object]:
+    """Replay both rules on the snapshot ticks, reconcile with the held outcomes and apply the promotion bar."""
+    result = replay(spec, snapshots.observations, snapshots.roles, snapshots.ticks)
+    reconciled = reconcile([result], ledger.outcomes)
+    return {
+        "inputs": {"snapshots": snapshots.digest, "outcomes": ledger.digest},
+        "replay": result.report(),
+        "reconciliation": reconciled.report(),
+        "promotion": promotion(reconciled, ledger.prs, source, min_prs),
+    }
+
+
+def _attempt(raw: Mapping[str, object]) -> Attempt:
+    lane_id, run_id, number, runner = raw["lane_id"], raw["run_id"], raw["attempt"], raw["runner"]
+    if not all(isinstance(v, str) and v for v in (lane_id, run_id, runner)):
+        raise ValueError("attempt identifiers must be nonempty strings")
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise ValueError("attempt number must be a positive integer")
+    return Attempt(lane_id, run_id, number, runner)
+
+
+def _observation(project: str, attempt: Attempt, raw: Mapping[str, object]) -> Observation:
+    produced = raw.get("produced_at")
+    return Observation(
+        StageKey(project, attempt), _number(raw["seen_at"]), _fact(raw["fact"]),
+        None if produced is None else _number(produced),
+    )
+
+
+def _fact(raw: object) -> object:
+    if isinstance(raw, str):
+        if raw in _LITERAL_FACTS:
+            return raw
+        if raw in Milestone.__members__:
+            return Milestone[raw]
+        raise ValueError("unknown fact")
+    if set(raw) == {"read"}:
+        counts = raw["read"]
+        if set(counts) - {"listed", "fetch_failed", "rejected", "receipts"}:
+            raise ValueError("unknown read field")
+        listed = counts.get("listed", False)
+        tallies = [counts.get(k, 0) for k in ("fetch_failed", "rejected", "receipts")]
+        if not isinstance(listed, bool) or any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in tallies):
+            raise ValueError("read tallies must be counts")
+        return ReadTally(listed, *tallies)
+    if set(raw) == {"stop", "at"}:
+        return StopReply(raw["stop"], _number(raw["at"]))
+    if set(raw) == {"provider", "at"}:
+        return ProviderState(raw["provider"], _number(raw["at"]))
+    if set(raw) == {"launch_failure"}:
+        return LaunchFailureClass(raw["launch_failure"])
+    raise ValueError("unknown fact")
+
+
+def _number(raw: object) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        raise ValueError("expected a finite number")
+    return float(raw)
+
+
+def _digest(canonical: object) -> str:
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]

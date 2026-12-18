@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import random
 from collections import Counter
+from datetime import datetime, timezone
 
 import pytest
 
 from lib.qa_lane_progress import Attempt, Milestone, ProviderState, ReadTally, StopReply
 from lib.qa_stage_budget import parse_policy
 from lib.qa_stage_clock import Observation, StageKey
-from lib.qa_stage_replay import HeldOutcome, ReplaySpec, promotion, reconcile, replay
+from lib.qa_stage_replay import HeldOutcome, ReplaySpec, load_snapshots, promotion, reconcile, replay
+from scripts.qa_stage_replay import main as replay_cli
 
 M = Milestone
 PROJECT = "Owner/Project"
@@ -65,6 +68,7 @@ def test_spec_is_frozen_and_its_digest_covers_policy_window_and_cadence():
         dataclasses.replace(SPEC, policy=parse_policy({"name": "experimental", "version": 2, "entries": []})).digest,
     }
     assert len(digests) == 5
+    assert dataclasses.replace(SPEC, poll_seconds=60.0, stale_after=90.0, window_start=T0).digest == SPEC.digest
     assert replay(SPEC, stuck_at_checkout(), ROLES, ticks(0)).report()["spec"]["digest"] == SPEC.digest
 
 
@@ -175,14 +179,15 @@ def test_a_terminal_milestone_ends_the_attempt_for_both_rules(terminal):
     assert warnings(replay(SPEC, still_booting, ROLES, ticks(*range(0, 901, 60))))[-1] == ("fixed", LANE, 420, 420)
 
 
-FULL = parse_policy({
+FULL_DOC = {
     "name": "experimental",
     "version": 1,
     "entries": [{
         "project": PROJECT, "provider": "claude-cloud", "stage": stage, "lane_role": "head", "stratum": "first",
         "shadow_seconds": seconds,
     } for stage, seconds in ((["RUNNER_ACCEPTED", "CHECKOUT_DONE"], 300), (["CHECKOUT_DONE", "BOOT_STARTED"], 120))],
-})
+}
+FULL = parse_policy(FULL_DOC)
 FULL_SPEC = dataclasses.replace(SPEC, policy=FULL)
 EVERY_MINUTE = ticks(*range(0, 901, 60))
 
@@ -323,7 +328,7 @@ SHAPES = {
 }
 
 
-def judge(*cohorts: tuple[str, int, int], spec=FULL_SPEC, source="held-out"):
+def cohort_inputs(*cohorts: tuple[str, int, int]):
     facts, roles, ledger, prs = [], {}, {}, {}
     for c, (shape, count, per_pr) in enumerate(cohorts):
         build, kind, ended = SHAPES[shape]
@@ -334,6 +339,11 @@ def judge(*cohorts: tuple[str, int, int], spec=FULL_SPEC, source="held-out"):
                 roles[attempt] = "head"
                 ledger[StageKey(PROJECT, attempt)] = held(kind, ended=ended)
                 prs[StageKey(PROJECT, attempt)] = f"pr-{c}-{n}"
+    return facts, roles, ledger, prs
+
+
+def judge(*cohorts: tuple[str, int, int], spec=FULL_SPEC, source="held-out"):
+    facts, roles, ledger, prs = cohort_inputs(*cohorts)
     reconciled = reconcile([replay(spec, facts, roles, EVERY_MINUTE)], ledger)
     return reconciled.report()["total"], promotion(reconciled, prs, source)
 
@@ -592,3 +602,158 @@ def test_repeated_heads_on_one_pr_score_each_head_on_its_own_outcome():
         (first_head, "stage", "censored"): 300, (first_head, "fixed", "censored"): 300,
         (second_head, "stage", "quiet"): 300, (second_head, "fixed", "quiet"): 300,
     })
+
+
+def encode(value):
+    if isinstance(value, Milestone):
+        return value.name
+    if isinstance(value, ReadTally):
+        return {"read": dataclasses.asdict(value)}
+    if isinstance(value, ProviderState):
+        return {"provider": value.state, "at": value.observed_at}
+    if isinstance(value, StopReply):
+        return {"stop": value.reply_class, "at": value.observed_at}
+    return value
+
+
+def snapshot_documents(facts, roles, offsets=range(0, 901, 60)):
+    documents, previous = [], -1
+    for offset in offsets:
+        at = T0 + offset
+        documents.append({"at": at, "attempts": [{
+            "attempt": dataclasses.asdict(attempt),
+            "role": role,
+            "facts": [{"seen_at": o.seen_at, "fact": encode(o.fact)}
+                      | ({} if o.produced_at is None else {"produced_at": o.produced_at})
+                      for o in facts if o.key.attempt == attempt and previous < o.seen_at <= at],
+        } for attempt, role in roles.items()]})
+        previous = at
+    return documents
+
+
+def utc(offset):
+    return datetime.fromtimestamp(T0 + offset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def bundle(tmp_path, *cohorts, policy=FULL_DOC):
+    facts, roles, ledger, prs = cohort_inputs(*cohorts)
+    folder = tmp_path / "snapshots"
+    folder.mkdir()
+    for n, document in enumerate(snapshot_documents(facts, roles)):
+        (folder / f"{n:03}.json").write_text(json.dumps(document))
+    (tmp_path / "policy.json").write_text(json.dumps(policy))
+    (tmp_path / "outcomes.json").write_text(json.dumps([{
+        "attempt": dataclasses.asdict(key.attempt), "pr": prs[key], "kind": outcome.kind,
+        "launched_at": outcome.launched_at, "ended_at": outcome.ended_at,
+    } for key, outcome in ledger.items()]))
+    return [
+        "--project", PROJECT, "--policy", str(tmp_path / "policy.json"), "--outcomes", str(tmp_path / "outcomes.json"),
+        "--window-start", utc(0), "--window-stop", utc(900), "--poll-seconds", "60", "--stale-after-seconds", "90",
+    ], sorted(folder.glob("*.json"))
+
+
+def run_cli(capsys, argv):
+    assert replay_cli(argv) == 0
+    return capsys.readouterr().out
+
+
+def snapshot_args(paths):
+    return [arg for path in paths for arg in ("--snapshot", str(path))]
+
+
+def test_cli_report_is_byte_identical_across_runs_and_snapshot_order(tmp_path, capsys):
+    argv, paths = bundle(tmp_path, *BETTER)
+    by_folder = run_cli(capsys, [*argv, "--snapshots", str(tmp_path / "snapshots")])
+    shuffled = paths[:]
+    random.Random(7).shuffle(shuffled)
+
+    assert shuffled != paths
+    assert run_cli(capsys, [*argv, *snapshot_args(paths)]) == by_folder
+    assert run_cli(capsys, [*argv, *snapshot_args(shuffled)]) == by_folder
+    report = json.loads(by_folder)
+    assert set(report) == {"inputs", "replay", "reconciliation", "promotion"}
+    assert report["replay"]["spec"]["digest"] == FULL_SPEC.digest
+    assert report["replay"]["polls"] == {"observed": 16, "missed": 0, "largest_gap": 60.0}
+
+
+def test_cli_frozen_digest_mismatch_exits_nonzero(tmp_path, capsys):
+    argv, _ = bundle(tmp_path, *BETTER)
+    argv += ["--snapshots", str(tmp_path / "snapshots")]
+
+    assert json.loads(run_cli(capsys, [*argv, "--frozen-digest", FULL_SPEC.digest]))["inputs"]
+    with pytest.raises(SystemExit) as exit_:
+        replay_cli([*argv, "--frozen-digest", dataclasses.replace(FULL_SPEC, poll_seconds=30).digest])
+    assert exit_.value.code == 2
+    assert "frozen digest" in capsys.readouterr().err
+
+
+def test_cli_report_redacts_lanes_runs_prs_and_project(tmp_path, capsys):
+    argv, _ = bundle(tmp_path, *BETTER, ("slow-checkout-pass", 1, 1))
+    text = run_cli(capsys, [*argv, "--snapshots", str(tmp_path / "snapshots"), "--source", "held-out"])
+
+    for leak in ("lane-", "run-", "pr-", "secret", PROJECT, str(tmp_path)):
+        assert leak not in text
+    assert json.loads(text)["promotion"]["reasons"] == ["ambiguous-early-warnings"]
+
+
+def test_cli_fixture_source_and_tiny_sample_are_insufficient(tmp_path, capsys):
+    argv, _ = bundle(tmp_path, ("stall", 19, 2), *BETTER[1:])
+    argv += ["--snapshots", str(tmp_path / "snapshots")]
+    fixture = json.loads(run_cli(capsys, argv))["promotion"]
+    held_out = json.loads(run_cli(capsys, [*argv, "--source", "held-out"]))["promotion"]
+
+    assert (fixture["source"], fixture["decision"]) == ("fixture", "insufficient")
+    assert fixture["reasons"] == ["fixture", "too-few-timeout-prs"]
+    assert (held_out["decision"], held_out["reasons"]) == ("insufficient", ["too-few-timeout-prs"])
+    assert held_out["prs"] == {"timeout": 19, "useful": 20}
+    assert held_out["rules"]["stage"]["detected"] == {"prs": 19, "of": 19, "rate": 1.0, "wilson": [0.8318, 1.0]}
+    assert held_out["rules"]["stage"]["false_warning"]["wilson"] == [0.0, 0.1611]
+
+
+def test_cli_held_out_better_rule_promotes_and_abstain_holds(tmp_path, capsys):
+    argv, _ = bundle(tmp_path, *BETTER)
+    argv += ["--snapshots", str(tmp_path / "snapshots"), "--source", "held-out"]
+    better = json.loads(run_cli(capsys, argv))["promotion"]
+    (tmp_path / "policy.json").write_text(json.dumps(FULL_DOC | {"entries": []}))
+    abstain = json.loads(run_cli(capsys, argv))["promotion"]
+
+    assert better == json.loads(json.dumps(judge(*BETTER)[1]))
+    assert (better["decision"], better["reasons"]) == ("promote", [])
+    assert (abstain["decision"], abstain["reasons"]) == ("hold", ["worse-timeout-coverage", "no-useful-lead"])
+
+
+@pytest.mark.parametrize("seen_at", [61, 0])
+def test_snapshot_fact_outside_its_snapshot_interval_is_rejected(seen_at):
+    roles = {LANE: "head"}
+    documents = snapshot_documents([fact(LANE, 0, M.RUNNER_ACCEPTED)], roles, offsets=(0, 60))
+    documents[1]["attempts"][0]["facts"].append({"seen_at": T0 + seen_at, "fact": "CHECKOUT_DONE"})
+
+    with pytest.raises(ValueError):
+        load_snapshots(documents, PROJECT)
+
+
+def test_snapshots_accept_repeated_facts_and_reject_conflicting_roles_or_times():
+    roles = {LANE: "head"}
+    documents = snapshot_documents(stuck_at_checkout(until=120), roles, offsets=(0, 60, 120))
+    cumulative = [doc | {"attempts": [entry | {"facts": [f for d in documents[:n + 1] for f in d["attempts"][0]["facts"]]}
+                                      for entry in doc["attempts"]]} for n, doc in enumerate(documents)]
+    delta, repeated = load_snapshots(documents, PROJECT), load_snapshots(cumulative, PROJECT)
+
+    assert delta == repeated and delta.ticks == tuple(ticks(0, 60, 120)) and len(delta.observations) == 7
+    with pytest.raises(ValueError):
+        load_snapshots([*documents, documents[0]], PROJECT)
+    documents[1]["attempts"][0]["role"] = "regression"
+    with pytest.raises(ValueError):
+        load_snapshots(documents, PROJECT)
+
+
+def test_cli_rejects_a_leaky_snapshot_without_echoing_paths(tmp_path, capsys):
+    argv, paths = bundle(tmp_path, *BETTER)
+    document = json.loads(paths[0].read_text())
+    document["attempts"][0]["facts"].append({"seen_at": T0 + 30, "fact": "BUNDLE"})
+    paths[0].write_text(json.dumps(document))
+
+    with pytest.raises(SystemExit) as exit_:
+        replay_cli([*argv, "--snapshots", str(tmp_path / "snapshots")])
+    assert exit_.value.code == 2
+    assert str(tmp_path) not in capsys.readouterr().err
