@@ -196,6 +196,90 @@ def held(kind, launched=0, ended=None):
     return HeldOutcome(kind, None if launched is None else T0 + launched, None if ended is None else T0 + ended)
 
 
+def watched(milestones, healthy, missed):
+    return [
+        *(fact(LANE, t, value) for t, value in milestones),
+        *(fact(LANE, t, ReadTally(listed=True)) for t in healthy),
+        *(fact(LANE, t, "poll-missed") for t in missed),
+    ]
+
+
+def stage_warnings(spec, facts, offsets):
+    result = replay(spec, facts, {LANE: "head"}, ticks(*offsets))
+    return [(w.stage, w.eligible_at - T0, w.warned_at - T0) for w in result.warnings if w.rule == "stage"]
+
+
+CHECKOUT = [(0, M.RUNNER_ACCEPTED), (60, M.CHECKOUT_DONE)]
+CHECKOUT_STAGE = "CHECKOUT_DONE>BOOT_STARTED"
+MISSED_AFTER_CROSSING = watched(CHECKOUT, [*range(0, 181, 30), *range(290, 901, 30)], [200])
+GAPS_BEFORE_CROSSING = watched(CHECKOUT, [0, 30, 60, 90, 130, 150, *range(200, 901, 30)], [100, 160])
+GAPS_AFTER_CROSSING = watched(CHECKOUT, [*range(0, 181, 30), 290, 320, 350, 380, *range(500, 901, 30)], [200, 400])
+MISSED_AT_CROSSING = watched(CHECKOUT, [*range(0, 151, 30), *range(240, 901, 30)], [180])
+RECOVERED_AT_CROSSING = watched(CHECKOUT, [*range(0, 121, 30), *range(180, 901, 30)], [150])
+SINGLE_STAGE = {
+    "missed-after-crossing": (MISSED_AFTER_CROSSING, 180),
+    "gaps-before-crossing": (GAPS_BEFORE_CROSSING, 250),
+    "gaps-after-crossing": (GAPS_AFTER_CROSSING, 180),
+    "missed-at-crossing": (MISSED_AT_CROSSING, 240),
+    "recovered-at-crossing": (RECOVERED_AT_CROSSING, 210),
+}
+RESET_BY_CHECKOUT = watched(
+    [(0, M.RUNNER_ACCEPTED), (400, M.CHECKOUT_DONE)],
+    [0, 30, 60, 90, *range(150, 421, 30), *range(470, 901, 30)],
+    [100, 430],
+)
+
+
+@pytest.mark.parametrize(("offsets", "warned"), [((180, 300), 180), ((300,), 300), ((0, 150, 210, 250, 300), 300)])
+def test_blind_time_after_the_crossing_leaves_it_where_it_was(offsets, warned):
+    assert stage_warnings(SPEC, MISSED_AFTER_CROSSING, offsets) == [(CHECKOUT_STAGE, 180, warned)]
+
+
+@pytest.mark.parametrize("shape", SINGLE_STAGE)
+def test_the_first_crossing_is_the_same_for_every_cadence_and_a_poll_on_it_warns_there(shape):
+    facts, crossing = SINGLE_STAGE[shape]
+    sparse = [stage_warnings(SPEC, facts, sorted(random.Random(seed).sample(range(901), 12))) for seed in range(40)]
+
+    assert stage_warnings(SPEC, facts, range(901)) == [(CHECKOUT_STAGE, crossing, crossing)]
+    assert stage_warnings(SPEC, facts, (crossing, 900)) == [(CHECKOUT_STAGE, crossing, crossing)]
+    assert {eligible for found in sparse for _, eligible, _ in found} == {crossing}
+
+
+@pytest.mark.parametrize(("offsets", "expected"), [
+    ((600,), ("CHECKOUT_DONE>BOOT_STARTED", 560, 600)),
+    ((410, 600), ("CHECKOUT_DONE>BOOT_STARTED", 560, 600)),
+    ((360, 600), ("RUNNER_ACCEPTED>CHECKOUT_DONE", 350, 360)),
+    (range(901), ("RUNNER_ACCEPTED>CHECKOUT_DONE", 350, 350)),
+])
+def test_a_forward_stage_resets_the_wait_and_drops_the_earlier_stage_blind_time(offsets, expected):
+    assert stage_warnings(FULL_SPEC, RESET_BY_CHECKOUT, offsets) == [expected]
+
+
+def test_a_blind_tick_never_warns_and_later_facts_leave_the_crossing_alone():
+    polls = ticks(0, 150, 210, 250, 300)
+    later = [
+        fact(LANE, 330, "poll-missed"),
+        fact(LANE, 700, M.BOOT_STARTED, produced=100),
+        fact(LANE, 720, M.BUNDLE, produced=150),
+    ]
+    alone = replay(SPEC, MISSED_AFTER_CROSSING, {LANE: "head"}, polls)
+    extended = replay(SPEC, [*MISSED_AFTER_CROSSING, *later], {LANE: "head"}, polls)
+    dense = replay(SPEC, MISSED_AFTER_CROSSING, {LANE: "head"}, ticks(*range(901)))
+    blind = [v for t, v in zip(dense.ticks, dense.verdicts[LANE, "stage"]) if T0 + 200 <= t < T0 + 290]
+
+    assert alone.verdicts[LANE, "stage"] == ("unknown", "quiet", "unknown", "unknown", "warned")
+    assert extended.warnings == alone.warnings
+    assert set(blind) == {"unknown"}
+
+
+def test_lead_time_and_poll_delay_count_from_the_actual_warning():
+    result = replay(SPEC, MISSED_AFTER_CROSSING, {LANE: "head"}, ticks(300))
+    total = reconcile([result], {StageKey(PROJECT, LANE): held("timeout", ended=840)}).report()["total"]
+
+    assert [w["poll_delay"] for w in result.report()["warnings"]] == [120.0]
+    assert total["rules"]["stage"]["lead_to_timeout"] == {"median": 540.0, "min": 540.0, "max": 540.0}
+
+
 def standings(report):
     return {rule: {k: v for k, v in counts.items() if k in ("warned", "quiet", "unknown", "censored")}
             for rule, counts in report["rules"].items()}
