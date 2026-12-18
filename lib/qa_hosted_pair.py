@@ -25,7 +25,7 @@ from lib.qa_runners.gemini_trial import (
 from lib.qa_trial_limits import (
     CLEAN_PAIR, LEDGER_FILE, MAX_ARM_TIMEOUT_SECONDS, NEON_PAIR, TRIAL_PAIRS, MeterObservation, PairBudgetApproval,
     PairOptIn, PairStopCapability, PreflightAuthorization, StopReason, TrialLedger, TrialPair, TrialTarget,
-    check_launch_budget, validate_preflight,
+    check_launch_budget, safe_summary, validate_preflight,
 )
 from lib.qa_trial_profiles import (
     OMITTED, PIN, BoundProfile, Capabilities, ProfileRequest, ProfileVerdict, bind_profile, claude_receipt,
@@ -40,8 +40,8 @@ from lib.redact import redact
 from lib.usage_readings import CLOCK_SKEW_SECONDS, LIVE, SOURCES, Reading, _number, used_fraction
 from scripts.qa_gemini_stop_check import CASES, ISOLATION, SCHEMA_VERSION, _profile, _runtime
 from scripts.qa_trial_preflight import (
-    POLL_SECONDS, ArmObservation, CanaryAssessment, HostedArms, PairLaunch, _canonical, _frozen_digest_matches,
-    _isolated_ledger, _record_fields,
+    POLL_SECONDS, ArmDisposition, ArmObservation, CanaryAssessment, HostedArms, OperatorControl, PairLaunch,
+    _BoundLauncher, _canonical, _frozen_digest_matches, _isolated_ledger, _record_fields, _stop_requested, _watch,
 )
 
 Collector = Callable[[Runner, str], Observations | None]
@@ -595,6 +595,71 @@ def prepare_neon_pair(
     _refuse(unreachable)
     return PreparedNeonPair(pair_arms, auth, payload, meter, ledger_dir)
 
+
+def launch_neon_pair(
+    evidence: object, arms: Mapping[str, PairArm] | None, *, repo: str, meter_readers: Mapping[str, MeterReader],
+    ledger_dir: Path | None, env: Mapping[str, str], operator: OperatorControl,
+    clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[PairLaunch, PairRecord]:
+    prepared = prepare_neon_pair(
+        evidence, arms, repo=repo, meter_readers=meter_readers, ledger_dir=ledger_dir, env=env, clock=clock,
+    )
+    pair_arms, auth = prepared.arms, prepared.authorization
+    budget = validate_preflight(auth, pair=NEON_PAIR).budget
+    assert budget is not None
+    ledger = TrialLedger(prepared.ledger_dir, pair=NEON_PAIR)
+    payload_json = _canonical(prepared.payload)
+    attempted: list[str] = []
+    started: dict[str, str] = {}
+    timing = dict.fromkeys(NEON_PAIR.providers, "unknown")
+    outcomes = dict.fromkeys(NEON_PAIR.providers, ("not_launched", ("pair-stopped",)))
+    for provider in NEON_PAIR.providers:
+        if attempted and _stop_requested(operator):
+            outcomes[provider] = ("not_launched", (StopReason.OPERATOR_CANCELLED.value,))
+            break
+        bound = _BoundLauncher(pair_arms, payload_json)
+        decision = ledger.launch(
+            auth, bound, provider=provider, worst_case_cost=budget.provider_caps[provider],
+            meter_probe=prepared.meter, stopper=pair_arms,
+        )
+        if bound.attempted:
+            attempted.append(provider)
+        if decision.arm_id is not None:
+            started[provider] = decision.reservation_id
+        if decision.allowed:
+            outcomes[provider] = _watch(ledger, pair_arms, operator, provider, decision, monotonic, sleep, timing)
+        else:
+            outcome = "stopped" if decision.arm_id is not None else "failed_start" if bound.attempted else "not_launched"
+            outcomes[provider] = (outcome, decision.reasons)
+        if outcomes[provider][0] != "returned":
+            break
+
+    confirmation = None
+    if any(outcome != "returned" for outcome, _ in outcomes.values()):
+        if not ledger.snapshot().stopped:
+            ledger.request_stop(StopReason.OPERATOR_CANCELLED, stopper=pair_arms)
+        confirmation = ledger.confirm_stop(pair_arms)
+    final = ledger.snapshot()
+    summary = safe_summary(final)
+    confirmed = set(confirmation.confirmed if confirmation else ()) - final.stale_confirmations
+    dispositions = {
+        provider: ArmDisposition(
+            outcome, reasons,
+            None if provider not in started or not final.stopped else started[provider] in confirmed,
+        )
+        for provider, (outcome, reasons) in outcomes.items()
+    }
+    unresolved = sum(d.stop_confirmed is False for d in dispositions.values())
+    summary["stop_confirmation_reasons"] = list(confirmation.reasons) if confirmation else []
+    summary["unconfirmed_stop_count"] = max(summary["unconfirmed_stop_count"], unresolved)
+    if unresolved or summary["stop_confirmation_reasons"]:
+        summary["escalation_required"] = True
+    launch = PairLaunch(tuple(attempted), dispositions, ledger=summary, timing=timing)
+    digest = hashlib.sha256(payload_json.encode()).hexdigest()
+    record = PairRecord.of(launch, pair_arms, payload_digest=digest, terminal=pair_arms.confirm_terminal())
+    record.write(ledger)
+    return launch, record
 
 @dataclass(frozen=True)
 class PairRecord:

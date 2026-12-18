@@ -240,7 +240,37 @@ It checks in this order and stops at the first stage that refuses:
    `stop-capability-unreachable:<provider>`.
 
 Stages 1 to 7 read no meter and ping no runner. Stage 8 pings no runner.
-Preparation never opens a ledger, writes a file or launches a runner.
+Preparation never opens a ledger, writes a file or launches a runner. Only
+launch does.
+
+## Gemini versus Claude launch
+
+`launch_neon_pair` in the [hosted pair library](../../lib/qa_hosted_pair.py)
+takes the same inputs as `prepare_neon_pair`, plus an operator whose
+`stop_requested` ends the pair. It runs `prepare_neon_pair` first, so every
+preparation refusal raises `NeonRefusal` before any ledger write or launch.
+There is no command for it.
+
+It then runs Claude and then Gemini on a ledger tagged
+`claude-gemini-neon-clean-v1`:
+
+- Each reservation uses that arm's cap from the Neon approval. The ledger
+  re-checks the Neon authorization and reads both meters again before each
+  reservation. It allows one attempt per provider and two in total, so a third
+  attempt refuses as `provider-limit-reached` and `total-limit-reached`.
+- A Claude versus Cursor ledger cannot serve it, and Claude versus Cursor
+  approvals cannot reserve on it. A second run on the same directory refuses
+  as `ledger-used`.
+- Between arms, an operator stop leaves Gemini `not_launched` with
+  `operator_cancelled`. A meter that is no longer live leaves it
+  `not_launched` with `preflight-not-allowed`.
+- Gemini's launch re-checks the teardown proof. If a slow Claude launch let
+  the proof go stale, Gemini's reservation stays charged, its runner is never
+  called, and it is recorded `failed_start` with `launch-failed`.
+
+It writes `pair-record.json` with the `pair` key set to
+`claude-gemini-neon-clean-v1` and returns the launch and the record. When the
+record cannot be written it raises, and the ledger keeps the charge.
 
 ## What it never writes
 
