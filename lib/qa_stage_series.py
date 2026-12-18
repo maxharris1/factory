@@ -7,14 +7,22 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import shutil
+import sqlite3
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal, get_args
 
+from lib.brief.qa import LaneKind
+from lib.qa_lane_diagnosis import load_observations, load_observations_from_db
+from lib.qa_lane_progress import ProgressRecorder
 from lib.qa_stage_budget import BudgetPolicy
 from lib.qa_stage_replay import ReplaySpec
+from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind
 
 MAX_SLOTS = 50_000
 _LIB = Path(__file__).resolve().parent
@@ -189,3 +197,115 @@ def open_study(root: Path, settings: StudySettings) -> Study:
     if found["spec"] != wanted["spec"]:
         raise SettingsMismatch("spec")
     raise StudyError("manifest")
+
+
+_RUNNER = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
+
+@dataclass(frozen=True)
+class Tick:
+    slot: int
+    status: Literal["ok", "missed"]
+    reason: Literal["lanes-unreadable", "progress-unreadable"] | None = None
+
+
+def export_tick(
+    root: Path,
+    settings: StudySettings,
+    *,
+    at: float,
+    progress: Path,
+    observations: Path | None = None,
+    db: Path | None = None,
+) -> Tick:
+    study = open_study(root, settings)
+    if not _real(at):
+        raise StudyError("off-grid")
+    if not settings.window_start <= at <= settings.window_stop:
+        raise StudyError("out-of-window")
+    if math.fmod(at - settings.window_start, settings.cadence_seconds) != 0:
+        raise StudyError("off-grid")
+    if (observations is None) == (db is None):
+        raise StudyError("source")
+    slot = int((at - settings.window_start) // settings.cadence_seconds)
+    tick = {"schema": 1, "settings": study.settings, "slot": slot, "at": float(at)}
+    lanes = _read_lanes(settings.projects, at, observations, db)
+    if lanes is None:
+        return _commit(study, Tick(slot, "missed", "lanes-unreadable"), tick)
+    try:
+        with os.scandir(progress):
+            pass
+    except OSError:
+        return _commit(study, Tick(slot, "missed", "progress-unreadable"), tick)
+    recorder = ProgressRecorder(progress)
+    tick["projects"] = {
+        pseudonym(study.key, "project", slug.casefold()): _rows(study.key, recorder, slug, project_lanes, at)
+        for slug, project_lanes in lanes.items()
+    }
+    return _commit(study, Tick(slot, "ok"), tick)
+
+
+def _read_lanes(
+    projects: tuple[str, ...], at: float, observations: Path | None, db: Path | None,
+) -> dict[str, list[dict]] | None:
+    try:
+        if observations is not None:
+            shared = load_observations(observations)
+            return {slug: shared for slug in projects}
+        until = datetime.fromtimestamp(at, timezone.utc)
+        return {slug: load_observations_from_db(db, repo=slug, until=until) for slug in projects}
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+
+
+def _rows(key: bytes, recorder: ProgressRecorder, slug: str, lanes: list[dict], at: float) -> list[dict]:
+    groups: dict[object, list[dict]] = {}
+    for index, lane in enumerate(lanes):
+        if str(lane.get("repo", "")).lower() == slug.lower():
+            groups.setdefault(_attempt(lane) or index, []).append(lane)
+    rows = []
+    for group in groups.values():
+        attempt, roles, lifecycle = _attempts(group, slug)[0]
+        try:
+            if attempt is not None:
+                recorder.path_for(attempt)
+        except ValueError:
+            bound = WatchInput(None, None, "incompatible-input", "lane-identity-unreadable")
+        else:
+            bound = _bind(recorder, attempt, roles, lifecycle, at)
+        rows.append(_row(key, slug, group, bound))
+    return sorted(rows, key=lambda row: (row["attempt"] or "", _canonical(row)))
+
+
+def _row(key: bytes, slug: str, group: list[dict], bound: WatchInput) -> dict[str, object]:
+    project = slug.casefold()
+    prs = {(type(lane.get("pr")), str(lane.get("pr"))) for lane in group}
+    pr = next(iter(prs)) if len(prs) == 1 else None
+    attempt, role = bound.attempt, bound.lane_role
+    return {
+        "attempt": None if attempt is None else pseudonym(
+            key, "attempt", project, attempt.lane_id, attempt.run_id, str(attempt.attempt), attempt.runner,
+        ),
+        "pr": pseudonym(key, "pr", project, pr[1]) if pr and pr[0] in (int, str) and pr[1] else None,
+        "runner": None if attempt is None else attempt.runner if _RUNNER.fullmatch(attempt.runner) else "other",
+        "role": role if role is None or role in get_args(LaneKind) else "other",
+        "number": None if attempt is None else attempt.attempt,
+        "input_status": bound.status,
+        "input_reason": bound.reason,
+    }
+
+
+def _commit(study: Study, tick: Tick, body: dict[str, object]) -> Tick:
+    body["status"] = tick.status
+    if tick.reason is not None:
+        body["reason"] = tick.reason
+    ticks = study.root / "ticks"
+    try:
+        try:
+            _private_dir(ticks)
+        except FileExistsError:
+            pass
+        _write_private(ticks / f"{tick.slot}.json", _canonical(body))
+    except OSError:
+        raise StudyError("unwritable") from None
+    return tick
