@@ -3891,8 +3891,9 @@ def test_observation_reload(tmp_path: Path) -> None:
     second = ProgressRecorder(tmp_path)
     record = second.fold_observation(attempt, 70.0, qa_lane_progress.POLL_MISSED)
     assert record.gaps == (qa_lane_progress.Gap(65.0, "list-failed", 2, None, None),)
+    assert ProgressRecorder(tmp_path).load_observation(attempt).last_failure == "poll-missed"
     record = ProgressRecorder(tmp_path).fold_observation(attempt, 95.0, _HEALTHY["receipt"])
-    assert record.gaps[0].closed_at == 95.0
+    assert record.gaps[0].closed_at == 95.0 and record.last_failure is None
     record = ProgressRecorder(tmp_path).fold_observation(attempt, 120.0, _FAILURES["fetch-failed"])
     assert record.gaps[1] == qa_lane_progress.Gap(120.0, "fetch-failed", 1, None, None)
     assert record.first_gap_at == 65.0
@@ -4142,11 +4143,27 @@ def _legacy_payload(tmp_path: Path, attempt: Attempt) -> dict[str, Any]:
     for now, read in [(30.0, _HEALTHY["listed-empty"]), (60.0, _FAILURES["list-failed"]), (90.0, _HEALTHY["receipt"])]:
         recorder.fold_observation(attempt, now, read)
     stored = json.loads(_observation_file(tmp_path, attempt).read_text(encoding="utf-8"))
-    assert stored["schema"] == 2
-    for key in ("first_read_at", "quiet", "quiet_floor"):
+    assert stored["schema"] == 3
+    for key in ("first_read_at", "quiet", "quiet_floor", "last_failure"):
         del stored[key]
     stored["schema"] = 1
     return stored
+
+
+def test_schema_2_observation_reads_last_failure_not_recorded(tmp_path: Path) -> None:
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path)
+    for now, read in [(30.0, _HEALTHY["listed-empty"]), (60.0, _FAILURES["list-failed"])]:
+        recorder.fold_observation(attempt, now, read)
+    path = _observation_file(tmp_path, attempt)
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["last_failure"] == "list-failed"
+    del stored["last_failure"]
+    path.write_text(json.dumps(stored | {"schema": 2}), encoding="utf-8")
+
+    assert recorder.load_observation(attempt).last_failure == "unknown:not-recorded"
+    assert recorder.fold_observation(attempt, 90.0, _FAILURES["fetch-failed"]).last_failure == "fetch-failed"
+    assert json.loads(path.read_text(encoding="utf-8"))["schema"] == 3
 
 
 def test_schema_1_observation_still_reads_with_cadence_not_recorded(tmp_path: Path) -> None:
@@ -4167,7 +4184,7 @@ def test_schema_1_observation_still_reads_with_cadence_not_recorded(tmp_path: Pa
     folded = recorder.fold_observation(attempt, 120.0, _HEALTHY["listed-empty"])
     assert folded.quiet == folded.first_read_at == "unknown:not-recorded"
     stored = json.loads(path.read_text(encoding="utf-8"))
-    assert stored["schema"] == 2 and stored["quiet"] == stored["first_read_at"] == "unknown:not-recorded"
+    assert stored["schema"] == 3 and stored["quiet"] == stored["first_read_at"] == "unknown:not-recorded"
     assert ProgressRecorder(tmp_path).load_observation(attempt) == folded
     assert logs == []
 

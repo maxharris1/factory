@@ -186,7 +186,7 @@ def test_missing_and_incompatible_records_stay_visible(tmp_path):
     (root / "lane-a-1.json").write_text("{not json", encoding="utf-8")
     write_attempt(root, Attempt("lane-b", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)], reads=[30])
     stored = root / "observation" / "lane-b-1.json"
-    stored.write_text(json.dumps({**json.loads(stored.read_text(encoding="utf-8")), "schema": 3}), encoding="utf-8")
+    stored.write_text(json.dumps({**json.loads(stored.read_text(encoding="utf-8")), "schema": 4}), encoding="utf-8")
     secret = "/private/path/token"
     inputs = load(tmp_path, [
         lane("lane-a"),
@@ -521,6 +521,10 @@ CHECKPOINT_CASES = [
     ("result-error", {"tallies": [(at, ReadTally()) for at in AFTER]},
      ("unobserved", "observer-gap", "result-unreadable")),
     ("poll-missed", {"tallies": [(at, "poll-missed") for at in AFTER]}, ("unobserved", "observer-gap", "not-polled")),
+    ("list-then-fetch", {"tallies": [(520, ReadTally()), *((at, ReadTally(listed=True, fetch_failed=1)) for at in AFTER[1:])]},
+     ("unobserved", "observer-gap", "bundle-unreadable")),
+    ("fetch-then-list", {"tallies": [(520, ReadTally(listed=True, fetch_failed=1)), *((at, ReadTally()) for at in AFTER[1:])]},
+     ("unobserved", "observer-gap", "result-unreadable")),
     ("no-intake", {"heartbeat_at": T0 + 590}, ("unobserved", "stale-reads", "no-read")),
     ("went-stale", {"entered": 400, "reads": range(0, 521, 20)}, ("unobserved", "stale-reads", "no-read")),
     ("cached", {"result": {"verdict": "PASS"}}, ("unobserved", "stale-reads", "no-read")),

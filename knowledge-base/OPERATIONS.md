@@ -108,9 +108,11 @@ names what the result reads since the checkpoint reached, from the folded
 intake reads already in the observation record:
 `result` (a fresh read reached result storage: no result yet, or a verified
 result awaiting its bundle), `result-unreadable` and `bundle-unreadable` (the
-latest read failed on the result or on the bundle), `not-polled` (the latest
-tick missed its poll), `no-read` (no fresh read since the checkpoint) and
-`not-recorded` (missing or legacy observation record). Every other row has
+latest read failed on the result or on the bundle, even when an earlier read
+in the same gap failed on the other), `not-polled` (the latest tick missed its
+poll), `no-read` (no fresh read since the checkpoint) and `not-recorded`
+(missing or legacy observation record, or an open gap in a record written
+before the latest failure was kept). Every other row has
 `null`. `result` never means the bundle was inspected. A cached lane result,
 a heartbeat or activity read never counts as a read. `checked` does not change
 status, so an unreadable or unread lane stays `unobserved`, never `overdue`.

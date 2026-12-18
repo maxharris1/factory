@@ -139,7 +139,7 @@ def _checked(record: ObservationRecord | None, clock: StageClock | None) -> Chec
     if record is None or "unknown:not-recorded" in (record.first_gap_at, record.first_read_at, record.quiet):
         return "not-recorded"
     if record.gaps and record.gaps[-1].closed_at is None:
-        return OPEN_GAP_CHECKED[record.gaps[-1].cause]
+        return OPEN_GAP_CHECKED.get(record.last_failure, "not-recorded")
     healthy = record.last_healthy_at
     if healthy is not None and healthy > clock.entered_at and "stale" not in clock.uncertain:
         return "result"
