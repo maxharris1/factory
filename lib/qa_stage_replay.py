@@ -282,19 +282,21 @@ class Reconciliation:
 
 
 def reconcile(replays: Iterable[Replay], outcomes: Mapping[StageKey, HeldOutcome]) -> Reconciliation:
-    scores = []
+    scores: dict[StageKey, AttemptScore] = {}
     for result in replays:
         for attempt, role in result.roles.items():
             key = StageKey(result.spec.project, attempt)
             if key not in outcomes:
                 raise ValueError("every replayed attempt needs a held-out outcome")
+            if key in scores:
+                raise ValueError("each attempt may be replayed only once")
             outcome = outcomes[key]
             launched = outcome.launched_at is not None
             scored = {rule: _score(result, attempt, rule, outcome) for rule in RULES} if launched else {}
-            scores.append(AttemptScore(key.project, attempt, role, outcome, scored))
-    if len(scores) != len(outcomes):
+            scores[key] = AttemptScore(key.project, attempt, role, outcome, scored)
+    if scores.keys() != outcomes.keys():
         raise ValueError("every held-out outcome needs a replayed attempt")
-    return Reconciliation(tuple(scores))
+    return Reconciliation(tuple(scores.values()))
 
 
 def _score(result: Replay, attempt: Attempt, rule: Rule, outcome: HeldOutcome) -> RuleScore:
