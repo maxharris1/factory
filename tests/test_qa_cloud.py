@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -6312,24 +6313,29 @@ class _StartRecorder(FakeTransport):
         super().__init__()
         self.invocations: list[Invocation] = []
         self.briefs: list[str] = []
+        self.model: str | None = None
 
     def start(self, invocation: Invocation, nonce: str, stream_path: Path) -> WorkerHandle:
         self.invocations.append(invocation)
         self.briefs.append(invocation.stdin_path.read_text(encoding="utf-8"))
         self.starts.append(nonce)
-        return WorkerHandle(nonce, "worker-1")
+        if self.start_error:
+            raise self.start_error
+        if self.model is not None:
+            stream_path.write_text(json.dumps({"event": "init", "init": {"model": self.model}}) + "\n")
+        return WorkerHandle("foreign" if self.wrong_nonce else nonce, "worker-1")
 
 
 def _gemini_lab(
     tmp_path: Path, trial_env: dict[str, object], *, ws: TrialWorkspace | None = None, lanes: int = 1,
     approve: bool = True, wire: bool = True, profile_ws: TrialWorkspace | None = None,
-    proof: Callable[[Invocation], object] = _stop_proof,
+    proof: Callable[[Invocation], object] = _stop_proof, attempts: Path | None = None,
 ) -> tuple[Lab, _StartRecorder]:
     lab = Lab(tmp_path / "lab", gate="block", lanes=lanes, runners=("claude-cloud",))
     lab.silent.add((0, 1))
     transport = _StartRecorder()
     runner = GeminiTrialRunner(
-        ws or trial_env["ws"], transport, tmp_path / "attempts", clock=lambda: transport.now,
+        ws or trial_env["ws"], transport, attempts or tmp_path / "attempts", clock=lambda: transport.now,
         environ=trial_env["caller_env"],
     )
     neon = Lane(lane_id="profile", brief="", repo=REPO, base_ref="main", environment_name="", model=NEON_LOW)
@@ -6551,6 +6557,210 @@ def test_cancelling_a_trial_lane_stops_an_attempt_the_worker_never_recorded(
     assert len(transport.starts) == 1
     assert transport.terminated == [WorkerHandle(transport.starts[0], "worker-1")]
     assert lab.run.rows("SELECT state FROM qa_lanes") == [("cancelled",)]
+
+
+def _attempt_records(tmp_path: Path) -> list[dict]:
+    return [json.loads(path.read_text()) for path in (tmp_path / "attempts").iterdir()]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("fallback", [True, False], ids=["fallback", "no-fallback"])
+@pytest.mark.parametrize("cause", ["start-raises", "wrong-nonce", "replayed-reserved"])
+def test_gemini_trial_uncertain_start_is_stopped_before_the_lane_moves(
+    tmp_path: Path, trial_env: dict[str, object], cause: str, fallback: bool,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    fallbacks = ("claude-cloud",) if fallback else ()
+    job_id = _enqueue_assigned(lab, "6770", GEMINI_TRIAL, *fallbacks, model=NEON_LOW)
+    if cause == "replayed-reserved":
+        transport.start_error = SystemExit("worker killed")
+        with pytest.raises(SystemExit):
+            lab.tick()
+        transport.start_error = None
+        assert [record["state"] for record in _attempt_records(tmp_path)] == ["reserved"]
+    elif cause == "start-raises":
+        transport.start_error = OSError("lost launch response")
+    else:
+        transport.wrong_nonce = True
+    lab.tick()
+
+    [nonce] = transport.starts
+    [record] = _attempt_records(tmp_path)
+    assert record["state"] == "torn-down"
+    assert transport.terminated == transport.confirmed == [WorkerHandle(nonce, None)]
+    assert not trial_env["ws"].worker_root.exists()
+    if fallback:
+        moved = _assignment_events(lab, job_id, "qa-runner-moved")
+        assert [(event["from"], event["to"], event["reason"]) for event in moved] == [
+            (GEMINI_TRIAL, "claude-cloud", "launch-outage")
+        ]
+        assert lab.run.rows("SELECT DISTINCT runner FROM qa_lanes") == [("claude-cloud",)]
+    else:
+        assert _assignment_events(lab, job_id, "qa-unserved")[-1]["reasons"] == {GEMINI_TRIAL: "launch-outage"}
+        assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+        assert lab.run.rows("SELECT lane_id FROM qa_lanes") == []
+    assert lab.posted == {}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("site", ["intake", "deadline"])
+@pytest.mark.parametrize("model", [NEON_LOW, "gemini-4-neon-high", None], ids=["neon-low", "substituted", "no-init"])
+def test_gemini_trial_reports_only_a_verified_neon_low_attempt(
+    tmp_path: Path, trial_env: dict[str, object], site: str, model: str | None,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    transport.model = model
+    _enqueue_assigned(lab, "6770", GEMINI_TRIAL, model=NEON_LOW)
+    lab.tick()
+    lab.silent.clear()
+    if site == "deadline":
+        [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_lanes")
+        lab.storage._upload(lane_prefix(REPO, run_id, 1).rstrip("/"))
+        lab.run.now[0] += 3600
+    lab.tick(4)
+
+    assert len(transport.starts) == 1
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["torn-down"]
+    if model == NEON_LOW:
+        assert lab.lanes() == [(0, "head", 1, "reported", None, GEMINI_TRIAL)]
+        assert "result=PASS" in lab.only_comment()
+        return
+    assert [body for _, body in lab.posted.values() if "result=PASS" in body] == []
+    assert lab.lanes() == [
+        (0, "head", 1, "dropped", "model-unverified", GEMINI_TRIAL),
+        (0, "head", 2, "gap", "trial-refused:lane-shape", GEMINI_TRIAL),
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("invalid", ["malformed-bundle", "rejected-result"])
+def test_gemini_trial_invalid_bundle_never_restarts_gemini(
+    tmp_path: Path, trial_env: dict[str, object], invalid: str,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    transport.model = NEON_LOW
+    lab.silent.clear()
+    if invalid == "malformed-bundle":
+        lab.malformed_bundle.add((0, 1))
+    else:
+        lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    _enqueue_assigned(lab, "6770", GEMINI_TRIAL, model=NEON_LOW)
+    lab.tick(4)
+
+    assert len(transport.starts) == 1
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["torn-down"]
+    assert not trial_env["ws"].worker_root.exists()
+    [first, second] = lab.lanes()
+    assert first[3] == "dropped" and first[4] in ("evidence-refused", "wrong-commit")
+    assert second[2:5] == (2, "gap", "trial-refused:lane-shape")
+    assert [body for _, body in lab.posted.values() if "result=PASS" in body] == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    "point",
+    ["uncertain-start", "invalid-bundle", "deadline", "ended-no-bundle", "ended-pending-bundle", "ended-storage-error"],
+)
+def test_gemini_trial_unconfirmed_stop_keeps_the_cleanup_obligation(
+    tmp_path: Path, trial_env: dict[str, object], point: str,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    job_id = _enqueue_assigned(lab, "6770", GEMINI_TRIAL, model=NEON_LOW)
+    transport.gone = None
+    if point == "uncertain-start":
+        transport.start_error = OSError("lost launch response")
+    elif point == "invalid-bundle":
+        lab.silent.clear()
+        lab.malformed_bundle.add((0, 1))
+    elif point.startswith("ended-"):
+        transport.poll_state = "exited"
+    if point == "ended-pending-bundle":
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+    elif point == "ended-storage-error":
+        lab.storage.fail.extend(StorageError("listing down") for _ in range(20))
+    lab.tick()
+    if point == "deadline":
+        lab.run.now[0] += 3600
+    lab.tick(3)
+
+    def lane() -> list[tuple]:
+        return lab.run.rows("SELECT state, reason, runner FROM qa_lanes")
+
+    def events(name: str) -> int:
+        return len(lab.run.rows("SELECT 1 FROM job_events WHERE job_id = ? AND event = ?", job_id, name))
+
+    [(state, reason, runner)] = lane()
+    assert (state, runner) == ("launching" if point == "uncertain-start" else "running", GEMINI_TRIAL)
+    if point == "deadline":
+        assert reason.startswith("timeout-stop-unconfirmed:")
+    assert events("qa-stop-unconfirmed") >= 2
+    assert events("qa-stop-confirmed") == 0
+    if point.startswith("ended-"):
+        assert reason is None
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["shutdown-unknown"]
+    assert lab.posted == {}
+
+    other, other_transport = _gemini_lab(tmp_path / "other", trial_env, attempts=tmp_path / "attempts")
+    other_job = _enqueue_assigned(other, "6771", GEMINI_TRIAL, model=NEON_LOW)
+    other.tick(2)
+    assert other_transport.starts == []
+    assert _assignment_events(other, other_job, "qa-unserved")[0]["reasons"] == {GEMINI_TRIAL: "launch-outage"}
+
+    transport.gone = True
+    lab.storage.fail.clear()
+    lab.tick(3)
+    assert len(transport.starts) == 1
+    assert events("qa-stop-confirmed") == 1
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["torn-down"]
+    assert not trial_env["ws"].worker_root.exists()
+    if point == "uncertain-start":
+        assert lane() == []
+        assert _assignment_events(lab, job_id, "qa-unserved")[0]["reasons"] == {GEMINI_TRIAL: "launch-outage"}
+    elif point == "invalid-bundle":
+        assert [row[3:5] for row in lab.lanes()] == [
+            ("dropped", "evidence-refused"), ("gap", "trial-refused:lane-shape"),
+        ]
+    elif point == "deadline":
+        assert lane() == [("timed-out", "no-result-in-time", GEMINI_TRIAL)]
+    else:
+        reason = "handover-ended" if point == "ended-pending-bundle" else "ended-without-result"
+        assert lane() == [("gap", reason, GEMINI_TRIAL)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("fallback", [True, False], ids=["fallback", "no-fallback"])
+def test_gemini_trial_uncertain_start_is_stopped_before_the_lane_moves_while_records_are_busy(
+    tmp_path: Path, trial_env: dict[str, object], fallback: bool,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    fallbacks = ("claude-cloud",) if fallback else ()
+    _enqueue_assigned(lab, "6770", GEMINI_TRIAL, *fallbacks, model=NEON_LOW)
+    transport.start_error = OSError("lost launch response")
+    transport.gone = None
+    lab.tick()
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["shutdown-unknown"]
+
+    fd = os.open(tmp_path / "attempts", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lab.tick()
+    finally:
+        os.close(fd)
+
+    def lanes() -> list[tuple]:
+        return lab.run.rows("SELECT state, runner FROM qa_lanes")
+
+    assert lanes() == [("launching", GEMINI_TRIAL)]
+    transport.gone = True
+    lab.tick(3)
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["torn-down"]
+    assert not trial_env["ws"].worker_root.exists()
+    if fallback:
+        assert lanes() == [("running", "claude-cloud")]
+    else:
+        assert lanes() == []
+        assert lab.run.rows("SELECT state FROM jobs") == [("queued",)]
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
