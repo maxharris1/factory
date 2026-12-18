@@ -3325,6 +3325,12 @@ class QaWorker:
     def _note_read(self, row: LaneRow, read: ReadTally | Literal["poll-missed"], at: float) -> None:
         self._save_observation(row, lambda recorder, attempt: recorder.fold_observation(attempt, at, read))
 
+    def _note_intake(self, row: LaneRow, read: ReadTally, *, verified: bool) -> None:
+        # Before checkpoint the progress poll owns each tick's read; after it, the poll stops and intake owns it.
+        reached = self._reached(row)
+        if verified or (reached is not None and reached >= Milestone.CHECKPOINT):
+            self._note_read(row, read, self.queue.now())
+
     def _save_observation(
         self, row: LaneRow, save: Callable[[ProgressRecorder, Attempt], object],
     ) -> None:
@@ -3608,6 +3614,7 @@ class QaWorker:
         pins: dict[str, _DeadlineVersion] = {}
         pending: dict[str, _DeadlineVersion] = {}
         changed: dict[str, _DeadlineVersion] = {}
+        read: ReadTally | None = None
 
         def timely_versions() -> dict[str, StoredObject]:
             nonlocal pins, pending
@@ -3655,10 +3662,15 @@ class QaWorker:
                 versions=timely_versions() if deadline else None, confirm=timely_versions if deadline else None,
                 check_read=None if deadline else before_deadline,
             )
+            read = ReadTally(listed=True, receipts=int(found is not None))
             if deadline and found is None and row.result is not None:
                 return PendingBundle(row.result)
             return found
         except (EvidenceRefused, StorageError) as exc:
+            if isinstance(exc, EvidenceRefused):
+                read = ReadTally(listed=True, rejected=1)
+            else:
+                read = ReadTally(listed=result_at is not None, fetch_failed=int(result_at is not None))
             if result_at is not None:
                 self._progress(row, Milestone.CHECKPOINT, result_at)
             if deadline and isinstance(exc, StorageError):
@@ -3686,6 +3698,8 @@ class QaWorker:
                         self._progress(row, Milestone.CHECKPOINT)
             raise
         finally:
+            if read is not None:
+                self._note_intake(row, read, verified=result_at is not None)
             if deadline:
                 evidence = _deadline_evidence(listed, _deadline(plan, row), unconfirmed, changed, pending)
                 detail = f"lane {row.lane_no} ({row.lane_id}): {evidence}"
