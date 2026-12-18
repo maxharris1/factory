@@ -1,14 +1,16 @@
 import json
+import re
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
-from lib import account_doctor, lane_limit
+from lib import account_doctor, lane_limit, usage_readings
+from lib.dispatch.jobs import QUEUE_DECISION_CHANGES
 from lib.factory_md import FactoryRouting
-from lib.machines_yml import Device, MachinesConfig
+from lib.machines_yml import Account, Device, MachinesConfig
 from lib.queue import JobRequest, _job
-from lib.role_router import Candidate, RoutingConfig, family_for
+from lib.role_router import KNOWN_HARNESSES, Candidate, RoutingConfig, family_for
 from tests.test_dispatcher import (
     CIResult,
     FakeReviewActions,
@@ -203,6 +205,7 @@ def test_reconcile_swap_rolls_back_on_insert_failure(rig, monkeypatch):
             dispatcher.reconcile_jobs()
     assert [(row.id, row.state) for row in jobs(queue)] == [(original.id, "queued")]
     assert cancellations(queue) == []
+    assert decisions(queue, original.id) == []
     dispatcher.reconcile_jobs()
     assert len(jobs(queue)) == 2
     assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
@@ -541,3 +544,453 @@ def test_a_routing_outage_inside_the_failover_transaction_defers_without_a_lock_
 
     assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
     assert [d.startswith("routing.yml unavailable:") for d in deferrals(queue)] == [True]
+
+
+CATEGORIES = (
+    "quota-or-account-limit|placement-capacity|routing-exclusion|writer-independence"
+    "|available|chosen|unknown"
+)
+DECISION = re.compile(
+    rf"(wait|reroute) source=({CATEGORIES})( ({'|'.join(KNOWN_HARNESSES)})=({CATEGORIES}))*"
+)
+CLAUDE_WRITER = {
+    "builder": "claude", "builder_model": "claude-opus-5-5",
+    "reviewer": "codex", "reviewer_model": "gpt-6.2-sol",
+}
+
+
+def codex_review(queue, dedupe="first"):
+    return enqueue(queue, "review", recipient="codex", dedupe=dedupe, routing=dict(CLAUDE_WRITER))
+
+
+def decisions(queue, job_id):
+    with queue.connect() as connection:
+        rows = [tuple(row) for row in connection.execute(
+            """
+            SELECT event, recorded_at, detail FROM job_events
+            WHERE job_id = ? AND event LIKE 'queue-decision%' ORDER BY id
+            """,
+            (job_id,),
+        )]
+    assert all(DECISION.fullmatch(detail) for _, _, detail in rows), rows
+    return rows
+
+
+def lane_limited(queue, harness, now, until=120):
+    job_id = jobs(queue)[0].id
+    with queue.connect() as connection:
+        lane_limit.record(
+            connection, job_id=job_id, harness=harness, bot=f"{harness}-bot",
+            account=f"{harness}-default", limit=lane_limit.UsageLimit(int(now + until)), now=now,
+        )
+
+
+def headroom(queue, harness, used, now):
+    with queue.connect() as connection:
+        usage_readings.store(
+            connection, harness=harness, bot=f"{harness}-bot", device=harness, job_id="probe",
+            readings=[usage_readings.Reading("five_hour", used, int(now) + 3600, now)],
+        )
+
+
+def running_on(queue, device, harness, now):
+    with queue.connect() as connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS device_slots (job_id TEXT PRIMARY KEY, device TEXT,"
+            " harness TEXT, os_user TEXT, placed_at REAL)"
+        )
+        connection.execute(
+            "INSERT INTO device_slots VALUES (?, ?, ?, ?, ?)",
+            (f"running-{device}", device, harness, f"{harness}-bot", now),
+        )
+
+
+def _gemini_lane(dispatcher, queue, now, monkeypatch):
+    lane_limited(queue, "gemini", now)
+
+
+def _gemini_below_floor(dispatcher, queue, now, monkeypatch):
+    headroom(queue, "gemini", 0.99, now)
+
+
+def _gemini_full(dispatcher, queue, now, monkeypatch):
+    running_on(queue, "gemini", "gemini", now)
+
+
+def _gemini_at_max_jobs(dispatcher, queue, now, monkeypatch):
+    config = dispatcher.devices.config
+    dispatcher.devices.config = replace(
+        config,
+        devices=tuple(
+            replace(device, slot_max=2) if device.name == "gemini" else device
+            for device in config.devices
+        ),
+        accounts=(Account("gemini-default", "gemini", max_jobs=1),),
+    )
+    running_on(queue, "gemini", "gemini", now)
+
+
+def _gemini_refused(dispatcher, queue, now, monkeypatch):
+    dispatcher.refused_harnesses = frozenset({"gemini"})
+
+
+def _classifier_raises(dispatcher, queue, now, monkeypatch):
+    def broken(self, harness):
+        raise RuntimeError("classifier broke")
+
+    monkeypatch.setattr("lib.dispatch.jobs._Placeability.classify", broken)
+    _gemini_lane(dispatcher, queue, now, monkeypatch)
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("lane", "wait source=quota-or-account-limit claude=writer-independence"),
+    ("account", "wait source=quota-or-account-limit claude=writer-independence"),
+    ("refusal", "wait source=routing-exclusion claude=writer-independence"),
+])
+def test_queue_decision_source_categories(rig, source, expected):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:2]
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, source, now[0])
+
+    dispatcher.reconcile_jobs()
+
+    assert [(row.id, row.state) for row in jobs(queue)] == [(original.id, "queued")]
+    assert decisions(queue, original.id) == [
+        ("queue-decision", now[0], expected), ("queue-decision-last", now[0], expected),
+    ]
+
+
+def test_a_live_disabled_source_is_a_routing_exclusion(rig):
+    from lib import routing_settings
+
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    config = RoutingConfig("medium", roles)
+    with queue.connect() as connection:
+        old = routing_settings.live_routing(connection, config)
+    dispatcher._polled[("owner/repo", "42")] = replace(
+        ticket(factory_config=ROUTED), routing_snapshot=old,
+    )
+    changed = routing_settings.change(
+        queue.path, config, request_id="switch", actor="alice", approver="alice",
+        action="save", expect=None, now=now[0], value={
+            "cursor": {"difficulty": "any", "build": 100},
+            "gemini": {"difficulty": "any", "review": 100},
+        },
+    )
+    assert (changed.result, changed.error) == ("applied", None)
+
+    dispatcher.reconcile_jobs()
+
+    assert jobs(queue)[1].request.recipient == "gemini"
+    assert cancellations(queue) == [(original.id, "rerouted-disabled-harness")]
+    assert decisions(queue, original.id) == [(
+        "queue-decision", now[0],
+        "reroute source=routing-exclusion claude=routing-exclusion gemini=chosen",
+    )]
+
+
+@pytest.mark.parametrize(("arrange", "gemini"), [
+    (_gemini_lane, "quota-or-account-limit"),
+    (_gemini_below_floor, "quota-or-account-limit"),
+    (_gemini_full, "placement-capacity"),
+    (_gemini_at_max_jobs, "placement-capacity"),
+    (_gemini_refused, "routing-exclusion"),
+    (_classifier_raises, "unknown"),
+])
+def test_queue_decision_alternative_categories(rig, monkeypatch, arrange, gemini):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+    arrange(dispatcher, queue, now[0], monkeypatch)
+
+    dispatcher.reconcile_jobs()
+
+    source = "unknown" if arrange is _classifier_raises else "quota-or-account-limit"
+    expected = f"wait source={source} claude=writer-independence gemini={gemini}"
+    assert [(row.id, row.state) for row in jobs(queue)] == [(original.id, "queued")]
+    assert decisions(queue, original.id) == [
+        ("queue-decision", now[0], expected), ("queue-decision-last", now[0], expected),
+    ]
+
+
+def test_an_unmatched_model_hint_is_unknown(rig):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = (*REVIEW_POOL[:2], Candidate("gemini", "gpt-6.2-sol", "high"))
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+
+    dispatcher.reconcile_jobs()
+
+    assert decisions(queue, original.id)[0][2] == (
+        "wait source=quota-or-account-limit claude=writer-independence gemini=unknown"
+    )
+
+
+@pytest.mark.parametrize("review_actions", [FakeReviewActions], indirect=True)
+def test_available_independent_alternative_reroutes_immediately(rig):
+    from lib import wait_brief
+
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+
+    dispatcher.reconcile_jobs()
+
+    cancelled, successor = jobs(queue)
+    assert (cancelled.id, cancelled.state) == (original.id, "cancelled")
+    assert successor.dedupe_key == f"failover:{original.id}"
+    assert successor.request == replace(
+        original.request, recipient="gemini", detail=successor.request.detail,
+    )
+    assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
+    assert decisions(queue, original.id) == [(
+        "queue-decision", now[0],
+        "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen",
+    )]
+    assert decisions(queue, successor.id) == []
+    with queue.connect() as connection:
+        assert wait_brief._failure_causes(connection, [original.id]) == {original.id: "cancelled"}
+
+
+@pytest.mark.parametrize("control", ["waited", "immediate"])
+def test_four_reviews_wait_then_reroute_controls(rig, control):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    reviews = [codex_review(queue, dedupe=f"review-{n}") for n in range(4)]
+    lane_limited(queue, "codex", now[0])
+    start = now[0]
+    if control == "waited":
+        headroom(queue, "gemini", 0.99, now[0])
+        for _ in range(2):
+            dispatcher.reconcile_jobs()
+            assert cancellations(queue) == []
+            now[0] += 10
+    headroom(queue, "gemini", 0.10, now[0])
+
+    dispatcher.reconcile_jobs()
+
+    successors = jobs(queue)[4:]
+    assert sorted((job.request.recipient, job.dedupe_key) for job in successors) == sorted(
+        ("gemini", f"failover:{review.id}") for review in reviews
+    )
+    assert sorted(cancellations(queue)) == sorted(
+        (review.id, "rerouted-exhausted-harness") for review in reviews
+    )
+    reroute = (
+        "queue-decision", now[0],
+        "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen",
+    )
+    wait = "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit"
+    for review in reviews:
+        if control == "waited":
+            assert decisions(queue, review.id) == [
+                ("queue-decision", start, wait),
+                ("queue-decision-last", start + 10, wait),
+                reroute,
+            ]
+        else:
+            assert decisions(queue, review.id) == [reroute]
+
+
+def test_identical_waits_are_bounded(rig):
+    dispatcher, queue, now, roles = rig
+    logged = []
+    dispatcher.log = logged.append
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    lane_limited(queue, "codex", now[0], until=10_000)
+    lane_limited(queue, "gemini", now[0], until=10_000)
+    for _ in range(20):
+        dispatcher.reconcile_jobs()
+        now[0] += 1
+
+    rows = decisions(queue, original.id)
+    assert [(event, at) for event, at, _ in rows] == [
+        ("queue-decision", 100.0), ("queue-decision-last", now[0] - 1),
+    ]
+    assert len([line for line in logged if ": queue-decision: " in line]) == 1
+
+    for flip in range(12):
+        dispatcher.refused_harnesses = frozenset({"gemini"} if flip % 2 == 0 else ())
+        dispatcher.reconcile_jobs()
+        now[0] += 1
+    events = [event for event, _, _ in decisions(queue, original.id)]
+    assert events.count("queue-decision") == QUEUE_DECISION_CHANGES
+    assert events.count("queue-decision-last") == 1
+    assert jobs(queue)[0].state == "queued"
+
+
+@pytest.mark.parametrize("branch", ["wait", "reroute"])
+def test_a_failed_decision_record_leaves_scheduling_unchanged(rig, monkeypatch, branch):
+    dispatcher, queue, now, roles = rig
+    logged = []
+    dispatcher.log = logged.append
+    roles["review"] = REVIEW_POOL[:3] if branch == "reroute" else REVIEW_POOL[:2]
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+
+    def broken(*args):
+        raise RuntimeError("detail broke")
+
+    monkeypatch.setattr("lib.dispatch.jobs._queue_decision_detail", broken)
+    dispatcher.reconcile_jobs()
+
+    assert decisions(queue, original.id) == []
+    assert [line.split(": ", 1)[1] for line in logged if "queue-decision" in line] == [
+        "queue-decision unavailable: RuntimeError",
+    ]
+    if branch == "reroute":
+        assert [job.request.recipient for job in jobs(queue)] == ["codex", "gemini"]
+        assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
+    else:
+        assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
+
+
+def _without_device(dispatcher, harness):
+    config = dispatcher.devices.config
+    dispatcher.devices.config = replace(
+        config, devices=tuple(d for d in config.devices if d.name != harness),
+    )
+
+
+def _draining(dispatcher, harness):
+    config = dispatcher.devices.config
+    dispatcher.devices.config = replace(
+        config,
+        devices=tuple(
+            replace(d, drain=True) if d.name == harness else d for d in config.devices
+        ),
+    )
+
+
+def test_unserved_alternatives_are_placement_capacity_during_quota_failover(rig):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+    _draining(dispatcher, "gemini")
+    _without_device(dispatcher, "cursor")
+
+    dispatcher.reconcile_jobs()
+
+    assert decisions(queue, original.id)[0][2] == (
+        "wait source=quota-or-account-limit claude=writer-independence"
+        " gemini=placement-capacity cursor=placement-capacity"
+    )
+
+
+def test_a_draining_source_is_placement_capacity_while_an_alternative_is_limited(rig):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    _draining(dispatcher, "codex")
+    lane_limited(queue, "gemini", now[0])
+
+    dispatcher.reconcile_jobs()
+
+    assert decisions(queue, original.id)[0][2] == (
+        "wait source=placement-capacity claude=writer-independence gemini=quota-or-account-limit"
+    )
+
+
+@pytest.mark.parametrize("terminal", [None, "ready-1"])
+def test_queue_decisions_are_not_a_failure_cause(rig, terminal):
+    from lib import wait_brief
+    from lib.dispatch import retry
+
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    lane_limited(queue, "codex", now[0])
+    lane_limited(queue, "gemini", now[0])
+    for _ in range(2):
+        dispatcher.reconcile_jobs()
+        now[0] += 10
+    assert [event for event, _, _ in decisions(queue, original.id)] == [
+        "queue-decision", "queue-decision-last",
+    ]
+    now[0] += 1000
+    assert queue.claim("codex").id == original.id
+    queue.finish(original.id, owner="codex", handoff_comment_id=terminal)
+
+    with queue.connect() as connection:
+        causes = wait_brief._failure_causes(connection, [original.id])
+        facts = retry._job_event_facts(connection, [original.id])[0]
+    assert causes == {}
+    assert facts == {}
+
+
+def test_a_rolled_back_reroute_logs_no_queue_decision(rig, monkeypatch):
+    dispatcher, queue, now, roles = rig
+    logged = []
+    dispatcher.log = logged.append
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("boom during enqueue")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "enqueue_in_transaction", fail)
+        with pytest.raises(RuntimeError, match="boom during enqueue"):
+            dispatcher.reconcile_jobs()
+    assert decisions(queue, original.id) == []
+    assert [line for line in logged if "queue-decision" in line] == []
+
+    dispatcher.reconcile_jobs()
+    assert [line.split(": ", 1)[1] for line in logged if "queue-decision" in line] == [
+        "queue-decision: reroute source=quota-or-account-limit"
+        " claude=writer-independence gemini=chosen",
+    ]
+
+
+class _CommitFailsAfterDecision:
+    def __init__(self, connection):
+        self._connection = connection
+        self._decided = False
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def __enter__(self):
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._connection.__exit__(*exc)
+
+    def execute(self, sql, *args):
+        if "'queue-decision'" in sql and sql.lstrip().startswith("INSERT"):
+            self._decided = True
+        return self._connection.execute(sql, *args)
+
+    def commit(self):
+        if self._decided:
+            import sqlite3
+
+            raise sqlite3.OperationalError("disk I/O error")
+        return self._connection.commit()
+
+
+def test_a_failed_wait_commit_logs_no_queue_decision(rig, monkeypatch):
+    dispatcher, queue, now, roles = rig
+    logged = []
+    dispatcher.log = logged.append
+    roles["review"] = REVIEW_POOL[:2]
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+    connect = queue.connect
+    monkeypatch.setattr(dispatcher, "_connect", lambda: _CommitFailsAfterDecision(connect()))
+
+    dispatcher.reconcile_jobs()
+
+    assert decisions(queue, original.id) == []
+    assert [line.split(": ", 1)[1] for line in logged if "queue-decision" in line] == [
+        "queue-decision unavailable: OperationalError",
+    ]

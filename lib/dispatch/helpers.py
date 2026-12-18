@@ -1428,9 +1428,17 @@ def fallback_candidate(
     central: RoutingConfig | None,
     off_plan: Collection[str] = (),
     writers: Collection[tuple[str, str | None]] = (),
+    skipped: dict[str, str] | None = None,
 ) -> Candidate | None:
     """Return the first placeable candidate outside the opposing side's family,
-    and for a review outside each earlier writer's family too."""
+    and for a review outside each earlier writer's family too.
+
+    `skipped` maps each passed-over pool entry to its reason; the returned
+    entry is recorded as `chosen`."""
+    def skip(harness: str, reason: str) -> None:
+        if skipped is not None:
+            skipped.setdefault(harness, reason)
+
     if not routing_enabled or recipient == "grok":
         return None
     if action == "review":
@@ -1456,13 +1464,22 @@ def fallback_candidate(
     if source == "routing.yml":
         blocked.update(off)
     for candidate in pool:
-        if candidate.harness in blocked:
+        harness = candidate.harness
+        if harness in blocked:
+            skip(harness, "routing-exclusion")
             continue
-        family, hint = family_for(candidate.harness, candidate.model)
-        if family is None or family in excluded or (hint is not None and hint != family):
+        family, hint = family_for(harness, candidate.model)
+        if family is None or (hint is not None and hint != family):
+            skip(harness, "unknown")
             continue
-        if placeable(candidate.harness):
+        if family in excluded:
+            skip(harness, "writer-independence")
+            continue
+        if placeable(harness):
+            if skipped is not None:
+                skipped[harness] = "chosen"
             return candidate
+        skip(harness, "placement")
     return None
 
 

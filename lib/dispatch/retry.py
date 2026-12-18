@@ -250,6 +250,9 @@ def _harness_job_rows(connection: sqlite3.Connection, key: tuple[str, str]) -> l
     ]
 
 
+_QUEUE_DECISION_EVENTS = frozenset({"queue-decision", "queue-decision-last"})
+
+
 def _job_event_facts(
     connection: sqlite3.Connection, job_ids: Sequence[str]
 ) -> tuple[dict[str, str], set[str], dict[str, tuple[str, str]]]:
@@ -265,7 +268,7 @@ def _job_event_facts(
     verified_heads: dict[str, tuple[str, str]] = {}
     for row in rows:
         job_id, event = str(row["job_id"]), str(row["event"])
-        if event.strip() and job_id not in causes:
+        if event.strip() and event not in _QUEUE_DECISION_EVENTS and job_id not in causes:
             causes[job_id] = event
         if event in ("handoff-verified", "handoff-unverified") and job_id not in verified_state:
             verified_state[job_id] = event
