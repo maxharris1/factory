@@ -1241,9 +1241,10 @@ def test_private_observation_recovery(tmp_path: Path, replay_root: Path, rebuild
     assert other.gaps == () and other.first_gap_at is None and other.last_healthy_at == start + 95
     if boundary == "checkpoint":
         _miss_database_poll(lab, start + 125)
-        missed = _observation(lab, row)
         _private_poll(lab, start + 155)
-        assert _observation(lab, row) == missed
+        assert _observation(lab, row).gaps[-1] == qa_lane_progress.Gap(
+            start + 125, "poll-missed", 1, start + 155, "listed-empty",
+        )
     else:
         with pytest.MonkeyPatch.context() as fault:
             _fail_listing(lab, row, fault)
@@ -1251,7 +1252,8 @@ def test_private_observation_recovery(tmp_path: Path, replay_root: Path, rebuild
         assert _observation(lab, sibling).gaps == ()
     again = _observation(lab, row)
     assert again.first_gap_at == start + 65 and again.gaps[:-1] == recovered.gaps
-    assert again.gaps[-1].opened_at == start + 125 and again.gaps[-1].closed_at is None
+    assert again.gaps[-1].opened_at == start + 125
+    assert (again.gaps[-1].closed_at is None) == (boundary == "boot")
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
@@ -1718,7 +1720,8 @@ def test_closing_probe_unknown_or_unattempted(
         _end_lane(lab, row, row.runner, "timeout")
         record = _observation(lab, row)
         assert record.final == qa_lane_progress.FinalProbe(start + 300, "not-read")
-        assert replace(record, final=None) == before
+        assert record.counts == before.counts | {"listed-empty": before.counts.get("listed-empty", 0) + 1}
+        assert (record.gaps, record.last_healthy_at) == (before.gaps, start + 300)
         return
     lab.worker.stream_activity()
     _end_with_hanging_listing(lab, row, "timeout", monkeypatch)
@@ -1872,6 +1875,331 @@ def _restart(lab: Lab) -> None:
     env = lab.worker.environ
     lab.worker = lab.new_worker()
     lab.worker.environ = env
+
+
+def _at_checkpoint(
+    tmp_path: Path, root: Path, *, lanes: int = 1, private: bool = True,
+) -> tuple[Lab, LaneRow]:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    lab, row, receipts = _startup_lab(tmp_path, root, _backend(), private=private, lanes=lanes)
+    lab.storage.objects[_first_live_key(row.runner, "startup/checkout.json")] = receipts["checkout"]
+    _private_poll(lab, row.started_at + 30)
+    lab.storage.objects[_first_live_key(row.runner, "s-1.json")] = note("s-1", STREAM_SECRET)
+    lab.storage.objects[_first_live_key(row.runner, "s-1.png")] = png()
+    _private_poll(lab, row.started_at + 60)
+    if private:
+        assert _saved_startup(lab, row).reached == Milestone.CHECKPOINT
+    return lab, row
+
+
+def _intake_calls(lab: Lab, fault: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
+    for name in ("fetch", "list_objects", "list_keys"):
+        method = getattr(lab.storage, name)
+
+        def logged(key: str, *args: Any, _name: str = name, _method: Callable[..., Any] = method) -> Any:
+            calls.append((_name, key))
+            return _method(key, *args)
+
+        fault.setattr(lab.storage, name, logged)
+    return calls
+
+
+def _fold_off(fault: pytest.MonkeyPatch) -> None:
+    fault.setattr(QaWorker, "_note_intake", lambda *args, **kwargs: None)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+def test_private_intake_reads_after_checkpoint(tmp_path: Path, replay_root: Path) -> None:
+    runs = {}
+    for fold in (True, False):
+        root = tmp_path / str(fold)
+        root.mkdir()
+        lab, row = _at_checkpoint(root, replay_root)
+        before = _observation(lab, row)
+        assert before.last_healthy_at == row.started_at + 60
+        with pytest.MonkeyPatch.context() as fault:
+            if not fold:
+                _fold_off(fault)
+            calls = _intake_calls(lab, fault)
+            for offset in range(90, 211, 30):
+                _private_poll(lab, row.started_at + offset)
+        assert lab.lanes()[0][3] == "running"
+        runs[fold] = (row.started_at, before, _observation(lab, row), calls)
+    start, before, record, calls = runs[True]
+    _, control_before, control, control_calls = runs[False]
+    result = lane_prefix(REPO, f"run-784-{_backend()}", 1) + RESULT_NAME
+    assert calls == control_calls and calls.count(("fetch", result)) == 5
+    assert (record.last_healthy_at, record.gaps, record.first_gap_at) == (start + 210, (), None)
+    assert record.counts == before.counts | {"listed-empty": before.counts.get("listed-empty", 0) + 5}
+    assert control == control_before and control.last_healthy_at == start + 60
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+def test_private_intake_failures_stay_blind(tmp_path: Path, replay_root: Path) -> None:
+    lab, row = _at_checkpoint(tmp_path, replay_root)
+    start = row.started_at
+    beating = row.runner == "claude-cloud"
+    if beating:
+        lab.storage.objects[_heartbeat_key(row)] = _heartbeat_body(row, f"{int(start) + 5} started")
+    valid = []
+    for offset in range(90, 211, 30):
+        lab.storage.fail.append(StorageError("storage down"))
+        _private_poll(lab, start + offset)
+        if beating:
+            valid.append(_heartbeat_record(lab, row).counts.get("valid", 0))
+    assert not lab.storage.fail
+    record = _observation(lab, row)
+    assert record.gaps == (qa_lane_progress.Gap(start + 90, "list-failed", 5, None, None),)
+    assert record.last_healthy_at == start + 60
+    assert valid == ([valid[0] + n for n in range(5)] if beating else [])
+    assert lab.lanes()[0][3] == "running"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("outcome,expected", [
+    ("absent", "listed-empty"), ("pending", "receipt"), ("result-error", "list-failed"),
+    ("bundle-error", "fetch-failed"), ("stored", None), ("cached", "listed-empty"),
+])
+def test_private_intake_read_classes(tmp_path: Path, replay_root: Path, outcome: str, expected: str | None) -> None:
+    lab, row = _at_checkpoint(tmp_path, replay_root)
+    start = row.started_at
+    prefix = lane_prefix(REPO, row.run_id, row.lane_no)
+    before = _observation(lab, row)
+    at = start + 90
+    if outcome in ("pending", "bundle-error"):
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+    elif outcome == "result-error":
+        lab.storage.fail.append(StorageError("storage down"))
+    elif outcome in ("stored", "cached"):
+        lab.silent.clear()
+        report = lab.report(row)
+        lab.silent.add((0, 1))
+        if outcome == "stored":
+            folder = lane_dir(lab.root, REPO, "784", row.run_id, row.lane_no)
+            folder.mkdir(parents=True)
+            (folder / RESULT_NAME).write_text(json.dumps(report))
+            (folder / MANIFEST_NAME).write_text(json.dumps({"mismatches": []}))
+        else:
+            with lab.run.queue.connect() as connection:
+                connection.execute("UPDATE qa_lanes SET result = ? WHERE lane_id = ?", (json.dumps(report), row.lane_id))
+            at = start + 300
+    with pytest.MonkeyPatch.context() as fault:
+        if outcome == "bundle-error":
+            fetch = lab.storage.fetch
+
+            def unreadable(key: str, dest: Path, cap: int) -> bool:
+                if key.endswith(BUNDLE_NAME):
+                    raise StorageError("storage down")
+                return fetch(key, dest, cap)
+
+            lab.unbundled.clear()
+            fault.setattr(lab.storage, "fetch", unreadable)
+        calls = _intake_calls(lab, fault)
+        _poll_at(lab, at)
+    record = _observation(lab, row)
+    if expected is None:
+        assert record == before
+        assert ("fetch", prefix + RESULT_NAME) not in calls
+        return
+    if expected in ("list-failed", "fetch-failed"):
+        assert record.gaps == (qa_lane_progress.Gap(at, expected, 1, None, None),)
+        assert record.last_healthy_at == start + 60
+    else:
+        assert record.gaps == () and record.last_healthy_at == at
+    assert record.counts == before.counts | {expected: before.counts.get(expected, 0) + 1}
+
+
+def _unreadable_result(lab: Lab, row: LaneRow, fault: pytest.MonkeyPatch) -> None:
+    fetch = lab.storage.fetch
+    key = lane_prefix(REPO, row.run_id, row.lane_no) + RESULT_NAME
+
+    def refuse(name: str, dest: Path, cap: int) -> bool:
+        if name == key:
+            raise StorageError("storage down")
+        return fetch(name, dest, cap)
+
+    fault.setattr(lab.storage, "fetch", refuse)
+
+
+def _clock(lab: Lab, row: LaneRow, at: float, record: qa_lane_progress.ObservationRecord | None = None) -> Any:
+    from lib import qa_stage_clock
+
+    record = _observation(lab, row) if record is None else record
+    return qa_stage_clock.stage_clock(_saved_startup(lab, row), record, project=REPO, cutoff=at, stale_after=60)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("case", ["empty", "pending", "bundle", "ended", "wrong-commit", "control"])
+def test_private_intake_recovery_through_restart(
+    tmp_path: Path, replay_root: Path, case: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, row = _at_checkpoint(tmp_path, replay_root, lanes=2)
+    _, sibling = lab.worker._lanes(row.run_id)
+    start = row.started_at
+    with pytest.MonkeyPatch.context() as fault:
+        if case == "control":
+            _fold_off(fault)
+        with pytest.MonkeyPatch.context() as outage:
+            _unreadable_result(lab, row, outage)
+            for offset in (90, 120):
+                _private_poll(lab, start + offset)
+        _restart(lab)
+        if case == "pending":
+            lab.silent.discard((0, 1))
+            lab.unbundled.add((0, 1))
+        elif case == "wrong-commit":
+            lab.silent.discard((0, 1))
+            lab.broken[(0, 1)] = lambda result: result.update(commit="0" * 40)
+        for offset in range(150, 211, 30):
+            if offset == 180 and case == "bundle":
+                lab.silent.discard((0, 1))
+            _private_poll(lab, start + offset)
+    record = _observation(lab, row)
+    assert _saved_startup(lab, row).observed[Milestone.CHECKPOINT] == start + 60
+    other = _observation(lab, sibling)
+    assert other.gaps == () and other.first_gap_at is None and "list-failed" not in other.counts
+    if case == "control":
+        assert (record.gaps, record.last_healthy_at) == ((), start + 60)
+        clock = _clock(lab, row, start + 210)
+        assert (clock.state, clock.visibility, clock.blind, clock.uncertain) == ("waiting", "unobserved", 150, ("stale",))
+        return
+    closer = "receipt" if case in ("pending", "wrong-commit") else "listed-empty"
+    assert record.gaps == (qa_lane_progress.Gap(start + 90, "list-failed", 2, start + 150, closer),)
+    if case == "bundle":
+        clock = _clock(lab, row, start + 210)
+        assert (clock.state, clock.boundary, clock.entered_at) == ("handed-over", Milestone.BUNDLE, start + 180)
+        return
+    if case == "wrong-commit":
+        retry = next(lane for lane in lab.worker._lanes(row.run_id) if lane.slice == row.slice and lane.attempt == 2)
+        fresh = _observation(lab, retry)
+        assert fresh.gaps == () and fresh.first_gap_at is None and "list-failed" not in fresh.counts
+        return
+    if case == "ended":
+        monkeypatch.setattr(lab.fakes[row.runner], "provider_state", lambda agent_id: ("finished", start + 240), raising=False)
+        _private_poll(lab, start + 300)
+        clock = _clock(lab, row, start + 300)
+        assert (clock.state, clock.boundary, clock.entered_at) == ("ended", Milestone.CHECKPOINT, start + 60)
+        return
+    assert record.last_healthy_at == start + 210
+    clock = _clock(lab, row, start + 210)
+    assert (clock.state, clock.boundary, clock.entered_at) == ("waiting", Milestone.CHECKPOINT, start + 60)
+    assert (clock.waiting, clock.blind, clock.observed, clock.visibility) == (150, 60, 90, "recovered")
+    if case == "pending":
+        assert record.counts["receipt"] >= 3
+        return
+    legacy = _clock(lab, row, start + 210, replace(record, first_gap_at="unknown:not-recorded"))
+    assert (legacy.visibility, legacy.uncertain) == ("unknown", ("missing",))
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("case", ["normal", "deadline", "timeout", "refused"])
+def test_private_intake_decisions_unchanged_when_diagnostic_fails(
+    tmp_path: Path, replay_root: Path, case: str,
+) -> None:
+    def broken(*args: object) -> None:
+        raise OSError(STREAM_SECRET)
+
+    def run(arm: str, fold: bool) -> tuple:
+        root = tmp_path / f"{arm}-{fold}"
+        root.mkdir()
+        lab, row = _at_checkpoint(root, replay_root, private=arm != "full")
+        start = row.started_at
+        with pytest.MonkeyPatch.context() as fault:
+            if not fold:
+                _fold_off(fault)
+            if arm == "raising":
+                fault.setattr(qa_lane_progress.ProgressRecorder, "fold_observation", broken)
+            calls = _intake_calls(lab, fault)
+            _private_poll(lab, start + 90)
+            if case == "normal":
+                lab.silent.clear()
+                lab.unbundled.add((0, 1))
+                _private_poll(lab, start + 120)
+                lab.unbundled.clear()
+                del lab.storage.objects[lane_prefix(REPO, row.run_id, row.lane_no) + RESULT_NAME]
+                _private_poll(lab, start + 150)
+            elif case == "deadline":
+                lab.silent.clear()
+                lab.unbundled.add((0, 1))
+                _private_poll(lab, start + 240)
+                _private_poll(lab, start + 300)
+                _private_poll(lab, start + 330)
+            elif case == "timeout":
+                _private_poll(lab, start + 300)
+            else:
+                lab.silent.clear()
+                lab.broken[(0, 1)] = lambda result: result.update(commit="0" * 40)
+                for offset in (120, 150, 180):
+                    _private_poll(lab, start + offset)
+        lanes = lab.run.rows(
+            "SELECT state, reason, result, finished_at - ?, attempt FROM qa_lanes ORDER BY slice, attempt", start,
+        )
+        events = [
+            (event, detail.replace(row.lane_id, "<lane>")) for event, detail in
+            lab.run.rows("SELECT event, detail FROM job_events WHERE event LIKE 'qa-deadline-%' ORDER BY id")
+        ]
+        assert lab.posted, lanes
+        assert ("qa progress: OSError" in lab.logs) == (arm == "raising" and fold)
+        assert STREAM_SECRET not in str(lab.logs)
+        assert (root / "qa-progress" / "observation").exists() == (arm != "full")
+        if arm == "fold":
+            assert (_observation(lab, row).last_healthy_at > start + 60) == fold
+        return calls, lanes, lab.header()["result"], events
+
+    for arm in ("fold", "raising", "full"):
+        assert run(arm, True) == run(arm, False)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud", "cursor-cloud"], indirect=True)
+@pytest.mark.parametrize("writer", ["missed-poll", "progress-poll"])
+def test_concurrent_observation_writers_stay_chronological(
+    tmp_path: Path, replay_root: Path, writer: str,
+) -> None:
+    if writer == "missed-poll":
+        lab, row = _at_checkpoint(tmp_path, replay_root, lanes=2)
+        intake = qa_lane_progress.ReadTally(listed=True)
+    else:
+        lab, row, _ = _after_checkout(tmp_path, replay_root)
+        intake = qa_lane_progress.ReadTally(listed=True, receipts=1)
+    save = QaWorker._save_observation
+    raced: list[float] = []
+
+    def locked(connection: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    def interleaved(worker: QaWorker, lane: LaneRow, write: Callable[..., object]) -> None:
+        if not raced and lane.lane_id == row.lane_id:
+            lab.run.now[0] += 0.02
+            raced.append(lab.run.now[0])
+            worker._note_intake(row, intake, verified=writer == "progress-poll")
+        save(worker, lane, write)
+
+    start = row.started_at
+    if writer == "missed-poll":
+        _restart(lab)
+    _poll_at(lab, start + (90 if writer == "missed-poll" else 64))
+    with pytest.MonkeyPatch.context() as race:
+        if writer == "missed-poll":
+            race.setattr(telemetry, "ensure_table", locked)
+        race.setattr(QaWorker, "_save_observation", interleaved)
+        lab.worker.stream_activity()
+    assert raced
+    record = _observation(lab, row)
+    if writer == "missed-poll":
+        assert record.gaps == (qa_lane_progress.Gap(raced[0], "poll-missed", 1, None, None),)
+        for offset in (120, 150, 180):
+            _private_poll(lab, start + offset)
+        record = _observation(lab, row)
+        assert record.gaps == (qa_lane_progress.Gap(raced[0], "poll-missed", 1, start + 120, "listed-empty"),)
+        assert record.last_healthy_at == start + 180
+        at = start + 180
+    else:
+        assert record.gaps == () and record.last_healthy_at == raced[0]
+        at = raced[0]
+    assert "contradictory" not in _clock(lab, row, at).uncertain
 
 
 def _put_progress(lab: Lab, runner: str, receipts: dict[str, bytes], artifact: str) -> Milestone:
