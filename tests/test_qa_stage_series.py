@@ -17,12 +17,20 @@ import pytest
 
 from lib import qa_stage_series as series
 from lib.qa_lane_progress import (
+    BRIEF_REFUSED,
     Attempt,
     LaneProgress,
+    LaunchFailureClass,
     Milestone,
     ObservationRecord,
     ProgressRecorder,
+    ProviderState,
     ReadTally,
+    Upload,
+    _parse_observation,
+    _parse_payload,
+    _serialize,
+    _serialize_observation,
     fold_read,
     observe,
 )
@@ -320,24 +328,33 @@ def test_open_study_refuses_a_missing_root(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def lane(lane_id, *, attempt=1, runner="claude-cloud", run_id="run-1", repo=PROJECT, pr=7, kind="head", started=0):
-    return {
+def lane(
+    lane_id, *, attempt=1, runner="claude-cloud", run_id="run-1", repo=PROJECT, pr=7, kind="head", started=0,
+    state="running", finished=None, reason=None, unreadable=False,
+):
+    row = {
         "lane_id": lane_id, "run_id": run_id, "repo": repo, "pr": pr, "kind": kind, "slice": None,
-        "head": "abc", "runner": runner, "attempt": attempt, "started_at": T0 + started,
-        "state": "running", "reason": None,
+        "head": "abc", "runner": runner, "attempt": attempt,
+        "started_at": "unreadable" if unreadable else T0 + started,
+        "finished_at": None if finished is None else T0 + finished, "state": state, "reason": reason,
     }
+    if unreadable:
+        row["lifecycle_unreadable"] = True
+    return row
 
 
-def write_attempt(root, attempt, milestones, reads=None):
+def write_attempt(root, attempt, milestones, reads=None, failed=(), **fields):
     recorder = ProgressRecorder(root)
     progress = LaneProgress(attempt)
     for offset, milestone in milestones:
         progress = observe(progress, attempt, milestone, T0 + offset)
-    recorder.save(progress)
+    recorder.save(dataclasses.replace(progress, **fields))
     if reads is not None:
         record = ObservationRecord(attempt)
         for offset in reads:
             record = fold_read(record, T0 + offset, ReadTally(listed=True))
+        for offset in failed:
+            record = fold_read(record, T0 + offset, ReadTally(listed=False))
         recorder._save_observation(record)
 
 
@@ -357,8 +374,11 @@ def write_db(path, lanes):
         conn.execute("INSERT INTO qa_runs VALUES (?, ?, ?, 'abc')", (run_id, repo, pr))
     for row in lanes:
         conn.execute(
-            "INSERT INTO qa_lanes VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, 'running', NULL)",
-            (row["lane_id"], row["run_id"], row["kind"], row["runner"], row["attempt"], row["started_at"]),
+            "INSERT INTO qa_lanes VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+            (
+                row["lane_id"], row["run_id"], row["kind"], row["runner"], row["attempt"], row["started_at"],
+                row["finished_at"], row["state"], row["reason"],
+            ),
         )
     conn.commit()
     conn.close()
@@ -485,9 +505,15 @@ def test_empty_source_is_an_ok_tick_and_unreadable_inputs_are_missed(tmp_path, s
         assert tick == Tick(0, "ok")
         projects = {keyed(study.key, "project", slug.casefold()): [] for slug in (PROJECT, OTHER)}
         assert json.loads(raw) == header(root, 0, "ok", projects=projects)
+        assert (root / "held").stat().st_mode & 0o7777 == 0o700
+        assert (root / "held" / "0.json").stat().st_mode & 0o7777 == 0o600
+        held = header(root, 0, "ok", projects=projects)
+        del held["status"]
+        assert held_file(root, 0) == held
     else:
         assert tick == Tick(0, "missed", reason)
         assert json.loads(raw) == header(root, 0, "missed", reason=reason)
+        assert not (root / "held").exists()
     assert raw == json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":")).encode()
     text = raw.decode().casefold()
     assert str(tmp_path).casefold() not in text
@@ -496,6 +522,9 @@ def test_empty_source_is_an_ok_tick_and_unreadable_inputs_are_missed(tmp_path, s
 
 M = Milestone
 AT = T0 + 600
+POOL_MEMBER = "0123456789.abcdef0123"
+ROW_KEYS = {"attempt", "pr", "runner", "role", "number", "input_status", "input_reason", "progress", "record"}
+IDENTITY_KEYS = {"lane_id", "run_id", "attempt", "runner", "pool_member"}
 
 
 def study_lanes():
@@ -507,6 +536,10 @@ def study_lanes():
         lane("lid-d", started=900),
         lane("a/b", started=20),
         lane("lid-e", runner="Odd Runner", kind="smoke", started=25),
+        lane("lid-f", started=30, state="gap", finished=300, reason="launch-failed:LaunchFailed"),
+        lane("lid-g", started=35, state="gap", finished=310, reason=BRIEF_REFUSED),
+        lane("lid-h", started=40, state="zombie", reason="stuck somewhere"),
+        lane("lid-u", started=45, unreadable=True),
         lane("lid-x", run_id="run-2", repo=OTHER.upper(), pr="12"),
         lane("lid-z", run_id="run-9", repo="other/project", pr=3),
     ]
@@ -519,16 +552,30 @@ def write_sources(directory, lanes, source):
     return {"db": write_db(directory / "snapshot.db", lanes)}
 
 
+def redacted(payload):
+    return {name: value for name, value in payload.items() if name not in IDENTITY_KEYS}
+
+
+def held_file(root, slot):
+    return json.loads((root / "held" / f"{slot}.json").read_bytes())
+
+
 @pytest.mark.parametrize("source", ["export", "db"])
-def test_export_rows_bind_each_attempt_to_keyed_pseudonyms_runner_role_and_number(tmp_path, source):
+def test_export_binds_every_attempt_to_keyed_pseudonyms_and_copies_redacted_inputs(tmp_path, source):
     root = tmp_path / "study"
     study = init_study(root, SETTINGS)
     progress = tmp_path / "progress"
-    reads = range(0, 600, 30)
+    reads = range(0, 570, 30)
     write_attempt(
-        progress, Attempt("lid-a", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED), (60, M.CHECKOUT_DONE)], reads,
+        progress, Attempt("lid-a", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED), (60, M.CHECKOUT_DONE)],
+        reads, failed=(570, 590), pool_member=POOL_MEMBER, uploads={"checkout": Upload(T0 + 70, "ok")},
+        provider=ProviderState("running", T0 + 80),
     )
     write_attempt(progress, Attempt("lid-a", "run-1", 2, "codex-cloud"), [(5, M.RUNNER_ACCEPTED)])
+    write_attempt(
+        progress, Attempt("lid-f", "run-1", 1, "claude-cloud"), [(30, M.RUNNER_ACCEPTED)],
+        launch_failure=LaunchFailureClass.CLI_REJECTED,
+    )
     write_attempt(progress, Attempt("lid-x", "run-2", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)], reads)
     lanes = study_lanes()
     sources = write_sources(tmp_path / "full", lanes, source)
@@ -536,16 +583,23 @@ def test_export_rows_bind_each_attempt_to_keyed_pseudonyms_runner_role_and_numbe
     assert export_tick(root, SETTINGS, at=AT, progress=progress, **sources) == Tick(10, "ok")
 
     raw = (root / "ticks" / "10.json").read_bytes()
-    tick = json.loads(raw)
+    held_raw = (root / "held" / "10.json").read_bytes()
+    tick, held = json.loads(raw), json.loads(held_raw)
+    assert (root / "held").stat().st_mode & 0o7777 == 0o700
+    assert (root / "held" / "10.json").stat().st_mode & 0o7777 == 0o600
+    assert held_raw == series._canonical(held)
     key = (root / "key").read_bytes()
     assert key == study.key
     project, other = (keyed(key, "project", slug.casefold()) for slug in (PROJECT, OTHER))
     assert set(tick["projects"]) == {project, other}
 
+    def attempt_name(slug, lane_id, run_id, number, runner):
+        return keyed(key, "attempt", slug.casefold(), lane_id, run_id, str(number), runner)
+
     def row(slug, lane_id, run_id, number, runner, role, status, reason, pr):
         bound = number is not None
         return {
-            "attempt": keyed(key, "attempt", slug.casefold(), lane_id, run_id, str(number), runner) if bound else None,
+            "attempt": attempt_name(slug, lane_id, run_id, number, runner) if bound else None,
             "pr": keyed(key, "pr", slug.casefold(), pr),
             "runner": (runner if runner == runner.lower() and " " not in runner else "other") if bound else None,
             "role": role,
@@ -562,15 +616,24 @@ def test_export_rows_bind_each_attempt_to_keyed_pseudonyms_runner_role_and_numbe
             row(PROJECT, "lid-d", "run-1", 1, "claude-cloud", "head", "incompatible-input", "lane-after-snapshot", "7"),
             row(PROJECT, "", "", None, "", None, "incompatible-input", "lane-identity-unreadable", "7"),
             row(PROJECT, "lid-e", "run-1", 1, "Odd Runner", "other", "missing-input", "progress-missing", "7"),
+            row(PROJECT, "lid-f", "run-1", 1, "claude-cloud", "head", "missing-input", "observation-missing", "7"),
+            row(PROJECT, "lid-g", "run-1", 1, "claude-cloud", "head", "missing-input", "progress-missing", "7"),
+            row(PROJECT, "lid-h", "run-1", 1, "claude-cloud", "head", "incompatible-input", "lane-state-unknown", "7"),
+            row(
+                PROJECT, "lid-u", "run-1", 1, "claude-cloud", "head", "incompatible-input",
+                "lane-lifecycle-inconsistent", "7",
+            ),
         ],
         other: [row(OTHER, "lid-x", "run-2", 1, "claude-cloud", "head", "bound", None, "12")],
     }
     for name, rows in tick["projects"].items():
-        assert rows == sorted(rows, key=lambda r: (r["attempt"] or "", series._canonical(r)))
-        assert sorted(rows, key=series._canonical) == sorted(expected[name], key=series._canonical)
+        assert all(set(r) == ROW_KEYS for r in rows)
+        identity = [{k: v for k, v in r.items() if k not in ("progress", "record")} for r in rows]
+        assert sorted(identity, key=series._canonical) == sorted(expected[name], key=series._canonical)
 
     reference = write_sources(tmp_path / "reference", [item for item in lanes if item["lane_id"] != "a/b"], source)
     moment = datetime.fromtimestamp(AT, timezone.utc)
+    watched = {}
     for slug, name in ((PROJECT, project), (OTHER, other)):
         watch = load_watch_inputs(
             project=slug, progress=progress, cutoff=moment, snapshot_at=moment, policy=POLICY, **reference,
@@ -579,7 +642,136 @@ def test_export_rows_bind_each_attempt_to_keyed_pseudonyms_runner_role_and_numbe
         if slug == PROJECT:
             wanted[("incompatible-input", "lane-identity-unreadable")] += 1
         assert Counter((r["input_status"], r["input_reason"]) for r in tick["projects"][name]) == wanted
+        for item in watch.rows:
+            if item.attempt is not None:
+                a = item.attempt
+                watched[attempt_name(slug, a.lane_id, a.run_id, a.attempt, a.runner)] = item
 
-    text = raw.decode().casefold()
-    leaks = (PROJECT, OTHER, "other/project", "lid-a", "lid-b", "lid-x", "lid-z", "a/b", "run-1", "run-2", "odd runner")
-    assert not [word for word in leaks if word.casefold() in text]
+    rows = [r for name in (project, other) for r in tick["projects"][name]]
+    for r in rows:
+        if r["attempt"] is None:
+            assert r["progress"] is r["record"] is None
+            continue
+        item = watched[r["attempt"]]
+        assert r["progress"] == (None if item.progress is None else redacted(_serialize(item.progress)))
+        assert r["record"] == (redacted(_serialize_observation(item.record)) if item.status == "bound" else None)
+        a = item.attempt
+        names = {"lane_id": a.lane_id, "run_id": a.run_id, "attempt": a.attempt, "runner": a.runner}
+        if r["progress"] is not None:
+            assert _parse_payload({**r["progress"], **names}, a, activity_observable=True) == (
+                dataclasses.replace(item.progress, pool_member=None), None,
+            )
+        if r["record"] is not None:
+            assert _parse_observation({**r["record"], **names}, a) == item.record
+        if r["input_status"] == "incompatible-input" or r["input_reason"] == "progress-missing":
+            assert r["progress"] is r["record"] is None
+
+    by_name = {r["attempt"]: r for r in rows}
+    first = by_name[attempt_name(PROJECT, "lid-a", "run-1", 1, "claude-cloud")]
+    assert first["progress"]["uploads"] == {"checkout": {"at": T0 + 70, "outcome": "ok"}}
+    assert (first["progress"]["provider_state"], first["progress"]["provider_state_at"]) == ("running", T0 + 80)
+    assert not IDENTITY_KEYS & (set(first["progress"]) | set(first["record"]))
+    assert first["record"]["gaps"][-1] == {
+        "opened_at": T0 + 570, "cause": "list-failed", "misses": 2, "closed_at": None, "closed_by": None,
+    }
+    retry = by_name[attempt_name(PROJECT, "lid-a", "run-1", 2, "codex-cloud")]
+    assert retry["progress"]["reached"] == "RUNNER_ACCEPTED" and retry["record"] is None
+    failed = by_name[attempt_name(PROJECT, "lid-f", "run-1", 1, "claude-cloud")]
+    assert failed["progress"]["launch_failure"] == "cli-rejected" and failed["record"] is None
+
+    def db_at(started, finished, state):
+        if source == "export":
+            return None
+        if finished is not None:
+            return finished
+        if state == "running" and started is not None:
+            return max(started, AT - 1e-6)
+        return None
+
+    def entry(slug, lane_id, run_id, number, runner, *, started, state="running", finished=None, reason="none",
+              unreadable=False, recorded="running"):
+        begun = None if unreadable else T0 + started
+        end = None if finished is None else T0 + finished
+        return {
+            "attempt": attempt_name(slug, lane_id, run_id, number, runner) if number is not None else None,
+            "lanes": [{
+                "state": state, "started_at": begun, "launch_called_at": None, "finished_at": end,
+                "at": db_at(begun, end, recorded), "lifecycle_unreadable": unreadable, "reason_class": reason,
+            }],
+        }
+    expected_held = {
+        project: [
+            entry(PROJECT, "lid-a", "run-1", 1, "claude-cloud", started=0),
+            entry(PROJECT, "lid-a", "run-1", 2, "codex-cloud", started=5),
+            entry(PROJECT, "lid-b", "run-1", 1, "claude-cloud", started=10),
+            entry(PROJECT, "", "", None, "", started=15),
+            entry(PROJECT, "lid-d", "run-1", 1, "claude-cloud", started=900),
+            entry(PROJECT, "", "", None, "", started=20),
+            entry(PROJECT, "lid-e", "run-1", 1, "Odd Runner", started=25),
+            entry(PROJECT, "lid-f", "run-1", 1, "claude-cloud", started=30, state="gap", finished=300,
+                  reason="launch-failed", recorded="gap"),
+            entry(PROJECT, "lid-g", "run-1", 1, "claude-cloud", started=35, state="gap", finished=310,
+                  reason="brief-refused", recorded="gap"),
+            entry(PROJECT, "lid-h", "run-1", 1, "claude-cloud", started=40, state="unrecognized", reason="other",
+                  recorded="zombie"),
+            entry(PROJECT, "lid-u", "run-1", 1, "claude-cloud", started=45, unreadable=True),
+        ],
+        other: [entry(OTHER, "lid-x", "run-2", 1, "claude-cloud", started=0)],
+    }
+    assert {name: held[name] for name in ("schema", "settings", "slot", "at")} == {
+        name: tick[name] for name in ("schema", "settings", "slot", "at")
+    }
+    assert set(held) == {"schema", "settings", "slot", "at", "projects"}
+    assert set(held["projects"]) == {project, other}
+    for name, entries in held["projects"].items():
+        assert sorted(entries, key=series._canonical) == sorted(expected_held[name], key=series._canonical)
+        assert [e["attempt"] for e in entries] == [r["attempt"] for r in tick["projects"][name]]
+        joined = list(zip(tick["projects"][name], entries))
+        assert joined == sorted(joined, key=lambda p: (p[0]["attempt"] or "", *map(series._canonical, p)))
+
+    leaks = (
+        PROJECT, OTHER, "other/project", "lid-a", "lid-b", "lid-x", "lid-z", "a/b", "run-1", "run-2", "odd runner",
+        "LaunchFailed", "BriefTooLarge", "stuck somewhere", "zombie", POOL_MEMBER,
+    )
+    for text in (raw.decode().casefold(), held_raw.decode().casefold()):
+        assert not [word for word in leaks if word.casefold() in text]
+    assert not [word for word in ("claude-cloud", "codex-cloud") if word in held_raw.decode()]
+
+
+@pytest.mark.parametrize("source", ["export", "db"])
+def test_export_copies_inputs_as_read_at_each_tick(tmp_path, source):
+    root = tmp_path / "study"
+    study = init_study(root, SETTINGS)
+    progress = tmp_path / "progress"
+    attempt = Attempt("lid-a", "run-1", 1, "claude-cloud")
+    reads = range(0, 600, 60)
+    write_attempt(progress, attempt, [(0, M.RUNNER_ACCEPTED)], reads)
+    first = write_sources(tmp_path / "first", [lane("lid-a")], source)
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **first) == Tick(10, "ok")
+    kept = {name: (root / name / "10.json").read_bytes() for name in ("ticks", "held")}
+
+    write_attempt(progress, attempt, [(0, M.RUNNER_ACCEPTED), (620, M.CHECKOUT_DONE)], reads, failed=(630,))
+    finished = lane("lid-a", state="gap", finished=640, reason="launch-failed:NoReply")
+    second = write_sources(tmp_path / "second", [finished], source)
+    assert export_tick(root, SETTINGS, at=AT + 60, progress=progress, **second) == Tick(11, "ok")
+
+    assert {name: (root / name / "10.json").read_bytes() for name in ("ticks", "held")} == kept
+    project = keyed(study.key, "project", PROJECT.casefold())
+    (old,), (new,) = (json.loads((root / "ticks" / f"{n}.json").read_bytes())["projects"][project] for n in (10, 11))
+    (old_held,), (new_held,) = (held_file(root, slot)["projects"][project] for slot in (10, 11))
+    assert old["input_status"] == new["input_status"] == "bound"
+    assert old["progress"]["reached"] == "RUNNER_ACCEPTED" and old["record"]["gaps"] == []
+    assert old_held["lanes"][0]["state"] == "running" and old_held["lanes"][0]["finished_at"] is None
+    assert old_held["lanes"][0]["reason_class"] == "none"
+    assert new["progress"]["reached"] == "CHECKOUT_DONE"
+    assert new["record"]["gaps"] == [
+        {"opened_at": T0 + 630, "cause": "list-failed", "misses": 1, "closed_at": None, "closed_by": None},
+    ]
+    assert new_held["lanes"][0]["state"] == "gap" and new_held["lanes"][0]["finished_at"] == T0 + 640
+    assert new_held["lanes"][0]["reason_class"] == "launch-failed"
+
+    before = tree(root)
+    with pytest.raises(StudyError) as refused:
+        export_tick(root, SETTINGS, at=AT, progress=progress, **second)
+    assert type(refused.value) is StudyError and str(refused.value) == "slot-committed"
+    assert tree(root) == before

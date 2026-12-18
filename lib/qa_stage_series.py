@@ -18,11 +18,12 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from lib.brief.qa import LaneKind
+from lib.dispatch.schema import QA_LANE_STATES
 from lib.qa_lane_diagnosis import load_observations, load_observations_from_db
-from lib.qa_lane_progress import ProgressRecorder
+from lib.qa_lane_progress import BRIEF_REFUSED, ProgressRecorder, _serialize, _serialize_observation
 from lib.qa_stage_budget import BudgetPolicy
 from lib.qa_stage_replay import ReplaySpec
-from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind
+from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
 MAX_SLOTS = 50_000
 _LIB = Path(__file__).resolve().parent
@@ -228,6 +229,8 @@ def export_tick(
     if (observations is None) == (db is None):
         raise StudyError("source")
     slot = int((at - settings.window_start) // settings.cadence_seconds)
+    if (root / "ticks" / f"{slot}.json").exists():
+        raise StudyError("slot-committed")
     tick = {"schema": 1, "settings": study.settings, "slot": slot, "at": float(at)}
     lanes = _read_lanes(settings.projects, at, observations, db)
     if lanes is None:
@@ -238,11 +241,14 @@ def export_tick(
     except OSError:
         return _commit(study, Tick(slot, "missed", "progress-unreadable"), tick)
     recorder = ProgressRecorder(progress)
-    tick["projects"] = {
-        pseudonym(study.key, "project", slug.casefold()): _rows(study.key, recorder, slug, project_lanes, at)
-        for slug, project_lanes in lanes.items()
-    }
-    return _commit(study, Tick(slot, "ok"), tick)
+    held = {**tick, "projects": {}}
+    tick["projects"] = {}
+    for slug, project_lanes in lanes.items():
+        project = pseudonym(study.key, "project", slug.casefold())
+        pairs = _rows(study.key, recorder, slug, project_lanes, at)
+        tick["projects"][project] = [row for row, _ in pairs]
+        held["projects"][project] = [entry for _, entry in pairs]
+    return _commit(study, Tick(slot, "ok"), tick, held)
 
 
 def _read_lanes(
@@ -258,7 +264,9 @@ def _read_lanes(
         return None
 
 
-def _rows(key: bytes, recorder: ProgressRecorder, slug: str, lanes: list[dict], at: float) -> list[dict]:
+def _rows(
+    key: bytes, recorder: ProgressRecorder, slug: str, lanes: list[dict], at: float,
+) -> list[tuple[dict, dict]]:
     groups: dict[object, list[dict]] = {}
     for index, lane in enumerate(lanes):
         if str(lane.get("repo", "")).lower() == slug.lower():
@@ -273,8 +281,10 @@ def _rows(key: bytes, recorder: ProgressRecorder, slug: str, lanes: list[dict], 
             bound = WatchInput(None, None, "incompatible-input", "lane-identity-unreadable")
         else:
             bound = _bind(recorder, attempt, roles, lifecycle, at)
-        rows.append(_row(key, slug, group, bound))
-    return sorted(rows, key=lambda row: (row["attempt"] or "", _canonical(row)))
+        row = _row(key, slug, group, bound)
+        held = {"attempt": row["attempt"], "lanes": sorted((_lifecycle(lane) for lane in group), key=_canonical)}
+        rows.append((row, held))
+    return sorted(rows, key=lambda pair: (pair[0]["attempt"] or "", _canonical(pair[0]), _canonical(pair[1])))
 
 
 def _row(key: bytes, slug: str, group: list[dict], bound: WatchInput) -> dict[str, object]:
@@ -292,20 +302,52 @@ def _row(key: bytes, slug: str, group: list[dict], bound: WatchInput) -> dict[st
         "number": None if attempt is None else attempt.attempt,
         "input_status": bound.status,
         "input_reason": bound.reason,
+        "progress": None if bound.progress is None else _redact(_serialize(bound.progress)),
+        "record": _redact(_serialize_observation(bound.record)) if bound.status == "bound" else None,
     }
 
 
-def _commit(study: Study, tick: Tick, body: dict[str, object]) -> Tick:
+_IDENTITY_KEYS = frozenset({"lane_id", "run_id", "attempt", "runner", "pool_member"})
+
+
+def _redact(payload: dict[str, object]) -> dict[str, object]:
+    return {name: value for name, value in payload.items() if name not in _IDENTITY_KEYS}
+
+
+def _lifecycle(lane: dict) -> dict[str, object]:
+    state, reason = lane.get("state"), lane.get("reason")
+    if reason is None:
+        reason_class = "none"
+    elif reason == BRIEF_REFUSED:
+        reason_class = "brief-refused"
+    elif isinstance(reason, str) and reason.startswith("launch-failed:"):
+        reason_class = "launch-failed"
+    else:
+        reason_class = "other"
+    return {
+        "state": state if state in QA_LANE_STATES else "unrecognized",
+        **{name: _stamp(lane.get(name)) for name in ("started_at", "launch_called_at", "finished_at", "at")},
+        "lifecycle_unreadable": lane.get("lifecycle_unreadable") is True,
+        "reason_class": reason_class,
+    }
+
+
+def _commit(study: Study, tick: Tick, body: dict[str, object], held: dict[str, object] | None = None) -> Tick:
     body["status"] = tick.status
     if tick.reason is not None:
         body["reason"] = tick.reason
-    ticks = study.root / "ticks"
     try:
-        try:
-            _private_dir(ticks)
-        except FileExistsError:
-            pass
-        _write_private(ticks / f"{tick.slot}.json", _canonical(body))
+        if held is not None:
+            _write_slot(study.root / "held", tick.slot, held)
+        _write_slot(study.root / "ticks", tick.slot, body)
     except OSError:
         raise StudyError("unwritable") from None
     return tick
+
+
+def _write_slot(directory: Path, slot: int, body: dict[str, object]) -> None:
+    try:
+        _private_dir(directory)
+    except FileExistsError:
+        pass
+    _write_private(directory / f"{slot}.json", _canonical(body))
