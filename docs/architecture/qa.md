@@ -111,7 +111,7 @@ On the worker, inspect the exact lane and attempt under the queue's state
 directory. Never copy or publish this private file.
 
 ```sh
-jq '{first_gap_at, last_healthy_at, gaps, gaps_dropped, counts}' \
+jq '{first_gap_at, last_healthy_at, last_failure, gaps, gaps_dropped, counts}' \
   "$STATE/qa-progress/observation/$lane_id-$attempt.json"
 ```
 
@@ -119,7 +119,8 @@ The last gap is open while its `closed_at` is null. Its `cause` identifies
 the first missed read. A listing failed (`list-failed`), a listed object
 could not be read (`fetch-failed`), or the worker missed an owed database
 poll (`poll-missed`). A valid receipt later in that poll can advance the
-milestone without closing the gap.
+milestone without closing the gap. `last_failure` names the cause of the latest
+read while the gap stays open and is null after a healthy read.
 
 `closed_by` records the next successful poll. It found no new object to
 read (`listed-empty`), rejected an invalid or oversized receipt (`rejected`),

@@ -49,7 +49,7 @@ def lane(lane_id, *, attempt=1, runner="claude-cloud", run_id="run-1", repo=PROJ
     }
 
 
-def write_attempt(root, attempt, milestones, reads=None, failed=(), **extra):
+def write_attempt(root, attempt, milestones, reads=None, failed=(), tallies=(), legacy=False, **extra):
     recorder = ProgressRecorder(root)
     progress = LaneProgress(attempt)
     for offset, milestone in milestones:
@@ -58,9 +58,12 @@ def write_attempt(root, attempt, milestones, reads=None, failed=(), **extra):
     if reads is None:
         return
     record = ObservationRecord(attempt)
-    tallies = [(offset, True) for offset in reads] + [(offset, False) for offset in failed]
-    for offset, listed in sorted(tallies):
-        record = fold_read(record, T0 + offset, ReadTally(listed=listed))
+    folds = [(offset, ReadTally(listed=True)) for offset in reads] + [(offset, ReadTally()) for offset in failed]
+    for offset, read in sorted([*folds, *tallies], key=lambda item: item[0]):
+        record = fold_read(record, T0 + offset, read)
+    if legacy:
+        record = replace(record, first_read_at="unknown:not-recorded", quiet="unknown:not-recorded",
+                         quiet_floor=0.0)
     recorder._save_observation(record)
 
 
@@ -183,7 +186,7 @@ def test_missing_and_incompatible_records_stay_visible(tmp_path):
     (root / "lane-a-1.json").write_text("{not json", encoding="utf-8")
     write_attempt(root, Attempt("lane-b", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)], reads=[30])
     stored = root / "observation" / "lane-b-1.json"
-    stored.write_text(json.dumps({**json.loads(stored.read_text(encoding="utf-8")), "schema": 3}), encoding="utf-8")
+    stored.write_text(json.dumps({**json.loads(stored.read_text(encoding="utf-8")), "schema": 4}), encoding="utf-8")
     secret = "/private/path/token"
     inputs = load(tmp_path, [
         lane("lane-a"),
@@ -501,3 +504,71 @@ def test_lane_health_output_and_flags_unchanged(capsys):
         "--slow-warning-seconds", "--launch-spacing-seconds", "--pool-breakdown",
     } <= flags
     assert not any(flag.startswith(("--policy", "--stale", "--snapshot")) for flag in flags)
+
+
+CHECKPOINT_POLICY = parse_policy({"name": "experimental", "version": 1, "entries": [
+    shadow(["CHECKOUT_DONE", "BOOT_STARTED"], 120),
+    shadow(["CHECKPOINT", "BUNDLE"], 120),
+]})
+AFTER = range(520, 601, 20)
+EMPTY, RECEIPT = ReadTally(listed=True), ReadTally(listed=True, receipts=1)
+CHECKPOINT_CASES = [
+    ("empty", {"tallies": [(at, EMPTY) for at in AFTER]}, ("within-budget", "observed-wait-under-budget", "result")),
+    ("pending", {"tallies": [(at, RECEIPT) for at in AFTER]},
+     ("within-budget", "observed-wait-under-budget", "result")),
+    ("bundle-error", {"tallies": [(at, ReadTally(listed=True, fetch_failed=1)) for at in AFTER]},
+     ("unobserved", "observer-gap", "bundle-unreadable")),
+    ("result-error", {"tallies": [(at, ReadTally()) for at in AFTER]},
+     ("unobserved", "observer-gap", "result-unreadable")),
+    ("poll-missed", {"tallies": [(at, "poll-missed") for at in AFTER]}, ("unobserved", "observer-gap", "not-polled")),
+    ("list-then-fetch", {"tallies": [(520, ReadTally()), *((at, ReadTally(listed=True, fetch_failed=1)) for at in AFTER[1:])]},
+     ("unobserved", "observer-gap", "bundle-unreadable")),
+    ("fetch-then-list", {"tallies": [(520, ReadTally(listed=True, fetch_failed=1)), *((at, ReadTally()) for at in AFTER[1:])]},
+     ("unobserved", "observer-gap", "result-unreadable")),
+    ("no-intake", {"heartbeat_at": T0 + 590}, ("unobserved", "stale-reads", "no-read")),
+    ("went-stale", {"entered": 400, "reads": range(0, 521, 20)}, ("unobserved", "stale-reads", "no-read")),
+    ("cached", {"result": {"verdict": "PASS"}}, ("unobserved", "stale-reads", "no-read")),
+    ("missing", {"reads": None}, ("unknown", "missing", "not-recorded")),
+    ("legacy", {"tallies": [(at, EMPTY) for at in AFTER], "legacy": True}, ("unknown", "missing", "not-recorded")),
+    ("checkout", {"boundary": M.CHECKOUT_DONE, "reads": range(0, 601, 20)},
+     ("within-budget", "observed-wait-under-budget", None)),
+]
+
+
+def checkpoint_fixture(tmp_path):
+    lanes = []
+    for index, (name, options) in enumerate((case[0], dict(case[1])) for case in CHECKPOINT_CASES):
+        entered = options.pop("entered", 500)
+        boundary = options.pop("boundary", M.CHECKPOINT)
+        result = options.pop("result", None)
+        milestones = [(0, M.RUNNER_ACCEPTED), (entered, boundary)]
+        if boundary == M.CHECKPOINT:
+            milestones.insert(1, (entered - 100, M.DOCTOR_PASSED))
+        reads = options.pop("reads", range(0, entered - 19, 20))
+        write_attempt(tmp_path / "progress", Attempt(f"lane-{name}", "run-1", 1, "claude-cloud"), milestones,
+                      reads=reads, **options)
+        lanes.append({**lane(f"lane-{name}", started=index), **({"result": result} if result else {})})
+    return lanes
+
+
+def test_checkpoint_rows_report_what_was_checked(tmp_path):
+    result = watch(tmp_path, checkpoint_fixture(tmp_path), policy=CHECKPOINT_POLICY)
+
+    rows = result.report()["rows"]
+    assert {case[0]: (row["status"], row["reason"], row["checked"]) for case, row in zip(CHECKPOINT_CASES, rows)} == {
+        case[0]: case[2] for case in CHECKPOINT_CASES
+    }
+    assert [row["boundary"] for row in rows].count("CHECKPOINT") == len(CHECKPOINT_CASES) - 1
+    assert "overdue" not in [row["status"] for row in rows]
+
+
+def test_checkpoint_reports_match_for_export_and_db(tmp_path):
+    lanes = checkpoint_fixture(tmp_path)
+
+    export = watch(tmp_path, lanes, policy=CHECKPOINT_POLICY)
+    snapshot = watch(tmp_path, lanes, policy=CHECKPOINT_POLICY, source="db")
+
+    assert export.report() == snapshot.report()
+    assert [row["checked"] for row in export.report()["rows"]] == [case[2][2] for case in CHECKPOINT_CASES]
+    text = json.dumps(export.report())
+    assert not [leak for leak in ("lane-", "run-1", "abc", "PASS", str(tmp_path)) if leak in text]
