@@ -11,9 +11,11 @@ from typing import Any
 
 from lib import device_sync, job_detail, lane_limit, routing_settings, skill_preflight, usage_readings
 from lib.device_memory import MEMORY_WAIT
+from lib.device_sync import Blocked
 from lib.device_pool import (
     UNREACHABLE_BACKOFF_SECONDS,
     UNREAD_HEADROOM,
+    AccountLoads,
     account_loads,
     back_off,
     backed_off_through,
@@ -129,7 +131,9 @@ from lib.queue import (
     restored_claim,
     retire_requeued,
 )
-from lib.role_router import GuardFacts, HeadroomReading, RoutingConfigError, routing_deferred
+from lib.role_router import (
+    KNOWN_HARNESSES, GuardFacts, HeadroomReading, RoutingConfigError, routing_deferred,
+)
 from lib.schema import HARNESSES
 
 
@@ -164,6 +168,66 @@ def _harnesses_a_lagging_source_checkout_refuses_everywhere(
         and row.state == device_sync.LAGGING
         and Path(row.checkout).resolve() == source
     )
+
+
+QUEUE_DECISION_CHANGES = 8
+
+
+@dataclass(frozen=True)
+class _Placeability:
+    connection: sqlite3.Connection
+    placement: MachinesConfig | None
+    blocked: Blocked
+    loads: AccountLoads | None
+    used: Mapping[str, int]
+    now: float
+    refused: frozenset[str]
+
+    def __call__(self, harness: str) -> bool:
+        return harness_placeable(
+            self.connection, self.placement, self.blocked, self.loads, self.used,
+            harness, self.now, self.refused,
+        )
+
+    def classify(self, harness: str) -> str:
+        if harness in self.refused:
+            return "routing-exclusion"
+        serving = None if self.placement is None else self.placement.serving(harness)
+        if lane_limit.recipient_paused(self.connection, harness, self.now, serving) is not None:
+            return "quota-or-account-limit"
+        if self(harness) or self.placement is None or self.loads is None:
+            return "available"
+        placement, loads = self.placement, self.loads
+        offered = {
+            account
+            for device in placement.devices if device.takes_new(harness)
+            for account in loads.signed_in_on(placement, device.name, harness)
+        }
+        open_accounts = offered - loads.held
+        if not open_accounts:
+            return "quota-or-account-limit"
+        if open_accounts <= loads.closed or not free_slots(placement, harness, self.used, self.blocked):
+            return "placement-capacity"
+        return "unknown"
+
+    def category(self, harness: str) -> str:
+        try:
+            return self.classify(harness)
+        except Exception:
+            return "unknown"
+
+
+def _queue_decision_detail(
+    branch: str, recipient: str, source: str, skipped: Mapping[str, str], placeable: _Placeability
+) -> str:
+    """`<branch> source=<cat> <harness>=<cat> ...`, alternatives in pool order;
+    only known harness names, never ids or provider text."""
+    parts = [branch, f"source={source}"]
+    for harness, reason in skipped.items():
+        if harness != recipient and harness in KNOWN_HARNESSES:
+            category = placeable.category(harness) if reason == "placement" else reason
+            parts.append(f"{harness}={category}")
+    return " ".join(parts)
 
 
 def _failover_harnesses(connection: sqlite3.Connection, job: Job) -> set[str] | None:
@@ -553,13 +617,84 @@ class JobsMixin:
 
     def _harness_placeability(
         self, connection: sqlite3.Connection, placement: MachinesConfig | None, now: float
-    ) -> Callable[[str], bool]:
-        blocked = placement_blocked(connection, now, placement, self._head())
-        used = slots_in_use(connection, placement)
-        loads = account_loads(connection, placement, now) if placement is not None else None
-        return lambda harness: harness_placeable(
-            connection, placement, blocked, loads, used, harness, now, self.refused_harnesses
+    ) -> _Placeability:
+        return _Placeability(
+            connection,
+            placement,
+            placement_blocked(connection, now, placement, self._head()),
+            account_loads(connection, placement, now) if placement is not None else None,
+            slots_in_use(connection, placement),
+            now,
+            frozenset(self.refused_harnesses),
         )
+
+    def _record_queue_decision(
+        self,
+        connection: sqlite3.Connection,
+        job: Job,
+        now: float,
+        branch: str,
+        describe: Callable[[], str],
+    ) -> None:
+        """Record a failover wait or reroute on the job's own job_events.
+
+        A `queue-decision` row is added when the detail differs from the
+        newest one: waits stop at QUEUE_DECISION_CHANGES, and the one terminal
+        reroute is always kept. A wait also keeps one `queue-decision-last`
+        row current in place, so the last wait survives an unchanged detail.
+        A failure here never changes the scheduling transaction."""
+        connection.execute("SAVEPOINT queue_decision")
+        try:
+            detail = describe()
+            newest = connection.execute(
+                """
+                SELECT detail, (SELECT COUNT(*) FROM job_events
+                                WHERE job_id = ? AND event = 'queue-decision')
+                FROM job_events WHERE job_id = ? AND event = 'queue-decision'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (job.id, job.id),
+            ).fetchone()
+            row = (job.id, job.request.repo.lower(), job.request.ticket_id,
+                   job.request.action, job.request.recipient)
+            changed = newest is None or (
+                newest[0] != detail
+                and (branch == "reroute" or newest[1] < QUEUE_DECISION_CHANGES)
+            )
+            if changed:
+                connection.execute(
+                    """
+                    INSERT INTO job_events (
+                        job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, 'queue-decision', ?, ?)
+                    """,
+                    (*row, detail, now),
+                )
+            if branch == "wait" and connection.execute(
+                """
+                UPDATE job_events SET detail = ?, recorded_at = ?
+                WHERE job_id = ? AND event = 'queue-decision-last'
+                """,
+                (detail, now, job.id),
+            ).rowcount == 0:
+                connection.execute(
+                    """
+                    INSERT INTO job_events (
+                        job_id, repo, ticket_id, action, recipient, event, detail, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, 'queue-decision-last', ?, ?)
+                    """,
+                    (*row, detail, now),
+                )
+            connection.execute("RELEASE queue_decision")
+        except Exception as error:
+            if not connection.in_transaction:
+                raise
+            connection.execute("ROLLBACK TO queue_decision")
+            connection.execute("RELEASE queue_decision")
+            self._log_job_event(job, "queue-decision unavailable", type(error).__name__)
+            return
+        if changed:
+            self._log_job_event(job, "queue-decision", detail)
 
     def _failover_exhausted(
         self, job: Job, placement: MachinesConfig | None, now: float
@@ -648,6 +783,19 @@ class JobsMixin:
             if used is None:
                 return False
             builder, reviewer, picks = routing
+            skipped: dict[str, str] = {}
+
+            def decision(branch: str) -> None:
+                self._record_queue_decision(
+                    connection, locked, now, branch, lambda: _queue_decision_detail(
+                        branch,
+                        request.recipient,
+                        "routing-exclusion" if disabled else placeable.category(request.recipient),
+                        skipped,
+                        placeable,
+                    ),
+                )
+
             candidate = fallback_candidate(
                 action=request.action,
                 recipient=request.recipient,
@@ -665,6 +813,7 @@ class JobsMixin:
                 placeable=placeable,
                 factory=factory,
                 central=central,
+                skipped=skipped,
             )
             if candidate is None and disabled:
                 # Never leave a queued job on a harness explicitly turned off in
@@ -687,8 +836,15 @@ class JobsMixin:
                     placeable=lambda _h: True,
                     factory=factory,
                     central=central,
+                    skipped=skipped,
                 )
             if candidate is None:
+                decision("wait")
+                try:
+                    connection.commit()
+                except sqlite3.Error as error:
+                    connection.rollback()
+                    self._log_job_event(locked, "queue-decision unavailable", type(error).__name__)
                 return False
             replacement = replace(
                 request,
@@ -699,6 +855,7 @@ class JobsMixin:
                 ),
             )
             reason = "rerouted-disabled-harness" if disabled else "rerouted-exhausted-harness"
+            decision("reroute")
             self.queue.cancel(locked.id, reason, connection=connection)
             successor = self.queue.enqueue_in_transaction(
                 connection, replacement, dedupe_key=dedupe_key
