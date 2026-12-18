@@ -18,7 +18,7 @@ from lib.qa_lane_progress import (
 )
 from lib.qa_stage_budget import BudgetPolicy, Stratum, stratum_of
 from lib.qa_stage_clock import Observation, StageKey, _ended_by, _fold, _order
-from lib.qa_stage_watch import WatchInput, WatchInputs, _classify
+from lib.qa_stage_watch import StageRow, WatchInput, WatchInputs, _classify
 
 Rule = Literal["stage", "fixed"]
 RULES: tuple[Rule, ...] = get_args(Rule)
@@ -145,22 +145,20 @@ def _judge_at(
     blind: dict[Rule, tuple[Verdict, FirstWarning | None]] = {rule: ("unknown", None) for rule in RULES}
     key = StageKey(spec.project, attempt)
     progress, record = LaneProgress(attempt), ObservationRecord(attempt)
+    states = []
     for item in facts:
         if item.key != key or item.seen_at > tick:
             continue
         if item.produced_at is not None and item.produced_at > item.seen_at:
             return blind
         progress, record = _fold(progress, record, item)
+        states.append((item.seen_at, progress, record))
     if not progress.observed:
         return blind
-    row = _classify(
-        WatchInput(attempt, role, "bound", progress=progress, record=record),
-        WatchInputs(spec.project, tick, tick, spec.policy, ()),
-        spec.stale_after,
-    )
+    row = _stage_row(spec, role, progress, record, tick)
     found = {"stage": _verdict("stage", row.status)}
     if row.status == "overdue":
-        eligible = tick - (row.clock.observed - row.decision.seconds)
+        eligible = _first_crossing(spec, role, states, row.clock.entered_at, tick)
         found["stage"] = ("warned", FirstWarning("stage", attempt, role, row.decision.stage.label, eligible, tick))
     if progress.reached == Milestone.BUNDLE or _ended_by(progress) is not None:
         return found | {"fixed": ("quiet", None)}
@@ -181,6 +179,39 @@ def _judge_at(
         eligible = progress.observed[Milestone.RUNNER_ACCEPTED] + spec.fixed_seconds
         found["fixed"] = ("warned", FirstWarning("fixed", attempt, role, stage, eligible, tick))
     return found
+
+
+def _stage_row(
+    spec: ReplaySpec, role: LaneKind, progress: LaneProgress, record: ObservationRecord, cutoff: float,
+) -> StageRow:
+    return _classify(
+        WatchInput(progress.attempt, role, "bound", progress=progress, record=record),
+        WatchInputs(spec.project, cutoff, cutoff, spec.policy, ()),
+        spec.stale_after,
+    )
+
+
+def _first_crossing(
+    spec: ReplaySpec,
+    role: LaneKind,
+    states: Sequence[tuple[float, LaneProgress, ObservationRecord]],
+    entered: float,
+    tick: float,
+) -> float:
+    """The first instant the stage clock, fed only the facts seen by then, calls the stage overdue."""
+    bounds = [at for at, _, _ in states[1:]] + [tick]
+    for (at, progress, record), until in zip(states, bounds):
+        if at < entered or at == until:
+            continue
+        row = _stage_row(spec, role, progress, record, at)
+        if row.status == "overdue":
+            return at
+        if row.status == "within-budget":
+            at += row.decision.seconds - row.clock.observed
+            # Rounding can land the jump a hair under budget.
+            if at < until and _stage_row(spec, role, progress, record, at).status in ("overdue", "within-budget"):
+                return at
+    return tick
 
 
 def _progress_times(facts: Sequence[Observation], key: StageKey) -> tuple[float, ...]:
