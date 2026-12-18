@@ -26,7 +26,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -59,7 +59,7 @@ from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
     BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, MOVE_REASONS, STOP_RETRY_BUDGET, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, UNSERVED_REASONS, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
-    TrialApproval, _POST_BOOT_RUNNERS, audited, decide, newest, reconcile_assignments,
+    Assignment, TrialApproval, _POST_BOOT_RUNNERS, audited, decide, newest, reconcile_assignments,
     plan_slices, qa_id, render_comment, s_id, save_name, _checkpoint_pairs, _deadline, _live_keys, _safe_log_detail,
     _startup_receipt,
 )
@@ -75,8 +75,8 @@ from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from lib.qa_runners import registered
 from lib.qa_runners.gemini_trial import (
-    NEON_LOW, PROVIDER as GEMINI_TRIAL, GeminiTrialRunner, Invocation, TrialWorkspace, WorkerHandle, build_invocation,
-    stop_profile, stop_runtime,
+    NEON_LOW, PROVIDER as GEMINI_TRIAL, GeminiTrialRunner, Invocation, PollResult, TrialWorkspace, WorkerHandle,
+    build_invocation, stop_profile, stop_runtime,
 )
 from lib.remote import Exchanged
 from tests.qa_fakes import FakeRunner
@@ -6448,6 +6448,8 @@ def test_gemini_trial_refusals_move_or_requeue_without_pass(
         assert [(event["from"], event["to"], event["reason"]) for event in moved] == [
             (GEMINI_TRIAL, "claude-cloud", reason)
         ]
+        [audit] = [item for item in _audit(lab).jobs if item.job_id == job_id]
+        assert (audit.assigned, audit.actual, audit.move_reason) == (GEMINI_TRIAL, "claude-cloud", reason)
         return
     events = _assignment_events(lab, job_id, "qa-unserved")
     lab.tick(6)
@@ -6783,6 +6785,222 @@ def test_gemini_trial_capability_is_not_advertised(tmp_path: Path, trial_env: di
     idle.tick(3)
     assert idle_transport.starts == []
     assert len(idle.fakes["claude-cloud"].launched) == 1
+
+
+class _UncertainStart(_StartRecorder):
+    def start(self, invocation: Invocation, nonce: str, stream_path: Path) -> WorkerHandle:
+        self.starts.append(nonce)
+        raise RuntimeError(f"provider body {{'account_id': '{_ACCOUNT_SENTINEL}'}} {_STREAM_SENTINEL}")
+
+
+class _NamedHandle(_StartRecorder):
+    def start(self, invocation: Invocation, nonce: str, stream_path: Path) -> WorkerHandle:
+        super().start(invocation, nonce, stream_path)
+        return WorkerHandle(nonce, _HANDLE_SENTINEL)
+
+    def poll(self, handle: WorkerHandle) -> PollResult:
+        return super().poll(replace(handle, handle_id="worker-1"))
+
+
+_ACCOUNT_SENTINEL = "acct-6671-sentinel"
+_STREAM_SENTINEL = "STREAM SENTINEL 6671"
+_HANDLE_SENTINEL = "handle-6671-sentinel"
+
+
+def _audit_by_id(lab: Lab) -> dict[str, Any]:
+    return {job.job_id: job for job in _audit(lab).jobs}
+
+
+def _diagnosis(lab: Lab):
+    until = datetime.fromtimestamp(lab.run.now[0] + 1, timezone.utc)
+    return build_diagnosis(
+        load_observations_from_db(lab.run.queue.path, repo=REPO, until=until), repo=REPO,
+        since=datetime.fromtimestamp(0, timezone.utc), until=until,
+    )
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_gemini_trial_assignments_reconcile_actual_versus_assigned(
+    tmp_path: Path, trial_env: dict[str, object],
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    run = lab.run
+    lab.silent.clear()
+    legacy_served = _enqueue_assigned(lab, "1", "claude-cloud")
+    legacy_moved = _enqueue_assigned(lab, "2", "cursor-cloud", "claude-cloud")
+    lab.tick(8)
+    assert run.rows("SELECT state FROM jobs WHERE id IN (?, ?)", legacy_served, legacy_moved) == [
+        ("done",), ("done",)
+    ]
+    legacy = _audit_by_id(lab)
+
+    lab.silent.add((0, 1))
+    served = _enqueue_assigned(lab, "3", GEMINI_TRIAL, model=NEON_LOW)
+    lab.tick()
+    active = _audit_by_id(lab)[served]
+    assert (active.state, active.assigned, active.actual, active.move_reason) == (
+        "active", GEMINI_TRIAL, GEMINI_TRIAL, None
+    )
+    with run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'cancelled' WHERE id = ?", (served,))
+    lab.tick(2)
+    assert run.rows("SELECT state FROM qa_lanes WHERE job_id = ?", served) == [("cancelled",)]
+
+    moved = _enqueue_assigned(lab, "4", GEMINI_TRIAL, "claude-cloud", model="gemini-4-neon-high")
+    lab.tick(2)
+    unavailable = _enqueue_assigned(lab, "5", GEMINI_TRIAL, model="gemini-4-neon-high")
+    lab.tick(2)
+
+    db = run.queue.path
+    before = db.read_bytes()
+    report = _audit(lab)
+    export = qa_provider_eval.export(db=db, until=datetime.fromtimestamp(run.now[0], timezone.utc), limit=50)
+    _diagnosis(lab)
+    assert db.read_bytes() == before
+
+    by_id = {job.job_id: job for job in report.jobs}
+    assert len(transport.starts) == 1
+    assert (by_id[served].state, by_id[served].assigned, by_id[served].actual) == (
+        "terminal", GEMINI_TRIAL, GEMINI_TRIAL
+    )
+    assert (by_id[moved].assigned, by_id[moved].actual, by_id[moved].move_reason) == (
+        GEMINI_TRIAL, "claude-cloud", "trial-refused"
+    )
+    assert (by_id[unavailable].state, by_id[unavailable].actual, by_id[unavailable].unserved_reasons) == (
+        "unserved", None, {GEMINI_TRIAL: "trial-refused"}
+    )
+    assert {job_id: by_id[job_id] for job_id in legacy} == legacy
+    assert (legacy[legacy_moved].actual, legacy[legacy_moved].move_reason) == ("claude-cloud", "unconfigured")
+    assert (report.total, report.terminal, report.active, report.unserved) == (5, 3, 1, 1)
+    assert report.reconciled is True
+    assert export.reconciled is True
+    assert export.assigned["unknown"] == 3
+    assert GEMINI_TRIAL not in qa_provider_eval.render(export)
+
+
+_LEGACY_LANES = {
+    "claude-cloud": ("session_01AbCdEf", "https://claude.ai/code/session_01AbCdEf"),
+    "cursor-cloud": (
+        "bc-00000000-0000-4000-8000-000000000001",
+        "https://cursor.com/agents?id=bc-00000000-0000-4000-8000-000000000001",
+    ),
+    "local-docker": ("orch-qa-lane-1", "docker://local/orch-qa-lane-1"),
+}
+
+
+@pytest.mark.parametrize("runner", sorted(_LEGACY_LANES))
+@pytest.mark.parametrize("assigned", [None, "claude-cloud"], ids=["unassigned", "assigned"])
+def test_legacy_assignment_records_round_trip_unchanged(runner: str, assigned: str | None) -> None:
+    fallbacks = (runner,) if assigned and runner != assigned else ()
+    raw = {
+        "action": "qa", "head": HEAD_A, "scope": "full", "runner": runner, "arm": "primary",
+        "scenarios": ["qa-1"], "live": [{"id": "qa-1", "criterion": "ac-1"}], "regression": [], "new": [],
+        "run_id": "run-5897", "pr_number": "833",
+        **({"assignment": {
+            "assignment_id": "assign-1", "policy_version": "v1", "selected": {"runner": assigned},
+            "fallbacks": [{"runner": name} for name in fallbacks],
+        }} if assigned else {}),
+    }
+    detail = Detail.of(raw)
+    assert detail.assignment == (
+        Assignment(assigned, fallbacks, "assign-1", "v1", None) if assigned else None
+    )
+    assert (detail.runner, detail.run_id, detail.pr, detail.ids) == (runner, "run-5897", 833, ("qa-1",))
+
+    agent_id, url = _LEGACY_LANES[runner]
+    row = replace(
+        _lane_row(slice_no=0, kind="head", lane_no=1, scenarios=("qa-1",), state="running"),
+        runner=runner, agent_id=agent_id, agent_url=url,
+    )
+    detail = replace(detail, live={"qa-1": {"id": "qa-1", "criterion": "ac-1"}})
+    receipt = f"Runner: assigned {assigned}, accepted {runner}\n\n" if assigned else ""
+    assert render_comment(
+        None, detail, decide([row], detail), runner=runner, attempt=1, lanes=[(row, "running")]
+    ) == (
+        f"<!-- orch:v1 kind=qa from=grok-bot role=qa head={HEAD_A} result=BLOCKED scope=full lanes=1 "
+        f"runner={runner} arm=primary attempt=1 -->\n\n## QA result: BLOCKED\n\n{receipt}"
+        "| Scenario | Criterion | Result |\n| --- | --- | --- |\n| qa-1 | ac-1 | Not run |\n\n"
+        "Gaps:\n- qa-1: not run at the head commit\n\n"
+        f"Lanes:\n- lane 1 (head): {url} running\n\n<!-- qa-run run-5897 -->\n"
+    )
+
+
+def _public_surfaces(lab: Lab) -> dict[str, str]:
+    with lab.run.queue.connect() as connection:
+        job = job_from_row(connection.execute("SELECT * FROM jobs WHERE action = 'qa'").fetchone(), connection)
+        rows = [LaneRow.of(row) for row in connection.execute("SELECT * FROM qa_lanes ORDER BY lane_no")]
+    plan = lab.worker._plan(job)
+    comment = render_comment(
+        plan, plan.detail, decide(rows, plan.detail), runner=GEMINI_TRIAL, attempt=1,
+        lanes=[(row, row.state) for row in rows],
+    )
+    diagnosis = _diagnosis(lab)
+    export = qa_provider_eval.export(
+        db=lab.run.queue.path, until=datetime.fromtimestamp(lab.run.now[0], timezone.utc), limit=50,
+    )
+    return {
+        "comment": comment,
+        "posted": "\n".join(body for _, body in lab.posted.values()),
+        "logs": "\n".join(lab.logs),
+        "events": "\n".join(str(detail) for (detail,) in lab.run.rows("SELECT detail FROM job_events")),
+        "reasons": "\n".join(str(reason) for (reason,) in lab.run.rows("SELECT reason FROM qa_lanes")),
+        "audit": json.dumps([asdict(job) for job in _audit(lab).jobs]),
+        "export": qa_provider_eval.render(export),
+        "diagnosis": render_text(diagnosis) + json.dumps(report_to_dict(diagnosis)),
+    }
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["start-uncertain", "adopted-running", "workspace-free-text"])
+def test_gemini_trial_public_output_is_redacted(
+    tmp_path: Path, trial_env: dict[str, object], case: str,
+) -> None:
+    ws: TrialWorkspace = trial_env["ws"]
+    if case == "workspace-free-text":
+        def leaky(lane: Lane) -> TrialWorkspace:
+            raise LaunchFailed(f"provider body {{'account_id': '{_ACCOUNT_SENTINEL}'}} {_STREAM_SENTINEL}")
+
+        lab, transport = _gemini_lab(tmp_path, trial_env, ws=leaky)
+    else:
+        lab, transport = _gemini_lab(tmp_path, trial_env)
+    recorder = (_UncertainStart if case == "start-uncertain" else _NamedHandle)()
+    trial = lab.worker.runners[GEMINI_TRIAL]
+    trial.transport = recorder
+    recorder.now = transport.now
+    trial.clock = lambda: recorder.now
+    job_id = _enqueue_assigned(lab, "6671", GEMINI_TRIAL, model=NEON_LOW)
+
+    if case == "adopted-running":
+        trial_launch = lab.worker._trial_launch
+
+        def crash(*args):
+            trial_launch(*args)
+            raise SystemExit("worker killed")
+
+        lab.worker._trial_launch = crash
+        with pytest.raises(SystemExit):
+            lab.tick()
+        del lab.worker._trial_launch
+    lab.tick(3)
+
+    surfaces = _public_surfaces(lab)
+    private = (
+        *recorder.starts, _HANDLE_SENTINEL, _ACCOUNT_SENTINEL, _STREAM_SENTINEL,
+        str(ws.worker_root), str(tmp_path / "attempts"),
+    )
+    assert bool(recorder.starts) == (case != "workspace-free-text")
+    for name, surface in surfaces.items():
+        for secret in private:
+            assert secret not in surface, f"{secret!r} leaked into {name}"
+    assert GEMINI_TRIAL in surfaces["comment"]
+    if case == "adopted-running":
+        assert lab.run.rows("SELECT runner, state FROM qa_lanes") == [(GEMINI_TRIAL, "running")]
+        assert "local-trial://gemini-trial-<attempt>" in surfaces["comment"]
+    if case == "start-uncertain":
+        assert "attempt-uncertain: gemini-trial-<attempt>" in surfaces["logs"]
+    if case == "workspace-free-text":
+        assert "trial-refused (LaunchFailed)" in surfaces["logs"]
+        assert _assignment_events(lab, job_id, "qa-unserved")[-1]["reasons"] == {GEMINI_TRIAL: "trial-refused"}
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)

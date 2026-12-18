@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import math
 import random
 from dataclasses import replace
@@ -9,6 +10,7 @@ import pytest
 
 from lib.qa_lane_progress import (
     MAX_GAPS,
+    MAX_QUIET,
     Attempt,
     Gap,
     LaneProgress,
@@ -17,12 +19,16 @@ from lib.qa_lane_progress import (
     ObservationRecord,
     ProgressRecorder,
     ProviderState,
+    Quiet,
     ReadTally,
     StopReply,
     fold_read,
     observe,
 )
+from lib.qa_stage_budget import parse_policy
 from lib.qa_stage_clock import Observation, StageClock, StageKey, replay, stage_clock
+from lib.qa_stage_watch import WatchInput, WatchInputs, classify
+from lib.qa_storage import Heartbeat
 
 M = Milestone
 T0 = 1_700_000_000.0
@@ -423,12 +429,25 @@ def _checkout_snapshot(gaps, *, healthy=110, first=..., dropped=0, cutoff=110, o
     observed = {M.RUNNER_ACCEPTED: 0, M.CHECKOUT_STARTED: 10} if observed is None else observed
     progress = LaneProgress(KEY.attempt, reached=max(observed), observed={m: T0 + t for m, t in observed.items()})
     first = (gaps[0].opened_at - T0 if gaps else None) if first is ... else first
+    last_healthy = None if healthy is None else T0 + healthy
+    reads = [at for at in (None if first is None else T0 + first, *(gap.opened_at for gap in gaps), last_healthy)
+             if at is not None]
+    first_read = min(reads, default=None)
+    quiet, covered = [], first_read
+    for gap in gaps:
+        if gap.opened_at > covered:
+            quiet.append(Quiet(covered, gap.opened_at))
+        covered = max(covered, gap.opened_at if gap.closed_at is None else gap.closed_at)
+    if last_healthy is not None and last_healthy > covered:
+        quiet.append(Quiet(covered, last_healthy))
     record = ObservationRecord(
         KEY.attempt,
         first_gap_at=None if first is None else T0 + first,
         gaps=tuple(gaps),
         gaps_dropped=dropped,
-        last_healthy_at=None if healthy is None else T0 + healthy,
+        last_healthy_at=last_healthy,
+        first_read_at=first_read,
+        quiet=tuple(quiet),
     )
     return stage_clock(progress, record, project="project-a", cutoff=T0 + cutoff, stale_after=STALE_AFTER)
 
@@ -580,3 +599,249 @@ def test_ac3_contradictory_history_keeps_terminal_precedence_and_attempt_boundar
     assert (bundle.state, bundle.uncertain) == ("handed-over", ())
     assert (refused.state, refused.ended_by, refused.uncertain) == ("ended", "boot-refused", ())
     assert (crossed.state, crossed.uncertain) == ("unknown", ("contradictory",))
+
+
+LIMIT = 60.0
+CHECKOUT_BUDGET = parse_policy({"name": "experimental", "version": 1, "entries": [
+    {"project": "project-a", "provider": runner, "stage": ["CHECKOUT_DONE", "BOOT_STARTED"], "lane_role": "head",
+     "stratum": "first", "shadow_seconds": 120}
+    for runner in ("claude-cloud", "cursor-cloud")
+]})
+
+
+def limited(events, offset, key=KEY, limit=LIMIT):
+    return replay(events, key, T0 + offset, stale_after=limit)
+
+
+def split(clock):
+    return clock.waiting, clock.observed, clock.blind, clock.visibility
+
+
+def _reads(offsets, key=KEY):
+    return [at(0, M.RUNNER_ACCEPTED, key=key), at(30, M.CHECKOUT_DONE, key=key), *(at(t, HEALTHY, key=key) for t in offsets)]
+
+
+def _silence(explicit_miss, key=KEY):
+    return [*_reads((30, 60, 210), key=key), *([at(180, "poll-missed", key=key)] if explicit_miss else [])]
+
+
+def _persist(root, events, cutoff, *, restart_after=None):
+    attempt = events[0].key.attempt
+    recorder = ProgressRecorder(root)
+    for event in sorted(events, key=lambda e: (e.seen_at, not isinstance(e.fact, Milestone))):
+        if event.seen_at > T0 + cutoff:
+            break
+        if restart_after is not None and event.seen_at > T0 + restart_after:
+            recorder, restart_after = ProgressRecorder(root), None
+        if isinstance(event.fact, Milestone):
+            recorder.record(attempt, event.fact, event.seen_at)
+        elif event.fact == "heartbeat":
+            recorder.record_heartbeat(attempt, Heartbeat((int(event.seen_at),), ()))
+        else:
+            recorder.fold_observation(attempt, event.seen_at, event.fact)
+    return recorder.load(attempt), recorder.load_observation(attempt)
+
+
+def _watch(progress, record, cutoff, *, lane_end=None):
+    row = WatchInput(progress.attempt, "head", "bound", progress=progress, record=record, lane_end=lane_end)
+    inputs = WatchInputs("project-a", T0 + cutoff, T0 + cutoff, CHECKOUT_BUDGET, (row,))
+    [result] = classify(inputs, stale_after=LIMIT).rows
+    return result.status, result.reason
+
+
+@pytest.mark.parametrize("explicit_miss", [True, False], ids=["explicit-miss", "no-miss"])
+def test_ac1_recovery_after_long_silence_keeps_blind_time(tmp_path, explicit_miss):
+    events = _silence(explicit_miss)
+
+    assert split(limited(events, 180)) == (150, 30, 120, "unobserved")
+    assert split(limited(events, 210)) == (180, 30, 150, "recovered")
+    assert limited(events, 210).uncertain == ()
+    assert _watch(*_persist(tmp_path, events, 210), 210) == ("within-budget", "observed-wait-under-budget")
+
+
+def test_ac1_continuous_control_and_short_recovered_gap(tmp_path):
+    continuous = _reads(range(30, 211, 30))
+    short_gap = [*_reads((30, 60, 100)), at(90, LIST_FAILED)]
+
+    assert split(limited(continuous, 210)) == (180, 180, 0, "visible")
+    assert _watch(*_persist(tmp_path, continuous, 210), 210) == ("overdue", "observed-wait-over-budget")
+    assert split(limited(short_gap, 100)) == (70, 60, 10, "recovered")
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("explicit_miss", [True, False], ids=["explicit-miss", "no-miss"])
+def test_ac1_prefix_replay_matches_persisted_worker_records(tmp_path, runner, explicit_miss):
+    key = StageKey("project-a", Attempt("lane-1", "run-1", 1, runner))
+    events = _silence(explicit_miss, key=key)
+
+    for cutoff in range(0, 211, 5):
+        progress, record = _persist(tmp_path / str(cutoff), events, cutoff, restart_after=60)
+        persisted = stage_clock(progress, record, project="project-a", cutoff=T0 + cutoff, stale_after=LIMIT)
+        assert persisted == limited(events, cutoff, key=key), cutoff
+    assert split(persisted) == (180, 30, 150, "recovered")
+
+
+def test_ac2_twin_cadences_split_differently():
+    steady = _reads((30, 60, 90, 120, 150, 180, 210))
+    bunched = _reads((30, 35, 40, 45, 50, 60, 210))
+
+    assert split(limited(steady, 210)) == (180, 180, 0, "visible")
+    assert split(limited(bunched, 210)) == (180, 30, 150, "recovered")
+
+
+def _evicting(length, silences=MAX_QUIET + 1):
+    reads = [length * n for n in range(silences + 1)]
+    record = ObservationRecord(KEY.attempt)
+    for offset in reads:
+        record = fold_read(record, T0 + offset, HEALTHY)
+    progress = observe(LaneProgress(KEY.attempt), KEY.attempt, M.CHECKOUT_DONE, T0)
+    return progress, record, reads[-1]
+
+
+@pytest.mark.parametrize(
+    ("silence", "observed", "blind", "visibility"),
+    [(60, 120, 0, "visible"), (60.25, 60, 60.25, "recovered")],
+    ids=["at-limit", "just-past-limit"],
+)
+def test_ac2_silence_at_and_just_past_the_stale_limit(silence, observed, blind, visibility):
+    events = _reads((30, 60, 90, 90 + silence))
+
+    assert split(limited(events, 90 + silence)) == (60 + silence, observed, blind, visibility)
+
+    progress, record, last = _evicting(silence)
+    clock = stage_clock(progress, record, project="project-a", cutoff=T0 + last, stale_after=LIMIT)
+    assert record.quiet_floor == silence
+    expected = (last, last, 0, "visible", ()) if silence == LIMIT else (last, None, None, "unknown", ("history-dropped",))
+    assert (*split(clock), clock.uncertain) == expected
+
+
+def test_ac2_later_healthy_read_cannot_erase_outage():
+    outage = _silence(False)
+    late_entry = [at(0, M.RUNNER_ACCEPTED), at(30, M.CHECKOUT_DONE), at(150, HEALTHY), at(180, HEALTHY)]
+    mid_silence = [at(0, M.RUNNER_ACCEPTED), at(0, HEALTHY), at(100, M.CHECKOUT_DONE), at(150, HEALTHY)]
+
+    assert split(limited([*outage, at(220, HEALTHY)], 220)) == (190, 40, 150, "recovered")
+    assert split(limited([*outage, *(at(t, HEALTHY) for t in range(215, 401, 5))], 400)) == (370, 220, 150, "recovered")
+    assert split(limited(late_entry, 180)) == (150, 30, 120, "recovered")
+    assert split(limited(mid_silence, 160)) == (60, 10, 50, "recovered")
+
+
+ISOLATION_KEYS = [
+    StageKey("project-a", Attempt("lane-2", "run-1", 1, "claude-cloud")),
+    StageKey("project-b", KEY.attempt),
+    StageKey("project-a", Attempt("lane-1", "run-1", 2, "claude-cloud")),
+]
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ([], (180, 30, 150, "recovered")),
+        ([at(t, "heartbeat") for t in (90, 120, 150, 180)], (180, 30, 150, "recovered")),
+        ([at(t, HEALTHY, key=key) for key in ISOLATION_KEYS for t in range(60, 211, 10)], (180, 30, 150, "recovered")),
+        ([at(150, M.BOOT_STARTED)], (60, 0, 60, "recovered")),
+        ([at(210, LIST_FAILED)], (180, 30, 150, "unobserved")),
+    ],
+    ids=["control", "heartbeats", "other-lanes-projects-and-retries", "later-milestone-clips", "open-gap"],
+)
+def test_ac3_restart_isolation_and_precedence(tmp_path, extra, expected):
+    events = [*_silence(False), *extra]
+    progress, record = _persist(tmp_path, [e for e in events if e.key == KEY], 210, restart_after=60)
+
+    assert split(limited(events, 210)) == expected
+    assert split(stage_clock(progress, record, project="project-a", cutoff=T0 + 210, stale_after=LIMIT)) == expected
+
+
+def test_ac3_future_reads_and_terminal_states_keep_precedence_over_a_silence(tmp_path):
+    events = _silence(False)
+    progress, record = _persist(tmp_path, [*events, at(240, HEALTHY)], 240, restart_after=60)
+    future = stage_clock(progress, record, project="project-a", cutoff=T0 + 210, stale_after=LIMIT)
+    bundled = limited([*events, at(200, M.BUNDLE)], 210)
+    finished = limited([*events, at(200, ProviderState("finished", 0.0))], 210)
+    progress, record = _persist(tmp_path / "ended", events, 210, restart_after=60)
+
+    assert (future.state, future.uncertain) == ("unknown", ("visibility-unknown",))
+    assert (bundled.state, finished.state, finished.ended_by) == ("handed-over", "ended", "provider-finished")
+    assert _watch(progress, record, 210, lane_end="failed") == ("ended", "lane-failed")
+
+
+def _quiet(*spans):
+    return tuple(Quiet(T0 + start, T0 + end) for start, end in spans)
+
+
+def _record(**fields):
+    return ObservationRecord(KEY.attempt, **{"first_read_at": T0 + 10, "last_healthy_at": T0 + 110, **fields})
+
+
+UNRECONSTRUCTABLE = {
+    "quiet-before-first-read": (_record(quiet=_quiet((0, 110))), "contradictory"),
+    "quiet-overlapping-gap": (
+        _record(quiet=_quiet((10, 50), (50, 110)), first_gap_at=T0 + 40, gaps=(_gap(40, 60),)), "contradictory"),
+    "quiet-after-last-read": (_record(last_healthy_at=T0 + 100, quiet=_quiet((10, 100), (100, 105))), "contradictory"),
+    "hole-without-eviction": (_record(quiet=_quiet((10, 50), (70, 110))), "contradictory"),
+    "reads-without-first-read": (_record(first_read_at=None, quiet=_quiet((10, 110))), "contradictory"),
+    "floor-above-limit": (
+        _record(first_read_at=T0 - 600, quiet=_quiet(*((t, t + 61) for t in range(-500, -73, 61)), (20, 110)),
+                quiet_floor=61), "history-dropped"),
+    "dropped-gaps": (_record(first_gap_at=T0 + 10, gaps=(_gap(20, 30),), gaps_dropped=1), "history-dropped"),
+}
+
+
+@pytest.mark.parametrize("name", list(UNRECONSTRUCTABLE))
+def test_ac4_unreconstructable_cadence_abstains(name):
+    record, reason = UNRECONSTRUCTABLE[name]
+    progress = observe(LaneProgress(KEY.attempt), KEY.attempt, M.CHECKOUT_DONE, T0 + 10)
+
+    clock = stage_clock(progress, record, project="project-a", cutoff=T0 + 110, stale_after=LIMIT)
+
+    assert (clock.waiting, clock.observed, clock.blind, clock.uncertain) == (100, None, None, (reason,))
+
+
+@pytest.mark.parametrize("damage", ["legacy", "truncated"])
+def test_ac4_legacy_and_truncated_files_abstain_without_echoing_their_content(tmp_path, damage):
+    logs = []
+    recorder = ProgressRecorder(tmp_path, log=logs.append)
+    progress, _ = _persist(tmp_path, _silence(False), 210)
+    path = recorder.observation_path(KEY.attempt)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if damage == "legacy":
+        raw = {k: v for k, v in raw.items() if k not in ("first_read_at", "quiet", "quiet_floor")} | {"schema": 1}
+        path.write_text(json.dumps(raw), encoding="utf-8")
+    else:
+        path.write_text(json.dumps(raw)[:80] + "CANARY-6741", encoding="utf-8")
+
+    clock = stage_clock(progress, recorder.load_observation(KEY.attempt), project="project-a",
+                        cutoff=T0 + 210, stale_after=LIMIT)
+
+    assert (clock.waiting, clock.observed, clock.visibility, clock.uncertain) == (180, None, "unknown", ("missing",))
+    assert "CANARY" not in repr(clock) + "".join(logs)
+
+
+def test_ac4_bounded_history_stays_exact_while_evicted_silences_fit_the_limit(tmp_path):
+    recorder = ProgressRecorder(tmp_path)
+    recorder.record(KEY.attempt, M.CHECKOUT_DONE, T0)
+    record = ObservationRecord(KEY.attempt)
+    for n in range(9_999):
+        record = fold_read(record, T0 + 20 * n + (n % 3), HEALTHY)
+    recorder._save_observation(record)
+    record = recorder.fold_observation(KEY.attempt, T0 + 200_000, HEALTHY)
+    last = record.last_healthy_at - T0
+    progress, long_record, long_last = _evicting(61, silences=10)
+
+    assert len(record.quiet) == MAX_QUIET and record.quiet_floor <= LIMIT
+    assert recorder.observation_path(KEY.attempt).stat().st_size < 2048
+    clock = stage_clock(recorder.load(KEY.attempt), record, project="project-a", cutoff=T0 + last, stale_after=LIMIT)
+    assert split(clock) == (last, last, 0, "visible")
+    exact = stage_clock(progress, long_record, project="project-a", cutoff=T0 + long_last, stale_after=70)
+    dropped = stage_clock(progress, long_record, project="project-a", cutoff=T0 + long_last, stale_after=LIMIT)
+    assert split(exact) == (610, 610, 0, "visible")
+    assert dropped.uncertain == ("history-dropped",)
+
+
+def test_ac4_evicted_silences_before_the_stage_are_irrelevant():
+    progress, record, last = _evicting(61, silences=10)
+    progress = observe(progress, KEY.attempt, M.BOOT_STARTED, T0 + last)
+
+    clock = stage_clock(progress, record, project="project-a", cutoff=T0 + last + 30, stale_after=LIMIT)
+
+    assert (*split(clock), clock.uncertain) == (30, 30, 0, "visible", ())

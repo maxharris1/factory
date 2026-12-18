@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -3585,3 +3586,58 @@ def test_start_facts_stay_out_of_records_logs_diagnosis_and_dashboard(tmp_path: 
     for name, surface in surfaces.items():
         for canary in (session, token, link, "private.invalid", path, "canary-77", text):
             assert canary not in surface, f"{canary!r} leaked into {name}"
+
+
+def test_gemini_trial_rows_replay_from_db_without_moving_legacy_figures(tmp_path):
+    attempt = "gemini-trial-" + "0123456789abcdef01234567"
+    legacy_lane = (
+        "db-lane-2", "run-2", "job-2", 0, "head", 1, '["s1"]', HEAD, OTHER_HEAD,
+        "claude-cloud", "session-2", None, "reported", 1, None, "PASS", T + 20.0, T + 140.0, T + 5.0, 3,
+    )
+    gemini_lanes = [
+        (lane, run, f"job-{run}", 0, "head", 1, '["s1"]', HEAD, OTHER_HEAD, "gemini-trial", agent_id,
+         agent_id and f"local-trial://{agent_id}", state, 1, reason, None, T + start, end, T + start - 1, None)
+        for lane, run, agent_id, state, reason, start, end in (
+            ("gemini-running", "g1", attempt, "running", None, 30.0, None),
+            ("gemini-refused", "g2", None, "gap", "trial-refused:lane-shape", 40.0, T + 41.0),
+            ("gemini-outage", "g3", None, "gap", "launch-failed:RunnerOutage", 50.0, T + 51.0),
+            ("gemini-timed-out", "g4", attempt, "timed-out", "no-result-in-time", 60.0, T + 660.0),
+        )
+    ]
+    reports = {}
+    for name, extra in (("legacy", []), ("mixed", gemini_lanes)):
+        db = tmp_path / f"{name}.db"
+        _seed_qa_db(db)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("run-2", REPO, "8", HEAD, "claude-cloud", "reported", T + 20.0),
+            )
+            for row in [legacy_lane, *extra]:
+                if row[1] != "run-2":
+                    conn.execute(
+                        "INSERT INTO qa_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (row[1], REPO, f"9{row[1]}", HEAD, "gemini-trial", "running", row[16]),
+                    )
+                conn.execute(f"INSERT INTO qa_lanes VALUES ({', '.join('?' * 20)})", row)
+        before = db.read_bytes()
+        reports[name] = build_diagnosis(
+            load_observations_from_db(db, repo=REPO, until=UNTIL), repo=REPO, since=SINCE,
+            until=SINCE + timedelta(seconds=1000), launch_spacing_seconds=30, pool_breakdown=True,
+        )
+        assert db.read_bytes() == before
+
+    legacy, mixed = (report_to_dict(reports[name]) for name in ("legacy", "mixed"))
+    assert mixed["reconciliation"]["reconciled"] is True
+    assert (mixed["reconciliation"]["lanes"], legacy["reconciliation"]["lanes"]) == (6, 2)
+    assert sorted(mixed["runners"]) == ["claude-cloud", "cursor-cloud", "gemini-trial"]
+    assert mixed["runners"]["gemini-trial"]["lanes"] == 4
+    for runner in ("claude-cloud", "cursor-cloud"):
+        assert mixed["runners"][runner] == legacy["runners"][runner]
+    for section in ("launch_spacing", "pool_breakdown"):
+        assert sorted(mixed[section]["providers"]) == ["claude-cloud", "cursor-cloud"]
+        assert mixed[section]["providers"] == legacy[section]["providers"]
+    rendered = render_text(reports["mixed"]) + json.dumps(mixed)
+    assert "gemini-trial:" in rendered
+    for private in (attempt, "0123456789abcdef01234567", "local-trial://"):
+        assert private not in rendered

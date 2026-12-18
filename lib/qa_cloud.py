@@ -169,8 +169,19 @@ class _TrialStopPending(Exception):
     pass
 
 
+_TRIAL_ATTEMPT = re.compile(rf"{re.escape(GEMINI_TRIAL_RUNNER)}-[0-9a-f]{{24}}")
+_TRIAL_CODE = re.compile(r"[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*")
+
+
+def _redact_trial(text: str) -> str:
+    return _TRIAL_ATTEMPT.sub(f"{GEMINI_TRIAL_RUNNER}-<attempt>", text)
+
+
 def _trial_failure(exc: Exception) -> str:
-    return str(exc) if isinstance(exc, LaunchFailed) else type(exc).__name__
+    code = str(exc)
+    if isinstance(exc, LaunchFailed) and len(code) <= 80 and _TRIAL_CODE.fullmatch(code):
+        return code
+    return type(exc).__name__
 
 
 def _utc(at: float) -> str:
@@ -178,7 +189,7 @@ def _utc(at: float) -> str:
 
 
 def _safe_log_detail(exc: Exception, *, max_len: int = 240) -> str:
-    return _sanitize_error_text(str(exc), max_len=max_len)
+    return _sanitize_error_text(_redact_trial(str(exc)), max_len=max_len)
 
 
 class _LogProc(Protocol):
@@ -1462,7 +1473,9 @@ def render_comment(
     if lanes:
         parts.append(
             "Lanes:\n"
-            + "\n".join(f"- lane {row.lane_no} ({row.kind}): {row.agent_url} {info}" for row, info in lanes)
+            + "\n".join(
+                f"- lane {row.lane_no} ({row.kind}): {_redact_trial(str(row.agent_url))} {info}" for row, info in lanes
+            )
         )
     parts.extend(exploration)
     if evidence_url:
@@ -1842,7 +1855,7 @@ class QaWorker:
         try:
             waiting = self._claim()
         except Exception as exc:
-            self.log(f"qa claim: {type(exc).__name__}: {exc}")
+            self.log(f"qa claim: {type(exc).__name__}: {_redact_trial(str(exc))}")
         pending: list[tuple[Job, RunPlan, list[tuple[LaneRow, _Close | None]]]] = []
         for job in self._active_jobs():
             try:
@@ -1853,7 +1866,7 @@ class QaWorker:
                 if self._job_state(job.id) == "running":
                     self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
             except Exception as exc:
-                self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
+                self.log(f"qa run {job.id}: {type(exc).__name__}: {_redact_trial(str(exc))}")
         if not pending:
             return
         closing = [row.lane_id for _, _, rows in pending for row, close in rows if close]
@@ -1871,7 +1884,7 @@ class QaWorker:
                     if self._job_state(job.id) == "running":
                         self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
                 except Exception as exc:
-                    self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
+                    self.log(f"qa run {job.id}: {type(exc).__name__}: {_redact_trial(str(exc))}")
         finally:
             with self._closing_lock:
                 for lane in closing:
