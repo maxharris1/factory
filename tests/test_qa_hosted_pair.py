@@ -22,7 +22,8 @@ from lib.qa_browser_evidence import sanitize_report
 from lib.qa_capabilities import MEASURED, UNAVAILABLE
 from lib.qa_hosted_pair import (
     NEON_INPUT_UNKNOWNS, HostedPairArms, LiveMeter, NeonRefusal, PairArm, PairRecord, assess_neon_pair,
-    claude_collector, cursor_collector, neon_profile, prepare_neon_pair, qualify_neon_attempt, teardown_refusals,
+    _load_neon_evidence, claude_collector, cursor_collector, launch_neon_pair, neon_profile, prepare_neon_pair, qualify_neon_attempt,
+    teardown_refusals,
 )
 from lib.qa_runners import AccountTarget, LaunchError
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner, claude_probe_job
@@ -1360,7 +1361,8 @@ def test_hosted_pair_doc_lists_codes():
         "stop-capability-pair-mismatch", "teardown-proof-missing", "teardown-proof-refused", "teardown-proof-stale",
         "teardown-proof-mismatch", "prepare_neon_pair", "NeonRefusal", "PreparedNeonPair", "input-unknown:<name>",
         "arm:<provider>", "ledger-dir", "meter-reader:<provider>", "payload-mismatch", "payload-unsafe",
-        "MAX_ARM_TIMEOUT_SECONDS", "POLL_SECONDS", "DEFAULT_MAX_AGE_SECONDS",
+        "MAX_ARM_TIMEOUT_SECONDS", "POLL_SECONDS", "DEFAULT_MAX_AGE_SECONDS", "launch_neon_pair", "launch-failed",
+        "operator_cancelled", "total-limit-reached",
     }
     for code in codes:
         assert f"`{code}`" in doc, code
@@ -1793,15 +1795,15 @@ def neon_prepare(local, tmp_path, neon_evidence, trial_evidence, trial_env, monk
         starts=starts, launches=launches, events=events, monkeypatch=monkeypatch,
     )
 
-    def run():
+    def run(entry=prepare_neon_pair, clock=lambda: FIXTURE_NOW, **kwargs):
         for provider, arm in case.arms.items():
             ping = arm.runner.ping
             monkeypatch.setattr(arm.runner, "ping", lambda p=provider, ping=ping: events.append(("ping", p)) or ping())
         readers = {
             p: (lambda p=p, read=read: events.append(("read", p)) or read()) for p, read in case.readers.items()
         }
-        return prepare_neon_pair(case.evidence, case.arms, repo="acme/app", meter_readers=readers,
-                                 ledger_dir=case.ledger_dir, env=case.env, clock=lambda: FIXTURE_NOW)
+        return entry(case.evidence, case.arms, repo="acme/app", meter_readers=readers,
+                     ledger_dir=case.ledger_dir, env=case.env, clock=clock, **kwargs)
 
     case.run = run
     return case
@@ -1999,3 +2001,180 @@ def test_neon_prepare_binds_fresh_authority(neon_prepare):
     case.evidence["receipts"][CLAUDE]["control"]["control_id"] = "changed"
     assert prepared.arms._target == target and prepared.arms._teardown == evidence["teardown"]
     assert prepared.payload == case.local.payload
+
+
+NEON_CAPS = {CLAUDE: "0.75", GEMINI: "0.5"}
+BROWSER_REPORT = dict(kind="browser", expected=[], observed=[],
+                      instrumentation=dict.fromkeys(REQUIRED_BROWSER_SIGNALS, MEASURED))
+
+
+def _live_neon(case):
+    case.evidence["approval"]["provider_caps"] = {p: float(cap) for p, cap in NEON_CAPS.items()}
+    case.monkeypatch.delattr(case.arms[CLAUDE].runner, "launch")
+    case.local.cli.chunks.extend([f"{_canonical(BROWSER_REPORT)}\n{_canonical(DONE)}".encode(), None])
+    gemini = case.arms[GEMINI].runner
+    case.monkeypatch.setattr(gemini, "launch", lambda lane: case.launches.append(GEMINI) or SimpleNamespace(
+        agent_id=ATTEMPT.agent_id, adopted=False))
+    case.monkeypatch.setattr(gemini, "status", lambda agent: "ended")
+    observations = SimpleNamespace(complete=True, browser=(BROWSER_REPORT,), data=())
+    case.arms[GEMINI] = replace(case.arms[GEMINI], collector=lambda runner, agent: SimpleNamespace(
+        observations=observations, attempt=ATTEMPT))
+
+
+def _launch_neon(case, stops=(), **kwargs):
+    answers = iter(stops)
+    operator = SimpleNamespace(stop_requested=lambda: next(answers, False))
+    return case.run(launch_neon_pair, operator=operator, monotonic=lambda: 0.0, sleep=lambda seconds: None, **kwargs)
+
+
+def _ledger_lines(case):
+    return [json.loads(line) for line in (case.ledger_dir / "trial-ledger.jsonl").read_text().splitlines()]
+
+
+def test_neon_pair_launch_writes_pair_tagged_record(neon_prepare):
+    case = neon_prepare
+    _live_neon(case)
+    launch, record = _launch_neon(case)
+    assert {p: d.outcome for p, d in launch.dispositions.items()} == dict.fromkeys(NEON_PAIR.providers, "returned")
+    assert launch.attempted == NEON_PAIR.providers
+    assert {line["pair"] for line in _ledger_lines(case)} == {NEON_PAIR.pair_id}
+    snapshot = TrialLedger(case.ledger_dir, pair=NEON_PAIR).snapshot()
+    assert snapshot.provider_reserved == {p: Decimal(cap) for p, cap in NEON_CAPS.items()}
+    assert snapshot.total_attempts == 2
+    reads = [p for kind, p in case.events if kind == "read"]
+    pings = [p for kind, p in case.events if kind == "ping"]
+    assert reads == list(NEON_PAIR.providers) * 3 and pings == list(NEON_PAIR.providers)
+    assert len(case.local.cli.launches) == 1 and case.launches == [GEMINI]
+
+    path = case.ledger_dir / "pair-record.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    data = json.loads(path.read_text())
+    assert path.read_text() == record.render()
+    assert data["pair"] == NEON_PAIR.pair_id
+    assert data["assignment"]["order"] == list(NEON_PAIR.providers)
+    assert data["assignment"]["lane_ids"] == dict.fromkeys(NEON_PAIR.providers, "lane")
+    assert data["stages"] == dict.fromkeys(NEON_PAIR.providers, ["reserved", "launched", "returned"])
+    assert data["browser_evidence"] == dict.fromkeys(NEON_PAIR.providers, "verified")
+    assert data["routing_authority"] == data["launch_authority"] == "none"
+
+
+LAUNCH_REFUSALS = (
+    "drop-teardown", "drop-approval", "no-gemini-reader", "clean-pair-evidence", "foreign-approval", "changed-target",
+    "claude-profile", "teardown-outlives-claude-window", "teardown-runtime", "meter-stale-gemini",
+    "gemini-shutdown-unknown",
+)
+
+
+@pytest.mark.parametrize("edit,code", [c[1:3] for c in NEON_PREPARE_REFUSALS if c[0] in LAUNCH_REFUSALS],
+                         ids=[c[0] for c in NEON_PREPARE_REFUSALS if c[0] in LAUNCH_REFUSALS])
+def test_neon_pair_launch_refuses_before_any_call(neon_prepare, edit, code):
+    case = neon_prepare
+    edit(case)
+    with pytest.raises(NeonRefusal) as refused:
+        _launch_neon(case)
+    assert code in refused.value.reasons
+    assert not (case.ledger_dir / "trial-ledger.jsonl").exists()
+    assert not (case.ledger_dir / "pair-record.json").exists()
+    assert not case.launches and not case.starts and not case.local.cli.launches
+    assert not list((case.tmp / "attempts").iterdir())
+
+
+def test_neon_pair_rejects_third_launch_and_foreign_authority(neon_prepare):
+    case = neon_prepare
+    _live_neon(case)
+    _launch_neon(case)
+    ledger_bytes = (case.ledger_dir / "trial-ledger.jsonl").read_bytes()
+    case.events.clear()
+    with pytest.raises(NeonRefusal) as refused:
+        _launch_neon(case)
+    assert refused.value.reasons == ("ledger-used",) and case.events == []
+
+    ledger = TrialLedger(case.ledger_dir, pair=NEON_PAIR)
+    auth = _load_neon_evidence(case.evidence)[1]
+    meter = LiveMeter(case.readers, pair=NEON_PAIR, clock=lambda: FIXTURE_NOW)
+    third = {p: ledger.launch(auth, FakeLauncher(), provider=p, worst_case_cost=Decimal("0.01"), meter_probe=meter)
+             for p in NEON_PAIR.providers}
+    for decision in third.values():
+        assert not decision.allowed
+        assert {"provider-limit-reached", "total-limit-reached"} <= set(decision.reasons)
+    assert len(case.local.cli.launches) == 1 and case.launches == [GEMINI]
+
+    fresh = case.tmp / "fresh-ledger"
+    case.ledger_dir = fresh
+    case.evidence = case.clean
+    with pytest.raises(NeonRefusal) as refused:
+        _launch_neon(case)
+    assert "evidence-invalid:opt_in" in refused.value.reasons and not fresh.exists()
+    assert (case.tmp / "ledger" / "trial-ledger.jsonl").read_bytes() == ledger_bytes
+
+
+def _tracking_readers(case, now, *, stale_gemini=False, advance_to=None):
+    calls = dict.fromkeys(NEON_PAIR.providers, 0)
+
+    def reader(provider):
+        def read():
+            calls[provider] += 1
+            if calls[provider] == 3 and provider == CLAUDE and advance_to is not None:
+                now[0] = advance_to
+            observed = now[0] - 301 if stale_gemini and provider == GEMINI and calls[provider] == 3 else now[0]
+            return replace(FRESH, observed_at=observed), NEON_READERS[provider]()[1]
+        return read
+
+    case.readers = {p: reader(p) for p in NEON_PAIR.providers}
+
+
+STOPS_BETWEEN_ARMS = {
+    "meter-stale-after-claude": (dict(stale_gemini=True), (), ["not_launched"], ("preflight-not-allowed",)),
+    "operator-stop-after-claude": ({}, (False, False, True), ["not_launched"], ("operator_cancelled",)),
+    "proof-stale-at-boundary": (dict(advance_to=FIXTURE_NOW + DEFAULT_MAX_AGE_SECONDS), (),
+                                ["reserved", "failed_start"], ("launch-failed",)),
+}
+
+
+@pytest.mark.parametrize("variant", STOPS_BETWEEN_ARMS)
+def test_neon_pair_stops_between_arms(neon_prepare, variant):
+    readers, stops, gemini_stages, gemini_reasons = STOPS_BETWEEN_ARMS[variant]
+    case = neon_prepare
+    _live_neon(case)
+    now = [FIXTURE_NOW]
+    _tracking_readers(case, now, **readers)
+    launch, record = _launch_neon(case, stops, clock=lambda: now[0])
+    assert case.launches == [] and len(case.local.cli.launches) == 1
+    assert list(record.stages) == list(NEON_PAIR.providers)
+    assert record.stages == {CLAUDE: ["reserved", "launched", "returned"], GEMINI: gemini_stages}
+    assert launch.dispositions[GEMINI].reasons == gemini_reasons
+    assert json.loads((case.ledger_dir / "pair-record.json").read_text())["pair"] == NEON_PAIR.pair_id
+
+
+def test_original_pair_unchanged_by_neon(neon_prepare, tmp_path):
+    case = neon_prepare
+    _live_neon(case)
+    _launch_neon(case)
+    neon_ledger = case.ledger_dir / "trial-ledger.jsonl"
+    before = neon_ledger.read_bytes()
+
+    clean = FakeLauncher()
+    refused = TrialLedger(case.ledger_dir).launch(good_auth(), clean, provider=CLAUDE, worst_case_cost=COST)
+    assert (refused.allowed, refused.reasons) == (False, ("ledger-integrity-uncertain",))
+    assert "record-pair-mismatch" in TrialLedger(case.ledger_dir).snapshot().integrity_reasons
+    prepared = preflight.prepare(case.clean, now=FIXTURE_NOW, env=case.env, ledger_dir=case.ledger_dir)
+    stopper = SimpleNamespace(calls=[])
+    stopper.launch = stopper.request_stop = stopper.confirm_stopped = lambda *args: stopper.calls.append(args)
+    launch = preflight.launch_pair(
+        prepared, case.clean, now=FIXTURE_NOW, env=case.env, launcher=stopper,
+        operator=SimpleNamespace(stop_requested=lambda: False), ledger_dir=case.ledger_dir,
+    )
+    assert launch.attempted == () and not stopper.calls and not clean.calls
+    assert {d.outcome for d in launch.dispositions.values()} == {"not_launched"}
+    assert launch.dispositions[CLAUDE].reasons == ("ledger-integrity-uncertain",)
+    assert neon_ledger.read_bytes() == before
+
+    neon_auth = _load_neon_evidence(case.evidence)[1]
+    for ledger, auth, pair in ((TrialLedger(tmp_path / "neon-fresh", pair=NEON_PAIR), good_auth(), NEON_PAIR),
+                               (TrialLedger(tmp_path / "clean-fresh"), neon_auth, CLEAN_PAIR)):
+        decision = ledger.launch(auth, clean, provider=CLAUDE, worst_case_cost=COST)
+        assert (decision.allowed, decision.reasons) == (False, ("preflight-not-allowed",))
+        assert not ledger.snapshot().reservations
+        assert validate_preflight(auth, pair=pair).reasons == (
+            "opt-in-pair-mismatch", "approval-pair-mismatch", "stop-capability-pair-mismatch")
+    assert not clean.calls
