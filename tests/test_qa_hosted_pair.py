@@ -31,18 +31,22 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
 )
 from lib.qa_trial_limits import (
-    CLEAN_PAIR, NEON_PAIR, MeterObservation, PairBudgetApproval, PairOptIn, PairStopCapability, StopReason,
-    TrialLedger, TrialPair, TrialTarget, safe_summary, validate_preflight,
+    CLEAN_PAIR, MAX_ARM_TIMEOUT_SECONDS, NEON_PAIR, MeterObservation, PairBudgetApproval, PairOptIn,
+    PairStopCapability, StopReason, TrialLedger, TrialPair, TrialTarget, safe_summary, validate_preflight,
 )
 from lib.qa_trial_profiles import ProfileRequest, bind_profile, claude_capabilities, cursor_capabilities
 from lib.qa_trial_profiles import ALIAS, PIN, environment_fingerprint, lane_for
-from lib.qa_trial_readiness import REQUIRED_BROWSER_SIGNALS, _PRIVATE_PATH, _UNGROUPED_HEX, blinded_arm_payload
+from lib.qa_trial_readiness import (
+    DEFAULT_MAX_AGE_SECONDS, REQUIRED_BROWSER_SIGNALS, _PRIVATE_PATH, _UNGROUPED_HEX, blinded_arm_payload,
+)
 from lib.redact import redact
 from lib.usage_readings import CURSOR_UNOFFICIAL, LIVE, SOURCES, Reading
 from scripts import qa_gemini_stop_check as stop_check
 from scripts import qa_hosted_pair as hosted
 from scripts import qa_trial_preflight as preflight
-from scripts.qa_trial_preflight import INPUT_UNKNOWNS, ArmDisposition, ArmObservation, PairLaunch, _canonical
+from scripts.qa_trial_preflight import (
+    INPUT_UNKNOWNS, POLL_SECONDS, ArmDisposition, ArmObservation, PairLaunch, _canonical,
+)
 from scripts.qa_trial_preflight import _load_evidence
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 from tests.test_qa_observations import _qa
@@ -1356,9 +1360,11 @@ def test_hosted_pair_doc_lists_codes():
         "stop-capability-pair-mismatch", "teardown-proof-missing", "teardown-proof-refused", "teardown-proof-stale",
         "teardown-proof-mismatch", "prepare_neon_pair", "NeonRefusal", "PreparedNeonPair", "input-unknown:<name>",
         "arm:<provider>", "ledger-dir", "meter-reader:<provider>", "payload-mismatch", "payload-unsafe",
+        "MAX_ARM_TIMEOUT_SECONDS", "POLL_SECONDS", "DEFAULT_MAX_AGE_SECONDS",
     }
     for code in codes:
         assert f"`{code}`" in doc, code
+    assert "\n| `pair` |" in doc
     neon = doc.split("## Gemini versus Claude assessment", 1)[1].split("\n## ", 1)[0]
     bullets = " ".join(neon.split("\n  ")).splitlines()
     binding = {"pair", "revision", "manifest_digest", "confirmed_providers"}
@@ -1391,6 +1397,41 @@ def _gemini_arm(tmp_path, *, runner=None, bound=None, collector=None):
 def _neon(local, gemini, readiness=NEON_READY, **kwargs):
     return HostedPairArms({CLAUDE: local.arms[CLAUDE], GEMINI: gemini}, target=TARGET, readiness=readiness,
                           repo="acme/app", pair=NEON_PAIR, **kwargs)
+
+
+CLEAN_FAILED_START_RECORD = (
+    '{"assignment":{"lane_ids":{"claude-cloud":"lane","cursor-cloud":"lane"},"order":["claude-cloud","cursor-cloud"],'
+    '"payload_digest":"aaaaaaaaaaaaaaaa:aaaaaaaaaaaaaaaa:aaaaaaaaaaaaaaaa:aaaaaaaaaaaaaaaa"},'
+    '"browser_evidence":{"claude-cloud":"not_observed","cursor-cloud":"not_observed"},"launch_authority":"none",'
+    '"reasons":{"claude-cloud":["launch-failed"],"cursor-cloud":["pair-stopped"]},"routing_authority":"none",'
+    '"served_profile":{"claude-cloud":null,"cursor-cloud":null},'
+    '"shutdown":{"escalation_required":false,"stop_confirmed":{"claude-cloud":null,"cursor-cloud":null},'
+    '"terminal_confirmed":{"claude-cloud":null,"cursor-cloud":null},"unconfirmed_stop_count":null},"spend":null,'
+    '"stages":{"claude-cloud":["reserved","failed_start"],"cursor-cloud":["not_launched"]}}'
+)
+
+
+def test_pair_record_tags_only_the_neon_pair(local, tmp_path):
+    def render(arms, providers):
+        first, second = providers
+        dispositions = {
+            first: ArmDisposition("failed_start", ("launch-failed",)),
+            second: ArmDisposition("not_launched", ("pair-stopped",)),
+        }
+        launch = PairLaunch((first,), dispositions)
+        return PairRecord.of(launch, arms, payload_digest="a" * 64, terminal=arms.confirm_terminal()).render()
+
+    neon = json.loads(render(_neon(local, _gemini_arm(tmp_path)), NEON_PAIR.providers))
+    assert neon["pair"] == "claude-gemini-neon-clean-v1"
+    assert neon["assignment"]["order"] == [CLAUDE, GEMINI]
+    keyed = [neon["assignment"]["lane_ids"], neon["shutdown"]["stop_confirmed"],
+             *(neon[name] for name in ("served_profile", "stages", "browser_evidence", "reasons"))]
+    assert all(list(mapping) == [CLAUDE, GEMINI] for mapping in keyed)
+    assert neon["stages"] == {CLAUDE: ["reserved", "failed_start"], GEMINI: ["not_launched"]}
+
+    clean = render(local.pair, PROVIDERS)
+    assert '"pair"' not in clean
+    assert clean == CLEAN_FAILED_START_RECORD
 
 
 def test_neon_pair_slot_rejects_cursor_runner_with_gemini_model(local, tmp_path):
@@ -1833,6 +1874,7 @@ def _raising_claude_ping(case):
     case.monkeypatch.setattr(case.arms[CLAUDE].runner, "ping", ping)
 
 
+LAUNCH_FRESH = DEFAULT_MAX_AGE_SECONDS - MAX_ARM_TIMEOUT_SECONDS - POLL_SECONDS
 NEON_PREPARE_REFUSALS = [
     *((f"drop-{name}", _evidence(_drop(name)), f"input-unknown:{name.replace('_', '-')}", "static")
       for name in ("target", "opt_in", "approval", "meter", "stop_capability", "teardown")),
@@ -1873,6 +1915,9 @@ NEON_PREPARE_REFUSALS = [
      "teardown-proof-refused", "static"),
     ("teardown-stale", _evidence(_set("teardown", "recorded_at", value=FIXTURE_NOW - 3601)),
      "teardown-proof-stale", "static"),
+    ("teardown-outlives-claude-window",
+     _evidence(_set("teardown", "recorded_at", value=FIXTURE_NOW - LAUNCH_FRESH - 1)),
+     "teardown-proof-stale", "static"),
     ("teardown-runtime", _proof_edit(_nested("runtime", digest="sha256:" + "0" * 64)), "teardown-proof-mismatch",
      "static"),
     ("teardown-profile", _proof_edit(_nested("profile", digest="sha256:" + "0" * 64)), "teardown-proof-mismatch",
@@ -1911,6 +1956,20 @@ def test_neon_prepare_refuses_before_any_call(neon_prepare, edit, code, stage):
         assert case.events and not pings
     else:
         assert [p for _, p in pings] == list(NEON_PAIR.providers)
+
+
+def test_neon_teardown_window_edge(neon_prepare):
+    case = neon_prepare
+    case.evidence["teardown"]["recorded_at"] = FIXTURE_NOW - LAUNCH_FRESH
+    assert case.run().arms._teardown["recorded_at"] == FIXTURE_NOW - 1770
+
+    case.evidence["teardown"]["recorded_at"] = FIXTURE_NOW - MAX_ARM_TIMEOUT_SECONDS
+    case.events.clear()
+    with pytest.raises(NeonRefusal) as refused:
+        case.run()
+    assert refused.value.reasons == ("teardown-proof-stale",) and case.events == []
+    assessed = assess_neon_pair(case.evidence, now=FIXTURE_NOW, env=case.env)
+    assert (assessed.decision, assessed.reasons) == ("go", ())
 
 
 def test_neon_prepare_binds_fresh_authority(neon_prepare):

@@ -110,6 +110,7 @@ holds no agent ID, path, environment name or payload.
 | `spend` | The reserved worst case per provider and in total; `measured` stays `unknown` |
 | `shutdown` | See below |
 | `reasons` | Each arm's reason codes |
+| `pair` | `claude-gemini-neon-clean-v1` on a Gemini versus Claude record. A Claude versus Cursor record has no `pair` key. Every other field lists the record's own pair's providers |
 | `routing_authority` | Always `none` |
 | `launch_authority` | Always `none` |
 
@@ -228,7 +229,11 @@ It checks in this order and stops at the first stage that refuses:
    `binding-mismatch:environment`, and a Gemini workspace at another revision
    refuses as `binding-mismatch:target`.
 7. Teardown. The proof must match the Gemini runtime and the lane that would
-   launch, or it refuses with a `teardown-proof-*` code.
+   launch, or it refuses with a `teardown-proof-*` code. It must also stay
+   fresh until Gemini's latest start, `MAX_ARM_TIMEOUT_SECONDS` plus
+   `POLL_SECONDS` after preparation, or it refuses as
+   `teardown-proof-stale`. `assess_neon_pair` keeps the full
+   `DEFAULT_MAX_AGE_SECONDS` limit offline.
 8. Meter. Claude and Gemini readings must both be live, or it refuses as
    `meter-not-live`.
 9. Stop. Each runner's `ping` must answer, or it refuses as
