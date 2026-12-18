@@ -531,7 +531,6 @@ def load_snapshots(documents: Iterable[object], project: str) -> Snapshots:
 
 
 def load_outcomes(document: object, project: str) -> Ledger:
-    """Decode the separately held outcome ledger: one row per attempt with its kind, times and PR."""
     outcomes: dict[StageKey, HeldOutcome] = {}
     prs: dict[StageKey, str] = {}
     try:
@@ -553,7 +552,6 @@ def load_outcomes(document: object, project: str) -> Ledger:
 def frozen_report(
     spec: ReplaySpec, snapshots: Snapshots, ledger: Ledger, source: Source, min_prs: int = MIN_PRS,
 ) -> dict[str, object]:
-    """Replay both rules on the snapshot ticks, reconcile with the held outcomes and apply the promotion bar."""
     result = replay(spec, snapshots.observations, snapshots.roles, snapshots.ticks)
     reconciled = reconcile([result], ledger.outcomes)
     return {
