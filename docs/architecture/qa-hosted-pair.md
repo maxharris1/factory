@@ -231,13 +231,15 @@ It checks in this order and stops at the first stage that refuses:
 7. Teardown. The proof must match the Gemini runtime and the lane that would
    launch, or it refuses with a `teardown-proof-*` code. It must also stay
    fresh until Gemini's latest start, `MAX_ARM_TIMEOUT_SECONDS` plus
-   `POLL_SECONDS` after preparation, or it refuses as
+   `POLL_SECONDS` after preparation starts, or it refuses as
    `teardown-proof-stale`. `assess_neon_pair` keeps the full
    `DEFAULT_MAX_AGE_SECONDS` limit offline.
 8. Meter. Claude and Gemini readings must both be live, or it refuses as
    `meter-not-live`.
 9. Stop. Each runner's `ping` must answer, or it refuses as
    `stop-capability-unreachable:<provider>`.
+10. Runway. Stage 7's window is checked again on a fresh clock read, so meter
+    reads and pings that use up the window refuse as `teardown-proof-stale`.
 
 Stages 1 to 7 read no meter and ping no runner. Stage 8 pings no runner.
 Preparation never opens a ledger, writes a file or launches a runner. Only
@@ -254,6 +256,9 @@ There is no command for it.
 It then runs Claude and then Gemini on a ledger tagged
 `claude-gemini-neon-clean-v1`:
 
+- Before it opens the ledger, it checks stage 10's window again on a fresh
+  clock read. A delay after preparation that used up the window raises
+  `NeonRefusal` with `teardown-proof-stale`, and neither arm starts.
 - Each reservation uses that arm's cap from the Neon approval. The ledger
   re-checks the Neon authorization and reads both meters again before each
   reservation. It allows one attempt per provider and two in total, so a third
