@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import suppress
 from dataclasses import asdict, fields as dataclass_fields, replace
 from decimal import Decimal
 from pathlib import Path
@@ -18,14 +19,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from lib import qa_fixture_db
 from lib.qa_browser_evidence import sanitize_report
 from lib.qa_capabilities import MEASURED, UNAVAILABLE
 from lib.qa_hosted_pair import (
     NEON_INPUT_UNKNOWNS, HostedPairArms, LiveMeter, NeonRefusal, PairArm, PairRecord, assess_neon_pair,
-    _launch_prepared, _load_neon_evidence, claude_collector, cursor_collector, launch_neon_pair, neon_profile, prepare_neon_pair, qualify_neon_attempt,
-    teardown_refusals,
+    _launch_prepared, _load_neon_evidence, claude_collector, cursor_collector, gemini_collector, launch_neon_pair,
+    neon_profile, prepare_neon_pair, qualify_neon_attempt, teardown_refusals,
 )
-from lib.qa_runners import AccountTarget, LaunchError
+from lib.qa_runners import AccountTarget, LaunchError, gemini_trial
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner, claude_probe_job
 from lib.qa_runners.cursor_cloud import OBSERVATION_PREFIX, CursorCloudRunner, cursor_probe_job
 from lib.qa_runners.gemini_trial import (
@@ -42,7 +44,7 @@ from lib.qa_trial_readiness import (
 )
 from lib.redact import redact
 from lib.usage_readings import CURSOR_UNOFFICIAL, LIVE, SOURCES, Reading
-from scripts import qa_gemini_stop_check as stop_check
+from scripts import qa_dashboard_reset, qa_gemini_stop_check as stop_check
 from scripts import qa_hosted_pair as hosted
 from scripts import qa_trial_preflight as preflight
 from scripts.qa_trial_preflight import (
@@ -50,6 +52,9 @@ from scripts.qa_trial_preflight import (
 )
 from scripts.qa_trial_preflight import _load_evidence
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
+from tests.test_qa_gemini_trial import (
+    _chmod_tree, _make_readonly_checkout, _wait_for, _write_browser, _write_stand_in_client,
+)
 from tests.test_qa_observations import _qa
 from tests.test_qa_trial_limits import FakeLauncher, good_auth
 from tests.test_qa_trial_preflight import AUDIT_WRAPPER, _snapshot
@@ -2266,3 +2271,240 @@ def test_original_pair_unchanged_by_neon(neon_prepare, tmp_path):
         assert validate_preflight(auth, pair=pair).reasons == (
             "opt-in-pair-mismatch", "approval-pair-mismatch", "stop-capability-pair-mismatch")
     assert not clean.calls
+
+
+NEON_SCENARIOS = {
+    "success": ("stream", "", ("returned", ()), ("returned", ())),
+    "timeout-claude": ("endless", "", ("timeout", ("timeout_exceeded",)), ("not_launched", ("pair-stopped",))),
+    "timeout-gemini": ("stream", "sleep", ("returned", ()), ("timeout", ("timeout_exceeded",))),
+    "collector-loss-claude": ("raises", "", ("collection_fault", ("observation-failed",)),
+                              ("not_launched", ("pair-stopped",))),
+    "collector-loss-gemini": ("stream", "reused-out", ("returned", ()), ("collection_fault", ("observation-failed",))),
+    "budget-exhaustion-claude": ("stream", "", ("not_launched", ("preflight-not-allowed",)),
+                                 ("not_launched", ("pair-stopped",))),
+    "budget-exhaustion-gemini": ("stream", "", ("returned", ()), ("not_launched", ("preflight-not-allowed",))),
+}
+ANSWER = "expected-answer-ticket-4-defect"
+
+
+@pytest.fixture
+def neon_live(local, tmp_path, neon_evidence, trial_env, monkeypatch):
+    for provider, receipt in neon_evidence["receipts"].items():
+        for name in ("workspace_root", "datastore_root", "evidence_root"):
+            receipt["paths"][name] = str(tmp_path / "receipts" / provider / name)
+    neon_evidence["approval"]["provider_caps"] = {p: float(cap) for p, cap in NEON_CAPS.items()}
+    monkeypatch.setattr(local.arms[CLAUDE].runner, "ping", lambda: "2.1.0")
+    cleanup = []
+    (tmp_path / "repo").mkdir()
+    checkout, head = _make_readonly_checkout(tmp_path / "repo", cleanup)
+    real = gemini_trial._checkout_immutable
+    monkeypatch.setattr(gemini_trial, "_checkout_immutable", lambda c, r: r == TARGET.revision and real(c, head))
+    fixture_env = {"HOME": str(tmp_path / "fixture-home")}
+    handle = qa_dashboard_reset.seed(tmp_path / "fixture-lane", "dashboard", "run-1", fixture_env)
+    answer_key = tmp_path / "answer-key.json"
+    answer_key.write_text(json.dumps({"answer": ANSWER}) + "\n")
+    out = tmp_path / "client-out"
+    out.mkdir()
+    case = SimpleNamespace(
+        tmp=tmp_path, local=local, evidence=neon_evidence, env=trial_env, checkout=checkout, handle=handle,
+        fixture_env=fixture_env, answer_key=answer_key, record=out / "record.json", launches=out / "launches",
+        resets=[], plant=False, transports=[], out_dir=tmp_path / "gemini-out", ledger_dir=tmp_path / "ledger",
+        monkeypatch=monkeypatch,
+    )
+
+    def reset_fixture():
+        case.resets.append(1)
+        qa_dashboard_reset.reset(handle, fixture_env)
+        if case.plant:
+            evidence_dir = tmp_path / "gemini" / "evidence"
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            (evidence_dir / "key.json").write_bytes(answer_key.read_bytes())
+
+    def build(*, client_mode="", outside=()):
+        obs = f"{_canonical(BROWSER_REPORT)}\n{_canonical(DONE)}\n".encode()
+        client = _write_stand_in_client(out / "stand-in-agy", case.record, extra_code=(
+            "import sqlite3, time\n"
+            f"with open({str(case.launches)!r}, 'a') as f: f.write('x')\n"
+            f"db = sqlite3.connect('file:' + {str(handle.db)!r} + '?mode=ro', uri=True)\n"
+            "record['title'] = db.execute('SELECT title FROM feeder_items WHERE repo = ? AND issue = ?', "
+            f"({qa_dashboard_reset._lane().REPO.lower()!r}, '4')).fetchone()[0]\n"
+            "db.close()\n"
+            "record['pgid'] = os.getpgid(0)\n"
+            f"Path({str(case.record)!r} + '.tmp').write_text(json.dumps(record))\n"
+            f"os.replace({str(case.record)!r} + '.tmp', {str(case.record)!r})\n"
+            f"(Path(os.environ['QA_EVIDENCE_DIR']) / 'observations.jsonl').write_bytes({obs!r})\n"
+            f"time.sleep(60 if {client_mode == 'sleep'!r} else 0)\n"
+        ))
+        workspace = TrialWorkspace(
+            tmp_path / "gemini", checkout, TARGET.revision, client, _write_browser(out / "browser"),
+            reset_fixture=reset_fixture, outside=tuple(outside), origin="http://127.0.0.1:8787/",
+        )
+        transport = LocalProcessTransport()
+        case.transports.append(transport)
+        runner = GeminiTrialRunner(workspace, transport, tmp_path / "attempts", environ=trial_env)
+        if client_mode == "reused-out":
+            case.out_dir.mkdir()
+            (case.out_dir / "earlier.json").write_text("{}")
+        collector = gemini_collector(_qa(), run_id="run-neon", lane_no=1, out_dir=case.out_dir)
+        case.gemini = PairArm(runner, None, None, neon_profile(GEMINI_ENV), GEMINI_ENV, tmp_path / "gemini", "lane",
+                              collector)
+        case.evidence["teardown"] = _neon_proof(runner)
+
+    def run(*, claude_reader="stream", step=1.0, readers=None):
+        stream = iter([f"{_canonical(BROWSER_REPORT)}\n{_canonical(DONE)}".encode(), None])
+
+        def read():
+            if claude_reader == "raises":
+                raise OSError("stream lost")
+            return b"" if claude_reader == "endless" else next(stream)
+
+        job = claude_probe_job(_qa(), "lane", "run", browser=True)
+        arms = {CLAUDE: replace(local.arms[CLAUDE], collector=claude_collector(job, _qa(), lambda agent: read)),
+                GEMINI: case.gemini}
+        meter_readers = {p: _neon_reader(p) for p in NEON_PAIR.providers} | (readers or {})
+        now = [0.0]
+
+        def sleep(seconds):
+            if case.launches.exists():
+                _wait_for(case.record.exists)
+            now[0] += step
+            time.sleep(0.02)
+
+        return launch_neon_pair(
+            case.evidence, arms, repo="acme/app", meter_readers=meter_readers,
+            ledger_dir=case.ledger_dir, env=trial_env, operator=SimpleNamespace(stop_requested=lambda: False),
+            clock=lambda: FIXTURE_NOW, monotonic=lambda: now[0], sleep=sleep,
+        )
+
+    case.build, case.run = build, run
+    try:
+        yield case
+    finally:
+        for transport in case.transports:
+            for _, proc in transport._procs.values():
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        for path in cleanup:
+            _chmod_tree(path, writable=True)
+
+
+def _exhausting_reader(provider, exhausted_on):
+    calls = []
+
+    def read():
+        calls.append(1)
+        used = 1 if len(calls) == exhausted_on else 0.5
+        return replace(FRESH, observed_at=FIXTURE_NOW, used=used), NEON_READERS[provider]()[1]
+    return read
+
+
+def _dirty_ticket(case):
+    with qa_fixture_db.open_readwrite(case.handle, env=case.fixture_env) as conn, conn:
+        conn.execute("UPDATE feeder_items SET title = 'dirty-from-earlier-arm' WHERE issue = '4'")
+
+
+@pytest.mark.parametrize("scenario", NEON_SCENARIOS)
+def test_neon_pair_clean_control(neon_live, scenario):
+    case = neon_live
+    claude_reader, client_mode, claude_expected, gemini_expected = NEON_SCENARIOS[scenario]
+    case.build(client_mode=client_mode)
+    _dirty_ticket(case)
+    exhausted = {"budget-exhaustion-claude": (CLAUDE, 2), "budget-exhaustion-gemini": (GEMINI, 3)}.get(scenario)
+    readers = {exhausted[0]: _exhausting_reader(*exhausted)} if exhausted else {}
+    step = 30.0 if scenario.startswith("timeout") else 1.0
+    launch, record = case.run(claude_reader=claude_reader, step=step, readers=readers)
+
+    expected = {CLAUDE: claude_expected, GEMINI: gemini_expected}
+    assert {p: (d.outcome, d.reasons) for p, d in launch.dispositions.items()} == expected
+    launched = {p for p, (outcome, _) in expected.items() if outcome not in ("not_launched", "failed_start")}
+    assert record.stages == {
+        p: ["reserved", "launched", outcome] if p in launched else [outcome] for p, (outcome, _) in expected.items()
+    }
+    gemini_started = GEMINI in launched
+
+    lines = _ledger_lines(case)
+    assert {line["pair"] for line in lines} == {NEON_PAIR.pair_id}
+    assert {line["provider"] for line in lines if line["event"] in ("reserve", "launched")} == launched
+    observed = {p for p, (outcome, _) in expected.items() if outcome in ("returned", "timeout")}
+    assert observed <= {p for p, timing in launch.timing.items() if isinstance(timing, float)} <= launched
+
+    payload = blinded_arm_payload(live_receipt(CLAUDE))
+    assert blinded_arm_payload(live_receipt(GEMINI)) == payload
+    briefs = [argv[argv.index("--cloud") + 1] for argv in case.local.cli.launches]
+    assert len(briefs) == int(CLAUDE in launched)
+    for brief in briefs:
+        assert brief.split("\n", 1)[1] == _canonical(payload)
+    client = json.loads(case.record.read_text()) if case.record.exists() else None
+    assert (case.launches.read_text() if case.launches.exists() else "") == ("x" if gemini_started else "")
+    assert case.resets == [1] * gemini_started
+    if gemini_started:
+        assert [client["stdin"]] == briefs
+        assert client["title"] == qa_dashboard_reset._lane().TITLES["4"]
+        assert client["home_entries"] == []
+        assert Path(client["cwd"]).resolve() == case.checkout.resolve()
+        with pytest.raises(ProcessLookupError):
+            os.killpg(client["pgid"], 0)
+        arm_id = next(line["arm_id"] for line in lines if line.get("arm_id") and line["provider"] == GEMINI)
+        assert case.gemini.runner.collect_result(arm_id).state == "torn-down"
+    else:
+        assert client is None and not list((case.tmp / "attempts").iterdir())
+    assert not (case.tmp / "gemini").exists()
+
+    returned = {p for p, (outcome, _) in expected.items() if outcome == "returned"}
+    assert {p for p, state in record.browser_evidence.items() if state == "verified"} == returned
+    if GEMINI in returned:
+        stream = f"{_canonical(BROWSER_REPORT)}\n{_canonical(DONE)}\n".encode()
+        assert (case.out_dir / "observations.jsonl").read_bytes() == stream
+    assert {p for p, served in record.served_profile.items() if served is not None} == returned
+    if CLAUDE in returned:
+        assert record.served_profile[CLAUDE]["platform_attributed"] is True
+    if GEMINI in returned:
+        assert record.served_profile[GEMINI]["model"] == NEON_LOW
+        assert record.served_profile[GEMINI]["model_attributed"] is True
+
+    stopped = any(outcome != "returned" for outcome, _ in expected.values())
+    assert record.shutdown["stop_confirmed"] == {
+        p: True if stopped and p in launched else None for p in NEON_PAIR.providers
+    }
+    assert False not in record.shutdown["terminal_confirmed"].values()
+    assert record.shutdown["escalation_required"] is False
+    assert record.shutdown["unconfirmed_stop_count"] == 0
+
+
+@pytest.mark.parametrize("variant", ["outside", "planted"])
+def test_neon_arms_never_see_peer_state_or_expected_answers(neon_live, variant):
+    case = neon_live
+    claude_root = case.local.arms[CLAUDE].work_root
+    case.build(outside=(case.answer_key, claude_root))
+    case.plant = variant == "planted"
+    runner, refusals = case.gemini.runner, []
+
+    def launch_recording_refusal(lane, launch=runner.launch):
+        try:
+            return launch(lane)
+        except LaunchError as error:
+            refusals.append(str(error))
+            raise
+    case.monkeypatch.setattr(runner, "launch", launch_recording_refusal)
+    launch, record = case.run()
+    [claude_argv] = case.local.cli.launches
+    claude_brief = claude_argv[claude_argv.index("--cloud") + 1]
+    gemini_ids = [line["arm_id"] for line in _ledger_lines(case) if line.get("arm_id") and line["provider"] == GEMINI]
+    for leak in (ANSWER, str(case.tmp / "gemini"), NEON_LOW, GEMINI_ENV, *gemini_ids):
+        assert leak not in claude_brief
+
+    if variant == "planted":
+        assert record.stages[GEMINI] == ["reserved", "failed_start"]
+        assert launch.dispositions[GEMINI].reasons == ("launch-failed",)
+        assert refusals == ["blinding-violation"]
+        assert not case.launches.exists() and not case.record.exists()
+        assert record.shutdown["stop_confirmed"] == {CLAUDE: True, GEMINI: None}
+        assert record.shutdown["escalation_required"] is False
+        return
+    assert record.stages == dict.fromkeys(NEON_PAIR.providers, ["reserved", "launched", "returned"])
+    assert refusals == []
+    client = json.loads(case.record.read_text())
+    seen = json.dumps([client["argv"], client["env"], client["stdin"], client["home_entries"]])
+    for leak in (ANSWER, str(case.answer_key), str(claude_root), "session_trial", PINS[CLAUDE], MACHINE):
+        assert leak not in seen
