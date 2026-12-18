@@ -1,18 +1,21 @@
 import json
 import re
+import sqlite3
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from lib import account_doctor, lane_limit, usage_readings
-from lib.dispatch.jobs import QUEUE_DECISION_CHANGES
+from lib.dispatch.jobs import QUEUE_DECISION_CHANGES, JobsMixin
+from lib.dispatcher import Dispatcher
 from lib.factory_md import FactoryRouting
 from lib.machines_yml import Account, Device, MachinesConfig
 from lib.queue import JobRequest, _job
 from lib.role_router import KNOWN_HARNESSES, Candidate, RoutingConfig, family_for
 from tests.test_dispatcher import (
     CIResult,
+    FakeGrokDelivery,
     FakeReviewActions,
     TRUSTED_LOGINS,
     comment,
@@ -189,6 +192,7 @@ def test_reconcile_claim_wins_before_swap(rig, monkeypatch, already_running):
     dispatcher.reconcile_jobs()
     assert [(row.id, row.state) for row in jobs(queue)] == [(original.id, "running")]
     assert cancellations(queue) == []
+    assert decisions(queue, original.id) == []
 
 
 def test_reconcile_swap_rolls_back_on_insert_failure(rig, monkeypatch):
@@ -209,6 +213,14 @@ def test_reconcile_swap_rolls_back_on_insert_failure(rig, monkeypatch):
     dispatcher.reconcile_jobs()
     assert len(jobs(queue)) == 2
     assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
+    assert [(event, detail.split()[0]) for event, _, detail in decisions(queue, original.id)] == [
+        ("queue-decision", "reroute"),
+    ]
+    dispatcher.reconcile_jobs()
+    restart(dispatcher, queue).reconcile_jobs()
+    assert len(jobs(queue)) == 2
+    assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
+    assert len(decisions(queue, original.id)) == 1
 
 
 def test_reconcile_second_hop_does_not_revisit_ancestor(rig, monkeypatch):
@@ -292,6 +304,7 @@ def test_unrouted_loaded_factory_does_not_swap(rig, case):
     else:
         assert [(row.id, row.state) for row in jobs(queue)] == [(original.id, "queued")]
         assert cancellations(queue) == []
+        assert decisions(queue, original.id) == []
 
 
 def test_reconcile_existing_dedupe_collision_keeps_source(rig):
@@ -307,6 +320,7 @@ def test_reconcile_existing_dedupe_collision_keeps_source(rig):
         (original.id, "queued"), (collision.id, "queued"),
     ]
     assert cancellations(queue) == []
+    assert decisions(queue, original.id) == []
 
 
 @pytest.mark.parametrize("chain", ["missing", "invalid", "cyclic"])
@@ -329,6 +343,7 @@ def test_reconcile_uncertain_ancestry_stays_queued(rig, chain):
     dispatcher.reconcile_jobs()
     assert jobs(queue) == before
     assert cancellations(queue) == events
+    assert decisions(queue, original.id) == []
 
 
 def test_reconcile_uses_live_off_settings(rig):
@@ -520,6 +535,7 @@ def test_a_routing_outage_keeps_an_exhausted_job_queued_past_its_timeout(rig, mo
 
     assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
     assert len(deferrals(queue)) == 1
+    assert decisions(queue, original.id) == []
 
     monkeypatch.setattr("lib.dispatch.helpers.central_routing", good)
     dispatcher._routing_deferred = False
@@ -544,6 +560,7 @@ def test_a_routing_outage_inside_the_failover_transaction_defers_without_a_lock_
 
     assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
     assert [d.startswith("routing.yml unavailable:") for d in deferrals(queue)] == [True]
+    assert decisions(queue, original.id) == []
 
 
 CATEGORIES = (
@@ -994,3 +1011,229 @@ def test_a_failed_wait_commit_logs_no_queue_decision(rig, monkeypatch):
     assert [line.split(": ", 1)[1] for line in logged if "queue-decision" in line] == [
         "queue-decision unavailable: OperationalError",
     ]
+
+
+def restart(dispatcher, queue):
+    fresh = Dispatcher(
+        queue.path, queue, trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(), grok_delivery=FakeGrokDelivery(),
+        devices=dispatcher.devices, refused_harnesses=dispatcher.refused_harnesses,
+        log=dispatcher.log,
+    )
+    if "_connect" in vars(dispatcher):
+        fresh._connect = dispatcher._connect
+    return fresh
+
+
+class _FaultyDecisionConnection:
+    def __init__(self, connection, *, in_transaction=None, failing="'queue-decision"):
+        self._connection = connection
+        self._in_transaction = in_transaction
+        self._failing = failing
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def __enter__(self):
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._connection.__exit__(*exc)
+
+    @property
+    def in_transaction(self):
+        if self._in_transaction is None:
+            return self._connection.in_transaction
+        return self._in_transaction
+
+    def execute(self, sql, *args):
+        if self._failing in sql:
+            raise sqlite3.OperationalError("database disk image is malformed")
+        return self._connection.execute(sql, *args)
+
+
+def _timeline(queue, sources):
+    index = {source.id: f"#{n}" for n, source in enumerate(sources)}
+
+    def normal(text):
+        for job_id, name in index.items():
+            text = (text or "").replace(job_id, name)
+        return text
+
+    rows = sorted(
+        (
+            index.get(job.id) or index[json.loads(job.request.detail)["failover_of"]],
+            job.state, job.request.recipient, normal(job.dedupe_key),
+            job.created_at, job.last_activity_at, normal(job.request.detail),
+        )
+        for job in jobs(queue)
+    )
+    return rows, sorted((index[job_id], detail) for job_id, detail in cancellations(queue))
+
+
+def _four_review_run(rig, monkeypatch, mode):
+    dispatcher, queue, now, roles = rig
+    logged = []
+    dispatcher.log = logged.append
+    roles["review"] = REVIEW_POOL[:3]
+    if mode == "baseline":
+        monkeypatch.setattr(JobsMixin, "_record_queue_decision", lambda *args: None)
+    elif mode == "detail-raises":
+        def broken(*args):
+            raise RuntimeError("detail broke")
+
+        monkeypatch.setattr("lib.dispatch.jobs._queue_decision_detail", broken)
+    elif mode == "write-raises":
+        connect = queue.connect
+        dispatcher._connect = lambda: _FaultyDecisionConnection(connect())
+    elif mode == "last-write-raises":
+        connect = queue.connect
+        dispatcher._connect = lambda: _FaultyDecisionConnection(
+            connect(), failing="UPDATE job_events",
+        )
+    reviews = [codex_review(queue, dedupe=f"review-{n}") for n in range(4)]
+    lane_limited(queue, "codex", now[0], until=10_000)
+    headroom(queue, "gemini", 0.99, now[0])
+    timelines = []
+
+    def polls(count):
+        for _ in range(count):
+            dispatcher.reconcile_jobs()
+            timelines.append(_timeline(queue, reviews))
+            now[0] += 1
+
+    polls(3)
+    dispatcher = restart(dispatcher, queue)
+    polls(2)
+    headroom(queue, "gemini", 0.10, now[0])
+    polls(3)
+    dispatcher = restart(dispatcher, queue)
+    polls(2)
+    return reviews, timelines, logged
+
+
+@pytest.fixture
+def baseline_timelines(tmp_path_factory, monkeypatch):
+    def run(tmp_path):
+        with monkeypatch.context() as patch:
+            now = [100.0]
+            dispatcher, queue = setup(tmp_path, now)
+            config = MachinesConfig(
+                devices=tuple(
+                    Device(harness, 1, {harness: f"{harness}-bot"}, local=True)
+                    for harness in ("claude", "gemini", "cursor", "codex")
+                ),
+                orch_host="claude",
+            )
+            dispatcher.devices = SimpleNamespace(config=config, reconcile=lambda *_: None)
+            roles = {slot: CANDIDATES for slot in ("build", "build:feature", "review", "plan", "plan:light")}
+            patch.setattr("lib.dispatch.helpers.central_routing", lambda: RoutingConfig("medium", roles))
+            return _four_review_run((dispatcher, queue, now, roles), patch, "baseline")[1]
+
+    return run(tmp_path_factory.mktemp("baseline"))
+
+
+@pytest.mark.parametrize(
+    "mode", ["recording", "detail-raises", "write-raises", "last-write-raises"],
+)
+def test_decision_parity_across_polls_and_restart(rig, monkeypatch, baseline_timelines, mode):
+    queue = rig[1]
+    reviews, timelines, logged = _four_review_run(rig, monkeypatch, mode)
+
+    assert timelines == baseline_timelines
+    successors = jobs(queue)[4:]
+    assert len(jobs(queue)) == 8
+    assert sorted((job.request.recipient, job.dedupe_key) for job in successors) == sorted(
+        ("gemini", f"failover:{review.id}") for review in reviews
+    )
+    for job in successors:
+        route = _routing(job)
+        writer = family_for(route["builder"], route["builder_model"])[0]
+        assert writer == "anthropic" != family_for(route["reviewer"], route["reviewer_model"])[0]
+    assert sorted(cancellations(queue)) == sorted(
+        (review.id, "rerouted-exhausted-harness") for review in reviews
+    )
+    assert all(decisions(queue, job.id) == [] for job in successors)
+    lines = [line.split(": ", 1)[1] for line in logged if "queue-decision" in line]
+    wait = (
+        "wait source=quota-or-account-limit claude=writer-independence"
+        " gemini=quota-or-account-limit"
+    )
+    reroute = "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen"
+    if mode == "last-write-raises":
+        for review in reviews:
+            assert decisions(queue, review.id) == [("queue-decision", 105.0, reroute)]
+        assert sorted(lines) == sorted(
+            ["queue-decision unavailable: OperationalError"] * 20
+            + [f"queue-decision: {reroute}"] * 4
+        )
+    elif mode == "recording":
+        for review in reviews:
+            assert decisions(queue, review.id) == [
+                ("queue-decision", 100.0, wait),
+                ("queue-decision-last", 104.0, wait),
+                ("queue-decision", 105.0, reroute),
+            ]
+        assert sorted(lines) == sorted(
+            [f"queue-decision: {wait}"] * 4 + [f"queue-decision: {reroute}"] * 4
+        )
+    else:
+        error = "RuntimeError" if mode == "detail-raises" else "OperationalError"
+        assert all(decisions(queue, review.id) == [] for review in reviews)
+        assert lines == [f"queue-decision unavailable: {error}"] * 24
+
+
+def test_a_claim_between_waits_freezes_decisions(rig):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "refusal", now[0])
+    headroom(queue, "gemini", 0.99, now[0])
+    dispatcher.reconcile_jobs()
+    frozen = decisions(queue, original.id)
+    assert [event for event, _, _ in frozen] == ["queue-decision", "queue-decision-last"]
+
+    dispatcher.refused_harnesses = frozenset()
+    assert queue.claim("codex").id == original.id
+    dispatcher = restart(dispatcher, queue)
+    dispatcher.refused_harnesses = frozenset({"codex"})
+    for _ in range(3):
+        now[0] += 1
+        dispatcher.reconcile_jobs()
+
+    assert decisions(queue, original.id) == frozen
+    assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "running")]
+    assert cancellations(queue) == []
+
+
+def test_a_dropped_transaction_during_reroute_decision_retries_once(rig, monkeypatch):
+    dispatcher, queue, now, roles = rig
+    logged = []
+    dispatcher.log = logged.append
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+    connect = queue.connect
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            dispatcher, "_connect",
+            lambda: _FaultyDecisionConnection(connect(), in_transaction=False),
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            dispatcher.reconcile_jobs()
+    assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
+    assert cancellations(queue) == []
+    assert decisions(queue, original.id) == []
+    assert [line for line in logged if "queue-decision" in line] == []
+
+    for _ in range(2):
+        dispatcher.reconcile_jobs()
+        now[0] += 1
+    cancelled, successor = jobs(queue)
+    assert (cancelled.id, cancelled.state, successor.request.recipient) == (
+        original.id, "cancelled", "gemini",
+    )
+    assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
+    assert [detail.split()[0] for _, _, detail in decisions(queue, original.id)] == ["reroute"]
