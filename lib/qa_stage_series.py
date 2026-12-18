@@ -28,6 +28,13 @@ class StudyError(ValueError):
     """Carries only a fixed token, never a path, slug or underlying error text."""
 
 
+class SettingsMismatch(StudyError):
+    """The study is intact but was frozen with other settings; the token names the first differing field."""
+
+
+_FIELDS = ("scope", "code", "policy", "resolution_seconds", "window", "cadence_seconds")
+
+
 def _real(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -153,3 +160,32 @@ def init_study(root: Path, settings: StudySettings) -> Study:
             raise StudyError("unwritable") from None
         raise
     return Study(root, key, hashlib.sha256(manifest).hexdigest())
+
+
+def open_study(root: Path, settings: StudySettings) -> Study:
+    try:
+        stored = (root / "study.json").read_bytes()
+    except OSError:
+        raise StudyError("manifest") from None
+    try:
+        key = (root / "key").read_bytes()
+    except OSError:
+        raise StudyError("key") from None
+    if len(key) != 32:
+        raise StudyError("key")
+    expected = manifest_bytes(settings, key, code_digest())
+    if stored == expected:
+        return Study(root, key, hashlib.sha256(stored).hexdigest())
+    wanted = json.loads(expected)
+    try:
+        found = json.loads(stored)
+    except ValueError:
+        raise StudyError("manifest") from None
+    if not isinstance(found, dict) or found.keys() != wanted.keys():
+        raise StudyError("manifest")
+    for field in _FIELDS:
+        if found[field] != wanted[field]:
+            raise SettingsMismatch(field)
+    if found["spec"] != wanted["spec"]:
+        raise SettingsMismatch("spec")
+    raise StudyError("manifest")
