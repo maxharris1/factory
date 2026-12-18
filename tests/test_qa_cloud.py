@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -6654,7 +6655,10 @@ def test_gemini_trial_invalid_bundle_never_restarts_gemini(
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-@pytest.mark.parametrize("point", ["uncertain-start", "invalid-bundle", "deadline"])
+@pytest.mark.parametrize(
+    "point",
+    ["uncertain-start", "invalid-bundle", "deadline", "ended-no-bundle", "ended-pending-bundle", "ended-storage-error"],
+)
 def test_gemini_trial_unconfirmed_stop_keeps_the_cleanup_obligation(
     tmp_path: Path, trial_env: dict[str, object], point: str,
 ) -> None:
@@ -6666,6 +6670,13 @@ def test_gemini_trial_unconfirmed_stop_keeps_the_cleanup_obligation(
     elif point == "invalid-bundle":
         lab.silent.clear()
         lab.malformed_bundle.add((0, 1))
+    elif point.startswith("ended-"):
+        transport.poll_state = "exited"
+    if point == "ended-pending-bundle":
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+    elif point == "ended-storage-error":
+        lab.storage.fail.extend(StorageError("listing down") for _ in range(20))
     lab.tick()
     if point == "deadline":
         lab.run.now[0] += 3600
@@ -6683,6 +6694,8 @@ def test_gemini_trial_unconfirmed_stop_keeps_the_cleanup_obligation(
         assert reason.startswith("timeout-stop-unconfirmed:")
     assert events("qa-stop-unconfirmed") >= 2
     assert events("qa-stop-confirmed") == 0
+    if point.startswith("ended-"):
+        assert reason is None
     assert [record["state"] for record in _attempt_records(tmp_path)] == ["shutdown-unknown"]
     assert lab.posted == {}
 
@@ -6693,6 +6706,7 @@ def test_gemini_trial_unconfirmed_stop_keeps_the_cleanup_obligation(
     assert _assignment_events(other, other_job, "qa-unserved")[0]["reasons"] == {GEMINI_TRIAL: "launch-outage"}
 
     transport.gone = True
+    lab.storage.fail.clear()
     lab.tick(3)
     assert len(transport.starts) == 1
     assert events("qa-stop-confirmed") == 1
@@ -6705,8 +6719,46 @@ def test_gemini_trial_unconfirmed_stop_keeps_the_cleanup_obligation(
         assert [row[3:5] for row in lab.lanes()] == [
             ("dropped", "evidence-refused"), ("gap", "trial-refused:lane-shape"),
         ]
-    else:
+    elif point == "deadline":
         assert lane() == [("timed-out", "no-result-in-time", GEMINI_TRIAL)]
+    else:
+        reason = "handover-ended" if point == "ended-pending-bundle" else "ended-without-result"
+        assert lane() == [("gap", reason, GEMINI_TRIAL)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("fallback", [True, False], ids=["fallback", "no-fallback"])
+def test_gemini_trial_uncertain_start_is_stopped_before_the_lane_moves_while_records_are_busy(
+    tmp_path: Path, trial_env: dict[str, object], fallback: bool,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    fallbacks = ("claude-cloud",) if fallback else ()
+    _enqueue_assigned(lab, "6770", GEMINI_TRIAL, *fallbacks, model=NEON_LOW)
+    transport.start_error = OSError("lost launch response")
+    transport.gone = None
+    lab.tick()
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["shutdown-unknown"]
+
+    fd = os.open(tmp_path / "attempts", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lab.tick()
+    finally:
+        os.close(fd)
+
+    def lanes() -> list[tuple]:
+        return lab.run.rows("SELECT state, runner FROM qa_lanes")
+
+    assert lanes() == [("launching", GEMINI_TRIAL)]
+    transport.gone = True
+    lab.tick(3)
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["torn-down"]
+    assert not trial_env["ws"].worker_root.exists()
+    if fallback:
+        assert lanes() == [("running", "claude-cloud")]
+    else:
+        assert lanes() == []
+        assert lab.run.rows("SELECT state FROM jobs") == [("queued",)]
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)

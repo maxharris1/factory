@@ -2468,7 +2468,10 @@ class QaWorker:
         except (LaunchFailed, ValueError) as exc:
             raise _TrialRefused(_trial_failure(exc)) from exc
         except Exception:
-            agent_id = cast(GeminiTrialRunner, runner).attempt_id_for_lane(row.lane_id)
+            try:
+                agent_id = cast(GeminiTrialRunner, runner).attempt_id_for_lane(row.lane_id)
+            except Exception:
+                raise _TrialStopPending from None
             if agent_id is not None and not self._trial_stopped(row, agent_id):
                 raise _TrialStopPending from None
             raise
@@ -2648,7 +2651,6 @@ class QaWorker:
         ), links
 
     def _watch(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, _Close | None]]) -> None:
-        runner = self.runners[row.runner]
         trigger = row.reason
         if trigger != "ended-final-intake":
             unconfirmed = _unconfirmed_timeout_stop(trigger)
@@ -2661,16 +2663,16 @@ class QaWorker:
                 try:
                     found = self._intake(plan, row)
                 except StorageError:
-                    if runner.status(row.agent_id) == "ended":
-                        self._release(row)
+                    if self._ended(row) and self._release(row):
                         self._mark_final_intake(row, "ended-final-intake")
                     raise
                 if self._settle_intake(plan, row, found, release=True):
                     return
-                if runner.status(row.agent_id) != "ended":
+                if not self._ended(row):
                     self._poll_telemetry(plan, row)
                     return
-                self._release(row)
+                if not self._release(row):
+                    return
                 trigger = "ended-final-intake"
                 self._mark_final_intake(row, trigger)
 
@@ -3523,8 +3525,8 @@ class QaWorker:
         if pending:
             return False
         self._progress(row, Milestone.BUNDLE)
-        if release:
-            self._release(row, exit_code=0)
+        if release and not self._release(row, exit_code=0):
+            return True
         if not self._reportable(row):
             return True
         folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
@@ -3532,12 +3534,23 @@ class QaWorker:
         self._close(row, "reported", None, result=visual_claims(result, plan.detail, manifest))
         return True
 
-    def _release(self, row: LaneRow, *, exit_code: int | None = None) -> None:
+    def _ended(self, row: LaneRow) -> bool:
+        if row.runner == GEMINI_TRIAL_RUNNER:
+            with self.queue.connect() as connection:
+                attempts, _, confirmed = _stop_history(connection, row.job_id, row.lane_id)
+            if attempts and not confirmed:
+                return True
+        return self.runners[row.runner].status(row.agent_id) == "ended"
+
+    def _release(self, row: LaneRow, *, exit_code: int | None = None) -> bool:
         self._finish_telemetry(row, exit_code=exit_code)
+        if row.runner == GEMINI_TRIAL_RUNNER:
+            return self._trial_stopped(row, row.agent_id)
         try:
             self.runners[row.runner].stop(row.agent_id)
         except Exception as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: stop failed: {type(exc).__name__}")
+        return True
 
     def _pin_deadline_versions(
         self, row: LaneRow, versions: dict[str, _DeadlineVersion]
