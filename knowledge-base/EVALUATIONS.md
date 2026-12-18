@@ -201,8 +201,21 @@ in rates. The [provider tests](../tests/test_qa_provider_eval.py) show both inpu
 
 - Count a PASS or FAIL on assignment attempt one among known, launched head
   assignments with a closed disposition. Exclude cancellations. Count clean,
-  complete evidence among those returns. Measure seconds from job creation to
-  the audited verdict. Track lost lane minutes and retries separately.
+  complete evidence among those returns. Track lost lane minutes and retries
+  separately.
+- Report two clocks for each return with valid evidence. `timed_verdicts`,
+  `p50_seconds` and `p90_seconds` run from job creation to dispatcher
+  settlement, the run's finish. `accepted_lane_verdicts`,
+  `accepted_lane_p50_seconds` and `accepted_lane_p90_seconds` run from head
+  lane acceptance to lane close. This includes the worker's collection but not
+  the dispatcher's settlement delay. A return reaches the lane clock only with
+  one primary head lane on its first attempt, served by the assigned provider
+  and closed by the cutoff. `accepted_lane_excluded` counts the remaining
+  returns as `shootout`, `lane-retry`, `multiple-head-lanes`, `fallback` or
+  `lane-open`. A base check never adds a sample. Without consistent acceptance,
+  the head lane's provider is unknown and the return is in neither clock. An
+  empty sample reports `null`. The [clock tests](../tests/test_qa_provider_eval.py)
+  hold a 720-second lane while swapping only settlement swaps the turnaround.
 - Match truth by project, run, head, base and immutable scenario. An omitted
   variant is a coverage gap. Missing or conflicting truth stays unscored.
   With known truth, missing proof counts against evidence-backed accuracy.
