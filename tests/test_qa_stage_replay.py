@@ -388,10 +388,19 @@ def test_held_outcomes_reject_impossible_times(bad):
         held(*bad)
 
 
-def slow_boot(attempt, bundle_at):
+def covered(boot_seconds):
+    entry = {**FULL_DOC["entries"][0], "stage": ["BOOT_STARTED", "APP_READY"], "shadow_seconds": boot_seconds}
+    return FULL_DOC | {"entries": [*FULL_DOC["entries"], entry]}
+
+
+COVERED_DOC = covered(420)
+COVERED_SPEC = dataclasses.replace(SPEC, policy=parse_policy(COVERED_DOC))
+
+
+def slow_boot(attempt, bundle_at, reads_until=None):
     return [
         fact(attempt, 0, M.RUNNER_ACCEPTED), fact(attempt, 60, M.CHECKOUT_DONE), fact(attempt, 120, M.BOOT_STARTED),
-        *(fact(attempt, offset, ReadTally(listed=True)) for offset in range(0, bundle_at, 30)),
+        *(fact(attempt, offset, ReadTally(listed=True)) for offset in range(0, reads_until or bundle_at, 30)),
         fact(attempt, bundle_at, M.BUNDLE),
     ]
 
@@ -405,6 +414,7 @@ SHAPES = {
     "stall": (stuck_at_checkout, "timeout", 840),
     "blind-stall": (blind_at_checkout, "timeout", 840),
     "slow-boot-pass": (lambda a: slow_boot(a, 500), "pass", 600),
+    "unread-slow-boot-pass": (lambda a: slow_boot(a, 500, reads_until=150), "pass", 600),
     "slow-checkout-pass": (lambda a: [*stuck_at_checkout(a, until=390), fact(a, 400, M.BUNDLE)], "pass", 600),
     "progress-then-stall": (lambda a: [*stuck_at_checkout(a), fact(a, 300, M.BOOT_STARTED)], "timeout", 840),
     "progress-after-last-poll": (lambda a: [*stuck_at_checkout(a), fact(a, 800, M.BOOT_STARTED)], "timeout", 840),
@@ -426,7 +436,7 @@ def cohort_inputs(*cohorts: tuple[str, int, int]):
     return facts, roles, ledger, prs
 
 
-def judge(*cohorts: tuple[str, int, int], spec=FULL_SPEC, source="held-out"):
+def judge(*cohorts: tuple[str, int, int], spec=COVERED_SPEC, source="held-out"):
     facts, roles, ledger, prs = cohort_inputs(*cohorts)
     reconciled = reconcile([replay(spec, facts, roles, EVERY_MINUTE)], ledger)
     return reconciled.report()["total"], promotion(reconciled, prs, source)
@@ -498,13 +508,19 @@ def test_identical_early_warnings_with_opposite_outcomes_withhold_the_stage_clai
     assert total["rules"]["stage"]["warned"] == 21
 
 
+ABSTAINED = [
+    "worse-timeout-coverage", "no-useful-lead", "lost-useful-coverage", "lost-timeout-coverage",
+    "too-few-matched-useful-prs", "too-few-matched-timeout-prs",
+]
+
+
 def test_always_abstain_rule_cannot_pass():
-    abstain = dataclasses.replace(FULL_SPEC, policy=parse_policy({"name": "experimental", "version": 1, "entries": []}))
+    abstain = dataclasses.replace(COVERED_SPEC, policy=parse_policy({"name": "experimental", "version": 1, "entries": []}))
     total, result = judge(*BETTER, spec=abstain)
 
     assert total["rules"]["stage"]["warned"] == 0
     assert result["decision"] == "hold"
-    assert result["reasons"] == ["worse-timeout-coverage", "no-useful-lead"]
+    assert result["reasons"] == ABSTAINED
 
 
 def test_missing_observation_time_is_not_a_detection():
@@ -513,9 +529,52 @@ def test_missing_observation_time_is_not_a_detection():
 
     assert total["paired"]["timeout"]["cells"]["unknown/warned"] == 20
     assert stage["detected"]["prs"] == 0 and fixed["detected"]["prs"] == 20
+    assert result["support"]["timeout"]["lost_prs"] == {"stage": 20, "fixed": 0}
     assert result["decision"] == "hold"
-    assert result["reasons"] == ["worse-timeout-coverage", "no-useful-lead"]
+    assert result["reasons"] == [
+        "worse-timeout-coverage", "no-useful-lead", "lost-timeout-coverage", "too-few-matched-timeout-prs",
+    ]
 
+
+
+TIGHT_BOOT = dataclasses.replace(SPEC, policy=parse_policy(covered(120)))
+
+
+@pytest.mark.parametrize(("cohorts", "spec", "paired"), [
+    ((("unread-slow-boot-pass", 19, 1), ("slow-boot-pass", 1, 1)), TIGHT_BOOT, {"warned/warned": 1, "unknown/warned": 19}),
+    ((("slow-boot-pass", 20, 1),), FULL_SPEC, {"unknown/warned": 20}),
+])
+def test_a_stage_rule_blind_on_healthy_returns_cannot_win_the_warning_comparison(cohorts, spec, paired):
+    total, result = judge(("stall", 20, 1), *cohorts, spec=spec)
+    useful = result["support"]["useful"]
+
+    assert {k: v for k, v in total["paired"]["useful"]["cells"].items() if v} == paired
+    assert useful == {"attempts": 20, "prs": 20, "matched_prs": 20 - paired["unknown/warned"],
+                      "lost_prs": {"stage": paired["unknown/warned"], "fixed": 0}}
+    assert result["support"]["timeout"]["matched_prs"] == 20
+    assert result["rules"]["stage"]["detected"]["prs"] == result["rules"]["fixed"]["detected"]["prs"] == 20
+    assert result["rules"]["stage"]["false_warning"]["of"] == useful["matched_prs"]
+    assert (result["decision"], result["reasons"]) == ("hold", ["lost-useful-coverage", "too-few-matched-useful-prs"])
+
+
+def test_healthy_reads_with_a_tight_boot_budget_warn_both_rules_on_every_return():
+    total, result = judge(("stall", 20, 1), ("slow-boot-pass", 20, 1), spec=TIGHT_BOOT)
+
+    assert total["paired"]["useful"]["cells"]["warned/warned"] == 20
+    assert result["support"]["useful"]["matched_prs"] == 20
+    assert (result["decision"], result["reasons"]) == ("hold", ["not-fewer-false-warnings"])
+
+
+def test_promotion_support_keeps_repeated_prs_and_censored_or_missing_polls_visible():
+    total, result = judge(("stall", 19, 1), ("stall", 1, 3), ("slow-boot-pass", 19, 1), ("slow-checkout-pass", 1, 5),
+                          ("unread-slow-boot-pass", 1, 1))
+
+    assert result["support"]["timeout"] == {"attempts": 22, "prs": 20, "matched_prs": 20,
+                                            "lost_prs": {"stage": 0, "fixed": 0}}
+    assert result["support"]["useful"] == {"attempts": 25, "prs": 21, "matched_prs": 20,
+                                           "lost_prs": {"stage": 1, "fixed": 0}}
+    assert result["reasons"] == ["lost-useful-coverage"]
+    assert total["rules"]["stage"]["missing_polls"] > 0 and total["rules"]["stage"]["unknown"] == 1
 
 DELIVERY = parse_policy({
     "name": "experimental",
@@ -719,7 +778,7 @@ def utc(offset):
     return datetime.fromtimestamp(T0 + offset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def bundle(tmp_path, *cohorts, policy=FULL_DOC):
+def bundle(tmp_path, *cohorts, policy=COVERED_DOC):
     facts, roles, ledger, prs = cohort_inputs(*cohorts)
     folder = tmp_path / "snapshots"
     folder.mkdir()
@@ -756,7 +815,7 @@ def test_cli_report_is_byte_identical_across_runs_and_snapshot_order(tmp_path, c
     assert run_cli(capsys, [*argv, *snapshot_args(shuffled)]) == by_folder
     report = json.loads(by_folder)
     assert set(report) == {"inputs", "replay", "reconciliation", "promotion"}
-    assert report["replay"]["spec"]["digest"] == FULL_SPEC.digest
+    assert report["replay"]["spec"]["digest"] == COVERED_SPEC.digest
     assert report["replay"]["polls"] == {"observed": 16, "missed": 0, "largest_gap": 60.0}
 
 
@@ -764,9 +823,9 @@ def test_cli_frozen_digest_mismatch_exits_nonzero(tmp_path, capsys):
     argv, _ = bundle(tmp_path, *BETTER)
     argv += ["--snapshots", str(tmp_path / "snapshots")]
 
-    assert json.loads(run_cli(capsys, [*argv, "--frozen-digest", FULL_SPEC.digest]))["inputs"]
+    assert json.loads(run_cli(capsys, [*argv, "--frozen-digest", COVERED_SPEC.digest]))["inputs"]
     with pytest.raises(SystemExit) as exit_:
-        replay_cli([*argv, "--frozen-digest", dataclasses.replace(FULL_SPEC, poll_seconds=30).digest])
+        replay_cli([*argv, "--frozen-digest", dataclasses.replace(COVERED_SPEC, poll_seconds=30).digest])
     assert exit_.value.code == 2
     assert "frozen digest" in capsys.readouterr().err
 
@@ -798,13 +857,27 @@ def test_cli_held_out_better_rule_promotes_and_abstain_holds(tmp_path, capsys):
     argv, _ = bundle(tmp_path, *BETTER)
     argv += ["--snapshots", str(tmp_path / "snapshots"), "--source", "held-out"]
     better = json.loads(run_cli(capsys, argv))["promotion"]
-    (tmp_path / "policy.json").write_text(json.dumps(FULL_DOC | {"entries": []}))
+    (tmp_path / "policy.json").write_text(json.dumps(COVERED_DOC | {"entries": []}))
     abstain = json.loads(run_cli(capsys, argv))["promotion"]
 
     assert better == json.loads(json.dumps(judge(*BETTER)[1]))
     assert (better["decision"], better["reasons"]) == ("promote", [])
-    assert (abstain["decision"], abstain["reasons"]) == ("hold", ["worse-timeout-coverage", "no-useful-lead"])
+    assert (abstain["decision"], abstain["reasons"]) == ("hold", ABSTAINED)
 
+
+@pytest.mark.parametrize(("blind", "policy"), [(19, covered(120)), (20, FULL_DOC)])
+def test_cli_stage_rule_blind_on_healthy_returns_holds(tmp_path, capsys, blind, policy):
+    cohorts = [("stall", 20, 1), ("unread-slow-boot-pass", 19, 1), ("slow-boot-pass", 1, 1)]
+    if blind == 20:
+        cohorts[1:] = [("slow-boot-pass", 20, 1)]
+    argv, _ = bundle(tmp_path, *cohorts, policy=policy)
+    argv += ["--snapshots", str(tmp_path / "snapshots")]
+    held_out = json.loads(run_cli(capsys, [*argv, "--source", "held-out"]))["promotion"]
+    fixture = json.loads(run_cli(capsys, argv))["promotion"]
+
+    assert held_out["support"]["useful"]["lost_prs"] == {"stage": blind, "fixed": 0}
+    assert (held_out["decision"], held_out["reasons"]) == ("hold", ["lost-useful-coverage", "too-few-matched-useful-prs"])
+    assert (fixture["decision"], fixture["reasons"]) == ("insufficient", ["fixture"])
 
 @pytest.mark.parametrize("seen_at", [61, 0])
 def test_snapshot_fact_outside_its_snapshot_interval_is_rejected(seen_at):

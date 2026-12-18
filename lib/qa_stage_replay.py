@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 import statistics
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, get_args
 
@@ -418,14 +418,18 @@ def promotion(
         clear = [s for s in labeled if StageKey(s.project, s.attempt) not in ambiguous["stage"]]
         if _bar(_figures(clear, prs), source, min_prs):
             reasons = ["ambiguous-early-warnings"]
-    insufficient = {"fixture", "too-few-timeout-prs", "too-few-useful-prs"}
-    decision: Decision = "promote" if not reasons else "insufficient" if insufficient & set(reasons) else "hold"
+    insufficient = {
+        "fixture", "too-few-timeout-prs", "too-few-useful-prs", "too-few-matched-timeout-prs",
+        "too-few-matched-useful-prs",
+    }
+    decision: Decision = "promote" if not reasons else "hold" if set(reasons) - insufficient else "insufficient"
     return {
         "decision": decision,
         "reasons": reasons,
         "source": source,
         "min_prs": min_prs,
         "prs": figures["prs"],
+        "support": figures["support"],
         "rules": {rule: {**figures["rules"][rule], "ambiguous_attempts": len(ambiguous[rule])} for rule in RULES},
     }
 
@@ -451,7 +455,14 @@ def _figures(scores: list[AttemptScore], prs: Mapping[StageKey, str]) -> dict[st
 
     timeouts = [s for s in scores if s.outcome.kind == "timeout"]
     useful = [s for s in scores if s.outcome.kind in _USEFUL]
-    timeout_prs, useful_prs = {pr(s) for s in timeouts}, {pr(s) for s in useful}
+    calls = {"timeout": _pr_standings(timeouts, pr), "useful": _pr_standings(useful, pr)}
+    support = {stratum: {
+        "attempts": len(group),
+        "prs": len(calls[stratum]),
+        "matched_prs": sum("unknown" not in by_rule.values() for by_rule in calls[stratum].values()),
+        "lost_prs": {rule: sum(by_rule[rule] == "unknown" for by_rule in calls[stratum].values()) for rule in RULES},
+    } for stratum, group in (("timeout", timeouts), ("useful", useful))}
+    matched_useful = [by_rule for by_rule in calls["useful"].values() if "unknown" not in by_rule.values()]
     rules = {}
     for rule in RULES:
         leads: dict[str, list[float]] = {}
@@ -464,16 +475,30 @@ def _figures(scores: list[AttemptScore], prs: Mapping[StageKey, str]) -> dict[st
                 preceded.add(pr(s))
             else:
                 leads.setdefault(pr(s), []).append(s.outcome.ended_at - score.warned_at)
-        false = {pr(s) for s in useful if s.rules[rule].standing == "warned"}
+        false = sum(by_rule[rule] == "warned" for by_rule in matched_useful)
         per_pr = [statistics.median(v) for v in leads.values()]
         rules[rule] = {
-            "detected": _interval(len(leads), len(timeout_prs)),
+            "detected": _interval(len(leads), len(calls["timeout"])),
             "preceded_progress": len(preceded - leads.keys()),
             "useful_lead": {"prs": len(per_pr), "median": statistics.median(per_pr), "min": min(per_pr)}
             if per_pr else None,
-            "false_warning": _interval(len(false), len(useful_prs)),
+            "false_warning": _interval(false, len(matched_useful)),
         }
-    return {"prs": {"timeout": len(timeout_prs), "useful": len(useful_prs)}, "rules": rules}
+    prs = {stratum: counts["prs"] for stratum, counts in support.items()}
+    return {"prs": prs, "support": support, "rules": rules}
+
+
+def _pr_standings(
+    scores: list[AttemptScore], pr: Callable[[AttemptScore], str],
+) -> dict[str, dict[Rule, Standing]]:
+    found: dict[str, dict[Rule, set[Standing]]] = {}
+    for s in scores:
+        for rule in RULES:
+            found.setdefault(pr(s), {r: set() for r in RULES})[rule].add(s.rules[rule].standing)
+    return {
+        key: {rule: next(c for c in ("warned", "unknown", "quiet") if c in seen) for rule, seen in by_rule.items()}
+        for key, by_rule in found.items()
+    }
 
 
 def _bar(figures: dict[str, object], source: Source, min_prs: int) -> list[str]:
@@ -492,8 +517,14 @@ def _bar(figures: dict[str, object], source: Source, min_prs: int) -> list[str]:
     lead, baseline = stage["useful_lead"], fixed["useful_lead"]
     if lead is None or (baseline is not None and lead["median"] < baseline["median"]):
         reasons.append("no-useful-lead")
+    support = figures["support"]
+    for stratum in ("useful", "timeout"):
+        if support[stratum]["lost_prs"]["stage"] > support[stratum]["lost_prs"]["fixed"]:
+            reasons.append(f"lost-{stratum}-coverage")
+    thin = [stratum for stratum in ("useful", "timeout") if support[stratum]["matched_prs"] < min_prs]
+    reasons += [f"too-few-matched-{stratum}-prs" for stratum in thin]
     false, other = stage["false_warning"], fixed["false_warning"]
-    if false["prs"] >= other["prs"] or false["wilson"][1] >= other["rate"]:
+    if "useful" not in thin and (false["prs"] >= other["prs"] or false["wilson"][1] >= other["rate"]):
         reasons.append("not-fewer-false-warnings")
     return reasons
 
