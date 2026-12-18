@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import getpass
 import inspect
 import json
 import math
 import re
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -14,6 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NoReturn, get_args
+from uuid import uuid4
 
 import pytest
 
@@ -4749,3 +4752,122 @@ def test_heartbeat_counts_saturate_and_reload(tmp_path: Path) -> None:
     recorder = ProgressRecorder(tmp_path)
     recorder._write(recorder.heartbeat_path(attempt), qa_lane_progress._serialize_heartbeat(record))
     assert ProgressRecorder(tmp_path).load_heartbeat(attempt) == record
+
+
+_A = "a" * 12
+_B = "b" * 12
+
+
+def _build_file(root: Path, attempt: Attempt) -> Path:
+    return root / "build" / f"{attempt.lane_id}-{attempt.attempt}.json"
+
+
+def test_attribute_build_roles(tmp_path: Path) -> None:
+    attempt = _attempt()
+    other = _attempt(attempt=2)
+    rule = qa_lane_progress.attribute_build
+    BuildAttribution = qa_lane_progress.BuildAttribution
+    launched = BuildAttribution(attempt, launched_by=_A)
+    for prior, kept in ((None, "unknown"), (launched, _A), (BuildAttribution(other, launched_by=_A), "unknown")):
+        assert rule(prior, attempt, _B, "launch") == BuildAttribution(attempt, launched_by=_B)
+        assert rule(prior, attempt, _B, "adopt") == BuildAttribution(attempt, launched_by=kept)
+        assert rule(prior, attempt, _B, "observe") == BuildAttribution(attempt, launched_by=kept, observed_by=_B)
+        assert rule(prior, attempt, _B, "close") == BuildAttribution(
+            attempt, launched_by=kept, observed_by=_B, closed_by=_B)
+    for missing in (None, "A" * 12):
+        assert rule(None, attempt, missing, "launch").launched_by == "unknown"
+        assert rule(launched, attempt, missing, "close") == BuildAttribution(
+            attempt, launched_by=_A, observed_by="unknown", closed_by="unknown")
+    with pytest.raises(ValueError):
+        rule(None, attempt, _A, "relaunch")  # type: ignore[arg-type]
+
+    ProgressRecorder(tmp_path).attribute_build(attempt, _A, "launch")
+    ProgressRecorder(tmp_path).attribute_build(attempt, _A, "observe")
+    assert ProgressRecorder(tmp_path).load_build(attempt) == BuildAttribution(attempt, launched_by=_A, observed_by=_A)
+    ProgressRecorder(tmp_path).attribute_build(attempt, _B, "observe")
+    assert ProgressRecorder(tmp_path).load_build(attempt).launched_by == _A
+    ProgressRecorder(tmp_path).attribute_build(attempt, _B, "close")
+    assert ProgressRecorder(tmp_path).load_build(attempt) == BuildAttribution(
+        attempt, launched_by=_A, observed_by=_B, closed_by=_B)
+
+    first_bytes = _build_file(tmp_path, attempt).read_bytes()
+    ProgressRecorder(tmp_path).attribute_build(other, _B, "launch")
+    ProgressRecorder(tmp_path).attribute_build(_attempt(lane_id="lane-2"), _B, "launch")
+    assert _build_file(tmp_path, attempt).read_bytes() == first_bytes
+    assert ProgressRecorder(tmp_path).load_build(other).launched_by == _B
+
+    legacy = tmp_path / "legacy"
+    ProgressRecorder(legacy).attribute_build(attempt, _B, "adopt")
+    assert ProgressRecorder(legacy).attribute_build(attempt, _B, "close") == BuildAttribution(
+        attempt, launched_by="unknown", observed_by=_B, closed_by=_B)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "unknown", "a" * 11, "a" * 13, "a" * 40, "A" * 12, "g" * 12, "a" * 12 + "\n",
+     123456789012, b"a" * 12, "user@acct", socket.gethostname()],
+)
+def test_factory_revision_rejects_malformed(value: object) -> None:
+    assert qa_lane_progress.factory_revision(value) == "unknown"
+    assert qa_lane_progress.factory_revision("0123456789ab") == "0123456789ab"
+
+
+def test_build_record_allowlist_and_bound(tmp_path: Path) -> None:
+    attempt = _attempt(lane_id=uuid4().hex, run_id=uuid4().hex)
+    recorder = ProgressRecorder(tmp_path)
+    before = (load_progress(tmp_path), readiness._count_unavailable_progress(tmp_path))
+    recorder.attribute_build(attempt, _A, "launch")
+    recorder.attribute_build(attempt, _B, "observe")
+    recorder.attribute_build(attempt, _B, "close")
+    assert (load_progress(tmp_path), readiness._count_unavailable_progress(tmp_path)) == before
+
+    path = _build_file(tmp_path, attempt)
+    text = path.read_text(encoding="utf-8")
+    stored = json.loads(text)
+    assert set(stored) == qa_lane_progress.BUILD_KEYS
+    assert stored["schema"] == 1
+    for key in ("launched_by", "observed_by", "closed_by"):
+        assert stored[key] is None or stored[key] == "unknown" or re.fullmatch(r"[0-9a-f]{12}", stored[key])
+    assert len(text.encode("utf-8")) <= qa_lane_progress.BUILD_MAX_BYTES
+    for private in (socket.gethostname(), getpass.getuser(), str(Path.home())):
+        assert private not in text
+
+    oversized = _attempt(lane_id="lane-big", run_id="r" * qa_lane_progress.BUILD_MAX_BYTES)
+    with pytest.raises(ValueError):
+        recorder.attribute_build(oversized, _A, "launch")
+    assert not _build_file(tmp_path, oversized).exists()
+    assert sorted(p.name for p in (tmp_path / "build").iterdir()) == [path.name]
+
+
+_BUILD_CANARY = "Traceback /home/secret/token=abc"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda text: text[:-3],
+        lambda text: json.dumps({**json.loads(text), "host": _BUILD_CANARY}),
+        lambda text: json.dumps({k: v for k, v in json.loads(text).items() if k != "closed_by"}),
+        lambda text: json.dumps({**json.loads(text), "schema": True}),
+        lambda text: json.dumps({**json.loads(text), "schema": 2}),
+        lambda text: json.dumps({**json.loads(text), "run_id": "run-2"}),
+        lambda text: json.dumps({**json.loads(text), "runner": "claude-cloud"}),
+        lambda text: json.dumps({**json.loads(text), "attempt": 2}),
+        lambda text: json.dumps({**json.loads(text), "launched_by": "A" * 12}),
+        lambda text: json.dumps({**json.loads(text), "launched_by": _BUILD_CANARY}),
+        lambda text: json.dumps({**json.loads(text), "launched_by": None}),
+        lambda text: text + " " * qa_lane_progress.BUILD_MAX_BYTES,
+    ],
+)
+def test_build_record_invalid_reads_absent(tmp_path: Path, mutate: Any) -> None:
+    attempt = _attempt()
+    logs: list[str] = []
+    recorder = ProgressRecorder(tmp_path, log=logs.append)
+    recorder.attribute_build(attempt, _A, "launch")
+    path = _build_file(tmp_path, attempt)
+    path.write_text(mutate(path.read_text(encoding="utf-8")), encoding="utf-8")
+
+    assert recorder.load_build(attempt) is None
+    assert recorder.attribute_build(attempt, _B, "adopt").launched_by == "unknown"
+    assert set(logs) == {"qa progress: ignoring invalid build record for lane-1 attempt 1"}
+    assert not any(_BUILD_CANARY in line for line in logs)
