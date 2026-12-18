@@ -1865,6 +1865,10 @@ NEON_PREPARE_REFUSALS = [
     ("gemini-root-symlink", _gemini_root("symlink"), "work-root-not-fresh:gemini-trial", "static"),
     ("payload-mismatch", _mismatched_payload, "payload-mismatch", "static"),
     ("payload-unsafe", _arm_change(CLAUDE, lane_id="clean-dashboard"), "payload-unsafe", "static"),
+    ("claude-environment-unbound", _arm_change(CLAUDE, environment_name="mismatched-env"),
+     "binding-mismatch:environment", "static"),
+    ("gemini-workspace-revision", lambda case: setattr(case.arms[GEMINI].runner, "workspace", replace(
+        case.arms[GEMINI].runner.workspace, revision="0" * 40)), "binding-mismatch:target", "static"),
     ("teardown-refused", _evidence(_set("teardown", "result", "status", value="refused")),
      "teardown-proof-refused", "static"),
     ("teardown-stale", _evidence(_set("teardown", "recorded_at", value=FIXTURE_NOW - 3601)),

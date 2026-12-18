@@ -222,14 +222,19 @@ It checks in this order and stops at the first stage that refuses:
 5. Payload. Both receipts must blind to the same payload, or it refuses as
    `payload-mismatch`. A payload that leaks a model, environment or lane id
    refuses as `payload-unsafe`.
-6. Teardown. The proof must match the Gemini runtime and the lane that would
+6. Launch binding. Each arm must pass the same checks launch runs on it,
+   or it refuses with the `binding-mismatch:*` code launch would raise. So a
+   Claude environment that differs from its bound fingerprint refuses as
+   `binding-mismatch:environment`, and a Gemini workspace at another revision
+   refuses as `binding-mismatch:target`.
+7. Teardown. The proof must match the Gemini runtime and the lane that would
    launch, or it refuses with a `teardown-proof-*` code.
-7. Meter. Claude and Gemini readings must both be live, or it refuses as
+8. Meter. Claude and Gemini readings must both be live, or it refuses as
    `meter-not-live`.
-8. Stop. Each runner's `ping` must answer, or it refuses as
+9. Stop. Each runner's `ping` must answer, or it refuses as
    `stop-capability-unreachable:<provider>`.
 
-Stages 1 to 6 read no meter and ping no runner. Stage 7 pings no runner.
+Stages 1 to 7 read no meter and ping no runner. Stage 8 pings no runner.
 Preparation never opens a ledger, writes a file or launches a runner.
 
 ## What it never writes

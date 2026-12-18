@@ -348,6 +348,20 @@ class HostedPairArms(HostedArms):
             self._remaining.remove(provider)
         except KeyError:
             raise ValueError("arm-already-attempted") from None
+        canonical, lane = self._checked_lane(provider, payload)
+        self._payload = canonical
+        if provider == GEMINI and (refused := teardown_refusals(
+            self._teardown, now=self._clock(), runner=arm.runner, lane=lane,
+        )):
+            raise ValueError(refused[0])
+        launched = arm.runner.launch(lane)
+        if launched.adopted:
+            raise LaunchError("existing session cannot serve a fresh trial")
+        self._started[provider] = _Attempt(launched.agent_id, self._clock())
+        return launched.agent_id
+
+    def _checked_lane(self, provider: str, payload: dict[str, object]) -> tuple[str, Lane]:
+        arm = self._arms[provider]
         if provider == GEMINI:
             expected = neon_profile(arm.environment_name)
         else:
@@ -379,22 +393,12 @@ class HostedPairArms(HostedArms):
         canonical = _canonical(work)
         if self._payload is not None and self._payload != canonical:
             raise ValueError("binding-mismatch:payload")
-        self._payload = canonical
-        lane = self._lane(provider, canonical)
         root = arm.work_root
         if root != _configured_root(arm.runner) or root.is_symlink() or (
             root.exists() and (not root.is_dir() or any(root.iterdir()))
         ):
             raise ValueError("binding-mismatch:work-root")
-        if provider == GEMINI and (refused := teardown_refusals(
-            self._teardown, now=self._clock(), runner=arm.runner, lane=lane,
-        )):
-            raise ValueError(refused[0])
-        launched = arm.runner.launch(lane)
-        if launched.adopted:
-            raise LaunchError("existing session cannot serve a fresh trial")
-        self._started[provider] = _Attempt(launched.agent_id, self._clock())
-        return launched.agent_id
+        return canonical, self._lane(provider, canonical)
 
     def _lane(self, provider: str, canonical: str) -> Lane:
         arm = self._arms[provider]
@@ -570,10 +574,14 @@ def prepare_neon_pair(
     except ValueError:
         raise NeonRefusal({"payload-unsafe"}) from None
     _refuse(set() if _canonical(payload) == _canonical(other) else {"payload-mismatch"})
-    canonical = _canonical(assert_blinded_payload(payload))
-    _refuse(set(teardown_refusals(
-        teardown, now=now, runner=arms[GEMINI].runner, lane=pair_arms._lane(GEMINI, canonical),
-    )))
+    lanes, mismatched = {}, set()
+    for provider in NEON_PAIR.providers:
+        try:
+            _, lanes[provider] = pair_arms._checked_lane(provider, payload)
+        except ValueError as error:
+            mismatched.add(str(error))
+    _refuse(mismatched)
+    _refuse(set(teardown_refusals(teardown, now=now, runner=arms[GEMINI].runner, lane=lanes[GEMINI])))
 
     meter = LiveMeter(meter_readers, pair=NEON_PAIR, clock=clock)
     _refuse(set() if meter.observe().available else {"meter-not-live"})
