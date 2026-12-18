@@ -185,7 +185,57 @@ names `claude-cursor-clean-v1` refuses as `opt-in-pair-mismatch`,
 Offline, the teardown proof must parse, pass every case and stay fresh. It
 refuses as `teardown-proof-missing`, `teardown-proof-refused` or
 `teardown-proof-stale`. The runtime and profile match needs the real Gemini
-runner and lane, so it runs only at launch, as `teardown-proof-mismatch`.
+runner and lane. Preparation checks it, and launch checks it again, as
+`teardown-proof-mismatch`.
+
+## Gemini versus Claude preparation
+
+`prepare_neon_pair` in the [hosted pair library](../../lib/qa_hosted_pair.py)
+checks everything a Neon launch needs before any provider call. It takes the
+Neon evidence, the two arms, the repository, the meter readers, the ledger
+directory and the environment. It returns `PreparedNeonPair`: the arms, the
+authorization, the blinded payload, the live meter and the ledger directory.
+It raises `NeonRefusal`, whose `reasons` are the sorted refusal codes.
+
+The caller passes no target, readiness report or teardown proof. Preparation
+copies the evidence once and builds all three from that copy, so later edits
+to the caller's evidence change nothing.
+
+It checks in this order and stops at the first stage that refuses:
+
+1. Inputs. The Neon assessment must be `go`. Each assessment unknown, a
+   missing arm, a missing ledger directory and a missing meter reader refuse as
+   `input-unknown:<name>`, for example `input-unknown:teardown`,
+   `arm:<provider>`, `ledger-dir` or `meter-reader:<provider>`. The
+   assessment's own reasons pass through, so Claude versus Cursor evidence
+   refuses as `evidence-invalid:opt_in`.
+2. Arms. A Cursor arm, a Cursor runner in the Gemini slot, an unpinned Gemini
+   or overlapping work roots refuse as `pair-invalid:arms`. A Claude profile
+   that does not bind refuses as `profile-unbound:<provider>`.
+3. Ledger. A non-empty ledger from either pair refuses as `ledger-used`. A
+   ledger path that is not a directory, or whose parent is missing, refuses as
+   `ledger-invalid`. One inside production state or a receipt root refuses as
+   `ledger-not-isolated`.
+4. Work roots. Each root must be the runner's configured root, not a symlink,
+   absent or empty, and apart from the ledger, production state and the
+   receipt roots. Otherwise it refuses as `work-root-not-fresh:<provider>`.
+5. Payload. Both receipts must blind to the same payload, or it refuses as
+   `payload-mismatch`. A payload that leaks a model, environment or lane id
+   refuses as `payload-unsafe`.
+6. Launch binding. Each arm must pass the same checks launch runs on it,
+   or it refuses with the `binding-mismatch:*` code launch would raise. So a
+   Claude environment that differs from its bound fingerprint refuses as
+   `binding-mismatch:environment`, and a Gemini workspace at another revision
+   refuses as `binding-mismatch:target`.
+7. Teardown. The proof must match the Gemini runtime and the lane that would
+   launch, or it refuses with a `teardown-proof-*` code.
+8. Meter. Claude and Gemini readings must both be live, or it refuses as
+   `meter-not-live`.
+9. Stop. Each runner's `ping` must answer, or it refuses as
+   `stop-capability-unreachable:<provider>`.
+
+Stages 1 to 7 read no meter and ping no runner. Stage 8 pings no runner.
+Preparation never opens a ledger, writes a file or launches a runner.
 
 ## What it never writes
 

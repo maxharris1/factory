@@ -23,7 +23,7 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, ArmOutcome, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
 )
 from lib.qa_trial_limits import (
-    CLEAN_PAIR, NEON_PAIR, TRIAL_PAIRS, TRIAL_PROVIDERS, MeterObservation, PairBudgetApproval, PairOptIn,
+    CLEAN_PAIR, LEDGER_FILE, NEON_PAIR, TRIAL_PAIRS, TRIAL_PROVIDERS, MeterObservation, PairBudgetApproval, PairOptIn,
     PairStopCapability, PreflightAuthorization, StopReason, TrialLedger, TrialPair, TrialTarget, check_launch_budget,
     validate_preflight,
 )
@@ -33,13 +33,15 @@ from lib.qa_trial_profiles import (
 )
 from lib.qa_trial_readiness import (
     DEFAULT_MAX_AGE_SECONDS, REQUIRED_BROWSER_SIGNALS, ArmReadinessReceipt, PairReadinessReport, _group_hex,
-    _PRIVATE_PATH, _UNGROUPED_HEX, assert_blinded_payload, check_pair_readiness, render_readiness,
+    _PRIVATE_PATH, _UNGROUPED_HEX, assert_blinded_payload, blinded_arm_payload, check_pair_readiness,
+    render_readiness,
 )
 from lib.redact import redact
 from lib.usage_readings import CLOCK_SKEW_SECONDS, LIVE, SOURCES, Reading, _number, used_fraction
 from scripts.qa_gemini_stop_check import CASES, ISOLATION, SCHEMA_VERSION, _profile, _runtime
 from scripts.qa_trial_preflight import (
-    ArmObservation, CanaryAssessment, HostedArms, PairLaunch, _canonical, _frozen_digest_matches, _record_fields,
+    ArmObservation, CanaryAssessment, HostedArms, PairLaunch, _canonical, _frozen_digest_matches, _isolated_ledger,
+    _record_fields,
 )
 
 Collector = Callable[[Runner, str], Observations | None]
@@ -346,6 +348,20 @@ class HostedPairArms(HostedArms):
             self._remaining.remove(provider)
         except KeyError:
             raise ValueError("arm-already-attempted") from None
+        canonical, lane = self._checked_lane(provider, payload)
+        self._payload = canonical
+        if provider == GEMINI and (refused := teardown_refusals(
+            self._teardown, now=self._clock(), runner=arm.runner, lane=lane,
+        )):
+            raise ValueError(refused[0])
+        launched = arm.runner.launch(lane)
+        if launched.adopted:
+            raise LaunchError("existing session cannot serve a fresh trial")
+        self._started[provider] = _Attempt(launched.agent_id, self._clock())
+        return launched.agent_id
+
+    def _checked_lane(self, provider: str, payload: dict[str, object]) -> tuple[str, Lane]:
+        arm = self._arms[provider]
         if provider == GEMINI:
             expected = neon_profile(arm.environment_name)
         else:
@@ -377,27 +393,21 @@ class HostedPairArms(HostedArms):
         canonical = _canonical(work)
         if self._payload is not None and self._payload != canonical:
             raise ValueError("binding-mismatch:payload")
-        self._payload = canonical
-        brief = (
-            f'Run the blinded control. Emit browser and data JSON lines ending in {{"kind":"done"}}. '
-            f'Prefix each chat record with {OBSERVATION_PREFIX}\n{canonical}'
-        )
-        lane = lane_for(arm.bound, lane_id=arm.lane_id, brief=brief, repo=self._repo,
-                        base_ref=revision, environment_name=arm.environment_name)
         root = arm.work_root
         if root != _configured_root(arm.runner) or root.is_symlink() or (
             root.exists() and (not root.is_dir() or any(root.iterdir()))
         ):
             raise ValueError("binding-mismatch:work-root")
-        if provider == GEMINI and (refused := teardown_refusals(
-            self._teardown, now=self._clock(), runner=arm.runner, lane=lane,
-        )):
-            raise ValueError(refused[0])
-        launched = arm.runner.launch(lane)
-        if launched.adopted:
-            raise LaunchError("existing session cannot serve a fresh trial")
-        self._started[provider] = _Attempt(launched.agent_id, self._clock())
-        return launched.agent_id
+        return canonical, self._lane(provider, canonical)
+
+    def _lane(self, provider: str, canonical: str) -> Lane:
+        arm = self._arms[provider]
+        brief = (
+            f'Run the blinded control. Emit browser and data JSON lines ending in {{"kind":"done"}}. '
+            f'Prefix each chat record with {OBSERVATION_PREFIX}\n{canonical}'
+        )
+        return lane_for(arm.bound, lane_id=arm.lane_id, brief=brief, repo=self._repo,
+                        base_ref=self._target.revision, environment_name=arm.environment_name)
 
     def observe(self, provider: str, arm_id: str) -> ArmObservation:
         attempt = self._started[provider]
@@ -455,6 +465,134 @@ class HostedPairArms(HostedArms):
             p: self.confirm_stopped("", p, self._started[p].agent_id) if p in self._started else None
             for p in self._pair.providers
         }
+
+
+class NeonRefusal(ValueError):
+    def __init__(self, reasons: set[str]):
+        self.reasons = tuple(sorted(reasons))
+        super().__init__(",".join(self.reasons))
+
+
+@dataclass(frozen=True)
+class PreparedNeonPair:
+    arms: HostedPairArms
+    authorization: PreflightAuthorization
+    payload: dict[str, object]
+    meter: LiveMeter
+    ledger_dir: Path
+
+
+def _refuse(reasons: set[str]) -> None:
+    if reasons:
+        raise NeonRefusal(reasons)
+
+
+def _ledger_reasons(ledger_dir: Path, receipts: Mapping[str, ArmReadinessReceipt], env: Mapping[str, str]) -> set[str]:
+    try:
+        mode = os.lstat(ledger_dir).st_mode
+    except FileNotFoundError:
+        mode = None
+    except OSError:
+        return {"ledger-invalid"}
+    if mode is not None and not stat.S_ISDIR(mode):
+        return {"ledger-invalid"}
+    if not _isolated_ledger(ledger_dir, receipts, env):
+        return {"ledger-not-isolated"}
+    if mode is None:
+        return set() if ledger_dir.parent.is_dir() else {"ledger-invalid"}
+    try:
+        used = os.lstat(ledger_dir / LEDGER_FILE).st_size > 0
+    except FileNotFoundError:
+        used = False
+    except OSError:
+        used = True
+    return {"ledger-used"} if used else set()
+
+
+def _fresh_work_root(
+    root: Path, runner: ClaudeCloudRunner | CursorCloudRunner | GeminiTrialRunner, ledger_dir: Path,
+    receipts: Mapping[str, ArmReadinessReceipt], env: Mapping[str, str],
+) -> bool:
+    try:
+        if root != _configured_root(runner) or root.is_symlink():
+            return False
+        if root.exists() and (not root.is_dir() or any(root.iterdir())):
+            return False
+        for left, right in ((root, ledger_dir), (root.resolve(), ledger_dir.resolve())):
+            if left.is_relative_to(right) or right.is_relative_to(left):
+                return False
+    except (OSError, RuntimeError):
+        return False
+    return _isolated_ledger(root, receipts, env) and _isolated_ledger(root.resolve(), receipts, env)
+
+
+def prepare_neon_pair(
+    evidence: object, arms: Mapping[str, PairArm] | None, *, repo: str, meter_readers: Mapping[str, MeterReader],
+    ledger_dir: Path | None, env: Mapping[str, str], clock: Callable[[], float] = time.time,
+) -> PreparedNeonPair:
+    now = clock()
+    try:
+        snapshot = json.loads(_canonical(evidence))
+    except (TypeError, ValueError, RecursionError):
+        raise NeonRefusal({"evidence-invalid:evidence"}) from None
+    assessment = assess_neon_pair(snapshot, now=now, env=env)
+    arms = dict(arms or {})
+    meter_readers = dict(meter_readers or {})
+    reasons = {*assessment.reasons, *(f"input-unknown:{name}" for name in assessment.input_unknowns)}
+    reasons.update(f"input-unknown:arm:{p}" for p in NEON_PAIR.providers if p not in arms)
+    reasons.update(f"input-unknown:meter-reader:{p}" for p in NEON_PAIR.providers if p not in meter_readers)
+    if ledger_dir is None:
+        reasons.add("input-unknown:ledger-dir")
+    _refuse(reasons)
+
+    receipts, auth, teardown, _, _ = _load_neon_evidence(snapshot)
+    readiness = check_pair_readiness(receipts, now=now, target="live", env=env, pair=NEON_PAIR)
+    try:
+        pair_arms = HostedPairArms(
+            arms, target=auth.target, readiness=readiness, repo=repo, pair=NEON_PAIR, teardown=teardown, clock=clock,
+        )
+    except ValueError:
+        raise NeonRefusal({"pair-invalid:arms"}) from None
+    _refuse({
+        f"profile-unbound:{p}" for p, arm in arms.items()
+        if p != GEMINI and bind_profile(arm.request, arm.capabilities, readiness).profile != arm.bound
+    })
+
+    ledger_dir = Path(os.path.abspath(ledger_dir))
+    _refuse(_ledger_reasons(ledger_dir, receipts, env))
+    _refuse({
+        f"work-root-not-fresh:{p}" for p, arm in arms.items()
+        if not _fresh_work_root(arm.work_root, arm.runner, ledger_dir, receipts, env)
+    })
+
+    forbidden = [
+        value for arm in arms.values() for value in (arm.bound.model, arm.environment_name, arm.lane_id)
+        if value is not None
+    ]
+    try:
+        payload, other = (blinded_arm_payload(receipts[p], forbidden_values=forbidden) for p in NEON_PAIR.providers)
+    except ValueError:
+        raise NeonRefusal({"payload-unsafe"}) from None
+    _refuse(set() if _canonical(payload) == _canonical(other) else {"payload-mismatch"})
+    lanes, mismatched = {}, set()
+    for provider in NEON_PAIR.providers:
+        try:
+            _, lanes[provider] = pair_arms._checked_lane(provider, payload)
+        except ValueError as error:
+            mismatched.add(str(error))
+    _refuse(mismatched)
+    _refuse(set(teardown_refusals(teardown, now=now, runner=arms[GEMINI].runner, lane=lanes[GEMINI])))
+
+    meter = LiveMeter(meter_readers, pair=NEON_PAIR, clock=clock)
+    _refuse(set() if meter.observe().available else {"meter-not-live"})
+    unreachable = set()
+    for provider, arm in arms.items():
+        try:
+            arm.runner.ping()
+        except Exception:
+            unreachable.add(f"stop-capability-unreachable:{provider}")
+    _refuse(unreachable)
+    return PreparedNeonPair(pair_arms, auth, payload, meter, ledger_dir)
 
 
 @dataclass(frozen=True)
