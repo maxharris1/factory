@@ -103,6 +103,22 @@ reconcile the row and input counts. Use `--db` for a SQLite snapshot and
 synthetic data. The command writes,
 retries, stops and alerts nothing.
 
+A row waiting at `CHECKPOINT` also carries `checked` in `--format json`. It
+names what the result reads since the checkpoint reached, from the folded
+intake reads already in the observation record:
+`result` (a fresh read reached result storage: no result yet, or a verified
+result awaiting its bundle), `result-unreadable` and `bundle-unreadable` (the
+latest read failed on the result or on the bundle), `not-polled` (the latest
+tick missed its poll), `no-read` (no fresh read since the checkpoint) and
+`not-recorded` (missing or legacy observation record). Every other row has
+`null`. `result` never means the bundle was inspected. A cached lane result,
+a heartbeat or activity read never counts as a read. `checked` does not change
+status, so an unreadable or unread lane stays `unobserved`, never `overdue`.
+The text table omits it. The [synthetic cases](../tests/test_qa_stage_watch.py)
+pair export and database snapshots, and the
+[worker test](../tests/test_qa_cloud.py) `test_private_stage_watch_after_checkpoint`
+drives both private-mode cloud runners with no extra storage requests.
+
 Use [QA architecture](../docs/architecture/qa.md), [the worker](../lib/qa_cloud.py)
 and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
 health check establishes liveness only. A diagnostic threshold grants no authority
