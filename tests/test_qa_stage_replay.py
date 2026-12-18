@@ -757,3 +757,78 @@ def test_cli_rejects_a_leaky_snapshot_without_echoing_paths(tmp_path, capsys):
         replay_cli([*argv, "--snapshots", str(tmp_path / "snapshots")])
     assert exit_.value.code == 2
     assert str(tmp_path) not in capsys.readouterr().err
+
+
+def timeout_and_pass_replays(project_b=PROJECT):
+    a = replay(FULL_SPEC, stuck_at_checkout(LANE), {LANE: "head"}, EVERY_MINUTE)
+    b_spec = dataclasses.replace(FULL_SPEC, project=project_b)
+    b_facts = [dataclasses.replace(o, key=StageKey(project_b, OTHER)) for o in stuck_at_checkout(OTHER, until=90)]
+    b = replay(b_spec, [*b_facts, Observation(StageKey(project_b, OTHER), T0 + 90, M.BUNDLE)], {OTHER: "head"},
+               EVERY_MINUTE)
+    ledger = {StageKey(PROJECT, LANE): held("timeout", ended=840), StageKey(project_b, OTHER): held("pass", ended=600)}
+    return a, b, ledger
+
+
+def outcome_counts(reconciled):
+    return {k: v for k, v in reconciled.report()["total"]["outcomes"].items() if v}
+
+
+THIRD = Attempt("lane-third", "run-secret", 1, "claude-cloud")
+
+
+@pytest.mark.parametrize("arrange", [
+    lambda a, both: [a, a],
+    lambda a, both: (r for r in [a, a]),
+    lambda a, both: [a, both],
+    lambda a, both: [both, a],
+    lambda a, both: (r for r in [both, a]),
+])
+def test_a_duplicate_or_overlapping_replay_cannot_stand_in_for_a_missing_attempt(arrange):
+    a, _, ledger = timeout_and_pass_replays()
+    both = replay(FULL_SPEC, stuck_at_checkout(LANE), {LANE: "head", OTHER: "head"}, EVERY_MINUTE)
+    ledger[StageKey(PROJECT, THIRD)] = held("active")
+    replayed = sum(len(r.roles) for r in arrange(a, both))
+    same_length = dict(list(ledger.items())[:replayed])
+
+    with pytest.raises(ValueError) as caught:
+        reconcile(arrange(a, both), same_length)
+    assert "secret" not in str(caught.value) and PROJECT not in str(caught.value)
+
+
+@pytest.mark.parametrize("order", [lambda a, b: [a, b], lambda a, b: [b, a], lambda a, b: (r for r in [b, a])])
+def test_disjoint_replays_score_one_timeout_and_one_pass_in_any_order(order):
+    a, b, ledger = timeout_and_pass_replays()
+
+    assert outcome_counts(reconcile(order(a, b), ledger)) == {"timeout": 1, "pass": 1}
+
+
+def test_the_same_attempt_in_separate_projects_or_sharing_components_stays_distinct():
+    a, b, ledger = timeout_and_pass_replays(project_b="Owner/Elsewhere")
+    assert outcome_counts(reconcile([b, a], ledger)) == {"timeout": 1, "pass": 1}
+
+    siblings = [dataclasses.replace(LANE, attempt=2), dataclasses.replace(LANE, run_id="run-secret-2"),
+                dataclasses.replace(LANE, runner="codex-cloud")]
+    results = [replay(FULL_SPEC, stuck_at_checkout(LANE), {s: "head"}, EVERY_MINUTE) for s in [LANE, *siblings]]
+    shared = {StageKey(PROJECT, s): held("timeout", ended=840) for s in [LANE, *siblings]}
+    assert outcome_counts(reconcile(results, shared)) == {"timeout": 4}
+
+
+def test_a_ledger_key_missing_or_surplus_is_rejected_even_when_totals_balance():
+    a, b, ledger = timeout_and_pass_replays()
+    wrong_project = {StageKey(PROJECT, LANE): ledger[StageKey(PROJECT, LANE)],
+                     StageKey("Owner/Elsewhere", OTHER): ledger[StageKey(PROJECT, OTHER)]}
+    other_attempt = {StageKey(PROJECT, LANE): ledger[StageKey(PROJECT, LANE)],
+                     StageKey(PROJECT, dataclasses.replace(OTHER, attempt=2)): ledger[StageKey(PROJECT, OTHER)]}
+
+    for bad in (wrong_project, other_attempt):
+        with pytest.raises(ValueError) as caught:
+            reconcile([a, b], bad)
+        assert "secret" not in str(caught.value) and "Owner" not in str(caught.value)
+
+
+def test_split_replays_report_the_same_groups_and_total_as_one_replay():
+    a, b, ledger = timeout_and_pass_replays()
+    facts = [*stuck_at_checkout(LANE), *stuck_at_checkout(OTHER, until=90), fact(OTHER, 90, M.BUNDLE)]
+    joint = replay(FULL_SPEC, facts, {LANE: "head", OTHER: "head"}, EVERY_MINUTE)
+
+    assert reconcile([a, b], ledger).report() == reconcile([joint], ledger).report()
