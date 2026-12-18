@@ -6,6 +6,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from lib import epoch, job_detail
 from lib.device_pool import SLOTS_TABLE
 from lib.dispatch.helpers import (
     _REGISTERING_ACTIONS,
@@ -21,6 +22,25 @@ UNREGISTERED = "rejected-unregistered-"
 _HANDOFF = re.compile(r"handoff (?P<comment>\S+): (?P<reason>.*)", re.S)
 _HOST = re.compile(r" on (?P<host>[^\s:]+)")
 _EXIT_CODE = re.compile(r"\bexit (?P<code>-?\d+)")
+_WAIT_EVENTS = ("queue-decision", "queue-decision-last")
+
+
+@dataclass(frozen=True)
+class QueueWait:
+    """What the dispatcher recorded while this job, or the job it failed over
+    from, waited for pickup. Each None means not observed, never zero."""
+
+    origin_job_id: str | None
+    enqueued_at: float | None
+    wait_record: str
+    first_wait_at: float | None
+    last_wait_at: float | None
+    first_wait: str | None
+    last_wait: str | None
+    disposition: str
+    successor_id: str | None
+    picked_up_at: float | None
+    wait_seconds: float | None
 
 
 @dataclass(frozen=True)
@@ -40,6 +60,7 @@ class Attempt:
     linked_by: str | None
     result: str
     reason: str
+    queue: QueueWait
 
 
 def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
@@ -59,7 +80,7 @@ def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
         on_ticket = "lower(repo) = ? AND ticket_id = ?"
         jobs = rows(
             "jobs",
-            "SELECT id, action, recipient, attempt, state, created_at, handoff_comment_id "
+            "SELECT id, action, recipient, attempt, state, created_at, handoff_comment_id, detail "
             f"FROM jobs WHERE {on_ticket} ORDER BY created_at, id",
         )
         if not jobs:
@@ -67,12 +88,16 @@ def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
         ticket_jobs = f"job_id IN (SELECT id FROM jobs WHERE {on_ticket})"
         events = rows(
             "job_events",
-            f"SELECT job_id, event, detail FROM job_events WHERE {ticket_jobs} "
+            f"SELECT job_id, event, detail, recorded_at FROM job_events WHERE {ticket_jobs} "
             "ORDER BY recorded_at, id",
         )
-        slots = dict(
-            rows(SLOTS_TABLE, f"SELECT job_id, device FROM {SLOTS_TABLE} WHERE {ticket_jobs}")
-        )
+        slots = {
+            job_id: (device, epoch.cell(placed_at))
+            for job_id, device, placed_at in rows(
+                SLOTS_TABLE,
+                f"SELECT job_id, device, placed_at FROM {SLOTS_TABLE} WHERE {ticket_jobs}",
+            )
+        }
 
         def by_comment(table: str, column: str) -> dict[str, object]:
             return dict(rows(table, f"SELECT comment_id, {column} FROM {table} WHERE {on_ticket}"))
@@ -85,7 +110,7 @@ def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
     earlier: dict[str, list[str]] = {}
     handed: dict[str, str] = {}
     failed: dict[str, str] = {}
-    for job_id, event, detail in events:
+    for job_id, event, detail, _ in events:
         if event in (RUN_EXITED, RUN_DIED):
             ended[job_id] = detail
         elif (event == RELEASED_UNSTARTED or "requeued" in event) and job_id in ended:
@@ -117,6 +142,7 @@ def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
         if producer is not None and producer["id"] not in linked:
             linked[producer["id"]] = (comment, "time")
 
+    waits = _queue_waits(jobs, events, {job_id: at for job_id, (_, at) in slots.items()})
     result = []
     for job in jobs:
         job_id = job["id"]
@@ -134,7 +160,7 @@ def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
                 attempt=job["attempt"],
                 state=job["state"],
                 created_at=job["created_at"],
-                host=host["host"] if host else slots.get(job_id),
+                host=host["host"] if host else slots.get(job_id, (None,))[0],
                 exit=ran,
                 exit_code=int(code["code"]) if code else None,
                 earlier_exits=tuple(earlier.get(job_id, ())),
@@ -143,7 +169,68 @@ def attempts(db: Path, repo: str, ticket_id: str) -> list[Attempt]:
                 linked_by=linked_by,
                 result=verdict,
                 reason=reason,
+                queue=waits[job_id],
             )
+        )
+    return result
+
+
+def _queue_waits(
+    jobs: list[sqlite3.Row], events: list[sqlite3.Row], placed: dict[str, float | None]
+) -> dict[str, QueueWait]:
+    by_id = {job["id"]: job for job in jobs}
+    previous: dict[str, object] = {}
+    successor: dict[str, str] = {}
+    for job in jobs:
+        detail = job_detail.as_object(job["detail"])
+        if job["detail"] and (detail is None or "failover_of" in detail):
+            source = None if detail is None else detail["failover_of"]
+            previous[job["id"]] = source
+            if isinstance(source, str):
+                successor[source] = job["id"]
+
+    waited: dict[str, list[tuple[float, str]]] = {}
+    rerouted: set[str] = set()
+    released: dict[str, list[float]] = {}
+    for job_id, event, detail, at in events:
+        if event in _WAIT_EVENTS and detail.startswith("wait "):
+            waited.setdefault(job_id, []).append((at, detail))
+        elif event == "cancelled" and detail.startswith("rerouted-"):
+            rerouted.add(job_id)
+        elif event.startswith("released") or "requeued" in event:
+            released.setdefault(job_id, []).append(at)
+
+    result = {}
+    for job in jobs:
+        chain = [job["id"]]
+        origin: str | None = job["id"]
+        while origin in previous:
+            source = previous[origin]
+            origin = source if isinstance(source, str) and source in by_id and source not in chain else None
+            if origin is not None:
+                chain.append(origin)
+        enqueued = None if origin is None else by_id[origin]["created_at"]
+        seen = sorted(wait for member in chain for wait in waited.get(member, ()))
+        picked = placed.get(job["id"])
+        requeued_first = picked is not None and any(
+            at <= picked for member in chain for at in released.get(member, ())
+        )
+        result[job["id"]] = QueueWait(
+            origin_job_id=origin,
+            enqueued_at=enqueued,
+            wait_record="recorded" if seen else "none-observed",
+            first_wait_at=seen[0][0] if seen else None,
+            last_wait_at=seen[-1][0] if seen else None,
+            first_wait=seen[0][1] if seen else None,
+            last_wait=seen[-1][1] if seen else None,
+            disposition="rerouted" if job["id"] in rerouted else job["state"],
+            successor_id=successor.get(job["id"]),
+            picked_up_at=picked,
+            wait_seconds=(
+                picked - enqueued
+                if picked is not None and enqueued is not None and not requeued_first
+                else None
+            ),
         )
     return result
 
