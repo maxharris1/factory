@@ -198,9 +198,12 @@ class _Placeability:
         if self(harness) or self.placement is None or self.loads is None:
             return "available"
         placement, loads = self.placement, self.loads
+        taking = [device for device in placement.devices if device.takes_new(harness)]
+        if not taking:
+            return "placement-capacity"
         offered = {
             account
-            for device in placement.devices if device.takes_new(harness)
+            for device in taking
             for account in loads.signed_in_on(placement, device.name, harness)
         }
         open_accounts = offered - loads.held
@@ -635,8 +638,11 @@ class JobsMixin:
         now: float,
         branch: str,
         describe: Callable[[], str],
-    ) -> None:
+    ) -> str | None:
         """Record a failover wait or reroute on the job's own job_events.
+
+        Returns the detail when a `queue-decision` row was added, for the
+        caller to log once its transaction commits.
 
         A `queue-decision` row is added when the detail differs from the
         newest one: waits stop at QUEUE_DECISION_CHANGES, and the one terminal
@@ -692,9 +698,8 @@ class JobsMixin:
             connection.execute("ROLLBACK TO queue_decision")
             connection.execute("RELEASE queue_decision")
             self._log_job_event(job, "queue-decision unavailable", type(error).__name__)
-            return
-        if changed:
-            self._log_job_event(job, "queue-decision", detail)
+            return None
+        return detail if changed else None
 
     def _failover_exhausted(
         self, job: Job, placement: MachinesConfig | None, now: float
@@ -785,8 +790,8 @@ class JobsMixin:
             builder, reviewer, picks = routing
             skipped: dict[str, str] = {}
 
-            def decision(branch: str) -> None:
-                self._record_queue_decision(
+            def decision(branch: str) -> str | None:
+                return self._record_queue_decision(
                     connection, locked, now, branch, lambda: _queue_decision_detail(
                         branch,
                         request.recipient,
@@ -839,12 +844,15 @@ class JobsMixin:
                     skipped=skipped,
                 )
             if candidate is None:
-                decision("wait")
+                recorded = decision("wait")
                 try:
                     connection.commit()
                 except sqlite3.Error as error:
                     connection.rollback()
                     self._log_job_event(locked, "queue-decision unavailable", type(error).__name__)
+                    return False
+                if recorded is not None:
+                    self._log_job_event(locked, "queue-decision", recorded)
                 return False
             replacement = replace(
                 request,
@@ -855,7 +863,7 @@ class JobsMixin:
                 ),
             )
             reason = "rerouted-disabled-harness" if disabled else "rerouted-exhausted-harness"
-            decision("reroute")
+            recorded = decision("reroute")
             self.queue.cancel(locked.id, reason, connection=connection)
             successor = self.queue.enqueue_in_transaction(
                 connection, replacement, dedupe_key=dedupe_key
@@ -866,6 +874,8 @@ class JobsMixin:
             ):
                 raise QueueError(f"failover {locked.id}: replacement was not inserted")
             connection.commit()
+            if recorded is not None:
+                self._log_job_event(locked, "queue-decision", recorded)
             return True
 
     def _retarget_disabled_retry(

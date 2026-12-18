@@ -153,6 +153,8 @@ _BOOKKEEPING_EVENTS = frozenset({
     "queue-owns-update",
     "advisory-failed",
     "advisory-lagging",
+    "queue-decision",
+    "queue-decision-last",
 })
 MAX_COMPLETION_TOKENS = 1200
 MAX_RUNNING_REQUESTS = 2

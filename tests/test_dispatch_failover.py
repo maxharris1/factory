@@ -849,3 +849,148 @@ def test_a_failed_decision_record_leaves_scheduling_unchanged(rig, monkeypatch, 
         assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
     else:
         assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
+
+
+def _without_device(dispatcher, harness):
+    config = dispatcher.devices.config
+    dispatcher.devices.config = replace(
+        config, devices=tuple(d for d in config.devices if d.name != harness),
+    )
+
+
+def _draining(dispatcher, harness):
+    config = dispatcher.devices.config
+    dispatcher.devices.config = replace(
+        config,
+        devices=tuple(
+            replace(d, drain=True) if d.name == harness else d for d in config.devices
+        ),
+    )
+
+
+def test_unserved_alternatives_are_placement_capacity_during_quota_failover(rig):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+    _draining(dispatcher, "gemini")
+    _without_device(dispatcher, "cursor")
+
+    dispatcher.reconcile_jobs()
+
+    assert decisions(queue, original.id)[0][2] == (
+        "wait source=quota-or-account-limit claude=writer-independence"
+        " gemini=placement-capacity cursor=placement-capacity"
+    )
+
+
+def test_a_draining_source_is_placement_capacity_while_an_alternative_is_limited(rig):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    _draining(dispatcher, "codex")
+    lane_limited(queue, "gemini", now[0])
+
+    dispatcher.reconcile_jobs()
+
+    assert decisions(queue, original.id)[0][2] == (
+        "wait source=placement-capacity claude=writer-independence gemini=quota-or-account-limit"
+    )
+
+
+@pytest.mark.parametrize("terminal", [None, "ready-1"])
+def test_queue_decisions_are_not_a_failure_cause(rig, terminal):
+    from lib import wait_brief
+    from lib.dispatch import retry
+
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    lane_limited(queue, "codex", now[0])
+    lane_limited(queue, "gemini", now[0])
+    for _ in range(2):
+        dispatcher.reconcile_jobs()
+        now[0] += 10
+    assert [event for event, _, _ in decisions(queue, original.id)] == [
+        "queue-decision", "queue-decision-last",
+    ]
+    now[0] += 1000
+    assert queue.claim("codex").id == original.id
+    queue.finish(original.id, owner="codex", handoff_comment_id=terminal)
+
+    with queue.connect() as connection:
+        causes = wait_brief._failure_causes(connection, [original.id])
+        facts = retry._job_event_facts(connection, [original.id])[0]
+    assert causes == {}
+    assert facts == {}
+
+
+def test_a_rolled_back_reroute_logs_no_queue_decision(rig, monkeypatch):
+    dispatcher, queue, now, roles = rig
+    logged = []
+    dispatcher.log = logged.append
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("boom during enqueue")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "enqueue_in_transaction", fail)
+        with pytest.raises(RuntimeError, match="boom during enqueue"):
+            dispatcher.reconcile_jobs()
+    assert decisions(queue, original.id) == []
+    assert [line for line in logged if "queue-decision" in line] == []
+
+    dispatcher.reconcile_jobs()
+    assert [line.split(": ", 1)[1] for line in logged if "queue-decision" in line] == [
+        "queue-decision: reroute source=quota-or-account-limit"
+        " claude=writer-independence gemini=chosen",
+    ]
+
+
+class _CommitFailsAfterDecision:
+    def __init__(self, connection):
+        self._connection = connection
+        self._decided = False
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def __enter__(self):
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._connection.__exit__(*exc)
+
+    def execute(self, sql, *args):
+        if "'queue-decision'" in sql and sql.lstrip().startswith("INSERT"):
+            self._decided = True
+        return self._connection.execute(sql, *args)
+
+    def commit(self):
+        if self._decided:
+            import sqlite3
+
+            raise sqlite3.OperationalError("disk I/O error")
+        return self._connection.commit()
+
+
+def test_a_failed_wait_commit_logs_no_queue_decision(rig, monkeypatch):
+    dispatcher, queue, now, roles = rig
+    logged = []
+    dispatcher.log = logged.append
+    roles["review"] = REVIEW_POOL[:2]
+    original = codex_review(queue)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+    connect = queue.connect
+    monkeypatch.setattr(dispatcher, "_connect", lambda: _CommitFailsAfterDecision(connect()))
+
+    dispatcher.reconcile_jobs()
+
+    assert decisions(queue, original.id) == []
+    assert [line.split(": ", 1)[1] for line in logged if "queue-decision" in line] == [
+        "queue-decision unavailable: OperationalError",
+    ]
