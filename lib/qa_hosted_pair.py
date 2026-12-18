@@ -759,3 +759,85 @@ class PairRecord:
         finally:
             os.close(directory)
         return path
+
+
+_PROVIDER_KEYED = (
+    ("assignment", "lane_ids"), ("served_profile",), ("stages",), ("browser_evidence",), ("reasons",),
+    ("shutdown", "stop_confirmed"), ("shutdown", "terminal_confirmed"),
+)
+
+
+@dataclass(frozen=True)
+class PairReconciliation:
+    pairs: dict[str, dict[str, object]]
+    kind: Literal["functional-smoke"] = field(default="functional-smoke", init=False)
+    routing_authority: Literal["none"] = field(default="none", init=False)
+    launch_authority: Literal["none"] = field(default="none", init=False)
+
+    def render(self) -> str:
+        data = {"pairs": self.pairs, "kind": self.kind}
+        out = _canonical(data)
+        if redact(out) != out or _PRIVATE_PATH.search(out) or _UNGROUPED_HEX.search(out):
+            raise ValueError("unsafe pair reconciliation")
+        return _canonical(dict(data, routing_authority="none", launch_authority="none"))
+
+
+def _reject_constant(name: str) -> object:
+    raise ValueError(name)
+
+
+def _at(data: object, path: tuple[str, ...]) -> object:
+    for key in path:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _reconcile_slot(text: str | None, pair: TrialPair) -> dict[str, object]:
+    if text is None:
+        return {"status": "missing"}
+    try:
+        data = json.loads(text, parse_constant=_reject_constant)
+    except (TypeError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return {"status": "invalid", "reasons": ["record-unparseable"]}
+    providers = list(pair.providers)
+    tag = ("pair" in data, data.get("pair"))
+    reasons = []
+    if tag != ((False, None) if pair == CLEAN_PAIR else (True, pair.pair_id)):
+        reasons.append("record-pair-mismatch")
+    keyed = [_at(data, path) for path in _PROVIDER_KEYED]
+    if _at(data, ("assignment", "order")) != providers or not all(
+        isinstance(mapping, dict) and sorted(mapping) == sorted(providers) for mapping in keyed
+    ):
+        reasons.append("record-providers-mismatch")
+    if data.get("routing_authority") != "none" or data.get("launch_authority") != "none":
+        reasons.append("record-authority-invalid")
+    if reasons:
+        return {"status": "invalid", "reasons": reasons}
+    stages, reasons_by_arm, browser = data["stages"], data["reasons"], data["browser_evidence"]
+    escalation = data["shutdown"].get("escalation_required")
+    if not isinstance(escalation, bool) or not all(
+        _strings(stages[p]) and stages[p] and _strings(reasons_by_arm[p]) for p in providers
+    ):
+        return {"status": "invalid", "reasons": ["record-unparseable"]}
+    arms = {
+        p: {
+            "stages": stages[p], "outcome": stages[p][-1], "reasons": reasons_by_arm[p], "browser_evidence": browser[p],
+            "stop_confirmed": data["shutdown"]["stop_confirmed"][p],
+        }
+        for p in providers
+    }
+    return {"status": "recorded", "providers": providers, "arms": arms, "escalation_required": escalation}
+
+
+def reconcile_pairs(clean: str | None, neon: str | None) -> PairReconciliation:
+    return PairReconciliation({
+        CLEAN_PAIR.pair_id: _reconcile_slot(clean, CLEAN_PAIR), NEON_PAIR.pair_id: _reconcile_slot(neon, NEON_PAIR),
+    })
