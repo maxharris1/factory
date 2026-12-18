@@ -9,7 +9,7 @@ import pytest
 from lib.qa_lane_progress import Attempt, Milestone, ProviderState, ReadTally, StopReply
 from lib.qa_stage_budget import parse_policy
 from lib.qa_stage_clock import Observation, StageKey
-from lib.qa_stage_replay import HeldOutcome, ReplaySpec, reconcile, replay
+from lib.qa_stage_replay import HeldOutcome, ReplaySpec, promotion, reconcile, replay
 
 M = Milestone
 PROJECT = "Owner/Project"
@@ -297,6 +297,130 @@ def test_reconcile_needs_exactly_one_outcome_per_replayed_attempt():
 def test_held_outcomes_reject_impossible_times(bad):
     with pytest.raises(ValueError):
         held(*bad)
+
+
+def slow_boot(attempt, bundle_at):
+    return [
+        fact(attempt, 0, M.RUNNER_ACCEPTED), fact(attempt, 60, M.CHECKOUT_DONE), fact(attempt, 120, M.BOOT_STARTED),
+        *(fact(attempt, offset, ReadTally(listed=True)) for offset in range(0, bundle_at, 30)),
+        fact(attempt, bundle_at, M.BUNDLE),
+    ]
+
+
+def blind_at_checkout(attempt):
+    return [fact(attempt, 0, M.RUNNER_ACCEPTED), fact(attempt, 60, M.CHECKOUT_DONE),
+            fact(attempt, 60, ReadTally(listed=True))]
+
+
+SHAPES = {
+    "stall": (stuck_at_checkout, "timeout", 840),
+    "blind-stall": (blind_at_checkout, "timeout", 840),
+    "slow-boot-pass": (lambda a: slow_boot(a, 500), "pass", 600),
+    "slow-checkout-pass": (lambda a: [*stuck_at_checkout(a, until=390), fact(a, 400, M.BUNDLE)], "pass", 600),
+    "progress-then-stall": (lambda a: [*stuck_at_checkout(a), fact(a, 300, M.BOOT_STARTED)], "timeout", 840),
+    "progress-after-last-poll": (lambda a: [*stuck_at_checkout(a), fact(a, 800, M.BOOT_STARTED)], "timeout", 840),
+    "progress-at-timeout": (lambda a: [*stuck_at_checkout(a), fact(a, 840, M.BOOT_STARTED)], "timeout", 840),
+}
+
+
+def judge(*cohorts: tuple[str, int, int], spec=FULL_SPEC, source="held-out"):
+    facts, roles, ledger, prs = [], {}, {}, {}
+    for c, (shape, count, per_pr) in enumerate(cohorts):
+        build, kind, ended = SHAPES[shape]
+        for n in range(count):
+            for k in range(per_pr):
+                attempt = Attempt(f"lane-{c}-{n}-{k}", "run-secret", 1, "claude-cloud")
+                facts += build(attempt)
+                roles[attempt] = "head"
+                ledger[StageKey(PROJECT, attempt)] = held(kind, ended=ended)
+                prs[StageKey(PROJECT, attempt)] = f"pr-{c}-{n}"
+    reconciled = reconcile([replay(spec, facts, roles, EVERY_MINUTE)], ledger)
+    return reconciled.report()["total"], promotion(reconciled, prs, source)
+
+
+BETTER = (("stall", 20, 1), ("slow-boot-pass", 20, 1))
+
+
+def test_held_out_better_rule_is_recommended():
+    _, result = judge(*BETTER)
+    stage, fixed = result["rules"]["stage"], result["rules"]["fixed"]
+
+    assert (result["decision"], result["reasons"]) == ("promote", [])
+    assert result["prs"] == {"timeout": 20, "useful": 20}
+    assert stage["detected"] == fixed["detected"] == {"prs": 20, "of": 20, "rate": 1.0, "wilson": (0.8389, 1.0)}
+    assert (stage["useful_lead"]["median"], fixed["useful_lead"]["median"]) == (660.0, 420.0)
+    assert stage["false_warning"] == {"prs": 0, "of": 20, "rate": 0.0, "wilson": (0.0, 0.1611)}
+    assert fixed["false_warning"]["prs"] == 20
+    assert "secret" not in json.dumps(result) and PROJECT not in json.dumps(result)
+
+
+def test_promotion_counts_prs_not_attempts():
+    total, result = judge(("stall", 19, 1), ("stall", 1, 3), ("slow-boot-pass", 19, 1), ("slow-checkout-pass", 1, 5))
+    stage = result["rules"]["stage"]
+
+    assert total["outcomes"]["timeout"] == 22 and total["rules"]["stage"]["warned_on_useful"] == 5
+    assert result["prs"] == {"timeout": 20, "useful": 20}
+    assert stage["detected"]["prs"] == 20 and stage["useful_lead"]["prs"] == 20
+    assert stage["false_warning"]["prs"] == 1
+
+
+def test_fixture_or_tiny_sample_is_insufficient():
+    assert judge(*BETTER, source="fixture")[1]["reasons"] == ["fixture"]
+    _, tiny = judge(("stall", 19, 3), ("slow-boot-pass", 20, 1))
+    assert (tiny["decision"], tiny["reasons"]) == ("insufficient", ["too-few-timeout-prs"])
+    reconciled = reconcile([], {})
+    for bad in ({"source": "replayed"}, {"source": "held-out", "min_prs": 5}):
+        with pytest.raises(ValueError):
+            promotion(reconciled, {}, **bad)
+
+
+def test_warning_followed_by_progress_is_not_useful_lead():
+    total, result = judge(("progress-then-stall", 20, 1), ("slow-boot-pass", 20, 1))
+    stage, fixed = result["rules"]["stage"], result["rules"]["fixed"]
+
+    assert total["rules"]["stage"]["warned"] == 20
+    assert (stage["detected"]["prs"], stage["preceded_progress"], stage["useful_lead"]) == (0, 20, None)
+    assert (fixed["detected"]["prs"], fixed["preceded_progress"]) == (20, 0)
+    assert result["decision"] == "hold"
+    assert result["reasons"] == ["worse-timeout-coverage", "no-useful-lead"]
+
+
+@pytest.mark.parametrize(("shape", "preceded"), [("progress-after-last-poll", 20), ("progress-at-timeout", 0)])
+def test_progress_between_the_last_active_poll_and_the_timeout_is_not_useful_lead(shape, preceded):
+    _, result = judge((shape, 20, 1), ("slow-boot-pass", 20, 1))
+
+    for rule in ("stage", "fixed"):
+        found = result["rules"][rule]
+        assert (found["detected"]["prs"], found["preceded_progress"]) == (20 - preceded, preceded)
+
+
+def test_identical_early_warnings_with_opposite_outcomes_withhold_the_stage_claim():
+    total, result = judge(*BETTER, ("slow-checkout-pass", 1, 1))
+    stage = result["rules"]["stage"]
+
+    assert (result["decision"], result["reasons"]) == ("hold", ["ambiguous-early-warnings"])
+    assert stage["ambiguous_attempts"] == 21 and result["rules"]["fixed"]["ambiguous_attempts"] == 0
+    assert stage["detected"]["prs"] == 20 and stage["false_warning"]["prs"] == 1
+    assert total["rules"]["stage"]["warned"] == 21
+
+
+def test_always_abstain_rule_cannot_pass():
+    abstain = dataclasses.replace(FULL_SPEC, policy=parse_policy({"name": "experimental", "version": 1, "entries": []}))
+    total, result = judge(*BETTER, spec=abstain)
+
+    assert total["rules"]["stage"]["warned"] == 0
+    assert result["decision"] == "hold"
+    assert result["reasons"] == ["worse-timeout-coverage", "no-useful-lead"]
+
+
+def test_missing_observation_time_is_not_a_detection():
+    total, result = judge(("blind-stall", 20, 1), ("slow-boot-pass", 20, 1))
+    stage, fixed = result["rules"]["stage"], result["rules"]["fixed"]
+
+    assert total["paired"]["timeout"]["cells"]["unknown/warned"] == 20
+    assert stage["detected"]["prs"] == 0 and fixed["detected"]["prs"] == 20
+    assert result["decision"] == "hold"
+    assert result["reasons"] == ["worse-timeout-coverage", "no-useful-lead"]
 
 
 DELIVERY = parse_policy({

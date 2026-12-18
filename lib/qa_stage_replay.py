@@ -79,6 +79,8 @@ class Replay:
     warnings: tuple[FirstWarning, ...]
     roles: Mapping[Attempt, LaneKind]
     verdicts: Mapping[tuple[Attempt, Rule], tuple[Verdict, ...]]
+    stages: Mapping[tuple[Attempt, Rule], tuple[str | None, ...]]
+    progress: Mapping[Attempt, tuple[float, ...]]
 
     def report(self) -> dict[str, object]:
         ordinals = {attempt: n for n, attempt in enumerate(self.roles, start=1)}
@@ -117,14 +119,21 @@ def replay(
     facts = sorted((o for o in observations if o.key.project == spec.project), key=_order)
     first: dict[tuple[Attempt, Rule], FirstWarning] = {}
     verdicts: dict[tuple[Attempt, Rule], list[Verdict]] = {(a, rule): [] for a in roles for rule in RULES}
+    stages: dict[tuple[Attempt, Rule], list[str | None]] = {(a, rule): [] for a in roles for rule in RULES}
     for tick in polls:
         for attempt, role in roles.items():
             for rule, (verdict, warning) in _judge_at(spec, facts, attempt, role, tick).items():
                 verdicts[attempt, rule].append(verdict)
+                stages[attempt, rule].append(None if warning is None else warning.stage)
                 if warning is not None:
                     first.setdefault((attempt, rule), warning)
     ordered = sorted(first.values(), key=lambda w: (w.warned_at, w.eligible_at, w.rule == "fixed"))
-    return Replay(spec, polls, tuple(ordered), dict(roles), {k: tuple(v) for k, v in verdicts.items()})
+    return Replay(
+        spec, polls, tuple(ordered), dict(roles),
+        {k: tuple(v) for k, v in verdicts.items()},
+        {k: tuple(v) for k, v in stages.items()},
+        {a: _progress_times(facts, StageKey(spec.project, a)) for a in roles},
+    )
 
 
 def _judge_at(
@@ -169,6 +178,21 @@ def _judge_at(
         eligible = progress.observed[Milestone.RUNNER_ACCEPTED] + spec.fixed_seconds
         found["fixed"] = ("warned", FirstWarning("fixed", attempt, role, stage, eligible, tick))
     return found
+
+
+def _progress_times(facts: Sequence[Observation], key: StageKey) -> tuple[float, ...]:
+    """When each milestone was first seen, up to the first fact whose source time is after its arrival."""
+    progress, record, times = LaneProgress(key.attempt), ObservationRecord(key.attempt), []
+    for item in facts:
+        if item.key != key:
+            continue
+        if item.produced_at is not None and item.produced_at > item.seen_at:
+            break
+        seen = len(progress.observed)
+        progress, record = _fold(progress, record, item)
+        if len(progress.observed) > seen:
+            times.append(item.seen_at)
+    return tuple(times)
 
 
 def _verdict(rule: Rule, status: str) -> tuple[Verdict, None]:
@@ -218,6 +242,8 @@ class RuleScore:
     warned_at: float | None
     polls: int
     blind_polls: int
+    stage: str | None
+    progressed: bool
 
 
 @dataclass(frozen=True)
@@ -269,9 +295,16 @@ def reconcile(replays: Iterable[Replay], outcomes: Mapping[StageKey, HeldOutcome
 
 
 def _score(result: Replay, attempt: Attempt, rule: Rule, outcome: HeldOutcome) -> RuleScore:
-    active = [(t, v) for t, v in zip(result.ticks, result.verdicts[attempt, rule]) if outcome.active_at(t)]
-    warned_at = next((t for t, v in active if v == "warned"), None)
-    blind = sum(v == "unknown" for _, v in active)
+    calls = zip(result.ticks, result.verdicts[attempt, rule], result.stages[attempt, rule])
+    active = [call for call in calls if outcome.active_at(call[0])]
+    warning = next((call for call in active if call[1] == "warned"), None)
+    blind = sum(v == "unknown" for _, v, _ in active)
+    warned_at, stage, progressed = None, None, False
+    if warning is not None:
+        warned_at, _, stage = warning
+        progressed = any(
+            warned_at < t and (outcome.ended_at is None or t < outcome.ended_at) for t in result.progress[attempt]
+        )
     if outcome.kind in _CENSORED:
         standing: Standing = "censored"
     elif warned_at is not None:
@@ -280,7 +313,7 @@ def _score(result: Replay, attempt: Attempt, rule: Rule, outcome: HeldOutcome) -
         standing = "unknown"
     else:
         standing = "quiet"
-    return RuleScore(standing, warned_at, len(active), blind)
+    return RuleScore(standing, warned_at, len(active), blind, stage, progressed)
 
 
 def _tally(scores: list[AttemptScore]) -> dict[str, object]:
@@ -323,3 +356,120 @@ def _paired(scores: list[AttemptScore]) -> dict[str, object]:
 
 def _share(part: int, whole: int) -> float | None:
     return round(part / whole, 4) if whole else None
+
+
+Source = Literal["held-out", "fixture"]
+Decision = Literal["promote", "hold", "insufficient"]
+MIN_PRS = 20
+_Z = 1.959964
+
+
+def promotion(
+    reconciliation: Reconciliation, prs: Mapping[StageKey, str], source: Source, min_prs: int = MIN_PRS,
+) -> dict[str, object]:
+    """Decide whether the stage rule beats the fixed rule, counting each independent PR once."""
+    if source not in get_args(Source):
+        raise ValueError("unknown evidence source")
+    if min_prs < MIN_PRS:
+        raise ValueError("the PR floor can be raised but not lowered")
+    if any(StageKey(s.project, s.attempt) not in prs for s in reconciliation.scores):
+        raise ValueError("every attempt needs its PR")
+    labeled = [s for s in reconciliation.scores if s.rules and s.outcome.kind not in _CENSORED]
+    ambiguous = {rule: _ambiguous(labeled, rule) for rule in RULES}
+    figures = _figures(labeled, prs)
+    reasons = _bar(figures, source, min_prs)
+    if not reasons and ambiguous["stage"]:
+        clear = [s for s in labeled if StageKey(s.project, s.attempt) not in ambiguous["stage"]]
+        if _bar(_figures(clear, prs), source, min_prs):
+            reasons = ["ambiguous-early-warnings"]
+    insufficient = {"fixture", "too-few-timeout-prs", "too-few-useful-prs"}
+    decision: Decision = "promote" if not reasons else "insufficient" if insufficient & set(reasons) else "hold"
+    return {
+        "decision": decision,
+        "reasons": reasons,
+        "source": source,
+        "min_prs": min_prs,
+        "prs": figures["prs"],
+        "rules": {rule: {**figures["rules"][rule], "ambiguous_attempts": len(ambiguous[rule])} for rule in RULES},
+    }
+
+
+def _ambiguous(scores: list[AttemptScore], rule: Rule) -> set[StageKey]:
+    """Attempts sharing a first warning (group, stage, offset from launch) with an attempt of the opposite outcome."""
+    alike: dict[tuple[object, ...], list[AttemptScore]] = {}
+    for s in scores:
+        score = s.rules[rule]
+        if score.standing == "warned" and s.outcome.kind in (*_USEFUL, "timeout"):
+            alike.setdefault((s.group, score.stage, score.warned_at - s.outcome.launched_at), []).append(s)
+    return {
+        StageKey(s.project, s.attempt)
+        for same in alike.values()
+        if len({s.outcome.kind == "timeout" for s in same}) == 2
+        for s in same
+    }
+
+
+def _figures(scores: list[AttemptScore], prs: Mapping[StageKey, str]) -> dict[str, object]:
+    def pr(s: AttemptScore) -> str:
+        return prs[StageKey(s.project, s.attempt)]
+
+    timeouts = [s for s in scores if s.outcome.kind == "timeout"]
+    useful = [s for s in scores if s.outcome.kind in _USEFUL]
+    timeout_prs, useful_prs = {pr(s) for s in timeouts}, {pr(s) for s in useful}
+    rules = {}
+    for rule in RULES:
+        leads: dict[str, list[float]] = {}
+        preceded = set()
+        for s in timeouts:
+            score = s.rules[rule]
+            if score.standing != "warned":
+                continue
+            if score.progressed:
+                preceded.add(pr(s))
+            else:
+                leads.setdefault(pr(s), []).append(s.outcome.ended_at - score.warned_at)
+        false = {pr(s) for s in useful if s.rules[rule].standing == "warned"}
+        per_pr = [statistics.median(v) for v in leads.values()]
+        rules[rule] = {
+            "detected": _interval(len(leads), len(timeout_prs)),
+            "preceded_progress": len(preceded - leads.keys()),
+            "useful_lead": {"prs": len(per_pr), "median": statistics.median(per_pr), "min": min(per_pr)}
+            if per_pr else None,
+            "false_warning": _interval(len(false), len(useful_prs)),
+        }
+    return {"prs": {"timeout": len(timeout_prs), "useful": len(useful_prs)}, "rules": rules}
+
+
+def _bar(figures: dict[str, object], source: Source, min_prs: int) -> list[str]:
+    stage, fixed = figures["rules"]["stage"], figures["rules"]["fixed"]
+    reasons = []
+    if source != "held-out":
+        reasons.append("fixture")
+    if figures["prs"]["timeout"] < min_prs:
+        reasons.append("too-few-timeout-prs")
+    if figures["prs"]["useful"] < min_prs:
+        reasons.append("too-few-useful-prs")
+    if reasons:
+        return reasons
+    if stage["detected"]["prs"] < fixed["detected"]["prs"]:
+        reasons.append("worse-timeout-coverage")
+    lead, baseline = stage["useful_lead"], fixed["useful_lead"]
+    if lead is None or (baseline is not None and lead["median"] < baseline["median"]):
+        reasons.append("no-useful-lead")
+    false, other = stage["false_warning"], fixed["false_warning"]
+    if false["prs"] >= other["prs"] or false["wilson"][1] >= other["rate"]:
+        reasons.append("not-fewer-false-warnings")
+    return reasons
+
+
+def _interval(part: int, whole: int) -> dict[str, object]:
+    return {"prs": part, "of": whole, "rate": _share(part, whole), "wilson": _wilson(part, whole)}
+
+
+def _wilson(part: int, whole: int) -> tuple[float, float] | None:
+    if not whole:
+        return None
+    rate, spread = part / whole, _Z * _Z / whole
+    centre = (rate + spread / 2) / (1 + spread)
+    half = _Z * math.sqrt(rate * (1 - rate) / whole + spread / (4 * whole)) / (1 + spread)
+    return round(max(0.0, centre - half), 4), round(min(1.0, centre + half), 4)
