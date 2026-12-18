@@ -23,9 +23,9 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, ArmOutcome, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
 )
 from lib.qa_trial_limits import (
-    CLEAN_PAIR, LEDGER_FILE, NEON_PAIR, TRIAL_PAIRS, TRIAL_PROVIDERS, MeterObservation, PairBudgetApproval, PairOptIn,
-    PairStopCapability, PreflightAuthorization, StopReason, TrialLedger, TrialPair, TrialTarget, check_launch_budget,
-    validate_preflight,
+    CLEAN_PAIR, LEDGER_FILE, MAX_ARM_TIMEOUT_SECONDS, NEON_PAIR, TRIAL_PAIRS, MeterObservation, PairBudgetApproval,
+    PairOptIn, PairStopCapability, PreflightAuthorization, StopReason, TrialLedger, TrialPair, TrialTarget,
+    check_launch_budget, validate_preflight,
 )
 from lib.qa_trial_profiles import (
     OMITTED, PIN, BoundProfile, Capabilities, ProfileRequest, ProfileVerdict, bind_profile, claude_receipt,
@@ -40,8 +40,8 @@ from lib.redact import redact
 from lib.usage_readings import CLOCK_SKEW_SECONDS, LIVE, SOURCES, Reading, _number, used_fraction
 from scripts.qa_gemini_stop_check import CASES, ISOLATION, SCHEMA_VERSION, _profile, _runtime
 from scripts.qa_trial_preflight import (
-    ArmObservation, CanaryAssessment, HostedArms, PairLaunch, _canonical, _frozen_digest_matches, _isolated_ledger,
-    _record_fields,
+    POLL_SECONDS, ArmObservation, CanaryAssessment, HostedArms, PairLaunch, _canonical, _frozen_digest_matches,
+    _isolated_ledger, _record_fields,
 )
 
 Collector = Callable[[Runner, str], Observations | None]
@@ -581,7 +581,8 @@ def prepare_neon_pair(
         except ValueError as error:
             mismatched.add(str(error))
     _refuse(mismatched)
-    _refuse(set(teardown_refusals(teardown, now=now, runner=arms[GEMINI].runner, lane=lanes[GEMINI])))
+    refused = teardown_refusals(teardown, now=now, runner=arms[GEMINI].runner, lane=lanes[GEMINI])
+    _refuse(set(refused or _proof_refusals(teardown, now=now + MAX_ARM_TIMEOUT_SECONDS + POLL_SECONDS)))
 
     meter = LiveMeter(meter_readers, pair=NEON_PAIR, clock=clock)
     _refuse(set() if meter.observe().available else {"meter-not-live"})
@@ -604,6 +605,7 @@ class PairRecord:
     spend: dict | None
     shutdown: dict[str, object]
     reasons: dict[str, tuple[str, ...]]
+    pair: str | None = None
     routing_authority: Literal["none"] = field(default="none", init=False)
     launch_authority: Literal["none"] = field(default="none", init=False)
 
@@ -611,15 +613,16 @@ class PairRecord:
     def of(
         cls, launch: PairLaunch, arms: HostedPairArms, *, payload_digest: str, terminal: Mapping[str, bool | None],
     ) -> PairRecord:
+        providers = arms._pair.providers
         assignment = {
-            "order": TRIAL_PROVIDERS,
-            "lane_ids": {p: arms._arms[p].lane_id for p in TRIAL_PROVIDERS},
+            "order": providers,
+            "lane_ids": {p: arms._arms[p].lane_id for p in providers},
             "payload_digest": _group_hex(payload_digest, 64, 8),
         }
         profiles = {}
         stages = {}
         browser = {}
-        for provider in TRIAL_PROVIDERS:
+        for provider in providers:
             bound = arms._arms[provider].bound
             outcome = launch.dispositions[provider].outcome
             started = provider in launch.attempted and provider in arms._started
@@ -637,20 +640,23 @@ class PairRecord:
             browser[provider] = "not_observed" if ok is None else "verified" if ok else "unverified"
         summary = launch.ledger or {}
         shutdown = {
-            "stop_confirmed": {p: launch.dispositions[p].stop_confirmed for p in TRIAL_PROVIDERS},
+            "stop_confirmed": {p: launch.dispositions[p].stop_confirmed for p in providers},
             "terminal_confirmed": dict(terminal),
             "escalation_required": bool(summary.get("escalation_required"))
             or any(confirmed is False for confirmed in terminal.values()),
             "unconfirmed_stop_count": summary.get("unconfirmed_stop_count"),
         }
-        reasons = {p: launch.dispositions[p].reasons for p in TRIAL_PROVIDERS}
-        return cls(assignment, profiles, stages, browser, summary.get("spend"), shutdown, reasons)
+        reasons = {p: launch.dispositions[p].reasons for p in providers}
+        pair = None if arms._pair == CLEAN_PAIR else arms._pair.pair_id
+        return cls(assignment, profiles, stages, browser, summary.get("spend"), shutdown, reasons, pair)
 
     def render(self) -> str:
         if any(len(codes) > 32 or any(len(code) > 128 for code in codes) for codes in self.reasons.values()):
             raise ValueError("unsafe pair record")
         data = asdict(self)
         del data["routing_authority"], data["launch_authority"]
+        if data["pair"] is None:
+            del data["pair"]
         out = _canonical(data)
         if redact(out) != out or _PRIVATE_PATH.search(out) or _UNGROUPED_HEX.search(out):
             raise ValueError("unsafe pair record")
