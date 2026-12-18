@@ -21,8 +21,8 @@ import pytest
 from lib.qa_browser_evidence import sanitize_report
 from lib.qa_capabilities import MEASURED, UNAVAILABLE
 from lib.qa_hosted_pair import (
-    NEON_INPUT_UNKNOWNS, HostedPairArms, LiveMeter, PairArm, PairRecord, assess_neon_pair, claude_collector,
-    cursor_collector, neon_profile, qualify_neon_attempt, teardown_refusals,
+    NEON_INPUT_UNKNOWNS, HostedPairArms, LiveMeter, NeonRefusal, PairArm, PairRecord, assess_neon_pair,
+    claude_collector, cursor_collector, neon_profile, prepare_neon_pair, qualify_neon_attempt, teardown_refusals,
 )
 from lib.qa_runners import AccountTarget, LaunchError
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner, claude_probe_job
@@ -1354,7 +1354,8 @@ def test_hosted_pair_doc_lists_codes():
         "receipts", "target", "opt_in", "approval", "stop_capability", "meter", "teardown", "recorded_at", "result",
         "receipt:gemini-trial", "evidence-invalid:<name>", "opt-in-pair-mismatch", "approval-pair-mismatch",
         "stop-capability-pair-mismatch", "teardown-proof-missing", "teardown-proof-refused", "teardown-proof-stale",
-        "teardown-proof-mismatch",
+        "teardown-proof-mismatch", "prepare_neon_pair", "NeonRefusal", "PreparedNeonPair", "input-unknown:<name>",
+        "arm:<provider>", "ledger-dir", "meter-reader:<provider>", "payload-mismatch", "payload-unsafe",
     }
     for code in codes:
         assert f"`{code}`" in doc, code
@@ -1719,3 +1720,219 @@ def test_original_assessment_unchanged_by_neon_records(neon_evidence, trial_evid
     clean_under_neon = assess_neon_pair(trial_evidence, now=FIXTURE_NOW, env=trial_env)
     assert clean_under_neon.decision == "no-go"
     assert foreign <= set(clean_under_neon.reasons)
+
+
+def _neon_reader(provider, source=None, **fields):
+    reading = replace(FRESH, **{"observed_at": FIXTURE_NOW, **fields})
+    return lambda: (reading, source or NEON_READERS[provider]()[1])
+
+
+def _neon_proof(runner):
+    lane = lane_for(neon_profile(GEMINI_ENV), lane_id="lane", brief="brief", repo="acme/app",
+                    base_ref=TARGET.revision, environment_name=GEMINI_ENV)
+    return {"recorded_at": FIXTURE_NOW - 60, "result": _ready_result(runner, lane)}
+
+
+@pytest.fixture
+def neon_prepare(local, tmp_path, neon_evidence, trial_evidence, trial_env, monkeypatch):
+    starts, launches, events = [], [], []
+    monkeypatch.setattr(LocalProcessTransport, "start", lambda self, *args: starts.append(args))
+    for provider, receipt in neon_evidence["receipts"].items():
+        for name in ("workspace_root", "datastore_root", "evidence_root"):
+            receipt["paths"][name] = str(tmp_path / "receipts" / provider / name)
+    gemini = _gemini_arm(tmp_path)
+    neon_evidence["teardown"] = _neon_proof(gemini.runner)
+    arms = {CLAUDE: local.arms[CLAUDE], GEMINI: gemini}
+    for provider, arm in arms.items():
+        monkeypatch.setattr(arm.runner, "launch", lambda lane, p=provider: launches.append(p))
+    monkeypatch.setattr(arms[CLAUDE].runner, "ping", lambda: "2.1.0")
+    case = SimpleNamespace(
+        tmp=tmp_path, local=local, evidence=neon_evidence, clean=trial_evidence, env=trial_env, arms=arms,
+        readers={p: _neon_reader(p) for p in NEON_PAIR.providers}, ledger_dir=tmp_path / "ledger",
+        starts=starts, launches=launches, events=events, monkeypatch=monkeypatch,
+    )
+
+    def run():
+        for provider, arm in case.arms.items():
+            ping = arm.runner.ping
+            monkeypatch.setattr(arm.runner, "ping", lambda p=provider, ping=ping: events.append(("ping", p)) or ping())
+        readers = {
+            p: (lambda p=p, read=read: events.append(("read", p)) or read()) for p, read in case.readers.items()
+        }
+        return prepare_neon_pair(case.evidence, case.arms, repo="acme/app", meter_readers=readers,
+                                 ledger_dir=case.ledger_dir, env=case.env, clock=lambda: FIXTURE_NOW)
+
+    case.run = run
+    return case
+
+
+def _evidence(edit):
+    return lambda case: edit(case.evidence)
+
+
+def _arm_change(provider, **fields):
+    return lambda case: case.arms.update({provider: replace(case.arms[provider], **fields)})
+
+
+def _ledger_file(content):
+    def edit(case):
+        case.ledger_dir.mkdir()
+        (case.ledger_dir / "trial-ledger.jsonl").write_text(content)
+    return edit
+
+
+def _clean_ledger(case):
+    TrialLedger(case.ledger_dir).launch(good_auth(), FakeLauncher(), provider=CLAUDE, worst_case_cost=COST)
+    assert (case.ledger_dir / "trial-ledger.jsonl").stat().st_size > 0
+
+
+def _gemini_root(kind):
+    def edit(case):
+        root = case.tmp / "gemini"
+        if kind == "non-empty":
+            root.mkdir()
+            (root / "left-over").write_text("x")
+        else:
+            (case.tmp / "elsewhere").mkdir()
+            root.symlink_to(case.tmp / "elsewhere")
+    return edit
+
+
+def _mismatched_payload(case):
+    real = blinded_arm_payload
+    case.monkeypatch.setattr(
+        sys.modules[PairRecord.__module__], "blinded_arm_payload",
+        lambda receipt, **kwargs: {**real(receipt, **kwargs), "arm": receipt.provider},
+    )
+
+
+def _proof_edit(edit):
+    return lambda case: case.evidence.update(teardown=edit(case.evidence["teardown"]))
+
+
+def _origin_profile_proof(case):
+    runner = case.arms[GEMINI].runner
+    lane = lane_for(neon_profile(GEMINI_ENV), lane_id="lane", brief="brief", repo="acme/app",
+                    base_ref=TARGET.revision, environment_name=GEMINI_ENV)
+    case.evidence["teardown"]["result"]["profile"] = stop_check._profile(build_invocation(runner.workspace, lane))
+
+
+def _fake_transport(case):
+    case.arms[GEMINI].runner.transport = _FakeTransport()
+
+
+def _shutdown_unknown(case):
+    runner = case.arms[GEMINI].runner
+    case.monkeypatch.setattr(runner, "_read_records", lambda directory: {
+        "gemini-trial-a": SimpleNamespace(state="shutdown-unknown")})
+
+
+def _raising_claude_ping(case):
+    def ping():
+        raise LaunchError("claude cli unavailable")
+    case.monkeypatch.setattr(case.arms[CLAUDE].runner, "ping", ping)
+
+
+NEON_PREPARE_REFUSALS = [
+    *((f"drop-{name}", _evidence(_drop(name)), f"input-unknown:{name.replace('_', '-')}", "static")
+      for name in ("target", "opt_in", "approval", "meter", "stop_capability", "teardown")),
+    *((f"drop-receipt-{p}", _evidence(_drop("receipts", p)), f"input-unknown:receipt:{p}", "static")
+      for p in NEON_PAIR.providers),
+    ("no-evidence", lambda case: setattr(case, "evidence", None), "input-unknown:evidence", "static"),
+    ("no-gemini-arm", lambda case: case.arms.pop(GEMINI), "input-unknown:arm:gemini-trial", "static"),
+    ("no-ledger-dir", lambda case: setattr(case, "ledger_dir", None), "input-unknown:ledger-dir", "static"),
+    ("no-gemini-reader", lambda case: case.readers.pop(GEMINI), "input-unknown:meter-reader:gemini-trial", "static"),
+    ("clean-pair-evidence", lambda case: setattr(case, "evidence", case.clean), "evidence-invalid:opt_in", "static"),
+    ("foreign-approval", _evidence(_set("approval", "pair", value=CLEAN_PAIR.pair_id)), "approval-pair-mismatch",
+     "static"),
+    ("changed-target", _evidence(_set("target", "revision", value="0" * 40)), "opt-in-target-mismatch", "static"),
+    ("cursor-arm-added", lambda case: case.arms.update({CURSOR: case.local.arms[CURSOR]}), "pair-invalid:arms",
+     "static"),
+    ("cursor-in-gemini-slot", lambda case: case.arms.update(
+        {GEMINI: _gemini_arm(case.tmp / "cursor", runner=case.local.arms[CURSOR].runner)}), "pair-invalid:arms",
+     "static"),
+    ("claude-profile", lambda case: _arm_change(CLAUDE, request=replace(
+        case.arms[CLAUDE].request, model="claude-not-offered"))(case), "profile-unbound:claude-cloud", "static"),
+    ("ledger-used-clean", _clean_ledger, "ledger-used", "static"),
+    ("ledger-used-neon", _ledger_file('{"pair":"claude-gemini-neon-clean-v1"}\n'), "ledger-used", "static"),
+    ("ledger-file", lambda case: case.ledger_dir.write_text("x"), "ledger-invalid", "static"),
+    ("ledger-no-parent", lambda case: setattr(case, "ledger_dir", case.tmp / "missing" / "ledger"),
+     "ledger-invalid", "static"),
+    ("ledger-in-receipt-root", lambda case: setattr(
+        case, "ledger_dir", case.tmp / "receipts" / CLAUDE / "workspace_root" / "ledger"), "ledger-not-isolated",
+     "static"),
+    ("gemini-root-non-empty", _gemini_root("non-empty"), "work-root-not-fresh:gemini-trial", "static"),
+    ("gemini-root-symlink", _gemini_root("symlink"), "work-root-not-fresh:gemini-trial", "static"),
+    ("payload-mismatch", _mismatched_payload, "payload-mismatch", "static"),
+    ("payload-unsafe", _arm_change(CLAUDE, lane_id="clean-dashboard"), "payload-unsafe", "static"),
+    ("teardown-refused", _evidence(_set("teardown", "result", "status", value="refused")),
+     "teardown-proof-refused", "static"),
+    ("teardown-stale", _evidence(_set("teardown", "recorded_at", value=FIXTURE_NOW - 3601)),
+     "teardown-proof-stale", "static"),
+    ("teardown-runtime", _proof_edit(_nested("runtime", digest="sha256:" + "0" * 64)), "teardown-proof-mismatch",
+     "static"),
+    ("teardown-profile", _proof_edit(_nested("profile", digest="sha256:" + "0" * 64)), "teardown-proof-mismatch",
+     "static"),
+    ("teardown-origin-profile", _origin_profile_proof, "teardown-proof-mismatch", "static"),
+    ("teardown-fake-transport", _fake_transport, "teardown-proof-mismatch", "static"),
+    ("meter-stale-gemini", lambda case: case.readers.update({GEMINI: _neon_reader(
+        GEMINI, observed_at=FIXTURE_NOW - 301)}), "meter-not-live", "meter"),
+    ("meter-cursor-in-gemini-slot", lambda case: case.readers.update({GEMINI: _neon_reader(GEMINI, LIVE)}),
+     "meter-not-live", "meter"),
+    ("gemini-shutdown-unknown", _shutdown_unknown, "stop-capability-unreachable:gemini-trial", "stop"),
+    ("claude-ping-raises", _raising_claude_ping, "stop-capability-unreachable:claude-cloud", "stop"),
+]
+
+
+@pytest.mark.parametrize("edit,code,stage", [c[1:] for c in NEON_PREPARE_REFUSALS],
+                         ids=[c[0] for c in NEON_PREPARE_REFUSALS])
+def test_neon_prepare_refuses_before_any_call(neon_prepare, edit, code, stage):
+    case = neon_prepare
+    edit(case)
+    ledger_existed = case.ledger_dir is not None and case.ledger_dir.exists()
+    before = _snapshot(case.tmp)
+    with pytest.raises(NeonRefusal) as refused:
+        case.run()
+    assert code in refused.value.reasons
+    assert str(refused.value) == ",".join(refused.value.reasons)
+    assert not case.launches and not case.starts
+    assert not list((case.tmp / "attempts").iterdir())
+    assert _snapshot(case.tmp) == before
+    if not ledger_existed:
+        assert case.ledger_dir is None or not case.ledger_dir.exists()
+    pings = [event for event in case.events if event[0] == "ping"]
+    if stage == "static":
+        assert case.events == []
+    elif stage == "meter":
+        assert case.events and not pings
+    else:
+        assert [p for _, p in pings] == list(NEON_PAIR.providers)
+
+
+def test_neon_prepare_binds_fresh_authority(neon_prepare):
+    case = neon_prepare
+    evidence = json.loads(json.dumps(case.evidence))
+    prepared = case.run()
+    target = TrialTarget(**evidence["target"])
+    assert prepared.arms._target == target and prepared.arms._pair == NEON_PAIR
+    assert prepared.arms._readiness.pair == NEON_PAIR.pair_id and prepared.arms._readiness.live_qualified
+    assert prepared.arms._teardown == evidence["teardown"]
+    auth = prepared.authorization
+    for record in (auth.opt_in, auth.approval):
+        assert (record.pair, record.revision, record.manifest_digest) == (
+            NEON_PAIR.pair_id, target.revision, target.manifest_digest)
+    assert auth.target == target and auth.opt_in.enabled and auth.approval.approved
+    assert auth.stop_capability.pair == NEON_PAIR.pair_id
+    assert set(auth.stop_capability.confirmed_providers) == set(NEON_PAIR.providers)
+    blinded = {p: blinded_arm_payload(_load_evidence(evidence)[0][p]) for p in (CLAUDE,)}
+    assert prepared.payload == blinded[CLAUDE] == case.local.payload
+    assert prepared.ledger_dir == case.ledger_dir and not case.ledger_dir.exists()
+    assert prepared.meter.observe().available
+    assert case.events[:4] == [("read", CLAUDE), ("read", GEMINI), ("ping", CLAUDE), ("ping", GEMINI)]
+    assert not case.launches and not case.starts and not list((case.tmp / "attempts").iterdir())
+
+    case.evidence["target"]["revision"] = "0" * 40
+    case.evidence["teardown"]["recorded_at"] = 0
+    case.evidence["receipts"][CLAUDE]["control"]["control_id"] = "changed"
+    assert prepared.arms._target == target and prepared.arms._teardown == evidence["teardown"]
+    assert prepared.payload == case.local.payload
