@@ -22,7 +22,7 @@ from lib.qa_browser_evidence import sanitize_report
 from lib.qa_capabilities import MEASURED, UNAVAILABLE
 from lib.qa_hosted_pair import (
     NEON_INPUT_UNKNOWNS, HostedPairArms, LiveMeter, NeonRefusal, PairArm, PairRecord, assess_neon_pair,
-    _load_neon_evidence, claude_collector, cursor_collector, launch_neon_pair, neon_profile, prepare_neon_pair, qualify_neon_attempt,
+    _launch_prepared, _load_neon_evidence, claude_collector, cursor_collector, launch_neon_pair, neon_profile, prepare_neon_pair, qualify_neon_attempt,
     teardown_refusals,
 )
 from lib.qa_runners import AccountTarget, LaunchError
@@ -1973,6 +1973,15 @@ def test_neon_teardown_window_edge(neon_prepare):
     assessed = assess_neon_pair(case.evidence, now=FIXTURE_NOW, env=case.env)
     assert (assessed.decision, assessed.reasons) == ("go", ())
 
+    case.evidence["teardown"]["recorded_at"] = FIXTURE_NOW - LAUNCH_FRESH - 1
+    case.events.clear()
+    now = [FIXTURE_NOW]
+    _tracking_readers(case, now, step=1)
+    _stepping_pings(case, now, 1)
+    with pytest.raises(NeonRefusal) as refused:
+        case.run(clock=lambda: now[0])
+    assert refused.value.reasons == ("teardown-proof-stale",) and case.events == [] and now[0] == FIXTURE_NOW
+
 
 def test_neon_prepare_binds_fresh_authority(neon_prepare):
     case = neon_prepare
@@ -2108,12 +2117,14 @@ def test_neon_pair_rejects_third_launch_and_foreign_authority(neon_prepare):
     assert (case.tmp / "ledger" / "trial-ledger.jsonl").read_bytes() == ledger_bytes
 
 
-def _tracking_readers(case, now, *, stale_gemini=False, advance_to=None):
+def _tracking_readers(case, now, *, stale_gemini=False, advance_to=None, step=0):
     calls = dict.fromkeys(NEON_PAIR.providers, 0)
 
     def reader(provider):
         def read():
             calls[provider] += 1
+            if calls[provider] == 1:
+                now[0] += step
             if calls[provider] == 3 and provider == CLAUDE and advance_to is not None:
                 now[0] = advance_to
             observed = now[0] - 301 if stale_gemini and provider == GEMINI and calls[provider] == 3 else now[0]
@@ -2128,14 +2139,19 @@ STOPS_BETWEEN_ARMS = {
     "operator-stop-after-claude": ({}, (False, False, True), ["not_launched"], ("operator_cancelled",)),
     "proof-stale-at-boundary": (dict(advance_to=FIXTURE_NOW + DEFAULT_MAX_AGE_SECONDS), (),
                                 ["reserved", "failed_start"], ("launch-failed",)),
+    "proof-stale-one-second-past-window": (
+        dict(age=LAUNCH_FRESH - 2, step=1, advance_to=FIXTURE_NOW + 2 + MAX_ARM_TIMEOUT_SECONDS + POLL_SECONDS + 1),
+        (), ["reserved", "failed_start"], ("launch-failed",)),
 }
 
 
 @pytest.mark.parametrize("variant", STOPS_BETWEEN_ARMS)
 def test_neon_pair_stops_between_arms(neon_prepare, variant):
     readers, stops, gemini_stages, gemini_reasons = STOPS_BETWEEN_ARMS[variant]
+    readers = dict(readers)
     case = neon_prepare
     _live_neon(case)
+    case.evidence["teardown"]["recorded_at"] = FIXTURE_NOW - readers.pop("age", 60)
     now = [FIXTURE_NOW]
     _tracking_readers(case, now, **readers)
     launch, record = _launch_neon(case, stops, clock=lambda: now[0])
@@ -2144,6 +2160,78 @@ def test_neon_pair_stops_between_arms(neon_prepare, variant):
     assert record.stages == {CLAUDE: ["reserved", "launched", "returned"], GEMINI: gemini_stages}
     assert launch.dispositions[GEMINI].reasons == gemini_reasons
     assert json.loads((case.ledger_dir / "pair-record.json").read_text())["pair"] == NEON_PAIR.pair_id
+
+
+def _stepping_pings(case, now, step):
+    for arm in case.arms.values():
+        ping = arm.runner.ping
+        case.monkeypatch.setattr(arm.runner, "ping", lambda ping=ping: now.__setitem__(0, now[0] + step) or ping())
+
+
+def _assert_no_arm_started(case):
+    assert not case.ledger_dir.exists()
+    assert not case.launches and not case.starts and not case.local.cli.launches
+    assert not list((case.tmp / "attempts").iterdir())
+
+
+@pytest.mark.parametrize("entry", ["prepare", "launch"])
+@pytest.mark.parametrize("where", ["meter-reads", "pings"])
+def test_neon_runway_refuses_when_validation_outlasts_window(neon_prepare, where, entry):
+    case = neon_prepare
+    case.evidence["teardown"]["recorded_at"] = FIXTURE_NOW - LAUNCH_FRESH
+    now = [FIXTURE_NOW]
+    if where == "meter-reads":
+        _tracking_readers(case, now, step=1)
+    else:
+        _stepping_pings(case, now, 1)
+    with pytest.raises(NeonRefusal) as refused:
+        if entry == "prepare":
+            case.run(clock=lambda: now[0])
+        else:
+            _live_neon(case)
+            _launch_neon(case, clock=lambda: now[0])
+    assert refused.value.reasons == ("teardown-proof-stale",)
+    assert now[0] == FIXTURE_NOW + 2
+    assert case.events == [("read", CLAUDE), ("read", GEMINI), ("ping", CLAUDE), ("ping", GEMINI)]
+    _assert_no_arm_started(case)
+
+
+@pytest.mark.parametrize("age,step", [(LAUNCH_FRESH, 0), (LAUNCH_FRESH - 2, 1)])
+def test_neon_last_launch_window(neon_prepare, age, step):
+    case = neon_prepare
+    _live_neon(case)
+    case.evidence["teardown"]["recorded_at"] = FIXTURE_NOW - age
+    now = [FIXTURE_NOW]
+    last_start = FIXTURE_NOW + 2 * step + MAX_ARM_TIMEOUT_SECONDS + POLL_SECONDS
+    _tracking_readers(case, now, step=step, advance_to=last_start)
+    launch, record = _launch_neon(case, clock=lambda: now[0])
+    assert now[0] - case.evidence["teardown"]["recorded_at"] == DEFAULT_MAX_AGE_SECONDS
+    assert {p: d.outcome for p, d in launch.dispositions.items()} == dict.fromkeys(NEON_PAIR.providers, "returned")
+    assert record.stages == dict.fromkeys(NEON_PAIR.providers, ["reserved", "launched", "returned"])
+    assert len(case.local.cli.launches) == 1 and case.launches == [GEMINI]
+
+
+def test_neon_pair_refuses_delayed_first_arm(neon_prepare):
+    case = neon_prepare
+    _live_neon(case)
+    case.evidence["teardown"]["recorded_at"] = FIXTURE_NOW - LAUNCH_FRESH
+    now = [FIXTURE_NOW]
+    operator = SimpleNamespace(stop_requested=lambda: False)
+
+    def launch(delay):
+        prepared = case.run(clock=lambda: now[0])
+        now[0] += delay
+        return _launch_prepared(prepared, operator=operator, monotonic=lambda: 0.0, sleep=lambda seconds: None)
+
+    with pytest.raises(NeonRefusal) as refused:
+        launch(1)
+    assert refused.value.reasons == ("teardown-proof-stale",)
+    _assert_no_arm_started(case)
+
+    now[0] = FIXTURE_NOW
+    launched, record = launch(0)
+    assert {p: d.outcome for p, d in launched.dispositions.items()} == dict.fromkeys(NEON_PAIR.providers, "returned")
+    assert len(case.local.cli.launches) == 1 and case.launches == [GEMINI]
 
 
 def test_original_pair_unchanged_by_neon(neon_prepare, tmp_path):

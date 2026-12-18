@@ -136,6 +136,10 @@ def _proof_refusals(proof: object, *, now: float) -> tuple[str, ...]:
     return ()
 
 
+def _runway_refusals(proof: object, *, now: float) -> tuple[str, ...]:
+    return _proof_refusals(proof, now=now + MAX_ARM_TIMEOUT_SECONDS + POLL_SECONDS)
+
+
 def teardown_refusals(proof: object, *, now: float, runner: GeminiTrialRunner, lane: Lane) -> tuple[str, ...]:
     if refused := _proof_refusals(proof, now=now):
         return refused
@@ -582,7 +586,7 @@ def prepare_neon_pair(
             mismatched.add(str(error))
     _refuse(mismatched)
     refused = teardown_refusals(teardown, now=now, runner=arms[GEMINI].runner, lane=lanes[GEMINI])
-    _refuse(set(refused or _proof_refusals(teardown, now=now + MAX_ARM_TIMEOUT_SECONDS + POLL_SECONDS)))
+    _refuse(set(refused or _runway_refusals(teardown, now=now)))
 
     meter = LiveMeter(meter_readers, pair=NEON_PAIR, clock=clock)
     _refuse(set() if meter.observe().available else {"meter-not-live"})
@@ -593,6 +597,7 @@ def prepare_neon_pair(
         except Exception:
             unreachable.add(f"stop-capability-unreachable:{provider}")
     _refuse(unreachable)
+    _refuse(set(_runway_refusals(teardown, now=clock())))
     return PreparedNeonPair(pair_arms, auth, payload, meter, ledger_dir)
 
 
@@ -605,7 +610,15 @@ def launch_neon_pair(
     prepared = prepare_neon_pair(
         evidence, arms, repo=repo, meter_readers=meter_readers, ledger_dir=ledger_dir, env=env, clock=clock,
     )
+    return _launch_prepared(prepared, operator=operator, monotonic=monotonic, sleep=sleep)
+
+
+def _launch_prepared(
+    prepared: PreparedNeonPair, *, operator: OperatorControl, monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> tuple[PairLaunch, PairRecord]:
     pair_arms, auth = prepared.arms, prepared.authorization
+    _refuse(set(_runway_refusals(pair_arms._teardown, now=pair_arms._clock())))
     budget = validate_preflight(auth, pair=NEON_PAIR).budget
     assert budget is not None
     ledger = TrialLedger(prepared.ledger_dir, pair=NEON_PAIR)
