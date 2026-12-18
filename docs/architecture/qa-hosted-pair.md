@@ -277,6 +277,45 @@ It writes `pair-record.json` with the `pair` key set to
 `claude-gemini-neon-clean-v1` and returns the launch and the record. When the
 record cannot be written it raises, and the ledger keeps the charge.
 
+## Reconcile the two pairs
+
+`reconcile_pairs` in the [hosted pair library](../../lib/qa_hosted_pair.py)
+takes the text of one Claude versus Cursor `pair-record.json` and one Gemini
+versus Claude `pair-record.json`. Either one can be `None` when that pair has
+no result. It reads nothing else, writes nothing and starts no subprocess.
+There is no command for it.
+
+It returns a `PairReconciliation`. Its `kind` is always `functional-smoke`.
+The result only checks that each pair ran. It is not an evaluation.
+`routing_authority` and `launch_authority` are always `none`. `pairs` has one
+entry for `claude-cursor-clean-v1` and one for `claude-gemini-neon-clean-v1`,
+and each entry has a `status`:
+
+- `recorded`: the record matched its slot. The entry lists the pair's
+  `providers`, the record's `escalation_required` and one `arms` entry per
+  provider. Each arm's `stages`, `reasons`, `browser_evidence` and
+  `stop_confirmed` are copied unchanged. Its `outcome` is its last stage, so
+  `failed_start`, `not_launched` and `stopped` arms stay visible.
+- `missing`: no record was given for the slot. Nothing is inferred for it.
+- `invalid`: the record failed its slot's checks. The entry's `reasons` list
+  one or more of these codes:
+  - `record-unparseable`: the text is not a JSON object, holds `NaN` or
+    `Infinity`, or has malformed stages or reasons.
+  - `record-pair-mismatch`: the `pair` key does not fit the slot. A Claude
+    versus Cursor record has no `pair` key, and a Gemini versus Claude record
+    has `claude-gemini-neon-clean-v1`.
+  - `record-providers-mismatch`: the arm order or any per-arm field lists
+    providers other than the slot's own pair's providers.
+  - `record-authority-invalid`: `routing_authority` or `launch_authority` is
+    not `none`.
+
+A bad or missing record never changes the other pair's entry. The two Claude
+arms stay under their own pair. The result builds no three-arm matched triple,
+picks no winner and compares nothing across pairs. It leaves the original
+recurring controls, manifests and routing unchanged. Its `render` refuses
+output that is unredacted, holds a private path or holds an ungrouped hex
+value.
+
 ## What it never writes
 
 The command writes only the ledger directory, the two arm work roots and

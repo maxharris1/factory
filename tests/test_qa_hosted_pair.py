@@ -22,6 +22,7 @@ from lib.qa_browser_evidence import sanitize_report
 from lib.qa_capabilities import MEASURED, UNAVAILABLE
 from lib.qa_hosted_pair import (
     NEON_INPUT_UNKNOWNS, HostedPairArms, LiveMeter, NeonRefusal, PairArm, PairRecord, assess_neon_pair,
+    reconcile_pairs,
     _launch_prepared, _load_neon_evidence, claude_collector, cursor_collector, launch_neon_pair, neon_profile, prepare_neon_pair, qualify_neon_attempt,
     teardown_refusals,
 )
@@ -32,7 +33,7 @@ from lib.qa_runners.gemini_trial import (
     NEON_LOW, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
 )
 from lib.qa_trial_limits import (
-    CLEAN_PAIR, MAX_ARM_TIMEOUT_SECONDS, NEON_PAIR, MeterObservation, PairBudgetApproval, PairOptIn,
+    CLEAN_PAIR, MAX_ARM_TIMEOUT_SECONDS, NEON_PAIR, TRIAL_PROVIDERS, MeterObservation, PairBudgetApproval, PairOptIn,
     PairStopCapability, StopReason, TrialLedger, TrialPair, TrialTarget, safe_summary, validate_preflight,
 )
 from lib.qa_trial_profiles import ProfileRequest, bind_profile, claude_capabilities, cursor_capabilities
@@ -1324,8 +1325,8 @@ def test_hosted_pair_import_boundary():
     forbidden = (
         "lib.dispatcher", "lib.dispatch", "lib.qa_cloud", "lib.github", "lib.linear", "lib.rule_engine",
         "lib.role_router", "lib.routing_settings", "lib.qa_mixed_policy", "lib.qa_provider_eval", "lib.waiter",
-        "lib.job_run", "lib.schema", "lib.hold", "scripts.qa_provider_trial", "sqlite3", "subprocess", "socket",
-        "urllib", "http",
+        "lib.job_run", "lib.schema", "lib.hold", "scripts.qa_provider_trial", "scripts.qa_matched_controls",
+        "scripts.qa_matched_grade", "lib.qa_three_arm_eval", "sqlite3", "subprocess", "socket", "urllib", "http",
     )
     for module in (hosted, sys.modules[PairRecord.__module__]):
         tree = ast.parse(Path(module.__file__).read_text())
@@ -1362,7 +1363,9 @@ def test_hosted_pair_doc_lists_codes():
         "teardown-proof-mismatch", "prepare_neon_pair", "NeonRefusal", "PreparedNeonPair", "input-unknown:<name>",
         "arm:<provider>", "ledger-dir", "meter-reader:<provider>", "payload-mismatch", "payload-unsafe",
         "MAX_ARM_TIMEOUT_SECONDS", "POLL_SECONDS", "DEFAULT_MAX_AGE_SECONDS", "launch_neon_pair", "launch-failed",
-        "operator_cancelled", "total-limit-reached",
+        "operator_cancelled", "total-limit-reached", "reconcile_pairs", "PairReconciliation", "functional-smoke",
+        "recorded", "missing", "invalid", "record-unparseable", "record-pair-mismatch", "record-providers-mismatch",
+        "record-authority-invalid",
     }
     for code in codes:
         assert f"`{code}`" in doc, code
@@ -2266,3 +2269,110 @@ def test_original_pair_unchanged_by_neon(neon_prepare, tmp_path):
         assert validate_preflight(auth, pair=pair).reasons == (
             "opt-in-pair-mismatch", "approval-pair-mismatch", "stop-capability-pair-mismatch")
     assert not clean.calls
+
+
+def _both_records(case, tmp_path, request):
+    case.ledger_dir = tmp_path / "neon-ledger"
+    _live_neon(case)
+    _launch_neon(case)
+    neon = (case.ledger_dir / "pair-record.json").read_text()
+    _launch_local(tmp_path, request)
+    return (tmp_path / "ledger" / "pair-record.json").read_text(), neon
+
+
+def _expected_arms(text):
+    data = json.loads(text)
+    return {
+        p: {"stages": data["stages"][p], "outcome": data["stages"][p][-1], "reasons": data["reasons"][p],
+            "browser_evidence": data["browser_evidence"][p], "stop_confirmed": data["shutdown"]["stop_confirmed"][p]}
+        for p in data["assignment"]["order"]
+    }
+
+
+def test_reconcile_both_pair_formats_offline(neon_prepare, tmp_path, request):
+    clean, neon = _both_records(neon_prepare, tmp_path, request)
+    AUDIT.allowed, AUDIT.events, AUDIT.active = (), [], True
+    try:
+        result = reconcile_pairs(clean, neon)
+        out = result.render()
+    finally:
+        AUDIT.active = False
+    assert AUDIT.events == []
+    assert result.kind == "functional-smoke"
+    assert result.routing_authority == result.launch_authority == "none"
+    assert result.pairs == {
+        CLEAN_PAIR.pair_id: {"status": "recorded", "providers": list(PROVIDERS), "arms": _expected_arms(clean),
+                             "escalation_required": False},
+        NEON_PAIR.pair_id: {"status": "recorded", "providers": list(NEON_PAIR.providers), "arms": _expected_arms(neon),
+                            "escalation_required": False},
+    }
+    assert {arm["outcome"] for entry in result.pairs.values() for arm in entry["arms"].values()} == {"returned"}
+    assert out == _canonical(dict(json.loads(out), pairs=result.pairs))
+    assert json.loads(out)["kind"] == "functional-smoke"
+    leaky = reconcile_pairs(clean.replace('"reasons":{"claude-cloud":[]', '"reasons":{"claude-cloud":["/Users/x/a"]'), neon)
+    assert leaky.pairs[CLEAN_PAIR.pair_id]["arms"][CLAUDE]["reasons"] == ["/Users/x/a"]
+    with pytest.raises(ValueError, match="unsafe pair reconciliation"):
+        leaky.render()
+
+
+NEON_FAILED_START_RECORD = _canonical(
+    dict(json.loads(CLEAN_FAILED_START_RECORD.replace("cursor-cloud", GEMINI)), pair=NEON_PAIR.pair_id))
+
+
+@pytest.mark.parametrize("variant", ["clean-missing", "neon-missing", "clean-invalid", "neon-swapped", "authority",
+                                     "providers", "nan"])
+def test_reconcile_preserves_disposition_when_one_result_missing(variant):
+    clean, neon = CLEAN_FAILED_START_RECORD, NEON_FAILED_START_RECORD
+    full = reconcile_pairs(clean, neon).pairs
+    assert full[CLEAN_PAIR.pair_id]["arms"] == {
+        CLAUDE: {"stages": ["reserved", "failed_start"], "outcome": "failed_start", "reasons": ["launch-failed"],
+                 "browser_evidence": "not_observed", "stop_confirmed": None},
+        CURSOR: {"stages": ["not_launched"], "outcome": "not_launched", "reasons": ["pair-stopped"],
+                 "browser_evidence": "not_observed", "stop_confirmed": None},
+    }
+    assert full[NEON_PAIR.pair_id]["arms"][GEMINI]["outcome"] == "not_launched"
+    three = json.loads(clean)
+    three["stages"][GEMINI] = ["not_launched"]
+    slots, present, code = {
+        "clean-missing": ((None, neon), NEON_PAIR, None),
+        "neon-missing": ((clean, None), CLEAN_PAIR, None),
+        "clean-invalid": (("{", neon), NEON_PAIR, ["record-unparseable"]),
+        "neon-swapped": ((clean, clean), CLEAN_PAIR, ["record-pair-mismatch", "record-providers-mismatch"]),
+        "authority": ((clean, _canonical(dict(json.loads(neon), routing_authority="allowed"))), CLEAN_PAIR,
+                      ["record-authority-invalid"]),
+        "providers": ((_canonical(three), neon), NEON_PAIR, ["record-providers-mismatch"]),
+        "nan": ((clean, neon.replace("null", "NaN", 1)), CLEAN_PAIR, ["record-unparseable"]),
+    }[variant]
+    result = reconcile_pairs(*slots)
+    other = NEON_PAIR if present == CLEAN_PAIR else CLEAN_PAIR
+    assert result.pairs[present.pair_id] == full[present.pair_id]
+    assert result.pairs[other.pair_id] == (
+        {"status": "missing"} if code is None else {"status": "invalid", "reasons": code})
+    assert json.loads(result.render())["pairs"] == result.pairs
+
+
+def _mappings(value):
+    if isinstance(value, dict):
+        yield value
+        for item in value.values():
+            yield from _mappings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _mappings(item)
+
+
+def test_reconcile_never_builds_matched_triple_or_changes_routing():
+    manifest = Path(hosted.ROOT) / "tests/fixtures/qa_provider_trial/manifest.sha256"
+    before = manifest.read_bytes()
+    result = reconcile_pairs(CLEAN_FAILED_START_RECORD, NEON_FAILED_START_RECORD)
+    data = json.loads(result.render())
+    assert data == {"pairs": result.pairs, "kind": "functional-smoke", "routing_authority": "none",
+                    "launch_authority": "none"}
+    assert all(len(set(mapping) & {CLAUDE, CURSOR, GEMINI}) <= 2 for mapping in _mappings(data))
+    assert {pair: set(entry["arms"]) for pair, entry in data["pairs"].items()} == {
+        CLEAN_PAIR.pair_id: {CLAUDE, CURSOR}, NEON_PAIR.pair_id: {CLAUDE, GEMINI}}
+    for name, value in (("routing_authority", "allowed"), ("launch_authority", "allowed"), ("kind", "matched")):
+        with pytest.raises(ValueError, match="init=False"):
+            replace(result, **{name: value})
+    assert TRIAL_PROVIDERS == CLEAN_PAIR.providers == (CLAUDE, CURSOR)
+    assert manifest.read_bytes() == before
