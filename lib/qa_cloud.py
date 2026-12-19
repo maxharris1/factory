@@ -913,6 +913,10 @@ class Assignment:
     def order(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys((self.selected, *self.fallbacks)))
 
+    @property
+    def mixed(self) -> bool:
+        return self.policy_version is not None and self.policy_version.startswith(MIXED_POLICY_SCHEME)
+
     @classmethod
     def of(cls, raw: object) -> Assignment | None:
         if not isinstance(raw, Mapping):
@@ -937,8 +941,6 @@ class Assignment:
                 refusal = f"mixed assignment record is invalid: {exc}"
             else:
                 lane = mixed_lane(parsed)
-                if lane is None:
-                    refusal = f"{parsed.selected.runner} cannot launch effort kind {parsed.effort_kind!r}"
         return cls(
             selected=selected,
             fallbacks=tuple(fallbacks),
@@ -2350,17 +2352,18 @@ class QaWorker:
         build_role: BuildRole = "adopt" if recovered else "launch"
         while True:
             if first and plan.detail.assignment is not None:
-                unusable: MoveReason | None = (
-                    "unconfigured"
-                    if not self._configured(plan.qa, runner, plan.detail.assignment)
-                    else "unregistered" if runner not in self.runners else None
-                )
-                persistent_spent: frozenset[str] = frozenset()
-                if unusable is None and runner in self.shares_usage_with:
-                    with self.queue.connect() as connection:
-                        persistent_spent = self._spent_recipients(connection, self.queue.now())
-                    if self.shares_usage_with[runner] in persistent_spent:
-                        unusable = "shared-account-limit"
+                with self.queue.connect() as connection:
+                    persistent_spent = self._spent_recipients(connection, self.queue.now())
+                    unusable: MoveReason | None = (
+                        "unconfigured"
+                        if not self._configured(plan.qa, runner, plan.detail.assignment)
+                        else self._pre_plan_ineligible_reason(
+                            connection, job, runner, self.queue.now(), spent=persistent_spent
+                        )
+                    )
+                # A replayed launch may already have an agent; moving it off a backed-off runner would orphan it.
+                if replayed and unusable in ("backoff", "circuit-open"):
+                    unusable = None
                 if unusable is not None:
                     launch_reasons[runner] = unusable
                     spent = persistent_spent | frozenset(self.shares_usage_with[name] for name in limited)
@@ -2516,6 +2519,9 @@ class QaWorker:
         return self.trial is not None and runner == self.trial.runner
 
     def _configured(self, qa: QaConfig, runner: str, assignment: Assignment | None = None) -> bool:
+        if assignment is not None and assignment.mixed and runner == assignment.selected:
+            if assignment.mixed_lane is None:
+                return False
         return (
             any(item.name == runner for item in qa.runners)
             or self._is_trial(runner)

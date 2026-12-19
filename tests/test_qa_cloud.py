@@ -7662,31 +7662,48 @@ def test_activate_1_mixed_lane_launches_exact_profile(
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-def test_activate_1_unlaunchable_mixed_record_fails_unplanned_and_spares_other_jobs(tmp_path: Path) -> None:
+def test_activate_1_malformed_mixed_record_fails_unplanned_and_spares_other_jobs(tmp_path: Path) -> None:
     lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
     malformed = _mixed_record(tmp_path, "claude-cloud", environment="full-stack")
     malformed["draw"] = "not-hex"
-    unexpressible = _mixed_record(tmp_path, "claude-cloud", environment="full-stack", effort="high", effort_kind="sent")
-    refused = {}
-    for ticket, record in (("6891", malformed), ("6892", unexpressible)):
-        refused[ticket] = _enqueue_assigned(lab, ticket, "cursor-cloud")
-        _set_assignment(lab, refused[ticket], record)
+    refused = _enqueue_assigned(lab, "6891", "cursor-cloud")
+    _set_assignment(lab, refused, malformed)
     legacy = _enqueue_assigned(lab, "6893", "claude-cloud")
     lab.tick()
 
     assert lab.run.rows("SELECT job_id, runner FROM qa_lanes") == [(legacy, "claude-cloud")]
     assert [lane.model_params for lane in lab.launched()] == [()]
-    reasons = {
-        ticket: lab.run.rows(
-            "SELECT j.state, e.detail FROM jobs j JOIN job_events e ON e.job_id = j.id "
-            "WHERE j.id = ? AND e.event = 'qa-no-plan'", job_id,
-        )
-        for ticket, job_id in refused.items()
-    }
-    assert reasons == {
-        "6891": [("failed", f"no plan for {REPO}: ValueError: mixed assignment record is invalid: "
-                            "draw must be 16 hex digits")],
-        "6892": [("failed", f"no plan for {REPO}: ValueError: claude-cloud cannot launch effort kind 'sent'")],
+    assert lab.run.rows(
+        "SELECT j.state, e.detail FROM jobs j JOIN job_events e ON e.job_id = j.id "
+        "WHERE j.id = ? AND e.event = 'qa-no-plan'", refused,
+    ) == [("failed", f"no plan for {REPO}: ValueError: mixed assignment record is invalid: "
+                     "draw must be 16 hex digits")]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("fallback", [True, False], ids=["moves", "unserved"])
+def test_activate_2_unexpressible_mixed_profile_moves_or_is_unserved(tmp_path: Path, fallback: bool) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    record = _mixed_record(tmp_path, "claude-cloud", environment="full-stack", effort="high", effort_kind="sent")
+    assert [entry["runner"] for entry in record["fallbacks"]][:1] == ["cursor-cloud"]
+    if not fallback:
+        record["fallbacks"] = []
+    job_id = _mixed_thread(lab, record)
+    lab.tick(3)
+
+    assert lab.run.rows("SELECT 1 FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job_id) == []
+    assert lab.fakes["claude-cloud"].launched == []
+    assert _assigned_job(lab, job_id) == record
+    if fallback:
+        assert _assignment_events(lab, job_id, "qa-runner-moved") == [{
+            "assigned": "claude-cloud", "from": "claude-cloud", "reason": "unconfigured", "stage": "claim",
+            "to": "cursor-cloud",
+        }]
+        assert len(lab.fakes["cursor-cloud"].launched) == 1
+        return
+    assert lab.launched() == []
+    assert _assignment_events(lab, job_id, "qa-unserved")[-1] == {
+        "assigned": "claude-cloud", "stage": "claim", "reasons": {"claude-cloud": "unconfigured"},
     }
 
 
@@ -7856,6 +7873,7 @@ def _capability_loss_lab(tmp_path: Path, trial_env: dict[str, object], case: str
     [
         ("gemini-unapproved", GEMINI_TRIAL, ("claim", "unconfigured")),
         ("gemini-trial-refused", GEMINI_TRIAL, ("launch", "trial-refused")),
+        ("gemini-circuit-after-claim", GEMINI_TRIAL, ("launch", "circuit-open")),
         ("cursor-circuit-open", "cursor-cloud", ("claim", "circuit-open")),
         ("cursor-unregistered", "cursor-cloud", ("claim", "unregistered")),
         ("no-runner-left", "cursor-cloud", None),
@@ -7867,7 +7885,15 @@ def test_activate_2_capability_loss_records_deviation_never_assigned_pass(
     lab, transport = _capability_loss_lab(tmp_path, trial_env, case)
     record = _mixed_record(tmp_path, assigned)
     job_id = _mixed_thread(lab, record)
-    if case == "cursor-circuit-open":
+    if case == "gemini-circuit-after-claim":
+        transport.model = NEON_LOW
+        lab.worker._claim()
+        assert lab.run.rows("SELECT runner, state, launch_called_at, agent_id FROM qa_lanes") == [
+            (GEMINI_TRIAL, "launching", None, None)
+        ]
+        _open_circuit(lab, GEMINI_TRIAL)
+        _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
+    elif case == "cursor-circuit-open":
         _open_circuit(lab, "cursor-cloud")
     elif case == "cursor-unregistered":
         lab.worker = lab.new_worker()

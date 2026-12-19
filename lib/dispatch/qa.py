@@ -2832,7 +2832,8 @@ def _reported_run(
     rows = connection.execute(
         f"""
         SELECT qa_runs.rowid, run_id, job_id, repo, ticket_id, head, runner, arm, qa_runs.state, comment_id,
-               (SELECT handoff_comment_id FROM jobs WHERE jobs.id = qa_runs.job_id) AS handoff
+               (SELECT handoff_comment_id FROM jobs WHERE jobs.id = qa_runs.job_id) AS handoff,
+               (SELECT state FROM jobs WHERE jobs.id = qa_runs.job_id) AS job_state
         FROM qa_runs WHERE {where}
         ORDER BY qa_runs.state IN ('queued', 'running') DESC, qa_runs.rowid DESC
         """,
@@ -2862,7 +2863,7 @@ def _report_outcome(
         return "qa-duplicate", None
     if not current:
         return "qa-stale", None if row["state"] == "stale" else "stale"
-    if row["state"] not in OPEN_STATES:
+    if row["state"] not in OPEN_STATES or row["job_state"] == "cancelled":
         return "qa-stale", None
     if _superseded(connection, row):
         return "qa-stale", "stale"

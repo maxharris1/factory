@@ -2119,6 +2119,29 @@ def _gemini_assignment(case: str) -> tuple[str, dict | None]:
     return ("claude-cloud" if case == "moved" else "gemini-trial"), record
 
 
+@pytest.mark.parametrize("runner", ["gemini-trial", "claude-cloud"])
+def test_activate_2_cancelled_job_refuses_a_matching_report(tmp_path: Path, runner: str) -> None:
+    run = _approved(tmp_path)
+    [(job_id, raw)] = run.rows("SELECT jobs.id, jobs.detail FROM jobs JOIN qa_runs ON qa_runs.job_id = jobs.id")
+    [(run_id, *_)] = _runs(run)
+    if runner == "gemini-trial":
+        detail = {**json.loads(raw), "assignment": _only_provider("gemini-cloud")}
+        with run.queue.connect() as connection:
+            connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), job_id))
+            connection.execute("UPDATE qa_runs SET runner = ?", (runner,))
+    run.queue.cancel(job_id, "operator")
+    assert run.rows("SELECT state, result FROM qa_runs") == [("queued", None)]
+
+    assert _report(run, "q1", "PASS", run_id=run_id, attempt=1, runner=runner) == "qa-stale"
+    run.poll()
+
+    assert run.rows("SELECT state, result, comment_id FROM qa_runs WHERE run_id = ?", run_id) == [
+        ("cancelled", None, None)
+    ]
+    assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("cancelled",)]
+    assert run.rows("SELECT 1 FROM qa_runs WHERE state = 'reported'") == []
+
+
 @pytest.mark.parametrize(
     "case", ["no-assignment", "legacy-v1", "malformed-mixed", "mixed-selects-cursor", "moved", "matching"]
 )
