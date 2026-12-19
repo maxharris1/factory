@@ -47,7 +47,7 @@ from lib.qa_mixed_policy import (
     WorkerSupport,
     resolve_activation,
 )
-from lib.qa_runner_policy import MIXED_POLICY_SCHEME, decide_qa_runner, parse_assignment_record
+from lib.qa_runner_policy import MIXED_LANE_RUNNERS, MIXED_POLICY_SCHEME, decide_qa_runner, parse_assignment_record
 from lib.qa_storage import PASS_OUTPUT, pack_key
 from lib.queue import (
     JOB_ATTEMPTS,
@@ -73,6 +73,7 @@ OPEN_STATES = ("queued", "running")
 RECOVERY_MARKER = "**Re-run QA on current primary**"
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _CLOUD_PAIR = frozenset({"claude-cloud", "cursor-cloud"})
+_GEMINI_LANE = MIXED_LANE_RUNNERS["gemini-cloud"]
 _QA_RUN = re.compile(r"^\s*<!--\s*qa-run\s+([A-Za-z0-9._:-]+)\s*-->\s*$", re.MULTILINE)
 _QA_RUN_MENTION = re.compile(r"<!--\s*qa-run\b")
 _QA_RUN_LINE = re.compile(r"[ \t]*<!--[ \t]*qa-run[ \t]+([A-Za-z0-9._:-]+)[ \t]*-->[ \t]*")
@@ -1297,6 +1298,8 @@ class QaCoordinator:
                 connection.commit()
                 return "qa-duplicate"
             row = _reported_run(connection, key, fields, comment.id, _qa_run_id(comment.body))
+            if row is not None and row["runner"] == _GEMINI_LANE and not _mixed_gemini_run(connection, row):
+                row = None
             outcome, state = _report_outcome(connection, row, current)
             if state is not None:
                 connection.execute(
@@ -2828,7 +2831,7 @@ def _reported_run(
         where, args = f"{where} AND attempt = ?", [*args, int(fields["attempt"])]
     rows = connection.execute(
         f"""
-        SELECT qa_runs.rowid, run_id, repo, ticket_id, head, runner, arm, qa_runs.state, comment_id,
+        SELECT qa_runs.rowid, run_id, job_id, repo, ticket_id, head, runner, arm, qa_runs.state, comment_id,
                (SELECT handoff_comment_id FROM jobs WHERE jobs.id = qa_runs.job_id) AS handoff
         FROM qa_runs WHERE {where}
         ORDER BY qa_runs.state IN ('queued', 'running') DESC, qa_runs.rowid DESC
@@ -2840,6 +2843,14 @@ def _reported_run(
     if run_id is None and any(row["comment_id"] is not None for row in rows):
         rows = [row for row in rows if row["handoff"] == comment_id or row["comment_id"] is not None]
     return rows[0] if rows else None
+
+
+def _mixed_gemini_run(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    found = connection.execute("SELECT detail FROM jobs WHERE id = ?", (row["job_id"],)).fetchone()
+    if found is None:
+        return False
+    detail = json.loads(job_detail.load_row(connection, row["job_id"], found["detail"]) or "{}")
+    return isinstance(detail, dict) and _mixed_runner(detail.get("assignment")) == _GEMINI_LANE
 
 
 def _report_outcome(

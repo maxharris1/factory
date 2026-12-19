@@ -2092,3 +2092,60 @@ def test_activate_1_shootout_after_a_mixed_primary_runs_the_other_runner(tmp_pat
     assert {job["runner"]: "assignment" in job for job in head_b} == {"cursor-cloud": True, "claude-cloud": False}
     assert next(job for job in head_b if job["runner"] == "cursor-cloud")["assignment"] == original["assignment"]
     assert len(source.calls) == 1
+
+
+def _only_provider(provider: str) -> dict:
+    weights = tuple((name, 100 if name == provider else 0) for name in ("claude-cloud", "cursor-cloud", "gemini-cloud"))
+    return resolve_activation(
+        repo="Org/Repo", ticket="1", qa=MIXED_QA, saved_mix=SavedQaMix(1, False, weights, PROFILES),
+        opt_in=_opt_in(QaMix(7, (("claude", "ci"), ("cursor-cloud", "web"), ("gemini", "ci")))),
+        readiness=QUALIFIED, readers=READERS, workers=WORKERS, now=NOW,
+    ).assignment_record
+
+
+def _gemini_assignment(case: str) -> tuple[str, dict | None]:
+    if case == "no-assignment":
+        return "gemini-trial", None
+    if case == "legacy-v1":
+        return "gemini-trial", {
+            "assignment_id": "assign-6771", "policy_version": "v1",
+            "selected": {"runner": "gemini-trial", "model": "gemini-4-neon-low"}, "fallbacks": [],
+        }
+    if case == "mixed-selects-cursor":
+        return "gemini-trial", _only_provider("cursor-cloud")
+    record = _only_provider("gemini-cloud")
+    if case == "malformed-mixed":
+        record["draw"] = "not-hex"
+    return ("claude-cloud" if case == "moved" else "gemini-trial"), record
+
+
+@pytest.mark.parametrize(
+    "case", ["no-assignment", "legacy-v1", "malformed-mixed", "mixed-selects-cursor", "moved", "matching"]
+)
+def test_activate_2_gemini_report_needs_matching_mixed_record(tmp_path: Path, case: str) -> None:
+    run = _approved(tmp_path)
+    runner, record = _gemini_assignment(case)
+    [(job_id, raw)] = run.rows("SELECT jobs.id, jobs.detail FROM jobs JOIN qa_runs ON qa_runs.job_id = jobs.id")
+    detail = {key: value for key, value in json.loads(raw).items() if key != "assignment"}
+    if record is not None:
+        detail["assignment"] = record
+    with run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), job_id))
+        connection.execute("UPDATE qa_runs SET runner = ?", (runner,))
+    before = _runs(run)
+
+    outcome = _report(run, "q1", "PASS", runner="gemini-trial")
+
+    if case == "matching":
+        assert outcome == "qa-reported"
+        assert run.rows("SELECT runner, state, result, comment_id FROM qa_runs") == [
+            ("gemini-trial", "reported", "PASS", "q1")
+        ]
+        return
+    assert outcome == "qa-unmatched"
+    assert _runs(run) == before
+    if case == "moved":
+        assert _report(run, "q2", "PASS", runner="claude-cloud") == "qa-reported"
+        assert run.rows("SELECT runner, state, result, comment_id FROM qa_runs") == [
+            ("claude-cloud", "reported", "PASS", "q2")
+        ]
