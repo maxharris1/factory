@@ -3752,14 +3752,14 @@ def test_launch_contract_stays_blocked_without_the_final_handoff(
 def test_launch_contract_refuses_readiness_from_an_unrelated_listener(
     tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], _qa_runner_backend: str,
 ) -> None:
-    port, counter = free_port(), tmp_path / "boots"
-    url = f"http://127.0.0.1:{port}/"
+    counter = tmp_path / "boots"
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
-    lane = attempt(f"echo booted >> {counter}; echo ready", url, environ=env)
-    lab = lane.lab
-    exact = lane.run("Exact commit", cwd=lane.clone)
-    assert exact.returncode == 0, exact.stderr
-    with _stranger(port, _HealthyStranger):
+    with _stranger(0, _HealthyStranger) as port:
+        url = f"http://127.0.0.1:{port}/"
+        lane = attempt(f"echo booted >> {counter}; echo ready", url, environ=env)
+        lab = lane.lab
+        exact = lane.run("Exact commit", cwd=lane.clone)
+        assert exact.returncode == 0, exact.stderr
         booted = lane.run("Boot")
         with urllib.request.urlopen(url, timeout=5) as response:
             assert response.status == 200 and response.read() == b"stranger"
@@ -3847,7 +3847,16 @@ def test_boot_refusal_positive_controls(
 def test_boot_refusal_is_distinguishable_from_silence_after_checkout(
     tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], _qa_runner_backend: str, case: str,
 ) -> None:
-    port, counter, pid = free_port(), tmp_path / "boots", tmp_path / "server.pid"
+    lane_boots = case in ("stopped", "boot, later dropped", "conflicting")
+    stranger = contextlib.nullcontext() if lane_boots else _stranger(0, _HealthyStranger)
+    with stranger as held_port:
+        _boot_refusal_case(tmp_path, replay_root, attempt, _qa_runner_backend, case, held_port or free_port())
+
+
+def _boot_refusal_case(
+    tmp_path: Path, replay_root: Path, attempt: Callable[..., _Attempt], _qa_runner_backend: str, case: str, port: int,
+) -> None:
+    counter, pid = tmp_path / "boots", tmp_path / "server.pid"
     url = f"http://127.0.0.1:{port}/"
     env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
     boot_cmd = (
@@ -3908,10 +3917,9 @@ def test_boot_refusal_is_distinguishable_from_silence_after_checkout(
                 "malformed outcome": lambda block: block.replace("boot_receipt refused", "boot_receipt Refused"),
                 "malformed extra key": lambda block: block.replace('"outcome":"%s"}', '"outcome":"%s","extra":1}'),
             }
-            with _stranger(port, _HealthyStranger):
-                booted = lane.run("Boot", rewrite=rewrites.get(case))
-                with urllib.request.urlopen(url, timeout=5) as response:
-                    assert response.status == 200
+            booted = lane.run("Boot", rewrite=rewrites.get(case))
+            with urllib.request.urlopen(url, timeout=5) as response:
+                assert response.status == 200
             assert booted.returncode == 1 and "did not start already answers" in booted.stderr
             assert not counter.exists() and not (lane.swarm / "startup-1" / "owner").exists()
             expected_uploads = (
