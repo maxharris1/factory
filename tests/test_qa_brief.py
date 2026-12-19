@@ -2955,10 +2955,20 @@ def test_heartbeat_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mo
     enabled = replace(facts, links=replace(facts.links, heartbeat=_HEARTBEAT))
     if mode == "hanging":
         _scale_heartbeat(monkeypatch)
-    budget = qa_brief.HEARTBEAT_TOTAL_WAIT_SECONDS
-    action = {"failed": "exit 22", "hanging": "exec sleep 20", "missing": "exec ./missing-uploader"}[mode]
     log = tmp_path / "calls"
-    uploader = f'case "$*" in *live/heartbeat/*) echo called >> {log}; {action} ;; esac'
+    action = {
+        "failed": "exit 22",
+        "hanging": '''exec python3 -I -S -c 'import sys, time
+time.sleep(float(sys.argv[1]) + 0.15)
+print("overrun")' "$2"''',
+        "missing": "exec ./missing-uploader",
+    }[mode]
+    uploader = f'''case "$*" in *live/heartbeat/*)
+        while [ "$#" -gt 0 ] && [ "$1" != --max-time ]; do shift; done
+        exec >> {shlex.quote(str(log))}
+        echo "$2"
+        {action} ;;
+    esac'''
     with _telemetry_receiver({"result.json": (403, 0)} if reject_result else {}) as (url, hits):
         baseline, files, duration = _heartbeat_lane(tmp_path / "off", clone, facts, url)
         posts = [h.key for h in hits]
@@ -2968,8 +2978,13 @@ def test_heartbeat_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mo
     assert runs == baseline and files == actual
     assert [h.key for h in hits] == posts
     assert [h.name for h in hits[-2:]] == (["result.json"] * 2 if reject_result else DELIVERY)
-    assert len(log.read_text().splitlines()) == (3 if mode == "hanging" else 9)
-    assert elapsed - duration < budget + (0.5 if mode == "hanging" else 0), (elapsed, duration)
+    calls = log.read_text().splitlines()
+    if mode == "hanging":
+        assert "overrun" not in calls
+        assert [float(limit) for limit in calls] == pytest.approx([0.5, 0.3, 0.2])
+    else:
+        assert len(calls) == 9
+        assert elapsed - duration < qa_brief.HEARTBEAT_TOTAL_WAIT_SECONDS, (elapsed, duration)
 
 
 _SLOW_EARLY_BEATS = {_HEARTBEAT.key: [(204, 0.58), (204, 0.58), (204, 0.0)]}
