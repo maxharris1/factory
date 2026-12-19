@@ -26,10 +26,13 @@ A version 1 object with exactly these fields:
   `stored` maps object keys to sha256, or is null when the listing is
   unavailable.
 
-Every string must already be redacted. Only full hex heads and digests are
-exempt. An unsupported version, a missing or extra field, an unknown event
-kind or phase, a malformed receipt declaration, JSON that does not parse, or
-unredacted text exits 2 with one
+`repo` and `ticket` are non-empty strings and `head` is a full hex revision.
+Event identifiers, kinds, outcomes, phases and verdicts are non-empty
+strings, `at` is a number, and a verdict's `inputs` is an object of strings
+or nulls. Every string must already be redacted. Only full hex heads and
+digests are exempt. An unsupported version, a missing or extra field, a
+mistyped field, an unknown event kind or phase, a malformed receipt
+declaration, JSON that does not parse, or unredacted text exits 2 with one
 `ready_review_preview: unsupported input: <reason>` line on stderr and
 prints nothing on stdout.
 
@@ -38,26 +41,33 @@ prints nothing on stdout.
 - `registration`: the latest ready at the head, with its status (`pending`,
   `registered`, `rejected`, `late-registration`, or `no-ready`), the
   dispatcher outcomes recorded for it (such as `ready-awaiting-registration`,
-  `queued-review` or `rejected-ready-at-base`) and the verdicts of this
-  head's reviews.
+  `queued-review` or `rejected-ready-at-base`), the verdicts of this head's
+  reviews, the reviews still without a verdict, and `unresolved_links`:
+  dispatch or registration records at this head whose ready is missing from
+  the input.
 - `evidence`: the evidence check result plus `complete`.
-- `gaps`: `registration-pending`, `ready-rejected`, `evidence-missing` and
-  `evidence-unknown` entries.
+- `gaps`: `registration-pending`, `ready-rejected`, `ready-unresolved`,
+  `evidence-missing` and `evidence-unknown` entries.
 - `guidance`: `action`, `post_ready` and a `next` sentence. The first
   matching row wins.
 
   | Head state | `action` | `post_ready` |
   | --- | --- | --- |
   | Latest ready awaits registration | `await-registration` | false |
-  | Latest ready registered | `await-review` | false |
+  | Latest ready registered, review queued or seen | `await-review` | false |
+  | Latest ready registered, no review established | `await-dispatch` | false |
   | Latest ready rejected | `resolve-rejection` | false |
+  | A review of this head is in progress or has a verdict | `await-review` | false |
+  | A dispatch or registration names a missing ready | `confirm-ready` | false |
   | Builder evidence missing | `attach-evidence` | false |
   | Builder evidence unknown | `confirm-evidence` | false |
   | Rejected, then registered | `post-ready` | true |
   | No ready at this head | `post-ready` | true |
 
   A pending ready is rechecked by the dispatcher on its own, so another post
-  at the same head adds nothing. A rejected post is handled and will not be
+  at the same head adds nothing. A registered ready's review counts as queued
+  only when a review event or a `queued-review` or `answered-review` outcome
+  shows it. A rejected post is handled and will not be
   reconsidered, even if edited. Incomplete records never yield `post_ready`,
   and guidance never proposes skipping a check.
 - `metrics`: candidate repeat reviews and unknowns for each eligible head,

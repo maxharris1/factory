@@ -241,3 +241,84 @@ def test_unsupported_input_exits_2_with_one_diagnostic(tmp_path, capsys, data, m
     assert err.startswith("ready_review_preview: unsupported input: ")
     assert message in err
     assert len(err.splitlines()) == 1
+
+
+def test_dispatch_or_registration_without_its_ready_never_proposes_a_post():
+    for events, links in ((PENDING[1:], ["d1"]), (REGISTERED[1:], ["g1", "d1"])):
+        result = ready_review_preview.preview(fixture(events))
+
+        assert result["gaps"] == [{"gap": "ready-unresolved", "links": links}]
+        assert (result["guidance"]["action"], result["guidance"]["post_ready"]) == ("confirm-ready", False)
+
+
+def test_review_activity_on_the_head_blocks_a_recovery_post():
+    late = [_event("r1", "ready", 0), _event("d1", "dispatch", 60, ready="r1", outcome="rejected-unregistered-ready"),
+            _event("g1", "registration", 3600, ready="r1")]
+    approved = ready_review_preview.preview(fixture([*late, *_approval("j1", 3700)]))["guidance"]
+    queued = ready_review_preview.preview(fixture([*late, *_approval("j1", 3700)[:1]]))["guidance"]
+    recovered = ready_review_preview.preview(fixture(late))["guidance"]
+
+    assert [(g["action"], g["post_ready"]) for g in (approved, queued, recovered)] == [
+        ("await-review", False), ("await-review", False), ("post-ready", True),
+    ]
+    assert "returned APPROVE" in approved["next"] and "j1" in queued["next"]
+
+
+def test_registered_guidance_follows_the_recorded_dispatch_outcome():
+    ci_fix = [*REGISTERED[:2], _event("d1", "dispatch", 60, ready="r1", outcome="queued-ci-fix")]
+
+    fixing = ready_review_preview.preview(fixture(ci_fix))["guidance"]
+    queued = ready_review_preview.preview(fixture(REGISTERED))["guidance"]
+
+    assert (fixing["action"], fixing["post_ready"]) == ("await-dispatch", False)
+    assert "queued-ci-fix" in fixing["next"] and "queued its review" not in fixing["next"]
+    assert queued["action"] == "await-review" and "queued its review" in queued["next"]
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        ({**fixture(PENDING), "ticket": None}, "ticket must be a non-empty string"),
+        ({**fixture(PENDING), "repo": 7}, "repo must be a non-empty string"),
+        ({**fixture(PENDING, present=[]), "head": HEAD[:8], "declared": []}, "head must be a full hex revision"),
+        ({**fixture([], present=[]), "declared": [{**DECLARED[0], "id": 34}]}, "fields must be non-empty strings"),
+        (fixture([*REGISTERED, {**_approval("j1", 100)[2], "inputs": None}]), "events[4].inputs must be an object"),
+        (fixture([{**PENDING[0], "id": 5}]), "events[1].id must be a non-empty string"),
+        (fixture([{**PENDING[0], "at": "0"}]), "events[1].at must be seconds"),
+    ],
+    ids=["ticket", "repo", "short-head", "receipt-id", "null-inputs", "event-id", "event-at"],
+)
+def test_invalid_selectors_and_nested_types_exit_2(tmp_path, capsys, data, message):
+    code, out, err = run_main(tmp_path, capsys, data)
+
+    assert (code, out) == (2, "")
+    assert err.startswith("ready_review_preview: unsupported input: ") and message in err
+    assert len(err.splitlines()) == 1
+
+
+def _leaves(value, path=()):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _leaves(item, (*path, key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _leaves(item, (*path, index))
+    else:
+        yield path
+
+
+def _replace(value, path, new):
+    if not path:
+        return new
+    copy = dict(value) if isinstance(value, dict) else list(value)
+    copy[path[0]] = _replace(value[path[0]], path[1:], new)
+    return copy
+
+
+def test_any_mistyped_field_exits_0_or_2_never_crashes(tmp_path, capsys):
+    base = fixture([*REGISTERED, *_approval("j1", 100)])
+    for path in _leaves(base):
+        for new in (34, None, [], {}):
+            code, _, err = run_main(tmp_path, capsys, _replace(base, path, new))
+            assert code in (0, 2), (path, new, err)
+            assert len(err.splitlines()) == (0 if code == 0 else 1), (path, new, err)
