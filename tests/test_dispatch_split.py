@@ -16,14 +16,17 @@ from lib.brief import render_brief
 import lib.dispatch.plan as dispatch_plan
 import lib.dispatcher
 from lib.dispatcher import Dispatcher
+from lib.dispatch.detail import _ticket_criteria
 from lib.dispatch.qa import _design_refs as qa_design_refs
 from lib.dispatch.types import Comment, RetryableStateError, TrackedTicket
 from lib.evidence.criteria import numbered
+from lib.evidence.scenarios import from_plan
 from lib.factory_md import FactoryConfig, FactoryContext
 from lib.feeder.template import IntakeIssue, _brief as render_feeder_brief, parse_brief_design_refs, parse_intake
 from lib.feeder_gates import github_ref, parse_gate_lines
 from lib.followups import has_marker, missing_qa_parts, split_issue, split_link_marker, split_marker, split_parts
 from lib.github_actions import GhResult, GitHubReviewActions
+from lib.intent_snapshot import freeze
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.orch_yml import Intake, Project
 from lib.proof import Required, required
@@ -370,6 +373,85 @@ def test_ordinary_split_keeps_qa_owned_pass_test_verbatim(
     assert required(pinned) == (Required("ac-2", "review"),)
     assert claims_from_child("export", exported) == (Claim("export", "export", ("zip-contents",), "ac-1"),)
     assert claims_from_child("pin", pinned) == (Claim("pin", "pin", ("pin-test",), "ac-2"),)
+
+
+RECEIPT_CHECK = "Resume at step 3. Keep the receipt visible. (req: resume, proof: phone)"
+RECEIPT_REVIEW = "- ac-2: review: Store the step (req: store, proof: unit)."
+
+
+@pytest.fixture
+def receipt_split(tmp_path: Path) -> tuple[QaSplitFlow, str, str]:
+    plan = _qa_plan((Journey("resume"),), (QaCheck("ac-1", ("resume",), RECEIPT_CHECK),))
+    criteria = f"- ac-1: qa(resume): {RECEIPT_CHECK}\n{RECEIPT_REVIEW}"
+    flow = QaSplitFlow(tmp_path, plan, features="resume", criteria=criteria)
+    receipt, store = freeze(_ticket_criteria(flow.snapshot(), full=True)).requirements
+    return flow, f"[id: {receipt.id}, owner: qa]", store.id
+
+
+@pytest.mark.parametrize("tail", [" {annotation}", ". {annotation}", ""], ids=["annotated", "period", "unannotated"])
+def test_qa_split_owner_annotation_tail_keeps_complete_check_owned(
+    receipt_split: tuple[QaSplitFlow, str, str], tail: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flow, annotation, _ = receipt_split
+    [job] = flow.queue.outstanding()
+    brief = render_brief(job, bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    assert f"qa(resume): {RECEIPT_CHECK} {annotation}" in brief
+    copied = RECEIPT_CHECK + tail.format(annotation=annotation)
+    split = _two_part_plan(f"- ac-1: qa(resume): {copied}", RECEIPT_REVIEW)
+
+    assert flow.plan("500", "ac=met", estimated(300, split)) == "auto-split"
+    assert "qa-unowned" not in capsys.readouterr().err
+    (title, body, _), (_, review, _) = flow.actions.issues.values()
+    assert required(body) == (Required("ac-1", "qa", ("resume",)),)
+    assert required(review) == (Required("ac-2", "review"),)
+    child = parse_intake(body, ())
+    emitted = qa_plan("verify-app", QA_BASE, child.journeys, ((c.id, c.text) for c in numbered(body)))
+    rendered = QaPlan.parse(_child_feeder_brief(flow.factory, 300, title, body, qa=emitted))
+    assert rendered == emitted
+    assert rendered.checks == (QaCheck("ac-1", ("resume",), copied),)
+    [scenario] = from_plan(rendered).scenarios
+    assert scenario.passes == copied
+    assert QaPlan.parse("\n".join(rendered.render())) == rendered
+    assert dispatch_plan._child_owns(rendered, RECEIPT_CHECK, "resume", f" {annotation}")
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    [
+        pytest.param("qa(resume): Keep the receipt visible. (req: resume, proof: phone) {annotation}", id="dropped"),
+        pytest.param("qa(resume): " + RECEIPT_CHECK.replace("3", "4") + " {annotation}", id="step"),
+        pytest.param("qa(resume): " + RECEIPT_CHECK.replace("visible", "hidden") + " {annotation}", id="visibility"),
+        pytest.param("qa(resume): " + RECEIPT_CHECK.replace("phone", "tablet") + " {annotation}", id="proof"),
+        pytest.param("{check} {annotation}", id="no-journey"),
+        pytest.param("qa(resume): {annotation}", id="annotation-only"),
+        pytest.param("qa(resume): Resume at step 3. {annotation}", id="partial"),
+        pytest.param("qa(resume): {check} {review}", id="wrong-owner"),
+        pytest.param("qa(resume): {check} [id: {other}, owner: qa]", id="other-criterion"),
+        pytest.param("qa(resume): {check} {numbered}", id="wrong-occurrence"),
+        pytest.param("qa(resume): {check} [id: req-0123456789ab, owner: qa]", id="unknown-id"),
+        pytest.param("qa(resume): {check} [note: x]", id="note"),
+        pytest.param('qa(resume): {check} "{annotation}"', id="quoted-annotation"),
+        pytest.param('qa(resume): "{check}" {annotation}', id="quoted-directive"),
+        pytest.param("qa(resume): {check} {annotation} {annotation}", id="duplicate"),
+        pytest.param("qa(resume): {check} {annotation} except on mobile", id="nonterminal"),
+    ],
+)
+def test_qa_split_owner_annotation_cannot_stand_in_for_evidence(
+    receipt_split: tuple[QaSplitFlow, str, str], criterion: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flow, annotation, other = receipt_split
+    copied = criterion.format(
+        check=RECEIPT_CHECK,
+        annotation=annotation,
+        review=annotation.replace("owner: qa", "owner: review"),
+        numbered=annotation.replace(", owner", "-2, owner"),
+        other=other,
+    )
+    split = _two_part_plan(f"- ac-1: {copied}", RECEIPT_REVIEW)
+
+    assert flow.plan("500", "ac=met", estimated(300, split)) == "waiting-max-size"
+    assert flow.actions.issues == {}
+    assert f"qa-unowned: ac-1 [resume]: {RECEIPT_CHECK}" in capsys.readouterr().err
 
 
 def test_qa_unowned_split_repeating_check_without_tag_files_nothing(
