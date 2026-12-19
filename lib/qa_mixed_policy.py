@@ -16,15 +16,20 @@ from lib.qa_runner_policy import (
     MAX_RECORD_LENGTH,
     MAX_REVISION,
     MAX_TOKEN_LENGTH,
+    MIXED_LANE_RUNNERS,
+    MIXED_POLICY_SCHEME,
+    MIXED_PROVIDERS,
     assignment_unit,
     decide_qa_runner,
+    parse_assignment_record,
 )
+from lib.qa_runners.gemini_trial import NEON_LOW
 from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from lib.role_router import RoutingConfig, ShareTable, central_pool, family_for
 from lib.schema import EFFORTS, MODEL_TOKEN
 
-MIXED_POLICY_SCHEME = "qa-mixed-alloc/v1"
-MIXED_QA_RUNNERS = ("claude-cloud", "cursor-cloud", "gemini-cloud")
+MIXED_QA_RUNNERS = MIXED_PROVIDERS
+_GEMINI_TRIAL_PROFILE = ("gemini-4-neon", "low")
 _HARNESSES = {name: name.removesuffix("-cloud") for name in MIXED_QA_RUNNERS}
 _ALIASES = {alias: name for name, harness in _HARNESSES.items() for alias in (name, harness)}
 _PROJECT_CLOUD_RUNNERS = frozenset(QA_RUNNERS) - {"local-docker"}
@@ -77,9 +82,24 @@ class ProviderReadiness:
     recorded_at: float
     capabilities: Mapping[str, str]
     source: str = "measured"
+    qualification: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "capabilities", MappingProxyType(dict(self.capabilities)))
+
+
+@dataclass(frozen=True)
+class ReaderSupport:
+    reader: str
+    schemes: frozenset[str]
+
+
+@dataclass(frozen=True)
+class WorkerSupport:
+    """Lane ``(model, effort)`` pairs a worker build can launch; a ``None`` effort sends the model only."""
+
+    runner: str
+    profiles: frozenset[tuple[str, str | None]]
 
 
 @dataclass(frozen=True)
@@ -327,8 +347,14 @@ def stage_mixed_allocation(
     version = saved_mix.version
     if type(version) is not int or version < 1 or saved_mix.shares_defaults:
         errors.append(PolicyRefusal("missing_mix", "version", None, "Explicit saved QA shares are required"))
-    if opt_in.saved_version is not None and (type(opt_in.saved_version) is not int or opt_in.saved_version != version):
-        errors.append(PolicyRefusal("version_mismatch", "saved_version", None, "Saved routing version differs from pin"))
+    pin = opt_in.saved_version
+    if pin is not None and (type(pin) is not int or pin != version):
+        if type(pin) is int and type(version) is int and pin < version:
+            errors.append(PolicyRefusal("stale_mix", "saved_version", None, "QA mix was saved again after the pin"))
+        else:
+            errors.append(
+                PolicyRefusal("version_mismatch", "saved_version", None, "Saved routing version differs from pin")
+            )
 
     shares = _by_provider(saved_mix.shares, "shares", errors)
     pool = _by_provider(((p.provider, p) for p in saved_mix.profiles), "profiles", errors)
@@ -467,6 +493,17 @@ def _current_policy(qa: QaConfig | None, repo: str, ticket: str) -> EffectivePre
     return EffectivePreview("weighted", decision.selected, decision.record(), None, (), qa.gate)
 
 
+def _staged_refusals(
+    repo: str, qa: QaConfig | None, saved_mix: SavedQaMix, opt_in: ProjectMixOptIn,
+    readiness: tuple[ProviderReadiness, ...], now: float, max_age_seconds: float, browser: bool,
+) -> tuple[StagedAllocationCandidate | None, tuple[PolicyRefusal, ...]]:
+    staged = stage_mixed_allocation(repo=repo, qa=qa, saved_mix=saved_mix, opt_in=opt_in, readiness=readiness)
+    refusals = staged.refusals
+    if qa is not None:
+        refusals += tuple(_readiness_refusals(qa, readiness, now, max_age_seconds, browser))
+    return staged.candidate, refusals
+
+
 def preview_effective_policy(
     *,
     repo: str,
@@ -482,11 +519,108 @@ def preview_effective_policy(
     current = _current_policy(qa, repo, ticket)
     if opt_in is None or opt_in.enabled is not True:
         return current
-    staged = stage_mixed_allocation(repo=repo, qa=qa, saved_mix=saved_mix, opt_in=opt_in, readiness=readiness)
-    refusals = staged.refusals
-    if qa is not None:
-        refusals += tuple(_readiness_refusals(qa, readiness, now, max_age_seconds, browser))
-    if staged.candidate is None or refusals:
+    candidate, refusals = _staged_refusals(repo, qa, saved_mix, opt_in, readiness, now, max_age_seconds, browser)
+    if candidate is None or refusals:
         return replace(current, status="refused", refusals=refusals)
-    decision = decide_mixed_qa_runner(staged.candidate, repo, ticket)
-    return EffectivePreview("mixed", decision.selected, decision.record(), staged.candidate, (), qa.gate)
+    decision = decide_mixed_qa_runner(candidate, repo, ticket)
+    return EffectivePreview("mixed", decision.selected, decision.record(), candidate, (), qa.gate)
+
+
+def _lane_profile(profile: QaProfile, worker: WorkerSupport | None) -> tuple[str, str | None, str] | None:
+    if worker is None:
+        return None
+    if profile.provider == "gemini-cloud":
+        pinned = (profile.model, profile.effort) == _GEMINI_TRIAL_PROFILE and (NEON_LOW, None) in worker.profiles
+        return (NEON_LOW, None, "pinned") if pinned else None
+    if (profile.model, profile.effort) in worker.profiles:
+        return profile.model, profile.effort, "sent"
+    if (profile.model, None) in worker.profiles:
+        return profile.model, None, "omitted"
+    return None
+
+
+def _activation_refusals(
+    saved_mix: SavedQaMix,
+    readiness: tuple[ProviderReadiness, ...],
+    readers: tuple[ReaderSupport, ...],
+    workers: tuple[WorkerSupport, ...],
+) -> tuple[list[PolicyRefusal], dict[str, tuple[str, str | None, str]]]:
+    errors: list[PolicyRefusal] = []
+    for receipt in readiness:
+        name = canonical_provider(receipt.provider)
+        if name is not None and not _token(receipt.qualification):
+            errors.append(
+                PolicyRefusal("unqualified", "readiness.qualification", name, "Hosted qualification is missing")
+            )
+    if not readers:
+        errors.append(PolicyRefusal("incompatible_reader", "readers", None, "No assignment reader was declared"))
+    for reader in readers:
+        if MIXED_POLICY_SCHEME not in reader.schemes:
+            errors.append(PolicyRefusal("incompatible_reader", "readers", None, "A reader cannot parse mixed records"))
+    by_runner: dict[str, WorkerSupport] = {}
+    for worker in workers:
+        if worker.runner in by_runner:
+            errors.append(PolicyRefusal("ambiguous_precedence", "workers", None, "Worker runner is declared twice"))
+        else:
+            by_runner[worker.runner] = worker
+    lanes = {}
+    for profile in saved_mix.profiles:
+        name = canonical_provider(profile.provider)
+        if name is None:
+            continue
+        lane = _lane_profile(replace(profile, provider=name), by_runner.get(MIXED_LANE_RUNNERS[name]))
+        if lane is None:
+            errors.append(
+                PolicyRefusal("incompatible_worker", "workers", name, "No worker can launch the saved profile")
+            )
+        else:
+            lanes[name] = lane
+    return errors, lanes
+
+
+def resolve_activation(
+    *,
+    repo: str,
+    ticket: str,
+    qa: QaConfig | None,
+    saved_mix: SavedQaMix,
+    opt_in: ProjectMixOptIn | None,
+    readiness: tuple[ProviderReadiness, ...],
+    readers: tuple[ReaderSupport, ...],
+    workers: tuple[WorkerSupport, ...],
+    now: float,
+    max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+    browser: bool = False,
+) -> EffectivePreview:
+    """Return the policy that governs ``ticket``: the activated mix, or the project's current policy on any refusal."""
+    current = _current_policy(qa, repo, ticket)
+    if opt_in is None or opt_in.enabled is not True:
+        return current
+    candidate, refusals = _staged_refusals(repo, qa, saved_mix, opt_in, readiness, now, max_age_seconds, browser)
+    errors, lanes = _activation_refusals(saved_mix, readiness, readers, workers)
+    refusals += tuple(errors)
+    if candidate is None or refusals:
+        return replace(current, status="refused", refusals=refusals)
+    decision = decide_mixed_qa_runner(candidate, repo, ticket)
+    profile = next(p for p in candidate.profiles if p.provider == decision.selected)
+    receipt = next(r for r in readiness if canonical_provider(r.provider) == decision.selected)
+    model, effort, effort_kind = lanes[decision.selected]
+    runner = MIXED_LANE_RUNNERS[decision.selected]
+    record = {
+        "scheme": MIXED_POLICY_SCHEME,
+        "policy_version": decision.policy_version,
+        "assignment_id": decision.assignment_id,
+        "unit": decision.unit,
+        "draw": f"{decision.draw:016x}",
+        "requested": [{"runner": name, "weight": weight} for name, weight in decision.requested],
+        "profile": {"provider": profile.provider, "harness": profile.harness, "model": profile.model,
+                    "effort": profile.effort},
+        "selected": {"runner": runner, "environment": decision.environment, "model": model, "effort": effort,
+                     "effort_kind": effort_kind},
+        "qualification": receipt.qualification,
+        "fallbacks": [
+            {"runner": r.name, "environment": r.environment, "model": r.model} for r in qa.runners if r.name != runner
+        ],
+    }
+    parse_assignment_record(record)
+    return EffectivePreview("mixed", runner, record, candidate, (), qa.gate)
