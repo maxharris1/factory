@@ -60,6 +60,10 @@ def linked(initiative):
 
 @pytest.fixture
 def recheck(linked):
+    return passing_recheck(linked)
+
+
+def passing_recheck(linked):
     receipt = EvidenceReceipt(
         issue_key="deadlines@acceptance",
         intent_revision=linked.intent_revision,
@@ -84,9 +88,11 @@ def test_unused_helper_finding_binds_source_project_intent_owner_counterexample_
     assert result.to_record() == {
         "counted": [],
         "counterexample": COUNTEREXAMPLE,
+        "evidence": [],
         "exposures": [],
         "initiative_id": "deadlines",
         "intent_revision": intent_revision(initiative),
+        "kind": "material",
         "missing": [],
         "observations": [],
         "outcome": {"id": "deadline", "text": "A task without a deadline shows no due date."},
@@ -120,6 +126,41 @@ def test_explicitly_linked_consuming_change_requires_recheck_on_assembled_head(i
     (result,) = assess(initiative, PROJECT, [found], [second, first, first])
     assert result.status == "recheck-required"
     assert result.recheck_heads == (HEAD_B, HEAD_C)
+
+
+def test_counterexample_passing_on_consuming_head_with_independent_proof_is_already_satisfied(initiative, linked):
+    found = finding(initiative)
+    (first,) = assess(initiative, PROJECT, [found], [linked])
+    second = exposure(initiative, "event-2", "issue-404", HEAD_C)
+    (result,) = assess(initiative, PROJECT, [found], [second], [passing_recheck(second)])
+
+    assert first.status == "recheck-required"
+    assert result.status == "already-satisfied"
+    record = result.to_record()
+    assert record["counterexample"] == first.to_record()["counterexample"]
+    assert record["source"] == first.to_record()["source"]
+    assert record["evidence"] == [
+        {
+            "event_id": "event-2",
+            "head": HEAD_C,
+            "issue_key": "deadlines@acceptance",
+            "object_key": "evidence/render.txt",
+            "sha256": "0" * 64,
+        }
+    ]
+
+
+def test_satisfied_requires_a_pass_on_every_exposed_head(initiative, linked, recheck):
+    second = exposure(initiative, "event-2", "issue-404", HEAD_C)
+    found = finding(initiative)
+    (partial,) = assess(initiative, PROJECT, [found], [linked, second], [recheck])
+    assert partial.status == "recheck-required"
+    assert [item["head"] for item in partial.to_record()["evidence"]] == [HEAD_B]
+
+    checks = [passing_recheck(second), recheck]
+    (complete,) = assess(initiative, PROJECT, [found], [linked, second], checks)
+    assert complete.status == "already-satisfied"
+    assert [item["head"] for item in complete.to_record()["evidence"]] == [HEAD_B, HEAD_C]
 
 
 def test_link_matches_repository_spelling_case_insensitively(initiative):
@@ -196,7 +237,7 @@ def test_divergent_exposure_replay_never_triggers_a_recheck(initiative):
     assert result.status == "unresolved"
     assert result.missing == ("replay",)
     assert result.exposures == ()
-    assert result.to_record()["observations"] == [{"event_id": "e-1", "reason": "divergent-replay"}] * 2
+    assert result.to_record()["observations"] == [{"event_id": "e-1", "reason": "divergent-replay", "result": ""}] * 2
 
 
 @pytest.mark.parametrize(
@@ -216,8 +257,9 @@ def test_missing_independent_evidence_is_unresolved(initiative, linked, recheck,
 
     assert result.status == "unresolved"
     assert result.missing == ("independent-evidence",)
-    assert result.observations == (Observation(check.event_id, reason),)
+    assert result.observations == (Observation(check.event_id, reason, "pass"),)
     assert result.counted == ()
+    assert result.evidence == ()
 
 
 @pytest.mark.parametrize(("change", "shared_head"), [("issue-999", False), ("issue-404", True)])
@@ -232,7 +274,7 @@ def test_relabelled_recheck_rejects_consumer_receipt(initiative, linked, recheck
 
     assert result.status == "unresolved"
     assert result.missing == ("independent-evidence",)
-    assert result.observations == (Observation("r1", "not-independent"),)
+    assert result.observations == (Observation("r1", "not-independent", "pass"),)
     assert result.counted == ()
 
 
@@ -242,6 +284,7 @@ def test_independent_receipt_counts_on_a_shared_head(initiative, linked, recheck
 
     (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked, second], [check])
 
+    assert result.status == "already-satisfied"
     assert result.counted == (check,)
     assert result.observations == ()
     assert result.missing == ()
@@ -264,7 +307,7 @@ def test_same_number_finding_requires_current_provenance(initiative, linked, rec
 
     (result,) = assess(initiative, PROJECT, [found], [linked], [replace(recheck, **changes)])
     assert result.counted == ()
-    assert result.observations == (Observation(recheck.event_id, reason),)
+    assert result.observations == (Observation(recheck.event_id, reason, "pass"),)
     assert result.status == "unresolved"
     assert result.missing == ("independent-evidence",)
 
@@ -282,7 +325,7 @@ def test_receipt_must_match_revision_and_exposed_head(initiative, linked, rechec
     check = replace(recheck, head=head, verification=Verification("verified", receipt=receipt))
     (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked], [check])
     assert result.counted == ()
-    assert result.observations == (Observation(check.event_id, reason),)
+    assert result.observations == (Observation(check.event_id, reason, "pass"),)
     assert result.status == "unresolved"
     assert result.missing == ("independent-evidence",)
 
@@ -290,11 +333,12 @@ def test_receipt_must_match_revision_and_exposed_head(initiative, linked, rechec
 def test_replayed_events_count_once(initiative, linked, recheck):
     (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked] * 3, [recheck] * 3)
 
-    assert result.status == "recheck-required"
+    assert result.status == "already-satisfied"
     assert result.exposures == (linked,)
     assert result.recheck_heads == (HEAD_B,)
     assert result.counted == (recheck,)
-    assert result.to_record()["counted"] == [recheck.event_id]
+    assert result.to_record()["counted"] == [{"event_id": recheck.event_id, "head": HEAD_B, "passed": True}]
+    assert len(result.evidence) == 1
     assert result.observations == ()
 
 
@@ -305,7 +349,10 @@ def test_divergent_replay_is_unresolved_and_visible(initiative, linked, recheck)
     assert result.status == "unresolved"
     assert result.missing == ("replay",)
     assert result.counted == ()
-    assert result.observations == (Observation(recheck.event_id, "divergent-replay"),) * 2
+    assert result.observations == (
+        Observation(recheck.event_id, "divergent-replay", "fail"),
+        Observation(recheck.event_id, "divergent-replay", "pass"),
+    )
 
 
 def test_mixed_rechecks_are_scoped_and_order_independent(initiative, linked, recheck):
@@ -321,18 +368,78 @@ def test_mixed_rechecks_are_scoped_and_order_independent(initiative, linked, rec
     (reverse,) = assess(initiative, PROJECT, [found], [linked], reversed(checks))
 
     assert result == reverse
-    assert result.status == "recheck-required"
+    assert result.status == "conflict"
     assert result.missing == ()
-    assert result.to_record()["counted"] == ["event-1", "z"]
-    assert result.to_record()["observations"] == [
-        {"event_id": "a", "reason": "other-intent"},
-        {"event_id": "b", "reason": "other-project"},
+    assert result.to_record()["counted"] == [
+        {"event_id": "event-1", "head": HEAD_B, "passed": True},
+        {"event_id": "z", "head": HEAD_B, "passed": False},
     ]
+    assert [item["event_id"] for item in result.to_record()["evidence"]] == ["event-1"]
+    assert result.to_record()["observations"] == [
+        {"event_id": "a", "reason": "other-intent", "result": "pass"},
+        {"event_id": "b", "reason": "other-project", "result": "pass"},
+    ]
+
+
+def test_only_counted_failures_reproduce_the_counterexample(initiative, linked, recheck):
+    failed = replace(recheck, passed=False)
+    weak = replace(recheck, event_id="weak", verification=Verification("absent"))
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked], [failed, weak])
+
+    assert result.status == "reproduced"
+    assert result.counted == (failed,)
+    assert result.evidence == ()
+    assert result.observations == (Observation("weak", "unverified", "pass"),)
+
+
+def test_weak_observations_stay_visible_beside_satisfied(initiative, linked, recheck):
+    own = replace(recheck.verification.receipt, issue_key=linked.change)
+    checks = [
+        replace(recheck, event_id="missing", verification=Verification("absent"), passed=False),
+        replace(recheck, event_id="own", verification=Verification("verified", receipt=own), passed=False),
+        recheck,
+    ]
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked], checks)
+
+    assert result.status == "already-satisfied"
+    assert result.counted == (recheck,)
+    assert result.to_record()["observations"] == [
+        {"event_id": "missing", "reason": "unverified", "result": "fail"},
+        {"event_id": "own", "reason": "not-independent", "result": "fail"},
+    ]
+
+
+def test_polish_finding_stays_advisory(initiative, linked, recheck):
+    polish = finding(initiative, kind="polish")
+    failed = replace(recheck, passed=False)
+    (exposed,) = assess(initiative, PROJECT, [polish], [linked])
+    (checked,) = assess(initiative, PROJECT, [polish], [linked], [failed])
+    (incomplete,) = assess(initiative, PROJECT, [replace(polish, outcome_id="unknown")], [linked])
+
+    for result in (exposed, checked, incomplete):
+        assert result.status == "advisory"
+        assert result.to_record()["kind"] == "polish"
+        assert result.recheck_heads == ()
+        assert result.exposures == (linked,)
+    assert checked.counted == (failed,)
+    assert incomplete.missing == ("outcome_id",)
+
+
+def test_unknown_finding_kind_is_rejected(initiative):
+    with pytest.raises(ValueError, match="kind"):
+        finding(initiative, kind="unknown")
+
+
+def test_recheck_rejects_a_truthy_string_as_a_pass(recheck):
+    with pytest.raises(ValueError, match="passed"):
+        replace(recheck, passed="false")
 
 
 def test_same_finding_bound_twice_is_rejected(initiative):
     with pytest.raises(ValueError, match="duplicate"):
         assess(initiative, PROJECT, [finding(initiative), finding(initiative, counterexample="other")], [])
+    with pytest.raises(ValueError, match="duplicate"):
+        assess(initiative, PROJECT, [finding(initiative), finding(initiative, kind="polish")], [])
 
 
 @pytest.mark.parametrize(
@@ -371,16 +478,17 @@ def test_assessment_is_deterministic(initiative):
         exposure(initiative, f"e-{n}", f"issue-{n}", head, source=findings[n % 5].source)
         for n, head in enumerate((HEAD_B, HEAD_C, HEAD_B, HEAD_C))
     ]
-    snapshot = (list(findings), list(exposures))
+    findings[2] = replace(findings[2], kind="polish")
+    checks = [passing_recheck(item) for item in exposures[:3]]
+    checks.append(replace(checks[1], event_id="failure", passed=False))
+    snapshot = (list(findings), list(exposures), list(checks))
 
-    expected = [a.to_record() for a in assess(initiative, PROJECT, findings, exposures)]
+    expected = [a.to_record() for a in assess(initiative, PROJECT, findings, exposures, checks)]
     for seed in range(5):
-        shuffled_f, shuffled_e = list(findings), list(exposures)
-        random.Random(seed).shuffle(shuffled_f)
-        random.Random(seed).shuffle(shuffled_e)
-        results = assess(initiative, PROJECT, shuffled_f, shuffled_e)
+        rng = random.Random(seed)
+        results = assess(initiative, PROJECT, *(rng.sample(items, len(items)) for items in snapshot))
         assert all(isinstance(a, Assessment) for a in results)
         assert [a.to_record() for a in results] == expected
 
     assert len(expected) == len(findings)
-    assert (findings, exposures) == snapshot
+    assert (findings, exposures, checks) == snapshot

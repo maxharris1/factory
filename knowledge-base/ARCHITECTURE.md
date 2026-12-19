@@ -19,10 +19,14 @@ check that can run on its own revision. The [split tests](../tests/test_dispatch
 trace those obligations and the integration proof into the filed tickets.
 
 The [initiative finding assessment](../lib/initiative_findings.py) is read-only.
-Missing mappings or stale intent leave a finding unresolved. Once a consuming
-change exposes the finding, a recheck needs independent evidence for that head
-and revision. Identical events count once per kind and ID. Conflicting payloads
-leave the finding unresolved ([provenance tests](../tests/test_initiative_findings.py)).
+A material finding is `already-satisfied` only when independent rechecks pass
+on every exposed head at the current intent revision. The record links each
+pass to its receipt by object key and SHA-256 digest. Counted failures give
+`reproduced`, or `conflict` if a counted check also passed. Weak observations
+retain their result and reason. Identical events count once per kind and ID.
+Conflicting payloads for one event, missing mappings or stale intent leave a
+material finding unresolved. Subjective polish stays advisory and requests no
+recheck ([assessment tests](../tests/test_initiative_findings.py)).
 
 The [dispatcher](../lib/dispatch/plan.py) excludes the parent issue and PR in the
 same repository from the conflicts each child inherits. It records each filed

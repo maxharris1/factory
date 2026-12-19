@@ -1,7 +1,7 @@
 """Deferred review findings bound to an initiative outcome.
 
 Pure and read-only: no I/O, no tracker writes. A consuming change that
-explicitly links a finding (an Exposure with the same key) requires rechecking
+explicitly links a material finding (an Exposure with the same key) requires rechecking
 its counterexample on that assembled head. Similar prose never links a
 finding; only an exact key match does.
 """
@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
-from typing import Literal, TypeVar
+from dataclasses import asdict, dataclass
+from typing import Literal, NamedTuple, TypeVar
 
 from lib.evidence.receipt import Verification
 from lib.followups import followup_marker
@@ -19,7 +19,9 @@ from lib.initiative_acceptance import intent_revision
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod
 from lib.project_identity import normalize_repo
 
-Status = Literal["deferred", "recheck-required", "unresolved"]
+Status = Literal[
+    "deferred", "recheck-required", "unresolved", "already-satisfied", "reproduced", "conflict", "advisory"
+]
 _FINDING_ID = re.compile(r"f-[1-9][0-9]*")
 _HEAD = re.compile(r"[0-9a-f]{40}")
 
@@ -64,9 +66,12 @@ class DeferredFinding:
     owner_id: str
     proof_id: str
     counterexample: str
+    kind: Literal["material", "polish"] = "material"
 
     def __post_init__(self) -> None:
         _nonempty(project_id=self.project_id, counterexample=self.counterexample)
+        if self.kind not in ("material", "polish"):
+            raise ValueError(f"unknown finding kind {self.kind!r}")
 
     @property
     def key(self) -> tuple:
@@ -103,11 +108,25 @@ class Recheck(_Event):
     verification: Verification
     passed: bool
 
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if type(self.passed) is not bool:
+            raise ValueError("passed must be a boolean")
+
 
 @dataclass(frozen=True, order=True)
 class Observation:
     event_id: str
     reason: str
+    result: Literal["", "pass", "fail"] = ""
+
+
+class EvidenceLink(NamedTuple):
+    event_id: str
+    head: str
+    issue_key: str
+    object_key: str
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -123,20 +142,34 @@ class Assessment:
 
     @property
     def recheck_heads(self) -> tuple[str, ...]:
+        if self.status == "advisory":
+            return ()
         return tuple(sorted({exposure.head for exposure in self.exposures}))
+
+    @property
+    def evidence(self) -> tuple[EvidenceLink, ...]:
+        return tuple(
+            EvidenceLink(check.event_id, check.head, receipt.issue_key, receipt.object_key, receipt.sha256)
+            for check in self.counted
+            if check.passed and (receipt := check.verification.receipt) is not None
+        )
 
     def to_record(self) -> dict:
         source = self.finding.source
         return {
-            "counted": [item.event_id for item in self.counted],
+            "counted": [
+                {"event_id": item.event_id, "head": item.head, "passed": item.passed} for item in self.counted
+            ],
             "counterexample": self.finding.counterexample,
+            "evidence": [link._asdict() for link in self.evidence],
             "exposures": [
                 {"change": item.change, "event_id": item.event_id, "head": item.head} for item in self.exposures
             ],
             "initiative_id": self.finding.initiative_id,
             "intent_revision": self.finding.intent_revision,
+            "kind": self.finding.kind,
             "missing": list(self.missing),
-            "observations": [{"event_id": item.event_id, "reason": item.reason} for item in self.observations],
+            "observations": [asdict(item) for item in self.observations],
             "outcome": None if self.outcome is None else {"id": self.outcome.id, "text": self.outcome.text},
             "owner_id": self.finding.owner_id,
             "project_id": self.finding.project_id,
@@ -252,7 +285,7 @@ def assess(
                 check, changes_by_head, slice_tickets
             )
             if reason:
-                observations.append(Observation(check.event_id, reason))
+                observations.append(Observation(check.event_id, reason, "pass" if check.passed else "fail"))
             elif not missing:
                 counted.append(check)
 
@@ -260,9 +293,19 @@ def assess(
             missing = ("replay",)
         if not missing and matched and candidates and not counted:
             missing = ("independent-evidence",)
-        status: Status = "recheck-required" if matched else "deferred"
-        if missing:
+        status: Status
+        if finding.kind == "polish":
+            status = "advisory"
+        elif missing:
             status = "unresolved"
+        elif not matched:
+            status = "deferred"
+        elif any(not check.passed for check in counted):
+            status = "conflict" if any(check.passed for check in counted) else "reproduced"
+        elif {check.head for check in counted} == changes_by_head.keys():
+            status = "already-satisfied"
+        else:
+            status = "recheck-required"
         matched.sort(key=lambda item: (item.head, item.change, item.event_id))
         counted.sort(key=lambda item: item.event_id)
         assessments.append(
