@@ -19334,3 +19334,56 @@ def test_build_attribution_never_claims_a_trial_refused_launch(
     assert row.runner == "claude-cloud" and len(lab.fakes["claude-cloud"].launched) == 1
     assert _build_files(lab) == [_build_path(lab, row).name]
     assert _build_record(lab, row) == (_BUILD_A, _BUILD_A, None)
+
+
+@pytest.mark.parametrize("ids", [37, 38])
+def test_build_attribution_recovered_brief_refusal_withdraws_the_stamp(tmp_path: Path, ids: int) -> None:
+    lab = _signed_lab(tmp_path)
+    lab.worker.version = _BUILD_A
+    lab.enqueue(ids=ids)
+    fake = lab.fakes["claude-cloud"]
+    launch = fake.launch
+
+    def crash(_lane):
+        raise SystemExit("worker killed")
+
+    fake.launch = crash
+    with pytest.raises(SystemExit):
+        lab.tick()
+    fake.launch = launch
+    [row] = _build_rows(lab)
+    assert row.launch_called_at is not None and _build_record(lab, row) == (_BUILD_A, None, None)
+
+    lab.worker = lab.new_worker()
+    lab.worker.version = _BUILD_B
+    lab.tick(3)
+
+    [row] = _build_rows(lab)
+    if ids == 37:
+        assert len(lab.launched()) == 1
+        assert _build_record(lab, row) == (_BUILD_B, _BUILD_B, _BUILD_B)
+        return
+    assert lab.launched() == []
+    assert (row.state, row.reason, row.launch_called_at, row.agent_id) == ("gap", "launch-failed:BriefTooLarge", None, None)
+    assert _build_files(lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_build_attribution_never_claims_a_retry_trial_refusal(tmp_path: Path, trial_env: dict[str, object]) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    lab.worker.version = _BUILD_A
+    transport.model = NEON_LOW
+    lab.silent.clear()
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    _enqueue_assigned(lab, "6770", GEMINI_TRIAL, model=NEON_LOW)
+    lab.tick(4)
+
+    assert len(transport.starts) == 1
+    assert lab.lanes() == [
+        (0, "head", 1, "dropped", "wrong-commit", GEMINI_TRIAL),
+        (0, "head", 2, "gap", "trial-refused:lane-shape", GEMINI_TRIAL),
+    ]
+    first, second = _build_rows(lab)
+    assert second.agent_id is None and second.launch_called_at is not None
+    assert _build_record(lab, first) == (_BUILD_A, _BUILD_A, _BUILD_A)
+    assert _build_files(lab) == [_build_path(lab, first).name]

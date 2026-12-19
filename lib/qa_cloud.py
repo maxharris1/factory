@@ -1752,9 +1752,9 @@ class QaWorker:
             except Exception as exc:
                 self._note_progress_error(row, exc)
 
-    def _withdraw_build(self, row: LaneRow, role: BuildRole) -> None:
+    def _withdraw_build(self, row: LaneRow) -> None:
         recorder = self.progress
-        if role != "launch" or row.runner == LOCAL_DOCKER_RUNNER or not isinstance(recorder, ProgressRecorder):
+        if row.runner == LOCAL_DOCKER_RUNNER or not isinstance(recorder, ProgressRecorder):
             return
         with self._progress_lock:
             try:
@@ -2359,12 +2359,12 @@ class QaWorker:
                     self.runners[runner].launch(lane)
                 )
             except _TrialRefused as exc:
-                self._withdraw_build(row, build_role)
+                self._withdraw_build(row)
                 code = exc.code
                 self._trial_refused[job.id] = code
                 self.log(f"qa lane {row.lane_no} of {row.run_id}: {runner} trial-refused ({code})")
                 if not first:
-                    self._close(row, "gap", f"trial-refused:{code}")
+                    self._close(replace(row, launch_called_at=None), "gap", f"trial-refused:{code}")
                     return "gap"
                 launch_reasons[runner] = "trial-refused"
                 spent = frozenset(self.shares_usage_with[name] for name in limited)
@@ -2382,7 +2382,7 @@ class QaWorker:
             except _TrialStopPending:
                 return "deferred"
             except BriefTooLarge as exc:
-                self._withdraw_build(row, build_role)
+                self._withdraw_build(row)
                 self.log(
                     f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: "
                     f"brief refused before launch on {runner}: {exc}"
