@@ -39,6 +39,7 @@ FACTORY_SKILLS = (
     "headless-plan",
     "headless-review",
     "init-project",
+    "journey-verifier",
     "orchestrator",
     "verify-factory",
 )

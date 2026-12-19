@@ -28,7 +28,7 @@ pstack commit `c742dd61706fbacc1b95f1a20b7b988cf096ce6c`.
 
 The installer makes these skills available in each worker harness directory.
 
-`deslop`, `factory-builder`, `factory-qa`, `factory-reviewer`, `feed-ticket`, `headless-engineering`, `headless-plan`, `headless-review`, `init-project`, `orchestrator`, `poteto-mode`, `principle-prove-it-works`, `tdd`, `verify-factory`.
+`deslop`, `factory-builder`, `factory-qa`, `factory-reviewer`, `feed-ticket`, `headless-engineering`, `headless-plan`, `headless-review`, `init-project`, `journey-verifier`, `orchestrator`, `poteto-mode`, `principle-prove-it-works`, `tdd`, `verify-factory`.
 
 | Key | File under the deployed checkout | Bytes | SHA-256 prefix | Purpose |
 | --- | --- | ---: | --- | --- |
