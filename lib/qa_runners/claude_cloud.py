@@ -78,6 +78,7 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
     register,
+    uncertain_submission,
 )
 from lib.qa_runners import _claude_cloud_exec
 from lib.qa_runners._claude_cloud_exec import (
@@ -996,7 +997,8 @@ def _helper_outage(label: str, reply: Mapping[str, object]) -> Exception:
         snippet = _sanitize_error_text(_reply_text(reply, "output"))
         if snippet:
             detail = f"{detail}; output: {snippet}"
-    return RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {detail}")
+    outage = RunnerOutage(f"claude helper on {label} failed ({reply.get('kind')}): {detail}")
+    return uncertain_submission(outage) if reply.get("kind") == "timeout" else outage
 
 
 def _helper_refused(label: str, reply: Mapping[str, object]) -> Exception:
@@ -1624,7 +1626,7 @@ class ClaudeCloudRunner:
                 raw_out = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else (exc.output or "")
                 snippet = _sanitize_error_text(raw_out)
                 msg = f"claude --cloud launch timed out; output: {snippet}" if snippet else "claude --cloud launch timed out"
-                raise RunnerOutage(msg) from None
+                raise uncertain_submission(RunnerOutage(msg)) from None
             except OSError as exc:
                 raise RunnerOutage(f"claude invocation failed: {exc}") from None
             return _started(proc, str(checkout), account.config_dir, first_account=first_account)

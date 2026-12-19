@@ -53,7 +53,7 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
 )
-from lib.qa_runners import _claude_cloud_exec, claude_cloud
+from lib.qa_runners import _claude_cloud_exec, claude_cloud, submission_uncertain
 from lib.qa_runners._claude_cloud_exec import _looks_like_trust_prompt
 from lib.qa_runners.claude_cloud import (
     BINARY_ENV,
@@ -3995,6 +3995,7 @@ def test_local_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Pat
     with pytest.raises(RunnerOutage, match="launch timed out") as exc_info:
         runner.launch(_lane("lane-stalled-local"))
     _assert_redacted(str(exc_info.value))
+    assert submission_uncertain(exc_info.value)
 
 
 def test_remote_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Path) -> None:
@@ -4003,6 +4004,7 @@ def test_remote_launch_timeout_redacts_repository_urls_and_api_keys(tmp_path: Pa
 
     with pytest.raises(RunnerOutage, match="timeout") as exc_info:
         _ssh_runner(tmp_path, transport, launch_timeout=1).launch(_lane("lane-stalled-remote"))
+    assert submission_uncertain(exc_info.value)
     _assert_redacted(str(exc_info.value))
 
 

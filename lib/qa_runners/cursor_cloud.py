@@ -37,6 +37,7 @@ from lib.qa_runners import (
     RunnerOutage,
     UsageLimit,
     register,
+    uncertain_submission,
 )
 from lib.redact import redact
 
@@ -677,14 +678,17 @@ class CursorCloudRunner:
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             reason = str(exc.reason) if isinstance(exc, urllib.error.URLError) and exc.reason else str(exc)
-            raise _classify(
+            lost = _classify(
                 None,
                 b"",
                 method=method,
                 path_template=template,
                 reason=reason or type(exc).__name__,
                 secret=key,
-            ) from None
+            )
+            if method == "POST" and template == "/v1/agents" and isinstance(lost, RunnerOutage):
+                uncertain_submission(lost)
+            raise lost from None
 
         if len(raw_body) > _MAX_RESPONSE_BYTES:
             raise _BadPayload(f"{RUNNER_NAME} {method} {template} response exceeded size limit")

@@ -61,6 +61,16 @@ class RunnerOutage(LaunchError):
     pass
 
 
+def uncertain_submission(exc: RunnerOutage) -> RunnerOutage:
+    """Tag an outage raised after the launch request may have reached the provider."""
+    vars(exc)["_submission_uncertain"] = True
+    return exc
+
+
+def submission_uncertain(exc: Exception) -> bool:
+    return isinstance(exc, RunnerOutage) and getattr(exc, "_submission_uncertain", False) is True
+
+
 class UsageLimit(LaunchError):
     pass
 

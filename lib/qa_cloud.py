@@ -75,7 +75,7 @@ from lib.qa_lane_progress import (
 from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Launched, LaunchFailed, Runner, RunnerOutage, UsageLimit,
-    pools,
+    pools, submission_uncertain,
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import (
@@ -2481,7 +2481,9 @@ class QaWorker:
                         self._usage_limited_until.get(recipient, 0.0), now + BACKOFF_SECONDS
                     )
                 spent = frozenset(self.shares_usage_with[name] for name in limited)
-                moved, skipped = self._move_to_next(job, plan, row, runner, launch_reason, spent)
+                moved, skipped = self._move_to_next(
+                    job, plan, row, runner, launch_reason, spent, attributed=not submission_uncertain(exc)
+                )
                 if moved is None:
                     self._requeue(
                         job, plan, runner, exc, limited,
@@ -4193,6 +4195,8 @@ class QaWorker:
         from_runner: str,
         reason: MoveReason,
         spent: frozenset[str],
+        *,
+        attributed: bool = True,
     ) -> tuple[LaneRow | None, dict[str, _Refusal]]:
         skipped: dict[str, _Refusal] = {}
         if plan.detail.arm != "primary" or plan.qa.shootout:
@@ -4233,18 +4237,20 @@ class QaWorker:
                 if moved:
                     record_runner_moved(connection, row.run_id, chosen)
                     ordered = assignment is None
-                    _record_runner_moved_event(
-                        connection,
-                        job,
-                        assigned=plan.detail.runner if assignment is None else assignment.selected,
-                        from_runner=from_runner,
-                        to_runner=chosen,
-                        reason=reason,
-                        stage="launch",
-                        now=now,
-                        attempt=job.request.attempt if ordered else None,
-                        lane=row.lane_no if ordered else None,
-                    )
+                    # An ordered move after a possibly accepted launch has no known cause to record.
+                    if attributed or not ordered:
+                        _record_runner_moved_event(
+                            connection,
+                            job,
+                            assigned=plan.detail.runner if assignment is None else assignment.selected,
+                            from_runner=from_runner,
+                            to_runner=chosen,
+                            reason=reason,
+                            stage="launch",
+                            now=now,
+                            attempt=job.request.attempt if ordered else None,
+                            lane=row.lane_no if ordered else None,
+                        )
             connection.commit()
         return (replace(row, runner=chosen, launch_called_at=now) if moved and chosen is not None else None), skipped
 

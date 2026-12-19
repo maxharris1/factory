@@ -11,7 +11,9 @@ from typing import Any
 import pytest
 
 from lib import qa_runners
-from lib.qa_runners import ActivityEntry, AgentInfo, Lane, LaunchError, LaunchFailed, Launched, RunnerOutage, UsageLimit
+from lib.qa_runners import (
+    ActivityEntry, AgentInfo, Lane, LaunchError, LaunchFailed, Launched, RunnerOutage, UsageLimit, submission_uncertain,
+)
 from lib.qa_runners.cursor_cloud import (
     API_VERSION,
     DEFAULT_API_BASE,
@@ -427,9 +429,17 @@ def test_launch_timeout_after_submission_stays_an_outage(tmp_path: Path) -> None
         fake.queue_delay(5.0, status=400, body={"code": "usage_limit_exceeded"})
         config = CursorCloudConfig(api_base=fake.base_url, work_root=tmp_path, launch_timeout_seconds=0.5)
         runner = CursorCloudRunner(config, environ={DEFAULT_KEY_ENV: "test-cursor-key"})
-        with pytest.raises(RunnerOutage):
+        with pytest.raises(RunnerOutage) as lost:
             runner.launch(_lane())
+        assert type(lost.value) is RunnerOutage and submission_uncertain(lost.value)
         assert [(req.method, req.path) for req in fake.requests] == [("POST", "/v1/agents")]
+        fake.queue_response(503, {"error": {"message": "unavailable"}})
+        with pytest.raises(RunnerOutage) as unavailable:
+            runner.launch(_lane())
+        assert not submission_uncertain(unavailable.value)
+    with pytest.raises(RunnerOutage) as unreachable:
+        _make_runner(_closed_local_base_url()).ping()
+    assert not submission_uncertain(unreachable.value)
 
 
 def test_usage_code_after_acceptance_preserves_the_agent(tmp_path: Path) -> None:

@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -8905,6 +8906,52 @@ def test_ordered_launch_never_moves_ambiguous_or_accepted(tmp_path: Path, case: 
     assert lab.fakes[ORDERED_BACKUP].launched == []
     assert len(fake.launched) == (0 if case == "generic-failure" else 1)
     assert [row[-1] for row in lab.lanes()] == [ORDERED_PRIMARY]
+    _assert_no_private_detail(lab)
+
+
+class _LostReplyOpener:
+    """Cursor accepts POST /v1/agents, then the reply is lost (or the gateway answers 503)."""
+
+    def __init__(self, fake: FakeRunner, reply: str) -> None:
+        self.fake, self.reply, self.posts = fake, reply, 0
+
+    def open(self, req: urllib.request.Request, timeout: float | None = None) -> Any:
+        assert req.get_method() == "POST" and req.full_url.endswith("/v1/agents")
+        self.posts += 1
+        if self.reply == "503":
+            raise urllib.error.HTTPError(req.full_url, 503, "unavailable", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+        self.fake.agents[f"bc-lost-{self.posts}"] = "running"
+        response = io.BytesIO()
+        response.status = 201  # type: ignore[attr-defined]
+
+        def read(_size: int = -1) -> bytes:
+            raise TimeoutError("timed out")
+
+        response.read = read  # type: ignore[method-assign]
+        return response
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("reply", ["lost-after-201", "503"])
+def test_ordered_launch_lost_cursor_reply_is_not_attributed_as_an_outage_move(
+    tmp_path: Path, reply: str
+) -> None:
+    lab = _ordered_lab(tmp_path)
+    job_id = lab.enqueue(ids=1, runner=ORDERED_PRIMARY)
+    fake = lab.fakes[ORDERED_PRIMARY]
+    cursor = CursorCloudRunner(
+        CursorCloudConfig(work_root=tmp_path / "cursor-work"), environ={DEFAULT_KEY_ENV: "test-cursor-key"}
+    )
+    opener = _LostReplyOpener(fake, reply)
+    cursor._opener = opener  # type: ignore[assignment]
+    fake.launch = cursor.launch  # type: ignore[method-assign]
+    lab.tick(3)
+
+    assert opener.posts == 1
+    assert len(lab.fakes[ORDERED_BACKUP].launched) == 1
+    assert lab.header()["result"] == "PASS"
+    moved = _assignment_events(lab, job_id, "qa-runner-moved")
+    assert moved == ([] if reply == "lost-after-201" else [_ordered_move("launch-outage")])
     _assert_no_private_detail(lab)
 
 
