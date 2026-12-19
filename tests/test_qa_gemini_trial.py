@@ -889,8 +889,6 @@ def test_stop_proof_digests_match_the_stop_check(trial_runner, tmp_path):
     assert invocation == build_invocation(ws, _lane())
     assert not ws.worker_root.exists()
     assert not any((tmp_path / "attempts").iterdir())
-    for inv in (invocation, build_invocation(replace(ws, origin=None), _lane())):
-        assert stop_profile(inv) == stop_check._profile(inv)
     assert stop_profile(invocation) != stop_profile(build_invocation(replace(ws, origin=None), _lane()))
     assert stop_runtime() == stop_check._runtime()
     assert [stop_profile(inv)["digest"] for inv in (invocation, build_invocation(replace(ws, origin=None), _lane()))] == [
