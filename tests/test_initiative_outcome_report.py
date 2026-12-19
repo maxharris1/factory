@@ -74,10 +74,13 @@ def issue(number, state="closed", reason="completed"):
     return IssueRecord(number, state, reason, f"Split from #{PARENT}")
 
 
-def promise(checks=(), *, children=None, parent_state="closed", merged_issues=(), **spec_fields):
+def promise(
+    checks=(), *, children=None, parent_state="closed", merged_issues=(), initiative_id="stock-count", **spec_fields
+):
     children = (ChildNode(issue(CHILD_A)), ChildNode(issue(CHILD_B))) if children is None else children
     return ParentPromise(
         IssueRecord(PARENT, parent_state, "completed" if parent_state == "closed" else None, ""),
+        initiative_id,
         children,
         spec(checks, **spec_fields),
         frozenset(merged_issues),
@@ -234,6 +237,19 @@ def test_existing_scope_checks_still_raise():
         report(promise((unknown,)), now=NOW)
     with pytest.raises(ValueError, match=f"#{PARENT}"):
         rows([promise(), promise()], now=NOW)
+
+
+def test_spec_for_another_initiative_does_not_verify_the_parent():
+    foreign = replace(promise(passing_checks()), initiative_id="other-initiative")
+
+    row = report(foreign, now=NOW)
+
+    assert row.parent == PARENT
+    assert row.verification == "missing_proof"
+    assert row.head is None
+    assert row.obligations == ()
+    assert row.implementation.complete
+    assert report(promise(passing_checks()), now=NOW).verification == "verified"
 
 
 def test_rows_sort_by_parent_number():

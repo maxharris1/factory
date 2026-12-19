@@ -2,8 +2,9 @@
 
 Implementation progress reads only the split tree, with a leaf done by the same
 rule that closes the parent tracker. Verification reads only the acceptance
-spec and grades through ``initiative_acceptance.accept`` at the composed head,
-so a closed tracker without integrated proof stays visible. See #7014.
+spec, is withheld unless that spec is for the parent's own initiative, and
+grades through ``initiative_acceptance.accept`` at the composed head, so a
+closed tracker without integrated proof stays visible. See #7014.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ class ChildNode:
 @dataclass(frozen=True)
 class ParentPromise:
     parent: IssueRecord
+    initiative_id: str
     children: tuple[ChildNode, ...]
     spec: AcceptanceSpec
     merged: frozenset[int] = frozenset()
@@ -99,6 +101,8 @@ def _verification(spec: AcceptanceSpec, now: float) -> tuple[DeliveryOutcome, Ac
 
 
 def report(promise: ParentPromise, *, now: float) -> OutcomeRow:
+    if promise.spec.initiative.id != promise.initiative_id:
+        return OutcomeRow(promise.parent.number, _progress(promise), "missing_proof", None, ())
     verification, run = _verification(promise.spec, now)
     obligations = tuple(
         ObligationRow(
