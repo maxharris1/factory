@@ -624,6 +624,23 @@ def test_ac3_cli_refuses_changed_digest_or_mixed_project(tmp_path, capsys, comma
     assert _cli(capsys, *argv)[0] == 0
 
 
+@pytest.mark.parametrize("target", ["register", "observations"])
+@pytest.mark.parametrize("pair", [
+    '"project": "other", "project": "factory"',
+    '"project": "factory", "project": "other"',
+])
+def test_ac3_cli_refuses_a_duplicated_field_in_either_order(tmp_path, capsys, target, pair):
+    _, _, register_path, observations_path = _cohort_files(tmp_path)
+    digest = json.loads(_cli(capsys, "enroll", "--register", register_path)[1])["register_digest"]
+    path = register_path if target == "register" else observations_path
+    head, field, tail = path.read_text().partition('"project": "factory"')
+    tail = tail.replace('"project": "factory"', pair, 1)
+    path.write_text(head + field + tail)
+    argv = ("report", "--register", register_path, "--observations", observations_path, "--digest", digest, "--as-of", AS_OF)
+
+    assert _cli(capsys, *argv) == (2, "", f"invalid input: {target} has a duplicate JSON field\n")
+
+
 def test_cohort_cli_is_not_imported_by_live_code():
     named = [
         path.relative_to(ROOT).as_posix()

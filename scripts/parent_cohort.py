@@ -16,9 +16,22 @@ from lib.eval_parent_cohort import enroll, parse_observations, parse_register, r
 from lib.redact import redact
 
 
+class _DuplicateField(ValueError):
+    pass
+
+
+def _unique_fields(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise _DuplicateField
+    return record
+
+
 def _load(path: str, name: str):
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    except _DuplicateField:
+        raise ValueError(f"{name} has a duplicate JSON field") from None
     except (OSError, UnicodeError, ValueError):
         raise ValueError(f"{name} is unreadable") from None
 
