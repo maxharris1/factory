@@ -1033,3 +1033,26 @@ def test_in_place_move_without_diagnostics(tmp_path: Path, monkeypatch, history:
         assert _events(queue, "rerouted") == [
             (review.id, f"retargeted queued review from codex to {after.request.recipient} reason=routing-exclusion")
         ]
+
+
+@pytest.mark.parametrize("checked_first", [True, False])
+def test_an_eligible_check_does_not_follow_an_in_place_move(
+    tmp_path: Path, monkeypatch, checked_first: bool
+) -> None:
+    dispatcher, queue, now, config, t, review, v1 = _queued_codex_review(tmp_path, monkeypatch)
+    if checked_first:
+        dispatcher.reconcile_jobs()
+        assert review.id in dispatcher._eligible_at
+    lane_limited(queue, "codex", now[0])
+    dispatcher.process(t)
+    assert _live_reviews(queue) == [("queued", "cursor")]
+    lane_limited(queue, "cursor", now[0])
+    dispatcher.reconcile_jobs()
+
+    [after] = [job for job in _jobs(queue) if job.request.action == "review"]
+    assert (after.id, after.request.recipient) == (review.id, "cursor")
+    assert "eligible source=available" not in [detail for _, detail in _events(queue, "queue-decision")]
+    [traced] = [item for item in trace.attempts(queue.path, "owner/repo", "42") if item.job_id == review.id]
+    assert (traced.queue.source_check, traced.queue.eligible_at) == ("none-observed", None)
+    assert [(move.moved_from, move.moved_to) for move in traced.queue.moves] == [("codex", "cursor")]
+    assert review.id not in dispatcher._eligible_at

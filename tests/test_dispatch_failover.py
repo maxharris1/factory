@@ -1346,7 +1346,7 @@ def test_eligible_fast_path_writes_nothing_until_a_decision(tmp_path, monkeypatc
     [job] = jobs(queue)
     assert (job.state, job.last_activity_at) == ("queued", original.last_activity_at)
     assert decisions(queue, original.id) == []
-    assert dispatcher._eligible_at == {original.id: 104.0}
+    assert dispatcher._eligible_at == {original.id: ("codex", 104.0)}
 
     dispatcher.refused_harnesses = frozenset({"codex", "gemini"})
     dispatcher.reconcile_jobs()
@@ -1365,7 +1365,7 @@ def test_a_claim_after_an_eligible_check_records_nothing(rig, monkeypatch, when)
     roles["review"] = REVIEW_POOL[:3]
     original = codex_review(queue)
     dispatcher.reconcile_jobs()
-    assert dispatcher._eligible_at == {original.id: 100.0}
+    assert dispatcher._eligible_at == {original.id: ("codex", 100.0)}
     now[0] += 1
     if when == "between-passes":
         assert queue.claim("codex").id == original.id

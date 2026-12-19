@@ -646,6 +646,12 @@ class JobsMixin:
             frozenset(self.refused_harnesses),
         )
 
+    def _eligible_source_at(self, job: Job) -> float | None:
+        """When the newest check found this job's current recipient placeable;
+        a check of a harness the job has since moved off counts for nothing."""
+        recipient, at = self._eligible_at.pop(job.id, (None, None))
+        return at if recipient == job.request.recipient else None
+
     def _record_queue_decision(
         self,
         connection: sqlite3.Connection,
@@ -768,7 +774,7 @@ class JobsMixin:
             if not disabled and factory is not None and factory.routing is None:
                 return False
             if not disabled and self._harness_placeability(connection, placement, now)(request.recipient):
-                self._eligible_at[job.id] = now
+                self._eligible_at[job.id] = (request.recipient, now)
                 return False
 
             connection.execute("BEGIN IMMEDIATE")
@@ -805,7 +811,7 @@ class JobsMixin:
             elif factory is not None and factory.routing is None:
                 return False
             if not disabled and placeable(request.recipient):
-                self._eligible_at[locked.id] = now
+                self._eligible_at[locked.id] = (request.recipient, now)
                 return False
 
             detail = job_detail.as_object(request.detail)
@@ -831,7 +837,7 @@ class JobsMixin:
                         skipped,
                         placeable,
                     ),
-                    self._eligible_at.pop(locked.id, None),
+                    self._eligible_source_at(locked),
                 )
 
             candidate = fallback_candidate(
@@ -1041,9 +1047,10 @@ class JobsMixin:
             paused = lane_limit.paused_through(connection, now, serving)
         backed_off = self._backed_off_through()
         outstanding = self.queue.outstanding()
-        queued = {job.id for job in outstanding if job.state == "queued"}
-        for job_id in self._eligible_at.keys() - queued:
-            del self._eligible_at[job_id]
+        queued = {job.id: job.request.recipient for job in outstanding if job.state == "queued"}
+        for job_id, (recipient, _) in list(self._eligible_at.items()):
+            if queued.get(job_id) != recipient:
+                del self._eligible_at[job_id]
         for job in outstanding:
             try:
                 if job.state == "queued" and self._failover_exhausted(job, placement, now):
