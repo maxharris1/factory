@@ -206,11 +206,14 @@ def open_study(root: Path, settings: StudySettings) -> Study:
 _RUNNER = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
 
+TickReason = Literal["lanes-unreadable", "progress-unreadable", "over-cap"]
+
+
 @dataclass(frozen=True)
 class Tick:
     slot: int
     status: Literal["ok", "missed"]
-    reason: Literal["lanes-unreadable", "progress-unreadable", "over-cap"] | None = None
+    reason: TickReason | None = None
     outcome: Literal["written", "unchanged", "conflict"] = "written"
 
 
@@ -399,3 +402,205 @@ def _write_slot(directory: Path, name: str, data: bytes) -> None:
     except FileExistsError:
         pass
     _write_private(directory / name, data)
+
+
+SealReason = Literal["incompatible-settings", "interrupted", "conflicting-duplicate", "missing-history", "decisive-miss"]
+_Problem = tuple[SealReason, int | None]
+_LAYOUT = frozenset({"key", "study.json", "ticks", "held", "conflicts"})
+_SLOT_FILE = re.compile(r"(0|[1-9][0-9]*)\.json")
+_CONFLICT_FILE = re.compile(r"(0|[1-9][0-9]*)-[0-9a-f]{16}\.(tick|held)\.json")
+_HEADER = frozenset({"schema", "settings", "slot", "at"})
+
+
+@dataclass(frozen=True)
+class Seal:
+    status: Literal["sealed", "failed"]
+    reason: SealReason | None = None
+    slot: int | None = None
+
+
+def seal_study(root: Path, settings: StudySettings, out: Path) -> Seal:
+    if os.path.lexists(out):
+        raise StudyError("exists")
+    last = int((settings.window_stop - settings.window_start) // settings.cadence_seconds)
+    try:
+        study = open_study(root, settings)
+    except SettingsMismatch:
+        problems: list[_Problem] = [("incompatible-settings", None)]
+    else:
+        try:
+            problems, ok, missed = _scan(study, settings, last)
+        except OSError:
+            raise StudyError("unreadable") from None
+    if problems:
+        reason, slot = min(problems, key=lambda p: (get_args(SealReason).index(p[0]), -1 if p[1] is None else p[1]))
+        seal = Seal("failed", reason, slot)
+        body: dict[str, object] = {"schema": 1, "status": "failed", "reason": reason, "slot": slot}
+    else:
+        seal = Seal("sealed")
+        body = {
+            "schema": 1, "status": "sealed", "spec": settings.spec.digest,
+            "slots": {"expected": last + 1, "ok": ok, "missed": missed},
+        }
+    _write_seal(out, _canonical(body))
+    return seal
+
+
+def _scan(study: Study, settings: StudySettings, last: int) -> tuple[list[_Problem], list[int], list[int]]:
+    problems: list[_Problem] = []
+    files: dict[str, set[int]] = {"ticks": set(), "held": set()}
+    halves: dict[str, set[str]] = {"tick": set(), "held": set()}
+    with os.scandir(study.root) as entries:
+        for entry in entries:
+            if entry.name not in _LAYOUT:
+                problems.append(("interrupted", None))
+            elif entry.name in files or entry.name == "conflicts":
+                if not entry.is_dir(follow_symlinks=False):
+                    problems.append(("interrupted", None))
+                    continue
+                pattern = _CONFLICT_FILE if entry.name == "conflicts" else _SLOT_FILE
+                with os.scandir(entry.path) as inner:
+                    for item in inner:
+                        match = pattern.fullmatch(item.name)
+                        if not match or not item.is_file(follow_symlinks=False) or int(match[1]) > last:
+                            problems.append(("interrupted", None))
+                        elif entry.name == "conflicts":
+                            halves[match[2]].add(item.name.rsplit(".", 2)[0])
+                        else:
+                            files[entry.name].add(int(match[1]))
+    for stem in halves["tick"]:
+        problems.append(("conflicting-duplicate", int(stem.split("-")[0])))
+    for stem in halves["held"] - halves["tick"]:
+        problems.append(("interrupted", int(stem.split("-")[0])))
+
+    scope = {pseudonym(study.key, "project", p.casefold()) for p in settings.projects}
+    spans: dict[tuple[str, str], list[float]] = {}
+    unnamed: list[list[float]] = []
+    ok: list[int] = []
+    missed: list[int] = []
+    for slot in range(last + 1):
+        if slot not in files["ticks"]:
+            problems.append(("missing-history", slot))
+            if slot in files["held"]:
+                problems.append(("interrupted", slot))
+            continue
+        at = float(settings.window_start + slot * settings.cadence_seconds)
+        tick = _read_canonical(study.root / "ticks" / f"{slot}.json")
+        held = _read_canonical(study.root / "held" / f"{slot}.json") if slot in files["held"] else None
+        fault = _tick_fault(tick, held, study.settings, slot, at, scope)
+        if fault is not None:
+            problems.append((fault, slot))
+            continue
+        if held is None:
+            missed.append(slot)
+            continue
+        ok.append(slot)
+        for project, entries in held["projects"].items():
+            for entry in entries:
+                span = _span(entry["lanes"])
+                if entry["attempt"] is None:
+                    unnamed.append(span)
+                else:
+                    known = spans.setdefault((project, entry["attempt"]), span)
+                    known[:] = [min(known[0], span[0]), span[1]]
+    active = [*spans.values(), *unnamed]
+    cadence = settings.cadence_seconds
+    for slot in missed:
+        at = settings.window_start + slot * cadence
+        if not any(later > slot for later in ok) or any(
+            start <= at and end > at - cadence for start, end in active
+        ):
+            problems.append(("decisive-miss", slot))
+    return problems, ok, missed
+
+
+def _read_canonical(path: Path) -> object:
+    if path.lstat().st_size > MAX_FILE_BYTES:
+        return None
+    raw = path.read_bytes()
+    try:
+        value = json.loads(raw)
+        return value if _canonical(value) == raw else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def _header_fault(body: object, settings: str, slot: int, at: float) -> SealReason | None:
+    if not isinstance(body, dict) or not _HEADER <= body.keys():
+        return "interrupted"
+    if body["settings"] != settings or (type(body["slot"]), body["slot"]) != (int, slot) or (
+        type(body["at"]), body["at"]
+    ) != (float, at):
+        return "incompatible-settings"
+    if (type(body["schema"]), body["schema"]) != (int, 1):
+        return "interrupted"
+    return None
+
+
+def _tick_fault(
+    tick: object, held: object, settings: str, slot: int, at: float, scope: set[str],
+) -> SealReason | None:
+    fault = _header_fault(tick, settings, slot, at)
+    if fault is None and held is not None:
+        fault = _header_fault(held, settings, slot, at)
+    if fault is not None:
+        return fault
+    if tick.get("status") == "missed":
+        if tick.keys() != _HEADER | {"status", "reason"} or tick["reason"] not in get_args(TickReason):
+            return "interrupted"
+        return None if held is None else "interrupted"
+    if (
+        held is None or tick.get("status") != "ok" or tick.keys() != _HEADER | {"status", "projects"}
+        or held.keys() != _HEADER | {"projects"}
+        or not _rows_by_project(tick["projects"], scope, {"attempt"})
+        or not _rows_by_project(held["projects"], scope, {"attempt", "lanes"}, exact=True)
+        or any(
+            [row["attempt"] for row in tick["projects"][project]]
+            != [entry["attempt"] for entry in held["projects"][project]]
+            for project in scope
+        )
+        or not all(
+            isinstance(entry["lanes"], list) and all(isinstance(lane, dict) for lane in entry["lanes"])
+            for entries in held["projects"].values() for entry in entries
+        )
+    ):
+        return "interrupted"
+    return None
+
+
+def _rows_by_project(projects: object, scope: set[str], keys: set[str], *, exact: bool = False) -> bool:
+    return isinstance(projects, dict) and projects.keys() == scope and all(
+        isinstance(rows, list) and all(
+            isinstance(row, dict) and (row.keys() == keys if exact else keys <= row.keys())
+            and (row["attempt"] is None or isinstance(row["attempt"], str))
+            for row in rows
+        )
+        for rows in projects.values()
+    )
+
+
+def _span(lanes: list[dict]) -> list[float]:
+    def start(lane: dict) -> float:
+        for name in ("launch_called_at", "started_at"):
+            if _real(lane.get(name)):
+                return lane[name]
+        return -math.inf
+    finished = [lane.get("finished_at") for lane in lanes]
+    end = max(finished, default=math.inf) if all(_real(value) for value in finished) else math.inf
+    return [min(map(start, lanes), default=-math.inf), end]
+
+
+def _write_seal(out: Path, payload: bytes) -> None:
+    try:
+        tmp = Path(tempfile.mkdtemp(dir=out.parent, prefix=f".{out.name}."))
+    except OSError:
+        raise StudyError("unwritable") from None
+    try:
+        os.chmod(tmp, 0o700)
+        _write_private(tmp / "seal.json", payload)
+        os.rename(tmp, out)
+    except BaseException as failure:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if isinstance(failure, OSError):
+            raise StudyError("unwritable") from None
+        raise

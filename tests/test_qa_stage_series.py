@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -39,6 +40,7 @@ from lib.qa_stage_replay import ReplaySpec
 from lib.qa_stage_series import (
     MAX_CONFLICTS_PER_SLOT,
     MAX_SLOTS,
+    Seal,
     SettingsMismatch,
     StudyError,
     StudySettings,
@@ -46,6 +48,7 @@ from lib.qa_stage_series import (
     export_tick,
     init_study,
     open_study,
+    seal_study,
 )
 from lib.qa_stage_watch import load_watch_inputs
 
@@ -1157,3 +1160,232 @@ def test_export_leaves_input_bytes_unchanged(tmp_path, monkeypatch):
         assert snapshot(*inputs) == before
     finally:
         writer.close()
+
+
+SEAL = dataclasses.replace(SETTINGS, window_stop=T0 + 240)
+SEALED = b'{"schema":1,"slots":{"expected":5,"missed":%s,"ok":%s},"spec":"%s","status":"sealed"}'
+
+
+def exported(tmp_path, statuses, lanes=(), *, settings=SEAL, name="study"):
+    root = tmp_path / name
+    init_study(root, settings)
+    (tmp_path / "progress").mkdir(exist_ok=True)
+    for slot, status in enumerate(statuses):
+        if status is not None:
+            assert export_slot(root, slot, status, lanes, settings=settings).status == status
+    return root
+
+
+def export_slot(root, slot, status, lanes=(), *, settings=SEAL):
+    at = T0 + 60 * slot
+    source = write_export(root.parent / f"{root.name}-{slot}.jsonl", [row for row in lanes if row["started_at"] <= at])
+    progress = root.parent / ("progress" if status == "ok" else "absent")
+    return export_tick(root, settings, at=at, progress=progress, observations=source)
+
+
+def sealed_bytes(ok, missed):
+    return SEALED % (json.dumps(missed).replace(" ", "").encode(), json.dumps(ok).replace(" ", "").encode(),
+                     SEAL.spec.digest.encode())
+
+
+def failed_bytes(reason, slot):
+    return b'{"reason":"%s","schema":1,"slot":%s,"status":"failed"}' % (reason.encode(), json.dumps(slot).encode())
+
+
+def assert_seal(out, body):
+    assert [p.name for p in out.iterdir()] == ["seal.json"]
+    assert (out / "seal.json").read_bytes() == body
+
+
+@MISMATCHES
+def test_manifest_freezes_scope_revision_policy_resolution_window_and_cadence(
+    tmp_path, monkeypatch, damage, settings, error, token,
+):
+    root = tmp_path / "study"
+    init_study(root, SETTINGS)
+    damage(root, monkeypatch)
+    before = tree(root)
+    out = tmp_path / "out"
+    if error is SettingsMismatch:
+        assert seal_study(root, settings, out) == Seal("failed", "incompatible-settings")
+        assert_seal(out, failed_bytes("incompatible-settings", None))
+    else:
+        with pytest.raises(StudyError) as refused:
+            seal_study(root, settings, out)
+        assert type(refused.value) is StudyError and str(refused.value) == token
+        assert not out.exists()
+    assert tree(root) == before
+
+
+def test_empty_tick_differs_from_missed_read(tmp_path):
+    root = exported(tmp_path, ["ok", "missed", "ok", "ok", "ok"])
+    assert json.loads((root / "ticks" / "1.json").read_bytes())["reason"] == "progress-unreadable"
+    out = tmp_path / "out"
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+    assert_seal(out, sealed_bytes([0, 2, 3, 4], [1]))
+    assert json.loads((out / "seal.json").read_bytes())["slots"] == {"expected": 5, "ok": [0, 2, 3, 4], "missed": [1]}
+
+
+def test_repeated_tick_is_byte_identical_noop_and_conflict_is_kept_apart(tmp_path):
+    lanes = [lane("lid-a", started=30)]
+    root = exported(tmp_path, ["ok"] * 5, lanes)
+    for slot in range(5):
+        assert export_slot(root, slot, "ok", lanes).outcome == "unchanged"
+    once = exported(tmp_path, ["ok"] * 5, lanes, name="once")
+    assert seal_study(root, SEAL, tmp_path / "twice-out") == seal_study(once, SEAL, tmp_path / "once-out")
+    assert (tmp_path / "twice-out" / "seal.json").read_bytes() == (tmp_path / "once-out" / "seal.json").read_bytes()
+    assert_seal(tmp_path / "once-out", sealed_bytes([0, 1, 2, 3, 4], []))
+
+    kept = committed(root, 2)
+    assert export_slot(root, 2, "missed", lanes).outcome == "conflict"
+    assert committed(root, 2) == kept
+    assert seal_study(root, SEAL, tmp_path / "out") == Seal("failed", "conflicting-duplicate", 2)
+    assert_seal(tmp_path / "out", failed_bytes("conflicting-duplicate", 2))
+
+
+def failing_write(directory, name):
+    real = os.replace
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(dst).parent.name == directory and Path(dst).name == name:
+            raise OSError(28, "No space left on device")
+        return real(src, dst, *args, **kwargs)
+    return replace
+
+
+def interrupted_tick(tmp_path, monkeypatch):
+    root = exported(tmp_path, ["ok", "ok", None, "ok", "ok"])
+    monkeypatch.setattr(os, "replace", failing_write("ticks", "2.json"))
+    with pytest.raises(StudyError):
+        export_slot(root, 2, "ok")
+    monkeypatch.undo()
+    assert (root / "held" / "2.json").exists() and not (root / "ticks" / "2.json").exists()
+    return root
+
+
+def stray_temp(tmp_path, monkeypatch):
+    root = exported(tmp_path, ["ok"] * 5)
+    (root / "ticks" / ".3.json.x.tmp").write_bytes(b"{")
+    return root
+
+
+def lone_conflict_half(tmp_path, monkeypatch):
+    root = exported(tmp_path, ["ok"] * 5)
+    monkeypatch.setattr(os, "replace", failing_tick_replace("conflicts"))
+    with pytest.raises(StudyError):
+        export_slot(root, 2, "ok", [lane("lid-a")])
+    monkeypatch.undo()
+    assert [p.name.endswith(".held.json") for p in (root / "conflicts").iterdir()] == [True]
+    return root
+
+
+def respaced_tick(tmp_path, monkeypatch):
+    root = exported(tmp_path, ["ok"] * 5)
+    path = root / "ticks" / "3.json"
+    path.write_bytes(json.dumps(json.loads(path.read_bytes()), sort_keys=True).encode())
+    return root
+
+
+def never_exported(tmp_path, monkeypatch):
+    return exported(tmp_path, ["ok", "ok", "ok", None, "ok"])
+
+
+def foreign_tick(tmp_path, monkeypatch):
+    root = exported(tmp_path, ["ok"] * 5)
+    other = dataclasses.replace(SEAL, stale_after=120)
+    foreign = exported(tmp_path, [None, None, "ok"], settings=other, name="foreign")
+    for directory in ("ticks", "held"):
+        (root / directory / "2.json").write_bytes((foreign / directory / "2.json").read_bytes())
+    return root
+
+
+def duplicate(tmp_path, monkeypatch):
+    root = exported(tmp_path, ["ok"] * 5)
+    assert export_slot(root, 2, "missed").outcome == "conflict"
+    return root
+
+
+def statuses_with(lanes, *missed):
+    return lambda tmp_path, monkeypatch: exported(
+        tmp_path, ["missed" if slot in missed else "ok" for slot in range(5)], lanes,
+    )
+
+
+LIVE = [lane("lid-a", started=90)]
+LAUNCHED = [{**lane("lid-a", started=30), "launch_called_at": T0 + 150}]
+
+
+@pytest.mark.parametrize(("build", "reason", "slot"), [
+    (interrupted_tick, "interrupted", 2),
+    (stray_temp, "interrupted", None),
+    (lone_conflict_half, "interrupted", 2),
+    (respaced_tick, "interrupted", 3),
+    (never_exported, "missing-history", 3),
+    (foreign_tick, "incompatible-settings", 2),
+    (duplicate, "conflicting-duplicate", 2),
+    (statuses_with(LIVE, 2), "decisive-miss", 2),
+    (statuses_with(LIVE, 1), None, None),
+    (statuses_with([], 4), "decisive-miss", 4),
+    (statuses_with(LAUNCHED, 2, 3), "decisive-miss", 3),
+    (statuses_with(LAUNCHED, 2), None, None),
+], ids=[
+    "interrupted-tick", "stray-temp", "lone-conflict-half", "respaced-tick", "missing-history", "foreign-tick",
+    "conflicting-duplicate", "miss-while-live", "miss-before-start", "trailing-miss", "miss-after-launch",
+    "miss-before-launch",
+])
+def test_seal_fails_closed(tmp_path, monkeypatch, build, reason, slot):
+    root = build(tmp_path, monkeypatch)
+    before = tree(root)
+    out = tmp_path / "out"
+    seal = seal_study(root, SEAL, out)
+    assert tree(root) == before
+    if reason is None:
+        assert seal == Seal("sealed")
+        assert json.loads((out / "seal.json").read_bytes())["status"] == "sealed"
+    else:
+        assert seal == Seal("failed", reason, slot)
+        assert_seal(out, failed_bytes(reason, slot))
+    with pytest.raises(StudyError) as refused:
+        seal_study(root, SEAL, out)
+    assert str(refused.value) == "exists"
+    assert tree(root) == before
+
+
+def test_seal_output_is_owner_only_and_carries_only_tokens_digest_slots_and_counts(tmp_path, umask, monkeypatch):
+    os.umask(0o022)
+    lanes = [lane("lid-a", started=30), lane("lid-x", run_id="run-2", repo=OTHER, pr="12", started=30)]
+    for name in ("good", "bad"):
+        (tmp_path / name).mkdir()
+    good = exported(tmp_path / "good", ["ok"] * 5, lanes)
+    bad = exported(tmp_path / "bad", ["ok"] * 4 + ["missed"], lanes)
+    os.umask(umask)
+    for root, out, wanted in ((good, tmp_path / "good-out", "sealed"), (bad, tmp_path / "bad-out", "failed")):
+        assert seal_study(root, SEAL, out).status == wanted
+        assert [p.name for p in out.iterdir()] == ["seal.json"]
+        for path in every_path(out):
+            assert path.lstat().st_mode & 0o7777 == (0o700 if path.is_dir() else 0o600)
+        raw = (out / "seal.json").read_bytes()
+        body = json.loads(raw)
+        if wanted == "sealed":
+            assert set(body) == {"schema", "status", "spec", "slots"}
+            assert set(body["slots"]) == {"expected", "ok", "missed"}
+            assert type(body["slots"]["expected"]) is int
+            assert all(type(n) is int for n in body["slots"]["ok"] + body["slots"]["missed"])
+            assert re.fullmatch(r"[0-9a-f]{16}", body["spec"]) and body["spec"] == SEAL.spec.digest
+        else:
+            assert body == {"schema": 1, "status": "failed", "reason": "decisive-miss", "slot": 4}
+        tick = json.loads((root / "ticks" / "1.json").read_bytes())
+        names = [*tick["projects"], *(row["attempt"] for rows in tick["projects"].values() for row in rows)]
+        assert len(names) == 4
+        text = raw.decode()
+        words = (PROJECT, PROJECT.casefold(), OTHER, OTHER.upper(), str(tmp_path), ".tmp",
+                 (root / "key").read_bytes().hex(), *names)
+        assert not [word for word in words if word in text]
+
+    before = tree(tmp_path / "good")
+    monkeypatch.setattr(os, "replace", failing_replace("seal.json"))
+    with pytest.raises(StudyError) as refused:
+        seal_study(good, SEAL, tmp_path / "out")
+    assert str(refused.value) == "unwritable" and refused.value.__cause__ is None
+    assert not (tmp_path / "out").exists() and not list(tmp_path.glob(".out.*"))
+    assert tree(tmp_path / "good") == before
