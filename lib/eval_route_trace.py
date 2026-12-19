@@ -101,20 +101,32 @@ def _draw(role: str, routing: dict | None) -> dict[str, str | None]:
     entry = sample.get(_DRAW_ROLE.get(role, "")) if isinstance(sample, dict) else None
     if not isinstance(entry, dict):
         return {"status": "none", "harness": UNKNOWN, "skipped_reason": None}
-    picked, reason = entry.get("picked"), entry.get("skipped_reason")
-    if picked is True:
-        status = "picked"
-    elif picked is False and reason in _SKIP_REASONS:
-        status = "skipped"
-    elif picked is False and reason is None:
-        status = "not-picked"
-    else:
-        status = UNKNOWN
+    status = _draw_status(entry.get("picked"), entry.get("skipped_reason"), entry.get("landed"), "landed" in entry)
     return {
         "status": status,
-        "harness": _harness(entry.get("harness")),
-        "skipped_reason": reason if status == "skipped" else None,
+        "harness": (
+            _harness(entry.get("harness")) if status in ("picked", "skipped") else None if status == "missed" else UNKNOWN
+        ),
+        "skipped_reason": entry["skipped_reason"] if status == "skipped" else None,
     }
+
+
+def _draw_status(picked: object, reason: object, landed: object, recorded: bool) -> str:
+    """Whether a weighted draw landed, from the stored sample alone.
+
+    A sample written before `landed` was recorded keeps the last table entry on a
+    miss, so a guard reason there cannot tell a miss from a skipped landing.
+    """
+    known_reason = reason is None or reason in _SKIP_REASONS
+    if not isinstance(picked, bool) or not known_reason or (recorded and not isinstance(landed, bool)):
+        return UNKNOWN
+    if picked:
+        return UNKNOWN if landed is False else "picked"
+    if not recorded:
+        return "missed" if reason is None else "unclassified"
+    if landed:
+        return UNKNOWN if reason is None else "skipped"
+    return "missed"
 
 
 def _retry(number: object, detail: dict | None) -> bool | str:
@@ -239,6 +251,8 @@ def _counts(attempts: list[dict], tickets: list[str]) -> dict[str, dict[str, int
             "attempts": len(rows),
             **{route: routes[route] for route in ROUTES},
             "skipped_draw": sum(row["draw"]["status"] == "skipped" for row in rows),
+            "missed_draw": sum(row["draw"]["status"] == "missed" for row in rows),
+            "unclassified_draw": sum(row["draw"]["status"] == "unclassified" for row in rows),
             "retry": sum(row["retry"] is True for row in rows),
             "work_without_attempt": len(set(tickets) - {row["ticket_id"] for row in rows}),
         }

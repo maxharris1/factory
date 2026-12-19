@@ -1051,6 +1051,7 @@ class Draw:
     shares_version: Literal["defaults"] | int = "defaults"
     off: frozenset[str] = frozenset()
     shares_defaults: bool = False
+    landed: bool | None = None
 
 
 def _low_headroom(guards: GuardFacts, shares: HarnessShares) -> bool:
@@ -1110,14 +1111,7 @@ def draw(
         return None
     seed = f"{ticket.repo.lower()}#{ticket.ticket}:{role}"
     value = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:8], "big") / 2**64
-    edge = 0.0
-    for entry in entries:
-        edge += chances[entry.harness]
-        if value < edge:
-            landed = True
-            break
-    else:
-        landed = False
+    entry, landed = _land(entries, chances, value)
     facts = guards.get(entry.harness, GuardFacts()) if isinstance(guards, Mapping) else guards(entry.harness)
     skipped = _skip_reason(role, facts, shares.get(entry.harness)) or ("same-family" if same_family else None)
     return Draw(
@@ -1138,7 +1132,20 @@ def draw(
         shares_version="defaults" if table.version is None else table.version,
         off=off,
         shares_defaults=table.shares_defaults,
+        landed=landed,
     )
+
+
+def _land(
+    entries: Sequence[BuildShare | ReviewShare], chances: Mapping[str, float], value: float
+) -> tuple[BuildShare | ReviewShare, bool]:
+    """The entry whose cumulative interval holds `value`, or the last entry and False on a miss."""
+    edge = 0.0
+    for entry in entries:
+        edge += chances[entry.harness]
+        if value < edge:
+            return entry, True
+    return entries[-1], False
 
 
 Difficulty = Literal["hard", "any", "easy"]
@@ -1288,6 +1295,8 @@ def _draw_json(d: Draw) -> dict:
     }
     if d.shares_defaults:
         entry["shares_defaults"] = True
+    if d.landed is not None:
+        entry["landed"] = d.landed
     if d.hardness is not None:
         h = d.hardness
         entry["hardness"] = {
@@ -1333,6 +1342,7 @@ _ADDED_DRAW_FIELDS: Mapping[str, Callable[[object], bool]] = MappingProxyType({
     "shares_version": lambda v: v == "defaults" or (isinstance(v, int) and not isinstance(v, bool) and v >= 1),
     "shares_defaults": lambda v: v is True,
     "off": lambda v: isinstance(v, list) and all(isinstance(h, str) and h for h in v),
+    "landed": lambda v: isinstance(v, bool),
 })
 _HARDNESS_FIELDS: Mapping[str, Callable[[object], bool]] = MappingProxyType({
     "risk": _optional_str,

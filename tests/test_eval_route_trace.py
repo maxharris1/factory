@@ -5,6 +5,9 @@ from contextlib import closing
 import pytest
 
 from lib import eval_route_trace, exposure
+from lib.role_router import (
+    Candidate, GuardFacts, ReviewShare, Sample, ShareTable, TicketFacts, draw, parse_sample, sample_json,
+)
 
 REPO = "acme/widgets"
 SIBLING = "acme/other"
@@ -83,7 +86,7 @@ def test_trace_separates_assigned_skipped_draw_fallback_retry_and_missing_execut
     }
     build = rows[("build", 1)]
     assert (build["route"], build["retry"]) == ("assigned", False)
-    assert build["draw"] == {"status": "skipped", "harness": "cursor", "skipped_reason": "usage-held"}
+    assert build["draw"] == {"status": "unclassified", "harness": "unknown", "skipped_reason": None}
     assert build["requested"] == {"harness": "codex", "model": "gpt-5.5", "effort": "medium"}
     assert build["executed"]["cli_version"] == "codex-cli 0.98.0"
     review = rows[("review", 1)]
@@ -106,12 +109,12 @@ def test_unknowns_stay_unknown_and_counts_cover_work_without_attempts(snapshot):
     assert (traced["eligible_work"], traced["work_without_attempt"]) == (2, 1)
     assert traced["counts"]["build"] == {
         "attempts": 2, "assigned": 1, "fallback": 0, "missing-execution": 1, "unknown": 0,
-        "skipped_draw": 1, "retry": 1, "work_without_attempt": 1,
+        "skipped_draw": 0, "missed_draw": 0, "unclassified_draw": 1, "retry": 1, "work_without_attempt": 1,
     }
     assert traced["counts"]["review"]["fallback"] == 1
     assert traced["counts"]["fix"] == {
         "attempts": 1, "assigned": 0, "fallback": 0, "missing-execution": 0, "unknown": 1,
-        "skipped_draw": 0, "retry": 0, "work_without_attempt": 1,
+        "skipped_draw": 0, "missed_draw": 0, "unclassified_draw": 0, "retry": 0, "work_without_attempt": 1,
     }
 
 
@@ -226,3 +229,149 @@ def test_failover_source_from_another_project_stays_unknown(snapshot):
                    (json.dumps({"routing": {"builder": "gemini"}, "failover_of": _job(6)}), _job(4)))
     replacement = _attempts(eval_route_trace.trace(snapshot, REPO))[("build", 2)]
     assert replacement["requested"]["harness"] == "unknown"
+
+
+_HELD = {"codex": GuardFacts(usage_held=True), "gemini": GuardFacts(usage_held=True)}
+_CONTROL_POOL = (Candidate("codex", "gpt-6.2-astra"), Candidate("claude", "claude-opus-5-5"),
+                 Candidate("cursor", "grok-4.7"), Candidate("gemini", "gemini-4-neon"))
+_CONTROL_RUNS = ((0.65, 0.35, 0.0, 0.0), (0.55, 0.35, 0.10, 0.0), (0.65, 0.25, 0.10, 0.0))
+
+
+def _control_sample(codex: float, claude: float, gemini: float, cursor: float) -> dict:
+    table = ShareTable(review=(ReviewShare("codex", codex), ReviewShare("claude", claude),
+                               ReviewShare("cursor", cursor), ReviewShare("gemini", gemini)), version=1)
+    drawn = draw("review", TicketFacts(repo="MaxHarris1/Factory", ticket=73, risk="high", plan_first=False), table, _CONTROL_POOL, _HELD,
+                 shares={}, builder_family="anthropic")
+    return sample_json(Sample(review=drawn))
+
+
+def _control_snapshot(path, samples, executed=("cursor", "cursor", "codex"), extra=()):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript(
+            "CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo, ticket_id, to_state, at);"
+            "CREATE TABLE jobs (id, repo, ticket_id, action, created_at, recipient, attempt, detail);"
+        )
+        db.execute(exposure.DDL)
+        rows = [(n, str(n), 1, {"sample": sample}) for n, sample in enumerate(samples, 1)]
+        for n, ticket, attempt, extra_detail in (*rows, *extra):
+            routing = {"builder": "claude", "builder_model": "claude-opus-5-5", "reviewer": "cursor",
+                       **{k: v for k, v in extra_detail.items() if k != "retry_of"}}
+            detail = {"routing": routing, "brief": SECRET_DETAIL, "host": "private-host"}
+            if "retry_of" in extra_detail:
+                detail["retry_of"] = extra_detail["retry_of"]
+            db.execute("INSERT OR IGNORE INTO ticket_transitions (repo, ticket_id, to_state, at) "
+                       "SELECT ?, ?, 'merged', ? WHERE NOT EXISTS "
+                       "(SELECT 1 FROM ticket_transitions WHERE ticket_id = ?)", (REPO, ticket, SHIP, ticket))
+            db.execute("INSERT INTO jobs VALUES (?, ?, ?, 'review', ?, 'cursor', ?, ?)",
+                       (_job(n), REPO, ticket, SHIP - 100 + n, attempt, json.dumps(detail)))
+        for n, harness in enumerate(executed, 1):
+            _expose(db, n, harness, {"cursor": "grok-4.7", "codex": "gpt-6.2-astra"}[harness], "medium")
+    return path
+
+
+def test_export_credits_only_the_landed_gemini_draw_as_skipped_for_usage(tmp_path):
+    snapshot = _control_snapshot(tmp_path / "orch.db", [_control_sample(*shares) for shares in _CONTROL_RUNS])
+    before = snapshot.read_bytes()
+    out = tmp_path / "trace.json"
+    eval_route_trace.export(snapshot, out, REPO)
+    assert snapshot.read_bytes() == before
+    traced = json.loads(out.read_text())
+    rows = [row for row in traced["attempts"] if row["role"] == "review"]
+    assert [row["draw"] for row in rows] == [
+        {"status": "missed", "harness": None, "skipped_reason": None},
+        {"status": "missed", "harness": None, "skipped_reason": None},
+        {"status": "skipped", "harness": "gemini", "skipped_reason": "usage-held"},
+    ]
+    assert [(row["requested"]["harness"], row["executed"]["harness"], row["route"]) for row in rows] == [
+        ("cursor", "cursor", "assigned"), ("cursor", "cursor", "assigned"), ("cursor", "codex", "fallback"),
+    ]
+    counts = traced["counts"]["review"]
+    assert (counts["skipped_draw"], counts["missed_draw"], counts["unclassified_draw"]) == (1, 2, 0)
+
+
+def _old(sample: dict) -> dict:
+    return {"review": {k: v for k, v in sample["review"].items() if k != "landed"}}
+
+
+def test_old_samples_with_a_guard_reason_stay_unclassified(tmp_path, monkeypatch):
+    from lib import role_router, routing_settings
+
+    samples = [_old(_control_sample(*shares)) for shares in _CONTROL_RUNS]
+    assert samples[2]["review"]["draw"] < 0.75 and samples[2]["review"]["skipped_reason"] == "usage-held"
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("eligibility must come from the stored sample")
+
+    for name in ("live_override", "live_routing", "live_table", "mix"):
+        monkeypatch.setattr(routing_settings, name, refuse)
+    for name in ("central_routing", "load_routing_yml", "draw", "review_chances"):
+        monkeypatch.setattr(role_router, name, refuse)
+    traced = eval_route_trace.trace(_control_snapshot(tmp_path / "orch.db", samples), REPO)
+    assert [row["draw"] for row in traced["attempts"]] == [
+        {"status": "unclassified", "harness": "unknown", "skipped_reason": None},
+    ] * 3
+    counts = traced["counts"]["review"]
+    assert (counts["skipped_draw"], counts["missed_draw"], counts["unclassified_draw"]) == (0, 0, 3)
+
+
+def _entry(**fields) -> dict:
+    return {"sample": {"review": {"harness": "gemini", **fields}}}
+
+
+@pytest.mark.parametrize(
+    ("routing", "status", "harness"),
+    [
+        (None, "unknown", "unknown"),
+        ({"reviewer": "cursor"}, "none", "unknown"),
+        ({"sample": "not-a-dict"}, "none", "unknown"),
+        (_entry(picked=True), "picked", "gemini"),
+        (_entry(picked=True, landed=True), "picked", "gemini"),
+        (_entry(picked=False, skipped_reason=None), "missed", None),
+        (_entry(picked=False, skipped_reason=None, landed=False), "missed", None),
+        (_entry(picked=False, skipped_reason="same-family", landed=False), "missed", None),
+        (_entry(picked=False, skipped_reason="same-family", landed=True), "skipped", "gemini"),
+        (_entry(picked=False, skipped_reason="refused"), "unclassified", "unknown"),
+        (_entry(picked=True, landed=False), "unknown", "unknown"),
+        (_entry(picked=False, skipped_reason=None, landed=True), "unknown", "unknown"),
+        (_entry(picked=False, skipped_reason="usage-held", landed="yes"), "unknown", "unknown"),
+        (_entry(picked=False, skipped_reason="bored", landed=True), "unknown", "unknown"),
+        (_entry(picked="no"), "unknown", "unknown"),
+        (_entry(picked=1), "unknown", "unknown"),
+        (_entry(picked=False, skipped_reason="usage-held", landed=1), "unknown", "unknown"),
+        (_entry(picked=True, harness="private-host"), "picked", "unknown"),
+    ],
+)
+def test_missing_malformed_and_contradictory_draws(routing, status, harness):
+    drawn = eval_route_trace._draw("review", routing)
+    assert (drawn["status"], drawn["harness"]) == (status, harness)
+    assert (drawn["skipped_reason"] is None) == (status != "skipped")
+
+
+def test_a_retry_reads_the_same_draw_status_as_its_first_attempt(tmp_path):
+    samples = [_control_sample(*shares) for shares in _CONTROL_RUNS]
+    retries = [
+        (3 + n, str(n), 2, {"sample": sample_json(parse_sample(sample)), "retry_of": _job(n)})
+        for n, sample in enumerate(samples, 1)
+    ]
+    traced = eval_route_trace.trace(_control_snapshot(tmp_path / "orch.db", samples, extra=retries), REPO)
+    rows = {(row["ticket_id"], row["attempt"]): row for row in traced["attempts"]}
+    for ticket in ("1", "2", "3"):
+        first, retry = rows[(ticket, 1)], rows[(ticket, 2)]
+        assert retry["retry"] is True
+        assert retry["draw"] == first["draw"]
+    counts = traced["counts"]["review"]
+    assert (counts["skipped_draw"], counts["missed_draw"], counts["retry"]) == (2, 4, 3)
+
+
+def test_export_is_byte_stable_and_redacted(tmp_path):
+    samples = [_control_sample(*shares) for shares in _CONTROL_RUNS]
+    samples[0]["review"].update(harness="private-host", picked=True, landed=True, skipped_reason=None)
+    snapshot = _control_snapshot(tmp_path / "orch.db", samples)
+    first, second = tmp_path / "a.json", tmp_path / "b.json"
+    eval_route_trace.export(snapshot, first, REPO)
+    eval_route_trace.export(snapshot, second, REPO)
+    assert first.read_bytes() == second.read_bytes()
+    text = first.read_text()
+    for forbidden in (SECRET_DETAIL, "private-host", "/home/operator", "seed", "#73", "landed"):
+        assert forbidden not in text
+    assert json.loads(text)["attempts"][0]["draw"] == {"status": "picked", "harness": "unknown", "skipped_reason": None}
