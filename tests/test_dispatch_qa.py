@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import sqlite3
+import subprocess
 import uuid
-from dataclasses import replace
+from collections import Counter
+from contextlib import closing, redirect_stdout
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -25,7 +30,10 @@ from lib.qa_runners import RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import _workspace_refusal
 from lib.queue import JobRequest, SQLiteJobQueue, job_from_row
 from lib.update_check import HeadDiff
-from tests.qa_support import APPROVALS, HEAD_A, HEAD_B, HEAD_C, TRUSTED, Harness, approve_evidence_check, qa_config, qa_report, ready, scenarios, verdict
+from tests.qa_support import (
+    APPROVALS, HEAD_A, HEAD_B, HEAD_C, REPO, TRUSTED, Harness, Thread, approve_evidence_check, qa_config, qa_report,
+    ready, scenarios, verdict,
+)
 from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab, _ready_thread, _set_backoff, doctor_failed, drifted, with_verify
 from tests.test_qa_heads import ISSUE, QA_BRIEF
 from tests.test_dispatcher import FakeGrokDelivery
@@ -34,10 +42,19 @@ from tests.test_qa_ruling import OLD_QA_RUNS
 from tests.test_qa_scope_table import FakeDiff
 from lib import qa_capabilities
 from lib.dispatch.qa import MixActivationInputs, _opt_in
-from lib.factory_md import QaMix
+from lib.factory_md import QaConfig, QaMix, parse_factory_md
+from lib.qa_cloud import TrialApproval
+from lib.qa_runners import Lane
+from lib.qa_runners.gemini_trial import (
+    NEON_LOW, PROVIDER as GEMINI_TRIAL, GeminiTrialRunner, build_invocation, stop_profile,
+)
 from lib.qa_mixed_policy import ProviderReadiness, SavedQaMix, resolve_activation
 from tests.test_qa_mixed_policy import PROFILES
 from tests.test_qa_mixed_policy import QA as MIXED_QA
+from tests.test_qa_mixed_policy import save_mix
+from tests.test_qa_cloud import _StartRecorder, _assignment_events
+from tests.test_factory_md import _as_older_reader
+from tests.test_qa_gemini_trial import _stop_proof, trial_env  # noqa: F401
 from tests.test_qa_runner_policy import NOW, QUALIFIED, READERS, WORKERS
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
@@ -1862,6 +1879,10 @@ def _set_mix(lab: Lab, mix: QaMix | None) -> None:
     lab.run.thread.base = replace(lab.run.thread.base, factory=replace(factory, qa=replace(factory.qa, mix=mix)))
 
 
+def _set_qa(lab: Lab, qa: QaConfig) -> None:
+    lab.run.thread.base = replace(lab.run.thread.base, factory=replace(lab.run.thread.base.factory, qa=qa))
+
+
 def _resolved(lab: Lab, source: MixSource) -> dict:
     ticket = lab.run.thread.base
     qa = ticket.factory.qa
@@ -2335,3 +2356,546 @@ def test_activate_3_skipped_primary_run_without_a_job_leaves_the_ticket_new(tmp_
     assert job["assignment"]["scheme"] == "qa-mixed-alloc/v1"
     assert job["runner"] == job["assignment"]["selected"]["runner"] == "cursor-cloud"
     assert source.calls == [run.thread.base.ticket_id]
+
+
+SCRATCH_FACTORY = """---
+base_branch: main
+tickets: github
+builder: {harness: claude}
+reviewer: {harness: codex}
+review: {rounds: {low: 1, high: 3}, verify: none}
+ship: handoff
+skills: []
+qa:
+  enabled: true
+  gate: block
+  runners: [claude-cloud, cursor-cloud]
+  claude_cloud: {environment: full-stack}
+  cursor_cloud: {environment: full-stack}
+  profile: full-stack
+  lane: {boot: make boot, base_url: 'http://localhost:3000'}
+  lanes: 1
+  timeout_minutes: 5
+  mix:
+    enabled: true
+    revision: 1
+    environments: {claude-cloud: full-stack, cursor-cloud: full-stack, gemini-cloud: ci}
+---
+"""
+SCRATCH_TICKETS = [str(n) for n in range(1, 13)]
+_SAVED_PROFILES = {
+    "claude-cloud": ("claude", "claude-opus-5-5", "medium"),
+    "cursor-cloud": ("cursor", "grok-4.7-xhigh", "high"),
+    GEMINI_TRIAL: ("gemini", "gemini-4-neon", "low"),
+}
+_LAUNCHED = {
+    "claude-cloud": ("full-stack", "claude-opus-5-5", ()),
+    "cursor-cloud": ("full-stack", "grok-4.7-xhigh", (("effort", "high"),)),
+}
+
+
+def _scratch_text(lanes: int) -> str:
+    return SCRATCH_FACTORY.replace("  lanes: 1\n", f"  lanes: {lanes}\n")
+
+
+def _scratch_qa(text: str = SCRATCH_FACTORY) -> QaConfig:
+    strict, strict_findings = parse_factory_md(text)
+    loose, loose_findings = parse_factory_md(text, strict=False)
+    assert strict and loose and strict_findings == loose_findings == [], (strict_findings, loose_findings)
+    assert strict.qa == loose.qa and strict.qa.mix is not None
+    return strict.qa
+
+
+def _no_live_call(monkeypatch: pytest.MonkeyPatch, stand_ins: Path) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a scratch activation made a live call")
+
+    def local_only(args, *rest, popen=subprocess.Popen, **kwargs):
+        argv = [str(arg) for arg in args] if isinstance(args, (list, tuple)) else [str(args)]
+        local_git = Path(argv[0]).name == "git" and "-C" in argv and Path(argv[argv.index("-C") + 1]).is_relative_to(
+            stand_ins
+        )
+        if not (Path(argv[0]).is_relative_to(stand_ins) or local_git):
+            refuse()
+        return popen(args, *rest, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(subprocess, "Popen", local_only)
+
+
+def _scratch_lab(
+    tmp_path: Path, trial_env: dict[str, object], ticket: str, source, qa: QaConfig, *, lanes: int = 1,
+) -> tuple[Lab, _StartRecorder]:
+    lab = Lab(tmp_path / f"lab-{ticket}", gate="block", lanes=lanes, runners=("claude-cloud", "cursor-cloud"))
+    lab.run.dispatcher.qa.qa_mix = source
+    base = lab.run.thread.base
+    lab.run.thread.base = replace(base, ticket_id=ticket, factory=replace(base.factory, qa=qa))
+    ws = replace(trial_env["ws"], worker_root=tmp_path / f"worker-{ticket}")
+    transport = _StartRecorder()
+    transport.model = NEON_LOW
+    trial = GeminiTrialRunner(
+        ws, transport, tmp_path / f"attempts-{ticket}", clock=lambda: transport.now, environ=trial_env["caller_env"],
+    )
+    lab.worker.runners = {**lab.fakes, GEMINI_TRIAL: trial}
+    neon = Lane(lane_id="profile", brief="", repo=REPO, base_ref="main", environment_name="", model=NEON_LOW)
+    lab.worker.trial = TrialApproval(
+        profile=stop_profile(build_invocation(ws, neon))["digest"], proof=_stop_proof(build_invocation(ws, neon)),
+    )
+    return lab, transport
+
+
+def _dispatch(lab: Lab) -> dict:
+    _ready_thread(lab)
+    lab.run.finish("codex", "v1")
+    lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+    lab.run.poll()
+    [job] = lab.run.qa_jobs()
+    return job
+
+
+def _dispatch_next(lab: Lab) -> dict:
+    count = len(lab.run.qa_jobs())
+    lab.run.post("r-next", ready(HEAD_A, body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_A)
+    lab.run.poll()
+    lab.run.finish("codex", "v-next")
+    lab.run.post("v-next", verdict(HEAD_A, "APPROVE"))
+    lab.run.poll()
+    jobs = lab.run.qa_jobs()
+    assert len(jobs) == count + 1
+    return jobs[-1]
+
+
+def _report_back(lab: Lab) -> None:
+    for comment_id, (_, body) in list(lab.posted.items()):
+        lab.run.post(comment_id, body)
+    lab.run.poll(3)
+
+
+def _evidence(path: Path, inputs: MixActivationInputs) -> Path:
+    path.write_text(json.dumps({
+        "saved_mix": asdict(inputs.saved_mix),
+        "readiness": [dict(vars(r), capabilities=dict(r.capabilities)) for r in inputs.readiness],
+        "readers": [asdict(r) for r in inputs.readers],
+        "workers": [asdict(w) for w in inputs.workers],
+        "now": inputs.now,
+    }, default=list))
+    return path
+
+
+def _snapshot(source: Path, db: Path) -> Path:
+    with closing(sqlite3.connect(source)) as live, closing(sqlite3.connect(db)) as copy:
+        live.backup(copy)
+        copy.execute("PRAGMA journal_mode = DELETE")
+    return db
+
+
+def _explain(
+    folder: Path, db: Path, tickets: list[str], *args: str, factory_text: str = SCRATCH_FACTORY,
+    inputs: MixActivationInputs | None = None,
+) -> dict:
+    from scripts.qa_routing_explain import main
+
+    folder.mkdir(exist_ok=True)
+    factory = folder / "factory.md"
+    factory.write_text(factory_text)
+    argv = ["--factory-md", str(factory), "--db", str(db), "--repo", REPO, "--format", "json", *args]
+    for ticket in tickets:
+        argv += ["--ticket", ticket]
+    if inputs is not None:
+        argv += ["--mix-evidence", str(_evidence(folder / "evidence.json", inputs))]
+    out = StringIO()
+    with redirect_stdout(out):
+        assert main(argv) == 0
+    return json.loads(out.getvalue())
+
+
+def _redacted(record: dict) -> dict:
+    return {
+        "scheme": record["scheme"], "requested": record["requested"], "profile": record["profile"],
+        "selected": record["selected"], "fallbacks": [item["runner"] for item in record["fallbacks"]],
+    }
+
+
+def _headers(lab: Lab) -> list[dict[str, str]]:
+    return [parse_comment(body).as_dict() for _, body in lab.posted.values()]
+
+
+def test_activate_1_saved_mix_scratch_tickets_match_preview_through_dispatcher_and_worker(
+    tmp_path: Path, trial_env: dict[str, object], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved = save_mix(tmp_path / "routing.db")
+    assert dict(saved.shares) == {"claude-cloud": 30, "cursor-cloud": 40, "gemini-cloud": 30}
+    qa = _scratch_qa()
+    source = MixSource(saved)
+    _no_live_call(monkeypatch, tmp_path)
+
+    empty = Lab(tmp_path / "empty", gate="block", lanes=1)
+    preview = _explain(tmp_path / "preview", _snapshot(empty.run.queue.path, tmp_path / "before.db"),
+                       SCRATCH_TICKETS, inputs=MixActivationInputs(saved, MIX_READY, READERS, WORKERS, NOW))
+    assert preview["blocking"] == "block"
+    previewed = dict(zip(SCRATCH_TICKETS, (entry["mix"] for entry in preview["tickets"]), strict=True))
+    assert all(mix["new"] is True and mix["status"] == "mixed" for mix in previewed.values())
+
+    dispatched = {}
+    for ticket in SCRATCH_TICKETS:
+        lab, transport = _scratch_lab(tmp_path, trial_env, ticket, source, qa)
+        job = _dispatch(lab)
+        record = job["assignment"]
+        runner = record["selected"]["runner"]
+        dispatched[ticket] = runner
+        assert previewed[ticket] == {
+            "new": True, "status": "mixed", "runner": job["runner"], "record": _redacted(record),
+        }
+        assert job["runner"] == runner
+        assert record["policy_version"].startswith("qa-mixed-alloc/v1:s1:r1:") and record["assignment_id"]
+        assert record["profile"] == {
+            "provider": record["profile"]["provider"], **{
+                key: value for key, value in zip(("harness", "model", "effort"), _SAVED_PROFILES[runner], strict=True)
+            },
+        }
+        assert record["qualification"] == f"hq-{record['profile']['provider']}-1"
+
+        lab.tick(7)
+        if runner == GEMINI_TRIAL:
+            [invocation] = transport.invocations
+            assert invocation.argv[invocation.argv.index("--model") + 1] == NEON_LOW
+            assert record["selected"]["effort_kind"] == "pinned"
+        else:
+            [lane] = lab.launched()
+            assert (lane.environment_name, lane.model, lane.model_params) == _LAUNCHED[runner]
+            assert transport.invocations == []
+        assert lab.run.rows("SELECT runner FROM qa_runs") == [(runner,)]
+        assert _assignment_events(lab, lab.run.rows("SELECT job_id FROM qa_runs")[0][0], "qa-runner-moved") == []
+        [header] = _headers(lab)
+        assert (header["runner"], header["result"]) == (runner, "PASS")
+        assert f"Runner: assigned {runner}, accepted {runner}\n" in lab.only_comment()
+
+        _report_back(lab)
+        assert lab.run.rows("SELECT runner, state, result FROM qa_runs") == [(runner, "reported", "PASS")]
+        assert source.calls[-1] == ticket
+        [policy] = _explain(
+            tmp_path / f"audit-{ticket}", _snapshot(lab.run.queue.path, tmp_path / f"after-{ticket}.db"),
+            [ticket], "--audit",
+        )["audit"]["policies"]
+        assert (policy["tickets"], policy["moved"], policy["unserved"], policy["unreconciled"]) == (1, 0, 0, 0)
+        assert [(row["assigned"]["count"], row["actual"]["count"]) for row in policy["runners"]] == [
+            (int(row["provider"] == record["profile"]["provider"]),) * 2 for row in policy["runners"]
+        ]
+
+    assert source.calls == SCRATCH_TICKETS
+    assert Counter(dispatched.values()) == Counter(mix["runner"] for mix in previewed.values())
+    assert set(dispatched.values()) == {"claude-cloud", "cursor-cloud", GEMINI_TRIAL}
+
+
+def _scratch_runner(saved: SavedQaMix, qa: QaConfig, ticket: str) -> str | None:
+    return resolve_activation(
+        repo=REPO, ticket=ticket, qa=qa, saved_mix=saved, opt_in=_opt_in(qa.mix),
+        readiness=MIX_READY, readers=READERS, workers=WORKERS, now=NOW,
+    ).runner
+
+
+def _launched(lab: Lab) -> list[tuple]:
+    return [(lane.environment_name, lane.model, lane.model_params) for lane in lab.launched()]
+
+
+@pytest.mark.parametrize("change", ["new-saved-version", "rollback"])
+def test_activate_1_version_change_and_rollback_stay_prospective(
+    tmp_path: Path, trial_env: dict[str, object], monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    saved = save_mix(tmp_path / "routing.db")
+    qa = _scratch_qa(_scratch_text(2))
+    ticket = next(t for t in SCRATCH_TICKETS if _scratch_runner(saved, qa, t) == "cursor-cloud")
+    source = MixSource(saved)
+    _no_live_call(monkeypatch, tmp_path)
+    lab, _ = _scratch_lab(tmp_path, trial_env, ticket, source, qa, lanes=2)
+    original = _dispatch(lab)
+    lab.broken[1, 1] = doctor_failed
+    lab.tick()
+    assert len(lab.launched()) == 1
+
+    resaved = replace(saved, version=2, shares=(("claude-cloud", 100), ("cursor-cloud", 0), ("gemini-cloud", 0)))
+    if change == "new-saved-version":
+        source.saved_mix = resaved
+        factory_text, current = _scratch_text(2), qa
+    else:
+        factory_text = _scratch_text(2).split("  mix:\n")[0] + "---\n"
+        current = replace(qa, mix=None)
+        assert parse_factory_md(factory_text)[0].qa == current
+        _set_mix(lab, None)
+    lab.worker = lab.new_worker()
+    lab.tick(7)
+    [header] = _headers(lab)
+    assert (header["runner"], header["result"]) == ("cursor-cloud", "BLOCKED")
+    _report_back(lab)
+    lab.broken.clear()
+    lab.tick(7)
+
+    cursor = ("full-stack", "grok-4.7-xhigh", (("effort", "high"),))
+    assert _launched(lab) == [cursor] * 4
+    jobs = lab.run.qa_jobs()
+    assert len(jobs) == 2
+    assert [json.dumps(job["assignment"]) for job in jobs] == [json.dumps(original["assignment"])] * 2
+    assert [job["runner"] for job in jobs] == ["cursor-cloud"] * 2
+    assert [(h["runner"], h["attempt"], h["result"]) for h in _headers(lab)] == [
+        ("cursor-cloud", "1", "BLOCKED"), ("cursor-cloud", "2", "PASS")
+    ]
+    _report_back(lab)
+    assert lab.run.rows("SELECT runner, state, result FROM qa_runs ORDER BY rowid") == [
+        ("cursor-cloud", "cancelled", "BLOCKED"), ("cursor-cloud", "reported", "PASS")
+    ]
+    assert source.calls == [ticket]
+    inputs = MixActivationInputs(source.saved_mix, MIX_READY, READERS, WORKERS, NOW)
+
+    fresh = next(t for t in SCRATCH_TICKETS if t != ticket and _scratch_runner(saved, qa, t) != "claude-cloud")
+    before = _snapshot(lab.run.queue.path, tmp_path / "before-fresh.db")
+    report = _explain(
+        tmp_path / "preview", before, [ticket, fresh], factory_text=factory_text,
+        inputs=inputs if current.mix else None,
+    )
+    existing, new = report["tickets"]
+    lab.run.thread = Thread(replace(lab.run.thread.base, ticket_id=fresh))
+    lab.run.thread.dispatcher = lab.run.dispatcher
+    job = _dispatch_next(lab)
+    if change == "new-saved-version":
+        assert existing["mix"]["new"] is False
+        assert new["mix"] == {"new": True, "status": "mixed", "runner": "claude-cloud",
+                              "record": _redacted(job["assignment"])}
+        assert job["runner"] == "claude-cloud"
+        assert job["assignment"]["policy_version"].startswith("qa-mixed-alloc/v1:s2:r1:")
+        assert source.calls == [ticket, fresh]
+    else:
+        assert "mix" not in existing and "mix" not in new
+        assert new["prediction"] == {"primary": "claude-cloud", "fallbacks": ["cursor-cloud"]}
+        assert job["runner"] == "claude-cloud" and "assignment" not in job
+        assert source.calls == [ticket]
+    assert existing["recorded"]["assigned"] == "cursor-cloud"
+
+    audit = _explain(
+        tmp_path / "audit", _snapshot(lab.run.queue.path, tmp_path / "after-fresh.db"), [ticket], "--audit",
+        factory_text=factory_text,
+    )["audit"]
+    labels = [policy["label"] for policy in audit["policies"]]
+    assert labels == (["s1 r1", "s2 r1"] if change == "new-saved-version" else ["s1 r1"])
+    assert audit["policies"][0]["tickets"] == 1
+    assert audit["policies"][0]["runners"][1]["assigned"]["count"] == 1
+
+
+class _ScratchInputs:
+    def __init__(self, saved: SavedQaMix) -> None:
+        self.inputs = MixActivationInputs(saved, MIX_READY, READERS, WORKERS, NOW)
+        self.calls: list[str] = []
+
+    def __call__(self, ticket) -> MixActivationInputs:
+        self.calls.append(ticket.ticket_id)
+        return self.inputs
+
+
+def _parsed(text: str, parser: str) -> QaConfig:
+    config, findings = parse_factory_md(text, strict=parser == "strict")
+    assert config is not None and config.qa is not None and findings == [], findings
+    return config.qa
+
+
+def _digest(lab: Lab, factory: Path, ticket: str) -> dict[str, object]:
+    with closing(sqlite3.connect(f"{lab.run.queue.path.as_uri()}?mode=ro", uri=True)) as connection:
+        tables = [name for (name,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'routing_%' ORDER BY name"
+        )]
+        routing = {table: connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall() for table in tables}
+        jobs = connection.execute(
+            "SELECT id, state, detail FROM jobs WHERE ticket_id = ? AND action = 'qa' ORDER BY rowid", (ticket,)
+        ).fetchall()
+        runs = connection.execute("SELECT * FROM qa_runs WHERE ticket_id = ? ORDER BY rowid", (ticket,)).fetchall()
+    assert tables and jobs and runs
+    return {"routing": routing, "factory.md": factory.read_bytes(), "jobs": jobs, "qa_runs": runs}
+
+
+def _next_ticket(lab: Lab, ticket: str) -> None:
+    lab.run.thread = Thread(replace(lab.run.thread.base, ticket_id=ticket))
+    lab.run.thread.dispatcher = lab.run.dispatcher
+
+
+@pytest.mark.parametrize(
+    "case", ["stale_mix", "unqualified", "incompatible_reader", "incompatible_worker", "ambiguous_precedence"]
+)
+@pytest.mark.parametrize("parser", ["strict", "loose"])
+def test_activate_2_refusals_before_activation_keep_last_valid_gate_and_weights(
+    tmp_path: Path, trial_env: dict[str, object], monkeypatch: pytest.MonkeyPatch, parser: str, case: str,
+) -> None:
+    text = SCRATCH_FACTORY
+    if case == "stale_mix":
+        text = text.replace("    revision: 1\n", "    revision: 1\n    saved_version: 1\n")
+    qa = _parsed(text, parser)
+    lab, _ = _scratch_lab(tmp_path, trial_env, "1", None, qa)
+    saved = save_mix(lab.run.queue.path)
+    source = _ScratchInputs(saved)
+    lab.run.dispatcher.qa.qa_mix = source
+    _no_live_call(monkeypatch, tmp_path)
+    first = _dispatch(lab)
+    assert first["assignment"]["scheme"] == "qa-mixed-alloc/v1" and source.calls == ["1"]
+
+    inputs = source.inputs
+    if case == "stale_mix":
+        inputs = replace(inputs, saved_mix=save_mix(lab.run.queue.path, expect=1))
+        assert inputs.saved_mix.version == 2
+    elif case == "unqualified":
+        inputs = replace(inputs, readiness=(*MIX_READY[:2], replace(MIX_READY[2], qualification=None)))
+    elif case == "incompatible_reader":
+        inputs = replace(inputs, readers=(*READERS[:2], replace(READERS[2], schemes=frozenset({"qa-alloc/v1"}))))
+    elif case == "incompatible_worker":
+        older = replace(WORKERS[1], profiles=frozenset({("grok-4.6", None)}))
+        inputs = replace(inputs, workers=(WORKERS[0], older, WORKERS[2]))
+    else:
+        text = text.replace(
+            "cursor_cloud: {environment: full-stack}", "cursor_cloud: {environment: full-stack, model: grok-4.6}"
+        )
+        qa = _parsed(text, parser)
+        _set_qa(lab, qa)
+    source.inputs = inputs
+    factory = tmp_path / "factory.md"
+    factory.write_text(text)
+    before = _digest(lab, factory, "1")
+
+    preview = _explain(tmp_path / "preview", _snapshot(lab.run.queue.path, tmp_path / "before.db"), ["2"],
+                       factory_text=text, inputs=inputs)
+    _next_ticket(lab, "2")
+    job = _dispatch_next(lab)
+
+    code = case
+    assert job["runner"] == qa.runners[0].name == "claude-cloud" and "assignment" not in job
+    assert job["state"] == "queued"
+    assert lab.run.rows("SELECT error FROM poll_errors WHERE ticket_id = '2'") == [(f"qa-mix:refused:{code}",)]
+    assert preview["blocking"] == "block"
+    assert preview["tickets"][0]["mix"] == {
+        "new": True, "status": "refused", "codes": [code], "current": {"status": "ordered", "runner": "claude-cloud"},
+    }
+    assert lab.run.rows("SELECT runner, arm, state FROM qa_runs WHERE ticket_id = '2'") == [
+        ("claude-cloud", "primary", "queued")
+    ]
+    assert lab.run.thread.base.factory.qa.gate == "block"
+    assert source.calls == ["1", "2"]
+    assert _digest(lab, factory, "1") == before
+
+
+@pytest.mark.parametrize("case", ["older-reader", "malformed-mix"])
+def test_activate_2_parser_versions_keep_gate_without_mix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    text = SCRATCH_FACTORY
+    if case == "older-reader":
+        _as_older_reader(monkeypatch)
+        warning = "unknown field 'qa.mix'"
+    else:
+        text = text.replace("    revision: 1\n", "    revision: 1\n    weights: {gemini-cloud: 100}\n")
+        warning = "qa.mix is off: unknown field 'qa.mix.weights'"
+    strict, strict_findings = parse_factory_md(text)
+    loose, loose_findings = parse_factory_md(text, strict=False)
+    assert strict is None and {f.severity for f in strict_findings} == {"error"}
+    assert loose is not None and loose.qa is not None and loose.qa.mix is None
+    assert {f.severity for f in loose_findings} == {"warning"} and loose_findings[-1].message == warning
+    assert [r.name for r in loose.qa.runners] == ["claude-cloud", "cursor-cloud"] and loose.qa.gate == "block"
+
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    source = MixSource(CURSOR_MIX)
+    lab.run.dispatcher.qa.qa_mix = source
+    _set_qa(lab, loose.qa)
+    job = _dispatch(lab)
+    assert job["runner"] == "claude-cloud" and "assignment" not in job and job["state"] == "queued"
+    assert lab.run.rows("SELECT runner, arm, state FROM qa_runs") == [("claude-cloud", "primary", "queued")]
+    assert source.calls == []
+    assert lab.run.rows("SELECT error FROM poll_errors") == []
+
+
+def _worker_state(lab: Lab) -> list[object]:
+    tables = ("qa_lanes", "qa_runs", "jobs", "job_events")
+    return [lab.run.rows(f"SELECT * FROM {table} ORDER BY rowid") for table in tables] + [dict(lab.posted)]
+
+
+def _no_unearned_pass(lab: Lab) -> None:
+    ran = {runner for (runner,) in lab.run.rows("SELECT runner FROM qa_lanes WHERE agent_id IS NOT NULL")}
+    passed = {header["runner"] for header in _headers(lab) if header["result"] == "PASS"}
+    assert passed <= ran
+
+
+@pytest.mark.parametrize("case", ["trial-removed", "circuits-open", "blocked-then-lost", "readiness-lost"])
+def test_activate_2_capability_loss_after_activation_never_passes_or_erases_a_stop(
+    tmp_path: Path, trial_env: dict[str, object], monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    saved = save_mix(tmp_path / "routing.db")
+    qa = _scratch_qa()
+    drawn = "cursor-cloud" if case in ("circuits-open", "blocked-then-lost") else GEMINI_TRIAL
+    ticket = next(t for t in SCRATCH_TICKETS if _scratch_runner(saved, qa, t) == drawn)
+    source = MixSource(saved)
+    _no_live_call(monkeypatch, tmp_path)
+
+    if case == "readiness-lost":
+        renormalized = replace(saved, shares=(("claude-cloud", 43), ("cursor-cloud", 57), ("gemini-cloud", 0)))
+        ticket = next(t for t in SCRATCH_TICKETS if _scratch_runner(saved, qa, t) == GEMINI_TRIAL
+                      and _scratch_runner(renormalized, qa, t) == "cursor-cloud")
+        lost = _ScratchInputs(saved)
+        lost.inputs = replace(lost.inputs, readiness=(*MIX_READY[:2], replace(MIX_READY[2], capable=False)))
+        lab, _ = _scratch_lab(tmp_path, trial_env, ticket, lost, qa)
+        job = _dispatch(lab)
+        assert (job["runner"], "assignment" in job, job["state"]) == ("claude-cloud", False, "queued")
+        assert lab.run.rows("SELECT error FROM poll_errors") == [("qa-mix:refused:unavailable",)]
+        lab.tick(7)
+        _report_back(lab)
+        assert lab.run.rows("SELECT runner, state, result FROM qa_runs") == [("claude-cloud", "reported", "PASS")]
+        _no_unearned_pass(lab)
+        return
+
+    lab, transport = _scratch_lab(tmp_path, trial_env, ticket, source, qa)
+    job = _dispatch(lab)
+    assert job["runner"] == job["assignment"]["selected"]["runner"] == drawn
+    [(job_id,)] = lab.run.rows("SELECT job_id FROM qa_runs")
+
+    if case == "trial-removed":
+        lab.worker.trial = None
+        lab.tick(7)
+        assert transport.invocations == []
+        [moved] = _assignment_events(lab, job_id, "qa-runner-moved")
+        assert (moved["assigned"], moved["to"], moved["reason"]) == (GEMINI_TRIAL, "claude-cloud", "unconfigured")
+        [header] = _headers(lab)
+        assert (header["runner"], header["result"]) == ("claude-cloud", "PASS")
+        assert "Runner: assigned gemini-trial, accepted claude-cloud (moved: unconfigured)" in lab.only_comment()
+        runs = lab.run.rows("SELECT * FROM qa_runs")
+        _, body = next(iter(lab.posted.values()))
+        lab.run.post("forged", body.replace("runner=claude-cloud", f"runner={GEMINI_TRIAL}"))
+        lab.run.poll()
+        assert lab.run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'forged'") == [("qa-unmatched",)]
+        assert lab.run.rows("SELECT * FROM qa_runs") == runs
+        _report_back(lab)
+        assert lab.run.rows("SELECT runner, state, result FROM qa_runs") == [("claude-cloud", "reported", "PASS")]
+    elif case == "circuits-open":
+        for runner in ("claude-cloud", "cursor-cloud"):
+            _set_backoff(lab, runner, 86400)
+        lab.tick(7)
+        assert lab.launched() == [] and lab.posted == {}
+        assert _assignment_events(lab, job_id, "qa-unserved")
+        assert lab.run.rows("SELECT state, result FROM qa_runs") == [("queued", None)]
+        assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+        [policy] = _explain(
+            tmp_path / "audit", _snapshot(lab.run.queue.path, tmp_path / "audit.db"), [ticket], "--audit",
+        )["audit"]["policies"]
+        assert (policy["tickets"], policy["unserved"], policy["moved"]) == (1, 1, 0)
+        assert policy["not_observed"]["count"] == 1
+    else:
+        lab.broken[0, 1] = doctor_failed
+        lab.tick(7)
+        [header] = _headers(lab)
+        assert (header["runner"], header["result"]) == ("cursor-cloud", "BLOCKED")
+        before = _worker_state(lab)
+        for runner in ("claude-cloud", "cursor-cloud"):
+            _set_backoff(lab, runner, 86400)
+        lab.worker = lab.new_worker()
+        lab.tick(7)
+        assert _worker_state(lab) == before
+        _report_back(lab)
+        first_run = lab.run.rows("SELECT runner, result FROM qa_runs ORDER BY rowid LIMIT 1")
+        assert first_run == [("cursor-cloud", "BLOCKED")]
+        lab.tick(7)
+        assert len(lab.posted) == 1
+        assert lab.run.rows("SELECT state FROM jobs WHERE action = 'qa' ORDER BY rowid") == [("done",), ("queued",)]
+        assert lab.run.rows("SELECT 1 FROM qa_runs WHERE result = 'PASS'") == []
+    _no_unearned_pass(lab)
