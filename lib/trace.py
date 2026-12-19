@@ -15,6 +15,7 @@ from lib.dispatch.helpers import (
 )
 from lib.job_state import RELEASED_UNSTARTED, RUN_DIED, RUN_EXITED
 from lib.queue import CHECK_PASSED_EVENTS, INVALID_HANDOFF_EVENTS, LOCAL_GATE_UNAVAILABLE
+from lib.role_router import KNOWN_HARNESSES
 
 HANDOFF_EVENTS = (*INVALID_HANDOFF_EVENTS, *CHECK_PASSED_EVENTS, LOCAL_GATE_UNAVAILABLE)
 UNREGISTERED = "rejected-unregistered-"
@@ -23,14 +24,24 @@ _HANDOFF = re.compile(r"handoff (?P<comment>\S+): (?P<reason>.*)", re.S)
 _HOST = re.compile(r" on (?P<host>[^\s:]+)")
 _EXIT_CODE = re.compile(r"\bexit (?P<code>-?\d+)")
 _WAIT_EVENTS = ("queue-decision", "queue-decision-last")
+_CATEGORY = (
+    "(?:quota-or-account-limit|placement-capacity|routing-exclusion"
+    "|writer-independence|available|chosen|unknown)"
+)
+_WAIT = re.compile(
+    rf"wait source={_CATEGORY}(?: (?:{'|'.join(KNOWN_HARNESSES)})={_CATEGORY})*"
+)
 
 
 @dataclass(frozen=True)
 class QueueWait:
     """What the dispatcher recorded while this job, or the job it failed over
-    from, waited for pickup. Each None means not observed, never zero."""
+    from, waited for pickup. Each None means not observed, never zero.
+    origin_row and successor_row index the same `attempts` list instead of
+    naming job ids. first_wait and last_wait read "unknown", never raw text,
+    when the recorded detail is outside the dispatcher's wait grammar."""
 
-    origin_job_id: str | None
+    origin_row: int | None
     enqueued_at: float | None
     wait_record: str
     first_wait_at: float | None
@@ -38,7 +49,7 @@ class QueueWait:
     first_wait: str | None
     last_wait: str | None
     disposition: str
-    successor_id: str | None
+    successor_row: int | None
     picked_up_at: float | None
     wait_seconds: float | None
 
@@ -179,6 +190,7 @@ def _queue_waits(
     jobs: list[sqlite3.Row], events: list[sqlite3.Row], placed: dict[str, float | None]
 ) -> dict[str, QueueWait]:
     by_id = {job["id"]: job for job in jobs}
+    row_of = {job["id"]: row for row, job in enumerate(jobs)}
     previous: dict[str, object] = {}
     successor: dict[str, str] = {}
     for job in jobs:
@@ -194,7 +206,9 @@ def _queue_waits(
     released: dict[str, list[float]] = {}
     for job_id, event, detail, at in events:
         if event in _WAIT_EVENTS and detail.startswith("wait "):
-            waited.setdefault(job_id, []).append((at, detail))
+            waited.setdefault(job_id, []).append(
+                (at, detail if _WAIT.fullmatch(detail) else "unknown")
+            )
         elif event == "cancelled" and detail.startswith("rerouted-"):
             rerouted.add(job_id)
         elif event.startswith("released") or "requeued" in event:
@@ -216,7 +230,7 @@ def _queue_waits(
             at <= picked for member in chain for at in released.get(member, ())
         )
         result[job["id"]] = QueueWait(
-            origin_job_id=origin,
+            origin_row=None if origin is None else row_of[origin],
             enqueued_at=enqueued,
             wait_record="recorded" if seen else "none-observed",
             first_wait_at=seen[0][0] if seen else None,
@@ -224,7 +238,7 @@ def _queue_waits(
             first_wait=seen[0][1] if seen else None,
             last_wait=seen[-1][1] if seen else None,
             disposition="rerouted" if job["id"] in rerouted else job["state"],
-            successor_id=successor.get(job["id"]),
+            successor_row=row_of.get(successor.get(job["id"])),
             picked_up_at=picked,
             wait_seconds=(
                 picked - enqueued

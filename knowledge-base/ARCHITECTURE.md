@@ -149,6 +149,12 @@ blocks the proposal and a later save invalidates it. For each policy version, th
 [distribution tests](../tests/test_qa_mixed_policy.py) count lanes, retries and later
 heads of one ticket as a single observation. Dispatch still uses the project configuration.
 
+When a review fails over to another harness, `orch trace --json` shows what the
+dispatcher recorded while the review waited. [The queue-wait page](../docs/architecture/queue-wait.md)
+has redacted legacy, queued and rerouted examples and lists the facts that trace cannot recover.
+[Its tests](../tests/test_trace.py) check that the examples match real trace output and that the
+`queue` object holds no ids, machine details or raw provider text.
+
 ## Manual QA trials
 
 The [readiness checks](../lib/qa_trial_readiness.py) use the supplied environment

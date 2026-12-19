@@ -1,0 +1,111 @@
+# Reading a queue wait in `orch trace`
+
+`orch trace <repo>#<ticket> --json` gives each job attempt a `queue` object. It shows what the dispatcher recorded while the job waited for pickup. It also shows when a failover moved a review to another harness. `orch trace` is read-only: it opens the database with `mode=ro` and never asks a provider or the device pool for the current state.
+
+## Example
+
+[`test_queue_wait_examples_match_the_doc`](../../tests/test_trace.py) runs `orch trace --json` on three synthetic tickets and checks that their `queue` objects match this block. Each ticket has one Codex review of a Claude build, with Codex lane-limited. All times are fake-clock seconds.
+
+- **legacy:** Gemini had headroom, so the first reconcile rerouted the review. The `queue-decision` rows are deleted afterwards, since tickets from before the dispatcher recorded decisions have none.
+- **queued:** Gemini is below the placement floor. Two reconciles, at 100 and 110, record the same wait, and the review is still queued.
+- **rerouted:** the queued ticket continues. At 120 Gemini has headroom again, the review fails over to Gemini, and the device pool picks up the successor at 125.
+
+```json
+{
+  "legacy": [
+    {
+      "origin_row": 0,
+      "enqueued_at": 100.0,
+      "wait_record": "none-observed",
+      "first_wait_at": null,
+      "last_wait_at": null,
+      "first_wait": null,
+      "last_wait": null,
+      "disposition": "rerouted",
+      "successor_row": 1,
+      "picked_up_at": null,
+      "wait_seconds": null
+    },
+    {
+      "origin_row": 0,
+      "enqueued_at": 100.0,
+      "wait_record": "none-observed",
+      "first_wait_at": null,
+      "last_wait_at": null,
+      "first_wait": null,
+      "last_wait": null,
+      "disposition": "running",
+      "successor_row": null,
+      "picked_up_at": 115.0,
+      "wait_seconds": 15.0
+    }
+  ],
+  "queued": [
+    {
+      "origin_row": 0,
+      "enqueued_at": 100.0,
+      "wait_record": "recorded",
+      "first_wait_at": 100.0,
+      "last_wait_at": 110.0,
+      "first_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "last_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "disposition": "queued",
+      "successor_row": null,
+      "picked_up_at": null,
+      "wait_seconds": null
+    }
+  ],
+  "rerouted": [
+    {
+      "origin_row": 0,
+      "enqueued_at": 100.0,
+      "wait_record": "recorded",
+      "first_wait_at": 100.0,
+      "last_wait_at": 110.0,
+      "first_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "last_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "disposition": "rerouted",
+      "successor_row": 1,
+      "picked_up_at": null,
+      "wait_seconds": null
+    },
+    {
+      "origin_row": 0,
+      "enqueued_at": 100.0,
+      "wait_record": "recorded",
+      "first_wait_at": 100.0,
+      "last_wait_at": 110.0,
+      "first_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "last_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "disposition": "running",
+      "successor_row": null,
+      "picked_up_at": 125.0,
+      "wait_seconds": 25.0
+    }
+  ]
+}
+```
+
+## Reading it
+
+- **Rows, not ids.** `origin_row` and `successor_row` are indices into the same `--json` array. `origin_row` is the job the failover chain started from; a job that never failed over points at itself. `successor_row` is the job that replaced this one. When four reviews reroute on the same tick, each original still points at exactly its own successor.
+- **`recorded` vs `none-observed`.** `recorded` means at least one `wait` decision was stored for this job or the job it failed over from. `first_wait` is the first wait recorded, and `last_wait` is the newest. A successor shows its original's waits. `none-observed` means no wait was stored. It does not mean the job never waited.
+- **A wait detail.** `wait source=<category> <harness>=<category> ...` names the requested harness's category first, then each alternative in pool order. Harness names are `claude`, `codex`, `cursor` and `gemini`. A category is one of `quota-or-account-limit`, `placement-capacity`, `routing-exclusion`, `writer-independence`, `available`, `chosen` or `unknown`. Any stored detail outside that grammar reads `"unknown"`, and its time is kept.
+- **`null` is never `0`.** `picked_up_at` and `wait_seconds` are `null` when trace cannot see a pickup. `wait_seconds` runs from the origin's `enqueued_at` to this job's pickup.
+- **`disposition`** is the job state, or `rerouted` when a failover cancelled the job.
+
+The `queue` object holds only harness names, category tokens, store timestamps, durations, row indices and job states. It holds no job, comment, account or device ids, no machine or OS user names, and no provider message, request body or credential. [`test_queue_wait_output_holds_no_identifiers_or_raw_text`](../../tests/test_trace.py) puts sentinels in each of those places and checks that none of them appears.
+
+## Facts trace cannot recover
+
+Trace cannot show these facts for an earlier wait. Most were never stored. Facts 6 and 9 are the exception: the store keeps the raw data for a while, and trace leaves it out on purpose because it names an account or a device, or holds provider text.
+
+1. **A wait from before decisions were recorded, or one no reconcile observed.** Both read `none-observed`. In the example, a legacy reroute looks the same as an immediate one.
+2. **Observation times between the first change and the newest one.** An unchanged wait updates the single `queue-decision-last` row in place, so the reconciles in between leave no times.
+3. **Distinct waits after the first eight changes** (`QUEUE_DECISION_CHANGES`). Only the newest survives, in `queue-decision-last`.
+4. **A decision whose write failed.** Only `queue-decision unavailable: <ExceptionType>` remains.
+5. **Per-account, per-device and headroom values behind a category.** These were never stored, and a capacity check run now cannot explain an earlier wait.
+6. **A pickup after the live device slot is released, or a claim outside the device pool.** Trace reads only the live slot, so `picked_up_at` and `wait_seconds` are `null`. `account_placements` keeps the account, device and `placed_at` until a later pool claim prunes it after the balance window (`BALANCE_WINDOW_SECONDS`, six hours). Trace does not read that row because it names the account and the device.
+7. **Time to pickup after a requeue or a release before pickup.** A requeue or poller release writes a `requeued-*` or `released-*` event. Trace then keeps `enqueued_at` but shows `wait_seconds` as `null`. `SQLiteJobQueue.release` writes no event and keeps the job's queue-wait clock. Trace shows the latest pickup, and `wait_seconds` runs from `enqueued_at` through the released claim. The earlier pickup leaves no record.
+8. **The origin of a broken, garbled or looping `failover_of` chain.** `origin_row` and `enqueued_at` are `null`.
+9. **The original text of a detail outside the grammar.** It stays in `job_events.detail`, but trace shows `unknown`, so a raw provider message or credential never reaches its output.

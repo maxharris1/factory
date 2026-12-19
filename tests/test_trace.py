@@ -8,7 +8,7 @@ import pytest
 
 from lib import cli, trace
 from lib.device_pool import DevicePool
-from lib.job_state import requeue_usage_limited
+from lib.job_state import RUN_EXITED, requeue_usage_limited
 from lib.machines_yml import Device, MachinesConfig
 from lib.placed_run import PlacedRun
 from lib.queue import PRE_READY_FAILED, JobRequest, SQLiteJobQueue, _ensure_job_events
@@ -420,13 +420,15 @@ def _replay_four_reviews(rig, control: str) -> dict[str, object]:
     }
     for review in reviews:
         _place(queue.path, successors[review.id].id, "gemini", rerouted_at + 5)
+    rows = trace.attempts(queue.path, "owner/repo", "42")
     return {
         "queue": queue,
         "reviews": reviews,
         "successors": successors,
         "start": start,
         "rerouted_at": rerouted_at,
-        "found": {item.job_id: item for item in trace.attempts(queue.path, "owner/repo", "42")},
+        "rows": [item.job_id for item in rows],
+        "found": {item.job_id: item for item in rows},
     }
 
 
@@ -436,7 +438,7 @@ WAIT = "wait source=quota-or-account-limit claude=writer-independence gemini=quo
 @pytest.mark.parametrize("control", ["waited", "immediate"])
 def test_queue_wait_tells_a_recorded_wait_from_no_earlier_observation(rig, control: str) -> None:
     run = _replay_four_reviews(rig, control)
-    found, start, rerouted_at = run["found"], run["start"], run["rerouted_at"]
+    found, rows, start, rerouted_at = run["found"], run["rows"], run["start"], run["rerouted_at"]
 
     assert sorted(cancellations(run["queue"])) == sorted(
         (review.id, "rerouted-exhausted-harness") for review in run["reviews"]
@@ -445,9 +447,11 @@ def test_queue_wait_tells_a_recorded_wait_from_no_earlier_observation(rig, contr
         original, successor = found[review.id], found[run["successors"][review.id].id]
         assert (original.recipient, successor.recipient) == ("codex", "gemini")
         assert original.queue.disposition == "rerouted"
-        assert original.queue.successor_id == successor.job_id
+        assert original.queue.origin_row == rows.index(review.id)
+        assert original.queue.successor_row == rows.index(successor.job_id)
         assert original.queue.picked_up_at is original.queue.wait_seconds is None
-        assert successor.queue.origin_job_id == review.id
+        assert successor.queue.origin_row == rows.index(review.id)
+        assert successor.queue.successor_row is None
         assert successor.queue.enqueued_at == review.created_at == 100.0
         assert successor.created_at == rerouted_at
         assert successor.queue.disposition == "queued"
@@ -488,13 +492,14 @@ def test_missing_history_is_never_a_zero_wait(tmp_path: Path) -> None:
 
     for job_id in ("j-loop-a", "j-loop-b", "j-garbled"):
         broken = found[job_id].queue
-        assert (broken.origin_job_id, broken.enqueued_at, broken.wait_seconds) == (None, None, None)
+        assert (broken.origin_row, broken.enqueued_at, broken.wait_seconds) == (None, None, None)
 
     orphan = found["j-orphan"].queue
-    assert (orphan.origin_job_id, orphan.enqueued_at, orphan.wait_seconds) == (None, None, None)
+    assert (orphan.origin_row, orphan.enqueued_at, orphan.wait_seconds) == (None, None, None)
     assert orphan.picked_up_at == 300.0
     waiting = found["j-waiting"].queue
-    assert (waiting.origin_job_id, waiting.enqueued_at) == ("j-waiting", 100.0)
+    rows = [item.job_id for item in trace.attempts(db.path, REPO, TICKET)]
+    assert (waiting.origin_row, waiting.enqueued_at) == (rows.index("j-waiting"), 100.0)
     assert waiting.picked_up_at is waiting.wait_seconds is None
 
     bare = tmp_path / "bare.db"
@@ -553,3 +558,121 @@ def test_a_reset_queue_timeout_keeps_the_original_enqueue(tmp_path: Path) -> Non
     assert item.queue.enqueued_at == 100.0
     assert item.queue.picked_up_at == 260.0
     assert item.queue.wait_seconds is None
+
+
+def test_a_queue_release_keeps_the_clock_and_loses_the_first_pickup(tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    now = [100.0]
+    queue = SQLiteJobQueue(path, clock=lambda: now[0])
+    with queue.connect() as connection:
+        _ensure_job_events(connection)
+    pool = DevicePool(queue, MachinesConfig(devices=(_device("box"),)))
+    job = queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="9",
+            action="review",
+            recipient="codex",
+            source_comment_id="go",
+            timeout_seconds=5400,
+        ),
+        dedupe_key="release",
+    )
+    now[0] = 150.0
+    pool.claim("codex")
+    now[0] = 180.0
+    queue.release(job.id, owner="codex")
+    now[0] = 220.0
+    pool.claim("codex")
+
+    [item] = trace.attempts(path, "owner/repo", "9")
+
+    with queue.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM job_events").fetchone()[0] == 0
+    assert (item.queue.enqueued_at, item.queue.picked_up_at) == (100.0, 220.0)
+    assert item.queue.wait_seconds == 120.0
+
+
+QUEUE_WAIT_DOC =Path(__file__).resolve().parent.parent / "docs/architecture/queue-wait.md"
+
+
+def _queue_wait_scenario(rig, scenario: str) -> SQLiteJobQueue:
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    codex_review(queue)
+    lane_limited(queue, "codex", now[0])
+    if scenario == "legacy":
+        now[0] += 10
+    else:
+        headroom(queue, "gemini", 0.99, now[0])
+        for _ in range(2):
+            dispatcher.reconcile_jobs()
+            now[0] += 10
+    if scenario == "queued":
+        return queue
+    headroom(queue, "gemini", 0.10, now[0])
+    dispatcher.reconcile_jobs()
+    now[0] += 5
+    placed, _ = DevicePool(queue, dispatcher.devices.config).claim("gemini")
+    assert placed.id == jobs(queue)[1].id
+    if scenario == "legacy":
+        with queue.connect() as connection:
+            connection.execute("DELETE FROM job_events WHERE event LIKE 'queue-decision%'")
+    return queue
+
+
+def _trace_json(queue: SQLiteJobQueue, capsys: pytest.CaptureFixture[str]) -> list[dict]:
+    capsys.readouterr()
+    assert cli.main(["trace", "owner/repo#42", "--db", str(queue.path), "--json"]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("scenario", ["legacy", "queued", "rerouted"])
+def test_queue_wait_examples_match_the_doc(
+    rig, scenario: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    queue = _queue_wait_scenario(rig, scenario)
+    shown = [row["queue"] for row in _trace_json(queue, capsys)]
+
+    example = QUEUE_WAIT_DOC.read_text().split("```json\n", 1)[1].split("```", 1)[0]
+    assert shown == json.loads(example)[scenario]
+
+
+def test_queue_wait_output_holds_no_identifiers_or_raw_text(
+    rig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    queue = _queue_wait_scenario(rig, "rerouted")
+    original, successor = jobs(queue)
+    forged = "wait source=quota-or-account-limit codex=Rate limit hit for org-SENTINEL token=sk-SENTINEL"
+    with sqlite3.connect(queue.path) as connection:
+        connection.execute(
+            "UPDATE jobs SET detail = json_set(detail, '$.account', 'sentinel@example.com',"
+            " '$.request_body', 'SENTINEL-REQUEST-BODY') WHERE id = ?",
+            (original.id,),
+        )
+        connection.execute(
+            "UPDATE device_slots SET device = 'sentinel-device', os_user = 'sentinel-user'"
+            " WHERE job_id = ?",
+            (successor.id,),
+        )
+        for job_id, event, detail, at in (
+            (original.id, RUN_EXITED, "exit 1 on sentinel-host: SENTINEL-PROVIDER-MESSAGE", 112.0),
+            (original.id, "queue-decision-last", forged, 115.0),
+        ):
+            connection.execute(
+                "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event,"
+                " detail, recorded_at) VALUES (?, 'owner/repo', '42', 'review', 'codex', ?, ?, ?)",
+                (job_id, event, detail, at),
+            )
+
+    rows = _trace_json(queue, capsys)
+    shown = json.dumps([row["queue"] for row in rows])
+
+    assert json.loads(successor.request.detail)["failover_of"] == original.id
+    for secret in (
+        original.id, successor.id, "sentinel", "SENTINEL", "sk-", "org-", "Rate limit",
+    ):
+        assert secret not in shown
+    for row in rows:
+        assert (row["queue"]["first_wait"], row["queue"]["first_wait_at"]) == (WAIT, 100.0)
+        assert (row["queue"]["last_wait"], row["queue"]["last_wait_at"]) == ("unknown", 115.0)
