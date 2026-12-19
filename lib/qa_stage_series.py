@@ -601,6 +601,7 @@ class _Timeline:
         self.revised: set[tuple[tuple[str, str], str]] = set()
         self.read_times: dict[tuple[str, str], set[float]] = {}
         self.emitted: dict[tuple[str, str], dict[str, Observation]] = {}
+        self.unclamped: dict[tuple[str, str], dict[str, Observation]] = {}
         self.clamped = 0
         self.excluded = {"unidentified": 0, "unknown-role": 0}
         try:
@@ -628,12 +629,18 @@ class _Timeline:
                 if first:
                     self._enroll(key, n, row, slot)
                 facts = [] if row.progress is None else self._facts(key, row.progress, at)
+                true = list(facts)
                 if row.record is not None:
-                    facts += self._read_facts(key, row.record, at)
+                    more, more_true = self._read_facts(key, row.record, at)
+                    facts += more
+                    true += more_true
                 emitted = self.emitted.setdefault(key, {})
                 for fact in facts:
                     emitted.setdefault(_canonical(fact).decode(), _observation("", _PROBE, fact))
-                faithful &= self._faithful(row, emitted.values(), at)
+                unclamped = self.unclamped.setdefault(key, {})
+                for fact in true:
+                    unclamped.setdefault(_canonical(fact).decode(), _observation("", _PROBE, fact))
+                faithful &= self._faithful(row, emitted.values(), unclamped.values(), at)
                 if first or facts:
                     entry = self.roster[key]
                     ordinal = entry["ordinal"]
@@ -641,7 +648,7 @@ class _Timeline:
                     listed.append((int(ordinal[1:]), {"attempt": identity, "role": entry["role"], "facts": facts}))
             for key, emitted in self.emitted.items():
                 if key[0] == project and key not in present:
-                    faithful &= self._faithful(None, emitted.values(), at)
+                    faithful &= self._faithful(None, emitted.values(), (), at)
             documents[n] = {"at": at, "attempts": [item for _, item in sorted(listed, key=lambda pair: pair[0])]}
         self.previous = at
         try:
@@ -697,31 +704,44 @@ class _Timeline:
             facts.append({"seen_at": seen_at, "worker_seen_at": worker, "produced_at": produced, "fact": fact})
         return facts
 
-    def _read_facts(self, key: tuple[str, str], record: ObservationRecord, at: float) -> list[dict[str, object]]:
+    def _read_facts(
+        self, key: tuple[str, str], record: ObservationRecord, at: float,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        """Return the read facts as emitted and as they would be at their own worker times, before any clamping."""
         known = self.read_times.setdefault(key, set())
         new = {t: read for t, read in _reads(record, self.previous).items() if t not in known}
         known.update(new)
         facts: list[dict[str, object]] = []
+        true: list[dict[str, object]] = []
         for t, (read, made) in sorted(new.items(), key=lambda item: item[0]):
             worker = self._quantize(t)
             late = not self.previous < worker <= at
             fact = {"seen_at": at if late else worker, "worker_seen_at": worker if made else None,
                     "produced_at": None, "fact": _read_fact(read)}
+            true.append({**fact, "seen_at": worker})
             if fact not in facts:
                 facts.append(fact)
                 self.clamped += late
-        return facts
+        return facts, true
 
-    def _faithful(self, row: _Row | None, emitted: Iterable[Observation], at: float) -> bool:
+    def _faithful(
+        self, row: _Row | None, emitted: Iterable[Observation], unclamped: Iterable[Observation], at: float,
+    ) -> bool:
         """Replay the deduplicated facts at their emitted times and compare visibility with the exported inputs.
 
-        A poll without a bound observation record is unknown to the watch, so replay must not see the attempt either.
+        With progress held fixed, clamping a late read to the poll that first carried it must also leave blind time as
+        replaying every read at its own time would count it. A poll without a bound observation record is unknown to
+        the watch, so replay must not see the attempt either.
         """
-        replayed = replay(emitted, StageKey("", _PROBE), at, stale_after=self.stale_after)
+        probe = StageKey("", _PROBE)
+        replayed = replay(emitted, probe, at, stale_after=self.stale_after)
         if row is None or row.progress is None or row.record is None:
             return replayed.visibility not in ("visible", "recovered")
         exported = stage_clock(row.progress, row.record, project="", cutoff=at, stale_after=self.stale_after)
-        return exported.state != "waiting" or exported.visibility == replayed.visibility
+        return exported.state != "waiting" or (
+            exported.visibility == replayed.visibility
+            and replayed.blind == replay(unclamped, probe, at, stale_after=self.stale_after).blind
+        )
 
     def _quantize(self, t: float) -> float:
         return float(math.ceil(t / self.resolution) * self.resolution)

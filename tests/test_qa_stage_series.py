@@ -1984,3 +1984,21 @@ def test_seal_keeps_a_poll_with_observation_evidence_that_replay_scores_alike(tm
     out = tmp_path / "out"
     assert seal_study(root, FINE, out) == Seal("sealed")
     assert sealed_verdicts(out, FINE) == {("quiet", "quiet", "warned")}
+
+
+LATE_GAP = [[(0, HEALTHY)], [(0, HEALTHY), (40, HEALTHY)], [(0, HEALTHY), (40, HEALTHY), (59, LIST_FAILED)],
+            [(0, HEALTHY), (40, HEALTHY), (59, LIST_FAILED), (125, HEALTHY), (180, HEALTHY)]]
+
+
+def test_seal_refuses_a_late_gap_whose_clamping_changes_blind_time(tmp_path):
+    settings = dataclasses.replace(FINE, window_stop=T0 + 180)
+    root = read_series(tmp_path, settings, LATE_GAP)
+    assert seal_study(root, settings, tmp_path / "out") == Seal("failed", "reconstruction-mismatch", 2)
+
+
+def test_seal_keeps_a_gap_reported_on_time(tmp_path):
+    settings = dataclasses.replace(FINE, window_stop=T0 + 180)
+    root = read_series(tmp_path, settings, [LATE_GAP[0], LATE_GAP[2], LATE_GAP[2], LATE_GAP[3]])
+    out = tmp_path / "out"
+    assert seal_study(root, settings, out) == Seal("sealed")
+    assert all(verdict != "warned" for found in sealed_verdicts(out, settings) for verdict in found)
