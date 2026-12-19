@@ -49,13 +49,13 @@ PATTERN = [
 def test_timeline_groups_by_project_ticket_and_head_with_unknown_spans():
     assert eval_ready_registration.render(eval_ready_registration.build(PATTERN)) == (
         f"acme/app#12 {A}\n"
-        "  ready r1: late-registration, wait to registration 60m\n"
-        "  ready r2: registered, wait to registration 1m\n"
-        "  review j1 APPROVE: queue 1.66667m, active 10m, first\n"
-        "  review j2 APPROVE: queue 581.667m, active 10m, candidate-duplicate\n"
+        "  at 0m ready r1: late-registration, wait to registration 60m\n"
+        "  at 73.3333m review j1 APPROVE: queue 1.66667m, active 10m, first\n"
+        "  at 83.3333m ready r2: registered, wait to registration 1m\n"
+        "  at 676.667m review j2 APPROVE: queue 581.667m, active 10m, candidate-duplicate\n"
         f"acme/other#12 {B}\n"
-        "  ready o1: pending, wait to registration unknown\n"
-        "  review j1 APPROVE: queue unknown, active unknown, first\n"
+        "  at 1.66667m ready o1: pending, wait to registration unknown\n"
+        "  at 15m review j1 APPROVE: queue unknown, active unknown, first\n"
         "projects 2 | tickets 2 | revisions 2 | readies 3 | reviews 3 | approvals 3\n"
         "candidate duplicates 1, candidate repeated minutes 591.667\n"
         "missing telemetry: review queue 1, active review 1\n"
@@ -78,11 +78,62 @@ def test_pending_rejected_and_late_registration_are_different_outcomes():
     [revision] = eval_ready_registration.build(events)
 
     assert revision.readies == (
-        Ready("p", "pending", None),
-        Ready("x", "rejected", None),
-        Ready("l", "late-registration", 130),
-        Ready("ok", "registered", 30),
+        Ready("p", 0, "pending", None, False),
+        Ready("x", 20, "rejected", None, False),
+        Ready("l", 40, "late-registration", 130, True),
+        Ready("ok", 200, "registered", 30, True),
     )
+
+
+def test_recovery_ready_before_the_first_verdict_is_ordered_before_it():
+    shifted = [{**event, "at": event["at"] - 710} if event["id"] in ("r2", "g2", "d2") else event
+               for event in PATTERN]
+
+    timeline = eval_ready_registration.render(eval_ready_registration.build(shifted)).splitlines()
+
+    assert timeline[1:3] == [
+        "  at 0m ready r1: late-registration, wait to registration 60m",
+        "  at 71.5m ready r2: registered, wait to registration 1m",
+    ]
+    assert timeline[3].startswith("  at 73.3333m review j1 APPROVE")
+
+
+def test_registration_at_the_rejection_second_follows_numeric_id_order():
+    def outcome(registration_id: str) -> Ready:
+        [revision] = eval_ready_registration.build([
+            _event("1", "ready", 0),
+            _event(registration_id, "registration", 5, ready="1"),
+            _event("10", "dispatch", 5, ready="1", outcome="rejected-ready-at-base"),
+        ])
+        return revision.readies[0]
+
+    assert outcome("9") == Ready("1", 0, "rejected", 5, True)
+    assert outcome("11") == Ready("1", 0, "late-registration", 5, True)
+
+
+def test_a_dispatch_past_the_registration_check_proves_registration_with_unknown_wait():
+    revisions = eval_ready_registration.build(event for event in PATTERN if event["id"] != "g2")
+
+    assert [ready.outcome for revision in revisions for ready in revision.readies] == [
+        "late-registration", "registered", "pending",
+    ]
+    assert eval_ready_registration.summary(revisions)["missing_telemetry"] == {
+        "wait to registration": 1, "review queue": 1, "active review": 1,
+    }
+
+
+@pytest.mark.parametrize("link", ["registration", "dispatch"])
+@pytest.mark.parametrize("where", [{"head": B}, {"ticket": "13"}, {"repo": OTHER}])
+def test_a_link_to_a_ready_in_another_group_is_rejected(link, where):
+    fields = {"outcome": "queued-review"} if link == "dispatch" else {}
+    events = [_event("1", "ready", 0), _event("9", link, 5, ready="1", **fields, **where)]
+
+    if where == {"repo": OTHER}:
+        [revision] = eval_ready_registration.build(events)
+        assert revision.readies == (Ready("1", 0, "pending", None, False),)
+    else:
+        with pytest.raises(EvalReadyRegistrationError, match="9"):
+            eval_ready_registration.build(events)
 
 
 @pytest.mark.parametrize("name", ["base", "proof", "scope", "obligation"])
@@ -91,7 +142,7 @@ def test_a_changed_input_makes_the_second_approval_mandatory(name):
 
     [revision] = eval_ready_registration.build(events)
 
-    assert revision.reviews[1] == Review("j2", "APPROVE", 10, 10, "mandatory", (name,))
+    assert revision.reviews[1] == Review("j2", 50, "APPROVE", 10, 10, "mandatory", (name,))
     assert eval_ready_registration.summary([revision])["candidate_duplicates"] == 0
 
 
@@ -110,6 +161,18 @@ def test_a_new_head_is_never_a_duplicate_and_a_missing_input_is_unclassified():
         (C, [("j2", "first")]),
     ]
     assert eval_ready_registration.summary(revisions)["missing_telemetry"] == {"approval inputs": 1}
+
+
+def test_missing_inputs_count_once_per_approval_that_lacks_them():
+    missing = {**INPUTS, "proof": None}
+    alone = eval_ready_registration.build(_review("a", 0, 60, 120, inputs=missing))
+    between = eval_ready_registration.build([
+        *_review("j1", 0, 10, 20), *_review("j2", 30, 40, 50, inputs=missing), *_review("j3", 60, 70, 80),
+    ])
+
+    assert eval_ready_registration.summary(alone)["missing_telemetry"] == {"approval inputs": 1}
+    assert [v.classification for v in between[0].reviews] == ["first", "unclassified", "unclassified"]
+    assert eval_ready_registration.summary(between)["missing_telemetry"] == {"approval inputs": 1}
 
 
 def test_only_the_previous_approval_counts_so_a_reverted_input_stays_mandatory():

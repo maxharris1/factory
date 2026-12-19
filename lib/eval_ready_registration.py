@@ -9,24 +9,30 @@ copy is an error.
 - ready: a builder's ready post.
 - dispatch: the dispatcher handling the ready named by `ready`, with the
   `outcome` string `lib/dispatch/ready.py` returned. A `rejected-*` outcome
-  rejects the ready.
+  rejects the ready. An outcome not in `BEFORE_REGISTRATION` passed the
+  dispatcher's registration check, so it proves the ready had registered.
 - registration: the builder job's handoff registered for the ready named by
   `ready`.
 - review: one `phase` (`queued`, `started`, `verdict`) of the review `job`.
   A verdict also carries `verdict` and `inputs`, a mapping of each input in
   `INPUTS` to a digest, or null when unobserved.
 
+A dispatch or registration must share its ready's project, ticket and head.
+
 A ready is pending until it registers or is rejected, rejected when the
 dispatcher rejected it, and a late registration when its registration came
-after that rejection. Wait to registration, review queue (queued to started)
-and active review (started to verdict) stay unknown unless both ends were seen.
+after that rejection. Registration proven only by a dispatch is known to have
+happened but its wait is unknown. Wait to registration, review queue (queued
+to started) and active review (started to verdict) stay unknown unless both
+ends were seen. Each ready and review keeps its time (`at`: the ready post, or
+the review's last seen phase), so the timeline shows their order.
 
 An approval of a revision whose previous approval had the same observed
 inputs is a candidate duplicate, never more. A changed input, or a new head,
 makes the review mandatory, and an approval missing an input on either side
-is unclassified. Candidate repeated minutes add only the measured queue and
-active time of candidate duplicates; a gap between the approvals is never
-counted.
+is unclassified. Missing inputs count once per approval that lacks them.
+Candidate repeated minutes add only the measured queue and active time of
+candidate duplicates; a gap between the approvals is never counted.
 """
 
 from __future__ import annotations
@@ -40,6 +46,15 @@ KINDS = frozenset({"ready", "dispatch", "registration", "review"})
 PHASES = ("queued", "started", "verdict")
 INPUTS = ("base", "proof", "scope", "obligation")
 _FULL_HEAD = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Outcomes `lib/dispatch/ready.py` returns before its registration check.
+BEFORE_REGISTRATION = frozenset({
+    "ready-route-rejected",
+    "rejected-ready-without-builder-job",
+    "rejected-ready-author",
+    "rejected-ready-refused-harness",
+    "rejected-unregistered-ready",
+    "ready-awaiting-registration",
+})
 
 
 class EvalReadyRegistrationError(ValueError):
@@ -49,18 +64,22 @@ class EvalReadyRegistrationError(ValueError):
 @dataclass(frozen=True)
 class Ready:
     id: str
+    at: float
     outcome: str
     wait: float | None
+    registered: bool
 
 
 @dataclass(frozen=True)
 class Review:
     job: str
+    at: float
     verdict: str | None
     queue: float | None
     active: float | None
     classification: str | None = None
     changed: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -99,12 +118,23 @@ def _span(start: dict | None, end: dict | None) -> float | None:
     return None if start is None or end is None else end["at"] - start["at"]
 
 
+def _order(event: dict) -> tuple:
+    return event["at"], _id_order(event["id"])
+
+
 def _last_seen(phases: dict[str, dict]) -> tuple:
-    return max((event["at"], _id_order(event["id"])) for event in phases.values())
+    return max(_order(event) for event in phases.values())
 
 
-def _ready(event: dict, rejected: dict | None, registered: dict | None) -> Ready:
-    if rejected is not None and registered is not None and rejected["at"] <= registered["at"]:
+def _ready(event: dict, linked: list[dict]) -> Ready:
+    for other in linked:
+        if _key(other) != _key(event):
+            raise EvalReadyRegistrationError(f"event {other['id']} links ready {event['id']} from another revision")
+    dispatches = [other for other in linked if other["kind"] == "dispatch"]
+    rejected = next((d for d in dispatches if str(d["outcome"]).startswith("rejected-")), None)
+    registration = next((other for other in linked if other["kind"] == "registration"), None)
+    registered = registration or next((d for d in dispatches if d["outcome"] not in BEFORE_REGISTRATION), None)
+    if rejected is not None and registered is not None and _order(rejected) < _order(registered):
         outcome = "late-registration"
     elif rejected is not None:
         outcome = "rejected"
@@ -112,7 +142,7 @@ def _ready(event: dict, rejected: dict | None, registered: dict | None) -> Ready
         outcome = "registered"
     else:
         outcome = "pending"
-    return Ready(str(event["id"]), outcome, _span(event, registered))
+    return Ready(str(event["id"]), event["at"], outcome, _span(event, registration), registered is not None)
 
 
 def _classify(reviews: list[tuple[Review, dict | None]]) -> list[Review]:
@@ -123,6 +153,7 @@ def _classify(reviews: list[tuple[Review, dict | None]]) -> list[Review]:
             classified.append(review)
             continue
         inputs = {name: verdict.get("inputs", {}).get(name) for name in INPUTS}
+        missing = tuple(name for name in INPUTS if inputs[name] is None)
         if previous is None:
             classification, changed = "first", ()
         elif None in inputs.values() or None in previous.values():
@@ -130,7 +161,8 @@ def _classify(reviews: list[tuple[Review, dict | None]]) -> list[Review]:
         else:
             changed = tuple(name for name in INPUTS if inputs[name] != previous[name])
             classification = "mandatory" if changed else "candidate-duplicate"
-        classified.append(Review(review.job, review.verdict, review.queue, review.active, classification, changed))
+        classified.append(Review(review.job, review.at, review.verdict, review.queue, review.active,
+                                 classification, changed, missing))
         previous = inputs
     return classified
 
@@ -138,18 +170,15 @@ def _classify(reviews: list[tuple[Review, dict | None]]) -> list[Review]:
 def build(events: Iterable[dict]) -> tuple[Revision, ...]:
     ordered = _unique(events)
     readies: dict[tuple[str, str], dict] = {}
-    rejected: dict[tuple[str, str], dict] = {}
-    registered: dict[tuple[str, str], dict] = {}
+    linked: dict[tuple[str, str], list[dict]] = {}
     phases: dict[tuple[str, str], dict[str, dict]] = {}
     for event in ordered:
         repo = str(event["repo"]).lower()
         kind = event["kind"]
         if kind == "ready":
             readies[(repo, str(event["id"]))] = event
-        elif kind == "dispatch" and str(event["outcome"]).startswith("rejected-"):
-            rejected.setdefault((repo, str(event["ready"])), event)
-        elif kind == "registration":
-            registered.setdefault((repo, str(event["ready"])), event)
+        elif kind in ("dispatch", "registration"):
+            linked.setdefault((repo, str(event["ready"])), []).append(event)
         elif kind == "review":
             job = phases.setdefault((repo, str(event["job"])), {})
             if any(_key(other) != _key(event) for other in job.values()):
@@ -158,10 +187,10 @@ def build(events: Iterable[dict]) -> tuple[Revision, ...]:
 
     revisions: dict[tuple[str, str, str], tuple[list[Ready], list[tuple[Review, dict | None]]]] = {}
     for ref, event in readies.items():
-        revisions.setdefault(_key(event), ([], []))[0].append(_ready(event, rejected.get(ref), registered.get(ref)))
+        revisions.setdefault(_key(event), ([], []))[0].append(_ready(event, linked.get(ref, [])))
     for (_, job), seen in sorted(phases.items(), key=lambda item: _last_seen(item[1])):
         verdict = seen.get("verdict")
-        review = Review(job, verdict["verdict"] if verdict else None,
+        review = Review(job, _last_seen(seen)[0], verdict["verdict"] if verdict else None,
                         _span(seen.get("queued"), seen.get("started")), _span(seen.get("started"), verdict))
         revisions.setdefault(_key(next(iter(seen.values()))), ([], []))[1].append((review, verdict))
     return tuple(
@@ -178,11 +207,10 @@ def summary(revisions: Iterable[Revision]) -> dict:
     candidates = [review for review in approvals if review.classification == "candidate-duplicate"]
     measured = [review for review in candidates if review.queue is not None and review.active is not None]
     missing = Counter({
-        "wait to registration": sum(r.wait is None and r.outcome in ("registered", "late-registration")
-                                    for r in readies),
+        "wait to registration": sum(ready.wait is None and ready.registered for ready in readies),
         "review queue": sum(review.queue is None for review in reviews),
         "active review": sum(review.active is None for review in reviews),
-        "approval inputs": sum(review.classification == "unclassified" for review in approvals),
+        "approval inputs": sum(bool(review.missing) for review in approvals),
         "candidate minutes": len(candidates) - len(measured),
     })
     return {
@@ -211,14 +239,15 @@ def render(revisions: Iterable[Revision]) -> str:
     lines: list[str] = []
     for revision in revisions:
         lines.append(f"{revision.repo}#{revision.ticket} {revision.head}")
-        lines += [f"  ready {ready.id}: {ready.outcome}, wait to registration {_minutes(ready.wait)}"
-                  for ready in revision.readies]
+        timeline = [(ready.at, f"ready {ready.id}: {ready.outcome}, wait to registration {_minutes(ready.wait)}")
+                    for ready in revision.readies]
         for review in revision.reviews:
             classified = review.classification or "-"
             if review.changed:
                 classified += f" ({', '.join(review.changed)} changed)"
-            lines.append(f"  review {review.job} {review.verdict or 'no verdict'}: queue {_minutes(review.queue)}, "
-                          f"active {_minutes(review.active)}, {classified}")
+            timeline.append((review.at, f"review {review.job} {review.verdict or 'no verdict'}: "
+                                        f"queue {_minutes(review.queue)}, active {_minutes(review.active)}, {classified}"))
+        lines += [f"  at {_minutes(at)} {line}" for at, line in sorted(timeline, key=lambda item: item[0])]
     totals = summary(revisions)
     lines.append(" | ".join(f"{name} {count}" for name, count in totals["denominators"].items()))
     lines.append(f"candidate duplicates {totals['candidate_duplicates']}, "
