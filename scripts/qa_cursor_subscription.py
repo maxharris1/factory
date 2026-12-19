@@ -20,8 +20,9 @@ MAX_RANKS = 16
 TRANSPORTS = ("automation", "direct-cli")
 CLI_FIELDS = {"remote_stop_attended", "api_key_override", "substitution_blocked", "cloud_eligible"}
 CHECKOUT_FIELDS = {"head", "branch", "detached", "published", "remote_head", "dirty", "untracked"}
-PREFLIGHT = {"account", "head", "ranking", "snapshot", "transport", "cli", "checkout"}
-AUDIT = PREFLIGHT | {"run", "serving", "billing", "browser", "retained", "production"}
+LEGACY_PREFLIGHT = {"account", "head", "ranking", "snapshot"}
+PREFLIGHT = LEGACY_PREFLIGHT | {"transport", "cli", "checkout"}
+AUDIT = LEGACY_PREFLIGHT | {"transport", "run", "serving", "billing", "browser", "retained", "production"}
 
 
 @dataclass(frozen=True)
@@ -91,13 +92,14 @@ def _checkout_issue(checkout: object, head: str) -> str | None:
 
 
 def select(packet: dict, now: int) -> Selection:
-    if not isinstance(packet, dict) or set(packet) - AUDIT:
+    if not isinstance(packet, dict):
         return Selection("invalid-input")
     transport = _transport(packet)
     if transport is None:
         return Selection("invalid-input")
-    if transport == "automation" and ({"cli", "checkout"} & packet.keys()):
-        return Selection("invalid-input")
+    allowed = PREFLIGHT if transport == "direct-cli" else AUDIT
+    if set(packet) - allowed:
+        return Selection("invalid-input", transport=transport)
     account, head, ranking, snapshot = (
         packet.get("account"), packet.get("head"), packet.get("ranking"), packet.get("snapshot")
     )
@@ -220,9 +222,10 @@ BINDING = {"run_id", "account", "head"}
 
 
 def audit(packet: dict, now: int) -> dict:
-    selection = select(packet, now)
+    automation = not (set(packet) - AUDIT) and _transport(packet) == "automation"
+    selection = select(packet, now) if automation else Selection("invalid-input")
     run = packet.get("run")
-    hosted = (isinstance(run, dict) and set(run) == RUN_FIELDS
+    hosted = (automation and isinstance(run, dict) and set(run) == RUN_FIELDS
               and _hex(run["run_id"], 16) and _hex(run["environment"], 16)
               and _hex(run["account"], 16) and run["account"] == packet.get("account")
               and _hex(run["head"], 40) and run["head"] == packet.get("head")
@@ -262,7 +265,7 @@ def audit(packet: dict, now: int) -> dict:
             blockers["duplicate_delivery"] = "failed"
         if "head" in run and run["head"] != packet.get("head"):
             blockers["private_head_assignment"] = "failed"
-    complete = all(result == "verified" for result in checks.values())
+    complete = automation and all(result == "verified" for result in checks.values())
     return {"selection": selection.category, **checks, "pilot": "verified" if complete else "blocked",
             "defect_detection": "unscored", "automatic_cutover": "blocked", "production": blockers}
 

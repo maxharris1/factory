@@ -440,3 +440,44 @@ def test_checkout_boundary_refuses_missing_checkout_or_fields():
         packet = direct_preflight()
         del packet["checkout"][field]
         assert pilot.select(packet, NOW).category == "checkout-unsafe", field
+
+
+def test_direct_cli_audit_blocks_legacy_automation_receipts(summary):
+    now = int(time.time())
+    direct_audit = evidence(summary, now) | direct_preflight(now)
+    result = cli("audit", json.dumps(direct_audit))
+    assert result.stderr == ""
+    assert result.returncode == 2
+    report = json.loads(result.stdout)
+    assert report["selection"] == "invalid-input"
+    assert report["pilot"] == "blocked"
+    assert report["automatic_cutover"] == "blocked"
+    for dimension in ("hosted", "served_model", "billing", "browser"):
+        assert report[dimension] == "failed", dimension
+    assert pilot.select(direct_audit, now).category == "invalid-input"
+    assert pilot.select(direct_audit, now).model is None
+
+    for extra in (
+        {"transport": "direct-cli"},
+        {"cli": direct_preflight(now)["cli"]},
+        {"checkout": direct_preflight(now)["checkout"]},
+        {"transport": "automation", "cli": direct_preflight(now)["cli"]},
+        {"transport": "unknown"},
+    ):
+        blocked = pilot.audit(evidence(summary, now) | extra, now)
+        assert blocked["selection"] == "invalid-input", extra
+        assert blocked["pilot"] == "blocked", extra
+        for dimension in ("hosted", "served_model", "billing", "browser"):
+            assert blocked[dimension] == "failed", (extra, dimension)
+
+    preflight_only = pilot.audit(direct_preflight(now), now)
+    assert preflight_only["selection"] == "invalid-input"
+    assert preflight_only["pilot"] == "blocked"
+    for dimension in ("hosted", "served_model", "billing", "browser"):
+        assert preflight_only[dimension] == "unverified", dimension
+
+    for legacy_extra in ({}, {"transport": "automation"}):
+        legacy = cli("audit", json.dumps(evidence(summary, now) | legacy_extra))
+        assert legacy.stderr == ""
+        assert legacy.returncode == 0
+        assert json.loads(legacy.stdout)["pilot"] == "verified"

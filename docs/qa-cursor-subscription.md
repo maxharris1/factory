@@ -43,9 +43,10 @@ cancellation.
    hosted stop control before taking any further action. Never retry or send a
    duplicate message. On a mismatch, duplicate or timeout, stop the active run
    from the attended remote control and confirm terminal cancellation in history.
-7. Reconcile one completed run with its final usage using
-   `python3 scripts/qa_cursor_subscription.py audit < "$private/audit.json"`.
-   Missing proof blocks the pilot. Never retry to fill a gap.
+
+Offline `audit` verification for `"transport": "direct-cli"` stays blocked until
+receipts are bound to the direct-CLI transport (tracked in #7028); legacy
+automation receipts cannot verify a direct run.
 
 ## Legacy native automation path, only with separate authorization
 
@@ -152,10 +153,14 @@ legacy automation preflight check.
 | `cli` | Exact boolean keys: `api_key_override` (`false`, else `api-key-override`), `substitution_blocked` (`true`, else `substitution-risk`), `cloud_eligible` (`true`, else `cloud-ineligible`), `remote_stop_attended` (`true`, else `stop-unattended`). Unknown keys or missing `cli` return `invalid-input`. |
 | `checkout` | Exact keys: `head` and `remote_head` (both equal to the frozen 40-char `head`), named `branch` (never empty, `HEAD` or `unknown`), `detached` (`false`), `published` (`true`), `dirty` (`false`) and `untracked` (`false`). Any dirty, unpushed, detached, wrong-revision, missing or unknown state returns `checkout-unsafe`; extra keys return `invalid-input`. |
 
-For `audit.json`, extend the unchanged plan with these objects. Copy each
-binding from the corresponding observation. Never infer a missing binding
-from the plan. See the [executable fixture](../tests/test_qa_cursor_subscription.py)
-for a complete example.
+For legacy automation `audit.json` (omitting `transport` or setting
+`"transport": "automation"` without `cli` or `checkout`), extend the unchanged
+automation plan with these objects. Direct CLI (`"transport": "direct-cli"`)
+audits remain blocked until receipts are bound to the transport in #7028, so
+legacy receipts cannot verify a direct run. Copy each binding from the
+corresponding observation. Never infer a missing binding from the plan. See the
+[executable fixture](../tests/test_qa_cursor_subscription.py) for a complete
+example.
 
 | Object | Fields and source |
 | --- | --- |
