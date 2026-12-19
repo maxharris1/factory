@@ -209,3 +209,20 @@ def test_ordering_survives_shuffled_inputs_and_unrelated_model_metadata() -> Non
         ]
         fixtures = frozenset(shuffler.sample(sorted(WRITE.fixtures), 2))
         assert serialize(chosen(plan(request(replace(WRITE, fixtures=fixtures), *shuffled), Budget(3)))) == expected
+
+
+@pytest.mark.parametrize("adds", [None, 1])
+def test_conflicting_effects_for_one_transition_are_skipped_in_either_order(adds: int | None) -> None:
+    other = replace(SAVE, adds=adds)
+    conflict = Skipped("transition save-title declares conflicting effects", SAVE.id)
+
+    assert plan(request(WRITE, SAVE, other), Budget(3)) == conflict
+    assert plan(request(WRITE, other, SAVE), Budget(3)) == conflict
+
+
+def test_a_repeated_transition_differing_only_in_metadata_still_plans() -> None:
+    tagged = replace(SAVE, metadata={"model": "opus"})
+    expected = serialize(chosen(plan(request(WRITE, SAVE), Budget(3))))
+
+    assert serialize(chosen(plan(request(WRITE, SAVE, tagged), Budget(3)))) == expected
+    assert serialize(chosen(plan(request(WRITE, tagged, SAVE), Budget(3)))) == expected

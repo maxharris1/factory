@@ -237,6 +237,8 @@ def plan(request: Request, budget: Budget) -> Plan | Skipped:
     if not request.transitions:
         return Skipped("no transition named")
     transition = min(request.transitions, key=_rank)
+    if any(_rank(item) == _rank(transition) and item != transition for item in request.transitions):
+        return Skipped(f"transition {transition.id} declares conflicting effects", transition.id)
     challenge = next((item for item in CATALOG if transition.consequence in item.guards), None)
     if challenge is None:
         return Skipped(f"no challenge guards {transition.consequence}", transition.id)
