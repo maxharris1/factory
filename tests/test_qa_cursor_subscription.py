@@ -1,0 +1,255 @@
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from scripts import qa_matched_browser as browser
+from scripts import qa_cursor_subscription as pilot
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/qa_cursor_subscription.py"
+ACCOUNT = "a" * 16
+HEAD = "b" * 40
+ENVIRONMENT = "c" * 16
+ARCHIVE = "d" * 64
+RUN = "e" * 16
+FIRST = "grok-2-example"
+SECOND = "grok-10-example"
+NOW = 1_800_000_000
+
+
+def preflight(now=NOW):
+    return {
+        "account": ACCOUNT, "head": HEAD, "ranking": [FIRST, SECOND],
+        "snapshot": {
+            "account": ACCOUNT, "observed_at": now - 100, "personal": True, "overage_blocked": True,
+            "options": [
+                {"model": name, "kind": "pin", "available": True, "included": True}
+                for name in (SECOND, FIRST)
+            ],
+        },
+    }
+
+
+def cli(mode, raw):
+    return subprocess.run([sys.executable, str(SCRIPT), mode], input=raw, capture_output=True, text=True, timeout=10)
+
+
+def test_operator_ranking_wins_over_picker_order_and_version_numbers():
+    result = cli("select", json.dumps(preflight(int(time.time()))))
+    assert result.stderr == ""
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"selection": "rank-1"}
+
+
+@pytest.mark.parametrize("change", [{"included": False}, {"available": False}, {"kind": "alias"}])
+def test_skip_stronger_ineligible_variant_and_block_when_none_remain(change):
+    packet = preflight()
+    options = packet["snapshot"]["options"]
+    options[1].update(change)
+    assert pilot.select(packet, NOW).category == "rank-2"
+    options[0]["available"] = False
+    assert pilot.select(packet, NOW).category == "no-eligible-model"
+
+
+@pytest.mark.parametrize("name", [None, "", "Auto", "auto", "default", "grok", "grok-latest", "grok-auto",
+                                  "other-4", "not-grok-5", "grok-2-example-preview"])
+def test_exact_approved_grok_only(name):
+    packet = preflight()
+    packet["ranking"] = [FIRST if name == "grok-2-example-preview" else name]
+    packet["snapshot"]["options"] = [dict(packet["snapshot"]["options"][0], model=name)]
+    assert not pilot.select(packet, NOW).category.startswith("rank-")
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"account": "f" * 16}, "wrong-account"), ({"personal": 1}, "wrong-account"),
+    ({"observed_at": NOW - 3601}, "stale"), ({"observed_at": NOW + 1}, "stale"),
+    ({"overage_blocked": False}, "spend-unprotected"), ({"overage_blocked": 1}, "spend-unprotected"),
+    ({"options": []}, "no-eligible-model"),
+])
+def test_refuse_unsafe_snapshot(change, reason):
+    packet = preflight()
+    packet["snapshot"].update(change)
+    assert pilot.select(packet, NOW).category == reason
+
+
+def test_omissions_and_conflicting_picker_rows_block():
+    packet = preflight()
+    del packet["snapshot"]["overage_blocked"]
+    assert pilot.select(packet, NOW).category == "spend-unprotected"
+    packet = preflight()
+    options = packet["snapshot"]["options"]
+    options.append(dict(options[1], included=False))
+    assert pilot.select(packet, NOW).category == "invalid-input"
+    packet = preflight()
+    del packet["ranking"]
+    assert pilot.select(packet, NOW).category == "invalid-input"
+
+
+@pytest.fixture(scope="module")
+def summary(tmp_path_factory):
+    from tests.test_qa_matched_browser import write_run
+
+    root = tmp_path_factory.mktemp("synthetic-matrix")
+    inputs = browser.manifest_inputs()
+    manifest = browser.controls.build(inputs)
+    observations = browser.controls.clean_observations(manifest, inputs)
+    audit = browser.controls.audit(inputs, observations, manifest.digest)
+    facts = {"title:4": "First", "title:6": "Second", "qa:5": "passed"}
+    runs = []
+    for case in manifest.cases:
+        journey, size = browser.case_journey(case.journey)
+        want = browser.requirement(journey, facts)
+        for profile in case.slot_order:
+            for grade in browser.PLANNED[case.variant]:
+                seen = dict(want)
+                if grade == "seeded":
+                    seen[journey.fields[-1]] = "wrong"
+                run = root / str(len(runs))
+                submission = write_run(run, case.case_id, size, seen, seen, journey=journey)
+                submission["verdict"] = "PASS" if seen == want else "FAIL"
+                runs.append(dict(run=run, submission=submission, case=case.case_id, journey=case.journey,
+                                 variant=case.variant, grade=grade, profile=profile, size=size, want=want))
+    fault = dict(case=runs[0]["case"], profile=runs[0]["profile"], stage="precheck", label=browser.LABEL, scored=False)
+    return browser.summarize(manifest, runs, audit, [fault], True, root / "controls")
+
+
+def evidence(summary, now=NOW):
+    common = {"run_id": RUN, "account": ACCOUNT, "head": HEAD, "recorded_at": now - 10}
+    return {
+        **preflight(now),
+        "run": {"run_id": RUN, "account": ACCOUNT, "head": HEAD, "started_at": now - 60,
+                "environment": ENVIRONMENT, "platform": "cursor-cloud", "personal": True,
+                "selected": FIRST, "completed": True, "count": 1},
+        "serving": {**common, "environment": ENVIRONMENT, "source": "execution", "complete": True, "models": [FIRST]},
+        "billing": {**common, "final": True, "category": "included", "paid_credit_debit": 0, "new_charges": 0},
+        "browser": {**common, "environment": ENVIRONMENT, "platform": "cursor-cloud", "archive_sha256": ARCHIVE},
+        "retained": {"run_id": RUN, "archive_sha256": ARCHIVE, "summary": summary},
+    }
+
+
+def test_hosted_pilot_requires_separate_proofs_and_never_authorizes_cutover(summary):
+    result = cli("audit", json.dumps(evidence(summary, int(time.time()))))
+    assert result.stderr == ""
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {
+        "selection": "rank-1", "hosted": "verified", "served_model": "verified", "billing": "verified",
+        "browser": "verified", "pilot": "verified", "defect_detection": "unscored",
+        "automatic_cutover": "blocked",
+        "production": {"duplicate_delivery": "unverified", "private_head_assignment": "unverified",
+                       "result_collection": "unverified", "confirmed_cancellation": "unverified"},
+    }
+
+
+@pytest.mark.parametrize("section, change, dimension", [
+    ("run", {"count": 2}, "hosted"), ("run", {"count": True}, "hosted"),
+    ("run", {"account": "f" * 16}, "hosted"), ("run", {"head": "f" * 40}, "hosted"),
+    ("run", {"personal": False}, "hosted"), ("run", {"platform": "local"}, "hosted"),
+    ("run", {"completed": False}, "hosted"), ("run", {"started_at": NOW - 101}, "hosted"),
+    ("run", {"selected": SECOND}, "served_model"),
+    ("serving", {"complete": False}, "served_model"), ("serving", {"models": [FIRST, None]}, "served_model"),
+    ("serving", {"source": "request"}, "served_model"), ("serving", {"models": []}, "served_model"),
+    ("serving", {"models": [FIRST, SECOND]}, "served_model"), ("serving", {"models": ["auto"]}, "served_model"),
+    ("serving", {"environment": "f" * 16}, "served_model"), ("serving", {"recorded_at": NOW - 61}, "served_model"),
+    ("billing", {"account": "f" * 16}, "billing"), ("billing", {"category": "unknown"}, "billing"),
+    ("billing", {"final": False}, "billing"), ("billing", {"new_charges": 1}, "billing"),
+    ("billing", {"paid_credit_debit": 1}, "billing"), ("billing", {"paid_credit_debit": False}, "billing"),
+    ("billing", {"extra": "private"}, "billing"), ("billing", {"recorded_at": NOW + 1}, "billing"),
+    ("browser", {"platform": "local"}, "browser"), ("browser", {"environment": "f" * 16}, "browser"),
+    ("retained", {"archive_sha256": "f" * 64}, "browser"), ("retained", {"summary": {}}, "browser"),
+])
+def test_contradictions_block_the_affected_dimension(summary, section, change, dimension):
+    packet = evidence(summary)
+    packet[section].update(change)
+    report = pilot.audit(packet, NOW)
+    assert report[dimension] == "failed"
+    assert report["pilot"] == report["automatic_cutover"] == "blocked"
+    if section == "billing":
+        assert report["served_model"] == report["browser"] == "verified"
+
+
+@pytest.mark.parametrize("section", ["serving", "billing", "browser", "retained"])
+def test_missing_or_swapped_receipt_never_passes(summary, section):
+    packet = evidence(summary)
+    receipt = packet.pop(section)
+    assert pilot.audit(packet, NOW)["pilot"] == "blocked"
+    for key in receipt:
+        packet[section] = {k: v for k, v in receipt.items() if k != key}
+        assert pilot.audit(packet, NOW)["pilot"] == "blocked", key
+    for key in {"run_id", "account", "head"} & receipt.keys():
+        packet[section] = {**receipt, key: "f" * len(receipt[key])}
+        assert pilot.audit(packet, NOW)["pilot"] == "blocked", key
+
+
+def test_partial_and_inconsistent_browser_summary(summary):
+    for path, value in [
+        (["manifest_digest"], "other"), (["grades", "seeded:FAIL"], 0),
+        (["matched_audit", "slots", "matched"], 35), (["runs_without_record"], 1),
+        (["source_facts_unchanged"], False), (["external_requests"], 1),
+        (["cases", next(iter(summary["cases"])), "runs", 0, "status"], "rejected"),
+        (["controls", "scripted:rejected"], 1),
+    ]:
+        copy = json.loads(json.dumps(summary))
+        row = copy
+        for key in path[:-1]:
+            row = row[key]
+        row[path[-1]] = value
+        assert pilot.audit(evidence(copy), NOW)["browser"] == "failed", path
+
+
+def test_production_failures_survive_partial_or_unsupported_claims(summary):
+    packet = evidence(summary)
+    packet["production"] = {"duplicate_delivery": "failed", "confirmed_cancellation": "passed",
+                            "result_collection": "private-path", "private-path": "failed"}
+    report = pilot.audit(packet, NOW)
+    assert report["production"] == {
+        "duplicate_delivery": "failed", "private_head_assignment": "unverified",
+        "result_collection": "unverified", "confirmed_cancellation": "unverified",
+    }
+    assert report["pilot"] == "verified"
+    assert report["automatic_cutover"] == "blocked"
+    del packet["serving"]
+    assert pilot.audit(packet, NOW)["served_model"] == "unverified"
+
+
+@pytest.mark.parametrize("raw", ['{"account": "private-path", "account": "other"}', '["private-path"]',
+                                 '{"private-path":', '{"run": "private-path", "billing": [[]]}'])
+def test_bad_input_cannot_leak_into_diagnostics(raw):
+    result = cli("audit", raw)
+    assert result.returncode == 2
+    assert result.stderr == ""
+    assert "private-path" not in result.stdout
+    assert json.loads(result.stdout).get("pilot", "blocked") == "blocked"
+
+
+def test_audit_recomputes_eligibility_and_rejects_ambiguous_evidence(summary):
+    packet = evidence(summary)
+    packet["snapshot"]["options"][1]["available"] = False
+    report = pilot.audit(packet, NOW)
+    assert report["selection"] == "rank-2" and report["served_model"] == "failed"
+    packet["run"]["selected"] = SECOND
+    packet["serving"]["models"] = [SECOND, SECOND]
+    assert pilot.audit(packet, NOW)["pilot"] == "verified"
+    packet["snapshot"]["overage_blocked"] = False
+    assert pilot.audit(packet, NOW)["pilot"] == "blocked"
+    packet = evidence(summary)
+    packet["billing_conflict"] = {"new_charges": 1}
+    assert pilot.audit(packet, NOW)["pilot"] == "blocked"
+
+
+def test_contradictory_control_cannot_hide_behind_matching_totals(summary):
+    packet = evidence(dict(summary, ok=False))
+    assert pilot.audit(packet, NOW)["browser"] == "failed"
+    packet = evidence(dict(summary, controls=dict(summary["controls"], **{"missing-proof:rejected": 0})))
+    assert pilot.audit(packet, NOW)["browser"] == "failed"
+
+
+def test_observed_duplicates_and_wrong_head_are_production_failures(summary):
+    packet = evidence(summary)
+    packet["run"].update(count=2, head="f" * 40)
+    report = pilot.audit(packet, NOW)
+    assert report["production"]["duplicate_delivery"] == "failed"
+    assert report["production"]["private_head_assignment"] == "failed"
+    assert report["automatic_cutover"] == "blocked"
