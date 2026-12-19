@@ -3053,3 +3053,55 @@ def test_outputs_are_owner_only_bounded_and_carry_no_canaries(tmp_path, umask, m
     haystack += [out + err for _, out, err in runs]
     words = [word.casefold() for word in (*CANARIES, "cnry", "ghp_", PROJECT, OTHER, str(tmp_path), "://")]
     assert not [(word, text[:80]) for text in haystack for word in words if word in text.casefold()]
+
+
+def test_guide_claims_on_repeated_switches_replay_flags_linkability_and_interrupted_seals(
+    tmp_path, monkeypatch, capsys,
+):
+    write_policy(tmp_path / "policy")
+    write_attempt(tmp_path / "progress", Attempt("lid-a", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)])
+    write_export(tmp_path / "lanes.jsonl", [lane("lid-a")])
+    fixed = dataclasses.replace(SEAL, fixed_seconds=300.0)
+    assert series_cli(cli_argv(tmp_path, "init", fixed, fixed_seconds="300")) == 0
+    capsys.readouterr()
+    for slot in range(5):
+        argv = cli_argv(tmp_path, "export", fixed, at=iso(T0 + 60 * slot), fixed_seconds="300")
+        assert series_cli([*argv, "--enable"]) == 0
+        assert json.loads(capsys.readouterr().out)["outcome"] == "written"
+
+    monkeypatch.setattr(series.shutil, "rmtree", lambda *args, **kwargs: None)
+    monkeypatch.setattr(series.os, "rename", lambda *args: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        series_cli(cli_argv(tmp_path, "seal", fixed, fixed_seconds="300"))
+    monkeypatch.undo()
+    staged = [path.name for path in tmp_path.iterdir() if path.name.startswith(".sealed.")]
+    assert len(staged) == 1 and not (tmp_path / "sealed").exists()
+    shutil.rmtree(tmp_path / staged[0])
+
+    assert series_cli(cli_argv(tmp_path, "seal", fixed, fixed_seconds="300")) == 0
+    spec = json.loads((tmp_path / "sealed" / "seal.json").read_bytes())["spec"]
+    folder = tmp_path / "sealed" / "project-1"
+    replay = [
+        "--project", PROJECT, "--policy", str(tmp_path / "policy" / "policy.json"),
+        "--snapshots", str(folder / "snapshots"), "--outcomes", str(folder / "held-outcomes.json"),
+        "--window-start", iso(SEAL.window_start), "--window-stop", iso(SEAL.window_stop),
+        "--poll-seconds", "60", "--stale-after-seconds", "90", "--source", "held-out", "--frozen-digest", spec,
+    ]
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as refused:
+        replay_cli(replay)
+    assert refused.value.code == 2 and "frozen digest" in capsys.readouterr().err
+    assert replay_cli([*replay, "--fixed-seconds", "300"]) == 0
+
+    (tmp_path / "study" / "key").unlink()
+    ticks = [json.loads((tmp_path / "study" / "ticks" / f"{slot}.json").read_bytes()) for slot in range(5)]
+    identities = {
+        tuple((project, row["attempt"], row["recorder"], row["pr"]) for project, rows in tick["projects"].items()
+              for row in rows)
+        for tick in ticks
+    }
+    assert len(identities) == 1 and all(attempt for _, attempt, _, _ in next(iter(identities)))
+    held = json.loads((tmp_path / "study" / "held" / "0.json").read_bytes())
+    assert {entry["attempt"] for rows in held["projects"].values() for entry in rows} == {
+        attempt for _, attempt, _, _ in next(iter(identities))
+    }

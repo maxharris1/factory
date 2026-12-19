@@ -30,13 +30,16 @@ python3 scripts/qa_stage_series.py export <settings> --enable \
 python3 scripts/qa_stage_series.py seal <settings> --out sealed/
 ```
 
+- `--fixed-seconds` is the one optional setting. It defaults to 420 and is
+  frozen with the rest, so the replay needs it too.
 - `export` does nothing without `--enable` and needs exactly one of
   `--observations` or `--db`. `--at` is the only clock. It must fall on the
   cadence grid inside the window.
 - The lane source and the progress tree are only read. Their bytes, modes and
   mtimes stay unchanged, and no socket is opened.
-- A path flag may not be empty, flags may not be abbreviated, and only
-  `--project` may repeat.
+- A path flag may not be empty and flags may not be abbreviated. A flag that
+  takes a value may be given once, except `--project`, which may repeat.
+  `--enable` is a switch, so giving it twice is the same as once.
 - Each command prints one JSON line. `init` prints `{settings, spec}`,
   `export` prints `{slot, status, reason, outcome}` and `seal` prints
   `{status, reason, slot}`.
@@ -49,7 +52,7 @@ stderr, never a path, slug or exception text:
 
 | Token | Cause |
 | --- | --- |
-| `usage` | Unknown, missing, empty, abbreviated or repeated flag |
+| `usage` | Unknown, missing, empty or abbreviated flag, or a repeated flag that takes a value |
 | `disabled`, `source` | `export` without `--enable`, or without exactly one lane source |
 | `time`, `off-grid`, `out-of-window` | `--at` or a window bound is unparseable, off the grid or outside the window |
 | `policy-unreadable`, `policy` | The policy file cannot be read or parsed, or it differs from the frozen one |
@@ -84,14 +87,18 @@ Size the window and cadence to the disk budget before starting.
 ## How do I hand a sealed study to the replay?
 
 Pass the `spec` from `seal.json` as `--frozen-digest`, with the same policy,
-window and cadence:
+window, cadence (as `--poll-seconds`), `--stale-after-seconds` and
+`--fixed-seconds` the study was frozen with. `--fixed-seconds` defaults to 420
+in both scripts, so a study frozen with another value needs it again here, or
+the replay exits 2 with `the spec does not match the frozen digest`:
 
 ```sh
 python3 scripts/qa_stage_replay.py --project maxharris1/factory \
   --policy stage-budgets.json --snapshots sealed/project-1/snapshots \
   --outcomes sealed/project-1/held-outcomes.json \
   --window-start 2026-12-01T00:00:00Z --window-stop 2026-12-15T00:00:00Z \
-  --poll-seconds 300 --stale-after-seconds 60 --source held-out --frozen-digest <spec>
+  --poll-seconds 300 --stale-after-seconds 60 --fixed-seconds 420 \
+  --source held-out --frozen-digest <spec>
 ```
 
 `project-<n>` numbers the projects in the sorted order of their keyed
@@ -102,12 +109,26 @@ sort the results. Do this before deleting `key`.
 ## How long is it kept, and how is it removed?
 
 Keep the study, the seal output and `key` until the comparison report is
-filed. To clean up, delete `key` first. Every pseudonym then becomes
-unlinkable. Then remove the study and seal directories.
+filed. To clean up, delete `key` first, then remove the study and seal
+directories.
 
-A seal that stops on an error removes its temporary directory and leaves no
-output. A `failed` seal writes only `seal.json`. An interrupted export
-can leave a held file without its tick. Re-running the same tick commits both.
+Deleting `key` only stops anyone computing a pseudonym from a raw slug, lane or
+PR, so a written pseudonym can no longer be matched to the identity it hides.
+It does not unlink what is already written. Every tick repeats the same
+pseudonyms for a project, attempt, recorder and PR, and each attempt still
+joins to its held record. Keep the study and every copy of it private until it
+is removed.
+
+A seal builds its output in a hidden staging directory beside `--out`, named
+`.<out name>.` plus a random suffix, and renames it to `--out` when done. A seal
+that stops on an error removes the staging directory and leaves no output. A
+`failed` seal writes only `seal.json`. A seal killed by a signal or a crash can
+leave the staging directory with partial snapshots. Once no seal is running,
+remove `--out` if present and every `.<out name>.*` beside it. For
+`--out sealed/`, run `rm -rf sealed .sealed.*` in its parent directory.
+
+An interrupted export can leave a held file without its tick. Re-running the
+same tick commits both.
 
 ## What must a deployment provide?
 
