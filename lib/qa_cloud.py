@@ -31,11 +31,12 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
-from typing import IO, Literal, NamedTuple, Protocol, cast, get_args
+from typing import IO, Literal, NamedTuple, Protocol, TypedDict, cast, get_args
 
 from lib import (
     attention,
     device_pool,
+    epoch,
     job_detail,
     lane_limit,
     live_settings,
@@ -52,7 +53,7 @@ from lib.brief.qa import (
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
-from lib.factory_md import FactoryConfig, QaConfig
+from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig
 from lib.health import LOADED_VERSION
 from lib.job_state import record_job_event
 from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, render, subset
@@ -159,6 +160,28 @@ _CAPTURE_FRAME = re.compile(r"(\d{1,12})\.jpg")
 _CAPTURE_SCENARIO = re.compile(r"(\d{1,12})\.scenario\.json")
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
+
+
+GateScope = Literal["project", "runner", "account", "none"]
+
+
+class RequeueGate(TypedDict):
+    scope: GateScope
+    until: float | None
+
+
+class _Refusal(NamedTuple):
+    reason: MoveReason
+    gate: RequeueGate | None = None
+
+
+@dataclass(frozen=True)
+class RequeueDecision:
+    recorded_at: float
+    stage: Literal["launch"]
+    primary: str
+    reasons: Mapping[str, MoveReason]
+    gates: Mapping[str, RequeueGate]
 
 
 class _TrialRefused(Exception):
@@ -1016,6 +1039,12 @@ class RunPlan:
     evidence_root: Path
     base_commit: str
     slices: tuple[Slice, ...]
+
+    @property
+    def ordered_primary(self) -> str | None:
+        if self.detail.assignment is not None or self.detail.arm != "primary" or self.qa.shootout:
+            return None
+        return self.qa.runners[0].name if len(self.qa.runners) > 1 else None
 
 
 def _deadline(plan: RunPlan, row: LaneRow) -> float:
@@ -2061,7 +2090,7 @@ class QaWorker:
                 self._restart_wait(job)
                 continue
             with self.queue.connect() as connection:
-                backed_off = _backed_off(connection, repo, runner, now)
+                backed_off = _backoff_gate(connection, repo, runner, now) is not None
                 try_backup = (
                     backed_off and raw.get("arm") == "primary" and "assignment" not in raw
                     and _circuit_open(connection, repo, runner)
@@ -2348,7 +2377,7 @@ class QaWorker:
                     "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (row.launch_called_at, row.lane_id)
                 )
         limited: list[str] = []
-        launch_reasons: dict[str, MoveReason] = {}
+        launch_refusals: dict[str, _Refusal] = {}
         build_role: BuildRole = "adopt" if recovered else "launch"
         while True:
             if first and plan.detail.assignment is not None:
@@ -2369,7 +2398,7 @@ class QaWorker:
                     if holds:
                         unusable = None
                 if unusable is not None:
-                    launch_reasons[runner] = unusable
+                    launch_refusals[runner] = _Refusal(unusable)
                     spent = persistent_spent | frozenset(self.shares_usage_with[name] for name in limited)
                     moved, skipped = self._move_to_next(job, plan, row, runner, unusable, spent)
                     if moved is None:
@@ -2380,7 +2409,7 @@ class QaWorker:
                         )
                         self._requeue(
                             job, plan, runner, unusable_exc, limited,
-                            launch_reasons=launch_reasons, skipped_reasons=skipped, spent=spent,
+                            refusals={**skipped, **launch_refusals}, spent=spent,
                         )
                         return "requeued"
                     self.log(f"qa lane {row.lane_no} of {row.run_id}: {runner} {unusable}; moving to {moved.runner}")
@@ -2402,13 +2431,13 @@ class QaWorker:
                 if not first:
                     self._close(replace(row, launch_called_at=None), "gap", f"trial-refused:{code}")
                     return "gap"
-                launch_reasons[runner] = "trial-refused"
+                launch_refusals[runner] = _Refusal("trial-refused")
                 spent = frozenset(self.shares_usage_with[name] for name in limited)
                 moved, skipped = self._move_to_next(job, plan, row, runner, "trial-refused", spent)
                 if moved is None:
                     self._requeue(
                         job, plan, runner, LaunchFailed(code), limited,
-                        launch_reasons=launch_reasons, skipped_reasons=skipped, spent=spent,
+                        refusals={**skipped, **launch_refusals}, spent=spent,
                     )
                     return "requeued"
                 row = moved
@@ -2442,8 +2471,9 @@ class QaWorker:
                     _back_off(connection, runner, now + BACKOFF_SECONDS)
                     if isinstance(exc, RunnerOutage):
                         _runner_failed(connection, job.request.repo, runner, type(exc).__name__, now)
+                    gate = _backoff_gate(connection, job.request.repo, runner, now) if plan.ordered_primary else None
                 launch_reason: MoveReason = "launch-usage-limit" if isinstance(exc, UsageLimit) else "launch-outage"
-                launch_reasons[runner] = launch_reason
+                launch_refusals[runner] = _Refusal(launch_reason, gate)
                 if isinstance(exc, UsageLimit) and runner in self.shares_usage_with:
                     limited.append(runner)
                     recipient = self.shares_usage_with[runner]
@@ -2455,7 +2485,7 @@ class QaWorker:
                 if moved is None:
                     self._requeue(
                         job, plan, runner, exc, limited,
-                        launch_reasons=launch_reasons, skipped_reasons=skipped, spent=spent,
+                        refusals={**skipped, **launch_refusals}, spent=spent,
                     )
                     return "requeued"
                 self.log(
@@ -4098,14 +4128,14 @@ class QaWorker:
         exc: Exception,
         limited: Sequence[str],
         *,
-        launch_reasons: Mapping[str, MoveReason] | None = None,
-        skipped_reasons: Mapping[str, MoveReason] | None = None,
+        refusals: Mapping[str, _Refusal],
         spent: frozenset[str] = frozenset(),
     ) -> None:
         now = self.queue.now()
         causes = [f"{name}:{UsageLimit.__name__}" for name in limited if name != runner]
         assignment = plan.detail.assignment
         initial_runner = assignment.selected if assignment is not None else plan.detail.runner
+        primary = assignment.selected if assignment is not None else plan.ordered_primary
         noted_unserved: str | None = None
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -4127,12 +4157,10 @@ class QaWorker:
                         QA_RECIPIENT, ",".join([*causes, f"{runner}:{type(exc).__name__}"]), now,
                     ),
                 )
+                unserved_reasons = {name: refusal.reason for name, refusal in refusals.items()}
+                gates = None
                 if assignment is not None:
                     all_spent = spent | self._spent_recipients(connection, now)
-                    unserved_reasons: dict[str, MoveReason] = {
-                        **(skipped_reasons or {}),
-                        **(launch_reasons or {}),
-                    }
                     for candidate in assignment.order:
                         if candidate in unserved_reasons:
                             continue
@@ -4141,15 +4169,20 @@ class QaWorker:
                         )
                         if ineligible is not None:
                             unserved_reasons[candidate] = ineligible
-                    if _record_unserved_event(
-                        connection, job, assigned=assignment.selected, stage="launch", now=now, reasons=unserved_reasons
-                    ):
-                        noted_unserved = _format_unserved_reasons(unserved_reasons)
+                elif primary is not None:
+                    gates = {
+                        name: refusal.gate or RequeueGate(scope="none", until=None)
+                        for name, refusal in refusals.items()
+                    }
+                if primary is not None and _record_unserved_event(
+                    connection, job, assigned=primary, stage="launch", now=now, reasons=unserved_reasons, gates=gates
+                ):
+                    noted_unserved = _format_unserved_reasons(unserved_reasons, gates)
             connection.commit()
         if changed:
             self.log(f"qa job {job.id}: requeued {runner}: {type(exc).__name__}: {_safe_log_detail(exc)}")
-            if assignment is not None and noted_unserved is not None:
-                self.log(f"qa job {job.id}: unserved (assigned {assignment.selected}, {noted_unserved})")
+            if noted_unserved is not None:
+                self.log(f"qa job {job.id}: unserved (assigned {primary}, {noted_unserved})")
         self._plans.pop(plan.detail.run_id, None)
 
     def _move_to_next(
@@ -4160,8 +4193,8 @@ class QaWorker:
         from_runner: str,
         reason: MoveReason,
         spent: frozenset[str],
-    ) -> tuple[LaneRow | None, dict[str, MoveReason]]:
-        skipped: dict[str, MoveReason] = {}
+    ) -> tuple[LaneRow | None, dict[str, _Refusal]]:
+        skipped: dict[str, _Refusal] = {}
         if plan.detail.arm != "primary" or plan.qa.shootout:
             return None, skipped
         assignment = plan.detail.assignment
@@ -4183,18 +4216,12 @@ class QaWorker:
                     ineligible = self._ineligible_reason(
                         connection, job, candidate, plan.qa, now, spent=all_spent, assignment=assignment
                     )
-                    if ineligible is not None:
-                        skipped[candidate] = ineligible
-                        continue
+                    skip = _Refusal(ineligible) if ineligible is not None else None
                 else:
-                    if (
-                        candidate not in self.runners
-                        or self.shares_usage_with.get(candidate) in all_spent
-                        or _backed_off(connection, job.request.repo, candidate, now)
-                        or self._yields(connection, job.id, candidate, plan.qa, now) is not None
-                        or _open_count(connection, candidate) >= self.max_cloud_lanes
-                    ):
-                        continue
+                    skip = self._unweighted_skip(connection, job, candidate, plan.qa, now, all_spent)
+                if skip is not None:
+                    skipped[candidate] = skip
+                    continue
                 chosen = candidate
                 break
             moved = False
@@ -4218,6 +4245,27 @@ class QaWorker:
                         )
             connection.commit()
         return (replace(row, runner=chosen, launch_called_at=now) if moved and chosen is not None else None), skipped
+
+    def _unweighted_skip(
+        self, connection: sqlite3.Connection, job: Job, runner: str, qa: QaConfig, now: float, spent: frozenset[str]
+    ) -> _Refusal | None:
+        if runner not in self.runners:
+            return _Refusal("unregistered")
+        recipient = self.shares_usage_with.get(runner)
+        if recipient is not None and recipient in spent:
+            until = self._usage_limited_until.get(recipient, 0.0)
+            return _Refusal("shared-account-limit", RequeueGate(scope="account", until=until if until > now else None))
+        gate = _backoff_gate(connection, job.request.repo, runner, now)
+        if gate is not None:
+            return _Refusal("circuit-open" if _circuit_open(connection, job.request.repo, runner) else "backoff", gate)
+        limit = self._paused(connection, runner, qa, now)
+        if limit is not None:
+            return _Refusal("paused", RequeueGate(scope="account", until=limit.until))
+        if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
+            return _Refusal("shared-account-limit", RequeueGate(scope="account", until=None))
+        if _open_count(connection, runner) >= self.max_cloud_lanes:
+            return _Refusal("capacity")
+        return None
 
     def _spent_recipients(self, connection: sqlite3.Connection, now: float) -> frozenset[str]:
         if not self.shares_usage_with:
@@ -4273,7 +4321,7 @@ class QaWorker:
     ) -> MoveReason | None:
         if runner not in self.runners:
             return "unregistered"
-        if _backed_off(connection, job.request.repo, runner, now):
+        if _backoff_gate(connection, job.request.repo, runner, now) is not None:
             return "circuit-open" if _circuit_open(connection, job.request.repo, runner) else "backoff"
         recipient = self.shares_usage_with.get(runner)
         if recipient is not None and recipient in spent:
@@ -4301,10 +4349,8 @@ class QaWorker:
         if self._paused(connection, runner, qa, now, assignment) is not None:
             return "paused"
         recipient = self.shares_usage_with.get(runner)
-        if recipient is not None and recipient in self._owed(connection, job.id):
-            serving = self.recipient_serving(connection, recipient)
-            if claim_order(connection, recipient, now=now, serving=serving):
-                return "shared-account-limit"
+        if recipient is not None and self._behind_queued(connection, job.id, recipient, now):
+            return "shared-account-limit"
         if _open_count(connection, runner) >= (1 if self._is_trial(runner) else self.max_cloud_lanes):
             return "capacity"
         return None
@@ -4333,10 +4379,15 @@ class QaWorker:
         limit = self._paused(connection, runner, qa, now, assignment)
         if limit is not None:
             return f"{recipient}: {lane_limit.label(limit)}"
-        serving = self.recipient_serving(connection, recipient)
-        if recipient in self._owed(connection, job_id) and claim_order(connection, recipient, now=now, serving=serving):
+        if self._behind_queued(connection, job_id, recipient, now):
             return f"behind queued {recipient} jobs"
         return None
+
+    def _behind_queued(self, connection: sqlite3.Connection, job_id: str, recipient: str, now: float) -> bool:
+        if recipient not in self._owed(connection, job_id):
+            return False
+        serving = self.recipient_serving(connection, recipient)
+        return bool(claim_order(connection, recipient, now=now, serving=serving))
 
     def _owed(self, connection: sqlite3.Connection, job_id: str) -> set[str]:
         rows = connection.execute(
@@ -5283,15 +5334,16 @@ def _open_count(connection: sqlite3.Connection, runner: str) -> int:
     ).fetchone()[0]
 
 
-def _backed_off(connection: sqlite3.Connection, repo: str, runner: str, now: float) -> bool:
-    return connection.execute(
+def _backoff_gate(connection: sqlite3.Connection, repo: str, runner: str, now: float) -> RequeueGate | None:
+    row = connection.execute(
         """
-        SELECT 1 FROM qa_runner_backoff WHERE runner = ? AND until > ?
+        SELECT 'project', paused_until FROM qa_runner_failures WHERE repo = ? AND runner = ? AND paused_until > ?
         UNION ALL
-        SELECT 1 FROM qa_runner_failures WHERE repo = ? AND runner = ? AND paused_until > ?
+        SELECT 'runner', until FROM qa_runner_backoff WHERE runner = ? AND until > ?
         """,
-        (runner, now, repo.lower(), runner, now),
-    ).fetchone() is not None
+        (repo.lower(), runner, now, runner, now),
+    ).fetchone()
+    return RequeueGate(scope=row[0], until=epoch.cell(row[1])) if row is not None else None
 
 
 def _circuit_open(connection: sqlite3.Connection, repo: str, runner: str) -> bool:
@@ -5301,8 +5353,18 @@ def _circuit_open(connection: sqlite3.Connection, repo: str, runner: str) -> boo
     return row is not None and row[0] >= CIRCUIT_THRESHOLD
 
 
-def _format_unserved_reasons(reasons: Mapping[str, MoveReason]) -> str:
-    return ", ".join(f"{name}={reason}" for name, reason in sorted(reasons.items()))
+def _format_unserved_reasons(
+    reasons: Mapping[str, MoveReason], gates: Mapping[str, RequeueGate] | None = None
+) -> str:
+    parts = []
+    for name, reason in sorted(reasons.items()):
+        part = f"{name}={reason}"
+        if gates is not None:
+            gate = gates[name]
+            until = gate["until"] if gate["until"] is not None else "unknown"
+            part += f" (scope={gate['scope']}, until={until})"
+        parts.append(part)
+    return ", ".join(parts)
 
 
 def _record_runner_moved_event(
@@ -5341,6 +5403,7 @@ def _record_unserved_event(
     now: float,
     reasons: Mapping[str, MoveReason] | None = None,
     reason: UnservedReason | None = None,
+    gates: Mapping[str, RequeueGate] | None = None,
 ) -> bool:
     if reason is not None:
         if reason not in UNSERVED_REASONS:
@@ -5352,6 +5415,8 @@ def _record_unserved_event(
             if cause not in MOVE_REASONS:
                 raise ValueError(f"unknown move reason {cause!r}")
         data = {"assigned": assigned, "reasons": checked, "stage": stage}
+        if gates is not None:
+            data["gates"] = gates
     payload = json.dumps(data, sort_keys=True, separators=(",", ":"))
     latest = connection.execute(
         """
@@ -5579,12 +5644,49 @@ def _bounded_unserved(raw: str | None) -> Mapping | None:
         return None
     if not isinstance(payload, Mapping):
         return None
+    reason = payload.get("reason")
+    if isinstance(reason, str) and reason in UNSERVED_REASONS:
+        return {"reason": reason}
     reasons = payload.get("reasons")
-    if payload.get("reason") in UNSERVED_REASONS or (
-        isinstance(reasons, Mapping) and reasons and all(reason in MOVE_REASONS for reason in reasons.values())
+    if not isinstance(reasons, dict) or not reasons or not all(
+        isinstance(cause, str) and cause in MOVE_REASONS for cause in reasons.values()
     ):
-        return payload
-    return None
+        return None
+    gates = payload.get("gates", {})
+    if not isinstance(gates, dict) or not gates.keys() <= reasons.keys():
+        return None
+    for gate in gates.values():
+        if not isinstance(gate, dict) or gate.keys() - {"scope", "until"}:
+            return None
+        if gate.get("scope") not in get_args(GateScope):
+            return None
+        until = gate.get("until")
+        if until is not None and (type(until) not in (int, float) or epoch.cell(until) is None):
+            return None
+    return payload
+
+
+def requeue_decisions(connection: sqlite3.Connection, job_id: str) -> tuple[RequeueDecision, ...]:
+    rows = connection.execute(
+        "SELECT recorded_at, detail FROM job_events WHERE job_id = ? AND event = 'qa-unserved' ORDER BY id",
+        (job_id,),
+    )
+    decisions = []
+    for recorded_at, raw in rows:
+        payload = _bounded_unserved(raw)
+        if payload is None or payload.get("stage") != "launch":
+            continue
+        primary = payload.get("assigned")
+        reasons = payload["reasons"]
+        if any(name not in (*QA_RUNNERS, GEMINI_TRIAL_RUNNER) for name in (primary, *reasons)):
+            continue
+        saved = payload.get("gates", {})
+        gates = {}
+        for name in reasons:
+            gate = saved.get(name, {})
+            gates[name] = RequeueGate(scope=gate.get("scope", "none"), until=gate.get("until"))
+        decisions.append(RequeueDecision(recorded_at, "launch", primary, reasons, gates))
+    return tuple(decisions)
 
 
 def _back_off(connection: sqlite3.Connection, runner: str, until: float) -> None:
