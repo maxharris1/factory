@@ -12,7 +12,7 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,7 +35,7 @@ from lib.qa_lane_progress import (
 )
 from lib.qa_stage_budget import BudgetPolicy, stratum_of
 from lib.qa_stage_clock import Observation, StageKey, _holes, replay, stage_clock
-from lib.qa_stage_replay import ReplaySpec, _observation
+from lib.qa_stage_replay import HeldOutcome, OutcomeKind, ReplaySpec, _observation
 from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
 MAX_SLOTS = 50_000
@@ -456,7 +456,7 @@ def seal_study(root: Path, settings: StudySettings, out: Path) -> Seal:
             problems: list[_Problem] = [("incompatible-settings", None)]
         else:
             scope = [pseudonym(study.key, "project", p.casefold()) for p in settings.projects]
-            timeline = _Timeline(tmp, scope, settings.resolution_seconds, settings.stale_after)
+            timeline = _Timeline(tmp, scope, settings)
             try:
                 problems, ok, missed = _scan(study, settings, last, timeline)
             except OSError:
@@ -478,6 +478,8 @@ def seal_study(root: Path, settings: StudySettings, out: Path) -> Seal:
                 "facts": {"clamped": timeline.clamped, "revisions": len(timeline.revised)},
                 "excluded": timeline.excluded,
             }
+            for n in timeline.projects.values():
+                _write_private(tmp / f"project-{n}" / "held-outcomes.json", _canonical(timeline.ledger(n)))
         _write_private(tmp / "seal.json", _canonical(body))
         os.rename(tmp, out)
     except BaseException as failure:
@@ -592,11 +594,13 @@ def _read_fact(read: _Read) -> object:
 
 
 class _Timeline:
-    def __init__(self, out: Path, scope: list[str], resolution: int, stale_after: float) -> None:
+    def __init__(self, out: Path, scope: list[str], settings: StudySettings) -> None:
         self.out = out
         self.projects = {project: n for n, project in enumerate(sorted(scope), 1)}
-        self.resolution = resolution
-        self.stale_after = stale_after
+        self.resolution = settings.resolution_seconds
+        self.stale_after = settings.stale_after
+        self.start = settings.window_start
+        self.cadence = settings.cadence_seconds
         self.previous = -math.inf
         self.roster: dict[tuple[str, str], dict[str, object]] = {}
         self.prs: dict[tuple[str, str], int] = {}
@@ -607,6 +611,8 @@ class _Timeline:
         self.unclamped: dict[tuple[str, str], dict[str, Observation]] = {}
         self.clamped = 0
         self.excluded = {"unidentified": 0, "unknown-role": 0}
+        self.last_lanes: dict[tuple[str, str], list[dict]] = {}
+        self.final: set[tuple[str, str]] = set()
         try:
             for n in self.projects.values():
                 _private_dir(out / f"project-{n}")
@@ -749,6 +755,59 @@ class _Timeline:
     def _quantize(self, t: float) -> float:
         return float(math.ceil(t / self.resolution) * self.resolution)
 
+    def hold(self, projects: dict[str, list[dict]]) -> None:
+        held = {
+            (project, entry["attempt"]): entry["lanes"] for project, entries in projects.items() for entry in entries
+        }
+        self.final = held.keys() & self.roster.keys()
+        self.last_lanes.update((key, held[key]) for key in self.final)
+
+    def ledger(self, project: int) -> list[dict[str, object]]:
+        rows = []
+        for key, entry in sorted(self.roster.items(), key=lambda item: int(item[1]["ordinal"][1:])):
+            if entry["project"] != project:
+                continue
+            ordinal = entry["ordinal"]
+            first_at = self.start + entry["first_slot"] * self.cadence
+            held = _outcome(self.last_lanes[key], key in self.final, first_at, self._quantize)
+            rows.append({
+                "attempt": asdict(Attempt(ordinal, ordinal, entry["number"], entry["runner"])),
+                "pr": f"pr{entry['pr'] or 0}", "kind": held.kind,
+                "launched_at": held.launched_at, "ended_at": held.ended_at,
+            })
+        return rows
+
+
+_OPEN = frozenset({"launching", "running"})
+_INVOKED = frozenset({"running", "reported", "timed-out"})
+_WORST = ("launching", "running", "timed-out", "gap", "dropped", "cancelled", "reported")
+_FINISHED: dict[str, OutcomeKind] = {"reported": "pass", "timed-out": "timeout", "cancelled": "cancelled"}
+
+
+def _outcome(lanes: list[dict], present: bool, first_at: float, quantize: Callable[[float], float]) -> HeldOutcome:
+    states = {lane["state"] for lane in lanes}
+    launches = [lane["launch_called_at"] for lane in lanes if lane["launch_called_at"] is not None] or [
+        lane["started_at"] for lane in lanes if lane["state"] in _INVOKED and lane["started_at"] is not None
+    ]
+    launched = quantize(min(launches)) if launches else None
+    if "unrecognized" in states or any(lane["lifecycle_unreadable"] for lane in lanes) or (
+        launched is None and states & _INVOKED
+    ):
+        return HeldOutcome("incomplete", first_at if launched is None else launched)
+    if launched is None:
+        refused = states & {"gap", "dropped"} or any(
+            lane["reason_class"] in ("brief-refused", "launch-failed") for lane in lanes
+        )
+        return HeldOutcome("launch-refused" if refused else "never-launched")
+    worst = min(states, key=_WORST.index)
+    if worst in _OPEN:
+        return HeldOutcome("active" if present else "incomplete", launched)
+    finished = [lane["finished_at"] for lane in lanes]
+    ended = None if worst not in _FINISHED or None in finished else quantize(max(finished))
+    if ended is None or ended < launched:
+        return HeldOutcome("incomplete", launched)
+    return HeldOutcome(_FINISHED[worst], launched, ended)
+
 
 def _scan(
     study: Study, settings: StudySettings, last: int, timeline: _Timeline,
@@ -807,6 +866,7 @@ def _scan(
             problems.append(("interrupted", slot))
             continue
         ok.append(slot)
+        timeline.hold(held["projects"])
         for project, entries in held["projects"].items():
             for entry in entries:
                 span = _span(entry["lanes"])

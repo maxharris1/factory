@@ -42,7 +42,7 @@ from lib.qa_lane_progress import (
     observe,
 )
 from lib.qa_stage_budget import Stratum, parse_policy
-from lib.qa_stage_replay import ReplaySpec, load_snapshots, replay
+from lib.qa_stage_replay import HeldOutcome, OutcomeKind, ReplaySpec, load_outcomes, load_snapshots, replay
 from lib.qa_stage_series import (
     MAX_CONFLICTS_PER_SLOT,
     MAX_SLOTS,
@@ -1275,7 +1275,7 @@ def assert_sealed(out, ok, missed):
     assert body["slots"] == {"expected": 5, "ok": ok, "missed": missed}
     assert sorted(p.name for p in out.iterdir()) == ["project-1", "project-2", "seal.json"]
     for project in ("project-1", "project-2"):
-        assert [p.name for p in (out / project).iterdir()] == ["snapshots"]
+        assert sorted(p.name for p in (out / project).iterdir()) == ["held-outcomes.json", "snapshots"]
         assert sorted(p.name for p in (out / project / "snapshots").iterdir()) == sorted(f"{n}.json" for n in ok)
 
 
@@ -1891,12 +1891,12 @@ SEALED_KEYS = frozenset({
     "expected", "ok", "missed", "clamped", "revisions", "unidentified", "unknown-role",
     "ordinal", "project", "pr", "runner", "role", "number", "stratum", "first_slot",
     "at", "attempt", "lane_id", "run_id", "seen_at", "worker_seen_at", "produced_at", "fact",
-    "provider", "stop", "launch_failure", "read", "listed", "fetch_failed",
+    "provider", "stop", "launch_failure", "read", "listed", "fetch_failed", "kind", "launched_at", "ended_at",
 })
 SEALED_TOKENS = frozenset({
     "claude-cloud", "heartbeat", "observer-unavailable", "poll-missed", "sealed", "failed", SEAL.spec.digest,
     *get_args(LaneKind), *get_args(Stratum), *get_args(SealReason), *(m.name for m in Milestone),
-    *PROVIDER_STATES, *STOP_REPLY_CLASSES, *(c.value for c in LaunchFailureClass),
+    *PROVIDER_STATES, *STOP_REPLY_CLASSES, *(c.value for c in LaunchFailureClass), *get_args(OutcomeKind),
 })
 CANARY_A1 = Attempt("cnrylaneq7", "cnryrunq7", 1, "claude-cloud")
 CANARY_A2 = Attempt("cnrylaneq7", "cnryrunq7", 2, "claude-cloud")
@@ -1980,7 +1980,7 @@ def test_sealed_files_are_owner_only_and_carry_only_ordinals(tmp_path, umask, mo
         )]
         for path in every_path(out)[1:]:
             relative = path.relative_to(out)
-            assert re.fullmatch(r"seal\.json|project-[1-9][0-9]*|snapshots|(0|[1-9][0-9]*)\.json", path.name)
+            assert re.fullmatch(r"seal\.json|project-[1-9][0-9]*|snapshots|held-outcomes\.json|(0|[1-9][0-9]*)\.json", path.name)
             assert path.lstat().st_mode & 0o7777 == (0o700 if path.is_dir() else 0o600)
             text = str(relative) + ("" if path.is_dir() else path.read_bytes().decode())
             assert not [word for word in words if word in text.casefold()], relative
@@ -1990,7 +1990,7 @@ def test_sealed_files_are_owner_only_and_carry_only_ordinals(tmp_path, umask, mo
                 if kind == "key":
                     assert leaf in SEALED_KEYS, (relative, leaf)
                 elif isinstance(leaf, str):
-                    assert leaf in SEALED_TOKENS or re.fullmatch(r"a[1-9][0-9]*", leaf), (relative, leaf)
+                    assert leaf in SEALED_TOKENS or re.fullmatch(r"a[1-9][0-9]*|pr(0|[1-9][0-9]*)", leaf), (relative, leaf)
                 else:
                     assert leaf is None or type(leaf) in (int, bool) or (
                         type(leaf) is float and math.isfinite(leaf)
@@ -2111,3 +2111,97 @@ def test_seal_keeps_a_gap_reported_on_time(tmp_path):
     out = tmp_path / "out"
     assert seal_study(root, settings, out) == Seal("sealed")
     assert all(verdict != "warned" for found in sealed_verdicts(out, settings) for verdict in found)
+
+
+def held_lane(state, *, launch=None, lane_id="lid-a", run_id="run-1", **fields):
+    row = lane(lane_id, run_id=run_id, state=state, **fields)
+    return row if launch is None else {**row, "launch_called_at": T0 + launch}
+
+
+def outcome(kind, launched=None, ended=None, *, ordinal="a1"):
+    return {
+        "attempt": {"lane_id": ordinal, "run_id": ordinal, "attempt": 1, "runner": "claude-cloud"}, "pr": "pr1",
+        "kind": kind, "launched_at": None if launched is None else T0 + launched,
+        "ended_at": None if ended is None else T0 + ended,
+    }
+
+
+LIFECYCLE_KEYS = {
+    "kind", "launched_at", "ended_at", "state", "started_at", "finished_at", "launch_called_at", "reason_class",
+    "lifecycle_unreadable",
+}
+
+
+@pytest.mark.parametrize(("lanes", "absent", "rows"), [
+    ([held_lane("running")], False, [outcome("active", 0)]),
+    ([held_lane("running")], True, [outcome("incomplete", 0)]),
+    ([held_lane("launching", launch=0)], False, [outcome("active", 0)]),
+    ([held_lane("launching")], False, [outcome("never-launched")]),
+    ([held_lane("reported", finished=100)], False, [outcome("pass", 0, 120)]),
+    ([held_lane("reported")], False, [outcome("incomplete", 0)]),
+    ([held_lane("timed-out", finished=200)], False, [outcome("timeout", 0, 210)]),
+    ([held_lane("cancelled", launch=0, finished=60)], False, [outcome("cancelled", 0, 60)]),
+    ([held_lane("dropped", launch=0)], False, [outcome("incomplete", 0)]),
+    ([held_lane("gap", launch=0)], False, [outcome("incomplete", 0)]),
+    ([held_lane("dropped")], False, [outcome("launch-refused")]),
+    ([held_lane("gap")], False, [outcome("launch-refused")]),
+    ([held_lane("lost", started=30)], False, [outcome("incomplete", 60)]),
+    ([held_lane("launching", reason="launch-failed: no reply")], False, [outcome("launch-refused")]),
+    ([held_lane("cancelled", reason=BRIEF_REFUSED)], False, [outcome("launch-refused")]),
+    ([held_lane("cancelled", reason="operator")], False, [outcome("never-launched")]),
+    ([held_lane("cancelled")], False, [outcome("never-launched")]),
+    ([{**held_lane("launching", started=30), "lifecycle_unreadable": True}], False, [outcome("incomplete", 60)]),
+    ([held_lane("reported", finished=100), held_lane("timed-out", finished=200)], False,
+     [outcome("timeout", 0, 210)]),
+    ([held_lane("running"), held_lane("reported", finished=100)], False, [outcome("active", 0)]),
+    ([held_lane("reported", finished=60), held_lane("cancelled", finished=150)], False,
+     [outcome("cancelled", 0, 150)]),
+    ([held_lane("reported", launch=-90, started=-120, finished=100)], False, [outcome("pass", -90, 120)]),
+    ([held_lane("reported", launch=10, finished=100)], False, [outcome("pass", 30, 120)]),
+    ([held_lane("reported", launch=100, finished=50)], False, [outcome("incomplete", 120)]),
+    ([
+        held_lane("reported", finished=100),
+        held_lane("timed-out", lane_id="lid-b", run_id="run-2", started=60, finished=200),
+        held_lane("launching", lane_id="lid-c", run_id="run-3", started=120),
+    ], False, [outcome("pass", 0, 120), outcome("timeout", 60, 210, ordinal="a2"),
+               outcome("never-launched", ordinal="a3")]),
+], ids=[
+    "running-present", "running-absent", "launching-called", "launching-uncalled", "reported", "reported-unfinished",
+    "timed-out", "cancelled", "dropped-launched", "gap-launched", "dropped-unlaunched", "gap-unlaunched",
+    "unrecognized", "launch-failed", "brief-refused", "other-reason", "no-reason", "unreadable",
+    "reported-and-timed-out", "running-and-reported", "reported-and-cancelled", "carry-in", "sub-resolution",
+    "finish-before-launch", "roster-order",
+])
+def test_ledger_maps_each_held_lifecycle_to_one_outcome(tmp_path, monkeypatch, lanes, absent, rows):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    root = exported(tmp_path, ["ok"] * 4, lanes)
+    assert export_slot(root, 4, "ok", [] if absent else lanes).status == "ok"
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    ledgers = {}
+    for n in (1, 2):
+        project = out / f"project-{n}"
+        assert sorted(p.name for p in project.iterdir()) == ["held-outcomes.json", "snapshots"]
+        ledgers[n] = json.loads((project / "held-outcomes.json").read_bytes())
+        documents = [json.loads((project / "snapshots" / f"{slot}.json").read_bytes()) for slot in range(5)]
+        loaded = load_outcomes(ledgers[n], "p")
+        assert {key.attempt for key in loaded.outcomes} == set(load_snapshots(documents, "p").roles)
+        assert not {leaf for kind, leaf in leaves(documents) if kind == "key"} & LIFECYCLE_KEYS
+    assert ledgers == {1: rows, 2: []}
+
+
+def test_failed_seal_writes_no_ledger(tmp_path):
+    root = exported(tmp_path, ["ok", "ok", "ok", "ok", "missed"], [held_lane("reported", finished=100)])
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("failed", "decisive-miss", 4)
+
+    assert_seal(out, failed_bytes("decisive-miss", 4))
+
+
+def test_outcome_of_an_invoked_lane_without_a_readable_launch_is_incomplete_at_first_sight():
+    lanes = [series._lifecycle({"state": "running", "started_at": "unparseable"})]
+
+    assert series._outcome(lanes, True, T0 + 60, float) == HeldOutcome("incomplete", T0 + 60)
