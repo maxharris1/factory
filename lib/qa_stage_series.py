@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 
 from lib.brief.qa import LaneKind
 from lib.dispatch.schema import QA_LANE_STATES
@@ -35,7 +35,7 @@ from lib.qa_lane_progress import (
 )
 from lib.qa_stage_budget import BudgetPolicy, stratum_of
 from lib.qa_stage_clock import Observation, StageKey, _holes, replay, stage_clock
-from lib.qa_stage_replay import HeldOutcome, OutcomeKind, ReplaySpec, _observation
+from lib.qa_stage_replay import _CENSORED, HeldOutcome, OutcomeKind, ReplaySpec, _observation
 from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
 MAX_SLOTS = 50_000
@@ -262,11 +262,17 @@ def export_tick(
     if sum(map(len, groups.values())) > MAX_ATTEMPTS_PER_TICK:
         return _commit(study, Tick(slot, "missed", "over-cap"), tick)
     recorder = ProgressRecorder(progress)
+    owners: dict[Attempt, set[str]] = {}
+    for slug, project_groups in groups.items():
+        for group in project_groups:
+            if (attempt := _identify(group, slug)[0]) is not None:
+                owners.setdefault(attempt, set()).add(slug)
+    shared = {attempt for attempt, slugs in owners.items() if len(slugs) > 1}
     held = {**tick, "projects": {}}
     tick["projects"] = {}
     for slug, project_groups in groups.items():
         project = pseudonym(study.key, "project", slug.casefold())
-        pairs = _rows(study.key, recorder, slug, project_groups, at)
+        pairs = _rows(study.key, recorder, slug, project_groups, at, shared)
         tick["projects"][project] = [row for row, _ in pairs]
         held["projects"][project] = [entry for _, entry in pairs]
     return _commit(study, Tick(slot, "ok"), tick, held)
@@ -300,20 +306,28 @@ def _ended_before(lane: dict, window_start: float) -> bool:
     return finished is not None and finished < window_start and lane.get("lifecycle_unreadable") is not True
 
 
+def _identify(group: list[dict], slug: str) -> tuple[Attempt | None, set[object], list]:
+    hashable = [lane if isinstance(lane.get("kind"), str) else {**lane, "kind": None} for lane in group]
+    return _attempts(hashable, slug)[0]
+
+
 def _rows(
-    key: bytes, recorder: ProgressRecorder, slug: str, groups: list[list[dict]], at: float,
+    key: bytes, recorder: ProgressRecorder, slug: str, groups: list[list[dict]], at: float, shared: set[Attempt],
 ) -> list[tuple[dict, dict]]:
+    """Bind each group to its recorder files unless another project has the same identity: the path has no project."""
     rows = []
     for group in groups:
-        hashable = [lane if isinstance(lane.get("kind"), str) else {**lane, "kind": None} for lane in group]
-        attempt, roles, lifecycle = _attempts(hashable, slug)[0]
+        attempt, roles, lifecycle = _identify(group, slug)
         try:
             if attempt is not None:
                 recorder.path_for(attempt)
         except ValueError:
             bound = WatchInput(None, None, "incompatible-input", "lane-identity-unreadable")
         else:
-            bound = _bind(recorder, attempt, roles, lifecycle, at)
+            role = next(iter(roles)) if len(roles) == 1 else None
+            bound = _bind(recorder, attempt, roles, lifecycle, at) if attempt not in shared else WatchInput(
+                attempt, role if isinstance(role, str) else None, "incompatible-input", "lane-identity-conflict",
+            )
         row = _row(key, slug, group, bound)
         held = {"attempt": row["attempt"], "lanes": sorted((_lifecycle(lane) for lane in group), key=_canonical)}
         rows.append((row, held))
@@ -328,6 +342,9 @@ def _row(key: bytes, slug: str, group: list[dict], bound: WatchInput) -> dict[st
     return {
         "attempt": None if attempt is None else pseudonym(
             key, "attempt", project, attempt.lane_id, attempt.run_id, str(attempt.attempt), attempt.runner,
+        ),
+        "recorder": None if attempt is None else pseudonym(
+            key, "recorder", attempt.lane_id, attempt.run_id, str(attempt.attempt), attempt.runner,
         ),
         "pr": pseudonym(key, "pr", project, pr[1]) if pr and pr[0] in (int, str) and pr[1] else None,
         "runner": None if attempt is None else attempt.runner if _RUNNER.fullmatch(attempt.runner) else "other",
@@ -477,6 +494,7 @@ def seal_study(root: Path, settings: StudySettings, out: Path) -> Seal:
                 "attempts": list(timeline.roster.values()),
                 "facts": {"clamped": timeline.clamped, "revisions": len(timeline.revised)},
                 "excluded": timeline.excluded,
+                "census": timeline.census(),
             }
             for n in timeline.projects.values():
                 _write_private(tmp / f"project-{n}" / "held-outcomes.json", _canonical(timeline.ledger(n)))
@@ -567,11 +585,9 @@ def _reads(record: ObservationRecord, after: float) -> dict[float, tuple[_Read, 
     spacing replace evicted quiet intervals; the worker never made them. They fall only after `after`, so they are
     never late facts.
     """
-    if "unknown:not-recorded" in (record.first_gap_at, record.first_read_at, record.quiet):
+    if not _rebuildable(record):
         return {}
     holes = _holes(record)
-    if holes is None:
-        return {}
     reads: dict[float, tuple[_Read, bool]] = {}
     if (floor := record.quiet_floor) > 0:
         for start, end in holes:
@@ -585,6 +601,12 @@ def _reads(record: ObservationRecord, after: float) -> dict[float, tuple[_Read, 
     reads.update(dict.fromkeys(healthy, (_HEALTHY, True)))
     reads.update((gap.opened_at, (_FAILING[gap.cause], True)) for gap in record.gaps)
     return reads
+
+
+def _rebuildable(record: ObservationRecord) -> bool:
+    return "unknown:not-recorded" not in (record.first_gap_at, record.first_read_at, record.quiet) and (
+        _holes(record) is not None
+    )
 
 
 def _read_fact(read: _Read) -> object:
@@ -613,6 +635,13 @@ class _Timeline:
         self.excluded = {"unidentified": 0, "unknown-role": 0}
         self.last_lanes: dict[tuple[str, str], list[dict]] = {}
         self.final: set[tuple[str, str]] = set()
+        self.evidence: dict[tuple[str, str], _Evidence] = {}
+        self.polls: list[float] = []
+        self.unknown_role: set[tuple[str, str | None]] = set()
+        self.unidentified = 0
+        self.unread: set[tuple[str, str]] = set()
+        self.recorders: dict[str, str] = {}
+        self.contested: set[str] = set()
         try:
             for n in self.projects.values():
                 _private_dir(out / f"project-{n}")
@@ -625,18 +654,35 @@ class _Timeline:
         parsed = {project: [_parse_row(row) for row in rows] for project, rows in projects.items()}
         documents = {}
         faithful = True
+        self.polls.append(at)
+        unidentified = 0
         for project, n in self.projects.items():
             listed = []
             present = set()
-            for row in parsed[project]:
+            for raw, row in zip(projects[project], parsed[project]):
                 if isinstance(row, str):
                     self.excluded[row] += 1
+                    if row == "unknown-role":
+                        self.unknown_role.add((project, raw["attempt"]))
+                    else:
+                        unidentified += 1
                     continue
                 key = (project, row.attempt)
                 present.add(key)
+                recorder = raw.get("recorder")
+                if not isinstance(recorder, str):
+                    raise _Malformed
+                if raw["input_reason"] == "lane-identity-conflict" or self.recorders.setdefault(
+                    recorder, project,
+                ) != project:
+                    self.contested.add(recorder)
+                if recorder in self.contested:  # The recorder path has no project, so no later read proves ownership.
+                    row = replace(row, progress=None, record=None)
                 first = key not in self.roster
                 if first:
                     self._enroll(key, n, row, slot)
+                if row.record is None or not _rebuildable(row.record):
+                    self.unread.add(key)
                 facts = [] if row.progress is None else self._facts(key, row.progress, at)
                 true = list(facts)
                 if row.record is not None:
@@ -659,6 +705,7 @@ class _Timeline:
                 if key[0] == project and key not in present:
                     faithful &= self._faithful(None, emitted.values(), (), at)
             documents[n] = {"at": at, "attempts": [item for _, item in sorted(listed, key=lambda pair: pair[0])]}
+        self.unidentified = max(self.unidentified, unidentified)
         self.previous = at
         try:
             for n, document in documents.items():
@@ -760,22 +807,64 @@ class _Timeline:
             (project, entry["attempt"]): entry["lanes"] for project, entries in projects.items() for entry in entries
         }
         self.final = held.keys() & self.roster.keys()
-        self.last_lanes.update((key, held[key]) for key in self.final)
+        for key in self.final:
+            self.last_lanes[key] = held[key]
+            self.evidence[key] = _evidence(held[key], self.evidence.get(key, _NO_EVIDENCE))
+
+    def _outcomes(self) -> dict[tuple[str, str], HeldOutcome]:
+        return {
+            key: _outcome(
+                self.last_lanes[key], key in self.final, self.start + entry["first_slot"] * self.cadence,
+                self._quantize, self.evidence[key],
+            )
+            for key, entry in self.roster.items()
+        }
 
     def ledger(self, project: int) -> list[dict[str, object]]:
+        outcomes = self._outcomes()
         rows = []
         for key, entry in sorted(self.roster.items(), key=lambda item: int(item[1]["ordinal"][1:])):
             if entry["project"] != project:
                 continue
             ordinal = entry["ordinal"]
-            first_at = self.start + entry["first_slot"] * self.cadence
-            held = _outcome(self.last_lanes[key], key in self.final, first_at, self._quantize)
+            held = outcomes[key]
             rows.append({
                 "attempt": asdict(Attempt(ordinal, ordinal, entry["number"], entry["runner"])),
                 "pr": f"pr{entry['pr'] or 0}", "kind": held.kind,
                 "launched_at": held.launched_at, "ended_at": held.ended_at,
             })
         return rows
+
+    def census(self) -> dict[str, dict[str, int]]:
+        """Count roster attempts by launch, censoring and what the source left unknown, never by scored outcome."""
+        launched = dict.fromkeys(
+            ("total", "carry-in", "in-window", "retry", "base-check", "cancelled", "censored", "short"), 0,
+        )
+        unlaunched = {"launch-refused": 0, "never-launched": 0}
+        lifecycle = 0
+        for key, held in self._outcomes().items():
+            evidence = self.evidence[key]
+            lifecycle += _unreadable(self.last_lanes[key], evidence)
+            if held.kind in unlaunched:
+                unlaunched[held.kind] += 1
+                continue
+            entry = self.roster[key]
+            raw = _launch(evidence)
+            carried = raw is not None and raw < self.start
+            launched["total"] += 1
+            launched["carry-in"] += carried
+            launched["in-window"] += not carried
+            launched["retry"] += entry["number"] > 1
+            launched["base-check"] += entry["role"] == "base-check"
+            launched["cancelled"] += held.kind == "cancelled"
+            launched["censored"] += held.kind in _CENSORED
+            launched["short"] += not any(held.active_at(at) for at in self.polls)
+        return {
+            "launched": launched,
+            "no-launch": unlaunched,
+            "unscored": {"unknown-role": len(self.unknown_role), "unidentified": self.unidentified},
+            "unknown": {"reads": len(self.unread), "lifecycle": lifecycle},
+        }
 
 
 _OPEN = frozenset({"launching", "running"})
@@ -784,22 +873,75 @@ _WORST = ("launching", "running", "timed-out", "gap", "dropped", "cancelled", "r
 _FINISHED: dict[str, OutcomeKind] = {"reported": "pass", "timed-out": "timeout", "cancelled": "cancelled"}
 
 
-def _outcome(lanes: list[dict], present: bool, first_at: float, quantize: Callable[[float], float]) -> HeldOutcome:
+class _Evidence(NamedTuple):
+    called: float | None
+    provisional: float | None
+    started: float | None
+    untimed: bool
+
+
+_NO_EVIDENCE = _Evidence(None, None, None, False)
+_REFUSED = ("brief-refused", "launch-failed")
+
+
+def _evidence(lanes: list[dict], earlier: _Evidence = _NO_EVIDENCE) -> _Evidence:
+    """Fold one held slot's invocation evidence into every earlier slot's: earliest launch call, earliest call seen
+    only while launching, earliest invoked start, and whether an invoked lane showed neither. A later slot's lanes
+    never erase an earlier invocation, but a confirmed refusal discards the call the worker stamps before launching
+    and clears on refusal."""
+    calls = [(lane["state"] == "launching", lane["launch_called_at"]) for lane in lanes]
+    called = [t for launching, t in calls if t is not None and not launching]
+    provisional = [t for launching, t in calls if t is not None and launching]
+    started = [lane["started_at"] for lane in lanes if lane["state"] in _INVOKED and lane["started_at"] is not None]
+    return _Evidence(
+        _earliest(called, earlier.called),
+        None if _refuses(lanes) else _earliest(provisional, earlier.provisional),
+        _earliest(started, earlier.started),
+        any(map(_untimed, lanes)) or earlier.untimed,
+    )
+
+
+def _refuses(lanes: list[dict]) -> bool:
+    return all(lane["launch_called_at"] is None and lane["state"] not in _INVOKED for lane in lanes) and any(
+        lane["state"] in ("gap", "dropped") or lane["reason_class"] in _REFUSED for lane in lanes
+    )
+
+
+def _untimed(lane: dict) -> bool:
+    return lane["state"] in _INVOKED and lane["launch_called_at"] is None and lane["started_at"] is None
+
+
+def _earliest(times: list[float], earlier: float | None) -> float | None:
+    return min(times if earlier is None else [*times, earlier], default=None)
+
+
+def _launch(evidence: _Evidence) -> float | None:
+    calls = [t for t in (evidence.called, evidence.provisional) if t is not None]
+    return min(calls) if calls else evidence.started
+
+
+def _unreadable(lanes: list[dict], evidence: _Evidence) -> bool:
+    return evidence.untimed and _launch(evidence) is None or any(
+        lane["state"] == "unrecognized" or lane["lifecycle_unreadable"] or _untimed(lane) for lane in lanes
+    )
+
+
+def _outcome(
+    lanes: list[dict], present: bool, first_at: float, quantize: Callable[[float], float],
+    evidence: _Evidence | None = None,
+) -> HeldOutcome:
     states = {lane["state"] for lane in lanes}
-    launches = [lane["launch_called_at"] for lane in lanes if lane["launch_called_at"] is not None] or [
-        lane["started_at"] for lane in lanes if lane["state"] in _INVOKED and lane["started_at"] is not None
-    ]
-    launched = quantize(min(launches)) if launches else None
-    if "unrecognized" in states or any(
-        lane["lifecycle_unreadable"]
-        or lane["state"] in _INVOKED and lane["launch_called_at"] is None and lane["started_at"] is None
-        for lane in lanes
-    ):
+    evidence = _evidence(lanes) if evidence is None else evidence
+    raw = _launch(evidence)
+    launched = None if raw is None else quantize(raw)
+    if _unreadable(lanes, evidence):
+        if launched is None and not evidence.untimed and "unrecognized" not in states and any(
+            lane["reason_class"] in _REFUSED for lane in lanes
+        ):
+            return HeldOutcome("launch-refused")
         return HeldOutcome("incomplete", first_at if launched is None else launched)
     if launched is None:
-        refused = states & {"gap", "dropped"} or any(
-            lane["reason_class"] in ("brief-refused", "launch-failed") for lane in lanes
-        )
+        refused = states & {"gap", "dropped"} or any(lane["reason_class"] in _REFUSED for lane in lanes)
         return HeldOutcome("launch-refused" if refused else "never-launched")
     worst = min(states, key=_WORST.index)
     if worst in _OPEN:
