@@ -1401,6 +1401,12 @@ TIMELINE_STEPS = [
     [(A1, LATE, {"provider": ProviderState("finished", T0 + 200), "heartbeat_at": T0 + 240})],
 ]
 
+TIMELINE_KEY = [
+    (("project", PROJECT.casefold()), ("project", OTHER.casefold())),
+    (("attempt", PROJECT.casefold(), "lid-a", "run-1", "1", "claude-cloud"),
+     ("attempt", PROJECT.casefold(), "lid-a", "run-2", "2", "codex-cloud")),
+]
+
 
 def ordered_key(*, before):
     return next(key for key in (bytes([n]) * 32 for n in range(256)) if all(
@@ -1408,25 +1414,20 @@ def ordered_key(*, before):
     ))
 
 
-def series_study(tmp_path, steps, lanes):
+def series_study(tmp_path, steps, lanes, settings=SEAL):
     root = tmp_path / "study"
-    init_study(root, SEAL)
+    init_study(root, settings)
     progress = tmp_path / "progress"
     progress.mkdir()
     for slot, writes in enumerate(steps):
         for attempt, milestones, fields in writes:
             write_attempt(progress, attempt, milestones, **fields)
-        assert export_slot(root, slot, "ok", lanes).status == "ok"
+        assert export_slot(root, slot, "ok", lanes, settings=settings).status == "ok"
     return root
 
 
 def test_sealed_timeline_keeps_ordinals_and_separates_worker_producer_and_availability_times(tmp_path, monkeypatch):
-    key = ordered_key(before=[
-        (("project", PROJECT.casefold()), ("project", OTHER.casefold())),
-        (("attempt", PROJECT.casefold(), "lid-a", "run-1", "1", "claude-cloud"),
-         ("attempt", PROJECT.casefold(), "lid-a", "run-2", "2", "codex-cloud")),
-    ])
-    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: key)
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY))
     root = series_study(tmp_path, TIMELINE_STEPS, TIMELINE_LANES)
     out = tmp_path / "out"
 
@@ -1538,6 +1539,89 @@ def test_sealed_timeline_keeps_ordinals_and_separates_worker_producer_and_availa
             ],
             "project-2": [("project-2", "a3", 90, M.RUNNER_ACCEPTED, None)],
         }[project]
+
+
+REVISE = [
+    (A1, [ACCEPTED, (10, M.CHECKOUT_STARTED)],
+     {"provider": ProviderState("running", T0 + 100), "heartbeat_at": T0 + 110}),
+    (A2, [], {"launch_failure": LaunchFailureClass.NO_REPLY, "stop": StopReply("refused", T0 + 60)}),
+]
+
+
+def test_sealed_prefix_is_byte_identical_when_later_ticks_exist_or_revise(tmp_path, monkeypatch):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY))
+    studies = {
+        "full": (TIMELINE_STEPS, SEAL),
+        "short": (TIMELINE_STEPS[:3], dataclasses.replace(SEAL, window_stop=T0 + 120)),
+        "revised": (TIMELINE_STEPS[:3] + [REVISE, REVISE], SEAL),
+    }
+    seals = {}
+    for name, (steps, settings) in studies.items():
+        (tmp_path / name).mkdir()
+        root = series_study(tmp_path / name, steps, TIMELINE_LANES, settings)
+        out = tmp_path / name / "out"
+        assert seal_study(root, settings, out) == Seal("sealed")
+        seals[name] = (out, json.loads((out / "seal.json").read_bytes()))
+
+    for project in ("project-1", "project-2"):
+        prefixes = {
+            name: [(out / project / "snapshots" / f"{slot}.json").read_bytes() for slot in range(3)]
+            for name, (out, _) in seals.items()
+        }
+        assert prefixes["short"] == prefixes["full"] == prefixes["revised"]
+    rosters = [body["attempts"] for _, body in seals.values()]
+    assert rosters[0] == rosters[1] == rosters[2]
+    revised_out, revised = seals["revised"]
+    assert revised["facts"] == {"clamped": 0, "revisions": 2}
+    for project in ("project-1", "project-2"):
+        assert [(revised_out / project / "snapshots" / f"{slot}.json").read_bytes() for slot in (3, 4)] == [
+            series._canonical({"at": T0 + 60 * slot, "attempts": []}) for slot in (3, 4)
+        ]
+
+
+def test_sealed_snapshots_carry_only_ordinal_identities_fact_times_and_roster_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY))
+    root = series_study(tmp_path, TIMELINE_STEPS, TIMELINE_LANES)
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    assert_sealed(out, [0, 1, 2, 3, 4], [])
+    roster = json.loads((out / "seal.json").read_bytes())["attempts"]
+    assert [entry["ordinal"] for entry in roster] == [f"a{n}" for n in range(1, len(roster) + 1)]
+    for entry in roster:
+        assert entry.keys() == {"ordinal", "project", "pr", "runner", "role", "number", "stratum", "first_slot"}
+    by_ordinal = {entry["ordinal"]: entry for entry in roster}
+    listed = set()
+    for project in ("project-1", "project-2"):
+        for slot in range(5):
+            document = json.loads((out / project / "snapshots" / f"{slot}.json").read_bytes())
+            assert document.keys() == {"at", "attempts"}
+            for item in document["attempts"]:
+                assert item.keys() == {"attempt", "role", "facts"}
+                identity = item["attempt"]
+                assert identity.keys() == {"lane_id", "run_id", "attempt", "runner"}
+                assert identity["lane_id"] == identity["run_id"]
+                assert re.fullmatch(r"a[1-9][0-9]*", identity["lane_id"])
+                entry = by_ordinal[identity["lane_id"]]
+                assert (identity["attempt"], identity["runner"], item["role"], f"project-{entry['project']}") == (
+                    entry["number"], entry["runner"], entry["role"], project,
+                )
+                listed.add(identity["lane_id"])
+                for fact in item["facts"]:
+                    assert fact.keys() == {"seen_at", "worker_seen_at", "produced_at", "fact"}
+    assert listed == set(by_ordinal)
+
+    pseudonyms = set()
+    for path in (root / "ticks").glob("*.json"):
+        for project, rows in json.loads(path.read_bytes())["projects"].items():
+            pseudonyms.add(project)
+            pseudonyms.update(row[name] for row in rows for name in ("attempt", "pr") if row[name] is not None)
+    assert pseudonyms
+    for path in every_path(out):
+        if path.is_file():
+            body = path.read_text(encoding="utf-8")
+            assert not [token for token in pseudonyms if token in body]
 
 
 def test_seal_output_is_owner_only_and_carries_only_tokens_digest_slots_and_counts(tmp_path, umask, monkeypatch):
