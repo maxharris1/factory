@@ -250,6 +250,7 @@ def _capture_error(call: Callable[[], object]) -> LaunchError:
 
 
 def test_failed_call_leaks_no_key_or_authorization_header(
+    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -270,7 +271,7 @@ def test_failed_call_leaks_no_key_or_authorization_header(
         primary.queue_redirect(302, f"{redirect_target.base_url}/steal")
         primary.queue_redirect(307, f"{redirect_target.base_url}/steal-307")
 
-        runner = _make_runner(primary.base_url, env={DEFAULT_KEY_ENV: sentinel})
+        runner = _make_runner(primary.base_url, env={DEFAULT_KEY_ENV: sentinel}, work_root=tmp_path)
         closed_runner = _make_runner(_closed_local_base_url(), env={DEFAULT_KEY_ENV: sentinel})
 
         primary.queue_response(
@@ -278,6 +279,10 @@ def test_failed_call_leaks_no_key_or_authorization_header(
             {"code": "unauthorized", "message": f"Rejected Authorization: Bearer {sentinel}"},
         )
         primary.queue_redirect(302, f"{redirect_target.base_url}/steal-activity")
+        primary.queue_response(
+            400,
+            {"error": {"code": "usage_limit_exceeded", "message": f"Rejected Authorization: Bearer {sentinel}"}},
+        )
 
         scenarios: list[tuple[Callable[[], object], type[LaunchError]]] = [
             (runner.ping, LaunchFailed),
@@ -289,6 +294,7 @@ def test_failed_call_leaks_no_key_or_authorization_header(
             (closed_runner.ping, RunnerOutage),
             (lambda: runner.activity("bc-1"), LaunchFailed),
             (lambda: runner.activity("bc-1"), LaunchFailed),
+            (lambda: runner.launch(_lane()), UsageLimit),
         ]
 
         for call, expected_exc in scenarios:
@@ -307,7 +313,7 @@ def test_failed_call_leaks_no_key_or_authorization_header(
                 assert sentinel not in surface
                 assert "authorization" not in surface.lower()
 
-        assert len(primary.requests) == 8
+        assert len(primary.requests) == 9
         for recorded in primary.requests:
             assert recorded.header("Authorization") == f"Bearer {sentinel}"
         assert redirect_target.requests == []
@@ -369,6 +375,75 @@ def _lane(**overrides: Any) -> Lane:
 
 def _launch_posts(fake: CursorApiFake) -> list[Any]:
     return [r for r in fake.requests if r.method == "POST" and r.path == "/v1/agents"]
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested"])
+@pytest.mark.parametrize(
+    "message",
+    [None, "Monthly spending cap reached", "Monthly usage limit reached"],
+    ids=["missing", "neutral", "original"],
+)
+def test_launch_usage_limit_code(tmp_path: Path, nested: bool, message: str | None) -> None:
+    error = {"code": "usage_limit_exceeded"}
+    if message is not None:
+        error["message"] = message
+    with CursorApiFake() as fake:
+        fake.queue_response(400, {"error": error} if nested else error)
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        with pytest.raises(UsageLimit):
+            runner.launch(_lane())
+        assert [(req.method, req.path) for req in fake.requests] == [("POST", "/v1/agents")]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (500, {"code": "usage_limit_exceeded"}, RunnerOutage),
+        (503, {"error": {"code": "usage_limit_exceeded", "message": "Monthly usage limit reached"}}, RunnerOutage),
+        (404, {"error": {"code": "usage_limit_exceeded"}}, LaunchFailed),
+        (401, {"code": "usage_limit_exceeded"}, LaunchFailed),
+        (401, RECORDED_INVALID_API_KEY_RESPONSE, LaunchFailed),
+        (400, RECORDED_UNKNOWN_ENV_RESPONSE, LaunchFailed),
+        (400, {"code": "unknown"}, LaunchFailed),
+        (400, {"error": {"code": "usage_limit_exceeded_extra"}}, LaunchFailed),
+        (400, {"message": "Unexpected usage_limit_exceeded"}, LaunchFailed),
+        (400, "Received usage_limit_exceeded", LaunchFailed),
+        (400, '{"code":"usage_limit_exceeded"', LaunchFailed),
+    ],
+)
+def test_launch_other_errors(
+    tmp_path: Path, status: int, body: str | Mapping[str, Any], expected: type[LaunchError]
+) -> None:
+    with CursorApiFake() as fake:
+        fake.queue_response(status, body)
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        with pytest.raises(expected):
+            runner.launch(_lane())
+        assert len(fake.requests) == 1
+
+
+def test_launch_timeout_after_submission_stays_an_outage(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        fake.queue_delay(5.0, status=400, body={"code": "usage_limit_exceeded"})
+        config = CursorCloudConfig(api_base=fake.base_url, work_root=tmp_path, launch_timeout_seconds=0.5)
+        runner = CursorCloudRunner(config, environ={DEFAULT_KEY_ENV: "test-cursor-key"})
+        with pytest.raises(RunnerOutage):
+            runner.launch(_lane())
+        assert [(req.method, req.path) for req in fake.requests] == [("POST", "/v1/agents")]
+
+
+def test_usage_code_after_acceptance_preserves_the_agent(tmp_path: Path) -> None:
+    with CursorApiFake() as fake:
+        runner = _make_runner(fake.base_url, work_root=tmp_path)
+        launched = runner.launch(_lane())
+        fake.queue_response(400, {"error": {"code": "usage_limit_exceeded"}})
+        with pytest.raises(LaunchFailed):
+            runner.status(launched.agent_id)
+        assert runner.launch(_lane()) == launched
+        assert [(req.method, req.path) for req in fake.requests] == [
+            ("POST", "/v1/agents"),
+            ("GET", f"/v1/agents/{launched.agent_id}"),
+        ]
 
 
 def test_launch_sends_brief_repo_base_ref_model_and_no_pr(tmp_path: Path) -> None:
@@ -494,6 +569,7 @@ def test_launch_rejects_unsafe_repo_or_base_ref(tmp_path: Path, overrides: dict[
         ({"agent": {"id": "bc-1"}}, "agent.url"),
         ({"agent": {"id": "bc-1", "url": "http://cursor.com/agents/bc-1"}}, "agent.url"),
         ({"run": {}}, "agent.id"),
+        ({"error": {"code": "usage_limit_exceeded"}}, "agent.id"),
     ],
 )
 def test_launch_rejects_a_reply_missing_agent_id_or_url(tmp_path: Path, body: dict[str, Any], field: str) -> None:
@@ -502,6 +578,7 @@ def test_launch_rejects_a_reply_missing_agent_id_or_url(tmp_path: Path, body: di
         runner = _make_runner(fake.base_url, work_root=tmp_path)
         with pytest.raises(LaunchFailed, match=field.replace(".", r"\.")):
             runner.launch(_lane())
+        assert len(fake.requests) == 1
         assert not list((tmp_path / "lanes").glob("*.json"))
 
 
