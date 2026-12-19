@@ -36,7 +36,10 @@ _STEPS = ("actor", "start", "end", "effect")
 _SENTENCE_END = re.compile(r"[.!?](?=\s|$)|;")
 _CLAUSE_END = re.compile(r",|\b(?:and|then)\b")
 _LEAD = frozenset({"a", "an", "the", "is", "are", "was", "were", "gets", "get"})
-_NEGATION = re.compile(r"\b(?:no|not|never|none|nothing|nobody|neither|nor|without|cannot|\w+n[’']t)\b")
+_NEGATION = re.compile(
+    r"\b(?:no|not|never|none|nothing|nobody|neither|nor|without|cannot|false|untrue|wrong|incorrect|\w+n[’']t)\b"
+)
+_QUOTE_MARK = re.compile(r"[\"“”«»‘]|[’'](?!\w)")
 
 
 class CaseError(ValueError):
@@ -223,10 +226,16 @@ def _quote(step: str, quotes: Mapping[str, str], sources: Sequence[tuple[str, st
     bound = None
     for key, text in sources:
         for sentence in _SENTENCE_END.split(_fold(text)) if quote.strip() else ():
+            spans = [m.span() for other in others for m in other.finditer(sentence)]
             for match in pattern.finditer(sentence):
-                if _NEGATION.search(f"{sentence[: match.start()]} {sentence[match.end() :]}"):
+                start, end = match.span()
+                if any(s <= start and end <= e and e - s > end - start for s, e in spans):
+                    continue
+                if _NEGATION.search(f"{sentence[:start]} {sentence[end:]}"):
                     raise CaseError(f"ambiguous binding for {step}: {key} negates {quote.strip()!r}")
-                lead = _CLAUSE_END.split(sentence[: match.start()])[-1]
+                lead = _CLAUSE_END.split(sentence[:start])[-1]
+                if _QUOTE_MARK.search(f"{lead}{sentence[end : end + 2]}"):
+                    raise CaseError(f"ambiguous binding for {step}: {key} quotes {quote.strip()!r} without asserting it")
                 for other in others:
                     lead = other.sub(" ", lead)
                 if set(re.findall(r"\w+", lead)) - _LEAD:

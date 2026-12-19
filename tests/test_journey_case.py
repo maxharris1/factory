@@ -333,6 +333,9 @@ def test_simulated_dependency_the_journey_omits_still_blocks_delivery():
         "It is false that a member row is stored.",
         "The claim that a member row is stored is wrong.",
         "Nobody believes a member row is stored.",
+        "“A member row is stored” is false.",
+        "A member row is stored is untrue.",
+        "'A member row is stored', the old spec said.",
     ],
 )
 def test_excerpt_inside_a_wider_assertion_is_refused(answer):
@@ -348,3 +351,15 @@ def test_period_inside_a_word_does_not_split_the_assertion():
     assert (case.effect.text, case.effect.source) == (text, "d-1")
     saved = json.loads(json.dumps(to_record(case)))
     assert read_record(saved, intent=nodes[0].intent, subject=SUBJECT, projects=PROJECTS) == case
+
+
+def test_step_quoted_inside_another_bound_step_keeps_its_binding():
+    text = "A member row is stored after a visitor submits the form"
+    nodes = _tree((_clarify(text + "."),))
+    case = freeze_case(nodes, _journey(nodes, effect=text), SUBJECT, PROJECTS)
+    assert (case.actor.text, case.effect.text, case.effect.source) == ("a visitor", text, "d-1")
+    saved = json.loads(json.dumps(to_record(case)))
+    assert read_record(saved, intent=nodes[0].intent, subject=SUBJECT, projects=PROJECTS) == case
+    wrapped = _tree((_clarify("An admin claims a visitor opens the signup page."),))
+    with pytest.raises(CaseError, match="ambiguous binding for actor"):
+        freeze_case(wrapped, _journey(wrapped, effect="opens the signup page"), SUBJECT, PROJECTS)
