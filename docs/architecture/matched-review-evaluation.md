@@ -54,7 +54,11 @@ Every refusal raises `MatchError`.
   work in an arm, or fewer than two arms.
 - `packets`: a manifest whose payload no longer hashes to its digest, an empty
   salt, or a packet whose text contains a writer, arm label, reviewer, served
-  model or verdict value (`packet reveals identity`).
+  model or verdict value (`packet reveals identity`), or any review history or
+  merge marker (`packet reveals review history or merge state`): a verdict
+  word such as `approve`, `revise`, `blocked` or `request changes`, `verdict`,
+  `re-review`, `merged`, `merge state`, `round 1` or `rounds=2`, or a phrase
+  such as `prior round`. This holds whatever verdicts the current arms gave.
 - `lock`: a ledger that no longer matches its digest, judgments that are not a
   list, a missing or extra key in a judgment or a finding ruling, an unknown or
   duplicate packet, a packet digest mismatch, findings that are not exactly the
@@ -72,5 +76,9 @@ Every refusal raises `MatchError`.
   refuses ordinary packets.
 - Verdict values are scanned too, so a finding that quotes `APPROVE` is
   refused rather than sent.
+- The history scan is a word list, so it fails closed: ordinary text such as
+  "this test is blocked" or "revise the docstring" refuses the packet. Reword
+  the finding or evidence before pinning. It cannot catch history phrased in
+  words it does not list.
 - Packets omit merge state, but the head is visible. The judge's environment
   must not query the forge for that head's merge or review history.

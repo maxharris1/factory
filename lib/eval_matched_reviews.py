@@ -15,6 +15,12 @@ PACKET_KEYS = frozenset({"packet_id", "project", "intent", "base", "head", "evid
 _JUDGMENT_KEYS = frozenset({"packet_id", "packet_digest", "judge", "findings"})
 _RULING_KEYS = frozenset({"rule", "reproduction", "duplicate_of"})
 _JUDGE = re.compile(r"[a-zA-Z0-9._-]+")
+_HISTORY = re.compile(
+    r"\b(?:approv(?:e|ed|es|al)|revise[ds]?|blocked|rejected|verdicts?|request[ _-]?changes|changes[ _-]?requested"
+    r"|re-?review(?:ed)?|(?:un)?merged|merge[ _-]?(?:state|status))\b"
+    r"|\brounds?\s*(?:[=:#]|\d)"
+    r"|\b(?:first|second|third|prior|previous|earlier|last|next|final)\s+rounds?\b"
+)
 
 
 class MatchError(ValueError):
@@ -174,6 +180,8 @@ def packets(manifest: Manifest, *, salt: str) -> tuple[dict, list[dict]]:
         ).casefold()
         if any(identity in visible for identity in identities):
             raise MatchError(f"{case_id}: packet reveals identity")
+        if _HISTORY.search(visible):
+            raise MatchError(f"{case_id}: packet reveals review history or merge state")
         entries[packet["packet_id"]] = {
             "case_id": case_id,
             "packet_digest": digest(packet),

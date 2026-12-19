@@ -116,6 +116,25 @@ def test_lock_holds_judge_blind_and_rejects_mismatched_inputs() -> None:
         leaky = pin(cases, _replace_review(reviews, 1, findings=(leak,)), calibration_ids=())
         with pytest.raises(MatchError, match="case-a: packet reveals identity"):
             packets(leaky, salt="salt-0")
+    revised = [dataclasses.replace(r, verdict="REVISE", rounds=2) for r in reviews]
+    history_leaks = (
+        ("evidence", "rounds=2 merged=true"),
+        ("finding", "Round 1: APPROVE. The regression persists."),
+        ("finding", "Approved earlier; still broken"),
+        ("finding", "The prior verdict missed this"),
+        ("finding", "Since this was merged the cache is stale"),
+        ("evidence", "merge state: open"),
+        ("evidence", "second round of review"),
+    )
+    for where, leak in history_leaks:
+        leaky_cases = [dataclasses.replace(cases[0], evidence=leak), cases[1]] if where == "evidence" else cases
+        leaky_reviews = _replace_review(revised, 0, findings=(leak,)) if where == "finding" else revised
+        with pytest.raises(MatchError, match="case-a: packet reveals review history or merge state"):
+            packets(pin(leaky_cases, leaky_reviews, calibration_ids=()), salt="salt-0")
+    for clean in ("Fix the merge conflict marker in setup.py", "Round the float before comparing"):
+        ok_reviews = _replace_review(revised, 0, findings=(clean,))
+        _, ok_sent = packets(pin(cases, ok_reviews, calibration_ids=()), salt="salt-0")
+        assert clean in [f["text"] for p in ok_sent for f in p["findings"]]
     with pytest.raises(MatchError, match="manifest changed"):
         packets(Manifest(manifest.payload.replace(b"head-case-a", b"head-case-z"), manifest.digest), salt="salt-0")
 
