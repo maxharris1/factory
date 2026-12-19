@@ -3951,3 +3951,51 @@ def test_observed_view_golden_and_default_unchanged(tmp_path: Path, replay_root:
     rendered = text + json.dumps(report_to_dict(report))
     for canary in (run_canary, lane_canary, "run-foreign-6722", "brief-size", str(tmp_path)):
         assert canary not in rendered
+
+
+def test_gemini_trial_timeout_splits_before_and_after_checkpoint():
+    claude = [
+        *_launched("claude-a", 0, "reported", end=200, runner="claude-cloud"),
+        *_launched("claude-b", 40, "timed-out", "no-result-in-time", end=341, runner="claude-cloud"),
+    ]
+    claude_progress = [
+        _progress_record("claude-a", runner="claude-cloud", milestones={"RUNNER_ACCEPTED": 1, "CHECKPOINT": 90}),
+        _progress_record("claude-b", runner="claude-cloud", milestones={"RUNNER_ACCEPTED": 41}),
+    ]
+    trial = {
+        "gemini-accepted": ({"RUNNER_ACCEPTED": 101}, "available"),
+        "gemini-checkpoint": ({"RUNNER_ACCEPTED": 131, "CHECKPOINT": 190}, "available"),
+        "gemini-unobserved": ({"RUNNER_ACCEPTED": 161}, "unavailable"),
+    }
+    gemini = [
+        row for n, lane in enumerate(trial)
+        for row in _launched(
+            lane, 100 + 30 * n, "timed-out", "no-result-in-time", end=401 + 30 * n, runner="gemini-trial",
+        )
+    ]
+    gemini_progress = [
+        _progress_record(lane, runner="gemini-trial", milestones=milestones, observer=observer)
+        for lane, (milestones, observer) in trial.items()
+    ]
+
+    def report(rows, progress):
+        return build_diagnosis(
+            rows, progress, repo=REPO, since=SINCE, until=UNTIL, launch_spacing_seconds=30, pool_breakdown=True,
+        )
+
+    mixed = report([*claude, *gemini], [*claude_progress, *gemini_progress])
+    legacy = report(claude, claude_progress)
+
+    assert mixed.runners["gemini-trial"].stage_counts == {
+        "accepted-without-checkpoint": 1, "checkpoint-without-bundle": 1, "accepted-observer-unavailable": 1,
+    }
+    assert mixed.runners["gemini-trial"].attempt_outcomes == {"no-result": 3}
+    rendered = render_text(mixed)
+    as_dict = report_to_dict(mixed)
+    for stage in ("accepted-without-checkpoint", "checkpoint-without-bundle", "accepted-observer-unavailable"):
+        assert stage in rendered
+        assert as_dict["runners"]["gemini-trial"]["stage_counts"][stage] == 1
+    assert as_dict["runners"]["claude-cloud"] == report_to_dict(legacy)["runners"]["claude-cloud"]
+    for section in ("launch_spacing", "pool_breakdown"):
+        assert as_dict[section]["providers"] == report_to_dict(legacy)[section]["providers"]
+        assert sorted(as_dict[section]["providers"]) == ["claude-cloud"]

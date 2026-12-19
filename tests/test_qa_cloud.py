@@ -51,7 +51,7 @@ from lib.brief.qa import SCENARIO_MARKER_TEMP, WORKTREE
 from lib.dispatch import qa as qa_dispatch
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import QA_RUNNERS, QaAllocation, QaRunner
-from lib.handoff import parse_comment
+from lib.handoff import HandoffError, parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
 from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
 from lib.markdown_items import MARKDOWN
@@ -7419,6 +7419,242 @@ def test_gemini_trial_public_output_is_redacted(
     if case == "workspace-free-text":
         assert "trial-refused (LaunchFailed)" in surfaces["logs"]
         assert _assignment_events(lab, job_id, "qa-unserved")[-1]["reasons"] == {GEMINI_TRIAL: "trial-refused"}
+
+
+def _trial_row(lab: Lab) -> LaneRow:
+    with lab.run.queue.connect() as connection:
+        found = connection.execute("SELECT * FROM qa_lanes WHERE attempt = 1").fetchone()
+    return LaneRow.of(found)
+
+
+def _trial_receipt(lab: Lab, row: LaneRow, phase: str) -> None:
+    receipt = {
+        "schema": 1, "run_id": row.run_id, "lane": row.lane_no, "attempt": row.attempt,
+        "commit": row.commit, "phase": phase, "outcome": "ok",
+    }
+    key = lane_prefix(REPO, row.run_id, row.lane_no) + STARTUP_DIR + f"{phase}.json"
+    lab.storage.objects[key] = json.dumps(receipt).encode()
+
+
+def _trial_checkpoint(lab: Lab, row: LaneRow) -> None:
+    from tests.test_qa_cloud_checkpoints import note, png
+
+    prefix = lane_prefix(REPO, row.run_id, row.lane_no) + LIVE_DIR
+    lab.storage.objects[prefix + "s-1.json"] = note("s-1", "visible")
+    lab.storage.objects[prefix + "s-1.png"] = png()
+
+
+def _trial_thread(lab: Lab, model: str = NEON_LOW) -> str:
+    job_id = _qa_job_id(lab, _ready_thread(lab))
+    with lab.run.queue.connect() as connection:
+        [(raw,)] = connection.execute("SELECT detail FROM jobs WHERE id = ?", (job_id,)).fetchall()
+        detail = json.loads(raw)
+        detail["assignment"] = {
+            "assignment_id": "assign-6771", "policy_version": "v1",
+            "selected": {"runner": GEMINI_TRIAL, "model": model}, "fallbacks": [],
+        }
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), job_id))
+    return job_id
+
+
+def _restart_trial(lab: Lab, trial_env: dict[str, object], transport: _StartRecorder, attempts: Path) -> None:
+    environ, trial = lab.worker.environ, lab.worker.trial
+    lab.worker = lab.new_worker()
+    lab.worker.environ = environ
+    lab.worker.trial = trial
+    lab.worker.runners = {**lab.fakes, GEMINI_TRIAL: GeminiTrialRunner(
+        trial_env["ws"], transport, attempts, clock=lambda: transport.now, environ=trial_env["caller_env"],
+    )}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_gemini_trial_lane_reports_through_the_real_handoff(
+    tmp_path: Path, trial_env: dict[str, object], replay_root: Path,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    transport.model = NEON_LOW
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    _trial_thread(lab)
+    lab.tick()
+    row = _trial_row(lab)
+    assert _saved_startup(lab, row).reached == Milestone.RUNNER_ACCEPTED
+    _trial_receipt(lab, row, "checkout")
+    lab.tick()
+    lab.worker.stream_activity()
+    assert _saved_startup(lab, row).reached == Milestone.CHECKOUT_DONE
+    _trial_checkpoint(lab, row)
+    lab.tick()
+    lab.worker.stream_activity()
+    assert _saved_startup(lab, row).reached == Milestone.CHECKPOINT
+    lab.silent.clear()
+    lab.tick(3)
+
+    assert lab.lanes() == [(0, "head", 1, "reported", None, GEMINI_TRIAL)]
+    assert len(transport.starts) == 1
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["torn-down"]
+    assert not trial_env["ws"].worker_root.exists()
+    body = lab.only_comment()
+    assert "## QA result: PASS" in body
+    assert f"Runner: assigned {GEMINI_TRIAL}, accepted {GEMINI_TRIAL}" in body
+    assert "| qa-1 | ac-1 | Verified |\n| qa-2 | ac-1 | Verified |" in body
+    assert "- qa-1 (ac-1): verified (receipts: after-screenshot.png, pass-test-output.txt)" in body
+    assert f"agent {NEON_LOW})" in body
+    with pytest.raises(HandoffError, match=f"bad runner '{GEMINI_TRIAL}'"):
+        parse_comment(body)
+    lab.run.post("q1", body)
+    lab.run.poll(3)
+    assert lab.run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'q1'") == []
+    assert lab.run.rows("SELECT state, result FROM qa_runs") == [("queued", None)]
+    surfaces = "\n".join([body, *lab.logs, *(str(d) for (d,) in lab.run.rows("SELECT detail FROM job_events"))])
+    for private in (*transport.starts, str(trial_env["ws"].worker_root), str(tmp_path / "attempts")):
+        assert private not in surfaces
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("case", ["transport-kept", "lost-unconfirmed", "lost-confirmed", "checkpoint-then-restart"])
+def test_gemini_trial_worker_reconstructs_mid_attempt(
+    tmp_path: Path, trial_env: dict[str, object], replay_root: Path, case: str,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    transport.model = NEON_LOW
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    job_id = _enqueue_assigned(lab, "6771", GEMINI_TRIAL, model=NEON_LOW)
+    lab.tick()
+    row = _trial_row(lab)
+    deadline = row.started_at + 5 * 60
+    if case == "checkpoint-then-restart":
+        _trial_checkpoint(lab, row)
+        lab.tick()
+        lab.worker.stream_activity()
+    if case == "transport-kept":
+        after = transport
+    else:
+        after = _StartRecorder()
+        after.gone = None if case == "lost-unconfirmed" else True
+    _restart_trial(lab, trial_env, after, tmp_path / "attempts")
+
+    def events(name: str) -> int:
+        return len(lab.run.rows("SELECT 1 FROM job_events WHERE job_id = ? AND event = ?", job_id, name))
+
+    if case == "transport-kept":
+        lab.silent.clear()
+        lab.tick(3)
+        assert lab.lanes() == [(0, "head", 1, "reported", None, GEMINI_TRIAL)]
+        assert _trial_row(lab).started_at == row.started_at
+        assert "result=PASS" in lab.only_comment()
+        assert len(transport.starts) == 1
+        assert [record["state"] for record in _attempt_records(tmp_path)] == ["torn-down"]
+        return
+
+    lab.tick()
+    assert any("status-unknown" in line for line in lab.logs)
+    _poll_at(lab, deadline - 1)
+    assert lab.run.rows("SELECT state FROM qa_lanes") == [("running",)]
+    _poll_at(lab, deadline + 1)
+    lab.tick(2)
+    assert (len(transport.starts), after.starts) == (1, [])
+    if case == "lost-unconfirmed":
+        [(state, reason)] = lab.run.rows("SELECT state, reason FROM qa_lanes")
+        assert (state, reason.startswith("timeout-stop-unconfirmed:")) == ("running", True)
+        assert events("qa-stop-unconfirmed") >= 1 and events("qa-stop-confirmed") == 0
+        assert [record["state"] for record in _attempt_records(tmp_path)] == ["shutdown-unknown"]
+        assert lab.posted == {}
+        other, other_transport = _gemini_lab(tmp_path / "other", trial_env, attempts=tmp_path / "attempts")
+        other_job = _enqueue_assigned(other, "6772", GEMINI_TRIAL, model=NEON_LOW)
+        other.tick(2)
+        assert other_transport.starts == []
+        assert _assignment_events(other, other_job, "qa-unserved")[0]["reasons"] == {GEMINI_TRIAL: "launch-outage"}
+        after.gone = True
+        lab.tick(2)
+        assert events("qa-stop-confirmed") == 1
+    assert lab.run.rows("SELECT state, reason FROM qa_lanes") == [("timed-out", "no-result-in-time")]
+    assert [record["state"] for record in _attempt_records(tmp_path)] == ["torn-down"]
+    assert not trial_env["ws"].worker_root.exists()
+    assert "result=BLOCKED" in lab.only_comment()
+    stage = "checkpoint-without-bundle" if case == "checkpoint-then-restart" else "accepted-without-checkpoint"
+    assert diagnose(_saved_startup(lab, row)).stage == stage
+
+
+def _trial_outcome(
+    tmp_path: Path, trial_env: dict[str, object], replay_root: Path, case: str,
+) -> tuple[object, ...]:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    transport.model = NEON_LOW
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    if case == "observer-unavailable":
+        lab.worker.environ["ORCH_QA_PROGRESS_ROOT"] = str(replay_root)
+    if case == "start-raises":
+        transport.start_error = OSError("lost launch response")
+    if case == "invalid-evidence":
+        lab.silent.clear()
+        lab.malformed_bundle.add((0, 1))
+    job_id = _trial_thread(lab, "gemini-4-neon-high" if case == "mismatched-model" else NEON_LOW)
+    lab.tick()
+    if case == "checkpoint-timeout":
+        _trial_checkpoint(lab, _trial_row(lab))
+        lab.tick()
+    lab.worker.stream_activity()
+    if case.endswith("-timeout") or case == "observer-unavailable":
+        _poll_at(lab, _trial_row(lab).started_at + 5 * 60 + 1)
+    lab.tick(3)
+    lab.worker.stream_activity()
+
+    db = lab.run.queue.path
+    until = datetime.fromtimestamp(lab.run.now[0] + 1, timezone.utc)
+    progress = load_progress(db.parent / "qa-progress")
+    report = build_diagnosis(
+        load_observations_from_db(db, repo=REPO, until=until), progress,
+        repo=REPO, since=datetime.fromtimestamp(0, timezone.utc), until=until,
+    )
+    summary = report.runners.get(GEMINI_TRIAL)
+    unserved = _assignment_events(lab, job_id, "qa-unserved")
+    assert [body for _, body in lab.posted.values() if "result=PASS" in body] == []
+    return (
+        tuple(row[3:5] for row in lab.lanes()),
+        tuple(record["reached"] for record in progress),
+        summary and (summary.stage_counts, summary.attempt_outcomes),
+        unserved[0]["reasons"] if unserved else None,
+        tuple(record["state"] for record in _attempt_records(tmp_path)),
+        len(transport.starts),
+    )
+
+
+_TIMED_OUT = (("timed-out", "no-result-in-time"),)
+_TRIAL_OUTCOMES: dict[str, tuple[object, ...]] = {
+    "accepted-timeout": (
+        _TIMED_OUT, ("RUNNER_ACCEPTED",), ({"accepted-without-checkpoint": 1}, {"no-result": 1}), None,
+        ("torn-down",), 1,
+    ),
+    "checkpoint-timeout": (
+        _TIMED_OUT, ("CHECKPOINT",), ({"checkpoint-without-bundle": 1}, {"no-result": 1}), None, ("torn-down",), 1,
+    ),
+    "observer-unavailable": (
+        _TIMED_OUT, ("RUNNER_ACCEPTED",), ({"accepted-observer-unavailable": 1}, {"no-result": 1}), None,
+        ("torn-down",), 1,
+    ),
+    "mismatched-model": ((), (), None, {GEMINI_TRIAL: "trial-refused"}, (), 0),
+    "start-raises": ((), (), None, {GEMINI_TRIAL: "launch-outage"}, ("torn-down",), 1),
+    "invalid-evidence": (
+        (("dropped", "evidence-refused"), ("gap", "trial-refused:lane-shape")), ("CHECKPOINT",),
+        ({"checkpoint-without-bundle": 1, "unobserved": 1}, {"failed": 2}), None, ("torn-down",), 1,
+    ),
+}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_gemini_trial_lane_outcomes_stay_distinct(
+    tmp_path: Path, trial_env: dict[str, object], replay_root: Path,
+) -> None:
+    seen = {}
+    for case in _TRIAL_OUTCOMES:
+        if case == "observer-unavailable":
+            replay_root.chmod(0o770)
+        try:
+            seen[case] = _trial_outcome(tmp_path / case, trial_env, replay_root, case)
+        finally:
+            replay_root.chmod(0o755)
+    assert seen == _TRIAL_OUTCOMES
+    assert len({repr(outcome) for outcome in seen.values()}) == len(seen)
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
