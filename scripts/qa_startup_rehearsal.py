@@ -1505,10 +1505,14 @@ def _canonical_phases(observed: Sequence[ObservedReceipt]) -> tuple[str, ...]:
     return tuple(phase for phase in STARTUP_PHASES if phase in accepted)
 
 
-def _free_port() -> int:
+@contextmanager
+def _lane_port(case: ComparisonCase) -> Iterator[int]:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        port = sock.getsockname()[1]
+        if case.long_running or case.stranger:
+            sock.close()
+        yield port
 
 
 @contextmanager
@@ -1843,7 +1847,7 @@ def compare_case(case_name: str, runner: str, *, work_root: Path | None = None) 
         raw_root = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"qa-compare-{case_name}-")) if work_root is None else work_root
         root = Path(raw_root).resolve()
         clone, target = _make_disposable_repo(root, env, poisoned=case.poisoned)
-        commit, port = _MISSING_COMMIT if case.revision == "missing" else target, _free_port()
+        commit, port = _MISSING_COMMIT if case.revision == "missing" else target, stack.enter_context(_lane_port(case))
         lane = case.lane_config(port)
         stranger_url = f"http://127.0.0.1:{port}/" if case.stranger else None
         if case.stranger:
@@ -1933,8 +1937,8 @@ def heartbeat_wire(
         clone, target = _make_disposable_repo(root, env)
         collector = stack.enter_context(FakeUploadCollector(
             QA_FACTS.run_id, QA_FACTS.lane, QA_FACTS.attempt, target, drop=(loss,) if loss == "heartbeat" else ()))
-        facts = anchor_facts(collector.root, lane_config=case.lane_config(_free_port()), commit=target,
-                             runner=CLAUDE_CLOUD)
+        lane = case.lane_config(stack.enter_context(_lane_port(case)))
+        facts = anchor_facts(collector.root, lane_config=lane, commit=target, runner=CLAUDE_CLOUD)
         arm_root = root / arm
         stack.callback(_stop_launched, arm_root / "worktree")
         if arm == "baseline":

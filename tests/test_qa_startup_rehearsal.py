@@ -11,7 +11,7 @@ import statistics
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, replace
 from http.client import HTTPConnection
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -1493,6 +1493,26 @@ def test_parity(case, runner):
         assert not base.ready and base.head is None and base.launches == 0
         assert base.accepted_phases == ("checkout-start",)
         assert cand.setup_line and cand.setup_line.startswith("BLOCKED failure_class=setup stage=checkout:")
+
+
+def test_lane_port_stays_reserved_while_no_lane_service_listens(monkeypatch):
+    real = rehearsal.run_candidate
+    squatted = []
+
+    def run_candidate_after_a_squatter(facts, *args, **kwargs):
+        port = urlsplit(facts.lane_config.base_url).port
+        with ExitStack() as stack:
+            with suppress(OSError):
+                server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", port), SimpleHTTPRequestHandler))
+                Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+                stack.callback(server.shutdown)
+                squatted.append(port)
+            return real(facts, *args, **kwargs)
+
+    monkeypatch.setattr(rehearsal, "run_candidate", run_candidate_after_a_squatter)
+    parity = compare_case("doctor-blocked", "claude-cloud")
+    assert (squatted, parity.diffs, parity.candidate.setup_line.split(":")[0]) == (
+        [], (), "BLOCKED failure_class=setup stage=doctor")
 
 
 @pytest.mark.parametrize("case", FAULT_CASES)
