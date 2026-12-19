@@ -338,3 +338,32 @@ def test_unsupported_runner_names_are_refused(bad) -> None:
     with pytest.raises(ValueError) as error:
         load_evidence(bad)
     assert "private" not in str(error.value) and "example" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        Evidence(configured={"p": ("/private/synthetic/path", "user@example.test", "raw provider message")}),
+        Evidence(configured={"p": (CLAUDE,)}, limits=(LimitRefusal(T0, CLAUDE, "raw provider message"),)),
+        Evidence(
+            configured={"p": (CLAUDE,)},
+            limits=(
+                LimitRefusal(T0, CLAUDE, "rate-limit", "provider-usage", T0 + WEEK, "weekly", "user@example.test"),
+            ),
+        ),
+        Evidence(
+            configured={"p": (CLAUDE,)},
+            launches=(Launch(T0, "p", CLAUDE, "b", LaunchFailureClass.CHECKOUT, "/private/synthetic/path"),),
+        ),
+    ],
+    ids=["runner", "limit-kind", "account", "refusal-reason"],
+)
+def test_readout_refuses_unbounded_values_built_without_the_loader(evidence) -> None:
+    with pytest.raises(ValueError) as error:
+        readout(evidence, "p", T0 + 1)
+    assert "private" not in str(error.value) and "example" not in str(error.value) and "raw" not in str(error.value)
+
+
+def test_readout_emits_supported_runners_built_without_the_loader() -> None:
+    result = readout(Evidence(configured={"p": (CLAUDE, CURSOR)}), "p", T0)
+    assert list(result["runners"]) == [CLAUDE, CURSOR]

@@ -382,16 +382,33 @@ def service_readout(
     )
 
 
+_BOUNDED: frozenset[str] = frozenset(
+    value
+    for kind in (Scope, PauseCause, UnknownReason, LimitKind, ResetWindow, AccountScope, Proof, Binding)
+    for value in get_args(kind)
+) | frozenset({"persisted", "replay", "none", "yes", "no"}) | frozenset(ProjectSetupFailure) | frozenset(
+    LaunchFailureClass
+)
+
+
+def _bounded(section: object, name: str) -> dict:
+    values = asdict(section)
+    if any(isinstance(value, str) and value not in _BOUNDED for value in values.values()):
+        raise ValueError(f"{name} has an unbounded value")
+    return values
+
+
 def readout(evidence: Evidence, repo: str, cutoff: float) -> dict:
-    """Per configured runner: pause, usage limit and service ladder."""
+    """Per configured runner: pause, usage limit and service ladder. Only bounded values are emitted."""
     repo = repo.lower()
     runners: dict[str, dict] = {}
-    for runner in dict(evidence.configured).get(repo, ()):
+    for runner in map(_runner, dict(evidence.configured).get(repo, ())):
         pause = pause_scope(evidence, repo, runner, cutoff)
         limit = limit_readout(evidence, runner, cutoff)
         service = service_readout(evidence, repo, runner, cutoff, pause, limit)
         runners[runner] = {
-            "pause": asdict(pause), "limit": asdict(limit), "service": asdict(service),
+            "pause": _bounded(pause, "pause"), "limit": _bounded(limit, "limit"),
+            "service": _bounded(service, "service"),
         }
     return {"cutoff": cutoff, "runners": runners}
 
