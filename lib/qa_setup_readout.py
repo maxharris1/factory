@@ -7,9 +7,10 @@ Read-only: never writes, launches or reads a provider.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Literal, get_args
 
+from lib.factory_md import QA_MIX_RUNNERS, QA_RUNNERS
 from lib.qa_cloud import BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD
 from lib.qa_lane_progress import LAUNCH_FAILURE_PHASE, LaunchFailureClass, Milestone
 from lib.qa_runners.claude_cloud import ProjectSetupFailure
@@ -26,6 +27,7 @@ Proof = Literal["current", "recorded-only", "no"]
 Binding = Literal["same", "changed", "unknown"]
 
 TRUSTED_LIMIT_SOURCES: frozenset[str] = frozenset({"provider-usage"})
+SUPPORTED_RUNNERS: frozenset[str] = frozenset(QA_RUNNERS) | frozenset(QA_MIX_RUNNERS)
 
 
 @dataclass(frozen=True)
@@ -66,7 +68,7 @@ class LimitRefusal:
 
 @dataclass(frozen=True)
 class Launch:
-    """One lane launch on the runner that actually took it. `binding` is an opaque checkout fingerprint."""
+    """One lane launch on the runner that actually took it. `binding` and `run` are opaque references."""
 
     at: float
     repo: str
@@ -76,16 +78,18 @@ class Launch:
     setup_failure: ProjectSetupFailure | None = None
     reached: Milestone | None = None
     outcome: Outcome | None = None
+    run: str | None = None
 
 
 @dataclass(frozen=True)
 class Report:
-    """A posted QA report. It is not a launch receipt."""
+    """A posted QA report. It is not a launch receipt; `run` names the launch it reports on, when known."""
 
     at: float
     repo: str
     runner: str
     outcome: Outcome
+    run: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,7 +135,7 @@ class ServiceReadout:
     proved_at: float | None
     refusal_open: bool
     binding: Binding
-    reports_without_receipt: int
+    reports_without_receipt: int | Literal["unknown"]
 
 
 _UNKNOWN_PAUSE = {"scope": "unknown", "cause": None, "project_until": None, "shared_until": None}
@@ -169,11 +173,20 @@ def _from_persisted(row: PersistedPause, runs: Sequence[RunEnd], cutoff: float) 
     return PauseReadout(scope, cause, project_until, row.backoff_until, "persisted")
 
 
-def _replay(runs: Iterable[RunEnd], repo: str, runner: str, cutoff: float) -> PauseReadout:
-    streaks: dict[str, tuple[int, str | None]] = {}
-    project_until: float | None = None
+def _replay(
+    runs: Iterable[RunEnd], repo: str, runner: str, cutoff: float, seeds: Mapping[str, PersistedPause],
+) -> PauseReadout:
+    streaks: dict[str, tuple[int, str | None]] = {
+        key: (row.failures, row.setup_failure) for key, row in seeds.items() if row.failures is not None
+    }
+    seed = seeds.get(repo)
+    project_until = seed.paused_until if seed is not None and seed.setup_failure is not None else None
     shared_until: float | None = None
-    for run in sorted((r for r in runs if r.runner == runner and r.at <= cutoff), key=lambda r: r.at):
+    for run in sorted(
+        (r for r in runs if r.runner == runner and r.at <= cutoff
+         and (r.repo.lower() not in seeds or r.at > seeds[r.repo.lower()].observed_at)),
+        key=lambda r: r.at,
+    ):
         key = run.repo.lower()
         if run.outage:
             shared_until = max(shared_until or 0.0, run.at + BACKOFF_SECONDS)
@@ -205,44 +218,77 @@ def _replay(runs: Iterable[RunEnd], repo: str, runner: str, cutoff: float) -> Pa
     return PauseReadout(scope, cause, project_until, shared_until, "replay")
 
 
+def _shared_seen(persisted: Iterable[PersistedPause], runner: str, cutoff: float) -> float | None:
+    """The runner's backoff row is shared by every project and only ever extended, so a read by cutoff still holds."""
+    return max(
+        (row.backoff_until for row in persisted
+         if row.runner == runner and row.observed_at <= cutoff and row.backoff_until is not None),
+        default=None,
+    )
+
+
+def _with_shared(read: PauseReadout, shared: float | None, cutoff: float) -> PauseReadout:
+    if shared is None or (read.shared_until is not None and read.shared_until >= shared):
+        return read
+    if read.scope == "unknown":
+        return replace(read, shared_until=shared)
+    scope = _scope(read.project_until, shared, cutoff)
+    cause = read.cause if read.scope != "none" else "unknown" if scope == "shared" else None
+    return replace(read, scope=scope, cause=cause, shared_until=shared)
+
+
 def pause_scope(evidence: Evidence, repo: str, runner: str, cutoff: float) -> PauseReadout:
     """Which pause holds (repo, runner) at cutoff. A persisted read wins over a replay.
 
     A persisted read taken after cutoff speaks for cutoff only when it shows a pause written by then
-    and no supplied run end could have rewritten it since. A replay needs `complete_from`.
+    and no supplied run end could have rewritten it since. A replay needs `complete_from`, and starts each
+    project from its latest persisted read inside the complete history. Shared backoff is read per runner.
     """
     repo = repo.lower()
+    shared = _shared_seen(evidence.persisted, runner, cutoff)
     rows = sorted(
         (row for row in evidence.persisted if row.repo.lower() == repo and row.runner == runner
          and row.observed_at >= cutoff),
         key=lambda row: row.observed_at,
     )
     if rows:
-        return _from_persisted(rows[0], evidence.runs, cutoff)
-    if evidence.complete_from is None or evidence.complete_from > cutoff:
-        return PauseReadout(**_UNKNOWN_PAUSE, source="none", unknown="no-history")
-    runs = [run for run in evidence.runs if run.at >= evidence.complete_from]
-    return _replay(runs, repo, runner, cutoff)
+        return _with_shared(_from_persisted(rows[0], evidence.runs, cutoff), shared, cutoff)
+    complete_from = evidence.complete_from
+    if complete_from is None or complete_from > cutoff:
+        return _with_shared(PauseReadout(**_UNKNOWN_PAUSE, source="none", unknown="no-history"), shared, cutoff)
+    seeds = {
+        row.repo.lower(): row
+        for row in sorted(evidence.persisted, key=lambda row: row.observed_at)
+        if row.runner == runner and complete_from <= row.observed_at <= cutoff
+    }
+    runs = [run for run in evidence.runs if run.at >= complete_from]
+    return _with_shared(_replay(runs, repo, runner, cutoff, seeds), shared, cutoff)
 
 
 def limit_readout(evidence: Evidence, runner: str, cutoff: float) -> LimitReadout:
-    """The latest usage refusal on runner. The worker's own retry time is never a provider reset."""
+    """Usage refusals on runner. The retry time comes from the latest refusal and is never a provider reset.
+
+    A trusted cap whose reset is still ahead holds until then: a later refusal is no evidence that it ended.
+    """
     seen = [limit for limit in evidence.limits if limit.runner == runner and limit.at <= cutoff]
     if not seen:
         return LimitReadout("none", None, None, None, None, None)
     latest = max(seen, key=lambda limit: limit.at)
-    if latest.source not in TRUSTED_LIMIT_SOURCES:
-        return LimitReadout(latest.kind, latest.at + BACKOFF_SECONDS, "unknown", "unknown", "unknown", "unknown")
-    capped: Literal["yes", "unknown"] = (
-        "yes" if latest.reset_at is not None and latest.reset_at > cutoff else "unknown"
-    )
+    retry_at = latest.at + BACKOFF_SECONDS
+    active = [
+        limit for limit in seen
+        if limit.source in TRUSTED_LIMIT_SOURCES and limit.reset_at is not None and limit.reset_at > cutoff
+    ]
+    cap = max(active, key=lambda limit: limit.at) if active else latest
+    if cap.source not in TRUSTED_LIMIT_SOURCES:
+        return LimitReadout(cap.kind, retry_at, "unknown", "unknown", "unknown", "unknown")
     return LimitReadout(
-        latest.kind,
-        latest.at + BACKOFF_SECONDS,
-        "unknown" if latest.reset_at is None else latest.reset_at,
-        latest.reset_window or "unknown",
-        latest.account or "unknown",
-        capped,
+        cap.kind,
+        retry_at,
+        "unknown" if cap.reset_at is None else cap.reset_at,
+        cap.reset_window or "unknown",
+        cap.account or "unknown",
+        "yes" if cap in active else "unknown",
     )
 
 
@@ -258,14 +304,23 @@ def _proved(launch: Launch) -> bool:
     return _accepted(launch) and launch.outcome in ("pass", "fail")
 
 
+def _has_receipt(report: Report, accepted: Sequence[Launch]) -> bool | None:
+    """Whether an accepted launch backs the report; None when the association cannot be established."""
+    if report.run is not None and any(launch.run == report.run for launch in accepted):
+        return True
+    if any(launch.at <= report.at and (report.run is None or launch.run is None) for launch in accepted):
+        return None
+    return False
+
+
 def service_readout(
     evidence: Evidence, repo: str, runner: str, cutoff: float,
     pause: PauseReadout | None = None, limit: LimitReadout | None = None,
 ) -> ServiceReadout:
     """Configured, eligible, refused, accepted and proved service for one project on its actual runner.
 
-    Only this project's launches on this runner count. A proof clears a refusal only when it comes later
-    on the same binding, and it stands for the current checkout only when that binding is unchanged.
+    Only this project's launches on this runner count. Each refusal stays open until a later proof on its own
+    binding, and a proof stands for the current checkout only when that binding is unchanged.
     """
     repo = repo.lower()
     pause = pause or pause_scope(evidence, repo, runner, cutoff)
@@ -281,9 +336,10 @@ def service_readout(
     proofs = [launch for launch in launches if _proved(launch)]
     last_refusal = refusals[-1] if refusals else None
     last_proof = proofs[-1] if proofs else None
-    refusal_open = last_refusal is not None and not any(
-        proof.at > last_refusal.at and proof.binding is not None and proof.binding == last_refusal.binding
-        for proof in proofs
+    refusal_open = any(
+        refusal.binding is None
+        or not any(proof.at > refusal.at and proof.binding == refusal.binding for proof in proofs)
+        for refusal in refusals
     )
     if last_proof is None:
         proved: Proof = "no"
@@ -295,15 +351,18 @@ def service_readout(
     binding: Binding = (
         "unknown" if current is None or recorded is None else "same" if recorded == current else "changed"
     )
-    if pause.scope == "unknown":
-        eligible: Literal["yes", "no", "unknown"] = "unknown"
-    elif pause.scope != "none" or limit.capped == "yes" or (limit.retry_at or 0.0) > cutoff:
+    held = any(until is not None and until > cutoff for until in (pause.project_until, pause.shared_until))
+    if held or limit.capped == "yes" or (limit.retry_at or 0.0) > cutoff:
+        eligible: Literal["yes", "no", "unknown"] = "no"
+    elif pause.scope == "unknown":
+        eligible = "unknown"
+    elif pause.scope != "none":
         eligible = "no"
     else:
         eligible = "yes"
-    receipts = {launch.at for launch in launches if _accepted(launch)}
-    reports = [
-        report for report in evidence.reports
+    accepted = [launch for launch in launches if _accepted(launch)]
+    receipts = [
+        _has_receipt(report, accepted) for report in evidence.reports
         if report.repo.lower() == repo and report.runner == runner and report.at <= cutoff
     ]
     return ServiceReadout(
@@ -313,15 +372,13 @@ def service_readout(
             None if last_refusal is None
             else str(last_refusal.setup_failure or last_refusal.failure)
         ),
-        accepted=bool(receipts),
-        accepted_without_boot=any(
-            _accepted(launch) and (launch.reached or 0) < Milestone.BOOT_STARTED for launch in launches
-        ),
+        accepted=bool(accepted),
+        accepted_without_boot=any((launch.reached or 0) < Milestone.BOOT_STARTED for launch in accepted),
         proved=proved,
         proved_at=last_proof.at if last_proof is not None else None,
         refusal_open=refusal_open,
         binding=binding,
-        reports_without_receipt=sum(not any(at <= report.at for at in receipts) for report in reports),
+        reports_without_receipt="unknown" if None in receipts else receipts.count(False),
     )
 
 
@@ -340,7 +397,7 @@ def readout(evidence: Evidence, repo: str, cutoff: float) -> dict:
 
 
 def _choice(value: object, allowed: Iterable[str], name: str) -> str:
-    if value not in set(allowed):
+    if not isinstance(value, str) or value not in set(allowed):
         raise ValueError(f"{name} is not a known value")
     return value
 
@@ -373,6 +430,10 @@ def _text(value: object, name: str) -> str:
     return value
 
 
+def _runner(value: object) -> str:
+    return _choice(value, SUPPORTED_RUNNERS, "runner")
+
+
 _SETUP = [tag.value for tag in ProjectSetupFailure]
 _FAILURE = [failure.value for failure in LaunchFailureClass]
 
@@ -384,17 +445,17 @@ def load_evidence(payload: Mapping) -> Evidence:
         "evidence",
     )
     configured = {
-        _text(repo, "repo").lower(): tuple(_text(runner, "runner") for runner in runners)
+        _text(repo, "repo").lower(): tuple(_runner(runner) for runner in runners)
         for repo, runners in dict(data.get("configured", {})).items()
     }
     bindings = {}
     for item in data.get("bindings", ()):
         row = _record(item, {"repo", "runner", "binding"}, "binding")
-        key = (_text(row["repo"], "repo").lower(), _text(row["runner"], "runner"))
+        key = (_text(row["repo"], "repo").lower(), _runner(row["runner"]))
         bindings[key] = _text(row["binding"], "binding")
     runs = tuple(
         RunEnd(
-            _time(row["at"], "at"), _text(row["repo"], "repo"), _text(row["runner"], "runner"),
+            _time(row["at"], "at"), _text(row["repo"], "repo"), _runner(row["runner"]),
             _flag(row["blocked"], "blocked"),
             _optional(row.get("setup_failure"), lambda v: ProjectSetupFailure(_choice(v, _SETUP, "setup_failure"))),
             _flag(row.get("outage", False), "outage"),
@@ -404,7 +465,7 @@ def load_evidence(payload: Mapping) -> Evidence:
     )
     persisted = tuple(
         PersistedPause(
-            _time(row["observed_at"], "observed_at"), _text(row["repo"], "repo"), _text(row["runner"], "runner"),
+            _time(row["observed_at"], "observed_at"), _text(row["repo"], "repo"), _runner(row["runner"]),
             _optional(row.get("failures"), lambda v: int(_time(v, "failures"))),
             _optional(row.get("setup_failure"), _choice, _SETUP, "setup_failure"),
             _optional(row.get("paused_until"), _time, "paused_until"),
@@ -415,7 +476,7 @@ def load_evidence(payload: Mapping) -> Evidence:
     )
     limits = tuple(
         LimitRefusal(
-            _time(row["at"], "at"), _text(row["runner"], "runner"),
+            _time(row["at"], "at"), _runner(row["runner"]),
             _choice(row["kind"], get_args(LimitKind), "kind"),
             _choice(row.get("source", "error-text"), get_args(LimitSource), "source"),
             _optional(row.get("reset_at"), _time, "reset_at"),
@@ -426,19 +487,21 @@ def load_evidence(payload: Mapping) -> Evidence:
     )
     launches = tuple(
         Launch(
-            _time(row["at"], "at"), _text(row["repo"], "repo"), _text(row["runner"], "runner"),
+            _time(row["at"], "at"), _text(row["repo"], "repo"), _runner(row["runner"]),
             _optional(row.get("binding"), _text, "binding"),
             _optional(row.get("failure"), lambda v: LaunchFailureClass(_choice(v, _FAILURE, "failure"))),
             _optional(row.get("setup_failure"), lambda v: ProjectSetupFailure(_choice(v, _SETUP, "setup_failure"))),
             _optional(row.get("reached"), lambda v: Milestone[_choice(v, Milestone.__members__, "reached")]),
             _optional(row.get("outcome"), _choice, get_args(Outcome), "outcome"),
+            _optional(row.get("run"), _text, "run"),
         )
         for row in (_record(item, {f.name for f in fields(Launch)}, "launch") for item in data.get("launches", ()))
     )
     reports = tuple(
         Report(
-            _time(row["at"], "at"), _text(row["repo"], "repo"), _text(row["runner"], "runner"),
+            _time(row["at"], "at"), _text(row["repo"], "repo"), _runner(row["runner"]),
             _choice(row["outcome"], get_args(Outcome), "outcome"),
+            _optional(row.get("run"), _text, "run"),
         )
         for row in (_record(item, {f.name for f in fields(Report)}, "report") for item in data.get("reports", ()))
     )

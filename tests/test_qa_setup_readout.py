@@ -254,3 +254,87 @@ def test_unbounded_input_is_refused(bad) -> None:
     with pytest.raises(ValueError) as error:
         load_evidence(bad)
     assert "alice" not in str(error.value) and "raw provider" not in str(error.value)
+
+
+def test_replay_seeds_the_streak_from_a_persisted_snapshot() -> None:
+    snapshot = PersistedPause(T0, REPO, CLAUDE, CIRCUIT_THRESHOLD - 1, None, None, None)
+    fifth = RunEnd(T0 + 1, REPO, CLAUDE, blocked=True, setup_failure=REFUSED)
+    evidence = Evidence(persisted=(snapshot,), runs=(fifth,), complete_from=T0)
+
+    read = pause_scope(evidence, REPO, CLAUDE, T0 + 2)
+
+    assert (read.scope, read.cause, read.shared_until) == ("shared", "untagged-failure", T0 + 1 + CIRCUIT_BACKOFF_SECONDS)
+    assert pause_scope(evidence, REPO, CLAUDE, T0 + 0.5).scope == "none"
+
+
+def test_shared_backoff_holds_every_project_on_the_runner() -> None:
+    row = PersistedPause(T0, REPO, CLAUDE, CIRCUIT_THRESHOLD, None, None, T0 + CIRCUIT_BACKOFF_SECONDS)
+    evidence = Evidence(configured={OTHER: (CLAUDE,)}, persisted=(row,), complete_from=T0)
+
+    read = pause_scope(evidence, OTHER, CLAUDE, T0)
+    unknown = pause_scope(Evidence(configured={OTHER: (CLAUDE,)}, persisted=(row,)), OTHER, CLAUDE, T0)
+
+    assert (read.scope, read.cause, read.shared_until) == ("shared", "unknown", T0 + CIRCUIT_BACKOFF_SECONDS)
+    assert service_readout(evidence, OTHER, CLAUDE, T0).eligible == "no"
+    assert (unknown.scope, unknown.shared_until) == ("unknown", T0 + CIRCUIT_BACKOFF_SECONDS)
+    assert service_readout(Evidence(configured={OTHER: (CLAUDE,)}, persisted=(row,)), OTHER, CLAUDE, T0).eligible == "no"
+    assert pause_scope(evidence, OTHER, CLAUDE, T0 + CIRCUIT_BACKOFF_SECONDS).scope == "none"
+
+
+def test_a_later_error_does_not_end_an_active_trusted_cap() -> None:
+    weekly = LimitRefusal(10, CLAUDE, "rate-limit", "provider-usage", 604810, "weekly", "runner")
+    later = LimitRefusal(400, CLAUDE, "rate-limit")
+    evidence = Evidence(configured={REPO: (CLAUDE,)}, complete_from=0, limits=(weekly, later))
+
+    read = limit_readout(evidence, CLAUDE, 1000)
+
+    assert (read.retry_at, read.reset_at, read.reset_window, read.account, read.capped) == (
+        400 + BACKOFF_SECONDS, 604810, "weekly", "runner", "yes",
+    )
+    assert service_readout(evidence, REPO, CLAUDE, 1000).eligible == "no"
+    assert limit_readout(evidence, CLAUDE, 604810).capped == "unknown"
+
+
+def test_a_receipt_is_matched_to_its_own_run() -> None:
+    accepted = Launch(1, REPO, CLAUDE, "b1", reached=Milestone.RUNNER_ACCEPTED, run="r1")
+    refused = Launch(3, REPO, CLAUDE, "b1", failure=LaunchFailureClass.WORKSPACE_REFUSED, run="r2")
+    reports = (Report(2, REPO, CLAUDE, "blocked", run="r1"), Report(4, REPO, CLAUDE, "blocked", run="r2"))
+    unreferenced = (Report(2, REPO, CLAUDE, "blocked"), Report(4, REPO, CLAUDE, "blocked"))
+
+    def read(*items):
+        return service_readout(
+            Evidence(configured={REPO: (CLAUDE,)}, launches=(accepted, refused), reports=items), REPO, CLAUDE, 5,
+        ).reports_without_receipt
+
+    assert read(*reports) == 1
+    assert read(*unreferenced) == "unknown"
+    assert read(reports[0]) == 0
+
+
+def test_resolving_another_checkout_leaves_this_refusal_open() -> None:
+    refused_a = Launch(1, REPO, CLAUDE, "A", failure=LaunchFailureClass.WORKSPACE_REFUSED)
+    refused_b = Launch(2, REPO, CLAUDE, "B", failure=LaunchFailureClass.WORKSPACE_REFUSED)
+    pass_b = Launch(3, REPO, CLAUDE, "B", reached=Milestone.BUNDLE, outcome="pass")
+    pass_a = Launch(4, REPO, CLAUDE, "A", reached=Milestone.BUNDLE, outcome="pass")
+
+    def read(*launches):
+        evidence = Evidence(configured={REPO: (CLAUDE,)}, bindings={(REPO, CLAUDE): "A"}, launches=launches)
+        return service_readout(evidence, REPO, CLAUDE, 10).refusal_open
+
+    assert read(refused_a, refused_b, pass_b) is True
+    assert read(refused_a, refused_b, pass_b, pass_a) is False
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"configured": {"p": ["/private/synthetic/path", "user@example.test", "raw provider message"]}},
+        {"limits": [{"at": T0, "runner": "user@example.test", "kind": "rate-limit"}]},
+        {"reports": [{"at": T0, "repo": REPO, "runner": "/private/synthetic/path", "outcome": "pass"}]},
+    ],
+    ids=["configured", "limit", "report"],
+)
+def test_unsupported_runner_names_are_refused(bad) -> None:
+    with pytest.raises(ValueError) as error:
+        load_evidence(bad)
+    assert "private" not in str(error.value) and "example" not in str(error.value)
