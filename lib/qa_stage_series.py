@@ -27,6 +27,8 @@ from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
 MAX_SLOTS = 50_000
 MAX_CONFLICTS_PER_SLOT = 8
+MAX_ATTEMPTS_PER_TICK = 2_000
+MAX_FILE_BYTES = 8 * 1024 * 1024
 _LIB = Path(__file__).resolve().parent
 _COMPARISON_MODULES = (
     "qa_stage_series", "qa_stage_replay", "qa_stage_watch", "qa_stage_clock", "qa_stage_budget",
@@ -208,7 +210,7 @@ _RUNNER = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 class Tick:
     slot: int
     status: Literal["ok", "missed"]
-    reason: Literal["lanes-unreadable", "progress-unreadable"] | None = None
+    reason: Literal["lanes-unreadable", "progress-unreadable", "over-cap"] | None = None
     outcome: Literal["written", "unchanged", "conflict"] = "written"
 
 
@@ -240,12 +242,15 @@ def export_tick(
             pass
     except OSError:
         return _commit(study, Tick(slot, "missed", "progress-unreadable"), tick)
+    groups = {slug: _groups(slug, project_lanes, settings.window_start) for slug, project_lanes in lanes.items()}
+    if sum(map(len, groups.values())) > MAX_ATTEMPTS_PER_TICK:
+        return _commit(study, Tick(slot, "missed", "over-cap"), tick)
     recorder = ProgressRecorder(progress)
     held = {**tick, "projects": {}}
     tick["projects"] = {}
-    for slug, project_lanes in lanes.items():
+    for slug, project_groups in groups.items():
         project = pseudonym(study.key, "project", slug.casefold())
-        pairs = _rows(study.key, recorder, slug, project_lanes, at)
+        pairs = _rows(study.key, recorder, slug, project_groups, at)
         tick["projects"][project] = [row for row, _ in pairs]
         held["projects"][project] = [entry for _, entry in pairs]
     return _commit(study, Tick(slot, "ok"), tick, held)
@@ -264,15 +269,24 @@ def _read_lanes(
         return None
 
 
-def _rows(
-    key: bytes, recorder: ProgressRecorder, slug: str, lanes: list[dict], at: float,
-) -> list[tuple[dict, dict]]:
+def _groups(slug: str, lanes: list[dict], window_start: float) -> list[list[dict]]:
     groups: dict[object, list[dict]] = {}
     for index, lane in enumerate(lanes):
         if str(lane.get("repo", "")).lower() == slug.lower():
             groups.setdefault(_attempt(lane) or index, []).append(lane)
+    return [group for group in groups.values() if not all(_ended_before(lane, window_start) for lane in group)]
+
+
+def _ended_before(lane: dict, window_start: float) -> bool:
+    finished = _stamp(lane.get("finished_at"))
+    return finished is not None and finished < window_start and lane.get("lifecycle_unreadable") is not True
+
+
+def _rows(
+    key: bytes, recorder: ProgressRecorder, slug: str, groups: list[list[dict]], at: float,
+) -> list[tuple[dict, dict]]:
     rows = []
-    for group in groups.values():
+    for group in groups:
         attempt, roles, lifecycle = _attempts(group, slug)[0]
         try:
             if attempt is not None:
@@ -338,6 +352,9 @@ def _commit(study: Study, tick: Tick, body: dict[str, object], held: dict[str, o
         body["reason"] = tick.reason
     tick_bytes = _canonical(body)
     held_bytes = None if held is None else _canonical(held)
+    if max(len(tick_bytes), len(held_bytes or b"")) > MAX_FILE_BYTES:
+        header = {field: body[field] for field in ("schema", "settings", "slot", "at")}
+        return _commit(study, replace(tick, status="missed", reason="over-cap"), header)
     name = f"{tick.slot}.json"
     try:
         try:
