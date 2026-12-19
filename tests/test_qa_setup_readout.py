@@ -1,6 +1,11 @@
+import ast
 import json
 import sqlite3
-from contextlib import closing
+import subprocess
+import sys
+from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -8,12 +13,17 @@ import pytest
 from lib.dispatch.schema import StateSchema
 from lib.qa_cloud import BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, CIRCUIT_THRESHOLD, _runner_failed
 from lib.qa_lane_progress import LaunchFailureClass, Milestone
-from lib.qa_runners.claude_cloud import ProjectSetupFailure
+from lib.qa_runners.claude_cloud import BotSshTarget, ClaudeCloudConfig, ClaudeCloudRunner, ProjectSetupFailure
 from lib.qa_setup_readout import (
     Evidence, Launch, LimitRefusal, PersistedPause, Report, RunEnd, limit_readout, load_evidence, pause_scope,
     readout, service_readout,
 )
 from lib.queue import SQLiteJobQueue
+from scripts import qa_setup_readout as cli_script
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "qa_setup_readout.py"
+OPERATIONS_DOC = ROOT / "knowledge-base" / "OPERATIONS.md"
 
 REPO = "acme/app"
 OTHER = "acme/other"
@@ -367,3 +377,589 @@ def test_readout_refuses_unbounded_values_built_without_the_loader(evidence) -> 
 def test_readout_emits_supported_runners_built_without_the_loader() -> None:
     result = readout(Evidence(configured={"p": (CLAUDE, CURSOR)}), "p", T0)
     assert list(result["runners"]) == [CLAUDE, CURSOR]
+
+
+def _utc(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _write_fixture(tmp_path: Path, name: str, payload: dict) -> Path:
+    path = tmp_path / name
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _run_cli(
+    evidence: Path, *args: str, project: str = REPO, as_of: float = T0 + 100, subprocess_exec: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    argv = [
+        "--evidence", str(evidence),
+        "--project", project,
+        "--as-of", _utc(as_of),
+        *args,
+    ]
+    if subprocess_exec:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *argv],
+            text=True,
+            capture_output=True,
+            cwd=evidence.parent,
+        )
+    stdout, stderr = StringIO(), StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        try:
+            code = cli_script.main(argv)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+    return subprocess.CompletedProcess(argv, code, stdout.getvalue(), stderr.getvalue())
+
+
+def _dual_runner_before_payload() -> dict:
+    return {
+        "configured": {REPO: [CLAUDE, CURSOR]},
+        "bindings": [
+            {"repo": REPO, "runner": CLAUDE, "binding": "/private/host/claude-bot/checkout-a"},
+            {"repo": REPO, "runner": CURSOR, "binding": "/private/host/cursor-bot/checkout-b"},
+        ],
+        "complete_from": T0 - 60,
+        "runs": [
+            {"at": T0 + n * 10, "repo": REPO, "runner": CLAUDE, "blocked": True, "setup_failure": "workspace-refused"}
+            for n in range(CIRCUIT_THRESHOLD)
+        ],
+        "launches": [
+            {
+                "at": T0,
+                "repo": REPO,
+                "runner": CLAUDE,
+                "binding": "/private/host/claude-bot/checkout-a",
+                "failure": "workspace-refused",
+                "setup_failure": "workspace-refused",
+                "run": "run-secret-claude-1",
+            },
+        ],
+        "limits": [
+            {
+                "at": T0 + 20,
+                "runner": CURSOR,
+                "kind": "monthly-usage",
+                "source": "provider-usage",
+                "reset_at": T0 + WEEK,
+                "reset_window": "monthly",
+                "account": "shared",
+            },
+        ],
+        "readers": [
+            {"at": T0 + 50, "runner": CLAUDE, "reader": "pause", "status": "available"},
+            {"at": T0 + 50, "runner": CLAUDE, "reader": "usage", "status": "available"},
+            {"at": T0 + 50, "runner": CLAUDE, "reader": "progress", "status": "available"},
+            {"at": T0 + 50, "runner": CURSOR, "reader": "pause", "status": "available"},
+            {"at": T0 + 50, "runner": CURSOR, "reader": "usage", "status": "available"},
+            {"at": T0 + 50, "runner": CURSOR, "reader": "progress", "status": "available"},
+        ],
+    }
+
+
+def test_cli_redacted_fixture_shows_route_refusals_quality_scope_retry_and_recovery(tmp_path: Path) -> None:
+    fixture = _write_fixture(tmp_path, "before.json", _dual_runner_before_payload())
+    original = fixture.read_bytes()
+    cutoff = T0 + 100
+
+    json_res = _run_cli(fixture, "--format", "json", as_of=cutoff, subprocess_exec=True)
+    assert json_res.returncode == 0, json_res.stderr
+    report = json.loads(json_res.stdout)
+
+    assert report["as_of"] == _utc(cutoff)
+    assert report["route"] == [CLAUDE, CURSOR]
+    claude, cursor = report["runners"][CLAUDE], report["runners"][CURSOR]
+
+    assert (claude["position"], claude["role"]) == (1, "primary")
+    assert claude["refusal"]["category"] == "workspace-refused"
+    assert claude["evidence_quality"]["status"] == "complete"
+    assert claude["scope"]["pause"] == "project"
+    assert claude["next_retry"]["project_pause_until"] == _utc(T0 + (CIRCUIT_THRESHOLD - 1) * 10 + CIRCUIT_BACKOFF_SECONDS)
+    assert claude["recovery"]["status"] == "unrecovered"
+    assert claude["recovery"]["proved"] == "no"
+    assert claude["next_action"]["code"] == "attended-workspace-trust"
+    assert claude["next_action"]["owner"] == "host-operator"
+
+    assert (cursor["position"], cursor["role"]) == (2, "fallback")
+    assert cursor["refusal"]["category"] == "monthly-usage"
+    assert cursor["evidence_quality"]["status"] == "complete"
+    assert cursor["scope"]["pause"] == "none"
+    assert cursor["scope"]["account"] == "shared"
+    assert cursor["next_retry"]["worker_retry_at"] == _utc(T0 + 20 + BACKOFF_SECONDS)
+    assert cursor["next_retry"]["provider_reset_at"] == _utc(T0 + WEEK)
+    assert cursor["next_retry"]["provider_reset_window"] == "monthly"
+    assert cursor["recovery"]["status"] == "unrecovered"
+    assert cursor["next_action"]["code"] == "wait-reset-or-owner-spending"
+    assert cursor["next_action"]["owner"] == "product-owner"
+
+    text_res = _run_cli(fixture, "--format", "text", as_of=cutoff, subprocess_exec=True)
+    assert text_res.returncode == 0, text_res.stderr
+    assert "1. claude-cloud (primary)" in text_res.stdout
+    assert "2. cursor-cloud (fallback)" in text_res.stdout
+    assert "workspace-refused" in text_res.stdout
+    assert "monthly-usage" in text_res.stdout
+    assert "attended-workspace-trust" in text_res.stdout
+    assert "wait-reset-or-owner-spending" in text_res.stdout
+
+    for output in (json_res.stdout, text_res.stdout):
+        for secret in ("acme", "/private", "claude-bot", "cursor-bot", "checkout-a", "run-secret"):
+            assert secret not in output
+    assert fixture.read_bytes() == original
+
+
+def test_cli_missing_and_later_only_records_stay_unknown(tmp_path: Path) -> None:
+    cutoff = T0 + 100
+    later_only = {
+        "configured": {REPO: [CLAUDE, CURSOR]},
+        "complete_from": cutoff + 10,
+        "persisted": [
+            {
+                "observed_at": cutoff + 60,
+                "repo": REPO,
+                "runner": CLAUDE,
+                "failures": None,
+                "setup_failure": None,
+                "paused_until": None,
+                "backoff_until": None,
+            },
+        ],
+        "limits": [
+            {"at": cutoff + 30, "runner": CURSOR, "kind": "rate-limit"},
+        ],
+        "launches": [
+            {
+                "at": cutoff + 20,
+                "repo": REPO,
+                "runner": CLAUDE,
+                "binding": "b1",
+                "reached": "BUNDLE",
+                "outcome": "pass",
+            },
+        ],
+        "readers": [
+            {"at": cutoff + 1, "runner": CLAUDE, "reader": "pause", "status": "available"},
+            {"at": cutoff + 1, "runner": CLAUDE, "reader": "usage", "status": "available"},
+            {"at": cutoff + 1, "runner": CLAUDE, "reader": "progress", "status": "available"},
+        ],
+    }
+    fixture = _write_fixture(tmp_path, "later.json", later_only)
+    res = _run_cli(fixture, "--format", "json", as_of=cutoff)
+    assert res.returncode == 0, res.stderr
+    report = json.loads(res.stdout)
+
+    for runner in (CLAUDE, CURSOR):
+        item = report["runners"][runner]
+        assert item["refusal"]["category"] == "unknown"
+        assert item["scope"]["pause"] == "unknown"
+        assert item["service"]["eligible"] == "unknown"
+        assert item["evidence_quality"]["status"] == "unknown"
+        assert item["evidence_quality"]["history"] == "missing-or-later-only"
+        assert item["evidence_quality"]["readers"] == {
+            "pause": "unknown", "usage": "unknown", "progress": "unknown",
+        }
+        assert item["recovery"]["status"] == "unknown"
+        assert item["recovery"]["proved"] == "no"
+
+    missing = _write_fixture(tmp_path, "empty.json", {"configured": {}})
+    empty_res = _run_cli(missing, "--format", "json", as_of=cutoff)
+    assert empty_res.returncode == 0, empty_res.stderr
+    empty_report = json.loads(empty_res.stdout)
+    assert empty_report["route"] == []
+    assert empty_report["route_status"] == "unknown"
+
+
+@pytest.mark.parametrize("reader_kind", ["pause", "usage", "progress"])
+def test_cli_unavailable_reader_cannot_be_interpreted_as_healthy(tmp_path: Path, reader_kind: str) -> None:
+    cutoff = T0 + 100
+    payload = {
+        "configured": {REPO: [CLAUDE]},
+        "bindings": [{"repo": REPO, "runner": CLAUDE, "binding": "b1"}],
+        "complete_from": T0 - 10,
+        "persisted": [
+            {
+                "observed_at": cutoff,
+                "repo": REPO,
+                "runner": CLAUDE,
+                "failures": None,
+                "setup_failure": None,
+                "paused_until": None,
+                "backoff_until": None,
+            },
+        ],
+        "launches": [
+            {"at": T0 + 10, "repo": REPO, "runner": CLAUDE, "binding": "b1", "reached": "BUNDLE", "outcome": "pass"},
+        ],
+        "readers": [
+            {"at": T0 + 50, "runner": CLAUDE, "reader": "pause", "status": "available"},
+            {"at": T0 + 50, "runner": CLAUDE, "reader": "usage", "status": "available"},
+            {"at": T0 + 50, "runner": CLAUDE, "reader": "progress", "status": "available"},
+            {"at": T0 + 50, "runner": CLAUDE, "reader": reader_kind, "status": "unavailable"},
+        ],
+    }
+    fixture = _write_fixture(tmp_path, f"unavail-{reader_kind}.json", payload)
+    res = _run_cli(fixture, "--format", "json", as_of=cutoff)
+    assert res.returncode == 0, res.stderr
+    item = json.loads(res.stdout)["runners"][CLAUDE]
+
+    assert item["evidence_quality"]["status"] == "unavailable"
+    assert item["evidence_quality"]["unavailable_readers"] == [reader_kind]
+    assert item["service"]["eligible"] == "unknown"
+    assert item["recovery"]["status"] == "unavailable"
+    assert item["next_action"]["code"] == "restore-unavailable-reader"
+    if reader_kind == "pause":
+        assert item["scope"]["pause"] == "unknown"
+    if reader_kind == "usage":
+        assert item["limit"]["capped"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("raw", "extra_args"),
+    [
+        ('{"configured": {"acme/app": ["claude-cloud"]}, "configured": {}}', ()),
+        ('{"configured": {"acme/app": ["claude-cloud"]}, "secret_note": "alice@example.com"}', ()),
+        ('{"configured": {"acme/app": ["claude-cloud"]}, "readers": [{"at": 1, "runner": "claude-cloud", "reader": "usage", "status": "bogus"}]}', ()),
+        ('{"configured": {"acme/app": ["claude-cloud"]}}', ("--as-of", "2026-12-19T12:00:00-05:00")),
+    ],
+    ids=["duplicate-key", "unknown-field", "bad-reader-status", "non-utc-cutoff"],
+)
+def test_cli_refuses_malformed_or_unbounded_fixture_without_leaking(
+    tmp_path: Path, raw: str, extra_args: tuple[str, ...],
+) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text(raw, encoding="utf-8")
+    argv = ["--evidence", str(path), "--project", REPO]
+    if "--as-of" not in extra_args:
+        argv.extend(["--as-of", _utc(T0)])
+    argv.extend(extra_args)
+    stdout, stderr = StringIO(), StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        try:
+            code = cli_script.main(argv)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+    assert code == 2
+    assert stdout.getvalue() == ""
+    err = stderr.getvalue()
+    assert "cannot read" in err or "UTC" in err
+    assert "alice" not in err and "bogus" not in err
+
+
+def _after_payload(
+    *,
+    binding: str = "/private/host/claude-bot/checkout-a",
+    launches: list[dict] | None = None,
+    reports: list[dict] | None = None,
+    readers: list[dict] | None = None,
+    persisted: list[dict] | None = None,
+) -> dict:
+    base = _dual_runner_before_payload()
+    base["bindings"] = [
+        {"repo": REPO, "runner": CLAUDE, "binding": binding},
+        {"repo": REPO, "runner": CURSOR, "binding": "/private/host/cursor-bot/checkout-b"},
+    ]
+    if launches is not None:
+        base["launches"] = base["launches"] + launches
+    if reports is not None:
+        base["reports"] = reports
+    if readers is not None:
+        base["readers"] = readers
+    if persisted is not None:
+        base["persisted"] = persisted
+    return base
+
+
+def test_checklist_before_and_after_requires_right_binding_boot_evidence_and_settlement(tmp_path: Path) -> None:
+    before_cutoff = T0 + 100
+    after_cutoff = T0 + 5000
+    before = _write_fixture(tmp_path, "before.json", _dual_runner_before_payload())
+
+    def check(name: str, payload: dict) -> dict:
+        after = _write_fixture(tmp_path, f"{name}.json", payload)
+        res = _run_cli(
+            before,
+            "--after-evidence", str(after),
+            "--after-as-of", _utc(after_cutoff),
+            "--format", "json",
+            as_of=before_cutoff,
+        )
+        assert res.returncode == 0, res.stderr
+        for secret in ("acme", "/private", "claude-bot", "checkout-a", "run-secret"):
+            assert secret not in res.stdout
+        return json.loads(res.stdout)["checklist"][CLAUDE]
+
+    clear_persisted = [
+        {
+            "observed_at": after_cutoff,
+            "repo": REPO,
+            "runner": CLAUDE,
+            "failures": None,
+            "setup_failure": None,
+            "paused_until": None,
+            "backoff_until": None,
+        },
+    ]
+
+    expired_only = check("expired", _after_payload(persisted=clear_persisted))
+    assert (expired_only["status"], expired_only["declared_recovered"]) == ("still-refused", False)
+    assert expired_only["checks"]["accepted_on_right_binding"] is False
+
+    wrong_binding = check(
+        "wrong-binding",
+        _after_payload(
+            persisted=clear_persisted,
+            launches=[
+                {
+                    "at": before_cutoff + 200,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "binding": "/private/host/claude-bot/other-checkout",
+                    "reached": "BUNDLE",
+                    "outcome": "pass",
+                    "run": "r-wrong",
+                },
+                {
+                    "at": before_cutoff + 250,
+                    "repo": OTHER,
+                    "runner": CLAUDE,
+                    "binding": "/private/host/claude-bot/checkout-a",
+                    "reached": "BUNDLE",
+                    "outcome": "pass",
+                    "run": "r-other-repo",
+                },
+            ],
+        ),
+    )
+    assert wrong_binding["declared_recovered"] is False
+    assert wrong_binding["checks"]["accepted_on_right_binding"] is False
+
+    report_only = check(
+        "report-only",
+        _after_payload(
+            persisted=clear_persisted,
+            reports=[{"at": before_cutoff + 300, "repo": REPO, "runner": CLAUDE, "outcome": "pass", "run": "r-ghost"}],
+        ),
+    )
+    assert report_only["declared_recovered"] is False
+    assert report_only["checks"]["accepted_on_right_binding"] is False
+
+    no_boot = check(
+        "no-boot",
+        _after_payload(
+            persisted=clear_persisted,
+            launches=[
+                {
+                    "at": before_cutoff + 300,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "binding": "/private/host/claude-bot/checkout-a",
+                    "reached": "CHECKOUT_DONE",
+                    "run": "r-stall-1",
+                },
+            ],
+        ),
+    )
+    assert (no_boot["status"], no_boot["declared_recovered"]) == ("accepted-stall", False)
+    assert no_boot["escalation"] == "escalate-accepted-stall"
+    assert no_boot["checks"] == {
+        "accepted_on_right_binding": True,
+        "boot": False,
+        "scenario_evidence": False,
+        "settlement": False,
+    }
+
+    no_bundle = check(
+        "no-bundle",
+        _after_payload(
+            persisted=clear_persisted,
+            launches=[
+                {
+                    "at": before_cutoff + 300,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "binding": "/private/host/claude-bot/checkout-a",
+                    "reached": "CHECKPOINT",
+                    "run": "r-stall-2",
+                },
+            ],
+        ),
+    )
+    assert (no_bundle["status"], no_bundle["declared_recovered"]) == ("accepted-stall", False)
+    assert no_bundle["escalation"] == "escalate-accepted-stall"
+    assert no_bundle["checks"] == {
+        "accepted_on_right_binding": True,
+        "boot": True,
+        "scenario_evidence": False,
+        "settlement": False,
+    }
+
+    unsettled = check(
+        "unsettled",
+        _after_payload(
+            persisted=clear_persisted,
+            launches=[
+                {
+                    "at": before_cutoff + 300,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "binding": "/private/host/claude-bot/checkout-a",
+                    "reached": "BUNDLE",
+                    "outcome": "blocked",
+                    "run": "r-stall-3",
+                },
+            ],
+        ),
+    )
+    assert (unsettled["status"], unsettled["declared_recovered"]) == ("accepted-stall", False)
+    assert unsettled["checks"]["scenario_evidence"] is True
+    assert unsettled["checks"]["settlement"] is False
+
+    blind_after = check(
+        "blind-after",
+        _after_payload(
+            persisted=clear_persisted,
+            launches=[
+                {
+                    "at": before_cutoff + 300,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "binding": "/private/host/claude-bot/checkout-a",
+                    "reached": "BUNDLE",
+                    "outcome": "pass",
+                    "run": "r-ok-blind",
+                },
+            ],
+            readers=[
+                {"at": after_cutoff - 10, "runner": CLAUDE, "reader": "pause", "status": "available"},
+                {"at": after_cutoff - 10, "runner": CLAUDE, "reader": "usage", "status": "unavailable"},
+                {"at": after_cutoff - 10, "runner": CLAUDE, "reader": "progress", "status": "available"},
+            ],
+        ),
+    )
+    assert (blind_after["status"], blind_after["declared_recovered"]) == ("reader-unavailable", False)
+
+    switched_binding = check(
+        "switched-binding",
+        _after_payload(
+            binding="/private/host/claude-bot/checkout-new",
+            persisted=clear_persisted,
+            launches=[
+                {
+                    "at": before_cutoff + 300,
+                    "repo": REPO,
+                    "runner": CLAUDE,
+                    "binding": "/private/host/claude-bot/checkout-new",
+                    "reached": "BUNDLE",
+                    "outcome": "pass",
+                    "run": "r-new-binding",
+                },
+            ],
+        ),
+    )
+    assert (switched_binding["status"], switched_binding["declared_recovered"]) == ("still-refused", False)
+    assert switched_binding["escalation"] is None
+
+    recovered_payload = _after_payload(
+        persisted=clear_persisted,
+        launches=[
+            {
+                "at": before_cutoff + 300,
+                "repo": REPO,
+                "runner": CLAUDE,
+                "binding": "/private/host/claude-bot/checkout-a",
+                "reached": "BUNDLE",
+                "outcome": "pass",
+                "run": "r-recovered",
+            },
+        ],
+        reports=[{"at": before_cutoff + 320, "repo": REPO, "runner": CLAUDE, "outcome": "pass", "run": "r-recovered"}],
+        readers=[
+            {"at": after_cutoff - 10, "runner": CLAUDE, "reader": "pause", "status": "available"},
+            {"at": after_cutoff - 10, "runner": CLAUDE, "reader": "usage", "status": "available"},
+            {"at": after_cutoff - 10, "runner": CLAUDE, "reader": "progress", "status": "available"},
+            {"at": after_cutoff - 10, "runner": CURSOR, "reader": "pause", "status": "available"},
+            {"at": after_cutoff - 10, "runner": CURSOR, "reader": "usage", "status": "available"},
+            {"at": after_cutoff - 10, "runner": CURSOR, "reader": "progress", "status": "available"},
+        ],
+    )
+    recovered = check("recovered", recovered_payload)
+    assert (recovered["status"], recovered["declared_recovered"], recovered["escalation"]) == ("recovered", True, None)
+    assert recovered["checks"] == {
+        "accepted_on_right_binding": True,
+        "boot": True,
+        "scenario_evidence": True,
+        "settlement": True,
+    }
+
+    after_stall_path = tmp_path / "no-boot.json"
+    text_res = _run_cli(
+        before,
+        "--after-evidence", str(after_stall_path),
+        "--after-as-of", _utc(after_cutoff),
+        "--format", "text",
+        as_of=before_cutoff,
+        subprocess_exec=True,
+    )
+    assert text_res.returncode == 0, text_res.stderr
+    assert "accepted-stall" in text_res.stdout
+    assert "escalate-accepted-stall" in text_res.stdout
+
+
+def test_script_has_no_provider_probe_or_executable_trust_action() -> None:
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"), filename=str(SCRIPT))
+    forbidden_imports = {"subprocess", "socket", "urllib", "http", "requests", "pty", "sqlite3", "shutil"}
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "os":
+                assert fn.attr not in {"system", "popen", "execv", "execve", "execvp", "execvpe", "spawnv"}
+            elif isinstance(fn, ast.Name):
+                assert fn.id not in {"eval", "exec"}
+    assert imported.isdisjoint(forbidden_imports), imported & forbidden_imports
+
+
+def test_operations_guide_documents_attended_recovery_and_claude_cloud_rules(tmp_path: Path) -> None:
+    doc = OPERATIONS_DOC.read_text(encoding="utf-8")
+    assert "## Diagnose QA setup readiness and recover" in doc
+    section = doc.split("## Diagnose QA setup readiness and recover", 1)[1].split("\n## ", 1)[0]
+
+    section_lower = section.lower()
+    for required in (
+        "scripts/qa_setup_readout.py",
+        "--evidence",
+        "--project",
+        "--as-of",
+        "--after-evidence",
+        "orch_host",
+        "remote_target_from_machines",
+        "ORCH_QA_CLAUDE_WORK_ROOT",
+        "workdir_root",
+        "checkouts/<owner>__<repo>/<branch_slug>",
+        "ORCH_QA_CLAUDE_ENVIRONMENTS",
+        "ORCH_QA_CLAUDE_CONFIG_DIR",
+        "ccpool_",
+        "/remote-env",
+        "AccountPool",
+        "folder-specific",
+        "ambiguous",
+        "confirmed reset",
+        "spending decision",
+        "naturally accepted",
+        "boot",
+        "scenario evidence",
+        "settlement",
+        "qa_stage_watch.py",
+        "unavailable",
+    ):
+        assert required.lower() in section_lower, f"missing {required!r} in OPERATIONS.md section"
+
+    runner = ClaudeCloudRunner(ClaudeCloudConfig(config_dir=None, work_root=tmp_path / "qa-root"), home=tmp_path)
+    assert runner.checkout_path_for(REPO, "main") == (tmp_path / "qa-root" / "checkouts" / "acme__app" / "main").resolve()
+    target = BotSshTarget("box", "box-claude-bot", "claude-bot", "/home/claude-bot/factory-work")
+    assert target.work_root == "/home/claude-bot/factory-work/qa-claude"
