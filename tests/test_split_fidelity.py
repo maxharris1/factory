@@ -624,3 +624,24 @@ def test_child_goal_inside_a_longer_sentence_leaves_the_parent_goal_whole():
     (_, first), _ = _split(LEGACY_ROOT.replace(SENTENCE, narrative), int(ROOT), plan, 7001)
     assert f"> {narrative}\n\n" in first
     assert "From #7000 (Why, What to build):" in first
+
+
+def test_child_goal_equal_to_the_opening_words_of_a_sentence_leaves_the_sentence_whole():
+    narrative = "Show the total price including tax and shipping before payment."
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", "Goal: Show the total price")
+    children = _split(LEGACY_ROOT.replace(SENTENCE, narrative), int(ROOT), plan, 7001)
+    split = children + _split(children[0][1], 7001, CHILD_PLAN, 7003)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert f"> {narrative}\n\n" in body, body
+        assert parse_intake(body, ()).defects == ()
+
+
+def test_child_goal_equal_to_a_whole_unpunctuated_paragraph_is_cut_once():
+    narrative = "Show the total price including tax and shipping before payment"
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", f"Goal: {narrative}")
+    children = _split(LEGACY_ROOT.replace(SENTENCE, narrative), int(ROOT), plan, 7001)
+    split = children + _split(children[0][1], 7001, CHILD_PLAN, 7003)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert parse_intake(body, ()).defects == ()

@@ -711,7 +711,8 @@ def _without(shown: list[str], paragraph: str) -> str:
     left = paragraph
     for text in shown:
         words = r"\s+".join(map(re.escape, text.split()))
-        left = re.sub(rf"(?:\A|(?<=[.!?;]\s)|(?<=\n))[ \t]*{words}(?=\s|\Z)[ \t]*", "", left)
+        end = r"(?=\s|\Z)" if re.search(r"[.!?;]\Z", text.strip()) else r"(?=[ \t]*\Z)"
+        left = re.sub(rf"(?:\A|(?<=[.!?;]\s)|(?<=\n))[ \t]*{words}{end}[ \t]*", "", left)
     return paragraph if left == paragraph else re.sub(r"\n[ \t]*(?=\n)", "", left).strip()
 
 
