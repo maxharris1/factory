@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from lib import account_doctor, lane_limit, usage_readings
+from lib.dispatch import jobs as dispatch_jobs
 from lib.dispatch.jobs import QUEUE_DECISION_CHANGES, JobsMixin
 from lib.dispatcher import Dispatcher
 from lib.factory_md import FactoryRouting
@@ -54,6 +55,10 @@ def review_actions(request):
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch, review_actions):
+    return _rig(tmp_path, monkeypatch, review_actions)
+
+
+def _rig(tmp_path, monkeypatch, review_actions=None):
     now = [100.0]
     dispatcher, queue = setup(tmp_path, now, review_actions=review_actions)
     config = MachinesConfig(
@@ -568,8 +573,10 @@ CATEGORIES = (
     "|available|chosen|unknown"
 )
 DECISION = re.compile(
-    rf"(wait|reroute) source=({CATEGORIES})( ({'|'.join(KNOWN_HARNESSES)})=({CATEGORIES}))*"
+    rf"eligible source=available"
+    rf"|(wait|reroute) source=({CATEGORIES})( ({'|'.join(KNOWN_HARNESSES)})=({CATEGORIES}))*"
 )
+ELIGIBLE = "eligible source=available"
 CLAUDE_WRITER = {
     "builder": "claude", "builder_model": "claude-opus-5-5",
     "reviewer": "codex", "reviewer_model": "gpt-6.2-sol",
@@ -1026,10 +1033,11 @@ def restart(dispatcher, queue):
 
 
 class _FaultyDecisionConnection:
-    def __init__(self, connection, *, in_transaction=None, failing="'queue-decision"):
+    def __init__(self, connection, *, in_transaction=None, failing="'queue-decision", value=None):
         self._connection = connection
         self._in_transaction = in_transaction
         self._failing = failing
+        self._value = value
 
     def __getattr__(self, name):
         return getattr(self._connection, name)
@@ -1048,7 +1056,7 @@ class _FaultyDecisionConnection:
         return self._in_transaction
 
     def execute(self, sql, *args):
-        if self._failing in sql:
+        if self._failing in sql and (self._value is None or self._value in (args[0] if args else ())):
             raise sqlite3.OperationalError("database disk image is malformed")
         return self._connection.execute(sql, *args)
 
@@ -1237,3 +1245,197 @@ def test_a_dropped_transaction_during_reroute_decision_retries_once(rig, monkeyp
     )
     assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
     assert [detail.split()[0] for _, _, detail in decisions(queue, original.id)] == ["reroute"]
+
+
+def test_eligible_and_wait_transitions_are_bounded(rig):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+
+    def poll(refused):
+        dispatcher.refused_harnesses = frozenset(refused)
+        dispatcher.reconcile_jobs()
+        now[0] += 1
+
+    for _ in range(3):
+        poll(())
+    poll({"codex", "gemini"})
+    for _ in range(20):
+        poll(())
+        poll({"codex", "gemini"})
+    last_wait = now[0] - 1
+
+    rows = decisions(queue, original.id)
+    kept = [(at, detail) for event, at, detail in rows if event == "queue-decision"]
+    assert len(kept) == QUEUE_DECISION_CHANGES
+    assert kept[0][0] == 102.0
+    for (eligible_at, eligible), (wait_at, wait) in zip(kept[::2], kept[1::2]):
+        assert (eligible, wait_at) == (ELIGIBLE, eligible_at + 1)
+        assert wait.startswith("wait ")
+    assert [(event, at) for event, at, _ in rows if event == "queue-decision-last"] == [
+        ("queue-decision-last", last_wait),
+    ]
+
+    poll(())
+    poll({"codex"})
+    rows = decisions(queue, original.id)
+    assert [event for event, _, _ in rows].count("queue-decision") == QUEUE_DECISION_CHANGES + 1
+    assert rows[-1][2].startswith("reroute ")
+    assert [job.request.recipient for job in jobs(queue)] == ["codex", "gemini"]
+
+
+class _DropWrites(dict):
+    def __setitem__(self, key, value):
+        pass
+
+
+def _eligible_fast_path(tmp_path, monkeypatch, *, remember):
+    dispatcher, queue, now, roles = _rig(tmp_path, monkeypatch)
+    roles["review"] = REVIEW_POOL[:3]
+    if not remember:
+        dispatcher._eligible_at = _DropWrites()
+    original = codex_review(queue)
+    calls = {"account_loads": 0, "placement_blocked": 0}
+    for name in calls:
+        def counting(*args, _name=name, _real=getattr(dispatch_jobs, name), **kwargs):
+            calls[_name] += 1
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(dispatch_jobs, name, counting)
+    statements = []
+    checking = [False]
+    connect = queue.connect
+
+    def traced():
+        connection = connect()
+        connection.set_trace_callback(lambda sql: checking[0] and statements.append(sql))
+        return connection
+
+    dispatcher._connect = traced
+    exhausted = JobsMixin._failover_exhausted
+
+    def checked(self, *args):
+        checking[0] = True
+        try:
+            return exhausted(self, *args)
+        finally:
+            checking[0] = False
+
+    monkeypatch.setattr(JobsMixin, "_failover_exhausted", checked)
+    for _ in range(5):
+        dispatcher.reconcile_jobs()
+        now[0] += 1
+    return dispatcher, queue, now, original, calls, statements
+
+
+def test_eligible_fast_path_writes_nothing_until_a_decision(tmp_path, monkeypatch):
+    with monkeypatch.context() as patch:
+        _, twin, _, _, twin_calls, _ = _eligible_fast_path(
+            tmp_path / "twin", patch, remember=False,
+        )
+    dispatcher, queue, now, original, calls, statements = _eligible_fast_path(
+        tmp_path / "run", monkeypatch, remember=True,
+    )
+
+    writes = [
+        sql for sql in statements
+        if re.match(r"\s*(INSERT|UPDATE|DELETE)\b", sql, re.I) and re.search(r"\bjob(s|_events)\b", sql)
+    ]
+    assert statements and writes == []
+    assert calls == twin_calls and calls["account_loads"] > 0
+    [job] = jobs(queue)
+    assert (job.state, job.last_activity_at) == ("queued", original.last_activity_at)
+    assert decisions(queue, original.id) == []
+    assert dispatcher._eligible_at == {original.id: 104.0}
+
+    dispatcher.refused_harnesses = frozenset({"codex", "gemini"})
+    dispatcher.reconcile_jobs()
+    wait = decisions(queue, original.id)[1][2]
+    assert decisions(queue, original.id) == [
+        ("queue-decision", 104.0, ELIGIBLE),
+        ("queue-decision", 105.0, wait),
+        ("queue-decision-last", 105.0, wait),
+    ]
+    assert dispatcher._eligible_at == {}
+
+
+@pytest.mark.parametrize("when", ["between-passes", "mid-check"])
+def test_a_claim_after_an_eligible_check_records_nothing(rig, monkeypatch, when):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    dispatcher.reconcile_jobs()
+    assert dispatcher._eligible_at == {original.id: 100.0}
+    now[0] += 1
+    if when == "between-passes":
+        assert queue.claim("codex").id == original.id
+    else:
+        placeability = JobsMixin._harness_placeability
+        claimed = []
+
+        def claiming(self, *args):
+            if not claimed:
+                claimed.append(queue.claim("codex"))
+            return placeability(self, *args)
+
+        monkeypatch.setattr(JobsMixin, "_harness_placeability", claiming)
+    dispatcher.refused_harnesses = frozenset({"codex", "gemini"})
+    for _ in range(2):
+        dispatcher.reconcile_jobs()
+        now[0] += 1
+
+    assert decisions(queue, original.id) == []
+    assert [(job.id, job.state, job.request.recipient) for job in jobs(queue)] == [
+        (original.id, "running", "codex"),
+    ]
+    assert cancellations(queue) == []
+    assert dispatcher._eligible_at == {}
+
+    queue.release(original.id, owner="codex")
+    dispatcher.reconcile_jobs()
+    assert [(event, detail.split(" ")[0]) for event, _, detail in decisions(queue, original.id)] == [
+        ("queue-decision", "wait"), ("queue-decision-last", "wait"),
+    ]
+
+
+def _exhausted_after_checks(tmp_path, monkeypatch, branch, *, checks):
+    dispatcher, queue, now, roles = _rig(tmp_path, monkeypatch)
+    logged = []
+    dispatcher.log = logged.append
+    roles["review"] = REVIEW_POOL[:3] if branch == "reroute" else REVIEW_POOL[:2]
+    connect = queue.connect
+    dispatcher._connect = lambda: _FaultyDecisionConnection(
+        connect(), failing="INSERT INTO job_events", value=ELIGIBLE,
+    )
+    original = codex_review(queue)
+    for _ in range(3):
+        if checks:
+            dispatcher.reconcile_jobs()
+        now[0] += 1
+    exhaust(dispatcher, queue, original, "lane", now[0])
+    dispatcher.reconcile_jobs()
+    return queue, original, logged
+
+
+@pytest.mark.parametrize("branch", ["wait", "reroute"])
+def test_a_failed_eligible_record_leaves_scheduling_unchanged(tmp_path, monkeypatch, branch):
+    with monkeypatch.context() as patch:
+        twin, twin_original, _ = _exhausted_after_checks(
+            tmp_path / "twin", patch, branch, checks=False,
+        )
+        expected = _timeline(twin, [twin_original])
+    queue, original, logged = _exhausted_after_checks(tmp_path / "run", monkeypatch, branch, checks=True)
+
+    assert _timeline(queue, [original]) == expected
+    assert decisions(queue, original.id) == []
+    assert [line.split(": ", 1)[1] for line in logged if "queue-decision" in line] == [
+        "queue-decision unavailable: OperationalError",
+    ]
+    if branch == "reroute":
+        [successor] = jobs(queue)[1:]
+        assert (successor.request.recipient, successor.dedupe_key) == ("gemini", f"failover:{original.id}")
+        route = _routing(successor)
+        writer = family_for(route["builder"], route["builder_model"])[0]
+        assert writer == "anthropic" != family_for(route["reviewer"], route["reviewer_model"])[0]
+    else:
+        assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
