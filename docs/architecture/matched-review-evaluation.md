@@ -58,10 +58,12 @@ Every refusal raises `MatchError`.
   merge marker (`packet reveals review history or merge state`): a verdict
   word such as `approve`, `revise`, `blocked` or `request changes`, `verdict`,
   `re-review`, `merged`, `merge state`, `round 1` or `rounds=2`, or a phrase
-  such as `prior round`. This holds whatever verdicts the current arms gave.
-  Each field is scanned raw, before serialization, with `_`, quotes and
-  camelCase humps as word breaks, so `rounds=2` on its own line,
-  `{"rounds": 2}`, `merged_at` and `mergedAt` are all refused.
+  such as `prior round`, `2 rounds`, `two rounds`, `rounds of review` or
+  `review round`. This holds whatever verdicts the current arms gave.
+  Each field is scanned raw and again with camelCase humps split, before
+  serialization, with `_`, `-` and quotes as word breaks, so `rounds=2` on its
+  own line, `{"rounds": 2}`, `merged_at`, `mergedAt`, `reReviewed` and
+  `review_round_count` are all refused.
 - `lock`: a ledger that no longer matches its digest, judgments that are not a
   list, a missing or extra key in a judgment or a finding ruling, an unknown or
   duplicate packet, a packet digest mismatch, findings that are not exactly the

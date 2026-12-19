@@ -17,9 +17,12 @@ _RULING_KEYS = frozenset({"rule", "reproduction", "duplicate_of"})
 _JUDGE = re.compile(r"[a-zA-Z0-9._-]+")
 _HISTORY = re.compile(
     r"(?<![a-z0-9])(?:approv(?:e|ed|es|al)|revise[ds]?|blocked|rejected|verdicts?|request[ _-]?changes"
-    r"|changes[ _-]?requested|re-?review(?:ed)?|(?:un)?merged|merge[ _-]?(?:state|status))(?![a-z0-9])"
+    r"|changes[ _-]?requested|re[\s_-]?review(?:ed|s|ing)?|(?:un)?merged|merge[ _-]?(?:state|status))(?![a-z0-9])"
     r"|(?<![a-z0-9])rounds?[\"']?\s*(?:[=:#]|\d)"
-    r"|(?<![a-z0-9])(?:first|second|third|prior|previous|earlier|last|next|final)\s+rounds?(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:first|second|third|prior|previous|earlier|last|next|final|\d+(?:st|nd|rd|th)?"
+    r"|one|two|three|four|five|several|multiple|many)[\s_-]+rounds?(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:review|verdict)[\s_-]*rounds?(?![a-z0-9])"
+    r"|(?<![a-z0-9])rounds?[\s_-]*(?:of[\s_-]+review|count|number|history|total)"
 )
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
@@ -178,7 +181,7 @@ def packets(manifest: Manifest, *, salt: str) -> tuple[dict, list[dict]]:
         fields += [finding["text"] for finding in packet["findings"]]
         if any(identity in field.casefold() for field in fields for identity in identities):
             raise MatchError(f"{case_id}: packet reveals identity")
-        if any(_HISTORY.search(_CAMEL.sub(" ", field).casefold()) for field in fields):
+        if any(_HISTORY.search(text.casefold()) for field in fields for text in (field, _CAMEL.sub(" ", field))):
             raise MatchError(f"{case_id}: packet reveals review history or merge state")
         entries[packet["packet_id"]] = {
             "case_id": case_id,

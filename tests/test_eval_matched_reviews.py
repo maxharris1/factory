@@ -132,6 +132,15 @@ def test_lock_holds_judge_blind_and_rejects_mismatched_inputs() -> None:
         ("evidence", '{"mergedAt": "2026-12-12T00:00:00Z"}'),
         ("evidence", "{'round': 2}"),
         ("finding", "status:\tblocked"),
+        ("evidence", '{"reReviewed": true}'),
+        ("evidence", '{"re_reviewed": true}'),
+        ("evidence", '{"review_round_count": 2}'),
+        ("evidence", '{"roundCount": 2}'),
+        ("evidence", '{"reviewRounds": 3}'),
+        ("evidence", "After 2 rounds of review the regression persists."),
+        ("finding", "After 2 rounds of review the regression persists."),
+        ("finding", "Still broken after two rounds."),
+        ("finding", "Raised again in the 2nd round"),
     )
     for where, leak in history_leaks:
         leaky_cases = [dataclasses.replace(cases[0], evidence=leak), cases[1]] if where == "evidence" else cases
@@ -143,6 +152,8 @@ def test_lock_holds_judge_blind_and_rejects_mismatched_inputs() -> None:
         "Round the float before comparing",
         "Rounding error\nin the emerged_total helper",
         '{"approvals_required": 2}',
+        "Round-trip the payload twice before comparing",
+        '{"rounding_mode": "half_even", "reviewer_count": 2}',
     ):
         ok_reviews = _replace_review(revised, 0, findings=(clean,))
         _, ok_sent = packets(pin(cases, ok_reviews, calibration_ids=()), salt="salt-0")
