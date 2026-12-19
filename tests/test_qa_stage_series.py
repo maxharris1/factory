@@ -27,6 +27,7 @@ from lib.qa_lane_progress import (
     ProgressRecorder,
     ProviderState,
     ReadTally,
+    StopReply,
     Upload,
     _parse_observation,
     _parse_payload,
@@ -36,7 +37,7 @@ from lib.qa_lane_progress import (
     observe,
 )
 from lib.qa_stage_budget import parse_policy
-from lib.qa_stage_replay import ReplaySpec
+from lib.qa_stage_replay import ReplaySpec, load_snapshots
 from lib.qa_stage_series import (
     MAX_CONFLICTS_PER_SLOT,
     MAX_SLOTS,
@@ -1163,7 +1164,6 @@ def test_export_leaves_input_bytes_unchanged(tmp_path, monkeypatch):
 
 
 SEAL = dataclasses.replace(SETTINGS, window_stop=T0 + 240)
-SEALED = b'{"schema":1,"slots":{"expected":5,"missed":%s,"ok":%s},"spec":"%s","status":"sealed"}'
 
 
 def exported(tmp_path, statuses, lanes=(), *, settings=SEAL, name="study"):
@@ -1183,9 +1183,14 @@ def export_slot(root, slot, status, lanes=(), *, settings=SEAL):
     return export_tick(root, settings, at=at, progress=progress, observations=source)
 
 
-def sealed_bytes(ok, missed):
-    return SEALED % (json.dumps(missed).replace(" ", "").encode(), json.dumps(ok).replace(" ", "").encode(),
-                     SEAL.spec.digest.encode())
+def assert_sealed(out, ok, missed):
+    body = json.loads((out / "seal.json").read_bytes())
+    assert (body["status"], body["spec"]) == ("sealed", SEAL.spec.digest)
+    assert body["slots"] == {"expected": 5, "ok": ok, "missed": missed}
+    assert sorted(p.name for p in out.iterdir()) == ["project-1", "project-2", "seal.json"]
+    for project in ("project-1", "project-2"):
+        assert [p.name for p in (out / project).iterdir()] == ["snapshots"]
+        assert sorted(p.name for p in (out / project / "snapshots").iterdir()) == sorted(f"{n}.json" for n in ok)
 
 
 def failed_bytes(reason, slot):
@@ -1222,11 +1227,14 @@ def test_empty_tick_differs_from_missed_read(tmp_path):
     assert json.loads((root / "ticks" / "1.json").read_bytes())["reason"] == "progress-unreadable"
     out = tmp_path / "out"
     assert seal_study(root, SEAL, out) == Seal("sealed")
-    assert_seal(out, sealed_bytes([0, 2, 3, 4], [1]))
-    assert json.loads((out / "seal.json").read_bytes())["slots"] == {"expected": 5, "ok": [0, 2, 3, 4], "missed": [1]}
+    assert_sealed(out, [0, 2, 3, 4], [1])
+    assert json.loads((out / "project-1" / "snapshots" / "2.json").read_bytes()) == {"at": T0 + 120, "attempts": []}
+    assert not (out / "project-1" / "snapshots" / "1.json").exists()
 
 
-def test_repeated_tick_is_byte_identical_noop_and_conflict_is_kept_apart(tmp_path):
+def test_repeated_tick_is_byte_identical_noop_and_conflict_is_kept_apart(tmp_path, monkeypatch):
+    key = secrets.token_bytes(32)
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: key)
     lanes = [lane("lid-a", started=30)]
     root = exported(tmp_path, ["ok"] * 5, lanes)
     for slot in range(5):
@@ -1234,7 +1242,7 @@ def test_repeated_tick_is_byte_identical_noop_and_conflict_is_kept_apart(tmp_pat
     once = exported(tmp_path, ["ok"] * 5, lanes, name="once")
     assert seal_study(root, SEAL, tmp_path / "twice-out") == seal_study(once, SEAL, tmp_path / "once-out")
     assert (tmp_path / "twice-out" / "seal.json").read_bytes() == (tmp_path / "once-out" / "seal.json").read_bytes()
-    assert_seal(tmp_path / "once-out", sealed_bytes([0, 1, 2, 3, 4], []))
+    assert_sealed(tmp_path / "once-out", [0, 1, 2, 3, 4], [])
 
     kept = committed(root, 2)
     assert export_slot(root, 2, "missed", lanes).outcome == "conflict"
@@ -1311,6 +1319,18 @@ def statuses_with(lanes, *missed):
     )
 
 
+def malformed_row(tmp_path, monkeypatch):
+    (tmp_path / "progress").mkdir()
+    write_attempt(tmp_path / "progress", Attempt("lid-a", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)])
+    root = exported(tmp_path, ["ok"] * 5, [lane("lid-a")])
+    path = root / "ticks" / "2.json"
+    tick = json.loads(path.read_bytes())
+    [row] = [row for rows in tick["projects"].values() for row in rows]
+    row["progress"]["observed"]["NOT_A_MILESTONE"] = T0
+    path.write_bytes(series._canonical(tick))
+    return root
+
+
 LIVE = [lane("lid-a", started=90)]
 LAUNCHED = [{**lane("lid-a", started=30), "launch_called_at": T0 + 150}]
 
@@ -1323,6 +1343,7 @@ LAUNCHED = [{**lane("lid-a", started=30), "launch_called_at": T0 + 150}]
     (never_exported, "missing-history", 3),
     (foreign_tick, "incompatible-settings", 2),
     (duplicate, "conflicting-duplicate", 2),
+    (malformed_row, "interrupted", 2),
     (statuses_with(LIVE, 2), "decisive-miss", 2),
     (statuses_with(LIVE, 1), None, None),
     (statuses_with([], 4), "decisive-miss", 4),
@@ -1330,8 +1351,8 @@ LAUNCHED = [{**lane("lid-a", started=30), "launch_called_at": T0 + 150}]
     (statuses_with(LAUNCHED, 2), None, None),
 ], ids=[
     "interrupted-tick", "stray-temp", "lone-conflict-half", "respaced-tick", "missing-history", "foreign-tick",
-    "conflicting-duplicate", "miss-while-live", "miss-before-start", "trailing-miss", "miss-after-launch",
-    "miss-before-launch",
+    "conflicting-duplicate", "malformed-row", "miss-while-live", "miss-before-start", "trailing-miss",
+    "miss-after-launch", "miss-before-launch",
 ])
 def test_seal_fails_closed(tmp_path, monkeypatch, build, reason, slot):
     root = build(tmp_path, monkeypatch)
@@ -1351,6 +1372,174 @@ def test_seal_fails_closed(tmp_path, monkeypatch, build, reason, slot):
     assert tree(root) == before
 
 
+A1 = Attempt("lid-a", "run-1", 1, "claude-cloud")
+A2 = Attempt("lid-a", "run-2", 2, "codex-cloud")
+B1 = Attempt("lid-b", "run-1", 1, "claude-cloud")
+X1 = Attempt("lid-x", "run-3", 1, "claude-cloud")
+TIMELINE_LANES = [
+    lane("lid-a"),
+    lane("lid-a", attempt=2, runner="codex-cloud", run_id="run-2"),
+    lane("lid-b", kind="base-check", pr=8, started=120),
+    lane("lid-x", run_id="run-3", repo=OTHER, pr="12"),
+    lane("lid-u", attempt=None),
+    lane("lid-s", run_id="run-4", kind="smoke"),
+]
+ACCEPTED, STARTED, DONE = (0, M.RUNNER_ACCEPTED), (50, M.CHECKOUT_STARTED), (100, M.CHECKOUT_DONE)
+LATE = [(30, M.RUNNER_ACCEPTED), STARTED, DONE]
+TIMELINE_STEPS = [
+    [(A1, [ACCEPTED], {}), (A2, [], {})],
+    [
+        (A1, [ACCEPTED, STARTED], {"provider": ProviderState("queued", T0 + 40), "heartbeat_at": T0 + 55}),
+        (A2, [], {"launch_failure": LaunchFailureClass.NO_REPLY, "stop": StopReply("acknowledged", T0 + 60)}),
+    ],
+    [
+        (A1, [ACCEPTED, STARTED], {"provider": ProviderState("running", T0 + 100), "heartbeat_at": T0 + 110}),
+        (B1, [], {"observer": "unavailable"}),
+        (X1, [(90, M.RUNNER_ACCEPTED)], {}),
+    ],
+    [(A1, LATE, {"provider": ProviderState("finished", T0 + 100), "heartbeat_at": T0 + 110})],
+    [(A1, LATE, {"provider": ProviderState("finished", T0 + 200), "heartbeat_at": T0 + 240})],
+]
+
+
+def ordered_key(*, before):
+    return next(key for key in (bytes([n]) * 32 for n in range(256)) if all(
+        keyed(key, *first) < keyed(key, *second) for first, second in before
+    ))
+
+
+def series_study(tmp_path, steps, lanes):
+    root = tmp_path / "study"
+    init_study(root, SEAL)
+    progress = tmp_path / "progress"
+    progress.mkdir()
+    for slot, writes in enumerate(steps):
+        for attempt, milestones, fields in writes:
+            write_attempt(progress, attempt, milestones, **fields)
+        assert export_slot(root, slot, "ok", lanes).status == "ok"
+    return root
+
+
+def test_sealed_timeline_keeps_ordinals_and_separates_worker_producer_and_availability_times(tmp_path, monkeypatch):
+    key = ordered_key(before=[
+        (("project", PROJECT.casefold()), ("project", OTHER.casefold())),
+        (("attempt", PROJECT.casefold(), "lid-a", "run-1", "1", "claude-cloud"),
+         ("attempt", PROJECT.casefold(), "lid-a", "run-2", "2", "codex-cloud")),
+    ])
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: key)
+    root = series_study(tmp_path, TIMELINE_STEPS, TIMELINE_LANES)
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    assert_sealed(out, [0, 1, 2, 3, 4], [])
+    seal = json.loads((out / "seal.json").read_bytes())
+    assert seal["attempts"] == [
+        {"ordinal": "a1", "project": 1, "pr": 1, "runner": "claude-cloud", "role": "head", "number": 1,
+         "stratum": "first", "first_slot": 0},
+        {"ordinal": "a2", "project": 1, "pr": 1, "runner": "codex-cloud", "role": "head", "number": 2,
+         "stratum": "retry", "first_slot": 0},
+        {"ordinal": "a3", "project": 2, "pr": 2, "runner": "claude-cloud", "role": "head", "number": 1,
+         "stratum": "first", "first_slot": 0},
+        {"ordinal": "a4", "project": 1, "pr": 3, "runner": "claude-cloud", "role": "base-check", "number": 1,
+         "stratum": "first", "first_slot": 2},
+    ]
+    assert seal["facts"] == {"clamped": 1, "revisions": 2}
+    assert seal["excluded"] == {"unidentified": 5, "unknown-role": 5}
+
+    a1 = {"lane_id": "a1", "run_id": "a1", "attempt": 1, "runner": "claude-cloud"}
+    a2 = {"lane_id": "a2", "run_id": "a2", "attempt": 2, "runner": "codex-cloud"}
+    a3 = {"lane_id": "a3", "run_id": "a3", "attempt": 1, "runner": "claude-cloud"}
+    a4 = {"lane_id": "a4", "run_id": "a4", "attempt": 1, "runner": "claude-cloud"}
+    expected = {
+        "project-1": [
+            {"at": T0, "attempts": [
+                {"attempt": a1, "role": "head", "facts": [
+                    {"seen_at": T0, "worker_seen_at": T0, "produced_at": None, "fact": "RUNNER_ACCEPTED"},
+                ]},
+                {"attempt": a2, "role": "head", "facts": []},
+            ]},
+            {"at": T0 + 60, "attempts": [
+                {"attempt": a1, "role": "head", "facts": [
+                    {"seen_at": T0 + 60, "worker_seen_at": T0 + 60, "produced_at": None, "fact": "CHECKOUT_STARTED"},
+                    {"seen_at": T0 + 60, "worker_seen_at": T0 + 60, "produced_at": None,
+                     "fact": {"provider": "queued", "at": T0 + 60}},
+                    {"seen_at": T0 + 60, "worker_seen_at": None, "produced_at": T0 + 60, "fact": "heartbeat"},
+                ]},
+                {"attempt": a2, "role": "head", "facts": [
+                    {"seen_at": T0 + 60, "worker_seen_at": None, "produced_at": None,
+                     "fact": {"launch_failure": "no-reply"}},
+                    {"seen_at": T0 + 60, "worker_seen_at": T0 + 60, "produced_at": None,
+                     "fact": {"stop": "acknowledged", "at": T0 + 60}},
+                ]},
+            ]},
+            {"at": T0 + 120, "attempts": [
+                {"attempt": a1, "role": "head", "facts": [
+                    {"seen_at": T0 + 120, "worker_seen_at": T0 + 120, "produced_at": None,
+                     "fact": {"provider": "running", "at": T0 + 120}},
+                    {"seen_at": T0 + 120, "worker_seen_at": None, "produced_at": T0 + 120, "fact": "heartbeat"},
+                ]},
+                {"attempt": a4, "role": "base-check", "facts": [
+                    {"seen_at": T0 + 120, "worker_seen_at": None, "produced_at": None, "fact": "observer-unavailable"},
+                ]},
+            ]},
+            {"at": T0 + 180, "attempts": [
+                {"attempt": a1, "role": "head", "facts": [
+                    {"seen_at": T0 + 180, "worker_seen_at": T0 + 120, "produced_at": None, "fact": "CHECKOUT_DONE"},
+                ]},
+            ]},
+            {"at": T0 + 240, "attempts": [
+                {"attempt": a1, "role": "head", "facts": [
+                    {"seen_at": T0 + 210, "worker_seen_at": T0 + 210, "produced_at": None,
+                     "fact": {"provider": "finished", "at": T0 + 210}},
+                    {"seen_at": T0 + 240, "worker_seen_at": None, "produced_at": T0 + 240, "fact": "heartbeat"},
+                ]},
+            ]},
+        ],
+        "project-2": [
+            {"at": T0, "attempts": [{"attempt": a3, "role": "head", "facts": []}]},
+            {"at": T0 + 60, "attempts": []},
+            {"at": T0 + 120, "attempts": [
+                {"attempt": a3, "role": "head", "facts": [
+                    {"seen_at": T0 + 90, "worker_seen_at": T0 + 90, "produced_at": None, "fact": "RUNNER_ACCEPTED"},
+                ]},
+            ]},
+            {"at": T0 + 180, "attempts": []},
+            {"at": T0 + 240, "attempts": []},
+        ],
+    }
+    for project, documents in expected.items():
+        files = [out / project / "snapshots" / f"{slot}.json" for slot in range(5)]
+        assert [path.read_bytes() for path in files] == [series._canonical(document) for document in documents]
+
+        loaded = load_snapshots([json.loads(path.read_bytes()) for path in files], project)
+        assert {attempt.lane_id: role for attempt, role in loaded.roles.items()} == {
+            "project-1": {"a1": "head", "a2": "head", "a4": "base-check"}, "project-2": {"a3": "head"},
+        }[project]
+        assert loaded.ticks == tuple(T0 + 60 * slot for slot in range(5))
+        assert [
+            (o.key.project, o.key.attempt.lane_id, o.seen_at - T0, o.fact,
+             None if o.produced_at is None else o.produced_at - T0)
+            for o in loaded.observations
+        ] == {
+            "project-1": [
+                ("project-1", "a1", 0, M.RUNNER_ACCEPTED, None),
+                ("project-1", "a1", 60, M.CHECKOUT_STARTED, None),
+                ("project-1", "a1", 60, ProviderState("queued", T0 + 60), None),
+                ("project-1", "a1", 60, "heartbeat", 60),
+                ("project-1", "a2", 60, LaunchFailureClass.NO_REPLY, None),
+                ("project-1", "a2", 60, StopReply("acknowledged", T0 + 60), None),
+                ("project-1", "a1", 120, ProviderState("running", T0 + 120), None),
+                ("project-1", "a1", 120, "heartbeat", 120),
+                ("project-1", "a4", 120, "observer-unavailable", None),
+                ("project-1", "a1", 180, M.CHECKOUT_DONE, None),
+                ("project-1", "a1", 210, ProviderState("finished", T0 + 210), None),
+                ("project-1", "a1", 240, "heartbeat", 240),
+            ],
+            "project-2": [("project-2", "a3", 90, M.RUNNER_ACCEPTED, None)],
+        }[project]
+
+
 def test_seal_output_is_owner_only_and_carries_only_tokens_digest_slots_and_counts(tmp_path, umask, monkeypatch):
     os.umask(0o022)
     lanes = [lane("lid-a", started=30), lane("lid-x", run_id="run-2", repo=OTHER, pr="12", started=30)]
@@ -1361,13 +1550,15 @@ def test_seal_output_is_owner_only_and_carries_only_tokens_digest_slots_and_coun
     os.umask(umask)
     for root, out, wanted in ((good, tmp_path / "good-out", "sealed"), (bad, tmp_path / "bad-out", "failed")):
         assert seal_study(root, SEAL, out).status == wanted
-        assert [p.name for p in out.iterdir()] == ["seal.json"]
+        if wanted == "sealed":
+            assert_sealed(out, [0, 1, 2, 3, 4], [])
+        else:
+            assert [p.name for p in out.iterdir()] == ["seal.json"]
         for path in every_path(out):
             assert path.lstat().st_mode & 0o7777 == (0o700 if path.is_dir() else 0o600)
-        raw = (out / "seal.json").read_bytes()
-        body = json.loads(raw)
+        body = json.loads((out / "seal.json").read_bytes())
         if wanted == "sealed":
-            assert set(body) == {"schema", "status", "spec", "slots"}
+            assert set(body) == {"schema", "status", "spec", "slots", "attempts", "facts", "excluded"}
             assert set(body["slots"]) == {"expected", "ok", "missed"}
             assert type(body["slots"]["expected"]) is int
             assert all(type(n) is int for n in body["slots"]["ok"] + body["slots"]["missed"])
@@ -1377,10 +1568,11 @@ def test_seal_output_is_owner_only_and_carries_only_tokens_digest_slots_and_coun
         tick = json.loads((root / "ticks" / "1.json").read_bytes())
         names = [*tick["projects"], *(row["attempt"] for rows in tick["projects"].values() for row in rows)]
         assert len(names) == 4
-        text = raw.decode()
         words = (PROJECT, PROJECT.casefold(), OTHER, OTHER.upper(), str(tmp_path), ".tmp",
-                 (root / "key").read_bytes().hex(), *names)
-        assert not [word for word in words if word in text]
+                 (root / "key").read_bytes().hex(), "lid-", "run-", '"12"', *names)
+        for path in every_path(out):
+            text = path.name if path.is_dir() else path.read_text()
+            assert not [word for word in words if word in text]
 
     before = tree(tmp_path / "good")
     monkeypatch.setattr(os, "replace", failing_replace("seal.json"))

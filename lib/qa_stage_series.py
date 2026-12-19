@@ -12,7 +12,7 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, get_args
@@ -20,8 +20,16 @@ from typing import Literal, get_args
 from lib.brief.qa import LaneKind
 from lib.dispatch.schema import QA_LANE_STATES
 from lib.qa_lane_diagnosis import load_observations, load_observations_from_db
-from lib.qa_lane_progress import BRIEF_REFUSED, ProgressRecorder, _serialize, _serialize_observation
-from lib.qa_stage_budget import BudgetPolicy
+from lib.qa_lane_progress import (
+    BRIEF_REFUSED,
+    Attempt,
+    LaneProgress,
+    ProgressRecorder,
+    _parse_payload,
+    _serialize,
+    _serialize_observation,
+)
+from lib.qa_stage_budget import BudgetPolicy, stratum_of
 from lib.qa_stage_replay import ReplaySpec
 from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
@@ -424,29 +432,200 @@ def seal_study(root: Path, settings: StudySettings, out: Path) -> Seal:
         raise StudyError("exists")
     last = int((settings.window_stop - settings.window_start) // settings.cadence_seconds)
     try:
-        study = open_study(root, settings)
+        study: Study | None = open_study(root, settings)
     except SettingsMismatch:
-        problems: list[_Problem] = [("incompatible-settings", None)]
-    else:
-        try:
-            problems, ok, missed = _scan(study, settings, last)
-        except OSError:
-            raise StudyError("unreadable") from None
-    if problems:
-        reason, slot = min(problems, key=lambda p: (get_args(SealReason).index(p[0]), -1 if p[1] is None else p[1]))
-        seal = Seal("failed", reason, slot)
-        body: dict[str, object] = {"schema": 1, "status": "failed", "reason": reason, "slot": slot}
-    else:
-        seal = Seal("sealed")
-        body = {
-            "schema": 1, "status": "sealed", "spec": settings.spec.digest,
-            "slots": {"expected": last + 1, "ok": ok, "missed": missed},
-        }
-    _write_seal(out, _canonical(body))
+        study = None
+    try:
+        tmp = Path(tempfile.mkdtemp(dir=out.parent, prefix=f".{out.name}."))
+    except OSError:
+        raise StudyError("unwritable") from None
+    try:
+        os.chmod(tmp, 0o700)
+        if study is None:
+            problems: list[_Problem] = [("incompatible-settings", None)]
+        else:
+            scope = [pseudonym(study.key, "project", p.casefold()) for p in settings.projects]
+            timeline = _Timeline(tmp, scope, settings.resolution_seconds)
+            try:
+                problems, ok, missed = _scan(study, settings, last, timeline)
+            except OSError:
+                raise StudyError("unreadable") from None
+        if problems:
+            reason, slot = min(
+                problems, key=lambda p: (get_args(SealReason).index(p[0]), -1 if p[1] is None else p[1]),
+            )
+            seal = Seal("failed", reason, slot)
+            body: dict[str, object] = {"schema": 1, "status": "failed", "reason": reason, "slot": slot}
+            for directory in tmp.glob("project-*"):
+                shutil.rmtree(directory)
+        else:
+            seal = Seal("sealed")
+            body = {
+                "schema": 1, "status": "sealed", "spec": settings.spec.digest,
+                "slots": {"expected": last + 1, "ok": ok, "missed": missed},
+                "attempts": list(timeline.roster.values()),
+                "facts": {"clamped": timeline.clamped, "revisions": len(timeline.revised)},
+                "excluded": timeline.excluded,
+            }
+        _write_private(tmp / "seal.json", _canonical(body))
+        os.rename(tmp, out)
+    except BaseException as failure:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if isinstance(failure, OSError):
+            raise StudyError("unwritable") from None
+        raise
     return seal
 
 
-def _scan(study: Study, settings: StudySettings, last: int) -> tuple[list[_Problem], list[int], list[int]]:
+class _Malformed(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class _Row:
+    attempt: str
+    pr: str | None
+    runner: str
+    role: LaneKind
+    number: int
+    progress: LaneProgress | None
+
+
+_PROBE = Attempt("probe", "probe", 1, "probe")
+
+
+def _parse_row(row: dict) -> _Row | Literal["unidentified", "unknown-role"]:
+    try:
+        attempt, pr, runner, role, number, progress = (
+            row[name] for name in ("attempt", "pr", "runner", "role", "number", "progress")
+        )
+    except KeyError:
+        raise _Malformed from None
+    if attempt is None:
+        return "unidentified"
+    if (
+        not (pr is None or isinstance(pr, str)) or not isinstance(runner, str) or not _RUNNER.fullmatch(runner)
+        or not (role is None or isinstance(role, str)) or type(number) is not int or number < 1
+    ):
+        raise _Malformed
+    if role not in get_args(LaneKind):
+        return "unknown-role"
+    return _Row(attempt, pr, runner, role, number, None if progress is None else _parse_progress(progress))
+
+
+def _parse_progress(raw: object) -> LaneProgress:
+    if not isinstance(raw, dict) or raw.keys() & _IDENTITY_KEYS:
+        raise _Malformed
+    try:
+        progress, _ = _parse_payload({**raw, **asdict(_PROBE)}, _PROBE, activity_observable=True)
+    except (KeyError, TypeError, ValueError):
+        raise _Malformed from None
+    if progress is None or (
+        "heartbeat_at" in raw and progress.heartbeat_at is None
+    ) or (raw.keys() & {"provider_state", "provider_state_at"} and progress.provider is None):
+        raise _Malformed
+    return progress
+
+
+class _Timeline:
+    def __init__(self, out: Path, scope: list[str], resolution: int) -> None:
+        self.out = out
+        self.projects = {project: n for n, project in enumerate(sorted(scope), 1)}
+        self.resolution = resolution
+        self.previous = -math.inf
+        self.roster: dict[tuple[str, str], dict[str, object]] = {}
+        self.prs: dict[tuple[str, str], int] = {}
+        self.sealed: dict[tuple[tuple[str, str], str], tuple[object, float | None]] = {}
+        self.revised: set[tuple[tuple[str, str], str]] = set()
+        self.clamped = 0
+        self.excluded = {"unidentified": 0, "unknown-role": 0}
+        try:
+            for n in self.projects.values():
+                _private_dir(out / f"project-{n}")
+                _private_dir(out / f"project-{n}" / "snapshots")
+        except OSError:
+            raise StudyError("unwritable") from None
+
+    def tick(self, slot: int, at: float, projects: dict[str, list[dict]]) -> None:
+        parsed = {project: [_parse_row(row) for row in rows] for project, rows in projects.items()}
+        documents = {}
+        for project, n in self.projects.items():
+            listed = []
+            for row in parsed[project]:
+                if isinstance(row, str):
+                    self.excluded[row] += 1
+                    continue
+                key = (project, row.attempt)
+                first = key not in self.roster
+                if first:
+                    self._enroll(key, n, row, slot)
+                facts = [] if row.progress is None else self._facts(key, row.progress, at)
+                if first or facts:
+                    entry = self.roster[key]
+                    ordinal = entry["ordinal"]
+                    identity = asdict(Attempt(ordinal, ordinal, entry["number"], entry["runner"]))
+                    listed.append((int(ordinal[1:]), {"attempt": identity, "role": entry["role"], "facts": facts}))
+            documents[n] = {"at": at, "attempts": [item for _, item in sorted(listed, key=lambda pair: pair[0])]}
+        self.previous = at
+        try:
+            for n, document in documents.items():
+                _write_private(self.out / f"project-{n}" / "snapshots" / f"{slot}.json", _canonical(document))
+        except OSError:
+            raise StudyError("unwritable") from None
+
+    def _enroll(self, key: tuple[str, str], project: int, row: _Row, slot: int) -> None:
+        ordinal = f"a{len(self.roster) + 1}"
+        pr = None if row.pr is None else self.prs.setdefault((key[0], row.pr), len(self.prs) + 1)
+        self.roster[key] = {
+            "ordinal": ordinal, "project": project, "pr": pr, "runner": row.runner, "role": row.role,
+            "number": row.number, "stratum": stratum_of(Attempt(ordinal, ordinal, row.number, row.runner)),
+            "first_slot": slot,
+        }
+
+    def _facts(self, key: tuple[str, str], progress: LaneProgress, at: float) -> list[dict[str, object]]:
+        q = self._quantize
+        seen: list[tuple[str, object, float | None, float | None, float | None]] = [
+            (m.name, m.name, q(t), None, None) for m, t in sorted(progress.observed.items())
+        ]
+        if progress.launch_failure is not None:
+            seen.append(("launch_failure", {"launch_failure": progress.launch_failure.value}, None, None, None))
+        if (stop := progress.stop) is not None:
+            t = q(stop.observed_at)
+            seen.append(("stop", {"stop": stop.reply_class, "at": t}, t, None, None))
+        if (provider := progress.provider) is not None:
+            t = q(provider.observed_at)
+            seen.append(("provider", {"provider": provider.state, "at": t}, t, None, t))
+        if progress.heartbeat_at is not None:
+            t = q(progress.heartbeat_at)
+            seen.append(("heartbeat", "heartbeat", None, t, t))
+        if progress.observer == "unavailable":
+            seen.append(("observer-unavailable", "observer-unavailable", None, None, None))
+        facts = []
+        for name, fact, worker, produced, advance in seen:
+            value = (fact, worker, produced)
+            known = self.sealed.get((key, name))
+            if known is not None and known[0] == value:
+                continue
+            if known is not None and not (advance is not None and advance > known[1]):
+                self.revised.add((key, name))
+                continue
+            self.sealed[(key, name)] = (value, advance)
+            candidate = next(t for t in (worker, produced, at) if t is not None)
+            if self.previous < candidate <= at:
+                seen_at = candidate
+            else:
+                seen_at = at
+                self.clamped += 1
+            facts.append({"seen_at": seen_at, "worker_seen_at": worker, "produced_at": produced, "fact": fact})
+        return facts
+
+    def _quantize(self, t: float) -> float:
+        return float(math.ceil(t / self.resolution) * self.resolution)
+
+
+def _scan(
+    study: Study, settings: StudySettings, last: int, timeline: _Timeline,
+) -> tuple[list[_Problem], list[int], list[int]]:
     problems: list[_Problem] = []
     files: dict[str, set[int]] = {"ticks": set(), "held": set()}
     halves: dict[str, set[str]] = {"tick": set(), "held": set()}
@@ -473,7 +652,7 @@ def _scan(study: Study, settings: StudySettings, last: int) -> tuple[list[_Probl
     for stem in halves["held"] - halves["tick"]:
         problems.append(("interrupted", int(stem.split("-")[0])))
 
-    scope = {pseudonym(study.key, "project", p.casefold()) for p in settings.projects}
+    scope = set(timeline.projects)
     spans: dict[tuple[str, str], list[float]] = {}
     unnamed: list[list[float]] = []
     ok: list[int] = []
@@ -493,6 +672,11 @@ def _scan(study: Study, settings: StudySettings, last: int) -> tuple[list[_Probl
             continue
         if held is None:
             missed.append(slot)
+            continue
+        try:
+            timeline.tick(slot, at, tick["projects"])
+        except _Malformed:
+            problems.append(("interrupted", slot))
             continue
         ok.append(slot)
         for project, entries in held["projects"].items():
@@ -588,19 +772,3 @@ def _span(lanes: list[dict]) -> list[float]:
     finished = [lane.get("finished_at") for lane in lanes]
     end = max(finished, default=math.inf) if all(_real(value) for value in finished) else math.inf
     return [min(map(start, lanes), default=-math.inf), end]
-
-
-def _write_seal(out: Path, payload: bytes) -> None:
-    try:
-        tmp = Path(tempfile.mkdtemp(dir=out.parent, prefix=f".{out.name}."))
-    except OSError:
-        raise StudyError("unwritable") from None
-    try:
-        os.chmod(tmp, 0o700)
-        _write_private(tmp / "seal.json", payload)
-        os.rename(tmp, out)
-    except BaseException as failure:
-        shutil.rmtree(tmp, ignore_errors=True)
-        if isinstance(failure, OSError):
-            raise StudyError("unwritable") from None
-        raise
