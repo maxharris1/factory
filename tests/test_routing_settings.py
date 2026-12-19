@@ -1468,3 +1468,24 @@ def test_remove_model_hides_unused_custom_and_builtin_slugs_and_blocks_in_use(tm
     routing_settings.add_model(db, "codex", "gpt-6-luna")
     with closing(sqlite3.connect(db)) as conn:
         assert "gpt-6-luna" in routing_settings.catalog(conn, SHIPPED)["codex"]
+
+
+@pytest.mark.parametrize(("cursor_review", "pool", "entry"), [(None, False, None), (0, True, 0)])
+def test_a_review_removal_save_leaves_no_share_entry_and_a_zero_share_keeps_one(
+    tmp_path, cursor_review, pool, entry
+):
+    db = tmp_path / "orch.db"
+    cursor = _block(build=20) if cursor_review is None else _block(build=20, review=cursor_review)
+    shares = {"claude": _block(build=80, review=40), "codex": _block(build=0, review=60), "cursor": cursor}
+    reviewers = [
+        _candidate(c.harness, c.model, c.effort)
+        for c in central_pool(SHIPPED, "review")
+        if pool or c.harness != "cursor"
+    ]
+    assert _save(db, "req-1", {"shares": shares, "pools": {"review": reviewers}}, expect=None).result == "applied"
+
+    with sqlite3.connect(db) as connection:
+        config, table = routing_settings.live_routing(connection, SHIPPED)
+
+    assert ("cursor" in {c.harness for c in central_pool(config, "review")}) is pool
+    assert {e.harness: e.share for e in table.entries_for("review")}.get("cursor") == entry

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -529,3 +530,350 @@ def test_a_replacement_builder_that_never_wrote_stays_out_of_the_writers(
     assert review is not None and review.request.action == "review"
     writers = json.loads(review.request.detail)["routing"]["writers"]
     assert [writer["harness"] for writer in writers] == ["claude"]
+
+
+def _pool(*harnesses: str) -> list[dict]:
+    return [
+        {"harness": c.harness, "model": c.model, "effort": c.effort}
+        for c in REVIEW_POOL
+        if c.harness in harnesses
+    ]
+
+
+CURSOR_REMOVED = {"shares": CURSOR_REVIEW_OFF, "pools": {"review": _pool("codex", "claude", "gemini")}}
+REMOVALS = pytest.mark.parametrize(
+    "removal", [CURSOR_REMOVED, CURSOR_REVIEW_OFF], ids=["pool-and-shares", "shares-only"]
+)
+CURSOR_ZERO = _override(
+    claude={"build": 75, "review": 40},
+    codex={"build": 8, "review": 60},
+    cursor={"build": 17, "review": 0},
+)
+
+
+def _ready_ticket(*extra, factory_config=ROUTED):
+    go = comment("go-1", _go(), author="grok-login", created_at=1)
+    ready = comment("ready-1", _ready("claude"), author="claude-login", created_at=2)
+    return ticket(go, ready, *extra, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=factory_config)
+
+
+def _live_reviews(queue):
+    return [
+        (job.state, job.request.recipient)
+        for job in _jobs(queue)
+        if job.request.action == "review" and job.state in ("queued", "running")
+    ]
+
+
+def _events(queue, event: str):
+    with queue.connect() as connection:
+        return [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT job_id, detail FROM job_events WHERE event = ? ORDER BY id", (event,)
+            )
+        ]
+
+
+@REMOVALS
+def test_reconcile_moves_queued_cursor_review_off_removed_reviewer(
+    tmp_path: Path, monkeypatch, removal: dict
+) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    v1 = _save_settings(queue, config, _override(claude={"build": 100}, cursor={"review": 100}), now=now[0])
+    go = comment("go-1", _go(), author="grok-login", created_at=1)
+    dispatcher.process(ticket(go, factory_config=ROUTED))
+    build = queue.claim("claude")
+    assert build is not None
+    queue.finish(build.id, owner="claude", handoff_comment_id="ready-1")
+    t = _ready_ticket()
+    dispatcher.process(t)
+    [review] = [job for job in _jobs(queue) if job.request.action == "review"]
+    assert (review.state, review.request.recipient) == ("queued", "cursor")
+
+    _save_settings(queue, config, removal, now=now[0] + 1, expect=v1)
+    dispatcher.reconcile_jobs()
+
+    assert queue.claim("cursor") is None
+    assert _live_reviews(queue) == [("queued", "codex")]
+    assert _cancellations(queue) == [(review.id, "rerouted-disabled-harness")]
+
+    dispatcher.process(t)
+
+    assert queue.claim("cursor") is None
+    assert _live_reviews(queue) == [("queued", "codex")]
+    assert len([job for job in _jobs(queue) if job.request.action == "review"]) == 2
+
+
+@REMOVALS
+def test_t6_auto_retry_skips_reviewer_removed_while_running(
+    tmp_path: Path, monkeypatch, removal: dict
+) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    review = _enqueue_review(queue, recipient="cursor", builder="claude")
+    running = queue.claim("cursor")
+    assert running is not None and running.id == review.id
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+
+    _save_settings(queue, config, removal, now=now[0])
+    dispatcher.reconcile_jobs()
+
+    [still] = _jobs(queue)
+    assert (still.state, still.request.recipient, still.finished_at) == ("running", "cursor", None)
+
+    queue.finish(running.id, owner="cursor", handoff_comment_id=None)
+    dispatcher.reconcile_jobs()
+
+    assert queue.claim("cursor") is None
+    retry = queue.claim("codex")
+    assert retry is not None and retry.request.action == "review"
+    assert (retry.request.attempt, retry.request.head) == (2, HEAD)
+    assert retry.dedupe_key == f"t6-retry:{review.id}:g2"
+    detail = json.loads(retry.request.detail)
+    assert detail["retry_of"] == review.id
+    assert "failover_of" not in detail and "resume" not in detail
+    assert detail["routing"]["reviewer"] == "codex"
+
+
+def test_zero_share_reviewer_kept_for_fallback(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    _save_settings(queue, config, CURSOR_ZERO, now=now[0])
+    with queue.connect() as connection:
+        snap = routing_settings.live_routing(connection, config)
+    picks = _router_picks(replace(ticket(factory_config=ROUTED), routing_snapshot=snap), frozenset(), guards=None)
+    assert picks is not None and picks.reviewer.harness != "cursor"
+
+    queued = _enqueue_review(queue, recipient="cursor", builder="claude")
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+    dispatcher.reconcile_jobs()
+    assert queue.claim("cursor").id == queued.id
+
+    codex = _enqueue_review(queue, recipient="codex", builder="claude", dedupe="rev-2")
+    dispatcher.refused_harnesses = frozenset({"codex"})
+    dispatcher.reconcile_jobs()
+    successor = queue.claim("cursor")
+    assert successor is not None
+    assert json.loads(successor.request.detail)["failover_of"] == codex.id
+
+
+GEMINI_REVIEWS = {
+    "shares": _override(
+        claude={"build": 75, "review": 20},
+        codex={"build": 8, "review": 60},
+        cursor={"build": 17},
+        gemini={"review": 20},
+    ),
+    "pools": {"review": _pool("codex", "claude", "gemini")},
+}
+
+
+@pytest.mark.parametrize(
+    ("control", "settings", "expected"),
+    [
+        ("named-pin", CURSOR_REMOVED, "cursor"),
+        ("project-override", CURSOR_REMOVED, "gemini"),
+        ("prior-writer", GEMINI_REVIEWS, "gemini"),
+        ("cross-family", CURSOR_REMOVED, "claude"),
+    ],
+)
+def test_removed_reviewer_controls(
+    tmp_path: Path, monkeypatch, control: str, settings: dict, expected: str
+) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    factory_config = ROUTED
+    go_fields = ""
+    extra: dict = {}
+    builder = "claude"
+    if control == "named-pin":
+        go_fields = "builder=claude reviewer=cursor "
+    elif control == "project-override":
+        factory_config = replace(
+            ROUTED,
+            routing=FactoryRouting(budget="medium", slots={"review": (("gemini", "gemini-4-neon", "high"),)}),
+        )
+    elif control == "prior-writer":
+        extra = {"writers": [{"harness": "codex", "model": "gpt-6.2-astra"}]}
+    else:
+        builder = "codex"
+    review = _enqueue_review(queue, recipient="cursor", builder=builder)
+    if extra:
+        detail = json.loads(review.request.detail)
+        detail["routing"].update(extra)
+        with queue.connect() as connection:
+            connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), review.id))
+            connection.commit()
+    _save_settings(queue, config, settings, now=now[0])
+    go = comment("go-1", _go(go_fields), author="grok-login", created_at=1)
+    dispatcher._polled[("owner/repo", "42")] = ticket(go, factory_config=factory_config)
+
+    dispatcher.reconcile_jobs()
+
+    assert _live_reviews(queue) == [("queued", expected)]
+    if expected != "cursor":
+        assert queue.claim("cursor") is None
+
+
+def test_removed_reviewer_with_no_independent_reviewer_never_reaches_it(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    review = _enqueue_review(queue, recipient="cursor", builder="claude")
+    _save_settings(queue, config, CURSOR_REMOVED, now=now[0])
+    dispatcher.refused_harnesses = frozenset({"codex"})
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+
+    dispatcher.reconcile_jobs()
+    dispatcher.reconcile_jobs()
+
+    assert queue.claim("cursor") is None
+    assert _live_reviews(queue) == []
+    assert _cancellations(queue) == [(review.id, "no-eligible-reviewer")]
+    with queue.connect() as connection:
+        state = connection.execute(
+            "SELECT stuck, stuck_reason FROM ticket_state WHERE ticket_id = '42'"
+        ).fetchone()
+    assert tuple(state) == (1, "no-eligible-reviewer")
+    assert [(job.request.action, job.request.recipient) for job in _jobs(queue)] == [
+        ("review", "cursor"),
+        ("stuck", "grok"),
+    ]
+
+
+def test_t6_retry_with_no_independent_reviewer_waits_for_one(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    review = _enqueue_review(queue, recipient="cursor", builder="claude")
+    running = queue.claim("cursor")
+    assert running is not None
+    _save_settings(queue, config, CURSOR_REMOVED, now=now[0])
+    queue.finish(running.id, owner="cursor", handoff_comment_id=None)
+    dispatcher.refused_harnesses = frozenset({"codex"})
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+
+    dispatcher.reconcile_jobs()
+    dispatcher.reconcile_jobs()
+
+    assert queue.claim("cursor") is None
+    assert _live_reviews(queue) == []
+    assert [job.id for job in queue.unhandled_failures()] == [review.id]
+    assert len(_events(queue, "retry-no-eligible-reviewer")) == 1
+
+    dispatcher.refused_harnesses = frozenset()
+    dispatcher.reconcile_jobs()
+    dispatcher.reconcile_jobs()
+
+    assert queue.claim("cursor") is None
+    retry = queue.claim("codex")
+    assert retry is not None and retry.request.attempt == 2
+    assert retry.dedupe_key == f"t6-retry:{review.id}:g2"
+    assert list(queue.unhandled_failures()) == []
+
+
+def test_removed_reviewer_reroute_loses_competing_claim(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    review = _enqueue_review(queue, recipient="cursor", builder="claude")
+    _save_settings(queue, config, CURSOR_REMOVED, now=now[0])
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+    live_routing = routing_settings.live_routing
+    claimed = []
+
+    def racing(connection, central):
+        if not claimed and sys._getframe(1).f_code.co_name == "_failover_exhausted":
+            claimed.append(queue.claim("cursor"))
+        return live_routing(connection, central)
+
+    monkeypatch.setattr(routing_settings, "live_routing", racing)
+    dispatcher.reconcile_jobs()
+
+    assert claimed[0] is not None and claimed[0].id == review.id
+    assert [(job.state, job.request.recipient) for job in _jobs(queue)] == [("running", "cursor")]
+    assert _cancellations(queue) == []
+
+
+def test_removed_reviewer_live_policy_recheck_under_transaction(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    review = _enqueue_review(queue, recipient="cursor", builder="claude")
+    v1 = _save_settings(queue, config, CURSOR_REMOVED, now=now[0])
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+    live_routing = routing_settings.live_routing
+    calls = []
+
+    def restored_before_lock(connection, central):
+        if sys._getframe(1).f_code.co_name != "_failover_exhausted":
+            return live_routing(connection, central)
+        calls.append(connection.in_transaction)
+        live = live_routing(connection, central)
+        if len(calls) == 1:
+            restored = {"shares": CURSOR_ZERO, "pools": {"review": _pool("codex", "claude", "cursor", "gemini")}}
+            _save_settings(queue, config, restored, now=now[0] + 1, expect=v1)
+        return live
+
+    monkeypatch.setattr(routing_settings, "live_routing", restored_before_lock)
+    dispatcher.reconcile_jobs()
+
+    assert calls == [False, True]
+    assert [(job.state, job.request.recipient) for job in _jobs(queue)] == [("queued", "cursor")]
+    assert queue.claim("cursor").id == review.id
+
+
+def test_removed_reviewer_reconcile_is_idempotent(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    review = _enqueue_review(
+        queue, recipient="cursor", builder="claude", source="qa-evidence", qa_evidence={"report": "r-1"}
+    )
+    _save_settings(queue, config, CURSOR_REMOVED, now=now[0])
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+
+    dispatcher.reconcile_jobs()
+    dispatcher.reconcile_jobs()
+
+    successors = [job for job in _jobs(queue) if job.id != review.id]
+    assert [(job.state, job.request.recipient, job.dedupe_key) for job in successors] == [
+        ("queued", "codex", f"failover:{review.id}")
+    ]
+    [successor] = successors
+    detail = json.loads(successor.request.detail)
+    assert (detail["round"], detail["brief"], detail["source"], detail["qa_evidence"]) == (
+        "1/3", "brief-1", "qa-evidence", {"report": "r-1"}
+    )
+    assert (successor.request.head, successor.request.attempt) == (HEAD, 1)
+
+
+def test_removed_reviewer_retry_still_waits_for_open_fix(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    review = _enqueue_review(queue, recipient="cursor", builder="claude")
+    running = queue.claim("cursor")
+    assert running is not None
+    queue.enqueue(
+        replace(review.request, action="fix", recipient="claude", detail=json.dumps({"routing": {}})),
+        dedupe_key="fix-1",
+    )
+    _save_settings(queue, config, CURSOR_REMOVED, now=now[0])
+    queue.finish(running.id, owner="cursor", handoff_comment_id=None)
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+
+    dispatcher.reconcile_jobs()
+
+    assert len(_events(queue, "retry-deferred")) == 1
+    assert [job.id for job in queue.unhandled_failures()] == [review.id]
+    assert _live_reviews(queue) == []
+
+
+def test_queued_build_reroutes_off_builder_removed_from_build_pool(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    review = _enqueue_review(queue, recipient="cursor", builder="claude")
+    build = queue.enqueue(
+        replace(review.request, action="build", recipient="cursor", head=None),
+        dedupe_key="build-1",
+    )
+    queue.cancel(review.id, "test")
+    pool = [
+        {"harness": c.harness, "model": c.model, "effort": c.effort}
+        for c in BUILD_POOL
+        if c.harness != "cursor"
+    ]
+    shares = _override(claude={"build": 90, "review": 40}, codex={"build": 10, "review": 60})
+    _save_settings(queue, config, {"shares": shares, "pools": {"build": pool}}, now=now[0])
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+
+    dispatcher.reconcile_jobs()
+
+    assert queue.claim("cursor") is None
+    assert (build.id, "rerouted-disabled-harness") in _cancellations(queue)
