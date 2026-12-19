@@ -42,7 +42,7 @@ from lib.qa_lane_progress import (
     observe,
 )
 from lib.qa_stage_budget import Stratum, parse_policy
-from lib.qa_stage_replay import ReplaySpec, load_snapshots
+from lib.qa_stage_replay import ReplaySpec, load_snapshots, replay
 from lib.qa_stage_series import (
     MAX_CONFLICTS_PER_SLOT,
     MAX_SLOTS,
@@ -367,6 +367,13 @@ def write_attempt(root, attempt, milestones, reads=None, failed=(), **fields):
         for offset in failed:
             record = fold_read(record, T0 + offset, ReadTally(listed=False))
         recorder._save_observation(record)
+
+
+def write_reads(root, attempt, events):
+    record = ObservationRecord(attempt)
+    for offset, read in events:
+        record = fold_read(record, T0 + offset, read)
+    ProgressRecorder(root)._save_observation(record)
 
 
 def write_export(path, lanes):
@@ -1337,6 +1344,18 @@ def malformed_row(tmp_path, monkeypatch):
     return root
 
 
+def late_read(tmp_path, monkeypatch):
+    progress = tmp_path / "progress"
+    progress.mkdir()
+    write_attempt(progress, A1, [ACCEPTED])
+    write_reads(progress, A1, [(0, HEALTHY)])
+    root = exported(tmp_path, ["ok", "ok"], [lane("lid-a")])
+    write_reads(progress, A1, [(0, HEALTHY), (50, ReadTally()), (90, HEALTHY)])
+    for slot in (2, 3, 4):
+        assert export_slot(root, slot, "ok", [lane("lid-a")]).status == "ok"
+    return root
+
+
 LIVE = [lane("lid-a", started=90)]
 LAUNCHED = [{**lane("lid-a", started=30), "launch_called_at": T0 + 150}]
 
@@ -1355,10 +1374,11 @@ LAUNCHED = [{**lane("lid-a", started=30), "launch_called_at": T0 + 150}]
     (statuses_with([], 4), "decisive-miss", 4),
     (statuses_with(LAUNCHED, 2, 3), "decisive-miss", 3),
     (statuses_with(LAUNCHED, 2), None, None),
+    (late_read, "reconstruction-mismatch", 2),
 ], ids=[
     "interrupted-tick", "stray-temp", "lone-conflict-half", "respaced-tick", "missing-history", "foreign-tick",
     "conflicting-duplicate", "malformed-row", "miss-while-live", "miss-before-start", "trailing-miss",
-    "miss-after-launch", "miss-before-launch",
+    "miss-after-launch", "miss-before-launch", "late-read",
 ])
 def test_seal_fails_closed(tmp_path, monkeypatch, build, reason, slot):
     root = build(tmp_path, monkeypatch)
@@ -1382,6 +1402,8 @@ A1 = Attempt("lid-a", "run-1", 1, "claude-cloud")
 A2 = Attempt("lid-a", "run-2", 2, "codex-cloud")
 B1 = Attempt("lid-b", "run-1", 1, "claude-cloud")
 X1 = Attempt("lid-x", "run-3", 1, "claude-cloud")
+Y1 = Attempt("lid-y", "run-5", 1, "claude-cloud")
+HEALTHY, LIST_FAILED = ReadTally(listed=True), ReadTally()
 TIMELINE_LANES = [
     lane("lid-a"),
     lane("lid-a", attempt=2, runner="codex-cloud", run_id="run-2"),
@@ -1389,6 +1411,7 @@ TIMELINE_LANES = [
     lane("lid-x", run_id="run-3", repo=OTHER, pr="12"),
     lane("lid-u", attempt=None),
     lane("lid-s", run_id="run-4", kind="smoke"),
+    lane("lid-y", run_id="run-5", repo=OTHER, pr="13", started=190, finished=230, state="reported"),
 ]
 ACCEPTED, STARTED, DONE = (0, M.RUNNER_ACCEPTED), (50, M.CHECKOUT_STARTED), (100, M.CHECKOUT_DONE)
 LATE = [(30, M.RUNNER_ACCEPTED), STARTED, DONE]
@@ -1404,7 +1427,19 @@ TIMELINE_STEPS = [
         (X1, [(90, M.RUNNER_ACCEPTED)], {}),
     ],
     [(A1, LATE, {"provider": ProviderState("finished", T0 + 100), "heartbeat_at": T0 + 110})],
-    [(A1, LATE, {"provider": ProviderState("finished", T0 + 200), "heartbeat_at": T0 + 240})],
+    [
+        (A1, LATE, {"provider": ProviderState("finished", T0 + 200), "heartbeat_at": T0 + 240}),
+        (Y1, [(195, M.RUNNER_ACCEPTED), (200, M.CHECKOUT_STARTED)], {}),
+    ],
+]
+A1_READS = [(0, HEALTHY), (20, HEALTHY), (45, LIST_FAILED), (75, HEALTHY), (110, HEALTHY)]
+X1_READS = [(70, HEALTHY), (100, HEALTHY), (115, HEALTHY), (150, HEALTHY), (170, HEALTHY)]
+TIMELINE_READS = [
+    [(A1, A1_READS[:1])],
+    [(A1, A1_READS[:3])],
+    [(A1, A1_READS), (X1, X1_READS[:2])],
+    [(X1, X1_READS)],
+    [(X1, [*X1_READS, (200, HEALTHY), (225, "poll-missed")]), (Y1, [(190, HEALTHY), (215, HEALTHY)])],
 ]
 
 TIMELINE_KEY = [
@@ -1420,7 +1455,7 @@ def ordered_key(*, before):
     ))
 
 
-def series_study(tmp_path, steps, lanes, settings=SEAL):
+def series_study(tmp_path, steps, lanes, settings=SEAL, reads=(), restart=None):
     root = tmp_path / "study"
     init_study(root, settings)
     progress = tmp_path / "progress"
@@ -1428,16 +1463,35 @@ def series_study(tmp_path, steps, lanes, settings=SEAL):
     for slot, writes in enumerate(steps):
         for attempt, milestones, fields in writes:
             write_attempt(progress, attempt, milestones, **fields)
-        assert export_slot(root, slot, "ok", lanes, settings=settings).status == "ok"
+        for attempt, events in reads[slot] if slot < len(reads) else ():
+            write_reads(progress, attempt, events)
+        if slot == restart:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "replace", failing_write("ticks", f"{slot}.json"))
+                with pytest.raises(StudyError):
+                    export_slot(root, slot, "ok", lanes, settings=settings)
+            assert (root / "held" / f"{slot}.json").exists() and not (root / "ticks" / f"{slot}.json").exists()
+        assert export_slot(root, slot, "ok", lanes, settings=settings) == Tick(slot, "ok")
+        if slot == restart:
+            assert export_slot(root, slot, "ok", lanes, settings=settings).outcome == "unchanged"
     return root
 
 
-def test_sealed_timeline_keeps_ordinals_and_separates_worker_producer_and_availability_times(tmp_path, monkeypatch):
-    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY))
-    root = series_study(tmp_path, TIMELINE_STEPS, TIMELINE_LANES)
-    out = tmp_path / "out"
+def read(offset, seen=None, fact=None):
+    return {"seen_at": T0 + (offset if seen is None else seen), "worker_seen_at": T0 + offset, "produced_at": None,
+            "fact": {"read": {"listed": True}} if fact is None else fact}
 
-    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+def test_series_timeline_binds_two_projects_and_keeps_late_facts_off_earlier_polls(tmp_path, monkeypatch):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY))
+    outs = {}
+    for name, restart in (("clean", None), ("restarted", 3)):
+        (tmp_path / name).mkdir()
+        root = series_study(tmp_path / name, TIMELINE_STEPS, TIMELINE_LANES, reads=TIMELINE_READS, restart=restart)
+        outs[name] = tmp_path / name / "out"
+        assert seal_study(root, SEAL, outs[name]) == Seal("sealed")
+    assert contents(outs["restarted"]) == contents(outs["clean"])
+    out = outs["clean"]
 
     assert_sealed(out, [0, 1, 2, 3, 4], [])
     seal = json.loads((out / "seal.json").read_bytes())
@@ -1450,19 +1504,23 @@ def test_sealed_timeline_keeps_ordinals_and_separates_worker_producer_and_availa
          "stratum": "first", "first_slot": 0},
         {"ordinal": "a4", "project": 1, "pr": 3, "runner": "claude-cloud", "role": "base-check", "number": 1,
          "stratum": "first", "first_slot": 2},
+        {"ordinal": "a5", "project": 2, "pr": 4, "runner": "claude-cloud", "role": "head", "number": 1,
+         "stratum": "first", "first_slot": 4},
     ]
-    assert seal["facts"] == {"clamped": 1, "revisions": 2}
+    assert seal["facts"] == {"clamped": 2, "revisions": 2}
     assert seal["excluded"] == {"unidentified": 5, "unknown-role": 5}
 
     a1 = {"lane_id": "a1", "run_id": "a1", "attempt": 1, "runner": "claude-cloud"}
     a2 = {"lane_id": "a2", "run_id": "a2", "attempt": 2, "runner": "codex-cloud"}
     a3 = {"lane_id": "a3", "run_id": "a3", "attempt": 1, "runner": "claude-cloud"}
     a4 = {"lane_id": "a4", "run_id": "a4", "attempt": 1, "runner": "claude-cloud"}
+    a5 = {"lane_id": "a5", "run_id": "a5", "attempt": 1, "runner": "claude-cloud"}
     expected = {
         "project-1": [
             {"at": T0, "attempts": [
                 {"attempt": a1, "role": "head", "facts": [
                     {"seen_at": T0, "worker_seen_at": T0, "produced_at": None, "fact": "RUNNER_ACCEPTED"},
+                    read(0),
                 ]},
                 {"attempt": a2, "role": "head", "facts": []},
             ]},
@@ -1472,6 +1530,8 @@ def test_sealed_timeline_keeps_ordinals_and_separates_worker_producer_and_availa
                     {"seen_at": T0 + 60, "worker_seen_at": T0 + 60, "produced_at": None,
                      "fact": {"provider": "queued", "at": T0 + 60}},
                     {"seen_at": T0 + 60, "worker_seen_at": None, "produced_at": T0 + 60, "fact": "heartbeat"},
+                    read(30),
+                    read(60, fact={"read": {"listed": False}}),
                 ]},
                 {"attempt": a2, "role": "head", "facts": [
                     {"seen_at": T0 + 60, "worker_seen_at": None, "produced_at": None,
@@ -1485,6 +1545,8 @@ def test_sealed_timeline_keeps_ordinals_and_separates_worker_producer_and_availa
                     {"seen_at": T0 + 120, "worker_seen_at": T0 + 120, "produced_at": None,
                      "fact": {"provider": "running", "at": T0 + 120}},
                     {"seen_at": T0 + 120, "worker_seen_at": None, "produced_at": T0 + 120, "fact": "heartbeat"},
+                    read(90),
+                    read(120),
                 ]},
                 {"attempt": a4, "role": "base-check", "facts": [
                     {"seen_at": T0 + 120, "worker_seen_at": None, "produced_at": None, "fact": "observer-unavailable"},
@@ -1509,19 +1571,32 @@ def test_sealed_timeline_keeps_ordinals_and_separates_worker_producer_and_availa
             {"at": T0 + 120, "attempts": [
                 {"attempt": a3, "role": "head", "facts": [
                     {"seen_at": T0 + 90, "worker_seen_at": T0 + 90, "produced_at": None, "fact": "RUNNER_ACCEPTED"},
+                    read(90),
+                    read(120),
                 ]},
             ]},
-            {"at": T0 + 180, "attempts": []},
-            {"at": T0 + 240, "attempts": []},
+            {"at": T0 + 180, "attempts": [
+                {"attempt": a3, "role": "head", "facts": [read(120, seen=180), read(150), read(180)]},
+            ]},
+            {"at": T0 + 240, "attempts": [
+                {"attempt": a3, "role": "head", "facts": [read(210), read(240, fact="poll-missed")]},
+                {"attempt": a5, "role": "head", "facts": [
+                    {"seen_at": T0 + 210, "worker_seen_at": T0 + 210, "produced_at": None, "fact": "RUNNER_ACCEPTED"},
+                    {"seen_at": T0 + 210, "worker_seen_at": T0 + 210, "produced_at": None, "fact": "CHECKOUT_STARTED"},
+                    read(210),
+                    read(240),
+                ]},
+            ]},
         ],
     }
+    healthy, failed = ReadTally(listed=True), ReadTally()
     for project, documents in expected.items():
         files = [out / project / "snapshots" / f"{slot}.json" for slot in range(5)]
         assert [path.read_bytes() for path in files] == [series._canonical(document) for document in documents]
 
         loaded = load_snapshots([json.loads(path.read_bytes()) for path in files], project)
         assert {attempt.lane_id: role for attempt, role in loaded.roles.items()} == {
-            "project-1": {"a1": "head", "a2": "head", "a4": "base-check"}, "project-2": {"a3": "head"},
+            "project-1": {"a1": "head", "a2": "head", "a4": "base-check"}, "project-2": {"a3": "head", "a5": "head"},
         }[project]
         assert loaded.ticks == tuple(T0 + 60 * slot for slot in range(5))
         assert [
@@ -1531,19 +1606,37 @@ def test_sealed_timeline_keeps_ordinals_and_separates_worker_producer_and_availa
         ] == {
             "project-1": [
                 ("project-1", "a1", 0, M.RUNNER_ACCEPTED, None),
+                ("project-1", "a1", 0, healthy, None),
                 ("project-1", "a1", 60, M.CHECKOUT_STARTED, None),
                 ("project-1", "a1", 60, ProviderState("queued", T0 + 60), None),
                 ("project-1", "a1", 60, "heartbeat", 60),
+                ("project-1", "a1", 30, healthy, None),
+                ("project-1", "a1", 60, failed, None),
                 ("project-1", "a2", 60, LaunchFailureClass.NO_REPLY, None),
                 ("project-1", "a2", 60, StopReply("acknowledged", T0 + 60), None),
                 ("project-1", "a1", 120, ProviderState("running", T0 + 120), None),
                 ("project-1", "a1", 120, "heartbeat", 120),
+                ("project-1", "a1", 90, healthy, None),
+                ("project-1", "a1", 120, healthy, None),
                 ("project-1", "a4", 120, "observer-unavailable", None),
                 ("project-1", "a1", 180, M.CHECKOUT_DONE, None),
                 ("project-1", "a1", 210, ProviderState("finished", T0 + 210), None),
                 ("project-1", "a1", 240, "heartbeat", 240),
             ],
-            "project-2": [("project-2", "a3", 90, M.RUNNER_ACCEPTED, None)],
+            "project-2": [
+                ("project-2", "a3", 90, M.RUNNER_ACCEPTED, None),
+                ("project-2", "a3", 90, healthy, None),
+                ("project-2", "a3", 120, healthy, None),
+                ("project-2", "a3", 180, healthy, None),
+                ("project-2", "a3", 150, healthy, None),
+                ("project-2", "a3", 180, healthy, None),
+                ("project-2", "a3", 210, healthy, None),
+                ("project-2", "a3", 240, "poll-missed", None),
+                ("project-2", "a5", 210, M.RUNNER_ACCEPTED, None),
+                ("project-2", "a5", 210, M.CHECKOUT_STARTED, None),
+                ("project-2", "a5", 210, healthy, None),
+                ("project-2", "a5", 240, healthy, None),
+            ],
         }[project]
 
 
@@ -1554,17 +1647,20 @@ REVISE = [
 ]
 
 
-def test_sealed_prefix_is_byte_identical_when_later_ticks_exist_or_revise(tmp_path, monkeypatch):
+REVISED_READS = [(X1, [*X1_READS[:2], (105, HEALTHY), (160, HEALTHY)])]
+
+
+def test_sealed_prefix_is_unchanged_by_later_ticks(tmp_path, monkeypatch):
     monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY))
     studies = {
-        "full": (TIMELINE_STEPS, SEAL),
-        "short": (TIMELINE_STEPS[:3], dataclasses.replace(SEAL, window_stop=T0 + 120)),
-        "revised": (TIMELINE_STEPS[:3] + [REVISE, REVISE], SEAL),
+        "full": (TIMELINE_STEPS, SEAL, TIMELINE_READS),
+        "short": (TIMELINE_STEPS[:3], dataclasses.replace(SEAL, window_stop=T0 + 120), TIMELINE_READS),
+        "revised": (TIMELINE_STEPS[:3] + [REVISE, REVISE], SEAL, TIMELINE_READS[:3] + [REVISED_READS]),
     }
     seals = {}
-    for name, (steps, settings) in studies.items():
+    for name, (steps, settings, reads) in studies.items():
         (tmp_path / name).mkdir()
-        root = series_study(tmp_path / name, steps, TIMELINE_LANES, settings)
+        root = series_study(tmp_path / name, steps, TIMELINE_LANES, settings, reads)
         out = tmp_path / name / "out"
         assert seal_study(root, settings, out) == Seal("sealed")
         seals[name] = (out, json.loads((out / "seal.json").read_bytes()))
@@ -1575,14 +1671,22 @@ def test_sealed_prefix_is_byte_identical_when_later_ticks_exist_or_revise(tmp_pa
             for name, (out, _) in seals.items()
         }
         assert prefixes["short"] == prefixes["full"] == prefixes["revised"]
+        assert b'"read"' in b"".join(prefixes["short"])
     rosters = [body["attempts"] for _, body in seals.values()]
-    assert rosters[0] == rosters[1] == rosters[2]
+    assert rosters[0][:4] == rosters[1] and rosters[0] == rosters[2]
     revised_out, revised = seals["revised"]
-    assert revised["facts"] == {"clamped": 0, "revisions": 2}
-    for project in ("project-1", "project-2"):
-        assert [(revised_out / project / "snapshots" / f"{slot}.json").read_bytes() for slot in (3, 4)] == [
-            series._canonical({"at": T0 + 60 * slot, "attempts": []}) for slot in (3, 4)
-        ]
+    assert revised["facts"] == {"clamped": 1, "revisions": 2}
+    a3 = {"lane_id": "a3", "run_id": "a3", "attempt": 1, "runner": "claude-cloud"}
+    a5 = {"lane_id": "a5", "run_id": "a5", "attempt": 1, "runner": "claude-cloud"}
+    assert [(revised_out / "project-2" / "snapshots" / f"{slot}.json").read_bytes() for slot in (3, 4)] == [
+        series._canonical({"at": T0 + 180, "attempts": [
+            {"attempt": a3, "role": "head", "facts": [read(120, seen=180), read(180)]},
+        ]}),
+        series._canonical({"at": T0 + 240, "attempts": [{"attempt": a5, "role": "head", "facts": []}]}),
+    ]
+    assert [(revised_out / "project-1" / "snapshots" / f"{slot}.json").read_bytes() for slot in (3, 4)] == [
+        series._canonical({"at": T0 + 60 * slot, "attempts": []}) for slot in (3, 4)
+    ]
 
 
 def test_sealed_snapshots_carry_only_ordinal_identities_fact_times_and_roster_fields(tmp_path, monkeypatch):
@@ -1678,15 +1782,16 @@ SEALED_KEYS = frozenset({
     "expected", "ok", "missed", "clamped", "revisions", "unidentified", "unknown-role",
     "ordinal", "project", "pr", "runner", "role", "number", "stratum", "first_slot",
     "at", "attempt", "lane_id", "run_id", "seen_at", "worker_seen_at", "produced_at", "fact",
-    "provider", "stop", "launch_failure",
+    "provider", "stop", "launch_failure", "read", "listed", "fetch_failed",
 })
 SEALED_TOKENS = frozenset({
-    "claude-cloud", "heartbeat", "observer-unavailable", "sealed", "failed", SEAL.spec.digest,
+    "claude-cloud", "heartbeat", "observer-unavailable", "poll-missed", "sealed", "failed", SEAL.spec.digest,
     *get_args(LaneKind), *get_args(Stratum), *get_args(SealReason), *(m.name for m in Milestone),
     *PROVIDER_STATES, *STOP_REPLY_CLASSES, *(c.value for c in LaunchFailureClass),
 })
 CANARY_A1 = Attempt("cnrylaneq7", "cnryrunq7", 1, "claude-cloud")
 CANARY_A2 = Attempt("cnrylaneq7", "cnryrunq7", 2, "claude-cloud")
+CANARY_READS = [(-60, HEALTHY), (-40, ReadTally(listed=True, fetch_failed=1)), (-20, HEALTHY), (0, HEALTHY)]
 CANARY_STEPS = {
     0: [
         (CANARY_A1, [ACCEPTED], {}),
@@ -1712,7 +1817,7 @@ def leaves(value):
 
 def fact_kind(fact):
     if isinstance(fact, dict):
-        return next(iter(fact.keys() & {"launch_failure", "stop", "provider"}))
+        return next(iter(fact.keys() & {"launch_failure", "stop", "provider", "read"}))
     return fact if fact in ("heartbeat", "observer-unavailable") else "milestone"
 
 
@@ -1728,6 +1833,8 @@ def test_sealed_files_are_owner_only_and_carry_only_ordinals(tmp_path, umask, mo
     for slot in range(5):
         for attempt, milestones, fields in CANARY_STEPS.get(slot, []):
             write_attempt(progress, attempt, milestones, pool_member=CANARY_POOL_MEMBER, **fields)
+        if slot == 0:
+            write_reads(progress, CANARY_A1, CANARY_READS)
         for name, root in roots.items():
             given = tmp_path / "absent" if (name, slot) == ("bad", 4) else progress
             tick = export_tick(root, SEAL, at=T0 + 60 * slot, progress=given, **sources)
@@ -1748,7 +1855,7 @@ def test_sealed_files_are_owner_only_and_carry_only_ordinals(tmp_path, umask, mo
         for path in outs["good"].glob("project-*/snapshots/*.json")
         for item in json.loads(path.read_bytes())["attempts"] for fact in item["facts"]
     }
-    assert kinds == {"milestone", "launch_failure", "stop", "provider", "heartbeat", "observer-unavailable"}
+    assert kinds == {"milestone", "launch_failure", "stop", "provider", "heartbeat", "observer-unavailable", "read"}
 
     for name, out in outs.items():
         root = roots[name]
@@ -1776,7 +1883,9 @@ def test_sealed_files_are_owner_only_and_carry_only_ordinals(tmp_path, umask, mo
                 elif isinstance(leaf, str):
                     assert leaf in SEALED_TOKENS or re.fullmatch(r"a[1-9][0-9]*", leaf), (relative, leaf)
                 else:
-                    assert leaf is None or type(leaf) is int or (type(leaf) is float and math.isfinite(leaf)), (
+                    assert leaf is None or type(leaf) in (int, bool) or (
+                        type(leaf) is float and math.isfinite(leaf)
+                    ), (
                         relative, leaf,
                     )
         assert out.lstat().st_mode & 0o7777 == 0o700
@@ -1784,3 +1893,112 @@ def test_sealed_files_are_owner_only_and_carry_only_ordinals(tmp_path, umask, mo
         with pytest.raises(StudyError) as refused:
             seal_study(root, SEAL, out)
         assert str(refused.value) == "exists" and str(tmp_path) not in repr(refused.value)
+
+
+FINE = dataclasses.replace(SEAL, resolution_seconds=1, window_stop=T0 + 120)
+BUDGETED = [ACCEPTED, (0, M.CHECKOUT_STARTED), (0, M.CHECKOUT_DONE)]
+
+
+def read_series(tmp_path, settings, slots, absent=()):
+    """Export one attempt over `slots`, each the reads its record holds then, or None for no observation file.
+
+    The attempt's lane is left out of the export at each slot in `absent`.
+    """
+    root = tmp_path / "study"
+    init_study(root, settings)
+    progress = tmp_path / "progress"
+    progress.mkdir()
+    write_attempt(progress, A1, BUDGETED)
+    observation = ProgressRecorder(progress).observation_path(A1)
+    for slot, events in enumerate(slots):
+        if events is None:
+            observation.unlink(missing_ok=True)
+        else:
+            write_reads(progress, A1, events)
+        lanes = [] if slot in absent else [lane("lid-a")]
+        assert export_slot(root, slot, "ok", lanes, settings=settings) == Tick(slot, "ok")
+    return root
+
+
+def sealed_verdicts(out, settings):
+    found = set()
+    for project in ("project-1", "project-2"):
+        files = sorted((out / project / "snapshots").iterdir(), key=lambda path: int(path.stem))
+        loaded = load_snapshots([json.loads(path.read_bytes()) for path in files], PROJECT)
+        spec = dataclasses.replace(settings.spec, project=PROJECT)
+        result = replay(spec, loaded.observations, loaded.roles, loaded.ticks)
+        found |= {verdicts for (_, rule), verdicts in result.verdicts.items() if rule == "stage"}
+    return found
+
+
+@pytest.mark.parametrize(("slots", "slot"), [
+    ([[(0, HEALTHY)], [(0, HEALTHY), (1, HEALTHY)], [(0, HEALTHY), (1, HEALTHY)]], 2),
+    ([[(0, HEALTHY)], [(0, HEALTHY), (33, LIST_FAILED), (45, HEALTHY)]], 1),
+], ids=["stale-read-rounds-fresh", "recovery-rounds-into-gap"])
+def test_seal_refuses_a_poll_whose_rounded_reads_change_visibility(tmp_path, slots, slot):
+    settings = dataclasses.replace(SEAL, window_stop=T0 + 60 * (len(slots) - 1))
+    root = read_series(tmp_path, settings, slots)
+    assert seal_study(root, settings, tmp_path / "out") == Seal("failed", "reconstruction-mismatch", slot)
+
+
+def test_seal_keeps_reads_whose_rounding_leaves_visibility_unchanged(tmp_path):
+    slots = [[(0, HEALTHY)], [(0, HEALTHY), (25, LIST_FAILED), (45, HEALTHY), (55, HEALTHY)]]
+    settings = dataclasses.replace(SEAL, window_stop=T0 + 60)
+    root = read_series(tmp_path, settings, slots)
+    assert seal_study(root, settings, tmp_path / "out") == Seal("sealed")
+
+
+def test_filler_reads_claim_no_worker_sight(tmp_path):
+    reads = [0, 1, *range(3, 28, 3)]
+    events = [(t, HEALTHY) for t in reads]
+    settings = dataclasses.replace(FINE, window_stop=T0 + 60)
+    root = read_series(tmp_path, settings, [events[:1], events])
+    record = json.loads(ProgressRecorder(tmp_path / "progress").observation_path(A1).read_bytes())
+    assert record["quiet_floor"] > 0
+    out = tmp_path / "out"
+    assert seal_study(root, settings, out) == Seal("sealed")
+    worker = [
+        fact["worker_seen_at"] - T0 for project in ("project-1", "project-2") for slot in (0, 1)
+        for entry in json.loads((out / project / "snapshots" / f"{slot}.json").read_bytes())["attempts"]
+        for fact in entry["facts"] if isinstance(fact["fact"], dict) and "read" in fact["fact"]
+        and fact["worker_seen_at"] is not None
+    ]
+    assert worker and set(worker) <= set(reads)
+
+
+@pytest.mark.parametrize("last", [None, [(0, HEALTHY), (60, HEALTHY), (121, HEALTHY)]],
+                         ids=["observation-missing", "record-after-snapshot"])
+def test_seal_refuses_a_poll_without_observation_evidence_that_replay_would_score(tmp_path, last):
+    root = read_series(tmp_path, FINE, [[(0, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)], last])
+    assert seal_study(root, FINE, tmp_path / "out") == Seal("failed", "reconstruction-mismatch", 2)
+
+
+def test_seal_refuses_a_poll_that_drops_an_attempt_replay_would_score(tmp_path):
+    slots = [[(0, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)]]
+    root = read_series(tmp_path, FINE, slots, absent={2})
+    assert seal_study(root, FINE, tmp_path / "out") == Seal("failed", "reconstruction-mismatch", 2)
+
+
+def test_seal_keeps_a_poll_with_observation_evidence_that_replay_scores_alike(tmp_path):
+    root = read_series(tmp_path, FINE, [[(0, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)]])
+    out = tmp_path / "out"
+    assert seal_study(root, FINE, out) == Seal("sealed")
+    assert sealed_verdicts(out, FINE) == {("quiet", "quiet", "warned")}
+
+
+LATE_GAP = [[(0, HEALTHY)], [(0, HEALTHY), (40, HEALTHY)], [(0, HEALTHY), (40, HEALTHY), (59, LIST_FAILED)],
+            [(0, HEALTHY), (40, HEALTHY), (59, LIST_FAILED), (125, HEALTHY), (180, HEALTHY)]]
+
+
+def test_seal_refuses_a_late_gap_whose_clamping_changes_blind_time(tmp_path):
+    settings = dataclasses.replace(FINE, window_stop=T0 + 180)
+    root = read_series(tmp_path, settings, LATE_GAP)
+    assert seal_study(root, settings, tmp_path / "out") == Seal("failed", "reconstruction-mismatch", 2)
+
+
+def test_seal_keeps_a_gap_reported_on_time(tmp_path):
+    settings = dataclasses.replace(FINE, window_stop=T0 + 180)
+    root = read_series(tmp_path, settings, [LATE_GAP[0], LATE_GAP[2], LATE_GAP[2], LATE_GAP[3]])
+    out = tmp_path / "out"
+    assert seal_study(root, settings, out) == Seal("sealed")
+    assert all(verdict != "warned" for found in sealed_verdicts(out, settings) for verdict in found)

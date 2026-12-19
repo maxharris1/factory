@@ -12,6 +12,7 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,13 +25,17 @@ from lib.qa_lane_progress import (
     BRIEF_REFUSED,
     Attempt,
     LaneProgress,
+    ObservationRecord,
     ProgressRecorder,
+    ReadTally,
+    _parse_observation,
     _parse_payload,
     _serialize,
     _serialize_observation,
 )
 from lib.qa_stage_budget import BudgetPolicy, stratum_of
-from lib.qa_stage_replay import ReplaySpec
+from lib.qa_stage_clock import Observation, StageKey, _holes, replay, stage_clock
+from lib.qa_stage_replay import ReplaySpec, _observation
 from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
 MAX_SLOTS = 50_000
@@ -412,7 +417,10 @@ def _write_slot(directory: Path, name: str, data: bytes) -> None:
     _write_private(directory / name, data)
 
 
-SealReason = Literal["incompatible-settings", "interrupted", "conflicting-duplicate", "missing-history", "decisive-miss"]
+SealReason = Literal[
+    "incompatible-settings", "interrupted", "conflicting-duplicate", "missing-history", "decisive-miss",
+    "reconstruction-mismatch",
+]
 _Problem = tuple[SealReason, int | None]
 _LAYOUT = frozenset({"key", "study.json", "ticks", "held", "conflicts"})
 _SLOT_FILE = re.compile(r"(0|[1-9][0-9]*)\.json")
@@ -445,7 +453,7 @@ def seal_study(root: Path, settings: StudySettings, out: Path) -> Seal:
             problems: list[_Problem] = [("incompatible-settings", None)]
         else:
             scope = [pseudonym(study.key, "project", p.casefold()) for p in settings.projects]
-            timeline = _Timeline(tmp, scope, settings.resolution_seconds)
+            timeline = _Timeline(tmp, scope, settings.resolution_seconds, settings.stale_after)
             try:
                 problems, ok, missed = _scan(study, settings, last, timeline)
             except OSError:
@@ -489,6 +497,7 @@ class _Row:
     role: LaneKind
     number: int
     progress: LaneProgress | None
+    record: ObservationRecord | None
 
 
 _PROBE = Attempt("probe", "probe", 1, "probe")
@@ -496,8 +505,8 @@ _PROBE = Attempt("probe", "probe", 1, "probe")
 
 def _parse_row(row: dict) -> _Row | Literal["unidentified", "unknown-role"]:
     try:
-        attempt, pr, runner, role, number, progress = (
-            row[name] for name in ("attempt", "pr", "runner", "role", "number", "progress")
+        attempt, pr, runner, role, number, progress, record = (
+            row[name] for name in ("attempt", "pr", "runner", "role", "number", "progress", "record")
         )
     except KeyError:
         raise _Malformed from None
@@ -510,7 +519,10 @@ def _parse_row(row: dict) -> _Row | Literal["unidentified", "unknown-role"]:
         raise _Malformed
     if role not in get_args(LaneKind):
         return "unknown-role"
-    return _Row(attempt, pr, runner, role, number, None if progress is None else _parse_progress(progress))
+    return _Row(
+        attempt, pr, runner, role, number,
+        None if progress is None else _parse_progress(progress), None if record is None else _parse_record(record),
+    )
 
 
 def _parse_progress(raw: object) -> LaneProgress:
@@ -527,16 +539,69 @@ def _parse_progress(raw: object) -> LaneProgress:
     return progress
 
 
+def _parse_record(raw: object) -> ObservationRecord:
+    if not isinstance(raw, dict) or raw.keys() & _IDENTITY_KEYS:
+        raise _Malformed
+    try:
+        return _parse_observation({**raw, **asdict(_PROBE)}, _PROBE)
+    except (KeyError, TypeError, ValueError):
+        raise _Malformed from None
+
+
+_Read = ReadTally | Literal["poll-missed"]
+_HEALTHY = ReadTally(listed=True)
+_FAILING: dict[str, _Read] = {
+    "list-failed": ReadTally(), "fetch-failed": ReadTally(listed=True, fetch_failed=1), "poll-missed": "poll-missed",
+}
+
+
+def _reads(record: ObservationRecord, after: float) -> dict[float, tuple[_Read, bool]]:
+    """Each read time maps to its read and whether the worker made it.
+
+    A failing read wins a shared instant: a quiet may end exactly when a gap opens. Filler reads at `quiet_floor`
+    spacing replace evicted quiet intervals; the worker never made them. They fall only after `after`, so they are
+    never late facts.
+    """
+    if "unknown:not-recorded" in (record.first_gap_at, record.first_read_at, record.quiet):
+        return {}
+    holes = _holes(record)
+    if holes is None:
+        return {}
+    reads: dict[float, tuple[_Read, bool]] = {}
+    if (floor := record.quiet_floor) > 0:
+        for start, end in holes:
+            reads.update(
+                (at, (_HEALTHY, False))
+                for k in range(1, math.ceil((end - start) / floor)) if (at := start + k * floor) > after
+            )
+    healthy = {at for quiet in record.quiet for at in (quiet.started_at, quiet.ended_at)}
+    healthy.update(gap.closed_at for gap in record.gaps if gap.closed_at is not None)
+    healthy.update(at for at in (record.last_healthy_at, record.first_read_at) if at is not None)
+    reads.update(dict.fromkeys(healthy, (_HEALTHY, True)))
+    reads.update((gap.opened_at, (_FAILING[gap.cause], True)) for gap in record.gaps)
+    return reads
+
+
+def _read_fact(read: _Read) -> object:
+    if read == "poll-missed":
+        return read
+    return {"read": {"listed": read.listed, **({"fetch_failed": read.fetch_failed} if read.fetch_failed else {})}}
+
+
 class _Timeline:
-    def __init__(self, out: Path, scope: list[str], resolution: int) -> None:
+    def __init__(self, out: Path, scope: list[str], resolution: int, stale_after: float) -> None:
         self.out = out
         self.projects = {project: n for n, project in enumerate(sorted(scope), 1)}
         self.resolution = resolution
+        self.stale_after = stale_after
         self.previous = -math.inf
         self.roster: dict[tuple[str, str], dict[str, object]] = {}
         self.prs: dict[tuple[str, str], int] = {}
         self.sealed: dict[tuple[tuple[str, str], str], tuple[object, float | None]] = {}
         self.revised: set[tuple[tuple[str, str], str]] = set()
+        self.read_times: dict[tuple[str, str], set[float]] = {}
+        self.emitted: dict[tuple[str, str], dict[str, Observation]] = {}
+        self.unclamped: dict[tuple[str, str], dict[str, Observation]] = {}
         self.clamped = 0
         self.excluded = {"unidentified": 0, "unknown-role": 0}
         try:
@@ -546,25 +611,44 @@ class _Timeline:
         except OSError:
             raise StudyError("unwritable") from None
 
-    def tick(self, slot: int, at: float, projects: dict[str, list[dict]]) -> None:
+    def tick(self, slot: int, at: float, projects: dict[str, list[dict]]) -> bool:
+        """Return False when replaying the emitted facts would see an attempt differently from the exported inputs."""
         parsed = {project: [_parse_row(row) for row in rows] for project, rows in projects.items()}
         documents = {}
+        faithful = True
         for project, n in self.projects.items():
             listed = []
+            present = set()
             for row in parsed[project]:
                 if isinstance(row, str):
                     self.excluded[row] += 1
                     continue
                 key = (project, row.attempt)
+                present.add(key)
                 first = key not in self.roster
                 if first:
                     self._enroll(key, n, row, slot)
                 facts = [] if row.progress is None else self._facts(key, row.progress, at)
+                true = list(facts)
+                if row.record is not None:
+                    more, more_true = self._read_facts(key, row.record, at)
+                    facts += more
+                    true += more_true
+                emitted = self.emitted.setdefault(key, {})
+                for fact in facts:
+                    emitted.setdefault(_canonical(fact).decode(), _observation("", _PROBE, fact))
+                unclamped = self.unclamped.setdefault(key, {})
+                for fact in true:
+                    unclamped.setdefault(_canonical(fact).decode(), _observation("", _PROBE, fact))
+                faithful &= self._faithful(row, emitted.values(), unclamped.values(), at)
                 if first or facts:
                     entry = self.roster[key]
                     ordinal = entry["ordinal"]
                     identity = asdict(Attempt(ordinal, ordinal, entry["number"], entry["runner"]))
                     listed.append((int(ordinal[1:]), {"attempt": identity, "role": entry["role"], "facts": facts}))
+            for key, emitted in self.emitted.items():
+                if key[0] == project and key not in present:
+                    faithful &= self._faithful(None, emitted.values(), (), at)
             documents[n] = {"at": at, "attempts": [item for _, item in sorted(listed, key=lambda pair: pair[0])]}
         self.previous = at
         try:
@@ -572,6 +656,7 @@ class _Timeline:
                 _write_private(self.out / f"project-{n}" / "snapshots" / f"{slot}.json", _canonical(document))
         except OSError:
             raise StudyError("unwritable") from None
+        return faithful
 
     def _enroll(self, key: tuple[str, str], project: int, row: _Row, slot: int) -> None:
         ordinal = f"a{len(self.roster) + 1}"
@@ -618,6 +703,45 @@ class _Timeline:
                 self.clamped += 1
             facts.append({"seen_at": seen_at, "worker_seen_at": worker, "produced_at": produced, "fact": fact})
         return facts
+
+    def _read_facts(
+        self, key: tuple[str, str], record: ObservationRecord, at: float,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        """Return the read facts as emitted and as they would be at their own worker times, before any clamping."""
+        known = self.read_times.setdefault(key, set())
+        new = {t: read for t, read in _reads(record, self.previous).items() if t not in known}
+        known.update(new)
+        facts: list[dict[str, object]] = []
+        true: list[dict[str, object]] = []
+        for t, (read, made) in sorted(new.items(), key=lambda item: item[0]):
+            worker = self._quantize(t)
+            late = not self.previous < worker <= at
+            fact = {"seen_at": at if late else worker, "worker_seen_at": worker if made else None,
+                    "produced_at": None, "fact": _read_fact(read)}
+            true.append({**fact, "seen_at": worker})
+            if fact not in facts:
+                facts.append(fact)
+                self.clamped += late
+        return facts, true
+
+    def _faithful(
+        self, row: _Row | None, emitted: Iterable[Observation], unclamped: Iterable[Observation], at: float,
+    ) -> bool:
+        """Replay the deduplicated facts at their emitted times and compare visibility with the exported inputs.
+
+        With progress held fixed, clamping a late read to the poll that first carried it must also leave blind time as
+        replaying every read at its own time would count it. A poll without a bound observation record is unknown to
+        the watch, so replay must not see the attempt either.
+        """
+        probe = StageKey("", _PROBE)
+        replayed = replay(emitted, probe, at, stale_after=self.stale_after)
+        if row is None or row.progress is None or row.record is None:
+            return replayed.visibility not in ("visible", "recovered")
+        exported = stage_clock(row.progress, row.record, project="", cutoff=at, stale_after=self.stale_after)
+        return exported.state != "waiting" or (
+            exported.visibility == replayed.visibility
+            and replayed.blind == replay(unclamped, probe, at, stale_after=self.stale_after).blind
+        )
 
     def _quantize(self, t: float) -> float:
         return float(math.ceil(t / self.resolution) * self.resolution)
@@ -674,7 +798,8 @@ def _scan(
             missed.append(slot)
             continue
         try:
-            timeline.tick(slot, at, tick["projects"])
+            if not timeline.tick(slot, at, tick["projects"]):
+                problems.append(("reconstruction-mismatch", slot))
         except _Malformed:
             problems.append(("interrupted", slot))
             continue
