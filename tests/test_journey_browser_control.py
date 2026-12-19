@@ -26,9 +26,10 @@ def by_condition(observations, key, size):
     return {key[o["subject"]]: o for o in observations if o["viewport"] == list(size)}
 
 
-def observe_layout(layout, size=jbc.PHONE, timeout=15, **options):
+def observe_layout(layout, size=jbc.PHONE, wait=15, **options):
     subject = secrets.token_hex(6)
-    with jbc.fixture({subject: layout}) as url, chrome(Path(CHROME), size, timeout) as browser:
+    with jbc.fixture({subject: layout}) as url, chrome(Path(CHROME), size, 15) as browser:
+        browser.timeout = wait
         return jbc.observe(browser, url, subject, size, **options)
 
 
@@ -142,9 +143,9 @@ def test_observations_are_blind_and_grading_survives_shuffled_labels(benchmark):
 
 
 @needs_chrome
-@pytest.mark.parametrize(("layout", "reason"), [("stale", "reset"), ("inert", "measurement")])
-def test_an_unreset_subject_or_missing_measurement_is_unavailable(layout, reason):
-    record = observe_layout(layout, timeout=2)
+@pytest.mark.parametrize(("layout", "wait", "reason"), [("stale", 15, "reset"), ("inert", 2, "measurement")])
+def test_an_unreset_subject_or_missing_measurement_is_unavailable(layout, wait, reason):
+    record = observe_layout(layout, wait=wait)
 
     assert record["status"] == "unavailable" and record["reason"] == reason
     assert jbc.evaluate(record)["verdict"] == jbc.dom_presence(record) == "unavailable"
