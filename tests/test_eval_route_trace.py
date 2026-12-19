@@ -4,9 +4,9 @@ from contextlib import closing
 
 import pytest
 
-from lib import eval_route_trace, exposure
+from lib import eval_route_trace, exposure, job_detail
 from lib.role_router import (
-    Candidate, GuardFacts, ReviewShare, Sample, ShareTable, TicketFacts, draw, parse_sample, sample_json,
+    BuildShare, Candidate, GuardFacts, ReviewShare, Sample, ShareTable, TicketFacts, draw, parse_sample, sample_json,
 )
 
 REPO = "acme/widgets"
@@ -237,9 +237,13 @@ _CONTROL_POOL = (Candidate("codex", "gpt-6.2-astra"), Candidate("claude", "claud
 _CONTROL_RUNS = ((0.65, 0.35, 0.0, 0.0), (0.55, 0.35, 0.10, 0.0), (0.65, 0.25, 0.10, 0.0))
 
 
+def _review_shares(codex: float, claude: float, gemini: float, cursor: float) -> tuple[ReviewShare, ...]:
+    return (ReviewShare("codex", codex), ReviewShare("claude", claude),
+            ReviewShare("cursor", cursor), ReviewShare("gemini", gemini))
+
+
 def _control_sample(codex: float, claude: float, gemini: float, cursor: float) -> dict:
-    table = ShareTable(review=(ReviewShare("codex", codex), ReviewShare("claude", claude),
-                               ReviewShare("cursor", cursor), ReviewShare("gemini", gemini)), version=1)
+    table = ShareTable(review=_review_shares(codex, claude, gemini, cursor), version=1)
     drawn = draw("review", TicketFacts(repo="MaxHarris1/Factory", ticket=73, risk="high", plan_first=False), table, _CONTROL_POOL, _HELD,
                  shares={}, builder_family="anthropic")
     return sample_json(Sample(review=drawn))
@@ -375,3 +379,50 @@ def test_export_is_byte_stable_and_redacted(tmp_path):
     for forbidden in (SECRET_DETAIL, "private-host", "/home/operator", "seed", "#73", "landed"):
         assert forbidden not in text
     assert json.loads(text)["attempts"][0]["draw"] == {"status": "picked", "harness": "unknown", "skipped_reason": None}
+
+
+def test_a_cold_spilled_route_reads_back_from_its_sidecar_for_a_review_and_its_retry(tmp_path):
+    ticket = TicketFacts(repo="example-org/" + "r" * 98, ticket=6899, risk="high", plan_first=False)
+    table = ShareTable(build=(BuildShare("claude", 1.0),), review=_review_shares(1.0, 0.0, 0.0, 0.0), version=1)
+    builders = (Candidate("claude", "claude-opus-5-5"),)
+    build = draw("build", ticket, table, builders, {}, shares={})
+    review = draw("review", ticket, table, _CONTROL_POOL, {}, shares={}, build=build, build_pool=builders,
+                  builder_family="anthropic")
+    sample = sample_json(Sample(build=build, review=review))
+    retry = (2, "1", 2, {"sample": sample_json(parse_sample(sample)), "retry_of": _job(1)})
+    snapshot = _control_snapshot(tmp_path / "orch.db", [sample], executed=("codex", "codex"), extra=[retry])
+    route = {"reviewer": "codex", "reviewer_model": "gpt-6.2-astra", "reviewer_effort": "medium",
+             "builder_effort": "high", "writers": [{"harness": "claude", "model": "claude-opus-5-5"}] * 3}
+    with closing(sqlite3.connect(snapshot)) as db:
+        for job, raw in db.execute("SELECT id, detail FROM jobs").fetchall():
+            detail = json.loads(raw)
+            detail["routing"].update(route)
+            db.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), job))
+        db.commit()
+    before = eval_route_trace.trace(snapshot, REPO)["attempts"]
+    with closing(sqlite3.connect(snapshot)) as db:
+        db.executescript(
+            "ALTER TABLE jobs ADD COLUMN state DEFAULT 'done';"
+            "ALTER TABLE jobs ADD COLUMN failure_handled DEFAULT 0;"
+            "CREATE TABLE ticket_state (repo, ticket_id, workflow_state);"
+        )
+        db.execute("INSERT INTO ticket_state VALUES (?, '1', 'merged')", (REPO,))
+        db.commit()
+        stored = [json.loads(raw) for (raw,) in db.execute("SELECT detail FROM jobs")]
+        assert all(dict(job_detail._key_sizes(d))["routing"] > job_detail.INLINE_LIMIT for d in stored)
+        assert job_detail.spill_cold(db) == 2
+        assert all("routing" not in json.loads(raw) for (raw,) in db.execute("SELECT detail FROM jobs"))
+    out = tmp_path / "trace.json"
+    eval_route_trace.export(snapshot, out, REPO)
+    after = json.loads(out.read_text())["attempts"]
+    assert after == before
+    assert [(row["attempt"], row["retry"], row["draw"]["status"], row["route"]) for row in after] == [
+        (1, False, "picked", "assigned"), (2, True, "picked", "assigned"),
+    ]
+    requested = {"harness": "codex", "model": "gpt-6.2-astra", "effort": "medium"}
+    assert [row["requested"] for row in after] == [requested] * 2
+    (tmp_path / job_detail.DIRECTORY / f"{_job(1)}.json").unlink()
+    lost = eval_route_trace.trace(snapshot, REPO)["attempts"]
+    assert [(row["requested"]["harness"], row["route"]) for row in lost] == [
+        ("unknown", "unknown"), ("codex", "assigned"),
+    ]

@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import get_args
 
-from lib import epoch, eval_corpus, eval_report, exposure
+from lib import epoch, eval_corpus, eval_report, exposure, job_detail
 from lib.post_ship import UNKNOWN
 from lib.redact import redact
 from lib.role_router import SkipReason
@@ -68,6 +68,15 @@ def _version(value: object) -> str:
 
 def _fingerprint(value: object) -> str:
     return value if isinstance(value, str) and _FINGERPRINT.fullmatch(value) else UNKNOWN
+
+
+def _stored(directory: Path | None, job: str, raw: object) -> dict | None:
+    """A cold job's large keys, such as `routing`, are read back from its job-detail sidecar."""
+    try:
+        raw = job_detail.load(directory, job, raw) if isinstance(raw, str) else raw
+    except ValueError:
+        pass
+    return _detail(raw)
 
 
 def _detail(raw: object) -> dict | None:
@@ -142,6 +151,7 @@ def _jobs(connection: sqlite3.Connection, ids: list[str]) -> dict[str, dict]:
     tel_join = "LEFT JOIN job_telemetry t ON t.job_id = j.id" if "job_id" in tel else ""
     fields = ", ".join(f"e.{name}" if exp_join and name in exp else "NULL" for name in _EXECUTED)
     dated = "epoch(e.recorded_at) IS NOT NULL" if exp_join and "recorded_at" in exp else "0"
+    directory = job_detail.root(connection)
     found: dict[str, dict] = {}
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
@@ -154,7 +164,7 @@ def _jobs(connection: sqlite3.Connection, ids: list[str]) -> dict[str, dict]:
             chunk,
         ):
             found[str(job)] = {
-                "detail": _detail(detail),
+                "detail": _stored(directory, str(job), detail),
                 "planned": _harness(recipient),
                 "recorded": None if has_exposure is None and has_telemetry is None else bool(has_exposure or has_telemetry),
                 "executed": dict(zip(_EXECUTED, executed)) if has_exposure and is_dated else None,
@@ -172,6 +182,7 @@ def _sources(connection: sqlite3.Connection, jobs: dict[str, dict], project: str
     pending = {source for row in jobs.values() if (source := _failover_of(row["detail"]))} - details.keys()
     if not {"detail", "repo"} <= eval_report._columns(connection, "jobs"):
         return details
+    directory = job_detail.root(connection)
     while pending:
         chunk = sorted(pending)[:500]
         rows = dict(connection.execute(
@@ -179,7 +190,7 @@ def _sources(connection: sqlite3.Connection, jobs: dict[str, dict], project: str
             (project, *chunk),
         ))
         for job in chunk:
-            details[job] = _detail(rows.get(job))
+            details[job] = _stored(directory, job, rows.get(job))
         pending = (pending - set(chunk)) | {
             source for job in chunk if (source := _failover_of(details[job]))
         } - details.keys()
