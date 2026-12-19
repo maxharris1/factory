@@ -967,22 +967,34 @@ def _child_qa_plan(parent: QaPlan, child: IntakeTemplate, body: str) -> QaPlan |
     return QaPlan.parse("\n".join(emitted.render()))
 
 
-def _child_owns(child: QaPlan | None, check_text: str, journey: str) -> bool:
+def _child_owns(child: QaPlan | None, check_text: str, journey: str, owner_suffix: str | None) -> bool:
     if child is None:
         return False
     features = {item.id for item in child.journeys}
     if journey not in features:
         return False
-    return any(
-        journey in emitted.journeys and _matches_check(check_text, emitted.text)
-        for emitted in child.checks
-    )
+    for emitted in child.checks:
+        if journey not in emitted.journeys:
+            continue
+        if _matches_check(check_text, emitted.text):
+            return True
+        text = emitted.text.rstrip()
+        if owner_suffix and text.endswith(owner_suffix):
+            if _matches_check(check_text, text.removesuffix(owner_suffix)):
+                return True
+    return False
 
 
-def _unowned(plan: QaPlan, children: Collection[QaPlan | None]) -> tuple[QaCheck, str] | None:
+def _unowned(ticket: TrackedTicket, plan: QaPlan, children: Collection[QaPlan | None]) -> tuple[QaCheck, str] | None:
+    from lib.dispatch.detail import _ticket_criteria
+    from lib.intent_snapshot import freeze
+
+    requirements = freeze(_ticket_criteria(ticket, full=True)).requirements
+    suffixes = {req.ac: f" [id: {req.id}, owner: qa]" for req in requirements if req.owner == "qa"}
     for check in plan.checks:
+        owner_suffix = suffixes.get(check.ac)
         for journey in check.journeys:
-            if not any(_child_owns(child, check.text, journey) for child in children):
+            if not any(_child_owns(child, check.text, journey, owner_suffix) for child in children):
                 return check, journey
     return None
 
@@ -1108,7 +1120,7 @@ def _intake_split(
         return _SplitCheck(unmapped=f"qa-split {','.join(str(number) for number in missing_qa)}")
     if parent_qa is not None:
         child_plans = [_child_qa_plan(parent_qa, child, body) for child, body in children]
-        if (missing := _unowned(parent_qa, child_plans)) is not None:
+        if (missing := _unowned(ticket, parent_qa, child_plans)) is not None:
             check, journey = missing
             print(
                 f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: "

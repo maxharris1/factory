@@ -5,11 +5,13 @@ from pathlib import Path
 
 import pytest
 
+from lib.dispatch.detail import _ticket_criteria
 from lib.evidence.criteria import numbered
 from lib.evidence.scenarios import from_plan
 from lib.factory_md import parse_factory_context
 from lib.feeder.template import parse_intake
-from lib.journeys import QaPlan, qa_plan
+from lib.intent_snapshot import freeze
+from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.split_coverage import claims_from_child
 from lib.ticket_check import preview_ticket
 from tests.test_dispatch_split import QaPathSplitFlow, _child_feeder_brief, _no_tracker_writes
@@ -94,6 +96,58 @@ def test_split_children_keep_each_visible_claim_live_and_the_nonvisual_claim_rev
     ]
     data_brief = _child_feeder_brief(flow.factory, data_number, data_title, data_body)
     assert NO_FRAMES in data_brief and "### QA criteria" not in data_brief
+
+
+@pytest.mark.parametrize("swapped", [False, True], ids=["reordered", "swapped-ids"])
+def test_qa_split_owner_annotations_follow_reordered_criteria_and_two_journeys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], swapped: bool
+) -> None:
+    resume = "Resume at step 3. Keep the receipt visible. (req: resume, proof: phone)"
+    export = "Download the receipt. Check the total. (req: export, proof: pdf)"
+    review = "review: Persist the total. (req: store, proof: unit)"
+    parent = (
+        "Risk: high\nPlan first: yes\nDepends on: none\nFeatures: resume, export\n"
+        f"Touches: {UI_PATHS}, {DATA_PATHS}\n\n## Acceptance criteria\n"
+        f"- qa(resume): {resume}\n- qa(export): {export}\n- {review}\n"
+    )
+    flow = _flow(tmp_path, parent)
+    resume_req, export_req, store_req = freeze(_ticket_criteria(flow.snapshot(), full=True)).requirements
+    resume_id, export_id = resume_req.id, export_req.id
+    if swapped:
+        resume_id, export_id = export_id, resume_id
+    store = f"{review} [id: {store_req.id}, owner: review]"
+    plan = _split(
+        (UI_PATHS, (f"qa(export): {export} [id: {export_id}, owner: qa]", store)),
+        (DATA_PATHS, (f"qa(resume): {resume} [id: {resume_id}, owner: qa]",)),
+    )
+    outcome = flow.plan("500", "ac=met", estimated(300, plan))
+    if swapped:
+        assert outcome == "waiting-max-size"
+        assert "qa-unowned: ac-1 [resume]" in capsys.readouterr().err
+        assert flow.actions.issues == {}
+        return
+
+    assert outcome == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    for number, journey, text, requirement in ((300, "export", export, export_req), (301, "resume", resume, resume_req)):
+        title, body, _ = flow.actions.issues[number]
+        child = parse_intake(body, ())
+        assert child.journeys == (Journey(journey),)
+        emitted = qa_plan("verify-factory", BASE_SHA, child.journeys, ((c.id, c.text) for c in numbered(body)))
+        rendered = QaPlan.parse(_child_feeder_brief(flow.factory, number, title, body, qa=emitted))
+        assert rendered == emitted
+        expected = f"{text} [id: {requirement.id}, owner: qa]"
+        assert rendered.checks == (QaCheck("ac-1", (journey,), expected),)
+        [scenario] = from_plan(rendered).scenarios
+        assert scenario.passes == expected
+
+    _, exported, _ = flow.actions.issues[300]
+    _, resumed, _ = flow.actions.issues[301]
+    assert f"- ac-2: {store}" in exported.splitlines()
+    assert [(c.outcome_id, c.proof_ids) for c in claims_from_child("export", exported)] == [
+        ("export", ("pdf",)), ("store", ("unit",))
+    ]
+    assert [(c.outcome_id, c.proof_ids) for c in claims_from_child("resume", resumed)] == [("resume", ("phone",))]
 
 
 def test_preview_names_the_one_visible_requirement_dropped_from_the_qa_map() -> None:
