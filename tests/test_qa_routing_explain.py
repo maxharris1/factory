@@ -149,12 +149,14 @@ def test_requires_a_standalone_snapshot(tmp_path: Path, monkeypatch: pytest.Monk
 HALF = QaAllocation(1, (("claude-cloud", 50), ("cursor-cloud", 50)))
 
 
-def snapshot_with_mix(source: Path, db: Path, qa_pool: tuple[tuple[str, str, str, int], ...] = MEDIUM_POOL) -> Path:
+def snapshot_with_mix(
+    source: Path, db: Path, qa_pool: tuple[tuple[str, str, str, int], ...] = MEDIUM_POOL, *, journal_mode: str = "DELETE",
+) -> Path:
     with closing(sqlite3.connect(source)) as live, closing(sqlite3.connect(db)) as copy:
         live.backup(copy)
     save_mix(db, qa_pool)
     with closing(sqlite3.connect(db)) as copy:
-        copy.execute("PRAGMA journal_mode = DELETE")
+        copy.execute(f"PRAGMA journal_mode = {journal_mode}")
     return db
 
 
@@ -1234,7 +1236,10 @@ def test_activate_3_no_live_call(
     shares = dict(saved["shares"])
     snapshot_with_mix(lab.run.queue.path, snapshot / "snapshot.db", tuple(
         (p["harness"], p["model"], p["effort"], shares[p["provider"]]) for p in saved["profiles"]
-    ))
+    ), journal_mode="WAL")
+    with closing(sqlite3.connect(snapshot / "snapshot.db")) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    assert sorted(path.name for path in snapshot.iterdir()) == ["snapshot.db"]
     (snapshot / "factory.md").write_text(f"---\n{samples['yaml']}---\n")
     (snapshot / "mix-evidence.json").write_text(samples["json"])
     (snapshot / "saved_mix.py").write_text(samples["python"])
@@ -1244,6 +1249,7 @@ def test_activate_3_no_live_call(
     )
     assert json.loads(read.stdout) == saved
     (snapshot / "saved_mix.py").unlink()
+    assert sorted(path.name for path in snapshot.iterdir()) == ["factory.md", "mix-evidence.json", "snapshot.db"]
     command = shlex.split(samples["sh"])
     assert command[:2] == ["python3", "scripts/qa_routing_explain.py"]
     with closing(sqlite3.connect(snapshot / "snapshot.db")) as connection:
@@ -1270,6 +1276,13 @@ def test_activate_3_no_live_call(
     fixtures.write_text(f"---\n{loads_fixtures}---\n")
     assert main([*command[2:], "--factory-md", str(fixtures)]) == 0
     assert "mix: new | refused (incomplete_capabilities)" in capsys.readouterr().out
+    evidence = json.loads(samples["json"])
+    for age, expected in ((3600, "mix: new | mixed gemini-trial"), (3601, "mix: new | refused (stale_readiness)")):
+        evidence["now"] = 1800000000 + age
+        aged = tmp_path / "fixtures" / f"evidence-{age}.json"
+        aged.write_text(json.dumps(evidence))
+        assert main([*command[2:], "--mix-evidence", str(aged)]) == 0
+        assert expected in capsys.readouterr().out
     monkeypatch.undo()
 
     assert samples["text"] in outputs[0]

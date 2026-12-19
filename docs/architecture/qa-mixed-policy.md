@@ -225,7 +225,8 @@ exception in the source as `qa-mix:error:<type>`.
 The offline preview reads the same evidence from a JSON file. Freshness is
 judged against the file's `now`, not the wall clock. Produce `saved_mix` with
 `read_saved_qa_mix` on the same snapshot. Run this in the folder that holds
-`snapshot.db`, with the factory checkout on `PYTHONPATH`:
+`snapshot.db`, with the factory checkout on `PYTHONPATH`. It opens the backup
+`immutable`, so it leaves no `-wal` or `-shm` file for the explainer to refuse:
 
 ```python
 import dataclasses, json, sqlite3
@@ -234,7 +235,7 @@ from lib.qa_mixed_policy import read_saved_qa_mix
 from lib.role_router import load_routing_yml
 
 routing, _ = load_routing_yml()
-with closing(sqlite3.connect("file:snapshot.db?mode=ro", uri=True)) as snapshot:
+with closing(sqlite3.connect("file:snapshot.db?mode=ro&immutable=1", uri=True)) as snapshot:
     mix = read_saved_qa_mix(snapshot, routing)
 print(json.dumps({**dataclasses.asdict(mix), "off": sorted(mix.off)}))
 ```
