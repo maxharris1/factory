@@ -256,3 +256,61 @@ def test_report_reader_refuses_unbounded_graded_or_remote_evidence(change, messa
     change(record)
     with pytest.raises(ReportError, match=re.escape(message)):
         read_report(view, _plan(), record)
+
+
+def _stopped_signup(view: VerifierView) -> dict:
+    return {
+        "case": view.case_ref,
+        "observations": [{"obligation": "end", "result": "stopped", "seen": "Login required."}],
+        "dependencies": {"sqlite": "real", "mail": "simulated"},
+        "missing": ["No test identity."],
+    }
+
+
+def test_a_stopped_step_without_its_own_missing_fact_is_a_report_error():
+    view, _provenance = blind(SIGNUP_CASE, SIGNUP_ENV, SEEDED)
+    with pytest.raises(ReportError, match="observation 1 missing needs text"):
+        read_report(view, _plan(), _stopped_signup(view))
+
+    record = _stopped_signup(view)
+    record["observations"][0]["missing"] = "No permitted test identity."
+    assert read_report(view, _plan(), record).observations[0].missing == "No permitted test identity."
+
+
+@pytest.mark.parametrize("field", ["missing", "advisory"])
+@pytest.mark.parametrize("value", ["no-identity", None, {"a": "b"}])
+def test_top_level_missing_and_advisory_must_be_lists(field, value):
+    view, _provenance = blind(SIGNUP_CASE, SIGNUP_ENV, SEEDED)
+    record = _correct_screen_failed_next_step(view)
+    record[field] = value
+    with pytest.raises(ReportError, match=f"report {field} must be a list"):
+        read_report(view, _plan(), record)
+
+
+def test_a_skipped_challenge_is_recorded_as_its_stopped_step():
+    rename, _provenance = blind(RENAME_CASE, RENAME_ENV, CLEAN)
+    no_reset = _plan(reset=None)
+    packet = render(rename, no_reset)
+    assert "record step `challenge` as stopped" in _section(packet, "Recovery challenge")
+    assert "`challenge`" in _section(packet, "Evidence format").split("\n", 1)[0]
+
+    record = {
+        "case": rename.case_ref,
+        "observations": [
+            {"obligation": "end", "result": "observed", "seen": "Saved name shows.", "proof": ["shots/end.png"]},
+            {"obligation": "challenge", "result": "stopped", "seen": "Not run.", "missing": "no reset boundary"},
+        ],
+        "dependencies": {"sqlite": "real"},
+        "missing": ["no reset boundary"],
+    }
+    assert read_report(rename, no_reset, record).observations[1].missing == "no reset boundary"
+
+    record["observations"][1] = {"obligation": "challenge", "result": "observed", "seen": "Ran one.",
+                                 "proof": ["shots/x.png"]}
+    with pytest.raises(ReportError, match="skipped challenge can only be stopped"):
+        read_report(rename, no_reset, record)
+
+    signup, _provenance = blind(SIGNUP_CASE, SIGNUP_ENV, SEEDED)
+    with pytest.raises(ReportError, match="unknown step 'challenge'"):
+        read_report(signup, _plan(), {**_correct_screen_failed_next_step(signup), "observations": [
+            {"obligation": "challenge", "result": "stopped", "seen": "Not run.", "missing": "x"}]})

@@ -34,7 +34,7 @@ Follow the Factory QA skill (`skills/factory/factory-qa/SKILL.md`, which points 
    report = read_report(view, plan_or_skip, record)
    ```
 
-   `read_report` raises `ReportError` for a wrong case, an unknown step, a remote or escaping proof path, a missing proof on an observed or contradicted step, unbounded text, a dependency fidelity that overstates the environment, a stopped step with no missing fact, or any verdict, grade or score field.
+   `read_report` raises `ReportError` for a wrong case, an unknown step, a remote or escaping proof path, a missing proof on an observed or contradicted step, unbounded text, a dependency fidelity that overstates the environment, a stopped step with no missing fact, `missing` or `advisory` that is not a list, a skipped challenge recorded as anything but its stopped `challenge` step, or any verdict, grade or score field.
 4. Grade elsewhere. Compare the report with the planted expectation in `Provenance` only after the tester has finished.
 
 ## What the packet asks

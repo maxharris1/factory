@@ -72,15 +72,20 @@ def _steps(view: VerifierView) -> list[str]:
     return [o.id for o in view.obligations]
 
 
-def _arm_ids(challenge: Plan | Skipped) -> list[str]:
-    return [f"arm:{arm.id}" for arm in challenge.challenge.arms] if isinstance(challenge, Plan) else []
+SKIPPED_STEP = "challenge"
+
+
+def _challenge_ids(challenge: Plan | Skipped) -> list[str]:
+    if isinstance(challenge, Skipped):
+        return [SKIPPED_STEP]
+    return [f"arm:{arm.id}" for arm in challenge.challenge.arms]
 
 
 def _challenge(challenge: Plan | Skipped) -> list[str]:
     if isinstance(challenge, Skipped):
         return [
-            f"No recovery challenge runs: {challenge.reason}. Do not substitute another; record each challenge "
-            "step as stopped with this reason."
+            f"No recovery challenge runs: {challenge.reason}. Do not substitute another; record step "
+            f"`{SKIPPED_STEP}` as stopped with this reason as its missing fact."
         ]
     body = challenge.challenge
     pins = body.pins
@@ -135,7 +140,7 @@ def _evidence(view: VerifierView, challenge: Plan | Skipped) -> list[str]:
         "advisory": ["<opinion>"],
     }
     return [
-        f"Step ids: {', '.join(f'`{s}`' for s in _steps(view) + _arm_ids(challenge))}.",
+        f"Step ids: {', '.join(f'`{s}`' for s in _steps(view) + _challenge_ids(challenge))}.",
         f"Return one JSON object, at most {MAX_OBSERVATIONS} observations of at most {MAX_TEXT_CHARS} characters "
         "each. Every observed or contradicted entry cites at least one local proof file. Give no verdict, grade "
         "or score.",
@@ -210,10 +215,17 @@ def _observation(entry: object, steps: set[str], n: int) -> Observation:
         raise ReportError(f"{where} proof must be relative local paths")
     if result != "stopped" and not proof:
         raise ReportError(f"{where} is {result} without a proof reference")
-    missing = _text(entry["missing"], f"{where} missing") if result == "stopped" else None
+    missing = _text(entry.get("missing"), f"{where} missing") if result == "stopped" else None
     if result != "stopped" and "missing" in entry:
         raise ReportError(f"{where} names missing facts but is not stopped")
     return Observation(entry["obligation"], result, _text(entry.get("seen"), f"{where} seen"), tuple(proof), missing)
+
+
+def _list(record: Mapping, field: str) -> list:
+    value = record.get(field, [])
+    if not isinstance(value, list):
+        raise ReportError(f"report {field} must be a list")
+    return value
 
 
 def read_report(view: VerifierView, challenge: Plan | Skipped, record: Mapping) -> Report:
@@ -225,7 +237,7 @@ def read_report(view: VerifierView, challenge: Plan | Skipped, record: Mapping) 
         raise ReportError("report has no observations")
     if len(entries) > MAX_OBSERVATIONS:
         raise ReportError(f"report has {len(entries)} observations; limit is {MAX_OBSERVATIONS}")
-    steps = {*_steps(view), *_arm_ids(challenge)}
+    steps = {*_steps(view), *_challenge_ids(challenge)}
     observations = tuple(_observation(entry, steps, n) for n, entry in enumerate(entries, 1))
     deps = {*view.environment.permitted, *view.environment.simulated}
     fidelity = record.get("dependencies")
@@ -236,8 +248,12 @@ def read_report(view: VerifierView, challenge: Plan | Skipped, record: Mapping) 
             raise ReportError(f"dependency {dep} fidelity must be one of {FIDELITY}")
         if value == "real" and dep in view.environment.simulated:
             raise ReportError(f"dependency {dep} is simulated in this environment; it cannot be real")
-    missing = tuple(_text(m, "missing fact") for m in record.get("missing", []))
+    if isinstance(challenge, Skipped) and any(
+        o.obligation == SKIPPED_STEP and o.result != "stopped" for o in observations
+    ):
+        raise ReportError("a skipped challenge can only be stopped")
+    missing = tuple(_text(m, "missing fact") for m in _list(record, "missing"))
     if any(o.result == "stopped" for o in observations) and not missing:
         raise ReportError("a stopped step needs its missing fact listed")
-    advisory = tuple(_text(a, "advisory") for a in record.get("advisory", []))
+    advisory = tuple(_text(a, "advisory") for a in _list(record, "advisory"))
     return Report(view.case_ref, observations, dict(fidelity), missing, advisory)
