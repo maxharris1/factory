@@ -396,3 +396,49 @@ def test_attribution_uses_only_the_failing_observations():
     result = assess(JOURNEY, (*twice("s", BROKEN), other, *twice("b", CLEAN, role="base")), subject=SUBJECT)[-1]
 
     assert by_id(result)["to-payment"].attribution == "introduced"
+
+
+def test_guest_pass_does_not_erase_repeated_dead_end_for_user_with_persisted_access():
+    observations = (
+        dead_end_run("s-1", persisted_access=True),
+        dead_end_run("s-2", persisted_access=True),
+        run("s-3", {"cart": "passed", "back-to-orders": "passed"}, persisted_access=False),
+    )
+
+    result = assess(DEAD_END_JOURNEY, observations, subject=SUBJECT)[-1]
+
+    assert result.outcome == "contradicted"
+    assert result.cited == "back-to-orders"
+    finding = by_id(result)["back-to-orders"]
+    assert (finding.status, finding.material) == ("failed", True)
+    assert finding.discrepancy == (("s-1", "failed"), ("s-2", "failed"), ("s-3", "passed"))
+
+
+def test_pass_under_same_access_leaves_repeated_dead_end_inconclusive():
+    observations = (
+        dead_end_run("s-1", persisted_access=True),
+        dead_end_run("s-2", persisted_access=True),
+        run("s-3", {"cart": "passed", "back-to-orders": "passed"}, persisted_access=True),
+    )
+
+    result = assess(DEAD_END_JOURNEY, observations, subject=SUBJECT)[-1]
+
+    assert result.outcome == "inconclusive"
+    assert result.cited == "back-to-orders"
+    finding = by_id(result)["back-to-orders"]
+    assert (finding.status, finding.material) == ("conflict", False)
+    assert finding.discrepancy == (("s-1", "failed"), ("s-2", "failed"), ("s-3", "passed"))
+
+
+def test_single_dead_end_beside_passes_stays_advisory_conflict():
+    passed = {"cart": "passed", "back-to-orders": "passed"}
+    observations = (
+        dead_end_run("s-1", persisted_access=True),
+        run("s-2", passed, persisted_access=True),
+        run("s-3", passed, persisted_access=False),
+    )
+
+    result = assess(DEAD_END_JOURNEY, observations, subject=SUBJECT)[-1]
+
+    assert result.outcome == "verified"
+    assert by_id(result)["back-to-orders"].status == "conflict"

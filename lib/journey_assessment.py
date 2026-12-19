@@ -196,10 +196,12 @@ def _settle(
                 failing[observation.id] = (observation, dead_end)
     results = {result for _, result in decided}
     if len(results) > 1:
-        return "conflict", tuple(decided), ()
-    if results:
-        return (results.pop() if len(decided) >= REPEATS else "unrepeated"), (), tuple(failing.values())
-    return next((s for s in _FALLBACK if s in fallbacks), "missing"), (), ()
+        status: Status = "conflict"
+    elif results:
+        status = results.pop() if len(decided) >= REPEATS else "unrepeated"
+    else:
+        status = next((s for s in _FALLBACK if s in fallbacks), "missing")
+    return status, tuple(decided), tuple(failing.values())
 
 
 def _matching(observation: Observation) -> tuple[Conditions, bool]:
@@ -222,13 +224,23 @@ def _attribute(
 
 def _finding(
     obligation: Obligation, subject: Subject, subjects: Sequence[Observation], bases: Sequence[Observation]
-) -> Finding:
-    status, discrepancy, failing = _settle(obligation, subject, subjects)
-    if status != "failed":
-        return Finding(obligation.id, subject.revision, status, discrepancy=discrepancy)
+) -> tuple[Finding, bool]:
+    """Return the finding and whether it keeps the journey from verifying."""
+    status, decided, failing = _settle(obligation, subject, subjects)
+    blocking = obligation.blocking and status != "passed"
+    if status not in ("failed", "conflict"):
+        return Finding(obligation.id, subject.revision, status), blocking
     dead_ends = sum(1 for observation, dead_end in failing if dead_end and observation.persisted_access)
-    material = obligation.kind != "style" and (obligation.critical or dead_ends >= REPEATS)
-    return Finding(obligation.id, subject.revision, status, material, _attribute(obligation, subject, failing, bases))
+    repeated_dead_end = obligation.kind != "style" and dead_ends >= REPEATS
+    discrepancy = decided if status == "conflict" else ()
+    if status == "conflict":
+        persisted = {o.id for o in subjects if o.persisted_access}
+        if not repeated_dead_end or any(r == "passed" and i in persisted for i, r in decided):
+            return Finding(obligation.id, subject.revision, status, discrepancy=discrepancy), blocking or repeated_dead_end
+        status = "failed"
+    material = obligation.kind != "style" and (obligation.critical or repeated_dead_end)
+    attribution = _attribute(obligation, subject, failing, bases)
+    return Finding(obligation.id, subject.revision, status, material, attribution, discrepancy), material or blocking
 
 
 def assess(
@@ -259,10 +271,9 @@ def assess(
 
     subjects = [o for o in accepted if o.role == "subject"]
     bases = [o for o in accepted if o.role == "base"]
-    findings = tuple(_finding(o, subject, subjects, bases) for o in journey)
-
-    blocking = {o.id for o in journey if o.blocking}
-    gaps = [f for f in findings if f.material or (f.obligation_id in blocking and f.status != "passed")]
+    graded = [_finding(o, subject, subjects, bases) for o in journey]
+    findings = tuple(f for f, _ in graded)
+    gaps = [f for f, gap in graded if gap]
     if any(f.material for f in gaps):
         outcome: Outcome = "contradicted"
     elif gaps:
