@@ -398,7 +398,7 @@ def test_a_usage_held_account_takes_work_after_a_refresh(world) -> None:
     for account in ("claude-default", "claude-b"):
         usage_readings.store(
             connection, harness="claude", bot="claude-bot", device="far", job_id="job-1",
-            readings=usage_readings.parse_get_usage(get_usage(96), NOW - 60), account=account,
+            readings=usage_readings.parse_get_usage(get_usage(100), NOW - 60), account=account,
         )
     connection.execute(lane_limit.ACCOUNT_DDL)
     connection.execute(
@@ -424,6 +424,7 @@ def test_a_usage_held_account_takes_work_after_a_refresh(world) -> None:
 
 def test_a_codex_account_held_at_96_percent_takes_work_after_a_refresh_reads_1_percent(world) -> None:
     queue, connection, path = world
+    path.write_text("headroom_floor: 0.05\n" + MACHINES, encoding="utf-8")
     poller_adopts(queue, path)
     usage_readings.store(
         connection, harness="codex", bot="codex-bot", device="far", job_id="job-1",

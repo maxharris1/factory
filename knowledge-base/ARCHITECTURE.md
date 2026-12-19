@@ -173,6 +173,9 @@ Its `source_check` tells a source the dispatcher last found placeable before the
 Its `reroute_basis` tells whether fresh quota numbers stood behind the harness a failover chose.
 When ticket processing moves a queued job to another harness in place, the job's `moves` name the
 two harnesses and whether a routing exclusion or a quota or account hold moved it.
+Placement holds an account with fresh headroom only at `0` or strictly below the optional
+`headroom_floor` in `machines.yml` (default `0`, so equality with a positive floor stays eligible;
+[failover boundary tests](../tests/test_dispatch_failover.py)).
 [Its tests](../tests/test_trace.py) check that the examples match real trace output and that the
 `queue` object holds no ids, machine details or raw provider text.
 

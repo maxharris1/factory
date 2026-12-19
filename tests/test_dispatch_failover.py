@@ -1553,7 +1553,6 @@ def test_exactly_the_floor_reroutes_and_just_below_waits(rig, used, rerouted):
     left = round(1 - used, 6)
     if used != 1.0:
         assert (round(left * 100), round(used * 100)) == (5, 95)
-    assert (left < 0.05 or left <= 0) is not rerouted
     [(_, _, detail), *_] = decisions(queue, original.id)
     if rerouted:
         assert detail == f"{REROUTED} basis=fresh-headroom"

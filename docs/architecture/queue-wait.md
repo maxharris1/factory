@@ -7,9 +7,9 @@
 [`test_queue_wait_examples_match_the_doc`](../../tests/test_trace.py) runs `orch trace --json` on four synthetic tickets and checks that their `queue` objects match this block. Each ticket has one Codex review of a Claude build, with Codex lane-limited. All times are fake-clock seconds.
 
 - **legacy:** Gemini had headroom, so the first reconcile rerouted the review. The `queue-decision` rows are deleted afterwards, since tickets from before the dispatcher recorded decisions have none. Both rows read `reroute_basis` as `unknown`.
-- **queued:** Gemini is exhausted (at or below the configured `headroom_floor`, default 0). Two reconciles, at 100 and 110, record the same wait, and the review is still queued.
+- **queued:** Gemini has zero headroom (held; an account is held at 0 or strictly below the configured `headroom_floor`, default 0). Two reconciles, at 100 and 110, record the same wait, and the review is still queued.
 - **rerouted:** the queued ticket continues. At 120 Gemini has headroom again, the review fails over to Gemini, and the device pool picks up the successor at 125. Gemini's fresh reading at 120 makes `reroute_basis` read `fresh-headroom`.
-- **eligible:** a reconcile at 100 finds Codex placeable, before its lane limit. At 110 Codex is lane-limited and Gemini is exhausted (at or below `headroom_floor`), so the review waits and is still queued. Its `source_check` reads `eligible-observed` at 100, where the queued ticket reads `none-observed`.
+- **eligible:** a reconcile at 100 finds Codex placeable, before its lane limit. At 110 Codex is lane-limited and Gemini has zero headroom (held; at 0 or strictly below `headroom_floor`), so the review waits and is still queued. Its `source_check` reads `eligible-observed` at 100, where the queued ticket reads `none-observed`.
 
 ```json
 {
