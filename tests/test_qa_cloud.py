@@ -42,6 +42,7 @@ from lib.browser_stream import FRAME_CAP, FrameStore
 from lib import cli
 from lib import device_pool
 from lib import lane_limit
+from lib import qa_cloud
 from lib import qa_lane_progress
 from lib import qa_provider_eval
 from lib import telemetry
@@ -5790,6 +5791,7 @@ def test_shootout_arm_usage_limit_requeues_and_never_moves(tmp_path: Path) -> No
 
     assert lab.run.rows("SELECT state, attempt FROM jobs WHERE id = ?", job) == [("queued", 1)]
     assert lab.fakes["cursor-cloud"].launched == []
+    assert _assignment_events(lab, job, "qa-unserved") == []
 
 
 def test_cancelled_run_leaves_no_open_lane(tmp_path: Path) -> None:
@@ -8641,6 +8643,96 @@ def _setup_streak(
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("prior", [0, 4], ids=["prior-0", "prior-4"])
+def test_unweighted_ordered_requeue_records_backup_decision(tmp_path: Path, prior: int) -> None:
+    primary, backup = "cursor-cloud", "claude-cloud"
+    lab = Lab(tmp_path, lanes=1, runners=(primary, backup))
+    _setup_streak(lab, prior)
+    lab.enqueue(ids=1, ticket="910", runner=primary)
+    lab.fakes[primary].launch_errors.append(UsageLimit("private limit detail"))
+    at = _probe(lab, _setup_error())
+    until = at + CIRCUIT_BACKOFF_SECONDS
+    assert lab.run.rows("SELECT runner, failures, paused_until FROM qa_runner_failures") == [
+        (backup, prior + 1, until if prior else None)
+    ]
+
+    job = lab.enqueue(ids=1, ticket="911", runner=primary)
+    lab.fakes[primary].launch_errors.append(UsageLimit("private limit detail"))
+    refused_at = _probe(lab)
+    if prior:
+        assert lab.run.rows("SELECT state, attempt FROM jobs WHERE id = ?", job) == [("queued", 1)]
+        assert lab.launched() == []
+        assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job) == [
+            ("cursor-cloud:UsageLimit",)
+        ]
+        reasons = {primary: "launch-usage-limit", backup: "circuit-open"}
+        gates = {
+            primary: {"scope": "runner", "until": refused_at + BACKOFF_SECONDS},
+            backup: {"scope": "project", "until": until},
+        }
+        assert _assignment_events(lab, job, "qa-unserved") == [
+            {"assigned": primary, "stage": "launch", "reasons": reasons, "gates": gates}
+        ]
+        lab.worker = lab.new_worker()
+        lab.fakes[primary].launch_errors.append(UsageLimit("private limit detail"))
+        _poll_at(lab, until)
+        assert lab.run.rows("SELECT * FROM qa_runner_failures") == []
+        with lab.run.queue.connect() as connection:
+            assert qa_cloud.requeue_decisions(connection, job) == (
+                qa_cloud.RequeueDecision(refused_at, "launch", primary, reasons, gates),
+            )
+    else:
+        assert _assignment_events(lab, job, "qa-unserved") == []
+    assert lab.run.rows("SELECT state, attempt FROM jobs WHERE id = ?", job) == [("done", 1)]
+    assert [lane.repo for lane in lab.fakes[backup].launched] == [REPO]
+    assert lab.fakes[primary].launched == []
+    assert parse_comment(list(lab.posted.values())[-1][1]).as_dict()["result"] == "PASS"
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unweighted_ordered_requeue_preserves_unknown_account_reset(tmp_path: Path) -> None:
+    primary, backup = "cursor-cloud", "claude-cloud"
+    shares = {primary: "shared", backup: "shared"}
+    lab = Lab(tmp_path, lanes=1, runners=(primary, backup), shares_usage_with=shares)
+    lab.enqueue(ids=1, ticket="910", runner=backup)
+    _probe(lab, UsageLimit("private limit detail"))
+    lab.worker = lab.new_worker()
+    job = lab.enqueue(ids=1, ticket="911", runner=primary)
+    lab.fakes[primary].launch_errors.append(RunnerOutage("down"))
+    lab.tick()
+    with lab.run.queue.connect() as connection:
+        decision, = qa_cloud.requeue_decisions(connection, job)
+    assert decision.reasons == {primary: "launch-outage", backup: "shared-account-limit"}
+    assert decision.gates[backup] == {"scope": "account", "until": None}
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unweighted_ordered_requeue_reads_only_bounded_launch_history() -> None:
+    runner = "cursor-cloud"
+    legacy = {"assigned": runner, "stage": "launch", "reasons": {runner: "launch-outage"}}
+    payloads = [
+        legacy,
+        {**legacy, "stage": "claim"},
+        {**legacy, "reasons": {runner: "private error"}},
+        {**legacy, "gates": {runner: {"scope": "private account"}}},
+        {**legacy, "gates": {runner: {"scope": "runner", "until": True}}},
+        {**legacy, "gates": {runner: {"scope": "runner", "until": "private detail"}}},
+        {**legacy, "gates": {runner: {"scope": "runner"}}},
+    ]
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE job_events (id INTEGER PRIMARY KEY, job_id, event, recorded_at, detail)")
+        connection.executemany(
+            "INSERT INTO job_events VALUES (?, 'job', 'qa-unserved', ?, ?)",
+            [(i, 100 - i, json.dumps(payload)) for i, payload in enumerate(payloads)],
+        )
+        history = qa_cloud.requeue_decisions(connection, "job")
+    assert [(item.recorded_at, item.gates[runner]) for item in history] == [
+        (100, {"scope": "none", "until": None}),
+        (94, {"scope": "runner", "until": None}),
+    ]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 def test_tagged_setup_streak_pauses_only_the_project(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     other = "maxharris1/other"
@@ -9378,9 +9470,15 @@ def test_usage_limit_before_a_failed_fallback_still_waits_behind_recipient_build
     lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
     lab.fakes["cursor-cloud"].launch_errors.append(RunnerOutage("down"))
     lab.tick()
-    assert lab.run.rows("SELECT event, detail FROM job_events WHERE job_id = ?", job) == [
-        ("qa-requeued", "claude-cloud:UsageLimit,cursor-cloud:RunnerOutage")
+    assert lab.run.rows("SELECT event FROM job_events WHERE job_id = ? ORDER BY id", job) == [
+        ("qa-requeued",), ("qa-unserved",)
     ]
+    assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job) == [
+        ("claude-cloud:UsageLimit,cursor-cloud:RunnerOutage",)
+    ]
+    assert _assignment_events(lab, job, "qa-unserved")[0]["reasons"] == {
+        "claude-cloud": "launch-usage-limit", "cursor-cloud": "launch-outage"
+    }
 
     build = _build(lab)
     lab.run.now[0] = 1301
@@ -9404,7 +9502,7 @@ def test_usage_limit_before_a_failed_fallback_still_waits_behind_recipient_build
 def test_a_runner_whose_account_is_paused_is_not_a_fallback(tmp_path: Path, error: Exception) -> None:
     lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), shares_usage_with=BOTH)
     job = lab.enqueue(ids=2)
-    _pause(lab, "cursor", 3600)
+    limit = _pause(lab, "cursor", 3600)
     lab.fakes["claude-cloud"].launch_errors.append(error)
     lab.tick()
 
@@ -9413,6 +9511,9 @@ def test_a_runner_whose_account_is_paused_is_not_a_fallback(tmp_path: Path, erro
     assert lab.run.rows("SELECT detail FROM job_events WHERE job_id = ? AND event = 'qa-requeued'", job) == [
         (f"claude-cloud:{type(error).__name__}",)
     ]
+    decision, = _assignment_events(lab, job, "qa-unserved")
+    assert decision["reasons"]["cursor-cloud"] == "paused"
+    assert decision["gates"]["cursor-cloud"] == {"scope": "account", "until": limit.until}
 
 
 @pytest.mark.parametrize(
