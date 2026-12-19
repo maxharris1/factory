@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import json
 import random
 
@@ -447,13 +448,29 @@ def test_limits_swap_arms_and_withhold_winner() -> None:
             assert report["winner"] is None
             assert reason in report["reasons"]
 
-    withheld("unknown served model: arm-1", _replace_review(reviews, 4, served_model=None))
+    for served in (None, "", "  ", "unknown", " Unknown "):
+        withheld("unknown served model: arm-1", _replace_review(reviews, 4, served_model=served))
     withheld("unknown spend: arm-2", _replace_review(reviews, 5, cost_usd=None))
     withheld("sparse: 6 independent units < min_units 7", reviews, min_units=7)
     rearmed = [dataclasses.replace(r, arm="arm-3") if (r.case_id, r.arm) == ("case-3", "arm-2") else r for r in reviews]
-    withheld("unmatched arm: parent-3", rearmed, min_units=1)
+    withheld("unmatched arm: proj-zeta/parent-3", rearmed, min_units=1)
     report = compare(*_judged(cases, rearmed, rulings), baseline="arm-1", treatment="arm-2", min_units=1)
-    assert report["coverage"] == {"parents": 6, "matched": 5, "unmatched": ["parent-3"], "unjudged": []}
+    assert report["coverage"] == {"parents": 6, "matched": 5, "unmatched": ["proj-zeta/parent-3"], "unjudged": []}
+
+    moved = dataclasses.replace(cases[0].work, project="proj-eta")
+    elsewhere = dataclasses.replace(cases[0], case_id="case-9", work=moved)
+    copied = [
+        dataclasses.replace(r, case_id="case-9", work=elsewhere.work, arm="arm-3" if r.arm == "arm-2" else r.arm)
+        for r in reviews
+        if r.case_id == "case-0"
+    ]
+    for baseline, treatment in (("arm-1", "arm-2"), ("arm-2", "arm-1")):
+        judged_ = _judged([*cases, elsewhere], reviews + copied, rulings)
+        report = compare(*judged_, baseline=baseline, treatment=treatment, min_units=1)
+        assert report["winner"] is None
+        assert "unmatched arm: proj-eta/parent-0" in report["reasons"]
+        assert report["coverage"]["parents"] == 7 and report["independent_units"] == 6
+    assert quality(*judged_)["arm-1"]["parents"] == 7
 
     unpriced_reviews = _replace_review(reviews, 5, cost_usd=None)
     unpriced = compare(*_judged(cases, unpriced_reviews, rulings), baseline="arm-1", treatment="arm-2", min_units=6)
@@ -465,3 +482,38 @@ def test_limits_swap_arms_and_withhold_winner() -> None:
         compare(*judged, baseline="arm-1", treatment="arm-1", min_units=6)
     with pytest.raises(MatchError, match="arm-9: no case holds this arm"):
         compare(*judged, baseline="arm-1", treatment="arm-9", min_units=6)
+
+
+def test_compare_reads_manifest_pinned_without_spend_fields() -> None:
+    cases, reviews, rulings = _paired_fixture()
+    current, _, _ = _judged(cases, reviews, rulings)
+    stored = json.loads(current.payload)
+    for case in stored["cases"]:
+        for arm in case["arms"]:
+            for field in ("queue_seconds", "active_seconds", "cost_usd"):
+                del arm[field]
+    payload = json.dumps(stored, sort_keys=True, separators=(",", ":")).encode()
+    legacy = Manifest(payload=payload, digest=hashlib.sha256(payload).hexdigest())
+    ledger, sent = packets(legacy, salt="salt-0")
+    blank = {"rule": NOT_A_DEFECT, "reproduction": "", "duplicate_of": None}
+    judgments = [
+        {
+            "packet_id": packet["packet_id"],
+            "packet_digest": digest(packet),
+            "judge": "judge-7",
+            "findings": {
+                ref: rulings.get((ledger["entries"][packet["packet_id"]]["case_id"], *where), blank)
+                for ref, where in ledger["entries"][packet["packet_id"]]["findings"].items()
+            },
+        }
+        for packet in sent
+    ]
+    locked = lock(ledger, digest(ledger), judgments)
+
+    assert quality(legacy, locked.payload, locked.digest)["arm-2"]["parents"] == 6
+    for baseline, treatment in (("arm-1", "arm-2"), ("arm-2", "arm-1")):
+        report = compare(legacy, locked.payload, locked.digest, baseline=baseline, treatment=treatment, min_units=6)
+        assert report["winner"] is None
+        assert report["reasons"] == ["unknown spend: arm-1", "unknown spend: arm-2"]
+        for field in ("queue_seconds", "active_seconds", "cost_usd"):
+            assert report[field] == {"arm-1": {"total": None, "missing": 6}, "arm-2": {"total": None, "missing": 6}}

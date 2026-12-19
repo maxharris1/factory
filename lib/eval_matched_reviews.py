@@ -348,6 +348,14 @@ def _outcomes(case: dict, rows: list[dict]) -> dict[str, tuple[str, int]]:
     return outcomes
 
 
+def _parent(case: dict) -> tuple[str, str]:
+    return case["work"]["project"], case["work"]["parent"]
+
+
+def _known(value: object) -> bool:
+    return isinstance(value, str) and value.strip().casefold() not in ("", "unknown")
+
+
 def _rows_by_case(scored: dict) -> dict[str, list[dict]]:
     grouped: dict[str, list[dict]] = {}
     for row in scored["rows"]:
@@ -356,14 +364,14 @@ def _rows_by_case(scored: dict) -> dict[str, list[dict]]:
 
 
 def quality(manifest: Manifest, locked_payload: bytes, locked_digest: str) -> dict[str, dict[str, int]]:
-    """Return per-arm defect measures, counting each parent once from its first judged case by case id."""
+    """Return per-arm defect measures, counting each project's parent once from its first judged case."""
     scored = score(manifest, locked_payload, locked_digest)
     rows_by_case = _rows_by_case(scored)
     measures: dict[str, dict[str, int]] = {}
-    decided: set[tuple[str, str]] = set()
-    reviewed: set[tuple[str, str]] = set()
+    decided: set[tuple[str, tuple[str, str]]] = set()
+    reviewed: set[tuple[str, tuple[str, str]]] = set()
     for case in _cases(manifest):
-        parent = case["work"]["parent"]
+        parent = _parent(case)
         for arm in case["arms"]:
             reviewed.add((arm["arm"], parent))
             measures.setdefault(arm["arm"], dict.fromkeys(QUALITY_MEASURES, 0))
@@ -383,7 +391,7 @@ def quality(manifest: Manifest, locked_payload: bytes, locked_digest: str) -> di
 
 
 def _spend(units: list[dict], arm: str, field: str) -> dict:
-    values = [case_arms[arm][field] for case_arms in units]
+    values = [case_arms[arm].get(field) for case_arms in units]
     missing = sum(value is None for value in values)
     return {"total": None if missing else float(sum(values)), "missing": missing}
 
@@ -415,11 +423,11 @@ def compare(
             raise MatchError(f"{name}: no case holds this arm")
 
     rows_by_case = _rows_by_case(scored)
-    touched: set[str] = set()
-    both: set[str] = set()
-    units: dict[str, tuple[dict[str, dict], dict[str, tuple[str, int]]]] = {}
+    touched: set[tuple[str, str]] = set()
+    both: set[tuple[str, str]] = set()
+    units: dict[tuple[str, str], tuple[dict[str, dict], dict[str, tuple[str, int]]]] = {}
     for case in cases:
-        parent = case["work"]["parent"]
+        parent = _parent(case)
         case_arms = {arm["arm"]: arm for arm in case["arms"]}
         if case_arms.keys() & set(compared):
             touched.add(parent)
@@ -428,8 +436,8 @@ def compare(
         both.add(parent)
         if parent not in units and case["case_id"] not in scored["unjudged"]:
             units[parent] = (case_arms, _outcomes(case, rows_by_case.get(case["case_id"], [])))
-    unmatched = sorted(touched - both)
-    unjudged = sorted(both - units.keys())
+    unmatched = [f"{project}/{parent}" for project, parent in sorted(touched - both)]
+    unjudged = [f"{project}/{parent}" for project, parent in sorted(both - units.keys())]
 
     paired = {}
     for measure in PAIRED_MEASURES:
@@ -448,12 +456,12 @@ def compare(
     reasons = [
         f"unknown served model: {name}"
         for name in sorted(compared)
-        if any(arm["arm"] == name and arm["served_model"] is None for arm in reviews)
+        if any(arm["arm"] == name and not _known(arm.get("served_model")) for arm in reviews)
     ]
     reasons += [
         f"unknown spend: {name}"
         for name in sorted(compared)
-        if any(arm["arm"] == name and arm["cost_usd"] is None for arm in reviews)
+        if any(arm["arm"] == name and arm.get("cost_usd") is None for arm in reviews)
     ]
     if len(units) < min_units:
         reasons.append(f"sparse: {len(units)} independent units < min_units {min_units}")

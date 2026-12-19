@@ -51,7 +51,8 @@ another arm's miss. Each arm gets one outcome per parent:
 
 Each outcome other than a catch adds `rounds - 1` to `unnecessary_rounds`.
 
-A parent counts once per arm. Only its first judged case in `case_id` order
+A parent is a `project` and `parent` pair, so one parent id in two projects
+is two parents. A parent counts once per arm. Only its first judged case in `case_id` order
 counts. A parent with no judged case counts once in `unjudged` and in no other
 measure, so it is never clean. For every arm, `parents` equals the sum of the
 six outcome counts, and `unnecessary_rounds` is the only measure outside that
@@ -72,15 +73,17 @@ Each `ArmReview` may carry `queue_seconds`, `active_seconds` and `cost_usd`.
   interval and `unnecessary_rounds` the paired-normal one, both from
   [experiment_score.py](../../lib/experiment_score.py). Swapping the arms
   negates each effect and mirrors its interval.
-- `coverage` is `{parents, matched, unmatched, unjudged}`. A parent where only
+- `coverage` is `{parents, matched, unmatched, unjudged}`, naming each parent
+  as `project/parent`. A parent where only
   one arm appears in every case is `unmatched`. A parent whose cases hold both
   arms but none is judged is `unjudged`.
 - `queue_seconds`, `active_seconds` and `cost_usd` each map both arms to
   `{total, missing}` over the matched units. `total` is `null` when any value
-  is missing. They stay outside `paired`, `quality` and the winner rule.
+  is missing, including in a manifest pinned before these fields existed. They stay outside `paired`, `quality` and the winner rule.
 
 `winner` is `null` and `reasons` names why when any of these holds, in this
-order: a review of either arm without a served model (`unknown served model`)
+order: a review of either arm whose served model is missing, blank or
+`unknown` in any case (`unknown served model`)
 or without a cost (`unknown spend`), fewer units than `min_units` (`sparse`),
 an `unmatched arm` or `unjudged parents`. Otherwise an arm wins only if at
 least one paired interval excludes zero in its favour and none excludes zero
