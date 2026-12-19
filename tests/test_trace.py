@@ -16,7 +16,9 @@ from lib.queue import PRE_READY_FAILED, JobRequest, SQLiteJobQueue, _ensure_job_
 from tests import test_dispatcher
 from tests import test_routing_review_off as routing
 from tests.test_dispatch_failover import (  # noqa: F401 - rig and review_actions are fixtures
+    REROUTED,
     REVIEW_POOL,
+    _basis_arm,
     cancellations,
     codex_review,
     decisions,
@@ -687,7 +689,49 @@ def test_queue_wait_examples_match_the_doc(
     assert shown == json.loads(example)[scenario]
 
 
+def test_reroute_basis_survives_overwritten_usage_and_reopen(tmp_path: Path, monkeypatch) -> None:
+    runs = {}
+    for arm in ("refresh", "expired"):
+        with monkeypatch.context() as patch:
+            _, queue, _, original = _basis_arm(tmp_path / arm, patch, arm)
+        later = 100.0 + 7200
+        for harness in ("codex", "gemini"):
+            headroom(queue, harness, 0.5, later)
+        runs[arm] = queue, original
+    stored = {}
+    for arm, (queue, _) in runs.items():
+        with queue.connect() as connection:
+            stored[arm] = usage_readings.stored(connection)
+    assert stored["refresh"] == stored["expired"]
+
+    for arm, basis in (("refresh", "fresh-headroom"), ("expired", "no-fresh-reading")):
+        queue, original = runs[arm]
+        rows = trace.attempts(queue.path, "owner/repo", "42")
+        assert [(item.job_id == original.id, item.queue.reroute_basis) for item in rows] == [
+            (True, basis), (False, basis),
+        ]
+
+
+@pytest.mark.parametrize("history", ["legacy", "untokened", "never-rerouted"])
+def test_a_legacy_reroute_reads_basis_unknown(rig, history: str) -> None:
+    queue = _queue_wait_scenario(rig, "queued" if history == "never-rerouted" else "legacy")
+    if history == "untokened":
+        original = jobs(queue)[0]
+        with sqlite3.connect(queue.path) as connection:
+            connection.execute(
+                "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event,"
+                " detail, recorded_at) VALUES (?, 'owner/repo', '42', 'review', 'codex',"
+                " 'queue-decision', ?, 110.0)",
+                (original.id, REROUTED),
+            )
+
+    bases = [item.queue.reroute_basis for item in trace.attempts(queue.path, "owner/repo", "42")]
+
+    assert bases == ([None] if history == "never-rerouted" else ["unknown", "unknown"])
+
+
 FORGED_ELIGIBLE = "eligible source=available account=sentinel@example.com on sentinel-host Rate limit org-SENTINEL"
+FORGED_REROUTE = f"{REROUTED} basis=fresh-headroom account=sentinel@example.com 0.943217"
 FORGED_MOVE = "retargeted queued review from codex to cursor reason=Rate limit hit for org-SENTINEL token=sk-SENTINEL"
 
 
@@ -717,6 +761,7 @@ def test_queue_wait_output_holds_no_identifiers_or_raw_text(
             (original.id, "queue-decision-last", forged, 115.0),
             (original.id, "queue-decision", FORGED_ELIGIBLE, 114.0),
             (original.id, "rerouted", FORGED_MOVE, 116.0),
+            (original.id, "queue-decision", FORGED_REROUTE, 121.0),
         ):
             connection.execute(
                 "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event,"
@@ -729,6 +774,10 @@ def test_queue_wait_output_holds_no_identifiers_or_raw_text(
             connection, harness="codex", bot="sentinel-bot", device="sentinel-device", job_id=original.id,
             readings=[usage_readings.Reading("five_hour", 0.123456, 4242, 116.0)],
         )
+        usage_readings.store(
+            connection, harness="gemini", bot="gemini-bot", device="gemini", job_id=successor.id,
+            readings=[usage_readings.Reading("five_hour", 0.943217, 4242, 116.0)],
+        )
         account_doctor.hold(
             connection, "sentinel-account", "codex", "runtime", account_doctor.NOT_LOGGED_IN, 116.0
         )
@@ -739,12 +788,14 @@ def test_queue_wait_output_holds_no_identifiers_or_raw_text(
     assert json.loads(successor.request.detail)["failover_of"] == original.id
     for secret in (
         original.id, successor.id, "sentinel", "SENTINEL", "sk-", "org-", "Rate limit", "123456", "4242",
+        "943217", "056783", "5.7", "0.02", "0.1",
     ):
         assert secret not in shown
     for row in rows:
         assert (row["queue"]["first_wait"], row["queue"]["first_wait_at"]) == (WAIT, 100.0)
         assert (row["queue"]["last_wait"], row["queue"]["last_wait_at"]) == ("unknown", 115.0)
         assert (row["queue"]["source_check"], row["queue"]["eligible_at"]) == ("unknown", 114.0)
+        assert row["queue"]["reroute_basis"] == "unknown"
         assert row["queue"]["moves"] == [
             {"at": 116.0, "moved_from": None, "moved_to": None, "reason": "unknown"}
         ]

@@ -572,9 +572,10 @@ CATEGORIES = (
     "quota-or-account-limit|placement-capacity|routing-exclusion|writer-independence"
     "|available|chosen|unknown"
 )
+BASES = ("fresh-headroom", "mixed", "no-fresh-reading", "unknown")
+ALTERNATIVES = rf"source=({CATEGORIES})( ({'|'.join(KNOWN_HARNESSES)})=({CATEGORIES}))*"
 DECISION = re.compile(
-    rf"eligible source=available"
-    rf"|(wait|reroute) source=({CATEGORIES})( ({'|'.join(KNOWN_HARNESSES)})=({CATEGORIES}))*"
+    rf"eligible source=available|wait {ALTERNATIVES}|reroute {ALTERNATIVES} basis=({'|'.join(BASES)})"
 )
 ELIGIBLE = "eligible source=available"
 CLAUDE_WRITER = {
@@ -685,10 +686,9 @@ def test_queue_decision_source_categories(rig, source, expected):
     ]
 
 
-def test_a_live_disabled_source_is_a_routing_exclusion(rig):
+def _disable_codex_review(dispatcher, queue, now, roles):
     from lib import routing_settings
 
-    dispatcher, queue, now, roles = rig
     roles["review"] = REVIEW_POOL[:3]
     original = codex_review(queue)
     config = RoutingConfig("medium", roles)
@@ -705,6 +705,12 @@ def test_a_live_disabled_source_is_a_routing_exclusion(rig):
         },
     )
     assert (changed.result, changed.error) == ("applied", None)
+    return original
+
+
+def test_a_live_disabled_source_is_a_routing_exclusion(rig):
+    dispatcher, queue, now, roles = rig
+    original = _disable_codex_review(dispatcher, queue, now, roles)
 
     dispatcher.reconcile_jobs()
 
@@ -712,8 +718,22 @@ def test_a_live_disabled_source_is_a_routing_exclusion(rig):
     assert cancellations(queue) == [(original.id, "rerouted-disabled-harness")]
     assert decisions(queue, original.id) == [(
         "queue-decision", now[0],
-        "reroute source=routing-exclusion claude=routing-exclusion gemini=chosen",
+        "reroute source=routing-exclusion claude=routing-exclusion gemini=chosen basis=no-fresh-reading",
     )]
+
+
+def test_a_forced_move_off_a_disabled_harness_has_no_quota_basis(rig):
+    dispatcher, queue, now, roles = rig
+    original = _disable_codex_review(dispatcher, queue, now, roles)
+    headroom(queue, "gemini", 0.99, now[0])
+
+    dispatcher.reconcile_jobs()
+
+    assert jobs(queue)[1].request.recipient == "gemini"
+    assert cancellations(queue) == [(original.id, "rerouted-disabled-harness")]
+    [(_, _, detail)] = decisions(queue, original.id)
+    assert detail.startswith("reroute source=routing-exclusion ")
+    assert detail.endswith(" basis=unknown")
 
 
 @pytest.mark.parametrize(("arrange", "gemini"), [
@@ -774,7 +794,8 @@ def test_available_independent_alternative_reroutes_immediately(rig):
     assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
     assert decisions(queue, original.id) == [(
         "queue-decision", now[0],
-        "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen",
+        "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen"
+        " basis=no-fresh-reading",
     )]
     assert decisions(queue, successor.id) == []
     with queue.connect() as connection:
@@ -807,7 +828,8 @@ def test_four_reviews_wait_then_reroute_controls(rig, control):
     )
     reroute = (
         "queue-decision", now[0],
-        "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen",
+        "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen"
+        " basis=fresh-headroom",
     )
     wait = "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit"
     for review in reviews:
@@ -970,7 +992,7 @@ def test_a_rolled_back_reroute_logs_no_queue_decision(rig, monkeypatch):
     dispatcher.reconcile_jobs()
     assert [line.split(": ", 1)[1] for line in logged if "queue-decision" in line] == [
         "queue-decision: reroute source=quota-or-account-limit"
-        " claude=writer-independence gemini=chosen",
+        " claude=writer-independence gemini=chosen basis=no-fresh-reading",
     ]
 
 
@@ -1092,6 +1114,11 @@ def _four_review_run(rig, monkeypatch, mode):
             raise RuntimeError("detail broke")
 
         monkeypatch.setattr("lib.dispatch.jobs._queue_decision_detail", broken)
+    elif mode == "basis-raises":
+        def unenumerable(*args):
+            raise RuntimeError("offer broke")
+
+        monkeypatch.setattr("lib.dispatch.jobs.offered", unenumerable)
     elif mode == "write-raises":
         connect = queue.connect
         dispatcher._connect = lambda: _FaultyDecisionConnection(connect())
@@ -1143,7 +1170,7 @@ def baseline_timelines(tmp_path_factory, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "mode", ["recording", "detail-raises", "write-raises", "last-write-raises"],
+    "mode", ["recording", "basis-raises", "detail-raises", "write-raises", "last-write-raises"],
 )
 def test_decision_parity_across_polls_and_restart(rig, monkeypatch, baseline_timelines, mode):
     queue = rig[1]
@@ -1168,7 +1195,10 @@ def test_decision_parity_across_polls_and_restart(rig, monkeypatch, baseline_tim
         "wait source=quota-or-account-limit claude=writer-independence"
         " gemini=quota-or-account-limit"
     )
-    reroute = "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen"
+    reroute = (
+        "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen"
+        f" basis={'unknown' if mode == 'basis-raises' else 'fresh-headroom'}"
+    )
     if mode == "last-write-raises":
         for review in reviews:
             assert decisions(queue, review.id) == [("queue-decision", 105.0, reroute)]
@@ -1176,7 +1206,7 @@ def test_decision_parity_across_polls_and_restart(rig, monkeypatch, baseline_tim
             ["queue-decision unavailable: OperationalError"] * 20
             + [f"queue-decision: {reroute}"] * 4
         )
-    elif mode == "recording":
+    elif mode in ("recording", "basis-raises"):
         for review in reviews:
             assert decisions(queue, review.id) == [
                 ("queue-decision", 100.0, wait),
@@ -1281,6 +1311,7 @@ def test_eligible_and_wait_transitions_are_bounded(rig):
     rows = decisions(queue, original.id)
     assert [event for event, _, _ in rows].count("queue-decision") == QUEUE_DECISION_CHANGES + 1
     assert rows[-1][2].startswith("reroute ")
+    assert rows[-1][2].rsplit(" ", 1)[1] in {f"basis={basis}" for basis in BASES}
     assert [job.request.recipient for job in jobs(queue)] == ["codex", "gemini"]
 
 
@@ -1439,3 +1470,151 @@ def test_a_failed_eligible_record_leaves_scheduling_unchanged(tmp_path, monkeypa
         assert writer == "anthropic" != family_for(route["reviewer"], route["reviewer_model"])[0]
     else:
         assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
+
+
+def _basis_arm(tmp_path, monkeypatch, arm):
+    dispatcher, queue, now, roles = _rig(tmp_path, monkeypatch)
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    headroom(queue, "codex", 0.99, now[0])
+    headroom(queue, "gemini", 0.98, now[0])
+    dispatcher.reconcile_jobs()
+    assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
+    if arm == "refresh":
+        now[0] += 60
+        headroom(queue, "gemini", 0.943, now[0])
+    else:
+        now[0] += 3601
+        headroom(queue, "codex", 0.99, now[0])
+    dispatcher.reconcile_jobs()
+    return dispatcher, queue, now, original
+
+
+REROUTED = "reroute source=quota-or-account-limit claude=writer-independence gemini=chosen"
+
+
+def test_reroute_basis_tells_a_fresh_refresh_from_an_expired_reading(tmp_path, monkeypatch):
+    found = {}
+    for arm in ("refresh", "expired"):
+        with monkeypatch.context() as patch:
+            _, queue, _, original = _basis_arm(tmp_path / arm, patch, arm)
+        cancelled, successor = jobs(queue)
+        assert (cancelled.state, successor.request.recipient, successor.dedupe_key) == (
+            "cancelled", "gemini", f"failover:{original.id}",
+        )
+        found[arm] = [detail for _, _, detail in decisions(queue, original.id)]
+
+    wait = "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit"
+    assert found == {
+        "refresh": [wait, wait, f"{REROUTED} basis=fresh-headroom"],
+        "expired": [wait, wait, f"{REROUTED} basis=no-fresh-reading"],
+    }
+
+
+@pytest.mark.parametrize(("used", "rerouted"), [(0.95, True), (0.950001, False)])
+def test_exactly_the_floor_reroutes_and_just_below_waits(rig, used, rerouted):
+    from lib.device_pool import FLOOR
+
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    lane_limited(queue, "codex", now[0])
+    headroom(queue, "gemini", used, now[0])
+
+    dispatcher.reconcile_jobs()
+
+    left = round(1 - used, 6)
+    assert (round(left * 100), round(used * 100)) == (5, 95)
+    assert (left < FLOOR) is not rerouted
+    [(_, _, detail), *_] = decisions(queue, original.id)
+    if rerouted:
+        assert detail == f"{REROUTED} basis=fresh-headroom"
+        assert [job.request.recipient for job in jobs(queue)] == ["codex", "gemini"]
+    else:
+        assert detail == (
+            "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit"
+        )
+        assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
+
+
+def _second_gemini_account(dispatcher, queue, now, monkeypatch):
+    dispatcher.devices.config = replace(
+        dispatcher.devices.config,
+        accounts=(Account("gemini-second", "gemini", signed_in_on=frozenset({"gemini"})),),
+    )
+    headroom(queue, "gemini", 0.10, now)
+
+
+def _offer_raises(dispatcher, queue, now, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("offer broke")
+
+    monkeypatch.setattr("lib.dispatch.jobs.offered", broken)
+    headroom(queue, "gemini", 0.10, now)
+
+
+@pytest.mark.parametrize(("arrange", "basis"), [
+    (_second_gemini_account, "mixed"),
+    (_offer_raises, "unknown"),
+])
+def test_mixed_and_unavailable_basis_are_honest(rig, monkeypatch, arrange, basis):
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    lane_limited(queue, "codex", now[0])
+    arrange(dispatcher, queue, now[0], monkeypatch)
+
+    dispatcher.reconcile_jobs()
+
+    assert [job.request.recipient for job in jobs(queue)] == ["codex", "gemini"]
+    assert cancellations(queue) == [(original.id, "rerouted-exhausted-harness")]
+    assert decisions(queue, original.id) == [("queue-decision", now[0], f"{REROUTED} basis={basis}")]
+
+
+def _counted(monkeypatch):
+    calls = dict.fromkeys(("account_loads", "placement_blocked", "harness_placeable", "stored"), 0)
+    for owner, name in (
+        (dispatch_jobs, "account_loads"), (dispatch_jobs, "placement_blocked"),
+        (dispatch_jobs, "harness_placeable"), (usage_readings, "stored"),
+    ):
+        def counting(*args, _name=name, _real=getattr(owner, name), **kwargs):
+            calls[_name] += 1
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, counting)
+    return calls
+
+
+def _wait_then_reroute(tmp_path, monkeypatch):
+    dispatcher, queue, now, roles = _rig(tmp_path, monkeypatch)
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    lane_limited(queue, "codex", now[0], until=10_000)
+    headroom(queue, "gemini", 0.99, now[0])
+    calls = _counted(monkeypatch)
+    for _ in range(2):
+        dispatcher.reconcile_jobs()
+        now[0] += 1
+    headroom(queue, "gemini", 0.10, now[0])
+    for _ in range(2):
+        dispatcher.reconcile_jobs()
+        now[0] += 1
+    return queue, original, calls
+
+
+def test_basis_adds_no_probes_and_keeps_parity(tmp_path, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatch_jobs._Placeability, "basis", lambda self, harness: "unknown")
+        twin, twin_original, twin_calls = _wait_then_reroute(tmp_path / "twin", patch)
+        expected = _timeline(twin, [twin_original])
+    queue, original, calls = _wait_then_reroute(tmp_path / "run", monkeypatch)
+
+    assert calls == twin_calls and all(calls.values())
+    assert _timeline(queue, [original]) == expected
+    [successor] = jobs(queue)[1:]
+    assert (successor.request.recipient, successor.dedupe_key) == ("gemini", f"failover:{original.id}")
+    route = _routing(successor)
+    writer = family_for(route["builder"], route["builder_model"])[0]
+    assert writer == "anthropic" != family_for(route["reviewer"], route["reviewer_model"])[0]
+    assert decisions(queue, original.id)[-1][2] == f"{REROUTED} basis=fresh-headroom"
+    assert decisions(twin, twin_original.id)[-1][2] == f"{REROUTED} basis=unknown"

@@ -249,6 +249,7 @@ class AccountLoads:
     running_on: Mapping[str, tuple[str, ...]]
     recent_placements: Mapping[str, int] = field(default_factory=dict)
     last_placed_at: Mapping[str, tuple[float, int]] = field(default_factory=dict)
+    read: frozenset[str] = frozenset()
 
     def signed_in_on(self, config: MachinesConfig, device: str, harness: str) -> list[str]:
         own = config.device(device)
@@ -382,6 +383,7 @@ def account_loads(
         running_on,
         recent_placements,
         last_placed_at,
+        frozenset(account for account, left in fresh.items() if left is not None),
     )
 
 
@@ -405,6 +407,22 @@ def _ranked_free(
     return sorted(candidates, key=lambda candidate: candidate[0])
 
 
+def offered(
+    config: MachinesConfig,
+    harness: str,
+    used: Mapping[str, int],
+    blocked: Blocked,
+    loads: AccountLoads,
+    avoid: Collection[str] = frozenset(),
+    allowed: Collection[str] | None = None,
+) -> dict[str, tuple[tuple[bool, Fraction, bool, int], Device]]:
+    best: dict[str, tuple[tuple[bool, Fraction, bool, int], Device]] = {}
+    for rank, device in _ranked_free(config, harness, used, blocked, avoid, allowed):
+        for account in loads.taking_work(config, device.name, harness):
+            best.setdefault(account, (rank, device))
+    return best
+
+
 def choose_pair(
     config: MachinesConfig,
     harness: str,
@@ -419,10 +437,7 @@ def choose_pair(
     The avoid flag leads, so a device in `avoid` is used only when no other
     pair exists (#218).
     """
-    best: dict[str, tuple[tuple[bool, Fraction, bool, int], Device]] = {}
-    for rank, device in _ranked_free(config, harness, used, blocked, avoid, allowed):
-        for account in loads.taking_work(config, device.name, harness):
-            best.setdefault(account, (rank, device))
+    best = offered(config, harness, used, blocked, loads, avoid, allowed)
     if not best:
         return None
 
