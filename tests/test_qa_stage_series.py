@@ -1958,8 +1958,8 @@ def test_filler_reads_claim_no_worker_sight(tmp_path):
     out = tmp_path / "out"
     assert seal_study(root, settings, out) == Seal("sealed")
     worker = [
-        fact["worker_seen_at"] - T0 for slot in (0, 1)
-        for entry in json.loads((out / "project-1" / "snapshots" / f"{slot}.json").read_bytes())["attempts"]
+        fact["worker_seen_at"] - T0 for project in ("project-1", "project-2") for slot in (0, 1)
+        for entry in json.loads((out / project / "snapshots" / f"{slot}.json").read_bytes())["attempts"]
         for fact in entry["facts"] if isinstance(fact["fact"], dict) and "read" in fact["fact"]
         and fact["worker_seen_at"] is not None
     ]
