@@ -3,7 +3,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from lib.eval_parent_cohort import COHORT_SIZE, enroll, parse_observations, parse_register, register_digest, score
+from lib.eval_parent_cohort import (
+    COHORT_SIZE, Fraction, Spend, enroll, parse_observations, parse_register, register_digest, report, score,
+)
 
 BASE = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -206,7 +208,7 @@ def test_ac2_six_states_partition_primary_denominator():
         register,
         _event(0, "abandoned"),
         _event(0, "audit", report="r0", result="verified"),
-        _event(1, "audit", report="r1", result="contradicted"),
+        _event(1, "audit", report="r1", result="contradicted", material=True, severity="major"),
         _event(1, "audit", report="r2", result="verified"),
         _event(2, "merged"),
         _event(3, "merged"),
@@ -239,7 +241,8 @@ def test_ac2_corrections_after_deadline_stay_separate():
     events = _observations(
         register,
         _event(0, "merged"),
-        _event(0, "audit", "2026-12-08T00:00:00.000001Z", report="r0", result="contradicted"),
+        _event(0, "audit", "2026-12-08T00:00:00.000001Z", report="r0",
+               result="contradicted", material=True, severity="major"),
         _event(1, "audit", "2026-12-08T02:00:00Z", report="r1", result="verified"),
         _event(1, "abandoned", "2026-12-08T02:00:01Z"),
     )
@@ -267,7 +270,7 @@ def test_ac2_children_carried_reports_and_prs_credit_once():
     assert result.counts["unfinished"] == 19
     assert result.denominator == 20
     for conflict in (
-        dict(carried, result="contradicted"),
+        dict(carried, result="contradicted", material=True, severity="major"),
         dict(carried, parent="p004"),
         dict(carried, at="2026-12-09T00:00:00Z"),
     ):
@@ -310,3 +313,133 @@ def test_ac2_rejects_invalid_observations(updates, reason):
     audit = _event(0, "audit", report="proof", result="verified")
     with pytest.raises(ValueError, match=reason):
         _observations(register, audit | updates)
+
+
+def _miss(n, severity="critical", **details):
+    return _event(n, "audit", report=f"miss{n}", result="contradicted", severity=severity, **details)
+
+
+def test_ac3_report_counts_claims_audits_and_false_passes():
+    register = parse_register(_register([_row(n) for n in range(20)]))
+    enrollment = enroll(register)
+    claim = _event(0, "claim", report="ready", child="a")
+    audit = _event(0, "audit", report="proof", result="verified")
+    events = _observations(
+        register,
+        claim, dict(claim, child="b"), audit, dict(audit, pr="pr2"),
+        _event(1, "claim"), _miss(1, "major", material=True),
+        _event(2, "claim"), _miss(2, material=False),
+        _event(3, "claim"), _miss(3, at="2026-12-08T03:00:01Z", material=True),
+        _miss(4, material=True),
+        _event(5, "claim", "2026-12-08T05:00:01Z"), _miss(5, material=True),
+        _event(6, "audit", report="other", result="verified"),
+        _event(19, "claim"), _miss(19, material=True),
+    )
+    assert [e.report for e in events if e.parent == "p000"] == ["ready", "proof"]
+    cutoff = "2026-12-08T18:00:00Z"
+    result = report(enrollment, events, cutoff)
+
+    assert result.scoring == score(enrollment, events, cutoff)
+    assert result.scoring.counts["immature"] == 1
+    assert [e.kind for e in result.scoring.parents[3].corrections] == ["audit"]
+    assert [e.kind for e in result.scoring.parents[5].corrections] == ["claim"]
+    assert result.verified_fraction == Fraction(2, 20, 0.1)
+    assert result.claimed_pass_audit_coverage == Fraction(3, 4, 0.75)
+    assert result.material_false_passes == (("p001", "j1", "major"),)
+    assert result.expansion == "clear"
+    assert result.expansion_reasons == ()
+    assert report(enrollment, (), cutoff).claimed_pass_audit_coverage.rate is None
+
+
+def test_ac3_critical_miss_pauses_expansion():
+    register = parse_register(_register([_row(0), _row(1)]))
+    enrollment = enroll(register)
+    cutoff = "2026-12-08T01:00:00Z"
+    major = _observations(register, _event(0, "claim"), _miss(0, "major", material=True))
+    result = report(enrollment, major, cutoff)
+    assert result.scoring.parents[0].state == "contradicted"
+    assert result.material_false_passes == (("p000", "j0", "major"),)
+    assert result.expansion == "clear"
+
+    first = major + _observations(register, dict(_miss(0, material=True), report="critical0"))
+    paused = report(enrollment, first, cutoff)
+    assert paused == report(enrollment, first[::-1], cutoff)
+    assert paused.scoring.parents[0].state == "contradicted"
+    assert paused.material_false_passes == (("p000", "j0", "critical"),)
+    assert paused.expansion == "paused"
+    reason, = paused.expansion_reasons
+    assert "p000" in reason and "j0" in reason
+
+    both = first + _observations(register, _event(1, "claim", cutoff), _miss(1, at=cutoff, material=True))
+    paused = report(enrollment, both, cutoff)
+    assert paused.scoring.counts["contradicted"] == 2
+    assert paused.claimed_pass_audit_coverage == Fraction(2, 2, 1)
+    assert paused.expansion == "paused"
+    assert len(paused.expansion_reasons) == 2
+    assert paused.expansion_reasons[0] == reason
+    assert "p001" in paused.expansion_reasons[1] and "j1" in paused.expansion_reasons[1]
+
+
+def test_ac3_missing_spend_stays_unknown():
+    register = parse_register(_register([_row(0), _row(1), _row(2)]))
+    enrollment = enroll(register)
+    cutoff = "2026-12-08T01:00:00Z"
+    receipt = _event(0, "spend", report="bill", child="a", cost_usd=1.25)
+    events = _observations(
+        register,
+        _event(0, "audit", report="a0", result="verified"),
+        _event(1, "audit", report="a1", result="verified"),
+        receipt, dict(receipt, child="b", pr="pr2"),
+        _event(0, "spend", report="extra", cost_usd=2),
+        _event(0, "spend", cutoff, report="late", cost_usd=10),
+        _event(1, "spend", cutoff, report="free", cost_usd=0),
+        _event(2, "spend", "2026-12-08T01:00:01Z", report="future", cost_usd=7),
+    )
+    partial = report(enrollment, events, cutoff)
+    assert partial.spend == Spend(2, 3, 1, 3.25, None, None, "unknown")
+
+    complete = events + _observations(register, _event(2, "spend", report="young", cost_usd=0.75))
+    assert report(enrollment, complete, cutoff).spend == Spend(3, 3, 0, 4, 4, 2, "measured")
+    assert report(enrollment, (), cutoff).spend.known_total is None
+    with pytest.raises(ValueError, match="report bill conflicts"):
+        _observations(register, receipt, dict(receipt, cost_usd=2))
+
+
+def test_ac3_late_receipt_cannot_fill_a_spend_gap():
+    register = parse_register(_register([_row(0)]))
+    enrollment = enroll(register)
+    cutoff = "2026-12-08T00:00:01Z"
+    late = _observations(register, _event(0, "spend", cutoff, report="late", cost_usd=1))
+    assert report(enrollment, late, cutoff).spend == Spend(0, 1, 1, None, None, None, "unknown")
+    free = _observations(register, _event(0, "spend", report="free", cost_usd=0))
+    assert report(enrollment, free, cutoff).spend == Spend(1, 1, 0, 0, 0, None, "measured")
+
+
+def test_ac3_empty_cohort_has_no_rates():
+    result = report(enroll(parse_register(_register([]))), (), "2026-12-08T00:00:00Z")
+    assert result.verified_fraction == result.claimed_pass_audit_coverage == Fraction(0, 0, None)
+    assert result.spend == Spend(0, 0, 0, None, None, None, "unknown")
+
+
+@pytest.mark.parametrize(("record", "reason"), [
+    (_miss(0), "material"),
+    (_event(0, "audit", report="a", result="contradicted", material=True), "severity"),
+    (_miss(0, material="yes"), "material"),
+    (_miss(0, material=1), "material"),
+    (_miss(0, "high", material=True), "severity"),
+    (_event(0, "audit", report="a", result="verified", severity="minor"), "severity"),
+    (_event(0, "claim", severity="major"), "severity"),
+    (_event(0, "claim", material=None), "material"),
+    (_event(0, "claim", result="verified"), "result"),
+    (_event(0, "claim", result=None), "result"),
+    (_event(0, "claim", report=""), "report"),
+    (_event(0, "claim", cost_usd=None), "cost_usd"),
+    (_event(0, "spend", cost_usd=1), "report"),
+    (_event(0, "spend", report="b"), "cost_usd"),
+    *[(_event(0, "spend", report="b", cost_usd=value), "cost_usd")
+      for value in (-1, float("nan"), float("inf"), True, "1")],
+])
+def test_ac3_rejects_invalid_claims_spend_and_severity(record, reason):
+    register = parse_register(_register([_row(0)]))
+    with pytest.raises(ValueError, match=reason):
+        _observations(register, record)
