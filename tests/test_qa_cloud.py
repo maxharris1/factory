@@ -19288,3 +19288,49 @@ def test_build_attribution_failure_leaves_qa_unchanged(tmp_path: Path) -> None:
     assert failing_logs.count("qa progress: OSError") == 4
     assert runs["off"]["builds"] == runs["failing"]["builds"] == []
     assert len(runs["healthy"]["builds"]) == runs["healthy"]["rows"]  # type: ignore[arg-type]
+
+
+def _build_files(lab: Lab) -> list[str]:
+    build = lab.run.queue.path.parent / "qa-progress" / "build"
+    return sorted(path.name for path in build.iterdir()) if build.is_dir() else []
+
+
+@pytest.mark.parametrize("ids", [37, 38])
+def test_build_attribution_never_claims_a_brief_refused_launch(tmp_path: Path, ids: int) -> None:
+    lab = _signed_lab(tmp_path)
+    lab.worker.version = _BUILD_A
+    lab.enqueue(ids=ids)
+    lab.tick(3)
+
+    [row] = _build_rows(lab)
+    if ids == 37:
+        assert len(lab.launched()) == 1
+        assert _build_record(lab, row) is not None and _build_record(lab, row)[0] == _BUILD_A
+        return
+    assert lab.launched() == []
+    assert (row.state, row.reason, row.launch_called_at, row.agent_id) == (
+        "gap", "launch-failed:BriefTooLarge", None, None,
+    )
+    assert _build_files(lab) == []
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("fallback", [True, False], ids=["fallback", "no-fallback"])
+def test_build_attribution_never_claims_a_trial_refused_launch(
+    tmp_path: Path, trial_env: dict[str, object], fallback: bool,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env)
+    lab.worker.version = _BUILD_A
+    fallbacks = ("claude-cloud",) if fallback else ()
+    _enqueue_assigned(lab, "6711", GEMINI_TRIAL, *fallbacks, model="gemini-4-neon-high")
+    lab.tick(6)
+
+    assert transport.starts == []
+    if not fallback:
+        assert lab.run.rows("SELECT lane_id FROM qa_lanes") == []
+        assert _build_files(lab) == []
+        return
+    [row] = _build_rows(lab)
+    assert row.runner == "claude-cloud" and len(lab.fakes["claude-cloud"].launched) == 1
+    assert _build_files(lab) == [_build_path(lab, row).name]
+    assert _build_record(lab, row) == (_BUILD_A, _BUILD_A, None)
