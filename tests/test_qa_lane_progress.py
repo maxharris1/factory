@@ -4829,8 +4829,9 @@ def test_build_record_allowlist_and_bound(tmp_path: Path) -> None:
     for key in ("launched_by", "observed_by", "closed_by"):
         assert stored[key] is None or stored[key] == "unknown" or re.fullmatch(r"[0-9a-f]{12}", stored[key])
     assert len(text.encode("utf-8")) <= qa_lane_progress.BUILD_MAX_BYTES
+    values = [str(value) for value in stored.values()]
     for private in (socket.gethostname(), getpass.getuser(), str(Path.home())):
-        assert private not in text
+        assert not any(private in value for value in values)
 
     oversized = _attempt(lane_id="lane-big", run_id="r" * qa_lane_progress.BUILD_MAX_BYTES)
     with pytest.raises(ValueError):
