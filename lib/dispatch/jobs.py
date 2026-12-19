@@ -233,6 +233,20 @@ def _queue_decision_detail(
     return " ".join(parts)
 
 
+def _live_off(table: routing_settings.ShareTable) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Off per role as the ticket process reads it: a harness with no share entry,
+    which covers one removed from a saved pool."""
+    return (
+        helpers._disabled_harnesses(table, "build"),
+        helpers._disabled_harnesses(table, "review"),
+        helpers._disabled_harnesses(table, "plan"),
+    )
+
+
+def _no_eligible(action: str) -> str:
+    return "no-eligible-" + {"review": "reviewer", "plan": "planner"}.get(action, "builder")
+
+
 def _failover_harnesses(connection: sqlite3.Connection, job: Job) -> set[str] | None:
     used: set[str] = set()
     visited: set[str] = set()
@@ -718,8 +732,7 @@ class JobsMixin:
             if central is not None:
                 central, table = routing_settings.live_routing(connection, central)
                 share_override = table.has_share_override
-                off_build, off_review = table.build_off, table.review_off
-                off_plan = table.plan_off if table.has_role_shares("plan") else frozenset()
+                off_build, off_review, off_plan = _live_off(table)
             named_builder, named_reviewer = (
                 self._named_go_roles(ticket) if ticket is not None else (False, False)
             )
@@ -757,8 +770,7 @@ class JobsMixin:
             if central is not None:
                 central, table = routing_settings.live_routing(connection, central)
                 share_override = table.has_share_override
-                off_build, off_review = table.build_off, table.review_off
-                off_plan = table.plan_off if table.has_role_shares("plan") else frozenset()
+                off_build, off_review, off_plan = _live_off(table)
             live_off = (
                 frozenset()
                 if not share_override or role_pinned
@@ -845,6 +857,8 @@ class JobsMixin:
                 )
             if candidate is None:
                 recorded = decision("wait")
+                if disabled:
+                    self._park_off_harness_in_transaction(connection, locked)
                 try:
                     connection.commit()
                 except sqlite3.Error as error:
@@ -878,12 +892,42 @@ class JobsMixin:
                 self._log_job_event(locked, "queue-decision", recorded)
             return True
 
+    def _park_off_harness_in_transaction(self, connection: sqlite3.Connection, job: Job) -> None:
+        """Cancel a queued job whose every eligible harness is off, and stick the ticket."""
+        request = job.request
+        reason = _no_eligible(request.action)
+        self.queue.cancel(job.id, reason, connection=connection)
+        updated = self._set_stuck_in_transaction(
+            connection,
+            repo=request.repo,
+            ticket_id=request.ticket_id,
+            source_comment_id=request.source_comment_id,
+            timeout_seconds=request.timeout_seconds,
+            reason=reason,
+        )
+        self._ensure_stuck_wake_in_transaction(
+            connection,
+            repo=request.repo,
+            ticket_id=request.ticket_id,
+            detail=json.dumps(
+                {
+                    "project_bot": _detail_project_bot(request.detail),
+                    "detail": f"{request.action} on {request.recipient}, which live routing turned off, "
+                    "has no eligible independent harness",
+                    "job_id": job.id,
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ) if updated else None,
+        )
+
     def _retarget_disabled_retry(
         self, job: Job, request: JobRequest, polled: TrackedTicket | None
-    ) -> JobRequest:
+    ) -> JobRequest | None:
         """Retarget an automatic T6 retry off a harness explicitly turned off in
         live routing settings before enqueuing it, so a waiter for the disabled
-        harness can never claim the retry."""
+        harness can never claim the retry. Returns None when no eligible harness
+        remains; the retry waits."""
         if request.action not in ("plan", "build", "fix", "review") or request.recipient == "grok":
             return request
         detail = job_detail.as_object(request.detail)
@@ -905,11 +949,11 @@ class JobsMixin:
             central, table = routing_settings.live_routing(connection, central)
             if not table.has_share_override:
                 return request
-            off_plan = table.plan_off if table.has_role_shares("plan") else frozenset()
+            off_build, off_review, off_plan = _live_off(table)
             live_off = (
-                table.review_off
+                off_review
                 if request.action == "review"
-                else (off_plan if request.action == "plan" and off_plan else table.build_off)
+                else (off_plan if request.action == "plan" and off_plan else off_build)
             )
             if request.recipient not in live_off:
                 return request
@@ -927,9 +971,9 @@ class JobsMixin:
                 writers=_writer_pairs(picks),
                 refused=self.refused_harnesses,
                 used=frozenset({request.recipient}),
-                off_build=table.build_off,
+                off_build=off_build,
                 off_plan=off_plan,
-                off_review=table.review_off,
+                off_review=off_review,
                 factory=factory,
                 central=central,
             )
@@ -937,7 +981,12 @@ class JobsMixin:
             if candidate is None:
                 candidate = fallback_candidate(**kwargs, placeable=lambda _h: True)
         if candidate is None:
-            return request
+            self._record_job_event_once(
+                job, f"retry-{_no_eligible(request.action)}",
+                f"{request.recipient} is turned off in live routing and no eligible "
+                "independent harness can take the T6 retry; it waits",
+            )
+            return None
         updated = routing_after_failover(detail, request.action, candidate, job.id)
         updated.pop("failover_of", None)
         updated.pop("resume", None)
@@ -1670,6 +1719,8 @@ class JobsMixin:
             except RoutingConfigError as error:
                 # The retry may target a disabled harness: the failure waits for routing.yml.
                 self._defer_routing_unavailable(error)
+                return
+            if request is None:
                 return
             self.queue.enqueue_retry(
                 job.id,
@@ -2466,6 +2517,8 @@ class JobsMixin:
             request = self._retarget_disabled_retry(job, request, polled)
         except RoutingConfigError as error:
             self._defer_routing_unavailable(error)
+            return True
+        if request is None:
             return True
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
