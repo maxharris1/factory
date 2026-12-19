@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, get_args
+from typing import Any, NoReturn, get_args
 
 import pytest
 
@@ -51,7 +51,7 @@ from lib.brief.qa import SCENARIO_MARKER_TEMP, WORKTREE
 from lib.dispatch import qa as qa_dispatch
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import QA_RUNNERS, QaAllocation, QaMix, QaRunner
-from lib.handoff import HandoffError, parse_comment
+from lib.handoff import parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
 from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
 from lib.markdown_items import MARKDOWN
@@ -7485,7 +7485,7 @@ def test_gemini_trial_lane_reports_through_the_real_handoff(
     lab, transport = _gemini_lab(tmp_path, trial_env)
     transport.model = NEON_LOW
     lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
-    _trial_thread(lab)
+    job_id = _trial_thread(lab)
     lab.tick()
     row = _trial_row(lab)
     assert _saved_startup(lab, row).reached == Milestone.RUNNER_ACCEPTED
@@ -7510,12 +7510,18 @@ def test_gemini_trial_lane_reports_through_the_real_handoff(
     assert "| qa-1 | ac-1 | Verified |\n| qa-2 | ac-1 | Verified |" in body
     assert "- qa-1 (ac-1): verified (receipts: after-screenshot.png, pass-test-output.txt)" in body
     assert f"agent {NEON_LOW})" in body
-    with pytest.raises(HandoffError, match=f"bad runner '{GEMINI_TRIAL}'"):
-        parse_comment(body)
+    assert parse_comment(body).as_dict()["runner"] == GEMINI_TRIAL
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE qa_runs SET runner = ?", (GEMINI_TRIAL,))
     lab.run.post("q1", body)
     lab.run.poll(3)
-    assert lab.run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'q1'") == []
+    assert lab.run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'q1'") == [("qa-unmatched",)]
     assert lab.run.rows("SELECT state, result FROM qa_runs") == [("queued", None)]
+    _set_assignment(lab, job_id, _mixed_record(tmp_path, GEMINI_TRIAL))
+    lab.run.post("q2", body)
+    lab.run.poll(3)
+    assert lab.run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'q2'") == [("qa-reported",)]
+    assert lab.run.rows("SELECT state, result FROM qa_runs") == [("reported", "PASS")]
     surfaces = "\n".join([body, *lab.logs, *(str(d) for (d,) in lab.run.rows("SELECT detail FROM job_events"))])
     for private in (*transport.starts, str(trial_env["ws"].worker_root), str(tmp_path / "attempts")):
         assert private not in surfaces
@@ -7664,31 +7670,48 @@ def test_activate_1_mixed_lane_launches_exact_profile(
 
 
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
-def test_activate_1_unlaunchable_mixed_record_fails_unplanned_and_spares_other_jobs(tmp_path: Path) -> None:
+def test_activate_1_malformed_mixed_record_fails_unplanned_and_spares_other_jobs(tmp_path: Path) -> None:
     lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
     malformed = _mixed_record(tmp_path, "claude-cloud", environment="full-stack")
     malformed["draw"] = "not-hex"
-    unexpressible = _mixed_record(tmp_path, "claude-cloud", environment="full-stack", effort="high", effort_kind="sent")
-    refused = {}
-    for ticket, record in (("6891", malformed), ("6892", unexpressible)):
-        refused[ticket] = _enqueue_assigned(lab, ticket, "cursor-cloud")
-        _set_assignment(lab, refused[ticket], record)
+    refused = _enqueue_assigned(lab, "6891", "cursor-cloud")
+    _set_assignment(lab, refused, malformed)
     legacy = _enqueue_assigned(lab, "6893", "claude-cloud")
     lab.tick()
 
     assert lab.run.rows("SELECT job_id, runner FROM qa_lanes") == [(legacy, "claude-cloud")]
     assert [lane.model_params for lane in lab.launched()] == [()]
-    reasons = {
-        ticket: lab.run.rows(
-            "SELECT j.state, e.detail FROM jobs j JOIN job_events e ON e.job_id = j.id "
-            "WHERE j.id = ? AND e.event = 'qa-no-plan'", job_id,
-        )
-        for ticket, job_id in refused.items()
-    }
-    assert reasons == {
-        "6891": [("failed", f"no plan for {REPO}: ValueError: mixed assignment record is invalid: "
-                            "draw must be 16 hex digits")],
-        "6892": [("failed", f"no plan for {REPO}: ValueError: claude-cloud cannot launch effort kind 'sent'")],
+    assert lab.run.rows(
+        "SELECT j.state, e.detail FROM jobs j JOIN job_events e ON e.job_id = j.id "
+        "WHERE j.id = ? AND e.event = 'qa-no-plan'", refused,
+    ) == [("failed", f"no plan for {REPO}: ValueError: mixed assignment record is invalid: "
+                     "draw must be 16 hex digits")]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("fallback", [True, False], ids=["moves", "unserved"])
+def test_activate_2_unexpressible_mixed_profile_moves_or_is_unserved(tmp_path: Path, fallback: bool) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    record = _mixed_record(tmp_path, "claude-cloud", environment="full-stack", effort="high", effort_kind="sent")
+    assert [entry["runner"] for entry in record["fallbacks"]][:1] == ["cursor-cloud"]
+    if not fallback:
+        record["fallbacks"] = []
+    job_id = _mixed_thread(lab, record)
+    lab.tick(3)
+
+    assert lab.run.rows("SELECT 1 FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job_id) == []
+    assert lab.fakes["claude-cloud"].launched == []
+    assert _assigned_job(lab, job_id) == record
+    if fallback:
+        assert _assignment_events(lab, job_id, "qa-runner-moved") == [{
+            "assigned": "claude-cloud", "from": "claude-cloud", "reason": "unconfigured", "stage": "claim",
+            "to": "cursor-cloud",
+        }]
+        assert len(lab.fakes["cursor-cloud"].launched) == 1
+        return
+    assert lab.launched() == []
+    assert _assignment_events(lab, job_id, "qa-unserved")[-1] == {
+        "assigned": "claude-cloud", "stage": "claim", "reasons": {"claude-cloud": "unconfigured"},
     }
 
 
@@ -7839,6 +7862,199 @@ def test_activate_1_mixed_record_keeps_trial_behind_approval(
     }]
     assert "Runner: assigned gemini-trial, accepted claude-cloud (moved: unconfigured)" in lab.only_comment()
 
+
+
+def _capability_loss_lab(tmp_path: Path, trial_env: dict[str, object], case: str) -> tuple[Lab, _StartRecorder | None]:
+    if case.startswith("gemini-"):
+        lab, transport = _gemini_lab(
+            tmp_path, trial_env, approve=case != "gemini-unapproved",
+            proof=_other_profile if case == "gemini-trial-refused" else _stop_proof,
+        )
+        lab.silent.clear()
+        return lab, transport
+    return Lab(tmp_path, gate="block", lanes=1, runners=("cursor-cloud", "claude-cloud")), None
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    ("case", "assigned", "deviation"),
+    [
+        ("gemini-unapproved", GEMINI_TRIAL, ("claim", "unconfigured")),
+        ("gemini-trial-refused", GEMINI_TRIAL, ("launch", "trial-refused")),
+        ("gemini-circuit-after-claim", GEMINI_TRIAL, ("launch", "circuit-open")),
+        ("gemini-circuit-after-launch-mark", GEMINI_TRIAL, ("launch", "circuit-open")),
+        ("gemini-circuit-attempt-lookup-busy", GEMINI_TRIAL, ("launch", "circuit-open")),
+        ("cursor-circuit-open", "cursor-cloud", ("claim", "circuit-open")),
+        ("cursor-unregistered", "cursor-cloud", ("claim", "unregistered")),
+        ("no-runner-left", "cursor-cloud", None),
+    ],
+)
+def test_activate_2_capability_loss_records_deviation_never_assigned_pass(
+    tmp_path: Path, trial_env: dict[str, object], case: str, assigned: str, deviation: tuple[str, str] | None,
+) -> None:
+    lab, transport = _capability_loss_lab(tmp_path, trial_env, case)
+    record = _mixed_record(tmp_path, assigned)
+    job_id = _mixed_thread(lab, record)
+    if case == "gemini-circuit-after-claim":
+        transport.model = NEON_LOW
+        lab.worker._claim()
+        assert lab.run.rows("SELECT runner, state, launch_called_at, agent_id FROM qa_lanes") == [
+            (GEMINI_TRIAL, "launching", None, None)
+        ]
+        _open_circuit(lab, GEMINI_TRIAL)
+        _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
+    elif case == "gemini-circuit-after-launch-mark":
+        transport.model = NEON_LOW
+        lab.worker._claim()
+        _open_circuit(lab, GEMINI_TRIAL)
+
+        def crash(*_args: object, **_kwargs: object) -> NoReturn:
+            raise SystemExit("worker killed between the launch mark and the move")
+
+        lab.worker._move_to_next = crash  # type: ignore[method-assign]
+        with pytest.raises(SystemExit):
+            lab.tick()
+        [(marked,)] = lab.run.rows("SELECT launch_called_at FROM qa_lanes")
+        assert marked is not None and transport.starts == []
+        _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
+        assert lab.worker.runners[GEMINI_TRIAL].attempt_id_for_lane(_trial_row(lab).lane_id) is None
+    elif case == "gemini-circuit-attempt-lookup-busy":
+        transport.model = NEON_LOW
+        lab.worker._claim()
+        _crash_before_trial_launch(lab)
+        assert transport.starts == [] and list((tmp_path / "attempts").iterdir()) == []
+        _open_circuit(lab, GEMINI_TRIAL)
+        lock = os.open(tmp_path / "attempts", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
+            build = lab.worker._lane
+
+            def release_then_build(*args: object) -> object:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                return build(*args)
+
+            lab.worker._lane = release_then_build  # type: ignore[method-assign]
+            lab.tick()
+            assert transport.starts == []
+            assert lab.run.rows("SELECT runner, state FROM qa_lanes") == [(GEMINI_TRIAL, "launching")]
+        finally:
+            os.close(lock)
+        del lab.worker._lane
+    elif case == "cursor-circuit-open":
+        _open_circuit(lab, "cursor-cloud")
+    elif case == "cursor-unregistered":
+        lab.worker = lab.new_worker()
+        lab.worker.runners = {"claude-cloud": lab.fakes["claude-cloud"]}
+    elif case == "no-runner-left":
+        _open_circuit(lab, "cursor-cloud")
+        _open_circuit(lab, "claude-cloud")
+    lab.tick(3)
+
+    if transport is not None:
+        assert transport.starts == []
+    assert _assigned_job(lab, job_id) == record
+    headers = [parse_comment(body).as_dict() for _, body in lab.posted.values()]
+    assert [h for h in headers if (h["runner"], h["result"]) == (assigned, "PASS")] == []
+    if deviation is None:
+        assert _assignment_events(lab, job_id, "qa-unserved") == [{
+            "assigned": "cursor-cloud", "stage": "claim",
+            "reasons": {"claude-cloud": "circuit-open", "cursor-cloud": "circuit-open"},
+        }]
+        assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+        assert lab.launched() == []
+        assert lab.posted == {}
+        assert lab.run.rows("SELECT runner, state FROM qa_runs WHERE job_id = ?", job_id) == [(assigned, "queued")]
+        return
+    stage, reason = deviation
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [
+        {"assigned": assigned, "from": assigned, "reason": reason, "stage": stage, "to": "claude-cloud"}
+    ]
+    assert [name for name, fake in lab.fakes.items() for _ in fake.launched] == ["claude-cloud"]
+    assert lab.run.rows("SELECT runner, state FROM qa_runs WHERE job_id = ?", job_id) == [("claude-cloud", "queued")]
+    assert [h["runner"] for h in headers] == ["claude-cloud"]
+    assert f"Runner: assigned {assigned}, accepted claude-cloud (moved: {reason})" in lab.only_comment()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_activate_2_replayed_started_trial_adopts_through_open_circuit(
+    tmp_path: Path, trial_env: dict[str, object],
+) -> None:
+    lab, transport = _capability_loss_lab(tmp_path, trial_env, "gemini-circuit-after-launch-mark")
+    job_id = _mixed_thread(lab, _mixed_record(tmp_path, GEMINI_TRIAL))
+    transport.model = NEON_LOW
+    trial = lab.worker.runners[GEMINI_TRIAL]
+    start = trial.launch
+
+    def started_then_killed(lane: Lane) -> NoReturn:
+        start(lane)
+        raise SystemExit("worker killed after the trial started")
+
+    trial.launch = started_then_killed  # type: ignore[method-assign]
+    with pytest.raises(SystemExit):
+        lab.tick()
+    assert len(transport.starts) == 1
+    assert lab.run.rows("SELECT agent_id FROM qa_lanes") == [(None,)]
+    _open_circuit(lab, GEMINI_TRIAL)
+    _restart_trial(lab, trial_env, transport, tmp_path / "attempts")
+    lab.tick(3)
+
+    assert len(transport.starts) == 1
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+    assert lab.launched() == []
+    [row] = lab.run.rows("SELECT runner, agent_id FROM qa_lanes")
+    assert row[0] == GEMINI_TRIAL and row[1] is not None
+
+
+def _stopped_state(lab: Lab) -> tuple[object, ...]:
+    return (
+        lab.run.rows("SELECT * FROM qa_lanes ORDER BY rowid"),
+        lab.run.rows("SELECT * FROM qa_runs ORDER BY rowid"),
+        lab.run.rows("SELECT id, state FROM jobs ORDER BY rowid"),
+        lab.run.rows("SELECT job_id, event, detail FROM job_events ORDER BY id"),
+        dict(lab.posted),
+    )
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("stop", ["blocked", "cancelled"])
+@pytest.mark.parametrize("runner", ["cursor-cloud", GEMINI_TRIAL])
+def test_activate_2_blocked_or_stopped_mixed_run_stays_stopped(
+    tmp_path: Path, trial_env: dict[str, object], runner: str, stop: str,
+) -> None:
+    if runner == GEMINI_TRIAL:
+        lab, transport = _gemini_lab(tmp_path, trial_env)
+        transport.model = NEON_LOW
+    else:
+        lab, transport = Lab(tmp_path, gate="block", lanes=1, runners=("cursor-cloud", "claude-cloud")), None
+        lab.silent.add((0, 1))
+    job_id = _mixed_thread(lab, _mixed_record(tmp_path, runner))
+    lab.tick()
+    starts = len(transport.starts) if transport else len(lab.launched())
+    assert starts == 1
+    if stop == "blocked":
+        _poll_at(lab, _trial_row(lab).started_at + 5 * 60 + 1)
+        lab.tick(2)
+        assert lab.header()["result"] == "BLOCKED"
+        assert lab.header()["runner"] == runner
+    else:
+        _cancel_by_new_head(lab)
+        lab.tick()
+        assert [row[3] for row in lab.lanes()] == ["cancelled"]
+        assert lab.posted == {}
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done" if stop == "blocked" else "failed",)]
+    before = _stopped_state(lab)
+
+    _open_circuit(lab, runner)
+    lab.worker = lab.new_worker()
+    lab.worker.runners = {name: fake for name, fake in lab.fakes.items() if name != runner}
+    lab.worker.trial = None
+    lab.tick(3)
+
+    assert _stopped_state(lab) == before
+    assert (len(transport.starts) if transport else len(lab.launched())) == starts
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+    assert _assignment_events(lab, job_id, "qa-unserved") == []
 
 
 def _trial_outcome(
