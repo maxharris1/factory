@@ -18,14 +18,107 @@ if __name__ == "__main__":
 import yaml
 
 from lib import job_detail
+from lib.dispatch.qa import MixActivationInputs, _opt_in
 from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, load_factory_md, parse_factory_md
 from lib.load import Finding, load_yaml, split_front_matter
 from lib.qa_cloud import LOCAL_DOCKER_RUNNER, OPEN, Assignment, _bounded_unserved, _circuit_open, _last_move_reason
 from lib.qa_lane_diagnosis import parse_utc
+from lib.qa_mixed_policy import (
+    EffectivePreview, ProviderReadiness, QaProfile, ReaderSupport, SavedQaMix, WorkerSupport, resolve_activation,
+)
 from lib.qa_runner_policy import QaRunnerDecision, assignment_unit, decide_qa_runner
 from lib.qa_runners.claude_cloud import ProjectSetupFailure
 from lib.role_router import KNOWN_HARNESSES, ROUTING_PATH, RoutingConfig, load_routing_yml
 from lib.routing_settings import live_routing
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError("non-finite number")
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field")
+    return result
+
+
+def _array(value: object) -> list:
+    if not isinstance(value, list):
+        raise ValueError("expected array")
+    return value
+
+
+def _pairs(value: object) -> list[tuple]:
+    pairs = []
+    for item in _array(value):
+        first, second = _array(item)
+        pairs.append((first, second))
+    return pairs
+
+
+def _read_mix_evidence(path: Path) -> MixActivationInputs:
+    data = json.loads(path.read_bytes(), parse_constant=_reject_constant, object_pairs_hook=_unique_object)
+    saved = data["saved_mix"]
+    saved["profiles"] = tuple(QaProfile(**p) for p in _array(saved["profiles"]))
+    saved["shares"] = _pairs(saved["shares"])
+    saved["off"] = _array(saved.get("off", []))
+    data["saved_mix"] = SavedQaMix(**saved)
+    readiness = _array(data["readiness"])
+    if any(not isinstance(r["capabilities"], dict) for r in readiness):
+        raise ValueError("expected capabilities object")
+    data["readiness"] = tuple(ProviderReadiness(**r) for r in readiness)
+    for reader in _array(data["readers"]):
+        reader["schemes"] = frozenset(_array(reader["schemes"]))
+    data["readers"] = tuple(ReaderSupport(**r) for r in data["readers"])
+    for worker in _array(data["workers"]):
+        worker["profiles"] = frozenset(_pairs(worker["profiles"]))
+    data["workers"] = tuple(WorkerSupport(**w) for w in data["workers"])
+    return MixActivationInputs(**data)
+
+
+def _mix_preview(qa: QaConfig, inputs: MixActivationInputs, repo: str, ticket: str) -> EffectivePreview:
+    assert qa.mix is not None
+    return resolve_activation(
+        repo=repo, ticket=ticket, qa=qa, saved_mix=inputs.saved_mix, opt_in=_opt_in(qa.mix),
+        readiness=inputs.readiness, readers=inputs.readers, workers=inputs.workers, now=inputs.now,
+    )
+
+
+def _redacted_record(record: dict) -> dict:
+    return {
+        "scheme": record["scheme"], "requested": record["requested"],
+        "profile": record["profile"], "selected": record["selected"],
+        "fallbacks": [item["runner"] for item in record["fallbacks"]],
+    }
+
+
+def _mix_report(
+    connection: sqlite3.Connection, qa: QaConfig, inputs: MixActivationInputs, repo: str, ticket: str,
+) -> dict:
+    new: bool | str
+    try:
+        new = connection.execute(
+            "SELECT 1 FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id "
+            "WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.arm = 'primary' LIMIT 1",
+            (repo.lower(), ticket),
+        ).fetchone() is None
+    except sqlite3.Error:
+        new = "unreadable"
+    try:
+        preview = _mix_preview(qa, inputs, repo, ticket)
+    except Exception as exc:
+        return {"new": new, "status": f"error:{type(exc).__name__}"}
+    if preview.status == "mixed":
+        assert preview.assignment_record is not None
+        return {
+            "new": new, "status": "mixed", "runner": preview.runner,
+            "record": _redacted_record(preview.assignment_record),
+        }
+    return {
+        "new": new, "status": preview.status, "codes": sorted({r.code for r in preview.refusals}),
+        "current": {"status": "weighted" if preview.assignment_record else "ordered", "runner": preview.runner},
+    }
 
 
 def _runners(qa: QaConfig | None, allocated: bool) -> list[dict]:
@@ -241,6 +334,7 @@ def _recorded(
 def explain(
     qa: QaConfig | None, routing: RoutingConfig, connection: sqlite3.Connection, repo: str, tickets: list[str],
     policy_findings: tuple[str, ...] = (), *, as_of: float | None = None,
+    mix: MixActivationInputs | None = None,
 ) -> dict:
     _, table = live_routing(connection, routing)
     requested = {entry.harness: round(entry.share * 100) for entry in table.qa if entry.harness in KNOWN_HARNESSES}
@@ -258,6 +352,8 @@ def explain(
     entries = []
     for ticket, decision in zip(tickets, decisions):
         entry: dict = {"prediction": _prediction(qa, decision)}
+        if qa and qa.mix and mix:
+            entry["mix"] = _mix_report(connection, qa, mix, repo, ticket)
         try:
             job = _latest(connection, repo, ticket)
             entry["recorded"] = _recorded(connection, job, decision)
@@ -278,6 +374,10 @@ def explain(
         "runners": _runners(qa, allocated=error is None),
         "tickets": entries,
     }
+    if qa and qa.mix and mix:
+        report["note"] = (
+            "The runner list and predictions show the project policy. The mix preview applies only to new tickets."
+        )
     if as_of is not None:
         report["as_of"] = _utc(as_of)
         report["queue_note"] = (
@@ -316,6 +416,25 @@ def _queue_text(queue: dict | str) -> str:
     )
 
 
+def _mix_text(mix: dict) -> str:
+    age = {True: "new", False: "existing", "unreadable": "unreadable"}[mix["new"]]
+    if mix["status"] == "mixed":
+        record = mix["record"]
+        profile = record["profile"]
+        shares = ", ".join(f"{item['runner']} {item['weight']}%" for item in record["requested"])
+        return (
+            f"{age} | mixed {mix['runner']} (model {profile['model']}, effort {profile['effort']})"
+            f" | requested {shares}"
+        )
+    if mix["status"] == "refused":
+        current = mix["current"]
+        return (
+            f"{age} | refused ({', '.join(mix['codes'])})"
+            f" | current policy {current['status']} {current['runner']}"
+        )
+    return f"{age} | {mix['status']}"
+
+
 def _text(report: dict) -> str:
     requested = report["requested"]
     shares = ", ".join(f"{name} {value}%" for name, value in requested["percent"].items())
@@ -338,6 +457,8 @@ def _text(report: dict) -> str:
         fallbacks = ", ".join(prediction["fallbacks"]) or "none"
         lines.append(f"Ticket {index} predicted primary: {prediction['primary'] or 'none'} | fallbacks: {fallbacks}")
         lines.append(f"Ticket {index} recorded: {_recorded_text(ticket['recorded'])}")
+        if "mix" in ticket:
+            lines.append(f"Ticket {index} mix: {_mix_text(ticket['mix'])}")
         if "queue" in ticket:
             lines.append(f"Ticket {index} queue: {_queue_text(ticket['queue'])}")
     return "\n".join(lines)
@@ -389,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--ticket", required=True, action="append", help="Repeat for up to 20 tickets")
     parser.add_argument("--as-of", help="Explain the snapshot queue at this UTC ISO-8601 cutoff")
+    parser.add_argument("--mix-evidence", type=Path, metavar="FILE", help="Preview enabled qa.mix with offline JSON")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
     if len(args.ticket) > 20:
@@ -412,10 +534,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("cannot read project or routing configuration")
     if not factory or not routing:
         parser.error("invalid project or routing configuration")
+    mix = None
+    if args.mix_evidence is not None:
+        if policy_findings or not factory.qa or not factory.qa.mix:
+            parser.error("--mix-evidence requires an enabled qa.mix")
+        try:
+            mix = _read_mix_evidence(args.mix_evidence)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            parser.error("cannot read mix evidence")
     try:
         with closing(_snapshot(args.db)) as connection:
             connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
-            report = explain(factory.qa, routing, connection, args.repo, args.ticket, policy_findings, as_of=as_of)
+            report = explain(
+                factory.qa, routing, connection, args.repo, args.ticket, policy_findings, as_of=as_of, mix=mix,
+            )
     except SnapshotError as exc:
         parser.error(str(exc))
     except (OSError, sqlite3.Error):
