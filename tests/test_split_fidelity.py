@@ -541,3 +541,47 @@ def test_short_modern_ticket_child_is_unchanged_and_sizes_compare():
     assert len(legacy) - len(modern) == len("## Parent goal\n\nFrom #5445 (Why):\n\n> ") - len("## Goal\n\n")
     for body in (modern, legacy):
         assert "The footer shows B" not in body and "lib/b.py" not in body
+
+
+SENTENCE = f"A checkout banner that shows {PRICE} before payment."
+NESTED_CONTRACT = "## What to build\nA banner.\n\n### Behavioral Contracts & Invariants"
+
+
+@pytest.mark.parametrize("root", [
+    LEGACY_ROOT.replace("## Why", "## Goal").replace("## What to build", NESTED_CONTRACT),
+    LEGACY_ROOT.replace("## What to build", NESTED_CONTRACT),
+])
+def test_spec_section_nested_in_the_narrative_is_kept_once(root, tmp_path):
+    split = _nested_split(root)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert PRICE in body.split("\n## Behavioral Contracts & Invariants\n")[1].split("\n## ")[0]
+    flow = DesignSplitFlow(tmp_path, issue_body=root)
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert [body.count(PRICE) for _, body, _ in flow.actions.issues.values()] == [1, 1]
+
+
+def test_criteria_and_exclusions_nested_in_the_narrative_stay_out_of_the_parent_goal():
+    root = LEGACY_ROOT.replace("## Acceptance criteria", "### Acceptance criteria").replace(
+        "## Out of scope", "### Out of scope"
+    )
+    for _, body in _nested_split(root):
+        assert body.count("No external services.") == 1, body
+        assert body.count(PRICE) == 1
+        assert "ac-1: The banner appears on checkout" not in body.split("## Parent goal")[1].split("\n## ")[0]
+        assert parse_intake(body, ()).out_of_scope == ("No external services.",)
+
+
+def test_child_goal_equal_to_a_narrative_sentence_is_emitted_once_with_the_source():
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", f"Goal: {SENTENCE}")
+    children = _split(LEGACY_ROOT, int(ROOT), plan, 7001)
+    split = children + _split(children[0][1], 7001, CHILD_PLAN, 7003)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert f"From #{ROOT} (" in body and "From #7001" not in body
+        assert body.count("Shoppers abandon checkout when the total surprises them.") == 1
+        assert parse_intake(body, ()).defects == ()
+    assert [parse_intake(body, ()).goal for _, body in split] == [
+        (SENTENCE,), (), (SENTENCE,), ("Prove the banner in the browser.",)
+    ]
