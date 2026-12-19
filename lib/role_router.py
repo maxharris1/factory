@@ -1139,7 +1139,6 @@ def draw(
 def _land(
     entries: Sequence[BuildShare | ReviewShare], chances: Mapping[str, float], value: float
 ) -> tuple[BuildShare | ReviewShare, bool]:
-    """The entry whose cumulative interval holds `value`, or the last entry and False on a miss."""
     edge = 0.0
     for entry in entries:
         edge += chances[entry.harness]

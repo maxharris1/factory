@@ -112,11 +112,7 @@ def _draw(role: str, routing: dict | None) -> dict[str, str | None]:
 
 
 def _draw_status(picked: object, reason: object, landed: object, recorded: bool) -> str:
-    """Whether a weighted draw landed, from the stored sample alone.
-
-    A sample written before `landed` was recorded keeps the last table entry on a
-    miss, so a guard reason there cannot tell a miss from a skipped landing.
-    """
+    """A sample without `landed` keeps the last entry on a miss, so its guard reason stays unclassified."""
     known_reason = reason is None or reason in _SKIP_REASONS
     if not isinstance(picked, bool) or not known_reason or (recorded and not isinstance(landed, bool)):
         return UNKNOWN
