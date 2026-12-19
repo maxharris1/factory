@@ -35,6 +35,18 @@ precedence, a merge leaves the outcome `unknown`, and unmerged work remains
 `unfinished`. Later observations through the cutoff appear only as corrections.
 The [boundary tests](../tests/test_eval_parent_cohort.py) cover both clocks.
 
+The [cohort report](../lib/eval_parent_cohort.py) divides verified parents by
+all enrolled parents. For audit coverage, count mature parents with a claimed
+pass by their deadline. The numerator counts those with either audit result
+by that deadline. A material contradiction counts once per claimed parent at
+the highest material severity. Each critical case adds a reason naming the
+parent and journey and sets the report's expansion status to `paused`.
+
+Count each spend receipt once. If any enrolled parent, including an immature
+one, lacks a receipt by the earlier of the cutoff and its deadline, spend
+stays `unknown`. The [report tests](../tests/test_eval_parent_cohort.py)
+show when a known subtotal can support a total and cost per verified parent.
+
 ## How do we compare the verification pilot with earlier work?
 
 Freeze the [pilot cohort](../docs/architecture/verification-pilot.md) before

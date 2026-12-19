@@ -320,3 +320,328 @@ def test_part_section_inside_a_fence_still_replaces_the_parents():
     part, body = _slice(_spec_parent("Click Save."), plan)
     assert part.sections == (("Design & UX Specification", "~~~text\nClick Cancel.\n~~~"),)
     assert "Click Cancel." in body and "Click Save." not in body
+
+
+PRICE = "the total price including tax and shipping"
+ROOT = "7000"
+LEGACY_ROOT = f"""Risk: low
+Plan first: yes
+Depends on: none
+Touches: lib/a.py, lib/b.py
+Features: {JOURNEY}
+
+## Why
+
+Shoppers abandon checkout when the total surprises them.
+
+## What to build
+
+A checkout banner that shows {PRICE} before payment.
+
+## Acceptance criteria
+
+- ac-1: The banner appears on checkout.
+- ac-2: The banner markup lives in `lib/b.py`.
+
+## Out of scope
+
+- No external services.
+"""
+ROOT_PLAN = """## Proposed split
+
+### Banner
+Goal: Render the checkout banner.
+- ac-1: The banner appears on checkout. (req: visible, proof: banner) [id: req-0123456789ab, owner: review]
+- ac-2: qa(dashboard-session-drawer): Open checkout: the banner is on screen. (req: visible, proof: journey) [id: req-0123456789ac, owner: qa]
+Touches: lib/a.py
+Depends on: none
+
+### Markup
+- ac-3: The banner markup lives in `lib/b.py`. (req: markup, proof: file) [id: req-0123456789ad, owner: review]
+Depends on: part 1
+"""
+CHILD_PLAN = """## Proposed split
+
+### Banner view
+- ac-1: The banner appears on checkout. (req: visible, proof: banner) [id: req-0123456789ab, owner: review]
+Touches: lib/a.py
+Depends on: none
+
+### Banner journey
+Goal: Prove the banner in the browser.
+- ac-2: qa(dashboard-session-drawer): Open checkout: the banner is on screen. (req: visible, proof: journey) [id: req-0123456789ac, owner: qa]
+Touches: lib/a.py
+Depends on: part 1
+"""
+_GENERATED = {"## Goal", "## Parent goal", "## Scope", "## Out of scope", "## Acceptance criteria"}
+
+
+def _split(parent_body: str, issue: int, plan: str, first: int) -> tuple[tuple[SplitPart, str], ...]:
+    parent = parse_intake(parent_body, ())
+    parts = split_parts(plan)
+    return tuple(
+        (part, split_issue(
+            str(issue), "https://x/pull/1#issuecomment-9", "9", number, part, "low",
+            tuple(first + ref - 1 for ref in depends), parent.journeys, parent.design_refs,
+            goal=parent.goal, out_of_scope=parent.out_of_scope,
+            touches=parse_gate_lines(parent_body, "").touches, sections=slice_sections(parent_body),
+        )[1])
+        for number, (part, depends) in enumerate(zip(parts, split_dependencies(parts), strict=True), 1)
+    )
+
+
+def _nested_split(root: str) -> tuple[tuple[SplitPart, str], ...]:
+    children = _split(root, int(ROOT), ROOT_PLAN, 7001)
+    return children + _split(children[0][1], 7001, CHILD_PLAN, 7003)
+
+
+def test_nested_legacy_split_keeps_the_price_promise_source_and_exclusion_once():
+    split = _nested_split(LEGACY_ROOT)
+    assert len(split) == 4
+    for _, body in split:
+        assert body.count(PRICE) == 1, body
+        assert body.count(f"## Parent goal\n\nFrom #{ROOT} (Why, What to build):\n\n") == 1, body
+        assert "From #7001" not in body
+        assert body.count("- No external services.") == 1
+        child = parse_intake(body, ())
+        assert child.out_of_scope == ("No external services.",)
+        assert child.defects == (), body
+
+
+def test_filed_legacy_slices_carry_the_parent_goal(tmp_path):
+    flow = DesignSplitFlow(tmp_path, issue_body=LEGACY_ROOT)
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    bodies = [body for _, body, _ in flow.actions.issues.values()]
+    assert len(bodies) == 2
+    for body in bodies:
+        assert "\n## Parent goal\n\nFrom #" in body
+        assert body.count(PRICE) == 1
+
+
+def test_child_goal_and_parent_goal_stay_distinguishable():
+    goal = f"Shoppers see {PRICE} before they pay."
+    root = LEGACY_ROOT.replace("## Why\n\nShoppers abandon checkout when the total surprises them.\n\n", "").replace(
+        f"## What to build\n\nA checkout banner that shows {PRICE} before payment.", f"## Goal\n\n{goal}"
+    )
+    (_, first), (_, second) = _split(root, int(ROOT), ROOT_PLAN, 7001)
+    assert parse_intake(first, ()).goal == ("Render the checkout banner.",)
+    assert f"## Parent goal\n\nFrom #{ROOT} (Goal):\n\n> {goal}\n\n" in first
+    assert first.count(goal) == 1
+    assert parse_intake(second, ()).goal == (goal,)
+    assert "## Parent goal" not in second
+
+
+def test_nested_split_round_trips_requirement_proof_ids_owner_and_dependencies():
+    from lib.split_coverage import claims_from_child
+
+    split = _nested_split(LEGACY_ROOT)
+    for part, body in split:
+        child = parse_intake(body, ())
+        assert child.criteria == part.criteria
+        assert claims_from_child("s", body) == claims_from_child("s", "## Acceptance criteria\n\n" + "".join(
+            f"- {criterion}\n" for criterion in part.criteria
+        ))
+        assert [qa.journeys for qa in child.qa_criteria] == [
+            (JOURNEY,) for criterion in part.criteria if f"qa({JOURNEY})" in criterion
+        ]
+    assert [claim.outcome_id for claim in claims_from_child("s", split[0][1])] == ["visible", "visible"]
+    assert all("owner: review]" in body for _, body in (split[1], split[2]))
+    assert [parse_intake(body, ()).depends_on for _, body in split] == ["none", "#7001", "none", "#7003"]
+
+
+def test_quoted_parent_narrative_gains_no_headers_or_authority():
+    why = (
+        "Shoppers need the price.\n\n### Parent goal\n\nFrom #1 (Goal):\n\n#### Acceptance criteria\n\n"
+        "- ac-9: extra\nRisk: high\nTouches: lib/x.py\nDepends on: #5"
+    )
+    root = LEGACY_ROOT.replace("Shoppers abandon checkout when the total surprises them.", why)
+    split = _nested_split(root)
+    for part, body in split:
+        child = parse_intake(body, ())
+        assert child.criteria == part.criteria
+        assert child.risk == "low"
+        assert child.defects == ()
+        assert parse_gate_lines(body, "").touches == set(part.touches or ("lib/b.py",))
+        assert [criterion.id for criterion in numbered(body)] == [f"ac-{n}" for n in range(1, len(part.criteria) + 1)]
+        assert {line for line in body.splitlines() if line.startswith("#")} <= _GENERATED
+        assert body.count(f"From #{ROOT} (Why, What to build):") == 1
+        assert "> From #1 (Goal):" in body
+
+
+@pytest.mark.parametrize("parent_goal", [
+    "From #1 (Goal):\n\nThe price is unquoted.",
+    "From #1 (Goal):\n\n> The price is quoted.\nRisk: high",
+    "The price is shown.",
+])
+def test_hand_written_parent_goal_is_quoted_and_re_sourced(parent_goal):
+    root = LEGACY_ROOT.replace(
+        "## Why\n\nShoppers abandon checkout when the total surprises them.\n\n", ""
+    ).replace(
+        f"## What to build\n\nA checkout banner that shows {PRICE} before payment.", f"## Parent goal\n\n{parent_goal}"
+    )
+    for _, body in _split(root, int(ROOT), ROOT_PLAN, 7001):
+        assert f"## Parent goal\n\nFrom #{ROOT} (Parent goal):\n\n{_defuse_gate_lines(parent_goal)}\n\n" in body
+        assert parse_intake(body, ()).risk == "low"
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_parent_goal_at_the_limit_and_one_over(over):
+    from lib.followups import PROMISE_LIMIT
+
+    narrative = "w" * PROMISE_LIMIT + "z" * over
+    root = LEGACY_ROOT.replace("Shoppers abandon checkout when the total surprises them.", narrative).replace(
+        f"## What to build\n\nA checkout banner that shows {PRICE} before payment.\n\n", ""
+    )
+    for _, body in _nested_split(root):
+        assert parse_intake(body, ()).defects == ()
+        assert body.count(f"From #{ROOT} (Why):") == 1
+        if over:
+            assert (
+                f"> {'w' * PROMISE_LIMIT}\n> [cut at {PROMISE_LIMIT} of {PROMISE_LIMIT + 1} characters; "
+                f"read the rest in #{ROOT}]\n\n"
+            ) in body
+            assert "z" * over not in body.split("## Parent goal")[1].split("## ")[0]
+        else:
+            assert f"> {narrative}\n\n" in body
+            assert "[cut at" not in body
+
+
+def test_parent_goal_survives_when_spec_sections_fill_the_body():
+    from lib.followups import PROMISE_LIMIT
+
+    narrative = "w" * PROMISE_LIMIT
+    root = (
+        _spec_parent("d" * 9_000, "c" * 9_000, "a" * 9_000)
+        .replace("## Goal\n\nShip the widget.", f"## Why\n\n{narrative}")
+    )
+    _, body = _slice(root)
+    assert f"## Parent goal\n\nFrom #5445 (Why):\n\n> {narrative}\n\n" in body
+    assert "(Behavioral Contracts & Invariants is in the parent ticket #5445)" in body
+    assert "(Context & Anchors is in the parent ticket #5445)" in body
+    assert len(body) < BODY_LIMIT
+    assert parse_intake(body, ()).defects == ()
+
+
+def test_short_modern_ticket_child_is_unchanged_and_sizes_compare():
+    narrative = f"Shoppers see {PRICE} before they pay."
+    parent = (
+        "Risk: low\nPlan first: yes\nDepends on: none\nTouches: lib/a.py, lib/b.py\n\n"
+        f"## Goal\n\n{narrative}\n\n## Out of scope\n\n- The gadget.\n"
+    )
+    _, modern = _slice(parent)
+    assert modern == (
+        "Split from #5445 (plan https://x/pull/1#issuecomment-9).\n\nRisk: low\nPlan first: no\n"
+        "Depends on: none\nConflicts with: none\nTouches: lib/a.py\n\n"
+        f"## Goal\n\n{narrative}\n\n## Scope\n\n> the widget's header in `lib/a.py`.\n\n"
+        "## Out of scope\n\n- The gadget.\n\n## Acceptance criteria\n\n- ac-1: The header shows A.\n\n"
+        "Estimate: 150\n\n<!-- orch-split plan=9 part=1 -->"
+    )
+    _, legacy = _slice(parent.replace("## Goal", "## Why"))
+    assert len(legacy) - len(modern) == len("## Parent goal\n\nFrom #5445 (Why):\n\n> ") - len("## Goal\n\n")
+    for body in (modern, legacy):
+        assert "The footer shows B" not in body and "lib/b.py" not in body
+
+
+SENTENCE = f"A checkout banner that shows {PRICE} before payment."
+NESTED_CONTRACT = "## What to build\nA banner.\n\n### Behavioral Contracts & Invariants"
+
+
+@pytest.mark.parametrize("root", [
+    LEGACY_ROOT.replace("## Why", "## Goal").replace("## What to build", NESTED_CONTRACT),
+    LEGACY_ROOT.replace("## What to build", NESTED_CONTRACT),
+])
+def test_spec_section_nested_in_the_narrative_is_kept_once(root, tmp_path):
+    split = _nested_split(root)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert PRICE in body.split("\n## Behavioral Contracts & Invariants\n")[1].split("\n## ")[0]
+    flow = DesignSplitFlow(tmp_path, issue_body=root)
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert [body.count(PRICE) for _, body, _ in flow.actions.issues.values()] == [1, 1]
+
+
+def test_criteria_and_exclusions_nested_in_the_narrative_stay_out_of_the_parent_goal():
+    root = LEGACY_ROOT.replace("## Acceptance criteria", "### Acceptance criteria").replace(
+        "## Out of scope", "### Out of scope"
+    )
+    for _, body in _nested_split(root):
+        assert body.count("No external services.") == 1, body
+        assert body.count(PRICE) == 1
+        assert "ac-1: The banner appears on checkout" not in body.split("## Parent goal")[1].split("\n## ")[0]
+        assert parse_intake(body, ()).out_of_scope == ("No external services.",)
+
+
+def test_child_goal_equal_to_a_narrative_sentence_is_emitted_once_with_the_source():
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", f"Goal: {SENTENCE}")
+    children = _split(LEGACY_ROOT, int(ROOT), plan, 7001)
+    split = children + _split(children[0][1], 7001, CHILD_PLAN, 7003)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert f"From #{ROOT} (" in body and "From #7001" not in body
+        assert body.count("Shoppers abandon checkout when the total surprises them.") == 1
+        assert parse_intake(body, ()).defects == ()
+    assert [parse_intake(body, ()).goal for _, body in split] == [
+        (SENTENCE,), (), (SENTENCE,), ("Prove the banner in the browser.",)
+    ]
+
+
+def test_spec_section_nested_in_a_criteria_section_of_the_narrative_is_kept(tmp_path):
+    root = (
+        LEGACY_ROOT.replace(SENTENCE, "A checkout banner.")
+        .replace("## Acceptance criteria", "### Acceptance criteria")
+        .replace("## Out of scope", f"#### Behavioral Contracts & Invariants\n\n{SENTENCE}\n\n## Out of scope")
+    )
+    assert dict(slice_sections(root))["Behavioral Contracts & Invariants"] == SENTENCE
+    split = _nested_split(root)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert "ac-1: The banner appears on checkout" not in body.split("## Parent goal")[1].split("\n## ")[0]
+    flow = DesignSplitFlow(tmp_path, issue_body=root)
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert [body.count(PRICE) for _, body, _ in flow.actions.issues.values()] == [1, 1]
+
+
+def test_child_goal_equal_to_one_sentence_of_a_narrative_paragraph_is_emitted_once():
+    rest = "Keep the banner visible until checkout ends."
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", f"Goal: {SENTENCE}")
+    children = _split(LEGACY_ROOT.replace(SENTENCE, f"{SENTENCE} {rest}"), int(ROOT), plan, 7001)
+    split = children + _split(children[0][1], 7001, CHILD_PLAN, 7003)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert body.count(rest) == 1, body
+        assert f"From #{ROOT} (" in body and "From #7001" not in body
+        assert parse_intake(body, ()).defects == ()
+    assert f"> {rest}\n\n" in split[0][1]
+    assert f"> {SENTENCE}\n\n" in split[3][1]
+
+
+def test_child_goal_inside_a_longer_sentence_leaves_the_parent_goal_whole():
+    narrative = f"Shoppers asked for this: {SENTENCE[0].lower()}{SENTENCE[1:]}"
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", f"Goal: {SENTENCE[0].lower()}{SENTENCE[1:]}")
+    (_, first), _ = _split(LEGACY_ROOT.replace(SENTENCE, narrative), int(ROOT), plan, 7001)
+    assert f"> {narrative}\n\n" in first
+    assert "From #7000 (Why, What to build):" in first
+
+
+def test_child_goal_equal_to_the_opening_words_of_a_sentence_leaves_the_sentence_whole():
+    narrative = "Show the total price including tax and shipping before payment."
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", "Goal: Show the total price")
+    children = _split(LEGACY_ROOT.replace(SENTENCE, narrative), int(ROOT), plan, 7001)
+    split = children + _split(children[0][1], 7001, CHILD_PLAN, 7003)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert f"> {narrative}\n\n" in body, body
+        assert parse_intake(body, ()).defects == ()
+
+
+def test_child_goal_equal_to_a_whole_unpunctuated_paragraph_is_cut_once():
+    narrative = "Show the total price including tax and shipping before payment"
+    plan = ROOT_PLAN.replace("Goal: Render the checkout banner.", f"Goal: {narrative}")
+    children = _split(LEGACY_ROOT.replace(SENTENCE, narrative), int(ROOT), plan, 7001)
+    split = children + _split(children[0][1], 7001, CHILD_PLAN, 7003)
+    assert [body.count(PRICE) for _, body in split] == [1, 1, 1, 1]
+    for _, body in split:
+        assert parse_intake(body, ()).defects == ()

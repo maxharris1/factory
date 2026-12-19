@@ -3,10 +3,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 
+from lib.experiment_score import CONFIDENCE, _estimate, _paired_binary
+from lib.review_calibration import APPROVE, BLOCK
 from lib.review_disposition import MAY_DEFER, MUST_BLOCK
 
 NOT_A_DEFECT = "not-a-defect"
@@ -25,6 +28,20 @@ _HISTORY = re.compile(
     r"|(?<![a-z0-9])rounds?[\s_-]*(?:of[\s_-]+review|count|number|history|total)"
 )
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+QUALITY_MEASURES = (
+    "catches",
+    "clean_approvals",
+    "false_blocks",
+    "unnecessary_rounds",
+    "material_misses",
+    "justified_deferrals",
+    "unjudged",
+    "parents",
+)
+_DECISIONS = {"approve": APPROVE, "revise": BLOCK, "request_changes": BLOCK, "block": BLOCK}
+PAIRED_MEASURES = ("catches", "material_misses", "false_blocks", "unnecessary_rounds")
+_HIGHER_IS_BETTER = {"catches": True, "material_misses": False, "false_blocks": False, "unnecessary_rounds": False}
+SPEND_FIELDS = ("queue_seconds", "active_seconds", "cost_usd")
 
 
 class MatchError(ValueError):
@@ -59,6 +76,9 @@ class ArmReview:
     rounds: int
     merged: bool | None
     served_model: str | None = None
+    queue_seconds: float | None = None
+    active_seconds: float | None = None
+    cost_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +129,15 @@ def pin(cases: Iterable[MatchedCase], reviews: Iterable[ArmReview], *, calibrati
             raise MatchError(f"{case.case_id}: duplicate arm {review.arm}")
         if review.work != case.work:
             raise MatchError(f"{case.case_id}: changed input in arm {review.arm}")
+        if review.verdict.casefold() not in _DECISIONS:
+            raise MatchError(f"{case.case_id}: unknown verdict in arm {review.arm}")
+        if review.rounds < 1:
+            raise MatchError(f"{case.case_id}: invalid rounds in arm {review.arm}")
+        for value in (review.queue_seconds, review.active_seconds, review.cost_usd):
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0
+            ):
+                raise MatchError(f"{case.case_id}: invalid time or cost in arm {review.arm}")
         reviewer = _identity(review.reviewer)
         if reviewer == _identity(case.writer):
             raise MatchError(f"{case.case_id}: reviewer is the writer in arm {review.arm}")
@@ -193,6 +222,10 @@ def packets(manifest: Manifest, *, salt: str) -> tuple[dict, list[dict]]:
     return ledger, sorted(sent, key=lambda packet: packet["packet_id"])
 
 
+def _duplicate(ruling: object) -> bool:
+    return not isinstance(ruling, dict) or ruling.get("duplicate_of") is not None
+
+
 def _validate(ledger: dict, judgments: object) -> None:
     if not isinstance(judgments, list):
         raise MatchError("judgments must be a list")
@@ -225,6 +258,7 @@ def _validate(ledger: dict, judgments: object) -> None:
                 or ruling["rule"] not in JUDGMENT_RULES
                 or not isinstance(ruling["reproduction"], str)
                 or ruling["duplicate_of"] not in [None, *(other for other in rulings if other != finding_id)]
+                or (ruling["duplicate_of"] is not None and _duplicate(rulings[ruling["duplicate_of"]]))
             ):
                 raise MatchError(f"{packet_id}: invalid finding {finding_id}")
 
@@ -284,3 +318,185 @@ def score(manifest: Manifest, locked_payload: bytes, locked_digest: str) -> dict
         "rows": rows,
         "unjudged": sorted(unjudged),
     }
+
+
+def _outcomes(case: dict, rows: list[dict]) -> dict[str, tuple[str, int]]:
+    by_finding = {(row["arm"], row["finding_index"]): row for row in rows}
+    raised: dict[str, set[tuple[str, int]]] = {}
+    for key, row in by_finding.items():
+        original = row["duplicate_of"]
+        source = key if original is None else (original["arm"], original["finding_index"])
+        raised.setdefault(row["arm"], set()).add(source)
+    blockers = {
+        key
+        for key, row in by_finding.items()
+        if row["duplicate_of"] is None and row["rule"] == MUST_BLOCK and row["reproduction"].strip()
+    }
+    outcomes = {}
+    for arm in case["arms"]:
+        own = raised.get(arm["arm"], set())
+        blocks = _DECISIONS[arm["verdict"].casefold()] == BLOCK
+        if blockers:
+            outcome = "catches" if blocks and own & blockers else "material_misses"
+        elif blocks:
+            outcome = "false_blocks"
+        elif any(by_finding[key]["rule"] == MAY_DEFER for key in own):
+            outcome = "justified_deferrals"
+        else:
+            outcome = "clean_approvals"
+        outcomes[arm["arm"]] = (outcome, 0 if outcome == "catches" else arm["rounds"] - 1)
+    return outcomes
+
+
+def _parent(case: dict) -> tuple[str, str]:
+    return case["work"]["project"], case["work"]["parent"]
+
+
+def _known(value: object) -> bool:
+    return isinstance(value, str) and value.strip().casefold() not in ("", "unknown")
+
+
+def _rows_by_case(scored: dict) -> dict[str, list[dict]]:
+    grouped: dict[str, list[dict]] = {}
+    for row in scored["rows"]:
+        grouped.setdefault(row["case_id"], []).append(row)
+    return grouped
+
+
+def quality(manifest: Manifest, locked_payload: bytes, locked_digest: str) -> dict[str, dict[str, int]]:
+    """Return per-arm defect measures, counting each project's parent once from its first judged case."""
+    scored = score(manifest, locked_payload, locked_digest)
+    rows_by_case = _rows_by_case(scored)
+    measures: dict[str, dict[str, int]] = {}
+    decided: set[tuple[str, tuple[str, str]]] = set()
+    reviewed: set[tuple[str, tuple[str, str]]] = set()
+    for case in _cases(manifest):
+        parent = _parent(case)
+        for arm in case["arms"]:
+            reviewed.add((arm["arm"], parent))
+            measures.setdefault(arm["arm"], dict.fromkeys(QUALITY_MEASURES, 0))
+        if case["case_id"] in scored["unjudged"]:
+            continue
+        for name, (outcome, extra_rounds) in _outcomes(case, rows_by_case.get(case["case_id"], [])).items():
+            if (name, parent) in decided:
+                continue
+            decided.add((name, parent))
+            measures[name][outcome] += 1
+            measures[name]["unnecessary_rounds"] += extra_rounds
+    for name, parent in reviewed - decided:
+        measures[name]["unjudged"] += 1
+    for name, _ in reviewed:
+        measures[name]["parents"] += 1
+    return measures
+
+
+def _spend(units: list[dict], arm: str, field: str) -> dict:
+    values = [case_arms[arm].get(field) for case_arms in units]
+    missing = sum(value is None for value in values)
+    return {"total": None if missing else float(sum(values)), "missing": missing}
+
+
+def compare(
+    manifest: Manifest,
+    locked_payload: bytes,
+    locked_digest: str,
+    *,
+    baseline: str,
+    treatment: str,
+    min_units: int,
+) -> dict:
+    """Pair two arms on identical work, one unit per parent, and name a winner only when the data supports one.
+
+    A parent's unit is its first judged case by case id that holds both arms. Effects are treatment minus baseline.
+    Queue time, active time and cost are reported apart and never decide the winner.
+    """
+    scored = score(manifest, locked_payload, locked_digest)
+    if baseline == treatment:
+        raise MatchError("baseline and treatment must differ")
+    if isinstance(min_units, bool) or not isinstance(min_units, int) or min_units < 1:
+        raise MatchError("min_units must be an integer of at least 1")
+    cases = _cases(manifest)
+    compared = (baseline, treatment)
+    reviews = [arm for case in cases for arm in case["arms"] if arm["arm"] in compared]
+    for name in compared:
+        if not any(arm["arm"] == name for arm in reviews):
+            raise MatchError(f"{name}: no case holds this arm")
+
+    rows_by_case = _rows_by_case(scored)
+    touched: set[tuple[str, str]] = set()
+    both: set[tuple[str, str]] = set()
+    units: dict[tuple[str, str], tuple[dict[str, dict], dict[str, tuple[str, int]]]] = {}
+    for case in cases:
+        parent = _parent(case)
+        case_arms = {arm["arm"]: arm for arm in case["arms"]}
+        if case_arms.keys() & set(compared):
+            touched.add(parent)
+        if not set(compared) <= case_arms.keys():
+            continue
+        both.add(parent)
+        if parent not in units and case["case_id"] not in scored["unjudged"]:
+            units[parent] = (case_arms, _outcomes(case, rows_by_case.get(case["case_id"], [])))
+    unmatched = [f"{project}/{parent}" for project, parent in sorted(touched - both)]
+    unjudged = [f"{project}/{parent}" for project, parent in sorted(both - units.keys())]
+
+    paired = {}
+    for measure in PAIRED_MEASURES:
+        if measure == "unnecessary_rounds":
+            differences = [outcomes[treatment][1] - outcomes[baseline][1] for _, outcomes in units.values()]
+            estimate = _estimate([float(difference) for difference in differences])
+        else:
+            estimate = _paired_binary(
+                [
+                    (float(outcomes[baseline][0] == measure), float(outcomes[treatment][0] == measure))
+                    for _, outcomes in units.values()
+                ]
+            )
+        paired[measure] = {"pairs": len(units), **estimate}
+
+    reasons = [
+        f"unknown served model: {name}"
+        for name in sorted(compared)
+        if any(arm["arm"] == name and not _known(arm.get("served_model")) for arm in reviews)
+    ]
+    reasons += [
+        f"unknown spend: {name}"
+        for name in sorted(compared)
+        if any(arm["arm"] == name and arm.get("cost_usd") is None for arm in reviews)
+    ]
+    if len(units) < min_units:
+        reasons.append(f"sparse: {len(units)} independent units < min_units {min_units}")
+    if unmatched:
+        reasons.append(f"unmatched arm: {', '.join(unmatched)}")
+    if unjudged:
+        reasons.append(f"unjudged parents: {', '.join(unjudged)}")
+
+    winner = None
+    if not reasons:
+        favoured = set()
+        for measure, estimate in paired.items():
+            if estimate["ci"] is None:
+                continue
+            low, high = estimate["ci"]
+            if low > 0 or high < 0:
+                treatment_higher = low > 0
+                favoured.add(treatment if treatment_higher == _HIGHER_IS_BETTER[measure] else baseline)
+        if len(favoured) == 1:
+            winner = favoured.pop()
+        else:
+            reasons.append("mixed effects" if favoured else "no significant difference")
+
+    matched_arms = [case_arms for case_arms, _ in units.values()]
+    report = {
+        "manifest_digest": manifest.digest,
+        "locked_digest": locked_digest,
+        "baseline": baseline,
+        "treatment": treatment,
+        "difference": "treatment minus baseline",
+        "confidence": CONFIDENCE,
+        "independent_units": len(units),
+        "paired": paired,
+        "coverage": {"parents": len(touched), "matched": len(units), "unmatched": unmatched, "unjudged": unjudged},
+    }
+    for field in SPEND_FIELDS:
+        report[field] = {name: _spend(matched_arms, name, field) for name in compared}
+    return report | {"winner": winner, "reasons": reasons}

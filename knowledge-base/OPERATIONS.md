@@ -53,6 +53,13 @@ only the latter allows the worker to consider a second cloud runner for an
 unstarted primary. A persisted assignment can allow its own fallback at claim.
 Recheck at expiry. A runner-wide pause alone cannot identify its cause.
 
+To explain an earlier launch requeue, call [`requeue_decisions(connection, job_id)`](../lib/qa_cloud.py)
+on the snapshot. For a primary job using project order, each `qa-unserved`
+record preserves the launch and skip reasons, the scope of each pause and
+its known expiry in Unix seconds. A missing expiry stays unknown. The
+[worker tests](../tests/test_qa_cloud.py) recover the original decision
+after the worker restarts and a successful fallback clears the project pause.
+
 After five consecutive failures, the [worker](../lib/qa_cloud.py) pauses only
 that repository and runner for an hour if the runner tagged every failure as
 project setup. Any untagged failure in the streak keeps the pause runner-wide.
@@ -64,6 +71,11 @@ unknown`. An operator reviews a refused workspace trust prompt by hand;
 Factory never accepts it. A passing run clears the pause. The
 [explainer tests](../tests/test_qa_routing_explain.py) check each answer
 against the worker.
+
+For one personal Cursor Cloud automation, use the [subscription check](../docs/qa-cursor-subscription.md)
+to reconcile the ranked pin with execution, settled usage and retained browser
+proof. The [offline tests](../tests/test_qa_cursor_subscription.py) keep the
+pilot separate from automatic cutover and model quality.
 
 ## Triage a slow QA lane
 
