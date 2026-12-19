@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
@@ -61,11 +62,12 @@ from lib.qa_stage_series import (
 )
 from lib.qa_stage_watch import load_watch_inputs
 from scripts.qa_stage_replay import main as replay_cli
+from scripts.qa_stage_series import main as series_cli
 
 PROJECT = "Owner/Project"
 OTHER = "owner/second-repo"
 T0 = 1_800_000_000.0
-POLICY = parse_policy({
+POLICY_RAW = {
     "name": "experimental",
     "version": 1,
     "entries": [{
@@ -76,7 +78,8 @@ POLICY = parse_policy({
         "stratum": "first",
         "shadow_seconds": 120,
     }],
-})
+}
+POLICY = parse_policy(POLICY_RAW)
 SETTINGS = StudySettings(
     projects=(PROJECT, OTHER), policy=POLICY, resolution_seconds=30,
     window_start=T0, window_stop=T0 + 3600, cadence_seconds=60, stale_after=90,
@@ -2754,3 +2757,123 @@ def test_final_snapshot_or_missing_decisive_tick_withholds_promotion(tmp_path, m
         compare(tmp_path, capsys, out, 1, PROJECT)
     assert refused.value.code == 2
     assert "cannot read the snapshots" in capsys.readouterr().err
+
+
+def iso(stamp):
+    return datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def cli_argv(root, command, settings=SETTINGS, **flags):
+    found = {
+        "--study": Path("study"), "--project": list(settings.projects), "--policy": Path("policy/policy.json"),
+        "--resolution-seconds": str(settings.resolution_seconds), "--window-start": iso(settings.window_start),
+        "--window-stop": iso(settings.window_stop), "--cadence-seconds": str(settings.cadence_seconds),
+        "--stale-after-seconds": str(settings.stale_after),
+    }
+    if command == "export":
+        found |= {"--enable": True, "--at": iso(AT), "--progress": Path("progress"), "--observations": Path("lanes.jsonl")}
+    if command == "seal":
+        found["--out"] = Path("sealed")
+    found |= {f"--{name.replace('_', '-')}": value for name, value in flags.items()}
+    argv = [command]
+    for flag, value in found.items():
+        for item in value if isinstance(value, list) else [value]:
+            if item is True:
+                argv.append(flag)
+            elif item is not None:
+                argv += [flag, str(root / item) if isinstance(item, Path) else item]
+    return argv
+
+
+def write_policy(directory, raw=POLICY_RAW):
+    directory.mkdir()
+    (directory / "policy.json").write_text(json.dumps(raw), encoding="utf-8")
+
+
+CANARY = "cnryq7"
+REFUSALS = [
+    pytest.param("export", {"enable": None, "policy": Path(f"{CANARY}/policy.json")}, "disabled", id="export-not-enabled"),
+    pytest.param("export", {"enable": None, "enab": True}, "usage", id="export-abbreviated-enable"),
+    pytest.param("export", {"at": None}, "usage", id="export-no-at"),
+    pytest.param("export", {"progress": None}, "usage", id="export-no-progress"),
+    pytest.param("export", {"study": None}, "usage", id="export-no-study"),
+    pytest.param("export", {"observations": None}, "source", id="export-no-lane-source"),
+    pytest.param("export", {"db": Path("orch.db")}, "source", id="export-both-lane-sources"),
+    pytest.param("export", {"at": CANARY}, "time", id="export-unparseable-at"),
+    pytest.param("export", {"at": iso(T0 + 30)}, "off-grid", id="export-off-grid-at"),
+    pytest.param("export", {"resolution_seconds": CANARY}, "usage", id="export-non-integer-resolution"),
+    pytest.param("export", {CANARY: "x"}, "usage", id="export-unknown-flag"),
+    pytest.param("export", {"policy": Path(f"{CANARY}.json")}, "policy-unreadable", id="export-unreadable-policy"),
+    pytest.param("export", {"policy": Path(f"{CANARY}/bad.json")}, "policy", id="export-malformed-policy"),
+    pytest.param("export", {"project": [f"{CANARY}/x"]}, "scope", id="export-mismatched-project"),
+    pytest.param("export", {"study": Path(f"{CANARY}-study")}, "manifest", id="export-missing-study"),
+    pytest.param("init", {"study": None}, "usage", id="init-no-study"),
+    pytest.param("init", {}, "exists", id="init-existing-study"),
+    pytest.param("seal", {"out": None}, "usage", id="seal-no-out"),
+    pytest.param("seal", {"out": Path("progress")}, "exists", id="seal-existing-out"),
+]
+
+
+@pytest.mark.parametrize(("command", "flags", "token"), REFUSALS)
+def test_export_is_disabled_without_explicit_inputs(tmp_path, monkeypatch, capsys, command, flags, token):
+    init_study(tmp_path / "study", SETTINGS)
+    write_policy(tmp_path / "policy")
+    (tmp_path / CANARY).mkdir()
+    (tmp_path / CANARY / "bad.json").write_text(json.dumps({"name": CANARY}), encoding="utf-8")
+    write_attempt(tmp_path / "progress", Attempt("lid-a", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)])
+    write_export(tmp_path / "lanes.jsonl", [lane("lid-a")])
+    write_db(tmp_path / "orch.db", [lane("lid-a")])
+    monkeypatch.setenv("ORCH_DB", str(tmp_path / "orch.db"))
+    monkeypatch.chdir(tmp_path)
+    before = contents(tmp_path)
+
+    assert series_cli(cli_argv(tmp_path, command, **flags)) == 2
+
+    assert capsys.readouterr() == ("", f"qa_stage_series: {token}\n")
+    assert contents(tmp_path) == before
+
+
+@pytest.mark.parametrize("source", ["export", "db", "wal"])
+def test_export_and_seal_leave_sources_unchanged_and_open_no_network(tmp_path, monkeypatch, capsys, source):
+    calls = []
+
+    def refuse(*args, **kwargs):
+        calls.append(args)
+        raise OSError("network is off in this test")
+    for name in ("socket", "create_connection", "getaddrinfo"):
+        monkeypatch.setattr(socket, name, refuse)
+    write_policy(tmp_path / "policy")
+    (tmp_path / "progress").mkdir()
+    lanes = [lane("lid-a"), lane("lid-x", run_id="run-2", repo=OTHER, pr="12")]
+    sources = write_sources(tmp_path / "sources", lanes, "export" if source == "export" else "db")
+    lane_flag = {"observations": Path("sources/lanes.jsonl")} if source == "export" else {
+        "observations": None, "db": Path("sources/snapshot.db"),
+    }
+    writer = sqlite3.connect(sources.get("db", ":memory:"))
+    try:
+        if source == "wal":
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("UPDATE qa_lanes SET state = 'running'")
+            writer.commit()
+            assert {p.name for p in (tmp_path / "sources").iterdir()} >= {"snapshot.db-wal", "snapshot.db-shm"}
+        inputs = snapshot(tmp_path / "progress", tmp_path / "sources", tmp_path / "policy")
+
+        assert series_cli(cli_argv(tmp_path, "init", SEAL)) == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "settings": hashlib.sha256((tmp_path / "study" / "study.json").read_bytes()).hexdigest(),
+            "spec": SEAL.spec.digest,
+        }
+        for slot in range(5):
+            assert series_cli(cli_argv(tmp_path, "export", SEAL, at=iso(T0 + 60 * slot), **lane_flag)) == 0
+            out, err = capsys.readouterr()
+            assert (json.loads(out), err) == ({"slot": slot, "status": "ok", "reason": None, "outcome": "written"}, "")
+        study = snapshot(tmp_path / "study")
+        assert series_cli(cli_argv(tmp_path, "seal", SEAL)) == 0
+        assert json.loads(capsys.readouterr().out) == {"status": "sealed", "reason": None, "slot": None}
+
+        assert_sealed(tmp_path / "sealed", [0, 1, 2, 3, 4], [])
+        assert snapshot(tmp_path / "study") == study
+        assert snapshot(tmp_path / "progress", tmp_path / "sources", tmp_path / "policy") == inputs
+        assert calls == []
+    finally:
+        writer.close()
