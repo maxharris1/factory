@@ -42,6 +42,37 @@ Add `--format json` for the same fields as JSON. The exit code is `0` when the
 policy is valid, `1` when `qa.allocation` is invalid (the report still prints the
 dispatcher's `qa.runners` fallback) and `2` for bad arguments or unreadable input.
 
+## Audit observed mixed shares
+
+Add `--audit` to compare requested, assigned and actual shares for the whole
+repository, even after rollback. The required `--ticket` selects the individual
+prediction only. The audit needs neither an active mix nor `--mix-evidence`.
+
+```sh
+python3 scripts/qa_routing_explain.py --factory-md factory.md --db snapshot.db --repo maxharris1/factory --ticket 763 --audit
+```
+
+Each policy counts a ticket once across retries, resumes and new heads.
+The first primary job supplies the assignment. The latest primary job supplies
+the state and the last lane with an agent. A different runner counts as moved.
+Both percentages use all tickets in that policy and round to whole numbers.
+Gemini trial lanes count toward `gemini-cloud`.
+
+```text
+Audit s1 r1: 6 tickets | moved 1 | unserved 1 | unreconciled 1 | unreadable 0
+  claude-cloud: requested 40% | assigned 3 (50%) | actual 1 (17%)
+  cursor-cloud: requested 30% | assigned 2 (33%) | actual 2 (33%)
+  gemini-cloud: requested 30% | assigned 1 (17%) | actual 1 (17%)
+  not observed: actual 2 (33%)
+Audit unreadable QA jobs: 1
+```
+
+The audit shows the first five policies in creation order and counts the rest.
+Labels show the saved version and project revision. A suffix distinguishes
+policies with the same label. Within a policy, unreadable tickets have conflicting
+assignments or unreadable lane data. The final count covers jobs the audit
+cannot attribute from inline data. It never opens spilled details.
+
 ## Check a queued retry
 
 Add `--as-of 2026-12-16T10:59:59Z` using the UTC cutoff of the authorized
