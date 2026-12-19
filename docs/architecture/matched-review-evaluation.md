@@ -51,11 +51,46 @@ another arm's miss. Each arm gets one outcome per parent:
 
 Each outcome other than a catch adds `rounds - 1` to `unnecessary_rounds`.
 
-A parent counts once per arm. Only its first judged case in `case_id` order
+A parent is a `project` and `parent` pair, so one parent id in two projects
+is two parents. A parent counts once per arm. Only its first judged case in `case_id` order
 counts. A parent with no judged case counts once in `unjudged` and in no other
 measure, so it is never clean. For every arm, `parents` equals the sum of the
 six outcome counts, and `unnecessary_rounds` is the only measure outside that
 sum.
+
+## Paired comparison and winner
+
+`compare(manifest, locked.payload, locked.digest, baseline=..., treatment=...,
+min_units=...)` calls `score` first, then pairs two arms on identical work.
+Each `ArmReview` may carry `queue_seconds`, `active_seconds` and `cost_usd`.
+
+- A parent's unit is its first judged case, in `case_id` order, that holds
+  both arms. `independent_units` counts those parents. Both arms' outcomes come
+  from the same case and the same rules as `quality`.
+- `paired` holds `catches`, `material_misses`, `false_blocks` and
+  `unnecessary_rounds`, each `{pairs, estimator, effect, ci, standard_error}`
+  as treatment minus baseline. The three outcomes use the exact paired-binary
+  interval and `unnecessary_rounds` the paired-normal one, both from
+  [experiment_score.py](../../lib/experiment_score.py). Swapping the arms
+  negates each effect and mirrors its interval.
+- `coverage` is `{parents, matched, unmatched, unjudged}`, naming each parent
+  as `project/parent`. A parent where only
+  one arm appears in every case is `unmatched`. A parent whose cases hold both
+  arms but none is judged is `unjudged`.
+- `queue_seconds`, `active_seconds` and `cost_usd` each map both arms to
+  `{total, missing}` over the matched units. `total` is `null` when any value
+  is missing, including in a manifest pinned before these fields existed. They stay outside `paired`, `quality` and the winner rule.
+
+`winner` is `null` and `reasons` names why when any of these holds, in this
+order: a review of either arm whose served model is missing, blank or
+`unknown` in any case (`unknown served model`)
+or without a cost (`unknown spend`), fewer units than `min_units` (`sparse`),
+an `unmatched arm` or `unjudged parents`. Otherwise an arm wins only if at
+least one paired interval excludes zero in its favour and none excludes zero
+against it. More catches is better, and fewer misses, false blocks and
+unnecessary rounds are better. A tie gives `no significant difference`, and
+intervals favouring both arms give `mixed effects`. Raw approval rate is not a
+measure. Nothing reads `winner`, so it changes no routing or approval.
 
 ## What the judge sees
 
@@ -67,9 +102,9 @@ the count per arm reveals which arm said what. A per-arm packet would leak
 verdicts: an empty one means that arm approved.
 
 The ledger withholds the case id, arm, reviewer, served model, writer, verdict,
-round count and merge state. It keeps the manifest digest, the salt, the
-casefolded identities and, per packet, the case id, packet digest and each
-finding's arm and index.
+round count, merge state, queue and active time, and cost. It keeps the
+manifest digest, the salt, the casefolded identities and, per packet, the case
+id, packet digest and each finding's arm and index.
 
 A judgment is exactly `{packet_id, packet_digest, judge, findings}`. Its
 `findings` maps every finding id in that packet to exactly
@@ -86,7 +121,8 @@ Every refusal raises `MatchError`.
 - `pin`: a duplicate or unknown case, a duplicate arm, a reviewer who is the
   writer or reviews in two arms, a reused calibration case or parent, changed
   work in an arm, a verdict outside the approve and block vocabulary, a round
-  count below 1, or fewer than two arms.
+  count below 1, a queue time, active time or cost that is a bool, not a
+  number, not finite or negative, or fewer than two arms.
 - `packets`: a manifest whose payload no longer hashes to its digest, an empty
   salt, or a packet whose text contains a writer, arm label, reviewer, served
   model or verdict value (`packet reveals identity`), or any review history or
@@ -108,6 +144,8 @@ Every refusal raises `MatchError`.
 - `score`: a lock payload that no longer matches its digest, a ledger that
   differs from the one rebuilt from the manifest and salt, and judgments that
   no longer pass `lock`'s checks.
+- `compare`: every `score` refusal, the same arm as baseline and treatment, an
+  arm no case holds, or a `min_units` that is not an integer of at least 1.
 
 ## Limits
 
@@ -122,3 +160,6 @@ Every refusal raises `MatchError`.
   words it does not list.
 - Packets omit merge state, but the head is visible. The judge's environment
   must not query the forge for that head's merge or review history.
+- `compare` never weighs time or cost. Report them beside the winner, never
+  as a tie-break, and read a winner only as stronger defect evidence on these
+  units.

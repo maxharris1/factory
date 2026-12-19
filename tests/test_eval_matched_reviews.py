@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import json
 import random
 
@@ -15,6 +16,7 @@ from lib.eval_matched_reviews import (
     MatchedCase,
     MatchError,
     Work,
+    compare,
     digest,
     lock,
     packets,
@@ -342,3 +344,176 @@ def test_quality_measures_count_each_outcome_once_per_parent() -> None:
         pin(cases, _replace_review(reviews, 0, verdict="LGTM"), calibration_ids=())
     with pytest.raises(MatchError, match="case-a: invalid rounds in arm arm-1"):
         pin(cases, _replace_review(reviews, 0, rounds=0), calibration_ids=())
+
+
+def _judged(cases: list[MatchedCase], reviews: list[ArmReview], rulings: dict[tuple[str, str, int], dict]):
+    manifest = pin(cases, reviews, calibration_ids=())
+    ledger, sent = packets(manifest, salt="salt-0")
+    blank = {"rule": NOT_A_DEFECT, "reproduction": "", "duplicate_of": None}
+    judgments = [
+        {
+            "packet_id": packet["packet_id"],
+            "packet_digest": digest(packet),
+            "judge": "judge-7",
+            "findings": {
+                ref: rulings.get((ledger["entries"][packet["packet_id"]]["case_id"], *where), blank)
+                for ref, where in ledger["entries"][packet["packet_id"]]["findings"].items()
+            },
+        }
+        for packet in sent
+    ]
+    locked = lock(ledger, digest(ledger), judgments)
+    return manifest, locked.payload, locked.digest
+
+
+def _paired_fixture(catcher: str = "arm-2") -> tuple[list[MatchedCase], list[ArmReview], dict]:
+    cases = [
+        MatchedCase(case_id=f"case-{i}", work=_work(str(i)), writer="Writer-Q", evidence=f"evidence-{i}")
+        for i in range(6)
+    ]
+    reviews = []
+    rulings = {}
+    for i, case in enumerate(cases):
+        for arm, reviewer in (("arm-1", "reviewer-x"), ("arm-2", "reviewer-y")):
+            catches = arm == catcher
+            reviews.append(
+                ArmReview(
+                    case_id=case.case_id,
+                    arm=arm,
+                    reviewer=reviewer,
+                    work=case.work,
+                    verdict="REQUEST_CHANGES" if catches else "APPROVE",
+                    findings=(f"Null input crashes parser {i}",) if catches else (),
+                    rounds=2 if catches else 1 + i % 2,
+                    merged=True,
+                    served_model=f"model-{arm}",
+                    queue_seconds=10.0 if catches else 30.0,
+                    active_seconds=100.0 if catches else 40.0,
+                    cost_usd=0.5 if catches else 0.25,
+                )
+            )
+        rulings[(case.case_id, catcher, 0)] = {
+            "rule": MUST_BLOCK,
+            "reproduction": f"pytest -k null_{i}",
+            "duplicate_of": None,
+        }
+    return cases, reviews, rulings
+
+
+def test_limits_swap_arms_and_withhold_winner() -> None:
+    cases, reviews, rulings = _paired_fixture()
+    judged = _judged(cases, reviews, rulings)
+    forward = compare(*judged, baseline="arm-1", treatment="arm-2", min_units=6)
+    reverse = compare(*judged, baseline="arm-2", treatment="arm-1", min_units=6)
+
+    assert forward["winner"] == reverse["winner"] == "arm-2"
+    assert forward["reasons"] == reverse["reasons"] == []
+    assert forward["independent_units"] == reverse["independent_units"] == 6
+    assert set(forward["paired"]) == {"catches", "material_misses", "false_blocks", "unnecessary_rounds"}
+    for measure, there in forward["paired"].items():
+        back = reverse["paired"][measure]
+        assert back["pairs"] == there["pairs"] == 6
+        assert back["estimator"] == there["estimator"]
+        assert back["effect"] == pytest.approx(-there["effect"])
+        low, high = there["ci"]
+        assert back["ci"] == pytest.approx([-high, -low], abs=1e-12)
+    assert forward["paired"]["catches"]["effect"] == 1.0 and forward["paired"]["catches"]["ci"][0] > 0
+    assert forward["paired"]["material_misses"]["ci"][1] < 0
+    assert forward["paired"]["unnecessary_rounds"]["effect"] == pytest.approx(-0.5)
+    for block in ("coverage", "queue_seconds", "active_seconds", "cost_usd"):
+        assert forward[block] == reverse[block]
+
+    assert forward["coverage"] == {"parents": 6, "matched": 6, "unmatched": [], "unjudged": []}
+    assert forward["queue_seconds"] == {"arm-1": {"total": 180.0, "missing": 0}, "arm-2": {"total": 60.0, "missing": 0}}
+    assert forward["active_seconds"] == {
+        "arm-1": {"total": 240.0, "missing": 0},
+        "arm-2": {"total": 600.0, "missing": 0},
+    }
+    assert forward["cost_usd"] == {"arm-1": {"total": 1.5, "missing": 0}, "arm-2": {"total": 3.0, "missing": 0}}
+    spend_keys = {"queue_seconds", "active_seconds", "cost_usd", "cost", "spend"}
+    assert not spend_keys & {key for estimate in forward["paired"].values() for key in estimate}
+    assert not spend_keys & {key for counts in quality(*judged).values() for key in counts}
+
+    relabeled = _judged(*_paired_fixture(catcher="arm-1"))
+    swapped = compare(*relabeled, baseline="arm-1", treatment="arm-2", min_units=6)
+    assert swapped["paired"] == reverse["paired"]
+    assert swapped["winner"] == "arm-1" and swapped["independent_units"] == 6
+    for block in ("queue_seconds", "active_seconds", "cost_usd"):
+        assert swapped[block] == {"arm-1": reverse[block]["arm-2"], "arm-2": reverse[block]["arm-1"]}
+
+    def withheld(reason: str, reviews_: list[ArmReview], min_units: int = 6) -> None:
+        judged_ = _judged(cases, reviews_, rulings)
+        for baseline, treatment in (("arm-1", "arm-2"), ("arm-2", "arm-1")):
+            report = compare(*judged_, baseline=baseline, treatment=treatment, min_units=min_units)
+            assert report["winner"] is None
+            assert reason in report["reasons"]
+
+    for served in (None, "", "  ", "unknown", " Unknown "):
+        withheld("unknown served model: arm-1", _replace_review(reviews, 4, served_model=served))
+    withheld("unknown spend: arm-2", _replace_review(reviews, 5, cost_usd=None))
+    withheld("sparse: 6 independent units < min_units 7", reviews, min_units=7)
+    rearmed = [dataclasses.replace(r, arm="arm-3") if (r.case_id, r.arm) == ("case-3", "arm-2") else r for r in reviews]
+    withheld("unmatched arm: proj-zeta/parent-3", rearmed, min_units=1)
+    report = compare(*_judged(cases, rearmed, rulings), baseline="arm-1", treatment="arm-2", min_units=1)
+    assert report["coverage"] == {"parents": 6, "matched": 5, "unmatched": ["proj-zeta/parent-3"], "unjudged": []}
+
+    moved = dataclasses.replace(cases[0].work, project="proj-eta")
+    elsewhere = dataclasses.replace(cases[0], case_id="case-9", work=moved)
+    copied = [
+        dataclasses.replace(r, case_id="case-9", work=elsewhere.work, arm="arm-3" if r.arm == "arm-2" else r.arm)
+        for r in reviews
+        if r.case_id == "case-0"
+    ]
+    for baseline, treatment in (("arm-1", "arm-2"), ("arm-2", "arm-1")):
+        judged_ = _judged([*cases, elsewhere], reviews + copied, rulings)
+        report = compare(*judged_, baseline=baseline, treatment=treatment, min_units=1)
+        assert report["winner"] is None
+        assert "unmatched arm: proj-eta/parent-0" in report["reasons"]
+        assert report["coverage"]["parents"] == 7 and report["independent_units"] == 6
+    assert quality(*judged_)["arm-1"]["parents"] == 7
+
+    unpriced_reviews = _replace_review(reviews, 5, cost_usd=None)
+    unpriced = compare(*_judged(cases, unpriced_reviews, rulings), baseline="arm-1", treatment="arm-2", min_units=6)
+    assert unpriced["cost_usd"]["arm-2"] == {"total": None, "missing": 1}
+
+    with pytest.raises(MatchError, match="case-0: invalid time or cost in arm arm-1"):
+        pin(cases, _replace_review(reviews, 0, cost_usd=-1.0), calibration_ids=())
+    with pytest.raises(MatchError, match="baseline and treatment must differ"):
+        compare(*judged, baseline="arm-1", treatment="arm-1", min_units=6)
+    with pytest.raises(MatchError, match="arm-9: no case holds this arm"):
+        compare(*judged, baseline="arm-1", treatment="arm-9", min_units=6)
+
+
+def test_compare_reads_manifest_pinned_without_spend_fields() -> None:
+    cases, reviews, rulings = _paired_fixture()
+    current, _, _ = _judged(cases, reviews, rulings)
+    stored = json.loads(current.payload)
+    for case in stored["cases"]:
+        for arm in case["arms"]:
+            for field in ("queue_seconds", "active_seconds", "cost_usd"):
+                del arm[field]
+    payload = json.dumps(stored, sort_keys=True, separators=(",", ":")).encode()
+    legacy = Manifest(payload=payload, digest=hashlib.sha256(payload).hexdigest())
+    ledger, sent = packets(legacy, salt="salt-0")
+    blank = {"rule": NOT_A_DEFECT, "reproduction": "", "duplicate_of": None}
+    judgments = [
+        {
+            "packet_id": packet["packet_id"],
+            "packet_digest": digest(packet),
+            "judge": "judge-7",
+            "findings": {
+                ref: rulings.get((ledger["entries"][packet["packet_id"]]["case_id"], *where), blank)
+                for ref, where in ledger["entries"][packet["packet_id"]]["findings"].items()
+            },
+        }
+        for packet in sent
+    ]
+    locked = lock(ledger, digest(ledger), judgments)
+
+    assert quality(legacy, locked.payload, locked.digest)["arm-2"]["parents"] == 6
+    for baseline, treatment in (("arm-1", "arm-2"), ("arm-2", "arm-1")):
+        report = compare(legacy, locked.payload, locked.digest, baseline=baseline, treatment=treatment, min_units=6)
+        assert report["winner"] is None
+        assert report["reasons"] == ["unknown spend: arm-1", "unknown spend: arm-2"]
+        for field in ("queue_seconds", "active_seconds", "cost_usd"):
+            assert report[field] == {"arm-1": {"total": None, "missing": 6}, "arm-2": {"total": None, "missing": 6}}
