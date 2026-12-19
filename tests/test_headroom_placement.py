@@ -155,18 +155,18 @@ def test_an_account_with_no_fresh_reading_ranks_at_the_unread_rate(tmp_path: Pat
 
 def test_a_floored_account_is_skipped(tmp_path: Path) -> None:
     pool, queue, config = build(tmp_path, [NOW])
-    read(queue, "claude-a", 0.96, NOW - 60)
+    read(queue, "claude-a", 1.0, NOW - 60)
     read(queue, "claude-b", 0.80, NOW - 60)
 
     assert not placement_blocks(queue, config, None).blocks("box", "claude")
-    assert claims(pool, queue, 4) == [("box", "claude-b")] * 4, "0.04 left is under the floor"
+    assert claims(pool, queue, 4) == [("box", "claude-b")] * 4, "0.0 left is held"
 
 
 def test_a_queued_job_behind_floored_accounts_waits_and_does_not_time_out(tmp_path: Path) -> None:
     now = [NOW]
     pool, queue, config = build(tmp_path, now)
-    read(queue, "claude-a", 0.96, NOW - 60)
-    read(queue, "claude-b", 0.99, NOW - 60)
+    read(queue, "claude-a", 1.0, NOW - 60)
+    read(queue, "claude-b", 1.0, NOW - 60)
     job_id = queue.enqueue(
         JobRequest("owner/repo", "floored", "build", "claude", "go-floored", 600),
         dedupe_key="claude:floored",
@@ -204,8 +204,8 @@ def test_equal_adjusted_scores_go_to_the_account_running_fewer_jobs(tmp_path: Pa
 def test_a_queued_job_keeps_its_timeout_through_a_floor_that_clears(tmp_path: Path) -> None:
     now = [NOW]
     pool, queue, config = build(tmp_path, now)
-    read(queue, "claude-a", 0.96, NOW - 60)
-    read(queue, "claude-b", 0.96, NOW - 60)
+    read(queue, "claude-a", 1.0, NOW - 60)
+    read(queue, "claude-b", 1.0, NOW - 60)
     with queue.connect() as connection:
         connection.execute(f"UPDATE {usage_readings.ACCOUNT_READINGS} SET resets_at = ?", (int(NOW) + 590,))
     job_id = queue.enqueue(
@@ -251,7 +251,7 @@ def test_a_queued_job_keeps_its_timeout_while_a_floor_blocks_the_only_free_alter
     config = shape(config)
     pool = DevicePool(queue, config)
     read(queue, "claude-a", 0.30, NOW - 60)
-    read(queue, "claude-b", 0.96, NOW - 60)
+    read(queue, "claude-b", 1.0, NOW - 60)
     with queue.connect() as connection:
         connection.execute(f"UPDATE {usage_readings.ACCOUNT_READINGS} SET resets_at = ?", (int(NOW) + 590,))
     busy = queue.enqueue(JobRequest("owner/repo", "busy", "build", "claude", "go-busy", 5400), dedupe_key="busy")
@@ -304,7 +304,7 @@ def test_a_tight_five_hour_window_shifts_work_until_it_resets(tmp_path: Path) ->
 def test_a_five_hour_window_under_the_floor_holds_the_account(tmp_path: Path) -> None:
     pool, queue, _ = build(tmp_path, [NOW])
     week(queue, "claude-a", 0.0, 7 * DAY)
-    week(queue, "claude-b", 0.60, DAY, five_hour=(0.97, 5 * HOUR))
+    week(queue, "claude-b", 0.60, DAY, five_hour=(1.0, 5 * HOUR))
 
     assert claims(pool, queue, 2) == [("box", "claude-a")] * 2
 
@@ -317,9 +317,25 @@ def test_the_pending_charge_moves_a_burst_to_the_other_account(tmp_path: Path) -
     assert claims(pool, queue, 2) == [("box", "claude-b"), ("box", "claude-a")], "0.15, then 0.13 under 0.143"
 
 
-def test_a_high_burn_rate_under_the_floor_is_still_held(tmp_path: Path) -> None:
-    pool, queue, _ = build(tmp_path, [NOW])
-    week(queue, "claude-a", 0.0, 7 * DAY)
-    week(queue, "claude-b", 0.97, HOUR)
+def test_an_account_near_its_reset_with_four_percent_left_is_chosen_at_the_default_floor(
+    tmp_path: Path,
+) -> None:
+    pool, queue, config = build(tmp_path, [NOW])
+    week(queue, "claude-a", 0.96, 2 * HOUR)
+    week(queue, "claude-b", 0.19, 5 * DAY)
 
-    assert claims(pool, queue, 3) == [("box", "claude-a")] * 3, "0.72 a day, but 0.03 left is under the floor"
+    with queue.connect() as connection:
+        assert "claude-a" not in account_loads(connection, config, NOW).held
+    assert claims(pool, queue, 1) == [("box", "claude-a")], "0.48 a day beats 0.162 at the default floor"
+
+    floored_dir = tmp_path / "floored"
+    floored_dir.mkdir()
+    floored_pool, floored_queue, floored_config = build(
+        floored_dir, [NOW], "headroom_floor: 0.05\n" + TWO_ON_BOX
+    )
+    week(floored_queue, "claude-a", 0.96, 2 * HOUR)
+    week(floored_queue, "claude-b", 0.19, 5 * DAY)
+
+    with floored_queue.connect() as connection:
+        assert "claude-a" in account_loads(connection, floored_config, NOW).held
+    assert claims(floored_pool, floored_queue, 1) == [("box", "claude-b")], "0.04 left is under 0.05 floor"

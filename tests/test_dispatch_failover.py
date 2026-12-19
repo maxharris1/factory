@@ -635,7 +635,7 @@ def _gemini_lane(dispatcher, queue, now, monkeypatch):
 
 
 def _gemini_below_floor(dispatcher, queue, now, monkeypatch):
-    headroom(queue, "gemini", 0.99, now)
+    headroom(queue, "gemini", 1.0, now)
 
 
 def _gemini_full(dispatcher, queue, now, monkeypatch):
@@ -725,7 +725,7 @@ def test_a_live_disabled_source_is_a_routing_exclusion(rig):
 def test_a_forced_move_off_a_disabled_harness_has_no_quota_basis(rig):
     dispatcher, queue, now, roles = rig
     original = _disable_codex_review(dispatcher, queue, now, roles)
-    headroom(queue, "gemini", 0.99, now[0])
+    headroom(queue, "gemini", 1.0, now[0])
 
     dispatcher.reconcile_jobs()
 
@@ -810,7 +810,7 @@ def test_four_reviews_wait_then_reroute_controls(rig, control):
     lane_limited(queue, "codex", now[0])
     start = now[0]
     if control == "waited":
-        headroom(queue, "gemini", 0.99, now[0])
+        headroom(queue, "gemini", 1.0, now[0])
         for _ in range(2):
             dispatcher.reconcile_jobs()
             assert cancellations(queue) == []
@@ -1129,7 +1129,7 @@ def _four_review_run(rig, monkeypatch, mode):
         )
     reviews = [codex_review(queue, dedupe=f"review-{n}") for n in range(4)]
     lane_limited(queue, "codex", now[0], until=10_000)
-    headroom(queue, "gemini", 0.99, now[0])
+    headroom(queue, "gemini", 1.0, now[0])
     timelines = []
 
     def polls(count):
@@ -1227,7 +1227,7 @@ def test_a_claim_between_waits_freezes_decisions(rig):
     roles["review"] = REVIEW_POOL[:3]
     original = codex_review(queue)
     exhaust(dispatcher, queue, original, "refusal", now[0])
-    headroom(queue, "gemini", 0.99, now[0])
+    headroom(queue, "gemini", 1.0, now[0])
     dispatcher.reconcile_jobs()
     frozen = decisions(queue, original.id)
     assert [event for event, _, _ in frozen] == ["queue-decision", "queue-decision-last"]
@@ -1476,8 +1476,8 @@ def _basis_arm(tmp_path, monkeypatch, arm):
     dispatcher, queue, now, roles = _rig(tmp_path, monkeypatch)
     roles["review"] = REVIEW_POOL[:3]
     original = codex_review(queue)
-    headroom(queue, "codex", 0.99, now[0])
-    headroom(queue, "gemini", 0.98, now[0])
+    headroom(queue, "codex", 1.0, now[0])
+    headroom(queue, "gemini", 1.0, now[0])
     dispatcher.reconcile_jobs()
     assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
     if arm == "refresh":
@@ -1485,7 +1485,7 @@ def _basis_arm(tmp_path, monkeypatch, arm):
         headroom(queue, "gemini", 0.943, now[0])
     else:
         now[0] += 3601
-        headroom(queue, "codex", 0.99, now[0])
+        headroom(queue, "codex", 1.0, now[0])
     dispatcher.reconcile_jobs()
     return dispatcher, queue, now, original
 
@@ -1511,9 +1511,9 @@ def test_reroute_basis_tells_a_fresh_refresh_from_an_expired_reading(tmp_path, m
     }
 
 
-@pytest.mark.parametrize(("used", "rerouted"), [(0.95, True), (0.950001, False)])
-def test_exactly_the_floor_reroutes_and_just_below_waits(rig, used, rerouted):
-    from lib.device_pool import FLOOR
+@pytest.mark.parametrize(("used", "placeable"), [(0.96, True), (1.0, False)])
+def test_default_floor_places_four_percent_and_holds_zero(rig, used, placeable):
+    from lib.device_pool import DevicePool
 
     dispatcher, queue, now, roles = rig
     roles["review"] = REVIEW_POOL[:3]
@@ -1521,11 +1521,39 @@ def test_exactly_the_floor_reroutes_and_just_below_waits(rig, used, rerouted):
     lane_limited(queue, "codex", now[0])
     headroom(queue, "gemini", used, now[0])
 
+    with queue.connect() as connection:
+        loads = dispatch_jobs.account_loads(connection, dispatcher.devices.config, now[0])
+    assert ("gemini-default" in loads.held) is not placeable
+
+    dispatcher.reconcile_jobs()
+
+    if placeable:
+        assert [job.request.recipient for job in jobs(queue)] == ["codex", "gemini"]
+        claimed = DevicePool(queue, dispatcher.devices.config).claim("gemini")
+        assert claimed is not None and claimed[1].account == "gemini-default"
+    else:
+        assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
+
+
+@pytest.mark.parametrize(("used", "rerouted"), [(0.95, True), (0.950001, False), (1.0, False)])
+def test_exactly_the_floor_reroutes_and_just_below_waits(rig, used, rerouted):
+    dispatcher, queue, now, roles = rig
+    dispatcher.devices.config = replace(dispatcher.devices.config, headroom_floor=0.05)
+    roles["review"] = REVIEW_POOL[:3]
+    original = codex_review(queue)
+    lane_limited(queue, "codex", now[0])
+    headroom(queue, "gemini", used, now[0])
+
+    with queue.connect() as connection:
+        loads = dispatch_jobs.account_loads(connection, dispatcher.devices.config, now[0])
+    assert ("gemini-default" in loads.held) is not rerouted
+
     dispatcher.reconcile_jobs()
 
     left = round(1 - used, 6)
-    assert (round(left * 100), round(used * 100)) == (5, 95)
-    assert (left < FLOOR) is not rerouted
+    if used != 1.0:
+        assert (round(left * 100), round(used * 100)) == (5, 95)
+    assert (left < 0.05 or left <= 0) is not rerouted
     [(_, _, detail), *_] = decisions(queue, original.id)
     if rerouted:
         assert detail == f"{REROUTED} basis=fresh-headroom"
@@ -1590,7 +1618,7 @@ def _wait_then_reroute(tmp_path, monkeypatch):
     roles["review"] = REVIEW_POOL[:3]
     original = codex_review(queue)
     lane_limited(queue, "codex", now[0], until=10_000)
-    headroom(queue, "gemini", 0.99, now[0])
+    headroom(queue, "gemini", 1.0, now[0])
     calls = _counted(monkeypatch)
     for _ in range(2):
         dispatcher.reconcile_jobs()

@@ -413,7 +413,7 @@ def _replay_four_reviews(rig, control: str) -> dict[str, object]:
     lane_limited(queue, "codex", now[0])
     start = now[0]
     if control == "waited":
-        headroom(queue, "gemini", 0.99, now[0])
+        headroom(queue, "gemini", 1.0, now[0])
         for _ in range(2):
             dispatcher.reconcile_jobs()
             now[0] += 10
@@ -648,14 +648,14 @@ def _queue_wait_scenario(rig, scenario: str) -> SQLiteJobQueue:
         dispatcher.reconcile_jobs()
         now[0] += 10
         lane_limited(queue, "codex", now[0])
-        headroom(queue, "gemini", 0.99, now[0])
+        headroom(queue, "gemini", 1.0, now[0])
         dispatcher.reconcile_jobs()
         return queue
     lane_limited(queue, "codex", now[0])
     if scenario == "legacy":
         now[0] += 10
     else:
-        headroom(queue, "gemini", 0.99, now[0])
+        headroom(queue, "gemini", 1.0, now[0])
         for _ in range(2):
             dispatcher.reconcile_jobs()
             now[0] += 10
@@ -813,7 +813,7 @@ def test_in_place_move_keeps_queue_age_and_reviewer_chronology(
         "pools": {"review": routing._pool("codex", "claude", "gemini")},
     }
     v1 = routing._save_settings(queue, config, before_cursor, now=now[0])
-    headroom(queue, "gemini", 0.99, now[0])
+    headroom(queue, "gemini", 1.0, now[0])
     go = test_dispatcher.comment("go-1", routing._go(), author="grok-login", created_at=1)
     dispatcher.process(test_dispatcher.ticket(go, factory_config=routing.ROUTED))
     build = queue.claim("claude")

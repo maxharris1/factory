@@ -617,7 +617,7 @@ def seeds(harness: str) -> tuple[Seed, ...]:
                 "headroom-floor",
                 GuardFacts(usage_held=True),
                 "usage-held",
-                lambda q: _read_usage(q, harness, default, 0.97),
+                lambda q: _read_usage(q, harness, default, 1.0),
             ),
             Seed(
                 "paused",

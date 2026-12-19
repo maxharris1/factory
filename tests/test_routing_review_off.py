@@ -898,7 +898,7 @@ CODEX_SHARE_REMOVED = {
 def _queued_codex_review(tmp_path: Path, monkeypatch):
     dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
     v1 = _save_settings(queue, config, CODEX_THEN_CURSOR, now=now[0])
-    headroom(queue, "gemini", 0.99, now[0])
+    headroom(queue, "gemini", 1.0, now[0])
     dispatcher.process(ticket(comment("go-1", _go(), author="grok-login", created_at=1), factory_config=ROUTED))
     build = queue.claim("claude")
     assert build is not None
