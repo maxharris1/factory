@@ -373,6 +373,13 @@ class StopReason(StrEnum):
     BUNDLE_LIMIT_EXCEEDED = "bundle_limit_exceeded"
 
 
+def operator_cancelled(stop_requested: Callable[[], bool] | None) -> bool:
+    try:
+        return stop_requested is not None and stop_requested() is not False
+    except Exception:
+        return True
+
+
 class ArmStopper(Protocol):
     def request_stop(self, reservation_id: str, provider: str, arm_id: str | None, reason: StopReason) -> None: ...
 
@@ -866,11 +873,14 @@ class TrialLedger:
         provider: str,
         worst_case_cost: object,
         meter_probe: MeterProbe | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> LaunchBudgetDecision:
         with self._locked() as fd:
             snap = self._snapshot(fd)
             if snap.start_refusal:
                 return LaunchBudgetDecision(False, snap.start_refusal)
+            if operator_cancelled(stop_requested):
+                return LaunchBudgetDecision(False, (StopReason.OPERATOR_CANCELLED.value,))
             decision = check_launch_budget(
                 validate_preflight(_with_fresh_meter(auth, meter_probe), pair=self.pair),
                 provider=provider,
@@ -897,7 +907,11 @@ class TrialLedger:
                 "revision": auth.target.revision,
                 "manifest_digest": auth.target.manifest_digest,
             }
-            if not (self._sync_names() and self._append(fd, entry)):
+            if not self._sync_names():
+                return LaunchBudgetDecision(False, ("ledger-write-failed",), decision.worst_case_cost)
+            if operator_cancelled(stop_requested):
+                return LaunchBudgetDecision(False, (StopReason.OPERATOR_CANCELLED.value,))
+            if not self._append(fd, entry):
                 return LaunchBudgetDecision(False, ("ledger-write-failed",), decision.worst_case_cost)
             return LaunchBudgetDecision(True, (), decision.worst_case_cost, reservation_id=rid)
 
@@ -1096,14 +1110,21 @@ class TrialLedger:
         worst_case_cost: object,
         meter_probe: MeterProbe | None = None,
         stopper: ArmStopper | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> LaunchBudgetDecision:
-        decision = self.reserve(auth, provider=provider, worst_case_cost=worst_case_cost, meter_probe=meter_probe)
+        decision = self.reserve(
+            auth, provider=provider, worst_case_cost=worst_case_cost,
+            meter_probe=meter_probe, stop_requested=stop_requested,
+        )
         if not decision.allowed:
             return decision
         cost, rid = decision.worst_case_cost, decision.reservation_id
         refusal = self.snapshot().start_refusal
         if refusal:
             return LaunchBudgetDecision(False, refusal, cost, reservation_id=rid)
+        if operator_cancelled(stop_requested):
+            self.record_failed(rid, "OperatorCancelled")
+            return LaunchBudgetDecision(False, (StopReason.OPERATOR_CANCELLED.value,), cost, reservation_id=rid)
         try:
             arm_id = launcher.launch(provider, cost)
         except Exception as exc:

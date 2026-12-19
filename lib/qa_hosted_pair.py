@@ -41,7 +41,7 @@ from lib.redact import redact
 from lib.usage_readings import CLOCK_SKEW_SECONDS, LIVE, SOURCES, Reading, _number, used_fraction
 from scripts.qa_trial_preflight import (
     POLL_SECONDS, ArmDisposition, ArmObservation, CanaryAssessment, HostedArms, OperatorControl, PairLaunch,
-    _BoundLauncher, _canonical, _frozen_digest_matches, _isolated_ledger, _record_fields, _stop_requested, _watch,
+    _BoundLauncher, _canonical, _frozen_digest_matches, _isolated_ledger, _record_fields, _watch,
 )
 
 Collector = Callable[[Runner, str], Observations | None]
@@ -626,13 +626,10 @@ def _launch_prepared(
     timing = dict.fromkeys(NEON_PAIR.providers, "unknown")
     outcomes = dict.fromkeys(NEON_PAIR.providers, ("not_launched", ("pair-stopped",)))
     for provider in NEON_PAIR.providers:
-        if attempted and _stop_requested(operator):
-            outcomes[provider] = ("not_launched", (StopReason.OPERATOR_CANCELLED.value,))
-            break
         bound = _BoundLauncher(pair_arms, payload_json)
         decision = ledger.launch(
             auth, bound, provider=provider, worst_case_cost=budget.provider_caps[provider],
-            meter_probe=prepared.meter, stopper=pair_arms,
+            meter_probe=prepared.meter, stopper=pair_arms, stop_requested=lambda: operator.stop_requested(),
         )
         if bound.attempted:
             attempted.append(provider)

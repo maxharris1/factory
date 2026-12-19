@@ -35,6 +35,7 @@ from lib.qa_trial_limits import (
     TrialLedger,
     TrialTarget,
     check_launch_budget,
+    operator_cancelled,
     safe_summary,
     validate_preflight,
 )
@@ -299,13 +300,6 @@ def _stop_reasons(ledger: TrialLedger, reservation_id: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(reason.value for reason in (*own, *snap.failed_stop_reasons)))
 
 
-def _stop_requested(operator: OperatorControl) -> bool:
-    try:
-        return operator.stop_requested() is not False
-    except Exception:
-        return True
-
-
 def _watch(
     ledger: TrialLedger,
     arms: HostedArms,
@@ -319,13 +313,16 @@ def _watch(
     rid, arm_id = decision.reservation_id, decision.arm_id
     started = clock()
 
+    def stop_requested() -> bool:
+        return operator.stop_requested()
+
     def cancel(outcome: ArmOutcome, reasons: tuple[str, ...] = ()) -> tuple[ArmOutcome, tuple[str, ...]]:
         reason = StopReason.TIMEOUT_EXCEEDED if outcome == "timeout" else StopReason.OPERATOR_CANCELLED
         ledger.request_stop(reason, stopper=arms, trigger_reservation_id=rid)
         return outcome, reasons or (reason.value,)
 
     while True:
-        if _stop_requested(operator):
+        if operator_cancelled(stop_requested):
             return cancel("stopped")
         try:
             seen = arms.observe(provider, arm_id)
@@ -358,7 +355,7 @@ def _watch(
             reasons = _stop_reasons(ledger, rid)
             return ("timeout" if StopReason.TIMEOUT_EXCEEDED.value in reasons else "stopped"), reasons
         if state == "returned":
-            return cancel("stopped") if _stop_requested(operator) else ("returned", ())
+            return cancel("stopped") if operator_cancelled(stop_requested) else ("returned", ())
         if state != "running":
             return cancel(state)
         sleep(POLL_SECONDS)
@@ -403,13 +400,10 @@ def launch_pair(
         TRIAL_PROVIDERS, ("not_launched", ("pair-stopped",)),
     )
     for provider in TRIAL_PROVIDERS:
-        if attempted and _stop_requested(operator):
-            outcomes[provider] = ("not_launched", (StopReason.OPERATOR_CANCELLED.value,))
-            break
         bound = _BoundLauncher(launcher, payload_json)
         decision = ledger.launch(
             auth, bound, provider=provider, worst_case_cost=budget.provider_caps[provider],
-            meter_probe=meter_probe, stopper=launcher,
+            meter_probe=meter_probe, stopper=launcher, stop_requested=lambda: operator.stop_requested(),
         )
         if bound.attempted:
             attempted.append(provider)

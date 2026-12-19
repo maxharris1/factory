@@ -138,10 +138,14 @@ When `escalation_required` is `true`, confirm every started arm by hand in
 the provider's console. End any arm that is still running, then note the
 result beside the record.
 
-`SIGINT` or `SIGTERM` during the pair counts as an operator stop. The ledger
-stops each started arm and asks the provider to confirm. If the process dies
-before the record is written, treat the pair as escalated: check both
-consoles by hand.
+`SIGINT` or `SIGTERM` during the pair counts as an operator stop. Before
+either arm starts, including the first, the ledger checks for a stop around
+the final meter read and again before calling the launcher. A signal during
+that read leaves the arm `not_launched` with no reservation. See the
+[stop and accounting rules](qa-provider-trial.md#stop-and-report) for a
+signal that races with the launch. The ledger stops each started arm and
+asks the provider to confirm. If the process dies before it writes the
+record, treat the pair as escalated and check both consoles by hand.
 
 ## One pair per ledger
 
@@ -266,8 +270,10 @@ It then runs Claude and then Gemini on a ledger tagged
 - A Claude versus Cursor ledger cannot serve it, and Claude versus Cursor
   approvals cannot reserve on it. A second run on the same directory refuses
   as `ledger-used`.
-- Between arms, an operator stop leaves Gemini `not_launched` with
-  `operator_cancelled`. A meter that is no longer live leaves it
+- Before either launch, including Claude's, a stop or unreadable operator
+  control leaves that arm `not_launched` with `operator_cancelled`. Both arms
+  follow the [same checks](#escalation-and-interruption) around metering
+  and launch. A meter that is no longer live leaves the arm
   `not_launched` with `preflight-not-allowed`.
 - Gemini's launch re-checks the teardown proof. If a slow Claude launch let
   the proof go stale, Gemini's reservation stays charged, its runner is never

@@ -126,6 +126,19 @@ outage, launch error, failed boot or doctor, loss of parity, false pass,
 unsupported finding, missing or refused evidence or any audit gap. If
 isolation, blinding or redaction fails, cancel both arms immediately.
 
+For each arm, including the first, the ledger checks the operator control
+before metering, after the final meter read just before it writes the
+reservation, and immediately before calling the launcher. Only an explicit
+`False` clears the check. A stop or an unreadable control leaves the arm
+`not_launched`. A stop observed before the write costs no attempt. Once
+written, the reservation consumes the attempt and its full worst-case cost
+even if the ledger marks it failed and skips the call.
+
+The final check and the launcher call cannot be atomic. A stop arriving
+after that check can still race with the call. Once the launcher returns an
+arm ID, the monitor checks for cancellation before its first poll and
+requests shutdown if needed.
+
 On any stop, prevent further launches, cancel outstanding trial work and
 confirm both arms have stopped. Escalate unconfirmed shutdown to the host
 operator. Leave the canary disabled. Keep raw logs, identifiers, host details,

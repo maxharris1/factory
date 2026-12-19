@@ -13,9 +13,10 @@ from unittest.mock import Mock, call, patch
 import pytest
 
 from lib import qa_trial_readiness as readiness
-from lib.qa_trial_limits import MAX_RESULT_BYTES, MeterObservation, MeterProbe, TrialLedger
+from lib.qa_trial_limits import MAX_RESULT_BYTES, MeterObservation, MeterProbe, ReservationStatus, TrialLedger
 from lib.redact import redact
 from scripts import qa_trial_preflight as preflight
+from tests.test_qa_trial_limits import FakeLauncher
 from tests.test_qa_trial_readiness import AUTHORITY_FIELDS, CLAUDE, CURSOR, FIXTURE_NOW, PROVIDERS, live_receipt
 
 
@@ -487,10 +488,18 @@ def _remaining_authority(evidence, ledger_dir):
     return {p: ledger.reserve(auth, provider=p, worst_case_cost=1).reasons for p in PROVIDERS}
 
 
+def _stop_on_launch(launch_args, target, answer=True):
+    def launch(provider, cost, payload):
+        if provider == target:
+            launch_args["operator"].stop_requested.side_effect = [answer]
+        return f"private-arm-{provider}"
+
+    launch_args["launcher"].launch.side_effect = launch
+
+
 def _stop_during_second_arm(launch_args):
-    arms = launch_args["launcher"]
-    launch_args["operator"].stop_requested.side_effect = lambda: arms.launch.call_count == 2
-    arms.script[CURSOR] = itertools.repeat(RUNNING)
+    _stop_on_launch(launch_args, CURSOR)
+    launch_args["launcher"].script[CURSOR] = itertools.repeat(RUNNING)
 
 
 def _scripted(observations):
@@ -694,59 +703,140 @@ def test_unconfirmed_stop_escalates(evidence, env, launch_args, confirm):
     assert arms.launch.call_count == 2
 
 
-@pytest.mark.parametrize("operator", [RuntimeError("private-operator"), None])
-def test_unreadable_operator_decision_stops_the_arm(evidence, env, launch_args, operator):
+@pytest.mark.parametrize("answer", [True, None, RuntimeError("private-operator")], ids=["set", "unknown", "raises"])
+def test_operator_stop_before_first_arm_launches_nothing(evidence, env, launch_args, answer):
     prepared = _prepare(evidence, env, launch_args)
-    launch_args["operator"].stop_requested.side_effect = operator
-    launch_args["operator"].stop_requested.return_value = None
+    launch_args["operator"].stop_requested.side_effect = [answer]
     result = preflight.launch_pair(prepared, evidence, **launch_args)
-    assert result.dispositions[CLAUDE] == preflight.ArmDisposition("stopped", ("operator_cancelled",), True)
+    assert result.attempted == ()
+    assert result.dispositions == {
+        CLAUDE: preflight.ArmDisposition("not_launched", ("operator_cancelled",)),
+        CURSOR: preflight.ArmDisposition("not_launched", ("pair-stopped",)),
+    }
+    snapshot = TrialLedger(launch_args["ledger_dir"]).snapshot()
+    assert not snapshot.reservations and snapshot.total_attempts == 0
+    assert result.ledger["stop_reasons"] == ["operator_cancelled"]
+    launch_args["launcher"].launch.assert_not_called()
+    launch_args["meter_probe"].observe.assert_not_called()
+
+
+@pytest.mark.parametrize("target", PROVIDERS)
+def test_stop_latched_during_meter_read_adds_no_reservation(evidence, env, launch_args, target):
+    prepared = _prepare(evidence, env, launch_args)
+    probes = iter(PROVIDERS)
+
+    def observe():
+        if next(probes) == target:
+            launch_args["operator"].stop_requested.return_value = True
+        return MeterObservation(True, True)
+
+    launch_args["meter_probe"].observe.side_effect = observe
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    prior = PROVIDERS[:PROVIDERS.index(target)]
+    assert result.attempted == prior
+    assert [c.args[0] for c in launch_args["launcher"].launch.call_args_list] == list(prior)
+    assert result.dispositions[target] == preflight.ArmDisposition("not_launched", ("operator_cancelled",))
+    snapshot = TrialLedger(launch_args["ledger_dir"]).snapshot()
+    assert [r.provider for r in snapshot.reservations.values()] == list(prior)
+    assert snapshot.total_reserved == len(prior)
+    if prior:
+        assert result.dispositions[CLAUDE] == preflight.ArmDisposition("returned", (), True)
+
+
+@pytest.mark.parametrize("answer", [True, None, RuntimeError()], ids=["set", "unknown", "raises"])
+def test_stop_at_handoff_never_calls_launcher(evidence, launch_args, answer):
+    operator = launch_args["operator"]
+
+    class StopAfterReservation(TrialLedger):
+        def snapshot(self):
+            snapshot = super().snapshot()
+            operator.stop_requested.side_effect = [answer]
+            return snapshot
+
+    ledger = StopAfterReservation(launch_args["ledger_dir"])
+    _, auth, _, _ = preflight._load_evidence(evidence)
+    launcher = FakeLauncher()
+    decision = ledger.launch(auth, launcher, provider=CLAUDE, worst_case_cost=1, stop_requested=operator.stop_requested)
+    assert not decision.allowed and decision.reasons == ("operator_cancelled",)
+    snapshot = TrialLedger(launch_args["ledger_dir"]).snapshot()
+    assert snapshot.reservations[decision.reservation_id].status is ReservationStatus.FAILED
+    assert snapshot.total_reserved == snapshot.total_attempts == 1
+    assert not snapshot.outstanding
+    replay = ledger.launch(auth, launcher, provider=CLAUDE, worst_case_cost=1)
+    assert not replay.allowed and "provider-limit-reached" in replay.reasons
+    assert not launcher.calls
+
+
+@pytest.mark.parametrize("answer,confirmed", [(True, True), (True, False), (None, True), (RuntimeError(), True)])
+def test_operator_stop_after_claude_launch(evidence, env, launch_args, answer, confirmed):
+    prepared = _prepare(evidence, env, launch_args)
+    _stop_on_launch(launch_args, CLAUDE, answer)
+    arms = launch_args["launcher"]
+    arms.confirm_stopped.return_value = confirmed
+    result = preflight.launch_pair(prepared, evidence, **launch_args)
+    assert result.attempted == (CLAUDE,)
+    assert result.dispositions[CLAUDE] == preflight.ArmDisposition("stopped", ("operator_cancelled",), confirmed)
     assert result.dispositions[CURSOR].outcome == "not_launched"
-    assert launch_args["launcher"].launch.call_count == 1
+    assert result.ledger["attempts"][CLAUDE] == "1/1"
+    assert result.ledger["spend"]["reserved_worst_case"] == {CLAUDE: "1", CURSOR: "0", "total": "1"}
+    assert result.ledger["escalation_required"] is not confirmed
+    assert result.ledger["unconfirmed_stop_count"] == int(not confirmed)
+    arms.request_stop.assert_called_once()
+    assert preflight.launch_pair(prepared, evidence, **launch_args).dispositions[CLAUDE].reasons == ("trial-stopped",)
+    arms.launch.assert_called_once()
 
 
-def _stop_with_final_return(provider):
-    def inject(launch_args):
-        arms, operator = launch_args["launcher"], launch_args["operator"]
+def stop_after_return(monkeypatch, module, stop):
+    watch = module._watch
 
-        def observe(_provider, arm_id):
-            if _provider == provider:
-                operator.stop_requested.return_value = True
-            return RETURNED
+    def watch_then_stop(*args, **kwargs):
+        result = watch(*args, **kwargs)
+        stop.return_value = True
+        return result
 
-        arms.observe = observe
-    return inject
+    monkeypatch.setattr(module, "_watch", watch_then_stop)
 
 
-@pytest.mark.parametrize(("inject", "claude", "cursor", "launches"), [
+@pytest.mark.parametrize(("on_return", "claude", "cursor", "launches"), [
     pytest.param(
-        _stop_with_final_return(CURSOR),
+        CURSOR,
         preflight.ArmDisposition("returned", (), stop_confirmed=True),
         preflight.ArmDisposition("stopped", ("operator_cancelled",), stop_confirmed=True),
         2, id="stop-read-with-second-arm-return",
     ),
     pytest.param(
-        _stop_with_final_return(CLAUDE),
+        CLAUDE,
         preflight.ArmDisposition("stopped", ("operator_cancelled",), stop_confirmed=True),
         preflight.ArmDisposition("not_launched", ("pair-stopped",)),
         1, id="stop-read-with-first-arm-return",
     ),
     pytest.param(
-        lambda launch_args: setattr(launch_args["operator"].stop_requested, "side_effect", [False, False, True]),
+        None,
         preflight.ArmDisposition("returned", (), stop_confirmed=True),
         preflight.ArmDisposition("not_launched", ("operator_cancelled",)),
         1, id="stop-between-arms",
     ),
 ])
 def test_operator_stop_is_read_before_a_return_or_next_launch(
-    evidence, env, launch_args, inject, claude, cursor, launches,
+    evidence, env, launch_args, monkeypatch, on_return, claude, cursor, launches,
 ):
     prepared = _prepare(evidence, env, launch_args)
-    inject(launch_args)
     arms = launch_args["launcher"]
+    stop = launch_args["operator"].stop_requested
+
+    def observe(provider, arm_id):
+        if provider == on_return:
+            stop.return_value = True
+        return RETURNED
+
+    if on_return is None:
+        stop_after_return(monkeypatch, preflight, stop)
+    else:
+        arms.observe = observe
     result = preflight.launch_pair(prepared, evidence, **launch_args)
     assert result.dispositions == {CLAUDE: claude, CURSOR: cursor}
     assert arms.launch.call_count == launches
+    assert launch_args["meter_probe"].observe.call_count == launches
     started = {p for p, d in result.dispositions.items() if d.stop_confirmed is not None}
     assert {c.args[1] for c in arms.request_stop.call_args_list} == started
     assert {c.args[1] for c in arms.confirm_stopped.call_args_list} == started

@@ -16,6 +16,7 @@ from dataclasses import asdict, fields as dataclass_fields, replace
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -58,7 +59,7 @@ from tests.test_qa_gemini_trial import (
 )
 from tests.test_qa_observations import _qa
 from tests.test_qa_trial_limits import FakeLauncher, good_auth
-from tests.test_qa_trial_preflight import AUDIT_WRAPPER, _snapshot
+from tests.test_qa_trial_preflight import AUDIT_WRAPPER, _snapshot, stop_after_return
 from tests.test_qa_trial_preflight import env as trial_env, evidence as trial_evidence  # noqa: F401
 from tests.test_qa_trial_preflight import sandbox as trial_sandbox  # noqa: F401
 from tests.test_qa_trial_profiles import CLAUDE_MODELS_REPLY, CURSOR_MODELS_REPLY, PINS, _cursor_runner
@@ -877,6 +878,14 @@ def _sigint(case):
     os.kill(os.getpid(), signal.SIGINT)
 
 
+def _interrupt_claude_poll(case):
+    def poll(index):
+        _sigint(case)
+        return b""
+
+    case["cli"].chunks = SimpleNamespace(pop=poll)
+
+
 def _crash(*args, **kwargs):
     raise _Crash
 
@@ -923,6 +932,7 @@ def test_local_transports_receive_identical_blind_work(tmp_path, request, monkey
 INTERRUPTIONS = {
     "sigint-first-arm": dict(read=_at_claude_read(2, _sigint)),
     "sigint-between-arms": dict(read=_at_claude_read(3, _sigint)),
+    "sigint-during-claude-work": dict(setup=_interrupt_claude_poll),
     "crash-after-launch": dict(read=_at_claude_read(3, _crash)),
     "crash-before-launch": dict(setup=_crash_claude_launch),
 }
@@ -933,11 +943,21 @@ def test_one_launch_per_arm_across_interruption(tmp_path, request, interruption)
     case = _launch_local(tmp_path, request, runs=2, **INTERRUPTIONS[interruption])
     posts, launches = case["launch_counts"][-1]
     assert posts <= 1 and launches <= 1
+    if interruption == "sigint-during-claude-work":
+        data = _record(tmp_path)
+        assert (posts, launches) == (0, 1)
+        assert data["stages"] == {CLAUDE: ["reserved", "launched", "stopped"], CURSOR: ["not_launched"]}
+        assert data["shutdown"]["stop_confirmed"][CLAUDE] is True
+        _assert_no_further_start(case)
+        return
     if interruption.startswith("sigint"):
         interrupted = CLAUDE if interruption == "sigint-first-arm" else CURSOR
         data = _record(tmp_path)
-        assert data["stages"][interrupted] == ["reserved", "launched", "stopped"]
-        assert data["shutdown"]["stop_confirmed"][interrupted] is True
+        assert (posts, launches) == ((0, 0) if interrupted == CLAUDE else (0, 1))
+        assert data["stages"][interrupted] == ["not_launched"]
+        assert data["reasons"][interrupted] == ["operator_cancelled"]
+        assert data["shutdown"]["stop_confirmed"][interrupted] is None
+        assert TrialLedger(tmp_path / "ledger").snapshot().total_attempts == launches
         _assert_no_further_start(case)
         return
     assert case["runs"][0][0] == "crash"
@@ -2095,14 +2115,86 @@ def _live_neon(case):
         observations=observations, attempt=ATTEMPT))
 
 
-def _launch_neon(case, stops=(), **kwargs):
-    answers = iter(stops)
-    operator = SimpleNamespace(stop_requested=lambda: next(answers, False))
+def _launch_neon(case, stop_requested=lambda: False, **kwargs):
+    operator = SimpleNamespace(stop_requested=stop_requested)
     return case.run(launch_neon_pair, operator=operator, monotonic=lambda: 0.0, sleep=lambda seconds: None, **kwargs)
 
 
 def _ledger_lines(case):
     return [json.loads(line) for line in (case.ledger_dir / "trial-ledger.jsonl").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("answer", [True, None, RuntimeError("private-operator")], ids=["set", "unknown", "raises"])
+def test_neon_operator_stop_before_claude_launches_nothing(neon_prepare, answer):
+    case = neon_prepare
+    _live_neon(case)
+    launch, record = _launch_neon(case, Mock(side_effect=[answer]))
+    assert launch.attempted == ()
+    assert not case.local.cli.launches and not case.launches and not case.starts
+    assert record.stages == dict.fromkeys(NEON_PAIR.providers, ["not_launched"])
+    assert record.reasons[CLAUDE] == ("operator_cancelled",)
+    assert record.shutdown["stop_confirmed"] == dict.fromkeys(NEON_PAIR.providers)
+    assert launch.ledger["stop_reasons"] == ["operator_cancelled"]
+    snapshot = TrialLedger(case.ledger_dir, pair=NEON_PAIR).snapshot()
+    assert not snapshot.reservations and snapshot.total_attempts == 0
+    assert [p for kind, p in case.events if kind == "read"] == list(NEON_PAIR.providers)
+
+
+@pytest.mark.parametrize("target", NEON_PAIR.providers)
+def test_neon_stop_latched_during_meter_read(neon_prepare, target):
+    case = neon_prepare
+    _live_neon(case)
+    stop = Mock(return_value=False)
+    read = case.readers[GEMINI]
+    probes = iter([None, *NEON_PAIR.providers])
+
+    def meter():
+        if next(probes) == target:
+            stop.return_value = True
+        return read()
+
+    case.readers[GEMINI] = meter
+    launch, record = _launch_neon(case, stop)
+    prior = NEON_PAIR.providers[:NEON_PAIR.providers.index(target)]
+    assert launch.attempted == prior
+    assert not case.launches and not case.starts and len(case.local.cli.launches) == len(prior)
+    assert record.stages[target] == ["not_launched"]
+    assert record.reasons[target] == ("operator_cancelled",)
+    snapshot = TrialLedger(case.ledger_dir, pair=NEON_PAIR).snapshot()
+    assert [r.provider for r in snapshot.reservations.values()] == list(prior)
+    if prior:
+        assert record.stages[CLAUDE] == ["reserved", "launched", "returned"]
+        assert snapshot.total_reserved == Decimal(NEON_CAPS[CLAUDE])
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_neon_operator_stop_after_claude_launch(neon_prepare, confirmed):
+    case = neon_prepare
+    _live_neon(case)
+    stop = Mock(return_value=False)
+    runner = case.arms[CLAUDE].runner
+    launch_claude = runner.launch
+
+    def launch_then_stop(lane):
+        launched = launch_claude(lane)
+        stop.return_value = True
+        return launched
+
+    case.monkeypatch.setattr(runner, "launch", launch_then_stop)
+    case.local.cli.stop_error = not confirmed
+    launch, record = _launch_neon(case, stop)
+    assert launch.attempted == (CLAUDE,)
+    assert record.stages == {CLAUDE: ["reserved", "launched", "stopped"], GEMINI: ["not_launched"]}
+    assert record.shutdown["stop_confirmed"][CLAUDE] is confirmed
+    assert record.shutdown["escalation_required"] is not confirmed
+    assert record.shutdown["unconfirmed_stop_count"] == int(not confirmed)
+    assert launch.ledger["attempts"][CLAUDE] == "1/1"
+    assert record.spend["reserved_worst_case"] == {CLAUDE: "0.75", GEMINI: "0", "total": "0.75"}
+    assert any("-p" in call for call in case.local.cli.calls)
+    assert TrialLedger(case.ledger_dir, pair=NEON_PAIR).snapshot().start_refusal == ("trial-stopped",)
+    with pytest.raises(NeonRefusal, match="ledger-used"):
+        _launch_neon(case)
+    assert len(case.local.cli.launches) == 1 and not case.launches and not case.starts
 
 
 def test_neon_pair_launch_writes_pair_tagged_record(neon_prepare):
@@ -2200,26 +2292,31 @@ def _tracking_readers(case, now, *, stale_gemini=False, advance_to=None, step=0)
 
 
 STOPS_BETWEEN_ARMS = {
-    "meter-stale-after-claude": (dict(stale_gemini=True), (), ["not_launched"], ("preflight-not-allowed",)),
-    "operator-stop-after-claude": ({}, (False, False, True), ["not_launched"], ("operator_cancelled",)),
-    "proof-stale-at-boundary": (dict(advance_to=FIXTURE_NOW + DEFAULT_MAX_AGE_SECONDS), (),
+    "meter-stale-after-claude": (dict(stale_gemini=True), ["not_launched"], ("preflight-not-allowed",)),
+    "operator-stop-after-claude": ({}, ["not_launched"], ("operator_cancelled",)),
+    "proof-stale-at-boundary": (dict(advance_to=FIXTURE_NOW + DEFAULT_MAX_AGE_SECONDS),
                                 ["reserved", "failed_start"], ("launch-failed",)),
     "proof-stale-one-second-past-window": (
         dict(age=LAUNCH_FRESH - 2, step=1, advance_to=FIXTURE_NOW + 2 + MAX_ARM_TIMEOUT_SECONDS + POLL_SECONDS + 1),
-        (), ["reserved", "failed_start"], ("launch-failed",)),
+        ["reserved", "failed_start"], ("launch-failed",)),
 }
 
 
 @pytest.mark.parametrize("variant", STOPS_BETWEEN_ARMS)
 def test_neon_pair_stops_between_arms(neon_prepare, variant):
-    readers, stops, gemini_stages, gemini_reasons = STOPS_BETWEEN_ARMS[variant]
+    readers, gemini_stages, gemini_reasons = STOPS_BETWEEN_ARMS[variant]
     readers = dict(readers)
     case = neon_prepare
     _live_neon(case)
     case.evidence["teardown"]["recorded_at"] = FIXTURE_NOW - readers.pop("age", 60)
     now = [FIXTURE_NOW]
     _tracking_readers(case, now, **readers)
-    launch, record = _launch_neon(case, stops, clock=lambda: now[0])
+    stop = Mock(return_value=False)
+    if variant == "operator-stop-after-claude":
+        stop_after_return(case.monkeypatch, qa_hosted_pair, stop)
+    launch, record = _launch_neon(case, stop, clock=lambda: now[0])
+    if variant == "operator-stop-after-claude":
+        assert [p for kind, p in case.events if kind == "read"] == list(NEON_PAIR.providers) * 2
     assert case.launches == [] and len(case.local.cli.launches) == 1
     assert list(record.stages) == list(NEON_PAIR.providers)
     assert record.stages == {CLAUDE: ["reserved", "launched", "returned"], GEMINI: gemini_stages}
