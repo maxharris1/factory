@@ -17,7 +17,10 @@ from lib.qa_trial_readiness import DEFAULT_MAX_AGE_SECONDS
 from scripts import qa_matched_browser as browser
 
 MAX_RANKS = 16
-PREFLIGHT = {"account", "head", "ranking", "snapshot"}
+TRANSPORTS = ("automation", "direct-cli")
+CLI_FIELDS = {"remote_stop_attended", "api_key_override", "substitution_blocked", "cloud_eligible"}
+CHECKOUT_FIELDS = {"head", "branch", "detached", "published", "remote_head", "dirty", "untracked"}
+PREFLIGHT = {"account", "head", "ranking", "snapshot", "transport", "cli", "checkout"}
 AUDIT = PREFLIGHT | {"run", "serving", "billing", "browser", "retained", "production"}
 
 
@@ -25,6 +28,7 @@ AUDIT = PREFLIGHT | {"run", "serving", "billing", "browser", "retained", "produc
 class Selection:
     category: str
     model: str | None = None
+    transport: str = "automation"
 
 
 def _hex(value: object, length: int) -> bool:
@@ -40,40 +44,100 @@ def _grok_pin(name: str) -> bool:
                 and not {"auto", "default", "latest", "unknown"}.intersection(re.split("[._-]", name)))
 
 
+def _transport(packet: dict) -> str | None:
+    if "transport" not in packet:
+        return "automation"
+    value = packet["transport"]
+    return value if isinstance(value, str) and value in TRANSPORTS else None
+
+
+def _branch(name: object) -> bool:
+    return (isinstance(name, str) and 0 < len(name) <= 128
+            and name != "HEAD" and name.lower() != "unknown"
+            and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", name))
+            and "//" not in name and ".." not in name
+            and not name.endswith(("/", ".", ".lock"))
+            and not any(part.startswith(".") or part.endswith(".lock") for part in name.split("/")))
+
+
+def _direct_cli_issue(cli: object) -> str | None:
+    if not isinstance(cli, dict) or set(cli) - CLI_FIELDS:
+        return "invalid-input"
+    if cli.get("api_key_override") is not False:
+        return "api-key-override"
+    if cli.get("substitution_blocked") is not True:
+        return "substitution-risk"
+    if cli.get("cloud_eligible") is not True:
+        return "cloud-ineligible"
+    if cli.get("remote_stop_attended") is not True:
+        return "stop-unattended"
+    return None
+
+
+def _checkout_issue(checkout: object, head: str) -> str | None:
+    if not isinstance(checkout, dict):
+        return "checkout-unsafe"
+    if set(checkout) - CHECKOUT_FIELDS:
+        return "invalid-input"
+    if not (
+        _hex(checkout.get("head"), 40) and checkout["head"] == head
+        and _hex(checkout.get("remote_head"), 40) and checkout["remote_head"] == head
+        and _branch(checkout.get("branch"))
+        and checkout.get("detached") is False and checkout.get("published") is True
+        and checkout.get("dirty") is False and checkout.get("untracked") is False
+    ):
+        return "checkout-unsafe"
+    return None
+
+
 def select(packet: dict, now: int) -> Selection:
-    if set(packet) - AUDIT:
+    if not isinstance(packet, dict) or set(packet) - AUDIT:
         return Selection("invalid-input")
-    account, ranking, snapshot = packet.get("account"), packet.get("ranking"), packet.get("snapshot")
-    if not (_hex(account, 16) and _hex(packet.get("head"), 40) and isinstance(snapshot, dict)
+    transport = _transport(packet)
+    if transport is None:
+        return Selection("invalid-input")
+    if transport == "automation" and ({"cli", "checkout"} & packet.keys()):
+        return Selection("invalid-input")
+    account, head, ranking, snapshot = (
+        packet.get("account"), packet.get("head"), packet.get("ranking"), packet.get("snapshot")
+    )
+    if not (_hex(account, 16) and _hex(head, 40) and isinstance(snapshot, dict)
             and isinstance(ranking, list) and 1 <= len(ranking) <= MAX_RANKS
             and all(isinstance(name, str) and 0 < len(name) <= 128 for name in ranking)
             and len(set(ranking)) == len(ranking)):
-        return Selection("invalid-input")
+        return Selection("invalid-input", transport=transport)
     if snapshot.get("account") != account or snapshot.get("personal") is not True:
-        return Selection("wrong-account")
+        return Selection("wrong-account", transport=transport)
     if not _fresh(snapshot.get("observed_at"), now):
-        return Selection("stale")
+        return Selection("stale", transport=transport)
     if snapshot.get("overage_blocked") is not True:
-        return Selection("spend-unprotected")
+        return Selection("spend-unprotected", transport=transport)
     if set(snapshot) != {"account", "observed_at", "personal", "overage_blocked", "options"}:
-        return Selection("invalid-input")
+        return Selection("invalid-input", transport=transport)
     options = snapshot["options"]
     if not isinstance(options, list):
-        return Selection("invalid-input")
+        return Selection("invalid-input", transport=transport)
     by_name = {}
     for option in options:
         if not isinstance(option, dict) or set(option) != {"model", "kind", "available", "included"}:
-            return Selection("invalid-input")
+            return Selection("invalid-input", transport=transport)
         name = option["model"]
         if not isinstance(name, str) or name in by_name:
-            return Selection("invalid-input")
+            return Selection("invalid-input", transport=transport)
         by_name[name] = option
+    if transport == "direct-cli":
+        cli_issue = _direct_cli_issue(packet.get("cli"))
+        if cli_issue is not None:
+            return Selection(cli_issue, transport=transport)
+        checkout_issue = _checkout_issue(packet.get("checkout"), head)
+        if checkout_issue is not None:
+            return Selection(checkout_issue, transport=transport)
     for rank, name in enumerate(ranking, 1):
         row = by_name.get(name, {})
         if (_grok_pin(name) and row.get("kind") == profiles.PIN
                 and row.get("available") is True and row.get("included") is True):
-            return Selection(f"rank-{rank}", name)
-    return Selection("no-eligible-model")
+            return Selection(f"rank-{rank}", name, transport)
+    return Selection("no-eligible-model", transport=transport)
 
 
 def _matched_control(summary: object) -> bool:
@@ -217,7 +281,10 @@ def main() -> int:
         packet = None
     if isinstance(packet, dict) and sys.argv[1:] == ["select"] and set(packet) <= PREFLIGHT:
         selection = select(packet, int(time.time()))
-        print(json.dumps({"selection": selection.category}))
+        output = {"selection": selection.category}
+        if selection.transport == "direct-cli":
+            output.update({"transport": "direct-cli", "phase": "preflight"})
+        print(json.dumps(output, sort_keys=True))
         return 0 if selection.model is not None else 2
     if isinstance(packet, dict) and sys.argv[1:] == ["audit"]:
         report = audit(packet, int(time.time()))
