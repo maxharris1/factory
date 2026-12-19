@@ -3,8 +3,9 @@ from dataclasses import replace
 
 import pytest
 
+from lib.evidence.receipt import EvidenceReceipt, Verification
 from lib.initiative_acceptance import intent_revision
-from lib.initiative_findings import Assessment, DeferredFinding, Exposure, FindingSource, assess
+from lib.initiative_findings import Assessment, DeferredFinding, Exposure, FindingSource, Observation, Recheck, assess
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
 
 RENDER = ProofMethod("deadline-render", "Render format_deadline(None) and check it shows no due date.")
@@ -52,16 +53,42 @@ def exposure(initiative, event_id, change, head, *, source=SOURCE):
     return Exposure(event_id, PROJECT, initiative.id, intent_revision(initiative), source, change, head)
 
 
+@pytest.fixture
+def linked(initiative):
+    return exposure(initiative, "event-1", "issue-303", HEAD_B)
+
+
+@pytest.fixture
+def recheck(linked):
+    receipt = EvidenceReceipt(
+        issue_key="deadlines@acceptance",
+        intent_revision=linked.intent_revision,
+        requirement_id="req-" + "0" * 12,
+        tested_head=linked.head,
+        claim="Render an empty deadline.",
+        observation="No due date shown.",
+        environment="local",
+        kind="test-result",
+        object_key="evidence/render.txt",
+        sha256="0" * 64,
+        expires_at=None,
+    )
+    return Recheck(**vars(linked), verification=Verification("verified", receipt=receipt), passed=True)
+
+
 def test_unused_helper_finding_binds_source_project_intent_owner_counterexample_and_outcome(initiative):
     (result,) = assess(initiative, PROJECT, [finding(initiative)], [])
 
     assert result.status == "deferred"
     assert result.recheck_heads == ()
     assert result.to_record() == {
+        "counted": [],
         "counterexample": COUNTEREXAMPLE,
         "exposures": [],
         "initiative_id": "deadlines",
         "intent_revision": intent_revision(initiative),
+        "missing": [],
+        "observations": [],
         "outcome": {"id": "deadline", "text": "A task without a deadline shows no due date."},
         "owner_id": "formatter",
         "project_id": PROJECT,
@@ -130,17 +157,177 @@ def test_exposure_must_name_the_finding_exactly(initiative, source):
 @pytest.mark.parametrize(
     ("changes", "field"),
     [
-        ({"outcome_id": "missing"}, "outcome_id"),
-        ({"proof_id": "deadline-sort"}, "proof_id"),
-        ({"owner_id": "list"}, "owner_id"),
         ({"initiative_id": "other"}, "initiative_id"),
         ({"project_id": "other-app"}, "project_id"),
-        ({"intent_revision": "0" * 16}, "intent_revision"),
     ],
 )
 def test_unbindable_finding_is_rejected(initiative, changes, field):
     with pytest.raises(ValueError, match=field):
         assess(initiative, PROJECT, [finding(initiative, **changes)], [])
+
+
+@pytest.mark.parametrize(
+    ("changes", "missing"),
+    [
+        ({"outcome_id": "missing"}, ("outcome_id",)),
+        ({"proof_id": "deadline-sort"}, ("proof_id",)),
+        ({"owner_id": "list"}, ("owner_id",)),
+        ({"intent_revision": ""}, ("intent_revision",)),
+        ({"intent_revision": "0" * 16}, ("intent_revision",)),
+        ({"proof_id": "", "owner_id": "", "intent_revision": ""}, ("proof_id", "owner_id", "intent_revision")),
+    ],
+)
+def test_missing_mapping_or_revision_is_unresolved(initiative, changes, missing):
+    (result,) = assess(initiative, PROJECT, [finding(initiative, **changes)], [])
+
+    assert result.status == "unresolved"
+    assert result.missing == missing
+    record = result.to_record()
+    assert record["missing"] == list(missing)
+    assert (record["outcome"] is None) == ("outcome_id" in missing)
+    assert (record["proof"] is None) == bool({"outcome_id", "proof_id"}.intersection(missing))
+
+
+def test_divergent_exposure_replay_never_triggers_a_recheck(initiative):
+    first = exposure(initiative, "e-1", "issue-303", HEAD_B)
+    second = replace(first, head=HEAD_C)
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], [first, second, first])
+
+    assert result.status == "unresolved"
+    assert result.missing == ("replay",)
+    assert result.exposures == ()
+    assert result.to_record()["observations"] == [{"event_id": "e-1", "reason": "divergent-replay"}] * 2
+
+
+@pytest.mark.parametrize(
+    ("status", "issuer", "reason"),
+    [
+        ("absent", None, "unverified"),
+        ("verified", None, "unverified"),
+        ("expired", "deadlines@acceptance", "unverified"),
+        ("verified", "issue-303", "not-independent"),
+        ("verified", "issue-101", "not-independent"),
+    ],
+)
+def test_missing_independent_evidence_is_unresolved(initiative, linked, recheck, status, issuer, reason):
+    receipt = replace(recheck.verification.receipt, issue_key=issuer) if issuer else None
+    check = replace(recheck, verification=Verification(status, receipt=receipt))
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked], [check])
+
+    assert result.status == "unresolved"
+    assert result.missing == ("independent-evidence",)
+    assert result.observations == (Observation(check.event_id, reason),)
+    assert result.counted == ()
+
+
+@pytest.mark.parametrize(("change", "shared_head"), [("issue-999", False), ("issue-404", True)])
+def test_relabelled_recheck_rejects_consumer_receipt(initiative, linked, recheck, change, shared_head):
+    exposures = [linked]
+    if shared_head:
+        exposures.append(replace(linked, event_id="event-2", change=change))
+    receipt = replace(recheck.verification.receipt, issue_key=linked.change)
+    check = replace(recheck, event_id="r1", change=change, verification=Verification("verified", receipt=receipt))
+
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], exposures, [check])
+
+    assert result.status == "unresolved"
+    assert result.missing == ("independent-evidence",)
+    assert result.observations == (Observation("r1", "not-independent"),)
+    assert result.counted == ()
+
+
+def test_independent_receipt_counts_on_a_shared_head(initiative, linked, recheck):
+    second = replace(linked, event_id="event-2", change="issue-404")
+    check = replace(recheck, event_id="r1", change=second.change)
+
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked, second], [check])
+
+    assert result.counted == (check,)
+    assert result.observations == ()
+    assert result.missing == ()
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"project_id": "other"}, "other-project"),
+        ({"initiative_id": "other"}, "other-intent"),
+        ({"intent_revision": "0" * 16}, "stale-revision"),
+    ],
+)
+def test_same_number_finding_requires_current_provenance(initiative, linked, recheck, changes, reason):
+    found = finding(initiative)
+    (result,) = assess(initiative, PROJECT, [found], [replace(linked, **changes)])
+    assert result.status == "deferred"
+    assert result.exposures == ()
+    assert result.observations == (Observation(linked.event_id, reason),)
+
+    (result,) = assess(initiative, PROJECT, [found], [linked], [replace(recheck, **changes)])
+    assert result.counted == ()
+    assert result.observations == (Observation(recheck.event_id, reason),)
+    assert result.status == "unresolved"
+    assert result.missing == ("independent-evidence",)
+
+
+@pytest.mark.parametrize(
+    ("head", "receipt_changes", "reason"),
+    [
+        (HEAD_B, {"intent_revision": "0" * 16}, "stale-revision"),
+        (HEAD_B, {"tested_head": HEAD_C}, "wrong-head"),
+        (HEAD_C, {"tested_head": HEAD_C}, "wrong-head"),
+    ],
+)
+def test_receipt_must_match_revision_and_exposed_head(initiative, linked, recheck, head, receipt_changes, reason):
+    receipt = replace(recheck.verification.receipt, **receipt_changes)
+    check = replace(recheck, head=head, verification=Verification("verified", receipt=receipt))
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked], [check])
+    assert result.counted == ()
+    assert result.observations == (Observation(check.event_id, reason),)
+    assert result.status == "unresolved"
+    assert result.missing == ("independent-evidence",)
+
+
+def test_replayed_events_count_once(initiative, linked, recheck):
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked] * 3, [recheck] * 3)
+
+    assert result.status == "recheck-required"
+    assert result.exposures == (linked,)
+    assert result.recheck_heads == (HEAD_B,)
+    assert result.counted == (recheck,)
+    assert result.to_record()["counted"] == [recheck.event_id]
+    assert result.observations == ()
+
+
+def test_divergent_replay_is_unresolved_and_visible(initiative, linked, recheck):
+    checks = [recheck, replace(recheck, passed=False), recheck]
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked], checks)
+
+    assert result.status == "unresolved"
+    assert result.missing == ("replay",)
+    assert result.counted == ()
+    assert result.observations == (Observation(recheck.event_id, "divergent-replay"),) * 2
+
+
+def test_mixed_rechecks_are_scoped_and_order_independent(initiative, linked, recheck):
+    checks = [
+        replace(recheck, event_id="z", passed=False),
+        replace(recheck, event_id="b", project_id="other"),
+        replace(recheck, event_id="a", initiative_id="other"),
+        replace(recheck, event_id="unrelated", source=replace(SOURCE, finding_id="f-2")),
+        recheck,
+    ]
+    found = finding(initiative)
+    (result,) = assess(initiative, PROJECT, [found], [linked], checks)
+    (reverse,) = assess(initiative, PROJECT, [found], [linked], reversed(checks))
+
+    assert result == reverse
+    assert result.status == "recheck-required"
+    assert result.missing == ()
+    assert result.to_record()["counted"] == ["event-1", "z"]
+    assert result.to_record()["observations"] == [
+        {"event_id": "a", "reason": "other-intent"},
+        {"event_id": "b", "reason": "other-project"},
+    ]
 
 
 def test_same_finding_bound_twice_is_rejected(initiative):
