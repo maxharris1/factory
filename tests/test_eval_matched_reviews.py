@@ -1,11 +1,27 @@
 from __future__ import annotations
 
+import copy
 import dataclasses
+import json
 import random
 
 import pytest
 
-from lib.eval_matched_reviews import ArmReview, MatchedCase, MatchError, Work, pin
+from lib.eval_matched_reviews import (
+    NOT_A_DEFECT,
+    PACKET_KEYS,
+    ArmReview,
+    Manifest,
+    MatchedCase,
+    MatchError,
+    Work,
+    digest,
+    lock,
+    packets,
+    pin,
+    score,
+)
+from lib.review_disposition import MUST_BLOCK
 
 
 def _work(case_id: str) -> Work:
@@ -77,3 +93,88 @@ def test_pin_rejects_writer_overlap_calibration_reuse_and_changed_input() -> Non
     rejects("case-a: duplicate case", [*cases, cases[0]], reviews)
     rejects("case-b: fewer than two arms", cases, reviews[:3])
     rejects("case-b: fewer than two arms", cases, reviews[:2])
+
+
+def test_lock_holds_judge_blind_and_rejects_mismatched_inputs() -> None:
+    cases, reviews = _fixture()
+    reviews = _replace_review(reviews, 0, findings=("nit-case-a",))
+    manifest = pin(cases, reviews, calibration_ids=())
+    ledger, sent = packets(manifest, salt="salt-0")
+    assert packets(manifest, salt="salt-0") == (ledger, sent)
+
+    hidden = {"arm-1", "arm-2", "reviewer-x", "reviewer-y", "model-arm-1", "model-arm-2", "writer-q"}
+    hidden |= {"approve", "request_changes", "parent-case"}
+    keys = ("arm", "reviewer", "served_model", "verdict", "rounds", "merged", "writer", "case_id", "parent")
+    for packet in sent:
+        assert set(packet) == PACKET_KEYS
+        text = json.dumps(packet).casefold()
+        assert not [token for token in hidden if token in text]
+        assert not [key for key in keys if f'"{key}"' in text]
+    assert sorted(f["text"] for p in sent for f in p["findings"]) == ["finding-case-a", "finding-case-b", "nit-case-a"]
+
+    for leak in ("Reviewer-Y says fix this", "REQUEST_CHANGES: no test", "model-arm-2 flagged", "ask writer-q"):
+        leaky = pin(cases, _replace_review(reviews, 1, findings=(leak,)), calibration_ids=())
+        with pytest.raises(MatchError, match="case-a: packet reveals identity"):
+            packets(leaky, salt="salt-0")
+    with pytest.raises(MatchError, match="manifest changed"):
+        packets(Manifest(manifest.payload.replace(b"head-case-a", b"head-case-z"), manifest.digest), salt="salt-0")
+
+    by_case = {ledger["entries"][p["packet_id"]]["case_id"]: p for p in sent}
+    first, second = (f["finding_id"] for f in by_case["case-a"]["findings"])
+    ruled = {"rule": MUST_BLOCK, "reproduction": "pytest -k rename", "duplicate_of": None}
+    judgment = {
+        "packet_id": by_case["case-a"]["packet_id"],
+        "packet_digest": digest(by_case["case-a"]),
+        "judge": "judge-7",
+        "findings": {first: ruled, second: {"rule": NOT_A_DEFECT, "reproduction": "", "duplicate_of": first}},
+    }
+    ledger_digest = digest(ledger)
+    locked = lock(ledger, ledger_digest, [judgment])
+    result = score(manifest, locked.payload, locked.digest)
+    assert result["manifest_digest"] == manifest.digest and result["locked_digest"] == locked.digest
+    assert result["unjudged"] == ["case-b"]
+    rows = {(r["arm"], r["finding_index"]): r for r in result["rows"]}
+    assert set(rows) == {("arm-1", 0), ("arm-2", 0)}
+    assert {(r["case_id"], r["parent"]) for r in rows.values()} == {("case-a", "parent-case-a")}
+    original, duplicate = sorted(rows.values(), key=lambda r: r["duplicate_of"] is not None)
+    assert original["rule"] == MUST_BLOCK and original["reproduction"] == "pytest -k rename"
+    assert duplicate["rule"] == NOT_A_DEFECT
+    assert duplicate["duplicate_of"] == {"arm": original["arm"], "finding_index": original["finding_index"]}
+
+    def refused(match: str, *judgments: dict, ledger_: dict = ledger) -> None:
+        with pytest.raises(MatchError, match=match):
+            lock(ledger_, ledger_digest, list(judgments))
+
+    for judge in ("Reviewer-X", "served-model-arm-2", "writer-q.bot", "judge 7", ""):
+        refused("independent judge required", judgment | {"judge": judge})
+    refused("invalid judgment", judgment | {"verdict": "APPROVE"})
+    refused("invalid judgment", {k: v for k, v in judgment.items() if k != "judge"})
+    refused("invalid finding", judgment | {"findings": {first: ruled | {"model": "x"}, second: ruled}})
+    refused("findings do not match", judgment | {"findings": {first: ruled}})
+    refused("invalid finding", judgment | {"findings": {first: ruled | {"rule": "approve"}, second: ruled}})
+    refused("invalid finding", judgment | {"findings": {first: ruled | {"duplicate_of": first}, second: ruled}})
+    refused("invalid finding", judgment | {"findings": {first: ruled | {"reproduction": None}, second: ruled}})
+    refused("unknown or duplicate packet", judgment, judgment)
+    refused("unknown or duplicate packet", judgment | {"packet_id": "feed"})
+    refused("packet digest mismatch", judgment | {"packet_digest": digest(by_case["case-b"])})
+    refused("ledger changed", judgment, ledger_={**ledger, "salt": "salt-1"})
+
+    with pytest.raises(MatchError, match="judgment lock changed"):
+        score(manifest, locked.payload.replace(b"must-block", b"may-defer"), locked.digest)
+    swapped = copy.deepcopy(ledger)
+    entry = swapped["entries"][judgment["packet_id"]]["findings"]
+    entry[first], entry[second] = entry[second], entry[first]
+    relocked = lock(swapped, digest(swapped), [judgment])
+    with pytest.raises(MatchError, match="ledger or inputs changed"):
+        score(manifest, relocked.payload, relocked.digest)
+    edited = pin(cases, _replace_review(reviews, 1, findings=("finding-case-a-edited",)), calibration_ids=())
+    with pytest.raises(MatchError, match="ledger or inputs changed"):
+        score(edited, locked.payload, locked.digest)
+
+    with pytest.raises(MatchError, match="reviewer is the writer"):
+        pin(cases, _replace_review(reviews, 2, reviewer="Writer-Q"), calibration_ids=())
+    with pytest.raises(MatchError, match="reused calibration"):
+        pin(cases, reviews, calibration_ids={"case-a"})
+    with pytest.raises(MatchError, match="changed input"):
+        moved = dataclasses.replace(reviews[2].work, head="head-other")
+        pin(cases, _replace_review(reviews, 2, work=moved), calibration_ids=())

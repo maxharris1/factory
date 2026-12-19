@@ -1,9 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
+
+from lib.review_disposition import MAY_DEFER, MUST_BLOCK
+
+NOT_A_DEFECT = "not-a-defect"
+JUDGMENT_RULES = frozenset({MUST_BLOCK, MAY_DEFER, NOT_A_DEFECT})
+PACKET_KEYS = frozenset({"packet_id", "project", "intent", "base", "head", "evidence", "findings"})
+_JUDGMENT_KEYS = frozenset({"packet_id", "packet_digest", "judge", "findings"})
+_RULING_KEYS = frozenset({"rule", "reproduction", "duplicate_of"})
+_JUDGE = re.compile(r"[a-zA-Z0-9._-]+")
 
 
 class MatchError(ValueError):
@@ -46,12 +57,22 @@ class Manifest:
     digest: str
 
 
+@dataclass(frozen=True)
+class Locked:
+    payload: bytes
+    digest: str
+
+
 def _identity(name: str) -> str:
     return name.strip().casefold()
 
 
 def _canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def digest(value: object) -> str:
+    return hashlib.sha256(_canonical(value)).hexdigest()
 
 
 def pin(cases: Iterable[MatchedCase], reviews: Iterable[ArmReview], *, calibration_ids: Iterable[str]) -> Manifest:
@@ -98,3 +119,159 @@ def pin(cases: Iterable[MatchedCase], reviews: Iterable[ArmReview], *, calibrati
         }
     )
     return Manifest(payload=payload, digest=hashlib.sha256(payload).hexdigest())
+
+
+def _token(salt: str, *parts: str) -> str:
+    return hmac.new(salt.encode(), "\x1f".join(parts).encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def _cases(manifest: Manifest) -> list[dict]:
+    if hashlib.sha256(manifest.payload).hexdigest() != manifest.digest:
+        raise MatchError("manifest changed")
+    return json.loads(manifest.payload)["cases"]
+
+
+def packets(manifest: Manifest, *, salt: str) -> tuple[dict, list[dict]]:
+    """Return (ledger, packets): one blind packet per case pooling every arm's findings.
+
+    Keep the ledger and salt private until `score`; the judge sees only packets.
+    """
+    if not salt:
+        raise MatchError("salt required")
+    cases = _cases(manifest)
+    identities = sorted(
+        {
+            _identity(name)
+            for case in cases
+            for arm in case["arms"]
+            for name in (case["writer"], arm["arm"], arm["reviewer"], arm["served_model"] or "", arm["verdict"])
+        }
+        - {""}
+    )
+    entries: dict[str, dict] = {}
+    sent = []
+    for case in cases:
+        case_id = case["case_id"]
+        refs = {
+            _token(salt, "finding", case_id, arm["arm"], str(index)): (arm["arm"], index, text)
+            for arm in case["arms"]
+            for index, text in enumerate(arm["findings"])
+        }
+        work = case["work"]
+        packet = {
+            "packet_id": _token(salt, "packet", case_id),
+            "project": work["project"],
+            "intent": work["intent"],
+            "base": work["base"],
+            "head": work["head"],
+            "evidence": case["evidence"],
+            "findings": [{"finding_id": ref, "text": refs[ref][2]} for ref in sorted(refs)],
+        }
+        visible = json.dumps(
+            [packet[key] for key in sorted(PACKET_KEYS - {"packet_id", "findings"})]
+            + [finding["text"] for finding in packet["findings"]],
+            ensure_ascii=False,
+        ).casefold()
+        if any(identity in visible for identity in identities):
+            raise MatchError(f"{case_id}: packet reveals identity")
+        entries[packet["packet_id"]] = {
+            "case_id": case_id,
+            "packet_digest": digest(packet),
+            "findings": {ref: [arm, index] for ref, (arm, index, _) in refs.items()},
+        }
+        sent.append(packet)
+    ledger = {"manifest_digest": manifest.digest, "salt": salt, "identities": identities, "entries": entries}
+    return ledger, sorted(sent, key=lambda packet: packet["packet_id"])
+
+
+def _validate(ledger: dict, judgments: object) -> None:
+    if not isinstance(judgments, list):
+        raise MatchError("judgments must be a list")
+    seen: set[str] = set()
+    for judgment in judgments:
+        if not isinstance(judgment, dict) or set(judgment) != _JUDGMENT_KEYS:
+            raise MatchError("invalid judgment")
+        packet_id = judgment["packet_id"]
+        entry = ledger["entries"].get(packet_id) if isinstance(packet_id, str) else None
+        if entry is None or packet_id in seen:
+            raise MatchError(f"{packet_id}: unknown or duplicate packet")
+        seen.add(packet_id)
+        if judgment["packet_digest"] != entry["packet_digest"]:
+            raise MatchError(f"{packet_id}: packet digest mismatch")
+        judge = judgment["judge"]
+        if (
+            not isinstance(judge, str)
+            or not _JUDGE.fullmatch(judge)
+            or any(identity in judge.casefold() for identity in ledger["identities"])
+        ):
+            raise MatchError(f"{packet_id}: independent judge required")
+        rulings = judgment["findings"]
+        if not isinstance(rulings, dict) or set(rulings) != set(entry["findings"]):
+            raise MatchError(f"{packet_id}: findings do not match the packet")
+        for finding_id, ruling in rulings.items():
+            if (
+                not isinstance(ruling, dict)
+                or set(ruling) != _RULING_KEYS
+                or not isinstance(ruling["rule"], str)
+                or ruling["rule"] not in JUDGMENT_RULES
+                or not isinstance(ruling["reproduction"], str)
+                or ruling["duplicate_of"] not in [None, *(other for other in rulings if other != finding_id)]
+            ):
+                raise MatchError(f"{packet_id}: invalid finding {finding_id}")
+
+
+def lock(ledger: dict, ledger_digest: str, judgments: list[dict]) -> Locked:
+    """Freeze judgments against their ledger.
+
+    A packet with no judgment is legal and `score` reports its case as unjudged.
+    """
+    if digest(ledger) != ledger_digest:
+        raise MatchError("ledger changed")
+    _validate(ledger, judgments)
+    payload = _canonical({"ledger": ledger, "judgments": sorted(judgments, key=lambda j: j["packet_id"])})
+    return Locked(payload=payload, digest=hashlib.sha256(payload).hexdigest())
+
+
+def score(manifest: Manifest, locked_payload: bytes, locked_digest: str) -> dict:
+    """Join locked judgments back to arms, refusing any edit to the manifest, ledger or lock."""
+    if hashlib.sha256(locked_payload).hexdigest() != locked_digest:
+        raise MatchError("judgment lock changed")
+    locked = json.loads(locked_payload)
+    rebuilt, _ = packets(manifest, salt=locked["ledger"]["salt"])
+    if digest(rebuilt) != digest(locked["ledger"]):
+        raise MatchError("ledger or inputs changed")
+    _validate(rebuilt, locked["judgments"])
+    parents = {case["case_id"]: case["work"]["parent"] for case in _cases(manifest)}
+    judged = {judgment["packet_id"]: judgment["findings"] for judgment in locked["judgments"]}
+    rows = []
+    unjudged = []
+    for packet_id, entry in rebuilt["entries"].items():
+        case_id = entry["case_id"]
+        rulings = judged.get(packet_id)
+        if rulings is None:
+            unjudged.append(case_id)
+            continue
+        for finding_id, (arm, index) in entry["findings"].items():
+            ruling = rulings[finding_id]
+            duplicate = ruling["duplicate_of"]
+            if duplicate is not None:
+                duplicate_arm, duplicate_index = entry["findings"][duplicate]
+                duplicate = {"arm": duplicate_arm, "finding_index": duplicate_index}
+            rows.append(
+                {
+                    "case_id": case_id,
+                    "parent": parents[case_id],
+                    "arm": arm,
+                    "finding_index": index,
+                    "rule": ruling["rule"],
+                    "reproduction": ruling["reproduction"],
+                    "duplicate_of": duplicate,
+                }
+            )
+    rows.sort(key=lambda row: (row["case_id"], row["arm"], row["finding_index"]))
+    return {
+        "manifest_digest": manifest.digest,
+        "locked_digest": locked_digest,
+        "rows": rows,
+        "unjudged": sorted(unjudged),
+    }
