@@ -31,6 +31,7 @@ ASSIGNMENT_SCHEMES = (POLICY_SCHEME, MIXED_POLICY_SCHEME)
 MIXED_PROVIDERS = ("claude-cloud", "cursor-cloud", "gemini-cloud")
 MIXED_LANE_RUNNERS = {"claude-cloud": "claude-cloud", "cursor-cloud": "cursor-cloud", "gemini-cloud": "gemini-trial"}
 EFFORT_KINDS = ("sent", "omitted", "pinned")
+_EXPRESSIBLE_KINDS = {"claude-cloud": ("omitted",), "cursor-cloud": ("sent", "omitted"), "gemini-trial": ("pinned",)}
 MAX_UNIT_LENGTH = 200
 MAX_TOKEN_LENGTH = 64
 MAX_RECORD_LENGTH = 1024
@@ -359,3 +360,15 @@ def parse_assignment_record(raw: object) -> ParsedAssignment:
         profile=profile, effort=effort, effort_kind=kind,
         qualification=_token(record["qualification"], "qualification"),
     )
+
+
+def mixed_lane(parsed: ParsedAssignment) -> tuple[str, str, tuple[tuple[str, str], ...]] | None:
+    """Return the ``(environment, model, model_params)`` that launch a mixed record's selected profile.
+
+    ``None`` means the selected runner cannot express the record's effort kind.
+    """
+    selected = parsed.selected
+    if selected.model is None or parsed.effort_kind not in _EXPRESSIBLE_KINDS.get(selected.runner, ()):
+        return None
+    params = (("effort", parsed.effort),) if parsed.effort is not None else ()
+    return selected.environment, selected.model, params

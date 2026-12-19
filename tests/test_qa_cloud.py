@@ -68,6 +68,7 @@ from lib.qa_evidence import (
 )
 from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, render_text, report_to_dict
 from lib.qa_lane_progress import Milestone, diagnose
+from lib.qa_mixed_policy import resolve_activation
 from lib.qa_runner_policy import decide_qa_runner
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners import claude_cloud
@@ -81,6 +82,8 @@ from lib.qa_runners.gemini_trial import (
 from lib.remote import Exchanged
 from tests.qa_fakes import FakeRunner
 from tests.test_qa_gemini_trial import FakeTransport, _stop_proof, trial_env  # noqa: F401
+from tests.test_qa_mixed_policy import OPT_IN as MIXED_OPT_IN, QA as MIXED_QA, save_mix
+from tests.test_qa_runner_policy import NOW as MIXED_NOW, QUALIFIED, READERS, WORKERS
 from tests.test_qa_brief import _clone_without_remotes, _git, brief_block, free_port, recording_env, run_script
 from tests.test_qa_storage import _storage as _s3_storage
 from lib.poll_source import HTTPResult
@@ -7573,6 +7576,162 @@ def test_gemini_trial_worker_reconstructs_mid_attempt(
     assert "result=BLOCKED" in lab.only_comment()
     stage = "checkpoint-without-bundle" if case == "checkpoint-then-restart" else "accepted-without-checkpoint"
     assert diagnose(_saved_startup(lab, row)).stage == stage
+
+
+_MIXED_TICKETS = {"cursor-cloud": "1", GEMINI_TRIAL: "2", "claude-cloud": "3"}
+
+
+def _mixed_record(tmp_path: Path, runner: str, **selected: object) -> dict:
+    record = resolve_activation(
+        repo="Org/Repo", ticket=_MIXED_TICKETS[runner], qa=MIXED_QA,
+        saved_mix=save_mix(tmp_path / f"mix-{len(list(tmp_path.glob('mix-*')))}.db"), opt_in=MIXED_OPT_IN,
+        readiness=QUALIFIED, readers=READERS, workers=WORKERS, now=MIXED_NOW,
+    ).assignment_record
+    assert record is not None and record["selected"]["runner"] == runner
+    record["selected"].update(selected)
+    return record
+
+
+def _set_assignment(lab: Lab, job_id: str, record: dict) -> None:
+    with lab.run.queue.connect() as connection:
+        [(raw,)] = connection.execute("SELECT detail FROM jobs WHERE id = ?", (job_id,)).fetchall()
+        detail = {**json.loads(raw), "runner": record["selected"]["runner"], "assignment": record}
+        connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), job_id))
+        connection.execute("UPDATE qa_runs SET runner = ? WHERE job_id = ?", (record["selected"]["runner"], job_id))
+
+
+def _mixed_thread(lab: Lab, record: dict) -> str:
+    job_id = _qa_job_id(lab, _ready_thread(lab))
+    _set_assignment(lab, job_id, record)
+    return job_id
+
+
+def _assigned_job(lab: Lab, job_id: str) -> dict:
+    [(raw,)] = lab.run.rows("SELECT detail FROM jobs WHERE id = ?", job_id)
+    return json.loads(raw)["assignment"]
+
+
+@pytest.mark.parametrize(
+    ("_qa_runner_backend", "runner", "selected", "expected"),
+    [
+        ("cursor-cloud", "cursor-cloud", {}, ("web", "grok-4.7-xhigh", (("effort", "high"),))),
+        ("claude-cloud", "claude-cloud", {"environment": "full-stack"}, ("full-stack", "claude-opus-5-5", ())),
+        ("fake", GEMINI_TRIAL, {}, ("ci", NEON_LOW, ())),
+    ],
+    indirect=["_qa_runner_backend"],
+    ids=["cursor-sent", "claude-omitted", "gemini-pinned"],
+)
+def test_activate_1_mixed_lane_launches_exact_profile(
+    tmp_path: Path, trial_env: dict[str, object], runner: str, selected: dict, expected: tuple,
+) -> None:
+    if runner == GEMINI_TRIAL:
+        lab, transport = _gemini_lab(tmp_path, trial_env)
+        transport.model = NEON_LOW
+    else:
+        lab = Lab(tmp_path, gate="block", lanes=1, runners=(runner,))
+        lab.silent.add((0, 1))
+    record = _mixed_record(tmp_path, runner, **selected)
+    job_id = _mixed_thread(lab, record)
+    lab.tick()
+
+    if runner == GEMINI_TRIAL:
+        [invocation] = transport.invocations
+        assert invocation.argv[invocation.argv.index("--model") + 1] == NEON_LOW
+    else:
+        [lane] = lab.launched()
+        assert (lane.environment_name, lane.model, lane.model_params) == expected
+        assert lane.model != next(item.model for item in lab.run.thread.base.factory.qa.runners if item.name == runner)
+    if runner == "cursor-cloud":
+        [create] = [r for r in lab.fakes[runner]._api.requests if (r.method, r.path) == ("POST", "/v1/agents")]
+        assert create.json_body["model"] == {"id": "grok-4.7-xhigh", "params": [{"id": "effort", "value": "high"}]}
+    assert lab.run.rows("SELECT runner, agent_id IS NOT NULL FROM qa_lanes WHERE job_id = ?", job_id) == [(runner, 1)]
+    lab.silent.clear()
+    lab.tick(3)
+
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+    assert lab.run.rows("SELECT runner FROM qa_runs WHERE job_id = ?", job_id) == [(runner,)]
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+    assert _assigned_job(lab, job_id) == record
+    assert f"Runner: assigned {runner}, accepted {runner}\n" in lab.only_comment()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_activate_1_unlaunchable_mixed_record_fails_unplanned_and_spares_other_jobs(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    malformed = _mixed_record(tmp_path, "claude-cloud", environment="full-stack")
+    malformed["draw"] = "not-hex"
+    unexpressible = _mixed_record(tmp_path, "claude-cloud", environment="full-stack", effort="high", effort_kind="sent")
+    refused = {}
+    for ticket, record in (("6891", malformed), ("6892", unexpressible)):
+        refused[ticket] = _enqueue_assigned(lab, ticket, "cursor-cloud")
+        _set_assignment(lab, refused[ticket], record)
+    legacy = _enqueue_assigned(lab, "6893", "claude-cloud")
+    lab.tick()
+
+    assert lab.run.rows("SELECT job_id, runner FROM qa_lanes") == [(legacy, "claude-cloud")]
+    assert [lane.model_params for lane in lab.launched()] == [()]
+    reasons = {
+        ticket: lab.run.rows(
+            "SELECT j.state, e.detail FROM jobs j JOIN job_events e ON e.job_id = j.id "
+            "WHERE j.id = ? AND e.event = 'qa-no-plan'", job_id,
+        )
+        for ticket, job_id in refused.items()
+    }
+    assert reasons == {
+        "6891": [("failed", f"no plan for {REPO}: ValueError: mixed assignment record is invalid: "
+                            "draw must be 16 hex digits")],
+        "6892": [("failed", f"no plan for {REPO}: ValueError: claude-cloud cannot launch effort kind 'sent'")],
+    }
+
+
+def test_activate_1_moved_mixed_lane_persists_assigned_and_actual(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("cursor-cloud", "claude-cloud"))
+    record = _mixed_record(tmp_path, "cursor-cloud")
+    job_id = _mixed_thread(lab, record)
+    lab.fakes["cursor-cloud"].launch_errors.append(UsageLimit("rate limited"))
+    lab.tick(3)
+
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+    assert lab.run.rows("SELECT runner FROM qa_runs WHERE job_id = ?", job_id) == [("claude-cloud",)]
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [{
+        "assigned": "cursor-cloud", "from": "cursor-cloud", "reason": "launch-usage-limit", "stage": "launch",
+        "to": "claude-cloud",
+    }]
+    assert _assigned_job(lab, job_id) == record
+    assert lab.fakes["cursor-cloud"].launched == []
+    [lane] = lab.fakes["claude-cloud"].launched
+    assert (lane.environment_name, lane.model, lane.model_params) == ("full-stack", None, ())
+    assert "Runner: assigned cursor-cloud, accepted claude-cloud (moved: launch-usage-limit)" in lab.only_comment()
+
+
+@pytest.mark.parametrize("case", ["crash-before-launch", "mid-run"])
+def test_activate_1_rebuilt_worker_keeps_mixed_assignment(tmp_path: Path, case: str) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("cursor-cloud", "claude-cloud"))
+    record = _mixed_record(tmp_path, "cursor-cloud")
+    job_id = _mixed_thread(lab, record)
+    if case == "crash-before-launch":
+        lab.fakes["cursor-cloud"].launch_errors.append(_Crash("worker died mid-launch"))
+        with pytest.raises(_Crash):
+            lab.tick()
+        assert lab.run.rows("SELECT runner, state, agent_id FROM qa_lanes WHERE job_id = ?", job_id) == [
+            ("cursor-cloud", "launching", None)
+        ]
+        assert lab.launched() == []
+    else:
+        lab.silent.add((0, 1))
+        lab.tick()
+        assert len(lab.launched()) == 1
+    lab.worker = lab.new_worker()
+    lab.silent.clear()
+    lab.tick(3)
+
+    [lane] = lab.launched()
+    assert (lane.environment_name, lane.model, lane.model_params) == ("web", "grok-4.7-xhigh", (("effort", "high"),))
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+    assert lab.run.rows("SELECT runner FROM qa_runs WHERE job_id = ?", job_id) == [("cursor-cloud",)]
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+    assert _assigned_job(lab, job_id) == record
+    assert "Runner: assigned cursor-cloud, accepted cursor-cloud\n" in lab.only_comment()
 
 
 def _trial_outcome(

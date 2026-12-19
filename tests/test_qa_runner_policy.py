@@ -33,6 +33,7 @@ from lib.qa_runner_policy import (
     QaRunnerDecision,
     assignment_unit,
     decide_qa_runner,
+    mixed_lane,
     parse_assignment_record,
     policy_version,
 )
@@ -674,6 +675,35 @@ def _gemini_record(activation):
 
 def _legacy_record():
     return decide_qa_runner(WEIGHTED, CORPUS_REPO, "1").record()
+
+
+def test_mixed_lane_maps_each_effort_kind(activation):
+    lanes = {}
+    for ticket in ("1", "2", "3"):
+        parsed = parse_assignment_record(_resolve(activation, ticket).assignment_record)
+        lanes[parsed.selected.runner] = (parsed.effort_kind, mixed_lane(parsed))
+    assert lanes == {
+        "cursor-cloud": ("sent", ("web", "grok-4.7-xhigh", (("effort", "high"),))),
+        "gemini-trial": ("pinned", ("ci", "gemini-4-neon-low", ())),
+        "claude-cloud": ("omitted", ("ci", "claude-opus-5-5", ())),
+    }
+    cursor = json.loads(json.dumps(_resolve(activation, "1").assignment_record))
+    cursor["selected"].update(effort=None, effort_kind="omitted")
+    assert mixed_lane(parse_assignment_record(cursor)) == ("web", "grok-4.7-xhigh", ())
+    assert mixed_lane(parse_assignment_record(_legacy_record())) is None
+
+
+@pytest.mark.parametrize(("ticket", "selected"), [
+    ("3", {"effort": "high", "effort_kind": "sent"}),
+    ("3", {"effort_kind": "pinned"}),
+    ("2", {"effort_kind": "omitted"}),
+    ("2", {"effort": "low", "effort_kind": "sent"}),
+    ("1", {"effort": None, "effort_kind": "pinned"}),
+], ids=["claude-sent", "claude-pinned", "gemini-omitted", "gemini-sent", "cursor-pinned"])
+def test_mixed_lane_refuses_an_unexpressible_effort_kind(activation, ticket, selected):
+    record = json.loads(json.dumps(_resolve(activation, ticket).assignment_record))
+    record["selected"].update(selected)
+    assert mixed_lane(parse_assignment_record(record)) is None
 
 
 @pytest.mark.parametrize("edit", [

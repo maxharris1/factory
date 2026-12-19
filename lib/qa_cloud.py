@@ -71,6 +71,7 @@ from lib.qa_lane_progress import (
     LaneProgress, LaunchFailureClass, Milestone, ProgressRecorder, ProviderState, ReadTally, StopReply, diagnose,
     last_evidence_at, provider_state, start_class,
 )
+from lib.qa_runner_policy import MIXED_POLICY_SCHEME, mixed_lane, parse_assignment_record
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Launched, LaunchFailed, Runner, RunnerOutage, UsageLimit,
     pools,
@@ -905,6 +906,8 @@ class Assignment:
     assignment_id: str | None = None
     policy_version: str | None = None
     model: str | None = None
+    mixed_lane: tuple[str, str, tuple[tuple[str, str], ...]] | None = None
+    refusal: str | None = None
 
     @property
     def order(self) -> tuple[str, ...]:
@@ -926,12 +929,24 @@ class Assignment:
         assignment_id = raw.get("assignment_id")
         policy_version = raw.get("policy_version")
         model = selected_entry.get("model")
+        lane = refusal = None
+        if isinstance(policy_version, str) and policy_version.startswith(MIXED_POLICY_SCHEME):
+            try:
+                parsed = parse_assignment_record(raw)
+            except ValueError as exc:
+                refusal = f"mixed assignment record is invalid: {exc}"
+            else:
+                lane = mixed_lane(parsed)
+                if lane is None:
+                    refusal = f"{parsed.selected.runner} cannot launch effort kind {parsed.effort_kind!r}"
         return cls(
             selected=selected,
             fallbacks=tuple(fallbacks),
             assignment_id=assignment_id if isinstance(assignment_id, str) and assignment_id else None,
             policy_version=policy_version if isinstance(policy_version, str) and policy_version else None,
             model=model if isinstance(model, str) and model else None,
+            mixed_lane=lane,
+            refusal=refusal,
         )
 
 
@@ -2019,6 +2034,9 @@ class QaWorker:
                 self._fail_old(job)
                 continue
             assignment = Assignment.of(raw.get("assignment"))
+            if assignment is not None and assignment.refusal is not None:
+                self._unplanned(job, ValueError(assignment.refusal), now)
+                continue
             if assignment is not None and raw.get("arm", "primary") == "primary":
                 self._claim_assigned(job, assignment, low, waiting, now)
                 continue
@@ -2670,7 +2688,11 @@ class QaWorker:
             knowledge=plan.detail.knowledge,
             attempt=row.attempt,
         )
-        if self.trial is not None and runner == self.trial.runner:
+        assignment = plan.detail.assignment
+        params: tuple[tuple[str, str], ...] = ()
+        if assignment is not None and assignment.mixed_lane is not None and runner == assignment.selected:
+            environment, model, params = assignment.mixed_lane
+        elif self.trial is not None and runner == self.trial.runner:
             environment, model = runner, self.trial.model
         else:
             config = next(item for item in plan.qa.runners if item.name == runner)
@@ -2693,6 +2715,7 @@ class QaWorker:
             environment_name=environment,
             model=model,
             commits=tuple(dict.fromkeys(sha for sha in (facts.commit, facts.base_commit) if sha)),
+            model_params=params,
         ), links
 
     def _watch(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, _Close | None]]) -> None:
