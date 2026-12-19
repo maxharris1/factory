@@ -431,6 +431,13 @@ def _classify(
         exc_type = RunnerOutage
     elif status == 404:
         exc_type = _NotFound
+    elif (
+        status == 400
+        and method == "POST"
+        and path_template == "/v1/agents"
+        and parsed.code == "usage_limit_exceeded"
+    ):
+        exc_type = UsageLimit
     elif any(_USAGE_PATTERN.search(part) for part in (parsed.code, parsed.message, raw_text) if part):
         exc_type = UsageLimit
     else:
