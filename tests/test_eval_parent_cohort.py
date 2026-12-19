@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from lib.eval_parent_cohort import COHORT_SIZE, enroll, parse_register, register_digest
+from lib.eval_parent_cohort import COHORT_SIZE, enroll, parse_observations, parse_register, register_digest, score
 
 BASE = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -159,3 +159,154 @@ def test_ac1_short_register_reports_shortfall_and_every_unresolved_hole():
     assert _parents(result.enrolled) == [f"p{n:03d}" for n in range(5)]
     assert result.shortfall == COHORT_SIZE - 5
     assert result.unresolved_before_boundary == ("p009",)
+
+
+def _event(n, kind, at="2026-12-03T00:00:00Z", **details):
+    row = _row(n)
+    return {
+        "parent": row["parent"], "journey": row["journey"], "project": row["project"],
+        "kind": kind, "at": at, **details,
+    }
+
+
+def _observations(register, *records):
+    return parse_observations({"schema_version": 1, "project": "factory", "records": list(records)}, register)
+
+
+def test_ac2_each_parent_scored_at_creation_plus_168_hours():
+    register = parse_register(_register([_row(0, offset="-08:00"), _row(1, offset="+05:30")]))
+    enrollment = enroll(register)
+    exact = "2026-12-08T05:30:00+05:30"
+    late = "2026-12-08T01:00:01Z"
+    events = _observations(
+        register,
+        _event(0, "merged", exact),
+        _event(0, "audit", exact, report="r0", result="verified"),
+        _event(1, "merged", late),
+        _event(1, "audit", late, report="r1", result="verified"),
+    )
+
+    before = score(enrollment, events, "2026-12-07T23:59:59Z")
+    assert before.counts["immature"] == before.denominator == 2
+    on_time = score(enrollment, events, exact)
+    assert on_time.as_of == "2026-12-08T00:00:00Z"
+    assert [p.deadline for p in on_time.parents] == ["2026-12-08T00:00:00Z", "2026-12-08T01:00:00Z"]
+    assert [p.state for p in on_time.parents] == ["verified", "immature"]
+    assert all(not p.corrections for p in on_time.parents)
+    first, second = score(enrollment, events, late).parents
+    assert first == on_time.parents[0]
+    assert second.state == "unfinished"
+    assert second.corrections == events[2:]
+
+
+def test_ac2_six_states_partition_primary_denominator():
+    register = parse_register(_register([_row(n) for n in range(21)] + [_row(22, challenge=True)]))
+    enrollment = enroll(register)
+    events = _observations(
+        register,
+        _event(0, "abandoned"),
+        _event(0, "audit", report="r0", result="verified"),
+        _event(1, "audit", report="r1", result="contradicted"),
+        _event(1, "audit", report="r2", result="verified"),
+        _event(2, "merged"),
+        _event(3, "merged"),
+        _event(3, "abandoned"),
+        _event(4, "started"),
+        _event(19, "audit", report="early", result="verified"),
+        _event(20, "audit", report="beyond", result="verified"),
+        _event(22, "audit", report="challenge", result="verified"),
+    )
+    result = score(enrollment, events, "2026-12-08T18:00:00Z")
+
+    assert result.reconciled
+    assert sum(result.counts.values()) == result.denominator == len(result.parents) == 20
+    assert result.counts == {
+        "immature": 1, "verified": 1, "contradicted": 1, "unknown": 1, "unfinished": 15, "abandoned": 1,
+    }
+    assert [(p.parent, p.journey, p.route, p.created_at) for p in result.parents] == [
+        (r.parent, r.journey, r.route, r.created_at) for r in enrollment.enrolled
+    ]
+    states = [p.state for p in result.parents]
+    assert states[:4] == ["verified", "contradicted", "unknown", "abandoned"]
+    assert states[4:19] == ["unfinished"] * 15
+    assert states[19] == "immature"
+    assert score(enrollment, events[::-1], result.as_of) == result
+
+
+def test_ac2_corrections_after_deadline_stay_separate():
+    register = parse_register(_register([_row(0), _row(1)]))
+    enrollment = enroll(register)
+    events = _observations(
+        register,
+        _event(0, "merged"),
+        _event(0, "audit", "2026-12-08T00:00:00.000001Z", report="r0", result="contradicted"),
+        _event(1, "audit", "2026-12-08T02:00:00Z", report="r1", result="verified"),
+        _event(1, "abandoned", "2026-12-08T02:00:01Z"),
+    )
+    result = score(enrollment, events, "2026-12-08T02:00:00Z")
+    assert result.counts == score(enrollment, events[:1], result.as_of).counts
+    assert [(p.state, p.corrections) for p in result.parents] == [
+        ("unknown", (events[1],)), ("unfinished", (events[2],)),
+    ]
+
+
+def test_ac2_children_carried_reports_and_prs_credit_once():
+    register = parse_register(_register([_row(n) for n in range(20)]))
+    audit = _event(0, "audit", child="a", pr="pr1", report="proof", result="verified")
+    carried = dict(audit, child="b", pr="pr2", at="2026-12-03T01:00:00+01:00")
+    events = _observations(
+        register,
+        _event(0, "started", child="c"),
+        _event(0, "merged", child="a", pr="pr1"),
+        _event(0, "merged", child="b", pr="pr2"),
+        audit, carried, audit,
+    )
+    assert len(events) == 4
+    result = score(enroll(register), events, "2026-12-09T00:00:00Z")
+    assert result.counts["verified"] == 1
+    assert result.counts["unfinished"] == 19
+    assert result.denominator == 20
+    for conflict in (
+        dict(carried, result="contradicted"),
+        dict(carried, parent="p004"),
+        dict(carried, at="2026-12-09T00:00:00Z"),
+    ):
+        with pytest.raises(ValueError, match="report proof conflicts"):
+            _observations(register, audit, conflict)
+
+
+def test_ac2_observations_require_a_versioned_project_and_dated_records():
+    register = parse_register(_register([_row(0)]))
+    empty = {"schema_version": 1, "project": "factory", "records": []}
+    assert parse_observations(empty, register) == ()
+    with pytest.raises(ValueError, match="mixed-project"):
+        parse_observations(dict(empty, project="other"), register)
+    with pytest.raises(ValueError, match="schema_version"):
+        parse_observations(dict(empty, schema_version=True), register)
+    with pytest.raises(ValueError, match="records is not a list"):
+        parse_observations(dict(empty, records={}), register)
+    event = _event(0, "merged")
+    del event["at"]
+    with pytest.raises(ValueError, match="lacks at"):
+        _observations(register, event)
+    with pytest.raises(ValueError, match="as_of has no timezone"):
+        score(enroll(register), (), "2026-12-08T00:00:00")
+
+
+@pytest.mark.parametrize(("updates", "reason"), [
+    ({"parent": "p099"}, "unregistered parent p099"),
+    ({"journey": "j2"}, "journey j2 is not parent p000's journey"),
+    ({"project": "other"}, "mixed-project"),
+    ({"kind": "passed"}, "kind"),
+    ({"kind": "merged"}, "result"),
+    ({"report": None}, "report"),
+    ({"result": None}, "result"),
+    ({"result": "pass"}, "result"),
+    ({"at": "2026-12-08T01:00:00"}, "has no timezone"),
+    ({"notes": "extra"}, "has unknown"),
+])
+def test_ac2_rejects_invalid_observations(updates, reason):
+    register = parse_register(_register([_row(0)]))
+    audit = _event(0, "audit", report="proof", result="verified")
+    with pytest.raises(ValueError, match=reason):
+        _observations(register, audit | updates)

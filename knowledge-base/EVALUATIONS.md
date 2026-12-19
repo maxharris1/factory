@@ -22,6 +22,19 @@ For [hosted comparisons](../tests/test_qa_trial_preflight.py), count an arm
 stopped before the launcher call as never started. A committed reservation
 still counts against the budget even when there was no launch call.
 
+## How do we score the seven-day parent cohort?
+
+The [cohort scorer](../lib/eval_parent_cohort.py) counts each enrolled parent
+once, even when several children or PRs carry the same report. The denominator
+includes parents with no observations and those still `immature` at the cutoff.
+Each deadline falls 168 hours after the parent's creation.
+
+At maturity, use observations through the deadline. A contradicting audit
+outranks a verifying audit. Without an audit, explicit abandonment takes
+precedence, a merge leaves the outcome `unknown`, and unmerged work remains
+`unfinished`. Later observations through the cutoff appear only as corrections.
+The [boundary tests](../tests/test_eval_parent_cohort.py) cover both clocks.
+
 ## How do we compare the verification pilot with earlier work?
 
 Freeze the [pilot cohort](../docs/architecture/verification-pilot.md) before
