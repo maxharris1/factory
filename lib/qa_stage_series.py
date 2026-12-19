@@ -24,12 +24,17 @@ from lib.qa_lane_progress import (
     BRIEF_REFUSED,
     Attempt,
     LaneProgress,
+    ObservationRecord,
     ProgressRecorder,
+    ReadTally,
+    _parse_observation,
     _parse_payload,
     _serialize,
     _serialize_observation,
+    fold_read,
 )
 from lib.qa_stage_budget import BudgetPolicy, stratum_of
+from lib.qa_stage_clock import StageClock, _holes, stage_clock
 from lib.qa_stage_replay import ReplaySpec
 from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
@@ -412,7 +417,10 @@ def _write_slot(directory: Path, name: str, data: bytes) -> None:
     _write_private(directory / name, data)
 
 
-SealReason = Literal["incompatible-settings", "interrupted", "conflicting-duplicate", "missing-history", "decisive-miss"]
+SealReason = Literal[
+    "incompatible-settings", "interrupted", "conflicting-duplicate", "missing-history", "decisive-miss",
+    "reconstruction-mismatch",
+]
 _Problem = tuple[SealReason, int | None]
 _LAYOUT = frozenset({"key", "study.json", "ticks", "held", "conflicts"})
 _SLOT_FILE = re.compile(r"(0|[1-9][0-9]*)\.json")
@@ -445,7 +453,7 @@ def seal_study(root: Path, settings: StudySettings, out: Path) -> Seal:
             problems: list[_Problem] = [("incompatible-settings", None)]
         else:
             scope = [pseudonym(study.key, "project", p.casefold()) for p in settings.projects]
-            timeline = _Timeline(tmp, scope, settings.resolution_seconds)
+            timeline = _Timeline(tmp, scope, settings.resolution_seconds, settings.stale_after)
             try:
                 problems, ok, missed = _scan(study, settings, last, timeline)
             except OSError:
@@ -489,6 +497,7 @@ class _Row:
     role: LaneKind
     number: int
     progress: LaneProgress | None
+    record: ObservationRecord | None
 
 
 _PROBE = Attempt("probe", "probe", 1, "probe")
@@ -496,8 +505,8 @@ _PROBE = Attempt("probe", "probe", 1, "probe")
 
 def _parse_row(row: dict) -> _Row | Literal["unidentified", "unknown-role"]:
     try:
-        attempt, pr, runner, role, number, progress = (
-            row[name] for name in ("attempt", "pr", "runner", "role", "number", "progress")
+        attempt, pr, runner, role, number, progress, record = (
+            row[name] for name in ("attempt", "pr", "runner", "role", "number", "progress", "record")
         )
     except KeyError:
         raise _Malformed from None
@@ -510,7 +519,10 @@ def _parse_row(row: dict) -> _Row | Literal["unidentified", "unknown-role"]:
         raise _Malformed
     if role not in get_args(LaneKind):
         return "unknown-role"
-    return _Row(attempt, pr, runner, role, number, None if progress is None else _parse_progress(progress))
+    return _Row(
+        attempt, pr, runner, role, number,
+        None if progress is None else _parse_progress(progress), None if record is None else _parse_record(record),
+    )
 
 
 def _parse_progress(raw: object) -> LaneProgress:
@@ -527,16 +539,65 @@ def _parse_progress(raw: object) -> LaneProgress:
     return progress
 
 
+def _parse_record(raw: object) -> ObservationRecord:
+    if not isinstance(raw, dict) or raw.keys() & _IDENTITY_KEYS:
+        raise _Malformed
+    try:
+        return _parse_observation({**raw, **asdict(_PROBE)}, _PROBE)
+    except (KeyError, TypeError, ValueError):
+        raise _Malformed from None
+
+
+_Read = ReadTally | Literal["poll-missed"]
+_HEALTHY = ReadTally(listed=True)
+_FAILING: dict[str, _Read] = {
+    "list-failed": ReadTally(), "fetch-failed": ReadTally(listed=True, fetch_failed=1), "poll-missed": "poll-missed",
+}
+
+
+def _reads(record: ObservationRecord, after: float) -> dict[float, _Read]:
+    """A failing read wins a shared instant: a quiet may end exactly when a gap opens.
+
+    Filler reads at `quiet_floor` spacing replace evicted quiet intervals. They fall only after `after`, so they are
+    never late facts.
+    """
+    if "unknown:not-recorded" in (record.first_gap_at, record.first_read_at, record.quiet):
+        return {}
+    holes = _holes(record)
+    if holes is None:
+        return {}
+    healthy = {at for quiet in record.quiet for at in (quiet.started_at, quiet.ended_at)}
+    healthy.update(gap.closed_at for gap in record.gaps if gap.closed_at is not None)
+    healthy.update(at for at in (record.last_healthy_at, record.first_read_at) if at is not None)
+    if (floor := record.quiet_floor) > 0:
+        for start, end in holes:
+            healthy.update(
+                at for k in range(1, math.ceil((end - start) / floor)) if (at := start + k * floor) > after
+            )
+    reads: dict[float, _Read] = dict.fromkeys(healthy, _HEALTHY)
+    reads.update((gap.opened_at, _FAILING[gap.cause]) for gap in record.gaps)
+    return reads
+
+
+def _read_fact(read: _Read) -> object:
+    if read == "poll-missed":
+        return read
+    return {"read": {"listed": read.listed, **({"fetch_failed": read.fetch_failed} if read.fetch_failed else {})}}
+
+
 class _Timeline:
-    def __init__(self, out: Path, scope: list[str], resolution: int) -> None:
+    def __init__(self, out: Path, scope: list[str], resolution: int, stale_after: float) -> None:
         self.out = out
         self.projects = {project: n for n, project in enumerate(sorted(scope), 1)}
         self.resolution = resolution
+        self.stale_after = stale_after
         self.previous = -math.inf
         self.roster: dict[tuple[str, str], dict[str, object]] = {}
         self.prs: dict[tuple[str, str], int] = {}
         self.sealed: dict[tuple[tuple[str, str], str], tuple[object, float | None]] = {}
         self.revised: set[tuple[tuple[str, str], str]] = set()
+        self.read_times: dict[tuple[str, str], set[float]] = {}
+        self.replayed: dict[tuple[str, str], ObservationRecord] = {}
         self.clamped = 0
         self.excluded = {"unidentified": 0, "unknown-role": 0}
         try:
@@ -546,9 +607,11 @@ class _Timeline:
         except OSError:
             raise StudyError("unwritable") from None
 
-    def tick(self, slot: int, at: float, projects: dict[str, list[dict]]) -> None:
+    def tick(self, slot: int, at: float, projects: dict[str, list[dict]]) -> bool:
+        """Return False when a rebuilt record would time an attempt differently from the exported one."""
         parsed = {project: [_parse_row(row) for row in rows] for project, rows in projects.items()}
         documents = {}
+        faithful = True
         for project, n in self.projects.items():
             listed = []
             for row in parsed[project]:
@@ -560,6 +623,11 @@ class _Timeline:
                 if first:
                     self._enroll(key, n, row, slot)
                 facts = [] if row.progress is None else self._facts(key, row.progress, at)
+                if row.record is not None:
+                    facts += self._read_facts(key, row.record, at)
+                    faithful &= row.progress is None or self._clock(row.progress, self.replayed[key], at) == (
+                        self._clock(row.progress, row.record, at)
+                    )
                 if first or facts:
                     entry = self.roster[key]
                     ordinal = entry["ordinal"]
@@ -572,6 +640,7 @@ class _Timeline:
                 _write_private(self.out / f"project-{n}" / "snapshots" / f"{slot}.json", _canonical(document))
         except OSError:
             raise StudyError("unwritable") from None
+        return faithful
 
     def _enroll(self, key: tuple[str, str], project: int, row: _Row, slot: int) -> None:
         ordinal = f"a{len(self.roster) + 1}"
@@ -618,6 +687,30 @@ class _Timeline:
                 self.clamped += 1
             facts.append({"seen_at": seen_at, "worker_seen_at": worker, "produced_at": produced, "fact": fact})
         return facts
+
+    def _read_facts(self, key: tuple[str, str], record: ObservationRecord, at: float) -> list[dict[str, object]]:
+        known = self.read_times.setdefault(key, set())
+        new = {t: read for t, read in _reads(record, self.previous).items() if t not in known}
+        known.update(new)
+        facts: list[dict[str, object]] = []
+        folds = []
+        for t, read in sorted(new.items(), key=lambda item: item[0]):
+            worker = self._quantize(t)
+            late = not self.previous < worker <= at
+            fact = {"seen_at": at if late else worker, "worker_seen_at": worker, "produced_at": None,
+                    "fact": _read_fact(read)}
+            folds.append((at if late else t, read != _HEALTHY, read))
+            if fact not in facts:
+                facts.append(fact)
+                self.clamped += late
+        replayed = self.replayed.get(key, ObservationRecord(_PROBE))
+        for t, _, read in sorted(folds, key=lambda fold: fold[:2]):
+            replayed = fold_read(replayed, t, read)
+        self.replayed[key] = replayed
+        return facts
+
+    def _clock(self, progress: LaneProgress, record: ObservationRecord, at: float) -> StageClock:
+        return stage_clock(progress, record, project="", cutoff=at, stale_after=self.stale_after)
 
     def _quantize(self, t: float) -> float:
         return float(math.ceil(t / self.resolution) * self.resolution)
@@ -674,7 +767,8 @@ def _scan(
             missed.append(slot)
             continue
         try:
-            timeline.tick(slot, at, tick["projects"])
+            if not timeline.tick(slot, at, tick["projects"]):
+                problems.append(("reconstruction-mismatch", slot))
         except _Malformed:
             problems.append(("interrupted", slot))
             continue
