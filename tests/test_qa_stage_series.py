@@ -2485,3 +2485,47 @@ def test_an_untimed_invocation_held_earlier_is_not_erased(tmp_path, monkeypatch,
 
     assert ledgers(out)[1] == [row]
     assert census(out)["launched"]["total"] == 1
+
+
+@pytest.mark.parametrize(("later", "kind", "rules"), [
+    ([held_lane("gap", finished=1, reason=BRIEF_REFUSED)], "launch-refused", False),
+    ([held_lane("gap", launch=0, finished=1, reason="launch-failed: RunnerOutage")], "incomplete", True),
+    ([held_lane("running", launch=0)], "active", True),
+], ids=["refusal-clears-the-call", "failed-launch-keeps-its-call", "invocation-keeps-its-call"])
+def test_a_launch_call_the_worker_clears_on_refusal_is_no_launch(tmp_path, monkeypatch, later, kind, rules):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    root = exported(tmp_path, ["ok"], [held_lane("launching", launch=0)])
+    for slot in (1, 2, 3, 4):
+        assert export_slot(root, slot, "ok", later).status == "ok"
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    [row] = ledgers(out)[1]
+    assert row["kind"] == kind
+    refused = kind == "launch-refused"
+    assert census(out)["launched"]["total"] == (not refused)
+    assert census(out)["no-launch"]["launch-refused"] == refused
+    [score] = reconciled(out).scores
+    assert bool(score.rules) == rules
+
+
+@pytest.mark.parametrize(("first", "verdicts"), [
+    ([lane("lid-a"), lane("lid-a", repo=OTHER)], {("unknown", "unknown")}),
+    ([lane("lid-a")], {("quiet", "quiet")}),
+], ids=["shared-then-alone", "alone-throughout"])
+def test_a_recorder_file_once_shared_stays_unknown_after_the_other_project_leaves(tmp_path, first, verdicts):
+    settings = dataclasses.replace(FINE, window_stop=T0 + 60)
+    root = tmp_path / "study"
+    init_study(root, settings)
+    progress = tmp_path / "progress"
+    progress.mkdir()
+    write_attempt(progress, A1, BUDGETED)
+    write_reads(progress, A1, SEEN[0])
+    assert export_slot(root, 0, "ok", first, settings=settings) == Tick(0, "ok")
+    assert export_slot(root, 1, "ok", [lane("lid-a")], settings=settings) == Tick(1, "ok")
+    out = tmp_path / "out"
+
+    assert seal_study(root, settings, out) == Seal("sealed")
+
+    assert sealed_verdicts(out, settings) == verdicts

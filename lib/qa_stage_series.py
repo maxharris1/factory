@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 
 from lib.brief.qa import LaneKind
 from lib.dispatch.schema import QA_LANE_STATES
@@ -637,6 +637,7 @@ class _Timeline:
         self.unknown_role: set[tuple[str, str | None]] = set()
         self.unidentified = 0
         self.unread: set[tuple[str, str]] = set()
+        self.contested: set[tuple[str, str]] = set()
         try:
             for n in self.projects.values():
                 _private_dir(out / f"project-{n}")
@@ -664,6 +665,10 @@ class _Timeline:
                     continue
                 key = (project, row.attempt)
                 present.add(key)
+                if raw["input_reason"] == "lane-identity-conflict":
+                    self.contested.add(key)
+                if key in self.contested:  # The recorder path has no project, so no later read proves ownership.
+                    row = replace(row, progress=None, record=None)
                 first = key not in self.roster
                 if first:
                     self._enroll(key, n, row, slot)
@@ -859,16 +864,38 @@ _WORST = ("launching", "running", "timed-out", "gap", "dropped", "cancelled", "r
 _FINISHED: dict[str, OutcomeKind] = {"reported": "pass", "timed-out": "timeout", "cancelled": "cancelled"}
 
 
-_Evidence = tuple[float | None, float | None, bool]
-_NO_EVIDENCE: _Evidence = (None, None, False)
+class _Evidence(NamedTuple):
+    called: float | None
+    provisional: float | None
+    started: float | None
+    untimed: bool
+
+
+_NO_EVIDENCE = _Evidence(None, None, None, False)
+_REFUSED = ("brief-refused", "launch-failed")
 
 
 def _evidence(lanes: list[dict], earlier: _Evidence = _NO_EVIDENCE) -> _Evidence:
-    """Fold one held slot's invocation evidence into every earlier slot's: earliest launch call, earliest invoked
-    start, and whether an invoked lane showed neither. A later slot's lanes never erase an earlier invocation."""
-    called = [lane["launch_called_at"] for lane in lanes if lane["launch_called_at"] is not None]
+    """Fold one held slot's invocation evidence into every earlier slot's: earliest launch call, earliest call seen
+    only while launching, earliest invoked start, and whether an invoked lane showed neither. A later slot's lanes
+    never erase an earlier invocation, but a confirmed refusal discards the call the worker stamps before launching
+    and clears on refusal."""
+    calls = [(lane["state"] == "launching", lane["launch_called_at"]) for lane in lanes]
+    called = [t for launching, t in calls if t is not None and not launching]
+    provisional = [t for launching, t in calls if t is not None and launching]
     started = [lane["started_at"] for lane in lanes if lane["state"] in _INVOKED and lane["started_at"] is not None]
-    return _earliest(called, earlier[0]), _earliest(started, earlier[1]), any(map(_untimed, lanes)) or earlier[2]
+    return _Evidence(
+        _earliest(called, earlier.called),
+        None if _refuses(lanes) else _earliest(provisional, earlier.provisional),
+        _earliest(started, earlier.started),
+        any(map(_untimed, lanes)) or earlier.untimed,
+    )
+
+
+def _refuses(lanes: list[dict]) -> bool:
+    return all(lane["launch_called_at"] is None and lane["state"] not in _INVOKED for lane in lanes) and any(
+        lane["state"] in ("gap", "dropped") or lane["reason_class"] in _REFUSED for lane in lanes
+    )
 
 
 def _untimed(lane: dict) -> bool:
@@ -880,11 +907,12 @@ def _earliest(times: list[float], earlier: float | None) -> float | None:
 
 
 def _launch(evidence: _Evidence) -> float | None:
-    return evidence[1] if evidence[0] is None else evidence[0]
+    calls = [t for t in (evidence.called, evidence.provisional) if t is not None]
+    return min(calls) if calls else evidence.started
 
 
 def _unreadable(lanes: list[dict], evidence: _Evidence) -> bool:
-    return evidence[2] and _launch(evidence) is None or any(
+    return evidence.untimed and _launch(evidence) is None or any(
         lane["state"] == "unrecognized" or lane["lifecycle_unreadable"] or _untimed(lane) for lane in lanes
     )
 
@@ -898,15 +926,13 @@ def _outcome(
     raw = _launch(evidence)
     launched = None if raw is None else quantize(raw)
     if _unreadable(lanes, evidence):
-        if launched is None and not evidence[2] and "unrecognized" not in states and any(
-            lane["reason_class"] in ("brief-refused", "launch-failed") for lane in lanes
+        if launched is None and not evidence.untimed and "unrecognized" not in states and any(
+            lane["reason_class"] in _REFUSED for lane in lanes
         ):
             return HeldOutcome("launch-refused")
         return HeldOutcome("incomplete", first_at if launched is None else launched)
     if launched is None:
-        refused = states & {"gap", "dropped"} or any(
-            lane["reason_class"] in ("brief-refused", "launch-failed") for lane in lanes
-        )
+        refused = states & {"gap", "dropped"} or any(lane["reason_class"] in _REFUSED for lane in lanes)
         return HeldOutcome("launch-refused" if refused else "never-launched")
     worst = min(states, key=_WORST.index)
     if worst in _OPEN:
