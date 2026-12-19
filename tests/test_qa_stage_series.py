@@ -1264,7 +1264,7 @@ def exported(tmp_path, statuses, lanes=(), *, settings=SEAL, name="study"):
 
 def export_slot(root, slot, status, lanes=(), *, settings=SEAL):
     at = T0 + 60 * slot
-    source = write_export(root.parent / f"{root.name}-{slot}.jsonl", [row for row in lanes if row["started_at"] <= at])
+    source = write_export(root.parent / f"{root.name}-{slot}.jsonl", [row for row in lanes if row["started_at"] is None or row["started_at"] <= at])
     progress = root.parent / ("progress" if status == "ok" else "absent")
     return export_tick(root, settings, at=at, progress=progress, observations=source)
 
@@ -2165,12 +2165,16 @@ LIFECYCLE_KEYS = {
         held_lane("launching", lane_id="lid-c", run_id="run-3", started=120),
     ], False, [outcome("pass", 0, 120), outcome("timeout", 60, 210, ordinal="a2"),
                outcome("never-launched", ordinal="a3")]),
+    ([held_lane("reported", finished=100), {**held_lane("reported", finished=100), "started_at": None}], False,
+     [outcome("incomplete", 0)]),
+    ([held_lane("reported", finished=100), {**held_lane("timed-out", finished=200), "started_at": None}], False,
+     [outcome("incomplete", 0)]),
 ], ids=[
     "running-present", "running-absent", "launching-called", "launching-uncalled", "reported", "reported-unfinished",
     "timed-out", "cancelled", "dropped-launched", "gap-launched", "dropped-unlaunched", "gap-unlaunched",
     "unrecognized", "launch-failed", "brief-refused", "other-reason", "no-reason", "unreadable",
     "reported-and-timed-out", "running-and-reported", "reported-and-cancelled", "carry-in", "sub-resolution",
-    "finish-before-launch", "roster-order",
+    "finish-before-launch", "roster-order", "sibling-masks-untimed-report", "sibling-masks-untimed-timeout",
 ])
 def test_ledger_maps_each_held_lifecycle_to_one_outcome(tmp_path, monkeypatch, lanes, absent, rows):
     monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))

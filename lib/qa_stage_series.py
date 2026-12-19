@@ -790,8 +790,10 @@ def _outcome(lanes: list[dict], present: bool, first_at: float, quantize: Callab
         lane["started_at"] for lane in lanes if lane["state"] in _INVOKED and lane["started_at"] is not None
     ]
     launched = quantize(min(launches)) if launches else None
-    if "unrecognized" in states or any(lane["lifecycle_unreadable"] for lane in lanes) or (
-        launched is None and states & _INVOKED
+    if "unrecognized" in states or any(
+        lane["lifecycle_unreadable"]
+        or lane["state"] in _INVOKED and lane["launch_called_at"] is None and lane["started_at"] is None
+        for lane in lanes
     ):
         return HeldOutcome("incomplete", first_at if launched is None else launched)
     if launched is None:
