@@ -2165,7 +2165,7 @@ class QaWorker:
             record_runner_moved(connection, plan.detail.run_id, backup)
             _record_runner_moved_event(
                 connection, job, assigned=primary, from_runner=primary, to_runner=backup,
-                reason="circuit-open", stage="claim", now=now,
+                reason="circuit-open", stage="claim", now=now, attempt=job.request.attempt, lane=1,
             )
             connection.commit()
         self.log(f"qa job {job.id}: moved {primary} -> {backup} (circuit-open)")
@@ -4232,17 +4232,19 @@ class QaWorker:
                 ).rowcount == 1
                 if moved:
                     record_runner_moved(connection, row.run_id, chosen)
-                    if assignment is not None:
-                        _record_runner_moved_event(
-                            connection,
-                            job,
-                            assigned=assignment.selected,
-                            from_runner=from_runner,
-                            to_runner=chosen,
-                            reason=reason,
-                            stage="launch",
-                            now=now,
-                        )
+                    ordered = assignment is None
+                    _record_runner_moved_event(
+                        connection,
+                        job,
+                        assigned=plan.detail.runner if assignment is None else assignment.selected,
+                        from_runner=from_runner,
+                        to_runner=chosen,
+                        reason=reason,
+                        stage="launch",
+                        now=now,
+                        attempt=job.request.attempt if ordered else None,
+                        lane=row.lane_no if ordered else None,
+                    )
             connection.commit()
         return (replace(row, runner=chosen, launch_called_at=now) if moved and chosen is not None else None), skipped
 
@@ -4302,8 +4304,10 @@ class QaWorker:
                     payload = json.loads(row["detail"])
                 except json.JSONDecodeError:
                     continue
+                # Ordered moves spend a shared account only through the in-memory limit and qa-requeued.
                 if (
                     isinstance(payload, Mapping)
+                    and payload.get("policy") != "ordered"
                     and payload.get("reason") == "launch-usage-limit"
                     and payload.get("from") in backed_off
                 ):
@@ -5377,14 +5381,17 @@ def _record_runner_moved_event(
     reason: MoveReason,
     stage: Literal["claim", "launch"],
     now: float,
+    attempt: int | None = None,
+    lane: int | None = None,
 ) -> None:
     if reason not in MOVE_REASONS:
         raise ValueError(f"unknown move reason {reason!r}")
-    payload = json.dumps(
-        {"assigned": assigned, "from": from_runner, "reason": reason, "stage": stage, "to": to_runner},
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    data: dict[str, object] = {
+        "assigned": assigned, "from": from_runner, "reason": reason, "stage": stage, "to": to_runner,
+    }
+    if attempt is not None and lane is not None:
+        data.update(policy="ordered", attempt=attempt, lane=lane)
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":"))
     connection.execute(
         """
         INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at)
