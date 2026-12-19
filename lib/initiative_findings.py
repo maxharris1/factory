@@ -202,15 +202,16 @@ def _mismatch(event: _Event, finding: DeferredFinding, revision: str, divergent:
     return None
 
 
-def _evidence_gap(check: Recheck, heads: set[str], slice_tickets: set[str]) -> str | None:
+def _evidence_gap(check: Recheck, changes_by_head: dict[str, set[str]], slice_tickets: set[str]) -> str | None:
     receipt = check.verification.receipt
     if receipt and receipt.intent_revision != check.intent_revision:
         return "stale-revision"
     if check.verification.status != "verified" or receipt is None:
         return "unverified"
-    if check.head not in heads or receipt.tested_head != check.head:
+    if check.head not in changes_by_head or receipt.tested_head != check.head:
         return "wrong-head"
-    if receipt.issue_key == check.change or receipt.issue_key in slice_tickets:
+    issuer = receipt.issue_key
+    if issuer == check.change or issuer in changes_by_head[check.head] or issuer in slice_tickets:
         return "not-independent"
     return None
 
@@ -236,17 +237,20 @@ def assess(
         source = finding.source.identity
         observations = []
         matched = []
+        changes_by_head: dict[str, set[str]] = {}
         for exposure, divergent in linked.get(source, ()):
             if reason := _mismatch(exposure, finding, revision, divergent):
                 observations.append(Observation(exposure.event_id, reason))
             else:
                 matched.append(exposure)
+                changes_by_head.setdefault(exposure.head, set()).add(exposure.change)
 
-        heads = {item.head for item in matched}
         counted = []
         candidates = checks.get(source, ())
         for check, divergent in candidates:
-            reason = _mismatch(check, finding, revision, divergent) or _evidence_gap(check, heads, slice_tickets)
+            reason = _mismatch(check, finding, revision, divergent) or _evidence_gap(
+                check, changes_by_head, slice_tickets
+            )
             if reason:
                 observations.append(Observation(check.event_id, reason))
             elif not missing:

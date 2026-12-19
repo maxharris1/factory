@@ -220,6 +220,33 @@ def test_missing_independent_evidence_is_unresolved(initiative, linked, recheck,
     assert result.counted == ()
 
 
+@pytest.mark.parametrize(("change", "shared_head"), [("issue-999", False), ("issue-404", True)])
+def test_relabelled_recheck_rejects_consumer_receipt(initiative, linked, recheck, change, shared_head):
+    exposures = [linked]
+    if shared_head:
+        exposures.append(replace(linked, event_id="event-2", change=change))
+    receipt = replace(recheck.verification.receipt, issue_key=linked.change)
+    check = replace(recheck, event_id="r1", change=change, verification=Verification("verified", receipt=receipt))
+
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], exposures, [check])
+
+    assert result.status == "unresolved"
+    assert result.missing == ("independent-evidence",)
+    assert result.observations == (Observation("r1", "not-independent"),)
+    assert result.counted == ()
+
+
+def test_independent_receipt_counts_on_a_shared_head(initiative, linked, recheck):
+    second = replace(linked, event_id="event-2", change="issue-404")
+    check = replace(recheck, event_id="r1", change=second.change)
+
+    (result,) = assess(initiative, PROJECT, [finding(initiative)], [linked, second], [check])
+
+    assert result.counted == (check,)
+    assert result.observations == ()
+    assert result.missing == ()
+
+
 @pytest.mark.parametrize(
     ("changes", "reason"),
     [
