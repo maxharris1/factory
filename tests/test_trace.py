@@ -2,6 +2,7 @@ import gc
 import json
 import sqlite3
 import subprocess
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from tests.test_dispatch_failover import (  # noqa: F401 - rig and review_action
     REVIEW_POOL,
     cancellations,
     codex_review,
+    decisions,
     headroom,
     jobs,
     lane_limited,
@@ -469,6 +471,45 @@ def test_queue_wait_tells_a_recorded_wait_from_no_earlier_observation(rig, contr
                 assert item.queue.first_wait is item.queue.last_wait is None
 
 
+def test_an_earlier_eligible_check_differs_from_no_earlier_check(rig) -> None:
+    dispatcher, queue, now, roles = rig
+    roles["review"] = REVIEW_POOL[:3]
+    checked = codex_review(queue, dedupe="checked")
+    dispatcher.reconcile_jobs()
+    now[0] = 105.0
+    unchecked = codex_review(queue, dedupe="unchecked")
+    lane_limited(queue, "codex", now[0])
+    headroom(queue, "gemini", 0.10, now[0])
+    now[0] = 110.0
+    dispatcher.reconcile_jobs()
+
+    successors = {job.dedupe_key.removeprefix("failover:"): job for job in jobs(queue)[2:]}
+    found = {item.job_id: item for item in trace.attempts(queue.path, "owner/repo", "42")}
+    pairs = {
+        review.id: (found[review.id].queue, found[successors[review.id].id].queue)
+        for review in (checked, unchecked)
+    }
+    for queue_wait in pairs[checked.id]:
+        assert (queue_wait.source_check, queue_wait.eligible_at) == ("eligible-observed", 100.0)
+    for queue_wait in pairs[unchecked.id]:
+        assert (queue_wait.source_check, queue_wait.eligible_at) == ("none-observed", None)
+
+    def shared(queue_wait):
+        shown = asdict(queue_wait)
+        for field in ("source_check", "eligible_at", "enqueued_at", "origin_row", "successor_row"):
+            shown.pop(field)
+        return shown
+
+    for original, successor in zip(pairs[checked.id], pairs[unchecked.id]):
+        assert shared(original) == shared(successor)
+    for original, _ in pairs.values():
+        assert original.picked_up_at is original.wait_seconds is None
+        assert original.wait_record == "none-observed"
+        assert original.disposition == "rerouted"
+    assert decisions(queue, checked.id)[-1] == decisions(queue, unchecked.id)[-1]
+    assert decisions(queue, checked.id)[-1][2].startswith("reroute ")
+
+
 def test_missing_history_is_never_a_zero_wait(tmp_path: Path) -> None:
     db = Db(tmp_path / "orch.db")
     db.job("j-orphan", created_at=300.0, state="running")
@@ -601,6 +642,13 @@ def _queue_wait_scenario(rig, scenario: str) -> SQLiteJobQueue:
     dispatcher, queue, now, roles = rig
     roles["review"] = REVIEW_POOL[:3]
     codex_review(queue)
+    if scenario == "eligible":
+        dispatcher.reconcile_jobs()
+        now[0] += 10
+        lane_limited(queue, "codex", now[0])
+        headroom(queue, "gemini", 0.99, now[0])
+        dispatcher.reconcile_jobs()
+        return queue
     lane_limited(queue, "codex", now[0])
     if scenario == "legacy":
         now[0] += 10
@@ -628,7 +676,7 @@ def _trace_json(queue: SQLiteJobQueue, capsys: pytest.CaptureFixture[str]) -> li
     return json.loads(capsys.readouterr().out)
 
 
-@pytest.mark.parametrize("scenario", ["legacy", "queued", "rerouted"])
+@pytest.mark.parametrize("scenario", ["legacy", "queued", "rerouted", "eligible"])
 def test_queue_wait_examples_match_the_doc(
     rig, scenario: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -639,6 +687,7 @@ def test_queue_wait_examples_match_the_doc(
     assert shown == json.loads(example)[scenario]
 
 
+FORGED_ELIGIBLE = "eligible source=available account=sentinel@example.com on sentinel-host Rate limit org-SENTINEL"
 FORGED_MOVE = "retargeted queued review from codex to cursor reason=Rate limit hit for org-SENTINEL token=sk-SENTINEL"
 
 
@@ -646,6 +695,10 @@ def test_queue_wait_output_holds_no_identifiers_or_raw_text(
     rig, capsys: pytest.CaptureFixture[str]
 ) -> None:
     queue = _queue_wait_scenario(rig, "rerouted")
+    assert all(
+        (item.queue.source_check, item.queue.eligible_at) == ("none-observed", None)
+        for item in trace.attempts(queue.path, "owner/repo", "42")
+    )
     original, successor = jobs(queue)
     forged = "wait source=quota-or-account-limit codex=Rate limit hit for org-SENTINEL token=sk-SENTINEL"
     with sqlite3.connect(queue.path) as connection:
@@ -662,6 +715,7 @@ def test_queue_wait_output_holds_no_identifiers_or_raw_text(
         for job_id, event, detail, at in (
             (original.id, RUN_EXITED, "exit 1 on sentinel-host: SENTINEL-PROVIDER-MESSAGE", 112.0),
             (original.id, "queue-decision-last", forged, 115.0),
+            (original.id, "queue-decision", FORGED_ELIGIBLE, 114.0),
             (original.id, "rerouted", FORGED_MOVE, 116.0),
         ):
             connection.execute(
@@ -690,6 +744,7 @@ def test_queue_wait_output_holds_no_identifiers_or_raw_text(
     for row in rows:
         assert (row["queue"]["first_wait"], row["queue"]["first_wait_at"]) == (WAIT, 100.0)
         assert (row["queue"]["last_wait"], row["queue"]["last_wait_at"]) == ("unknown", 115.0)
+        assert (row["queue"]["source_check"], row["queue"]["eligible_at"]) == ("unknown", 114.0)
         assert row["queue"]["moves"] == [
             {"at": 116.0, "moved_from": None, "moved_to": None, "reason": "unknown"}
         ]

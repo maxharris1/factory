@@ -4,11 +4,12 @@
 
 ## Example
 
-[`test_queue_wait_examples_match_the_doc`](../../tests/test_trace.py) runs `orch trace --json` on three synthetic tickets and checks that their `queue` objects match this block. Each ticket has one Codex review of a Claude build, with Codex lane-limited. All times are fake-clock seconds.
+[`test_queue_wait_examples_match_the_doc`](../../tests/test_trace.py) runs `orch trace --json` on four synthetic tickets and checks that their `queue` objects match this block. Each ticket has one Codex review of a Claude build, with Codex lane-limited. All times are fake-clock seconds.
 
 - **legacy:** Gemini had headroom, so the first reconcile rerouted the review. The `queue-decision` rows are deleted afterwards, since tickets from before the dispatcher recorded decisions have none.
 - **queued:** Gemini is below the placement floor. Two reconciles, at 100 and 110, record the same wait, and the review is still queued.
 - **rerouted:** the queued ticket continues. At 120 Gemini has headroom again, the review fails over to Gemini, and the device pool picks up the successor at 125.
+- **eligible:** a reconcile at 100 finds Codex placeable, before its lane limit. At 110 Codex is lane-limited and Gemini is below the placement floor, so the review waits and is still queued. Its `source_check` reads `eligible-observed` at 100, where the queued ticket reads `none-observed`.
 
 ```json
 {
@@ -21,6 +22,8 @@
       "last_wait_at": null,
       "first_wait": null,
       "last_wait": null,
+      "source_check": "none-observed",
+      "eligible_at": null,
       "disposition": "rerouted",
       "successor_row": 1,
       "picked_up_at": null,
@@ -35,6 +38,8 @@
       "last_wait_at": null,
       "first_wait": null,
       "last_wait": null,
+      "source_check": "none-observed",
+      "eligible_at": null,
       "disposition": "running",
       "successor_row": null,
       "picked_up_at": 115.0,
@@ -51,6 +56,8 @@
       "last_wait_at": 110.0,
       "first_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
       "last_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "source_check": "none-observed",
+      "eligible_at": null,
       "disposition": "queued",
       "successor_row": null,
       "picked_up_at": null,
@@ -67,6 +74,8 @@
       "last_wait_at": 110.0,
       "first_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
       "last_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "source_check": "none-observed",
+      "eligible_at": null,
       "disposition": "rerouted",
       "successor_row": 1,
       "picked_up_at": null,
@@ -81,10 +90,30 @@
       "last_wait_at": 110.0,
       "first_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
       "last_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "source_check": "none-observed",
+      "eligible_at": null,
       "disposition": "running",
       "successor_row": null,
       "picked_up_at": 125.0,
       "wait_seconds": 25.0,
+      "moves": []
+    }
+  ],
+  "eligible": [
+    {
+      "origin_row": 0,
+      "enqueued_at": 100.0,
+      "wait_record": "recorded",
+      "first_wait_at": 110.0,
+      "last_wait_at": 110.0,
+      "first_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "last_wait": "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit",
+      "source_check": "eligible-observed",
+      "eligible_at": 100.0,
+      "disposition": "queued",
+      "successor_row": null,
+      "picked_up_at": null,
+      "wait_seconds": null,
       "moves": []
     }
   ]
@@ -96,6 +125,7 @@
 - **Rows, not ids.** `origin_row` and `successor_row` are indices into the same `--json` array. `origin_row` is the job the failover chain started from; a job that never failed over points at itself. `successor_row` is the job that replaced this one. When four reviews reroute on the same tick, each original still points at exactly its own successor.
 - **`recorded` vs `none-observed`.** `recorded` means at least one `wait` decision was stored for this job or the job it failed over from. `first_wait` is the first wait recorded, and `last_wait` is the newest. A successor shows its original's waits. `none-observed` means no wait was stored. It does not mean the job never waited.
 - **A wait detail.** `wait source=<category> <harness>=<category> ...` names the requested harness's category first, then each alternative in pool order. Harness names are `claude`, `codex`, `cursor` and `gemini`. A category is one of `quota-or-account-limit`, `placement-capacity`, `routing-exclusion`, `writer-independence`, `available`, `chosen` or `unknown`. Any stored detail outside that grammar reads `"unknown"`, and its time is kept.
+- **`source_check` and `eligible_at`.** `eligible-observed` means a failover check found this job's requested harness placeable at `eligible_at`, and a later check recorded a wait or reroute for the same job or the job it failed over from. Only the newest such check before each decision is kept, as one `eligible source=available` row under `QUEUE_DECISION_CHANGES`. `none-observed` with `eligible_at: null` means no such row was stored. It does not mean the harness was never placeable. A stored `eligible` detail outside that exact text reads `"unknown"`, and its time is kept. Eligibility never shows a pickup, an idle worker or a skipped poll: it says only that the dispatcher's own placement check passed then.
 - **`null` is never `0`.** `picked_up_at` and `wait_seconds` are `null` when trace cannot see a pickup. `wait_seconds` runs from the origin's `enqueued_at` to this job's pickup.
 - **`disposition`** is the job state, or `rerouted` when a failover cancelled the job.
 - **`moves`** lists each in-place move of this job or a job in its failover chain, oldest first: `{"at", "moved_from", "moved_to", "reason"}`. Ticket processing moves a queued job without cancelling it, so the job keeps its id, attempt and `enqueued_at`, and `wait_seconds` still runs from the first enqueue. A failover instead cancels the job and queues a successor, which shows as `disposition: "rerouted"` and a `successor_row`, not as a move. `reason` is the category the dispatcher decided on when the job moved:
@@ -121,3 +151,4 @@ Trace cannot show these facts for an earlier wait. Most were never stored. Facts
 8. **The origin of a broken, garbled or looping `failover_of` chain.** `origin_row` and `enqueued_at` are `null`.
 9. **The original text of a detail outside the grammar.** It stays in `job_events.detail`, but trace shows `unknown`, so a raw provider message or credential never reaches its output.
 10. **Which guard fact and which readings were behind a move's `quota-or-account-limit`.** The dispatcher stores only the category. It does not store whether the harness was signed out, held on an account or lane-limited, or what headroom it read, and a balance read now cannot explain an earlier move. A move from before the dispatcher stored a reason reads `unknown`, because the same move can follow a routing change or a hold.
+11. **An eligible check that no decision followed, or whose record did not fit.** The dispatcher keeps the newest eligible check in memory and writes it only with the next recorded wait or reroute. A restart loses it, and a job that is claimed, cancelled or finished while eligible leaves no eligible row, nor does one moved in place to another harness before the decision. Once a wait pair no longer fits under `QUEUE_DECISION_CHANGES`, the check is dropped. Earlier eligible checks before the same decision leave no times.
