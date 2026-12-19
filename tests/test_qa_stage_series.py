@@ -5,6 +5,7 @@ import functools
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -13,12 +14,16 @@ import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
 from lib import qa_stage_series as series
+from lib.brief.qa import LaneKind
 from lib.qa_lane_progress import (
     BRIEF_REFUSED,
+    PROVIDER_STATES,
+    STOP_REPLY_CLASSES,
     Attempt,
     LaneProgress,
     LaunchFailureClass,
@@ -36,12 +41,13 @@ from lib.qa_lane_progress import (
     fold_read,
     observe,
 )
-from lib.qa_stage_budget import parse_policy
+from lib.qa_stage_budget import Stratum, parse_policy
 from lib.qa_stage_replay import ReplaySpec, load_snapshots
 from lib.qa_stage_series import (
     MAX_CONFLICTS_PER_SLOT,
     MAX_SLOTS,
     Seal,
+    SealReason,
     SettingsMismatch,
     StudyError,
     StudySettings,
@@ -1665,3 +1671,116 @@ def test_seal_output_is_owner_only_and_carries_only_tokens_digest_slots_and_coun
     assert str(refused.value) == "unwritable" and refused.value.__cause__ is None
     assert not (tmp_path / "out").exists() and not list(tmp_path.glob(".out.*"))
     assert tree(tmp_path / "good") == before
+
+
+SEALED_KEYS = frozenset({
+    "schema", "status", "spec", "slots", "attempts", "facts", "excluded", "reason", "slot",
+    "expected", "ok", "missed", "clamped", "revisions", "unidentified", "unknown-role",
+    "ordinal", "project", "pr", "runner", "role", "number", "stratum", "first_slot",
+    "at", "attempt", "lane_id", "run_id", "seen_at", "worker_seen_at", "produced_at", "fact",
+    "provider", "stop", "launch_failure",
+})
+SEALED_TOKENS = frozenset({
+    "claude-cloud", "heartbeat", "observer-unavailable", "sealed", "failed", SEAL.spec.digest,
+    *get_args(LaneKind), *get_args(Stratum), *get_args(SealReason), *(m.name for m in Milestone),
+    *PROVIDER_STATES, *STOP_REPLY_CLASSES, *(c.value for c in LaunchFailureClass),
+})
+CANARY_A1 = Attempt("cnrylaneq7", "cnryrunq7", 1, "claude-cloud")
+CANARY_A2 = Attempt("cnrylaneq7", "cnryrunq7", 2, "claude-cloud")
+CANARY_STEPS = {
+    0: [
+        (CANARY_A1, [ACCEPTED], {}),
+        (CANARY_A2, [], {"launch_failure": LaunchFailureClass.NO_REPLY, "stop": StopReply("acknowledged", T0)}),
+    ],
+    2: [(CANARY_A1, [ACCEPTED, STARTED], {
+        "provider": ProviderState("running", T0 + 100), "heartbeat_at": T0 + 110, "observer": "unavailable",
+    })],
+}
+
+
+def leaves(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield "key", key
+            yield from leaves(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from leaves(item)
+    else:
+        yield "value", value
+
+
+def fact_kind(fact):
+    if isinstance(fact, dict):
+        return next(iter(fact.keys() & {"launch_failure", "stop", "provider"}))
+    return fact if fact in ("heartbeat", "observer-unavailable") else "milestone"
+
+
+@pytest.mark.parametrize("source", ["export", "db"])
+def test_sealed_files_are_owner_only_and_carry_only_ordinals(tmp_path, umask, monkeypatch, source):
+    os.umask(0o022)
+    sources = canary_sources(tmp_path / "sources", source)
+    progress = tmp_path / "progress"
+    progress.mkdir()
+    roots = {name: tmp_path / name for name in ("good", "bad")}
+    for root in roots.values():
+        init_study(root, SEAL)
+    for slot in range(5):
+        for attempt, milestones, fields in CANARY_STEPS.get(slot, []):
+            write_attempt(progress, attempt, milestones, pool_member=CANARY_POOL_MEMBER, **fields)
+        for name, root in roots.items():
+            given = tmp_path / "absent" if (name, slot) == ("bad", 4) else progress
+            tick = export_tick(root, SEAL, at=T0 + 60 * slot, progress=given, **sources)
+            assert tick.status == ("missed" if given != progress else "ok")
+    assert CANARY_POOL_MEMBER in "".join(p.read_text() for p in progress.rglob("*.json"))
+    os.umask(umask)
+
+    outs = {name: tmp_path / f"{name}-out" for name in roots}
+    assert seal_study(roots["good"], SEAL, outs["good"]) == Seal("sealed")
+    assert_sealed(outs["good"], [0, 1, 2, 3, 4], [])
+    assert seal_study(roots["bad"], SEAL, outs["bad"]) == Seal("failed", "decisive-miss", 4)
+    assert_seal(outs["bad"], failed_bytes("decisive-miss", 4))
+
+    roster = json.loads((outs["good"] / "seal.json").read_bytes())["attempts"]
+    assert sorted((entry["number"], entry["first_slot"]) for entry in roster) == [(1, 0), (1, 0), (2, 0)]
+    kinds = {
+        fact_kind(fact["fact"])
+        for path in outs["good"].glob("project-*/snapshots/*.json")
+        for item in json.loads(path.read_bytes())["attempts"] for fact in item["facts"]
+    }
+    assert kinds == {"milestone", "launch_failure", "stop", "provider", "heartbeat", "observer-unavailable"}
+
+    for name, out in outs.items():
+        root = roots[name]
+        pseudonyms = set()
+        for path in (root / "ticks").glob("*.json"):
+            for project, rows in json.loads(path.read_bytes()).get("projects", {}).items():
+                pseudonyms.add(project)
+                pseudonyms.update(row[field] for row in rows for field in ("attempt", "pr") if row[field] is not None)
+        assert len(pseudonyms) >= 4
+        words = [word.casefold() for word in (
+            *CANARIES, PROJECT, PROJECT.swapcase(), OTHER, str(tmp_path), ".tmp", "://", "launch-failed",
+            "free text", (root / "key").read_bytes().hex(), *pseudonyms,
+        )]
+        for path in every_path(out)[1:]:
+            relative = path.relative_to(out)
+            assert re.fullmatch(r"seal\.json|project-[1-9][0-9]*|snapshots|(0|[1-9][0-9]*)\.json", path.name)
+            assert path.lstat().st_mode & 0o7777 == (0o700 if path.is_dir() else 0o600)
+            text = str(relative) + ("" if path.is_dir() else path.read_bytes().decode())
+            assert not [word for word in words if word in text.casefold()], relative
+            if path.is_dir():
+                continue
+            for kind, leaf in leaves(json.loads(path.read_bytes())):
+                if kind == "key":
+                    assert leaf in SEALED_KEYS, (relative, leaf)
+                elif isinstance(leaf, str):
+                    assert leaf in SEALED_TOKENS or re.fullmatch(r"a[1-9][0-9]*", leaf), (relative, leaf)
+                else:
+                    assert leaf is None or type(leaf) is int or (type(leaf) is float and math.isfinite(leaf)), (
+                        relative, leaf,
+                    )
+        assert out.lstat().st_mode & 0o7777 == 0o700
+
+        with pytest.raises(StudyError) as refused:
+            seal_study(root, SEAL, out)
+        assert str(refused.value) == "exists" and str(tmp_path) not in repr(refused.value)
