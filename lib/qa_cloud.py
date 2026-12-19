@@ -1695,6 +1695,15 @@ class _FinalProbe:
     in_time: bool = False
 
 
+def _mixed_target(
+    assignment: Assignment | None, runner: str
+) -> tuple[str, str, tuple[tuple[str, str], ...]] | None:
+    """The mixed record's launch profile when ``runner`` is its selected runner."""
+    if assignment is None or runner != assignment.selected:
+        return None
+    return assignment.mixed_lane
+
+
 @dataclass
 class QaWorker:
     queue: SQLiteJobQueue
@@ -2217,7 +2226,9 @@ class QaWorker:
             reasons: dict[str, MoveReason] = {}
             chosen: str | None = None
             for candidate in candidates:
-                ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=spent)
+                ineligible = self._ineligible_reason(
+                    connection, job, candidate, plan.qa, now, spent=spent, assignment=assignment
+                )
                 if ineligible is None:
                     chosen = candidate
                     break
@@ -2266,7 +2277,7 @@ class QaWorker:
             return
         runner = rows[0].runner
         with self.queue.connect() as connection:
-            if self._paused(connection, runner, plan.qa, self.queue.now()) is not None:
+            if self._paused(connection, runner, plan.qa, self.queue.now(), plan.detail.assignment) is not None:
                 return
         taken = {row.slice for row in rows}
         for item in plan.slices:
@@ -2327,7 +2338,7 @@ class QaWorker:
         replayed = row.launch_called_at is not None
         recovered = replayed and runner != LOCAL_DOCKER_RUNNER
         with self.queue.connect() as connection:
-            if self._yields(connection, job.id, runner, plan.qa, self.queue.now()) is not None:
+            if self._yields(connection, job.id, runner, plan.qa, self.queue.now(), plan.detail.assignment) is not None:
                 return "deferred"
             if not recovered:
                 row = replace(row, launch_called_at=self.queue.now())
@@ -2341,7 +2352,7 @@ class QaWorker:
             if first and plan.detail.assignment is not None:
                 unusable: MoveReason | None = (
                     "unconfigured"
-                    if not self._configured(plan.qa, runner)
+                    if not self._configured(plan.qa, runner, plan.detail.assignment)
                     else "unregistered" if runner not in self.runners else None
                 )
                 persistent_spent: frozenset[str] = frozenset()
@@ -2504,8 +2515,12 @@ class QaWorker:
     def _is_trial(self, runner: str) -> bool:
         return self.trial is not None and runner == self.trial.runner
 
-    def _configured(self, qa: QaConfig, runner: str) -> bool:
-        return any(item.name == runner for item in qa.runners) or self._is_trial(runner)
+    def _configured(self, qa: QaConfig, runner: str, assignment: Assignment | None = None) -> bool:
+        return (
+            any(item.name == runner for item in qa.runners)
+            or self._is_trial(runner)
+            or _mixed_target(assignment, runner) is not None
+        )
 
     def _trial_launch(self, plan: RunPlan, row: LaneRow, lane: Lane) -> Launched:
         trial = self.trial
@@ -2690,8 +2705,9 @@ class QaWorker:
         )
         assignment = plan.detail.assignment
         params: tuple[tuple[str, str], ...] = ()
-        if assignment is not None and assignment.mixed_lane is not None and runner == assignment.selected:
-            environment, model, params = assignment.mixed_lane
+        mixed = _mixed_target(assignment, runner)
+        if mixed is not None:
+            environment, model, params = mixed
         elif self.trial is not None and runner == self.trial.runner:
             environment, model = runner, self.trial.model
         else:
@@ -4101,7 +4117,9 @@ class QaWorker:
                     for candidate in assignment.order:
                         if candidate in unserved_reasons:
                             continue
-                        ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=all_spent)
+                        ineligible = self._ineligible_reason(
+                            connection, job, candidate, plan.qa, now, spent=all_spent, assignment=assignment
+                        )
                         if ineligible is not None:
                             unserved_reasons[candidate] = ineligible
                     if _record_unserved_event(
@@ -4143,7 +4161,9 @@ class QaWorker:
             chosen: str | None = None
             for candidate in following:
                 if assignment is not None:
-                    ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=all_spent)
+                    ineligible = self._ineligible_reason(
+                        connection, job, candidate, plan.qa, now, spent=all_spent, assignment=assignment
+                    )
                     if ineligible is not None:
                         skipped[candidate] = ineligible
                         continue
@@ -4250,15 +4270,16 @@ class QaWorker:
         now: float,
         *,
         spent: frozenset[str] = frozenset(),
+        assignment: Assignment | None = None,
     ) -> MoveReason | None:
-        if not self._configured(qa, runner):
+        if not self._configured(qa, runner, assignment):
             return "unconfigured"
         if self._is_trial(runner) and job.id in self._trial_refused:
             return "trial-refused"
         pre = self._pre_plan_ineligible_reason(connection, job, runner, now, spent=spent)
         if pre is not None:
             return pre
-        if self._paused(connection, runner, qa, now) is not None:
+        if self._paused(connection, runner, qa, now, assignment) is not None:
             return "paused"
         recipient = self.shares_usage_with.get(runner)
         if recipient is not None and recipient in self._owed(connection, job.id):
@@ -4270,21 +4291,27 @@ class QaWorker:
         return None
 
     def _paused(
-        self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float
+        self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float,
+        assignment: Assignment | None = None,
     ) -> lane_limit.LaneLimit | None:
         recipient = self.shares_usage_with.get(runner)
         if recipient is None:
             return None
-        environment = next((item.environment for item in qa.runners if item.name == runner), None)
+        mixed = _mixed_target(assignment, runner)
+        environment = (
+            mixed[0] if mixed is not None
+            else next((item.environment for item in qa.runners if item.name == runner), None)
+        )
         return lane_limit.recipient_paused(connection, recipient, now, self.serving.get(runner, {}).get(environment))
 
     def _yields(
-        self, connection: sqlite3.Connection, job_id: str, runner: str, qa: QaConfig, now: float
+        self, connection: sqlite3.Connection, job_id: str, runner: str, qa: QaConfig, now: float,
+        assignment: Assignment | None = None,
     ) -> str | None:
         recipient = self.shares_usage_with.get(runner)
         if recipient is None:
             return None
-        limit = self._paused(connection, runner, qa, now)
+        limit = self._paused(connection, runner, qa, now, assignment)
         if limit is not None:
             return f"{recipient}: {lane_limit.label(limit)}"
         serving = self.recipient_serving(connection, recipient)

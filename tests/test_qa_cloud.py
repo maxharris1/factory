@@ -50,7 +50,7 @@ from lib.commands import qa as qa_command
 from lib.brief.qa import SCENARIO_MARKER_TEMP, WORKTREE
 from lib.dispatch import qa as qa_dispatch
 from lib.dispatch.schema import ensure_qa_lanes
-from lib.factory_md import QA_RUNNERS, QaAllocation, QaRunner
+from lib.factory_md import QA_RUNNERS, QaAllocation, QaMix, QaRunner
 from lib.handoff import HandoffError, parse_comment
 from lib.linear_upload import HttpLinear, LinearClient
 from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
@@ -7732,6 +7732,69 @@ def test_activate_1_rebuilt_worker_keeps_mixed_assignment(tmp_path: Path, case: 
     assert _assignment_events(lab, job_id, "qa-runner-moved") == []
     assert _assigned_job(lab, job_id) == record
     assert "Runner: assigned cursor-cloud, accepted cursor-cloud\n" in lab.only_comment()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    ("configured", "ticket", "runner", "expected"),
+    [
+        ("claude-cloud", "1", "cursor-cloud", ("web", "grok-4.7-xhigh", (("effort", "high"),))),
+        ("cursor-cloud", "6", "claude-cloud", ("ci", "claude-opus-5-5", ())),
+    ],
+    ids=["cursor-on-claude-project", "claude-on-cursor-project"],
+)
+def test_activate_1_mixed_lane_launches_runner_absent_from_legacy_list(
+    tmp_path: Path, configured: str, ticket: str, runner: str, expected: tuple,
+) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=(configured,))
+    qa = replace(
+        MIXED_QA, runners=tuple(item for item in MIXED_QA.runners if item.name == configured),
+        mix=QaMix(7, (("claude-cloud", "ci"), ("cursor-cloud", "web"), ("gemini-cloud", "ci"))),
+    )
+    record = resolve_activation(
+        repo=REPO, ticket=ticket, qa=qa, saved_mix=save_mix(tmp_path / "mix.db"), opt_in=MIXED_OPT_IN,
+        readiness=QUALIFIED, readers=READERS, workers=WORKERS, now=MIXED_NOW,
+    ).assignment_record
+    assert record is not None and record["selected"]["runner"] == runner
+    job_id = _enqueue_assigned(lab, ticket, runner, configured)
+    _set_assignment(lab, job_id, record)
+    lab.tick(3)
+
+    [lane] = lab.fakes[runner].launched
+    assert (lane.environment_name, lane.model, lane.model_params) == expected
+    assert lab.fakes[configured].launched == []
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+    assert lab.run.rows("SELECT runner FROM qa_lanes WHERE job_id = ?", job_id) == [(runner,)]
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+    assert _assignment_events(lab, job_id, "qa-unserved") == []
+    assert f"Runner: assigned {runner}, accepted {runner}\n" in lab.only_comment()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_activate_1_unlisted_mixed_lane_still_moves_to_configured_fallback(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud",))
+    qa = replace(
+        MIXED_QA, runners=MIXED_QA.runners[1:],
+        mix=QaMix(7, (("claude-cloud", "ci"), ("cursor-cloud", "web"), ("gemini-cloud", "ci"))),
+    )
+    record = resolve_activation(
+        repo=REPO, ticket="1", qa=qa, saved_mix=save_mix(tmp_path / "mix.db"), opt_in=MIXED_OPT_IN,
+        readiness=QUALIFIED, readers=READERS, workers=WORKERS, now=MIXED_NOW,
+    ).assignment_record
+    assert record is not None and record["selected"]["runner"] == "cursor-cloud"
+    job_id = _enqueue_assigned(lab, "1", "cursor-cloud", "claude-cloud")
+    _set_assignment(lab, job_id, record)
+    lab.fakes["cursor-cloud"].launch_errors.append(UsageLimit("rate limited"))
+    lab.tick(3)
+
+    assert lab.fakes["cursor-cloud"].launched == []
+    [lane] = lab.fakes["claude-cloud"].launched
+    assert lane.model_params == ()
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [{
+        "assigned": "cursor-cloud", "from": "cursor-cloud", "reason": "launch-usage-limit", "stage": "launch",
+        "to": "claude-cloud",
+    }]
 
 
 def _trial_outcome(
