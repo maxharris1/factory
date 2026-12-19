@@ -35,7 +35,7 @@ from lib.qa_lane_progress import (
 )
 from lib.qa_stage_budget import BudgetPolicy, stratum_of
 from lib.qa_stage_clock import Observation, StageKey, _holes, replay, stage_clock
-from lib.qa_stage_replay import HeldOutcome, OutcomeKind, ReplaySpec, _observation
+from lib.qa_stage_replay import _CENSORED, HeldOutcome, OutcomeKind, ReplaySpec, _observation
 from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
 MAX_SLOTS = 50_000
@@ -477,6 +477,7 @@ def seal_study(root: Path, settings: StudySettings, out: Path) -> Seal:
                 "attempts": list(timeline.roster.values()),
                 "facts": {"clamped": timeline.clamped, "revisions": len(timeline.revised)},
                 "excluded": timeline.excluded,
+                "census": timeline.census(),
             }
             for n in timeline.projects.values():
                 _write_private(tmp / f"project-{n}" / "held-outcomes.json", _canonical(timeline.ledger(n)))
@@ -567,11 +568,9 @@ def _reads(record: ObservationRecord, after: float) -> dict[float, tuple[_Read, 
     spacing replace evicted quiet intervals; the worker never made them. They fall only after `after`, so they are
     never late facts.
     """
-    if "unknown:not-recorded" in (record.first_gap_at, record.first_read_at, record.quiet):
+    if not _rebuildable(record):
         return {}
     holes = _holes(record)
-    if holes is None:
-        return {}
     reads: dict[float, tuple[_Read, bool]] = {}
     if (floor := record.quiet_floor) > 0:
         for start, end in holes:
@@ -585,6 +584,12 @@ def _reads(record: ObservationRecord, after: float) -> dict[float, tuple[_Read, 
     reads.update(dict.fromkeys(healthy, (_HEALTHY, True)))
     reads.update((gap.opened_at, (_FAILING[gap.cause], True)) for gap in record.gaps)
     return reads
+
+
+def _rebuildable(record: ObservationRecord) -> bool:
+    return "unknown:not-recorded" not in (record.first_gap_at, record.first_read_at, record.quiet) and (
+        _holes(record) is not None
+    )
 
 
 def _read_fact(read: _Read) -> object:
@@ -613,6 +618,10 @@ class _Timeline:
         self.excluded = {"unidentified": 0, "unknown-role": 0}
         self.last_lanes: dict[tuple[str, str], list[dict]] = {}
         self.final: set[tuple[str, str]] = set()
+        self.polls: list[float] = []
+        self.unknown_role: set[tuple[str, str | None]] = set()
+        self.unidentified = 0
+        self.unread: set[tuple[str, str]] = set()
         try:
             for n in self.projects.values():
                 _private_dir(out / f"project-{n}")
@@ -625,18 +634,26 @@ class _Timeline:
         parsed = {project: [_parse_row(row) for row in rows] for project, rows in projects.items()}
         documents = {}
         faithful = True
+        self.polls.append(at)
+        unidentified = 0
         for project, n in self.projects.items():
             listed = []
             present = set()
-            for row in parsed[project]:
+            for raw, row in zip(projects[project], parsed[project]):
                 if isinstance(row, str):
                     self.excluded[row] += 1
+                    if row == "unknown-role":
+                        self.unknown_role.add((project, raw["attempt"]))
+                    else:
+                        unidentified += 1
                     continue
                 key = (project, row.attempt)
                 present.add(key)
                 first = key not in self.roster
                 if first:
                     self._enroll(key, n, row, slot)
+                if row.record is None or not _rebuildable(row.record):
+                    self.unread.add(key)
                 facts = [] if row.progress is None else self._facts(key, row.progress, at)
                 true = list(facts)
                 if row.record is not None:
@@ -659,6 +676,7 @@ class _Timeline:
                 if key[0] == project and key not in present:
                     faithful &= self._faithful(None, emitted.values(), (), at)
             documents[n] = {"at": at, "attempts": [item for _, item in sorted(listed, key=lambda pair: pair[0])]}
+        self.unidentified = max(self.unidentified, unidentified)
         self.previous = at
         try:
             for n, document in documents.items():
@@ -762,20 +780,60 @@ class _Timeline:
         self.final = held.keys() & self.roster.keys()
         self.last_lanes.update((key, held[key]) for key in self.final)
 
+    def _outcomes(self) -> dict[tuple[str, str], HeldOutcome]:
+        return {
+            key: _outcome(
+                self.last_lanes[key], key in self.final, self.start + entry["first_slot"] * self.cadence,
+                self._quantize,
+            )
+            for key, entry in self.roster.items()
+        }
+
     def ledger(self, project: int) -> list[dict[str, object]]:
+        outcomes = self._outcomes()
         rows = []
         for key, entry in sorted(self.roster.items(), key=lambda item: int(item[1]["ordinal"][1:])):
             if entry["project"] != project:
                 continue
             ordinal = entry["ordinal"]
-            first_at = self.start + entry["first_slot"] * self.cadence
-            held = _outcome(self.last_lanes[key], key in self.final, first_at, self._quantize)
+            held = outcomes[key]
             rows.append({
                 "attempt": asdict(Attempt(ordinal, ordinal, entry["number"], entry["runner"])),
                 "pr": f"pr{entry['pr'] or 0}", "kind": held.kind,
                 "launched_at": held.launched_at, "ended_at": held.ended_at,
             })
         return rows
+
+    def census(self) -> dict[str, dict[str, int]]:
+        """Count roster attempts by launch, censoring and what the source left unknown, never by scored outcome."""
+        launched = dict.fromkeys(
+            ("total", "carry-in", "in-window", "retry", "base-check", "cancelled", "censored", "short"), 0,
+        )
+        unlaunched = {"launch-refused": 0, "never-launched": 0}
+        lifecycle = 0
+        for key, held in self._outcomes().items():
+            lanes = self.last_lanes[key]
+            lifecycle += _unreadable(lanes)
+            if held.launched_at is None:
+                unlaunched[held.kind] += 1
+                continue
+            entry = self.roster[key]
+            raw = _launch(lanes)
+            carried = raw is not None and raw < self.start
+            launched["total"] += 1
+            launched["carry-in"] += carried
+            launched["in-window"] += not carried
+            launched["retry"] += entry["number"] > 1
+            launched["base-check"] += entry["role"] == "base-check"
+            launched["cancelled"] += held.kind == "cancelled"
+            launched["censored"] += held.kind in _CENSORED
+            launched["short"] += not any(held.active_at(at) for at in self.polls)
+        return {
+            "launched": launched,
+            "no-launch": unlaunched,
+            "unscored": {"unknown-role": len(self.unknown_role), "unidentified": self.unidentified},
+            "unknown": {"reads": len(self.unread), "lifecycle": lifecycle},
+        }
 
 
 _OPEN = frozenset({"launching", "running"})
@@ -784,17 +842,26 @@ _WORST = ("launching", "running", "timed-out", "gap", "dropped", "cancelled", "r
 _FINISHED: dict[str, OutcomeKind] = {"reported": "pass", "timed-out": "timeout", "cancelled": "cancelled"}
 
 
-def _outcome(lanes: list[dict], present: bool, first_at: float, quantize: Callable[[float], float]) -> HeldOutcome:
-    states = {lane["state"] for lane in lanes}
+def _launch(lanes: list[dict]) -> float | None:
     launches = [lane["launch_called_at"] for lane in lanes if lane["launch_called_at"] is not None] or [
         lane["started_at"] for lane in lanes if lane["state"] in _INVOKED and lane["started_at"] is not None
     ]
-    launched = quantize(min(launches)) if launches else None
-    if "unrecognized" in states or any(
-        lane["lifecycle_unreadable"]
+    return min(launches, default=None)
+
+
+def _unreadable(lanes: list[dict]) -> bool:
+    return any(
+        lane["state"] == "unrecognized" or lane["lifecycle_unreadable"]
         or lane["state"] in _INVOKED and lane["launch_called_at"] is None and lane["started_at"] is None
         for lane in lanes
-    ):
+    )
+
+
+def _outcome(lanes: list[dict], present: bool, first_at: float, quantize: Callable[[float], float]) -> HeldOutcome:
+    states = {lane["state"] for lane in lanes}
+    raw = _launch(lanes)
+    launched = None if raw is None else quantize(raw)
+    if _unreadable(lanes):
         return HeldOutcome("incomplete", first_at if launched is None else launched)
     if launched is None:
         refused = states & {"gap", "dropped"} or any(

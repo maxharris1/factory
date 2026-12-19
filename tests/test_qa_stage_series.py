@@ -42,7 +42,9 @@ from lib.qa_lane_progress import (
     observe,
 )
 from lib.qa_stage_budget import Stratum, parse_policy
-from lib.qa_stage_replay import HeldOutcome, OutcomeKind, ReplaySpec, load_outcomes, load_snapshots, replay
+from lib.qa_stage_replay import (
+    HeldOutcome, OutcomeKind, ReplaySpec, load_outcomes, load_snapshots, reconcile, replay,
+)
 from lib.qa_stage_series import (
     MAX_CONFLICTS_PER_SLOT,
     MAX_SLOTS,
@@ -1618,6 +1620,13 @@ def test_series_timeline_binds_two_projects_and_keeps_late_facts_off_earlier_pol
     ]
     assert seal["facts"] == {"clamped": 2, "revisions": 2}
     assert seal["excluded"] == {"unidentified": 5, "unknown-role": 5}
+    assert seal["census"] == {
+        "launched": {"total": 5, "carry-in": 0, "in-window": 5, "retry": 1, "base-check": 1, "cancelled": 0,
+                     "censored": 4, "short": 1},
+        "no-launch": {"launch-refused": 0, "never-launched": 0},
+        "unscored": {"unknown-role": 1, "unidentified": 1},
+        "unknown": {"reads": 3, "lifecycle": 0},
+    }
 
     a1 = {"lane_id": "a1", "run_id": "a1", "attempt": 1, "runner": "claude-cloud"}
     a2 = {"lane_id": "a2", "run_id": "a2", "attempt": 2, "runner": "codex-cloud"}
@@ -1861,7 +1870,7 @@ def test_seal_output_is_owner_only_and_carries_only_tokens_digest_slots_and_coun
             assert path.lstat().st_mode & 0o7777 == (0o700 if path.is_dir() else 0o600)
         body = json.loads((out / "seal.json").read_bytes())
         if wanted == "sealed":
-            assert set(body) == {"schema", "status", "spec", "slots", "attempts", "facts", "excluded"}
+            assert set(body) == {"schema", "status", "spec", "slots", "attempts", "facts", "excluded", "census"}
             assert set(body["slots"]) == {"expected", "ok", "missed"}
             assert type(body["slots"]["expected"]) is int
             assert all(type(n) is int for n in body["slots"]["ok"] + body["slots"]["missed"])
@@ -1892,6 +1901,8 @@ SEALED_KEYS = frozenset({
     "ordinal", "project", "pr", "runner", "role", "number", "stratum", "first_slot",
     "at", "attempt", "lane_id", "run_id", "seen_at", "worker_seen_at", "produced_at", "fact",
     "provider", "stop", "launch_failure", "read", "listed", "fetch_failed", "kind", "launched_at", "ended_at",
+    "census", "launched", "total", "carry-in", "in-window", "retry", "base-check", "cancelled", "censored", "short",
+    "no-launch", "launch-refused", "never-launched", "unscored", "unknown", "reads", "lifecycle",
 })
 SEALED_TOKENS = frozenset({
     "claude-cloud", "heartbeat", "observer-unavailable", "poll-missed", "sealed", "failed", SEAL.spec.digest,
@@ -2008,10 +2019,11 @@ FINE = dataclasses.replace(SEAL, resolution_seconds=1, window_stop=T0 + 120)
 BUDGETED = [ACCEPTED, (0, M.CHECKOUT_STARTED), (0, M.CHECKOUT_DONE)]
 
 
-def read_series(tmp_path, settings, slots, absent=()):
+def read_series(tmp_path, settings, slots, absent=(), *, legacy=False):
     """Export one attempt over `slots`, each the reads its record holds then, or None for no observation file.
 
-    The attempt's lane is left out of the export at each slot in `absent`.
+    The attempt's lane is left out of the export at each slot in `absent`. A `legacy` record is rewritten as schema 1,
+    which predates the read history.
     """
     root = tmp_path / "study"
     init_study(root, settings)
@@ -2024,6 +2036,10 @@ def read_series(tmp_path, settings, slots, absent=()):
             observation.unlink(missing_ok=True)
         else:
             write_reads(progress, A1, events)
+            if legacy:
+                raw = json.loads(observation.read_bytes())
+                dropped = ("first_read_at", "quiet", "quiet_floor", "last_failure")
+                observation.write_text(json.dumps({k: v for k, v in raw.items() if k not in dropped} | {"schema": 1}))
         lanes = [] if slot in absent else [lane("lid-a")]
         assert export_slot(root, slot, "ok", lanes, settings=settings) == Tick(slot, "ok")
     return root
@@ -2209,3 +2225,175 @@ def test_outcome_of_an_invoked_lane_without_a_readable_launch_is_incomplete_at_f
     lanes = [series._lifecycle({"state": "running", "started_at": "unparseable"})]
 
     assert series._outcome(lanes, True, T0 + 60, float) == HeldOutcome("incomplete", T0 + 60)
+
+
+def ledgers(out):
+    return {n: json.loads((out / f"project-{n}" / "held-outcomes.json").read_bytes()) for n in (1, 2)}
+
+
+def reconciled(out, settings=SEAL):
+    replays, outcomes = [], {}
+    for n in (1, 2):
+        project = out / f"project-{n}"
+        files = sorted((project / "snapshots").iterdir(), key=lambda path: int(path.stem))
+        loaded = load_snapshots([json.loads(path.read_bytes()) for path in files], f"p{n}")
+        spec = dataclasses.replace(settings.spec, project=f"p{n}")
+        replays.append(replay(spec, loaded.observations, loaded.roles, loaded.ticks))
+        outcomes |= load_outcomes(json.loads((project / "held-outcomes.json").read_bytes()), f"p{n}").outcomes
+    return reconcile(replays, outcomes)
+
+
+def census(out):
+    return json.loads((out / "seal.json").read_bytes())["census"]
+
+
+CENSUS_LANES = [
+    held_lane("reported", launch=-90, started=-120, finished=100, lane_id="lid-c", run_id="run-c"),
+    held_lane("cancelled", launch=0, finished=60, reason="superseded by a newer head"),
+    lane("lid-a", attempt=2, runner="codex-cloud", run_id="run-2", started=60),
+    lane("lid-b", kind="base-check", pr=8, state="reported", finished=200),
+    held_lane("timed-out", finished=200, lane_id="lid-t", run_id="run-t"),
+    lane("lid-o", run_id="run-o", started=60),
+    lane("lid-d", run_id="run-d"),
+    held_lane("reported", started=70, finished=100, lane_id="lid-h", run_id="run-h"),
+    held_lane("launching", reason="launch-failed: no reply", lane_id="lid-f", run_id="run-f"),
+    held_lane("cancelled", reason=BRIEF_REFUSED, lane_id="lid-r", run_id="run-r"),
+    held_lane("launching", lane_id="lid-n", run_id="run-n"),
+    lane("lid-s", kind="smoke", run_id="run-s", started=120),
+    lane("lid-u", attempt=None),
+    lane("lid-v", attempt=None, run_id="run-v"),
+]
+
+
+def test_census_accounts_for_every_launch_and_keeps_no_launch_separate(tmp_path):
+    root = exported(tmp_path, ["ok"] * 4, CENSUS_LANES)
+    assert export_slot(root, 4, "ok", [row for row in CENSUS_LANES if row["lane_id"] != "lid-d"]).status == "ok"
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    found = census(out)
+    assert found == {
+        "launched": {"total": 8, "carry-in": 1, "in-window": 7, "retry": 1, "base-check": 1, "cancelled": 1,
+                     "censored": 4, "short": 1},
+        "no-launch": {"launch-refused": 2, "never-launched": 1},
+        "unscored": {"unknown-role": 1, "unidentified": 2},
+        "unknown": {"reads": 11, "lifecycle": 0},
+    }
+    attempts = json.loads((out / "seal.json").read_bytes())["attempts"]
+    assert found["launched"]["total"] + sum(found["no-launch"].values()) == len(attempts)
+    assert found["launched"]["carry-in"] + found["launched"]["in-window"] == found["launched"]["total"]
+    rows = sorted(ledgers(out).values(), key=len)
+    assert rows[0] == []
+    roles = {f"a{n}": entry["role"] for n, entry in enumerate(attempts, 1)}
+    assert sorted(
+        (roles[row["attempt"]["lane_id"]], row["attempt"]["attempt"], row["attempt"]["runner"], row["kind"],
+         row["launched_at"] and row["launched_at"] - T0, row["ended_at"] and row["ended_at"] - T0)
+        for row in rows[1]
+    ) == sorted([
+        ("head", 1, "claude-cloud", "pass", -90, 120),
+        ("head", 1, "claude-cloud", "cancelled", 0, 60),
+        ("head", 2, "codex-cloud", "active", 60, None),
+        ("base-check", 1, "claude-cloud", "pass", 0, 210),
+        ("head", 1, "claude-cloud", "timeout", 0, 210),
+        ("head", 1, "claude-cloud", "active", 60, None),
+        ("head", 1, "claude-cloud", "incomplete", 0, None),
+        ("head", 1, "claude-cloud", "pass", 90, 120),
+        ("head", 1, "claude-cloud", "launch-refused", None, None),
+        ("head", 1, "claude-cloud", "launch-refused", None, None),
+        ("head", 1, "claude-cloud", "never-launched", None, None),
+    ])
+    scores = reconciled(out).scores
+    assert len(scores) == len(attempts)
+    assert all(
+        (score.rules == {}) == (score.outcome.kind in ("launch-refused", "never-launched")) for score in scores
+    )
+
+
+def test_coincident_local_keys_across_projects_stay_distinct(tmp_path, monkeypatch):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    lanes = [lane("lid-a"), lane("lid-a", repo=OTHER)]
+    root = exported(tmp_path, ["ok"] * 5, lanes)
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    attempts = json.loads((out / "seal.json").read_bytes())["attempts"]
+    assert [(entry["ordinal"], entry["project"], entry["pr"]) for entry in attempts] == [("a1", 1, 1), ("a2", 2, 2)]
+    assert ledgers(out) == {
+        1: [{**outcome("active", 0), "pr": "pr1"}],
+        2: [{**outcome("active", 0, ordinal="a2"), "pr": "pr2"}],
+    }
+    assert census(out)["launched"]["total"] == 2
+
+
+def test_held_outcomes_are_written_apart_from_snapshots(tmp_path, monkeypatch):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    (tmp_path / "progress").mkdir()
+    write_attempt(tmp_path / "progress", A1, BUDGETED)
+    outs = {}
+    for state in ("reported", "timed-out"):
+        root = exported(tmp_path, ["ok"] * 5, [held_lane(state, finished=100)], name=state)
+        outs[state] = tmp_path / f"{state}-out"
+        assert seal_study(root, SEAL, outs[state]) == Seal("sealed")
+
+    for out in outs.values():
+        assert sorted(path.relative_to(out).as_posix() for path in out.rglob("held-outcomes.json")) == [
+            "project-1/held-outcomes.json", "project-2/held-outcomes.json",
+        ]
+    snapshots = {
+        state: {path.relative_to(out): path.read_bytes() for path in out.glob("project-*/snapshots/*.json")}
+        for state, out in outs.items()
+    }
+    assert snapshots["reported"] == snapshots["timed-out"]
+    assert any(b'"facts":[{' in body for body in snapshots["reported"].values())
+    assert {state: ledgers(out)[1] for state, out in outs.items()} == {
+        "reported": [outcome("pass", 0, 120)], "timed-out": [outcome("timeout", 0, 120)],
+    }
+    assert census(outs["reported"]) == census(outs["timed-out"])
+    assert {state: [score.outcome.kind for score in reconciled(out).scores] for state, out in outs.items()} == {
+        "reported": ["pass"], "timed-out": ["timeout"],
+    }
+
+
+GAP = [[(0, HEALTHY)], [(0, HEALTHY), (30, LIST_FAILED)], [(0, HEALTHY), (30, LIST_FAILED)],
+       [(0, HEALTHY), (30, LIST_FAILED), (150, HEALTHY), (180, HEALTHY)]]
+SEEN = [[(0, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)]]
+
+
+@pytest.mark.parametrize(("slots", "legacy", "verdicts", "reads"), [
+    (SEEN, False, {("quiet", "quiet", "warned")}, 0),
+    ([None, None, None], False, {("unknown", "unknown", "unknown")}, 1),
+    (GAP, False, {("quiet", "unknown", "unknown", "quiet")}, 0),
+    (SEEN, True, {("unknown", "unknown", "unknown")}, 1),
+], ids=["control", "no-record", "open-gap", "schema-1"])
+def test_unobservable_intervals_stay_unknown(tmp_path, slots, legacy, verdicts, reads):
+    settings = dataclasses.replace(FINE, window_stop=T0 + 60 * (len(slots) - 1))
+    root = read_series(tmp_path, settings, slots, legacy=legacy)
+    out = tmp_path / "out"
+
+    assert seal_study(root, settings, out) == Seal("sealed")
+
+    assert sealed_verdicts(out, settings) == verdicts
+    assert census(out)["unknown"] == {"reads": reads, "lifecycle": 0}
+
+
+@pytest.mark.parametrize(("statuses", "lanes", "missed", "row", "launched"), [
+    (["missed", "ok", "ok", "ok", "ok"], LIVE, [0], outcome("active", 90), {"carry-in": 0, "short": 0}),
+    (["ok"] * 5, [{**held_lane("launching", started=30), "lifecycle_unreadable": True}], [],
+     outcome("incomplete", 60), {"carry-in": 0, "short": 0}),
+    (["ok"] * 5, [held_lane("running", launch=-10, started=-20)], [], outcome("active", 0),
+     {"carry-in": 1, "short": 0}),
+], ids=["allowed-miss", "unreadable-lifecycle", "carry-in-rounding-onto-window-start"])
+def test_unpolled_and_unreadable_lifecycles_stay_unknown(tmp_path, monkeypatch, statuses, lanes, missed, row, launched):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    root = exported(tmp_path, statuses, lanes)
+    out = tmp_path / "out"
+
+    assert seal_study(root, SEAL, out) == Seal("sealed")
+
+    assert_sealed(out, [slot for slot in range(5) if slot not in missed], missed)
+    assert ledgers(out)[1] == [row]
+    found = census(out)
+    assert {name: found["launched"][name] for name in launched} == launched
+    assert found["unknown"]["lifecycle"] == (row["kind"] == "incomplete")
