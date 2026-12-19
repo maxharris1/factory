@@ -2089,6 +2089,7 @@ def _query_qa_lanes(
     *,
     repo: str,
     recover_journal: bool = False,
+    require_schema: bool = False,
 ) -> tuple[bool, list[sqlite3.Row]]:
     conn = sqlite3.connect(uri, uri=True)
     try:
@@ -2098,6 +2099,8 @@ def _query_qa_lanes(
         conn.row_factory = sqlite3.Row
         lane_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(qa_lanes)")}
         if not lane_cols:
+            if require_schema:
+                raise sqlite3.OperationalError("qa_lanes table is missing")
             return False, []
         has_activity = "activity_polls" in lane_cols
         activity_expr = "l.activity_polls" if has_activity else "NULL AS activity_polls"
@@ -2135,7 +2138,9 @@ def _query_qa_lanes(
         conn.close()
 
 
-def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> list[dict]:
+def load_observations_from_db(
+    db_path: Path, *, repo: str, until: datetime, require_schema: bool = False,
+) -> list[dict]:
     until_epoch = _epoch(until)
     resolved = db_path.resolve()
     if not resolved.is_file():
@@ -2152,9 +2157,13 @@ def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> l
             if journal_path.exists():
                 shutil.copyfile(journal_path, Path(f"{copy_path}-journal"))
             uri = copy_path.as_uri() if journal_path.exists() else f"{copy_path.as_uri()}?mode=ro"
-            has_activity, rows = _query_qa_lanes(uri, repo=repo, recover_journal=journal_path.exists())
+            has_activity, rows = _query_qa_lanes(
+                uri, repo=repo, recover_journal=journal_path.exists(), require_schema=require_schema,
+            )
     else:
-        has_activity, rows = _query_qa_lanes(f"{resolved.as_uri()}?mode=ro&immutable=1", repo=repo)
+        has_activity, rows = _query_qa_lanes(
+            f"{resolved.as_uri()}?mode=ro&immutable=1", repo=repo, require_schema=require_schema,
+        )
     if not rows:
         return []
 

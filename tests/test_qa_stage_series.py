@@ -491,6 +491,37 @@ def garbage_db(tmp_path):
     return {"db": tmp_path / "snapshot.db"}
 
 
+def zero_byte_db(tmp_path):
+    (tmp_path / "snapshot.db").write_bytes(b"")
+    return {"db": tmp_path / "snapshot.db"}
+
+
+def schema_db(path, script, journal="DELETE"):
+    conn = sqlite3.connect(path)
+    conn.execute(f"PRAGMA journal_mode={journal}")
+    conn.executescript(script)
+    conn.close()
+    return {"db": path}
+
+
+def unrelated_schema_db(tmp_path):
+    return schema_db(tmp_path / "snapshot.db", "CREATE TABLE notes (body TEXT);")
+
+
+def unrelated_schema_journal_db(tmp_path):
+    sources = schema_db(tmp_path / "snapshot.db", "CREATE TABLE notes (body TEXT);", journal="TRUNCATE")
+    assert (tmp_path / "snapshot.db-journal").exists()
+    return sources
+
+
+def runs_only_db(tmp_path):
+    return schema_db(tmp_path / "snapshot.db", "CREATE TABLE qa_runs (run_id TEXT, repo TEXT, ticket_id TEXT, head TEXT);")
+
+
+def empty_schema_db(tmp_path):
+    return {"db": write_db(tmp_path / "snapshot.db", [])}
+
+
 def no_progress(tmp_path):
     (tmp_path / "progress").rmdir()
     return empty_export(tmp_path)
@@ -506,6 +537,8 @@ def progress_file(tmp_path):
     (empty_export, None), (out_of_scope_export, None), (out_of_scope_db, None),
     (missing_export, "lanes-unreadable"), (broken_export, "lanes-unreadable"),
     (missing_db, "lanes-unreadable"), (garbage_db, "lanes-unreadable"),
+    (empty_schema_db, None), (zero_byte_db, "lanes-unreadable"), (unrelated_schema_db, "lanes-unreadable"),
+    (unrelated_schema_journal_db, "lanes-unreadable"), (runs_only_db, "lanes-unreadable"),
     (no_progress, "progress-unreadable"), (progress_file, "progress-unreadable"),
 ], ids=lambda value: getattr(value, "__name__", value))
 def test_empty_source_is_an_ok_tick_and_unreadable_inputs_are_missed(tmp_path, source, reason):
@@ -792,6 +825,46 @@ def test_export_copies_inputs_as_read_at_each_tick(tmp_path, source):
     assert export_tick(root, SETTINGS, at=AT, progress=progress, **second) == Tick(10, "ok", outcome="conflict")
     assert {name: (root / name / "10.json").read_bytes() for name in ("ticks", "held")} == kept
     assert {name: (root / name / "11.json").read_bytes() for name in ("ticks", "held")} == eleven
+
+
+@pytest.mark.parametrize("kind", [["kind-canary"], {"kind-canary": "kind-value"}], ids=["array", "object"])
+@pytest.mark.parametrize("shape", ["array", "lines"])
+def test_export_keeps_valid_peers_beside_an_array_or_object_kind(tmp_path, kind, shape):
+    root = tmp_path / "study"
+    study = init_study(root, SETTINGS)
+    progress = tmp_path / "progress"
+    write_attempt(progress, Attempt("lid-a", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)], range(0, 600, 60))
+    peers = [lane("lid-a"), lane("a/b", started=20)]
+
+    def source(name, lanes):
+        path = tmp_path / name
+        if shape == "array":
+            path.write_text(json.dumps(lanes), encoding="utf-8")
+            return {"observations": path}
+        return {"observations": write_export(path, lanes)}
+
+    mixed = source("mixed.lanes", [*peers, lane("lid-m", kind=kind, started=10)])
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **mixed) == Tick(10, "ok")
+    written = committed(root, 10)
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **mixed).outcome == "unchanged"
+    assert committed(root, 10) == written == fresh(tmp_path, study, AT, progress, mixed, "again")
+
+    project = keyed(study.key, "project", PROJECT.casefold())
+    rows = {row["attempt"]: row for row in json.loads(written[0])["projects"][project]}
+    malformed = keyed(study.key, "attempt", PROJECT.casefold(), "lid-m", "run-1", "1", "claude-cloud")
+    assert rows.pop(malformed) == {
+        "attempt": malformed, "pr": keyed(study.key, "pr", PROJECT.casefold(), "7"), "runner": "claude-cloud",
+        "role": None, "number": 1, "input_status": "incompatible-input", "input_reason": "lane-identity-conflict",
+        "progress": None, "record": None,
+    }
+    slashed = keyed(study.key, "attempt", PROJECT.casefold(), "a/b", "run-1", "1", "claude-cloud")
+    assert slashed not in rows and rows.pop(None)["input_reason"] == "lane-identity-unreadable"
+    peer_only = fresh(tmp_path, study, AT, progress, source("peers.lanes", peers), "peers")
+    assert list(rows.values()) == [
+        row for row in json.loads(peer_only[0])["projects"][project] if row["input_status"] == "bound"
+    ]
+    for text in (written[0].decode(), written[1].decode()):
+        assert not [word for word in ("kind-canary", "kind-value", "lid-", "a/b", "run-1", PROJECT) if word in text]
 
 
 def inodes(root):
@@ -1243,6 +1316,42 @@ def test_empty_tick_differs_from_missed_read(tmp_path):
     assert_sealed(out, [0, 2, 3, 4], [1])
     assert json.loads((out / "project-1" / "snapshots" / "2.json").read_bytes()) == {"at": T0 + 120, "attempts": []}
     assert not (out / "project-1" / "snapshots" / "1.json").exists()
+
+
+def test_missing_schema_miss_survives_reexport_and_seal(tmp_path):
+    root = tmp_path / "study"
+    init_study(root, SEAL)
+    progress = tmp_path / "progress"
+    progress.mkdir()
+    inputs = []
+    for slot, build in enumerate((zero_byte_db, unrelated_schema_db, empty_schema_db, empty_export, empty_schema_db)):
+        (tmp_path / f"in-{slot}").mkdir()
+        inputs.append(build(tmp_path / f"in-{slot}"))
+    before = snapshot(progress, *(tmp_path / f"in-{slot}" for slot in range(5)))
+
+    for slot, sources in enumerate(inputs):
+        tick = export_tick(root, SEAL, at=T0 + 60 * slot, progress=progress, **sources)
+        assert tick == (Tick(slot, "missed", "lanes-unreadable") if slot < 2 else Tick(slot, "ok"))
+        assert (root / "held" / f"{slot}.json").exists() is (slot >= 2)
+    kept = committed(root, 0)
+    assert export_tick(root, SEAL, at=T0, progress=progress, **inputs[0]).outcome == "unchanged"
+    assert committed(root, 0) == kept
+    clean = tmp_path / "clean"
+    shutil.copytree(root, clean)
+
+    assert export_tick(root, SEAL, at=T0, progress=progress, **inputs[2]) == Tick(0, "ok", outcome="conflict")
+    assert committed(root, 0) == kept and not (root / "held" / "0.json").exists()
+    assert len(list((root / "conflicts").glob("0-*.held.json"))) == 1
+    assert seal_study(root, SEAL, tmp_path / "conflicted") == Seal("failed", "conflicting-duplicate", 0)
+
+    out = tmp_path / "out"
+    assert seal_study(clean, SEAL, out) == Seal("sealed")
+    assert_sealed(out, [2, 3, 4], [0, 1])
+    for slot in (2, 3, 4):
+        assert json.loads((out / "project-1" / "snapshots" / f"{slot}.json").read_bytes()) == {
+            "at": T0 + 60 * slot, "attempts": [],
+        }
+    assert snapshot(progress, *(tmp_path / f"in-{slot}" for slot in range(5))) == before
 
 
 def test_repeated_tick_is_byte_identical_noop_and_conflict_is_kept_apart(tmp_path, monkeypatch):

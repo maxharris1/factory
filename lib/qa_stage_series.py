@@ -280,7 +280,9 @@ def _read_lanes(
             shared = load_observations(observations)
             return {slug: shared for slug in projects}
         until = datetime.fromtimestamp(at, timezone.utc)
-        return {slug: load_observations_from_db(db, repo=slug, until=until) for slug in projects}
+        return {
+            slug: load_observations_from_db(db, repo=slug, until=until, require_schema=True) for slug in projects
+        }
     except (OSError, ValueError, sqlite3.Error):
         return None
 
@@ -303,7 +305,8 @@ def _rows(
 ) -> list[tuple[dict, dict]]:
     rows = []
     for group in groups:
-        attempt, roles, lifecycle = _attempts(group, slug)[0]
+        hashable = [lane if isinstance(lane.get("kind"), str) else {**lane, "kind": None} for lane in group]
+        attempt, roles, lifecycle = _attempts(hashable, slug)[0]
         try:
             if attempt is not None:
                 recorder.path_for(attempt)
