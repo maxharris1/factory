@@ -134,7 +134,8 @@ scratch. Exit 0 and `ready` mean that normal exit, group cancellation and replay
 all confirmed teardown, with a single launch on replay. On `refused`, check the
 case results. A supervisor that [delays reaping](../tests/test_qa_gemini_stop_check.py)
 can leave the group present after its leader exits. This check makes no hosted
-call and grants no launch permission.
+call and grants no launch permission. For a lane that serves an app, add `--app`.
+A proof covers only the invocation shape it ran, with or without `QA_ORIGIN`.
 
 ## Choose an offline QA benchmark schedule
 

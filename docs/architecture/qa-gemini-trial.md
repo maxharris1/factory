@@ -36,7 +36,12 @@ For each frozen case in `build_manifest()` the harness does this:
 3. It launches `GeminiTrialRunner` with `LocalProcessTransport`. The brief is
    the frozen blinded brief (`_blinded_brief`) without the scenario's
    `passes` line, because that line names the title the grader compares
-   against. The app URL reaches the worker only as `QA_ORIGIN`.
+   against. The app URL reaches the worker only as `QA_ORIGIN`. An
+   app-serving trial's teardown proof must therefore come from
+   `scripts/qa_gemini_stop_check.py --run --json --app`. The worker and the
+   hosted pair bind the proof to the lane's real invocation and refuse a
+   proof for the shape without `QA_ORIGIN`. See
+   [One proof per invocation shape](qa-gemini-stop-check.md#one-proof-per-invocation-shape).
 4. It polls `status` until the attempt ends, then calls `collect`.
 
 The client is a stand-in for the Neon Low client, not `agy`. It reads the

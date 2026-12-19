@@ -17,8 +17,12 @@ from pathlib import Path
 
 import pytest
 
-from lib.qa_runners import Lane
-from lib.qa_runners.gemini_trial import NEON_LOW, TrialWorkspace, build_invocation
+from lib import qa_hosted_pair
+from lib.qa_runners import Lane, gemini_trial
+from lib.qa_runners.gemini_trial import (
+    ENV_ALLOWLIST, NEON_LOW, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation, stop_profile,
+    teardown_refusal,
+)
 from scripts import qa_gemini_stop_check as stop_check
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "qa_gemini_stop_check.py"
@@ -84,7 +88,7 @@ def leader_only(self, handle):
         proc.send_signal(signal.SIGTERM)
 
 
-def in_process(root):
+def in_process(root, app):
     os.chdir(root)
     os.environ.clear()
     os.environ.update(PATH="/usr/bin:/bin", HOME=str(root / "home"), TMPDIR=str(root))
@@ -104,7 +108,7 @@ def in_process(root):
     stdout = io.StringIO()
     try:
         with redirect_stdout(stdout):
-            check._child()
+            check._child(app)
         alive = [decoy.poll() is None for decoy in decoys]
         sleepers = [int(marker.read_text()) for marker in sorted(root.glob("*/running"))]
     finally:
@@ -125,7 +129,7 @@ sys.exit(check.main())
 """
 
 
-@pytest.mark.parametrize("args", [[], ["--ru"], ["--format", "json"], ["--json"], ["--run", "--js"]])
+@pytest.mark.parametrize("args", [[], ["--ru"], ["--format", "json"], ["--json"], ["--app"], ["--run", "--js"]])
 def test_requires_explicit_invocation(tmp_path, args):
     result = subprocess.run(
         [sys.executable, SCRIPT, *args], env={"TMPDIR": str(tmp_path)}, capture_output=True, text=True,
@@ -173,20 +177,58 @@ def test_text_by_default(tmp_path):
     )
 
 
-def _invocation(root):
-    workspace = TrialWorkspace(
+LANE = Lane("offline", "Offline", "local/check", "main", "offline", NEON_LOW)
+DIGESTS = {
+    False: "sha256:84782365d559879d9eefecceb05d085582a3de7f8b275698ebdf662fdc2e0b74",
+    True: "sha256:e48742e5219e97cd4a00c84cda7f65677341849097df982a356a2351e879fc35",
+}
+
+
+def _workspace(root, app=False):
+    return TrialWorkspace(
         root / "worker", root / "checkout", "0" * 40, root / "client", root / "browser", reset_fixture=lambda: None,
+        origin=stop_check.APP_ORIGIN if app else None,
     )
-    return build_invocation(workspace, Lane("offline", "Offline", "local/check", "main", "offline", NEON_LOW))
+
+
+def _invocation(root, app=False):
+    return build_invocation(_workspace(root, app), LANE)
 
 
 def test_profile_digest_tracks_invocation(tmp_path):
     invocation = _invocation(tmp_path)
-    profile = stop_check._profile(invocation)
-    assert profile == stop_check._profile(_invocation(tmp_path / "different"))
-    assert profile["digest"] != stop_check._profile(replace(invocation, argv=(*invocation.argv, "--extra")))["digest"]
-    assert profile["digest"] != stop_check._profile(replace(invocation, env={**invocation.env, "EXTRA": ""}))["digest"]
-    assert profile == stop_check._profile(replace(invocation, env={**invocation.env, "HOME": "private"}))
+    profile = stop_profile(invocation)
+    assert profile == stop_profile(_invocation(tmp_path / "different"))
+    assert profile["digest"] != stop_profile(replace(invocation, argv=(*invocation.argv, "--extra")))["digest"]
+    assert profile["digest"] != stop_profile(replace(invocation, env={**invocation.env, "EXTRA": ""}))["digest"]
+    assert profile == stop_profile(replace(invocation, env={**invocation.env, "HOME": "private"}))
+    assert profile != stop_profile(_invocation(tmp_path, app=True))
+    assert stop_profile(_invocation(tmp_path, app=True)) == stop_profile(build_invocation(
+        replace(_workspace(tmp_path), origin="http://127.0.0.2:8787/"), LANE,
+    ))
+
+
+def test_stop_profile_contract_is_pinned(tmp_path):
+    invocation = _invocation(tmp_path)
+    contract = (
+        sorted(ENV_ALLOWLIST),
+        ["<client>", *(arg.replace(str(invocation.stdin_path), "<brief>") for arg in invocation.argv[1:])],
+        gemini_trial._KILL_GRACE_SECONDS, LocalProcessTransport.__name__,
+        {app: stop_profile(_invocation(tmp_path, app))["digest"] for app in (False, True)},
+    )
+    assert contract == (
+        [
+            "CI", "HOME", "NO_COLOR", "PATH", "QA_BRIEF", "QA_BROWSER", "QA_EVIDENCE_DIR", "QA_ORIGIN",
+            "TERM", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+        ],
+        [
+            "<client>", "-p", "Execute the QA brief provided on stdin (<brief>).", "--model", "gemini-4-neon-low",
+            "--output-format", "stream-json", "--dangerously-skip-permissions",
+        ],
+        5, "LocalProcessTransport", DIGESTS,
+    ), "stop proof contract changed: follow 'When to invalidate a result' in docs/architecture/qa-gemini-stop-check.md"
+    assert not hasattr(stop_check, "_profile")
+    assert qa_hosted_pair.stop_profile is gemini_trial.stop_profile
 
 
 def test_network_hook_records_connect(tmp_path):
@@ -208,7 +250,8 @@ with socket.socket() as client:
 
 
 def _supervised(
-    tmp_path: Path, reaping: str, driver: str | None = None, parent: str | None = None, **settings,
+    tmp_path: Path, reaping: str, driver: str | None = None, parent: str | None = None, app: bool = False,
+    **settings,
 ) -> tuple[dict, dict]:
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -221,7 +264,7 @@ def _supervised(
     reaped, driven = tmp_path / "reaped.json", tmp_path / "driver.json"
     env = {"TMPDIR": str(scratch), "HOME": str(home), "ORCH_DB": str(database), **settings}
     if driver is None:
-        command = [sys.executable, str(SCRIPT), "--run", "--json"]
+        command = [sys.executable, str(SCRIPT), "--run", "--json", *(["--app"] if app else [])]
     else:
         command = [sys.executable, "-I", "-B", "-c", DRIVER, str(SCRIPT.parents[1]), driver, str(driven)]
     command = [sys.executable, "-I", "-c", SUPERVISOR, reaping, str(reaped), *command]
@@ -238,7 +281,11 @@ def _supervised(
     assert not result.stderr
     assert not list(scratch.iterdir())
     assert list(home.iterdir()) == [sentinel] and sentinel.read_text() == database.read_text() == "untouched"
-    for private in (str(tmp_path), "gemini-stop-check-", socket.gethostname(), getpass.getuser(), *env.values()):
+    private_values = (
+        str(tmp_path), "gemini-stop-check-", socket.gethostname(), getpass.getuser(), stop_check.APP_ORIGIN, "127.0.0.1",
+        *env.values(),
+    )
+    for private in private_values:
         assert private not in result.stdout
     data = json.loads(result.stdout)
     assert result.returncode == (0 if data["status"] == "ready" else 1)
@@ -251,7 +298,7 @@ def _supervised(
     assert data["isolation"] == ISOLATION
     digest = data["profile"]["digest"]
     assert re.fullmatch("sha256:[0-9a-f]{64}", digest)
-    assert data["profile"] == stop_check._profile(_invocation(tmp_path)) == {
+    assert data["profile"] == stop_profile(_invocation(tmp_path, app)) == {
         "provider": "gemini-trial", "model": "gemini-4-neon-low", "transport": "LocalProcessTransport",
         "kill_grace_seconds": 5, "digest": digest,
     }
@@ -372,23 +419,57 @@ def test_repeated_checks_leave_no_worker(tmp_path):
 
 
 @linux
-def test_never_runs_gemini_cli(tmp_path):
+@pytest.mark.parametrize("app", [False, True])
+def test_never_runs_gemini_cli(tmp_path, app):
     gemini = tmp_path / "gemini"
     gemini.write_text('#!/bin/sh\ntouch "$0.called"\n')
     gemini.chmod(0o700)
-    data, _ = _supervised(tmp_path, "prompt", PATH=f"{tmp_path}:/usr/bin:/bin")
+    data, _ = _supervised(tmp_path, "prompt", app=app, PATH=f"{tmp_path}:/usr/bin:/bin")
     assert data["status"] == "ready"
     assert not (tmp_path / "gemini.called").exists()
 
 
 @linux
-def test_ignores_inherited_provider_settings(tmp_path):
+@pytest.mark.parametrize("app", [False, True])
+def test_ignores_inherited_provider_settings(tmp_path, app):
     data, _ = _supervised(
-        tmp_path, "prompt", GEMINI_API_KEY="private-gemini-key", GOOGLE_API_KEY="private-google-key",
+        tmp_path, "prompt", app=app, GEMINI_API_KEY="private-gemini-key", GOOGLE_API_KEY="private-google-key",
         GOOGLE_APPLICATION_CREDENTIALS=str(tmp_path / "private-credentials"),
         GEMINI_CLI_HOME=str(tmp_path / "private-profile"), HTTPS_PROXY="https://private.invalid",
     )
     assert data["status"] == "ready"
+
+
+def _consumers(tmp_path: Path, proof: dict, app: bool) -> tuple[str | None, tuple[str, ...]]:
+    attempts = tmp_path.resolve() / f"attempts-{app}"
+    runner = GeminiTrialRunner(_workspace(tmp_path.resolve(), app), LocalProcessTransport(), attempts, environ={})
+    now = time.time()
+    return (
+        teardown_refusal(proof, runner.invocation(LANE)),
+        qa_hosted_pair.teardown_refusals({"recorded_at": now - 60, "result": proof}, now=now, runner=runner, lane=LANE),
+    )
+
+
+@linux
+def test_app_and_plain_proofs_bind_both_consumers(tmp_path):
+    proofs = {}
+    for app in (False, True):
+        run = tmp_path / str(app)
+        run.mkdir()
+        proofs[app], _ = _supervised(run, "prompt", app=app)
+        assert proofs[app]["status"] == "ready" and proofs[app]["profile"]["digest"] == DIGESTS[app]
+    for proved in (False, True):
+        for target in (False, True):
+            expected = (None, ()) if proved == target else ("teardown-proof-mismatch", ("teardown-proof-mismatch",))
+            assert _consumers(tmp_path, proofs[proved], target) == expected, (proved, target)
+
+
+@linux
+@pytest.mark.parametrize("app", [False, True])
+def test_delayed_proof_authorizes_neither_consumer(tmp_path, app):
+    data, _ = _supervised(tmp_path, "delayed", app=app)
+    assert data["status"] == "refused" and data["profile"]["digest"] == DIGESTS[app]
+    assert _consumers(tmp_path, data, app) == ("teardown-proof-refused", ("teardown-proof-refused",))
 
 
 @pytest.mark.parametrize("evidence", ["network", "unexpected-key", "missing-keys"])
@@ -406,10 +487,10 @@ def test_refuses_unproven_isolation(tmp_path, monkeypatch, capsys, evidence):
         (tmp_path / "replay" / "env-keys").unlink()
     observed = {
         "cases": dict.fromkeys(stop_check.CASES, "pass"), "descendants": dict.fromkeys(stop_check.CASES, "none"),
-        "profile": stop_check._profile(_invocation(tmp_path)), "runtime": stop_check._runtime(),
+        "profile": stop_profile(_invocation(tmp_path)), "runtime": stop_check._runtime(),
         "isolation": stop_check._isolation(tmp_path, invocations),
     }
-    monkeypatch.setattr(stop_check, "_check", lambda root: observed)
+    monkeypatch.setattr(stop_check, "_check", lambda root, app: observed)
     monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--run", "--json"])
     assert stop_check.main() == 1
     data = json.loads(capsys.readouterr().out)
@@ -426,7 +507,7 @@ def test_refuses_unproven_isolation(tmp_path, monkeypatch, capsys, evidence):
 def test_rejects_unexpected_child_data(tmp_path, section, key):
     observed = {
         "cases": dict.fromkeys(stop_check.CASES, "pass"), "descendants": dict.fromkeys(stop_check.CASES, "none"),
-        "profile": stop_check._profile(_invocation(tmp_path)), "runtime": stop_check._runtime(),
+        "profile": stop_profile(_invocation(tmp_path)), "runtime": stop_check._runtime(),
         "isolation": ISOLATION.copy(),
     }
     observed[section][key] = "private"

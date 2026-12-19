@@ -18,6 +18,7 @@ for a different parent.
 ```
 python3 scripts/qa_gemini_stop_check.py --run          # one line
 python3 scripts/qa_gemini_stop_check.py --run --json   # full result
+python3 scripts/qa_gemini_stop_check.py --run --json --app   # app-serving shape
 ```
 
 `--run` is required. The check makes its own fresh scratch under `TMPDIR`
@@ -36,6 +37,22 @@ does not prove that. The grandchild in the stop cases is orphaned when the
 leader dies. If nothing reaps it before the grace period ends, the group
 still holds a zombie and both stop cases fail closed with
 `shutdown-unknown`.
+
+## One proof per invocation shape
+
+A proof covers one worker invocation shape. An app-serving lane sets
+`QA_ORIGIN`, so it needs a proof from `--app`. A lane without an app needs
+a proof from a run without `--app`. With `--app` the stand-in gets a fixed
+loopback `QA_ORIGIN` that nothing listens on, and the check still makes no
+socket call. The origin value never appears in the output. Only the presence
+of the key changes `profile.digest`.
+
+Both consumers, the worker's `teardown_refusal` and the hosted pair's
+`teardown_refusals`, compare `profile` with `stop_profile` of the lane's real
+invocation. A proof for the other shape is refused as
+`teardown-proof-mismatch`. Both also refuse any result that is not `ready`,
+with every case `pass` and every `descendants` entry `none`. Run the check
+once for each shape you will launch.
 
 ## Read the result
 
@@ -88,17 +105,19 @@ check again and discard the old result when any of these changes:
   this. The operator must record which supervisor ran the check.
 - `runtime.digest`: the Python version, OS, machine or kernel.
 - `profile.digest`: the transport, `kill_grace_seconds`, the client's
-  argument shape or the environment keys the check's worker received.
+  argument shape or the environment keys the worker receives, including
+  whether `QA_ORIGIN` is set.
+- The worker environment allowlist (`ENV_ALLOWLIST` in
+  `lib/qa_runners/gemini_trial.py`). Adding an allowlisted key that neither
+  shape sets leaves both digests unchanged.
 - `schema_version`.
 
-The operator must also track one change the digests do not detect:
-
-- The worker environment allowlist (`ENV_ALLOWLIST` in
-  `lib/qa_runners/gemini_trial.py`). `profile.digest` hashes only the keys
-  the check's offline worker received, and that worker omits optional keys
-  such as `QA_ORIGIN`. Adding or removing an allowlisted key can leave the
-  digest unchanged. Run the check again after any allowlist change, even
-  when `profile.digest` matches.
+After any of these changes, run both shapes again. `profile` comes from
+`stop_profile` in `lib/qa_runners/gemini_trial.py`, the same function the
+consumers use.
+`tests/test_qa_gemini_stop_check.py::test_stop_profile_contract_is_pinned`
+pins the allowlist, the argument shape, `kill_grace_seconds`, the transport
+and both digests, and fails when any of them changes.
 
 Treat a `ready` from any other parent as no result. A `refused` result
 stands until a fresh run under the same supervisor passes.

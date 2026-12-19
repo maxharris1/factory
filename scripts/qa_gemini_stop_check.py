@@ -24,22 +24,12 @@ CASES = ("lifecycle", "group-stop", "replay")
 OUTCOMES = ("pass", "shutdown-unknown", "started-twice", "error", "not-run")
 DESCENDANTS = ("none", "exited-unreaped", "live", "unobservable")
 PROC = Path("/proc")
+APP_ORIGIN = "http://127.0.0.1:9/"
 
 
 def _digest(fields: dict) -> str:
     encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
-
-
-def _profile(invocation) -> dict:
-    from lib.qa_runners.gemini_trial import NEON_LOW, PROVIDER, LocalProcessTransport, _KILL_GRACE_SECONDS
-
-    fields = {
-        "provider": PROVIDER, "model": NEON_LOW, "transport": LocalProcessTransport.__name__,
-        "kill_grace_seconds": _KILL_GRACE_SECONDS,
-    }
-    argv = ["<client>", *(arg.replace(str(invocation.stdin_path), "<brief>") for arg in invocation.argv[1:])]
-    return {**fields, "digest": _digest({**fields, "argv": argv, "env": sorted(invocation.env)})}
 
 
 def _runtime() -> dict:
@@ -201,7 +191,7 @@ def _hold(directory: Path, cleanup: ExitStack):
 
 def _case(
     directory: Path, checkout: Path, revision: str, browser: Path, cleanup: ExitStack, invocations: dict,
-    descendants: dict,
+    descendants: dict, app: bool,
 ) -> str:
     from lib.qa_runners import Lane, RunnerOutage
     from lib.qa_runners.gemini_trial import NEON_LOW, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace
@@ -227,6 +217,7 @@ def _case(
     _hold(directory, cleanup)
     workspace = TrialWorkspace(
         directory / "worker", checkout, revision, _client(directory, NEON_LOW), browser, reset_fixture=lambda: None,
+        origin=APP_ORIGIN if app else None,
     )
     lane = Lane("offline", "Offline stop check", "local/check", "main", "offline", NEON_LOW)
 
@@ -294,10 +285,11 @@ def _isolation(root: Path, invocations: dict) -> dict[str, str]:
     return isolation
 
 
-def _child():
+def _child(app: bool):
     root = Path.cwd()
     _watch_network(root / "network")
     from lib.qa_runners import RunnerOutage
+    from lib.qa_runners.gemini_trial import stop_profile
 
     signal.signal(signal.SIGTERM, _interrupted)
     Path.home().mkdir()
@@ -311,14 +303,14 @@ def _child():
     for name in CASES:
         try:
             with ExitStack() as cleanup:
-                cases[name] = _case(root / name, checkout, revision, browser, cleanup, invocations, descendants)
+                cases[name] = _case(root / name, checkout, revision, browser, cleanup, invocations, descendants, app)
         except RunnerOutage as error:
             cases[name] = "shutdown-unknown" if str(error).startswith("shutdown-unknown") else "error"
         except Exception:
             cases[name] = "error"
         if cases[name] not in ("pass", "shutdown-unknown"):
             descendants[name] = "unobservable"
-    profiles = [_profile(invocation) for invocation in invocations.values()]
+    profiles = [stop_profile(invocation) for invocation in invocations.values()]
     if not profiles or any(profile != profiles[0] for profile in profiles):
         raise ValueError
     print(json.dumps({
@@ -352,9 +344,9 @@ def _validate(observed: dict):
         raise ValueError
 
 
-def _check(root: Path) -> dict:
+def _check(root: Path, app: bool) -> dict:
     with subprocess.Popen(
-        _python("check._child()"),
+        _python(f"check._child({app})"),
         cwd=root, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "TMPDIR": str(root)},
     ) as child:
@@ -378,11 +370,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Check local Gemini process group shutdown offline.", allow_abbrev=False)
     parser.add_argument("--run", action="store_true", required=True)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--app", action="store_true", help="check the app-serving invocation, which sets QA_ORIGIN")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, _interrupted)
     try:
         with tempfile.TemporaryDirectory(prefix="gemini-stop-check-", dir=os.getenv("TMPDIR")) as scratch:
-            observed = _check(Path(scratch).resolve())
+            observed = _check(Path(scratch).resolve(), args.app)
     except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
         observed = {
             "cases": dict.fromkeys(CASES, "not-run"), "descendants": dict.fromkeys(CASES, "unobservable"),
