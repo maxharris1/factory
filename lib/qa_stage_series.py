@@ -343,6 +343,9 @@ def _row(key: bytes, slug: str, group: list[dict], bound: WatchInput) -> dict[st
         "attempt": None if attempt is None else pseudonym(
             key, "attempt", project, attempt.lane_id, attempt.run_id, str(attempt.attempt), attempt.runner,
         ),
+        "recorder": None if attempt is None else pseudonym(
+            key, "recorder", attempt.lane_id, attempt.run_id, str(attempt.attempt), attempt.runner,
+        ),
         "pr": pseudonym(key, "pr", project, pr[1]) if pr and pr[0] in (int, str) and pr[1] else None,
         "runner": None if attempt is None else attempt.runner if _RUNNER.fullmatch(attempt.runner) else "other",
         "role": role if role is None or role in get_args(LaneKind) else "other",
@@ -637,7 +640,8 @@ class _Timeline:
         self.unknown_role: set[tuple[str, str | None]] = set()
         self.unidentified = 0
         self.unread: set[tuple[str, str]] = set()
-        self.contested: set[tuple[str, str]] = set()
+        self.recorders: dict[str, str] = {}
+        self.contested: set[str] = set()
         try:
             for n in self.projects.values():
                 _private_dir(out / f"project-{n}")
@@ -665,9 +669,14 @@ class _Timeline:
                     continue
                 key = (project, row.attempt)
                 present.add(key)
-                if raw["input_reason"] == "lane-identity-conflict":
-                    self.contested.add(key)
-                if key in self.contested:  # The recorder path has no project, so no later read proves ownership.
+                recorder = raw.get("recorder")
+                if not isinstance(recorder, str):
+                    raise _Malformed
+                if raw["input_reason"] == "lane-identity-conflict" or self.recorders.setdefault(
+                    recorder, project,
+                ) != project:
+                    self.contested.add(recorder)
+                if recorder in self.contested:  # The recorder path has no project, so no later read proves ownership.
                     row = replace(row, progress=None, record=None)
                 first = key not in self.roster
                 if first:

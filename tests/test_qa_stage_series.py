@@ -576,7 +576,9 @@ def test_empty_source_is_an_ok_tick_and_unreadable_inputs_are_missed(tmp_path, s
 M = Milestone
 AT = T0 + 600
 POOL_MEMBER = "0123456789.abcdef0123"
-ROW_KEYS = {"attempt", "pr", "runner", "role", "number", "input_status", "input_reason", "progress", "record"}
+ROW_KEYS = {
+    "attempt", "recorder", "pr", "runner", "role", "number", "input_status", "input_reason", "progress", "record",
+}
 IDENTITY_KEYS = {"lane_id", "run_id", "attempt", "runner", "pool_member"}
 
 
@@ -653,6 +655,7 @@ def test_export_binds_every_attempt_to_keyed_pseudonyms_and_copies_redacted_inpu
         bound = number is not None
         return {
             "attempt": attempt_name(slug, lane_id, run_id, number, runner) if bound else None,
+            "recorder": keyed(key, "recorder", lane_id, run_id, str(number), runner) if bound else None,
             "pr": keyed(key, "pr", slug.casefold(), pr),
             "runner": (runner if runner == runner.lower() and " " not in runner else "other") if bound else None,
             "role": role,
@@ -855,7 +858,8 @@ def test_export_keeps_valid_peers_beside_an_array_or_object_kind(tmp_path, kind,
     rows = {row["attempt"]: row for row in json.loads(written[0])["projects"][project]}
     malformed = keyed(study.key, "attempt", PROJECT.casefold(), "lid-m", "run-1", "1", "claude-cloud")
     assert rows.pop(malformed) == {
-        "attempt": malformed, "pr": keyed(study.key, "pr", PROJECT.casefold(), "7"), "runner": "claude-cloud",
+        "attempt": malformed, "recorder": keyed(study.key, "recorder", "lid-m", "run-1", "1", "claude-cloud"),
+        "pr": keyed(study.key, "pr", PROJECT.casefold(), "7"), "runner": "claude-cloud",
         "role": None, "number": 1, "input_status": "incompatible-input", "input_reason": "lane-identity-conflict",
         "progress": None, "record": None,
     }
@@ -2045,9 +2049,9 @@ def read_series(tmp_path, settings, slots, absent=(), *, legacy=False):
     return root
 
 
-def sealed_verdicts(out, settings):
+def sealed_verdicts(out, settings, projects=("project-1", "project-2")):
     found = set()
-    for project in ("project-1", "project-2"):
+    for project in projects:
         files = sorted((out / project / "snapshots").iterdir(), key=lambda path: int(path.stem))
         loaded = load_snapshots([json.loads(path.read_bytes()) for path in files], PROJECT)
         spec = dataclasses.replace(settings.spec, project=PROJECT)
@@ -2529,3 +2533,31 @@ def test_a_recorder_file_once_shared_stays_unknown_after_the_other_project_leave
     assert seal_study(root, settings, out) == Seal("sealed")
 
     assert sealed_verdicts(out, settings) == verdicts
+
+
+@pytest.mark.parametrize(("first", "verdicts"), [
+    ([lane("lid-a", repo=OTHER), lane("lid-a", repo="owner/third")], {("unknown", "unknown")}),
+    ([lane("lid-a", repo=OTHER, state="reported", finished=30)], {("unknown", "unknown")}),
+    (
+        [lane("lid-a", run_id="run-2", repo=OTHER), lane("lid-a", run_id="run-2", repo="owner/third")],
+        {("unknown", "quiet")},
+    ),
+], ids=["shared-by-two-others", "finished-in-another-project", "other-recorder-identity"])
+def test_a_recorder_file_another_project_showed_stays_unknown_for_a_later_project(tmp_path, first, verdicts):
+    settings = dataclasses.replace(FINE, projects=(PROJECT, OTHER, "owner/third"), window_stop=T0 + 60)
+    root = tmp_path / "study"
+    init_study(root, settings)
+    progress = tmp_path / "progress"
+    progress.mkdir()
+    write_attempt(progress, A1, BUDGETED)
+    write_reads(progress, A1, SEEN[0])
+    assert export_slot(root, 0, "ok", first, settings=settings) == Tick(0, "ok")
+    assert export_slot(root, 1, "ok", [lane("lid-a", started=60)], settings=settings) == Tick(1, "ok")
+    out = tmp_path / "out"
+    key = (root / "key").read_bytes()
+    scope = sorted(keyed(key, "project", slug.casefold()) for slug in settings.projects)
+    own = f"project-{scope.index(keyed(key, 'project', PROJECT.casefold())) + 1}"
+
+    assert seal_study(root, settings, out) == Seal("sealed")
+
+    assert sealed_verdicts(out, settings, (own,)) == verdicts
