@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2172,3 +2173,143 @@ def test_activate_2_gemini_report_needs_matching_mixed_record(tmp_path: Path, ca
         assert run.rows("SELECT runner, state, result, comment_id FROM qa_runs") == [
             ("claude-cloud", "reported", "PASS", "q2")
         ]
+
+
+MIX_DISABLED_FLOWS = [
+    pytest.param(test_unallocated_qa_keeps_runner_order, {}, True, id="ordered-runner-order"),
+    pytest.param(
+        test_explicit_env_resume_uses_current_order_only_for_an_unallocated_cloud_pair, {"policy": "reversed"}, True,
+        id="ordered-env-resume-reversed",
+    ),
+    pytest.param(
+        test_explicit_env_resume_uses_current_order_only_for_an_unallocated_cloud_pair, {"policy": "unchanged"}, True,
+        id="ordered-env-resume-unchanged",
+    ),
+    *(
+        pytest.param(test_env_retry_after_fallback_returns_to_the_assigned_runner, {"revised": revised}, False,
+                     id=f"allocation-env-retry-{name}")
+        for revised, name in ((False, "same-policy"), (True, "policy-revised"))
+    ),
+    *(
+        pytest.param(test_resume_and_same_head_rerun_after_fallback_carry_the_assignment, {"mode": mode}, False,
+                     id=f"allocation-carry-{mode}")
+        for mode in ("resume", "rerun-qa")
+    ),
+    pytest.param(
+        test_new_head_rerun_redraws_only_when_prior_carried_assignment, {"allocated": True}, False,
+        id="allocation-new-head-redraw",
+    ),
+    *(
+        pytest.param(test_removed_assigned_runner_keeps_assignment_and_runs_configured_fallback, {"mode": mode}, False,
+                     id=f"allocation-removed-runner-{mode}")
+        for mode in ("env-retry", "resume", "rerun-qa")
+    ),
+    pytest.param(
+        test_new_head_rerun_uses_current_allocation_when_prior_head_predates_opt_in, {}, False,
+        id="allocation-predates-opt-in",
+    ),
+    pytest.param(test_exhausted_retry_and_superseded_head_stay_separate, {}, False, id="allocation-exhausted-retry"),
+    pytest.param(
+        test_allocation_error_records_a_poll_error_and_queues_the_unallocated_primary, {}, False,
+        id="allocation-error",
+    ),
+    *(
+        pytest.param(test_allocation_applies_to_skipped_head_and_first_live_rerun, {"valid": valid}, False,
+                     id=f"allocation-skipped-head-{name}")
+        for valid, name in ((True, "allocated"), (False, "bad-environment"))
+    ),
+    pytest.param(
+        test_explicit_env_resume_uses_current_order_only_for_an_unallocated_cloud_pair, {"policy": "allocated"}, False,
+        id="allocation-env-resume",
+    ),
+    pytest.param(test_replayed_poll_after_fallback_keeps_one_primary_and_the_gate, {}, False, id="fallback-replayed-poll"),
+    pytest.param(
+        test_unallocated_env_retry_after_fallback_keeps_moved_runner_and_no_assignment, {}, True,
+        id="fallback-unallocated-env-retry",
+    ),
+    pytest.param(
+        test_new_head_rerun_redraws_only_when_prior_carried_assignment, {"allocated": False}, True,
+        id="fallback-new-head-unallocated",
+    ),
+    pytest.param(
+        test_explicit_env_resume_uses_current_order_only_for_an_unallocated_cloud_pair, {"policy": "local"}, False,
+        id="local-docker-env-resume",
+    ),
+    pytest.param(test_parallel_shootout_runners_do_not_supersede_each_other, {}, False, id="shootout-parallel"),
+    pytest.param(
+        test_explicit_env_resume_uses_current_order_only_for_an_unallocated_cloud_pair, {"policy": "shootout"}, False,
+        id="shootout-env-resume",
+    ),
+]
+
+
+def _mix_disabled_run(flow, kwargs: dict, root: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None):
+    from lib import job_detail
+    from lib.dispatch.qa import QaCoordinator
+
+    harnesses: list[Harness] = []
+    labs: list[Lab] = []
+    coordinators: list[QaCoordinator] = []
+    spy = MixSource()
+    with monkeypatch.context() as patch:
+        counter = iter(range(1, 1_000_000))
+        patch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=next(counter)))
+
+        def harness_init(self, *args, init=Harness.__init__, **kw) -> None:
+            init(self, *args, **kw)
+            harnesses.append(self)
+            if mode == "opt-in-without-source":
+                base = self.thread.base
+                qa = replace(base.factory.qa, mix=MIX)
+                self.thread.base = replace(base, factory=replace(base.factory, qa=qa))
+
+        def lab_init(self, *args, init=Lab.__init__, **kw) -> None:
+            init(self, *args, **kw)
+            labs.append(self)
+
+        def coordinator_init(self, *args, init=QaCoordinator.__init__, **kw) -> None:
+            init(self, *args, **kw)
+            coordinators.append(self)
+            if mode == "source-without-opt-in":
+                self.qa_mix = spy
+
+        patch.setattr(Harness, "__init__", harness_init)
+        patch.setattr(Lab, "__init__", lab_init)
+        patch.setattr(QaCoordinator, "__init__", coordinator_init)
+        flow(root, **kwargs)
+
+    parts: list[object] = []
+    for harness in harnesses:
+        with harness.queue.connect() as connection:
+            tables = [name for (name,) in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            )]
+            for table in tables:
+                parts.append((table, [tuple(row) for row in connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid')]))
+            parts.append([
+                (job_id, job_detail.load_row(connection, job_id, detail))
+                for job_id, detail in connection.execute("SELECT id, detail FROM jobs ORDER BY rowid")
+            ])
+        parts.append(vars(harness.actions))
+    for lab in labs:
+        parts.append(lab.posted)
+        parts.append({name: fake.launched for name, fake in lab.fakes.items()})
+    if mode == "source-without-opt-in":
+        assert coordinators and all(coordinator.qa_mix is spy for coordinator in coordinators)
+        assert spy.calls == []
+    if mode == "opt-in-without-source":
+        assert harnesses and all(harness.thread.base.factory.qa.mix == MIX for harness in harnesses)
+        assert all(coordinator.qa_mix is None for coordinator in coordinators)
+    return repr(parts).replace(str(root), "<tmp>")
+
+
+@pytest.mark.parametrize("mode", ["source-without-opt-in", "opt-in-without-source"])
+@pytest.mark.parametrize("flow,kwargs,opt_in_ok", MIX_DISABLED_FLOWS)
+def test_activate_3_mix_disabled_dispatch_is_byte_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow, kwargs: dict, opt_in_ok: bool, mode: str
+) -> None:
+    if mode == "opt-in-without-source" and not opt_in_ok:
+        pytest.skip("the parser refuses an enabled qa.mix next to allocation, shootout or local-docker")
+    baseline = _mix_disabled_run(flow, kwargs, tmp_path / "baseline", monkeypatch, None)
+    variant = _mix_disabled_run(flow, kwargs, tmp_path / "variant", monkeypatch, mode)
+    assert variant == baseline

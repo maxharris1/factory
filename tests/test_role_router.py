@@ -2100,7 +2100,7 @@ def test_sample_entries_carry_exactly_the_draw_fields_and_build_hardness() -> No
     raw = sample_json(_sample("build", "review"))
     fields = {
         "role", "harness", "seed", "draw", "share", "chance", "picked", "skipped_reason",
-        "model", "shares_version", "off",
+        "model", "shares_version", "off", "landed",
     }
     assert set(raw) == {"build", "review"}
     assert set(raw["review"]) == fields
@@ -2210,8 +2210,7 @@ def test_the_worst_case_sample_fits_inline_in_job_detail() -> None:
     build = replace(_gemini("build", ticket, shares), picked=False, skipped_reason=longest, **added)
     review = replace(_gemini("review", ticket, shares, build=build), picked=False, skipped_reason=longest, **added)
     raw = sample_json(Sample(build=build, review=review))
-    assert len(json.dumps(raw, separators=(",", ":"))) < job_detail.INLINE_LIMIT
-    assert len(json.dumps(raw)) < job_detail.INLINE_LIMIT
+    assert dict(job_detail._key_sizes({"sample": raw}))["sample"] < job_detail.INLINE_LIMIT
 
 
 @pytest.mark.parametrize(("reason", "harness"), [("signed-out", "codex"), ("low-headroom", "claude")])
@@ -2638,3 +2637,174 @@ def test_paired_routing_keeps_its_snapshot_when_the_commit_is_unknown(
     )
     monkeypatch.setattr(role_router, "synchronized", lambda read, _root: (None, read()))
     assert set(central_routing().roles) == {"build"}
+
+
+_HELD_CONTROL, _ = parse_routing_yml(
+    "budget: medium\n"
+    "roles:\n"
+    "  build:\n"
+    "    - harness: claude\n"
+    "    - harness: codex\n"
+    "  review:\n"
+    "    - harness: codex\n"
+    "    - harness: claude\n"
+    "    - harness: cursor\n"
+    "      model: grok-4.7\n"
+    "    - harness: gemini\n"
+)
+_CONTROL_POOL = _HELD_CONTROL.roles["review"]
+_CONTROL_FAMILY = {c.harness: family_for(c.harness, c.model)[0] for c in _CONTROL_POOL}
+_CONTROL_HELD = {"codex": GuardFacts(usage_held=True), "gemini": GuardFacts(usage_held=True)}
+
+
+def _control_table(codex: float, claude: float, gemini: float, cursor: float, **off) -> ShareTable:
+    review = (ReviewShare("codex", codex), ReviewShare("claude", claude), ReviewShare("cursor", cursor),
+              ReviewShare("gemini", gemini))
+    return ShareTable(review=review, version=1, **off)
+
+
+def _control_draw(table: ShareTable, ticket: int, guards, builder_family: str = "anthropic") -> Draw:
+    drawn = draw("review", _ticket(ticket), table, _CONTROL_POOL, guards, shares={},
+                 build_pool=_HELD_CONTROL.roles["build"], builder_family=builder_family)
+    assert drawn is not None
+    return drawn
+
+
+def _pool_order(drawn: Draw, built_by, refused=(), zero_share=(), deprioritized=()) -> list[str]:
+    order: list[str] = []
+    while True:
+        try:
+            slot = resolve_slot("review", routing=_HELD_CONTROL, built_by=built_by,
+                                refused_harnesses=(*refused, *order), drawn=drawn,
+                                zero_share_harnesses=zero_share, deprioritized_harnesses=deprioritized)
+        except RoutingError:
+            return order
+        order.append(slot.harness)
+
+
+_PARITY_CASES = {
+    "healthy": ({}, {}, ()),
+    "held": (_CONTROL_HELD, {}, ()),
+    "disabled": ({}, {"review_off": frozenset({"gemini"})}, ()),
+    "fallback": ({h: GuardFacts(usage_held=True) for h in ("codex", "gemini", "cursor")}, {}, ("cursor",)),
+}
+_PARITY_EXPECTED = {
+    ('claude', 1, 'disabled'): (('cursor',), 'cursor', True, None, ('cursor', 'codex'), '20e62fd2b6249ac9'),
+    ('claude', 1, 'fallback'): (('cursor',), 'cursor', False, 'usage-held', ('codex', 'gemini'), '8dcd6f0bba7cb7c0'),
+    ('claude', 1, 'healthy'): (('cursor',), 'cursor', True, None, ('cursor', 'codex', 'gemini'), '2a6c53432744d398'),
+    ('claude', 1, 'held'): (('cursor',), 'cursor', True, None, ('cursor', 'codex', 'gemini'), '2a6c53432744d398'),
+    ('claude', 2, 'disabled'): (('gemini',), 'gemini', False, None, ('codex', 'cursor'), 'b623b4d53b58830e'),
+    ('claude', 2, 'fallback'): (('gemini',), 'gemini', False, 'usage-held', ('codex', 'gemini'), 'f15778d1fd08a25f'),
+    ('claude', 2, 'healthy'): (('gemini',), 'gemini', False, None, ('codex', 'cursor', 'gemini'), '6f55d7fdf6598f6d'),
+    ('claude', 2, 'held'):
+        (('gemini',), 'gemini', False, 'usage-held', ('cursor', 'codex', 'gemini'), 'f15778d1fd08a25f'),
+    ('claude', 3, 'disabled'): (('codex',), 'codex', True, None, ('codex', 'cursor'), '2921dff678f0ff32'),
+    ('claude', 3, 'fallback'): (('codex',), 'codex', False, 'usage-held', ('codex', 'gemini'), '366c2be4b8fbb6d3'),
+    ('claude', 3, 'healthy'): (('codex',), 'codex', True, None, ('codex', 'cursor', 'gemini'), 'e192501d713a21ff'),
+    ('claude', 3, 'held'):
+        (('codex',), 'codex', False, 'usage-held', ('cursor', 'codex', 'gemini'), '366c2be4b8fbb6d3'),
+    ('codex', 1, 'disabled'): (('gemini',), 'gemini', True, None, ('claude', 'cursor'), '58210a04732960ef'),
+    ('codex', 1, 'fallback'): (('gemini',), 'gemini', False, 'usage-held', ('claude', 'gemini'), '82541a0576bb25ab'),
+    ('codex', 1, 'healthy'): (('gemini',), 'gemini', True, None, ('gemini', 'claude', 'cursor'), 'be62a971e0313494'),
+    ('codex', 1, 'held'):
+        (('gemini',), 'gemini', False, 'usage-held', ('claude', 'cursor', 'gemini'), '82541a0576bb25ab'),
+    ('codex', 2, 'disabled'): (('gemini',), 'gemini', False, None, ('claude', 'cursor'), 'b623b4d53b58830e'),
+    ('codex', 2, 'fallback'): (('gemini',), 'gemini', False, 'usage-held', ('claude', 'gemini'), 'f15778d1fd08a25f'),
+    ('codex', 2, 'healthy'): (('gemini',), 'gemini', False, None, ('claude', 'cursor', 'gemini'), '6f55d7fdf6598f6d'),
+    ('codex', 2, 'held'):
+        (('gemini',), 'gemini', False, 'usage-held', ('claude', 'cursor', 'gemini'), 'f15778d1fd08a25f'),
+    ('codex', 3, 'disabled'): (('claude',), 'claude', True, None, ('claude', 'cursor'), 'e36638781f440a3f'),
+    ('codex', 3, 'fallback'): (('claude',), 'claude', True, None, ('claude', 'gemini'), '3116eabc5d7f2691'),
+    ('codex', 3, 'healthy'): (('claude',), 'claude', True, None, ('claude', 'cursor', 'gemini'), '3116eabc5d7f2691'),
+    ('codex', 3, 'held'): (('claude',), 'claude', True, None, ('claude', 'cursor', 'gemini'), '3116eabc5d7f2691'),
+}
+
+
+def test_landed_leaves_reviewers_guard_calls_and_pool_order_unchanged() -> None:
+    rows = {}
+    for built_by in (_CLAUDE_BUILT, _CODEX_BUILT):
+        builder_family = family_for(*built_by)[0]
+        for ticket in (1, 2, 3):
+            for case, (guards, off, refused) in _PARITY_CASES.items():
+                asked: list[str] = []
+
+                def lookup(harness: str) -> GuardFacts:
+                    asked.append(harness)
+                    return guards.get(harness, GuardFacts())
+
+                drawn = _control_draw(_control_table(0.4, 0.3, 0.2, 0.1, **off), ticket, lookup, builder_family)
+                stored = sample_json(Sample(review=drawn))["review"]
+                stored.pop("landed", None)
+                held = frozenset(guards) - {drawn.harness}
+                order = _pool_order(drawn, built_by, refused, deprioritized=held)
+                assert builder_family not in {_CONTROL_FAMILY[h] for h in order}
+                digest = hashlib.sha256(json.dumps(stored, sort_keys=True).encode()).hexdigest()[:16]
+                rows[(built_by[0], ticket, case)] = (tuple(asked), drawn.harness, drawn.picked,
+                                                     drawn.skipped_reason, tuple(order), digest)
+    assert rows == _PARITY_EXPECTED
+
+
+_CONTROL_RUNS = ((0.65, 0.35, 0.0, 0.0), (0.55, 0.35, 0.10, 0.0), (0.65, 0.25, 0.10, 0.0))
+_CONTROL_TICKET = 73
+
+
+def test_a_review_draw_past_every_interval_is_missed_not_skipped_for_usage() -> None:
+    runs = [_control_draw(_control_table(*shares), _CONTROL_TICKET, _CONTROL_HELD) for shares in _CONTROL_RUNS]
+    assert all(0.65 <= d.draw < 0.75 for d in runs)
+    assert [(d.landed, d.harness, d.picked, d.skipped_reason) for d in runs] == [
+        (False, "gemini", False, "usage-held"),
+        (False, "gemini", False, "usage-held"),
+        (True, "gemini", False, "usage-held"),
+    ]
+    for drawn in runs:
+        stored = parse_sample(json.loads(json.dumps(sample_json(Sample(review=drawn)))))
+        assert stored == Sample(review=drawn)
+        slot = resolve_slot("review", routing=_HELD_CONTROL, built_by=_CLAUDE_BUILT, drawn=stored.review,
+                            zero_share_harnesses={"cursor"}, deprioritized_harnesses={"codex"})
+        assert (slot.harness, slot.draw) == ("cursor", drawn)
+
+
+@pytest.mark.parametrize(
+    ("value", "harness", "landed"),
+    [
+        (0.0, "codex", True),
+        (0.39, "codex", True),
+        (0.4, "cursor", True),
+        (0.69, "cursor", True),
+        (0.7, "gemini", True),
+        (0.89, "gemini", True),
+        (0.9, "gemini", False),
+        (0.99, "gemini", False),
+        (1.0, "gemini", False),
+    ],
+)
+def test_the_landing_walk_lands_inside_and_misses_at_or_past_the_edge(value, harness, landed) -> None:
+    entries = (ReviewShare("claude", 0.0), ReviewShare("codex", 0.4), ReviewShare("cursor", 0.3),
+               ReviewShare("gemini", 0.2))
+    chances = {e.harness: e.share for e in entries}
+    entry, hit = role_router._land(entries, chances, value)
+    assert (entry.harness, hit) == (harness, landed)
+
+
+@pytest.mark.parametrize("ticket", [_CONTROL_TICKET, 1, 2, 3])
+def test_a_same_family_review_draw_keeps_whether_it_landed(ticket: int) -> None:
+    table = ShareTable(review=(ReviewShare("claude", 0.5),), version=1)
+    landed = _control_draw(table, ticket, {}).draw < 0.5
+    same = _control_draw(table, ticket, {}, builder_family="anthropic")
+    assert (same.landed, same.picked, same.skipped_reason) == (landed, False, "same-family")
+    unaware = _control_draw(table, ticket, {}, builder_family=None)
+    replay = resolve_slot("review", routing=_HELD_CONTROL, built_by=_CLAUDE_BUILT, drawn=unaware).draw
+    assert (replay.landed, replay.picked, replay.skipped_reason) == (landed, False, "same-family")
+
+
+def test_landed_survives_the_stored_retry_round_trip_and_old_samples_reserialize_unchanged() -> None:
+    for drawn in (_control_draw(_control_table(*shares), _CONTROL_TICKET, _CONTROL_HELD) for shares in _CONTROL_RUNS):
+        raw = sample_json(Sample(review=drawn))
+        assert raw["review"]["landed"] is drawn.landed
+        assert sample_json(parse_sample(json.loads(json.dumps(raw)))) == raw
+    old = _valid_raw()
+    for entry in old.values():
+        del entry["landed"]
+    assert json.dumps(sample_json(parse_sample(old)), sort_keys=True) == json.dumps(old, sort_keys=True)
+    for bad in ("true", 1, None):
+        assert parse_sample(_mutated(("review", "landed"), bad)) is None

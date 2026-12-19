@@ -117,7 +117,14 @@ origin columns stay untrusted and require a fresh round rather than guessed orig
 ## Two routing questions
 
 Which harness was assigned to build or review? Which cloud runner actually executed
-the QA lane? Follow the QA path from [configuration](../lib/factory_md.py) through
+the QA lane? A weighted builder or reviewer draw that misses every interval still records
+the last table entry and its guard reason, because routing orders the fallback pool from them.
+The stored `routing.sample` entry also records `landed`, the draw-time fact of whether
+the draw fell inside an interval. [The route trace](../lib/eval_route_trace.py) credits a weighted
+choice only on `picked: true` or `landed: true`. It reports a miss as `missed` with no harness
+and a guard reason without `landed` (an older sample) as `unclassified`. It never rebuilds
+eligibility from current settings ([tested](../tests/test_eval_route_trace.py)).
+Follow the QA path from [configuration](../lib/factory_md.py) through
 [dispatch](../lib/dispatch/qa.py) to [collection](../lib/qa_cloud.py).
 With `qa.allocation`, [the runner policy](../lib/qa_runner_policy.py) selects one
 primary per repository and ticket. Dispatch stores the original draw in
