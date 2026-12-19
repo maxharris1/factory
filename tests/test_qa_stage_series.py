@@ -42,7 +42,7 @@ from lib.qa_lane_progress import (
     observe,
 )
 from lib.qa_stage_budget import Stratum, parse_policy
-from lib.qa_stage_replay import ReplaySpec, load_snapshots
+from lib.qa_stage_replay import ReplaySpec, load_snapshots, replay
 from lib.qa_stage_series import (
     MAX_CONFLICTS_PER_SLOT,
     MAX_SLOTS,
@@ -1893,3 +1893,94 @@ def test_sealed_files_are_owner_only_and_carry_only_ordinals(tmp_path, umask, mo
         with pytest.raises(StudyError) as refused:
             seal_study(root, SEAL, out)
         assert str(refused.value) == "exists" and str(tmp_path) not in repr(refused.value)
+
+
+FINE = dataclasses.replace(SEAL, resolution_seconds=1, window_stop=T0 + 120)
+BUDGETED = [ACCEPTED, (0, M.CHECKOUT_STARTED), (0, M.CHECKOUT_DONE)]
+
+
+def read_series(tmp_path, settings, slots, absent=()):
+    """Export one attempt over `slots`, each the reads its record holds then, or None for no observation file.
+
+    The attempt's lane is left out of the export at each slot in `absent`.
+    """
+    root = tmp_path / "study"
+    init_study(root, settings)
+    progress = tmp_path / "progress"
+    progress.mkdir()
+    write_attempt(progress, A1, BUDGETED)
+    observation = ProgressRecorder(progress).observation_path(A1)
+    for slot, events in enumerate(slots):
+        if events is None:
+            observation.unlink(missing_ok=True)
+        else:
+            write_reads(progress, A1, events)
+        lanes = [] if slot in absent else [lane("lid-a")]
+        assert export_slot(root, slot, "ok", lanes, settings=settings) == Tick(slot, "ok")
+    return root
+
+
+def sealed_verdicts(out, settings):
+    found = set()
+    for project in ("project-1", "project-2"):
+        files = sorted((out / project / "snapshots").iterdir(), key=lambda path: int(path.stem))
+        loaded = load_snapshots([json.loads(path.read_bytes()) for path in files], PROJECT)
+        spec = dataclasses.replace(settings.spec, project=PROJECT)
+        result = replay(spec, loaded.observations, loaded.roles, loaded.ticks)
+        found |= {verdicts for (_, rule), verdicts in result.verdicts.items() if rule == "stage"}
+    return found
+
+
+@pytest.mark.parametrize(("slots", "slot"), [
+    ([[(0, HEALTHY)], [(0, HEALTHY), (1, HEALTHY)], [(0, HEALTHY), (1, HEALTHY)]], 2),
+    ([[(0, HEALTHY)], [(0, HEALTHY), (33, LIST_FAILED), (45, HEALTHY)]], 1),
+], ids=["stale-read-rounds-fresh", "recovery-rounds-into-gap"])
+def test_seal_refuses_a_poll_whose_rounded_reads_change_visibility(tmp_path, slots, slot):
+    settings = dataclasses.replace(SEAL, window_stop=T0 + 60 * (len(slots) - 1))
+    root = read_series(tmp_path, settings, slots)
+    assert seal_study(root, settings, tmp_path / "out") == Seal("failed", "reconstruction-mismatch", slot)
+
+
+def test_seal_keeps_reads_whose_rounding_leaves_visibility_unchanged(tmp_path):
+    slots = [[(0, HEALTHY)], [(0, HEALTHY), (25, LIST_FAILED), (45, HEALTHY), (55, HEALTHY)]]
+    settings = dataclasses.replace(SEAL, window_stop=T0 + 60)
+    root = read_series(tmp_path, settings, slots)
+    assert seal_study(root, settings, tmp_path / "out") == Seal("sealed")
+
+
+def test_filler_reads_claim_no_worker_sight(tmp_path):
+    reads = [0, 1, *range(3, 28, 3)]
+    events = [(t, HEALTHY) for t in reads]
+    settings = dataclasses.replace(FINE, window_stop=T0 + 60)
+    root = read_series(tmp_path, settings, [events[:1], events])
+    record = json.loads(ProgressRecorder(tmp_path / "progress").observation_path(A1).read_bytes())
+    assert record["quiet_floor"] > 0
+    out = tmp_path / "out"
+    assert seal_study(root, settings, out) == Seal("sealed")
+    worker = [
+        fact["worker_seen_at"] - T0 for slot in (0, 1)
+        for entry in json.loads((out / "project-1" / "snapshots" / f"{slot}.json").read_bytes())["attempts"]
+        for fact in entry["facts"] if isinstance(fact["fact"], dict) and "read" in fact["fact"]
+        and fact["worker_seen_at"] is not None
+    ]
+    assert worker and set(worker) <= set(reads)
+
+
+@pytest.mark.parametrize("last", [None, [(0, HEALTHY), (60, HEALTHY), (121, HEALTHY)]],
+                         ids=["observation-missing", "record-after-snapshot"])
+def test_seal_refuses_a_poll_without_observation_evidence_that_replay_would_score(tmp_path, last):
+    root = read_series(tmp_path, FINE, [[(0, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)], last])
+    assert seal_study(root, FINE, tmp_path / "out") == Seal("failed", "reconstruction-mismatch", 2)
+
+
+def test_seal_refuses_a_poll_that_drops_an_attempt_replay_would_score(tmp_path):
+    slots = [[(0, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)]]
+    root = read_series(tmp_path, FINE, slots, absent={2})
+    assert seal_study(root, FINE, tmp_path / "out") == Seal("failed", "reconstruction-mismatch", 2)
+
+
+def test_seal_keeps_a_poll_with_observation_evidence_that_replay_scores_alike(tmp_path):
+    root = read_series(tmp_path, FINE, [[(0, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)], [(0, HEALTHY), (60, HEALTHY)]])
+    out = tmp_path / "out"
+    assert seal_study(root, FINE, out) == Seal("sealed")
+    assert sealed_verdicts(out, FINE) == {("quiet", "quiet", "warned")}

@@ -12,6 +12,7 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,11 +32,10 @@ from lib.qa_lane_progress import (
     _parse_payload,
     _serialize,
     _serialize_observation,
-    fold_read,
 )
 from lib.qa_stage_budget import BudgetPolicy, stratum_of
-from lib.qa_stage_clock import StageClock, _holes, stage_clock
-from lib.qa_stage_replay import ReplaySpec
+from lib.qa_stage_clock import Observation, StageKey, _holes, replay, stage_clock
+from lib.qa_stage_replay import ReplaySpec, _observation
 from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
 MAX_SLOTS = 50_000
@@ -555,10 +555,11 @@ _FAILING: dict[str, _Read] = {
 }
 
 
-def _reads(record: ObservationRecord, after: float) -> dict[float, _Read]:
-    """A failing read wins a shared instant: a quiet may end exactly when a gap opens.
+def _reads(record: ObservationRecord, after: float) -> dict[float, tuple[_Read, bool]]:
+    """Each read time maps to its read and whether the worker made it.
 
-    Filler reads at `quiet_floor` spacing replace evicted quiet intervals. They fall only after `after`, so they are
+    A failing read wins a shared instant: a quiet may end exactly when a gap opens. Filler reads at `quiet_floor`
+    spacing replace evicted quiet intervals; the worker never made them. They fall only after `after`, so they are
     never late facts.
     """
     if "unknown:not-recorded" in (record.first_gap_at, record.first_read_at, record.quiet):
@@ -566,16 +567,18 @@ def _reads(record: ObservationRecord, after: float) -> dict[float, _Read]:
     holes = _holes(record)
     if holes is None:
         return {}
+    reads: dict[float, tuple[_Read, bool]] = {}
+    if (floor := record.quiet_floor) > 0:
+        for start, end in holes:
+            reads.update(
+                (at, (_HEALTHY, False))
+                for k in range(1, math.ceil((end - start) / floor)) if (at := start + k * floor) > after
+            )
     healthy = {at for quiet in record.quiet for at in (quiet.started_at, quiet.ended_at)}
     healthy.update(gap.closed_at for gap in record.gaps if gap.closed_at is not None)
     healthy.update(at for at in (record.last_healthy_at, record.first_read_at) if at is not None)
-    if (floor := record.quiet_floor) > 0:
-        for start, end in holes:
-            healthy.update(
-                at for k in range(1, math.ceil((end - start) / floor)) if (at := start + k * floor) > after
-            )
-    reads: dict[float, _Read] = dict.fromkeys(healthy, _HEALTHY)
-    reads.update((gap.opened_at, _FAILING[gap.cause]) for gap in record.gaps)
+    reads.update(dict.fromkeys(healthy, (_HEALTHY, True)))
+    reads.update((gap.opened_at, (_FAILING[gap.cause], True)) for gap in record.gaps)
     return reads
 
 
@@ -597,7 +600,7 @@ class _Timeline:
         self.sealed: dict[tuple[tuple[str, str], str], tuple[object, float | None]] = {}
         self.revised: set[tuple[tuple[str, str], str]] = set()
         self.read_times: dict[tuple[str, str], set[float]] = {}
-        self.replayed: dict[tuple[str, str], ObservationRecord] = {}
+        self.emitted: dict[tuple[str, str], dict[str, Observation]] = {}
         self.clamped = 0
         self.excluded = {"unidentified": 0, "unknown-role": 0}
         try:
@@ -608,31 +611,37 @@ class _Timeline:
             raise StudyError("unwritable") from None
 
     def tick(self, slot: int, at: float, projects: dict[str, list[dict]]) -> bool:
-        """Return False when a rebuilt record would time an attempt differently from the exported one."""
+        """Return False when replaying the emitted facts would see an attempt differently from the exported inputs."""
         parsed = {project: [_parse_row(row) for row in rows] for project, rows in projects.items()}
         documents = {}
         faithful = True
         for project, n in self.projects.items():
             listed = []
+            present = set()
             for row in parsed[project]:
                 if isinstance(row, str):
                     self.excluded[row] += 1
                     continue
                 key = (project, row.attempt)
+                present.add(key)
                 first = key not in self.roster
                 if first:
                     self._enroll(key, n, row, slot)
                 facts = [] if row.progress is None else self._facts(key, row.progress, at)
                 if row.record is not None:
                     facts += self._read_facts(key, row.record, at)
-                    faithful &= row.progress is None or self._clock(row.progress, self.replayed[key], at) == (
-                        self._clock(row.progress, row.record, at)
-                    )
+                emitted = self.emitted.setdefault(key, {})
+                for fact in facts:
+                    emitted.setdefault(_canonical(fact).decode(), _observation("", _PROBE, fact))
+                faithful &= self._faithful(row, emitted.values(), at)
                 if first or facts:
                     entry = self.roster[key]
                     ordinal = entry["ordinal"]
                     identity = asdict(Attempt(ordinal, ordinal, entry["number"], entry["runner"]))
                     listed.append((int(ordinal[1:]), {"attempt": identity, "role": entry["role"], "facts": facts}))
+            for key, emitted in self.emitted.items():
+                if key[0] == project and key not in present:
+                    faithful &= self._faithful(None, emitted.values(), at)
             documents[n] = {"at": at, "attempts": [item for _, item in sorted(listed, key=lambda pair: pair[0])]}
         self.previous = at
         try:
@@ -693,24 +702,26 @@ class _Timeline:
         new = {t: read for t, read in _reads(record, self.previous).items() if t not in known}
         known.update(new)
         facts: list[dict[str, object]] = []
-        folds = []
-        for t, read in sorted(new.items(), key=lambda item: item[0]):
+        for t, (read, made) in sorted(new.items(), key=lambda item: item[0]):
             worker = self._quantize(t)
             late = not self.previous < worker <= at
-            fact = {"seen_at": at if late else worker, "worker_seen_at": worker, "produced_at": None,
-                    "fact": _read_fact(read)}
-            folds.append((at if late else t, read != _HEALTHY, read))
+            fact = {"seen_at": at if late else worker, "worker_seen_at": worker if made else None,
+                    "produced_at": None, "fact": _read_fact(read)}
             if fact not in facts:
                 facts.append(fact)
                 self.clamped += late
-        replayed = self.replayed.get(key, ObservationRecord(_PROBE))
-        for t, _, read in sorted(folds, key=lambda fold: fold[:2]):
-            replayed = fold_read(replayed, t, read)
-        self.replayed[key] = replayed
         return facts
 
-    def _clock(self, progress: LaneProgress, record: ObservationRecord, at: float) -> StageClock:
-        return stage_clock(progress, record, project="", cutoff=at, stale_after=self.stale_after)
+    def _faithful(self, row: _Row | None, emitted: Iterable[Observation], at: float) -> bool:
+        """Replay the deduplicated facts at their emitted times and compare visibility with the exported inputs.
+
+        A poll without a bound observation record is unknown to the watch, so replay must not see the attempt either.
+        """
+        replayed = replay(emitted, StageKey("", _PROBE), at, stale_after=self.stale_after)
+        if row is None or row.progress is None or row.record is None:
+            return replayed.visibility not in ("visible", "recovered")
+        exported = stage_clock(row.progress, row.record, project="", cutoff=at, stale_after=self.stale_after)
+        return exported.state != "waiting" or exported.visibility == replayed.visibility
 
     def _quantize(self, t: float) -> float:
         return float(math.ceil(t / self.resolution) * self.resolution)
