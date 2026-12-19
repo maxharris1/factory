@@ -7797,6 +7797,42 @@ def test_activate_1_unlisted_mixed_lane_still_moves_to_configured_fallback(tmp_p
     }]
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("approved", [False, True], ids=["unapproved-moves", "approved-launches"])
+def test_activate_1_mixed_record_keeps_trial_behind_approval(
+    tmp_path: Path, trial_env: dict[str, object], approved: bool,
+) -> None:
+    lab, transport = _gemini_lab(tmp_path, trial_env, approve=approved)
+    lab.silent.clear()
+    qa = replace(
+        MIXED_QA, runners=MIXED_QA.runners[1:],
+        mix=QaMix(7, (("claude-cloud", "ci"), ("cursor-cloud", "web"), ("gemini-cloud", "ci"))),
+    )
+    record = resolve_activation(
+        repo=REPO, ticket="3", qa=qa, saved_mix=save_mix(tmp_path / "mix.db"), opt_in=MIXED_OPT_IN,
+        readiness=QUALIFIED, readers=READERS, workers=WORKERS, now=MIXED_NOW,
+    ).assignment_record
+    assert record is not None and record["selected"]["runner"] == GEMINI_TRIAL
+    job_id = _enqueue_assigned(lab, "3", GEMINI_TRIAL, "claude-cloud", model=NEON_LOW)
+    _set_assignment(lab, job_id, record)
+    lab.tick(3)
+
+    if approved:
+        assert len(transport.starts) == 1
+        assert lab.fakes["claude-cloud"].launched == []
+        assert _assignment_events(lab, job_id, "qa-runner-moved") == []
+        return
+    assert transport.starts == []
+    assert len(lab.fakes["claude-cloud"].launched) == 1
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+    assert _assignment_events(lab, job_id, "qa-runner-moved") == [{
+        "assigned": GEMINI_TRIAL, "from": GEMINI_TRIAL, "reason": "unconfigured", "stage": "claim",
+        "to": "claude-cloud",
+    }]
+    assert "Runner: assigned gemini-trial, accepted claude-cloud (moved: unconfigured)" in lab.only_comment()
+
+
+
 def _trial_outcome(
     tmp_path: Path, trial_env: dict[str, object], replay_root: Path, case: str,
 ) -> tuple[object, ...]:

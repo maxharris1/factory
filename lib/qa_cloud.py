@@ -2519,7 +2519,7 @@ class QaWorker:
         return (
             any(item.name == runner for item in qa.runners)
             or self._is_trial(runner)
-            or _mixed_target(assignment, runner) is not None
+            or (runner != GEMINI_TRIAL_RUNNER and _mixed_target(assignment, runner) is not None)
         )
 
     def _trial_launch(self, plan: RunPlan, row: LaneRow, lane: Lane) -> Launched:
