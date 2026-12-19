@@ -12,6 +12,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import subprocess
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3055,12 +3056,37 @@ def test_outputs_are_owner_only_bounded_and_carry_no_canaries(tmp_path, umask, m
     assert not [(word, text[:80]) for text in haystack for word in words if word in text.casefold()]
 
 
+STAGE_GUIDE = Path(__file__).resolve().parents[1] / "knowledge-base" / "QA_STAGE_SERIES.md"
+
+
+def guide_seal_commands():
+    section = STAGE_GUIDE.read_text(encoding="utf-8").split("## How long is it kept", 1)[1].split("\n## ", 1)[0]
+    flat = " ".join(section.split())
+    out = re.findall(r"`--out ([^`]+)`", flat)
+    return out, re.findall(r"`(mkdir [^`]+)`", flat), re.findall(r"`(rm [^`]+)`", flat)
+
+
+def run_guide_commands(commands, cwd):
+    for command in commands:
+        assert subprocess.run(["sh", "-c", command], cwd=cwd, check=False).returncode == 0, command
+
+
 def test_guide_claims_on_repeated_switches_replay_flags_linkability_and_interrupted_seals(
     tmp_path, monkeypatch, capsys,
 ):
     write_policy(tmp_path / "policy")
     write_attempt(tmp_path / "progress", Attempt("lid-a", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)])
     write_export(tmp_path / "lanes.jsonl", [lane("lid-a")])
+    (out_flag,), mkdirs, removals = guide_seal_commands()
+    out = Path(out_flag.rstrip("/"))
+    unrelated = {
+        tmp_path / f".{out.name}.backup" / "prior-report.json": b"prior",
+        tmp_path / f".{out.name}.notes": b"notes",
+        tmp_path / f".{out.parts[0]}.notes": b"notes",
+    }
+    for path, data in unrelated.items():
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
     fixed = dataclasses.replace(SEAL, fixed_seconds=300.0)
     assert series_cli(cli_argv(tmp_path, "init", fixed, fixed_seconds="300")) == 0
     capsys.readouterr()
@@ -3069,18 +3095,25 @@ def test_guide_claims_on_repeated_switches_replay_flags_linkability_and_interrup
         assert series_cli([*argv, "--enable"]) == 0
         assert json.loads(capsys.readouterr().out)["outcome"] == "written"
 
+    run_guide_commands(mkdirs, tmp_path)
     monkeypatch.setattr(series.shutil, "rmtree", lambda *args, **kwargs: None)
     monkeypatch.setattr(series.os, "rename", lambda *args: (_ for _ in ()).throw(KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
-        series_cli(cli_argv(tmp_path, "seal", fixed, fixed_seconds="300"))
+        series_cli(cli_argv(tmp_path, "seal", fixed, fixed_seconds="300", out=out))
     monkeypatch.undo()
-    staged = [path.name for path in tmp_path.iterdir() if path.name.startswith(".sealed.")]
-    assert len(staged) == 1 and not (tmp_path / "sealed").exists()
-    shutil.rmtree(tmp_path / staged[0])
+    beside = (tmp_path / out).parent
+    planted = {tmp_path / path.relative_to(tmp_path).parts[0] for path in unrelated}
+    staged = [path for path in beside.iterdir() if path.name.startswith(f".{out.name}.") and path not in planted]
+    assert len(staged) == 1 and (staged[0] / "seal.json").exists() and not (tmp_path / out).exists()
 
-    assert series_cli(cli_argv(tmp_path, "seal", fixed, fixed_seconds="300")) == 0
-    spec = json.loads((tmp_path / "sealed" / "seal.json").read_bytes())["spec"]
-    folder = tmp_path / "sealed" / "project-1"
+    run_guide_commands(removals, tmp_path)
+    assert not staged[0].exists() and not (tmp_path / out).exists()
+    assert {path: path.read_bytes() if path.exists() else None for path in unrelated} == unrelated
+
+    run_guide_commands(mkdirs, tmp_path)
+    assert series_cli(cli_argv(tmp_path, "seal", fixed, fixed_seconds="300", out=out)) == 0
+    spec = json.loads((tmp_path / out / "seal.json").read_bytes())["spec"]
+    folder = tmp_path / out / "project-1"
     replay = [
         "--project", PROJECT, "--policy", str(tmp_path / "policy" / "policy.json"),
         "--snapshots", str(folder / "snapshots"), "--outcomes", str(folder / "held-outcomes.json"),
@@ -3105,3 +3138,8 @@ def test_guide_claims_on_repeated_switches_replay_flags_linkability_and_interrup
     assert {entry["attempt"] for rows in held["projects"].values() for entry in rows} == {
         attempt for _, attempt, _, _ in next(iter(identities))
     }
+    retained = [json.loads(line) for line in (tmp_path / "lanes.jsonl").read_text().splitlines()]
+    by_start = {row["started_at"]: (row["repo"], row["lane_id"], row["pr"]) for row in retained}
+    started = [held_lane["started_at"] for rows in held["projects"].values() for entry in rows
+               for held_lane in entry["lanes"]]
+    assert [by_start[at] for at in started] == [(PROJECT, "lid-a", 7)]

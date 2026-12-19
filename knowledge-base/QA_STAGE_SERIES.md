@@ -27,7 +27,8 @@ python3 scripts/qa_stage_series.py init --study study/ \
 python3 scripts/qa_stage_series.py export <settings> --enable \
   --at 2026-12-01T00:05:00Z --progress progress/ (--observations lanes.jsonl | --db orch.db)
 
-python3 scripts/qa_stage_series.py seal <settings> --out sealed/
+mkdir -m 700 seal-run
+python3 scripts/qa_stage_series.py seal <settings> --out seal-run/sealed
 ```
 
 - `--fixed-seconds` is the one optional setting. It defaults to 420 and is
@@ -94,8 +95,8 @@ the replay exits 2 with `the spec does not match the frozen digest`:
 
 ```sh
 python3 scripts/qa_stage_replay.py --project maxharris1/factory \
-  --policy stage-budgets.json --snapshots sealed/project-1/snapshots \
-  --outcomes sealed/project-1/held-outcomes.json \
+  --policy stage-budgets.json --snapshots seal-run/sealed/project-1/snapshots \
+  --outcomes seal-run/sealed/project-1/held-outcomes.json \
   --window-start 2026-12-01T00:00:00Z --window-stop 2026-12-15T00:00:00Z \
   --poll-seconds 300 --stale-after-seconds 60 --fixed-seconds 420 \
   --source held-out --frozen-digest <spec>
@@ -112,20 +113,27 @@ Keep the study, the seal output and `key` until the comparison report is
 filed. To clean up, delete `key` first, then remove the study and seal
 directories.
 
-Deleting `key` only stops anyone computing a pseudonym from a raw slug, lane or
-PR, so a written pseudonym can no longer be matched to the identity it hides.
-It does not unlink what is already written. Every tick repeats the same
-pseudonyms for a project, attempt, recorder and PR, and each attempt still
-joins to its held record. Keep the study and every copy of it private until it
-is removed.
+Deleting `key` only stops anyone computing a fresh pseudonym from a raw slug,
+lane or PR. It does not make the written records anonymous. Every tick repeats
+the same pseudonyms for a project, attempt, recorder and PR, and each attempt
+still joins to its held record. Held records keep each lane's `started_at` and
+other times, so anyone who still has the lane export, database or progress tree
+can match a held record to its lane by those times, and through its attempt to
+every tick. That names the project, lane and PR again. Keep the study, the seal
+output, the frozen inputs and every copy of them private until all are removed.
 
 A seal builds its output in a hidden staging directory beside `--out`, named
 `.<out name>.` plus a random suffix, and renames it to `--out` when done. A seal
 that stops on an error removes the staging directory and leaves no output. A
 `failed` seal writes only `seal.json`. A seal killed by a signal or a crash can
-leave the staging directory with partial snapshots. Once no seal is running,
-remove `--out` if present and every `.<out name>.*` beside it. For
-`--out sealed/`, run `rm -rf sealed .sealed.*` in its parent directory.
+leave the staging directory with partial snapshots.
+
+Give each seal run its own new, empty parent directory and keep nothing else in
+it, so its staging directory never sits beside unrelated files. For example,
+run `mkdir -m 700 seal-run` and pass `--out seal-run/sealed`. To clean up after
+an interrupted seal, once no seal is running, run `rm -rf seal-run`. Never
+remove staging directories by a wildcard in a shared directory: it can match
+files that are not this run's.
 
 An interrupted export can leave a held file without its tick. Re-running the
 same tick commits both.
