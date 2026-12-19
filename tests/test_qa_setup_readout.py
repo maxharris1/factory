@@ -1256,3 +1256,162 @@ def test_f7_documented_recovery_checklist_command_runs_verbatim(tmp_path: Path) 
             code = exc.code if isinstance(exc.code, int) else 1
     assert code == 0, stderr.getvalue()
     assert "QA recovery checklist (read-only)" in stdout.getvalue()
+
+
+def test_f5_open_refusal_action_is_selected_by_binding_not_last_category(tmp_path: Path) -> None:
+    before, after = _control_before_after()
+    refusal_b = {
+        "at": 140,
+        "repo": REPO,
+        "runner": CLAUDE,
+        "binding": "B",
+        "failure": "workspace-refused",
+        "setup_failure": "workspace-refused",
+    }
+    refusal_a = {
+        "at": 150,
+        "repo": REPO,
+        "runner": CLAUDE,
+        "binding": "A",
+        "failure": "config",
+        "setup_failure": "environment-unmapped",
+    }
+    pass_a = after["launches"][0]
+    after["launches"] = [refusal_b, refusal_a, pass_a]
+
+    mixed = _run_compare(tmp_path, "f5-mixed-bindings", before, after)
+    assert mixed["after"]["runners"][CLAUDE]["refusal"]["category"] == "workspace-refused"
+    assert mixed["after"]["runners"][CLAUDE]["recovery"]["status"] == "unrecovered"
+    assert mixed["after"]["runners"][CLAUDE]["next_action"]["code"] == "attended-workspace-trust"
+    assert mixed["checklist"][CLAUDE]["status"] == "still-refused"
+    assert mixed["checklist"][CLAUDE]["declared_recovered"] is False
+    assert mixed["checklist"][CLAUDE]["next_action"]["code"] == "attended-workspace-trust"
+
+    _, after_no_b = _control_before_after()
+    after_no_b["launches"] = [refusal_a, pass_a]
+    cleared = _run_compare(tmp_path, "f5-b-removed", before, after_no_b)
+    assert cleared["after"]["runners"][CLAUDE]["recovery"]["status"] == "recovered"
+    assert cleared["after"]["runners"][CLAUDE]["next_action"]["code"] == "none"
+    assert cleared["checklist"][CLAUDE]["status"] == "recovered"
+    assert cleared["checklist"][CLAUDE]["declared_recovered"] is True
+    assert cleared["checklist"][CLAUDE]["next_action"]["code"] == "none"
+
+    _, after_mirror = _control_before_after()
+    after_mirror["launches"] = [
+        {**refusal_a, "at": 140, "binding": "B"},
+        {**refusal_b, "at": 150, "binding": "A"},
+        pass_a,
+    ]
+    mirror = _run_compare(tmp_path, "f5-mirror-bindings", before, after_mirror)
+    assert mirror["after"]["runners"][CLAUDE]["next_action"]["code"] == "map-qa-environment"
+    assert mirror["checklist"][CLAUDE]["next_action"]["code"] == "map-qa-environment"
+
+    before_split, after_split = _control_before_after()
+    before_split["launches"] = [
+        {**refusal_b, "at": 70},
+        {**refusal_a, "at": 80},
+    ]
+    split = _run_compare(tmp_path, "f5-cross-snapshot", before_split, after_split)
+    assert split["checklist"][CLAUDE]["status"] == "still-refused"
+    assert split["checklist"][CLAUDE]["declared_recovered"] is False
+    assert split["checklist"][CLAUDE]["next_action"]["code"] == "attended-workspace-trust"
+
+
+def test_f8_known_active_cap_from_before_snapshot_blocks_settlement_at_after_cutoff(tmp_path: Path) -> None:
+    def run_case(name: str, reset_at: float, *, retain_in_after: bool = False) -> dict:
+        before, after = _control_before_after()
+        cap = {
+            "at": 80,
+            "runner": CLAUDE,
+            "kind": "rate-limit",
+            "source": "provider-usage",
+            "account": "runner",
+            "reset_window": "five-hour",
+            "reset_at": reset_at,
+        }
+        before["launches"] = []
+        before["limits"] = [cap]
+        after["launches"][0]["at"] = 600
+        if retain_in_after:
+            after["complete_from"] = 0
+            after["limits"] = [cap]
+        return _run_compare(tmp_path, name, before, after)["checklist"][CLAUDE]
+
+    truncated = run_case("f8-active-truncated", 1500)
+    retained = run_case("f8-active-retained", 1500, retain_in_after=True)
+    assert truncated == retained
+    assert truncated["status"] == "still-refused"
+    assert truncated["declared_recovered"] is False
+    assert truncated["checks"] == {
+        "accepted_on_right_binding": True,
+        "boot": True,
+        "scenario_evidence": True,
+        "settlement": False,
+    }
+    assert truncated["next_action"]["code"] == "wait-confirmed-reset"
+    assert truncated["next_action"]["owner"] == "host-operator"
+
+    future_edge = run_case("f8-boundary-1001", 1001)
+    assert future_edge["declared_recovered"] is False
+    assert future_edge["status"] == "still-refused"
+    assert future_edge["next_action"]["code"] == "wait-confirmed-reset"
+
+    cutoff_edge = run_case("f8-boundary-1000", 1000)
+    assert cutoff_edge["declared_recovered"] is True
+    assert cutoff_edge["status"] == "recovered"
+    assert cutoff_edge["next_action"]["code"] == "none"
+
+    expired = run_case("f8-expired-500", 500)
+    assert expired["declared_recovered"] is True
+    assert expired["status"] == "recovered"
+    assert expired["next_action"]["code"] == "none"
+
+
+def test_f9_expired_reset_from_before_snapshot_recomputes_action_at_after_cutoff(tmp_path: Path) -> None:
+    def run_case(
+        name: str,
+        reset_at: float,
+        *,
+        kind: str = "rate-limit",
+        reset_window: str = "five-hour",
+        retain_in_after: bool = False,
+    ) -> dict:
+        before, after = _control_before_after()
+        cap = {
+            "at": 80,
+            "runner": CLAUDE,
+            "kind": kind,
+            "source": "provider-usage",
+            "account": "runner",
+            "reset_window": reset_window,
+            "reset_at": reset_at,
+        }
+        before["launches"] = []
+        before["limits"] = [cap]
+        after["launches"] = []
+        if retain_in_after:
+            after["complete_from"] = 0
+            after["limits"] = [cap]
+        return _run_compare(tmp_path, name, before, after)
+
+    truncated = run_case("f9-expired-truncated", 500)
+    retained = run_case("f9-expired-retained", 500, retain_in_after=True)
+    assert truncated["before"]["runners"][CLAUDE]["next_action"]["code"] == "wait-confirmed-reset"
+    assert truncated["checklist"][CLAUDE] == retained["checklist"][CLAUDE]
+    assert truncated["checklist"][CLAUDE]["status"] == "still-refused"
+    assert truncated["checklist"][CLAUDE]["declared_recovered"] is False
+    assert truncated["checklist"][CLAUDE]["next_action"]["code"] == "verify-usage-reset-or-spending"
+    assert truncated["checklist"][CLAUDE]["next_action"]["owner"] == "product-owner"
+
+    at_cutoff = run_case("f9-boundary-1000", 1000)["checklist"][CLAUDE]
+    assert at_cutoff["next_action"]["code"] == "verify-usage-reset-or-spending"
+    assert at_cutoff["next_action"]["owner"] == "product-owner"
+
+    future_edge = run_case("f9-boundary-1001", 1001)["checklist"][CLAUDE]
+    assert future_edge["next_action"]["code"] == "wait-confirmed-reset"
+    assert future_edge["next_action"]["owner"] == "host-operator"
+
+    monthly = run_case("f9-monthly-expired", 500, kind="monthly-usage", reset_window="monthly")
+    assert monthly["before"]["runners"][CLAUDE]["next_action"]["code"] == "wait-reset-or-owner-spending"
+    assert monthly["checklist"][CLAUDE]["next_action"]["code"] == "owner-spending-decision"
+    assert monthly["checklist"][CLAUDE]["next_action"]["owner"] == "product-owner"
