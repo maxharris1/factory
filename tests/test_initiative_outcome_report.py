@@ -6,18 +6,23 @@ from lib.evidence.receipt import EvidenceReceipt, Verification
 from lib.feeder import IssueRecord
 from lib.initiative_acceptance import AcceptanceRun, Check, accept, acceptance_key, intent_revision
 from lib.initiative_evidence import Proof
-from lib.initiative_outcome_report import ChildNode, ParentPromise, report, rows
+from lib.initiative_findings import DeferredFinding, Exposure, FindingSource, Recheck
+from lib.initiative_outcome_report import ChildNode, Contradiction, ParentPromise, TransitionRun, report, rows
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod, Slice
+from lib.qa_attribution import Attribution, Check as LaneCheck, LaneChecks, ScenarioResult
 from lib.verified_delivery import AcceptanceSpec
 
 HEAD = "c" * 40
+BASE_HEAD = "b" * 40
 OLD_HEAD = "d" * 40
 NOW = 1_800_000_000
 PARENT = 6940
 CHILD_A, CHILD_B = 7014, 7015
+PROJECT = "inventory-app"
 SCAN = ProofMethod("scan", "Scan a label and read the stored count.")
 SYNC = ProofMethod("sync", "Edit offline, reconnect and read the synced count.")
 TICKETS = {"scanner": "issue-7014", "syncer": "issue-7015"}
+FINDING_SOURCE = FindingSource("acme/inventory", 7014, "901", "f-1")
 
 
 def initiative():
@@ -256,3 +261,338 @@ def test_rows_sort_by_parent_number():
     later = replace(promise(), parent=IssueRecord(PARENT + 1, "open", None, ""))
 
     assert [row.parent for row in rows([later, promise()], now=NOW)] == [PARENT, PARENT + 1]
+
+
+def lane_checks(result, observed, *, cause=None):
+    return LaneChecks(
+        boot=LaneCheck(True, "GET /health returned 200"),
+        fixture=LaneCheck(True, "Synthetic stock fixture loaded"),
+        app=ScenarioResult("scan-to-sync", result, observed, cause),
+        artifact=LaneCheck(True, "scan-to-sync/after.png matches manifest"),
+    )
+
+
+def transition_run(
+    *,
+    head=HEAD,
+    base_head=BASE_HEAD,
+    head_checks=None,
+    base_checks=None,
+    outcome_id="offline-sync",
+    proof_id="sync",
+):
+    return TransitionRun(
+        outcome_id=outcome_id,
+        proof_id=proof_id,
+        from_step="scan-screen",
+        to_step="sync-reconnect",
+        head=head,
+        base_head=base_head,
+        head_checks=head_checks or lane_checks("failed", "Reconnect dropped scanned count", cause="product"),
+        base_checks=base_checks,
+    )
+
+
+def deferred_finding(*, kind="material", outcome_id="offline-sync", owner_id="syncer", proof_id="sync"):
+    return DeferredFinding(
+        source=FINDING_SOURCE,
+        project_id=PROJECT,
+        initiative_id=initiative().id,
+        intent_revision=intent_revision(initiative()),
+        outcome_id=outcome_id,
+        owner_id=owner_id,
+        proof_id=proof_id,
+        counterexample="Offline reconnect overwrites local scan count with stale server count.",
+        kind=kind,
+    )
+
+
+def finding_exposure(*, event_id="exp-1", change="issue-7015", head=HEAD):
+    return Exposure(
+        event_id=event_id,
+        project_id=PROJECT,
+        initiative_id=initiative().id,
+        intent_revision=intent_revision(initiative()),
+        source=FINDING_SOURCE,
+        change=change,
+        head=head,
+    )
+
+
+def finding_recheck(exposure, *, event_id=None, passed=False, expires_at=None):
+    verified = Verification(
+        "verified",
+        receipt=receipt(acceptance_key(initiative()), head=exposure.head, expires_at=expires_at),
+    )
+    return Recheck(
+        event_id=event_id or f"recheck-{exposure.event_id}",
+        project_id=exposure.project_id,
+        initiative_id=exposure.initiative_id,
+        intent_revision=exposure.intent_revision,
+        source=exposure.source,
+        change=exposure.change,
+        head=exposure.head,
+        verification=verified,
+        passed=passed,
+    )
+
+
+def test_working_screen_with_broken_next_step_supported_at_screen_scope_contradicts_parent():
+    checks = (check("scan-count", SCAN), check("offline-sync", SYNC, passed=False))
+    run = transition_run(base_checks=lane_checks("verified", "Reconnect preserved scanned count"))
+    row = report(replace(promise(checks), transitions=(run,)), now=NOW)
+
+    assert statuses(row) == {
+        "scan-count": ("satisfied", "satisfied"),
+        "offline-sync": ("satisfied", "failed"),
+    }
+    assert row.verification == "failed"
+    assert len(row.contradictions) == 1
+    assert row.contradictions[0].kind == "transition"
+    assert row.contradictions[0].outcome_id == "offline-sync"
+    assert row.contradictions[0].proof_id == "sync"
+
+
+@pytest.mark.parametrize(
+    ("base_checks", "expected_cause", "expected_role"),
+    [
+        (lane_checks("verified", "Reconnect preserved scanned count"), "product-defect", "builder"),
+        (
+            lane_checks("failed", "Reconnect dropped scanned count", cause="product"),
+            "pre-existing",
+            "product-owner",
+        ),
+    ],
+    ids=["verified-base-product-defect", "same-failure-pre-existing"],
+)
+def test_contradiction_records_transition_base_comparison_attribution_and_owner(
+    base_checks, expected_cause, expected_role
+):
+    checks = (check("scan-count", SCAN), check("offline-sync", SYNC, passed=False))
+    run = transition_run(base_checks=base_checks)
+    row = report(replace(promise(checks), transitions=(run,)), now=NOW)
+
+    (contradiction,) = row.contradictions
+    assert contradiction.kind == "transition"
+    assert (contradiction.from_step, contradiction.to_step) == ("scan-screen", "sync-reconnect")
+    assert contradiction.head == HEAD
+    assert contradiction.base_head == BASE_HEAD
+    assert contradiction.owner_id == "syncer"
+    assert contradiction.finding is None
+    assert isinstance(contradiction.attribution, Attribution)
+    assert (contradiction.attribution.cause, contradiction.attribution.role) == (expected_cause, expected_role)
+    assert "Reconnect dropped scanned count" in contradiction.attribution.observation
+
+
+def test_contradiction_without_base_observation_stays_visible_as_unknown():
+    checks = (check("scan-count", SCAN), check("offline-sync", SYNC, passed=False))
+    run = transition_run(base_head=None, base_checks=None)
+    row = report(replace(promise(checks), transitions=(run,)), now=NOW)
+
+    assert row.verification == "failed"
+    (contradiction,) = row.contradictions
+    assert contradiction.base_head is None
+    assert contradiction.attribution is not None
+    assert contradiction.attribution.cause == "unknown"
+    assert contradiction.attribution.role == "qa"
+    assert "no base observation" in contradiction.attribution.observation
+
+
+def test_transition_at_another_head_is_not_attributed():
+    checks = (check("scan-count", SCAN), check("offline-sync", SYNC, passed=False))
+    stale_run = transition_run(head=OLD_HEAD, base_checks=lane_checks("verified", "Reconnect preserved scanned count"))
+    row = report(replace(promise(checks), transitions=(stale_run,)), now=NOW)
+
+    assert row.verification == "failed"
+    assert row.contradictions == (
+        Contradiction(
+            kind="transition",
+            outcome_id="offline-sync",
+            proof_id="sync",
+            owner_id="syncer",
+            from_step="",
+            to_step="",
+            head=HEAD,
+            base_head=None,
+            attribution=None,
+            finding=None,
+        ),
+    )
+
+
+def test_conflict_verdict_without_transition_run_still_emits_contradiction():
+    checks = (
+        check("scan-count", SCAN),
+        check("offline-sync", SYNC, passed=True),
+        check("offline-sync", SYNC, passed=False),
+    )
+    row = report(promise(checks), now=NOW)
+
+    assert row.verification == "failed"
+    assert statuses(row)["offline-sync"] == ("satisfied", "conflict")
+    assert row.contradictions == (
+        Contradiction(
+            kind="transition",
+            outcome_id="offline-sync",
+            proof_id="sync",
+            owner_id="syncer",
+            from_step="",
+            to_step="",
+            head=HEAD,
+            base_head=None,
+            attribution=None,
+            finding=None,
+        ),
+    )
+
+
+def test_transition_for_unknown_obligation_raises():
+    bad_outcome = transition_run(outcome_id="no-such-outcome")
+    bad_proof = transition_run(proof_id="no-such-proof")
+
+    with pytest.raises(ValueError, match="unknown obligation"):
+        report(replace(promise(passing_checks()), transitions=(bad_outcome,)), now=NOW)
+    with pytest.raises(ValueError, match="unknown obligation"):
+        report(replace(promise(passing_checks()), transitions=(bad_proof,)), now=NOW)
+
+
+@pytest.mark.parametrize(
+    ("recheck_outcomes", "expected_status"),
+    [
+        ((False,), "reproduced"),
+        ((True, False), "conflict"),
+    ],
+    ids=["reproduced", "conflict"],
+)
+def test_reproduced_material_deferred_finding_prevents_verified(recheck_outcomes, expected_status):
+    found = deferred_finding()
+    exp = finding_exposure()
+    rechecks = tuple(
+        finding_recheck(exp, event_id=f"recheck-{idx}", passed=passed)
+        for idx, passed in enumerate(recheck_outcomes, start=1)
+    )
+    item = replace(
+        promise(passing_checks()),
+        project_id=PROJECT,
+        findings=(found,),
+        exposures=(exp,),
+        rechecks=rechecks,
+    )
+
+    row = report(item, now=NOW)
+
+    assert row.verification == "failed"
+    assert statuses(row) == {
+        "scan-count": ("satisfied", "satisfied"),
+        "offline-sync": ("satisfied", "satisfied"),
+    }
+    (contradiction,) = row.contradictions
+    assert contradiction.kind == "deferred-finding"
+    assert contradiction.outcome_id == "offline-sync"
+    assert contradiction.proof_id == "sync"
+    assert contradiction.owner_id == "syncer"
+    assert contradiction.head == HEAD
+    assert contradiction.base_head is None
+    assert contradiction.attribution is None
+    assert contradiction.finding is not None
+    assert contradiction.finding.status == expected_status
+
+
+def test_deferred_finding_contradiction_stays_listed_while_pending_keeps_precedence():
+    found = deferred_finding()
+    exp = finding_exposure()
+    item = replace(
+        promise(passing_checks(), merged=("scanner",)),
+        project_id=PROJECT,
+        findings=(found,),
+        exposures=(exp,),
+        rechecks=(finding_recheck(exp, passed=False),),
+    )
+
+    row = report(item, now=NOW)
+
+    assert row.verification == "pending"
+    assert len(row.contradictions) == 1
+    assert row.contradictions[0].kind == "deferred-finding"
+
+
+def test_expired_recheck_receipt_does_not_count_as_reproduced():
+    found = deferred_finding()
+    exp = finding_exposure()
+    item = replace(
+        promise(passing_checks()),
+        project_id=PROJECT,
+        findings=(found,),
+        exposures=(exp,),
+        rechecks=(finding_recheck(exp, passed=False, expires_at=NOW),),
+    )
+
+    row = report(item, now=NOW)
+
+    assert row.verification == "verified"
+    assert row.contradictions == ()
+
+
+@pytest.mark.parametrize(
+    ("kind", "exposures"),
+    [
+        ("polish", (finding_exposure(),)),
+        ("material", ()),
+    ],
+    ids=["polish-advisory", "unexposed-deferred"],
+)
+def test_polish_or_unexposed_finding_does_not_block(kind, exposures):
+    found = deferred_finding(kind=kind)
+    rechecks = tuple(finding_recheck(exp, passed=False) for exp in exposures)
+    item = replace(
+        promise(passing_checks()),
+        project_id=PROJECT,
+        findings=(found,),
+        exposures=exposures,
+        rechecks=rechecks,
+    )
+
+    row = report(item, now=NOW)
+
+    assert row.verification == "verified"
+    assert row.contradictions == ()
+
+
+def test_contradictions_sort_by_kind_outcome_and_proof():
+    found = deferred_finding(outcome_id="offline-sync", owner_id="syncer", proof_id="sync")
+    exp = finding_exposure()
+    checks = (check("scan-count", SCAN, passed=False), check("offline-sync", SYNC, passed=False))
+    item = replace(
+        promise(checks),
+        project_id=PROJECT,
+        findings=(found,),
+        exposures=(exp,),
+        rechecks=(finding_recheck(exp, passed=False),),
+    )
+
+    row = report(item, now=NOW)
+
+    assert [(c.kind, c.outcome_id, c.proof_id) for c in row.contradictions] == [
+        ("deferred-finding", "offline-sync", "sync"),
+        ("transition", "offline-sync", "sync"),
+        ("transition", "scan-count", "scan"),
+    ]
+
+
+def test_foreign_initiative_early_return_skips_findings_and_transitions():
+    found = deferred_finding()
+    exp = finding_exposure()
+    foreign = replace(
+        promise(passing_checks()),
+        initiative_id="other-initiative",
+        project_id="wrong-project",
+        transitions=(transition_run(outcome_id="unknown-outcome"),),
+        findings=(found,),
+        exposures=(exp,),
+        rechecks=(finding_recheck(exp, passed=False),),
+    )
+
+    row = report(foreign, now=NOW)
+
+    assert row.verification == "missing_proof"
+    assert row.contradictions == ()

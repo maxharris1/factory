@@ -4,19 +4,29 @@ Implementation progress reads only the split tree, with a leaf done by the same
 rule that closes the parent tracker. Verification reads only the acceptance
 spec, is withheld unless that spec is for the parent's own initiative, and
 grades through ``initiative_acceptance.accept`` at the composed head, so a
-closed tracker without integrated proof stays visible. See #7014.
+closed tracker without integrated proof stays visible. Failing integrated
+verdicts become transition contradictions attributed against an immediate base
+via ``qa_attribution.attribute_failure``, and reproduced material deferred
+findings from ``initiative_findings.assess`` prevent a verified outcome.
+See #7014 and #7015.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Literal
 
-from lib import initiative_acceptance, split_parent, verified_delivery
+from lib import initiative_acceptance, initiative_findings, qa_attribution, split_parent, verified_delivery
+from lib.evidence.receipt import Verification
 from lib.feeder import IssueRecord
 from lib.initiative_acceptance import AcceptanceRun, Status
 from lib.initiative_evidence import Status as SliceStatus
+from lib.initiative_findings import Assessment, DeferredFinding, Exposure, Recheck
+from lib.qa_attribution import Attribution, LaneChecks
 from lib.verified_delivery import AcceptanceSpec, DeliveryOutcome
+
+ContradictionKind = Literal["transition", "deferred-finding"]
 
 
 @dataclass(frozen=True)
@@ -26,12 +36,29 @@ class ChildNode:
 
 
 @dataclass(frozen=True)
+class TransitionRun:
+    outcome_id: str
+    proof_id: str
+    from_step: str
+    to_step: str
+    head: str
+    base_head: str | None
+    head_checks: LaneChecks
+    base_checks: LaneChecks | None = None
+
+
+@dataclass(frozen=True)
 class ParentPromise:
     parent: IssueRecord
     initiative_id: str
     children: tuple[ChildNode, ...]
     spec: AcceptanceSpec
     merged: frozenset[int] = frozenset()
+    project_id: str = ""
+    transitions: tuple[TransitionRun, ...] = ()
+    findings: tuple[DeferredFinding, ...] = ()
+    exposures: tuple[Exposure, ...] = ()
+    rechecks: tuple[Recheck, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -57,12 +84,27 @@ class ObligationRow:
 
 
 @dataclass(frozen=True)
+class Contradiction:
+    kind: ContradictionKind
+    outcome_id: str
+    proof_id: str
+    owner_id: str
+    from_step: str = ""
+    to_step: str = ""
+    head: str | None = None
+    base_head: str | None = None
+    attribution: Attribution | None = None
+    finding: Assessment | None = None
+
+
+@dataclass(frozen=True)
 class OutcomeRow:
     parent: int
     implementation: Progress
     verification: DeliveryOutcome
     head: str | None
     obligations: tuple[ObligationRow, ...]
+    contradictions: tuple[Contradiction, ...] = ()
 
 
 def _leaves(nodes: Iterable[ChildNode]) -> Iterator[IssueRecord]:
@@ -100,10 +142,113 @@ def _verification(spec: AcceptanceSpec, now: float) -> tuple[DeliveryOutcome, Ac
     return "verified", run
 
 
+def _unexpired_recheck(recheck: Recheck, now: float) -> Recheck:
+    receipt = recheck.verification.receipt
+    if receipt is not None and receipt.expires_at is not None and receipt.expires_at <= now:
+        return replace(recheck, verification=Verification("expired"))
+    return recheck
+
+
+def _transition_contradictions(
+    spec: AcceptanceSpec,
+    run: AcceptanceRun | None,
+    transitions: Iterable[TransitionRun],
+) -> list[Contradiction]:
+    valid = {
+        (outcome.id, proof_id)
+        for outcome in spec.initiative.outcomes
+        for proof_id in outcome.proof_ids
+    }
+    by_obligation: dict[tuple[str, str], list[TransitionRun]] = {}
+    for item in transitions:
+        key = (item.outcome_id, item.proof_id)
+        if key not in valid:
+            raise ValueError(f"transition names unknown obligation ({item.outcome_id}, {item.proof_id})")
+        if spec.integrated_head is not None and item.head == spec.integrated_head:
+            by_obligation.setdefault(key, []).append(item)
+
+    if run is None:
+        return []
+    contradictions: list[Contradiction] = []
+    for verdict in run.verdicts:
+        if verdict.status not in ("failed", "conflict"):
+            continue
+        key = (verdict.obligation.outcome_id, verdict.obligation.proof.id)
+        matched = sorted(by_obligation.get(key, ()), key=lambda item: (item.from_step, item.to_step))
+        if not matched:
+            contradictions.append(
+                Contradiction(
+                    kind="transition",
+                    outcome_id=verdict.obligation.outcome_id,
+                    proof_id=verdict.obligation.proof.id,
+                    owner_id=verdict.obligation.owner_id,
+                    head=verdict.checked_head,
+                )
+            )
+            continue
+        for item in matched:
+            contradictions.append(
+                Contradiction(
+                    kind="transition",
+                    outcome_id=verdict.obligation.outcome_id,
+                    proof_id=verdict.obligation.proof.id,
+                    owner_id=verdict.obligation.owner_id,
+                    from_step=item.from_step,
+                    to_step=item.to_step,
+                    head=item.head,
+                    base_head=item.base_head,
+                    attribution=qa_attribution.attribute_failure(item.head_checks, item.base_checks),
+                )
+            )
+    return contradictions
+
+
+def _finding_head(assessment: Assessment, integrated_head: str | None) -> str | None:
+    failing = [recheck.head for recheck in assessment.counted if not recheck.passed]
+    if integrated_head in failing:
+        return integrated_head
+    return failing[-1] if failing else None
+
+
+def _finding_contradictions(promise: ParentPromise, now: float) -> list[Contradiction]:
+    if not promise.findings:
+        return []
+    assessments = initiative_findings.assess(
+        promise.spec.initiative,
+        promise.project_id,
+        promise.findings,
+        promise.exposures,
+        (_unexpired_recheck(recheck, now) for recheck in promise.rechecks),
+    )
+    return [
+        Contradiction(
+            kind="deferred-finding",
+            outcome_id=assessment.finding.outcome_id,
+            proof_id=assessment.finding.proof_id,
+            owner_id=assessment.finding.owner_id,
+            head=_finding_head(assessment, promise.spec.integrated_head),
+            finding=assessment,
+        )
+        for assessment in assessments
+        if assessment.finding.kind == "material" and assessment.status in ("reproduced", "conflict")
+    ]
+
+
 def report(promise: ParentPromise, *, now: float) -> OutcomeRow:
     if promise.spec.initiative.id != promise.initiative_id:
         return OutcomeRow(promise.parent.number, _progress(promise), "missing_proof", None, ())
     verification, run = _verification(promise.spec, now)
+    contradictions = tuple(
+        sorted(
+            (
+                *_transition_contradictions(promise.spec, run, promise.transitions),
+                *_finding_contradictions(promise, now),
+            ),
+            key=lambda item: (item.kind, item.outcome_id, item.proof_id),
+        )
+    )
+    if contradictions and verification != "pending":
+        verification = "failed"
     obligations = tuple(
         ObligationRow(
             v.obligation.outcome_id,
@@ -121,6 +266,7 @@ def report(promise: ParentPromise, *, now: float) -> OutcomeRow:
         verification,
         promise.spec.integrated_head,
         obligations,
+        contradictions,
     )
 
 
