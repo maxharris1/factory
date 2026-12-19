@@ -4922,6 +4922,14 @@ def test_load_config_refuses_an_unsafe_signin_relay(
         server_module.load_config(env, process_user="factory-dash")
 
 
+def _released(fd, original):
+    """Another thread may reuse a closed fd number, so check the fd no longer names the original."""
+    try:
+        return not os.path.samestat(os.fstat(fd), original)
+    except OSError:
+        return True
+
+
 @pytest.fixture
 def steer_spool(tmp_path):
     path = tmp_path / "steer"
@@ -4998,8 +5006,7 @@ def test_steer_config_check_and_startup(tmp_path, monkeypatch, steer_spool):
     with server_module.make_server("127.0.0.1", 0, site, actions, direct) as server:
         fd = server.steer.fd
         assert os.path.samestat(os.fstat(fd), steer_spool.stat())
-    with pytest.raises(OSError):
-        os.fstat(fd)
+    assert _released(fd, steer_spool.stat())
     server.steer.close()
 
     opened = []
@@ -5012,8 +5019,7 @@ def test_steer_config_check_and_startup(tmp_path, monkeypatch, steer_spool):
     with pytest.raises(OSError, match="bind failed"):
         server_module.make_server("127.0.0.1", 0, site, actions, direct)
     fd, = opened
-    with pytest.raises(OSError):
-        os.fstat(fd)
+    assert _released(fd, steer_spool.stat())
     assert list(steer_spool.iterdir()) == []
 
 
@@ -5025,16 +5031,15 @@ def test_steer_config_refuses_permissions_changed_during_open(site, steer_spool,
     def change_mode(path):
         fd = open_root(path)
         if path == steer_spool:
-            opened.append(fd)
+            opened.append((fd, os.fstat(fd)))
             path.chmod(0o771)
         return fd
 
     monkeypatch.setattr(server_module, "open_root", change_mode)
     with pytest.raises(server_module.ConfigError, match="DASHBOARD_STEER_SPOOL"):
         server_module.make_server("127.0.0.1", 0, site, actions)
-    fd, = opened
-    with pytest.raises(OSError):
-        os.fstat(fd)
+    (fd, original), = opened
+    assert _released(fd, original)
 
 
 @pytest.mark.parametrize("args", [[], ["--check"]], ids=["startup", "check"])
@@ -6916,6 +6921,7 @@ def test_replay_root_is_pinned_and_closed(tmp_path, replay_root, monkeypatch):
     server = server_module.make_server("127.0.0.1", 0, site, direct=config)
     source = server._replay_source
     fd = source.root_fd
+    original = os.fstat(fd)
     try:
         replay_root.rename(tmp_path / "old")
         directory.mkdir(parents=True)
@@ -6924,22 +6930,21 @@ def test_replay_root_is_pinned_and_closed(tmp_path, replay_root, monkeypatch):
             assert [handle.read() for handle in _handles(replay)] == [b"original"]
     finally:
         server.server_close()
-    with pytest.raises(OSError):
-        os.fstat(fd)
+    assert _released(fd, original)
     server.server_close()
 
     attempts = []
 
     def fail_bind(server):
-        attempts.append(server._replay_source.root_fd)
+        fd = server._replay_source.root_fd
+        attempts.append((fd, os.fstat(fd)))
         raise OSError("bind failed")
 
     monkeypatch.setattr(server_module.SnapshotServer, "server_bind", fail_bind)
     with pytest.raises(OSError, match="bind failed"):
         server_module.make_server("127.0.0.1", 0, site, direct=config)
-    failed_fd, = attempts
-    with pytest.raises(OSError):
-        os.fstat(failed_fd)
+    (failed_fd, failed_original), = attempts
+    assert _released(failed_fd, failed_original)
 
 
 def test_replay_open_uses_direct_source(tmp_path, replay_root, monkeypatch):
