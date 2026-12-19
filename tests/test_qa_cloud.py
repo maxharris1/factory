@@ -19032,7 +19032,9 @@ def test_heartbeat_diagnostics_never_change_storage_launch_deadline_stop_routing
             "replay": {str(p.relative_to(root)): p.read_bytes().decode() for p in root.rglob("*") if p.is_file()},
             "progress": {p.name: p.read_text() for p in progress.glob("*.json")},
             "loaded": load_progress(progress),
-            "files": sorted(str(p.relative_to(progress)) for p in progress.rglob("*") if "heartbeat" not in p.parts),
+            "files": sorted(
+                str(p.relative_to(progress)) for p in progress.rglob("*") if not {"heartbeat", "build"} & set(p.parts)
+            ),
         }
         dumped = json.dumps(observed, default=str, sort_keys=True).replace(row.lane_id, "<lane>")
         return dumped, lab, progress / "heartbeat", body.decode().splitlines()

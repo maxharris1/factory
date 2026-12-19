@@ -2159,9 +2159,18 @@ def test_progress_data_and_logs_exclude_sensitive_and_raw_browser_data(
     progress_files = [
         path
         for lab in (lab_done, lab_stalled, lab_failing)
-        for path in sorted((lab.run.queue.path.parent / "qa-progress").glob("*"))
+        for path in sorted((lab.run.queue.path.parent / "qa-progress").glob("*.json"))
     ]
     assert len(progress_files) == 2
+    build_files = [
+        path for lab in (lab_done, lab_stalled, lab_failing)
+        for path in (lab.run.queue.path.parent / "qa-progress" / "build").glob("*.json")
+    ]
+    assert len(build_files) == 2
+    for path in build_files:
+        text = path.read_text(encoding="utf-8")
+        assert set(json.loads(text)) == qa_lane_progress.BUILD_KEYS
+        assert not [canary for canary in canaries if canary in text]
     for path in progress_files:
         text = path.read_text(encoding="utf-8")
         raw = json.loads(text)
