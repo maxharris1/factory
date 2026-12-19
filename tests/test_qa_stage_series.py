@@ -37,6 +37,7 @@ from lib.qa_lane_progress import (
 from lib.qa_stage_budget import parse_policy
 from lib.qa_stage_replay import ReplaySpec
 from lib.qa_stage_series import (
+    MAX_CONFLICTS_PER_SLOT,
     MAX_SLOTS,
     SettingsMismatch,
     StudyError,
@@ -770,8 +771,177 @@ def test_export_copies_inputs_as_read_at_each_tick(tmp_path, source):
     assert new_held["lanes"][0]["state"] == "gap" and new_held["lanes"][0]["finished_at"] == T0 + 640
     assert new_held["lanes"][0]["reason_class"] == "launch-failed"
 
+    eleven = {name: (root / name / "11.json").read_bytes() for name in ("ticks", "held")}
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **second) == Tick(10, "ok", outcome="conflict")
+    assert {name: (root / name / "10.json").read_bytes() for name in ("ticks", "held")} == kept
+    assert {name: (root / name / "11.json").read_bytes() for name in ("ticks", "held")} == eleven
+
+
+def inodes(root):
+    return {str(path.relative_to(root)): path.lstat().st_ino for path in [root, *root.rglob("*")]}
+
+
+def bound_inputs(tmp_path, source, *, name="sources", checkout=False, reads=range(0, 600, 60)):
+    progress = tmp_path / "progress"
+    attempt = Attempt("lid-a", "run-1", 1, "claude-cloud")
+    milestones = [(0, M.RUNNER_ACCEPTED), *([(60, M.CHECKOUT_DONE)] if checkout else [])]
+    write_attempt(progress, attempt, milestones, reads)
+    sources = tmp_path / name
+    if sources.exists():
+        shutil.rmtree(sources)
+    return progress, write_sources(sources, [lane("lid-a")], source)
+
+
+def committed(root, slot, prefix=None):
+    names = ("ticks", "held") if prefix is None else ("conflicts", "conflicts")
+    files = (f"{slot}.json",) * 2 if prefix is None else (f"{prefix}.tick.json", f"{prefix}.held.json")
+    return tuple(
+        (root / directory / file).read_bytes() if (root / directory / file).exists() else None
+        for directory, file in zip(names, files)
+    )
+
+
+def fresh(tmp_path, study, at, progress, sources, label):
+    root = tmp_path / label
+    init_study(root, SETTINGS)
+    for name in ("key", "study.json"):
+        (root / name).write_bytes((study.root / name).read_bytes())
+    export_tick(root, SETTINGS, at=at, progress=progress, **sources)
+    return committed(root, int((at - T0) // 60))
+
+
+def conflict_name(tick_bytes, held_bytes):
+    return hashlib.sha256(tick_bytes + b"\0" + (held_bytes or b"")).hexdigest()[:16]
+
+
+@pytest.mark.parametrize("status", ["ok", "missed"])
+@pytest.mark.parametrize("source", ["export", "db"])
+def test_identical_reexport_is_a_byte_identical_noop(tmp_path, source, status):
+    root = tmp_path / "study"
+    init_study(root, SETTINGS)
+    progress, sources = bound_inputs(tmp_path, source)
+    if status == "missed":
+        shutil.rmtree(progress)
+    reason = "progress-unreadable" if status == "missed" else None
+
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **sources) == Tick(10, status, reason)
+    if status == "ok":
+        assert json.loads((root / "ticks" / "10.json").read_bytes())["projects"]
+    before, nodes = tree(root), inodes(root)
+
+    again = export_tick(root, SETTINGS, at=AT, progress=progress, **sources)
+
+    assert again == Tick(10, status, reason, outcome="unchanged")
+    assert tree(root) == before and inodes(root) == nodes
+    assert not (root / "conflicts").exists()
+
+
+def test_differing_reexport_is_kept_apart_as_a_conflict(tmp_path, monkeypatch):
+    root = tmp_path / "study"
+    study = init_study(root, SETTINGS)
+    progress, sources = bound_inputs(tmp_path, "export")
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **sources).outcome == "written"
+    kept = committed(root, 10)
+
+    progress, sources = bound_inputs(tmp_path, "export", checkout=True)
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **sources) == Tick(10, "ok", outcome="conflict")
+    assert committed(root, 10) == kept
+    expected = fresh(tmp_path, study, AT, progress, sources, "reference")
+    prefix = f"10-{conflict_name(*expected)}"
+    assert sorted(p.name for p in (root / "conflicts").iterdir()) == [f"{prefix}.held.json", f"{prefix}.tick.json"]
+    assert committed(root, 10, prefix) == expected
+
+    before = tree(root)
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **sources) == Tick(10, "ok", outcome="conflict")
+    assert tree(root) == before
+
+    missed = export_tick(root, SETTINGS, at=AT, progress=tmp_path / "absent", **sources)
+    assert missed == Tick(10, "missed", "progress-unreadable", outcome="conflict")
+    assert committed(root, 10) == kept
+    (missed_tick,) = [p for p in (root / "conflicts").glob("10-*.tick.json") if p.name != f"{prefix}.tick.json"]
+    assert json.loads(missed_tick.read_bytes())["status"] == "missed"
+    assert not (root / "conflicts" / missed_tick.name.replace(".tick.", ".held.")).exists()
+    assert missed_tick.name == f"10-{conflict_name(missed_tick.read_bytes(), None)}.tick.json"
+
+    assert export_tick(root, SETTINGS, at=AT + 60, progress=tmp_path / "absent", **sources).status == "missed"
+    assert export_tick(root, SETTINGS, at=AT + 60, progress=progress, **sources).outcome == "conflict"
+    assert not (root / "held" / "11.json").exists()
+    assert [len(list((root / "conflicts").glob(f"11-*.{kind}.json"))) for kind in ("tick", "held")] == [1, 1]
+
+    monkeypatch.setattr(series, "MAX_CONFLICTS_PER_SLOT", 2)
+    third, _ = bound_inputs(tmp_path / "third", "export", reads=range(0, 600, 30))
     before = tree(root)
     with pytest.raises(StudyError) as refused:
-        export_tick(root, SETTINGS, at=AT, progress=progress, **second)
-    assert type(refused.value) is StudyError and str(refused.value) == "slot-committed"
+        export_tick(root, SETTINGS, at=AT, progress=third, **sources)
+    assert type(refused.value) is StudyError and str(refused.value) == "conflict-cap"
     assert tree(root) == before
+    assert export_tick(root, SETTINGS, at=AT + 60, progress=third, **sources).outcome == "conflict"
+    assert MAX_CONFLICTS_PER_SLOT == 8
+
+
+def test_conflicts_are_owner_only_and_counted_per_slot(tmp_path, umask, monkeypatch):
+    root = tmp_path / "study"
+    init_study(root, SETTINGS)
+    monkeypatch.setattr(series, "MAX_CONFLICTS_PER_SLOT", 1)
+    sources = empty_export(tmp_path)
+    (tmp_path / "progress").mkdir()
+    for at in (T0 + 60, T0 + 600):
+        export_tick(root, SETTINGS, at=at, progress=tmp_path / "progress", **sources)
+        assert export_tick(root, SETTINGS, at=at, progress=tmp_path / "absent", **sources).outcome == "conflict"
+    assert sorted(p.name.split("-")[0] for p in (root / "conflicts").iterdir()) == ["1", "10"]
+    assert (root / "conflicts").stat().st_mode & 0o7777 == 0o700
+    assert {p.stat().st_mode & 0o7777 for p in (root / "conflicts").iterdir()} == {0o600}
+
+
+def failing_tick_replace(directory):
+    real = os.replace
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(dst).parent.name == directory and Path(dst).name.endswith(("0.json", ".tick.json")):
+            raise OSError(28, "No space left on device")
+        return real(src, dst, *args, **kwargs)
+    return replace
+
+
+def test_interrupted_export_leaves_no_partial_tick_and_rerun_commits(tmp_path, monkeypatch):
+    root = tmp_path / "study"
+    study = init_study(root, SETTINGS)
+    progress, sources = bound_inputs(tmp_path, "export")
+    at = AT
+
+    monkeypatch.setattr(os, "replace", failing_tick_replace("ticks"))
+    with pytest.raises(StudyError) as refused:
+        export_tick(root, SETTINGS, at=at, progress=progress, **sources)
+    assert str(refused.value) == "unwritable" and refused.value.__cause__ is None
+    assert (root / "held" / "10.json").exists() and not (root / "ticks" / "10.json").exists()
+    assert not list(root.rglob("*.tmp"))
+    monkeypatch.undo()
+
+    assert export_tick(root, SETTINGS, at=at, progress=progress, **sources) == Tick(10, "ok")
+    assert committed(root, 10) == fresh(tmp_path, study, at, progress, sources, "reference")
+    assert export_tick(root, SETTINGS, at=at, progress=progress, **sources).outcome == "unchanged"
+
+    at = T0 + 60 * 30
+    monkeypatch.setattr(os, "replace", failing_tick_replace("ticks"))
+    with pytest.raises(StudyError):
+        export_tick(root, SETTINGS, at=at, progress=progress, **sources)
+    monkeypatch.undo()
+    assert (root / "held" / "30.json").exists()
+    missed = Tick(30, "missed", "progress-unreadable")
+    assert export_tick(root, SETTINGS, at=at, progress=tmp_path / "absent", **sources) == missed
+    assert not (root / "held" / "30.json").exists()
+    again = export_tick(root, SETTINGS, at=at, progress=tmp_path / "absent", **sources)
+    assert again == dataclasses.replace(missed, outcome="unchanged")
+
+    kept = committed(root, 10)
+    changed, _ = bound_inputs(tmp_path / "changed", "export", checkout=True)
+    monkeypatch.setattr(os, "replace", failing_tick_replace("conflicts"))
+    with pytest.raises(StudyError):
+        export_tick(root, SETTINGS, at=AT, progress=changed, **sources)
+    monkeypatch.undo()
+    assert [p.name.endswith(".held.json") for p in (root / "conflicts").iterdir()] == [True]
+    assert not list(root.rglob("*.tmp"))
+    assert export_tick(root, SETTINGS, at=AT, progress=changed, **sources).outcome == "conflict"
+    (held,) = (root / "conflicts").glob("10-*.held.json")
+    assert (root / "conflicts" / held.name.replace(".held.", ".tick.")).exists()
+    assert committed(root, 10) == kept

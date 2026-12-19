@@ -12,7 +12,7 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, get_args
@@ -26,6 +26,7 @@ from lib.qa_stage_replay import ReplaySpec
 from lib.qa_stage_watch import WatchInput, _attempt, _attempts, _bind, _stamp
 
 MAX_SLOTS = 50_000
+MAX_CONFLICTS_PER_SLOT = 8
 _LIB = Path(__file__).resolve().parent
 _COMPARISON_MODULES = (
     "qa_stage_series", "qa_stage_replay", "qa_stage_watch", "qa_stage_clock", "qa_stage_budget",
@@ -208,6 +209,7 @@ class Tick:
     slot: int
     status: Literal["ok", "missed"]
     reason: Literal["lanes-unreadable", "progress-unreadable"] | None = None
+    outcome: Literal["written", "unchanged", "conflict"] = "written"
 
 
 def export_tick(
@@ -229,8 +231,6 @@ def export_tick(
     if (observations is None) == (db is None):
         raise StudyError("source")
     slot = int((at - settings.window_start) // settings.cadence_seconds)
-    if (root / "ticks" / f"{slot}.json").exists():
-        raise StudyError("slot-committed")
     tick = {"schema": 1, "settings": study.settings, "slot": slot, "at": float(at)}
     lanes = _read_lanes(settings.projects, at, observations, db)
     if lanes is None:
@@ -336,18 +336,49 @@ def _commit(study: Study, tick: Tick, body: dict[str, object], held: dict[str, o
     body["status"] = tick.status
     if tick.reason is not None:
         body["reason"] = tick.reason
+    tick_bytes = _canonical(body)
+    held_bytes = None if held is None else _canonical(held)
+    name = f"{tick.slot}.json"
     try:
-        if held is not None:
-            _write_slot(study.root / "held", tick.slot, held)
-        _write_slot(study.root / "ticks", tick.slot, body)
+        try:
+            committed = (study.root / "ticks" / name).read_bytes()
+        except FileNotFoundError:
+            if held_bytes is None:
+                (study.root / "held" / name).unlink(missing_ok=True)
+            else:
+                _write_slot(study.root / "held", name, held_bytes)
+            _write_slot(study.root / "ticks", name, tick_bytes)
+            return tick
+        if committed == tick_bytes and _read_optional(study.root / "held" / name) == held_bytes:
+            return replace(tick, outcome="unchanged")
+        _keep_conflict(study.root / "conflicts", tick.slot, tick_bytes, held_bytes)
     except OSError:
         raise StudyError("unwritable") from None
-    return tick
+    return replace(tick, outcome="conflict")
 
 
-def _write_slot(directory: Path, slot: int, body: dict[str, object]) -> None:
+def _read_optional(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _keep_conflict(directory: Path, slot: int, tick_bytes: bytes, held_bytes: bytes | None) -> None:
+    digest = hashlib.sha256(tick_bytes + b"\0" + (held_bytes or b"")).hexdigest()
+    stem = f"{slot}-{digest[:16]}"
+    if (directory / f"{stem}.tick.json").exists():
+        return
+    if len(list(directory.glob(f"{slot}-*.tick.json"))) >= MAX_CONFLICTS_PER_SLOT:
+        raise StudyError("conflict-cap")
+    if held_bytes is not None:
+        _write_slot(directory, f"{stem}.held.json", held_bytes)
+    _write_slot(directory, f"{stem}.tick.json", tick_bytes)
+
+
+def _write_slot(directory: Path, name: str, data: bytes) -> None:
     try:
         _private_dir(directory)
     except FileExistsError:
         pass
-    _write_private(directory / f"{slot}.json", _canonical(body))
+    _write_private(directory / name, data)
