@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import get_args
 
-from lib import epoch, eval_corpus, eval_report, exposure
+from lib import epoch, eval_corpus, eval_report, exposure, job_detail
 from lib.post_ship import UNKNOWN
 from lib.redact import redact
 from lib.role_router import SkipReason
@@ -70,6 +70,15 @@ def _fingerprint(value: object) -> str:
     return value if isinstance(value, str) and _FINGERPRINT.fullmatch(value) else UNKNOWN
 
 
+def _stored(directory: Path | None, job: str, raw: object) -> dict | None:
+    """A cold job's large keys, such as `routing`, are read back from its job-detail sidecar."""
+    try:
+        raw = job_detail.load(directory, job, raw) if isinstance(raw, str) else raw
+    except ValueError:
+        pass
+    return _detail(raw)
+
+
 def _detail(raw: object) -> dict | None:
     try:
         parsed = json.loads(raw) if isinstance(raw, str) else None
@@ -101,20 +110,28 @@ def _draw(role: str, routing: dict | None) -> dict[str, str | None]:
     entry = sample.get(_DRAW_ROLE.get(role, "")) if isinstance(sample, dict) else None
     if not isinstance(entry, dict):
         return {"status": "none", "harness": UNKNOWN, "skipped_reason": None}
-    picked, reason = entry.get("picked"), entry.get("skipped_reason")
-    if picked is True:
-        status = "picked"
-    elif picked is False and reason in _SKIP_REASONS:
-        status = "skipped"
-    elif picked is False and reason is None:
-        status = "not-picked"
-    else:
-        status = UNKNOWN
+    status = _draw_status(entry.get("picked"), entry.get("skipped_reason"), entry.get("landed"), "landed" in entry)
     return {
         "status": status,
-        "harness": _harness(entry.get("harness")),
-        "skipped_reason": reason if status == "skipped" else None,
+        "harness": (
+            _harness(entry.get("harness")) if status in ("picked", "skipped") else None if status == "missed" else UNKNOWN
+        ),
+        "skipped_reason": entry["skipped_reason"] if status == "skipped" else None,
     }
+
+
+def _draw_status(picked: object, reason: object, landed: object, recorded: bool) -> str:
+    """A sample without `landed` keeps the last entry on a miss, so its guard reason stays unclassified."""
+    known_reason = reason is None or reason in _SKIP_REASONS
+    if not isinstance(picked, bool) or not known_reason or (recorded and not isinstance(landed, bool)):
+        return UNKNOWN
+    if picked:
+        return UNKNOWN if landed is False else "picked"
+    if not recorded:
+        return "missed" if reason is None else "unclassified"
+    if landed:
+        return UNKNOWN if reason is None else "skipped"
+    return "missed"
 
 
 def _retry(number: object, detail: dict | None) -> bool | str:
@@ -134,6 +151,7 @@ def _jobs(connection: sqlite3.Connection, ids: list[str]) -> dict[str, dict]:
     tel_join = "LEFT JOIN job_telemetry t ON t.job_id = j.id" if "job_id" in tel else ""
     fields = ", ".join(f"e.{name}" if exp_join and name in exp else "NULL" for name in _EXECUTED)
     dated = "epoch(e.recorded_at) IS NOT NULL" if exp_join and "recorded_at" in exp else "0"
+    directory = job_detail.root(connection)
     found: dict[str, dict] = {}
     for start in range(0, len(ids), 500):
         chunk = ids[start:start + 500]
@@ -146,7 +164,7 @@ def _jobs(connection: sqlite3.Connection, ids: list[str]) -> dict[str, dict]:
             chunk,
         ):
             found[str(job)] = {
-                "detail": _detail(detail),
+                "detail": _stored(directory, str(job), detail),
                 "planned": _harness(recipient),
                 "recorded": None if has_exposure is None and has_telemetry is None else bool(has_exposure or has_telemetry),
                 "executed": dict(zip(_EXECUTED, executed)) if has_exposure and is_dated else None,
@@ -164,6 +182,7 @@ def _sources(connection: sqlite3.Connection, jobs: dict[str, dict], project: str
     pending = {source for row in jobs.values() if (source := _failover_of(row["detail"]))} - details.keys()
     if not {"detail", "repo"} <= eval_report._columns(connection, "jobs"):
         return details
+    directory = job_detail.root(connection)
     while pending:
         chunk = sorted(pending)[:500]
         rows = dict(connection.execute(
@@ -171,7 +190,7 @@ def _sources(connection: sqlite3.Connection, jobs: dict[str, dict], project: str
             (project, *chunk),
         ))
         for job in chunk:
-            details[job] = _detail(rows.get(job))
+            details[job] = _stored(directory, job, rows.get(job))
         pending = (pending - set(chunk)) | {
             source for job in chunk if (source := _failover_of(details[job]))
         } - details.keys()
@@ -239,6 +258,8 @@ def _counts(attempts: list[dict], tickets: list[str]) -> dict[str, dict[str, int
             "attempts": len(rows),
             **{route: routes[route] for route in ROUTES},
             "skipped_draw": sum(row["draw"]["status"] == "skipped" for row in rows),
+            "missed_draw": sum(row["draw"]["status"] == "missed" for row in rows),
+            "unclassified_draw": sum(row["draw"]["status"] == "unclassified" for row in rows),
             "retry": sum(row["retry"] is True for row in rows),
             "work_without_attempt": len(set(tickets) - {row["ticket_id"] for row in rows}),
         }
