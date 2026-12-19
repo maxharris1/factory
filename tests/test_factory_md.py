@@ -2,11 +2,13 @@ import copy
 import re
 import subprocess
 import sys
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
 import yaml
 
+from lib import factory_md
 from lib.factory_md import (
     CheckCommand,
     EXAMPLE_PATHS,
@@ -15,6 +17,7 @@ from lib.factory_md import (
     QaConfig,
     QaEvidence,
     QaLane,
+    QaMix,
     QaRunner,
     family_findings,
     is_repo_glob,
@@ -1575,6 +1578,268 @@ def test_qa_allocation_change_is_a_trust_change() -> None:
     assert trust_front_matter_changed(qa_text({**MIN_QA, **BOTH_RUNNERS}), base) is True
     assert trust_front_matter_changed(base, base) is False
 
+
+
+MIX_ENVIRONMENTS = {
+    "claude-cloud": "qa-claude",
+    "cursor-cloud": "qa-cursor",
+    "gemini-cloud": "qa-gemini",
+}
+MIX = {"enabled": True, "revision": 7, "environments": MIX_ENVIRONMENTS, "saved_version": 3}
+MIX_BASE = {**MIN_QA, "gate": "block", "visual_hold": False}
+LOCAL_DOCKER_QA = {
+    **MIN_QA,
+    "runners": ["claude-cloud", "local-docker"],
+    "local_docker": {"environment": "qa-env"},
+}
+SHOOTOUT_QA = {**MIN_QA, **BOTH_RUNNERS, "shootout": True}
+
+
+def _mix(**changes: object) -> dict:
+    return {**MIX, **changes}
+
+
+def _envs(**changes: object) -> dict:
+    return _mix(environments={**MIX_ENVIRONMENTS, **changes})
+
+
+MIX_BAD = [
+    pytest.param({**MIX_BASE, "mix": [MIX]}, "qa.mix must be a mapping", id="not-mapping"),
+    pytest.param(
+        {**MIX_BASE, "mix": {"revision": 7}}, "missing required field 'qa.mix.enabled'", id="no-enabled"
+    ),
+    pytest.param({**MIX_BASE, "mix": _mix(enabled="yes")}, "qa.mix.enabled must be true or false", id="enabled-str"),
+    pytest.param(
+        {**MIX_BASE, "mix": {k: v for k, v in MIX.items() if k != "revision"}},
+        "missing required field 'qa.mix.revision'",
+        id="no-revision",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(revision=None)},
+        "missing required field 'qa.mix.revision'",
+        id="revision-null",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(revision=0)},
+        "qa.mix.revision must be an integer from 1 to 1000000000",
+        id="revision-0",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(revision=True)},
+        "qa.mix.revision must be an integer from 1 to 1000000000",
+        id="revision-bool",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(revision=10**9 + 1)},
+        "qa.mix.revision must be an integer from 1 to 1000000000",
+        id="revision-too-large",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": {k: v for k, v in MIX.items() if k != "environments"}},
+        "missing required field 'qa.mix.environments'",
+        id="no-environments",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(environments=["qa-env"])},
+        "qa.mix.environments must be a mapping",
+        id="environments-list",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(environments={k: v for k, v in MIX_ENVIRONMENTS.items() if k != "gemini-cloud"})},
+        "missing required field 'qa.mix.environments.gemini-cloud'",
+        id="no-gemini-environment",
+    ),
+    pytest.param(
+        {
+            **MIX_BASE,
+            "mix": _mix(environments={"claude": "qa-claude", "cursor-cloud": "c", "gemini-cloud": "g"}),
+        },
+        "unknown field 'qa.mix.environments.claude'",
+        id="alias-key",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _envs(**{"local-docker": "qa-env"})},
+        "unknown field 'qa.mix.environments.local-docker'",
+        id="local-docker-environment",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _envs(**{"gemini-cloud": "qa env"})},
+        "qa.mix.environments.gemini-cloud must be a token",
+        id="environment-not-token",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(saved_version=0)},
+        "qa.mix.saved_version must be a positive integer",
+        id="saved-version-0",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(saved_version="3")},
+        "qa.mix.saved_version must be a positive integer",
+        id="saved-version-str",
+    ),
+    pytest.param(
+        {**MIX_BASE, "mix": _mix(saved_version=None)},
+        "qa.mix.saved_version must be a positive integer",
+        id="saved-version-null",
+    ),
+    pytest.param({**MIX_BASE, "mix": _mix(color="blue")}, "unknown field 'qa.mix.color'", id="unknown-key"),
+    pytest.param(
+        {**MIN_QA, **ALLOCATED, "mix": MIX}, "qa.mix cannot be combined with qa.allocation", id="allocation"
+    ),
+    pytest.param({**SHOOTOUT_QA, "mix": MIX}, "qa.mix cannot be combined with qa.shootout", id="shootout"),
+    pytest.param(
+        {**LOCAL_DOCKER_QA, "mix": MIX}, "qa.mix cannot be combined with local-docker", id="local-docker"
+    ),
+]
+
+
+def _without_mix(qa: dict) -> dict:
+    return {key: value for key, value in qa.items() if key != "mix"}
+
+
+def _pairs(findings: list) -> list[tuple[str, str]]:
+    return [(f.severity, f.message) for f in findings]
+
+
+def _as_older_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(factory_md, "_QA_KEYS", factory_md._QA_KEYS - {"mix"})
+    monkeypatch.setattr(factory_md, "_qa_mix", lambda qa, shootout: (None, []))
+
+
+def test_qa_mix_parses_in_canonical_order() -> None:
+    reversed_envs = dict(reversed(list(MIX_ENVIRONMENTS.items())))
+    config, findings = parse_factory_md(qa_text({**MIX_BASE, "mix": _mix(environments=reversed_envs)}))
+    assert findings == []
+    assert config is not None and config.qa is not None
+    assert config.qa.mix == QaMix(
+        revision=7,
+        environments=(
+            ("claude-cloud", "qa-claude"),
+            ("cursor-cloud", "qa-cursor"),
+            ("gemini-cloud", "qa-gemini"),
+        ),
+        saved_version=3,
+    )
+    without_saved = {k: v for k, v in MIX.items() if k != "saved_version"}
+    config, findings = parse_factory_md(qa_text({**MIX_BASE, "mix": without_saved}))
+    assert findings == []
+    assert config.qa.mix.saved_version is None
+
+
+@pytest.mark.parametrize(("qa", "message"), MIX_BAD)
+def test_bad_qa_mix_is_refused_strict(tmp_path: Path, qa: dict, message: str) -> None:
+    config, findings = load_factory_md(write_factory(tmp_path, with_qa(qa)))
+    assert config is None
+    errors = [f.message for f in findings if f.severity == "error"]
+    assert errors[0] == message
+
+
+@pytest.mark.parametrize(("qa", "message"), MIX_BAD)
+def test_lenient_bad_qa_mix_disables_only_mix(qa: dict, message: str) -> None:
+    config, findings = parse_factory_md(qa_text(qa), strict=False)
+    plain, plain_findings = parse_factory_md(qa_text(_without_mix(qa)), strict=False)
+    assert plain_findings == []
+    assert config is not None and config.qa is not None
+    assert config.qa.mix is None
+    assert config.qa == plain.qa
+    assert {f.severity for f in findings} == {"warning"}
+    assert findings[0].message == message
+    assert findings[-1].message == f"qa.mix is off: {message}"
+
+
+def test_lenient_bad_qa_mix_keeps_allocation() -> None:
+    config, _findings = parse_factory_md(qa_text({**MIN_QA, **ALLOCATED, "mix": MIX}), strict=False)
+    assert config.qa.allocation == QaAllocation(revision=1, weights=(("claude-cloud", 95), ("cursor-cloud", 5)))
+    assert config.qa.mix is None
+
+
+def test_older_reader_without_mix_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _as_older_reader(monkeypatch)
+    text = qa_text({**MIX_BASE, "mix": MIX})
+    config, findings = parse_factory_md(text, strict=False)
+    plain, _ = parse_factory_md(qa_text(MIX_BASE), strict=False)
+    assert config is not None and config.qa is not None
+    assert (config.qa.runners, config.qa.gate, config.qa.visual_hold) == (plain.qa.runners, "block", False)
+    assert config.qa.mix is None
+    assert _pairs(findings) == [("warning", "unknown field 'qa.mix'")]
+
+    config, findings = parse_factory_md(text)
+    assert config is None
+    assert _pairs(findings) == [("error", "unknown field 'qa.mix'")]
+    config, _ = load_factory_md(write_factory(tmp_path, with_qa({**MIX_BASE, "mix": MIX})))
+    assert config is None
+
+
+def test_gemini_cloud_runner_is_still_rejected(tmp_path: Path) -> None:
+    qa = {**MIX_BASE, "runners": ["claude-cloud", "gemini-cloud"], "mix": MIX}
+    config, findings = load_factory_md(write_factory(tmp_path, with_qa(qa)))
+    assert config is None
+    assert ("error", "qa.runners[1] must be claude-cloud, cursor-cloud or local-docker") in _pairs(findings)
+    config, findings = parse_factory_md(qa_text(qa), strict=False)
+    assert config is not None and config.qa is None
+    assert findings[-1] == factory_md.Finding("warning", "qa is off: its block is invalid")
+
+
+def test_disabled_qa_mix_is_none() -> None:
+    for qa in ({**MIX_BASE, "mix": {"enabled": False}}, {**MIN_QA, **ALLOCATED, "mix": _mix(enabled=False)}):
+        config, findings = parse_factory_md(qa_text(qa))
+        assert findings == []
+        assert config.qa is not None and config.qa.mix is None
+    config, findings = parse_factory_md(qa_text({**MIX_BASE, "mix": {"enabled": False, "revision": 0}}))
+    assert config is None
+    assert _pairs(findings) == [("error", "qa.mix.revision must be an integer from 1 to 1000000000")]
+
+
+def test_qa_mix_change_is_a_trust_change() -> None:
+    base = qa_text({**MIX_BASE, "mix": MIX})
+    assert trust_front_matter_changed(base, qa_text({**MIX_BASE, "mix": _mix(revision=8)})) is True
+    assert trust_front_matter_changed(qa_text(MIX_BASE), base) is True
+
+
+PRE_MIX_QA_FIELDS = {
+    "runners", "lane", "profile", "gate", "visual_hold", "shootout", "lanes", "paths",
+    "full_rerun_lines", "setup", "fixtures_load", "outside", "secrets", "verify",
+    "timeout_minutes", "evidence", "exploration", "allocation",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(ROOT_FACTORY_MD, id="root-factory-md"),
+        pytest.param("---\n" + yaml.safe_dump(VALID, sort_keys=False) + TICKET_QA + "---\n", id="ticket-qa"),
+        pytest.param(qa_text({**MIN_QA, **ALLOCATED}), id="allocated"),
+        pytest.param(
+            qa_text(
+                {
+                    **MIN_QA,
+                    **ALLOCATED,
+                    "runners": ["cursor-cloud", "claude-cloud"],
+                    "allocation": {"revision": 1, "weights": ALLOCATED["allocation"]["weights"][::-1]},
+                }
+            ),
+            id="allocated-reversed",
+        ),
+        pytest.param(qa_text({**MIN_QA, **_weights(("claude-cloud", 0), ("cursor-cloud", 0))}), id="zero-weights"),
+        pytest.param(qa_text(LOCAL_DOCKER_QA), id="local-docker"),
+        pytest.param(qa_text(SHOOTOUT_QA), id="shootout"),
+    ],
+)
+@pytest.mark.parametrize("strict", [True, False])
+def test_without_qa_mix_config_is_unchanged(
+    text: str, strict: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, findings = parse_factory_md(text, strict=strict)
+    if config is not None and config.qa is not None:
+        assert config.qa.mix is None
+    _as_older_reader(monkeypatch)
+    assert parse_factory_md(text, strict=strict) == (config, findings)
+
+
+def test_qa_mix_is_the_only_new_qa_field() -> None:
+    names = [f.name for f in fields(QaConfig)]
+    assert set(names) - {"mix"} == PRE_MIX_QA_FIELDS
+    assert names[-1] == "mix"
 
 def _with_root_qa(text: str, qa: str) -> str:
     return re.sub(r"^qa:\n(?:  .*\n)*", "", text, count=1, flags=re.M).replace("---\n", f"---\n{qa}", 1)
