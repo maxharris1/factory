@@ -2313,3 +2313,25 @@ def test_activate_3_mix_disabled_dispatch_is_byte_identical(
     baseline = _mix_disabled_run(flow, kwargs, tmp_path / "baseline", monkeypatch, None)
     variant = _mix_disabled_run(flow, kwargs, tmp_path / "variant", monkeypatch, mode)
     assert variant == baseline
+
+
+def test_activate_3_skipped_primary_run_without_a_job_leaves_the_ticket_new(tmp_path: Path) -> None:
+    run = held(tmp_path, qa_config())
+    approve(run, body="")
+    run.poll(3)
+    assert run.rows("SELECT arm, scope, job_id FROM qa_runs") == [("primary", "none", None)]
+    assert run.qa_jobs() == []
+
+    source = MixSource()
+    run.dispatcher.qa.qa_mix = source
+    factory = run.thread.base.factory
+    run.thread.base = replace(
+        run.thread.base, factory=replace(factory, qa=replace(factory.qa, mix=MIX)),
+        brief_comment=QA_BRIEF, issue_body=ISSUE,
+    )
+    run.post("rr-1", _rerun_qa())
+    run.poll(2)
+    [job] = run.qa_jobs()
+    assert job["assignment"]["scheme"] == "qa-mixed-alloc/v1"
+    assert job["runner"] == job["assignment"]["selected"]["runner"] == "cursor-cloud"
+    assert source.calls == [run.thread.base.ticket_id]

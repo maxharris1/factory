@@ -122,11 +122,32 @@ revision, exactly one environment token for each of the three providers and an
 optional pin on the saved routing version. The environments for the configured
 runners must match their `environment` settings.
 
+The front matter below is a complete, isolated `factory.md` for the
+[offline preview](#preview-and-audit). Write it between `---` lines on its own,
+not merged into another project's file. The preview's readiness and draw depend
+on the whole `qa` block: `qa.profile` and `qa.fixtures.load` decide which
+capabilities readiness must measure, and `qa.gate` and
+`qa.visual_hold` are part of the policy digest that seeds the draw. A project
+with other settings needs readiness for its own required capabilities and draws
+its own lanes.
+
 ```yaml
+base_branch: main
+tickets: github
+builder: {harness: claude}
+reviewer: {harness: codex}
+review: {rounds: {low: 1, high: 3}, verify: none}
+ship: handoff
+skills: []
 qa:
+  enabled: true
+  gate: block
+  visual_hold: true
   runners: [claude-cloud, cursor-cloud]
   claude_cloud: {environment: full-stack}
   cursor_cloud: {environment: full-stack}
+  profile: none
+  lane: {boot: echo, base_url: 'http://localhost'}
   mix:
     enabled: true
     revision: 1
@@ -140,7 +161,7 @@ to no mix. A strict reader such as `orch check-config` fails on a mix problem.
 The poller and other non-strict readers warn and disable only `qa.mix`, so the
 project keeps its current policy and gate.
 
-For a ticket with no earlier primary QA run, [dispatch](../../lib/dispatch/qa.py)
+For a ticket with no earlier primary QA job, [dispatch](../../lib/dispatch/qa.py)
 converts the block to a `ProjectMixOptIn` and calls `resolve_activation` with
 evidence from an injected `QaMixSource`. The production dispatcher builds its
 `QaCoordinator` without a source, so an enabled `qa.mix` changes no live dispatch.
@@ -201,9 +222,30 @@ exception in the source as `qa-mix:error:<type>`.
 | `incompatible_worker` | `workers` | A worker that can launch the saved profile |
 | `inputs_changed` | `candidate` | `verify_candidate` only: unchanged staging inputs |
 
-The offline preview reads the same evidence from a JSON file. Produce
-`saved_mix` with `read_saved_qa_mix` on the same snapshot. Freshness is judged
-against the file's `now`, not the wall clock.
+The offline preview reads the same evidence from a JSON file. Freshness is
+judged against the file's `now`, not the wall clock. Produce `saved_mix` with
+`read_saved_qa_mix` on the same snapshot. Run this in the folder that holds
+`snapshot.db`, with the factory checkout on `PYTHONPATH`:
+
+```python
+import dataclasses, json, sqlite3
+from contextlib import closing
+from lib.qa_mixed_policy import read_saved_qa_mix
+from lib.role_router import load_routing_yml
+
+routing, _ = load_routing_yml()
+with closing(sqlite3.connect("file:snapshot.db?mode=ro", uri=True)) as snapshot:
+    mix = read_saved_qa_mix(snapshot, routing)
+print(json.dumps({**dataclasses.asdict(mix), "off": sorted(mix.off)}))
+```
+
+The sample below needs a snapshot whose applied routing save is version 1 with
+QA shares of 30% Claude, 40% Cursor and 30% Gemini and the QA pool
+`claude-opus-5-5` at `medium`, `grok-4.7-xhigh` at `high` and `gemini-4-neon` at
+`low`. A save with other profiles reads back different `profiles`, and readiness
+and workers must then match those instead. The `artifacts` capability is the only
+one the isolated project above requires. A project that loads fixtures or runs a
+`full-stack` or `supabase` profile needs a measured result for each of those too.
 
 ```json
 {
@@ -245,8 +287,13 @@ against the file's `now`, not the wall clock.
 
 ## New tickets and rollback
 
-Only a ticket with no earlier primary QA run can take a fresh mixed assignment.
-A ticket first dispatched under the project policy keeps that policy. A mixed
+Only a ticket with no earlier primary QA job can take a fresh mixed assignment.
+Dispatch and the explainer look for a primary `qa_runs` row joined to a job. A
+ticket first dispatched under the project policy keeps that policy. A primary run
+that queued no job, such as a skipped head whose plan selected no scenarios
+(`scope` `none`), does not fix the assignment: the ticket stays new, and its
+first QA job, even an approver's **Re-run QA** after the opt-in, can draw a mixed lane
+([`test_activate_3_skipped_primary_run_without_a_job_leaves_the_ticket_new`](../../tests/test_dispatch_qa.py)). A mixed
 record carries through every
 [retry, resume and rerun](../../tests/test_dispatch_qa.py) (`test_activate_1_mixed_record_carries_through_retry_resume_and_rerun`)
 and every [new head](../../tests/test_dispatch_qa.py) (`test_activate_1_new_head_carries_the_mixed_record_without_redrawing`)
@@ -254,7 +301,9 @@ without a fresh draw, whether or not `qa.mix` is still enabled.
 
 To roll back, set `enabled: false` or remove the block. Rollback is prospective.
 New tickets return to `qa.runners` order, and tickets that already hold a mixed
-record keep it. Bumping `revision` or saving the mix again creates a new policy
+record keep it. A ticket counts as new until its first primary QA job, so a ticket
+with only a skipped primary run when the mix was enabled takes the policy in force
+when its first job queues. Bumping `revision` or saving the mix again creates a new policy
 version, which applies to new tickets only.
 
 Without an opt-in, dispatch and the explainer behave exactly as before for ordered
@@ -278,8 +327,8 @@ With the samples above, ticket 763 is new and draws the Gemini lane:
 Ticket 1 mix: new | mixed gemini-trial (model gemini-4-neon, effort low) | requested claude-cloud 30%, cursor-cloud 40%, gemini-cloud 30%
 ```
 
-A ticket with an earlier primary run reads `existing`, and `unreadable` when the
-snapshot cannot tell. A refusal prints its codes and the current ordered or weighted
+A ticket with an earlier primary QA job reads `existing`, and `unreadable` when
+the snapshot cannot tell. A ticket whose only primary run queued no job reads `new`. A refusal prints its codes and the current ordered or weighted
 runner. The preview prints no assignment ids, policy digest, draw or evidence values.
 [Audit observed mixed shares](qa-routing-explain.md#audit-observed-mixed-shares)
 explains the audit, which counts each ticket once per policy even after rollback.

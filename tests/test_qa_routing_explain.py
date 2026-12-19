@@ -16,7 +16,6 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
-import yaml
 
 from lib import job_detail, qa_cloud, routing_settings
 from lib.factory_md import QaAllocation, QaConfig, load_factory_md
@@ -54,7 +53,14 @@ qa:
 """
 
 
-def save_mix(db: Path) -> None:
+MEDIUM_POOL = (
+    ("cursor", "grok-4.7-xhigh", "medium", 40),
+    ("claude", "claude-opus-5-5", "medium", 30),
+    ("gemini", "gemini-4-neon", "medium", 30),
+)
+
+
+def save_mix(db: Path, qa_pool: tuple[tuple[str, str, str, int], ...] = MEDIUM_POOL) -> None:
     routing, findings = load_routing_yml()
     assert routing, findings
     shares = {
@@ -62,13 +68,9 @@ def save_mix(db: Path) -> None:
         for name in ("claude", "codex", "cursor", "gemini")
     }
     pool = []
-    for name, model, percent in (
-        ("cursor", "grok-4.7-xhigh", 40),
-        ("claude", "claude-opus-5-5", 30),
-        ("gemini", "gemini-4-neon", 30),
-    ):
+    for name, model, effort, percent in qa_pool:
         shares[name]["qa"] = percent
-        pool.append({"harness": name, "model": model, "effort": "medium"})
+        pool.append({"harness": name, "model": model, "effort": effort})
     outcome = routing_settings.change(
         db, routing, request_id="mix", actor="operator", approver="operator",
         action="save", expect=None, value={"shares": shares, "pools": {"qa": pool}}, now=1,
@@ -147,10 +149,10 @@ def test_requires_a_standalone_snapshot(tmp_path: Path, monkeypatch: pytest.Monk
 HALF = QaAllocation(1, (("claude-cloud", 50), ("cursor-cloud", 50)))
 
 
-def snapshot_with_mix(source: Path, db: Path) -> Path:
+def snapshot_with_mix(source: Path, db: Path, qa_pool: tuple[tuple[str, str, str, int], ...] = MEDIUM_POOL) -> Path:
     with closing(sqlite3.connect(source)) as live, closing(sqlite3.connect(db)) as copy:
         live.backup(copy)
-    save_mix(db)
+    save_mix(db, qa_pool)
     with closing(sqlite3.connect(db)) as copy:
         copy.execute("PRAGMA journal_mode = DELETE")
     return db
@@ -1195,8 +1197,8 @@ MIX_DOC = ROOT / "docs/architecture/qa-mixed-policy.md"
 
 
 def _mix_doc_samples() -> dict[str, str]:
-    samples = re.findall(r"```(yaml|json|sh|text)\n(.*?)```", MIX_DOC.read_text(), re.S)
-    assert sorted(kind for kind, _ in samples) == ["json", "sh", "text", "yaml"]
+    samples = re.findall(r"```(yaml|json|sh|text|python)\n(.*?)```", MIX_DOC.read_text(), re.S)
+    assert sorted(kind for kind, _ in samples) == ["json", "python", "sh", "text", "yaml"]
     return dict(samples)
 
 
@@ -1228,11 +1230,20 @@ def test_activate_3_no_live_call(
     samples = _mix_doc_samples()
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
-    snapshot_with_mix(lab.run.queue.path, snapshot / "snapshot.db")
-    project = yaml.safe_load(FACTORY.split("---\n")[1])
-    project["qa"].update(yaml.safe_load(samples["yaml"])["qa"])
-    (snapshot / "factory.md").write_text(f"---\n{yaml.safe_dump(project, sort_keys=False)}---\n")
+    saved = json.loads(samples["json"])["saved_mix"]
+    shares = dict(saved["shares"])
+    snapshot_with_mix(lab.run.queue.path, snapshot / "snapshot.db", tuple(
+        (p["harness"], p["model"], p["effort"], shares[p["provider"]]) for p in saved["profiles"]
+    ))
+    (snapshot / "factory.md").write_text(f"---\n{samples['yaml']}---\n")
     (snapshot / "mix-evidence.json").write_text(samples["json"])
+    (snapshot / "saved_mix.py").write_text(samples["python"])
+    read = subprocess.run(
+        [sys.executable, "saved_mix.py"], cwd=snapshot, text=True, capture_output=True, check=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+    )
+    assert json.loads(read.stdout) == saved
+    (snapshot / "saved_mix.py").unlink()
     command = shlex.split(samples["sh"])
     assert command[:2] == ["python3", "scripts/qa_routing_explain.py"]
     with closing(sqlite3.connect(snapshot / "snapshot.db")) as connection:
@@ -1253,6 +1264,12 @@ def test_activate_3_no_live_call(
         captured = capsys.readouterr()
         assert not captured.err
         outputs.append(captured.out)
+    fixtures = tmp_path / "fixtures" / "factory.md"
+    fixtures.parent.mkdir()
+    loads_fixtures = samples["yaml"].replace("  profile: none\n", "  profile: none\n  fixtures: {load: echo}\n")
+    fixtures.write_text(f"---\n{loads_fixtures}---\n")
+    assert main([*command[2:], "--factory-md", str(fixtures)]) == 0
+    assert "mix: new | refused (incomplete_capabilities)" in capsys.readouterr().out
     monkeypatch.undo()
 
     assert samples["text"] in outputs[0]
