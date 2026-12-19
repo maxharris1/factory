@@ -23,6 +23,40 @@ gate. Tests use synthetic fixtures only.
    `finding_index`, `rule`, `reproduction` and `duplicate_of`, which names the
    arm and finding index of the original finding.
 
+## Quality
+
+`quality(manifest, locked.payload, locked.digest)` calls `score` first, so
+every refusal there still applies. It then returns one dict per arm with the
+counts `catches`, `clean_approvals`, `false_blocks`, `unnecessary_rounds`,
+`material_misses`, `justified_deferrals`, `unjudged` and `parents`. Verdicts
+and round counts join the rulings only here, after the lock.
+
+`pin` maps each verdict, casefolded, to approve (`approve`) or block
+(`revise`, `request_changes`, `block`).
+
+A reproducible blocker is an original finding ruled `must-block` with a
+non-blank `reproduction`. A duplicate takes its original's rule and
+reproduction, and the arm that raised the duplicate counts as raising the
+original. Because the packet pools every arm's findings, one arm's blocker is
+another arm's miss. Each arm gets one outcome per parent:
+
+| The parent has a reproducible blocker the arm | Arm verdict | Measure |
+| --- | --- | --- |
+| raised | block | `catches` |
+| raised | approve | `material_misses` |
+| did not raise | any | `material_misses` |
+| none, and the arm raised a `may-defer` finding | approve | `justified_deferrals` |
+| none, and the arm raised no `may-defer` finding | approve | `clean_approvals` |
+| none | block | `false_blocks` |
+
+Each outcome other than a catch adds `rounds - 1` to `unnecessary_rounds`.
+
+A parent counts once per arm. Only its first judged case in `case_id` order
+counts. A parent with no judged case counts once in `unjudged` and in no other
+measure, so it is never clean. For every arm, `parents` equals the sum of the
+six outcome counts, and `unnecessary_rounds` is the only measure outside that
+sum.
+
 ## What the judge sees
 
 Each case yields one packet that pools every arm's findings. Its keys are
@@ -51,7 +85,8 @@ Every refusal raises `MatchError`.
 
 - `pin`: a duplicate or unknown case, a duplicate arm, a reviewer who is the
   writer or reviews in two arms, a reused calibration case or parent, changed
-  work in an arm, or fewer than two arms.
+  work in an arm, a verdict outside the approve and block vocabulary, a round
+  count below 1, or fewer than two arms.
 - `packets`: a manifest whose payload no longer hashes to its digest, an empty
   salt, or a packet whose text contains a writer, arm label, reviewer, served
   model or verdict value (`packet reveals identity`), or any review history or
@@ -68,7 +103,7 @@ Every refusal raises `MatchError`.
   list, a missing or extra key in a judgment or a finding ruling, an unknown or
   duplicate packet, a packet digest mismatch, findings that are not exactly the
   packet's, an unknown rule, a non-string reproduction, a `duplicate_of` that
-  points at itself or outside the packet, and a judge who is not independent: a
+  points at itself, outside the packet or at another duplicate, and a judge who is not independent: a
   name outside `[a-zA-Z0-9._-]+` or one containing any recorded identity.
 - `score`: a lock payload that no longer matches its digest, a ledger that
   differs from the one rebuilt from the manifest and salt, and judgments that

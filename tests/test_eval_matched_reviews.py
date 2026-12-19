@@ -19,9 +19,10 @@ from lib.eval_matched_reviews import (
     lock,
     packets,
     pin,
+    quality,
     score,
 )
-from lib.review_disposition import MUST_BLOCK
+from lib.review_disposition import MAY_DEFER, MUST_BLOCK
 
 
 def _work(case_id: str) -> Work:
@@ -220,3 +221,124 @@ def test_lock_holds_judge_blind_and_rejects_mismatched_inputs() -> None:
     with pytest.raises(MatchError, match="changed input"):
         moved = dataclasses.replace(reviews[2].work, head="head-other")
         pin(cases, _replace_review(reviews, 2, work=moved), calibration_ids=())
+
+
+def test_quality_measures_count_each_outcome_once_per_parent() -> None:
+    parents = {
+        "case-a": "parent-1",
+        "case-b": "parent-2",
+        "case-c": "parent-3",
+        "case-d": "parent-4",
+        "case-e": "parent-4",
+        "case-f": "parent-5",
+    }
+    arms = {
+        "case-a": (("REQUEST_CHANGES", ("Null input crashes the parser",), 2), ("REVISE", ("Parser dies on null",), 2)),
+        "case-b": (("APPROVE", (), 1), ("REQUEST_CHANGES", ("Off-by-one in the pager",), 2)),
+        "case-c": (("REQUEST_CHANGES", ("Rename the helper",), 3), ("APPROVE", (), 1)),
+        "case-d": (("APPROVE", ("Docstring typo",), 1), ("APPROVE", (), 1)),
+        "case-e": (("REVISE", ("Prefer a tuple here",), 2), ("APPROVE", (), 1)),
+        "case-f": (("APPROVE", (), 2), ("APPROVE", (), 1)),
+    }
+    cases = [
+        MatchedCase(
+            case_id=case_id,
+            work=dataclasses.replace(_work(case_id), parent=parent),
+            writer="Writer-Q",
+            evidence=f"evidence-{case_id}",
+        )
+        for case_id, parent in parents.items()
+    ]
+    reviews = [
+        ArmReview(
+            case_id=case.case_id,
+            arm=arm,
+            reviewer=reviewer,
+            work=case.work,
+            verdict=verdict,
+            findings=findings,
+            rounds=rounds,
+            merged=True,
+        )
+        for case in cases
+        for (arm, reviewer), (verdict, findings, rounds) in zip(
+            (("arm-1", "reviewer-x"), ("arm-2", "reviewer-y")), arms[case.case_id]
+        )
+    ]
+    manifest = pin(cases, reviews, calibration_ids=())
+    ledger, sent = packets(manifest, salt="salt-0")
+    ids = {
+        entry["case_id"]: {tuple(where): ref for ref, where in entry["findings"].items()}
+        for entry in ledger["entries"].values()
+    }
+
+    def ruling(rule: str, reproduction: str = "", duplicate_of: str | None = None) -> dict:
+        return {"rule": rule, "reproduction": reproduction, "duplicate_of": duplicate_of}
+
+    rulings = {
+        "case-a": {
+            ("arm-1", 0): ruling(MUST_BLOCK, "pytest -k null_input"),
+            ("arm-2", 0): ruling(NOT_A_DEFECT, duplicate_of=ids["case-a"][("arm-1", 0)]),
+        },
+        "case-b": {("arm-2", 0): ruling(MUST_BLOCK, "pytest -k pager")},
+        "case-c": {("arm-1", 0): ruling(MUST_BLOCK, "  ")},
+        "case-d": {("arm-1", 0): ruling(MAY_DEFER)},
+        "case-e": {("arm-1", 0): ruling(NOT_A_DEFECT)},
+    }
+    by_id = {p["packet_id"]: p for p in sent}
+    judgments = []
+    for packet_id, entry in ledger["entries"].items():
+        case_id = entry["case_id"]
+        if case_id in rulings:
+            judgments.append(
+                {
+                    "packet_id": packet_id,
+                    "packet_digest": digest(by_id[packet_id]),
+                    "judge": "judge-7",
+                    "findings": {ids[case_id][where]: r for where, r in rulings[case_id].items()},
+                }
+            )
+    locked = lock(ledger, digest(ledger), judgments)
+
+    measures = quality(manifest, locked.payload, locked.digest)
+
+    assert measures == {
+        "arm-1": {
+            "catches": 1,
+            "clean_approvals": 0,
+            "false_blocks": 1,
+            "unnecessary_rounds": 2,
+            "material_misses": 1,
+            "justified_deferrals": 1,
+            "unjudged": 1,
+            "parents": 5,
+        },
+        "arm-2": {
+            "catches": 2,
+            "clean_approvals": 2,
+            "false_blocks": 0,
+            "unnecessary_rounds": 0,
+            "material_misses": 0,
+            "justified_deferrals": 0,
+            "unjudged": 1,
+            "parents": 5,
+        },
+    }
+    outcomes = ("catches", "clean_approvals", "false_blocks", "material_misses", "justified_deferrals", "unjudged")
+    for counts in measures.values():
+        assert sum(counts[name] for name in outcomes) == counts["parents"]
+
+    first, second = ids["case-a"][("arm-1", 0)], ids["case-a"][("arm-2", 0)]
+    chained = next(j for j in judgments if second in j["findings"])
+    chained = chained | {
+        "findings": {
+            first: ruling(MUST_BLOCK, "pytest -k null_input", duplicate_of=second),
+            second: ruling(NOT_A_DEFECT, duplicate_of=first),
+        }
+    }
+    with pytest.raises(MatchError, match="invalid finding"):
+        lock(ledger, digest(ledger), [chained])
+    with pytest.raises(MatchError, match="case-a: unknown verdict in arm arm-1"):
+        pin(cases, _replace_review(reviews, 0, verdict="LGTM"), calibration_ids=())
+    with pytest.raises(MatchError, match="case-a: invalid rounds in arm arm-1"):
+        pin(cases, _replace_review(reviews, 0, rounds=0), calibration_ids=())

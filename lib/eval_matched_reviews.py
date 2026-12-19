@@ -7,6 +7,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 
+from lib.review_calibration import APPROVE, BLOCK
 from lib.review_disposition import MAY_DEFER, MUST_BLOCK
 
 NOT_A_DEFECT = "not-a-defect"
@@ -25,6 +26,17 @@ _HISTORY = re.compile(
     r"|(?<![a-z0-9])rounds?[\s_-]*(?:of[\s_-]+review|count|number|history|total)"
 )
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+QUALITY_MEASURES = (
+    "catches",
+    "clean_approvals",
+    "false_blocks",
+    "unnecessary_rounds",
+    "material_misses",
+    "justified_deferrals",
+    "unjudged",
+    "parents",
+)
+_DECISIONS = {"approve": APPROVE, "revise": BLOCK, "request_changes": BLOCK, "block": BLOCK}
 
 
 class MatchError(ValueError):
@@ -109,6 +121,10 @@ def pin(cases: Iterable[MatchedCase], reviews: Iterable[ArmReview], *, calibrati
             raise MatchError(f"{case.case_id}: duplicate arm {review.arm}")
         if review.work != case.work:
             raise MatchError(f"{case.case_id}: changed input in arm {review.arm}")
+        if review.verdict.casefold() not in _DECISIONS:
+            raise MatchError(f"{case.case_id}: unknown verdict in arm {review.arm}")
+        if review.rounds < 1:
+            raise MatchError(f"{case.case_id}: invalid rounds in arm {review.arm}")
         reviewer = _identity(review.reviewer)
         if reviewer == _identity(case.writer):
             raise MatchError(f"{case.case_id}: reviewer is the writer in arm {review.arm}")
@@ -193,6 +209,10 @@ def packets(manifest: Manifest, *, salt: str) -> tuple[dict, list[dict]]:
     return ledger, sorted(sent, key=lambda packet: packet["packet_id"])
 
 
+def _duplicate(ruling: object) -> bool:
+    return not isinstance(ruling, dict) or ruling.get("duplicate_of") is not None
+
+
 def _validate(ledger: dict, judgments: object) -> None:
     if not isinstance(judgments, list):
         raise MatchError("judgments must be a list")
@@ -225,6 +245,7 @@ def _validate(ledger: dict, judgments: object) -> None:
                 or ruling["rule"] not in JUDGMENT_RULES
                 or not isinstance(ruling["reproduction"], str)
                 or ruling["duplicate_of"] not in [None, *(other for other in rulings if other != finding_id)]
+                or (ruling["duplicate_of"] is not None and _duplicate(rulings[ruling["duplicate_of"]]))
             ):
                 raise MatchError(f"{packet_id}: invalid finding {finding_id}")
 
@@ -284,3 +305,55 @@ def score(manifest: Manifest, locked_payload: bytes, locked_digest: str) -> dict
         "rows": rows,
         "unjudged": sorted(unjudged),
     }
+
+
+def quality(manifest: Manifest, locked_payload: bytes, locked_digest: str) -> dict[str, dict[str, int]]:
+    """Return per-arm defect measures, counting each parent once from its first judged case by case id."""
+    scored = score(manifest, locked_payload, locked_digest)
+    rows_by_case: dict[str, list[dict]] = {}
+    for row in scored["rows"]:
+        rows_by_case.setdefault(row["case_id"], []).append(row)
+    measures: dict[str, dict[str, int]] = {}
+    decided: set[tuple[str, str]] = set()
+    reviewed: set[tuple[str, str]] = set()
+    for case in _cases(manifest):
+        parent = case["work"]["parent"]
+        for arm in case["arms"]:
+            reviewed.add((arm["arm"], parent))
+            measures.setdefault(arm["arm"], dict.fromkeys(QUALITY_MEASURES, 0))
+        if case["case_id"] in scored["unjudged"]:
+            continue
+        rows = {(row["arm"], row["finding_index"]): row for row in rows_by_case.get(case["case_id"], [])}
+        raised: dict[str, set[tuple[str, int]]] = {}
+        for key, row in rows.items():
+            original = row["duplicate_of"]
+            source = key if original is None else (original["arm"], original["finding_index"])
+            raised.setdefault(row["arm"], set()).add(source)
+        blockers = {
+            key
+            for key, row in rows.items()
+            if row["duplicate_of"] is None and row["rule"] == MUST_BLOCK and row["reproduction"].strip()
+        }
+        for arm in case["arms"]:
+            name = arm["arm"]
+            if (name, parent) in decided:
+                continue
+            decided.add((name, parent))
+            own = raised.get(name, set())
+            blocks = _DECISIONS[arm["verdict"].casefold()] == BLOCK
+            if blockers:
+                outcome = "catches" if blocks and own & blockers else "material_misses"
+            elif blocks:
+                outcome = "false_blocks"
+            elif any(rows[key]["rule"] == MAY_DEFER for key in own):
+                outcome = "justified_deferrals"
+            else:
+                outcome = "clean_approvals"
+            measures[name][outcome] += 1
+            if outcome != "catches":
+                measures[name]["unnecessary_rounds"] += arm["rounds"] - 1
+    for name, parent in reviewed - decided:
+        measures[name]["unjudged"] += 1
+    for name, _ in reviewed:
+        measures[name]["parents"] += 1
+    return measures
