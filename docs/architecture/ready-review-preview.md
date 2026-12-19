@@ -1,0 +1,71 @@
+# Ready review preview
+
+Before a builder spends another review round, the
+[preview](../../scripts/ready_review_preview.py) reads one redacted JSON file
+and reports what still blocks the current head: an unresolved ready post and
+missing or unknown builder evidence. It then names the next supported
+action. It is a dry run that reads one file and writes only to stdout. It
+never posts, dispatches, retries or approves, and it changes no gate.
+
+```sh
+env -u ORCH_DB python3 scripts/ready_review_preview.py preview.json
+```
+
+## Input
+
+A version 1 object with exactly these fields:
+
+- `repo`, `ticket`, `head`: the ticket and the full head revision to preview.
+- `events`: redacted ready, dispatch, registration and review events in the
+  [ready registration](../../lib/eval_ready_registration.py) format. Events
+  for other tickets are read for validation and then ignored.
+- `intent`: an intent snapshot record (`lib.intent_snapshot.to_record`).
+- `declared`, `manifest`, `stored`, `now`: the inputs of the
+  [builder evidence check](../../lib/ready_evidence_check.py). `declared`
+  lists `id`, `requirement_id`, `kind`, `use` and `surface` per receipt.
+  `stored` maps object keys to sha256, or is null when the listing is
+  unavailable.
+
+Every string must already be redacted. Only full hex heads and digests are
+exempt. An unsupported version, a missing or extra field, an unknown event
+kind or phase, a malformed receipt declaration, JSON that does not parse, or
+unredacted text exits 2 with one
+`ready_review_preview: unsupported input: <reason>` line on stderr and
+prints nothing on stdout.
+
+## Output
+
+- `registration`: the latest ready at the head, with its status (`pending`,
+  `registered`, `rejected`, `late-registration`, or `no-ready`), the
+  dispatcher outcomes recorded for it (such as `ready-awaiting-registration`,
+  `queued-review` or `rejected-ready-at-base`) and the verdicts of this
+  head's reviews.
+- `evidence`: the evidence check result plus `complete`.
+- `gaps`: `registration-pending`, `ready-rejected`, `evidence-missing` and
+  `evidence-unknown` entries.
+- `guidance`: `action`, `post_ready` and a `next` sentence. The first
+  matching row wins.
+
+  | Head state | `action` | `post_ready` |
+  | --- | --- | --- |
+  | Latest ready awaits registration | `await-registration` | false |
+  | Latest ready registered | `await-review` | false |
+  | Latest ready rejected | `resolve-rejection` | false |
+  | Builder evidence missing | `attach-evidence` | false |
+  | Builder evidence unknown | `confirm-evidence` | false |
+  | Rejected, then registered | `post-ready` | true |
+  | No ready at this head | `post-ready` | true |
+
+  A pending ready is rechecked by the dispatcher on its own, so another post
+  at the same head adds nothing. A rejected post is handled and will not be
+  reconsidered, even if edited. Incomplete records never yield `post_ready`,
+  and guidance never proposes skipping a check.
+- `metrics`: candidate repeat reviews and unknowns for each eligible head,
+  with totals and per-head rates. An eligible head is a head of the ticket
+  with a ready post, plus the previewed head. A candidate repeat review is an
+  approval classified `candidate-duplicate`. Unknowns are the head's missing
+  telemetry from the registration summary, plus unknown evidence on the
+  previewed head.
+
+Complete evidence does not establish product correctness. Review and QA
+still decide.
