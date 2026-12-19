@@ -1,5 +1,3 @@
-"""Pin matched review cases: several reviewer arms on identical work, free of contamination."""
-
 from __future__ import annotations
 
 import hashlib
@@ -57,9 +55,9 @@ def _canonical(value: object) -> bytes:
 
 
 def pin(cases: Iterable[MatchedCase], reviews: Iterable[ArmReview], *, calibration_ids: Iterable[str]) -> Manifest:
-    """Raise MatchError unless every case has two or more clean arms on its exact work.
+    """Return a Manifest of cases that each have at least two clean arms on identical work.
 
-    `calibration_ids` holds calibration case ids and calibration parents alike.
+    Raises MatchError otherwise. `calibration_ids` may hold case ids or parents.
     """
     calibration = set(calibration_ids)
     by_id: dict[str, MatchedCase] = {}
