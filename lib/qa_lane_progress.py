@@ -725,6 +725,21 @@ HEARTBEAT_KEYS: frozenset[str] = frozenset({
 HEARTBEAT_COUNT_KEYS: frozenset[str] = frozenset(get_args(HeartbeatRead))
 HEARTBEAT_LAST_READ_KEYS: frozenset[str] = frozenset({"at", "outcome"})
 
+BuildRole = Literal["launch", "adopt", "observe", "close"]
+
+BUILD_KEYS: frozenset[str] = frozenset({
+    "schema",
+    "lane_id",
+    "run_id",
+    "attempt",
+    "runner",
+    "launched_by",
+    "observed_by",
+    "closed_by",
+})
+BUILD_MAX_BYTES = 256
+_REVISION = re.compile(r"[0-9a-f]{12}")
+
 
 def _bounded_count(value: object, low: int = 0) -> int:
     if type(value) is not int or not low <= value <= COUNT_CAP:
@@ -1112,6 +1127,79 @@ def _parse_heartbeat(raw: object, attempt: Attempt) -> HeartbeatRecord:
     )
 
 
+def factory_revision(value: object) -> str:
+    return value if type(value) is str and _REVISION.fullmatch(value) else "unknown"
+
+
+def _revision_or_unknown(value: object) -> bool:
+    return value == "unknown" or factory_revision(value) == value
+
+
+@dataclass(frozen=True)
+class BuildAttribution:
+    attempt: Attempt
+    launched_by: str = "unknown"
+    observed_by: str | None = None
+    closed_by: str | None = None
+
+    def __post_init__(self) -> None:
+        if not _revision_or_unknown(self.launched_by):
+            raise ValueError("invalid launched_by revision")
+        for value in (self.observed_by, self.closed_by):
+            if value is not None and not _revision_or_unknown(value):
+                raise ValueError("invalid build revision")
+
+
+def attribute_build(
+    record: BuildAttribution | None, attempt: Attempt, version: object, role: BuildRole,
+) -> BuildAttribution:
+    revision = factory_revision(version)
+    base = record if record is not None and record.attempt == attempt else BuildAttribution(attempt)
+    if role == "launch":
+        return BuildAttribution(attempt, launched_by=revision)
+    if role == "adopt":
+        return base
+    if role == "observe":
+        return replace(base, observed_by=revision)
+    if role == "close":
+        return replace(base, observed_by=revision, closed_by=revision)
+    raise ValueError(f"unknown build role: {role!r}")
+
+
+def _serialize_build(record: BuildAttribution) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "schema": 1,
+        "lane_id": record.attempt.lane_id,
+        "run_id": record.attempt.run_id,
+        "attempt": record.attempt.attempt,
+        "runner": record.attempt.runner,
+        "launched_by": record.launched_by,
+        "observed_by": record.observed_by,
+        "closed_by": record.closed_by,
+    }
+    if len(json.dumps(payload, sort_keys=True).encode("utf-8")) + 1 > BUILD_MAX_BYTES:
+        raise ValueError("build record exceeds byte bound")
+    return payload
+
+
+def _parse_build(raw: object, attempt: Attempt) -> BuildAttribution:
+    if not isinstance(raw, dict) or set(raw) != BUILD_KEYS:
+        raise ValueError("build keys do not match allowlist")
+    if type(raw["schema"]) is not int or raw["schema"] != 1:
+        raise ValueError("unsupported build schema")
+    if (
+        raw["lane_id"] != attempt.lane_id
+        or raw["run_id"] != attempt.run_id
+        or type(raw["attempt"]) is not int
+        or raw["attempt"] != attempt.attempt
+        or raw["runner"] != attempt.runner
+    ):
+        raise ValueError("stored attempt does not match")
+    return BuildAttribution(
+        attempt, launched_by=raw["launched_by"], observed_by=raw["observed_by"], closed_by=raw["closed_by"],
+    )
+
+
 def _changed(disk: LaneProgress | None, updated: LaneProgress) -> bool:
     return (
         disk is None
@@ -1339,6 +1427,30 @@ class ProgressRecorder:
 
     def record_heartbeat_read(self, attempt: Attempt, now: float, outcome: HeartbeatRead) -> HeartbeatRecord:
         return self._save_heartbeat(fold_heartbeat_read(self.load_heartbeat(attempt), now, outcome))
+
+    def build_path(self, attempt: Attempt) -> Path:
+        return self.root / "build" / self.path_for(attempt).name
+
+    def load_build(self, attempt: Attempt) -> BuildAttribution | None:
+        try:
+            data = self.build_path(attempt).read_bytes()
+            if len(data) > BUILD_MAX_BYTES:
+                raise ValueError("build record exceeds byte bound")
+            return _parse_build(json.loads(data.decode("utf-8")), attempt)
+        except FileNotFoundError:
+            return None
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+            self._emit_log(
+                f"qa progress: ignoring invalid build record for {attempt.lane_id} attempt {attempt.attempt}"
+            )
+            return None
+
+    def attribute_build(self, attempt: Attempt, version: object, role: BuildRole) -> BuildAttribution:
+        disk = self.load_build(attempt)
+        updated = attribute_build(disk, attempt, version, role)
+        if updated != disk:
+            self._write(self.build_path(attempt), _serialize_build(updated))
+        return updated
 
     @staticmethod
     def _write(target: Path, record: dict[str, object]) -> Path:
