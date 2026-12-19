@@ -16,6 +16,7 @@ from typing import Literal
 from lib.followups import followup_marker
 from lib.initiative_acceptance import intent_revision
 from lib.initiative_requirements import Initiative, Outcome, ProofMethod
+from lib.project_identity import normalize_repo
 
 Status = Literal["deferred", "recheck-required"]
 _FINDING_ID = re.compile(r"f-[1-9][0-9]*")
@@ -37,6 +38,7 @@ class FindingSource:
 
     def __post_init__(self) -> None:
         _nonempty(repo=self.repo, verdict_comment_id=self.verdict_comment_id)
+        normalize_repo(self.repo)
         if type(self.pr) is not int or self.pr < 1:
             raise ValueError("pr must be a positive integer")
         if not _FINDING_ID.fullmatch(self.finding_id):
@@ -45,6 +47,10 @@ class FindingSource:
     @property
     def marker(self) -> str:
         return followup_marker(self.verdict_comment_id)
+
+    @property
+    def identity(self) -> tuple[str, int, str, str]:
+        return (normalize_repo(self.repo), self.pr, self.verdict_comment_id, self.finding_id)
 
 
 @dataclass(frozen=True)
@@ -62,8 +68,8 @@ class DeferredFinding:
         _nonempty(project_id=self.project_id, counterexample=self.counterexample)
 
     @property
-    def key(self) -> tuple[str, str, str, FindingSource]:
-        return (self.project_id, self.initiative_id, self.intent_revision, self.source)
+    def key(self) -> tuple:
+        return (self.project_id, self.initiative_id, self.intent_revision, self.source.identity)
 
 
 @dataclass(frozen=True)
@@ -82,8 +88,8 @@ class Exposure:
             raise ValueError(f"head {self.head!r} must be a full commit sha")
 
     @property
-    def key(self) -> tuple[str, str, str, FindingSource]:
-        return (self.project_id, self.initiative_id, self.intent_revision, self.source)
+    def key(self) -> tuple:
+        return (self.project_id, self.initiative_id, self.intent_revision, self.source.identity)
 
 
 @dataclass(frozen=True)

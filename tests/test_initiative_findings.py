@@ -95,6 +95,20 @@ def test_explicitly_linked_consuming_change_requires_recheck_on_assembled_head(i
     assert result.recheck_heads == (HEAD_B, HEAD_C)
 
 
+def test_link_matches_repository_spelling_case_insensitively(initiative):
+    issue_spelling = FindingSource("Acme/Tasks", 101, "900", "f-1")
+    found = finding(initiative, source=issue_spelling)
+    linked = exposure(initiative, "e-1", "issue-202", HEAD_B)
+
+    (result,) = assess(initiative, PROJECT, [found], [linked])
+
+    assert result.status == "recheck-required"
+    assert result.recheck_heads == (HEAD_B,)
+    assert result.to_record()["source"]["repo"] == "Acme/Tasks"
+    with pytest.raises(ValueError, match="duplicate"):
+        assess(initiative, PROJECT, [found, finding(initiative)], [])
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -138,6 +152,7 @@ def test_same_finding_bound_twice_is_rejected(initiative):
     "args",
     [
         ("", 101, "900", "f-1"),
+        ("acme", 101, "900", "f-1"),
         ("acme/tasks", 0, "900", "f-1"),
         ("acme/tasks", 101, " ", "f-1"),
         ("acme/tasks", 101, "900", "f-0"),
