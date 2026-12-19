@@ -560,7 +560,40 @@ def test_a_reset_queue_timeout_keeps_the_original_enqueue(tmp_path: Path) -> Non
     assert item.queue.wait_seconds is None
 
 
-QUEUE_WAIT_DOC = Path(__file__).resolve().parent.parent / "docs/architecture/queue-wait.md"
+def test_a_queue_release_keeps_the_clock_and_loses_the_first_pickup(tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    now = [100.0]
+    queue = SQLiteJobQueue(path, clock=lambda: now[0])
+    with queue.connect() as connection:
+        _ensure_job_events(connection)
+    pool = DevicePool(queue, MachinesConfig(devices=(_device("box"),)))
+    job = queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="9",
+            action="review",
+            recipient="codex",
+            source_comment_id="go",
+            timeout_seconds=5400,
+        ),
+        dedupe_key="release",
+    )
+    now[0] = 150.0
+    pool.claim("codex")
+    now[0] = 180.0
+    queue.release(job.id, owner="codex")
+    now[0] = 220.0
+    pool.claim("codex")
+
+    [item] = trace.attempts(path, "owner/repo", "9")
+
+    with queue.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM job_events").fetchone()[0] == 0
+    assert (item.queue.enqueued_at, item.queue.picked_up_at) == (100.0, 220.0)
+    assert item.queue.wait_seconds == 120.0
+
+
+QUEUE_WAIT_DOC =Path(__file__).resolve().parent.parent / "docs/architecture/queue-wait.md"
 
 
 def _queue_wait_scenario(rig, scenario: str) -> SQLiteJobQueue:

@@ -98,14 +98,14 @@ The `queue` object holds only harness names, category tokens, store timestamps, 
 
 ## Facts trace cannot recover
 
-Nothing in the store records these facts, so trace cannot show them for an earlier wait:
+Trace cannot show these facts for an earlier wait. Most were never stored. Facts 6 and 9 are the exception: the store keeps the raw data for a while, and trace leaves it out on purpose because it names an account or a device, or holds provider text.
 
 1. **A wait from before decisions were recorded, or one no reconcile observed.** Both read `none-observed`. In the example, a legacy reroute looks the same as an immediate one.
 2. **Observation times between the first change and the newest one.** An unchanged wait updates the single `queue-decision-last` row in place, so the reconciles in between leave no times.
 3. **Distinct waits after the first eight changes** (`QUEUE_DECISION_CHANGES`). Only the newest survives, in `queue-decision-last`.
 4. **A decision whose write failed.** Only `queue-decision unavailable: <ExceptionType>` remains.
 5. **Per-account, per-device and headroom values behind a category.** These were never stored, and a capacity check run now cannot explain an earlier wait.
-6. **A pickup after the live device slot is released, or a claim outside the device pool.** Trace reads only the live slot, so `picked_up_at` and `wait_seconds` are `null`.
-7. **Time to pickup after a requeue or a release before pickup.** `enqueued_at` is kept, but `wait_seconds` is `null`.
+6. **A pickup after the live device slot is released, or a claim outside the device pool.** Trace reads only the live slot, so `picked_up_at` and `wait_seconds` are `null`. `account_placements` keeps the account, device and `placed_at` until a later pool claim prunes it after the balance window (`BALANCE_WINDOW_SECONDS`, six hours). Trace does not read that row because it names the account and the device.
+7. **Time to pickup after a requeue or a release before pickup.** A requeue or poller release writes a `requeued-*` or `released-*` event. Trace then keeps `enqueued_at` but shows `wait_seconds` as `null`. `SQLiteJobQueue.release` writes no event and keeps the job's queue-wait clock. Trace shows the latest pickup, and `wait_seconds` runs from `enqueued_at` through the released claim. The earlier pickup leaves no record.
 8. **The origin of a broken, garbled or looping `failover_of` chain.** `origin_row` and `enqueued_at` are `null`.
-9. **The original text of a detail outside the grammar.** It reads `unknown` on purpose.
+9. **The original text of a detail outside the grammar.** It stays in `job_events.detail`, but trace shows `unknown`, so a raw provider message or credential never reaches its output.
