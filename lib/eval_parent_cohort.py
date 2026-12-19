@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+import sys
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal, NoReturn, get_args
@@ -11,8 +14,10 @@ Route = Literal["direct", "factory"]
 ROUTES: tuple[Route, ...] = ("direct", "factory")
 COHORT_SIZE = 20
 HORIZON = timedelta(hours=168)
-Kind = Literal["started", "merged", "abandoned", "audit"]
+Kind = Literal["started", "merged", "abandoned", "audit", "claim", "spend"]
 AuditResult = Literal["verified", "contradicted"]
+Severity = Literal["critical", "major", "minor"]
+SEVERITY_ORDER: tuple[Severity, ...] = ("critical", "major", "minor")
 State = Literal["immature", "verified", "contradicted", "unknown", "unfinished", "abandoned"]
 UNIT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 OVERPRECISE = re.compile(r"[.,]\d{7,}")
@@ -65,6 +70,9 @@ class Observation:
     pr: str | None = None
     report: str | None = None
     result: AuditResult | None = None
+    material: bool | None = None
+    severity: Severity | None = None
+    cost_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +96,35 @@ class Scoring:
     @property
     def reconciled(self) -> bool:
         return sum(self.counts.values()) == self.denominator == len(self.parents)
+
+
+@dataclass(frozen=True)
+class Fraction:
+    numerator: int
+    denominator: int
+    rate: float | None
+
+
+@dataclass(frozen=True)
+class Spend:
+    observed: int
+    expected: int
+    missing: int
+    known_total: float | None
+    total: float | None
+    per_verified: float | None
+    status: Literal["measured", "unknown"]
+
+
+@dataclass(frozen=True)
+class CohortReport:
+    scoring: Scoring
+    verified_fraction: Fraction
+    claimed_pass_audit_coverage: Fraction
+    material_false_passes: tuple[tuple[str, str, Severity], ...]
+    expansion: Literal["paused", "clear"]
+    expansion_reasons: tuple[str, ...]
+    spend: Spend
 
 
 def _fail(reason: str) -> NoReturn:
@@ -231,7 +268,10 @@ def _optional_id(value, name: str) -> str | None:
 
 def _observation(raw, index: int, project: str, journeys: dict[str, str]) -> Observation:
     name = f"records[{index}]"
-    _fields(raw, name, {"parent", "journey", "project", "kind", "at"}, {"child", "pr", "report", "result"})
+    _fields(
+        raw, name, {"parent", "journey", "project", "kind", "at"},
+        {"child", "pr", "report", "result", "material", "severity", "cost_usd"},
+    )
     if raw["project"] != project:
         _fail(f"{name} is mixed-project")
     parent = _id(raw["parent"], f"{name}.parent")
@@ -245,13 +285,27 @@ def _observation(raw, index: int, project: str, journeys: dict[str, str]) -> Obs
         _fail(f"{name}.kind is invalid")
     report = _optional_id(raw.get("report"), f"{name}.report")
     result = raw.get("result")
+    if kind in ("audit", "spend") and report is None:
+        _fail(f"{name} {kind} lacks report")
     if kind == "audit":
-        if report is None:
-            _fail(f"{name} audit lacks report")
         if result not in get_args(AuditResult):
             _fail(f"{name} audit requires a verified or contradicted result")
-    elif result is not None:
+    elif "result" in raw:
         _fail(f"{name} has a result without an audit")
+    material = raw.get("material")
+    severity = raw.get("severity")
+    if result == "contradicted":
+        _flag(material, f"{name}.material")
+        if severity not in SEVERITY_ORDER:
+            _fail(f"{name}.severity is invalid")
+    elif "material" in raw or "severity" in raw:
+        _fail(f"{name} material and severity require a contradicted audit")
+    cost = raw.get("cost_usd")
+    if kind == "spend":
+        if type(cost) not in (int, float) or not 0 <= cost <= sys.float_info.max:
+            _fail(f"{name}.cost_usd must be a finite non-negative number")
+    elif "cost_usd" in raw:
+        _fail(f"{name} has cost_usd without spend")
     return Observation(
         parent=parent,
         journey=journey,
@@ -262,6 +316,9 @@ def _observation(raw, index: int, project: str, journeys: dict[str, str]) -> Obs
         pr=_optional_id(raw.get("pr"), f"{name}.pr"),
         report=report,
         result=result,
+        material=material,
+        severity=severity,
+        cost_usd=cost,
     )
 
 
@@ -301,8 +358,10 @@ def _mature_state(events: list[Observation]) -> State:
     return "unknown" if "merged" in kinds else "unfinished"
 
 
-def score(enrollment: Enrollment, observations: tuple[Observation, ...], as_of: str) -> Scoring:
-    cutoff = _instant(as_of, "as_of")
+_Window = tuple[IntakeRow, datetime, list[Observation], tuple[Observation, ...]]
+
+
+def _windows(enrollment: Enrollment, observations: tuple[Observation, ...], cutoff: datetime) -> Iterator[_Window]:
     by_parent: dict[tuple[str, str, str], list[tuple[datetime, Observation]]] = {
         (r.project, r.parent, r.journey): [] for r in enrollment.enrolled
     }
@@ -314,13 +373,18 @@ def score(enrollment: Enrollment, observations: tuple[Observation, ...], as_of: 
         if at <= cutoff:
             by_parent[key].append((at, event))
 
-    parents = []
-    counts = dict.fromkeys(get_args(State), 0)
     for row in enrollment.enrolled:
         deadline = _instant(row.created_at, "created_at") + HORIZON
         events = by_parent[row.project, row.parent, row.journey]
         primary = [event for at, event in events if at <= deadline]
         corrections = tuple(event for at, event in events if at > deadline)
+        yield row, deadline, primary, corrections
+
+
+def _score(windows: tuple[_Window, ...], cutoff: datetime) -> Scoring:
+    parents = []
+    counts = dict.fromkeys(get_args(State), 0)
+    for row, deadline, primary, corrections in windows:
         state: State = "immature" if cutoff < deadline else _mature_state(primary)
         counts[state] += 1
         parents.append(ParentScore(
@@ -332,4 +396,60 @@ def score(enrollment: Enrollment, observations: tuple[Observation, ...], as_of: 
             state=state,
             corrections=corrections,
         ))
-    return Scoring(_iso(cutoff), tuple(parents), counts, len(enrollment.enrolled))
+    return Scoring(_iso(cutoff), tuple(parents), counts, len(parents))
+
+
+def score(enrollment: Enrollment, observations: tuple[Observation, ...], as_of: str) -> Scoring:
+    cutoff = _instant(as_of, "as_of")
+    return _score(tuple(_windows(enrollment, observations, cutoff)), cutoff)
+
+
+def report(enrollment: Enrollment, observations: tuple[Observation, ...], as_of: str) -> CohortReport:
+    cutoff = _instant(as_of, "as_of")
+    windows = tuple(_windows(enrollment, observations, cutoff))
+    scoring = _score(windows, cutoff)
+    claimed = audited = observed = 0
+    costs = []
+    false_passes = []
+    reasons = []
+    for row, deadline, primary, _ in windows:
+        receipts = [event.cost_usd for event in primary if event.kind == "spend" and event.cost_usd is not None]
+        if receipts:
+            observed += 1
+            costs.extend(receipts)
+        if cutoff < deadline or not any(event.kind == "claim" for event in primary):
+            continue
+        claimed += 1
+        audits = [event for event in primary if event.kind == "audit"]
+        if not audits:
+            continue
+        audited += 1
+        misses = [a.severity for a in audits if a.result == "contradicted" and a.material and a.severity is not None]
+        if misses:
+            severity = min(misses, key=SEVERITY_ORDER.index)
+            false_passes.append((row.parent, row.journey, severity))
+            if severity == "critical":
+                reasons.append(f"Critical material false pass for parent {row.parent}, journey {row.journey}")
+
+    expected = scoring.denominator
+    verified = scoring.counts["verified"]
+    missing = expected - observed
+    known_total = round(math.fsum(costs), 6) if costs else None
+    total = None if missing else known_total
+    return CohortReport(
+        scoring=scoring,
+        verified_fraction=Fraction(verified, expected, verified / expected if expected else None),
+        claimed_pass_audit_coverage=Fraction(audited, claimed, audited / claimed if claimed else None),
+        material_false_passes=tuple(false_passes),
+        expansion="paused" if reasons else "clear",
+        expansion_reasons=tuple(reasons),
+        spend=Spend(
+            observed=observed,
+            expected=expected,
+            missing=missing,
+            known_total=known_total,
+            total=total,
+            per_verified=total / verified if total is not None and verified else None,
+            status="measured" if total is not None else "unknown",
+        ),
+    )
