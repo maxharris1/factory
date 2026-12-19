@@ -5,8 +5,9 @@ import json
 import os
 import sqlite3
 import sys
+from collections import Counter
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,7 +27,10 @@ from lib.qa_lane_diagnosis import parse_utc
 from lib.qa_mixed_policy import (
     EffectivePreview, ProviderReadiness, QaProfile, ReaderSupport, SavedQaMix, WorkerSupport, resolve_activation,
 )
-from lib.qa_runner_policy import QaRunnerDecision, assignment_unit, decide_qa_runner
+from lib.qa_runner_policy import (
+    MIXED_LANE_RUNNERS, MIXED_POLICY_SCHEME, ParsedAssignment, QaRunnerDecision, assignment_unit, decide_qa_runner,
+    parse_assignment_record,
+)
 from lib.qa_runners.claude_cloud import ProjectSetupFailure
 from lib.role_router import KNOWN_HARNESSES, ROUTING_PATH, RoutingConfig, load_routing_yml
 from lib.routing_settings import live_routing
@@ -292,11 +296,23 @@ def _queue(
     }
 
 
-def _recorded(
-    connection: sqlite3.Connection, job: SnapshotJob | None, decision: QaRunnerDecision | None,
-) -> dict | str | None:
-    if job is None or job.assignment is None:
-        return None
+@dataclass
+class _AuditTicket:
+    runner: str
+    job_id: str
+    state: str
+    conflicting: bool = False
+
+
+@dataclass
+class _AuditPolicy:
+    requested: tuple[tuple[str, int], ...]
+    tickets: dict[str, _AuditTicket] = field(default_factory=dict)
+
+
+def _observation(
+    connection: sqlite3.Connection, job: SnapshotJob | _AuditTicket, runners: tuple[str, ...],
+) -> dict | None:
     try:
         accepted = connection.execute(
             "SELECT runner FROM qa_lanes WHERE job_id = ? AND agent_id IS NOT NULL AND agent_id != '' "
@@ -304,8 +320,8 @@ def _recorded(
             (job.job_id,),
         ).fetchone()
         actual = accepted[0] if accepted else None
-        if actual is not None and actual not in QA_RUNNERS:
-            return "unreadable"
+        if actual is not None and actual not in runners:
+            return None
         reason = _last_move_reason(connection, job.job_id, actual) if actual and actual != job.runner else None
         if job.state == "running" or connection.execute(
             "SELECT 1 FROM qa_lanes WHERE job_id = ? AND state IN (?, ?)", (job.job_id, *OPEN),
@@ -324,17 +340,129 @@ def _recorded(
             unserved = event and event[0] == "qa-unserved" and _bounded_unserved(event[1])
             state = "unserved" if job.state == "queued" and unserved else "unreconciled"
     except (sqlite3.Error, TypeError, ValueError):
+        return None
+    return {"assigned": job.runner, "actual": actual, "reason": reason, "state": state}
+
+
+def _recorded(
+    connection: sqlite3.Connection, job: SnapshotJob | None, decision: QaRunnerDecision | None,
+) -> dict | str | None:
+    if job is None or job.assignment is None:
+        return None
+    observation = _observation(connection, job, QA_RUNNERS)
+    if observation is None:
         return "unreadable"
+    observation["same_policy"] = decision is not None and decision.assignment_id == job.assignment.assignment_id
+    return observation
+
+
+_AUDIT_RUNNERS = (*QA_RUNNERS, *MIXED_LANE_RUNNERS.values())
+_AUDIT_LIMIT = 5
+
+
+def _audit_summary(connection: sqlite3.Connection, label: str, policy: _AuditPolicy) -> dict:
+    total = len(policy.tickets)
+    assigned = Counter(ticket.runner for ticket in policy.tickets.values())
+    actual = Counter()
+    states = Counter()
+    moved = unreadable = 0
+    for ticket in policy.tickets.values():
+        observation = _observation(connection, ticket, _AUDIT_RUNNERS)
+        if observation is None:
+            unreadable += 1
+            continue
+        unreadable += ticket.conflicting
+        states[observation["state"]] += 1
+        runner = observation["actual"]
+        if runner is not None:
+            actual[runner] += 1
+            moved += runner != ticket.runner
+
+    def share(count: int) -> dict:
+        return {"count": count, "percent": round(100 * count / total)}
+
+    requested = dict(policy.requested)
+    providers = dict(MIXED_LANE_RUNNERS)
+    if actual[LOCAL_DOCKER_RUNNER]:
+        providers[LOCAL_DOCKER_RUNNER] = LOCAL_DOCKER_RUNNER
     return {
-        "assigned": job.runner, "actual": actual, "reason": reason, "state": state,
-        "same_policy": decision is not None and decision.assignment_id == job.assignment.assignment_id,
+        "label": label, "tickets": total, "moved": moved, "unserved": states["unserved"],
+        "unreconciled": states["unreconciled"], "unreadable": unreadable,
+        "not_observed": share(total - actual.total()),
+        "runners": [
+            {"provider": provider, "requested": requested.get(provider, 0),
+             "assigned": share(assigned[runner]), "actual": share(actual[runner])}
+            for provider, runner in providers.items()
+        ],
     }
+
+
+def _audit_assignment(raw: str | None) -> ParsedAssignment | None:
+    detail = job_detail.as_object(raw)
+    if detail is None:
+        raise ValueError("missing QA job detail")
+    spilled = detail.get(job_detail.MARKER, [])
+    if not isinstance(spilled, list) or "arm" in spilled:
+        raise ValueError("unknown QA arm")
+    if detail.get("arm", "primary") != "primary":
+        return None
+    if "assignment" in spilled or "runner" in spilled:
+        raise ValueError("incomplete QA job detail")
+    record = detail.get("assignment")
+    if not isinstance(record, dict):
+        return None
+    version = record.get("policy_version")
+    mixed_version = isinstance(version, str) and version.partition(":")[0] == MIXED_POLICY_SCHEME
+    if not mixed_version and record.get("scheme") != MIXED_POLICY_SCHEME:
+        return None
+    return parse_assignment_record(record)
+
+
+def _audit(connection: sqlite3.Connection, repo: str) -> dict:
+    policies: dict[str, _AuditPolicy] = {}
+    hidden: set[str] = set()
+    unreadable = 0
+    rows = connection.execute(
+        "SELECT id, state, detail FROM jobs WHERE action = 'qa' AND lower(repo) = ? ORDER BY created_at, rowid",
+        (repo.lower(),),
+    )
+    for job_id, state, raw in rows:
+        try:
+            parsed = _audit_assignment(raw)
+        except (TypeError, ValueError, RecursionError):
+            unreadable += 1
+            continue
+        if parsed is None:
+            continue
+        version = parsed.policy_version
+        if version not in policies:
+            if len(policies) == _AUDIT_LIMIT:
+                hidden.add(version)
+                continue
+            policies[version] = _AuditPolicy(parsed.requested)
+        policy = policies[version]
+        ticket = policy.tickets.get(parsed.unit)
+        if ticket is None:
+            policy.tickets[parsed.unit] = _AuditTicket(parsed.selected.runner, job_id, state)
+        else:
+            ticket.conflicting |= ticket.runner != parsed.selected.runner
+            ticket.job_id, ticket.state = job_id, state
+
+    summaries = []
+    labels = Counter()
+    for version, policy in policies.items():
+        label = " ".join(version.split(":")[1:3])
+        labels[label] += 1
+        if labels[label] > 1:
+            label += f" (policy {labels[label]})"
+        summaries.append(_audit_summary(connection, label, policy))
+    return {"policies": summaries, "more_policies": len(hidden), "unreadable": unreadable}
 
 
 def explain(
     qa: QaConfig | None, routing: RoutingConfig, connection: sqlite3.Connection, repo: str, tickets: list[str],
     policy_findings: tuple[str, ...] = (), *, as_of: float | None = None,
-    mix: MixActivationInputs | None = None,
+    mix: MixActivationInputs | None = None, audit: bool = False,
 ) -> dict:
     _, table = live_routing(connection, routing)
     requested = {entry.harness: round(entry.share * 100) for entry in table.qa if entry.harness in KNOWN_HARNESSES}
@@ -383,6 +511,8 @@ def explain(
         report["queue_note"] = (
             "runner-wide backoff (cause unknown) and this project's setup pause | fallback availability unknown"
         )
+    if audit:
+        report["audit"] = _audit(connection, repo)
     return report
 
 
@@ -435,6 +565,29 @@ def _mix_text(mix: dict) -> str:
     return f"{age} | {mix['status']}"
 
 
+def _audit_text(audit: dict) -> list[str]:
+    def share(value: dict) -> str:
+        return f"{value['count']} ({value['percent']}%)"
+
+    lines = []
+    for policy in audit["policies"]:
+        total = policy["tickets"]
+        lines.append(
+            f"Audit {policy['label']}: {total} ticket{'s' if total != 1 else ''} | moved {policy['moved']}"
+            f" | unserved {policy['unserved']} | unreconciled {policy['unreconciled']} | unreadable {policy['unreadable']}"
+        )
+        for row in policy["runners"]:
+            lines.append(
+                f"  {row['provider']}: requested {row['requested']}% | assigned {share(row['assigned'])}"
+                f" | actual {share(row['actual'])}"
+            )
+        lines.append(f"  not observed: actual {share(policy['not_observed'])}")
+    if audit["more_policies"]:
+        lines.append(f"Audit more policies: {audit['more_policies']}")
+    lines.append(f"Audit unreadable QA jobs: {audit['unreadable']}")
+    return lines
+
+
 def _text(report: dict) -> str:
     requested = report["requested"]
     shares = ", ".join(f"{name} {value}%" for name, value in requested["percent"].items())
@@ -461,6 +614,8 @@ def _text(report: dict) -> str:
             lines.append(f"Ticket {index} mix: {_mix_text(ticket['mix'])}")
         if "queue" in ticket:
             lines.append(f"Ticket {index} queue: {_queue_text(ticket['queue'])}")
+    if "audit" in report:
+        lines.extend(_audit_text(report["audit"]))
     return "\n".join(lines)
 
 
@@ -511,6 +666,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ticket", required=True, action="append", help="Repeat for up to 20 tickets")
     parser.add_argument("--as-of", help="Explain the snapshot queue at this UTC ISO-8601 cutoff")
     parser.add_argument("--mix-evidence", type=Path, metavar="FILE", help="Preview enabled qa.mix with offline JSON")
+    parser.add_argument("--audit", action="store_true", help="Audit mixed QA shares for all tickets in this repo")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
     if len(args.ticket) > 20:
@@ -546,7 +702,8 @@ def main(argv: list[str] | None = None) -> int:
         with closing(_snapshot(args.db)) as connection:
             connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
             report = explain(
-                factory.qa, routing, connection, args.repo, args.ticket, policy_findings, as_of=as_of, mix=mix,
+                factory.qa, routing, connection, args.repo, args.ticket, policy_findings,
+                as_of=as_of, mix=mix, audit=args.audit,
             )
     except SnapshotError as exc:
         parser.error(str(exc))

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -15,16 +16,19 @@ from pathlib import Path
 
 import pytest
 
-from lib import job_detail, routing_settings
+from lib import job_detail, qa_cloud, routing_settings
 from lib.factory_md import QaAllocation, QaConfig, load_factory_md
 from lib.handoff import parse_comment
 from lib.qa_cloud import CIRCUIT_BACKOFF_SECONDS
+from lib.qa_mixed_policy import EffectivePreview, SavedQaMix, preview_distribution
 from lib.qa_runners import claude_cloud
 from lib.qa_runners import LaunchFailed
 from lib.role_router import load_routing_yml
 from scripts.qa_routing_explain import _mix_preview, _read_mix_evidence, _text, explain, main
 from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, ready, scenarios, verdict
-from tests.test_dispatch_qa import CLAUDE_ONLY, CURSOR_ONLY_R2, MixSource, _fallback_lab, _publish, _set_allocation
+from tests.test_dispatch_qa import (
+    CLAUDE_ONLY, CURSOR_MIX, CURSOR_ONLY_R2, MIX, MixSource, _fallback_lab, _publish, _set_allocation,
+)
 from tests.test_qa_cloud import Lab, _audit, _enqueue_assigned, _ready_thread, _set_backoff, _setup_streak
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -536,7 +540,10 @@ DOC = ROOT / "docs/architecture/qa-routing-explain.md"
 
 
 def _fingerprint(folder: Path) -> dict[str, str]:
-    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(folder.iterdir())}
+    return {
+        str(path.relative_to(folder)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in folder.rglob("*") if path.is_file()
+    }
 
 
 def _strings(value: object) -> set[str]:
@@ -1018,3 +1025,165 @@ def test_activate_3_evidence_boundary(tmp_path: Path, capsys: pytest.CaptureFixt
         assert error.value.code == 2 and not result.out
         assert "cannot read mix evidence" in result.err
         assert PRIVATE not in result.err and evidence.name not in result.err
+
+
+AUDIT_MIX = replace(CURSOR_MIX, shares=(("claude-cloud", 40), ("cursor-cloud", 30), ("gemini-cloud", 30)))
+
+
+def _audit_preview(lab: Lab, ticket: str, mix: SavedQaMix = AUDIT_MIX, repo: str = REPO) -> EffectivePreview:
+    base = lab.run.thread.base
+    return _mix_preview(replace(base.factory.qa, mix=MIX), MixSource(mix)(base), repo, ticket)
+
+
+def _audit_job(
+    lab: Lab, ticket: str, actual: str | None = None, *, mix: SavedQaMix = AUDIT_MIX, attempt: int = 1,
+    head: str = HEAD_A, repo: str = REPO, event: tuple[str, dict] | None = None,
+) -> str:
+    preview = _audit_preview(lab, ticket, mix, repo)
+    assert preview.status == "mixed", preview.refusals
+    job = _enqueue_assigned(lab, ticket, preview.runner, attempt=attempt, head=head)
+    with lab.run.queue.connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET repo = ?, detail = json_set(detail, '$.assignment', json(?)), state = ? WHERE id = ?",
+            (repo, json.dumps(preview.assignment_record), "done" if actual else "queued", job),
+        )
+        if actual:
+            conn.execute(
+                "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, "
+                "base_commit, runner, agent_id, state, attempt, started_at) "
+                "SELECT ?, json_extract(detail, '$.run_id'), id, 0, 'head', 1, '[]', head, ?, ?, ?, 'reported', 1, "
+                "created_at FROM jobs WHERE id = ?", (f"lane-{job}", HEAD_A, actual, f"agent-{job}", job),
+            )
+        if event:
+            conn.execute(
+                "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at) "
+                "SELECT id, repo, ticket_id, action, recipient, ?, ?, created_at FROM jobs WHERE id = ?",
+                (event[0], json.dumps(event[1]), job),
+            )
+    return job
+
+
+def test_activate_3_audit_counts_each_ticket_once_against_actual_runners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    lab = Lab(tmp_path / "lab", gate="block", runners=("claude-cloud", "cursor-cloud"))
+    tickets = [str(n) for n in range(71101, 71107)]
+    candidate = _audit_preview(lab, tickets[0]).candidate
+    expected = preview_distribution(candidate, [(REPO, ticket) for ticket in tickets])
+    _audit_job(lab, "71101", "gemini-trial")
+    _audit_job(lab, "71102", "claude-cloud")
+    _audit_job(lab, "71102", "claude-cloud", attempt=2)
+    _audit_job(lab, "71102", "claude-cloud")
+    _audit_job(lab, "71102", "cursor-cloud", head=HEAD_B,
+               event=("qa-runner-moved", {"to": "cursor-cloud", "reason": "launch-usage-limit"}))
+    _audit_job(lab, "71103", "cursor-cloud")
+    _audit_job(lab, "71104", "claude-cloud")
+    _audit_job(lab, "71105", event=("qa-unserved", {"reason": "capacity"}))
+    _audit_job(lab, "71106")
+    _audit_job(lab, "71101", PRIVATE, mix=replace(AUDIT_MIX, version=2))
+    _audit_job(lab, "71107", "claude-cloud", repo=OTHER)
+    spilled = _audit_job(lab, "71108")
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    db = snapshot_with_mix(lab.run.queue.path, snapshot / "snapshot.db")
+    factory = snapshot / "factory.md"
+    factory.write_text(FACTORY)
+    forbidden = _forbidden(db, tmp_path) | set(tickets) | {REPO.upper(), OTHER, "71107", "71108"}
+    with closing(sqlite3.connect(db)) as conn, conn:
+        for job, raw in conn.execute("SELECT id, detail FROM jobs WHERE action = 'qa'"):
+            record = json.loads(raw)["assignment"]
+            forbidden.update((record["draw"], record["unit"], record["policy_version"].split(":")[-1]))
+            if job == spilled:
+                job_detail.write(snapshot, job, {"assignment": record})
+        conn.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps({"spilled": ["assignment"]}), spilled))
+    spill = snapshot / job_detail.DIRECTORY / f"{spilled}.json"
+    before = _fingerprint(snapshot)
+    os.utime(spill, (1, 1))
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("audit must use only inline snapshot data")
+
+    for fn in ("load", "load_row", "_spilled"):
+        monkeypatch.setattr(job_detail, fn, refuse)
+    monkeypatch.setattr(qa_cloud, "reconcile_assignments", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    argv = ["--factory-md", str(factory), "--db", str(db), "--repo", REPO.upper(), "--ticket", tickets[0], "--audit"]
+    outputs = []
+    for fmt in ("text", "json"):
+        assert main([*argv, "--format", fmt]) == 0
+        out, err = capsys.readouterr()
+        assert not err and len(out.encode()) <= 4096 and len(out.splitlines()) <= 80
+        assert not [value for value in forbidden if value in out]
+        outputs.append(out)
+    assert spill.stat().st_atime == 1
+    assert _fingerprint(snapshot) == before
+    audit = json.loads(outputs[1])["audit"]
+    first, second = audit["policies"]
+    assert audit["unreadable"] == 1 and audit["more_policies"] == 0
+    assert {r["provider"]: r["assigned"]["count"] for r in first["runners"]} == dict(expected.counts)
+    assert first == {
+        "label": "s1 r1", "tickets": 6, "moved": 1, "unserved": 1, "unreconciled": 1, "unreadable": 0,
+        "not_observed": {"count": 2, "percent": 33},
+        "runners": [
+            {"provider": "claude-cloud", "requested": 40, "assigned": {"count": 3, "percent": 50},
+             "actual": {"count": 1, "percent": 17}},
+            {"provider": "cursor-cloud", "requested": 30, "assigned": {"count": 2, "percent": 33},
+             "actual": {"count": 2, "percent": 33}},
+            {"provider": "gemini-cloud", "requested": 30, "assigned": {"count": 1, "percent": 17},
+             "actual": {"count": 1, "percent": 17}},
+        ],
+    }
+    assert second["tickets"] == second["unreadable"] == 1
+    assert second["not_observed"] == {"count": 1, "percent": 100}
+    assert outputs[0].endswith("""Audit s1 r1: 6 tickets | moved 1 | unserved 1 | unreconciled 1 | unreadable 0
+  claude-cloud: requested 40% | assigned 3 (50%) | actual 1 (17%)
+  cursor-cloud: requested 30% | assigned 2 (33%) | actual 2 (33%)
+  gemini-cloud: requested 30% | assigned 1 (17%) | actual 1 (17%)
+  not observed: actual 2 (33%)
+Audit s2 r1: 1 ticket | moved 0 | unserved 0 | unreconciled 0 | unreadable 1
+  claude-cloud: requested 40% | assigned 0 (0%) | actual 0 (0%)
+  cursor-cloud: requested 30% | assigned 1 (100%) | actual 0 (0%)
+  gemini-cloud: requested 30% | assigned 0 (0%) | actual 0 (0%)
+  not observed: actual 1 (100%)
+Audit unreadable QA jobs: 1
+""")
+
+
+def test_audit_separates_same_label_and_bounds_policy_history(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, gate="block", runners=("claude-cloud", "cursor-cloud"))
+    _audit_job(lab, "71102", "claude-cloud")
+    conflict = _audit_job(lab, "71102", "cursor-cloud")
+    _audit_job(lab, "71102", "cursor-cloud", mix=CURSOR_MIX)
+    for version in range(2, 6):
+        _audit_job(lab, "71102", mix=replace(AUDIT_MIX, version=version))
+    malformed = _audit_job(lab, "71103")
+    secondary = _audit_job(lab, "71104")
+    lab.enqueue(ticket="71105")
+    invalid = lab.enqueue(ticket="71106")
+    missing_version = _audit_job(lab, "71107")
+    db = snapshot_with_mix(lab.run.queue.path, tmp_path / "snapshot.db")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        cursor = _audit_preview(lab, "71103").assignment_record
+        conn.execute(
+            "UPDATE jobs SET detail = json_set(detail, '$.assignment.selected', json(?), "
+            "'$.assignment.profile', json(?)) WHERE id = ?",
+            (json.dumps(cursor["selected"]), json.dumps(cursor["profile"]), conflict),
+        )
+        conn.execute("UPDATE jobs SET detail = json_remove(detail, '$.assignment.draw') WHERE id = ?", (malformed,))
+        conn.execute("UPDATE jobs SET detail = json_set(detail, '$.arm', 'secondary') WHERE id = ?", (secondary,))
+        conn.execute("UPDATE jobs SET detail = '[]' WHERE id = ?", (invalid,))
+        conn.execute("UPDATE jobs SET detail = json_remove(detail, '$.assignment.policy_version') WHERE id = ?",
+                     (missing_version,))
+    factory = tmp_path / "factory.md"
+    factory.write_text(FACTORY)
+    result = cli(factory, db, "--audit", "--format", "json")
+    assert result.returncode == 0, result.stderr
+    audit = json.loads(result.stdout)["audit"]
+    assert audit["unreadable"] == 3 and audit["more_policies"] == 1
+    assert [p["label"] for p in audit["policies"]] == ["s1 r1", "s1 r1 (policy 2)", "s2 r1", "s3 r1", "s4 r1"]
+    first, second = audit["policies"][:2]
+    assert first["tickets"] == first["unreadable"] == first["moved"] == 1
+    assert first["runners"][0]["assigned"]["count"] == 1
+    assert second["runners"][1]["requested"] == 100
+    assert len(result.stdout.encode()) <= 4096

@@ -40,7 +40,11 @@ the project policy. Supply a JSON object with `saved_mix`, `readiness`, `readers
 The preview shows the selected runner and profile or the refusal codes and
 current policy. Only new tickets can take a fresh assignment. If the snapshot
 cannot establish prior dispatch, the explainer marks that status unreadable.
-Without the file, the explainer shows the project policy alone.
+Without the file, the explainer skips the preview.
+
+Use [`--audit`](../docs/architecture/qa-routing-explain.md#audit-observed-mixed-shares)
+to compare recorded mixed assignments with actual runners across the repository,
+counting each ticket once per policy even after rollback.
 
 For a queued retry, [pass the snapshot's UTC cutoff](../docs/architecture/qa-routing-explain.md#check-a-queued-retry)
 with `--as-of`. The [claim tests](../tests/test_qa_routing_explain.py) distinguish
