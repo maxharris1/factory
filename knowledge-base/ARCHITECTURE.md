@@ -152,6 +152,8 @@ heads of one ticket as a single observation. Dispatch still uses the project con
 When a review fails over to another harness, `orch trace --json` shows what the
 dispatcher recorded while the review waited. [The queue-wait page](../docs/architecture/queue-wait.md)
 has redacted legacy, queued and rerouted examples and lists the facts that trace cannot recover.
+When ticket processing moves a queued job to another harness in place, the job's `moves` name the
+two harnesses and whether a routing exclusion or a quota or account hold moved it.
 [Its tests](../tests/test_trace.py) check that the examples match real trace output and that the
 `queue` object holds no ids, machine details or raw provider text.
 

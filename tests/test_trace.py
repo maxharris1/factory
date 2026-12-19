@@ -6,13 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from lib import cli, trace
+from lib import account_doctor, cli, trace, usage_readings
 from lib.device_pool import DevicePool
 from lib.job_state import RUN_EXITED, requeue_usage_limited
 from lib.machines_yml import Device, MachinesConfig
 from lib.placed_run import PlacedRun
 from lib.queue import PRE_READY_FAILED, JobRequest, SQLiteJobQueue, _ensure_job_events
 from tests import test_dispatcher
+from tests import test_routing_review_off as routing
 from tests.test_dispatch_failover import (  # noqa: F401 - rig and review_actions are fixtures
     REVIEW_POOL,
     cancellations,
@@ -638,6 +639,9 @@ def test_queue_wait_examples_match_the_doc(
     assert shown == json.loads(example)[scenario]
 
 
+FORGED_MOVE = "retargeted queued review from codex to cursor reason=Rate limit hit for org-SENTINEL token=sk-SENTINEL"
+
+
 def test_queue_wait_output_holds_no_identifiers_or_raw_text(
     rig, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -658,6 +662,7 @@ def test_queue_wait_output_holds_no_identifiers_or_raw_text(
         for job_id, event, detail, at in (
             (original.id, RUN_EXITED, "exit 1 on sentinel-host: SENTINEL-PROVIDER-MESSAGE", 112.0),
             (original.id, "queue-decision-last", forged, 115.0),
+            (original.id, "rerouted", FORGED_MOVE, 116.0),
         ):
             connection.execute(
                 "INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event,"
@@ -665,14 +670,93 @@ def test_queue_wait_output_holds_no_identifiers_or_raw_text(
                 (job_id, event, detail, at),
             )
 
+    with queue.connect() as connection:
+        usage_readings.store(
+            connection, harness="codex", bot="sentinel-bot", device="sentinel-device", job_id=original.id,
+            readings=[usage_readings.Reading("five_hour", 0.123456, 4242, 116.0)],
+        )
+        account_doctor.hold(
+            connection, "sentinel-account", "codex", "runtime", account_doctor.NOT_LOGGED_IN, 116.0
+        )
+
     rows = _trace_json(queue, capsys)
     shown = json.dumps([row["queue"] for row in rows])
 
     assert json.loads(successor.request.detail)["failover_of"] == original.id
     for secret in (
-        original.id, successor.id, "sentinel", "SENTINEL", "sk-", "org-", "Rate limit",
+        original.id, successor.id, "sentinel", "SENTINEL", "sk-", "org-", "Rate limit", "123456", "4242",
     ):
         assert secret not in shown
     for row in rows:
         assert (row["queue"]["first_wait"], row["queue"]["first_wait_at"]) == (WAIT, 100.0)
         assert (row["queue"]["last_wait"], row["queue"]["last_wait_at"]) == ("unknown", 115.0)
+        assert row["queue"]["moves"] == [
+            {"at": 116.0, "moved_from": None, "moved_to": None, "reason": "unknown"}
+        ]
+
+
+@pytest.mark.parametrize("path", ["in-place", "legacy", "failover"])
+def test_in_place_move_keeps_queue_age_and_reviewer_chronology(
+    tmp_path: Path, monkeypatch, path: str
+) -> None:
+    dispatcher, queue, now, config = routing._rig(tmp_path, monkeypatch)
+    before_cursor = {
+        "shares": {
+            harness: block for harness, block in routing.CODEX_THEN_CURSOR["shares"].items() if harness != "cursor"
+        },
+        "pools": {"review": routing._pool("codex", "claude", "gemini")},
+    }
+    v1 = routing._save_settings(queue, config, before_cursor, now=now[0])
+    headroom(queue, "gemini", 0.99, now[0])
+    go = test_dispatcher.comment("go-1", routing._go(), author="grok-login", created_at=1)
+    dispatcher.process(test_dispatcher.ticket(go, factory_config=routing.ROUTED))
+    build = queue.claim("claude")
+    queue.finish(build.id, owner="claude", handoff_comment_id="ready-1")
+    t = routing._ready_ticket()
+    dispatcher.process(t)
+    [review] = [job for job in jobs(queue) if job.request.action == "review"]
+    lane_limited(queue, "codex", now[0])
+    for _ in range(2):
+        dispatcher.reconcile_jobs()
+        now[0] += 10
+    now[0] = 120.0
+    routing._save_settings(queue, config, routing.CODEX_THEN_CURSOR, now=now[0], expect=v1)
+    if path == "failover":
+        dispatcher.reconcile_jobs()
+    else:
+        dispatcher.process(t)
+    if path == "legacy":
+        with queue.connect() as connection:
+            connection.execute(
+                "UPDATE job_events SET detail = 'retargeted queued review from codex to cursor'"
+                " WHERE event = 'rerouted'"
+            )
+    now[0] = 125.0
+    placed, _ = DevicePool(queue, dispatcher.devices.config).claim("cursor")
+
+    rows = trace.attempts(queue.path, "owner/repo", "42")
+    reviews = [item for item in rows if item.action == "review"]
+    found = reviews[-1].queue
+    origin = next(item for item in reviews if item.job_id == review.id)
+    assert origin.created_at == found.enqueued_at == 100.0
+    assert (found.first_wait_at, found.last_wait_at) == (100.0, 110.0)
+    assert found.first_wait == found.last_wait == (
+        "wait source=quota-or-account-limit claude=writer-independence gemini=quota-or-account-limit"
+    )
+    assert (found.picked_up_at, found.wait_seconds) == (125.0, 25.0)
+    assert (found.disposition, found.successor_row) == ("running", None)
+    if path == "failover":
+        assert [item.recipient for item in reviews] == ["codex", "cursor"]
+        assert cancellations(queue) == [(review.id, "rerouted-exhausted-harness")]
+        assert origin.queue.disposition == "rerouted"
+        assert origin.queue.successor_row == rows.index(reviews[-1])
+        assert origin.queue.moves == found.moves == ()
+        return
+    assert [(item.job_id, item.recipient, item.attempt, item.state) for item in reviews] == [
+        (review.id, "cursor", 1, "running")
+    ]
+    assert placed.id == review.id
+    assert cancellations(queue) == []
+    assert "retry_of" not in json.loads(placed.request.detail)
+    reason = "unknown" if path == "legacy" else "quota-or-account-limit"
+    assert found.moves == (trace.Move(120.0, "codex", "cursor", reason),)

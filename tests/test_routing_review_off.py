@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import account_doctor, routing_settings
+from lib import account_doctor, routing_settings, trace
 from lib.dispatch.helpers import _router_picks
 from lib.factory_md import FactoryRouting
 from lib.machines_yml import Device, MachinesConfig
 from lib.queue import JobRequest, _job
 from lib.role_router import Candidate, RoutingConfig, central_routing
+from tests.test_dispatch_failover import headroom, lane_limited
 from tests.test_dispatcher import CIResult, TRUSTED_LOGINS, FakeSource, comment, factory, setup, ticket
 from tests.test_routing_sampling import _CODEX_BUILDS, _outside, _override, _ready_comment
 
@@ -877,3 +878,158 @@ def test_queued_build_reroutes_off_builder_removed_from_build_pool(tmp_path: Pat
 
     assert queue.claim("cursor") is None
     assert (build.id, "rerouted-disabled-harness") in _cancellations(queue)
+
+
+CODEX_THEN_CURSOR = {
+    "shares": _override(
+        claude={"build": 100, "review": 0},
+        codex={"review": 60},
+        gemini={"review": 40},
+        cursor={"review": 0},
+    ),
+    "pools": {"review": _pool("codex", "claude", "gemini") + _pool("cursor")},
+}
+CODEX_SHARE_REMOVED = {
+    "shares": _override(claude={"build": 100, "review": 0}, gemini={"review": 100}, cursor={"review": 0}),
+    "pools": {"review": _pool("claude", "gemini") + _pool("cursor")},
+}
+
+
+def _queued_codex_review(tmp_path: Path, monkeypatch):
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    v1 = _save_settings(queue, config, CODEX_THEN_CURSOR, now=now[0])
+    headroom(queue, "gemini", 0.99, now[0])
+    dispatcher.process(ticket(comment("go-1", _go(), author="grok-login", created_at=1), factory_config=ROUTED))
+    build = queue.claim("claude")
+    assert build is not None
+    queue.finish(build.id, owner="claude", handoff_comment_id="ready-1")
+    t = _ready_ticket()
+    dispatcher.process(t)
+    [review] = [job for job in _jobs(queue) if job.request.action == "review"]
+    assert (review.state, review.request.recipient) == ("queued", "codex")
+    return dispatcher, queue, now, config, t, review, v1
+
+
+def _hold_codex(queue, config, now, history: str, v1: int) -> None:
+    if history == "quota":
+        lane_limited(queue, "codex", now[0])
+    elif history == "share-removed":
+        _save_settings(queue, config, CODEX_SHARE_REMOVED, now=now[0] + 1, expect=v1)
+
+
+def _snapshot(queue):
+    with queue.connect() as connection:
+        return [
+            [tuple(row) for row in connection.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+            for table in ("jobs", "job_events")
+        ]
+
+
+@pytest.mark.parametrize(
+    ("history", "reason"),
+    [("quota", "quota-or-account-limit"), ("share-removed", "routing-exclusion"), ("healthy", None)],
+)
+def test_in_place_review_move_records_why_codex_left(
+    tmp_path: Path, monkeypatch, history: str, reason: str | None
+) -> None:
+    dispatcher, queue, now, config, t, review, v1 = _queued_codex_review(tmp_path, monkeypatch)
+    _hold_codex(queue, config, now, history, v1)
+    moved_at = queue.now()
+
+    dispatcher.process(t)
+
+    [after] = [job for job in _jobs(queue) if job.request.action == "review"]
+    assert _cancellations(queue) == []
+    reroutes = _events(queue, "rerouted")
+    now[0] += 600
+    for harness in ("gemini", "codex"):
+        headroom(queue, harness, 0.10, now[0])
+    [traced] = [item for item in trace.attempts(queue.path, "owner/repo", "42") if item.job_id == review.id]
+    if reason is None:
+        assert (after.id, after.state, after.request.recipient) == (review.id, "queued", "codex")
+        assert reroutes == []
+        assert traced.queue.moves == ()
+        return
+    assert (after.id, after.state, after.request.recipient) == (review.id, "queued", "cursor")
+    assert reroutes == [(review.id, f"retargeted queued review from codex to cursor reason={reason}")]
+    assert traced.queue.moves == (trace.Move(moved_at, "codex", "cursor", reason),)
+
+
+def _count_retarget_guard_reads(dispatcher, monkeypatch) -> list[str]:
+    reads: list[str] = []
+    guards = dispatcher._guards
+
+    def counted(ticket):
+        reader = guards(ticket)
+        if reader is None or sys._getframe(1).f_code.co_name != "_retarget_off_queued_jobs":
+            return reader
+
+        def read(harness):
+            reads.append(harness)
+            return reader(harness)
+
+        return read
+
+    monkeypatch.setattr(dispatcher, "_guards", counted)
+    return reads
+
+
+@pytest.mark.parametrize("history", ["quota", "share-removed"])
+def test_in_place_move_parity_controls(tmp_path: Path, monkeypatch, history: str) -> None:
+    dispatcher, queue, now, config, t, review, v1 = _queued_codex_review(tmp_path, monkeypatch)
+    _hold_codex(queue, config, now, history, v1)
+    reads = _count_retarget_guard_reads(dispatcher, monkeypatch)
+    dispatcher.process(t)
+    assert _live_reviews(queue) == [("queued", "cursor")]
+    assert ("codex" in reads) == (history == "quota")
+    moved = _snapshot(queue)
+    reads.clear()
+
+    for _ in range(3):
+        dispatcher.process(t)
+
+    assert _snapshot(queue) == moved
+    assert reads == []
+
+
+@pytest.mark.parametrize("history", ["quota", "share-removed"])
+def test_in_place_move_loses_a_competing_claim(tmp_path: Path, monkeypatch, history: str) -> None:
+    dispatcher, queue, now, config, t, review, v1 = _queued_codex_review(tmp_path, monkeypatch)
+    _hold_codex(queue, config, now, history, v1)
+    placement = dispatcher._placement_config
+    claimed = []
+
+    def racing():
+        if not claimed and sys._getframe(1).f_code.co_name == "_retarget_off_queued_jobs":
+            claimed.append(queue.claim("codex"))
+        return placement()
+
+    monkeypatch.setattr(dispatcher, "_placement_config", racing)
+    dispatcher.process(t)
+
+    assert claimed[0] is not None and claimed[0].id == review.id
+    assert _live_reviews(queue) == [("running", "codex")]
+    assert _events(queue, "rerouted") == []
+    [traced] = [item for item in trace.attempts(queue.path, "owner/repo", "42") if item.job_id == review.id]
+    assert traced.queue.moves == ()
+
+
+@pytest.mark.parametrize("history", ["quota", "share-removed"])
+def test_in_place_move_without_diagnostics(tmp_path: Path, monkeypatch, history: str) -> None:
+    dispatcher, queue, now, config, t, review, v1 = _queued_codex_review(tmp_path, monkeypatch)
+    _hold_codex(queue, config, now, history, v1)
+    dispatcher.devices.config = None
+    assert dispatcher._guards(t) is None
+
+    dispatcher.process(t)
+
+    [after] = [job for job in _jobs(queue) if job.request.action == "review"]
+    assert (after.id, after.state) == (review.id, "queued")
+    if history == "quota":
+        assert after.request.recipient == "codex"
+        assert _events(queue, "rerouted") == []
+    else:
+        assert after.request.recipient != "codex"
+        assert _events(queue, "rerouted") == [
+            (review.id, f"retargeted queued review from codex to {after.request.recipient} reason=routing-exclusion")
+        ]
