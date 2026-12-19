@@ -3,13 +3,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
-from typing import Literal, NoReturn
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Literal, NoReturn, get_args
 
 Route = Literal["direct", "factory"]
 ROUTES: tuple[Route, ...] = ("direct", "factory")
 COHORT_SIZE = 20
+HORIZON = timedelta(hours=168)
+Kind = Literal["started", "merged", "abandoned", "audit"]
+AuditResult = Literal["verified", "contradicted"]
+State = Literal["immature", "verified", "contradicted", "unknown", "unfinished", "abandoned"]
 UNIT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 OVERPRECISE = re.compile(r"[.,]\d{7,}")
 ROW_FIELDS = {"parent", "journey", "project", "created_at", "route", "original", "user_facing", "challenge"}
@@ -48,6 +52,42 @@ class Enrollment:
     routes: dict[str, int]
     shortfall: int
     register_digest: str
+
+
+@dataclass(frozen=True)
+class Observation:
+    parent: str
+    journey: str
+    project: str
+    kind: Kind
+    at: str
+    child: str | None = None
+    pr: str | None = None
+    report: str | None = None
+    result: AuditResult | None = None
+
+
+@dataclass(frozen=True)
+class ParentScore:
+    parent: str
+    journey: str
+    route: Route
+    created_at: str
+    deadline: str
+    state: State
+    corrections: tuple[Observation, ...]
+
+
+@dataclass(frozen=True)
+class Scoring:
+    as_of: str
+    parents: tuple[ParentScore, ...]
+    counts: dict[State, int]
+    denominator: int
+
+    @property
+    def reconciled(self) -> bool:
+        return sum(self.counts.values()) == self.denominator == len(self.parents)
 
 
 def _fail(reason: str) -> NoReturn:
@@ -183,3 +223,113 @@ def enroll(register: Register) -> Enrollment:
         shortfall=COHORT_SIZE - len(enrolled),
         register_digest=register_digest(register),
     )
+
+
+def _optional_id(value, name: str) -> str | None:
+    return None if value is None else _id(value, name)
+
+
+def _observation(raw, index: int, project: str, journeys: dict[str, str]) -> Observation:
+    name = f"records[{index}]"
+    _fields(raw, name, {"parent", "journey", "project", "kind", "at"}, {"child", "pr", "report", "result"})
+    if raw["project"] != project:
+        _fail(f"{name} is mixed-project")
+    parent = _id(raw["parent"], f"{name}.parent")
+    journey = _id(raw["journey"], f"{name}.journey")
+    if parent not in journeys:
+        _fail(f"{name} names unregistered parent {parent}")
+    if journeys[parent] != journey:
+        _fail(f"{name} journey {journey} is not parent {parent}'s journey")
+    kind = raw["kind"]
+    if kind not in get_args(Kind):
+        _fail(f"{name}.kind is invalid")
+    report = _optional_id(raw.get("report"), f"{name}.report")
+    result = raw.get("result")
+    if kind == "audit":
+        if report is None:
+            _fail(f"{name} audit lacks report")
+        if result not in get_args(AuditResult):
+            _fail(f"{name} audit requires a verified or contradicted result")
+    elif result is not None:
+        _fail(f"{name} has a result without an audit")
+    return Observation(
+        parent=parent,
+        journey=journey,
+        project=project,
+        kind=kind,
+        at=_iso(_instant(raw["at"], f"{name}.at")),
+        child=_optional_id(raw.get("child"), f"{name}.child"),
+        pr=_optional_id(raw.get("pr"), f"{name}.pr"),
+        report=report,
+        result=result,
+    )
+
+
+def parse_observations(raw, register: Register) -> tuple[Observation, ...]:
+    _fields(raw, "observations", {"schema_version", "project", "records"})
+    if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
+        _fail("observations schema_version is not 1")
+    if raw["project"] != register.project:
+        _fail("observations are mixed-project")
+    if not isinstance(raw["records"], list):
+        _fail("observations.records is not a list")
+    journeys = {row.parent: row.journey for row in register.rows}
+    reports: dict[str, Observation] = {}
+    observations = []
+    for index, record in enumerate(raw["records"]):
+        event = _observation(record, index, register.project, journeys)
+        if event.report is not None:
+            content = replace(event, child=None, pr=None)
+            if event.report in reports:
+                if reports[event.report] != content:
+                    _fail(f"report {event.report} conflicts")
+                continue
+            reports[event.report] = content
+        observations.append(event)
+    return tuple(observations)
+
+
+def _mature_state(events: list[Observation]) -> State:
+    results = {event.result for event in events if event.kind == "audit"}
+    if "contradicted" in results:
+        return "contradicted"
+    if "verified" in results:
+        return "verified"
+    kinds = {event.kind for event in events}
+    if "abandoned" in kinds:
+        return "abandoned"
+    return "unknown" if "merged" in kinds else "unfinished"
+
+
+def score(enrollment: Enrollment, observations: tuple[Observation, ...], as_of: str) -> Scoring:
+    cutoff = _instant(as_of, "as_of")
+    by_parent: dict[tuple[str, str, str], list[tuple[datetime, Observation]]] = {
+        (r.project, r.parent, r.journey): [] for r in enrollment.enrolled
+    }
+    for event in observations:
+        key = (event.project, event.parent, event.journey)
+        if key not in by_parent:
+            continue
+        at = _instant(event.at, "at")
+        if at <= cutoff:
+            by_parent[key].append((at, event))
+
+    parents = []
+    counts = dict.fromkeys(get_args(State), 0)
+    for row in enrollment.enrolled:
+        deadline = _instant(row.created_at, "created_at") + HORIZON
+        events = by_parent[row.project, row.parent, row.journey]
+        primary = [event for at, event in events if at <= deadline]
+        corrections = tuple(event for at, event in events if at > deadline)
+        state: State = "immature" if cutoff < deadline else _mature_state(primary)
+        counts[state] += 1
+        parents.append(ParentScore(
+            parent=row.parent,
+            journey=row.journey,
+            route=row.route,
+            created_at=row.created_at,
+            deadline=_iso(deadline),
+            state=state,
+            corrections=corrections,
+        ))
+    return Scoring(_iso(cutoff), tuple(parents), counts, len(enrollment.enrolled))
