@@ -862,7 +862,7 @@ def _stop_proof(invocation: Invocation, **changes: object) -> dict[str, object]:
 @pytest.mark.parametrize(("change", "code"), [
     (lambda inv, other: None, "teardown-proof-missing"),
     (lambda inv, other: ["gemini-stop"], "teardown-proof-missing"),
-    (lambda inv, other: _stop_proof(inv, check="other"), "teardown-proof-stale"),
+    (lambda inv, other: _stop_proof(inv, check="other"), "teardown-proof-missing"),
     (lambda inv, other: _stop_proof(inv, schema_version=1), "teardown-proof-stale"),
     (lambda inv, other: _stop_proof(inv, runtime={**stop_runtime(), "digest": "sha256:0"}), "teardown-proof-stale"),
     (lambda inv, other: _stop_proof(inv, status="refused"), "teardown-proof-refused"),
@@ -879,6 +879,7 @@ def test_teardown_refusal_codes(trial_runner, change, code):
     invocation = create().invocation(_lane())
     other = build_invocation(replace(ws, origin=None), _lane())
     assert teardown_refusal(change(invocation, other), invocation) == code
+    assert teardown_refusal(change(other, invocation), other) == code
 
 
 def test_stop_proof_digests_match_the_stop_check(trial_runner, tmp_path):
@@ -892,8 +893,14 @@ def test_stop_proof_digests_match_the_stop_check(trial_runner, tmp_path):
         assert stop_profile(inv) == stop_check._profile(inv)
     assert stop_profile(invocation) != stop_profile(build_invocation(replace(ws, origin=None), _lane()))
     assert stop_runtime() == stop_check._runtime()
-    assert (gemini_trial._STOP_SCHEMA, gemini_trial._STOP_CASES, gemini_trial._STOP_ISOLATION) == (
-        stop_check.SCHEMA_VERSION, stop_check.CASES, stop_check.ISOLATION)
+    assert [stop_profile(inv)["digest"] for inv in (invocation, build_invocation(replace(ws, origin=None), _lane()))] == [
+        "sha256:e48742e5219e97cd4a00c84cda7f65677341849097df982a356a2351e879fc35",
+        "sha256:84782365d559879d9eefecceb05d085582a3de7f8b275698ebdf662fdc2e0b74",
+    ]
+    assert (
+        gemini_trial._STOP_SCHEMA, gemini_trial._STOP_CASES, gemini_trial._STOP_ISOLATION,
+        gemini_trial._STOP_UNOBSERVABLE,
+    ) == (stop_check.SCHEMA_VERSION, stop_check.CASES, stop_check.ISOLATION, stop_check.UNOBSERVABLE)
     with pytest.raises(ValueError, match="unsupported model"):
         runner.invocation(_lane(model="other"))
 

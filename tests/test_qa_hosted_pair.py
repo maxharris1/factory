@@ -15,11 +15,11 @@ from contextlib import suppress
 from dataclasses import asdict, fields as dataclass_fields, replace
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
-from lib import qa_fixture_db
+from lib import qa_fixture_db, qa_hosted_pair
 from lib.qa_browser_evidence import sanitize_report
 from lib.qa_capabilities import MEASURED, UNAVAILABLE
 from lib.qa_hosted_pair import (
@@ -1541,8 +1541,8 @@ def _ready_result(runner, lane):
     return {
         "check": "gemini-stop", "schema_version": stop_check.SCHEMA_VERSION, "status": "ready", "reason": None,
         "cases": dict.fromkeys(stop_check.CASES, "pass"), "descendants": dict.fromkeys(stop_check.CASES, "none"),
-        "profile": stop_check._profile(build_invocation(replace(runner.workspace, origin=None), lane)),
-        "runtime": stop_check._runtime(), "isolation": dict(stop_check.ISOLATION),
+        "profile": gemini_trial.stop_profile(build_invocation(runner.workspace, lane)),
+        "runtime": gemini_trial.stop_runtime(), "isolation": dict(stop_check.ISOLATION),
         "unobservable": list(stop_check.UNOBSERVABLE),
     }
 
@@ -1555,44 +1555,97 @@ def _nested(section, **fields):
     return lambda proof: _with(**{section: {**proof["result"][section], **fields}})(proof)
 
 
+def _result(edit):
+    return lambda proof: {**proof, "result": edit(proof["result"])}
+
+
+def _drop_result_key(key):
+    return _result(lambda result: {k: v for k, v in result.items() if k != key})
+
+
+def _no_app_profile(runner, lane):
+    return gemini_trial.stop_profile(build_invocation(replace(runner.workspace, origin=None), lane))
+
+
+def _at(now):
+    return lambda proof: (proof, now)
+
+
+DELAYED_CASES = {"lifecycle": "pass", "group-stop": "shutdown-unknown", "replay": "shutdown-unknown"}
+DELAYED_DESCENDANTS = {"lifecycle": "none", "group-stop": "exited-unreaped", "replay": "exited-unreaped"}
 NOW = 10_000.0
-TEARDOWN_CASES = [
-    ("none", lambda proof: None, "missing"),
-    ("empty", lambda proof: {}, "missing"),
-    ("extra-key", lambda proof: {**proof, "extra": 1}, "missing"),
-    ("bool-time", lambda proof: {**proof, "recorded_at": True}, "missing"),
-    ("nan-time", lambda proof: {**proof, "recorded_at": float("nan")}, "missing"),
-    ("wrong-check", _with(check="cursor-stop"), "missing"),
-    ("shutdown-unknown", _with(status="refused", reason="shutdown-unknown", cases={
-        **dict.fromkeys(stop_check.CASES, "pass"), "group-stop": "shutdown-unknown"}), "refused"),
-    ("case-not-pass", _nested("cases", replay="not-run"), "refused"),
-    ("isolation-unproven", _with(status="refused", reason="isolation-unproven",
-                                 isolation={**stop_check.ISOLATION, "network": "unproven"}), "refused"),
-    ("old", lambda proof: {**proof, "recorded_at": NOW - 3601}, "stale"),
-    ("future", lambda proof: {**proof, "recorded_at": NOW + 3600}, "stale"),
-    ("old-schema", _with(schema_version=1), "stale"),
-    ("runtime-digest", _nested("runtime", digest="sha256:" + "0" * 64), "mismatch"),
-    ("runtime-kernel", _nested("runtime", kernel="0.0.0"), "mismatch"),
-    ("profile-digest", _nested("profile", digest="sha256:" + "0" * 64), "mismatch"),
-    ("kill-grace", _nested("profile", kill_grace_seconds=99), "mismatch"),
-    ("origin-profile", "origin", "mismatch"),
-    ("fake-transport", "transport", "mismatch"),
-    ("lane-factory", "factory", "mismatch"),
+STOP_MATRIX = [
+    ("control", lambda proof: proof, None, None),
+    ("result-none", _result(lambda result: None), "missing", "missing"),
+    ("result-list", _result(lambda result: list(result)), "missing", "missing"),
+    ("result-empty", _result(lambda result: {}), "missing", "missing"),
+    ("result-mapping-proxy", _result(MappingProxyType), "missing", "missing"),
+    ("result-extra-key", _with(extra=1), "missing", "missing"),
+    *((f"drop-{key}", _drop_result_key(key), "missing", "missing") for key in (
+        "check", "schema_version", "status", "reason", "cases", "descendants", "profile", "runtime", "isolation",
+        "unobservable",
+    )),
+    ("wrong-check", _with(check="cursor-stop"), "missing", "missing"),
+    ("old-schema", _with(schema_version=1), "stale", "stale"),
+    ("float-schema", _with(schema_version=2.0), "stale", "stale"),
+    ("bool-schema", _with(schema_version=True), "stale", "stale"),
+    ("str-schema", _with(schema_version="2"), "stale", "stale"),
+    ("runtime-digest", _nested("runtime", digest="sha256:" + "0" * 64), "stale", "mismatch"),
+    ("runtime-kernel", _nested("runtime", kernel="0.0.0"), "stale", "mismatch"),
+    ("runtime-float", _nested("runtime", python=3.12), "stale", "mismatch"),
+    ("status-refused", _with(status="refused"), "refused", "refused"),
+    ("reason-set", _with(reason="shutdown-unknown"), "refused", "refused"),
+    *((f"{case}-{outcome}", _nested("cases", **{case: outcome}), "refused", "refused")
+      for case in stop_check.CASES for outcome in ("shutdown-unknown", "not-run")),
+    ("isolation-unproven", _nested("isolation", network="unproven"), "refused", "refused"),
+    ("unobservable-dropped", _with(unobservable=list(stop_check.UNOBSERVABLE[:-1])), "refused", "refused"),
+    ("descendants-none", _with(descendants=None), "refused", "refused"),
+    ("descendants-empty", _with(descendants={}), "refused", "refused"),
+    ("descendants-extra-case", _nested("descendants", extra="none"), "refused", "refused"),
+    ("descendants-missing-case", _with(descendants=dict.fromkeys(stop_check.CASES[:-1], "none")), "refused",
+     "refused"),
+    *((f"group-stop-{seen}", _nested("descendants", **{"group-stop": seen}), "refused", "refused")
+      for seen in ("live", "exited-unreaped", "unobservable")),
+    ("delayed-supervisor", _with(status="refused", reason="shutdown-unknown", cases=DELAYED_CASES,
+                                 descendants=DELAYED_DESCENDANTS), "refused", "refused"),
+    ("delayed-supervisor-claims-ready", _with(cases=DELAYED_CASES, descendants=DELAYED_DESCENDANTS), "refused",
+     "refused"),
+    ("profile-model", _nested("profile", model="gemini-4-neon-high"), "mismatch", "mismatch"),
+    ("profile-provider", _nested("profile", provider="cursor-cloud"), "mismatch", "mismatch"),
+    ("profile-digest", _nested("profile", digest="sha256:" + "0" * 64), "mismatch", "mismatch"),
+    ("profile-transport", _nested("profile", transport="FakeTransport"), "mismatch", "mismatch"),
+    ("kill-grace", _nested("profile", kill_grace_seconds=99), "mismatch", "mismatch"),
+    ("kill-grace-float", _nested("profile", kill_grace_seconds=5.0), "mismatch", "mismatch"),
+    ("kill-grace-bool", _nested("profile", kill_grace_seconds=True), "mismatch", "mismatch"),
+    ("no-app-profile", "no-app", "mismatch", "mismatch"),
+    ("envelope-none", lambda proof: None, None, "missing"),
+    ("envelope-empty", lambda proof: {}, None, "missing"),
+    ("envelope-extra-key", lambda proof: {**proof, "extra": 1}, None, "missing"),
+    ("envelope-mapping-proxy", MappingProxyType, None, "missing"),
+    ("bool-time", lambda proof: {**proof, "recorded_at": True}, None, "missing"),
+    ("nan-time", lambda proof: {**proof, "recorded_at": float("nan")}, None, "missing"),
+    ("old", lambda proof: {**proof, "recorded_at": NOW - 3601}, None, "stale"),
+    ("future", lambda proof: {**proof, "recorded_at": NOW + 3600}, None, "stale"),
+    *((f"now-{now!r}", _at(now), None, "stale") for now in (float("nan"), float("inf"), True, "x", None)),
+    ("fake-transport", "transport", None, "mismatch"),
+    ("lane-factory", "factory", None, "mismatch"),
 ]
 
 
-@pytest.mark.parametrize("edit,code", [case[1:] for case in TEARDOWN_CASES], ids=[case[0] for case in TEARDOWN_CASES])
-def test_teardown_proof_missing_stale_or_mismatched_refuses(local, tmp_path, monkeypatch, edit, code):
+@pytest.mark.parametrize("edit,worker,code", [row[1:] for row in STOP_MATRIX], ids=[row[0] for row in STOP_MATRIX])
+def test_negative_matrix_refuses_in_both_consumers(local, tmp_path, monkeypatch, edit, worker, code):
     starts = []
     monkeypatch.setattr(LocalProcessTransport, "start", lambda self, *args: starts.append(args))
     arm = _gemini_arm(tmp_path)
     runner = arm.runner
     lane = lane_for(arm.bound, lane_id="lane", brief="brief", repo="acme/app", base_ref=TARGET.revision,
                     environment_name=GEMINI_ENV)
-    proof = {"recorded_at": NOW - 60, "result": _ready_result(runner, lane)}
-    assert teardown_refusals(proof, now=NOW, runner=runner, lane=lane) == ()
-    if edit == "origin":
-        proof["result"]["profile"] = stop_check._profile(build_invocation(runner.workspace, lane))
+    invocation = build_invocation(runner.workspace, lane)
+    proof, now = {"recorded_at": NOW - 60, "result": _ready_result(runner, lane)}, NOW
+    assert teardown_refusals(proof, now=now, runner=runner, lane=lane) == ()
+    assert qa_hosted_pair.stop_profile is gemini_trial.stop_profile
+    if edit == "no-app":
+        proof["result"]["profile"] = _no_app_profile(runner, lane)
     elif edit == "transport":
         runner.transport = _FakeTransport()
     elif edit == "factory":
@@ -1600,12 +1653,20 @@ def test_teardown_proof_missing_stale_or_mismatched_refuses(local, tmp_path, mon
         runner.workspace = lambda lane: workspace
     else:
         proof = edit(proof)
-    assert teardown_refusals(proof, now=NOW, runner=runner, lane=lane) == (f"teardown-proof-{code}",)
+        if type(proof) is tuple:
+            proof, now = proof
+    if worker is not None or code is None:
+        expected = None if worker is None else f"teardown-proof-{worker}"
+        assert gemini_trial.teardown_refusal(proof["result"], invocation) == expected
+    assert teardown_refusals(proof, now=now, runner=runner, lane=lane) == (() if code is None else (
+        f"teardown-proof-{code}",))
+    if code is None:
+        return
 
-    pair = _neon(local, arm, teardown=proof, clock=lambda: NOW)
+    pair = _neon(local, arm, teardown=proof, clock=lambda: now)
     with pytest.raises(ValueError, match=f"^teardown-proof-{code}$" if edit != "factory" else "binding-mismatch:"):
         pair.launch(GEMINI, COST, local.payload)
-    assert not starts and not list((tmp_path / "attempts").iterdir())
+    assert starts == [] and not list((tmp_path / "attempts").iterdir())
 
 
 def test_ready_teardown_proof_reaches_gemini_runner(local, tmp_path, monkeypatch):
@@ -1682,10 +1743,7 @@ def neon_evidence(tmp_path, trial_evidence):
         receipts[provider] = arm
     target = trial_evidence["target"]
     pair = {**target, "pair": NEON_PAIR.pair_id}
-    proof = {"recorded_at": FIXTURE_NOW - 60, "result": {
-        "check": "gemini-stop", "schema_version": stop_check.SCHEMA_VERSION, "status": "ready", "reason": None,
-        "cases": dict.fromkeys(stop_check.CASES, "pass"), "isolation": dict(stop_check.ISOLATION),
-    }}
+    proof = _neon_proof(_gemini_arm(tmp_path).runner)
     return json.loads(json.dumps({
         "receipts": receipts,
         "target": target,
@@ -1861,11 +1919,10 @@ def _proof_edit(edit):
     return lambda case: case.evidence.update(teardown=edit(case.evidence["teardown"]))
 
 
-def _origin_profile_proof(case):
-    runner = case.arms[GEMINI].runner
+def _no_app_profile_proof(case):
     lane = lane_for(neon_profile(GEMINI_ENV), lane_id="lane", brief="brief", repo="acme/app",
                     base_ref=TARGET.revision, environment_name=GEMINI_ENV)
-    case.evidence["teardown"]["result"]["profile"] = stop_check._profile(build_invocation(runner.workspace, lane))
+    case.evidence["teardown"]["result"]["profile"] = _no_app_profile(case.arms[GEMINI].runner, lane)
 
 
 def _fake_transport(case):
@@ -1932,7 +1989,7 @@ NEON_PREPARE_REFUSALS = [
      "static"),
     ("teardown-profile", _proof_edit(_nested("profile", digest="sha256:" + "0" * 64)), "teardown-proof-mismatch",
      "static"),
-    ("teardown-origin-profile", _origin_profile_proof, "teardown-proof-mismatch", "static"),
+    ("teardown-no-app-profile", _no_app_profile_proof, "teardown-proof-mismatch", "static"),
     ("teardown-fake-transport", _fake_transport, "teardown-proof-mismatch", "static"),
     ("meter-stale-gemini", lambda case: case.readers.update({GEMINI: _neon_reader(
         GEMINI, observed_at=FIXTURE_NOW - 301)}), "meter-not-live", "meter"),

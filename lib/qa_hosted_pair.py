@@ -20,7 +20,8 @@ from lib.qa_runners import Lane, LaunchError, Runner, claude_cloud
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import OBSERVATION_PREFIX, CursorCloudRunner, collect_cursor_observations
 from lib.qa_runners.gemini_trial import (
-    NEON_LOW, ArmOutcome, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, build_invocation,
+    NEON_LOW, ArmOutcome, AttemptResult, GeminiTrialRunner, LocalProcessTransport, TrialWorkspace, _same,
+    build_invocation, stop_profile, stop_result_refusal, stop_runtime,
 )
 from lib.qa_trial_limits import (
     CLEAN_PAIR, LEDGER_FILE, MAX_ARM_TIMEOUT_SECONDS, NEON_PAIR, TRIAL_PAIRS, MeterObservation, PairBudgetApproval,
@@ -38,7 +39,6 @@ from lib.qa_trial_readiness import (
 )
 from lib.redact import redact
 from lib.usage_readings import CLOCK_SKEW_SECONDS, LIVE, SOURCES, Reading, _number, used_fraction
-from scripts.qa_gemini_stop_check import CASES, ISOLATION, SCHEMA_VERSION, _profile, _runtime
 from scripts.qa_trial_preflight import (
     POLL_SECONDS, ArmDisposition, ArmObservation, CanaryAssessment, HostedArms, OperatorControl, PairLaunch,
     _BoundLauncher, _canonical, _frozen_digest_matches, _isolated_ledger, _record_fields, _stop_requested, _watch,
@@ -118,29 +118,27 @@ def qualify_neon_attempt(bound: BoundProfile, agent_id: str, attempt: AttemptRes
     return ProfileVerdict(GEMINI, returned, platform, model, (), profile_attributed=model)
 
 
-def _proof_refusals(proof: object, *, now: float) -> tuple[str, ...]:
-    if not isinstance(proof, Mapping) or set(proof) != {"recorded_at", "result"}:
+def _proof_refusals(proof: object, *, now: object) -> tuple[str, ...]:
+    if type(proof) is not dict or set(proof) != {"recorded_at", "result"}:
         return ("teardown-proof-missing",)
-    recorded_at, result = _number(proof["recorded_at"]), proof["result"]
-    if recorded_at is None or not isinstance(result, Mapping) or result.get("check") != "gemini-stop":
+    recorded_at, now = _number(proof["recorded_at"]), _number(now)
+    if recorded_at is None:
         return ("teardown-proof-missing",)
-    if (
-        result.get("status") != "ready" or result.get("reason") is not None
-        or result.get("cases") != dict.fromkeys(CASES, "pass") or result.get("isolation") != ISOLATION
-    ):
-        return ("teardown-proof-refused",)
-    if result.get("schema_version") != SCHEMA_VERSION or not (
-        -CLOCK_SKEW_SECONDS <= now - recorded_at <= DEFAULT_MAX_AGE_SECONDS
-    ):
+    if now is None:
+        return ("teardown-proof-stale",)
+    if refused := stop_result_refusal(proof["result"]):
+        return (refused,)
+    if not -CLOCK_SKEW_SECONDS <= now - recorded_at <= DEFAULT_MAX_AGE_SECONDS:
         return ("teardown-proof-stale",)
     return ()
 
 
-def _runway_refusals(proof: object, *, now: float) -> tuple[str, ...]:
-    return _proof_refusals(proof, now=now + MAX_ARM_TIMEOUT_SECONDS + POLL_SECONDS)
+def _runway_refusals(proof: object, *, now: object) -> tuple[str, ...]:
+    now = _number(now)
+    return _proof_refusals(proof, now=None if now is None else now + MAX_ARM_TIMEOUT_SECONDS + POLL_SECONDS)
 
 
-def teardown_refusals(proof: object, *, now: float, runner: GeminiTrialRunner, lane: Lane) -> tuple[str, ...]:
+def teardown_refusals(proof: object, *, now: object, runner: GeminiTrialRunner, lane: Lane) -> tuple[str, ...]:
     if refused := _proof_refusals(proof, now=now):
         return refused
     result = proof["result"]
@@ -148,10 +146,10 @@ def teardown_refusals(proof: object, *, now: float, runner: GeminiTrialRunner, l
     if not isinstance(workspace, TrialWorkspace) or type(runner.transport) is not LocalProcessTransport:
         return ("teardown-proof-mismatch",)
     try:
-        profile = _profile(build_invocation(replace(workspace, origin=None), lane))
+        profile = stop_profile(build_invocation(workspace, lane))
     except ValueError:
         return ("teardown-proof-mismatch",)
-    if result.get("runtime") != _runtime() or result.get("profile") != profile:
+    if not (_same(result["runtime"], stop_runtime()) and _same(result["profile"], profile)):
         return ("teardown-proof-mismatch",)
     return ()
 

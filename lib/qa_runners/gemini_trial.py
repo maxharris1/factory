@@ -68,6 +68,11 @@ _GIT_ENV = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_L
 _KILL_GRACE_SECONDS = 5
 _STOP_SCHEMA = 2
 _STOP_CASES = ("lifecycle", "group-stop", "replay")
+_STOP_UNOBSERVABLE = ("gemini-cli", "hosted-model", "non-python-network", "supervisor-identity")
+_STOP_KEYS = frozenset({
+    "check", "schema_version", "status", "reason", "cases", "descendants", "profile", "runtime", "isolation",
+    "unobservable",
+})
 _STOP_ISOLATION = {
     "scratch": "fresh", "client": "local-stand-in", "worker_env": "allowlisted", "network": "none-observed",
 }
@@ -191,20 +196,34 @@ def stop_runtime() -> dict:
     return {**fields, "digest": _stop_digest(fields)}
 
 
-def teardown_refusal(proof: object, invocation: Invocation) -> str | None:
-    if not isinstance(proof, Mapping):
+def _same(value: object, expected: object) -> bool:
+    try:
+        return json.dumps(value, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    except (TypeError, ValueError):
+        return False
+
+
+def stop_result_refusal(result: object) -> str | None:
+    if type(result) is not dict or set(result) != _STOP_KEYS or not _same(result["check"], "gemini-stop"):
         return "teardown-proof-missing"
-    if (
-        proof.get("check") != "gemini-stop" or proof.get("schema_version") != _STOP_SCHEMA
-        or proof.get("runtime") != stop_runtime()
-    ):
+    if not _same(result["schema_version"], _STOP_SCHEMA):
         return "teardown-proof-stale"
-    if (
-        proof.get("status") != "ready" or proof.get("reason") is not None
-        or proof.get("cases") != dict.fromkeys(_STOP_CASES, "pass") or proof.get("isolation") != _STOP_ISOLATION
-    ):
+    expected = {
+        "status": "ready", "reason": None, "cases": dict.fromkeys(_STOP_CASES, "pass"),
+        "descendants": dict.fromkeys(_STOP_CASES, "none"), "isolation": _STOP_ISOLATION,
+        "unobservable": _STOP_UNOBSERVABLE,
+    }
+    if not all(_same(result[key], value) for key, value in expected.items()):
         return "teardown-proof-refused"
-    if proof.get("profile") != stop_profile(invocation):
+    return None
+
+
+def teardown_refusal(proof: object, invocation: Invocation) -> str | None:
+    if refused := stop_result_refusal(proof):
+        return refused
+    if not _same(proof["runtime"], stop_runtime()):
+        return "teardown-proof-stale"
+    if not _same(proof["profile"], stop_profile(invocation)):
         return "teardown-proof-mismatch"
     return None
 
