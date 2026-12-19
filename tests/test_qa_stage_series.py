@@ -60,6 +60,7 @@ from lib.qa_stage_series import (
     seal_study,
 )
 from lib.qa_stage_watch import load_watch_inputs
+from scripts.qa_stage_replay import main as replay_cli
 
 PROJECT = "Owner/Project"
 OTHER = "owner/second-repo"
@@ -2561,3 +2562,195 @@ def test_a_recorder_file_another_project_showed_stays_unknown_for_a_later_projec
     assert seal_study(root, settings, out) == Seal("sealed")
 
     assert sealed_verdicts(out, settings, (own,)) == verdicts
+
+
+STALL_BUDGET, BOOT_BUDGET, FIXED_SECONDS, TIMEOUT_AT, PASS_AT, OTHER_PASS_AT = 60, 600, 180, 240, 300, 120
+ROUNDTRIP_POLICY = {"name": "roundtrip", "version": 1, "entries": [
+    {"project": PROJECT, "provider": "claude-cloud", "stage": stage, "lane_role": "head", "stratum": "first",
+     "shadow_seconds": budget}
+    for stage, budget in (
+        (["CHECKOUT_DONE", "BOOT_STARTED"], STALL_BUDGET), (["BOOT_STARTED", "APP_READY"], BOOT_BUDGET),
+    )
+]}
+TICKS = range(0, 301, 60)
+ROUNDTRIP = dataclasses.replace(
+    SEAL, policy=parse_policy(ROUNDTRIP_POLICY), window_stop=T0 + TICKS[-1], fixed_seconds=FIXED_SECONDS,
+)
+PAIRS = 20
+STALLED = [(0, M.RUNNER_ACCEPTED), (0, M.CHECKOUT_STARTED), (0, M.CHECKOUT_DONE)]
+SLOW_BOOT = [*STALLED, (0, M.BOOT_STARTED)]
+
+
+def roundtrip_lanes(*, swapped=False):
+    stall, boot = ("reported", "timed-out") if swapped else ("timed-out", "reported")
+    return [
+        *[(Attempt(f"stall-{n}", f"run-s{n}", 1, "claude-cloud"), STALLED, 100 + n, PROJECT, TIMEOUT_AT, stall)
+          for n in range(PAIRS)],
+        *[(Attempt(f"boot-{n}", f"run-b{n}", 1, "claude-cloud"), SLOW_BOOT, 200 + n, PROJECT, PASS_AT, boot)
+          for n in range(PAIRS)],
+        (Attempt("other", "run-o", 1, "claude-cloud"), STALLED, 300, OTHER, OTHER_PASS_AT, "reported"),
+    ]
+
+
+def roundtrip_study(tmp_path, lanes, *, slots=range(len(TICKS)), missed=()):
+    root = tmp_path / "study"
+    init_study(root, ROUNDTRIP)
+    progress = tmp_path / "progress"
+    progress.mkdir()
+    for attempt, milestones, *_ in lanes:
+        write_attempt(progress, attempt, milestones)
+    for slot in slots:
+        at = TICKS[slot]
+        rows = []
+        for attempt, _, pr, repo, end, state in lanes:
+            write_reads(progress, attempt, [(t, HEALTHY) for t in TICKS if t <= min(at, end)])
+            row = lane(attempt.lane_id, run_id=attempt.run_id, repo=repo, pr=pr)
+            rows.append(row if at < end else {**row, "state": state, "finished_at": T0 + end})
+        source = write_export(tmp_path / f"lanes-{slot}.jsonl", rows)
+        status, source_progress = ("missed", tmp_path / "absent") if slot in missed else ("ok", progress)
+        assert export_tick(root, ROUNDTRIP, at=T0 + at, progress=source_progress, observations=source).status == status
+    return root
+
+
+def sealed_roundtrip(tmp_path, monkeypatch, lanes, **build):
+    monkeypatch.setattr(series.secrets, "token_bytes", lambda size: ordered_key(before=TIMELINE_KEY[:1]))
+    tmp_path.mkdir(exist_ok=True)
+    root = roundtrip_study(tmp_path, lanes, **build)
+    out = tmp_path / "out"
+    return out, seal_study(root, ROUNDTRIP, out)
+
+
+def utc(at):
+    return datetime.fromtimestamp(at, timezone.utc).isoformat()
+
+
+def compare(tmp_path, capsys, out, n, project, *snapshots, outcomes=None):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps(ROUNDTRIP_POLICY))
+    folder = out / f"project-{n}"
+    found = ["--snapshot", *map(str, snapshots)] if snapshots else ["--snapshots", str(folder / "snapshots")]
+    assert replay_cli([
+        "--project", project, "--policy", str(policy), *found,
+        "--outcomes", str(outcomes or folder / "held-outcomes.json"),
+        "--window-start", utc(ROUNDTRIP.window_start), "--window-stop", utc(ROUNDTRIP.window_stop),
+        "--poll-seconds", "60", "--stale-after-seconds", "90", "--fixed-seconds", str(FIXED_SECONDS),
+        "--source", "held-out", "--frozen-digest", ROUNDTRIP.spec.digest,
+    ]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def as_of(warn_from):
+    return tuple("quiet" if warn_from is None or t < warn_from else "warned" for t in TICKS)
+
+
+def test_sealed_series_roundtrips_through_the_landed_replay(tmp_path, monkeypatch, capsys):
+    out, seal = sealed_roundtrip(tmp_path, monkeypatch, roundtrip_lanes())
+    assert seal == Seal("sealed")
+    assert json.loads((out / "seal.json").read_bytes())["spec"] == ROUNDTRIP.spec.digest
+    assert census(out)["launched"] | census(out)["no-launch"] == {
+        "total": 2 * PAIRS + 1, "carry-in": 0, "in-window": 2 * PAIRS + 1, "retry": 0, "base-check": 0,
+        "cancelled": 0, "censored": 0, "short": 0, "launch-refused": 0, "never-launched": 0,
+    }
+
+    verdicts = {}
+    for n, project in ((1, PROJECT), (2, OTHER)):
+        files = sorted((out / f"project-{n}" / "snapshots").iterdir(), key=lambda path: int(path.stem))
+        loaded = load_snapshots([json.loads(path.read_bytes()) for path in files], project)
+        spec = dataclasses.replace(ROUNDTRIP.spec, project=project)
+        result = replay(spec, loaded.observations, loaded.roles, loaded.ticks)
+        verdicts[n] = Counter(
+            tuple(result.verdicts[attempt, rule] for rule in ("stage", "fixed")) for attempt in loaded.roles
+        )
+    assert verdicts == {
+        1: Counter({(as_of(STALL_BUDGET), as_of(FIXED_SECONDS)): PAIRS, (as_of(None), as_of(FIXED_SECONDS)): PAIRS}),
+        2: Counter({(("unknown",) * len(TICKS), as_of(FIXED_SECONDS)): 1}),
+    }
+
+    first = compare(tmp_path, capsys, out, 1, PROJECT)
+    assert first["replay"]["polls"] == {"observed": len(TICKS), "missed": 0, "largest_gap": 60.0}
+    assert Counter(
+        (w["rule"], w["stage"], w["eligible_at"] - T0, w["poll_delay"]) for w in first["replay"]["warnings"]
+    ) == Counter({
+        ("stage", "CHECKOUT_DONE>BOOT_STARTED", STALL_BUDGET, 0): PAIRS,
+        ("fixed", "checkout-without-boot", FIXED_SECONDS, 0): PAIRS,
+        ("fixed", "boot-without-ready", FIXED_SECONDS, 0): PAIRS,
+    })
+    stall_polls = sum(t < TIMEOUT_AT for t in TICKS)
+    boot_polls = sum(t < PASS_AT for t in TICKS)
+    total = first["reconciliation"]["total"]
+    assert (total["attempts"], total["eligible"]) == (2 * PAIRS, 2 * PAIRS)
+    assert {kind: count for kind, count in total["outcomes"].items() if count} == {"timeout": PAIRS, "pass": PAIRS}
+    assert {rule: {k: total["rules"][rule][k] for k in (
+        "warned", "quiet", "unknown", "censored", "active_polls", "missing_polls", "warned_on_useful",
+        "timeout_recall", "lead_to_timeout",
+    )} for rule in ("stage", "fixed")} == {
+        "stage": {"warned": PAIRS, "quiet": PAIRS, "unknown": 0, "censored": 0,
+                  "active_polls": PAIRS * (stall_polls + boot_polls), "missing_polls": 0, "warned_on_useful": 0,
+                  "timeout_recall": 1.0, "lead_to_timeout": dict.fromkeys(("median", "min", "max"),
+                                                                           TIMEOUT_AT - STALL_BUDGET)},
+        "fixed": {"warned": 2 * PAIRS, "quiet": 0, "unknown": 0, "censored": 0,
+                  "active_polls": PAIRS * (stall_polls + boot_polls), "missing_polls": 0, "warned_on_useful": PAIRS,
+                  "timeout_recall": 1.0, "lead_to_timeout": dict.fromkeys(("median", "min", "max"),
+                                                                           TIMEOUT_AT - FIXED_SECONDS)},
+    }
+    claim = first["promotion"]
+    assert (claim["decision"], claim["reasons"], claim["prs"]) == ("promote", [], {"timeout": PAIRS, "useful": PAIRS})
+    assert {rule: (
+        claim["rules"][rule]["detected"]["prs"], claim["rules"][rule]["false_warning"]["prs"],
+        claim["rules"][rule]["useful_lead"]["median"],
+    ) for rule in ("stage", "fixed")} == {
+        "stage": (PAIRS, 0, TIMEOUT_AT - STALL_BUDGET), "fixed": (PAIRS, PAIRS, TIMEOUT_AT - FIXED_SECONDS),
+    }
+
+    second = compare(tmp_path, capsys, out, 2, OTHER)
+    assert [(w["rule"], w["eligible_at"] - T0) for w in second["replay"]["warnings"]] == [("fixed", FIXED_SECONDS)]
+    rules = second["reconciliation"]["total"]["rules"]
+    assert (rules["stage"]["unknown"], rules["fixed"]["quiet"]) == (1, 1)
+    assert second["promotion"]["decision"] == "insufficient"
+
+
+def test_swapping_terminal_labels_leaves_warnings_unchanged(tmp_path, monkeypatch, capsys):
+    reports, snapshots = {}, {}
+    for swap in (False, True):
+        out, seal = sealed_roundtrip(tmp_path / str(swap), monkeypatch, roundtrip_lanes(swapped=swap))
+        assert seal == Seal("sealed")
+        snapshots[swap] = contents(out / "project-1" / "snapshots")
+        reports[swap] = compare(tmp_path, capsys, out, 1, PROJECT)
+    plain, swapped = reports[False], reports[True]
+
+    assert snapshots[False] == snapshots[True]
+    assert plain["replay"] == swapped["replay"]
+    assert plain["inputs"]["snapshots"] == swapped["inputs"]["snapshots"]
+    assert plain["inputs"]["outcomes"] != swapped["inputs"]["outcomes"]
+    assert plain["reconciliation"] != swapped["reconciliation"]
+    assert swapped["reconciliation"]["total"]["rules"]["stage"]["warned_on_useful"] == PAIRS
+    assert (plain["promotion"]["decision"], swapped["promotion"]["decision"]) == ("promote", "hold")
+
+
+def test_final_snapshot_or_missing_decisive_tick_withholds_promotion(tmp_path, monkeypatch, capsys):
+    last = len(TICKS) - 1
+    out, seal = sealed_roundtrip(tmp_path / "final", monkeypatch, roundtrip_lanes(), slots=[last])
+    assert seal == Seal("failed", "missing-history", 0)
+    assert [p.name for p in out.iterdir()] == ["seal.json"]
+
+    out, seal = sealed_roundtrip(tmp_path / "full", monkeypatch, roundtrip_lanes())
+    assert seal == Seal("sealed")
+    final = out / "project-1" / "snapshots" / f"{last}.json"
+    with pytest.raises(SystemExit) as refused:
+        compare(tmp_path, capsys, out, 1, PROJECT, final)
+    assert refused.value.code == 2
+    assert "do not name the same attempts" in capsys.readouterr().err
+    shown = {entry["attempt"]["lane_id"] for entry in json.loads(final.read_bytes())["attempts"]}
+    trimmed = tmp_path / "trimmed-outcomes.json"
+    trimmed.write_text(json.dumps([row for row in ledgers(out)[1] if row["attempt"]["lane_id"] in shown]))
+    report = compare(tmp_path, capsys, out, 1, PROJECT, final, outcomes=trimmed)
+    assert report["replay"]["polls"]["observed"] == 1
+    assert report["promotion"]["decision"] == "insufficient"
+
+    out, seal = sealed_roundtrip(tmp_path / "missed", monkeypatch, roundtrip_lanes(), missed={2})
+    assert seal == Seal("failed", "decisive-miss", 2)
+    assert [p.name for p in out.iterdir()] == ["seal.json"]
+    with pytest.raises(SystemExit) as refused:
+        compare(tmp_path, capsys, out, 1, PROJECT)
+    assert refused.value.code == 2
+    assert "cannot read the snapshots" in capsys.readouterr().err
