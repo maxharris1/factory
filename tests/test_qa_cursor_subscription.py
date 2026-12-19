@@ -17,6 +17,7 @@ ARCHIVE = "d" * 64
 RUN = "e" * 16
 FIRST = "grok-2-example"
 SECOND = "grok-10-example"
+BRANCH = "qa/disposable-1"
 NOW = 1_800_000_000
 
 
@@ -29,6 +30,28 @@ def preflight(now=NOW):
                 {"model": name, "kind": "pin", "available": True, "included": True}
                 for name in (SECOND, FIRST)
             ],
+        },
+    }
+
+
+def direct_preflight(now=NOW):
+    return {
+        **preflight(now),
+        "transport": "direct-cli",
+        "cli": {
+            "remote_stop_attended": True,
+            "api_key_override": False,
+            "substitution_blocked": True,
+            "cloud_eligible": True,
+        },
+        "checkout": {
+            "head": HEAD,
+            "branch": BRANCH,
+            "detached": False,
+            "published": True,
+            "remote_head": HEAD,
+            "dirty": False,
+            "untracked": False,
         },
     }
 
@@ -253,3 +276,208 @@ def test_observed_duplicates_and_wrong_head_are_production_failures(summary):
     assert report["production"]["duplicate_delivery"] == "failed"
     assert report["production"]["private_head_assignment"] == "failed"
     assert report["automatic_cutover"] == "blocked"
+
+
+def test_direct_preflight_passes_without_automation_fields():
+    packet = direct_preflight(int(time.time()))
+    assert not ({"automation", "trigger", "webhook", "schedule"} & packet.keys())
+    result = cli("select", json.dumps(packet))
+    assert result.stderr == ""
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {
+        "phase": "preflight", "selection": "rank-1", "transport": "direct-cli",
+    }
+
+
+def test_direct_preflight_retains_ranking_exact_grok_and_account_checks():
+    packet = direct_preflight()
+    packet["snapshot"]["options"][1]["included"] = False
+    selection = pilot.select(packet, NOW)
+    assert selection.category == "rank-2" and selection.model == SECOND
+    packet["snapshot"]["options"][0]["available"] = False
+    assert pilot.select(packet, NOW).category == "no-eligible-model"
+
+    for bad_model in ("grok-auto", "grok-latest", "other-4"):
+        packet = direct_preflight()
+        packet["ranking"] = [bad_model]
+        packet["snapshot"]["options"] = [dict(packet["snapshot"]["options"][0], model=bad_model)]
+        assert pilot.select(packet, NOW).category == "no-eligible-model"
+
+    for change, reason in (
+        ({"account": "f" * 16}, "wrong-account"),
+        ({"personal": False}, "wrong-account"),
+        ({"personal": 1}, "wrong-account"),
+        ({"observed_at": NOW - 3601}, "stale"),
+        ({"overage_blocked": False}, "spend-unprotected"),
+    ):
+        packet = direct_preflight()
+        packet["snapshot"].update(change)
+        assert pilot.select(packet, NOW).category == reason
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"api_key_override": True}, "api-key-override"),
+    ({"api_key_override": 0}, "api-key-override"),
+    ({"api_key_override": "unknown"}, "api-key-override"),
+    ({"substitution_blocked": False}, "substitution-risk"),
+    ({"substitution_blocked": 1}, "substitution-risk"),
+    ({"substitution_blocked": "unknown"}, "substitution-risk"),
+    ({"cloud_eligible": False}, "cloud-ineligible"),
+    ({"cloud_eligible": None}, "cloud-ineligible"),
+    ({"remote_stop_attended": False}, "stop-unattended"),
+    ({"remote_stop_attended": "yes"}, "stop-unattended"),
+    ({"unknown_control": True}, "invalid-input"),
+    ({"automation": True}, "invalid-input"),
+])
+def test_direct_preflight_blocks_unsafe_or_unknown_cli_controls(change, reason):
+    packet = direct_preflight(int(time.time()))
+    packet["cli"].update(change)
+    selection = pilot.select(packet, int(time.time()))
+    assert selection.category == reason and selection.model is None
+    result = cli("select", json.dumps(packet))
+    assert result.stderr == ""
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {
+        "phase": "preflight", "selection": reason, "transport": "direct-cli",
+    }
+
+
+def test_direct_preflight_blocks_missing_cli_unknown_transport_and_automation_fields():
+    packet = direct_preflight()
+    del packet["cli"]
+    assert pilot.select(packet, NOW).category == "invalid-input"
+
+    for field, reason in (
+        ("api_key_override", "api-key-override"),
+        ("substitution_blocked", "substitution-risk"),
+        ("cloud_eligible", "cloud-ineligible"),
+        ("remote_stop_attended", "stop-unattended"),
+    ):
+        packet = direct_preflight()
+        del packet["cli"][field]
+        assert pilot.select(packet, NOW).category == reason
+
+    for field in ("automation", "webhook"):
+        packet = direct_preflight(int(time.time()))
+        packet[field] = "private-path"
+        assert pilot.select(packet, NOW).category == "invalid-input"
+        result = cli("select", json.dumps(packet))
+        assert result.returncode == 2 and result.stderr == ""
+        assert "private-path" not in result.stdout
+
+    for bad_transport in ("private-path", "", None, 123):
+        packet = direct_preflight(int(time.time()))
+        packet["transport"] = bad_transport
+        assert pilot.select(packet, NOW).category == "invalid-input"
+        result = cli("select", json.dumps(packet))
+        assert result.returncode == 2 and result.stderr == ""
+        assert "private-path" not in result.stdout
+
+    legacy = preflight()
+    legacy["transport"] = "automation"
+    assert pilot.select(legacy, NOW).category == "rank-1"
+    for forbidden in ("cli", "checkout"):
+        bad_legacy = preflight()
+        bad_legacy[forbidden] = direct_preflight()[forbidden]
+        assert pilot.select(bad_legacy, NOW).category == "invalid-input"
+
+
+def test_checkout_boundary_passes_clean_published_branch_at_reviewed_head():
+    packet = direct_preflight()
+    selection = pilot.select(packet, NOW)
+    assert selection.category == "rank-1" and selection.model == FIRST
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"dirty": True}, "checkout-unsafe"),
+    ({"untracked": True}, "checkout-unsafe"),
+    ({"remote_head": "f" * 40}, "checkout-unsafe"),
+    ({"published": False}, "checkout-unsafe"),
+    ({"detached": True}, "checkout-unsafe"),
+    ({"branch": "HEAD"}, "checkout-unsafe"),
+    ({"branch": ""}, "checkout-unsafe"),
+    ({"branch": ".hidden"}, "checkout-unsafe"),
+    ({"branch": "qa/..bad"}, "checkout-unsafe"),
+    ({"branch": "qa branch"}, "checkout-unsafe"),
+    ({"branch": "unknown"}, "checkout-unsafe"),
+    ({"head": "f" * 40}, "checkout-unsafe"),
+    ({"head": "f" * 40, "remote_head": "f" * 40}, "checkout-unsafe"),
+    ({"dirty": "unknown"}, "checkout-unsafe"),
+    ({"dirty": 0}, "checkout-unsafe"),
+    ({"dirty": None}, "checkout-unsafe"),
+    ({"untracked": "unknown"}, "checkout-unsafe"),
+    ({"untracked": 0}, "checkout-unsafe"),
+    ({"untracked": None}, "checkout-unsafe"),
+    ({"published": "unknown"}, "checkout-unsafe"),
+    ({"published": 1}, "checkout-unsafe"),
+    ({"detached": "unknown"}, "checkout-unsafe"),
+    ({"detached": 0}, "checkout-unsafe"),
+    ({"remote_head": "unknown"}, "checkout-unsafe"),
+    ({"remote_head": None}, "checkout-unsafe"),
+    ({"head": "unknown"}, "checkout-unsafe"),
+    ({"branch": None}, "checkout-unsafe"),
+    ({"push_option": True}, "invalid-input"),
+])
+def test_checkout_boundary_refuses_unsafe_or_unknown_states(change, reason):
+    packet = direct_preflight(int(time.time()))
+    packet["checkout"].update(change)
+    selection = pilot.select(packet, int(time.time()))
+    assert selection.category == reason and selection.model is None
+    result = cli("select", json.dumps(packet))
+    assert result.stderr == ""
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {
+        "phase": "preflight", "selection": reason, "transport": "direct-cli",
+    }
+
+
+def test_checkout_boundary_refuses_missing_checkout_or_fields():
+    packet = direct_preflight()
+    del packet["checkout"]
+    assert pilot.select(packet, NOW).category == "checkout-unsafe"
+
+    for field in ("head", "branch", "detached", "published", "remote_head", "dirty", "untracked"):
+        packet = direct_preflight()
+        del packet["checkout"][field]
+        assert pilot.select(packet, NOW).category == "checkout-unsafe", field
+
+
+def test_direct_cli_audit_blocks_legacy_automation_receipts(summary):
+    now = int(time.time())
+    direct_audit = evidence(summary, now) | direct_preflight(now)
+    result = cli("audit", json.dumps(direct_audit))
+    assert result.stderr == ""
+    assert result.returncode == 2
+    report = json.loads(result.stdout)
+    assert report["selection"] == "invalid-input"
+    assert report["pilot"] == "blocked"
+    assert report["automatic_cutover"] == "blocked"
+    for dimension in ("hosted", "served_model", "billing", "browser"):
+        assert report[dimension] == "failed", dimension
+    assert pilot.select(direct_audit, now).category == "invalid-input"
+    assert pilot.select(direct_audit, now).model is None
+
+    for extra in (
+        {"transport": "direct-cli"},
+        {"cli": direct_preflight(now)["cli"]},
+        {"checkout": direct_preflight(now)["checkout"]},
+        {"transport": "automation", "cli": direct_preflight(now)["cli"]},
+        {"transport": "unknown"},
+    ):
+        blocked = pilot.audit(evidence(summary, now) | extra, now)
+        assert blocked["selection"] == "invalid-input", extra
+        assert blocked["pilot"] == "blocked", extra
+        for dimension in ("hosted", "served_model", "billing", "browser"):
+            assert blocked[dimension] == "failed", (extra, dimension)
+
+    preflight_only = pilot.audit(direct_preflight(now), now)
+    assert preflight_only["selection"] == "invalid-input"
+    assert preflight_only["pilot"] == "blocked"
+    for dimension in ("hosted", "served_model", "billing", "browser"):
+        assert preflight_only[dimension] == "unverified", dimension
+
+    for legacy_extra in ({}, {"transport": "automation"}):
+        legacy = cli("audit", json.dumps(evidence(summary, now) | legacy_extra))
+        assert legacy.stderr == ""
+        assert legacy.returncode == 0
+        assert json.loads(legacy.stdout)["pilot"] == "verified"

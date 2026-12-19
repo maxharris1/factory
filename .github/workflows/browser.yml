@@ -11,6 +11,8 @@ on:
       - "tests/conftest.py"
       - "tests/test_qa_matched_browser.py"
       - "scripts/qa_matched_browser.py"
+      - "tests/test_journey_browser_control.py"
+      - "scripts/journey_browser_control.py"
       - ".github/workflows/browser.yml"
   schedule:
     - cron: "30 8 * * *"
@@ -46,3 +48,4 @@ jobs:
           tests/test_dashboard_qa_run_phone.py
           tests/test_dashboard_run_phone.py
           tests/test_qa_matched_browser.py
+          tests/test_journey_browser_control.py
