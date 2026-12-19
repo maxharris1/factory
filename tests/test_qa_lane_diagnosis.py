@@ -2330,6 +2330,46 @@ def test_launch_spacing_first_attempts_exclude_known_retries_whatever_the_progre
         assert private not in rendered
 
 
+def test_db_loader_requires_the_lane_schema_only_when_asked(tmp_path):
+    missing = {}
+    for name, script in [
+        ("zero-byte", None),
+        ("unrelated", "CREATE TABLE notes (body TEXT);"),
+        ("runs-only", "CREATE TABLE qa_runs (run_id TEXT, repo TEXT, ticket_id TEXT, head TEXT);"),
+    ]:
+        db = tmp_path / f"{name}.db"
+        if script is None:
+            db.write_bytes(b"")
+        else:
+            conn = sqlite3.connect(db)
+            conn.executescript(script)
+            conn.close()
+        missing[name] = (db, db.read_bytes())
+    empty = tmp_path / "empty.db"
+    _seed_qa_db(empty)
+    conn = sqlite3.connect(empty)
+    conn.executescript("DELETE FROM qa_lanes; DELETE FROM qa_runs;")
+    conn.close()
+    legacy = tmp_path / "legacy.db"
+    _seed_qa_db(legacy)
+    conn = sqlite3.connect(legacy)
+    conn.execute("ALTER TABLE qa_lanes DROP COLUMN attempt")
+    conn.commit()
+    conn.close()
+    kept = {path: path.read_bytes() for path in (empty, legacy)}
+
+    for db, _ in missing.values():
+        assert load_observations_from_db(db, repo=REPO, until=UNTIL) == []
+        with pytest.raises(sqlite3.Error):
+            load_observations_from_db(db, repo=REPO, until=UNTIL, require_schema=True)
+    assert load_observations_from_db(empty, repo=REPO, until=UNTIL, require_schema=True) == []
+    assert [row["lane_id"] for row in load_observations_from_db(legacy, repo=REPO, until=UNTIL, require_schema=True)] == [
+        "db-lane-1",
+    ]
+    assert all(db.read_bytes() == raw for db, raw in missing.values())
+    assert all(path.read_bytes() == raw for path, raw in kept.items())
+
+
 @pytest.mark.parametrize("runner", ["cursor-cloud", "claude-cloud"])
 def test_launch_spacing_first_attempts_skip_a_lane_whose_earliest_attempt_is_a_stored_retry(tmp_path, runner):
     db = tmp_path / "rerun.db"
