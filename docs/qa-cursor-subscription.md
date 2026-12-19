@@ -44,9 +44,14 @@ cancellation.
    duplicate message. On a mismatch, duplicate or timeout, stop the active run
    from the attended remote control and confirm terminal cancellation in history.
 
-Offline `audit` verification for `"transport": "direct-cli"` stays blocked until
-receipts are bound to the direct-CLI transport (tracked in #7028); legacy
-automation receipts cannot verify a direct run.
+7. Reconcile the run with
+   `python3 scripts/qa_cursor_subscription.py audit < "$private/audit.json"`.
+   The report distinguishes `preflight`, `uncertain-acceptance`,
+   `hosted-completion` and `confirmed-remote-stop` (returning `blocked` on
+   violations or incomplete receipts). An uncertain send requires
+   reconciliation before any further action, and local exit status, stop
+   acknowledgements or requested model pins never prove remote termination or
+   the served model. Legacy automation receipts cannot verify a direct run.
 
 ## Legacy native automation path, only with separate authorization
 
@@ -153,22 +158,36 @@ legacy automation preflight check.
 | `cli` | Exact boolean keys: `api_key_override` (`false`, else `api-key-override`), `substitution_blocked` (`true`, else `substitution-risk`), `cloud_eligible` (`true`, else `cloud-ineligible`), `remote_stop_attended` (`true`, else `stop-unattended`). Unknown keys or missing `cli` return `invalid-input`. |
 | `checkout` | Exact keys: `head` and `remote_head` (both equal to the frozen 40-char `head`), named `branch` (never empty, `HEAD` or `unknown`), `detached` (`false`), `published` (`true`), `dirty` (`false`) and `untracked` (`false`). Any dirty, unpushed, detached, wrong-revision, missing or unknown state returns `checkout-unsafe`; extra keys return `invalid-input`. |
 
-For legacy automation `audit.json` (omitting `transport` or setting
-`"transport": "automation"` without `cli` or `checkout`), extend the unchanged
-automation plan with these objects. Direct CLI (`"transport": "direct-cli"`)
-audits remain blocked until receipts are bound to the transport in #7028, so
-legacy receipts cannot verify a direct run. Copy each binding from the
-corresponding observation. Never infer a missing binding from the plan. See the
-[executable fixture](../tests/test_qa_cursor_subscription.py) for a complete
-example.
+For direct-CLI `audit.json` (`"transport": "direct-cli"`), extend the unchanged
+direct-CLI plan with `send` and either transport-bound completion receipts
+(`run`, `serving`, `billing`, `browser`, `retained`) or an attended remote
+`stop` receipt alongside `run` (`completed: false`). Every direct-CLI receipt
+(`run`, `serving`, `billing`, `browser`, `retained`, `stop`) must carry
+`"transport": "direct-cli"`. Legacy automation `audit.json` (omitting
+`transport` or setting `"transport": "automation"` without `cli`, `checkout`,
+`send` or `stop`) remains readable and verifiable as `"transport": "automation"`
+without upgrading it to direct-CLI proof; legacy receipts omit per-receipt
+`transport` and crossed receipts fail in both directions. Copy each binding
+from the corresponding observation. Never infer a missing binding from the
+plan. See the [executable fixture](../tests/test_qa_cursor_subscription.py) for
+complete examples.
+
+| Lifecycle `phase` | Requirements and behavior |
+| --- | --- |
+| `preflight` | Valid direct-CLI preflight with no `send`, `stop`, `run`, `serving`, `billing`, `browser` or `retained`. `reconciliation` is `not-required`; `pilot` stays `blocked`. |
+| `uncertain-acceptance` | `send.outcome` is `uncertain` with `reconciled: false`. `reconciliation` is `required`, `pilot` stays `blocked`, and any `run` or `stop` action taken before reconciliation fails (`hosted: failed`, `remote_stop: failed`). |
+| `hosted-completion` | Reconciled `send` (`outcome: accepted` or `outcome: uncertain` with `reconciled: true`), `duplicate_send: false`, `auto_retry: false`, no `stop`, and verified transport-bound `run` (`completed: true`), `serving`, `billing`, `browser` and `retained`. Exit 0 (`pilot: verified`), with `defect_detection: unscored` and `automatic_cutover: blocked`. |
+| `confirmed-remote-stop` | Reconciled `send`, `duplicate_send: false`, `auto_retry: false`, direct-CLI `run` (`completed: false`), and matching `stop` with `attended: true` and `remote_terminal_confirmed: true`. Sets `remote_stop: verified` while keeping `pilot: blocked`, `automatic_cutover: blocked` and `production.confirmed_cancellation: unverified`. |
 
 | Object | Fields and source |
 | --- | --- |
-| `run` | Hosted history supplies `run_id`, `account`, checked-out `head`, `environment`, `started_at`, `platform` (`cursor-cloud`), `personal` and `completed` (true), saved `selected` ID and total delivery `count` (1). |
-| `serving` | Include `run_id`, `account`, `head`, `recorded_at`, `environment`, `source` (`execution`), `complete` (true) and `models`, the complete list of actually served IDs. A request, agent assertion or partial history cannot supply this receipt. |
-| `billing` | Include `run_id`, `account`, `head`, `recorded_at`, `final` (true), `category` (`included`) and gross `paid_credit_debit` and `new_charges` in integer minimum units. Both must be zero without rounding or netting refunds. |
-| `browser` | Hosted export supplies `run_id`, `account`, `head`, `recorded_at`, `environment`, `platform` (`cursor-cloud`) and `archive_sha256`. |
-| `retained` | Retained copy supplies `run_id`, independently computed `archive_sha256` and the full `summary` JSON object. |
+| `send` | Direct CLI only. Exact keys: `outcome` (`accepted` or `uncertain`), `requested_model` (must match the selected pin for completion; never proves served model), integer `local_exit` (never proves remote acceptance, termination or served model), and booleans `reconciled`, `duplicate_send` (`false`) and `auto_retry` (`false`). `duplicate_send: true` or `auto_retry: true` fails `hosted`, records `production.duplicate_delivery: failed` and blocks `pilot`. |
+| `stop` | Direct CLI only. Exact keys: `run_id`, `account`, `head`, `transport` (`direct-cli`), fresh `recorded_at >= run.started_at`, `attended` (`true`), boolean `ack`, `remote_terminal_confirmed` (`true`) and integer `local_exit`. Neither `ack: true` nor `local_exit: 0` proves remote termination without `remote_terminal_confirmed: true`. |
+| `run` | Hosted history supplies `run_id`, `account`, checked-out `head`, `environment`, `started_at`, `platform` (`cursor-cloud`), `personal` (true), `completed` (`true` for completion; `false` for `confirmed-remote-stop`), saved `selected` ID and total delivery `count` (1), plus `transport: direct-cli` for direct-CLI audits. |
+| `serving` | Include `run_id`, `account`, `head`, `recorded_at`, `environment`, `source` (`execution`), `complete` (true) and `models`, the complete list of actually served IDs, plus `transport: direct-cli` for direct-CLI audits. A request, agent assertion, requested pin or partial history cannot supply this receipt. |
+| `billing` | Include `run_id`, `account`, `head`, `recorded_at`, `final` (true), `category` (`included`) and gross `paid_credit_debit` and `new_charges` in integer minimum units, plus `transport: direct-cli` for direct-CLI audits. Both must be zero without rounding or netting refunds. |
+| `browser` | Hosted export supplies `run_id`, `account`, `head`, `recorded_at`, `environment`, `platform` (`cursor-cloud`) and `archive_sha256`, plus `transport: direct-cli` for direct-CLI audits. |
+| `retained` | Retained copy supplies `run_id`, independently computed `archive_sha256` and the full `summary` JSON object, plus `transport: direct-cli` for direct-CLI audits. |
 
 Exit 0 indicates a selection or a verified pilot for the requested command.
 Exit 2 means blocked. The report exposes only rank and fixed categories.

@@ -72,10 +72,16 @@ Factory never accepts it. A passing run clears the pause. The
 [explainer tests](../tests/test_qa_routing_explain.py) check each answer
 against the worker.
 
-For one personal Cursor Cloud automation, use the [subscription check](../docs/qa-cursor-subscription.md)
-to reconcile the ranked pin with execution, settled usage and retained browser
-proof. The [offline tests](../tests/test_qa_cursor_subscription.py) keep the
-pilot separate from automatic cutover and model quality.
+For one personal Cursor Cloud run, start with the primary direct-CLI
+[subscription check](../docs/qa-cursor-subscription.md) to verify preflight
+controls and checkout boundaries, distinguish `preflight`,
+`uncertain-acceptance`, `hosted-completion` and `confirmed-remote-stop`,
+enforce reconciliation before further action without duplicate sends or retries,
+and reconcile transport-bound execution, settled included-only billing and
+retained browser proof for that same run. Legacy automation packets remain
+readable as `automation` without upgrading to direct-CLI proof, and the
+[offline tests](../tests/test_qa_cursor_subscription.py) keep a verified pilot
+separate from automatic cutover, production authorization and model judgment.
 
 ## Triage a slow QA lane
 
