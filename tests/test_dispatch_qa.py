@@ -31,6 +31,13 @@ from tests.test_dispatcher import FakeGrokDelivery
 from tests.test_qa_hold_wake import _rejected_wakes, _rerun_qa, approve, held, wakes
 from tests.test_qa_ruling import OLD_QA_RUNS
 from tests.test_qa_scope_table import FakeDiff
+from lib import qa_capabilities
+from lib.dispatch.qa import MixActivationInputs, _opt_in
+from lib.factory_md import QaMix
+from lib.qa_mixed_policy import ProviderReadiness, SavedQaMix, resolve_activation
+from tests.test_qa_mixed_policy import PROFILES
+from tests.test_qa_mixed_policy import QA as MIXED_QA
+from tests.test_qa_runner_policy import NOW, QUALIFIED, READERS, WORKERS
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
@@ -1824,3 +1831,264 @@ def test_recovery_doc_names_every_refusal(tmp_path: Path) -> None:
     lab.run.post("rc-1", example.replace("<head>", HEAD_A).replace("<run-id>", failed))
     lab.run.poll()
     assert _outcome(lab.run, "rc-1") == "queued-primary-recovery"
+
+
+MIX = QaMix(1, (("claude-cloud", "full-stack"), ("cursor-cloud", "full-stack"), ("gemini-cloud", "ci")))
+CURSOR_MIX = SavedQaMix(1, False, (("claude-cloud", 0), ("cursor-cloud", 100), ("gemini-cloud", 0)), PROFILES)
+CLAUDE_MIX = SavedQaMix(2, False, (("claude-cloud", 100), ("cursor-cloud", 0), ("gemini-cloud", 0)), PROFILES)
+MIX_READY = tuple(
+    ProviderReadiness(
+        p.provider, True, env, p.model, p.effort, 100,
+        dict.fromkeys(qa_capabilities.describe(qa_config(), browser=False), "measured"),
+        qualification=f"hq-{p.provider}-1",
+    )
+    for p, env in zip(PROFILES, ("full-stack", "full-stack", "ci"), strict=True)
+)
+
+
+class MixSource:
+    def __init__(self, saved_mix: SavedQaMix = CURSOR_MIX) -> None:
+        self.saved_mix = saved_mix
+        self.calls: list[str] = []
+
+    def __call__(self, ticket) -> MixActivationInputs:
+        self.calls.append(ticket.ticket_id)
+        return MixActivationInputs(self.saved_mix, MIX_READY, READERS, WORKERS, NOW)
+
+
+def _set_mix(lab: Lab, mix: QaMix | None) -> None:
+    factory = lab.run.thread.base.factory
+    lab.run.thread.base = replace(lab.run.thread.base, factory=replace(factory, qa=replace(factory.qa, mix=mix)))
+
+
+def _resolved(lab: Lab, source: MixSource) -> dict:
+    ticket = lab.run.thread.base
+    qa = ticket.factory.qa
+    return resolve_activation(
+        repo=ticket.repo, ticket=ticket.ticket_id, qa=qa, saved_mix=source.saved_mix, opt_in=_opt_in(qa.mix),
+        readiness=MIX_READY, readers=READERS, workers=WORKERS, now=NOW,
+    ).assignment_record
+
+
+def _mixed_lab(
+    tmp_path: Path, *, mix: QaMix | None = MIX, hold: bool = False, paths: tuple[str, ...] = ()
+) -> tuple[Lab, MixSource, dict]:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    source = MixSource()
+    lab.run.dispatcher.qa.qa_mix = source
+    base = lab.run.thread.base
+    qa = replace(base.factory.qa, mix=mix, paths=paths)
+    if hold:
+        lab.run.thread.base = replace(
+            base,
+            factory=replace(
+                base.factory, qa=qa, ship="merge",
+                hold=HoldConfig(label="factory:hold", approver="maxharris1", paths=("src/**",)),
+            ),
+            changed_files=("src/app.tsx",),
+            labels=(),
+            label_events=(),
+            ticket_url="https://github.com/maxharris1/factory/pull/812",
+        )
+    else:
+        lab.run.thread.base = replace(base, factory=replace(base.factory, qa=qa))
+    if paths:
+        lab.run.dispatcher.qa.qa_diff = FakeDiff({
+            (None, HEAD_A): HeadDiff("p1", (("src/app.tsx", 12),)),
+            (HEAD_A, HEAD_B): HeadDiff("p2", (("src/app.tsx", 4),)),
+        })
+    _ready_thread(lab)
+    lab.run.finish("codex", "v1")
+    lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+    lab.run.poll()
+    [original] = lab.run.qa_jobs()
+    return lab, source, original
+
+
+def _mix_change(lab: Lab, source: MixSource, change: str) -> None:
+    if change == "new-saved-version":
+        source.saved_mix = CLAUDE_MIX
+    else:
+        _set_mix(lab, None)
+
+
+def test_activate_1_first_dispatch_stores_the_resolved_mixed_record(tmp_path: Path) -> None:
+    lab, source, original = _mixed_lab(tmp_path)
+
+    expected = _resolved(lab, source)
+    assert expected["scheme"] == "qa-mixed-alloc/v1"
+    assert original["assignment"] == expected
+    assert original["runner"] == expected["selected"]["runner"] == "cursor-cloud"
+    assert lab.run.rows("SELECT runner, arm FROM qa_runs") == [("cursor-cloud", "primary")]
+    assert source.calls == [lab.run.thread.base.ticket_id]
+    assert lab.run.rows("SELECT error FROM poll_errors") == []
+
+
+@pytest.mark.parametrize("change", ["new-saved-version", "rollback"])
+@pytest.mark.parametrize("mode", ["env-retry", "resume", "rerun-qa"])
+def test_activate_1_mixed_record_carries_through_retry_resume_and_rerun(
+    tmp_path: Path, mode: str, change: str
+) -> None:
+    lab, source, original = _mixed_lab(tmp_path, hold=mode == "rerun-qa")
+    if mode == "env-retry":
+        lab.broken[0, 1] = doctor_failed
+        lab.tick(3)
+        assert lab.header()["result"] == "BLOCKED"
+        _mix_change(lab, source, change)
+        comment_id, (_, body) = list(lab.posted.items())[-1]
+        lab.run.post(comment_id, body)
+        lab.run.poll(3)
+    elif mode == "resume":
+        lab.broken[0, 1] = doctor_failed
+        lab.broken[0, 2] = doctor_failed
+        _publish(lab)
+        _publish(lab)
+        assert lab.run.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
+        _mix_change(lab, source, change)
+        lab.run.post("a1", "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nRetry QA.")
+        lab.run.poll(2)
+    else:
+        _publish(lab)
+        assert lab.run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+        _mix_change(lab, source, change)
+        lab.run.post("rr-1", _rerun_qa())
+        lab.run.poll(2)
+
+    jobs = lab.run.qa_jobs()
+    assert len(jobs) >= 2
+    assert all(job["assignment"] == original["assignment"] for job in jobs)
+    assert jobs[-1]["runner"] == "cursor-cloud"
+    assert lab.run.rows("SELECT runner, state FROM qa_runs ORDER BY rowid DESC LIMIT 1") == [
+        ("cursor-cloud", "queued")
+    ]
+    assert len(source.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["new-saved-version", "rollback"])
+@pytest.mark.parametrize("trigger", ["review", "rerun-qa"])
+def test_activate_1_new_head_carries_the_mixed_record_without_redrawing(
+    tmp_path: Path, trigger: str, change: str
+) -> None:
+    lab, source, original = _mixed_lab(tmp_path, hold=trigger == "rerun-qa", paths=("src/**",))
+    run = lab.run
+    if trigger == "rerun-qa":
+        run.dispatcher.qa.qa_diff = FakeDiff({
+            (None, HEAD_A): HeadDiff("p1", (("src/app.tsx", 12),)),
+            (HEAD_A, HEAD_B): HeadDiff("p2", (("docs/readme.md", 4),)),
+        })
+    _publish(lab)
+    _mix_change(lab, source, change)
+
+    lab.current_head = HEAD_B
+    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE"))
+    run.poll(3)
+    if trigger == "rerun-qa":
+        assert run.rows("SELECT scope, result FROM qa_runs WHERE head = ?", HEAD_B) == [("none", "PASS")]
+        run.post("rr-new", _rerun_qa())
+        run.poll(2)
+        assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'rr-new'") == [
+            ("queued-rerun-qa",)
+        ]
+
+    head_b = run.qa_jobs()[-1]
+    assert head_b["head"] == HEAD_B
+    assert head_b["runner"] == "cursor-cloud"
+    assert head_b["assignment"] == original["assignment"]
+    assert len(source.calls) == 1
+
+
+def test_activate_1_ticket_dispatched_before_activation_keeps_legacy_path(tmp_path: Path) -> None:
+    lab, source, original = _mixed_lab(tmp_path, mix=None, paths=("src/**",))
+    assert original["runner"] == "claude-cloud"
+    assert "assignment" not in original
+
+    _set_mix(lab, MIX)
+    lab.broken[0, 1] = doctor_failed
+    _publish(lab)
+    run = lab.run
+    retried = run.qa_jobs()[-1]
+    assert retried["runner"] == "claude-cloud"
+    assert "assignment" not in retried
+
+    lab.broken.clear()
+    _publish(lab)
+    lab.current_head = HEAD_B
+    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE"))
+    run.poll(3)
+    head_b = run.qa_jobs()[-1]
+    assert head_b["head"] == HEAD_B
+    assert head_b["runner"] == "claude-cloud"
+    assert "assignment" not in head_b
+    assert source.calls == []
+
+
+def test_activate_1_carried_keeps_a_gemini_trial_mixed_record() -> None:
+    saved = SavedQaMix(1, False, (("claude-cloud", 0), ("cursor-cloud", 0), ("gemini-cloud", 100)), PROFILES)
+    preview = resolve_activation(
+        repo="Org/Repo", ticket="1", qa=MIXED_QA, saved_mix=saved,
+        opt_in=_opt_in(QaMix(7, (("claude", "ci"), ("cursor-cloud", "web"), ("gemini", "ci")))),
+        readiness=QUALIFIED, readers=READERS, workers=WORKERS, now=NOW,
+    )
+    record = preview.assignment_record
+    assert preview.runner == record["selected"]["runner"] == "gemini-trial"
+    assert "gemini-trial" not in {runner.name for runner in MIXED_QA.runners}
+    assert _carried({"assignment": record}, "cursor-cloud", MIXED_QA) == ("gemini-trial", record)
+
+
+@pytest.mark.parametrize(
+    ("mix", "source", "error"),
+    [
+        (replace(MIX, saved_version=1), MixSource(CLAUDE_MIX), "qa-mix:refused:stale_mix"),
+        (MIX, lambda ticket: 1 / 0, "qa-mix:error:ZeroDivisionError"),
+    ],
+    ids=["refused", "source-error"],
+)
+def test_activate_1_refused_activation_runs_current_policy_and_records_poll_error(
+    tmp_path: Path, mix: QaMix, source, error: str
+) -> None:
+    lab = Lab(tmp_path, gate="block", lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lab.run.dispatcher.qa.qa_mix = source
+    _set_mix(lab, mix)
+    _ready_thread(lab)
+    lab.run.finish("codex", "v1")
+    lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+    lab.run.poll()
+
+    assert lab.run.rows("SELECT error FROM poll_errors") == [(error,)]
+    [job] = lab.run.qa_jobs()
+    assert job["runner"] == "claude-cloud"
+    assert "assignment" not in job
+
+
+def test_activate_1_shootout_after_a_mixed_primary_runs_the_other_runner(tmp_path: Path) -> None:
+    lab, source, original = _mixed_lab(tmp_path, hold=True, paths=("src/**",))
+    run = lab.run
+    _publish(lab)
+    base = run.thread.base
+    run.thread.base = replace(
+        base,
+        factory=replace(base.factory, qa=replace(base.factory.qa, mix=None, gate="report", shootout=True)),
+    )
+    assert [runner.name for runner in run.thread.base.factory.qa.runners] == ["claude-cloud", "cursor-cloud"]
+
+    lab.current_head = HEAD_B
+    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1", "qa-2", pack="demo")), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE"))
+    run.poll(3)
+    lab.tick(7)
+
+    assert run.rows("SELECT runner, arm FROM qa_runs WHERE head = ? ORDER BY rowid", HEAD_B) == [
+        ("cursor-cloud", "primary"), ("claude-cloud", "shootout")
+    ]
+    head_b = [job for job in run.qa_jobs() if job["head"] == HEAD_B]
+    assert {job["runner"]: "assignment" in job for job in head_b} == {"cursor-cloud": True, "claude-cloud": False}
+    assert next(job for job in head_b if job["runner"] == "cursor-cloud")["assignment"] == original["assignment"]
+    assert len(source.calls) == 1

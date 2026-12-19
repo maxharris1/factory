@@ -33,13 +33,21 @@ from lib.dispatch.helpers import (
 from lib.dispatch.transitions import write_workflow_state
 from lib.design_contract import Gap, Resolution, bind
 from lib.dispatch.types import Comment, QaDiff, QaTargets, RouteError, TrackedTicket
-from lib.factory_md import QA_RUNNERS, QaConfig
+from lib.factory_md import QA_RUNNERS, QaConfig, QaMix
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
 from lib.markdown_items import MARKDOWN
 from lib.qa_lane_progress import Attempt, LaunchFailureClass, Milestone, ProgressRecorder
 from lib.qa_evidence import MANIFEST_NAME, has_visual_evidence
-from lib.qa_runner_policy import QaRunnerDecision, decide_qa_runner
+from lib.qa_mixed_policy import (
+    ProjectMixOptIn,
+    ProviderReadiness,
+    ReaderSupport,
+    SavedQaMix,
+    WorkerSupport,
+    resolve_activation,
+)
+from lib.qa_runner_policy import MIXED_POLICY_SCHEME, decide_qa_runner, parse_assignment_record
 from lib.qa_storage import PASS_OUTPUT, pack_key
 from lib.queue import (
     JOB_ATTEMPTS,
@@ -559,9 +567,10 @@ def decide_gate(
 
 
 def _arms(qa: QaConfig, primary: str | None = None) -> tuple[tuple[str, str], ...]:
-    arms = [(primary or qa.runners[0].name, "primary")]
+    lead = primary or qa.runners[0].name
+    arms = [(lead, "primary")]
     if qa.shootout:
-        arms.extend((runner.name, "shootout") for runner in qa.runners[1:])
+        arms.extend((runner.name, "shootout") for runner in qa.runners if runner.name != lead)
     return tuple(arms)
 
 
@@ -673,12 +682,23 @@ def _configured_runner(candidates: Sequence[str], qa: QaConfig) -> str:
     return configured[0]
 
 
+def _mixed_runner(assignment: object) -> str | None:
+    if not isinstance(assignment, dict) or assignment.get("scheme") != MIXED_POLICY_SCHEME:
+        return None
+    try:
+        return parse_assignment_record(assignment).selected.runner
+    except ValueError:
+        return None
+
+
 def _carried(
     detail: Mapping[str, object], runner: str, qa: QaConfig
 ) -> tuple[str, Mapping[str, object] | None]:
     assignment = detail.get("assignment") if isinstance(detail, Mapping) else None
     if not isinstance(assignment, dict):
         return _configured_runner((runner,), qa), None
+    if (mixed := _mixed_runner(assignment)) is not None:
+        return mixed, assignment
     selected = assignment.get("selected")
     if not isinstance(selected, dict):
         return _configured_runner((runner,), qa), None
@@ -692,6 +712,21 @@ def _carried(
         if isinstance(item, dict) and isinstance(item.get("runner"), str)
     ]
     return _configured_runner((chosen, *fallback_names, runner), qa), assignment
+
+
+def _first_dispatch(connection: sqlite3.Connection, ticket: TrackedTicket) -> dict[str, object] | None:
+    row = connection.execute(
+        """
+        SELECT jobs.id AS job_id, jobs.detail FROM qa_runs JOIN jobs ON jobs.id = qa_runs.job_id
+        WHERE qa_runs.repo = ? AND qa_runs.ticket_id = ? AND qa_runs.arm = 'primary'
+        ORDER BY qa_runs.rowid LIMIT 1
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchone()
+    if row is None:
+        return None
+    detail = json.loads(job_detail.load_row(connection, row["job_id"], row["detail"]))
+    return detail if isinstance(detail, dict) else {}
 
 
 def _exploration_request(
@@ -852,6 +887,28 @@ class QaPort(Protocol):
     ) -> None: ...
 
 
+@dataclass(frozen=True)
+class MixActivationInputs:
+    saved_mix: SavedQaMix
+    readiness: tuple[ProviderReadiness, ...]
+    readers: tuple[ReaderSupport, ...]
+    workers: tuple[WorkerSupport, ...]
+    now: float
+
+
+class QaMixSource(Protocol):
+    def __call__(self, ticket: TrackedTicket) -> MixActivationInputs: ...
+
+
+def _opt_in(mix: QaMix) -> ProjectMixOptIn:
+    return ProjectMixOptIn(
+        enabled=True,
+        policy_revision=mix.revision,
+        allowed_environments=dict(mix.environments),
+        saved_version=mix.saved_version,
+    )
+
+
 class QaCoordinator:
     def __init__(
         self,
@@ -861,12 +918,14 @@ class QaCoordinator:
         qa_diff: QaDiff | None,
         qa_targets: QaTargets | None,
         port: QaPort,
+        qa_mix: QaMixSource | None = None,
     ) -> None:
         self.queue = queue
         self.connect = connect
         self.qa_diff = qa_diff
         self.qa_targets = qa_targets
         self.port = port
+        self.qa_mix = qa_mix
 
     def enqueue(
         self,
@@ -964,26 +1023,61 @@ class QaCoordinator:
                         generation, decision, runner, arm, live, base_commit=base_commit,
                         targets=targets, visual_gaps=visual_gaps,
                         exploration_ticket=fresh,
-                        assignment=assignment.record() if assignment is not None else None,
+                        assignment=assignment if arm == "primary" else None,
                     )
             connection.commit()
 
     def _primary(
         self, qa: QaConfig, ticket: TrackedTicket, connection: sqlite3.Connection | None = None
-    ) -> tuple[str, QaRunnerDecision | None]:
+    ) -> tuple[str, dict[str, object] | None]:
+        if connection is None:
+            with self.connect() as read:
+                first = _first_dispatch(read, ticket)
+        else:
+            first = _first_dispatch(connection, ticket)
+        if first is not None and (mixed := _mixed_runner(first.get("assignment"))) is not None:
+            return mixed, first["assignment"]
+        if first is None and qa.mix is not None and self.qa_mix is not None:
+            if (activated := self._activate(qa, ticket, connection)) is not None:
+                return activated
         try:
             assignment = decide_qa_runner(qa, ticket.repo, ticket.ticket_id)
         except ValueError as exc:
-            error = f"qa-allocation:{type(exc).__name__}"
-            if connection is None:
-                self.port.record_poll_error(ticket.repo, ticket.ticket_id, error)
-            else:
-                connection.execute(
-                    "INSERT INTO poll_errors (repo, ticket_id, error, recorded_at) VALUES (?, ?, ?, ?)",
-                    (ticket.repo.lower(), ticket.ticket_id, error, self.queue.now()),
-                )
+            self._poll_error(ticket, connection, f"qa-allocation:{type(exc).__name__}")
             assignment = None
-        return (assignment.selected if assignment else qa.runners[0].name), assignment
+        if assignment is None:
+            return qa.runners[0].name, None
+        return assignment.selected, assignment.record()
+
+    def _activate(
+        self, qa: QaConfig, ticket: TrackedTicket, connection: sqlite3.Connection | None
+    ) -> tuple[str, dict[str, object]] | None:
+        assert qa.mix is not None and self.qa_mix is not None
+        try:
+            inputs = self.qa_mix(ticket)
+            preview = resolve_activation(
+                repo=ticket.repo, ticket=ticket.ticket_id, qa=qa, saved_mix=inputs.saved_mix,
+                opt_in=_opt_in(qa.mix), readiness=inputs.readiness, readers=inputs.readers,
+                workers=inputs.workers, now=inputs.now,
+            )
+        except Exception as exc:
+            self._poll_error(ticket, connection, f"qa-mix:error:{type(exc).__name__}")
+            return None
+        if preview.status == "mixed":
+            assert preview.runner is not None and preview.assignment_record is not None
+            return preview.runner, preview.assignment_record
+        codes = ",".join(sorted({refusal.code for refusal in preview.refusals}))
+        self._poll_error(ticket, connection, f"qa-mix:{preview.status}:{codes}")
+        return None
+
+    def _poll_error(self, ticket: TrackedTicket, connection: sqlite3.Connection | None, error: str) -> None:
+        if connection is None:
+            self.port.record_poll_error(ticket.repo, ticket.ticket_id, error)
+        else:
+            connection.execute(
+                "INSERT INTO poll_errors (repo, ticket_id, error, recorded_at) VALUES (?, ?, ?, ?)",
+                (ticket.repo.lower(), ticket.ticket_id, error, self.queue.now()),
+            )
 
     def _head_diff(self, ticket: TrackedTicket, since: str | None, head: str) -> HeadDiff | None:
         if self.qa_diff is None:
@@ -1530,8 +1624,7 @@ class QaCoordinator:
                 if same_head:
                     runner, assignment = carried_runner, carried_assignment
                 elif carried_assignment is not None or qa.allocation is not None:
-                    runner, decision = self._primary(qa, ticket, connection)
-                    assignment = decision.record() if decision is not None else None
+                    runner, assignment = self._primary(qa, ticket, connection)
                 else:
                     runner, assignment = carried_runner, None
                 return _RerunPlan(
@@ -1558,7 +1651,7 @@ class QaCoordinator:
         return _RerunPlan(
             run=Run("full", live_ids),
             runner=primary,
-            assignment=assignment.record() if assignment is not None else None,
+            assignment=assignment,
             patch_id=head_patch_id,
             review_round=head_round if head_round is not None else int(row["review_round"]),
             attempt=int(last["attempt"]) + 1 if last is not None and last["head"] == head else 1,
