@@ -945,3 +945,215 @@ def test_interrupted_export_leaves_no_partial_tick_and_rerun_commits(tmp_path, m
     (held,) = (root / "conflicts").glob("10-*.held.json")
     assert (root / "conflicts" / held.name.replace(".held.", ".tick.")).exists()
     assert committed(root, 10) == kept
+
+
+def every_path(root):
+    return [root, *root.rglob("*")]
+
+
+def in_window(count, *, repo=PROJECT):
+    return [lane(f"lid-{repo[-1]}{n}", run_id=f"run-{n}", repo=repo, started=n) for n in range(count)]
+
+
+def before_window(count):
+    return [
+        lane(f"old-{n}", run_id=f"old-{n}", started=-200 - n, state="gap", finished=-100 - n, reason=BRIEF_REFUSED)
+        for n in range(count)
+    ]
+
+
+def test_export_files_are_owner_only_and_bounded(tmp_path, umask, monkeypatch):
+    os.umask(0o022)
+    progress, sources = bound_inputs(tmp_path, "export")
+    changed, _ = bound_inputs(tmp_path / "changed", "export", checkout=True)
+    straddling = lane("lid-s", run_id="run-s", started=-100, state="gap", finished=30, reason=BRIEF_REFUSED)
+    unreadable = lane("lid-u", run_id="run-u", started=-100, state="gap", finished=-50, unreadable=True)
+    old = before_window(1)[0]
+    retried = [old, {**old, "attempt": 2, "finished_at": None, "state": "running"}]
+    kept = [straddling, unreadable, *retried]
+    (tmp_path / "caps").mkdir()
+    exports = {
+        name: write_export(tmp_path / "caps" / f"{name}.jsonl", lanes) for name, lanes in {
+            "four": [*in_window(2), *in_window(2, repo=OTHER)],
+            "three": [*in_window(2), *in_window(1, repo=OTHER), *before_window(50)],
+            "old": before_window(50),
+            "kept": kept,
+            "kept-over": [*kept, *in_window(1)],
+        }.items()
+    }
+    os.umask(umask)
+    root = tmp_path / "study"
+    study = init_study(root, SETTINGS)
+    project, other = (keyed(study.key, "project", slug.casefold()) for slug in (PROJECT, OTHER))
+
+    def at_slot(slot, name):
+        return export_tick(root, SETTINGS, at=T0 + 60 * slot, progress=progress, observations=exports[name])
+
+    def rows(slot):
+        return {name: len(found) for name, found in json.loads((root / "ticks" / f"{slot}.json").read_bytes())[
+            "projects"].items()}
+
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **sources) == Tick(10, "ok")
+    assert export_tick(root, SETTINGS, at=AT + 60, progress=tmp_path / "absent", **sources).status == "missed"
+    assert export_tick(root, SETTINGS, at=AT, progress=changed, **sources).outcome == "conflict"
+
+    monkeypatch.setattr(series, "MAX_ATTEMPTS_PER_TICK", 3)
+    over = Tick(20, "missed", "over-cap")
+    assert at_slot(20, "four") == over
+    assert json.loads((root / "ticks" / "20.json").read_bytes()) == header(root, 20, "missed", reason="over-cap")
+    assert not (root / "held" / "20.json").exists()
+    before, nodes = tree(root), inodes(root)
+    assert at_slot(20, "four") == dataclasses.replace(over, outcome="unchanged")
+    assert tree(root) == before and inodes(root) == nodes
+
+    assert at_slot(21, "three") == Tick(21, "ok") and rows(21) == {project: 2, other: 1}
+    assert at_slot(22, "old") == Tick(22, "ok")
+    assert json.loads((root / "ticks" / "22.json").read_bytes()) == header(
+        root, 22, "ok", projects={project: [], other: []},
+    )
+    assert held_file(root, 22)["projects"] == {project: [], other: []}
+    assert at_slot(23, "kept") == Tick(23, "ok") and rows(23) == {project: 3, other: 0}
+    assert at_slot(24, "kept-over") == Tick(24, "missed", "over-cap")
+
+    for slot, kind in ((30, "ticks"), (31, "held")):
+        monkeypatch.setattr(series, "MAX_FILE_BYTES", (root / kind / "10.json").stat().st_size - 1)
+        tick = export_tick(root, SETTINGS, at=T0 + 60 * slot, progress=progress, **sources)
+        assert tick == Tick(slot, "missed", "over-cap")
+        assert json.loads((root / "ticks" / f"{slot}.json").read_bytes()) == header(
+            root, slot, "missed", reason="over-cap",
+        )
+        assert not (root / "held" / f"{slot}.json").exists()
+    monkeypatch.undo()
+
+    assert series.MAX_ATTEMPTS_PER_TICK == 2_000 and series.MAX_FILE_BYTES == 8 * 1024 * 1024
+    assert {p.name for p in root.iterdir()} == {"key", "study.json", "ticks", "held", "conflicts"}
+    assert len(list((root / "conflicts").iterdir())) == 2
+    for path in every_path(root):
+        if path.is_dir():
+            assert path.lstat().st_mode & 0o7777 == 0o700
+        else:
+            assert path.is_file() and path.lstat().st_mode & 0o7777 == 0o600
+            assert path.stat().st_size <= series.MAX_FILE_BYTES
+    assert not list(root.rglob("*.tmp"))
+
+
+CANARY_POOL_MEMBER = "fedcba9876.0123456789"
+CANARIES = (
+    "cnrylaneq7", "cnryrunq7", "cnryprq7", "cnryheadq7", "cnrysliceq7", "cnryreasonq7", "cnryfreeq7", "cnryhostq7",
+    CANARY_POOL_MEMBER,
+)
+
+
+def canary_sources(directory, source):
+    named = {
+        "run_id": "cnryrunq7", "repo": PROJECT.swapcase(), "pr": "cnryprq7", "head": "cnryheadq7",
+        "slice": "cnrysliceq7", "agent_url": "https://cnryhostq7.example/lane",
+    }
+    lanes = [
+        {**lane("cnrylaneq7"), **named},
+        {**lane("cnrylaneq7", attempt=2, state="gap", finished=30, reason="launch-failed:cnryreasonq7"), **named},
+        {**lane("cnrylaneq7-b", started=5, state="zombie", reason="free text cnryfreeq7"), **named},
+    ]
+    sources = write_sources(directory, lanes, source)
+    if source == "db":
+        conn = sqlite3.connect(sources["db"])
+        conn.execute("UPDATE qa_runs SET head = 'cnryheadq7'")
+        conn.execute("UPDATE qa_lanes SET slice = 'cnrysliceq7'")
+        conn.commit()
+        conn.close()
+    return sources
+
+
+@pytest.mark.parametrize("source", ["export", "db"])
+def test_export_files_carry_no_raw_identifiers(tmp_path, source, monkeypatch):
+    root = tmp_path / "study"
+    init_study(root, SETTINGS)
+    progress = tmp_path / "progress"
+    for number, milestones in ((1, [(0, M.RUNNER_ACCEPTED), (60, M.CHECKOUT_DONE)]), (2, [(10, M.RUNNER_ACCEPTED)])):
+        write_attempt(
+            progress, Attempt("cnrylaneq7", "cnryrunq7", number, "claude-cloud"), milestones, range(0, 570, 30),
+            pool_member=CANARY_POOL_MEMBER,
+        )
+    assert CANARY_POOL_MEMBER in "".join(p.read_text() for p in progress.rglob("*.json"))
+    sources = canary_sources(tmp_path / "sources", source)
+    broken = garbage_db(tmp_path) if source == "db" else missing_export(tmp_path)
+
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **sources) == Tick(10, "ok")
+    rows = [row for found in json.loads((root / "ticks" / "10.json").read_bytes())["projects"].values() for row in found]
+    assert len(rows) == 3
+    assert sorted(row["progress"]["reached"] for row in rows if row["input_status"] == "bound") == [
+        "CHECKOUT_DONE", "RUNNER_ACCEPTED",
+    ]
+    assert export_tick(root, SETTINGS, at=AT + 60, progress=progress, **broken).reason == "lanes-unreadable"
+    assert export_tick(root, SETTINGS, at=AT + 120, progress=tmp_path / "absent", **sources).status == "missed"
+    assert export_tick(root, SETTINGS, at=AT, progress=tmp_path / "absent", **sources).outcome == "conflict"
+    monkeypatch.setattr(series, "MAX_ATTEMPTS_PER_TICK", 1)
+    assert export_tick(root, SETTINGS, at=AT + 180, progress=progress, **sources).reason == "over-cap"
+    assert export_tick(root, SETTINGS, at=AT, progress=progress, **sources).outcome == "conflict"
+    monkeypatch.undo()
+    monkeypatch.setattr(series, "MAX_CONFLICTS_PER_SLOT", 2)
+
+    tokens, texts = [], []
+    for at, given in [
+        (T0 - 60, sources), (AT + 30, sources), (AT, {"observations": tmp_path / "x", "db": tmp_path / "y"}),
+        (AT, broken),
+    ]:
+        with pytest.raises(StudyError) as refused:
+            export_tick(root, SETTINGS, at=at, progress=progress, **given)
+        tokens.append(str(refused.value))
+        texts += [str(refused.value), repr(refused.value)]
+    assert tokens == ["out-of-window", "off-grid", "source", "conflict-cap"]
+
+    blobs = [path.read_bytes() for path in every_path(root) if path.is_file() and path.name != "key"]
+    haystack = [blob.decode().casefold() for blob in blobs] + [text.casefold() for text in texts]
+    words = [word.casefold() for word in (*CANARIES, PROJECT, OTHER, str(tmp_path))]
+    assert not [(word, text[:60]) for text in haystack for word in words if word in text]
+
+
+def snapshot(*roots):
+    found = {}
+    for top in roots:
+        for path in [top, *sorted(top.rglob("*"))]:
+            info = path.lstat()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            found[str(path)] = (info.st_mode, info.st_size, info.st_mtime_ns, digest)
+    return found
+
+
+def test_export_leaves_input_bytes_unchanged(tmp_path, monkeypatch):
+    root = tmp_path / "study"
+    study = init_study(root, SETTINGS)
+    project = keyed(study.key, "project", PROJECT.casefold())
+    progress = tmp_path / "progress"
+    write_attempt(progress, Attempt("lid-a", "run-1", 1, "claude-cloud"), [(0, M.RUNNER_ACCEPTED)], range(0, 600, 60))
+    lanes = [lane("lid-a"), lane("lid-b", started=10)]
+    export = write_sources(tmp_path / "export", lanes, "export")
+    plain = write_sources(tmp_path / "plain", lanes, "db")
+    (tmp_path / "live").mkdir()
+    live = tmp_path / "live" / "snapshot.db"
+    write_db(live, lanes)
+    writer = sqlite3.connect(live)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("INSERT INTO qa_lanes SELECT * FROM qa_lanes WHERE lane_id = 'lid-b'")
+        writer.execute("UPDATE qa_lanes SET lane_id = 'lid-c' WHERE rowid = (SELECT max(rowid) FROM qa_lanes)")
+        writer.commit()
+        assert {p.name for p in live.parent.iterdir()} == {"snapshot.db", "snapshot.db-wal", "snapshot.db-shm"}
+        inputs = (progress, tmp_path / "export", tmp_path / "plain", tmp_path / "live")
+        before = snapshot(*inputs)
+
+        for slot, sources in enumerate((export, plain, {"db": live})):
+            at = AT + 60 * slot
+            assert export_tick(root, SETTINGS, at=at, progress=progress, **sources).outcome == "written"
+            found = json.loads((root / "ticks" / f"{10 + slot}.json").read_bytes())["projects"][project]
+            assert sorted(row["input_status"] for row in found) == ["bound", *["missing-input"] * (1 + (slot == 2))]
+            assert export_tick(root, SETTINGS, at=at, progress=progress, **sources).outcome == "unchanged"
+            assert export_tick(root, SETTINGS, at=at, progress=tmp_path / "absent", **sources).outcome == "conflict"
+            assert export_tick(root, SETTINGS, at=at + 600, progress=tmp_path / "absent", **sources).status == "missed"
+            monkeypatch.setattr(series, "MAX_ATTEMPTS_PER_TICK", 1)
+            assert export_tick(root, SETTINGS, at=at + 1200, progress=progress, **sources).reason == "over-cap"
+            monkeypatch.undo()
+
+        assert snapshot(*inputs) == before
+    finally:
+        writer.close()
